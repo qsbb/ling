@@ -1550,6 +1550,11 @@ def _image_task_view(raw: object) -> dict[str, object] | None:
         return None
     target_raw = raw.get("target")
     target = target_raw if isinstance(target_raw, dict) else {}
+    target_digest = _image_digest(target.get("digest"))
+    version = target.get("version")
+    target_version = None
+    if target_digest is not None and isinstance(version, str) and len(version) <= 64:
+        target_version = update_protocol.tag_version(f"v{version}")
     previous_raw = raw.get("previous")
     previous = previous_raw if isinstance(previous_raw, dict) else {}
     migration_raw = raw.get("migration")
@@ -1572,8 +1577,9 @@ def _image_task_view(raw: object) -> dict[str, object] | None:
         "started_at": _image_timestamp(raw.get("started_at")),
         "updated_at": _image_timestamp(raw.get("updated_at")),
         "finished_at": _image_timestamp(raw.get("finished_at")),
+        "version": target_version,
         "target": {
-            "digest": _image_digest(target.get("digest")),
+            "digest": target_digest,
             "commit": _image_commit(target.get("commit")),
         },
         "previous": {
@@ -2399,28 +2405,27 @@ class ImageUpdateChannel:
         )
 
     def _task_target_version(self) -> str | None:
-        """任务实际要装到的版本；**对不上就 None**（前端显示「目标版本未记录」）。
-
-        设计 §任务记录：「任务目标版本仅当发现条目的 digest 匹配时显示」。这里只用
-        两处事实，不猜：
-
-        1. ``newer`` 里摘要相同的条目（目录删除后 ``commit`` 通常两个都是 null，
-           不能再拿提交号当匹配条件）；
-        2. 目标摘要就是**当前运行**摘要（已切换或已成功）→ 更新器实测的当前版本。
-        """
+        """优先用任务建立时复核的版本。旧记录只用摘要匹配的事实补充展示。"""
         if self.task is None:
             return None
-        raw_target = self.task.get("target")
-        if not isinstance(raw_target, dict):
+        version = self.task.get("version")
+        if isinstance(version, str):
+            return version
+        target = self.task.get("target")
+        digest = target.get("digest") if isinstance(target, dict) else None
+        if not isinstance(digest, str) or self.release_check is None:
             return None
-        digest = raw_target.get("digest")
-        if not isinstance(digest, str):
-            return None
-        for item in self.newer:
-            if item.get("digest") == digest:
-                return str(item["version"])
-        if digest == current_image_ref():
-            return self._measured_version()
+        current = self.release_check.get("current")
+        if isinstance(current, dict) and current.get("digest") == digest == current_image_ref():
+            version = self._measured_version()
+            if version is not None:
+                return version
+        # 长任务会使状态超过在线阈值。相同摘要的旧检查结果仍可用于任务展示。
+        if self.release_check.get("state") == "ok" and self.release_check.get("source") == "registry":
+            latest = self.release_check.get("latest")
+            if isinstance(latest, dict) and latest.get("digest") == digest:
+                version = latest.get("version")
+                return version if isinstance(version, str) else None
         return None
 
     def _task_row(self) -> ImageUpdateTaskRow | None:
@@ -2452,7 +2457,7 @@ class ImageUpdateChannel:
         if self.task is not None and self.task.get("state") == "running":
             stage = self.task.get("stage_message")
             version = self._task_target_version()
-            head = f"更新正在进行中（v{version}）" if version else "更新正在进行中"
+            head = f"更新正在进行中（v{version.lstrip('vV')}）" if version else "更新正在进行中"
             return f"{head}：{stage}。" if stage else f"{head}。"
         if self.pending_ids:
             return "更新请求已提交，正在进行中，等待更新器开始。"

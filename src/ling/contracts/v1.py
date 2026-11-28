@@ -1713,8 +1713,7 @@ class ImageUpdateTaskRow(CompatModel):
 
     state: str
     stage: str | None = None
-    # 任务目标版本：只有发现条目的摘要对得上（或目标就是当前运行摘要）时才给，
-    # 否则 null —— 前端显示「目标版本未记录」。
+    # 优先使用任务建立时复核的目标版本。旧任务可通过相同的镜像摘要回填。
     version: str | None = None
     # 失败码（白名单内）；成功/未失败为 null。
     failed_code: str | None = None

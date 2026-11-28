@@ -3568,6 +3568,18 @@ def test_target_digest_drift_is_rejected_before_any_change(ws: Workspace) -> Non
     assert (ws.requests_dir / "archive" / f"claimed-{REQUEST_ID}.json").exists()
 
 
+def test_task_records_version_of_verified_digest_even_when_latest_is_newer(ws: Workspace) -> None:
+    ws.http.registry_tags = [f"v{CURRENT_VERSION}", f"v{TARGET_VERSION}", "v0.0.3"]
+    ws.http.registry_digests["v0.0.3"] = "sha256:" + "b" * 64
+    write_request(ws)
+    result = run_updater(ws, env={"STUB_PULL_EXIT": "1"})
+    assert result.returncode == 14, (result.stdout, result.stderr)
+    status = ws.status()
+    assert status["release_check"]["latest"]["version"] == "0.0.3"
+    assert ws.task()["target"]["version"] == TARGET_VERSION
+    assert status["task"]["target"] == {"digest": TARGET, "version": TARGET_VERSION, "commit": None}
+
+
 def test_target_not_pointed_by_any_tag_is_rejected_before_any_change(ws: Workspace) -> None:
     """digest 格式合格，但没有任何稳定 tag 指向它 → 拒绝（不按 tag 猜）。"""
     outside = "ghcr.io/qsbb/ling-api@sha256:" + "e" * 64

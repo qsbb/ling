@@ -1337,7 +1337,11 @@ def validate_request_identity(pub: ModuleType, request: dict[str, Any]) -> tuple
 
 
 def new_task(
-    pub: ModuleType, request: dict[str, Any], target_hex: str, expected_commit: str
+    pub: ModuleType,
+    request: dict[str, Any],
+    target_hex: str,
+    expected_commit: str,
+    target_version: str,
 ) -> dict[str, Any]:
     request_id = request["request_id"]
     now = pub.utc_now()
@@ -1354,6 +1358,7 @@ def new_task(
         "target": {
             "digest": request["target_digest"],
             "digest_hex": target_hex,
+            "version": target_version,
             "commit": None,
             "image_id": None,
         },
@@ -1441,6 +1446,7 @@ def task_view(task: dict[str, Any] | None) -> dict[str, Any] | None:
     maintenance = task.get("maintenance") or {}
     rollback = task.get("rollback") or {}
     failure = task.get("failure")
+    target = task.get("target") or {}
     download_source = task.get("download_source")
     if download_source not in DOWNLOAD_SOURCES:
         download_source = None
@@ -1453,8 +1459,9 @@ def task_view(task: dict[str, Any] | None) -> dict[str, Any] | None:
         "updated_at": task.get("updated_at"),
         "finished_at": task.get("finished_at"),
         "target": {
-            "digest": (task.get("target") or {}).get("digest"),
-            "commit": (task.get("target") or {}).get("commit"),
+            "digest": target.get("digest"),
+            "version": _semver_text(target.get("version")),
+            "commit": target.get("commit"),
         },
         "previous": {
             "digest": (task.get("previous") or {}).get("digest"),
@@ -3559,8 +3566,8 @@ class Updater:
         )
 
     # -------------------------------------------------- 单次处理
-    def assert_target_digest_current(self, target: str) -> None:
-        """安装前复核：请求里的 digest **必须**是某个稳定 tag 现在指向的摘要。
+    def assert_target_digest_current(self, target: str) -> str:
+        """安装前复核：返回当前仍指向请求摘要的稳定版本号。
 
         请求里只有 ``target_digest``，没有版本号，所以"复核该版本 tag"的落法是：
         重新列一次 tag（从最新稳定版往下，最多 :data:`MAX_DRIFT_PROBE_TAGS` 个），
@@ -3579,15 +3586,13 @@ class Updater:
             listing = client.stable_tags()
             host_arch = daemon_arch(self.pub)
             for version in reversed(listing.versions[-MAX_DRIFT_PROBE_TAGS:]):
-                manifest = client.manifest_digest(
-                    registry.version_text(version), host_arch=host_arch
-                )
+                version_text = registry.version_text(version)
+                manifest = client.manifest_digest(version_text, host_arch=host_arch)
                 if f"{self.pub.IMAGE_REPOSITORY}@{manifest.digest}" == target:
                     self.emit(
-                        f"安装前复核通过：v{registry.version_text(version)} 现在仍指向"
-                        f"请求里的摘要（{target}）"
+                        f"安装前复核通过：v{version_text} 现在仍指向请求里的摘要（{target}）"
                     )
-                    return
+                    return version_text
         except registry.RegistryError as error:
             raise UpdaterError(
                 EXIT_REJECTED,
@@ -3624,8 +3629,8 @@ class Updater:
         # 某个稳定 tag 此刻指向的那一个"由 registry 现场复核。这一步在任何变更类
         # Docker 调用之前（拉取/备份/迁移都还没开始），只发只读查询
         # （GHCR 的 tags/list + manifest、docker info）。
-        self.assert_target_digest_current(target)
-        self.task = new_task(self.pub, request, target_hex, expected_commit)
+        target_version = self.assert_target_digest_current(target)
+        self.task = new_task(self.pub, request, target_hex, expected_commit, target_version)
         self.persist()
         self.status.write("busy", self.task, force=True)
         options = self.build_options(request, target_hex)

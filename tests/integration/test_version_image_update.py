@@ -899,6 +899,58 @@ async def test_running_task_blocks_and_shows_real_stage(
 
 
 @pytest.mark.parametrize(
+    ("task_target", "latest_digest", "expected"),
+    [
+        ({"digest": TARGET_DIGEST, "version": TARGET_VERSION}, NEXT_DIGEST_HEX, TARGET_VERSION),
+        ({"digest": TARGET_DIGEST, "version": TARGET_VERSION}, TARGET_DIGEST_HEX, TARGET_VERSION),
+        ({"digest": TARGET_DIGEST}, TARGET_DIGEST_HEX, "1.2.0"),
+        ({"digest": TARGET_DIGEST}, NEXT_DIGEST_HEX, None),
+        ({"digest": TARGET_DIGEST, "version": "1.2.0-rc.1"}, NEXT_DIGEST_HEX, None),
+        ({"digest": "latest", "version": TARGET_VERSION}, TARGET_DIGEST_HEX, None),
+    ],
+)
+async def test_stale_running_task_version_does_not_enable_installation(
+    logged_in: TestEnv,
+    tmp_path: Path,
+    task_target: dict[str, str],
+    latest_digest: str,
+    expected: str | None,
+) -> None:
+    base = _configure(logged_in, tmp_path)
+    _write_status(
+        base,
+        state="busy",
+        updated_at=_STALE,
+        task=_task(state="running", stage="prepare", target=task_target),
+        release_check=_release_check(latest={"version": "1.2.0", "digest": latest_digest}),
+    )
+    view = await _view(logged_in)
+    assert view["task"]["version"] == expected
+    if expected is not None:
+        assert f"v{expected}" in view["message"]
+    assert view["state"] == "unknown"
+    assert view["newer"] == []
+    assert view["target"] is None
+    assert view["installable"] is False
+    response = await _post(logged_in)
+    assert response.status_code == 409
+    assert response.json()["error"]["detail"] == "update_in_progress"
+
+
+@pytest.mark.parametrize(
+    ("measured_digest", "expected_version"),
+    [(CURRENT_DIGEST_HEX, CURRENT_VERSION), (OTHER_DIGEST_HEX, None)],
+)
+async def test_finished_legacy_task_requires_matching_measured_digest(
+    logged_in: TestEnv, tmp_path: Path, measured_digest: str, expected_version: str | None
+) -> None:
+    base = _configure(logged_in, tmp_path)
+    _write_status(base, release_check=_release_check(current_digest=measured_digest))
+    view = await _view(logged_in)
+    assert view["task"]["version"] == expected_version
+
+
+@pytest.mark.parametrize(
     "backup",
     [
         _backup(complete=False),
