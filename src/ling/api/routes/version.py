@@ -1571,6 +1571,11 @@ def _image_task_view(raw: object) -> dict[str, object] | None:
     rollback_raw = raw.get("rollback")
     rollback = rollback_raw if isinstance(rollback_raw, dict) else {}
     stage_value = _image_stage(raw.get("stage"))
+    stage_message = None
+    if state == "running" and stage_value is not None:
+        stage_message = IMAGE_STAGE_MESSAGES[stage_value]
+    elif state == "succeeded" and stage_value == "verify":
+        stage_message = "已验证新版本"
     still_on_old = raw.get("still_on_old_version")
     return {
         "request_id": _image_request_id(raw.get("request_id")),
@@ -1578,7 +1583,7 @@ def _image_task_view(raw: object) -> dict[str, object] | None:
         "state": state,
         "state_message": IMAGE_TASK_STATE_MESSAGES[state],
         "stage": stage_value,
-        "stage_message": IMAGE_STAGE_MESSAGES.get(stage_value) if stage_value else None,
+        "stage_message": stage_message,
         "started_at": _image_timestamp(raw.get("started_at")),
         "updated_at": _image_timestamp(raw.get("updated_at")),
         "finished_at": _image_timestamp(raw.get("finished_at")),

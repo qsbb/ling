@@ -3038,6 +3038,9 @@ export function ImageUpdatePanel(props: ImageUpdatePanelProps) {
   const nowMs = props.nowMs ?? Date.now();
   const current = view?.current ?? { version: null, commit: null, digest: null };
   const task = view?.task ?? null;
+  let taskStage = imageUpdateStageLabel(task?.stage);
+  if (task?.state === 'running' && task.stage_message) taskStage = task.stage_message;
+  if (task?.state === 'succeeded' && task.stage === 'verify') taskStage = '已验证新版本';
   const progressKnown = task !== null && (
     ['succeeded', 'queued', 'pending'].includes(task.state) ||
     (
@@ -3262,7 +3265,9 @@ export function ImageUpdatePanel(props: ImageUpdatePanelProps) {
           ) : (
             <p className="update-progress__note">阶段信息未知，无法显示具体进度。</p>
           )}
-          <p className="update-progress__note">进度按任务阶段显示，镜像下载阶段暂不提供百分比。</p>
+          {activity === 'running' && task.stage === 'prepare' ? (
+            <p className="update-progress__note">镜像下载阶段暂不提供百分比。</p>
+          ) : null}
           <dl className="about-facts about-facts--tight">
             <dt>任务状态</dt>
             <dd>
@@ -3270,7 +3275,7 @@ export function ImageUpdatePanel(props: ImageUpdatePanelProps) {
               {task.state ? <span className="about-facts__muted">（{task.state}）</span> : null}
             </dd>
             <dt>阶段</dt>
-            <dd>{task.stage_message ?? imageUpdateStageLabel(task.stage)}</dd>
+            <dd>{taskStage}</dd>
             <dt>下载方式</dt>
             <dd data-testid="image-update-task-source">
               {imageDownloadSourceLabel(task.download_source)}
@@ -3439,7 +3444,7 @@ export function ImageUpdatePanel(props: ImageUpdatePanelProps) {
                 <>
                   {task.state_message ?? imageUpdateTaskStateText(task.state)}
                   {task.state ? <span className="about-facts__muted">（{task.state}）</span> : null}
-                  {` · 阶段 ${imageUpdateStageLabel(task.stage)}`}
+                  {` · 阶段 ${taskStage}`}
                   {` · 下载方式 ${imageDownloadSourceLabel(task.download_source)}`}
                   {task.failed_code === null ? null : (
                     <>
