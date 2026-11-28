@@ -278,6 +278,9 @@ async def apply_source_forget(
     await _delete_memory_derivatives(session, assertion_ids, episode_ids)
     await session.execute(delete(MemoryRow).where(MemoryRow.id.in_(assertion_ids)))
     await session.execute(delete(MemoryEpisode).where(MemoryEpisode.id.in_(episode_ids)))
+    from ling.domains.memory.graph import clear_memory_graph
+
+    await clear_memory_graph(session, subject_id=subject_id)
     await session.execute(delete(RelationshipPreference).where(
         RelationshipPreference.subject_id == subject_id, RelationshipPreference.source_message_id == message_id,
     ))

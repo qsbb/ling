@@ -1,0 +1,106 @@
+"""Read and rebuild the source-grounded memory graph."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+
+from fastapi import APIRouter, Query
+from pydantic import BaseModel, Field
+
+from ling.api.deps import CurrentAuth, DbSession
+from ling.api.errors import LingError
+from ling.api.guards import OwnerWrite
+from ling.contracts.v1 import ErrorCode
+from ling.domains.memory.graph import (
+    build_memory_graph,
+    read_event,
+    read_graph,
+    read_theme,
+)
+
+router = APIRouter(prefix="/memory/graph", tags=["memory"])
+
+
+class GraphRebuildBody(BaseModel):
+    max_sources: int = Field(default=10_000, ge=1, le=10_000)
+
+
+def _validate_range(from_at: datetime | None, to_at: datetime | None) -> None:
+    normalized_from = (
+        from_at.replace(tzinfo=UTC) if from_at is not None and from_at.tzinfo is None else from_at
+    )
+    normalized_to = (
+        to_at.replace(tzinfo=UTC) if to_at is not None and to_at.tzinfo is None else to_at
+    )
+    if normalized_from is not None and normalized_to is not None and normalized_from >= normalized_to:
+        raise LingError(
+            ErrorCode.invalid_request,
+            "from_at 必须早于 to_at",
+            status_code=422,
+            field="from_at",
+        )
+
+
+@router.get("")
+async def graph(
+    auth: CurrentAuth,
+    session: DbSession,
+    from_at: datetime | None = Query(default=None),
+    to_at: datetime | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+) -> dict:
+    """Return period themes and independent event nodes for the star map.
+
+    The response intentionally keeps sources one level deeper. The event and
+    theme detail routes re-check the source visibility at read time, so a source
+    retraction takes effect before the next nightly rebuild.
+    """
+    _validate_range(from_at, to_at)
+    return await read_graph(
+        session,
+        subject_id=auth.user.subject_id,
+        from_at=from_at,
+        to_at=to_at,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.get("/events/{event_id}")
+async def event(event_id: str, auth: CurrentAuth, session: DbSession) -> dict:
+    result = await read_event(session, subject_id=auth.user.subject_id, event_id=event_id)
+    if result is None:
+        raise LingError(ErrorCode.not_found, "这件往事暂时不可用", status_code=404)
+    return result
+
+
+@router.get("/themes/{theme_id}")
+async def theme(theme_id: str, auth: CurrentAuth, session: DbSession) -> dict:
+    result = await read_theme(session, subject_id=auth.user.subject_id, theme_id=theme_id)
+    if result is None:
+        raise LingError(ErrorCode.not_found, "这段时期概括暂时不可用", status_code=404)
+    return result
+
+
+@router.post("/rebuild")
+async def rebuild(
+    body: GraphRebuildBody,
+    auth: OwnerWrite,
+    session: DbSession,
+) -> dict:
+    """Synchronously rebuild the derived graph for the logged-in subject."""
+    result = await build_memory_graph(
+        session,
+        subject_id=auth.user.subject_id,
+        max_sources=body.max_sources,
+    )
+    return {
+        "graph_version": "memory-graph-v1",
+        "state": "ready" if result.events else "empty",
+        "events": result.events,
+        "themes": result.themes,
+        "sources": result.sources,
+        "skipped_sources": result.skipped_sources,
+        "built_at": result.built_at.isoformat(),
+    }

@@ -6174,6 +6174,30 @@ async def handle_memory_consolidate(payload: dict) -> None:
         outcome.rows_archived,
         outcome.already_done,
     )
+    # 星图是可丢弃的派生投影。和睡眠整理分开提交，图谱失败不会把本晚的
+    # 记忆整理回滚，也不会让下一次重试重复归档。重建本身按主体幂等，
+    # 所以每晚都会顺手清掉已经撤回/归档的来源节点。
+    try:
+        from ling.domains.memory.graph import build_memory_graph
+
+        async with session_scope() as session:
+            graph_result = await build_memory_graph(
+                session,
+                subject_id=subject_id,
+            )
+        logger.info(
+            "记忆星图重建 subject=%s events=%d themes=%d sources=%d",
+            subject_id,
+            graph_result.events,
+            graph_result.themes,
+            graph_result.sources,
+        )
+    except Exception as exc:  # noqa: BLE001 - 派生投影失败不影响主整理
+        logger.warning(
+            "记忆星图重建失败 subject=%s error=%s",
+            subject_id,
+            type(exc).__name__,
+        )
 
 
 @handler("sleep.settle")

@@ -474,6 +474,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         health,
         manage,
         media,
+        memory_graph,
         memory_import,
         onebot,
         ops,
@@ -526,6 +527,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     from ling.api.routes import live, transcriptions
     app.include_router(live.router, prefix="/v1")
     app.include_router(memory_import.router, prefix="/v1")
+    app.include_router(memory_graph.router, prefix="/v1")
     app.include_router(transcriptions.router, prefix="/v1")
     # 主动撤回自己发的消息（破坏性动作，独立路由与独立授权边界）
     app.include_router(recall_routes.router, prefix="/v1")

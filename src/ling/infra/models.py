@@ -31,6 +31,7 @@ from sqlalchemy import (
     ForeignKeyConstraint,
     Index,
     Integer,
+    PrimaryKeyConstraint,
     String,
     Text,
     UniqueConstraint,
@@ -1797,6 +1798,111 @@ class MemoryEpisode(Base, TimestampMixin):
     )
 
 
+class MemoryGraphEventRow(Base, TimestampMixin):
+    """一个由来源记录组成的可展开事件节点。
+
+    这张表只保存**来源编排**，不把推测写成新的事实。`summary` 是从仍然
+    可用的情节/记忆文本拼出的短句，`summary_origin` 记录它没有经过模型推理。
+    来源失效时，重建任务会移除对应节点；原始记忆表仍是唯一事实来源。
+    """
+
+    __tablename__ = "memory_graph_events"
+    __table_args__ = (
+        UniqueConstraint("subject_id", "dedupe_key", name="uq_memory_graph_events_dedupe"),
+        Index("ix_memory_graph_events_subject_time", "subject_id", "occurred_start"),
+        Index("ix_memory_graph_events_subject_state", "subject_id", "state"),
+        CheckConstraint(
+            "state IN ('active', 'invalidated')",
+            name="ck_memory_graph_events_state",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    subject_id: Mapped[str] = mapped_column(String(64), index=True)
+    summary: Mapped[str] = mapped_column(Text)
+    summary_origin: Mapped[str] = mapped_column(
+        String(32), default="source_compilation", server_default="source_compilation"
+    )
+    visibility: Mapped[str] = mapped_column(String(32))
+    source_visibility: Mapped[str] = mapped_column(String(32), index=True)
+    source_window_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    occurred_start: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    occurred_end: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    source_event_ids: Mapped[list] = mapped_column(
+        JSON, default=list, server_default=text("'[]'::json")
+    )
+    confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    dedupe_key: Mapped[str] = mapped_column(String(128))
+    state: Mapped[str] = mapped_column(String(16), default="active", server_default="active")
+    invalidated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class MemoryGraphEventSourceRow(Base):
+    """事件节点到原始记忆/情节的有序边。"""
+
+    __tablename__ = "memory_graph_event_sources"
+    __table_args__ = (
+        PrimaryKeyConstraint("event_id", "source_kind", "source_id"),
+        Index("ix_memory_graph_event_sources_source", "source_kind", "source_id"),
+    )
+
+    event_id: Mapped[str] = mapped_column(
+        ForeignKey("memory_graph_events.id", ondelete="CASCADE"),
+    )
+    source_kind: Mapped[str] = mapped_column(String(16))
+    source_id: Mapped[str] = mapped_column(String(64))
+    position: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+
+
+class MemoryGraphThemeRow(Base, TimestampMixin):
+    """由多个独立事件共同支撑的时期主题节点。"""
+
+    __tablename__ = "memory_graph_themes"
+    __table_args__ = (
+        UniqueConstraint("subject_id", "dedupe_key", name="uq_memory_graph_themes_dedupe"),
+        Index("ix_memory_graph_themes_subject_time", "subject_id", "period_start"),
+        CheckConstraint(
+            "state IN ('active', 'invalidated')",
+            name="ck_memory_graph_themes_state",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    subject_id: Mapped[str] = mapped_column(String(64), index=True)
+    summary: Mapped[str] = mapped_column(Text)
+    summary_origin: Mapped[str] = mapped_column(
+        String(32), default="topic_compilation", server_default="topic_compilation"
+    )
+    visibility: Mapped[str] = mapped_column(String(32))
+    source_visibility: Mapped[str] = mapped_column(String(32), index=True)
+    source_window_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    period_start: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    period_end: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    topic_terms: Mapped[list] = mapped_column(JSON, default=list, server_default=text("'[]'::json"))
+    confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    dedupe_key: Mapped[str] = mapped_column(String(128))
+    state: Mapped[str] = mapped_column(String(16), default="active", server_default="active")
+    invalidated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class MemoryGraphThemeMemberRow(Base):
+    """时期主题到独立事件节点的边。"""
+
+    __tablename__ = "memory_graph_theme_members"
+    __table_args__ = (
+        PrimaryKeyConstraint("theme_id", "event_id"),
+        Index("ix_memory_graph_theme_members_event", "event_id"),
+    )
+
+    theme_id: Mapped[str] = mapped_column(
+        ForeignKey("memory_graph_themes.id", ondelete="CASCADE"),
+    )
+    event_id: Mapped[str] = mapped_column(
+        ForeignKey("memory_graph_events.id", ondelete="CASCADE"),
+    )
+    position: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+
+
 class SharedArrangement(Base):
     __tablename__ = "shared_arrangements"
 
@@ -3428,6 +3534,10 @@ __all__ = [
     "GoalRow",
     "KnowledgeItem",
     "MemoryEpisode",
+    "MemoryGraphEventRow",
+    "MemoryGraphEventSourceRow",
+    "MemoryGraphThemeRow",
+    "MemoryGraphThemeMemberRow",
     "MemoryRetrievalLog",
     "MemoryRow",
     "ProactiveOpportunity",

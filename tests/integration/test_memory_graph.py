@@ -1,0 +1,262 @@
+"""Acceptance tests for the source-grounded memory star-map projection."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from sqlalchemy import select, update
+
+from ling.domains.conversation.service import ConversationService
+from ling.domains.memory.graph import (
+    _event_groups,
+    _Source,
+    build_memory_graph,
+    read_event,
+    read_graph,
+    read_theme,
+)
+from ling.infra.db import session_scope
+from ling.infra.models import MemoryEpisode, MemoryGraphEventRow, MemoryRow
+from tests.integration.conftest import TestEnv
+
+pytestmark = pytest.mark.asyncio
+
+
+async def test_event_grouping_follows_explicit_previous_message_link() -> None:
+    moment = datetime(2026, 11, 12, 12, tzinfo=UTC)
+    sources = [
+        _Source(
+            kind="episode", id="ep_previous", subject_id="subject", text="前一条消息的往事",
+            visibility="subject_private", source_visibility="subject_private",
+            source_window_id="window-a", occurred_at=moment, source_event_ids=(),
+            source_message_id="message-a", previous_message_id=None, confidence=None,
+            origin="user_statement",
+        ),
+        _Source(
+            kind="episode", id="ep_following", subject_id="subject", text="接着发生的往事",
+            visibility="subject_private", source_visibility="subject_private",
+            source_window_id="window-a", occurred_at=moment + timedelta(minutes=2),
+            source_event_ids=(), source_message_id="message-b", previous_message_id="message-a",
+            confidence=None, origin="user_statement",
+        ),
+        _Source(
+            kind="episode", id="ep_other_window", subject_id="subject", text="另一窗口的对话",
+            visibility="subject_private", source_visibility="subject_private",
+            source_window_id="window-b", occurred_at=moment + timedelta(minutes=3),
+            source_event_ids=(), source_message_id="message-c", previous_message_id="message-a",
+            confidence=None, origin="user_statement",
+        ),
+    ]
+
+    groups = _event_groups(sources)
+
+    assert sorted(sorted(source.id for source in group) for group in groups) == [
+        ["ep_following", "ep_previous"],
+        ["ep_other_window"],
+    ]
+
+
+async def _seed_sources(subject_id: str) -> tuple[str, str, str, str]:
+    moment = datetime(2026, 11, 12, 12, tzinfo=UTC)
+    async with session_scope() as session:
+        # 两条复述共享同一个明确的 turn/message 来源，只能占一个事件节点。
+        session.add_all([
+            MemoryEpisode(
+                id="ep_graph_same_1", subject_id=subject_id, window_id="window-private",
+                turn_id="turn-graph-same-1", source_visibility="subject_private",
+                summary="更新后预设加载失败，大家一起排查配置问题。", origin="user_statement",
+                visibility="subject_private", source_event_ids=["turn:shared", "message:shared"],
+                occurred_at=moment,
+            ),
+            MemoryEpisode(
+                id="ep_graph_same_2", subject_id=subject_id, window_id="window-private",
+                turn_id="turn-graph-same-2", source_visibility="subject_private",
+                summary="换回旧预设后恢复。", origin="user_statement",
+                visibility="subject_private", source_event_ids=["turn:shared", "message:shared"],
+                occurred_at=moment + timedelta(minutes=4),
+            ),
+            # 这是另一件独立的事。它与上面的主题相近，应该形成主题但不能合成事件。
+            MemoryEpisode(
+                id="ep_graph_other", subject_id=subject_id, window_id="window-private",
+                turn_id="turn-graph-other", source_visibility="subject_private",
+                summary="后来又整理了预设配置备份方式。", origin="user_statement",
+                visibility="subject_private", source_event_ids=["turn:other", "message:other"],
+                occurred_at=moment + timedelta(days=2),
+            ),
+            # 没有共同主题的独立事件，作为星图中的单独分支。
+            MemoryEpisode(
+                id="ep_graph_unrelated", subject_id=subject_id, window_id="window-private",
+                turn_id="turn-graph-unrelated", source_visibility="subject_private",
+                summary="周末去公园散步。", origin="user_statement",
+                visibility="subject_private", source_event_ids=["turn:unrelated"],
+                occurred_at=moment + timedelta(days=3),
+            ),
+        ])
+    return "ep_graph_same_1", "ep_graph_same_2", "ep_graph_other", "ep_graph_unrelated"
+
+
+async def test_graph_keeps_event_boundaries_and_builds_period_theme(logged_in: TestEnv) -> None:
+    first, _same, other, unrelated = await _seed_sources(logged_in.subject_id)
+
+    async with session_scope() as session:
+        result = await build_memory_graph(session, subject_id=logged_in.subject_id)
+    assert result.events == 3
+    assert result.sources == 4
+    assert result.themes == 1
+
+    async with session_scope() as session:
+        graph = await read_graph(session, subject_id=logged_in.subject_id, limit=20)
+        theme = next(item for item in graph["themes"])
+        detail = await read_theme(session, subject_id=logged_in.subject_id, theme_id=theme["id"])
+
+    assert len(graph["events"]) == 3
+    same_event = next(item for item in graph["events"] if first in item["source_ids"])
+    assert same_event["source_count"] == 2
+    theme_events = (detail or {"events": []})["events"]
+    assert any(other in item["source_ids"] for item in theme_events)
+    assert all(unrelated not in item["source_ids"] for item in theme_events)
+    assert len(theme["event_ids"]) == 2
+    assert theme["summary_origin"] == "topic_compilation"
+
+
+async def test_graph_rebuild_is_idempotent_and_revoked_sources_leave_no_node(
+    logged_in: TestEnv,
+) -> None:
+    first, second_source, _other, _unrelated = await _seed_sources(logged_in.subject_id)
+    async with session_scope() as session:
+        first_result = await build_memory_graph(session, subject_id=logged_in.subject_id)
+    async with session_scope() as session:
+        second_result = await build_memory_graph(session, subject_id=logged_in.subject_id)
+        rows = list(await session.scalars(select(MemoryGraphEventRow)))
+    assert second_result.events == first_result.events
+    assert second_result.themes == first_result.themes
+    assert len(rows) == first_result.events
+
+    async with session_scope() as session:
+        await session.execute(update(MemoryEpisode).where(MemoryEpisode.id == first).values(archived_at=datetime.now(UTC)))
+
+    async with session_scope() as session:
+        graph = await read_graph(session, subject_id=logged_in.subject_id, limit=20)
+        # The derived row may still exist until the nightly rebuild, but the read
+        # path must re-check source availability immediately.
+        assert all(first not in item["source_ids"] for item in graph["events"])
+        same_event = next(item for item in graph["events"] if second_source in item["source_ids"])
+        assert "更新后预设加载失败" not in same_event["summary"]
+        assert "换回旧预设后恢复" in same_event["summary"]
+        assert all(len(theme["event_ids"]) >= 2 for theme in graph["themes"])
+        assert await read_event(session, subject_id=logged_in.subject_id, event_id="does-not-exist") is None
+
+
+async def test_graph_excludes_expired_memory_sources(logged_in: TestEnv) -> None:
+    now = datetime(2026, 11, 18, 12, tzinfo=UTC)
+    async with session_scope() as session:
+        session.add(MemoryRow(
+            id="memory_graph_expired",
+            subject_id=logged_in.subject_id,
+            kind="assertion",
+            text="这条记忆已经超过保留期限。",
+            origin="user_statement",
+            visibility="subject_private",
+            source_visibility="subject_private",
+            source_window_id="window-private",
+            source_event_ids=["turn:memory-graph-expired"],
+            valid_from=now - timedelta(days=10),
+            valid_until=now - timedelta(seconds=1),
+        ))
+
+    async with session_scope() as session:
+        result = await build_memory_graph(session, subject_id=logged_in.subject_id, now=now)
+        graph = await read_graph(session, subject_id=logged_in.subject_id, limit=20)
+
+    assert result.sources == 0
+    assert result.events == 0
+    assert graph["events"] == []
+    assert graph["total_events"] == 0
+
+
+async def test_window_scoped_themes_stay_within_their_source_window(logged_in: TestEnv) -> None:
+    moment = datetime(2026, 11, 12, 12, tzinfo=UTC)
+    async with session_scope() as session:
+        for window_id in ("window-a", "window-b"):
+            for suffix, day in (("first", 1), ("second", 3)):
+                session.add(MemoryEpisode(
+                    id=f"ep_{window_id}_{suffix}",
+                    subject_id=logged_in.subject_id,
+                    window_id=window_id,
+                    turn_id=f"turn_{window_id}_{suffix}",
+                    source_visibility="window_private",
+                    summary=f"预设配置备份记录了第 {day} 天的调整。",
+                    origin="user_statement",
+                    visibility="window_private",
+                    source_event_ids=[f"turn:{window_id}:{suffix}"],
+                    occurred_at=moment + timedelta(days=day),
+                ))
+
+    async with session_scope() as session:
+        result = await build_memory_graph(session, subject_id=logged_in.subject_id)
+        graph = await read_graph(session, subject_id=logged_in.subject_id, limit=1)
+
+    assert result.themes == 2
+    assert len(graph["events"]) == 1
+    assert len(graph["themes"]) == 2
+    assert {theme["source_window_id"] for theme in graph["themes"]} == {"window-a", "window-b"}
+    assert all(len(theme["event_ids"]) == 2 for theme in graph["themes"])
+
+
+async def test_forgetting_a_source_removes_its_graph_projection(logged_in: TestEnv) -> None:
+    response = await logged_in.client.post("/v1/sessions", json={"title": "星图遗忘测试"})
+    assert response.status_code == 201, response.text
+    window_id = response.json()["session_id"]
+    async with session_scope() as session:
+        message = await ConversationService(session).add_message(
+            window_id,
+            role="user",
+            text="这条往事随后会被明确遗忘。",
+            turn_id="turn_graph_forget",
+            sender_subject_id=logged_in.subject_id,
+        )
+        session.add(MemoryEpisode(
+            id="ep_graph_forget",
+            subject_id=logged_in.subject_id,
+            window_id=window_id,
+            turn_id="turn_graph_forget",
+            source_visibility="subject_private",
+            summary="这条往事随后会被明确遗忘。",
+            origin="user_statement",
+            visibility="subject_private",
+            source_event_ids=[f"message:{message.message_id}"],
+            source_message_id=message.message_id,
+            occurred_at=datetime.now(UTC),
+        ))
+
+    async with session_scope() as session:
+        result = await build_memory_graph(session, subject_id=logged_in.subject_id)
+    assert result.events == 1
+
+    forgotten = await logged_in.client.post("/v1/memory/ep_graph_forget/forget")
+    assert forgotten.status_code == 200, forgotten.text
+    assert forgotten.json()["forgotten"] is True
+
+    async with session_scope() as session:
+        graph = await read_graph(session, subject_id=logged_in.subject_id, limit=20)
+        rows = list(await session.scalars(select(MemoryGraphEventRow)))
+    assert graph["events"] == []
+    assert rows == []
+
+
+async def test_graph_api_rebuild_and_read(logged_in: TestEnv) -> None:
+    await _seed_sources(logged_in.subject_id)
+    rebuild = await logged_in.client.post("/v1/memory/graph/rebuild", json={})
+    assert rebuild.status_code == 200, rebuild.text
+    assert rebuild.json()["events"] == 3
+
+    response = await logged_in.client.get("/v1/memory/graph", params={"limit": 20})
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["graph_version"] == "memory-graph-v1"
+    assert len(payload["events"]) == 3
+    event_id = payload["events"][0]["id"]
+    detail = await logged_in.client.get(f"/v1/memory/graph/events/{event_id}")
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["sources"]

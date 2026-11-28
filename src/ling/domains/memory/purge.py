@@ -395,6 +395,10 @@ async def purge_subject(
         )
         result.episodes_deleted = int(getattr(episodes, "rowcount", 0) or 0)
 
+        from ling.domains.memory.graph import clear_memory_graph
+
+        await clear_memory_graph(session, subject_id=subject_id)
+
         await session.execute(delete(SharedArrangement).where(
             SharedArrangement.id.in_(select(SharedArrangementEvidence.arrangement_id).where(
                 SharedArrangementEvidence.subject_id == subject_id,
