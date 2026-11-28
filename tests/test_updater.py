@@ -181,6 +181,7 @@ import os
 import pathlib
 import subprocess
 import sys
+import time
 
 STATE = pathlib.Path(os.environ["STUB_STATE"])
 CALL_LOG = pathlib.Path(os.environ["CALL_LOG"])
@@ -634,6 +635,7 @@ if subcommand == "config":
     sys.exit(0)
 
 if subcommand == "pull":
+    time.sleep(float(os.environ.get("STUB_PULL_DELAY", "0")))
     sys.exit(int(os.environ.get("STUB_PULL_EXIT", "0")))
 
 if subcommand == "stop":
@@ -1743,7 +1745,9 @@ class _Failure:
         ("failed_after_migration", "env_update", True, "env_write_failed"),
         # 迁移之前的失败照旧。
         ("failed_preflight", "compose_ports", False, "preflight_failed"),
-        ("failed_pull", "pull", False, "pull_failed"),
+        ("failed_pull", "pull", False, "pull_command_failed"),
+        ("failed_pull", "target_head", False, "migration_preflight_failed"),
+        ("failed_pull", "migration_chain", False, "migration_preflight_failed"),
         ("failed_backup", "backup_manifest", False, "backup_failed"),
     ],
 )
@@ -2184,7 +2188,7 @@ def test_not_migrated_failure_claims_old_version_only_when_measured(ws: Workspac
     assert calls_with(ws, "docker ps --filter publish=")
     status = ws.status()
     assert status["task"]["still_on_old_version"] is True
-    assert status["task"]["failure"]["code"] == "pull_failed"
+    assert status["task"]["failure"]["code"] == "pull_command_failed"
 
 
 def test_not_migrated_failure_without_measured_old_service_is_not_claimed(
@@ -2214,7 +2218,28 @@ def test_unmeasured_old_service_never_reports_still_on_old_version(ws: Workspace
     assert task["state"] == "failed_not_started"
     assert task["still_on_old_version"] is False
     assert ws.status()["task"]["still_on_old_version"] is False
-    assert ws.status()["task"]["failure"]["code"] == "pull_failed"
+    assert ws.status()["task"]["failure"]["code"] == "pull_command_failed"
+
+
+@pytest.mark.parametrize(
+    ("env", "failure_code"),
+    [
+        ({"STUB_PULL_DELAY": "30"}, "pull_timeout"),
+        ({"STUB_PULL_EXIT": "124"}, "pull_command_failed"),
+    ],
+)
+def test_pull_deadline_is_distinct_from_exit_124(
+    ws: Workspace, env: dict[str, str], failure_code: str
+) -> None:
+    write_request(ws)
+    result = run_updater(ws, env=env, extra=["--backup-timeout", "2"])
+    assert result.returncode == 14, (result.stdout, result.stderr)
+    task = ws.status()["task"]
+    assert task["failure"]["code"] == failure_code
+    assert task["state"] == "failed_not_started"
+    assert task["still_on_old_version"] is True
+    assert task["migration"]["attempted"] is False
+    assert not [line for line in ws.compose_calls() if " stop " in line or " up " in line]
 
 
 def test_updater_stops_api_and_worker_before_backup(ws: Workspace) -> None:

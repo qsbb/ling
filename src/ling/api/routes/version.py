@@ -1042,7 +1042,12 @@ IMAGE_FAILURE_MESSAGES: dict[str, str] = {
     "expected_current_mismatch": "当前运行 digest/提交与请求的期望当前值不一致，未执行任何操作",
     "preflight_failed": "预检未通过，未做任何变更",
     "maintenance_gate_failed": "维护门禁的临时 compose 未通过校验，未做任何变更",
-    "pull_failed": "拉取镜像或镜像身份复核失败，未进入迁移",
+    # 旧更新器把下载与预检故障合并到这一项。
+    "pull_failed": "镜像下载或预检失败，未进入迁移",
+    "pull_command_failed": "下载目标镜像失败，未进入迁移",
+    "pull_timeout": "下载目标镜像超时，未进入迁移",
+    "image_verification_failed": "目标镜像复核未通过，未进入迁移",
+    "migration_preflight_failed": "目标镜像的数据库迁移预检未通过，未执行迁移",
     "backup_failed": "一致备份未通过校验，未执行迁移",
     "migration_failed": "迁移失败或迁移后版本不匹配，未启动新 API",
     "switch_failed": "已迁移：目标版本启动或验证失败，更新未完成，需要维护处理",

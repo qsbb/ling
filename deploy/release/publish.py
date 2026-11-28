@@ -436,6 +436,7 @@ class Result:
     returncode: int
     stdout: str
     stderr: str
+    timed_out: bool = False
 
 
 class Runner:
@@ -466,7 +467,7 @@ class Runner:
         except subprocess.TimeoutExpired as exc:
             stdout = exc.stdout if isinstance(exc.stdout, str) else ""
             stderr = exc.stderr if isinstance(exc.stderr, str) else ""
-            return Result(tuple(argv), 124, stdout, stderr + f"\n超时（{timeout}s）")
+            return Result(tuple(argv), 124, stdout, stderr + f"\n超时（{timeout}s）", timed_out=True)
         if proc.returncode != 0:
             detail = proc.stderr or proc.stdout
             if detail.strip():
@@ -484,6 +485,7 @@ class PublishError(Exception):
         next_actions: Sequence[str] = (),
         *,
         after_migration: bool = False,
+        timed_out: bool = False,
     ) -> None:
         super().__init__(message)
         self.exit_code = exit_code
@@ -492,6 +494,7 @@ class PublishError(Exception):
         self.message = message
         self.next_actions = list(next_actions)
         self.after_migration = after_migration
+        self.timed_out = timed_out
 
 
 @dataclass
@@ -1343,6 +1346,7 @@ class Context:
                 f"{message}（rc={result.returncode}）" + (f"：{detail}" if detail else ""),
                 next_actions,
                 after_migration=after_migration,
+                timed_out=result.timed_out,
             )
         return result
 

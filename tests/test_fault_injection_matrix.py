@@ -256,7 +256,7 @@ def test_01_updater_pull_failure_is_failed_not_started_without_success(
     assert result.returncode == 14, (result.stdout, result.stderr)
     task = updater_ws.task()
     _assert_task_failure(task, state="failed_not_started")
-    assert task["failure"]["code"] == "pull_failed"
+    assert task["failure"]["code"] == "pull_command_failed"
     assert task["migration"]["attempted"] is False
     assert task["backup"]["complete"] is False
     # 没有进入维护：没有 stop、没有备份脚本、没有迁移、没有起新容器。
@@ -413,7 +413,7 @@ def test_03_updater_rejects_env_commit_not_matching_oci_revision(
     assert result.returncode == 14, (result.stdout, result.stderr)
     task = updater_ws.task()
     _assert_task_failure(task, state="failed_not_started")
-    assert task["failure"]["code"] == "pull_failed"
+    assert task["failure"]["code"] == "image_verification_failed"
     assert task["failure"]["stage"] == "updater_self_check"
     assert [line for line in updater_ws.calls() if line.startswith("backup ")] == []
     assert _compose(updater_ws, "run") == []
@@ -441,7 +441,7 @@ def test_03_updater_self_check_is_observably_distinct_from_publish_fallback(
     assert result.returncode == 14, (result.stdout, result.stderr)
     assert "更新器复核" in result.stderr, result.stderr
     task = updater_ws.task()
-    assert task["failure"]["code"] == "pull_failed"
+    assert task["failure"]["code"] == "image_verification_failed"
     assert task["failure"]["stage"] == "updater_self_check", task["failure"]
     assert updater_ws.status()["task"]["failure"]["stage"] == "updater_self_check"
     # 没有进入任何会改变服务/数据的阶段。

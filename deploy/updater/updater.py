@@ -535,7 +535,11 @@ FAILURE_TEXT = {
     # 码，先加在这里只会把一条跨侧一致性用例打红。API 侧落地这两个码时，两边一起加。
     "preflight_failed": "预检未通过，未做任何变更",
     "maintenance_gate_failed": "维护门禁的临时 compose 未通过校验，未做任何变更",
-    "pull_failed": "拉取镜像或镜像身份复核失败，未进入迁移",
+    "pull_failed": "镜像下载或预检失败，未进入迁移",
+    "pull_command_failed": "下载目标镜像失败，未进入迁移",
+    "pull_timeout": "下载目标镜像超时，未进入迁移",
+    "image_verification_failed": "目标镜像复核未通过，未进入迁移",
+    "migration_preflight_failed": "目标镜像的数据库迁移预检未通过，未执行迁移",
     "backup_failed": "一致备份未通过校验，未执行迁移",
     "migration_failed": "迁移失败或迁移后版本不匹配，未启动新 API",
     "switch_failed": "已迁移：目标版本启动或验证失败，更新未完成，需要维护处理",
@@ -3093,11 +3097,8 @@ class _UpdaterContextMixin:
         """更新器**自己**的复核：不依赖页面/请求/Release 正文的任何字段。
 
         失败统一标 ``step="updater_self_check"``：发布脚本 ``publish.py`` 的
-        ``verify_target_image_identity`` 是同一口径的**第二份**检查（更新器复用
-        它的 Context），但两者的失败阶段必须可区分——否则删掉这一份，测试仍会
-        被 publish 的同源副本兜住，看起来是绿的。``failure_code`` 仍按
-        ``failed_pull`` 归到 ``pull_failed``（网页文案不变），只有 ``stage``
-        不同，供测试/排查判断到底是哪一层拒绝的。
+        ``verify_target_image_identity`` 是同一口径的第二份检查。两者的私有阶段
+        分开记录，公开状态统一报告镜像复核失败。
         """
         pub = self.pub
         arch = image.get("Architecture")
@@ -4168,6 +4169,19 @@ def failure_code(error: Any) -> str:
         return "maintenance_gate_failed"
     if step == "expected_current":
         return "expected_current_mismatch"
+    if status == "failed_pull":
+        if step == "pull":
+            return "pull_timeout" if getattr(error, "timed_out", False) else "pull_command_failed"
+        if step in {
+            "image_inspect",
+            "updater_self_check",
+            "image_commit",
+            "image_digest",
+            "image_platform",
+        }:
+            return "image_verification_failed"
+        if step in {"target_head", "migration_chain"}:
+            return "migration_preflight_failed"
     return {
         "failed_request": "expected_current_mismatch",
         "failed_usage": "request_rejected",
