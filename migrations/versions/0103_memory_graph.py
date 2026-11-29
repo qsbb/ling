@@ -3,7 +3,6 @@
 import sqlalchemy as sa
 from alembic import op
 
-
 revision = "0103_memory_graph"
 down_revision = "0102_memory_continuity_merge"
 branch_labels = None
