@@ -85,7 +85,8 @@
   border-radius: var(--radius-lg);
   background: var(--paper-raised);
   box-shadow: var(--shadow-card);
-  overflow: hidden;
+  overflow: clip;
+  flex-shrink: 0;
 }
 
 .ep-register__toggle {

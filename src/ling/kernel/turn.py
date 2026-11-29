@@ -1101,6 +1101,7 @@ class TurnCoordinator:
                 compiled = await ContextCompiler(
                     session,
                     actor_id=self._actor_id,
+                    data_dir=settings.data_dir,
                     persona_id=persona_id,
                     memory_policy=config.memory,
                     # 嵌入/重排的绑定也随这一轮快照走：同一轮内的检索不该

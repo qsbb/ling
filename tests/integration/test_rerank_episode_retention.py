@@ -55,11 +55,13 @@ class RecordingReranker:
         self.calls += 1
         self.documents = list(documents)
         pairs: list[tuple[int, float]] = []
+        assertion_scored = False
         for i, doc in enumerate(documents):
             if EPISODE_MARK in doc:
                 pairs.append((i, 0.5))
-            elif i == 0:
+            elif not assertion_scored:
                 pairs.append((i, 0.6))
+                assertion_scored = True
             else:
                 pairs.append((i, 0.02))
         pairs.sort(key=lambda p: -p[1])

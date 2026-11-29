@@ -79,6 +79,35 @@ import type {
   MemoryGraphRebuildResponse,
   MemoryGraphResponse,
   MemoryGraphThemeDetail,
+  MemoryRecallDebugRequest,
+  MemoryRecallDebugResponse,
+  MemoryConflictsResponse,
+  MemoryConflictResolveRequest,
+  MemoryConflictResolveResponse,
+  KnowledgeListResponse,
+  KnowledgeItemRecord,
+  KnowledgeCreateRequest,
+  KnowledgeImportRequest,
+  KnowledgeImportResponse,
+  KnowledgeUpdateRequest,
+  McpProbeResponse,
+  McpServerRecord,
+  McpServersResponse,
+  McpToolGrant,
+  StickerFrequency,
+  StickerRecord,
+  StickersStateResponse,
+  WorldRealityResponse,
+  LocationConfig,
+  DiaryListResponse,
+  DiaryEntryRecord,
+  CreativeListResponse,
+  CreativeDraftRecord,
+  TurnTelemetryResponse,
+  OpenLoopRecord,
+  LivingStrataResponse,
+  LivingStateResponse,
+  UnsentDraftRecord,
   LogQuery,
   LogsResponse,
   RecallProposal,
@@ -1903,6 +1932,274 @@ export const api = {
   /** 撤销授权，返回撤销后的那份（`decision: "revoked"`）。 */
   revokeDesktopActivity(): Promise<DesktopActivityStatus> {
     return request<DesktopActivityStatus>('/v1/desktop/autonomy', { method: 'DELETE' });
+  },
+
+  /** `POST /v1/memory/recall-debug`：只读记忆召回透视（零副作用）。 */
+  debugMemoryRecall(
+    body: MemoryRecallDebugRequest,
+    signal?: AbortSignal,
+  ): Promise<MemoryRecallDebugResponse> {
+    return request<MemoryRecallDebugResponse>('/v1/memory/recall-debug', {
+      ...jsonInit('POST', body),
+      cache: 'no-store',
+      ...(signal ? { signal } : {}),
+    });
+  },
+
+  /** `GET /v1/memory/conflicts`：列出待确认的现行记忆冲突簇。 */
+  listMemoryConflicts(signal?: AbortSignal): Promise<MemoryConflictsResponse> {
+    return request<MemoryConflictsResponse>('/v1/memory/conflicts', {
+      cache: 'no-store',
+      ...(signal ? { signal } : {}),
+    });
+  },
+
+  /** `POST /v1/memory/conflicts/resolve`：一键裁决一组冲突记忆。 */
+  resolveMemoryConflict(
+    body: MemoryConflictResolveRequest,
+  ): Promise<MemoryConflictResolveResponse> {
+    return request<MemoryConflictResolveResponse>(
+      '/v1/memory/conflicts/resolve',
+      jsonInit('POST', body),
+    );
+  },
+
+  /** `GET /v1/knowledge`：查询当前主体的知识库与世界书条目。 */
+  listKnowledge(
+    options: { q?: string; includeExpired?: boolean; limit?: number; signal?: AbortSignal } = {},
+  ): Promise<KnowledgeListResponse> {
+    const query = new URLSearchParams();
+    if (options.q?.trim()) query.set('q', options.q.trim());
+    if (options.includeExpired) query.set('include_expired', 'true');
+    if (options.limit) query.set('limit', String(options.limit));
+    const qs = query.toString();
+    return request<KnowledgeListResponse>(qs ? `/v1/knowledge?${qs}` : '/v1/knowledge', {
+      cache: 'no-store',
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
+  },
+
+  /** `POST /v1/knowledge`：新建一条知识或世界书条目。 */
+  createKnowledge(body: KnowledgeCreateRequest): Promise<KnowledgeItemRecord> {
+    return request<KnowledgeItemRecord>('/v1/knowledge', jsonInit('POST', body));
+  },
+
+  /** `POST /v1/knowledge/import`：上传 .md/.txt 文档并切片导入。 */
+  importKnowledge(body: KnowledgeImportRequest): Promise<KnowledgeImportResponse> {
+    return request<KnowledgeImportResponse>('/v1/knowledge/import', jsonInit('POST', body));
+  },
+
+  /** `PATCH /v1/knowledge/{id}`：更新条目内容或有效期。 */
+  updateKnowledge(itemId: string, body: KnowledgeUpdateRequest): Promise<KnowledgeItemRecord> {
+    return request<KnowledgeItemRecord>(
+      `/v1/knowledge/${encodeURIComponent(itemId)}`,
+      jsonInit('PATCH', body),
+    );
+  },
+
+  /** `DELETE /v1/knowledge/{id}`：删除一条知识条目。 */
+  deleteKnowledge(itemId: string): Promise<{ item_id: string; deleted: boolean }> {
+    return request<{ item_id: string; deleted: boolean }>(
+      `/v1/knowledge/${encodeURIComponent(itemId)}`,
+      { method: 'DELETE' },
+    );
+  },
+
+  /** `POST /v1/mcp/probe`：探测标准 MCP 服务端工具清单。 */
+  probeMcpServer(body: {
+    endpoint: string;
+    auth_header_name?: string | null;
+    auth_token?: string | null;
+  }): Promise<McpProbeResponse> {
+    return request<McpProbeResponse>('/v1/mcp/probe', jsonInit('POST', body));
+  },
+
+  /** `GET /v1/mcp/servers`：列出已登记的 MCP 服务（脱敏视图）。 */
+  listMcpServers(signal?: AbortSignal): Promise<McpServersResponse> {
+    return request<McpServersResponse>('/v1/mcp/servers', {
+      cache: 'no-store',
+      ...(signal ? { signal } : {}),
+    });
+  },
+
+  /** `POST /v1/mcp/servers`：登记 MCP 服务并保存初始工具授权。 */
+  registerMcpServer(body: {
+    name: string;
+    endpoint: string;
+    auth_header_name?: string | null;
+    auth_token?: string | null;
+    tools: McpToolGrant[];
+  }): Promise<McpServerRecord> {
+    return request<McpServerRecord>('/v1/mcp/servers', jsonInit('POST', body));
+  },
+
+  /** `PATCH /v1/mcp/servers/{id}`：更新服务启停或逐项工具授权与确认闸。 */
+  updateMcpServer(
+    serverId: string,
+    body: { name?: string; enabled?: boolean; tools?: McpToolGrant[] },
+  ): Promise<McpServerRecord> {
+    return request<McpServerRecord>(
+      `/v1/mcp/servers/${encodeURIComponent(serverId)}`,
+      jsonInit('PATCH', body),
+    );
+  },
+
+  /** `DELETE /v1/mcp/servers/{id}`：删除已登记 MCP 服务。 */
+  deleteMcpServer(serverId: string): Promise<{ id: string; deleted: boolean }> {
+    return request<{ id: string; deleted: boolean }>(
+      `/v1/mcp/servers/${encodeURIComponent(serverId)}`,
+      { method: 'DELETE' },
+    );
+  },
+
+  /** `GET /v1/stickers`：获取情绪表情包、发送频率策略及全平台能力差异矩阵。 */
+  listStickers(signal?: AbortSignal): Promise<StickersStateResponse> {
+    return request<StickersStateResponse>('/v1/stickers', {
+      cache: 'no-store',
+      ...(signal ? { signal } : {}),
+    });
+  },
+
+  /** `POST /v1/stickers`：新增情绪表情包。 */
+  addSticker(body: {
+    label: string;
+    emotion: string;
+    image_url: string;
+    mime_type?: string;
+  }): Promise<StickerRecord> {
+    return request<StickerRecord>('/v1/stickers', jsonInit('POST', body));
+  },
+
+  /** `PATCH /v1/stickers/policy`：更新表情包发送频率。 */
+  setStickerFrequency(frequency: StickerFrequency): Promise<{ frequency: StickerFrequency }> {
+    return request<{ frequency: StickerFrequency }>(
+      '/v1/stickers/policy',
+      jsonInit('PATCH', { frequency }),
+    );
+  },
+
+  /** `DELETE /v1/stickers/{id}`：删除单张表情包。 */
+  deleteSticker(stickerId: string): Promise<{ sticker_id: string; deleted: boolean }> {
+    return request<{ sticker_id: string; deleted: boolean }>(
+      `/v1/stickers/${encodeURIComponent(stickerId)}`,
+      { method: 'DELETE' },
+    );
+  },
+
+  /** `GET /v1/world/reality`：获取位置配置与当前真实天气快照。 */
+  worldReality(signal?: AbortSignal): Promise<WorldRealityResponse> {
+    return request<WorldRealityResponse>('/v1/world/reality', {
+      cache: 'no-store',
+      ...(signal ? { signal } : {}),
+    });
+  },
+
+  /** `PUT /v1/world/reality`：更新位置与真实天气感知配置。 */
+  updateWorldReality(body: LocationConfig): Promise<WorldRealityResponse> {
+    return request<WorldRealityResponse>('/v1/world/reality', jsonInit('PUT', body));
+  },
+
+  /** `GET /v1/world/diary`：列出角色主观日记。 */
+  listDiary(signal?: AbortSignal): Promise<DiaryListResponse> {
+    return request<DiaryListResponse>('/v1/world/diary', {
+      cache: 'no-store',
+      ...(signal ? { signal } : {}),
+    });
+  },
+
+  /** `POST /v1/world/diary`：写入一条角色主观日记（永不进用户事实库）。 */
+  createDiary(body: {
+    title: string;
+    content: string;
+    mood?: string;
+    weather_note?: string | null;
+  }): Promise<DiaryEntryRecord> {
+    return request<DiaryEntryRecord>('/v1/world/diary', jsonInit('POST', body));
+  },
+
+  /** `DELETE /v1/world/diary/{id}`：删除日记。 */
+  deleteDiary(entryId: string): Promise<{ entry_id: string; deleted: boolean }> {
+    return request<{ entry_id: string; deleted: boolean }>(
+      `/v1/world/diary/${encodeURIComponent(entryId)}`,
+      { method: 'DELETE' },
+    );
+  },
+
+  /** `GET /v1/world/creative`：列出模拟拍照与随手创作草稿。 */
+  listCreativeDrafts(signal?: AbortSignal): Promise<CreativeListResponse> {
+    return request<CreativeListResponse>('/v1/world/creative', {
+      cache: 'no-store',
+      ...(signal ? { signal } : {}),
+    });
+  },
+
+  /** `POST /v1/world/creative`：新建模拟拍照或创作草稿。 */
+  createCreativeDraft(body: {
+    kind: 'photo_share' | 'creative_sketch';
+    caption: string;
+    image_prompt: string;
+    image_url?: string | null;
+  }): Promise<CreativeDraftRecord> {
+    return request<CreativeDraftRecord>('/v1/world/creative', jsonInit('POST', body));
+  },
+
+  /** `POST /v1/world/creative/{id}/share`：按目标平台能力矩阵裁决分享。 */
+  shareCreativeDraft(
+    draftId: string,
+    body: { channel: string; dnd_active?: boolean; daily_remaining?: number },
+  ): Promise<{ decision: string; reason: string; draft: CreativeDraftRecord }> {
+    return request<{ decision: string; reason: string; draft: CreativeDraftRecord }>(
+      `/v1/world/creative/${encodeURIComponent(draftId)}/share`,
+      jsonInit('POST', body),
+    );
+  },
+
+  /** `GET /v1/telemetry/turns`：全链路轮次耗时、Token 与 Prompt Cache 命中率观测。 */
+  turnTelemetry(limit = 30, signal?: AbortSignal): Promise<TurnTelemetryResponse> {
+    return request<TurnTelemetryResponse>(`/v1/telemetry/turns?limit=${limit}`, {
+      cache: 'no-store',
+      ...(signal ? { signal } : {}),
+    });
+  },
+
+  /** `GET /v1/living/open-loops`：查看未竟牵挂与角色多日生活弧线。 */
+  livingOpenLoops(signal?: AbortSignal): Promise<{ loops: OpenLoopRecord[] }> {
+    return request<{ loops: OpenLoopRecord[] }>('/v1/living/open-loops', {
+      cache: 'no-store',
+      ...(signal ? { signal } : {}),
+    });
+  },
+
+  /** `POST /v1/living/open-loops/{id}/resolve`：手动闭合一条牵挂线头。 */
+  resolveOpenLoop(loopId: string, outcomeNote = '已解决'): Promise<OpenLoopRecord> {
+    return request<OpenLoopRecord>(
+      `/v1/living/open-loops/${encodeURIComponent(loopId)}/resolve`,
+      jsonInit('POST', { outcome_note: outcomeNote }),
+    );
+  },
+
+  /** `GET /v1/living/strata`：查看关系地层、里程碑与专属暗梗。 */
+  livingStrata(signal?: AbortSignal): Promise<LivingStrataResponse> {
+    return request<LivingStrataResponse>('/v1/living/strata', {
+      cache: 'no-store',
+      ...(signal ? { signal } : {}),
+    });
+  },
+
+  /** `GET /v1/living/state`：查看动态自我状态（情绪惯性、社交电量、近期沉迷）。 */
+  livingState(signal?: AbortSignal): Promise<LivingStateResponse> {
+    return request<LivingStateResponse>('/v1/living/state', {
+      cache: 'no-store',
+      ...(signal ? { signal } : {}),
+    });
+  },
+
+  /** `GET /v1/living/unsent-drafts`：只读查看未发出草稿。 */
+  livingUnsentDrafts(signal?: AbortSignal): Promise<{ drafts: UnsentDraftRecord[] }> {
+    return request<{ drafts: UnsentDraftRecord[] }>('/v1/living/unsent-drafts', {
+      cache: 'no-store',
+      ...(signal ? { signal } : {}),
+    });
   },
 };
 

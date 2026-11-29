@@ -16,6 +16,7 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from sqlalchemy import select
@@ -84,6 +85,7 @@ from ling.ports.model import ChatMessageIn
 
 if TYPE_CHECKING:
     from ling.domains.knowledge.service import KnowledgeView
+    from ling.kernel.audience import AudienceSnapshot
 
 logger = logging.getLogger("ling.kernel.context")
 
@@ -499,6 +501,7 @@ class ContextCompiler:
         session: AsyncSession,
         *,
         actor_id: str = "actor_ling",
+        data_dir: Path | None = None,
         # ``None`` = 用**当前激活**的人格（`domains/persona/current.py`，
         # 真相来源是已发布配置的 `persona_id`）。这里只决定"读哪一套"，
         # 不改变下面任何注入逻辑；写死一个 id 会让"在设置里切换了人格"
@@ -525,6 +528,7 @@ class ContextCompiler:
         self._group_history = group_history
         self._voice_help = voice_help
         self._actor_id = actor_id
+        self._data_dir = data_dir
         self._persona_id = persona_id
         self._persona = PersonaService(session, persona_id)
         self._conversation = ConversationService(
@@ -589,6 +593,125 @@ class ContextCompiler:
             return await IdentityService(self._session).trust_level_of(subject_id)
         except Exception:  # noqa: BLE001 - 读不到就不给特权
             return "stranger"
+
+    async def _living_soul_context(
+        self, snapshot: AudienceSnapshot, *, is_group: bool, purge_open: bool,
+    ) -> list[ContextContribution]:
+        if purge_open or not snapshot.allows_long_term_memory():
+            return []
+
+        from ling.config import get_settings
+        from ling.domains.persona.living_state import (
+            LIVING_STATE_FILENAME,
+            LivingStateStore,
+            render_living_state_hint,
+        )
+        from ling.domains.proactive.unsent_drafts import (
+            UNSENT_DRAFTS_FILENAME,
+            UnsentDraftStore,
+            consume_unsent_draft,
+        )
+        from ling.domains.relationship.strata import (
+            STRATA_FILENAME,
+            RelationalStance,
+            StrataStore,
+            render_relational_context,
+            select_symbols_for_context,
+            stance_for_subject,
+        )
+        from ling.domains.world.open_loops import (
+            OPEN_LOOPS_FILENAME,
+            OpenLoopStore,
+            render_open_loops_context,
+            select_loops_for_context,
+        )
+
+        data_dir = self._data_dir if self._data_dir is not None else get_settings().data_dir
+        subject_id = snapshot.subject_id
+        is_group = is_group or snapshot.is_group
+        now = snapshot.frozen_at
+        contributions: list[ContextContribution] = []
+        audience = Visibility.group_scope if is_group else Visibility.subject_private
+
+        def visible(visibility: str, source_ids: list[str]) -> bool:
+            if not is_group:
+                return visibility == "subject_private"
+            return visibility == "group_scope" and bool(source_ids) and all(
+                source_id.removeprefix("message:") in snapshot.whole_group_source_ids
+                for source_id in source_ids
+            )
+
+        try:
+            loops = select_loops_for_context(
+                OpenLoopStore(data_dir / OPEN_LOOPS_FILENAME), subject_id=subject_id,
+                is_group=is_group, now=now,
+                visible=lambda loop: loop.owner == "actor" or visible(loop.visibility, loop.source_event_ids),
+            )
+            for owner, visibility in (("user", audience), ("actor", Visibility.actor_private)):
+                text = render_open_loops_context([loop for loop in loops if loop.owner == owner])
+                if text:
+                    contributions.append(ContextContribution(
+                        lane="goals", text=text, origin=Origin.model_inference, visibility=visibility,
+                        token_budget=300,
+                    ))
+        except Exception as exc:  # noqa: BLE001 - 本地存储失败不阻断对话
+            logger.debug("线头上下文不可用 type=%s", type(exc).__name__)
+
+        try:
+            strata = StrataStore(data_dir / STRATA_FILENAME)
+            symbols = select_symbols_for_context(
+                strata, subject_id=subject_id, is_group=is_group, now=now,
+                visible=lambda symbol: visible(symbol.visibility, symbol.source_event_ids),
+            )
+            milestones = [
+                item for item in strata.list_milestones(subject_id)
+                if visible(item.visibility, item.source_event_ids)
+            ]
+            if symbols or milestones:
+                stance: RelationalStance = "new"
+                if not is_group:
+                    # 关系统计失败时保护外层对话事务。
+                    async with self._session.begin_nested():
+                        stance = await stance_for_subject(
+                            self._session, actor_id=self._actor_id, subject_id=subject_id,
+                            milestone_count=len(milestones),
+                        )
+                text = render_relational_context(stance, strata.claim_symbols(symbols, now=now), milestones, is_group=is_group)
+                if text:
+                    contributions.append(ContextContribution(
+                        lane="relationship", text=text, origin=Origin.model_inference, visibility=audience,
+                        token_budget=240,
+                    ))
+        except Exception as exc:  # noqa: BLE001 - 关系地层失败不阻断对话
+            logger.debug("关系地层上下文不可用 type=%s", type(exc).__name__)
+
+        try:
+            state = LivingStateStore(data_dir / LIVING_STATE_FILENAME).get(self._actor_id)
+            text = render_living_state_hint(state, now=now) if state is not None else ""
+            if text:
+                contributions.append(ContextContribution(
+                    lane="self_state", text=text, origin=Origin.simulated, visibility=Visibility.actor_private,
+                    token_budget=160,
+                ))
+        except Exception as exc:  # noqa: BLE001 - 本地存储失败不阻断对话
+            logger.debug("角色状态上下文不可用 type=%s", type(exc).__name__)
+
+        try:
+            draft = consume_unsent_draft(
+                UnsentDraftStore(data_dir / UNSENT_DRAFTS_FILENAME),
+                subject_id=subject_id, is_group=is_group, now=now,
+            )
+            if draft is not None:
+                text = " ".join(draft.text.split())[:180]
+                if text:
+                    contributions.append(ContextContribution(
+                        lane="self_state", text=f"曾想发给对方的一句关心（仅作背景）：{text}",
+                        origin=Origin.simulated, visibility=Visibility.subject_private, token_budget=120,
+                    ))
+        except Exception as exc:  # noqa: BLE001 - 本地存储失败不阻断对话
+            logger.debug("未发草稿上下文不可用 type=%s", type(exc).__name__)
+
+        return contributions
 
     async def compile(
         self,
@@ -1288,6 +1411,7 @@ class ContextCompiler:
         # --- 跨会话意识（ADR-0004）---
         # 只在 continuous 模式注入；过滤在**数据层**完成：
         # 群聊窗口根本拿不到 subject_fact，因此模型看不到、也就说不出。
+        purge_in_progress = True
         try:
 
             from ling.domains.awareness.service import AwarenessService as _AS
@@ -1884,6 +2008,12 @@ class ContextCompiler:
         # **空文本的车道整条不发**：一条 `content=""` 的 system 消息既没有任何
         # 信息，又会在快照里变成一个"看起来注入了、其实是空的"块。任何车道
         # （不只是人设）渲染出空串时都不该占消息位。
+        try:
+            contributions.extend(await self._living_soul_context(
+                snapshot, is_group=is_group, purge_open=purge_in_progress,
+            ))
+        except Exception as exc:  # noqa: BLE001 - 可选上下文的装配失败不阻断对话
+            logger.debug("活人演化上下文不可用 type=%s", type(exc).__name__)
         contributions = [c for c in contributions if c.text.strip()]
 
         capped: list[ContextContribution] = []

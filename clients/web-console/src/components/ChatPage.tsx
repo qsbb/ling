@@ -14,6 +14,7 @@ import {
   promptEntryAction,
 } from './PromptDrawer';
 import { canRenameSession, describeSession, SessionSidebar, supportsOneBotDeferred } from './SessionSidebar';
+import { VoiceCallOverlay } from './VoiceCallOverlay';
 import './chat-page.css';
 
 interface ChatPageProps {
@@ -142,6 +143,8 @@ export function ChatPage({
    * 把它清零，所以重复点、切会话都不会叠层。
    */
   const [settingsOpen, setSettingsOpen] = useState(false);
+  /** Web 专属实时语音通话浮层（支持开口打断）。 */
+  const [voiceCallOpen, setVoiceCallOpen] = useState(false);
   /** 标题栏的外部键（窗口键/会话 id）按需展开，默认不占阅读宽度。 */
   const [detailsOpen, setDetailsOpen] = useState(false);
   const listRef = useRef<HTMLDivElement | null>(null);
@@ -435,6 +438,16 @@ export function ChatPage({
           )}
 
           <div className="chat-titlebar__actions">
+            {session && !session.archived ? (
+              <button
+                type="button"
+                className="ghost-button"
+                data-testid="voice-call-toggle"
+                onClick={() => setVoiceCallOpen(true)}
+              >
+                语音通话
+              </button>
+            ) : null}
             {canEditPolicy ? (
               <button
                 ref={settingsButtonRef}
@@ -612,6 +625,19 @@ export function ChatPage({
             chat.reloadMessages();
             chat.reloadSessions();
           }}
+        />
+
+        <VoiceCallOverlay
+          open={voiceCallOpen}
+          busy={busy}
+          lastReplyText={[...chat.messages].reverse().find((m) => m.role === 'actor')?.text || ''}
+          onSendText={(text) => chat.send(text)}
+          onInterrupt={() => chat.stop()}
+          onOpenModelSettings={() => {
+            setVoiceCallOpen(false);
+            navigate('/settings/model');
+          }}
+          onClose={() => setVoiceCallOpen(false)}
         />
 
         {chat.notice ? (

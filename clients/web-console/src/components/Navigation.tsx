@@ -43,12 +43,15 @@ export type NavSectionId =
   | 'memory'
   | 'persona'
   | 'relationships'
+  | 'world'
+  | 'extensions'
   | 'live'
-  | 'life'
   | 'logs'
-  /** Windows 桌面任务：**只对所有者**出现的入口（见 `PRIMARY_NAV` 的注释）。 */
+  /** Windows 桌面任务：**只对所有者**出现的入口。 */
   | 'desktop'
   | 'settings';
+
+export type NavGroupId = 'interaction' | 'character' | 'reach' | 'system';
 
 export interface NavItemSpec {
   id: NavSectionId;
@@ -56,67 +59,55 @@ export interface NavItemSpec {
   testid: string;
   label: string;
   path: string;
+  /** 语义分组，供声明式导航注册表、分组渲染与未来快捷搜索复用。 */
+  group?: NavGroupId;
+  /** 仅所有者可见。 */
+  ownerOnly?: boolean;
+  /** 供未来全局快捷跳转（Cmd/Ctrl+K）检索的关键词。 */
+  keywords?: readonly string[];
 }
 
 /**
- * 一级导航的顺序与入口。**顺序即契约**（总览是登录后的落地页，排在第一位）。
- *
- * 手写而不是从 `Route` 派生：派生出来的期望值会跟着实现一起消失，
- * 删掉一项时测试仍然全绿。这里少一项、换一次顺序，`nav.test.ts` 都会红。
- *
- * **「关系」为什么插在「人设」和「生活」之间**（从设置里搬出来时的落位判断）：
- * - 它与人设是同一个问题的两半——「她是谁」（人设）与「你是谁、谁和谁是一个人」
- *   （关系）。挨着放，读导航时是一条连贯的线；若塞到「对话」「记忆」之间，
- *   会被读成"聊天/记忆的设置"，而它其实是关于人的内容。
- * - 它不该贴到底部的「设置」旁边：那里只放程序与运维，关系是内容不是配置——
- *   这正是它被搬出设置的原因，落位再靠过去就等于没搬。
- * - 放在「生活」之前，是为了不动已经定好的「生活 → 日志 → 设置」这条尾巴
- *   （日志是常驻运维入口，必须紧挨设置那一侧）。
+ * 声明式全站导航注册表（4 大语义域）：
+ * 1. interaction（交互空间）：总览、对话
+ * 2. character（角色与认知）：记忆、人设、关系、生活
+ * 3. reach（舞台与延伸 · 仅所有者）：直播、桌面
+ * 4. system（系统与运维 · 底部收口）：日志、设置
  */
-export const PRIMARY_NAV: readonly NavItemSpec[] = [
-  { id: 'dashboard', testid: 'nav-dashboard', label: '总览', path: '/dashboard' },
-  { id: 'chat', testid: 'nav-chat', label: '对话', path: '/' },
-  { id: 'memory', testid: 'nav-memory', label: '记忆', path: '/memory' },
-  { id: 'persona', testid: 'nav-persona', label: '人设', path: '/persona' },
-  { id: 'relationships', testid: 'nav-relationships', label: '关系', path: '/relationships' },
-  { id: 'life', testid: 'nav-life', label: '生活', path: '/life' },
-  { id: 'logs', testid: 'nav-logs', label: '日志', path: '/logs' },
+export const NAV_REGISTRY: readonly NavItemSpec[] = [
+  { id: 'dashboard', testid: 'nav-dashboard', label: '总览', path: '/dashboard', group: 'interaction', keywords: ['总览', '仪表盘', 'dashboard'] },
+  { id: 'chat', testid: 'nav-chat', label: '对话', path: '/', group: 'interaction', keywords: ['对话', '聊天', 'chat'] },
+  { id: 'memory', testid: 'nav-memory', label: '记忆', path: '/memory', group: 'character', keywords: ['记忆', '星图', '冲突', '召回', 'memory'] },
+  { id: 'persona', testid: 'nav-persona', label: '人设', path: '/persona', group: 'character', keywords: ['人设', '角色', '性格', '表情', 'persona'] },
+  { id: 'relationships', testid: 'nav-relationships', label: '关系', path: '/relationships', group: 'character', keywords: ['关系', '身份', '账号', 'relationships'] },
+  { id: 'world', testid: 'nav-world', label: '世界', path: '/world', group: 'character', keywords: ['世界', '日程', '世界书', '作息', 'world'] },
+  { id: 'extensions', testid: 'nav-extensions', label: '扩展', path: '/extensions', group: 'reach', ownerOnly: true, keywords: ['扩展', '渠道', 'mcp', '插件', 'extensions'] },
+  { id: 'live', testid: 'nav-live', label: '直播', path: '/live', group: 'reach', ownerOnly: true, keywords: ['直播', '舞台', 'vts', 'obs', 'live'] },
+  { id: 'desktop', testid: 'nav-desktop', label: '桌面', path: '/desktop', group: 'reach', ownerOnly: true, keywords: ['桌面', '伴生端', 'desktop'] },
+  { id: 'logs', testid: 'nav-logs', label: '日志', path: '/logs', group: 'system', keywords: ['日志', '排障', 'logs'] },
 ];
+
+export const INTERACTION_NAV: readonly NavItemSpec[] = NAV_REGISTRY.filter((i) => i.group === 'interaction');
+export const CHARACTER_NAV: readonly NavItemSpec[] = NAV_REGISTRY.filter((i) => i.group === 'character');
+export const REACH_NAV: readonly NavItemSpec[] = NAV_REGISTRY.filter((i) => i.group === 'reach');
+export const LOGS_NAV: NavItemSpec = NAV_REGISTRY.find((i) => i.id === 'logs')!;
+
+/** 向后兼容导出：主导航项集合（交互空间 + 角色与认知）。 */
+export const PRIMARY_NAV: readonly NavItemSpec[] = [...INTERACTION_NAV, ...CHARACTER_NAV];
+export const LIVE_GROUP: readonly NavItemSpec[] = REACH_NAV;
 
 /**
- * 第二个导航组：**「直播」是组的第一项**，后面还留着一整个位置给同类功能
- * （分类名与后续项由用户后定，这里先只放组结构和它的首项）。
- *
- * 为什么单独成组而不是插进 `PRIMARY_NAV`：上面那七项是「她这个人」的内容
- * （总览/对话/记忆/人设/关系/生活/日志），直播是**对外开播**这件事，
- * 它有自己的工作台、自己的运行状态、自己的配置。混在一起读，会被当成
- * 「生活的另一个 tab」。组内首项必须是直播本身——一个可点击的导航目的地，
- * 不是只能展开的容器：点它就直达 `/live`。
- *
- * **入场条件只有一个：所有者可访问。** 早先这里是 `navigation_visible`
- * （`planned || active || recent`，见 `api/routes/live.py`），结果是**新实例、
- * 没配过直播的人根本看不到入口**——他没有任何线索知道这里有个工作台，
- * 必须先猜到一个不存在的地址才能开始配置。状态字段仍然有用，但它回答的是
- * 「现在是不是在播 / 待播」，不该回答「这个功能对你存不存在」。
- * 普通用户（非 owner）在 `App.tsx` 里就被挡在 `/live` 之外，这里同样不给他项。
- */
-export const LIVE_GROUP: readonly NavItemSpec[] = [
-  { id: 'live', testid: 'nav-live', label: '直播', path: '/live' },
-];
-
-const OWNER_NAV: readonly NavItemSpec[] = [
-  { id: 'desktop', testid: 'nav-desktop', label: '桌面', path: '/desktop' },
-];
-
-/**
- * 桌面侧栏与窄屏抽屉共用顺序。所有者可直接进入直播和桌面任务。
+ * 桌面侧栏与窄屏抽屉共用分组顺序（不含底部固定系统区）。
+ * 「日志」已归入底部系统与运维区，与「设置」相邻。
  */
 export function navGroups(forOwner: boolean): readonly (readonly NavItemSpec[])[] {
-  return forOwner ? [PRIMARY_NAV, LIVE_GROUP, OWNER_NAV] : [PRIMARY_NAV];
+  return forOwner
+    ? [INTERACTION_NAV, CHARACTER_NAV, REACH_NAV]
+    : [INTERACTION_NAV, CHARACTER_NAV];
 }
 
 export function visibleNav(forOwner: boolean): readonly NavItemSpec[] {
-  return navGroups(forOwner).flat();
+  return [...navGroups(forOwner).flat(), LOGS_NAV];
 }
 
 /** 底部固定项：设置（程序与运维）。版本号 badge 单独渲染。 */
@@ -141,9 +132,10 @@ const ICONS: Record<NavSectionId, ReactElement> = {
   memory: <MemoryIcon />,
   persona: <PersonaIcon />,
   relationships: <RelationshipsIcon />,
+  world: <LifeIcon />,
+  extensions: <SettingsIcon />,
   desktop: <DesktopIcon />,
   live: <StopIcon />,
-  life: <LifeIcon />,
   logs: <LogsIcon />,
   settings: <SettingsIcon />,
 };
@@ -177,8 +169,12 @@ export function activeNavId(route: Route): NavSectionId | null {
       return 'persona';
     case 'relationships':
       return 'relationships';
-    case 'now':
-      return 'life';
+    case 'world':
+      return 'world';
+    case 'extensions':
+    case 'connectors':
+    case 'plugins':
+      return 'extensions';
     case 'live':
       return 'live';
     case 'logs':
@@ -191,8 +187,6 @@ export function activeNavId(route: Route): NavSectionId | null {
     case 'account':
     case 'about':
     case 'backup':
-    case 'connectors':
-    case 'plugins':
       return 'settings';
     case 'legacyRedirect':
       // 递归只有一层：`legacyRedirectTarget` 对"目标又是旧地址"返回 `notFound`。
@@ -267,9 +261,9 @@ function NavGroups({
     <>
       {groups.map((group, index) => (
         <ul
-          key={group[0]?.testid ?? `group-${index}`}
+          key={group[0]?.group ?? group[0]?.testid ?? `group-${index}`}
           className="sidenav__list"
-          data-nav-group={group === PRIMARY_NAV ? 'primary' : group[0]?.id}
+          data-nav-group={group[0]?.group ?? `group-${index}`}
           data-group-first={index > 0 ? 'true' : undefined}
         >
           {group.map((item) => (
@@ -344,7 +338,13 @@ export function Sidenav({ active, expanded, version, owner = false, liveTone, on
       </button>
       <nav className="sidenav__nav" aria-label="主导航">
         <NavGroups owner={owner} active={active} expanded={expanded} liveTone={liveTone} onGo={onGo} />
-        <div className="sidenav__foot">
+        <div className="sidenav__foot" data-nav-group="system">
+          <NavItem
+            item={LOGS_NAV}
+            active={active === LOGS_NAV.id}
+            expanded={expanded}
+            onGo={onGo}
+          />
           <NavItem
             item={SETTINGS_NAV}
             active={active === SETTINGS_NAV.id}
@@ -409,7 +409,8 @@ export function NavDrawerPanel({
 
       <nav className="sidenav__nav" aria-label="主导航">
         <NavGroups owner={owner} active={active} expanded liveTone={liveTone} onGo={onGo} />
-        <div className="sidenav__foot">
+        <div className="sidenav__foot" data-nav-group="system">
+          <NavItem item={LOGS_NAV} active={active === LOGS_NAV.id} expanded onGo={onGo} />
           <NavItem item={SETTINGS_NAV} active={active === SETTINGS_NAV.id} expanded onGo={onGo} />
           <VersionBadge version={version} onGo={onGo} />
         </div>

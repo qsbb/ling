@@ -130,7 +130,7 @@ async def test_sweep_with_no_due_rows_does_not_touch_deferred_rows(web_env: Test
                 requested_delay_ms=300_000,
                 applied_delay_ms=300_000,
                 chosen_due_at=worker_module.utcnow().replace(year=2099),
-                hard_deadline_at=worker_module.utcnow().replace(year=2099),
+                hard_deadline_at=worker_module.utcnow().replace(year=2100),
                 state="pending",
             )
         )

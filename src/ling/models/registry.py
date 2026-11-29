@@ -108,6 +108,8 @@ class ProviderRegistry:
         if kind in {
             ProviderKind.cloudflare_embedding.value,
             ProviderKind.siliconflow_rerank.value,
+            ProviderKind.openai_embedding.value,
+            ProviderKind.openai_rerank.value,
         }:
             # 这两种不是对话供应商：它们服务于 memory.embed / memory.rerank，
             # 由 `domains/memory/providers.py` 装配，**不经过 ModelRouter**

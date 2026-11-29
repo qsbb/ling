@@ -30,6 +30,7 @@ import { api, personaId } from '../api';
 import { explainError, type ExplainedError } from '../errors';
 import { navigate, useLocationHref } from '../route';
 import { personaTabFromHref, personaTabHref, type PersonaTab } from '../tabs';
+import { StickerExpressionPanel } from './StickerExpressionPanel';
 import type { Persona, PersonaScenario, PersonaSummary } from '../types';
 import '../persona.css';
 import { DialoguePage } from './DialoguePage';
@@ -279,6 +280,7 @@ interface PersonaPageProps {
 export const PERSONA_TABS: readonly PageTabSpec<PersonaTab>[] = [
   { key: 'persona', label: '角色设定', testid: 'persona-tab-profile' },
   { key: 'dialogue', label: '对话与主动性', testid: 'persona-tab-dialogue' },
+  { key: 'expressions', label: '表情与形象', testid: 'persona-tab-expressions' },
 ];
 
 export function PersonaPage({ onBack }: PersonaPageProps) {
@@ -308,6 +310,9 @@ export function PersonaPage({ onBack }: PersonaPageProps) {
       </PageTabPanel>
       <PageTabPanel tab="dialogue" current={tab}>
         <DialoguePage embedded onBack={() => openTab('persona')} backLabel="返回角色设定" />
+      </PageTabPanel>
+      <PageTabPanel tab="expressions" current={tab}>
+        <StickerExpressionPanel />
       </PageTabPanel>
     </section>
   );

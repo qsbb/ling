@@ -159,36 +159,46 @@ class GateResult:
     rejected: list[tuple[Candidate, str]] = field(default_factory=list)
 
 
+_ALLOWED_SLOTS_TEXT = "、".join(sorted(ALLOWED_SLOTS))
+
+# Prompt Cache 友好布局：静态指令、字段契约与规则全部固定在模块常量前缀中，
+# 动态对话内容（user_text / actor_text / 群聊标记）统一追加在末尾，
+# 保证跨轮次前缀字节级完全一致，便于服务端命中 Prompt Cache。
+_EXTRACT_STATIC_PREFIX = (
+    "从下面这段对话里，提炼**关于用户本人**的长期事实。\n"
+    "只输出 JSON 数组，每项形如："
+    '{"slot": "...", "value": "...", "confidence": 0.0-1.0, '
+    '"attribution": "user|third_party", "reason": "简短理由"}\n'
+    f"slot 只能取：{_ALLOWED_SLOTS_TEXT}\n"
+    "规则：\n"
+    "- 只写长期有效的事实与偏好；一次性的状态（今天很累）不要写\n"
+    "- 未兑现的计划（打算去、准备做）不要写\n"
+    "- 别人的信息写 attribution=third_party，不要算成用户本人\n"
+    "- 区分以前和现在。同一句有两个时期的事实时，按原文各列一项\n"
+    "- 引号里的台词、角色扮演不算事实\n"
+    '- 具体谈到的对象可另列 {"object": "原话中的名称", "kind": "类型"}，最多 6 个。'
+    "类型为 person、group、place、item、work、pet、topic、project、org。"
+    "只从用户说的话逐字摘名称，跳过泛称、代词和不确定的分类。"
+    "这些名称只用于找到这段发言。听说、假设和计划都要保留原话表达。\n"
+    "- 没有可提炼的就输出 []\n"
+    "\n"
+)
+
+
 def build_prompt(*, user_text: str, actor_text: str, is_group: bool = False) -> str:
-    """构造提炼提示。
+    """构造提炼提示（Prompt Cache 友好：静态规则前置，动态对话后置）。
 
     只让模型看**用户说的话**为主：角色自己生成的句子不能反过来变成用户的档案
     （参照稿的"不允许的写入"第 2 条）。
     """
-    slots = "、".join(sorted(ALLOWED_SLOTS))
-    return (
-        "从下面这段对话里，提炼**关于用户本人**的长期事实。\n"
-        f"只输出 JSON 数组，每项形如："
-        '{"slot": "...", "value": "...", "confidence": 0.0-1.0, '
-        '"attribution": "user|third_party", "reason": "简短理由"}\n'
-        f"slot 只能取：{slots}\n"
-        "规则：\n"
-        "- 只写长期有效的事实与偏好；一次性的状态（今天很累）不要写\n"
-        "- 未兑现的计划（打算去、准备做）不要写\n"
-        "- 别人的信息写 attribution=third_party，不要算成用户本人\n"
-        "- 区分以前和现在。同一句有两个时期的事实时，按原文各列一项\n"
-        "- 引号里的台词、角色扮演不算事实\n"
-        "- 具体谈到的对象可另列 {\"object\": \"原话中的名称\", \"kind\": \"类型\"}，最多 6 个。"
-        "类型为 person、group、place、item、work、pet、topic、project、org。"
-        "只从用户说的话逐字摘名称，跳过泛称、代词和不确定的分类。"
-        "这些名称只用于找到这段发言。听说、假设和计划都要保留原话表达。\n"
-        "- 没有可提炼的就输出 []\n"
-        "\n"
-        f"用户说：{user_text[:1200]}\n"
-        f"你说：{actor_text[:600]}\n"
-        + ("（这是群聊，只提炼其中明确属于用户本人的内容）\n" if is_group else "")
-        + "JSON："
-    )
+    dynamic_parts = [
+        f"用户说：{user_text[:1200]}\n",
+        f"你说：{actor_text[:600]}\n",
+    ]
+    if is_group:
+        dynamic_parts.append("（这是群聊，只提炼其中明确属于用户本人的内容）\n")
+    dynamic_parts.append("JSON：")
+    return _EXTRACT_STATIC_PREFIX + "".join(dynamic_parts)
 
 
 def parse_candidates(raw: str) -> list[Candidate | ObjectMention]:
@@ -225,7 +235,8 @@ def parse_candidates(raw: str) -> list[Candidate | ObjectMention]:
             confidence = float(item.get("confidence", 0.7))
         except (TypeError, ValueError):
             confidence = 0.7
-        attribution = str(item.get("attribution") or "user").strip()
+        raw_attribution = item.get("attribution")
+        attribution = "" if raw_attribution is None else str(raw_attribution).strip()
         out.append(
             Candidate(
                 slot=slot,
@@ -320,9 +331,13 @@ def _reject_reason(cand: Candidate, *, user_text: str, is_group: bool) -> str | 
     if cand.attribution == "bot":
         # 第 2 条：Bot 自己生成的内容不能变成用户事实
         return "来源是 Bot 自身输出，不能写成用户事实"
-    if cand.attribution != "user":
+    if cand.attribution == "third_party":
         # 第 5 条：他人信息不进当前用户档案（保留候选但拒绝入库）
         return "归属他人，不写入当前用户档案"
+    if not cand.attribution:
+        return "unknown_attribution"
+    if cand.attribution != "user":
+        return f"not_user_attribution: {cand.attribution}"
     # 值必须**有据可依**地来自原话：防模型凭空补全。
     # 但不能要求逐字子串——模型会做合理改写（妈→母亲、省略量词），
     # 逐字匹配会把这些正常提炼全判成臆造（实测过，过拒很严重）。
@@ -394,7 +409,7 @@ def fallback_candidates(user_text: str) -> list[Candidate]:
             value = match.group(1)
             if slot == "lives_in":
                 value = value.removesuffix("了")
-            out.append(Candidate(slot=slot, value=value, confidence=0.6))
+            out.append(Candidate(slot=slot, value=value, confidence=0.6, attribution="user"))
             if len(out) >= MAX_CANDIDATES:
                 return out
     return out

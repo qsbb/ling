@@ -44,6 +44,7 @@ import { api } from '../api';
 import { explainError, type ExplainedError } from '../errors';
 import type { LogEntry, LogKind, LogLevel, LogQuery, LogsResponse } from '../types';
 import { AlertIcon, RefreshIcon, SettingsIcon } from './Icons';
+import { TurnTelemetryPanel } from './TurnTelemetryPanel';
 import '../logs.css';
 
 /** 轮询间隔。2 秒：比人眼察觉新行的速度快，又不至于把接口打成压力源。 */
@@ -979,6 +980,8 @@ export function LogsPage() {
           />
         }
       />
+
+      <TurnTelemetryPanel />
 
       <p className="logs__boundary" data-testid="logs-boundary">
         只有本进程：多副本部署时这里看到的是被分到的那一个副本。缓冲写满后最旧的会被覆盖，

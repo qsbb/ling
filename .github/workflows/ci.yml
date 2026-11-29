@@ -125,6 +125,11 @@ jobs:
         run: pytest tests/integration/test_login_hardening.py -q
         env:
           LING_TEST_MODE: "1"
+      - name: 媒体排队延迟测试
+        # 200ms 墙钟门槛需要独占测试机的执行时段，避免并行回归抢占 CPU。
+        run: pytest tests/integration/test_media_read_execution.py::test_conversation_is_not_slowed_by_a_queued_job -q
+        env:
+          LING_TEST_MODE: "1"
       - name: 测试
         # `-n auto` 用满 runner 的核：3126 个用例串行要 35 分钟，4 核并行约
         # 5 分钟。集成用例每个模块用自己的 schema（`t_<uuid>`），本来就互不
@@ -132,7 +137,10 @@ jobs:
         #
         # 不用 `-n logical`：那个按超线程数开，对 I/O 密集的用例收益不大，
         # 反而更容易把 PostgreSQL 连接数顶上去。
-        run: pytest tests -q -n auto --ignore=tests/integration/test_login_hardening.py
+        run: >-
+          pytest tests -q -n auto
+          --ignore=tests/integration/test_login_hardening.py
+          --deselect=tests/integration/test_media_read_execution.py::test_conversation_is_not_slowed_by_a_queued_job
         env:
           LING_TEST_MODE: "1"
 

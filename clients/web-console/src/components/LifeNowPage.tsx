@@ -10,11 +10,13 @@ import type {
 import { explainError, type ExplainedError } from '../errors';
 import { formatSessionTime } from '../format';
 import { navigate, useLocationHref } from '../route';
-import { lifeTabFromHref, lifeTabHref } from '../tabs';
+import { worldTabFromHref, worldTabHref, type WorldTab } from '../tabs';
+import { KnowledgeWorkspace } from './KnowledgeWorkspace';
+import { WorldExtrasPanel } from './WorldExtrasPanel';
 import { LifePage } from './LifePage';
 import { LifeTimelinePanel } from './LifeTimeline';
 import { activityKind, LifeDay } from './LifeDay';
-import { AlertIcon, ArrowLeftIcon, RefreshIcon, SettingsIcon } from './Icons';
+import { AlertIcon, ArrowLeftIcon, RefreshIcon } from './Icons';
 import { ProactiveDraft } from './ProactiveDraft';
 import {
   classifyProactiveOutcome,
@@ -149,7 +151,7 @@ function LifeRecords({
 
 export function LifeNowPage({ onBack, liveActivity }: { onBack: () => void; liveActivity?: string }) {
   const href = useLocationHref();
-  const tab = lifeTabFromHref(href);
+  const tab = worldTabFromHref(href);
   const [activity, setActivity] = useState<ActivityResponse | null>(null);
   const [timeline, setTimeline] = useState<LifeTimelineOut | null>(null);
   const [proactiveSummary, setProactiveSummary] = useState<ProactiveResponse | null>(null);
@@ -161,8 +163,8 @@ export function LifeNowPage({ onBack, liveActivity }: { onBack: () => void; live
   const [timelineFailed, setTimelineFailed] = useState(false);
   const [showRecords, setShowRecords] = useState(false);
 
-  const openTab = (next: 'now' | 'rhythm') => {
-    navigate(lifeTabHref(next, href + window.location.hash));
+  const openTab = (next: WorldTab) => {
+    navigate(worldTabHref(next, href));
   };
 
   const loadProactiveSummary = useCallback(async () => {
@@ -212,7 +214,27 @@ export function LifeNowPage({ onBack, liveActivity }: { onBack: () => void; live
   };
 
   if (tab === 'rhythm') {
-    return <LifePage onBack={() => openTab('now')} backLabel="返回生活" />;
+    return <LifePage onBack={() => openTab('now')} backLabel="返回世界" />;
+  }
+
+  if (tab === 'lorebook' || tab === 'diary') {
+    return (
+      <div className="page life-page">
+        <header className="life-page__header">
+          <button className="button button--small button--ghost" type="button" onClick={onBack}>
+            <ArrowLeftIcon />返回
+          </button>
+          <h1 className="page__title">世界</h1>
+          <div className="mem-subswitch" role="tablist" aria-label="世界分区">
+            <button type="button" role="tab" aria-selected={false} className="mem-subswitch__item" onClick={() => openTab('now')}>此刻与日程</button>
+            <button type="button" role="tab" aria-selected={tab === 'lorebook'} className={`mem-subswitch__item${tab === 'lorebook' ? ' mem-subswitch__item--active' : ''}`} onClick={() => openTab('lorebook')}>世界书</button>
+            <button type="button" role="tab" aria-selected={tab === 'diary'} className={`mem-subswitch__item${tab === 'diary' ? ' mem-subswitch__item--active' : ''}`} onClick={() => openTab('diary')}>日记与创作</button>
+            <button type="button" role="tab" aria-selected={false} className="mem-subswitch__item" onClick={() => openTab('rhythm')}>作息规则</button>
+          </div>
+        </header>
+        {tab === 'lorebook' ? <KnowledgeWorkspace /> : <WorldExtrasPanel />}
+      </div>
+    );
   }
 
   const recentRecords = proactiveSummary?.recent ?? [];
@@ -231,10 +253,13 @@ export function LifeNowPage({ onBack, liveActivity }: { onBack: () => void; live
         <button className="button button--small button--ghost" type="button" onClick={onBack}>
           <ArrowLeftIcon />返回
         </button>
-        <h1 className="page__title">生活</h1>
-        <button className="life-rhythm-link" type="button" onClick={() => openTab('rhythm')}>
-          <SettingsIcon size={15} />生活节奏
-        </button>
+        <h1 className="page__title">世界</h1>
+        <div className="mem-subswitch" role="tablist" aria-label="世界分区">
+          <button type="button" role="tab" aria-selected={true} className="mem-subswitch__item mem-subswitch__item--active" onClick={() => openTab('now')}>此刻与日程</button>
+          <button type="button" role="tab" aria-selected={false} className="mem-subswitch__item" onClick={() => openTab('lorebook')}>世界书</button>
+          <button type="button" role="tab" aria-selected={false} className="mem-subswitch__item" onClick={() => openTab('diary')}>日记与创作</button>
+          <button type="button" role="tab" aria-selected={false} className="mem-subswitch__item" onClick={() => openTab('rhythm')}>作息规则</button>
+        </div>
       </header>
 
       {error ? (

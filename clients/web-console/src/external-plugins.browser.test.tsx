@@ -574,7 +574,8 @@ describe('布局：桌面一行，窄屏折成竖排且不横向溢出', () => {
     const page = await openPage(state, { width: 375, height: 667 });
 
     await page.fill('#ep-endpoint', 'http://127.0.0.1:8197');
-    await page.getByTestId('ep-grant-tools').check();
+    await page.locator('.ep-grant').filter({ has: page.getByTestId('ep-grant-tools') }).click();
+    expect(await page.getByTestId('ep-grant-tools').isChecked()).toBe(true);
     await page.getByTestId('ep-submit').click();
     await page.getByTestId('ep-row-example.notes').waitFor({ timeout: 15_000 });
 

@@ -2634,3 +2634,380 @@ export interface ExternalPluginRegisterBody {
   granted_capabilities?: ExternalCapability[];
   enabled?: boolean;
 }
+
+/* -------------------------------------------------- 记忆召回与思考透视（Phase 1） */
+
+export type MemoryRecallDebugScope = 'private' | 'group';
+
+export interface MemoryRecallDebugRequest {
+  query: string;
+  scope?: MemoryRecallDebugScope;
+  include_history?: boolean;
+  limit?: number;
+}
+
+export interface RecallPathCounts {
+  recent: number;
+  hot: number;
+  keyword: number;
+  entity: number;
+  union_total: number;
+}
+
+export interface RecallDiagnostics {
+  assertion_paths: RecallPathCounts;
+  episode_fetched: number;
+  episode_deduped: number;
+  filtered_out: number;
+  absolute_gate_rejected: number;
+  relative_floor_rejected: number;
+  budget_truncated: number;
+}
+
+export interface RecallRawSignals {
+  bm25: number | null;
+  cosine: number | null;
+  rerank: number | null;
+  entity_hit: boolean;
+}
+
+export interface RecallDebugHit {
+  memory_id: string;
+  kind: string;
+  usage: string;
+  text: string;
+  origin: string;
+  visibility: string;
+  confidence: number;
+  score: number;
+  raw_signals: RecallRawSignals;
+  valid_until: string | null;
+  source_event_ids: string[];
+}
+
+export interface MemoryRecallDebugResponse {
+  query: string;
+  scope: MemoryRecallDebugScope;
+  strategy: string;
+  skipped_reason: string | null;
+  history_mode: boolean;
+  diagnostics: RecallDiagnostics;
+  hits: RecallDebugHit[];
+  rendered_evidence: string;
+}
+
+/* -------------------------------------------------- 记忆冲突待确认收件箱（Phase 2） */
+
+export type MemoryConflictKind = 'single_value_slot' | 'opposite_preference';
+
+export interface MemoryConflictItem {
+  memory_id: string;
+  text: string;
+  value: string | null;
+  origin: string;
+  confidence: number;
+  created_at: string | null;
+  source_event_ids: string[];
+}
+
+export interface MemoryConflictCluster {
+  conflict_id: string;
+  kind: MemoryConflictKind;
+  slot: string;
+  visibility: string;
+  reason: string;
+  items: MemoryConflictItem[];
+}
+
+export interface MemoryConflictsResponse {
+  conflicts: MemoryConflictCluster[];
+}
+
+export type MemoryConflictResolveAction = 'keep_one' | 'mark_historical' | 'retract_all';
+
+export interface MemoryConflictResolveRequest {
+  action: MemoryConflictResolveAction;
+  target_memory_ids: string[];
+  keep_memory_id?: string | null;
+  reason?: string;
+}
+
+export interface MemoryConflictResolveResponse {
+  action: MemoryConflictResolveAction;
+  updated_count: number;
+  kept_memory_id: string | null;
+}
+
+/* -------------------------------------------------- 知识库与世界书（P0-1） */
+
+export type KnowledgeSourceKind = 'user_statement' | 'verified_source' | 'external_observation';
+
+export interface KnowledgeItemRecord {
+  item_id: string;
+  topic: string;
+  claim: string;
+  source_url: string | null;
+  source_kind: KnowledgeSourceKind;
+  observed_at: string;
+  valid_until: string | null;
+  confidence: number;
+  expired: boolean;
+}
+
+export interface KnowledgeListResponse {
+  items: KnowledgeItemRecord[];
+}
+
+export interface KnowledgeCreateRequest {
+  topic: string;
+  claim: string;
+  source_url?: string | null;
+  source_kind?: KnowledgeSourceKind;
+  ttl_hours?: number | null;
+  visibility?: 'subject_private' | 'public';
+}
+
+export interface KnowledgeImportRequest {
+  filename: string;
+  content: string;
+  ttl_hours?: number | null;
+  visibility?: 'subject_private' | 'public';
+}
+
+export interface KnowledgeImportResponse {
+  imported: number;
+  items: KnowledgeItemRecord[];
+}
+
+export interface KnowledgeUpdateRequest {
+  topic?: string;
+  claim?: string;
+  ttl_hours?: number | null;
+  visibility?: 'subject_private' | 'public';
+}
+
+/* -------------------------------------------------- 标准 MCP 客户端（P0-2） */
+
+export interface McpToolGrant {
+  name: string;
+  description: string;
+  enabled: boolean;
+  requires_confirmation: boolean;
+}
+
+export interface McpServerRecord {
+  id: string;
+  name: string;
+  endpoint: string;
+  enabled: boolean;
+  auth_header_name: string | null;
+  has_auth_token: boolean;
+  tools: McpToolGrant[];
+  last_probed_at: string | null;
+  last_error: string | null;
+}
+
+export interface McpProbeToolSpec {
+  name: string;
+  description: string;
+  input_schema?: Record<string, unknown>;
+}
+
+export interface McpProbeResponse {
+  server_name: string;
+  server_version: string | null;
+  tools: McpProbeToolSpec[];
+}
+
+export interface McpServersResponse {
+  servers: McpServerRecord[];
+}
+
+/* -------------------------------------------------- 平台能力矩阵 & 情绪表情包（P1-1） */
+
+export interface PlatformCapability {
+  channel: string;
+  label: string;
+  supports_stickers: boolean;
+  supports_voice_messages: boolean;
+  supports_realtime_voice_call: boolean;
+  supports_voice_barge_in: boolean;
+  supports_interactive_confirmation: boolean;
+  supports_proactive_push: boolean;
+  sticker_degradation_note: string;
+  voice_call_degradation_note: string;
+}
+
+export type StickerFrequency = 'never' | 'occasional' | 'active';
+
+export interface StickerRecord {
+  sticker_id: string;
+  label: string;
+  emotion: string;
+  image_url: string;
+  mime_type: string;
+  created_at: string;
+}
+
+export interface StickersStateResponse {
+  frequency: StickerFrequency;
+  items: StickerRecord[];
+  emotion_tags: string[];
+  platforms: PlatformCapability[];
+}
+
+/* -------------------------------------------------- 世界：位置天气、日记、创作与轮次观测 */
+
+export interface LocationConfig {
+  city: string;
+  latitude: number | null;
+  longitude: number | null;
+  enabled: boolean;
+}
+
+export interface WeatherSnapshot {
+  city: string;
+  condition: string;
+  temperature_c: number | null;
+  is_day: boolean | null;
+  observed_at: string | null;
+  status: 'ready' | 'unconfigured' | 'unavailable';
+  note: string;
+}
+
+export interface WorldRealityResponse {
+  config: LocationConfig;
+  weather: WeatherSnapshot;
+}
+
+export interface DiaryEntryRecord {
+  entry_id: string;
+  date: string;
+  title: string;
+  content: string;
+  mood: string;
+  weather_note: string | null;
+  origin: string;
+  fact_eligible: boolean;
+  source_activity_ids: string[];
+  created_at: string;
+}
+
+export interface DiaryListResponse {
+  entries: DiaryEntryRecord[];
+}
+
+export interface CreativeDraftRecord {
+  draft_id: string;
+  kind: 'photo_share' | 'creative_sketch';
+  caption: string;
+  image_prompt: string;
+  image_url: string | null;
+  state: 'draft' | 'shared' | 'text_only_shared' | 'skipped';
+  target_channel: string | null;
+  note: string;
+  created_at: string;
+}
+
+export interface CreativeListResponse {
+  drafts: CreativeDraftRecord[];
+}
+
+export interface TurnTelemetrySummary {
+  total_turns: number;
+  avg_total_ms: number;
+  avg_recall_ms: number;
+  avg_llm_ms: number;
+  total_prompt_tokens: number;
+  total_completion_tokens: number;
+  total_cached_tokens: number;
+  avg_cache_hit_ratio: number;
+}
+
+export interface TurnTelemetryItem {
+  turn_id: string;
+  channel: string;
+  model_id: string;
+  recall_ms: number;
+  compile_ms: number;
+  llm_ms: number;
+  delivery_ms: number;
+  total_ms: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  cached_tokens: number;
+  cache_hit_ratio: number;
+  memory_hits: number;
+  proactive_blocked_reason: string | null;
+  created_at: string;
+}
+
+export interface TurnTelemetryResponse {
+  summary: TurnTelemetrySummary;
+  recent: TurnTelemetryItem[];
+}
+
+/* -------------------------------------------------- 活人演化运维观测（Living Soul） */
+
+export interface OpenLoopRecord {
+  loop_id: string;
+  owner: 'user' | 'actor';
+  subject_id: string | null;
+  visibility: string;
+  title: string;
+  context_note: string;
+  expected_at: string | null;
+  expires_at: string;
+  state: 'open' | 'mentioned' | 'resolved' | 'expired' | 'retracted';
+  progress_steps: string[];
+  mention_count: number;
+  created_at: string;
+}
+
+export interface SharedSymbolRecord {
+  symbol_id: string;
+  phrase: string;
+  meaning: string;
+  hit_count: number;
+  last_used_at: string | null;
+}
+
+export interface RelationshipMilestoneRecord {
+  milestone_id: string;
+  date: string;
+  title: string;
+  summary: string;
+}
+
+export interface LivingStrataResponse {
+  stance: 'new' | 'familiar' | 'close' | 'deep_trust';
+  shared_symbols: SharedSymbolRecord[];
+  milestones: RelationshipMilestoneRecord[];
+}
+
+export interface CurrentObsessionRecord {
+  topic: string;
+  started_at: string;
+  expires_at: string;
+  enthusiasm: number;
+}
+
+export interface LivingStateResponse {
+  actor_id: string;
+  valence: number;
+  arousal: number;
+  mood_label: string;
+  social_battery: number;
+  current_obsessions: CurrentObsessionRecord[];
+  soft_catchphrases: string[];
+  updated_at: string;
+}
+
+export interface UnsentDraftRecord {
+  draft_id: string;
+  text: string;
+  reason_unsent: string;
+  created_at: string;
+  expires_at: string;
+  mentioned: boolean;
+}

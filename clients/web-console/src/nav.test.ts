@@ -64,17 +64,18 @@ const EXPECTED_ORDER = [
   'nav-memory',
   'nav-persona',
   'nav-relationships',
-  'nav-life',
-  'nav-logs',
+  'nav-world',
+  'nav-extensions',
   'nav-live',
   'nav-desktop',
+  'nav-logs',
   'nav-settings',
   'nav-version',
 ];
 
-const EXPECTED_LABELS = ['总览', '对话', '记忆', '人设', '关系', '生活', '日志', '直播', '桌面', '设置'];
-const EXPECTED_ORDER_MEMBER = EXPECTED_ORDER.filter((id) => id !== 'nav-live' && id !== 'nav-desktop');
-const EXPECTED_LABELS_MEMBER = EXPECTED_LABELS.filter((label) => label !== '直播' && label !== '桌面');
+const EXPECTED_LABELS = ['总览', '对话', '记忆', '人设', '关系', '世界', '扩展', '直播', '桌面', '日志', '设置'];
+const EXPECTED_ORDER_MEMBER = EXPECTED_ORDER.filter((id) => id !== 'nav-extensions' && id !== 'nav-live' && id !== 'nav-desktop');
+const EXPECTED_LABELS_MEMBER = EXPECTED_LABELS.filter((label) => label !== '扩展' && label !== '直播' && label !== '桌面');
 
 function renderShell(route: Route): string {
   return renderToStaticMarkup(
@@ -152,20 +153,20 @@ it('places the live entry in its own group after the content chain and before se
   ];
   for (const surface of surfaces) {
     const nav = navigationRegion(surface);
-    // 按**元素标签**的位置排，不按字符串流：`data-nav-group="live"` 这个属性
+    // 按**元素标签**的位置排，不按字符串流：`data-nav-group="reach"` 这个属性
     // 本身也含有 `nav-live` 字样，直接 `indexOf('nav-live')` 会命中那个属性，
     // 于是位置比较变成「组容器 vs 生活项」，看起来像顺序错了。
     const at = (testid: string) => nav.indexOf(`data-testid="${testid}"`);
     // 内容链整体在直播组之前；直播组在底部设置之前。
     expect(at('nav-relationships')).toBeLessThan(at('nav-live'));
-    expect(at('nav-life')).toBeLessThan(at('nav-live'));
+    expect(at('nav-world')).toBeLessThan(at('nav-live'));
     expect(at('nav-live')).toBeLessThan(at('nav-settings'));
     expect(nav).toMatch(/data-testid="nav-live"[^>]*aria-current="page"/);
-    // 组结构：直播单独一个 `<ul data-nav-group="live">`，不是平铺进主组。
+    // 组结构：直播单独一个 `<ul data-nav-group="reach">`，不是平铺进主组。
     // 先定位到那个 `<ul>` 的真实起点（`data-nav-group` 出现在标签属性里，
     // 直接从属性名切会从标签中间开始，取到的就不再是「这一组」）。
-    const liveListAt = nav.lastIndexOf('<ul', nav.indexOf('data-nav-group="live"'));
-    const primaryListAt = nav.lastIndexOf('<ul', nav.indexOf('data-nav-group="primary"'));
+    const liveListAt = nav.lastIndexOf('<ul', nav.indexOf('data-nav-group="reach"'));
+    const primaryListAt = nav.lastIndexOf('<ul', nav.indexOf('data-nav-group="interaction"'));
     expect(primaryListAt).toBeGreaterThanOrEqual(0);
     expect(liveListAt).toBeGreaterThan(primaryListAt);
     // 第二个组带组边界标记（间距/分隔线的挂点）；第一个不带。
@@ -173,8 +174,8 @@ it('places the live entry in its own group after the content chain and before se
     expect(nav.slice(primaryListAt, nav.indexOf('>', primaryListAt))).not.toContain('data-group-first');
     // 直播项在它自己的组里、而且是那一组的第一项：切到本组 `</ul>` 为止。
     const liveList = nav.slice(liveListAt, nav.indexOf('</ul>', liveListAt));
-    expect(testidsIn(liveList)).toEqual(['nav-live']);
-    expect(labelsIn(liveList)).toEqual(['直播']);
+    expect(testidsIn(liveList)).toEqual(['nav-extensions', 'nav-live', 'nav-desktop']);
+    expect(labelsIn(liveList)).toEqual(['扩展', '直播', '桌面']);
     // 主组里没有直播：分组是真的分组，不是「主组多一项、外面再套个壳」。
     const primaryList = nav.slice(primaryListAt, nav.indexOf('</ul>', primaryListAt));
     expect(primaryList).not.toContain('nav-live');
@@ -187,7 +188,7 @@ it('does not give a non-owner the live entry, and its group disappears with it',
   }));
   const nav = navigationRegion(html);
   expect(nav).not.toContain('nav-live');
-  expect(nav).not.toContain('data-nav-group="live"');
+  expect(nav).not.toContain('data-nav-group="reach"');
   // 负向断言必须配正向断言：主组照旧在，别把「没给直播」读成「导航坏了」。
   expect(testidsIn(nav)).toEqual(EXPECTED_ORDER_MEMBER);
   expect(labelsIn(nav)).toEqual(EXPECTED_LABELS_MEMBER);
@@ -237,10 +238,10 @@ describe('一级导航的顺序（用户拍板的 A 方案）', () => {
     expect(testidsIn(navigationRegion(renderShell({ name: 'dashboard' })))).toEqual(EXPECTED_ORDER);
     // 显式再断一次相邻关系，失败信息能直接指出是哪一项挤错了位置
     const order = testidsIn(navigationRegion(renderShell({ name: 'dashboard' })));
-    expect(order.indexOf('nav-logs')).toBe(order.indexOf('nav-life') + 1);
+    expect(order.indexOf('nav-logs')).toBeLessThan(order.indexOf('nav-settings'));
     expect(order.indexOf('nav-relationships')).toBe(order.indexOf('nav-persona') + 1);
-    expect(order.indexOf('nav-live')).toBe(order.indexOf('nav-logs') + 1);
-    expect(order.indexOf('nav-desktop')).toBe(order.indexOf('nav-settings') - 1);
+    expect(order.indexOf('nav-live')).toBe(order.indexOf('nav-extensions') + 1);
+    expect(order.indexOf('nav-desktop')).toBe(order.indexOf('nav-logs') - 1);
   });
 
   it('普通用户看到的序列里没有直播，其余项与位置完全不变', () => {
@@ -253,7 +254,7 @@ describe('一级导航的顺序（用户拍板的 A 方案）', () => {
     // 抽掉直播之后，相邻关系仍然是它原来的样子（不是把生活顶上来的另一种顺序）。
     const order = testidsIn(region);
     expect(order.indexOf('nav-relationships')).toBe(order.indexOf('nav-persona') + 1);
-    expect(order.indexOf('nav-logs')).toBe(order.indexOf('nav-life') + 1);
+    expect(order.indexOf('nav-logs')).toBeLessThan(order.indexOf('nav-settings'));
   });
 
   it('导航文字的顺序同样是契约（testid 对但文字错也算错）', () => {
@@ -322,7 +323,7 @@ const ALL_ROUTES: Array<{ route: Route; label: string; highlight: string | null 
   { route: { name: 'memory' }, label: '/memory', highlight: 'nav-memory' },
   { route: { name: 'memoryGraph' }, label: '/memory/graph', highlight: 'nav-memory' },
   { route: { name: 'persona' }, label: '/persona', highlight: 'nav-persona' },
-  { route: { name: 'now' }, label: '/life', highlight: 'nav-life' },
+  { route: { name: 'world' }, label: '/world', highlight: 'nav-world' },
   // 日志是一级页：高亮「日志」，不是「设置」。写成 settings 的话，
   // 打开日志页时左导航会指向一个不是当前页的地方。
   { route: { name: 'logs' }, label: '/logs', highlight: 'nav-logs' },
@@ -349,9 +350,9 @@ const ALL_ROUTES: Array<{ route: Route; label: string; highlight: string | null 
     highlight: 'nav-persona',
   },
   {
-    route: { name: 'legacyRedirect', to: '/life?tab=rhythm' },
+    route: { name: 'legacyRedirect', to: '/world?tab=rhythm' },
     label: '/settings/life（旧）',
-    highlight: 'nav-life',
+    highlight: 'nav-world',
   },
   {
     // 旧地址的高亮必须是「关系」——否则从旧书签进来会先亮一下「设置」再跳走。
@@ -423,7 +424,7 @@ describe('当前项：aria-current="page" 唯一且指对地方', () => {
     // 否则用户会看到「设置」亮一下再跳到「记忆」。
     expect(activeNavId(parseRoute('/settings/memory'))).toBe('memory');
     expect(activeNavId(parseRoute('/settings/dialogue'))).toBe('persona');
-    expect(activeNavId(parseRoute('/settings/life'))).toBe('life');
+    expect(activeNavId(parseRoute('/settings/life'))).toBe('world');
     // 「关系」同理：`/settings/identity` 的前缀也是 /settings，但目标页是关系。
     expect(activeNavId(parseRoute('/settings/identity'))).toBe('relationships');
   });
@@ -468,10 +469,10 @@ describe('旧地址重定向表：四条精确命中，表外一律 notFound', (
     });
   });
 
-  it('/settings/life → /life?tab=rhythm（生活节奏回到生活页）', () => {
+  it('/settings/life → /world?tab=rhythm（生活节奏回到生活页）', () => {
     expect(parseRoute('/settings/life')).toEqual({
       name: 'legacyRedirect',
-      to: '/life?tab=rhythm',
+      to: '/world?tab=rhythm',
     });
   });
 
@@ -519,7 +520,7 @@ describe('设置中心不再提供「关系」入口', () => {
   });
 
   it('所有设置条目都指向"留在设置里的真实子页"，不是旧地址', () => {
-    const entries = SETTINGS_GROUPS.flatMap((group) => group.entries);
+    const entries = SETTINGS_GROUPS.filter(group => group.key !== 'connectors').flatMap(group => group.entries);
     expect(entries.length).toBeGreaterThan(0);
     for (const entry of entries) {
       // 旧地址只该由书签/外链命中；设置页自己不能长出一条会立刻跳走的入口
@@ -718,7 +719,7 @@ describe('外壳结构不变式', () => {
     expect(header).not.toContain('aria-label="快捷导航"');
     // 「没有任何入口丢失」：原顶栏入口的目的地都由左导航覆盖
     const nav = navigationRegion(html);
-    for (const testid of ['nav-dashboard', 'nav-settings', 'nav-life', 'nav-persona']) {
+    for (const testid of ['nav-dashboard', 'nav-settings', 'nav-world', 'nav-persona']) {
       expect(nav, `左导航没有覆盖 ${testid}`).toContain(`data-testid="${testid}"`);
     }
     // 窄屏账号区在抽屉里；桌面不渲染抽屉，所以不会出现第二个 nav-logout

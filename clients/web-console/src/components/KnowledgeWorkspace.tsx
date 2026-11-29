@@ -1,0 +1,304 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { api } from '../api';
+import { explainError, type ExplainedError } from '../errors';
+import type {
+  KnowledgeCreateRequest,
+  KnowledgeImportRequest,
+  KnowledgeImportResponse,
+  KnowledgeItemRecord,
+  KnowledgeListResponse,
+} from '../types';
+import '../knowledge.css';
+
+const TTL_CHOICES: Array<{ label: string; value: string; hours: number | null }> = [
+  { label: '永久有效（世界书 / 长期资料）', value: 'permanent', hours: null },
+  { label: '30 天', value: '720', hours: 720 },
+  { label: '7 天', value: '168', hours: 168 },
+  { label: '24 小时', value: '24', hours: 24 },
+];
+
+const SOURCE_LABELS: Record<string, string> = {
+  user_statement: '用户资料',
+  verified_source: '已核验来源',
+  external_observation: '外部观察',
+};
+
+function formatDate(iso: string | null | undefined): string {
+  if (!iso) return '永久有效';
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) return iso;
+  return parsed.toLocaleDateString('zh-CN');
+}
+
+export interface KnowledgeWorkspaceProps {
+  onList?: (opts: { q?: string; includeExpired?: boolean; signal?: AbortSignal }) => Promise<KnowledgeListResponse>;
+  onCreate?: (body: KnowledgeCreateRequest) => Promise<KnowledgeItemRecord>;
+  onImport?: (body: KnowledgeImportRequest) => Promise<KnowledgeImportResponse>;
+  onDelete?: (itemId: string) => Promise<{ item_id: string; deleted: boolean }>;
+}
+
+export function KnowledgeWorkspace({
+  onList = api.listKnowledge,
+  onCreate = api.createKnowledge,
+  onImport = api.importKnowledge,
+  onDelete = api.deleteKnowledge,
+}: KnowledgeWorkspaceProps = {}): React.ReactElement {
+  const [items, setItems] = useState<KnowledgeItemRecord[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [search, setSearch] = useState('');
+  const [includeExpired, setIncludeExpired] = useState(false);
+  const [error, setError] = useState<ExplainedError | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const [showCreate, setShowCreate] = useState(false);
+  const [topic, setTopic] = useState('');
+  const [claim, setClaim] = useState('');
+  const [ttlKey, setTtlKey] = useState('permanent');
+  const [visibility, setVisibility] = useState<'subject_private' | 'public'>('subject_private');
+  const [submitting, setSubmitting] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const load = useCallback(
+    async (signal?: AbortSignal) => {
+      setLoading(true);
+      setError(null);
+      try {
+        const res = await onList({ q: search, includeExpired, signal });
+        if (!signal?.aborted) setItems(res.items);
+      } catch (err) {
+        if (!signal?.aborted) setError(explainError(err));
+      } finally {
+        if (!signal?.aborted) setLoading(false);
+      }
+    },
+    [onList, search, includeExpired],
+  );
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void load(controller.signal);
+    return () => controller.abort();
+  }, [load]);
+
+  async function handleCreate(event: React.FormEvent): Promise<void> {
+    event.preventDefault();
+    if (!topic.trim() || !claim.trim()) return;
+    setSubmitting(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const ttl = TTL_CHOICES.find((c) => c.value === ttlKey)?.hours ?? null;
+      await onCreate({
+        topic: topic.trim(),
+        claim: claim.trim(),
+        source_kind: 'user_statement',
+        ttl_hours: ttl,
+        visibility,
+      });
+      setTopic('');
+      setClaim('');
+      setShowCreate(false);
+      setNotice('已添加到知识与资料库。');
+      await load();
+    } catch (err) {
+      setError(explainError(err));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function handleFileSelect(event: React.ChangeEvent<HTMLInputElement>): Promise<void> {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    setSubmitting(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const text = await file.text();
+      const ttl = TTL_CHOICES.find((c) => c.value === ttlKey)?.hours ?? null;
+      const res = await onImport({
+        filename: file.name,
+        content: text,
+        ttl_hours: ttl,
+        visibility,
+      });
+      setNotice(`已从「${file.name}」切片导入 ${res.imported} 条资料。`);
+      await load();
+    } catch (err) {
+      setError(explainError(err));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function handleDelete(item: KnowledgeItemRecord): Promise<void> {
+    setError(null);
+    setNotice(null);
+    try {
+      await onDelete(item.item_id);
+      setItems((prev) => prev.filter((x) => x.item_id !== item.item_id));
+      setNotice(`已删除「${item.topic}」。`);
+    } catch (err) {
+      setError(explainError(err));
+    }
+  }
+
+  return (
+    <div className="kb" data-testid="knowledge-workspace">
+      <section className="panel mem-section">
+        <div className="kb__toolbar">
+          <input
+            type="search"
+            className="kb__search"
+            value={search}
+            placeholder="搜索主题、关键词或正文…"
+            aria-label="搜索知识与资料"
+            data-testid="kb-search"
+            onChange={(e) => setSearch(e.target.value)}
+          />
+          <label className="kb__check">
+            <input
+              type="checkbox"
+              checked={includeExpired}
+              data-testid="kb-include-expired"
+              onChange={(e) => setIncludeExpired(e.target.checked)}
+            />
+            <span>含已过期</span>
+          </label>
+          <div className="kb__actions">
+            <button
+              type="button"
+              className="btn btn--primary mem-action"
+              data-testid="kb-toggle-create"
+              onClick={() => setShowCreate((v) => !v)}
+            >
+              {showCreate ? '收起表单' : '新建条目'}
+            </button>
+            <button
+              type="button"
+              className="btn mem-action"
+              disabled={submitting}
+              data-testid="kb-import-btn"
+              onClick={() => fileInputRef.current?.click()}
+            >
+              导入 .md / .txt
+            </button>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".md,.markdown,.txt,text/plain,text/markdown"
+              hidden
+              data-testid="kb-file-input"
+              onChange={(e) => void handleFileSelect(e)}
+            />
+          </div>
+        </div>
+
+        {showCreate ? (
+          <form className="kb__form" onSubmit={(e) => void handleCreate(e)} data-testid="kb-create-form">
+            <div className="kb__form-grid">
+              <label className="mem-field">
+                <span>主题 / 触发标题</span>
+                <input
+                  type="text"
+                  value={topic}
+                  maxLength={160}
+                  placeholder="例如：世界观 · 咖啡馆设定 / 项目部署规范"
+                  data-testid="kb-input-topic"
+                  onChange={(e) => setTopic(e.target.value)}
+                />
+              </label>
+              <label className="mem-field">
+                <span>有效期</span>
+                <select value={ttlKey} onChange={(e) => setTtlKey(e.target.value)}>
+                  {TTL_CHOICES.map((c) => (
+                    <option key={c.value} value={c.value}>{c.label}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="mem-field">
+                <span>可见范围</span>
+                <select
+                  value={visibility}
+                  onChange={(e) => setVisibility(e.target.value as 'subject_private' | 'public')}
+                >
+                  <option value="subject_private">仅私聊</option>
+                  <option value="public">公开可用</option>
+                </select>
+              </label>
+              <label className="mem-field mem-field--wide">
+                <span>内容</span>
+                <textarea
+                  value={claim}
+                  maxLength={4000}
+                  rows={4}
+                  placeholder="填写背景设定、参考资料或操作规范；对话聊到相关主题时按需引入。"
+                  data-testid="kb-input-claim"
+                  onChange={(e) => setClaim(e.target.value)}
+                />
+              </label>
+            </div>
+            <div className="mem-form-actions">
+              <button
+                type="submit"
+                className="btn btn--primary mem-action"
+                disabled={submitting || !topic.trim() || !claim.trim()}
+                data-testid="kb-submit-create"
+              >
+                {submitting ? '保存中…' : '保存条目'}
+              </button>
+            </div>
+          </form>
+        ) : null}
+
+        {notice ? (
+          <div className="kb__notice" role="status" data-testid="kb-notice">
+            {notice}
+          </div>
+        ) : null}
+
+        {error ? (
+          <div className="kb__error" role="alert" data-testid="kb-error">
+            <strong>{error.reason}</strong>
+            {error.hint ? <p>{error.hint}</p> : null}
+          </div>
+        ) : null}
+
+        {!loading && !error && items.length === 0 ? (
+          <div className="kb__empty" data-testid="kb-empty">
+            还没有知识或世界书条目。可以手动新建，或直接导入 Markdown / TXT 文档切片。
+          </div>
+        ) : null}
+
+        <ul className="kb__list">
+          {items.map((item) => (
+            <li key={item.item_id} className="kb__card" data-testid={`kb-item-${item.item_id}`}>
+              <div className="kb__card-head">
+                <strong className="kb__card-topic">{item.topic}</strong>
+                <div className="kb__card-badges">
+                  <span className="kb__pill">{SOURCE_LABELS[item.source_kind] ?? item.source_kind}</span>
+                  <span className={`kb__pill${item.expired ? ' kb__pill--expired' : ''}`}>
+                    {item.expired ? '已过期' : formatDate(item.valid_until)}
+                  </span>
+                </div>
+              </div>
+              <p className="kb__card-claim">{item.claim}</p>
+              <div className="kb__card-foot">
+                <span className="kb__card-meta">记录于 {formatDate(item.observed_at)}</span>
+                <button
+                  type="button"
+                  className="btn mem-action mem-action--danger"
+                  data-testid={`kb-delete-${item.item_id}`}
+                  onClick={() => void handleDelete(item)}
+                >
+                  删除
+                </button>
+              </div>
+            </li>
+          ))}
+        </ul>
+      </section>
+    </div>
+  );
+}

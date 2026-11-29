@@ -208,16 +208,25 @@ def _provider_shape_issues(pid: str, cfg: dict) -> list[ValidationIssue]:
             )
 
     if ModelCapability.embed in capabilities:
-        extra = cfg.get("extra") if isinstance(cfg.get("extra"), dict) else {}
-        account_id = str((extra or {}).get("account_id") or "").strip()
-        if not account_id and not base_url:
-            issues.append(
-                ValidationIssue(
-                    f"providers.{pid}.extra.account_id",
-                    "Cloudflare 嵌入需要 account_id（供应商的 extra.account_id，"
-                    "对应环境变量 LING_EMBEDDING_ACCOUNT_ID），或直接给出完整 base_url",
+        if kind == ProviderKind.openai_embedding.value:
+            if not base_url:
+                issues.append(
+                    ValidationIssue(
+                        f"providers.{pid}.base_url",
+                        "OpenAI 兼容向量供应商必须提供 base_url（例如 https://api.openai.com/v1）",
+                    )
                 )
-            )
+        else:
+            extra = cfg.get("extra") if isinstance(cfg.get("extra"), dict) else {}
+            account_id = str((extra or {}).get("account_id") or "").strip()
+            if not account_id and not base_url:
+                issues.append(
+                    ValidationIssue(
+                        f"providers.{pid}.extra.account_id",
+                        "Cloudflare 嵌入需要 account_id（供应商的 extra.account_id，"
+                        "对应环境变量 LING_EMBEDDING_ACCOUNT_ID），或直接给出完整 base_url",
+                    )
+                )
         if base_url and not (
             base_url.startswith("http://") or base_url.startswith("https://")
         ):

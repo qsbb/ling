@@ -128,7 +128,9 @@ export const PROVIDER_KIND_OPTIONS = [
   // 非对话能力：请求体与返回结构都和 chat 不同，所以单独列出来，
   // 不混进「OpenAI 兼容」里让用户换个地址就以为能用。
   { value: 'cloudflare_embedding', label: '嵌入（Cloudflare）' },
+  { value: 'openai_embedding', label: '嵌入（OpenAI 兼容）' },
   { value: 'siliconflow_rerank', label: '重排（SiliconFlow）' },
+  { value: 'openai_rerank', label: '重排（OpenAI 兼容）' },
   { value: 'siliconflow_asr', label: '语音识别（SiliconFlow）' },
   { value: 'dashscope_asr', label: '语音识别（百炼 Qwen）' },
   { value: 'minimax_tts', label: '语音合成（MiniMax）' },
@@ -423,18 +425,21 @@ export function providerShapeIssues(input: {
     kind === 'anthropic' ||
     kind === 'chat_responses' ||
     kind === 'local';
-  const isRerank = kind === 'siliconflow_rerank';
+  const isRerank = kind === 'siliconflow_rerank' || kind === 'openai_rerank';
+  const isOpenAIEmbed = kind === 'openai_embedding';
   const isEmbed = kind === 'cloudflare_embedding';
   const isAsr = kind === 'siliconflow_asr' || kind === 'dashscope_asr';
   const validUrl = /^https?:\/\//.test(baseUrl);
 
-  if (isChat || isRerank) {
+  if (isChat || isRerank || isOpenAIEmbed) {
     if (!baseUrl) {
       issues.push({
         field: `providers.${providerId}.base_url`,
         message: isChat
           ? '兼容接口必须提供 API 地址（base_url）'
-          : '重排供应商必须提供 API 地址（base_url，例如 https://api.siliconflow.cn/v1）',
+          : isOpenAIEmbed
+            ? 'OpenAI 兼容嵌入供应商必须提供 API 地址（base_url，例如 https://api.openai.com/v1）'
+            : '重排供应商必须提供 API 地址（base_url，例如 https://api.siliconflow.cn/v1）',
       });
     } else if (!validUrl) {
       issues.push({

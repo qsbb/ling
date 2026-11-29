@@ -1,0 +1,275 @@
+/* 记忆召回与思考透视台（/memory?tab=debug） */
+
+.mem-debug {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.mem-debug__form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.mem-debug__input-row {
+  display: flex;
+  gap: 8px;
+  min-width: 0;
+}
+
+.mem-debug__query {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 8px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: var(--paper-raised);
+  color: var(--ink);
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+
+.mem-debug__controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+
+.mem-debug__segmented {
+  display: inline-flex;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--paper);
+}
+
+.mem-debug__seg-btn {
+  border: none;
+  background: transparent;
+  color: var(--ink-soft);
+  padding: 5px 12px;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.mem-debug__seg-btn--active {
+  background: var(--paper-raised);
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.mem-debug__check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--ink-soft);
+  cursor: pointer;
+}
+
+.mem-debug__error {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid #d8b4ac;
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 13px;
+}
+
+.mem-debug__error p {
+  margin: 4px 0 0;
+}
+
+.mem-debug__status-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.mem-debug__pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--paper);
+  color: var(--ink-soft);
+  font-size: 11.5px;
+}
+
+.mem-debug__pill--strategy {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color: var(--ink);
+}
+
+.mem-debug__pill--history {
+  border-color: var(--line-strong);
+  color: var(--ink);
+}
+
+.mem-debug__pill--readonly {
+  color: var(--ink-faint);
+}
+
+.mem-debug__notice {
+  padding: 8px 10px;
+  margin-bottom: 12px;
+  border-radius: 8px;
+  border: 1px dashed var(--line-strong);
+  background: var(--paper);
+  color: var(--ink-soft);
+  font-size: 12.5px;
+}
+
+.mem-debug__funnel {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+}
+
+.mem-debug__metric-group {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: var(--paper);
+  min-width: 0;
+}
+
+.mem-debug__metric-title {
+  font-size: 11.5px;
+  color: var(--ink-faint);
+  margin-bottom: 6px;
+}
+
+.mem-debug__metric-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  font-size: 12.5px;
+  color: var(--ink-soft);
+}
+
+.mem-debug__metric-row strong {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.mem-debug__metric-total {
+  color: var(--ink);
+}
+
+.mem-debug__section-head {
+  margin-bottom: 10px;
+}
+
+.mem-debug__empty {
+  padding: 16px 12px;
+  border: 1px dashed var(--line-strong);
+  border-radius: 10px;
+  color: var(--ink-soft);
+  font-size: 13px;
+  text-align: center;
+}
+
+.mem-debug__groups {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.mem-debug__group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mem-debug__group-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-soft);
+}
+
+.mem-debug__group-label--warn {
+  color: var(--danger);
+}
+
+.mem-debug__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mem-debug__card {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: var(--paper);
+  min-width: 0;
+}
+
+.mem-debug__card-text {
+  margin: 0 0 6px;
+  font-size: 13.5px;
+  line-height: 1.65;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.mem-debug__card-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  font-size: 11.5px;
+  color: var(--ink-faint);
+}
+
+.mem-debug__signals {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.mem-debug__sig {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--paper-raised);
+  color: var(--ink-soft);
+}
+
+.mem-debug__sig--hit {
+  border-color: var(--line-strong);
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.mem-debug__pre {
+  margin: 0;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--paper);
+  color: var(--ink);
+  font-size: 12.5px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 520px) {
+  .mem-debug__input-row {
+    flex-direction: column;
+  }
+}

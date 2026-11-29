@@ -348,7 +348,7 @@ describe('分区入口', () => {
     expect(memoryTabHref('review')).toBe('/memory?tab=review');
     expect(memoryTabFromHref('/memory?tab=review')).toBe('review');
     // 默认仍是记忆库，旧路径仍开在记忆库。
-    expect(memoryTabFromHref('/memory')).toBe('content');
-    expect(memoryTabFromHref('/memory?tab=bogus')).toBe('content');
+    expect(memoryTabFromHref('/memory')).toBe('graph');
+    expect(memoryTabFromHref('/memory?tab=bogus')).toBe('graph');
   });
 });

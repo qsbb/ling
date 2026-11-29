@@ -16,8 +16,9 @@
  * 如果悄悄落到调参页，人就再也不会发现自己的链接拼错了。
  */
 
-export type PersonaTab = 'persona' | 'dialogue';
-export type LifeTab = 'now' | 'rhythm';
+export type PersonaTab = 'persona' | 'dialogue' | 'expressions';
+export type WorldTab = 'now' | 'lorebook' | 'diary' | 'rhythm';
+export type ExtensionsTab = 'connectors' | 'mcp' | 'plugins';
 
 /** 地址拆成 pathname + query（query 不解析成对象：只需读一个 `tab`）。 */
 function splitHref(href: string): { path: string; params: URLSearchParams } {
@@ -35,32 +36,46 @@ function splitHref(href: string): { path: string; params: URLSearchParams } {
 export function personaTabFromHref(href: string): PersonaTab {
   const { path, params } = splitHref(href);
   if (params.get('tab') === 'dialogue') return 'dialogue';
+  if (params.get('tab') === 'expressions') return 'expressions';
   if (path === '/settings/dialogue') return 'dialogue';
   return 'persona';
 }
 
 export function personaTabHref(tab: PersonaTab): string {
-  return tab === 'dialogue' ? '/persona?tab=dialogue' : '/persona';
+  if (tab === 'dialogue') return '/persona?tab=dialogue';
+  if (tab === 'expressions') return '/persona?tab=expressions';
+  return '/persona';
 }
 
 /**
- * 生活页的两个 tab：它现在在干嘛（只读状态）与生活节奏（⑧）。
- *
- * ⑧ 原来在 `/settings/life`。注意路由名仍叫 `now`（`/life`），
- * tab 名不能跟路由名撞：`now` 是内容 tab，`rhythm` 是调参 tab。
+ * 「世界」页三个分区：此刻与日程（now）、世界书与资料（lorebook）、作息规则（rhythm）。
  */
-export function lifeTabFromHref(href: string): LifeTab {
+export function worldTabFromHref(href: string): WorldTab {
   const { path, params } = splitHref(href);
-  if (params.get('tab') === 'rhythm') return 'rhythm';
   if (path === '/settings/life') return 'rhythm';
+  const tab = params.get('tab');
+  if (tab === 'lorebook' || tab === 'diary' || tab === 'rhythm') return tab;
   return 'now';
 }
 
-export function lifeTabHref(tab: LifeTab, href?: string): string {
-  if (href === undefined) return tab === 'rhythm' ? '/life?tab=rhythm' : '/life';
-  const url = new URL(href, 'http://localhost');
-  url.pathname = '/life';
-  if (tab === 'rhythm') url.searchParams.set('tab', 'rhythm');
-  else url.searchParams.delete('tab');
-  return `${url.pathname}${url.search}${url.hash}`;
+export function worldTabHref(tab: WorldTab, href = '/world'): string {
+  const { params } = splitHref(href);
+  if (tab === 'now') params.delete('tab');
+  else params.set('tab', tab);
+  const query = params.toString();
+  return query ? `/world?${query}` : '/world';
+}
+
+/**
+ * 「扩展」页三个分区：消息渠道（connectors）、标准 MCP（mcp）、外部插件（plugins）。
+ */
+export function extensionsTabFromHref(href: string): ExtensionsTab {
+  const { params } = splitHref(href);
+  const tab = params.get('tab');
+  if (tab === 'mcp' || tab === 'plugins') return tab;
+  return 'connectors';
+}
+
+export function extensionsTabHref(tab: ExtensionsTab): string {
+  return tab === 'connectors' ? '/extensions' : `/extensions?tab=${tab}`;
 }

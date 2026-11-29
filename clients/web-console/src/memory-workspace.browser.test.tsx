@@ -26,7 +26,7 @@ const CORE = '/v1/core-memory';
 const CONFIG = '/v1/settings/config';
 const STAMP = '2026-11-03T00:00:00Z';
 const TABS = {
-  '记忆库': '/memory',
+  '记忆库': '/memory?tab=content',
   '核心记忆': '/memory?tab=core',
   '学习设置': '/memory?tab=settings',
   '隐私与清理': '/memory?tab=privacy',
@@ -275,7 +275,7 @@ async function openWorkspace(options: MockOptions = {}) {
 }
 
 const nav = (page: Page) => page.getByRole('navigation', { name: '记忆分区', exact: true });
-const tabLink = (page: Page, tab: Tab) => nav(page).getByRole('link', { name: tab, exact: true });
+const tabLink = (page: Page, tab: Tab) => page.getByRole('tab', { name: tab === '记忆库' ? '列表' : tab, exact: true });
 const search = (page: Page) => page.getByRole('searchbox', { name: '搜索记忆库', exact: true });
 const results = (page: Page) => page.getByTestId('mem-results');
 const row = (page: Page, item: { text: string }) => results(page).getByRole('button', { name: item.text });
@@ -285,7 +285,6 @@ const coreText = (page: Page) => page.getByTestId('mem-core').getByText(CORE_ITE
 const privacyControl = (page: Page) => page.getByRole('button', { name: /遗忘全部|(?:清空|清除|删除|清理)全部/ });
 const retentionField = (page: Page) => page.getByRole('spinbutton', { name: /^最长保留天数/ })
   .or(page.getByRole('textbox', { name: /^最长保留天数/ }));
-const isCurrent = (value: string | null) => !!value && value !== 'false';
 const readsAt = (reads: URL[], endpoint: string) => reads.filter(url => url.pathname === endpoint);
 
 async function visible(locator: Locator) {
@@ -306,12 +305,12 @@ async function current(page: Page, name: Tab) {
   await expect.poll(() => `${new URL(page.url()).pathname}${new URL(page.url()).search}`, { timeout: WAIT })
     .toBe(TABS[name]);
   await expect.poll(async () => {
-    const links = Object.keys(TABS) as Tab[];
-    const states = await Promise.all(links.map(tab => tabLink(page, tab).getAttribute('aria-current')));
-    return links.filter((_, index) => isCurrent(states[index] ?? null));
-  }, { timeout: WAIT }).toEqual([name]);
+    return tabLink(page, name).getAttribute('aria-selected');
+  }, { timeout: WAIT }).toBe('true');
 }
 async function goToTab(page: Page, name: Tab) {
+  const section = name === '记忆库' || name === '核心记忆' ? '记忆库' : '设置与隐私';
+  if (!await tabLink(page, name).isVisible()) await nav(page).getByRole('link', { name: section, exact: true }).click();
   await tabLink(page, name).click();
   await current(page, name);
 }
@@ -650,11 +649,9 @@ describe('记忆工作区：独立浏览器验收', () => {
     const { page, reads } = await openWorkspace();
     await visible(row(page, FAVORITE));
     await current(page, '记忆库');
-    for (const name of Object.keys(TABS) as Tab[]) {
-      const href = await tabLink(page, name).getAttribute('href');
-      expect(href, `${name} 应有可打开的 href`).not.toBeNull();
-      expect(new URL(href!, page.url()).href).toBe(`${baseUrl}${TABS[name]}`);
-    }
+    expect(await tabLink(page, '记忆库').getAttribute('href')).toBe(TABS['记忆库']);
+    expect(await tabLink(page, '核心记忆').getAttribute('href')).toBe(TABS['核心记忆']);
+    expect(await nav(page).getByRole('link', { name: '设置与隐私' }).getAttribute('href')).toBe(TABS['学习设置']);
     expect(readsAt(reads, CORE)).toHaveLength(0);
     await hidden(privacyControl(page));
 
@@ -678,6 +675,8 @@ describe('记忆工作区：独立浏览器验收', () => {
     await hidden(retentionField(page));
     await hidden(privacyControl(page));
 
+    await page.goBack();
+    await expect.poll(() => new URL(page.url()).pathname + new URL(page.url()).search).toBe('/memory');
     await page.goBack();
     await current(page, '隐私与清理');
     await visible(privacyControl(page));
@@ -1036,7 +1035,7 @@ describe('记忆工作区：独立浏览器验收', () => {
       await visible(canvas);
       await notWiderThanViewport(page, width);
       const tabs = page.locator('.mem-tabs');
-      expect(await tabs.locator('.mem-tab').count()).toBe(6);
+      expect(await tabs.locator('.mem-tab').count()).toBe(5);
       expect(await tabs.evaluate((node) => node.getBoundingClientRect().height)).toBeGreaterThan(30);
       const rail = page.locator('.mem-star-rail');
       const main = page.locator('.mem-star-main');

@@ -1,0 +1,334 @@
+"""用户未竟之事与角色多日生活弧线。"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Callable
+from contextlib import AbstractContextManager
+from dataclasses import asdict, dataclass, field, replace
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Literal
+
+from ling.domains.world.diary import _atomic_write_json
+from ling.infra.json_store import lock_json
+
+OPEN_LOOPS_FILENAME = "open_loops.json"
+LoopOwner = Literal["user", "actor"]
+LoopState = Literal["open", "mentioned", "resolved", "expired", "retracted"]
+LoopVisibility = Literal["subject_private", "group_scope", "actor_private"]
+_ACTIVE = {"open", "mentioned"}
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _as_utc(value: datetime) -> datetime:
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
+@dataclass
+class OpenLoop:
+    loop_id: str
+    owner: LoopOwner
+    subject_id: str | None
+    visibility: LoopVisibility
+    title: str
+    context_note: str
+    expected_at: datetime | None
+    expires_at: datetime
+    state: LoopState = "open"
+    progress_steps: list[str] = field(default_factory=list)
+    source_event_ids: list[str] = field(default_factory=list)
+    mention_count: int = 0
+    created_at: datetime = field(default_factory=_utc_now)
+    updated_at: datetime = field(default_factory=_utc_now)
+    outcome_note: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.loop_id.strip() or not self.title.strip():
+            raise ValueError("线头 ID 和标题不能为空")
+        if self.owner == "user":
+            if not self.subject_id or self.visibility not in {"subject_private", "group_scope"}:
+                raise ValueError("用户线头必须绑定主体和用户受众")
+        elif self.owner != "actor" or self.subject_id is not None or self.visibility != "actor_private":
+            raise ValueError("角色弧线必须使用角色受众且不绑定主体")
+        self.title = self.title.strip()[:80]
+        self.context_note = self.context_note.strip()[:300]
+        if self.expected_at is not None:
+            self.expected_at = _as_utc(self.expected_at)
+        self.expires_at = _as_utc(self.expires_at)
+        self.created_at = _as_utc(self.created_at)
+        self.updated_at = _as_utc(self.updated_at)
+
+
+class OpenLoopStore:
+    """串行化读改写，并以同目录原子替换持久化 JSON。"""
+
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+
+    def _locked(self) -> AbstractContextManager[None]:
+        return lock_json(self.path)
+
+    def _load(self, now: datetime | None = None) -> list[OpenLoop]:
+        try:
+            payload = json.loads(self.path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return []
+        loops = []
+        for data in payload["loops"]:
+            for key in ("expected_at", "expires_at", "created_at", "updated_at"):
+                if data.get(key) is not None:
+                    data[key] = datetime.fromisoformat(data[key])
+            loop = OpenLoop(**data)
+            if now is not None and loop.state in _ACTIVE and loop.expires_at <= now:
+                loop.state = "expired"
+            loops.append(loop)
+        return loops
+
+    def _save(self, loops: list[OpenLoop]) -> None:
+        items = []
+        for loop in loops:
+            data = asdict(loop)
+            for key in ("expected_at", "expires_at", "created_at", "updated_at"):
+                if data[key] is not None:
+                    data[key] = data[key].isoformat()
+            items.append(data)
+        _atomic_write_json(self.path, {"version": 1, "loops": items})
+
+    def list_loops(self, *, now: datetime | None = None) -> list[OpenLoop]:
+        if not self.path.exists():
+            return []
+        with self._locked():
+            return self._load(_as_utc(now or _utc_now()))
+
+    def add_loop(self, loop: OpenLoop) -> OpenLoop:
+        """按 ID 幂等新增，保留同一线头已经写入的推进和状态。"""
+        with self._locked():
+            loops = self._load()
+            for existing in loops:
+                if existing.loop_id == loop.loop_id:
+                    if (existing.owner, existing.subject_id, existing.visibility) != (
+                        loop.owner, loop.subject_id, loop.visibility,
+                    ):
+                        raise ValueError("线头 ID 已被另一受众使用")
+                    return existing
+            self._save([*loops, loop])
+        return loop
+
+    def _update_active(
+        self, loop_id: str, *, now: datetime | None = None, step_note: str | None = None,
+        outcome_note: str | None = None,
+    ) -> OpenLoop | None:
+        if not self.path.exists():
+            return None
+        with self._locked():
+            current = _as_utc(now or _utc_now())
+            loops = self._load(current)
+            for index, loop in enumerate(loops):
+                if loop.loop_id != loop_id or loop.state not in _ACTIVE:
+                    continue
+                if step_note is not None:
+                    if loop.owner != "actor" or not step_note.strip():
+                        return None
+                    step = step_note.strip()[:300]
+                    if loop.progress_steps and loop.progress_steps[-1] == step:
+                        return loop
+                    updated = replace(loop, progress_steps=[*loop.progress_steps, step], updated_at=current)
+                elif outcome_note is not None:
+                    updated = replace(loop, state="resolved", outcome_note=outcome_note.strip()[:300], updated_at=current)
+                else:
+                    if loop.mention_count >= 2:
+                        return loop
+                    updated = replace(loop, state="mentioned", mention_count=loop.mention_count + 1, updated_at=current)
+                loops[index] = updated
+                self._save(loops)
+                return updated
+        return None
+
+    def advance_actor_arc(
+        self, loop_id: str, step_note: str, *, now: datetime | None = None,
+    ) -> OpenLoop | None:
+        return self._update_active(loop_id, step_note=step_note, now=now)
+
+    def mark_mentioned(self, loop_id: str, *, now: datetime | None = None) -> OpenLoop | None:
+        return self._update_active(loop_id, now=now)
+
+    def resolve_loop(
+        self, loop_id: str, outcome_note: str = "", *, now: datetime | None = None,
+    ) -> OpenLoop | None:
+        return self._update_active(loop_id, outcome_note=outcome_note, now=now)
+
+    def retract_subject_loops(self, subject_id: str, *, now: datetime | None = None) -> int:
+        if not self.path.exists():
+            return 0
+        with self._locked():
+            current = _as_utc(now or _utc_now())
+            loops = self._load(current)
+            count = 0
+            for index, loop in enumerate(loops):
+                if loop.owner == "user" and loop.subject_id == subject_id and loop.state != "retracted":
+                    loops[index] = replace(
+                        loop, state="retracted", title="已撤回", context_note="", outcome_note="",
+                        source_event_ids=[], progress_steps=[], expected_at=None, updated_at=current,
+                    )
+                    count += 1
+            if count:
+                self._save(loops)
+            return count
+
+
+_EVENT = re.compile(r"面试|体检|考试|补考|期末考|感冒|发烧|上线|出差|约会|看医生|看病|复诊|手术")
+_RELATIONS = r"朋友|同事|同学|室友|队友|家人|爸妈|妈妈|爸爸|孩子|老板|客户"
+_THIRD_PARTY = re.compile(
+    rf"(?:我的?|别人家)(?:{_RELATIONS})|^(?:{_RELATIONS})|(?<!其)(?:他|她|你|别人)|听说|据说"
+)
+_REPORT_INTRO = re.compile(r"(?:说|讲|告诉我|提到|问|表示|转述)(?:了|过|呀|啊|嘛|呢)?\s*[:：]?$")
+_RETURN_TO_SELF = re.compile(r"^(?:但(?:是)?我|不过我|而我|至于我|我自己)")
+_QUOTED = re.compile(r'“[^”]*”|‘[^’]*’|「[^」]*」|『[^』]*』|"[^"]*"')
+_SUSPENSE = re.compile(r"正在|在赶|在忙|赶着|准备|打算|快要|(?:得|要)去|还有|没(?:有)?(?:好|完|出结果)|还(?:在|没|不知道)|等.{0,12}结果")
+_RECENT = re.compile(r"最近|这几天|这两天|近来")
+_PAST = re.compile(r"以前|之前|昨天|前天|上周|上个月|去年")
+_CLOSED = re.compile(
+    rf"(?:(?:不|(?<!还)没(?:有)?|未)(?:去|参加|安排)?|不(?:用|会|打算|想|必|能|再|需要).{{0,6}})(?:{_EVENT.pattern})"
+    r"|取消|结束了|完成了|通过了|考完了|考过了|(?<!没)好了|痊愈|已康复|出院了|回来了|成功了|面完了|已经上线(?:了)?$|已经做完"
+)
+_DAY_OFFSETS = {"今天": 0, "明天": 1, "后天": 2, "大后天": 3}
+_WEEKDAYS = "一二三四五六日天"
+_TIME_ANCHOR = re.compile(
+    rf"(?P<day>大后天|后天|明天|今天)|(?P<week>下周|下星期|本周|这周|这个星期|(?:周|星期)(?=[{_WEEKDAYS}末]))(?P<weekday>[{_WEEKDAYS}])?"
+    r"|(?P<month>\d{1,2})月(?P<date>\d{1,2})[日号]"
+)
+_DAYPART_HOURS = {"早上": 9, "上午": 10, "中午": 12, "下午": 15, "傍晚": 18, "晚上": 20}
+_CHINESE_HOURS = {character: hour for hour, character in enumerate("零一二三四五六七八九十")} | {"两": 2}
+_CLOCK = re.compile(
+    r"(?P<hour>\d{1,2}|[零一二三四五六七八九十两])"
+    r"(?:[:：](?P<minute>\d{2})|点(?:(?P<half>半)|(?P<cn_minute>\d{1,2})分)?)"
+)
+
+
+def _expected_at(clause: str, anchor: re.Match[str], now: datetime) -> datetime | None:
+    daypart = next((part for part in _DAYPART_HOURS if clause.startswith(part, anchor.end())), "")
+    hour, minute = _DAYPART_HOURS.get(daypart, 12), 0
+    clock = _CLOCK.match(clause, anchor.end() + len(daypart))
+    if clock:
+        hour = _CHINESE_HOURS[clock["hour"]] if clock["hour"] in _CHINESE_HOURS else int(clock["hour"])
+        if daypart in {"中午", "下午", "傍晚", "晚上"} and hour < 12:
+            hour += 12
+        minute = 30 if clock["half"] else int(clock["minute"] or clock["cn_minute"] or 0)
+    try:
+        day = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if anchor["day"]:
+            day += timedelta(days=_DAY_OFFSETS[anchor["day"]])
+        elif anchor["week"]:
+            if not anchor["weekday"]:
+                return None
+            offset = _WEEKDAYS.index(anchor["weekday"].replace("天", "日")) - now.weekday()
+            if anchor["week"].startswith("下") or (offset < 0 and anchor["week"] in {"周", "星期"}):
+                offset += 7
+            day += timedelta(days=offset)
+        else:
+            day = day.replace(month=int(anchor["month"]), day=int(anchor["date"]))
+            if day.date() < now.date():
+                day = day.replace(year=day.year + 1)
+    except ValueError:
+        return None
+    return _as_utc(day)
+
+
+def extract_user_loops_from_turn(user_text: str, *, now: datetime | None = None) -> list[dict]:
+    """抽取第一人称或省略主语的未竟近况，返回构造用户线头所需的事件字段。"""
+    anchor_now = now or _utc_now()
+    if anchor_now.tzinfo is None:
+        anchor_now = anchor_now.replace(tzinfo=UTC)
+    current = _as_utc(anchor_now)
+    candidates: dict[tuple[str, datetime | None], dict] = {}
+    unquoted_text = _QUOTED.sub("。", user_text)
+    for sentence in re.findall(r"[^。！？!?；;\n]+[？?]?", unquoted_text):
+        if sentence.endswith(("？", "?")) or re.search(r"[“”‘’「」『』\"]", sentence):
+            continue
+        attributed_to_other = False
+        pending_quote = False
+        last_event = None
+        for raw_clause in re.split(r"[，,]", sentence):
+            clause = raw_clause.strip()
+            if _THIRD_PARTY.search(clause):
+                attributed_to_other = True
+                pending_quote = _REPORT_INTRO.search(clause) is not None
+                continue
+            if pending_quote and not _RETURN_TO_SELF.match(clause):
+                continue
+            if attributed_to_other and not (_RETURN_TO_SELF.match(clause) or clause.startswith("我")):
+                continue
+            attributed_to_other = False
+            pending_quote = False
+            event = _EVENT.search(clause)
+            if _CLOSED.search(clause):
+                if last_event is not None and (not event or event[0] == last_event[0]):
+                    candidates.pop(last_event, None)
+                    last_event = None
+                continue
+            if not event or re.search(r"(?:吗|么|吧)$|假如|如果", clause):
+                continue
+            anchor = _TIME_ANCHOR.search(clause)
+            suspense = _SUSPENSE.search(clause)
+            ongoing = suspense or event[0] in {"感冒", "发烧"}
+            if (not anchor and not ongoing and not _RECENT.search(clause)) or (_PAST.search(clause) and not suspense):
+                continue
+            expected = _expected_at(clause, anchor, anchor_now) if anchor else None
+            if expected is not None and expected.astimezone(anchor_now.tzinfo).date() < anchor_now.date() and not ongoing:
+                continue
+            last_event = (event[0], expected)
+            candidates.setdefault(last_event, {
+                "title": clause[:80],
+                "context_note": clause[:300],
+                "expected_at": expected,
+                "expires_at": max(expected or current, current) + timedelta(days=7),
+            })
+    return list(candidates.values())
+
+
+def select_loops_for_context(
+    store: OpenLoopStore, *, subject_id: str, is_group: bool, now: datetime | None = None,
+    purge_open: bool = False, max_user: int = 2, max_actor: int = 1,
+    visible: Callable[[OpenLoop], bool] | None = None,
+) -> list[OpenLoop]:
+    if purge_open:
+        return []
+    current = _as_utc(now or _utc_now())
+    user_loops, actor_loops = [], []
+    for loop in store.list_loops(now=current):
+        if loop.state not in _ACTIVE or loop.expires_at <= current or loop.mention_count >= 2:
+            continue
+        if is_group and loop.visibility == "subject_private":
+            continue
+        if visible is not None and not visible(loop):
+            continue
+        if loop.owner == "actor":
+            actor_loops.append(loop)
+        elif loop.subject_id == subject_id:
+            user_loops.append(loop)
+
+    def user_rank(loop: OpenLoop) -> tuple[bool, timedelta, datetime]:
+        relative = current - loop.expected_at if loop.expected_at is not None else None
+        near = relative is not None and -timedelta(hours=12) <= relative <= timedelta(hours=48)
+        return near, -abs(relative) if near and relative is not None else timedelta(0), loop.updated_at
+
+    user_loops.sort(key=user_rank, reverse=True)
+    actor_loops.sort(key=lambda loop: loop.updated_at, reverse=True)
+    return user_loops[:max(0, max_user)] + actor_loops[:max(0, max_actor)]
+
+
+def render_open_loops_context(loops: list[OpenLoop]) -> str:
+    if not loops:
+        return ""
+    lines = ["你心底记挂着的近况（聊到顺口时自然提起，不必生硬盘问）"]
+    for loop in loops:
+        title = " ".join(loop.title.split())
+        note = loop.progress_steps[-1] if loop.owner == "actor" and loop.progress_steps else loop.context_note
+        note = " ".join(note.split())
+        lines.append(f"- {title}：{note}" if note and note != title else f"- {title}")
+    return "\n".join(lines)

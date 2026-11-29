@@ -61,7 +61,7 @@ def router(monkeypatch: pytest.MonkeyPatch, web_env: TestEnv):  # noqa: ANN201
     def install() -> _StubRouter:
         stub = _StubRouter(
             json.dumps(
-                [{"slot": "boundary", "value": BOUNDARY_VALUE, "confidence": 0.9}],
+                [{"slot": "boundary", "value": BOUNDARY_VALUE, "confidence": 0.9, "attribution": "user"}],
                 ensure_ascii=False,
             )
         )

@@ -27,7 +27,8 @@ import { useSyncExternalStore } from 'react';
 export type Route =
   | { name: 'dashboard' }
   | { name: 'chat'; sessionId: string | null }
-  | { name: 'now' }
+  | { name: 'world' }
+  | { name: 'extensions' }
   | { name: 'live' }
   | { name: 'settings' }
   | { name: 'model' }
@@ -87,9 +88,8 @@ export type Route =
  */
 export const LEGACY_REDIRECTS: Readonly<Record<string, string>> = {
   '/settings/memory': '/memory?tab=settings',
+  '/settings/life': '/world?tab=rhythm',
   '/settings/dialogue': '/persona?tab=dialogue',
-  '/settings/life': '/life?tab=rhythm',
-  // 搬家，不是 tab 深链：目标是整页，「关系」页上没有 tab。
   '/settings/identity': '/relationships',
 };
 
@@ -102,7 +102,8 @@ export function parseRoute(pathname: string): Route {
   // 子路由必须先判，否则 /settings/model 会被 /settings 吃掉
   if (path === '/') return { name: 'chat', sessionId: null };
   if (path === '/dashboard') return { name: 'dashboard' };
-  if (path === '/life') return { name: 'now' };
+  if (path === '/world' || path === '/life') return { name: 'world' };
+  if (path === '/extensions') return { name: 'extensions' };
   if (path === '/live') return { name: 'live' };
   if (path === '/memory/graph') return { name: 'memoryGraph' };
   if (path === '/memory') return { name: 'memory' };
@@ -159,8 +160,10 @@ export function routePath(route: Route): string {
   switch (route.name) {
     case 'dashboard':
       return '/dashboard';
-    case 'now':
-      return '/life';
+    case 'world':
+      return '/world';
+    case 'extensions':
+      return '/extensions';
     case 'live':
       return '/live';
     case 'settings':

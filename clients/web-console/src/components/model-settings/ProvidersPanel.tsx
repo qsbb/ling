@@ -124,7 +124,9 @@ function baseUrlPlaceholder(kind: string): string {
   if (kind === 'cloudflare_embedding') {
     return '可留空（用账号 ID 拼官方端点），或填完整地址';
   }
+  if (kind === 'openai_embedding') return 'https://api.openai.com/v1（或 Ollama / 硅基流动等兼容地址）';
   if (kind === 'siliconflow_rerank') return 'https://api.siliconflow.cn/v1';
+  if (kind === 'openai_rerank') return 'https://…/v1（兼容 /rerank 接口）';
   if (kind === 'siliconflow_asr') return '可留空，默认 https://api.siliconflow.cn/v1';
   if (kind === 'dashscope_asr') return '可填百炼工作空间地址，留空使用北京默认端点';
   return 'https://…/v1';
@@ -133,7 +135,8 @@ function baseUrlPlaceholder(kind: string): string {
 /** 模型 ID 的例子按能力分开：嵌入/重排的模型名和 chat 完全不同。 */
 function modelIdPlaceholder(kind: string): string {
   if (kind === 'cloudflare_embedding') return '模型 ID，例如 @cf/baai/bge-m3';
-  if (kind === 'siliconflow_rerank') return '模型 ID，例如 BAAI/bge-reranker-v2-m3';
+  if (kind === 'openai_embedding') return '模型 ID，例如 text-embedding-3-small 或 BAAI/bge-m3';
+  if (kind === 'siliconflow_rerank' || kind === 'openai_rerank') return '模型 ID，例如 BAAI/bge-reranker-v2-m3';
   if (kind === 'siliconflow_asr' || kind === 'dashscope_asr') {
     return '填写当前账号可用的文件语音识别模型 ID';
   }

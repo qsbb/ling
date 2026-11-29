@@ -118,12 +118,11 @@ export interface SettingsSection {
 }
 
 /**
- * 三组入口 + 一组就地偏好。顺序即首屏优先级：
- *
- * 1. **关于她**：时区与"怎么看视频"——改完不用发布，一天要用好几次；
- * 2. **安全**：权限与隐私、登录名与密码——偶尔要改，但改了立刻生效；
- * 3. **连接与运行**：模型与生成、接入器、维护与关于——装好之后很少动，
- *    出问题时才来，所以压在最下面。
+ * 4 组对称设置分类：
+ * 1. 日常偏好：时区与视频读取方式（就地生效，无需发布）；
+ * 2. 模型与能力：对话、嵌入、重排、语音供应商与密钥；
+ * 3. 渠道与扩展：QQ / OneBot 接入器与外部插件；
+ * 4. 安全与维护：权限与隐私、登录名与密码、备份与恢复、关于与版本。
  */
 function SETTINGS_GROUPS_CARDS(): readonly SettingsSection[] {
   const group = (key: string) => SETTINGS_GROUPS.find((item) => item.key === key);
@@ -137,16 +136,10 @@ function SETTINGS_GROUPS_CARDS(): readonly SettingsSection[] {
       ...(entry.taxonomyKey ? { taxonomyKey: entry.taxonomyKey } : {}),
     }));
 
-  const runCards = [
-    ...cardsOf('model'),
-    ...cardsOf('connectors'),
-    ...cardsOf('maintenance'),
-  ];
-
   return [
     {
       key: 'about-her',
-      title: '关于她',
+      title: '日常偏好',
       note: '决定她怎么过日子、怎么看你发来的东西。改完就生效，不用发布。',
       cards: [
         {
@@ -168,16 +161,16 @@ function SETTINGS_GROUPS_CARDS(): readonly SettingsSection[] {
       ],
     },
     {
-      key: 'security',
-      title: '安全',
-      note: '谁能看到什么，以及你自己的登录凭据。',
-      cards: cardsOf('security'),
+      key: 'model',
+      title: '模型与能力',
+      note: '供应商、密钥与职责绑定（对话、向量嵌入、重排与语音）。',
+      cards: cardsOf('model'),
     },
     {
-      key: 'runtime',
-      title: '连接与运行',
-      note: '实例能力与运维：模型、从哪条线收发消息、版本与更新。',
-      cards: runCards,
+      key: 'security-ops',
+      title: '安全与维护',
+      note: '权限、账号凭据、数据备份与版本更新。',
+      cards: [...cardsOf('security'), ...cardsOf('maintenance')],
     },
   ];
 }
@@ -292,7 +285,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
 const MOVED_HINT = [
   { label: '记忆与学习', path: '/memory?tab=settings' },
   { label: '对话与主动性', path: '/persona?tab=dialogue' },
-  { label: '生活节奏', path: '/life?tab=rhythm' },
+  { label: '生活节奏', path: '/world?tab=rhythm' },
 ];
 
 /* ---------------------------------------------------------- 你的本地时间 */

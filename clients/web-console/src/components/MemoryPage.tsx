@@ -43,6 +43,8 @@ import {
 } from './MemoryStarMap';
 import { MemoryFocusLens } from './MemoryFocusLens';
 import { MemoryGraphWorkspace } from './MemoryGraphWorkspace';
+import { MemoryRecallDebugger } from './MemoryRecallDebugger';
+import { MemoryConflictInbox } from './MemoryConflictInbox';
 import { openSourceSession, SleepReviewSection, sourceSessionHref } from './SleepReview';
 import { PolicyForm, type PolicyField } from './PolicyForm';
 import '../memory.css';
@@ -684,22 +686,45 @@ export interface Notice {
  * `review` 是**夜间回顾**：和记忆库取的是同一批记忆，但时间口径不同
  * （那晚窗口内 vs 当前有效），所以单列一栏而不是塞进列表。见 `SleepReview.tsx`。
  */
-export type MemoryTab = 'content' | 'graph' | 'review' | 'core' | 'settings' | 'privacy';
+export type MemoryTab = 'graph' | 'content' | 'review' | 'conflicts' | 'debug' | 'core' | 'settings' | 'privacy';
 
-const MEMORY_TABS: Array<{ id: MemoryTab; label: string }> = [
-  { id: 'content', label: '记忆库' },
-  { id: 'graph', label: '记忆星图' },
-  { id: 'review', label: '夜间回顾' },
+/**
+ * 记忆页 5 个主分区：
+ * - 记忆库：星图优先默认首屏，收纳「星图 / 列表 / 核心记忆」（世界书已迁入「世界」域）
+ * - 夜间回顾：睡眠整理时间轴
+ * - 冲突确认：待确认冲突收件箱
+ * - 召回透视：只读多路召回调试台
+ * - 设置与隐私：收纳「学习设置 / 隐私与清理」两段管理面板
+ */
+export type MemoryPrimarySection = 'library' | 'review' | 'conflicts' | 'debug' | 'manage';
+
+const MEMORY_PRIMARY_TABS: Array<{ id: MemoryPrimarySection; label: string; defaultTab: MemoryTab }> = [
+  { id: 'library', label: '记忆库', defaultTab: 'graph' },
+  { id: 'review', label: '夜间回顾', defaultTab: 'review' },
+  { id: 'conflicts', label: '冲突确认', defaultTab: 'conflicts' },
+  { id: 'debug', label: '召回透视', defaultTab: 'debug' },
+  { id: 'manage', label: '设置与隐私', defaultTab: 'settings' },
+];
+
+const LIBRARY_SUBVIEWS: Array<{ id: MemoryTab; label: string }> = [
+  { id: 'graph', label: '星图' },
+  { id: 'content', label: '列表' },
   { id: 'core', label: '核心记忆' },
+];
+
+const MANAGE_SUBVIEWS: Array<{ id: MemoryTab; label: string }> = [
   { id: 'settings', label: '学习设置' },
   { id: 'privacy', label: '隐私与清理' },
 ];
 
+export function memoryPrimarySectionOf(tab: MemoryTab): MemoryPrimarySection {
+  if (tab === 'graph' || tab === 'content' || tab === 'core') return 'library';
+  if (tab === 'settings' || tab === 'privacy') return 'manage';
+  return tab;
+}
+
 /**
- * 从地址推导 tab。
- *
- * `?tab=settings` 是设计里的深链；旧路径 `/settings/memory` 没有 query，
- * 在 Step 4 的重定向前仍要开在调参 tab（否则书签会打开一个内容页）。
+ * 从地址推导 tab：`/memory` 默认打开星图，`?tab=content` 打开列表。
  */
 export function memoryTabFromHref(href: string): MemoryTab {
   const [rawPath = '', rawQuery = ''] = href.split('?');
@@ -707,13 +732,13 @@ export function memoryTabFromHref(href: string): MemoryTab {
   if (path === '/memory/graph') return 'graph';
   const params = new URLSearchParams(rawQuery);
   const tab = params.get('tab');
-  if (tab === 'graph' || tab === 'core' || tab === 'settings' || tab === 'privacy' || tab === 'review') return tab;
+  if (tab === 'content' || tab === 'graph' || tab === 'core' || tab === 'settings' || tab === 'privacy' || tab === 'review' || tab === 'debug' || tab === 'conflicts') return tab;
   if (path === '/settings/memory') return 'settings';
-  return 'content';
+  return 'graph';
 }
 
 export function memoryTabHref(tab: MemoryTab): string {
-  return tab === 'content' ? '/memory' : `/memory?tab=${tab}`;
+  return tab === 'graph' ? '/memory' : `/memory?tab=${tab}`;
 }
 
 /* ==================================================================== 分段外壳 */
@@ -3251,29 +3276,64 @@ export function MemoryPage({
     if (tab === 'graph') setGraphVisited(true);
   }, [tab]);
 
+  const primarySection = memoryPrimarySectionOf(tab);
+  const subviews =
+    primarySection === 'library'
+      ? LIBRARY_SUBVIEWS
+      : primarySection === 'manage'
+        ? MANAGE_SUBVIEWS
+        : null;
+
   return (
     <section className="page mem">
       <header className="mem__head">
         <h1 className="page__title">记忆</h1>
         <p className="page__subtitle">查看她记下的事，并纠正不准确的内容。</p>
       </header>
-      <nav className="mem-tabs" aria-label="记忆分区">
-        {MEMORY_TABS.map(({ id, label }) => (
-          <a
-            key={id}
-            href={memoryTabHref(id)}
-            className={`mem-tab${id === tab ? ' mem-tab--active' : ''}`}
-            aria-current={id === tab ? 'location' : undefined}
-            data-testid={`mem-tab-${id}`}
-            onClick={(event) => {
-              if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-              event.preventDefault();
-              if (id !== tab) navigate(memoryTabHref(id));
-            }}
-          >{label}</a>
-        ))}
-      </nav>
-      <div hidden={tab === 'settings' || tab === 'graph'}>
+      <div className="mem-nav-bar">
+        <nav className="mem-tabs" aria-label="记忆分区">
+          {MEMORY_PRIMARY_TABS.map(({ id, label, defaultTab }) => {
+            const active = primarySection === id;
+            return (
+              <a
+                key={id}
+                href={memoryTabHref(defaultTab)}
+                className={`mem-tab${active ? ' mem-tab--active' : ''}`}
+                aria-current={active ? 'location' : undefined}
+                data-testid={`mem-tab-${defaultTab}`}
+                onClick={(event) => {
+                  if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+                  event.preventDefault();
+                  if (!active) navigate(memoryTabHref(defaultTab));
+                }}
+              >{label}</a>
+            );
+          })}
+        </nav>
+        {subviews ? (
+          <div className="mem-subswitch" role="tablist" aria-label="子视图切换">
+            {subviews.map(({ id, label }) => {
+              const active = tab === id;
+              return (
+                <a
+                  key={id}
+                  href={memoryTabHref(id)}
+                  role="tab"
+                  aria-selected={active}
+                  className={`mem-subswitch__item${active ? ' mem-subswitch__item--active' : ''}`}
+                  data-testid={`mem-subtab-${id}`}
+                  onClick={(event) => {
+                    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+                    event.preventDefault();
+                    if (!active) navigate(memoryTabHref(id));
+                  }}
+                >{label}</a>
+              );
+            })}
+          </div>
+        ) : null}
+      </div>
+      <div hidden={tab === 'settings' || tab === 'graph' || tab === 'debug' || tab === 'conflicts'}>
         <MemoryContent tab={tab} />
       </div>
       {graphVisited ? (
@@ -3281,6 +3341,8 @@ export function MemoryPage({
           <MemoryGraphWorkspace user={user} active={tab === 'graph'} />
         </div>
       ) : null}
+      {tab === 'conflicts' ? <MemoryConflictInbox /> : null}
+      {tab === 'debug' ? <MemoryRecallDebugger /> : null}
       {tab === 'settings' ? <MemorySettingsTab onBack={() => navigate('/memory')} /> : null}
     </section>
   );

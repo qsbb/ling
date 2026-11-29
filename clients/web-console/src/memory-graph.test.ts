@@ -250,8 +250,8 @@ describe('记忆星图路由与分区深链', () => {
   it('记忆页 tab 支持 ?tab=graph 与 /memory/graph', () => {
     expect(memoryTabFromHref('/memory?tab=graph')).toBe('graph');
     expect(memoryTabFromHref('/memory/graph')).toBe('graph');
-    expect(memoryTabHref('graph')).toBe('/memory?tab=graph');
-    expect(memoryTabFromHref('/memory')).toBe('content');
+    expect(memoryTabHref('graph')).toBe('/memory');
+    expect(memoryTabFromHref('/memory')).toBe('graph');
   });
 });
 

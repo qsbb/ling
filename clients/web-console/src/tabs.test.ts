@@ -21,11 +21,11 @@
  */
 import { describe, expect, it } from 'vitest';
 import {
-  lifeTabFromHref,
-  lifeTabHref,
+  worldTabFromHref,
+  worldTabHref,
   personaTabFromHref,
   personaTabHref,
-  type LifeTab,
+  type WorldTab,
   type PersonaTab,
 } from './tabs';
 
@@ -70,58 +70,55 @@ describe('人设页 tab：?tab=dialogue ↔ 对话与主动性', () => {
   });
 });
 
-/* ------------------------------------------------------------------ 生活页 */
+/* ------------------------------------------------------------------ 世界页 */
 
-describe('生活页 tab：?tab=rhythm ↔ 生活节奏', () => {
+describe('世界页 tab：?tab=rhythm ↔ 生活节奏', () => {
   it('?tab=rhythm 深链开在调参 tab', () => {
-    expect(lifeTabFromHref('/life?tab=rhythm')).toBe('rhythm');
-    expect(lifeTabFromHref('/life?foo=1&tab=rhythm')).toBe('rhythm');
+    expect(worldTabFromHref('/world?tab=rhythm')).toBe('rhythm');
+    expect(worldTabFromHref('/world?foo=1&tab=rhythm')).toBe('rhythm');
   });
 
   it('没有参数时停在默认 tab（它现在在干嘛），不是调参页', () => {
-    expect(lifeTabFromHref('/life')).toBe('now');
-    expect(lifeTabFromHref('/')).toBe('now');
-    expect(lifeTabFromHref('')).toBe('now');
+    expect(worldTabFromHref('/world')).toBe('now');
+    expect(worldTabFromHref('/')).toBe('now');
+    expect(worldTabFromHref('')).toBe('now');
   });
 
   it('未知的 tab 值回到默认 tab，且不抛异常', () => {
-    expect(lifeTabFromHref('/life?tab=rhyth')).toBe('now');
-    expect(lifeTabFromHref('/life?tab=')).toBe('now');
-    // 路由名是 now，但它不是这个页面的 tab 值：只有 rhythm 才是调参
-    expect(lifeTabFromHref('/life?tab=now')).toBe('now');
-    expect(() => lifeTabFromHref('/life?tab=%E0%A4%A')).not.toThrow();
-    expect(() => lifeTabFromHref(':::not-a-url')).not.toThrow();
+    expect(worldTabFromHref('/world?tab=rhyth')).toBe('now');
+    expect(worldTabFromHref('/world?tab=')).toBe('now');
+    expect(worldTabFromHref('/world?tab=now')).toBe('now');
+    expect(() => worldTabFromHref('/world?tab=%E0%A4%A')).not.toThrow();
+    expect(() => worldTabFromHref(':::not-a-url')).not.toThrow();
   });
 
-  it('旧路径 /settings/life 也开在调参 tab', () => {
-    expect(lifeTabFromHref('/settings/life')).toBe('rhythm');
-    expect(lifeTabFromHref('/settings/life/')).toBe('rhythm');
+  it('日记和世界书都能深链', () => {
+    expect(worldTabFromHref('/world?tab=diary')).toBe('diary');
+    expect(worldTabFromHref('/world?tab=lorebook')).toBe('lorebook');
   });
 
-  it('lifeTabHref 与 lifeTabFromHref 往返一致', () => {
-    const tabs: LifeTab[] = ['now', 'rhythm'];
+  it('worldTabHref 与 worldTabFromHref 往返一致', () => {
+    const tabs: WorldTab[] = ['now', 'lorebook', 'diary', 'rhythm'];
     for (const tab of tabs) {
-      expect(lifeTabFromHref(lifeTabHref(tab)), `${tab} 往返不一致`).toBe(tab);
+      expect(worldTabFromHref(worldTabHref(tab)), `${tab} 往返不一致`).toBe(tab);
     }
-    expect(lifeTabHref('rhythm')).toBe('/life?tab=rhythm');
-    expect(lifeTabHref('now')).toBe('/life');
-    expect(lifeTabHref('rhythm', '/life?from=test')).toBe('/life?from=test&tab=rhythm');
-    expect(lifeTabHref('now', '/life?from=test&tab=rhythm')).toBe('/life?from=test');
+    expect(worldTabHref('rhythm')).toBe('/world?tab=rhythm');
+    expect(worldTabHref('now')).toBe('/world');
   });
 });
 
 /* -------------------------------------------------------------- 交叉不变式 */
 
 describe('两页的 tab 推导互不串味', () => {
-  it('一页的调参值不会被另一页认领（/life?tab=dialogue 仍是默认 tab）', () => {
-    expect(lifeTabFromHref('/life?tab=dialogue')).toBe('now');
+  it('一页的调参值不会被另一页认领（/world?tab=dialogue 仍是默认 tab）', () => {
+    expect(worldTabFromHref('/world?tab=dialogue')).toBe('now');
     expect(personaTabFromHref('/persona?tab=rhythm')).toBe('persona');
   });
 
   it('两条深链都只用 query、不用 hash 路由（DESIGN §1）', () => {
     expect(personaTabHref('dialogue')).not.toContain('#');
-    expect(lifeTabHref('rhythm')).not.toContain('#');
+    expect(worldTabHref('rhythm')).not.toContain('#');
     expect(personaTabFromHref('/persona#dialogue')).toBe('persona');
-    expect(lifeTabFromHref('/life#rhythm')).toBe('now');
+    expect(worldTabFromHref('/world#rhythm')).toBe('now');
   });
 });

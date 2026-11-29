@@ -192,10 +192,8 @@ async function open(options: MockOptions = {}) {
     return route.fulfill(apiError('not_found', `${request.method()} ${path}`, 404));
   });
 
-  await page.goto(`${baseUrl}/memory`, { waitUntil: 'domcontentloaded' });
-  const listButton = page.getByRole('button', { name: '列表', exact: true });
-  await listButton.waitFor({ state: 'visible' });
-  await listButton.click();
+  await page.goto(`${baseUrl}/memory?tab=content`, { waitUntil: 'domcontentloaded' });
+  await page.getByRole('button', { name: '列表', exact: true }).click();
   await page.getByTestId('mem-import-entry').waitFor({ state: 'visible' });
   return { page, reads, imports };
 }
@@ -528,7 +526,7 @@ describe('导入旧记忆', () => {
       }
       return route.fulfill(apiError('not_found', 'unknown', 404));
     });
-    await page.goto(`${baseUrl}/memory`, { waitUntil: 'domcontentloaded' });
+    await page.goto(`${baseUrl}/memory?tab=content`, { waitUntil: 'domcontentloaded' });
     await page.getByTestId('mem-import-entry').click();
     await page.getByTestId('import-file-input').setInputFiles(FILE);
     await page.getByTestId('import-confirm').click();
@@ -644,7 +642,7 @@ describe('导入旧记忆', () => {
       return route.fulfill(apiError('not_found', 'unknown', 404));
     });
 
-    await page.goto(`${baseUrl}/memory`, { waitUntil: 'domcontentloaded' });
+    await page.goto(`${baseUrl}/memory?tab=content`, { waitUntil: 'domcontentloaded' });
     await page.getByTestId('mem-import-entry').click();
     await page.getByTestId('import-file-input').setInputFiles(largeFile.path);
 

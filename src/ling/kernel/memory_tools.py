@@ -2,6 +2,7 @@
 
 from typing import Any
 
+from ling.domains.memory.extract import ALLOWED_SLOTS
 from ling.domains.memory.service import MemoryService, render_evidence
 from ling.infra.db import session_scope
 from ling.infra.models import Window
@@ -13,8 +14,8 @@ async def recall_current_fact(
     args: dict[str, Any], *, audience: AudienceSnapshot, context_sources: set[str] | None = None,
 ) -> str:
     slot = args.get("slot")
-    if slot != "works_at" and slot != "lives_in":
-        raise ValueError("事实类型应为 works_at 或 lives_in。")
+    if not isinstance(slot, str) or slot not in ALLOWED_SLOTS:
+        raise ValueError("不支持的事实类型。")
     empty = "没有查到可用的当前记录。"
     async with session_scope() as session:
         window = await session.get(Window, audience.window_id)
@@ -134,7 +135,7 @@ async def recall_experience(
             )
         else:
             slot = args.get("slot")
-            if slot not in {"likes", "works_at", "lives_in"}:
+            if not isinstance(slot, str) or slot not in ALLOWED_SLOTS:
                 raise ValueError("请指定要回查的事实类型。")
             result = await search_facts(
                 session, window=window, subject_id=audience.subject_id, slot=slot, mode=mode,
@@ -142,3 +143,48 @@ async def recall_experience(
                 at=at,
             )
     return render_experience(result)
+
+
+async def recall_memory_lookup(
+    args: dict[str, Any], *, audience: AudienceSnapshot, context_sources: set[str] | None = None,
+) -> str:
+    """General read-only memory lookup authorized by the active conversation audience."""
+    query = args.get("query")
+    if not isinstance(query, str) or not query.strip() or len(query) > 200:
+        raise ValueError("请提供 1~200 字的查询内容。")
+    include_history = bool(args.get("include_history", False))
+    raw_limit = args.get("limit", 4)
+    if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or not 1 <= raw_limit <= 6:
+        raise ValueError("limit 应为 1 到 6 之间的整数。")
+    empty = "没有查到可用的相关记忆。"
+    if not audience.allows_long_term_memory():
+        return empty
+    async with session_scope() as session:
+        window = await session.get(Window, audience.window_id)
+        if window is None or window.archived or window.visibility != audience.window_visibility:
+            return empty
+        if not audience.is_group and window.subject_id != audience.subject_id:
+            return empty
+        current = await AudienceSnapshot.freeze(
+            session, subject_id=audience.subject_id,
+            window_id=window.id, window_visibility=window.visibility,
+            whole_group_source_ids=audience.whole_group_source_ids,
+        )
+        policy = await published_memory_policy(session)
+        if not current.allows_long_term_memory() or policy.max_injected_memories <= 0:
+            return empty
+        result = await MemoryService(session, policy=policy).recall(
+            subject_id=audience.subject_id,
+            query=query.strip(),
+            limit=raw_limit,
+            visibility_allow=visibility_set(audience) & visibility_set(current),
+            trace_window_id=window.id,
+            include_history=include_history,
+            audience=current,
+            record_log=False,
+        )
+    if context_sources is not None:
+        context_sources.update(
+            ref for hit in result.hits for ref in hit.source_event_ids if ref.startswith("message:")
+        )
+    return render_evidence(result.hits) or empty

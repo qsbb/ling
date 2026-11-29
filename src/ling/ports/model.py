@@ -35,6 +35,8 @@ class ProviderKind(StrEnum):
     # 由绑定按能力过滤（见 `PROVIDER_CAPABILITIES`）。
     cloudflare_embedding = "cloudflare_embedding"
     siliconflow_rerank = "siliconflow_rerank"
+    openai_embedding = "openai_embedding"
+    openai_rerank = "openai_rerank"
     siliconflow_asr = "siliconflow_asr"
     dashscope_asr = "dashscope_asr"
     # ---------------------------------------------------- 语音合成（TTS）
@@ -120,6 +122,8 @@ PROVIDER_CAPABILITIES: dict[ProviderKind, frozenset[ModelCapability]] = {
     ProviderKind.local: frozenset({ModelCapability.chat}),
     ProviderKind.cloudflare_embedding: frozenset({ModelCapability.embed}),
     ProviderKind.siliconflow_rerank: frozenset({ModelCapability.rerank}),
+    ProviderKind.openai_embedding: frozenset({ModelCapability.embed}),
+    ProviderKind.openai_rerank: frozenset({ModelCapability.rerank}),
     ProviderKind.siliconflow_asr: frozenset({ModelCapability.asr}),
     ProviderKind.dashscope_asr: frozenset({ModelCapability.asr}),
     # 三家 TTS：能力都**只有** tts。一个 kind 声明两种能力会破坏绑定闸门

@@ -481,13 +481,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         sessions,
     )
     from ling.api.routes import external_plugins as external_plugins_routes
+    from ling.api.routes import living_soul as living_soul_routes
     from ling.api.routes import logs as logs_routes
+    from ling.api.routes import mcp as mcp_routes
     from ling.api.routes import persona as persona_routes
     from ling.api.routes import recall as recall_routes
     from ling.api.routes import settings as settings_routes
+    from ling.api.routes import stickers as stickers_routes
+    from ling.api.routes import telemetry as telemetry_routes
     from ling.api.routes import tool_plugins as tool_plugins_routes
     from ling.api.routes import version as version_routes
     from ling.api.routes import window_policy as window_policy_routes
+    from ling.api.routes import world_extras as world_extras_routes
 
     # 请求体上限（**先**注册 = 在**内层**）。原来是 nginx 的
     # `client_max_body_size 32m`，删掉反代后由应用自己承担；它只读
@@ -538,6 +543,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(settings_routes.router, prefix="/v1")
     app.include_router(tool_plugins_routes.router, prefix="/v1")
     app.include_router(external_plugins_routes.router, prefix="/v1")
+    app.include_router(mcp_routes.router, prefix="/v1")
+    app.include_router(stickers_routes.router, prefix="/v1")
+    app.include_router(world_extras_routes.router, prefix="/v1")
+    app.include_router(living_soul_routes.router, prefix="/v1")
+    app.include_router(telemetry_routes.router, prefix="/v1")
     app.include_router(actor.router, prefix="/v1")
     # 多套人格（`/v1/personas`）：列表/新建/详情/编辑/删除/切换。
     # 与 `actor.py` 里的单例 `/v1/persona`（= 当前激活人格的快捷方式）并存。

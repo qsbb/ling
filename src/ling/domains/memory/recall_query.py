@@ -1,7 +1,6 @@
 """对话上下文的自动召回准入。"""
 
 import re
-from typing import Literal
 from unicodedata import normalize
 
 _GREETINGS = frozenset({
@@ -55,11 +54,17 @@ def needs_recent_topic(text: str) -> bool:
     plain = normalize("NFKC", text).strip().rstrip(".!?。~")
     return _TOPIC_FOLLOWUP.fullmatch(plain) is not None
 
-def current_fact_slot(text: str) -> Literal["works_at", "lives_in"] | None:
+def current_fact_slot(text: str) -> str | None:
     """Recognize direct questions about the speaker's current state."""
     text = _plain(text)
     if re.fullmatch(r"(?:你还记得)?我(?:现在|目前)?住(?:在)?哪(?:儿|里|个城市)?吗?", text):
         return "lives_in"
     if re.fullmatch(r"(?:你还记得)?我(?:现在|目前)?(?:在)?哪(?:儿|里|家公司)?(?:上班|工作)吗?", text):
         return "works_at"
+    if re.fullmatch(r"(?:你还记得)?(?:我叫什么(?:名字)?|我的名字(?:是|叫)什么)吗?", text):
+        return "name"
+    if re.fullmatch(r"(?:你还记得)?我(?:的)?生日(?:是)?(?:哪(?:一)?天|什么时候|几月几号|几号)吗?", text):
+        return "birthday"
+    if re.fullmatch(r"(?:你还记得)?我(?:现在|目前)?养了?(?:什么|啥|一只什么)?宠物吗?", text):
+        return "has_pet"
     return None

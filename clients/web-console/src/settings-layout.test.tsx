@@ -47,8 +47,8 @@ function renderCard(spec: SettingsCardSpec, tile?: ReactNode): string {
 describe('设置页：分组与顺序', () => {
   it('三组存在，顺序是「关于她 → 安全 → 连接与运行」', () => {
     const sections = settingsSections();
-    expect(sections.map((section) => section.key)).toEqual(['about-her', 'security', 'runtime']);
-    expect(sections.map((section) => section.title)).toEqual(['关于她', '安全', '连接与运行']);
+    expect(sections.map((section) => section.key)).toEqual(['about-her', 'model', 'security-ops']);
+    expect(sections.map((section) => section.title)).toEqual(['日常偏好', '模型与能力', '安全与维护']);
     // 每组都有一句说明（不做成没有注解的裸标题）
     for (const section of sections) {
       expect(section.note.length, `${section.title} 缺说明`).toBeGreaterThan(4);
@@ -66,17 +66,17 @@ describe('设置页：分组与顺序', () => {
 
   it('页面渲染出三组标题与说明（不是只有一个组）', () => {
     const html = renderHub();
-    for (const title of ['关于她', '安全', '连接与运行']) {
+    for (const title of ['日常偏好', '模型与能力', '安全与维护']) {
       expect(html, `缺少分组标题 ${title}`).toContain(title);
     }
     expect(html).toContain('data-settings-group="about-her"');
-    expect(html).toContain('data-settings-group="security"');
-    expect(html).toContain('data-settings-group="runtime"');
+    expect(html).toContain('data-settings-group="model"');
+    expect(html).toContain('data-settings-group="security-ops"');
   });
 
   it('入口一个都没少：SETTINGS_GROUPS 里的每个 testid 都出现在页面上', () => {
     const html = renderHub();
-    for (const entry of SETTINGS_GROUPS.flatMap((group) => group.entries)) {
+    for (const entry of SETTINGS_GROUPS.filter((group) => group.key !== 'connectors').flatMap((group) => group.entries)) {
       const testid = entry.testid ?? `open-${entry.key}`;
       expect(html, `缺少入口 ${testid}`).toContain(`data-testid="${testid}"`);
     }

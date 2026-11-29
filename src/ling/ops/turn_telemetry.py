@@ -1,0 +1,252 @@
+"""全链路轮次可观测性：耗时、Token 用量与 Prompt Cache 命中率。
+
+采用同目录临时文件 + ``os.replace`` 原子写入 ``turn_telemetry.json``，
+并按环形上限 ``max_entries`` 仅保留最新记录，避免长期运行导致文件无限增长。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+TURN_TELEMETRY_FILENAME = "turn_telemetry.json"
+DEFAULT_MAX_ENTRIES = 200
+
+
+def compute_cache_hit_ratio(*, prompt_tokens: int, cached_tokens: int) -> float:
+    """计算 Prompt Cache 命中率（保留 4 位小数，0 保护并钳制到 [0.0, 1.0]）。"""
+    if prompt_tokens <= 0:
+        return 0.0
+    safe_cached = max(0, min(cached_tokens, prompt_tokens))
+    return round(safe_cached / prompt_tokens, 4)
+
+
+@dataclass(frozen=True)
+class TurnTelemetryRecord:
+    """单轮对话的全链路耗时与 Token/缓存观测记录。"""
+
+    turn_id: str
+    channel: str
+    model_id: str
+    recall_ms: float
+    compile_ms: float
+    llm_ms: float
+    delivery_ms: float
+    total_ms: float
+    prompt_tokens: int
+    completion_tokens: int
+    cached_tokens: int
+    cache_hit_ratio: float
+    memory_hits: int
+    proactive_blocked_reason: str | None = None
+    created_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> TurnTelemetryRecord:
+        prompt_tokens = max(0, int(data.get("prompt_tokens", 0) or 0))
+        completion_tokens = max(0, int(data.get("completion_tokens", 0) or 0))
+        cached_tokens = max(0, int(data.get("cached_tokens", 0) or 0))
+        raw_ratio = data.get("cache_hit_ratio")
+        if raw_ratio is None:
+            cache_hit_ratio = compute_cache_hit_ratio(
+                prompt_tokens=prompt_tokens,
+                cached_tokens=cached_tokens,
+            )
+        else:
+            cache_hit_ratio = round(max(0.0, min(1.0, float(raw_ratio))), 4)
+        blocked = data.get("proactive_blocked_reason")
+        return cls(
+            turn_id=str(data.get("turn_id", "")),
+            channel=str(data.get("channel", "")),
+            model_id=str(data.get("model_id", "")),
+            recall_ms=round(max(0.0, float(data.get("recall_ms", 0.0) or 0.0)), 2),
+            compile_ms=round(max(0.0, float(data.get("compile_ms", 0.0) or 0.0)), 2),
+            llm_ms=round(max(0.0, float(data.get("llm_ms", 0.0) or 0.0)), 2),
+            delivery_ms=round(max(0.0, float(data.get("delivery_ms", 0.0) or 0.0)), 2),
+            total_ms=round(max(0.0, float(data.get("total_ms", 0.0) or 0.0)), 2),
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            cached_tokens=cached_tokens,
+            cache_hit_ratio=cache_hit_ratio,
+            memory_hits=max(0, int(data.get("memory_hits", 0) or 0)),
+            proactive_blocked_reason=str(blocked) if blocked is not None else None,
+            created_at=str(data.get("created_at") or datetime.now(UTC).isoformat()),
+        )
+
+
+class TurnTelemetryStore:
+    """基于本地 JSON 文件的环形轮次可观测性存储（原子写入）。"""
+
+    def __init__(self, path: Path, *, max_entries: int = DEFAULT_MAX_ENTRIES) -> None:
+        if max_entries < 1:
+            raise ValueError("max_entries 必须大于等于 1")
+        self.path = Path(path)
+        self.max_entries = max_entries
+
+    def _read_records(self) -> list[TurnTelemetryRecord]:
+        if not self.path.exists():
+            return []
+        try:
+            raw_text = self.path.read_text(encoding="utf-8")
+        except OSError:
+            return []
+        if not raw_text.strip():
+            return []
+        try:
+            data = json.loads(raw_text)
+        except (ValueError, TypeError):
+            return []
+        raw_items = data.get("records") if isinstance(data, Mapping) else data
+        if not isinstance(raw_items, list):
+            return []
+        records: list[TurnTelemetryRecord] = []
+        for entry in raw_items:
+            if isinstance(entry, Mapping):
+                try:
+                    records.append(TurnTelemetryRecord.from_dict(entry))
+                except (TypeError, ValueError):
+                    continue
+        return records[-self.max_entries :]
+
+    def _write_atomic(self, records: list[TurnTelemetryRecord]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "max_entries": self.max_entries,
+            "records": [record.to_dict() for record in records],
+        }
+        serialized = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{self.path.name}.",
+            suffix=".tmp",
+            dir=str(self.path.parent),
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(serialized)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, self.path)
+        except Exception:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+            raise
+
+    def record(
+        self,
+        *,
+        turn_id: str,
+        channel: str = "",
+        model_id: str = "",
+        recall_ms: float = 0.0,
+        compile_ms: float = 0.0,
+        llm_ms: float = 0.0,
+        delivery_ms: float = 0.0,
+        total_ms: float | None = None,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+        cached_tokens: int = 0,
+        memory_hits: int = 0,
+        proactive_blocked_reason: str | None = None,
+        created_at: str | None = None,
+    ) -> TurnTelemetryRecord:
+        safe_recall = round(max(0.0, float(recall_ms)), 2)
+        safe_compile = round(max(0.0, float(compile_ms)), 2)
+        safe_llm = round(max(0.0, float(llm_ms)), 2)
+        safe_delivery = round(max(0.0, float(delivery_ms)), 2)
+        safe_total = (
+            round(safe_recall + safe_compile + safe_llm + safe_delivery, 2)
+            if total_ms is None
+            else round(max(0.0, float(total_ms)), 2)
+        )
+        safe_prompt = max(0, int(prompt_tokens))
+        safe_completion = max(0, int(completion_tokens))
+        safe_cached = max(0, int(cached_tokens))
+        safe_memory_hits = max(0, int(memory_hits))
+        ratio = compute_cache_hit_ratio(
+            prompt_tokens=safe_prompt,
+            cached_tokens=safe_cached,
+        )
+
+        entry = TurnTelemetryRecord(
+            turn_id=str(turn_id),
+            channel=str(channel),
+            model_id=str(model_id),
+            recall_ms=safe_recall,
+            compile_ms=safe_compile,
+            llm_ms=safe_llm,
+            delivery_ms=safe_delivery,
+            total_ms=safe_total,
+            prompt_tokens=safe_prompt,
+            completion_tokens=safe_completion,
+            cached_tokens=safe_cached,
+            cache_hit_ratio=ratio,
+            memory_hits=safe_memory_hits,
+            proactive_blocked_reason=proactive_blocked_reason,
+            created_at=created_at or datetime.now(UTC).isoformat(),
+        )
+
+        records = self._read_records()
+        records.append(entry)
+        if len(records) > self.max_entries:
+            records = records[-self.max_entries :]
+        self._write_atomic(records)
+        return entry
+
+    def list_recent(self, limit: int = 30) -> list[dict[str, Any]]:
+        if limit <= 0:
+            return []
+        records = self._read_records()
+        recent = list(reversed(records))[:limit]
+        return [record.to_dict() for record in recent]
+
+    def summarize(self) -> dict[str, Any]:
+        records = self._read_records()
+        total_turns = len(records)
+        if total_turns == 0:
+            return {
+                "total_turns": 0,
+                "avg_total_ms": 0.0,
+                "avg_recall_ms": 0.0,
+                "avg_llm_ms": 0.0,
+                "total_prompt_tokens": 0,
+                "total_completion_tokens": 0,
+                "total_cached_tokens": 0,
+                "avg_cache_hit_ratio": 0.0,
+            }
+
+        total_prompt = sum(r.prompt_tokens for r in records)
+        total_completion = sum(r.completion_tokens for r in records)
+        total_cached = sum(r.cached_tokens for r in records)
+        avg_cache_hit_ratio = compute_cache_hit_ratio(
+            prompt_tokens=total_prompt,
+            cached_tokens=total_cached,
+        )
+        return {
+            "total_turns": total_turns,
+            "avg_total_ms": round(sum(r.total_ms for r in records) / total_turns, 2),
+            "avg_recall_ms": round(sum(r.recall_ms for r in records) / total_turns, 2),
+            "avg_llm_ms": round(sum(r.llm_ms for r in records) / total_turns, 2),
+            "total_prompt_tokens": total_prompt,
+            "total_completion_tokens": total_completion,
+            "total_cached_tokens": total_cached,
+            "avg_cache_hit_ratio": avg_cache_hit_ratio,
+        }
+
+
+__all__ = [
+    "DEFAULT_MAX_ENTRIES",
+    "TURN_TELEMETRY_FILENAME",
+    "TurnTelemetryRecord",
+    "TurnTelemetryStore",
+    "compute_cache_hit_ratio",
+]

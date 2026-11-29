@@ -171,7 +171,7 @@ const PRIMARY_NAV = [
   { testid: 'nav-chat', label: '对话' },
   { testid: 'nav-dashboard', label: '总览' },
   { testid: 'nav-memory', label: '记忆' },
-  { testid: 'nav-life', label: '生活' },
+  { testid: 'nav-world', label: '世界' },
   { testid: 'nav-persona', label: '人设' },
   { testid: 'nav-settings', label: '设置' },
 ] as const;
@@ -189,7 +189,7 @@ const PRIMARY_NAV = [
 const ROUTE_NAME_SET = {
   dashboard: true,
   chat: true,
-  now: true,
+  world: true,
   live: true,
   settings: true,
   model: true,
@@ -205,6 +205,7 @@ const ROUTE_NAME_SET = {
   plugins: true,
   logs: true,
   desktop: true,
+  extensions: true,
   legacyRedirect: true,
   notFound: true,
 } satisfies Record<Route['name'], true>;
@@ -245,7 +246,7 @@ describe('路由表与页面表一一对应', () => {
     expect(parseRoute('/s/a%2Fb')).toEqual({ name: 'chat', sessionId: 'a/b' });
     expect(parseRoute('/dashboard')).toEqual({ name: 'dashboard' });
     expect(parseRoute('/dashboard/')).toEqual({ name: 'dashboard' });
-    expect(parseRoute('/life')).toEqual({ name: 'now' });
+    expect(parseRoute('/world')).toEqual({ name: 'world' });
     expect(parseRoute('/settings')).toEqual({ name: 'settings' });
     expect(parseRoute('/settings/model')).toEqual({ name: 'model' });
     expect(parseRoute('/settings/privacy')).toEqual({ name: 'privacy' });
@@ -273,7 +274,7 @@ describe('路由表与页面表一一对应', () => {
     });
     expect(parseRoute('/settings/life')).toEqual({
       name: 'legacyRedirect',
-      to: '/life?tab=rhythm',
+      to: '/world?tab=rhythm',
     });
     // 「多用户与账号」搬家成一级导航「关系」：整页搬，没有 tab 可带。
     expect(parseRoute('/settings/identity')).toEqual({
@@ -303,7 +304,7 @@ describe('路由表与页面表一一对应', () => {
     expect(LEGACY_REDIRECTS).toEqual({
       '/settings/memory': '/memory?tab=settings',
       '/settings/dialogue': '/persona?tab=dialogue',
-      '/settings/life': '/life?tab=rhythm',
+      '/settings/life': '/world?tab=rhythm',
       '/settings/identity': '/relationships',
     });
   });
@@ -370,7 +371,7 @@ describe('路由表与页面表一一对应', () => {
 
     const life = renderRoute(parseRoute('/settings/life'));
     expect(life).not.toContain('data-testid="unknown-route"');
-    expect(life).toContain('生活节奏');
+    expect(life).toContain('作息规则');
 
     // 「关系」搬家：旧地址首帧直接渲染关系页。标题是新的「关系」，
     // 返回键回聊天——它已经不是设置子页了，不能还写着「返回设置」。
@@ -452,7 +453,7 @@ describe('一级导航存在性契约', () => {
     expect(chrome).toContain('data-testid="nav-chat"');
     expect(chrome).toContain('data-testid="nav-dashboard"');
     expect(chrome).toContain('data-testid="nav-settings"');
-    expect(chrome).toContain('data-testid="nav-life"');
+    expect(chrome).toContain('data-testid="nav-world"');
     expect(chrome).toContain('data-testid="nav-persona"');
     // 退出不是一级导航目的地，但它是外壳里的可点入口（桌面页头 / 窄屏抽屉）
     expect(chrome).toContain('data-testid="nav-logout"');
@@ -500,9 +501,9 @@ describe('dashboard 路由渲染总览页', () => {
     expect(active).toContain('data-testid="nav-dashboard"');
     expect(active).toContain('总览');
     // 其它页面时标记的是那一页自己的导航项，不是总览
-    const nowItem = activeNavItem(shellChrome(renderShell({ name: 'now' })));
-    expect(nowItem).toContain('data-testid="nav-life"');
-    expect(nowItem).toContain('生活');
+    const nowItem = activeNavItem(shellChrome(renderShell({ name: 'world' })));
+    expect(nowItem).toContain('data-testid="nav-world"');
+    expect(nowItem).toContain('世界');
     expect(nowItem).not.toContain('总览');
     // 聊天页的当前项是左导航「对话」，页头 logo 不冒充当前页
     const chatItem = activeNavItem(

@@ -105,6 +105,12 @@ class Violation:
 
 
 ALLOWED: dict[tuple[str, str], str] = {
+    ("memory/recall.py", "ling.domains.knowledge.service"): (
+        "Procedure-source titles are read through KnowledgeService.procedure_sources, which enforces visibility, expiry, and purge rules without reading knowledge tables from memory."
+    ),
+    ("memory/recall.py", "ling.domains.identity.service"): (
+        "Recall expands merged identities through IdentityService.subject_group; identity owns that relationship and recall only reads the service result."
+    ),
     ("conversation/context_sources.py", "ling.domains.knowledge.service"): (
         "对话历史复用知识域的可见性和时效判据，以便屏蔽引用了失效资料的答复及摘要。"
     ),
@@ -174,11 +180,6 @@ ALLOWED: dict[tuple[str, str], str] = {
         "作息（含时区）按 actor 存在 agenda 域的 actor_routines 里，"
         "ports.config.LifePolicy 明确不复制这一份（那里注释写明「不包含作息」），"
         "所以这里没有别处可读。函数内 import 是为了避开导入期的循环依赖。"
-    ),
-    ("memory/service.py", "ling.domains.identity.service"): (
-        "recall 前用 IdentityService.subject_group 展开合并账号：A 和 B 是"
-        "同一个人时，问 A 也该想起 B 说过的话。账号合并是 identity 域的权威"
-        "关系，记忆行本身不搬动（那是有损操作），只读组内 subject_id 集合。"
     ),
     ("agenda/timeline.py", "ling.domains.goals.service"): (
         "日程只读承诺域的有效来源判据，撤回后的承诺不再占据安排。"

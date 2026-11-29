@@ -579,7 +579,7 @@ async function assertNoHorizontalOverflow(
 
 it('1920：生活页在主栏内居中，状态标题保持单行', async (ctx) => {
   if (skip(ctx)) return;
-  const page = await openRoute('/life', { width: 1920, height: 1080 }, 'life-presence');
+  const page = await openRoute('/world', { width: 1920, height: 1080 }, 'life-presence');
   const layout = await page.getByTestId('life-presence').evaluate((card) => {
     const main = card.closest('main')!.getBoundingClientRect();
     const bounds = card.getBoundingClientRect();
@@ -601,7 +601,7 @@ it('1920：生活页在主栏内居中，状态标题保持单行', async (ctx) 
 
 it('分享状态读取失败时保留投递历史，并区分暂停和可用状态', async (ctx) => {
   if (skip(ctx)) return;
-  const page = await openRoute('/life', { width: 375, height: 812 }, 'life-presence');
+  const page = await openRoute('/world', { width: 375, height: 812 }, 'life-presence');
   let sharePauseFromHistory: { paused: boolean; until: null } | undefined;
   await page.route('**/v1/proactive', (route) => route.fulfill(json({
     gate: false, gate_reasons: [], pending: [],
@@ -645,7 +645,7 @@ it('分享状态读取失败时保留投递历史，并区分暂停和可用状�
     '此刻首屏默认收起完整安排；生活节奏保留 query，并支持刷新和前进后退',
     async (ctx) => {
       if (skip(ctx)) return;
-      const page = await openRoute('/life?from=test', { width: 375, height: 667 }, 'life-presence');
+      const page = await openRoute('/world?from=test', { width: 375, height: 667 }, 'life-presence');
       expect(await page.locator('[data-testid="life-full-schedule"]').getAttribute('open')).toBeNull();
       expect(await page.getByRole('heading', { name: '主动联系' }).isVisible()).toBe(false);
       await page.screenshot({ path: '/tmp/ling-life-now-mobile.png', fullPage: true });
@@ -655,13 +655,13 @@ it('分享状态读取失败时保留投递历史，并区分暂停和可用状�
       await page.getByRole('heading', { name: '主动联系', exact: true }).waitFor();
       await page.getByRole('heading', { name: '目标', exact: true }).waitFor();
       await assertNoHorizontalOverflow(page, 'life 375 更多记录', ['page']);
-      await page.getByRole('button', { name: '生活节奏' }).click();
+      await page.getByRole('tab', { name: '作息规则' }).click();
       await page.getByRole('heading', { name: '生活与活动', exact: true }).waitFor();
       const rhythm = new URL(page.url());
-      expect(rhythm.pathname + rhythm.search).toBe('/life?from=test&tab=rhythm');
+      expect(rhythm.pathname + rhythm.search).toBe('/world?from=test&tab=rhythm');
       await page.reload({ waitUntil: 'domcontentloaded' });
       await page.getByRole('heading', { name: '生活与活动', exact: true }).waitFor();
-      await page.getByRole('button', { name: '返回生活' }).click();
+      await page.getByRole('button', { name: '返回世界' }).click();
       await page.locator('[data-testid="life-presence"]').waitFor();
       expect(new URL(page.url()).search).toBe('?from=test');
       await page.goBack();
@@ -677,7 +677,7 @@ it('分享状态读取失败时保留投递历史，并区分暂停和可用状�
     '时间轴失败仍展示已确认的 running 活动，不把计划当此刻',
     async (ctx) => {
       if (skip(ctx)) return;
-      const page = await openRoute('/life', { width: 1440, height: 900 }, 'life-presence');
+      const page = await openRoute('/world', { width: 1440, height: 900 }, 'life-presence');
       await page.route('**/v1/**', async (route) => {
         const pathname = new URL(route.request().url()).pathname;
         if (pathname === '/v1/activity') {
@@ -692,9 +692,9 @@ it('分享状态读取失败时保留投递历史，并区分暂停和可用状�
         }
         return route.continue();
       });
-      await page.getByRole('button', { name: '生活节奏' }).click();
+      await page.getByRole('tab', { name: '作息规则' }).click();
       await page.getByRole('heading', { name: '生活与活动', exact: true }).waitFor();
-      await page.getByRole('button', { name: '返回生活' }).click();
+      await page.getByRole('button', { name: '返回世界' }).click();
       await expect.poll(() => page.locator('[data-testid="life-presence"]').innerText()).toContain('正在读书');
       await expect.poll(() => page.locator('[data-testid="life-presence"]').innerText()).toContain('窗边有点风。');
       await expect.poll(() => page.getByRole('alert').innerText()).toContain('timeline offline');
@@ -724,7 +724,7 @@ describe('真实浏览器：生活时间轴与总览两块', () => {
           },
         }),
       });
-      const page = await openRoute('/life', { width: 375, height: 667 }, 'life-timeline', mock);
+      const page = await openRoute('/world', { width: 375, height: 667 }, 'life-timeline', mock);
       const unplanned = page.locator('[data-testid="tl-unplanned"]');
       await unplanned.waitFor();
       expect(await unplanned.innerText()).toContain('11-01 01:30 (GMT-4)–11-01 01:30 (GMT-5)');
@@ -737,7 +737,7 @@ describe('真实浏览器：生活时间轴与总览两块', () => {
     '1440：时间轴 / 总览都没有横向溢出',
     async (ctx) => {
       if (skip(ctx)) return;
-      const life = await openRoute('/life', { width: 1440, height: 900 }, 'life-timeline');
+      const life = await openRoute('/world', { width: 1440, height: 900 }, 'life-timeline');
       await life.locator('[data-testid="tl-seg-seg-hour"]').waitFor();
       await assertNoHorizontalOverflow(life, 'life 1440', ['page', 'timeline']);
       const diagnostics = life.locator('[data-testid="tl-diagnostics"]');
@@ -771,7 +771,7 @@ describe('真实浏览器：生活时间轴与总览两块', () => {
     '375：时间轴 / 总览都没有横向溢出（数字见 stdout）',
     async (ctx) => {
       if (skip(ctx)) return;
-      const life = await openRoute('/life', { width: 375, height: 667 }, 'life-timeline');
+      const life = await openRoute('/world', { width: 375, height: 667 }, 'life-timeline');
       await life.locator('[data-testid="tl-seg-seg-hour"]').waitFor();
       expect(await life.locator('[data-testid="tl-unplanned"]').innerText()).toContain('11-08 07:00');
       const widths = await assertNoHorizontalOverflow(life, 'life 375', ['page', 'timeline']);
@@ -829,7 +829,7 @@ describe('真实浏览器：手动生成日程', () => {
           return { status: 202, body: jobPayload() };
         },
       });
-      const page = await openRoute('/life', { width: 1440, height: 900 }, 'life-timeline', mock);
+      const page = await openRoute('/world', { width: 1440, height: 900 }, 'life-timeline', mock);
 
       const button = page.locator('[data-testid="tl-generate-button"]');
       await button.waitFor();
@@ -898,7 +898,7 @@ describe('真实浏览器：手动生成日程', () => {
           },
         }),
       });
-      const page = await openRoute('/life', { width: 375, height: 667 }, 'life-timeline', mock);
+      const page = await openRoute('/world', { width: 375, height: 667 }, 'life-timeline', mock);
       const button = page.locator('[data-testid="tl-generate-button"]');
       await button.waitFor();
       await assertNoHorizontalOverflow(page, 'life 375 生成条', ['page', 'timeline', 'generate']);

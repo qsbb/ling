@@ -52,14 +52,27 @@ def _binding(config: EffectiveConfig | None, profile: str) -> ProfileBinding | N
     return binding
 
 
+_EMBED_KINDS = (
+    ProviderKind.cloudflare_embedding,
+    ProviderKind.openai_embedding,
+)
+_RERANK_KINDS = (
+    ProviderKind.siliconflow_rerank,
+    ProviderKind.openai_rerank,
+)
+
+
 def _provider(
-    config: EffectiveConfig | None, binding: ProfileBinding, kind: ProviderKind
+    config: EffectiveConfig | None,
+    binding: ProfileBinding,
+    kinds: ProviderKind | tuple[ProviderKind, ...],
 ) -> ProviderConfig | None:
     """绑定指向的供应商；不存在/已停用/kind 不对都返回 None。"""
     if config is None:
         return None
     cfg = config.providers.get(binding.provider_id)
-    if cfg is None or not cfg.enabled or cfg.kind != kind.value:
+    allowed = {kinds.value} if isinstance(kinds, ProviderKind) else {k.value for k in kinds}
+    if cfg is None or not cfg.enabled or cfg.kind not in allowed:
         return None
     return cfg
 
@@ -110,18 +123,39 @@ def build_embedding(
     """
     binding = _binding(config, EMBED_PROFILE)
     if binding is not None:
-        provider = _provider(config, binding, ProviderKind.cloudflare_embedding)
+        provider = _provider(config, binding, _EMBED_KINDS)
         if provider is None:
             _unusable(
                 EMBED_PROFILE,
                 binding,
-                "供应商不存在、已停用或不是 cloudflare_embedding 类型",
+                "供应商不存在、已停用或不是支持的嵌入供应商类型",
             )
             return None
         secret = secret_reader(provider.provider_id) if secret_reader else None
         if not secret:
             _unusable(EMBED_PROFILE, binding, "还没有保存密钥")
             return None
+        if provider.kind == ProviderKind.openai_embedding.value:
+            base_url = (provider.base_url or "").strip()
+            model = (binding.model_id or "").strip()
+            if not base_url:
+                _unusable(EMBED_PROFILE, binding, "缺少 base_url")
+                return None
+            if not model:
+                _unusable(EMBED_PROFILE, binding, "缺少 model_id")
+                return None
+            try:
+                from ling.models.openai_embedding import OpenAICompatibleEmbedding
+
+                return OpenAICompatibleEmbedding(
+                    api_key=secret,
+                    base_url=base_url,
+                    model=model,
+                    timeout_seconds=provider.timeout_seconds,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("memory.embed 装配失败：%s", type(exc).__name__)
+                return None
         extra = provider.extra if isinstance(provider.extra, dict) else {}
         account_id = str(extra.get("account_id") or "").strip()
         if not account_id and not provider.base_url:
@@ -157,8 +191,12 @@ def embedding_source(config: EffectiveConfig | None = None) -> str | None:
     """
     binding = _binding(config, EMBED_PROFILE)
     if binding is not None:
-        provider = _provider(config, binding, ProviderKind.cloudflare_embedding)
+        provider = _provider(config, binding, _EMBED_KINDS)
         if provider is not None and provider.has_secret:
+            if provider.kind == ProviderKind.openai_embedding.value and not (
+                provider.base_url or ""
+            ).strip():
+                return None
             return SOURCE_BINDING
         # 绑了但用不了：**不是**退回环境变量的情况（build_embedding 同理
         # 返回 None），所以这里也只能报 None——否则设置页会一边说"来自环境
@@ -195,22 +233,43 @@ def build_reranker(
     config: EffectiveConfig | None = None,
     *,
     secret_reader: Callable[[str], str | None] | None = None,
-):  # noqa: ANN201 - 返回 SiliconFlowRerank | None
+):  # noqa: ANN201 - 返回 SiliconFlowRerank | OpenAICompatibleRerank | None
     """构造重排提供方。优先级与 ``build_embedding`` 相同。"""
     binding = _binding(config, RERANK_PROFILE)
     if binding is not None:
-        provider = _provider(config, binding, ProviderKind.siliconflow_rerank)
+        provider = _provider(config, binding, _RERANK_KINDS)
         if provider is None:
             _unusable(
                 RERANK_PROFILE,
                 binding,
-                "供应商不存在、已停用或不是 siliconflow_rerank 类型",
+                "供应商不存在、已停用或不是支持的重排供应商类型",
             )
             return None
         secret = secret_reader(provider.provider_id) if secret_reader else None
         if not secret:
             _unusable(RERANK_PROFILE, binding, "还没有保存密钥")
             return None
+        if provider.kind == ProviderKind.openai_rerank.value:
+            base_url = (provider.base_url or "").strip()
+            model = (binding.model_id or "").strip()
+            if not base_url:
+                _unusable(RERANK_PROFILE, binding, "缺少 base_url")
+                return None
+            if not model:
+                _unusable(RERANK_PROFILE, binding, "缺少 model_id")
+                return None
+            try:
+                from ling.models.openai_embedding import OpenAICompatibleRerank
+
+                return OpenAICompatibleRerank(
+                    api_key=secret,
+                    base_url=base_url,
+                    model=model,
+                    timeout_seconds=provider.timeout_seconds,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("memory.rerank 装配失败：%s", type(exc).__name__)
+                return None
         try:
             from ling.models.siliconflow_rerank import SiliconFlowRerank
 
@@ -230,8 +289,12 @@ def rerank_source(config: EffectiveConfig | None = None) -> str | None:
     """这份重排能力从哪来：``binding`` / ``env`` / None。"""
     binding = _binding(config, RERANK_PROFILE)
     if binding is not None:
-        provider = _provider(config, binding, ProviderKind.siliconflow_rerank)
+        provider = _provider(config, binding, _RERANK_KINDS)
         if provider is not None and provider.has_secret:
+            if provider.kind == ProviderKind.openai_rerank.value and not (
+                provider.base_url or ""
+            ).strip():
+                return None
             return SOURCE_BINDING
         return None
     if os.environ.get("LING_RERANK_API_KEY"):

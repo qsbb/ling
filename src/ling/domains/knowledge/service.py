@@ -8,8 +8,10 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from types import EllipsisType
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
@@ -91,6 +93,117 @@ def _query_terms(query: str, *, min_len: int = 2) -> list[str]:
     return out
 
 
+_HEADING_RE = re.compile(r"^(#{1,3})\s+(.+?)\s*#*\s*$")
+
+
+def _base_topic_from_filename(filename: str) -> str:
+    leaf = (filename or "").replace("\\", "/").rsplit("/", 1)[-1].strip()
+    if "." in leaf:
+        stem, _ext = leaf.rsplit(".", 1)
+        if stem.strip():
+            leaf = stem.strip()
+    return (leaf or "未命名文档")[:160]
+
+
+def _split_long_paragraph(paragraph: str, *, max_chunk_chars: int) -> list[str]:
+    text = paragraph.strip()
+    if not text:
+        return []
+    if len(text) <= max_chunk_chars:
+        return [text]
+
+    raw_units: list[str] = []
+    for line in text.split("\n"):
+        line_s = line.strip()
+        if not line_s:
+            continue
+        if len(line_s) <= max_chunk_chars:
+            raw_units.append(line_s)
+        else:
+            pieces = re.split(r"(?<=[。！？!?；;])|(?<=\.)\s+", line_s)
+            for p in pieces:
+                ps = p.strip()
+                if ps:
+                    raw_units.append(ps)
+
+    chunks: list[str] = []
+    current = ""
+    for unit in raw_units:
+        if len(unit) > max_chunk_chars:
+            if current:
+                chunks.append(current)
+                current = ""
+            for i in range(0, len(unit), max_chunk_chars):
+                part = unit[i : i + max_chunk_chars].strip()
+                if part:
+                    chunks.append(part)
+            continue
+        sep = "\n" if current else ""
+        if len(current) + len(sep) + len(unit) <= max_chunk_chars:
+            current = f"{current}{sep}{unit}"
+        else:
+            if current:
+                chunks.append(current)
+            current = unit
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def split_document_chunks(
+    filename: str,
+    content: str,
+    *,
+    max_chunk_chars: int = 800,
+    max_chunks: int = 40,
+) -> list[tuple[str, str]]:
+    """确定性按 Markdown 标题（# / ## / ###）和空行段落切分 .md / .txt 文本。"""
+    if not content or not content.strip() or max_chunks <= 0:
+        return []
+
+    chunk_limit = max(1, max_chunk_chars)
+    base_topic = _base_topic_from_filename(filename)
+    normalized = content.replace("\r\n", "\n").replace("\r", "\n")
+
+    sections: list[tuple[str, list[str]]] = []
+    headings: list[str] = ["", "", ""]
+    current_lines: list[str] = []
+
+    def _current_topic() -> str:
+        active = [h for h in headings if h]
+        return (" / ".join(active) if active else base_topic)[:160]
+
+    def _flush_section() -> None:
+        if current_lines:
+            sections.append((_current_topic(), list(current_lines)))
+            current_lines.clear()
+
+    for line in normalized.split("\n"):
+        m = _HEADING_RE.match(line.strip())
+        if m:
+            _flush_section()
+            level = len(m.group(1))
+            title = m.group(2).strip()
+            headings[level - 1] = title
+            for idx in range(level, 3):
+                headings[idx] = ""
+        else:
+            current_lines.append(line)
+    _flush_section()
+
+    out: list[tuple[str, str]] = []
+    for topic, lines in sections:
+        body = "\n".join(lines).strip()
+        if not body:
+            continue
+        for para in re.split(r"\n\s*\n+", body):
+            for piece in _split_long_paragraph(para, max_chunk_chars=chunk_limit):
+                out.append((topic, piece))
+                if len(out) >= max_chunks:
+                    return out
+    return out
+
+
 class KnowledgeService:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
@@ -103,7 +216,7 @@ class KnowledgeService:
         source_url: str | None,
         source_kind: str = "verified_source",
         confidence: float = 0.6,
-        ttl_hours: int = DEFAULT_TTL_HOURS,
+        ttl_hours: int | None = DEFAULT_TTL_HOURS,
         owner_subject_id: str | None = None,
         visibility: str = "subject_private",
     ) -> KnowledgeView:
@@ -119,15 +232,22 @@ class KnowledgeService:
                 raise ValueError("知识来源 URL 必须是有效的 HTTP 或 HTTPS 地址")
         if not source_url and source_kind == "verified_source":
             raise ValueError("verified_source 必须提供来源 URL")
+        topic_clean = topic.strip()
+        claim_clean = claim.strip()
+        if not topic_clean or not claim_clean:
+            raise ValueError("topic 和 claim 不能为空")
         now = datetime.now(UTC)
+        valid_until = (
+            None if ttl_hours is None else now + timedelta(hours=max(1, ttl_hours))
+        )
         row = KnowledgeItem(
             id=new_id("kn"),
-            topic=topic.strip()[:200],
-            claim=claim.strip()[:4000],
+            topic=topic_clean[:200],
+            claim=claim_clean[:4000],
             source_url=source_url,
             source_kind=source_kind,
             observed_at=now,
-            valid_until=now + timedelta(hours=max(1, ttl_hours)),
+            valid_until=valid_until,
             confidence=max(0.0, min(1.0, confidence)),
             owner_subject_id=owner_subject_id,
             visibility=visibility,
@@ -211,6 +331,18 @@ class KnowledgeService:
         ).with_for_update())
         return self._view(row, now) if row is not None else None
 
+    async def procedure_sources(
+        self, *, item_ids: set[str], subject_ids: set[str],
+    ) -> dict[str, KnowledgeView]:
+        if not item_ids or not subject_ids:
+            return {}
+        now = datetime.now(UTC)
+        visible = or_(*(procedure_source_available(subject_id, now) for subject_id in subject_ids))
+        rows = list(await self._session.scalars(select(KnowledgeItem).where(
+            KnowledgeItem.id.in_(item_ids), visible,
+        )))
+        return {row.id: self._view(row, now) for row in rows}
+
     async def list_all(self, limit: int = 50, *, subject_id: str | None = None) -> list[KnowledgeView]:
         now = datetime.now(UTC)
         rows = list(
@@ -224,6 +356,118 @@ class KnowledgeService:
             ).scalars()
         )
         return [self._view(r, now) for r in rows]
+
+    async def list_items(
+        self,
+        *,
+        owner_subject_id: str,
+        q: str | None = None,
+        include_expired: bool = False,
+        limit: int = 100,
+    ) -> list[KnowledgeView]:
+        """列出对 owner_subject_id 可见的知识条目（受清除墓碑硬门保护）。"""
+        now = datetime.now(UTC)
+        stmt = select(KnowledgeItem).where(knowledge_visible_to(owner_subject_id))
+        if not include_expired:
+            stmt = stmt.where(current_knowledge(now))
+        query_clean = (q or "").strip()
+        if query_clean:
+            stmt = stmt.where(
+                or_(
+                    KnowledgeItem.topic.icontains(query_clean, autoescape=True),
+                    KnowledgeItem.claim.icontains(query_clean, autoescape=True),
+                )
+            )
+        rows = list(
+            (
+                await self._session.execute(
+                    stmt.order_by(KnowledgeItem.observed_at.desc(), KnowledgeItem.id.asc())
+                    .limit(limit)
+                )
+            ).scalars()
+        )
+        return [self._view(r, now) for r in rows]
+
+    async def update_item(
+        self,
+        item_id: str,
+        *,
+        owner_subject_id: str,
+        topic: str | None = None,
+        claim: str | None = None,
+        ttl_hours: int | None | EllipsisType = ...,
+        visibility: str | None = None,
+    ) -> KnowledgeView | None:
+        """仅允许修改归属 owner_subject_id 的知识条目；跨主体或不存在返回 None。"""
+        row = await self._session.scalar(
+            select(KnowledgeItem).where(
+                KnowledgeItem.id == item_id,
+                KnowledgeItem.owner_subject_id == owner_subject_id,
+                ~open_purge_exists(KnowledgeItem.owner_subject_id),
+            )
+        )
+        if row is None:
+            return None
+        now = datetime.now(UTC)
+        if topic is not None:
+            topic_clean = topic.strip()
+            if not topic_clean:
+                raise ValueError("topic 不能为空")
+            row.topic = topic_clean[:200]
+        if claim is not None:
+            claim_clean = claim.strip()
+            if not claim_clean:
+                raise ValueError("claim 不能为空")
+            row.claim = claim_clean[:4000]
+        if ttl_hours is not ...:
+            row.valid_until = (
+                None if ttl_hours is None else now + timedelta(hours=max(1, ttl_hours))
+            )
+        if visibility is not None:
+            if visibility not in {"subject_private", "public"}:
+                raise ValueError("visibility 必须是 subject_private 或 public")
+            row.visibility = visibility
+        await self._session.flush()
+        return self._view(row, now)
+
+    async def delete_item(self, item_id: str, *, owner_subject_id: str) -> bool:
+        """仅允许删除归属 owner_subject_id 的知识条目；跨主体或不存在返回 False。"""
+        row = await self._session.scalar(
+            select(KnowledgeItem).where(
+                KnowledgeItem.id == item_id,
+                KnowledgeItem.owner_subject_id == owner_subject_id,
+            )
+        )
+        if row is None:
+            return False
+        await self._session.delete(row)
+        await self._session.flush()
+        return True
+
+    async def import_document(
+        self,
+        *,
+        owner_subject_id: str,
+        filename: str,
+        content: str,
+        ttl_hours: int | None = None,
+        visibility: str = "subject_private",
+    ) -> list[KnowledgeView]:
+        """按文档结构切分并批量写入 user_statement 知识条目。"""
+        chunks = split_document_chunks(filename, content)
+        views: list[KnowledgeView] = []
+        for topic, claim in chunks:
+            view = await self.add(
+                topic=topic,
+                claim=claim,
+                source_url=None,
+                source_kind="user_statement",
+                ttl_hours=ttl_hours,
+                owner_subject_id=owner_subject_id,
+                visibility=visibility,
+            )
+            views.append(view)
+        return views
 
     @staticmethod
     def _expired(row: KnowledgeItem, now: datetime) -> bool:

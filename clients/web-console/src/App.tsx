@@ -10,6 +10,7 @@ import { DesktopPage } from './components/DesktopPage';
 import { LoginView } from './components/LoginView';
 import { ConsentPage } from './components/ConsentPage';
 import { ConnectorsPage } from './components/ConnectorsPage';
+import { ExtensionsPage } from './components/ExtensionsPage';
 import { ExternalPluginsPage } from './components/ExternalPluginsPage';
 import { LifeNowPage } from './components/LifeNowPage';
 import { LiveHeader, LiveStopDialog, useCurrentLive } from './components/LiveControls';
@@ -58,7 +59,7 @@ export function mainPage(props: MainPageProps): ReactElement {
     case 'dashboard':
       return (
         <DashboardPage
-          onOpenNow={() => onGo(routePath({ name: 'now' }))}
+          onOpenNow={() => onGo(routePath({ name: 'world' }))}
           onOpenChat={goChat}
           onOpenSettings={goSettings}
         />
@@ -76,8 +77,12 @@ export function mainPage(props: MainPageProps): ReactElement {
           onLogout={onLogout}
         />
       );
-    case 'now':
+    case 'world':
       return <LifeNowPage onBack={goChat} liveActivity={props.liveActivity} />;
+    case 'extensions':
+      return user.role === 'owner'
+        ? <ExtensionsPage onBack={goChat} />
+        : <p className="page__hint">扩展与渠道由所有者管理。</p>;
     case 'live':
       return user.role === 'owner' && props.live ? (
         <LivePage current={props.live.data} statusError={props.live.error} refresh={props.live.refresh}

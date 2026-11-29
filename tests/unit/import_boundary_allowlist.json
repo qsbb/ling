@@ -1,4 +1,5 @@
 [
+  ["domains/media/stickers.py", "<module>", "ling.capabilities.platform_matrix.get_platform_capabilities"],
   ["capabilities/tools.py", "<module>", "ling.kernel.audience.AudienceSnapshot"],
   ["domains/agenda/outline_jobs.py", "<module>", "ling.kernel.outbox.like_prefix"],
   ["domains/agenda/timeline.py", "_estimate_projection_tokens", "ling.kernel.context.estimate_tokens"],

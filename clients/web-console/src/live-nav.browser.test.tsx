@@ -521,7 +521,7 @@ describe('窄屏抽屉（375px）', () => {
     // 桌面 rail 在窄屏是 display:none；这里取到的是抽屉里那一份。
     const drawerLive = drawer.locator('[data-testid="nav-live"]');
     await visible(drawerLive);
-    expect(await drawer.locator('nav[aria-label="主导航"] [data-nav-group="live"]').count()).toBe(1);
+    expect(await drawer.locator('nav[aria-label="主导航"] [data-nav-group="reach"]').count()).toBe(1);
     // 图标可访问名称：按钮有可读文字（rail 态是视觉隐藏，这里抽屉是展开态）。
     expect((await drawerLive.textContent()) ?? '').toContain('直播');
 

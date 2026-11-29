@@ -11,6 +11,7 @@ import binascii
 import hashlib
 import json
 from collections.abc import Sequence
+from dataclasses import asdict
 from datetime import UTC, datetime, time
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
@@ -42,10 +43,24 @@ from ling.domains.goals.service import (
     commitment_source_available,
     commitment_source_ref,
 )
-from ling.domains.knowledge.service import PROCEDURE_SOURCE_SLOT, KnowledgeService
+from ling.domains.knowledge.service import PROCEDURE_SOURCE_SLOT, KnowledgeService, KnowledgeView
+from ling.domains.memory.conflicts import (
+    ConflictNotFoundError,
+    find_conflicting_hit_ids,
+    resolve_conflict,
+    scan_subject_conflicts,
+)
 from ling.domains.memory.entities import ObjectKind
+from ling.domains.memory.evidence import evidence_group
 from ling.domains.memory.library import LibraryKind, memory_record, read_library
-from ling.domains.memory.service import ACTOR_IMPRESSION_SLOT, MemoryService
+from ling.domains.memory.providers import EMBED_PROFILE, RERANK_PROFILE
+from ling.domains.memory.recall_query import should_skip_automatic_recall
+from ling.domains.memory.service import (
+    ACTOR_IMPRESSION_SLOT,
+    MemoryService,
+    render_evidence,
+    wants_history,
+)
 from ling.domains.proactive.service import ProactivityService
 from ling.domains.relationship.service import RelationshipService
 from ling.domains.world.service import WorldService
@@ -76,6 +91,54 @@ MEMORY_KIND_PATTERN = f"^({'|'.join(MEMORY_KINDS)})$"
 MEMORY_LIMIT_MIN = 1
 MEMORY_LIMIT_MAX = 200
 MEMORY_LIMIT_DEFAULT = 50
+
+
+class MemoryRecallDebugRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    query: str = Field(min_length=1, max_length=500)
+    scope: Literal["private", "group"] = "private"
+    include_history: bool = False
+    limit: int = Field(default=8, ge=1, le=20)
+
+
+@router.post("/memory/recall-debug")
+async def memory_recall_debug(
+    body: MemoryRecallDebugRequest, auth: CurrentAuth, session: DbSession, config: ConfigDep,
+) -> dict:
+    allowed = {Visibility.group_scope, Visibility.public}
+    if body.scope == "private":
+        allowed.add(Visibility.subject_private)
+    effective = await config.effective()
+    provider_ids = {
+        binding.provider_id for name in (EMBED_PROFILE, RERANK_PROFILE)
+        if (binding := effective.profiles.get(name)) and binding.enabled
+    }
+    secrets = {key: await config.read_secret(key) for key in provider_ids}
+    service = MemoryService(session, config=effective, policy=effective.memory, secret_reader=secrets.get)
+    history = body.include_history or wants_history(body.query)
+    result = await service.recall(
+        subject_id=auth.user.subject_id, query=body.query, visibility_allow=allowed,
+        source_filter=lambda row: row.source_visibility in allowed,
+        include_history=history, limit=body.limit, record_log=False, include_merged_subjects=False,
+    )
+    conflicting_ids = find_conflicting_hit_ids(result.hits)
+    return {
+        "query": body.query, "scope": body.scope, "strategy": result.strategy,
+        "skipped_reason": "low_information_greeting" if should_skip_automatic_recall(body.query) else None,
+        "history_mode": history, "diagnostics": asdict(result.diagnostics),
+        "hits": [
+            {
+                "memory_id": hit.memory_id, "kind": hit.kind,
+                "usage": evidence_group(hit, conflicting_ids=conflicting_ids),
+                "text": hit.text, "origin": hit.origin, "visibility": hit.visibility,
+                "confidence": hit.confidence, "score": hit.score, "raw_signals": hit.raw_signals,
+                "valid_until": hit.valid_until, "source_event_ids": hit.source_event_ids,
+            }
+            for hit in result.hits
+        ],
+        "rendered_evidence": render_evidence(result.hits),
+    }
 
 
 class MemoryCreate(BaseModel):
@@ -217,6 +280,63 @@ async def list_memory(
         "include": include,
         "note": "默认只含未撤回且未归档的记忆；墓碑用 ?include=retracted|archived|all 取回",
     }
+
+
+class MemoryConflictResolveRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["keep_one", "mark_historical", "retract_all"]
+    target_memory_ids: list[str] = Field(min_length=1, max_length=100)
+    keep_memory_id: str | None = Field(default=None, min_length=1, max_length=64)
+    reason: str = Field(default="用户确认", min_length=1, max_length=500)
+
+    @model_validator(mode="after")
+    def _validate_target_and_keep(self) -> MemoryConflictResolveRequest:
+        cleaned = [mid.strip() for mid in self.target_memory_ids if isinstance(mid, str) and mid.strip()]
+        if not cleaned or len(cleaned) != len(self.target_memory_ids):
+            raise ValueError("target_memory_ids 不能为空或包含空白 ID")
+        if self.action != "retract_all" and (
+            not self.keep_memory_id or self.keep_memory_id not in self.target_memory_ids
+        ):
+            raise ValueError("keep_memory_id 必须指定且属于 target_memory_ids")
+        return self
+
+
+@router.get("/memory/conflicts")
+async def list_memory_conflicts(auth: CurrentAuth, session: DbSession) -> dict:
+    """只读查询当前登录主体的现行记忆冲突簇（受清除墓碑硬门保护）。"""
+    conflicts = await scan_subject_conflicts(session, subject_id=auth.user.subject_id)
+    return {"conflicts": conflicts}
+
+
+@router.post("/memory/conflicts/resolve")
+async def resolve_memory_conflict(
+    body: MemoryConflictResolveRequest,
+    auth: CurrentAuth,
+    session: DbSession,
+) -> dict:
+    """按用户选择原子裁决当前主体的一组冲突记忆。"""
+    try:
+        result = await resolve_conflict(
+            session,
+            subject_id=auth.user.subject_id,
+            action=body.action,
+            target_memory_ids=body.target_memory_ids,
+            keep_memory_id=body.keep_memory_id,
+            reason=body.reason,
+        )
+    except ConflictNotFoundError:
+        raise LingError(ErrorCode.not_found, "记忆不存在", status_code=404) from None
+    except ValueError as exc:
+        raise LingError(ErrorCode.invalid_request, str(exc), status_code=422) from None
+    audit_event(
+        "memory_conflict_resolved",
+        actor=auth.user.id,
+        target_type="memory",
+        target_id=body.keep_memory_id or body.target_memory_ids[0],
+        reason_code=body.reason[:64],
+    )
+    return result
 
 
 @router.get("/memory/objects")
@@ -1250,54 +1370,136 @@ async def set_consent(body: ConsentBody, auth: CurrentAuth, session: DbSession) 
 # ------------------------------------------------------------------ 知识
 
 
-class KnowledgeCreate(BaseModel):
-    topic: str = Field(min_length=1, max_length=200)
+class KnowledgeCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    topic: str = Field(min_length=1, max_length=160)
     claim: str = Field(min_length=1, max_length=4000)
     source_url: str | None = None
-    source_kind: str = "verified_source"
-    confidence: float = Field(default=0.6, ge=0.0, le=1.0)
-    ttl_hours: int = 24
+    source_kind: Literal["user_statement", "verified_source", "external_observation"] = "user_statement"
+    ttl_hours: int | None = Field(default=None, ge=1, le=87600)
+    visibility: Literal["subject_private", "public"] = "subject_private"
 
 
-@router.get("/knowledge")
-async def list_knowledge(auth: CurrentAuth, session: DbSession, limit: int = 50) -> dict:
-    items = await KnowledgeService(session).list_all(limit=limit, subject_id=auth.user.subject_id)
+class KnowledgeImportRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    filename: str = Field(min_length=1, max_length=200)
+    content: str = Field(min_length=1, max_length=200000)
+    ttl_hours: int | None = Field(default=None, ge=1, le=87600)
+    visibility: Literal["subject_private", "public"] = "subject_private"
+
+
+class KnowledgeUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    topic: str | None = Field(default=None, min_length=1, max_length=160)
+    claim: str | None = Field(default=None, min_length=1, max_length=4000)
+    ttl_hours: int | None = Field(default=None, ge=1, le=87600)
+    visibility: Literal["subject_private", "public"] | None = None
+
+
+def _knowledge_item_dict(k: KnowledgeView) -> dict[str, Any]:
     return {
-        "items": [
-            {
-                "item_id": k.item_id,
-                "topic": k.topic,
-                "claim": k.claim,
-                "source_url": k.source_url,
-                "source_kind": k.source_kind,
-                "observed_at": k.observed_at.isoformat(),
-                "valid_until": k.valid_until.isoformat() if k.valid_until else None,
-                "expired": k.expired,
-                "confidence": k.confidence,
-            }
-            for k in items
-        ]
+        "item_id": k.item_id,
+        "topic": k.topic,
+        "claim": k.claim,
+        "source_url": k.source_url,
+        "source_kind": k.source_kind,
+        "observed_at": k.observed_at.isoformat(),
+        "valid_until": k.valid_until.isoformat() if k.valid_until else None,
+        "confidence": k.confidence,
+        "expired": k.expired,
     }
 
 
+@router.get("/knowledge")
+async def list_knowledge(
+    auth: CurrentAuth,
+    session: DbSession,
+    q: str | None = None,
+    include_expired: bool = False,
+    limit: Annotated[int, Query(ge=1, le=200)] = 100,
+) -> dict:
+    items = await KnowledgeService(session).list_items(
+        owner_subject_id=auth.user.subject_id,
+        q=q,
+        include_expired=include_expired,
+        limit=limit,
+    )
+    return {"items": [_knowledge_item_dict(k) for k in items]}
+
+
 @router.post("/knowledge")
-async def add_knowledge(body: KnowledgeCreate, auth: CurrentAuth, session: DbSession) -> dict:
+async def add_knowledge(
+    body: KnowledgeCreateRequest, auth: CurrentAuth, session: DbSession,
+) -> dict:
     try:
         view = await KnowledgeService(session).add(
             topic=body.topic,
             claim=body.claim,
             source_url=body.source_url,
             source_kind=body.source_kind,
-            confidence=body.confidence,
             ttl_hours=body.ttl_hours,
             owner_subject_id=auth.user.subject_id,
+            visibility=body.visibility,
+        )
+    except ValueError as exc:
+        raise LingError(ErrorCode.invalid_request, str(exc), status_code=422) from exc
+    return _knowledge_item_dict(view)
+
+
+@router.post("/knowledge/import")
+async def import_knowledge(
+    body: KnowledgeImportRequest, auth: CurrentAuth, session: DbSession,
+) -> dict:
+    try:
+        items = await KnowledgeService(session).import_document(
+            owner_subject_id=auth.user.subject_id,
+            filename=body.filename,
+            content=body.content,
+            ttl_hours=body.ttl_hours,
+            visibility=body.visibility,
         )
     except ValueError as exc:
         raise LingError(ErrorCode.invalid_request, str(exc), status_code=422) from exc
     return {
-        "item_id": view.item_id,
-        "valid_until": view.valid_until.isoformat() if view.valid_until else None,
+        "imported": len(items),
+        "items": [_knowledge_item_dict(k) for k in items],
     }
+
+
+@router.patch("/knowledge/{item_id}")
+async def update_knowledge(
+    item_id: str, body: KnowledgeUpdateRequest, auth: CurrentAuth, session: DbSession,
+) -> dict:
+    ttl_arg: Any = body.ttl_hours if "ttl_hours" in body.model_fields_set else ...
+    try:
+        view = await KnowledgeService(session).update_item(
+            item_id,
+            owner_subject_id=auth.user.subject_id,
+            topic=body.topic,
+            claim=body.claim,
+            ttl_hours=ttl_arg,
+            visibility=body.visibility,
+        )
+    except ValueError as exc:
+        raise LingError(ErrorCode.invalid_request, str(exc), status_code=422) from exc
+    if view is None:
+        raise LingError(ErrorCode.not_found, "知识条目不存在", status_code=404)
+    return _knowledge_item_dict(view)
+
+
+@router.delete("/knowledge/{item_id}")
+async def delete_knowledge(
+    item_id: str, auth: CurrentAuth, session: DbSession,
+) -> dict:
+    deleted = await KnowledgeService(session).delete_item(
+        item_id, owner_subject_id=auth.user.subject_id,
+    )
+    if not deleted:
+        raise LingError(ErrorCode.not_found, "知识条目不存在", status_code=404)
+    return {"item_id": item_id, "deleted": True}
 
 
 # ------------------------------------------------------------------ 会话隔离与跨会话意识

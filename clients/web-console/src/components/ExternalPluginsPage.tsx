@@ -57,6 +57,7 @@ import type {
   ExternalPluginsResponse,
 } from '../types';
 import { AlertIcon, ArrowLeftIcon, CheckIcon, RefreshIcon } from './Icons';
+import { McpServersPanel } from './McpServersPanel';
 import '../external-plugins.css';
 
 interface ExternalPluginsPageProps {
@@ -304,6 +305,8 @@ export function ExternalPluginsPage({ onBack }: ExternalPluginsPageProps) {
 
         {data && data.legacy.length > 0 ? <LegacyList legacy={data.legacy} /> : null}
       </section>
+
+      <McpServersPanel />
     </section>
   );
 }

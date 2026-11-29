@@ -304,17 +304,17 @@ describe('记忆页路由（/memory）', () => {
   });
 
   it('tab 深链来自 query；旧路径默认开调参 tab', () => {
-    expect(memoryTabFromHref('/memory')).toBe('content');
+    expect(memoryTabFromHref('/memory')).toBe('graph');
     expect(memoryTabFromHref('/memory?tab=settings')).toBe('settings');
     expect(memoryTabFromHref('/memory?tab=settings&x=1')).toBe('settings');
     // 不认识的 tab 值不猜，回到内容 tab
-    expect(memoryTabFromHref('/memory?tab=whatever')).toBe('content');
+    expect(memoryTabFromHref('/memory?tab=whatever')).toBe('graph');
     // 旧书签：/settings/memory 打开的是「记忆与学习」调参页
     expect(memoryTabFromHref('/settings/memory')).toBe('settings');
   });
 
   it('tab 链接是可深链的路径，而不是 hash', () => {
-    expect(memoryTabHref('content')).toBe('/memory');
+    expect(memoryTabHref('content')).toBe('/memory?tab=content');
     expect(memoryTabHref('settings')).toBe('/memory?tab=settings');
     expect(memoryTabHref('settings')).not.toContain('#');
   });
@@ -327,7 +327,7 @@ describe('记忆页整体渲染', () => {
 
   it('四个分区都有深链，初始只选中记忆库', () => {
     for (const [tab, label] of [
-      ['content', '记忆库'], ['core', '核心记忆'], ['settings', '学习设置'], ['privacy', '隐私与清理'],
+      ['graph', '记忆库'], ['review', '夜间回顾'], ['conflicts', '冲突确认'], ['debug', '召回透视'], ['settings', '设置与隐私'],
     ] as const) {
       expect(html).toContain(`href="${memoryTabHref(tab)}"`);
       expect(html).toContain(`data-testid="mem-tab-${tab}">${label}</a>`);

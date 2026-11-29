@@ -1,0 +1,647 @@
+"""Bounded retrieval and ranking of assertion and episode evidence."""
+
+from __future__ import annotations
+
+import math
+import re
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING
+
+from sqlalchemy import ColumnElement, case, literal, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ling.contracts.v1 import Origin, Visibility
+from ling.domains.memory.entities import EntityService
+from ling.domains.memory.evidence import _jaccard, _query_like_tokens, _tokens, wants_history
+from ling.domains.memory.recall_query import needs_recent_topic
+from ling.infra.models import MemoryEntityRow, MemoryEpisode, MemoryRow, User
+
+if TYPE_CHECKING:
+    from ling.domains.memory.service import MemoryAudience, MemoryService
+
+ACTOR_IMPRESSION_SLOT = "actor_impression"
+_PROCEDURE_SOURCE_SLOT = "knowledge_procedure"
+
+
+@dataclass
+class RecallPathCounts:
+    recent: int = 0
+    hot: int = 0
+    keyword: int = 0
+    entity: int = 0
+    union_total: int = 0
+
+
+@dataclass
+class RecallDiagnostics:
+    assertion_paths: RecallPathCounts = field(default_factory=RecallPathCounts)
+    episode_fetched: int = 0
+    episode_deduped: int = 0
+    filtered_out: int = 0
+    absolute_gate_rejected: int = 0
+    relative_floor_rejected: int = 0
+    budget_truncated: int = 0
+
+
+@dataclass(frozen=True)
+class RawSignals:
+    bm25: float
+    cosine: float | None
+    entity_hit: bool
+    rerank: float | None = None
+
+    def as_dict(self) -> dict[str, float | bool | None]:
+        return {"bm25": self.bm25, "cosine": self.cosine, "rerank": self.rerank, "entity_hit": self.entity_hit}
+
+
+@dataclass(frozen=True)
+class MemoryHit:
+    memory_id: str
+    kind: str
+    text: str
+    origin: Origin
+    visibility: Visibility
+    confidence: float
+    source_event_ids: list[str]
+    score: float
+    valid_until: datetime | None
+    turn_id: str | None = None
+    source_window_id: str | None = None
+    fact_slot: str | None = None
+    raw_signals: dict[str, float | bool | None] | None = None
+
+
+@dataclass
+class RecallResult:
+    hits: list[MemoryHit] = field(default_factory=list)
+    filtered_out: int = 0
+    strategy: str = "fulltext+structured"
+    diagnostics: RecallDiagnostics = field(default_factory=RecallDiagnostics)
+
+
+def _assertion_hit(row: MemoryRow, score: float, signals: RawSignals | None = None) -> MemoryHit:
+    kind = row.kind
+    if row.slot == ACTOR_IMPRESSION_SLOT:
+        kind = "impression"
+    elif kind == "procedure" and row.slot != _PROCEDURE_SOURCE_SLOT:
+        kind = "procedure_note"
+    return MemoryHit(
+        memory_id=row.id,
+        raw_signals=signals.as_dict() if signals else None,
+        kind=kind,
+        text=row.text,
+        origin=Origin(row.origin),
+        visibility=Visibility(row.visibility),
+        confidence=float(row.confidence),
+        source_event_ids=list(row.source_event_ids or []),
+        score=round(score, 6),
+        valid_until=row.valid_until,
+        turn_id=row.turn_id if row.origin == Origin.user_statement.value or kind == "impression" else None,
+        source_window_id=row.source_window_id,
+        fact_slot=row.slot if row.source_message_id else None,
+    )
+
+
+def _tokenize(text: str) -> set[str]:
+    """中英文混合分词：英文按词，中文按 2-gram。够用且可解释。"""
+    lowered = text.lower()
+    tokens: set[str] = set(re.findall(r"[a-z0-9_]{2,}", lowered))
+    cjk = re.sub(r"[^\u4e00-\u9fff]", "", lowered)
+    for i in range(len(cjk) - 1):
+        tokens.add(cjk[i : i + 2])
+    if len(cjk) == 1:
+        tokens.add(cjk)
+    return tokens
+
+
+_RECALL_FILLER = re.compile(
+    r"上次说过|之前说过|你还记得|你记得|还记得|我跟你说过|"
+    r"是什么|怎么样|为什么|有什么|什么时候|什么|怎么|如何|请问|告诉我|"
+    r"今天|明天|昨天|刚才|以前|之前|原来|后来|过去|上次|当时|现在|用户|我|你|"
+    r"\b(?:the|is|are|what|when|where|how|do|you|my|did|about)\b",
+    re.IGNORECASE,
+)
+_PROCEDURE_QUERY = re.compile(
+    r"做法|步骤|手册|工序|流程|规则|指南|通常.*(?:怎么|如何|哪)|\b(?:procedure|instructions|steps)\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_RECALL = re.compile(r"记得|提过|说过|原文|原话|上次|那家公司|名字是什么|叫什么名字")
+_QUERY_CLAUSES = re.compile(r"[^\n，,。.!！;；?？]+[?？]?")
+_QUESTION_CUE = re.compile(r"[?？]|哪|什么|怎样|怎么|如何|几号|几点|多少|\b(?:what|where|when|who|how)\b", re.I)
+
+
+def _topic_tokens(text: str) -> set[str]:
+    """Keep topic terms when conversational scaffolding would be the only match."""
+    return {token for token in _query_like_tokens(_RECALL_FILLER.sub(" ", text)) if len(token) >= 2}
+
+
+def _query_topics(query: str, *, explicit: bool) -> list[set[str]]:
+    if not explicit:
+        questions = [
+            terms
+            for part in _QUERY_CLAUSES.findall(query)
+            if _QUESTION_CUE.search(part) and (terms := _topic_tokens(part))
+        ]
+        if questions:
+            return questions
+    return [_topic_tokens(query)]
+
+
+def _word_match(text: str, topics: list[set[str]], *, explicit: bool) -> bool:
+    document_terms = _tokenize(text)
+    for query_terms in topics:
+        count = len(query_terms.intersection(document_terms))
+        if count > 0 and (explicit or count * 3 >= len(query_terms)):
+            return True
+    return False
+
+
+# BM25 参数（k1/b 取通用默认值；中文 2-gram 下表现稳定）
+_BM25_K1 = 1.5
+_BM25_B = 0.75
+# 时间衰减半衰期（天）：越久远的记忆排序越靠后，但不影响"是否可见"
+_RECENCY_HALF_LIFE_DAYS = 120.0
+
+
+def _bm25_scores(query: str, docs: list[tuple[str, str]]) -> dict[str, float]:
+    """计算 BM25 分数。
+
+    ``docs`` 是 (memory_id, text) 列表。BM25 比裸 Jaccard 更合理：
+    - 词频饱和（k1）：同一词出现 10 次不会比出现 2 次相关 5 倍
+    - 长度归一（b）：长记忆不会因为更长就天然得分更高
+    - IDF：区分度高的词权重更大
+
+    参考资料：mem0 的 keyword_search + normalize_bm25 融合策略。
+    """
+    query_tokens = _tokenize(query)
+    if not query_tokens or not docs:
+        return {}
+    tokenized: dict[str, list[str]] = {}
+    for mem_id, text in docs:
+        tokenized[mem_id] = list(_tokenize(text))
+    total_docs = len(tokenized)
+    avg_len = sum(len(t) for t in tokenized.values()) / max(1, total_docs)
+
+    # 文档频率
+    df: dict[str, int] = {}
+    for tokens in tokenized.values():
+        for token in set(tokens):
+            df[token] = df.get(token, 0) + 1
+
+    scores: dict[str, float] = {}
+    for mem_id, tokens in tokenized.items():
+        if not tokens:
+            scores[mem_id] = 0.0
+            continue
+        tf: dict[str, int] = {}
+        for token in tokens:
+            tf[token] = tf.get(token, 0) + 1
+        doc_len = len(tokens)
+        score = 0.0
+        for token in query_tokens:
+            freq = tf.get(token, 0)
+            if freq == 0:
+                continue
+            idf = math.log(1 + (total_docs - df.get(token, 0) + 0.5) / (df.get(token, 0) + 0.5))
+            denom = freq + _BM25_K1 * (1 - _BM25_B + _BM25_B * doc_len / max(1e-9, avg_len))
+            score += idf * (freq * (_BM25_K1 + 1)) / max(1e-9, denom)
+        scores[mem_id] = score
+    return scores
+
+
+# 相关性下限（相对）：RRF 分数没有绝对标度，不能用固定阈值，
+# 所以按"与第一名的比例"过滤。低于这个比例说明它只是凑数，
+# 塞进证据车道会让角色提起不相关的事。
+# 取 0.35：真实数据上第一名与噪声的差距通常远大于此。
+RELATIVE_SCORE_FLOOR = 0.35
+
+# 精排只作用于前 N 条：重排 API 比 embedding 贵且慢
+RERANK_TOP_N = 20
+
+# 一次检索最多**同步补**几条向量。
+#
+# 为什么需要上限：补向量要调外部 embedding API。积压 500 条时，一次召回
+# 会串行打 500 次 HTTP，用户等的是这条回复——这是最坏的性能悬崖。
+# 超出的留给后台 `embedding.backfill` 预计算。
+#
+# 8 是经验初值：正常积压远小于此，真积压时宁可这次语义路不完整，
+# 也不要把回复拖死。
+MAX_LAZY_EMBEDS = 8
+
+
+def _cosine(a: list[float], b: list[float]) -> float:
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    dot = sum(x * y for x, y in zip(a, b, strict=False))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    if na == 0 or nb == 0:
+        return 0.0
+    return dot / (na * nb)
+
+
+# RRF 常数：60 是检索文献里的常用取值（Cormack et al.）。
+# 越大则各路排名越平均，越小则越偏向"某一路的第一名"。
+RRF_K = 60
+
+
+def _rank_map(rows: list, *, key) -> dict:  # noqa: ANN001
+    """按 key 排序后给出 1-based 名次；同分项共享名次，ID 只作稳定排序。"""
+    ordered = sorted(rows, key=lambda row: (key(row), row.id))
+    ranks: dict = {}
+    previous_score = None
+    rank = 0
+    for index, row in enumerate(ordered):
+        score = key(row)
+        if index == 0 or score != previous_score:
+            rank = index + 1
+            previous_score = score
+        ranks[row.id] = rank
+    return ranks
+
+
+def _mmr_filter(rows: list, tokens_of, *, max_similarity: float = 0.7) -> list:  # noqa: ANN001
+    """贪心近重复抑制：与已选项相似度超阈值的后来者被丢弃。
+
+    不做完整 MMR（那要连续优化相关性/多样性权重），只做"去重"这一步——
+    实测这一步就足以解决"证据车道被近似重复占满"的问题，
+    而且不会因为多样性惩罚把高相关记忆排到后面。
+    """
+    kept: list = []
+    kept_tokens: list[set[str]] = []
+    for row in rows:
+        cur = tokens_of(row)
+        if cur and any(
+            _jaccard(cur, prev) >= max_similarity for prev in kept_tokens if prev
+        ):
+            continue
+        kept.append(row)
+        kept_tokens.append(cur)
+    return kept
+
+
+def _recency_factor(
+    created_at: datetime | None,
+    now: datetime,
+    half_life_days: float | None = None,
+) -> float:
+    """时间衰减因子（0.5 ~ 1.0）。新记忆略占优，但不会让旧的重要事实消失。"""
+    if created_at is None:
+        return 0.8
+    created = created_at if created_at.tzinfo else created_at.replace(tzinfo=UTC)
+    age_days = max(0.0, (now - created).total_seconds() / 86400.0)
+    # 半衰期衰减，但下限 0.5：旧记忆仍然可被检索到
+    half_life = half_life_days or _RECENCY_HALF_LIFE_DAYS
+    return max(0.5, 0.5 ** (age_days / half_life))
+
+
+def _score(query_tokens: set[str], text: str, confidence: float) -> float:
+    """保留给单条调用的简化打分（BM25 语料级打分见 ``_bm25_scores``）。"""
+    if not query_tokens:
+        return 0.0
+    doc_tokens = _tokenize(text)
+    if not doc_tokens:
+        return 0.0
+    overlap = len(query_tokens & doc_tokens)
+    if overlap == 0:
+        return 0.0
+    jaccard = overlap / len(query_tokens | doc_tokens)
+    return round(jaccard * (0.5 + 0.5 * confidence), 6)
+
+
+# Kept for callers that size legacy recall fixtures against the original cutoff.
+RECALL_CANDIDATE_LIMIT = 500
+_RECENT_LIMIT = 200
+_HOT_LIMIT = 150
+_KEYWORD_LIMIT = 150
+_ENTITY_LIMIT = 100
+_EPISODE_LIMIT = 200
+_KEYWORD_QUERY_TERMS = 24
+_CURRENT_FACT_CANDIDATE_LIMIT = 32
+# Cosine is used on the semantic lane before rank fusion. This is an initial
+# admission threshold and can be revisited using the deployed embedding model.
+_MIN_SEMANTIC_SIMILARITY = 0.6
+_MIN_RERANK_RELEVANCE = 0.5
+
+# 精排批里给情节保留的固定名额（≈ rerank_top_n 的 1/4，至少 1 条）。
+# 缺了它，情节在断言候选满员时一次都进不了重排器：`scored` 的构造顺序是
+# "先全部断言（按融合分降序）、再按 id 追加情节"，情节永远排在尾部，
+# 直接取 `hits[:top_n]` 就把它整批切掉了（A6）。
+_RERANK_EPISODE_QUOTA_DIVISOR = 4
+
+
+def _rerank_batch(hits: list, top_n: int) -> tuple[list, list]:
+    """选出要送进重排器的 ``top_n`` 条「头部」，其余作为尾部原样返回。
+
+    不能直接用 ``hits[:top_n]``：情节永远排在列表尾部（见上面配额的注释），
+    断言一多（≥ ``rerank_top_n``）就再也轮不到它。
+    所以从 top_n 里切出固定名额给情节，剩下才按原顺序取断言。
+    """
+    if top_n >= len(hits):
+        return list(hits), []
+    quota = max(1, top_n // _RERANK_EPISODE_QUOTA_DIVISOR)
+    episodes = [h for h in hits if h.kind == "episode"]
+    assertions = [h for h in hits if h.kind != "episode"]
+    ep_slot = min(len(episodes), quota)
+    head = assertions[: top_n - ep_slot] + episodes[:ep_slot]
+    taken = {h.memory_id for h in head}
+    tail = [h for h in hits if h.memory_id not in taken]
+    return head, tail
+
+
+
+def _entity_links(entity_ids: list[str], record_type: str):
+    return select(MemoryEntityRow.memory_id).where(
+        MemoryEntityRow.entity_id.in_(entity_ids), MemoryEntityRow.record_type == record_type,
+    )
+
+
+async def _assertion_candidates(
+    service: MemoryService, subjects: set[str], now: datetime, allowed: set[str],
+    audience: MemoryAudience | None, include_history: bool, terms: set[str], entity_ids: list[str],
+    counts: RecallPathCounts,
+) -> list[MemoryRow]:
+    from ling.domains.memory.service import active_source
+
+    base = select(MemoryRow).where(
+        MemoryRow.subject_id.in_(subjects), MemoryRow.retracted.is_(False),
+        MemoryRow.archived_at.is_(None), active_source(MemoryRow),
+        or_(MemoryRow.valid_from.is_(None), MemoryRow.valid_from <= now),
+    )
+    if audience is not None:
+        base = base.where(audience.memory_row_predicate())
+    recent_order = (MemoryRow.updated_at.desc(), MemoryRow.id.asc())
+    # Keep the legacy recent-pool rejection count. Supplementary paths spend
+    # their budgets only on rows within the requested visibility and lifetime.
+    eligible = base.where(MemoryRow.visibility.in_(allowed), service._retained_memory(now))
+    if not include_history:
+        eligible = eligible.where(or_(MemoryRow.valid_until.is_(None), MemoryRow.valid_until > now))
+    paths = {
+        "recent": base.order_by(*recent_order).limit(_RECENT_LIMIT),
+        "hot": eligible.where(MemoryRow.access_count > 0).order_by(
+            MemoryRow.access_count.desc(), MemoryRow.last_injected_at.desc().nulls_last(), *recent_order,
+        ).limit(_HOT_LIMIT),
+    }
+    if terms:
+        keywords = sorted(terms, key=lambda term: (-len(term), term))[:_KEYWORD_QUERY_TERMS]
+        matches = [MemoryRow.text.icontains(word, autoescape=True) for word in keywords]
+        relevance: ColumnElement[int] = literal(0)
+        for match in matches:
+            relevance += case((match, 1), else_=0)
+        paths["keyword"] = eligible.where(or_(*matches)).order_by(
+            relevance.desc(), *recent_order,
+        ).limit(_KEYWORD_LIMIT)
+    if entity_ids:
+        paths["entity"] = eligible.where(MemoryRow.id.in_(_entity_links(entity_ids, "memory"))).order_by(
+            *recent_order,
+        ).limit(_ENTITY_LIMIT)
+
+    unique: dict[str, MemoryRow] = {}
+    for name, statement in paths.items():
+        rows = list((await service._session.execute(statement)).scalars())
+        setattr(counts, name, len(rows))
+        unique.update((row.id, row) for row in rows)
+    counts.union_total = len(unique)
+    return list(unique.values())
+
+
+async def _linked_ids(
+    session: AsyncSession, entity_ids: list[str], record_type: str, candidates: list,
+) -> set[str]:
+    if not candidates or not entity_ids:
+        return set()
+    return set(await session.scalars(_entity_links(entity_ids, record_type).where(
+        MemoryEntityRow.memory_id.in_([row.id for row in candidates]),
+    ).distinct()))
+
+
+async def _procedure_matches(
+    session: AsyncSession, query: str, rows: list[MemoryRow], subject_ids: set[str],
+) -> set[str]:
+    if not _PROCEDURE_QUERY.search(query):
+        return set()
+    procedures = [row for row in rows if row.slot == _PROCEDURE_SOURCE_SLOT and row.value]
+    if not procedures:
+        return set()
+    from ling.domains.knowledge.service import KnowledgeService
+
+    sources = await KnowledgeService(session).procedure_sources(
+        item_ids={row.value for row in procedures if row.value}, subject_ids=subject_ids,
+    )
+    query_text = query.casefold()
+    query_terms = _topic_tokens(query)
+    return {
+        row.id for row in procedures if row.value and (source := sources.get(row.value)) and (
+            source.topic.casefold() in query_text or len(_topic_tokens(source.topic) & query_terms) >= 2
+        )
+    }
+
+
+def _ranked_hits(
+    rows: list, *, episodes: bool, query: str, topics: list[set[str]], explicit: bool,
+    entity_hits: set[str], procedures: set[str], vectors: dict[str, float], now: datetime,
+    half_life: float, can_rerank: bool, admitted: set[str],
+) -> list[MemoryHit]:
+    texts = {row.id: row.summary if episodes else row.text for row in rows}
+    bm25 = _bm25_scores(query, list(texts.items()))
+    for row in rows:
+        if (
+            _word_match(texts[row.id], topics, explicit=explicit)
+            or row.id in entity_hits or row.id in procedures
+            or vectors.get(row.id, 0.0) >= _MIN_SEMANTIC_SIMILARITY
+        ):
+            admitted.add(row.id)
+    pool = [row for row in rows if can_rerank or row.id in admitted]
+    ranks = [
+        _rank_map(pool, key=lambda row: -bm25.get(row.id, 0.0)),
+        _rank_map(pool, key=lambda row: -_recency_factor(
+            row.occurred_at if episodes else row.created_at, now, half_life,
+        )),
+        _rank_map([r for r in pool if r.id in entity_hits], key=lambda _: 0),
+        _rank_map([r for r in pool if vectors.get(r.id, 0.0) >= _MIN_SEMANTIC_SIMILARITY],
+                  key=lambda row: -vectors[row.id]),
+    ]
+    if not episodes:
+        ranks.append(_rank_map(pool, key=lambda row: -(
+            float(row.confidence) * (1.0 + math.log1p(int(row.access_count or 0)))
+        )))
+    hits = []
+    for row in pool:
+        terms = [1.0 / (RRF_K + ranking[row.id]) for ranking in ranks if row.id in ranking]
+        score = sum(terms) / len(terms)
+        signals = RawSignals(bm25.get(row.id, 0.0), vectors.get(row.id), row.id in entity_hits)
+        if episodes:
+            hits.append(MemoryHit(
+                memory_id=row.id, kind="episode", text=row.summary, origin=Origin(row.origin),
+                visibility=Visibility(row.visibility), confidence=1.0, score=round(score, 6),
+                source_event_ids=list(row.source_event_ids or []), valid_until=None,
+                turn_id=row.turn_id, source_window_id=row.window_id, raw_signals=signals.as_dict(),
+            ))
+        else:
+            hits.append(_assertion_hit(row, score, signals))
+    return hits
+
+
+def _episode_clusters(episodes: list[MemoryEpisode]) -> dict[str, str]:
+    """Connected components allow a summary match and a source match to bridge two clusters."""
+    parents = {ep.id: ep.id for ep in episodes}
+
+    def root(key: str) -> str:
+        while parents[key] != key:
+            parents[key] = parents[parents[key]]
+            key = parents[key]
+        return key
+
+    summaries: dict[tuple[str, str, str, str], str] = {}
+    sources: dict[frozenset[str], str] = {}
+    for ep in episodes:
+        summary = " ".join(ep.summary.casefold().split())
+        key = (ep.subject_id, ep.visibility, ep.source_visibility, summary)
+        parents[root(ep.id)] = root(summaries.setdefault(key, ep.id))
+        event_ids = frozenset(ep.source_event_ids or [])
+        if event_ids:
+            parents[root(ep.id)] = root(sources.setdefault(event_ids, ep.id))
+    return {ep.id: root(ep.id) for ep in episodes}
+
+
+async def recall(
+    service: MemoryService, *, subject_id: str, query: str, visibility_allow: set[Visibility],
+    limit: int, now: datetime | None, trace_window_id: str | None,
+    source_filter: Callable[[MemoryRow | MemoryEpisode], bool] | None, include_history: bool,
+    audience: MemoryAudience | None, fact_slot: str | None,
+    record_log: bool, include_merged_subjects: bool,
+) -> RecallResult:
+    from ling.domains.identity.service import IdentityService
+    from ling.domains.memory.purge import open_purge_subjects
+    from ling.domains.memory.service import active_source
+
+    now = now or datetime.now(UTC)
+    result = RecallResult()
+    diag = result.diagnostics
+    session = service._session
+    if limit <= 0:
+        return result
+
+    subjects = await IdentityService(session).subject_group(subject_id)
+    if len(subjects) > 1:
+        principals = list(await session.scalars(
+            select(User.subject_id).where(User.subject_id.in_(subjects)).distinct().limit(2)
+        ))
+        if len(principals) > 1:
+            subjects = {subject_id}
+    if await open_purge_subjects(session, subject_ids=list(subjects)):
+        result.strategy = "purge_pending"
+        return result
+    if not include_merged_subjects:
+        subjects = {subject_id}
+
+    allowed = {v.value for v in visibility_allow}
+    if fact_slot is not None:
+        current = await service._current_facts(
+            fact_slot, subjects=subjects, allowed=allowed, now=now,
+            audience=audience, source_filter=source_filter,
+        )
+        result.strategy = "fact_conflict" if len(current) > 1 else "current_fact"
+        if len(current) == 1:
+            result.hits = [_assertion_hit(current[0], 1.0 / (RRF_K + 1))]
+        return await service._finish_recall(result, query, trace_window_id) if record_log else result
+
+    explicit = bool(_EXPLICIT_RECALL.search(query)) or wants_history(query) or needs_recent_topic(query.rsplit("\n", 1)[-1])
+    topics = _query_topics(query, explicit=explicit)
+    try:
+        entities = await EntityService(session).resolve(subject_id=subject_id, text=query)
+        entity_ids = [entity.id for entity in entities]
+    except Exception:  # The optional entity resolver may be unavailable.
+        entity_ids = []
+    rows = await _assertion_candidates(
+        service, subjects, now, allowed, audience, include_history, set().union(*topics),
+        entity_ids, diag.assertion_paths,
+    )
+    candidates = []
+    for row in rows:
+        if row.visibility not in allowed or service._retention_expired(row, now):
+            continue
+        if source_filter is not None and not source_filter(row):
+            continue
+        if audience is not None and not audience.memory_row_visible(row):
+            continue
+        if row.valid_until is not None and not include_history:
+            until = row.valid_until
+            if (until if until.tzinfo else until.replace(tzinfo=UTC)) <= now:
+                continue
+        candidates.append(row)
+
+    episode_rows = list((await session.execute(select(MemoryEpisode).where(
+        MemoryEpisode.subject_id.in_(subjects), MemoryEpisode.archived_at.is_(None), active_source(MemoryEpisode),
+    ).order_by(MemoryEpisode.occurred_at.desc(), MemoryEpisode.id.asc()).limit(_EPISODE_LIMIT))).scalars())
+    diag.episode_fetched = len(episode_rows)
+    episodes = [
+        ep for ep in episode_rows if ep.visibility in allowed
+        and not service._episode_retention_expired(ep, now)
+        and (source_filter is None or source_filter(ep))
+        and (audience is None or audience.episode_visible(ep))
+    ]
+    diag.filtered_out = len(rows) - len(candidates) + len(episode_rows) - len(episodes)
+
+    procedures = await _procedure_matches(session, query, candidates, subjects)
+    admitted: set[str] = set()
+    scored: list[MemoryHit] = []
+    for pool, is_episode, record_type in ((candidates, False, "memory"), (episodes, True, "experience")):
+        linked = await _linked_ids(session, entity_ids, record_type, pool)
+        vectors = {}
+        if service._embedder and pool:
+            if not record_log:
+                vectors = await service._vector_scores_for(query, pool, cache_only=True)
+            elif is_episode:
+                vectors = await service._vector_scores_for(query, pool, text_of=lambda ep: ep.summary)
+            else:
+                vectors = await service._vector_scores(query, pool)
+        scored.extend(_ranked_hits(
+            pool, episodes=is_episode, query=query, topics=topics, explicit=explicit, entity_hits=linked,
+            procedures=procedures, vectors=vectors, now=now, half_life=service.policy.recency_half_life_days,
+            can_rerank=service._reranker is not None, admitted=admitted,
+        ))
+
+    # Prefer known matches in the bounded rerank batch. A reranker can still
+    # independently admit a document with no lexical, semantic or entity match.
+    scored.sort(key=lambda h: (
+        h.memory_id not in admitted, -h.score, -float((h.raw_signals or {}).get("cosine") or 0), h.memory_id,
+    ))
+    if service._reranker is not None and scored:
+        scored = await service._rerank_hits(query, scored)
+    eligible = []
+    for hit in scored:
+        rerank = (hit.raw_signals or {}).get("rerank")
+        if hit.memory_id in admitted or (rerank is not None and rerank >= _MIN_RERANK_RELEVANCE):
+            eligible.append(hit)
+    diag.absolute_gate_rejected = len(candidates) + len(episodes) - len(eligible)
+
+    # Rank ties between episodes by occurrence time, then by stable ID.
+    episode_order = {ep.id: i for i, ep in enumerate(episode_rows)}
+    eligible.sort(key=lambda h: (-h.score, -h.confidence, episode_order.get(h.memory_id, -1)))
+    clusters = _episode_clusters(episodes)
+    seen: set[str] = set()
+    assertions = _mmr_filter([h for h in eligible if h.memory_id not in clusters], lambda h: _tokens(h.text))
+    kept_assertions = {h.memory_id for h in assertions}
+    distinct = []
+    for hit in eligible:
+        cluster = clusters.get(hit.memory_id)
+        if cluster is not None:
+            if cluster in seen:
+                diag.episode_deduped += 1
+                continue
+            seen.add(cluster)
+        elif hit.memory_id not in kept_assertions:
+            continue
+        distinct.append(hit)
+
+    floor = distinct[0].score * service.policy.relative_score_floor if distinct else 0
+    above_floor = [hit for hit in distinct if hit.score > 0 and hit.score >= floor]
+    diag.relative_floor_rejected = len(distinct) - len(above_floor)
+    diag.budget_truncated = max(0, len(above_floor) - limit)
+    result.filtered_out = diag.filtered_out + diag.relative_floor_rejected
+    result.hits = above_floor[:limit]
+    result.strategy = "rrf+mmr (assertion+episode)"
+    return await service._finish_recall(result, query, trace_window_id) if record_log else result

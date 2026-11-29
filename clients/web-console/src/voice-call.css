@@ -1,0 +1,132 @@
+/* Web 专属实时语音通话浮层（P1-2） */
+
+.vcall-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(18, 20, 24, 0.56);
+  backdrop-filter: blur(8px);
+}
+
+.vcall-panel {
+  width: min(440px, 100%);
+  border-radius: 16px;
+  border: 1px solid var(--line-strong);
+  background: var(--paper-raised);
+  color: var(--ink);
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.28);
+}
+
+.vcall-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.vcall-badge {
+  font-size: 12px;
+  color: var(--ink-soft);
+}
+
+.vcall-close {
+  border: none;
+  background: transparent;
+  color: var(--ink-soft);
+  font-size: 20px;
+  cursor: pointer;
+  line-height: 1;
+}
+
+.vcall-stage {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 20px 0 8px;
+}
+
+.vcall-ring {
+  width: 92px;
+  height: 92px;
+  border-radius: 999px;
+  border: 3px solid var(--line-strong);
+  background: var(--paper);
+  transition: transform 80ms ease-out;
+}
+
+.vcall-ring--listening {
+  border-color: var(--accent);
+}
+
+.vcall-ring--thinking {
+  border-style: dashed;
+}
+
+.vcall-phase {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.vcall-sub {
+  margin: 0;
+  font-size: 12px;
+  color: var(--ink-faint);
+}
+
+.vcall-error {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid #d8b4ac;
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.vcall-error p {
+  margin: 0;
+}
+
+.vcall-caption {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--paper);
+  font-size: 13px;
+  line-height: 1.6;
+  max-height: 110px;
+  overflow-y: auto;
+}
+
+.vcall-quick {
+  display: flex;
+  gap: 8px;
+}
+
+.vcall-quick input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 7px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: var(--paper);
+  color: var(--ink);
+  font-size: 13px;
+}
+
+.vcall-controls {
+  display: flex;
+  justify-content: center;
+  gap: 10px;
+}
