@@ -32,6 +32,7 @@ export type Route =
   | { name: 'settings' }
   | { name: 'model' }
   | { name: 'memory' }
+  | { name: 'memoryGraph' }
   | { name: 'privacy' }
   | { name: 'persona' }
   /** 「关系」（从设置里迁出的一级页，原 `/settings/identity`「多用户与账号」）。 */
@@ -103,6 +104,7 @@ export function parseRoute(pathname: string): Route {
   if (path === '/dashboard') return { name: 'dashboard' };
   if (path === '/life') return { name: 'now' };
   if (path === '/live') return { name: 'live' };
+  if (path === '/memory/graph') return { name: 'memoryGraph' };
   if (path === '/memory') return { name: 'memory' };
   if (path === '/settings/model') return { name: 'model' };
   if (path === '/settings/privacy') return { name: 'privacy' };
@@ -167,6 +169,8 @@ export function routePath(route: Route): string {
       return '/settings/model';
     case 'memory':
       return '/memory';
+    case 'memoryGraph':
+      return '/memory/graph';
     case 'privacy':
       return '/settings/privacy';
     case 'persona':

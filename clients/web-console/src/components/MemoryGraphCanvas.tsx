@@ -1,0 +1,639 @@
+/**
+ * 交互式记忆星图画布（SVG 星轨与星线 + 可访问 HTML 星体节点）。
+ *
+ * 视觉与交互设计：
+ * - 支持「夜空星盘 (sky)」与「宣纸舆图 (paper)」两套观星底板。
+ * - 支持鼠标/触屏拖拽平移、滚轮居中缩放、一键适配全图，并保持所有星体节点
+ *   均可键盘 Tab / Enter 访问。
+ * - 只绘制后端提供的 `theme -> event_ids` 星座连线；独立事件置于星盘赤道
+ *   下方的「独立事件星带」，绝不伪造归属关系。
+ */
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  formatGraphDateRange,
+  formatThemePeriod,
+  graphVisibilityLabel,
+  type GraphStarEventNode,
+  type GraphThemeCluster,
+  type MemoryGraphLayout,
+} from '../memoryGraph';
+
+export type StarMapPlate = 'sky' | 'paper';
+
+export interface MemoryGraphCanvasProps {
+  layout: MemoryGraphLayout;
+  plate: StarMapPlate;
+  onPlateChange: (plate: StarMapPlate) => void;
+  selectedThemeId: string | null;
+  selectedEventId: string | null;
+  onSelectTheme: (themeId: string) => void;
+  onSelectEvent: (eventId: string, themeId: string | null) => void;
+}
+
+interface ViewportTransform {
+  x: number;
+  y: number;
+  scale: number;
+}
+
+type HoveredItem =
+  | { kind: 'theme'; cluster: GraphThemeCluster }
+  | { kind: 'event'; node: GraphStarEventNode }
+  | { kind: 'unloaded'; themeId: string; eventId: string; x: number; y: number };
+
+const MIN_SCALE = 0.28;
+const MAX_SCALE = 2.15;
+
+function clampScale(value: number): number {
+  return Math.max(MIN_SCALE, Math.min(MAX_SCALE, value));
+}
+
+function truncateText(text: string, maxChars: number): string {
+  const clean = text.replace(/\s+/g, ' ').trim();
+  if (clean.length <= maxChars) return clean;
+  return `${clean.slice(0, maxChars)}…`;
+}
+
+export function MemoryGraphCanvas({
+  layout,
+  plate,
+  onPlateChange,
+  selectedThemeId,
+  selectedEventId,
+  onSelectTheme,
+  onSelectEvent,
+}: MemoryGraphCanvasProps): React.ReactElement {
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const [transform, setTransform] = useState<ViewportTransform>({ x: 0, y: 0, scale: 1 });
+  const [dragging, setDragging] = useState(false);
+  const [hovered, setHovered] = useState<HoveredItem | null>(null);
+  const dragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    originX: number;
+    originY: number;
+    moved: boolean;
+  } | null>(null);
+
+  /** 让整幅星图居中并适配当前可视区域。 */
+  const fitToView = useCallback(() => {
+    const el = viewportRef.current;
+    if (!el) {
+      setTransform({ x: 0, y: 0, scale: 1 });
+      return;
+    }
+    const vw = el.clientWidth;
+    const vh = el.clientHeight;
+    if (vw <= 0 || vh <= 0) return;
+    const fitScale = clampScale(Math.min((vw - 32) / layout.width, (vh - 32) / layout.height, 1.05));
+    const x = Math.round((vw - layout.width * fitScale) / 2);
+    const y = Math.round((vh - layout.height * fitScale) / 2);
+    setTransform({ x, y, scale: Number(fitScale.toFixed(3)) });
+  }, [layout.height, layout.width]);
+
+  useEffect(() => {
+    fitToView();
+  }, [fitToView]);
+
+  const focusPoint = useCallback((cx: number, cy: number, minScale = 0.92) => {
+    const el = viewportRef.current;
+    if (!el) return;
+    const vw = el.clientWidth;
+    const vh = el.clientHeight;
+    if (vw <= 0 || vh <= 0) return;
+    setTransform((prev) => {
+      const nextScale = clampScale(Math.max(prev.scale, minScale));
+      return {
+        scale: nextScale,
+        x: Math.round(vw * 0.5 - cx * nextScale),
+        y: Math.round(vh * 0.5 - cy * nextScale),
+      };
+    });
+  }, []);
+
+  const selectionPointRef = useRef<{ x: number; y: number } | null>(null);
+  useEffect(() => {
+    if (selectedEventId && layout.eventMap[selectedEventId]) {
+      const node = layout.eventMap[selectedEventId]!;
+      selectionPointRef.current = { x: node.x, y: node.y };
+    } else if (selectedThemeId && layout.themeMap[selectedThemeId]) {
+      const cluster = layout.themeMap[selectedThemeId]!;
+      selectionPointRef.current = { x: cluster.x, y: cluster.y };
+    } else {
+      selectionPointRef.current = null;
+    }
+  }, [layout.eventMap, layout.themeMap, selectedEventId, selectedThemeId]);
+
+  /** 侧栏打开/收起或窗口尺寸变化时自动重新居中（有选中星体则保持居中，否则适配全图）。 */
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return undefined;
+    let lastW = el.clientWidth;
+    let lastH = el.clientHeight;
+    const ro = new ResizeObserver(() => {
+      if (Math.abs(el.clientWidth - lastW) > 8 || Math.abs(el.clientHeight - lastH) > 8) {
+        lastW = el.clientWidth;
+        lastH = el.clientHeight;
+        const target = selectionPointRef.current;
+        if (target) {
+          focusPoint(target.x, target.y, 0.86);
+        } else {
+          fitToView();
+        }
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [fitToView, focusPoint]);
+
+  const zoomBy = useCallback((factor: number) => {
+    const el = viewportRef.current;
+    const cx = (el?.clientWidth ?? 800) / 2;
+    const cy = (el?.clientHeight ?? 540) / 2;
+    setTransform((prev) => {
+      const nextScale = clampScale(Number((prev.scale * factor).toFixed(3)));
+      const ratio = nextScale / prev.scale;
+      return {
+        scale: nextScale,
+        x: Math.round(cx - (cx - prev.x) * ratio),
+        y: Math.round(cy - (cy - prev.y) * ratio),
+      };
+    });
+  }, []);
+
+  /** 使用原生 non-passive wheel 监听实现星盘居中缩放，避免被动监听器 preventDefault 控制台报错。 */
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el) return undefined;
+    const onNativeWheel = (event: WheelEvent) => {
+      if (!event.ctrlKey && !event.metaKey && Math.abs(event.deltaY) < 4) return;
+      event.preventDefault();
+      const rect = el.getBoundingClientRect();
+      const pointerX = event.clientX - rect.left;
+      const pointerY = event.clientY - rect.top;
+      const factor = event.deltaY < 0 ? 1.12 : 0.89;
+      setTransform((prev) => {
+        const nextScale = clampScale(Number((prev.scale * factor).toFixed(3)));
+        const ratio = nextScale / prev.scale;
+        return {
+          scale: nextScale,
+          x: Math.round(pointerX - (pointerX - prev.x) * ratio),
+          y: Math.round(pointerY - (pointerY - prev.y) * ratio),
+        };
+      });
+    };
+    el.addEventListener('wheel', onNativeWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onNativeWheel);
+  }, []);
+
+  const handlePointerDown = useCallback(
+    (event: React.PointerEvent<HTMLDivElement>) => {
+      if (event.button !== 0) return;
+      // 点击星体按钮时由按钮自身处理，不抢占焦点
+      if ((event.target as HTMLElement | null)?.closest('button')) return;
+      event.currentTarget.setPointerCapture(event.pointerId);
+      dragRef.current = {
+        pointerId: event.pointerId,
+        startX: event.clientX,
+        startY: event.clientY,
+        originX: transform.x,
+        originY: transform.y,
+        moved: false,
+      };
+      setDragging(true);
+    },
+    [transform.x, transform.y],
+  );
+
+  const handlePointerMove = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    const dx = event.clientX - drag.startX;
+    const dy = event.clientY - drag.startY;
+    if (Math.abs(dx) > 3 || Math.abs(dy) > 3) drag.moved = true;
+    setTransform((prev) => ({
+      ...prev,
+      x: Math.round(drag.originX + dx),
+      y: Math.round(drag.originY + dy),
+    }));
+  }, []);
+
+  const endDrag = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+    dragRef.current = null;
+    setDragging(false);
+  }, []);
+
+  /** 聚焦逻辑：选中某个主题或事件时，高亮其星座归属，轻柔淡出无关星域。 */
+  const activeFocus = useMemo(() => {
+    if (selectedThemeId) {
+      const cluster = layout.themeMap[selectedThemeId];
+      const memberIds = new Set(cluster?.theme.event_ids ?? []);
+      return { themeId: selectedThemeId, eventIds: memberIds, hasFocus: true };
+    }
+    if (selectedEventId) {
+      const node = layout.eventMap[selectedEventId];
+      return {
+        themeId: node?.themeId ?? null,
+        eventIds: new Set([selectedEventId]),
+        hasFocus: true,
+      };
+    }
+    return { themeId: null, eventIds: new Set<string>(), hasFocus: false };
+  }, [layout.eventMap, layout.themeMap, selectedEventId, selectedThemeId]);
+
+  const zoomPct = Math.round(transform.scale * 100);
+
+  return (
+    <div
+      className={`mg-stage mg-stage--${plate}${dragging ? ' mg-stage--dragging' : ''}`}
+      data-testid="mg-star-stage"
+      data-plate={plate}
+    >
+      <div
+        ref={viewportRef}
+        className="mg-viewport"
+        role="region"
+        aria-label="记忆星图画布"
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={endDrag}
+        onPointerCancel={endDrag}
+      >
+        <div
+          className="mg-world"
+          style={{
+            width: `${layout.width}px`,
+            height: `${layout.height}px`,
+            transform: `translate3d(${transform.x}px, ${transform.y}px, 0) scale(${transform.scale})`,
+          }}
+          data-testid="mg-star-world"
+        >
+          {/* SVG 星盘底层：背景星尘、时间经线、主题星云晕环、星座连线 */}
+          <svg
+            className="mg-svg"
+            viewBox={`0 0 ${layout.width} ${layout.height}`}
+            width={layout.width}
+            height={layout.height}
+            aria-hidden="true"
+          >
+            <defs>
+              <radialGradient id="mg-theme-halo" cx="50%" cy="50%" r="50%">
+                <stop offset="0%" stopColor="var(--mg-theme-glow)" stopOpacity="0.28" />
+                <stop offset="55%" stopColor="var(--mg-theme-glow)" stopOpacity="0.09" />
+                <stop offset="100%" stopColor="var(--mg-theme-glow)" stopOpacity="0" />
+              </radialGradient>
+              <radialGradient id="mg-theme-halo-active" cx="50%" cy="50%" r="50%">
+                <stop offset="0%" stopColor="var(--mg-theme-glow)" stopOpacity="0.44" />
+                <stop offset="60%" stopColor="var(--mg-theme-glow)" stopOpacity="0.16" />
+                <stop offset="100%" stopColor="var(--mg-theme-glow)" stopOpacity="0" />
+              </radialGradient>
+            </defs>
+
+            {/* 环境微星尘 */}
+            <g className="mg-ambient">
+              {layout.ambientStars.map((star, idx) => (
+                <circle
+                  key={idx}
+                  cx={star.x}
+                  cy={star.y}
+                  r={star.r}
+                  className="mg-ambient__dot"
+                  style={{
+                    opacity: star.opacity,
+                    animationDelay: `${star.twinkleDelay}s`,
+                  }}
+                />
+              ))}
+            </g>
+
+            {/* 时间经线 */}
+            <g className="mg-meridians">
+              {layout.meridians.map((meridian) => (
+                <g key={meridian.x}>
+                  <line
+                    x1={meridian.x}
+                    y1={36}
+                    x2={meridian.x}
+                    y2={layout.height - 20}
+                    className="mg-meridian__line"
+                  />
+                  <text x={meridian.x} y={24} textAnchor="middle" className="mg-meridian__label">
+                    {meridian.label}
+                  </text>
+                </g>
+              ))}
+            </g>
+
+            {/* 主题星域与独立事件星带分隔赤道 */}
+            {layout.equatorY !== null ? (
+              <g className="mg-equator">
+                <line
+                  x1={36}
+                  y1={layout.equatorY}
+                  x2={layout.width - 36}
+                  y2={layout.equatorY}
+                  className="mg-equator__line"
+                />
+                <text x={52} y={layout.equatorY + 18} className="mg-equator__label">
+                  独立事件星带
+                </text>
+              </g>
+            ) : null}
+
+            {/* 主题星云光环与轨道圈 */}
+            {layout.themes.map((cluster) => {
+              const isSelected = selectedThemeId === cluster.theme.id;
+              const isHighlighted = activeFocus.themeId === cluster.theme.id;
+              const isDim = activeFocus.hasFocus && !isHighlighted;
+              return (
+                <g
+                  key={`halo-${cluster.theme.id}`}
+                  className={`mg-cluster-bg${isDim ? ' is-dim' : ''}${isSelected ? ' is-selected' : ''}`}
+                >
+                  <circle
+                    cx={cluster.x}
+                    cy={cluster.y}
+                    r={cluster.haloRadius}
+                    fill={isSelected ? 'url(#mg-theme-halo-active)' : 'url(#mg-theme-halo)'}
+                  />
+                  <circle
+                    cx={cluster.x}
+                    cy={cluster.y}
+                    r={cluster.orbitRadius}
+                    className="mg-cluster-bg__orbit"
+                  />
+                </g>
+              );
+            })}
+
+            {/* 后端给出的主题 ↔ 事件连线 */}
+            <g className="mg-links">
+              {layout.links.map((link) => {
+                const isActive =
+                  selectedThemeId === link.themeId ||
+                  (selectedEventId !== null && link.eventId === selectedEventId);
+                const isDim = activeFocus.hasFocus && !isActive;
+                return (
+                  <line
+                    key={`${link.themeId}:${link.eventId}`}
+                    x1={link.x1}
+                    y1={link.y1}
+                    x2={link.x2}
+                    y2={link.y2}
+                    className={`mg-link${link.unloaded ? ' mg-link--unloaded' : ''}${
+                      isActive ? ' mg-link--active' : ''
+                    }${isDim ? ' is-dim' : ''}`}
+                    data-theme-id={link.themeId}
+                    data-event-id={link.eventId}
+                  />
+                );
+              })}
+            </g>
+          </svg>
+
+          {/* HTML 交互节点层：主题主星 */}
+          {layout.themes.map((cluster) => {
+            const isSelected = selectedThemeId === cluster.theme.id;
+            const isRelated = activeFocus.themeId === cluster.theme.id;
+            const isDim = activeFocus.hasFocus && !isRelated;
+            const periodLabel = formatThemePeriod(
+              cluster.theme.period_start,
+              cluster.theme.period_end,
+            );
+            const termsPreview = cluster.theme.topic_terms.slice(0, 3);
+            const unloadedCount = cluster.unloadedEventIds.length;
+
+            return (
+              <button
+                key={cluster.theme.id}
+                type="button"
+                className={`mg-theme-node${isSelected ? ' is-selected' : ''}${
+                  isDim ? ' is-dim' : ''
+                }${cluster.hydrated ? ' is-hydrated' : ''}`}
+                style={{ left: `${cluster.x}px`, top: `${cluster.y}px` }}
+                data-testid="mg-theme-node"
+                data-theme-id={cluster.theme.id}
+                aria-pressed={isSelected}
+                aria-label={`时期主题：${periodLabel}，${cluster.theme.summary}，共 ${cluster.totalEventCount} 件事件${
+                  unloadedCount > 0 ? `，其中 ${unloadedCount} 件待展开加载` : ''
+                }`}
+                onClick={() => {
+                  onSelectTheme(cluster.theme.id);
+                  focusPoint(cluster.x, cluster.y, 0.88);
+                }}
+                onMouseEnter={() => setHovered({ kind: 'theme', cluster })}
+                onMouseLeave={() => setHovered((cur) => (cur?.kind === 'theme' && cur.cluster.theme.id === cluster.theme.id ? null : cur))}
+              >
+                <span className="mg-theme-node__star" aria-hidden="true" />
+                <span className="mg-theme-node__period">{periodLabel}</span>
+                <span className="mg-theme-node__terms">
+                  {termsPreview.length > 0
+                    ? termsPreview.join(' · ')
+                    : truncateText(cluster.theme.summary, 16)}
+                </span>
+                <span className="mg-theme-node__count">
+                  {cluster.totalEventCount} 件事
+                  {unloadedCount > 0 ? ` · +${unloadedCount} 展开` : ''}
+                </span>
+              </button>
+            );
+          })}
+
+          {/* HTML 交互节点层：未在当前分页载入的主题事件虚星点 */}
+          {layout.unloadedPips.map((pip) => {
+            const isActive = activeFocus.themeId === pip.themeId;
+            const isDim = activeFocus.hasFocus && !isActive;
+            return (
+              <button
+                key={`pip-${pip.themeId}-${pip.eventId}`}
+                type="button"
+                className={`mg-unloaded-pip${isDim ? ' is-dim' : ''}`}
+                style={{ left: `${pip.x}px`, top: `${pip.y}px` }}
+                data-testid="mg-unloaded-pip"
+                data-theme-id={pip.themeId}
+                data-event-id={pip.eventId}
+                aria-label="当前分页未载入的主题事件，点击展开主题详情"
+                onClick={() => {
+                  const cluster = layout.themeMap[pip.themeId];
+                  onSelectTheme(pip.themeId);
+                  if (cluster) focusPoint(cluster.x, cluster.y, 0.9);
+                }}
+                onMouseEnter={() =>
+                  setHovered({
+                    kind: 'unloaded',
+                    themeId: pip.themeId,
+                    eventId: pip.eventId,
+                    x: pip.x,
+                    y: pip.y,
+                  })
+                }
+                onMouseLeave={() =>
+                  setHovered((cur) =>
+                    cur?.kind === 'unloaded' && cur.eventId === pip.eventId ? null : cur,
+                  )
+                }
+              >
+                <span className="mg-unloaded-pip__dot" aria-hidden="true" />
+              </button>
+            );
+          })}
+
+          {/* HTML 交互节点层：事件星体（主题成员星 + 独立事件孤星） */}
+          {layout.events.map((node) => {
+            const isSelected = selectedEventId === node.event.id;
+            const isInFocusedTheme =
+              activeFocus.themeId !== null && node.themeId === activeFocus.themeId;
+            const isDim =
+              activeFocus.hasFocus && !isSelected && !isInFocusedTheme && !activeFocus.eventIds.has(node.event.id);
+            const isLone = node.themeId === null;
+
+            return (
+              <button
+                key={node.event.id}
+                type="button"
+                className={`mg-event-star mg-event-star--mag${node.magnitude}${
+                  isLone ? ' mg-event-star--lone' : ' mg-event-star--member'
+                }${node.fromThemeDetail ? ' mg-event-star--hydrated' : ''}${
+                  isSelected ? ' is-selected' : ''
+                }${isDim ? ' is-dim' : ''}`}
+                style={{ left: `${node.x}px`, top: `${node.y}px` }}
+                data-testid="mg-event-node"
+                data-event-id={node.event.id}
+                data-clustered={isLone ? 'false' : 'true'}
+                aria-pressed={isSelected}
+                aria-label={`${isLone ? '独立事件' : '主题事件'}：${node.event.summary}，${formatGraphDateRange(
+                  node.event.occurred_start,
+                  node.event.occurred_end,
+                )}，${node.event.source_count} 条来源`}
+                onClick={() => {
+                  onSelectEvent(node.event.id, node.themeId);
+                  focusPoint(node.x, node.y, 0.95);
+                }}
+                onMouseEnter={() => setHovered({ kind: 'event', node })}
+                onMouseLeave={() =>
+                  setHovered((cur) =>
+                    cur?.kind === 'event' && cur.node.event.id === node.event.id ? null : cur,
+                  )
+                }
+              >
+                <span className="mg-event-star__core" aria-hidden="true" />
+                <span className="mg-event-star__label">
+                  {truncateText(node.event.summary, isLone ? 18 : 13)}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* 悬浮只读摘要提示卡（锚定于星台而非滚动视口内，防止随内部聚焦偏移） */}
+      {hovered ? (
+        <div className="mg-tooltip" role="status" aria-live="polite">
+          {hovered.kind === 'theme' ? (
+            <>
+              <div className="mg-tooltip__kicker">
+                时期主题 · {formatThemePeriod(hovered.cluster.theme.period_start, hovered.cluster.theme.period_end)}
+              </div>
+              <p className="mg-tooltip__title">{hovered.cluster.theme.summary}</p>
+              <div className="mg-tooltip__meta">
+                <span>共 {hovered.cluster.totalEventCount} 件事件</span>
+                <span>{graphVisibilityLabel(hovered.cluster.theme.source_visibility)}</span>
+                {hovered.cluster.unloadedEventIds.length > 0 ? (
+                  <span>点击展开读取其余 {hovered.cluster.unloadedEventIds.length} 件</span>
+                ) : null}
+              </div>
+            </>
+          ) : hovered.kind === 'event' ? (
+            <>
+              <div className="mg-tooltip__kicker">
+                {hovered.node.themeId ? '主题内事件' : '独立事件'} ·{' '}
+                {formatGraphDateRange(
+                  hovered.node.event.occurred_start,
+                  hovered.node.event.occurred_end,
+                )}
+              </div>
+              <p className="mg-tooltip__title">{hovered.node.event.summary}</p>
+              <div className="mg-tooltip__meta">
+                <span>{hovered.node.event.source_count} 条来源</span>
+                <span>{graphVisibilityLabel(hovered.node.event.source_visibility)}</span>
+                {hovered.node.fromThemeDetail ? <span>主题详情补载</span> : null}
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="mg-tooltip__kicker">未载入的主题成员</div>
+              <p className="mg-tooltip__title">该事件不在当前分页，点击展开主题详情查看</p>
+            </>
+          )}
+        </div>
+      ) : null}
+
+      {/* 底部浮层栏：自适应防重叠排布图例与视角控制 */}
+      <div className="mg-stage-footer">
+        <div className="mg-legend" aria-label="星图图例">
+          <span>
+            <i className="mg-legend__swatch mg-legend__swatch--theme" aria-hidden="true" />
+            时期主题
+          </span>
+          <span>
+            <i className="mg-legend__swatch mg-legend__swatch--member" aria-hidden="true" />
+            主题事件
+          </span>
+          <span>
+            <i className="mg-legend__swatch mg-legend__swatch--lone" aria-hidden="true" />
+            独立事件
+          </span>
+          {layout.unloadedPips.length > 0 ? (
+            <span>
+              <i className="mg-legend__swatch mg-legend__swatch--unloaded" aria-hidden="true" />
+              待展开事件
+            </span>
+          ) : null}
+        </div>
+
+        <div className="mg-controls" role="group" aria-label="画布控制">
+          <button
+            type="button"
+            className="mg-controls__btn"
+            aria-label="放大星图"
+            onClick={() => zoomBy(1.2)}
+          >
+            +
+          </button>
+          <span className="mg-controls__zoom" aria-live="polite">
+            {zoomPct}%
+          </span>
+          <button
+            type="button"
+            className="mg-controls__btn"
+            aria-label="缩小星图"
+            onClick={() => zoomBy(0.84)}
+          >
+            −
+          </button>
+          <button
+            type="button"
+            className="mg-controls__btn mg-controls__btn--text"
+            onClick={fitToView}
+          >
+            适配全图
+          </button>
+          <button
+            type="button"
+            className="mg-controls__btn mg-controls__btn--text"
+            aria-pressed={plate === 'paper'}
+            onClick={() => onPlateChange(plate === 'sky' ? 'paper' : 'sky')}
+          >
+            {plate === 'sky' ? '宣纸底图' : '夜空星盘'}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

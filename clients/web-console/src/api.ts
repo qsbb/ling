@@ -73,6 +73,12 @@ import type {
   MemoryImportSourceFilter,
   MemoryObjectList,
   MemoryObjectAnnotation,
+  MemoryGraphEventDetail,
+  MemoryGraphQuery,
+  MemoryGraphRebuildRequest,
+  MemoryGraphRebuildResponse,
+  MemoryGraphResponse,
+  MemoryGraphThemeDetail,
   LogQuery,
   LogsResponse,
   RecallProposal,
@@ -1593,6 +1599,57 @@ export const api = {
       cache: 'no-store',
       ...(signal ? { signal } : {}),
     });
+  },
+
+  /* ------------------------------------------------------------ 记忆星图 */
+
+  /**
+   * 读取基于来源的记忆星图（`GET /v1/memory/graph`）。
+   *
+   * `cache: 'no-store'`：服务端在读取时复核来源可用性与 purging 状态，
+   * 避免命中缓存而继续呈现已撤回或清理中的节点。
+   */
+  memoryGraph(query: MemoryGraphQuery = {}, signal?: AbortSignal): Promise<MemoryGraphResponse> {
+    const params = new URLSearchParams();
+    if (query.from_at) params.set('from_at', query.from_at);
+    if (query.to_at) params.set('to_at', query.to_at);
+    if (query.limit !== undefined) params.set('limit', String(query.limit));
+    if (query.offset !== undefined) params.set('offset', String(query.offset));
+    const suffix = params.toString();
+    return request<MemoryGraphResponse>(`/v1/memory/graph${suffix ? `?${suffix}` : ''}`, {
+      cache: 'no-store',
+      ...(signal ? { signal } : {}),
+    });
+  },
+
+  /** 读取单个事件详情及来源列表（`GET /v1/memory/graph/events/{event_id}`）。 */
+  memoryGraphEvent(eventId: string, signal?: AbortSignal): Promise<MemoryGraphEventDetail> {
+    return request<MemoryGraphEventDetail>(
+      `/v1/memory/graph/events/${encodeURIComponent(eventId)}`,
+      {
+        cache: 'no-store',
+        ...(signal ? { signal } : {}),
+      },
+    );
+  },
+
+  /**
+   * 读取单个主题详情、关联事件及来源（`GET /v1/memory/graph/themes/{theme_id}`）。
+   * 主题的 `event_ids` 可能跨出当前分页，展开主题时应调用此接口取得完整内容。
+   */
+  memoryGraphTheme(themeId: string, signal?: AbortSignal): Promise<MemoryGraphThemeDetail> {
+    return request<MemoryGraphThemeDetail>(
+      `/v1/memory/graph/themes/${encodeURIComponent(themeId)}`,
+      {
+        cache: 'no-store',
+        ...(signal ? { signal } : {}),
+      },
+    );
+  },
+
+  /** 手动重建记忆星图（`POST /v1/memory/graph/rebuild`，需要 owner 权限）。 */
+  rebuildMemoryGraph(body: MemoryGraphRebuildRequest = {}): Promise<MemoryGraphRebuildResponse> {
+    return request<MemoryGraphRebuildResponse>('/v1/memory/graph/rebuild', jsonInit('POST', body));
   },
 
   listCoreMemory(): Promise<CoreMemoryListResponse> {

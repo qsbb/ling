@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api';
 import { formatDuration } from '../format';
+import { navigate, routePath, useLocationHref } from '../route';
 import type { UserInfo } from '../types';
 import { useChat, type UiMessage } from '../useChat';
 import { Composer } from './Composer';
@@ -123,6 +124,14 @@ export function ChatPage({
   onLogout,
 }: ChatPageProps) {
   const chat = useChat(sessionId, onTestMode);
+  const locationHref = useLocationHref();
+  const targetMessageId = useMemo(() => {
+    const query = locationHref.split('?')[1] ?? '';
+    const value = new URLSearchParams(query).get('message')?.trim();
+    return value || null;
+  }, [locationHref]);
+  const locatedMessageRef = useRef<string | null>(null);
+  const locatePagesRef = useRef(0);
   const [editingTitleId, setEditingTitleId] = useState<string | null>(null);
   const [savingTitle, setSavingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState('');
@@ -183,11 +192,48 @@ export function ChatPage({
   const elapsed = useElapsed(chat.live?.startedAt ?? null);
 
   useEffect(() => {
-    stickToBottom.current = true;
+    stickToBottom.current = !targetMessageId;
     setSettingsOpen(false);
     setDetailsOpen(false);
     setEditingTitleId(null);
-  }, [chat.currentId]);
+    locatedMessageRef.current = null;
+    locatePagesRef.current = 0;
+  }, [chat.currentId, targetMessageId]);
+
+  const targetFoundInList = useMemo(
+    () => Boolean(targetMessageId && chat.messages.some((m) => m.messageId === targetMessageId)),
+    [chat.messages, targetMessageId],
+  );
+
+  useEffect(() => {
+    if (!targetMessageId || !chat.currentId || chat.bootstrapping) return;
+    const locateKey = `${chat.currentId}:${targetMessageId}`;
+    if (targetFoundInList) {
+      stickToBottom.current = false;
+      if (locatedMessageRef.current !== locateKey) {
+        locatedMessageRef.current = locateKey;
+        requestAnimationFrame(() => {
+          const el = listRef.current?.querySelector<HTMLElement>(
+            `[data-message-id="${CSS.escape(targetMessageId)}"]`,
+          );
+          el?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+        });
+      }
+      return;
+    }
+    if (!chat.loadingMessages && !chat.loadingOlder && chat.hasMoreHistory && locatePagesRef.current < 8) {
+      locatePagesRef.current += 1;
+      const node = listRef.current;
+      if (node) {
+        scrollAnchor.current = {
+          height: node.scrollHeight,
+          top: node.scrollTop,
+          count: chat.messages.length,
+        };
+      }
+      chat.loadOlder();
+    }
+  }, [chat, targetFoundInList, targetMessageId]);
 
   useEffect(() => {
     const node = listRef.current;
@@ -455,6 +501,38 @@ export function ChatPage({
           数据属性放在滚动容器上而不是 `.chat-main`：只让消息区让位，
           标题栏与输入框仍占满整宽。
         */}
+        {targetMessageId && chat.currentId ? (
+          <div className="chat-locate-bar" role="status" data-testid="chat-locate-bar">
+            <span>
+              {targetFoundInList
+                ? '已定位到记忆来源消息'
+                : chat.loadingMessages || chat.loadingOlder
+                  ? '正在历史记录中定位来源消息…'
+                  : '未在当前加载的记录中找到该来源消息'}
+            </span>
+            <div className="chat-locate-bar__actions">
+              {!targetFoundInList && chat.hasMoreHistory && !chat.loadingOlder ? (
+                <button
+                  type="button"
+                  className="button button--small"
+                  onClick={() => chat.loadOlder()}
+                >
+                  继续读取更早
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className="ghost-button"
+                onClick={() =>
+                  navigate(routePath({ name: 'chat', sessionId: chat.currentId }), { replace: true })
+                }
+              >
+                清除定位
+              </button>
+            </div>
+          </div>
+        ) : null}
+
         <div
           className="messages"
           data-prompt-open={promptOpenKey !== null ? 'true' : undefined}
@@ -508,6 +586,7 @@ export function ChatPage({
               promptEnabled={promptEnabled}
               canViewVoiceTranscript={user.role === 'owner' || user.role === 'admin'}
               promptOpenKey={promptOpenKey}
+              highlightMessageId={targetMessageId}
               onOpenPrompt={togglePrompt}
               onPinMessage={session && !session.archived ? (id) => api.pinMemoryMessage(session.session_id, id) : undefined}
               recallProposals={chat.recallProposals}

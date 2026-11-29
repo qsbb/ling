@@ -1036,7 +1036,7 @@ describe('记忆工作区：独立浏览器验收', () => {
       await visible(canvas);
       await notWiderThanViewport(page, width);
       const tabs = page.locator('.mem-tabs');
-      expect(await tabs.locator('.mem-tab').count()).toBe(5);
+      expect(await tabs.locator('.mem-tab').count()).toBe(6);
       expect(await tabs.evaluate((node) => node.getBoundingClientRect().height)).toBeGreaterThan(30);
       const rail = page.locator('.mem-star-rail');
       const main = page.locator('.mem-star-main');

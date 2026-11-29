@@ -526,6 +526,98 @@ export interface MemoryListResponse {
   extraction?: { state: string; at: string | null } | null;
 }
 
+/* ------------------------------------------------------------ 记忆星图（/v1/memory/graph） */
+
+export type MemoryGraphState = 'ready' | 'purging' | 'empty' | (string & {});
+
+export interface MemoryGraphQuery {
+  from_at?: string | null;
+  to_at?: string | null;
+  limit?: number;
+  offset?: number;
+}
+
+export interface MemoryGraphEvent {
+  id: string;
+  node_type?: 'event';
+  summary: string;
+  summary_origin: string;
+  visibility?: string;
+  source_visibility: string;
+  source_window_id: string | null;
+  occurred_start: string;
+  occurred_end: string;
+  source_event_ids: string[];
+  confidence: number | null;
+  source_count: number;
+  source_ids: string[];
+}
+
+export interface MemoryGraphTheme {
+  id: string;
+  node_type?: 'theme';
+  summary: string;
+  summary_origin: string;
+  visibility?: string;
+  source_visibility: string;
+  source_window_id: string | null;
+  period_start: string;
+  period_end: string;
+  topic_terms: string[];
+  confidence: number | null;
+  event_ids: string[];
+}
+
+export interface MemoryGraphResponse {
+  graph_version: string;
+  generated_at: string | null;
+  state: MemoryGraphState;
+  events: MemoryGraphEvent[];
+  themes: MemoryGraphTheme[];
+  unclustered_event_ids: string[];
+  total_events: number;
+  total_themes: number;
+  limit: number;
+  offset: number;
+  has_more: boolean;
+}
+
+export interface MemoryGraphSource {
+  source_id: string;
+  source_kind: 'memory' | 'episode' | (string & {});
+  text: string;
+  occurred_at: string;
+  origin: string;
+  visibility: string;
+  source_visibility: string;
+  source_window_id: string | null;
+  source_message_id: string | null;
+  source_event_ids: string[];
+  can_open_original: boolean;
+}
+
+export interface MemoryGraphEventDetail extends MemoryGraphEvent {
+  sources: MemoryGraphSource[];
+}
+
+export interface MemoryGraphThemeDetail extends MemoryGraphTheme {
+  events: MemoryGraphEventDetail[];
+}
+
+export interface MemoryGraphRebuildRequest {
+  max_sources?: number;
+}
+
+export interface MemoryGraphRebuildResponse {
+  graph_version: string;
+  state: MemoryGraphState;
+  events: number;
+  themes: number;
+  sources: number;
+  skipped_sources: number;
+  built_at: string;
+}
+
 /* ------------------------------------------------ 从 AstrBot 导入（契约见同名文档） */
 
 export interface MemoryImportSourcePair {

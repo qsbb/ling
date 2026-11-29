@@ -33,6 +33,7 @@ import type {
   ConversationMemorySource,
   MemoryRecord,
   SleepReviewsResponse,
+  UserInfo,
 } from '../types';
 import { AlertIcon, ArrowLeftIcon, PencilIcon, RefreshIcon } from './Icons';
 import { MemoryImportPanel } from './MemoryImport';
@@ -41,6 +42,7 @@ import {
   starAffinity, STAR_CARD_H, STAR_CARD_W, type StarChartModel, type StarNode,
 } from './MemoryStarMap';
 import { MemoryFocusLens } from './MemoryFocusLens';
+import { MemoryGraphWorkspace } from './MemoryGraphWorkspace';
 import { openSourceSession, SleepReviewSection, sourceSessionHref } from './SleepReview';
 import { PolicyForm, type PolicyField } from './PolicyForm';
 import '../memory.css';
@@ -682,10 +684,11 @@ export interface Notice {
  * `review` 是**夜间回顾**：和记忆库取的是同一批记忆，但时间口径不同
  * （那晚窗口内 vs 当前有效），所以单列一栏而不是塞进列表。见 `SleepReview.tsx`。
  */
-export type MemoryTab = 'content' | 'review' | 'core' | 'settings' | 'privacy';
+export type MemoryTab = 'content' | 'graph' | 'review' | 'core' | 'settings' | 'privacy';
 
 const MEMORY_TABS: Array<{ id: MemoryTab; label: string }> = [
   { id: 'content', label: '记忆库' },
+  { id: 'graph', label: '记忆星图' },
   { id: 'review', label: '夜间回顾' },
   { id: 'core', label: '核心记忆' },
   { id: 'settings', label: '学习设置' },
@@ -701,9 +704,10 @@ const MEMORY_TABS: Array<{ id: MemoryTab; label: string }> = [
 export function memoryTabFromHref(href: string): MemoryTab {
   const [rawPath = '', rawQuery = ''] = href.split('?');
   const path = rawPath.replace(/\/+$/, '') || '/';
+  if (path === '/memory/graph') return 'graph';
   const params = new URLSearchParams(rawQuery);
   const tab = params.get('tab');
-  if (tab === 'core' || tab === 'settings' || tab === 'privacy' || tab === 'review') return tab;
+  if (tab === 'graph' || tab === 'core' || tab === 'settings' || tab === 'privacy' || tab === 'review') return tab;
   if (path === '/settings/memory') return 'settings';
   return 'content';
 }
@@ -3232,9 +3236,21 @@ export function MemorySettingsTab({ onBack }: MemorySettingsTabProps): React.Rea
 
 /* ==================================================================== 页面 */
 
-export function MemoryPage(): React.ReactElement {
+export function MemoryPage({
+  user = null,
+  forcedTab,
+}: {
+  user?: UserInfo | null;
+  forcedTab?: MemoryTab;
+} = {}): React.ReactElement {
   const href = useLocationHref();
-  const tab = memoryTabFromHref(href);
+  const tab = forcedTab ?? memoryTabFromHref(href);
+  const [graphVisited, setGraphVisited] = useState(tab === 'graph');
+
+  useEffect(() => {
+    if (tab === 'graph') setGraphVisited(true);
+  }, [tab]);
+
   return (
     <section className="page mem">
       <header className="mem__head">
@@ -3257,9 +3273,14 @@ export function MemoryPage(): React.ReactElement {
           >{label}</a>
         ))}
       </nav>
-      <div hidden={tab === 'settings'}>
+      <div hidden={tab === 'settings' || tab === 'graph'}>
         <MemoryContent tab={tab} />
       </div>
+      {graphVisited ? (
+        <div hidden={tab !== 'graph'}>
+          <MemoryGraphWorkspace user={user} active={tab === 'graph'} />
+        </div>
+      ) : null}
       {tab === 'settings' ? <MemorySettingsTab onBack={() => navigate('/memory')} /> : null}
     </section>
   );

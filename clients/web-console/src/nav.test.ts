@@ -320,6 +320,7 @@ const ALL_ROUTES: Array<{ route: Route; label: string; highlight: string | null 
   { route: { name: 'chat', sessionId: null }, label: '/', highlight: 'nav-chat' },
   { route: { name: 'chat', sessionId: 'sess-1' }, label: '/s/sess-1', highlight: 'nav-chat' },
   { route: { name: 'memory' }, label: '/memory', highlight: 'nav-memory' },
+  { route: { name: 'memoryGraph' }, label: '/memory/graph', highlight: 'nav-memory' },
   { route: { name: 'persona' }, label: '/persona', highlight: 'nav-persona' },
   { route: { name: 'now' }, label: '/life', highlight: 'nav-life' },
   // 日志是一级页：高亮「日志」，不是「设置」。写成 settings 的话，

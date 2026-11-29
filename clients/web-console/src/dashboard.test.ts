@@ -194,6 +194,7 @@ const ROUTE_NAME_SET = {
   settings: true,
   model: true,
   memory: true,
+  memoryGraph: true,
   privacy: true,
   persona: true,
   relationships: true,

@@ -57,6 +57,7 @@ LING_WEB_DIST=$PWD/clients/web-console/dist python -m ling
 - **设置页**：职责绑定编辑、保存草稿、发布、回滚、供应商连接检查；
   密钥输入框永不回填，只显示服务端返回的后四位与指纹。
 - **角色页**：`GET/PUT /v1/persona`（人格设定）。
+- **记忆星图**：`/memory?tab=graph` 与 `/memory/graph`，对接 `GET /v1/memory/graph`、`GET /v1/memory/graph/themes/{theme_id}`、`GET /v1/memory/graph/events/{event_id}`、`POST /v1/memory/graph/rebuild`（owner）与 `GET /v1/sessions/{session_id}/messages` 原对话定位。支持时间范围筛选（`from_at`/`to_at`）、分页（`limit`/`offset`）、主题展开与跨页事件补载、夜空星盘/宣纸底图与脉络清单切换，以及空态、`purging` 与错误处理。
 
 ## 布局
 

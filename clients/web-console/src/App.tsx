@@ -88,7 +88,9 @@ export function mainPage(props: MainPageProps): ReactElement {
     case 'model':
       return <SettingsPage onBack={goSettings} onTestMode={onTestMode} />;
     case 'memory':
-      return <MemoryPage />;
+      return <MemoryPage user={user} />;
+    case 'memoryGraph':
+      return <MemoryPage user={user} forcedTab="graph" />;
     case 'logs':
       // 日志页自己拉数据、自己轮询，不需要壳层传会话/设置上下文。
       return <LogsPage />;

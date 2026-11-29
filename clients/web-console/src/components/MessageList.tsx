@@ -105,6 +105,8 @@ interface MessageListProps {
   canViewVoiceTranscript?: boolean;
   /** 当前抽屉打开的那条消息（按 `key` 比，再点同一条 = 收起）。 */
   promptOpenKey?: string | null;
+  /** 从记忆星图定位跳转而来时高亮目标消息。 */
+  highlightMessageId?: string | null;
   /** 点击入口。第二个参数是入口元素本身，关闭抽屉后要把焦点还给它。 */
   onOpenPrompt?: (message: UiMessage, trigger: HTMLElement) => void;
   onPinMessage?: (messageId: string) => Promise<unknown>;
@@ -603,6 +605,7 @@ export function MessageList({
   promptEnabled = false,
   canViewVoiceTranscript = false,
   promptOpenKey = null,
+  highlightMessageId = null,
   onOpenPrompt,
   onPinMessage,
   recallProposals = [],
@@ -717,10 +720,14 @@ export function MessageList({
          * 都在用），只是含义从"谁发起的请求"变成"谁说的话"——`data-role`
          * 仍是权威且不变。
          */
+        const isHighlighted = Boolean(
+          highlightMessageId && message.messageId === highlightMessageId,
+        );
         const rowClass = [
           'message',
           row.own ? 'message--actor message--own' : 'message--user message--inbound',
           row.speaker && !row.showSpeaker ? 'message--continued' : '',
+          isHighlighted ? 'message--highlighted' : '',
         ]
           .filter(Boolean)
           .join(' ');
@@ -730,6 +737,8 @@ export function MessageList({
             className={rowClass}
             data-state={message.state}
             data-role={message.role}
+            data-message-id={message.messageId ?? undefined}
+            data-highlighted={isHighlighted ? 'true' : undefined}
             /*
               服务端序号：分页/轮询的游标与顺序都以它为准，也是真实浏览器里
               唯一能"按序号断言"的东西（本地未落库的消息没有序号）。

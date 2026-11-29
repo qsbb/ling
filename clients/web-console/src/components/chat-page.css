@@ -631,3 +631,29 @@
   flex: 1;
   overflow: hidden;
 }
+
+/* ------------------------------------------------------------ 记忆来源定位高亮 */
+
+.chat-locate-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 7px clamp(14px, 4vw, 40px);
+  border-bottom: 1px solid #e4cca0;
+  background: #fdf6e6;
+  color: #775520;
+  font-size: 12.5px;
+}
+
+.chat-locate-bar__actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.message--highlighted .message__bubble {
+  border-color: #c88e32;
+  box-shadow: 0 0 0 2px rgba(200, 142, 50, 0.28), 0 4px 16px rgba(200, 142, 50, 0.16);
+}
