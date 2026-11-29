@@ -193,6 +193,66 @@ it('确认打开后，如果轮询发现同版本的摘要已变，不能静默�
 }, 30_000);
 
 describe('更新任务进度入口', () => {
+  it('轮询展示实际下载字节，区分无进展、解压与状态过期', async () => {
+    if (!browser) throw new Error(`浏览器不可用：${launchError}`);
+    const page = await browser.newPage({ viewport: { width: 320, height: 850 } });
+    const timestamp = Date.parse('2026-11-30T04:00:00Z');
+    let currentBytes = 10;
+    let totalBytes: number | null = 100;
+    let lastProgress = timestamp - 121_000;
+    let layerState = 'downloading';
+    let online = true;
+    let state = 'running';
+    try {
+      await page.clock.install({ time: timestamp });
+      await openUpdatePage(page, 'running', 'prepare', {
+        updateView: () => ({
+          task: {
+            state, stage: 'prepare', version: '0.1.1', failed_code: state === 'running' ? null : 'pull_timeout',
+            progress: {
+              step: 'pull_prefetch', started_at: new Date(timestamp - 150_000).toISOString(),
+              last_progress_at: new Date(lastProgress).toISOString(),
+              download: {
+                observed_layers: 3, completed_layers: 1, cached_layers: 1,
+                active_layer: { number: 3, state: layerState, current_bytes: currentBytes, total_bytes: totalBytes },
+              },
+            },
+          },
+          details: {
+            catalog: {}, backup_gate: null,
+            updater: { online, state: 'busy', updated_at: new Date(timestamp - 2_000).toISOString() },
+          },
+        }),
+      });
+      await page.getByTestId('image-update-primary').click();
+      const detail = page.getByTestId('image-update-operation');
+      await expect.poll(() => detail.innerText()).toContain('久无新进展');
+      expect(await detail.getByRole('progressbar').getAttribute('value')).toBe('10');
+      currentBytes = 25;
+      lastProgress = timestamp + 1_000;
+      await page.clock.fastForward(10_000);
+      await expect.poll(() => detail.innerText()).toContain('25%');
+      expect(await detail.innerText()).not.toContain('久无新进展');
+      totalBytes = null;
+      await page.clock.fastForward(10_000);
+      await expect.poll(() => detail.getByRole('progressbar').count()).toBe(0);
+      layerState = 'extracting';
+      await page.clock.fastForward(10_000);
+      await expect.poll(() => detail.innerText()).toContain('正在解压');
+      expect(await detail.getByRole('progressbar').count()).toBe(0);
+      online = false;
+      await page.clock.fastForward(10_000);
+      await expect.poll(() => detail.innerText()).toContain('状态已过期');
+      expect(await detail.innerText()).not.toContain('久无新进展');
+      state = 'failed_not_started';
+      await page.clock.fastForward(10_000);
+      await expect.poll(() => page.getByTestId('image-update-last-task').innerText()).toContain('超时');
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+    } finally {
+      await page.close();
+    }
+  }, 30_000);
+
   for (const noTask of [true, false]) {
     it(`排队时显示等待状态，${noTask ? '没有旧任务' : '保留旧任务'}`, async (ctx) => {
       if (!browser) {

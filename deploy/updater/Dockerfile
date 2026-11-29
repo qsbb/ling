@@ -152,6 +152,7 @@ COPY --chown=10002:10002 deploy/updater/updater.py /app/updater.py
 # 同目录的 registry 客户端：更新器 `import registry` 找的就是 /app/registry.py
 # （脚本目录=sys.path[0]）。它只用标准库，与 updater.py 同一条"最小可信代码"口径。
 COPY --chown=10002:10002 deploy/updater/registry.py /app/registry.py
+COPY --chown=10002:10002 deploy/updater/pull_progress.py /app/pull_progress.py
 COPY --chown=10002:10002 deploy/release/publish.py deploy/release/catalog.py /srv/ling-code/release/
 COPY --chown=10002:10002 deploy/backup/backup.sh deploy/backup/restore_drill.sh /srv/ling-code/backup/
 COPY --chown=10002:10002 deploy/releases.json /srv/ling-code/releases.json
@@ -160,16 +161,14 @@ COPY --chown=10002:10002 deploy/releases.json /srv/ling-code/releases.json
 # 这份 `releases.json` 是**构建时提交里的**目录，只作 `docker run` 无宿主挂载时的
 # 回退；正式部署按 compose 把发行包目录只读挂到 /srv/ling-code（已评审的那份）。
 RUN chmod 0755 /srv/ling-code/backup/backup.sh /srv/ling-code/backup/restore_drill.sh \
- && chmod 0644 /app/updater.py /app/registry.py /srv/ling-code/release/publish.py \
+ && chmod 0644 /app/updater.py /app/registry.py /app/pull_progress.py /srv/ling-code/release/publish.py \
               /srv/ling-code/release/catalog.py /srv/ling-code/releases.json
 
 # 只读根文件系统下必须成立的两件事：
 #   1) 不写 .pyc：importlib 从 /srv/ling-code 加载 publish.py / catalog.py 时会尝试
 #      写 __pycache__（只读挂载/只读根 → 写入失败，Python 会静默跳过，但没必要
 #      每次都试）。compose 也设了同名变量，两处一致。
-#   2) 不写 /tmp：更新器与 publish.py **不用** tempfile（它们刻意在目标目录就地
-#      建临时文件 + rename，见 updater.py 的 `write_env_in_place`）；compose 仍然
-#      给 /tmp 挂了 tmpfs，覆盖人工 exec 进去的场景。
+#   2) 临时的镜像预取 Compose 文件写入 /tmp；部署需保留 compose 中的 tmpfs。
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     DOCKER_HOST=unix:///var/run/docker.sock

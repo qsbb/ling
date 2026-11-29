@@ -1,4 +1,133 @@
 {
+  "$defs": {
+    "ImageUpdateProgress": {
+      "additionalProperties": false,
+      "properties": {
+        "download": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ImageUpdatePullProgress"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "last_progress_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Last Progress At"
+        },
+        "started_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Started At"
+        },
+        "step": {
+          "title": "Step",
+          "type": "string"
+        }
+      },
+      "required": [
+        "step"
+      ],
+      "title": "ImageUpdateProgress",
+      "type": "object"
+    },
+    "ImageUpdatePullLayer": {
+      "additionalProperties": false,
+      "properties": {
+        "current_bytes": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Current Bytes"
+        },
+        "number": {
+          "title": "Number",
+          "type": "integer"
+        },
+        "state": {
+          "title": "State",
+          "type": "string"
+        },
+        "total_bytes": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Total Bytes"
+        }
+      },
+      "required": [
+        "number",
+        "state"
+      ],
+      "title": "ImageUpdatePullLayer",
+      "type": "object"
+    },
+    "ImageUpdatePullProgress": {
+      "additionalProperties": false,
+      "properties": {
+        "active_layer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ImageUpdatePullLayer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "cached_layers": {
+          "title": "Cached Layers",
+          "type": "integer"
+        },
+        "completed_layers": {
+          "title": "Completed Layers",
+          "type": "integer"
+        },
+        "observed_layers": {
+          "title": "Observed Layers",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "observed_layers",
+        "completed_layers",
+        "cached_layers"
+      ],
+      "title": "ImageUpdatePullProgress",
+      "type": "object"
+    }
+  },
   "$id": "https://ling.local/contracts/v1/ImageUpdateTaskRow.schema.json",
   "additionalProperties": true,
   "description": "最近一次安装任务（只给卡片与详情用，**不参与**发现结论）。\n\n旧任务的全部字段（``request_id``/``target``/``migration``/``backup``/\n``failure``/``warnings``/``next_actions`` …）仍按白名单原样透传一个版本。",
@@ -26,6 +155,17 @@
       ],
       "default": null,
       "title": "Failed Code"
+    },
+    "progress": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ImageUpdateProgress"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
     },
     "stage": {
       "anyOf": [

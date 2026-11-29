@@ -189,6 +189,7 @@
           "commit": "string",
           "digest": "string"
         },
+        "progress": "null",
         "request_id": "string",
         "rollback": {
           "attempted": "boolean",

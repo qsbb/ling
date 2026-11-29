@@ -25,9 +25,11 @@ import type {
   ImageDownloadSource,
   ImageUpdateCurrentV2,
   ImageUpdateNewerReleaseV2,
+  ImageUpdateProgressV2,
   ImageUpdateSubmission,
   ImageUpdateTargetV2,
   ImageUpdateTaskV2,
+  ImageUpdateUpdaterDetailsV2,
   ImageUpdateV2,
   ReleaseCheck,
   UpdateJob,
@@ -2052,6 +2054,123 @@ const IMAGE_STAGE_LABELS: Record<string, string> = {
   verify: '验证新版本',
 };
 
+const IMAGE_SUBSTEP_LABELS: Record<string, string> = {
+  preflight: '检查当前部署与更新条件',
+  pull_prefetch: '从加速仓库预取镜像',
+  pull_official: '拉取 GHCR 正式镜像',
+  image_check: '核验目标镜像',
+  migration_preflight: '检查数据库迁移链',
+  backup: '创建一致备份',
+  migrate: '执行数据库迁移',
+  switch: '切换并启动新版本',
+  verify: '验证新版本',
+};
+
+const IMAGE_LAYER_LABELS: Record<string, string> = {
+  waiting: '等待下载',
+  downloading: '下载中',
+  downloaded: '等待解压',
+  extracting: '正在解压',
+  verifying: '正在校验',
+  retrying: '等待重试',
+};
+
+export const IMAGE_PULL_QUIET_MS = 120_000;
+
+function imageProgressAge(timestamp: string | null | undefined, nowMs: number): number | null {
+  if (!timestamp) return null;
+  const age = nowMs - Date.parse(timestamp);
+  return Number.isFinite(age) && age >= 0 ? age : null;
+}
+
+function imageProgressAgeText(age: number | null): string | null {
+  if (age === null) return null;
+  if (age < 60_000) return `${Math.floor(age / 1000)} 秒前`;
+  if (age < 3_600_000) return `${Math.floor(age / 60_000)} 分钟前`;
+  return `${Math.floor(age / 3_600_000)} 小时前`;
+}
+
+function formatImageBytes(bytes: number): string {
+  const unit = bytes >= 1024 * 1024 ? 'MiB' : bytes >= 1024 ? 'KiB' : 'B';
+  const scale = unit === 'MiB' ? 1024 * 1024 : unit === 'KiB' ? 1024 : 1;
+  const display = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 }).format(bytes / scale);
+  return `${display} ${unit}`;
+}
+
+function ImageTaskProgress({ progress, updater, task, nowMs, reconnecting }: {
+  progress: ImageUpdateProgressV2;
+  updater: ImageUpdateUpdaterDetailsV2;
+  task: ImageUpdateTaskV2;
+  nowMs: number;
+  reconnecting: boolean;
+}) {
+  const running = task.state === 'running';
+  const stale = running && (reconnecting || updater.online === false);
+  const pulling = progress.step === 'pull_prefetch' || progress.step === 'pull_official';
+  const lastProgressAge = imageProgressAge(progress.last_progress_at, nowMs);
+  const ageWithoutProgress = lastProgressAge ?? imageProgressAge(progress.started_at, nowMs);
+  const quiet = running && !stale && pulling && updater.online === true &&
+    ageWithoutProgress !== null && ageWithoutProgress >= IMAGE_PULL_QUIET_MS;
+  const heartbeat = imageProgressAgeText(imageProgressAge(updater.updated_at, nowMs));
+  const lastProgress = imageProgressAgeText(lastProgressAge);
+  const elapsed = imageTaskElapsedText(progress.started_at, task.finished_at, task.state, nowMs);
+  const download = progress.download;
+  const layer = download?.active_layer;
+  const current = layer?.state === 'downloading' ? layer.current_bytes : null;
+  const total = layer?.state === 'downloading' ? layer.total_bytes : null;
+  const percent = current != null && total != null && total > 0
+    ? Math.floor(current / total * 100)
+    : null;
+
+  return (
+    <div className="update-operation" data-testid="image-update-operation">
+      <p className="update-operation__row">
+        <strong>{stale || task.state !== 'running' ? '上次记录 · ' : ''}
+          {IMAGE_SUBSTEP_LABELS[progress.step]}</strong>
+        {elapsed && !stale ? <span>本步骤{elapsed}</span> : null}
+      </p>
+      {stale ? (
+        <p className="update-progress__note">更新器状态已过期，暂时无法确认任务是否仍在运行。</p>
+      ) : quiet ? (
+        <p className="update-progress__note" data-testid="image-update-pull-quiet">
+          久无新进展，仍在等待 Docker。
+        </p>
+      ) : null}
+      {layer != null && running && !stale ? (
+        <>
+          <p className="update-operation__row">
+            <span>第 {layer.number} 层 · {IMAGE_LAYER_LABELS[layer.state]}</span>
+            {current != null ? (
+              <span data-testid="image-update-pull-bytes">
+                {formatImageBytes(current)}{total != null ? ` / ${formatImageBytes(total)}` : ''}
+                {percent !== null ? ` · ${percent}%` : ''}
+              </span>
+            ) : null}
+          </p>
+          {percent !== null && current != null && total != null ? (
+            <progress className="update-operation__meter" aria-label="当前镜像层下载进度"
+              value={current} max={total} />
+          ) : null}
+        </>
+      ) : null}
+      {pulling && running && !stale ? (
+        <p className="update-progress__note">
+          {download
+            ? `Docker 已报告 ${download.observed_layers} 层 · 已处理 ${download.completed_layers} 层 · 缓存 ${download.cached_layers} 层`
+            : '等待 Docker 上报镜像层进度。'}
+        </p>
+      ) : null}
+      {running ? (
+        <p className="update-progress__note">
+          {heartbeat ? `更新器心跳 · ${heartbeat}` : '更新器心跳未知'}
+          {'　'}
+          {lastProgress ? `最后进展 · ${lastProgress}` : '本步骤暂无进展记录'}
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
 /** 真实阶段 → 中文标签；未知阶段给兜底文案，不显示英文原文。 */
 export function imageUpdateStageLabel(stage: string | null | undefined): string {
   if (stage === null || stage === undefined || stage === '') return '尚未开始';
@@ -2556,7 +2675,12 @@ export function describeImageTaskLine(view: ImageUpdateV2 | null): string | null
   if (activity !== 'running') return null;
   const task = view?.task ?? null;
   const version = imageVersionLabel(task?.version ?? null);
-  const stage = task?.stage ? imageUpdateStageLabel(task.stage) : '准备中';
+  const step = task?.progress?.step;
+  const substep = step ? IMAGE_SUBSTEP_LABELS[step] : null;
+  const stage = substep || (task?.stage ? imageUpdateStageLabel(task.stage) : '准备中');
+  if (substep && view?.details?.updater?.online === false) {
+    return `更新状态已过期，上次记录：${substep}`;
+  }
   return version === null ? `正在更新：${stage}` : `正在更新 ${version}：${stage}`;
 }
 
@@ -3265,7 +3389,10 @@ export function ImageUpdatePanel(props: ImageUpdatePanelProps) {
           ) : (
             <p className="update-progress__note">阶段信息未知，无法显示具体进度。</p>
           )}
-          {activity === 'running' && task.stage === 'prepare' ? (
+          {task.progress && IMAGE_SUBSTEP_LABELS[task.progress.step] ? (
+            <ImageTaskProgress progress={task.progress} updater={updater} task={task}
+              nowMs={nowMs} reconnecting={connection !== null} />
+          ) : activity === 'running' && task.stage === 'prepare' ? (
             <p className="update-progress__note">镜像下载阶段暂不提供百分比。</p>
           ) : null}
           <dl className="about-facts about-facts--tight">

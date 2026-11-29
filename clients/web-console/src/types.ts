@@ -2349,6 +2349,24 @@ export interface ImageUpdateTaskV2 {
   } | null;
   failure?: { code?: string | null; stage?: string | null; message?: string | null } | null;
   still_on_old_version?: boolean | null;
+  progress?: ImageUpdateProgressV2 | null;
+}
+
+export interface ImageUpdateProgressV2 {
+  step: string;
+  started_at?: string | null;
+  last_progress_at?: string | null;
+  download?: {
+    observed_layers: number;
+    completed_layers: number;
+    cached_layers: number;
+    active_layer?: {
+      number: number;
+      state: string;
+      current_bytes?: number | null;
+      total_bytes?: number | null;
+    } | null;
+  } | null;
 }
 
 /** 排队中的安装请求（旧字段保留一个版本；四态契约正文没有它，但排队要能显示）。 */
@@ -2392,6 +2410,7 @@ export interface ImageUpdateUpdaterDetailsV2 {
   state?: string | null;
   protocol?: number | null;
   version?: string | null;
+  updated_at?: string | null;
   /** null 表示未报告，true 表示自定义仓库配置格式有效。 */
   mirror_available?: boolean | null;
   /** null 表示未报告；列出支持的方式不代表已经测试连通性。 */

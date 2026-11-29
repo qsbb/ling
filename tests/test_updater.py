@@ -27,6 +27,7 @@ import sys
 import threading
 import time
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -157,6 +158,7 @@ TASK_VIEW_KEYS = {
     "download_source",
     "state",
     "stage",
+    "progress",
     "started_at",
     "updated_at",
     "finished_at",
@@ -609,6 +611,10 @@ if args[0] != "compose":
     # tag/save/load 等归档类命令：更新器**不**做镜像归档，出现即视为回归。
     sys.exit(64)
 
+if args[1:] == ["--help"] and os.environ.get("STUB_PROGRESS_GATE"):
+    print("  --progress string   Set type of progress output")
+    sys.exit(0)
+
 subargs = args[1:]
 index = 0
 subcommand = None
@@ -635,6 +641,16 @@ if subcommand == "config":
     sys.exit(0)
 
 if subcommand == "pull":
+    progress_gate = os.environ.get("STUB_PROGRESS_GATE")
+    if progress_gate and os.environ.get("COMPOSE_PROGRESS") == "json":
+        phase = "mirror" if subargs == ["mirror"] else "official"
+        event = {
+            "id": "0123456789ab", "parent_id": subargs[0], "text": "Downloading",
+            "current": 12 if phase == "mirror" else 3, "total": 120 if phase == "mirror" else 30,
+        }
+        print(json.dumps(event), file=sys.stderr, flush=True)
+        while not pathlib.Path(progress_gate, phase).exists():
+            time.sleep(0.05)
     time.sleep(float(os.environ.get("STUB_PULL_DELAY", "0")))
     sys.exit(int(os.environ.get("STUB_PULL_EXIT", "0")))
 
@@ -2525,6 +2541,52 @@ def test_direct_pull_skips_configured_mirror(ws: Workspace) -> None:
     assert any(" pull api worker" in line for line in ws.compose_calls())
     assert ws.task()["state"] == "succeeded"
     assert f"LING_APP_IMAGE={TARGET}\n" in ws.env_file.read_text()
+
+
+def test_live_pull_progress_is_published_before_exit_and_resets_for_official_image(
+    ws: Workspace,
+) -> None:
+    write_request(ws, extra={"download_source": "gh_proxy"})
+
+    def status_when(step: str, *, newer_than: str = "") -> dict[str, Any]:
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            try:
+                status = ws.status()
+            except FileNotFoundError:
+                time.sleep(0.03)
+                continue
+            progress = (status.get("task") or {}).get("progress") or {}
+            if (progress.get("step") == step and progress.get("download")
+                    and status["updated_at"] > newer_than):
+                return status
+            time.sleep(0.03)
+        pytest.fail(f"没有收到 {step} 的实时进度")
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        running = executor.submit(run_updater, ws, env={"STUB_PROGRESS_GATE": str(ws.root)})
+        try:
+            mirror = status_when("pull_prefetch")
+            first = mirror["task"]["progress"]
+            assert first["download"]["active_layer"] == {
+                "number": 1, "state": "downloading", "current_bytes": 12, "total_bytes": 120,
+            }
+            heartbeat = status_when("pull_prefetch", newer_than=mirror["updated_at"])
+            assert heartbeat["task"]["progress"] == first
+            assert heartbeat["task"]["migration"]["attempted"] is False
+            (ws.root / "mirror").touch()
+            official = status_when("pull_official")
+            assert official["task"]["progress"]["download"]["active_layer"] == {
+                "number": 1, "state": "downloading", "current_bytes": 3, "total_bytes": 30,
+            }
+            assert not running.done()
+        finally:
+            (ws.root / "mirror").touch()
+            (ws.root / "official").touch()
+        result = running.result()
+    assert result.returncode == 0, result.stderr
+    assert ws.status()["task"]["state"] == "succeeded"
+    assert ws.status()["task"]["progress"]["step"] == "verify"
 
 
 def test_mirror_prefetch_keeps_canonical_digest_for_deployment(ws: Workspace) -> None:

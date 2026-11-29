@@ -246,6 +246,29 @@
   font-size: 11.5px;
 }
 
+.update-operation {
+  display: grid;
+  gap: 6px;
+  padding: 10px 0;
+  border-block: 1px solid var(--border);
+}
+
+.update-operation__row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 12px;
+  margin: 0;
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.update-operation__meter {
+  width: 100%;
+  height: 7px;
+  accent-color: var(--accent);
+}
+
 .update-download-source {
   display: flex;
   flex-wrap: wrap;

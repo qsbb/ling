@@ -1542,6 +1542,60 @@ def _image_failure_view(raw: object) -> dict[str, object] | None:
     }
 
 
+_IMAGE_PULL_STEPS = {"pull_prefetch", "pull_official"}
+_IMAGE_PROGRESS_STEPS = _IMAGE_PULL_STEPS | {
+    "preflight", "image_check", "migration_preflight", "backup", "migrate", "switch", "verify",
+}
+_IMAGE_PULL_STATES = {"waiting", "downloading", "verifying", "downloaded", "extracting", "retrying"}
+
+
+def _image_progress_count(value: object, maximum: int) -> int | None:
+    return value if type(value) is int and 0 <= value <= maximum else None
+
+
+def _image_download_view(raw: object) -> dict[str, object] | None:
+    if not isinstance(raw, dict):
+        return None
+    observed = _image_progress_count(raw.get("observed_layers"), 128)
+    completed = _image_progress_count(raw.get("completed_layers"), 128)
+    cached = _image_progress_count(raw.get("cached_layers"), 128)
+    if observed is None or completed is None or cached is None or completed + cached > observed:
+        return None
+    active = raw.get("active_layer")
+    layer = None
+    if isinstance(active, dict):
+        number = _image_progress_count(active.get("number"), observed)
+        state = _image_choice(active.get("state"), _IMAGE_PULL_STATES)
+        if number and state is not None:
+            current = total = None
+            if state == "downloading":
+                current = _image_progress_count(active.get("current_bytes"), 2**53 - 1)
+                total = _image_progress_count(active.get("total_bytes"), 2**53 - 1)
+                if not total or current is None or current > total:
+                    total = None
+            layer = {"number": number, "state": state, "current_bytes": current, "total_bytes": total}
+    return {
+        "observed_layers": observed,
+        "completed_layers": completed,
+        "cached_layers": cached,
+        "active_layer": layer,
+    }
+
+
+def _image_progress_view(raw: object) -> dict[str, object] | None:
+    if not isinstance(raw, dict):
+        return None
+    step = _image_choice(raw.get("step"), _IMAGE_PROGRESS_STEPS)
+    if step is None:
+        return None
+    return {
+        "step": step,
+        "started_at": _image_timestamp(raw.get("started_at")),
+        "last_progress_at": _image_timestamp(raw.get("last_progress_at")),
+        "download": _image_download_view(raw.get("download")) if step in _IMAGE_PULL_STEPS else None,
+    }
+
+
 def _image_task_view(raw: object) -> dict[str, object] | None:
     """把更新器的任务块投影成白名单视图；结构不认识返回 None。
 
@@ -1587,6 +1641,7 @@ def _image_task_view(raw: object) -> dict[str, object] | None:
         "started_at": _image_timestamp(raw.get("started_at")),
         "updated_at": _image_timestamp(raw.get("updated_at")),
         "finished_at": _image_timestamp(raw.get("finished_at")),
+        "progress": _image_progress_view(raw.get("progress")),
         "version": target_version,
         "target": {
             "digest": target_digest,

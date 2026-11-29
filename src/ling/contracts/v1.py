@@ -1704,6 +1704,27 @@ class ImageUpdateTarget(StrictModel):
     )
 
 
+class ImageUpdatePullLayer(StrictModel):
+    number: int
+    state: str
+    current_bytes: int | None = None
+    total_bytes: int | None = None
+
+
+class ImageUpdatePullProgress(StrictModel):
+    observed_layers: int
+    completed_layers: int
+    cached_layers: int
+    active_layer: ImageUpdatePullLayer | None = None
+
+
+class ImageUpdateProgress(StrictModel):
+    step: str
+    started_at: str | None = None
+    last_progress_at: str | None = None
+    download: ImageUpdatePullProgress | None = None
+
+
 class ImageUpdateTaskRow(CompatModel):
     """最近一次安装任务（只给卡片与详情用，**不参与**发现结论）。
 
@@ -1719,6 +1740,7 @@ class ImageUpdateTaskRow(CompatModel):
     failed_code: str | None = None
     # 旧任务可能没有记录下载方式。
     download_source: str | None = None
+    progress: ImageUpdateProgress | None = None
 
 
 class ImageUpdateCatalogDetails(CompatModel):

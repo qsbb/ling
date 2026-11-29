@@ -569,6 +569,133 @@
       "title": "ImageUpdateDetails",
       "type": "object"
     },
+    "ImageUpdateProgress": {
+      "additionalProperties": false,
+      "properties": {
+        "download": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ImageUpdatePullProgress"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "last_progress_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Last Progress At"
+        },
+        "started_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Started At"
+        },
+        "step": {
+          "title": "Step",
+          "type": "string"
+        }
+      },
+      "required": [
+        "step"
+      ],
+      "title": "ImageUpdateProgress",
+      "type": "object"
+    },
+    "ImageUpdatePullLayer": {
+      "additionalProperties": false,
+      "properties": {
+        "current_bytes": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Current Bytes"
+        },
+        "number": {
+          "title": "Number",
+          "type": "integer"
+        },
+        "state": {
+          "title": "State",
+          "type": "string"
+        },
+        "total_bytes": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Total Bytes"
+        }
+      },
+      "required": [
+        "number",
+        "state"
+      ],
+      "title": "ImageUpdatePullLayer",
+      "type": "object"
+    },
+    "ImageUpdatePullProgress": {
+      "additionalProperties": false,
+      "properties": {
+        "active_layer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ImageUpdatePullLayer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "cached_layers": {
+          "title": "Cached Layers",
+          "type": "integer"
+        },
+        "completed_layers": {
+          "title": "Completed Layers",
+          "type": "integer"
+        },
+        "observed_layers": {
+          "title": "Observed Layers",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "observed_layers",
+        "completed_layers",
+        "cached_layers"
+      ],
+      "title": "ImageUpdatePullProgress",
+      "type": "object"
+    },
     "ImageUpdateState": {
       "description": "「检查更新」卡片的结论只有四类，优先级由服务端算（前端不自己比较版本）。\n\n判定顺序（docs/UPDATE-UX-DESIGN.md）：``unknown`` → ``newer_unavailable``\n→ ``available`` → ``latest``。活动安装任务**不**新增第五种状态：``state``\n仍按发现结果给，进度由 ``task`` 与 ``message`` 表达。",
       "enum": [
@@ -652,6 +779,17 @@
           ],
           "default": null,
           "title": "Failed Code"
+        },
+        "progress": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ImageUpdateProgress"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "stage": {
           "anyOf": [

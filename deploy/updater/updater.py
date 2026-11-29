@@ -287,6 +287,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import copy
 import fcntl
 import importlib.util
 import json
@@ -297,6 +298,8 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -312,6 +315,7 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
+import pull_progress  # noqa: E402
 import registry  # noqa: E402  （必须在 sys.path 调整之后）
 
 # ---------------------------------------------------------------- 协议常量
@@ -1356,6 +1360,12 @@ def new_task(
         "download_source": request.get("download_source", "direct"),
         "state": TASK_RUNNING,
         "stage": "prepare",
+        "progress": {
+            "step": "preflight",
+            "started_at": now,
+            "last_progress_at": None,
+            "download": None,
+        },
         "started_at": now,
         "updated_at": now,
         "finished_at": None,
@@ -1459,6 +1469,7 @@ def task_view(task: dict[str, Any] | None) -> dict[str, Any] | None:
         "download_source": download_source,
         "state": task.get("state"),
         "stage": task.get("stage"),
+        "progress": _progress_status(task.get("progress")),
         "started_at": task.get("started_at"),
         "updated_at": task.get("updated_at"),
         "finished_at": task.get("finished_at"),
@@ -1511,6 +1522,26 @@ def task_view(task: dict[str, Any] | None) -> dict[str, Any] | None:
             for code in task.get("next_actions") or []
         ],
     }
+
+
+def _progress_status(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    progress = {key: raw.get(key) for key in ("step", "started_at", "last_progress_at")}
+    download = raw.get("download")
+    progress["download"] = None
+    if isinstance(download, dict):
+        layer = download.get("active_layer")
+        progress["download"] = {
+            "observed_layers": download.get("observed_layers"),
+            "completed_layers": download.get("completed_layers"),
+            "cached_layers": download.get("cached_layers"),
+            "active_layer": (
+                {key: layer.get(key) for key in ("number", "state", "current_bytes", "total_bytes")}
+                if isinstance(layer, dict) else None
+            ),
+        }
+    return progress
 
 
 def _empty_backup_gate(pub: ModuleType, reason: str) -> dict[str, Any]:
@@ -2882,12 +2913,14 @@ class _UpdaterContextMixin:
         gate: MaintenanceGate,
         task: dict[str, Any],
         persist: Callable[[], None],
+        report_progress: Callable[[], None],
         logger: Any,
     ) -> None:
         self.pub = publish_module
         self.gate = gate
         self.task = task
         self.persist = persist
+        self.report_progress = report_progress
         self.real_files = [self.o.compose_file]
         if self.o.compose_override is not None:
             self.real_files.append(self.o.compose_override)
@@ -3042,6 +3075,60 @@ class _UpdaterContextMixin:
         )
 
     # -------------------------------------------------- 拉取与复核
+    def begin_step(self, step: str) -> None:
+        self.task["progress"] = {
+            "step": step,
+            "started_at": self.pub.utc_now(),
+            "last_progress_at": None,
+            "download": None,
+        }
+        self.persist()
+
+    def _observe_pull(self, download: dict[str, Any]) -> None:
+        self.task["progress"]["download"] = download
+        self.task["progress"]["last_progress_at"] = self.pub.utc_now()
+        self.report_progress()
+
+    def _run_pull(self, argv: Sequence[str], message: str, next_action: str) -> None:
+        existing = self.runner
+        self.runner = pull_progress.StreamingPull(
+            self.pub, self.log, pull_progress.PullProgress(self._observe_pull),
+        )
+        try:
+            self.run_checked(
+                argv,
+                env={**self.target_env(), "COMPOSE_PROGRESS": "json"},
+                timeout=self.o.backup_timeout,
+                exit_code=self.pub.EXIT_PULL,
+                status="failed_pull",
+                step="pull",
+                message=message,
+                next_actions=[next_action],
+            )
+        finally:
+            self.runner = existing
+
+    def _prefetch(self, ref: str) -> None:
+        self.begin_step("pull_prefetch")
+        self.log.emit("从加速仓库预取目标镜像（此步不影响在线服务）")
+        message = "从加速仓库预取镜像失败"
+        action = "检查加速仓库和网络，或重新选择直连。"
+        help_result = self.runner.run(["docker", "compose", "--help"])
+        if help_result.returncode != 0 or "--progress" not in help_result.stdout:
+            self._run_pull(["docker", "pull", ref], message, action)
+            return
+        # Compose 会保留 Docker CLI 的认证配置，并转送守护进程提供的逐层字节数。
+        # 临时清单只用于 pull，不参与后续发布与维护门禁。
+        with tempfile.TemporaryDirectory(prefix="ling-prefetch-") as folder:
+            compose = Path(folder) / "compose.json"
+            compose.write_text(json.dumps({"services": {"mirror": {"image": ref}}}), encoding="utf-8")
+            self._run_pull(
+                ["docker", "compose", "-p", f"{self.o.project}-prefetch", "-f", str(compose),
+                 "pull", "mirror"],
+                message,
+                action,
+            )
+
     def pull_and_prepare(self) -> None:
         source = self.task.get("download_source", "direct")
         if source != "direct":
@@ -3054,28 +3141,16 @@ class _UpdaterContextMixin:
                     "未配置可用的镜像加速仓库",
                     ["检查更新器的镜像加速仓库配置后重试。"],
                 )
-            self.log.emit("从加速仓库预取目标镜像（此步不影响在线服务）")
-            self.run_checked(
-                ["docker", "pull", f"{mirror}@sha256:{self.o.target_hex}"],
-                timeout=self.o.backup_timeout,
-                exit_code=self.pub.EXIT_PULL,
-                status="failed_pull",
-                step="pull",
-                message="从加速仓库预取镜像失败",
-                next_actions=["检查加速仓库和网络，或重新选择直连。"],
-            )
+            self._prefetch(f"{mirror}@sha256:{self.o.target_hex}")
         pub = self.pub
+        self.begin_step("pull_official")
         self.log.emit("拉取目标镜像（此步不影响在线服务）")
-        self.run_checked(
+        self._run_pull(
             [*self.compose_argv(), "pull", "api", "worker"],
-            env=self.target_env(),
-            timeout=self.o.backup_timeout,
-            exit_code=pub.EXIT_PULL,
-            status="failed_pull",
-            step="pull",
-            message="docker compose pull api worker 失败",
-            next_actions=["检查 GHCR 凭据/网络与 digest；旧服务未进入维护窗口。"],
+            "docker compose pull api worker 失败",
+            "检查 GHCR 凭据/网络与 digest。旧服务未进入维护窗口。",
         )
+        self.begin_step("image_check")
         image = self.docker_image_inspect(
             self.o.target, exit_code=pub.EXIT_PULL, status="failed_pull"
         )
@@ -3084,6 +3159,7 @@ class _UpdaterContextMixin:
         # 证据（拒绝原因/退出码）就看不到、也测不到。
         self.recheck_pulled_image(image)
         self.verify_target_image_identity(image)
+        self.begin_step("migration_preflight")
         self.extract_target_head()
         self.verify_current_revision_in_target(self.record["previous"]["alembic_version"])
         self.record["status"] = "pulled"
@@ -3325,7 +3401,7 @@ class _UpdaterContextMixin:
         self.task["stage"] = "switch"
         self.task["maintenance"]["state"] = MAINT_ACTIVE
         self.task["maintenance"]["files"] = [str(path) for path in self.gate.files]
-        self.persist()
+        self.begin_step("switch")
         self._group = list(self.gate.files)
         self.log.emit(
             "维护门禁生效：用临时 compose（api 的 ports 为空）启动目标 api，"
@@ -3358,7 +3434,7 @@ class _UpdaterContextMixin:
 
     def verify_after_switch(self) -> None:
         self.task["stage"] = "verify"
-        self.persist()
+        self.begin_step("verify")
         self.record["result"]["readyz_http"] = self.wait_readyz()
         self.record["result"]["version_commit"] = self.verify_running_commit()
         api_state = self.verify_container_identity("api")
@@ -3452,10 +3528,11 @@ def make_context_class(publish_module: ModuleType) -> type:
             gate: MaintenanceGate,
             task: dict[str, Any],
             persist: Callable[[], None],
+            report_progress: Callable[[], None],
             logger: Any,
         ) -> None:
             publish_module.Context.__init__(self, options)
-            self._init_updater_fields(publish_module, gate, task, persist, logger)
+            self._init_updater_fields(publish_module, gate, task, persist, report_progress, logger)
 
     return TaskContext
 
@@ -3515,6 +3592,9 @@ class Updater:
         self.status.refresh_release_check()
         self.context_class = make_context_class(pub)
         self.task: dict[str, Any] | None = None
+        self._progress_lock = threading.Lock()
+        self._progress_snapshot: dict[str, Any] | None = None
+        self._last_progress_write = 0.0
         self.log = pub.Logger()
         self.log.attach(cfg.state_dir / "journal.log")
 
@@ -3525,6 +3605,43 @@ class Updater:
     def persist(self) -> None:
         if self.task is not None:
             self.store.write(self.task)
+            self.report_progress(force=True)
+
+    def report_progress(self, *, force: bool = False) -> None:
+        with self._progress_lock:
+            self._progress_snapshot = (
+                copy.deepcopy(self.task)
+                if self.task is not None and self.task.get("state") == TASK_RUNNING
+                else None
+            )
+            if force or time.monotonic() - self._last_progress_write >= 1.0:
+                self._write_progress()
+
+    def _write_progress(self) -> None:
+        if self._progress_snapshot is None:
+            return
+        try:
+            self.status.write("busy", self._progress_snapshot)
+        except (OSError, UpdaterError) as error:
+            self.emit(f"进度写入失败：{type(error).__name__}")
+        self._last_progress_write = time.monotonic()
+
+    @contextlib.contextmanager
+    def progress_heartbeat(self):
+        stopped = threading.Event()
+
+        def heartbeat() -> None:
+            while not stopped.wait(5.0):
+                with self._progress_lock:
+                    self._write_progress()
+
+        thread = threading.Thread(target=heartbeat, name="update-heartbeat", daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            stopped.set()
+            thread.join()
 
     def compose_sources(self) -> list[Path]:
         files = [self.cfg.compose_file]
@@ -3563,7 +3680,7 @@ class Updater:
     ) -> Any:
         assert self.task is not None
         return self.context_class(
-            options, gate, self.task, self.persist, self.log
+            options, gate, self.task, self.persist, self.report_progress, self.log
         )
 
     # -------------------------------------------------- 单次处理
@@ -3640,7 +3757,8 @@ class Updater:
         )
         context = self.build_context(options, gate)
         try:
-            return self.run_pipeline(context, gate, request_id)
+            with self.progress_heartbeat():
+                return self.run_pipeline(context, gate, request_id)
         finally:
             # **每处理完一个任务再算一次**：成功时备份目录里多了一份新 manifest，
             # 失败时也可能留下不完整产物；下一次请求前网页必须看到最新事实。
@@ -3789,7 +3907,7 @@ class Updater:
             self.persist()
             self.task["stage"] = "backup"
             self.task["maintenance"]["state"] = MAINT_ACTIVE
-            self.persist()
+            context.begin_step("backup")
             context.backup()
             backup = context.record["backup"]
             self.task["backup"].update(
@@ -3805,7 +3923,7 @@ class Updater:
             self.task["stage"] = "migrate"
             # 写前标记：崩溃在迁移中途时按「可能已迁移」对账（不乐观假设）。
             self.task["migration"]["attempted"] = True
-            self.persist()
+            context.begin_step("migrate")
             context.migrate()
             self.task["migration"]["current_after"] = context.record["migration"][
                 "current_after"

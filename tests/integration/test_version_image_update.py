@@ -591,6 +591,35 @@ async def test_capabilities_and_task_source_are_bounded_to_fixed_codes(
     assert _request_files(base) == []
 
 
+async def test_download_progress_passes_only_bounded_structured_fields(
+    logged_in: TestEnv, tmp_path: Path,
+) -> None:
+    base = _configure(logged_in, tmp_path)
+    now = update_protocol.iso_now()
+    secret = "registry.example.invalid/private-value"
+    progress = {
+        "step": "pull_official", "started_at": now, "last_progress_at": now,
+        "download": {
+            "observed_layers": 2, "completed_layers": 0, "cached_layers": 1,
+            "active_layer": {"number": 1, "state": "downloading", "current_bytes": 25,
+                             "total_bytes": 100, "raw_message": secret},
+        },
+    }
+    _write_status(base, state="busy", task=_task(state="running", progress=progress))
+    view = await _view(logged_in)
+    assert view["task"]["progress"]["download"]["active_layer"] == {
+        "number": 1, "state": "downloading", "current_bytes": 25, "total_bytes": 100,
+    }
+    assert view["details"]["updater"]["online"] is True
+    assert secret not in json.dumps(view)
+    progress["download"]["active_layer"]["total_bytes"] = 1
+    _write_status(base, state="busy", task=_task(state="running", progress=progress))
+    view = await _view(logged_in)
+    assert view["task"]["progress"]["download"]["active_layer"]["total_bytes"] is None
+    _write_status(base, state="busy", task=_task(state="running"))
+    assert (await _view(logged_in))["task"].get("progress") is None
+
+
 @pytest.mark.parametrize("source", ["direct", "gh_proxy", "gh_proxy_hk", "gh_proxy_edgeone", "mirror"])
 async def test_task_reports_recorded_source_in_running_and_finished_views(
     logged_in: TestEnv, tmp_path: Path, source: str
