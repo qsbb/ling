@@ -1,8 +1,9 @@
-"""情绪联动表情包存储与平台安全降级选择（P1-1）。
+"""情绪联动表情包存储、平台安全降级选择与 VLM 自动情绪打标（P1-1 / E2）。
 
 持久化采用同目录临时文件 + ``os.replace`` 原子写入，避免并发读取或崩溃留下半截 JSON。
 外发选择入口 ``select_sticker_for_channel`` 会先查平台能力矩阵：对不支持表情包的平台
 严格返回 ``None``，绝不向外部平台发破图或失效链接。
+自动打标 ``auto_tag_stickers`` 严格跳过 ``manual_edited=True`` 的人工编辑记录。
 """
 
 from __future__ import annotations
@@ -10,10 +11,8 @@ from __future__ import annotations
 import base64
 import binascii
 import json
-import os
-import tempfile
-from collections.abc import Mapping
-from dataclasses import asdict, dataclass
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -21,6 +20,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from ling.capabilities.platform_matrix import get_platform_capabilities
+from ling.infra.json_store import atomic_write_json, lock_json
 
 EMOTION_TAGS: tuple[str, ...] = (
     "happy",
@@ -31,6 +31,8 @@ EMOTION_TAGS: tuple[str, ...] = (
     "goodnight",
     "cheer",
 )
+
+ALLOWED_EMOTION_TAGS: tuple[str, ...] = EMOTION_TAGS
 
 STICKER_FREQUENCIES: tuple[str, ...] = ("never", "occasional", "active")
 
@@ -51,8 +53,9 @@ class StickerRecord:
     image_url: str
     mime_type: str
     created_at: str
+    manual_edited: bool = False
 
-    def to_dict(self) -> dict[str, str]:
+    def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
     @classmethod
@@ -60,11 +63,15 @@ class StickerRecord:
         return cls(
             sticker_id=str(data["sticker_id"]),
             label=str(data["label"]),
-            emotion=str(data["emotion"]),
+            emotion=str(data.get("emotion") or ""),
             image_url=str(data["image_url"]),
             mime_type=str(data.get("mime_type") or "image/png"),
             created_at=str(data["created_at"]),
+            manual_edited=bool(data.get("manual_edited", bool(data.get("emotion")))),
         )
+
+
+StickerEntry = StickerRecord
 
 
 def _validate_label(label: str) -> str:
@@ -78,8 +85,10 @@ def _validate_label(label: str) -> str:
 
 def _validate_emotion(emotion: str) -> str:
     cleaned = emotion.strip().lower()
-    if cleaned not in EMOTION_TAGS:
-        raise ValueError(f"不支持的情绪标签：{emotion!r}，允许值为 {', '.join(EMOTION_TAGS)}")
+    if cleaned not in ALLOWED_EMOTION_TAGS:
+        raise ValueError(
+            f"不支持的情绪标签：{emotion!r}，允许值为 {', '.join(ALLOWED_EMOTION_TAGS)}"
+        )
     return cleaned
 
 
@@ -162,28 +171,14 @@ class StickerStore:
         return frequency, records
 
     def _write_atomic(self, frequency: str, records: list[StickerRecord]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
+        atomic_write_json(self.path, {
             "frequency": frequency,
             "items": [record.to_dict() for record in records],
-        }
-        serialized = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
-        fd, tmp_name = tempfile.mkstemp(
-            prefix=f".{self.path.name}.",
-            suffix=".tmp",
-            dir=str(self.path.parent),
-        )
-        tmp_path = Path(tmp_name)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(serialized)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(tmp_path, self.path)
-        except Exception:
-            if tmp_path.exists():
-                tmp_path.unlink(missing_ok=True)
-            raise
+        })
+
+    def list_records(self) -> list[StickerRecord]:
+        _, records = self._read_raw()
+        return records
 
     def list_state(self) -> dict[str, Any]:
         frequency, records = self._read_raw()
@@ -198,41 +193,138 @@ class StickerStore:
         emotion: str,
         image_url: str,
         mime_type: str = "image/png",
+        *,
+        manual_edited: bool = True,
     ) -> StickerRecord:
         clean_label = _validate_label(label)
-        clean_emotion = _validate_emotion(emotion)
+        if not manual_edited and not emotion.strip():
+            clean_emotion = ""
+        else:
+            clean_emotion = _validate_emotion(emotion)
         clean_url = _validate_image_url(image_url)
         clean_mime = _validate_mime_type(mime_type)
 
-        frequency, records = self._read_raw()
-        record = StickerRecord(
-            sticker_id=f"stk_{uuid4().hex[:12]}",
-            label=clean_label,
-            emotion=clean_emotion,
-            image_url=clean_url,
-            mime_type=clean_mime,
-            created_at=datetime.now(UTC).isoformat(),
+        with lock_json(self.path):
+            frequency, records = self._read_raw()
+            record = StickerRecord(
+                sticker_id=f"stk_{uuid4().hex[:12]}",
+                label=clean_label,
+                emotion=clean_emotion,
+                image_url=clean_url,
+                mime_type=clean_mime,
+                created_at=datetime.now(UTC).isoformat(),
+                manual_edited=bool(manual_edited),
+            )
+            records.append(record)
+            self._write_atomic(frequency, records)
+            return record
+
+    def add_unlabeled_sticker(
+        self,
+        label: str,
+        image_url: str,
+        mime_type: str = "image/png",
+    ) -> StickerRecord:
+        return self.add_sticker(
+            label=label,
+            emotion="",
+            image_url=image_url,
+            mime_type=mime_type,
+            manual_edited=False,
         )
-        records.append(record)
-        self._write_atomic(frequency, records)
-        return record
+
+    def update_sticker_emotion(
+        self,
+        sticker_id: str,
+        emotion: str,
+        *,
+        manual_edited: bool = True,
+    ) -> StickerRecord:
+        target = sticker_id.strip()
+        if not target:
+            raise ValueError("sticker_id 不能为空")
+        clean_emotion = _validate_emotion(emotion)
+        with lock_json(self.path):
+            frequency, records = self._read_raw()
+            updated_record: StickerRecord | None = None
+            new_records: list[StickerRecord] = []
+            for record in records:
+                if record.sticker_id == target:
+                    updated_record = replace(
+                        record,
+                        emotion=clean_emotion,
+                        manual_edited=bool(manual_edited),
+                    )
+                    new_records.append(updated_record)
+                else:
+                    new_records.append(record)
+            if updated_record is None:
+                raise KeyError(f"表情包不存在：{target}")
+            self._write_atomic(frequency, new_records)
+            return updated_record
 
     def set_frequency(self, frequency: str) -> str:
         clean_frequency = _validate_frequency(frequency)
-        _, records = self._read_raw()
-        self._write_atomic(clean_frequency, records)
-        return clean_frequency
+        with lock_json(self.path):
+            _, records = self._read_raw()
+            self._write_atomic(clean_frequency, records)
+            return clean_frequency
 
     def delete_sticker(self, sticker_id: str) -> bool:
         target = sticker_id.strip()
         if not target:
             return False
-        frequency, records = self._read_raw()
-        remaining = [record for record in records if record.sticker_id != target]
-        if len(remaining) == len(records):
-            return False
-        self._write_atomic(frequency, remaining)
-        return True
+        with lock_json(self.path):
+            frequency, records = self._read_raw()
+            remaining = [record for record in records if record.sticker_id != target]
+            if len(remaining) == len(records):
+                return False
+            self._write_atomic(frequency, remaining)
+            return True
+
+
+async def auto_tag_stickers(
+    store: StickerStore,
+    classifier_fn: Callable[[StickerEntry], Awaitable[str | None]],
+) -> dict[str, int]:
+    """批量对未标注或自动标注的表情包进行情绪归类，严格保护 ``manual_edited=True`` 的人工编辑项。"""
+    original = {record.sticker_id: record for record in store.list_records()}
+    predictions: dict[str, str] = {}
+    skipped_manual = 0
+    skipped_invalid = 0
+
+    for key, record in original.items():
+        if record.manual_edited:
+            skipped_manual += 1
+            continue
+        prediction = (await classifier_fn(record) or "").strip().lower()
+        if prediction in ALLOWED_EMOTION_TAGS:
+            predictions[key] = prediction
+        else:
+            skipped_invalid += 1
+
+    tagged = 0
+    with lock_json(store.path):
+        frequency, current = store._read_raw()
+        updated: list[StickerRecord] = []
+        for record in current:
+            key = record.sticker_id
+            if key in predictions:
+                if record.manual_edited:
+                    skipped_manual += 1
+                elif record == original[key]:
+                    record = replace(record, emotion=predictions[key])
+                    tagged += 1
+            updated.append(record)
+        if updated != current:
+            store._write_atomic(frequency, updated)
+
+    return {
+        "total": len(original),
+        "tagged": tagged,
+        "skipped_manual": skipped_manual,
+        "skipped_invalid": skipped_invalid,
+    }
 
 
 def select_sticker_for_channel(

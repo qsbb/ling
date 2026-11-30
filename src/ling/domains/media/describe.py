@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -31,6 +32,7 @@ from ling.domains.media.errors import (
     MediaRefError,
     MediaRefPermanentError,
 )
+from ling.domains.media.gif_collage import GIF_MAGIC_HEADERS, build_gif_3x3_collage
 from ling.domains.media.service import (
     ORIGIN_MODEL,
     EvidenceView,
@@ -464,19 +466,36 @@ class MediaDescriber:
                 outcome.described += 1
         return outcome
 
-    async def _ask_vision(self, data: bytes, mime: str) -> str:
+    async def classify_sticker(self, data: bytes, mime: str, tags: tuple[str, ...]) -> str:
+        return await self._ask_vision(
+            data, mime, prompt="为这张表情包选一个最符合的情绪标签。只返回以下一个词：" + ", ".join(tags),
+        )
+
+    async def _ask_vision(self, data: bytes, mime: str, *, prompt: str | None = None) -> str:
+        if data.startswith(GIF_MAGIC_HEADERS):
+            collage = await asyncio.to_thread(build_gif_3x3_collage, data)
+            if collage.reason == "frame_too_large":
+                raise MediaRefPermanentError("GIF 帧尺寸超过读取上限")
+            if collage.ok and collage.png_bytes is not None and len(collage.sampled_indices) > 1:
+                return await self._ask(
+                    prompt=(
+                        f"这是一段动图的 {len(collage.sampled_indices)} 个连续采样帧，"
+                        "按从左到右、从上到下排列，末尾空格忽略。"
+                        + (prompt or "请用一两句中文描述可见动作，看不清就说不确定。")
+                    ),
+                    images=(ImagePart.from_bytes(collage.png_bytes, "image/png"),),
+                )
         frames = expand_animation(data, mime)
         # 多帧时明确告诉模型这是同一段动图的先后帧。不说的话它会把四张图
         # 当成四件不同的事，描述成"图一…图二…"，读起来像在逐张报菜名。
-        prompt = DESCRIBE_PROMPT
-        if len(frames) > 1:
+        if prompt is None and len(frames) > 1:
             prompt = (
                 f"这是一段动图的 {len(frames)} 个关键帧，按时间先后排列。"
                 "请把它们当成**同一段动画**来描述：在动什么、大致是什么内容。"
                 "只说直接看得见的，看不清就说不确定，不要编。用一两句中文回答。"
             )
         return await self._ask(
-            prompt=prompt,
+            prompt=prompt or DESCRIBE_PROMPT,
             images=tuple(
                 ImagePart.from_bytes(payload, m or "image/jpeg") for payload, m in frames
             ),
