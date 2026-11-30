@@ -348,10 +348,23 @@ export function mergeLatestPage(prev: UiMessage[], latest: UiMessage[]): UiMessa
       continue;
     }
     /*
-     * 没有序号：本地还没落库的那条（或刚拿到 `messageId` 但这一页里还没有它）。
-     * 留着——正在飞的发送请求必须看得见。
+     * 没有序号 = 本地那条（还没被任何一页服务端记录认领）。
+     *
+     * 但"没序号"不等于"服务端还没有它"：终态事件到了之后，前端**会**去
+     * 对齐一次权威历史（见 `pump` 里终态后的 `loadMessages`），而这条本地
+     * 副本仍然挂着 `messageId`（`turn.started` 给的）。这时它挡住了下面
+     * 那条真正带 `sequence` / `handled_as` / `handled_reason` 的服务端记录，
+     * 于是界面上只剩一个"没有理由的空用户气泡"，而"她为什么没回"永远不出现。
+     *
+     * 判据是**身份**：`messageId` 相同就是同一条消息，以服务端那条为准。
+     * 交给下面 `latest` 的补录循环来放（同 `messageId` 的服务端记录会进来，
+     * 本地这条丢掉）。`clientTurnId` 不需要保——重发用的是用户消息自己的
+     * `clientTurnId`，而它在本体的 `clientTurnId` 字段里，服务端记录为空时
+     * 这里也就没有可保的东西了。
      */
-    merged.set(message.key, message);
+    if (!message.messageId) {
+      merged.set(message.key, message);
+    }
   }
   for (const message of latest) {
     if (claimed.has(message.key)) continue;
@@ -780,7 +793,7 @@ export function useChat(
   /* ------------------------------------------------------------ 流处理 */
   const pump = useCallback(
     async (options: PumpOptions) => {
-      const { kind, sessionId, actorKey, userKey } = options;
+      const { kind, sessionId, actorKey, userKey, clientTurnId } = options;
       const controller = new AbortController();
       abortRef.current = controller;
       let turnId = options.turnId;
@@ -817,10 +830,37 @@ export function useChat(
           prev.map((message) => (message.key === actorKey ? { ...message, ...patch } : message)),
         );
       };
+      /*
+       * 只改**这一轮的**那条用户消息，按 `key` 或 `messageId` 认。
+       *
+       * 为什么两个身份都要认：`mergeLatestPage` 在服务端记录回来时会用
+       * **服务端那条**替换本地副本（`key` 变成 `message_id`）。只按本地 key
+       * 找，就会在替换之后找不到人——于是 `turn.started` 之后才到的
+       * `turn.completed`（沉默理由、失败态、`state=completed`）全部落空，
+       * 界面上那条用户消息"看起来发了"，但其实一个字段都没更新。
+       *
+       * 也不能顺手新插一条：那就是同一句话显示两遍。
+       */
       const updateUser = (patch: Partial<UiMessage>) => {
         if (!owned() || !userKey) return;
+        /*
+         * 认人用三个身份的**并集**：本地 `key`、`clientTurnId`、`messageId`。
+         *
+         * 三个都要：`mergeLatestPage` 会在服务端记录回来时把本地副本换成
+         * 服务端那条（`key` 变成 `message_id`、`clientTurnId` 保留）；而
+         * 续传/刷新走 `loadMessages` 时 `clientTurnId` 也可能是空的。
+         * 只认其中一个，就会在"恰好换过身份"的那条路径上找不到人——
+         * `turn.completed` 的沉默理由、失败态、`state=completed` 全部落空，
+         * 而界面看起来一切正常（消息在、只是没更新）。这正是最难查的一类。
+         */
         setMessages((prev) =>
-          prev.map((message) => (message.key === userKey ? { ...message, ...patch } : message)),
+          prev.map((message) => {
+            const same =
+              message.key === userKey
+              || (clientTurnId != null && message.clientTurnId === clientTurnId)
+              || (patch.messageId != null && message.messageId === patch.messageId);
+            return same ? { ...message, ...patch } : message;
+          }),
         );
       };
       const ensureActor = () => {
@@ -968,6 +1008,27 @@ export function useChat(
         setActiveTurn(null);
         void loadVoices(sessionId);
         if (userKey) updateUser({ state: 'completed', local: false });
+        /*
+         * 终态之后再对齐一次权威历史。**这是重连回放的必需动作，不是保险**：
+         *
+         * `GET /turns/{id}/resume` 的补发帧里只有 `turn.resumed`、缺失的
+         * `delta` 和一条不带 `decision`/`message` 的 `turn.finished`——
+         * 沉默轮次（`decision === 'silence'`，以及 `deferred_by_floor`）
+         * 在续传里**没有任何标记**，前端只能看到"回放结束、没有正文"。
+         * 那一轮的真相应由 `GET /sessions/{id}/messages` 给出：
+         * 用户消息上是 `handled_as=ignored` + `handled_reason`，
+         * 界面据此画"她没回：<理由>"，而不是一个空气泡或一句生成失败。
+         *
+         * 对普通轮次这一步是幂等的（`mergeLatestPage` 按 `message_id` 合并，
+         * 空回复的本地占位气泡也已经在 `applyFinal` 里按 `decision` 拆掉了），
+         * 代价是一次 GET。
+         *
+         * **注意当前接线**：业务代码还没有接 `GET /turns/{id}/resume`（重连时
+         * 走的是 `loadMessages` 重新对账整页，见 `activeTurn` 轮询与页面刷新），
+         * 所以这条对齐今天主要是"终态那一拍列表可能比写库早"的兜底。续传接上
+         * 之后它就是沉默轮次唯一的理由来源——两者都靠它。
+         */
+        void loadMessages(sessionId);
       };
 
       const handleEvent = (event: SseEvent) => {

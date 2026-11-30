@@ -9,6 +9,7 @@ import { AlertIcon, CheckIcon, PinIcon, RefreshIcon, StopIcon } from './Icons';
 import { PROMPT_DRAWER_ID, PROMPT_ENTRY_LABEL } from './PromptDrawer';
 import { RecallCard, RecallUnavailableCard } from './RecallCard';
 import { VoicePlayer, type VoiceMessageView } from './VoicePlayer';
+import { bubbleText } from '../displayText';
 import { fetchOperatorSpeechText } from '../voiceMessages';
 
 export function OperatorSpeechText({ messageId }: { messageId: string }) {
@@ -800,9 +801,9 @@ export function MessageList({
                     {message.recalledByActor ? '她撤回了这条' : '对方撤回了一条消息'}
                   </span>
                 ) : null}
-                {message.text ? (
+                {bubbleText(message.text) ? (
                   <span className="message__text">
-                    <MediaTokens text={message.text} own={row.own} />
+                    <MediaTokens text={bubbleText(message.text)} own={row.own} />
                   </span>
                 ) : streaming ? (
                   <span className="message__typing" aria-label="正在生成">
