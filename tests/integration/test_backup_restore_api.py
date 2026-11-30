@@ -65,7 +65,10 @@ async def test_owner_import_download_and_queue_restore(
     restore = await client.post(f"{BASE}/jobs", json={"action": "restore", "name": archive["name"]})
     assert restore.status_code == 202, restore.text
     status = await client.get(f"{BASE}/status")
-    assert status.json() == {"available": True, "archives": [archive], "jobs": [restore.json()]}
+    assert status.json() == {
+        "available": True, "archives": [archive], "jobs": [restore.json()],
+        "schedule": {"enabled": False, "hour_utc": 3},
+    }
     assert status.headers["cache-control"] == "no-store"
 
 
@@ -84,3 +87,25 @@ async def test_backup_actions_require_owner_and_active_host(
     response = await client.post(f"{BASE}/jobs", json={"action": "create"})
     assert response.status_code == 503
     assert not list((backup_channel / "jobs").iterdir())
+
+
+async def test_backup_schedule_uses_the_host_jobs_channel(backup_channel, logged_in):
+    from datetime import UTC, datetime
+
+    from ling.backup_restore import lock_backup_jobs, queue_scheduled_backup
+
+    now = datetime(2026, 11, 30, 6, tzinfo=UTC)
+    with lock_backup_jobs(backup_channel):
+        queue_scheduled_backup(backup_channel, now)
+    assert not list((backup_channel / "jobs").glob("*.json"))
+
+    response = await logged_in.client.put(f"{BASE}/schedule", json={"enabled": True, "hour_utc": 6})
+    assert response.status_code == 200
+    with lock_backup_jobs(backup_channel):
+        queue_scheduled_backup(backup_channel, now)
+        queue_scheduled_backup(backup_channel, now)
+    status = (await logged_in.client.get(f"{BASE}/status")).json()
+    assert status["schedule"] == {"enabled": True, "hour_utc": 6}
+    job, = status["jobs"]
+    assert job["id"] == "scheduled-2026-11-30"
+    assert job["action"] == "create" and job["status"] == "queued"

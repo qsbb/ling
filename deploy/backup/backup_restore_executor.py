@@ -15,7 +15,13 @@ from uuid import uuid4
 from deploy.backup.restore_full import BackupError, Stack, create_snapshot, restore_snapshot
 from deploy.cli.ling import LingError
 
-from ling.backup_restore import SUFFIX, backup_path, write_channel_json
+from ling.backup_restore import (
+    SUFFIX,
+    backup_path,
+    lock_backup_jobs,
+    queue_scheduled_backup,
+    write_channel_json,
+)
 
 
 def run_job(stack: Stack, job: Path, archives: Path) -> None:
@@ -79,6 +85,8 @@ def serve(stack: Stack) -> None:
         try:
             while True:
                 write_channel_json(heartbeat, {"status": "ready"})
+                with lock_backup_jobs(channel):
+                    queue_scheduled_backup(channel, datetime.now(UTC))
                 for job in sorted(jobs.glob("*.json"), key=lambda path: path.stat().st_mtime):
                     if json.loads(job.read_text(encoding="utf-8")).get("status") == "queued":
                         run_job(stack, job, archives)

@@ -7,6 +7,9 @@ import json
 import os
 import re
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
@@ -100,3 +103,57 @@ def worker_available(channel: Path) -> bool:
         return time.time() - (channel / "worker.json").stat().st_mtime < 15
     except OSError:
         return False
+
+
+def backup_schedule(channel: Path) -> dict[str, Any]:
+    try:
+        data = json.loads((channel / "schedule.json").read_text(encoding="utf-8"))
+        hour = data.get("hour_utc")
+        if type(hour) is int and 0 <= hour <= 23:
+            return {"enabled": data.get("enabled") is True, "hour_utc": hour}
+    except (OSError, ValueError, AttributeError):
+        pass
+    return {"enabled": False, "hour_utc": 3}
+
+
+@contextmanager
+def lock_backup_jobs(channel: Path) -> Iterator[None]:
+    import fcntl
+
+    path = channel / ".backup-jobs.lock"
+    flags = os.O_CLOEXEC | os.O_NOFOLLOW
+    try:
+        fd = os.open(path, flags | os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o660)
+    except FileExistsError:
+        # flock permits read-only descriptors on local filesystems. This also lets
+        # either the host worker or the API adopt a lock created with a strict umask.
+        fd = os.open(path, flags | os.O_RDONLY)
+    else:
+        os.fchmod(fd, 0o660)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def queue_scheduled_backup(channel: Path, now: datetime) -> None:
+    schedule = backup_schedule(channel)
+    moment = now.astimezone(UTC)
+    if not schedule["enabled"] or moment.hour != schedule["hour_utc"]:
+        return
+    directory = channel / "jobs"
+    job_id = f"scheduled-{moment.date().isoformat()}"
+    job = directory / f"{job_id}.json"
+    if job.exists():
+        return
+    for path in directory.glob("*.json"):
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(record, dict) and record.get("status") in {"queued", "running"}:
+            return
+    write_channel_json(job, {
+        "id": job_id, "action": "create", "name": None, "status": "queued",
+    })

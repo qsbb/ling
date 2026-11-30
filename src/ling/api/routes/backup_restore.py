@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
 from ling.api.deps import SettingsDep
@@ -22,6 +22,8 @@ from ling.backup_restore import (
     BackupError,
     backup_details,
     backup_path,
+    backup_schedule,
+    lock_backup_jobs,
     worker_available,
     write_channel_json,
 )
@@ -72,6 +74,13 @@ class BackupJob(BaseModel):
     name: str | None = None
 
 
+class BackupSchedule(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    enabled: bool
+    hour_utc: int = Field(ge=0, le=23)
+
+
 @router.get("/backup-restore/status")
 async def backup_status(auth: OwnerAuth, settings: SettingsDep, response: Response) -> dict[str, Any]:
     response.headers["Cache-Control"] = "no-store"
@@ -80,7 +89,22 @@ async def backup_status(auth: OwnerAuth, settings: SettingsDep, response: Respon
         "available": worker_available(channel),
         "archives": await run_in_threadpool(_archives, channel),
         "jobs": await run_in_threadpool(_jobs, channel),
+        "schedule": backup_schedule(channel),
     }
+
+
+@router.put("/backup-restore/schedule")
+async def update_schedule(body: BackupSchedule, auth: OwnerWrite, settings: SettingsDep) -> dict[str, Any]:
+    channel = _channel(settings)
+    _require_worker(channel)
+    schedule = body.model_dump()
+
+    def save() -> None:
+        with lock_backup_jobs(channel):
+            write_channel_json(channel / "schedule.json", schedule)
+
+    await run_in_threadpool(save)
+    return {"schedule": schedule}
 
 
 @router.get("/backup-restore/archives/{name}")
@@ -132,8 +156,12 @@ async def queue_job(body: BackupJob, auth: OwnerWrite, settings: SettingsDep) ->
             backup_path(channel / "archives", body.name)
         except BackupError as exc:
             raise invalid(str(exc)) from exc
-    if any(job.get("status") in {"queued", "running"} for job in _jobs(channel)):
-        raise LingError(ErrorCode.conflict, "已有备份任务正在处理", status_code=409)
-    request = {"id": uuid4().hex, "action": body.action, "name": body.name, "status": "queued"}
-    write_channel_json(channel / "jobs" / f"{request['id']}.json", request)
-    return request
+    def enqueue() -> dict[str, Any]:
+        with lock_backup_jobs(channel):
+            if any(job.get("status") in {"queued", "running"} for job in _jobs(channel)):
+                raise LingError(ErrorCode.conflict, "已有备份任务正在处理", status_code=409)
+            job = {"id": uuid4().hex, "action": body.action, "name": body.name, "status": "queued"}
+            write_channel_json(channel / "jobs" / f"{job['id']}.json", job)
+            return job
+
+    return await run_in_threadpool(enqueue)
