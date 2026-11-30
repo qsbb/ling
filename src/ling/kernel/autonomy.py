@@ -546,6 +546,55 @@ class ReplySilenceResolution:
     reason: str = "ok"
 
 
+_AIR_GUARD_REASONS = {
+    "polite_closure_loop": "客套已经收尾，不再接话",
+    "bot_ping_pong": "像是几个机器人在互相接话，先停下",
+}
+
+_shared_air_guard: AirGuard | None = None
+
+
+def shared_air_guard() -> AirGuard:
+    """进程内共享的 AirGuard（按窗口分桶，零 LLM）。
+
+    为什么是进程级单例：客套闭环要看**同一窗口里连续几句**，每次决策新建
+    一个就永远只看得到一句。多实例部署时各进程各看一份——漏判只会退回
+    "照常决策"，不会误杀（fail-open）。
+    """
+    global _shared_air_guard
+    if _shared_air_guard is None:
+        _shared_air_guard = AirGuard()
+    return _shared_air_guard
+
+
+def record_actor_utterance(
+    window_id: str,
+    text: str,
+    *,
+    actor_id: str,
+    guard: AirGuard | None = None,
+    timestamp_ms: int | None = None,
+) -> None:
+    """把她**真的发出去**的话记进 AirGuard。
+
+    客套闭环的判据是"连续几句告别/应答、来自至少两个说话人"。只记入站
+    消息时说话人永远只有对方一个，"晚安→晚安～→嗯"这种收尾永远凑不齐，
+    守卫等于没有。只在投递确认之后调用：没发出去的话对方没看见，不算一句。
+    """
+    if not window_id or not text.strip():
+        return
+    try:
+        (guard or shared_air_guard()).observe(
+            window_id,
+            text,
+            speaker_id=f"actor:{actor_id}",
+            is_bot=True,
+            timestamp_ms=int(time.time() * 1000) if timestamp_ms is None else int(timestamp_ms),
+        )
+    except Exception as exc:  # noqa: BLE001 - 守卫记账失败不影响投递结果
+        logger.debug("AirGuard 记录本方发言降级: %s", type(exc).__name__)
+
+
 def evaluate_runtime_social_guards(
     ctx: DecisionContext,
     *,
@@ -577,7 +626,9 @@ def evaluate_runtime_social_guards(
             if not decision.allow:
                 return TurnChoice(
                     respond=False,
-                    reason=f"AirGuard 熔断：{decision.reason}",
+                    # reason 会落到消息的 handled_reason、出现在控制台里，写人话；
+                    # 受控枚举留在 skip_code。
+                    reason=_AIR_GUARD_REASONS.get(decision.reason, "这几句已经收尾，不再接话"),
                     model_status=ModelStatus.not_asked,
                     baseline="silence",
                     baseline_hard=True,
@@ -654,8 +705,10 @@ __all__ = [
     "evaluate_runtime_social_guards",
     "is_explicit_silence",
     "make_persona_reader",
+    "record_actor_utterance",
     "resolve_reply_silence",
     "scenario_key_for",
+    "shared_air_guard",
     "strip_silence_marker",
 ]
 

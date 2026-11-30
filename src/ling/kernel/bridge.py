@@ -47,7 +47,9 @@ from ling.kernel.autonomy import (
     _looks_urgent,
     make_persona_reader,
     make_situation_reader,
+    record_actor_utterance,
     scenario_key_for,
+    shared_air_guard,
 )
 from ling.kernel.decision import DecisionContext, classify_text
 from ling.kernel.turn import describe_turn_failure
@@ -1178,6 +1180,9 @@ class InboundBridge:
             turn_id=turn.id,
             group_max_parts=window.group_reply_max_parts,
         )
+        if delivery.parts_sent > 0:
+            # 对方真的看见了，这一句才算进客套闭环的判据（看的是双方）。
+            record_actor_utterance(window.id, reply_text, actor_id=self._actor_id)
         delivered = delivery.delivered
         if turn_result.quote_dropped:
             emit_event(
@@ -2012,7 +2017,16 @@ class InboundBridge:
             persona_reader=make_persona_reader(
                 self._session, persona_id=persona_id, scenario=scenario_key_for(ctx)
             ),
-        ).choose(ctx, text=text)
+        ).choose(
+            ctx,
+            text=text,
+            # 零 LLM 客套闭环熔断：同一窗口的连续几句由进程级守卫记着，
+            # 她自己发出去的话在投递确认后由 `record_actor_utterance` 补进来。
+            air_guard=shared_air_guard(),
+            window_id=window.id,
+            speaker_id=subject_id,
+            is_bot_speaker=False,
+        )
 
     async def _recent_actor_turns(self, window_id: str) -> int:
         """该窗口近期机器人已发言次数（防刷屏用）。
