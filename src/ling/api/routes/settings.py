@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
 import time
 import wave
+from dataclasses import replace
 from typing import Literal
 
 import httpx
@@ -30,6 +32,7 @@ from ling.ports.config import (
     MAX_INJECTED_MEMORIES,
     BindingMode,
     EffectiveConfig,
+    ProfileBinding,
     ResolutionSource,
     ResolvedProfile,
     VoiceWillingness,
@@ -38,6 +41,7 @@ from ling.ports.model import (
     SLOT_HINTS,
     SLOT_LABELS,
     SLOT_ORDER,
+    ModelCapability,
     ProbeResult,
     ProviderKind,
     provider_capabilities,
@@ -1892,6 +1896,8 @@ async def probe_provider_model(
     auth: OwnerWriteAction,
     config: ConfigDep,
     router_: RouterDep,
+    session: DbSession,
+    settings: SettingsDep,
 ) -> dict[str, object]:
     effective = await config.effective()
     provider = effective.providers.get(provider_id)
@@ -1905,8 +1911,19 @@ async def probe_provider_model(
         ProviderKind.siliconflow_asr.value,
     }:
         result = await _probe_asr_model(provider, model_id, config)
+    elif capabilities := (
+        provider_capabilities(provider.kind)
+        & {ModelCapability.embed, ModelCapability.rerank, ModelCapability.tts}
+    ):
+        result = await _probe_specialized_model(
+            effective, provider_id, model_id, next(iter(capabilities)), config, session, settings,
+        )
     else:
-        result = await router_.probe_model(effective, provider_id, model_id)
+        try:
+            async with asyncio.timeout(20):
+                result = await router_.probe_model(effective, provider_id, model_id)
+        except TimeoutError:
+            result = ProbeResult(ok=False, detail="模型连接检查超时", latency_ms=20_000)
     return {
         "provider_id": provider_id,
         "model_id": model_id,
@@ -1916,6 +1933,76 @@ async def probe_provider_model(
         "models": result.models,
         "checked_at": utcnow().isoformat(),
     }
+
+
+async def _probe_specialized_model(
+    effective: EffectiveConfig,
+    provider_id: str,
+    model_id: str,
+    capability: ModelCapability,
+    config: ConfigDep,
+    session: AsyncSession,
+    settings: SettingsDep,
+) -> ProbeResult:
+    from ling.capabilities.voice_reply import VoiceReplyService
+    from ling.domains.memory.providers import build_embedding, build_reranker
+    from ling.ports.speech import SpeechCall, TtsChunk, TtsEnd, TtsRequest
+
+    profiles = {
+        ModelCapability.embed: "memory.embed",
+        ModelCapability.rerank: "memory.rerank",
+        ModelCapability.tts: "speech.tts",
+    }
+    profile = profiles[capability]
+    snapshot = replace(effective, profiles={
+        **effective.profiles, profile: ProfileBinding(profile, provider_id, model_id),
+    })
+    secret = await config.read_secret(provider_id)
+    if not secret:
+        return ProbeResult(ok=False, detail="供应商尚未保存密钥")
+
+    def read_secret(requested: str) -> str | None:
+        return secret if requested == provider_id else None
+
+    async def read_tts_secret(requested: str) -> str | None:
+        return read_secret(requested)
+
+    started = time.monotonic()
+    ok = False
+    try:
+        async with asyncio.timeout(20):
+            if capability is ModelCapability.embed:
+                embedder = build_embedding(snapshot, secret_reader=read_secret)
+                ok = bool(embedder is not None and await embedder.embed(["连接测试"]))
+            elif capability is ModelCapability.rerank:
+                ranker = build_reranker(snapshot, secret_reader=read_secret)
+                ok = bool(ranker is not None and await ranker.rerank(
+                    "晴天", ["天气晴朗", "音乐演出"], top_n=1,
+                ))
+            else:
+                prepared = await VoiceReplyService(session, settings=settings).prepare(
+                    snapshot, secret_reader=read_tts_secret,
+                )
+                if prepared is None or prepared.provider_id != provider_id or prepared.model_id != model_id:
+                    return ProbeResult(ok=False, detail="请配置与该语音供应商匹配的角色音色")
+                call = SpeechCall("provider-tts-probe", "probe", "settings", None, snapshot.revision)
+                has_audio = False
+                async for event in prepared.provider.synthesize(
+                    TtsRequest(model_id, "你好", prepared.voice, "wav"), call=call,
+                ):
+                    if isinstance(event, TtsChunk):
+                        has_audio = has_audio or bool(event.audio)
+                    elif isinstance(event, TtsEnd):
+                        ok = has_audio
+    except Exception as exc:
+        return ProbeResult(
+            ok=False, detail=f"模型请求失败（{type(exc).__name__}）",
+            latency_ms=int((time.monotonic() - started) * 1000),
+        )
+    return ProbeResult(
+        ok=ok, detail="模型已成功响应" if ok else "模型未返回有效结果",
+        latency_ms=int((time.monotonic() - started) * 1000),
+    )
 
 
 async def _probe_asr_catalog(provider, config) -> ProbeResult:
@@ -2030,7 +2117,7 @@ async def _probe_asr_model(provider, model_id: str, config) -> ProbeResult:
             )
         return ProbeResult(
             ok=False,
-            detail=f"模型识别测试失败：{exc.message}",
+            detail=f"模型识别测试失败（{exc.kind.value}）",
             latency_ms=int((time.monotonic() - started) * 1000),
         )
 
