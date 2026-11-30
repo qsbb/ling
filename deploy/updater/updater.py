@@ -303,6 +303,7 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -325,6 +326,7 @@ PROTOCOL = 1
 REQUEST_SCHEMA = 1
 STATUS_SCHEMA = 1
 TASK_SCHEMA = 1
+INSTALL_REQUEST_TTL_SECONDS = 15 * 60
 
 REQUEST_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 # 这些路径只用于以官方摘要预取；版本发现与最终部署仍使用官方仓库。
@@ -353,6 +355,7 @@ REQUEST_REQUIRED = (
     "expected_current_digest",
     "expected_current_commit",
     "operator_confirmed",
+    "created_at",
 )
 
 # ---------------------------------------------------------------- 刷新请求协议
@@ -1301,6 +1304,19 @@ def load_request(path: Path) -> dict[str, Any]:
     if data.get("download_source", "direct") not in DOWNLOAD_SOURCES:
         raise UpdaterError(
             EXIT_REJECTED, "request_rejected", "prepare", "下载方式不受支持"
+        )
+    stamp = data["created_at"]
+    try:
+        created = datetime.fromisoformat(stamp) if isinstance(stamp, str) else None
+    except ValueError:
+        created = None
+    if created is None or created.tzinfo is None:
+        raise UpdaterError(EXIT_REJECTED, "request_rejected", "prepare", "更新请求时间格式无效")
+    age = (datetime.now(UTC) - created).total_seconds()
+    if not -60 <= age <= INSTALL_REQUEST_TTL_SECONDS:
+        raise UpdaterError(
+            EXIT_REJECTED, "request_rejected", "prepare", "更新确认已过期或时钟不同步",
+            ["回网页重新检查并确认更新。"],
         )
     return data
 

@@ -1346,7 +1346,7 @@ def write_request(
         "expected_current_digest": expected,
         "expected_current_commit": commit,
         "operator_confirmed": operator,
-        "created_at": T0,
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
     payload.update(extra or {})
     for key in drop:
@@ -2077,6 +2077,15 @@ def test_invalid_expected_current_values_are_rejected(ws: Workspace) -> None:
     write_request(ws, request_id=REQUEST_ID_B, commit="f" * 39)
     result = run_updater(ws)
     assert result.returncode == 2, result.stderr
+    assert mutating_calls(ws) == []
+
+
+def test_expired_install_request_does_not_reach_docker(ws: Workspace) -> None:
+    expired = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 1800))
+    write_request(ws, extra={"created_at": expired})
+    result = run_updater(ws)
+    assert result.returncode == 2, result.stderr
+    assert "已过期" in result.stderr
     assert mutating_calls(ws) == []
 
 
