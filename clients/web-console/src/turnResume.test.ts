@@ -10,14 +10,18 @@
  * - 404/403 立即放弃，网络错误才重试；取消必须以 `StreamAbortError` 结束；
  * - 终态拼装：回复取**本轮**最新的 actor 消息；没有回复且没有正文时，
  *   沉默理由取用户消息上的 `handled_reason`。
+ * - 单次请求卡住（迟迟不回响应头）也要按时结束：只靠总时限 → 永远等在那一次请求上；
+ * - 断线错过 `turn.deferred` 时按"她说等会儿再回"收尾：一律当沉默 → 显示「她这次没有开口」。
  */
 import { describe, expect, it } from 'vitest';
 import { StreamAbortError } from './sse';
 import {
   applyResumeEvent,
   buildRecoveredFinal,
+  DEFERRED_FALLBACK_REASON,
   followTurnResume,
   initialResumeProgress,
+  ResumeRequestTimeoutError,
   type ResumeProgress,
 } from './turnResume';
 import type { ChatMessage, SseEvent } from './types';
@@ -210,6 +214,56 @@ describe('followTurnResume', () => {
     if (outcome.kind === 'gave_up') expect(outcome.reason).toBe('deadline');
   });
 
+  it('单次请求迟迟不回响应头：按超时计一次失败，连续超时到上限后放弃，不会一直挂着', async () => {
+    // 必须失败于：直接 await fetchResume、没有单次超时——这条用例会永远等在第一次请求上。
+    const seen: AbortSignal[] = [];
+    const outcome = await followTurnResume({
+      fetchResume: (_since, _attempt, signal) => {
+        seen.push(signal);
+        return new Promise<Response>(() => undefined); // 永不返回，也不理会信号
+      },
+      signal: new AbortController().signal,
+      initialText: '已有',
+      maxConsecutiveErrors: 3,
+      requestTimeoutMs: 30_000,
+      setTimer: (callback) => {
+        queueMicrotask(callback); // 立刻"到点"
+        return 0;
+      },
+      clearTimer: () => undefined,
+      sleep: noSleep,
+    });
+    expect(outcome.kind).toBe('gave_up');
+    if (outcome.kind === 'gave_up') {
+      expect(outcome.reason).toBe('errors');
+      expect(outcome.error).toBeInstanceOf(ResumeRequestTimeoutError);
+    }
+    expect(outcome.progress.text).toBe('已有');
+    expect(seen).toHaveLength(3);
+    // 超时要真的中止那一次请求，而不是丢下它继续占着连接。
+    expect(seen.every((signal) => signal.aborted)).toBe(true);
+  });
+
+  it('请求卡住时被外部取消：以 StreamAbortError 结束，不算一次失败', async () => {
+    // 必须失败于：把外部取消也当成超时/网络错误继续重试。
+    const controller = new AbortController();
+    let count = 0;
+    const pending = followTurnResume({
+      fetchResume: () => {
+        count += 1;
+        queueMicrotask(() => controller.abort());
+        return new Promise<Response>(() => undefined);
+      },
+      signal: controller.signal,
+      initialText: '',
+      setTimer: () => 0, // 永不到点
+      clearTimer: () => undefined,
+      sleep: noSleep,
+    });
+    await expect(pending).rejects.toBeInstanceOf(StreamAbortError);
+    expect(count).toBe(1);
+  });
+
   it('取消时以 StreamAbortError 结束', async () => {
     const controller = new AbortController();
     const pending = followTurnResume({
@@ -262,6 +316,29 @@ describe('buildRecoveredFinal', () => {
     expect(recovered.data.message).toBeNull();
     expect(recovered.data.decision).toBe('silence');
     expect(recovered.data.decision_reason).toBe('此刻在休息，这条先放着');
+  });
+
+  it('断线错过 turn.deferred：按"她说等会儿再回"收尾，不落到沉默的默认说法', () => {
+    // 必须失败于：完成、无正文、无回复一律只认 ignored 的理由——deferred 拿不到理由，
+    // 终态处理给出默认的「她这次没有开口」。
+    const page = [
+      message({
+        message_id: 'user',
+        role: 'user',
+        text: '在吗',
+        handled_as: 'deferred',
+        handled_reason: '她选择过一会儿再回',
+      }),
+    ];
+    const recovered = buildRecoveredFinal(TURN_ID, finishedProgress('completed', ''), page);
+    expect(recovered.eventName).toBe('turn.completed');
+    expect(recovered.data.message).toBeNull();
+    expect(recovered.data.decision_reason).toBe('她选择过一会儿再回');
+
+    const withoutReason = [message({ message_id: 'user', role: 'user', handled_as: 'deferred' })];
+    expect(
+      buildRecoveredFinal(TURN_ID, finishedProgress('completed', ''), withoutReason).data.decision_reason,
+    ).toBe(DEFERRED_FALLBACK_REASON);
   });
 
   it('完成、页里还没有回复但续传拿到了正文：不判沉默，正文交给终态处理', () => {

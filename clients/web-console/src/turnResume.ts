@@ -115,11 +115,82 @@ export interface FollowOptions {
   /** 总等待上限：与服务端片段日志的保留期（10 分钟）同量级。 */
   deadlineMs?: number;
   idleMs?: number;
+  /**
+   * 单次续传等响应头的上限（毫秒）。`idleMs` 只在拿到响应之后才开始计时，
+   * 网关迟迟不回响应头时，没有这道上限就会一直等下去，总时限也检查不到。
+   */
+  requestTimeoutMs?: number;
   now?: () => number;
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
+  /** 测试注入用的计时器；默认 `setTimeout` / `clearTimeout`。 */
+  setTimer?: (callback: () => void, ms: number) => unknown;
+  clearTimer?: (handle: unknown) => void;
 }
 
 export const RESUME_DELAYS_MS: readonly number[] = [600, 1_200, 2_000, 3_000];
+export const RESUME_REQUEST_TIMEOUT_MS = 30_000;
+
+/** 单次续传在 `requestTimeoutMs` 内没拿到响应：按一次网络错误计，不是取消。 */
+export class ResumeRequestTimeoutError extends Error {
+  constructor(ms: number) {
+    super(`续传请求 ${ms} ms 内没有响应`);
+    this.name = 'ResumeRequestTimeoutError';
+  }
+}
+
+/**
+ * 发一次续传请求，等响应头最多 `timeoutMs`。
+ *
+ * - 超时：中止这一次请求，以 `ResumeRequestTimeoutError` 结束（计入连续失败）；
+ * - 外部取消：中止这一次请求，以 `StreamAbortError` 结束（与实时流的取消语义一致）。
+ *
+ * 用竞速而不是只靠 `AbortSignal`：调用方的 `fetchResume` 不一定理会信号，
+ * 不理会时也必须按时返回。拿到响应之后的读流由 `consumeSse` 按外部信号取消。
+ */
+function requestWithTimeout(
+  start: (signal: AbortSignal) => Promise<Response>,
+  outer: AbortSignal,
+  timeoutMs: number,
+  setTimer: (callback: () => void, ms: number) => unknown,
+  clearTimer: (handle: unknown) => void,
+): Promise<Response> {
+  return new Promise<Response>((resolve, reject) => {
+    if (outer.aborted) {
+      reject(new StreamAbortError());
+      return;
+    }
+    const inner = new AbortController();
+    let settled = false;
+    let handle: unknown = null;
+    const settle = (finish: () => void) => {
+      if (settled) return;
+      settled = true;
+      if (handle !== null) clearTimer(handle);
+      outer.removeEventListener('abort', onAbort);
+      finish();
+    };
+    const onAbort = () => {
+      inner.abort();
+      settle(() => reject(new StreamAbortError()));
+    };
+    outer.addEventListener('abort', onAbort, { once: true });
+    handle = setTimer(() => {
+      inner.abort();
+      settle(() => reject(new ResumeRequestTimeoutError(timeoutMs)));
+    }, timeoutMs);
+    let pending: Promise<Response>;
+    try {
+      pending = start(inner.signal);
+    } catch (error) {
+      settle(() => reject(error));
+      return;
+    }
+    pending.then(
+      (response) => settle(() => resolve(response)),
+      (error: unknown) => settle(() => reject(error)),
+    );
+  });
+}
 
 function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -164,8 +235,11 @@ export async function followTurnResume(options: FollowOptions): Promise<FollowOu
     maxConsecutiveErrors = 3,
     deadlineMs = 10 * 60_000,
     idleMs = 0,
+    requestTimeoutMs = RESUME_REQUEST_TIMEOUT_MS,
     now = () => Date.now(),
     sleep = abortableSleep,
+    setTimer = (callback: () => void, ms: number): unknown => setTimeout(callback, ms),
+    clearTimer = (handle: unknown) => clearTimeout(handle as ReturnType<typeof setTimeout>),
   } = options;
   let progress = initialResumeProgress(options.initialText);
   const startedAt = now();
@@ -174,7 +248,14 @@ export async function followTurnResume(options: FollowOptions): Promise<FollowOu
   for (let round = 0; ; round += 1) {
     if (signal.aborted) throw new StreamAbortError();
     try {
-      const response = await fetchResume(progress.cursor, progress.attempt, signal);
+      const { cursor, attempt } = progress;
+      const response = await requestWithTimeout(
+        (requestSignal) => fetchResume(cursor, attempt, requestSignal),
+        signal,
+        requestTimeoutMs,
+        setTimer,
+        clearTimer,
+      );
       await consumeSse(
         response,
         (event) => {
@@ -204,6 +285,9 @@ export async function followTurnResume(options: FollowOptions): Promise<FollowOu
     await sleep(delay, signal);
   }
 }
+
+/** 用户消息标了 `deferred` 却没带理由时的说法（与服务端写入的理由同义）。 */
+export const DEFERRED_FALLBACK_REASON = '她说等会儿再回';
 
 export interface RecoveredFinal {
   eventName: 'turn.completed' | 'turn.stopped' | 'turn.failed';
@@ -240,10 +324,15 @@ export function buildRecoveredFinal(
   };
   if (actor === null) data.text = progress.text;
   if (eventName === 'turn.completed' && actor === null && !progress.text.trim()) {
-    // 完成了、没有正文、也没有落库的回复：这一轮是她选择不回。
-    // 理由以用户消息上的处置为准；拿不到时由终态处理给默认说法。
+    // 完成了、没有正文、也没有落库的回复：这一轮是她选择不回，或者她说了
+    // 过一会儿再回。两者都不留空气泡、把说明挂到用户消息上（处置同沉默），
+    // 区别只在说法——理由以用户消息上的处置为准。
     data.decision = 'silence';
-    if (user?.handled_as === 'ignored' && user.handled_reason) {
+    if (user?.handled_as === 'deferred') {
+      // 断线错过了 `turn.deferred` 事件：不能落到沉默的默认说法「她这次没有开口」，
+      // 那会让人以为她不想理人，而她其实说了会回。
+      data.decision_reason = user.handled_reason || DEFERRED_FALLBACK_REASON;
+    } else if (user?.handled_as === 'ignored' && user.handled_reason) {
       data.decision_reason = user.handled_reason;
     }
   }
