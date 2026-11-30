@@ -1137,6 +1137,10 @@ export function useChat(
         } catch {
           page = null;
         }
+        // 等消息页期间本轮可能已被中止（停止兜底到点、切会话）。`owned()` 只核对会话，
+        // 拦不住：停止兜底后同一会话里可能已经发出了新一轮，迟到的终态会覆盖已停止的
+        // 气泡、清掉新一轮的 activeTurn。按取消收尾，调用方对它什么都不做。
+        if (controller.signal.aborted) throw new StreamAbortError();
         // 拿不到权威页、又没有正文：分不清"她没回"和"语音回复"，交还给原路径。
         if (page === null && !accumulated) return false;
         const recovered = buildRecoveredFinal(resumeTurnId, outcome.progress, page ?? []);
