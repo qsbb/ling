@@ -9,18 +9,16 @@
 
 from __future__ import annotations
 
-import contextlib
 import json
-import os
-import tempfile
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from uuid import uuid4
 
 from ling.capabilities.platform_matrix import get_platform_capabilities
+from ling.infra.json_store import atomic_write_json, lock_json
 
 CREATIVE_DRAFTS_FILENAME = "creative_drafts.json"
 
@@ -52,6 +50,9 @@ class CreativeDraft:
     target_channel: str | None = None
     note: str = ""
     created_at: str = ""
+    generation_state: str = "none"
+    generation_error: str | None = None
+    recipe_metadata: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -76,24 +77,10 @@ class CreativeDraft:
             target_channel=str(raw_ch) if raw_ch is not None and str(raw_ch).strip() else None,
             note=str(data.get("note") or ""),
             created_at=str(data.get("created_at") or ""),
+            generation_state=str(data.get("generation_state") or "none"),
+            generation_error=data.get("generation_error"),
+            recipe_metadata=dict(data.get("recipe_metadata") or {}),
         )
-
-
-def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, ensure_ascii=False, indent=2)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, path)
-    except Exception:
-        with contextlib.suppress(OSError):
-            tmp_path.unlink(missing_ok=True)
-        raise
 
 
 class CreativeStudioStore:
@@ -131,7 +118,7 @@ class CreativeStudioStore:
             "version": 1,
             "drafts": [draft.to_dict() for draft in drafts],
         }
-        _atomic_write_json(self._path, payload)
+        atomic_write_json(self._path, payload)
 
     def list_drafts(self) -> list[CreativeDraft]:
         """按创建时间倒序返回全部草稿。"""
@@ -178,9 +165,10 @@ class CreativeStudioStore:
             note="",
             created_at=datetime.now(UTC).isoformat(),
         )
-        drafts = self._load_all()
-        drafts.append(draft)
-        self._save_all(drafts)
+        with lock_json(self._path):
+            drafts = self._load_all()
+            drafts.append(draft)
+            self._save_all(drafts)
         return draft
 
     def update_draft(
@@ -203,36 +191,56 @@ class CreativeStudioStore:
                 f"不支持的草稿状态：{state!r}，允许值为 {', '.join(VALID_CREATIVE_STATES)}"
             )
 
-        drafts = self._load_all()
-        updated_record: CreativeDraft | None = None
-        new_drafts: list[CreativeDraft] = []
-        for draft in drafts:
-            if draft.draft_id != target:
-                new_drafts.append(draft)
-                continue
-            updated_record = CreativeDraft(
-                draft_id=draft.draft_id,
-                kind=draft.kind,
-                caption=caption.strip()[:1000] if caption is not None else draft.caption,
-                image_prompt=(
-                    image_prompt.strip()[:2000] if image_prompt is not None else draft.image_prompt
-                ),
-                image_url=image_url if image_url is not None else draft.image_url,
-                state=state if state is not None else draft.state,  # type: ignore[arg-type]
-                target_channel=(
-                    target_channel.strip().lower()
-                    if target_channel is not None and target_channel.strip()
-                    else draft.target_channel
-                ),
-                note=note if note is not None else draft.note,
-                created_at=draft.created_at,
-            )
-            new_drafts.append(updated_record)
+        with lock_json(self._path):
+            drafts = self._load_all()
+            for index, draft in enumerate(drafts):
+                if draft.draft_id != target:
+                    continue
+                updated = replace(
+                    draft,
+                    caption=caption.strip()[:1000] if caption is not None else draft.caption,
+                    image_prompt=image_prompt.strip()[:2000] if image_prompt is not None else draft.image_prompt,
+                    image_url=image_url if image_url is not None else draft.image_url,
+                    state=cast(CreativeState, state) if state is not None else draft.state,
+                    target_channel=(target_channel or "").strip().lower() or draft.target_channel,
+                    note=note if note is not None else draft.note,
+                )
+                drafts[index] = updated
+                self._save_all(drafts)
+                return updated
+        return None
 
-        if updated_record is None:
-            return None
-        self._save_all(new_drafts)
-        return updated_record
+    def claim_generation(self, draft_id: str) -> tuple[CreativeDraft | None, bool]:
+        with lock_json(self._path):
+            drafts = self._load_all()
+            for index, draft in enumerate(drafts):
+                if draft.draft_id != draft_id:
+                    continue
+                if draft.image_url or draft.generation_state not in {"none", "rejected"}:
+                    return draft, False
+                updated = replace(draft, generation_state="running", generation_error=None)
+                drafts[index] = updated
+                self._save_all(drafts)
+                return updated, True
+        return None, False
+
+    def finish_generation(
+        self, draft_id: str, *, status: str, error: str | None,
+        image_url: str | None, recipe: dict[str, Any],
+    ) -> CreativeDraft:
+        with lock_json(self._path):
+            drafts = self._load_all()
+            for index, draft in enumerate(drafts):
+                if draft.draft_id != draft_id:
+                    continue
+                updated = replace(
+                    draft, generation_state=status, generation_error=error,
+                    image_url=image_url or draft.image_url, recipe_metadata=recipe,
+                )
+                drafts[index] = updated
+                self._save_all(drafts)
+                return updated
+        raise KeyError(draft_id)
 
 
 def plan_share_delivery(
