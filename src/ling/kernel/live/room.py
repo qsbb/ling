@@ -6,6 +6,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.identity.service import IdentityService, normalize_display_name
+from ling.domains.world.danmaku_digest import DanmakuItem, fold_danmaku_digest
 from ling.infra.models import (
     ConnectorInstance,
     LiveSessionRow,
@@ -23,6 +24,7 @@ MAX_WAITING = 8
 MAX_RECENT_IDS = 512
 MAX_VIEWERS = 40
 MAX_HISTORY = 8
+MAX_DIGEST_COMMENTS = 64
 LIGHT_COMMENTS = {"你好", "来了", "哈哈", "哈哈哈", "贴贴", "晚安", "6", "666"}
 
 
@@ -187,6 +189,11 @@ def receive_event(run: LiveSessionRow, event: CustomEvent, *, now: datetime) -> 
         counts = dict(runtime.get("counts", {}))
         counts[event.kind] = counts.get(event.kind, 0) + 1
         runtime["counts"] = counts
+        if event.kind == "comment" and event.text:
+            runtime["digest_comments"] = [
+                *_fresh_digest_comments(runtime, now),
+                {"at": event.occurred_at.timestamp(), "text": event.text[:200]},
+            ][-MAX_DIGEST_COMMENTS:]
         if event.kind == "comment" and event.text and event.text.strip(" !！。~～") not in LIGHT_COMMENTS:
             queue = fresh_comments(runtime, now)
             account = event.sender.id if event.sender else None
@@ -212,6 +219,11 @@ def receive_event(run: LiveSessionRow, event: CustomEvent, *, now: datetime) -> 
 def fresh_comments(runtime: dict, now: datetime) -> list[dict]:
     cutoff = now - timedelta(seconds=30)
     return [item for item in runtime.get("queue", []) if datetime.fromisoformat(item["at"]) >= cutoff]
+
+
+def _fresh_digest_comments(runtime: dict, now: datetime) -> list[dict]:
+    cutoff = now.timestamp() - 30
+    return [item for item in runtime.get("digest_comments", []) if cutoff <= item["at"]]
 
 
 async def save_viewer(
@@ -301,6 +313,8 @@ def next_speech(session: AsyncSession, run: LiveSessionRow, *, now: datetime) ->
 
     queue = fresh_comments(runtime, now)
     runtime["queue"] = queue
+    samples = _fresh_digest_comments(runtime, now)
+    runtime["digest_comments"] = samples
     host = runtime.get("role", "host") == "host"
     elapsed = datetime.fromisoformat(runtime.get("next_host_at") or run.created_at.isoformat()) <= now
     host_due = host and runtime["mode"] == "broadcast" and runtime["topic"] and elapsed
@@ -325,6 +339,12 @@ def next_speech(session: AsyncSession, run: LiveSessionRow, *, now: datetime) ->
             "id": speech_id, "phase": "generating", "comment": comment,
             "expires_at": (now + timedelta(seconds=40)).isoformat(),
         }
+        if not cue and len(samples) >= 3:
+            origin = run.created_at.timestamp()
+            runtime["speech"]["danmaku_digest"] = fold_danmaku_digest(
+                [DanmakuItem(item["at"] - origin, item["text"]) for item in samples],
+                max_chars=240,
+            )
         session.add(OutboxEvent(
             id=new_id("evt"), topic="livestream.speech",
             payload={"session_id": run.id, "speech_id": speech_id},

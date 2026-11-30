@@ -1,4 +1,5 @@
 import io
+import json
 import wave
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -245,7 +246,20 @@ async def test_only_played_viewers_belong_to_room_memory(logged_in, monkeypatch)
             return order["speech_id"]
 
         run_id = await open_preview()
+        for index in range(3):
+            sample = await source.post(f"{SOURCE}/events", json=comment(
+                run_id, event_id=f"digest-{index}", text="期待管弦乐主题",
+                sender={"id": "digest-viewer", "name": "摘要测试观众"},
+            ))
+            assert sample.json()["status"] == "accepted"
+        # Replace the viewer's pending slot while leaving their prior comments in the digest.
+        await source.post(f"{SOURCE}/events", json=comment(
+            run_id, event_id="digest-replacement", sender={"id": "digest-viewer"},
+        ))
         speech_id = await reply(run_id, comment(run_id))
+        public_prompt = json.loads(prompts[-1])
+        assert "期待管弦乐主题 ×3" in public_prompt["近期公开弹幕摘要"]
+        assert "digest-viewer" not in prompts[-1]
         remember = f"{RUNS}/{run_id}/viewers"
         body = {"account_ref": "first-id", "note": "常问电影配乐", "merge_into": env.subject_id}
         assert (await env.client.put(remember, json=body)).status_code == 404
@@ -260,6 +274,7 @@ async def test_only_played_viewers_belong_to_room_memory(logged_in, monkeypatch)
             "id": "first-id", "name": "改名后的观众",
         }))
         assert "改名后的观众" in prompts[-1]
+        assert "近期公开弹幕摘要" not in json.loads(prompts[-1])
         assert "常问电影配乐" in prompts[-1]
         assert "不得进直播模型的私聊哨兵" not in prompts[-1]
         async with session_scope() as db:

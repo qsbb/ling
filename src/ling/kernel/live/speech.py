@@ -78,6 +78,8 @@ async def build_speech(
                 "主播称呼": run.runtime.get("host_name") or "主播",
                 "主持人递话" if comment.get("operator_cue") else "当前弹幕": comment["text"],
             }
+            if digest := pending.get("danmaku_digest"):
+                public["近期公开弹幕摘要"] = digest
             config = ConfigService(
                 session, SecretBox(settings), test_mode_default=settings.test_mode,
                 persona_id=settings.persona_id,

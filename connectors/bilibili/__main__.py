@@ -13,6 +13,8 @@ from typing import Any
 
 import httpx
 
+from ling.domains.world.danmaku_digest import BiliPollBackoff
+
 logger = logging.getLogger(__name__)
 PLATFORM_EVENTS = {"live_start", "live_end"}
 ROOM_INFO = "https://api.live.bilibili.com/room/v1/Room/get_info"
@@ -46,6 +48,7 @@ class Forwarder:
         self.room_id: str | None = None
         self.platform: tuple[dict, str] | None = None
         self.next_probe = 0.0
+        self.room_backoff = BiliPollBackoff(min_interval_sec=10, max_interval_sec=120)
 
     def headers(self, body: bytes) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
@@ -76,12 +79,19 @@ class Forwarder:
     async def room_status(self, room_id: str) -> dict | None:
         now = datetime.now(UTC)
         response = await self.room_http.get(ROOM_INFO, params={"room_id": room_id})
+        if response.status_code == 429:
+            self.room_backoff.record_error(status_code=429)
+            return None
         response.raise_for_status()
         body = response.json()
+        if self.room_backoff.is_rate_limit_error(body.get("code")):
+            self.room_backoff.record_error(body.get("code"))
+            return None
         data = body.get("data") or {}
         live = data.get("live_status")
         if body.get("code") != 0 or str(data.get("room_id")) != room_id or live not in {0, 1, 2}:
             return None
+        self.room_backoff.record_success()
         return {
             "room_id": room_id, "kind": "live_start" if live == 1 else "live_end",
             "occurred_at": now.isoformat(), "event_id": f"room-status:{now.timestamp()}",
@@ -94,8 +104,6 @@ class Forwarder:
                 response = await self.http.get(f"{self.path}/session", headers=self.headers(b""))
                 response.raise_for_status()
                 source = response.json()
-                if source["session_id"] != self.session_id:
-                    self.next_probe = 0
                 self.session_id = source["session_id"]
                 self.room_id = source["room_id"]
                 if self.platform:
@@ -105,7 +113,6 @@ class Forwarder:
                         await self._post(event, session_id)
                         sent_platform = key
                 if self.session_id is not None and self.room_id is not None and monotonic() >= self.next_probe:
-                    self.next_probe = monotonic() + 10
                     try:
                         state = await self.room_status(self.room_id)
                     except (httpx.HTTPError, ValueError):
@@ -113,6 +120,8 @@ class Forwarder:
                     else:
                         if state:
                             await self._post(state, self.session_id)
+                    finally:
+                        self.next_probe = monotonic() + self.room_backoff.current_interval_sec
                 # Drain a bounded batch, then refresh the session assignment.
                 for _ in range(16):
                     if self.queue.empty():
