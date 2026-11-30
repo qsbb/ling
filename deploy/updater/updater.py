@@ -532,6 +532,7 @@ EXIT_NEEDS_MANUAL = 17
 # 状态文件里只允许出现码表文案；原始 message 只进私有 journal.log。
 FAILURE_TEXT = {
     "request_rejected": "请求不符合固定格式，未执行任何操作",
+    "request_expired": "更新确认已过期或时钟不同步，请重新检查并确认更新",
     "already_on_target": "请求的目标摘要与当前运行摘要相同，未执行任何操作",
     "duplicate_request": "该任务 ID 已处理过，不重复执行",
     "expected_current_mismatch": "当前运行 digest/提交与请求的期望当前值不一致，未执行任何操作",
@@ -560,6 +561,7 @@ FAILURE_TEXT = {
 }
 
 NEXT_ACTION_TEXT = {
+    "recheck_update": "回网页重新检查并确认更新",
     "check_old_service": "人工确认旧服务（容器、宿主端口、/readyz）是否正常",
     "inspect_maintenance": "维护门禁仍在：公开端口保持关闭，按任务 ID 人工核对后再恢复",
     "review_private_log": "查看更新器状态目录里的私有日志与发布记录，再决定重试或人工恢复",
@@ -1312,12 +1314,6 @@ def load_request(path: Path) -> dict[str, Any]:
         created = None
     if created is None or created.tzinfo is None:
         raise UpdaterError(EXIT_REJECTED, "request_rejected", "prepare", "更新请求时间格式无效")
-    age = (datetime.now(UTC) - created).total_seconds()
-    if not -60 <= age <= INSTALL_REQUEST_TTL_SECONDS:
-        raise UpdaterError(
-            EXIT_REJECTED, "request_rejected", "prepare", "更新确认已过期或时钟不同步",
-            ["回网页重新检查并确认更新。"],
-        )
     return data
 
 
@@ -1365,7 +1361,7 @@ def new_task(
     request: dict[str, Any],
     target_hex: str,
     expected_commit: str,
-    target_version: str,
+    target_version: str | None,
 ) -> dict[str, Any]:
     request_id = request["request_id"]
     now = pub.utc_now()
@@ -3758,6 +3754,16 @@ class Updater:
         if already_processed(self.cfg, request_id):
             raise UpdaterError(
                 EXIT_REJECTED, "duplicate_request", "prepare", "该任务 ID 已处理过"
+            )
+        confirmed_at = datetime.fromisoformat(request["created_at"])
+        age = (datetime.now(UTC) - confirmed_at).total_seconds()
+        if not -60 <= age <= INSTALL_REQUEST_TTL_SECONDS:
+            self.task = new_task(self.pub, request, target_hex, expected_commit, None)
+            return self.finalize_updater_failure(
+                UpdaterError(
+                    EXIT_REJECTED, "request_expired", "prepare", FAILURE_TEXT["request_expired"],
+                    ["recheck_update"],
+                ),
             )
         # 目标必须**现在**仍然成立：digest 格式合格只是必要条件，"这个摘要是不是
         # 某个稳定 tag 此刻指向的那一个"由 registry 现场复核。这一步在任何变更类

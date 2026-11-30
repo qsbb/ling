@@ -2087,6 +2087,16 @@ def test_expired_install_request_does_not_reach_docker(ws: Workspace) -> None:
     assert result.returncode == 2, result.stderr
     assert "已过期" in result.stderr
     assert mutating_calls(ws) == []
+    task = ws.status()["task"]
+    assert task["request_id"] == REQUEST_ID
+    assert task["state"] == "failed_not_started"
+    assert task["failure"]["code"] == "request_expired"
+    assert task["failure"]["stage"] == "prepare"
+    assert "重新检查并确认更新" in task["failure"]["message"]
+    assert task["next_actions"] == ["回网页重新检查并确认更新"]
+
+    assert run_updater(ws).returncode == 0
+    assert ws.status()["task"]["failure"]["code"] == "request_expired"
 
 
 def test_already_on_target_is_rejected(ws: Workspace) -> None:

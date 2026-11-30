@@ -1037,6 +1037,7 @@ IMAGE_BACKUP_GATE_REASONS: dict[str, str] = {
 # 自己这一份翻译，绝不把文件里的 message 文本（可能含 argv、路径、日志）转出去。
 IMAGE_FAILURE_MESSAGES: dict[str, str] = {
     "request_rejected": "请求不符合固定格式，未执行任何操作",
+    "request_expired": "更新确认已过期或时钟不同步，请重新检查并确认更新",
     "already_on_target": "请求的目标摘要与当前运行摘要相同，未执行任何操作",
     "duplicate_request": "该任务 ID 已处理过，不重复执行",
     "expected_current_mismatch": "当前运行 digest/提交与请求的期望当前值不一致，未执行任何操作",
@@ -1065,6 +1066,7 @@ IMAGE_WARNING_MESSAGES: dict[str, str] = {
     "maintenance_reenforced": "已迁移后验证失败：维护门禁已重新关上（未切回旧镜像）",
 }
 IMAGE_NEXT_ACTION_MESSAGES: dict[str, str] = {
+    "recheck_update": "回网页重新检查并确认更新",
     "check_old_service": "人工确认旧服务（容器、宿主端口、/readyz）是否正常",
     "inspect_maintenance": "维护门禁仍在：公开端口保持关闭，按任务 ID 人工核对后再恢复",
     "review_private_log": "查看更新器状态目录里的私有日志与发布记录，再决定重试或人工恢复",
@@ -1631,6 +1633,10 @@ def _image_task_view(raw: object) -> dict[str, object] | None:
     elif state == "succeeded" and stage_value == "verify":
         stage_message = "已验证新版本"
     still_on_old = raw.get("still_on_old_version")
+    failure = _image_failure_view(raw.get("failure"))
+    next_actions = _image_choices(raw.get("next_actions"), IMAGE_NEXT_ACTION_MESSAGES)
+    if failure is not None and failure["code"] == "request_expired":
+        next_actions.append(IMAGE_NEXT_ACTION_MESSAGES["recheck_update"])
     return {
         "request_id": _image_request_id(raw.get("request_id")),
         "download_source": _image_choice(raw.get("download_source"), IMAGE_DOWNLOAD_SOURCES),
@@ -1667,9 +1673,9 @@ def _image_task_view(raw: object) -> dict[str, object] | None:
             "verified": rollback.get("verified") is True,
         },
         "still_on_old_version": still_on_old if isinstance(still_on_old, bool) else None,
-        "failure": _image_failure_view(raw.get("failure")),
+        "failure": failure,
         "warnings": _image_choices(raw.get("warnings"), IMAGE_WARNING_MESSAGES),
-        "next_actions": _image_choices(raw.get("next_actions"), IMAGE_NEXT_ACTION_MESSAGES),
+        "next_actions": next_actions,
     }
 
 

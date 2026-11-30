@@ -1629,6 +1629,29 @@ async def test_get_unknown_failure_code_is_not_echoed(logged_in: TestEnv, tmp_pa
     assert body["task"]["failure"]["code"] is None
 
 
+async def test_expired_confirmation_status_tells_owner_to_check_again(
+    logged_in: TestEnv, tmp_path: Path,
+) -> None:
+    base = _configure(logged_in, tmp_path)
+    task = _task(
+        state="failed_not_started",
+        stage="prepare",
+        failure={"code": "request_expired", "stage": "prepare", "message": "private-message"},
+    )
+    _write_status(base, task=task)
+    response = await logged_in.client.get("/v1/version/image-update")
+    assert response.status_code == 200
+    task_view = response.json()["task"]
+    assert task_view["request_id"] == task["request_id"]
+    assert task_view["state"] == "failed_not_started"
+    assert task_view["failure"] == {
+        "code": "request_expired",
+        "stage": "prepare",
+        "message": "更新确认已过期或时钟不同步，请重新检查并确认更新",
+    }
+    assert task_view["next_actions"] == ["回网页重新检查并确认更新"]
+
+
 # ---------------------------------------------------------------- 阶段口径（stage / failure.stage）
 
 
