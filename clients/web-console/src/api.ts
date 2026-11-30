@@ -112,6 +112,7 @@ import type {
   OpenLoopRecord,
   LivingStrataResponse,
   LivingStateResponse,
+  SelfCanonRecord,
   UnsentDraftRecord,
   LogQuery,
   LogsResponse,
@@ -2299,6 +2300,14 @@ export const api = {
   /** `GET /v1/living/state`：查看动态自我状态（情绪惯性、社交电量、近期沉迷）。 */
   livingState(signal?: AbortSignal): Promise<LivingStateResponse> {
     return request<LivingStateResponse>('/v1/living/state', {
+      cache: 'no-store',
+      ...(signal ? { signal } : {}),
+    });
+  },
+
+  /** `GET /v1/living/self-canon`：只读查看她说过的关于自己的话。 */
+  livingSelfCanon(signal?: AbortSignal): Promise<{ entries: SelfCanonRecord[] }> {
+    return request<{ entries: SelfCanonRecord[] }>('/v1/living/self-canon', {
       cache: 'no-store',
       ...(signal ? { signal } : {}),
     });

@@ -4,8 +4,23 @@ import type {
   LivingStateResponse,
   LivingStrataResponse,
   OpenLoopRecord,
+  SelfCanonRecord,
   UnsentDraftRecord,
 } from '../types';
+
+const CANON_CATEGORY_LABELS: Record<SelfCanonRecord['category'], string> = {
+  meal: '吃了什么',
+  activity: '做了什么',
+  preference: '喜好',
+  plan: '打算',
+  experience: '经历',
+};
+
+const CANON_SOURCE_LABELS: Record<SelfCanonRecord['source'], string> = {
+  reply: '聊天里说的',
+  agenda: '日程',
+  diary: '日记',
+};
 
 const STANCE_LABELS: Record<string, string> = {
   new: '初识客气',
@@ -19,19 +34,22 @@ export function LivingSoulOpsPanel(): React.ReactElement {
   const [strata, setStrata] = useState<LivingStrataResponse | null>(null);
   const [state, setState] = useState<LivingStateResponse | null>(null);
   const [unsent, setUnsent] = useState<UnsentDraftRecord[]>([]);
+  const [canon, setCanon] = useState<SelfCanonRecord[]>([]);
 
   const load = useCallback(async (signal?: AbortSignal) => {
-    const [l, st, ls, ud] = await Promise.allSettled([
+    const [l, st, ls, ud, sc] = await Promise.allSettled([
       api.livingOpenLoops(signal),
       api.livingStrata(signal),
       api.livingState(signal),
       api.livingUnsentDrafts(signal),
+      api.livingSelfCanon(signal),
     ]);
     if (signal?.aborted) return;
     if (l.status === 'fulfilled') setLoops(l.value.loops);
     if (st.status === 'fulfilled') setStrata(st.value);
     if (ls.status === 'fulfilled') setState(ls.value);
     if (ud.status === 'fulfilled') setUnsent(ud.value.drafts);
+    if (sc.status === 'fulfilled') setCanon(sc.value.entries);
   }, []);
 
   useEffect(() => {
@@ -129,6 +147,26 @@ export function LivingSoulOpsPanel(): React.ReactElement {
                   <span className="mem-core-item__meta">{ms.date}</span>
                 </div>
                 <p className="mem-core-item__text">{ms.summary}</p>
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
+
+      {canon.length > 0 ? (
+        <section className="panel mem-section" data-testid="living-self-canon">
+          <h2>她说过的自己（{canon.length}）</h2>
+          <ul className="mem-core-list" style={{ marginTop: 8 }}>
+            {canon.map((entry) => (
+              <li key={entry.entry_id} className="mem-core-item">
+                <div className="mem-core-item__head">
+                  <span className="mem-core-item__label">{CANON_CATEGORY_LABELS[entry.category] ?? entry.category}</span>
+                  <span className="mem-core-item__meta">
+                    {CANON_SOURCE_LABELS[entry.source] ?? entry.source}
+                    {entry.visibility === 'subject_private' ? ' · 仅私聊' : ''}
+                  </span>
+                </div>
+                <p className="mem-core-item__text">{entry.statement}</p>
               </li>
             ))}
           </ul>

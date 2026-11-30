@@ -17,6 +17,7 @@ from ling.domains.persona.living_state import (
     LivingPersonaState,
     LivingStateStore,
 )
+from ling.domains.persona.self_canon import SELF_CANON_FILENAME, SelfCanonStore
 from ling.domains.proactive.unsent_drafts import UNSENT_DRAFTS_FILENAME, UnsentDraftStore
 from ling.domains.relationship.strata import (
     STRATA_FILENAME,
@@ -256,3 +257,32 @@ async def get_unsent_drafts(auth: CurrentAuth, session: DbSession, settings: Set
         return {"drafts": []}
     store = UnsentDraftStore(settings.data_dir / UNSENT_DRAFTS_FILENAME)
     return {"drafts": store.list_drafts(subject_id=subject_id, include_mentioned=True)}
+
+
+class SelfCanonRecord(BaseModel):
+    entry_id: str
+    category: str
+    statement: str
+    source: str
+    visibility: str
+    created_at: datetime
+    expires_at: datetime | None
+
+
+class SelfCanonResponse(BaseModel):
+    entries: list[SelfCanonRecord]
+
+
+@router.get("/living/self-canon", response_model=SelfCanonResponse)
+async def get_self_canon(auth: CurrentAuth, session: DbSession, settings: SettingsDep) -> dict:
+    """她说过的关于自己的话（只读运维视图）。
+
+    与提示词里"你之前说过的自己"是同一份台账、同一套可见性：只给当前主体看得到的
+    条目（公开 + 与他私聊里说的），主体有未完成的清除时一律为空。
+    """
+    subject_id = auth.user.subject_id
+    if await has_open_purge(session, subject_id=subject_id):
+        return {"entries": []}
+    store = SelfCanonStore(settings.data_dir / SELF_CANON_FILENAME)
+    entries = store.list_active(settings.actor_id, subject_id=subject_id, is_group=False, limit=50)
+    return {"entries": [entry.to_dict() for entry in entries]}

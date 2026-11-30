@@ -264,3 +264,41 @@ async def test_context_continues_when_an_optional_store_is_corrupt(compile_conte
     stores.strata.path.write_text("{bad json", encoding="utf-8")
     context = prompt(await compile_context())
     assert "hi" in context and "私聊线头" in context and "简短随性" in context and "还顺利吗？" in context
+
+
+def test_self_canon_read_is_authenticated_scoped_and_fail_closed(api, tmp_path):
+    """她说过的关于自己的话：只读视图与提示词同一份台账、同一套可见性。
+
+    判据：未登录 401；本人看到公开条目与**自己**私聊里的条目，看不到别人私聊里的、
+    已被取代的、已过期的；主体有未完成清除时为空。别人登录看到的是另一组——
+    这一条区分"按主体过滤"与"全量返回"两种实现。
+    """
+    from ling.domains.persona.self_canon import SELF_CANON_FILENAME, SelfCanonEntry, SelfCanonStore
+
+    store = SelfCanonStore(tmp_path / SELF_CANON_FILENAME)
+
+    def entry(entry_id, statement, *, visibility="actor_public", subject_id=None, **extra):
+        return SelfCanonEntry(
+            entry_id=entry_id, actor_id=ACTOR, category="meal", statement=statement, source="reply",
+            visibility=visibility, subject_id=subject_id, created_at=NOW, **extra,
+        )
+
+    for item in (
+        entry("public", "昨天吃了拉面"),
+        entry("mine", "周末想去看展", visibility="subject_private", subject_id=SUBJECT),
+        entry("theirs", "最近在学吉他", visibility="subject_private", subject_id=OTHER),
+        entry("old", "以前不吃辣", superseded=True),
+        entry("expired", "今早喝了咖啡", expires_at=NOW - timedelta(minutes=1)),
+    ):
+        store.add_entry(item)
+
+    client, purging = api
+    assert client.get("/v1/living/self-canon").status_code == 401
+    mine = client.get("/v1/living/self-canon", headers=bearer("member")).json()["entries"]
+    assert {item["entry_id"] for item in mine} == {"public", "mine"}
+    assert "actor_id" not in mine[0] and "subject_id" not in mine[0]
+    theirs = client.get("/v1/living/self-canon", headers=bearer("other")).json()["entries"]
+    assert {item["entry_id"] for item in theirs} == {"public", "theirs"}
+
+    purging.add(SUBJECT)
+    assert client.get("/v1/living/self-canon", headers=bearer("member")).json() == {"entries": []}

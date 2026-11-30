@@ -3073,6 +3073,18 @@ export interface LivingStateResponse {
   updated_at: string;
 }
 
+/** `GET /v1/living/self-canon`：她说过的关于自己的话（与提示词同一份台账）。 */
+export interface SelfCanonRecord {
+  entry_id: string;
+  category: 'meal' | 'activity' | 'preference' | 'plan' | 'experience';
+  statement: string;
+  source: 'reply' | 'agenda' | 'diary';
+  /** `actor_public` 在群里也会提到；`subject_private` 只在和你的私聊里用。 */
+  visibility: 'actor_public' | 'subject_private';
+  created_at: string;
+  expires_at: string | null;
+}
+
 export interface UnsentDraftRecord {
   draft_id: string;
   text: string;
