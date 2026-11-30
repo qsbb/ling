@@ -2515,9 +2515,11 @@ class InboundBridge:
             )
 
         sticker = (expression or {}).get("sticker")
-        if sticker and turn_id and sent > 0 and sent == len(sendable) and not uncertain:
+        if sticker and turn_id and sent > 0 and sent == len(parts) and not uncertain:
             # 她在回复里选了表情包：正文**全部**送达之后再补一张图。正文没发完
             # 或结果未知时不补——先到一张图、后面的话却没了，比少一张图更难解释。
+            # 比的是全部正文段 `parts`：群聊按段数预算截断时 `sendable` 只是前几段，
+            # 拿它比会在后面的话被预算砍掉时照样补图。
             await self._deliver_sticker(
                 envelope=envelope,
                 emotion=str(sticker),
@@ -2555,6 +2557,7 @@ class InboundBridge:
         """
         from ling.capabilities.sticker_choice import pick_sticker_ref, record_sticker_sent
         from ling.config import get_settings
+        from ling.contracts.v1 import OperationState
         from ling.ports.channel import OutboundMessage
 
         channel = str(getattr(self._connector, "connector_id", ""))
@@ -2562,29 +2565,35 @@ class InboundBridge:
             turn = await self._session.get(Turn, turn_id)
             window_id = str(turn.window_id) if turn is not None else ""
             data_dir = (self._settings or get_settings()).data_dir
-            picked = pick_sticker_ref(
-                data_dir,
-                channel=channel,
-                window_id=window_id,
-                emotion=emotion,
-                seed=zlib.crc32(turn_id.encode("utf-8")),
-            )
         except Exception as exc:  # noqa: BLE001 - 选图失败不影响正文
             logger.debug("表情包选择失败 turn=%s type=%s", turn_id, type(exc).__name__)
             return False
-        if picked is None:
-            emit_event(
-                logger,
-                logging.INFO,
-                event_name="sticker_skipped",
-                message="她选了表情包，但此刻渠道/库存/冷却不允许，未发送",
-                attributes={"channel": channel, "emotion": emotion, "turn_id": turn_id},
-            )
-            return False
-        sticker_id, ref = picked
         try:
+            # 冷却判定、发送、冷却记账必须在**同一把窗口发送锁**里完成：锁外判定的话，
+            # 同一窗口并发的两轮会都看到"不在冷却"，再先后拿锁各发一张。
             async with gate.lock:  # type: ignore[attr-defined]
                 await gate.pace(first=False)  # type: ignore[attr-defined]
+                try:
+                    picked = pick_sticker_ref(
+                        data_dir,
+                        channel=channel,
+                        window_id=window_id,
+                        emotion=emotion,
+                        seed=zlib.crc32(turn_id.encode("utf-8")),
+                    )
+                except Exception as exc:  # noqa: BLE001 - 选图失败不影响正文
+                    logger.debug("表情包选择失败 turn=%s type=%s", turn_id, type(exc).__name__)
+                    return False
+                if picked is None:
+                    emit_event(
+                        logger,
+                        logging.INFO,
+                        event_name="sticker_skipped",
+                        message="她选了表情包，但此刻渠道/库存/冷却不允许，未发送",
+                        attributes={"channel": channel, "emotion": emotion, "turn_id": turn_id},
+                    )
+                    return False
+                sticker_id, ref = picked
                 if not await delivery_allowed():  # type: ignore[operator]
                     return False
                 outcome = await service.deliver(  # type: ignore[attr-defined]
@@ -2608,13 +2617,16 @@ class InboundBridge:
                     part_ordinal=part_ordinal,
                 )
                 await self._session.commit()
+                delivered = bool(
+                    outcome.delivered
+                    or (outcome.skipped and outcome.state is OperationState.succeeded)
+                )
+                if delivered:
+                    record_sticker_sent(data_dir, window_id)
         except Exception as exc:  # noqa: BLE001 - 表情包发送失败不影响正文
             logger.debug("表情包发送失败 turn=%s type=%s", turn_id, type(exc).__name__)
             return False
-        from ling.contracts.v1 import OperationState
-
-        if outcome.delivered or (outcome.skipped and outcome.state is OperationState.succeeded):
-            record_sticker_sent(data_dir, window_id)
+        if delivered:
             return True
         emit_event(
             logger,

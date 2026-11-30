@@ -300,6 +300,11 @@ def test_turn_reads_only_a_list_snapshot_of_offered_emotions() -> None:
 
 
 def test_bridge_sends_sticker_only_after_all_text_parts_landed() -> None:
+    """必须失败于：拿截断后的 ``sendable`` 判断"正文发完了"。
+
+    群聊按段数预算只发前几段时 ``sendable = parts[:budget]``，``sent == len(sendable)``
+    在后面的话被砍掉时照样成立，于是图片补在半截回复后面。要比的是全部正文段。
+    """
     tree = ast.parse((ROOT / "kernel" / "bridge.py").read_text(encoding="utf-8"))
     found = False
     for node in ast.walk(tree):
@@ -309,7 +314,56 @@ def test_bridge_sends_sticker_only_after_all_text_parts_landed() -> None:
         if not calls:
             continue
         condition = ast.unparse(node.test)
-        assert "sent == len(sendable)" in condition
+        assert "sent == len(parts)" in condition
+        assert "len(sendable)" not in condition
         assert "not uncertain" in condition
         found = True
     assert found, "_deliver 没有在正文送达后补发表情包"
+
+
+class _LockedGate:
+    """真锁的窗口发送闸：``pace`` 里让出一次事件循环，给并发的另一轮插队的机会。"""
+
+    def __init__(self) -> None:
+        import asyncio
+
+        self.lock = asyncio.Lock()
+        self._sleep = asyncio.sleep
+
+    async def pace(self, *, first: bool) -> None:  # noqa: ARG002
+        await self._sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_turns_in_one_window_send_at_most_one_sticker(tmp_path: Path) -> None:
+    """必须失败于：冷却判定在窗口发送锁之外。
+
+    同一窗口两轮并发补发表情包：锁外判定时两轮都看到"不在冷却"，再先后拿锁
+    各发一张，冷却形同虚设。判定、发送、记账在同一把锁里时，第二轮拿到锁时
+    已经看得到第一轮记下的冷却。
+    """
+    import asyncio
+
+    _store(tmp_path)
+    service = _Service()
+    bridge = _bridge(tmp_path)
+    gate = _LockedGate()
+
+    async def send(turn_id: str) -> bool:
+        return await bridge._deliver_sticker(
+            envelope=SimpleNamespace(window_ref="inst:group:100200300"),
+            emotion="happy",
+            turn_id=turn_id,
+            subject_id="subject_1",
+            is_group=True,
+            service=service,
+            gate=gate,
+            plan_id=None,
+            part_ordinal=None,
+            delivery_allowed=_allowed,
+        )
+
+    results = await asyncio.gather(send("turn-a"), send("turn-b"))
+
+    assert sorted(results) == [False, True]
+    assert len(service.messages) == 1
