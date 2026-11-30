@@ -2283,7 +2283,39 @@ const IMAGE_FAILURE_TEXT: Record<string, string> = {
   install_lock_busy: '已有更新在执行',
   env_write_failed: '写入部署配置失败',
   internal_error: '更新器内部错误',
+  /*
+   * 过期不是失败：确认从提交那一刻起只有 15 分钟有效期，更新器还没接手
+   * 就过期了。**它没有做任何变更**，所以文案要说"重新来一遍"而不是
+   * "出错了，请人工处理"——这两种的下一步完全不同。
+   */
+  request_expired: '更新确认已过期，没有执行任何变更；重新检查后再确认一次即可',
 };
+
+
+/**
+ * 这次任务是不是"确认过期"，以及要不要给出重做入口。
+ *
+ * 双条件：`state === 'failed_not_started'` 且 `failure.code === 'request_expired'`。
+ * 只判其中一个会在别的失败上误报——比如备份失败也是 `failed_not_started`，
+ * 那种情况需要人工处理，不是"再点一次"。
+ */
+export function isExpiredUpdateRequest(task: ImageUpdateTaskV2 | null | undefined): boolean {
+  if (!task) return false;
+  if (task.state !== 'failed_not_started') return false;
+  const code = task.failure?.code ?? task.failed_code;
+  return code === 'request_expired';
+}
+
+/**
+ * 过期之后能不能直接重新提交。
+ *
+ * 不能：目标摘要与当前运行版本都可能已经变了，沿用旧确认就是"拿过期的
+ * 目标去装"。必须先重新检查，让页面拿到新目标，再由人重新确认。
+ * 所以入口只有一个——「重新检查更新」，而不是「重试」。
+ */
+export function expiredRequestAction(task: ImageUpdateTaskV2 | null | undefined): string | null {
+  return isExpiredUpdateRequest(task) ? '重新检查后再确认' : null;
+}
 
 export function imageUpdateFailureText(code: string | null | undefined): string {
   if (code === null || code === undefined || code === '') return '没有记录失败码';
@@ -2703,6 +2735,11 @@ export function describeImageLastTaskLine(view: ImageUpdateV2 | null): string | 
   if (task.state === 'failed_not_started' || task.failed_code !== null) {
     const failure = task.failure?.message ?? imageUpdateFailureText(task.failed_code);
     const recovery = task.still_on_old_version === true ? '；已确认旧版本可用' : '';
+    /*
+     * 过期不算"更新失败"：什么都没执行，旧版本当然还在跑。说成失败会让人
+     * 以为需要去宿主上收拾现场，而实际只要重新检查再确认一次。
+     */
+    if (isExpiredUpdateRequest(task)) return `上次更新的确认已过期，未做任何变更：${failure}${recovery}`;
     return `上次更新失败：${failure}${recovery}`;
   }
   return null;
@@ -2799,6 +2836,15 @@ export function imageUpdatePrimaryAction(
     return { kind: 'details', label: '查看详情', disabled: false };
   }
   const checkingLabel = busy ? '正在检查…' : null;
+  /*
+   * 确认过期：更新器还没接手，确认就过了 15 分钟有效期。**没有做任何变更**，
+   * 所以这里给的是「重新检查」而不是「重试」——重试会拿旧目标再提交一次，
+   * 而旧目标可能已经不在 tag 上了。判断只看任务本身，不看发现状态：
+   * 过期之后发现状态很可能还是 available（版本确实还没升）。
+   */
+  if (expiredRequestAction(view?.task ?? null) !== null) {
+    return { kind: 'recheck', label: checkingLabel ?? '重新检查后再确认', disabled: busy };
+  }
   const state = view?.state ?? 'unknown';
   switch (state) {
     case 'available': {
@@ -3424,6 +3470,24 @@ export function ImageUpdatePanel(props: ImageUpdatePanelProps) {
                 </>
               )}
             </dd>
+            {expiredRequestAction(task) !== null ? (
+              <>
+                <dt>下一步</dt>
+                <dd data-testid="image-update-expired-action">
+                  {(task.next_actions ?? []).length > 0
+                    ? task.next_actions!.join('；')
+                    : '回网页重新检查并确认更新'}
+                  <button
+                    type="button"
+                    className="btn btn--primary update-card__expired-action"
+                    disabled={props.checking === true}
+                    onClick={() => props.onCheck()}
+                  >
+                    {props.checking === true ? '正在检查…' : '重新检查'}
+                  </button>
+                </dd>
+              </>
+            ) : null}
           </dl>
         </div>
       ) : null}

@@ -191,3 +191,10 @@
   color: var(--ink-soft);
   line-height: 1.5;
 }
+
+.stk__head-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}

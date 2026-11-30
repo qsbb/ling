@@ -1,5 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, backupDownloadPath, type BackupArchive, type BackupStatus } from '../api';
+import {
+  describeSchedule,
+  hourOptions,
+  scheduleOf,
+  scheduleSavingBlocked,
+} from '../backupSchedule';
 import { explainError } from '../errors';
 import './backup-restore.css';
 
@@ -20,6 +26,9 @@ export function BackupRestorePage({ onBack }: { onBack: () => void }) {
   const [busy, setBusy] = useState(false);
   const [networkError, setNetworkError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [scheduleBusy, setScheduleBusy] = useState(false);
+  const [scheduleError, setScheduleError] = useState<string | null>(null);
+  const [scheduleNotice, setScheduleNotice] = useState<string | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -54,6 +63,36 @@ export function BackupRestorePage({ onBack }: { onBack: () => void }) {
       setBusy(false);
     }
   };
+  const schedule = scheduleOf(status);
+  const scheduleBlock = scheduleSavingBlocked(status, scheduleBusy);
+  const saveSchedule = async (next: { enabled: boolean; hour_utc: number }) => {
+    setScheduleBusy(true);
+    setScheduleError(null);
+    setScheduleNotice(null);
+    try {
+      const saved = await api.saveBackupSchedule(next);
+      // 以服务端回写的为准：它可能夹带旧值（旧宿主程序只认部分字段）。
+      setStatus((current) => (current ? { ...current, schedule: saved.schedule } : current));
+      setScheduleNotice(`已保存：${describeSchedule(saved.schedule)}。`);
+    } catch (cause) {
+      /*
+       * 状态码表里 `unsupported_capability` 的通用文案是"当前配置不支持该能力"，
+       * 那对日程保存是**错的**：这里失败的唯一原因是宿主备份程序没在跑。
+       * 所以先认这个码，用后端给的那句话；其余错误照常走通用翻译。
+       */
+      const explained = explainError(cause);
+      const hostDown =
+        explained.code === 'unsupported_capability' && cause instanceof Error && cause.message;
+      setScheduleError(
+        hostDown
+          ? cause.message
+          : `${explained.reason}${explained.hint ? `（${explained.hint}）` : ''}`,
+      );
+    } finally {
+      setScheduleBusy(false);
+    }
+  };
+
   const last = status?.jobs[0];
   const working = status?.jobs.some((job) => job.status === 'queued' || job.status === 'running');
   const disabled = busy || working || !status?.available;
@@ -83,6 +122,39 @@ export function BackupRestorePage({ onBack }: { onBack: () => void }) {
             }} />
         </div>
         {status && !status.available && !working ? <p role="status">宿主备份程序未运行</p> : null}
+        <section className="backup-page__schedule" aria-label="每日备份">
+          <h2>每日备份</h2>
+          <label className="backup-page__schedule-toggle">
+            <input
+              type="checkbox"
+              checked={schedule.enabled}
+              disabled={Boolean(scheduleBlock)}
+              onChange={(event) => {
+                if (!status) return;
+                void saveSchedule({ enabled: event.target.checked, hour_utc: schedule.hour_utc });
+              }}
+            />
+            每天自动备份
+          </label>
+          <label className="backup-page__schedule-hour">
+            时间
+            <select
+              value={schedule.hour_utc}
+              disabled={Boolean(scheduleBlock) || !schedule.enabled}
+              onChange={(event) => {
+                if (!status) return;
+                void saveSchedule({ enabled: schedule.enabled, hour_utc: Number(event.target.value) });
+              }}
+            >
+              {hourOptions().map((option) => (
+                <option key={option.value} value={option.value}>{option.label}</option>
+              ))}
+            </select>
+          </label>
+          <p role="status">{describeSchedule(schedule)}</p>
+          {scheduleError ? <p role="alert">{scheduleError}</p> : null}
+          {scheduleNotice ? <p role="status">{scheduleNotice}</p> : null}
+        </section>
         {last ? (
           <p role="status">{last.action === 'create' ? '备份' : '恢复'} · {jobLabels[last.status]}
             {last.error ? <> · {last.error}</> : null}</p>

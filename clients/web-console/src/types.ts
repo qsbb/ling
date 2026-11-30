@@ -1150,6 +1150,8 @@ export interface SecretStatus {
 }
 
 export interface ProbeResult {
+  /** 单模型探测时后端会回填被测模型；目录探测没有这一项。 */
+  model_id?: string;
   provider_id: string;
   ok: boolean;
   detail: string;
@@ -2350,6 +2352,13 @@ export interface ImageUpdateTaskV2 {
   failure?: { code?: string | null; stage?: string | null; message?: string | null } | null;
   still_on_old_version?: boolean | null;
   progress?: ImageUpdateProgressV2 | null;
+  /**
+   * 服务端给的下一步动作码（后端已翻成中文）。
+   *
+   * `request_expired` 时后端**额外**追加一条「回网页重新检查并确认更新」：
+   * 过期不是失败到需要人工维护，而是「这次确认没用上，重来一遍」。
+   */
+  next_actions?: string[];
 }
 
 export interface ImageUpdateProgressV2 {
@@ -2843,10 +2852,25 @@ export type StickerFrequency = 'never' | 'occasional' | 'active';
 export interface StickerRecord {
   sticker_id: string;
   label: string;
+  /** 空串 = 还没分类。后端允许新增时留空，等批量自动打标补上。 */
   emotion: string;
   image_url: string;
   mime_type: string;
   created_at: string;
+  /**
+   * 用户手改过标签。自动打标**不会**覆盖它——所以界面上这批永远是
+   * 「保留」，这也是批量结果里 `skipped_manual` 的来源。
+   * 旧记录可能没有这个字段，按「有 emotion 就算手工」的旧默认理解。
+   */
+  manual_edited?: boolean;
+}
+
+/** `POST /v1/stickers/auto-tag` 的计数：四类互不重叠，加起来等于存量张数。 */
+export interface StickerAutoTagResult {
+  total: number;
+  tagged: number;
+  skipped_manual: number;
+  skipped_invalid: number;
 }
 
 export interface StickersStateResponse {
@@ -2897,6 +2921,16 @@ export interface DiaryListResponse {
   entries: DiaryEntryRecord[];
 }
 
+/**
+ * 一张创作草稿的生图进度。
+ *
+ * `running` 是**服务端已认领**的那一刻写下的，所以刷新后仍然看得到——
+ * 这正是「处理中刷新」要能显示的东西，不能只靠前端本地状态。
+ * `uncertain` 表示上游可能已经出了图（超时、连接断开、返回体解析不了），
+ * 后端刻意不重试也不放行再次生成，界面据此提示去上游核对。
+ */
+export type CreativeGenerationState = 'none' | 'running' | 'ready' | 'rejected' | 'uncertain';
+
 export interface CreativeDraftRecord {
   draft_id: string;
   kind: 'photo_share' | 'creative_sketch';
@@ -2907,10 +2941,46 @@ export interface CreativeDraftRecord {
   target_channel: string | null;
   note: string;
   created_at: string;
+  /** 旧草稿没有这两项时按 `none` / null 处理。 */
+  generation_state?: CreativeGenerationState;
+  generation_error?: string | null;
+  recipe_metadata?: Record<string, unknown>;
 }
 
 export interface CreativeListResponse {
   drafts: CreativeDraftRecord[];
+}
+
+/** 一次生图调用的目标：主模型在前，可选备用模型在后。 */
+export interface CreativeImageTarget {
+  provider_id: string;
+  model_id: string;
+}
+
+/* -------------------------------------------------- 衣橱 */
+
+export type OutfitWeather = 'sunny' | 'rainy' | 'cold' | 'hot' | 'indoor' | 'any';
+export type OutfitFormality = 'home' | 'casual' | 'outing';
+
+export interface WardrobeItem {
+  outfit_id: string;
+  name: string;
+  description_zh: string;
+  prompt_tags_en: string;
+  weather_suitability: OutfitWeather[];
+  formality: OutfitFormality;
+}
+
+export interface WardrobeListResponse {
+  items: WardrobeItem[];
+}
+
+export interface WardrobeItemInput {
+  name: string;
+  description_zh: string;
+  prompt_tags_en: string;
+  weather_suitability: OutfitWeather[];
+  formality: OutfitFormality;
 }
 
 export interface TurnTelemetrySummary {

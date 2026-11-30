@@ -96,6 +96,7 @@ import type {
   McpToolGrant,
   StickerFrequency,
   StickerRecord,
+  StickerAutoTagResult,
   StickersStateResponse,
   WorldRealityResponse,
   LocationConfig,
@@ -103,6 +104,10 @@ import type {
   DiaryEntryRecord,
   CreativeListResponse,
   CreativeDraftRecord,
+  CreativeImageTarget,
+  WardrobeListResponse,
+  WardrobeItem,
+  WardrobeItemInput,
   TurnTelemetryResponse,
   OpenLoopRecord,
   LivingStrataResponse,
@@ -634,6 +639,12 @@ export interface BackupArchive {
   bytes: number;
 }
 
+/** 每日定时备份：`enabled` 与**整点 UTC 小时**（0–23）。默认关闭、默认 03:00 UTC。 */
+export interface BackupSchedule {
+  enabled: boolean;
+  hour_utc: number;
+}
+
 export interface BackupStatus {
   available: boolean;
   archives: BackupArchive[];
@@ -643,6 +654,11 @@ export interface BackupStatus {
     status: 'queued' | 'running' | 'succeeded' | 'failed';
     error?: string;
   }[];
+  /**
+   * 宿主上保存的日程。旧服务端没有这一项（宿主程序版本不一），
+   * 缺省时按「关闭 + 03:00 UTC」显示，保存前不假装知道现状。
+   */
+  schedule?: BackupSchedule;
 }
 
 export function backupDownloadPath(name: string): string {
@@ -652,6 +668,14 @@ export function backupDownloadPath(name: string): string {
 export const api = {
   backupStatus(signal?: AbortSignal): Promise<BackupStatus> {
     return request('/v1/backup-restore/status', { cache: 'no-store', ...(signal ? { signal } : {}) });
+  },
+
+  /** `PUT /v1/backup-restore/schedule`：宿主不可用时返回 503，界面必须如实显示。 */
+  saveBackupSchedule(body: BackupSchedule): Promise<{ schedule: BackupSchedule }> {
+    return request<{ schedule: BackupSchedule }>(
+      '/v1/backup-restore/schedule',
+      jsonInit('PUT', body),
+    );
   },
 
   importBackup(file: File): Promise<BackupArchive> {
@@ -2086,6 +2110,29 @@ export const api = {
     );
   },
 
+  /**
+   * `PATCH /v1/stickers/{id}/emotion`：手工指定情绪标签。
+   *
+   * 服务端会把这条记成 `manual_edited`，之后的批量自动打标不再覆盖它。
+   */
+  setStickerEmotion(stickerId: string, emotion: string): Promise<{ item: StickerRecord }> {
+    return request<{ item: StickerRecord }>(
+      `/v1/stickers/${encodeURIComponent(stickerId)}/emotion`,
+      jsonInit('PATCH', { emotion }),
+    );
+  },
+
+  /**
+   * `POST /v1/stickers/auto-tag`：对未手工标注的表情批量打标。
+   *
+   * 只处理**已上传、可解码**的图片 Data URL：外链记录与坏图会进
+   * `skipped_invalid`，手改过的进 `skipped_manual`，两者都不算失败。
+   * 没配置视觉模型（或还在测试模式）时返回 409，界面据此引导去设置页。
+   */
+  autoTagStickers(): Promise<StickerAutoTagResult> {
+    return request<StickerAutoTagResult>('/v1/stickers/auto-tag', { method: 'POST' });
+  },
+
   /** `GET /v1/world/reality`：获取位置配置与当前真实天气快照。 */
   worldReality(signal?: AbortSignal): Promise<WorldRealityResponse> {
     return request<WorldRealityResponse>('/v1/world/reality', {
@@ -2151,6 +2198,50 @@ export const api = {
     return request<{ decision: string; reason: string; draft: CreativeDraftRecord }>(
       `/v1/world/creative/${encodeURIComponent(draftId)}/share`,
       jsonInit('POST', body),
+    );
+  },
+
+  /**
+   * `POST /v1/world/creative/{id}/generate`：用已发布的兼容供应商生图。
+   *
+   * `targets` 的**顺序就是主备顺序**：第一个失败且可安全换家时才试第二个；
+   * 超时不会换（上游可能已经计费）。草稿已被认领时返回 409，`detail`
+   * 里是当时的状态码（`running` / `uncertain` / …），用它刷新界面。
+   */
+  generateCreativeDraft(
+    draftId: string,
+    body: { targets: CreativeImageTarget[] },
+  ): Promise<{ draft: CreativeDraftRecord }> {
+    return request<{ draft: CreativeDraftRecord }>(
+      `/v1/world/creative/${encodeURIComponent(draftId)}/generate`,
+      jsonInit('POST', body),
+    );
+  },
+
+  /** `GET /v1/world/wardrobe`：衣橱清单。 */
+  listWardrobe(signal?: AbortSignal): Promise<WardrobeListResponse> {
+    return request<WardrobeListResponse>('/v1/world/wardrobe', {
+      cache: 'no-store',
+      ...(signal ? { signal } : {}),
+    });
+  },
+
+  /** `PUT /v1/world/wardrobe/{outfit_id}`：新增或整条更新一套穿搭。 */
+  saveWardrobeItem(
+    outfitId: string,
+    body: WardrobeItemInput,
+  ): Promise<{ item: WardrobeItem }> {
+    return request<{ item: WardrobeItem }>(
+      `/v1/world/wardrobe/${encodeURIComponent(outfitId)}`,
+      jsonInit('PUT', body),
+    );
+  },
+
+  /** `DELETE /v1/world/wardrobe/{outfit_id}`：删除一套穿搭（不存在返回 404）。 */
+  deleteWardrobeItem(outfitId: string): Promise<{ deleted: boolean }> {
+    return request<{ deleted: boolean }>(
+      `/v1/world/wardrobe/${encodeURIComponent(outfitId)}`,
+      { method: 'DELETE' },
     );
   },
 

@@ -112,6 +112,55 @@ function LimitField({
   );
 }
 
+/**
+ * 单模型探测按钮能不能点。
+ *
+ * 与"目录探测"分开判：目录探测问的是"这个地址/密钥能不能列出模型"，
+ * 单模型探测问的是"这个模型本身能不能应答"。两者失败原因不同，门槛也不同——
+ * 嵌入/重排供应商没有 `/models` 端点（目录探测不支持），但单模型探测是支持的。
+ *
+ * 三条门槛都来自服务端事实，不是界面自己的推测：
+ *
+ * 1. `published`：模型必须**已经保存**过（后端只认已保存清单里的模型，否则 422）；
+ * 2. `dirty`：有未保存修改时探测的是旧配置，结论会误导人；
+ * 3. `probing`：同一个模型不并发探测（结果会互相覆盖）。
+ */
+export function modelProbeBlocker(input: {
+  published: boolean;
+  dirty: boolean;
+  probing: boolean;
+}): 'published' | 'dirty' | 'probing' | null {
+  if (!input.published) return 'published';
+  if (input.dirty) return 'dirty';
+  if (input.probing) return 'probing';
+  return null;
+}
+
+/** 被门槛挡住时按钮上的字：状态即原因，不再另加一行说明。 */
+export function modelProbeLabel(
+  probing: boolean,
+  blocker: 'published' | 'dirty' | 'probing' | null,
+): string {
+  if (probing || blocker === 'probing') return '测试中…';
+  if (blocker === 'published') return '先保存';
+  if (blocker === 'dirty') return '先保存修改';
+  return '测试';
+}
+
+/**
+ * 单模型探测的结果分成两件事来说：
+ *
+ * - HTTP 200 但 `ok:false`（provider 拒答、缺音色、模型不存在）**是失败**，
+ *   不是"连上了"；
+ * - `latency_ms` 为 0 且失败时不该显示"0 毫秒"，那是占位值不是测量值。
+ */
+export function describeModelProbe(result: ProbeResult): { text: string; ok: boolean } {
+  const text = result.ok
+    ? `可用${result.latency_ms > 0 ? ` · ${result.latency_ms} 毫秒` : ''}`
+    : `不可用 · ${result.detail}`;
+  return { text, ok: result.ok };
+}
+
 function newModelError(models: ProviderModel[], modelId: string): string {
   if (!modelId) return '模型 ID 不能为空';
   if (models.some((model) => model.model_id === modelId)) return '这个模型已经在清单里了';
@@ -200,6 +249,18 @@ export function ProvidersPanel({
     ? baselineProviders.find((provider) => provider.provider_id === selected.provider_id)
     : undefined;
   const isDirty = Boolean(selected && (!baseline || !providerEquals(selected, baseline)));
+  /*
+   * **已保存**的模型 ID（来自生效配置，不是本地草稿）。单模型探测据此判断
+   * 某个模型能不能测：后端只认已保存清单里的模型，草稿里刚加的测不了。
+   */
+  const savedModelIds = useMemo(
+    () =>
+      new Set(
+        (config.providers.find((item) => item.provider_id === selected?.provider_id)?.models ?? [])
+          .map((item) => item.model_id),
+      ),
+    [config.providers, selected?.provider_id],
+  );
   const probe = selected ? probes[selected.provider_id] : undefined;
   const usage = selected ? usageMap[selected.provider_id] : undefined;
   const missingFromProbe = useMemo(() => {
@@ -389,17 +450,19 @@ export function ProvidersPanel({
   const runModelProbe = async (modelId: string) => {
     if (!selected) return;
     const key = `${selected.provider_id}/${modelId}`;
+    const providerId = selected.provider_id;
     setModelProbeBusy((current) => ({ ...current, [key]: true }));
     setActionError('');
     try {
-      const result = await api.probeProviderModel(selected.provider_id, modelId);
+      const result = await api.probeProviderModel(providerId, modelId);
       setModelProbes((current) => ({ ...current, [key]: result }));
     } catch (error) {
       const explained = explainError(error);
       setModelProbes((current) => ({
         ...current,
         [key]: {
-          provider_id: selected.provider_id,
+          provider_id: providerId,
+          model_id: modelId,
           ok: false,
           detail: explained.detail ?? explained.reason,
           latency_ms: 0,
@@ -843,6 +906,16 @@ export function ProvidersPanel({
                   const bound = rolesForModel(resolutions, selected.provider_id, model.model_id);
                   const modelProbeKey = `${selected.provider_id}/${model.model_id}`;
                   const modelProbe = modelProbes[modelProbeKey];
+                  /*
+                   * 单模型探测与目录探测**分开判**：这里不引用 `canProbe`
+                   * （它带的是 `probeUnsupported`——嵌入/重排没有目录端点，
+                   * 但单模型探测是支持的）。发布状态与脏状态仍然共用一套事实。
+                   */
+                  const modelBlocker = modelProbeBlocker({
+                    published: savedModelIds.has(model.model_id),
+                    dirty: isDirty,
+                    probing: Boolean(modelProbeBusy[modelProbeKey]),
+                  });
                   return (
                     <div className={`ms-model${model.enabled ? '' : ' ms-model--off'}`} key={model.model_id}>
                       <div className="ms-model__main">
@@ -853,12 +926,20 @@ export function ProvidersPanel({
                           type="button"
                           className="ms-btn ms-btn--sm ms-model__probe"
                           aria-label={`测试模型 ${model.model_id}`}
-                          title="单独测试这个模型"
-                          disabled={!canProbe || modelProbeBusy[modelProbeKey]}
+                          title={
+                            modelBlocker === 'published'
+                              ? '这个模型还没保存，探测只能针对已保存的模型'
+                              : modelBlocker === 'dirty'
+                                ? '有未保存的修改，先保存再测'
+                                : modelBlocker === 'probing'
+                                  ? '这个模型正在探测'
+                                  : '单独测试这个模型'
+                          }
+                          disabled={modelBlocker !== null}
                           onClick={() => void runModelProbe(model.model_id)}
                         >
                           <RefreshIcon size={12} />
-                          {modelProbeBusy[modelProbeKey] ? '测试中…' : '测试'}
+                          {modelProbeLabel(Boolean(modelProbeBusy[modelProbeKey]), modelBlocker)}
                         </button>
                         {bound.length === 0 ? (
                           <span className="ms-muted ms-model__nobind">未绑定职责</span>
@@ -892,11 +973,11 @@ export function ProvidersPanel({
                       </button>
                       {modelProbe ? (
                         <p
-                          className={`ms-model__probe-result${modelProbe.ok ? ' ms-model__probe-result--ok' : ' ms-model__probe-result--error'}`}
+                          className={`ms-model__probe-result${describeModelProbe(modelProbe).ok ? ' ms-model__probe-result--ok' : ' ms-model__probe-result--error'}`}
                           role="status"
+                          data-testid={`model-probe-${model.model_id}`}
                         >
-                          {modelProbe.ok ? '可用' : '失败'} · {modelProbe.detail}
-                          {modelProbe.latency_ms ? ` · ${modelProbe.latency_ms} 毫秒` : ''}
+                          {describeModelProbe(modelProbe).text}
                         </p>
                       ) : null}
                     </div>

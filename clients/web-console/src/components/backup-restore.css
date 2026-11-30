@@ -32,3 +32,40 @@
 .backup-page__archive small {
   display: block;
 }
+
+.backup-page__schedule {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 0.75rem 1rem;
+  margin-block: 0.75rem;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 1rem;
+}
+
+.backup-page__schedule h2 {
+  margin: 0;
+  font-size: 1rem;
+  flex-basis: 100%;
+}
+
+.backup-page__schedule-toggle,
+.backup-page__schedule-hour {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.backup-page__schedule p {
+  flex-basis: 100%;
+  margin: 0;
+}
+
+.backup-page__schedule select {
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: inherit;
+}

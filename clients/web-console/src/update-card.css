@@ -334,3 +334,7 @@
     align-self: stretch;
   }
 }
+
+.update-card__expired-action {
+  margin-inline-start: 0.75rem;
+}

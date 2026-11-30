@@ -1,7 +1,13 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api';
 import { explainError, type ExplainedError } from '../errors';
-import type { PlatformCapability, StickerFrequency, StickerRecord } from '../types';
+import { navigate } from '../route';
+import type {
+  PlatformCapability,
+  StickerAutoTagResult,
+  StickerFrequency,
+  StickerRecord,
+} from '../types';
 import '../stickers.css';
 
 const EMOTION_LABELS: Record<string, string> = {
@@ -30,8 +36,13 @@ export function StickerExpressionPanel(): React.ReactElement {
   const [notice, setNotice] = useState<string | null>(null);
 
   const [label, setLabel] = useState('');
-  const [emotion, setEmotion] = useState('happy');
+  /** 空串 = 先不分类，留给批量自动打标。**不是**"默认开心"。 */
+  const [emotion, setEmotion] = useState('');
   const [uploading, setUploading] = useState(false);
+  const [tagging, setTagging] = useState(false);
+  const [tagResult, setTagResult] = useState<StickerAutoTagResult | null>(null);
+  const [needsVisionConfig, setNeedsVisionConfig] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
 
   const load = useCallback(async (signal?: AbortSignal) => {
@@ -91,11 +102,50 @@ export function StickerExpressionPanel(): React.ReactElement {
       });
       setItems((prev) => [created, ...prev]);
       setLabel('');
-      setNotice(`已添加「${EMOTION_LABELS[emotion] ?? emotion}」表情包。`);
+      setNotice(
+        created.emotion
+          ? `已添加「${EMOTION_LABELS[created.emotion] ?? created.emotion}」表情包。`
+          : '已添加表情包，标签订为空；可以稍后批量自动打标。',
+      );
     } catch (err) {
       setError(explainError(err));
     } finally {
       setUploading(false);
+    }
+  }
+
+  async function handleEmotion(sticker: StickerRecord, next: string): Promise<void> {
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await api.setStickerEmotion(sticker.sticker_id, next);
+      setItems((prev) => prev.map((item) => (item.sticker_id === sticker.sticker_id ? res.item : item)));
+      setEditingId(null);
+      setNotice(`「${res.item.label}」已标为${EMOTION_LABELS[res.item.emotion] ?? res.item.emotion}。`);
+    } catch (err) {
+      setError(explainError(err));
+    }
+  }
+
+  async function handleAutoTag(): Promise<void> {
+    setError(null);
+    setNotice(null);
+    setNeedsVisionConfig(false);
+    setTagging(true);
+    try {
+      const result = await api.autoTagStickers();
+      setTagResult(result);
+      // 计数是服务端算的，列表以刷新结果为准：两者不一致时，界面必须显示刷新后的状态。
+      const res = await api.listStickers();
+      setItems(res.items);
+    } catch (err) {
+      const explained = explainError(err);
+      setError(explained);
+      // 409 = 没配视觉模型或还在测试模式。这是**配置没做好**，不是网络问题，
+      // 所以给一个能点过去的入口，而不是只说一句失败。
+      setNeedsVisionConfig(explained.code === 'config_invalid' || explained.code === 'conflict');
+    } finally {
+      setTagging(false);
     }
   }
 
@@ -117,7 +167,17 @@ export function StickerExpressionPanel(): React.ReactElement {
             <h2>情绪联动表情包</h2>
             <p className="page__hint">按当前情绪自然发送匹配表情；不支持表情包的接入器会自动静默降级为纯文本。</p>
           </div>
-          <div className="stk__freq" role="group" aria-label="发送频率">
+          <div className="stk__head-actions">
+            <button
+              type="button"
+              className="btn"
+              data-testid="sticker-auto-tag"
+              disabled={tagging || items.length === 0}
+              onClick={() => void handleAutoTag()}
+            >
+              {tagging ? '自动打标中…' : '批量自动打标'}
+            </button>
+            <div className="stk__freq" role="group" aria-label="发送频率">
             {FREQUENCY_OPTIONS.map((opt) => (
               <button
                 key={opt.value}
@@ -126,9 +186,10 @@ export function StickerExpressionPanel(): React.ReactElement {
                 aria-pressed={frequency === opt.value}
                 onClick={() => void handleFrequency(opt.value)}
               >
-                {opt.label}
+                  {opt.label}
               </button>
             ))}
+            </div>
           </div>
         </div>
 
@@ -141,7 +202,13 @@ export function StickerExpressionPanel(): React.ReactElement {
             placeholder="表情名称（可选）"
             onChange={(e) => setLabel(e.target.value)}
           />
-          <select className="stk__select" value={emotion} onChange={(e) => setEmotion(e.target.value)}>
+          <select
+            className="stk__select"
+            aria-label="情绪标签"
+            value={emotion}
+            onChange={(e) => setEmotion(e.target.value)}
+          >
+            <option value="">先不分类（等自动打标）</option>
             {emotionTags.map((tag) => (
               <option key={tag} value={tag}>{EMOTION_LABELS[tag] ?? tag}</option>
             ))}
@@ -163,6 +230,23 @@ export function StickerExpressionPanel(): React.ReactElement {
           />
         </div>
 
+        {tagResult ? (
+          <div className="stk__notice" role="status" data-testid="sticker-auto-tag-result">
+            共 {tagResult.total} 张：新标 {tagResult.tagged} 张，保留手工标注 {tagResult.skipped_manual} 张，
+            跳过不可用 {tagResult.skipped_invalid} 张。
+          </div>
+        ) : null}
+        {needsVisionConfig ? (
+          <div className="stk__error" role="alert">
+            <strong>自动打标需要先配好视觉模型</strong>
+            <p>
+              当前没有可用的感知模型，或还处在测试模式。
+              <button type="button" className="link-button" onClick={() => navigate('/settings/model')}>
+                去设置里配置
+              </button>
+            </p>
+          </div>
+        ) : null}
         {notice ? <div className="stk__notice" role="status">{notice}</div> : null}
         {error ? (
           <div className="stk__error" role="alert">
@@ -176,12 +260,33 @@ export function StickerExpressionPanel(): React.ReactElement {
         ) : (
           <div className="stk__grid">
             {items.map((item) => (
-              <div key={item.sticker_id} className="stk__card">
+              <div key={item.sticker_id} className="stk__card" data-testid={`sticker-card-${item.sticker_id}`}>
                 <img className="stk__img" src={item.image_url} alt={item.label} loading="lazy" />
                 <div className="stk__card-meta">
                   <strong>{item.label}</strong>
-                  <span>{EMOTION_LABELS[item.emotion] ?? item.emotion}</span>
+                  <span>{item.emotion ? EMOTION_LABELS[item.emotion] ?? item.emotion : '未分类'}</span>
                 </div>
+                {editingId === item.sticker_id ? (
+                  <select
+                    className="stk__select"
+                    aria-label={`${item.label} 的情绪标签`}
+                    value={item.emotion}
+                    onChange={(e) => void handleEmotion(item, e.target.value)}
+                  >
+                    <option value="" disabled>选择标签</option>
+                    {emotionTags.map((tag) => (
+                      <option key={tag} value={tag}>{EMOTION_LABELS[tag] ?? tag}</option>
+                    ))}
+                  </select>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn stk__del"
+                    onClick={() => setEditingId(item.sticker_id)}
+                  >
+                    改标签
+                  </button>
+                )}
                 <button type="button" className="btn stk__del" onClick={() => void handleDelete(item)}>
                   删除
                 </button>

@@ -1429,3 +1429,38 @@
     align-items: center;
   }
 }
+
+/* --------------------------------------------------------- 创作生图与衣橱 */
+
+.creative-draft__image {
+  display: block;
+  width: min(100%, 420px);
+  margin: 8px 0;
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  background: var(--paper-raised);
+}
+
+.creative-draft__targets {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 10px;
+  margin: 8px 0;
+}
+
+.wardrobe-weather {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  margin: 10px 0;
+  font-size: 13px;
+  color: var(--ink-soft);
+}
+
+.wardrobe-weather__item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  cursor: pointer;
+}
