@@ -285,6 +285,20 @@ def test_turn_parses_against_the_snapshot_and_reports_the_choice() -> None:
     assert "sticker" in payload_keys
 
 
+def test_turn_reads_only_a_list_snapshot_of_offered_emotions() -> None:
+    """必须失败于：把 ``meta`` 里任意可迭代值都当情绪表。
+
+    字符串也可迭代：``"happy"`` 会被拆成 h/a/p/y 四个"已宣告情绪"。
+    """
+    from ling.kernel.turn import _offered_sticker_emotions
+
+    offered = SimpleNamespace(meta={"sticker_offer": ["happy", "shy"]})
+    assert _offered_sticker_emotions(offered) == frozenset({"happy", "shy"})
+    assert _offered_sticker_emotions(SimpleNamespace(meta={"sticker_offer": "happy"})) == frozenset()
+    assert _offered_sticker_emotions(SimpleNamespace(meta={})) == frozenset()
+    assert _offered_sticker_emotions(SimpleNamespace()) == frozenset()
+
+
 def test_bridge_sends_sticker_only_after_all_text_parts_landed() -> None:
     tree = ast.parse((ROOT / "kernel" / "bridge.py").read_text(encoding="utf-8"))
     found = False

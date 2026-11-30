@@ -1262,9 +1262,7 @@ class TurnCoordinator:
                     visible_message_ids=(
                         None if compiled.reply_ids is None else dict(compiled.reply_ids)
                     ),
-                    sticker_emotions=frozenset(
-                        str(tag) for tag in (compiled.meta.get("sticker_offer") or ())
-                    ),
+                    sticker_emotions=_offered_sticker_emotions(compiled),
                 )
 
                 # 权限硬门（设计文档 §1 第 7 条）：
@@ -4747,6 +4745,19 @@ def _channel_id_of(compiled: object) -> str:
     if not isinstance(env_meta, dict):
         return ""
     return str(env_meta.get("channel") or "")
+
+
+def _offered_sticker_emotions(compiled: object) -> frozenset[str]:
+    """编译期宣告给她的表情包情绪（``compiled.meta["sticker_offer"]``）。
+
+    收尾解析 ``[sticker:情绪]`` 只认这一份快照。``meta`` 的值类型是 ``object``，
+    不是列表就当没宣告：宁可这一轮不发图，也不把别的形状硬当成情绪表。
+    """
+    meta = getattr(compiled, "meta", None)
+    offer = meta.get("sticker_offer") if isinstance(meta, dict) else None
+    if not isinstance(offer, (list, tuple, set, frozenset)):
+        return frozenset()
+    return frozenset(str(tag) for tag in offer)
 
 
 def describe_turn_failure(data: dict[str, Any] | None) -> str:
