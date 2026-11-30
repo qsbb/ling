@@ -1262,6 +1262,9 @@ class TurnCoordinator:
                     visible_message_ids=(
                         None if compiled.reply_ids is None else dict(compiled.reply_ids)
                     ),
+                    sticker_emotions=frozenset(
+                        str(tag) for tag in (compiled.meta.get("sticker_offer") or ())
+                    ),
                 )
 
                 # 权限硬门（设计文档 §1 第 7 条）：
@@ -2995,6 +2998,7 @@ class TurnCoordinator:
         # 之后就不好判断它是尾句了。
         segments: list[str] = [delivered] if delivered else []
         expression = None
+        sticker_choice: str | None = None
         dropped_quote: str | None = None
         if delivered and not literal_reply:
             from ling.capabilities.chunking import plan_parts
@@ -3045,6 +3049,13 @@ class TurnCoordinator:
             # 这里用默认 `None` 并让 `parse_expression` 显式处理"没环境"=
             # 只做形状校验，语义是一句话说得清的。
             delivered, expression = parse_expression(delivered, env=expression_env)
+            # 表情包标记同样要剥掉；只认本轮宣告过的情绪（同一份快照）。
+            from ling.capabilities.sticker_choice import parse_sticker_choice
+
+            delivered, sticker_choice = parse_sticker_choice(
+                delivered,
+                allowed=expression_env.sticker_emotions if expression_env is not None else (),
+            )
             # **引用必须指向真实存在、且她这轮真的看到过的消息 id。**
             #
             # 原来提示词写的是 `[quote:消息序号]`，而上下文里从来没有给过任何
@@ -3538,11 +3549,14 @@ class TurnCoordinator:
                     # 投递层据此真的做出来；正文里已经剥掉了标记。
                     "expression": (
                         {
-                            "at": list(expression.at),
-                            "quote": expression.quote,
-                            "poke": list(expression.poke),
+                            "at": list(expression.at) if expression is not None else [],
+                            "quote": expression.quote if expression is not None else None,
+                            "poke": list(expression.poke) if expression is not None else [],
+                            # 她选的表情包情绪（已在收尾时按快照校验过）；投递层在
+                            # 正文全部送达后再发，并二次核对冷却。
+                            "sticker": sticker_choice,
                         }
-                        if expression is not None
+                        if expression is not None or sticker_choice
                         else None
                     ),
                     # 她想引用但 id 对不上（不是真消息）——留痕，别让它静默消失。

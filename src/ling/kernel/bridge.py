@@ -23,6 +23,7 @@ import random
 import re
 import time
 import uuid
+import zlib
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, cast
 
@@ -2513,7 +2514,120 @@ class InboundBridge:
                 },
             )
 
+        sticker = (expression or {}).get("sticker")
+        if sticker and turn_id and sent > 0 and sent == len(sendable) and not uncertain:
+            # 她在回复里选了表情包：正文**全部**送达之后再补一张图。正文没发完
+            # 或结果未知时不补——先到一张图、后面的话却没了，比少一张图更难解释。
+            await self._deliver_sticker(
+                envelope=envelope,
+                emotion=str(sticker),
+                turn_id=turn_id,
+                subject_id=subject_id,
+                is_group=is_group,
+                service=service,
+                gate=gate,
+                plan_id=plan_id if use_plan else None,
+                part_ordinal=len(sendable) + 1 if use_plan else None,
+                delivery_allowed=delivery_allowed,
+            )
+
         return ReplyDelivery(parts_sent=sent, parts_total=len(parts), uncertain=uncertain)
+
+    async def _deliver_sticker(
+        self,
+        *,
+        envelope: InteractionEnvelope,
+        emotion: str,
+        turn_id: str,
+        subject_id: str,
+        is_group: bool,
+        service: object,
+        gate: object,
+        plan_id: str | None,
+        part_ordinal: int | None,
+        delivery_allowed: object,
+    ) -> bool:
+        """把她选的表情包作为正文之后的独立一条发出去。
+
+        表情包是**装饰**：选不出、发不出都只记日志，不影响这一轮的送达结论
+        （`ReplyDelivery` 只数正文段）。投递前按同一套判据再核一次渠道、库存与
+        冷却（编译到投递之间可能已过去几十秒），发出去才记冷却。
+        """
+        from ling.capabilities.sticker_choice import pick_sticker_ref, record_sticker_sent
+        from ling.config import get_settings
+        from ling.ports.channel import OutboundMessage
+
+        channel = str(getattr(self._connector, "connector_id", ""))
+        try:
+            turn = await self._session.get(Turn, turn_id)
+            window_id = str(turn.window_id) if turn is not None else ""
+            data_dir = (self._settings or get_settings()).data_dir
+            picked = pick_sticker_ref(
+                data_dir,
+                channel=channel,
+                window_id=window_id,
+                emotion=emotion,
+                seed=zlib.crc32(turn_id.encode("utf-8")),
+            )
+        except Exception as exc:  # noqa: BLE001 - 选图失败不影响正文
+            logger.debug("表情包选择失败 turn=%s type=%s", turn_id, type(exc).__name__)
+            return False
+        if picked is None:
+            emit_event(
+                logger,
+                logging.INFO,
+                event_name="sticker_skipped",
+                message="她选了表情包，但此刻渠道/库存/冷却不允许，未发送",
+                attributes={"channel": channel, "emotion": emotion, "turn_id": turn_id},
+            )
+            return False
+        sticker_id, ref = picked
+        try:
+            async with gate.lock:  # type: ignore[attr-defined]
+                await gate.pace(first=False)  # type: ignore[attr-defined]
+                if not await delivery_allowed():  # type: ignore[operator]
+                    return False
+                outcome = await service.deliver(  # type: ignore[attr-defined]
+                    connector=self._connector,
+                    message=OutboundMessage(
+                        operation_id=f"op_{uuid.uuid4().hex[:16]}",
+                        window_ref=envelope.window_ref,
+                        text="",
+                        is_group=is_group,
+                        media_refs=[ref],
+                    ),
+                    actor_id=self._actor_id,
+                    subject_id=subject_id,
+                    payload_extra={
+                        "reply_plan": plan_id,
+                        "part_ordinal": part_ordinal,
+                        "sticker_id": sticker_id,
+                        "sticker_emotion": emotion,
+                    },
+                    plan_id=plan_id,
+                    part_ordinal=part_ordinal,
+                )
+                await self._session.commit()
+        except Exception as exc:  # noqa: BLE001 - 表情包发送失败不影响正文
+            logger.debug("表情包发送失败 turn=%s type=%s", turn_id, type(exc).__name__)
+            return False
+        from ling.contracts.v1 import OperationState
+
+        if outcome.delivered or (outcome.skipped and outcome.state is OperationState.succeeded):
+            record_sticker_sent(data_dir, window_id)
+            return True
+        emit_event(
+            logger,
+            logging.INFO,
+            event_name="sticker_not_delivered",
+            message="表情包没有确认送达（正文已送达，不重发）",
+            attributes={
+                "channel": channel,
+                "emotion": emotion,
+                "detail": (getattr(outcome, "detail", "") or "")[:200],
+            },
+        )
+        return False
 
 
 __all__ = ["BridgeResult", "InboundBridge"]

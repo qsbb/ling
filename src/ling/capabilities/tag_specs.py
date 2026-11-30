@@ -207,6 +207,10 @@ class TurnEnvironment:
     visible_message_ids: Mapping[str, str] | None = None
     #: 本轮真实可指向的账号（QQ 号）。为空 = **不校验**（见下列说明）。
     allowed_targets: frozenset[str] = field(default_factory=frozenset)
+    #: 本轮宣告过的表情包情绪（`capabilities/sticker_choice.sticker_offer` 在编译时
+    #: 算好、写进 `compiled.meta["sticker_offer"]`）。空 = 没宣告，`[sticker:…]` 一律
+    #: 剥掉不执行。与提示词同一份快照，收尾不重查。
+    sticker_emotions: frozenset[str] = field(default_factory=frozenset)
 
 
 #: 「缺少 `supports_mention` / `supports_quote` 时，用哪些既有事实推导」。

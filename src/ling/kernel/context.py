@@ -1779,7 +1779,22 @@ class ContextCompiler:
                     visibility=Visibility.subject_private,
                     token_budget=DEFAULT_BUDGETS["capabilities"], cache_tier="static",
                 ))
-        expression_help = "\n".join(filter(None, (expression_help, self._voice_help)))
+        # 表情包：只在渠道真能发、库里真有、频率与冷却允许时宣告（零内容零 token）。
+        # 宣告了哪些写进 meta，收尾解析按同一份快照判定，不在收尾时重查。
+        sticker_help = ""
+        try:
+            from ling.capabilities.sticker_choice import render_sticker_help, sticker_offer
+
+            _sticker_dir = self._data_dir if self._data_dir is not None else get_settings().data_dir
+            _sticker_emotions = sticker_offer(_sticker_dir, channel=channel, window_id=window_id)
+            if _sticker_emotions:
+                compiled_meta["sticker_offer"] = list(_sticker_emotions)
+                sticker_help = render_sticker_help(_sticker_emotions)
+        except Exception as exc:  # noqa: BLE001 - 表情包宣告失败不影响对话
+            logger.debug("表情包宣告降级: %s", type(exc).__name__)
+        expression_help = "\n".join(
+            filter(None, (expression_help, self._voice_help, sticker_help))
+        )
         if expression_help:
             contributions.append(
                 ContextContribution(
