@@ -376,14 +376,18 @@ function connectorInstancePath(scope: string, instanceId: string): string {
 
 /** 发送/重试返回原始 SSE 响应，由 sse.ts 解析。 */
 async function postStream(path: string, body: unknown | null, signal: AbortSignal): Promise<Response> {
+  return openStream(path, {
+    ...(body === null ? { method: 'POST' } : jsonInit('POST', body)),
+    headers: { Accept: 'text/event-stream', ...(body === null ? {} : { 'Content-Type': 'application/json' }) },
+    signal,
+  });
+}
+
+/** 续传是 GET；错误与 401 的处理必须和发送一模一样，所以共用一个出口。 */
+async function openStream(path: string, init: RequestInit): Promise<Response> {
   let response: Response;
   try {
-    response = await fetch(path, {
-      ...(body === null ? { method: 'POST' } : jsonInit('POST', body)),
-      credentials: 'same-origin',
-      headers: { Accept: 'text/event-stream', ...(body === null ? {} : { 'Content-Type': 'application/json' }) },
-      signal,
-    });
+    response = await fetch(path, { ...init, credentials: 'same-origin' });
   } catch (cause) {
     if (cause instanceof DOMException && cause.name === 'AbortError') {
       throw cause;
@@ -963,6 +967,21 @@ export const api = {
   },
   retryTurn(turnId: string, signal: AbortSignal) {
     return postStream(`/v1/turns/${encodeURIComponent(turnId)}/retry`, null, signal);
+  },
+  /**
+   * `GET /v1/turns/{id}/resume`：断线续传（SSE，一次性回放到此刻为止）。
+   *
+   * `since` 是已拿到的最后一段续传序号（实时流的 delta 不带序号，第一次传 0）；
+   * `attempt` 缺省时服务端用当前尝试，之后应固定为第一次续传报回的那个。
+   */
+  resumeTurn(turnId: string, since: number, attempt: number | null, signal: AbortSignal) {
+    const query = new URLSearchParams({ since: String(Math.max(0, Math.trunc(since))) });
+    if (attempt !== null) query.set('attempt', String(attempt));
+    return openStream(`/v1/turns/${encodeURIComponent(turnId)}/resume?${query.toString()}`, {
+      method: 'GET',
+      headers: { Accept: 'text/event-stream' },
+      signal,
+    });
   },
   stopTurn(turnId: string): Promise<StopResponse> {
     return request<StopResponse>(`/v1/turns/${encodeURIComponent(turnId)}/stop`, {

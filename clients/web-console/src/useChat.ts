@@ -18,6 +18,7 @@ import type { VoiceMessageView } from './components/VoicePlayer';
 import { newClientTurnId } from './format';
 import { navigate, routePath } from './route';
 import { consumeSse, StreamAbortError, StreamTimeoutError } from './sse';
+import { buildRecoveredFinal, followTurnResume } from './turnResume';
 import {
   mergeRecallProposals,
   proposalFromServer,
@@ -1023,10 +1024,8 @@ export function useChat(
          * 空回复的本地占位气泡也已经在 `applyFinal` 里按 `decision` 拆掉了），
          * 代价是一次 GET。
          *
-         * **注意当前接线**：业务代码还没有接 `GET /turns/{id}/resume`（重连时
-         * 走的是 `loadMessages` 重新对账整页，见 `activeTurn` 轮询与页面刷新），
-         * 所以这条对齐今天主要是"终态那一拍列表可能比写库早"的兜底。续传接上
-         * 之后它就是沉默轮次唯一的理由来源——两者都靠它。
+         * 续传路径（`recoverViaResume`）先拿一次权威页拼出终态再调到这里，
+         * 这条对齐仍会再跑一次：它同时兜住"终态那一拍列表可能比写库早"。
          */
         void loadMessages(sessionId);
       };
@@ -1100,6 +1099,52 @@ export function useChat(
         }
       };
 
+      /**
+       * 实时流断了、但服务端已经认领了这一轮（拿到过 `turn_id`）：用续传把
+       * 这一轮接回来，而不是当场判"生成失败"。
+       *
+       * 返回 `true` 表示终态已经由续传落到界面上（与实时终态走同一个
+       * `applyFinal`），调用方不再报错；`false` 表示接不回来（轮次不存在、
+       * 连续失败、等太久），调用方按原来的方式处理。
+       *
+       * 期间 `live` 保持不变：轮询那条路径（`activeTurn`）在 `live` 存在时
+       * 不会启动，同一轮不会被两条路径同时追。停止按钮也照常可用。
+       */
+      const recoverViaResume = async (): Promise<boolean> => {
+        const resumeTurnId = turnId;
+        if (!resumeTurnId || terminal || !owned()) return false;
+        patchLive({ turnId: resumeTurnId, state: 'streaming' });
+        const outcome = await followTurnResume({
+          fetchResume: (since, attempt, signal) => api.resumeTurn(resumeTurnId, since, attempt, signal),
+          signal: controller.signal,
+          initialText: accumulated,
+          idleMs: STREAM_IDLE_MS,
+          onProgress: (progress) => {
+            if (!owned() || liveRef.current?.stopRequested) return;
+            // 快照/重放给的是**整段**正文：替换，不追加；空的不覆盖已有文字。
+            if (progress.text && progress.text !== accumulated) {
+              accumulated = progress.text;
+              ensureActor();
+              updateActor({ text: accumulated, state: 'streaming' });
+            }
+          },
+        });
+        if (outcome.kind !== 'finished' || !owned()) return false;
+        if (outcome.progress.text) accumulated = outcome.progress.text;
+        let page: ChatMessage[] | null = null;
+        try {
+          page = (await api.messages(sessionId, PAGE_SIZE)).messages;
+        } catch {
+          page = null;
+        }
+        // 拿不到权威页、又没有正文：分不清"她没回"和"语音回复"，交还给原路径。
+        if (page === null && !accumulated) return false;
+        const recovered = buildRecoveredFinal(resumeTurnId, outcome.progress, page ?? []);
+        if (!owned()) return false;
+        applyFinal(recovered.eventName, recovered.data);
+        return true;
+      };
+
       try {
         const response =
           kind === 'send'
@@ -1111,12 +1156,25 @@ export function useChat(
           idleMs: STREAM_IDLE_MS,
         });
         if (!terminal && owned()) {
-          // 流被网关提前关闭/幂等重放未给终态：以服务端消息为准
-          await loadMessages(sessionId);
+          // 流被网关提前关闭/幂等重放未给终态：先续传，接不回来再以服务端消息为准
+          if (!(await recoverViaResume())) await loadMessages(sessionId);
         }
       } catch (error) {
         if (error instanceof StreamAbortError) return;
         if (!owned()) return;
+        /*
+         * 流已建立（有 `turn_id`）之后的传输层故障——网络断开、读超时——
+         * 不等于这一轮失败：服务端多半还在生成，或者已经生成完了。
+         * 先续传；HTTP 层明确拒绝（`ApiError`）的不续传，那是服务端的结论。
+         */
+        if (turnId && !(error instanceof ApiError)) {
+          try {
+            if (await recoverViaResume()) return;
+          } catch (resumeError) {
+            if (resumeError instanceof StreamAbortError) return;
+          }
+          if (!owned()) return;
+        }
         const explained: ExplainedError =
           error instanceof StreamTimeoutError
             ? {

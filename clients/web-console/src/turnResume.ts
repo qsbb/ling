@@ -1,0 +1,254 @@
+/**
+ * 断线续传：实时流断了，但这一轮还在服务端跑（或已经跑完）时，用
+ * `GET /turns/{id}/resume` 把它接回来。
+ *
+ * ## 为什么第一次一定从 `since=0` 起步
+ *
+ * 实时流里的 `delta` **不带序号**（只有续传帧带），前端不知道自己读到了
+ * 第几段。所以第一次续传要整段重放：`turn.resumed.complete=true` 且
+ * `from=0` 时，用重放出来的片段**重建**全文，而不是接在已有文字后面——
+ * 接在后面就是同一段话显示两遍。之后的轮询才按续传帧里的序号 `since=n`。
+ *
+ * ## 续传帧里没有什么
+ *
+ * `turn.finished` 只带 `state`，**没有** `decision` 和 `message`：沉默轮次在
+ * 续传里没有任何标记。所以终态之后必须拿一次权威消息页，再由
+ * `buildRecoveredFinal` 拼出与实时 `turn.completed` 同形的终态——"她没回"的
+ * 理由来自用户消息上的 `handled_as=ignored` / `handled_reason`，回复正文来自
+ * 落库的 actor 消息（它带 `message_id`，本地气泡据此被服务端那条替换，
+ * 不会出现两条）。
+ *
+ * ## 续传接口是一次性的
+ *
+ * 服务端回放"到此刻为止"的片段后就关流，不会一直跟随。轮次没结束时，
+ * 隔一会儿按游标再要一次，直到 `turn.finished`、连续失败或超时。
+ */
+import { consumeSse, StreamAbortError } from './sse';
+import type { ChatMessage, SseEvent, TurnFinalData, TurnState } from './types';
+
+export interface ResumeProgress {
+  /** 目前能拼出来的正文。 */
+  text: string;
+  /** 已拿到的最后一段续传序号；0 表示还没拿到任何带序号的片段。 */
+  cursor: number;
+  /** 服务端认定的尝试号；第一次续传之前未知。 */
+  attempt: number | null;
+  /** 服务端最后报的轮次状态。 */
+  state: string | null;
+  /** 收到了 `turn.finished`。 */
+  finished: boolean;
+}
+
+export function initialResumeProgress(text: string): ResumeProgress {
+  return { text, cursor: 0, attempt: null, state: null, finished: false };
+}
+
+function numberField(data: Record<string, unknown>, key: string): number | null {
+  const value = data[key];
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function stringField(data: Record<string, unknown>, key: string): string | null {
+  const value = data[key];
+  return typeof value === 'string' ? value : null;
+}
+
+/** 把一帧续传事件折进进度里。纯函数：同一帧重复到达不会让正文重复。 */
+export function applyResumeEvent(progress: ResumeProgress, event: SseEvent): ResumeProgress {
+  const data = event.data;
+  switch (event.event) {
+    case 'turn.resumed': {
+      const attempt = numberField(data, 'attempt') ?? progress.attempt;
+      const from = numberField(data, 'from') ?? 0;
+      const state = stringField(data, 'state') ?? progress.state;
+      let { text, cursor } = progress;
+      // 换了一次尝试：旧游标和旧正文都属于上一次，作废。
+      if (progress.attempt !== null && attempt !== progress.attempt) {
+        text = '';
+        cursor = 0;
+      }
+      // 从头完整重放：接下来的 delta 就是全文，在空白上重建。
+      if (data.complete === true && from === 0) {
+        text = '';
+        cursor = 0;
+      }
+      return { ...progress, attempt, state, text, cursor };
+    }
+    case 'turn.snapshot': {
+      // 片段已清理，服务端给的是权威快照：整段替换，不是追加。
+      const text = stringField(data, 'text');
+      return text === null ? progress : { ...progress, text };
+    }
+    case 'delta': {
+      const chunk = stringField(data, 'text');
+      if (!chunk) return progress;
+      const sequence = numberField(data, 'sequence');
+      if (sequence === null) return { ...progress, text: progress.text + chunk };
+      if (sequence <= progress.cursor) return progress;
+      return { ...progress, text: progress.text + chunk, cursor: sequence };
+    }
+    case 'turn.finished':
+      return { ...progress, state: stringField(data, 'state') ?? progress.state, finished: true };
+    default:
+      return progress;
+  }
+}
+
+export type FollowOutcome =
+  | { kind: 'finished'; progress: ResumeProgress }
+  | {
+      kind: 'gave_up';
+      progress: ResumeProgress;
+      /** deadline：等太久；errors：连续失败；forbidden：轮次不存在或无权访问。 */
+      reason: 'deadline' | 'errors' | 'forbidden';
+      error: unknown;
+    };
+
+export interface FollowOptions {
+  fetchResume: (since: number, attempt: number | null, signal: AbortSignal) => Promise<Response>;
+  signal: AbortSignal;
+  initialText: string;
+  onProgress?: (progress: ResumeProgress) => void;
+  /** 两次续传之间的等待（毫秒），用完后沿用最后一个。 */
+  delays?: readonly number[];
+  maxConsecutiveErrors?: number;
+  /** 总等待上限：与服务端片段日志的保留期（10 分钟）同量级。 */
+  deadlineMs?: number;
+  idleMs?: number;
+  now?: () => number;
+  sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
+}
+
+export const RESUME_DELAYS_MS: readonly number[] = [600, 1_200, 2_000, 3_000];
+
+function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new StreamAbortError());
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(handle);
+      reject(new StreamAbortError());
+    };
+    const handle = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function isAbort(error: unknown): boolean {
+  return (
+    error instanceof StreamAbortError
+    || (error instanceof DOMException && error.name === 'AbortError')
+  );
+}
+
+function httpStatus(error: unknown): number | null {
+  const status = (error as { status?: unknown } | null)?.status;
+  return typeof status === 'number' ? status : null;
+}
+
+/**
+ * 反复续传直到这一轮结束。取消（切会话、卸载）时抛 `StreamAbortError`，
+ * 与实时流的取消语义一致。
+ */
+export async function followTurnResume(options: FollowOptions): Promise<FollowOutcome> {
+  const {
+    fetchResume,
+    signal,
+    onProgress,
+    delays = RESUME_DELAYS_MS,
+    maxConsecutiveErrors = 3,
+    deadlineMs = 10 * 60_000,
+    idleMs = 0,
+    now = () => Date.now(),
+    sleep = abortableSleep,
+  } = options;
+  let progress = initialResumeProgress(options.initialText);
+  const startedAt = now();
+  let consecutiveErrors = 0;
+  let lastError: unknown = null;
+  for (let round = 0; ; round += 1) {
+    if (signal.aborted) throw new StreamAbortError();
+    try {
+      const response = await fetchResume(progress.cursor, progress.attempt, signal);
+      await consumeSse(
+        response,
+        (event) => {
+          progress = applyResumeEvent(progress, event);
+        },
+        { signal, idleMs },
+      );
+      consecutiveErrors = 0;
+      onProgress?.(progress);
+      if (progress.finished) return { kind: 'finished', progress };
+    } catch (error) {
+      if (isAbort(error)) throw new StreamAbortError();
+      lastError = error;
+      const status = httpStatus(error);
+      if (status === 401 || status === 403 || status === 404) {
+        return { kind: 'gave_up', progress, reason: 'forbidden', error };
+      }
+      consecutiveErrors += 1;
+      if (consecutiveErrors >= maxConsecutiveErrors) {
+        return { kind: 'gave_up', progress, reason: 'errors', error };
+      }
+    }
+    if (now() - startedAt >= deadlineMs) {
+      return { kind: 'gave_up', progress, reason: 'deadline', error: lastError };
+    }
+    const delay = delays[Math.min(round, delays.length - 1)] ?? 1_000;
+    await sleep(delay, signal);
+  }
+}
+
+export interface RecoveredFinal {
+  eventName: 'turn.completed' | 'turn.stopped' | 'turn.failed';
+  data: TurnFinalData;
+}
+
+/**
+ * 用续传终态 + 权威消息页，拼出与实时终态事件同形的载荷，交给原有的
+ * 终态处理（`applyFinal`）——两条路径共用一份"怎么画终态"的逻辑。
+ */
+export function buildRecoveredFinal(
+  turnId: string,
+  progress: ResumeProgress,
+  page: readonly ChatMessage[],
+): RecoveredFinal {
+  const state = (progress.state ?? 'failed') as TurnState;
+  const eventName: RecoveredFinal['eventName'] =
+    state === 'completed' ? 'turn.completed' : state === 'stopped' ? 'turn.stopped' : 'turn.failed';
+  let actor: ChatMessage | null = null;
+  let user: ChatMessage | null = null;
+  for (const message of page) {
+    if (message.turn_id !== turnId) continue;
+    if (message.role === 'actor' && (actor === null || message.sequence > actor.sequence)) {
+      actor = message;
+    } else if (message.role === 'user' && user === null) {
+      user = message;
+    }
+  }
+  const data: TurnFinalData = {
+    turn_id: turnId,
+    state,
+    message: actor,
+    model_label: actor?.model_label ?? null,
+  };
+  if (actor === null) data.text = progress.text;
+  if (eventName === 'turn.completed' && actor === null && !progress.text.trim()) {
+    // 完成了、没有正文、也没有落库的回复：这一轮是她选择不回。
+    // 理由以用户消息上的处置为准；拿不到时由终态处理给默认说法。
+    data.decision = 'silence';
+    if (user?.handled_as === 'ignored' && user.handled_reason) {
+      data.decision_reason = user.handled_reason;
+    }
+  }
+  if (eventName === 'turn.failed') {
+    data.error = { code: actor?.error_code ?? 'internal', message: '生成失败', retriable: true };
+  }
+  return { eventName, data };
+}
