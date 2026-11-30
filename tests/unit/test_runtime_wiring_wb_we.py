@@ -205,7 +205,9 @@ class TestAutonomyRuntimeWiring:
             "win_priv", "你也早点睡", speaker_id="actor_ling", is_bot=True, timestamp_ms=2000
         ).allow
 
-        # 第 3 轮客套应答触发 AirGuard 熔断
+        # 第 3 轮客套应答：客套收尾按人设来（2026-11-30 需求变更），守卫只给
+        # 决策一条处境事实、不再硬停；这里没有模型参与，按既有规则照常回。
+        # 人设决策路径的断言见 test_air_guard_bridge_wiring.py。
         c3 = await service.choose(
             private_ctx,
             text="好的",
@@ -214,9 +216,8 @@ class TestAutonomyRuntimeWiring:
             is_bot_speaker=False,
             timestamp_ms=3000,
         )
-        assert c3.respond is False
-        assert c3.skip_code == "polite_closure_loop"
-        assert c3.model_status is ModelStatus.not_asked
+        assert c3.respond is True
+        assert c3.skip_code != "polite_closure_loop"
 
         # 多 Bot 互聊熔断（独立窗口）
         group_ctx = DecisionContext(is_group=True, mentioned=True)

@@ -252,8 +252,11 @@ class AutonomyTurnService:
                 skip_code=baseline.skip_code,
             )
 
-        # ---- 零 LLM 社交微守卫（AirGuard 客套/Bot 互聊熔断 + 群聊指向他人抑制） ----
-        guard_choice = evaluate_runtime_social_guards(
+        # ---- 零 LLM 社交微守卫 ----
+        # 硬停：多 Bot 互聊死循环、群聊明确指向他人（机器与礼仪问题，不归人设管）。
+        # 软信号：客套收尾——"再说一句晚安还是就此打住"按人设来，交给下面的
+        # 模型决策当作处境事实；模型不参与时按既有规则（配置）走。
+        assessment = assess_runtime_social_guards(
             ctx,
             text=text,
             air_guard=air_guard if air_guard is not None else self._air_guard,
@@ -263,8 +266,8 @@ class AutonomyTurnService:
             timestamp_ms=timestamp_ms,
             group_target_signals=group_target_signals,
         )
-        if guard_choice is not None:
-            return guard_choice
+        if assessment.hard is not None:
+            return assessment.hard
 
         if not self._model_may_decide(ctx, policy, baseline):
             return TurnChoice(
@@ -293,7 +296,7 @@ class AutonomyTurnService:
             )
 
         # ---- 模型参与 ----
-        verdict = await self._ask(ctx, text, situation=situation)
+        verdict = await self._ask(ctx, text, situation=situation, social_note=assessment.note)
         if verdict is None:
             # 退回基线。**不猜**——拿不到就按规则走，并如实标记状态。
             return TurnChoice(
@@ -391,7 +394,12 @@ class AutonomyTurnService:
         return Situation()
 
     async def _ask(
-        self, ctx: DecisionContext, text: str, *, situation: Situation | None = None
+        self,
+        ctx: DecisionContext,
+        text: str,
+        *,
+        situation: Situation | None = None,
+        social_note: str | None = None,
     ) -> tuple[bool, str, str, Followup | None] | None:
         if self._router is None or self._config_reader is None:
             self._last_status = ModelStatus.unbound
@@ -404,7 +412,7 @@ class AutonomyTurnService:
 
         profile = GROUP_PROFILE if ctx.is_group else PRIVATE_PROFILE
         persona = await self._persona_text()
-        text_block = _describe(ctx, text, situation)
+        text_block = _describe(ctx, text, situation, social_note=social_note)
         chunks: list[str] = []
         try:
             async for chunk, outcome in self._router.stream(  # type: ignore[attr-defined]
@@ -453,7 +461,13 @@ def _system_prompt(persona: str) -> str:
     return f"{CHOICE_PROMPT}\n\n你是谁（按这个来，不要按别的规矩来）：\n{persona}"
 
 
-def _describe(ctx: DecisionContext, text: str, situation: Situation | None = None) -> str:
+def _describe(
+    ctx: DecisionContext,
+    text: str,
+    situation: Situation | None = None,
+    *,
+    social_note: str | None = None,
+) -> str:
     """把处境写成模型能用的判断依据。
 
     刻意**不给**原始聊天记录——那会让模型倾向于"接上话题"，
@@ -479,6 +493,9 @@ def _describe(ctx: DecisionContext, text: str, situation: Situation | None = Non
             parts.append(f"我此刻的情绪：{situation.affect_text}")
         if situation.relationship_hint:
             parts.append(f"我和这个人的关系：{situation.relationship_hint}")
+    if social_note:
+        # 同样只陈述事实：要不要再说一句，由人设决定。
+        parts.append(f"对话走向：{social_note}")
     parts.append(f"消息内容：{text[:500]}")
     return "\n".join(parts)
 
@@ -547,7 +564,6 @@ class ReplySilenceResolution:
 
 
 _AIR_GUARD_REASONS = {
-    "polite_closure_loop": "客套已经收尾，不再接话",
     "bot_ping_pong": "像是几个机器人在互相接话，先停下",
 }
 
@@ -595,7 +611,23 @@ def record_actor_utterance(
         logger.debug("AirGuard 记录本方发言降级: %s", type(exc).__name__)
 
 
-def evaluate_runtime_social_guards(
+@dataclass(frozen=True)
+class SocialGuardAssessment:
+    """社交微守卫的结论：``hard`` 是不经模型的硬停，``note`` 是交给人设决策的处境事实。"""
+
+    hard: TurnChoice | None = None
+    note: str | None = None
+    code: str = ""
+
+
+# 客套收尾不是"该不该回"的硬结论，而是一条处境事实：有的人设会再黏一句，
+# 有的会就此打住。这里只陈述发生了什么。
+_SOFT_AIR_GUARD_NOTES = {
+    "polite_closure_loop": "你们已经互相道别、客套收尾了几句",
+}
+
+
+def assess_runtime_social_guards(
     ctx: DecisionContext,
     *,
     text: str = "",
@@ -605,14 +637,17 @@ def evaluate_runtime_social_guards(
     is_bot_speaker: bool = False,
     timestamp_ms: int | None = None,
     group_target_signals: GroupTargetSignals | None = None,
-) -> TurnChoice | None:
-    """运行期零 LLM 社交微守卫：
+) -> SocialGuardAssessment:
+    """运行期零 LLM 社交微守卫，区分硬停与软信号。
 
-    1. ``AirGuard``：检测客套闭环（晚安/拜拜/好的互回）与多 Bot 互聊，命中即熔断；
-    2. ``classify_group_target``：群聊中未点名且明确指向他人（``to_other``）时抑制插话。
+    - 多 Bot 互聊死循环 → 硬停（机器循环，与人设无关）；
+    - 客套收尾 → 软信号 ``note``，交给人设驱动的决策；
+    - 群聊未点名且明确指向他人 → 硬停。
 
-    未命中任何守卫返回 ``None``，继续既有决策流程；任一步异常时静默降级不阻断主流程。
+    任一步异常时静默降级为"无结论"，不阻断主流程。
     """
+    note: str | None = None
+    code = ""
     if air_guard is not None and window_id:
         try:
             ts = int(time.time() * 1000) if timestamp_ms is None else int(timestamp_ms)
@@ -624,50 +659,96 @@ def evaluate_runtime_social_guards(
                 timestamp_ms=ts,
             )
             if not decision.allow:
-                return TurnChoice(
-                    respond=False,
-                    # reason 会落到消息的 handled_reason、出现在控制台里，写人话；
-                    # 受控枚举留在 skip_code。
-                    reason=_AIR_GUARD_REASONS.get(decision.reason, "这几句已经收尾，不再接话"),
-                    model_status=ModelStatus.not_asked,
-                    baseline="silence",
-                    baseline_hard=True,
-                    skip_code=decision.reason,
-                )
+                soft = _SOFT_AIR_GUARD_NOTES.get(decision.reason)
+                if soft is not None:
+                    note, code = soft, decision.reason
+                else:
+                    return SocialGuardAssessment(
+                        hard=TurnChoice(
+                            respond=False,
+                            # reason 会落到消息的 handled_reason、出现在控制台里，写人话；
+                            # 受控枚举留在 skip_code。
+                            reason=_AIR_GUARD_REASONS.get(
+                                decision.reason, "这几句已经收尾，不再接话"
+                            ),
+                            model_status=ModelStatus.not_asked,
+                            baseline="silence",
+                            baseline_hard=True,
+                            skip_code=decision.reason,
+                        ),
+                        code=decision.reason,
+                    )
         except Exception as exc:  # noqa: BLE001 - 微守卫异常不影响既有决策
             logger.debug("AirGuard 检查降级: %s", type(exc).__name__)
 
-    if (
+    hard = _group_target_stop(ctx, group_target_signals)
+    if hard is not None:
+        return SocialGuardAssessment(hard=hard, code=hard.skip_code)
+    return SocialGuardAssessment(note=note, code=code)
+
+
+def _group_target_stop(
+    ctx: DecisionContext, group_target_signals: GroupTargetSignals | None
+) -> TurnChoice | None:
+    if not (
         ctx.is_group
         and group_target_signals is not None
         and not (ctx.mentioned or ctx.explicitly_asked)
     ):
-        try:
-            target = classify_group_target(
-                is_at_bot=group_target_signals.is_at_bot or ctx.mentioned,
-                is_reply_to_bot=group_target_signals.is_reply_to_bot,
-                is_reply_to_other=group_target_signals.is_reply_to_other,
-                mentions_bot_name=group_target_signals.mentions_bot_name,
-                mentions_other_name=group_target_signals.mentions_other_name,
-                is_group_broadcast=group_target_signals.is_group_broadcast,
-                recent_bot_speaker_match=(
-                    group_target_signals.recent_bot_speaker_match
-                    or ctx.addressed_to_actor
-                ),
-            )
-            if target == "to_other":
-                return TurnChoice(
-                    respond=False,
-                    reason="群消息指向他人，不插话",
-                    model_status=ModelStatus.not_asked,
-                    baseline="silence",
-                    baseline_hard=True,
-                    skip_code="group_target_to_other",
-                )
-        except Exception as exc:  # noqa: BLE001 - 指向分类异常不影响既有决策
-            logger.debug("群聊指向分类降级: %s", type(exc).__name__)
+        return None
+    try:
+        target = classify_group_target(
+            is_at_bot=group_target_signals.is_at_bot or ctx.mentioned,
+            is_reply_to_bot=group_target_signals.is_reply_to_bot,
+            is_reply_to_other=group_target_signals.is_reply_to_other,
+            mentions_bot_name=group_target_signals.mentions_bot_name,
+            mentions_other_name=group_target_signals.mentions_other_name,
+            is_group_broadcast=group_target_signals.is_group_broadcast,
+            recent_bot_speaker_match=(
+                group_target_signals.recent_bot_speaker_match or ctx.addressed_to_actor
+            ),
+        )
+    except Exception as exc:  # noqa: BLE001 - 指向分类异常不影响既有决策
+        logger.debug("群聊指向分类降级: %s", type(exc).__name__)
+        return None
+    if target != "to_other":
+        return None
+    return TurnChoice(
+        respond=False,
+        reason="群消息指向他人，不插话",
+        model_status=ModelStatus.not_asked,
+        baseline="silence",
+        baseline_hard=True,
+        skip_code="group_target_to_other",
+    )
 
-    return None
+
+def evaluate_runtime_social_guards(
+    ctx: DecisionContext,
+    *,
+    text: str = "",
+    air_guard: AirGuard | None = None,
+    window_id: str | None = None,
+    speaker_id: str = "",
+    is_bot_speaker: bool = False,
+    timestamp_ms: int | None = None,
+    group_target_signals: GroupTargetSignals | None = None,
+) -> TurnChoice | None:
+    """只取社交微守卫里的**硬停**（Bot 互聊死循环、群聊指向他人）。
+
+    客套收尾是交给人设的软信号，不在这里返回——见
+    ``assess_runtime_social_guards``。未命中硬停返回 ``None``。
+    """
+    return assess_runtime_social_guards(
+        ctx,
+        text=text,
+        air_guard=air_guard,
+        window_id=window_id,
+        speaker_id=speaker_id,
+        is_bot_speaker=is_bot_speaker,
+        timestamp_ms=timestamp_ms,
+        group_target_signals=group_target_signals,
+    ).hard
 
 
 def resolve_reply_silence(reply_text: str) -> ReplySilenceResolution:
@@ -697,10 +778,12 @@ __all__ = [
     "ReplySilenceResolution",
     "SILENCE_MARKER",
     "AirGuard",
+    "SocialGuardAssessment",
     "AirGuardDecision",
     "AutonomyTurnService",
     "ModelStatus",
     "TurnChoice",
+    "assess_runtime_social_guards",
     "classify_group_target",
     "evaluate_runtime_social_guards",
     "is_explicit_silence",
