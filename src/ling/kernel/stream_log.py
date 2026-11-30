@@ -49,10 +49,13 @@ class StreamLog:
     def append(self, *, turn_id: str, attempt: int, text: str) -> StreamChunk:
         key = (turn_id, attempt)
         chunks = self._chunks.setdefault(key, [])
+        # 序号取**上一段的序号 + 1**，不能用 `len(chunks) + 1`：裁剪之后列表
+        # 长度恒为上限，按长度算序号会让此后每一段都拿到同一个号（401），
+        # 续传游标从此原地打转、重复补发同一段。
         chunk = StreamChunk(
             turn_id=turn_id,
             attempt=attempt,
-            sequence=len(chunks) + 1,
+            sequence=(chunks[-1].sequence + 1) if chunks else 1,
             text=text,
         )
         chunks.append(chunk)
@@ -74,7 +77,10 @@ class StreamLog:
         if not self._alive(key):
             return [], False
         chunks = self._chunks.get(key, [])
-        if last_sequence > 0 and chunks and chunks[0].sequence > last_sequence + 1:
+        # 游标之后的第一段已被裁掉 → 接不上。**游标为 0 也要查**：前端的实时
+        # delta 不带序号，断线续传一律从 0 起步；裁掉开头后仍报 complete，
+        # 前端会把残缺的尾巴当成全文拼出来——静默丢字。
+        if chunks and chunks[0].sequence > max(0, last_sequence) + 1:
             return [], False
         return [c for c in chunks if c.sequence > last_sequence], True
 
