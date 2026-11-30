@@ -105,6 +105,9 @@ class Violation:
 
 
 ALLOWED: dict[tuple[str, str], str] = {
+    ("agenda/service.py", "ling.domains.world.service"): (
+        "日程通过世界域公开接口读取天气和角色弧线，并委托世界域写入日记。"
+    ),
     ("memory/recall.py", "ling.domains.knowledge.service"): (
         "Procedure-source titles are read through KnowledgeService.procedure_sources, which enforces visibility, expiry, and purge rules without reading knowledge tables from memory."
     ),

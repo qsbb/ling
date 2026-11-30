@@ -674,6 +674,8 @@ class ContextContribution(StrictModel):
     source_event_ids: list[IdStr] = Field(default_factory=list)
     valid_until: datetime | None = None
     token_budget: int = Field(default=0, ge=0)
+    # 同一车道可能同时有渠道固定说明和本轮可用动作。仅供编译器分组。
+    cache_tier: Literal["static", "dynamic"] | None = Field(default=None, exclude=True)
 
 
 DialoguePolicySource = Literal["global", "instance", "session"]

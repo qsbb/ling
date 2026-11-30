@@ -1058,7 +1058,9 @@ async def handle_memory_purge(payload: dict) -> None:
             or ""
         )
         try:
-            result = await purge_subject(session, tombstone_id=tombstone_id)
+            result = await purge_subject(
+                session, tombstone_id=tombstone_id, data_dir=get_settings().data_dir
+            )
         except MemoryPurgeError as exc:
             # 不抛：抛出去会让 outbox 反复重试同一条注定失败的删除。
             # 墓碑已置 failed，由 `memory.purge.sweep` 周期任务按墓碑重试。
@@ -1131,11 +1133,12 @@ async def handle_memory_purge_sweep(payload: dict) -> None:
         ids = await pending_tombstones(session, limit=int(payload.get("limit") or 20))
     if not ids:
         return
+    data_dir = get_settings().data_dir
     done = failed = 0
     for tombstone_id in ids:
         async with session_scope() as session:
             try:
-                await purge_subject(session, tombstone_id=tombstone_id)
+                await purge_subject(session, tombstone_id=tombstone_id, data_dir=data_dir)
                 done += 1
             except MemoryPurgeError as exc:
                 failed += 1
@@ -2349,6 +2352,8 @@ async def handle_proactive_dispatch(payload: dict) -> None:
                 return "failed"
 
             async def allowed() -> bool:
+                if connector is not None and getattr(connector, "_ling_runtime_active", True) is False:
+                    return False
                 valid = await _proactive_voice_allowed(
                     session,
                     opportunity_id=opportunity.id,
@@ -2378,6 +2383,11 @@ async def handle_proactive_dispatch(payload: dict) -> None:
                     await record_voice_reply(session, message)
                     await session.commit()
                     return "delivered"
+                if not await allowed():
+                    message.speech_delivery_state = "cancelled"
+                    await record_voice_reply(session, message)
+                    await session.commit()
+                    return "failed"
                 delivered = await voice.deliver(
                     message,
                     connector=connector,

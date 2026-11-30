@@ -41,6 +41,7 @@ from ling.ports.model import (
     ModelError,
     ModelErrorKind,
     ModelRequest,
+    ModelUsageTracker,
     ProbeResult,
     ProviderKind,
     ProviderToolReplay,
@@ -49,7 +50,7 @@ from ling.ports.model import (
 )
 
 
-class AnthropicProvider:
+class AnthropicProvider(ModelUsageTracker):
     provider_id: str
     kind: ProviderKind = ProviderKind.anthropic
 
@@ -69,7 +70,7 @@ class AnthropicProvider:
         self._timeout = timeout_seconds
         self._secret_hint = secret_hint
         self.supports_native_tools = native_tools is True
-        self.last_usage: Usage | None = None
+        super().__init__()
 
     def _headers(self) -> dict[str, str]:
         headers = {
@@ -83,6 +84,7 @@ class AnthropicProvider:
         return headers
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[ModelChunk]:
+        self.last_usage = None
         if not self._api_key:
             hint = self._secret_hint(self.provider_id) if self._secret_hint else ""
             if hint == "undecryptable":
@@ -94,7 +96,6 @@ class AnthropicProvider:
                 message = f"供应商 {self.provider_id} 还没有保存密钥"
             raise ModelError(ModelErrorKind.missing_secret, message, retriable=False)
 
-        self.last_usage = None
         use_tools = self.supports_native_tools and bool(request.tools)
         system_parts: list[str] = []
         turns: list[dict[str, Any]] = []
@@ -180,7 +181,7 @@ class AnthropicProvider:
                     )
                 blocks = _ToolBlocks() if use_tools else None
                 stop: str | None = None
-                prompt = completion = 0
+                prompt = completion = cached = cache_creation = 0
                 async for line in response.aiter_lines():
                     line = line.strip()
                     if not line or not line.startswith("data:"):
@@ -210,10 +211,14 @@ class AnthropicProvider:
                         if usage:
                             prompt = int(usage.get("input_tokens", prompt) or 0)
                             completion = int(usage.get("output_tokens", completion) or 0)
+                            cached = int(usage.get("cache_read_input_tokens", cached) or 0)
+                            cache_creation = int(usage.get("cache_creation_input_tokens", cache_creation) or 0)
+                            total_prompt = prompt + cached + cache_creation
                             self.last_usage = Usage(
-                                prompt_tokens=prompt,
+                                prompt_tokens=total_prompt,
                                 completion_tokens=completion,
-                                total_tokens=prompt + completion,
+                                total_tokens=total_prompt + completion,
+                                cached_tokens=cached,
                             )
                         if event == "message_delta":
                             stop = (parsed.get("delta") or {}).get("stop_reason") or stop

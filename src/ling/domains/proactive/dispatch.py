@@ -71,6 +71,7 @@ import json
 import logging
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -79,6 +80,11 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from ling.domains.proactive.service import ShareDecision
+from ling.infra.delivery_ledger import (
+    DeliveryLedgerStore,
+    PreSendAuthSnapshot,
+    verify_pre_send_auth,
+)
 from ling.infra.models import (
     DeliveryReceiptRow,
     IdempotencyKey,
@@ -100,6 +106,112 @@ STALE_CLAIM_SECONDS = 300
 PROACTIVE_DISPATCH_SCOPE = "proactive_dispatch"
 _DISPATCH_IN_PROGRESS = "v1:in_progress"
 _DISPATCH_FINAL_STATES = frozenset({"sent", "rejected", "failed", "uncertain"})
+
+
+@dataclass(frozen=True)
+class ProactivePreSendGuardResult:
+    """主动投递发送前授权快照 + 可选幂等账本检查结果。"""
+
+    allowed: bool
+    reason: str
+    delivery_key: str
+    ledger_claimed: bool = False
+
+
+def guard_proactive_pre_send(
+    *,
+    opportunity_id: str,
+    auth_snapshot: PreSendAuthSnapshot | None = None,
+    delivery_ledger: DeliveryLedgerStore | None = None,
+    now: datetime | None = None,
+) -> ProactivePreSendGuardResult:
+    """主动发送前 fail-closed 守卫：校验授权快照并可选认领幂等账本键。"""
+    delivery_key = f"proactive:{opportunity_id}"
+    try:
+        snap = auth_snapshot if auth_snapshot is not None else PreSendAuthSnapshot()
+        auth_ok, auth_reason = verify_pre_send_auth(snap)
+    except Exception as exc:  # noqa: BLE001 - 校验异常时 fail-closed，阻断过期/未核实发送
+        logger.warning(
+            "主动发送前授权校验异常，阻断发送 opportunity=%s type=%s",
+            opportunity_id,
+            type(exc).__name__,
+        )
+        return ProactivePreSendGuardResult(
+            allowed=False,
+            reason=f"pre_send_auth_error:{type(exc).__name__}",
+            delivery_key=delivery_key,
+            ledger_claimed=False,
+        )
+    if not auth_ok:
+        return ProactivePreSendGuardResult(
+            allowed=False,
+            reason=auth_reason,
+            delivery_key=delivery_key,
+            ledger_claimed=False,
+        )
+    if delivery_ledger is not None:
+        try:
+            claimed, claim_reason = delivery_ledger.begin_attempt(
+                delivery_key, kind="proactive", now=now
+            )
+        except Exception as exc:  # noqa: BLE001 - 账本异常时 fail-closed，防止重复打扰
+            logger.warning(
+                "主动投递幂等账本异常，阻断发送 opportunity=%s type=%s",
+                opportunity_id,
+                type(exc).__name__,
+            )
+            return ProactivePreSendGuardResult(
+                allowed=False,
+                reason=f"ledger_error:{type(exc).__name__}",
+                delivery_key=delivery_key,
+                ledger_claimed=False,
+            )
+        if not claimed:
+            return ProactivePreSendGuardResult(
+                allowed=False,
+                reason=claim_reason,
+                delivery_key=delivery_key,
+                ledger_claimed=False,
+            )
+        return ProactivePreSendGuardResult(
+            allowed=True,
+            reason="ok",
+            delivery_key=delivery_key,
+            ledger_claimed=True,
+        )
+    return ProactivePreSendGuardResult(
+        allowed=True,
+        reason="ok",
+        delivery_key=delivery_key,
+        ledger_claimed=False,
+    )
+
+
+def settle_proactive_ledger_attempt(
+    delivery_ledger: DeliveryLedgerStore | None,
+    *,
+    opportunity_id: str,
+    state: str,
+    reason: str = "",
+) -> None:
+    """按主动投递结算状态同步更新可选幂等账本（fail-safe）。"""
+    if delivery_ledger is None:
+        return
+    delivery_key = f"proactive:{opportunity_id}"
+    try:
+        if state in {"sent", "delivered"}:
+            delivery_ledger.mark_sent(delivery_key)
+        elif state == "uncertain":
+            delivery_ledger.mark_unknown_timeout(delivery_key, reason)
+        else:
+            delivery_ledger.mark_failed_retryable(delivery_key, reason)
+    except Exception as exc:  # noqa: BLE001 - 账本结算失败不影响数据库结算
+        logger.warning(
+            "主动投递幂等账本结算失败 opportunity=%s state=%s type=%s",
+            opportunity_id,
+            state,
+            type(exc).__name__,
+        )
 
 
 def _local_quota_day(now: datetime, timezone_name: str | None) -> tuple[date, datetime, datetime]:
@@ -651,6 +763,8 @@ async def dispatch_pending(
     voice_dispatch: Callable[[ProactiveOpportunity, Window, object | None], Awaitable[str]]
     | None = None,
     review_share: Callable[[ProactiveOpportunity, datetime], Awaitable[ShareDecision | None]] | None = None,
+    delivery_ledger: DeliveryLedgerStore | None = None,
+    pre_send_auth_provider: Callable[[ProactiveOpportunity, Window | None], PreSendAuthSnapshot] | None = None,
 ) -> dict[str, int | str]:
     """把有草稿的候选真的发出去。
 
@@ -847,6 +961,28 @@ async def dispatch_pending(
         row.last_gate_at = checked_at
         if not getattr(gate, "allowed", False):
             # 门控没过就留着，不标 rejected——它只是"现在还不是时候"
+            # 若已起草私聊消息，以 fail-safe 方式记录一条未发草稿（purge_open 判定失败按 True fail-closed）。
+            if row.draft_text and str(row.visibility or "subject_private") == "subject_private":
+                try:
+                    from ling.config import get_settings
+                    from ling.domains.proactive.service import record_hesitated_unsent_draft
+                    from ling.infra.memory_privacy import open_purge_exists
+
+                    try:
+                        purge_open = bool(await session.scalar(select(open_purge_exists(row.subject_id))))
+                    except Exception:  # noqa: BLE001 - 无法确认遗忘状态时 fail-closed
+                        purge_open = True
+                    record_hesitated_unsent_draft(
+                        data_dir=get_settings().data_dir,
+                        subject_id=row.subject_id,
+                        is_group=False,
+                        text=str(row.draft_text),
+                        reason_unsent="；".join(row.last_gate_reasons) or "暂时没发出去",
+                        purge_open=purge_open,
+                        now=checked_at,
+                    )
+                except Exception:  # noqa: BLE001 - 草稿记录失败不影响调度循环
+                    pass
             continue
 
         binding = await session.get(ProactiveDraftBinding, row.id)
@@ -951,11 +1087,15 @@ async def dispatch_pending(
                 if not await reserve(row):
                     continue
                 try:
+                    await continuity_gate(row, window)
                     result = (
                         await voice_dispatch(row, window, None)
                         if voice_dispatch
                         else "failed"
                     )
+                except _ShareBlocked as block:
+                    await settle_blocked(row, block)
+                    continue
                 except asyncio.CancelledError:
                     await settle(
                         row,
@@ -989,6 +1129,37 @@ async def dispatch_pending(
             ):
                 await _release_pre_send_claim(session, opportunity_id=row.id)
                 continue
+            try:
+                web_auth_snap = (
+                    pre_send_auth_provider(row, window)
+                    if pre_send_auth_provider is not None
+                    else PreSendAuthSnapshot(
+                        message_withdrawn=False,
+                        connection_alive=True,
+                        expected_window_id=row.target_window_id or window.id,
+                        current_window_id=window.id,
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001 - 授权快照构造失败时 fail-closed
+                await _release_pre_send_claim(
+                    session,
+                    opportunity_id=row.id,
+                    reason=f"发送前授权快照不可用（{type(exc).__name__}）",
+                )
+                continue
+            web_guard = guard_proactive_pre_send(
+                opportunity_id=row.id,
+                auth_snapshot=web_auth_snap,
+                delivery_ledger=delivery_ledger,
+                now=now or utcnow(),
+            )
+            if not web_guard.allowed:
+                await _release_pre_send_claim(
+                    session,
+                    opportunity_id=row.id,
+                    reason=f"发送前校验未通过：{web_guard.reason}",
+                )
+                continue
             await _append_conversation_message(
                 session,
                 window_id=window.id,
@@ -996,6 +1167,9 @@ async def dispatch_pending(
                 opportunity_id=row.id,
             )
             await settle(row, state="sent", reason="web")
+            settle_proactive_ledger_attempt(
+                delivery_ledger, opportunity_id=row.id, state="sent"
+            )
             sent += 1
             continue
 
@@ -1033,11 +1207,18 @@ async def dispatch_pending(
                 await _release_pre_send_claim(session, opportunity_id=row.id)
                 continue
             try:
+                await continuity_gate(row, window)
+                if getattr(selected, "_ling_runtime_active", True) is False:
+                    await _release_pre_send_claim(session, opportunity_id=row.id, reason="渠道已断开")
+                    continue
                 result = (
                     await voice_dispatch(row, window, selected)
                     if voice_dispatch and window
                     else "failed"
                 )
+            except _ShareBlocked as block:
+                await settle_blocked(row, block)
+                continue
             except asyncio.CancelledError:
                 await settle(
                     row,
@@ -1063,6 +1244,40 @@ async def dispatch_pending(
             channel=str(selected_window.channel), expected_target=selected_target_fingerprint or "",
         ):
             await _release_pre_send_claim(session, opportunity_id=row.id)
+            continue
+        try:
+            ext_auth_snap = (
+                pre_send_auth_provider(row, selected_window)
+                if pre_send_auth_provider is not None
+                else PreSendAuthSnapshot(
+                    message_withdrawn=False,
+                    connection_alive=getattr(selected, "_ling_runtime_active", True) is not False,
+                    expected_window_id=(
+                        row.target_window_id
+                        or (selected_window.id if selected_window is not None else "")
+                    ),
+                    current_window_id=selected_window.id if selected_window is not None else "",
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 - 授权快照构造失败时 fail-closed
+            await _release_pre_send_claim(
+                session,
+                opportunity_id=row.id,
+                reason=f"发送前授权快照不可用（{type(exc).__name__}）",
+            )
+            continue
+        ext_guard = guard_proactive_pre_send(
+            opportunity_id=row.id,
+            auth_snapshot=ext_auth_snap,
+            delivery_ledger=delivery_ledger,
+            now=now or utcnow(),
+        )
+        if not ext_guard.allowed:
+            await _release_pre_send_claim(
+                session,
+                opportunity_id=row.id,
+                reason=f"发送前校验未通过：{ext_guard.reason}",
+            )
             continue
         delivery = DeliveryService(session)
 
@@ -1101,6 +1316,13 @@ async def dispatch_pending(
                     },
                 )
         except _ShareBlocked as block:
+            if ext_guard.ledger_claimed and not probe.send_attempted:
+                settle_proactive_ledger_attempt(
+                    delivery_ledger,
+                    opportunity_id=row.id,
+                    state="failed",
+                    reason=str(block),
+                )
             await settle_blocked(row, block)
             continue
         except asyncio.CancelledError:
@@ -1110,6 +1332,12 @@ async def dispatch_pending(
                 reason="投递期间任务取消，平台可能已收到",
                 operation_id=probe.operation_id,
                 delivery_state="uncertain",
+            )
+            settle_proactive_ledger_attempt(
+                delivery_ledger,
+                opportunity_id=row.id,
+                state="uncertain",
+                reason="cancelled",
             )
             raise
         except Exception as exc:  # noqa: BLE001 - 一次失败不该中断整轮
@@ -1137,6 +1365,12 @@ async def dispatch_pending(
                 operation_id=probe.operation_id,
                 delivery_state=delivery_state,
             )
+            settle_proactive_ledger_attempt(
+                delivery_ledger,
+                opportunity_id=row.id,
+                state=state,
+                reason=note,
+            )
             if state == "sent":
                 sent += 1
             else:
@@ -1163,17 +1397,29 @@ async def dispatch_pending(
                 operation_id=outcome.operation_id,
                 delivery_state=receipt_state,
             )
+            settle_proactive_ledger_attempt(
+                delivery_ledger,
+                opportunity_id=row.id,
+                state="sent",
+            )
             sent += 1
         else:
             # 不确定 ≠ 失败：结果未知只能等对账，**不能盲目重发**。
             # 重复发一条"在吗"比没发更糟。
             unknown = outcome.state is OperationState.uncertain
+            final_state = "uncertain" if unknown else "failed"
             await settle(
                 row,
-                state="uncertain" if unknown else "failed",
+                state=final_state,
                 reason=outcome.detail or "投递未成功",
                 operation_id=outcome.operation_id,
                 delivery_state=receipt_state,
+            )
+            settle_proactive_ledger_attempt(
+                delivery_ledger,
+                opportunity_id=row.id,
+                state=final_state,
+                reason=outcome.detail or "投递未成功",
             )
             failed += 1
             uncertain += unknown
@@ -1248,4 +1494,10 @@ async def _append_conversation_message(
     )
 
 
-__all__ = ["MAX_PER_ROUND", "dispatch_pending"]
+__all__ = [
+    "MAX_PER_ROUND",
+    "ProactivePreSendGuardResult",
+    "dispatch_pending",
+    "guard_proactive_pre_send",
+    "settle_proactive_ledger_attempt",
+]

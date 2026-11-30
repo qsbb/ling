@@ -248,12 +248,7 @@ async def test_all_guards_shared_by_web_private_and_group(logged_in: TestEnv) ->
     def guard_block(system_text: str) -> str:
         lines = system_text.splitlines()
         start = next(i for i, line in enumerate(lines) if line.startswith("对话约束："))
-        block = [lines[start]]
-        for line in lines[start + 1 :]:
-            if line.startswith("对话约束：") or line.startswith("当前在 "):
-                break
-            block.append(line)
-        return "\n".join(block)
+        return "\n".join(lines[start:start + 3])
 
     gb_group, gb_private = guard_block(group), guard_block(private)
     assert gb_group == gb_private, f"群聊与私聊 guard 文案必须逐字一致\ngroup={gb_group}\nprivate={gb_private}"

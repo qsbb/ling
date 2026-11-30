@@ -522,7 +522,7 @@ async def test_context_line_does_not_forbid_affect_from_affecting_judgement(
     那是**代码在替人设决定**"情绪不许影响要不要回"——而用户的明确要求
     正好相反：「情绪只影响回复意愿和简短程度，这类都要根据人设来」。
 
-    权限那半句要保留：情绪不该改变谁能看什么，那是正确性。
+    权限由程序执行。提示词仅传递与当轮表达相关的情绪。
 
     这里查**产出的提示文本**而不是源码：源码里留着解释这条历史的注释，
     搜源码会打到注释上（第一次就是这么红的）。
@@ -540,8 +540,7 @@ async def test_context_line_does_not_forbid_affect_from_affecting_judgement(
     text = await _compile(logged_in, await _window(logged_in))
     # **必须先确认那句话真的产生了**，否则这条测试是空的——
     # 情绪没注入时也能通过，等于什么都没验。
-    assert "你现在的状态" in text, f"情绪没注入上下文，这条测试失去意义：{text[:300]}"
+    assert "累" in text or "疲倦" in text, f"未注入疲惫状态：{text[:300]}"
     assert "不影响判断" not in text, (
         "写死的「情绪不影响判断」又出现了——那是在替人设做决定"
     )
-    assert "不改变任何权限" in text, "权限那半句被误删了"

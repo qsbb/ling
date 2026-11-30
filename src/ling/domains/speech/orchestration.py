@@ -94,10 +94,15 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ling.domains.speech.natural_voice import (
+    normalize_fishaudio_emotion_cues,
+    normalize_speech_text,
+)
 from ling.infra.models import IdempotencyKey, utcnow
 from ling.infra.security import new_id
 from ling.ports.speech import (
     ExpressionIntent,
+    FishAudioVoice,
     SpeechError,
     SpeechErrorKind,
     SpeechUsage,
@@ -478,7 +483,9 @@ class SpeechOrchestrator:
                 detail=f"意图是 {request.intent.output_modality}，不合成语音",
             )
 
-        text = (request.text or "").strip()
+        text = normalize_speech_text(request.text or "")
+        if isinstance(request.voice, FishAudioVoice):
+            text = normalize_fishaudio_emotion_cues(text)
         if not text:
             return SynthesisOutcome(
                 artifact=None,
@@ -799,7 +806,7 @@ class SpeechOrchestrator:
         # 音色是**三家各自的值对象**（§17.2 撤销了跨厂商映射），所以按类型分派，
         # 不是按属性名猜。旧版用 `inspect.signature` 探关键字名，那种写法在
         # 某一家的参数名变化时会**静默**传不进去（音色悄悄失效、用默认嗓音合成）。
-        from ling.ports.speech import FishAudioVoice, MimoReferenceVoice, MiniMaxVoice
+        from ling.ports.speech import MimoReferenceVoice, MiniMaxVoice
 
         kwargs: dict[str, Any] = {}
         if isinstance(voice, MiniMaxVoice):

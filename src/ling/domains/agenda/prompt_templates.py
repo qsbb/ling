@@ -162,11 +162,14 @@ def build_creative_photo_prompt(
     return CREATIVE_PHOTO_SYSTEM_PREFIX + "".join(parts)
 
 
+build_agenda_outline_prompt = build_schedule_generation_prompt
+
 __all__ = [
     "CREATIVE_PHOTO_SYSTEM_PREFIX",
     "DIARY_SYSTEM_PREFIX",
     "OPTIONAL_ACTIONS",
     "SCHEDULE_SYSTEM_PREFIX",
+    "build_agenda_outline_prompt",
     "build_creative_photo_prompt",
     "build_diary_prompt",
     "build_schedule_generation_prompt",

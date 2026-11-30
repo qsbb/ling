@@ -12,7 +12,7 @@ _GREETINGS = frozenset({
 _STANDALONE_REPLIES = frozenset({
     "",
     "嗯", "嗯嗯", "哦", "好", "好的", "对", "对啊", "是啊", "没错", "就这个", "就这样", "谢谢",
-    "在吗", "你在吗", "在不在", "你在不在",
+    "在吗", "你在吗", "在不在", "你在不在", "哈哈", "哈哈哈",
     "ok", "okay", "thanks", "thank you", "are you there",
 })
 

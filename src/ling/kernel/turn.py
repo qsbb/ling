@@ -18,7 +18,7 @@ import logging
 import time
 from collections import Counter
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta
 from functools import partial
 from typing import TYPE_CHECKING, Any, TypedDict, cast
@@ -100,6 +100,12 @@ from ling.domains.memory.experience import (
 )
 from ling.domains.memory.purge import has_open_purge
 from ling.domains.persona.service import PersonaIdSnapshot, PersonaSnapshot
+from ling.domains.speech.natural_voice import (
+    extract_dual_reply_and_speech,
+    should_reply_with_voice,
+    stream_safe_speech,
+    stream_safe_voice_and_silence,
+)
 from ling.infra.db import session_scope
 from ling.infra.models import (
     ActorEvent,
@@ -107,12 +113,13 @@ from ling.infra.models import (
     Message,
     OutboxEvent,
     PromptSnapshot,
+    Subject,
     Window,
     utcnow,
 )
 from ling.kernel.arbiter import AcquireResult, SpeakerArbiter
 from ling.kernel.audience import AudienceSnapshot
-from ling.kernel.context import ContextCompiler, estimate_tokens
+from ling.kernel.context import CompiledMessage, ContextCompiler, estimate_tokens, lane_key
 from ling.kernel.marker_stream import (
     stream_safe_all,
     stream_safe_brackets,
@@ -125,10 +132,13 @@ from ling.kernel.memory_tools import (
     recall_experience,
     recall_shared_arrangement,
 )
+from ling.kernel.outbound_hygiene import repair_orphan_tool_calls
 from ling.kernel.stream_log import StreamLog
+from ling.kernel.tool_view import EmergencyStopRegistry, compile_tool_view
 from ling.kernel.visibility import is_group_visibility
 from ling.logging_setup import emit_event
-from ling.models.router import ModelRouter
+from ling.models.router import ModelRouter, StreamOutcome
+from ling.ops.turn_telemetry import TURN_TELEMETRY_FILENAME, TurnTelemetryStore
 from ling.ports.channel import GroupHistoryAccess
 from ling.ports.config import EffectiveConfig
 from ling.ports.model import (
@@ -149,7 +159,7 @@ if TYPE_CHECKING:
     from ling.config import Settings
     from ling.domains.memory.service import MemoryHit
     from ling.infra.coordination import LeaseResult, SpeakLeaseStore
-    from ling.kernel.context import CompiledContext, CompiledMessage
+    from ling.kernel.context import CompiledContext
 
 # 排队等待参数：等不到就放弃对外流式（内容仍落库，前端能看到最终消息）
 # 排队最长等待：8 秒（32 × 0.25）。超过就放弃对外流式，
@@ -696,6 +706,46 @@ class _VoiceTurn:
     token: StopToken
 
 
+emergency_stops = EmergencyStopRegistry()
+
+
+def _repair_model_messages(
+    messages: Sequence[ChatMessageIn | dict[str, Any]],
+) -> list[ChatMessageIn | dict[str, Any]]:
+    try:
+        records = []
+        for index, message in enumerate(messages):
+            if isinstance(message, dict):
+                record = dict(message)
+            else:
+                record = {
+                    "role": message.role,
+                    "content": message.content or message.images or message.videos,
+                    "tool_calls": [{"id": call.provider_call_id, "index": index}
+                                   for index, call in enumerate(message.tool_calls)],
+                    "tool_call_id": message.provider_call_id,
+                }
+            records.append({**record, "_message_index": index})
+        repaired, removed = repair_orphan_tool_calls(records)
+        if not removed:
+            return list(messages)
+        output: list[ChatMessageIn | dict[str, Any]] = []
+        for record in repaired:
+            index = record.pop("_message_index")
+            original = messages[index]
+            if isinstance(original, dict):
+                if "_message_index" in original:
+                    record["_message_index"] = original["_message_index"]
+                output.append(record)
+                continue
+            calls = tuple(original.tool_calls[call["index"]] for call in record.get("tool_calls", ()))
+            output.append(original if calls == original.tool_calls else replace(original, tool_calls=calls))
+        return output
+    except Exception as exc:  # noqa: BLE001 - 保留正文生成的兜底路径
+        logger.debug("工具历史修复失败 type=%s", type(exc).__name__)
+        return list(messages)
+
+
 class TurnCoordinator:
     """一轮对话的执行器。每次运行开自己的数据库会话。"""
 
@@ -754,8 +804,10 @@ class TurnCoordinator:
             }
         ),
         settings: Settings | None = None,
+        emergency_stop_registry: EmergencyStopRegistry | None = None,
     ) -> None:
         self._router = router
+        self._emergency_stops = emergency_stop_registry if emergency_stop_registry is not None else emergency_stops
         self._settings = settings
         self._tool_calls_enabled = tool_calls_enabled
         self._tool_registry = tool_registry
@@ -862,6 +914,7 @@ class TurnCoordinator:
         current_message_platform_id: str | None = None,
         reply_reference: ReplyReference | None = None,
         group_history: GroupHistoryAccess | None = None,
+        user_sent_voice: bool = False,
     ) -> asyncio.Queue[TurnStreamEvent | None]:
         queue: asyncio.Queue[TurnStreamEvent | None] = asyncio.Queue()
         token = StopToken()
@@ -883,6 +936,7 @@ class TurnCoordinator:
                 current_message_platform_id=current_message_platform_id,
                 reply_reference=reply_reference,
                 group_history=group_history,
+                user_sent_voice=user_sent_voice,
             ),
             name=f"turn:{turn_id}",
         )
@@ -928,7 +982,13 @@ class TurnCoordinator:
         current_message_platform_id: str | None = None,
         reply_reference: ReplyReference | None = None,
         group_history: GroupHistoryAccess | None = None,
+        user_sent_voice: bool = False,
     ) -> None:
+        started_at = time.monotonic()
+        settings = self._settings
+        compiled: CompiledContext | None = None
+        channel = ""
+        stream_state = _StreamState()
         delivered = ""
         target_label: str | None = None
         stopped = False
@@ -943,6 +1003,7 @@ class TurnCoordinator:
         voice_probe_done = False
         voice_probe_selected = False
         guarded_stream = False
+        source_generation: int | None = None
         # 本轮上下文里渲染给她的 `[msg_id:…]` → 原始平台 id。
         # 初始为 None（= "还没编译，无从校验"）：编译前就失败的路径不该
         # 因为"引用校验不可用"而误删她本来合法的引用。
@@ -1040,6 +1101,10 @@ class TurnCoordinator:
                 # 省略"（或反过来）的可能，而那种不一致不会报错，只会让输出
                 # 看起来莫名其妙。
                 is_group_window = is_group_visibility(window.visibility)
+                source_generation = await session.scalar(
+                    select(Subject.forget_generation).where(Subject.id == subject_id)
+                )
+                channel = window.channel or ""
                 from ling.domains.relationship.continuity import (
                     reply_boundaries,
                     respect_boundaries,
@@ -1074,7 +1139,7 @@ class TurnCoordinator:
                 from ling.infra.security import SecretBox
                 from ling.settings.service import ConfigService
 
-                settings = self._settings or get_settings()
+                settings = settings or get_settings()
                 voice_service = None
                 prepared = None
                 channel_audio = str(window.channel or "") in {"", "web"} or (
@@ -1098,6 +1163,34 @@ class TurnCoordinator:
                         logger.info("语音能力本轮不可用 type=%s", type(exc).__name__)
                 if prepared is not None:
                     voice_state = _VoiceTurn(cast(VoiceReplyService, voice_service), prepared, token)
+                voice_prompt = voice_help(config.dialogue.voice_willingness) if prepared else ""
+                if prepared is not None:
+                    from zoneinfo import ZoneInfo
+
+                    from ling.domains.persona.living_state import (
+                        LIVING_STATE_FILENAME,
+                        LivingStateStore,
+                    )
+                    from ling.settings.user_preferences import load_user_timezone
+
+                    try:
+                        living = LivingStateStore(settings.data_dir / LIVING_STATE_FILENAME).get(self._actor_id)
+                        timezone, _ = await load_user_timezone(
+                            session, subject_id=subject_id, env=settings.user_timezone,
+                        )
+                        preferred, _ = should_reply_with_voice(
+                            channel_supports_voice=channel_audio,
+                            user_sent_voice=user_sent_voice,
+                            local_hour=datetime.now(ZoneInfo(timezone)).hour,
+                            arousal=living.arousal if living else 0.0,
+                            social_battery=living.social_battery if living else 0.85,
+                            has_code_or_links="`" in user_text or "://" in user_text,
+                            text_length=len(user_text.strip()),
+                        )
+                        if preferred:
+                            voice_prompt += "当前语境适合考虑一句简短语音，仍请按对方意愿和回复内容自行选择。"
+                    except (OSError, ValueError, KeyError) as exc:
+                        logger.debug("语音情境不可用 type=%s", type(exc).__name__)
                 compiled = await ContextCompiler(
                     session,
                     actor_id=self._actor_id,
@@ -1111,7 +1204,7 @@ class TurnCoordinator:
                     # 渠道能力决定提示词能列哪些动作（见 `run_turn` 的说明）。
                     channel_capabilities=channel_capabilities,
                     group_history=group_history,
-                    voice_help=voice_help(config.dialogue.voice_willingness) if prepared else "",
+                    voice_help=voice_prompt,
                 ).compile(
                     subject_id=subject_id,
                     window_id=window_id,
@@ -1499,6 +1592,8 @@ class TurnCoordinator:
                     """
                     return self._watch_video is not None
 
+                speech_hold = ""
+
                 def _visible(delta: str) -> str:
                     """流式 delta → 用户真的看得见的那部分。
 
@@ -1557,8 +1652,9 @@ class TurnCoordinator:
                     按那个错误理解加断言会在 CI 里直接把正常轮次打断，而单测
                     只覆盖拆开标记的样例时看不出来。
                     """
-                    nonlocal stream_hold, delivered
-                    stream_hold += delta
+                    nonlocal stream_hold, delivered, speech_hold
+                    visible_delta, speech_hold = stream_safe_voice_and_silence(speech_hold + delta)
+                    stream_hold += visible_delta
                     ready, hold = stream_safe_all(stream_hold)
                     ready_defer, hold_defer = stream_safe_deferred(stream_hold)
                     if len(hold_defer) > len(hold):
@@ -1621,7 +1717,7 @@ class TurnCoordinator:
                         turn_id,
                         ""
                         if voice_state or voice_probe_selected or voice_probe_text or guarded_stream
-                        else strip_context_bracket_tags(delivered),
+                        else strip_context_bracket_tags(stream_safe_voice_and_silence(delivered)[0]),
                     )
 
                     # 没有发言权就不对外输出（注意：原先照样推 delta，
@@ -1652,7 +1748,9 @@ class TurnCoordinator:
                                         # 排队期间累积的原文。
                                         "caught_up": ""
                                         if voice_state or voice_probe_selected or guarded_stream
-                                        else strip_bracket_tags(strip_all_markers(stream_safe_brackets(delivered)[0])),
+                                        else strip_bracket_tags(strip_all_markers(
+                                            stream_safe_brackets(stream_safe_voice_and_silence(delivered)[0])[0]
+                                        )),
                                         "note": "排到发言权，补齐排队期间产生的文字",
                                     },
                                 )
@@ -1752,11 +1850,11 @@ class TurnCoordinator:
                     # 生产表现是**整轮正文为空**（2026-11-11 实测），
                     # 而所有"只断言不外发"的负向测试照样全绿。
 
-                    stream_state = _StreamState(
-                        delivered=delivered, target_label=target_label
-                    )
+                    stream_state.delivered = delivered
+                    stream_state.target_label = target_label
                     await self._stream_main_text(
                         messages=messages,
+                        window_id=window_id,
                         config=config,
                         profile=profile,
                         token=token,
@@ -1803,6 +1901,7 @@ class TurnCoordinator:
                 # 不同的故障（前者查模型/上下文，后者查标记与出口清洗）。
                 # 只报"没有可交付文本"会把两者混成一种，运维无从下手。
                 raw_chars = len(delivered)
+                delivered, speech_text = extract_dual_reply_and_speech(delivered)
 
                 # ---- 延后意图：与 `parse_watch_markers` **同一层** ----
                 #
@@ -1964,6 +2063,7 @@ class TurnCoordinator:
                             queue=queue,
                             held_by_me=held_by_me and voice_state is None and not guarded_stream,
                         )
+                        speech_text = None
                     elif skipped and (not delivered.strip() or withheld or must_rewrite):
                         delivered = await self._follow_up_after_watch(
                             messages=messages,
@@ -1977,6 +2077,7 @@ class TurnCoordinator:
                             queue=queue,
                             held_by_me=held_by_me and voice_state is None and not guarded_stream,
                         )
+                        speech_text = None
                     # 正文非空时：观察已经写进证据，下一轮上下文会自动带上
                     # （context.py 的描述块），**不再额外发一条消息**。
 
@@ -2001,6 +2102,9 @@ class TurnCoordinator:
                     expression_env=expression_env,
                     raw_chars=raw_chars,
                     context_sources=sorted(compiled.context_sources),
+                    recalled_keys=compiled.memory_ids,
+                    speech_text=speech_text,
+                    source_generation=source_generation,
                 )
         except asyncio.CancelledError:
             # 进程关闭或超时强制取消：尽力落库
@@ -2056,7 +2160,7 @@ class TurnCoordinator:
                         "turn_id": turn_id,
                         "state": TurnState.failed.value,
                         "text": "" if voice_state or voice_probe_selected or guarded_stream
-                        else strip_context_bracket_tags(delivered),
+                        else strip_context_bracket_tags(stream_safe_voice_and_silence(delivered)[0]),
                         "error": {
                             "code": ErrorCode.internal.value,
                             "message": "服务端内部错误，请重试",
@@ -2067,6 +2171,30 @@ class TurnCoordinator:
                 )
             )
         finally:
+            try:
+                from ling.config import get_settings
+
+                meta = compiled.meta if compiled is not None else {}
+                outcomes = stream_state.outcomes
+                usage = [item.usage for item in outcomes if item.usage is not None]
+                target = outcomes[-1].target if outcomes else None
+                TurnTelemetryStore((settings or get_settings()).data_dir / TURN_TELEMETRY_FILENAME).record(
+                    turn_id=turn_id,
+                    channel=channel,
+                    model_id=target.model_id if target is not None else "",
+                    total_ms=(time.monotonic() - started_at) * 1000,
+                    llm_ms=sum(item.latency_ms for item in outcomes),
+                    ttft_ms=next((item.ttft_ms for item in outcomes if item.ttft_ms), 0.0),
+                    prompt_tokens=sum(item.prompt_tokens or 0 for item in usage),
+                    completion_tokens=sum(item.completion_tokens or 0 for item in usage),
+                    cached_tokens=sum(item.cached_tokens or 0 for item in usage),
+                    memory_hits=len(compiled.memory_ids) if compiled is not None else 0,
+                    static_prefix_hash=str(meta.get("static_prefix_hash") or ""),
+                    light_turn=meta.get("light_turn") is True,
+                    budget_overruns=bool(meta.get("budget_overruns")),
+                )
+            except Exception as exc:  # noqa: BLE001 - 遥测写入失败不影响对话收尾
+                logger.debug("轮次遥测写入失败 turn=%s type=%s", turn_id, type(exc).__name__)
             # 收尾：**持有与否都要回收**。
             #
             # - 持有 → `release()`：它释放租约并提升队首。返回 False 说明
@@ -2146,15 +2274,12 @@ class TurnCoordinator:
         不是对话事实。它失败时读接口会如实报 ``unavailable``——"没存下来"
         与"存了但过期"是两件事，不能混。
 
-        保存的是 ``compiled.annotated``（与 ``messages`` 同一份数据 + 语义块
-        标签），长度对不上时退回 ``messages`` 本身并标成 ``other``：**宁可丢掉
-        块标签，也不能把没发出去的东西记成她看到的**。
+        折叠前的车道供快照按原有分组展示，实际发送的 system 块供复核。
+        标注长度对不上时直接从实际消息生成快照。
         """
         try:
             annotated = [] if direct_recall is not None else list(getattr(compiled, "annotated", None) or [])
             if len(annotated) != len(messages):
-                from ling.kernel.context import CompiledMessage
-
                 logger.info(
                     "提示词快照的来源与标注不一致，退回未标注版本 turn=%s "
                     "reason_code=prompt_snapshot_source_mismatch annotated=%d sent=%d",
@@ -2171,6 +2296,12 @@ class TurnCoordinator:
                     )
                     for m in messages
                 ]
+            model_system = [m for m in annotated if m.key in {"system_static", "system_dynamic"}]
+            if model_system:
+                annotated = [
+                    CompiledMessage(role="system", content=c.text, key=lane_key(c.lane), lane=c.lane)
+                    for c in compiled.contributions
+                ] + annotated[len(model_system):]
             lanes = [item.lane for item in annotated]
             context = {
                 "history_scope": compiled.meta.get("history_scope"),
@@ -2182,13 +2313,18 @@ class TurnCoordinator:
                 "automatic_memories": len(compiled.memory_ids) if "evidence" in lanes else 0,
                 "memory_recall_skipped": compiled.meta.get("memory_recall_skipped"),
             }
-            for key in ("experience_recall", "experience_source_ids"):
+            for key in ("experience_recall", "experience_source_ids", "static_prefix_hash", "system_message_count", "light_turn"):
                 if key in compiled.meta:
                     context[key] = compiled.meta[key]
             if direct_recall is not None:
                 context = {**direct_recall, "experience_direct_reply": True}
             model = None if direct_recall is not None else _snapshot_model_info(config, profile)
             payload, truncated = build_prompt_snapshot_payload(annotated, model=model, attempt=attempt, context=context)
+            if model_system:
+                payload["token_total"] = sum(estimate_tokens(m.content) for m in messages)
+                blocks = [_snapshot_entry(m, index) for index, m in enumerate(model_system)]
+                if _snapshot_size({**payload, "model_system_messages": blocks}) <= PROMPT_SNAPSHOT_MAX_BYTES:
+                    payload["model_system_messages"] = blocks
             emit_event(
                 logger,
                 logging.INFO,
@@ -2566,18 +2702,20 @@ class TurnCoordinator:
         )
         text = ""
         hold = ""
+        speech_hold = ""
         try:
             async for chunk, _outcome in self._router.stream(
                 config,
                 profile=profile,
-                messages=[*messages, observation_line],
+                messages=cast(list[ChatMessageIn], _repair_model_messages([*messages, observation_line])),
             ):
                 if getattr(token, "stopped", False):
                     break
                 if not chunk.delta:
                     continue
                 text += chunk.delta
-                hold += chunk.delta
+                visible_delta, speech_hold = stream_safe_voice_and_silence(speech_hold + chunk.delta)
+                hold += visible_delta
                 # 同一个过滤器：这条补生成的正文里也可能出现撤回标记。
                 ready_bracket, hold_bracket = stream_safe_brackets(hold)
                 ready, hold = stream_safe_all(hold)
@@ -2595,7 +2733,7 @@ class TurnCoordinator:
             # 补一次生成失败：正文仍然是空的 → 什么都不发（不是伪装成功）
             logger.info("看视频后的跟进生成失败：%s", exc.kind.value)
             return ""
-        cleaned, _refs = parse_watch_markers(text)
+        cleaned, _refs = parse_watch_markers(stream_safe_speech(text)[0])
         return cleaned
 
     @staticmethod
@@ -2760,7 +2898,10 @@ class TurnCoordinator:
         handled_as: str | None = None,
         voice_state: _VoiceTurn | None = None,
         context_sources: Sequence[str] = (),
+        recalled_keys: Sequence[str] = (),
         literal_reply: bool = False,
+        speech_text: str | None = None,
+        source_generation: int | None = None,
     ) -> None:
         if error is not None:
             state = TurnState.failed
@@ -2805,6 +2946,15 @@ class TurnCoordinator:
         # 它是说明书的碎片，落库后历史渲染里会露出来，外发更糟。这里用的
         # `finalize_reply_text` = 剥完整标记 + 去半截尾巴，幂等，重复调用无害。
         if not literal_reply:
+            delivered, inline_speech = extract_dual_reply_and_speech(delivered)
+            speech_text = speech_text or inline_speech
+            from ling.kernel.autonomy import resolve_reply_silence
+
+            silence = resolve_reply_silence(delivered)
+            if silence.cleaned_text != delivered.strip():
+                delivered = silence.cleaned_text
+            if silence.should_suppress and state is TurnState.completed:
+                handled_as = "silence"
             delivered = finalize_reply_text(delivered)
 
         # 「撤回」标记：**先落提议，再剥正文**。
@@ -2830,6 +2980,8 @@ class TurnCoordinator:
             reply_window = await conversation.get_window_for_turn(window_id, subject_id=subject_id)
             boundaries = await reply_boundaries(conversation.session, window=reply_window, subject_id=subject_id)
             delivered = respect_boundaries(delivered, boundaries)
+            if speech_text and respect_boundaries(speech_text, boundaries) != speech_text:
+                speech_text = None
 
         actor_message: MessageView | None = None
         from ling.capabilities.expression_choice import parse_speak_choice
@@ -2911,6 +3063,17 @@ class TurnCoordinator:
                     )
                 else:
                     expression = replace(expression, quote=raw_id)
+            if delivered and not chose_voice:
+                try:
+                    from ling.kernel.outbound_hygiene import is_im_channel, run_outbound_hygiene
+
+                    channel = reply_window.channel
+                    if is_im_channel(channel):
+                        delivered = run_outbound_hygiene(
+                            delivered, channel=channel, subject_id=subject_id
+                        ).text
+                except Exception as exc:
+                    logger.debug("出站卫生处理失败 turn=%s type=%s", turn_id, type(exc).__name__)
             # 用与渠道投递**同一套**分段规则：模型的换行就是她决定"分几条发"，
             # 不该被"短句合并"抹掉。以前这里用 split_semantic 算出一个
             # planned_chunks 只塞进事件里当装饰，消息仍然存成一条——
@@ -3006,6 +3169,7 @@ class TurnCoordinator:
                             prepared=voice_state.prepared,
                             subject_id=subject_id,
                             allowed=still_allowed,
+                            speech_text=speech_text,
                         )
                         window = await conversation.get_window_for_turn(
                             window_id, subject_id=subject_id
@@ -3049,7 +3213,11 @@ class TurnCoordinator:
         # 「完成」也有两种：真的把她的话交出去了，以及**生成了却没交出去**
         # （发言权被另一个窗口占着 / 正文被标记洗空）。后者以前会落进第一个
         # 分支，于是库里写着 `replied`、对方一个字都没收到——最难查的组合。
-        if handled_as == "deferred":
+        if handled_as == "silence":
+            await conversation.correct_handled_for_turn(
+                turn_id, outcome="ignored", reason="她选择不回复",
+            )
+        elif handled_as == "deferred":
             # **先判延后**：它的正文必然是空的，会被下面"洗空了"那条分支
             # 误判成失败。
             #
@@ -3155,17 +3323,20 @@ class TurnCoordinator:
             # 入队时记下该主体的**遗忘代次**：消费者写库前比对，不一致就
             # 静默作废。没有这一列的话，"用户点了删除"与"这条事件已经入队
             # 但还没跑"之间的竞态会让删掉的内容被重新写回来。
-            from ling.domains.memory.purge import current_generation
-
-            forget_generation = await current_generation(
-                conversation.session, subject_id
+            forget_generation = await conversation.session.scalar(
+                select(Subject.forget_generation).where(Subject.id == subject_id).with_for_update()
             )
+        else:
+            forget_generation = None
+        if state is TurnState.completed and delivered and (
+            forget_generation == source_generation or source_generation is None
+        ):
             conversation.session.add(
                 OutboxEvent(
                     id=new_id("obx"),
                     topic="relationship.update",
                     subject_id=subject_id,
-                    forget_generation=forget_generation,
+                    forget_generation=forget_generation or 0,
                     payload={
                         "subject_id": subject_id,
                         "window_id": window_id,
@@ -3181,7 +3352,7 @@ class TurnCoordinator:
                     id=new_id("obx"),
                     topic="memory.extract",
                     subject_id=subject_id,
-                    forget_generation=forget_generation,
+                    forget_generation=forget_generation or 0,
                     payload={
                         "subject_id": subject_id,
                         "window_id": window_id,
@@ -3215,6 +3386,62 @@ class TurnCoordinator:
                 text=user_text,
             )
             await conversation.session.flush()
+            # 对话后自主代谢（情绪惯性 / 社交电量 / 静默自愈 / 线头提取与闭合 / 暗梗共鸣）。
+            # 完全 fail-safe 隔离：purge 状态判定失败按 fail-closed (True) 处理，绝不阻断主回复。
+            try:
+                from ling.config import get_settings
+                from ling.kernel.living_hooks import (
+                    is_negative_mention_reaction,
+                    run_post_turn_metabolism,
+                )
+
+                metabolism_settings = self._settings or get_settings()
+                try:
+                    purge_open = await has_open_purge(
+                        conversation.session,
+                        subject_id=subject_id,
+                    )
+                except Exception:  # noqa: BLE001 - 无法确认遗忘状态时 fail-closed
+                    purge_open = True
+                previous_keys: tuple[str, ...] = ()
+                if not purge_open and is_negative_mention_reaction(user_text):
+                    try:
+                        async with conversation.session.begin_nested():
+                            previous = await conversation.session.scalar(
+                                select(ActorEvent).where(
+                                    ActorEvent.actor_id == self._actor_id,
+                                    ActorEvent.window_id == window_id,
+                                    ActorEvent.type == "turn.completed",
+                                ).order_by(ActorEvent.revision.desc()).limit(1)
+                            )
+                        if (
+                            previous is not None and previous.subject_id == subject_id
+                            and previous.causation_id != turn_id
+                        ):
+                            keys = previous.payload.get("recalled_keys")
+                            if isinstance(keys, list):
+                                previous_keys = tuple(key for key in keys if isinstance(key, str))
+                    except Exception as exc:  # noqa: BLE001 - 留痕读取失败不影响其余代谢
+                        logger.debug("上一轮召回记录不可用 type=%s", type(exc).__name__)
+                await run_post_turn_metabolism(
+                    session=conversation.session,
+                    data_dir=metabolism_settings.data_dir,
+                    actor_id=self._actor_id,
+                    subject_id=subject_id,
+                    user_text=user_text,
+                    reply_text=delivered,
+                    is_group=is_group_visibility(window_row.visibility),
+                    purge_open=purge_open,
+                    turn_id=turn_id,
+                    recalled_keys=previous_keys,
+                )
+            except Exception as exc:  # noqa: BLE001 - 代谢失败绝不阻断主回复
+                logger.debug(
+                    "对话后自主代谢失败 turn=%s subject=%s type=%s",
+                    turn_id,
+                    subject_id,
+                    type(exc).__name__,
+                )
 
         # 角色事件的 `persona_id` 必须是**本轮真正用的那一套**。协调器可能
         # 拿到 None（= 每轮现解析），所以这里退回"这一轮对话服务手上那个 id"
@@ -3237,6 +3464,9 @@ class TurnCoordinator:
                 "chars": len(delivered),
                 "model": target_label,
                 "error": code.value if code else None,
+                **({"recalled_keys": list(recalled_keys)} if state is TurnState.completed and delivered and recalled_keys and (
+                    forget_generation == source_generation or source_generation is None
+                ) else {}),
             },
             origin=Origin.model_inference,
             subject_id=subject_id,
@@ -3296,7 +3526,9 @@ class TurnCoordinator:
                     "state": state.value,
                     "model_label": target_label,
                     # 每一轮都要能回答"为什么说/没说"（可审计）
-                    "decision": "deferred_by_floor" if suppressed else "reply",
+                    "decision": "deferred_by_floor" if suppressed else (
+                        "silence" if handled_as == "silence" else "reply"
+                    ),
                     "chunks": planned_chunks,
                     # 清洗前的原始字数：调用方据此区分「模型没说话」与
                     # 「说了但被洗空」。**不记正文**——它可能正是被禁止外发的
@@ -3395,6 +3627,9 @@ class TurnCoordinator:
                 ),
                 explicit_guidance=guidance if explicit_request else "",
             )
+
+        if self._emergency_stops.is_stopped(window_id or "global"):
+            return unavailable("emergency_stop", "工具调用已暂停，这次没有执行操作。")
 
         enabled = self._tool_calls_enabled
         registry = self._tool_registry
@@ -3570,6 +3805,7 @@ class TurnCoordinator:
         rounds: _ToolRounds,
         on_visible: Callable[[str], Awaitable[str]],
         state: _StreamState,
+        window_id: str = "",
     ) -> None:
         """一次主生成：普通轮次与工具轮次共用**同一个出口**。
 
@@ -3620,8 +3856,10 @@ class TurnCoordinator:
             withheld_any = False
             try:
                 async for chunk, outcome in self._router.stream(
-                    config, profile=profile, messages=list(messages)
+                    config, profile=profile,
+                    messages=cast(list[ChatMessageIn], _repair_model_messages(messages)),
                 ):
+                    state.observe(outcome)
                     if outcome.target is not None and target_label is None:
                         target_label = outcome.target.label
                     # 用户按了停止：本帧起不再消费。
@@ -3692,7 +3930,8 @@ class TurnCoordinator:
             return
 
         # ---- 工具轮次 ----
-        definitions = tuple(ledger.availability.tools if ledger.availability else ())
+        definitions = [asdict(tool) for tool in ledger.availability.tools] if ledger.availability else []
+        allowed_names = {tool["name"] for tool in definitions}
         request_messages: list[ChatMessageIn] = list(messages)
         pending_results: list[ChatMessageIn] = []
         try:
@@ -3700,14 +3939,21 @@ class TurnCoordinator:
                 calls = _ToolCallStream()
                 candidate_text: list[str] = []
                 tool_finish = False
+                stop_active = self._emergency_stops.is_stopped(window_id)
+                request_tools = tuple(
+                    ToolDefinition(**tool) for tool in compile_tool_view(
+                        definitions, role="assistant", allowed_tools=allowed_names, stop_active=stop_active,
+                    )
+                )
                 async for chunk, outcome in self._router.stream(
                     config,
                     profile=profile,
-                    messages=request_messages,
-                    tools=definitions,
+                    messages=cast(list[ChatMessageIn], _repair_model_messages(request_messages)),
+                    tools=request_tools,
                     # 批次用满后必须**不再提调用**：预算没了就该说实话，
                     # 而不是再提出一批永远得不到执行的调用。
                     tool_choice=(
+                        None if not request_tools else
                         ("required" if rounds.batches == 0 else "none")
                         if ledger.explicit_tool_id
                         else "none" if rounds.batches >= MAX_TOOL_BATCHES else "auto"
@@ -3716,6 +3962,7 @@ class TurnCoordinator:
                     # 回灌"已经能容纳乱序完成。留给供应商默认。
                     parallel_tool_calls=None,
                 ):
+                    state.observe(outcome)
                     if pending_results:
                         ledger.record_forwarded(step=rounds.batches + 1, messages=pending_results)
                         pending_results = []
@@ -3737,6 +3984,12 @@ class TurnCoordinator:
                     state.target_label = target_label
                     return
                 proposals = calls.proposed()
+                if (proposals or ledger.explicit_tool_id) and (
+                    stop_active or self._emergency_stops.is_stopped(window_id)
+                ):
+                    state.delivered = "工具调用已暂停，这次没有执行操作。"
+                    await on_visible(state.delivered)
+                    return
                 if not proposals:
                     if ledger.explicit_tool_id and not rounds.batches:
                         state.delivered = "对话模型没有执行工具，这次操作未完成。请检查模型的工具调用支持。"
@@ -4292,6 +4545,7 @@ class _StreamState:
     delivered: str = ""
     target_label: str | None = None
     error: ModelError | None = None
+    outcomes: list[StreamOutcome] = field(default_factory=list)
     # 「这一轮被用户按了停止」必须跟着正文一起传出来。
     #
     # 它是**状态**而不是局部变量：生成循环在 `_stream_main_text` 里，而
@@ -4300,6 +4554,10 @@ class _StreamState:
     # 轮次最后落成 `completed`（实测：`turn.stopped` 后面还跟着一条
     # `turn.completed`，且新一轮重试拿不到停止信号）。
     stopped: bool = False
+
+    def observe(self, outcome: StreamOutcome) -> None:
+        if not self.outcomes or self.outcomes[-1] is not outcome:
+            self.outcomes.append(outcome)
 
 
 @dataclass

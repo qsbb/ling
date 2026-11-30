@@ -15,6 +15,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.persona.scenarios import clean_overrides
+from ling.domains.persona.self_canon import SelfCanonEntry as SelfCanonEntry
 from ling.infra.models import (
     InstanceDialogueOverride,
     Persona,

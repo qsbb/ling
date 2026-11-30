@@ -212,7 +212,8 @@ async def test_prompt_keeps_three_distinct_memories_and_counts_only_injection(
         result = await ContextCompiler(session).compile(
             subject_id=logged_in.subject_id, window_id=window_id, user_text="面试",
         )
-        evidence = next(message.content for message in result.annotated if message.lane == "evidence")
+        evidence = next(c.text for c in result.contributions if c.lane == "evidence")
+        assert any(evidence in message.content for message in result.messages)
         assert sum(evidence.count(text) for text in texts) == 3
         assert "ep_duplicate" not in result.memory_ids
         assert "曾经聊过的话" not in evidence
@@ -260,5 +261,6 @@ async def test_short_followup_uses_recent_topic_without_reinjecting_the_conversa
     assert len(result.memory_ids) == 1
     assert result.memory_ids[0] in {"ep_older", "ep_older_paraphrase"}
     assert sum(reply in message.content for message in result.messages) == 1
-    evidence = next(message.content for message in result.annotated if message.lane == "evidence")
+    evidence = next(c.text for c in result.contributions if c.lane == "evidence")
+    assert any(evidence in message.content for message in result.messages)
     assert "曾经聊过的话" in evidence and "面试" in evidence

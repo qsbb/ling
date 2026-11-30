@@ -38,6 +38,7 @@ from ling.ports.model import (
     ModelError,
     ModelErrorKind,
     ModelRequest,
+    ModelUsageTracker,
     ProbeResult,
     ProviderKind,
     ProviderToolReplay,
@@ -46,7 +47,7 @@ from ling.ports.model import (
 )
 
 
-class ChatResponsesProvider:
+class ChatResponsesProvider(ModelUsageTracker):
     provider_id: str
     kind: ProviderKind = ProviderKind.chat_responses
 
@@ -66,7 +67,7 @@ class ChatResponsesProvider:
         self._timeout = timeout_seconds
         self._secret_hint = secret_hint
         self.supports_native_tools = native_tools is True
-        self.last_usage: Usage | None = None
+        super().__init__()
 
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
@@ -75,6 +76,7 @@ class ChatResponsesProvider:
         return headers
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[ModelChunk]:
+        self.last_usage = None
         if not self._api_key:
             hint = self._secret_hint(self.provider_id) if self._secret_hint else ""
             if hint == "undecryptable":
@@ -86,7 +88,6 @@ class ChatResponsesProvider:
                 message = f"供应商 {self.provider_id} 还没有保存密钥"
             raise ModelError(ModelErrorKind.missing_secret, message, retriable=False)
 
-        self.last_usage = None
         use_tools = self.supports_native_tools and bool(request.tools)
         has_tool_history = False
         instructions: list[str] = []
@@ -215,10 +216,12 @@ class ChatResponsesProvider:
                         if usage:
                             prompt = int(usage.get("input_tokens", 0) or 0)
                             completion = int(usage.get("output_tokens", 0) or 0)
+                            details = usage.get("input_tokens_details") or {}
                             self.last_usage = Usage(
                                 prompt_tokens=prompt,
                                 completion_tokens=completion,
                                 total_tokens=prompt + completion,
+                                cached_tokens=int(details.get("cached_tokens", 0) or 0),
                             )
                         calls: list[ToolCall] = []
                         if use_tools:

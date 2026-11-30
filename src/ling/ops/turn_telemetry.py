@@ -7,13 +7,13 @@
 from __future__ import annotations
 
 import json
-import os
-import tempfile
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+from ling.infra.json_store import atomic_write_json, lock_json
 
 TURN_TELEMETRY_FILENAME = "turn_telemetry.json"
 DEFAULT_MAX_ENTRIES = 200
@@ -46,9 +46,17 @@ class TurnTelemetryRecord:
     memory_hits: int
     proactive_blocked_reason: str | None = None
     created_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
+    static_prefix_hash: str = ""
+    ttft_ms: float = 0.0
+    light_turn: bool = False
+    budget_overruns: bool = False
+
+    @property
+    def total_latency_ms(self) -> float:
+        return self.total_ms
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        return {**asdict(self), "total_latency_ms": self.total_latency_ms}
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> TurnTelemetryRecord:
@@ -72,7 +80,7 @@ class TurnTelemetryRecord:
             compile_ms=round(max(0.0, float(data.get("compile_ms", 0.0) or 0.0)), 2),
             llm_ms=round(max(0.0, float(data.get("llm_ms", 0.0) or 0.0)), 2),
             delivery_ms=round(max(0.0, float(data.get("delivery_ms", 0.0) or 0.0)), 2),
-            total_ms=round(max(0.0, float(data.get("total_ms", 0.0) or 0.0)), 2),
+            total_ms=round(max(0.0, float(data.get("total_ms", data.get("total_latency_ms", 0.0)) or 0.0)), 2),
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             cached_tokens=cached_tokens,
@@ -80,6 +88,10 @@ class TurnTelemetryRecord:
             memory_hits=max(0, int(data.get("memory_hits", 0) or 0)),
             proactive_blocked_reason=str(blocked) if blocked is not None else None,
             created_at=str(data.get("created_at") or datetime.now(UTC).isoformat()),
+            static_prefix_hash=str(data.get("static_prefix_hash") or ""),
+            ttft_ms=round(max(0.0, float(data.get("ttft_ms", 0.0) or 0.0)), 2),
+            light_turn=data.get("light_turn") is True,
+            budget_overruns=data.get("budget_overruns") is True,
         )
 
 
@@ -118,28 +130,10 @@ class TurnTelemetryStore:
         return records[-self.max_entries :]
 
     def _write_atomic(self, records: list[TurnTelemetryRecord]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
+        atomic_write_json(self.path, {
             "max_entries": self.max_entries,
             "records": [record.to_dict() for record in records],
-        }
-        serialized = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
-        fd, tmp_name = tempfile.mkstemp(
-            prefix=f".{self.path.name}.",
-            suffix=".tmp",
-            dir=str(self.path.parent),
-        )
-        tmp_path = Path(tmp_name)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(serialized)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(tmp_path, self.path)
-        except Exception:
-            if tmp_path.exists():
-                tmp_path.unlink(missing_ok=True)
-            raise
+        })
 
     def record(
         self,
@@ -158,6 +152,10 @@ class TurnTelemetryStore:
         memory_hits: int = 0,
         proactive_blocked_reason: str | None = None,
         created_at: str | None = None,
+        static_prefix_hash: str = "",
+        ttft_ms: float = 0.0,
+        light_turn: bool = False,
+        budget_overruns: bool = False,
     ) -> TurnTelemetryRecord:
         safe_recall = round(max(0.0, float(recall_ms)), 2)
         safe_compile = round(max(0.0, float(compile_ms)), 2)
@@ -193,13 +191,16 @@ class TurnTelemetryStore:
             memory_hits=safe_memory_hits,
             proactive_blocked_reason=proactive_blocked_reason,
             created_at=created_at or datetime.now(UTC).isoformat(),
+            static_prefix_hash=static_prefix_hash,
+            ttft_ms=round(max(0.0, float(ttft_ms)), 2),
+            light_turn=light_turn,
+            budget_overruns=budget_overruns,
         )
 
-        records = self._read_records()
-        records.append(entry)
-        if len(records) > self.max_entries:
-            records = records[-self.max_entries :]
-        self._write_atomic(records)
+        with lock_json(self.path):
+            records = self._read_records()
+            records.append(entry)
+            self._write_atomic(records[-self.max_entries :])
         return entry
 
     def list_recent(self, limit: int = 30) -> list[dict[str, Any]]:

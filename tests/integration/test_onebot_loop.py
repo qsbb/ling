@@ -993,6 +993,54 @@ async def test_qq_group_plain_message_defers_attention(logged_in: TestEnv) -> No
     assert row.handled_as is None
 
 
+@pytest.mark.parametrize("recall_before_send", [False, True])
+async def test_bare_mention_wakes_recent_group_text_for_the_same_sender(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch, recall_before_send: bool,
+):
+    from ling.kernel.bridge import InboundBridge
+
+    fake = FakeOneBot()
+    _install(logged_in, fake)
+    await _bind(logged_in)
+    previous = "展览开门啦"
+    result = await _post(logged_in, _group_event(previous))
+    assert result.json()["decision"] == "deferred_attention"
+
+    if recall_before_send:
+        original_run = InboundBridge._run_turn
+
+        async def recall_after_generation(self, **kwargs):
+            generated = await original_run(self, **kwargs)
+            assert generated.text
+            recall = await _post(logged_in, _event_body(
+                post_type="notice", notice_type="group_recall", group_id=int(GROUP),
+                message_id=777, operator_id=int(QQ_USER),
+            ))
+            assert recall.json()["recalled"] is True, recall.text
+            return generated
+
+        monkeypatch.setattr(InboundBridge, "_run_turn", recall_after_generation)
+
+    mention = [{"type": "at", "data": {"qq": "10001"}}]
+    event = _event_body(
+        message_type="group", group_id=int(GROUP), message_id=778,
+        message=mention, raw_message="[CQ:at,qq=10001]",
+    )
+    wake = await _post(logged_in, event)
+    assert wake.json()["decision"] == "reply", wake.text
+    assert wake.json()["delivered"] is (not recall_before_send)
+    assert bool(fake.sent) is (not recall_before_send)
+    async with session_scope() as session:
+        rows = (await session.scalars(select(Message).where(Message.text == previous))).all()
+        assert len(rows) == 1 and rows[0].attention_state == "seen"
+        assert rows[0].turn_id == wake.json()["turn_id"]
+        assert (rows[0].retracted_at is not None) is recall_before_send
+    if recall_before_send:
+        retried = await _post(logged_in, event)
+        assert retried.json()["decision"] == "silence", retried.text
+        assert not fake.sent
+
+
 async def test_qq_group_mention_still_decides_immediately(logged_in: TestEnv) -> None:
     """被 @ 仍然立刻进入决策——"有人 @ 就看一下"。"""
     fake = FakeOneBot()

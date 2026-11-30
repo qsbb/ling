@@ -653,6 +653,45 @@ async def test_web_final_speak_is_one_hidden_voice_message_with_playback(
     await _assert_audio_playback(env, message["message_id"], _wav_bytes())
 
 
+async def test_dual_voice_script_reaches_tts_and_not_participant_or_stored_text(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    canonical = "我在这里。"
+    model = _VoiceModelEndpoint("")
+    model.script.append(([
+        {"content": f"[speak] {canonical}<sp"},
+        {"content": "eech>**慢慢说**"},
+        {"content": " （喘息）</spe"},
+        {"content": "ech>"},
+    ], "stop"))
+    tts = _VoiceTtsEndpoint()
+    _install_voice_runtime(logged_in, monkeypatch, model, tts)
+    await _publish_voice_settings(logged_in)
+
+    window_id, events = await _start_web_turn(logged_in)
+    message = _completed_message(events)
+    assert message["output_modality"] == "voice" and message["speech_state"] == "ready"
+    assert len(tts.calls) == 1 and tts.calls[0]["text"] == "慢慢说"
+    assert "慢慢说" not in _event_text(events) and "<speech>" not in _event_text(events)
+    assert [row.text for row in await _actor_messages(window_id)] == [canonical]
+
+
+async def test_speech_control_and_silence_are_hidden_in_text_stream(logged_in, monkeypatch):
+    model = _VoiceModelEndpoint("")
+    model.script.append(([
+        {"content": "可见<spe"}, {"content": "ech>不可见</sp"},
+        {"content": "eech><SIL"}, {"content": "ENCE/>正文"},
+    ], "stop"))
+    tts = _VoiceTtsEndpoint()
+    _install_voice_runtime(logged_in, monkeypatch, model, tts)
+    await _publish_voice_settings(logged_in)
+    _, events = await _start_web_turn(logged_in)
+    output = _event_text(events)
+    assert _completed_message(events)["text"] == "可见正文"
+    assert "不可见" not in output and "<spe" not in output and "<SIL" not in output
+    assert not tts.calls
+
+
 async def test_published_voice_capability_does_not_convert_plain_text_reply(
     logged_in: TestEnv,
     monkeypatch: pytest.MonkeyPatch,

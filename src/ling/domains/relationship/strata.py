@@ -18,6 +18,7 @@ from ling.infra.models import RelationshipEvent
 STRATA_FILENAME = "relationship_strata.json"
 RelationalStance = Literal["new", "familiar", "close", "deep_trust"]
 StrataVisibility = Literal["subject_private", "group_scope"]
+_STANCE_ORDER: tuple[RelationalStance, ...] = ("new", "familiar", "close", "deep_trust")
 
 
 @dataclass
@@ -47,15 +48,34 @@ class RelationshipMilestone:
     source_event_ids: list[str]
 
 
+@dataclass
+class RelationshipTemperature:
+    """单段关系的温度账本：记录未化解摩擦、真诚修复与最近互动时间。"""
+
+    subject_id: str
+    friction_score: float = 0.0
+    repair_score: float = 0.0
+    last_interaction_at: str | None = None
+    updated_at: str | None = None
+
+    @property
+    def net_friction(self) -> float:
+        return max(0.0, float(self.friction_score) - float(self.repair_score))
+
+
+
 class StrataStore:
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
 
     def _load(self) -> dict:
         try:
-            return json.loads(self.path.read_text(encoding="utf-8"))
+            payload = json.loads(self.path.read_text(encoding="utf-8"))
         except FileNotFoundError:
-            return {"version": 1, "symbols": [], "milestones": []}
+            return {"version": 1, "symbols": [], "milestones": [], "temperatures": {}}
+        if not isinstance(payload.get("temperatures"), dict):
+            payload["temperatures"] = {}
+        return payload
 
     def _list(self, collection: str, subject_id: str) -> list[dict]:
         if not self.path.exists():
@@ -108,15 +128,94 @@ class StrataStore:
                 atomic_write_json(self.path, payload)
         return claimed
 
+    def get_temperature(self, subject_id: str) -> RelationshipTemperature:
+        if not self.path.exists():
+            return RelationshipTemperature(subject_id=subject_id)
+        with lock_json(self.path):
+            raw = self._load().get("temperatures", {}).get(subject_id)
+        if not isinstance(raw, dict):
+            return RelationshipTemperature(subject_id=subject_id)
+        return RelationshipTemperature(
+            subject_id=subject_id,
+            friction_score=max(0.0, float(raw.get("friction_score", 0.0))),
+            repair_score=max(0.0, float(raw.get("repair_score", 0.0))),
+            last_interaction_at=raw.get("last_interaction_at"),
+            updated_at=raw.get("updated_at"),
+        )
 
-def derive_stance(interaction_days: int, meaningful_turns: int, milestone_count: int) -> RelationalStance:
+    def _update_temperature(
+        self,
+        subject_id: str,
+        *,
+        friction_delta: float = 0.0,
+        repair_delta: float = 0.0,
+        touch: bool = True,
+        now: datetime | None = None,
+    ) -> RelationshipTemperature:
+        current_iso = as_utc(now or datetime.now(UTC)).isoformat()
+        with lock_json(self.path):
+            payload = self._load()
+            temps = payload.setdefault("temperatures", {})
+            raw = temps.get(subject_id) if isinstance(temps.get(subject_id), dict) else {}
+            next_temp = RelationshipTemperature(
+                subject_id=subject_id,
+                friction_score=max(0.0, float(raw.get("friction_score", 0.0)) + max(0.0, float(friction_delta))),
+                repair_score=max(0.0, float(raw.get("repair_score", 0.0)) + max(0.0, float(repair_delta))),
+                last_interaction_at=current_iso if touch else raw.get("last_interaction_at"),
+                updated_at=current_iso,
+            )
+            temps[subject_id] = asdict(next_temp)
+            atomic_write_json(self.path, payload)
+        return next_temp
+
+    def record_friction(
+        self, subject_id: str, amount: float = 1.0, *, now: datetime | None = None,
+    ) -> RelationshipTemperature:
+        return self._update_temperature(subject_id, friction_delta=amount, now=now)
+
+    def record_repair(
+        self, subject_id: str, amount: float = 1.0, *, now: datetime | None = None,
+    ) -> RelationshipTemperature:
+        return self._update_temperature(subject_id, repair_delta=amount, now=now)
+
+    def touch_interaction(
+        self, subject_id: str, *, now: datetime | None = None,
+    ) -> RelationshipTemperature:
+        return self._update_temperature(subject_id, now=now)
+
+
+def derive_stance(
+    interaction_days: int,
+    meaningful_turns: int,
+    milestone_count: int,
+    *,
+    inactive_days: int = 0,
+    friction_score: float = 0.0,
+    repair_score: float = 0.0,
+) -> RelationalStance:
     if interaction_days >= 30 and meaningful_turns >= 50 and milestone_count >= 3:
-        return "deep_trust"
-    if interaction_days >= 7 and meaningful_turns >= 15 and milestone_count >= 1:
-        return "close"
-    if interaction_days >= 2 and meaningful_turns >= 5:
-        return "familiar"
-    return "new"
+        base_idx = 3
+    elif interaction_days >= 7 and meaningful_turns >= 15 and milestone_count >= 1:
+        base_idx = 2
+    elif interaction_days >= 2 and meaningful_turns >= 5:
+        base_idx = 1
+    else:
+        base_idx = 0
+
+    if base_idx == 0:
+        return "new"
+
+    inactivity = max(0, int(inactive_days))
+    inactivity_drop = 2 if inactivity >= 90 else (1 if inactivity >= 30 else 0)
+
+    net_friction = max(0.0, float(friction_score) - float(repair_score))
+    friction_drop = 2 if net_friction >= 3.0 else (1 if net_friction >= 1.0 else 0)
+
+    idx = max(0, base_idx - inactivity_drop - friction_drop)
+    # 长期未联系只温和冷却，绝不抹杀历史把熟人一步清零成初识
+    if friction_drop == 0:
+        idx = max(1, idx)
+    return _STANCE_ORDER[idx]
 
 
 async def stance_for_subject(

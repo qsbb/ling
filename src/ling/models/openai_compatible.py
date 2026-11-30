@@ -47,6 +47,7 @@ from ling.ports.model import (
     ModelError,
     ModelErrorKind,
     ModelRequest,
+    ModelUsageTracker,
     ProbeResult,
     ProviderKind,
     ToolCall,
@@ -63,7 +64,7 @@ _TOOL_WIRE_NAMES = {
 _TOOL_IDS_BY_WIRE_NAME = {name: tool_id for tool_id, name in _TOOL_WIRE_NAMES.items()}
 
 
-class OpenAICompatibleProvider:
+class OpenAICompatibleProvider(ModelUsageTracker):
     provider_id: str
     kind: ProviderKind
 
@@ -93,7 +94,7 @@ class OpenAICompatibleProvider:
         self._timeout = timeout_seconds
         # 可选：告诉调用方"为什么没有密钥"（没存过 / 解不开）
         self._secret_hint = secret_hint
-        self.last_usage: Usage | None = None
+        super().__init__()
 
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
@@ -102,6 +103,7 @@ class OpenAICompatibleProvider:
         return headers
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[ModelChunk]:
+        self.last_usage = None
         if not self._api_key:
             # 区分两种原因：从来没存过 vs 存过但解不开（根密钥变了）。
             # 统一说"还没有保存密钥"会让后一种用户反复重填也修不好。
@@ -187,10 +189,12 @@ class OpenAICompatibleProvider:
                             continue
                         usage = parsed.get("usage")
                         if usage:
+                            details = usage.get("prompt_tokens_details") or {}
                             self.last_usage = Usage(
                                 prompt_tokens=int(usage.get("prompt_tokens", 0) or 0),
                                 completion_tokens=int(usage.get("completion_tokens", 0) or 0),
                                 total_tokens=int(usage.get("total_tokens", 0) or 0),
+                                cached_tokens=int(details.get("cached_tokens", 0) or 0),
                             )
                         choices = parsed.get("choices") or []
                         for choice in choices:

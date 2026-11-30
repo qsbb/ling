@@ -113,7 +113,9 @@ async def test_shared_arrangement_uses_linked_sources_and_whole_group_access(
             )
 
     def evidence_text(compiled):
-        return "\n".join(message.content for message in compiled.annotated if message.lane == "evidence")
+        evidence = [c.text for c in compiled.contributions if c.lane == "evidence"]
+        assert all(any(item in message.content for message in compiled.messages) for item in evidence)
+        return "\n".join(evidence)
 
     for query, expected, forbidden in (
         ("最初约在哪？", old_place, new_place),

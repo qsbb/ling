@@ -199,8 +199,12 @@ async def test_snapshot_equals_what_provider_received(logged_in: TestEnv) -> Non
     row = await _snapshot_row(turn_id=turn_id)
     assert row is not None, "捕获点没有写下快照"
     payload = row.payload or {}
-    sent = list(payload.get("messages") or [])
-    assert sent, "快照里的 messages 是空的"
+    sections = list(payload.get("messages") or [])
+    system_blocks = list(payload.get("model_system_messages") or [])
+    assert sections and system_blocks, "快照缺少展示车道或实际发送的系统块"
+    sent = system_blocks + [
+        item for item in sections if item["role"] != "system" or item["key"] == "summary"
+    ]
 
     # provider 真的收到过请求（不是从缓存/桩里看的）
     assert provider.requests, "provider 没有收到任何请求"

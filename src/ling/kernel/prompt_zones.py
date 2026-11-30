@@ -42,20 +42,10 @@
 都是本表推导的产物，不是第二份权威。`validate_registry()` 在导入期
 fail fast：表写错时**启动就崩**，而不是等某次超预算才表现成怪行为。
 
-## 迁移状态：本轮是 PR 1
+## System 块顺序
 
-`docs/design/PROMPT-ZONE-SPEC.md` §6 把迁移分成 4 个 PR。**本模块是 PR 1**：
-只登记、校验、暴露查询，**不切换发送顺序、不改预算行为**。
-
-因此本表同时记录**目标顺序**（`message_order` 等字段）与**当前实际顺序**
-（`OBSERVED_APPEND_ORDER`）。两者此刻**并不一致**，这不是 bug：
-
-- 现在是"哪段代码先 `append`"决定的顺序，`self_state` 分散在 3 处、
-  `short_memory` 2 处、`capabilities` 4 处，交错在 evidence/knowledge/media
-  之间。设计文档 `:41` 自己写着「上述是**目标排布，不是当前发送顺序**」。
-- PR 3 才会把发送顺序切到目标排布。届时 `tests/unit/test_prompt_zones.py`
-  里针对 `OBSERVED_APPEND_ORDER` 的断言从"对照模式"删掉即可，
-  而目标顺序的断言**当时就已经写好了**——差异表就是 PR 3 的验收清单。
+编译器按缓存层和区间、区内消息位置折叠 system 片段。
+`OBSERVED_APPEND_ORDER` 保留原装配顺序的迁移基准，牺牲次序仍按预算策略执行。
 
 ## 将来可能挪位置（留给 PR 2 的决策点）
 
@@ -76,6 +66,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import Literal
 
 __all__ = [
     "DEFAULT_BUDGETS",
@@ -90,6 +81,8 @@ __all__ = [
     "LaneSpec",
     "ZoneSpec",
     "budget_overruns",
+    "lane_cache_tier",
+    "lane_sort_key",
     "lane_zone",
     "require_lane",
     "sacrifice_order",
@@ -157,6 +150,8 @@ class LaneSpec:
     active: bool = True
     """False 表示禁发（迁移中的旧车道）。"""
 
+    cache_tier: Literal["static", "dynamic"] = "dynamic"
+
 
 @dataclass(frozen=True)
 class ZoneSpec:
@@ -195,9 +190,9 @@ ZONES: tuple[ZoneSpec, ...] = (
         None,  # 永不整区牺牲
         "system",
         (
-            LaneSpec("persona", 100_000, 10, None, True, frozenset({Gate.PERSONA_PRESENT})),
-            LaneSpec("constraints", 1_200, 20, None, True, frozenset({Gate.PERSONA_PRESENT})),
-            LaneSpec("dialogue_guard", 512, 30, None, True, frozenset({Gate.PERSONA_PRESENT})),
+            LaneSpec("persona", 100_000, 10, None, True, frozenset({Gate.PERSONA_PRESENT}), cache_tier="static"),
+            LaneSpec("constraints", 1_200, 20, None, True, frozenset({Gate.PERSONA_PRESENT}), cache_tier="static"),
+            LaneSpec("dialogue_guard", 512, 30, None, True, frozenset({Gate.PERSONA_PRESENT}), cache_tier="static"),
         ),
     ),
     ZoneSpec(
@@ -215,6 +210,7 @@ ZONES: tuple[ZoneSpec, ...] = (
                 10,
                 10,
                 gates=frozenset({Gate.PERSONA_PRESENT, Gate.SCENARIO_OVERRIDE_PRESENT}),
+                cache_tier="static",
             ),
             # 契约 `ContextContribution.lane` 里仍允许 `scene`，但编译器
             # 从没有过生产者，也没有预算。登记成禁发，让"它存在但不发"
@@ -243,12 +239,12 @@ ZONES: tuple[ZoneSpec, ...] = (
         "可用背景",
         "她此轮可用的已知事实、检索结果与短时话题",
         Kind.SYSTEM,
-        40,
+        50,
         6,
         "memory",
         (
             LaneSpec("short_memory", 4_000, 10, None, True),
-            LaneSpec("core_memory", 6_000, 20, 30),
+            LaneSpec("core_memory", 6_000, 20, 30, cache_tier="static"),
             LaneSpec("evidence", 6_000, 30, 20),
             LaneSpec("knowledge", 3_000, 40, 10),
         ),
@@ -258,7 +254,7 @@ ZONES: tuple[ZoneSpec, ...] = (
         "意图",
         "此轮可参考的目标。是打算做什么，不是已发生的事实",
         Kind.SYSTEM,
-        50,
+        40,
         2,
         "plan",
         (LaneSpec("goals", 800, 10, 10),),
@@ -617,11 +613,17 @@ def require_lane(name: str, *, kind: Kind | None = None) -> tuple[ZoneSpec, Lane
 
 
 def zone_message_order() -> tuple[str, ...]:
-    """区域的目标消息顺序，按 `message_order` 升序。
-
-    PR 3 之后编译器应按它排列 system 片段；在此之前它只是登记值。
-    """
+    """区域的消息顺序，按 `message_order` 升序。"""
     return tuple(zone.id for zone in sorted(ZONES, key=lambda z: z.message_order))
+
+
+def lane_cache_tier(lane_name: str) -> Literal["static", "dynamic"]:
+    return LANES[lane_name][1].cache_tier
+
+
+def lane_sort_key(lane_name: str) -> tuple[int, int, int]:
+    zone, lane = LANES[lane_name]
+    return (0 if lane.cache_tier == "static" else 1, zone.message_order, lane.message_order)
 
 
 def budget_overruns(

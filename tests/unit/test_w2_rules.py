@@ -1478,12 +1478,13 @@ def test_broken_image_falls_back_to_single_frame() -> None:
     assert expand_animation(junk, "image/gif") == [(junk, "image/gif")]
 
 
-async def test_vision_actually_sends_multiple_frames() -> None:
-    """`_ask_vision` 必须真的把多帧发出去——测函数本身不够。
+async def test_vision_sends_animation_frames_as_a_collage() -> None:
+    """验证模型收到的拼图包含不同帧，单帧图片无法通过。"""
+    import base64
+    import io
 
-    第一版只测 `expand_animation`，于是把调用处改成"只送第一帧"测试照样过
-    （负例没响）。这里用假 router 抓实际发出的 images。
-    """
+    from PIL import Image
+
     from ling.domains.media.describe import MediaDescriber
 
     captured: dict = {}
@@ -1513,10 +1514,13 @@ async def test_vision_actually_sends_multiple_frames() -> None:
     )
     # 职责不按 kind 自动切换（视频要由调用方显式指定），这里就是默认路径。
     await describer._ask_vision(_gif_bytes(), "image/gif")
-    assert len(captured.get("images") or []) >= 2, (
-        f"只送了 {len(captured.get('images') or [])} 帧——动图被当成单帧处理了"
-    )
-    assert "关键帧" in captured.get("content", ""), "多帧时没告诉模型这是同一段动图"
+    (image,) = captured["images"]
+    header, data = image.url.split(",", 1)
+    assert header == "data:image/png;base64"
+    with Image.open(io.BytesIO(base64.b64decode(data))) as collage:
+        colors = set(collage.convert("RGB").getdata())
+    assert {(220, 40, 40), (40, 200, 60), (40, 60, 220)} <= colors
+    assert "3 个连续采样帧" in captured["content"]
 
 
 async def test_media_describer_never_switches_profile_by_kind() -> None:

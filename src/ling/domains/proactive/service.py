@@ -451,3 +451,56 @@ def _in_quiet_hours(now: time, start: time, end: time) -> bool:
         return start <= now < end
     # 跨午夜，例如 23:00 → 08:00
     return now >= start or now < end
+
+
+def record_hesitated_unsent_draft(
+    *,
+    data_dir: object,
+    subject_id: str,
+    is_group: bool,
+    text: str,
+    reason_unsent: str,
+    purge_open: bool,
+    now: datetime | None = None,
+    ttl_hours: int = 12,
+):  # noqa: ANN201 - 返回 UnsentDraft | None
+    """主动消息放弃发送时记录私聊未发草稿（群聊或 purge_open=True 严禁写入，fail-safe）。"""
+    import logging
+    from pathlib import Path
+    from uuid import uuid4
+
+    from ling.domains.proactive.unsent_drafts import (
+        UNSENT_DRAFTS_FILENAME,
+        UnsentDraft,
+        UnsentDraftStore,
+    )
+    from ling.infra.json_store import as_utc
+
+    if is_group or purge_open:
+        return None
+    clean_subject = (subject_id or "").strip()
+    clean_text = (text or "").strip()
+    if not clean_subject or not clean_text:
+        return None
+
+    try:
+        current = as_utc(now or datetime.now(UTC))
+        hours = max(1, min(int(ttl_hours), 24))
+        draft = UnsentDraft(
+            draft_id=f"draft_{uuid4().hex[:12]}",
+            subject_id=clean_subject,
+            text=clean_text[:300],
+            reason_unsent=(reason_unsent or "暂时没发出去").strip()[:120],
+            created_at=current,
+            expires_at=current + timedelta(hours=hours),
+        )
+        store = UnsentDraftStore(Path(str(data_dir)) / UNSENT_DRAFTS_FILENAME)
+        store.add_draft(draft, now=current)
+        return draft
+    except Exception as exc:  # noqa: BLE001 - 草稿落盘失败不阻断主动消息调度
+        logging.getLogger("ling.domains.proactive.service").debug(
+            "未发草稿记录失败 subject=%s type=%s",
+            clean_subject,
+            type(exc).__name__,
+        )
+        return None

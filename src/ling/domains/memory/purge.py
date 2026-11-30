@@ -105,14 +105,17 @@ pending 的 `memory.extract`，payload 里带 `user_text` / `actor_text` 原文�
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
 
 from sqlalchemy import delete, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
 
+from ling.domains.memory.local_purge import purge_local_subject_state
 from ling.infra.memory_privacy import OPEN_PURGE_STATES, open_purge_exists
 from ling.infra.models import (
     AwarenessItemRow,
@@ -316,6 +319,7 @@ async def purge_subject(
     *,
     tombstone_id: str,
     now: datetime | None = None,
+    data_dir: Path | None = None,
 ) -> PurgeResult:
     """清理阶段：**物理删除**该主体的记忆与全部派生数据。**调用方负责提交**。
 
@@ -537,6 +541,14 @@ async def purge_subject(
             .values(payload={"purged": True})
         )
         result.events_scrubbed = int(getattr(scrubbed, "rowcount", 0) or 0)
+
+        if data_dir is not None:
+            counts = await asyncio.to_thread(
+                purge_local_subject_state, data_dir, subject_id=subject_id
+            )
+            result.details.update(
+                {f"local_{Path(name).stem}_deleted": count for name, count in counts.items()}
+            )
 
         tombstone.state = "done"
         tombstone.completed_at = moment

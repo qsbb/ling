@@ -281,6 +281,7 @@ class TurnResult:
     # 她想引用但 id 对不上（被降级为普通消息）。留痕，别让它静默消失。
     quote_dropped: str | None = None
     deferred: bool = False
+    silent: bool = False
 
     @property
     def suppressed(self) -> bool:
@@ -682,6 +683,68 @@ class InboundBridge:
         if has_new_audio:
             await self._session.commit()
 
+        earlier: Message | None = None
+        reverse_woke = False
+        if (
+            is_group and envelope.mentions_actor and not observe
+            and not text.strip() and not media_ids and not has_new_audio
+            and resume_message_id is None
+        ):
+            from ling.infra.models import utcnow
+            from ling.kernel.inbound_aggregator import InboundTurnItem
+            from ling.kernel.inbound_intake import (
+                envelope_to_inbound_item,
+                prepare_aggregated_inbound,
+            )
+
+            moment = envelope.received_at or utcnow()
+            # A retry of the same @ must retain the original input even after it was seen.
+            prior_turn = await self._session.scalar(select(Turn.id).where(
+                Turn.window_id == window.id,
+                Turn.client_turn_id == envelope.external_event_id[:128],
+            ))
+            wake_candidate = select(Message).where(
+                Message.window_id == window.id,
+                Message.role == "user",
+                Message.sender_subject_id == subject_id,
+            )
+            if prior_turn is not None:
+                earlier = await self._session.scalar(
+                    wake_candidate.where(Message.turn_id == prior_turn).with_for_update()
+                )
+                if earlier is None or earlier.retracted_at is not None or earlier.memory_hidden_at is not None:
+                    return BridgeResult(
+                        accepted=True, reason="反向唤醒的原消息已撤回或不可用",
+                        subject_id=subject_id, window_id=window.id, turn_id=prior_turn,
+                        decision="silence", handled_as="ignored",
+                    )
+                text = earlier.text
+                readable = _MEDIA_MARKERS.sub("", text).strip()
+                reverse_woke = True
+            else:
+                earlier = await self._session.scalar(wake_candidate.where(
+                    Message.attention_state == "unseen",
+                    Message.turn_id.is_(None),
+                    Message.retracted_at.is_(None),
+                    Message.memory_hidden_at.is_(None),
+                ).order_by(Message.sequence.desc()).limit(1).with_for_update())
+            if not reverse_woke and earlier is not None and _MEDIA_MARKERS.sub("", earlier.text).strip():
+                item = envelope_to_inbound_item(envelope, is_bare_at=True)
+                item = replace(item, timestamp_ms=int(moment.timestamp() * 1000))
+                prior = InboundTurnItem(
+                    text=earlier.text, sender_id=item.sender_id, message_id=earlier.id,
+                    timestamp_ms=int(earlier.created_at.timestamp() * 1000),
+                )
+                prepared = prepare_aggregated_inbound([item], recent_unconsumed=[prior])
+                if prepared.reverse_woke:
+                    text = prepared.merged.text
+                    readable = _MEDIA_MARKERS.sub("", text).strip()
+                    reverse_woke = True
+        wake_source = earlier if reverse_woke else None
+        if wake_source is not None:
+            resume_message_id = wake_source.id
+            display_text = wake_source.text
+
         # 群里被 @ 但**没有正文**：等对方补一句。
         # QQ 里「先 @ 再发正文」很常见，立刻决策只能看到孤零零一个 @。
         if is_group and addressed and not observe and not text.strip() and not media_ids:
@@ -810,7 +873,8 @@ class InboundBridge:
                 # 走到这里说明已经进过决策，属于"看见但不回"
                 attention_state="seen",
             )
-            await self._remember_platform_message_id(msg.message_id, envelope)
+            if wake_source is None:
+                await self._remember_platform_message_id(msg.message_id, envelope)
             if command is None:
                 await self._note_continuity_input(window, msg, envelope, subject_id, readable)
             await self._enqueue_shared_arrangement(msg, envelope, subject_id, text, quoted_id)
@@ -918,7 +982,14 @@ class InboundBridge:
         # 记下"这条入站消息的真实平台 id"：上下文要给模型看 `[msg_id:…]`，
         # 而 `messages` 表只有本地 id。映射写进 `idempotency_keys`
         # （scope=platform_msgid，key=本地消息 id）——不新增表、不改迁移。
-        await self._remember_platform_message_id(user_row.message_id, envelope)
+        if wake_source is None:
+            await self._remember_platform_message_id(user_row.message_id, envelope)
+            input_platform_id = self._platform_message_id(envelope)
+        else:
+            input_platform_id = await self._session.scalar(select(IdempotencyKey.result_ref).where(
+                IdempotencyKey.scope == PLATFORM_MESSAGE_ID_SCOPE,
+                IdempotencyKey.key == wake_source.id,
+            ))
         if command is None:
             await self._note_continuity_input(window, user_row, envelope, subject_id, readable)
         await self._enqueue_shared_arrangement(user_row, envelope, subject_id, text, quoted_id)
@@ -971,11 +1042,18 @@ class InboundBridge:
             # `compile(user_sender_name=...)`：库里那一列是旁路，改名后
             # 当轮就该用新名片，而不是等落库再下一轮才生效。
             sender_name=envelope.sender_name,
-            current_message_platform_id=self._platform_message_id(envelope),
+            current_message_platform_id=input_platform_id,
             reply_reference=reply_reference,
             group_history=await self._group_history_access(window, envelope.window_ref),
+            user_sent_voice=has_new_audio or (resume_message_id is not None and wake_source is None),
         )
         reply_text = turn_result.text
+        if turn_result.silent and not turn_result.timed_out:
+            return BridgeResult(
+                accepted=True, reason="她选择不回复", subject_id=subject_id,
+                window_id=window.id, turn_id=turn.id, decision="silence",
+                media_evidence_ids=media_ids, media_note=media_note, handled_as="ignored",
+            )
         if turn_result.deferred and not turn_result.timed_out:
             return BridgeResult(
                 accepted=True, reason="她选择稍后回复", subject_id=subject_id,
@@ -2011,6 +2089,7 @@ class InboundBridge:
         sender_name: str | None = None,
         reply_reference: ReplyReference | None = None,
         group_history: GroupHistoryAccess | None = None,
+        user_sent_voice: bool = False,
     ) -> TurnResult:
         """跑一轮，返回 ``TurnResult``（正文/状态/表达方式/失败原因/为什么没交付）。
 
@@ -2044,6 +2123,7 @@ class InboundBridge:
             current_message_platform_id=current_message_platform_id,
             reply_reference=reply_reference,
             **({"group_history": group_history} if group_history is not None else {}),
+            **({"user_sent_voice": True} if user_sent_voice else {}),
         )
         reply_text = ""
         partial_text = ""
@@ -2055,6 +2135,7 @@ class InboundBridge:
         quote_dropped: str | None = None
         timed_out = False
         deferred = False
+        silent = False
         while True:
             try:
                 event = await asyncio.wait_for(
@@ -2084,6 +2165,7 @@ class InboundBridge:
                 partial_text += str(data.get("text") or "")
                 continue
             if name in {"turn.completed", "turn.stopped", "turn.failed"}:
+                silent = data.get("decision") == "silence"
                 state = str(data.get("state") or name)
                 message = data.get("message") or {}
                 reply_text = str(message.get("text") or "")
@@ -2129,6 +2211,7 @@ class InboundBridge:
             raw_chars = max(raw_chars, len(reply_text))
         return TurnResult(
             text=cleaned,
+            silent=silent,
             state="timeout" if timed_out else state,
             expression=expression,
             error=error,
@@ -2181,9 +2264,40 @@ class InboundBridge:
         from ling.capabilities.chunking import plan_parts
         from ling.capabilities.delivery import DeliveryService, group_reply_budget
         from ling.contracts.v1 import OperationState
+        from ling.infra.delivery_ledger import PreSendAuthSnapshot
+        from ling.kernel.outbox import prepare_reliable_outbound_plan
         from ling.ports.channel import OutboundMessage
 
         is_group = is_group_window_ref(envelope.window_ref)
+        async def delivery_allowed() -> bool:
+            withdrawn = False
+            window_matches = True
+            if turn_id:
+                delivery_turn = await self._session.get(Turn, turn_id, populate_existing=True)
+                if delivery_turn is not None:
+                    current = await self._session.get(Window, delivery_turn.window_id, populate_existing=True)
+                    window_matches = (
+                        current is not None and not current.archived
+                        and current.platform_reference == envelope.window_ref
+                    )
+                    withdrawn = bool(await self._session.scalar(
+                        select(Message.id).where(
+                            Message.turn_id == turn_id, Message.role == "user", Message.retracted_at.is_not(None),
+                        ).limit(1)
+                    ))
+            plan = prepare_reliable_outbound_plan(
+                delivery_key=turn_id or envelope.window_ref, text=text,
+                channel=str(getattr(self._connector, "connector_id", "")),
+                supports_multi_bubble=False,
+                auth_snapshot=PreSendAuthSnapshot(
+                    message_withdrawn=withdrawn,
+                    connection_alive=getattr(self._connector, "_ling_runtime_active", True) is not False,
+                    expected_window_id=envelope.window_ref,
+                    current_window_id=envelope.window_ref if window_matches else "",
+                ),
+            )
+            return plan.allowed
+
         if turn_id:
             from ling.capabilities.voice_reply import VoiceReplyService
             from ling.config import get_settings
@@ -2200,7 +2314,7 @@ class InboundBridge:
                 .limit(1)
             )
             if voice_message is not None:
-                if not await _voice_delivery_still_allowed(self._session, voice_message):
+                if not await delivery_allowed() or not await _voice_delivery_still_allowed(self._session, voice_message):
                     voice_message.speech_delivery_state = "cancelled"
                     from ling.capabilities.voice_reply import record_voice_reply
 
@@ -2273,6 +2387,8 @@ class InboundBridge:
             async with gate.lock:
                 # 节奏与令牌桶都在锁内：同一窗口的两个轮次不会交错发送。
                 await gate.pace(first=attempted == 0)
+                if not await delivery_allowed():
+                    break
                 outcome = await service.deliver(
                     connector=self._connector,  # type: ignore[arg-type]
                     message=OutboundMessage(

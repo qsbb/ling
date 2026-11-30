@@ -38,6 +38,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -46,6 +47,14 @@ from ling.kernel.decision import (
     DecisionEngine,
     DecisionResult,
     TurnDecision,
+)
+from ling.kernel.inbound_aggregator import (  # 零 LLM 社交微守卫：此处再导出，供调用方统一从 autonomy 取
+    SILENCE_MARKER,
+    AirGuard,
+    AirGuardDecision,
+    classify_group_target,
+    is_explicit_silence,
+    strip_silence_marker,
 )
 from ling.ports.model import ChatMessageIn, ModelError
 
@@ -199,6 +208,7 @@ class AutonomyTurnService:
         config_reader: object | None = None,
         situation_reader: object | None = None,
         persona_reader: object | None = None,
+        air_guard: AirGuard | None = None,
     ) -> None:
         self._router = router
         self._config_reader = config_reader
@@ -209,9 +219,21 @@ class AutonomyTurnService:
         # **决策时也要知道"她是谁"**——否则"要不要开口"是在没有性格的情况下
         # 做出来的，四个场景全判"不插话"就是那么来的。
         self._persona_reader = persona_reader
+        self._air_guard = air_guard
         self._last_status: ModelStatus = ModelStatus.not_asked
 
-    async def choose(self, ctx: DecisionContext, *, text: str = "") -> TurnChoice:
+    async def choose(
+        self,
+        ctx: DecisionContext,
+        *,
+        text: str = "",
+        window_id: str | None = None,
+        speaker_id: str = "",
+        is_bot_speaker: bool = False,
+        timestamp_ms: int | None = None,
+        air_guard: AirGuard | None = None,
+        group_target_signals: GroupTargetSignals | None = None,
+    ) -> TurnChoice:
         baseline = DecisionEngine().decide(ctx)
         policy = await self._policy()
         situation = await self._situation()
@@ -229,6 +251,20 @@ class AutonomyTurnService:
                 load_band=situation.load_band,
                 skip_code=baseline.skip_code,
             )
+
+        # ---- 零 LLM 社交微守卫（AirGuard 客套/Bot 互聊熔断 + 群聊指向他人抑制） ----
+        guard_choice = evaluate_runtime_social_guards(
+            ctx,
+            text=text,
+            air_guard=air_guard if air_guard is not None else self._air_guard,
+            window_id=window_id,
+            speaker_id=speaker_id,
+            is_bot_speaker=is_bot_speaker,
+            timestamp_ms=timestamp_ms,
+            group_target_signals=group_target_signals,
+        )
+        if guard_choice is not None:
+            return guard_choice
 
         if not self._model_may_decide(ctx, policy, baseline):
             return TurnChoice(
@@ -488,15 +524,139 @@ def _parse_followup(raw: object) -> Followup | None:
     return Followup(after_minutes=min(minutes, 24 * 60), goal=goal[:500])
 
 
+@dataclass(frozen=True)
+class GroupTargetSignals:
+    """群聊 7 级指向分类信号（用于零 LLM 社交微守卫）。"""
+
+    is_at_bot: bool = False
+    is_reply_to_bot: bool = False
+    is_reply_to_other: bool = False
+    mentions_bot_name: bool = False
+    mentions_other_name: bool = False
+    is_group_broadcast: bool = False
+    recent_bot_speaker_match: bool = False
+
+
+@dataclass(frozen=True)
+class ReplySilenceResolution:
+    """对模型输出文本执行显式退场信号（`<SILENCE/>`）处理后的结果。"""
+
+    should_suppress: bool
+    cleaned_text: str
+    reason: str = "ok"
+
+
+def evaluate_runtime_social_guards(
+    ctx: DecisionContext,
+    *,
+    text: str = "",
+    air_guard: AirGuard | None = None,
+    window_id: str | None = None,
+    speaker_id: str = "",
+    is_bot_speaker: bool = False,
+    timestamp_ms: int | None = None,
+    group_target_signals: GroupTargetSignals | None = None,
+) -> TurnChoice | None:
+    """运行期零 LLM 社交微守卫：
+
+    1. ``AirGuard``：检测客套闭环（晚安/拜拜/好的互回）与多 Bot 互聊，命中即熔断；
+    2. ``classify_group_target``：群聊中未点名且明确指向他人（``to_other``）时抑制插话。
+
+    未命中任何守卫返回 ``None``，继续既有决策流程；任一步异常时静默降级不阻断主流程。
+    """
+    if air_guard is not None and window_id:
+        try:
+            ts = int(time.time() * 1000) if timestamp_ms is None else int(timestamp_ms)
+            decision = air_guard.observe(
+                window_id,
+                text,
+                speaker_id=speaker_id or "unknown",
+                is_bot=is_bot_speaker,
+                timestamp_ms=ts,
+            )
+            if not decision.allow:
+                return TurnChoice(
+                    respond=False,
+                    reason=f"AirGuard 熔断：{decision.reason}",
+                    model_status=ModelStatus.not_asked,
+                    baseline="silence",
+                    baseline_hard=True,
+                    skip_code=decision.reason,
+                )
+        except Exception as exc:  # noqa: BLE001 - 微守卫异常不影响既有决策
+            logger.debug("AirGuard 检查降级: %s", type(exc).__name__)
+
+    if (
+        ctx.is_group
+        and group_target_signals is not None
+        and not (ctx.mentioned or ctx.explicitly_asked)
+    ):
+        try:
+            target = classify_group_target(
+                is_at_bot=group_target_signals.is_at_bot or ctx.mentioned,
+                is_reply_to_bot=group_target_signals.is_reply_to_bot,
+                is_reply_to_other=group_target_signals.is_reply_to_other,
+                mentions_bot_name=group_target_signals.mentions_bot_name,
+                mentions_other_name=group_target_signals.mentions_other_name,
+                is_group_broadcast=group_target_signals.is_group_broadcast,
+                recent_bot_speaker_match=(
+                    group_target_signals.recent_bot_speaker_match
+                    or ctx.addressed_to_actor
+                ),
+            )
+            if target == "to_other":
+                return TurnChoice(
+                    respond=False,
+                    reason="群消息指向他人，不插话",
+                    model_status=ModelStatus.not_asked,
+                    baseline="silence",
+                    baseline_hard=True,
+                    skip_code="group_target_to_other",
+                )
+        except Exception as exc:  # noqa: BLE001 - 指向分类异常不影响既有决策
+            logger.debug("群聊指向分类降级: %s", type(exc).__name__)
+
+    return None
+
+
+def resolve_reply_silence(reply_text: str) -> ReplySilenceResolution:
+    """解析模型输出中的显式退场信号（`<SILENCE/>`）。
+
+    - 仅含退场标记 → ``should_suppress=True, cleaned_text=""``；
+    - 含正文与退场标记或普通正文 → ``should_suppress=False`` 并剥离全部退场标记。
+    """
+    if is_explicit_silence(reply_text):
+        return ReplySilenceResolution(
+            should_suppress=True,
+            cleaned_text="",
+            reason="explicit_silence",
+        )
+    return ReplySilenceResolution(
+        should_suppress=False,
+        cleaned_text=strip_silence_marker(reply_text),
+        reason="ok",
+    )
+
+
 __all__ = [
     "GROUP_PROFILE",
     "Followup",
+    "GroupTargetSignals",
     "PRIVATE_PROFILE",
+    "ReplySilenceResolution",
+    "SILENCE_MARKER",
+    "AirGuard",
+    "AirGuardDecision",
     "AutonomyTurnService",
     "ModelStatus",
     "TurnChoice",
+    "classify_group_target",
+    "evaluate_runtime_social_guards",
+    "is_explicit_silence",
     "make_persona_reader",
+    "resolve_reply_silence",
     "scenario_key_for",
+    "strip_silence_marker",
 ]
 
 

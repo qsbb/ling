@@ -162,14 +162,15 @@ async def test_lane_budget_is_enforced(logged_in: TestEnv) -> None:
             subject_id=subject_id, window_id=session_id, user_text="你好"
         )
     persona_msgs = [
-        m for m in compiled.messages if m.content.startswith("设定设定")
+        c.text for c in compiled.contributions if c.lane == "persona"
     ]
     assert persona_msgs, "persona 车道应存在"
     from ling.kernel.context import DEFAULT_BUDGETS
 
     limit = DEFAULT_BUDGETS["persona"] * 2
-    assert all(len(m.content) <= limit + 20 for m in persona_msgs), "车道预算未生效"
-    assert any("已截断" in m.content for m in persona_msgs)
+    assert all(len(text) <= limit + 20 for text in persona_msgs), "车道预算未生效"
+    assert all(text in compiled.messages[0].content for text in persona_msgs)
+    assert any("已截断" in text for text in persona_msgs)
 
 
 async def test_untrusted_origin_is_wrapped(logged_in: TestEnv) -> None:

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncIterator
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Protocol, runtime_checkable
@@ -671,6 +672,22 @@ class Usage:
     completion_tokens: int = 0
     total_tokens: int = 0
     cost_estimate: float | None = None
+    cached_tokens: int = 0
+
+
+class ModelUsageTracker:
+    """Keep provider usage local to the task consuming the response stream."""
+
+    def __init__(self) -> None:
+        self._last_usage: ContextVar[Usage | None] = ContextVar("model_usage", default=None)
+
+    @property
+    def last_usage(self) -> Usage | None:
+        return self._last_usage.get()
+
+    @last_usage.setter
+    def last_usage(self, usage: Usage | None) -> None:
+        self._last_usage.set(usage)
 
 
 @runtime_checkable

@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import time
 from collections.abc import AsyncIterator, Sequence
@@ -29,6 +30,7 @@ from ling.ports.model import (
     ProbeResult,
     ProviderKind,
     ToolDefinition,
+    Usage,
     provider_native_tools_support,
 )
 
@@ -64,6 +66,9 @@ class StreamOutcome:
     # 情况会被当成"什么都没发生"，透明回退到备用模型重放同一轮——
     # 备用模型会重新提出调用，而编排层已经可能执行过前一轮的工具了。
     tool_call_proposed: bool = False
+    usage: Usage | None = None
+    ttft_ms: float = 0.0
+    latency_ms: float = 0.0
 
 
 class ModelRouter:
@@ -354,6 +359,8 @@ class ModelRouter:
                     if not candidate_supports_tools and chunk.kind is ModelChunkKind.tool_call:
                         continue
                     if chunk.delta:
+                        if not outcome.delivered_any:
+                            outcome.ttft_ms = (time.monotonic() - started) * 1000
                         outcome.text += chunk.delta
                         outcome.delivered_any = True
                     if chunk.tool_call is not None or chunk.tool_call_complete:
@@ -436,6 +443,11 @@ class ModelRouter:
                     # 同上面那处 ModelError 分支：提出过调用就不再回退。
                     raise wrapped from exc
                 continue
+            finally:
+                # 部分协议在终止帧之后才送 usage。消费结束后更新同一个结果对象。
+                outcome.latency_ms = (time.monotonic() - started) * 1000
+                with contextlib.suppress(Exception):
+                    outcome.usage = getattr(provider, "last_usage", None)
 
         raise last_error or ModelError(
             ModelErrorKind.unavailable, "没有可用的模型候选", retriable=True
@@ -524,7 +536,7 @@ class ModelRouter:
         except ModelError as exc:
             return ProbeResult(
                 ok=False,
-                detail=f"模型调用失败：{exc.message}",
+                detail=f"模型调用失败（{exc.kind.value}）",
                 latency_ms=int((time.monotonic() - started) * 1000),
             )
         except Exception:  # noqa: BLE001

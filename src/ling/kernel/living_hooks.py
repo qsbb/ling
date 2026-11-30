@@ -1,0 +1,452 @@
+"""对话后自主代谢钩子（Post-Turn Metabolism）。
+
+在一轮对话成功回复并落盘后，以完全隔离的 fail-safe 方式异步推进角色生命状态：
+1. 情绪惯性与社交电量更新（``LivingStateStore``）；
+2. 静默记忆自愈（``scan_subject_conflicts`` + ``detect_conflict_resolution`` + ``apply_auto_heal``）；
+3. 未竟牵挂自动提取与闭合（``OpenLoopStore``）；
+4. 暗梗共鸣累加（``StrataStore``）。
+
+每个子步骤独立 ``try/except``，任何异常只记入 ``errors`` 与 debug 日志，绝不阻断主回复。
+当 ``purge_open=True`` 时，严禁执行任何记忆自愈、线头或暗梗写入。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Literal
+from uuid import uuid4
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ling.domains.memory.conflicts import scan_subject_conflicts
+from ling.domains.memory.mention_policy import (
+    MENTION_POLICY_ORDER,
+    MentionPolicy,
+    adjust_mention_policy_from_reaction,
+)
+from ling.domains.memory.self_healing import apply_auto_heal, detect_conflict_resolution
+from ling.domains.persona.living_state import (
+    LIVING_STATE_FILENAME,
+    LivingPersonaState,
+    LivingStateStore,
+    SelfMoodAssessment,
+    apply_subject_mood_inertia,
+    update_social_battery,
+)
+from ling.domains.persona.self_canon import (
+    SELF_CANON_FILENAME,
+    SelfCanonStore,
+    extract_self_statements,
+)
+from ling.domains.relationship.strata import STRATA_FILENAME, StrataStore
+from ling.domains.world.open_loops import (
+    OPEN_LOOPS_FILENAME,
+    OpenLoop,
+    OpenLoopStore,
+    extract_user_loops_from_turn,
+)
+from ling.infra.json_store import as_utc, atomic_write_json, lock_json
+
+logger = logging.getLogger("ling.kernel.living_hooks")
+MENTION_POLICIES_FILENAME = "mention_policies.json"
+_DO_NOT_MENTION = re.compile(r"别(?:再)?提|不要再?提|不想(?:再)?提")
+
+
+def is_negative_mention_reaction(user_text: str) -> bool:
+    return bool(_DO_NOT_MENTION.search(user_text)) or (
+        adjust_mention_policy_from_reaction("direct", user_text)[0] != "direct"
+    )
+
+
+def read_mention_policies(path: Path) -> dict[str, dict[str, MentionPolicy]]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError("Expected a mention policy table keyed by subject")
+    return {
+        subject: {key: policy for key, policy in entries.items() if policy in MENTION_POLICY_ORDER}
+        for subject, entries in data.items()
+        if isinstance(entries, dict)
+    }
+
+
+def _demote_recalled_memories(
+    path: Path, subject_id: str, recalled_keys: Sequence[str], user_text: str,
+) -> None:
+    explicit_refusal = _DO_NOT_MENTION.search(user_text)
+    reaction = "别提这个" if explicit_refusal else user_text
+    if not is_negative_mention_reaction(user_text):
+        return
+    with lock_json(path):
+        policies = read_mention_policies(path)
+        subject = policies.setdefault(subject_id, {})
+        changed = False
+        for key in dict.fromkeys(recalled_keys):
+            current = subject.get(key, "direct")
+            updated, _ = adjust_mention_policy_from_reaction(current, reaction)
+            if explicit_refusal:
+                updated = "avoid_unless_asked"
+            if updated != current:
+                subject[key] = updated
+                changed = True
+        if changed:
+            atomic_write_json(path, policies)
+
+# 兼容别名：设计文档中的 plan_auto_heal 对应 self_healing.detect_conflict_resolution。
+plan_auto_heal = detect_conflict_resolution
+
+_POSITIVE_CUES = re.compile(
+    r"开心|高兴|谢谢|感谢|太好了|太棒了|夸|真棒|厉害|喜欢你|爱你|哈哈|嘿嘿|嘻嘻|好耶|加油|顺利|真好"
+)
+_PLAYFUL_TEASE_CUES = re.compile(r"(?:好)?讨厌\s*[~～啦呀嘛]|讨厌死[啦了]?\s*[~～]")
+_NEGATIVE_CUES = re.compile(
+    r"难过|压力|好烦|烦死|崩了|崩溃|生气|讨厌|委屈|焦虑|累死|失落|糟糕|倒霉|想哭|郁闷|气死"
+)
+
+_EXTRA_FUTURE_TIME = re.compile(r"明天|后天|大后天|下周|下星期|今晚|今天晚上|这周末|周末")
+_EXTRA_FUTURE_EVENT = re.compile(
+    r"面试|考试|补考|期末考|体检|出差|汇报|答辩|看病|看医生|复诊|比赛|演出|上线"
+)
+_THIRD_PARTY_PREFIX = re.compile(
+    r"(?:我(?:的)?|别人家)?(?:朋友|同事|同学|室友|家人|爸妈|妈妈|爸爸|孩子|老板|客户)"
+    r"|(?<!其)(?:他|她|别人)|听说|据说"
+)
+_RESOLVE_SIGNAL = re.compile(
+    r"过了|通过了|结束了|搞定了|取消了|面完了|考完了|考过了|答辩完了|演完了|比完了|"
+    r"结果出来|出结果了|拿到了|成功了|完成了|已经结束|不去了|取消掉"
+)
+_STOP_TOKENS = frozenset({"今天", "明天", "后天", "下周", "今晚", "上午", "下午", "晚上", "早上", "中午", "准备", "打算", "要去"})
+
+
+@dataclass
+class PostTurnMetabolismResult:
+    """单轮对话后自主代谢的执行摘要。"""
+
+    state_updated: bool = False
+    auto_healed: int = 0
+    loops_opened: int = 0
+    loops_resolved: int = 0
+    symbols_bumped: int = 0
+    errors: list[str] = field(default_factory=list)
+    self_canon_added: int = 0
+
+
+def _estimate_emotional_stimulus(user_text: str, reply_text: str) -> tuple[float, float]:
+    """轻量规则估算本轮对话的情感刺激 `(delta_valence, delta_arousal)`。"""
+    combined = f"{user_text or ''}\n{reply_text or ''}"
+    # 先剥离撒娇式“讨厌~ / 讨厌啦”，避免被负面词正则误伤
+    tease_hits = len(_PLAYFUL_TEASE_CUES.findall(combined))
+    cleaned = _PLAYFUL_TEASE_CUES.sub(" ", combined) if tease_hits else combined
+    pos_hits = len(_POSITIVE_CUES.findall(cleaned)) + tease_hits
+    neg_hits = len(_NEGATIVE_CUES.findall(cleaned))
+    if pos_hits > neg_hits:
+        return 0.45, 0.25
+    if neg_hits > pos_hits:
+        return -0.45, 0.20
+    if pos_hits > 0:
+        return 0.0, 0.15
+    return 0.05, 0.05
+
+
+def _derive_mood_label(valence: float, arousal: float, social_battery: float) -> str:
+    """由效价、唤醒度与社交电量派生自然中文心情标签。"""
+    if social_battery < 0.30:
+        return "略疲惫"
+    if valence >= 0.35:
+        return "开心" if arousal >= 0.40 else "轻快"
+    if valence <= -0.20:
+        return "烦躁" if arousal >= 0.45 else "低落"
+    return "平静"
+
+
+def _loop_keywords(loop: OpenLoop) -> set[str]:
+    """提取活跃线头用于闭合匹配的事件核心词。"""
+    text = f"{loop.title} {loop.context_note}"
+    keywords = set(_EXTRA_FUTURE_EVENT.findall(text))
+    if not keywords:
+        for chunk in re.findall(r"[\u4e00-\u9fff]{2,6}", loop.title):
+            if chunk not in _STOP_TOKENS:
+                keywords.add(chunk)
+    return keywords
+
+
+def _extract_extra_loops(user_text: str, *, now: datetime) -> list[dict]:
+    """补充识别明确中文未来时间+事件牵挂（含汇报/答辩/比赛/演出/今晚）。"""
+    results: list[dict] = []
+    seen_titles: set[str] = set()
+    for sentence in re.findall(r"[^。！？!?；;\n]+", user_text):
+        if sentence.strip().endswith(("？", "?")):
+            continue
+        for raw_clause in re.split(r"[，,]", sentence):
+            clause = raw_clause.strip()
+            if not clause:
+                continue
+            if _THIRD_PARTY_PREFIX.search(clause) or _RESOLVE_SIGNAL.search(clause):
+                continue
+            time_match = _EXTRA_FUTURE_TIME.search(clause)
+            event_match = _EXTRA_FUTURE_EVENT.search(clause)
+            if not time_match or not event_match:
+                continue
+            title = clause[:80]
+            if title in seen_titles:
+                continue
+            seen_titles.add(title)
+            day_token = time_match.group(0)
+            offset_days = (
+                1 if day_token == "明天"
+                else 2 if day_token == "后天"
+                else 3 if day_token == "大后天"
+                else 7 if "下" in day_token
+                else 0
+            )
+            expected = as_utc(now + timedelta(days=offset_days)) if offset_days else as_utc(now + timedelta(hours=4))
+            results.append(
+                {
+                    "title": title,
+                    "context_note": clause[:300],
+                    "expected_at": expected,
+                    "expires_at": max(expected, now) + timedelta(days=7),
+                }
+            )
+    return results
+
+
+async def run_post_turn_metabolism(
+    *,
+    session: AsyncSession | None,
+    data_dir: Path,
+    actor_id: str,
+    subject_id: str,
+    user_text: str,
+    reply_text: str,
+    is_group: bool,
+    purge_open: bool,
+    now: datetime | None = None,
+    local_hour: int | None = None,
+    recent_turns_1h: int = 1,
+    current_activity: str | None = None,
+    turn_id: str | None = None,
+    self_assessment: SelfMoodAssessment | None = None,
+    recalled_keys: Sequence[str] = (),
+) -> PostTurnMetabolismResult:
+    """执行对话后自主代谢，单步隔离异常。"""
+    result = PostTurnMetabolismResult()
+    current = as_utc(now or datetime.now(UTC))
+    base_dir = Path(data_dir)
+
+    # 步骤 1：情绪惯性与社交电量
+    try:
+        state_store = LivingStateStore(base_dir / LIVING_STATE_FILENAME)
+        existing = state_store.get(actor_id)
+        if existing is None:
+            base_state = LivingPersonaState(actor_id=actor_id, updated_at=current.isoformat())
+            elapsed_hours = 0.0
+        else:
+            base_state = existing
+            try:
+                elapsed_hours = max(0.0, (current - as_utc(existing.updated_at)).total_seconds() / 3600.0)
+            except (TypeError, ValueError):
+                elapsed_hours = 0.0
+
+        if self_assessment is not None:
+            delta_valence = self_assessment.valence_delta
+            delta_arousal = self_assessment.arousal_delta
+            mood_label_override = self_assessment.mood_label
+            affect_global = self_assessment.affect_global
+        else:
+            delta_valence, delta_arousal = _estimate_emotional_stimulus(user_text, reply_text)
+            mood_label_override = None
+            # 群聊兜底只更新该说话人的情绪层，绝不让群聊噪音拖垮全局或污染他人私聊情绪
+            affect_global = not is_group
+
+        next_state = apply_subject_mood_inertia(
+            base_state,
+            subject_id=subject_id,
+            delta_valence=delta_valence,
+            delta_arousal=delta_arousal,
+            elapsed_hours=elapsed_hours,
+            mood_label=mood_label_override,
+            affect_global=affect_global,
+        )
+        hour = local_hour if local_hour is not None else current.hour
+        battery = update_social_battery(
+            base_state.social_battery,
+            elapsed_hours=elapsed_hours,
+            turns_in_burst=recent_turns_1h,
+            local_hour=hour,
+            current_activity=current_activity,
+        )
+        global_label = (
+            (mood_label_override or _derive_mood_label(next_state.valence, next_state.arousal, battery))
+            if affect_global
+            else next_state.mood_label
+        )
+        next_state = replace(
+            next_state,
+            social_battery=battery,
+            mood_label=global_label,
+            updated_at=current.isoformat(),
+        )
+        state_store.save(next_state)
+        result.state_updated = True
+    except Exception as exc:  # noqa: BLE001 - 单步隔离，绝不阻断主回复
+        msg = f"living_state:{type(exc).__name__}"
+        result.errors.append(msg)
+        logger.debug("对话后情绪惯性更新失败 actor=%s err=%s", actor_id, msg)
+
+    # 步骤 2：静默记忆自愈（purge_open=True 严禁写入）
+    if not purge_open and session is not None and subject_id and user_text.strip():
+        try:
+            async with session.begin_nested():
+                active_conflicts = await scan_subject_conflicts(session, subject_id=subject_id)
+                if active_conflicts:
+                    actions = plan_auto_heal(
+                        user_text,
+                        active_conflicts,
+                        evidence_turn_id=turn_id,
+                    )
+                    if actions:
+                        healed = await apply_auto_heal(
+                            session,
+                            subject_id=subject_id,
+                            actions=actions,
+                        )
+                        result.auto_healed = int(healed)
+        except Exception as exc:  # noqa: BLE001 - 单步隔离，绝不阻断主回复
+            msg = f"auto_heal:{type(exc).__name__}"
+            result.errors.append(msg)
+            logger.debug("对话后静默记忆自愈失败 subject=%s err=%s", subject_id, msg)
+
+    # 步骤 3：未竟牵挂自动提取与闭合（purge_open=True 严禁写入）
+    if not purge_open and subject_id and user_text.strip():
+        try:
+            loop_store = OpenLoopStore(base_dir / OPEN_LOOPS_FILENAME)
+            existing_loops = loop_store.list_loops(now=current)
+            active_subject_loops = [
+                loop
+                for loop in existing_loops
+                if loop.owner == "user"
+                and loop.subject_id == subject_id
+                and loop.state in {"open", "mentioned"}
+            ]
+
+            # 3a. 自动闭合已有活跃线头
+            resolved_ids: set[str] = set()
+            if active_subject_loops and _RESOLVE_SIGNAL.search(user_text):
+                for loop in active_subject_loops:
+                    keywords = _loop_keywords(loop)
+                    if keywords and any(token in user_text for token in keywords):
+                        updated_loop = loop_store.resolve_loop(
+                            loop.loop_id,
+                            outcome_note=user_text.strip()[:120],
+                            now=current,
+                        )
+                        if updated_loop is not None:
+                            resolved_ids.add(loop.loop_id)
+                            result.loops_resolved += 1
+
+            # 3b. 提取新线头并防重写入
+            remaining_active_titles = {
+                loop.title.strip()
+                for loop in active_subject_loops
+                if loop.loop_id not in resolved_ids
+            }
+            extracted = extract_user_loops_from_turn(user_text, now=current)
+            extra = _extract_extra_loops(user_text, now=current)
+            seen_candidate_titles = set(remaining_active_titles)
+            visibility: Literal["group_scope", "subject_private"] = (
+                "group_scope" if is_group else "subject_private"
+            )
+
+            for candidate in [*extracted, *extra]:
+                title = str(candidate.get("title") or "").strip()[:80]
+                if not title or title in seen_candidate_titles:
+                    continue
+                seen_candidate_titles.add(title)
+                new_loop = OpenLoop(
+                    loop_id=f"loop_{uuid4().hex[:12]}",
+                    owner="user",
+                    subject_id=subject_id,
+                    visibility=visibility,
+                    title=title,
+                    context_note=str(candidate.get("context_note") or title)[:300],
+                    expected_at=candidate.get("expected_at"),
+                    expires_at=candidate.get("expires_at") or (current + timedelta(days=7)),
+                    created_at=current,
+                    updated_at=current,
+                )
+                loop_store.add_loop(new_loop)
+                result.loops_opened += 1
+        except Exception as exc:  # noqa: BLE001 - 单步隔离，绝不阻断主回复
+            msg = f"open_loops:{type(exc).__name__}"
+            result.errors.append(msg)
+            logger.debug("对话后未竟牵挂处理失败 subject=%s err=%s", subject_id, msg)
+
+    # 步骤 4：暗梗共鸣累加与关系温度更新（purge_open=True 严禁写入）
+    has_text = bool(user_text.strip() or reply_text.strip())
+    has_rel_signal = self_assessment is not None and (
+        self_assessment.relationship_friction > 0 or self_assessment.relationship_repair > 0
+    )
+    if not purge_open and subject_id and (has_text or has_rel_signal):
+        try:
+            strata_store = StrataStore(base_dir / STRATA_FILENAME)
+            if has_text:
+                combined_text = f"{user_text}\n{reply_text}"
+                for symbol in strata_store.list_symbols(subject_id):
+                    if is_group and symbol.visibility == "subject_private":
+                        continue
+                    phrase = symbol.phrase.strip()
+                    if not phrase or phrase not in combined_text:
+                        continue
+                    updated_symbol = replace(symbol, hit_count=symbol.hit_count + 1)
+                    strata_store.upsert_symbol(updated_symbol)
+                    result.symbols_bumped += 1
+            if self_assessment is not None:
+                if self_assessment.relationship_friction > 0:
+                    strata_store.record_friction(
+                        subject_id, self_assessment.relationship_friction, now=current,
+                    )
+                if self_assessment.relationship_repair > 0:
+                    strata_store.record_repair(
+                        subject_id, self_assessment.relationship_repair, now=current,
+                    )
+        except Exception as exc:  # noqa: BLE001 - 单步隔离，绝不阻断主回复
+            msg = f"strata:{type(exc).__name__}"
+            result.errors.append(msg)
+            logger.debug("对话后暗梗共鸣累加失败 subject=%s err=%s", subject_id, msg)
+
+    if not purge_open and reply_text.strip():
+        try:
+            store = SelfCanonStore(base_dir / SELF_CANON_FILENAME)
+            for entry in extract_self_statements(
+                reply_text, actor_id=actor_id, subject_id=subject_id, is_group=is_group,
+            ):
+                if store.add_entry(replace(entry, created_at=current)).entry_id == entry.entry_id:
+                    result.self_canon_added += 1
+        except Exception as exc:  # noqa: BLE001 - 单步隔离，绝不阻断主回复
+            result.errors.append(f"self_canon:{type(exc).__name__}")
+            logger.debug("对话后自述台账写入失败 type=%s", type(exc).__name__)
+
+    if not purge_open and subject_id and recalled_keys:
+        try:
+            _demote_recalled_memories(base_dir / MENTION_POLICIES_FILENAME, subject_id, recalled_keys, user_text)
+        except Exception as exc:  # noqa: BLE001 - 单步隔离，绝不阻断主回复
+            result.errors.append(f"mention_policy:{type(exc).__name__}")
+            logger.debug("对话后记忆提及策略更新失败 type=%s", type(exc).__name__)
+
+    return result
+
+
+__all__ = [
+    "PostTurnMetabolismResult",
+    "plan_auto_heal",
+    "run_post_turn_metabolism",
+]

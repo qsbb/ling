@@ -27,9 +27,20 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from ling.infra.db import session_scope
+from ling.kernel.inbound_aggregator import (
+    InboundTurnItem,
+    MergedInboundTurn,
+    MergeMode,
+    SteeringKind,
+    classify_steering,
+    merge_inbound_items,
+    resolve_reverse_wake,
+)
 from ling.kernel.visibility import group_id_from_window_ref, is_group_window_ref
 from ling.ports.channel import ChannelConnector
 
@@ -642,4 +653,136 @@ def _log_inbound_behavior(
         )
 
 
-__all__ = ["process_inbound_payload"]
+@dataclass(frozen=True)
+class PreparedInboundBatch:
+    """经过反向唤醒与多气泡合并后的入站批次。"""
+
+    merged: MergedInboundTurn
+    reverse_woke: bool = False
+    steering: SteeringKind | None = None
+    fallback_used: bool = False
+
+
+def envelope_to_inbound_item(
+    envelope: InteractionEnvelope,
+    *,
+    is_bare_at: bool = False,
+) -> InboundTurnItem:
+    """将标准 `InteractionEnvelope` 转为入站聚合器条目，保留文本与图片引用。"""
+    texts: list[str] = []
+    images: list[str] = []
+    for part in getattr(envelope, "parts", ()) or ():
+        part_text = getattr(part, "text", None)
+        if isinstance(part_text, str) and part_text.strip():
+            texts.append(part_text.strip())
+        modality = getattr(part, "modality", None)
+        mod_val = getattr(modality, "value", modality)
+        part_ref = getattr(part, "media_ref", None)
+        if mod_val == "image" and isinstance(part_ref, str) and part_ref:
+            images.append(part_ref)
+    for ref in getattr(envelope, "media_refs", ()) or ():
+        if isinstance(ref, str) and ref and ref not in images:
+            images.append(ref)
+
+    occurred = getattr(envelope, "occurred_at", None)
+    ts_ms = int(occurred.timestamp() * 1000) if occurred is not None else 0
+    return InboundTurnItem(
+        text="\n".join(texts),
+        image_urls=tuple(images),
+        timestamp_ms=ts_ms,
+        sender_id=str(getattr(envelope, "account_ref", "") or ""),
+        message_id=str(getattr(envelope, "external_event_id", "") or ""),
+        is_bare_at=is_bare_at,
+    )
+
+
+def prepare_aggregated_inbound(
+    items: Sequence[InboundTurnItem],
+    *,
+    recent_unconsumed: Sequence[InboundTurnItem] = (),
+    mode: MergeMode = "append",
+    max_gap_ms: int = 30_000,
+) -> PreparedInboundBatch:
+    """入站聚合阶段（fail-safe）：先执行裸 `@Bot` 反向唤醒，再折叠多气泡并保留全部图片。"""
+    if not items:
+        return PreparedInboundBatch(
+            merged=MergedInboundTurn(
+                text="",
+                image_urls=(),
+                sender_id="",
+                sender_ids=(),
+                message_ids=(),
+                first_timestamp_ms=0,
+                last_timestamp_ms=0,
+                count=0,
+            ),
+            reverse_woke=False,
+            steering=None,
+            fallback_used=True,
+        )
+
+    try:
+        pool: list[InboundTurnItem] = list(recent_unconsumed)
+        resolved_items: list[InboundTurnItem] = []
+        reverse_woke = False
+        for item in items:
+            resolved = (
+                resolve_reverse_wake(pool, item, max_gap_ms=max_gap_ms)
+                if item.is_bare_at
+                else item
+            )
+            if resolved is not item:
+                reverse_woke = True
+            resolved_items.append(resolved)
+            pool.append(item)
+
+        steering: SteeringKind | None = None
+        if len(resolved_items) >= 2:
+            prev_text = merge_inbound_items(resolved_items[:-1], mode="append").text
+            steering = classify_steering(prev_text, resolved_items[-1].text)
+
+        merged = merge_inbound_items(resolved_items, mode=mode)
+        return PreparedInboundBatch(
+            merged=merged,
+            reverse_woke=reverse_woke,
+            steering=steering,
+            fallback_used=False,
+        )
+    except Exception as exc:  # noqa: BLE001 - 入站聚合失败时降级保底，不丢失正文与图片
+        logger.warning("入站聚合降级处理: %s", type(exc).__name__)
+        texts = [it.text.strip() for it in items if getattr(it, "text", None) and it.text.strip()]
+        seen_imgs: set[str] = set()
+        imgs: list[str] = []
+        for it in items:
+            for url in getattr(it, "image_urls", ()) or ():
+                if url and url not in seen_imgs:
+                    seen_imgs.add(url)
+                    imgs.append(url)
+        sender_ids = tuple(dict.fromkeys(getattr(it, "sender_id", "") for it in items))
+        message_ids = tuple(
+            getattr(it, "message_id", "") for it in items if getattr(it, "message_id", "")
+        )
+        timestamps = [int(getattr(it, "timestamp_ms", 0)) for it in items]
+        return PreparedInboundBatch(
+            merged=MergedInboundTurn(
+                text="\n".join(texts),
+                image_urls=tuple(imgs),
+                sender_id=getattr(items[-1], "sender_id", ""),
+                sender_ids=sender_ids,
+                message_ids=message_ids,
+                first_timestamp_ms=min(timestamps),
+                last_timestamp_ms=max(timestamps),
+                count=len(items),
+            ),
+            reverse_woke=False,
+            steering=None,
+            fallback_used=True,
+        )
+
+
+__all__ = [
+    "PreparedInboundBatch",
+    "envelope_to_inbound_item",
+    "prepare_aggregated_inbound",
+    "process_inbound_payload",
+]

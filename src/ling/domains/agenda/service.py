@@ -522,6 +522,131 @@ def _aware(value: datetime) -> datetime:
     return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
 
 
+async def build_enriched_agenda_prompt(
+    *,
+    data_dir: object,
+    persona_summary: str,
+    local_date: str,
+    mood_note: str = "",
+    recent_highlights: str = "",
+    now: datetime | None = None,
+    reality_service: object | None = None,
+) -> str:
+    """构造注入角色多日弧线与可选真实天气的日程提示词（fail-safe 降级）。"""
+    import logging
+    from pathlib import Path
+
+    from ling.domains.agenda.prompt_templates import build_agenda_outline_prompt
+    from ling.domains.world.service import (
+        OPEN_LOOPS_FILENAME,
+        REALITY_FILENAME,
+        OpenLoopStore,
+        RealityService,
+        RealityStore,
+        render_reality_prompt_block,
+    )
+
+    log = logging.getLogger("ling.domains.agenda.service")
+    base_dir = Path(str(data_dir))
+    current = _aware(now or datetime.now(UTC))
+
+    active_arcs: list[str] = []
+    try:
+        store = OpenLoopStore(base_dir / OPEN_LOOPS_FILENAME)
+        for loop in store.list_loops(now=current):
+            if loop.owner != "actor" or loop.state not in {"open", "mentioned"}:
+                continue
+            if loop.expires_at <= current:
+                continue
+            step = loop.progress_steps[-1] if loop.progress_steps else loop.context_note
+            active_arcs.append(f"{loop.title}：{step}" if step and step != loop.title else loop.title)
+    except Exception as exc:  # noqa: BLE001 - 弧线读取失败降级为空
+        log.debug("读取角色多日弧线失败 type=%s", type(exc).__name__)
+
+    reality_block = ""
+    try:
+        svc = reality_service or RealityService(RealityStore(base_dir / REALITY_FILENAME))
+        snapshot = await svc.get_weather()  # type: ignore[attr-defined]
+        reality_block = render_reality_prompt_block(snapshot)
+    except Exception as exc:  # noqa: BLE001 - 天气查询失败降级为空
+        log.debug("获取真实天气参考失败 type=%s", type(exc).__name__)
+
+    return build_agenda_outline_prompt(
+        persona_summary=persona_summary,
+        local_date=local_date,
+        reality_block=reality_block,
+        mood_note=mood_note,
+        recent_highlights=recent_highlights,
+        active_arcs=active_arcs,
+    )
+
+
+def apply_optional_agenda_action(
+    *,
+    data_dir: object,
+    optional_action: object,
+    local_date: str | None = None,
+    mood: str = "calm",
+    weather_note: str | None = None,
+    source_activity_ids: list[str] | None = None,
+):  # noqa: ANN201 - 返回 DiaryEntry | None
+    """执行日程可选动作（如 write_diary / diary_write 写入主观日记），失败静默降级。"""
+    import logging
+    from collections.abc import Mapping
+    from pathlib import Path
+
+    from ling.domains.world.service import DIARY_FILENAME, DiaryStore
+
+    log = logging.getLogger("ling.domains.agenda.service")
+    if optional_action is None:
+        return None
+    try:
+        if isinstance(optional_action, Mapping):
+            raw_kind = optional_action.get("kind") or optional_action.get("optional_action") or ""
+            title = str(optional_action.get("title") or "").strip()
+            content = str(
+                optional_action.get("content")
+                or optional_action.get("action_hint")
+                or optional_action.get("note")
+                or ""
+            ).strip()
+            action_mood = str(optional_action.get("mood") or mood or "calm").strip()
+            action_date = str(optional_action.get("date") or local_date or "").strip() or None
+            action_weather = optional_action.get("weather_note", weather_note)
+        else:
+            raw_kind = getattr(optional_action, "kind", None) or getattr(optional_action, "optional_action", "") or ""
+            title = str(getattr(optional_action, "title", "") or "").strip()
+            content = str(
+                getattr(optional_action, "content", None)
+                or getattr(optional_action, "action_hint", None)
+                or getattr(optional_action, "note", "")
+                or ""
+            ).strip()
+            action_mood = str(getattr(optional_action, "mood", None) or mood or "calm").strip()
+            action_date = str(getattr(optional_action, "date", None) or local_date or "").strip() or None
+            action_weather = getattr(optional_action, "weather_note", weather_note)
+
+        kind = str(raw_kind).strip().lower()
+        if kind not in {"write_diary", "diary_write"}:
+            return None
+        if not content:
+            return None
+        resolved_date = action_date or datetime.now(UTC).date().isoformat()
+        resolved_title = title or f"{resolved_date} 随笔"
+        store = DiaryStore(Path(str(data_dir)) / DIARY_FILENAME)
+        return store.add_entry(
+            title=resolved_title,
+            content=content,
+            mood=action_mood,
+            weather_note=str(action_weather).strip() if action_weather is not None else None,
+            date_str=resolved_date,
+            source_activity_ids=source_activity_ids,
+        )
+    except Exception as exc:  # noqa: BLE001 - 日记写入失败不阻断日程
+        log.debug("日程可选动作写入失败 type=%s", type(exc).__name__)
+        return None
+
+
 __all__ = [
     "COMMITMENT_LEVELS",
     "DEFAULT_REST_MINUTE",
@@ -531,6 +656,8 @@ __all__ = [
     "AgendaService",
     "PlanView",
     "RoutineView",
+    "apply_optional_agenda_action",
+    "build_enriched_agenda_prompt",
     "local_day_bounds",
     "local_today",
     "resolve_timezone",

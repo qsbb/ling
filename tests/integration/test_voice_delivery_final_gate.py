@@ -58,6 +58,7 @@ async def _deliver_voice(
             persona_id=web_env.settings.persona_id,
             subject_id=f"voice_gate_subject_{suffix}",
             title="OneBot 语音最终授权验收",
+            connector_window_ref="onebot:private:100200300",
             channel="onebot",
             visibility="subject_private",
             archived=archived,

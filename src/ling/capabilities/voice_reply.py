@@ -114,7 +114,7 @@ def voice_help(willingness: VoiceWillingness) -> str:
     return (
         preference + "对方明确请求语音时，优先用语音回复。决定用语音时，在最终回复最前"
         "写一个 [speak]，后面只写真正要说的话。否则直接写文字，不解释标签。"
-        "一次语音保持简短，不拆成语音和文字两份。"
+        "可以在语音正文之后加 <speech>口语朗读稿</speech>，其内容只供朗读。一次语音保持简短。"
     )
 
 
@@ -241,13 +241,15 @@ class VoiceReplyService:
         prepared: PreparedVoice,
         subject_id: str | None,
         allowed: Callable[[], Awaitable[bool]],
+        speech_text: str | None = None,
     ) -> bool:
+        script = speech_text or message.text
         message.output_modality = "voice"
         message.speech_state = "synthesizing"
         if not await allowed():
             message.speech_state = "cancelled"
             return False
-        if len(message.text) > 1000:
+        if len(script) > 1000:
             message.speech_state = "failed"
             return False
         job = await self.session.scalar(
@@ -288,7 +290,7 @@ class VoiceReplyService:
         )
         if (
             prepared.daily_characters > 0
-            and int(used or 0) + len(message.text) > prepared.daily_characters
+            and int(used or 0) + len(script) > prepared.daily_characters
         ):
             message.speech_state = "failed"
             return False
@@ -299,8 +301,8 @@ class VoiceReplyService:
             model_id=prepared.model_id,
             config_revision=prepared.intent.config_revision,
             voice_config_hash=prepared.intent.voice_config_hash,
-            text_hash=hashlib.sha256(message.text.encode()).hexdigest(),
-            input_characters=len(message.text),
+            text_hash=hashlib.sha256(script.encode()).hexdigest(),
+            input_characters=len(script),
             state="running",
             usage_source="unknown",
         )
@@ -315,7 +317,7 @@ class VoiceReplyService:
                 SynthesisRequest(
                     turn_id=message.turn_id or message.id,
                     message_id=message.id,
-                    text=message.text,
+                    text=script,
                     window_id=message.window_id,
                     actor_id=self.settings.actor_id,
                     subject_id=subject_id,

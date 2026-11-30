@@ -37,6 +37,7 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 from ling.domains.memory.entities import OBJECT_KINDS
+from ling.domains.memory.mention_policy import clause_level_personal_fact_gate
 
 # 允许的槽位。与契约 Skill/Assertion 的稳定标识对应，**不含文本**，
 # 这样换措辞、换模型都不影响去重（文本作键的老问题已修过一次）。
@@ -73,6 +74,8 @@ _NON_PLANNABLE_SLOTS = {"name", "birthday", "family", "has_pet"}
 # 分句符：只判断**含该值的那一句**有没有未来标记，
 # 而不是整条消息。同一个句子里并列两件事很常见。
 _CLAUSE_SPLIT = re.compile(r"[，,。.！!？?；;\n]+")
+_SENTENCE_SPLIT = re.compile(r"[。.！!？?；;\n]+")
+_OWN_FACT_RESET = re.compile(r"^(?:但(?:是)?|不过|事实上|实际上|其实|我(?:其实|实际))")
 
 # 第三人称标记：他人信息不能归入当前用户档案。
 # 注意区分两类——
@@ -322,6 +325,34 @@ def _grounded(value: str, source: str, *, min_ratio: float = 0.6) -> bool:
     return prev[-1] / len(v) >= min_ratio
 
 
+def _personal_fact_sources(value: str, text: str) -> list[str]:
+    """Locate value-bearing clauses, retaining a leading attribution across a comma."""
+    clauses: list[tuple[str, str]] = []
+    for sentence in _SENTENCE_SPLIT.split(text):
+        prefix = ""
+        prefix_reason = ""
+        for part in _CLAUSE_SPLIT.split(sentence):
+            clause = part.strip()
+            if not clause:
+                continue
+            continues = prefix and not _OWN_FACT_RESET.match(clause) and (
+                prefix_reason == "role_play" or prefix.endswith("说") or not clause.startswith("我")
+            )
+            source = f"{prefix}，{clause}" if continues else clause
+            clauses.append((clause, source))
+            _, reason = clause_level_personal_fact_gate(clause)
+            if reason in {"reported_speech", "role_play"}:
+                prefix, prefix_reason = clause, reason
+            elif not continues:
+                prefix, prefix_reason = "", ""
+    normalized = "".join(_normalize(value).split())
+    exact = [source for clause, source in clauses if normalized in "".join(_normalize(clause).split())]
+    if exact:
+        return exact
+    paraphrases = [source for clause, source in clauses if _grounded(value, clause, min_ratio=0.8)]
+    return paraphrases if len(paraphrases) == 1 else []
+
+
 def _reject_reason(cand: Candidate, *, user_text: str, is_group: bool) -> str | None:
     if cand.slot not in ALLOWED_SLOTS:
         # 第 1 条：不接受未登记的槽位（等价于"仅凭关键词命中就写"）
@@ -367,6 +398,11 @@ def _reject_reason(cand: Candidate, *, user_text: str, is_group: bool) -> str | 
     if any(m in cand.value for m in _TRANSIENT_MARKERS):
         # 第 3 条：一次性寒暄/临时状态不升级为稳定偏好
         return "含临时状态标记，不写成长期偏好"
+    sources = _personal_fact_sources(cand.value, user_text)
+    if sources:
+        decisions = [clause_level_personal_fact_gate(source) for source in sources]
+        if not any(allowed for allowed, _ in decisions):
+            return decisions[0][1]
     # 第 5 条在下面按"值所在的分句"判断（见 clause 变量）；
     # 这里保留对值本身的老规则（值里直接出现"我朋友"之类）。
     if any(m in cand.value for m in _OTHERS_MARKERS):
