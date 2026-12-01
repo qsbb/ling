@@ -359,6 +359,25 @@ def _voice_issues(
     return issues
 
 
+def _dialogue_issues(dialogue: object) -> list[ValidationIssue]:
+    """对话策略的跨字段校验。
+
+    ``reply_when_available`` 依赖连发合并的票据机制（见 ``DialoguePolicy``）；
+    关掉 ``inbound_merge_enabled`` 时它不会生效，因此给出明确提示（warning，
+    不阻断用户单独关闭连发合并）。
+    """
+    policy = _dialogue_policy(dialogue)
+    if policy.reply_when_available and not policy.inbound_merge_enabled:
+        return [
+            ValidationIssue(
+                "dialogue.reply_when_available",
+                "「有空才回」依赖「连发合并」的票据机制；关闭连发合并后，有空才回不会生效",
+                severity="warning",
+            )
+        ]
+    return []
+
+
 def _slot_issues(payload: dict, providers: dict[str, dict]) -> list[ValidationIssue]:
     """默认槽位的校验。
 
@@ -849,6 +868,7 @@ class ConfigService:
             )
 
         issues.extend(_voice_issues(payload.get("dialogue"), providers))
+        issues.extend(_dialogue_issues(payload.get("dialogue")))
         issues.extend(_slot_issues(payload, providers))
         return issues
 
