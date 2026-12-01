@@ -28,6 +28,7 @@ import type {
   ValidationIssue,
 } from '../types';
 import { AlertIcon, ArrowLeftIcon, RefreshIcon } from './Icons';
+import { VideoModeSection } from './SettingsHub';
 import { ProvidersPanel } from './model-settings/ProvidersPanel';
 import { RolesPanel } from './model-settings/RolesPanel';
 import {
@@ -563,6 +564,26 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
           onCloseQuickConfig={() => setQuickConfig(null)}
           onApplyQuickConfig={applyQuickConfig}
         />
+
+        <section
+          className="ms-video-card"
+          data-settings-card="video"
+          data-testid="settings-card-video"
+          aria-labelledby="ms-video-card-title"
+        >
+          <div className="ms-video-card__head">
+            <div>
+              <h2 className="ms-video-card__title" id="ms-video-card-title">
+                她怎么看视频
+              </h2>
+              <p className="ms-video-card__desc">
+                抽帧还是原生视频输入；跟着当前视觉/多模态模型能力走，改完立即生效，无需发布草稿。
+              </p>
+            </div>
+            <span className="ms-chip ms-chip--on">即时生效</span>
+          </div>
+          <VideoModeSection />
+        </section>
       </div>
 
       <p className="ms-footnote">

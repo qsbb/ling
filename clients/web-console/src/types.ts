@@ -3098,3 +3098,12 @@ export interface UnsentDraftRecord {
   expires_at: string;
   mentioned: boolean;
 }
+
+/* -------------------------------------------------- 全局工具急停（/v1/tools/emergency-stop） */
+
+export interface EmergencyStopStatusResponse {
+  global_active: boolean;
+  global_activated_at: string | null;
+  windows: Record<string, string>;
+  state_unavailable: boolean;
+}

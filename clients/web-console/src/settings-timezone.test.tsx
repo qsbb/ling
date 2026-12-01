@@ -164,7 +164,7 @@ describe('设置页文案：JSX 里的 Markdown 不会变粗体', () => {
     const html = renderToStaticMarkup(<SettingsHub onBack={vi.fn()} onOpen={vi.fn()} />);
     // 页面里出现 2 个 `**` 是"漏渲染"的证据：JSX 不做 Markdown
     expect(html).not.toContain('**');
-    expect(html).toContain('<strong>你</strong>');
+    expect(html).toContain('你的本地时区');
   });
 });
 

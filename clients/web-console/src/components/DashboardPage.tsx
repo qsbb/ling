@@ -33,6 +33,7 @@ interface DashboardPageProps {
   onOpenNow: () => void;
   onOpenChat: () => void;
   onOpenSettings: () => void;
+  cache?: DashboardCache;
 }
 
 const STATE_LABEL: Record<string, string> = {
@@ -1145,9 +1146,26 @@ export function DashboardBody({
   );
 }
 
-export function DashboardPage({ onOpenNow, onOpenChat, onOpenSettings }: DashboardPageProps) {
-  const [data, setData] = useState<DashboardResponse | null>(null);
-  const [loading, setLoading] = useState(true);
+const DASHBOARD_CACHE_TTL_MS = 60_000;
+
+interface DashboardSnapshot {
+  data: DashboardResponse;
+  cachedAt: number;
+}
+
+export interface DashboardCache {
+  current: DashboardSnapshot | null;
+}
+
+export function DashboardPage({ onOpenNow, onOpenChat, onOpenSettings, cache }: DashboardPageProps) {
+  const [data, setData] = useState<DashboardResponse | null>(() => {
+    const snapshot = cache?.current;
+    return snapshot && Date.now() - snapshot.cachedAt <= DASHBOARD_CACHE_TTL_MS
+      ? snapshot.data
+      : null;
+  });
+  const [loading, setLoading] = useState<boolean>(data === null);
+  const [refreshing, setRefreshing] = useState<boolean>(false);
   const [error, setError] = useState<ExplainedError | null>(null);
   /**
    * 后台刷新失败的时刻。
@@ -1159,28 +1177,39 @@ export function DashboardPage({ onOpenNow, onOpenChat, onOpenSettings }: Dashboa
    */
   const [refreshFailedAt, setRefreshFailedAt] = useState<string | null>(null);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (signal?: AbortSignal) => {
+    setRefreshing(true);
     try {
-      const next = await api.dashboard();
+      const next = await api.dashboard(signal);
+      if (signal?.aborted) return;
+      if (cache) cache.current = { data: next, cachedAt: Date.now() };
       setData(next);
       setError(null);
       setRefreshFailedAt(null);
     } catch (cause) {
+      if (signal?.aborted) return;
       const explained = explainError(cause);
       setError((current) => current ?? explained);
       setRefreshFailedAt((current) => current ?? new Date().toISOString());
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
-  }, []);
+  }, [cache]);
 
   useEffect(() => {
-    void load();
+    const controller = new AbortController();
+    void load(controller.signal);
     // 只在页面可见时刷新：后台标签页没必要一直打请求
     const timer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') void load();
+      if (document.visibilityState === 'visible') void load(controller.signal);
     }, 60_000);
-    return () => window.clearInterval(timer);
+    return () => {
+      controller.abort();
+      window.clearInterval(timer);
+    };
   }, [load]);
 
   if (loading) {
@@ -1229,12 +1258,17 @@ export function DashboardPage({ onOpenNow, onOpenChat, onOpenSettings }: Dashboa
         </div>
         <div className="dash__meta">
           <span>更新于 {formatClock(data.generated_at)}</span>
+          {refreshing ? (
+            <span className="dash__refreshing" role="status" data-testid="dash-refreshing">
+              <span className="spinner" aria-hidden="true" /> 同步中…
+            </span>
+          ) : null}
           {refreshFailedAt ? (
             <span className="dash__stale" role="status" data-testid="dash-refresh-failed">
               刚刚这次没有更新成功（{formatClock(refreshFailedAt)}），下面是之前读到的时间
             </span>
           ) : null}
-          <button type="button" className="dash__refresh" onClick={reload}>
+          <button type="button" className="dash__refresh" disabled={refreshing} onClick={reload}>
             <RefreshIcon /> 刷新
           </button>
         </div>

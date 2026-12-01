@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useState, type ReactElement } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactElement } from 'react';
 import { api, setUnauthorizedHandler } from './api';
 import { ChatPage } from './components/ChatPage';
 import { AboutPage } from './components/AboutPage';
 import { AccountPage } from './components/AccountPage';
 import { BackupRestorePage } from './components/BackupRestorePage';
 import { ChangePasswordView } from './components/ChangePasswordView';
-import { DashboardPage } from './components/DashboardPage';
+import { DashboardPage, type DashboardCache } from './components/DashboardPage';
 import { DesktopPage } from './components/DesktopPage';
 import { LoginView } from './components/LoginView';
 import { ConsentPage } from './components/ConsentPage';
@@ -59,6 +59,7 @@ export function mainPage(props: MainPageProps): ReactElement {
     case 'dashboard':
       return (
         <DashboardPage
+          cache={props.dashboardCache}
           onOpenNow={() => onGo(routePath({ name: 'world' }))}
           onOpenChat={goChat}
           onOpenSettings={goSettings}
@@ -262,6 +263,7 @@ export interface MainPageProps {
   onLogout: () => void;
   /** 关闭侧栏后再跳转；所有导航都走这里，避免某处忘了收侧栏。 */
   onGo: (path: string) => void;
+  dashboardCache?: DashboardCache;
   live?: ReturnType<typeof useCurrentLive>;
   liveActivity?: string;
   onStopLive?: () => void;
@@ -333,6 +335,7 @@ export function AppShell({
   onTestMode,
   onUserChange,
 }: AppShellProps) {
+  const dashboardCache = useRef<DashboardCache['current']>(null);
   const narrow = useNarrowLayout();
   const overlay = useOverlay();
   const nav = useNavExpanded();
@@ -498,6 +501,7 @@ export function AppShell({
             {mainPage({
               route,
               user,
+              dashboardCache,
               sidebarOpen: overlay.active === 'session',
               onCloseSidebar: overlay.close,
               onTestMode,
@@ -623,6 +627,7 @@ export default function App() {
 
   return (
     <AppShell
+      key={JSON.stringify([auth.user.id, auth.user.subject_id, auth.user.role])}
       route={route}
       user={auth.user}
       testMode={auth.testMode}

@@ -20,7 +20,15 @@ import { accountProofLabel } from '../relationshipDetail';
 import type { SubjectDetailItems, SubjectDetailPage, SubjectDetailSection } from '../relationshipDetail';
 import { platformLabel } from '../relationshipSummary';
 
-function useDetailSection<K extends SubjectDetailSection>(subjectId: string, section: K) {
+function useDetailSection<K extends SubjectDetailSection>(
+  subjectId: string,
+  section: K,
+  visible: boolean,
+) {
+  const [opened, setOpened] = useState(visible);
+  useEffect(() => {
+    if (visible) setOpened(true);
+  }, [visible]);
   const [page, setPage] = useState<SubjectDetailPage<SubjectDetailItems[K]> | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<ExplainedError | null>(null);
@@ -29,6 +37,7 @@ function useDetailSection<K extends SubjectDetailSection>(subjectId: string, sec
   const loadingMore = useRef(false);
 
   useEffect(() => {
+    if (!opened) return;
     const active = new AbortController();
     controller.current = active;
     setLoading(true);
@@ -43,7 +52,7 @@ function useDetailSection<K extends SubjectDetailSection>(subjectId: string, sec
         if (!active.signal.aborted) setLoading(false);
       });
     return () => active.abort();
-  }, [subjectId, section, attempt]);
+  }, [subjectId, section, attempt, opened]);
 
   const loadMore = async () => {
     if (!page?.next_cursor || loading || loadingMore.current) return;
@@ -148,79 +157,124 @@ function proofBadge(proof: string): { className: string; label: string } {
   return { className: 'badge badge--muted', label };
 }
 
-export function SubjectDetail({ subjectId }: { subjectId: string }) {
-  const accounts = useDetailSection(subjectId, 'accounts');
-  const interactions = useDetailSection(subjectId, 'interactions');
-  const memories = useDetailSection(subjectId, 'memories');
+export type SubjectDetailTab = 'all' | 'accounts' | 'events' | 'memories';
+
+export interface SubjectDetailProps {
+  subjectId: string;
+  activeTab?: SubjectDetailTab;
+  onOpenMemory?: () => void;
+}
+
+export function SubjectDetail({
+  subjectId,
+  activeTab = 'all',
+  onOpenMemory,
+}: SubjectDetailProps) {
+  const showAccounts = activeTab === 'all' || activeTab === 'accounts';
+  const showEvents = activeTab === 'all' || activeTab === 'events';
+  const showMemories = activeTab === 'all' || activeTab === 'memories';
+  const accounts = useDetailSection(subjectId, 'accounts', showAccounts);
+  const interactions = useDetailSection(subjectId, 'interactions', showEvents);
+  const memories = useDetailSection(subjectId, 'memories', showMemories);
 
   const accountRows = accounts.page?.items ?? [];
+  const interactionRows = interactions.page?.items ?? [];
+  const memoryRows = memories.page?.items ?? [];
   const unverified = accountRows.filter(
     (account) => proofBadge(account.proof).label !== '已证明',
   ).length;
 
   return (
-    <div className="identity-detail" data-testid="subject-detail">
-      <section className="identity-detail__section" aria-label="关联账号">
-        <h3>
-          关联账号
-          {accountRows.length > 0 ? <span className="identity-detail__count">{accountRows.length}</span> : null}
-        </h3>
-        {accounts.page?.items.length === 0 ? <p className="page__hint">没有绑定账号</p> : null}
-        {unverified > 0 && !accounts.loading ? (
-          <p className="page__hint" data-testid="detail-unverified">
-            {unverified} 个账号还没有验证：它们能记录关系，但不能用来确定"这句话是谁说的"。
-          </p>
-        ) : null}
-        {accountRows.map((account) => {
-          const badge = proofBadge(account.proof);
-          return (
-            <p className="identity-detail__row" key={account.account_id}>
-              <span className="merge-dialog__platform">{platformLabel(account.connector_instance)}</span>
-              <code>{account.external_account_id}</code>
-              <span className={badge.className}>{badge.label}</span>
-              {account.revoked ? <span className="badge badge--muted">已解绑</span> : null}
+    <div
+      className={activeTab === 'all' ? 'identity-detail' : 'identity-detail identity-detail--tabbed'}
+      data-testid="subject-detail"
+      data-active-tab={activeTab}
+    >
+      {showAccounts ? (
+        <section className="identity-detail__section" aria-label="关联账号">
+          <h3>
+            关联账号
+            {accountRows.length > 0 ? <span className="identity-detail__count">{accountRows.length}</span> : null}
+          </h3>
+          {accounts.page?.items.length === 0 ? <p className="page__hint">没有绑定账号</p> : null}
+          {unverified > 0 && !accounts.loading ? (
+            <p className="page__hint" data-testid="detail-unverified">
+              {unverified} 个账号还没有验证：它们能记录关系，但不能用来确定"这句话是谁说的"。
             </p>
-          );
-        })}
-        <SectionStatus label="账号" {...accounts} hasMore={Boolean(accounts.page?.next_cursor)} />
-      </section>
+          ) : null}
+          {accountRows.map((account) => {
+            const badge = proofBadge(account.proof);
+            return (
+              <p className="identity-detail__row" key={account.account_id}>
+                <span className="merge-dialog__platform">{platformLabel(account.connector_instance)}</span>
+                <code>{account.external_account_id}</code>
+                <span className={badge.className}>{badge.label}</span>
+                {account.revoked ? <span className="badge badge--muted">已解绑</span> : null}
+              </p>
+            );
+          })}
+          <SectionStatus label="账号" {...accounts} hasMore={Boolean(accounts.page?.next_cursor)} />
+        </section>
+      ) : null}
 
-      <section className="identity-detail__section" aria-label="近期关系事件">
-        <h3>近期关系事件</h3>
-        {interactions.page?.access === 'full' ? <p className="page__hint">显示可追溯到本人未撤回私聊的关系事件。</p> : null}
-        {interactions.page?.access === 'restricted' ? (
-          <p className="page__hint">仅本人可查看关系事件。</p>
-        ) : interactions.page?.items.length === 0 ? (
-          <p className="page__hint">暂无可显示的关系事件。</p>
-        ) : null}
-        {interactions.page?.items.map((event) => (
-          <div className="identity-detail__row" key={event.event_id}>
-            <span>{INTERACTION_LABELS[event.kind] ?? '互动记录'}</span>
-            <span className="page__hint">{ORIGIN_LABELS[event.origin] ?? '来源未知'} · {dateLabel(event.occurred_at)}</span>
-          </div>
-        ))}
-        <SectionStatus label="关系事件" {...interactions} hasMore={Boolean(interactions.page?.next_cursor)} />
-      </section>
+      {showEvents ? (
+        <section className="identity-detail__section" aria-label="近期关系事件">
+          <h3>
+            近期关系事件
+            {interactionRows.length > 0 ? <span className="identity-detail__count">{interactionRows.length}</span> : null}
+          </h3>
+          {interactions.page?.access === 'full' ? <p className="page__hint">显示可追溯到本人未撤回私聊的关系事件。</p> : null}
+          {interactions.page?.access === 'restricted' ? (
+            <p className="page__hint">仅本人可查看关系事件。</p>
+          ) : interactions.page?.items.length === 0 ? (
+            <p className="page__hint">暂无可显示的关系事件。</p>
+          ) : null}
+          {interactionRows.map((event) => (
+            <div className="identity-detail__row" key={event.event_id}>
+              <span>{INTERACTION_LABELS[event.kind] ?? '互动记录'}</span>
+              <span className="page__hint">{ORIGIN_LABELS[event.origin] ?? '来源未知'} · {dateLabel(event.occurred_at)}</span>
+            </div>
+          ))}
+          <SectionStatus label="关系事件" {...interactions} hasMore={Boolean(interactions.page?.next_cursor)} />
+        </section>
+      ) : null}
 
-      <section className="identity-detail__section" aria-label="可见记忆">
-        <h3>可见记忆</h3>
-        {memories.page?.access === 'public' ? <p className="page__hint">仅显示公开记忆。</p> : null}
-        {memories.page?.access === 'purging' ? (
-          <p className="page__hint">记忆正在清理。</p>
-        ) : memories.page?.items.length === 0 ? (
-          <p className="page__hint">暂无可见记忆。</p>
-        ) : null}
-        {memories.page?.items.map((memory) => (
-          <div className="identity-detail__memory" key={memory.memory_id}>
-            <p>{memory.text}</p>
-            <span className="page__hint">
-              {memory.visibility === 'public' ? '公开' : '私聊'} · {dateLabel(memory.created_at)}
-              {memory.valid_until ? ` · 有效期至 ${dateLabel(memory.valid_until)}` : ''}
-            </span>
+      {showMemories ? (
+        <section className="identity-detail__section" aria-label="可见记忆">
+          <div className="identity-detail__section-head">
+            <h3>
+              可见记忆
+              {memoryRows.length > 0 ? <span className="identity-detail__count">{memoryRows.length}</span> : null}
+            </h3>
+            {onOpenMemory ? (
+              <button
+                type="button"
+                className="btn btn--ghost identity-detail__memory-link"
+                onClick={onOpenMemory}
+                data-testid="subject-detail-open-memory"
+              >
+                在记忆页查看全部 →
+              </button>
+            ) : null}
           </div>
-        ))}
-        <SectionStatus label="记忆" {...memories} hasMore={Boolean(memories.page?.next_cursor)} />
-      </section>
+          {memories.page?.access === 'public' ? <p className="page__hint">仅显示公开记忆。</p> : null}
+          {memories.page?.access === 'purging' ? (
+            <p className="page__hint">记忆正在清理。</p>
+          ) : memories.page?.items.length === 0 ? (
+            <p className="page__hint">暂无可见记忆。</p>
+          ) : null}
+          {memoryRows.map((memory) => (
+            <div className="identity-detail__memory" key={memory.memory_id}>
+              <p>{memory.text}</p>
+              <span className="page__hint">
+                {memory.visibility === 'public' ? '公开' : '私聊'} · {dateLabel(memory.created_at)}
+                {memory.valid_until ? ` · 有效期至 ${dateLabel(memory.valid_until)}` : ''}
+              </span>
+            </div>
+          ))}
+          <SectionStatus label="记忆" {...memories} hasMore={Boolean(memories.page?.next_cursor)} />
+        </section>
+      ) : null}
     </div>
   );
 }

@@ -1018,3 +1018,641 @@
 
 .connector-create-dialog__head h3 { margin: 0; font-size: 16px; }
 .connector-create-dialog .connector-instance-create { border: 0; padding: 0; gap: 10px; }
+
+/* =========================================================================
+ * 方案 A（书房温润极简 / Warm Editorial）：扩展页统一顶栏 + 接入器 3 栏工作台
+ * ========================================================================= */
+
+.page.extensions-page {
+  padding: 24px max(20px, calc((100% - 1160px) / 2)) 72px;
+  gap: 18px;
+}
+
+.extensions-page__head {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid rgba(58, 52, 42, 0.11);
+}
+
+.extensions-page__head .back-link {
+  align-self: flex-start;
+}
+
+.extensions-page__title-row {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px 24px;
+  flex-wrap: wrap;
+}
+
+.extensions-page__heading {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.extensions-page__heading .page__title {
+  margin: 0;
+  font-family: var(--font-serif);
+  font-size: 24px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--ink);
+}
+
+.extensions-page__heading .page__subtitle {
+  margin: 0;
+  font-size: 13.5px;
+  color: var(--ink-soft);
+}
+
+/* Segmented tabs fallback & Warm Editorial refinement */
+.extensions-page .mem-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 12px;
+  border: 1px solid rgba(58, 52, 42, 0.11);
+  background: var(--paper-sunken, #efe9de);
+  flex-wrap: nowrap;
+}
+
+.extensions-page .mem-tab {
+  appearance: none;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--ink-soft);
+  padding: 6px 14px;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
+  transition: background 140ms ease, color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.extensions-page .mem-tab:hover:not(.mem-tab--active) {
+  color: var(--ink);
+  background: rgba(252, 250, 246, 0.55);
+}
+
+.extensions-page .mem-tab--active {
+  background: #fcfaf6;
+  color: var(--ink);
+  font-weight: 600;
+  border-color: rgba(58, 52, 42, 0.11);
+  box-shadow: 0 1px 2px rgba(58, 48, 34, 0.06);
+}
+
+.extensions-page__body {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+/* Embedded pages: eliminate nested .page padding & scrollbars */
+.connectors-page--embedded,
+.ep-page--embedded {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+  padding: 0;
+  overflow: visible;
+}
+
+.connectors-page__bar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+}
+
+/* Warm Editorial sage-olive primary buttons */
+.extensions-page .button--primary,
+.connectors-page .button--primary {
+  background: #6a7258;
+  border-color: #6a7258;
+  color: #fcfaf6;
+}
+
+.extensions-page .button--primary:hover:not(:disabled),
+.connectors-page .button--primary:hover:not(:disabled) {
+  background: #5b634b;
+  border-color: #5b634b;
+}
+
+/* 3-Column Warm Editorial Connectors Workbench */
+.connectors-page .connectors-workspace {
+  grid-template-columns: 216px minmax(0, 1fr);
+  gap: 20px;
+  align-items: start;
+}
+
+.connectors-page .connectors-platforms {
+  gap: 6px;
+}
+
+.connectors-page .connectors-platforms__head {
+  padding: 4px 10px 8px;
+  color: var(--ink-faint);
+}
+
+.connectors-page .connectors-platforms__head h2 {
+  font-size: 11.5px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ink-soft);
+}
+
+.connectors-page .connectors-platform {
+  min-height: 54px;
+  padding: 9px 11px;
+  border-radius: 12px;
+  border: 1px solid transparent;
+  border-left: 3px solid transparent;
+  transition: background 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.connectors-page .connectors-platform:hover:not(.connectors-platform--selected) {
+  background: rgba(252, 250, 246, 0.7);
+  border-color: rgba(58, 52, 42, 0.08);
+}
+
+.connectors-page .connectors-platform--selected {
+  background: #fcfaf6;
+  border-color: rgba(58, 52, 42, 0.11);
+  border-left-color: #6a7258;
+  box-shadow: 0 1px 3px rgba(58, 48, 34, 0.05);
+}
+
+.connectors-platform__text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.connectors-platform__name {
+  font-size: 13.5px;
+  line-height: 1.3;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.connectors-platform--selected .connectors-platform__name {
+  font-weight: 600;
+}
+
+.connectors-platform__summary {
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--ink-faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.connectors-page .connectors-platform__icon {
+  width: 30px;
+  height: 30px;
+  flex: 0 0 30px;
+  border-radius: 9px;
+  background: var(--accent-soft, #e7e6d6);
+  color: #4f5741;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.connectors-platform__icon--muted {
+  background: var(--paper-sunken, #efe9de);
+  color: var(--ink-soft);
+}
+
+.connectors-platform__icon--muted svg {
+  width: 15px;
+  height: 15px;
+}
+
+/* Platform header + diagnosis inside main column */
+.connectors-page .connector-workspace .connector-card {
+  padding: 0;
+  gap: 12px;
+}
+
+.connectors-page .connector-workspace .connector-card__head {
+  min-height: 36px;
+  margin-bottom: 0;
+}
+
+.connectors-page .connector-workspace .connector-card__title {
+  font-family: var(--font-serif);
+  font-size: 20px;
+  font-weight: 600;
+}
+
+.connectors-page .connector-card__diagnosis {
+  margin-bottom: 4px;
+  padding: 10px 14px;
+  border: 1px solid rgba(58, 52, 42, 0.11);
+  border-radius: 11px;
+  background: rgba(252, 250, 246, 0.72);
+  gap: 4px;
+}
+
+/* Middle column: clean instance cards */
+.connectors-page .connector-workspace .connector-instances__layout {
+  grid-template-columns: 224px minmax(0, 1fr);
+  gap: 18px;
+}
+
+.connectors-page .connector-instance-list {
+  gap: 6px;
+}
+
+.connectors-page .connector-instance-item {
+  padding: 10px 12px;
+  border: 1px solid rgba(58, 52, 42, 0.11);
+  border-left: 3px solid transparent;
+  border-radius: 12px;
+  background: rgba(252, 250, 246, 0.65);
+  transition: background 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.connectors-page .connector-instance-item:hover:not(:disabled) {
+  background: #fcfaf6;
+  border-color: rgba(58, 52, 42, 0.18);
+}
+
+.connectors-page .connector-instance-item--active {
+  background: #fcfaf6;
+  border-color: rgba(58, 52, 42, 0.14);
+  border-left-color: #6a7258;
+  box-shadow: 0 1px 3px rgba(58, 48, 34, 0.06);
+}
+
+.connectors-page .connector-instance-tag {
+  border-color: rgba(58, 52, 42, 0.12);
+  background: #f6f2ea;
+}
+
+.connectors-page .connector-instance-tag--on {
+  color: var(--ok);
+  background: var(--ok-soft);
+  border-color: #cfdcc6;
+}
+
+.connectors-page .connector-instance-tag--default {
+  color: var(--ink-soft);
+  background: var(--paper-sunken);
+  border-color: rgba(58, 52, 42, 0.14);
+}
+
+/* Right detail workbench: single elevated Warm Editorial surface */
+.connectors-page .connector-workspace .connector-instances__detail {
+  padding: 22px 24px;
+  border: 1px solid rgba(58, 52, 42, 0.11);
+  border-radius: 16px;
+  background: #fcfaf6;
+  box-shadow: 0 1px 2px rgba(58, 48, 34, 0.04), 0 8px 22px rgba(58, 48, 34, 0.04);
+  gap: 14px;
+}
+
+.connectors-page .connector-instances__avatar {
+  background: var(--accent-soft, #e7e6d6);
+  color: #4f5741;
+  font-weight: 600;
+}
+
+.connectors-page .connector-instances__identity h3 {
+  font-family: var(--font-serif);
+  font-size: 19px;
+  font-weight: 600;
+}
+
+/* Platform capability pills row */
+.connector-capabilities {
+  display: flex;
+  align-items: center;
+  gap: 8px 10px;
+  flex-wrap: wrap;
+  padding: 10px 0 2px;
+  border-top: 1px solid rgba(58, 52, 42, 0.08);
+}
+
+.connector-capabilities__label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink-faint);
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+}
+
+.connector-capabilities__list {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.connector-capability-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(58, 52, 42, 0.11);
+  background: #f5f1e8;
+  color: var(--ink-soft);
+  font-size: 11.5px;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+/* Connection settings accordion + 2-column Warm Editorial form grid */
+.connectors-page .connector-settings {
+  border-top: 1px solid rgba(58, 52, 42, 0.11);
+  padding-top: 10px;
+}
+
+.connectors-page .connector-settings > summary {
+  min-height: 36px;
+  padding: 2px 0;
+}
+
+.connectors-page .connector-settings > summary h3 {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.connectors-page .connector-groups {
+  gap: 14px;
+}
+
+.connectors-page .connector-method {
+  max-width: 280px;
+  margin-bottom: 2px;
+}
+
+.connectors-page .connector-workspace .connector-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px 18px;
+}
+
+.connectors-page .connector-workspace .connector-field {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  padding: 4px 0;
+  border-bottom: 0;
+}
+
+.connectors-page .connector-workspace .connector-field:has(.connector-input--list) {
+  grid-column: 1 / -1;
+}
+
+.connectors-page .connector-workspace .connector-field__name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink-soft);
+}
+
+.connectors-page .connector-workspace .connector-field__control {
+  width: 100%;
+}
+
+.connectors-page .connector-input {
+  border-color: rgba(58, 52, 42, 0.15);
+  background: #fdfcf9;
+  border-radius: 9px;
+  padding: 8px 11px;
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.connectors-page .connector-input:focus-visible {
+  outline: none;
+  border-color: #6a7258;
+  box-shadow: 0 0 0 3px rgba(106, 114, 88, 0.18);
+}
+
+.connectors-page .connector-group {
+  border-top: 1px solid rgba(58, 52, 42, 0.09);
+  border-bottom: 0;
+  padding-top: 4px;
+}
+
+.connectors-page .connector-group > summary {
+  padding: 0;
+  color: var(--ink-soft);
+  font-size: 12.5px;
+}
+
+.connectors-page .connector-form__actions {
+  margin-top: 6px;
+  padding-top: 12px;
+  border-top: 1px solid rgba(58, 52, 42, 0.09);
+}
+
+/* Async private cadence card inside platform detail workbench */
+.connector-cadence {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 4px;
+  padding: 14px 16px;
+  border: 1px solid rgba(58, 52, 42, 0.11);
+  border-radius: 12px;
+  background: #f8f4ec;
+}
+
+.connector-cadence__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+}
+
+.connector-cadence__title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.connector-cadence__action {
+  color: #4f5741;
+  border-color: rgba(106, 114, 88, 0.34);
+  background: #fcfaf6;
+}
+
+.connector-cadence__action:hover:not(:disabled) {
+  border-color: #6a7258;
+  background: rgba(106, 114, 88, 0.09);
+  color: #3f4733;
+}
+
+.connector-cadence__items {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.connector-cadence__item {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 10px 12px;
+  border: 1px solid rgba(58, 52, 42, 0.11);
+  border-radius: 10px;
+  background: #fcfaf6;
+  min-width: 0;
+}
+
+.connector-cadence__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.connector-cadence__name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.connector-cadence__pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(58, 52, 42, 0.11);
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.connector-cadence__pill--on {
+  color: #4a5738;
+  background: rgba(106, 114, 88, 0.14);
+  border-color: rgba(106, 114, 88, 0.32);
+  font-weight: 600;
+}
+
+.connector-cadence__pill--off {
+  color: var(--ink-soft);
+  background: transparent;
+  border-style: dashed;
+}
+
+.connector-cadence__pill--muted {
+  color: var(--ink-faint);
+  background: #f5f1e8;
+}
+
+.connector-cadence__switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  font-family: inherit;
+  transition: background-color 0.14s ease, border-color 0.14s ease, opacity 0.14s ease;
+}
+
+.connector-cadence__switch:hover:not(:disabled) {
+  border-color: #6a7258;
+}
+
+.connector-cadence__switch:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.connector-cadence__switch-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: currentColor;
+  flex: 0 0 auto;
+}
+
+.connector-cadence__status {
+  margin: 8px 0 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #4a5738;
+}
+
+.connector-cadence__status--error {
+  color: var(--danger, #a24a3e);
+}
+
+:root[data-theme="dark"] .connector-cadence__status {
+  color: #95ad7e;
+}
+
+:root[data-theme="dark"] .connector-cadence__status--error {
+  color: #e48e82;
+}
+
+.connector-cadence__desc {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--ink-soft);
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 1040px) {
+  .connectors-page .connector-workspace .connector-fields {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+  }
+
+  .connector-cadence__items {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 820px) {
+  .page.extensions-page {
+    padding: 18px 14px 64px;
+  }
+
+  .extensions-page .mem-tabs {
+    width: 100%;
+    overflow-x: auto;
+  }
+
+  .connectors-page .connectors-workspace {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 14px;
+  }
+
+  .connectors-platform__summary {
+    display: none;
+  }
+
+  .connectors-page .connector-workspace .connector-instances__layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .connectors-page .connector-workspace .connector-instances__detail {
+    padding: 16px;
+  }
+}

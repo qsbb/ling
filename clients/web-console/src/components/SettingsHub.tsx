@@ -48,6 +48,7 @@ import type {
   VideoMode,
 } from '../types';
 import { AlertIcon, ArrowLeftIcon, RefreshIcon } from './Icons';
+import { EmergencyStopBar } from './EmergencyStopBar';
 import '../settings.css';
 // 时区小节的窄屏触控尺寸规则写在模型页那份 CSS 里（`.ms-timezone` 作用域），
 // 显式 import 让依赖可见：否则哪天模型页被拆成懒加载，这里的 44px 会悄悄失效。
@@ -124,6 +125,14 @@ export interface SettingsSection {
  * 3. 渠道与扩展：QQ / OneBot 接入器与外部插件；
  * 4. 安全与维护：权限与隐私、登录名与密码、备份与恢复、关于与版本。
  */
+const CARD_BADGES: Partial<Record<string, string>> = {
+  model: '草稿 / 发布',
+  privacy: '权限清单',
+  account: '登录凭据',
+  backup: '归档 / 恢复',
+  about: '版本门禁',
+};
+
 function SETTINGS_GROUPS_CARDS(): readonly SettingsSection[] {
   const group = (key: string) => SETTINGS_GROUPS.find((item) => item.key === key);
   const cardsOf = (key: string): SettingsCardSpec[] =>
@@ -134,13 +143,14 @@ function SETTINGS_GROUPS_CARDS(): readonly SettingsSection[] {
       path: entry.path,
       testid: entry.testid ?? `open-${entry.key}`,
       ...(entry.taxonomyKey ? { taxonomyKey: entry.taxonomyKey } : {}),
+      ...(CARD_BADGES[entry.key] ? { badge: CARD_BADGES[entry.key] } : {}),
     }));
 
   return [
     {
       key: 'about-her',
-      title: '日常偏好',
-      note: '决定她怎么过日子、怎么看你发来的东西。改完就生效，不用发布。',
+      title: '基础运行',
+      note: '你的本地时区；改完即刻生效，不走草稿与发布流程。',
       cards: [
         {
           key: 'timezone',
@@ -149,21 +159,14 @@ function SETTINGS_GROUPS_CARDS(): readonly SettingsSection[] {
           path: '',
           testid: 'settings-card-timezone',
           tile: 'timezone',
-        },
-        {
-          key: 'video',
-          label: '她怎么看视频',
-          verb: '抽帧还是原生输入；只有她主动标记要看时才读。',
-          path: '',
-          testid: 'settings-card-video',
-          tile: 'video',
+          badge: '即时生效',
         },
       ],
     },
     {
       key: 'model',
       title: '模型与能力',
-      note: '供应商、密钥与职责绑定（对话、向量嵌入、重排与语音）。',
+      note: '供应商、密钥、职责绑定与视频读取方式（抽帧 / 原生）。',
       cards: cardsOf('model'),
     },
     {
@@ -231,7 +234,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
         key: 'model',
         taxonomyKey: 'model',
         label: '模型与生成',
-        verb: '配置 provider 与密钥，绑定对话/记忆/嵌入各自的职责；改动走草稿再发布，可回滚。',
+        verb: '配置供应商、密钥、职责绑定与视频读取方式；改动走草稿再发布，可回滚。',
         path: '/settings/model',
         testid: 'open-model',
       },
@@ -630,7 +633,7 @@ export function VideoModeSection() {
           （Gemini / Qwen-VL / 豆包 / 智谱 / Kimi），不支持时会自动退回抽帧并记录原因。
         </label>
         <p className="settings-tile__note">
-          标记形如 <code>&lt;&lt;看视频 m…&gt;&gt;</code>；不写标记就不读。
+          标记形如 <code>&lt;&lt;看视频 m…&gt;&gt;</code>；不写标记就不读。具体视频模型与供应商可在「模型与生成」中配置。
         </p>
         {message ? <p className="settings-tile__note" role="status">{message}</p> : null}
       </fieldset>
@@ -663,13 +666,15 @@ export function SettingsCard({
     <>
       <span className="settings-card__head">
         <span className="settings-card__label">{card.label}</span>
-        {card.badge ? <span className="settings-card__badge">{card.badge}</span> : null}
-        {isTile ? null : (
-          // 箭头是"这张卡会跳走"的唯一提示；就地可改的块没有它。
-          <span className="settings-card__arrow" aria-hidden="true">
-            →
-          </span>
-        )}
+        <span className="settings-card__meta">
+          {card.badge ? <span className="settings-card__badge">{card.badge}</span> : null}
+          {isTile ? null : (
+            // 箭头是"这张卡会跳走"的唯一提示；就地可改的块没有它。
+            <span className="settings-card__arrow" aria-hidden="true">
+              →
+            </span>
+          )}
+        </span>
       </span>
       <span className="settings-card__verb">{card.verb}</span>
       {tile ? <span className="settings-card__tile">{tile}</span> : null}
@@ -705,9 +710,32 @@ export function SettingsCard({
   );
 }
 
+interface SettingsPulseState {
+  loaded: boolean;
+  enabledProviders: number | null;
+  totalProviders: number | null;
+  grantedConsents: number | null;
+  totalConsents: number | null;
+  backupCount: number | null;
+  backupScheduleEnabled: boolean | null;
+  version: string | null;
+}
+
+const INITIAL_PULSE: SettingsPulseState = {
+  loaded: false,
+  enabledProviders: null,
+  totalProviders: null,
+  grantedConsents: null,
+  totalConsents: null,
+  backupCount: null,
+  backupScheduleEnabled: null,
+  version: null,
+};
+
 export function SettingsHub({ onBack, onOpen }: SettingsHubProps) {
   const [taxonomy, setTaxonomy] = useState<TaxonomyResponse | null>(null);
   const [error, setError] = useState<ExplainedError | null>(null);
+  const [pulse, setPulse] = useState<SettingsPulseState>(INITIAL_PULSE);
 
   const load = useCallback(async () => {
     setError(null);
@@ -723,29 +751,141 @@ export function SettingsHub({ onBack, onOpen }: SettingsHubProps) {
     void load();
   }, [load]);
 
-  /** 有 taxonomy 就用它的 label/verb；没有就用本文件的。 */
+  useEffect(() => {
+    let active = true;
+    void Promise.allSettled([
+      api.settingsConfig(),
+      api.consents(),
+      api.backupStatus(),
+      api.version(),
+    ]).then(([configRes, consentsRes, backupRes, versionRes]) => {
+      if (!active) return;
+      const cfg = configRes.status === 'fulfilled' ? configRes.value : null;
+      const cons = consentsRes.status === 'fulfilled' ? consentsRes.value : null;
+      const bkp = backupRes.status === 'fulfilled' ? backupRes.value : null;
+      const ver = versionRes.status === 'fulfilled' ? versionRes.value : null;
+      setPulse({
+        loaded: true,
+        enabledProviders: cfg ? cfg.providers.filter((p) => p.enabled).length : null,
+        totalProviders: cfg ? cfg.providers.length : null,
+        grantedConsents: cons ? cons.consents.filter((c) => c.granted).length : null,
+        totalConsents: cons ? cons.known_scopes.length : null,
+        backupCount: bkp ? bkp.archives.length : null,
+        backupScheduleEnabled: bkp ? Boolean(bkp.schedule?.enabled) : null,
+        version: ver?.current ?? null,
+      });
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const liveBadgeFor = (key: string, fallback?: string): string | undefined => {
+    if (key === 'model' && pulse.enabledProviders !== null) {
+      return pulse.enabledProviders > 0 ? `${pulse.enabledProviders} 家已启用` : '待配置';
+    }
+    if (key === 'privacy' && pulse.grantedConsents !== null && pulse.totalConsents !== null) {
+      return `${pulse.grantedConsents} / ${pulse.totalConsents} 已授权`;
+    }
+    if (key === 'backup' && pulse.backupCount !== null) {
+      return pulse.backupCount > 0 ? `${pulse.backupCount} 份归档` : '暂无归档';
+    }
+    if (key === 'about' && pulse.version) {
+      return pulse.version.startsWith('v') ? pulse.version : `v${pulse.version}`;
+    }
+    return fallback;
+  };
+
+  /** 有 taxonomy 就用它的 label/verb；没有就用本文件的，并注入实时状态摘要。 */
   const decorate = (spec: SettingsCardSpec): SettingsCardSpec => {
-    if (!spec.taxonomyKey) return spec;
+    const liveBadge = liveBadgeFor(spec.key, spec.badge);
+    const withBadge = liveBadge !== undefined ? { ...spec, badge: liveBadge } : spec;
+    if (!spec.taxonomyKey) return withBadge;
     const category = taxonomy?.categories.find((item) => item.key === spec.taxonomyKey);
-    if (!category) return spec;
-    return { ...spec, label: category.label, verb: category.verb };
+    if (!category) return withBadge;
+    return { ...withBadge, label: category.label, verb: category.verb };
   };
 
   const sections = settingsSections();
+  const modelPulseText =
+    pulse.enabledProviders !== null
+      ? pulse.enabledProviders > 0
+        ? `${pulse.enabledProviders} 家供应商就绪`
+        : '尚未启用供应商'
+      : pulse.loaded
+        ? '暂不可读'
+        : '读取中…';
+  const consentPulseText =
+    pulse.grantedConsents !== null && pulse.totalConsents !== null
+      ? `${pulse.grantedConsents} / ${pulse.totalConsents} 项已授权`
+      : pulse.loaded
+        ? '暂不可读'
+        : '读取中…';
+  const backupPulseText =
+    pulse.backupCount !== null
+      ? `${pulse.backupCount} 份归档${pulse.backupScheduleEnabled ? ' · 自动备份开' : ''}`
+      : pulse.loaded
+        ? '暂不可读'
+        : '读取中…';
+  const versionPulseText = pulse.version
+    ? pulse.version.startsWith('v')
+      ? pulse.version
+      : `v${pulse.version}`
+    : pulse.loaded
+      ? '未知版本'
+      : '读取中…';
 
   return (
     <section className="page settings-page">
-      <button type="button" className="back-link settings-hub__back" onClick={onBack}>
-        <ArrowLeftIcon /> 返回聊天
-      </button>
-
       <header className="settings-page__head">
-        <h1 className="page__title">设置</h1>
-        <p className="page__hint">
-          这里分三组：<strong>你</strong>的时区与偏好、你的权限与凭据、以及实例的模型与版本。
-          改她的行为（记什么、说不说话、怎么过日子）跟着各自的页面走，不在这里。
+        <div className="settings-page__head-top">
+          <div className="settings-page__title-row">
+            <h1 className="page__title">设置</h1>
+            <button type="button" className="back-link settings-hub__back" onClick={onBack}>
+              <ArrowLeftIcon /> 返回聊天
+            </button>
+          </div>
+          <div className="settings-pulse" data-testid="settings-health-pulse" aria-label="系统健康脉搏">
+            <button
+              type="button"
+              className="settings-pulse__item"
+              onClick={() => onOpen('/settings/model')}
+            >
+              <span className="settings-pulse__label">模型</span>
+              <strong className="settings-pulse__value">{modelPulseText}</strong>
+            </button>
+            <button
+              type="button"
+              className="settings-pulse__item"
+              onClick={() => onOpen('/settings/privacy')}
+            >
+              <span className="settings-pulse__label">权限</span>
+              <strong className="settings-pulse__value">{consentPulseText}</strong>
+            </button>
+            <button
+              type="button"
+              className="settings-pulse__item"
+              onClick={() => onOpen('/settings/backup-restore')}
+            >
+              <span className="settings-pulse__label">备份</span>
+              <strong className="settings-pulse__value">{backupPulseText}</strong>
+            </button>
+            <button
+              type="button"
+              className="settings-pulse__item"
+              onClick={() => onOpen('/settings/about')}
+            >
+              <span className="settings-pulse__label">版本</span>
+              <strong className="settings-pulse__value">{versionPulseText}</strong>
+            </button>
+          </div>
+        </div>
+        <p className="page__hint settings-page__subtitle">
+          实例运维控制室：健康状态与 1 秒急停、本地时区、模型（含视频读取方式）、安全与维护。
         </p>
       </header>
+
+      <EmergencyStopBar compact />
 
       {error ? (
         <div className="banner banner--error" role="status">
@@ -765,7 +905,14 @@ export function SettingsHub({ onBack, onOpen }: SettingsHubProps) {
 
       <div className="settings-sections">
         {sections.map((section) => (
-          <section key={section.key} className="settings-group" data-settings-group={section.key}>
+          <section
+            key={section.key}
+            className={`settings-group ${
+              section.key === 'about-her' ? 'settings-group--runtime' : 'settings-group--ops'
+            }`}
+            data-settings-group={section.key}
+            data-settings-layer={section.key === 'about-her' ? 'runtime' : 'operations'}
+          >
             <div className="settings-group__head">
               <h2 className="settings-group__title">{section.title}</h2>
               <p className="settings-group__note">{section.note}</p>
@@ -801,7 +948,7 @@ export function SettingsHub({ onBack, onOpen }: SettingsHubProps) {
       </div>
 
       {/* 迁出去的三类：只留一行指路。做成入口就等于没迁（用户的原话是"不要再放到设置里"）。 */}
-      <p className="page__hint">
+      <p className="page__hint settings-page__footnote">
         记忆与学习、对话与主动性、生活节奏不在设置里，它们是行为调参，跟着各自的页面走：
         {MOVED_HINT.map((item, index) => (
           <span key={item.path}>

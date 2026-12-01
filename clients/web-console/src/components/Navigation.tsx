@@ -16,10 +16,11 @@
  *    它会让 header 成为 `position: fixed` 的包含块——抽屉若留在 header 里，
  *    `inset: 0` 只盖住 header 自己那 56px，正文照样露在下面。
  */
-import { useRef, type ReactElement } from 'react';
+import { useRef, useState, type ReactElement } from 'react';
 import { createPortal } from 'react-dom';
 import { legacyRedirectTarget, type Route } from '../route';
 import { useFocusTrap } from '../shell';
+import { applyTheme, getStoredTheme, type ThemeMode } from '../theme';
 import {
   ChatIcon,
   ChevronIcon,
@@ -305,6 +306,68 @@ export function VersionBadge({ version, onGo }: VersionBadgeProps): ReactElement
   );
 }
 
+const THEME_CYCLE: readonly ThemeMode[] = ['light', 'dark', 'system'];
+
+const THEME_LABELS: Record<ThemeMode, string> = {
+  light: '浅色',
+  dark: '夜间',
+  system: '跟随系统',
+};
+
+function ThemeIcon({ mode }: { mode: ThemeMode }): ReactElement {
+  if (mode === 'dark') {
+    return (
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+      </svg>
+    );
+  }
+  if (mode === 'system') {
+    return (
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+        <circle cx="12" cy="12" r="9" />
+        <path d="M12 3v18" />
+        <path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor" stroke="none" opacity="0.35" />
+      </svg>
+    );
+  }
+  return (
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+      <circle cx="12" cy="12" r="4" />
+      <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" />
+    </svg>
+  );
+}
+
+function ThemeToggleButton({ expanded }: { expanded: boolean }): ReactElement {
+  const [mode, setMode] = useState<ThemeMode>(() => getStoredTheme());
+  const label = THEME_LABELS[mode];
+
+  function handleCycle(): void {
+    const idx = THEME_CYCLE.indexOf(mode);
+    const next = THEME_CYCLE[(idx + 1) % THEME_CYCLE.length] ?? 'light';
+    applyTheme(next);
+    setMode(next);
+  }
+
+  return (
+    <button
+      type="button"
+      data-testid="theme-toggle"
+      data-theme-mode={mode}
+      className="btn sidenav__theme-btn"
+      aria-label={`切换主题，当前：${label}`}
+      title={expanded ? `当前主题：${label}（点击切换）` : `主题：${label}（点击切换）`}
+      onClick={handleCycle}
+    >
+      <span className="sidenav__theme-icon" aria-hidden="true">
+        <ThemeIcon mode={mode} />
+      </span>
+      <span className="sidenav__theme-label">{label}</span>
+    </button>
+  );
+}
+
 export interface SidenavProps {
   active: NavSectionId | null;
   expanded: boolean;
@@ -354,6 +417,9 @@ export function Sidenav({ active, expanded, version, owner = false, liveTone, on
           <VersionBadge version={version} onGo={onGo} />
         </div>
       </nav>
+      <div className="sidenav__theme">
+        <ThemeToggleButton expanded={expanded} />
+      </div>
     </aside>
   );
 }
@@ -415,6 +481,10 @@ export function NavDrawerPanel({
           <VersionBadge version={version} onGo={onGo} />
         </div>
       </nav>
+
+      <div className="sidenav__theme">
+        <ThemeToggleButton expanded />
+      </div>
 
       {/*
         账号区放在 `aria-label="主导航"` 这个 landmark **之外**：

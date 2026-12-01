@@ -146,7 +146,7 @@ export function KnowledgeWorkspace({
 
   return (
     <div className="kb" data-testid="knowledge-workspace">
-      <section className="panel mem-section">
+      <section className="panel mem-section kb__panel">
         <div className="kb__toolbar">
           <input
             type="search"
@@ -288,7 +288,7 @@ export function KnowledgeWorkspace({
                 <span className="kb__card-meta">记录于 {formatDate(item.observed_at)}</span>
                 <button
                   type="button"
-                  className="btn mem-action mem-action--danger"
+                  className="btn btn--danger-soft mem-action mem-action--danger"
                   data-testid={`kb-delete-${item.item_id}`}
                   onClick={() => void handleDelete(item)}
                 >

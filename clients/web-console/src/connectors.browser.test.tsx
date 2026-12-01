@@ -87,10 +87,17 @@ interface PutCall {
   body: { set: Record<string, unknown>; clear: string[] };
 }
 
+type CadenceFields = {
+  inbound_merge_enabled: boolean;
+  reply_when_available: boolean;
+};
+
 interface Harness {
   page: Page;
   puts: PutCall[];
   posts: string[];
+  cadenceDrafts: { dialogue: CadenceFields }[];
+  cadencePublishes: number[];
   /** 每次 PUT 的响应（按调用顺序排队；用完之后一律 500，避免"没配就当成成功"）。 */
 }
 
@@ -163,6 +170,13 @@ async function openConnectors(
   const puts: PutCall[] = [];
   const posts: string[] = [];
   let getBody = options.body ?? makeResponse();
+  const cadenceDrafts: Harness['cadenceDrafts'] = [];
+  const cadencePublishes: number[] = [];
+  let dialogue = {
+    inbound_merge_enabled: false,
+    reply_when_available: false,
+    group_turn_budget: 12,
+  };
 
   await page.route('**/*', async (route) => {
     const url = new URL(route.request().url());
@@ -191,6 +205,19 @@ async function openConnectors(
     if (path === '/v1/version') return route.fulfill(json({ current: '0.0.6' }));
     if (path === '/v1/persona') return route.fulfill(json({ name: '灵', display_name: '灵' }));
     if (path === '/v1/sessions') return route.fulfill(json({ sessions: [] }));
+
+    if (path === '/v1/settings/config' && method === 'GET') {
+      return route.fulfill(json({ dialogue }));
+    }
+    if (path === '/v1/settings/draft' && method === 'PUT') {
+      cadenceDrafts.push(route.request().postDataJSON());
+      return route.fulfill(json({ revision: 7, state: 'draft', validation_errors: [] }));
+    }
+    if (path === '/v1/settings/publish' && method === 'POST') {
+      cadencePublishes.push(route.request().postDataJSON().revision);
+      dialogue = { ...dialogue, ...cadenceDrafts.at(-1)?.dialogue };
+      return route.fulfill(json({ published_revision: 7 }));
+    }
 
     if (path === '/v1/settings/connectors' && method === 'GET') {
       return route.fulfill(json(getBody));
@@ -238,7 +265,7 @@ async function openConnectors(
   if (!options.compact) {
     await page.getByTestId('onebot-group-advanced').locator('summary').click();
   }
-  return { page, puts, posts };
+  return { page, puts, posts, cadenceDrafts, cadencePublishes };
 }
 
 /** 打开 OneBot 卡里的一个字段输入框。 */
@@ -303,6 +330,29 @@ it('切换平台和接法只改变当前视图，不改已有凭据或草稿', a
   await page.getByTestId('connector-onebot-save').click();
   await page.getByTestId('connector-onebot-notice').waitFor();
   expect(puts[0]?.body).toEqual({ set: { LING_ONEBOT_WS_PORT: '6799' }, clear: [] });
+}, TIMEOUT);
+
+it('私聊节律只保存相关字段并发布，两个开关按依赖联动', async (ctx) => {
+  if (skip(ctx)) return;
+  const { page, cadenceDrafts, cadencePublishes } = await openConnectors(
+    { width: 1280, height: 900 }, [], { compact: true },
+  );
+  const merge = page.getByTestId('connector-onebot-cadence-merge');
+  const available = page.getByTestId('connector-onebot-cadence-available');
+  await expect.poll(() => available.getAttribute('aria-checked')).toBe('false');
+
+  await available.click();
+  await expect.poll(() => available.getAttribute('aria-checked')).toBe('true');
+  expect(await merge.getAttribute('aria-checked')).toBe('true');
+
+  await merge.click();
+  await expect.poll(() => merge.getAttribute('aria-checked')).toBe('false');
+  expect(await available.getAttribute('aria-checked')).toBe('false');
+  expect(cadenceDrafts).toEqual([
+    { dialogue: { inbound_merge_enabled: true, reply_when_available: true } },
+    { dialogue: { inbound_merge_enabled: false, reply_when_available: false } },
+  ]);
+  expect(cadencePublishes).toEqual([7, 7]);
 }, TIMEOUT);
 
 describe('接入器：真的能改并保存', () => {

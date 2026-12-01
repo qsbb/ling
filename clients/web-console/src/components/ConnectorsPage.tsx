@@ -44,9 +44,10 @@
  * 是"没设过"、在文本上是"显式空值"，混起来会让"我明明清掉了"变成一个查不出来
  * 的怪现象（`connector_fields.py:19-21`）。
  */
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { api, connectorErrorField, type ApiError } from '../api';
 import { explainError, type ExplainedError } from '../errors';
+import { navigate } from '../route';
 import type {
   ConnectorAccessGroup,
   ConnectorChangeRequest,
@@ -68,11 +69,185 @@ import '../connectors.css';
 
 interface ConnectorsPageProps {
   onBack: () => void;
+  embedded?: boolean;
 }
 
 const PLATFORM_NAMES: Record<string, string> = {
   onebot: 'OneBot', qqbot: 'QQ 官方机器人', live: '直播间', access: '出入许可',
 };
+
+const PLATFORM_SUMMARY: Record<string, string> = {
+  onebot: 'QQ · 表情/语音/合并',
+  qqbot: '官方接口 · 纯文本',
+  live: 'OBS 舞台 · 弹幕播报',
+  access: '黑白名单 · 访客门禁',
+};
+
+const PLATFORM_CAPABILITIES: Record<string, readonly string[]> = {
+  onebot: ['表情包外发', '语音消息', '连发合并', '有空才回', 'QQ 分享卡片'],
+  qqbot: ['纯文本降级', 'Webhook 回调', '沙箱联调'],
+  live: ['弹幕与播报', 'OBS 舞台令牌'],
+};
+
+const ASYNC_CADENCE_SCOPES = new Set(['onebot', 'qqbot', 'wechat']);
+
+type CadenceKey = 'inbound_merge_enabled' | 'reply_when_available';
+
+interface AsyncCadenceState {
+  status: 'loading' | 'ready' | 'unavailable';
+  inboundMergeEnabled: boolean | null;
+  replyWhenAvailable: boolean | null;
+  saving: boolean;
+  feedback: string | null;
+  error: string | null;
+}
+
+const INITIAL_CADENCE: AsyncCadenceState = {
+  status: 'loading',
+  inboundMergeEnabled: null,
+  replyWhenAvailable: null,
+  saving: false,
+  feedback: null,
+  error: null,
+};
+
+function cadencePill(
+  status: AsyncCadenceState['status'],
+  value: boolean | null,
+): { label: string; tone: 'on' | 'off' | 'muted' } {
+  if (status === 'loading') return { label: '读取中…', tone: 'muted' };
+  if (value === true) return { label: '已开启', tone: 'on' };
+  if (value === false) return { label: '已关闭', tone: 'off' };
+  return { label: '未读取', tone: 'muted' };
+}
+
+function AsyncPrivateCadenceSection({
+  scope,
+  cadence = INITIAL_CADENCE,
+  canEdit = false,
+  onToggle,
+}: {
+  scope: string;
+  cadence?: AsyncCadenceState;
+  canEdit?: boolean;
+  onToggle?: (key: CadenceKey, nextValue: boolean) => void;
+}) {
+  const merge = cadencePill(cadence.status, cadence.inboundMergeEnabled);
+  const available = cadencePill(cadence.status, cadence.replyWhenAvailable);
+  const interactive = canEdit && cadence.status === 'ready' && typeof onToggle === 'function';
+
+  return (
+    <section
+      className="connector-cadence"
+      aria-labelledby={`connector-${scope}-cadence-title`}
+      data-testid={`connector-${scope}-cadence`}
+    >
+      <div className="connector-cadence__head">
+        <h3 className="connector-cadence__title" id={`connector-${scope}-cadence-title`}>
+          异步私聊节律（连发合并 / 有空才回）
+        </h3>
+        <button
+          type="button"
+          className="button button--small connector-cadence__action"
+          data-testid={`connector-${scope}-cadence-link`}
+          onClick={() => navigate('/persona?tab=dialogue')}
+        >
+          全部对话策略 →
+        </button>
+      </div>
+      <div className="connector-cadence__items">
+        <div className="connector-cadence__item">
+          <div className="connector-cadence__row">
+            <span className="connector-cadence__name">QQ 私聊连发合并</span>
+            {interactive ? (
+              <button
+                type="button"
+                role="switch"
+                aria-checked={cadence.inboundMergeEnabled === true}
+                disabled={cadence.saving}
+                className={`connector-cadence__switch connector-cadence__pill connector-cadence__pill--${merge.tone}`}
+                data-testid={`connector-${scope}-cadence-merge`}
+                onClick={() => onToggle('inbound_merge_enabled', !(cadence.inboundMergeEnabled === true))}
+              >
+                <span className="connector-cadence__switch-dot" aria-hidden="true" />
+                {cadence.saving ? '保存中…' : merge.label}
+              </button>
+            ) : (
+              <span
+                className={`connector-cadence__pill connector-cadence__pill--${merge.tone}`}
+                data-testid={`connector-${scope}-cadence-merge`}
+              >
+                {merge.label}
+              </span>
+            )}
+          </div>
+          <p className="connector-cadence__desc">
+            对方连发几条时等说完（约 1–3 秒）再一起看、只回一次，网页聊天不受影响。
+          </p>
+        </div>
+        <div className="connector-cadence__item">
+          <div className="connector-cadence__row">
+            <span className="connector-cadence__name">QQ 私聊有空才回</span>
+            {interactive ? (
+              <button
+                type="button"
+                role="switch"
+                aria-checked={cadence.replyWhenAvailable === true}
+                disabled={cadence.saving}
+                className={`connector-cadence__switch connector-cadence__pill connector-cadence__pill--${available.tone}`}
+                data-testid={`connector-${scope}-cadence-available`}
+                onClick={() => onToggle('reply_when_available', !(cadence.replyWhenAvailable === true))}
+              >
+                <span className="connector-cadence__switch-dot" aria-hidden="true" />
+                {cadence.saving ? '保存中…' : available.label}
+              </button>
+            ) : (
+              <span
+                className={`connector-cadence__pill connector-cadence__pill--${available.tone}`}
+                data-testid={`connector-${scope}-cadence-available`}
+              >
+                {available.label}
+              </span>
+            )}
+          </div>
+          <p className="connector-cadence__desc">
+            她在忙、休息或睡觉时先放着消息，稍后再看并决定回复；紧急求助仍立即处理。开启时会自动打开连发合并。
+          </p>
+        </div>
+      </div>
+      {cadence.error ? (
+        <p className="connector-cadence__status connector-cadence__status--error" role="alert">
+          {cadence.error}
+        </p>
+      ) : cadence.feedback ? (
+        <p className="connector-cadence__status" role="status">
+          {cadence.feedback}
+        </p>
+      ) : null}
+    </section>
+  );
+}
+
+function PlatformCapabilities({ scope }: { scope: string }) {
+  const items = PLATFORM_CAPABILITIES[scope];
+  if (!items || items.length === 0) return null;
+  return (
+    <div
+      className="connector-capabilities"
+      aria-label="平台能力"
+      data-testid={`connector-${scope}-capabilities`}
+    >
+      <span className="connector-capabilities__label">平台能力</span>
+      <ul className="connector-capabilities__list">
+        {items.map((cap) => (
+          <li key={cap} className="connector-capability-pill">
+            {cap}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
 
 type LoadState =
   | { status: 'loading' }
@@ -875,6 +1050,9 @@ interface ConnectorCardProps extends ConnectorFormProps {
    */
   onSelectInstance?: (instanceId: string) => void;
   onInstanceView?: (instanceId: string, view: ConnectorView | null) => void;
+  /** 异步渠道私聊节律：支持在接入器页就地切换并发布对话策略修订。 */
+  cadence?: AsyncCadenceState;
+  onToggleCadence?: (key: CadenceKey, nextValue: boolean) => void;
 }
 
 /** 平台图标里的两个字母：后端 scope 只有 onebot / qqbot，直播间是本地一项。 */
@@ -920,7 +1098,12 @@ function ConnectorNavigation({
           onClick={() => onSelect(connector.id)}
         >
           <span className="connectors-platform__icon" aria-hidden="true">{platformBadge(connector.id)}</span>
-          <span>{PLATFORM_NAMES[connector.id] ?? connector.label}</span>
+          <span className="connectors-platform__text">
+            <span className="connectors-platform__name">{PLATFORM_NAMES[connector.id] ?? connector.label}</span>
+            {PLATFORM_SUMMARY[connector.id] ? (
+              <span className="connectors-platform__summary">{PLATFORM_SUMMARY[connector.id]}</span>
+            ) : null}
+          </span>
           <span className={`connectors-platform__dot connectors-platform__dot--${connector.status}`} aria-hidden="true" />
           <ChevronRightIcon />
         </button>
@@ -939,7 +1122,10 @@ function ConnectorNavigation({
           onClick={() => onSelect('live')}
         >
           <span className="connectors-platform__icon" aria-hidden="true">{platformBadge('live')}</span>
-          <span>{PLATFORM_NAMES.live}</span>
+          <span className="connectors-platform__text">
+            <span className="connectors-platform__name">{PLATFORM_NAMES.live}</span>
+            <span className="connectors-platform__summary">{PLATFORM_SUMMARY.live}</span>
+          </span>
           <span
             className={`connectors-platform__dot${liveStatus ? ` connectors-platform__dot--${liveStatus}` : ''}`}
             aria-hidden="true"
@@ -955,8 +1141,13 @@ function ConnectorNavigation({
           data-testid="connector-platform-access"
           onClick={() => onSelect('access')}
         >
-          <SlidersIcon />
-          <span>谁能使用 Ling</span>
+          <span className="connectors-platform__icon connectors-platform__icon--muted" aria-hidden="true">
+            <SlidersIcon />
+          </span>
+          <span className="connectors-platform__text">
+            <span className="connectors-platform__name">谁能使用 Ling</span>
+            <span className="connectors-platform__summary">{PLATFORM_SUMMARY.access}</span>
+          </span>
           <ChevronRightIcon />
         </button>
       ) : null}
@@ -1090,6 +1281,8 @@ export function ConnectorCard({
   emptyFieldsReason = null,
   onSelectInstance,
   onInstanceView,
+  cadence,
+  onToggleCadence,
   ...form
 }: ConnectorCardProps) {
   const presentation = emptyFieldsReason
@@ -1118,9 +1311,7 @@ export function ConnectorCard({
     return out;
   }, [change.dirty, form.clearKeys, instanceId]);
   const verifyState = connector.activation?.state ?? null;
-  const replyAddress = connector.fields.find((field) => connectorFieldKey(field) === ONEBOT_SEND_ADDRESS);
-  const hasReplyAddress = replyAddress !== undefined && textValueOf(replyAddress) !== '';
-  const [settingsOpen, setSettingsOpen] = useState(() => connector.id !== 'onebot' || !hasReplyAddress);
+  const [settingsOpen, setSettingsOpen] = useState(true);
   const submit = () => {
     if (!form.saving) form.onSave();
   };
@@ -1172,6 +1363,7 @@ export function ConnectorCard({
         onInstanceView={onInstanceView}
         dirtyInstanceIds={dirtyInstanceIds}
       >
+          <PlatformCapabilities scope={connector.id} />
           <details
             className="connector-settings"
             open={settingsOpen}
@@ -1268,6 +1460,15 @@ export function ConnectorCard({
               </div>
             </form>
           </details>
+
+        {ASYNC_CADENCE_SCOPES.has(connector.id) ? (
+          <AsyncPrivateCadenceSection
+            scope={connector.id}
+            cadence={cadence}
+            canEdit={editable}
+            onToggle={onToggleCadence}
+          />
+        ) : null}
 
         {form.notice ? (
           <Notice
@@ -1490,7 +1691,7 @@ export function ensureInstanceForm(
   };
 }
 
-export function ConnectorsPage({ onBack }: ConnectorsPageProps) {
+export function ConnectorsPage({ onBack, embedded = false }: ConnectorsPageProps) {
   const [state, setState] = useState<LoadState>({ status: 'loading' });
   const [platform, setPlatform] = useState<string | null>(null);
   const [forms, setForms] = useState<Record<string, FormState>>({});
@@ -1522,6 +1723,8 @@ export function ConnectorsPage({ onBack }: ConnectorsPageProps) {
   const [resetting, setResetting] = useState(false);
   const [resetNotice, setResetNotice] = useState<SaveNotice | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
+  const [cadence, setCadence] = useState<AsyncCadenceState>(INITIAL_CADENCE);
+  const cadenceSaving = useRef(false);
 
   const body = state.status === 'ready' ? state.body : null;
   const canEdit = body?.can_edit === true;
@@ -1589,6 +1792,96 @@ export function ConnectorsPage({ onBack }: ConnectorsPageProps) {
   useEffect(() => {
     void load();
   }, [load]);
+
+  useEffect(() => {
+    let active = true;
+    void api
+      .settingsConfig()
+      .then((config) => {
+        if (!active) return;
+        const merge = config.dialogue?.inbound_merge_enabled;
+        const available = config.dialogue?.reply_when_available;
+        if (typeof merge !== 'boolean' || typeof available !== 'boolean') {
+          setCadence({ ...INITIAL_CADENCE, status: 'unavailable' });
+          return;
+        }
+        setCadence({
+          ...INITIAL_CADENCE,
+          status: 'ready',
+          inboundMergeEnabled: merge,
+          replyWhenAvailable: available,
+        });
+      })
+      .catch(() => {
+        if (!active) return;
+        setCadence({ ...INITIAL_CADENCE, status: 'unavailable' });
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const toggleCadence = async (key: CadenceKey, nextValue: boolean) => {
+    if (!canEdit || cadence.status !== 'ready' || cadenceSaving.current) return;
+    cadenceSaving.current = true;
+    setCadence((current) => ({ ...current, saving: true, feedback: null, error: null }));
+
+    let nextMerge = cadence.inboundMergeEnabled === true;
+    let nextAvailable = cadence.replyWhenAvailable === true;
+    if (key === 'inbound_merge_enabled') {
+      nextMerge = nextValue;
+      if (!nextValue && nextAvailable) nextAvailable = false;
+    } else {
+      nextAvailable = nextValue;
+      if (nextValue && !nextMerge) nextMerge = true;
+    }
+
+    const nextDialogue = {
+      inbound_merge_enabled: nextMerge,
+      reply_when_available: nextAvailable,
+    };
+
+    try {
+      const draft = await api.saveDraft({ dialogue: nextDialogue });
+      const blocking = draft.validation_errors.filter(
+        (issue) => (issue.severity ?? 'error') === 'error',
+      );
+      if (blocking.length > 0) {
+        setCadence((prev) => ({
+          ...prev,
+          saving: false,
+          error: blocking.map((e) => e.message).join('；'),
+        }));
+        return;
+      }
+      await api.publish(draft.revision);
+      const refreshed = await api.settingsConfig();
+      const updated = refreshed.dialogue ?? nextDialogue;
+      setCadence({
+        status: 'ready',
+        inboundMergeEnabled:
+          typeof updated.inbound_merge_enabled === 'boolean'
+            ? updated.inbound_merge_enabled
+            : nextMerge,
+        replyWhenAvailable:
+          typeof updated.reply_when_available === 'boolean'
+            ? updated.reply_when_available
+            : nextAvailable,
+        saving: false,
+        feedback: '已保存并发布：下一轮异步私聊起生效。',
+        error: null,
+      });
+    } catch (err) {
+      const explained = explainError(err);
+      setCadence((prev) => ({
+        ...prev,
+        saving: false,
+        error: explained.hint ? `${explained.reason}（${explained.hint}）` : explained.reason,
+      }));
+    } finally {
+      cadenceSaving.current = false;
+    }
+  };
 
   /**
    * 面板上报：它按实例读到了什么。
@@ -1890,46 +2183,56 @@ export function ConnectorsPage({ onBack }: ConnectorsPageProps) {
     };
   };
 
-  return (
-    <section className="page connectors-page">
-      <button type="button" className="back-link" onClick={onBack}>
-        <ArrowLeftIcon /> 返回设置
+  const pageActions = (
+    <div className="connectors-page__actions">
+      <button
+        type="button"
+        className="button button--small"
+        data-testid="connectors-refresh"
+        onClick={() => void load()}
+        disabled={state.status === 'loading' || anySaving}
+      >
+        <RefreshIcon /> 刷新
       </button>
-
-      <div className="connectors-page__head">
-        <div>
-          <h1 className="page__title">平台接入</h1>
-          <p className="page__hint">连接平台账号，让 Ling 收发消息。</p>
-        </div>
-        <div className="connectors-page__actions">
+      {state.status === 'ready' ? (
+        <span className="panel__count connector-refresh-time" data-testid="connectors-as-of">
+          读取于 {formatAsOf(state.body.as_of)}
+        </span>
+      ) : null}
+      {canEdit ? (
+        <details className="connector-page-options">
+          <summary>管理</summary>
           <button
             type="button"
             className="button button--small"
-            data-testid="connectors-refresh"
-            onClick={() => void load()}
-            disabled={state.status === 'loading' || anySaving}
-          >
-            <RefreshIcon /> 刷新
+            data-testid="connectors-reset"
+            disabled={anySaving}
+            onClick={() => setConfirmReset(true)}
+          >恢复默认</button>
+        </details>
+      ) : null}
+    </div>
+  );
+
+  return (
+    <section className={embedded ? 'connectors-page connectors-page--embedded' : 'page connectors-page'}>
+      {embedded ? (
+        <div className="connectors-page__bar">{pageActions}</div>
+      ) : (
+        <>
+          <button type="button" className="back-link" onClick={onBack}>
+            <ArrowLeftIcon /> 返回设置
           </button>
-          {state.status === 'ready' ? (
-            <span className="panel__count connector-refresh-time" data-testid="connectors-as-of">
-              读取于 {formatAsOf(state.body.as_of)}
-            </span>
-          ) : null}
-          {canEdit ? (
-            <details className="connector-page-options">
-              <summary>管理</summary>
-              <button
-                type="button"
-                className="button button--small"
-                data-testid="connectors-reset"
-                disabled={anySaving}
-                onClick={() => setConfirmReset(true)}
-              >恢复默认</button>
-            </details>
-          ) : null}
-        </div>
-      </div>
+
+          <div className="connectors-page__head">
+            <div>
+              <h1 className="page__title">平台接入</h1>
+              <p className="page__hint">连接平台账号，让 Ling 收发消息。</p>
+            </div>
+            {pageActions}
+          </div>
+        </>
+      )}
 
       {/*
         这里原来是一个「自定义接入器」折叠块，管的是直播间的连接参数。
@@ -2047,6 +2350,8 @@ export function ConnectorsPage({ onBack }: ConnectorsPageProps) {
                      */
                     panelConnector={connector}
                     instanceId={instanceId}
+                    cadence={cadence}
+                    onToggleCadence={(key, nextValue) => void toggleCadence(key, nextValue)}
                     onSelectInstance={(next) => selectInstance(connector.id, next)}
                     onInstanceView={(nextId, nextView) =>
                       handleInstanceView(connector.id, nextId, nextView)
@@ -2074,6 +2379,7 @@ export function ConnectorsPage({ onBack }: ConnectorsPageProps) {
                   <div className="connector-card__head">
                     <h2 className="connector-card__title" id="connector-live-title">直播间</h2>
                   </div>
+                  <PlatformCapabilities scope="live" />
                   <p className="connector-card__next">
                     直播电脑上的 OBS 用「舞台令牌」连到这里；房间事件从这里进来。
                   </p>

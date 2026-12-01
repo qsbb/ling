@@ -62,6 +62,7 @@ import '../external-plugins.css';
 
 interface ExternalPluginsPageProps {
   onBack: () => void;
+  embedded?: boolean;
 }
 
 /** 单条插件正在跑的动作用这个联合；`null` = 当前没有在跑。 */
@@ -78,7 +79,7 @@ interface Notice {
   traceId?: string | null;
 }
 
-export function ExternalPluginsPage({ onBack }: ExternalPluginsPageProps) {
+export function ExternalPluginsPage({ onBack, embedded = false }: ExternalPluginsPageProps) {
   const [data, setData] = useState<ExternalPluginsResponse | null>(null);
   const [loadError, setLoadError] = useState<Notice | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
@@ -214,16 +215,21 @@ export function ExternalPluginsPage({ onBack }: ExternalPluginsPageProps) {
   );
 
   return (
-    <section className="page ep-page" data-testid="external-plugins-page">
-      <header className="ep-head">
-        <button type="button" className="back-link" onClick={onBack}>
-          <ArrowLeftIcon size={15} /> 设置
-        </button>
-        <h1 className="page__title">外部插件</h1>
-        <p className="page__hint">
-          第三方 HTTP 服务提供工具、命令、事件和宿主状态。插件代码不进 Ling 进程，端点由你登记。
-        </p>
-      </header>
+    <section
+      className={embedded ? 'ep-page ep-page--embedded' : 'page ep-page'}
+      data-testid="external-plugins-page"
+    >
+      {!embedded ? (
+        <header className="ep-head">
+          <button type="button" className="back-link" onClick={onBack}>
+            <ArrowLeftIcon size={15} /> 设置
+          </button>
+          <h1 className="page__title">外部插件</h1>
+          <p className="page__hint">
+            第三方 HTTP 服务提供工具、命令、事件和宿主状态。插件代码不进 Ling 进程，端点由你登记。
+          </p>
+        </header>
+      ) : null}
 
       {notice ? <NoticeBar notice={notice} onDismiss={() => setNotice(null)} /> : null}
       {loadError ? (

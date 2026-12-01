@@ -472,4 +472,280 @@
   .logs__setting {
     align-items: center;
   }
+
+  .logs__head-controls {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+
+  .logs__triage {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+  }
+
+  .logs__denied-pill {
+    text-align: left;
+  }
+}
+
+/* ----------------------------------------------------- 第一性原理排障控件 */
+
+.logs__head-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.logs__live-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: #4a5738;
+  background: rgba(106, 114, 88, 0.12);
+  border: 1px solid rgba(106, 114, 88, 0.28);
+  white-space: nowrap;
+}
+
+.logs__live-pill--paused {
+  color: var(--warn, #7d5f22);
+  background: rgba(125, 95, 34, 0.1);
+  border-color: rgba(125, 95, 34, 0.28);
+}
+
+.logs__live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: currentColor;
+  flex: none;
+}
+
+.logs__telemetry-drawer {
+  flex: none;
+  max-height: 36vh;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--paper-raised);
+  padding: 10px 12px;
+}
+
+.logs__triage {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  flex: none;
+}
+
+.logs__triage-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.logs__chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: var(--paper-raised);
+  color: var(--ink-soft);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.4;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.logs__chip:hover {
+  border-color: var(--accent, #6a7258);
+  color: var(--ink);
+}
+
+.logs__chip--active {
+  background: rgba(106, 114, 88, 0.14);
+  border-color: rgba(106, 114, 88, 0.45);
+  color: #3f4733;
+  font-weight: 600;
+}
+
+.logs__chip--danger {
+  color: var(--danger, #9d453a);
+  border-color: rgba(157, 69, 58, 0.32);
+  background: rgba(157, 69, 58, 0.06);
+}
+
+.logs__chip--danger.logs__chip--active {
+  background: rgba(157, 69, 58, 0.16);
+  border-color: rgba(157, 69, 58, 0.55);
+}
+
+.logs__chip--warn {
+  color: var(--warn, #7d5f22);
+  border-color: rgba(125, 95, 34, 0.3);
+  background: rgba(125, 95, 34, 0.06);
+}
+
+.logs__chip--warn.logs__chip--active {
+  background: rgba(125, 95, 34, 0.15);
+  border-color: rgba(125, 95, 34, 0.5);
+}
+
+.logs__chip--clear {
+  border-style: dashed;
+}
+
+.logs__denied-pill {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--ink-faint);
+  white-space: nowrap;
+}
+
+.logs__details-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+  flex-wrap: wrap;
+}
+
+.logs__viewport-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.logs__jump-bottom {
+  position: absolute;
+  right: 16px;
+  bottom: 14px;
+  z-index: 10;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(106, 114, 88, 0.45);
+  background: var(--accent, #6a7258);
+  color: #fcfaf6;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  box-shadow: 0 4px 14px rgba(58, 48, 34, 0.18);
+  transition: transform 140ms ease, opacity 140ms ease;
+}
+
+.logs__jump-bottom:hover {
+  transform: translateY(-1px);
+}
+
+.logs__boundary--footer {
+  padding: 5px 10px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  flex: none;
+}
+
+/* ----------------------------------------------------- 夜间模式 Nocturne Atelier */
+
+:root[data-theme="dark"] .logs__viewport,
+:root[data-theme="dark"] .logs__telemetry-drawer,
+:root[data-theme="dark"] .logs__settings-panel {
+  background: var(--bg-surface, #1d1d1a);
+  border-color: var(--border-subtle, #2e2d29);
+}
+
+:root[data-theme="dark"] .logs__select,
+:root[data-theme="dark"] .logs__input,
+:root[data-theme="dark"] .logs__chip {
+  background: var(--bg-surface, #1d1d1a);
+  border-color: var(--border-subtle, #2e2d29);
+  color: var(--ink, #e9e4db);
+}
+
+:root[data-theme="dark"] .logs__chip:hover {
+  border-color: #95ad7e;
+}
+
+:root[data-theme="dark"] .logs__chip--active {
+  background: rgba(149, 173, 126, 0.18);
+  border-color: rgba(149, 173, 126, 0.48);
+  color: #c9dbb7;
+}
+
+:root[data-theme="dark"] .logs__chip--danger {
+  color: #e48e82;
+  border-color: rgba(228, 142, 130, 0.36);
+  background: rgba(228, 142, 130, 0.1);
+}
+
+:root[data-theme="dark"] .logs__chip--warn {
+  color: #e0bf78;
+  border-color: rgba(224, 191, 120, 0.34);
+  background: rgba(224, 191, 120, 0.09);
+}
+
+:root[data-theme="dark"] .logs__live-pill {
+  color: #b7cca3;
+  background: rgba(149, 173, 126, 0.16);
+  border-color: rgba(149, 173, 126, 0.35);
+}
+
+:root[data-theme="dark"] .logs__live-pill--paused {
+  color: #e0bf78;
+  background: rgba(224, 191, 120, 0.12);
+  border-color: rgba(224, 191, 120, 0.32);
+}
+
+:root[data-theme="dark"] .logs__boundary {
+  background: rgba(255, 255, 255, 0.025);
+  border-left-color: var(--border-subtle, #3a3832);
+  color: var(--ink-faint, #8f887d);
+}
+
+:root[data-theme="dark"] .logs__row:hover {
+  background: rgba(255, 255, 255, 0.03);
+}
+
+:root[data-theme="dark"] .logs__row--error {
+  border-left-color: #e48e82;
+  background: rgba(228, 142, 130, 0.09);
+}
+
+:root[data-theme="dark"] .logs__row--warning {
+  border-left-color: #e0bf78;
+  background: rgba(224, 191, 120, 0.07);
+}
+
+:root[data-theme="dark"] .logs__level--error {
+  color: #e48e82;
+}
+
+:root[data-theme="dark"] .logs__level--warning {
+  color: #e0bf78;
+}
+
+:root[data-theme="dark"] .logs__logger {
+  color: #95ad7e;
+}
+
+:root[data-theme="dark"] .logs__setting:hover {
+  background: rgba(255, 255, 255, 0.05);
+}
+
+:root[data-theme="dark"] .logs__jump-bottom {
+  background: #95ad7e;
+  border-color: #95ad7e;
+  color: #141413;
 }

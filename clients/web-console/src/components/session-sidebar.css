@@ -304,3 +304,26 @@
     transition: none;
   }
 }
+
+/* ----------------------------------------------------- 夜间模式 Nocturne Atelier */
+
+:root[data-theme="dark"] .session__channel[data-kind='group'] {
+  color: #e0bf78;
+  border-color: rgba(224, 191, 120, 0.34);
+  background: rgba(224, 191, 120, 0.1);
+}
+
+:root[data-theme="dark"] .session__channel[data-kind='private'] {
+  color: #b7cca3;
+  border-color: rgba(149, 173, 126, 0.34);
+  background: rgba(149, 173, 126, 0.12);
+}
+
+:root[data-theme="dark"] .session__menu {
+  background: var(--bg-surface, #1d1d1a);
+  border-color: var(--border-subtle, #2e2d29);
+}
+
+:root[data-theme="dark"] .session__menu-item:hover {
+  background: rgba(255, 255, 255, 0.06);
+}

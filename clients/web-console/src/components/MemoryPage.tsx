@@ -732,9 +732,25 @@ export function memoryTabFromHref(href: string): MemoryTab {
   if (path === '/memory/graph') return 'graph';
   const params = new URLSearchParams(rawQuery);
   const tab = params.get('tab');
+  if (tab === 'list') return 'content';
   if (tab === 'content' || tab === 'graph' || tab === 'core' || tab === 'settings' || tab === 'privacy' || tab === 'review' || tab === 'debug' || tab === 'conflicts') return tab;
   if (path === '/settings/memory') return 'settings';
   return 'graph';
+}
+
+export function memoryQueryFromHref(href: string): string {
+  const [, rawQuery = ''] = href.split('?');
+  return (new URLSearchParams(rawQuery).get('q') ?? '').trim().slice(0, SEARCH_MAX_LENGTH);
+}
+
+function relationshipHref(personName: string): string {
+  return `/relationships?q=${encodeURIComponent(personName)}`;
+}
+
+function openRelationship(event: React.MouseEvent<HTMLAnchorElement>, personName: string): void {
+  if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  event.preventDefault();
+  navigate(relationshipHref(personName));
 }
 
 export function memoryTabHref(tab: MemoryTab): string {
@@ -1478,6 +1494,14 @@ function MemoryInspector({
   );
 
   const srcErr = sourceError ? sourceErrorCopy(sourceError) : null;
+  const mentionedPersons = useMemo(() => {
+    if (!objects.length || !row.text) return [];
+    return objects.filter((obj) => {
+      if (obj.kind !== 'person' || !obj.name) return false;
+      if (row.text.includes(obj.name)) return true;
+      return Array.isArray(obj.aliases) && obj.aliases.some((alias) => alias && row.text.includes(alias));
+    });
+  }, [objects, row.text]);
 
   return (
     <article className="mem-inspector" aria-labelledby="mem-detail-title" data-testid="mem-inspector">
@@ -1500,6 +1524,21 @@ function MemoryInspector({
           {status ? <span className="mem-badge mem-badge--tombstone">{status}</span> : null}
         </div>
         <p className="mem-inspector__text">{row.text}</p>
+        {mentionedPersons.length ? (
+          <div className="mem-inspector__tags" aria-label="相关人物">
+            {mentionedPersons.map((person) => (
+              <a
+                key={person.entity_id}
+                className="mem-badge mem-text-button"
+                href={relationshipHref(person.name)}
+                data-testid="mem-open-relationship"
+                onClick={(event) => openRelationship(event, person.name)}
+              >
+                人物 · {person.name} · 关系档案 →
+              </a>
+            ))}
+          </div>
+        ) : null}
         {(!status && row.can_edit !== false) || canForget || row.pinned ? (
           <div className="mem-inspector__actions">
             {!status && row.can_edit !== false ? <>
@@ -1624,6 +1663,15 @@ function MemoryInspector({
                   <button type="button" className="mem-text-button" onClick={() => onSelectObject(speaker.entity_id)}>
                     {speaker.name}
                   </button>
+                  {' · '}
+                  <a
+                    className="mem-text-button"
+                    href={relationshipHref(speaker.name)}
+                    data-testid="mem-open-relationship"
+                    onClick={(event) => openRelationship(event, speaker.name)}
+                  >
+                    关系档案 →
+                  </a>
                   {' · '}<code>{speaker.source_event_id}</code>
                 </li>
               ))}
@@ -1800,6 +1848,9 @@ export function MemoryListSection({
   const [pendingTargetId, setPendingTargetId] = useState<string | null>(null);
   const [showFilters, setShowFilters] = useState(false);
   const [view, setView] = useState<'stars' | 'list'>(defaultView);
+  useEffect(() => {
+    if (defaultView === 'list') setView('list');
+  }, [defaultView]);
   const [month, setMonth] = useState<number | null>(null);
   const sectionRef = useRef<HTMLElement>(null);
   const headingRef = useRef<HTMLHeadingElement>(null);
@@ -2098,7 +2149,19 @@ export function MemoryListSection({
         {activeObject ? (
           <div className="mem-object-active" data-testid="mem-object-active">
             <span>按对象看 · {activeObject.name}</span>
-            <button type="button" onClick={() => { onObjectChange(null); setSelectedId(null); }}>清除</button>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+              {activeObject.kind === 'person' ? (
+                <a
+                  className="mem-text-button"
+                  href={relationshipHref(activeObject.name)}
+                  data-testid="mem-open-relationship"
+                  onClick={(event) => openRelationship(event, activeObject.name)}
+                >
+                  关系档案 →
+                </a>
+              ) : null}
+              <button type="button" onClick={() => { onObjectChange(null); setSelectedId(null); }}>清除</button>
+            </span>
           </div>
         ) : null}
         <div className="mem-facet-panel" id="mem-discovery-filters" hidden={!showFilters}>
@@ -2680,6 +2743,7 @@ export interface MemoryContentBodyProps {
   importPanelOpen?: boolean;
   onToggleImport?: () => void;
   onCloseImport?: () => void;
+  defaultView?: 'stars' | 'list';
 }
 
 /**
@@ -2718,6 +2782,7 @@ export function MemoryContentBody({
   importPanelOpen = false,
   onToggleImport = () => {},
   onCloseImport = () => {},
+  defaultView,
 }: MemoryContentBodyProps): React.ReactElement {
   return (
     <div className="mem-content">
@@ -2754,6 +2819,7 @@ export function MemoryContentBody({
           importPanelOpen={importPanelOpen}
           onToggleImport={onToggleImport}
           onCloseImport={onCloseImport}
+          defaultView={defaultView}
         />
       </div>
       <div hidden={tab !== 'review'} className="mem-tab-narrow">
@@ -2780,6 +2846,9 @@ export function MemoryContentBody({
 /* ==================================================================== 内容区容器 */
 
 export function MemoryContent({ tab = 'content' }: { tab?: MemoryTab }): React.ReactElement {
+  const href = useLocationHref();
+  const urlQuery = memoryQueryFromHref(href);
+  const urlRawTab = new URLSearchParams(href.split('?')[1] ?? '').get('tab');
   const [core, setCore] = useState<SectionState<CoreMemoryListResponse>>(loadingSection<CoreMemoryListResponse>());
   const [list, setList] = useState<SectionState<MemoryListResponse>>(loadingSection<MemoryListResponse>());
   const [review, setReview] = useState<SectionState<SleepReviewsResponse>>(loadingSection<SleepReviewsResponse>());
@@ -2789,7 +2858,16 @@ export function MemoryContent({ tab = 'content' }: { tab?: MemoryTab }): React.R
   const [source, setSource] = useState<MemoryImportSourceFilter | null>(null);
   const [objectId, setObjectId] = useState<string | null>(null);
   const [objects, setObjects] = useState<MemoryObject[]>([]);
-  const [search, setSearch] = useState('');
+  const [search, setSearch] = useState(() => urlQuery);
+  const lastUrlQueryRef = useRef(urlQuery);
+
+  useEffect(() => {
+    if (urlQuery === lastUrlQueryRef.current) return;
+    lastUrlQueryRef.current = urlQuery;
+    if (urlQuery) {
+      setSearch((current) => (current === urlQuery ? current : urlQuery));
+    }
+  }, [urlQuery]);
   const [importOpen, setImportOpen] = useState(false);
   const [listBusy, setListBusy] = useState(false);
   const [notice, setNotice] = useState<Notice | null>(null);
@@ -3128,6 +3206,7 @@ export function MemoryContent({ tab = 'content' }: { tab?: MemoryTab }): React.R
       importPanelOpen={importOpen}
       onToggleImport={() => setImportOpen((open) => !open)}
       onCloseImport={() => setImportOpen(false)}
+      defaultView={urlRawTab === 'list' ? 'list' : undefined}
     />
   );
 }

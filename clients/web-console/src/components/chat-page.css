@@ -657,3 +657,159 @@
   border-color: #c88e32;
   box-shadow: 0 0 0 2px rgba(200, 142, 50, 0.28), 0 4px 16px rgba(200, 142, 50, 0.16);
 }
+
+/* ------------------------------------------------------------ Ling 第一视角观察带 */
+
+.chat-pov-btn--active {
+  color: var(--accent, #6a7258);
+  border-color: rgba(106, 114, 88, 0.42);
+  background: rgba(106, 114, 88, 0.1);
+}
+
+.chat-pov {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  padding: 10px clamp(14px, 4vw, 40px);
+  border-bottom: 1px solid var(--line);
+  background: var(--paper-sunken, #f5f2ec);
+}
+
+.chat-pov__col {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--paper-raised, #fcfaf6);
+  min-width: 0;
+}
+
+.chat-pov__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--ink);
+}
+
+.chat-pov__refresh,
+.chat-pov__link {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  font: inherit;
+  font-size: 11.5px;
+  color: var(--accent, #6a7258);
+  cursor: pointer;
+}
+
+.chat-pov__refresh:hover,
+.chat-pov__link:hover {
+  text-decoration: underline;
+}
+
+.chat-pov__count {
+  font-size: 11px;
+  color: var(--ink-faint);
+}
+
+.chat-pov__chips {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.chat-pov__pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  background: rgba(106, 114, 88, 0.12);
+  color: #4a5738;
+  border: 1px solid rgba(106, 114, 88, 0.25);
+}
+
+.chat-pov__body {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.chat-pov__note,
+.chat-pov__quote,
+.chat-pov__draft,
+.chat-pov__sub {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink-soft);
+  overflow-wrap: anywhere;
+}
+
+.chat-pov__quote {
+  color: var(--ink);
+  font-style: italic;
+}
+
+.chat-pov__sub {
+  font-size: 11px;
+  color: var(--ink-faint);
+}
+
+.chat-pov__tag {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  background: var(--paper-sunken, #efebe2);
+  color: var(--ink-soft);
+  border: 1px solid var(--line);
+}
+
+@media (max-width: 960px) {
+  .chat-pov {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+}
+
+/* ------------------------------------------------------------ 夜间模式 Nocturne Atelier */
+
+:root[data-theme="dark"] .chat-titlebar {
+  background: var(--bg-canvas, #141413);
+  border-bottom-color: var(--border-subtle, #2e2d29);
+}
+
+:root[data-theme="dark"] .chat-pov {
+  background: #181816;
+  border-bottom-color: var(--border-subtle, #2e2d29);
+}
+
+:root[data-theme="dark"] .chat-pov__col {
+  background: var(--bg-surface, #1d1d1a);
+  border-color: var(--border-subtle, #2e2d29);
+}
+
+:root[data-theme="dark"] .chat-pov__pill {
+  background: rgba(149, 173, 126, 0.16);
+  color: #b7cca3;
+  border-color: rgba(149, 173, 126, 0.34);
+}
+
+:root[data-theme="dark"] .chat-pov__refresh,
+:root[data-theme="dark"] .chat-pov__link {
+  color: #95ad7e;
+}
+
+:root[data-theme="dark"] .chat-pov__tag {
+  background: #252420;
+  border-color: var(--border-subtle, #2e2d29);
+  color: var(--ink-muted, #a9a296);
+}

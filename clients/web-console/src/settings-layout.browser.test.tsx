@@ -194,16 +194,16 @@ describe('设置页布局', () => {
       expect(Math.abs(left - right)).toBeLessThan(2);
     }
 
-    // 「关于她」两格等宽（旧的 1fr / 360px 会差出 200px）
-    const tiles = report.cards.filter((c) => c.key === 'timezone' || c.key === 'video');
-    expect(tiles.length).toBe(2);
-    const [timezoneTile, videoTile] = tiles;
+    // 「基础运行」只留时区一格（视频模式已迁入 /settings/model），独占整行宽度
+    const tiles = report.cards.filter((c) => c.key === 'timezone');
+    expect(tiles.length).toBe(1);
+    expect(report.cards.some((c) => c.key === 'video')).toBe(false);
+    const [timezoneTile] = tiles;
     expect(timezoneTile?.w ?? 0).toBeGreaterThan(500);
-    expect(Math.abs((timezoneTile?.w ?? 0) - (videoTile?.w ?? 0))).toBeLessThan(2);
 
-    // 跳转卡片都有箭头；就地可改的两格没有
+    // 跳转卡片都有箭头；就地可改的时区格没有
     for (const card of report.cards) {
-      if (card.key === 'timezone' || card.key === 'video') expect(card.arrow).toBe(false);
+      if (card.key === 'timezone') expect(card.arrow).toBe(false);
       else expect(card.arrow, `${card.key} 缺箭头`).toBe(true);
     }
 

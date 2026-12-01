@@ -763,6 +763,24 @@ export interface LogsListProps {
    * "后端暂无日志"，会让人以为后端真的一条都没写。
    */
   kind?: LogKindFilter;
+  /** 点击展开区「按此 trace 筛选」时触发：直接串联同一条链路的全部日志。 */
+  onFilterTrace?: (traceId: string) => void;
+}
+
+/** 生成可复制的单条排查摘要（已脱敏，不含任何未脱敏原文）。 */
+function formatEntryForCopy(entry: LogEntry): string {
+  const head = `[${formatLogTimestampFull(entry.timestamp)}] ${entry.level.toUpperCase()} ${entry.logger} ${entry.message}`;
+  const meta: string[] = [];
+  if (entry.event_name) meta.push(`event=${entry.event_name}`);
+  if (entry.trace_id) meta.push(`trace_id=${entry.trace_id}`);
+  if (entry.turn_id) meta.push(`turn_id=${entry.turn_id}`);
+  if (entry.session_id) meta.push(`session_id=${entry.session_id}`);
+  const lines = [head];
+  if (meta.length > 0) lines.push(meta.join(' '));
+  if (entry.attributes && Object.keys(entry.attributes).length > 0) {
+    lines.push(JSON.stringify(entry.attributes, null, 2));
+  }
+  return lines.join('\n');
 }
 
 /**
@@ -774,8 +792,27 @@ export interface LogsListProps {
  * 刻意**不加** `aria-live`：列表每 2 秒整批重渲染，live region 会让读屏在
  * 每一拍把整屏日志重念一遍，实际效果是这一页对读屏用户完全不可用。
  */
-export function LogsList({ items, level, showLogger, showMillis = true, kind }: LogsListProps) {
+export function LogsList({
+  items,
+  level,
+  showLogger,
+  showMillis = true,
+  kind,
+  onFilterTrace,
+}: LogsListProps) {
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const occurrences = new Map<string, number>();
+
+  const copyEntry = (rowKey: string, entry: LogEntry) => {
+    if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) return;
+    void navigator.clipboard.writeText(formatEntryForCopy(entry)).then(() => {
+      setCopiedKey(rowKey);
+      window.setTimeout(() => {
+        setCopiedKey((current) => (current === rowKey ? null : current));
+      }, 1600);
+    });
+  };
+
   return (
     <ol
       // 没有 logger 列时由修饰类换一套列宽（见 logs.css），时间/级别仍定宽对齐
@@ -788,6 +825,7 @@ export function LogsList({ items, level, showLogger, showMillis = true, kind }: 
         const identity = JSON.stringify([entry.timestamp, entry.logger, entry.event_name, entry.message, entry.trace_id, entry.attributes]);
         const occurrence = (occurrences.get(identity) ?? 0) + 1;
         occurrences.set(identity, occurrence);
+        const rowKey = `${identity}:${occurrence}`;
         const attrs = entry.attributes;
         const inbound = entry.event_name === 'inbound_received' ? attrs?.attributes as Record<string, unknown> | undefined : undefined;
         return (
@@ -795,7 +833,7 @@ export function LogsList({ items, level, showLogger, showMillis = true, kind }: 
             className={`logs__row logs__row--${tone}`}
             data-testid="logs-row"
             data-level={entry.level}
-            key={`${identity}:${occurrence}`}
+            key={rowKey}
             title={entry.trace_id ? `trace_id ${entry.trace_id}` : undefined}
           >
             <details className="logs__entry">
@@ -810,6 +848,25 @@ export function LogsList({ items, level, showLogger, showMillis = true, kind }: 
             </span>
               </summary>
               <div className="logs__details">
+                <div className="logs__details-actions">
+                  <button
+                    type="button"
+                    className="button button--small button--ghost"
+                    onClick={() => copyEntry(rowKey, entry)}
+                  >
+                    {copiedKey === rowKey ? '已复制' : '复制本条'}
+                  </button>
+                  {entry.trace_id && onFilterTrace ? (
+                    <button
+                      type="button"
+                      className="button button--small button--ghost"
+                      data-testid="logs-filter-trace"
+                      onClick={() => onFilterTrace(entry.trace_id!)}
+                    >
+                      按此 trace 筛选
+                    </button>
+                  ) : null}
+                </div>
                 <dl>
                   <dt>时间</dt><dd>{formatLogTimestampFull(entry.timestamp)}</dd>
                   <dt>来源</dt><dd>{entry.logger}</dd>
@@ -864,6 +921,8 @@ export function LogsPage() {
   // 面板的开合状态放在页面这一层：关掉面板只是不渲染它，开关值不受影响
   //（"关掉后状态保持"就是这么来的，不需要额外存一份）。
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [telemetryOpen, setTelemetryOpen] = useState(false);
+  const [awayFromBottom, setAwayFromBottom] = useState(false);
   const [view, setView] = useState<LogsView>({ status: 'loading' });
   const [refreshNonce, setRefreshNonce] = useState(0);
 
@@ -952,8 +1011,27 @@ export function LogsPage() {
   const onScroll = () => {
     const viewport = viewportRef.current;
     if (!viewport) return;
-    stickRef.current = isNearBottom(viewport);
+    const near = isNearBottom(viewport);
+    stickRef.current = near;
+    setAwayFromBottom(!near);
   };
+
+  const jumpToLatest = () => {
+    const viewport = viewportRef.current;
+    if (!viewport) return;
+    stickRef.current = true;
+    setAwayFromBottom(false);
+    viewport.scrollTop = viewport.scrollHeight;
+  };
+
+  const filterByTrace = (traceId: string) => {
+    setKind('all');
+    setLevel('all');
+    setSearch(traceId);
+  };
+
+  const errorCount = items.filter((item) => levelTone(item.level) === 'error').length;
+  const warnCount = items.filter((item) => levelTone(item.level) === 'warning').length;
 
   const counts = paused
     ? // 暂停期间不请求，所以缓存里的数据可能已经不符合当前筛选条件。
@@ -971,31 +1049,38 @@ export function LogsPage() {
         counts={counts}
         kindHint={describeKindFilter(kind)}
         settings={
-          <LogsSettings
-            open={settingsOpen}
-            settings={settings}
-            onOpenChange={setSettingsOpen}
-            onToggle={(key) => setSettings((current) => toggleLogSetting(current, key))}
-            onReset={() => setSettings(DEFAULT_LOG_SETTINGS)}
-          />
+          <div className="logs__head-controls">
+            <span
+              className={`logs__live-pill${paused ? ' logs__live-pill--paused' : ''}`}
+              data-testid="logs-live-indicator"
+            >
+              <span className="logs__live-dot" aria-hidden="true" />
+              {paused ? '已暂停' : '实时监听'}
+            </span>
+            <button
+              type="button"
+              className={`button button--small${telemetryOpen ? '' : ' button--ghost'}`}
+              data-testid="logs-telemetry-toggle"
+              aria-expanded={telemetryOpen}
+              onClick={() => setTelemetryOpen((open) => !open)}
+            >
+              轮次遥测{telemetryOpen ? ' ▾' : ' ▸'}
+            </button>
+            <LogsSettings
+              open={settingsOpen}
+              settings={settings}
+              onOpenChange={setSettingsOpen}
+              onToggle={(key) => setSettings((current) => toggleLogSetting(current, key))}
+              onReset={() => setSettings(DEFAULT_LOG_SETTINGS)}
+            />
+          </div>
         }
       />
 
-      <TurnTelemetryPanel />
-
-      <p className="logs__boundary" data-testid="logs-boundary">
-        只有本进程：多副本部署时这里看到的是被分到的那一个副本。缓冲写满后最旧的会被覆盖，
-        更早的记录不在这个入口里（要长历史请看容器日志采集）。
-        凭据类内容已在服务端脱敏成 [REDACTED]，界面不做还原。
-      </p>
-
-      {/* 关掉逐条拒绝日志之后，这个计数是界面里唯一还能回答
-          "最近有没有人在扫我的机器人"的证据（见 `describeDenials`）。 */}
-      {view.status === 'ready' ? (
-        <p className="logs__boundary" data-testid="logs-denied-total">
-          {describeDenials(view.data.denied_total)}。逐条拒绝日志可以在设置里关掉，
-          这个计数不受那个开关影响。
-        </p>
+      {telemetryOpen ? (
+        <div className="logs__telemetry-drawer" data-testid="logs-telemetry-drawer">
+          <TurnTelemetryPanel />
+        </div>
       ) : null}
 
       {/* 工具栏只留筛选与操作（分类/级别/搜索/暂停/刷新）；显示类开关在右上角的设置里 */}
@@ -1010,6 +1095,52 @@ export function LogsPage() {
         onTogglePause={() => setPaused((value) => !value)}
         onRefresh={() => setRefreshNonce((value) => value + 1)}
       />
+
+      {/* 第一性原理快捷排障条：1 次点击聚焦异常或切换常用分类，并把边界/拒绝计数压进紧凑单行 */}
+      <div className="logs__triage" data-testid="logs-triage-bar">
+        <div className="logs__triage-pills" role="group" aria-label="快捷排障筛选">
+          <button
+            type="button"
+            className={`logs__chip${level === 'error' ? ' logs__chip--active logs__chip--danger' : errorCount > 0 ? ' logs__chip--danger' : ''}`}
+            data-testid="logs-quick-errors"
+            onClick={() => setLevel((cur) => (cur === 'error' ? 'all' : 'error'))}
+          >
+            仅看错误{errorCount > 0 ? ` (${errorCount})` : ''}
+          </button>
+          <button
+            type="button"
+            className={`logs__chip${level === 'warning' ? ' logs__chip--active logs__chip--warn' : warnCount > 0 ? ' logs__chip--warn' : ''}`}
+            data-testid="logs-quick-warnings"
+            onClick={() => setLevel((cur) => (cur === 'warning' ? 'all' : 'warning'))}
+          >
+            警告及以上{warnCount > 0 ? ` (${warnCount})` : ''}
+          </button>
+          {(['behavior', 'runtime', 'security', 'all'] as const).map((k) => (
+            <button
+              key={k}
+              type="button"
+              className={`logs__chip${kind === k ? ' logs__chip--active' : ''}`}
+              onClick={() => setKind(k)}
+            >
+              {KIND_LABELS[k]}
+            </button>
+          ))}
+          {search.trim() ? (
+            <button
+              type="button"
+              className="logs__chip logs__chip--clear"
+              onClick={() => setSearch('')}
+            >
+              清除搜索 ×
+            </button>
+          ) : null}
+        </div>
+        {view.status === 'ready' ? (
+          <p className="logs__denied-pill" data-testid="logs-denied-total">
+            {describeDenials(view.data.denied_total)}
+          </p>
+        ) : null}
+      </div>
 
       {view.status === 'error' ? (
         <div className="banner banner--error" role="alert" data-testid="logs-error">
@@ -1029,21 +1160,38 @@ export function LogsPage() {
         </div>
       ) : null}
 
-      <div className="logs__viewport" data-testid="logs-viewport" ref={viewportRef} onScroll={onScroll}>
-        {view.status === 'loading' && items.length === 0 ? (
-          <div className="logs__loading">
-            <span className="spinner" aria-hidden="true" /> 正在读取日志…
-          </div>
-        ) : (
-          <LogsList
-            items={items}
-            level={level}
-            kind={kind}
-            showLogger={settings.showLogger}
-            showMillis={settings.showMillis}
-          />
-        )}
+      <div className="logs__viewport-wrap">
+        <div className="logs__viewport" data-testid="logs-viewport" ref={viewportRef} onScroll={onScroll}>
+          {view.status === 'loading' && items.length === 0 ? (
+            <div className="logs__loading">
+              <span className="spinner" aria-hidden="true" /> 正在读取日志…
+            </div>
+          ) : (
+            <LogsList
+              items={items}
+              level={level}
+              kind={kind}
+              showLogger={settings.showLogger}
+              showMillis={settings.showMillis}
+              onFilterTrace={filterByTrace}
+            />
+          )}
+        </div>
+        {awayFromBottom ? (
+          <button
+            type="button"
+            className="logs__jump-bottom"
+            data-testid="logs-jump-bottom"
+            onClick={jumpToLatest}
+          >
+            ↓ 回到最新
+          </button>
+        ) : null}
       </div>
+
+      <p className="logs__boundary logs__boundary--footer" data-testid="logs-boundary">
+        仅本进程内存环形缓冲（写满覆盖，长历史请看容器日志采集）· 凭据类内容已在服务端脱敏为 [REDACTED]，界面不做还原。
+      </p>
     </div>
   );
 }

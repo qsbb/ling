@@ -879,14 +879,75 @@ const IDLE_EVENT_DETAIL: DetailSectionState<MemoryGraphEventDetail> = {
   error: null,
 };
 
+const MEMORY_GRAPH_CACHE_TTL_MS = 60_000;
+const MEMORY_GRAPH_CACHE_MAX_ENTRIES = 16;
+
+interface MemoryGraphCacheEntry {
+  data: MemoryGraphResponse;
+  cachedAt: number;
+}
+
+/**
+ * 模块级 SWR 缓存：按 `(from_at, to_at, limit, offset)` 索引，切换页签或返回
+ * 记忆星图时立即回显最近结果并在后台静默刷新；手动刷新或重建星图时整表失效。
+ */
+const memoryGraphCache = new Map<string, MemoryGraphCacheEntry>();
+
+function memoryGraphCacheKey(params: {
+  from_at: string | null;
+  to_at: string | null;
+  limit: number;
+  offset: number;
+}): string {
+  return JSON.stringify([params.from_at ?? '', params.to_at ?? '', params.limit, params.offset]);
+}
+
+function readFreshMemoryGraphCache(key: string): MemoryGraphResponse | null {
+  const entry = memoryGraphCache.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.cachedAt > MEMORY_GRAPH_CACHE_TTL_MS) {
+    memoryGraphCache.delete(key);
+    return null;
+  }
+  return entry.data;
+}
+
+function writeMemoryGraphCache(key: string, data: MemoryGraphResponse): void {
+  if (data.state === 'purging') {
+    memoryGraphCache.delete(key);
+    return;
+  }
+  memoryGraphCache.delete(key);
+  memoryGraphCache.set(key, { data, cachedAt: Date.now() });
+  while (memoryGraphCache.size > MEMORY_GRAPH_CACHE_MAX_ENTRIES) {
+    const oldestKey = memoryGraphCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    memoryGraphCache.delete(oldestKey);
+  }
+}
+
+/** 供测试清理记忆星图 SWR 缓存。 */
+export function clearMemoryGraphCache(): void {
+  memoryGraphCache.clear();
+}
+
 export function MemoryGraphWorkspace({
   user = null,
   active = true,
 }: MemoryGraphWorkspaceProps): React.ReactElement {
-  const [graphState, setGraphState] = useState<GraphLoadState>({
-    status: 'loading',
-    data: null,
-    error: null,
+  const [graphState, setGraphState] = useState<GraphLoadState>(() => {
+    const cached = readFreshMemoryGraphCache(
+      memoryGraphCacheKey({
+        from_at: null,
+        to_at: null,
+        limit: MEMORY_GRAPH_DEFAULT_LIMIT,
+        offset: 0,
+      }),
+    );
+    if (cached) {
+      return { status: 'ok', data: cached, error: null };
+    }
+    return { status: 'loading', data: null, error: null };
   });
   const [viewMode, setViewMode] = useState<'star' | 'list'>('star');
   const [plate, setPlate] = useState<StarMapPlate>('sky');
@@ -934,12 +995,23 @@ export function MemoryGraphWorkspace({
   const maxSourcesValidation = validateMaxSources(maxSourcesInput);
   const maxSourcesError = maxSourcesValidation.ok ? null : maxSourcesValidation.message;
 
-  // 加载星图主数据
+  // 加载星图主数据（命中 SWR 缓存时先回显旧快照，同时后台静默刷新）
   useEffect(() => {
     if (!active) return undefined;
     const seq = ++graphReqSeq.current;
     const controller = new AbortController();
-    setGraphState((prev) => ({ status: 'loading', data: prev.data, error: null }));
+    const cacheKey = memoryGraphCacheKey({
+      from_at: appliedFrom,
+      to_at: appliedTo,
+      limit,
+      offset,
+    });
+    const cached = readFreshMemoryGraphCache(cacheKey);
+    if (cached) {
+      setGraphState({ status: 'loading', data: cached, error: null });
+    } else {
+      setGraphState((prev) => ({ status: 'loading', data: prev.data, error: null }));
+    }
 
     api
       .memoryGraph(
@@ -953,6 +1025,7 @@ export function MemoryGraphWorkspace({
       )
       .then((response) => {
         if (seq !== graphReqSeq.current) return;
+        writeMemoryGraphCache(cacheKey, response);
         setGraphState({ status: 'ok', data: response, error: null });
       })
       .catch((cause) => {
@@ -1040,6 +1113,7 @@ export function MemoryGraphWorkspace({
   }, []);
 
   const handleReload = useCallback(() => {
+    memoryGraphCache.clear();
     setHydratedThemes({});
     setReloadNonce((n) => n + 1);
     if (selection?.kind === 'theme') {
@@ -1105,6 +1179,7 @@ export function MemoryGraphWorkspace({
     setRebuildError(null);
     try {
       const result = await api.rebuildMemoryGraph({ max_sources: validated.value });
+      memoryGraphCache.clear();
       setRebuildResult(result);
       setRebuildOpen(false);
       setOffset(0);

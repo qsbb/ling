@@ -45,10 +45,10 @@ function renderCard(spec: SettingsCardSpec, tile?: ReactNode): string {
 }
 
 describe('设置页：分组与顺序', () => {
-  it('三组存在，顺序是「关于她 → 安全 → 连接与运行」', () => {
+  it('三组存在，顺序是「基础运行 → 模型与能力 → 安全与维护」', () => {
     const sections = settingsSections();
     expect(sections.map((section) => section.key)).toEqual(['about-her', 'model', 'security-ops']);
-    expect(sections.map((section) => section.title)).toEqual(['日常偏好', '模型与能力', '安全与维护']);
+    expect(sections.map((section) => section.title)).toEqual(['基础运行', '模型与能力', '安全与维护']);
     // 每组都有一句说明（不做成没有注解的裸标题）
     for (const section of sections) {
       expect(section.note.length, `${section.title} 缺说明`).toBeGreaterThan(4);
@@ -58,17 +58,19 @@ describe('设置页：分组与顺序', () => {
   it('低频的「维护与关于」压在最下面，常用的时区在最上面', () => {
     const cards = settingsSections().flatMap((section) => section.cards.map((card) => card.key));
     expect(cards[0]).toBe('timezone');
+    expect(cards).not.toContain('video');
     expect(cards[cards.length - 1]).toBe('about');
-    // 模型与生成在"连接与运行"组里，排在维护之前
+    // 模型与生成排在维护之前
     expect(cards.indexOf('model')).toBeGreaterThan(-1);
     expect(cards.indexOf('model')).toBeLessThan(cards.indexOf('about'));
   });
 
-  it('页面渲染出三组标题与说明（不是只有一个组）', () => {
+  it('页面渲染出三组标题、说明与健康脉搏（不是只有一个组）', () => {
     const html = renderHub();
-    for (const title of ['日常偏好', '模型与能力', '安全与维护']) {
+    for (const title of ['基础运行', '模型与能力', '安全与维护']) {
       expect(html, `缺少分组标题 ${title}`).toContain(title);
     }
+    expect(html).toContain('data-testid="settings-health-pulse"');
     expect(html).toContain('data-settings-group="about-her"');
     expect(html).toContain('data-settings-group="model"');
     expect(html).toContain('data-settings-group="security-ops"');
@@ -119,25 +121,27 @@ describe('设置页：卡片是等宽网格里的一格', () => {
     expect(html).toContain('settings-card--tile');
   });
 
-  it('每组卡片都带 data-settings-card，网格才知道谁是谁', () => {
+  it('每组卡片都带 data-settings-card，视频读取方式已迁入模型页', () => {
     const html = renderHub();
     expect(html).toContain('data-settings-card="timezone"');
-    expect(html).toContain('data-settings-card="video"');
+    expect(html).not.toContain('data-settings-card="video"');
     expect(html).toContain('data-settings-card="privacy"');
     expect(html).toContain('data-settings-card="model"');
+    const modelPageSource = readFileSync(new URL('./components/SettingsPage.tsx', import.meta.url), 'utf8');
+    expect(modelPageSource).toContain('data-settings-card="video"');
+    expect(modelPageSource).toContain('<VideoModeSection />');
   });
 
-  it('「关于她」两格里不再重复卡片标题（一格只说一遍可见文字）', () => {
+  it('基础运行时区卡片里不再重复卡片标题（一格只说一遍可见文字）', () => {
     const html = renderHub();
     /*
      * 只数**可见标题**（`.settings-card__label`）：卡片的 `aria-label` 与可见
-     * 标题同名是正常的（读屏需要它），不能算"写了两遍"。原来这两格在块内还各
-     * 有一个 `<h3>`/`<legend>` 写着同一句话，那才是重复。
+     * 标题同名是正常的（读屏需要它），不能算"写了两遍"。原来块内还有一个
+     * `<h3>`/`<legend>` 写着同一句话，那才是重复。
      */
     const visibleLabels = (text: string) =>
       (html.match(new RegExp(`settings-card__label">${text}<`, 'g')) ?? []).length;
     expect(visibleLabels('你在哪个时区')).toBe(1);
-    expect(visibleLabels('她怎么看视频')).toBe(1);
     // 块内不再有第二份标题
     expect(html).not.toContain('settings-tile__title');
   });

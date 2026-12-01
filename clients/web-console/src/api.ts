@@ -127,6 +127,7 @@ import type {
   ExternalPluginRegisterBody,
   ExternalPluginsResponse,
   ExternalPluginStatusResponse,
+  EmergencyStopStatusResponse,
 } from './types';
 import type { SubjectDetailItems, SubjectDetailPage, SubjectDetailSection } from './relationshipDetail';
 import type { CurrentLive, LiveConnector, LiveConnectorInput, LivePlan, LiveSession, LiveViewer } from './live';
@@ -831,8 +832,8 @@ export const api = {
   me(): Promise<AuthResponse> {
     return request<AuthResponse>('/v1/auth/me');
   },
-  dashboard(): Promise<DashboardResponse> {
-    return request<DashboardResponse>('/v1/dashboard');
+  dashboard(signal?: AbortSignal): Promise<DashboardResponse> {
+    return request<DashboardResponse>('/v1/dashboard', signal ? { signal } : undefined);
   },
   changeAccount(current: string, username: string): Promise<{ username: string }> {
     return request<{ username: string }>(
@@ -2105,13 +2106,17 @@ export const api = {
   },
 
   /** `POST /v1/stickers`：新增情绪表情包。 */
-  addSticker(body: {
+  async addSticker(body: {
     label: string;
     emotion: string;
     image_url: string;
     mime_type?: string;
   }): Promise<StickerRecord> {
-    return request<StickerRecord>('/v1/stickers', jsonInit('POST', body));
+    const raw = await request<StickerRecord | { item: StickerRecord }>(
+      '/v1/stickers',
+      jsonInit('POST', body),
+    );
+    return 'item' in raw && raw.item ? raw.item : (raw as StickerRecord);
   },
 
   /** `PATCH /v1/stickers/policy`：更新表情包发送频率。 */
@@ -2154,16 +2159,32 @@ export const api = {
   },
 
   /** `GET /v1/world/reality`：获取位置配置与当前真实天气快照。 */
-  worldReality(signal?: AbortSignal): Promise<WorldRealityResponse> {
-    return request<WorldRealityResponse>('/v1/world/reality', {
+  async worldReality(signal?: AbortSignal): Promise<WorldRealityResponse> {
+    const raw = await request<{
+      config?: LocationConfig;
+      location?: LocationConfig;
+      weather: WorldRealityResponse['weather'];
+    }>('/v1/world/reality', {
       cache: 'no-store',
       ...(signal ? { signal } : {}),
     });
+    return {
+      config: (raw.config ?? raw.location) as LocationConfig,
+      weather: raw.weather,
+    };
   },
 
   /** `PUT /v1/world/reality`：更新位置与真实天气感知配置。 */
-  updateWorldReality(body: LocationConfig): Promise<WorldRealityResponse> {
-    return request<WorldRealityResponse>('/v1/world/reality', jsonInit('PUT', body));
+  async updateWorldReality(body: LocationConfig): Promise<WorldRealityResponse> {
+    const raw = await request<{
+      config?: LocationConfig;
+      location?: LocationConfig;
+      weather: WorldRealityResponse['weather'];
+    }>('/v1/world/reality', jsonInit('PUT', body));
+    return {
+      config: (raw.config ?? raw.location) as LocationConfig,
+      weather: raw.weather,
+    };
   },
 
   /** `GET /v1/world/diary`：列出角色主观日记。 */
@@ -2175,13 +2196,17 @@ export const api = {
   },
 
   /** `POST /v1/world/diary`：写入一条角色主观日记（永不进用户事实库）。 */
-  createDiary(body: {
+  async createDiary(body: {
     title: string;
     content: string;
     mood?: string;
     weather_note?: string | null;
   }): Promise<DiaryEntryRecord> {
-    return request<DiaryEntryRecord>('/v1/world/diary', jsonInit('POST', body));
+    const raw = await request<DiaryEntryRecord | { entry: DiaryEntryRecord }>(
+      '/v1/world/diary',
+      jsonInit('POST', body),
+    );
+    return 'entry' in raw && raw.entry ? raw.entry : (raw as DiaryEntryRecord);
   },
 
   /** `DELETE /v1/world/diary/{id}`：删除日记。 */
@@ -2201,24 +2226,38 @@ export const api = {
   },
 
   /** `POST /v1/world/creative`：新建模拟拍照或创作草稿。 */
-  createCreativeDraft(body: {
+  async createCreativeDraft(body: {
     kind: 'photo_share' | 'creative_sketch';
     caption: string;
     image_prompt: string;
     image_url?: string | null;
   }): Promise<CreativeDraftRecord> {
-    return request<CreativeDraftRecord>('/v1/world/creative', jsonInit('POST', body));
+    const raw = await request<CreativeDraftRecord | { draft: CreativeDraftRecord }>(
+      '/v1/world/creative',
+      jsonInit('POST', body),
+    );
+    return 'draft' in raw && raw.draft ? raw.draft : (raw as CreativeDraftRecord);
   },
 
   /** `POST /v1/world/creative/{id}/share`：按目标平台能力矩阵裁决分享。 */
-  shareCreativeDraft(
+  async shareCreativeDraft(
     draftId: string,
     body: { channel: string; dnd_active?: boolean; daily_remaining?: number },
   ): Promise<{ decision: string; reason: string; draft: CreativeDraftRecord }> {
-    return request<{ decision: string; reason: string; draft: CreativeDraftRecord }>(
+    const raw = await request<{
+      decision?: string;
+      reason?: string;
+      plan?: { decision?: string; reason?: string };
+      draft: CreativeDraftRecord;
+    }>(
       `/v1/world/creative/${encodeURIComponent(draftId)}/share`,
       jsonInit('POST', body),
     );
+    return {
+      decision: raw.decision ?? raw.plan?.decision ?? '',
+      reason: raw.reason ?? raw.plan?.reason ?? '',
+      draft: raw.draft,
+    };
   },
 
   /**
@@ -2318,6 +2357,30 @@ export const api = {
     return request<{ drafts: UnsentDraftRecord[] }>('/v1/living/unsent-drafts', {
       cache: 'no-store',
       ...(signal ? { signal } : {}),
+    });
+  },
+
+  /** `GET /v1/tools/emergency-stop`：读取全局与会话级工具急停状态（仅所有者）。 */
+  emergencyStopStatus(signal?: AbortSignal): Promise<EmergencyStopStatusResponse> {
+    return request<EmergencyStopStatusResponse>('/v1/tools/emergency-stop', {
+      cache: 'no-store',
+      ...(signal ? { signal } : {}),
+    });
+  },
+
+  /** `PUT /v1/tools/emergency-stop`：触发工具急停（默认全局）。 */
+  activateEmergencyStop(scope = 'global'): Promise<EmergencyStopStatusResponse> {
+    return request<EmergencyStopStatusResponse>(
+      '/v1/tools/emergency-stop',
+      jsonInit('PUT', { scope }),
+    );
+  },
+
+  /** `DELETE /v1/tools/emergency-stop?scope=...`：解除工具急停（默认全局）。 */
+  clearEmergencyStop(scope = 'global'): Promise<EmergencyStopStatusResponse> {
+    const query = new URLSearchParams({ scope });
+    return request<EmergencyStopStatusResponse>(`/v1/tools/emergency-stop?${query}`, {
+      method: 'DELETE',
     });
   },
 };

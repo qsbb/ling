@@ -367,23 +367,30 @@ describe('关系页：不再卡死（真浏览器）', () => {
     if (skip(ctx)) return;
     resetStore();
     const { page, calls } = await openRelations({ width: 1440, height: 900 });
-    expect(calls.filter((call) => call.path.endsWith('/details'))).toHaveLength(0);
-
-    await page.getByTestId('detail-open').first().click();
+    const detailSections = () => [...new Set(calls
+      .filter((call) => call.path.endsWith('/details'))
+      .map((call) => call.query.section))];
     const detail = page.getByTestId('subject-detail');
-    await expect.poll(async () => detail.innerText()).toContain('第一条记忆');
-    expect(await detail.innerText()).toContain('温暖的互动');
-    expect(new Set(calls.filter((call) => call.path.endsWith('/details')).map((call) => call.query.section)))
-      .toEqual(new Set(['accounts', 'interactions', 'memories']));
+    await expect.poll(() => detail.getByLabel('关联账号').locator('.identity-detail__row').count()).toBe(2);
+    expect(detailSections()).toEqual(['accounts']);
+
+    await page.getByTestId('dossier-tab-events').click();
+    await expect.poll(() => detail.innerText()).toContain('温暖的互动');
+    expect(detailSections()).toEqual(['accounts', 'interactions']);
+
+    await page.getByTestId('dossier-tab-memories').click();
+    await expect.poll(() => detail.innerText()).toContain('第一条记忆');
+    expect(detailSections()).toEqual(['accounts', 'interactions', 'memories']);
     await detail.getByRole('button', { name: '加载更多记忆' }).click();
     await expect.poll(async () => detail.innerText()).toContain('第二条记忆');
     expect(calls.at(-1)?.query.cursor).toBe('next');
 
     await page.getByTestId('detail-open').nth(1).click();
     await expect.poll(async () => detail.innerText()).toContain('第二个人的公开记忆');
-    expect(await detail.innerText()).toContain('仅本人可查看关系事件');
     expect(await detail.innerText()).toContain('仅显示公开记忆');
     expect(await detail.innerText()).not.toContain('第一条记忆');
+    await page.getByTestId('dossier-tab-events').click();
+    await expect.poll(() => detail.innerText()).toContain('仅本人可查看关系事件');
     expect(await page.getByTestId('subject-detail').count()).toBe(1);
   }, TEST_TIMEOUT);
 
@@ -410,7 +417,7 @@ describe('关系页：不再卡死（真浏览器）', () => {
     expect(await card.innerText()).not.toContain('account-pending');
 
     await card.getByTestId('detail-open').click();
-    const detail = card.getByTestId('subject-detail');
+    const detail = page.getByTestId('subject-detail');
     await expect.poll(async () => detail.getByLabel('关联账号').locator('.identity-detail__row').count()).toBe(4);
 
     const expected: Array<[string, string, string]> = [
@@ -433,7 +440,7 @@ describe('关系页：不再卡死（真浏览器）', () => {
     if (skip(ctx)) return;
     resetStore();
     const { page } = await openRelations({ width: 1440, height: 900 }, { emptyInteractions: true });
-    await page.getByTestId('detail-open').first().click();
+    await page.getByTestId('dossier-tab-events').click();
     const section = page.getByTestId('subject-detail').getByLabel('近期关系事件');
     await expect.poll(async () => section.innerText()).toContain('暂无可显示的关系事件');
     expect(await section.innerText()).toContain('可追溯到本人未撤回私聊的关系事件');
@@ -443,10 +450,13 @@ describe('关系页：不再卡死（真浏览器）', () => {
     if (skip(ctx)) return;
     resetStore();
     const { page, allowDetails } = await openRelations({ width: 1440, height: 900 }, { failDetail: true });
-    await page.getByTestId('detail-open').first().click();
     const detail = page.getByTestId('subject-detail');
-    await expect.poll(async () => detail.innerText()).toContain('服务端内部错误');
-    expect(await detail.innerText()).toContain('温暖的互动');
+    await page.getByTestId('dossier-tab-memories').click();
+    await expect.poll(() => detail.innerText()).toContain('服务端内部错误');
+    await page.getByTestId('dossier-tab-events').click();
+    await expect.poll(() => detail.innerText()).toContain('温暖的互动');
+    await page.getByTestId('dossier-tab-memories').click();
+    expect(await detail.innerText()).toContain('服务端内部错误');
     allowDetails();
     await detail.getByRole('button', { name: '重试' }).click();
     await expect.poll(async () => detail.innerText()).toContain('第一条记忆');
@@ -457,7 +467,7 @@ describe('关系页：不再卡死（真浏览器）', () => {
       if (skip(ctx)) return;
       resetStore();
       const { page } = await openRelations({ width, height: 900 });
-      await page.getByTestId('detail-open').first().click();
+      await page.getByTestId('dossier-tab-memories').click();
       await expect.poll(async () => page.getByTestId('subject-detail').innerText()).toContain('第一条记忆');
       await assertNoHorizontalOverflow(page, `${width} 详情`);
     }, TEST_TIMEOUT);
@@ -491,8 +501,9 @@ describe('关系页：不再卡死（真浏览器）', () => {
     expect(stats.options).toBe(0);
     expect(stats.selects).toBe(0);
 
-    // 4. 这一页的人都有「合并…」入口（是否可点由"有没有别人"决定，不再是预禁用）
-    expect(await page.getByTestId('merge-open').count()).toBe(PAGE_SIZE);
+    // 4. 双栏工作台：左侧每一行都能点开档案，右侧当前选中自然人有「合并…」入口
+    expect(await page.getByTestId('detail-open').count()).toBe(PAGE_SIZE);
+    expect(await page.getByTestId('subject-dossier').getByTestId('merge-open').count()).toBe(1);
   }, TEST_TIMEOUT);
 
   it('合并面板一次只开一个；取消后回到零个弹层，并回到原记录', async (ctx) => {
@@ -500,15 +511,17 @@ describe('关系页：不再卡死（真浏览器）', () => {
     resetStore();
     const { page } = await openRelations({ width: 1440, height: 900 });
 
-    const opens = page.getByTestId('merge-open');
-    await opens.nth(0).click();
+    const rows = page.getByTestId('subject-card');
+    await rows.nth(0).getByTestId('detail-open').click();
+    await page.getByTestId('subject-dossier').getByTestId('merge-open').click();
     await page.getByTestId('merge-confirm').waitFor();
     expect(await page.getByTestId('merge-confirm').count()).toBe(1);
 
     // 关掉第一张，换第二个人：仍然只有一个面板，而且标题里是第二个人
     await page.getByTestId('merge-confirm').getByRole('button', { name: '取消' }).click();
     await expect.poll(async () => page.getByTestId('merge-confirm').count()).toBe(0);
-    await opens.nth(1).click();
+    await rows.nth(1).getByTestId('detail-open').click();
+    await page.getByTestId('subject-dossier').getByTestId('merge-open').click();
     await page.getByTestId('merge-confirm').waitFor();
     expect(await page.getByTestId('merge-confirm').count()).toBe(1);
 
@@ -529,7 +542,8 @@ describe('关系页：不再卡死（真浏览器）', () => {
 
     const sourceCard = page.getByTestId('subject-card').first();
     const sourceName = (await sourceCard.getByTestId('person-name').innerText()).trim();
-    await sourceCard.getByTestId('merge-open').click();
+    await sourceCard.getByTestId('detail-open').click();
+    await page.getByTestId('subject-dossier').getByTestId('merge-open').click();
 
     const dialog = page.getByTestId('merge-confirm');
     await dialog.waitFor();
@@ -575,10 +589,12 @@ describe('关系页：不再卡死（真浏览器）', () => {
     const mergedRow = mergedSection.getByTestId('subject-card').first();
     expect(await mergedRow.getByTestId('merged-badge').innerText()).toContain(targetName);
     expect(await mergedRow.innerText()).toContain(sourceName);
-    expect(await mergedRow.getByTestId('unmerge-button').count()).toBe(1);
+    await mergedRow.getByTestId('detail-open').click();
+    expect(await page.getByTestId('subject-dossier').getByTestId('unmerge-button').count()).toBe(1);
 
     // 合并后的目标自然人可以直接改名
-    await mergedTarget.getByTestId('rename-open').click();
+    await mergedTarget.getByTestId('detail-open').click();
+    await page.getByTestId('subject-dossier').getByTestId('rename-open').click();
     const renameDialog = page.getByTestId('rename-dialog');
     await renameDialog.waitFor();
     await renameDialog.getByTestId('rename-input').fill('两个账号的共同姓名');
@@ -593,7 +609,8 @@ describe('关系页：不再卡死（真浏览器）', () => {
     expect(await renamedTarget.getByTestId('person-name').innerText()).toBe('两个账号的共同姓名');
 
     // 拆开还原：源从「已并入」那一段消失，重新成为独立的人
-    await mergedRow.getByTestId('unmerge-button').click();
+    await mergedRow.getByTestId('detail-open').click();
+    await page.getByTestId('subject-dossier').getByTestId('unmerge-button').click();
     await page.getByTestId('identity-message').waitFor();
     expect(await page.getByTestId('identity-message').innerText()).toContain('已拆开');
     await expect.poll(async () => page.getByTestId('merged-badge').count()).toBe(0);
@@ -637,7 +654,7 @@ describe('关系页：不再卡死（真浏览器）', () => {
     await page.getByTestId('subjects-search').press('Enter');
 
     await expect.poll(async () => page.locator('[data-testid="subject-card"]').count()).toBe(1);
-    const last = calls.at(-1);
+    const last = calls.filter((call) => call.path === '/v1/accounts/subjects').at(-1);
     expect(last?.query.q).toBe('subj_0199');
     expect(last?.query.offset).toBe('0');
     expect(await page.getByTestId('subjects-count').innerText()).toContain('1 人');
@@ -724,7 +741,8 @@ describe('关系页：不再卡死（真浏览器）', () => {
     expect(await cards.nth(1).getByTestId('same-name-hint').innerText()).toContain('…0002');
 
     // 合并确认里也一样能分开
-    await cards.nth(0).getByTestId('merge-open').click();
+    await cards.nth(0).getByTestId('detail-open').click();
+    await page.getByTestId('subject-dossier').getByTestId('merge-open').click();
     const dialog = page.getByTestId('merge-confirm');
     await dialog.waitFor();
     const option = dialog.getByTestId('merge-candidate').first();
@@ -779,7 +797,7 @@ describe('关系页：不再卡死（真浏览器）', () => {
       expect(badge).toContain('2 个账号');
       // 详情里确实是两个账号——徽标的数字必须和它一致，而不是各说各的
       await keeper.getByTestId('detail-open').click();
-      const detail = keeper.getByTestId('subject-detail');
+      const detail = page.getByTestId('subject-detail');
       await expect.poll(async () => detail.getByLabel('关联账号').locator('.identity-detail__row').count())
         .toBe(3);
       // 关掉页面（每个用例一个新 context）
@@ -844,8 +862,9 @@ describe('关系页：不再卡死（真浏览器）', () => {
     const subjectId = await card.getAttribute('data-subject-id');
     expect(subjectId).toBeTruthy();
 
-    // 打开该行的改名弹层，再从弹层里取消
-    await card.getByTestId('rename-open').click();
+    // 选中该行并打开改名弹层，再从弹层里取消
+    await card.getByTestId('detail-open').click();
+    await page.getByTestId('subject-dossier').getByTestId('rename-open').click();
     const dialog = page.getByTestId('rename-dialog');
     await dialog.waitFor();
     // 关闭前焦点在弹层内部（不是在列表行里）——这是这条测试的前提
@@ -862,7 +881,7 @@ describe('关系页：不再卡死（真浏览器）', () => {
     await dialog.getByRole('button', { name: '取消' }).click();
     await expect.poll(async () => page.getByTestId('rename-dialog').count()).toBe(0);
 
-    const state = await page.evaluate((id) => {
+    await expect.poll(() => page.evaluate((id) => {
       const active = document.activeElement;
       const row = active?.closest?.('[data-subject-id]') ?? null;
       const target = document.querySelector(`[data-subject-id="${CSS.escape(id as string)}"]`);
@@ -876,12 +895,7 @@ describe('关系页：不再卡死（真浏览器）', () => {
         inView,
         tag: active?.tagName ?? null,
       };
-    }, subjectId);
-
-    expect(state.inView, '关闭后该记录不在视口内').toBe(true);
-    expect(state.rowSubjectId, '焦点没有回到原记录所在的行').toBe(subjectId);
-    // 焦点必须落在可操作元素上，否则键盘用户无法从这里继续
-    expect(state.tag).toBe('BUTTON');
+    }, subjectId)).toEqual({ inView: true, rowSubjectId: subjectId, tag: 'BUTTON' });
   }, TEST_TIMEOUT);
 
   it('搜索只命中被并入的记录时，说"目标不在结果里"而不是"找不到目标"', async (ctx) => {
@@ -939,8 +953,9 @@ describe('关系页：不再卡死（真浏览器）', () => {
     expect(text).toContain('target_x');
     // 拆开与详情都可用：不能因为"没有目标行"就失去操作
     const row = orphanSection.getByTestId('subject-card').first();
-    expect(await row.getByTestId('unmerge-button').count()).toBe(1);
     expect(await row.getByTestId('detail-open').count()).toBe(1);
+    await row.getByTestId('detail-open').click();
+    expect(await page.getByTestId('subject-dossier').getByTestId('unmerge-button').count()).toBe(1);
     expect(await row.getAttribute('data-subject-id')).toBe('source_x');
   }, TEST_TIMEOUT);
 

@@ -1,22 +1,15 @@
 /**
  * 关系：谁是谁，以及「这几个号是不是同一个人」。
  *
- * 它是**一级导航页**（`/relationships`），不再是设置子页。用户原话是
- * 「设置里面的多用户与账号移到左边导航栏，叫『关系』」——判定标准与设置
- * 瘦身时那条一致：谁和谁是一伙的是内容，不是实例配置。
+ * 书房通讯录双栏工作台（Layout 1 / Scheme A Warm Editorial）：
  *
- * ## 这一页要回答的问题
- *
- * 「按自然人找关系，清楚看到平台账号和操作目标。」三件事按重要性排：
- *
- * 1. **姓名**是列表的首要信息——用户是带着一个名字来的（「小明」），不是带着
- *    一个账号 id 来的。
- * 2. **平台标识与账号数**用于扫读：一眼看出"这个人在 QQ 和 OneBot 各有一个号"。
- * 3. **完整外部 ID、验证状态、关联历史**在详情里核对。列表上只留尾号做区分，
- *    因为核对要精确、扫读要短——两件事挤在同一层级时，两件都做不好。
- *
- * 上一版把 `napcat-2:30000000` 用 `<code>` 直接铺在卡片正文里，一个人两个号
- * 就是两行等宽长串：姓名被数字淹没，同名的人又只能靠比对数字区分。
+ * - **左栏（320px 通讯录名册）**：服务端搜索 + 快捷筛选（全部 / 主人与认识 / 已合并）
+ *   + 紧凑自然人条目（暖色首字头像、姓名、信任等级、平台概况与尾号），选中即在右栏展开。
+ * - **右栏（1fr 统一人物档案卡）**：大号首字头像、姓名与信任/合并徽标、账号概况、
+ *   操作栏（改名 / 合并到别人 / 拆开合并 / 在记忆页查看 →），以及分段标签
+ *   （关联账号 / 关系事件 / 可见记忆）。
+ * - **URL 深链**：支持 `/relationships?subject=<id>` 与 `/relationships?q=<name>`，
+ *   从记忆页跳转过来时自动筛选并选中对应的人。
  *
  * ## 合并不搬数据
  *
@@ -24,35 +17,34 @@
  * 解析时跟随指针、召回时展开集合。所以合并错了 → 拆开就还原，拆开时还会按
  * `source_account` 把合并期间写在别人名下的记忆送回原主。
  *
- * 界面因此把「合并」做成**一次确认 + 随时可拆**，而不是"一次不可逆的资料迁移"。
+ * ## 防卡死设计
  *
- * ## 名字只是标签
- *
- * 页面显示姓名，但**合并/拆开的依据是账号**。两个都叫「小明」的人不会被
- * 合并——那正是要避免的误判。所以合并前有一张确认面板把双方的平台账号摊开。
- *
- * ## 为什么会卡死，以及这一版怎么防复发
- *
- * `subjects` 是无界表：群里见到一个没见过的账号就建一行，跑几个群就是几千行。
- * 原来有两个独立问题叠在一起：**每张卡片渲染一个含全部候选的 `<select>`**
- * （n 条 = n² 个 `<option>`）和**接口不分页**。
- *
- * 现在：服务端一页 50 条、按 `offset` 续取；候选只在**打开确认面板时**才取，
- * 且走服务端 `q` 搜索——既不预取全量，也不受"当前已加载的一页"限制。
+ * 服务端一页 50 条、按 `offset` 续取；候选只在打开确认面板时才取，
+ * 且走服务端 `q` 搜索；整页零 `<select>` / `<option>`。
  */
 
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import { api } from '../api';
 import { explainError, type ExplainedError } from '../errors';
-import { distinctHints, summarizePlatforms, summarizeSubject } from '../relationshipSummary';
+import { accountTail, distinctHints, summarizePlatforms, summarizeSubject } from '../relationshipSummary';
+import { navigate } from '../route';
 import type { SubjectRow } from '../types';
 import { AlertIcon, ArrowLeftIcon, PencilIcon, RefreshIcon } from './Icons';
 import { CandidateSearch, MergeConfirmDialog, type MergeParty } from './MergeConfirmDialog';
-import { SubjectDetail } from './SubjectDetail';
+import { SubjectDetail, type SubjectDetailTab } from './SubjectDetail';
 import '../identity.css';
 
 interface IdentityPageProps {
   onBack: () => void;
+}
+
+type RosterFilter = 'all' | 'trusted' | 'merged';
+type DossierTab = Exclude<SubjectDetailTab, 'all'>;
+
+interface IdentityNotice {
+  tone: 'ok' | 'error';
+  text: string;
+  memoryQuery?: string;
 }
 
 const TRUST_LABELS: Record<string, string> = {
@@ -60,6 +52,12 @@ const TRUST_LABELS: Record<string, string> = {
   known: '认识',
   stranger: '第一次见',
 };
+
+const DOSSIER_TABS: ReadonlyArray<{ id: DossierTab; label: string }> = [
+  { id: 'accounts', label: '关联账号' },
+  { id: 'events', label: '关系事件' },
+  { id: 'memories', label: '可见记忆' },
+];
 
 /** 每页条数。与后端默认值（50）一致：首屏就是一个"人眼能看完"的列表。 */
 export const SUBJECTS_PAGE_SIZE = 50;
@@ -96,200 +94,194 @@ export function mergeCandidates(
   return out;
 }
 
+function readInitialDeepLink(): { subjectId: string | null; query: string } {
+  if (typeof window === 'undefined') return { subjectId: null, query: '' };
+  const params = new URLSearchParams(window.location.search);
+  const subjectId = (params.get('subject') ?? '').trim() || null;
+  const query = (params.get('q') ?? '').trim();
+  return { subjectId, query };
+}
+
+function memoryHrefFor(displayName: string | null | undefined, fallbackId?: string): string {
+  const query = (displayName ?? '').trim() || (fallbackId ?? '').trim();
+  return query ? `/memory?tab=list&q=${encodeURIComponent(query)}` : '/memory?tab=list';
+}
+
+function trustLabel(trustLevel: string): string {
+  return TRUST_LABELS[trustLevel] ?? '第一次见';
+}
+
+function trustToneClass(trustLevel: string): string {
+  if (trustLevel === 'owner') return 'id-trust-pill id-trust-pill--owner';
+  if (trustLevel === 'known') return 'id-trust-pill id-trust-pill--known';
+  return 'id-trust-pill id-trust-pill--stranger';
+}
+
+function mergedMembersLabel(memberCount: number, accountCount: number): string {
+  return accountCount === memberCount
+    ? `已并入 ${memberCount} 个身份`
+    : `已并入 ${memberCount} 个身份 · ${accountCount} 个账号`;
+}
+
+function matchesRosterFilter(row: SubjectRow, filter: RosterFilter): boolean {
+  if (filter === 'all') return true;
+  if (filter === 'trusted') return row.trust_level === 'owner' || row.trust_level === 'known';
+  return Boolean(row.merged_into) || (row.merged_member_count ?? 0) > 0;
+}
+
+function pickInitialSelection(
+  rows: readonly SubjectRow[],
+  preferredId: string | null,
+  currentId: string | null,
+): string | null {
+  if (preferredId && rows.some((row) => row.subject_id === preferredId)) {
+    return preferredId;
+  }
+  if (currentId && rows.some((row) => row.subject_id === currentId)) {
+    return currentId;
+  }
+  const firstStandalone = rows.find((row) => !row.merged_into);
+  return firstStandalone?.subject_id ?? rows[0]?.subject_id ?? null;
+}
+
 /**
- * 列表一行。
+ * 左栏紧凑自然人条目。
  *
- * 三种行：
- *
- * 1. **独立的人**（`merged_into === null`）：姓名 → 平台徽标 → 操作。
- *    若有人并入它，加一句「已并入 N 个号」（数量来自服务端，不依赖成员是否在本页）。
- * 2. **已并入的人**（`merged_into` 指向本页的人）：显示「已并入 <目标姓名>」，
- *    并给拆开。它**不**挤进目标那一行——成员记录可能在别的页，折进去会让同一份
- *    数据在"整页浏览"和"搜索命中"两种情况下显示成两样。
- * 3. 目标不在本页的并入记录：由 `orphans` 块统一处理，这里不重复。
+ * 整行通过 `<button data-testid="detail-open">` 选中并在右栏展示档案，
+ * 保持极低 DOM 节点数（50 条一页）同时保留完整的扫读信息与键盘可达性。
  */
-function PersonRow({
+function RosterPersonRow({
   subject,
   mergedMemberCount,
   mergedMemberAccountCount,
   mergedIntoName,
   sameNameRows,
-  busy,
-  onRename,
-  onMerge,
-  onUnmerge,
-  onOpenDetail,
-  detailOpen,
+  selected,
+  onSelect,
 }: {
   subject: SubjectRow;
-  /** 服务端给的"并入我名下的身份数"；已并入别人的行为 0。 */
   mergedMemberCount: number;
-  /** 那些身份一共挂了多少个账号（与身份数不同：一个身份可挂多个号）。 */
   mergedMemberAccountCount: number;
-  /** 已并入的目标姓名（本页能解析到才有）；独立的人为 `null`。 */
   mergedIntoName: string | null;
   sameNameRows: readonly SubjectRow[];
-  busy: boolean;
-  onRename: (person: SubjectRow) => void;
-  onMerge: (person: SubjectRow) => void;
-  onUnmerge: (source: SubjectRow) => void;
-  onOpenDetail: (subjectId: string) => void;
-  detailOpen: boolean;
+  selected: boolean;
+  onSelect: (subjectId: string) => void;
 }) {
   const accounts = subject.accounts ?? [];
   const summary = summarizeSubject(subject);
   const platforms = summarizePlatforms(accounts);
   const hints = distinctHints(subject, sameNameRows);
   const isMerged = Boolean(subject.merged_into);
+  const firstTail = accounts[0] ? accountTail(accounts[0].external_account_id) : '';
+  const initial = Array.from(summary.displayName)[0] ?? '?';
 
   return (
     <div
       className={[
-        'person-row',
-        isMerged ? 'person-row--merged' : '',
-        detailOpen ? 'person-row--detail-open' : '',
+        'id-person-row',
+        isMerged ? 'id-person-row--merged' : '',
+        selected ? 'id-person-row--selected' : '',
       ].filter(Boolean).join(' ')}
       data-testid="subject-card"
       data-subject-id={subject.subject_id}
       data-has-name={summary.hasName ? 'true' : 'false'}
       data-merged={isMerged ? 'true' : 'false'}
+      data-selected={selected ? 'true' : 'false'}
     >
-      <div className="person-row__main">
-        <span className="person-avatar" aria-hidden="true">
-          {Array.from(summary.displayName)[0]}
+      <button
+        type="button"
+        className="id-person-row__trigger"
+        aria-pressed={selected}
+        aria-label={`查看${summary.displayName}的档案`}
+        onClick={() => onSelect(subject.subject_id)}
+        data-testid="detail-open"
+      >
+        <span
+          className={isMerged ? 'id-avatar id-avatar--muted' : 'id-avatar'}
+          aria-hidden="true"
+        >
+          {initial}
         </span>
 
-        <div className="person-row__identity">
-          <div className="person-row__name-line">
+        <span className="id-person-row__body">
+          <span className="id-person-row__top">
             <strong
-              className={summary.hasName ? 'person-row__name' : 'person-row__name person-row__name--unset'}
+              className={summary.hasName ? 'id-person-row__name' : 'id-person-row__name id-person-row__name--unset'}
               data-testid="person-name"
             >
               {summary.displayName}
             </strong>
-            {isMerged ? (
-              <span className="badge badge--muted" data-testid="merged-badge">
-                {mergedIntoName ? `已并入${mergedIntoName}` : '已并入另一个人'}
-              </span>
-            ) : mergedMemberCount > 0 ? (
-              /*
-               * 这里必须说清「身份」与「账号」是两件事。
-               *
-               * 一个被并入的身份可能挂着好几个号（QQ + OneBot + qqbot）。原来写
-               * 「已并入 N 个号」，而 N 数的是身份记录——一个身份两个号时显示
-               * 「已并入 1 个号」，详情里却能列出两个账号，两处直接打架
-               * （验收实测：badge「已并入 1 个号」/ 身份 1 / 账号 2）。
-               *
-               * 两个数相等时只说一次（`1 个身份 · 1 个账号` 有一半是废话），
-               * 不等时两个都写——那正是"并入的东西比看上去多"的时候。
-               */
-              <span className="badge badge--muted" data-testid="merged-members-badge">
-                {mergedMemberAccountCount === mergedMemberCount
-                  ? `已并入 ${mergedMemberCount} 个身份`
-                  : `已并入 ${mergedMemberCount} 个身份 · ${mergedMemberAccountCount} 个账号`}
-              </span>
-            ) : null}
-            {summary.accountCount > 0 && summary.hasUnverified ? (
-              <span className="badge badge--warn" data-testid="unverified-badge">有未验证</span>
-            ) : null}
-            {subject.trust_level === 'owner' ? (
-              <span className="badge">{TRUST_LABELS.owner}</span>
-            ) : null}
-          </div>
+            <span className={trustToneClass(subject.trust_level)}>
+              {trustLabel(subject.trust_level)}
+            </span>
+          </span>
 
-          <div className="person-row__meta">
+          {isMerged || mergedMemberCount > 0 || (summary.accountCount > 0 && summary.hasUnverified) ? (
+            <span className="id-person-row__badges">
+              {isMerged ? (
+                <span className="badge badge--muted" data-testid="merged-badge">
+                  {mergedIntoName ? `已并入${mergedIntoName}` : `并入 ${subject.merged_into}`}
+                </span>
+              ) : mergedMemberCount > 0 ? (
+                <span className="badge badge--muted" data-testid="merged-members-badge">
+                  {mergedMembersLabel(mergedMemberCount, mergedMemberAccountCount)}
+                </span>
+              ) : null}
+              {summary.accountCount > 0 && summary.hasUnverified ? (
+                <span className="badge badge--warn" data-testid="unverified-badge">有未验证</span>
+              ) : null}
+            </span>
+          ) : null}
+
+          <span className="id-person-row__meta">
             {summary.accountCount === 0 ? (
-              <span className="person-row__platforms person-row__platforms--empty" data-testid="no-accounts">
+              <span className="id-person-row__empty" data-testid="no-accounts">
                 没有绑定账号
               </span>
             ) : (
-              <span className="person-row__platforms" data-testid="person-platforms">
+              <span className="id-person-row__platforms" data-testid="person-platforms">
                 {platforms.map((entry) => (
-                  <span className="platform-chip" key={entry.platform}>
+                  <span className="platform-chip platform-chip--compact" key={entry.platform}>
                     <span className="platform-chip__name">{entry.platform}</span>
                     <span className="platform-chip__count" aria-label={`${entry.accounts} 个账号`}>
                       {entry.accounts}
                     </span>
                   </span>
                 ))}
+                {firstTail && hints.length === 0 ? (
+                  <span className="id-person-row__tail">{firstTail}</span>
+                ) : null}
               </span>
             )}
             {hints.length > 0 ? (
-              <span className="person-row__hint" data-testid="same-name-hint">
+              <span className="id-person-row__hint" data-testid="same-name-hint">
                 同名区分：{hints.join(' / ')}
               </span>
             ) : null}
-          </div>
-        </div>
-
-        <div className="person-row__actions">
-          {/*
-           * 改名只对**保留的一方**开放：已合并的记录改名会被服务端拒绝（409），
-           * 界面不该给一个必然会失败的按钮。所以这里不是"禁用"，而是不渲染。
-           */}
-          {subject.can_rename !== false ? (
-            <button
-              type="button"
-              className="button button--small"
-              disabled={busy}
-              onClick={() => onRename(subject)}
-              data-testid="rename-open"
-            >
-              <PencilIcon /> 改名
-            </button>
-          ) : null}
-          {isMerged ? (
-            <button
-              type="button"
-              className="button button--small"
-              disabled={busy}
-              onClick={() => onUnmerge(subject)}
-              data-testid="unmerge-button"
-            >
-              拆开
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="button button--small"
-              disabled={busy}
-              onClick={() => onMerge(subject)}
-              data-testid="merge-open"
-            >
-              合并…
-            </button>
-          )}
-          <button
-            type="button"
-            className="button button--small"
-            aria-expanded={detailOpen}
-            aria-label={`${detailOpen ? '收起' : '查看'}${summary.displayName}的详情`}
-            onClick={() => onOpenDetail(subject.subject_id)}
-            data-testid="detail-open"
-          >
-            {detailOpen ? '收起' : '详情'}
-          </button>
-        </div>
-      </div>
-
-      {detailOpen ? <SubjectDetail key={subject.subject_id} subjectId={subject.subject_id} /> : null}
+          </span>
+        </span>
+      </button>
     </div>
   );
 }
 
 export function IdentityPage({ onBack }: IdentityPageProps) {
+  const initialDeepLink = useMemo(() => readInitialDeepLink(), []);
   const [subjects, setSubjects] = useState<SubjectRow[]>([]);
   const [loading, setLoading] = useState(true);
   /** 「加载更多」单独一个 loading：不能把整页打回"加载中…"（那会让列表跳走）。 */
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<ExplainedError | null>(null);
-  /** 操作反馈：{语气, 文本}。保存/合并/拆开都要有**真实结果**，不是"操作成功"四个字。 */
-  const [notice, setNotice] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null);
+  /** 操作反馈：{语气, 文本, 记忆页核对查询词}。 */
+  const [notice, setNotice] = useState<IdentityNotice | null>(null);
   const [busy, setBusy] = useState(false);
   const [total, setTotal] = useState(0);
   const [hasMore, setHasMore] = useState(false);
-  const [search, setSearch] = useState('');
+  const [search, setSearch] = useState(initialDeepLink.query);
   const [appliedSearch, setAppliedSearch] = useState('');
+  const [rosterFilter, setRosterFilter] = useState<RosterFilter>('all');
+  const [selectedId, setSelectedId] = useState<string | null>(initialDeepLink.subjectId);
+  const [dossierTab, setDossierTab] = useState<DossierTab>('accounts');
   /** 正在改名的自然人；`null` = 没有在改名。 */
   const [rename, setRename] = useState<{ subjectId: string; name: string } | null>(null);
   const [renameBusy, setRenameBusy] = useState(false);
@@ -299,29 +291,39 @@ export function IdentityPage({ onBack }: IdentityPageProps) {
   const [mergeSource, setMergeSource] = useState<MergeParty | null>(null);
   const [mergeTarget, setMergeTarget] = useState<MergeParty | null>(null);
   const [mergeError, setMergeError] = useState<ExplainedError | null>(null);
-  const [detailFor, setDetailFor] = useState<string | null>(null);
-  /**
-   * 关闭弹层后要回到的那条记录。
-   *
-   * 弹层关闭时列表可能已经重排（合并会改变分组），所以记的是**主体 id**，
-   * 不是滚动位置或行号——id 在重排后仍然指向同一个人。
-   */
+  /** 关闭弹层后要回到的那条记录（按 subject_id 定位，不受列表重排影响）。 */
   const [returnTo, setReturnTo] = useState<string | null>(null);
 
-  const load = useCallback(async (query: string) => {
+  const load = useCallback(async (
+    query: string,
+    options: { preferredSubjectId?: string | null; fallbackSearchSubject?: boolean } = {},
+  ) => {
     setLoading(true);
     setError(null);
     setMergeSource(null);
     setMergeTarget(null);
     setMergeError(null);
-    setDetailFor(null);
     setRename(null);
     try {
-      const data = await api.subjects({ limit: SUBJECTS_PAGE_SIZE, offset: 0, q: query });
+      let data = await api.subjects({ limit: SUBJECTS_PAGE_SIZE, offset: 0, q: query });
+      const preferred = options.preferredSubjectId ?? null;
+      if (
+        options.fallbackSearchSubject
+        && preferred
+        && !query
+        && !data.subjects.some((row) => row.subject_id === preferred)
+      ) {
+        const direct = await api.subjects({ limit: SUBJECTS_PAGE_SIZE, offset: 0, q: preferred });
+        if (direct.subjects.some((row) => row.subject_id === preferred)) {
+          data = direct;
+          setSearch(preferred);
+        }
+      }
       setSubjects(data.subjects);
       setTotal(data.total);
       setHasMore(data.has_more);
       setAppliedSearch(data.q ?? '');
+      setSelectedId((current) => pickInitialSelection(data.subjects, preferred, current));
     } catch (err) {
       setError(explainError(err));
     } finally {
@@ -330,39 +332,21 @@ export function IdentityPage({ onBack }: IdentityPageProps) {
   }, []);
 
   useEffect(() => {
-    void load('');
-  }, [load]);
+    void load(initialDeepLink.query, {
+      preferredSubjectId: initialDeepLink.subjectId,
+      fallbackSearchSubject: Boolean(initialDeepLink.subjectId),
+    });
+  }, [initialDeepLink.query, initialDeepLink.subjectId, load]);
 
-  /**
-   * 关闭弹层/详情后把视线带回原记录。
-   *
-   * 用 `data-subject-id` 定位而不是"第几行"：合并会把被并入的记录折进目标，
-   * 行号会变，id 不会。找不到（比如改名后被搜索条件筛掉了）就什么都不做——
-   * 硬滚到某一行比不滚更让人困惑。
-   *
-   * ## 焦点为什么给按钮，而不是给行
-   *
-   * 行是一个 `<div>`，`div.focus()` 是**空操作**——它没有 `tabindex`，也不在
-   * tab 序列里。早先这里写的就是 `element.focus?.()`，看起来有"回到原记录"
-   * 的意图，实测焦点仍留在弹层关闭前的那个按钮上（探针读到 `activeElement`
-   * 是 `detail-open`，且 `data-subject-id` 为 null）。
-   *
-   * 两个选择：
-   * - 给行加 `tabindex="-1"`：可聚焦，但对读屏用户多出一个语义为空的停靠点；
-   * - 把焦点交给**该行自己的身份入口**（`detail-open` 按钮）：它就是"这一行
-   *   是谁"的可聚焦代表，键盘用户按回车能立刻回到详情，语义不丢。
-   *
-   * 选后者。滚动仍落在行上（`block: 'nearest'`），所以"视线回到原记录"与
-   * "键盘回到原记录"指的是同一个地方。
-   */
+  /** 关闭弹层后把视线与焦点带回原记录。 */
   useEffect(() => {
     if (!returnTo) return;
-    const selector = `[data-subject-id="${CSS.escape(returnTo)}"]`;
+    const selector = `[data-testid="subject-card"][data-subject-id="${CSS.escape(returnTo)}"]`;
     const row = document.querySelector<HTMLElement>(selector);
     if (row) {
-      row.scrollIntoView({ block: 'nearest' });
+      row.scrollIntoView({ block: 'center', behavior: 'instant' });
       const focusTarget = row.querySelector<HTMLElement>('[data-testid="detail-open"]');
-      focusTarget?.focus();
+      focusTarget?.focus({ preventScroll: true });
     }
     setReturnTo(null);
   }, [returnTo, subjects]);
@@ -376,8 +360,6 @@ export function IdentityPage({ onBack }: IdentityPageProps) {
         offset: subjects.length,
         q: appliedSearch,
       });
-      // 去重：翻页期间有人在群里说话会插入新行，纯 offset 可能让同一个人
-      // 出现在两页里。宁可少一条也不要 React 因重复 key 崩。
       setSubjects((prev) => {
         const seen = new Set(prev.map((row) => row.subject_id));
         return [...prev, ...data.subjects.filter((row) => !seen.has(row.subject_id))];
@@ -396,18 +378,26 @@ export function IdentityPage({ onBack }: IdentityPageProps) {
     void load(search.trim());
   };
 
+  const openRename = (person: SubjectRow) => {
+    setMergeSource(null);
+    setNotice(null);
+    setRenameError(null);
+    setRename({ subjectId: person.subject_id, name: person.display_name ?? '' });
+  };
+
   const saveName = async (event: FormEvent) => {
     event.preventDefault();
     if (!rename || !rename.name.trim() || renameBusy) return;
     setRenameBusy(true);
     setNotice(null);
     const subjectId = rename.subjectId;
+    const nextName = rename.name.trim();
     try {
-      await api.renameSubject(subjectId, rename.name.trim());
-      setNotice({ tone: 'ok', text: `姓名已保存为「${rename.name.trim()}」。` });
+      await api.renameSubject(subjectId, nextName);
+      setNotice({ tone: 'ok', text: `姓名已保存为「${nextName}」。` });
       setRenameError(null);
       setRename(null);
-      await load(appliedSearch);
+      await load(appliedSearch, { preferredSubjectId: subjectId });
       setReturnTo(subjectId);
     } catch (err) {
       // 失败留在弹层里（`rename` 不清空）：关掉再报错，用户会以为已经存了。
@@ -415,6 +405,18 @@ export function IdentityPage({ onBack }: IdentityPageProps) {
     } finally {
       setRenameBusy(false);
     }
+  };
+
+  const openMerge = (person: SubjectRow) => {
+    setRename(null);
+    setMergeError(null);
+    setMergeTarget(null);
+    setMergeSource({
+      subjectId: person.subject_id,
+      displayName: (person.display_name ?? '').trim(),
+      accounts: person.accounts ?? [],
+      trustLevel: person.trust_level,
+    });
   };
 
   const merge = async () => {
@@ -426,16 +428,18 @@ export function IdentityPage({ onBack }: IdentityPageProps) {
         source_id: mergeSource.subjectId,
         target_id: mergeTarget.subjectId,
       });
+      const targetLabel = mergeTarget.displayName || '未命名';
       setNotice({
         tone: 'ok',
         text: result.moved === 0
-          ? `已把「${mergeSource.displayName || '未命名'}」认成「${mergeTarget.displayName || '未命名'}」。数据没有搬动，随时可以拆开。`
+          ? `已把「${mergeSource.displayName || '未命名'}」认成「${targetLabel}」。数据没有搬动，随时可以拆开。`
           : `已合并，但有 ${result.moved} 条数据被搬动了——这不该发生，请检查实现。`,
+        memoryQuery: mergeTarget.displayName || mergeTarget.subjectId,
       });
       const targetId = mergeTarget.subjectId;
       setMergeSource(null);
       setMergeTarget(null);
-      await load(appliedSearch);
+      await load(appliedSearch, { preferredSubjectId: targetId });
       setReturnTo(targetId);
     } catch (err) {
       // 失败**留在面板里**：关掉面板再报错，用户会以为已经合并了。
@@ -450,13 +454,15 @@ export function IdentityPage({ onBack }: IdentityPageProps) {
     setNotice(null);
     try {
       const result = await api.unmergeSubject(source.subject_id);
+      const sourceName = (source.display_name ?? '').trim();
       setNotice({
         tone: 'ok',
         text: result.restored_memories > 0
-          ? `已拆开「${(source.display_name ?? '').trim() || '未命名记录'}」，并把合并期间写的 ${result.restored_memories} 条记忆归还原主。`
-          : `已拆开「${(source.display_name ?? '').trim() || '未命名记录'}」。`,
+          ? `已拆开「${sourceName || '未命名记录'}」，并把合并期间写的 ${result.restored_memories} 条记忆归还原主。`
+          : `已拆开「${sourceName || '未命名记录'}」。`,
+        memoryQuery: sourceName || source.subject_id,
       });
-      await load(appliedSearch);
+      await load(appliedSearch, { preferredSubjectId: source.subject_id });
       setReturnTo(source.subject_id);
     } catch (err) {
       setNotice({ tone: 'error', text: explainError(err).reason });
@@ -465,50 +471,89 @@ export function IdentityPage({ onBack }: IdentityPageProps) {
     }
   };
 
+  const subjectsById = useMemo(
+    () => new Map(subjects.map((row) => [row.subject_id, row])),
+    [subjects],
+  );
+
+  const filterCounts = useMemo(() => {
+    let trusted = 0;
+    let merged = 0;
+    for (const row of subjects) {
+      if (row.trust_level === 'owner' || row.trust_level === 'known') trusted += 1;
+      if (row.merged_into || (row.merged_member_count ?? 0) > 0) merged += 1;
+    }
+    return { all: subjects.length, trusted, merged };
+  }, [subjects]);
+
   /*
-   * 一页的 subject 分成三类：
-   *
-   * - `standalone`：独立的人（`merged_into === null`）；
-   * - `mergedHere`：已并入本页某个人的记录（能在本页解析到目标姓名）；
-   * - `orphans`：已并入本页之外的人（目标不在这一页，连名字都拿不到）。
-   *
-   * 第三类单独成块，是因为它**不能**被悄悄混进列表：用户需要看见它、也能拆开它。
+   * 全量未合并主体仍传给 CandidateSearch 作为初始候选；
+   * 通讯录左栏则按当前快捷筛选芯片切分成 standalone / mergedHere / orphans 三段。
    */
-  const { standalone, mergedHere, orphans } = useMemo(() => {
-    const byId = new Map(subjects.map((row) => [row.subject_id, row]));
+  const allStandalone = useMemo(
+    () => subjects.filter((row) => !row.merged_into),
+    [subjects],
+  );
+
+  const { standalone, mergedHere, orphans, visibleCount } = useMemo(() => {
     const standaloneRows: SubjectRow[] = [];
     const mergedRows: Array<{ row: SubjectRow; targetName: string }> = [];
     const orphanRows: SubjectRow[] = [];
     for (const row of subjects) {
+      if (!matchesRosterFilter(row, rosterFilter)) continue;
       if (!row.merged_into) {
         standaloneRows.push(row);
         continue;
       }
-      const target = byId.get(row.merged_into);
+      const target = subjectsById.get(row.merged_into);
       if (target) {
         mergedRows.push({ row, targetName: (target.display_name ?? '').trim() || '未命名' });
       } else {
         orphanRows.push(row);
       }
     }
-    return { standalone: standaloneRows, mergedHere: mergedRows, orphans: orphanRows };
-  }, [subjects]);
+    return {
+      standalone: standaloneRows,
+      mergedHere: mergedRows,
+      orphans: orphanRows,
+      visibleCount: standaloneRows.length + mergedRows.length + orphanRows.length,
+    };
+  }, [subjects, subjectsById, rosterFilter]);
+
+  const handleFilterChange = (nextFilter: RosterFilter) => {
+    setRosterFilter(nextFilter);
+    const matching = subjects.filter((row) => matchesRosterFilter(row, nextFilter));
+    if (matching.length > 0 && (!selectedId || !matching.some((row) => row.subject_id === selectedId))) {
+      const firstStandalone = matching.find((row) => !row.merged_into);
+      setSelectedId(firstStandalone?.subject_id ?? matching[0]?.subject_id ?? null);
+    }
+  };
+
+  const selectedSubject = useMemo(() => {
+    if (selectedId && subjectsById.has(selectedId)) {
+      return subjectsById.get(selectedId) ?? null;
+    }
+    return standalone[0] ?? mergedHere[0]?.row ?? orphans[0] ?? subjects[0] ?? null;
+  }, [selectedId, subjectsById, standalone, mergedHere, orphans, subjects]);
+
+  const selectedMergedIntoName = useMemo(() => {
+    if (!selectedSubject?.merged_into) return null;
+    const target = subjectsById.get(selectedSubject.merged_into);
+    return target ? ((target.display_name ?? '').trim() || '未命名') : null;
+  }, [selectedSubject, subjectsById]);
+
+  const selectedSummary = useMemo(
+    () => (selectedSubject ? summarizeSubject(selectedSubject) : null),
+    [selectedSubject],
+  );
+
+  const openSubjectMemory = (person: SubjectRow) => {
+    navigate(memoryHrefFor(person.display_name, person.subject_id));
+  };
 
   const noneAtAll = !loading && !error && subjects.length === 0;
   const nothingMatched = noneAtAll && appliedSearch !== '';
-
-  const openMerge = (person: SubjectRow) => {
-    setRename(null);
-    setDetailFor(null);
-    setMergeError(null);
-    setMergeTarget(null);
-    setMergeSource({
-      subjectId: person.subject_id,
-      displayName: (person.display_name ?? '').trim(),
-      accounts: person.accounts ?? [],
-      trustLevel: person.trust_level,
-    });
-  };
+  const filteredOut = !loading && !error && subjects.length > 0 && visibleCount === 0;
 
   return (
     <section className="page identity-page">
@@ -528,37 +573,6 @@ export function IdentityPage({ onBack }: IdentityPageProps) {
         ) : null}
       </header>
 
-      {/* 搜索在**服务端**做（`q`）：只在当前页里过滤会把"人在第 3 页"说成"没这个人"。 */}
-      <form className="identity-search" onSubmit={submitSearch} role="search">
-        <input
-          className="input input--small"
-          type="search"
-          value={search}
-          placeholder="搜姓名、ID 或账号"
-          aria-label="搜姓名、ID 或账号"
-          onChange={(event) => setSearch(event.target.value)}
-          data-testid="subjects-search"
-        />
-        <button type="submit" className="button button--small" disabled={loading}>
-          搜索
-        </button>
-        {appliedSearch ? (
-          <button
-            type="button"
-            className="button button--small"
-            onClick={() => {
-              setSearch('');
-              void load('');
-            }}
-            data-testid="search-clear"
-          >
-            清除
-          </button>
-        ) : null}
-      </form>
-
-      {loading ? <p className="page__hint" data-testid="subjects-loading">加载中…</p> : null}
-
       {error ? (
         <div className="banner banner--error" role="alert">
           <AlertIcon />
@@ -566,7 +580,7 @@ export function IdentityPage({ onBack }: IdentityPageProps) {
             <strong>{error.reason}</strong>
             {error.hint ? <div className="banner__detail">{error.hint}</div> : null}
           </div>
-          <button type="button" className="button button--small" onClick={() => void load(appliedSearch)}>
+          <button type="button" className="btn" onClick={() => void load(appliedSearch)}>
             <RefreshIcon /> 重试
           </button>
         </div>
@@ -574,164 +588,342 @@ export function IdentityPage({ onBack }: IdentityPageProps) {
 
       {notice ? (
         <div
-          className={notice.tone === 'ok' ? 'banner banner--ok' : 'banner banner--error'}
+          className={notice.tone === 'ok' ? 'banner banner--ok id-notice' : 'banner banner--error id-notice'}
           role={notice.tone === 'ok' ? 'status' : 'alert'}
           data-testid="identity-message"
         >
-          {notice.text}
-        </div>
-      ) : null}
-
-      {noneAtAll ? (
-        <p className="page__hint" data-testid="subjects-empty">
-          {nothingMatched
-            ? `没有匹配「${appliedSearch}」的人。`
-            : '还没有认识任何人。群里见到新账号时会自动建档。'}
-        </p>
-      ) : null}
-
-      {standalone.length > 0 ? (
-        <div className="identity-list" data-testid="person-list">
-          {standalone.map((subject) => (
-            <PersonRow
-              key={subject.subject_id}
-              subject={subject}
-              mergedMemberCount={subject.merged_member_count ?? 0}
-              mergedMemberAccountCount={subject.merged_member_account_count ?? 0}
-              mergedIntoName={null}
-              sameNameRows={subjects}
-              busy={busy || renameBusy}
-              onRename={(person) => {
-                setMergeSource(null);
-                setDetailFor(null);
-                setNotice(null);
-                setRenameError(null);
-                setRename({ subjectId: person.subject_id, name: person.display_name ?? '' });
-              }}
-              onMerge={openMerge}
-              onUnmerge={(source) => void unmerge(source)}
-              onOpenDetail={(subjectId) => {
-                setMergeSource(null);
-                setRename(null);
-                if (detailFor === subjectId) {
-                  setDetailFor(null);
-                  setReturnTo(subjectId);
-                } else {
-                  setDetailFor(subjectId);
-                }
-              }}
-              detailOpen={detailFor === subject.subject_id}
-            />
-          ))}
-        </div>
-      ) : null}
-
-      {mergedHere.length > 0 ? (
-        <section className="identity-merged" aria-label="已并入的身份">
-          <h2 className="identity-section-title">已并入 <span>{mergedHere.length}</span></h2>
-          <div className="identity-list">
-            {mergedHere.map(({ row, targetName }) => (
-              <PersonRow
-                key={row.subject_id}
-                subject={row}
-                mergedMemberCount={0}
-                mergedMemberAccountCount={0}
-                mergedIntoName={targetName}
-                sameNameRows={subjects}
-                busy={busy || renameBusy}
-                onRename={() => undefined}
-                onMerge={() => undefined}
-                onUnmerge={(source) => void unmerge(source)}
-                onOpenDetail={(subjectId) => {
-                  setMergeSource(null);
-                  setRename(null);
-                  setDetailFor(detailFor === subjectId ? null : subjectId);
-                  if (detailFor === subjectId) setReturnTo(subjectId);
-                }}
-                detailOpen={detailFor === row.subject_id}
-              />
-            ))}
-          </div>
-        </section>
-      ) : null}
-
-      {/*
-        * 「目标不在本次结果里」的记录。
-        *
-        * 早期文案写的是"找不到目标"——**那是假的**：目标存在，只是没落在这次
-        * 结果集里（比如按这个人的账号搜索时，只命中了他自己）。把"不在这一页"
-        * 说成"找不到"，会让人以为数据坏了，进而去点"拆开"做无谓的修复。
-        *
-        * 所以这里只说事实：并入了谁（id 照实给），以及为什么没在列表里合到
-        * 那个目标下面。拆开仍然保留——那是独立于"找不找得到目标"的操作。
-        */}
-      {orphans.length > 0 ? (
-        <section className="identity-orphans" aria-label="目标不在本次结果中的并入记录">
-          <h2 className="identity-section-title">已并入 <span>{orphans.length}</span></h2>
-          <p className="page__hint">
-            目标这次没有出现在结果里。按目标姓名或账号搜索就能看到它，或在这里直接拆开。
-          </p>
-          <ul className="identity-orphans__list">
-            {orphans.map((row) => {
-              const summary = summarizeSubject(row);
-              return (
-                <li
-                  key={row.subject_id}
-                  className="identity-orphans__row"
-                  data-testid="subject-card"
-                  data-subject-id={row.subject_id}
-                  data-merged="true"
-                >
-                  <span className="identity-orphans__name" data-testid="person-name">
-                    {summary.displayName}
-                  </span>
-                  <span className="page__hint" data-testid="merged-badge">
-                    并入 {row.merged_into}
-                  </span>
-                  <button
-                    type="button"
-                    className="button button--small"
-                    disabled={busy}
-                    onClick={() => void unmerge(row)}
-                    data-testid="unmerge-button"
-                  >
-                    拆开
-                  </button>
-                  <button
-                    type="button"
-                    className="button button--small"
-                    aria-label={`查看${summary.displayName}的详情`}
-                    onClick={() => setDetailFor(detailFor === row.subject_id ? null : row.subject_id)}
-                    data-testid="detail-open"
-                  >
-                    详情
-                  </button>
-                </li>
-              );
-            })}
-          </ul>
-        </section>
-      ) : null}
-
-      {subjects.length > 0 ? (
-        <div className="identity-more">
-          {hasMore ? (
+          <span className="id-notice__text">{notice.text}</span>
+          {notice.tone === 'ok' && notice.memoryQuery ? (
             <button
               type="button"
-              className="button button--small"
-              disabled={loadingMore || busy}
-              onClick={() => void loadMore()}
-              data-testid="load-more"
+              className="btn id-notice__action"
+              onClick={() => navigate(memoryHrefFor(notice.memoryQuery))}
+              data-testid="notice-check-memory"
             >
-              {loadingMore ? '加载中…' : '加载更多'}
+              去记忆页核对归属 →
             </button>
-          ) : (
-            <span className="page__hint" data-testid="no-more">没有更多了</span>
-          )}
+          ) : null}
         </div>
       ) : null}
 
-      {/* 改名：行内展开会挤掉姓名本身，所以放在弹层里——但关闭后回到原记录。 */}
+      <div className="id-layout">
+        {/* -------------------------------------------- 左栏：书房通讯录名册 */}
+        <aside className="id-roster" aria-label="联系人名册">
+          {/* 搜索在**服务端**做（`q`）：只在当前页里过滤会把"人在第 3 页"说成"没这个人"。 */}
+          <form className="identity-search" onSubmit={submitSearch} role="search">
+            <input
+              className="input input--small"
+              type="search"
+              value={search}
+              placeholder="搜姓名、ID 或账号"
+              aria-label="搜姓名、ID 或账号"
+              onChange={(event) => setSearch(event.target.value)}
+              data-testid="subjects-search"
+            />
+            <button type="submit" className="btn id-search__submit" disabled={loading}>
+              搜索
+            </button>
+            {appliedSearch ? (
+              <button
+                type="button"
+                className="btn btn--ghost id-search__clear"
+                onClick={() => {
+                  setSearch('');
+                  void load('');
+                }}
+                data-testid="search-clear"
+              >
+                清除
+              </button>
+            ) : null}
+          </form>
+
+          <div className="id-filter-chips" role="group" aria-label="快速筛选">
+            {(
+              [
+                ['all', '全部', filterCounts.all],
+                ['trusted', '主人与认识', filterCounts.trusted],
+                ['merged', '已合并', filterCounts.merged],
+              ] as const
+            ).map(([key, label, count]) => {
+              const active = rosterFilter === key;
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  className={active ? 'id-filter-chip id-filter-chip--active' : 'id-filter-chip'}
+                  aria-pressed={active}
+                  onClick={() => handleFilterChange(key)}
+                  data-testid={`roster-filter-${key}`}
+                >
+                  <span>{label}</span>
+                  {subjects.length > 0 ? <span className="id-filter-chip__count">{count}</span> : null}
+                </button>
+              );
+            })}
+          </div>
+
+          {loading ? <p className="page__hint id-roster__hint" data-testid="subjects-loading">加载中…</p> : null}
+
+          {noneAtAll ? (
+            <p className="page__hint id-roster__hint" data-testid="subjects-empty">
+              {nothingMatched
+                ? `没有匹配「${appliedSearch}」的人。`
+                : '还没有认识任何人。群里见到新账号时会自动建档。'}
+            </p>
+          ) : null}
+
+          {filteredOut ? (
+            <div className="id-roster__empty-filter">
+              <p className="page__hint">当前筛选条件下没有已加载的联系人。</p>
+              <button
+                type="button"
+                className="btn btn--ghost"
+                onClick={() => handleFilterChange('all')}
+              >
+                查看全部
+              </button>
+            </div>
+          ) : null}
+
+          {standalone.length > 0 ? (
+            <div className="identity-list id-roster__list" data-testid="person-list">
+              {standalone.map((subject) => (
+                <RosterPersonRow
+                  key={subject.subject_id}
+                  subject={subject}
+                  mergedMemberCount={subject.merged_member_count ?? 0}
+                  mergedMemberAccountCount={subject.merged_member_account_count ?? 0}
+                  mergedIntoName={null}
+                  sameNameRows={subjects}
+                  selected={selectedSubject?.subject_id === subject.subject_id}
+                  onSelect={(subjectId) => setSelectedId(subjectId)}
+                />
+              ))}
+            </div>
+          ) : null}
+
+          {mergedHere.length > 0 ? (
+            <section className="identity-merged" aria-label="已并入的身份">
+              <h2 className="identity-section-title">已并入 <span>{mergedHere.length}</span></h2>
+              <div className="identity-list id-roster__list">
+                {mergedHere.map(({ row, targetName }) => (
+                  <RosterPersonRow
+                    key={row.subject_id}
+                    subject={row}
+                    mergedMemberCount={0}
+                    mergedMemberAccountCount={0}
+                    mergedIntoName={targetName}
+                    sameNameRows={subjects}
+                    selected={selectedSubject?.subject_id === row.subject_id}
+                    onSelect={(subjectId) => setSelectedId(subjectId)}
+                  />
+                ))}
+              </div>
+            </section>
+          ) : null}
+
+          {orphans.length > 0 ? (
+            <section className="identity-orphans" aria-label="目标不在本次结果中的并入记录">
+              <h2 className="identity-section-title">已并入 <span>{orphans.length}</span></h2>
+              <p className="page__hint">
+                目标这次没有出现在结果里。按目标姓名或账号搜索就能看到它，或在这里直接拆开。
+              </p>
+              <div className="identity-list id-roster__list">
+                {orphans.map((row) => (
+                  <RosterPersonRow
+                    key={row.subject_id}
+                    subject={row}
+                    mergedMemberCount={0}
+                    mergedMemberAccountCount={0}
+                    mergedIntoName={null}
+                    sameNameRows={subjects}
+                    selected={selectedSubject?.subject_id === row.subject_id}
+                    onSelect={(subjectId) => setSelectedId(subjectId)}
+                  />
+                ))}
+              </div>
+            </section>
+          ) : null}
+
+          {subjects.length > 0 ? (
+            <div className="identity-more">
+              {hasMore ? (
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={loadingMore || busy}
+                  onClick={() => void loadMore()}
+                  data-testid="load-more"
+                >
+                  {loadingMore ? '加载中…' : '加载更多'}
+                </button>
+              ) : (
+                <span className="page__hint" data-testid="no-more">没有更多了</span>
+              )}
+            </div>
+          ) : null}
+        </aside>
+
+        {/* -------------------------------------------- 右栏：统一人物档案卡 */}
+        <div className="id-dossier-pane">
+          {selectedSubject && selectedSummary ? (
+            <article
+              className="id-dossier"
+              data-testid="subject-dossier"
+              data-subject-id={selectedSubject.subject_id}
+            >
+              <header className="id-dossier__head">
+                <div className="id-dossier__identity">
+                  <span
+                    className={selectedSubject.merged_into ? 'id-avatar id-avatar--lg id-avatar--muted' : 'id-avatar id-avatar--lg'}
+                    aria-hidden="true"
+                  >
+                    {Array.from(selectedSummary.displayName)[0] ?? '?'}
+                  </span>
+
+                  <div className="id-dossier__title-wrap">
+                    <div className="id-dossier__name-line">
+                      <h2
+                        className={selectedSummary.hasName ? 'id-dossier__name' : 'id-dossier__name id-dossier__name--unset'}
+                        data-testid="dossier-name"
+                      >
+                        {selectedSummary.displayName}
+                      </h2>
+                      <span className={trustToneClass(selectedSubject.trust_level)}>
+                        {trustLabel(selectedSubject.trust_level)}
+                      </span>
+                      {selectedSubject.merged_into ? (
+                        <span className="badge badge--muted">
+                          {selectedMergedIntoName
+                            ? `已并入${selectedMergedIntoName}`
+                            : `已并入 ${selectedSubject.merged_into}`}
+                        </span>
+                      ) : (selectedSubject.merged_member_count ?? 0) > 0 ? (
+                        <span className="badge badge--muted">
+                          {mergedMembersLabel(
+                            selectedSubject.merged_member_count ?? 0,
+                            selectedSubject.merged_member_account_count ?? 0,
+                          )}
+                        </span>
+                      ) : null}
+                      {selectedSummary.accountCount > 0 && selectedSummary.hasUnverified ? (
+                        <span className="badge badge--warn">有未验证</span>
+                      ) : null}
+                    </div>
+
+                    <div className="id-dossier__meta">
+                      {selectedSummary.accountCount === 0 ? (
+                        <span className="page__hint">没有绑定账号</span>
+                      ) : (
+                        <>
+                          <span className="id-dossier__account-count">
+                            {selectedSummary.accountCount} 个账号
+                          </span>
+                          <span className="id-dossier__platforms">
+                            {selectedSummary.platforms.map((entry) => (
+                              <span className="platform-chip" key={entry.platform}>
+                                <span className="platform-chip__name">{entry.platform}</span>
+                                <span className="platform-chip__count" aria-label={`${entry.accounts} 个账号`}>
+                                  {entry.accounts}
+                                </span>
+                              </span>
+                            ))}
+                          </span>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="id-dossier__actions">
+                  {/* 改名只对保留的一方开放：已合并的记录改名会被服务端拒绝（409）。 */}
+                  {selectedSubject.can_rename !== false ? (
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={busy || renameBusy}
+                      onClick={() => openRename(selectedSubject)}
+                      data-testid="rename-open"
+                    >
+                      <PencilIcon /> 改名
+                    </button>
+                  ) : null}
+                  {selectedSubject.merged_into ? (
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={busy || renameBusy}
+                      onClick={() => void unmerge(selectedSubject)}
+                      data-testid="unmerge-button"
+                    >
+                      拆开合并
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={busy || renameBusy}
+                      onClick={() => openMerge(selectedSubject)}
+                      data-testid="merge-open"
+                    >
+                      合并到别人
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn--primary"
+                    onClick={() => openSubjectMemory(selectedSubject)}
+                    data-testid="open-memory-link"
+                  >
+                    在记忆页查看 →
+                  </button>
+                </div>
+              </header>
+
+              <div className="id-dossier__tabs">
+                <div className="mem-tabs" role="tablist" aria-label="人物档案分区">
+                  {DOSSIER_TABS.map(({ id, label }) => {
+                    const active = dossierTab === id;
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        role="tab"
+                        aria-selected={active}
+                        className={active ? 'mem-tab mem-tab--active' : 'mem-tab'}
+                        onClick={() => setDossierTab(id)}
+                        data-testid={`dossier-tab-${id}`}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="id-dossier__body">
+                <SubjectDetail
+                  key={selectedSubject.subject_id}
+                  subjectId={selectedSubject.subject_id}
+                  activeTab={dossierTab}
+                  onOpenMemory={() => openSubjectMemory(selectedSubject)}
+                />
+              </div>
+            </article>
+          ) : (
+            <div className="id-dossier id-dossier--empty" data-testid="subject-dossier-empty">
+              <p className="page__hint">
+                {loading
+                  ? '正在读取联系人档案…'
+                  : '从左侧选择一位联系人，查看关联账号、关系事件与可见记忆。'}
+              </p>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* 改名：放弹层里，关闭后回到原记录。 */}
       {rename ? (
         <dialog
           className="rename-dialog"
@@ -774,7 +966,7 @@ export function IdentityPage({ onBack }: IdentityPageProps) {
             <div className="rename-dialog__actions">
               <button
                 type="button"
-                className="button button--small"
+                className="btn"
                 disabled={renameBusy}
                 onClick={() => {
                   setReturnTo(rename.subjectId);
@@ -785,7 +977,7 @@ export function IdentityPage({ onBack }: IdentityPageProps) {
               </button>
               <button
                 type="submit"
-                className="button button--small"
+                className="btn btn--primary"
                 disabled={renameBusy || !rename.name.trim()}
                 data-testid="rename-save"
               >
@@ -814,7 +1006,7 @@ export function IdentityPage({ onBack }: IdentityPageProps) {
             sourceId={mergeSource.subjectId}
             selected={mergeTarget}
             onSelect={setMergeTarget}
-            initialCandidates={standalone}
+            initialCandidates={allStandalone}
             disabled={busy}
           />
         </MergeConfirmDialog>

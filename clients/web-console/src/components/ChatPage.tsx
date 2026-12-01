@@ -2,7 +2,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api';
 import { formatDuration } from '../format';
 import { navigate, routePath, useLocationHref } from '../route';
-import type { UserInfo } from '../types';
+import type {
+  LivingStateResponse,
+  SelfCanonRecord,
+  UnsentDraftRecord,
+  UserInfo,
+} from '../types';
 import { useChat, type UiMessage } from '../useChat';
 import { Composer } from './Composer';
 import { WindowPolicy } from './WindowPolicy';
@@ -147,6 +152,16 @@ export function ChatPage({
   const [voiceCallOpen, setVoiceCallOpen] = useState(false);
   /** 标题栏的外部键（窗口键/会话 id）按需展开，默认不占阅读宽度。 */
   const [detailsOpen, setDetailsOpen] = useState(false);
+  /**
+   * 「Ling 的第一视角」观察面板（仅 owner 可用）：
+   * 把她此刻的内在状态、最新一轮看到的上下文快照入口、她说过的自述台账与
+   * 想过却没发出口的草稿放在一起，回答「她看到了什么、说了什么、咽回去了什么」。
+   */
+  const [povOpen, setPovOpen] = useState(false);
+  const [povLoading, setPovLoading] = useState(false);
+  const [povState, setPovState] = useState<LivingStateResponse | null>(null);
+  const [povCanon, setPovCanon] = useState<SelfCanonRecord[]>([]);
+  const [povDrafts, setPovDrafts] = useState<UnsentDraftRecord[]>([]);
   const listRef = useRef<HTMLDivElement | null>(null);
   const stickToBottom = useRef(true);
   /**
@@ -175,6 +190,33 @@ export function ChatPage({
   const promptScrollRef = useRef<number | null>(null);
   /** 只有 owner 能看完整提示词；后端对其他人一律 404，入口也就不出现。 */
   const promptEnabled = canOpenPromptSnapshot(user.role);
+
+  const loadPov = useCallback(async () => {
+    if (!promptEnabled) return;
+    setPovLoading(true);
+    const [stateRes, canonRes, draftsRes] = await Promise.allSettled([
+      api.livingState(),
+      api.livingSelfCanon(),
+      api.livingUnsentDrafts(),
+    ]);
+    if (stateRes.status === 'fulfilled') setPovState(stateRes.value);
+    if (canonRes.status === 'fulfilled') setPovCanon(canonRes.value.entries ?? []);
+    if (draftsRes.status === 'fulfilled') setPovDrafts(draftsRes.value.drafts ?? []);
+    setPovLoading(false);
+  }, [promptEnabled]);
+
+  useEffect(() => {
+    if (!povOpen || !promptEnabled) return;
+    void loadPov();
+  }, [povOpen, promptEnabled, loadPov, chat.messages.length]);
+
+  const latestActorMessage = useMemo<UiMessage | null>(() => {
+    for (let i = chat.messages.length - 1; i >= 0; i -= 1) {
+      const m = chat.messages[i];
+      if (m && m.role === 'actor') return m;
+    }
+    return null;
+  }, [chat.messages]);
 
   const session = chat.sessions.find((item) => item.session_id === chat.currentId) ?? null;
   const canEditPolicy = user.role === 'owner' && session !== null && !session.archived;
@@ -438,6 +480,17 @@ export function ChatPage({
           )}
 
           <div className="chat-titlebar__actions">
+            {promptEnabled ? (
+              <button
+                type="button"
+                className={`ghost-button${povOpen ? ' chat-pov-btn--active' : ''}`}
+                data-testid="chat-pov-toggle"
+                aria-expanded={povOpen}
+                onClick={() => setPovOpen((current) => !current)}
+              >
+                她的视角{povOpen ? ' ▾' : ' ▸'}
+              </button>
+            ) : null}
             {session && !session.archived ? (
               <button
                 type="button"
@@ -514,6 +567,105 @@ export function ChatPage({
           数据属性放在滚动容器上而不是 `.chat-main`：只让消息区让位，
           标题栏与输入框仍占满整宽。
         */}
+        {promptEnabled && povOpen ? (
+          <section className="chat-pov" data-testid="chat-pov-panel" aria-label="Ling 的第一视角">
+            <div className="chat-pov__col">
+              <div className="chat-pov__head">
+                <strong>此刻状态</strong>
+                <button
+                  type="button"
+                  className="chat-pov__refresh"
+                  disabled={povLoading}
+                  onClick={() => void loadPov()}
+                >
+                  {povLoading ? '同步中…' : '刷新'}
+                </button>
+              </div>
+              {povState ? (
+                <div className="chat-pov__body">
+                  <div className="chat-pov__chips">
+                    <span className="chat-pov__pill">{povState.mood_label || '平静'}</span>
+                    <span className="chat-pov__pill">
+                      社交电量 {Math.round(povState.social_battery * 100)}%
+                    </span>
+                  </div>
+                  {povState.current_obsessions?.length ? (
+                    <p className="chat-pov__note">
+                      心头惦记：{povState.current_obsessions.slice(0, 2).map((o) => o.topic).join(' · ')}
+                    </p>
+                  ) : (
+                    <p className="chat-pov__note">此刻没有额外分心的念头，正专注看着当前对话。</p>
+                  )}
+                </div>
+              ) : (
+                <p className="chat-pov__note">{povLoading ? '正在读取她的此刻状态…' : '暂未读取到动态状态。'}</p>
+              )}
+            </div>
+
+            <div className="chat-pov__col">
+              <div className="chat-pov__head">
+                <strong>我刚才看到了什么</strong>
+                {latestActorMessage ? (
+                  <button
+                    type="button"
+                    className="chat-pov__link"
+                    data-testid="chat-pov-open-prompt"
+                    onClick={(event) => togglePrompt(latestActorMessage, event.currentTarget)}
+                  >
+                    查看完整视野 →
+                  </button>
+                ) : null}
+              </div>
+              <div className="chat-pov__chips">
+                <span className="chat-pov__pill">
+                  {heading?.badge ? `${heading.badge}窗口` : '当前窗口'}
+                </span>
+                <span className="chat-pov__pill">
+                  {variant === 'group' ? '仅公开记忆（不泄私聊）' : '私聊视野（含私聊隔离记忆）'}
+                </span>
+              </div>
+              {latestActorMessage ? (
+                <p className="chat-pov__quote">
+                  「{latestActorMessage.text.trim().slice(0, 68)}
+                  {latestActorMessage.text.trim().length > 68 ? '…' : ''}」
+                </p>
+              ) : (
+                <p className="chat-pov__note">本会话还没有她的回复，发一句话后即可查看她的完整输入视野。</p>
+              )}
+              <p className="chat-pov__sub">
+                点「查看完整视野」可核对她这一轮看到的记忆召回、仅作语气参考与工具结果。
+              </p>
+            </div>
+
+            <div className="chat-pov__col">
+              <div className="chat-pov__head">
+                <strong>说过的与咽回去的</strong>
+                <span className="chat-pov__count">
+                  台账 {povCanon.length} · 草稿 {povDrafts.length}
+                </span>
+              </div>
+              {povDrafts.length > 0 ? (
+                <p className="chat-pov__draft">
+                  <span className="chat-pov__tag">未发草稿</span>
+                  {povDrafts[0]?.text.slice(0, 56)}
+                  {(povDrafts[0]?.text.length ?? 0) > 56 ? '…' : ''}
+                </p>
+              ) : null}
+              {povCanon.length > 0 ? (
+                <p className="chat-pov__note">
+                  <span className="chat-pov__tag">
+                    {povCanon[0]?.visibility === 'subject_private' ? '私聊自述' : '公开自述'}
+                  </span>
+                  {povCanon[0]?.statement.slice(0, 56)}
+                  {(povCanon[0]?.statement.length ?? 0) > 56 ? '…' : ''}
+                </p>
+              ) : povDrafts.length === 0 ? (
+                <p className="chat-pov__note">暂无未发草稿或近期自述记录。</p>
+              ) : null}
+            </div>
+          </section>
+        ) : null}
+
         {targetMessageId && chat.currentId ? (
           <div className="chat-locate-bar" role="status" data-testid="chat-locate-bar">
             <span>

@@ -8,6 +8,9 @@ import './nav.css';
 // 语音消息（SP03）：播放控件与「语音标签 + 文字」的样式。只作用于
 // `.voice-message*` 自己的类，不覆写别处，所以放在最后没有顺序风险。
 import './voice.css';
+import { initTheme } from './theme';
+
+initTheme();
 
 const container = document.getElementById('root');
 if (!container) {

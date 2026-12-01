@@ -1,18 +1,20 @@
 /**
- * 关系页样式。
+ * 关系页样式 —— Layout 1（书房通讯录双栏工作台 / Scheme A Warm Editorial）。
  *
- * 布局承担解释，不靠辅助文案：
+ * 视觉语言：
+ * - 页面暖纸底 `#f5f2ec`（`--paper`），卡片与名册抬升面 `#fcfaf6`（`--paper-elevated`）
+ * - 极细暖灰线 `rgba(58, 52, 42, 0.11)`（`--line-hairline`）
+ * - 鼠尾草橄榄绿点缀 `#6a7258`（`--accent`）
  *
- * - **姓名一列**：字号最大、最先被读到，这是用户带着来的信息。
- * - **平台徽标一行**：平台名 + 账号数，靠形状（小圆角块 + 数字角标）表达
- *   "他在这几个平台上各有一个号"，不需要再写一句「平台账号：」。
- * - **操作收在行尾**：改名 / 合并 / 详情三个动词并列，不抢姓名的位置。
- * - **并入记录缩进一行**：缩进本身就说明"这些是上面那个人的号"，
- *   所以只写账号概况 + 拆开按钮，不重复写一遍「已合并」。
+ * 布局结构：
+ * - 桌面端（> 900px）：左栏 320px 通讯录名册 + 右栏 1fr 统一人物档案卡
+ * - 窄屏（<= 900px）：自然堆叠为单栏，保持 375px 下零横向溢出
  */
 
 .identity-page {
   gap: 16px;
+  padding-left: max(28px, calc((100% - 1120px) / 2));
+  padding-right: max(28px, calc((100% - 1120px) / 2));
 }
 
 .identity-heading {
@@ -29,237 +31,476 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* 操作反馈条（含合并/拆开后的「去记忆页核对归属 →」入口） */
+.id-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+}
+
+.id-notice__text {
+  flex: 1 1 240px;
+  min-width: 0;
+}
+
+.id-notice__action {
+  flex: none;
+  min-height: 32px;
+  padding: 5px 12px;
+  font-size: 12.5px;
+}
+
+/* ------------------------------------------------------------ 双栏主布局 */
+
+.id-layout {
+  display: grid;
+  grid-template-columns: 320px minmax(0, 1fr);
+  gap: 20px;
+  align-items: start;
+  min-width: 0;
+}
+
+/* ------------------------------------------------------------ 左栏：通讯录名册 */
+
+.id-roster {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  padding: 14px;
+  border: 1px solid var(--line-hairline, rgba(58, 52, 42, 0.11));
+  border-radius: var(--radius-lg);
+  background: var(--paper-elevated, #fcfaf6);
+  box-shadow: var(--shadow-card);
+}
+
 .identity-page .identity-search {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   margin: 0;
-  padding: 10px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-md);
-  background: var(--paper-raised);
+  min-width: 0;
 }
 
 .identity-page .identity-search input {
-  flex: 1 1 200px;
-  min-height: 38px;
+  flex: 1 1 140px;
+  min-width: 0;
+  min-height: 36px;
+  padding: 6px 10px;
+  border: 1px solid rgba(58, 52, 42, 0.16);
+  border-radius: 9px;
+  background: var(--paper);
+  font-size: 13px;
 }
 
-/* ------------------------------------------------------------ 自然人列表 */
+.identity-page .identity-search input:focus {
+  background: var(--paper-elevated, #fcfaf6);
+  border-color: var(--accent, #6a7258);
+}
+
+.id-search__submit,
+.id-search__clear {
+  min-height: 36px;
+  padding: 6px 11px;
+  font-size: 12.5px;
+}
+
+/* 快捷筛选芯片 */
+.id-filter-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.id-filter-chip {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 30px;
+  padding: 4px 10px;
+  border: 1px solid var(--line-hairline, rgba(58, 52, 42, 0.11));
+  border-radius: 999px;
+  background: var(--paper);
+  color: var(--ink-soft);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.3;
+  cursor: pointer;
+  transition:
+    background 0.15s ease,
+    border-color 0.15s ease,
+    color 0.15s ease;
+}
+
+.id-filter-chip:hover {
+  background: #ede8df;
+  color: var(--ink);
+}
+
+.id-filter-chip--active,
+.id-filter-chip--active:hover {
+  background: var(--accent, #6a7258);
+  border-color: var(--accent, #6a7258);
+  color: #fcfaf6;
+}
+
+.id-filter-chip__count {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.78;
+}
+
+.id-roster__hint {
+  margin: 4px 2px;
+}
+
+.id-roster__empty-filter {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 10px 4px;
+}
+
+.id-roster__empty-filter .page__hint {
+  margin: 0;
+}
 
 /*
- * `overflow: hidden` 只用来把圆角裁在子行背景上，**不能让列表变成滚动容器**：
- * 它是 `.page`（flex 列）的子项，一旦给了确定的可用高度，最后几行会被裁掉，
- * 而 `scrollIntoView` 仍能滚到"被裁掉的位置"，让人以为一切正常。
- *
- * 所以纵向必须 `visible`，让列表随内容增高、由 `.page` 负责滚动。
+ * 列表容器保持 `overflow-y: visible`，避免被父级 flex 压缩裁切末行。
  */
 .identity-list {
   display: flex;
   flex-direction: column;
   flex-shrink: 0;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-lg);
-  background: var(--paper-raised);
+  border: 1px solid var(--line-hairline, rgba(58, 52, 42, 0.11));
+  border-radius: var(--radius-md);
+  background: var(--paper-elevated, #fcfaf6);
   overflow-x: hidden;
   overflow-y: visible;
 }
 
-.person-row {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 14px 16px;
-  border-bottom: 1px solid var(--line);
+.id-roster__list {
+  background: var(--paper);
+}
+
+/* ------------------------------------------------------------ 紧凑自然人条目 */
+
+.id-person-row {
+  border-bottom: 1px solid var(--line-hairline, rgba(58, 52, 42, 0.11));
   min-width: 0;
 }
 
-.person-row:last-child {
+.id-person-row:last-child {
   border-bottom: 0;
 }
 
-.person-row--detail-open {
-  background: var(--paper-sunken);
-}
-
-.person-row__main {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 12px;
+.id-person-row__trigger {
+  appearance: none;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  width: 100%;
+  padding: 11px 12px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
   min-width: 0;
+  transition: background 0.14s ease, box-shadow 0.14s ease;
 }
 
-.person-avatar {
-  display: inline-grid;
-  place-items: center;
-  width: 38px;
-  height: 38px;
-  border-radius: 12px;
-  background: var(--accent-soft);
-  color: var(--accent);
-  font-size: 16px;
-  font-weight: 600;
-  flex: 0 0 38px;
+.id-person-row__trigger:hover {
+  background: rgba(106, 114, 88, 0.06);
 }
 
-.person-row__identity {
+.id-person-row--selected .id-person-row__trigger {
+  background: var(--paper-elevated, #fcfaf6);
+  box-shadow: inset 3px 0 0 var(--accent, #6a7258);
+}
+
+.id-person-row--merged .id-person-row__trigger {
+  background: rgba(239, 233, 222, 0.55);
+}
+
+.id-person-row--merged.id-person-row--selected .id-person-row__trigger {
+  background: var(--paper-elevated, #fcfaf6);
+  box-shadow: inset 3px 0 0 var(--accent, #6a7258);
+}
+
+.id-person-row__body {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 4px;
+  flex: 1 1 auto;
   min-width: 0;
 }
 
-.person-row__name-line {
+.id-person-row__top {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   min-width: 0;
 }
 
-.person-row__name {
-  font-size: 16px;
+.id-person-row__name {
+  font-size: 14.5px;
+  font-weight: 600;
   line-height: 1.3;
+  color: var(--ink);
   overflow-wrap: anywhere;
 }
 
-.person-row__name--unset {
+.id-person-row__name--unset {
   color: var(--ink-faint);
   font-weight: 500;
 }
 
-.person-row__meta {
+.id-person-row--merged .id-person-row__name {
+  font-weight: 500;
+  color: var(--ink-soft);
+}
+
+.id-person-row__badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+}
+
+.id-person-row__meta {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px 12px;
+  gap: 4px 8px;
   min-width: 0;
 }
 
-.person-row__platforms {
+.id-person-row__platforms {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  align-items: center;
+  gap: 5px;
   min-width: 0;
 }
 
-.person-row__platforms--empty {
-  font-size: 12px;
+.id-person-row__tail {
+  font-size: 11.5px;
+  color: var(--ink-faint);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.id-person-row__empty,
+.id-person-row__hint {
+  font-size: 11.5px;
+  color: var(--ink-faint);
+  overflow-wrap: anywhere;
+}
+
+/* ------------------------------------------------------------ 暖色圆形首字头像 */
+
+.id-avatar {
+  display: inline-grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  flex: 0 0 34px;
+  border-radius: 999px;
+  background: var(--accent-soft, #e7e6d6);
+  border: 1px solid rgba(106, 114, 88, 0.22);
+  color: var(--accent, #6a7258);
+  font-family: var(--font-serif);
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.id-avatar--lg {
+  width: 52px;
+  height: 52px;
+  flex: 0 0 52px;
+  font-size: 22px;
+}
+
+.id-avatar--muted {
+  background: var(--paper-sunken, #efe9de);
+  border-color: var(--line-hairline, rgba(58, 52, 42, 0.11));
   color: var(--ink-faint);
 }
+
+/* ------------------------------------------------------------ 信任等级胶囊 */
+
+.id-trust-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.id-trust-pill--owner {
+  background: rgba(106, 114, 88, 0.15);
+  color: #4d553e;
+  border: 1px solid rgba(106, 114, 88, 0.28);
+}
+
+.id-trust-pill--known {
+  background: #f1ebe0;
+  color: var(--ink-soft);
+  border: 1px solid var(--line-hairline, rgba(58, 52, 42, 0.11));
+}
+
+.id-trust-pill--stranger {
+  background: transparent;
+  color: var(--ink-faint);
+  border: 1px solid var(--line-hairline, rgba(58, 52, 42, 0.11));
+}
+
+/* ------------------------------------------------------------ 平台徽标 */
 
 .platform-chip {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   padding: 2px 4px 2px 8px;
-  border: 1px solid var(--line-strong);
+  border: 1px solid var(--line-hairline, rgba(58, 52, 42, 0.11));
   border-radius: 999px;
-  background: var(--paper);
+  background: var(--paper-elevated, #fcfaf6);
   font-size: 12px;
   color: var(--ink-soft);
   max-width: 100%;
+}
+
+.platform-chip--compact {
+  padding: 1px 3px 1px 7px;
+  font-size: 11px;
 }
 
 .platform-chip__name {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 14ch;
+  max-width: 12ch;
 }
 
 .platform-chip__count {
   display: inline-grid;
   place-items: center;
-  min-width: 18px;
-  height: 18px;
-  padding: 0 5px;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 4px;
   border-radius: 999px;
-  background: var(--accent-soft);
-  color: var(--accent);
-  font-size: 11px;
+  background: var(--accent-soft, #e7e6d6);
+  color: var(--accent, #6a7258);
+  font-size: 10.5px;
   font-variant-numeric: tabular-nums;
   font-weight: 600;
 }
 
-.person-row__hint {
-  font-size: 12px;
-  color: var(--ink-faint);
-  overflow-wrap: anywhere;
-}
-
-.person-row__actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  justify-content: flex-end;
-}
-
-.person-row__actions .button {
-  min-height: 34px;
-}
-
-/*
- * 「已并入」那一段：成员记录自己占一行，缩进与底色说明"这些是别人的号"，
- * 不需要再加一句「以下为已并入的记录」。
- */
-.identity-merged {
+/* 已并入 / 孤儿段落 */
+.identity-merged,
+.identity-orphans {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  min-width: 0;
+}
+
+.identity-orphans {
+  padding: 10px;
+  border: 1px solid var(--line-hairline, rgba(58, 52, 42, 0.11));
+  border-radius: var(--radius-md);
+  background: var(--paper-sunken, #efe9de);
+}
+
+.identity-orphans .page__hint {
+  margin: 0;
+  font-size: 12px;
 }
 
 .identity-section-title {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   margin: 0;
-  font-size: 14px;
-}
-
-.identity-section-title span {
-  font-size: 12px;
-  color: var(--ink-faint);
-  font-weight: 400;
-}
-
-.identity-merged .person-row {
-  background: var(--paper-sunken);
-}
-
-.identity-merged .person-avatar {
-  background: var(--paper);
-  color: var(--ink-faint);
-}
-
-.identity-merged .person-row__name {
-  font-weight: 500;
+  font-size: 12.5px;
+  font-weight: 600;
   color: var(--ink-soft);
 }
 
-/* 已并入目标不在本页：单独一块，说明为什么它们没被折进任何人。 */
-.identity-orphans {
+.identity-section-title span {
+  font-size: 11.5px;
+  color: var(--ink-faint);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+
+.identity-more {
+  display: flex;
+  justify-content: center;
+  padding-top: 2px;
+}
+
+/* ------------------------------------------------------------ 右栏：统一人物档案卡 */
+
+.id-dossier-pane {
+  min-width: 0;
+}
+
+.id-dossier {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border: 1px solid var(--line-hairline, rgba(58, 52, 42, 0.11));
+  border-radius: var(--radius-lg);
+  background: var(--paper-elevated, #fcfaf6);
+  box-shadow: var(--shadow-card);
+  overflow: hidden;
+}
+
+.id-dossier--empty {
+  align-items: center;
+  justify-content: center;
+  min-height: 260px;
+  padding: 32px 24px;
+  text-align: center;
+}
+
+.id-dossier__head {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 22px 24px 18px;
+  border-bottom: 1px solid var(--line-hairline, rgba(58, 52, 42, 0.11));
+  background: linear-gradient(180deg, #fcfaf6 0%, #f8f5ee 100%);
+}
+
+.id-dossier__identity {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  min-width: 0;
+}
+
+.id-dossier__title-wrap {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 14px 16px;
-  border: 1px solid var(--line-strong);
-  border-radius: var(--radius-md);
-  background: var(--paper-sunken);
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
-.identity-orphans__list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.identity-orphans__row {
+.id-dossier__name-line {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -267,18 +508,162 @@
   min-width: 0;
 }
 
-.identity-orphans__name {
+.id-dossier__name {
+  margin: 0;
+  font-family: var(--font-serif);
+  font-size: 23px;
+  font-weight: 600;
+  line-height: 1.25;
+  letter-spacing: 0.01em;
+  color: var(--ink);
   overflow-wrap: anywhere;
 }
 
-.identity-orphans__row .button {
+.id-dossier__name--unset {
+  color: var(--ink-faint);
+}
+
+.id-dossier__meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  min-width: 0;
+}
+
+.id-dossier__account-count {
+  font-size: 12.5px;
+  color: var(--ink-soft);
+  font-variant-numeric: tabular-nums;
+}
+
+.id-dossier__platforms {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.id-dossier__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.id-dossier__actions .btn--primary {
   margin-left: auto;
 }
 
-.identity-more {
+.id-dossier__tabs {
+  padding: 14px 24px 0;
+  background: var(--paper-elevated, #fcfaf6);
+}
+
+.id-dossier__body {
+  padding: 16px 24px 24px;
+  min-width: 0;
+}
+
+/* ------------------------------------------------------------ 详情内容（兼容全量 & 分段） */
+
+.identity-detail {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+  min-width: 0;
+  padding: 14px;
+  border-radius: var(--radius-md);
+  background: var(--paper);
+  border: 1px solid var(--line-hairline, rgba(58, 52, 42, 0.11));
+}
+
+.identity-detail--tabbed {
+  grid-template-columns: minmax(0, 1fr);
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.identity-detail__section {
+  min-width: 0;
+}
+
+.identity-detail__section-head {
   display: flex;
-  justify-content: center;
-  padding: 4px 0;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.identity-detail__section-head h3 {
+  margin: 0;
+}
+
+.identity-detail__memory-link {
+  min-height: 30px;
+  padding: 4px 10px;
+  font-size: 12.5px;
+  color: var(--accent, #6a7258);
+}
+
+.identity-detail__section h3 {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 10px;
+  font-size: 13.5px;
+  color: var(--ink);
+}
+
+.identity-detail__count {
+  font-size: 11.5px;
+  color: var(--ink-faint);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+
+.identity-detail__section .page__hint {
+  margin: 0 0 10px;
+}
+
+.identity-detail__row,
+.identity-detail__memory {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  margin: 0 0 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line-hairline, rgba(58, 52, 42, 0.11));
+  background: var(--paper);
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+
+.identity-detail__row code {
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  color: var(--ink);
+}
+
+.identity-detail__memory {
+  display: block;
+}
+
+.identity-detail__memory p {
+  margin: 0 0 6px;
+  white-space: pre-wrap;
+  line-height: 1.65;
+}
+
+.identity-detail__error {
+  color: var(--danger);
+  font-size: 12.5px;
 }
 
 /* ------------------------------------------------------------ 弹层 */
@@ -291,7 +676,7 @@
   padding: 20px;
   border: 1px solid var(--line-strong);
   border-radius: var(--radius-lg);
-  background: var(--paper-raised);
+  background: var(--paper-elevated, #fcfaf6);
   box-shadow: var(--shadow-soft);
   color: var(--ink);
 }
@@ -322,15 +707,15 @@
   flex-direction: column;
   gap: 8px;
   padding: 12px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-hairline, rgba(58, 52, 42, 0.11));
   border-radius: var(--radius-md);
   background: var(--paper);
   min-width: 0;
 }
 
 .merge-dialog__party--target {
-  border-color: var(--accent);
-  background: var(--accent-soft);
+  border-color: var(--accent, #6a7258);
+  background: var(--accent-soft, #e7e6d6);
 }
 
 .merge-dialog__party header {
@@ -371,9 +756,9 @@
 }
 
 .merge-dialog__platform {
-  padding: 1px 6px;
+  padding: 1px 7px;
   border-radius: 999px;
-  background: var(--paper-sunken);
+  background: var(--paper-sunken, #efe9de);
   color: var(--ink-soft);
   font-size: 11px;
 }
@@ -423,7 +808,7 @@
   gap: 8px;
   margin-bottom: 14px;
   padding-top: 12px;
-  border-top: 1px solid var(--line);
+  border-top: 1px solid var(--line-hairline, rgba(58, 52, 42, 0.11));
   min-width: 0;
 }
 
@@ -456,7 +841,7 @@
   gap: 2px 10px;
   width: 100%;
   padding: 8px 10px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-hairline, rgba(58, 52, 42, 0.11));
   border-radius: var(--radius-sm);
   background: var(--paper);
   text-align: left;
@@ -469,9 +854,9 @@
 }
 
 .merge-candidates__option--selected {
-  border-color: var(--accent);
-  background: var(--accent-soft);
-  box-shadow: inset 3px 0 var(--accent);
+  border-color: var(--accent, #6a7258);
+  background: var(--accent-soft, #e7e6d6);
+  box-shadow: inset 3px 0 var(--accent, #6a7258);
 }
 
 .merge-candidates__name {
@@ -501,106 +886,61 @@
   color: var(--ink-soft);
 }
 
-/* ------------------------------------------------------------ 详情 */
+/* ------------------------------------------------------------ 响应式：<= 900px 单栏堆叠 */
 
-.identity-detail {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 16px;
-  min-width: 0;
-  padding: 14px;
-  border-radius: var(--radius-md);
-  background: var(--paper);
-  border: 1px solid var(--line);
+@media (max-width: 900px) {
+  .identity-page {
+    padding-left: 16px;
+    padding-right: 16px;
+  }
+
+  .id-layout {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 16px;
+  }
+
+  .id-dossier__head {
+    padding: 18px 16px 16px;
+  }
+
+  .id-dossier__tabs {
+    padding: 12px 16px 0;
+  }
+
+  .id-dossier__body {
+    padding: 14px 16px 18px;
+  }
+
+  .id-dossier__actions .btn--primary {
+    margin-left: 0;
+  }
+
+  .identity-detail {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
-.identity-detail__section {
-  min-width: 0;
-}
-
-.identity-detail__section h3 {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin: 0 0 10px;
-  font-size: 13px;
-}
-
-.identity-detail__count {
-  font-size: 11px;
-  color: var(--ink-faint);
-  font-weight: 400;
-  font-variant-numeric: tabular-nums;
-}
-
-.identity-detail__section .page__hint {
-  margin: 0 0 8px;
-}
-
-.identity-detail__row,
-.identity-detail__memory {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin: 0 0 12px;
-  overflow-wrap: anywhere;
-  font-size: 13px;
-}
-
-.identity-detail__row code {
-  overflow-wrap: anywhere;
-  font-size: 12px;
-}
-
-.identity-detail__memory {
-  display: block;
-}
-
-.identity-detail__memory p {
-  margin: 0 0 4px;
-  white-space: pre-wrap;
-}
-
-.identity-detail__error {
-  color: var(--danger);
-  font-size: 12px;
-}
-
-/* ------------------------------------------------------------ 窄屏 */
-
-@media (max-width: 800px) {
+@media (max-width: 640px) {
   .identity-heading {
     flex-direction: column;
     align-items: flex-start;
     gap: 2px;
   }
 
-  .person-row {
+  .id-roster {
     padding: 12px;
   }
 
-  /* 窄屏：姓名与操作分两行，操作占满一行方便点按。 */
-  .person-row__main {
-    grid-template-columns: auto minmax(0, 1fr);
-    gap: 10px;
-  }
-
-  .person-row__actions {
-    grid-column: 1 / -1;
-    justify-content: flex-start;
-  }
-
-  .person-row__actions .button,
-  .identity-search .button,
-  .identity-orphans__row .button,
-  .identity-more .button,
+  .id-dossier__actions .btn,
+  .identity-search .btn,
+  .identity-more .btn,
   .identity-detail .button,
   .identity-page .back-link {
     min-height: 44px;
     min-width: 44px;
   }
 
-  .person-row__actions .button {
+  .id-dossier__actions .btn {
     flex: 1 1 auto;
   }
 
@@ -616,7 +956,9 @@
   }
 
   .merge-dialog__actions .button,
-  .rename-dialog__actions .button {
+  .merge-dialog__actions .btn,
+  .rename-dialog__actions .button,
+  .rename-dialog__actions .btn {
     min-height: 44px;
     flex: 1 1 auto;
   }
@@ -633,9 +975,5 @@
 
   .merge-candidates__meta {
     white-space: normal;
-  }
-
-  .identity-detail {
-    grid-template-columns: minmax(0, 1fr);
   }
 }
