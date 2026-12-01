@@ -167,7 +167,7 @@
       ],
       "url": "https://github.com/qsbb/ling/releases/tag/v0.1.4"
     },
-    "0.2.0": {
+    "0.1.5": {
       "summary": "Web 控制台更新，新增外观切换和工具急停入口，改进关系、记忆与日志浏览",
       "items": [
         "控制台支持跟随系统、浅色和深色外观，更新角色、关系、记忆和设置页面",
@@ -176,7 +176,7 @@
         "日志可按事件名和关联 ID 搜索，关系档案分区按需读取，星图与总览减少重复查询",
         "修复表情包、天气、日记和创作响应接线，补齐部分写入校验"
       ],
-      "url": "https://github.com/qsbb/ling/releases/tag/v0.2.0"
+      "url": "https://github.com/qsbb/ling/releases/tag/v0.1.5"
     }
   }
 }
