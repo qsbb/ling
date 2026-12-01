@@ -921,6 +921,9 @@ class TurnCoordinator:
         reply_reference: ReplyReference | None = None,
         group_history: GroupHistoryAccess | None = None,
         user_sent_voice: bool = False,
+        # 私聊待看票据续跑时她看到这些消息的处境（"刚有空看手机，最早一条是
+        # 25 分钟前发的"）。只陈述事实，进上下文的 self_state 车道。
+        attention_note: str = "",
     ) -> asyncio.Queue[TurnStreamEvent | None]:
         queue: asyncio.Queue[TurnStreamEvent | None] = asyncio.Queue()
         token = StopToken()
@@ -943,6 +946,7 @@ class TurnCoordinator:
                 reply_reference=reply_reference,
                 group_history=group_history,
                 user_sent_voice=user_sent_voice,
+                attention_note=attention_note,
             ),
             name=f"turn:{turn_id}",
         )
@@ -989,6 +993,7 @@ class TurnCoordinator:
         reply_reference: ReplyReference | None = None,
         group_history: GroupHistoryAccess | None = None,
         user_sent_voice: bool = False,
+        attention_note: str = "",
     ) -> None:
         started_at = time.monotonic()
         settings = self._settings
@@ -1211,6 +1216,7 @@ class TurnCoordinator:
                     channel_capabilities=channel_capabilities,
                     group_history=group_history,
                     voice_help=voice_prompt,
+                    attention_note=attention_note,
                 ).compile(
                     subject_id=subject_id,
                     window_id=window_id,

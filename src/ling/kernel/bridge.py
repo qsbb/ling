@@ -245,6 +245,20 @@ class BridgeResult:
 
 
 @dataclass(frozen=True)
+class TicketResume:
+    """私聊待看票据到期后的续跑参数（见 `AttentionTicketRow`）。
+
+    ``message_ids`` 是这一段一起看的消息（按到达顺序，均仍可见、未读），
+    最后一个就是 ``handle(resume_message_id=...)`` 的那条。``note`` 是她看到
+    这些消息时的处境（"刚有空看手机，最早一条是 25 分钟前发的"），只陈述
+    事实、不规定语气——怎么回由人设决定。
+    """
+
+    message_ids: tuple[str, ...]
+    note: str = ""
+
+
+@dataclass(frozen=True)
 class ReplyDelivery:
     parts_sent: int
     parts_total: int
@@ -387,8 +401,15 @@ class InboundBridge:
         persona_id: str | None = None,
         actor_id: str = "actor_ling",
         settings: Settings | None = None,
+        # 本进程有没有在跑私聊待看票据循环（`kernel/attention_tickets_runtime`）。
+        # **没有循环就绝不把消息放进票据**——收下了却没人去看，等于丢消息。
+        attention_tickets: bool = False,
     ) -> None:
         self._settings = settings
+        self._attention_tickets = attention_tickets
+        # 票据续跑时这一段一起看的消息（最后一条之外的那些）。投递前的撤回
+        # 检查要覆盖它们：对方撤回了其中一条，基于它写的回复也不该再发。
+        self._merged_message_ids: tuple[str, ...] = ()
         self._session = session
         self._coordinator = coordinator
         self._connector = connector
@@ -414,7 +435,13 @@ class InboundBridge:
         *,
         resume_message_id: str | None = None,
         resume_window_id: str | None = None,
+        # 私聊待看票据到期后的续跑（与语音转写续跑共用 resume_* 两个参数）。
+        ticket: TicketResume | None = None,
     ) -> BridgeResult:
+        if ticket is not None:
+            self._merged_message_ids = tuple(
+                mid for mid in ticket.message_ids if mid != resume_message_id
+            )
         # 1) 身份：私聊只接受**已证明**的绑定（不猜）；群聊允许"只认识账号"。        #
         # 原来群里没走过绑定流程的人整条被拒——她只能听见已绑定的人说话，
         # 等于在有别人的群里是聋的。现在群里自动建 known 级 subject：
@@ -549,6 +576,14 @@ class InboundBridge:
         from ling.kernel.continuity_commands import read_command
 
         command = read_command(text) if window.channel in {"onebot", "qqbot"} else None
+        if ticket is not None:
+            # 票据续跑：这一段消息**一起看**。决策与生成读合并后的正文；
+            # 落库那一行保留它自己的原文（`display_text`），不被合并文本覆盖。
+            # 进票据的消息本来就不是控制命令（见 `_should_ticket`）。
+            command = None
+            text, display_text = await self._ticket_texts(
+                window.id, ticket.message_ids, resume_message_id, fallback=text
+            )
         # 连接器插入的媒体标记留在上下文里。判断用户写没写正文时只看可读文字。
         readable = _MEDIA_MARKERS.sub("", text).strip()
 
@@ -854,11 +889,30 @@ class InboundBridge:
                 media_note=media_note,
             )
 
+        # 3.5) 私聊待看票据：先收下、标未读，交给票据循环到点再一起看。
+        # 有空时只等对方把话说完（连发合并）；忙时等她瞄一眼通知或忙完。
+        if ticket is None and self._should_ticket(
+            is_group=is_group,
+            command=command,
+            resume_message_id=resume_message_id,
+            has_new_audio=has_new_audio,
+        ):
+            return await self._enter_ticket(
+                envelope,
+                window=window,
+                subject_id=subject_id,
+                text=text,
+                display_text=display_text,
+                media_ids=media_ids,
+                media_note=media_note,
+            )
+
         # 4) 接话决策：硬规则优先，模型只在弹性区间
         decision = await self._decide(
             window, text, subject_id, is_group,
             channel_mentioned=envelope.mentions_actor,
             replied_to_actor=replied_to_actor,
+            attention_note=ticket.note if ticket is not None else "",
         )
         if not decision.respond and (command is None or is_group):
             # **沉默不等于没看见。** 消息必须落库，否则她不会记得有人
@@ -876,8 +930,12 @@ class InboundBridge:
                 # 走到这里说明已经进过决策，属于"看见但不回"
                 attention_state="seen",
             )
-            if wake_source is None:
+            # 票据里的消息在收下时已经记过平台 id，信封是最后一条的，不能再写。
+            if wake_source is None and ticket is None:
                 await self._remember_platform_message_id(msg.message_id, envelope)
+            await self._settle_merged_inputs(
+                handled_as="ignored", handled_reason=decision.reason
+            )
             if command is None:
                 await self._note_continuity_input(window, msg, envelope, subject_id, readable)
             await self._enqueue_shared_arrangement(msg, envelope, subject_id, text, quoted_id)
@@ -985,14 +1043,18 @@ class InboundBridge:
         # 记下"这条入站消息的真实平台 id"：上下文要给模型看 `[msg_id:…]`，
         # 而 `messages` 表只有本地 id。映射写进 `idempotency_keys`
         # （scope=platform_msgid，key=本地消息 id）——不新增表、不改迁移。
-        if wake_source is None:
+        if wake_source is None and ticket is None:
             await self._remember_platform_message_id(user_row.message_id, envelope)
             input_platform_id = self._platform_message_id(envelope)
         else:
+            # 反向唤醒 / 票据续跑：当前这条早已落库并记过平台 id，按本地 id 查回。
+            # 票据里最后一条可能已被撤回而改回到前一条，信封里的平台 id 不可信。
+            source_id = wake_source.id if wake_source is not None else user_row.message_id
             input_platform_id = await self._session.scalar(select(IdempotencyKey.result_ref).where(
                 IdempotencyKey.scope == PLATFORM_MESSAGE_ID_SCOPE,
-                IdempotencyKey.key == wake_source.id,
+                IdempotencyKey.key == source_id,
             ))
+        await self._settle_merged_inputs(handled_as="replied", handled_reason=decision.reason)
         if command is None:
             await self._note_continuity_input(window, user_row, envelope, subject_id, readable)
         await self._enqueue_shared_arrangement(user_row, envelope, subject_id, text, quoted_id)
@@ -1048,7 +1110,11 @@ class InboundBridge:
             current_message_platform_id=input_platform_id,
             reply_reference=reply_reference,
             group_history=await self._group_history_access(window, envelope.window_ref),
-            user_sent_voice=has_new_audio or (resume_message_id is not None and wake_source is None),
+            # resume 且不是反向唤醒 = 语音转写续跑；票据续跑不是语音。
+            user_sent_voice=has_new_audio or (
+                resume_message_id is not None and wake_source is None and ticket is None
+            ),
+            attention_note=ticket.note if ticket is not None else "",
         )
         reply_text = turn_result.text
         if turn_result.silent and not turn_result.timed_out:
@@ -1929,6 +1995,203 @@ class InboundBridge:
         return window, True
 
 
+    # ------------------------------------------------------------ 私聊待看票据
+
+    def _should_ticket(
+        self,
+        *,
+        is_group: bool,
+        command: object,
+        resume_message_id: str | None,
+        has_new_audio: bool,
+    ) -> bool:
+        """这条私聊消息要不要先进待看票据（连发合并 / 有空才回）。
+
+        只收**新到的、普通的**私聊文字消息：群聊有自己的注意力轮询；控制命令
+        要立即生效；语音走转写作业（转写完成后的续跑会自行判断有没有更晚的
+        消息）；续跑本身绝不再进票据。没有票据循环的进程一律不进。
+        """
+        if (
+            not self._attention_tickets
+            or is_group
+            or self._observe_only
+            or command is not None
+            or resume_message_id is not None
+            or has_new_audio
+        ):
+            return False
+        channel = str(getattr(self._connector, "connector_id", "") or "").split(".", 1)[0]
+        if channel not in _TICKET_CHANNELS:
+            return False
+        snapshot = self._runtime_snapshot
+        if snapshot is None:
+            return False
+        return bool(getattr(snapshot.config.dialogue, "inbound_merge_enabled", False))
+
+    async def _current_availability(self):  # noqa: ANN202
+        """她此刻有没有空看手机。读不到按"有空"处理——**不猜她在忙**。"""
+        from ling.domains.attention.availability import FREE, read_availability
+        from ling.domains.presence.service import PresenceService
+
+        try:
+            presence = PresenceService(self._session, actor_id=self._actor_id)
+            view = await presence.view()
+            scene = await presence.scene()
+        except Exception as exc:  # noqa: BLE001 - 状态读不到不能阻断收消息
+            logger.info("有空度读取失败，按有空处理: %s", type(exc).__name__)
+            return FREE
+        return read_availability(
+            presence_availability=view.availability,
+            scene_state=scene.state,
+            scene_activity_id=scene.activity_id,
+            scene_expired=scene.expired,
+        )
+
+    async def _enter_ticket(
+        self,
+        envelope: InteractionEnvelope,
+        *,
+        window: Window,
+        subject_id: str,
+        text: str,
+        display_text: str,
+        media_ids: list[str],
+        media_note: str | None,
+    ) -> BridgeResult:
+        """收下这条私聊消息、标未读、登记进窗口的待看票据，然后立即返回。
+
+        立即返回很关键：OneBot 的 WebSocket 是**逐帧串行**处理的
+        （`ws_client.run` 里 `await self.handle_raw(raw)`），在这里等待会让
+        下一条消息根本读不进来，合并也就无从谈起。
+        """
+        from ling.domains.attention.tickets import note_inbound
+        from ling.infra.models import utcnow
+
+        conversation = ConversationService(
+            self._session, actor_id=self._actor_id, persona_id=self._persona_id
+        )
+        row = await conversation.adopt_input(
+            None, window.id,
+            role="user",
+            text=display_text,
+            attention_state="unseen",
+            sender_subject_id=subject_id,
+        )
+        # 撤回要靠平台 id 找到本地那行；续跑时也按本地 id 查回平台 id。
+        await self._remember_platform_message_id(row.message_id, envelope)
+        availability = await self._current_availability()
+        snapshot = self._runtime_snapshot
+        reply_when_available = bool(
+            snapshot is not None
+            and getattr(snapshot.config.dialogue, "reply_when_available", False)
+        )
+        # 媒体在上面已经登记过证据；续跑只需要文字段（不重复登记媒体）。
+        stored = envelope.model_copy(update={
+            "parts": [part for part in envelope.parts if part.modality.value == "text"],
+        })
+        trusted = (
+            {"scope": self._trusted_instance_key[0], "instance_id": self._trusted_instance_key[1]}
+            if self._trusted_instance_key is not None else None
+        )
+        moment = utcnow()
+        noted = await note_inbound(
+            self._session,
+            actor_id=self._actor_id,
+            window_id=window.id,
+            subject_id=subject_id,
+            message_id=row.message_id,
+            envelope=stored.model_dump(mode="json"),
+            channel=str(getattr(self._connector, "connector_id", "") or "").split(".", 1)[0],
+            trusted_instance=trusted,
+            availability=availability,
+            reply_when_available=reply_when_available,
+            urgent=_looks_urgent(text),
+            now=moment,
+        )
+        await self._session.commit()
+        emit_event(
+            logger,
+            logging.INFO,
+            event_name="inbound_ticketed",
+            message="私聊消息进入待看票据",
+            attributes={
+                "window_id": window.id,
+                "ticket_id": noted.ticket_id,
+                "wait_reason": noted.wait_reason,
+                "pending_count": noted.count,
+                "busy_kind": noted.busy_kind or "",
+                "due_in_ms": max(0, int((noted.due_at - moment).total_seconds() * 1000)),
+            },
+        )
+        if noted.wait_reason == "busy":
+            reason = f"她{availability.label}，等她瞄到消息或忙完再看"
+        elif noted.wait_reason == "urgent":
+            reason = "看起来很急，马上看"
+        else:
+            reason = "对方可能还在接着说，等说完一起看"
+        return BridgeResult(
+            accepted=True,
+            reason=reason,
+            action="先放着",
+            subject_id=subject_id,
+            window_id=window.id,
+            decision="deferred_attention",
+            media_evidence_ids=media_ids,
+            media_note=media_note,
+        )
+
+    async def _ticket_texts(
+        self,
+        window_id: str,
+        message_ids: tuple[str, ...],
+        resume_message_id: str | None,
+        *,
+        fallback: str,
+    ) -> tuple[str, str]:
+        """票据续跑：(合并正文, 当前这条自己的原文)。只取仍可见的用户消息。"""
+        from ling.domains.conversation.service import visible_to_model
+
+        rows = (
+            await self._session.execute(
+                select(Message.id, Message.text)
+                .where(
+                    Message.id.in_(list(message_ids)),
+                    Message.window_id == window_id,
+                    Message.role == "user",
+                    visible_to_model(),
+                )
+                .order_by(Message.sequence)
+            )
+        ).all()
+        parts = [str(row.text or "").strip() for row in rows]
+        merged = "\n".join(part for part in parts if part) or fallback
+        own = next((str(row.text or "") for row in rows if row.id == resume_message_id), "")
+        return merged.strip(), (own or fallback).strip()
+
+    async def _settle_merged_inputs(self, *, handled_as: str, handled_reason: str) -> None:
+        """票据续跑：一起看的其余几条与当前这条同一结局（看见了，回了/没回）。"""
+        if not self._merged_message_ids:
+            return
+        from sqlalchemy import update
+
+        from ling.infra.models import utcnow
+
+        await self._session.execute(
+            update(Message)
+            .where(
+                Message.id.in_(list(self._merged_message_ids)),
+                Message.role == "user",
+                Message.attention_state == "unseen",
+            )
+            .values(
+                attention_state="seen",
+                seen_at=utcnow(),
+                handled_as=handled_as,
+                handled_reason=f"连发合并，与后一条一起处理：{handled_reason}"[:200],
+            )
+            .execution_options(synchronize_session=False)
+        )
+
     async def _defer_group_attention(self) -> bool:
         """当前配置下，普通群消息是否延后决策。读不到配置按**延后**处理——
 
@@ -1972,6 +2235,8 @@ class InboundBridge:
         *,
         channel_mentioned: bool = False,
         replied_to_actor: bool = False,
+        # 票据续跑时她看到这些消息的处境（见 `TicketResume.note`）。
+        attention_note: str = "",
     ):  # noqa: ANN202
         is_question, text_mentioned, explicitly_asked = classify_text(text)
         mentioned = channel_mentioned or text_mentioned or replied_to_actor
@@ -2000,21 +2265,28 @@ class InboundBridge:
             has_meaningful_text=bool(text.strip()),
             group_turn_budget=budget,
         )
+        situation_reader = make_situation_reader(
+            self._session,
+            actor_id=self._actor_id,
+            window_id=window.id,
+            # 只有私聊传当事人。群聊不传：群窗口的 subject_id 指向角色主人，
+            # 而那批消息可能来自陌生人——把"对主人的熟悉度"当成"对说话人
+            # 的熟悉度"是错误归属。
+            subject_id=None if is_group else subject_id,
+        )
+        if attention_note:
+            base_reader = situation_reader
+
+            async def situation_reader():  # noqa: ANN202 - 与 make_situation_reader 同形
+                return replace(await base_reader(), attention_text=attention_note)
+
         # 「回不回」走与 Web 路径同一个选择器。默认配置下结论与
         # DecisionEngine 完全一致（自主度开关默认关闭），但模型是否
         # 参与、为什么这样决定，现在都可查。
         return await AutonomyTurnService(
             router=self._router,
             config_reader=config_reader,
-            situation_reader=make_situation_reader(
-                self._session,
-                actor_id=self._actor_id,
-                window_id=window.id,
-                # 只有私聊传当事人。群聊不传：群窗口的 subject_id 指向角色主人，
-                # 而那批消息可能来自陌生人——把"对主人的熟悉度"当成"对说话人
-                # 的熟悉度"是错误归属。
-                subject_id=None if is_group else subject_id,
-            ),
+            situation_reader=situation_reader,
             persona_reader=make_persona_reader(
                 self._session, persona_id=persona_id, scenario=scenario_key_for(ctx)
             ),
@@ -2105,6 +2377,8 @@ class InboundBridge:
         reply_reference: ReplyReference | None = None,
         group_history: GroupHistoryAccess | None = None,
         user_sent_voice: bool = False,
+        # 票据续跑时她看到这些消息的处境，进上下文的 self_state 车道。
+        attention_note: str = "",
     ) -> TurnResult:
         """跑一轮，返回 ``TurnResult``（正文/状态/表达方式/失败原因/为什么没交付）。
 
@@ -2139,6 +2413,7 @@ class InboundBridge:
             reply_reference=reply_reference,
             **({"group_history": group_history} if group_history is not None else {}),
             **({"user_sent_voice": True} if user_sent_voice else {}),
+            **({"attention_note": attention_note} if attention_note else {}),
         )
         reply_text = ""
         partial_text = ""
@@ -2295,9 +2570,15 @@ class InboundBridge:
                         current is not None and not current.archived
                         and current.platform_reference == envelope.window_ref
                     )
+                    # 票据续跑：一起看的其余几条也算这一轮的输入，撤回任何一条都中止。
+                    source_match = Message.turn_id == turn_id
+                    if self._merged_message_ids:
+                        source_match = or_(
+                            source_match, Message.id.in_(self._merged_message_ids)
+                        )
                     withdrawn = bool(await self._session.scalar(
                         select(Message.id).where(
-                            Message.turn_id == turn_id, Message.role == "user", Message.retracted_at.is_not(None),
+                            source_match, Message.role == "user", Message.retracted_at.is_not(None),
                         ).limit(1)
                     ))
             plan = prepare_reliable_outbound_plan(
@@ -2646,6 +2927,10 @@ __all__ = ["BridgeResult", "InboundBridge"]
 
 
 _MEDIA_MARKERS = re.compile(r"\[(?:image|voice|video|file)\]")
+
+# 私聊待看票据适用的渠道：异步 IM。Web 是实时聊天，保持即时。
+# 与 `inbound_aggregator.DEFAULT_DEBOUNCE_MS` 里防抖大于 0 的渠道一致。
+_TICKET_CHANNELS = frozenset({"onebot", "qqbot", "wechat"})
 
 _MIME_KIND = {
     "image": "image",

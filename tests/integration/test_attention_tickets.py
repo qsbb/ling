@@ -1,0 +1,213 @@
+"""私聊待看票据：连发合并 + 有空才回（真实 OneBot 入站链路 + PostgreSQL）。
+
+票据循环在测试环境不在后台跑（conftest 关了 `attention_tickets_enabled`），
+这里手动挂上"有循环在跑"的运行态，再用 `process_due_tickets(now=...)` 把时钟
+拨到到期之后驱动处理，避免后台循环抢跑带来的不确定性。
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import timedelta
+
+from sqlalchemy import func, select
+
+from ling.domains.presence.service import PresenceService
+from ling.infra.db import session_scope
+from ling.infra.models import AttentionTicketRow, Message, PromptSnapshot, Turn, utcnow
+from ling.kernel.attention_tickets_runtime import process_due_tickets
+from tests.integration.conftest import TestEnv
+from tests.integration.test_onebot_loop import FakeOneBot, _bind, _event_body, _install, _post
+
+
+def _sends(fake: FakeOneBot) -> list[dict]:
+    return [call for call in fake.sent if call["action"] == "send_private_msg"]
+
+
+async def _setup(env: TestEnv) -> FakeOneBot:
+    fake = FakeOneBot()
+    _install(env, fake)
+    await _bind(env)
+    env.app.state.attention_tickets_active = True
+    return fake
+
+
+async def _say(env: TestEnv, text: str, message_id: int) -> dict:
+    response = await _post(env, _event_body(message=text, raw_message=text, message_id=message_id))
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+async def _set_scene(env: TestEnv, state: str | None, *, activity_id: str | None = None) -> None:
+    async with session_scope() as session:
+        presence = PresenceService(session, actor_id=env.settings.actor_id)
+        if state is None:
+            await presence.clear_scene()
+        else:
+            await presence.commit_scene(
+                state=state, origin="simulated", activity_id=activity_id,
+                ttl=timedelta(hours=2),
+            )
+
+
+async def _rows(texts: list[str]) -> list[Message]:
+    async with session_scope() as session:
+        rows = (await session.scalars(
+            select(Message).where(Message.role == "user", Message.text.in_(texts))
+            .order_by(Message.sequence)
+        )).all()
+        return list(rows)
+
+
+async def _prompt_text(turn_id: str) -> str:
+    async with session_scope() as session:
+        snapshot = await session.scalar(select(PromptSnapshot).where(PromptSnapshot.turn_id == turn_id))
+        assert snapshot is not None
+        return json.dumps(snapshot.payload, ensure_ascii=False)
+
+
+async def test_back_to_back_private_messages_get_one_reply(logged_in: TestEnv) -> None:
+    """连发三条：每条都只是收下；到点后只跑一轮、只回一次，三条都算看过。"""
+    fake = await _setup(logged_in)
+    texts = ["在吗", "我跟你说个事", "今天被老板骂了"]
+    for index, text in enumerate(texts):
+        body = await _say(logged_in, text, 801 + index)
+        assert body["accepted"] is True, body
+        assert body["decision"] == "deferred_attention", body
+        assert "说完" in body["reason"]
+    assert not _sends(fake), "还没到点就回了：连发没有合并"
+
+    # 最后一条之后不到 1 秒：还在等对方说完
+    assert await process_due_tickets(logged_in.app, now=utcnow()) == []
+    assert not _sends(fake)
+
+    assert await process_due_tickets(logged_in.app, now=utcnow() + timedelta(seconds=5)) == ["done"]
+    assert _sends(fake), "到点后没有回复"
+
+    rows = await _rows(texts)
+    assert [row.text for row in rows] == texts
+    assert all(row.attention_state == "seen" for row in rows)
+    assert all(row.handled_as == "replied" for row in rows)
+    # 只建了一轮，挂在最后一条上；前两条标明是合并处理的
+    turn_ids = {row.turn_id for row in rows if row.turn_id}
+    assert turn_ids == {rows[-1].turn_id}
+    assert all("连发合并" in (row.handled_reason or "") for row in rows[:-1])
+    async with session_scope() as session:
+        turns = await session.scalar(
+            select(func.count()).select_from(Turn).where(Turn.window_id == rows[0].window_id)
+        )
+        ticket = await session.scalar(select(AttentionTicketRow))
+    assert turns == 1
+    assert ticket is not None and ticket.state == "done" and len(ticket.message_ids) == 3
+    prompt = await _prompt_text(str(rows[-1].turn_id))
+    assert "对方连着发了 3 条" in prompt
+
+
+async def test_busy_waits_for_a_glance_then_replies_with_the_situation(logged_in: TestEnv) -> None:
+    """她手头有事：消息先放着，过一阵瞄一眼时再回，提示里如实写明处境。"""
+    fake = await _setup(logged_in)
+    await _set_scene(logged_in, "focus", activity_id="act_focus_test")
+
+    body = await _say(logged_in, "晚上一起吃饭吗", 811)
+    assert body["decision"] == "deferred_attention"
+    assert "手头有事在做" in body["reason"]
+
+    # 连发合并的 1 秒早过了，但她还没瞄手机
+    assert await process_due_tickets(logged_in.app, now=utcnow() + timedelta(seconds=30)) == []
+    assert not _sends(fake)
+
+    assert await process_due_tickets(logged_in.app, now=utcnow() + timedelta(minutes=16)) == ["done"]
+    assert _sends(fake)
+    rows = await _rows(["晚上一起吃饭吗"])
+    assert rows[0].attention_state == "seen" and rows[0].turn_id
+    prompt = await _prompt_text(str(rows[0].turn_id))
+    assert "瞄了一眼手机" in prompt and "手头有事在做" in prompt
+
+
+async def test_asleep_postpones_until_awake_without_dropping_the_message(logged_in: TestEnv) -> None:
+    """她在睡觉：到点复查仍在睡就继续放着（不进决策），醒了再看，消息不丢。"""
+    fake = await _setup(logged_in)
+    await _set_scene(logged_in, "rest")  # 不挂活动 = 睡眠锚点
+
+    body = await _say(logged_in, "明天几点出发", 821)
+    assert "在睡觉" in body["reason"]
+
+    assert await process_due_tickets(logged_in.app, now=utcnow() + timedelta(minutes=20)) == ["postponed"]
+    assert not _sends(fake)
+    rows = await _rows(["明天几点出发"])
+    assert rows[0].attention_state == "unseen" and rows[0].handled_as is None
+    async with session_scope() as session:
+        ticket = await session.scalar(select(AttentionTicketRow))
+    assert ticket is not None and ticket.state == "pending" and ticket.postponed == 1
+
+    await _set_scene(logged_in, None)  # 醒了
+    assert await process_due_tickets(logged_in.app, now=utcnow() + timedelta(minutes=50)) == ["done"]
+    assert _sends(fake)
+    rows = await _rows(["明天几点出发"])
+    assert rows[0].attention_state == "seen"
+    prompt = await _prompt_text(str(rows[0].turn_id))
+    assert "你刚有空看手机" in prompt and "在睡觉" in prompt
+
+
+async def test_urgent_message_is_handled_right_away_even_when_busy(logged_in: TestEnv) -> None:
+    fake = await _setup(logged_in)
+    await _set_scene(logged_in, "focus", activity_id="act_focus_test")
+
+    body = await _say(logged_in, "救命，我这边出事了", 831)
+    assert body["decision"] == "deferred_attention"
+    assert "很急" in body["reason"]
+    assert await process_due_tickets(logged_in.app, now=utcnow()) == ["done"]
+    assert _sends(fake)
+
+
+async def test_retracted_message_in_a_burst_is_left_out(logged_in: TestEnv) -> None:
+    """连发里撤回的那条不进合并正文；最后一条被撤回就改由前一条承接。"""
+    fake = await _setup(logged_in)
+    await _say(logged_in, "第一句", 841)
+    await _say(logged_in, "说错了这句别看", 842)
+    rows = await _rows(["说错了这句别看"])
+    async with session_scope() as session:
+        target = await session.get(Message, rows[0].id)
+        assert target is not None
+        target.retracted_at = utcnow()
+        target.retracted_after_seen = False
+    assert await process_due_tickets(logged_in.app, now=utcnow() + timedelta(seconds=5)) == ["done"]
+    assert _sends(fake)
+    first = (await _rows(["第一句"]))[0]
+    assert first.attention_state == "seen" and first.turn_id
+    retracted = (await _rows(["说错了这句别看"]))[0]
+    assert retracted.attention_state == "unseen" and retracted.turn_id is None
+
+
+async def test_merge_can_be_turned_off(logged_in: TestEnv) -> None:
+    """关掉连发合并：回到每条立即决策的旧行为（也验证了设置项能保存）。"""
+    fake = await _setup(logged_in)
+    draft = await logged_in.client.put(
+        "/v1/settings/draft", json={"dialogue": {"inbound_merge_enabled": False}}
+    )
+    assert draft.status_code == 200, draft.text
+    published = await logged_in.client.post(
+        "/v1/settings/publish", json={"revision": draft.json()["revision"]}
+    )
+    assert published.status_code == 200, published.text
+    config = await logged_in.client.get("/v1/settings/config")
+    assert config.status_code == 200, config.text
+    dialogue = config.json()["dialogue"]
+    assert dialogue["inbound_merge_enabled"] is False
+    assert dialogue["reply_when_available"] is True
+
+    body = await _say(logged_in, "在吗", 851)
+    assert body["decision"] == "reply", body
+    assert _sends(fake)
+
+
+async def test_no_ticket_runtime_means_immediate_reply(logged_in: TestEnv) -> None:
+    """没有票据循环的进程绝不把消息放进票据（收下了却没人看 = 丢消息）。"""
+    fake = FakeOneBot()
+    _install(logged_in, fake)
+    await _bind(logged_in)
+    logged_in.app.state.attention_tickets_active = False
+    body = await _say(logged_in, "在吗", 861)
+    assert body["decision"] == "reply", body
+    async with session_scope() as session:
+        assert await session.scalar(select(func.count()).select_from(AttentionTicketRow)) == 0

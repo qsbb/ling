@@ -149,7 +149,8 @@ def _connector_event_scope(
 async def process_inbound_payload(app: object, connector: ChannelConnector, payload: dict,
                                   *,
                                   trusted_instance_key: tuple[str, str] | None = None,
-                                  _asr_resume: tuple | None = None) -> dict:
+                                  _asr_resume: tuple | None = None,
+                                  _ticket_resume: tuple | None = None) -> dict:
     """处理一条已经解析好的平台事件（字典）。
 
     返回要回给上报方的 JSON。**业务失败也返回 accepted=False 而不是抛错**——
@@ -164,8 +165,12 @@ async def process_inbound_payload(app: object, connector: ChannelConnector, payl
 
     if getattr(connector, "_ling_runtime_active", True) is False:
         return {"accepted": False, "reason": "instance_unavailable"}
+    # 两种续跑共用同一条入口：语音转写完成（`_asr_resume`）与私聊待看票据到期
+    # （`_ticket_resume`，见 `kernel/attention_tickets_runtime`）。续跑的事件在
+    # 第一次收到时已经认领过，这里不再认领、不再补昵称、失败也不撤回认领。
+    _resume = _asr_resume or _ticket_resume
     try:
-        envelope = _asr_resume[0] if _asr_resume else connector.normalize_inbound(payload)  # type: ignore[attr-defined]
+        envelope = _resume[0] if _resume else connector.normalize_inbound(payload)  # type: ignore[attr-defined]
     except ChannelError as exc:
         from ling.ports.channel import ChannelErrorKind
 
@@ -262,14 +267,14 @@ async def process_inbound_payload(app: object, connector: ChannelConnector, payl
     event_scope = _connector_event_scope(connector_instance, trusted_instance_key)
     async with session_scope() as session:
         conversation = ConversationService(session)
-        claimed = None if _asr_resume else await conversation.claim_event(
+        claimed = None if _resume else await conversation.claim_event(
             scope=event_scope,
             key=envelope.external_event_id,
         )
         if claimed is not None:
             return {"accepted": True, "duplicate": True}
         has_audio = any(part.modality.value == "audio" for part in envelope.parts)
-        if not has_audio or _asr_resume:
+        if not has_audio or _resume:
             await session.commit()
 
         # 协调器默认**每条消息新建一个**。这没有问题，因为 `TurnCoordinator`
@@ -331,12 +336,21 @@ async def process_inbound_payload(app: object, connector: ChannelConnector, payl
             reply_when_addressed=decision.reply_when_addressed,
             persona_id=persona_id,
             trusted_instance_key=trusted_instance_key,
+            # 有没有票据循环在跑：没有就绝不把私聊消息放进票据（收下了没人看）。
+            attention_tickets=bool(getattr(state, "attention_tickets_active", False)),
         )
         try:
             enrich_display = getattr(connector, "enrich_inbound_display", None)
-            if not _asr_resume and callable(enrich_display):
+            if not _resume and callable(enrich_display):
                 envelope = await enrich_display(envelope, payload)
-            if _asr_resume:
+            if _ticket_resume:
+                result = await bridge.handle(
+                    envelope,
+                    resume_message_id=_ticket_resume[1],
+                    resume_window_id=_ticket_resume[2],
+                    ticket=_ticket_resume[3],
+                )
+            elif _asr_resume:
                 result = await bridge.handle(
                     envelope,
                     resume_message_id=_asr_resume[1],
@@ -344,7 +358,7 @@ async def process_inbound_payload(app: object, connector: ChannelConnector, payl
                 )
             else:
                 result = await bridge.handle(envelope)
-            if not _asr_resume and result.accepted and result.reply_text and not result.delivered:
+            if not _resume and result.accepted and result.reply_text and not result.delivered:
                 await conversation.release_event(scope=event_scope, key=envelope.external_event_id)
             # Pure media leaves the write pending in this session. Commit before reporting
             # success, inside the same retry boundary as the rest of inbound processing.
@@ -352,7 +366,7 @@ async def process_inbound_payload(app: object, connector: ChannelConnector, payl
         except WindowOriginConflictError as exc:
             logger.warning("平台会话归属冲突，事件暂不处理: %s", exc)
             await session.rollback()
-            if not _asr_resume:
+            if not _resume:
                 await conversation.release_event(
                     scope=event_scope,
                     key=envelope.external_event_id,
@@ -365,16 +379,19 @@ async def process_inbound_payload(app: object, connector: ChannelConnector, payl
         except Exception as exc:  # noqa: BLE001 - 任何失败都要能重投
             logger.exception("事件处理失败，撤回认领以便重投")
             await session.rollback()
-            if not _asr_resume:
+            if not _resume:
                 await conversation.release_event(
                     scope=event_scope,
                     key=envelope.external_event_id,
                 )
             await session.commit()
-            return {
+            failed: dict = {
                 "accepted": False,
                 "reason": f"处理失败，可重投: {type(exc).__name__}",
             }
+            if _ticket_resume:
+                failed["retry"] = True
+            return failed
 
         # 行为日志：**她这一侧**发生了什么。放在这里而不是 bridge 内部，
         # 是因为 inbound_intake 是所有渠道的唯一汇合点——放 bridge 里，
@@ -386,7 +403,7 @@ async def process_inbound_payload(app: object, connector: ChannelConnector, payl
             platform=trusted_instance_key[0] if trusted_instance_key else None,
         )
 
-    return {
+    outcome = {
         "accepted": result.accepted,
         "reason": result.reason,
         "decision": result.decision,
@@ -398,6 +415,13 @@ async def process_inbound_payload(app: object, connector: ChannelConnector, payl
         "parts_total": result.parts_total,
         "parts_sent": result.parts_sent,
     }
+    if _ticket_resume:
+        # 决定回了、正文也有了，但没有全部确认送达：普通入站靠撤回事件认领
+        # 让平台重投；票据续跑没有平台重投，由票据循环据此重试——重试时
+        # bridge 只续发剩下的段，不再调一次模型。只在续跑时带这个键，
+        # 平台上报的应答保持原样。
+        outcome["retry"] = bool(result.accepted and result.reply_text and not result.delivered)
+    return outcome
 
 
 async def _process_recall(

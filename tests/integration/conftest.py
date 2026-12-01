@@ -107,6 +107,9 @@ async def web_env(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[TestEnv]:
         qqbot_sandbox=True,
         qqbot_proactive=False,
         qqbot_allow_unsigned_validation=False,
+        # 私聊待看票据循环不在后台跑：入站用例默认走即时决策（旧行为），
+        # 票据相关用例自己挂上运行态并手动驱动到期处理，避免后台循环抢跑。
+        attention_tickets_enabled=False,
     )
 
     await dispose_engine()

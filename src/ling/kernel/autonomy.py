@@ -129,6 +129,10 @@ class Situation:
     # 而同一批消息可能来自不同的人，把"对主人的熟悉度"当成"对说话人的
     # 熟悉度"是错误归属。宁可空着，不要给她一个错的关系判断。
     relationship_hint: str = ""
+    # 她是**什么时候、在什么处境下**看到这些消息的（私聊待看票据续跑时才有，
+    # 例如"你在外面办事，刚瞄了一眼手机；最早一条是 12 分钟前发来的"）。
+    # 同样只陈述事实：晚看到要不要解释、忙着要不要先简短回一句，由人设决定。
+    attention_text: str = ""
 
     @property
     def resting(self) -> bool:
@@ -493,6 +497,8 @@ def _describe(
             parts.append(f"我此刻的情绪：{situation.affect_text}")
         if situation.relationship_hint:
             parts.append(f"我和这个人的关系：{situation.relationship_hint}")
+        if situation.attention_text:
+            parts.append(f"看到消息的情况：{situation.attention_text}")
     if social_note:
         # 同样只陈述事实：要不要再说一句，由人设决定。
         parts.append(f"对话走向：{social_note}")

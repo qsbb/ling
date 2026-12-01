@@ -195,6 +195,9 @@ class DialoguePolicyIn(BaseModel):
     # 自主度开关：她能否自己决定不回
     private_may_stay_silent: bool | None = None
     group_mention_requires_reply: bool | None = None
+    # 私聊连发合并 / 有空才回（QQ 等异步渠道，见 DialoguePolicy）
+    inbound_merge_enabled: bool | None = None
+    reply_when_available: bool | None = None
     rest_may_skip: bool | None = None
     group_attention_deferred: bool | None = None
     proactive_delivery_enabled: bool | None = None
@@ -453,6 +456,8 @@ async def get_config(auth: CurrentAuth, config: ConfigDep) -> dict:
             "quiet_end_minute": effective.dialogue.quiet_end_minute,
             "private_may_stay_silent": effective.dialogue.private_may_stay_silent,
             "group_mention_requires_reply": effective.dialogue.group_mention_requires_reply,
+            "inbound_merge_enabled": effective.dialogue.inbound_merge_enabled,
+            "reply_when_available": effective.dialogue.reply_when_available,
             "rest_may_skip": effective.dialogue.rest_may_skip,
             "group_attention_deferred": effective.dialogue.group_attention_deferred,
             "proactive_delivery_enabled": effective.dialogue.proactive_delivery_enabled,

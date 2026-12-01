@@ -230,6 +230,19 @@ class Settings:
         in {"1", "true", "yes", "on"}
     )
 
+    # 是否在 API 进程里跑**私聊待看票据循环**（连发合并 / 有空才回的执行者）。
+    #
+    # 这是进程级的"有没有人去处理票据"，不是用户偏好（偏好在已发布配置的
+    # `dialogue.inbound_merge_enabled` / `reply_when_available`）。两者都满足
+    # 才会把私聊消息先放进票据：**没有循环的进程绝不能延后**，否则消息收下了
+    # 却永远没人看。测试环境关掉它，需要时由用例手动驱动票据。
+    attention_tickets_enabled: bool = field(
+        default_factory=lambda: os.environ.get("LING_ATTENTION_TICKETS", "1")
+        .strip()
+        .lower()
+        not in {"0", "false", "no", "off"}
+    )
+
     # 静态前端目录（构建产物）。为空表示由 Vite 开发服务器代理。
     web_dist: Path | None = field(
         default_factory=lambda: (

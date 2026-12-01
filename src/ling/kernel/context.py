@@ -630,11 +630,14 @@ class ContextCompiler:
         voice_help: str = "",
         coalesce_system: bool = True,
         recall_timeout_seconds: float | None = None,
+        # 私聊待看票据续跑：她看到这些消息时的处境（只陈述事实，不规定语气）。
+        attention_note: str = "",
     ) -> None:
         self._session = session
         self._channel_capabilities = channel_capabilities
         self._group_history = group_history
         self._voice_help = voice_help
+        self._attention_note = (attention_note or "").strip()
         self._coalesce_system = coalesce_system
         if recall_timeout_seconds is None:
             try:
@@ -804,6 +807,15 @@ class ContextCompiler:
                     ))
         except Exception as exc:  # noqa: BLE001 - 关系地层失败不阻断对话
             logger.debug("关系地层上下文不可用 type=%s", type(exc).__name__)
+
+        if self._attention_note and not is_group:
+            # 私聊待看票据续跑：她是什么时候、在什么处境下看到这些消息的。
+            # 系统据实记录的时序事实（verified_source），不是推断，也不规定语气。
+            contributions.append(ContextContribution(
+                lane="self_state", text=self._attention_note[:240],
+                origin=Origin.verified_source, visibility=Visibility.subject_private,
+                token_budget=120,
+            ))
 
         try:
             state = LivingStateStore(data_dir / LIVING_STATE_FILENAME).get(self._actor_id)

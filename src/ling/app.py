@@ -421,9 +421,20 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     logger.info("ling api 就绪 env=%s db=%s", settings.env, _safe_db(settings.database_url))
     from ling.domains.speech.asr_runtime import stop_worker, worker_loop
     asr_worker = asyncio.create_task(worker_loop(app), name="asr-worker")
+    # 私聊待看票据（连发合并 / 有空才回）的执行者。只有循环真的在跑，入站才会
+    # 把私聊消息放进票据（`attention_tickets_active`）；没有循环 = 即时决策。
+    from ling.kernel.attention_tickets_runtime import stop_loop, ticket_loop
+
+    ticket_worker: asyncio.Task | None = None
+    if getattr(settings, "attention_tickets_enabled", False):
+        ticket_worker = asyncio.create_task(ticket_loop(app), name="attention-tickets")
+        app.state.attention_tickets_active = True
     try:
         yield
     finally:
+        app.state.attention_tickets_active = False
+        if ticket_worker is not None:
+            await stop_loop(ticket_worker)
         await stop_worker(asr_worker)
         await connector_runtime.shutdown()
         # 额度记账的后台落库任务要在引擎关闭前收尾：否则最后几轮的用量

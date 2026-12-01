@@ -733,6 +733,10 @@ export interface DialoguePolicy {
   private_may_stay_silent: number | boolean;
   group_mention_requires_reply: number | boolean;
   rest_may_skip: number | boolean;
+  /** QQ 等异步渠道私聊的连发合并（后端默认开）。 */
+  inbound_merge_enabled?: boolean;
+  /** QQ 等异步渠道私聊的「有空才回」（后端默认开）。 */
+  reply_when_available?: boolean;
   group_reply_delivery_enabled: number | boolean;
   tools_enabled?: boolean;
   /**
