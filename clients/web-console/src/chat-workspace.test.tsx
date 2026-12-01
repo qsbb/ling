@@ -568,6 +568,23 @@ describe('轮询/刷新与历史分页：合并而不是替换', () => {
     expect(merged[1]?.state).toBe('pending');
   });
 
+  it('SSE 已确认的用户消息留在视图中，直到历史页返回同一条消息', () => {
+    const history = series(1, 2);
+    const pending = message({
+      key: 'local-user-new', messageId: 'msg-new', sequence: null, local: false,
+      state: 'completed', clientTurnId: 'turn-new', text: '刚发送的消息',
+    });
+    const beforeWrite = mergeLatestPage([...history, pending], history);
+    expect(beforeWrite).toEqual([...history, pending]);
+
+    const authoritative = message({
+      key: 'msg-new', messageId: 'msg-new', sequence: 3, text: '历史里的正文',
+      silenceReason: '她当时不方便回应',
+    });
+    const afterWrite = mergeLatestPage(beforeWrite, [...history, authoritative]);
+    expect(afterWrite).toEqual([...history, { ...authoritative, clientTurnId: 'turn-new' }]);
+  });
+
   it('首屏（空视图）仍是整体替换，边界由这一页是否取满决定', () => {
     // 这条钉的是区分力：合并逻辑不能顺带把"首屏边界"也算错。
     const full = mergeLatestPage([], series(161, 260));

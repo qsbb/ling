@@ -348,24 +348,8 @@ export function mergeLatestPage(prev: UiMessage[], latest: UiMessage[]): UiMessa
       }
       continue;
     }
-    /*
-     * 没有序号 = 本地那条（还没被任何一页服务端记录认领）。
-     *
-     * 但"没序号"不等于"服务端还没有它"：终态事件到了之后，前端**会**去
-     * 对齐一次权威历史（见 `pump` 里终态后的 `loadMessages`），而这条本地
-     * 副本仍然挂着 `messageId`（`turn.started` 给的）。这时它挡住了下面
-     * 那条真正带 `sequence` / `handled_as` / `handled_reason` 的服务端记录，
-     * 于是界面上只剩一个"没有理由的空用户气泡"，而"她为什么没回"永远不出现。
-     *
-     * 判据是**身份**：`messageId` 相同就是同一条消息，以服务端那条为准。
-     * 交给下面 `latest` 的补录循环来放（同 `messageId` 的服务端记录会进来，
-     * 本地这条丢掉）。`clientTurnId` 不需要保——重发用的是用户消息自己的
-     * `clientTurnId`，而它在本体的 `clientTurnId` 字段里，服务端记录为空时
-     * 这里也就没有可保的东西了。
-     */
-    if (!message.messageId) {
-      merged.set(message.key, message);
-    }
+    // SSE 可能先给出消息 ID，历史页稍后才读到这条。等匹配到权威记录再替换。
+    merged.set(message.key, message);
   }
   for (const message of latest) {
     if (claimed.has(message.key)) continue;
