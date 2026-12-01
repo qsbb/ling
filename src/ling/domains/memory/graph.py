@@ -19,6 +19,7 @@ from typing import Any
 
 from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 
 from ling.domains.memory.purge import has_open_purge
 from ling.domains.memory.service import _topic_tokens, active_source
@@ -461,24 +462,79 @@ async def _active_source_map(
     subject_id: str,
     links: list[MemoryGraphEventSourceRow],
     now: datetime,
+    existing: dict[tuple[str, str], MemoryRow | MemoryEpisode] | None = None,
 ) -> dict[tuple[str, str], MemoryRow | MemoryEpisode]:
-    memory_ids = [link.source_id for link in links if link.source_kind == "memory"]
-    episode_ids = [link.source_id for link in links if link.source_kind == "episode"]
-    records: dict[tuple[str, str], MemoryRow | MemoryEpisode] = {}
+    records: dict[tuple[str, str], MemoryRow | MemoryEpisode] = (
+        dict(existing) if existing else {}
+    )
+    memory_ids = list(dict.fromkeys(
+        link.source_id
+        for link in links
+        if link.source_kind == "memory" and ("memory", link.source_id) not in records
+    ))
+    episode_ids = list(dict.fromkeys(
+        link.source_id
+        for link in links
+        if link.source_kind == "episode" and ("episode", link.source_id) not in records
+    ))
     if memory_ids:
-        for row in await session.scalars(select(MemoryRow).where(
-            MemoryRow.id.in_(memory_ids), MemoryRow.subject_id == subject_id,
-            MemoryRow.retracted.is_(False), MemoryRow.archived_at.is_(None),
-            or_(MemoryRow.valid_until.is_(None), MemoryRow.valid_until > now),
-            _active_graph_source(MemoryRow),
-        )):
+        memory_query = (
+            select(MemoryRow)
+            .options(
+                load_only(
+                    MemoryRow.id,
+                    MemoryRow.subject_id,
+                    MemoryRow.text,
+                    MemoryRow.visibility,
+                    MemoryRow.source_visibility,
+                    MemoryRow.source_window_id,
+                    MemoryRow.valid_from,
+                    MemoryRow.created_at,
+                    MemoryRow.source_event_ids,
+                    MemoryRow.source_message_id,
+                    MemoryRow.confidence,
+                    MemoryRow.origin,
+                )
+            )
+            .where(
+                MemoryRow.id.in_(memory_ids),
+                MemoryRow.subject_id == subject_id,
+                MemoryRow.retracted.is_(False),
+                MemoryRow.archived_at.is_(None),
+                or_(MemoryRow.valid_until.is_(None), MemoryRow.valid_until > now),
+                _active_graph_source(MemoryRow),
+            )
+        )
+        for row in await session.scalars(memory_query):
             records[("memory", row.id)] = row
     if episode_ids:
-        for episode_row in await session.scalars(select(MemoryEpisode).where(
-            MemoryEpisode.id.in_(episode_ids), MemoryEpisode.subject_id == subject_id,
-            MemoryEpisode.archived_at.is_(None), MemoryEpisode.summary != "",
-            _active_graph_source(MemoryEpisode),
-        )):
+        episode_query = (
+            select(MemoryEpisode)
+            .options(
+                load_only(
+                    MemoryEpisode.id,
+                    MemoryEpisode.subject_id,
+                    MemoryEpisode.summary,
+                    MemoryEpisode.visibility,
+                    MemoryEpisode.source_visibility,
+                    MemoryEpisode.window_id,
+                    MemoryEpisode.occurred_at,
+                    MemoryEpisode.created_at,
+                    MemoryEpisode.source_event_ids,
+                    MemoryEpisode.source_message_id,
+                    MemoryEpisode.previous_message_id,
+                    MemoryEpisode.origin,
+                )
+            )
+            .where(
+                MemoryEpisode.id.in_(episode_ids),
+                MemoryEpisode.subject_id == subject_id,
+                MemoryEpisode.archived_at.is_(None),
+                MemoryEpisode.summary != "",
+                _active_graph_source(MemoryEpisode),
+            )
+        )
+        for episode_row in await session.scalars(episode_query):
             records[("episode", episode_row.id)] = episode_row
     return records
 
@@ -602,37 +658,44 @@ async def read_graph(
         MemoryEpisode.summary != "",
         _active_graph_source(MemoryEpisode),
     )
-    event_query = select(MemoryGraphEventRow).where(
+    scoped_id_query = select(MemoryGraphEventRow.id).where(
         MemoryGraphEventRow.subject_id == subject_id,
         MemoryGraphEventRow.state == "active",
         MemoryGraphEventRow.id.in_(memory_event_ids.union(episode_event_ids)),
     )
     if from_at is not None:
-        event_query = event_query.where(MemoryGraphEventRow.occurred_end >= from_at)
+        scoped_id_query = scoped_id_query.where(MemoryGraphEventRow.occurred_end >= from_at)
     if to_at is not None:
-        event_query = event_query.where(MemoryGraphEventRow.occurred_start < to_at)
-    total = int(await session.scalar(select(func.count()).select_from(event_query.subquery())) or 0)
-    rows = list(await session.scalars(
-        event_query.order_by(MemoryGraphEventRow.occurred_start.desc(), MemoryGraphEventRow.id.desc())
-        .offset(offset).limit(limit)
+        scoped_id_query = scoped_id_query.where(MemoryGraphEventRow.occurred_start < to_at)
+
+    # Materialize active scoped event IDs once in display order so count, page
+    # slicing, and theme membership reuse the same result without re-executing
+    # the UNION JOIN three times.
+    all_event_ids = list(await session.scalars(
+        scoped_id_query.order_by(
+            MemoryGraphEventRow.occurred_start.desc(), MemoryGraphEventRow.id.desc()
+        )
     ))
-    links: list[MemoryGraphEventSourceRow] = []
-    if rows:
-        links = list(await session.scalars(select(MemoryGraphEventSourceRow).where(
-            MemoryGraphEventSourceRow.event_id.in_([row.id for row in rows]),
-        )))
-    records = await _active_source_map(session, subject_id=subject_id, links=links, now=moment)
-    by_event: dict[str, list[MemoryGraphEventSourceRow]] = defaultdict(list)
-    for link in links:
-        if (link.source_kind, link.source_id) in records:
-            by_event[link.event_id].append(link)
-    events: list[dict[str, Any]] = []
-    for row in rows:
-        event_links = sorted(by_event.get(row.id, []), key=lambda item: item.position)
-        if not event_links:
-            continue
-        current_sources = [records[(link.source_kind, link.source_id)] for link in event_links]
-        events.append(_event_payload(row, source_records=current_sources))
+    total = len(all_event_ids)
+    safe_offset = max(0, offset)
+    safe_limit = max(0, limit)
+    if not all_event_ids:
+        return {
+            "graph_version": GRAPH_VERSION,
+            "generated_at": None,
+            "events": [],
+            "themes": [],
+            "unclustered_event_ids": [],
+            "total_events": 0,
+            "total_themes": 0,
+            "limit": limit,
+            "offset": offset,
+            "has_more": False,
+            "state": "ready",
+        }
+
+    page_ids = all_event_ids[safe_offset : safe_offset + safe_limit]
+
     theme_query = select(MemoryGraphThemeRow).where(
         MemoryGraphThemeRow.subject_id == subject_id,
         MemoryGraphThemeRow.state == "active",
@@ -646,41 +709,59 @@ async def read_graph(
     )))
     theme_links: list[MemoryGraphThemeMemberRow] = []
     if themes:
-        scoped_event_ids = event_query.with_only_columns(MemoryGraphEventRow.id).order_by(None)
         theme_links = list(await session.scalars(select(MemoryGraphThemeMemberRow).where(
             MemoryGraphThemeMemberRow.theme_id.in_([theme.id for theme in themes]),
-            MemoryGraphThemeMemberRow.event_id.in_(scoped_event_ids),
+            MemoryGraphThemeMemberRow.event_id.in_(all_event_ids),
         ).order_by(MemoryGraphThemeMemberRow.position, MemoryGraphThemeMemberRow.event_id)))
+
     member_event_ids = {link.event_id for link in theme_links}
-    theme_events: dict[str, dict[str, Any]] = {
-        event["id"]: event for event in events if event["id"] in member_event_ids
-    }
-    missing_event_ids = member_event_ids - theme_events.keys()
-    if missing_event_ids:
-        member_event_rows = list(await session.scalars(select(MemoryGraphEventRow).where(
-            MemoryGraphEventRow.id.in_(missing_event_ids),
+    needed_event_ids = list(dict.fromkeys([*page_ids, *(link.event_id for link in theme_links)]))
+
+    rows_by_id: dict[str, MemoryGraphEventRow] = {}
+    all_source_links: list[MemoryGraphEventSourceRow] = []
+    if needed_event_ids:
+        fetched_rows = list(await session.scalars(select(MemoryGraphEventRow).where(
+            MemoryGraphEventRow.id.in_(needed_event_ids),
             MemoryGraphEventRow.subject_id == subject_id,
             MemoryGraphEventRow.state == "active",
         )))
-        member_source_links = list(await session.scalars(select(MemoryGraphEventSourceRow).where(
-            MemoryGraphEventSourceRow.event_id.in_(missing_event_ids),
+        rows_by_id = {row.id: row for row in fetched_rows}
+        all_source_links = list(await session.scalars(select(MemoryGraphEventSourceRow).where(
+            MemoryGraphEventSourceRow.event_id.in_(needed_event_ids),
         ).order_by(MemoryGraphEventSourceRow.position, MemoryGraphEventSourceRow.source_id)))
-        member_records = await _active_source_map(
-            session, subject_id=subject_id, links=member_source_links, now=moment
-        )
-        links_by_event: dict[str, list[MemoryGraphEventSourceRow]] = defaultdict(list)
-        for link in member_source_links:
-            if (link.source_kind, link.source_id) in member_records:
-                links_by_event[link.event_id].append(link)
-        for event_row in member_event_rows:
-            current_sources = [
-                member_records[(link.source_kind, link.source_id)]
-                for link in links_by_event.get(event_row.id, [])
-            ]
-            if current_sources:
-                theme_events[event_row.id] = _event_payload(
-                    event_row, source_records=current_sources
-                )
+
+    records = await _active_source_map(
+        session, subject_id=subject_id, links=all_source_links, now=moment
+    )
+    by_event: dict[str, list[MemoryGraphEventSourceRow]] = defaultdict(list)
+    for link in all_source_links:
+        if (link.source_kind, link.source_id) in records:
+            by_event[link.event_id].append(link)
+
+    rows = [rows_by_id[event_id] for event_id in page_ids if event_id in rows_by_id]
+    events: list[dict[str, Any]] = []
+    for row in rows:
+        event_links = by_event.get(row.id, [])
+        if not event_links:
+            continue
+        current_sources = [records[(link.source_kind, link.source_id)] for link in event_links]
+        events.append(_event_payload(row, source_records=current_sources))
+
+    theme_events: dict[str, dict[str, Any]] = {
+        event["id"]: event for event in events if event["id"] in member_event_ids
+    }
+    for missing_id in member_event_ids - theme_events.keys():
+        event_row = rows_by_id.get(missing_id)
+        if event_row is None:
+            continue
+        current_sources = [
+            records[(link.source_kind, link.source_id)]
+            for link in by_event.get(missing_id, [])
+        ]
+        if current_sources:
+            theme_events[missing_id] = _event_payload(
+                event_row, source_records=current_sources
+            )
     members: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for member_link in theme_links:
         member_event = theme_events.get(member_link.event_id)
