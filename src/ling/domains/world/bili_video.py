@@ -477,7 +477,7 @@ class BiliVideoClient:
         using_budget_deadline = (
             budget_deadline is not None and budget_deadline <= request_deadline
         )
-        deadline = budget_deadline if using_budget_deadline else request_deadline
+        deadline = min(budget_deadline, request_deadline) if budget_deadline is not None else request_deadline
         if deadline <= now:
             raise BiliVideoError("timeout")
         headers = {

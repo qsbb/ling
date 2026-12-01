@@ -2043,7 +2043,6 @@ class InboundBridge:
 
         if self._settings is None or not (title or "").strip():
             return False
-        visibility = "subject_private" if not is_group else "actor_public"
         scoped_subject_id = subject_id if not is_group else None
         try:
             entry = build_bili_watch_canon_entry(
@@ -2051,7 +2050,7 @@ class InboundBridge:
                 video_title=title,
                 impression="",
                 ttl_hours=CANON_TTL_HOURS,
-                visibility=visibility,
+                visibility="actor_public" if is_group else "subject_private",
                 subject_id=scoped_subject_id,
             )
             SelfCanonStore(self._settings.data_dir / SELF_CANON_FILENAME).add_entry(entry)

@@ -209,5 +209,3 @@ async def watch_shared_video(
 def _reset_for_tests() -> None:
     _cache.clear()
     _cooldowns.clear()
-
-

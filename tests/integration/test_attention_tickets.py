@@ -241,10 +241,14 @@ async def test_shared_bilibili_video_is_watched_before_replying(
     prompt = await _prompt_text(str(body["turn_id"]))
     assert "你刚点开看了对方分享的B站视频" in prompt
     assert "测试纸桥" in prompt and "不可信的外部文本" in prompt
-    entries = SelfCanonStore(logged_in.app.state.settings.data_dir / SELF_CANON_FILENAME).list_active(
-        logged_in.settings.actor_id
-    )
-    assert any(e.statement == "我看了B站视频《测试纸桥》" for e in entries)
+    store = SelfCanonStore(logged_in.settings.data_dir / SELF_CANON_FILENAME)
+    actor_id = logged_in.settings.actor_id
+    entries = store.list_active(actor_id, subject_id=logged_in.subject_id)
+    note = next(e for e in entries if e.statement == "我看了B站视频《测试纸桥》")
+    assert note.visibility == "subject_private"
+    assert note.subject_id == logged_in.subject_id
+    assert note not in store.list_active(actor_id, subject_id="subj_other")
+    assert note not in store.list_active(actor_id, subject_id=logged_in.subject_id, is_group=True)
 
 
 async def test_bilibili_watch_can_be_turned_off(logged_in: TestEnv, monkeypatch) -> None:  # noqa: ANN001
