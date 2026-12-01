@@ -115,11 +115,14 @@ def select_recall_phrasing_tier(
     if policy not in MENTION_POLICY_ORDER:
         raise ValueError(f"Unknown mention policy: {policy!r}")
 
-    if policy == "avoid_unless_asked" or confidence < 0.35:
+    if policy == "avoid_unless_asked":
         return "withhold"
 
     if policy == "tone_only":
         return "tone_only"
+
+    if confidence < 0.35:
+        return "withhold"
 
     normalized_age = max(0.0, age_days)
     if policy == "direct" and confidence >= 0.8 and normalized_age <= 30.0:

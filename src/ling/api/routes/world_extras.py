@@ -21,7 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ling.api.deps import ConfigDep, CurrentAuth, SettingsDep
 from ling.api.errors import LingError, not_found
-from ling.api.guards import OwnerAuth, OwnerWrite
+from ling.api.guards import OwnerAuth, OwnerWrite, OwnerWriteAction
 from ling.capabilities.creative_actions import (
     CREATIVE_DRAFTS_FILENAME,
     OPTIONAL_CREATIVE_ACTIONS,
@@ -132,7 +132,7 @@ async def save_wardrobe_item(
 
 
 @router.delete("/world/wardrobe/{outfit_id}")
-async def delete_wardrobe_item(outfit_id: str, _auth: OwnerAuth, settings: SettingsDep) -> dict[str, bool]:
+async def delete_wardrobe_item(outfit_id: str, _auth: OwnerWriteAction, settings: SettingsDep) -> dict[str, bool]:
     if not WardrobeStore(settings.data_dir).remove_item(outfit_id):
         raise not_found("衣橱条目不存在")
     return {"deleted": True}

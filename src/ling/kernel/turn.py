@@ -4057,6 +4057,7 @@ class TurnCoordinator:
                         proposals=proposals,
                         token=token,
                         queue=queue,
+                        window_id=window_id,
                     )
                 finally:
                     rounds.finish_batch()
@@ -4100,6 +4101,7 @@ class TurnCoordinator:
         proposals: Sequence[ToolCall],
         token: object,
         queue: asyncio.Queue[TurnStreamEvent | None],
+        window_id: str | None = None,
     ) -> list[ChatMessageIn]:
         """只把有唯一协议 ID 的提议和对应结果加入续步 transcript。"""
         id_counts = Counter(call.provider_call_id for call in proposals)
@@ -4203,6 +4205,9 @@ class TurnCoordinator:
                     continue
             if getattr(token, "stopped", False):
                 _reject("stopped", "这一轮被停止了，未执行")
+                continue
+            if self._emergency_stops.is_stopped(window_id or "global"):
+                _reject("emergency_stop", "工具调用已暂停，未执行")
                 continue
             assert registry is not None
             rounds.executed += 1

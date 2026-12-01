@@ -203,9 +203,48 @@ async def test_tone_only_memory_is_marked_unless_the_user_asks(inputs, post_turn
     await post_turn(user_text="好尴尬", recalled_keys=["sensitive"])
     toned = await inputs.compile(query)
     assert toned.memory_ids == ["sensitive"]
-    assert tone_hint in _prompt(toned) and tentative_hint not in _prompt(toned)
+    toned_prompt = _prompt(toned)
+    assert tone_hint in toned_prompt and tentative_hint not in toned_prompt
+    assert "记得的事：" not in toned_prompt
+    assert "仅作语气参考（不要直接提及）：" in toned_prompt
     asked = _prompt(await inputs.compile("我以前去过什么展览？"))
     assert tentative_hint in asked and tone_hint not in asked
+
+
+async def test_tone_only_is_separated_from_remembered_section_and_holds_at_low_confidence(
+    inputs, post_turn, monkeypatch,
+):
+    normal = "周末喜欢手冲咖啡"
+    sensitive = "上周参观了航海展"
+    low_conf_sensitive = "以前在海边丢过相机"
+    hits = [
+        MemoryHit("normal", "assertion", normal, Origin.user_statement, Visibility.subject_private,
+                  0.95, ["message:normal"], 1.0, None),
+        MemoryHit("sensitive", "assertion", sensitive, Origin.user_statement, Visibility.subject_private,
+                  0.95, ["message:sensitive"], 1.0, None),
+        MemoryHit("low-sensitive", "assertion", low_conf_sensitive, Origin.user_statement,
+                  Visibility.subject_private, 0.25, ["message:low-sensitive"], 1.0, None),
+    ]
+    monkeypatch.setattr(MemoryService, "recall", AsyncMock(side_effect=lambda **kw: RecallResult(hits[:])))
+    # 两次负向反应将 sensitive 与 low-sensitive 降权到 tone_only，normal 保持 direct
+    await post_turn(user_text="好尴尬", recalled_keys=["sensitive", "low-sensitive"])
+    await post_turn(user_text="好尴尬", recalled_keys=["sensitive", "low-sensitive"])
+
+    compiled = await inputs.compile("周末可以安排些什么？")
+    prompt = _prompt(compiled)
+    remembered_header = "记得的事："
+    tone_header = "仅作语气参考（不要直接提及）："
+    assert remembered_header in prompt
+    assert tone_header in prompt
+    assert "模糊的印象" not in prompt
+
+    remembered_block = prompt.split(remembered_header, 1)[1].split("\n\n", 1)[0]
+    tone_block = prompt.split(tone_header, 1)[1].split("\n\n", 1)[0]
+    assert normal in remembered_block
+    assert sensitive not in remembered_block
+    assert low_conf_sensitive not in remembered_block
+    assert f"- {sensitive}（对方不想被提起，只作语气参考，别说出这件事）" in tone_block
+    assert f"- {low_conf_sensitive}（对方不想被提起，只作语气参考，别说出这件事）" in tone_block
 
 
 async def test_tentative_hint_keeps_conflicting_assertions_in_the_conflict_section(inputs, monkeypatch):

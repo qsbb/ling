@@ -15,15 +15,19 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from ling.domains.world.bili_video import (
     BiliVideoClient,
+    VideoRef,
     VideoWatchDigest,
+    _Cooldown,
     find_video_refs,
     render_for_prompt,
     watch_video,
@@ -43,6 +47,8 @@ logger = logging.getLogger("ling.domains.world.bili_watch")
 WATCH_TIMEOUT_SECONDS = 12.0
 #: 同一视频的取数结果缓存多久。
 CACHE_TTL_SECONDS = 30 * 60
+#: 取数失败（不可用/超时/异常）的短缓存时长，避免重复死链消耗每日预算。
+FAILURE_CACHE_TTL_SECONDS = 3 * 60
 #: 每天最多取几个视频（按 UTC 日期计）。
 DAILY_LIMIT = 40
 #: 进上下文的字数上限。
@@ -63,6 +69,7 @@ _OVER_LIMIT = (
 # 测试替换点：返回一个可 `async with` 的 BiliVideoClient。
 _client_factory = BiliVideoClient
 _cache: dict[str, tuple[float, VideoWatchDigest]] = {}
+_cooldowns: dict[str, _Cooldown] = {}
 
 
 @dataclass(frozen=True)
@@ -98,6 +105,64 @@ def _take_budget(data_dir: Path, now: datetime) -> bool:
     return True
 
 
+def _open_client() -> Any:
+    """构造客户端并共享进程级限流退避表，兼容测试中的零参 factory 替换。"""
+    if _client_factory is BiliVideoClient:
+        return BiliVideoClient(cooldowns=_cooldowns)
+    try:
+        sig = inspect.signature(_client_factory)
+    except (TypeError, ValueError):
+        return _client_factory()
+    params = sig.parameters
+    if "cooldowns" in params or any(
+        param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+    ):
+        return _client_factory(cooldowns=_cooldowns)
+    return _client_factory()
+
+
+def _cache_key(ref: VideoRef) -> str:
+    """生成规范缓存键：直链按 bvid/aid + 分 P 归一，短链按规范 URL。"""
+    if ref.short_code is not None:
+        return ref.url
+    page = ref.page or 1
+    if ref.bvid is not None:
+        return f"bvid:{ref.bvid}:p{page}"
+    return f"aid:{ref.aid}:p{page}"
+
+
+def _prune_cache(now_mono: float) -> None:
+    expired = [key for key, (expires_at, _) in _cache.items() if expires_at <= now_mono]
+    for key in expired:
+        _cache.pop(key, None)
+
+
+def _store_cache(
+    raw_ref: VideoRef,
+    digest: VideoWatchDigest,
+    *,
+    now_mono: float,
+    ttl_seconds: float,
+) -> None:
+    _prune_cache(now_mono)
+    expires_at = now_mono + ttl_seconds
+    entry = (expires_at, digest)
+    keys = {_cache_key(raw_ref), raw_ref.url}
+    if digest.ref != raw_ref:
+        keys.add(_cache_key(digest.ref))
+        keys.add(digest.ref.url)
+    for key in keys:
+        _cache[key] = entry
+
+
+def _failure_reason(digest: VideoWatchDigest) -> str:
+    if "watch_timeout" in digest.missing:
+        return "加载超时"
+    if any("unavailable" in item for item in digest.missing):
+        return "视频不可见或已失效"
+    return "加载失败"
+
+
 async def watch_shared_video(
     text: str, *, data_dir: Path, now: datetime | None = None
 ) -> SharedWatch | None:
@@ -106,29 +171,34 @@ async def watch_shared_video(
     if not refs:
         return None
     ref = refs[0]
-    key = ref.url
-    cached = _cache.get(key)
-    if cached is not None and cached[0] > time.monotonic():
+    now_mono = time.monotonic()
+    _prune_cache(now_mono)
+    key = _cache_key(ref)
+    cached = _cache.get(key) or _cache.get(ref.url)
+    if cached is not None and cached[0] > now_mono:
         digest = cached[1]
     else:
         if not _take_budget(data_dir, now or datetime.now(UTC)):
             return SharedWatch(prompt=_OVER_LIMIT, watched=False)
         try:
-            async with _client_factory() as client:
+            async with _open_client() as client:
                 digest = await asyncio.wait_for(
                     watch_video(ref, client=client, budget_chars=PROMPT_BUDGET),
                     timeout=WATCH_TIMEOUT_SECONDS,
                 )
         except TimeoutError:
+            failed = VideoWatchDigest(ref, available=False, missing=("watch_timeout",))
+            _store_cache(ref, failed, now_mono=time.monotonic(), ttl_seconds=FAILURE_CACHE_TTL_SECONDS)
             return SharedWatch(prompt=_UNOPENED.format(why="加载超时"), watched=False)
         except Exception as exc:  # noqa: BLE001 - 看不成不能拖垮回复
             logger.info("B站视频取数失败: %s", type(exc).__name__)
+            failed = VideoWatchDigest(ref, available=False, missing=("watch_error",))
+            _store_cache(ref, failed, now_mono=time.monotonic(), ttl_seconds=FAILURE_CACHE_TTL_SECONDS)
             return SharedWatch(prompt=_UNOPENED.format(why="加载失败"), watched=False)
-        if digest.available:
-            _cache[key] = (time.monotonic() + CACHE_TTL_SECONDS, digest)
+        ttl = CACHE_TTL_SECONDS if digest.available else FAILURE_CACHE_TTL_SECONDS
+        _store_cache(ref, digest, now_mono=time.monotonic(), ttl_seconds=ttl)
     if not digest.available:
-        why = "视频不可见或已失效" if any("unavailable" in m for m in digest.missing) else "加载失败"
-        return SharedWatch(prompt=_UNOPENED.format(why=why), watched=False)
+        return SharedWatch(prompt=_UNOPENED.format(why=_failure_reason(digest)), watched=False)
     body = render_for_prompt(digest, budget_chars=PROMPT_BUDGET)
     lead = "你刚点开看了对方分享的B站视频。"
     if not digest.has_subtitles:
@@ -138,5 +208,6 @@ async def watch_shared_video(
 
 def _reset_for_tests() -> None:
     _cache.clear()
+    _cooldowns.clear()
 
 

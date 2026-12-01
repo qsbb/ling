@@ -1257,7 +1257,11 @@ class InboundBridge:
             record_actor_utterance(window.id, reply_text, actor_id=self._actor_id)
             if shared_watch is not None and shared_watch.watched and self._settings is not None:
                 # 真的看成、也聊过了，才记进自述台账：之后被问起能前后一致。
-                self._record_watch_note(shared_watch.title)
+                self._record_watch_note(
+                    shared_watch.title,
+                    is_group=is_group,
+                    subject_id=subject_id,
+                )
         delivered = delivery.delivered
         if turn_result.quote_dropped:
             emit_event(
@@ -2025,7 +2029,13 @@ class InboundBridge:
             )
         return watch
 
-    def _record_watch_note(self, title: str) -> bool:
+    def _record_watch_note(
+        self,
+        title: str,
+        *,
+        is_group: bool = False,
+        subject_id: str | None = None,
+    ) -> bool:
         """把「我看了B站视频《…》」写进自述台账。失败只记日志，返回是否写入。"""
         from ling.domains.persona.self_canon import SELF_CANON_FILENAME, SelfCanonStore
         from ling.domains.world.bili_watch import CANON_TTL_HOURS
@@ -2033,10 +2043,16 @@ class InboundBridge:
 
         if self._settings is None or not (title or "").strip():
             return False
+        visibility = "subject_private" if not is_group else "actor_public"
+        scoped_subject_id = subject_id if not is_group else None
         try:
             entry = build_bili_watch_canon_entry(
-                actor_id=self._actor_id, video_title=title, impression="",
+                actor_id=self._actor_id,
+                video_title=title,
+                impression="",
                 ttl_hours=CANON_TTL_HOURS,
+                visibility=visibility,
+                subject_id=scoped_subject_id,
             )
             SelfCanonStore(self._settings.data_dir / SELF_CANON_FILENAME).add_entry(entry)
         except (OSError, ValueError) as exc:

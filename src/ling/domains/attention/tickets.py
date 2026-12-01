@@ -339,7 +339,13 @@ async def _return_to_pending(
     if first_row is not None and (first_other is None or first_row < first_other):
         other.first_at = first_row
     other_due = _utc(other.due_at) or due_at
-    other.due_at = min(other_due, due_at)
+    due_candidates = [other_due, due_at]
+    if str(row.wait_reason or "") == "urgent":
+        other.wait_reason = "urgent"
+        row_due = _utc(row.due_at)
+        if row_due is not None:
+            due_candidates.append(row_due)
+    other.due_at = min(due_candidates)
     other.updated_at = now
     row.state = "cancelled"
     row.lease_until = None

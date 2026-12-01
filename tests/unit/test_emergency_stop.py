@@ -3,6 +3,8 @@
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+import asyncio
+import json
 
 import pytest
 from fastapi.testclient import TestClient
@@ -15,6 +17,7 @@ from ling.kernel import turn
 from ling.kernel.tool_view import EMERGENCY_STOP_FILENAME, EmergencyStopRegistry
 from ling.models.router import ModelRouter
 from ling.ports.config import EffectiveConfig, ProfileBinding, ProviderConfig
+from ling.ports.model import ToolCall
 
 PATH = "/v1/tools/emergency-stop"
 WINDOW = "win_" + "1" * 24
@@ -187,3 +190,61 @@ def test_api_global_stop_disables_tools_in_default_coordinator(api, monkeypatch,
     assert not ledger.availability.tools
     assert client.delete(PATH, headers=OWNER, params={"scope": "global"}).status_code == 200
     assert coordinator._tool_ledger_for_turn(config=config, profile=profile, window_id=WINDOW).enabled
+
+
+@pytest.mark.parametrize("stop_scope", [WINDOW, "global", OTHER])
+async def test_intra_batch_emergency_stop_blocks_subsequent_calls(tmp_path, stop_scope):
+    settings = Settings(data_dir=tmp_path)
+    stops = EmergencyStopRegistry(tmp_path / EMERGENCY_STOP_FILENAME)
+    registry = build_default_registry()
+    executed_ids: list[str] = []
+    real_call = registry.call_untruncated
+
+    async def call_and_activate(tool_id, args, *, internal_call_id):
+        executed_ids.append(internal_call_id)
+        if len(executed_ids) == 1:
+            stops.activate(stop_scope)
+        return await real_call(tool_id, args, internal_call_id=internal_call_id)
+
+    registry.call_untruncated = call_and_activate  # type: ignore[method-assign]
+    coordinator = turn.TurnCoordinator(
+        router=SimpleNamespace(), actor_id=settings.actor_id, persona_id=settings.persona_id,
+        cancels=turn.CancelRegistry(), settings=settings,
+        tool_calls_enabled=True, tool_registry=registry, emergency_stop_registry=stops,
+    )
+    ledger = turn._ToolLedger(turn_id="turn-batch-stop", registry=registry)
+    rounds = turn._ToolRounds()
+    rounds.start_batch()
+    proposals = [
+        ToolCall("call-1", CLOCK_NOW_TOOL_ID, "{}"),
+        ToolCall("call-2", CLOCK_NOW_TOOL_ID, "{}"),
+    ]
+    tail = await coordinator._execute_tool_batch(
+        ledger=ledger,
+        rounds=rounds,
+        step=1,
+        proposals=proposals,
+        token=SimpleNamespace(stopped=False),
+        queue=asyncio.Queue(),
+        window_id=WINDOW,
+    )
+    rounds.finish_batch()
+
+    assert len(tail) == 3
+    first_result = json.loads(tail[1].content)
+    second_result = json.loads(tail[2].content)
+    assert first_result["outcome"] == "succeeded"
+
+    if stop_scope in {WINDOW, "global"}:
+        assert len(executed_ids) == 1
+        assert [item["provider_call_id"] for item in ledger.executed] == ["call-1"]
+        assert ledger.rejected == [
+            {"provider_call_id": "call-2", "tool_id": CLOCK_NOW_TOOL_ID, "code": "emergency_stop"}
+        ]
+        assert second_result["outcome"] == "rejected"
+        assert second_result["error"]["code"] == "emergency_stop"
+    else:
+        assert len(executed_ids) == 2
+        assert [item["provider_call_id"] for item in ledger.executed] == ["call-1", "call-2"]
+        assert ledger.rejected == []
+        assert second_result["outcome"] == "succeeded"

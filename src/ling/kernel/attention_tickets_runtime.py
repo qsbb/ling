@@ -185,21 +185,36 @@ async def _flush(app, claim: ClaimedTicket, *, now: datetime | None = None) -> s
         if row is None or row.state != "claimed" or int(row.claim_generation) != claim.generation:
             return "lost"
         ids = list(row.message_ids or [])
+        base_filter = (
+            Message.id.in_(ids),
+            Message.window_id == row.window_id,
+            Message.role == "user",
+            Message.retracted_at.is_(None),
+            visible_to_model(),
+        )
         visible = list(
             (
                 await session.scalars(
                     select(Message.id)
-                    .where(
-                        Message.id.in_(ids),
-                        Message.window_id == row.window_id,
-                        Message.role == "user",
-                        Message.attention_state == "unseen",
-                        visible_to_model(),
-                    )
+                    .where(*base_filter, Message.attention_state == "unseen")
                     .order_by(Message.sequence)
                 )
             ).all()
         )
+        resuming_seen = False
+        if not visible and int(row.attempts or 0) > 1:
+            # 续跑失败/进程崩溃可能发生在消息已标 seen 并提交之后；
+            # 重试时允许捞回仍未撤回的已读消息，以便进入 _resume_delivery。
+            visible = list(
+                (
+                    await session.scalars(
+                        select(Message.id)
+                        .where(*base_filter, Message.attention_state == "seen")
+                        .order_by(Message.sequence)
+                    )
+                ).all()
+            )
+            resuming_seen = bool(visible)
         if not visible:
             await finish(session, claim.ticket_id, claim.generation, state="cancelled",
                          error="no_visible_messages", now=moment)
@@ -213,7 +228,8 @@ async def _flush(app, claim: ClaimedTicket, *, now: datetime | None = None) -> s
 
     reply_when_available, rest_may_skip = await _dialogue_flags(app, window_id)
     if (
-        wait_reason != "urgent"
+        not resuming_seen
+        and wait_reason != "urgent"
         and reply_when_available
         and availability.busy
         and moment - first_at < MAX_WAIT
@@ -239,6 +255,7 @@ async def _flush(app, claim: ClaimedTicket, *, now: datetime | None = None) -> s
             return "lost"
         connector, trusted_key = _connector_for(app, row)
         envelope_data = dict(row.envelope or {})
+        latest_message_id = row.latest_message_id
     if connector is None:
         async with session_scope() as session:
             await retry_later(session, claim.ticket_id, claim.generation,
@@ -246,6 +263,8 @@ async def _flush(app, claim: ClaimedTicket, *, now: datetime | None = None) -> s
         return "retry"
 
     envelope = InteractionEnvelope.model_validate(envelope_data)
+    if latest_message_id and visible[-1] != latest_message_id:
+        envelope = envelope.model_copy(update={"reply_to": None})
     resume = TicketResume(message_ids=tuple(visible), note=note)
     outcome = await process_inbound_payload(
         app,

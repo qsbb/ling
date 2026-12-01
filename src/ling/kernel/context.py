@@ -219,21 +219,32 @@ def _memory_evidence(
         ):
             candidate_refs[hit.memory_id] = f"m{len(selected) + 1}"
         candidate_hits = [*selected, hit]
-        candidate = render_evidence(candidate_hits, refs=candidate_refs) + "\n"
-        # 在冲突分类完成后装饰展示文本，保留用于比较的原始断言。
-        for item in candidate_hits:
-            if item.memory_id in tentative_ids:
+        mentionable_hits = [item for item in candidate_hits if item.memory_id not in tone_only_ids]
+        tone_only_hits = [item for item in candidate_hits if item.memory_id in tone_only_ids]
+        parts: list[str] = []
+        if mentionable_hits:
+            rendered = render_evidence(mentionable_hits, refs=candidate_refs) + "\n"
+            # 在冲突分类完成后装饰展示文本，保留用于比较的原始断言。
+            for item in mentionable_hits:
+                if item.memory_id not in tentative_ids:
+                    continue
                 hint = "（印象模糊，提及请用试探口吻）"
-            elif item.memory_id in tone_only_ids:
-                hint = "（对方不想被提起，只作语气参考，别说出这件事）"
-            else:
-                continue
-            ref = candidate_refs.get(item.memory_id)
-            marker = f"[{ref}] " if ref else ""
-            excerpt = item.text if len(item.text) <= 240 else item.text[:239].rstrip() + "…"
-            bullet = f"- {marker}" + excerpt.replace("\n", "\n  ")
-            candidate = candidate.replace(f"\n{bullet}\n", f"\n{bullet}{hint}\n", 1)
-        candidate = candidate.removesuffix("\n")
+                ref = candidate_refs.get(item.memory_id)
+                marker = f"[{ref}] " if ref else ""
+                excerpt = item.text if len(item.text) <= 240 else item.text[:239].rstrip() + "…"
+                bullet = f"- {marker}" + excerpt.replace("\n", "\n  ")
+                rendered = rendered.replace(f"\n{bullet}\n", f"\n{bullet}{hint}\n", 1)
+            parts.append(rendered.removesuffix("\n"))
+        if tone_only_hits:
+            tone_lines: list[str] = []
+            for item in tone_only_hits:
+                ref = candidate_refs.get(item.memory_id)
+                marker = f"[{ref}] " if ref else ""
+                excerpt = item.text if len(item.text) <= 240 else item.text[:239].rstrip() + "…"
+                bullet = f"- {marker}" + excerpt.replace("\n", "\n  ")
+                tone_lines.append(f"{bullet}（对方不想被提起，只作语气参考，别说出这件事）")
+            parts.append("仅作语气参考（不要直接提及）：\n" + "\n".join(tone_lines))
+        candidate = "\n\n".join(parts)
         if estimate_tokens(candidate) > budget or len(candidate) > budget * 2:
             continue
         selected.append(hit)

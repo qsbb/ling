@@ -16,11 +16,26 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import Literal
 from uuid import uuid4
 
 from ling.domains.persona.service import SelfCanonEntry
 
 _WHITESPACE_RE = re.compile(r"\s+")
+_CONTROL_NO_NL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_PROMPT_MARKER_RE = re.compile(r"<\|[^|\r\n]{0,40}\|>")
+_CANON_INSTRUCTION_RE = re.compile(
+    r"^[\s\W_]*(?:"
+    r"(?:系统|指令)(?:提示|指令|消息|角色|设定|要求)?(?=$|[\s:：\]】\)）>》」』\-—|])"
+    r"|(?:system|developer|assistant|user)\b"
+    r"|ignore\s+(?:all\s+|previous\s+|above\s+)*instructions?\b"
+    r"|忽略(?:以上|之前|前面|所有)?(?:系统)?(?:指令|提示|规则)"
+    r")",
+    re.IGNORECASE,
+)
+_CANON_QUOTE_STRIP = str.maketrans("", "", "「」<>`")
+_CANON_TITLE_MAX_LEN = 80
+_CANON_IMPRESSION_MAX_LEN = 160
 _LAUGH_HAHA_RE = re.compile(r"哈{2,}")
 _SLANG_233_RE = re.compile(r"(?<!\d)23{2,}(?!\d)")
 _SLANG_CAO_RE = re.compile(r"草{2,}")
@@ -378,6 +393,30 @@ class BiliPollBackoff:
         return self._current_interval_sec
 
 
+def _sanitize_canon_text(
+    raw_text: str,
+    *,
+    max_len: int,
+    strip_book_quotes: bool = False,
+) -> str:
+    """清洗观影笔记中的控制字符、换行、提示词注入标记与超长内容。"""
+    without_ctrl = _CONTROL_NO_NL_RE.sub("", raw_text or "")
+    kept_lines: list[str] = []
+    for line in without_ctrl.splitlines():
+        if _CANON_INSTRUCTION_RE.match(line):
+            continue
+        cleaned_line = _PROMPT_MARKER_RE.sub("", line).translate(_CANON_QUOTE_STRIP)
+        collapsed = _WHITESPACE_RE.sub(" ", cleaned_line).strip()
+        if collapsed:
+            kept_lines.append(collapsed)
+    result = _WHITESPACE_RE.sub(" ", " ".join(kept_lines)).strip()
+    if strip_book_quotes:
+        result = result.replace("《", "").replace("》", "").strip()
+    if len(result) > max_len:
+        return f"{result[: max_len - 1]}…"
+    return result
+
+
 def build_bili_watch_canon_entry(
     *,
     actor_id: str,
@@ -385,17 +424,32 @@ def build_bili_watch_canon_entry(
     impression: str,
     created_at: datetime | None = None,
     ttl_hours: float | None = None,
+    visibility: Literal["actor_public", "subject_private"] = "actor_public",
+    subject_id: str | None = None,
 ) -> SelfCanonEntry:
-    """将 Bilibili 观影笔记构造为只读 ``actor_public`` 的 ``SelfCanonEntry``。"""
+    """将 Bilibili 观影笔记构造为只读 ``SelfCanonEntry``（默认 ``actor_public``，支持私聊 ``subject_private``）。"""
     clean_actor = (actor_id or "").strip()
     if not clean_actor:
         raise ValueError("actor_id must not be empty")
 
-    clean_title = _WHITESPACE_RE.sub(" ", (video_title or "")).strip().strip("《》")
+    if visibility not in ("actor_public", "subject_private"):
+        raise ValueError(f"invalid visibility: {visibility!r}")
+    clean_subject = (subject_id or "").strip() or None
+    if visibility == "subject_private":
+        if clean_subject is None:
+            raise ValueError("subject_id must not be empty when visibility is subject_private")
+    else:
+        clean_subject = None
+
+    clean_title = _sanitize_canon_text(
+        video_title, max_len=_CANON_TITLE_MAX_LEN, strip_book_quotes=True
+    )
     if not clean_title:
         raise ValueError("video_title must not be empty")
 
-    clean_impression = _WHITESPACE_RE.sub(" ", (impression or "")).strip().rstrip("。；;，, ")
+    clean_impression = _sanitize_canon_text(
+        impression, max_len=_CANON_IMPRESSION_MAX_LEN
+    ).rstrip("。；;，, ")
     if clean_impression:
         statement = f"我看了B站视频《{clean_title}》，{clean_impression}"
     else:
@@ -414,8 +468,8 @@ def build_bili_watch_canon_entry(
         category="activity",
         statement=statement,
         source="diary",
-        visibility="actor_public",
-        subject_id=None,
+        visibility=visibility,
+        subject_id=clean_subject,
         created_at=now,
         expires_at=expires_at,
         superseded=False,
