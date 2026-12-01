@@ -156,7 +156,7 @@
       ],
       "url": "https://github.com/qsbb/ling/releases/tag/v0.1.1"
     },
-    "0.1.3": {
+    "0.1.4": {
       "summary": "Web 聊天支持断线续传，OneBot 私聊可合并连发，控制台新增生图与每日备份",
       "items": [
         "聊天断线后尝试接回本轮，历史页晚到时保留刚发送的消息",
@@ -165,7 +165,7 @@
         "所有者可跨进程急停工具。更新确认过期后可重新检查，迁移后更新失败时按条件恢复旧版本",
         "PostgreSQL 迁移到 0104，新增私聊待看票据表"
       ],
-      "url": "https://github.com/qsbb/ling/releases/tag/v0.1.3"
+      "url": "https://github.com/qsbb/ling/releases/tag/v0.1.4"
     }
   }
 }
