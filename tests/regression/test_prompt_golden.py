@@ -89,7 +89,7 @@ async def compile_prompt(
     async with session_scope() as session:
         compiled = await ContextCompiler(
             session, actor_id=env.settings.actor_id, persona_id=env.settings.persona_id,
-            group_history=group_history,
+            group_history=group_history, data_dir=env.settings.data_dir,
         ).compile(
             subject_id=env.subject_id,
             window_id=window_id,
