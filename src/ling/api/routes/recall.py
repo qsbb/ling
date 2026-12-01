@@ -32,6 +32,7 @@ from sqlalchemy import select, update
 
 from ling.api.deps import ConversationDep, CurrentAuth, DbSession
 from ling.api.errors import LingError
+from ling.api.guards import OwnerWriteAction
 from ling.contracts.v1 import ErrorCode, RecallMessageOut, RecallProposalOut
 from ling.domains.conversation.recall import (
     RECALL_LIMITER,
@@ -272,7 +273,7 @@ async def list_recall_proposals(
 async def confirm_recall_proposal(
     conversation_id: str,
     proposal_id: str,
-    auth: CurrentAuth,
+    auth: OwnerWriteAction,
     conversation: ConversationDep,
     session: DbSession,
     request: Request,
@@ -293,11 +294,6 @@ async def confirm_recall_proposal(
     与 `POST .../messages/{id}/recall` 完全一致（它们最终跑的是同一段代码），
     区别只在入口：这个入口还要求"确实有一条待确认提议"。
     """
-    if str(getattr(auth.user, "role", "")) != "owner":
-        raise LingError(
-            ErrorCode.forbidden, "只有主人可以确认撤回", status_code=403, detail="not_owner"
-        )
-
     window = await conversation.get_window(conversation_id, subject_id=auth.user.subject_id)
 
     # **先原子地"占有"这条提议，再执行撤回。**

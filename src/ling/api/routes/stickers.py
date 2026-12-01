@@ -18,7 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ling.api.deps import ConfigDep, CurrentAuth, DbSession, RouterDep, SettingsDep
 from ling.api.errors import LingError, not_found
-from ling.api.guards import OwnerAuth, OwnerWrite, OwnerWriteAction
+from ling.api.guards import OwnerWrite, OwnerWriteAction
 from ling.capabilities.platform_matrix import list_platform_capabilities
 from ling.contracts.v1 import ErrorCode
 from ling.domains.media.describe import MediaDescribeError, MediaDescriber
@@ -82,7 +82,7 @@ async def list_stickers_route(
 @router.post("/stickers", status_code=201)
 async def create_sticker_route(
     body: StickerCreateRequest,
-    _auth: OwnerAuth,
+    _auth: OwnerWrite,
     settings: SettingsDep,
 ) -> dict[str, Any]:
     store = _store(settings)
@@ -147,7 +147,7 @@ async def classify_stickers(
 @router.patch("/stickers/policy")
 async def update_sticker_policy_route(
     body: StickerPolicyRequest,
-    _auth: OwnerAuth,
+    _auth: OwnerWrite,
     settings: SettingsDep,
 ) -> dict[str, Any]:
     store = _store(settings)
@@ -161,7 +161,7 @@ async def update_sticker_policy_route(
 @router.delete("/stickers/{sticker_id}")
 async def delete_sticker_route(
     sticker_id: str,
-    _auth: OwnerAuth,
+    _auth: OwnerWriteAction,
     settings: SettingsDep,
 ) -> dict[str, Any]:
     deleted = _store(settings).delete_sticker(sticker_id)

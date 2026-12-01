@@ -206,12 +206,12 @@ class _FakeSettings:
     data_dir: Path
 
 
-def _build_test_client(tmp_path: Path, *, role: str) -> TestClient:
+def _build_test_client(tmp_path: Path, *, role: str, source: str = "bearer") -> TestClient:
     app = FastAPI()
     register_error_handlers(app)
     app.include_router(stickers_routes.router, prefix="/v1")
 
-    fake_auth = AuthContext(user=_FakeUser(role=role), token="test-token", source="bearer")  # type: ignore[arg-type]
+    fake_auth = AuthContext(user=_FakeUser(role=role), token="test-token", source=source)  # type: ignore[arg-type]
     fake_settings = _FakeSettings(data_dir=tmp_path)
 
     app.dependency_overrides[current_auth] = lambda: fake_auth
@@ -293,3 +293,67 @@ def test_stickers_routes_enforce_owner_for_writes(tmp_path: Path) -> None:
     )
     assert client.patch("/v1/stickers/policy", json={"frequency": "never"}).status_code == 403
     assert client.delete("/v1/stickers/stk_anything").status_code == 403
+
+
+def test_stickers_routes_enforce_write_guards(tmp_path: Path) -> None:
+    cookie_client = _build_test_client(tmp_path, role="owner", source="cookie")
+    valid_origin = {"Origin": "http://testserver"}
+    bad_origin = {"Origin": "https://evil.example"}
+
+    # POST /v1/stickers: OwnerWrite (requires application/json + same-origin on cookie)
+    no_origin_post = cookie_client.post(
+        "/v1/stickers",
+        json={"label": "无来源", "emotion": "happy", "image_url": TINY_PNG_DATA_URL},
+    )
+    assert no_origin_post.status_code == 403
+    assert no_origin_post.json()["error"]["detail"] == "bad_origin"
+
+    bad_ct_post = cookie_client.post(
+        "/v1/stickers",
+        content="not-json",
+        headers={**valid_origin, "Content-Type": "text/plain"},
+    )
+    assert bad_ct_post.status_code == 422
+    assert bad_ct_post.json()["error"]["detail"] == "content_type_required"
+
+    ok_post = cookie_client.post(
+        "/v1/stickers",
+        json={"label": "同源新增", "emotion": "happy", "image_url": TINY_PNG_DATA_URL},
+        headers=valid_origin,
+    )
+    assert ok_post.status_code == 201
+    sticker_id = ok_post.json()["item"]["sticker_id"]
+
+    # PATCH /v1/stickers/policy: OwnerWrite (requires application/json + same-origin on cookie)
+    bad_origin_patch = cookie_client.patch(
+        "/v1/stickers/policy",
+        json={"frequency": "active"},
+        headers=bad_origin,
+    )
+    assert bad_origin_patch.status_code == 403
+    assert bad_origin_patch.json()["error"]["detail"] == "bad_origin"
+
+    bad_ct_patch = cookie_client.patch(
+        "/v1/stickers/policy",
+        content="frequency=active",
+        headers={**valid_origin, "Content-Type": "text/plain"},
+    )
+    assert bad_ct_patch.status_code == 422
+    assert bad_ct_patch.json()["error"]["detail"] == "content_type_required"
+
+    ok_patch = cookie_client.patch(
+        "/v1/stickers/policy",
+        json={"frequency": "active"},
+        headers=valid_origin,
+    )
+    assert ok_patch.status_code == 200
+    assert ok_patch.json() == {"frequency": "active"}
+
+    # DELETE /v1/stickers/{id}: OwnerWriteAction (no Content-Type required, same-origin on cookie)
+    no_origin_del = cookie_client.delete(f"/v1/stickers/{sticker_id}")
+    assert no_origin_del.status_code == 403
+    assert no_origin_del.json()["error"]["detail"] == "bad_origin"
+
+    ok_del = cookie_client.delete(f"/v1/stickers/{sticker_id}", headers=valid_origin)
+    assert ok_del.status_code == 200
+    assert ok_del.json() == {"deleted": True, "sticker_id": sticker_id}
