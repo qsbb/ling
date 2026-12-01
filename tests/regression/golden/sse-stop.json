@@ -52,7 +52,8 @@
       "expression": {
         "at": [],
         "poke": [],
-        "quote": "null"
+        "quote": "null",
+        "sticker": "null"
       },
       "message": {
         "attempt": "integer",
