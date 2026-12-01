@@ -407,8 +407,10 @@
   },
   "version": {
     "body": {
+      "api_contract": "string",
       "commit": "string",
       "current": "string",
+      "node_role": "string",
       "schema_version": "string",
       "web_manifest_sha256": "null"
     },

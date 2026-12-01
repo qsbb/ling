@@ -11,6 +11,7 @@ import os
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
@@ -40,6 +41,17 @@ def _int(name: str, default: int) -> int:
     if raw is None or not raw.strip():
         return default
     return int(raw)
+
+
+def _node_role() -> Literal["hub", "edge"]:
+    raw = (os.environ.get("LING_NODE_ROLE") or "hub").strip().lower()
+    if not raw:
+        return "hub"
+    if raw == "hub":
+        return "hub"
+    if raw == "edge":
+        return "edge"
+    raise ValueError(f"LING_NODE_ROLE 必须为 'hub' 或 'edge'，收到: {raw!r}")
 
 
 def warn_deprecated_env() -> None:
@@ -88,6 +100,8 @@ class Settings:
 
     # 运行环境
     env: str = field(default_factory=lambda: os.environ.get("LING_ENV", "dev"))
+    # 节点角色：hub（主节点，连接外部机器人渠道）或 edge（个人边缘节点，跳过外部机器人连接）
+    node_role: Literal["hub", "edge"] = field(default_factory=_node_role)
     data_dir: Path = field(
         default_factory=lambda: Path(os.environ.get("LING_DATA_DIR", REPO_ROOT / ".data"))
     )

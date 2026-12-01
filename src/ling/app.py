@@ -49,6 +49,11 @@ setup_logging(role="api")
 logger = logging.getLogger("ling.app")
 
 
+def should_start_external_connectors(settings: Settings) -> bool:
+    """仅 hub 节点启动外部 QQ 机器人接入器。"""
+    return settings.node_role != "edge"
+
+
 async def _recover_dangling_turns() -> None:
     """服务重启恢复：把**长时间无更新**的轮次修正为 failed。
 
@@ -255,7 +260,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     )
     connector_runtime = ConnectorRuntime(app)
     app.state.connector_runtime = connector_runtime
+    app.state.external_connectors_enabled = should_start_external_connectors(settings)
+
     async def _start_onebot(values: dict, instance_id: str) -> dict:
+        if not should_start_external_connectors(app.state.settings):
+            return {}
         from connectors.onebot.connector import OneBotV11Connector
         from connectors.onebot.ws_client import OneBotWsClient
         from connectors.onebot.ws_server import OneBotWsServer
@@ -293,6 +302,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         return components
 
     async def _start_qqbot(values: dict, instance_id: str) -> dict:
+        if not should_start_external_connectors(app.state.settings):
+            return {}
         from connectors.qqbot.connector import QQBotConnector
         from connectors.qqbot.ws_gateway import QQBotGateway
 
@@ -368,57 +379,68 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 "LING_ACCESS_GROUPS": sorted(_access_effective.allow_groups)},
     )
 
-    from ling.infra.models import DEFAULT_INSTANCE_ID, ConnectorConfigHead, ConnectorInstance
-    from ling.settings.connector_service import (
-        STATE_ROLLED_BACK,
-        ConnectorConfigService,
-        SwapOutcome,
-    )
+    if not should_start_external_connectors(settings):
+        logger.info(
+            "node_role=edge：跳过外部机器人接入器启动（OneBot / QQBot），"
+            "仅保留本地 API 与同步能力"
+        )
+    else:
+        from ling.infra.models import DEFAULT_INSTANCE_ID, ConnectorConfigHead, ConnectorInstance
+        from ling.settings.connector_service import (
+            STATE_ROLLED_BACK,
+            ConnectorConfigService,
+            SwapOutcome,
+        )
 
-    async with session_scope() as session:
-        interrupted = list((await session.execute(select(ConnectorConfigHead).where(
-            ConnectorConfigHead.candidate_revision_id.is_not(None),
-        ))).scalars())
-        recovery = ConnectorConfigService(settings=settings, box=box, runtime=connector_runtime)
-        for head in interrupted:
-            await recovery._mark_failed(
-                session, scope=head.scope, instance_id=head.instance_id,
-                revision_id=cast(str, head.candidate_revision_id),
-                outcome=SwapOutcome(ok=False, error_code="activation_interrupted",
-                                    error_safe="上次配置切换被中断，已恢复已发布配置"),
-                state=STATE_ROLLED_BACK,
-            )
-        rows = list((await session.execute(select(ConnectorInstance))).scalars())
-        enabled_instances = {(row.scope, row.instance_id) for row in rows
-                             if row.enabled and row.deleted_at is None}
-        present = {(row.scope, row.instance_id) for row in rows}
-        for scope in (_cf.SCOPE_ONEBOT, _cf.SCOPE_QQBOT):
-            if (scope, DEFAULT_INSTANCE_ID) not in present:
-                enabled_instances.add((scope, DEFAULT_INSTANCE_ID))
-        startup_values = []
-        for scope, instance_id in sorted(enabled_instances):
-            if scope == _cf.SCOPE_ACCESS:
-                continue
-            resolved = await _ov.resolve_field_values(
-                session, scope=scope, instance_id=instance_id, settings=settings,
-                onebot=_env_onebot_config(), qqbot=_env_qqbot_config(settings),
-                box=box, include_secrets=True,
-            )
-            startup_values.append((scope, instance_id, resolved.fields_by_key()))
-    try:
-        for scope, instance_id, values in startup_values:
-            outcome = await connector_runtime.apply(
-                scope, instance_id=instance_id, values=values, operation_id="startup"
-            )
-            if not outcome.ok:
-                logger.error("接入器启动失败 scope=%s instance=%s code=%s",
-                             scope, instance_id, outcome.error_code)
-    except BaseException:
-        await connector_runtime.shutdown()
-        raise
+        async with session_scope() as session:
+            interrupted = list((await session.execute(select(ConnectorConfigHead).where(
+                ConnectorConfigHead.candidate_revision_id.is_not(None),
+            ))).scalars())
+            recovery = ConnectorConfigService(settings=settings, box=box, runtime=connector_runtime)
+            for head in interrupted:
+                await recovery._mark_failed(
+                    session, scope=head.scope, instance_id=head.instance_id,
+                    revision_id=cast(str, head.candidate_revision_id),
+                    outcome=SwapOutcome(ok=False, error_code="activation_interrupted",
+                                        error_safe="上次配置切换被中断，已恢复已发布配置"),
+                    state=STATE_ROLLED_BACK,
+                )
+            rows = list((await session.execute(select(ConnectorInstance))).scalars())
+            enabled_instances = {(row.scope, row.instance_id) for row in rows
+                                 if row.enabled and row.deleted_at is None}
+            present = {(row.scope, row.instance_id) for row in rows}
+            for scope in (_cf.SCOPE_ONEBOT, _cf.SCOPE_QQBOT):
+                if (scope, DEFAULT_INSTANCE_ID) not in present:
+                    enabled_instances.add((scope, DEFAULT_INSTANCE_ID))
+            startup_values = []
+            for scope, instance_id in sorted(enabled_instances):
+                if scope == _cf.SCOPE_ACCESS:
+                    continue
+                resolved = await _ov.resolve_field_values(
+                    session, scope=scope, instance_id=instance_id, settings=settings,
+                    onebot=_env_onebot_config(), qqbot=_env_qqbot_config(settings),
+                    box=box, include_secrets=True,
+                )
+                startup_values.append((scope, instance_id, resolved.fields_by_key()))
+        try:
+            for scope, instance_id, values in startup_values:
+                outcome = await connector_runtime.apply(
+                    scope, instance_id=instance_id, values=values, operation_id="startup"
+                )
+                if not outcome.ok:
+                    logger.error("接入器启动失败 scope=%s instance=%s code=%s",
+                                 scope, instance_id, outcome.error_code)
+        except BaseException:
+            await connector_runtime.shutdown()
+            raise
     await _recover_dangling_turns()
     await _bootstrap(settings)
-    logger.info("ling api 就绪 env=%s db=%s", settings.env, _safe_db(settings.database_url))
+    logger.info(
+        "ling api 就绪 env=%s role=%s db=%s",
+        settings.env,
+        settings.node_role,
+        _safe_db(settings.database_url),
+    )
     from ling.domains.speech.asr_runtime import stop_worker, worker_loop
     asr_worker = asyncio.create_task(worker_loop(app), name="asr-worker")
     # 私聊待看票据（连发合并 / 有空才回）的执行者。只有循环真的在跑，入站才会
@@ -500,6 +522,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     from ling.api.routes import recall as recall_routes
     from ling.api.routes import settings as settings_routes
     from ling.api.routes import stickers as stickers_routes
+    from ling.api.routes import sync as sync_routes
     from ling.api.routes import telemetry as telemetry_routes
     from ling.api.routes import tool_plugins as tool_plugins_routes
     from ling.api.routes import version as version_routes
@@ -566,6 +589,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # 与 `actor.py` 里的单例 `/v1/persona`（= 当前激活人格的快捷方式）并存。
     app.include_router(persona_routes.router, prefix="/v1")
     app.include_router(version_routes.router, prefix="/v1")
+    app.include_router(sync_routes.router, prefix="/v1")
     # 运行日志（本进程的环形缓冲）。观察代价极低，且日志页是运维的常驻入口，
     # 所以**无条件注册**——不像 qq/qqbot 那样按开关注册。
     app.include_router(logs_routes.router, prefix="/v1")
@@ -578,7 +602,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(life_timeline_routes.router, prefix="/v1")
     # W2 管理端点：已实现未测试；前端未开放入口，只供鉴权后的 API 使用
     app.include_router(manage.router, prefix="/v1")
-    if settings.qq_enabled:
+    if settings.qq_enabled and should_start_external_connectors(settings):
         from ling.api.routes import qq
 
         app.include_router(qq.router)

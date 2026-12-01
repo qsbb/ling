@@ -466,6 +466,9 @@ async def _latest_for_submission() -> LatestRelease:
         return _empty_release()
 
 
+API_CONTRACT_VERSION = "1.0"
+
+
 @router.get("/version")
 async def version_info(
     auth: CurrentAuth, settings: SettingsDep, response: Response
@@ -475,6 +478,8 @@ async def version_info(
     response.headers["Cache-Control"] = "no-store"
     return {
         "schema_version": "v1",
+        "api_contract": API_CONTRACT_VERSION,
+        "node_role": settings.node_role,
         "current": current_version(),
         "commit": build_commit(),
         "web_manifest_sha256": web_manifest_digest(settings.web_dist),
