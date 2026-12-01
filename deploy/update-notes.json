@@ -177,6 +177,16 @@
         "修复表情包、天气、日记和创作响应接线，补齐部分写入校验"
       ],
       "url": "https://github.com/qsbb/ling/releases/tag/v0.1.5"
+    },
+    "0.1.6": {
+      "summary": "串行化 PostgreSQL 迁移，增加边缘同步接口和 Web 静态包发布工具",
+      "items": [
+        "生产迁移由数据库会话锁串行执行，缺少迁移脚本时中止启动",
+        "增加所有者同步快照和幂等轮次接收接口",
+        "独立校验、切换与回滚 Web 静态包，并提供可选网关示例",
+        "Worker 轻量探活，容器可配置受信转发来源"
+      ],
+      "url": "https://github.com/qsbb/ling/releases/tag/v0.1.6"
     }
   }
 }
