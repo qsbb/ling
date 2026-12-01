@@ -212,15 +212,7 @@ COPY --chown=ling:ling migrations ./migrations
 # 阶段 1 的构建结果。只拷 dist：node_modules 与构建缓存都不进运行时。
 COPY --from=web --chown=ling:ling /web/dist /app/web
 
-# 下面是 deploy/web_manifest.py 的 `release_inputs` 全部输入，缺一个就 fail closed：
-#   仓库根：pyproject.toml / README.md / alembic.ini
-#   deploy/：Dockerfile.api / entrypoint.sh / requirements.runtime.lock
-#   src / connectors / migrations 全树（上面已经拷了）
-#   clients/web-console：package.json / pnpm-lock.yaml / index.html /
-#                        tsconfig.json / vite.config.ts 与 src 全树
-# 保留这份 Web 源码与 deploy 输入，是为了让"镜像内清单 ↔ 镜像内文件"可被
-# 独立复核（在容器里也能手动重跑 verify）。**不放** .env、token、Docker socket
-# 或宿主 .run：那些也不在 .dockerignore 放行的范围内。
+# 携带 Web 构建输入和校验工具，便于在容器内复核静态产物。
 COPY --chown=ling:ling pyproject.toml README.md ./
 COPY --chown=ling:ling deploy/Dockerfile.api deploy/entrypoint.sh \
      deploy/web_manifest.py deploy/requirements.runtime.lock \
@@ -243,10 +235,7 @@ RUN python3 /app/deploy/web_manifest.py create /app clients/web-console /app/web
  && python3 /app/deploy/web_manifest.py verify /app clients/web-console /app/web .ling-web-manifest.json \
  && chown -R ling:ling /app/web
 
-# 入口脚本跟着清单输入走 `deploy/entrypoint.sh` 这个仓库内路径（清单里记的是
-# 该路径的哈希），因此镜像内路径从 /app/entrypoint.sh 变成
-# /app/deploy/entrypoint.sh。仓库内没有其它地方引用旧路径（compose 不覆盖
-# entrypoint；`run ... api migrate` 走的是 CMD）。
+# 入口脚本沿用镜像内的 /app/deploy/entrypoint.sh。
 RUN chmod +x /app/deploy/entrypoint.sh
 
 # 放在全部内容层之后，使源码更新不影响依赖安装层的缓存。

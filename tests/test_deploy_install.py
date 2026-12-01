@@ -56,8 +56,7 @@ def fake_repo(tmp_path: Path) -> tuple[Path, dict[str, str]]:
     )
     shutil.copy2(REPO_ROOT / "deploy" / "compose.yaml", repo / "deploy" / "compose.yaml")
 
-    # web_manifest() 的清单包含后端发布输入；这里复制真实的小文件/目录，
-    # 让清单校验跑在可运行的仓库结构上，而不是只靠 mock 返回。
+    # 复制安装器需要的后端文件，让脚本在完整的仓库结构上运行。
     for rel in BACKEND_FILES:
         dest = repo / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -539,8 +538,7 @@ def test_default_install_builds_then_starts_and_prints_help_without_secrets(
         assert name in data["dist_files"]
     assert "src/App.tsx" in data["release_inputs"]
     assert "public/robots.txt" in data["release_inputs"]
-    assert "backend/src/ling/__init__.py" in data["release_inputs"]
-    assert "backend/deploy/requirements.runtime.lock" in data["release_inputs"]
+    assert not any(name.startswith("backend/") for name in data["release_inputs"])
 
     env_text = (repo / "deploy" / ".env").read_text(encoding="utf-8")
     # 只断言**生效行**：绝对路径只允许出现在注释里当人工核对提示。旧断言直接
@@ -1243,8 +1241,6 @@ def test_prebuilt_matching_dist_installs_without_rebuild(
         "clients/web-console/src/App.tsx",
         "clients/web-console/public/robots.txt",
         "clients/web-console/pnpm-lock.yaml",
-        "pyproject.toml",
-        "src/ling/__init__.py",
     ],
 )
 def test_prebuilt_rejects_changed_release_input(
@@ -1260,6 +1256,23 @@ def test_prebuilt_rejects_changed_release_input(
     assert proc.returncode != 0
     assert "不是同一发布版本" in proc.stderr
     assert "up -d" not in calls
+
+
+@pytest.mark.parametrize("changed", ["pyproject.toml", "src/ling/__init__.py"])
+def test_prebuilt_reuses_web_after_backend_only_change(
+    fake_repo: tuple[Path, dict[str, str]], changed: str
+) -> None:
+    repo, env = fake_repo
+    make_prebuilt(repo, env)
+    before = tree_hash(dist_dir(repo))
+    target = repo / changed
+    target.write_text(target.read_text(encoding="utf-8") + "\n# changed\n", encoding="utf-8")
+
+    proc, calls = run_install(repo, env, "--prebuilt-web")
+
+    assert proc.returncode == 0, proc.stderr
+    assert "up -d --no-build" in calls
+    assert tree_hash(dist_dir(repo)) == before
 
 
 def test_prebuilt_rejects_changed_asset_hash(fake_repo: tuple[Path, dict[str, str]]) -> None:
