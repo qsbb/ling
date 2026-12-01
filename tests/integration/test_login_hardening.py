@@ -380,43 +380,25 @@ async def test_scrypt_runs_off_the_event_loop(
 async def test_concurrent_logins_do_not_serialize(
     web_env: TestEnv, monkeypatch: pytest.MonkeyPatch, limiter: LoginRateLimiter
 ) -> None:
-    """并发登录不该按"每人 50ms"串行叠加。
+    """五个并发登录都能进入密码校验，任何一个都不必先等另一个校验完成。"""
+    count = 5
+    concurrent_checks = threading.Barrier(count, timeout=10)
 
-    `to_thread` 走默认线程池（本机 12 核 → 16 个 worker），5 个并发登录的
-    墙钟应明显短于串行的 5×50ms。
-
-    **不写死绝对毫秒数**：先在同一进程里量一遍串行基线，再要求并发比它
-    快——绝对阈值会被机器负载、首次建连（asyncpg 冷启动）和 CI 抖动打穿。
-    第一次调用是 warm-up，不计入基线（它会顺带把连接池填好）。
-    """
-    def _slow_verify(password: str, stored: str) -> bool:
-        time.sleep(0.05)
-        return password == "tester-password" and not stored.startswith("scrypt$16384$8$1$bGluZy1kdW1teQ")
+    def _verify_together(_password: str, _stored: str) -> bool:
+        try:
+            concurrent_checks.wait()
+        except threading.BrokenBarrierError as error:
+            raise AssertionError("并发登录未能同时进入密码校验") from error
+        return False
 
     import ling.domains.identity.service as svc
 
-    monkeypatch.setattr(svc, "verify_password", _slow_verify)
-
-    # warm-up：连接池 + 首条查询 + 代码路径预热的开销不该算进基线
-    await _login(web_env, "tester", "wrong-password")
-
-    start = time.perf_counter()
-    for _ in range(5):
-        await _login(web_env, "tester", "wrong-password")
-    serial = time.perf_counter() - start
-
-    start = time.perf_counter()
+    monkeypatch.setattr(svc, "verify_password", _verify_together)
     results = await asyncio.gather(
-        *[_login(web_env, "tester", "wrong-password") for _ in range(5)]
+        *[_login(web_env, "tester", "wrong-password") for _ in range(count)]
     )
-    parallel = time.perf_counter() - start
 
     assert all(r.status_code == 401 for r in results)
-    # 串行 5×50ms=250ms 起步；并发若被事件循环串起来就会和基线一样慢
-    assert parallel < serial * 0.6, (
-        f"5 个并发登录 {parallel * 1000:.0f}ms vs 串行基线 {serial * 1000:.0f}ms，"
-        "scrypt 仍在独占事件循环"
-    )
 
 
 # ---------------------------------------------------------------- 4. 语义诚实
