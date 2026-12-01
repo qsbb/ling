@@ -175,6 +175,31 @@ def test_query_filter_is_case_insensitive_substring() -> None:
     assert recent_logs(limit=50, logger=TEST_LOGGER, query="不存在的词") == []
 
 
+def test_query_filter_matches_trace_turn_session_and_event_name() -> None:
+    """q 大小写不敏感匹配 trace_id / turn_id / session_id / event_name（用于 LogsPage ?q=<trace_id>）。"""
+    from ling.logging_setup import logging_context
+
+    trace_a = "ab12cd34ef5600112233445566778899"
+    trace_b = "99887766554433221100fedcba432100"
+
+    with logging_context(trace_id=trace_a, turn_id="turn_Alpha_1", session_id="sess_One"):
+        _emit(logging.INFO, "第一条", extra={"event_name": "Turn_Started"})
+    with logging_context(trace_id=trace_b, turn_id="turn_Beta_2", session_id="sess_Two"):
+        _emit(logging.INFO, "第二条", extra={"event_name": "Turn_Finished"})
+    _emit(logging.INFO, "无关联字段")
+
+    # 按 trace_id（含大写）精确过滤，不命中其它条目
+    by_trace = [e.message for e in recent_logs(limit=50, logger=TEST_LOGGER, query=trace_a.upper())]
+    assert by_trace == ["第一条"]
+    # trace_id 子串同样命中
+    by_trace_prefix = [e.message for e in recent_logs(limit=50, logger=TEST_LOGGER, query="AB12CD34")]
+    assert by_trace_prefix == ["第一条"]
+    # turn_id / session_id / event_name 均大小写不敏感匹配
+    assert [e.message for e in recent_logs(limit=50, logger=TEST_LOGGER, query="turn_beta")] == ["第二条"]
+    assert [e.message for e in recent_logs(limit=50, logger=TEST_LOGGER, query="SESS_ONE")] == ["第一条"]
+    assert [e.message for e in recent_logs(limit=50, logger=TEST_LOGGER, query="turn_finished")] == ["第二条"]
+
+
 def test_limit_returns_the_tail_in_ascending_order() -> None:
     """limit 取的是**最后** N 条，顺序仍是时间正序（最新的在最后）。"""
     for index in range(6):

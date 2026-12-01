@@ -583,6 +583,20 @@ def _log_kind_of(entry: LogEntry) -> str:
     return value if value in LOG_KINDS else "runtime"
 
 
+def _entry_matches_query(entry: LogEntry, needle: str) -> bool:
+    """`q` 大小写不敏感匹配：覆盖正文、关联 ID 与事件名（非空字段）。"""
+    for value in (
+        entry.message,
+        entry.trace_id,
+        entry.turn_id,
+        entry.session_id,
+        entry.event_name,
+    ):
+        if value and needle in value.lower():
+            return True
+    return False
+
+
 def recent_logs(
     limit: int = 200,
     level: str | None = None,
@@ -619,7 +633,7 @@ def recent_logs(
             raise ValueError(f"未知日志分类：{kind}")
         entries = [entry for entry in entries if _log_kind_of(entry) == kind]
     if needle:
-        entries = [entry for entry in entries if needle in entry.message.lower()]
+        entries = [entry for entry in entries if _entry_matches_query(entry, needle)]
     if limit < 0:
         raise ValueError("limit 不能为负数")
     return entries[-limit:] if limit else []
