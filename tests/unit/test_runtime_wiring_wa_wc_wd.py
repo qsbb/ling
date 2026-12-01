@@ -184,6 +184,30 @@ async def test_mention_reaction_demotes_only_the_recalled_key(inputs, post_turn,
     assert sensitive not in _prompt(await inputs.compile("那次展览以前很热闹。"))
 
 
+async def test_tone_only_memory_is_marked_unless_the_user_asks(inputs, post_turn, monkeypatch):
+    # 连续两次尴尬：direct -> soft_echo -> tone_only。tone_only 原来没人消费，
+    # 置信度 0.95 的这条会照样排进「记得的事」被直接说出来。
+    sensitive = "上周参观了航海展"
+    hits = [
+        MemoryHit("sensitive", "assertion", sensitive, Origin.user_statement, Visibility.subject_private,
+                  0.95, ["message:sensitive"], 1.0, None),
+    ]
+    monkeypatch.setattr(MemoryService, "recall", AsyncMock(side_effect=lambda **kw: RecallResult(hits[:])))
+    query = "周末可以安排些什么？"
+    tone_hint = sensitive + "（对方不想被提起，只作语气参考，别说出这件事）"
+    tentative_hint = sensitive + "（印象模糊，提及请用试探口吻）"
+
+    assert sensitive in _prompt(await inputs.compile(query))
+    await post_turn(user_text="好尴尬", recalled_keys=["sensitive"])
+    assert tentative_hint in _prompt(await inputs.compile(query))
+    await post_turn(user_text="好尴尬", recalled_keys=["sensitive"])
+    toned = await inputs.compile(query)
+    assert toned.memory_ids == ["sensitive"]
+    assert tone_hint in _prompt(toned) and tentative_hint not in _prompt(toned)
+    asked = _prompt(await inputs.compile("我以前去过什么展览？"))
+    assert tentative_hint in asked and tone_hint not in asked
+
+
 async def test_tentative_hint_keeps_conflicting_assertions_in_the_conflict_section(inputs, monkeypatch):
     hits = [
         MemoryHit(slot, "assertion", text, Origin.user_statement, Visibility.subject_private,

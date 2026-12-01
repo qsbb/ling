@@ -190,7 +190,7 @@ def _render_knowledge(items: list[KnowledgeView], represented: set[str]) -> str:
 def _memory_evidence(
     hits: list[MemoryHit], *,
     window_id: str, budget: int, max_items: int, history_roles: dict[str, set[str]],
-    tentative_ids: set[str],
+    tentative_ids: set[str], tone_only_ids: set[str],
 ) -> tuple[list[MemoryHit], str, dict[str, MemoryHit]]:
     selected: list[MemoryHit] = []
     refs: dict[str, str] = {}
@@ -222,15 +222,17 @@ def _memory_evidence(
         candidate = render_evidence(candidate_hits, refs=candidate_refs) + "\n"
         # 在冲突分类完成后装饰展示文本，保留用于比较的原始断言。
         for item in candidate_hits:
-            if item.memory_id not in tentative_ids:
+            if item.memory_id in tentative_ids:
+                hint = "（印象模糊，提及请用试探口吻）"
+            elif item.memory_id in tone_only_ids:
+                hint = "（对方不想被提起，只作语气参考，别说出这件事）"
+            else:
                 continue
             ref = candidate_refs.get(item.memory_id)
             marker = f"[{ref}] " if ref else ""
             excerpt = item.text if len(item.text) <= 240 else item.text[:239].rstrip() + "…"
             bullet = f"- {marker}" + excerpt.replace("\n", "\n  ")
-            candidate = candidate.replace(
-                f"\n{bullet}\n", f"\n{bullet}（印象模糊，提及请用试探口吻）\n", 1,
-            )
+            candidate = candidate.replace(f"\n{bullet}\n", f"\n{bullet}{hint}\n", 1)
         candidate = candidate.removesuffix("\n")
         if estimate_tokens(candidate) > budget or len(candidate) > budget * 2:
             continue
@@ -2093,6 +2095,7 @@ class ContextCompiler:
                 compiled_meta.update(candidate_ids)
         recall.hits = [hit for hit in recall.hits if not blocks_topic(hit.text, topic_boundaries)]
         tentative_ids: set[str] = set()
+        tone_only_ids: set[str] = set()
         if recall.hits:
             data_dir = self._data_dir if self._data_dir is not None else get_settings().data_dir
             try:
@@ -2114,10 +2117,17 @@ class ContextCompiler:
                     policy = "direct"
                 occurred_at = recall_dates.get(hit.memory_id, snapshot.frozen_at)
                 age_days = (as_utc(snapshot.frozen_at) - as_utc(occurred_at)).total_seconds() / 86400
-                if select_recall_phrasing_tier(
+                tier = select_recall_phrasing_tier(
                     confidence=hit.confidence, age_days=age_days, policy=policy,
-                ) == "tentative":
+                )
+                # `tone_only` 来自对方连续两次尴尬/否认后的降权。原来这一档
+                # 没人消费：置信度高的照样排进「记得的事」被直接说出来，降权
+                # 只有降到 `avoid_unless_asked` 才生效。对方主动问起时与
+                # `avoid_unless_asked` 的放行同理，退回试探口吻。
+                if tier == "tentative" or (tier == "tone_only" and explicit_history):
                     tentative_ids.add(hit.memory_id)
+                elif tier == "tone_only":
+                    tone_only_ids.add(hit.memory_id)
                 visible_hits.append(hit)
             if recall.strategy == "fact_conflict" and len(visible_hits) != len(recall.hits):
                 recall.strategy = "fulltext+structured"
@@ -2132,6 +2142,7 @@ class ContextCompiler:
         selected, evidence_text, memory_sources = _memory_evidence(
             recall.hits, window_id=window_id, budget=evidence_budget,
             max_items=max_injected_memories, history_roles=history_roles, tentative_ids=tentative_ids,
+            tone_only_ids=tone_only_ids,
         )
         if knowledge_index is not None:
             represented = {
