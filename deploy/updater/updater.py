@@ -253,8 +253,15 @@ Compose 的 ``ports`` 是「按唯一键合并」的序列：override 里写空�
 - 拉取/预检/备份失败且**没有迁移**：可以恢复旧 api/worker，但只有**实测**
   旧服务正常（旧 image ID 未变 + 宿主端口占用者是旧 api + ``/readyz`` 200）才写
   ``still_on_old_version: true``；否则写 ``null``（未实测）。
-- **已迁移后失败**：不切旧镜像、不恢复旧 dump，状态 ``needs_manual``，维护门禁
-  保持/重新关上。
+- **已迁移后失败**：默认允许自动回滚（``LING_UPDATER_AUTO_ROLLBACK=0`` 可关闭）。
+  需要本次任务的清单、dump SHA-256 和目录核验通过，旧镜像/提交和迁移前版本可查，
+  且从未尝试发布目标宿主端口。确认停掉目标 api/worker 后，数据库写入栅栏须通过。
+  恢复本次 dump、核对旧 Alembic 版本并回写旧摘要，先用无宿主端口的 Compose
+  实测旧 api/worker，再发布并验证宿主端口。媒体卷保留。全部通过时释放维护门禁，
+  更新器转 idle。任一步未通过时保留 dump 和维护门禁，转 ``needs_manual``。
+- 状态协议中的 ``rollback.attempted`` / ``rollback.verified`` 保留，迁移后回滚
+  可带 ``kind: "after_migration"``。旧 API 可继续识别失败终态 ``failed_not_started``，
+  迁移标志与回滚字段说明任务实际经过了哪些步骤。只在实测成功时标记旧版本可用。
 - 更新器重启/状态未知：按 ``task.json`` 里的任务 ID 与容器/DB 实况对账；能确认
   没迁移才恢复并实测旧服务；不能确认就停在人工门禁，**不新建第二次任务**，也不
   接受新请求（``--acknowledge-manual`` 后才恢复）。
@@ -681,6 +688,8 @@ def load_publish(path: Path) -> ModuleType:
         "Runner",
     )
     missing = [name for name in required if not hasattr(module, name)]
+    if "Context" not in missing and not hasattr(module.Context, "attempt_rollback_after_migration"):
+        missing.append("Context.attempt_rollback_after_migration")
     if missing:
         raise UpdaterError(
             EXIT_REJECTED,
@@ -964,6 +973,7 @@ class Config:
     # **不改** ``state``）。自动刷新（启动/周期）**不**计入这个窗口——否则一次
     # 启动就会把用户刚点的检查吃掉。
     refresh_throttle_seconds: float
+    auto_rollback_after_migration: bool = True
 
 
 def _env(name: str, default: str = "") -> str:
@@ -987,6 +997,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="updater.py",
         description="ling 独立更新器：按固定请求轮询、自己复核、维护门禁、复用发布门禁",
+    )
+    parser.add_argument(
+        "--auto-rollback-after-migration",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="启用迁移后自动回滚（默认开启，LING_UPDATER_AUTO_ROLLBACK=0 可关闭）",
     )
     parser.add_argument(
         "--requests-dir",
@@ -1112,6 +1128,15 @@ def local_notes_path(cfg: Config) -> Path:
 
 def parse_config(argv: Sequence[str] | None) -> Config:
     args = build_parser().parse_args(argv)
+    auto_rollback = args.auto_rollback_after_migration
+    if auto_rollback is None:
+        raw_auto_rollback = _env("LING_UPDATER_AUTO_ROLLBACK", "1")
+        if raw_auto_rollback not in {"0", "1"}:
+            raise UpdaterError(
+                EXIT_REJECTED, "invalid_arguments", "bootstrap",
+                "LING_UPDATER_AUTO_ROLLBACK 必须为 0 或 1",
+            )
+        auto_rollback = raw_auto_rollback == "1"
     missing = [
         name
         for name, value in (
@@ -1189,6 +1214,7 @@ def parse_config(argv: Sequence[str] | None) -> Config:
         backup_timeout=args.backup_timeout,
         once=args.once,
         acknowledge=args.acknowledge_manual.strip(),
+        auto_rollback_after_migration=auto_rollback,
     )
 
 
@@ -1515,6 +1541,7 @@ def task_view(task: dict[str, Any] | None) -> dict[str, Any] | None:
         "rollback": {
             "attempted": bool(rollback.get("attempted")),
             "verified": bool(rollback.get("verified")),
+            **({"kind": "after_migration"} if rollback.get("kind") == "after_migration" else {}),
         },
         "still_on_old_version": task.get("still_on_old_version"),
         "failure": None
@@ -2966,6 +2993,15 @@ class _UpdaterContextMixin:
         argv += ["--env-file", str(self.o.env_file)]
         return argv
 
+    def use_maintenance_compose(self, active: bool) -> None:
+        self._group = list(self.gate.files) if active else None
+
+    def persist_rollback_attempt(self) -> None:
+        # 重启对账必须知道恢复可能已开始，不能用目标镜像重新关门。
+        self.task["rollback"] = {"attempted": True, "verified": False, "kind": "after_migration"}
+        self.persist()
+        super().persist_rollback_attempt()
+
     def compose_config_for(
         self, files: Sequence[Path], image: str | None, **kwargs: Any
     ) -> dict[str, Any]:
@@ -3027,38 +3063,15 @@ class _UpdaterContextMixin:
                 ["先清理/轮转旧备份或扩容；不要 prune 正在使用的卷/镜像。"],
             )
 
-    def update_env_file(self) -> None:
-        """把 ``LING_APP_IMAGE`` 真正写回**宿主**的受限 env。
-
-        缺陷①的教训：只改进程环境会让宿主 ``.env`` 永远停在旧摘要，任何一次手动
-        ``docker compose up`` 都把服务退回旧镜像——等于更新没做。所以这里直接跑
-        ``publish.Context.update_env_file``（realpath → 校验没被第三方改动 →
-        重写 → 验权限位 → **不带 shell 覆盖**重新解析 compose 确认指向目标），
-        只替换它的**写入方式**：env 是单文件 bind mount，``write_atomic`` 的
-        「同目录临时文件 + rename」在挂载点上做不到（见
-        :func:`write_env_in_place`），改用原地重写 + 私有副本回滚。
-        """
+    def write_release_env(self, path: Path, data: bytes) -> None:
+        """单文件 bind mount 无法 rename，更新和回滚统一原地写入并读回。"""
         pub = self.pub
         request_id = str(self.task["request_id"])
         backup = self.o.record_path.with_name(f"env-before-{request_id}.env")
-        # 先抓住**原始**实现：私有副本必须用真正的原子写，不能递归到下面的替身。
-        save_backup = pub.write_atomic
+        write_env_in_place(path, data, backup_path=backup, save_backup=pub.write_atomic)
 
-        def in_place(path: Path, data: bytes, mode: int = 0o600) -> None:
-            write_env_in_place(
-                path,
-                data,
-                backup_path=backup,
-                save_backup=lambda target, payload, bits: save_backup(target, payload, bits),
-                mode=mode,
-            )
-
-        self.log.emit(
-            "写回宿主受限 env：复用 publish 的更新逻辑，写入改为"
-            "「原地重写 + 私有副本回滚」（单文件挂载无法 rename）"
-        )
-        original = pub.write_atomic
-        pub.write_atomic = in_place
+    def update_env_file(self) -> None:
+        pub = self.pub
         try:
             super().update_env_file()
         except OSError as error:
@@ -3073,9 +3086,6 @@ class _UpdaterContextMixin:
                 ],
                 after_migration=True,
             ) from error
-        finally:
-            pub.write_atomic = original
-        self.env_updated = True
         self.record["compose"]["env_image_source"] = "env_file"
         self.persist()
         self.log.emit("宿主受限 env 已指向目标摘要（原地重写 + 读回校验通过）")
@@ -3441,8 +3451,9 @@ class _UpdaterContextMixin:
         self._group = None
         self.task["maintenance"]["verified"] = True
         self.persist()
-        self._start_service("api", force_recreate=True)
+        # Compose 失败也可能已开放端口。执行前即撤销自动恢复 dump 的资格。
         self.host_ports_published = True
+        self._start_service("api", force_recreate=True)
 
     def verify_after_switch(self) -> None:
         self.task["stage"] = "verify"
@@ -3468,7 +3479,7 @@ class _UpdaterContextMixin:
         )
 
     # -------------------------------------------------- 失败处理
-    def enforce_maintenance_gate(self) -> None:
+    def enforce_failed_release_gate(self) -> None:
         """已迁移后失败：不切旧镜像，但把维护门禁重新关上（不是回滚）。"""
         if not self.gate.files:
             self.record["maintenance"] = {"enforced": "unavailable"}
@@ -3489,17 +3500,12 @@ class _UpdaterContextMixin:
         except self.pub.PublishError as exc:
             self.record["maintenance"] = {"enforced": "failed"}
             self.log.emit(f"警告：重新关上维护门禁失败：{exc.message}")
-        finally:
-            self.persist()
 
     def handle_failure(self, error: Any) -> int:
         if not (error.after_migration or self.migration_attempted):
             # 未迁移的失败允许恢复旧服务：恢复必须用正式文件组（带宿主端口）。
             self._group = None
-        code = super().handle_failure(error)
-        if error.after_migration or self.migration_attempted:
-            self.enforce_maintenance_gate()
-        return code
+        return super().handle_failure(error)
 
 
 def daemon_arch(pub: ModuleType) -> str:
@@ -3683,6 +3689,7 @@ class Updater:
             migrate_timeout=cfg.migrate_timeout,
             backup_timeout=cfg.backup_timeout,
             host_arch=host_arch,
+            auto_rollback_after_migration=cfg.auto_rollback_after_migration,
         )
 
     def build_context(
@@ -3957,6 +3964,12 @@ class Updater:
         except pub.PublishError as error:
             return self.finalize_publish_failure(context, error)
         except UpdaterError as error:
+            if context.migration_attempted or self.task["migration"]["attempted"]:
+                wrapped = pub.PublishError(
+                    pub.EXIT_POST_MIGRATION, "failed_after_migration", error.stage,
+                    error.detail, error.next_actions, after_migration=True,
+                )
+                return self.finalize_publish_failure(context, wrapped)
             return self.finalize_updater_failure(error)
         except OSError as error:
             self.emit(f"任务 {request_id} 文件操作失败：{type(error).__name__}")
@@ -4045,15 +4058,22 @@ class Updater:
         self.task["rollback"] = {
             "attempted": bool(rollback.get("attempted")),
             "verified": bool(rollback.get("verified")),
+            **({"kind": "after_migration"} if rollback.get("kind") == "after_migration" else {}),
         }
+        rolled_back = (
+            after_migration and rollback.get("kind") == "after_migration"
+            and rollback.get("attempted") is True and rollback.get("verified") is True
+        )
         if after_migration:
             enforced = (context.record.get("maintenance") or {}).get("enforced")
-            self.task["state"] = TASK_NEEDS_MANUAL
-            self.task["still_on_old_version"] = False
+            # 沿用旧 API 能识别的失败终态，回滚类型和迁移标志提供精确语义。
+            self.task["state"] = TASK_FAILED_NOT_STARTED if rolled_back else TASK_NEEDS_MANUAL
+            self.task["still_on_old_version"] = rolled_back
+            if rolled_back:
+                self.task["maintenance"]["verified"] = True
             self.task["maintenance"]["state"] = (
-                MAINT_ACTIVE
-                if enforced in {"closed", "already_closed"} or context.host_ports_published
-                else MAINT_UNKNOWN
+                MAINT_RELEASED if rolled_back else
+                MAINT_ACTIVE if enforced in {"closed", "already_closed"} else MAINT_UNKNOWN
             )
             self.task["failure"] = {
                 # 已迁移后的失败基本都是"启动/验证"，但 env 写入失败要单独说清
@@ -4061,7 +4081,9 @@ class Updater:
                 "code": failure_code(error),
                 "stage": str(getattr(error, "step", "switch")),
             }
-            self.task["next_actions"] = ["inspect_maintenance", "review_private_log"]
+            self.task["next_actions"] = (
+                ["no_action_needed"] if rolled_back else ["inspect_maintenance", "review_private_log"]
+            )
         else:
             verified = bool(rollback.get("verified")) and context.published_port is not None
             unmeasured = context.published_port is None
@@ -4205,6 +4227,22 @@ class Updater:
             )
         if migrated:
             self.emit("对账：确认迁移已开始/完成，不切旧镜像；保持维护并转人工")
+            rollback = task.get("rollback") or {}
+            if rollback.get("kind") == "after_migration" and rollback.get("attempted") is True:
+                # 恢复可能已经提交，或旧 API 已发布端口。只停止现有容器。
+                maintenance = MAINT_ACTIVE
+                try:
+                    context.stop_release_services(context.target_env())
+                except pub.PublishError as error:
+                    maintenance = MAINT_UNKNOWN
+                    self.emit(f"对账：无法确认回滚期间的服务已停止（{error.step}）")
+                task["still_on_old_version"] = False
+                return self.mark_manual(
+                    "reconcile_needs_manual", "reconcile",
+                    ["inspect_maintenance", "review_private_log"],
+                    maintenance=maintenance,
+                    rollback={"attempted": True, "verified": False, "kind": "after_migration"},
+                )
             context.host_ports_published = False
             if context.published_port is not None:
                 try:
@@ -4212,7 +4250,7 @@ class Updater:
                 except pub.PublishError:
                     context.host_ports_published = False
             try:
-                context.enforce_maintenance_gate()
+                context.enforce_failed_release_gate()
             except pub.PublishError as error:
                 self.emit(f"对账：重新关门失败（{error.step}）")
             enforced = (context.record.get("maintenance") or {}).get("enforced")

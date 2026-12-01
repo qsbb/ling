@@ -2354,6 +2354,7 @@ export interface ImageUpdateTaskV2 {
     target_head?: string | null;
   } | null;
   failure?: { code?: string | null; stage?: string | null; message?: string | null } | null;
+  rollback?: { attempted: boolean; verified: boolean; kind?: 'after_migration' };
   still_on_old_version?: boolean | null;
   progress?: ImageUpdateProgressV2 | null;
   /**

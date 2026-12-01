@@ -1633,6 +1633,12 @@ def _image_task_view(raw: object) -> dict[str, object] | None:
     elif state == "succeeded" and stage_value == "verify":
         stage_message = "已验证新版本"
     still_on_old = raw.get("still_on_old_version")
+    rollback_kind = _image_choice(rollback.get("kind"), ("after_migration",))
+    rolled_back = (
+        state == "failed_not_started" and rollback_kind == "after_migration"
+        and rollback.get("attempted") is True and rollback.get("verified") is True
+        and still_on_old is True
+    )
     failure = _image_failure_view(raw.get("failure"))
     next_actions = _image_choices(raw.get("next_actions"), IMAGE_NEXT_ACTION_MESSAGES)
     if failure is not None and failure["code"] == "request_expired":
@@ -1641,7 +1647,8 @@ def _image_task_view(raw: object) -> dict[str, object] | None:
         "request_id": _image_request_id(raw.get("request_id")),
         "download_source": _image_choice(raw.get("download_source"), IMAGE_DOWNLOAD_SOURCES),
         "state": state,
-        "state_message": IMAGE_TASK_STATE_MESSAGES[state],
+        "state_message": "更新失败，已自动回到旧版本"
+        if rolled_back else IMAGE_TASK_STATE_MESSAGES[state],
         "stage": stage_value,
         "stage_message": stage_message,
         "started_at": _image_timestamp(raw.get("started_at")),
@@ -1671,6 +1678,7 @@ def _image_task_view(raw: object) -> dict[str, object] | None:
         "rollback": {
             "attempted": rollback.get("attempted") is True,
             "verified": rollback.get("verified") is True,
+            **({"kind": rollback_kind} if rollback_kind else {}),
         },
         "still_on_old_version": still_on_old if isinstance(still_on_old, bool) else None,
         "failure": failure,

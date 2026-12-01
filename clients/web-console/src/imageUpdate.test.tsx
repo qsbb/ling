@@ -1652,14 +1652,14 @@ describe('提交请求体与请求编号', () => {
     expect(explainImageSubmitError(new Error('boom')).refresh).toBe(true);
   });
 
-  it('同一次确认写明自动备份、停机与不会自动回退，无需额外勾选', () => {
+  it('同一次确认写明自动备份、停机与回退条件，无需额外勾选', () => {
     const markup = renderPanel({
       state: { ...initialImageUpdateState(), view: availableView() },
       confirming: true,
     });
     expect(markup).toContain('更新前会自动备份');
     expect(markup).toContain('服务将短暂停用');
-    expect(markup).toContain('数据库迁移后不会自动回退');
+    expect(markup).toContain('满足安全条件才会自动恢复旧版本');
     expect(markup).not.toContain('type="checkbox"');
     expect(markup).not.toMatch(/data-testid="image-update-submit"[^>]*disabled=""/);
   });
@@ -1674,6 +1674,19 @@ describe('提交请求体与请求编号', () => {
     expect(describeImageLastTaskLine(makeView({
       task: { ...task, state: 'needs_manual', still_on_old_version: false },
     }))).toContain('未能确认旧服务可用');
+  });
+
+  it('只在迁移后回滚实测通过时显示已自动回到旧版本', () => {
+    const task = makeTask({
+      state: 'failed_not_started',
+      failed_code: 'switch_failed',
+      still_on_old_version: true,
+      rollback: { attempted: true, verified: true, kind: 'after_migration' },
+    });
+    expect(describeImageLastTaskLine(makeView({ task }))).toBe('上次更新失败，已自动回到旧版本。');
+    expect(describeImageLastTaskLine(makeView({
+      task: { ...task, rollback: { attempted: true, verified: false, kind: 'after_migration' } },
+    }))).not.toContain('已自动回到旧版本');
   });
 
   it('所有状态都没有百分比/剩余时间，也没有回退按钮', () => {

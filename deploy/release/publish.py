@@ -70,8 +70,9 @@
    宿主与容器内 ``/readyz``、镜像内 Web 清单、容器内**进程自报**的提交
    （``exec python -c``，**不**经 HTTP、不带凭据）、容器实际 image ID/digest
    → 起 worker 并验证两者是同一摘要与最终 ``alembic_version``
-9. 失败处理见下方退出码表；已迁移后失败**不**自动切旧镜像、**不**自动恢复
-   旧 dump
+9. 失败处理见下方退出码表。手工发布默认关闭迁移后自动回滚。显式传入
+   ``--auto-rollback-after-migration`` 时，先在无宿主端口的临时 Compose 中验证
+   目标服务，且仅在本次备份和写入栅栏均通过时恢复旧数据库及镜像。
 
 退出码（可区分失败阶段）
 ========================
@@ -83,12 +84,13 @@
 12    归档回退材料失败——未做任何变更
 13    备份失败（含维护窗口内读不到取数镜像/停 api/停 worker 失败）——未迁移
 14    拉取/镜像身份/迁移链核验失败——未迁移
-15    迁移失败或迁移后 head 不匹配——不启动新 API，不自动恢复旧服务
-16    迁移后的切换/验证失败——不自动切回旧镜像或恢复旧 dump
+15    迁移失败或迁移后 head 不匹配
+16    迁移后的切换/验证失败
 ====  ==========================================================
 
 失败时脚本会写明：当前**明确可知**的状态、已经做过的动作、下一步；未迁移的
 失败会尝试恢复并**实测**旧服务（image ID + ``/readyz``）后才宣称"仍在旧版本"。
+自动回滚成功也保留原始失败退出码。记录包含回滚结果、挡住回滚的条件或失败步骤。
 
 本脚本**不**做、也不能证明的事
 ============================
@@ -98,7 +100,8 @@
   要求两者都等于它。没有发布证明时，摘要只能证明"取到了这组字节"。
 - 不提供外部维护门禁（防火墙/反向代理/机器人入口）。脚本只能停容器；运行前
   必须由宿主/网络层阻断外部写入，否则验证期仍可能有流量。
-- 不做数据库降级或自动恢复；已迁移后的恢复是人工决策（设计 §6）。
+- 自动回滚以本次任务的 dump 为恢复点，不运行 Alembic downgrade，也不恢复媒体卷。
+  目标端口一旦尝试发布、备份或旧版本证据缺失、停写或写入核验失败，恢复交给人工。
 - 不做 ``down -v`` / ``prune`` / ``volume rm``，不碰命名卷身份。
 """
 
@@ -118,11 +121,13 @@ import sys
 import tarfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 IMAGE_REPOSITORY = "ghcr.io/qsbb/ling-api"
 DIGEST_RE = re.compile(r"^ghcr\.io/qsbb/ling-api@sha256:([0-9a-f]{64})$")
@@ -450,6 +455,7 @@ class Runner:
         env: dict[str, str] | None = None,
         timeout: float = DEFAULT_COMMAND_TIMEOUT,
         cwd: Path | None = None,
+        stdin: IO[bytes] | None = None,
     ) -> Result:
         self.logger.command(argv)
         try:
@@ -457,6 +463,7 @@ class Runner:
                 list(argv),
                 env=env,
                 cwd=str(cwd) if cwd is not None else None,
+                stdin=stdin,
                 capture_output=True,
                 text=True,
                 timeout=timeout,
@@ -518,6 +525,7 @@ class Options:
     # 宿主端口探针用哪个镜像（None = 自动：更新器自己的镜像 → 目标镜像）。
     # 必须是本机**已有**的镜像：探针带 --pull=never，不会为它再拉一次。
     host_probe_image: str | None = None
+    auto_rollback_after_migration: bool = False
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -607,6 +615,11 @@ def build_parser() -> argparse.ArgumentParser:
             "宿主 /readyz 探针容器用的镜像（默认自动：更新器自己的镜像 → 目标镜像）。"
             "必须是本机已有镜像，探针带 --pull=never。"
         ),
+    )
+    parser.add_argument(
+        "--auto-rollback-after-migration",
+        action="store_true",
+        help="启用迁移后自动回滚，并在验证目标服务前保持宿主端口关闭",
     )
     return parser
 
@@ -712,6 +725,7 @@ def parse_options(argv: Sequence[str] | None) -> Options:
         migrate_timeout=args.migrate_timeout,
         backup_timeout=args.backup_timeout,
         host_probe_image=host_probe_image or None,
+        auto_rollback_after_migration=args.auto_rollback_after_migration,
     )
 
 
@@ -1286,6 +1300,10 @@ class Context:
         self.migration_attempted = False
         self.migrated = False
         self.env_updated = False
+        self.host_ports_published = False
+        self.maintenance_override: Path | None = None
+        self.maintenance_compose = False
+        self.rollback_dump: Path | None = None
         self.phase = "init"
 
     # ---------------------------------------------------------------- 基础
@@ -1299,8 +1317,43 @@ class Context:
         argv += ["-f", str(self.o.compose_file)]
         if self.o.compose_override is not None:
             argv += ["-f", str(self.o.compose_override)]
+        if self.maintenance_compose and self.maintenance_override is not None:
+            argv += ["-f", str(self.maintenance_override)]
         argv += ["--env-file", str(self.o.env_file)]
         return argv
+
+    def use_maintenance_compose(self, active: bool) -> None:
+        self.maintenance_compose = active
+
+    def prepare_maintenance_compose(self) -> None:
+        """手工发布显式启用回滚时，同样先验证无宿主端口的 Compose 模型。"""
+        services = self.config["services"]
+        overrides = [f"  {name}:\n    ports: !reset []\n"
+                     for name, service in services.items() if service.get("ports")]
+        self.maintenance_override = self.o.snapshot_dir / "maintenance.yaml"
+        write_atomic(
+            self.maintenance_override, ("services:\n" + "".join(overrides)).encode("utf-8"), 0o600
+        )
+        self.use_maintenance_compose(True)
+        try:
+            maintenance = self.compose_config(self.o.target, step="preflight")
+        finally:
+            self.use_maintenance_compose(False)
+        expected = {
+            **self.config,
+            "services": {
+                name: {key: value for key, value in service.items() if key != "ports"}
+                for name, service in services.items()
+            },
+        }
+        for service in maintenance.get("services", {}).values():
+            if service.get("ports") == []:
+                service.pop("ports")
+        if maintenance != expected:
+            raise PublishError(
+                EXIT_PREFLIGHT, "failed_preflight", "maintenance_gate",
+                "无端口 Compose 模型与正式模型不一致",
+            )
 
     def docker_env(self, image: str | None) -> dict[str, str]:
         env = os.environ.copy()
@@ -2413,6 +2466,7 @@ class Context:
         exit_code: int = EXIT_PREFLIGHT,
         status: str = "failed_preflight",
         after_migration: bool = False,
+        require_single: bool = False,
     ) -> str | None:
         result = self.runner.run(
             [
@@ -2446,6 +2500,12 @@ class Context:
                 after_migration=after_migration,
             )
         values = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+        if require_single and len(values) != 1:
+            raise PublishError(
+                exit_code, status, "alembic_version",
+                "恢复后的数据库没有唯一的 alembic_version",
+                after_migration=after_migration,
+            )
         version = values[-1] if values else None
         if record_previous:
             self.record["previous"]["alembic_version"] = version
@@ -3064,6 +3124,10 @@ class Context:
         backup_env.pop("LING_COMPOSE_OVERRIDE", None)
         if self.o.compose_override is not None:
             backup_env["LING_COMPOSE_OVERRIDE"] = str(self.o.compose_override)
+        if self.o.auto_rollback_after_migration:
+            self.capture_rollback_cutoff(backup_image)
+            # 与迁移前后 head 探针和回滚操作使用同一个库，避免继承备份任务的覆盖值。
+            backup_env.update(LING_DB_NAME="ling", LING_DB_USER="ling")
         result = self.runner.run(
             ["bash", str(self.o.backup_script), str(self.o.snapshot_dir)],
             env=backup_env,
@@ -3092,6 +3156,8 @@ class Context:
                 ],
             )
         self.validate_backup_manifest()
+        if self.o.auto_rollback_after_migration:
+            self.check_rollback_dump_toc()
         self.record["status"] = "backed_up"
         self.write_record()
         self.log.emit("备份 manifest 校验通过（dump/墓碑/根密钥/媒体同一恢复点）")
@@ -3116,6 +3182,56 @@ class Context:
                 f"{service} 容器没有进入 exited/created 状态：{unsafe}",
                 ["不要在有写者时继续；人工确认容器/项目名与重启策略。"],
             )
+
+    def db_command(self, *args: str) -> list[str]:
+        return [*self.compose_argv(), "exec", "-T", "db", *args]
+
+    def capture_rollback_cutoff(self, backup_image: str) -> None:
+        if backup_image != self.previous.get("api", {}).get("image_id"):
+            raise PublishError(
+                EXIT_BACKUP, "failed_backup", "backup_image",
+                "备份取数镜像与本次记录的旧 API 镜像不一致",
+            )
+        result = self.run_checked(
+            self.db_command(
+                "psql", "-X", "-U", "ling", "-d", "ling", "-v", "ON_ERROR_STOP=1",
+                "-tAc", "SELECT to_json(clock_timestamp())",
+            ),
+            env=self.target_env(), exit_code=EXIT_BACKUP, status="failed_backup",
+            step="backup_clock", message="无法读取备份开始时的数据库时钟",
+        )
+        try:
+            started_at = datetime.fromisoformat(json.loads(result.stdout))
+            if started_at.utcoffset() is None:
+                raise ValueError("缺少时区")
+        except (TypeError, ValueError) as exc:
+            raise PublishError(
+                EXIT_BACKUP, "failed_backup", "backup_clock", "备份开始时刻无效",
+            ) from exc
+        self.record["backup"]["started_at"] = started_at.isoformat()
+
+    def check_rollback_dump_toc(self) -> None:
+        backup = self.record["backup"]
+        backup["complete"] = False
+        dump = Path(backup["dump"])
+        if dump.parent != self.o.snapshot_dir or dump.is_symlink():
+            raise PublishError(
+                EXIT_BACKUP, "failed_backup", "backup_dump_toc",
+                "本次 dump 必须是快照目录内的文件",
+            )
+        with dump.open("rb") as source:
+            result = self.runner.run(
+                self.db_command("pg_restore", "--list"), env=self.target_env(), stdin=source,
+            )
+        if result.returncode or not re.search(
+            r"(?m)^\d+; \d+ \d+ TABLE DATA public alembic_version ", result.stdout
+        ):
+            raise PublishError(
+                EXIT_BACKUP, "failed_backup", "backup_dump_toc",
+                "无法核验本次 dump 的目录或缺少 alembic_version 数据",
+            )
+        self.rollback_dump = dump
+        backup.update(complete=True, dump_toc_verified=True)
 
     def validate_backup_manifest(self) -> None:
         manifests = sorted(
@@ -3507,16 +3623,25 @@ class Context:
 
     # ---------------------------------------------------------------- 切换
     def update_env_file(self) -> None:
+        self.set_release_image(
+            self.o.target, {self.record["compose"]["env_sha256_before"]}
+        )
+        self.env_updated = True
+
+    def write_release_env(self, path: Path, data: bytes) -> None:
+        write_atomic(path, data, 0o600)
+
+    def set_release_image(self, image: str, expected_hashes: set[str | None]) -> None:
         real = Path(os.path.realpath(self.o.env_file))
         before = real.read_bytes()
-        if sha256_bytes(before) != self.record["compose"]["env_sha256_before"]:
+        if sha256_bytes(before) not in expected_hashes:
             raise PublishError(
                 EXIT_POST_MIGRATION,
                 "failed_after_migration",
                 "env_update",
                 "受限 env 在发布期间被改动；拒绝用未核对的配置启动新容器",
                 [
-                    "已迁移：不要自动回滚；人工核对 env 变更来源，"
+                    "人工核对 env 变更来源，"
                     "确认后用同一份记录与备份继续。",
                 ],
                 after_migration=True,
@@ -3529,17 +3654,19 @@ class Context:
         for line in lines:
             if pattern.match(line):
                 if not found:
-                    output.append(f"LING_APP_IMAGE={self.o.target}\n")
+                    output.append(f"LING_APP_IMAGE={image}\n")
                     found = True
                 continue
             output.append(line)
         if not found:
             if output and not output[-1].endswith("\n"):
                 output[-1] += "\n"
-            output.append(f"LING_APP_IMAGE={self.o.target}\n")
-        new_text = "".join(output)
-        write_atomic(real, new_text.encode("utf-8"), 0o600)
-        after = sha256_file(real)
+            output.append(f"LING_APP_IMAGE={image}\n")
+        data = "".join(output).encode("utf-8")
+        self.write_release_env(real, data)
+        if image == self.o.target:
+            # 即使后面的 Compose 校验失败，也能确认这次写入的字节由本任务产生。
+            self.record["compose"]["env_sha256_after"] = sha256_bytes(data)
         if stat.S_IMODE(real.stat().st_mode) & 0o077:
             raise PublishError(
                 EXIT_POST_MIGRATION,
@@ -3549,9 +3676,7 @@ class Context:
                 ["人工 chmod 600 后继续；不要启动新容器。"],
                 after_migration=True,
             )
-        self.env_updated = True
-        self.record["compose"]["env_sha256_after"] = after
-        self.log.emit(f"受限 env 已原子更新为目标 digest（{real}，0600）")
+        self.log.emit(f"受限 env 已写入指定 digest（{real}，0600）")
         # 不传 shell 覆盖，证明持久化的 env 自己能解析出目标摘要。
         config = self.compose_config(
             None,
@@ -3560,20 +3685,21 @@ class Context:
             status="failed_after_migration",
             after_migration=True,
         )
-        self.verify_config_points_to_target(config)
+        self.verify_config_image(config, image)
 
-    def verify_config_points_to_target(self, config: dict[str, Any]) -> None:
+    @staticmethod
+    def verify_config_image(config: dict[str, Any], expected: str) -> None:
         services = config.get("services") or {}
         for name in ("api", "worker"):
             image = (services.get(name) or {}).get("image")
-            if image != self.o.target:
+            if image != expected:
                 raise PublishError(
                     EXIT_POST_MIGRATION,
                     "failed_after_migration",
                     "env_update",
                     (
                         f"更新 env 后 compose 解析出的 {name} 镜像仍是 {image!r}，"
-                        f"不是 {self.o.target!r}。"
+                        f"不是 {expected!r}。"
                     ),
                     ["检查 env 文件是否被其他进程覆盖；不要启动新容器。"],
                     after_migration=True,
@@ -3581,6 +3707,10 @@ class Context:
 
     def switch_and_verify(self) -> None:
         self.update_env_file()
+        gated = self.o.auto_rollback_after_migration
+        self.use_maintenance_compose(gated)
+        # Compose 失败也可能已开放了端口，发出命令前就按可能有用户流量处理。
+        self.host_ports_published = not gated
         self.log.emit("按目标 digest 启动新 api（--no-deps --no-build --pull never）")
         self.run_checked(
             [
@@ -3608,8 +3738,8 @@ class Context:
         # 没起来/已退出时，应该报 api_container_* 的启动失败，而不是一个看不懂的
         # 端口错误（缺陷 7 的另一面：探活不能抢在能证明"容器在跑"的证据之前）。
         self.verify_container_readyz()
-        ready_status = self.wait_readyz()
-        self.record["result"]["readyz_http"] = ready_status
+        if not gated:
+            self.record["result"]["readyz_http"] = self.wait_readyz()
         self.verify_web_manifest()
         version_commit = self.verify_running_commit()
         self.record["result"]["version_commit"] = version_commit
@@ -3673,6 +3803,12 @@ class Context:
                 ["不要以 Compose 退出 0 为成功；人工核对两个容器的镜像。"],
                 after_migration=True,
             )
+        if gated:
+            self.use_maintenance_compose(False)
+            self.host_ports_published = True
+            self.start_release_service("api", self.target_env(), recreate=True)
+            self.record["result"]["readyz_http"] = self.wait_readyz()
+            self.record["result"]["api"] = self.verify_container_identity("api")
         self.record["status"] = "success"
         self.record["finished_at"] = utc_now()
         self.record["exit_code"] = EXIT_OK
@@ -4106,7 +4242,7 @@ class Context:
                 min(API_HEALTH_POLL_SECONDS, max(0.1, deadline - time.monotonic()))
             )
 
-    def verify_container_readyz(self) -> None:
+    def verify_container_readyz(self, *, image: str | None = None) -> None:
         # 顺序不能反：exec 探活是"容器已 healthy"之后的第二道证据。容器刚 up
         # 时应用可能还没 bind 端口，直接 exec 会把启动慢误报成启动失败。
         self.wait_api_healthy()
@@ -4126,7 +4262,7 @@ class Context:
         last = "未执行"
         for attempt in range(1, CONTAINER_READYZ_ATTEMPTS + 1):
             result = self.runner.run(
-                argv, env=self.target_env(), timeout=CONTAINER_READYZ_EXEC_TIMEOUT
+                argv, env=self.docker_env(image or self.o.target), timeout=CONTAINER_READYZ_EXEC_TIMEOUT
             )
             if result.returncode == 0:
                 self.record["result"]["readyz_container_attempts"] = attempt
@@ -4185,7 +4321,9 @@ class Context:
         )
         self.record["result"]["web_manifest_verified"] = True
 
-    def verify_running_commit(self) -> str:
+    def verify_running_commit(
+        self, *, expected_commit: str | None = None, image: str | None = None
+    ) -> str:
         """运行容器内**进程证据**：应用自报的提交必须等于发布记录的源提交。
 
         为什么不再打 HTTP ``/v1/version``（旧实现就是因此永远失败）：
@@ -4216,7 +4354,7 @@ class Context:
                 "-c",
                 CONTAINER_VERSION_PROBE,
             ],
-            env=self.target_env(),
+            env=self.docker_env(image or self.o.target),
             timeout=CONTAINER_VERSION_EXEC_TIMEOUT,
             exit_code=EXIT_POST_MIGRATION,
             status="failed_after_migration",
@@ -4229,7 +4367,7 @@ class Context:
         )
         probe = parse_container_version_probe(result.stdout)
         commit = probe.get("commit")
-        expected = self.record["target"]["source_commit"]
+        expected = expected_commit or self.record["target"]["source_commit"]
         if not isinstance(commit, str) or commit != expected:
             raise PublishError(
                 EXIT_POST_MIGRATION,
@@ -4242,7 +4380,8 @@ class Context:
                 ["已迁移：不要自动回滚；确认运行容器确实是目标镜像。"],
                 after_migration=True,
             )
-        self.record["result"]["version_reported"] = probe.get("version")
+        if image is None:
+            self.record["result"]["version_reported"] = probe.get("version")
         return commit
 
     def verify_container_identity(self, service: str) -> dict[str, Any]:
@@ -4389,6 +4528,242 @@ class Context:
             return 0, str(exc).encode("utf-8")
 
     # ---------------------------------------------------------------- 失败
+    def stop_release_services(self, env: dict[str, str]) -> None:
+        self.run_checked(
+            [*self.compose_argv(), "stop", "api", "worker"],
+            env=env, exit_code=EXIT_POST_MIGRATION, status="failed_after_migration",
+            step="rollback_stop", message="无法停止 api/worker", after_migration=True,
+        )
+        self.verify_service_stopped("api")
+        self.verify_service_stopped("worker")
+
+    def start_release_service(
+        self, service: str, env: dict[str, str], *, recreate: bool = False
+    ) -> None:
+        argv = [*self.compose_argv(), "up", "-d", "--no-deps", "--no-build", "--pull=never"]
+        if recreate:
+            argv.append("--force-recreate")
+        self.run_checked(
+            [*argv, service], env=env, exit_code=EXIT_POST_MIGRATION,
+            status="failed_after_migration", step=f"up_{service}",
+            message=f"无法启动 {service}", after_migration=True,
+        )
+
+    def rollback_write_fence(self, started_at: str) -> dict[str, int]:
+        # 时间值只接受数据库时钟的 ISO 时间，重新格式化后再放进 SQL。
+        cutoff = datetime.fromisoformat(started_at)
+        if cutoff.utcoffset() is None:
+            raise ValueError("备份时钟缺少时区")
+        sql = f"""
+            WITH backup AS (SELECT TIMESTAMPTZ '{cutoff.isoformat()}' AS since)
+            SELECT json_build_object(
+                'delivery_operations', (SELECT count(*) FROM public.operations, backup
+                    WHERE kind IN ('delivery', 'delivery.pending')
+                      AND (created_at >= since OR updated_at >= since)),
+                'delivery_receipts', (SELECT count(*) FROM public.delivery_receipts, backup
+                    WHERE observed_at >= since),
+                'actor_messages', (SELECT count(*) FROM public.messages, backup
+                    WHERE role = 'actor' AND (created_at >= since OR delivery_confirmed_at >= since)),
+                'user_messages', (SELECT count(*) FROM public.messages, backup
+                    WHERE role = 'user' AND created_at >= since),
+                'proactive_claims', (SELECT count(*) FROM public.idempotency_keys, backup
+                    WHERE scope = 'proactive_dispatch' AND created_at >= since),
+                'other_schemas', (SELECT count(*) FROM pg_namespace
+                    WHERE nspname NOT IN ('public', 'information_schema')
+                      AND nspname !~ '^pg_')
+            )
+        """
+        result = self.run_checked(
+            self.db_command("psql", "-X", "-U", "ling", "-d", "ling", "-v",
+                            "ON_ERROR_STOP=1", "-tAc", sql),
+            env=self.target_env(), exit_code=EXIT_POST_MIGRATION,
+            status="failed_after_migration", step="rollback_write_fence",
+            message="写入栅栏查询失败", after_migration=True,
+        )
+        counts = json.loads(result.stdout)
+        expected = {"delivery_operations", "delivery_receipts", "actor_messages",
+                    "user_messages", "proactive_claims", "other_schemas"}
+        if (not isinstance(counts, dict) or set(counts) != expected
+                or any(type(count) is not int or count < 0 for count in counts.values())):
+            raise ValueError("写入栅栏计数无效")
+        return counts
+
+    def check_rollback_database(self) -> None:
+        for name in ("api", "worker"):
+            service = self.config.get("services", {}).get(name, {})
+            mode = str(service.get("network_mode") or "")
+            if mode == "host" or mode.startswith(("service:", "container:")):
+                raise ValueError(f"{name} 的网络模式无法用 Compose 端口证明隔离")
+            value = service_environment(service).get("LING_DATABASE_URL", "")
+            try:
+                dsn = urllib.parse.urlsplit(value)
+                confirmed = (
+                    dsn.scheme in {"postgresql", "postgresql+asyncpg"} and dsn.hostname == "db"
+                    and dsn.port in {None, 5432} and dsn.username == "ling"
+                    and dsn.path == "/ling" and not dsn.query and not dsn.fragment
+                )
+            except ValueError:
+                confirmed = False
+            if not confirmed:
+                raise ValueError(f"{name} 的数据库连接未确认指向本栈的 db/ling")
+
+    def restore_rollback_dump(self, source: IO[bytes]) -> None:
+        # 单用 pg_restore --clean 只会删掉 dump 已知的对象，目标迁移新增的表会残留。
+        # 先生成 SQL，确保 pg_restore 成功后，才在同一个事务内清理 public 并执行恢复。
+        script = """
+            set -eu
+            umask 077
+            sql=$(mktemp)
+            trap 'rm -f -- "$sql"' EXIT
+            pg_restore --clean --if-exists --no-owner --no-privileges --exit-on-error --file="$sql"
+            printf '%s\\n' 'DROP SCHEMA public CASCADE;' \\
+                'CREATE SCHEMA public AUTHORIZATION pg_database_owner;' \\
+                'GRANT USAGE ON SCHEMA public TO PUBLIC;' |
+                psql -X -U ling -d ling -q --single-transaction -v ON_ERROR_STOP=1 -f - -f "$sql"
+        """
+        result = self.runner.run(
+            self.db_command("sh", "-c", script), env=self.target_env(),
+            timeout=self.o.backup_timeout, stdin=source,
+        )
+        if result.returncode:
+            raise PublishError(
+                EXIT_POST_MIGRATION, "failed_after_migration", "rollback_restore",
+                f"恢复本次 dump 失败（rc={result.returncode}）", after_migration=True,
+            )
+
+    def require_rollback_head(self, expected: str) -> None:
+        actual = self.read_current_alembic_version(
+            record_previous=False, exit_code=EXIT_POST_MIGRATION,
+            status="failed_after_migration", after_migration=True, require_single=True,
+        )
+        if actual != expected:
+            raise ValueError(f"恢复后的 alembic_version={actual!r} 与旧版本 {expected!r} 不一致")
+
+    def previous_container_state(self, service: str) -> dict[str, Any]:
+        containers = self.list_containers(service=service, all_states=False)
+        if len(containers) != 1:
+            raise ValueError(f"未找到唯一运行中的旧 {service}")
+        container_id = containers[0]["id"]
+        info = self.docker_inspect("container", container_id)
+        if ((info.get("State") or {}).get("Running") is not True
+                or info.get("Image") != self.previous[service]["image_id"]
+                or (info.get("Config") or {}).get("Image") != self.previous_ref):
+            raise ValueError(f"旧 {service} 的运行状态或实际镜像不匹配")
+        return {"container_id": container_id}
+
+    def persist_rollback_attempt(self) -> None:
+        self.write_record()
+
+    def attempt_rollback_after_migration(self) -> dict[str, Any]:
+        rollback: dict[str, Any] = {"attempted": False, "verified": False}
+        prior = self.record.get("rollback") or {}
+        if prior.get("kind") == "after_migration" and prior.get("attempted") is True:
+            return prior
+        if not self.o.auto_rollback_after_migration:
+            return {**rollback, "reason": "disabled", "detail": "迁移后自动回滚开关关闭"}
+        rollback["kind"] = "after_migration"
+        if self.host_ports_published:
+            return {**rollback, "reason": "host_ports", "detail": "目标版本宿主端口已尝试发布"}
+        backup = self.record["backup"]
+        dump = self.rollback_dump
+        if (backup.get("complete") is not True or backup.get("dump_toc_verified") is not True
+                or not backup.get("started_at") or dump is None
+                or dump.parent != self.o.snapshot_dir or str(dump) != backup.get("dump")):
+            return {**rollback, "reason": "backup_unverified", "detail": "本次任务的备份未通过核验"}
+        head = self.record["previous"]["alembic_version"]
+        previous_ref = self.previous_ref
+        commit = self.previous_commit
+        image_id = self.previous.get("api", {}).get("image_id")
+        if not (head and previous_ref and DIGEST_RE.fullmatch(previous_ref)
+                and commit and image_id and self.previous.get("worker", {}).get("image_id") == image_id):
+            return {**rollback, "reason": "previous_unknown", "detail": "缺少可信的旧镜像、提交或迁移版本"}
+        step = "check_backup"
+        old_started = False
+        old_env = self.previous_env()
+        try:
+            if dump.is_symlink():
+                return {**rollback, "reason": "backup_unverified", "detail": "本次 dump 已变为符号链接"}
+            with dump.open("rb") as source:
+                digest = hashlib.sha256()
+                for block in iter(lambda: source.read(1024 * 1024), b""):
+                    digest.update(block)
+                if digest.hexdigest() != backup["dump_sha256"]:
+                    return {**rollback, "reason": "backup_unverified", "detail": "本次 dump 的 SHA-256 已变化"}
+                source.seek(0)
+                step = "check_maintenance"
+                if self.published_port is None or not self.published_ports:
+                    raise ValueError("缺少宿主端口记录")
+                for port in self.published_ports:
+                    holders, detail = self.port_holders(port["published"], port["protocol"])
+                    if holders or detail:
+                        raise ValueError("无法确认宿主端口全部关闭")
+                step = "stop_target"
+                self.use_maintenance_compose(True)
+                self.stop_release_services(self.target_env())
+                step = "check_database"
+                self.check_rollback_database()
+                step = "write_fence"
+                counts = self.rollback_write_fence(backup["started_at"])
+                rollback["write_fence"] = counts
+                if any(counts.values()):
+                    return {**rollback, "reason": "write_fence",
+                            "detail": "检测到备份后的写入或自动恢复范围外的数据库 schema"}
+                step = "restore_dump"
+                rollback.update(attempted=True, step=step, media_restored=False)
+                self.record["rollback"] = rollback
+                self.persist_rollback_attempt()
+                self.restore_rollback_dump(source)
+            step = "verify_restored_head"
+            self.require_rollback_head(head)
+            step = "restore_env"
+            self.use_maintenance_compose(False)
+            compose = self.record["compose"]
+            self.set_release_image(
+                previous_ref, {compose["env_sha256_before"], compose["env_sha256_after"]}
+            )
+            step = "verify_old_private"
+            self.use_maintenance_compose(True)
+            old_started = True
+            self.start_release_service("api", old_env, recreate=True)
+            self.previous_container_state("api")
+            self.verify_container_readyz(image=previous_ref)
+            self.verify_running_commit(expected_commit=commit, image=previous_ref)
+            self.start_release_service("worker", old_env, recreate=True)
+            self.wait_worker_health(self.previous_container_state("worker"))
+            self.require_rollback_head(head)
+            step = "verify_old_public"
+            self.use_maintenance_compose(False)
+            self.start_release_service("api", old_env, recreate=True)
+            self.wait_api_healthy()
+            if not self.verify_previous_running():
+                raise ValueError("未通过旧镜像身份或宿主 /readyz 核验")
+        except Exception as exc:  # noqa: BLE001 - 回滚失败由人工接手，不能再次恢复库
+            if old_started or step == "check_maintenance":
+                try:
+                    self.stop_release_services(old_env if old_started else self.target_env())
+                    self.record["maintenance"] = {
+                        "enforced": "closed" if old_started else "unknown",
+                    }
+                except Exception as stop_error:  # noqa: BLE001 - 保留关门失败和原始阶段
+                    self.record["maintenance"] = {"enforced": "failed"}
+                    self.log.emit(f"无法确认服务已停止：{type(stop_error).__name__}")
+            rollback.update(step=step, reason=step, detail=f"{step} 失败：{exc}")
+            return rollback
+        rollback.update(verified=True, step="complete", detail="本次 dump 已恢复，旧版本实测可用；媒体卷未恢复")
+        self.record["maintenance"] = {"enforced": "released"}
+        self.record["still_on_old_version"] = True
+        return rollback
+
+    def enforce_failed_release_gate(self) -> None:
+        # 手工发布仍由操作员控制外部门禁；显式启用回滚时本脚本也收回目标端口。
+        if self.o.auto_rollback_after_migration and self.host_ports_published:
+            try:
+                self.stop_release_services(self.target_env())
+                self.record["maintenance"] = {"enforced": "closed"}
+            except PublishError as exc:
+                self.record["maintenance"] = {"enforced": "failed"}
+                self.log.emit(f"无法停止目标服务：{exc.message}")
+
     def handle_failure(self, error: PublishError) -> int:
         self.record["finished_at"] = utc_now()
         self.record["exit_code"] = error.exit_code
@@ -4408,18 +4783,12 @@ class Context:
                 "detail": "未获得跨工具锁；本脚本没有执行任何变更或检查。",
             }
         elif error.after_migration or self.migration_attempted:
-            self.record["rollback"] = {
-                "attempted": False,
-                "verified": False,
-                "detail": (
-                    "迁移已开始/完成，按设计 §6 不自动切回旧镜像、不自动恢复旧 dump；"
-                    "保持当前状态供人工判断。"
-                ),
-            }
-            self.log.emit(
-                "已迁移后失败：不执行任何回滚 compose 命令，不恢复旧 dump；"
-                "记录中保留旧/新 digest 与恢复点。"
-            )
+            self.record["rollback"] = rollback = self.attempt_rollback_after_migration()
+            self.log.emit(f"迁移后回滚：{rollback['detail']}")
+            if rollback["verified"]:
+                self.record["next_actions"] = ["旧版本已恢复并实测可用；核对日志后再试更新。"]
+            elif "maintenance" not in self.record:
+                self.enforce_failed_release_gate()
         else:
             try:
                 self.record["rollback"] = self.attempt_restore_previous()
@@ -4432,7 +4801,7 @@ class Context:
                 self.log.emit(
                     "警告：恢复旧服务时异常；不得宣称仍在旧版本，请人工检查。"
                 )
-        for action in error.next_actions:
+        for action in self.record["next_actions"]:
             self.log.emit(f"下一步：{action}")
         try:
             self.write_record()
@@ -4594,6 +4963,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         context.preflight()
         context.phase = "archive"
         context.archive()
+        if options.auto_rollback_after_migration:
+            context.prepare_maintenance_compose()
         context.phase = "pull"
         context.pull_and_validate()
         context.phase = "backup"

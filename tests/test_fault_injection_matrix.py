@@ -626,7 +626,9 @@ def test_07_updater_migration_failure_stays_in_maintenance_without_rollback(
 ) -> None:
     """清单第 7 条（更新器侧）：迁移失败 → needs_manual、维护保持、不回滚、不谎称旧版。"""
     upd_harness.write_request(updater_ws)
-    result = upd_harness.run_updater(updater_ws, env={"STUB_MIGRATE_EXIT": "7"})
+    result = upd_harness.run_updater(
+        updater_ws, env={"STUB_MIGRATE_EXIT": "7", "LING_UPDATER_AUTO_ROLLBACK": "0"},
+    )
     assert result.returncode == 15, (result.stdout, result.stderr)
     task = updater_ws.task()
     _assert_task_failure(task, state="needs_manual")
@@ -654,7 +656,9 @@ def test_07_updater_migration_failure_reports_migration_failed_code(
     把「迁移失败」显示成「目标版本启动或验证失败」，让人查错方向。
     """
     upd_harness.write_request(updater_ws)
-    result = upd_harness.run_updater(updater_ws, env={"STUB_MIGRATE_EXIT": "7"})
+    result = upd_harness.run_updater(
+        updater_ws, env={"STUB_MIGRATE_EXIT": "7", "LING_UPDATER_AUTO_ROLLBACK": "0"},
+    )
     assert result.returncode == 15, (result.stdout, result.stderr)
     task = updater_ws.task()
     assert task["state"] == "needs_manual"
@@ -673,7 +677,9 @@ def test_07_updater_migration_skip_reports_migration_failed_code(
     顺序会让这里变成 ``switch_failed``。
     """
     upd_harness.write_request(updater_ws)
-    result = upd_harness.run_updater(updater_ws, env={"STUB_MIGRATION_SKIP": "1"})
+    result = upd_harness.run_updater(
+        updater_ws, env={"STUB_MIGRATION_SKIP": "1", "LING_UPDATER_AUTO_ROLLBACK": "0"},
+    )
     assert result.returncode == 15, (result.stdout, result.stderr)
     task = updater_ws.task()
     _assert_task_failure(task, state="needs_manual")

@@ -362,7 +362,7 @@ def image_from_env(argv):
     """必须**真的**按 env 文件解析。
 
     更新器最后会用「不带 shell 覆盖」的 ``compose config`` 证明持久化的 env
-    自己能解析出目标摘要（publish 的 ``verify_config_points_to_target``）；
+    自己能解析出目标摘要（publish 的 ``verify_config_image``）；
     stub 若永远返回固定镜像，这个门禁就是空的。
     """
     return os.environ.get("LING_APP_IMAGE") or env_file_value(argv, "LING_APP_IMAGE")
@@ -374,6 +374,9 @@ def config_model(files, argv):
     if image:
         for service in ("api", "worker"):
             base["services"][service]["image"] = image
+            base["services"][service].setdefault("environment", {}).setdefault(
+                "LING_DATABASE_URL", "postgresql+asyncpg://ling:fake@db:5432/ling",
+            )
     maintenance = [path for path in files if "/maintenance/" in str(path)]
     if not maintenance:
         return base
@@ -658,6 +661,8 @@ if subcommand == "stop":
     for service in subargs:
         if service in state["running"]:
             state["running"][service] = False
+        if service == "api":
+            state["api_port_published"] = False
     save_state(state)
     sys.exit(0)
 
@@ -675,6 +680,10 @@ if subcommand == "up":
         if service == "api":
             state["api_port_published"] = not maintenance
     save_state(state)
+    if service == "api" and not maintenance and ref == os.environ["STUB_TARGET"]:
+        public_exit = os.environ.get("STUB_TARGET_PUBLIC_UP_EXIT")
+        if public_exit:
+            sys.exit(int(public_exit))
     sys.exit(int(os.environ.get("STUB_UP_EXIT", "0")))
 
 if subcommand == "exec":
@@ -687,6 +696,28 @@ if subcommand == "exec":
         if os.environ.get("STUB_DB_EXEC_EXIT", "0") != "0":
             sys.stderr.write("psql: connection refused\n")
             sys.exit(int(os.environ["STUB_DB_EXEC_EXIT"]))
+        if "pg_restore" in subargs and "--list" in subargs:
+            assert sys.stdin.buffer.read(), "应把本次 dump 流式传给 pg_restore"
+            print("1; 0 42 TABLE DATA public alembic_version ling")
+            sys.exit(int(os.environ.get("STUB_DUMP_TOC_EXIT", "0")))
+        if any("clock_timestamp()" in item for item in subargs):
+            print('"2026-01-01T10:00:00+00:00"')
+            sys.exit(0)
+        if any("json_build_object" in item for item in subargs):
+            log("rollback-fence")
+            counts = dict.fromkeys(
+                ["delivery_operations", "delivery_receipts", "actor_messages",
+                 "user_messages", "proactive_claims", "other_schemas"], 0,
+            )
+            counts.update(json.loads(os.environ.get("STUB_FENCE_COUNTS", "{}")))
+            emit_json(counts)
+            sys.exit(int(os.environ.get("STUB_FENCE_EXIT", "0")))
+        if "sh" in subargs and any("pg_restore" in item for item in subargs):
+            assert sys.stdin.buffer.read(), "应把本次 dump 流式传给恢复命令"
+            log("restore-dump")
+            state["alembic_version"] = os.environ.get("STUB_RESTORED_HEAD", os.environ["STUB_HEAD_OLD"])
+            save_state(state)
+            sys.exit(0)
         print(state["alembic_version"])
         sys.exit(0)
     if service == "api":
@@ -715,6 +746,10 @@ if subcommand == "exec":
             commit = os.environ.get("STUB_CONTAINER_COMMIT", commit)
             print(json.dumps({"version": "9.9.9", "commit": commit}))
             sys.exit(0)
+        if state["container_image_ref"]["api"] == os.environ["STUB_TARGET"]:
+            target_exit = os.environ.get("STUB_TARGET_INTERNAL_READYZ_EXIT")
+            if target_exit:
+                sys.exit(int(target_exit))
         sys.exit(int(os.environ.get("STUB_INTERNAL_READYZ_EXIT", "0")))
     sys.exit(1)
 
@@ -2380,9 +2415,12 @@ def test_backup_failure_never_migrates(ws: Workspace, mode: str) -> None:
 # ---------------------------------------------------------------- 已迁移失败
 
 
-def test_migrated_failure_never_rolls_back(ws: Workspace) -> None:
+def test_migrated_failure_with_rollback_disabled(ws: Workspace) -> None:
     write_request(ws)
-    result = run_updater(ws, env={"STUB_INTERNAL_READYZ_EXIT": "1"})
+    result = run_updater(ws, env={
+        "STUB_INTERNAL_READYZ_EXIT": "1",
+        "LING_UPDATER_AUTO_ROLLBACK": "0",
+    })
     assert result.returncode == 16, (result.stdout, result.stderr)
     task = ws.task()
     assert task["state"] == "needs_manual"
@@ -2404,6 +2442,348 @@ def test_migrated_failure_never_rolls_back(ws: Workspace) -> None:
     assert not calls_with(ws, "psql -f")
     # 维护门禁在失败时仍然生效：宿主端口从未发布（stub 记录）。
     assert ws.docker_state()["api_port_published"] is False
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Docker 与 backup 替身需要 POSIX 进程")
+def test_default_migration_rollback_restores_through_updater_entrypoint(ws: Workspace) -> None:
+    write_request(ws)
+    result = run_updater(ws, env={"STUB_TARGET_INTERNAL_READYZ_EXIT": "1"})
+    assert result.returncode == 16, (result.stdout, result.stderr)
+    task = ws.task()
+    assert task["migration"]["attempted"] is True
+    assert task["rollback"] == {"attempted": True, "verified": True, "kind": "after_migration"}
+    assert task["still_on_old_version"] is True
+    assert task["maintenance"]["state"] == "released"
+    assert ws.status()["updater"]["state"] == "idle"
+    assert f"LING_APP_IMAGE={OLD_REF}" in ws.env_file.read_text(encoding="utf-8")
+    assert ws.docker_state()["alembic_version"] == HEAD_OLD
+    assert ws.docker_state()["container_image_ref"] == {"api": OLD_REF, "worker": OLD_REF}
+    assert ws.docker_state()["api_port_published"] is True
+    assert index_of(ws, "pg_restore --list") < index_of(ws, "migration-run")
+    assert index_of(ws, " stop api worker") < index_of(ws, "rollback-fence")
+    assert index_of(ws, "rollback-fence") < index_of(ws, "restore-dump")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Docker 与 backup 替身需要 POSIX 进程")
+@pytest.mark.parametrize("env", [
+    {"STUB_CONTAINER_COMMIT_PUBLISHED": "f" * 40},
+    {"STUB_TARGET_PUBLIC_UP_EXIT": "1"},
+])
+def test_default_rollback_bars_any_attempt_to_publish_target_ports(ws: Workspace, env) -> None:
+    write_request(ws)
+    result = run_updater(ws, env=env)
+    assert result.returncode == 16, (result.stdout, result.stderr)
+    assert ws.task()["state"] == "needs_manual"
+    record = json.loads((ws.state_dir / f"release-{REQUEST_ID}.json").read_text(encoding="utf-8"))
+    assert record["rollback"]["reason"] == "host_ports"
+    assert not calls_with(ws, "restore-dump")
+    assert ws.docker_state()["api_port_published"] is False
+
+
+@pytest.fixture()
+def rollback_context(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    # 这些用例替换容器 I/O，在 Windows 上只模拟 POSIX 权限和 fcntl 的导入。
+    if os.name == "nt":
+        monkeypatch.setitem(sys.modules, "fcntl", SimpleNamespace())
+        monkeypatch.setattr(os, "fchmod", lambda *_: None, raising=False)
+        open_fd = os.open
+        monkeypatch.setattr(os, "open", lambda path, flags, *args, **kwargs: open_fd(
+            path, flags | os.O_BINARY, *args, **kwargs,
+        ))
+    updater = _updater_module()
+    pub = updater.load_publish(PUBLISH_PY)
+    if os.name == "nt":
+        monkeypatch.setattr(pub, "stat", SimpleNamespace(S_IMODE=lambda _mode: 0o600))
+    monkeypatch.setattr(pub, "CONTAINER_READYZ_ATTEMPTS", 1)
+    env_file = tmp_path / ".env"
+    before = f"LING_APP_IMAGE={OLD_REF}\nLING_ENV=production\n".encode()
+    after = before.replace(OLD_REF.encode(), TARGET.encode())
+    env_file.write_bytes(after)
+    env_file.chmod(0o600)
+    snapshot = tmp_path / "release-current"
+    snapshot.mkdir()
+    dump = snapshot / "current.dump"
+    dump.write_bytes(b"fake current dump")
+    config = updater.parse_config([
+        "--requests-dir", str(tmp_path), "--state-dir", str(tmp_path),
+        "--compose-file", str(tmp_path / "compose.yaml"), "--env-file", str(env_file),
+        "--backup-dir", str(tmp_path), "--backup-script", str(tmp_path / "backup.sh"),
+        "--publish-py", str(PUBLISH_PY),
+        "--auto-rollback-after-migration",
+    ])
+    options = pub.Options(
+        TARGET, TARGET.split(":")[-1], config.compose_file, None, env_file, "ling",
+        tmp_path, config.backup_script, tmp_path / "record.json", snapshot,
+        None, 1, 1, 1, 1, auto_rollback_after_migration=config.auto_rollback_after_migration,
+    )
+    task = updater.new_task(pub, {
+        "request_id": REQUEST_ID, "target_digest": TARGET, "expected_current_digest": OLD_REF,
+    }, options.target_hex, OLD_COMMIT, TARGET_VERSION)
+    task["migration"]["attempted"] = True
+    gate = updater.MaintenanceGate(pub, tmp_path, REQUEST_ID, [options.compose_file])
+    gate.files = [tmp_path / "maintenance.yaml"]
+    context = updater.make_context_class(pub)(options, gate, task, lambda: None, lambda: None, pub.Logger())
+    context.migration_attempted = True
+    context.previous_ref = OLD_REF
+    context.previous_commit = OLD_COMMIT
+    context.previous = {service: {"image_id": "sha256:old-image", "image_ref": OLD_REF}
+                        for service in ("api", "worker")}
+    context.record["previous"]["alembic_version"] = HEAD_OLD
+    context.record["backup"].update(complete=True, dump=str(dump), dump_sha256=pub.sha256_file(dump))
+    context.record["compose"].update(
+        env_sha256_before=pub.sha256_bytes(before), env_sha256_after=pub.sha256_bytes(after),
+    )
+    context.config["services"] = {
+        name: {"environment": {"LING_DATABASE_URL": "postgresql+asyncpg://ling:fake@db:5432/ling"}}
+        for name in ("api", "worker")
+    }
+    context.published_port = 6520
+    context.published_ports = [{"published": 6520, "protocol": "tcp"}]
+    return updater, pub, context, task, dump, before, after
+
+
+@pytest.mark.parametrize(("fault", "reason"), [
+    ("none", None),
+    ("host_ports", "host_ports"),
+    ("delivery_operations", "write_fence"),
+    ("actor_messages", "write_fence"),
+    ("fence_error", "write_fence"),
+    ("wrong_head", "verify_restored_head"),
+    ("old_readyz", "verify_old_private"),
+    ("host_readyz", "verify_old_public"),
+    ("disabled", "disabled"),
+    ("bad_toc", "backup_unverified"),
+    ("old_dump", "backup_unverified"),
+    ("changed_dump", "backup_unverified"),
+    ("restore_error", "restore_dump"),
+])
+def test_migration_rollback_failure_handler(rollback_context, monkeypatch, fault, reason) -> None:
+    updater, pub, context, task, dump, old_env, new_env = rollback_context
+    running = {"api": True, "worker": True}
+    published = fault == "host_ports"
+    head = HEAD_NEW
+    events: list[str] = []
+    counts = dict.fromkeys(
+        ("delivery_operations", "delivery_receipts", "actor_messages",
+         "user_messages", "proactive_claims", "other_schemas"), 0,
+    )
+    if fault in counts:
+        counts[fault] = 2
+
+    def run(argv, *, env=None, stdin=None, **_kwargs):
+        nonlocal published, head
+        code = 0
+        stdout = ""
+        if "clock_timestamp()" in argv[-1]:
+            stdout = '"2026-01-01T10:00:00+00:00"'
+        elif argv[-2:] == ["pg_restore", "--list"]:
+            assert stdin.read() == b"fake current dump"
+            code = int(fault == "bad_toc")
+            stdout = "1; 0 42 TABLE DATA public alembic_version ling"
+        elif "stop" in argv:
+            assert argv[-2:] == ["api", "worker"]
+            published = False
+            running.update(api=False, worker=False)
+            events.append("stop")
+        elif "json_build_object" in argv[-1]:
+            assert not any(running.values())
+            assert "2026-01-01T10:00:00+00:00" in argv[-1]
+            events.append("fence")
+            code = int(fault == "fence_error")
+            stdout = json.dumps(counts)
+        elif "pg_restore" in argv[-1]:
+            assert stdin.read() == b"fake current dump"
+            assert "DROP SCHEMA public CASCADE" in argv[-1]
+            assert "--single-transaction" in argv[-1] and "ON_ERROR_STOP=1" in argv[-1]
+            events.append("restore")
+            head = HEAD_NEW if fault == "wrong_head" else HEAD_OLD
+            code = int(fault == "restore_error")
+        elif argv[-1] == "select version_num from alembic_version":
+            events.append("head")
+            stdout = head
+        elif "config" in argv:
+            assert "LING_APP_IMAGE" not in env
+            assert context.o.env_file.read_bytes() == old_env
+            events.append("env")
+            stdout = json.dumps({"services": {name: {"image": OLD_REF} for name in running}})
+        elif "up" in argv:
+            service = argv[-1]
+            assert env["LING_APP_IMAGE"] == OLD_REF
+            assert context.o.env_file.read_bytes() == old_env
+            running[service] = True
+            maintenance = str(context.gate.files[0]) in argv
+            if service == "api":
+                published = not maintenance
+            events.append(f"{service}:{'private' if maintenance else 'public'}")
+        elif "__version__" in argv[-1]:
+            assert not published
+            events.append("commit")
+            stdout = json.dumps({"version": CURRENT_VERSION, "commit": OLD_COMMIT})
+        elif "/readyz" in argv[-1]:
+            assert not published
+            events.append("private_readyz")
+            code = int(fault == "old_readyz")
+        else:
+            pytest.fail(f"未预期命令 {argv}")
+        return pub.Result(tuple(argv), code, stdout, "")
+
+    def containers(*, service, all_states=False, **_kwargs):
+        if not running[service] and not all_states:
+            return []
+        return [{"id": service, "state": "running" if running[service] else "exited"}]
+
+    def inspect(_kind, service, **_kwargs):
+        return {"State": {"Running": running[service], "Status": "running",
+                          "Health": {"Status": "healthy"}},
+                "Image": "sha256:old-image", "Config": {"Image": OLD_REF}}
+
+    def probe(image):
+        assert published and image == OLD_REF
+        events.append("public_readyz")
+        return (503 if fault == "host_readyz" else 200), ""
+
+    monkeypatch.setattr(context.runner, "run", run)
+    monkeypatch.setattr(context, "list_containers", containers)
+    monkeypatch.setattr(context, "docker_inspect", inspect)
+    monkeypatch.setattr(context, "port_holders", lambda *_: (["api|ling"] if published else [], ""))
+    monkeypatch.setattr(context, "host_port_published", lambda *_: (published, ""))
+    monkeypatch.setattr(context, "probe_host_readyz", probe)
+    if fault == "disabled":
+        context.o.auto_rollback_after_migration = False
+    if fault == "host_ports":
+        context.host_ports_published = True
+        monkeypatch.setattr(context, "_start_service", lambda *_args, **_kwargs: events.append("reclose"))
+        monkeypatch.setattr(context, "assert_maintenance_closed", lambda *_: None)
+    context.capture_rollback_cutoff("sha256:old-image")
+    if fault == "bad_toc":
+        with pytest.raises(pub.PublishError, match="无法核验本次 dump"):
+            context.check_rollback_dump_toc()
+    else:
+        context.check_rollback_dump_toc()
+    if fault == "old_dump":
+        previous_dump = dump.parent.parent / "previous.dump"
+        previous_dump.write_bytes(dump.read_bytes())
+        context.record["backup"]["dump"] = str(previous_dump)
+    if fault == "changed_dump":
+        dump.write_bytes(b"changed")
+    states = []
+    instance = SimpleNamespace(
+        task=task, emit=lambda _: None, persist=lambda: None, pub=pub,
+        status=SimpleNamespace(write=lambda state, *_args, **_kwargs: states.append(state)),
+    )
+    error = pub.PublishError(16, "failed_after_migration", "switch", "目标验证失败", after_migration=True)
+    assert updater.Updater.finalize_publish_failure(instance, context, error) == 16
+    rollback = json.loads(context.o.record_path.read_text(encoding="utf-8"))["rollback"]
+    assert rollback.get("reason") == reason
+    assert dump.exists()
+    if fault == "none":
+        assert events == ["stop", "fence", "restore", "head", "env", "api:private",
+                          "private_readyz", "commit", "worker:private", "head",
+                          "api:public", "public_readyz"]
+        assert rollback["attempted"] is rollback["verified"] is True
+        assert rollback["kind"] == "after_migration"
+        assert rollback["media_restored"] is False
+        assert task["still_on_old_version"] is True
+        assert updater.task_view(task)["rollback"] == task["rollback"]
+        assert task["maintenance"]["state"] == "released"
+        assert states == ["idle"]
+        assert context.o.env_file.read_bytes() == old_env
+    else:
+        assert task["state"] == "needs_manual"
+        assert task["still_on_old_version"] is False
+        assert states == ["needs_manual"]
+        assert rollback["verified"] is False
+        if fault in {"wrong_head", "old_readyz", "host_readyz", "restore_error"}:
+            assert rollback["attempted"] is True
+            assert events.count("restore") == 1
+            assert not published
+            if fault == "wrong_head":
+                assert events[-1] == "head"
+                assert context.o.env_file.read_bytes() == new_env
+        else:
+            assert rollback["attempted"] is False
+            assert "restore" not in events
+            assert context.o.env_file.read_bytes() == new_env
+        if fault in counts:
+            assert rollback["write_fence"][fault] == 2
+
+
+def test_migration_rollback_switches_default_and_explicit_override(rollback_context, monkeypatch):
+    updater, pub, context, *_ = rollback_context
+    directory = str(context.o.snapshot_dir.parent)
+    argv = [
+        f"--{name}={directory}" for name in (
+            "requests-dir", "state-dir", "compose-file", "env-file", "backup-dir",
+            "backup-script", "publish-py",
+        )
+    ]
+    monkeypatch.delenv("LING_UPDATER_AUTO_ROLLBACK", raising=False)
+    assert updater.parse_config(argv).auto_rollback_after_migration is True
+    monkeypatch.setenv("LING_UPDATER_AUTO_ROLLBACK", "0")
+    assert updater.parse_config(argv).auto_rollback_after_migration is False
+    assert updater.parse_config([*argv, "--auto-rollback-after-migration"]).auto_rollback_after_migration
+    monkeypatch.setenv("LING_UPDATER_AUTO_ROLLBACK", "1")
+    assert not updater.parse_config([*argv, "--no-auto-rollback-after-migration"]).auto_rollback_after_migration
+    manual = ["--digest", TARGET, "--backup-dir", directory]
+    assert pub.parse_options(manual).auto_rollback_after_migration is False
+    assert pub.parse_options([*manual, "--auto-rollback-after-migration"]).auto_rollback_after_migration
+
+
+def test_migration_rollback_bars_partial_target_port_publish(rollback_context, monkeypatch):
+    _, pub, context, *_ = rollback_context
+
+    def start_service(service, *, force_recreate):
+        if service == "api" and force_recreate:
+            assert context._group is None
+            raise pub.PublishError(16, "failed_after_migration", "up_api", "部分启动后退出")
+
+    monkeypatch.setattr(context, "_start_service", start_service)
+    for method in (
+        "update_env_file", "assert_maintenance_closed", "verify_container_readyz",
+        "verify_web_manifest", "verify_version_endpoint_in_container",
+        "verify_container_identity", "wait_worker_health", "verify_final_head", "assert_same_image",
+    ):
+        monkeypatch.setattr(context, method, lambda *_args: None)
+    with pytest.raises(pub.PublishError, match="部分启动后退出"):
+        context.switch_to_target()
+    assert context.attempt_rollback_after_migration()["reason"] == "host_ports"
+
+
+def test_manual_migration_rollback_opt_in_uses_private_compose(rollback_context, monkeypatch):
+    _, pub, reference, *_ = rollback_context
+    config = {"services": {"api": {"ports": [{"published": "6520"}]}, "worker": {}}}
+    calls = []
+
+    def compose_config(self, image, *, step):
+        assert self.maintenance_compose and step == "preflight"
+        assert "ports: !reset []" in self.maintenance_override.read_text(encoding="utf-8")
+        return {"services": {"api": {}, "worker": {}}}
+
+    def run_checked(self, argv, **_kwargs):
+        assert self.maintenance_compose and not self.host_ports_published
+        assert str(self.maintenance_override) in argv
+        calls.append(argv[-1])
+
+    def fail_readyz(self):
+        raise pub.PublishError(16, "failed_after_migration", "readyz_container", "目标验证失败")
+
+    options = reference.o
+    monkeypatch.setattr(pub.Context, "acquire_locks", lambda _self: None)
+    monkeypatch.setattr(pub.Context, "preflight", lambda self: setattr(self, "config", config))
+    for method in ("archive", "pull_and_validate", "backup", "update_env_file"):
+        monkeypatch.setattr(pub.Context, method, lambda _self: None)
+    monkeypatch.setattr(pub.Context, "migrate", lambda self: setattr(self, "migration_attempted", True))
+    monkeypatch.setattr(pub.Context, "compose_config", compose_config)
+    monkeypatch.setattr(pub.Context, "run_checked", run_checked)
+    monkeypatch.setattr(pub.Context, "verify_container_readyz", fail_readyz)
+    assert pub.main([
+        "--digest", TARGET, "--backup-dir", str(options.backup_dir),
+        "--record", str(options.record_path), "--compose-file", str(options.compose_file),
+        "--env-file", str(options.env_file), "--auto-rollback-after-migration",
+    ]) == 16
+    record = json.loads(options.record_path.read_text(encoding="utf-8"))
+    assert calls == ["api"]
+    assert record["rollback"]["reason"] == "backup_unverified"
 
 
 def test_post_republish_failure_recloses_gate_instead_of_rolling_back(ws: Workspace) -> None:
@@ -2784,7 +3164,7 @@ def test_env_write_failure_leaves_old_content_intact(ws: Workspace) -> None:
     ws.env_file.chmod(0o400)  # 属主也不可写：模拟只读/权限错误
     try:
         write_request(ws)
-        result = run_updater(ws)
+        result = run_updater(ws, extra=["--no-auto-rollback-after-migration"])
     finally:
         ws.env_file.chmod(0o600)
 

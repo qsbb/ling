@@ -2732,6 +2732,11 @@ export function describeImageLastTaskLine(view: ImageUpdateV2 | null): string | 
       .every((check) => check.ok === true);
     return allVerified ? '上次更新已完成。' : '上次更新已结束，核验结果请看诊断。';
   }
+  if (
+    task.state === 'failed_not_started' &&
+    task.rollback?.kind === 'after_migration' &&
+    task.rollback.attempted && task.rollback.verified && task.still_on_old_version === true
+  ) return '上次更新失败，已自动回到旧版本。';
   if (task.state === 'failed_not_started' || task.failed_code !== null) {
     const failure = task.failure?.message ?? imageUpdateFailureText(task.failed_code);
     const recovery = task.still_on_old_version === true ? '；已确认旧版本可用' : '';
@@ -3689,7 +3694,7 @@ export function ImageUpdatePanel(props: ImageUpdatePanelProps) {
             确认更新到{' '}
             {imageVersionLabel((props.confirmationTarget ?? target)?.version ?? null) ?? '目标版本'}
           </p>
-          <p>更新前会自动备份，服务将短暂停用；数据库迁移后不会自动回退。</p>
+          <p>更新前会自动备份，服务将短暂停用。更新失败时，满足安全条件才会自动恢复旧版本，否则需要人工处理。</p>
           <details className="update-download-options">
             <summary>下载方式：{imageDownloadSourceLabel(props.downloadSource ?? 'direct')}</summary>
             <fieldset className="update-download-source" aria-label="下载方式">
