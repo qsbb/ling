@@ -1,13 +1,16 @@
 """迁移器：schema 预检 + 建表/升级。
 
-生产使用 Alembic（migrations/）；首次部署若还没有版本化的 Alembic 修订，
-本命令退化为 ``metadata.create_all``（幂等），并明确打印所用方式。
+生产使用 Alembic（migrations/）。缺少版本化修订时，开发和测试可用
+``metadata.create_all`` 初始化。
 """
 
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from sqlalchemy import text
@@ -15,6 +18,10 @@ from sqlalchemy import text
 from ling.config import get_settings
 from ling.infra.db import Base, create_all_for_dev, dispose_engine, init_engine
 from ling.infra.orm_registry import import_all_models
+
+# PostgreSQL 会话级咨询锁 key（ASCII "lingmigr"，64 位有符号正整数），
+# 用于防止多实例并发执行 Alembic 迁移。
+MIGRATE_ADVISORY_LOCK_KEY = 0x6C696E67_6D696772
 
 
 def _project_root() -> Path:
@@ -26,8 +33,6 @@ def _project_root() -> Path:
     2. 从当前工作目录向上找
     3. 从包位置向上找
     """
-    import os
-
     def _valid(candidate: Path) -> bool:
         return (candidate / "alembic.ini").exists() and (candidate / "migrations").is_dir()
 
@@ -70,25 +75,71 @@ async def _alembic_available() -> bool:
     return False
 
 
+def _is_postgresql(engine: object, database_url: str) -> bool:
+    """判断当前数据库引擎是否为 PostgreSQL。"""
+    dialect = getattr(engine, "dialect", None)
+    dialect_name = getattr(dialect, "name", None)
+    if isinstance(dialect_name, str) and dialect_name:
+        return dialect_name.lower() == "postgresql"
+    return database_url.strip().lower().startswith("postgresql")
+
+
+@asynccontextmanager
+async def _pg_advisory_lock(
+    engine: object,
+    *,
+    database_url: str,
+    lock_key: int = MIGRATE_ADVISORY_LOCK_KEY,
+) -> AsyncIterator[bool]:
+    """在 PostgreSQL 上加会话级咨询锁，避免多实例并发执行 Alembic 升级。
+
+    非 PostgreSQL 后端为空操作（直接 yield False）。
+    """
+    if not _is_postgresql(engine, database_url):
+        yield False
+        return
+    async with engine.connect() as conn:  # type: ignore[attr-defined]
+        await conn.execute(text("SELECT pg_advisory_lock(:key)"), {"key": lock_key})
+        if hasattr(conn, "commit"):
+            await conn.commit()
+        try:
+            yield True
+        finally:
+            await conn.execute(text("SELECT pg_advisory_unlock(:key)"), {"key": lock_key})
+            if hasattr(conn, "commit"):
+                await conn.commit()
+
+
 async def upgrade() -> int:
     settings = get_settings()
     engine = init_engine(settings)
-    if await _alembic_available():
-        from alembic import command
+    try:
+        if await _alembic_available():
+            from alembic import command
 
-        cfg = _alembic_config()
-        cfg.set_main_option("sqlalchemy.url", settings.database_url.replace("%", "%%"))
-        # Alembic 是同步 API：放到线程里跑，避免阻塞事件循环
-        await asyncio.to_thread(command.upgrade, cfg, "head")
-        print("[migrate] alembic upgrade head 完成")
-    else:
-        await create_all_for_dev(engine)
-        print("[migrate] 无 Alembic 修订，已用 metadata.create_all（幂等）")
-    async with engine.connect() as conn:
-        version = (await conn.execute(text("SELECT version()"))).scalar_one()
-    print(f"[migrate] 数据库版本: {str(version).split(',')[0]}")
-    await dispose_engine()
-    return 0
+            cfg = _alembic_config()
+            cfg.set_main_option("sqlalchemy.url", settings.database_url.replace("%", "%%"))
+            async with _pg_advisory_lock(engine, database_url=settings.database_url):
+                # Alembic 是同步 API：放到线程里跑，避免阻塞事件循环
+                await asyncio.to_thread(command.upgrade, cfg, "head")
+            print("[migrate] alembic upgrade head 完成")
+        else:
+            env_name = (
+                getattr(settings, "env", None) or os.environ.get("LING_ENV") or "dev"
+            ).strip().lower()
+            if env_name == "production":
+                raise RuntimeError(
+                    "LING_ENV=production 时禁止在缺少 Alembic 迁移脚本的情况下回退到 "
+                    "create_all_for_dev()：请检查 LING_PROJECT_ROOT 与 migrations/versions/"
+                )
+            await create_all_for_dev(engine)
+            print("[migrate] 无 Alembic 修订，已用 metadata.create_all（幂等）")
+        async with engine.connect() as conn:
+            version = (await conn.execute(text("SELECT version()"))).scalar_one()
+        print(f"[migrate] 数据库版本: {str(version).split(',')[0]}")
+        return 0
+    finally:
+        await dispose_engine()
 
 
 async def stamp(revision: str = "head") -> int:
