@@ -110,6 +110,8 @@ async def web_env(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[TestEnv]:
         # 私聊待看票据循环不在后台跑：入站用例默认走即时决策（旧行为），
         # 票据相关用例自己挂上运行态并手动驱动到期处理，避免后台循环抢跑。
         attention_tickets_enabled=False,
+        # 测试绝不对外发请求：看 B 站视频的用例自己打开并换上离线替身。
+        bili_watch_enabled=False,
     )
 
     await dispose_engine()

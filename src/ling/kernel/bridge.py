@@ -1093,6 +1093,10 @@ class InboundBridge:
         # 轮次任务用自己的会话，必须先提交，否则后台看不到 turn 行
         await self._session.commit()
 
+        # 4.5) 对方分享了 B 站视频：回复前先"看"一遍（限时、限量；看不成就如实
+        # 告诉她没打开，不让她凭标题编内容）。控制命令不看。
+        shared_watch = None if control_reply else await self._watch_shared_video(text)
+
         # 5) 跑轮次，收集最终文本
         turn_result = TurnResult(text=control_reply, state="completed") if control_reply else await self._run_turn(
             window_id=window.id,
@@ -1115,6 +1119,7 @@ class InboundBridge:
                 resume_message_id is not None and wake_source is None and ticket is None
             ),
             attention_note=ticket.note if ticket is not None else "",
+            shared_media_note=shared_watch.prompt if shared_watch is not None else "",
         )
         reply_text = turn_result.text
         if turn_result.silent and not turn_result.timed_out:
@@ -1250,6 +1255,9 @@ class InboundBridge:
         if delivery.parts_sent > 0:
             # 对方真的看见了，这一句才算进客套闭环的判据（看的是双方）。
             record_actor_utterance(window.id, reply_text, actor_id=self._actor_id)
+            if shared_watch is not None and shared_watch.watched and self._settings is not None:
+                # 真的看成、也聊过了，才记进自述台账：之后被问起能前后一致。
+                self._record_watch_note(shared_watch.title)
         delivered = delivery.delivered
         if turn_result.quote_dropped:
             emit_event(
@@ -1995,6 +2003,47 @@ class InboundBridge:
         return window, True
 
 
+    async def _watch_shared_video(self, text: str):  # noqa: ANN202
+        """正文里有 B 站视频链接就看一遍；功能关闭、没有链接或没有设置返回 None。"""
+        settings = self._settings
+        if settings is None or not getattr(settings, "bili_watch_enabled", False):
+            return None
+        from ling.domains.world.bili_watch import watch_shared_video
+
+        try:
+            watch = await watch_shared_video(text, data_dir=settings.data_dir)
+        except Exception as exc:  # noqa: BLE001 - 看视频失败绝不能拖垮回复
+            logger.info("B站视频观看异常: %s", type(exc).__name__)
+            return None
+        if watch is not None:
+            emit_event(
+                logger,
+                logging.INFO,
+                event_name="shared_video_watched",
+                message="看了对方分享的B站视频" if watch.watched else "对方分享的B站视频没能打开",
+                attributes={"watched": watch.watched},
+            )
+        return watch
+
+    def _record_watch_note(self, title: str) -> bool:
+        """把「我看了B站视频《…》」写进自述台账。失败只记日志，返回是否写入。"""
+        from ling.domains.persona.self_canon import SELF_CANON_FILENAME, SelfCanonStore
+        from ling.domains.world.bili_watch import CANON_TTL_HOURS
+        from ling.domains.world.danmaku_digest import build_bili_watch_canon_entry
+
+        if self._settings is None or not (title or "").strip():
+            return False
+        try:
+            entry = build_bili_watch_canon_entry(
+                actor_id=self._actor_id, video_title=title, impression="",
+                ttl_hours=CANON_TTL_HOURS,
+            )
+            SelfCanonStore(self._settings.data_dir / SELF_CANON_FILENAME).add_entry(entry)
+        except (OSError, ValueError) as exc:
+            logger.info("观影笔记写入失败: %s", type(exc).__name__)
+            return False
+        return True
+
     # ------------------------------------------------------------ 私聊待看票据
 
     def _should_ticket(
@@ -2379,6 +2428,8 @@ class InboundBridge:
         user_sent_voice: bool = False,
         # 票据续跑时她看到这些消息的处境，进上下文的 self_state 车道。
         attention_note: str = "",
+        # 对方分享的 B 站视频她看到了什么（带来源标注的外部观察），进 media 车道。
+        shared_media_note: str = "",
     ) -> TurnResult:
         """跑一轮，返回 ``TurnResult``（正文/状态/表达方式/失败原因/为什么没交付）。
 
@@ -2414,6 +2465,7 @@ class InboundBridge:
             **({"group_history": group_history} if group_history is not None else {}),
             **({"user_sent_voice": True} if user_sent_voice else {}),
             **({"attention_note": attention_note} if attention_note else {}),
+            **({"shared_media_note": shared_media_note} if shared_media_note else {}),
         )
         reply_text = ""
         partial_text = ""

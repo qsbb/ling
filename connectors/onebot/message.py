@@ -10,11 +10,13 @@ OneBot 的 ``message`` 字段有两种等价形态：
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from dataclasses import dataclass, field
 
 from ling.contracts.v1 import InputPart, Modality, media_ref_is_valid
+from ling.domains.world.bili_video import parse_video_url
 
 logger = logging.getLogger("ling.connectors.onebot.message")
 
@@ -184,9 +186,45 @@ def _handle_segment(
         _append_text(result, "[表情包]")
     elif seg_type == "face":
         _append_text(result, "[表情]")
+    elif seg_type == "json":
+        _append_text(result, _bili_share_text(data.get("data")))
     # dice / rps / shake / share / location 等**明确不处理**：没有可读文本，
     # 也没有可下载的媒体（`share` / `location` 的 url 是外部网页或坐标，
     # 不是附件），硬塞进正文只会让模型困惑。
+
+
+def _bili_share_text(raw: object) -> str:
+    """只接受卡片已知跳转字段中的 B 站链接。"""
+    try:
+        if isinstance(raw, str) and raw.lstrip().startswith(r'{\"'):
+            raw = json.loads(f'"{raw.strip()}"')
+        for _ in range(2):
+            if not isinstance(raw, str):
+                break
+            raw = json.loads(raw)
+    except (ValueError, RecursionError):
+        return ""
+    meta = raw.get("meta") if isinstance(raw, dict) else None
+    if not isinstance(meta, dict):
+        return ""
+    for key, link_fields, title_fields in (
+        ("detail_1", ("qqdocurl", "url"), ("desc", "title")),
+        ("news", ("jumpUrl",), ("title",)),
+    ):
+        fields = meta.get(key)
+        if not isinstance(fields, dict):
+            continue
+        for name in link_fields:
+            url = fields.get(name)
+            ref = parse_video_url(url) if isinstance(url, str) else None
+            if ref is None:
+                continue
+            title = next((value.strip() for name in title_fields
+                          if isinstance(value := fields.get(name), str) and value.strip()), "")
+            # 折叠卡片标题换行，避免标题里的另一条链接混入实际分享地址。
+            title = " ".join(title.split())[:120].translate(str.maketrans("/《》[]", "／〈〉［］"))
+            return f"[分享了B站视频{f'《{title}》' if title else ''} {ref.url}]"
+    return ""
 
 
 def _append_text(result: ParsedMessage, text: str) -> None:

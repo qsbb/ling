@@ -924,6 +924,9 @@ class TurnCoordinator:
         # 私聊待看票据续跑时她看到这些消息的处境（"刚有空看手机，最早一条是
         # 25 分钟前发的"）。只陈述事实，进上下文的 self_state 车道。
         attention_note: str = "",
+        # 对方分享的 B 站视频她看到了什么（`domains/world/bili_watch`），带来源
+        # 标注的外部观察，进上下文的 media 车道。
+        shared_media_note: str = "",
     ) -> asyncio.Queue[TurnStreamEvent | None]:
         queue: asyncio.Queue[TurnStreamEvent | None] = asyncio.Queue()
         token = StopToken()
@@ -947,6 +950,7 @@ class TurnCoordinator:
                 group_history=group_history,
                 user_sent_voice=user_sent_voice,
                 attention_note=attention_note,
+                shared_media_note=shared_media_note,
             ),
             name=f"turn:{turn_id}",
         )
@@ -994,6 +998,7 @@ class TurnCoordinator:
         group_history: GroupHistoryAccess | None = None,
         user_sent_voice: bool = False,
         attention_note: str = "",
+        shared_media_note: str = "",
     ) -> None:
         started_at = time.monotonic()
         settings = self._settings
@@ -1217,6 +1222,7 @@ class TurnCoordinator:
                     group_history=group_history,
                     voice_help=voice_prompt,
                     attention_note=attention_note,
+                    shared_media_note=shared_media_note,
                 ).compile(
                     subject_id=subject_id,
                     window_id=window_id,

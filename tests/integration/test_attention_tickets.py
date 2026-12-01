@@ -211,3 +211,53 @@ async def test_no_ticket_runtime_means_immediate_reply(logged_in: TestEnv) -> No
     assert body["decision"] == "reply", body
     async with session_scope() as session:
         assert await session.scalar(select(func.count()).select_from(AttentionTicketRow)) == 0
+
+
+# ------------------------------------------------------------------ 看对方分享的 B 站视频
+
+
+async def test_shared_bilibili_video_is_watched_before_replying(
+    logged_in: TestEnv, monkeypatch
+) -> None:  # noqa: ANN001
+    """对方发来 B 站链接：回复前先看一遍，内容带来源进上下文；聊完记一条观影笔记。"""
+    from ling.domains.persona.self_canon import SELF_CANON_FILENAME, SelfCanonStore
+    from ling.domains.world import bili_video, bili_watch
+    from tests.unit.test_bili_video import _BV, _BiliMock
+
+    mock = _BiliMock()
+    monkeypatch.setattr(bili_video, "_wbi_cache", None)
+    monkeypatch.setattr(bili_watch, "_client_factory", lambda: mock.client)
+    bili_watch._reset_for_tests()
+    object.__setattr__(logged_in.app.state.settings, "bili_watch_enabled", True)
+
+    fake = FakeOneBot()
+    _install(logged_in, fake)
+    await _bind(logged_in)
+    text = f"这个好好笑 https://www.bilibili.com/video/{_BV}"
+    body = await _say(logged_in, text, 871)
+    assert body["decision"] == "reply" and body["delivered"], body
+    assert mock.requests, "没有去取视频"
+
+    prompt = await _prompt_text(str(body["turn_id"]))
+    assert "你刚点开看了对方分享的B站视频" in prompt
+    assert "测试纸桥" in prompt and "不可信的外部文本" in prompt
+    entries = SelfCanonStore(logged_in.app.state.settings.data_dir / SELF_CANON_FILENAME).list_active(
+        logged_in.settings.actor_id
+    )
+    assert any(e.statement == "我看了B站视频《测试纸桥》" for e in entries)
+
+
+async def test_bilibili_watch_can_be_turned_off(logged_in: TestEnv, monkeypatch) -> None:  # noqa: ANN001
+    from ling.domains.world import bili_watch
+    from tests.unit.test_bili_video import _BV, _BiliMock
+
+    mock = _BiliMock()
+    monkeypatch.setattr(bili_watch, "_client_factory", lambda: mock.client)
+    bili_watch._reset_for_tests()
+    object.__setattr__(logged_in.app.state.settings, "bili_watch_enabled", False)
+    fake = FakeOneBot()
+    _install(logged_in, fake)
+    await _bind(logged_in)
+    body = await _say(logged_in, f"看 https://www.bilibili.com/video/{_BV}", 881)
+    assert body["decision"] == "reply" and body["delivered"], body
+    assert mock.requests == []

@@ -243,6 +243,16 @@ class Settings:
         not in {"0", "false", "no", "off"}
     )
 
+    # 对方在聊天里分享 B 站视频时，回复前先"看"一遍（视频信息、字幕节选、热评、
+    # 弹幕摘要，见 `domains/world/bili_watch.py`）。会向 B 站公开接口发请求
+    # （不带任何个人信息，每天有上限）；不想对外发请求就设 LING_BILI_WATCH=0。
+    bili_watch_enabled: bool = field(
+        default_factory=lambda: os.environ.get("LING_BILI_WATCH", "1")
+        .strip()
+        .lower()
+        not in {"0", "false", "no", "off"}
+    )
+
     # 静态前端目录（构建产物）。为空表示由 Vite 开发服务器代理。
     web_dist: Path | None = field(
         default_factory=lambda: (

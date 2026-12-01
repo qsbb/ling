@@ -632,12 +632,15 @@ class ContextCompiler:
         recall_timeout_seconds: float | None = None,
         # 私聊待看票据续跑：她看到这些消息时的处境（只陈述事实，不规定语气）。
         attention_note: str = "",
+        # 对方分享的 B 站视频她看到了什么（带来源标注、按不可信外部文本处理）。
+        shared_media_note: str = "",
     ) -> None:
         self._session = session
         self._channel_capabilities = channel_capabilities
         self._group_history = group_history
         self._voice_help = voice_help
         self._attention_note = (attention_note or "").strip()
+        self._shared_media_note = (shared_media_note or "").strip()
         self._coalesce_system = coalesce_system
         if recall_timeout_seconds is None:
             try:
@@ -815,6 +818,17 @@ class ContextCompiler:
                 lane="self_state", text=self._attention_note[:240],
                 origin=Origin.verified_source, visibility=Visibility.subject_private,
                 token_budget=120,
+            ))
+
+        if self._shared_media_note:
+            # 对方分享的 B 站视频：她刚点开看到的内容。视频与评论是**外部观察**，
+            # 不是她的经历、也不是对方说的话（正文开头已写明来源与不可信）。
+            # 视频本身是公开内容，群里也可见；私聊仍按当事人可见处理。
+            contributions.append(ContextContribution(
+                lane="media", text=self._shared_media_note[:2600],
+                origin=Origin.external_observation,
+                visibility=Visibility.public if is_group else Visibility.subject_private,
+                token_budget=1200,
             ))
 
         try:
