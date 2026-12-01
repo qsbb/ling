@@ -1,10 +1,10 @@
 """急停状态持久化、管理接口与真实协调器接线。"""
 
+import asyncio
+import json
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
-import asyncio
-import json
 
 import pytest
 from fastapi.testclient import TestClient
