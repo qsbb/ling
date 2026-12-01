@@ -51,7 +51,9 @@ case "$MODE" in
     wait_for_db
     migrate
     exec python -m uvicorn ling.app:app --host 0.0.0.0 --port "${LING_PORT:-6520}" \
-      --proxy-headers --forwarded-allow-ips='*' --no-server-header
+      --proxy-headers \
+      --forwarded-allow-ips="${LING_FORWARDED_ALLOW_IPS:-127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}" \
+      --no-server-header
     ;;
   worker)
     wait_for_db

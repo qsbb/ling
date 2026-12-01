@@ -1,0 +1,175 @@
+# ============================================================================
+# Ling Web Gateway + One-Shot Migrate 示例 Compose
+# ============================================================================
+# 展示如何将前端静态资源托管与 API 反代前置到独立 nginx 网关，并将数据库迁移
+# 拆分为一次性（one-shot）`migrate` 服务：
+# - `migrate` 在 `db` 健康后运行一次 `python -m ling.migrate upgrade` 并退出
+# - `api` 与 `worker` 通过 `condition: service_completed_successfully` 等待迁移完成
+# - `api` 设置 `LING_RUN_MIGRATIONS=0` 且只 `expose` 6520，由网关统一对外
+# - `gateway` 监听对外端口，直接从 `app-data:/data:ro` 挂载的 `/data/web/current`
+#   提供静态资源，尚未发布独立 Web 包时使用 API 镜像内的静态资源，并将 `/v1/`、`/healthz`、`/readyz`、`/webhooks/` 代理到 `api:6520`
+#
+# 用法示例：
+#   cp deploy/compose.gateway.example.yaml deploy/compose.gateway.yaml
+#   docker compose -f deploy/compose.gateway.yaml --env-file deploy/.env up -d
+
+name: ling
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "50m"
+    max-file: "3"
+
+x-app-env: &app-env
+  LING_ENV: production
+  LING_NODE_ROLE: ${LING_NODE_ROLE:-hub}
+  LING_DATABASE_URL: postgresql+asyncpg://ling:${POSTGRES_PASSWORD:-ling-dev-password}@db:5432/ling
+  LING_BOOTSTRAP_ADMIN: ${LING_BOOTSTRAP_ADMIN:-ling}
+  LING_BOOTSTRAP_ADMIN_PASSWORD: ${LING_BOOTSTRAP_ADMIN_PASSWORD:-}
+  LING_ROOT_KEY: ${LING_ROOT_KEY:-}
+  LING_COOKIE_SECURE: ${LING_COOKIE_SECURE:-0}
+  LING_TEST_MODE: ${LING_TEST_MODE:-0}
+  LING_DATA_DIR: /data
+  LING_PROJECT_ROOT: /app
+  LING_FORWARDED_ALLOW_IPS: ${LING_FORWARDED_ALLOW_IPS:-127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
+  PYTHONUNBUFFERED: "1"
+
+services:
+  db:
+    logging: *default-logging
+    image: ${LING_POSTGRES_IMAGE:-postgres:16-alpine}
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ling
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ling-dev-password}
+      POSTGRES_DB: ling
+      PGDATA: ${LING_POSTGRES_DATA_DIR:-/var/lib/postgresql/data/pgdata}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ling -d ling"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks: [internal]
+    security_opt: ["no-new-privileges:true"]
+
+  # 一次性迁移服务：启动即执行 Alembic upgrade（带 PostgreSQL 咨询锁），完成后退出。
+  migrate:
+    logging: *default-logging
+    image: ${LING_APP_IMAGE:?请配置 LING_APP_IMAGE（固定摘要）}
+    restart: "no"
+    command: ["migrate"]
+    environment:
+      <<: *app-env
+      LING_RUN_MIGRATIONS: "1"
+    depends_on:
+      db:
+        condition: service_healthy
+    read_only: true
+    tmpfs: ["/tmp"]
+    security_opt: ["no-new-privileges:true"]
+    networks: [internal]
+
+  api:
+    logging: *default-logging
+    image: ${LING_APP_IMAGE:?请配置 LING_APP_IMAGE（固定摘要）}
+    restart: unless-stopped
+    environment:
+      <<: *app-env
+      LING_PORT: "6520"
+      LING_WEB_DIST: /app/web
+      # 迁移已由上方 one-shot `migrate` 服务完成，api 启动时不再重复迁移
+      LING_RUN_MIGRATIONS: "0"
+    volumes:
+      - app-data:/data
+    # 仅对内网暴露端口，由 gateway 统一对外发布，从而支持多副本扩展
+    expose:
+      - "6520"
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:6520/readyz', timeout=3).status==200 else 1)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    read_only: true
+    tmpfs: ["/tmp"]
+    security_opt: ["no-new-privileges:true"]
+    networks: [internal, egress]
+
+  worker:
+    logging: *default-logging
+    image: ${LING_APP_IMAGE:?请配置 LING_APP_IMAGE（固定摘要）}
+    restart: unless-stopped
+    command: ["worker"]
+    environment:
+      <<: *app-env
+    volumes:
+      - app-data:/data
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          import asyncio, os, sys
+          async def main() -> int:
+              import asyncpg
+              dsn = os.environ["LING_DATABASE_URL"].replace("postgresql+asyncpg://", "postgresql://")
+              conn = await asyncpg.connect(dsn, timeout=3)
+              try:
+                  await conn.fetchval("SELECT 1")
+              finally:
+                  await conn.close()
+              return 0
+          sys.exit(asyncio.run(main()))
+      interval: 30s
+      timeout: 8s
+      retries: 3
+      start_period: 20s
+    read_only: true
+    tmpfs: ["/tmp"]
+    security_opt: ["no-new-privileges:true"]
+    networks: [internal, egress]
+
+  gateway:
+    logging: *default-logging
+    image: ${LING_NGINX_IMAGE:-nginx:1.27-alpine}
+    restart: unless-stopped
+    ports:
+      - "${LING_PORT:-6520}:6520"
+      # 如需直接暴露 80 端口，可取消下行注释：
+      # - "80:80"
+    volumes:
+      - ./nginx.web-gateway.conf:/etc/nginx/conf.d/default.conf:ro
+      - app-data:/data:ro
+    depends_on:
+      api:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /var/cache/nginx
+      - /var/run
+      - /tmp
+    security_opt: ["no-new-privileges:true"]
+    networks: [internal, egress]
+
+volumes:
+  db-data:
+  app-data:
+
+networks:
+  internal:
+    internal: true
+  egress:

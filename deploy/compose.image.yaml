@@ -57,6 +57,7 @@ x-logging: &default-logging
 
 x-app-env: &app-env
   LING_ENV: production
+  LING_NODE_ROLE: ${LING_NODE_ROLE:-hub}
   LING_DATABASE_URL: postgresql+asyncpg://ling:${POSTGRES_PASSWORD:-ling-dev-password}@db:5432/ling
   LING_BOOTSTRAP_ADMIN: ${LING_BOOTSTRAP_ADMIN:-ling}
   LING_BOOTSTRAP_ADMIN_PASSWORD: ${LING_BOOTSTRAP_ADMIN_PASSWORD:-}
@@ -66,6 +67,7 @@ x-app-env: &app-env
   LING_WEB_DIST: /app/web
   LING_DATA_DIR: /data
   LING_PROJECT_ROOT: /app
+  LING_FORWARDED_ALLOW_IPS: ${LING_FORWARDED_ALLOW_IPS:-}
   # 单个请求体上限（字节）。默认 32MiB，等于原 nginx 的 `client_max_body_size 32m`。
   # 同样受"逐项白名单"约束：不写这一行，用户在 .env 里配了也进不了容器，
   # 永远停在 32MiB，而且不会有任何提示。
@@ -292,7 +294,7 @@ services:
     read_only: true
     tmpfs: ["/tmp"]
     security_opt: ["no-new-privileges:true"]
-    # worker 的存活信号：能连上数据库并读到 outbox 表（证明依赖就绪、进程可用）
+    # worker 的存活信号：轻量探活数据库连接（避免全表 count(*) 扫描）
     healthcheck:
       test:
         - CMD
@@ -305,7 +307,7 @@ services:
               dsn = os.environ["LING_DATABASE_URL"].replace("postgresql+asyncpg://", "postgresql://")
               conn = await asyncpg.connect(dsn, timeout=3)
               try:
-                  await conn.fetchval("SELECT count(*) FROM outbox_events")
+                  await conn.fetchval("SELECT 1")
               finally:
                   await conn.close()
               return 0
