@@ -1,4 +1,4 @@
-"""工具视图编译器、/stop 全局急停注册表与有界工具执行预算（Sprint B4）。
+"""工具视图编译器、工具急停注册表与有界工具执行预算（Sprint B4）。
 
 本模块在调用 LLM 前完成工具权限裁剪、动态 enum 注入与急停拦截，
 并在单轮工具执行期间提供确定性的去重与次数上限控制。
@@ -9,40 +9,104 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import logging
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
+
+from ling.infra.json_store import atomic_write_json, lock_json
+
+EMERGENCY_STOP_FILENAME = "tool-emergency-stop.json"
+
+logger = logging.getLogger(__name__)
 
 
 class EmergencyStopRegistry:
     """线程/异步安全的按作用域（``global`` 或 ``window_id``）急停注册表。"""
 
-    def __init__(self) -> None:
+    def __init__(self, path: Path | Callable[[], Path] | None = None) -> None:
+        self._path = path
         self._lock = threading.RLock()
-        self._stopped_scopes: set[str] = set()
+        self._stopped_scopes: dict[str, datetime] = {}
 
     @staticmethod
     def _normalize_scope(scope: str) -> str:
         normalized = (scope or "").strip()
         return normalized or "global"
 
+    def _file_path(self) -> Path | None:
+        return self._path() if callable(self._path) else self._path
+
+    @classmethod
+    def _read_file(cls, path: Path) -> dict[str, datetime]:
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+        except RecursionError as exc:
+            raise ValueError("急停状态文件嵌套过深") from exc
+        if not isinstance(payload, dict) or not isinstance(payload.get("scopes"), dict):
+            raise ValueError("急停状态文件缺少 scopes 对象")
+        scopes: dict[str, datetime] = {}
+        for scope, value in payload["scopes"].items():
+            if scope != cls._normalize_scope(scope) or not isinstance(value, str):
+                raise ValueError("急停作用域或激活时间格式无效")
+            activated_at = datetime.fromisoformat(value)
+            if activated_at.tzinfo is None:
+                raise ValueError("急停激活时间缺少时区")
+            scopes[scope] = activated_at
+        return scopes
+
+    @contextmanager
+    def _edit(self) -> Iterator[dict[str, datetime]]:
+        path = self._file_path()
+        if path is None:
+            with self._lock:
+                yield self._stopped_scopes
+            return
+        with lock_json(path):
+            scopes = self._read_file(path)
+            previous = scopes.copy()
+            yield scopes
+            if scopes != previous:
+                atomic_write_json(path, {
+                    "scopes": {scope: activated_at.isoformat() for scope, activated_at in scopes.items()},
+                })
+
     def activate(self, scope: str = "global") -> None:
         """激活指定作用域的急停开关。"""
         key = self._normalize_scope(scope)
-        with self._lock:
-            self._stopped_scopes.add(key)
+        with self._edit() as scopes:
+            scopes.setdefault(key, datetime.now(UTC))
 
     def clear(self, scope: str = "global") -> None:
         """解除指定作用域的急停开关。"""
         key = self._normalize_scope(scope)
-        with self._lock:
-            self._stopped_scopes.discard(key)
+        with self._edit() as scopes:
+            scopes.pop(key, None)
+
+    def snapshot(self) -> dict[str, datetime] | None:
+        """返回激活作用域及时间，状态文件不可读时返回 None。"""
+        path = self._file_path()
+        if path is None:
+            with self._lock:
+                return self._stopped_scopes.copy()
+        try:
+            # 读小文件即可，原子替换保证读出的始终是完整的一版。
+            return self._read_file(path)
+        except (OSError, ValueError) as exc:
+            # 无法确认之前是否已急停时，按全局急停处理，避免故障悄悄恢复工具执行。
+            logger.warning("急停状态不可读，按全局急停处理 path=%s type=%s", path, type(exc).__name__)
+            return None
 
     def is_stopped(self, scope: str = "global") -> bool:
         """检查指定作用域是否处于急停状态；``global`` 急停覆盖所有作用域。"""
         key = self._normalize_scope(scope)
-        with self._lock:
-            return "global" in self._stopped_scopes or key in self._stopped_scopes
+        scopes = self.snapshot()
+        return scopes is None or "global" in scopes or key in scopes
 
 
 def _extract_tool_name(tool: Mapping[str, Any]) -> str | None:

@@ -480,6 +480,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ops,
         sessions,
     )
+    from ling.api.routes import emergency_stop as emergency_stop_routes
     from ling.api.routes import external_plugins as external_plugins_routes
     from ling.api.routes import living_soul as living_soul_routes
     from ling.api.routes import logs as logs_routes
@@ -542,6 +543,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(media.router, prefix="/v1")
     app.include_router(settings_routes.router, prefix="/v1")
     app.include_router(tool_plugins_routes.router, prefix="/v1")
+    app.include_router(emergency_stop_routes.router, prefix="/v1")
     app.include_router(external_plugins_routes.router, prefix="/v1")
     app.include_router(mcp_routes.router, prefix="/v1")
     app.include_router(stickers_routes.router, prefix="/v1")

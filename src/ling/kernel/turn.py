@@ -57,6 +57,7 @@ from ling.capabilities.web_search import (
     has_explicit_search_command,
     register_web_search,
 )
+from ling.config import get_settings
 from ling.contracts.v1 import (
     CapabilityDescriptor,
     ChatMessage,
@@ -134,7 +135,7 @@ from ling.kernel.memory_tools import (
 )
 from ling.kernel.outbound_hygiene import repair_orphan_tool_calls
 from ling.kernel.stream_log import StreamLog
-from ling.kernel.tool_view import EmergencyStopRegistry, compile_tool_view
+from ling.kernel.tool_view import EMERGENCY_STOP_FILENAME, EmergencyStopRegistry, compile_tool_view
 from ling.kernel.visibility import is_group_visibility
 from ling.logging_setup import emit_event
 from ling.models.router import ModelRouter, StreamOutcome
@@ -706,7 +707,7 @@ class _VoiceTurn:
     token: StopToken
 
 
-emergency_stops = EmergencyStopRegistry()
+emergency_stops = EmergencyStopRegistry(lambda: get_settings().data_dir / EMERGENCY_STOP_FILENAME)
 
 
 def _repair_model_messages(
@@ -807,7 +808,12 @@ class TurnCoordinator:
         emergency_stop_registry: EmergencyStopRegistry | None = None,
     ) -> None:
         self._router = router
-        self._emergency_stops = emergency_stop_registry if emergency_stop_registry is not None else emergency_stops
+        if emergency_stop_registry is not None:
+            self._emergency_stops = emergency_stop_registry
+        elif settings is not None:
+            self._emergency_stops = EmergencyStopRegistry(settings.data_dir / EMERGENCY_STOP_FILENAME)
+        else:
+            self._emergency_stops = emergency_stops
         self._settings = settings
         self._tool_calls_enabled = tool_calls_enabled
         self._tool_registry = tool_registry
