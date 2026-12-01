@@ -141,11 +141,13 @@
         "group_mention_requires_reply": "boolean",
         "group_reply_delivery_enabled": "boolean",
         "group_turn_budget": "integer",
+        "inbound_merge_enabled": "boolean",
         "private_may_stay_silent": "boolean",
         "proactive_daily_limit": "integer",
         "proactive_delivery_enabled": "boolean",
         "quiet_end_minute": "integer",
         "quiet_start_minute": "integer",
+        "reply_when_available": "boolean",
         "rest_may_skip": "boolean",
         "tools_enabled": "boolean",
         "voice": {

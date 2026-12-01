@@ -38,6 +38,8 @@ DEFAULTS = {
     # 休息时可以先不进入决策（"没空回"）
     "rest_may_skip": True,
     "group_attention_deferred": True,
+    "inbound_merge_enabled": True,
+    "reply_when_available": True,
     "proactive_delivery_enabled": False,
     # 群聊「决定回了」默认只记录、不真的发出去（安全默认）
     "group_reply_delivery_enabled": False,
@@ -86,6 +88,8 @@ async def test_dialogue_roundtrip(logged_in: TestEnv) -> None:
                 "quiet_start_minute": 1320,  # 22:00
                 "quiet_end_minute": 420,  # 07:00
                 "tools_enabled": True,
+                "inbound_merge_enabled": False,
+                "reply_when_available": False,
             }
         },
     )
@@ -98,6 +102,8 @@ async def test_dialogue_roundtrip(logged_in: TestEnv) -> None:
         "group_mention_requires_reply": True,
         "rest_may_skip": True,
         "group_attention_deferred": True,
+        "inbound_merge_enabled": False,
+        "reply_when_available": False,
         "proactive_delivery_enabled": False,
         "group_reply_delivery_enabled": False,
         "tools_enabled": True,
