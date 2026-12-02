@@ -504,6 +504,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         backup_restore,
         chat,
         desktop,
+        group_culture,
         health,
         manage,
         media,
@@ -581,6 +582,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(external_plugins_routes.router, prefix="/v1")
     app.include_router(mcp_routes.router, prefix="/v1")
     app.include_router(stickers_routes.router, prefix="/v1")
+    app.include_router(group_culture.router, prefix="/v1")
     app.include_router(world_extras_routes.router, prefix="/v1")
     app.include_router(living_soul_routes.router, prefix="/v1")
     app.include_router(telemetry_routes.router, prefix="/v1")

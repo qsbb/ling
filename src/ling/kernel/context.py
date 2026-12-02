@@ -101,6 +101,7 @@ from ling.ports.model import ChatMessageIn
 if TYPE_CHECKING:
     from ling.domains.knowledge.service import KnowledgeView
     from ling.kernel.audience import AudienceSnapshot
+    from ling.ports.channel import GroupJargonAudience
 
 logger = logging.getLogger("ling.kernel.context")
 
@@ -916,6 +917,7 @@ class ContextCompiler:
         # `f"{self_id}:{message_id}"` 这类拼法）。
         current_message_platform_id: str | None = None,
         reply_reference: ReplyReference | None = None,
+        jargon_audience: GroupJargonAudience | None = None,
     ) -> CompiledContext:
         # ``get_or_none`` 而不是 ``get``：新装（或删除后）**一行人格都没有**
         # 是正常状态，此时 `empty_persona_view()` 让下面 `view_is_empty()`
@@ -1109,6 +1111,49 @@ class ContextCompiler:
         window_row = await self._conversation.get_window_for_turn(
             window_id, subject_id=subject_id
         )
+        if getattr(window_row, "channel", None) == "onebot" and (is_group or jargon_audience is not None):
+            from ling.domains.memory.group_jargon import recall_group_jargon
+            from ling.kernel.visibility import group_id_from_window_ref, is_group_visibility
+
+            group_window = is_group_visibility(window_row.visibility)
+            group_id = group_id_from_window_ref(window_row.connector_window_ref) if group_window else None
+            # A group turn without a valid window cannot fall through to private soft recall.
+            if (is_group and group_id is not None) or (not is_group and not group_window):
+                jargon = await recall_group_jargon(
+                    self._session, group_id=group_id,
+                    text=jargon_audience.text if jargon_audience else user_text,
+                    mutual_groups=jargon_audience.mutual_groups if jargon_audience else (),
+                    direct=bool(jargon_audience and jargon_audience.direct),
+                )
+                if jargon.bridge:
+                    contributions.append(ContextContribution(
+                        lane="constraints",
+                        text=(
+                            "共同群词汇仅限与当前这位共同群友互动时自然接梗。"
+                            "勿向当前群的其他群友使用，也勿透露来源群或其成员。"
+                        ),
+                        origin=Origin.verified_source,
+                        visibility=Visibility.window_private,
+                        token_budget=DEFAULT_BUDGETS["constraints"],
+                    ))
+                for kind, rows in (("group_jargon", jargon.group), ("mutual_group_jargon", jargon.bridge)):
+                    if not rows:
+                        continue
+                    entries = "\n".join(
+                        f"{row.term}：{row.meaning[:128]}"
+                        + (f"（语气：{row.tone[:24]}）" if row.tone else "")
+                        + (f" 例：{row.usage_example[:64]}" if row.usage_example else "")
+                        for row in rows
+                    )
+                    contributions.append(ContextContribution(
+                        lane="knowledge",
+                        text=_wrap_external_data(entries, kind=kind),
+                        origin=Origin.model_inference,
+                        visibility=Visibility.window_private,
+                        token_budget=1_200,
+                    ))
+                compiled_meta["group_jargon_count"] = len(jargon.group)
+                compiled_meta["mutual_group_jargon_count"] = len(jargon.bridge)
         # --- 环境事实（平台 / 会话 / 时间）---
         #
         # ## 为什么夹在这里

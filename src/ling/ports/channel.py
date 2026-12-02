@@ -231,6 +231,15 @@ class RecallRequest:
 
 
 @dataclass(frozen=True)
+class GroupJargonAudience:
+    """Membership proof for the speaker of one inbound message."""
+
+    text: str
+    mutual_groups: frozenset[str]
+    direct: bool
+
+
+@dataclass(frozen=True)
 class GroupHistoryAccess:
     """Original message IDs visible to every recipient of this group reply."""
 

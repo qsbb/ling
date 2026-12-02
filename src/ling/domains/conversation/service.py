@@ -897,7 +897,7 @@ class ConversationService:
         return self._to_view(row)
 
     async def unseen_messages(
-        self, window_id: str, *, limit: int = 20
+        self, window_id: str, *, limit: int = 20, since: datetime | None = None,
     ) -> list[MessageView]:
         """这个窗口里**还没看到**的用户消息，按时间正序。
 
@@ -909,23 +909,15 @@ class ConversationService:
         而撤回的语义是"等同没看见"。留在队列里会让她在下一轮刷到时
         把一条已经不存在的消息读进决策——那正是"撤回没生效"。
         """
-        rows = (
-            (
-                await self._session.execute(
-                    select(Message)
-                    .where(
-                        Message.window_id == window_id,
-                        Message.role == "user",
-                        Message.attention_state == "unseen",
-                        visible_to_model(),
-                    )
-                    .order_by(Message.sequence)
-                    .limit(limit)
-                )
-            )
-            .scalars()
-            .all()
+        query = select(Message).where(
+            Message.window_id == window_id,
+            Message.role == "user",
+            Message.attention_state == "unseen",
+            visible_to_model(),
         )
+        if since is not None:
+            query = query.where(Message.created_at >= since)
+        rows = await self._session.scalars(query.order_by(Message.sequence).limit(limit))
         return [self._to_view(r) for r in rows]
 
     async def mark_seen(self, window_id: str, *, message_ids: list[str]) -> int:

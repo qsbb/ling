@@ -41,6 +41,7 @@ from ling.config import get_settings, warn_deprecated_env
 from ling.contracts.v1 import CapabilityDescriptor, LightInteractionAction, ReplyTarget
 from ling.domains.media.errors import MediaRefError
 from ling.domains.media.jobs import MEDIA_READ_TOPIC, STICKER_TAG_TOPIC
+from ling.domains.memory.group_jargon import GROUP_JARGON_TOPIC
 from ling.infra.db import dispose_engine, init_engine, session_scope
 from ling.infra.models import OutboxEvent, Turn, utcnow
 from ling.kernel.visibility import (
@@ -454,6 +455,33 @@ async def handle_shared_arrangement(payload: dict) -> None:
             subject_id=payload["subject_id"], connector_instance=payload["connector_instance"],
             account_ref=payload["account_ref"], contribution=Contribution(**payload["contribution"]),
         )
+
+
+@handler(GROUP_JARGON_TOPIC)
+async def handle_group_jargon(payload: dict) -> None:
+    from ling.domains.memory.group_jargon import extract_group_jargon
+    from ling.infra.security import SecretBox
+    from ling.settings.service import ConfigService
+
+    router = _MEMORY_ROUTER
+    if router is None:
+        raise RuntimeError("群词汇提炼模型路由未就绪")
+    settings = get_settings()
+    async with session_scope() as session:
+        effective = await ConfigService(
+            session, SecretBox(settings), test_mode_default=settings.test_mode,
+            persona_id=settings.persona_id,
+        ).effective()
+    if not effective.resolve_profile("memory.extract").usable:
+        return
+
+    async def generate(prompt: str, source: str) -> str:
+        return await _stream_memory_extract(router, effective, prompt, source)
+
+    await extract_group_jargon(
+        group_id=payload["group_id"], window_id=payload["window_id"],
+        bucket=payload["bucket"], slice_id=payload["slice_id"], generate=generate,
+    )
 
 
 @handler("memory.extract")
@@ -2797,6 +2825,9 @@ async def _reply_in_group_window(  # noqa: ANN001
         client_turn_id=new_id("attn"),
         config_revision=effective.revision,
     )
+    group_interest = getattr(result, "group_interest", None)
+    if group_interest is not None:
+        turn.group_interest = group_interest
     await record_conversation_attempt_snapshot(
         session,
         turn_id=turn.id,
@@ -2823,6 +2854,7 @@ async def _reply_in_group_window(  # noqa: ANN001
         # 这一批消息在 poll 之前就已经落库，会作为窗口历史进上下文；
         # 这里把批次文本作为"她正在回什么"的输入。
         user_text=result.batch_text,
+        **({"jargon_audience": result.jargon_audience} if getattr(result, "jargon_audience", None) else {}),
         config=effective,
         persona_id=snapshot.persona,
         # 群回复发生在窗口所属渠道上，能力取自该渠道的连接器声明。
@@ -3533,6 +3565,87 @@ async def handle_delivery_reconcile(payload: dict) -> None:  # noqa: ARG001
     )
 
 
+async def _recheck_group_interest(session, window, snapshot, batch, *, target):
+    from ling.infra.models import IdempotencyKey
+    from ling.kernel.cadence import GroupInterestPlan
+    from ling.kernel.inbound_intake import (
+        GROUP_INTEREST_SPEAKER_SCOPE,
+        group_jargon_audience,
+        plan_group_interest,
+        record_group_interest,
+    )
+    from ling.kernel.visibility import group_id_from_window_ref
+
+    group_id = group_id_from_window_ref(window.connector_window_ref) if window.channel == "onebot" else None
+    if group_id is None or window.archived:
+        return GroupInterestPlan("ignore", 0, "window_unavailable"), None
+    if target.created_at < utcnow() - timedelta(seconds=60):
+        plan = GroupInterestPlan("ignore", 0, "watch_expired")
+        record_group_interest(plan, window_id=window.id)
+        return plan, None
+    original = await session.scalar(select(IdempotencyKey.result_ref).where(
+        IdempotencyKey.scope == GROUP_INTEREST_SPEAKER_SCOPE,
+        IdempotencyKey.key == target.message_id,
+    ))
+    relevant = [
+        message.text for message in batch
+        if message.sender_subject_id == target.sender_subject_id
+        and message.created_at >= target.created_at - timedelta(seconds=12)
+    ]
+    text = "\n".join(relevant[-6:])
+    connector = await _connector_for_window(window) if original else None
+    audience = await group_jargon_audience(
+        session, connector, account_ref=original, group_id=group_id, text=target.text, direct=False,
+    )
+    # The exact speaker's current message alone can match foreign vocabulary.
+    # The rest of the batch may contribute local vocabulary and topic signals.
+    plan = await plan_group_interest(
+        session, window, group_id=group_id, text=text, addressed=False,
+        budget=snapshot.resolved.group_turn_budget.value,
+        policy=snapshot.config.dialogue, env_timezone=get_settings().user_timezone,
+        audience=audience, recheck=True,
+        can_react=bool(connector and connector.capabilities().supports_emoji_like),
+    )
+    record_group_interest(plan, window_id=window.id)
+    return plan, audience
+
+
+async def _deliver_watched_reaction(session, window_id: str, result) -> bool:
+    from ling.capabilities.delivery import DeliveryService
+    from ling.contracts.v1 import EmojiLikeAction, OperationState
+    from ling.domains.conversation.service import PLATFORM_MESSAGE_ID_SCOPE
+    from ling.infra.models import IdempotencyKey, Message, Window
+    from ling.infra.security import new_id
+    from ling.ports.channel import OutboundMessage
+
+    window = await session.get(Window, window_id)
+    if window is None or window.archived or not result.speaker_subject_id:
+        return False
+    platform_id = await session.scalar(
+        select(IdempotencyKey.result_ref).join(Message, Message.id == IdempotencyKey.key).where(
+            IdempotencyKey.scope == PLATFORM_MESSAGE_ID_SCOPE,
+            Message.id == result.target_message_id, Message.window_id == window_id,
+            Message.retracted_at.is_(None), Message.memory_hidden_at.is_(None),
+        )
+    )
+    if not platform_id:
+        return False
+    connector = await _connector_for_window(window)
+    if connector is None or not connector.capabilities().supports_emoji_like:
+        return False
+    receipt = await DeliveryService(session).deliver(
+        connector=connector,
+        message=OutboundMessage(
+            operation_id=new_id("op"), window_ref=window.platform_reference, is_group=True, text="",
+            actions=[EmojiLikeAction(message_ref=platform_id, emoji_id="👍")],
+        ),
+        actor_id=window.actor_id, subject_id=result.speaker_subject_id,
+        plan_id=f"interest_{result.target_message_id}", part_ordinal=1,
+    )
+    await session.commit()
+    return receipt.state is OperationState.succeeded
+
+
 @handler("attention.tick")
 async def handle_attention_tick(payload: dict) -> None:
     """群聊轮询：刷到才看，**一次轮询最多一次决策调用**。
@@ -3639,7 +3752,15 @@ async def handle_attention_tick(payload: dict) -> None:
                     persona_id=snapshot.persona,
                 )
 
-            result = await scheduler.poll_window(window_id, chooser=_chooser)
+            async def _recheck(batch, *, target, window_id=window_id, snapshot=snapshot):
+                window = await session.get(Window, window_id)
+                if window is None or snapshot is None:
+                    raise RuntimeError("等待重判的群窗口不可用")
+                return await _recheck_group_interest(session, window, snapshot, batch, target=target)
+
+            result = await scheduler.poll_window(
+                window_id, chooser=_chooser, recheck_interest=_recheck,
+            )
             polls += 1
             calls += result.llm_calls
             baseline += result.baseline_calls
@@ -3677,6 +3798,17 @@ async def handle_attention_tick(payload: dict) -> None:
                             result = await scheduler.mark_reply_failed(
                                 result, reason=failure or "未送达"
                             )
+            light_delivered = None
+            if (getattr(result, "group_interest", None) or {}).get("decision") == "light_react":
+                light_delivered = False
+                if reply_delivery_enabled:
+                    # Persist the watch verdict before performing the network action.
+                    await session.commit()
+                    try:
+                        light_delivered = await _deliver_watched_reaction(session, window_id, result)
+                    except Exception:  # noqa: BLE001 - a single delivery cannot abort the tick
+                        await session.rollback()
+                        logger.exception("延后轻互动投递异常 window=%s", window_id)
             # **每个窗口都记一条**，包括"没回"。
             # 只记"决定回应"的话，"她为什么在群里不吭声"就查不到了——
             # 而那才是绝大多数情况。decision/reason 与私聊用同一套语义。
@@ -3694,6 +3826,7 @@ async def handle_attention_tick(payload: dict) -> None:
                     "baseline_calls": result.baseline_calls,
                     "reply_failure": failure,
                     "reply_delivery_enabled": reply_delivery_enabled,
+                    **({"light_delivered": light_delivered} if light_delivered is not None else {}),
                 },
             )
 
@@ -4539,6 +4672,10 @@ async def _rewrite_summary(router: object, effective: object, original: str) -> 
     只用这一个职责，**不做跨职责回退**——用 dialogue 模型顺手重写摘要，
     会让对话预算被摘要任务吃掉，而且摘要质量与对话质量是两回事。
     """
+    return await _stream_memory_extract(router, effective, SUMMARY_PROMPT, original[:6000])
+
+
+async def _stream_memory_extract(router: object, effective: object, prompt: str, source: str) -> str:
     from ling.ports.model import ChatMessageIn
 
     chunks: list[str] = []
@@ -4546,8 +4683,8 @@ async def _rewrite_summary(router: object, effective: object, original: str) -> 
         effective,
         profile="memory.extract",
         messages=[
-            ChatMessageIn(role="system", content=SUMMARY_PROMPT),
-            ChatMessageIn(role="user", content=original[:6000]),
+            ChatMessageIn(role="system", content=prompt),
+            ChatMessageIn(role="user", content=source),
         ],
         allow_fallback=False,
     ):
@@ -6829,6 +6966,7 @@ OUTBOX_TOPICS: frozenset[str] = frozenset({
     "livestream.speech",
     "memory.archive",
     "memory.extract",
+    GROUP_JARGON_TOPIC,
     # 真删的清理阶段：由 `POST /v1/memory/forget` 在**同一事务**里投递。
     # 不能做成周期任务——墓碑 id 在 payload 里，清理要跟着那次请求走。
     # 它与 `memory.purge.sweep` 互补：一条保证"请求必然触发立即清理"，

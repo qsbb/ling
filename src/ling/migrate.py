@@ -1,6 +1,6 @@
 """迁移器：schema 预检 + 建表/升级。
 
-生产使用 Alembic（migrations/），表情包候选池随 ``upgrade head`` 升级。
+生产使用 Alembic（migrations/），表情包候选池与群文化表随 ``upgrade head`` 升级。
 缺少版本化修订时，开发和测试可用 ``metadata.create_all`` 初始化。
 """
 
