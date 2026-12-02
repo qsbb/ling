@@ -85,7 +85,12 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
-from ling.contracts.v1 import AttachmentKind, OutboundAttachment
+from ling.contracts.v1 import (
+    AttachmentKind,
+    LightInteractionAction,
+    OutboundAttachment,
+    ReplyTarget,
+)
 from ling.ports.channel import OutboundMessage
 from ling.ports.speech import ExpressionIntent
 
@@ -210,6 +215,8 @@ class SpeechDeliveryRequest:
     reply_to: str | None = None
     mentions: tuple[str, ...] = ()
     window_id: str | None = None
+    actions: tuple[LightInteractionAction, ...] = ()
+    reply_target: ReplyTarget | None = None
 
 
 class SpeechDelivery:
@@ -294,6 +301,8 @@ class SpeechDelivery:
             ],
             is_group=request.is_group,
             mentions=list(request.mentions),
+            actions=list(request.actions),
+            reply_target=request.reply_target,
         )
 
     async def resolve_audio_ref(
@@ -495,6 +504,8 @@ class SpeechDelivery:
             reply_to=request.reply_to,
             is_group=request.is_group,
             mentions=list(request.mentions),
+            actions=list(request.actions),
+            reply_target=request.reply_target,
         )
         # 降级投递**不复用语音那条的幂等键**：它是另一条消息（正文不同），
         # 用同一个 `(plan_id, 0)` 会让它被判定成"这一段已发过"而静默丢掉。

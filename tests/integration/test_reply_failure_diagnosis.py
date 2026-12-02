@@ -249,8 +249,9 @@ async def test_group_message_full_chain_delivers_text(logged_in: TestEnv) -> Non
     assert body.get("handled_as") == "replied", body
     # 真的发出去了，且是群里；正文里带 fake 的测试标记（证明文本来自 provider）
     assert fake.sent, "链路没打通：一条消息都没发"
-    assert fake.sent[0]["action"] == "send_group_msg", fake.sent[0]
-    sent_text = json.dumps(fake.sent[0]["body"], ensure_ascii=False)
+    group_messages = [item for item in fake.sent if item["action"] == "send_group_msg"]
+    assert group_messages, fake.sent
+    sent_text = json.dumps(group_messages[0]["body"], ensure_ascii=False)
     assert "测试模式" in sent_text, sent_text
 
 

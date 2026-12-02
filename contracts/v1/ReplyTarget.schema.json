@@ -1,0 +1,28 @@
+{
+  "$id": "https://ling.local/contracts/v1/ReplyTarget.schema.json",
+  "additionalProperties": false,
+  "properties": {
+    "at_user_refs": {
+      "items": {
+        "type": "string"
+      },
+      "title": "At User Refs",
+      "type": "array"
+    },
+    "message_ref": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Message Ref"
+    }
+  },
+  "title": "ReplyTarget",
+  "type": "object",
+  "x-ling-schema-version": "v1"
+}

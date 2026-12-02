@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ling.capabilities.delivery import DeliveryService
 from ling.capabilities.speech_delivery import SpeechDelivery, SpeechDeliveryRequest
 from ling.config import Settings
+from ling.contracts.v1 import LightInteractionAction, ReplyTarget
 from ling.domains.media.assets import GeneratedMediaService
 from ling.domains.speech.orchestration import (
     SYNTHESIS_SCOPE,
@@ -380,6 +381,8 @@ class VoiceReplyService:
         window_ref: str,
         subject_id: str | None,
         is_group: bool,
+        actions: list[LightInteractionAction] | None = None,
+        reply_target: ReplyTarget | None = None,
     ) -> bool:
         if message.output_modality != "voice" or message.speech_state != "ready":
             return False
@@ -422,6 +425,8 @@ class VoiceReplyService:
                 window_id=message.window_id,
                 text=message.text,
                 is_group=is_group,
+                actions=tuple(actions or ()),
+                reply_target=reply_target,
             ),
             outcome=SynthesisOutcome(artifact=artifact, intent=intent),
             intent=intent,

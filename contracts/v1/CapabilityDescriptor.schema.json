@@ -75,6 +75,11 @@
       "title": "Supports Edit",
       "type": "boolean"
     },
+    "supports_emoji_like": {
+      "default": false,
+      "title": "Supports Emoji Like",
+      "type": "boolean"
+    },
     "supports_group": {
       "default": false,
       "title": "Supports Group",

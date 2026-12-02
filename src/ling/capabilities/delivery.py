@@ -18,8 +18,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ling.contracts.v1 import (
     DEFAULT_GROUP_REPLY_MAX_PARTS,
     DeliveryState,
+    EmojiLikeAction,
     ErrorCode,
     OperationState,
+    PokeAction,
 )
 from ling.infra.models import DeliveryReceiptRow, IdempotencyKey, Operation, utcnow
 from ling.infra.security import new_id
@@ -223,10 +225,12 @@ class DeliveryService:
         # `test_exported_schemas_match_source` 会卡住）。
         #
         # 在此之前，@/引用的"渠道不支持"只会表现为平台侧静默无效或丢段。
-        if message.poke_targets and not caps.supports_poke:
+        if (message.poke_targets or any(isinstance(action, PokeAction) for action in message.actions)) and not caps.supports_poke:
             return await self._unsupported(
                 message, actor_id, subject_id, "该渠道不支持拍一拍"
             )
+        if any(isinstance(action, EmojiLikeAction) for action in message.actions) and not caps.supports_emoji_like:
+            return await self._unsupported(message, actor_id, subject_id, "该渠道不支持贴表情回应")
         # 媒体能力必须单独挡。不挡的话会出现最糟的一种"成功"：
         # 文字发出去、图被静默丢弃、回执照样拿到——本地记成已送达，
         # 用户却什么都没看到。宁可在发送前就拒绝。
@@ -351,6 +355,8 @@ class DeliveryService:
         if digest != delivery_text_digest(""):
             payload["text_digest"] = digest
         payload.update(dict(payload_extra or {}))
+        if message.actions:
+            payload["actions"] = [action.model_dump(mode="json") for action in message.actions]
         operation = await self.create_operation(
             kind="delivery",
             actor_id=actor_id,
@@ -410,6 +416,11 @@ class DeliveryService:
         else:
             operation.state = OperationState.failed.value
         operation.detail = receipt.detail
+        if message.actions:
+            operation.payload = {
+                **operation.payload,
+                "delivered_actions": [action.model_dump(mode="json") for action in receipt.actions],
+            }
         row = DeliveryReceiptRow(
             id=new_id("rcpt"),
             operation_id=operation.id,

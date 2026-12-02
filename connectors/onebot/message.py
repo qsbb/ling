@@ -13,7 +13,9 @@ from __future__ import annotations
 import json
 import logging
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass, field
+from urllib.parse import urlsplit
 
 from ling.contracts.v1 import InputPart, Modality, media_ref_is_valid
 from ling.domains.world.bili_video import parse_video_url
@@ -69,6 +71,8 @@ class ParsedMessage:
     mentions_self: bool = False
     # 引用的消息 id（QQ 的"回复"），用于在群里判断"是不是在跟我说话"
     reply_to_message_id: str | None = None
+    forward_ids: list[str] = field(default_factory=list)
+    sticker_refs: list[str] = field(default_factory=list)
 
     def modality(self) -> Modality:
         if self.media_refs and not self.text.strip():
@@ -93,41 +97,47 @@ def _parse_cq_params(raw: str) -> dict[str, str]:
 
 
 def parse_message(message: object, *, self_id: str | None = None,
-                  mention_names: dict[str, str] | None = None) -> ParsedMessage:
+                  mention_names: dict[str, str] | None = None,
+                  forward_texts: Iterator[str] | None = None) -> ParsedMessage:
     """解析 OneBot 的 message 字段（字符串或数组）。"""
     if isinstance(message, str):
-        return _parse_string(message, self_id=self_id, names=mention_names or {})
+        return _parse_string(message, self_id, mention_names or {}, forward_texts)
     if isinstance(message, list):
-        return _parse_array(message, self_id=self_id, names=mention_names or {})
+        return _parse_array(message, self_id, mention_names or {}, forward_texts)
     return ParsedMessage()
 
 
-def _parse_string(message: str, *, self_id: str | None, names: dict[str, str]) -> ParsedMessage:
+def _parse_string(
+    message: str, self_id: str | None, names: dict[str, str], forwards: Iterator[str] | None,
+) -> ParsedMessage:
     result = ParsedMessage()
     cursor = 0
     for match in _CQ_RE.finditer(message):
         if match.start() > cursor:
             _append_text(result, _cq_unescape(message[cursor : match.start()]))
-        _handle_segment(result, match.group(1), _parse_cq_params(match.group(2)), self_id, names)
+        _handle_segment(result, match.group(1), _parse_cq_params(match.group(2)), self_id, names, forwards)
         cursor = match.end()
     if cursor < len(message):
         _append_text(result, _cq_unescape(message[cursor:]))
     return result
 
 
-def _parse_array(segments: list[object], *, self_id: str | None, names: dict[str, str]) -> ParsedMessage:
+def _parse_array(
+    segments: list[object], self_id: str | None, names: dict[str, str], forwards: Iterator[str] | None,
+) -> ParsedMessage:
     result = ParsedMessage()
     for seg in segments:
         if not isinstance(seg, dict):
             continue
         seg_type = str(seg.get("type") or "")
         data = seg.get("data")
-        _handle_segment(result, seg_type, data if isinstance(data, dict) else {}, self_id, names)
+        _handle_segment(result, seg_type, data if isinstance(data, dict) else {}, self_id, names, forwards)
     return result
 
 
 def _handle_segment(
-    result: ParsedMessage, seg_type: str, data: dict, self_id: str | None, names: dict[str, str]
+    result: ParsedMessage, seg_type: str, data: dict, self_id: str | None,
+    names: dict[str, str], forwards: Iterator[str] | None,
 ) -> None:
     if seg_type == "text":
         _append_text(result, str(data.get("text") or ""))
@@ -169,7 +179,12 @@ def _handle_segment(
             # 占位用**规范段名**：`record` 也写成 `[voice]`，与老别名同一形态，
             # `bridge._MEDIA_MARKERS` 才能把它从"有没有真话"的判断里剥掉。
             _append_text(result, "[voice]" if seg_type == "record" else f"[{seg_type}]")
+        if seg_type == "image":
+            market_face = data.get("emoji_package_id") and data.get("emoji_id")
+            if str(data.get("sub_type")) == "1" or market_face:
+                _append_sticker_ref(result, data)
     elif seg_type == "mface":
+        _append_sticker_ref(result, data)
         # 表情包：有的实现只给 `summary`、不给 `url`。无论有没有 url 都要留下
         # 提示——表情包是用户表达的一部分，不能整条消失；有 url 时顺带进
         # `media_refs`，坏引用照旧只丢该附件。
@@ -187,14 +202,23 @@ def _handle_segment(
     elif seg_type == "face":
         _append_text(result, "[表情]")
     elif seg_type == "json":
-        _append_text(result, _bili_share_text(data.get("data")))
+        _append_text(result, _card_text(data.get("data")))
+    elif seg_type == "forward":
+        forward_id = data.get("id") or data.get("forward_id")
+        summary = "[合并转发记录]"
+        if isinstance(forward_id, (str, int)) and not isinstance(forward_id, bool):
+            token = str(forward_id).strip()
+            if 0 < len(token) <= 256:
+                result.forward_ids.append(token)
+                if forwards is not None:
+                    summary = next(forwards, summary)
+        _append_text(result, summary)
     # dice / rps / shake / share / location 等**明确不处理**：没有可读文本，
     # 也没有可下载的媒体（`share` / `location` 的 url 是外部网页或坐标，
     # 不是附件），硬塞进正文只会让模型困惑。
 
 
-def _bili_share_text(raw: object) -> str:
-    """只接受卡片已知跳转字段中的 B 站链接。"""
+def _card_text(raw: object) -> str:
     try:
         if isinstance(raw, str) and raw.lstrip().startswith(r'{\"'):
             raw = json.loads(f'"{raw.strip()}"')
@@ -207,24 +231,77 @@ def _bili_share_text(raw: object) -> str:
     meta = raw.get("meta") if isinstance(raw, dict) else None
     if not isinstance(meta, dict):
         return ""
-    for key, link_fields, title_fields in (
-        ("detail_1", ("qqdocurl", "url"), ("desc", "title")),
-        ("news", ("jumpUrl",), ("title",)),
-    ):
+    for key in ("detail_1", "music", "news"):
         fields = meta.get(key)
         if not isinstance(fields, dict):
             continue
-        for name in link_fields:
-            url = fields.get(name)
-            ref = parse_video_url(url) if isinstance(url, str) else None
-            if ref is None:
+        title = _card_field(fields, "title", "desc", "name")
+        author = _card_field(fields, "author", "artist", "singer", "publisher", "source", "tag")
+        summary = _card_field(fields, "summary", "description", "desc")
+        urls: tuple[object, ...]
+        if key == "news":
+            # 新闻卡片由主跳转链接决定来源，别名只用于主字段缺省的卡片。
+            urls = (fields.get("jumpUrl") or fields.get("jump_url") or fields.get("url"),)
+        else:
+            urls = tuple(
+                fields.get(name) for name in ("qqdocurl", "jumpUrl", "jump_url", "url", "musicUrl")
+            )
+        label = ""
+        for url in urls:
+            if not isinstance(url, str):
                 continue
-            title = next((value.strip() for name in title_fields
-                          if isinstance(value := fields.get(name), str) and value.strip()), "")
-            # 折叠卡片标题换行，避免标题里的另一条链接混入实际分享地址。
-            title = " ".join(title.split())[:120].translate(str.maketrans("/《》[]", "／〈〉［］"))
-            return f"[分享了B站视频{f'《{title}》' if title else ''} {ref.url}]"
+            ref = parse_video_url(url)
+            if ref is not None:
+                if key == "detail_1":
+                    title = _card_field(fields, "desc", "title", "name")
+                    author = author or _card_field(fields, "title")
+                return _format_card("分享了B站视频", title, author, summary, url=ref.url)
+            try:
+                link = urlsplit(url)
+                host = link.hostname or ""
+            except ValueError:
+                continue
+            if link.scheme not in {"http", "https"} or link.netloc.lower() != host:
+                continue
+            if host == "music.163.com" or host.endswith(".music.163.com"):
+                label = "网易云音乐"
+            elif host in {"y.qq.com", "i.y.qq.com", "c.y.qq.com", "music.qq.com"}:
+                label = "QQ音乐"
+            elif host == "mp.weixin.qq.com":
+                label = "公众号文章"
+        if label and title:
+            return _format_card(label, title, author, summary)
     return ""
+
+
+_CARD_TRANSLATION = str.maketrans("/《》[]", "／〈〉［］")
+
+
+def _append_sticker_ref(result: ParsedMessage, data: dict) -> None:
+    ref = str(data.get("url") or data.get("file") or "")
+    if not ref.startswith(("https://", "http://")):
+        emoji_id = str(data.get("emoji_id") or "").lower()
+        if not re.fullmatch(r"[a-f0-9]{32}", emoji_id):
+            return
+        ref = f"https://gxh.vip.qq.com/club/item/parcel/item/{emoji_id[:2]}/{emoji_id}/raw300.gif"
+    if media_ref_is_valid(ref):
+        result.sticker_refs.append(ref)
+
+
+def _card_field(fields: dict, *keys: str) -> str:
+    for key in keys:
+        value = fields.get(key)
+        if isinstance(value, str) and (cleaned := " ".join(value.split())):
+            return cleaned[:120].translate(_CARD_TRANSLATION)
+    return ""
+
+
+def _format_card(label: str, title: str, author: str, summary: str, *, url: str = "") -> str:
+    details = dict.fromkeys(value for value in (author, summary) if value and value != title)
+    parts = [f"{label}《{title}》" if title else label, *details]
+    if url:
+        parts.append(url)
+    return f"[{' '.join(parts)}]"
 
 
 def _append_text(result: ParsedMessage, text: str) -> None:

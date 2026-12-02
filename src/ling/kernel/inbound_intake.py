@@ -25,6 +25,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import time
 from collections.abc import Sequence
@@ -45,6 +46,8 @@ from ling.kernel.visibility import group_id_from_window_ref, is_group_window_ref
 from ling.ports.channel import ChannelConnector
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from ling.contracts.v1 import ContactStatusEvent, InteractionEnvelope
     from ling.kernel.bridge import BridgeResult
 
@@ -358,7 +361,7 @@ async def process_inbound_payload(app: object, connector: ChannelConnector, payl
                 )
             else:
                 result = await bridge.handle(envelope)
-            if not _resume and result.accepted and result.reply_text and not result.delivered:
+            if not _resume and result.accepted and (result.reply_text or result.retry_sticker) and not result.delivered:
                 await conversation.release_event(scope=event_scope, key=envelope.external_event_id)
             # Pure media leaves the write pending in this session. Commit before reporting
             # success, inside the same retry boundary as the rest of inbound processing.
@@ -403,6 +406,9 @@ async def process_inbound_payload(app: object, connector: ChannelConnector, payl
             platform=trusted_instance_key[0] if trusted_instance_key else None,
         )
 
+    if not _resume and result.accepted:
+        await _collect_inbound_stickers(connector, payload, envelope, event_scope, settings.data_dir)
+
     outcome = {
         "accepted": result.accepted,
         "reason": result.reason,
@@ -420,8 +426,34 @@ async def process_inbound_payload(app: object, connector: ChannelConnector, payl
         # 让平台重投；票据续跑没有平台重投，由票据循环据此重试——重试时
         # bridge 只续发剩下的段，不再调一次模型。只在续跑时带这个键，
         # 平台上报的应答保持原样。
-        outcome["retry"] = bool(result.accepted and result.reply_text and not result.delivered)
+        outcome["retry"] = bool(result.accepted and (result.reply_text or result.retry_sticker) and not result.delivered)
     return outcome
+
+
+async def _collect_inbound_stickers(
+    connector: ChannelConnector, payload: dict, envelope: InteractionEnvelope,
+    event_scope: str, data_dir: Path,
+) -> None:
+    sticker_collection = getattr(connector, "sticker_collection", None)
+    if sticker_collection is None:
+        return
+    try:
+        collection = sticker_collection(payload)
+        if collection is None:
+            return
+        from ling.domains.conversation.service import ConversationService
+        from ling.domains.media.jobs import collect_sticker_sightings, download_sticker_sightings
+
+        sightings = await download_sticker_sightings(collection.refs, connector.fetch_media)
+        if not sightings:
+            return
+        async with session_scope() as session:
+            event_key = hashlib.sha256(f"{event_scope}\0{envelope.external_event_id}".encode()).hexdigest()
+            duplicate = await ConversationService(session).claim_event(scope="sticker_collection", key=event_key)
+            if duplicate is None:
+                await collect_sticker_sightings(session, data_dir, collection, sightings)
+    except Exception as exc:  # noqa: BLE001 - 采集失败不能影响聊天与平台回执
+        logger.warning("群表情采集失败 type=%s", type(exc).__name__)
 
 
 async def _process_recall(
