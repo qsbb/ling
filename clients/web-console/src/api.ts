@@ -98,6 +98,11 @@ import type {
   StickerRecord,
   StickerAutoTagResult,
   StickersStateResponse,
+  StickerCandidate,
+  StickerCandidateBatchAction,
+  StickerCandidateBatchResult,
+  StickerCandidateQuery,
+  StickerTagOverrides,
   WorldRealityResponse,
   LocationConfig,
   DiaryListResponse,
@@ -109,6 +114,10 @@ import type {
   WardrobeItem,
   WardrobeItemInput,
   TurnTelemetryResponse,
+  GroupCultureSettings,
+  GroupCultureSettingsPatch,
+  GroupJargonInput,
+  GroupJargonItem,
   OpenLoopRecord,
   LivingStrataResponse,
   LivingStateResponse,
@@ -2156,6 +2165,137 @@ export const api = {
    */
   autoTagStickers(): Promise<StickerAutoTagResult> {
     return request<StickerAutoTagResult>('/v1/stickers/auto-tag', { method: 'POST' });
+  },
+
+  /**
+   * `GET /v1/stickers/candidates`：群聊偷图候选池。
+   *
+   * 响应是 `{ items: [...] }`，**没有总数**；这里解包成数组。分页靠
+   * `limit`/`offset`，拿满 `limit` 条才可能还有下一页。
+   */
+  async listStickerCandidates(
+    query: StickerCandidateQuery = {},
+    signal?: AbortSignal,
+  ): Promise<StickerCandidate[]> {
+    const params = new URLSearchParams();
+    if (query.status) params.set('status', query.status);
+    if (query.group_id) params.set('group_id', query.group_id);
+    if (query.limit !== undefined) params.set('limit', String(query.limit));
+    if (query.offset !== undefined) params.set('offset', String(query.offset));
+    const qs = params.toString();
+    const raw = await request<{ items?: StickerCandidate[] }>(
+      `/v1/stickers/candidates${qs ? `?${qs}` : ''}`,
+      { cache: 'no-store', ...(signal ? { signal } : {}) },
+    );
+    return Array.isArray(raw?.items) ? raw.items : [];
+  },
+
+  /** 候选预览图地址（owner 鉴权走同源 cookie；拉黑的候选返回 404）。 */
+  stickerCandidateImageUrl(candidateId: string): string {
+    return `/v1/stickers/candidates/${encodeURIComponent(candidateId)}/image`;
+  },
+
+  /**
+   * `POST /v1/stickers/candidates/{id}/approve`：收录进正式图库。
+   *
+   * `tags` 是就地编辑后的覆盖（缺省的键沿用 VLM 结果）；响应 `{ item }` 解包后返回。
+   */
+  async approveStickerCandidate(
+    candidateId: string,
+    tags?: StickerTagOverrides,
+  ): Promise<StickerCandidate> {
+    const path = `/v1/stickers/candidates/${encodeURIComponent(candidateId)}/approve`;
+    const init: RequestInit =
+      tags && Object.keys(tags).length > 0 ? jsonInit('POST', tags) : { method: 'POST' };
+    const raw = await request<{ item: StickerCandidate }>(path, init);
+    return raw.item;
+  },
+
+  /**
+   * `POST /v1/stickers/candidates/{id}/reject`：忽略（`block=false`）或永久拉黑（`block=true`）。
+   * 拉黑后同一张图再出现也不会进池。响应 `{ item }` 解包后返回。
+   */
+  async rejectStickerCandidate(candidateId: string, block = false): Promise<StickerCandidate> {
+    const raw = await request<{ item: StickerCandidate }>(
+      `/v1/stickers/candidates/${encodeURIComponent(candidateId)}/reject`,
+      jsonInit('POST', { block }),
+    );
+    return raw.item;
+  },
+
+  /**
+   * `POST /v1/stickers/candidates/batch`：批量收录 / 忽略 / 拉黑（单次 1–100 个 id）。
+   *
+   * 逐条独立提交：返回 `{ items, errors }`，部分失败**不是**整体失败。
+   * 批量收录不带标签覆盖——改过标签的候选要走单条 approve。
+   */
+  async batchStickerCandidates(
+    action: StickerCandidateBatchAction,
+    candidateIds: string[],
+  ): Promise<StickerCandidateBatchResult> {
+    const raw = await request<Partial<StickerCandidateBatchResult>>(
+      '/v1/stickers/candidates/batch',
+      jsonInit('POST', { action, candidate_ids: candidateIds }),
+    );
+    return {
+      items: Array.isArray(raw?.items) ? raw.items : [],
+      errors: Array.isArray(raw?.errors) ? raw.errors : [],
+    };
+  },
+
+  /* ---------------------------------------------- 群聊性格 / 群黑话（QQ Phase 3） */
+
+  /**
+   * `GET /v1/group-culture/groups`：她所在的 QQ 群及每群设置（性格 + 黑话开关）。
+   *
+   * 从没保存过设置的群也会出现，带后端默认值、`updated_at` 为 null。后端不给群名。
+   */
+  async listGroupCultures(signal?: AbortSignal): Promise<GroupCultureSettings[]> {
+    const raw = await request<GroupCultureSettings[] | { items?: GroupCultureSettings[] }>(
+      '/v1/group-culture/groups',
+      { cache: 'no-store', ...(signal ? { signal } : {}) },
+    );
+    return Array.isArray(raw) ? raw : raw.items ?? [];
+  },
+
+  /** `PATCH /v1/group-culture/{group_id}/settings`：只发改了的键，返回整份最新设置。 */
+  updateGroupCultureSettings(
+    groupId: string,
+    patch: GroupCultureSettingsPatch,
+  ): Promise<GroupCultureSettings> {
+    return request<GroupCultureSettings>(
+      `/v1/group-culture/${encodeURIComponent(groupId)}/settings`,
+      jsonInit('PATCH', patch),
+    );
+  },
+
+  /** `GET /v1/group-culture/{group_id}/jargon`：该群全部词条（含停用的），按词条排序。 */
+  async listGroupJargon(groupId: string, signal?: AbortSignal): Promise<GroupJargonItem[]> {
+    const raw = await request<GroupJargonItem[] | { items?: GroupJargonItem[] }>(
+      `/v1/group-culture/${encodeURIComponent(groupId)}/jargon`,
+      { cache: 'no-store', ...(signal ? { signal } : {}) },
+    );
+    return Array.isArray(raw) ? raw : raw.items ?? [];
+  },
+
+  /**
+   * `POST /v1/group-culture/{group_id}/jargon`：按「群 + 归一化词条」upsert。
+   *
+   * 请求体不能带 `id`（后端 `extra=forbid`）；同名即覆盖，并把来源记为 `manual`。
+   */
+  saveGroupJargon(groupId: string, body: GroupJargonInput): Promise<GroupJargonItem> {
+    return request<GroupJargonItem>(
+      `/v1/group-culture/${encodeURIComponent(groupId)}/jargon`,
+      jsonInit('POST', body),
+    );
+  },
+
+  /** `DELETE /v1/group-culture/{group_id}/jargon/{jargon_id}`：成功为 204，没有响应体。 */
+  async deleteGroupJargon(groupId: string, jargonId: string): Promise<void> {
+    await request<void>(
+      `/v1/group-culture/${encodeURIComponent(groupId)}/jargon/${encodeURIComponent(jargonId)}`,
+      { method: 'DELETE' },
+    );
   },
 
   /** `GET /v1/world/reality`：获取位置配置与当前真实天气快照。 */

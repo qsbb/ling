@@ -6,7 +6,7 @@
  * 两边手抄一份必然走散，而"固件与契约不一致"会让这些测试越绿越没用。
  *
  * 字段名全部取自 `src/ling/settings/connector_fields.py` 的 REGISTRY
- * （12 / 12 / 2 项），不是编的。
+ * （21 / 12 / 2 项，含 QQ Phase 1/2 的 8 项），不是编的。
  */
 import type { ReactElement } from 'react';
 import {
@@ -39,6 +39,14 @@ export const FIELD_IDS_FOR_TESTS = {
     'LING_ONEBOT_SUPPORTS_GROUP',
     'LING_ONEBOT_PROACTIVE',
     'LING_ONEBOT_MEDIA_HOSTS',
+    'LING_ONEBOT_FORWARD_PARSE_ENABLED',
+    'LING_ONEBOT_FORWARD_MAX_NODES',
+    'LING_ONEBOT_EMOJI_LIKE_ENABLED',
+    'LING_ONEBOT_POKE_BYSTANDER_ENABLED',
+    'LING_ONEBOT_STICKER_COLLECT_MODE',
+    'LING_ONEBOT_STICKER_MIN_SEEN',
+    'LING_ONEBOT_STICKER_DAILY_QUOTA',
+    'LING_ONEBOT_STICKER_GROUP_WHITELIST',
   ],
   qqbot: [
     'LING_QQBOT_ENABLED',
@@ -72,6 +80,9 @@ export const SECRET_KEYS = new Set([
 export const SWITCH_KEYS = new Set([
   'LING_ONEBOT_SUPPORTS_GROUP',
   'LING_ONEBOT_PROACTIVE',
+  'LING_ONEBOT_FORWARD_PARSE_ENABLED',
+  'LING_ONEBOT_EMOJI_LIKE_ENABLED',
+  'LING_ONEBOT_POKE_BYSTANDER_ENABLED',
   'LING_QQBOT_ENABLED',
   'LING_QQBOT_SANDBOX',
   'LING_QQBOT_ALLOW_UNSIGNED_VALIDATION',
@@ -80,7 +91,11 @@ export const SWITCH_KEYS = new Set([
 ]);
 
 /** 名单项（`_list(...)` 定义的）。 */
-export const LIST_KEYS = new Set(['LING_ONEBOT_MEDIA_HOSTS', 'LING_ACCESS_LIST']);
+export const LIST_KEYS = new Set([
+  'LING_ONEBOT_MEDIA_HOSTS',
+  'LING_ONEBOT_STICKER_GROUP_WHITELIST',
+  'LING_ACCESS_LIST',
+]);
 
 export function makeField(
   overrides: Partial<ConnectorField> & { key: string },
@@ -168,6 +183,26 @@ export function onebotFields(): ConnectorField[] {
     makeField({ key: 'LING_ONEBOT_SUPPORTS_GROUP', value: true, configured: true, source: 'default' }),
     makeField({ key: 'LING_ONEBOT_PROACTIVE', value: false, configured: true, source: 'default' }),
     makeField({ key: 'LING_ONEBOT_MEDIA_HOSTS', value: [], configured: false, set: false }),
+    // QQ Phase 1/2：默认值取自 `connector_fields.py`（开关恒有状态，文本默认值也算"已设置"）。
+    makeField({ key: 'LING_ONEBOT_FORWARD_PARSE_ENABLED', label: '展开合并转发', value: true, source: 'default' }),
+    makeField({ key: 'LING_ONEBOT_FORWARD_MAX_NODES', label: '合并转发最多展开条数', value: '20', source: 'default' }),
+    makeField({ key: 'LING_ONEBOT_EMOJI_LIKE_ENABLED', label: '允许贴表情回应', value: true, source: 'default' }),
+    makeField({ key: 'LING_ONEBOT_POKE_BYSTANDER_ENABLED', label: '接收群友互戳事件', value: false, source: 'default' }),
+    makeField({
+      key: 'LING_ONEBOT_STICKER_COLLECT_MODE',
+      label: '群表情采集模式（off / review / auto）',
+      value: 'review',
+      source: 'default',
+    }),
+    makeField({ key: 'LING_ONEBOT_STICKER_MIN_SEEN', label: '表情打标所需出现次数', value: '2', source: 'default' }),
+    makeField({ key: 'LING_ONEBOT_STICKER_DAILY_QUOTA', label: '每日新增表情上限', value: '30', source: 'default' }),
+    makeField({
+      key: 'LING_ONEBOT_STICKER_GROUP_WHITELIST',
+      label: '表情采集群白名单（留空不采集）',
+      value: [],
+      configured: false,
+      set: false,
+    }),
   ];
 }
 

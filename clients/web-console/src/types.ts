@@ -2868,7 +2868,93 @@ export interface StickerRecord {
    * 旧记录可能没有这个字段，按「有 emotion 就算手工」的旧默认理解。
    */
   manual_edited?: boolean;
+  /** 收录自群聊候选时由 VLM 给出的多情绪标签（`emotion` 是其中命中预设的第一个）。 */
+  emotion_tags?: string[];
+  scene_hint?: string;
+  /** 梗文案。候选收录时 `label` 也优先取它。 */
+  caption?: string;
+  sha256?: string | null;
+  /** `true` = 自动入库（未经人工审核），超过上限时按最近使用时间淘汰。 */
+  auto_collected?: boolean;
+  last_used_at?: string | null;
 }
+
+/**
+ * 群表情候选的状态（`ling/domains/media/stickers.py` 的 `CandidateStatus`）。
+ *
+ * `pending_tag` = 已登记、等出现次数够了交给 VLM；`pending_review` = 识别完等人审。
+ * 拉黑（`blocked`）的候选预览图端点直接 404，列表里不再展示。
+ */
+export type StickerCandidateStatus =
+  | 'pending_tag'
+  | 'pending_review'
+  | 'approved'
+  | 'rejected'
+  | 'blocked';
+
+/** `GET /v1/stickers/candidates` 的一项：后端 `StickerCandidate.to_dict()` 的全部列。 */
+export interface StickerCandidate {
+  id: string;
+  sha256: string;
+  storage_key: string;
+  mime_type: string;
+  source_group_id: string;
+  seen_count: number;
+  status: StickerCandidateStatus | string;
+  emotion_tags: string[];
+  scene_hint: string;
+  caption: string;
+  /** VLM 置信度 0–1；还没识别时为 null。 */
+  confidence: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface StickerCandidateQuery {
+  status?: StickerCandidateStatus | null;
+  group_id?: string | null;
+  /** 1–100，后端默认 50。 */
+  limit?: number;
+  offset?: number;
+}
+
+/**
+ * `POST /v1/stickers/candidates/{id}/approve` 的可选请求体（`StickerTagOverrides`）。
+ * 缺省的键 = 沿用 VLM 结果；`emotion_tags` 最多 16 个，文案最长 400 字。
+ */
+export interface StickerTagOverrides {
+  emotion_tags?: string[];
+  scene_hint?: string;
+  caption?: string;
+}
+
+export type StickerCandidateBatchAction = 'approve' | 'reject' | 'block';
+
+export interface StickerCandidateBatchError {
+  id: string;
+  status_code: number;
+  message: string;
+}
+
+/** 批量操作逐条独立：成功的进 `items`，失败的进 `errors`，不是全有或全无。 */
+export interface StickerCandidateBatchResult {
+  items: StickerCandidate[];
+  errors: StickerCandidateBatchError[];
+}
+
+/** OneBot `LING_ONEBOT_STICKER_COLLECT_MODE` 的三个合法取值。 */
+export type OneBotStickerCollectMode = 'off' | 'review' | 'auto';
+
+/** QQ Phase 1/2 新增的 OneBot 配置键（`ling/settings/connector_fields.py`）。 */
+export type OneBotQqFeatureFieldKey =
+  | 'LING_ONEBOT_FORWARD_PARSE_ENABLED'
+  | 'LING_ONEBOT_FORWARD_MAX_NODES'
+  | 'LING_ONEBOT_EMOJI_LIKE_ENABLED'
+  | 'LING_ONEBOT_POKE_BYSTANDER_ENABLED'
+  | 'LING_ONEBOT_STICKER_COLLECT_MODE'
+  | 'LING_ONEBOT_STICKER_MIN_SEEN'
+  | 'LING_ONEBOT_STICKER_DAILY_QUOTA'
+  | 'LING_ONEBOT_STICKER_GROUP_WHITELIST';
 
 /** `POST /v1/stickers/auto-tag` 的计数：四类互不重叠，加起来等于存量张数。 */
 export interface StickerAutoTagResult {
@@ -3015,6 +3101,94 @@ export interface TurnTelemetryItem {
   memory_hits: number;
   proactive_blocked_reason: string | null;
   created_at: string;
+}
+
+/* -------------------------------------------------- 群聊性格 / 群黑话 / 兴趣度门控（QQ Phase 3） */
+/*
+ * 与后端 `src/ling/api/routes/group_culture.py` + `domains/memory/group_jargon.py` 同形。
+ * 性格（活跃度 / 复读 / 戳一戳）是**按群**存的，和黑话开关同在一份群设置里。
+ */
+
+/** 被戳一戳时的反应偏好。`auto` = 交给她当下的心情决定。 */
+export type GroupPokePreference = 'auto' | 'poke_back' | 'banter' | 'ignore';
+
+/** 词条可见性：只在本群用，或允许在共同群友互动时带到别的群。 */
+export type GroupJargonVisibility = 'group_only' | 'cross_group_ok';
+
+/** 词条来源：自动学习，或管理员手动录入 / 改过（改过的自动词条会变成 `manual`）。 */
+export type GroupJargonSource = 'auto' | 'manual';
+
+/** `GET /v1/group-culture/{group_id}/jargon` 的一项（后端 `JargonOut`）。 */
+export interface GroupJargonItem {
+  id: string;
+  group_id: string;
+  /** 服务端已做 NFKC + casefold + 空白归一化。 */
+  term: string;
+  meaning: string;
+  usage_example: string;
+  tone: string;
+  weight: number;
+  source: GroupJargonSource | string;
+  visibility: GroupJargonVisibility;
+  enabled: boolean;
+  created_at: string;
+  updated_at: string;
+  /** 自动词条按 30 天半衰期衰减后的权重；手动词条等于 `weight`。 */
+  effective_weight: number;
+}
+
+/**
+ * `POST /v1/group-culture/{group_id}/jargon` 的请求体（后端 `JargonInput`，`extra=forbid`）。
+ *
+ * 按 `(group_id, 归一化后的 term)` upsert：没有 `id` 字段；同名即覆盖。
+ * `meaning` 必填，所以切可见性 / 启停也要带上整条。
+ */
+export interface GroupJargonInput {
+  term: string;
+  meaning: string;
+  usage_example?: string;
+  tone?: string;
+  weight?: number;
+  visibility?: GroupJargonVisibility;
+  enabled?: boolean;
+}
+
+/** `GET /v1/group-culture/groups` 的一项 / `PATCH .../settings` 的响应（后端 `CultureOut`）。 */
+export interface GroupCultureSettings {
+  group_id: string;
+  /** 自动从群聊里学黑话（后端默认关）。 */
+  jargon_learning_enabled: boolean;
+  /**
+   * 总开关：允许把本群标成「可跨群」的词条带到与共同群友的互动里（后端默认开）。
+   * 关掉时本群词条的 `cross_group_ok` 一律不生效（标记保留）。
+   */
+  allow_cross_group_export: boolean;
+  /** 群聊活跃度 0–1：0 = 潜水型，1 = 话痨型（默认 0.5）。 */
+  activity_level: number;
+  /** 复读意愿 0–1（默认 0.2）。 */
+  repeat_willingness: number;
+  poke_preference: GroupPokePreference;
+  /** 从没保存过设置的群为 null。 */
+  updated_at?: string | null;
+}
+
+/** `PATCH /v1/group-culture/{group_id}/settings` 的请求体：只发改了的键（`exclude_unset`）。 */
+export type GroupCultureSettingsPatch = Partial<Omit<GroupCultureSettings, 'group_id' | 'updated_at'>>;
+
+/** 兴趣度门控动作（`kernel/cadence.py::GroupInterestAction`）；认不出来的值原样显示。 */
+export type GroupInterestAction = 'ignore' | 'light_react' | 'defer_and_watch' | 'reply';
+
+/** `group_interest_decided` 日志事件里的决策（`GroupInterestPlan.telemetry()`）。 */
+export interface GroupInterestDecision {
+  decision: GroupInterestAction | string;
+  /** 兴趣度得分 0–1。 */
+  score: number;
+  /** 原因码，如 `directly_addressed` / `repeat_chain` / `low_interest`。 */
+  reason_code: string;
+  /** `defer_and_watch` 的观望秒数。 */
+  defer_seconds?: number | null;
+  /** 这轮有可跟的复读。 */
+  repeat_candidate?: boolean;
 }
 
 export interface TurnTelemetryResponse {

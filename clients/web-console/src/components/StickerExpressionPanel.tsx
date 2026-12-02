@@ -2,23 +2,17 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api';
 import { explainError, type ExplainedError } from '../errors';
 import { navigate } from '../route';
+import { EMOTION_LABELS } from '../stickerEmotions';
 import type {
   PlatformCapability,
   StickerAutoTagResult,
   StickerFrequency,
   StickerRecord,
 } from '../types';
+import { StickerCandidatePool, formatPendingBadge } from './StickerCandidatePool';
 import '../stickers.css';
 
-const EMOTION_LABELS: Record<string, string> = {
-  happy: '开心',
-  playful: '调皮 / 撒娇',
-  speechless: '无语',
-  confused: '疑惑',
-  shy: '害羞',
-  goodnight: '晚安',
-  cheer: '加油 / 鼓励',
-};
+type StickerView = 'library' | 'review';
 
 const FREQUENCY_OPTIONS: Array<{ value: StickerFrequency; label: string }> = [
   { value: 'never', label: '从不发送' },
@@ -44,10 +38,16 @@ export function StickerExpressionPanel(): React.ReactElement {
   const [needsVisionConfig, setNeedsVisionConfig] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
+  const [view, setView] = useState<StickerView>('library');
+  const [pendingCount, setPendingCount] = useState<number | null>(null);
+  const pendingBadge = formatPendingBadge(pendingCount);
 
-  const load = useCallback(async (signal?: AbortSignal) => {
-    setLoading(true);
-    setError(null);
+  /** `quiet`：待审池收录后的后台刷新，不闪加载态、不清掉当前提示。 */
+  const load = useCallback(async (signal?: AbortSignal, quiet = false) => {
+    if (!quiet) {
+      setLoading(true);
+      setError(null);
+    }
     try {
       const res = await api.listStickers(signal);
       if (!signal?.aborted) {
@@ -161,167 +161,233 @@ export function StickerExpressionPanel(): React.ReactElement {
 
   return (
     <div className="stk" data-testid="sticker-expression-panel">
-      <section className="panel">
-        <div className="stk__head">
-          <div>
-            <h2>情绪联动表情包</h2>
-            <p className="page__hint">按当前情绪自然发送匹配表情；不支持表情包的接入器会自动静默降级为纯文本。</p>
-          </div>
-          <div className="stk__head-actions">
-            <button
-              type="button"
-              className="btn"
-              data-testid="sticker-auto-tag"
-              disabled={tagging || items.length === 0}
-              onClick={() => void handleAutoTag()}
-            >
-              {tagging ? '自动打标中…' : '批量自动打标'}
-            </button>
-            <div className="stk__freq" role="group" aria-label="发送频率">
-            {FREQUENCY_OPTIONS.map((opt) => (
+      <div className="stk-tabs" role="tablist" aria-label="表情包分区">
+        <button
+          type="button"
+          role="tab"
+          id="stk-tab-library"
+          aria-selected={view === 'library'}
+          aria-controls="stk-panel-library"
+          className={`stk-tabs__tab${view === 'library' ? ' stk-tabs__tab--active' : ''}`}
+          data-testid="sticker-tab-library"
+          onClick={() => setView('library')}
+        >
+          已收录图库
+          {!loading ? <span className="stk-tabs__count">{items.length}</span> : null}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          id="stk-tab-review"
+          aria-selected={view === 'review'}
+          aria-controls="stk-panel-review"
+          className={`stk-tabs__tab${view === 'review' ? ' stk-tabs__tab--active' : ''}`}
+          data-testid="sticker-tab-review"
+          onClick={() => setView('review')}
+        >
+          偷图待审池
+          {pendingBadge ? (
+            <span className="stk-tabs__badge" data-testid="sticker-pending-badge" aria-label={`${pendingBadge} 张待审`}>
+              {pendingBadge}
+            </span>
+          ) : null}
+        </button>
+      </div>
+
+      {/* 两个面板都常驻 DOM（`hidden` 切换）：待审池要在图库页就把角标数出来。 */}
+      <div
+        role="tabpanel"
+        id="stk-panel-review"
+        aria-labelledby="stk-tab-review"
+        className="stk__view"
+        hidden={view !== 'review'}
+      >
+        <StickerCandidatePool
+          onPendingCountChange={setPendingCount}
+          onApproved={() => void load(undefined, true)}
+        />
+      </div>
+
+      <div
+        role="tabpanel"
+        id="stk-panel-library"
+        aria-labelledby="stk-tab-library"
+        className="stk__view"
+        hidden={view !== 'library'}
+      >
+        <section className="panel">
+          <div className="stk__head">
+            <div>
+              <h2>情绪联动表情包</h2>
+              <p className="page__hint">按当前情绪自然发送匹配表情；不支持表情包的接入器会自动静默降级为纯文本。</p>
+            </div>
+            <div className="stk__head-actions">
               <button
-                key={opt.value}
                 type="button"
-                className={`stk__freq-btn${frequency === opt.value ? ' stk__freq-btn--active' : ''}`}
-                aria-pressed={frequency === opt.value}
-                onClick={() => void handleFrequency(opt.value)}
+                className="btn"
+                data-testid="sticker-auto-tag"
+                disabled={tagging || items.length === 0}
+                onClick={() => void handleAutoTag()}
               >
-                  {opt.label}
+                {tagging ? '自动打标中…' : '批量自动打标'}
               </button>
-            ))}
+              <div className="stk__freq" role="group" aria-label="发送频率">
+              {FREQUENCY_OPTIONS.map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  className={`stk__freq-btn${frequency === opt.value ? ' stk__freq-btn--active' : ''}`}
+                  aria-pressed={frequency === opt.value}
+                  onClick={() => void handleFrequency(opt.value)}
+                >
+                    {opt.label}
+                </button>
+              ))}
+              </div>
             </div>
           </div>
-        </div>
 
-        <div className="stk__upload-bar">
-          <input
-            type="text"
-            className="stk__input"
-            value={label}
-            maxLength={40}
-            placeholder="表情名称（可选）"
-            onChange={(e) => setLabel(e.target.value)}
-          />
-          <select
-            className="stk__select"
-            aria-label="情绪标签"
-            value={emotion}
-            onChange={(e) => setEmotion(e.target.value)}
-          >
-            <option value="">先不分类（等自动打标）</option>
-            {emotionTags.map((tag) => (
-              <option key={tag} value={tag}>{EMOTION_LABELS[tag] ?? tag}</option>
-            ))}
-          </select>
-          <button
-            type="button"
-            className="btn btn--primary"
-            disabled={uploading}
-            onClick={() => fileRef.current?.click()}
-          >
-            {uploading ? '上传中…' : '上传表情图'}
-          </button>
-          <input
-            ref={fileRef}
-            type="file"
-            accept="image/png,image/gif,image/webp,image/jpeg"
-            hidden
-            onChange={(e) => void handleFileChange(e)}
-          />
-        </div>
+          <div className="stk__upload-bar">
+            <input
+              type="text"
+              className="stk__input"
+              value={label}
+              maxLength={40}
+              placeholder="表情名称（可选）"
+              onChange={(e) => setLabel(e.target.value)}
+            />
+            <select
+              className="stk__select"
+              aria-label="情绪标签"
+              value={emotion}
+              onChange={(e) => setEmotion(e.target.value)}
+            >
+              <option value="">先不分类（等自动打标）</option>
+              {emotionTags.map((tag) => (
+                <option key={tag} value={tag}>{EMOTION_LABELS[tag] ?? tag}</option>
+              ))}
+            </select>
+            <button
+              type="button"
+              className="btn btn--primary"
+              disabled={uploading}
+              onClick={() => fileRef.current?.click()}
+            >
+              {uploading ? '上传中…' : '上传表情图'}
+            </button>
+            <input
+              ref={fileRef}
+              type="file"
+              accept="image/png,image/gif,image/webp,image/jpeg"
+              hidden
+              onChange={(e) => void handleFileChange(e)}
+            />
+          </div>
 
-        {tagResult ? (
-          <div className="stk__notice" role="status" data-testid="sticker-auto-tag-result">
-            共 {tagResult.total} 张：新标 {tagResult.tagged} 张，保留手工标注 {tagResult.skipped_manual} 张，
-            跳过不可用 {tagResult.skipped_invalid} 张。
-          </div>
-        ) : null}
-        {needsVisionConfig ? (
-          <div className="stk__error" role="alert">
-            <strong>自动打标需要先配好视觉模型</strong>
-            <p>
-              当前没有可用的感知模型，或还处在测试模式。
-              <button type="button" className="link-button" onClick={() => navigate('/settings/model')}>
-                去设置里配置
-              </button>
-            </p>
-          </div>
-        ) : null}
-        {notice ? <div className="stk__notice" role="status">{notice}</div> : null}
-        {error ? (
-          <div className="stk__error" role="alert">
-            <strong>{error.reason}</strong>
-            {error.hint ? <p>{error.hint}</p> : null}
-          </div>
-        ) : null}
-
-        {!loading && items.length === 0 ? (
-          <div className="stk__empty">还没有上传表情包。支持 PNG / GIF / WebP（单张 ≤ 1.5MB）。</div>
-        ) : (
-          <div className="stk__grid">
-            {items.map((item) => (
-              <div key={item.sticker_id} className="stk__card" data-testid={`sticker-card-${item.sticker_id}`}>
-                <img className="stk__img" src={item.image_url} alt={item.label} loading="lazy" />
-                <div className="stk__card-meta">
-                  <strong>{item.label}</strong>
-                  <span>{item.emotion ? EMOTION_LABELS[item.emotion] ?? item.emotion : '未分类'}</span>
-                </div>
-                {editingId === item.sticker_id ? (
-                  <select
-                    className="stk__select"
-                    aria-label={`${item.label} 的情绪标签`}
-                    value={item.emotion}
-                    onChange={(e) => void handleEmotion(item, e.target.value)}
-                  >
-                    <option value="" disabled>选择标签</option>
-                    {emotionTags.map((tag) => (
-                      <option key={tag} value={tag}>{EMOTION_LABELS[tag] ?? tag}</option>
-                    ))}
-                  </select>
-                ) : (
-                  <button
-                    type="button"
-                    className="btn stk__del"
-                    onClick={() => setEditingId(item.sticker_id)}
-                  >
-                    改标签
-                  </button>
-                )}
-                <button type="button" className="btn stk__del" onClick={() => void handleDelete(item)}>
-                  删除
+          {tagResult ? (
+            <div className="stk__notice" role="status" data-testid="sticker-auto-tag-result">
+              共 {tagResult.total} 张：新标 {tagResult.tagged} 张，保留手工标注 {tagResult.skipped_manual} 张，
+              跳过不可用 {tagResult.skipped_invalid} 张。
+            </div>
+          ) : null}
+          {needsVisionConfig ? (
+            <div className="stk__error" role="alert">
+              <strong>自动打标需要先配好视觉模型</strong>
+              <p>
+                当前没有可用的感知模型，或还处在测试模式。
+                <button type="button" className="link-button" onClick={() => navigate('/settings/model')}>
+                  去设置里配置
                 </button>
-              </div>
-            ))}
-          </div>
-        )}
-      </section>
+              </p>
+            </div>
+          ) : null}
+          {notice ? <div className="stk__notice" role="status">{notice}</div> : null}
+          {error ? (
+            <div className="stk__error" role="alert">
+              <strong>{error.reason}</strong>
+              {error.hint ? <p>{error.hint}</p> : null}
+            </div>
+          ) : null}
 
-      {platforms.length > 0 ? (
-        <section className="panel stk__matrix" data-testid="platform-capability-matrix">
-          <h3>各接入平台能力差异</h3>
-          <div className="stk__platform-grid">
-            {platforms.map((p) => (
-              <div key={p.channel} className="stk__platform-card">
-                <div className="stk__platform-name">{p.label}</div>
-                <div className="stk__platform-caps">
-                  <span className={p.supports_stickers ? 'stk__cap stk__cap--ok' : 'stk__cap'}>
-                    表情包 {p.supports_stickers ? '支持' : '降级文本'}
-                  </span>
-                  <span className={p.supports_realtime_voice_call ? 'stk__cap stk__cap--ok' : 'stk__cap'}>
-                    实时通话 {p.supports_realtime_voice_call ? '支持' : '仅 Web'}
-                  </span>
-                  <span className={p.supports_interactive_confirmation ? 'stk__cap stk__cap--ok' : 'stk__cap'}>
-                    工具确认 {p.supports_interactive_confirmation ? '交互卡片' : '回 Web 确认'}
-                  </span>
+          {!loading && items.length === 0 ? (
+            <div className="stk__empty">还没有上传表情包。支持 PNG / GIF / WebP（单张 ≤ 1.5MB）。</div>
+          ) : (
+            <div className="stk__grid">
+              {items.map((item) => (
+                <div key={item.sticker_id} className="stk__card" data-testid={`sticker-card-${item.sticker_id}`}>
+                  <div className="stk__img-wrap">
+                    <img
+                      className="stk__img"
+                      src={item.image_url}
+                      alt={item.label}
+                      title={item.caption || undefined}
+                      loading="lazy"
+                    />
+                    {item.auto_collected ? (
+                      <span className="stk__badge" title="高置信度自动入库，未经人工审核">自动采集</span>
+                    ) : null}
+                  </div>
+                  <div className="stk__card-meta">
+                    <strong>{item.label}</strong>
+                    <span>{item.emotion ? EMOTION_LABELS[item.emotion] ?? item.emotion : '未分类'}</span>
+                  </div>
+                  {editingId === item.sticker_id ? (
+                    <select
+                      className="stk__select"
+                      aria-label={`${item.label} 的情绪标签`}
+                      value={item.emotion}
+                      onChange={(e) => void handleEmotion(item, e.target.value)}
+                    >
+                      <option value="" disabled>选择标签</option>
+                      {emotionTags.map((tag) => (
+                        <option key={tag} value={tag}>{EMOTION_LABELS[tag] ?? tag}</option>
+                      ))}
+                    </select>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn stk__del"
+                      onClick={() => setEditingId(item.sticker_id)}
+                    >
+                      改标签
+                    </button>
+                  )}
+                  <button type="button" className="btn stk__del" onClick={() => void handleDelete(item)}>
+                    删除
+                  </button>
                 </div>
-                {!p.supports_stickers && p.sticker_degradation_note ? (
-                  <p className="stk__platform-note">{p.sticker_degradation_note}</p>
-                ) : null}
-              </div>
-            ))}
-          </div>
+              ))}
+            </div>
+          )}
         </section>
-      ) : null}
+
+        {platforms.length > 0 ? (
+          <section className="panel stk__matrix" data-testid="platform-capability-matrix">
+            <h3>各接入平台能力差异</h3>
+            <div className="stk__platform-grid">
+              {platforms.map((p) => (
+                <div key={p.channel} className="stk__platform-card">
+                  <div className="stk__platform-name">{p.label}</div>
+                  <div className="stk__platform-caps">
+                    <span className={p.supports_stickers ? 'stk__cap stk__cap--ok' : 'stk__cap'}>
+                      表情包 {p.supports_stickers ? '支持' : '降级文本'}
+                    </span>
+                    <span className={p.supports_realtime_voice_call ? 'stk__cap stk__cap--ok' : 'stk__cap'}>
+                      实时通话 {p.supports_realtime_voice_call ? '支持' : '仅 Web'}
+                    </span>
+                    <span className={p.supports_interactive_confirmation ? 'stk__cap stk__cap--ok' : 'stk__cap'}>
+                      工具确认 {p.supports_interactive_confirmation ? '交互卡片' : '回 Web 确认'}
+                    </span>
+                  </div>
+                  {!p.supports_stickers && p.sticker_degradation_note ? (
+                    <p className="stk__platform-note">{p.sticker_degradation_note}</p>
+                  ) : null}
+                </div>
+              ))}
+            </div>
+          </section>
+        ) : null}
+      </div>
     </div>
   );
 }

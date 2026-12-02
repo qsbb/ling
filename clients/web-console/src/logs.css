@@ -749,3 +749,42 @@
   border-color: #95ad7e;
   color: #141413;
 }
+
+/* ------------------------------------------------- 轻互动微标签（零正文回合） */
+
+/* 贴表情 / 戳一戳 / 表情包：一枚小胶囊，跟在消息后面；零正文时它就是整条消息。 */
+.logs__light {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 8px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(106, 114, 88, 0.32);
+  background: var(--accent-soft);
+  color: var(--accent-hover);
+  font-family: var(--font-ui);
+  font-size: 11px;
+  line-height: 1.7;
+  white-space: nowrap;
+  vertical-align: baseline;
+}
+
+.logs__light--solo {
+  margin-left: 0;
+}
+
+.logs__message-empty {
+  color: var(--ink-faint);
+  font-style: italic;
+}
+
+:root[data-theme="dark"] .logs__light {
+  border-color: rgba(149, 173, 126, 0.38);
+  background: rgba(149, 173, 126, 0.14);
+  color: #c9dbb7;
+}
+
+:root[data-theme="dark"] .logs__message-empty {
+  color: var(--ink-faint, #7e796e);
+}

@@ -4,7 +4,8 @@
  * - **角色设定**：多人设的**卡片列表**（本页本次改版的重点）。
  *   无人设 → 页面中间一句话 + 居中的「新建人设」；
  *   有人设 → 右上角「+ 创建人格」+ 卡片网格，点卡片进编辑表单。
- * - **对话与主动性**（⑤）：原本在 `/settings/dialogue`。Step 4 按用户拍板
+ * - **对话与主动性**（⑤）：原本在 `/settings/dialogue`。下方另有「群聊性格」与
+ *   「群黑话与梗」（`GroupCulturePanel`，QQ Phase 3，读 `/v1/group-culture/*`）。Step 4 按用户拍板
  *   （设置只放程序与运维）把它迁回了这里——改「要不要开口」是行为调参，
  *   不是运维。表单本体仍是 `DialoguePage`（PolicyForm），只换了宿主。
  *
@@ -34,6 +35,7 @@ import { StickerExpressionPanel } from './StickerExpressionPanel';
 import type { Persona, PersonaScenario, PersonaSummary } from '../types';
 import '../persona.css';
 import { DialoguePage } from './DialoguePage';
+import { GroupCulturePanel } from './GroupCulturePanel';
 import { AlertIcon, ArrowLeftIcon, CheckIcon, PencilIcon, PlusIcon, RefreshIcon } from './Icons';
 import { PageTabPanel, PageTabs, type PageTabSpec } from './PageTabs';
 
@@ -310,6 +312,8 @@ export function PersonaPage({ onBack }: PersonaPageProps) {
       </PageTabPanel>
       <PageTabPanel tab="dialogue" current={tab}>
         <DialoguePage embedded onBack={() => openTab('persona')} backLabel="返回角色设定" />
+        {/* 群聊性格与群黑话：自己读 /v1/group-culture/*，读失败不连坐上面的表单。 */}
+        <GroupCulturePanel />
       </PageTabPanel>
       <PageTabPanel tab="expressions" current={tab}>
         <StickerExpressionPanel />

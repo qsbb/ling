@@ -1656,3 +1656,121 @@
     padding: 16px;
   }
 }
+
+/* =========================================================================
+ * QQ / OneBot：群聊互动与消息解析 · 表情包自动采集（功能分组）
+ * ========================================================================= */
+
+.connector-feature {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 14px 16px 10px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--paper-elevated);
+}
+
+.connector-feature__head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.connector-feature__title {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.connector-feature__summary {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink-soft);
+  overflow-wrap: anywhere;
+}
+
+.connector-feature .connector-field:last-child {
+  border-bottom: 0;
+}
+
+/* 字段说明：放在名字下方（窄屏单列时同样紧跟名字）。 */
+.connector-field__hint {
+  grid-column: 1;
+  grid-row: 3;
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--ink-soft);
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+/* 依赖的总开关在草稿里关着：提示换成"暂不生效"，控件降低存在感但仍可编辑。 */
+.connector-field__hint--inactive {
+  color: var(--warn);
+}
+
+.connector-field--inactive .connector-field__control {
+  opacity: 0.55;
+}
+
+.connector-field--inactive .connector-field__control:focus-within {
+  opacity: 1;
+}
+
+.connector-number {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+}
+
+.connector-input--number {
+  flex: 0 1 140px;
+  max-width: 140px;
+  font-variant-numeric: tabular-nums;
+}
+
+.connector-number__unit {
+  font-size: 12px;
+  color: var(--ink-soft);
+  white-space: nowrap;
+}
+
+@media (max-width: 560px) {
+  .connector-field__hint {
+    grid-column: 1;
+    grid-row: auto;
+  }
+
+  .connector-feature {
+    padding: 12px 12px 8px;
+  }
+
+  .connector-input--number {
+    flex: 1 1 auto;
+    max-width: none;
+  }
+}
+
+/* Nocturne Atelier：分组卡片沿用暖炭黑层级，组内字段不再叠斑马纹。 */
+:root[data-theme='dark'] .connector-feature {
+  background: var(--paper-elevated);
+  border-color: var(--line);
+}
+
+:root[data-theme='dark'] .connector-feature .connector-field,
+:root[data-theme='dark'] .connector-feature .connector-field:nth-child(odd) {
+  background: transparent;
+}
+
+:root[data-theme='dark'] .connector-feature .connector-field--invalid,
+:root[data-theme='dark'] .connector-feature .connector-field--invalid:nth-child(odd) {
+  background: var(--danger-soft);
+}
