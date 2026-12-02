@@ -1,41 +1,34 @@
-/**
- * 模型设置：两个视图，一份草稿。
- *
- * 旧页面是一张长表单：供应商、职责、发布、修订历史全堆在一起，用户得先理解
- * "草稿 → 发布"才敢改。新页面把问题拆成两句人话：
- *
- *   1. 供应商页：哪几家能用、每家的模型清单是什么；
- *   2. 职责绑定页：日常 / 深度 / 看图片各交给谁。
- *
- * 底下仍然是服务端的草稿 → 校验 → 发布：按「保存」= 保存草稿 + 立即发布，
- * 修订历史与回滚没有消失，只是收进了「⋯」。这样既有审计链，又不用让用户
- * 先学会控制面的术语。
- */
-
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api';
 import { explainError, type ExplainedError } from '../errors';
 import { formatSessionTime } from '../format';
 import type {
   ModelHealthResponse,
+  ProbeResult,
   ProfileDraftInput,
   ProfileResolution,
   ProviderDraftInput,
   QuickConfigPreview,
+  SecretStatus,
   SettingsConfig,
   SlotDraftInput,
   SlotView,
   ValidationIssue,
 } from '../types';
-import { AlertIcon, ArrowLeftIcon, RefreshIcon } from './Icons';
+import { AlertIcon, ArrowLeftIcon, PlusIcon, RefreshIcon } from './Icons';
 import { VideoModeSection } from './SettingsHub';
-import { ProvidersPanel } from './model-settings/ProvidersPanel';
+import { ProviderDrawer, ProviderProbePill } from './model-settings/ProviderDrawer';
 import { RolesPanel } from './model-settings/RolesPanel';
 import {
   MessageBanner,
+  MsSwitch,
+  kindLabel,
+  knownCapabilities,
   missingProfile,
   profileEquals,
   providerEquals,
+  providerGlyph,
+  roleBadgeState,
   toProfileDraft,
   toProviderDraft,
   visibleRoleKeys,
@@ -48,7 +41,28 @@ interface SettingsPageProps {
   onTestMode: (value: boolean) => void;
 }
 
-type Tab = 'providers' | 'roles';
+type DrawerTarget = { mode: 'create' } | { mode: 'edit'; providerId: string };
+
+const PROVIDER_FILTERS = [
+  { label: '全部', capabilities: [] },
+  { label: '对话', capabilities: ['chat'] },
+  { label: '记忆', capabilities: ['embed', 'rerank'] },
+  { label: '语音', capabilities: ['asr', 'tts'] },
+] as const;
+
+// 草稿可能还没有服务端能力，用协议给列表分类。职责绑定仍使用服务端能力。
+function catalogCapabilities(provider: ProviderDraftInput): string[] {
+  const known = knownCapabilities(provider);
+  if (known) return known;
+  if (provider.kind.endsWith('_embedding')) return ['embed'];
+  if (provider.kind.endsWith('_rerank')) return ['rerank'];
+  if (provider.kind.endsWith('_asr')) return ['asr'];
+  if (provider.kind.endsWith('_tts')) return ['tts'];
+  if (['openai_compatible', 'chat_responses', 'anthropic', 'local', 'fake'].includes(provider.kind)) {
+    return ['chat'];
+  }
+  return [];
+}
 
 function blockingErrors(issues: ValidationIssue[]): ValidationIssue[] {
   return issues.filter((issue) => (issue.severity ?? 'error') === 'error');
@@ -73,9 +87,13 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
   const [quickConfigBusy, setQuickConfigBusy] = useState(false);
   const [testMode, setTestMode] = useState(false);
   const [logDenials, setLogDenials] = useState(true);
-  const [tab, setTab] = useState<Tab>('providers');
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [filter, setFilter] = useState<(typeof PROVIDER_FILTERS)[number]>(PROVIDER_FILTERS[0]);
+  const [drawer, setDrawer] = useState<DrawerTarget | null>(null);
+  const [secretStatuses, setSecretStatuses] = useState(new Map<string, SecretStatus>());
+  const [catalogProbes, setCatalogProbes] = useState(new Map<string, ProbeResult | null>());
+  const catalogRequests = useRef(new Map<string, symbol>());
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [loadError, setLoadError] = useState<ExplainedError | null>(null);
   const [saving, setSaving] = useState(false);
   /*
@@ -90,7 +108,7 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
   const [revisionBusy, setRevisionBusy] = useState<number | null>(null);
 
   const loadConfig = useCallback(
-    async (resetDrafts: boolean) => {
+    async () => {
       setLoadError(null);
       try {
         const [nextConfig, nextHealth, nextUsage] = await Promise.all([
@@ -104,31 +122,25 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
         setUsage(nextUsage?.usage ?? {});
         setResolutions(nextConfig.profile_resolutions ?? []);
         setSlotViews(nextConfig.slots ?? []);
-        if (resetDrafts) {
-          const drafts = nextConfig.providers.map(toProviderDraft);
-          setProviders(drafts);
-          setProfiles(nextConfig.profiles.map(toProfileDraft));
-          setSlots(
-            (nextConfig.slots ?? []).map((slot) => ({
-              slot: slot.slot,
-              provider_id: slot.provider_id,
-              model_id: slot.model_id,
-            })),
-          );
-          setTestMode(nextConfig.test_mode);
-          setLogDenials(nextConfig.log_access_denials);
-          setSelectedId((current) => {
-            if (current && drafts.some((provider) => provider.provider_id === current)) {
-              return current;
-            }
-            return (
-              drafts.find((provider) => provider.enabled)?.provider_id ??
-              drafts[0]?.provider_id ??
-              null
-            );
-          });
-          setIssues([]);
-        }
+        setProviders(nextConfig.providers.map(toProviderDraft));
+        setProfiles(nextConfig.profiles.map(toProfileDraft));
+        setSlots(
+          (nextConfig.slots ?? []).map((slot) => ({
+            slot: slot.slot,
+            provider_id: slot.provider_id,
+            model_id: slot.model_id,
+          })),
+        );
+        setTestMode(nextConfig.test_mode);
+        setLogDenials(nextConfig.log_access_denials);
+        catalogRequests.current.clear();
+        setCatalogProbes(new Map());
+        setSecretStatuses((current) => {
+          const next = new Map(current);
+          for (const provider of nextConfig.providers) next.delete(provider.provider_id);
+          return next;
+        });
+        setIssues([]);
         onTestMode(nextConfig.test_mode);
       } catch (error) {
         setLoadError(explainError(error));
@@ -140,7 +152,7 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
   );
 
   useEffect(() => {
-    void loadConfig(true);
+    void loadConfig();
   }, [loadConfig]);
 
   // 草稿一变就问一次服务端「那现在每个职责会跑哪个模型」。
@@ -250,8 +262,7 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
     // 分成两笔会让用户改了槽位、按钮却显示"没有未保存的改动"。
     for (const slot of slots) {
       const base = baseline.slots.find((item) => item.slot === slot.slot);
-      if (!base) continue;
-      if (base.provider_id !== slot.provider_id || base.model_id !== slot.model_id) {
+      if ((base?.provider_id ?? '') !== slot.provider_id || (base?.model_id ?? '') !== slot.model_id) {
         count += 1;
       }
     }
@@ -298,8 +309,42 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
 
   const addProvider = (provider: ProviderDraftInput) => {
     setProviders((current) => [...current, provider]);
-    setSelectedId(provider.provider_id);
-    setTab('providers');
+    setFilter(PROVIDER_FILTERS[0]);
+    setDrawer({ mode: 'edit', providerId: provider.provider_id });
+  };
+
+  const runCatalogProbe = async (providerId: string) => {
+    if (catalogRequests.current.has(providerId)) return;
+    const request = Symbol();
+    catalogRequests.current.set(providerId, request);
+    setCatalogProbes((current) => new Map(current).set(providerId, null));
+
+    let result: ProbeResult;
+    try {
+      result = await api.probeProvider(providerId);
+    } catch (error) {
+      result = {
+        provider_id: providerId,
+        ok: false,
+        detail: explainError(error).reason,
+        latency_ms: 0,
+        models: [],
+      };
+    }
+    // 刷新配置或更换密钥会使在途结果失效。
+    if (catalogRequests.current.get(providerId) !== request) return;
+    catalogRequests.current.delete(providerId);
+    setCatalogProbes((current) => new Map(current).set(providerId, result));
+  };
+
+  const updateSecretStatus = (status: SecretStatus) => {
+    setSecretStatuses((current) => new Map(current).set(status.provider_id, status));
+    catalogRequests.current.delete(status.provider_id);
+    setCatalogProbes((current) => {
+      const next = new Map(current);
+      next.delete(status.provider_id);
+      return next;
+    });
   };
 
   const patchProfile = (profile: string, patch: Partial<ProfileDraftInput>) => {
@@ -325,23 +370,35 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
     });
   };
 
-  const discardProviders = () => {
+  const discard = () => {
     if (!baseline) return;
     setProviders(baseline.providers.map((provider) => ({ ...provider, models: [...(provider.models ?? [])] })));
     setTestMode(baseline.testMode);
     setLogDenials(baseline.logDenials);
-  };
-
-  const discardRoles = () => {
-    if (!baseline) return;
     setProfiles(baseline.profiles.map((profile) => ({ ...profile })));
     setSlots(baseline.slots.map((slot) => ({ ...slot })));
+    setIssues([]);
+    setMessage(null);
+  };
+
+  const dirtyCount = providersDirty + rolesDirty;
+  const controlsBusy = saving || refreshing || revisionBusy !== null;
+
+  const refresh = async () => {
+    if (dirtyCount > 0 && !window.confirm('重新读取会撤销未保存的改动。继续？')) return;
+    setRefreshing(true);
+    setMessage(null);
+    try {
+      await loadConfig();
+    } finally {
+      setRefreshing(false);
+    }
   };
 
   const save = async () => {
-    if (!config) return;
+    if (!config) return false;
     // 同一个 tick 内的重复点击也挡住（见 `savingRef` 的注释）。
-    if (savingRef.current) return;
+    if (savingRef.current) return false;
     savingRef.current = true;
     setSaving(true);
     setMessage(null);
@@ -364,14 +421,15 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
             .map((issue) => `${issue.field}：${issue.message}`)
             .join('\n'),
         });
-        return;
+        return false;
       }
       const published = await api.publish(draft.revision);
       setMessage({
         kind: 'ok',
         text: `已保存并生效 · 修订 #${published.published_revision}`,
       });
-      await loadConfig(true);
+      await loadConfig();
+      return true;
     } catch (error) {
       const explained = explainError(error);
       setMessage({
@@ -379,13 +437,19 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
         text: `保存失败：${explained.reason}`,
         detail: explained.detail ?? explained.hint,
       });
+      return false;
     } finally {
       savingRef.current = false;
       setSaving(false);
     }
   };
 
+  const saveFromDrawer = async () => {
+    if (await save()) setDrawer(null);
+  };
+
   const republish = async (revision: number, mode: 'publish' | 'rollback') => {
+    if (dirtyCount > 0 && !window.confirm('发布修订会撤销未保存的改动。继续？')) return;
     setRevisionBusy(revision);
     setMessage(null);
     try {
@@ -398,7 +462,7 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
         text: mode === 'publish' ? `已发布修订 #${result.published_revision}` : `已回滚并发布修订 #${result.published_revision}`,
       });
       setHistoryOpen(false);
-      await loadConfig(true);
+      await loadConfig();
     } catch (error) {
       const explained = explainError(error);
       setMessage({
@@ -433,7 +497,7 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
             <strong>{loadError?.reason ?? '设置读取失败'}</strong>
           </div>
           {loadError?.hint ? <p>{loadError.hint}</p> : null}
-          <button type="button" className="button button--small" onClick={() => void loadConfig(true)}>
+          <button type="button" className="button button--small" disabled={refreshing} onClick={() => void refresh()}>
             <RefreshIcon /> 重新读取
           </button>
         </div>
@@ -443,6 +507,34 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
 
   const warnings = issues.filter((issue) => issue.severity === 'warning');
   const published = config.revisions.find((revision) => revision.state === 'published');
+  const enabledCount = providers.filter((provider) => provider.enabled).length;
+  const persistedProbeTargets = config.providers.filter((provider) => {
+    const capabilities = catalogCapabilities(provider);
+    return provider.enabled && capabilities.some((capability) => capability === 'chat' || capability === 'asr');
+  });
+  const probes = persistedProbeTargets
+    .map((provider) => catalogProbes.get(provider.provider_id))
+    .filter((probe): probe is ProbeResult => Boolean(probe));
+  const failedProbes = probes.filter((probe) => !probe.ok).length;
+  const probingAll = persistedProbeTargets.some((provider) => catalogProbes.get(provider.provider_id) === null);
+  const byResolution = new Map(resolutions.map((resolution) => [resolution.profile, resolution]));
+  const byProfile = new Map(profiles.map((profile) => [profile.profile, profile]));
+  const problemRoles = visibleRoleKeys(config.known_profiles).filter((key) => {
+    const state = roleBadgeState(byResolution.get(key), byProfile.get(key), config.memory_sources?.[key]);
+    return state === 'fell_back' || state === 'unavailable';
+  }).length;
+  const usedTokens = Object.values(usage).reduce((total, record) => total + record.used_tokens, 0);
+  const visibleProviders = providers.filter((provider) => {
+    if (filter.capabilities.length === 0) return true;
+    const capabilities = catalogCapabilities(provider);
+    return filter.capabilities.some((capability) => capabilities.includes(capability));
+  });
+  const savedProviders = new Map(config.providers.map((provider) => [provider.provider_id, provider]));
+  const selectedProvider = drawer?.mode === 'edit'
+    ? providers.find((provider) => provider.provider_id === drawer.providerId)
+    : undefined;
+  const selectedSaved = selectedProvider ? savedProviders.get(selectedProvider.provider_id) : undefined;
+  const selectedProbe = selectedProvider ? catalogProbes.get(selectedProvider.provider_id) : undefined;
 
   return (
     <div className="page model-page">
@@ -452,9 +544,7 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
             <ArrowLeftIcon /> 返回设置
           </button>
           <h1 className="ms-head__title">模型与生成</h1>
-          <p className="ms-head__sub">
-            哪些模型可以用，以及每件事交给谁。改完按「保存」一起生效；密钥不会回显。
-          </p>
+          <p className="ms-head__sub">管理供应商、模型清单与职责路由。</p>
         </div>
         <div className="ms-head__meta">
           <span className="ms-revision">
@@ -464,44 +554,52 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
           {config.test_mode ? <span className="ms-chip ms-chip--test">测试模式</span> : null}
           <button
             type="button"
-            className="ms-icon-btn"
-            aria-label="刷新"
+            className="ms-btn ms-btn--sm"
             title="重新读取已生效的配置"
-            onClick={() => void loadConfig(true)}
+            disabled={controlsBusy}
+            onClick={() => void refresh()}
           >
-            <RefreshIcon size={14} />
+            <RefreshIcon size={14} /> {refreshing ? '刷新中…' : '刷新'}
           </button>
+          <button type="button" className="ms-btn ms-btn--sm" disabled={controlsBusy} onClick={() => setHistoryOpen(true)}>
+            修订历史
+          </button>
+          {dirtyCount > 0 ? (
+            <div className="ms-head__draft">
+              <span className="ms-draft-count" role="status">{dirtyCount} 处未保存</span>
+              <button type="button" className="ms-btn ms-btn--sm" disabled={controlsBusy} onClick={discard}>
+                撤销改动
+              </button>
+              <button
+                type="button"
+                className="ms-btn ms-btn--sm ms-btn--primary"
+                disabled={controlsBusy}
+                onClick={() => void save()}
+              >
+                {saving ? '保存中…' : '保存并生效'}
+              </button>
+            </div>
+          ) : null}
         </div>
       </header>
 
-      <div className="ms-tabs" role="tablist" aria-label="模型设置">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'providers'}
-          className={`ms-tab${tab === 'providers' ? ' ms-tab--active' : ''}`}
-          onClick={() => setTab('providers')}
-        >
-          供应商
-          {providersDirty > 0 ? <span className="ms-tab__dot" aria-label="有未保存的改动" /> : null}
-          <span className="ms-tab__count">{providers.length}</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'roles'}
-          className={`ms-tab${tab === 'roles' ? ' ms-tab--active' : ''}`}
-          onClick={() => setTab('roles')}
-        >
-          职责绑定
-          {/* 数字必须等于**列表行数**（服务端 known_profiles ∩ 分组），
-              不是草稿里的绑定记录条数：后者只有 5 条，而列表有 7 行，
-              tab 写 5 会让人以为有两条职责没渲染。 */}
-          <span className="ms-tab__count">
-            {visibleRoleKeys(config?.known_profiles).length}
-          </span>
-        </button>
-      </div>
+      <dl className="ms-kpi-grid" aria-label="模型设置概览">
+        <div className="ms-kpi">
+          <dt>在线供应商</dt>
+          <dd><strong>{enabledCount} / {providers.length}</strong> 启用</dd>
+          {probes.length > 0 ? (
+            <dd className="ms-kpi__note">已探测 {probes.length} 家 · {failedProbes > 0 ? `${failedProbes} 家失败` : '连接正常'}</dd>
+          ) : null}
+        </div>
+        <div className="ms-kpi" data-tone={problemRoles > 0 ? 'warn' : 'ok'}>
+          <dt>异常 / 回退职责</dt>
+          <dd><strong>{problemRoles}</strong> {problemRoles === 0 ? '全部正常' : '项待检查'}</dd>
+        </div>
+        <div className="ms-kpi">
+          <dt>今日 Token 消耗</dt>
+          <dd>{usedTokens > 0 ? <><strong>{usedTokens.toLocaleString()}</strong> tokens</> : '暂无统计'}</dd>
+        </div>
+      </dl>
 
       {message ? <MessageBanner message={message} /> : null}
 
@@ -520,31 +618,95 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
         </div>
       ) : null}
 
-      <div className="ms-panel" hidden={tab !== 'providers'}>
-        <ProvidersPanel
-          config={config}
-          providers={providers}
-          resolutions={resolutions}
-          selectedId={selectedId}
-          saving={saving}
-          dirtyCount={providersDirty}
-          onSelect={setSelectedId}
-          onPatch={patchProvider}
-          onAddProvider={addProvider}
-          onDiscard={discardProviders}
-          onSave={() => void save()}
-          onSecretsChanged={() => void loadConfig(false)}
-          onShowHistory={() => setHistoryOpen(true)}
-          testMode={testMode}
-          logDenials={logDenials}
-          onTestMode={setTestMode}
-          onLogDenials={setLogDenials}
-          usage={usage}
-        />
-      </div>
+      <div className="ms-cockpit" inert={controlsBusy}>
+        <section className="ms-library" aria-labelledby="ms-library-title">
+          <header className="ms-library__head">
+            <div>
+              <h2 id="ms-library-title">供应商链路与模型库</h2>
+              <p>点击配置 URL / Key / 模型</p>
+            </div>
+            <div className="ms-library__actions">
+              <button
+                type="button"
+                className="ms-btn ms-btn--sm"
+                title="探测当前修订中启用的对话与语音识别供应商"
+                disabled={probingAll || persistedProbeTargets.length === 0}
+                onClick={() => {
+                  for (const provider of persistedProbeTargets) void runCatalogProbe(provider.provider_id);
+                }}
+              >
+                <RefreshIcon size={13} /> {probingAll ? '探测中…' : '全部探测'}
+              </button>
+              <button
+                type="button"
+                className="ms-btn ms-btn--sm ms-btn--primary"
+                aria-haspopup="dialog"
+                onClick={() => setDrawer({ mode: 'create' })}
+              >
+                <PlusIcon size={14} /> 新增
+              </button>
+            </div>
+          </header>
 
-      <div className="ms-panel" hidden={tab !== 'roles'}>
+          <div className="ms-capability-filters" role="group" aria-label="按能力筛选供应商">
+            {PROVIDER_FILTERS.map((item) => (
+              <button type="button" key={item.label} aria-pressed={filter === item} onClick={() => setFilter(item)}>
+                {item.label}
+              </button>
+            ))}
+          </div>
+
+          {visibleProviders.length === 0 ? (
+            <p className="ms-library__empty">{providers.length ? '此类别暂无供应商。' : '暂无供应商，点击「新增」开始配置。'}</p>
+          ) : (
+            <ul className="ms-prov-list">
+              {visibleProviders.map((provider) => {
+                const id = provider.provider_id;
+                const saved = savedProviders.get(id);
+                const probe = saved?.kind === provider.kind && saved.base_url === provider.base_url
+                  ? catalogProbes.get(id)
+                  : undefined;
+                const summary = (provider.models ?? []).map((model) => model.model_id).join(' · ');
+                return (
+                  <li key={id}>
+                    <button
+                      type="button"
+                      className="ms-prov-card"
+                      aria-haspopup="dialog"
+                      onClick={() => setDrawer({ mode: 'edit', providerId: id })}
+                    >
+                      <span className="ms-prov-card__glyph" aria-hidden="true">{providerGlyph(id)}</span>
+                      <span className="ms-prov-card__identity">
+                        <strong>{id}</strong>
+                        <span>{kindLabel(provider.kind)}</span>
+                      </span>
+                      <ProviderProbePill enabled={provider.enabled} probe={probe} />
+                      <span className="ms-prov-card__summary" title={summary || undefined}>
+                        {summary || '暂无模型 · 点击配置'}
+                      </span>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+
+          <details className="ms-library__run">
+            <summary>运行选项</summary>
+            <div className="ms-run__row">
+              <div><strong>测试模式</strong><p>用本地测试供应商生成对话。</p></div>
+              <MsSwitch checked={testMode} label="测试模式" onChange={setTestMode} />
+            </div>
+            <div className="ms-run__row">
+              <div><strong>入站拒绝日志</strong><p>逐条记录白名单拒绝。</p></div>
+              <MsSwitch checked={logDenials} label="入站拒绝日志" onChange={setLogDenials} />
+            </div>
+          </details>
+        </section>
+
+        <div className="ms-cockpit__routes">
         <RolesPanel
+          cockpit
           config={config}
           providers={providers}
           profiles={profiles}
@@ -558,7 +720,7 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
           saving={saving}
           onPatchProfile={patchProfile}
           onPatchSlot={patchSlot}
-          onDiscard={discardRoles}
+          onDiscard={discard}
           onSave={() => void save()}
           onRequestQuickConfig={() => void requestQuickConfig()}
           onCloseQuickConfig={() => setQuickConfig(null)}
@@ -584,12 +746,32 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
           </div>
           <VideoModeSection />
         </section>
+        </div>
       </div>
 
-      <p className="ms-footnote">
-        保存会新建一个配置修订并立即发布；改坏了可以在「修订历史」里回滚。
-        密钥只存在服务端，接口永远不会把原文回传给浏览器。
-      </p>
+      {drawer && (drawer.mode === 'create' || selectedProvider) ? (
+        <ProviderDrawer
+          knownKinds={config.known_kinds}
+          providers={providers}
+          provider={selectedProvider}
+          saved={selectedSaved}
+          secretStatus={selectedProvider ? secretStatuses.get(selectedProvider.provider_id) : undefined}
+          supportsCatalog={Boolean(selectedSaved && catalogCapabilities(selectedSaved).some(
+            (capability) => capability === 'chat' || capability === 'asr',
+          ))}
+          probe={selectedProbe}
+          resolutions={resolutions}
+          saving={saving}
+          dirtyCount={dirtyCount}
+          saveMessage={message?.kind === 'error' ? message : null}
+          onCreate={addProvider}
+          onPatch={patchProvider}
+          onSecretsChanged={updateSecretStatus}
+          onProbe={(providerId) => void runCatalogProbe(providerId)}
+          onSave={() => void saveFromDrawer()}
+          onClose={() => setDrawer(null)}
+        />
+      ) : null}
 
       {historyOpen ? (
         <div className="ms-modal" role="presentation">
@@ -640,7 +822,7 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
                           <button
                             type="button"
                             className="ms-btn ms-btn--sm"
-                            disabled={revisionBusy === revision.revision}
+                            disabled={revisionBusy !== null}
                             onClick={() => void republish(revision.revision, 'publish')}
                           >
                             发布
@@ -648,7 +830,7 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
                           <button
                             type="button"
                             className="ms-btn ms-btn--sm"
-                            disabled={revisionBusy === revision.revision}
+                            disabled={revisionBusy !== null}
                             onClick={() => void republish(revision.revision, 'rollback')}
                           >
                             回滚到此

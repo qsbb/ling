@@ -59,6 +59,7 @@ import {
 } from './shared';
 
 interface Props {
+  cockpit?: boolean;
   config: SettingsConfig;
   providers: ProviderDraftInput[];
   profiles: ProfileDraftInput[];
@@ -539,11 +540,13 @@ function knownCapabilityText(provider: ProviderDraftInput | undefined): string {
 function QuickConfigDialog({
   preview,
   busy,
+  cockpit,
   onCancel,
   onConfirm,
 }: {
   preview: QuickConfigPreview | null;
   busy: boolean;
+  cockpit: boolean;
   onCancel: () => void;
   onConfirm: () => void;
 }) {
@@ -620,7 +623,7 @@ function QuickConfigDialog({
                 : ''}
             </p>
             <p className="ms-muted ms-quick__note">
-              写入后还要按页面底部的「保存」才生效。
+              {cockpit ? '写入后按页面顶部的「保存并生效」。' : '写入后还要按页面底部的「保存」才生效。'}
             </p>
 
             <div className="ms-modal__foot">
@@ -646,6 +649,7 @@ function QuickConfigDialog({
 /* ------------------------------------------------------------------ 主体 */
 
 export function RolesPanel({
+  cockpit = false,
   config,
   providers,
   profiles,
@@ -685,7 +689,7 @@ export function RolesPanel({
     [],
   );
   // 只渲染服务端说"可绑"的角色：界面上多一行绑了没用的，比少一行更糟。
-  // 同一份判定也用于 tab 数字与摘要总数（见 SettingsPage），三处不许各算一次。
+  // 驾驶舱摘要也使用这一份职责清单（见 SettingsPage）。
   const visibleKeys = useMemo(
     () => visibleRoleKeys(config.known_profiles),
     [config.known_profiles],
@@ -725,16 +729,34 @@ export function RolesPanel({
     return result;
   }, [visibleKeys, byResolution, byProfile, memorySources]);
 
+  const defaultSlots = (
+    <div className="ms-slots" aria-label="默认模型">
+      {slotViews.map((view) => (
+        <SlotCard
+          key={view.slot}
+          view={view}
+          saved={savedSlots.get(view.slot)}
+          providers={providers}
+          slotDraft={slotDrafts.get(view.slot)}
+          saving={saving}
+          onPatch={(patch) => onPatchSlot(view.slot, patch)}
+        />
+      ))}
+    </div>
+  );
+
   return (
     <section className="ms-roles" aria-label="模型与生成">
       <header className="ms-roles__head">
         <div>
-          <h2>每个职责，各指一个模型</h2>
-          <p className="ms-muted">
-            给每项职责选择合适的模型——点开下拉就能换；
-            再决定每条职责要不要单独指定。下面那行永远是
-            <strong>这一行实际会跑的模型</strong>。
-          </p>
+          <h2>{cockpit ? '职能路由表（服务端实时解析）' : '每个职责，各指一个模型'}</h2>
+          {!cockpit ? (
+            <p className="ms-muted">
+              给每项职责选择合适的模型——点开下拉就能换；
+              再决定每条职责要不要单独指定。下面那行永远是
+              <strong>这一行实际会跑的模型</strong>。
+            </p>
+          ) : null}
           <p className="ms-roles__counts">
             {/* 总数取**渲染出来的行数**，不是绑定记录条数：tab 上的数字
                 也曾写成 profiles.length(5) 而列表是 7 行。 */}
@@ -782,19 +804,12 @@ export function RolesPanel({
         </div>
       </header>
 
-      <div className="ms-slots" aria-label="默认模型">
-        {slotViews.map((view) => (
-          <SlotCard
-            key={view.slot}
-            view={view}
-            saved={savedSlots.get(view.slot)}
-            providers={providers}
-            slotDraft={slotDrafts.get(view.slot)}
-            saving={saving}
-            onPatch={(patch) => onPatchSlot(view.slot, patch)}
-          />
-        ))}
-      </div>
+      {cockpit ? (
+        <details className="ms-slots-disclosure">
+          <summary>默认槽位（{slotViews.length} 个）</summary>
+          {defaultSlots}
+        </details>
+      ) : defaultSlots}
 
       <div className="ms-role-groups">
         {ROLE_GROUPS.map((group) => {
@@ -839,7 +854,7 @@ export function RolesPanel({
         回退只有一层——先看你单独指定的，再它所属的默认模型，到此为止。
       </p>
 
-      <footer className="ms-savebar" role="status">
+      {!cockpit ? <footer className="ms-savebar" role="status">
         {dirtyCount > 0 ? <span className="ms-savebar__dot" aria-hidden="true" /> : null}
         <span>{dirtyCount > 0 ? `有 ${dirtyCount} 处改动未保存` : '没有未保存的改动'}</span>
         <span className="ms-savebar__spacer" />
@@ -859,12 +874,13 @@ export function RolesPanel({
         >
           {saving ? '保存中…' : '保存'}
         </button>
-      </footer>
+      </footer> : null}
 
       {quickConfig ? (
         <QuickConfigDialog
           preview={quickConfig}
           busy={quickConfigBusy}
+          cockpit={cockpit}
           onCancel={onCloseQuickConfig}
           onConfirm={() => onApplyQuickConfig(quickConfig.profiles)}
         />

@@ -77,7 +77,7 @@ function limitLabel(value: number | null): string {
  * 而服务端的约定只有 -1 这一个"关掉"的值。让空输入框直接显示 -1，
  * 等于把约定摊在界面上——用户看到的是一个真实会提交的值，不是提示文字。
  */
-function LimitField({
+export function LimitField({
   label,
   value,
   onChange,
@@ -168,7 +168,7 @@ function newModelError(models: ProviderModel[], modelId: string): string {
 }
 
 /** API 地址输入框的占位提示：三种协议写法不一样，别让人对着一个空框猜。 */
-function baseUrlPlaceholder(kind: string): string {
+export function baseUrlPlaceholder(kind: string): string {
   if (kind === 'fake') return '内置供应商不需要地址';
   if (kind === 'cloudflare_embedding') {
     return '可留空（用账号 ID 拼官方端点），或填完整地址';
