@@ -1,0 +1,28 @@
+{
+  "$id": "https://ling.local/contracts/v1/PokeAction.schema.json",
+  "additionalProperties": false,
+  "properties": {
+    "group_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Group Id"
+    },
+    "target_user_ref": {
+      "title": "Target User Ref",
+      "type": "string"
+    }
+  },
+  "required": [
+    "target_user_ref"
+  ],
+  "title": "PokeAction",
+  "type": "object",
+  "x-ling-schema-version": "v1"
+}

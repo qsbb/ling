@@ -40,17 +40,26 @@ budget_denied`），`pending` 与 `running` 是非终态。终态**不可再变*
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
+from pathlib import Path
 
 from sqlalchemy import func, select, text, update
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.media.budget import ReservationResult
-from ling.infra.models import MediaReadJob
+from ling.domains.media.stickers import (
+    CandidateStatus,
+    StickerCandidates,
+    StickerSighting,
+    StickerTags,
+)
+from ling.infra.models import MediaReadJob, OutboxEvent
+from ling.ports.channel import ChannelError, StickerCollection
 
 __all__ = [
     "ACTIVE_STATES",
@@ -85,6 +94,71 @@ MEDIA_READ_TOPIC = "media.video.read"
 #: 本身有独立的 180 秒执行超时。两者混成一个字段会让"排了很久但刚好开始"的
 #: 作业被误杀。
 MEDIA_READ_QUEUE_DEADLINE = timedelta(minutes=15)
+STICKER_TAG_TOPIC = "media.sticker.tag"
+
+
+async def download_sticker_sightings(
+    refs: Iterable[str], fetch: Callable[[str], Awaitable[tuple[bytes, str]]],
+) -> list[StickerSighting]:
+    sightings: dict[str, StickerSighting] = {}
+    for ref in refs:
+        try:
+            data, _ = await fetch(ref)
+        except (ChannelError, ValueError):
+            continue
+        image = await asyncio.to_thread(StickerSighting.from_image, data, ref)
+        if image is not None:
+            sightings.setdefault(image.sha256, image)
+    return list(sightings.values())
+
+
+async def collect_sticker_sightings(
+    session: AsyncSession, data_dir: Path, collection: StickerCollection,
+    sightings: Iterable[StickerSighting], *, now: datetime | None = None,
+) -> None:
+    candidates = StickerCandidates(session, data_dir)
+    for image in sightings:
+        candidate = await candidates.observe(
+            image, group_id=collection.group_id, daily_quota=collection.daily_quota, now=now,
+        )
+        if (
+            candidate is None or candidate.status != CandidateStatus.pending_tag
+            or candidate.seen_count < collection.min_seen
+        ):
+            continue
+        event = insert(OutboxEvent).values(
+            id=f"stk_tag_{candidate.id}",
+            topic=STICKER_TAG_TOPIC,
+            payload={"candidate_id": candidate.id, "mode": collection.mode},
+        )
+        # A fresh sighting can retry an exhausted job after the model has been repaired.
+        await session.execute(event.on_conflict_do_update(
+            index_elements=[OutboxEvent.id],
+            set_={
+                "state": "pending", "attempts": 0, "available_at": datetime.now(UTC),
+                "last_error": None, "processed_at": None, "processed_by": None,
+                "payload": event.excluded.payload,
+            },
+            where=OutboxEvent.state == "dead",
+        ))
+
+
+async def run_sticker_tag_job(
+    data_dir: Path, candidate_id: str, *, mode: str,
+    classify: Callable[[bytes, str], Awaitable[StickerTags]],
+) -> None:
+    from ling.infra.db import session_scope
+
+    async with session_scope() as session:
+        candidates = StickerCandidates(session, data_dir)
+        candidate = await candidates.get(candidate_id)
+        if candidate.status != CandidateStatus.pending_tag:
+            return
+        image = await asyncio.to_thread(candidates.read_image, candidate)
+        mime_type = candidate.mime_type
+    tags = await classify(image, mime_type)
+    async with session_scope() as session:
+        await StickerCandidates(session, data_dir).finish_tagging(candidate_id, tags, mode=mode)
 
 
 class JobState(StrEnum):

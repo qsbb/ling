@@ -43,6 +43,14 @@ def onebot_config():  # noqa: ANN201
         media_allowed_hosts=hosts or DEFAULT_MEDIA_HOSTS,
         # WS 默认只监听本机；跨容器连接需显式修改监听地址。
         ws_host=os.environ.get("LING_ONEBOT_WS_HOST", "127.0.0.1"),
+        forward_parse_enabled=os.environ.get("LING_ONEBOT_FORWARD_PARSE_ENABLED", "1") == "1",
+        forward_max_nodes=int(os.environ.get("LING_ONEBOT_FORWARD_MAX_NODES") or "20"),
+        emoji_like_enabled=os.environ.get("LING_ONEBOT_EMOJI_LIKE_ENABLED", "1") == "1",
+        poke_bystander_enabled=os.environ.get("LING_ONEBOT_POKE_BYSTANDER_ENABLED", "0") == "1",
+        sticker_collect_mode=os.environ.get("LING_ONEBOT_STICKER_COLLECT_MODE") or "review",
+        sticker_min_seen=int(os.environ.get("LING_ONEBOT_STICKER_MIN_SEEN") or "2"),
+        sticker_daily_quota=int(os.environ.get("LING_ONEBOT_STICKER_DAILY_QUOTA") or "30"),
+        sticker_group_whitelist=os.environ.get("LING_ONEBOT_STICKER_GROUP_WHITELIST") or "",
     )
 
 

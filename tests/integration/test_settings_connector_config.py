@@ -159,7 +159,7 @@ async def test_empty_overrides_match_pre_upgrade(web_env: TestEnv, logged_in: Te
     # OneBot 以前根本不在视图里的两项，现在必须在（设计 §3）。
     keys = {f["key"] for f in _scope(body, "onebot")["fields"]}
     assert {"LING_ONEBOT_ACCESS_TOKEN", "LING_ONEBOT_SELF_ID"} <= keys
-    assert len(_scope(body, "onebot")["fields"]) == 13
+    assert len(_scope(body, "onebot")["fields"]) == 21
     assert len(_scope(body, "qqbot")["fields"]) == 12
     assert {field["key"] for field in _scope(body, "access")["fields"]} == {
         "LING_ACCESS_MODE", "LING_ACCESS_LIST", "LING_ACCESS_GROUPS",

@@ -121,8 +121,8 @@ def test_parse_accepts_chinese_label() -> None:
     assert parse_sticker_choice("晚安[sticker:晚安]", allowed={"goodnight"}) == ("晚安", "goodnight")
 
 
-def test_marker_only_reply_sends_no_sticker() -> None:
-    assert parse_sticker_choice("[sticker:happy]", allowed={"happy"}) == ("", None)
+def test_marker_only_reply_keeps_the_sticker_choice() -> None:
+    assert parse_sticker_choice("[sticker:happy]", allowed={"happy"}) == ("", "happy")
 
 
 def test_parse_without_any_offer_strips_and_chooses_nothing() -> None:
@@ -196,7 +196,7 @@ async def _allowed() -> bool:
 
 
 async def _send(bridge, service: _Service, emotion: str) -> bool:  # noqa: ANN001
-    return await bridge._deliver_sticker(
+    return (await bridge._deliver_sticker(
         envelope=SimpleNamespace(window_ref="inst:private:100200300"),
         emotion=emotion,
         turn_id="turn-1",
@@ -207,7 +207,7 @@ async def _send(bridge, service: _Service, emotion: str) -> bool:  # noqa: ANN00
         plan_id="plan_turn-1",
         part_ordinal=2,
         delivery_allowed=_allowed,
-    )
+    )).delivered
 
 
 @pytest.mark.asyncio
@@ -350,7 +350,7 @@ async def test_concurrent_turns_in_one_window_send_at_most_one_sticker(tmp_path:
     gate = _LockedGate()
 
     async def send(turn_id: str) -> bool:
-        return await bridge._deliver_sticker(
+        return (await bridge._deliver_sticker(
             envelope=SimpleNamespace(window_ref="inst:group:100200300"),
             emotion="happy",
             turn_id=turn_id,
@@ -361,7 +361,7 @@ async def test_concurrent_turns_in_one_window_send_at_most_one_sticker(tmp_path:
             plan_id=None,
             part_ordinal=None,
             delivery_allowed=_allowed,
-        )
+        )).delivered
 
     results = await asyncio.gather(send("turn-a"), send("turn-b"))
 

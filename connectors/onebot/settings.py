@@ -121,6 +121,14 @@ class OneBotConfig:
     voice_signed_url_ttl_seconds: int = 300
     # 可选的来源 IP 限制，作用于 HTTP 上报及反向 WS（逗号分隔）。
     source_ips: str = ""
+    forward_parse_enabled: bool = True
+    forward_max_nodes: int = 20
+    emoji_like_enabled: bool = True
+    poke_bystander_enabled: bool = False
+    sticker_collect_mode: str = "review"
+    sticker_min_seen: int = 2
+    sticker_daily_quota: int = 30
+    sticker_group_whitelist: str | list[str] = ""
 
     def voice_options(self) -> VoiceSendOptions:
         """把语音发送相关的字段收成 `VoiceSendOptions`。"""

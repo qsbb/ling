@@ -909,6 +909,8 @@ class ContextCompiler:
         # 历史里每条都带署名了，当前这条要单独追加，所以也得带——
         # 否则"刚开口那个人"反而是唯一没署名的一句。
         user_sender_name: str | None = None,
+        user_sender_role: str | None = None,
+        light_user_ref: str | None = None,
         # 当前这条入站消息的**平台 message id**（拿不到就是 None）。
         # 由入站桥从连接器取（只有连接器知道 OneBot 的
         # `f"{self_id}:{message_id}"` 这类拼法）。
@@ -1831,9 +1833,18 @@ class ContextCompiler:
                 sticker_help = render_sticker_help(_sticker_emotions)
         except Exception as exc:  # noqa: BLE001 - 表情包宣告失败不影响对话
             logger.debug("表情包宣告降级: %s", type(exc).__name__)
-        expression_help = "\n".join(
-            filter(None, (expression_help, self._voice_help, sticker_help))
-        )
+        light_help = []
+        caps = self._channel_capabilities
+        if caps is not None and caps.enabled:
+            if quote_ids_available and getattr(caps, "supports_emoji_like", False):
+                light_help.append("用 <<贴表情 m消息短号 👍>> 回应可见消息，m 后照抄 [msg_id:…] 的短号。也可用数字表情 ID。")
+            if light_user_ref and self.supports_poke:
+                light_help.append(f"用 <<戳 {light_user_ref}>> 戳当前说话的人。")
+            if quote_ids_available and self.supports_poke:
+                light_help.append("用 <<引用 m消息短号>> 为正文加引用，m 后照抄 [msg_id:…] 的短号。")
+            if light_help:
+                light_help.append("只想戳一戳或贴表情时，可以只输出动作标记。")
+        expression_help = "\n".join(filter(None, (expression_help, self._voice_help, sticker_help, *light_help)))
         if expression_help:
             contributions.append(
                 ContextContribution(
@@ -2591,6 +2602,8 @@ class ContextCompiler:
                 )
             )
         current = f"{user_sender_name}：{user_text}" if user_sender_name else user_text
+        if is_group and (sender_role_label := {"owner": "群主", "admin": "管理员", "member": "群成员"}.get(user_sender_role or "")):
+            current = f"（发言人角色：{sender_role_label}）{current}"
         if reply_reference is not None:
             if reply_reference.voice_note:
                 current = f"（{reply_reference.voice_note}。）\n{current}"

@@ -9,4 +9,5 @@ def import_all_models() -> None:
         media_playback,
         models,
         proactive_quota,
+        sticker_candidates,
     )

@@ -150,6 +150,22 @@ def _check_port(field: str, value: str) -> None:
         raise FieldError(field, "端口必须在 1–65535 之间")
 
 
+def _check_forward_max_nodes(field: str, value: str) -> None:
+    if not value.isascii() or not value.isdigit() or int(value) < 1:
+        raise FieldError(field, "转发展开条数必须是正整数")
+
+
+def _check_sticker_mode(field: str, value: str) -> None:
+    if value not in {"off", "review", "auto"}:
+        raise FieldError(field, "采集模式只能填 off / review / auto")
+
+
+def _check_sticker_count(field: str, value: str) -> None:
+    minimum = 0 if field == "LING_ONEBOT_STICKER_DAILY_QUOTA" else 1
+    if not value.isascii() or not value.isdigit() or int(value) < minimum:
+        raise FieldError(field, f"须填写大于或等于 {minimum} 的整数")
+
+
 def _check_source_ips(field: str, value: str) -> None:
     from connectors.inbound_access import parse_source_ips
 
@@ -309,6 +325,26 @@ ONEBOT_FIELDS: tuple[FieldSpec, ...] = (
     _switch("LING_ONEBOT_SUPPORTS_GROUP", SCOPE_ONEBOT, "声明支持群聊", default=True),
     _switch("LING_ONEBOT_PROACTIVE", SCOPE_ONEBOT, "声明支持主动推送", default=False),
     _list("LING_ONEBOT_MEDIA_HOSTS", SCOPE_ONEBOT, "媒体下载域名白名单（留空=用内置默认）"),
+    _switch("LING_ONEBOT_FORWARD_PARSE_ENABLED", SCOPE_ONEBOT, "展开合并转发", default=True),
+    _text(
+        "LING_ONEBOT_FORWARD_MAX_NODES", SCOPE_ONEBOT, "合并转发最多展开条数",
+        default="20", max_len=3, validate=_check_forward_max_nodes,
+    ),
+    _switch("LING_ONEBOT_EMOJI_LIKE_ENABLED", SCOPE_ONEBOT, "允许贴表情回应", default=True),
+    _switch("LING_ONEBOT_POKE_BYSTANDER_ENABLED", SCOPE_ONEBOT, "接收群友互戳事件", default=False),
+    _text(
+        "LING_ONEBOT_STICKER_COLLECT_MODE", SCOPE_ONEBOT, "群表情采集模式（off / review / auto）",
+        default="review", max_len=6, validate=_check_sticker_mode,
+    ),
+    _text(
+        "LING_ONEBOT_STICKER_MIN_SEEN", SCOPE_ONEBOT, "表情打标所需出现次数",
+        default="2", max_len=9, validate=_check_sticker_count,
+    ),
+    _text(
+        "LING_ONEBOT_STICKER_DAILY_QUOTA", SCOPE_ONEBOT, "每日新增表情上限",
+        default="30", max_len=9, validate=_check_sticker_count,
+    ),
+    _list("LING_ONEBOT_STICKER_GROUP_WHITELIST", SCOPE_ONEBOT, "表情采集群白名单（留空不采集）"),
 )
 
 # --- QQBot：12 项（设计 §3）---
@@ -382,10 +418,10 @@ _BY_SCOPE: dict[str, tuple[FieldSpec, ...]] = {
     SCOPE_ACCESS: ACCESS_FIELDS,
 }
 
-#: 每个 scope 的字段数。设计 §3 写死 12/12/2，测试直接断言这三个数——
+#: 每个 scope 的字段数。
 #: 少一项（比如漏了 ``ACCESS_TOKEN``）在界面上是"看不见"，不是报错。
 EXPECTED_FIELD_COUNTS: dict[str, int] = {
-    SCOPE_ONEBOT: 12,
+    SCOPE_ONEBOT: 21,
     SCOPE_QQBOT: 12,
     SCOPE_ACCESS: 2,
 }

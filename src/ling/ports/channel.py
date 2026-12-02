@@ -22,10 +22,12 @@ from ling.contracts.v1 import (
     ContactStatusEvent,
     DeliveryReceipt,
     InteractionEnvelope,
+    LightInteractionAction,
     Modality,
     OutboundAttachment,
     RecallEvent,
     RecallReceipt,
+    ReplyTarget,
 )
 
 
@@ -82,6 +84,17 @@ class ChannelError(Exception):
 
 
 @dataclass(frozen=True)
+class StickerCollection:
+    """可采集的群表情引用和该连接实例的采集策略。"""
+
+    group_id: str
+    refs: tuple[str, ...]
+    mode: str
+    min_seen: int
+    daily_quota: int
+
+
+@dataclass(frozen=True)
 class OutboundMessage:
     """要发给平台的一条消息。
 
@@ -124,6 +137,8 @@ class OutboundMessage:
     mentions: list[str] = field(default_factory=list)
     # 要拍一拍谁（QQ 号）。**不打断的提醒/亲近**，比"在吗"轻。
     poke_targets: list[str] = field(default_factory=list)
+    actions: list[LightInteractionAction] = field(default_factory=list)
+    reply_target: ReplyTarget | None = None
 
 
 def iter_outbound_attachments(message: OutboundMessage) -> list[OutboundAttachment]:

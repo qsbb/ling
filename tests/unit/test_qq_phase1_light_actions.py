@@ -1,0 +1,291 @@
+"""Phase 1 的 QQ 标记、卡片、合并转发和轻互动交付。"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+from urllib.parse import urlsplit
+
+import httpx
+import pytest
+from connectors.onebot import connector as onebot
+from connectors.onebot.message import parse_message
+from connectors.onebot.settings import OneBotConfig
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ling.contracts.v1 import (
+    EmojiLikeAction,
+    InteractionEnvelope,
+    LightInteractionAction,
+    PokeAction,
+    ReplyTarget,
+)
+from ling.infra.models import Operation, Turn, Window
+from ling.kernel.bridge import InboundBridge
+from ling.kernel.marker_stream import extract_light_interactions, stream_safe_all
+from ling.ports.channel import ChannelError, ChannelErrorKind
+
+CONFIG = OneBotConfig(api_base="http://onebot.test:5700", instance_id="onebot-qq-phase1")
+GROUP_ID = "100200400"
+USER_ID = "100200300"
+
+
+def _event(message: list[dict] | str) -> dict:
+    return {
+        "post_type": "message",
+        "message_type": "group",
+        "self_id": 10001,
+        "message_id": 701,
+        "group_id": GROUP_ID,
+        "user_id": USER_ID,
+        "sender": {"nickname": "群友甲", "card": "", "role": "member"},
+        "message": message,
+    }
+
+
+def _ok(data: object) -> httpx.Response:
+    return httpx.Response(200, json={"status": "ok", "retcode": 0, "data": data})
+
+
+@pytest.mark.parametrize(
+    ("marker", "actions", "reply_target"),
+    [
+        ("<<贴表情 m701 👍>>", [EmojiLikeAction(message_ref="m701", emoji_id="👍", emoji_label="👍")], None),
+        ("<<戳 u300>>", [PokeAction(target_user_ref="u300")], None),
+        ("<<引用 m702>>", [], ReplyTarget(message_ref="m702")),
+    ],
+    ids=["emoji", "poke", "quote"],
+)
+def test_light_markers_are_hidden_at_every_stream_boundary_and_extracted_at_completion(
+    marker: str, actions: list[LightInteractionAction], reply_target: ReplyTarget | None,
+) -> None:
+    body = "1<<2 就是 4。"
+    pending = ""
+    for offset, char in enumerate(marker, 1):
+        visible, pending = stream_safe_all(pending + char)
+        assert visible == ""
+        assert pending == (marker[:offset] if offset < len(marker) else "")
+    assert stream_safe_all(pending + body) == (body, "")
+
+    source = f"前文。{marker}{body}"
+    assert stream_safe_all(source) == (f"前文。{body}", "")
+    assert extract_light_interactions(source) == (f"前文。{body}", actions, reply_target)
+
+
+def test_stream_releases_left_shift_as_soon_as_it_cannot_be_a_marker() -> None:
+    visible, pending = stream_safe_all("1<")
+    assert (visible, pending) == ("1", "<")
+    visible, pending = stream_safe_all(pending + "<")
+    assert (visible, pending) == ("", "<<")
+    visible, pending = stream_safe_all(pending + "2")
+    assert (visible, pending) == ("<<2", "")
+    body = "1<<2 就是 4"
+    assert extract_light_interactions(body) == (body, [], None)
+
+
+def _node(name: str, message: list[dict] | str) -> dict:
+    return {"type": "node", "data": {"nickname": name, "content": message}}
+
+
+def _forward(forward_id: str) -> dict:
+    return {"type": "forward", "data": {"id": forward_id}}
+
+
+@pytest.mark.parametrize(
+    ("max_nodes", "expected_lines", "omitted"),
+    [
+        (20, ("群友乙：外层首条", "群友丁：子层正文", "群友丙：外层尾条"), ("第三层正文",)),
+        (2, ("群友乙：外层首条", "群友丁：子层正文", "…（已截断）"), ("第三层正文", "外层尾条")),
+    ],
+    ids=["depth-limit", "shared-node-budget"],
+)
+@pytest.mark.asyncio
+async def test_forward_enrichment_expands_nested_nodes_with_depth_and_node_limits(
+    max_nodes: int, expected_lines: tuple[str, ...], omitted: tuple[str, ...],
+) -> None:
+    responses = {
+        "root": [
+            _node("群友乙", [{"type": "text", "data": {"text": "外层首条"}}, _forward("child")]),
+            _node("群友丙", "外层尾条"),
+        ],
+        "child": [_node("群友丁", "子层正文[CQ:forward,id=grandchild]")],
+        "grandchild": [_node("群友戊", "第三层正文")],
+    }
+    calls: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/get_forward_msg"
+        params = json.loads(request.content)
+        forward_id = params["message_id"]
+        assert params["id"] == forward_id
+        calls.append(forward_id)
+        return _ok({"messages": responses[forward_id]})
+
+    payload = _event("转发前[CQ:forward,id=root]转发后")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        connector = onebot.OneBotV11Connector(replace(CONFIG, forward_max_nodes=max_nodes), http=client)
+        envelope = connector.normalize_inbound(payload)
+        assert isinstance(envelope, InteractionEnvelope)
+        assert envelope.parts[0].text == "转发前[合并转发记录]转发后"
+        enriched = await connector.enrich_inbound_display(envelope, payload)
+
+    assert calls == ["root", "child"]
+    text = enriched.parts[0].text
+    assert text is not None
+    assert text.startswith("转发前[合并转发记录") and text.endswith("]转发后")
+    offsets = [text.index(line) for line in expected_lines]
+    assert offsets == sorted(offsets)
+    assert "[合并转发记录：已截断]" in text
+    assert all(line not in text for line in omitted)
+
+
+@pytest.mark.parametrize(
+    ("kind", "link_key", "fields", "url", "summary"),
+    [
+        (
+            "music", "jumpUrl", {"title": "纸桥", "artist": "示例乐队", "desc": "现场版"},
+            "https://music.163.com/song?id=42", "[网易云音乐《纸桥》 示例乐队 现场版]",
+        ),
+        (
+            "music", "url", {"name": "雨声", "singer": "示例歌手", "summary": "录音室版"},
+            "https://i.y.qq.com/v8/playsong.html?songmid=FakeSong", "[QQ音乐《雨声》 示例歌手 录音室版]",
+        ),
+        (
+            "news", "jumpUrl", {"title": "桥梁实验", "publisher": "示例公众号", "desc": "实验记录"},
+            "https://mp.weixin.qq.com/s/FakeArticle", "[公众号文章《桥梁实验》 示例公众号 实验记录]",
+        ),
+    ],
+    ids=["netease", "qq-music", "wechat-article"],
+)
+def test_cards_summarize_recognized_providers_and_ignore_host_lookalikes(
+    kind: str, link_key: str, fields: dict, url: str, summary: str,
+) -> None:
+    card = {"type": "json", "data": {"data": json.dumps({"meta": {kind: {**fields, link_key: url}}})}}
+    body = {"type": "text", "data": {"text": "正文"}}
+    parsed = parse_message([card, body])
+    assert parsed.text == parsed.display_text == f"{summary}正文"
+    assert parsed.parts == parsed.media_refs == []
+
+    link = urlsplit(url)
+    for unknown_url in (
+        f"https://{link.hostname}.other.invalid{link.path}",
+        f"https://{link.hostname}@other.invalid{link.path}",
+        f"https://other.invalid/?jump={url}",
+    ):
+        card["data"]["data"] = {"meta": {kind: {**fields, link_key: unknown_url}}}
+        parsed = parse_message([card, body])
+        assert parsed.text == parsed.display_text == "正文"
+
+
+@pytest.mark.parametrize("alias", ["jump_url", "url"])
+def test_news_link_alias_is_used_only_when_the_primary_link_is_missing(alias: str) -> None:
+    news = {"title": "桥梁实验", alias: "https://mp.weixin.qq.com/s/FakeArticle"}
+    card = {"type": "json", "data": {"data": {"meta": {"news": news}}}}
+    body = {"type": "text", "data": {"text": "正文"}}
+
+    parsed = parse_message([card, body])
+    assert parsed.text == parsed.display_text == "[公众号文章《桥梁实验》]正文"
+
+    news["jumpUrl"] = "https://other.invalid"
+    parsed = parse_message([card, body])
+    assert parsed.text == parsed.display_text == "正文"
+
+
+@pytest.mark.asyncio
+async def test_emoji_like_resolves_semantic_ids_and_limits_each_group_for_thirty_seconds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 100.0
+    monkeypatch.setattr(onebot, "time", SimpleNamespace(monotonic=lambda: now))
+    sent: list[dict] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/set_msg_emoji_like"
+        sent.append(json.loads(request.content))
+        return _ok({"result": True})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        connector = onebot.OneBotV11Connector(CONFIG, http=client)
+        for message_id, (emoji, emoji_id) in enumerate((("👍", "76"), ("❤️", "66"), ("😂", "63")), 701):
+            assert await connector.set_msg_emoji_like(str(message_id), emoji, group_id=GROUP_ID) == emoji_id
+
+        now = 129.999
+        with pytest.raises(ChannelError) as limited:
+            await connector.set_msg_emoji_like("704", "😮", group_id=GROUP_ID)
+        assert limited.value.kind is ChannelErrorKind.rate_limited
+        assert len(sent) == 3
+        assert await connector.set_msg_emoji_like("705", "😭", group_id="100200401") == "5"
+
+        now = 130.0
+        assert await connector.set_msg_emoji_like("704", "😮", group_id=GROUP_ID) == "109"
+        assert await connector.set_msg_emoji_like("706", "👏", group_id=GROUP_ID) == "99"
+
+    assert sent == [
+        {"message_id": message_id, "emoji_id": emoji_id, "set": True}
+        for message_id, emoji_id in [(701, "76"), (702, "66"), (703, "63"), (705, "5"), (704, "109"), (706, "99")]
+    ]
+
+
+@pytest.mark.parametrize(
+    ("text", "include_actions", "expected_paths"),
+    [
+        ("", True, ["/set_msg_emoji_like", "/send_poke"]),
+        ("收到", True, ["/send_group_msg", "/set_msg_emoji_like", "/send_poke"]),
+        ("", False, []),
+    ],
+    ids=["actions-only", "text-and-actions", "empty-turn"],
+)
+@pytest.mark.asyncio
+async def test_turn_delivery_sends_light_actions_even_without_text(
+    text: str, include_actions: bool, expected_paths: list[str],
+) -> None:
+    bodies: dict[str, dict] = {
+        "/send_group_msg": {"group_id": GROUP_ID, "message": [{"type": "text", "data": {"text": text}}]},
+        "/set_msg_emoji_like": {"message_id": 701, "emoji_id": "76", "set": True},
+        "/send_poke": {"group_id": GROUP_ID, "user_id": USER_ID},
+    }
+    paths: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        assert json.loads(request.content) == bodies[request.url.path]
+        return _ok({"message_id": 801} if request.url.path == "/send_group_msg" else {"result": True})
+
+    actions: list[LightInteractionAction] = []
+    if include_actions:
+        actions = [EmojiLikeAction(message_ref="701", emoji_id="👍"), PokeAction(target_user_ref=USER_ID)]
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        connector = onebot.OneBotV11Connector(CONFIG, http=client)
+        envelope = connector.normalize_inbound(_event("群聊消息"))
+        assert isinstance(envelope, InteractionEnvelope)
+        session = AsyncMock(spec=AsyncSession)
+        session.get.side_effect = [
+            Turn(window_id="window_phase1"),
+            Window(connector_window_ref=envelope.window_ref, archived=False),
+        ]
+        session.scalar.return_value = None
+        session.execute.return_value = Mock(
+            one_or_none=Mock(return_value=None), scalar_one_or_none=Mock(return_value=None),
+        )
+        bridge = InboundBridge(session, coordinator=object(), connector=connector, secret_box=object())
+        result = await bridge._deliver(
+            envelope=envelope, text=text, subject_id="subject_phase1", turn_id="turn_phase1", actions=actions,
+        )
+
+    assert paths == expected_paths
+    assert (result.parts_sent, result.parts_total, result.delivered) == (
+        int(include_actions), int(include_actions), include_actions,
+    )
+    if include_actions:
+        (operation,) = (
+            call.args[0] for call in session.add.call_args_list if isinstance(call.args[0], Operation)
+        )
+        assert operation.payload["delivered_actions"] == [
+            EmojiLikeAction(message_ref="701", emoji_id="76").model_dump(mode="json"),
+            PokeAction(target_user_ref=USER_ID, group_id=GROUP_ID).model_dump(mode="json"),
+        ]
+    else:
+        session.add.assert_not_called()

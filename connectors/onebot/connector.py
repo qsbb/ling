@@ -34,10 +34,13 @@ from ling.contracts.v1 import (
     ContactStatusEvent,
     DeliveryReceipt,
     DeliveryState,
+    EmojiLikeAction,
     InputPart,
     InteractionEnvelope,
+    LightInteractionAction,
     Modality,
     OutboundRecallState,
+    PokeAction,
     RecallEvent,
     RecallKind,
     RecallReceipt,
@@ -50,6 +53,7 @@ from ling.ports.channel import (
     OutboundMessage,
     RecallRequest,
     ReceiptQuery,
+    StickerCollection,
     delivery_text_digest,
     iter_outbound_attachments,
 )
@@ -108,6 +112,14 @@ EXPLICIT_MISSING_GRACE_SECONDS = 180.0
 # 平台明确说"消息不存在"的字样（NapCat 的 GetMsg 抛 `Error('消息不存在')`）。
 _MISSING_HINTS = ("消息不存在", "not found", "消息不存在或已撤回")
 
+_EMOJI_LIKE_IDS = {"👍": "76", "❤": "66", "😂": "63", "😮": "109", "😭": "5", "👏": "99"}
+_LIGHT_ACTION_WINDOW = 30.0
+_FORWARD_DEPTH = 2
+_FORWARD_TIMEOUT = 3.0
+_FORWARD_NODE_CHARS = 256
+_FORWARD_BLOCK_CHARS = 4000
+_GROUP_MEMBER_TTL = 600.0
+_GROUP_ROLES = frozenset({"owner", "admin", "member"})
 
 # 已知、且**按设计**不进入任何链路的 notice 类型（静默丢弃，不记日志）。
 #
@@ -204,9 +216,9 @@ class OneBotV11Connector(ChannelConnector):
         # 读接口上，等 15 秒的群名不如先显示「群 123」。
         self.group_name_timeout = 2.0
         self.group_name_cache_max = 512
-        self._mention_name_cache: OrderedDict[tuple[str, str], tuple[float, str | None]] = (
-            OrderedDict()
-        )
+        self._group_member_cache: OrderedDict[tuple[str, str], tuple[float, dict]] = OrderedDict()
+        self._group_member_inflight: dict[tuple[str, str], asyncio.Task[dict]] = {}
+        self._light_action_times: dict[tuple[str, str], deque[float]] = {}
 
         # 好友名/备注缓存：**一次 `get_friend_list` 拿全量**，不是逐个查。
         #
@@ -275,10 +287,33 @@ class OneBotV11Connector(ChannelConnector):
         # 按它去重或对账——平台侧凭据是响应里的 ``data.message_id``。
         mentions = list(getattr(message, "mentions", None) or [])
         reply_to = getattr(message, "reply_to", None)
+        if message.reply_target is not None:
+            mentions = list(dict.fromkeys([*mentions, *message.reply_target.at_user_refs]))
+            reply_to = message.reply_target.message_ref or reply_to
         # 语音段在**构造阶段**就确定（可能是 base64 内联，几 MB），之后
         # 两条发送路径（首次 / 去装饰重发）都用同一份：重算会读两次文件，
         # 也可能因为签名 URL 的 TTL 在两份里不同而对不上。
         voice_segments = await self._voice_segments_for(message)
+        group_id = self._target_id(message.window_ref) if message.is_group else None
+        if message.actions and not (message.text or message.media_refs or voice_segments):
+            completed, errors = await self._send_light_actions(message, group_id=group_id)
+            if not completed and errors:
+                raise next((exc for exc in errors if exc.kind is ChannelErrorKind.uncertain), errors[0])
+            state = DeliveryState.delivered
+            if errors:
+                state = (
+                    DeliveryState.uncertain if any(e.kind is ChannelErrorKind.uncertain for e in errors)
+                    else DeliveryState.failed
+                )
+            return DeliveryReceipt(
+                receipt_id=new_id("rcpt"),
+                operation_id=message.operation_id,
+                channel=self.connector_id,
+                state=state,
+                observed_at=_now(),
+                detail="；".join(error.message for error in errors) or None,
+                actions=completed,
+            )
         dropped_reply: str | None = None
         if reply_to and self._known_message_set and str(reply_to) not in self._known_message_set:
             # 只丢**引用段**，不丢正文、也不丢 @：引用是装饰，正文才是话本身。
@@ -326,25 +361,14 @@ class OneBotV11Connector(ChannelConnector):
             )
             data = await self._call(action, params)
 
-        # 拍一拍：**独立动作**，不是消息段。发完再拍。
-        #
-        # 失败只记日志、不影响已经送达的正文——拍一拍是"轻"的表达，
-        # 因为它失败就把整条回复做成失败，是本末倒置。
-        for target in list(getattr(message, "poke_targets", None) or []):
-            try:
-                poke: dict = {"user_id": str(target)}
-                if message.is_group:
-                    poke["group_id"] = self._target_id(message.window_ref)
-                await self._call("send_poke", poke)
-            except Exception as exc:  # noqa: BLE001 - 轻动作失败不致命
-                logger.warning("拍一拍失败（user=%s）：%s", target, type(exc).__name__)
+        completed, action_errors = await self._send_light_actions(message, group_id=group_id)
 
         platform_message_id = None
         if isinstance(data, dict):
             mid = data.get("message_id")
             if mid is not None:
                 platform_message_id = str(mid)
-        notes = []
+        notes = [error.message for error in action_errors]
         if degraded:
             # 降级重发过就如实写进回执：事后对账时能看出"这条为什么少了引用"。
             notes.append(f"已去掉引用/@ 重发（平台拒收装饰段：{degraded}）")
@@ -366,7 +390,87 @@ class OneBotV11Connector(ChannelConnector):
             platform_message_id=platform_message_id,
             observed_at=_now(),
             detail="；".join(notes) if notes else None,
+            actions=completed,
         )
+
+    def _reserve_light_action(self, kind: str, group_id: str | None, limit: int) -> None:
+        if group_id is None:
+            return
+        now = time.monotonic()
+        cutoff = now - _LIGHT_ACTION_WINDOW
+        for key, times in list(self._light_action_times.items()):
+            if times[-1] <= cutoff:
+                del self._light_action_times[key]
+        times = self._light_action_times.setdefault((kind, group_id), deque())
+        while times and times[0] <= cutoff:
+            times.popleft()
+        if len(times) >= limit:
+            raise ChannelError(ChannelErrorKind.rate_limited, f"群内{kind}频率已达上限")
+        # 在网络调用前占位，保证并行请求和超时也遵守限额。
+        times.append(now)
+
+    async def set_msg_emoji_like(
+        self, message_id: str, emoji_id: str | int, *, group_id: str | None = None,
+    ) -> str:
+        """执行贴表情并返回实际使用的平台表情 ID。"""
+        if not self._config.emoji_like_enabled:
+            raise ChannelError(ChannelErrorKind.unsupported, "贴表情回应已关闭")
+        token = str(emoji_id).strip().replace("\ufe0f", "")
+        resolved = _EMOJI_LIKE_IDS.get(token, token)
+        if not resolved.isascii() or not resolved.isdigit():
+            raise ChannelError(ChannelErrorKind.rejected, "不支持该表情，请使用已知表情或数字 ID")
+        try:
+            platform_id = int(message_id)
+        except ValueError as exc:
+            raise ChannelError(ChannelErrorKind.rejected, "消息 ID 无效") from exc
+        self._reserve_light_action("贴表情", group_id, 3)
+        data = await self._call(
+            "set_msg_emoji_like", {"message_id": platform_id, "emoji_id": resolved, "set": True},
+        )
+        if isinstance(data, dict) and data.get("result") is False:
+            raise ChannelError(ChannelErrorKind.rejected, "平台拒绝贴表情回应")
+        return resolved
+
+    async def _send_light_actions(
+        self, message: OutboundMessage, *, group_id: str | None,
+    ) -> tuple[list[LightInteractionAction], list[ChannelError]]:
+        actions = [
+            *message.actions,
+            *(PokeAction(target_user_ref=target) for target in message.poke_targets),
+        ]
+        completed: list[LightInteractionAction] = []
+        errors: list[ChannelError] = []
+        seen: set[tuple[str, str, str | None]] = set()
+        for action in actions:
+            key: tuple[str, str, str | None]
+            if isinstance(action, EmojiLikeAction):
+                key = ("emoji", action.message_ref, action.emoji_id)
+            else:
+                key = ("poke", action.target_user_ref, action.group_id or group_id)
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                if isinstance(action, EmojiLikeAction):
+                    emoji_id = await self.set_msg_emoji_like(
+                        action.message_ref, action.emoji_id, group_id=group_id,
+                    )
+                    completed.append(action.model_copy(update={"emoji_id": emoji_id}))
+                else:
+                    target = action.target_user_ref
+                    if action.group_id is not None and action.group_id != group_id:
+                        raise ChannelError(ChannelErrorKind.rejected, "戳一戳目标不在当前群聊")
+                    if group_id is None and target != self._target_id(message.window_ref):
+                        raise ChannelError(ChannelErrorKind.rejected, "戳一戳目标不在当前私聊")
+                    self._reserve_light_action("戳一戳", group_id, 1)
+                    params = {"user_id": target}
+                    if group_id is not None:
+                        params["group_id"] = group_id
+                    await self._call("send_poke", params)
+                    completed.append(action.model_copy(update={"group_id": group_id}))
+            except ChannelError as exc:
+                errors.append(exc)
+        return completed, errors
 
     async def send_voice(
         self,
@@ -1278,6 +1382,12 @@ class OneBotV11Connector(ChannelConnector):
                 return recall  # 类型故意与信封不同：它不是一条消息
 
             notice_type = str(payload.get("notice_type") or "")
+            if notice_type == "notify" and payload.get("sub_type") == "poke":
+                return self._normalize_poke(payload)
+            if notice_type in {"group_admin", "group_card", "group_decrease"}:
+                self._group_member_cache.pop(
+                    (str(payload.get("group_id") or ""), str(payload.get("user_id") or "")), None,
+                )
             if notice_type in {"group_decrease", "group_increase"}:
                 contact = self._contact_change_from_notice(payload)
                 if contact is not None:
@@ -1334,12 +1444,14 @@ class OneBotV11Connector(ChannelConnector):
         # 本次称呼（card 优先）与昵称（人级）分开带走：显示用前者，
         # 落库更新 `subjects.display_name` 只用后者。
         sender_name, sender_nickname = _sender_fields(payload)
+        sender = payload.get("sender")
         return InteractionEnvelope(
             connector_instance=self.instance_id,
             external_event_id=external_event_id,
             account_ref=user_id,
             sender_name=sender_name,
             sender_nickname=sender_nickname,
+            sender_role=_group_role(sender) if is_group and isinstance(sender, dict) else None,
             window_ref=window_ref_for(
                 is_group=is_group,
                 target_id=group_id if is_group else user_id,
@@ -1363,6 +1475,40 @@ class OneBotV11Connector(ChannelConnector):
             mentions_actor=parsed.mentions_self,
         )
 
+    def _normalize_poke(self, payload: dict) -> InteractionEnvelope:
+        self_id = str(self._config.self_id or payload.get("self_id") or "")
+        user = str(payload.get("user_id") or "")
+        target = str(payload.get("target_id") or "")
+        group_id = str(payload.get("group_id") or "")
+        addressed = target == self_id
+        if (
+            not self_id or not user or not target or user == self_id
+            or not (addressed or (group_id and self._config.poke_bystander_enabled))
+        ):
+            raise ChannelError(ChannelErrorKind.ignored, "notice:notify:poke")
+        observed_at = _from_ts(payload.get("time"))
+        sender_name, sender_nickname = _sender_fields(payload)
+        return InteractionEnvelope(
+            connector_instance=self.instance_id,
+            external_event_id=(
+                f"poke:{self_id}:{group_id}:{user}:{target}:{observed_at.timestamp():.0f}"
+                if observed_at else new_id("obe")
+            ),
+            account_ref=user,
+            sender_name=sender_name,
+            sender_nickname=sender_nickname,
+            window_ref=window_ref_for(
+                is_group=bool(group_id), target_id=group_id or user, instance_id=self.instance_id,
+            ),
+            occurred_at=observed_at,
+            received_at=datetime.now(UTC),
+            mentions_actor=addressed,
+            parts=[InputPart(
+                modality=Modality.text,
+                text="[戳一戳：对方戳了你]" if addressed else f"[戳一戳：群友戳了另一位群友 {target}]",
+            )],
+        )
+
     def _parse_inbound_message(self, payload: dict) -> tuple[object, ParsedMessage]:
         self_id = str(self._config.self_id or payload.get("self_id") or "").strip()
         message = payload.get("message")
@@ -1380,45 +1526,174 @@ class OneBotV11Connector(ChannelConnector):
                 return raw, raw_parsed
         return message, parsed
 
+    def sticker_collection(self, payload: dict) -> StickerCollection | None:
+        config = self._config
+        if (
+            config.sticker_collect_mode not in {"review", "auto"}
+            or payload.get("post_type") != "message"
+            or payload.get("message_type") != "group"
+        ):
+            return None
+        group_id = str(payload.get("group_id") or "")
+        self_id = str(payload.get("self_id") or config.self_id or "")
+        if not group_id or (self_id and str(payload.get("user_id") or "") == self_id):
+            return None
+        raw_groups = config.sticker_group_whitelist
+        groups = raw_groups.split(",") if isinstance(raw_groups, str) else raw_groups
+        if group_id not in {str(group).strip() for group in groups}:
+            return None
+        _, parsed = self._parse_inbound_message(payload)
+        if not parsed.sticker_refs:
+            return None
+        return StickerCollection(
+            group_id=group_id,
+            refs=tuple(dict.fromkeys(parsed.sticker_refs)),
+            mode=config.sticker_collect_mode,
+            min_seen=max(1, config.sticker_min_seen),
+            daily_quota=config.sticker_daily_quota,
+        )
+
     async def enrich_inbound_display(
         self, envelope: InteractionEnvelope, payload: dict
     ) -> InteractionEnvelope:
-        if payload.get("message_type") != "group":
-            return envelope
-        group_id = str(payload.get("group_id") or "")
+        is_poke = payload.get("post_type") == "notice" and payload.get("sub_type") == "poke"
+        is_group = payload.get("message_type") == "group" or (is_poke and payload.get("group_id"))
+        group_id = str(payload.get("group_id") or "") if is_group else ""
         source, parsed = self._parse_inbound_message(payload)
         accounts = list(dict.fromkeys(qq for qq in parsed.mention_ids if qq.isascii() and qq.isdigit()))[:8]
-        if not group_id or not accounts:
-            return envelope
-        names = await asyncio.gather(*(self._mention_name(group_id, qq) for qq in accounts))
-        resolved = {qq: name for qq, name in zip(accounts, names, strict=True) if name is not None}
-        if not resolved:
-            return envelope
-        self_id = str(self._config.self_id or payload.get("self_id") or "").strip()
-        named = parse_message(source, self_id=self_id, mention_names=resolved)
-        return envelope.model_copy(update={"display_text": named.display_text})
+        sender_id = envelope.account_ref or ""
+        sender = payload.get("sender")
+        sender = sender if isinstance(sender, dict) else {}
+        lookup_sender = (
+            sender_id.isascii() and sender_id.isdigit()
+            and ("card" not in sender or not envelope.sender_nickname or not envelope.sender_role)
+        )
+        updates: dict = {}
+        names: dict[str, str] = {}
+        if group_id:
+            lookups = list(dict.fromkeys([*accounts, *([sender_id] if lookup_sender else [])]))
+            results = await asyncio.gather(*(self._group_member_info(group_id, qq) for qq in lookups))
+            members = dict(zip(lookups, results, strict=True))
+            for qq in accounts:
+                member = members[qq]
+                name = _clean_name(member.get("card")) or _clean_name(member.get("nickname"))
+                if name:
+                    names[qq] = name
+            if lookup_sender:
+                member = members[sender_id]
+                nickname = envelope.sender_nickname or _clean_name(member.get("nickname"))
+                card = _clean_name(sender.get("card") if "card" in sender else member.get("card"))
+                updates.update(
+                    sender_name=card or nickname or envelope.sender_name,
+                    sender_nickname=nickname,
+                    sender_role=envelope.sender_role or _group_role(member),
+                )
+        forwards = []
+        if parsed.forward_ids and self._config.forward_parse_enabled:
+            forwards = await self._expand_forwards(parsed.forward_ids)
+        if forwards or names:
+            self_id = str(self._config.self_id or payload.get("self_id") or "").strip()
+            named = parse_message(
+                source, self_id=self_id, mention_names=names, forward_texts=iter(forwards),
+            )
+            if named.mention_ids:
+                updates["display_text"] = named.display_text
+            if forwards:
+                # 点名的名字仅用于展示，模型正文继续使用原有账号表记。
+                text = parse_message(source, self_id=self_id, forward_texts=iter(forwards)).text if names else named.text
+                updates["parts"] = [InputPart(modality=Modality.text, text=text), *envelope.parts[1:]]
+        return envelope.model_copy(update=updates) if updates else envelope
 
-    async def _mention_name(self, group_id: str, account: str) -> str | None:
+    async def _group_member_info(self, group_id: str, account: str) -> dict:
         key = (group_id, account)
-        cached = self._mention_name_cache.get(key)
+        cached = self._group_member_cache.get(key)
         if cached is not None and time.monotonic() < cached[0]:
-            self._mention_name_cache.move_to_end(key)
+            self._group_member_cache.move_to_end(key)
             return cached[1]
-        name = None
+        task = self._group_member_inflight.get(key)
+        if task is None:
+            task = asyncio.create_task(self._load_group_member_info(group_id, account))
+            self._group_member_inflight[key] = task
+        return await asyncio.shield(task)
+
+    async def _load_group_member_info(self, group_id: str, account: str) -> dict:
+        key = (group_id, account)
+        member = {}
         try:
             data = await asyncio.wait_for(
-                self._call("get_group_member_info", {"group_id": group_id, "user_id": account}),
+                self._call("get_group_member_info", {"group_id": group_id, "user_id": account, "no_cache": True}),
                 timeout=1.0,
             )
             if isinstance(data, dict):
-                name = _clean_name(data.get("card")) or _clean_name(data.get("nickname"))
+                member = {key: data.get(key) for key in ("card", "nickname", "role")}
         except (ChannelError, TimeoutError):
             pass
-        self._mention_name_cache[key] = (time.monotonic() + (300 if name else 30), name)
-        self._mention_name_cache.move_to_end(key)
-        if len(self._mention_name_cache) > 1024:
-            self._mention_name_cache.popitem(last=False)
-        return name
+        finally:
+            self._group_member_inflight.pop(key, None)
+        self._group_member_cache[key] = (
+            time.monotonic() + (_GROUP_MEMBER_TTL if member else 30), member,
+        )
+        self._group_member_cache.move_to_end(key)
+        if len(self._group_member_cache) > 1024:
+            self._group_member_cache.popitem(last=False)
+        return member
+
+    async def _expand_forwards(self, forward_ids: list[str]) -> list[str]:
+        remaining = self._config.forward_max_nodes
+        remaining_calls = remaining
+        deadline = time.monotonic() + _FORWARD_TIMEOUT
+
+        async def expand(forward_id: str, depth: int, parents: frozenset[str]) -> str:
+            nonlocal remaining, remaining_calls
+            if depth > _FORWARD_DEPTH or remaining <= 0 or remaining_calls <= 0 or forward_id in parents:
+                return "[合并转发记录：已截断]"
+            timeout = deadline - time.monotonic()
+            if timeout <= 0:
+                return "[合并转发记录：读取超时]"
+            remaining_calls -= 1
+            try:
+                data = await asyncio.wait_for(
+                    self._call("get_forward_msg", {"id": forward_id, "message_id": forward_id}),
+                    timeout=timeout,
+                )
+            except (ChannelError, TimeoutError):
+                return "[合并转发记录：暂不可读取]"
+            nodes = data
+            if isinstance(data, dict):
+                nodes = data.get("messages", data.get("message"))
+            if not isinstance(nodes, list):
+                return "[合并转发记录：暂不可读取]"
+            lines = []
+            for node in nodes:
+                if remaining <= 0:
+                    lines.append("…（已截断）")
+                    break
+                remaining -= 1
+                if not isinstance(node, dict):
+                    continue
+                if node.get("type") == "node" and isinstance(node.get("data"), dict):
+                    node = node["data"]
+                content = node.get("message") or node.get("content") or node.get("raw_message")
+                parsed = parse_message(content)
+                nested = [
+                    await expand(child, depth + 1, parents | {forward_id})
+                    for child in parsed.forward_ids[:self._config.forward_max_nodes]
+                ]
+                body = " ".join(parsed.text.split())
+                if len(body) > _FORWARD_NODE_CHARS:
+                    body = body[:_FORWARD_NODE_CHARS] + "…"
+                name, _ = _sender_fields(node)
+                name = name or _clean_name(node.get("nickname")) or _clean_name(node.get("name")) or "群友"
+                lines.append(f"{name}：{body or '（无正文）'}")
+                lines.extend(nested)
+            if not lines:
+                return f"[合并转发记录(共{len(nodes)}条)]"
+            block = f"[合并转发记录(共{len(nodes)}条):\n" + "\n".join(lines)
+            if len(block) > _FORWARD_BLOCK_CHARS:
+                block = block[:_FORWARD_BLOCK_CHARS] + "\n…（已截断）"
+            return block + "\n]"
+
+        return [await expand(forward_id, 1, frozenset()) for forward_id in forward_ids]
 
     async def fetch_media(self, media_ref: str) -> tuple[bytes, str]:
         """下载媒体。OneBot 的图片/语音给的是 http(s) url 或本地 file 路径。
@@ -1560,6 +1835,7 @@ class OneBotV11Connector(ChannelConnector):
             # 见下面 ``send`` 里对 ``poke_targets`` 的处理——**真的会发**，
             # 所以这里如实声明 True，提示词才会把 ``[poke:…]`` 列给她。
             supports_poke=True,
+            supports_emoji_like=self._config.emoji_like_enabled,
             max_text_length=self._config.max_text_length,
             receipt_reliability="best_effort",
             enabled=bool(self._config.api_base),
@@ -1845,6 +2121,11 @@ def _sender_fields(payload: dict) -> tuple[str | None, str | None]:
     card = _clean_name(sender.get("card"))
     nickname = _clean_name(sender.get("nickname"))
     return (card or nickname), nickname
+
+
+def _group_role(member: dict) -> str | None:
+    role = member.get("role")
+    return role if isinstance(role, str) and role in _GROUP_ROLES else None
 
 
 def _clean_name(value: object) -> str | None:

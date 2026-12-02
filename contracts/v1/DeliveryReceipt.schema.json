@@ -11,11 +11,75 @@
       ],
       "title": "DeliveryState",
       "type": "string"
+    },
+    "EmojiLikeAction": {
+      "additionalProperties": false,
+      "properties": {
+        "emoji_id": {
+          "title": "Emoji Id",
+          "type": "string"
+        },
+        "emoji_label": {
+          "default": "",
+          "title": "Emoji Label",
+          "type": "string"
+        },
+        "message_ref": {
+          "title": "Message Ref",
+          "type": "string"
+        }
+      },
+      "required": [
+        "message_ref",
+        "emoji_id"
+      ],
+      "title": "EmojiLikeAction",
+      "type": "object"
+    },
+    "PokeAction": {
+      "additionalProperties": false,
+      "properties": {
+        "group_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Group Id"
+        },
+        "target_user_ref": {
+          "title": "Target User Ref",
+          "type": "string"
+        }
+      },
+      "required": [
+        "target_user_ref"
+      ],
+      "title": "PokeAction",
+      "type": "object"
     }
   },
   "$id": "https://ling.local/contracts/v1/DeliveryReceipt.schema.json",
   "additionalProperties": false,
   "properties": {
+    "actions": {
+      "items": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/EmojiLikeAction"
+          },
+          {
+            "$ref": "#/$defs/PokeAction"
+          }
+        ]
+      },
+      "title": "Actions",
+      "type": "array"
+    },
     "channel": {
       "maxLength": 128,
       "minLength": 1,

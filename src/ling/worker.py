@@ -32,15 +32,15 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from sqlalchemy import select, update
 
 from ling.capabilities.external_plugins_service import PLUGIN_COMPLETED_TOPIC
 from ling.config import get_settings, warn_deprecated_env
-from ling.contracts.v1 import CapabilityDescriptor
+from ling.contracts.v1 import CapabilityDescriptor, LightInteractionAction, ReplyTarget
 from ling.domains.media.errors import MediaRefError
-from ling.domains.media.jobs import MEDIA_READ_TOPIC
+from ling.domains.media.jobs import MEDIA_READ_TOPIC, STICKER_TAG_TOPIC
 from ling.infra.db import dispose_engine, init_engine, session_scope
 from ling.infra.models import OutboxEvent, Turn, utcnow
 from ling.kernel.visibility import (
@@ -1368,6 +1368,43 @@ async def handle_media_video_read(payload: dict) -> None:
     )
 
 
+@handler(STICKER_TAG_TOPIC)
+async def handle_sticker_tag(payload: dict) -> None:
+    from ling.domains.media.describe import MediaDescriber
+    from ling.domains.media.jobs import run_sticker_tag_job
+    from ling.domains.media.service import MediaEvidenceService
+    from ling.domains.media.stickers import StickerTags
+    from ling.infra.security import SecretBox
+    from ling.settings.service import ConfigService
+
+    router = _MEMORY_ROUTER
+    if router is None:
+        raise RuntimeError("群表情打标的模型路由未就绪")
+    settings = get_settings()
+
+    async def unused_fetch(_: str) -> tuple[bytes, str]:
+        raise ValueError("群表情打标只读取已保存的图片")
+
+    async def classify(data: bytes, mime: str) -> StickerTags:
+        async with session_scope() as session:
+            describer = MediaDescriber(
+                service=MediaEvidenceService(session, actor_id=settings.actor_id),
+                fetch_media=unused_fetch,
+                router=router,
+                config_reader=ConfigService(
+                    session, SecretBox(settings), test_mode_default=settings.test_mode,
+                    persona_id=settings.persona_id,
+                ),
+            )
+            # 短于 outbox 租约，避免模型调用仍在进行时被另一 worker 认领。
+            async with asyncio.timeout(90):
+                return await describer.classify_sticker_tags(data, mime)
+
+    await run_sticker_tag_job(
+        settings.data_dir, payload["candidate_id"], mode=payload["mode"], classify=classify,
+    )
+
+
 async def _build_video_describer(call_id: str) -> tuple[object | None, Callable[[], Awaitable[None]]]:
     """造一个 `MediaDescriber` + 一个 close 函数。
     ## 为什么单独抽出来、还要回一个 close
@@ -2089,7 +2126,7 @@ async def _deliver_deferred_fallback(*, window_id: str, subject_id: str) -> bool
 
 
 async def _media_worker_loop(stop: asyncio.Event, *, poll_seconds: float = 2.0) -> None:
-    """媒体 worker 的**循环本体**：只认 `media.video.read`，并发固定为 1。
+    """媒体 worker 的**循环本体**，转发视频读取和表情打标，并发固定为 1。
 
     ## 为什么把循环与"进程入口"拆开
 
@@ -2112,15 +2149,17 @@ async def _media_worker_loop(stop: asyncio.Event, *, poll_seconds: float = 2.0) 
     `media.read.cleanup` 按 `model_started_at` 分两路收敛（见
     `expire_overdue_jobs`）。所以这个循环**不需要**自己的恢复逻辑。
     """
-    from ling.domains.media.jobs import MEDIA_READ_TOPIC as _TOPIC
-
     while not stop.is_set():
         try:
             # 回收过期 outbox 租约：上一次崩溃留下的 in_flight 事件要能被放回。
             # 主循环也会回收，但媒体 worker 不能依赖它——两边的轮询节奏不同，
             # 而这条事件只由媒体 worker 消费。
             await reclaim_expired_outbox_leases()
-            count = await drain_outbox(limit=1, only_topic=_TOPIC)
+            count = 0
+            for topic in (MEDIA_READ_TOPIC, STICKER_TAG_TOPIC):
+                if stop.is_set():
+                    break
+                count += await drain_outbox(limit=1, only_topic=topic)
             if count:
                 logger.info("媒体 outbox 处理 %d 条", count)
         except asyncio.CancelledError:
@@ -2796,7 +2835,11 @@ async def _reply_in_group_window(  # noqa: ANN001
     reply_text = ""
     state = "unknown"
     expression: dict | None = None
+    actions: list[LightInteractionAction] = []
+    reply_target: ReplyTarget | None = None
     failure = ""
+    from ling.kernel.marker_stream import read_light_interactions
+
     while True:
         try:
             event = await asyncio.wait_for(queue.get(), timeout=180.0)
@@ -2811,6 +2854,7 @@ async def _reply_in_group_window(  # noqa: ANN001
             message = data.get("message") or {}
             reply_text = str(message.get("text") or "")
             expression = data.get("expression") or expression
+            actions, reply_target = read_light_interactions(data)
             if name == "turn.failed":
                 # 与入站桥同一段说明（`describe_turn_failure`）：``ModelError``
                 # 那条路不填 ``detail``，只读 detail 会让日志只剩
@@ -2846,10 +2890,12 @@ async def _reply_in_group_window(  # noqa: ANN001
             window_ref=window.platform_reference,
             subject_id=subject_id,
             is_group=is_group_visibility(window.visibility),
+            **cast(Any, {"actions": actions} if actions else {}),
+            **cast(Any, {"reply_target": reply_target} if reply_target else {}),
         )
         return delivered, "" if delivered else "语音投递未确认"
     reply_text = reply_text.strip()
-    if not reply_text:
+    if not reply_text and not actions:
         # 失败原因要回到调用方：它会被写成"她没开口"的理由，
         # 只留 ``state=`` 等于把可执行的线索丢掉。
         why = f"state={state}" + (f"，{failure}" if failure else "")
@@ -2923,6 +2969,8 @@ async def _reply_in_group_window(  # noqa: ANN001
         max_group_parts=budget,
         legacy_group_plan=speech is not None,
     )
+    if not parts and actions:
+        parts = [""]
     if not parts:
         return False, "回复文本为空"
 
@@ -2953,6 +3001,8 @@ async def _reply_in_group_window(  # noqa: ANN001
                 mentions=mentions,
                 reply_to=reply_to,
                 part=part,
+                **cast(Any, {"actions": actions} if actions else {}),
+                **cast(Any, {"reply_target": reply_target} if reply_target else {}),
             )
             if not ok:
                 return False, "语音投递失败（降级文字也没发出去）"
@@ -2970,6 +3020,8 @@ async def _reply_in_group_window(  # noqa: ANN001
                     mentions=mentions,
                     reply_to=reply_to,
                     poke_targets=list(part_expression.get("poke") or []),
+                    actions=actions if index == 1 else [],
+                    reply_target=reply_target if index == 1 else None,
                 ),
                 actor_id=settings.actor_id,
                 subject_id=subject_id,
@@ -3314,6 +3366,8 @@ async def _deliver_speech_reply(
     mentions: list[str],
     reply_to: str | None,
     part: str,
+    actions: list[LightInteractionAction] | None = None,
+    reply_target: ReplyTarget | None = None,
 ) -> bool:
     """首段的语音裁决。返回"这一段是否算送达"。
 
@@ -3368,6 +3422,8 @@ async def _deliver_speech_reply(
             is_group=is_group,
             reply_to=reply_to,
             mentions=tuple(mentions),
+            actions=tuple(actions or ()),
+            reply_target=reply_target,
         ),
         outcome=outcome,
         intent=speech.intent,
@@ -6759,7 +6815,7 @@ PERIODIC_JOBS: tuple[PeriodicJob, ...] = (
 
 #: 普通 worker **不认领**的 topic：它们慢（分钟级），放进串行循环会把整条
 #: 队列堵死。每一个都必须有专用 worker 消费，否则事件会永远 pending。
-MEDIA_EXCLUDED_FROM_MAIN_WORKER: frozenset[str] = frozenset({"media.video.read"})
+MEDIA_EXCLUDED_FROM_MAIN_WORKER: frozenset[str] = frozenset({MEDIA_READ_TOPIC, STICKER_TAG_TOPIC})
 
 # 由 outbox 投递的 topic（不是周期任务，是事件驱动）。
 # `schedule.*` / `dream.*` / `sleep.*` 由 `life.schedule` 在到期边界投递，
@@ -6795,7 +6851,8 @@ OUTBOX_TOPICS: frozenset[str] = frozenset({
     # 视频后台取证（裁决 §3.3）。由入口端点同事务投递，**由专用媒体 worker
     # 消费**：普通 worker 在 `run_forever` 里用 `exclude_topics` 排除它，
     # 否则一条慢视频会把撤回/摘要/日程全堵在后面。
-    "media.video.read",
+    MEDIA_READ_TOPIC,
+    STICKER_TAG_TOPIC,
 })
 
 # **只保留手工触发**的 handler。注册它们不是为了自动跑，而是为了：

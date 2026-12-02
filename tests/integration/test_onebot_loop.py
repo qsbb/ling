@@ -451,7 +451,8 @@ async def test_group_mention_uses_event_self_id_and_stores_card(logged_in: TestE
         ))
         assert plain.json()["decision"] == "deferred_attention", plain.text
 
-    assert lookups == [{"group_id": GROUP, "user_id": "10001"}]
+    assert {item["user_id"] for item in lookups} == {"10001", "20002"}
+    assert all(item["group_id"] == GROUP and item["no_cache"] is True for item in lookups)
     async with session_scope() as session:
         texts = set((await session.scalars(select(Message.text).where(Message.role == "user"))).all())
     assert {"@小溪你好", "@小溪", "@10001你好"} <= texts

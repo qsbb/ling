@@ -340,6 +340,7 @@ class InteractionEnvelope(StrictModel):
         default=None,
         description="发送者昵称（人级、跨群稳定）；缺省时落库退回使用 sender_name",
     )
+    sender_role: str | None = None
     device_ref: IdStr | None = Field(
         default=None, description="保留位：目前没有设备概念，读它永远得到 None"
     )
@@ -1050,6 +1051,7 @@ class CapabilityDescriptor(StrictModel):
     # 能力声明必须由**知道实情的连接器**显式给出：只有真正实现了 poke 的渠道
     # 才有资格写 `True`。同一条原则见上面的 `supports_recall`（默认也是 False）。
     supports_poke: bool = False
+    supports_emoji_like: bool = False
     max_text_length: int = Field(default=4096, ge=1)
     receipt_reliability: Literal["none", "best_effort", "confirmed"] = "best_effort"
     enabled: bool = False
@@ -1085,6 +1087,25 @@ class OperationResult(StrictModel):
     error_code: ErrorCode | None = None
 
 
+class EmojiLikeAction(StrictModel):
+    message_ref: str
+    emoji_id: str
+    emoji_label: str = ""
+
+
+class PokeAction(StrictModel):
+    target_user_ref: str
+    group_id: str | None = None
+
+
+LightInteractionAction = EmojiLikeAction | PokeAction
+
+
+class ReplyTarget(StrictModel):
+    message_ref: str | None = None
+    at_user_refs: list[str] = Field(default_factory=list)
+
+
 class DeliveryReceipt(StrictModel):
     schema_version: Literal["v1"] = SCHEMA_VERSION
     receipt_id: IdStr
@@ -1094,6 +1115,7 @@ class DeliveryReceipt(StrictModel):
     platform_message_id: IdStr | None = None
     observed_at: datetime
     detail: str | None = None
+    actions: list[LightInteractionAction] = Field(default_factory=list)
 
 
 class MemoryProposal(StrictModel):
@@ -2152,6 +2174,10 @@ __all__ = [
     "ContextContribution",
     "DayIntentSummary",
     "DeliveryReceipt",
+    "EmojiLikeAction",
+    "LightInteractionAction",
+    "PokeAction",
+    "ReplyTarget",
     "DeliveryState",
     "DreamCard",
     "ErrorBody",

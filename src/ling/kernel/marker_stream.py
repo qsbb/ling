@@ -1,4 +1,4 @@
-"""标记"半截"的**共用**判定 + 流式出口的合并过滤（`<<看视频 …>>` / `<<撤回 …>>`）。
+"""尖括号标记的流式过滤、轻互动解析，以及方括号标签过滤。
 
 ## 为什么这个常量必须在 kernel，而不是任何一个 domain
 
@@ -35,8 +35,14 @@ from __future__ import annotations
 
 import re
 
+from pydantic import TypeAdapter
+
+from ling.contracts.v1 import EmojiLikeAction, LightInteractionAction, PokeAction, ReplyTarget
+
 __all__ = [
     "PENDING_MARKER_RE",
+    "extract_light_interactions",
+    "read_light_interactions",
     "strip_all_markers",
     "strip_bracket_tags",
     "strip_context_bracket_tags",
@@ -63,38 +69,76 @@ __all__ = [
 #:
 #: ``[^<>\n]*``：中间允许短号/空格/排版，但不跨行——标记是单行的，
 #: 跨行的"半截"更可能是正常正文。
-PENDING_MARKER_RE = re.compile(r"<<\s*(?:(?:撤|看)[^<>\n]*)?>?$")
+_LIGHT_VERBS = ("贴表情", "戳", "引用")
+_LIGHT_VERB_RE = "|".join(_LIGHT_VERBS)
+_LIGHT_PREFIX_RE = "|".join(
+    sorted({verb[:i] for verb in _LIGHT_VERBS for i in range(1, len(verb))})
+)
+_LIGHT_CLOSED_RE = re.compile(rf"<<[ \t]*({_LIGHT_VERB_RE})(?=[ \t>])([^<>\r\n]*)>>")
+_LIGHT_PENDING_RE = re.compile(
+    rf"<<[ \t]*(?:(?:{_LIGHT_VERB_RE})(?:[ \t][^<>\r\n]*)?|{_LIGHT_PREFIX_RE})>?\Z"
+)
+PENDING_MARKER_RE = re.compile(r"<<[ \t]*(?:(?:撤|看)[^<>\r\n]*)?>?\Z")
+_MESSAGE_REF_RE = re.compile(r"m[\w-]{1,63}", re.ASCII)
+_USER_REF_RE = re.compile(r"u[\w-]{1,63}", re.ASCII)
+_ACTIONS_ADAPTER = TypeAdapter(list[LightInteractionAction])
+
+
+def read_light_interactions(data: dict) -> tuple[list[LightInteractionAction], ReplyTarget | None]:
+    actions = _ACTIONS_ADAPTER.validate_python(data.get("actions") or [])
+    target = data.get("reply_target")
+    return actions, ReplyTarget.model_validate(target) if target is not None else None
+
+
+def _strip_light_markers(text: str) -> str:
+    return _LIGHT_PENDING_RE.sub("", _LIGHT_CLOSED_RE.sub("", text))
+
+
+def extract_light_interactions(
+    text: str,
+) -> tuple[str, list[LightInteractionAction], ReplyTarget | None]:
+    """提取完整动作及首个引用。目标与能力由回合收尾校验。"""
+    actions: list[LightInteractionAction] = []
+    reply_target = None
+    for match in _LIGHT_CLOSED_RE.finditer(text):
+        verb, args = match.group(1), match.group(2).split()
+        if verb == "贴表情" and len(args) == 2 and _MESSAGE_REF_RE.fullmatch(args[0]):
+            emoji = args[1]
+            if len(emoji) <= 32:
+                actions.append(EmojiLikeAction(
+                    message_ref=args[0], emoji_id=emoji,
+                    emoji_label="" if emoji.isascii() and emoji.isdigit() else emoji,
+                ))
+        elif verb == "戳" and len(args) == 1 and _USER_REF_RE.fullmatch(args[0]):
+            actions.append(PokeAction(target_user_ref=args[0]))
+        elif (
+            verb == "引用" and reply_target is None
+            and len(args) == 1 and _MESSAGE_REF_RE.fullmatch(args[0])
+        ):
+            reply_target = ReplyTarget(message_ref=args[0])
+    return _strip_light_markers(text), actions, reply_target
 
 
 def stream_safe_all(text: str) -> tuple[str, str]:
-    """流式过滤**两种**标记：返回 (可以立刻发出去的部分, 需要暂扣的尾巴)。
-
-    两条标记各跑一遍，**取更保守的那个**（待扣更长的）。两条域函数用的是
-    **同一个** ``PENDING_MARKER_RE``，所以"取更长的待扣"就是两条规则的并集，
-    不重不漏；将来若某一条的"半截"形状真的分叉，这里仍取保守的那一个
-    （宁可多扣一片，也不把说明书推给用户）。
-    """
-    if not text:
-        return "", ""
-    # 延迟 import：两个域在**顶层**从本模块取常量，顶层互相 import 会成环。
-    from ling.domains.conversation.recall import stream_safe_recall
-    from ling.domains.media.video import stream_safe
-
-    ready, hold = stream_safe(text)
-    ready2, hold2 = stream_safe_recall(text)
-    if len(hold2) > len(hold):
-        return ready2, hold2
-    return ready, hold
+    """返回可见正文与需要留到下一片的尖括号尾巴。"""
+    start = text.rfind("<<")
+    if start >= 0:
+        tail = text[start:]
+        if PENDING_MARKER_RE.fullmatch(tail) or _LIGHT_PENDING_RE.fullmatch(tail):
+            return strip_all_markers(text[:start]), tail
+    if text.endswith("<"):
+        return strip_all_markers(text[:-1]), "<"
+    return strip_all_markers(text), ""
 
 
 def strip_all_markers(text: str) -> str:
-    """剥掉**两种完整标记**（幂等）。流式气泡的输出口必须过这一道。"""
-    if not text:
-        return ""
-    from ling.domains.conversation.recall import strip_recall_markers
-    from ling.domains.media.video import strip_watch_markers
+    """剥掉尖括号标记，并清理已识别的半截轻互动标记。"""
+    if "<<" not in text:
+        return text
+    from ling.domains.conversation.recall import RECALL_MARKER_RE
+    from ling.domains.media.video import MARKER_RE
 
-    return strip_watch_markers(strip_recall_markers(text))
+    return _strip_light_markers(MARKER_RE.sub("", RECALL_MARKER_RE.sub("", text)))
 
 
 #: 方括号动作标签的**已知前缀**（`[at:` / `[quote:` / `[poke:` 的逐字前缀）。

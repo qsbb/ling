@@ -1,0 +1,26 @@
+{
+  "$id": "https://ling.local/contracts/v1/EmojiLikeAction.schema.json",
+  "additionalProperties": false,
+  "properties": {
+    "emoji_id": {
+      "title": "Emoji Id",
+      "type": "string"
+    },
+    "emoji_label": {
+      "default": "",
+      "title": "Emoji Label",
+      "type": "string"
+    },
+    "message_ref": {
+      "title": "Message Ref",
+      "type": "string"
+    }
+  },
+  "required": [
+    "message_ref",
+    "emoji_id"
+  ],
+  "title": "EmojiLikeAction",
+  "type": "object",
+  "x-ling-schema-version": "v1"
+}

@@ -61,10 +61,14 @@ from ling.config import get_settings
 from ling.contracts.v1 import (
     CapabilityDescriptor,
     ChatMessage,
+    EmojiLikeAction,
     ErrorCode,
+    LightInteractionAction,
     Modality,
     Origin,
+    PokeAction,
     PromptToolResult,
+    ReplyTarget,
     TurnState,
     new_id,
 )
@@ -122,6 +126,7 @@ from ling.kernel.arbiter import AcquireResult, SpeakerArbiter
 from ling.kernel.audience import AudienceSnapshot
 from ling.kernel.context import CompiledMessage, ContextCompiler, estimate_tokens, lane_key
 from ling.kernel.marker_stream import (
+    extract_light_interactions,
     stream_safe_all,
     stream_safe_brackets,
     strip_all_markers,
@@ -914,6 +919,7 @@ class TurnCoordinator:
         # 只用于给当轮上下文里**最后那句**署名，不落库：库里的
         # `subjects.display_name` 是人级旁路（见 identity.observe_display_name）。
         sender_name: str | None = None,
+        sender_role: str | None = None,
         # 当前这条入站消息的**平台 message id**（拿不到就是 None）。
         # 只有连接器知道它（OneBot 的 `f"{self_id}:{message_id}"`），
         # 上下文用它给"正在回的这条"也标上 `[msg_id:…]`。
@@ -945,6 +951,7 @@ class TurnCoordinator:
                 source_account=source_account,
                 channel_capabilities=channel_capabilities,
                 sender_name=sender_name,
+                sender_role=sender_role,
                 current_message_platform_id=current_message_platform_id,
                 reply_reference=reply_reference,
                 group_history=group_history,
@@ -993,6 +1000,7 @@ class TurnCoordinator:
         # 渠道能力声明，透传给 `ContextCompiler`（见 `run_turn` 的说明）。
         channel_capabilities: CapabilityDescriptor | None = None,
         sender_name: str | None = None,
+        sender_role: str | None = None,
         current_message_platform_id: str | None = None,
         reply_reference: ReplyReference | None = None,
         group_history: GroupHistoryAccess | None = None,
@@ -1238,6 +1246,8 @@ class TurnCoordinator:
                     # `compile` 的接口文档写明这个参数"群聊才有意义"
                     # （`is_group=False` 时它也不去库里补名字）。
                     user_sender_name=(sender_name if is_group_window else None),
+                    user_sender_role=sender_role,
+                    light_user_ref=_light_user_ref(source_account),
                     # 「正在回的这条」也要能被她引用：它的平台 id 只有调用方
                     # 知道（连接器给的），所以从上面一路透传下来。
                     current_message_platform_id=current_message_platform_id,
@@ -1736,7 +1746,9 @@ class TurnCoordinator:
                         turn_id,
                         ""
                         if voice_state or voice_probe_selected or voice_probe_text or guarded_stream
-                        else strip_context_bracket_tags(stream_safe_voice_and_silence(delivered)[0]),
+                        else strip_all_markers(strip_context_bracket_tags(
+                            stream_safe_voice_and_silence(delivered)[0]
+                        )),
                     )
 
                     # 没有发言权就不对外输出（注意：原先照样推 delta，
@@ -2119,6 +2131,7 @@ class TurnCoordinator:
                     source_account=source_account,
                     replyable_ids=replyable_ids,
                     expression_env=expression_env,
+                    channel_capabilities=channel_capabilities,
                     raw_chars=raw_chars,
                     context_sources=sorted(compiled.context_sources),
                     recalled_keys=compiled.memory_ids,
@@ -2179,7 +2192,9 @@ class TurnCoordinator:
                         "turn_id": turn_id,
                         "state": TurnState.failed.value,
                         "text": "" if voice_state or voice_probe_selected or guarded_stream
-                        else strip_context_bracket_tags(stream_safe_voice_and_silence(delivered)[0]),
+                        else strip_all_markers(strip_context_bracket_tags(
+                            stream_safe_voice_and_silence(delivered)[0]
+                        )),
                         "error": {
                             "code": ErrorCode.internal.value,
                             "message": "服务端内部错误，请重试",
@@ -2908,6 +2923,7 @@ class TurnCoordinator:
         # 默认 ``None`` = **没有环境**（编译之前就收敛的路径）。那种情况下
         # 根本没有正文要解析，`parse_expression` 会按形状处理。
         expression_env: TurnEnvironment | None = None,
+        channel_capabilities: CapabilityDescriptor | None = None,
         # 这一轮的处置方式。默认按状态推断；延后回复显式传 ``"deferred"``。
         #
         # 为什么需要显式传：默认识别的三条分支都在看"有没有正文"（回复了 /
@@ -2964,6 +2980,8 @@ class TurnCoordinator:
         # 半截标记（``<<看视频 m3``）是模型被打断、或流式最后一段留下的残片：
         # 它是说明书的碎片，落库后历史渲染里会露出来，外发更糟。这里用的
         # `finalize_reply_text` = 剥完整标记 + 去半截尾巴，幂等，重复调用无害。
+        actions: list[LightInteractionAction] = []
+        reply_target: ReplyTarget | None = None
         if not literal_reply:
             delivered, inline_speech = extract_dual_reply_and_speech(delivered)
             speech_text = speech_text or inline_speech
@@ -2974,6 +2992,16 @@ class TurnCoordinator:
                 delivered = silence.cleaned_text
             if silence.should_suppress and state is TurnState.completed:
                 handled_as = "silence"
+            delivered, proposed_actions, proposed_target = extract_light_interactions(delivered)
+            if speech_text:
+                speech_text = strip_all_markers(speech_text)
+            if state is TurnState.completed and channel_capabilities and channel_capabilities.enabled:
+                actions, reply_target = _resolve_light_interactions(
+                    proposed_actions, proposed_target,
+                    replyable_ids=replyable_ids or {},
+                    user_ref=_light_user_ref(source_account),
+                    capabilities=channel_capabilities,
+                )
             delivered = finalize_reply_text(delivered)
 
         # 「撤回」标记：**先落提议，再剥正文**。
@@ -3106,7 +3134,27 @@ class TurnCoordinator:
             # planned_chunks 只塞进事件里当装饰，消息仍然存成一条——
             # Web 上就永远看不到"连发"。
             segments = plan_parts(delivered, is_group=False)
+        if reply_target is not None and expression is not None:
+            reply_target = reply_target.model_copy(update={"at_user_refs": list(expression.at)})
+        if not delivered:
+            reply_target = None
         planned_chunks = max(1, len(segments))
+        if state is not TurnState.completed:
+            sticker_choice = None
+        has_output = bool(delivered or actions or sticker_choice)
+        interaction_output = {
+            **({"actions": [action.model_dump(mode="json") for action in actions]} if actions else {}),
+            **({"reply_target": reply_target.model_dump(mode="json")} if reply_target else {}),
+        }
+        if interaction_output:
+            emit_event(
+                logger, logging.INFO, event_name="turn_light_interactions",
+                message="轮次已解析轻互动",
+                attributes={
+                    "turn_id": turn_id, "action_count": len(actions),
+                    "has_reply_target": reply_target is not None, "floor_held": floor_held,
+                },
+            )
 
         # 用户主动停止且尚无输出：也要留一条可见记录。
         # 否则前端会"消息凭空消失"，用户不知道自己是停成功了还是坏了
@@ -3271,9 +3319,9 @@ class TurnCoordinator:
                 outcome="failed",
                 reason="语音未生成，没有对外交付",
             )
-        elif state is TurnState.completed and delivered and floor_held:
+        elif state is TurnState.completed and has_output and floor_held:
             await conversation.correct_handled_for_turn(turn_id, outcome="replied")
-        elif state is TurnState.completed and delivered:
+        elif state is TurnState.completed and has_output:
             await conversation.correct_handled_for_turn(
                 turn_id,
                 outcome="failed",
@@ -3491,6 +3539,7 @@ class TurnCoordinator:
                 "chars": len(delivered),
                 "model": target_label,
                 "error": code.value if code else None,
+                **interaction_output,
                 **({"recalled_keys": list(recalled_keys)} if state is TurnState.completed and delivered and recalled_keys and (
                     forget_generation == source_generation or source_generation is None
                 ) else {}),
@@ -3544,7 +3593,7 @@ class TurnCoordinator:
         # 完整 message —— 前端会把整段渲染出来，等于"排队"只挡了一半，
         # 用户照样同时看到两个窗口的回复。
         # 生成的内容仍落库（可审计、可重放），只是不对外交付。
-        suppressed = bool(delivered) and not floor_held
+        suppressed = has_output and not floor_held
         await queue.put(
             TurnStreamEvent(
                 event=event_name,
@@ -3561,6 +3610,7 @@ class TurnCoordinator:
                     # 「说了但被洗空」。**不记正文**——它可能正是被禁止外发的
                     # 标记残片，而且日志只需要一个数字。
                     "raw_chars": raw_chars,
+                    **(interaction_output if not suppressed else {}),
                     # 她选了什么表达方式（@ / 引用 / 拍一拍）。
                     # 投递层据此真的做出来；正文里已经剥掉了标记。
                     "expression": (
@@ -3568,11 +3618,10 @@ class TurnCoordinator:
                             "at": list(expression.at) if expression is not None else [],
                             "quote": expression.quote if expression is not None else None,
                             "poke": list(expression.poke) if expression is not None else [],
-                            # 她选的表情包情绪（已在收尾时按快照校验过）；投递层在
-                            # 正文全部送达后再发，并二次核对冷却。
-                            "sticker": sticker_choice,
+                            # 投递前二次核对表情包冷却。
+                            "sticker": sticker_choice if not suppressed else None,
                         }
-                        if expression is not None or sticker_choice
+                        if expression is not None or (sticker_choice and not suppressed)
                         else None
                     ),
                     # 她想引用但 id 对不上（不是真消息）——留痕，别让它静默消失。
@@ -4745,6 +4794,37 @@ async def _record_recall_proposal(
         "message_id": message_id,
         "note": "她要撤回这条，确认吗？",
     }
+
+
+def _light_user_ref(source_account: str | None) -> str | None:
+    account = (source_account or "").rpartition(":")[2]
+    return f"u{account}" if account.isascii() and account.isdigit() else None
+
+
+def _resolve_light_interactions(
+    proposed_actions: list[LightInteractionAction],
+    proposed_target: ReplyTarget | None,
+    *,
+    replyable_ids: dict[str, str],
+    user_ref: str | None,
+    capabilities: CapabilityDescriptor,
+) -> tuple[list[LightInteractionAction], ReplyTarget | None]:
+    # 轻互动使用 m + 上下文中的消息短号，沿用同一轮的可见消息白名单。
+    visible = {f"m{token}": platform_id for token, platform_id in replyable_ids.items()}
+    actions: list[LightInteractionAction] = []
+    for action in proposed_actions:
+        if (
+            isinstance(action, EmojiLikeAction) and capabilities.supports_emoji_like
+            and (target := visible.get(action.message_ref))
+        ):
+            actions.append(action.model_copy(update={"message_ref": target}))
+        elif (
+            isinstance(action, PokeAction) and capabilities.supports_poke
+            and user_ref and action.target_user_ref == user_ref
+        ):
+            actions.append(action.model_copy(update={"target_user_ref": user_ref[1:]}))
+    reply = visible.get(proposed_target.message_ref or "") if proposed_target else None
+    return actions, ReplyTarget(message_ref=reply) if reply else None
 
 
 def _channel_id_of(compiled: object) -> str:

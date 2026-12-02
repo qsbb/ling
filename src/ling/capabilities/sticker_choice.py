@@ -21,8 +21,7 @@
 
 ## 标记语法
 
-``[sticker:happy]``——放在回复最后。情绪只能是本轮宣告过的那几个；其余一律剥掉
-不执行。剥完正文为空时不发表情包（只发一张图的回复留作后续）。
+``[sticker:happy]``——可单独使用，也可以放在正文末尾。情绪须在本轮宣告的范围内。
 """
 
 from __future__ import annotations
@@ -125,9 +124,10 @@ def sticker_offer(
     if frequency == "never" or _in_cooldown(Path(data_dir), window_id, frequency, now or datetime.now(UTC)):
         return ()
     available = {
-        record.emotion
+        emotion
         for record in store.list_records()
-        if record.emotion in EMOTION_TAGS and _sendable_ref(record) is not None
+        if _sendable_ref(record) is not None
+        for emotion in record.emotions
     }
     return tuple(tag for tag in EMOTION_TAGS if tag in available)
 
@@ -139,7 +139,7 @@ def render_sticker_help(emotions: Collection[str]) -> str:
         return ""
     names = "、".join(f"{tag}（{EMOTION_LABELS.get(tag, tag)}）" for tag in listed)
     return (
-        "- `[sticker:情绪]`：在这条回复最后附一张表情包，像聊天时顺手甩个表情。"
+        "- `[sticker:情绪]`：可单独发一张表情包，也可放在正文最后。"
         f"想发才发，一轮最多一张；情绪只能是：{names}。"
     )
 
@@ -149,7 +149,7 @@ def parse_sticker_choice(text: str, *, allowed: Collection[str]) -> tuple[str, s
 
     - **一律剥掉**：不合法、没宣告、重复的标记也不能留在发出去的话里；
     - 只认**最后一个**合法且本轮宣告过的情绪（一轮最多一张）；
-    - 剥完正文为空 → 不发表情包（返回空正文与 None，交给上游按空回复处理）。
+    - 只有合法标记时，返回空正文及所选情绪。
     """
     if not text or "[" not in text:
         return text, None
@@ -161,9 +161,20 @@ def parse_sticker_choice(text: str, *, allowed: Collection[str]) -> tuple[str, s
             choice = tag
     cleaned = _MARKER.sub("", text)
     cleaned = re.sub(r"[ \t]+\n", "\n", cleaned).strip()
-    if not cleaned:
-        return "", None
     return cleaned, choice
+
+
+def _match_terms(text: str) -> set[str]:
+    words = re.findall(r"[a-z0-9]+|[\u3400-\u9fff]+", text.casefold())
+    return {
+        term
+        for word in words
+        for term in (
+            (word[i:i + 2] for i in range(len(word) - 1))
+            if "\u3400" <= word[0] <= "\u9fff" and len(word) > 1
+            else (word,)
+        )
+    }
 
 
 def pick_sticker_ref(
@@ -172,6 +183,8 @@ def pick_sticker_ref(
     channel: str,
     window_id: str,
     emotion: str,
+    context: str = "",
+    sticker_id: str | None = None,
     seed: int = 0,
     now: datetime | None = None,
 ) -> tuple[str, str] | None:
@@ -182,24 +195,36 @@ def pick_sticker_ref(
     candidates = [
         record
         for record in store.list_records()
-        if record.emotion == emotion and _sendable_ref(record) is not None
+        if emotion in record.emotions and _sendable_ref(record) is not None
+        and (sticker_id is None or record.sticker_id == sticker_id)
     ]
     if not candidates:
         return None
-    # 同一情绪有多张时按种子轮换（种子取自轮次，重投时选中同一张）。
-    picked = candidates[seed % len(candidates)]
+    terms = _match_terms(context)
+    ranked = [
+        (len(terms & _match_terms(f"{record.scene_hint} {record.caption}")), record)
+        for record in candidates
+    ]
+    best = max(score for score, _ in ranked)
+    matches = [record for score, record in ranked if score == best]
+    picked = matches[seed % len(matches)]
     ref = _sendable_ref(picked)
     return (picked.sticker_id, ref) if ref else None
 
 
-def record_sticker_sent(data_dir: Path, window_id: str, *, now: datetime | None = None) -> None:
+def record_sticker_sent(
+    data_dir: Path, window_id: str, *, sticker_id: str | None = None, now: datetime | None = None,
+) -> None:
     """记下这个窗口刚发过表情包（冷却从这一刻算）。失败只记日志。"""
     path = Path(data_dir) / STICKER_SENDS_FILENAME
+    moment = as_utc(now or datetime.now(UTC))
     try:
         with lock_json(path):
             windows: dict[str, Any] = dict(_read_sends(path))
-            windows[window_id] = as_utc(now or datetime.now(UTC)).isoformat()
+            windows[window_id] = moment.isoformat()
             atomic_write_json(path, {"schema_version": 1, "windows": windows})
+        if sticker_id is not None:
+            StickerStore(Path(data_dir) / STICKERS_FILENAME).mark_used(sticker_id, moment)
     except Exception as exc:  # noqa: BLE001 - 冷却记账失败不影响已经发出的消息
         logger.debug("表情包冷却记录失败 window=%s type=%s", window_id, type(exc).__name__)
 

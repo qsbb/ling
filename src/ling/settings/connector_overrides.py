@@ -251,6 +251,14 @@ _ONEBOT_ATTRS: dict[str, str] = {
     "LING_ONEBOT_MEDIA_HOSTS": "media_allowed_hosts",
     "LING_ONEBOT_SUPPORTS_GROUP": "supports_group",
     "LING_ONEBOT_PROACTIVE": "supports_proactive",
+    "LING_ONEBOT_FORWARD_PARSE_ENABLED": "forward_parse_enabled",
+    "LING_ONEBOT_FORWARD_MAX_NODES": "forward_max_nodes",
+    "LING_ONEBOT_EMOJI_LIKE_ENABLED": "emoji_like_enabled",
+    "LING_ONEBOT_POKE_BYSTANDER_ENABLED": "poke_bystander_enabled",
+    "LING_ONEBOT_STICKER_COLLECT_MODE": "sticker_collect_mode",
+    "LING_ONEBOT_STICKER_MIN_SEEN": "sticker_min_seen",
+    "LING_ONEBOT_STICKER_DAILY_QUOTA": "sticker_daily_quota",
+    "LING_ONEBOT_STICKER_GROUP_WHITELIST": "sticker_group_whitelist",
 }
 
 #: 注册表 key → ``QQBotConfig`` 上的属性名
@@ -543,6 +551,16 @@ def build_onebot_config_from(values: dict[str, Any]):  # noqa: ANN201
         supports_proactive=flag("LING_ONEBOT_PROACTIVE"),
         media_allowed_hosts=frozenset(hosts) or DEFAULT_MEDIA_HOSTS,
         ws_host=text("LING_ONEBOT_WS_HOST") or "127.0.0.1",
+        forward_parse_enabled=flag("LING_ONEBOT_FORWARD_PARSE_ENABLED")
+        if "LING_ONEBOT_FORWARD_PARSE_ENABLED" in values else True,
+        forward_max_nodes=int(text("LING_ONEBOT_FORWARD_MAX_NODES") or "20"),
+        emoji_like_enabled=flag("LING_ONEBOT_EMOJI_LIKE_ENABLED")
+        if "LING_ONEBOT_EMOJI_LIKE_ENABLED" in values else True,
+        poke_bystander_enabled=flag("LING_ONEBOT_POKE_BYSTANDER_ENABLED"),
+        sticker_collect_mode=text("LING_ONEBOT_STICKER_COLLECT_MODE") or "review",
+        sticker_min_seen=int(text("LING_ONEBOT_STICKER_MIN_SEEN") or "2"),
+        sticker_daily_quota=int(text("LING_ONEBOT_STICKER_DAILY_QUOTA") or "30"),
+        sticker_group_whitelist=cf.normalize_list(values.get("LING_ONEBOT_STICKER_GROUP_WHITELIST")),
     )
 
 

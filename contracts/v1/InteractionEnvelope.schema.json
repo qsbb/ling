@@ -292,6 +292,18 @@
       "description": "发送者昵称（人级、跨群稳定）；缺省时落库退回使用 sender_name",
       "title": "Sender Nickname"
     },
+    "sender_role": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Sender Role"
+    },
     "trace_id": {
       "anyOf": [
         {

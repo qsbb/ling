@@ -25,14 +25,14 @@ import time
 import uuid
 import zlib
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from sqlalchemy import and_, or_, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.audit import behavior_event, hash_account_ref
-from ling.contracts.v1 import InteractionEnvelope
+from ling.contracts.v1 import InteractionEnvelope, LightInteractionAction, ReplyTarget
 from ling.domains.conversation.service import (
     PLATFORM_MESSAGE_ID_SCOPE,
     ConversationService,
@@ -41,7 +41,7 @@ from ling.domains.conversation.service import (
 )
 from ling.domains.identity.service import IdentityService
 from ling.domains.media.service import MediaEvidenceError, MediaEvidenceService
-from ling.infra.models import IdempotencyKey, Message, Turn, Window
+from ling.infra.models import IdempotencyKey, Message, Operation, Turn, Window
 from ling.infra.security import new_id
 from ling.kernel.autonomy import (
     AutonomyTurnService,
@@ -242,6 +242,7 @@ class BridgeResult:
     parts_total: int = 0
     parts_sent: int = 0
     delivery_uncertain: bool = False
+    retry_sticker: bool = False
 
 
 @dataclass(frozen=True)
@@ -263,6 +264,7 @@ class ReplyDelivery:
     parts_sent: int
     parts_total: int
     uncertain: bool = False
+    has_operation: bool = False
 
     @property
     def delivered(self) -> bool:
@@ -299,6 +301,8 @@ class TurnResult:
     quote_dropped: str | None = None
     deferred: bool = False
     silent: bool = False
+    actions: list[LightInteractionAction] = field(default_factory=list)
+    reply_target: ReplyTarget | None = None
 
     @property
     def suppressed(self) -> bool:
@@ -1018,16 +1022,22 @@ class InboundBridge:
         # （二次生成会让同一轮出现两版不同的话，而段级幂等键是按第一版记的），
         # 也不重复落一条用户消息。
         resumed_text = await self._resumable_reply(turn.id)
-        if resumed_text:
+        resume_sticker = None
+        if not resumed_text and turn.state == "completed":
+            previous = await self._sticker_operation(f"plan_{turn.id}")
+            if previous is not None:
+                resume_sticker = previous.payload["sticker_emotion"]
+        if resumed_text or resume_sticker:
             return await self._resume_delivery(
                 envelope=envelope,
                 turn=turn,
                 window=window,
                 subject_id=subject_id,
-                text=resumed_text,
+                text=resumed_text or "",
                 is_group=is_group,
                 media_ids=media_ids,
                 media_note=media_note,
+                sticker=resume_sticker,
             )
 
         user_row = await conversation.adopt_input(
@@ -1111,6 +1121,7 @@ class InboundBridge:
             # `compile(user_sender_name=...)`：库里那一列是旁路，改名后
             # 当轮就该用新名片，而不是等落库再下一轮才生效。
             sender_name=envelope.sender_name,
+            **({"sender_role": envelope.sender_role} if envelope.sender_role else {}),
             current_message_platform_id=input_platform_id,
             reply_reference=reply_reference,
             group_history=await self._group_history_access(window, envelope.window_ref),
@@ -1181,7 +1192,7 @@ class InboundBridge:
                 handled_as="failed",
                 delivered=False,
             )
-        if not reply_text:
+        if not reply_text and not turn_result.actions and not (turn_result.expression or {}).get("sticker"):
             # 轮次跑完了却没产出文本：这是"她说不出话"，与"决定不说"不同。
             #
             # ``error`` 是**为什么**（code + 原因）。它必须同时进结构化事件
@@ -1248,11 +1259,13 @@ class InboundBridge:
             text=reply_text,
             subject_id=subject_id,
             expression=turn_result.expression or {},
+            **cast(Any, {"actions": turn_result.actions} if turn_result.actions else {}),
+            **cast(Any, {"reply_target": turn_result.reply_target} if turn_result.reply_target else {}),
             # 段级幂等键由本轮 turn 派生（重投复用同一个 turn）
             turn_id=turn.id,
             group_max_parts=window.group_reply_max_parts,
         )
-        if delivery.parts_sent > 0:
+        if reply_text and delivery.parts_sent > 0:
             # 对方真的看见了，这一句才算进客套闭环的判据（看的是双方）。
             record_actor_utterance(window.id, reply_text, actor_id=self._actor_id)
             if shared_watch is not None and shared_watch.watched and self._settings is not None:
@@ -1298,7 +1311,7 @@ class InboundBridge:
         handled_as = "replied" if delivered else "failed"
         if delivered:
             await conversation.confirm_reply_delivery(turn.id, window_id=window.id)
-            if command is None and window.channel in {"onebot", "qqbot"}:
+            if reply_text and command is None and window.channel in {"onebot", "qqbot"}:
                 from ling.domains.relationship.continuity import note_impression
                 from ling.kernel.continuity_sharing import note_natural_continuation
 
@@ -1330,6 +1343,7 @@ class InboundBridge:
             parts_total=delivery.parts_total,
             parts_sent=delivery.parts_sent,
             delivery_uncertain=delivery.uncertain,
+            retry_sticker=not reply_text and delivery.has_operation,
         )
 
     # ------------------------------------------------------------ 内部
@@ -1542,6 +1556,18 @@ class InboundBridge:
         ).scalar_one_or_none()
         return str(message.text) if claimed else None
 
+    async def _sticker_operation(self, plan_id: str) -> Operation | None:
+        from ling.capabilities.delivery import PART_SCOPE
+
+        operation = await self._session.scalar(
+            select(Operation)
+            .join(IdempotencyKey, IdempotencyKey.result_ref == Operation.id)
+            .where(IdempotencyKey.scope == PART_SCOPE, IdempotencyKey.key == f"{plan_id}:1")
+        )
+        if operation is not None and operation.payload.get("sticker_only"):
+            return operation
+        return None
+
     async def _resume_delivery(
         self,
         *,
@@ -1553,6 +1579,7 @@ class InboundBridge:
         is_group: bool,
         media_ids: list[str],
         media_note: str | None,
+        sticker: str | None = None,
     ) -> BridgeResult:
         """重投时只**续发剩下的段**（已发段由段级幂等跳过）。"""
         from ling.domains.conversation.service import ConversationService
@@ -1561,7 +1588,7 @@ class InboundBridge:
             envelope=envelope,
             text=text,
             subject_id=subject_id,
-            expression={},
+            expression={"sticker": sticker} if sticker else {},
             turn_id=turn.id,
             group_max_parts=window.group_reply_max_parts,
         )
@@ -1607,6 +1634,7 @@ class InboundBridge:
             parts_total=delivery.parts_total,
             parts_sent=delivery.parts_sent,
             delivery_uncertain=delivery.uncertain,
+            retry_sticker=bool(sticker and delivery.has_operation),
         )
 
     # ------------------------------------------------------------ 超时收尾
@@ -2438,6 +2466,7 @@ class InboundBridge:
         # 它属于"这一条消息"，不是"这个人"，所以只能沿调用链透传，
         # 不能从库里读——库里那一列是旁路同步的结果，可能还没写进去。
         sender_name: str | None = None,
+        sender_role: str | None = None,
         reply_reference: ReplyReference | None = None,
         group_history: GroupHistoryAccess | None = None,
         user_sent_voice: bool = False,
@@ -2461,6 +2490,8 @@ class InboundBridge:
         """
         import asyncio
 
+        from ling.kernel.marker_stream import read_light_interactions, strip_all_markers
+
         queue = await self._coordinator.run_turn(  # type: ignore[attr-defined]
             window_id=window_id,
             subject_id=subject_id,
@@ -2475,6 +2506,7 @@ class InboundBridge:
             source_account=source_account,
             # 「当前这句是谁说的」——群里用它给最后一行署名（群名片优先）
             sender_name=sender_name,
+            **({"sender_role": sender_role} if sender_role else {}),
             current_message_platform_id=current_message_platform_id,
             reply_reference=reply_reference,
             **({"group_history": group_history} if group_history is not None else {}),
@@ -2486,6 +2518,8 @@ class InboundBridge:
         partial_text = ""
         state = "unknown"
         expression: dict | None = None
+        actions: list[LightInteractionAction] = []
+        reply_target: ReplyTarget | None = None
         error: dict | None = None
         suppressed_reason: str | None = None
         raw_chars = 0
@@ -2537,6 +2571,7 @@ class InboundBridge:
                     if voice_message is not None:
                         reply_text = voice_message.text
                 expression = data.get("expression") or expression
+                actions, reply_target = read_light_interactions(data)
                 # 事件里已经有这两个事实，就必须接住（见 docstring）。
                 suppressed_reason = str(data.get("suppressed_reason") or "") or None
                 quote_dropped = str(data.get("quote_dropped") or "") or quote_dropped
@@ -2561,7 +2596,7 @@ class InboundBridge:
         # 是从这里发出去的——半截标记（模型被打断时的残片）必须在这一步也挡住。
         from ling.domains.media.watch import clean_reply_text
 
-        cleaned = clean_reply_text(reply_text).strip()
+        cleaned = strip_all_markers(clean_reply_text(reply_text)).strip()
         if not cleaned and reply_text:
             # 事件里带来的正文非空，在**这一层**被洗空了：这不是"模型没说话"。
             # 原始字数取两者之间较大的那个，`describe_no_text` 才说得清。
@@ -2579,6 +2614,8 @@ class InboundBridge:
             # 只报字数、不报正文：日志/返回值里不需要把她的话再抄一份。
             partial_chars=len(partial_text),
             quote_dropped=quote_dropped,
+            actions=[] if timed_out else actions,
+            reply_target=None if timed_out else reply_target,
         )
 
     async def _deliver(
@@ -2588,6 +2625,8 @@ class InboundBridge:
         text: str,
         subject_id: str,
         expression: dict | None = None,
+        actions: list[LightInteractionAction] | None = None,
+        reply_target: ReplyTarget | None = None,
         # 段级幂等键的来源：()`plan_{turn_id}`, 序号)`。**必须由 turn 派生**——
         # 原实现用的是 `plan_{uuid4()}`，重投必然拿到新 plan_id，幂等直接失效，
         # 那正是"重投必然重发第 1 段"的根因（调研 §5 P0-1）。
@@ -2693,6 +2732,8 @@ class InboundBridge:
                     window_ref=envelope.window_ref,
                     subject_id=subject_id,
                     is_group=is_group,
+                    **cast(Any, {"actions": actions} if actions else {}),
+                    **cast(Any, {"reply_target": reply_target} if reply_target else {}),
                 )
                 await self._session.commit()
                 return ReplyDelivery(
@@ -2725,7 +2766,10 @@ class InboundBridge:
             max_group_parts=budget,
             legacy_group_plan=legacy_group_plan,
         )
-        if not parts:
+        if not parts and actions:
+            parts = [""]
+        sticker = (expression or {}).get("sticker")
+        if not parts and not (sticker and turn_id):
             return ReplyDelivery(parts_sent=0, parts_total=0)
 
         # 引用段已经是**核对过的真 id**：`turn._finalize` 用上下文里真的渲染
@@ -2764,6 +2808,8 @@ class InboundBridge:
                         mentions=list(part_expression.get("at") or []),
                         reply_to=part_expression.get("quote"),
                         poke_targets=list(part_expression.get("poke") or []),
+                        actions=list(actions or []) if index == 1 else [],
+                        reply_target=reply_target if index == 1 else None,
                     ),
                     actor_id=self._actor_id,
                     subject_id=subject_id,
@@ -2862,13 +2908,12 @@ class InboundBridge:
                 },
             )
 
-        sticker = (expression or {}).get("sticker")
-        if sticker and turn_id and sent > 0 and sent == len(parts) and not uncertain:
+        if sticker and turn_id and sent == len(parts) and not uncertain:
             # 她在回复里选了表情包：正文**全部**送达之后再补一张图。正文没发完
             # 或结果未知时不补——先到一张图、后面的话却没了，比少一张图更难解释。
             # 比的是全部正文段 `parts`：群聊按段数预算截断时 `sendable` 只是前几段，
             # 拿它比会在后面的话被预算砍掉时照样补图。
-            await self._deliver_sticker(
+            sticker_delivery = await self._deliver_sticker(
                 envelope=envelope,
                 emotion=str(sticker),
                 turn_id=turn_id,
@@ -2879,7 +2924,11 @@ class InboundBridge:
                 plan_id=plan_id if use_plan else None,
                 part_ordinal=len(sendable) + 1 if use_plan else None,
                 delivery_allowed=delivery_allowed,
+                first=not parts,
+                context=text,
             )
+            if not parts:
+                return sticker_delivery
 
         return ReplyDelivery(parts_sent=sent, parts_total=len(parts), uncertain=uncertain)
 
@@ -2896,31 +2945,45 @@ class InboundBridge:
         plan_id: str | None,
         part_ordinal: int | None,
         delivery_allowed: object,
-    ) -> bool:
-        """把她选的表情包作为正文之后的独立一条发出去。
-
-        表情包是**装饰**：选不出、发不出都只记日志，不影响这一轮的送达结论
-        （`ReplyDelivery` 只数正文段）。投递前按同一套判据再核一次渠道、库存与
-        冷却（编译到投递之间可能已过去几十秒），发出去才记冷却。
-        """
+        first: bool = False,
+        context: str = "",
+    ) -> ReplyDelivery:
+        """发送纯图或给已送达的正文补图。投递前核对库存和窗口冷却。"""
         from ling.capabilities.sticker_choice import pick_sticker_ref, record_sticker_sent
         from ling.config import get_settings
         from ling.contracts.v1 import OperationState
         from ling.ports.channel import OutboundMessage
 
         channel = str(getattr(self._connector, "connector_id", ""))
+        unavailable = ReplyDelivery(parts_sent=0, parts_total=1)
         try:
             turn = await self._session.get(Turn, turn_id)
             window_id = str(turn.window_id) if turn is not None else ""
             data_dir = (self._settings or get_settings()).data_dir
         except Exception as exc:  # noqa: BLE001 - 选图失败不影响正文
             logger.debug("表情包选择失败 turn=%s type=%s", turn_id, type(exc).__name__)
-            return False
+            return unavailable
         try:
             # 冷却判定、发送、冷却记账必须在**同一把窗口发送锁**里完成：锁外判定的话，
             # 同一窗口并发的两轮会都看到"不在冷却"，再先后拿锁各发一张。
             async with gate.lock:  # type: ignore[attr-defined]
-                await gate.pace(first=False)  # type: ignore[attr-defined]
+                await gate.pace(first=first)  # type: ignore[attr-defined]
+                if not await delivery_allowed():  # type: ignore[operator]
+                    return unavailable
+                previous = await self._sticker_operation(plan_id) if first and plan_id else None
+                if previous is not None and previous.state != OperationState.failed.value:
+                    state = previous.state
+                    if state == OperationState.uncertain.value:
+                        settled = await service.reconcile(self._connector, previous.id)  # type: ignore[attr-defined]
+                        await self._session.commit()
+                        state = settled.state
+                        if state == OperationState.succeeded:
+                            record_sticker_sent(data_dir, window_id, sticker_id=previous.payload["sticker_id"])
+                    return ReplyDelivery(
+                        parts_sent=int(state == OperationState.succeeded), parts_total=1,
+                        uncertain=state not in (OperationState.succeeded, OperationState.failed),
+                        has_operation=True,
+                    )
                 try:
                     picked = pick_sticker_ref(
                         data_dir,
@@ -2928,10 +2991,14 @@ class InboundBridge:
                         window_id=window_id,
                         emotion=emotion,
                         seed=zlib.crc32(turn_id.encode("utf-8")),
+                        sticker_id=previous.payload["sticker_id"] if previous is not None else None,
+                        context=" ".join(
+                            [context, *(part.text or "" for part in getattr(envelope, "parts", ()))]
+                        ),
                     )
                 except Exception as exc:  # noqa: BLE001 - 选图失败不影响正文
                     logger.debug("表情包选择失败 turn=%s type=%s", turn_id, type(exc).__name__)
-                    return False
+                    return unavailable
                 if picked is None:
                     emit_event(
                         logger,
@@ -2940,10 +3007,8 @@ class InboundBridge:
                         message="她选了表情包，但此刻渠道/库存/冷却不允许，未发送",
                         attributes={"channel": channel, "emotion": emotion, "turn_id": turn_id},
                     )
-                    return False
+                    return unavailable
                 sticker_id, ref = picked
-                if not await delivery_allowed():  # type: ignore[operator]
-                    return False
                 outcome = await service.deliver(  # type: ignore[attr-defined]
                     connector=self._connector,
                     message=OutboundMessage(
@@ -2960,6 +3025,7 @@ class InboundBridge:
                         "part_ordinal": part_ordinal,
                         "sticker_id": sticker_id,
                         "sticker_emotion": emotion,
+                        "sticker_only": first,
                     },
                     plan_id=plan_id,
                     part_ordinal=part_ordinal,
@@ -2970,24 +3036,27 @@ class InboundBridge:
                     or (outcome.skipped and outcome.state is OperationState.succeeded)
                 )
                 if delivered:
-                    record_sticker_sent(data_dir, window_id)
+                    record_sticker_sent(data_dir, window_id, sticker_id=sticker_id)
         except Exception as exc:  # noqa: BLE001 - 表情包发送失败不影响正文
             logger.debug("表情包发送失败 turn=%s type=%s", turn_id, type(exc).__name__)
-            return False
+            return unavailable
         if delivered:
-            return True
+            return ReplyDelivery(parts_sent=1, parts_total=1)
         emit_event(
             logger,
             logging.INFO,
             event_name="sticker_not_delivered",
-            message="表情包没有确认送达（正文已送达，不重发）",
+            message="表情包没有确认送达",
             attributes={
                 "channel": channel,
                 "emotion": emotion,
                 "detail": (getattr(outcome, "detail", "") or "")[:200],
             },
         )
-        return False
+        return ReplyDelivery(
+            parts_sent=0, parts_total=1, uncertain=outcome.state is OperationState.uncertain,
+            has_operation=bool(first and outcome.operation_id),
+        )
 
 
 __all__ = ["BridgeResult", "InboundBridge"]
