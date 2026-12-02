@@ -259,6 +259,91 @@ export function MemoryGraphView({
     return buildMemoryGraphLayout(data, hydratedThemes);
   }, [data, hydratedThemes, isPurging]);
 
+  /* ------------------------------------------------ 画布内时期索引条 */
+
+  const periods = layout?.periods ?? [];
+  const [activePeriodKey, setActivePeriodKey] = useState<string | null>(null);
+  const [themeQuery, setThemeQuery] = useState('');
+  const [focusRequest, setFocusRequest] = useState<{
+    x: number;
+    y: number;
+    nonce: number;
+    minScale?: number;
+  } | null>(null);
+  const focusNonce = useRef(0);
+
+  // 主题集合变化时清掉过期的索引选中态，避免指向已不在当前页的时期
+  useEffect(() => {
+    if (activePeriodKey && !periods.some((p) => p.key === activePeriodKey)) {
+      setActivePeriodKey(null);
+    }
+  }, [activePeriodKey, periods]);
+
+  const jumpToPeriod = useCallback((entry: { key: string; x: number; y: number }) => {
+    focusNonce.current += 1;
+    setActivePeriodKey(entry.key);
+    setFocusRequest({ x: entry.x, y: entry.y, nonce: focusNonce.current });
+  }, []);
+
+  /** 主题速查：在 34+ 主题的高密度星图里按关键词实时定位并高亮星团。 */
+  const matchedThemes = useMemo(() => {
+    const q = themeQuery.trim().toLowerCase();
+    if (!q || !layout) return [];
+    return layout.themes.filter((cluster) => {
+      const hay = [
+        cluster.theme.summary,
+        ...cluster.theme.topic_terms,
+        formatThemePeriod(cluster.theme.period_start, cluster.theme.period_end),
+      ]
+        .join(' ')
+        .toLowerCase();
+      return hay.includes(q);
+    });
+  }, [layout, themeQuery]);
+
+  const highlightedThemeIds = useMemo<ReadonlySet<string> | null>(() => {
+    if (!themeQuery.trim()) return null;
+    return new Set(matchedThemes.map((c) => c.theme.id));
+  }, [matchedThemes, themeQuery]);
+
+  const flyToTheme = useCallback(
+    (cluster: { theme: { id: string }; x: number; y: number }) => {
+      focusNonce.current += 1;
+      setFocusRequest({ x: cluster.x, y: cluster.y, nonce: focusNonce.current, minScale: 1.02 });
+      onSelectTheme(cluster.theme.id);
+    },
+    [onSelectTheme],
+  );
+
+  /* ------------------------------------------------ 分页直达跳转 */
+
+  const [pageJumpInput, setPageJumpInput] = useState('');
+
+  const totalEvents = data?.total_events ?? 0;
+  const totalThemes = data?.total_themes ?? 0;
+  const pageCount = Math.max(1, Math.ceil(totalEvents / Math.max(1, limit)));
+  const currentPage = Math.floor(offset / Math.max(1, limit)) + 1;
+  const rangeStart = data && data.events.length > 0 ? offset + 1 : 0;
+  const rangeEnd = data ? offset + data.events.length : 0;
+
+  const goToPage = useCallback(
+    (page: number) => {
+      const clamped = Math.max(1, Math.min(pageCount, Math.round(page)));
+      onOffsetChange((clamped - 1) * Math.max(1, limit));
+      setPageJumpInput('');
+    },
+    [limit, onOffsetChange, pageCount],
+  );
+
+  const submitPageJump = (raw: string) => {
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      setPageJumpInput('');
+      return;
+    }
+    goToPage(Number(trimmed));
+  };
+
   const unclusteredEvents = useMemo<MemoryGraphEvent[]>(() => {
     if (!data) return [];
     const set = new Set(data.unclustered_event_ids);
@@ -281,13 +366,6 @@ export function MemoryGraphView({
     }
     return null;
   }, [data, hydratedThemes, selection]);
-
-  const totalEvents = data?.total_events ?? 0;
-  const totalThemes = data?.total_themes ?? 0;
-  const pageCount = Math.max(1, Math.ceil(totalEvents / Math.max(1, limit)));
-  const currentPage = Math.floor(offset / Math.max(1, limit)) + 1;
-  const rangeStart = data && data.events.length > 0 ? offset + 1 : 0;
-  const rangeEnd = data ? offset + data.events.length : 0;
 
   const errCopy = graphState.status === 'error' ? graphErrorCopy(graphState.error) : null;
   const rebuildErr = rebuildError ? rebuildErrorCopy(rebuildError) : null;
@@ -675,6 +753,70 @@ export function MemoryGraphView({
           }`}
         >
           <div className="mg-stage-col">
+            {viewMode === 'star' && (periods.length >= 2 || layout.themes.length >= 4) ? (
+              <div className="mg-nav-strip">
+                {periods.length >= 2 ? (
+                  <nav className="mg-period-index" aria-label="时期索引" data-testid="mg-period-index">
+                    {periods.map((entry) => (
+                      <button
+                        key={entry.key}
+                        type="button"
+                        className={`mg-period-index__item${
+                          activePeriodKey === entry.key ? ' is-active' : ''
+                        }`}
+                        aria-pressed={activePeriodKey === entry.key}
+                        data-testid="mg-period-jump"
+                        data-period-key={entry.key}
+                        title={`定位到 ${entry.label} 的主题星域`}
+                        onClick={() => jumpToPeriod(entry)}
+                      >
+                        {entry.label}
+                        <span className="mg-period-index__count">{entry.themeCount}</span>
+                      </button>
+                    ))}
+                  </nav>
+                ) : null}
+
+                {layout.themes.length >= 4 ? (
+                  <div className="mg-theme-search" data-testid="mg-theme-search-box">
+                    <input
+                      type="search"
+                      className="mg-theme-search__input"
+                      data-testid="mg-theme-search"
+                      value={themeQuery}
+                      placeholder={`速查 ${layout.themes.length} 个主题…`}
+                      aria-label="速查星图主题"
+                      onChange={(event) => setThemeQuery(event.target.value)}
+                    />
+                    {themeQuery.trim() ? (
+                      <span className="mg-theme-search__meta" data-testid="mg-theme-search-count">
+                        命中 {matchedThemes.length}
+                      </span>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+
+            {viewMode === 'star' && themeQuery.trim() && matchedThemes.length > 0 ? (
+              <div className="mg-theme-hits" data-testid="mg-theme-hits" role="group" aria-label="匹配的主题星团">
+                {matchedThemes.slice(0, 8).map((cluster) => (
+                  <button
+                    key={cluster.theme.id}
+                    type="button"
+                    className="mg-chip-btn"
+                    data-testid="mg-theme-hit"
+                    onClick={() => flyToTheme(cluster)}
+                  >
+                    {cluster.theme.summary.length > 20
+                      ? `${cluster.theme.summary.slice(0, 20)}…`
+                      : cluster.theme.summary}
+                    <span className="mg-period-index__count">{cluster.totalEventCount}</span>
+                  </button>
+                ))}
+              </div>
+            ) : null}
+
             {viewMode === 'star' ? (
               <MemoryGraphCanvas
                 layout={layout}
@@ -684,6 +826,8 @@ export function MemoryGraphView({
                 selectedEventId={selection?.kind === 'event' ? selection.eventId : null}
                 onSelectTheme={onSelectTheme}
                 onSelectEvent={onSelectEvent}
+                focusRequest={focusRequest}
+                highlightedThemeIds={highlightedThemeIds}
               />
             ) : (
               <div className="mg-atlas-list" data-testid="mg-atlas-list">
@@ -813,6 +957,16 @@ export function MemoryGraphView({
                 <button
                   type="button"
                   className="button button--small"
+                  data-testid="mg-first-page"
+                  aria-label="跳转到第一页"
+                  disabled={offset <= 0 || graphState.status === 'loading'}
+                  onClick={() => onOffsetChange(0)}
+                >
+                  首页
+                </button>
+                <button
+                  type="button"
+                  className="button button--small"
                   data-testid="mg-prev-page"
                   disabled={offset <= 0 || graphState.status === 'loading'}
                   onClick={() => onOffsetChange(Math.max(0, offset - limit))}
@@ -831,6 +985,49 @@ export function MemoryGraphView({
                 >
                   下一页
                 </button>
+                <button
+                  type="button"
+                  className="button button--small"
+                  data-testid="mg-last-page"
+                  aria-label="跳转到最后一页"
+                  disabled={currentPage >= pageCount || graphState.status === 'loading'}
+                  onClick={() => goToPage(pageCount)}
+                >
+                  末页
+                </button>
+                {pageCount > 1 ? (
+                  <form
+                    className="mg-pagination__jump"
+                    onSubmit={(event) => {
+                      event.preventDefault();
+                      submitPageJump(pageJumpInput);
+                    }}
+                  >
+                    <label>
+                      <span className="mg-visually-hidden">跳转到页码</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={pageCount}
+                        step={1}
+                        value={pageJumpInput}
+                        placeholder={String(currentPage)}
+                        aria-label="跳转到页码"
+                        data-testid="mg-page-jump-input"
+                        disabled={graphState.status === 'loading'}
+                        onChange={(event) => setPageJumpInput(event.target.value)}
+                      />
+                    </label>
+                    <button
+                      type="submit"
+                      className="button button--small"
+                      data-testid="mg-page-jump-submit"
+                      disabled={graphState.status === 'loading'}
+                    >
+                      跳转
+                    </button>
+                  </form>
+                ) : null}
               </div>
             </nav>
           </div>

@@ -19,6 +19,7 @@ import {
   buildMemoryGraphLayout,
   formatThemePeriod,
   locateSessionMessage,
+  MAX_UNLOADED_PIPS_PER_THEME,
   originalSessionHref,
   presetTimeRange,
   resolveOriginalDialogue,
@@ -407,6 +408,331 @@ describe('星图空间排布（后端关系真源）', () => {
   });
 });
 
+/* ==================================================================== 高密度压测 */
+
+/** 造一个指定时期、指定未载入事件数的主题（事件都不在分页 events 中）。 */
+function denseTheme(id: string, periodStart: string, unloaded: number): MemoryGraphTheme {
+  const start = new Date(periodStart);
+  const end = new Date(start.getTime() + 30 * 86_400_000);
+  return {
+    id,
+    node_type: 'theme',
+    summary: `${id} 的主题摘要`,
+    summary_origin: 'topic_compilation',
+    visibility: 'subject_private',
+    source_visibility: 'subject_private',
+    source_window_id: `win_${id}`,
+    period_start: start.toISOString(),
+    period_end: end.toISOString(),
+    topic_terms: ['预设', '配置'],
+    confidence: 0.4,
+    event_ids: Array.from({ length: unloaded }, (_, k) => `${id}_ev_${k}`),
+  };
+}
+
+function denseGraph(themes: MemoryGraphTheme[]): MemoryGraphResponse {
+  return {
+    ...GRAPH_READY,
+    events: [],
+    themes,
+    unclustered_event_ids: [],
+    total_events: 80_888,
+    total_themes: themes.length,
+    has_more: true,
+  };
+}
+
+function minCenterGap(layout: ReturnType<typeof buildMemoryGraphLayout>): number {
+  let min = Infinity;
+  for (let i = 0; i < layout.themes.length; i += 1) {
+    for (let j = i + 1; j < layout.themes.length; j += 1) {
+      const a = layout.themes[i]!;
+      const b = layout.themes[j]!;
+      min = Math.min(min, Math.hypot(a.x - b.x, a.y - b.y) - (a.haloRadius + b.haloRadius));
+    }
+  }
+  return min;
+}
+
+describe('星图高密度排布压测', () => {
+  it('同一自然月 32 个主题横向错列展开，圆心均不重叠且宽高比接近横卷', () => {
+    // 后端同月按 (visibility, source_visibility, source_window_id) 分桶，period_start 完全重合
+    const themes = Array.from({ length: 32 }, (_, i) =>
+      denseTheme(`mgt_hd_${i}`, '2026-11-01T00:00:00Z', 12),
+    );
+    const layout = buildMemoryGraphLayout(denseGraph(themes));
+
+    expect(layout.themes).toHaveLength(32);
+    // 任意两个主题圆心距 ≥ 两者光环半径之和（含排布时保留的呼吸间距）
+    expect(minCenterGap(layout)).toBeGreaterThanOrEqual(0);
+
+    // 横向展开：不是单列（单列时 x 只有一个取值，且高度会远大于宽度）
+    const distinctX = new Set(layout.themes.map((t) => t.x)).size;
+    expect(distinctX).toBeGreaterThanOrEqual(4);
+    expect(layout.width).toBeGreaterThan(2000);
+    expect(layout.height).toBeLessThan(layout.width * 2);
+    expect(layout.themes.every((t) => t.x >= 0 && t.x <= layout.width)).toBe(true);
+    expect(layout.themes.every((t) => t.y >= 0 && t.y <= layout.height)).toBe(true);
+  });
+
+  it('单月主题占绝对多数时，同一行把可用横向宽度用满而非退回小偏移竖向堆叠', () => {
+    // 这条判据针对旧实现的缺陷：横向偏移只尝试 ±90/±180/±280，小于两圆心最小间距，
+    // 于是一行一个地往下摞。这里 28 个同月主题 + 3 个跨月主题正是线上形态。
+    const themes = [
+      ...Array.from({ length: 28 }, (_, i) => denseTheme(`mgt_dom_${i}`, '2026-11-01T00:00:00Z', 3)),
+      denseTheme('mgt_dom_jan', '2026-01-01T00:00:00Z', 3),
+      denseTheme('mgt_dom_jun', '2026-06-01T00:00:00Z', 3),
+      denseTheme('mgt_dom_prev', '2025-01-01T00:00:00Z', 3),
+    ];
+    const layout = buildMemoryGraphLayout(denseGraph(themes));
+    const perRow = new Map<number, number>();
+    for (const cluster of layout.themes) {
+      perRow.set(cluster.y, (perRow.get(cluster.y) ?? 0) + 1);
+    }
+    expect(minCenterGap(layout)).toBeGreaterThanOrEqual(0);
+    // 每行至少能排下 6 个星团；退化成小偏移堆叠时每行只有 1~6 个且总行数翻倍
+    expect(Math.max(...perRow.values())).toBeGreaterThanOrEqual(6);
+    expect(perRow.size).toBeLessThanOrEqual(8);
+  });
+
+  it('跨月主题保持时间大致从左到右，极早期孤立时间戳不会把主题挤成局部一列', () => {
+    const early = [denseTheme('mgt_early', '2019-03-01T00:00:00Z', 4)];
+    const monthly = Array.from({ length: 10 }, (_, i) =>
+      denseTheme(`mgt_m_${i}`, `2026-${String(i + 1).padStart(2, '0')}-01T00:00:00Z`, 4),
+    );
+    const layout = buildMemoryGraphLayout(denseGraph([...early, ...monthly]));
+
+    const byPeriod = [...layout.themes].sort(
+      (a, b) => Date.parse(a.theme.period_start!) - Date.parse(b.theme.period_start!),
+    );
+    // 相邻月份的星团至少有一次 x 是递增的，且最新月份明显晚于最早月份
+    const first = byPeriod[0]!;
+    const last = byPeriod[byPeriod.length - 1]!;
+    expect(last.x).toBeGreaterThan(first.x);
+    expect(minCenterGap(layout)).toBeGreaterThanOrEqual(0);
+    // 时间经线仍覆盖包含极早期时间戳的完整真实区间（首尾刻度不是被压缩后的伪时间）
+    expect(layout.meridians.length).toBeGreaterThan(0);
+    const earliestThemeTs = Date.parse(early[0]!.period_start!);
+    expect(layout.meridians[0]!.timestamp).toBeLessThanOrEqual(earliestThemeTs + 30 * 86_400_000);
+    const latestTheme = byPeriod[byPeriod.length - 1]!;
+    expect(layout.meridians[layout.meridians.length - 1]!.timestamp).toBeGreaterThanOrEqual(
+      Date.parse(latestTheme.theme.period_start!) - 1,
+    );
+    expect(layout.meridians[0]!.x).toBeLessThan(layout.meridians[layout.meridians.length - 1]!.x);
+  });
+
+  it('单主题 120 个未载入成员只渲染上限内的虚星点，并记录被折叠数量', () => {
+    const heavy = denseTheme('mgt_heavy', '2026-11-01T00:00:00Z', 120);
+    const layout = buildMemoryGraphLayout(denseGraph([heavy]));
+    const cluster = layout.themes[0]!;
+
+    expect(cluster.unloadedEventIds).toHaveLength(120);
+    expect(cluster.unloadedSampled).toBe(true);
+    expect(cluster.unloadedPipCount).toBe(MAX_UNLOADED_PIPS_PER_THEME);
+    expect(cluster.unloadedCollapsedCount).toBe(120 - MAX_UNLOADED_PIPS_PER_THEME);
+    expect(layout.unloadedPips).toHaveLength(MAX_UNLOADED_PIPS_PER_THEME);
+    // 未载入虚线也随抽样收敛，不再按 120 条逐条绘制
+    expect(layout.links.filter((link) => link.unloaded)).toHaveLength(MAX_UNLOADED_PIPS_PER_THEME);
+
+    // 绝对阈值不引用 haloRadius：光环本身由成员数推导，跟着一起放大时会掩盖缺陷。
+    // 最外圈只有 orbitRadius ≤ 214，椭圆化 1.1 后不超过 ~236；超过 280 即说明虚星点外扩。
+    // 抽样点在各自圈上均匀铺开：任意两点不会几乎重合（12 个点 < 原来 120 个点的挤压程度）
+    let minPairDistance = Infinity;
+    for (let i = 0; i < layout.unloadedPips.length; i += 1) {
+      for (let j = i + 1; j < layout.unloadedPips.length; j += 1) {
+        const a = layout.unloadedPips[i]!;
+        const b = layout.unloadedPips[j]!;
+        minPairDistance = Math.min(minPairDistance, Math.hypot(a.x - b.x, a.y - b.y));
+      }
+    }
+    expect(minPairDistance).toBeGreaterThan(40);
+    expect(new Set(layout.unloadedPips.map((p) => p.eventId)).size).toBe(
+      MAX_UNLOADED_PIPS_PER_THEME,
+    );
+
+    // 回归：虚星点必须留在所属主题光环内。旧实现按「全部 120 条 × 每圈 9 颗」先算坐标再抽样，
+    // 外圈会涨到 640px 以上，虚星点飞进邻近星团、甚至出现负坐标被顶部裁切。
+    const pipRadii = layout.unloadedPips.map((pip) => Math.hypot(pip.x - cluster.x, pip.y - cluster.y));
+    expect(Math.max(...pipRadii)).toBeLessThanOrEqual(cluster.haloRadius);
+    // 与光环无关的绝对上限：虚星点不得随成员总数外扩到外圈之外
+    expect(Math.max(...pipRadii)).toBeLessThanOrEqual(280);
+    for (const pip of layout.unloadedPips) {
+      expect(pip.x).toBeGreaterThan(0);
+      expect(pip.y).toBeGreaterThan(36);
+      expect(pip.y).toBeLessThan(layout.height);
+      // 归一化椭圆半径（扣除排布的 1.1 / 0.88 拉伸）仍在轨道圈附近
+      const normR = Math.hypot((pip.x - cluster.x) / 1.1, (pip.y - cluster.y) / 0.88);
+      expect(normR).toBeLessThanOrEqual(cluster.orbitRadius + 24);
+    }
+    // 所有节点（本用例只有虚星点）都在画布安全区内
+    for (const node of layout.events.concat()) {
+      expect(node.x).toBeGreaterThan(0);
+      expect(node.y).toBeGreaterThan(36);
+      expect(node.y).toBeLessThan(layout.height);
+    }
+  });
+
+  it('120 个已载入成员时实心星也落在光环内，且不越出画布上沿', () => {
+    const heavy = denseTheme('mgt_loaded', '2026-11-01T00:00:00Z', 120);
+    const events: MemoryGraphEvent[] = heavy.event_ids.map((id) => ({
+      ...EVENT_IN_THEME,
+      id,
+      summary: `成员 ${id}`,
+      occurred_start: '2026-11-12T12:00:00Z',
+    }));
+    const layout = buildMemoryGraphLayout({
+      ...denseGraph([heavy]),
+      events,
+    });
+    const cluster = layout.themes[0]!;
+    expect(layout.events).toHaveLength(120);
+    expect(layout.unloadedPips).toHaveLength(0);
+
+    const radii = layout.events.map((n) => Math.hypot(n.x - cluster.x, n.y - cluster.y));
+    expect(Math.max(...radii)).toBeLessThanOrEqual(cluster.haloRadius);
+    for (const node of layout.events) {
+      expect(node.x).toBeGreaterThan(0);
+      expect(node.y).toBeGreaterThan(36);
+    }
+    // 同时校验「多圈」确实生效：120 颗实心星不能全压在一圈上
+    expect(new Set(radii.map((r) => Math.round(r / 10))).size).toBeGreaterThanOrEqual(3);
+  });
+
+  it('大主题展开 40+ 已载入成员后，不与同月邻近主题的光环重叠', () => {
+    // 同一时期组（period_start 相同）的三个主题：后端按可见性/窗口分桶时会这样拆开
+    const big = denseTheme('mgt_big', '2026-11-01T00:00:00Z', 120);
+    const siblingA = denseTheme('mgt_sib_a', '2026-11-01T00:00:00Z', 60);
+    const siblingB = denseTheme('mgt_sib_b', '2026-11-01T00:00:00Z', 60);
+
+    // 大主题的 45 个成员走主题详情补载（hydratedThemes），不在当前分页 events 里
+    const hydratedEvents: MemoryGraphEventDetail[] = big.event_ids.slice(0, 45).map((id) => ({
+      ...EVENT_IN_THEME,
+      id,
+      summary: `补载成员 ${id}`,
+      sources: [SOURCE_OPENABLE],
+    }));
+    const layout = buildMemoryGraphLayout(
+      { ...denseGraph([big, siblingA, siblingB]) },
+      { [big.id]: { ...big, events: hydratedEvents } },
+    );
+
+    const bigCluster = layout.themeMap[big.id]!;
+    const bigEvents = layout.events.filter((node) => node.themeId === big.id);
+    expect(bigEvents).toHaveLength(45);
+    expect(bigEvents.every((node) => node.fromThemeDetail)).toBe(true);
+
+    // 40+ 成员全部完整渲染且都落在自己主题的光环内
+    for (const node of bigEvents) {
+      expect(Math.hypot(node.x - bigCluster.x, node.y - bigCluster.y)).toBeLessThanOrEqual(
+        bigCluster.haloRadius,
+      );
+      expect(node.x).toBeGreaterThan(0);
+      expect(node.y).toBeGreaterThan(36);
+      expect(node.y).toBeLessThan(layout.height);
+    }
+
+    // 任意事件节点都不会落进其他主题的光环范围
+    for (const node of layout.events) {
+      for (const cluster of layout.themes) {
+        if (cluster.theme.id === node.themeId) continue;
+        expect(Math.hypot(node.x - cluster.x, node.y - cluster.y)).toBeGreaterThanOrEqual(
+          cluster.haloRadius,
+        );
+      }
+    }
+    // 主题之间本身仍保持防碰撞不变量
+    expect(minCenterGap(layout)).toBeGreaterThanOrEqual(0);
+  });
+
+  it('高密度多主题混合场景下，任意节点都不越出自身光环、不越出画布上沿', () => {
+    const themes = Array.from({ length: 18 }, (_, i) =>
+      denseTheme(`mgt_mix_${i}`, `2026-${String((i % 6) + 1).padStart(2, '0')}-01T00:00:00Z`, 120),
+    );
+    // 每 3 个主题补载前 40 个成员，制造「虚实混排 + 多圈」的真实形态
+    const events: MemoryGraphEvent[] = [];
+    for (let i = 0; i < themes.length; i += 3) {
+      for (const id of themes[i]!.event_ids.slice(0, 40)) {
+        events.push({ ...EVENT_IN_THEME, id, summary: `成员 ${id}` });
+      }
+    }
+    const layout = buildMemoryGraphLayout({ ...denseGraph(themes), events });
+
+    const allNodes = [
+      ...layout.events.map((n) => ({ x: n.x, y: n.y, themeId: n.themeId as string })),
+      ...layout.unloadedPips.map((p) => ({ x: p.x, y: p.y, themeId: p.themeId })),
+    ];
+    expect(allNodes.length).toBeGreaterThan(200);
+    for (const node of allNodes) {
+      const cluster = layout.themeMap[node.themeId]!;
+      expect(Math.hypot(node.x - cluster.x, node.y - cluster.y)).toBeLessThanOrEqual(
+        cluster.haloRadius,
+      );
+      expect(node.x).toBeGreaterThan(0);
+      expect(node.y).toBeGreaterThan(36);
+    }
+    expect(minCenterGap(layout)).toBeGreaterThanOrEqual(0);
+  });
+
+  it('未超过上限的小主题仍逐条渲染虚星点（单测夹具的 1 条跨页事件保持一对一）', () => {
+    const layout = buildMemoryGraphLayout(GRAPH_READY);
+    const cluster = layout.themes[0]!;
+    expect(cluster.unloadedSampled).toBe(false);
+    expect(cluster.unloadedPipCount).toBe(1);
+    expect(cluster.unloadedCollapsedCount).toBe(0);
+    expect(layout.unloadedPips.map((p) => p.eventId)).toEqual([EVENT_CROSS_PAGE.id]);
+  });
+
+  it('已载入成员较多时按多圈错位展开，不再全部压在同一圈上', () => {
+    const manyIds = Array.from({ length: 40 }, (_, i) => `mge_many_${i}`);
+    const theme: MemoryGraphTheme = { ...THEME_PRESET, id: 'mgt_many', event_ids: manyIds };
+    const events: MemoryGraphEvent[] = manyIds.map((id, i) => ({
+      ...EVENT_IN_THEME,
+      id,
+      summary: `成员事件 ${i}`,
+      occurred_start: `2026-11-${String((i % 28) + 1).padStart(2, '0')}T12:00:00Z`,
+    }));
+    const layout = buildMemoryGraphLayout({
+      ...GRAPH_READY,
+      events,
+      themes: [theme],
+      unclustered_event_ids: [],
+      total_themes: 1,
+    });
+    const cluster = layout.themes[0]!;
+    const radii = layout.events.map((node) =>
+      Math.round(Math.hypot((node.x - cluster.x) / 1.1, (node.y - cluster.y) / 0.88)),
+    );
+    const rings = new Set(radii.map((r) => Math.round(r / 10)));
+    expect(layout.events).toHaveLength(40);
+    expect(rings.size).toBeGreaterThanOrEqual(4);
+  });
+
+  it('没有独立事件时不额外预留底部空白，有独立事件时赤道仍分隔星带', () => {
+    const noLone = buildMemoryGraphLayout(denseGraph([denseTheme('mgt_a', '2026-11-01T00:00:00Z', 3)]));
+    expect(noLone.equatorY).toBeNull();
+    const deepest = Math.max(...noLone.themes.map((t) => t.y + t.haloRadius));
+    expect(noLone.height - deepest).toBeLessThanOrEqual(64);
+
+    const withLone = buildMemoryGraphLayout(GRAPH_READY);
+    expect(withLone.equatorY).not.toBeNull();
+    expect(withLone.eventMap[EVENT_LONE.id]!.y).toBeGreaterThan(withLone.equatorY!);
+  });
+
+  it('时期索引按自然年月归并主题并给出星域重心', () => {
+    const themes = [
+      ...Array.from({ length: 3 }, (_, i) => denseTheme(`mgt_nov_${i}`, '2026-11-01T00:00:00Z', 6)),
+      ...Array.from({ length: 2 }, (_, i) => denseTheme(`mgt_dec_${i}`, '2026-12-01T00:00:00Z', 6)),
+    ];
+    const layout = buildMemoryGraphLayout(denseGraph(themes));
+    expect(layout.periods.map((p) => p.label)).toEqual(['2026 年 11 月', '2026 年 12 月']);
+    expect(layout.periods.map((p) => p.themeCount)).toEqual([3, 2]);
+    for (const entry of layout.periods) {
+      const members = layout.themes.filter((t) => entry.themeIds.includes(t.theme.id));
+      expect(entry.x).toBe(Math.round(members.reduce((s, t) => s + t.x, 0) / members.length));
+    }
+  });
+});
+
 /* ==================================================================== 状态与视图渲染 */
 
 describe('记忆星图界面状态渲染', () => {
@@ -554,6 +880,59 @@ describe('记忆星图界面状态渲染', () => {
     expect(listHtml).toContain('第 1 / 2 页');
     expect(listHtml).toMatch(/data-testid="mg-prev-page"[^>]*disabled/);
     expect(listHtml).not.toMatch(/data-testid="mg-next-page"[^>]*disabled/);
+  });
+
+  it('分页条提供首页/末页与页码直达跳转，首末页按钮边界禁用正确', () => {
+    const first = renderView({ limit: 100, offset: 0 });
+    expect(first).toContain('data-testid="mg-first-page"');
+    expect(first).toContain('data-testid="mg-last-page"');
+    expect(first).toContain('data-testid="mg-page-jump-input"');
+    expect(first).toContain('data-testid="mg-page-jump-submit"');
+    expect(first).toMatch(/data-testid="mg-first-page"[^>]*disabled/);
+    expect(first).not.toMatch(/data-testid="mg-last-page"[^>]*disabled/);
+
+    const last = renderView({ limit: 100, offset: 100 });
+    expect(last).toContain('第 2 / 2 页');
+    expect(last).toMatch(/data-testid="mg-last-page"[^>]*disabled/);
+    expect(last).not.toMatch(/data-testid="mg-first-page"[^>]*disabled/);
+    // 只有一页时不渲染跳转表单
+    const single = renderView({
+      graphState: {
+        status: 'ok',
+        data: { ...GRAPH_READY, total_events: 2, has_more: false },
+        error: null,
+      },
+    });
+    expect(single).not.toContain('data-testid="mg-page-jump-input"');
+  });
+
+  it('多主题时渲染时期索引条，单主题时不出现', () => {
+    const single = renderView();
+    expect(single).not.toContain('data-testid="mg-period-index"');
+
+    const themes: MemoryGraphTheme[] = [
+      denseTheme('mgt_idx_nov_a', '2026-11-01T00:00:00Z', 6),
+      denseTheme('mgt_idx_nov_b', '2026-11-01T00:00:00Z', 6),
+      denseTheme('mgt_idx_dec', '2026-12-01T00:00:00Z', 6),
+      denseTheme('mgt_idx_jan', '2027-01-01T00:00:00Z', 6),
+    ];
+    const html = renderView({
+      graphState: { status: 'ok', data: denseGraph(themes), error: null },
+    });
+    expect(html).toContain('data-testid="mg-period-index"');
+    const jumps = html.match(/data-testid="mg-period-jump"/g) ?? [];
+    expect(jumps).toHaveLength(3);
+    expect(html).toContain('2026 年 11 月');
+    expect(html).toContain('2026 年 12 月');
+    expect(html).toContain('2027 年 1 月');
+    // 同月两个主题归并为一组，计数为 2
+    expect(html).toMatch(/>2026 年 11 月<span class="mg-period-index__count">2<\/span>/);
+    // 索引条只做视图定位，不改变后端归属：这两个主题仍是各自独立的星团
+    expect((html.match(/data-testid="mg-theme-node"/g) ?? [])).toHaveLength(4);
+    // 多主题（>=4）同时渲染主题速查输入框、雷达小地图与展开画布开关
+    expect(html).toContain('data-testid="mg-theme-search"');
+    expect(html).toContain('data-testid="mg-minimap"');
+    expect(html).toContain('data-testid="mg-expand-canvas"');
   });
 });
 

@@ -28,6 +28,13 @@ export interface MemoryGraphCanvasProps {
   selectedEventId: string | null;
   onSelectTheme: (themeId: string) => void;
   onSelectEvent: (eventId: string, themeId: string | null) => void;
+  /**
+   * 外部（时期索引条/主题速查）请求把镜头移到某个星域。
+   * `nonce` 变化即触发一次定位，相同的坐标重复点击也能再次生效。
+   */
+  focusRequest?: { x: number; y: number; nonce: number; minScale?: number } | null;
+  /** 主题速查命中集合（非空时高亮命中星团、淡出未命中星团）。 */
+  highlightedThemeIds?: ReadonlySet<string> | null;
 }
 
 interface ViewportTransform {
@@ -43,6 +50,20 @@ type HoveredItem =
 
 const MIN_SCALE = 0.28;
 const MAX_SCALE = 2.15;
+
+/** 首屏可读缩放下限：低于此比例时不再全览，而是聚焦最新星域。 */
+const READABLE_SCALE = 0.8;
+/** 全览缩放到这个比例以下即视为「无法阅读」，首屏改用聚焦镜头。 */
+const OVERVIEW_UNREADABLE_BELOW = 0.68;
+
+/** 缩放分级：缩远全览态隐藏事件标签，只保留主题主星与星云轮廓。 */
+export type ZoomTier = 'overview' | 'mid' | 'detail';
+
+export function zoomTierFor(scale: number): ZoomTier {
+  if (scale < 0.55) return 'overview';
+  if (scale < 0.95) return 'mid';
+  return 'detail';
+}
 
 function clampScale(value: number): number {
   return Math.max(MIN_SCALE, Math.min(MAX_SCALE, value));
@@ -62,10 +83,15 @@ export function MemoryGraphCanvas({
   selectedEventId,
   onSelectTheme,
   onSelectEvent,
+  focusRequest = null,
+  highlightedThemeIds = null,
 }: MemoryGraphCanvasProps): React.ReactElement {
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const [transform, setTransform] = useState<ViewportTransform>({ x: 0, y: 0, scale: 1 });
+  const [viewportSize, setViewportSize] = useState<{ w: number; h: number }>({ w: 960, h: 560 });
   const [dragging, setDragging] = useState(false);
+  const [animateGlide, setAnimateGlide] = useState(false);
+  const [expanded, setExpanded] = useState(false);
   const [hovered, setHovered] = useState<HoveredItem | null>(null);
   const dragRef = useRef<{
     pointerId: number;
@@ -76,7 +102,18 @@ export function MemoryGraphCanvas({
     moved: boolean;
   } | null>(null);
 
-  /** 让整幅星图居中并适配当前可视区域。 */
+  /** 全览所需的适配比例：不裁剪、不放大超过 1.05。 */
+  const fitScaleFor = useCallback(
+    (el: HTMLElement): number => {
+      const vw = el.clientWidth;
+      const vh = el.clientHeight;
+      if (vw <= 0 || vh <= 0) return 1;
+      return clampScale(Math.min((vw - 32) / layout.width, (vh - 32) / layout.height, 1.05));
+    },
+    [layout.height, layout.width],
+  );
+
+  /** 用户主动点击「适配全图」：整幅星图居中铺满，允许缩到不可读的全览态。 */
   const fitToView = useCallback(() => {
     const el = viewportRef.current;
     if (!el) {
@@ -86,15 +123,60 @@ export function MemoryGraphCanvas({
     const vw = el.clientWidth;
     const vh = el.clientHeight;
     if (vw <= 0 || vh <= 0) return;
-    const fitScale = clampScale(Math.min((vw - 32) / layout.width, (vh - 32) / layout.height, 1.05));
+    setViewportSize({ w: vw, h: vh });
+    setAnimateGlide(true);
+    const fitScale = fitScaleFor(el);
     const x = Math.round((vw - layout.width * fitScale) / 2);
     const y = Math.round((vh - layout.height * fitScale) / 2);
     setTransform({ x, y, scale: Number(fitScale.toFixed(3)) });
-  }, [layout.height, layout.width]);
+  }, [fitScaleFor, layout.height, layout.width]);
 
-  useEffect(() => {
-    fitToView();
-  }, [fitToView]);
+  /**
+   * 首屏/切换筛选后的镜头：整图放不下可读比例时，不展示缩成像素点的全览，
+   * 而是用可读缩放对准「最新时期主题」；否则按全览居中。
+   */
+  const focusDefaultView = useCallback(() => {
+    const el = viewportRef.current;
+    if (!el) {
+      setTransform({ x: 0, y: 0, scale: 1 });
+      return;
+    }
+    const vw = el.clientWidth;
+    const vh = el.clientHeight;
+    if (vw <= 0 || vh <= 0) return;
+    setViewportSize({ w: vw, h: vh });
+    setAnimateGlide(true);
+    const fitScale = fitScaleFor(el);
+    if (fitScale >= OVERVIEW_UNREADABLE_BELOW) {
+      const x = Math.round((vw - layout.width * fitScale) / 2);
+      const y = Math.round((vh - layout.height * fitScale) / 2);
+      setTransform({ x, y, scale: Number(fitScale.toFixed(3)) });
+      return;
+    }
+
+    // 最新星域：优先取时期最晚的主题，退回到画布上最靠右的星团
+    let anchor: { x: number; y: number } | null = null;
+    let anchorTs = Number.NEGATIVE_INFINITY;
+    for (const cluster of layout.themes) {
+      const ts = Date.parse(cluster.theme.period_start ?? '');
+      const key = Number.isNaN(ts) ? Number.NEGATIVE_INFINITY : ts;
+      if (anchor === null || key > anchorTs) {
+        anchor = { x: cluster.x, y: cluster.y };
+        anchorTs = key;
+      }
+    }
+    if (anchor === null) {
+      const scale = clampScale(READABLE_SCALE);
+      setTransform({ x: Math.round((vw - layout.width * scale) / 2), y: Math.round(vh * 0.5 - layout.height * 0.18 * scale), scale });
+      return;
+    }
+    const scale = clampScale(READABLE_SCALE);
+    setTransform({
+      x: Math.round(vw * 0.5 - anchor.x * scale),
+      y: Math.round(vh * 0.42 - anchor.y * scale),
+      scale: Number(scale.toFixed(3)),
+    });
+  }, [fitScaleFor, layout.height, layout.themes, layout.width]);
 
   const focusPoint = useCallback((cx: number, cy: number, minScale = 0.92) => {
     const el = viewportRef.current;
@@ -102,6 +184,8 @@ export function MemoryGraphCanvas({
     const vw = el.clientWidth;
     const vh = el.clientHeight;
     if (vw <= 0 || vh <= 0) return;
+    setViewportSize({ w: vw, h: vh });
+    setAnimateGlide(true);
     setTransform((prev) => {
       const nextScale = clampScale(Math.max(prev.scale, minScale));
       return {
@@ -111,6 +195,19 @@ export function MemoryGraphCanvas({
       };
     });
   }, []);
+
+  useEffect(() => {
+    focusDefaultView();
+  }, [focusDefaultView]);
+
+  /** 外部定位请求（时期索引条/主题速查）：把镜头平滑移到目标星域。 */
+  const lastFocusNonce = useRef<number | null>(null);
+  useEffect(() => {
+    if (!focusRequest) return;
+    if (lastFocusNonce.current === focusRequest.nonce) return;
+    lastFocusNonce.current = focusRequest.nonce;
+    focusPoint(focusRequest.x, focusRequest.y, focusRequest.minScale ?? READABLE_SCALE);
+  }, [focusPoint, focusRequest]);
 
   const selectionPointRef = useRef<{ x: number; y: number } | null>(null);
   useEffect(() => {
@@ -125,7 +222,7 @@ export function MemoryGraphCanvas({
     }
   }, [layout.eventMap, layout.themeMap, selectedEventId, selectedThemeId]);
 
-  /** 侧栏打开/收起或窗口尺寸变化时自动重新居中（有选中星体则保持居中，否则适配全图）。 */
+  /** 侧栏开合或窗口尺寸变化时重新取景：有选中星体就保持居中，否则回到可读首屏镜头。 */
   useEffect(() => {
     const el = viewportRef.current;
     if (!el || typeof ResizeObserver === 'undefined') return undefined;
@@ -139,13 +236,13 @@ export function MemoryGraphCanvas({
         if (target) {
           focusPoint(target.x, target.y, 0.86);
         } else {
-          fitToView();
+          focusDefaultView();
         }
       }
     });
     ro.observe(el);
     return () => ro.disconnect();
-  }, [fitToView, focusPoint]);
+  }, [focusDefaultView, focusPoint]);
 
   const zoomBy = useCallback((factor: number) => {
     const el = viewportRef.current;
@@ -162,26 +259,47 @@ export function MemoryGraphCanvas({
     });
   }, []);
 
-  /** 使用原生 non-passive wheel 监听实现星盘居中缩放，避免被动监听器 preventDefault 控制台报错。 */
+  /**
+   * 原生 non-passive wheel 监听：
+   * - `Ctrl`/`Meta` + 滚轮（含触控板捏合，浏览器会带上 ctrlKey）以指针为中心缩放；
+   * - 普通滚轮/双指滑动平移星盘，不再吞掉横向滑动；
+   * - 画布已可上下滚动且用户已缩放到出现留白时，才在边界处放行给页面滚动。
+   */
   useEffect(() => {
     const el = viewportRef.current;
     if (!el) return undefined;
     const onNativeWheel = (event: WheelEvent) => {
-      if (!event.ctrlKey && !event.metaKey && Math.abs(event.deltaY) < 4) return;
+      const wantsZoom = event.ctrlKey || event.metaKey;
+      if (wantsZoom) {
+        event.preventDefault();
+        setAnimateGlide(false);
+        const rect = el.getBoundingClientRect();
+        const pointerX = event.clientX - rect.left;
+        const pointerY = event.clientY - rect.top;
+        const factor = event.deltaY < 0 ? 1.12 : 0.89;
+        setTransform((prev) => {
+          const nextScale = clampScale(Number((prev.scale * factor).toFixed(3)));
+          const ratio = nextScale / prev.scale;
+          return {
+            scale: nextScale,
+            x: Math.round(pointerX - (pointerX - prev.x) * ratio),
+            y: Math.round(pointerY - (pointerY - prev.y) * ratio),
+          };
+        });
+        return;
+      }
+
+      // 平移：横向用 deltaX（触控板双指左右滑），纵向用 deltaY
+      const dx = event.deltaX;
+      const dy = event.deltaY;
+      if (dx === 0 && dy === 0) return;
       event.preventDefault();
-      const rect = el.getBoundingClientRect();
-      const pointerX = event.clientX - rect.left;
-      const pointerY = event.clientY - rect.top;
-      const factor = event.deltaY < 0 ? 1.12 : 0.89;
-      setTransform((prev) => {
-        const nextScale = clampScale(Number((prev.scale * factor).toFixed(3)));
-        const ratio = nextScale / prev.scale;
-        return {
-          scale: nextScale,
-          x: Math.round(pointerX - (pointerX - prev.x) * ratio),
-          y: Math.round(pointerY - (pointerY - prev.y) * ratio),
-        };
-      });
+      setAnimateGlide(false);
+      setTransform((prev) => ({
+        ...prev,
+        x: Math.round(prev.x - dx),
+        y: Math.round(prev.y - dy),
+      }));
     };
     el.addEventListener('wheel', onNativeWheel, { passive: false });
     return () => el.removeEventListener('wheel', onNativeWheel);
@@ -201,6 +319,7 @@ export function MemoryGraphCanvas({
         originY: transform.y,
         moved: false,
       };
+      setAnimateGlide(false);
       setDragging(true);
     },
     [transform.x, transform.y],
@@ -229,31 +348,79 @@ export function MemoryGraphCanvas({
     setDragging(false);
   }, []);
 
-  /** 聚焦逻辑：选中某个主题或事件时，高亮其星座归属，轻柔淡出无关星域。 */
+  /** 聚焦逻辑：选中某个主题/事件或输入主题速查词时，高亮目标星座，轻柔淡出无关星域。 */
   const activeFocus = useMemo(() => {
     if (selectedThemeId) {
       const cluster = layout.themeMap[selectedThemeId];
       const memberIds = new Set(cluster?.theme.event_ids ?? []);
-      return { themeId: selectedThemeId, eventIds: memberIds, hasFocus: true };
+      return {
+        themeIds: new Set([selectedThemeId]),
+        themeId: selectedThemeId,
+        eventIds: memberIds,
+        hasFocus: true,
+      };
     }
     if (selectedEventId) {
       const node = layout.eventMap[selectedEventId];
       return {
+        themeIds: node?.themeId ? new Set([node.themeId]) : new Set<string>(),
         themeId: node?.themeId ?? null,
         eventIds: new Set([selectedEventId]),
         hasFocus: true,
       };
     }
-    return { themeId: null, eventIds: new Set<string>(), hasFocus: false };
-  }, [layout.eventMap, layout.themeMap, selectedEventId, selectedThemeId]);
+    if (highlightedThemeIds && highlightedThemeIds.size > 0) {
+      const memberIds = new Set<string>();
+      for (const tid of highlightedThemeIds) {
+        const cluster = layout.themeMap[tid];
+        if (cluster) {
+          for (const eid of cluster.theme.event_ids) memberIds.add(eid);
+        }
+      }
+      return {
+        themeIds: highlightedThemeIds,
+        themeId: null,
+        eventIds: memberIds,
+        hasFocus: true,
+      };
+    }
+    return {
+      themeIds: new Set<string>(),
+      themeId: null,
+      eventIds: new Set<string>(),
+      hasFocus: false,
+    };
+  }, [highlightedThemeIds, layout.eventMap, layout.themeMap, selectedEventId, selectedThemeId]);
 
   const zoomPct = Math.round(transform.scale * 100);
+  const zoomTier = zoomTierFor(transform.scale);
+  const showMinimap = layout.themes.length >= 4;
+
+  /** 小地图点击瞬移：把小地图上的比例坐标换算成画布世界坐标并平滑飞镜。 */
+  const handleMinimapClick = useCallback(
+    (event: React.MouseEvent<SVGSVGElement>) => {
+      const rect = event.currentTarget.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const ratioX = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
+      const ratioY = Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height));
+      focusPoint(ratioX * layout.width, ratioY * layout.height, Math.max(transform.scale, READABLE_SCALE));
+    },
+    [focusPoint, layout.height, layout.width, transform.scale],
+  );
+
+  // 当前视口在画布世界坐标下的可见矩形（用于绘制小地图取景框）
+  const safeScale = Math.max(0.05, transform.scale);
+  const viewWorldX = Math.max(0, -transform.x / safeScale);
+  const viewWorldY = Math.max(0, -transform.y / safeScale);
+  const viewWorldW = Math.min(layout.width, viewportSize.w / safeScale);
+  const viewWorldH = Math.min(layout.height, viewportSize.h / safeScale);
 
   return (
     <div
-      className={`mg-stage mg-stage--${plate}${dragging ? ' mg-stage--dragging' : ''}`}
+      className={`mg-stage mg-stage--${plate}${dragging ? ' mg-stage--dragging' : ''}${expanded ? ' mg-stage--expanded' : ''}`}
       data-testid="mg-star-stage"
       data-plate={plate}
+      data-zoom-tier={zoomTier}
     >
       <div
         ref={viewportRef}
@@ -266,7 +433,7 @@ export function MemoryGraphCanvas({
         onPointerCancel={endDrag}
       >
         <div
-          className="mg-world"
+          className={`mg-world${animateGlide && !dragging ? ' mg-world--animated' : ''}`}
           style={{
             width: `${layout.width}px`,
             height: `${layout.height}px`,
@@ -349,7 +516,7 @@ export function MemoryGraphCanvas({
             {/* 主题星云光环与轨道圈 */}
             {layout.themes.map((cluster) => {
               const isSelected = selectedThemeId === cluster.theme.id;
-              const isHighlighted = activeFocus.themeId === cluster.theme.id;
+              const isHighlighted = activeFocus.themeIds.has(cluster.theme.id);
               const isDim = activeFocus.hasFocus && !isHighlighted;
               return (
                 <g
@@ -400,7 +567,7 @@ export function MemoryGraphCanvas({
           {/* HTML 交互节点层：主题主星 */}
           {layout.themes.map((cluster) => {
             const isSelected = selectedThemeId === cluster.theme.id;
-            const isRelated = activeFocus.themeId === cluster.theme.id;
+            const isRelated = activeFocus.themeIds.has(cluster.theme.id);
             const isDim = activeFocus.hasFocus && !isRelated;
             const periodLabel = formatThemePeriod(
               cluster.theme.period_start,
@@ -422,7 +589,7 @@ export function MemoryGraphCanvas({
                 aria-pressed={isSelected}
                 aria-label={`时期主题：${periodLabel}，${cluster.theme.summary}，共 ${cluster.totalEventCount} 件事件${
                   unloadedCount > 0 ? `，其中 ${unloadedCount} 件待展开加载` : ''
-                }`}
+                }${cluster.unloadedSampled ? `，轨道上抽样显示 ${cluster.unloadedPipCount} 个待展开星点` : ''}`}
                 onClick={() => {
                   onSelectTheme(cluster.theme.id);
                   focusPoint(cluster.x, cluster.y, 0.88);
@@ -441,13 +608,18 @@ export function MemoryGraphCanvas({
                   {cluster.totalEventCount} 件事
                   {unloadedCount > 0 ? ` · +${unloadedCount} 展开` : ''}
                 </span>
+                {cluster.unloadedSampled ? (
+                  <span className="mg-theme-node__sampled" aria-hidden="true">
+                    轨道抽样 {cluster.unloadedPipCount}
+                  </span>
+                ) : null}
               </button>
             );
           })}
 
-          {/* HTML 交互节点层：未在当前分页载入的主题事件虚星点 */}
+          {/* HTML 交互节点层：未在当前分页载入的主题事件虚星点（超过上限时抽样） */}
           {layout.unloadedPips.map((pip) => {
-            const isActive = activeFocus.themeId === pip.themeId;
+            const isActive = activeFocus.themeIds.has(pip.themeId);
             const isDim = activeFocus.hasFocus && !isActive;
             return (
               <button
@@ -488,7 +660,7 @@ export function MemoryGraphCanvas({
           {layout.events.map((node) => {
             const isSelected = selectedEventId === node.event.id;
             const isInFocusedTheme =
-              activeFocus.themeId !== null && node.themeId === activeFocus.themeId;
+              node.themeId !== null && activeFocus.themeIds.has(node.themeId);
             const isDim =
               activeFocus.hasFocus && !isSelected && !isInFocusedTheme && !activeFocus.eventIds.has(node.event.id);
             const isLone = node.themeId === null;
@@ -574,6 +746,39 @@ export function MemoryGraphCanvas({
         </div>
       ) : null}
 
+      {/* 右上角星域雷达小地图：多主题大画布下实时指示当前视口，点击任意位置飞镜直达 */}
+      {showMinimap ? (
+        <div className="mg-minimap" data-testid="mg-minimap" aria-label="星域雷达小地图">
+          <svg
+            className="mg-minimap__svg"
+            viewBox={`0 0 ${layout.width} ${layout.height}`}
+            preserveAspectRatio="xMidYMid meet"
+            onClick={handleMinimapClick}
+          >
+            {layout.themes.map((cluster) => {
+              const isSel = selectedThemeId === cluster.theme.id;
+              const isHit = activeFocus.themeIds.has(cluster.theme.id);
+              return (
+                <circle
+                  key={cluster.theme.id}
+                  cx={cluster.x}
+                  cy={cluster.y}
+                  r={isSel || isHit ? Math.max(46, layout.width * 0.014) : Math.max(30, layout.width * 0.009)}
+                  className={`mg-minimap__dot${isSel || isHit ? ' is-active' : ''}`}
+                />
+              );
+            })}
+            <rect
+              x={viewWorldX}
+              y={viewWorldY}
+              width={Math.max(40, viewWorldW)}
+              height={Math.max(40, viewWorldH)}
+              className="mg-minimap__viewport"
+            />
+          </svg>
+        </div>
+      ) : null}
+
       {/* 底部浮层栏：自适应防重叠排布图例与视角控制 */}
       <div className="mg-stage-footer">
         <div className="mg-legend" aria-label="星图图例">
@@ -620,9 +825,27 @@ export function MemoryGraphCanvas({
           <button
             type="button"
             className="mg-controls__btn mg-controls__btn--text"
+            data-testid="mg-fit-view"
             onClick={fitToView}
           >
             适配全图
+          </button>
+          <button
+            type="button"
+            className="mg-controls__btn mg-controls__btn--text"
+            data-testid="mg-focus-latest"
+            onClick={focusDefaultView}
+          >
+            聚焦最新
+          </button>
+          <button
+            type="button"
+            className="mg-controls__btn mg-controls__btn--text"
+            data-testid="mg-expand-canvas"
+            aria-pressed={expanded}
+            onClick={() => setExpanded((prev) => !prev)}
+          >
+            {expanded ? '还原高度' : '展开画布'}
           </button>
           <button
             type="button"
