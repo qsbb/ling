@@ -29,7 +29,7 @@ import hashlib
 import logging
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from ling.infra.db import session_scope
@@ -42,14 +42,19 @@ from ling.kernel.inbound_aggregator import (
     merge_inbound_items,
     resolve_reverse_wake,
 )
-from ling.kernel.visibility import group_id_from_window_ref, is_group_window_ref
-from ling.ports.channel import ChannelConnector
+from ling.kernel.visibility import GROUP_VISIBILITY, group_id_from_window_ref, is_group_window_ref
+from ling.ports.channel import ChannelConnector, GroupJargonAudience
 
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from sqlalchemy.ext.asyncio import AsyncSession
+
     from ling.contracts.v1 import ContactStatusEvent, InteractionEnvelope
+    from ling.infra.models import Window
     from ling.kernel.bridge import BridgeResult
+    from ling.kernel.cadence import GroupInterestPlan
+    from ling.ports.config import DialoguePolicy
 
 logger = logging.getLogger("ling.kernel.inbound")
 
@@ -677,6 +682,10 @@ def _log_inbound_behavior(
         outcome, status = "rejected", "未受理"
     elif 0 < result.parts_sent < result.parts_total:
         outcome, status = "partial_delivery", f"部分送达（{result.parts_sent}/{result.parts_total}）"
+    elif result.decision == "light_react":
+        outcome, status = "light_react", "已轻互动" if result.delivered else "轻互动未确认送达"
+    elif result.decision == "defer_and_watch":
+        outcome, status = "defer_and_watch", "稍后合并查看"
     elif result.delivered:
         outcome, status = "delivered", "已回复"
     elif result.delivery_uncertain:
@@ -842,3 +851,154 @@ __all__ = [
     "prepare_aggregated_inbound",
     "process_inbound_payload",
 ]
+
+
+GROUP_INTEREST_SPEAKER_SCOPE = "group_interest_speaker"
+
+
+async def group_jargon_audience(
+    session: AsyncSession, connector: object, *, account_ref: str | None, group_id: str | None, text: str, direct: bool,
+) -> GroupJargonAudience:
+    from ling.domains.memory.group_jargon import export_group_ids
+
+    verify = getattr(connector, "mutual_group_ids", None)
+    groups: frozenset[str] = frozenset()
+    if callable(verify) and account_ref and "[合并转发记录" not in text:
+        candidates = await export_group_ids(session, current_group=group_id, text=text, direct=direct)
+        if candidates:
+            groups = candidates.intersection(await verify(
+                account_ref=account_ref, candidates=candidates,
+            ))
+    return GroupJargonAudience(text, groups, direct)
+
+
+def _repeat_chain(
+    text: str, recent: Sequence[tuple[str, str, str | None]], subject_id: str | None,
+) -> int:
+    """Count a run of identical plain text from different people in this minute."""
+    from ling.domains.memory.group_jargon import normalize_term, unsuitable_jargon_source
+
+    if (
+        not 2 <= len(text) <= 40 or "\n" in text or any(char in text for char in "@[]<>")
+        or unsuitable_jargon_source(text) or not any(char.isalpha() for char in text)
+    ):
+        return 0
+    normalized = normalize_term(text)
+    senders = {subject_id} if subject_id else set()
+    count = 1
+    for role, previous, subject in recent:
+        if normalize_term(previous) != normalized:
+            break
+        if role == "actor" or subject is None:
+            return 0
+        count += 1
+        senders.add(subject)
+    return count if len(senders) >= 2 else 0
+
+
+async def plan_group_interest(
+    session: AsyncSession, window: Window, *, group_id: str, text: str,
+    addressed: bool, budget: int, policy: DialoguePolicy, env_timezone: str | None,
+    audience: GroupJargonAudience | None = None, can_react: bool = False,
+    recheck: bool = False, subject_id: str | None = None,
+) -> GroupInterestPlan:
+    import random
+    from datetime import time as clock_time
+    from datetime import timedelta
+    from zoneinfo import ZoneInfo
+
+    from sqlalchemy import func, or_, select
+
+    from ling.domains.memory.group_jargon import matches_term, recall_group_jargon
+    from ling.domains.proactive.service import _in_quiet_hours
+    from ling.infra.group_jargon import GroupCultureSettings
+    from ling.infra.models import EntityRow, MemoryEntityRow, MemoryRow, Message, Persona, utcnow
+    from ling.kernel.cadence import evaluate_group_interest
+    from ling.settings.user_preferences import effective_user_timezone
+
+    if addressed:
+        return evaluate_group_interest(addressed=True)
+    culture = await session.get(GroupCultureSettings, group_id)
+    now = utcnow()
+    actors = (await session.execute(select(func.count(Message.id), func.max(Message.created_at)).where(
+        Message.window_id == window.id, Message.role == "actor",
+        Message.created_at >= now - timedelta(minutes=5),
+        or_(Message.state == "completed", Message.delivery_confirmed_at.is_not(None)),
+    ))).one()
+    is_quiet = False
+    if policy.quiet_start != policy.quiet_end:
+        zone = await effective_user_timezone(session, subject_id=window.subject_id, env=env_timezone)
+        is_quiet = _in_quiet_hours(
+            now.astimezone(ZoneInfo(zone)).time(), clock_time(*policy.quiet_start), clock_time(*policy.quiet_end),
+        )
+    if is_quiet or actors[0] >= budget:
+        return evaluate_group_interest(quiet_hours=is_quiet, budget_exhausted=actors[0] >= budget)
+
+    # Use only visible vocabulary for this group. Private memory or another group's
+    # entities must not influence whether the bot decides to speak here.
+    jargon = await recall_group_jargon(
+        session, group_id=group_id, text=text,
+        mutual_groups=(),
+    )
+    bridge_hit = False
+    if audience and audience.mutual_groups:
+        bridge_hit = (await recall_group_jargon(
+            session, group_id=None, text=audience.text, mutual_groups=audience.mutual_groups,
+        )).matched
+    cutoff = now - timedelta(days=30)
+    memories = select(MemoryRow.id).where(
+        MemoryRow.source_window_id == window.id, MemoryRow.visibility == GROUP_VISIBILITY,
+        MemoryRow.retracted.is_(False), MemoryRow.archived_at.is_(None),
+        MemoryRow.superseded_by.is_(None), MemoryRow.updated_at >= cutoff,
+    )
+    values = await session.scalars(
+        select(MemoryRow.value).where(
+            MemoryRow.id.in_(memories), MemoryRow.slot.in_(("likes", "interest")),
+            MemoryRow.value.is_not(None),
+        ).order_by(MemoryRow.updated_at.desc()).limit(24)
+    )
+    entities = (await session.execute(
+        select(EntityRow.name, EntityRow.aliases)
+        .join(MemoryEntityRow, MemoryEntityRow.entity_id == EntityRow.id)
+        .where(MemoryEntityRow.record_type == "memory", MemoryEntityRow.memory_id.in_(memories))
+        .order_by(EntityRow.updated_at.desc()).limit(24)
+    )).all()
+    traits = await session.scalar(select(Persona.traits).where(Persona.id == window.persona_id))
+    interests = (traits or {}).get("interests", [])
+    terms = list(values)
+    if isinstance(interests, list):
+        terms.extend(interests[:24])
+    for name, aliases in entities:
+        terms.extend((name, *aliases[:8]))
+    topic_hit = any(isinstance(term, str) and len(term) >= 2 and matches_term(term, text) for term in terms)
+
+    traffic_query = select(Message.role, Message.text, Message.sender_subject_id, Message.id).where(
+        Message.window_id == window.id, Message.role.in_(("user", "actor")),
+        Message.created_at >= now - timedelta(minutes=1),
+        Message.retracted_at.is_(None),
+    )
+    traffic = (await session.execute(traffic_query.order_by(Message.sequence.desc()).limit(32))).all()
+    # Repeating an older line after it fell out of the short live window is a fresh chain.
+    recent = [(role, body, sender) for role, body, sender, _ in traffic]
+    repeat_count = _repeat_chain(text, recent, subject_id) if not recheck else 0
+    plan = evaluate_group_interest(
+        jargon_hit=jargon.matched or bridge_hit, topic_hit=topic_hit, repeat_text=text, repeat_count=repeat_count,
+        messages_per_minute=sum(role == "user" for role, _, _ in recent) + (0 if recheck else 1),
+        seconds_since_reply=(now - actors[1]).total_seconds() if actors[1] else float("inf"),
+        activity_level=culture.activity_level if culture else 0.5,
+        repeat_willingness=culture.repeat_willingness if culture else 0.2,
+        repeat_roll=random.random() if repeat_count in (2, 3) else 1.0,
+        can_react=can_react, recheck=recheck,
+    )
+    if plan.repeat_text:
+        return replace(plan, repeat_chain_id=traffic[repeat_count - 2].id)
+    return plan
+
+
+def record_group_interest(plan: GroupInterestPlan, *, window_id: str, turn_id: str | None = None) -> None:
+    from ling.logging_setup import emit_event
+
+    emit_event(
+        logger, logging.INFO, event_name="group_interest_decided", message="群聊兴趣度已判定",
+        attributes={"window_id": window_id, "turn_id": turn_id, **plan.telemetry()},
+    )

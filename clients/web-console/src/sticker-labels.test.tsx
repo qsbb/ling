@@ -103,6 +103,10 @@ function installFetch(routes: Routes): Call[] {
         platforms: PLATFORMS,
       });
     }
+    if (url.startsWith('/v1/stickers/candidates')) {
+      // 待审池常驻在隐藏的 Tab 里，挂载时会读一次候选；这组测试不关心它。
+      return jsonResponse({ items: [] });
+    }
     if (url === '/v1/stickers/auto-tag') {
       return routes.onAutoTag
         ? routes.onAutoTag()

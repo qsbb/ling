@@ -322,3 +322,73 @@ __all__ = [
     "plan_audio_segment_delays",
     "plan_delivery_chunks",
 ]
+
+
+GroupInterestAction = Literal["ignore", "light_react", "defer_and_watch", "reply"]
+
+
+@dataclass(frozen=True)
+class GroupInterestPlan:
+    action: GroupInterestAction
+    score: float
+    reason: str
+    defer_seconds: int | None = None
+    repeat_text: str | None = None
+    repeat_chain_id: str | None = None
+
+    def telemetry(self) -> dict[str, object]:
+        return {
+            "decision": self.action, "score": self.score, "reason_code": self.reason,
+            "defer_seconds": self.defer_seconds, "repeat_candidate": self.repeat_text is not None,
+        }
+
+    @property
+    def respond(self) -> bool:
+        return self.action == "reply"
+
+
+def evaluate_group_interest(
+    *,
+    addressed: bool = False,
+    jargon_hit: bool = False,
+    topic_hit: bool = False,
+    repeat_text: str | None = None,
+    repeat_count: int = 0,
+    messages_per_minute: int = 0,
+    seconds_since_reply: float = math.inf,
+    activity_level: float = 0.5,
+    repeat_willingness: float = 0.2,
+    repeat_roll: float = 1.0,
+    budget_exhausted: bool = False,
+    quiet_hours: bool = False,
+    can_react: bool = True,
+    recheck: bool = False,
+) -> GroupInterestPlan:
+    """Score spontaneous interaction after applying the existing group hard limits."""
+    if addressed:
+        return GroupInterestPlan("reply", 1.0, "directly_addressed")
+    if quiet_hours:
+        return GroupInterestPlan("ignore", 0.0, "quiet_hours")
+    if budget_exhausted:
+        return GroupInterestPlan("ignore", 0.0, "group_budget_exceeded")
+
+    score = round(_clamp(
+        0.13 + 0.28 * _clamp(activity_level)
+        + 0.52 * jargon_hit + 0.38 * topic_hit
+        - min(0.35, max(0, messages_per_minute - 8) * 0.018)
+        - 0.32 * _clamp((25 - seconds_since_reply) / 25),
+    ), 3)
+    if score >= 0.78:
+        return GroupInterestPlan("reply", score, "topic_interest")
+    if (
+        repeat_text and repeat_count in (2, 3) and not recheck
+        and seconds_since_reply >= 25 and messages_per_minute <= 16
+        and repeat_roll < 0.25 * _clamp(repeat_willingness)
+    ):
+        return GroupInterestPlan("light_react", score, "repeat_chain", repeat_text=repeat_text)
+    if score >= 0.54 and not recheck:
+        return GroupInterestPlan("defer_and_watch", score, "watch_topic", defer_seconds=5)
+    if score >= 0.35 and can_react:
+        return GroupInterestPlan("light_react", score, "light_interest")
+    fallback = "watch_complete" if recheck else "low_interest"
+    return GroupInterestPlan("ignore", score, fallback)

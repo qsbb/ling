@@ -241,7 +241,7 @@ describe('可编辑：每个字段都有控件，密钥只有密码框', () => {
     const http = render(makeConnector({
       fields: onebotFields().filter((field) => field.key !== 'LING_ONEBOT_WS_PORT'), status_reason: 'onebot_http_only',
     }));
-    expect(FIELD_IDS_FOR_TESTS.onebot).toHaveLength(13);
+    expect(FIELD_IDS_FOR_TESTS.onebot).toHaveLength(21);
     for (const key of FIELD_IDS_FOR_TESTS.onebot) {
       expect(reverse + direct + http).toContain(`data-testid="connector-input-${key}"`);
     }

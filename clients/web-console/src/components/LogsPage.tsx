@@ -39,12 +39,15 @@
  * 分类、级别、搜索、暂停、刷新会改变"拿到什么"，留在工具栏。
  * 混在一起的后果是有人把"暂停"当成一种显示偏好：它其实是在停请求。
  */
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { api } from '../api';
 import { explainError, type ExplainedError } from '../errors';
+import { emotionLabel } from '../stickerEmotions';
 import type { LogEntry, LogKind, LogLevel, LogQuery, LogsResponse } from '../types';
 import { AlertIcon, RefreshIcon, SettingsIcon } from './Icons';
 import { TurnTelemetryPanel } from './TurnTelemetryPanel';
+import { GroupDecisionBadges } from './GroupDecisionBadges';
+import { crossGroupCountFromLogEntry, decisionFromLogEntry } from '../groupCulture';
 import '../logs.css';
 
 /** 轮询间隔。2 秒：比人眼察觉新行的速度快，又不至于把接口打成压力源。 */
@@ -217,6 +220,157 @@ export function logLineParts(
     logger: entry.logger || '(未命名 logger)',
     message: displayLogMessage(entry.message),
   };
+}
+
+/* ==================================================================== 轻互动 */
+
+/**
+ * QQ 轻互动（贴表情 / 戳一戳 / 表情包）的识别。
+ *
+ * 一个回合可以**零正文**只做轻互动（Phase 1）。这类回合在日志里没有可读的正文，
+ * 不加说明就是一行空白或一句「轮次完成」，看不出她到底做了什么。证据散在几种形状里：
+ *
+ * - `actions`：`EmojiLikeAction{message_ref, emoji_id, emoji_label}` /
+ *   `PokeAction{target_user_ref, group_id}`（与 `contracts/v1.py` 同形，没有判别字段，按键区分）；
+ * - `expression.sticker` / `sticker` + `sticker_skipped` / `sticker_not_delivered` 事件的 `emotion`；
+ * - `turn_light_interactions` 事件只带 `action_count`：拿不到明细时退回「N 项」，不编具体动作。
+ *
+ * 行为日志把业务属性包在 `attributes.attributes` 里，两层都要看。
+ */
+export type LightInteractionKind = 'emoji_like' | 'poke' | 'sticker' | 'generic';
+
+export interface LightInteractionTag {
+  kind: LightInteractionKind;
+  /** 微标签里的一段，例如「贴表情 👍」。 */
+  text: string;
+}
+
+/** 连接器里 `_EMOJI_LIKE_IDS` 的反查：投递后 `emoji_id` 会被换成 QQ 表情数字 ID。 */
+export const QQ_EMOJI_GLYPHS: Readonly<Record<string, string>> = {
+  '76': '👍',
+  '66': '❤',
+  '63': '😂',
+  '109': '😮',
+  '5': '😭',
+  '99': '👏',
+};
+
+export function emojiGlyph(emojiId: unknown, emojiLabel: unknown): string {
+  const label = typeof emojiLabel === 'string' ? emojiLabel.trim() : '';
+  if (label) return label;
+  const id = typeof emojiId === 'number' ? String(emojiId) : typeof emojiId === 'string' ? emojiId.trim() : '';
+  if (!id) return '';
+  if (/^\d+$/.test(id)) return QQ_EMOJI_GLYPHS[id] ?? `#${id}`;
+  return id;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
+}
+
+function attributeLayers(entry: LogEntry): Record<string, unknown>[] {
+  const outer = asRecord(entry.attributes);
+  if (!outer) return [];
+  const inner = asRecord(outer.attributes);
+  return inner ? [outer, inner] : [outer];
+}
+
+const STICKER_EVENT_NOTES: Readonly<Record<string, string>> = {
+  sticker_skipped: '未发送',
+  sticker_not_delivered: '未送达',
+};
+
+/** 一条日志自己携带的轻互动（不看同一回合的其他行）。 */
+export function lightInteractionTags(entry: LogEntry): LightInteractionTag[] {
+  const tags: LightInteractionTag[] = [];
+  const push = (tag: LightInteractionTag) => {
+    if (!tags.some((item) => item.kind === tag.kind && item.text === tag.text)) tags.push(tag);
+  };
+  let actionCount = 0;
+  for (const layer of attributeLayers(entry)) {
+    if (Array.isArray(layer.actions)) {
+      for (const raw of layer.actions) {
+        const action = asRecord(raw);
+        if (!action) continue;
+        const declared = typeof action.type === 'string' ? action.type : typeof action.kind === 'string' ? action.kind : '';
+        if (declared === 'emoji_like' || 'emoji_id' in action) {
+          const glyph = emojiGlyph(action.emoji_id, action.emoji_label);
+          push({ kind: 'emoji_like', text: glyph ? `贴表情 ${glyph}` : '贴表情' });
+        } else if (declared === 'poke' || 'target_user_ref' in action) {
+          push({ kind: 'poke', text: '戳一戳' });
+        }
+      }
+    }
+    const expression = asRecord(layer.expression);
+    const pokes = expression?.poke;
+    if (Array.isArray(pokes) && pokes.length > 0) push({ kind: 'poke', text: '戳一戳' });
+    const sticker = expression?.sticker ?? layer.sticker;
+    const note = entry.event_name ? STICKER_EVENT_NOTES[entry.event_name] : undefined;
+    const emotion = typeof sticker === 'string' && sticker.trim()
+      ? sticker.trim()
+      : note && typeof layer.emotion === 'string' && layer.emotion.trim()
+        ? layer.emotion.trim()
+        : '';
+    if (emotion) push({ kind: 'sticker', text: `表情包「${emotionLabel(emotion)}」${note ?? ''}` });
+    const count = Number(layer.action_count);
+    if (Number.isFinite(count) && count > actionCount) actionCount = count;
+  }
+  if (tags.length === 0 && entry.event_name === 'turn_light_interactions' && actionCount > 0) {
+    push({ kind: 'generic', text: `${actionCount} 项` });
+  }
+  return tags;
+}
+
+function turnIdOf(entry: LogEntry): string | null {
+  if (entry.turn_id) return entry.turn_id;
+  for (const layer of attributeLayers(entry)) {
+    if (typeof layer.turn_id === 'string' && layer.turn_id) return layer.turn_id;
+  }
+  return null;
+}
+
+/**
+ * 按回合汇总轻互动：同一回合的「轮次完成」「收到消息 · 已回复」行自己不带明细，
+ * 要靠 `turn_id` 借用同回合其他行的证据。具体动作优先，只有「N 项」时才保留它。
+ */
+export function lightInteractionsByTurn(items: readonly LogEntry[]): Map<string, LightInteractionTag[]> {
+  const byTurn = new Map<string, LightInteractionTag[]>();
+  for (const entry of items) {
+    const turnId = turnIdOf(entry);
+    if (!turnId) continue;
+    const tags = lightInteractionTags(entry);
+    if (tags.length === 0) continue;
+    const merged = [...(byTurn.get(turnId) ?? [])];
+    for (const tag of tags) {
+      if (!merged.some((item) => item.kind === tag.kind && item.text === tag.text)) merged.push(tag);
+    }
+    const specific = merged.filter((tag) => tag.kind !== 'generic');
+    byTurn.set(turnId, specific.length > 0 ? specific : merged);
+  }
+  return byTurn;
+}
+
+/** 回合级的汇总行：这些行没有正文，轻互动是它们唯一能说明"做了什么"的东西。 */
+const TURN_SUMMARY_EVENTS = new Set(['turn_completed', 'inbound_received']);
+
+/** 一行该挂的轻互动标签：自己带的优先；回合汇总行与空正文行借用同回合的。 */
+export function rowLightInteractions(
+  entry: LogEntry,
+  byTurn: ReadonlyMap<string, LightInteractionTag[]>,
+): LightInteractionTag[] {
+  const own = lightInteractionTags(entry);
+  if (own.some((tag) => tag.kind !== 'generic')) return own;
+  const turnId = turnIdOf(entry);
+  const borrowed = turnId ? byTurn.get(turnId) ?? [] : [];
+  const blank = !entry.message.trim();
+  if (borrowed.length > 0 && (own.length > 0 || blank || TURN_SUMMARY_EVENTS.has(entry.event_name ?? ''))) {
+    return borrowed;
+  }
+  return own;
+}
+
+export function formatLightInteractions(tags: readonly LightInteractionTag[]): string {
+  return ['轻互动', ...tags.map((tag) => tag.text)].join(' · ');
 }
 
 /* ==================================================================== 轮询 */
@@ -802,6 +956,7 @@ export function LogsList({
 }: LogsListProps) {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const occurrences = new Map<string, number>();
+  const lightByTurn = useMemo(() => lightInteractionsByTurn(items), [items]);
 
   const copyEntry = (rowKey: string, entry: LogEntry) => {
     if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) return;
@@ -828,6 +983,9 @@ export function LogsList({
         const rowKey = `${identity}:${occurrence}`;
         const attrs = entry.attributes;
         const inbound = entry.event_name === 'inbound_received' ? attrs?.attributes as Record<string, unknown> | undefined : undefined;
+        const light = rowLightInteractions(entry, lightByTurn);
+        const lightText = light.length > 0 ? formatLightInteractions(light) : null;
+        const blankMessage = !parts.message.trim();
         return (
           <li
             className={`logs__row logs__row--${tone}`}
@@ -844,8 +1002,28 @@ export function LogsList({
             <span className={`logs__level logs__level--${tone}`}>{parts.level}</span>
             {showLogger ? <span className="logs__logger">{parts.logger}</span> : null}
             <span className="logs__message" title={parts.message !== entry.message ? entry.message : undefined}>
-              {parts.message}
+              {/* 零正文的回合不画成一行空白：有轻互动就只显示微标签，什么都没有也要说「无正文」。 */}
+              {blankMessage ? (
+                lightText ? null : <span className="logs__message-empty">（无正文）</span>
+              ) : (
+                parts.message
+              )}
+              {lightText ? (
+                <span
+                  className={`logs__light${blankMessage ? ' logs__light--solo' : ''}`}
+                  data-testid="logs-light-tag"
+                  data-kinds={light.map((tag) => tag.kind).join(' ')}
+                >
+                  {lightText}
+                </span>
+              ) : null}
             </span>
+            {/* 群聊兴趣度门控（`group_interest_decided`）：决策 · 得分 · 原因；命中共同群友跨群梗时另给一枚提示（QQ Phase 3）。 */}
+            <GroupDecisionBadges
+              decision={decisionFromLogEntry(entry)}
+              crossGroupCount={crossGroupCountFromLogEntry(entry)}
+              testid="logs-group-decision"
+            />
               </summary>
               <div className="logs__details">
                 <div className="logs__details-actions">
@@ -872,6 +1050,7 @@ export function LogsList({
                   <dt>来源</dt><dd>{entry.logger}</dd>
                   {entry.event_name ? <><dt>事件</dt><dd>{entry.event_name}</dd></> : null}
                   {typeof inbound?.reason === 'string' && inbound.reason ? <><dt>原因</dt><dd>{inbound.reason}</dd></> : null}
+                  {lightText ? <><dt>轻互动</dt><dd>{light.map((tag) => tag.text).join(' · ')}</dd></> : null}
                   {entry.trace_id ? <><dt>追踪</dt><dd>{entry.trace_id}</dd></> : null}
                   {entry.turn_id ? <><dt>轮次</dt><dd>{entry.turn_id}</dd></> : null}
                   {entry.session_id ? <><dt>会话</dt><dd>{entry.session_id}</dd></> : null}

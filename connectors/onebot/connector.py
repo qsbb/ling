@@ -1242,6 +1242,8 @@ class OneBotV11Connector(ChannelConnector):
                 "OneBot 响应不是 JSON（可能已发送但无法确认）",
             ) from exc
 
+        if not isinstance(body, dict):
+            raise ChannelError(ChannelErrorKind.uncertain, "OneBot 响应缺少回执字段")
         status = str(body.get("status") or "")
         retcode = body.get("retcode")
         # **retcode 是权威字段**：成功必须 retcode == 0 且 status 不是 failed。
@@ -1603,6 +1605,38 @@ class OneBotV11Connector(ChannelConnector):
                 text = parse_message(source, self_id=self_id, forward_texts=iter(forwards)).text if names else named.text
                 updates["parts"] = [InputPart(modality=Modality.text, text=text), *envelope.parts[1:]]
         return envelope.model_copy(update=updates) if updates else envelope
+
+    async def mutual_group_ids(
+        self, *, account_ref: str, candidates: frozenset[str],
+    ) -> frozenset[str]:
+        """Verify server-side membership for the connected bot and the exact QQ account."""
+        if not candidates or not account_ref.isascii() or not account_ref.isdigit():
+            return frozenset()
+        try:
+            async with asyncio.timeout(2):
+                groups = await self._call("get_group_list", {"no_cache": True})
+                if not isinstance(groups, list):
+                    return frozenset()
+                joined = {str(row.get("group_id")) for row in groups if isinstance(row, dict)}
+                semaphore = asyncio.Semaphore(8)
+
+                async def is_member(group_id: str) -> str | None:
+                    async with semaphore:
+                        try:
+                            member = await self._call("get_group_member_info", {
+                                "group_id": group_id, "user_id": account_ref, "no_cache": True,
+                            })
+                        except ChannelError:
+                            return None
+                    if (isinstance(member, dict) and str(member.get("user_id")) == account_ref
+                            and str(member.get("group_id")) == group_id):
+                        return group_id
+                    return None
+
+                results = await asyncio.gather(*(is_member(group) for group in candidates & joined))
+                return frozenset(group for group in results if group is not None)
+        except (ChannelError, TimeoutError):
+            return frozenset()
 
     async def _group_member_info(self, group_id: str, account: str) -> dict:
         key = (group_id, account)

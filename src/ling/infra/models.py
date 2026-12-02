@@ -410,6 +410,7 @@ class Turn(Base):
     )
     client_turn_id: Mapped[str] = mapped_column(String(128))
     state: Mapped[str] = mapped_column(String(32), default="pending", index=True)
+    group_interest: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     model_label: Mapped[str | None] = mapped_column(String(128), nullable=True)
     config_revision: Mapped[int] = mapped_column(Integer, default=0)
     error_code: Mapped[str | None] = mapped_column(String(48), nullable=True)

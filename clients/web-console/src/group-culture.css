@@ -1,0 +1,493 @@
+/* =========================================================================
+   群聊性格 / 群黑话与梗（GroupCulturePanel）与日志页的群聊决策透视。
+
+   颜色一律走主题 token（--paper* / --ink* / --accent* / --ok* / --warn*），
+   浅色 Warm Editorial 与暗色 Nocturne Atelier 自动跟随；只有共享控件里
+   写死了浅色值的地方（.switch、.banner 的边框）才在本文件末尾单独覆写，
+   且只覆写 .gc 作用域内的，不动 styles.css 的全局规则。
+   ========================================================================= */
+
+.gc {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  margin-top: 14px;
+}
+
+.gc-card .panel__note {
+  margin-top: 4px;
+}
+
+.gc__banner {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.gc__empty {
+  padding: 18px 16px;
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--radius-md);
+  background: var(--paper-raised);
+  color: var(--ink-soft);
+  font-size: 13px;
+  line-height: 1.7;
+  text-align: center;
+}
+
+.gc__hint {
+  margin: 0;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+/* ------------------------------------------------------------ 群聊性格 */
+
+.gc-personality {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.gc-slider {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.gc-slider__label {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.gc-slider__value {
+  min-width: 2.5em;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--accent);
+}
+
+.gc-slider__track {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.gc-slider__track input[type='range'] {
+  flex: 1 1 auto;
+  min-width: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.gc-slider__end {
+  flex-shrink: 0;
+  font-size: 12px;
+  color: var(--ink-faint);
+  white-space: nowrap;
+}
+
+.gc-slider__hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--ink-soft);
+}
+
+.gc-poke {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+
+.gc-segment {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--paper-sunken);
+  align-self: flex-start;
+  max-width: 100%;
+}
+
+.gc-segment__btn {
+  appearance: none;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  padding: 6px 14px;
+  background: transparent;
+  color: var(--ink-soft);
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.gc-segment__btn:hover {
+  color: var(--ink);
+}
+
+.gc-segment__btn--active {
+  background: var(--paper-elevated);
+  border-color: var(--line-strong);
+  color: var(--ink);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(58, 48, 34, 0.08);
+}
+
+/* ------------------------------------------------------------ 群选择器（两张卡片共用） */
+
+.gc-picker__row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px 16px;
+}
+
+.gc-picker__text h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.gc-picker__select {
+  flex: 0 1 300px;
+  min-width: 200px;
+}
+
+/* ------------------------------------------------------------ 群黑话：开关 */
+
+.gc-toolbar__switches {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.gc-select {
+  cursor: pointer;
+}
+
+.gc-switch {
+  cursor: pointer;
+}
+
+.gc-switch--on {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--ink);
+}
+
+.gc-list__bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+/* ------------------------------------------------------------ 群黑话：词条 */
+
+.gc-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.gc-item {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--paper-raised);
+  transition: opacity 0.15s ease;
+}
+
+.gc-item--disabled {
+  opacity: 0.6;
+}
+
+.gc-item__main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.gc-item__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+}
+
+.gc-item__term {
+  font-family: var(--font-serif);
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.gc-item__meaning {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--ink-soft);
+  overflow-wrap: anywhere;
+}
+
+.gc-item__example {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--ink-faint);
+  font-style: italic;
+  overflow-wrap: anywhere;
+}
+
+.gc-item__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px 6px;
+  flex-shrink: 0;
+}
+
+.gc-item__confirm {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.btn.gc-btn-sm {
+  min-height: 28px;
+  padding: 4px 9px;
+  font-size: 12px;
+}
+
+.btn.gc-btn-danger:hover:not(:disabled) {
+  color: var(--danger);
+}
+
+.gc-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 6px;
+  font-size: 11px;
+  line-height: 1.6;
+  border: 1px solid var(--line);
+  color: var(--ink-faint);
+  background: var(--paper-sunken);
+}
+
+.gc-tag--auto {
+  color: var(--accent);
+  border-color: var(--accent-soft);
+  background: var(--accent-soft);
+}
+
+/* 可见性胶囊：本身就是按钮，一键切换。 */
+.gc-pill {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 1px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: transparent;
+  color: var(--ink-soft);
+  font-size: 11.5px;
+  line-height: 1.6;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.gc-pill:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--ink);
+}
+
+.gc-pill:disabled {
+  cursor: progress;
+  opacity: 0.6;
+}
+
+.gc-pill--cross_group_ok {
+  border-color: var(--ok);
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.gc-pill--dormant {
+  border-style: dashed;
+  border-color: var(--line-strong);
+  background: transparent;
+  color: var(--ink-faint);
+}
+
+.gc-pill__note {
+  font-size: 10.5px;
+}
+
+/* ------------------------------------------------------------ 新增 / 编辑表单 */
+
+.gc-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  border: 1px solid var(--accent-soft);
+  border-radius: var(--radius-md);
+  background: var(--paper-sunken);
+}
+
+.gc-form__title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.gc-form__grid {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+  gap: 10px;
+}
+
+.gc-form__wide {
+  grid-column: 1 / -1;
+}
+
+.gc-form__error {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--danger);
+}
+
+@media (max-width: 640px) {
+  .gc-item {
+    flex-direction: column;
+  }
+
+  .gc-item__actions {
+    justify-content: flex-start;
+  }
+
+  .gc-form__grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .gc-slider__end {
+    font-size: 11px;
+  }
+}
+
+/* ------------------------------------------------------------ 日志页：群聊决策透视 */
+
+.gc-decision {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.gc-decision__chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--paper-sunken);
+  color: var(--ink-soft);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.gc-decision__chip--reply {
+  border-color: var(--ok);
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.gc-decision__chip--react {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.gc-decision__cross {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.logs__summary .gc-decision {
+  grid-column: 2 / -1;
+  margin-top: 2px;
+}
+
+/* ------------------------------------------------------------ 暗色（Nocturne Atelier） */
+
+:root[data-theme='dark'] .gc .switch {
+  background: var(--paper-elevated);
+  border-color: var(--line-strong);
+  color: var(--ink-soft);
+}
+
+:root[data-theme='dark'] .gc .gc-switch--on {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--ink);
+}
+
+:root[data-theme='dark'] .gc .banner--ok {
+  border-color: rgba(120, 194, 138, 0.32);
+}
+
+:root[data-theme='dark'] .gc .banner--error {
+  border-color: rgba(224, 123, 114, 0.32);
+}
+
+:root[data-theme='dark'] .gc-segment__btn--active {
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.4);
+}
+
+:root[data-theme='dark'] .gc-tag--auto {
+  border-color: rgba(149, 173, 126, 0.32);
+}
+
+:root[data-theme='dark'] .gc-form {
+  border-color: rgba(149, 173, 126, 0.24);
+}

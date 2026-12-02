@@ -166,6 +166,7 @@ if TYPE_CHECKING:
     from ling.domains.memory.service import MemoryHit
     from ling.infra.coordination import LeaseResult, SpeakLeaseStore
     from ling.kernel.context import CompiledContext
+    from ling.ports.channel import GroupJargonAudience
 
 # 排队等待参数：等不到就放弃对外流式（内容仍落库，前端能看到最终消息）
 # 排队最长等待：8 秒（32 × 0.25）。超过就放弃对外流式，
@@ -933,6 +934,7 @@ class TurnCoordinator:
         # 对方分享的 B 站视频她看到了什么（`domains/world/bili_watch`），带来源
         # 标注的外部观察，进上下文的 media 车道。
         shared_media_note: str = "",
+        jargon_audience: GroupJargonAudience | None = None,
     ) -> asyncio.Queue[TurnStreamEvent | None]:
         queue: asyncio.Queue[TurnStreamEvent | None] = asyncio.Queue()
         token = StopToken()
@@ -958,6 +960,7 @@ class TurnCoordinator:
                 user_sent_voice=user_sent_voice,
                 attention_note=attention_note,
                 shared_media_note=shared_media_note,
+                jargon_audience=jargon_audience,
             ),
             name=f"turn:{turn_id}",
         )
@@ -1007,6 +1010,7 @@ class TurnCoordinator:
         user_sent_voice: bool = False,
         attention_note: str = "",
         shared_media_note: str = "",
+        jargon_audience: GroupJargonAudience | None = None,
     ) -> None:
         started_at = time.monotonic()
         settings = self._settings
@@ -1252,6 +1256,7 @@ class TurnCoordinator:
                     # 知道（连接器给的），所以从上面一路透传下来。
                     current_message_platform_id=current_message_platform_id,
                     reply_reference=reply_reference,
+                    jargon_audience=jargon_audience,
                 )
                 messages = list(compiled.messages)
                 # 上下文里每条入站消息都带了 `[msg_id:…]`（见

@@ -56,6 +56,8 @@ import type {
   ConnectorResetResponse,
   ConnectorsResponse,
   ConnectorView,
+  OneBotQqFeatureFieldKey,
+  OneBotStickerCollectMode,
 } from '../types';
 import { AlertIcon, ArrowLeftIcon, CheckIcon, ChevronRightIcon, MessageIcon, RefreshIcon, SlidersIcon } from './Icons';
 import {
@@ -741,6 +743,123 @@ export function describeResetResult(result: ConnectorResetResponse): SaveNotice 
   };
 }
 
+/* ------------------------------------------------------- QQ 群聊互动与表情采集 */
+
+/**
+ * QQ Phase 1/2 新增的 OneBot 字段在界面上的呈现。
+ *
+ * 后端注册表只有 `text / switch / list` 三种控件提示，数字和枚举都按 `text` 下发；
+ * 这里按键名补上控件形态（数字框 / 下拉）与界面文案。**校验仍以后端为准**
+ * （`connector_fields.py` 的 `_check_*`），前端的 `min/max` 只是输入提示。
+ */
+export type FieldPreset =
+  | { label: string; hint?: string; control?: undefined }
+  | { label: string; hint?: string; control: 'number'; min: number; max?: number; unit: string }
+  | {
+      label: string;
+      hint?: string;
+      control: 'choice';
+      options: readonly { value: string; label: string }[];
+      /** 后端默认值（清除覆盖后回退到它）。 */
+      fallback: string;
+    }
+  | { label: string; hint?: string; control: 'list'; placeholder: string };
+
+/** 采集模式三档，顺序即下拉顺序。 */
+export const STICKER_COLLECT_MODES: readonly { value: OneBotStickerCollectMode; label: string }[] = [
+  { value: 'off', label: '关闭' },
+  { value: 'review', label: '进入待审池' },
+  { value: 'auto', label: '自动入库' },
+];
+
+export const ONEBOT_FIELD_PRESETS: Readonly<Record<OneBotQqFeatureFieldKey, FieldPreset>> = {
+  LING_ONEBOT_FORWARD_PARSE_ENABLED: {
+    label: '合并转发解析',
+    hint: '把聊天记录卡片展开成逐条消息再交给她读。',
+  },
+  LING_ONEBOT_FORWARD_MAX_NODES: {
+    label: '最多展开条数',
+    control: 'number',
+    min: 1,
+    max: 999,
+    unit: '条',
+  },
+  LING_ONEBOT_EMOJI_LIKE_ENABLED: {
+    label: '主动贴表情',
+    hint: '允许她给群消息贴表情回应，不必每次都开口。',
+  },
+  LING_ONEBOT_POKE_BYSTANDER_ENABLED: {
+    label: '围观互戳',
+    hint: '群友之间互戳也告诉她；关闭时只接收戳她本人的。',
+  },
+  LING_ONEBOT_STICKER_COLLECT_MODE: {
+    label: '采集模式',
+    hint: '待审池：识别后等你在「人设 › 表情与形象」里审核；自动入库：高置信度直接收录。',
+    control: 'choice',
+    options: STICKER_COLLECT_MODES,
+    fallback: 'review',
+  },
+  LING_ONEBOT_STICKER_MIN_SEEN: {
+    label: '触发次数阈值',
+    hint: '同一张图在群里出现满这么多次才交给视觉模型打标。',
+    control: 'number',
+    min: 1,
+    unit: '次',
+  },
+  LING_ONEBOT_STICKER_DAILY_QUOTA: {
+    label: '每日最大打标配额',
+    hint: '每天最多新增多少张候选；0 = 暂停新增。',
+    control: 'number',
+    min: 0,
+    unit: '张 / 天',
+  },
+  LING_ONEBOT_STICKER_GROUP_WHITELIST: {
+    label: '群白名单',
+    control: 'list',
+    placeholder: '每行一个群号。留空 = 不在任何群采集',
+  },
+};
+
+export function fieldPresetOf(key: string): FieldPreset | undefined {
+  return (ONEBOT_FIELD_PRESETS as Readonly<Record<string, FieldPreset>>)[key];
+}
+
+/** 「群聊互动与消息解析」组的键（顺序即展示顺序）。 */
+export const ONEBOT_INTERACTION_KEYS = [
+  'LING_ONEBOT_FORWARD_PARSE_ENABLED',
+  'LING_ONEBOT_FORWARD_MAX_NODES',
+  'LING_ONEBOT_EMOJI_LIKE_ENABLED',
+  'LING_ONEBOT_POKE_BYSTANDER_ENABLED',
+] as const satisfies readonly OneBotQqFeatureFieldKey[];
+
+/** 「表情包自动采集」组的键。 */
+export const ONEBOT_STICKER_COLLECT_KEYS = [
+  'LING_ONEBOT_STICKER_COLLECT_MODE',
+  'LING_ONEBOT_STICKER_MIN_SEEN',
+  'LING_ONEBOT_STICKER_DAILY_QUOTA',
+  'LING_ONEBOT_STICKER_GROUP_WHITELIST',
+] as const satisfies readonly OneBotQqFeatureFieldKey[];
+
+const ONEBOT_FEATURE_KEYS: readonly string[] = [...ONEBOT_INTERACTION_KEYS, ...ONEBOT_STICKER_COLLECT_KEYS];
+
+/**
+ * 依赖总开关的子项：总开关在**草稿**里关掉时，子项标成「暂不生效」。
+ *
+ * 不禁用输入框：先调好数值再打开总开关是正常操作；保存与否仍由用户决定。
+ */
+export function inactiveFieldNote(key: string, draft: Record<string, FieldDraft>): string | null {
+  if (key === 'LING_ONEBOT_FORWARD_MAX_NODES') {
+    const parent = draft.LING_ONEBOT_FORWARD_PARSE_ENABLED;
+    return parent?.kind === 'switch' && !parent.value ? '合并转发解析已关闭，此项暂不生效' : null;
+  }
+  if (key === 'LING_ONEBOT_STICKER_COLLECT_MODE' || !(ONEBOT_STICKER_COLLECT_KEYS as readonly string[]).includes(key)) {
+    return null;
+  }
+  const mode = draft.LING_ONEBOT_STICKER_COLLECT_MODE;
+  const value = mode && 'value' in mode ? String(mode.value) : '';
+  return value === 'off' ? '采集模式已关闭，此项暂不生效' : null;
+}
+
 /* ------------------------------------------------------------------ 表单控件 */
 
 export interface FieldControlProps {
@@ -798,6 +917,8 @@ export function FieldControl({
     );
   }
 
+  const preset = fieldPresetOf(key);
+
   switch (draft.kind) {
     case 'secret':
       return (
@@ -833,7 +954,9 @@ export function FieldControl({
           className="connector-input connector-input--list"
           value={draft.items.join('\n')}
           rows={Math.min(6, Math.max(3, draft.items.length + 1))}
-          placeholder="每行一项（例如 QQ 号）。留空 = 回退到默认"
+          placeholder={
+            preset?.control === 'list' ? preset.placeholder : '每行一项（例如 QQ 号）。留空 = 回退到默认'
+          }
           spellCheck={false}
           onChange={(event) =>
             onEdit({
@@ -862,20 +985,72 @@ export function FieldControl({
       );
     }
     case 'text':
-    default:
+    default: {
+      const value = (draft as { value: string }).value;
+      if (preset?.control === 'number') {
+        return (
+          <span className="connector-number">
+            <input
+              {...common}
+              type="number"
+              inputMode="numeric"
+              className="connector-input connector-input--number"
+              value={value}
+              min={preset.min}
+              max={preset.max}
+              step={1}
+              placeholder={isFieldSet(field) ? '' : '未设置'}
+              onChange={(event) => onEdit({ kind: 'text', value: event.target.value.trim() })}
+            />
+            <span className="connector-number__unit" aria-hidden="true">{preset.unit}</span>
+          </span>
+        );
+      }
+      if (preset?.control === 'choice') {
+        const known = preset.options.some((option) => option.value === value);
+        const fallbackLabel =
+          preset.options.find((option) => option.value === preset.fallback)?.label ?? preset.fallback;
+        return (
+          <select
+            {...common}
+            className="connector-input connector-input--select"
+            value={value}
+            onChange={(event) => onEdit({ kind: 'text', value: event.target.value })}
+          >
+            {preset.options.map((option) => (
+              <option key={option.value} value={option.value}>
+                {option.label}
+              </option>
+            ))}
+            {/* 环境变量里写了不认识的值：如实列出来，不悄悄显示成第一项。 */}
+            {!known && value !== '' ? <option value={value}>当前值 {value}（无效）</option> : null}
+            {/* 空串 = 走 `clear`（删掉网页覆盖），只有存在覆盖时才给这一项。 */}
+            {field.source === 'db' || value === '' ? (
+              <option value="">清除覆盖（回退默认：{fallbackLabel}）</option>
+            ) : null}
+          </select>
+        );
+      }
       return (
         <input
           {...common}
           type="text"
           className="connector-input"
-          value={(draft as { value: string }).value}
+          value={value}
           spellCheck={false}
           autoComplete="off"
           placeholder={isFieldSet(field) ? '' : '未设置'}
           onChange={(event) => onEdit({ kind: 'text', value: event.target.value })}
         />
       );
+    }
   }
+}
+
+/** 字段行的附加信息：分组渲染时由 `ConnectorFields` 按草稿算出。 */
+export interface FieldRowExtras {
+  /** 非空 = 依赖的总开关在草稿里关着，这一项暂不生效（仍可编辑）。 */
+  inactiveNote?: string | null;
 }
 
 /** 字段行：变量名 / 说明 / 来源（+ 密钥预览）/ 控件 / 密钥清除按钮。 */
@@ -887,20 +1062,38 @@ export function FieldRow({
   invalid,
   onEdit,
   onToggleClear,
-}: FieldControlProps & { onToggleClear: () => void }) {
+  inactiveNote = null,
+}: FieldControlProps & FieldRowExtras & { onToggleClear: () => void }) {
   const key = field.key || field.name;
   const id = `connector-input-${key}`;
   const set = isFieldSet(field);
+  const preset = fieldPresetOf(key);
+  const hint = inactiveNote ?? preset?.hint ?? null;
   return (
     <li
-      className={`connector-field${invalid ? ' connector-field--invalid' : ''}`}
+      className={`connector-field${invalid ? ' connector-field--invalid' : ''}${
+        inactiveNote ? ' connector-field--inactive' : ''
+      }`}
       data-testid={`connector-field-${key}`}
       data-source={field.source}
       data-invalid={invalid ? 'true' : undefined}
+      data-inactive={inactiveNote ? 'true' : undefined}
     >
-      <label className="connector-field__name" htmlFor={cleared ? undefined : id} title={key}>
-        {field.label}
+      <label
+        className="connector-field__name"
+        htmlFor={cleared ? undefined : id}
+        title={preset && preset.label !== field.label ? `${field.label}（${key}）` : key}
+      >
+        {preset?.label ?? field.label}
       </label>
+      {hint ? (
+        <p
+          className={`connector-field__hint${inactiveNote ? ' connector-field__hint--inactive' : ''}`}
+          data-testid={`connector-hint-${key}`}
+        >
+          {hint}
+        </p>
+      ) : null}
       <span className="connector-field__label">
         <span className="connector-field__key">{key}</span>
         {field.kind === 'secret' && field.preview ? (
@@ -1179,12 +1372,42 @@ function fieldsForKeys(fields: ConnectorField[], keys: readonly string[]) {
   return keys.flatMap((key) => byKey.get(key) ?? []);
 }
 
+/**
+ * OneBot 的一个功能分组（群聊互动 / 表情采集）。
+ *
+ * 不折叠：这两组是日常会调的行为开关，不是连接参数，藏进「高级设置」就等于没做。
+ */
+function OneBotFeatureGroup({ id, title, summary, fields, draft, renderField }: {
+  id: string;
+  title: string;
+  summary: string;
+  fields: ConnectorField[];
+  draft: Record<string, FieldDraft>;
+  renderField: (field: ConnectorField, extras?: FieldRowExtras) => ReactNode;
+}) {
+  if (!fields.length) return null;
+  const headingId = `onebot-feature-${id}-title`;
+  return (
+    <section className="connector-feature" data-testid={`onebot-group-${id}`} aria-labelledby={headingId}>
+      <header className="connector-feature__head">
+        <h4 className="connector-feature__title" id={headingId}>{title}</h4>
+        <p className="connector-feature__summary">{summary}</p>
+      </header>
+      <ul className="connector-fields">
+        {fields.map((field) =>
+          renderField(field, { inactiveNote: inactiveFieldNote(connectorFieldKey(field), draft) }),
+        )}
+      </ul>
+    </section>
+  );
+}
+
 function ConnectorFields({ connector, instanceId, form, change, renderField }: {
   connector: ConnectorView;
   instanceId?: string;
   form: ConnectorFormProps;
   change: ConnectorChangeRequest;
-  renderField: (field: ConnectorField) => ReactNode;
+  renderField: (field: ConnectorField, extras?: FieldRowExtras) => ReactNode;
 }) {
   const onebotFields = connector.fields;
   const has = (key: string) => onebotFields.some((field) => connectorFieldKey(field) === key && isFieldSet(field));
@@ -1209,17 +1432,17 @@ function ConnectorFields({ connector, instanceId, form, change, renderField }: {
     const main = fieldsForKeys(connector.fields, keys);
     const advanced = connector.fields.filter((field) => !keys.includes(connectorFieldKey(field)));
     return <>
-      <ul className="connector-fields">{main.map(renderField)}</ul>
+      <ul className="connector-fields">{main.map((field) => renderField(field))}</ul>
       {advanced.length ? (
         <details className="connector-group" open={advanced.some((field) => connectorFieldKey(field) === form.fieldError) || undefined}>
           <summary>高级设置与 Webhook</summary>
-          <ul className="connector-fields">{advanced.map(renderField)}</ul>
+          <ul className="connector-fields">{advanced.map((field) => renderField(field))}</ul>
         </details>
       ) : null}
     </>;
   }
   if (connector.id !== 'onebot') {
-    return <ul className="connector-fields">{connector.fields.map(renderField)}</ul>;
+    return <ul className="connector-fields">{connector.fields.map((field) => renderField(field))}</ul>;
   }
   const eventsPath = instanceId && instanceId !== DEFAULT_INSTANCE_ID
     ? `/v1/onebot/instances/${encodeURIComponent(instanceId)}/events`
@@ -1227,15 +1450,20 @@ function ConnectorFields({ connector, instanceId, form, change, renderField }: {
   const primary = fieldsForKeys(onebotFields, method === 'http'
     ? ONEBOT_PRIMARY.http : [...ONEBOT_PRIMARY[method], ONEBOT_SEND_ADDRESS]);
   const otherMethodKeys = ONEBOT_METHODS.flatMap((mode) => [...ONEBOT_PRIMARY[mode], ...ONEBOT_MODE_OPTIONS[mode]]);
+  const interaction = fieldsForKeys(onebotFields, ONEBOT_INTERACTION_KEYS);
+  const stickerCollect = fieldsForKeys(onebotFields, ONEBOT_STICKER_COLLECT_KEYS);
   const advanced = [
     ...fieldsForKeys(onebotFields, ONEBOT_MODE_OPTIONS[method]),
     ...fieldsForKeys(onebotFields, [ONEBOT_SEND_TOKEN, ...(method === 'direct' ? [] : [ONEBOT_IPS])]),
     ...onebotFields.filter((field) => {
       const key = connectorFieldKey(field);
-      return !otherMethodKeys.includes(key) && key !== ONEBOT_SEND_TOKEN && key !== ONEBOT_IPS;
+      return (
+        !otherMethodKeys.includes(key) && key !== ONEBOT_SEND_TOKEN && key !== ONEBOT_IPS
+        && !ONEBOT_FEATURE_KEYS.includes(key)
+      );
     }),
   ];
-  const shown = new Set([...primary, ...advanced].map(connectorFieldKey));
+  const shown = new Set([...primary, ...interaction, ...stickerCollect, ...advanced].map(connectorFieldKey));
   const pending = fieldsForKeys(onebotFields, [...Object.keys(change.set), ...change.clear])
     .filter((field) => !shown.has(connectorFieldKey(field)));
   const invalid = (fields: ConnectorField[]) => fields.some((field) => connectorFieldKey(field) === form.fieldError);
@@ -1256,18 +1484,34 @@ function ConnectorFields({ connector, instanceId, form, change, renderField }: {
         ) : method === 'http' ? (
           <p className="connector-group__note">上报路径：<code>{eventsPath}</code></p>
         ) : null}
-        <ul className="connector-fields">{primary.map(renderField)}</ul>
+        <ul className="connector-fields">{primary.map((field) => renderField(field))}</ul>
       </div>
+      <OneBotFeatureGroup
+        id="interaction"
+        title="群聊互动与消息解析"
+        summary="合并转发怎么读，以及她能不能用贴表情、戳一戳这类轻互动回应。"
+        fields={interaction}
+        draft={form.draft}
+        renderField={renderField}
+      />
+      <OneBotFeatureGroup
+        id="sticker-collect"
+        title="表情包自动采集"
+        summary="从白名单群里收集反复出现的表情图，交给视觉模型识别情绪与梗。"
+        fields={stickerCollect}
+        draft={form.draft}
+        renderField={renderField}
+      />
       {advanced.length ? (
         <details key={`${method}-options`} className="connector-group" data-testid="onebot-group-advanced" open={invalid(advanced) || undefined}>
           <summary>高级设置与可选凭据</summary>
-          <ul className="connector-fields">{advanced.map(renderField)}</ul>
+          <ul className="connector-fields">{advanced.map((field) => renderField(field))}</ul>
         </details>
       ) : null}
       {pending.length ? (
         <div className="connector-method-pending" data-testid="onebot-other-changes">
           <strong>其他接法中待保存的改动</strong>
-          <ul className="connector-fields">{pending.map(renderField)}</ul>
+          <ul className="connector-fields">{pending.map((field) => renderField(field))}</ul>
         </div>
       ) : null}
     </div>
@@ -1394,7 +1638,7 @@ export function ConnectorCard({
                   {emptyFieldsReason}
                 </p>
               ) : null}
-              <ConnectorFields connector={connector} instanceId={instanceId} form={form} change={change.change} renderField={(field) => {
+              <ConnectorFields connector={connector} instanceId={instanceId} form={form} change={change.change} renderField={(field, extras) => {
                   const key = field.key || field.name;
                   return (
                     <FieldRow
@@ -1406,6 +1650,7 @@ export function ConnectorCard({
                       invalid={form.fieldError === key}
                       onEdit={(value) => form.onEdit(key, value)}
                       onToggleClear={() => form.onToggleClear(key)}
+                      inactiveNote={extras?.inactiveNote ?? null}
                     />
                   );
               }} />

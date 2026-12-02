@@ -28,11 +28,18 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, cast
 
 from sqlalchemy import and_, or_, select, text
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.audit import behavior_event, hash_account_ref
-from ling.contracts.v1 import InteractionEnvelope, LightInteractionAction, ReplyTarget
+from ling.contracts.v1 import (
+    EmojiLikeAction,
+    InteractionEnvelope,
+    LightInteractionAction,
+    PokeAction,
+    ReplyTarget,
+)
 from ling.domains.conversation.service import (
     PLATFORM_MESSAGE_ID_SCOPE,
     ConversationService,
@@ -54,15 +61,16 @@ from ling.kernel.autonomy import (
 )
 from ling.kernel.decision import DecisionContext, classify_text
 from ling.kernel.turn import describe_turn_failure
-from ling.kernel.visibility import is_group_window_ref
+from ling.kernel.visibility import group_id_from_window_ref, is_group_window_ref
 from ling.logging_setup import emit_event
 from ling.ports.channel import GroupHistoryAccess, GroupHistoryProvider
 
 if TYPE_CHECKING:
     from ling.config import Settings
     from ling.infra.models import Turn
+    from ling.kernel.cadence import GroupInterestPlan
     from ling.models.router import ModelRouter
-    from ling.ports.channel import ChannelConnector
+    from ling.ports.channel import ChannelConnector, GroupJargonAudience
     from ling.settings.window_policy import RuntimeWindowSnapshot
 
 logger = logging.getLogger("ling.kernel.bridge")
@@ -844,6 +852,82 @@ class InboundBridge:
                 media_note=media_note,
             )
 
+        from ling.kernel.inbound_intake import (
+            group_jargon_audience,
+            plan_group_interest,
+            record_group_interest,
+        )
+
+        group_id = group_id_from_window_ref(envelope.window_ref) if window.channel == "onebot" else None
+        onebot = window.channel == "onebot"
+        interest = None
+        jargon_audience = None
+        poke_light = None
+        poke_banter = False
+        if onebot and not observe and command is None:
+            # Bridge only from the actual speaker's latest message. Reversed-wake and
+            # attention merges may include text from earlier messages.
+            current_text = "".join(part.text or "" for part in envelope.parts if part.modality.value == "text")
+            if not current_text.startswith("[戳一戳："):
+                direct = not is_group or envelope.mentions_actor or replied_to_actor
+                if not direct and is_group:
+                    direct = await self._names_actor(window, current_text)
+                jargon_audience = await group_jargon_audience(
+                    self._session, self._connector, account_ref=envelope.account_ref, group_id=group_id,
+                    text=current_text, direct=direct,
+                )
+            if group_id and current_text.startswith("[戳一戳：") and envelope.mentions_actor:
+                from ling.infra.group_jargon import GroupCultureSettings
+                from ling.kernel.cadence import GroupInterestPlan
+
+                culture = await self._session.get(GroupCultureSettings, group_id)
+                poke_banter = culture is not None and culture.poke_preference == "banter"
+                if culture is not None and culture.poke_preference == "ignore":
+                    interest = GroupInterestPlan("ignore", 0, "poke_ignored")
+                elif culture is not None and culture.poke_preference == "poke_back":
+                    caps = self._current_capabilities()
+                    if caps and caps.supports_poke and envelope.account_ref:
+                        poke_light = PokeAction(target_user_ref=envelope.account_ref, group_id=group_id)
+                        interest = GroupInterestPlan("light_react", 1, "poke_back")
+                    else:
+                        interest = GroupInterestPlan("ignore", 0, "poke_unavailable")
+            if group_id and interest is None:
+                addressed = addressed or bool(jargon_audience and jargon_audience.direct)
+                caps = self._current_capabilities()
+                interest = await plan_group_interest(
+                    self._session, window, group_id=group_id, text=current_text, addressed=addressed,
+                    budget=runtime_snapshot.resolved.group_turn_budget.value,
+                    policy=runtime_snapshot.config.dialogue,
+                    env_timezone=self._settings.user_timezone if self._settings else None,
+                    audience=jargon_audience, subject_id=subject_id,
+                    can_react=bool(caps and caps.supports_emoji_like and self._platform_message_id(envelope)),
+                )
+                # Unconfigured groups keep their existing policy for ordinary chatter.
+                # Matching vocabulary, interest and repetition can still create a plan.
+                if interest.reason not in {"directly_addressed", "quiet_hours", "group_budget_exceeded"}:
+                    from ling.domains.attention.service import GroupAttentionScheduler
+                    from ling.kernel.cadence import GroupInterestPlan
+
+                    if await GroupAttentionScheduler(self._session, actor_id=self._actor_id).has_interest_watch(window.id):
+                        interest = GroupInterestPlan("defer_and_watch", interest.score, "join_watch", defer_seconds=5)
+                if interest.reason == "low_interest":
+                    from ling.infra.group_jargon import GroupCultureSettings
+
+                    if await self._session.get(GroupCultureSettings, group_id) is None:
+                        record_group_interest(interest, window_id=window.id)
+                        interest = None
+            if (
+                interest is not None and not interest.respond
+                and not (_looks_urgent(text) and interest.reason not in {"quiet_hours", "group_budget_exceeded"})
+            ):
+                return await self._handle_group_interest(
+                    interest, window=window, envelope=envelope, subject_id=subject_id,
+                    text=readable, display_text=display_text, resume_message_id=resume_message_id,
+                    media_ids=media_ids, media_note=media_note, quoted_id=quoted_id, poke=poke_light,
+                )
+            if interest is not None and not interest.respond:
+                interest = None
+
         # 3) 注意力：群里的**普通**消息先不即时决策。
         # 用户要求"人不是整天都看着群，有人 @ 就看一下，或者刷到刚好就看一下"。
         # 这条只推迟**决策**，消息仍然落库并标 unseen——"还没看"和
@@ -853,7 +937,7 @@ class InboundBridge:
         # 先放着"，管的是策略；这里管的是资格（这个人/这个群有没有资格让她
         # 主动说话）。把两件事合并，配置一改就会让陌生人获得发言权。
         plain_group = is_group and not addressed and not _looks_urgent(text)
-        if observe or (plain_group and await self._defer_group_attention()):
+        if observe or (interest is None and plain_group and await self._defer_group_attention()):
             conversation = ConversationService(
                 self._session, actor_id=self._actor_id, persona_id=self._persona_id
             )
@@ -915,7 +999,8 @@ class InboundBridge:
         decision = await self._decide(
             window, text, subject_id, is_group,
             channel_mentioned=envelope.mentions_actor,
-            replied_to_actor=replied_to_actor,
+            replied_to_actor=replied_to_actor or (addressed and not envelope.mentions_actor),
+            **({"interest_reply": True} if interest and interest.reason == "topic_interest" else {}),
             attention_note=ticket.note if ticket is not None else "",
         )
         if not decision.respond and (command is None or is_group):
@@ -940,6 +1025,8 @@ class InboundBridge:
             await self._settle_merged_inputs(
                 handled_as="ignored", handled_reason=decision.reason
             )
+            if interest is not None:
+                record_group_interest(interest, window_id=window.id)
             if command is None:
                 await self._note_continuity_input(window, msg, envelope, subject_id, readable)
             await self._enqueue_shared_arrangement(msg, envelope, subject_id, text, quoted_id)
@@ -1004,6 +1091,9 @@ class InboundBridge:
             client_turn_id=envelope.external_event_id,
             config_revision=effective.revision,
         )
+        if interest is not None:
+            turn.group_interest = interest.telemetry()
+            record_group_interest(interest, window_id=window.id, turn_id=turn.id)
         emit_event(
             logger,
             logging.INFO,
@@ -1124,12 +1214,16 @@ class InboundBridge:
             **({"sender_role": envelope.sender_role} if envelope.sender_role else {}),
             current_message_platform_id=input_platform_id,
             reply_reference=reply_reference,
+            jargon_audience=jargon_audience,
             group_history=await self._group_history_access(window, envelope.window_ref),
             # resume 且不是反向唤醒 = 语音转写续跑；票据续跑不是语音。
             user_sent_voice=has_new_audio or (
                 resume_message_id is not None and wake_source is None and ticket is None
             ),
-            attention_note=ticket.note if ticket is not None else "",
+            attention_note=(
+                ticket.note if ticket is not None else
+                "对方刚戳了你一下，可以自然调侃一句。" if poke_banter else ""
+            ),
             shared_media_note=shared_watch.prompt if shared_watch is not None else "",
         )
         reply_text = turn_result.text
@@ -1360,6 +1454,13 @@ class InboundBridge:
         message = await self._session.get(Message, view.message_id)
         if message is None or message.memory_hidden_at is not None or message.retracted_at is not None:
             return
+        group_id = group_id_from_window_ref(envelope.window_ref) if window.channel == "onebot" else None
+        if group_id and text and not text.startswith("[戳一戳：") and "[合并转发记录" not in text:
+            from ling.domains.memory.group_jargon import enqueue_group_jargon
+
+            await enqueue_group_jargon(
+                self._session, window_id=window.id, group_id=group_id, now=message.created_at,
+            )
         await note_expression(self._session, window=window, subject_id=subject_id, source=message, text=text)
         await acknowledge_share(
             self._session, window=window, subject_id=subject_id, source=message,
@@ -2318,6 +2419,83 @@ class InboundBridge:
         # 否则群里接着它的话往下问，它会当成没叫它而沉默。
         return channel_mentioned or text_mentioned or replied_to_actor
 
+    async def _names_actor(self, window: Window, text: str) -> bool:
+        from ling.infra.models import Persona
+
+        name = await self._session.scalar(select(Persona.display_name).where(Persona.id == window.persona_id))
+        names = [name] if name else []
+        names.extend(("ling", "小ling", "阿岚", "灵"))
+        return any(re.search(
+            r"(?:^|[\s，。！、,:：])" + re.escape(name) + r"(?=$|[\s，。！、,:：?？]|你)",
+            text, re.IGNORECASE,
+        ) for name in names)
+
+    async def _handle_group_interest(
+        self, interest: GroupInterestPlan, *, window: Window, envelope: InteractionEnvelope,
+        subject_id: str, text: str, display_text: str, resume_message_id: str | None,
+        media_ids: list[str], media_note: str | None, quoted_id: str | None, poke: PokeAction | None,
+    ) -> BridgeResult:
+        from ling.domains.attention.service import INTEREST_WATCH_REASON, GroupAttentionScheduler
+        from ling.kernel.inbound_intake import GROUP_INTEREST_SPEAKER_SCOPE, record_group_interest
+
+        conversation = ConversationService(self._session, actor_id=self._actor_id, persona_id=self._persona_id)
+        defer_seconds = interest.defer_seconds
+        deferred = defer_seconds is not None
+        msg = await conversation.adopt_input(
+            resume_message_id, window.id, role="user", text=display_text,
+            handled_as=None if deferred else "ignored",
+            handled_reason=INTEREST_WATCH_REASON if deferred else interest.reason,
+            sender_subject_id=subject_id, attention_state="unseen" if deferred else "seen",
+        )
+        await self._remember_platform_message_id(msg.message_id, envelope)
+        await self._note_continuity_input(window, msg, envelope, subject_id, text)
+        await self._enqueue_shared_arrangement(msg, envelope, subject_id, text, quoted_id)
+        if defer_seconds is not None:
+            if envelope.account_ref:
+                await self._session.execute(insert(IdempotencyKey).values(
+                    id=new_id("idem"), scope=GROUP_INTEREST_SPEAKER_SCOPE,
+                    key=msg.message_id, result_ref=envelope.account_ref,
+                ).on_conflict_do_nothing(index_elements=[IdempotencyKey.scope, IdempotencyKey.key]))
+            await GroupAttentionScheduler(self._session, actor_id=self._actor_id).watch_interest(
+                window.id, message_id=msg.message_id, delay=defer_seconds,
+            )
+        if interest.repeat_chain_id:
+            claimed = await self._session.scalar(insert(IdempotencyKey).values(
+                id=new_id("idem"), scope="group_interest_repeat", key=interest.repeat_chain_id,
+            ).on_conflict_do_nothing(
+                index_elements=[IdempotencyKey.scope, IdempotencyKey.key],
+            ).returning(IdempotencyKey.id))
+            if claimed is None:
+                from ling.kernel.cadence import GroupInterestPlan
+
+                interest = GroupInterestPlan("ignore", interest.score, "repeat_already_claimed")
+        await self._session.commit()
+
+        delivery = ReplyDelivery(0, 0)
+        if interest.action == "light_react":
+            platform_id = self._platform_message_id(envelope)
+            actions: list[LightInteractionAction] = []
+            if poke is not None:
+                actions.append(poke)
+            elif platform_id and not interest.repeat_text:
+                actions.append(EmojiLikeAction(message_ref=platform_id, emoji_id="👍"))
+            if actions or interest.repeat_text:
+                delivery = await self._deliver(
+                    envelope=envelope, text=interest.repeat_text or "", subject_id=subject_id,
+                    actions=actions,
+                )
+                if delivery.delivered and interest.repeat_text:
+                    await conversation.add_message(window.id, role="actor", text=interest.repeat_text)
+                    await self._session.commit()
+        record_group_interest(interest, window_id=window.id)
+        return BridgeResult(
+            accepted=True, reason=interest.reason, decision=interest.action,
+            subject_id=subject_id, window_id=window.id, delivered=delivery.delivered,
+            parts_sent=delivery.parts_sent, parts_total=delivery.parts_total,
+            media_evidence_ids=media_ids, media_note=media_note,
+            handled_as=None if deferred else "ignored",
+        )
+
     async def _decide(
         self,
         window: Window,
@@ -2327,6 +2505,7 @@ class InboundBridge:
         *,
         channel_mentioned: bool = False,
         replied_to_actor: bool = False,
+        interest_reply: bool = False,
         # 票据续跑时她看到这些消息的处境（见 `TicketResume.note`）。
         attention_note: str = "",
     ):  # noqa: ANN202
@@ -2350,7 +2529,7 @@ class InboundBridge:
             is_group=is_group,
             mentioned=mentioned,
             # 私聊恒为"对我说"；群聊看是否点名/引用机器人
-            addressed_to_actor=(not is_group) or mentioned,
+            addressed_to_actor=(not is_group) or mentioned or interest_reply,
             is_question=is_question,
             recent_actor_turns=recent,
             explicitly_asked=explicitly_asked,
@@ -2469,6 +2648,7 @@ class InboundBridge:
         sender_role: str | None = None,
         reply_reference: ReplyReference | None = None,
         group_history: GroupHistoryAccess | None = None,
+        jargon_audience: GroupJargonAudience | None = None,
         user_sent_voice: bool = False,
         # 票据续跑时她看到这些消息的处境，进上下文的 self_state 车道。
         attention_note: str = "",
@@ -2510,6 +2690,7 @@ class InboundBridge:
             current_message_platform_id=current_message_platform_id,
             reply_reference=reply_reference,
             **({"group_history": group_history} if group_history is not None else {}),
+            **({"jargon_audience": jargon_audience} if jargon_audience is not None else {}),
             **({"user_sent_voice": True} if user_sent_voice else {}),
             **({"attention_note": attention_note} if attention_note else {}),
             **({"shared_media_note": shared_media_note} if shared_media_note else {}),

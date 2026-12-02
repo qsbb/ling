@@ -33,12 +33,14 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
+from typing import Protocol
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.conversation.service import ConversationService
-from ling.infra.models import AttentionCursorRow, utcnow
+from ling.infra.models import AttentionCursorRow, Message, utcnow
+from ling.ports.channel import GroupJargonAudience
 
 # ---------------------------------------------------------------- 参数
 # 全部是**经验初值，需实测**。设计说明见 docs/GROUP-POLLING-DESIGN.md。
@@ -57,6 +59,8 @@ MIN_LLM_INTERVAL_SECONDS = 15
 
 FOCUS_TTL_MINUTES = 15
 """「正在看」的租约时长。是状态不是事件。"""
+
+INTEREST_WATCH_REASON = "phase3_interest_watch"
 
 MENTION_WAIT_SECONDS = 8
 """群里被 @ 但没正文时，等多久看有没有补充。经验初值，需实测。"""
@@ -111,6 +115,16 @@ Chooser = Callable[..., Awaitable[object]]
 """把「这一批消息」拼成一段文本，交给决策，返回带 .respond/.reason 的对象。"""
 
 
+class _InterestPlan(Protocol):
+    @property
+    def action(self) -> str: ...
+
+    def telemetry(self) -> dict[str, object]: ...
+
+
+InterestRecheck = Callable[..., Awaitable[tuple[_InterestPlan, GroupJargonAudience | None]]]
+
+
 @dataclass(frozen=True)
 class PollResult:
     window_id: str
@@ -139,6 +153,8 @@ class PollResult:
     speaker_subject_id: str | None = None
     # 这次轮询写下的日志行 id（投递失败时同步改它的 decision）。
     poll_log_id: str | None = None
+    group_interest: dict | None = None
+    jargon_audience: GroupJargonAudience | None = None
 
     @property
     def saved_calls(self) -> int:
@@ -271,11 +287,42 @@ class GroupAttentionScheduler:
         await self._session.flush()
         return row.next_due_at
 
+    async def has_interest_watch(self, window_id: str, *, exclude_id: str | None = None) -> bool:
+        pending = select(Message.id).where(
+            Message.window_id == window_id, Message.attention_state == "unseen",
+            Message.retracted_at.is_(None), Message.memory_hidden_at.is_(None),
+            Message.handled_reason == INTEREST_WATCH_REASON,
+            Message.created_at >= utcnow() - timedelta(seconds=15),
+        )
+        if exclude_id is not None:
+            pending = pending.where(Message.id != exclude_id)
+        return await self._session.scalar(pending.limit(1)) is not None
+
+    async def watch_interest(
+        self, window_id: str, *, message_id: str, delay: int, now: datetime | None = None,
+    ) -> None:
+        """Schedule a short shared watch window. Later messages keep the first deadline."""
+        from sqlalchemy.dialects.postgresql import insert
+
+        moment = now or utcnow()
+        target = moment + timedelta(seconds=delay)
+        await self._session.execute(insert(AttentionCursorRow).values(
+            window_id=window_id, next_due_at=target, last_sequence=0,
+        ).on_conflict_do_nothing(index_elements=[AttentionCursorRow.window_id]))
+        cursor = await self._session.get(AttentionCursorRow, window_id, with_for_update=True)
+        assert cursor is not None
+        if (
+            not await self.has_interest_watch(window_id, exclude_id=message_id)
+            and (cursor.mention_deadline is None or cursor.mention_deadline <= moment)
+        ):
+            cursor.next_due_at = target
+
     async def poll_window(
         self,
         window_id: str,
         *,
         chooser: Chooser,
+        recheck_interest: InterestRecheck | None = None,
         now: datetime | None = None,
     ) -> PollResult:
         """刷一次这个窗口。
@@ -287,7 +334,10 @@ class GroupAttentionScheduler:
         conversation = ConversationService(
             self._session, actor_id=self._actor_id
         )
-        unseen = await conversation.unseen_messages(window_id, limit=MAX_BATCH)
+        watch_pending = recheck_interest is not None and await self.has_interest_watch(window_id)
+        unseen = await conversation.unseen_messages(
+            window_id, limit=MAX_BATCH, since=moment - timedelta(seconds=30) if watch_pending else None,
+        )
         cursor = await self.ensure_cursor(window_id, now=moment)
 
         if not unseen:
@@ -298,7 +348,10 @@ class GroupAttentionScheduler:
 
         # 冷却：同一窗口两次模型调用之间必须隔开。
         # 没有这条，聚焦就等于逐条调用，省钱无从谈起。
-        if cursor.last_call_at is not None:
+        interest_watch = recheck_interest is not None and any(
+            message.handled_reason == INTEREST_WATCH_REASON for message in unseen
+        )
+        if cursor.last_call_at is not None and not interest_watch:
             last = cursor.last_call_at
             if last.tzinfo is None:
                 from datetime import UTC
@@ -355,6 +408,13 @@ class GroupAttentionScheduler:
                 window_id, message_ids=[m.message_id for m in stale]
             )
         unseen = fresh
+        watched = [message for message in unseen if message.handled_reason == INTEREST_WATCH_REASON]
+        interest_recheck = recheck_interest if watched else None
+        interest_watch = interest_recheck is not None
+        target = watched[-1] if interest_watch else unseen[-1]
+        audience = None
+        interest_plan: _InterestPlan | None = None
+        choice: object
 
         # 标上「谁说的」，并按**最近说话的人**取关系。
         # 群窗口是多个人的：不标发言人，她只能看到一堆没主的话；
@@ -372,7 +432,12 @@ class GroupAttentionScheduler:
         )
 
         try:
-            choice = await chooser(batch_text, speaker_subject_id=speaker)
+            if interest_recheck is not None:
+                speaker = target.sender_subject_id
+                interest_plan, audience = await interest_recheck(unseen, target=target)
+                choice = interest_plan
+            else:
+                choice = await chooser(batch_text, speaker_subject_id=speaker)
         except Exception:  # noqa: BLE001 - 任何失败都不能写"看过"
             # 不推进游标、不标 seen：未读留在队列里下次再试
             cursor.next_due_at = moment + self._base
@@ -389,14 +454,15 @@ class GroupAttentionScheduler:
             return failed
 
         respond = bool(getattr(choice, "respond", False))
+        reacts = interest_plan is not None and interest_plan.action == "light_react"
         reason = str(getattr(choice, "reason", "") or "")
         ids = [m.message_id for m in unseen]
 
         # 决策成功之后才标已看
         await conversation.mark_seen(window_id, message_ids=ids)
-        target = unseen[-1].message_id
+        target_id = target.message_id
         for message in unseen:
-            if respond and message.message_id == target:
+            if respond and message.message_id == target_id:
                 await conversation.mark_handled(
                     message.message_id, handled_as="replied", handled_reason=reason
                 )
@@ -408,7 +474,8 @@ class GroupAttentionScheduler:
         cursor.last_sequence = max(
             int(cursor.last_sequence or 0), int(unseen[-1].sequence or 0)
         )
-        cursor.last_call_at = moment
+        if not interest_watch:
+            cursor.last_call_at = moment
         cursor.updated_at = moment
         cursor.next_due_at = moment + self._interval(cursor, moment)
         cursor.lease_until = None
@@ -417,15 +484,17 @@ class GroupAttentionScheduler:
         result = PollResult(
             window_id=window_id,
             unseen_count=len(unseen),
-            llm_calls=1,
+            llm_calls=0 if interest_watch else 1,
             baseline_calls=len(unseen),
             decision="replied" if respond else "ignored",
             reason=reason,
             # 只有决定开口才需要生成；"不回"时把批次文本也丢掉，
             # 免得调用方误以为还能拿它发点什么。
             batch_text=batch_text if respond else "",
-            target_message_id=target if respond else None,
+            target_message_id=target_id if respond or reacts else None,
             speaker_subject_id=speaker,
+            group_interest=interest_plan.telemetry() if interest_plan is not None else None,
+            jargon_audience=audience,
         )
         # 日志行 id 回填进结果：投递失败时 worker 要按它把 decision 改成
         # `reply_failed`。不带这个 id，"日志说回了、群里没动静"就没人能对上。

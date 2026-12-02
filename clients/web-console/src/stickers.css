@@ -198,3 +198,565 @@
   gap: 10px;
   flex-wrap: wrap;
 }
+
+/* =========================================================================
+ * 双 Tab：已收录图库 / 偷图待审池
+ * 二级分区用下划线 Tab，与上一级的胶囊 Tab（.domain-tabs）区分层级。
+ * ========================================================================= */
+
+.stk-tabs {
+  display: flex;
+  gap: 4px;
+  border-bottom: 1px solid var(--line);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.stk-tabs__tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 40px;
+  padding: 8px 14px;
+  margin-bottom: -1px;
+  border: none;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--ink-soft);
+  font-size: 13.5px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.stk-tabs__tab:hover {
+  color: var(--ink);
+}
+
+.stk-tabs__tab--active {
+  border-bottom-color: var(--accent);
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.stk-tabs__tab:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  border-radius: 6px 6px 0 0;
+}
+
+.stk-tabs__count {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--ink-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 待审角标：待办而非故障，用强调色而不是红色。 */
+.stk-tabs__badge {
+  min-width: 20px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #fbf9f4;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 18px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.stk__view {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+.stk__view[hidden] {
+  display: none;
+}
+
+.stk__img-wrap {
+  position: relative;
+}
+
+.stk__badge {
+  position: absolute;
+  left: 6px;
+  bottom: 6px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--ink);
+  border: 1px solid var(--line-strong);
+  font-size: 10.5px;
+}
+
+.stk__notice--warn {
+  border-color: var(--warn);
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+/* ------------------------------------------------------------------ 待审池 */
+
+.stk-pool {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.stk-pool__toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.stk-pool__filters {
+  display: inline-flex;
+  flex-wrap: wrap;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--paper);
+}
+
+.stk-pool__select-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--ink-soft);
+  cursor: pointer;
+}
+
+.stk-pool__select-all input {
+  accent-color: var(--accent);
+}
+
+/* 批量操作条：选中后吸顶，滚到列表深处也能直接批量处理。 */
+.stk-pool__batch {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  background: var(--paper-raised);
+  box-shadow: var(--shadow-soft);
+}
+
+.stk-pool__batch-count {
+  font-size: 13px;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.stk-pool__batch-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.stk-pool__batch-note {
+  font-size: 12px;
+  color: var(--ink-soft);
+}
+
+.stk-pool__empty-title {
+  margin: 0;
+  color: var(--ink);
+}
+
+.stk-pool__empty-hint {
+  margin: 6px 0 0;
+}
+
+.stk-pool__grid {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 12px;
+}
+
+.stk-pool__more {
+  align-self: center;
+}
+
+/* ------------------------------------------------------------------ 候选卡片 */
+
+.stk-cand {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--paper);
+  overflow: hidden;
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.stk-cand--selected {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.stk-cand--error {
+  border-color: var(--danger);
+}
+
+.stk-cand__media {
+  position: relative;
+  background: var(--paper-sunken);
+}
+
+.stk-cand__img {
+  display: block;
+  width: 100%;
+  aspect-ratio: 1 / 1;
+  object-fit: contain;
+}
+
+.stk-cand__img--broken {
+  display: grid;
+  place-items: center;
+  font-size: 12px;
+  color: var(--ink-faint);
+}
+
+.stk-cand__check {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  background: var(--paper-raised);
+  border: 1px solid var(--line-strong);
+  cursor: pointer;
+}
+
+.stk-cand__check input {
+  margin: 0;
+  cursor: pointer;
+  accent-color: var(--accent);
+}
+
+.stk-cand__confidence {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--paper-raised);
+  border: 1px solid var(--line);
+  color: var(--ink-soft);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.stk-cand__body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px 4px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.stk-cand__meta {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 2px 10px;
+  font-size: 11.5px;
+  color: var(--ink-soft);
+}
+
+.stk-cand__mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--ink);
+}
+
+/* 标签 + 梗文案的展示区本身就是编辑入口（点一下就地展开编辑器）。 */
+.stk-cand__tags-view {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  width: calc(100% + 16px);
+  padding: 7px 8px;
+  margin: 0 -8px;
+  border: 1px dashed transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  cursor: text;
+}
+
+.stk-cand__tags-view:hover:not(:disabled),
+.stk-cand__tags-view:focus-visible {
+  border-color: var(--line-strong);
+  background: var(--paper-raised);
+  outline: none;
+}
+
+.stk-cand__edit-hint {
+  position: absolute;
+  top: 6px;
+  right: 8px;
+  font-size: 11px;
+  color: var(--accent);
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+.stk-cand__tags-view:hover .stk-cand__edit-hint,
+.stk-cand__tags-view:focus-visible .stk-cand__edit-hint {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .stk-cand__edit-hint {
+    opacity: 1;
+  }
+}
+
+.stk-cand__chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding-right: 28px;
+}
+
+.stk-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--paper-raised);
+  color: var(--ink-soft);
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+
+.stk-chip--emotion {
+  border-color: transparent;
+  background: var(--accent-soft);
+  color: var(--ink);
+}
+
+.stk-chip--toggle {
+  cursor: pointer;
+}
+
+.stk-chip--toggle:hover {
+  border-color: var(--line-strong);
+  color: var(--ink);
+}
+
+.stk-chip--on {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.stk-cand__caption {
+  font-family: var(--font-serif);
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.stk-cand__scene {
+  font-size: 11.5px;
+  color: var(--ink-soft);
+  overflow-wrap: anywhere;
+}
+
+.stk-cand__pending,
+.stk-cand__muted {
+  font-size: 12px;
+  color: var(--ink-faint);
+}
+
+.stk-cand__flag {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--accent);
+}
+
+.stk-cand__warn {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--warn);
+}
+
+.stk-cand__error {
+  margin: 0;
+  font-size: 12px;
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+
+.stk-cand__editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px;
+  margin: 0 -8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: var(--paper-raised);
+}
+
+.stk-cand__presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.stk-cand__field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 11.5px;
+  color: var(--ink-soft);
+}
+
+.stk-cand__field .stk__input {
+  width: 100%;
+  flex: none;
+  font-size: 12.5px;
+  padding: 6px 8px;
+  background: var(--paper);
+}
+
+.stk-cand__textarea {
+  resize: vertical;
+  min-height: 52px;
+  font-family: inherit;
+}
+
+.stk-cand__editor-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.stk-cand__editor-note {
+  font-size: 11px;
+  color: var(--ink-faint);
+}
+
+.stk-cand__actions {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(0, 1fr));
+  gap: 6px;
+  padding: 10px 12px 12px;
+}
+
+.stk-cand__actions .btn,
+.stk-cand__editor-actions .btn {
+  font-size: 12.5px;
+  padding: 5px 10px;
+}
+
+.btn.stk-btn--danger {
+  color: var(--danger);
+}
+
+.btn.stk-btn--danger:hover:not(:disabled) {
+  border-color: var(--danger);
+}
+
+/* 两步确认的第二步：实底，和第一步一眼区分开。 */
+.btn.stk-btn--confirm,
+.btn.stk-btn--confirm:hover:not(:disabled) {
+  border-color: var(--danger);
+  background: var(--danger);
+  color: #fbf9f4;
+}
+
+@media (max-width: 560px) {
+  .stk-pool__grid {
+    grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+    gap: 10px;
+  }
+
+  .stk-pool__batch {
+    padding: 8px 10px;
+  }
+
+  .stk-pool__batch-actions {
+    width: 100%;
+  }
+
+  .stk-pool__batch-actions .btn {
+    flex: 1 1 auto;
+  }
+
+  .stk-cand__actions .btn,
+  .stk-tabs__tab {
+    min-height: 40px;
+  }
+}
+
+/* =========================================================================
+ * Nocturne Atelier（暗色）：替换上面少数几处硬编码浅色。
+ * ========================================================================= */
+
+:root[data-theme='dark'] .stk__error {
+  border-color: rgba(224, 123, 114, 0.34);
+}
+
+:root[data-theme='dark'] .stk-tabs__badge {
+  color: var(--accent-ink);
+}
+
+:root[data-theme='dark'] .btn.stk-btn--danger {
+  color: var(--danger);
+}
+
+:root[data-theme='dark'] .btn.stk-btn--danger:hover:not(:disabled) {
+  border-color: var(--danger);
+}
+
+:root[data-theme='dark'] .btn.stk-btn--confirm,
+:root[data-theme='dark'] .btn.stk-btn--confirm:hover:not(:disabled) {
+  border-color: var(--danger);
+  background: var(--danger);
+  color: #141413;
+}
+
+:root[data-theme='dark'] .stk-cand__check,
+:root[data-theme='dark'] .stk-cand__confidence {
+  background: rgba(20, 20, 19, 0.82);
+}
+
+:root[data-theme='dark'] .stk-pool__batch {
+  background: var(--paper-elevated);
+}
+
+:root[data-theme='dark'] .stk-cand__field .stk__input {
+  background: var(--paper-elevated);
+}
