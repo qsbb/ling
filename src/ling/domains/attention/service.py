@@ -129,6 +129,9 @@ InterestRecheck = Callable[..., Awaitable[tuple[_InterestPlan, GroupJargonAudien
 class PollResult:
     window_id: str
     unseen_count: int = 0
+    # Only set after the scheduler commits a successful read decision. The
+    # count of unread candidates by itself does not mean she looked at them.
+    read_count: int = 0
     # **决策**调用次数（0 或 1）。
     # 注意：这里只统计"要不要说话"的判断。"说什么"的生成是另一次调用，
     # 发生在决定要回之后——所以省下来的是**决策次数**，不是总调用数。
@@ -155,6 +158,26 @@ class PollResult:
     poll_log_id: str | None = None
     group_interest: dict | None = None
     jargon_audience: GroupJargonAudience | None = None
+
+    def observation(
+        self, *, text_delivered: bool | None = None, light_delivered: bool | None = None,
+    ) -> dict[str, str | int]:
+        """Operational facts, not a QQ read receipt and not model reasoning.
+
+        Legacy delivery helpers use bool: False does not distinguish an
+        explicit refusal from a network timeout. Never call it confirmed.
+        """
+        reacts = (self.group_interest or {}).get("decision") == "light_react"
+        speaks = self.decision in {"replied", "reply_failed"}
+        delivery = light_delivered if reacts else text_delivered if speaks else None
+        return {
+            "read": "looked" if self.read_count else "not_looked",
+            "read_count": self.read_count,
+            "action": "react" if reacts else "speak" if speaks else "pass" if self.read_count else "none",
+            "delivery": (
+                "not_attempted" if delivery is None else "confirmed" if delivery else "unconfirmed"
+            ),
+        }
 
     @property
     def saved_calls(self) -> int:
@@ -484,6 +507,7 @@ class GroupAttentionScheduler:
         result = PollResult(
             window_id=window_id,
             unseen_count=len(unseen),
+            read_count=len(ids),
             llm_calls=0 if interest_watch else 1,
             baseline_calls=len(unseen),
             decision="replied" if respond else "ignored",
@@ -621,7 +645,9 @@ def _narrate_poll(result: PollResult) -> str:
         return ""
     if result.decision == "replied":
         return f"看了下，{result.unseen_count} 条新消息，决定接话"
-    if result.decision in {"skipped", "ignored"}:
+    if result.decision == "skipped":
+        return "这次还没打开群看消息"
+    if result.decision == "ignored":
         tail = f"：{result.reason}" if result.reason else ""
         return f"看了下 {result.unseen_count} 条新消息，没接话{tail}"
     if result.decision == "missed":

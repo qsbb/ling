@@ -3765,6 +3765,7 @@ async def handle_attention_tick(payload: dict) -> None:
             calls += result.llm_calls
             baseline += result.baseline_calls
             failure = ""
+            text_delivered: bool | None = None
             if result.decision == "replied":
                 if not reply_delivery_enabled:
                     # 默认路径：决策即止（不花生成调用）。`replied` 在这里
@@ -3788,6 +3789,7 @@ async def handle_attention_tick(payload: dict) -> None:
                     except Exception as exc:  # noqa: BLE001 - 一个窗口失败不能拖垮整轮
                         logger.exception("群聊回应生成/投递异常 window=%s", window_id)
                         delivered, failure = False, f"生成/投递异常：{type(exc).__name__}"
+                    text_delivered = delivered
                     if delivered:
                         replied += 1
                     else:
@@ -3799,6 +3801,7 @@ async def handle_attention_tick(payload: dict) -> None:
                                 result, reason=failure or "未送达"
                             )
             light_delivered = None
+            reaction_delivery: bool | None = None
             if (getattr(result, "group_interest", None) or {}).get("decision") == "light_react":
                 light_delivered = False
                 if reply_delivery_enabled:
@@ -3809,6 +3812,7 @@ async def handle_attention_tick(payload: dict) -> None:
                     except Exception:  # noqa: BLE001 - a single delivery cannot abort the tick
                         await session.rollback()
                         logger.exception("延后轻互动投递异常 window=%s", window_id)
+                    reaction_delivery = light_delivered
             # **每个窗口都记一条**，包括"没回"。
             # 只记"决定回应"的话，"她为什么在群里不吭声"就查不到了——
             # 而那才是绝大多数情况。decision/reason 与私聊用同一套语义。
@@ -3826,6 +3830,7 @@ async def handle_attention_tick(payload: dict) -> None:
                     "baseline_calls": result.baseline_calls,
                     "reply_failure": failure,
                     "reply_delivery_enabled": reply_delivery_enabled,
+                    **result.observation(text_delivered=text_delivered, light_delivered=reaction_delivery),
                     **({"light_delivered": light_delivered} if light_delivered is not None else {}),
                 },
             )
