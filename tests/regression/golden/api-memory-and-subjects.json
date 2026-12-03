@@ -246,7 +246,8 @@
         }
       ],
       "next_cursor": "null",
-      "section": "string"
+      "section": "string",
+      "subject_name": "string"
     },
     "media_type": "application/json",
     "operation": "GET /v1/accounts/subjects/{subject_id}/details",
