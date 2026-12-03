@@ -645,7 +645,9 @@ class GroupAttentionScheduler:
         await self._session.flush()
         return replace(result, decision="reply_failed", reason=reason)
 
-    def _split_stale(self, unseen: list, moment: datetime, *, ttl: timedelta) -> tuple[list, list]:
+    def _split_stale(
+        self, unseen: list, moment: datetime, *, ttl: timedelta = timedelta(minutes=RELEVANCE_TTL_MINUTES),
+    ) -> tuple[list, list]:
         """按时效把未读分成（还没过期的，过了期的）。
 
         `created_at` 缺失时**当作新鲜**——宁可多看一眼，也不要因为读不到
