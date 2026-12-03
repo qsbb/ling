@@ -25,6 +25,7 @@ from ling.ports.model import (
     ModelChunkKind,
     ModelError,
     ModelErrorKind,
+    ModelNotFoundError,
     ModelProvider,
     ModelRequest,
     ModelTarget,
@@ -84,6 +85,7 @@ class StreamOutcome:
 class ModelRouter:
     """把 profile → provider/model 的解析与调用集中在一处。"""
 
+    MODEL_PROBE_MAX_TOKENS = 512
     BREAKER_THRESHOLD = 3
     BREAKER_COOLDOWN_SECONDS = 20.0
 
@@ -517,7 +519,7 @@ class ModelRouter:
     async def probe_model(
         self, config: EffectiveConfig, provider_id: str, model_id: str
     ) -> ProbeResult:
-        """Use a tiny text request to verify that one listed model can generate."""
+        """Verify visible text with one bounded request; do not retry or fall back."""
         cfg = config.providers.get(provider_id)
         if cfg is None:
             return ProbeResult(ok=False, detail=f"provider 未登记: {provider_id}")
@@ -529,7 +531,11 @@ class ModelRouter:
         request = ModelRequest(
             model_id=model_id,
             messages=[ChatMessageIn(role="user", content="Reply with OK.")],
-            max_tokens=4,
+            # Reasoning and visible text can share this budget. Respect a smaller
+            # configured provider cap; stop reading as soon as visible text arrives.
+            max_tokens=min(
+                self.MODEL_PROBE_MAX_TOKENS, cfg.max_output_effective() or self.MODEL_PROBE_MAX_TOKENS,
+            ),
             profile="dialogue.fast",
             config_revision=config.revision,
             timeout_seconds=min(cfg.timeout_seconds, 30.0),
@@ -547,24 +553,34 @@ class ModelRouter:
                 if chunk.done:
                     outcome = StreamOutcome(finish_reason=chunk.finish_reason)
                     detail = (
-                        "探测达到输出上限，未收到可见文本；这不代表模型不可用"
+                        "本次探测达到输出上限，未收到可见文本"
                         if outcome.no_output_reason == "output_limit"
                         else "模型请求完成，但没有返回文本"
                     )
                     return ProbeResult(
                         ok=False,
                         detail=detail,
+                        inconclusive=True,
                         latency_ms=int((time.monotonic() - started) * 1000),
                     )
             return ProbeResult(
                 ok=False,
-                detail="模型连接结束，没有返回结果",
+                detail="连接已结束，未收到可见文本或结束标记",
+                inconclusive=True,
                 latency_ms=int((time.monotonic() - started) * 1000),
             )
         except ModelError as exc:
             return ProbeResult(
                 ok=False,
-                detail=f"模型调用失败（{exc.kind.value}）",
+                detail=(
+                    ModelNotFoundError.safe_detail
+                    if isinstance(exc, ModelNotFoundError)
+                    else {
+                        ModelErrorKind.auth: "鉴权失败，请检查密钥及模型访问权限",
+                        ModelErrorKind.missing_secret: "供应商密钥未配置或无法读取",
+                        ModelErrorKind.error: "供应商返回错误，请检查端点和模型 ID",
+                    }.get(exc.kind, f"模型调用失败（{exc.kind.value}）")
+                ),
                 latency_ms=int((time.monotonic() - started) * 1000),
             )
         except Exception:  # noqa: BLE001

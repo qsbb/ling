@@ -423,7 +423,7 @@ function EditProviderForm({
                       </button>
                     </div>
                     {result && !dirty ? (
-                      <p className={`ms-model__probe-result ms-model__probe-result--${result.ok ? 'ok' : 'error'}`} role="status">
+                      <p className={`ms-model__probe-result ms-model__probe-result--${result.status}`} role="status">
                         {result.text}
                       </p>
                     ) : null}

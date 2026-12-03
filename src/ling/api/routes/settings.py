@@ -1933,6 +1933,9 @@ async def probe_provider_model(
         "provider_id": provider_id,
         "model_id": model_id,
         "ok": result.ok,
+        "status": (
+            "inconclusive" if result.inconclusive else "available" if result.ok else "unavailable"
+        ),
         "detail": result.detail,
         "latency_ms": result.latency_ms or 0,
         "models": result.models,
