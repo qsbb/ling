@@ -49,7 +49,8 @@ import type {
   MergeResult,
   UnmergeResult,
   UserInfo,
-  DashboardResponse,
+  DashboardScope,
+  DashboardPayload,
   VersionInfo,
   ReleaseCheck,
   ImageUpdateV2,
@@ -832,8 +833,9 @@ export const api = {
   me(): Promise<AuthResponse> {
     return request<AuthResponse>('/v1/auth/me');
   },
-  dashboard(signal?: AbortSignal): Promise<DashboardResponse> {
-    return request<DashboardResponse>('/v1/dashboard', signal ? { signal } : undefined);
+  dashboard(signal?: AbortSignal, scope?: DashboardScope): Promise<DashboardPayload> {
+    const query = scope ? '?scope=' + scope : '';
+    return request<DashboardPayload>('/v1/dashboard' + query, { signal });
   },
   changeAccount(current: string, username: string): Promise<{ username: string }> {
     return request<{ username: string }>(

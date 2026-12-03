@@ -184,7 +184,7 @@ def _patch_dashboard_services(
         def __init__(self, session, *, actor_id):  # noqa: ANN001
             pass
 
-        async def library_records(self, *, allow_actor_private, since):  # noqa: ANN001, ANN202
+        async def library_records(self, *, allow_actor_private, since, limit=None):  # noqa: ANN001, ANN202
             return []
 
     class _StubPhoneService:
