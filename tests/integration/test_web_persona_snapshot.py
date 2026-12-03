@@ -6,6 +6,8 @@ from collections.abc import AsyncIterator
 
 import pytest
 
+from ling.infra.db import session_scope
+from ling.infra.models import Window
 from ling.kernel.autonomy import Situation
 from ling.models.router import StreamOutcome
 from ling.ports.model import ModelChunk
@@ -92,3 +94,43 @@ async def test_web_persona_edit_between_decision_and_generation(
     elif initial_state == "create":
         assert "读取会话人格失败" not in caplog.text
         assert "本轮未注入人设" in caplog.text
+
+
+async def _activate_new_persona(env: TestEnv) -> str:
+    created = await env.client.post(
+        "/v1/personas", json={"display_name": "新角色", "system_prompt": "你是新角色。"}
+    )
+    assert created.status_code == 201, created.text
+    persona_id = str(created.json()["persona_id"])
+    assert persona_id != env.settings.persona_id
+    activated = await env.client.post(f"/v1/personas/{persona_id}/activate")
+    assert activated.status_code == 200, activated.text
+    return persona_id
+
+
+async def test_new_web_window_uses_active_persona_without_rebinding_pinned_window(
+    logged_in: TestEnv,
+) -> None:
+    old_id = await create_window(logged_in)
+    pinned = await logged_in.client.post(f"/v1/sessions/{old_id}/pin", json={"pinned": True})
+    assert pinned.status_code == 200, pinned.text
+    persona_id = await _activate_new_persona(logged_in)
+    new_id = await create_window(logged_in)
+
+    async with session_scope() as session:
+        old_window = await session.get(Window, old_id)
+        new_window = await session.get(Window, new_id)
+        assert old_window is not None and old_window.pinned_at is not None
+        assert old_window.persona_id == logged_in.settings.persona_id
+        assert new_window is not None and new_window.persona_id == persona_id
+
+
+async def test_first_web_window_from_empty_list_uses_active_persona(logged_in: TestEnv) -> None:
+    persona_id = await _activate_new_persona(logged_in)
+    listed = await logged_in.client.get("/v1/sessions")
+    assert listed.status_code == 200, listed.text
+    (item,) = listed.json()["sessions"]
+
+    async with session_scope() as session:
+        window = await session.get(Window, item["session_id"])
+        assert window is not None and window.persona_id == persona_id
