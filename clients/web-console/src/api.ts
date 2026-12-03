@@ -2410,15 +2410,15 @@ export const api = {
     return 'draft' in raw && raw.draft ? raw.draft : (raw as CreativeDraftRecord);
   },
 
-  /** `POST /v1/world/creative/{id}/share`：按目标平台能力矩阵裁决分享。 */
+  /** `POST /v1/world/creative/{id}/share`：按平台能力矩阵预览，不投递消息。 */
   async shareCreativeDraft(
     draftId: string,
     body: { channel: string; dnd_active?: boolean; daily_remaining?: number },
-  ): Promise<{ decision: string; reason: string; draft: CreativeDraftRecord }> {
+  ): Promise<{ decision: string; reason: string; simulated: boolean; delivered: boolean; draft: CreativeDraftRecord }> {
     const raw = await request<{
       decision?: string;
       reason?: string;
-      plan?: { decision?: string; reason?: string };
+      plan?: { decision?: string; reason?: string; simulated?: boolean; delivered?: boolean };
       draft: CreativeDraftRecord;
     }>(
       `/v1/world/creative/${encodeURIComponent(draftId)}/share`,
@@ -2427,6 +2427,8 @@ export const api = {
     return {
       decision: raw.decision ?? raw.plan?.decision ?? '',
       reason: raw.reason ?? raw.plan?.reason ?? '',
+      simulated: raw.plan?.simulated ?? true,
+      delivered: raw.plan?.delivered ?? false,
       draft: raw.draft,
     };
   },
