@@ -17,8 +17,8 @@ from tests.integration import test_onebot_loop as ob
 pytestmark = pytest.mark.w0_web
 
 
-@pytest.mark.parametrize("private_calendar", [True, False])
-async def test_focused_worker_projects_scene_before_group_model(logged_in, monkeypatch, private_calendar):
+@pytest.mark.parametrize("mode", ["private_calendar", "ordinary_scene", "no_scene"])
+async def test_focused_worker_projects_scene_before_group_model(logged_in, monkeypatch, mode):
     env = logged_in
     ob._install(env, ob.FakeOneBot())
     await ob._bind(env)
@@ -33,16 +33,17 @@ async def test_focused_worker_projects_scene_before_group_model(logged_in, monke
         window = await s.scalar(select(Window))
         old = await s.scalar(select(Message).where(Message.role == "user"))
         old.attention_state = "seen"
-        plan = await AgendaService(s, actor_id=env.settings.actor_id).propose_plan(
-            kind="errand", title="私人日历任务", start_at=now - timedelta(minutes=2),
-            end_at=now + timedelta(hours=1), source_event_ids=["life_calendar"] if private_calendar else [],
-            commitment_level="confirmed",
-        )
-        s.add(ActivityRow(id="calendar_activity", actor_id=env.settings.actor_id,
-                          kind="errand", state="running", plan_id=plan.plan_id))
-        await PresenceService(s, actor_id=env.settings.actor_id).commit_scene(
-            state="errand", activity_id="calendar_activity",
-        )
+        if mode != "no_scene":
+            plan = await AgendaService(s, actor_id=env.settings.actor_id).propose_plan(
+                kind="errand", title="私人日历任务", start_at=now - timedelta(minutes=2),
+                end_at=now + timedelta(hours=1), source_event_ids=["life_calendar"] if mode == "private_calendar" else [],
+                commitment_level="confirmed",
+            )
+            s.add(ActivityRow(id="calendar_activity", actor_id=env.settings.actor_id,
+                              kind="errand", state="running", plan_id=plan.plan_id))
+            await PresenceService(s, actor_id=env.settings.actor_id).commit_scene(
+                state="errand", activity_id="calendar_activity",
+            )
     settings = replace(env.settings, onebot_focused_group_windows=frozenset({window.id}),
                        onebot_focused_group_mode="on")
     monkeypatch.setattr(env.app.state, "settings", settings)
@@ -60,4 +61,7 @@ async def test_focused_worker_projects_scene_before_group_model(logged_in, monke
     assert (await send("非@普通消息", 9102)).json()["decision"] == "deferred_attention"
     await worker.handle_attention_tick({})
     assert captured and len(captured) == 1
-    assert captured[0].get("scene", "unknown") == ("unknown" if private_calendar else "errand"), captured
+    assert captured[0].get("scene", "unknown") == ("errand" if mode == "ordinary_scene" else "unknown"), captured
+    # Private-source redaction and the natural absence of scene use the same
+    # payload shape and independent energy value.
+    assert captured[0]["availability"] == "available", captured
