@@ -43,9 +43,10 @@ class CalendarLineage:
         """Scene facts from calendar ancestry have no ordinary chat/model witness."""
         if await self.referenced(scene.source_event_ids):
             return True
-        if not scene.activity_id:
+        activity_id = scene.activity_id or scene.expired_activity_id
+        if not activity_id:
             return False
-        activity = await self.session.get(ActivityRow, scene.activity_id, populate_existing=True)
+        activity = await self.session.get(ActivityRow, activity_id, populate_existing=True)
         return await self.activity(activity)
 
     async def activity(self, row: ActivityRow | None) -> bool:

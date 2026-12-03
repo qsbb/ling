@@ -166,6 +166,8 @@ class SceneView:
     expired: bool
     # Internal audience evidence; descriptions and channel responses do not emit it.
     source_event_ids: tuple[object, ...] = field(default=(), repr=False, compare=False)
+    # Keep expired ancestry for privacy filtering without reporting a live activity.
+    expired_activity_id: str | None = field(default=None, repr=False, compare=False)
 
     def dependency(self) -> DependencyValue[SceneView]:
         """投影成回退契约要的上游状态。
@@ -498,7 +500,9 @@ class PresenceService:
         if expired:
             # 过期不返回旧状态，避免"我还在读书"说三天
             return SceneView(
-                "unknown", None, None, row.origin, row.committed_at, expired=True
+                "unknown", None, None, row.origin, row.committed_at, expired=True,
+                source_event_ids=tuple(row.source_event_ids or ()),
+                expired_activity_id=row.activity_id,
             )
         return SceneView(
             state=str(row.state),
