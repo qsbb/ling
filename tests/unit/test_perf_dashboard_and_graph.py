@@ -17,7 +17,6 @@ from ling.infra.models import (
     MemoryEpisode,
     MemoryGraphEventRow,
     MemoryGraphEventSourceRow,
-    MemoryGraphThemeMemberRow,
     MemoryGraphThemeRow,
     MemoryRow,
 )
@@ -383,6 +382,14 @@ class _GraphFakeSession:
         return self._responses.pop(0)
 
 
+    async def execute(self, stmt: Any) -> Any:
+        class Rows(list):
+            def all(self):  # noqa: ANN202
+                return self
+
+        return Rows(await self.scalars(stmt))
+
+
 async def test_read_graph_purging_short_circuits(monkeypatch: pytest.MonkeyPatch) -> None:
     """read_graph() returns purging payload immediately when a purge is open."""
     async def fake_purge(session, *, subject_id):  # noqa: ANN001, ANN202
@@ -409,10 +416,10 @@ async def test_read_graph_purging_short_circuits(monkeypatch: pytest.MonkeyPatch
     assert session.statements == []
 
 
-async def test_read_graph_single_union_and_single_source_lookup_with_pagination(
+async def test_read_graph_hydrates_only_page_events_and_keeps_off_page_themes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """read_graph() runs scoped UNION once and _active_source_map once across page + themes."""
+    """Large global themes need live summaries, not full event/source ORM objects."""
     async def fake_purge(session, *, subject_id):  # noqa: ANN001, ANN202
         return False
 
@@ -453,23 +460,6 @@ async def test_read_graph_single_union_and_single_source_lookup_with_pagination(
         state="active",
         updated_at=t0 + timedelta(days=2),
     )
-    ev_old = MemoryGraphEventRow(
-        id="ev_1",
-        subject_id="sub-1",
-        summary="更新后预设加载失败，一起排查配置问题。",
-        summary_origin="source_compilation",
-        visibility="subject_private",
-        source_visibility="subject_private",
-        source_window_id="win-1",
-        occurred_start=t0,
-        occurred_end=t0,
-        source_event_ids=["turn:1"],
-        confidence=None,
-        dedupe_key="d1",
-        state="active",
-        updated_at=t0,
-    )
-
     ep3 = MemoryEpisode(
         id="ep_3",
         subject_id="sub-1",
@@ -520,30 +510,26 @@ async def test_read_graph_single_union_and_single_source_lookup_with_pagination(
         state="active",
     )
 
-    theme_links = [
-        MemoryGraphThemeMemberRow(theme_id="th_1", event_id="ev_1", position=0),
-        MemoryGraphThemeMemberRow(theme_id="th_1", event_id="ev_2", position=1),
-    ]
     source_links = [
         MemoryGraphEventSourceRow(event_id="ev_3", source_kind="episode", source_id="ep_3", position=0),
         MemoryGraphEventSourceRow(event_id="ev_2", source_kind="episode", source_id="ep_2", position=0),
-        MemoryGraphEventSourceRow(event_id="ev_1", source_kind="episode", source_id="ep_1", position=0),
     ]
 
     async def spy_active_source_map(session, *, subject_id, links, now, existing=None):  # noqa: ANN001, ANN202
         source_map_calls.append([(link.source_kind, link.source_id) for link in links])
-        return {("episode", "ep_3"): ep3, ("episode", "ep_2"): ep2, ("episode", "ep_1"): ep1}
+        return {("episode", "ep_3"): ep3, ("episode", "ep_2"): ep2}
 
     monkeypatch.setattr(graph_module, "_active_source_map", spy_active_source_map)
 
     # Page 1 has limit=2, offset=0 -> page_ids = ["ev_3", "ev_2"];
     # theme th_1 also needs off-page member "ev_1".
     session = _GraphFakeSession([
-        ["ev_3", "ev_2", "ev_1"],           # 1) single scoped_id_query (UNION JOIN)
-        [theme],                            # 2) active themes
-        theme_links,                        # 3) theme member links
-        [ev_old, ev_newest, ev_mid],        # 4) fetched MemoryGraphEventRow (intentionally unsorted)
-        source_links,                       # 5) fetched MemoryGraphEventSourceRow
+        [SimpleNamespace(total=3, id="ev_3"), SimpleNamespace(total=3, id="ev_2")],
+        [ev_mid, ev_newest],  # Intentionally unordered hydration.
+        source_links,
+        [theme],
+        [("th_1", "ev_2", 1, "episode", ep2.id, ep2.summary, ep2.occurred_at),
+         ("th_1", "ev_1", 0, "episode", ep1.id, ep1.summary, ep1.occurred_at)],
     ])
 
     result = await graph_module.read_graph(session, subject_id="sub-1", limit=2, offset=0)
@@ -561,11 +547,11 @@ async def test_read_graph_single_union_and_single_source_lookup_with_pagination(
     assert result["unclustered_event_ids"] == ["ev_3"]
     assert result["generated_at"] == (t0 + timedelta(days=3)).isoformat()
 
-    # Verify performance invariants: single UNION query + single _active_source_map call
-    assert len(source_map_calls) == 1
+    assert source_map_calls == [[("episode", "ep_3"), ("episode", "ep_2")]]
     assert len(session.statements) == 5
-    union_queries = [stmt for stmt in session.statements if "UNION" in str(stmt)]
-    assert len(union_queries) == 1, f"expected 1 UNION query, got {len(union_queries)}"
+    page_sql = str(session.statements[0])
+    assert "COUNT(" in page_sql.upper() and "LIMIT " in page_sql and "OFFSET " in page_sql
+    assert "UNION ALL" in page_sql
 
 
 async def test_active_source_map_deduplicates_and_uses_load_only() -> None:
