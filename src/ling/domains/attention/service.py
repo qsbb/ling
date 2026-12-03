@@ -147,6 +147,12 @@ class PollResult:
     focused: bool = False
     focused_action: str | None = None
     read_message_ids: tuple[str, ...] = ()
+    # Separate from the focused delivery contract above: these are diagnostics
+    # for this poll only, not authorization to reply to every candidate.
+    diagnostic_candidates: tuple[str, ...] = ()
+    diagnostic_expired: tuple[str, ...] = ()
+    diagnostic_reason: str = "unknown"
+    diagnostic_next_check: datetime | None = None
     # **决策**调用次数（0 或 1）。
     # 注意：这里只统计"要不要说话"的判断。"说什么"的生成是另一次调用，
     # 发生在决定要回之后——所以省下来的是**决策次数**，不是总调用数。
@@ -417,6 +423,9 @@ class GroupAttentionScheduler:
                     unseen_count=len(unseen),
                     baseline_calls=len(unseen),
                     decision="skipped",
+                    diagnostic_candidates=tuple(m.message_id for m in unseen),
+                    diagnostic_reason="group_poll_cooldown",
+                    diagnostic_next_check=cursor.next_due_at,
                 )
 
         # 先丢掉过期的：她忙了一下午，不该现在去回那条 5 小时前的
@@ -448,6 +457,7 @@ class GroupAttentionScheduler:
                 baseline_calls=len(stale),
                 decision="missed",
                 reason="过了时效，没来得及看",
+                diagnostic_expired=tuple(m.message_id for m in stale),
             )
             await self._log(missed, moment)
             return missed
@@ -471,6 +481,10 @@ class GroupAttentionScheduler:
                 skipped = PollResult(
                     window_id=window_id, unseen_count=len(unseen), focused=True,
                     decision="skipped", reason=readiness.reason,
+                    diagnostic_candidates=tuple(m.message_id for m in unseen),
+                    diagnostic_expired=tuple(m.message_id for m in stale),
+                    diagnostic_reason="group_poll_not_ready",
+                    diagnostic_next_check=cursor.next_due_at,
                 )
                 await self._log(skipped, moment)
                 return skipped
@@ -518,6 +532,10 @@ class GroupAttentionScheduler:
                 baseline_calls=len(unseen),
                 decision="failed",
                 reason="模型调用失败",
+                diagnostic_candidates=tuple(m.message_id for m in unseen),
+                diagnostic_expired=tuple(m.message_id for m in stale),
+                diagnostic_reason="group_poll_retry",
+                diagnostic_next_check=cursor.next_due_at,
             )
             await self._log(failed, moment)
             return failed
@@ -559,6 +577,10 @@ class GroupAttentionScheduler:
                     baseline_calls=len(unseen),
                     read_count=len(ids), focused=True, focused_action="watch",
                     decision="watch", reason="short_watch",
+                    diagnostic_candidates=tuple(ids),
+                    diagnostic_expired=tuple(m.message_id for m in stale),
+                    diagnostic_reason="group_poll_watch",
+                    diagnostic_next_check=cursor.next_due_at,
                 )
                 return replace(result, poll_log_id=await self._log(result, moment))
             if (respond or reacts) and selected is not None:
@@ -599,6 +621,15 @@ class GroupAttentionScheduler:
             focused=focused,
             focused_action=focus_action,
             read_message_ids=tuple(ids) if focused and (respond or reacts) else (),
+            diagnostic_candidates=tuple(ids),
+            diagnostic_expired=tuple(m.message_id for m in stale),
+            diagnostic_reason=(
+                "model_chose_silence" if focused and reason == "model_pass" else
+                reason if focused and reason == "group_budget_exceeded" else
+                "group_poll_invalid_decision" if focused and reason == "invalid_focus" else
+                reason if interest_plan is not None and isinstance(reason, str) and reason else
+                str(getattr(choice, "skip_code", "") or "group_poll_pass")
+            ),
             llm_calls=choice.model_calls if isinstance(choice, FocusedChoice) else (0 if interest_watch else 1),
             baseline_calls=len(unseen),
             decision=(

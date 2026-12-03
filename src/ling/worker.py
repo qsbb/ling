@@ -2877,7 +2877,29 @@ async def _claim_focused_reply(session, window_id: str, message_id: str) -> bool
     return claim is not None
 
 
-async def _deliver_focused_reaction(session, config, window, result) -> tuple[bool | None, str]:
+@dataclass
+class _GroupReplyEvidence:
+    status: str = "generation_failed"
+    reason: str = "no_deliverable_output"
+    turn_id: str | None = None
+    parts_sent: int | None = None
+    parts_total: int | None = None
+
+    def receipt_progress(self, sent: int, total: int, *, uncertain: bool = False) -> None:
+        self.parts_sent, self.parts_total = sent, total
+        if uncertain:
+            self.status, self.reason = "delivery_unknown", "delivery_uncertain"
+        elif sent == total:
+            self.status, self.reason = "delivered", "delivery_confirmed"
+        elif sent:
+            self.status, self.reason = "send_failed", "delivery_partial"
+        else:
+            self.status, self.reason = "send_failed", "delivery_not_confirmed"
+
+
+async def _deliver_focused_reaction(
+    session, config, window, result, *, evidence: _GroupReplyEvidence | None = None,
+) -> tuple[bool | None, str]:
     from ling.capabilities.delivery import DeliveryService
     from ling.contracts.v1 import EmojiLikeAction
     from ling.infra.security import new_id
@@ -2902,6 +2924,8 @@ async def _deliver_focused_reaction(session, config, window, result) -> tuple[bo
         actor_id=window.actor_id, subject_id=result.speaker_subject_id,
         plan_id=f"focus_{result.target_message_id}", part_ordinal=1,
     )
+    if evidence is not None:
+        evidence.receipt_progress(int(outcome.delivered), 1, uncertain=outcome.state.value == "uncertain")
     return outcome.delivered, "" if outcome.delivered else outcome.state.value
 
 
@@ -2912,6 +2936,7 @@ async def _reply_in_group_window(  # noqa: ANN001
     window,
     result,
     runtime_snapshot=None,
+    evidence: _GroupReplyEvidence | None = None,
 ) -> tuple[bool, str]:
     """把「决定回了」变成「真的发出去了」：生成 → 投递。
 
@@ -2936,6 +2961,8 @@ async def _reply_in_group_window(  # noqa: ANN001
     settings = get_settings()
     router = _MEMORY_ROUTER
     if router is None:
+        if evidence is not None:
+            evidence.status, evidence.reason = "provider_failed", "provider_unavailable"
         return False, "模型路由未就绪"
 
     # 生成用的 subject 是**最近开口的那个人**：群窗口的 subject 是主人，
@@ -2945,6 +2972,8 @@ async def _reply_in_group_window(  # noqa: ANN001
     if is_focused:
         focus_platform_id = await _focused_reply_source(session, config, window, result)
         if not focus_platform_id or not await _claim_focused_reply(session, window.id, result.target_message_id):
+            if evidence is not None:
+                evidence.status, evidence.reason = "rule_skip", "group_reply_source_unavailable"
             return False, "接话对象已失效或这次参与已认领"
         subject_id = result.speaker_subject_id
     else:
@@ -2957,6 +2986,8 @@ async def _reply_in_group_window(  # noqa: ANN001
         client_turn_id=f"focus_{result.target_message_id}" if is_focused else new_id("attn"),
         config_revision=effective.revision,
     )
+    if evidence is not None:
+        evidence.turn_id = turn.id
     group_interest = getattr(result, "group_interest", None)
     if group_interest is not None:
         turn.group_interest = group_interest
@@ -3012,6 +3043,8 @@ async def _reply_in_group_window(  # noqa: ANN001
         try:
             event = await asyncio.wait_for(queue.get(), timeout=180.0)
         except TimeoutError:
+            if evidence is not None:
+                evidence.reason = "group_generation_timeout"
             return False, "生成超时"
         if event is None:
             break
@@ -3027,7 +3060,16 @@ async def _reply_in_group_window(  # noqa: ANN001
                 reply_text = draft.text
             expression = data.get("expression") or expression
             actions, reply_target = read_light_interactions(data)
+            if evidence is not None and data.get("decision") == "silence":
+                evidence.status, evidence.reason = "model_silence", "model_chose_silence"
             if name == "turn.failed":
+                if evidence is not None:
+                    from ling.kernel.bridge import _PROVIDER_FAILURE_CODES
+
+                    error = data.get("error")
+                    code = error.get("code") if isinstance(error, dict) else None
+                    if isinstance(code, str) and code in _PROVIDER_FAILURE_CODES:
+                        evidence.status, evidence.reason = "provider_failed", code
                 # 与入站桥同一段说明（`describe_turn_failure`）：``ModelError``
                 # 那条路不填 ``detail``，只读 detail 会让日志只剩
                 # 「失败：turn.failed |」——用户无从知道该改密钥、模型名还是额度。
@@ -3071,10 +3113,16 @@ async def _reply_in_group_window(  # noqa: ANN001
             return False, "试点轮询只支持文字"
         channel = str(window.channel or "")
         if channel in {"", "web"}:
+            if evidence is not None and voice_message.speech_state == "ready":
+                evidence.status, evidence.reason = "delivered", "group_reply_web_visible"
             return voice_message.speech_state == "ready", ""
         connector = await _connector_for_window(window)
         if connector is None:
+            if evidence is not None:
+                evidence.status, evidence.reason = "send_failed", "connector_unavailable"
             return False, "语音来源实例当前不可用"
+        if evidence is not None:
+            evidence.status, evidence.reason = "delivery_unknown", "group_voice_unconfirmed"
         delivered = await VoiceReplyService(session, settings=settings).deliver(
             voice_message,
             connector=connector,
@@ -3098,18 +3146,26 @@ async def _reply_in_group_window(  # noqa: ANN001
             return False, "试点轮询需要平台投递回执"
         # Web 面板本身就是投递面：轮次已经把她的话写进 messages，
         # 用户下次打开就能看到。没有外部渠道可发，也不算失败。
+        if evidence is not None:
+            evidence.status, evidence.reason = "delivered", "group_reply_web_visible"
         return True, ""
 
     window_ref = window.platform_reference
     try:
         connector = await _connector_for_window(window)
     except Exception as exc:  # noqa: BLE001 - 构造失败按"没发出去"处理
+        if evidence is not None:
+            evidence.status, evidence.reason = "send_failed", "connector_unavailable"
         return False, f"渠道 {channel} 连接器构造失败：{type(exc).__name__}"
     if connector is None:
+        if evidence is not None:
+            evidence.status, evidence.reason = "send_failed", "connector_unavailable"
         return False, f"渠道 {channel} 没有可用的连接器"
 
     window_ref = window.platform_reference
     if not window_ref:
+        if evidence is not None:
+            evidence.status, evidence.reason = "rule_skip", "group_reply_source_unavailable"
         return False, "窗口缺少平台标识（window_ref），无法投递"
 
     from ling.capabilities.chunking import PART_DELAY_SECONDS, plan_parts
@@ -3170,12 +3226,19 @@ async def _reply_in_group_window(  # noqa: ANN001
     service = DeliveryService(session)
     plan_id = f"focus_{result.target_message_id}" if is_focused else f"plan_{new_id('attn')}"
     sent = 0
+    confirmed = 0
+    uncertain_voice = False
     sendable = parts[:budget] if is_group and speech is None else parts
     for index, part in enumerate(sendable, 1):
         if index > 1:
             # 上一段已经拿到回执才走到这里。停顿只是节奏，不是回执。
             await asyncio.sleep(PART_DELAY_SECONDS)
         if is_focused and await _focused_reply_source(session, config, window, result) != focus_platform_id:
+            if evidence is not None:
+                if confirmed:
+                    evidence.receipt_progress(confirmed, len(parts))
+                else:
+                    evidence.status, evidence.reason = "rule_skip", "group_reply_source_unavailable"
             return False, "接话对象已经变化"
         part_expression = {} if is_group and index > 1 else (expression or {})
         mentions = list(part_expression.get("at") or [])
@@ -3183,6 +3246,9 @@ async def _reply_in_group_window(  # noqa: ANN001
         if speech is not None and index == 1:
             # **只有首段**走语音裁决：一条语音对应一条消息。第二段起走下面的纯文字段
             # （降级时同理——`deliver_speech` 也只发一段）。
+            uncertain_voice = True
+            if evidence is not None:
+                evidence.status, evidence.reason = "delivery_unknown", "group_voice_unconfirmed"
             ok = await _deliver_speech_reply(
                 speech=speech,
                 session=session,
@@ -3203,6 +3269,8 @@ async def _reply_in_group_window(  # noqa: ANN001
                 return False, "语音投递失败（降级文字也没发出去）"
             sent += 1
             continue
+        if evidence is not None:
+            evidence.receipt_progress(confirmed, len(parts), uncertain=True)
         try:
             outcome = await service.deliver(
                 connector=connector,  # type: ignore[arg-type]
@@ -3234,8 +3302,13 @@ async def _reply_in_group_window(  # noqa: ANN001
             return False, f"投递异常：{type(exc).__name__}"
         # `delivered` 是唯一判据，不在这里另写一种拼法。
         if not outcome.delivered:
+            if evidence is not None:
+                evidence.receipt_progress(confirmed, len(parts), uncertain=uncertain_voice or outcome.state.value == "uncertain")
             return False, f"投递失败：{outcome.detail or str(outcome.state)}"
         sent += 1
+        confirmed += 1
+        if evidence is not None:
+            evidence.receipt_progress(confirmed, len(parts), uncertain=uncertain_voice)
         if staged_reply is not None:
             # Store only what the peer acknowledged. A later recall, timeout, or
             # rejected part must not expose the unsent remainder as history.
@@ -3649,17 +3722,16 @@ async def _deliver_speech_reply(
     return result.state not in {SpeechDeliveryState.failed, SpeechDeliveryState.unsupported}
 
 
-async def _group_reply_delivery_enabled(config) -> bool:  # noqa: ANN001
+async def _group_reply_delivery_enabled(config) -> bool | None:  # noqa: ANN001
     """群聊回复是否真的发出去：读**已发布配置**，默认关。
 
-    读不到配置时返回 False（不发）——与 `proactive.dispatch` 一致：
-    把"不确定"当成"不发"，而不是当成"发"。在群里说错话比不说更难收拾。
+    读不到配置时返回 None，与关闭一样不发；诊断仍区分显式关闭和读取失败。
     """
     try:
         effective = await config.effective()  # type: ignore[attr-defined]
     except Exception as exc:  # noqa: BLE001 - 读不到配置就不发
         logger.warning("群聊回复跳过：配置不可用（%s）", type(exc).__name__)
-        return False
+        return None
     return bool(effective.dialogue.group_reply_delivery_enabled)
 
 
@@ -3778,7 +3850,9 @@ async def _recheck_group_interest(session, window, snapshot, batch, *, target):
     return plan, audience
 
 
-async def _deliver_watched_reaction(session, window_id: str, result) -> bool:
+async def _deliver_watched_reaction(
+    session, window_id: str, result, *, evidence: _GroupReplyEvidence | None = None,
+) -> bool:
     from ling.capabilities.delivery import DeliveryService
     from ling.contracts.v1 import EmojiLikeAction, OperationState
     from ling.domains.conversation.service import PLATFORM_MESSAGE_ID_SCOPE
@@ -3811,7 +3885,10 @@ async def _deliver_watched_reaction(session, window_id: str, result) -> bool:
         plan_id=f"interest_{result.target_message_id}", part_ordinal=1,
     )
     await session.commit()
-    return receipt.state is OperationState.succeeded
+    delivered = receipt.state is OperationState.succeeded
+    if evidence is not None:
+        evidence.receipt_progress(int(receipt.delivered), 1, uncertain=receipt.state is OperationState.uncertain)
+    return delivered
 
 
 @handler("attention.tick")
@@ -3837,6 +3914,7 @@ async def handle_attention_tick(payload: dict) -> None:
         GroupAttentionScheduler,
         make_group_chooser,
     )
+    from ling.inbound_diagnostics import REASONS, publish_inbound
     from ling.infra.security import SecretBox
     from ling.kernel.group_focus import (
         focused_mode,
@@ -3859,6 +3937,7 @@ async def handle_attention_tick(payload: dict) -> None:
 
     settings = get_settings()
     polls = calls = baseline = replied = reply_failed = 0
+    diagnostic_updates: list[dict[str, Any]] = []
     async with session_scope() as session:
         scheduler = GroupAttentionScheduler(session, actor_id=actor_id)
         # 有未读的群窗口才需要游标
@@ -3895,7 +3974,7 @@ async def handle_attention_tick(payload: dict) -> None:
         due_windows = await scheduler.due_windows()
         # 是否真的发出去看**已发布配置**（默认关），不看 payload。
         # 只在真有窗口到期时读一次：tick 每 5 秒一次，空轮询不该多一次查询。
-        reply_delivery_enabled = False
+        reply_delivery_enabled: bool | None = False
         if due_windows:
             reply_delivery_enabled = await _group_reply_delivery_enabled(config)
         from ling.settings.window_policy import FixedConfigReader, runtime_window_snapshot
@@ -3932,6 +4011,7 @@ async def handle_attention_tick(payload: dict) -> None:
                 return await _recheck_group_interest(session, window, snapshot, batch, target=target)
 
             window = await session.get(Window, window_id)
+            diagnostic_channel = str(window.channel or "") if window is not None else ""
             mode = focused_mode(settings, window) if snapshot is not None else "off"
             selection = readiness = None
             if mode != "off" and snapshot is not None and window is not None:
@@ -3947,7 +4027,10 @@ async def handle_attention_tick(payload: dict) -> None:
                 window_id, chooser=_chooser, recheck_interest=_recheck,
                 focused_chooser=selection, focused_readiness=readiness,
             )
-            can_send = reply_delivery_enabled and (not result.focused or mode == "on")
+            can_send = bool(reply_delivery_enabled) and (not result.focused or mode == "on")
+            delivery_evidence = _GroupReplyEvidence()
+            watched_reaction = (getattr(result, "group_interest", None) or {}).get("decision") == "light_react"
+            was_selected = result.decision in {"replied", "speak_selected", "reaction_selected"} or watched_reaction
             polls += 1
             calls += result.llm_calls
             baseline += result.baseline_calls
@@ -3965,6 +4048,7 @@ async def handle_attention_tick(payload: dict) -> None:
                         window = await session.get(Window, window_id)
                         if window is None:
                             delivered, failure = False, "窗口不存在"
+                            delivery_evidence.status, delivery_evidence.reason = "rule_skip", "group_reply_source_unavailable"
                         else:
                             delivered, failure = await _reply_in_group_window(
                                 session=session,
@@ -3972,6 +4056,7 @@ async def handle_attention_tick(payload: dict) -> None:
                                 window=window,
                                 result=result,
                                 runtime_snapshot=snapshot,
+                                evidence=delivery_evidence,
                             )
                     except Exception as exc:  # noqa: BLE001 - 一个窗口失败不能拖垮整轮
                         logger.exception("群聊回应生成/投递异常 window=%s", window_id)
@@ -3994,24 +4079,76 @@ async def handle_attention_tick(payload: dict) -> None:
             if result.focused_action == "react" and can_send and window is not None:
                 await session.commit()
                 try:
-                    reaction_delivery, failure = await _deliver_focused_reaction(session, config, window, result)
+                    delivery_evidence.status, delivery_evidence.reason = "rule_skip", "group_reaction_unavailable"
+                    reaction_delivery, failure = await _deliver_focused_reaction(
+                        session, config, window, result, evidence=delivery_evidence,
+                    )
                 except Exception:  # noqa: BLE001 - channel outcome may be unknown
                     await session.rollback()
                     reaction_delivery, failure = False, "focused_reaction_unconfirmed"
+                    delivery_evidence.status, delivery_evidence.reason = "delivery_unknown", "delivery_uncertain"
                     logger.exception("群聊轻互动投递异常 window=%s", window_id)
                 if reaction_delivery is True:
                     result = await scheduler.confirm_focused_action(result)
-            elif (getattr(result, "group_interest", None) or {}).get("decision") == "light_react":
+            elif watched_reaction:
                 light_delivered = False
                 if reply_delivery_enabled:
                     # Persist the watch verdict before performing the network action.
                     await session.commit()
                     try:
-                        light_delivered = await _deliver_watched_reaction(session, window_id, result)
+                        delivery_evidence.status, delivery_evidence.reason = "rule_skip", "group_reaction_unavailable"
+                        light_delivered = await _deliver_watched_reaction(
+                            session, window_id, result, evidence=delivery_evidence,
+                        )
                     except Exception:  # noqa: BLE001 - a single delivery cannot abort the tick
                         await session.rollback()
+                        delivery_evidence.status, delivery_evidence.reason = "delivery_unknown", "delivery_uncertain"
                         logger.exception("延后轻互动投递异常 window=%s", window_id)
                     reaction_delivery = light_delivered
+            if diagnostic_channel:
+                common = {"channel": diagnostic_channel, "is_group": True, "observed_at": utcnow()}
+                if result.diagnostic_expired:
+                    diagnostic_updates.append(dict(
+                        common, message_ids=result.diagnostic_expired,
+                        status="rule_skip", reason="group_poll_expired",
+                    ))
+                candidates = result.diagnostic_candidates
+                target = result.target_message_id if was_selected else None
+                if target and target in candidates:
+                    setting = ([{"key": "dialogue.group_reply_delivery_enabled", "source": "global",
+                                 "value": reply_delivery_enabled}] if reply_delivery_enabled is not None else None)
+                    if not can_send:
+                        delivery_evidence.status = "rule_skip" if reply_delivery_enabled is not None else "unknown"
+                        delivery_evidence.reason = (
+                            "group_reply_config_unavailable" if reply_delivery_enabled is None else
+                            "group_reply_delivery_disabled" if not reply_delivery_enabled else "group_focus_shadow"
+                        )
+                    diagnostic_updates.append(dict(
+                        common, message_ids=(target,), status=delivery_evidence.status,
+                        reason=delivery_evidence.reason, turn_id=delivery_evidence.turn_id,
+                        parts_sent=delivery_evidence.parts_sent, parts_total=delivery_evidence.parts_total,
+                        settings=setting,
+                    ))
+                others = tuple(message_id for message_id in candidates if message_id != target)
+                if others:
+                    reason = str(result.diagnostic_reason)
+                    status = (
+                        "waiting" if result.diagnostic_next_check else
+                        "model_silence" if reason == "model_chose_silence" else
+                        "generation_failed" if reason == "group_poll_invalid_decision" else "rule_skip"
+                    )
+                    if target:
+                        reason, status = "group_poll_not_selected", "rule_skip"
+                    elif reason not in REASONS:
+                        reason = "group_poll_pass"
+                    setting = None
+                    if reason == "group_poll_not_ready" and snapshot is not None:
+                        rest = snapshot.resolved.rest_may_skip
+                        setting = [{"key": "dialogue.rest_may_skip", "source": rest.source, "value": rest.value}]
+                    diagnostic_updates.append(dict(
+                        common, message_ids=others, status=status, reason=reason,
+                        next_check_at=result.diagnostic_next_check, settings=setting,
+                    ))
             # **每个窗口都记一条**，包括"没回"。
             # 只记"决定回应"的话，"她为什么在群里不吭声"就查不到了——
             # 而那才是绝大多数情况。decision/reason 与私聊用同一套语义。
@@ -4028,12 +4165,17 @@ async def handle_attention_tick(payload: dict) -> None:
                     "llm_calls": result.llm_calls,
                     "baseline_calls": result.baseline_calls,
                     "reply_failure": failure,
-                    "reply_delivery_enabled": reply_delivery_enabled,
+                    "reply_delivery_enabled": bool(reply_delivery_enabled),
                     "focus_strategy": mode if result.focused else "legacy",
                     **result.observation(text_delivered=text_delivered, light_delivered=reaction_delivery),
                     **({"light_delivered": light_delivered} if light_delivered is not None else {}),
                 },
             )
+
+    # The owning session_scope has committed. This observability-only write
+    # can neither publish a rolled back choice nor own delivery authorization.
+    for diagnostic in diagnostic_updates:
+        await publish_inbound(**diagnostic)
 
     # **无条件记一条**，但空轮询降到 DEBUG。
     #
@@ -4054,7 +4196,7 @@ async def handle_attention_tick(payload: dict) -> None:
             "saved_calls": saved,
             "replied": replied,
             "reply_failed": reply_failed,
-            "reply_delivery_enabled": reply_delivery_enabled,
+            "reply_delivery_enabled": bool(reply_delivery_enabled),
         },
     )
 
