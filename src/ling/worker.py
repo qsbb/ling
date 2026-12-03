@@ -924,7 +924,9 @@ async def handle_commitment_dispatch(payload: dict) -> None:
             from ling.infra.models import CommitmentRow, Window
 
             row = await session.get(CommitmentRow, commitment.commitment_id, with_for_update=True, populate_existing=True)
-            if row is None or row.state != "active":
+            # The due scan is only a candidate snapshot. Reschedule can commit
+            # before this row lock without changing the active state.
+            if row is None or row.state != "active" or row.due_at > utcnow():
                 continue
             route_window = await session.get(Window, commitment.window_id) if commitment.window_id else None
             if commitment.conversation_source:
