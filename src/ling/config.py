@@ -355,6 +355,9 @@ class Settings:
     qqbot_proactive: bool = field(
         default_factory=lambda: _bool("LING_QQBOT_PROACTIVE", False)
     )
+    qqbot_accept_full_group: bool = field(
+        default_factory=lambda: _bool("LING_QQBOT_ACCEPT_FULL_GROUP", False)
+    )
     qqbot_supports_group: bool = field(
         default_factory=lambda: _bool("LING_QQBOT_SUPPORTS_GROUP", True)
     )

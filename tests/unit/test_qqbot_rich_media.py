@@ -152,7 +152,10 @@ async def test_no_bytes_uploaded_before_validation_and_authority(case: str) -> N
             ),
             http=http,
         )
-        ev = bot.normalize_inbound(inbound(True)) if case != "no_window" else None
+        if case == "group_disabled":
+            with pytest.raises(ChannelError):
+                bot.normalize_inbound(inbound(True))
+        ev = bot.normalize_inbound(inbound(True)) if case not in {"no_window", "group_disabled"} else None
         window = ev.window_ref if ev else "qq:group:g01"
         if case == "foreign":
             window = "foreign:group:g01"

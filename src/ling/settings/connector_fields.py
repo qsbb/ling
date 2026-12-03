@@ -389,6 +389,7 @@ QQBOT_FIELDS: tuple[FieldSpec, ...] = (
         default=False,
     ),
     _switch("LING_QQBOT_PROACTIVE", SCOPE_QQBOT, "声明支持主动推送", default=False),
+    _switch("LING_QQBOT_ACCEPT_FULL_GROUP", SCOPE_QQBOT, "接收普通群消息（需群主授权并订阅全量群事件）", default=False),
     _switch("LING_QQBOT_SUPPORTS_GROUP", SCOPE_QQBOT, "声明支持群聊", default=True),
 )
 
