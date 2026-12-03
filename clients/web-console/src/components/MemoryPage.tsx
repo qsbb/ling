@@ -1188,6 +1188,9 @@ export interface MemoryListSectionProps {
   /** 按对象看：null = 全部对象；self = 本人视角。 */
   objectId?: string | null;
   objects?: MemoryObject[];
+  objectDirectoryStatus?: 'idle' | 'loading' | 'ready' | 'error';
+  onRequestObjects?: () => void;
+  onRetryObjects?: () => void;
   onObjectChange?: (objectId: string | null) => void;
   /**
    * 搜索词。这里发的是**服务端搜索**（`q`）：它能找到第一页之外的旧条目，
@@ -1837,7 +1840,8 @@ function MemoryInspector({
 export function MemoryListSection({
   state, include, flags, onFlagsChange, limit, onLimitChange, filters,
   onFiltersChange, handlers, onReload, source, onSourceChange = () => {},
-  objectId = null, objects = [], onObjectChange = () => {},
+  objectId = null, objects = [], objectDirectoryStatus = 'idle', onRequestObjects, onRetryObjects,
+  onObjectChange = () => {},
   search = '', onSearchChange = () => {},
   onLoadMore = () => {}, loadingMore = false, importPanelOpen = false,
   onToggleImport = () => {}, onCloseImport = () => {}, defaultView = 'stars',
@@ -1847,6 +1851,9 @@ export function MemoryListSection({
   const [surface, setSurface] = useState<'browse' | 'lens' | 'detail'>('browse');
   const [pendingTargetId, setPendingTargetId] = useState<string | null>(null);
   const [showFilters, setShowFilters] = useState(false);
+  useEffect(() => {
+    if (showFilters || surface === 'detail') onRequestObjects?.();
+  }, [onRequestObjects, showFilters, surface]);
   const [view, setView] = useState<'stars' | 'list'>(defaultView);
   useEffect(() => {
     if (defaultView === 'list') setView('list');
@@ -2167,7 +2174,8 @@ export function MemoryListSection({
         <div className="mem-facet-panel" id="mem-discovery-filters" hidden={!showFilters}>
           <div className="mem-facet-panel__fields">
             <label className="mem-field mem-field--wide"><span>按对象看</span>
-              <select aria-label="按对象看" value={objectId ?? ''} onChange={(event) => {
+              <select aria-label="按对象看" aria-busy={objectDirectoryStatus === 'loading'}
+                value={objectId ?? ''} disabled={objectDirectoryStatus === 'loading'} onChange={(event) => {
                 onObjectChange(event.target.value || null);
                 setSelectedId(null);
                 setShowFilters(false);
@@ -2189,6 +2197,8 @@ export function MemoryListSection({
                   );
                 })}
               </select>
+              {objectDirectoryStatus === 'loading' ? <small role="status">正在读取对象…</small> : null}
+              {objectDirectoryStatus === 'error' ? <button type="button" onClick={onRetryObjects}>重试读取对象</button> : null}
             </label>
             <label className="mem-field"><span>记下时间</span>
               <select value={filters.range} onChange={(event) => {
@@ -2734,6 +2744,9 @@ export interface MemoryContentBodyProps {
   onSourceChange?: (source: MemoryImportSourceFilter | null) => void;
   objectId?: string | null;
   objects?: MemoryObject[];
+  objectDirectoryStatus?: 'idle' | 'loading' | 'ready' | 'error';
+  onRequestObjects?: () => void;
+  onRetryObjects?: () => void;
   onObjectChange?: (objectId: string | null) => void;
   /** 服务端搜索词（`q`）。容器持有它，因为它决定取数。 */
   search?: string;
@@ -2774,6 +2787,9 @@ export function MemoryContentBody({
   onSourceChange = () => {},
   objectId = null,
   objects = [],
+  objectDirectoryStatus,
+  onRequestObjects,
+  onRetryObjects,
   onObjectChange = () => {},
   search = '',
   onSearchChange = () => {},
@@ -2811,6 +2827,9 @@ export function MemoryContentBody({
           onSourceChange={onSourceChange}
           objectId={objectId}
           objects={objects}
+          objectDirectoryStatus={objectDirectoryStatus}
+          onRequestObjects={onRequestObjects}
+          onRetryObjects={onRetryObjects}
           onObjectChange={onObjectChange}
           search={search}
           onSearchChange={onSearchChange}
@@ -2858,6 +2877,11 @@ export function MemoryContent({ tab = 'content' }: { tab?: MemoryTab }): React.R
   const [source, setSource] = useState<MemoryImportSourceFilter | null>(null);
   const [objectId, setObjectId] = useState<string | null>(null);
   const [objects, setObjects] = useState<MemoryObject[]>([]);
+  const [objectDirectoryStatus, setObjectDirectoryStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
+  const [objectsRequested, setObjectsRequested] = useState(false);
+  const [objectsRevision, setObjectsRevision] = useState(0);
+  const requestObjects = useCallback(() => setObjectsRequested(true), []);
+  const refreshObjects = useCallback(() => setObjectsRevision((n) => n + 1), []);
   const [search, setSearch] = useState(() => urlQuery);
   const lastUrlQueryRef = useRef(urlQuery);
 
@@ -3009,13 +3033,22 @@ export function MemoryContent({ tab = 'content' }: { tab?: MemoryTab }): React.R
   }, [loadList, query, limit, include, source, objectId, conversationScope, kind, tab]);
 
   useEffect(() => {
-    if (tab !== 'content') return undefined;
-    let cancelled = false;
-    api.listMemoryObjects()
-      .then((data) => { if (!cancelled) setObjects(data.objects); })
-      .catch(() => { if (!cancelled) setObjects([]); });
-    return () => { cancelled = true; };
-  }, [tab, list.data]);
+    if (tab !== 'content' || !objectsRequested) return undefined;
+    const controller = new AbortController();
+    setObjectDirectoryStatus('loading');
+    api.listMemoryObjects(controller.signal)
+      .then((data) => {
+        if (controller.signal.aborted) return;
+        setObjects(data.objects);
+        setObjectDirectoryStatus('ready');
+      })
+      .catch(() => {
+        if (controller.signal.aborted) return;
+        setObjects([]);
+        setObjectDirectoryStatus('error');
+      });
+    return () => controller.abort();
+  }, [tab, objectsRequested, objectsRevision]);
 
   // 改搜索词时立刻把旧结果从"可继续翻"的状态里摘出来，避免用户在防抖窗口里
   // 点「加载更早」把上一批的下一页拼进新查询。
@@ -3065,16 +3098,19 @@ export function MemoryContent({ tab = 'content' }: { tab?: MemoryTab }): React.R
       },
       async annotateObject(memoryId, input) {
         await api.annotateMemoryObject(memoryId, input);
+        refreshObjects();
         setNotice({ tone: 'ok', text: '已保存对象。' });
         await loadList();
       },
       async forgetSource(memoryId) {
         await api.forgetMemorySource(memoryId);
+        refreshObjects();
         setNotice({ tone: 'ok', text: '已遗忘该来源的记忆及其关联。' });
         await loadList();
       },
       async retract(memoryId, reason) {
         await api.retractMemory(memoryId, reason);
+        refreshObjects();
         setNotice({
           tone: 'ok',
           text: '已撤回，不再参与召回。可在「筛选 → 显示已撤回」中查看。',
@@ -3083,6 +3119,7 @@ export function MemoryContent({ tab = 'content' }: { tab?: MemoryTab }): React.R
       },
       async supersede(memoryId, text, reason) {
         const result = await api.supersedeMemory(memoryId, text, reason);
+        refreshObjects();
         setNotice({
           tone: 'ok',
           text: '纠正已保存。旧条目退出召回，可在历史记录中查看。',
@@ -3112,6 +3149,8 @@ export function MemoryContent({ tab = 'content' }: { tab?: MemoryTab }): React.R
         // 请求阶段：只把"删除请求"发出去。**不在这里说"已遗忘 N 条"**——
         // 原文这时还在库里，真实计数要等后台清理（见下面的轮询 effect）。
         const result = await api.forgetAllMemories();
+        setObjects([]);
+        refreshObjects();
         setNotice({
           tone: 'warn',
           text: isForgetAccepted(result)
@@ -3130,9 +3169,10 @@ export function MemoryContent({ tab = 'content' }: { tab?: MemoryTab }): React.R
       },
       reloadList() {
         void loadList();
+        refreshObjects();
       },
     }),
-    [loadCore, loadList],
+    [loadCore, loadList, refreshObjects],
   );
 
   /**
@@ -3198,6 +3238,9 @@ export function MemoryContent({ tab = 'content' }: { tab?: MemoryTab }): React.R
       onSourceChange={setSource}
       objectId={objectId}
       objects={objects}
+      objectDirectoryStatus={objectDirectoryStatus}
+      onRequestObjects={requestObjects}
+      onRetryObjects={refreshObjects}
       onObjectChange={setObjectId}
       search={search}
       onSearchChange={setSearch}

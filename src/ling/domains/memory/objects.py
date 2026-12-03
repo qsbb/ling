@@ -58,20 +58,32 @@ async def list_memory_objects(
     )).filter(
         MemoryEntityRow.role == "speaker", MemoryEntityRow.source_label.is_not(None),
     ).label("speaker_labels")
-    rows = (await session.execute(
+    # Collapse the many-to-many links before joining the small object directory.
+    # Joining entities first can rescan a materialized history once per object.
+    # Both sides remain scoped: records by their owner above, entities below.
+    by_entity = (
         select(
-            EntityRow.id, EntityRow.name, EntityRow.kind, EntityRow.aliases, speaker_labels,
-            linked_records.label("record_count"), func.max(records.c.created_at).label("last_recorded_at"),
+            MemoryEntityRow.entity_id,
+            speaker_labels,
+            linked_records.label("record_count"),
+            func.max(records.c.created_at).label("last_recorded_at"),
         )
-        .select_from(EntityRow)
-        .join(MemoryEntityRow, MemoryEntityRow.entity_id == EntityRow.id)
+        .select_from(MemoryEntityRow)
         .join(records, and_(
             records.c.id == MemoryEntityRow.memory_id,
             records.c.record_type == MemoryEntityRow.record_type,
         ))
+        .group_by(MemoryEntityRow.entity_id)
+    ).subquery("object_totals")
+    rows = (await session.execute(
+        select(
+            EntityRow.id, EntityRow.name, EntityRow.kind, EntityRow.aliases,
+            by_entity.c.speaker_labels, by_entity.c.record_count, by_entity.c.last_recorded_at,
+        )
+        .select_from(EntityRow)
+        .join(by_entity, by_entity.c.entity_id == EntityRow.id)
         .where(EntityRow.subject_id == subject_id)
-        .group_by(EntityRow.id)
-        .order_by(linked_records.desc(), EntityRow.name, EntityRow.id)
+        .order_by(by_entity.c.record_count.desc(), EntityRow.name, EntityRow.id)
     )).all()
     objects = []
     for row in rows:
