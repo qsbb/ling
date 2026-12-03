@@ -40,21 +40,15 @@ class GhostDraftLeaked(AssertionError):
     ("platform_rejected", False),
     pytest.param(
         "platform_rejected", True,
-        marks=pytest.mark.xfail(strict=True, raises=GhostDraftLeaked,
-                                reason="e3c525d: platform-rejected draft leaks into history"),
         id="do-not-reuse-platform-rejected-draft",
     ),
     ("source_recalled", False),
     pytest.param(
         "after_acceptance", True,
-        marks=pytest.mark.xfail(strict=True, raises=GhostDraftLeaked,
-                                reason="e3c525d: draft is ahead of per-segment platform receipts"),
         id="retain-only-acknowledged-first-part",
     ),
     pytest.param(
         "source_recalled", True,
-        marks=pytest.mark.xfail(strict=True, raises=GhostDraftLeaked,
-                                reason="e3c525d: blocked group draft leaks into next addressed turn"),
         id="do-not-reuse-never-delivered-draft",
     ),
 ])
@@ -62,10 +56,20 @@ async def test_multichannel_rehearsal(logged_in, monkeypatch, outcome, check_nex
     class Peer(ob.FakeOneBot):
         fail_one_group = False
         recall_after_first = False
+        focused_dispatch = False
+        public_before_receipt = None
 
         async def handler(self, request):
             import httpx
 
+            if request.url.path.endswith("/send_group_msg") and self.focused_dispatch:
+                # Use a second transaction; inspect visibility while the
+                # platform send is in flight and before returning an ack.
+                self.focused_dispatch = False
+                async with session_scope() as s:
+                    self.public_before_receipt = bool(await s.scalar(select(Message.id).where(
+                        Message.role == "actor", Message.text.contains(GROUP_REPLY),
+                    )))
             if request.url.path.endswith("/send_group_msg") and self.fail_one_group:
                 self.fail_one_group = False
                 body = json.loads(request.content)
@@ -181,15 +185,17 @@ async def test_multichannel_rehearsal(logged_in, monkeypatch, outcome, check_nex
     count0 = len(peer.sent)
     focus_start = len(calls)
     after_focus = True
+    peer.focused_dispatch = True
     peer.fail_one_group = outcome == "platform_rejected"
     peer.recall_after_first = outcome == "after_acceptance"
     await worker.handle_attention_tick({})
     await worker.handle_attention_tick({})
     outbound = peer.sent[count0:]
     if outcome == "source_recalled":
-        assert recalled and not outbound
+        assert recalled and not outbound and peer.public_before_receipt is None
     else:
         assert len(outbound) == 1, outbound
+        assert peer.public_before_receipt is False
         assert outbound[0]["action"] == (
             "failed_send_group_msg" if outcome == "platform_rejected" else "send_group_msg"
         )
@@ -230,17 +236,22 @@ async def test_multichannel_rehearsal(logged_in, monkeypatch, outcome, check_nex
         retrigger = await group(8010, "[CQ:at,qq=10001] 能说个新话题吗？", A)
         assert retrigger["delivered"] and len(calls) > qq_start
         later_model = "".join(p for _, p in calls[qq_start:])
+        later_snapshot = str(await ob._prompt_for(retrigger))
+        all_views = messages.text + later_model + later_snapshot
         if outcome == "sent":
-            assert GROUP_REPLY in messages.text and GROUP_REPLY in later_model
+            assert all(GROUP_REPLY in view for view in (messages.text, later_model, later_snapshot))
         elif outcome == "after_acceptance":
-            if NEVER_SENT_PART in messages.text or NEVER_SENT_PART in later_model:
+            if NEVER_SENT_PART in all_views:
                 raise GhostDraftLeaked("unacknowledged OneBot remainder entered history or next prompt")
-            assert GROUP_REPLY in messages.text and GROUP_REPLY in later_model
+            assert all(GROUP_REPLY in view for view in (messages.text, later_model, later_snapshot))
         else:
-            if GROUP_REPLY in messages.text or GROUP_REPLY in later_model:
+            if GROUP_REPLY in all_views:
                 raise GhostDraftLeaked("never-delivered OneBot draft entered durable history or next model prompt")
             if outcome == "source_recalled":
-                assert GROUP_NOTE not in messages.text and GROUP_NOTE not in later_model
+                withdrawn = [msg for msg in messages.json()["messages"] if msg["message_id"] == first_a.id]
+                assert not withdrawn or withdrawn[0]["retracted_at"]
+                # An already-read *user* message has a separate explicit
+                # retention policy. It is not the actor's never-delivered draft.
         qq_start = len(calls)
     qa = await qq._post(env, qq._c2c_event("官方私聊问候", msg_id="qa-c2c"))
     qb = await qq._post(env, qq._group_event("<@!bot-openid> 问群里的事", msg_id="qa-group"))
