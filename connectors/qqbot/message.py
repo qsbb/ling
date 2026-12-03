@@ -25,13 +25,14 @@ logger = logging.getLogger("ling.connectors.qqbot.message")
 # 事件类型（官方 ``t`` 字段）。只列本连接器真的会处理/明确拒绝的。
 EVENT_C2C_MESSAGE_CREATE = "C2C_MESSAGE_CREATE"
 EVENT_GROUP_AT_MESSAGE_CREATE = "GROUP_AT_MESSAGE_CREATE"
+EVENT_GROUP_MESSAGE_CREATE = "GROUP_MESSAGE_CREATE"
 # 频道（guild）产品线的事件。语义与 QQ 群/私聊完全不同（频道消息走
 # /channels/{channel_id}/messages，还有子频道权限），这里**明确不支持**：
 # 与其猜一套窗口语义，不如如实拒绝并留下原因。
 EVENT_AT_MESSAGE_CREATE = "AT_MESSAGE_CREATE"
 EVENT_DIRECT_MESSAGE_CREATE = "DIRECT_MESSAGE_CREATE"
 
-SUPPORTED_EVENTS = frozenset({EVENT_C2C_MESSAGE_CREATE, EVENT_GROUP_AT_MESSAGE_CREATE})
+SUPPORTED_EVENTS = frozenset({EVENT_C2C_MESSAGE_CREATE, EVENT_GROUP_AT_MESSAGE_CREATE, EVENT_GROUP_MESSAGE_CREATE})
 CHANNEL_EVENTS = frozenset({EVENT_AT_MESSAGE_CREATE, EVENT_DIRECT_MESSAGE_CREATE})
 
 # 正文里的 @ 标记（``<@!1234>`` / ``<@1234>`` / ``<@everyone>``）。
@@ -78,7 +79,7 @@ class ParsedInbound:
         return Modality.text
 
 
-def parse_inbound_event(payload: dict) -> ParsedInbound:
+def parse_inbound_event(payload: dict, *, accept_full_group: bool = False) -> ParsedInbound:
     """把事件体翻译成 ``ParsedInbound``。
 
     只做协议翻译：缺字段就报错（``rejected``），不认识的事件类型报
@@ -106,6 +107,8 @@ def parse_inbound_event(payload: dict) -> ParsedInbound:
             ChannelErrorKind.unsupported,
             f"频道(guild)消息暂未接入: {event_type}（窗口与发送语义不同，未核实）",
         )
+    if event_type == EVENT_GROUP_MESSAGE_CREATE and not accept_full_group:
+        raise ChannelError(ChannelErrorKind.unsupported, "QQ 官方全量群消息未在此实例启用")
     if event_type not in SUPPORTED_EVENTS:
         raise ChannelError(
             ChannelErrorKind.unsupported, f"暂不处理该事件类型: {event_type or '(空)'}"
@@ -118,7 +121,8 @@ def parse_inbound_event(payload: dict) -> ParsedInbound:
 
     author_raw = data.get("author")
     author: dict = author_raw if isinstance(author_raw, dict) else {}
-    is_group = event_type == EVENT_GROUP_AT_MESSAGE_CREATE
+    full_group = event_type == EVENT_GROUP_MESSAGE_CREATE
+    is_group = event_type == EVENT_GROUP_AT_MESSAGE_CREATE or full_group
     group_openid = str(data.get("group_openid") or "") or None
 
     if is_group:
@@ -133,7 +137,13 @@ def parse_inbound_event(payload: dict) -> ParsedInbound:
             raise ChannelError(ChannelErrorKind.rejected, "群消息缺少 member_openid")
         # GROUP_AT_MESSAGE_CREATE 语义上就是"@了机器人"，这是渠道能直接
         # 判断的"冲我说的"，必须如实上报，否则群里永远不会接话。
-        mentions_actor = True
+        mentions_actor = not full_group
+        if full_group:
+            if author.get("bot") is True:
+                raise ChannelError(ChannelErrorKind.unsupported, "忽略全量模式中的机器人消息，避免自回环")
+            mentions = data.get("mentions")
+            if isinstance(mentions, list):
+                mentions_actor = any(isinstance(item, dict) and item.get("is_you") is True for item in mentions)
     else:
         account_ref = str(author.get("user_openid") or author.get("union_openid") or "")
         if not account_ref:
@@ -153,7 +163,7 @@ def parse_inbound_event(payload: dict) -> ParsedInbound:
         group_openid=group_openid,
         text=text,
         media_refs=media_refs,
-        mentions_actor=mentions_actor or mentioned_in_text,
+        mentions_actor=mentions_actor if full_group else mentions_actor or mentioned_in_text,
         occurred_at=_parse_ts(data.get("timestamp")),
     )
 
@@ -350,6 +360,7 @@ __all__ = [
     "EVENT_C2C_MESSAGE_CREATE",
     "EVENT_DIRECT_MESSAGE_CREATE",
     "EVENT_GROUP_AT_MESSAGE_CREATE",
+    "EVENT_GROUP_MESSAGE_CREATE",
     "ParsedInbound",
     "SUPPORTED_EVENTS",
     "build_message_body",

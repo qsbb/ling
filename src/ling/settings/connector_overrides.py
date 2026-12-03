@@ -237,6 +237,7 @@ _SETTINGS_ATTRS: dict[str, str] = {
     "LING_QQBOT_ALLOW_UNSIGNED_VALIDATION": "qqbot_allow_unsigned_validation",
     "LING_QQBOT_PROACTIVE": "qqbot_proactive",
     "LING_QQBOT_SUPPORTS_GROUP": "qqbot_supports_group",
+    "LING_QQBOT_ACCEPT_FULL_GROUP": "qqbot_accept_full_group",
 }
 
 #: 注册表 key → ``OneBotConfig`` 上的属性名
@@ -274,6 +275,7 @@ _QQBOT_ATTRS: dict[str, str] = {
     "LING_QQBOT_ALLOW_UNSIGNED_VALIDATION": "allow_unsigned_validation",
     "LING_QQBOT_PROACTIVE": "supports_proactive",
     "LING_QQBOT_SUPPORTS_GROUP": "supports_group",
+    "LING_QQBOT_ACCEPT_FULL_GROUP": "accept_full_group",
 }
 
 
@@ -591,6 +593,7 @@ def build_qqbot_config_from(values: dict[str, Any]):  # noqa: ANN201
         allow_unsigned_validation=flag("LING_QQBOT_ALLOW_UNSIGNED_VALIDATION"),
         supports_proactive=flag("LING_QQBOT_PROACTIVE"),
         supports_group=flag("LING_QQBOT_SUPPORTS_GROUP"),
+        accept_full_group=flag("LING_QQBOT_ACCEPT_FULL_GROUP"),
     )
 
 

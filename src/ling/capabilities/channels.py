@@ -88,6 +88,7 @@ def qqbot_config(settings: object | None = None):  # noqa: ANN201
         allow_unsigned_validation=bool(get("qqbot_allow_unsigned_validation")),
         supports_proactive=bool(get("qqbot_proactive")),
         supports_group=bool(get("qqbot_supports_group")),
+        accept_full_group=bool(getattr(settings, "qqbot_accept_full_group", False)),
     )
 
 

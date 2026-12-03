@@ -894,3 +894,47 @@ async def test_error_body_with_http_200_is_rejected_not_success() -> None:
         await connector.send(_passive_send())
     assert excinfo.value.kind is ChannelErrorKind.rejected
     assert "304003" in excinfo.value.message
+
+
+async def test_signed_full_group_opt_in_is_observation_not_automatic_mention(logged_in: TestEnv) -> None:
+    from dataclasses import replace
+
+    def full(msg_id: str, mentions: list) -> bytes:
+        payload = json.loads(_group_event(content="<@bob> 这顿饭我去订桌", msg_id=msg_id))
+        payload["t"] = "GROUP_MESSAGE_CREATE"
+        payload["d"]["mentions"] = mentions
+        return json.dumps(payload).encode()
+
+    _install(logged_in)
+    await _bind(logged_in)
+    ordinary = full("news", [{"member_openid": "bob", "is_you": False}])
+    closed = await _post(logged_in, ordinary)
+    assert closed.status_code == 200 and closed.json()["accepted"] is False
+    bot, fake = _install(logged_in, cfg=replace(CFG, accept_full_group=True))
+    assert (await _post(logged_in, ordinary, headers={})).status_code == 403
+    first = await _post(logged_in, ordinary)
+    assert first.status_code == 200 and first.json()["accepted"] is True
+    assert first.json()["decision"] == "deferred_attention"
+    assert fake.sends == []
+    event = bot.normalize_inbound(json.loads(ordinary))
+    assert not event.mentions_actor
+    actual_at = full("seen2", [{"member_openid":"id-at-this-group", "bot":True, "is_you":True}])
+    mention = await _post(logged_in, actual_at)
+    assert mention.status_code == 200 and mention.json()["delivered"] and fake.sends
+    send_count = len(fake.sends)
+    remaining = bot.remaining_group_replies(event.window_ref)
+    repeat = await _post(logged_in, _group_event("你好", msg_id="seen2"))
+    assert repeat.status_code == 200 and len(fake.sends) == send_count
+    assert bot.remaining_group_replies(event.window_ref) == remaining
+
+
+def test_webhook_full_group_does_not_turn_other_bots_or_everyone_into_self() -> None:
+    from dataclasses import replace
+    bot, _ = _bare_connector(replace(CFG, accept_full_group=True))
+    payload = json.loads(_group_event(content="<@everyone> <@另外一个bot> 通知"))
+    payload["t"] = "GROUP_MESSAGE_CREATE"
+    payload["d"]["mentions"] = [{"bot":True, "is_you":"true"}]
+    assert bot.normalize_inbound(payload).mentions_actor is False
+    payload["d"]["author"]["bot"] = True
+    with pytest.raises(ChannelError):
+        bot.normalize_inbound(payload)

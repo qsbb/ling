@@ -36,6 +36,7 @@ import hashlib
 import logging
 import re
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -124,6 +125,7 @@ class QQBotConnector(ChannelConnector):
         # 若回复由另一个副本发出，本副本没有窗口，会退化成"需要主动推送权限"
         # 并如实拒绝（见 settings 与 docs 的限制说明）。
         self._passive: dict[str, _PassiveWindow] = {}
+        self._recent_windows: OrderedDict[tuple[str, str], None] = OrderedDict()
 
     @property
     def config(self) -> QQBotConfig:
@@ -463,6 +465,12 @@ class QQBotConnector(ChannelConnector):
         self, window_ref: str, msg_id: str, *, is_group: bool
     ) -> None:
         """记下一条入站消息开启的被动回复窗口。"""
+        key = (window_ref, msg_id)
+        if key in self._recent_windows:
+            return  # Signed Webhook retry / duplicate @ and full event must not renew quota or TTL.
+        self._recent_windows[key] = None
+        if len(self._recent_windows) > 8192:
+            self._recent_windows.popitem(last=False)
         self._prune_passive()
         self._passive[window_ref] = _PassiveWindow(
             msg_id=msg_id, opened_at=self._now(), used=0, is_group=is_group
@@ -519,7 +527,11 @@ class QQBotConnector(ChannelConnector):
         **身份不在这里解析**：``account_ref`` 只是渠道侧 openid，
         服务器再按 (instance, openid) 查绑定表。
         """
-        parsed = parse_inbound_event(payload)
+        parsed = parse_inbound_event(
+            payload, accept_full_group=self._config.accept_full_group and self._config.supports_group
+        )
+        if parsed.is_group and not self._config.supports_group:
+            raise ChannelError(ChannelErrorKind.unsupported, "此 QQ 实例未启用群聊")
         # parse_inbound_event 已经保证群消息带 group_openid、私聊带 openid，
         # 这里的 or "" 只是让类型收敛；真为空会在下面 envelope 校验里暴露。
         target_id = (parsed.group_openid or "") if parsed.is_group else parsed.account_ref
