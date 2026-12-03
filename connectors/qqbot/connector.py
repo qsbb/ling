@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -62,6 +63,7 @@ from ling.ports.channel import (
     ReceiptQuery,
 )
 
+from .media import upload_body
 from .message import (
     build_message_body,
     media_marker,
@@ -213,7 +215,17 @@ class QQBotConnector(ChannelConnector):
     async def send(self, message: OutboundMessage) -> DeliveryReceipt:
         """发送一条消息。**没有窗口又没主动权限时必须失败，不能假装送达。**"""
         is_group, target_id = target_from_window(message.window_ref)
-        if not message.text.strip():
+        if not message.window_ref.startswith(self.instance_id + ":") or not re.fullmatch(
+            r"[A-Za-z0-9_-]{1,128}", target_id
+        ):
+            raise ChannelError(ChannelErrorKind.rejected, "QQ 目标不是本连接实例的有效会话")
+        if is_group and not self._config.supports_group:
+            raise ChannelError(ChannelErrorKind.unsupported, "此 QQ 实例未启用群聊")
+        has_media = bool(message.media_refs or message.attachments)
+        if has_media and not self._config.supports_media:
+            raise ChannelError(ChannelErrorKind.unsupported, "此 QQ 实例未启用富媒体")
+        upload = upload_body(message) if has_media else None
+        if not upload and not message.text.strip():
             raise ChannelError(ChannelErrorKind.rejected, "消息正文为空，未发送")
 
         if len(message.text) > self._config.max_text_length:
@@ -225,17 +237,11 @@ class QQBotConnector(ChannelConnector):
                 "应先分片再发送",
             )
 
-        if message.media_refs:
-            # 富媒体是"先上传拿 file_info 再带 media 发送"的三步流程，当前未实现。
-            # 明确拒绝而不是只发文字：只发文字却拿到回执 = 图被静默丢弃，
-            # 而本地记录写的是"已送达"。
-            raise ChannelError(
-                ChannelErrorKind.unsupported,
-                f"QQ 官方富媒体发送流程未实现（{len(message.media_refs)} 个媒体未发送）",
-            )
-
         # 配额在**发送前**记账：宁可多发失败时白耗一次额度，
         # 也不让两条并发回复拿到同一个 msg_seq（平台会按重复回复拒绝）。
+        known = self._passive.get(message.window_ref)
+        if upload is not None and message.reply_to and (not known or known.msg_id != message.reply_to):
+            raise ChannelError(ChannelErrorKind.rejected, "富媒体被动回复凭据不属于此目标的当前窗口")
         passive = self._take_passive(message.window_ref, message.reply_to)
         if passive is None and not self._config.supports_proactive:
             raise ChannelError(
@@ -245,14 +251,24 @@ class QQBotConnector(ChannelConnector):
             )
 
         msg_id, msg_seq = passive if passive else (None, None)
+        path = send_path(is_group=is_group, target_id=target_id)
+        media = None
+        if upload is not None:
+            # Stage only after the same destination's send authority was checked.
+            # Staging is not a message receipt, and no bytes/file_info go in diagnostics.
+            staged = await self._post(path.removesuffix("/messages") + "/files", upload)
+            info = staged.get("file_info") if isinstance(staged, dict) else None
+            if not isinstance(info, str) or not info.strip():
+                raise ChannelError(ChannelErrorKind.rejected, "QQ 富媒体上传缺少 file_info，未发送")
+            media = {"file_info": info}
         body = build_message_body(
             message.text,
             msg_id=msg_id,
             msg_seq=msg_seq,
-            msg_type=self._config.msg_type,
+            msg_type=7 if media else self._config.msg_type,
+            media=media,
         )
 
-        path = send_path(is_group=is_group, target_id=target_id)
         data = await self._post(path, body)
 
         platform_message_id = None
@@ -375,7 +391,7 @@ class QQBotConnector(ChannelConnector):
         # 不认这个字段的话，一次失败的发送会被当成成功（而它没有 id，
         # 只会退化成 uncertain——分类不准，运维排查时看不到真正原因）。
         if isinstance(data, dict):
-            err_code = data.get("err_code")
+            err_code = next((data.get(k) for k in ("err_code", "code") if data.get(k) not in (None, 0, "0")), None)
             if err_code not in (None, 0, "0"):
                 raise ChannelError(
                     ChannelErrorKind.rejected,
@@ -650,7 +666,10 @@ class QQBotConnector(ChannelConnector):
             # QQ 官方接口没有拍一拍。显式写 False 而不是靠字段默认值：默认值将来若被
             # 改动，这里不会跟着变——**能力声明要写在知道实情的地方**。
             supports_poke=False,
-            supports_media=self._config.supports_media,
+            supports_media=self._config.supports_media and self._config.configured,
+            supported_media=(
+                [Modality.image, Modality.audio] if self._config.supports_media and self._config.configured else []
+            ),
             max_text_length=self._config.max_text_length,
             receipt_reliability="best_effort",
             enabled=self._config.configured,
