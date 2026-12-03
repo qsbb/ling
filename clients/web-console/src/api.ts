@@ -130,6 +130,7 @@ import type {
   UnsentDraftRecord,
   LogQuery,
   LogsResponse,
+  InboundTraceResponse,
   RecallProposal,
   RecallResult,
   RelationshipPreference,
@@ -1967,6 +1968,10 @@ export const api = {
       cache: 'no-store',
       ...(signal ? { signal } : {}),
     });
+  },
+
+  getInboundTraces(signal: AbortSignal): Promise<InboundTraceResponse> {
+    return request<InboundTraceResponse>('/v1/logs/inbound', { cache: 'no-store', signal });
   },
 
   /* ------------------------------------------------------ Windows 桌面任务
