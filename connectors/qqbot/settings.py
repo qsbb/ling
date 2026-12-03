@@ -73,6 +73,8 @@ class QQBotConfig:
     supports_group: bool = True
     # 平台群主授权 + Webhook 订阅之外，本地还须主动选择收取普通群消息。
     accept_full_group: bool = False
+    # 群聊、自发回执、短时有效；不开通私聊/管理员代撤。
+    own_group_recall: bool = False
     # v2 仅声明已适配的单个 JPEG/PNG 或 Tencent SILK；权限仍由平台判定。
     supports_media: bool = True
     # 单条文本长度上限。**未核实**：官方文档没有给出稳定数字（群/C2C 与

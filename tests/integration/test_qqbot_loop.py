@@ -938,3 +938,53 @@ def test_webhook_full_group_does_not_turn_other_bots_or_everyone_into_self() -> 
     payload["d"]["author"]["bot"] = True
     with pytest.raises(ChannelError):
         bot.normalize_inbound(payload)
+
+
+async def test_owner_group_recall_needs_durable_send_and_platform_confirmation(logged_in: TestEnv) -> None:
+    from dataclasses import replace
+
+    from ling.infra.models import Message
+    from tests.integration.conftest import WEB_ORIGIN
+
+    class FakeRecall(FakeQQBot):
+        def __init__(self) -> None:
+            super().__init__()
+            self.deletes: list[str] = []
+
+        async def handler(self, request: httpx.Request) -> httpx.Response:
+            if request.method == "DELETE":
+                self.deletes.append(request.url.path)
+                assert request.headers["authorization"].startswith("QQBot ")
+                return httpx.Response(200)
+            return await super().handler(request)
+
+    fake = FakeRecall()
+    _install(logged_in, cfg=replace(CFG, own_group_recall=True), fake=fake)
+    await _bind(logged_in)
+    inbound = await _post(logged_in, _group_event(content="<@!bot-openid> 你好呀", msg_id="recall-src"))
+    assert inbound.status_code == 200 and inbound.json()["delivered"], inbound.text
+    async with session_scope() as session:
+        window = await session.scalar(select(Window).where(Window.channel == "qqbot"))
+        assert window is not None
+        sent = await session.scalar(select(Message).where(
+            Message.window_id == window.id, Message.role == "actor"
+        ).order_by(Message.sequence.desc()))
+        assert sent is not None
+        user = await session.scalar(select(Message).where(
+            Message.window_id == window.id, Message.role == "user"
+        ).order_by(Message.sequence.desc()))
+        assert user is not None
+        actor_url = f"/v1/sessions/{window.id}/messages/{sent.id}/recall"
+        user_url = f"/v1/sessions/{window.id}/messages/{user.id}/recall"
+        sent_id = sent.id
+    assert (await logged_in.client.post(actor_url, headers={"origin": "https://elsewhere.invalid"})).status_code == 403
+    assert (await logged_in.client.post(user_url, headers={"origin": WEB_ORIGIN})).status_code == 403
+    assert not fake.deletes
+    result = await logged_in.client.post(actor_url, headers={"origin": WEB_ORIGIN})
+    assert result.status_code == 200 and result.json()["state"] == "recalled", result.text
+    assert fake.deletes == [f"/v2/groups/{GROUP_OPENID}/messages/qqmsg-{len(fake.sends)}"]
+    async with session_scope() as session:
+        row = await session.get(Message, sent_id)
+        assert row is not None and row.recalled_at is not None
+    await logged_in.client.post(actor_url, headers={"origin": WEB_ORIGIN})
+    assert len(fake.deletes) == 1
