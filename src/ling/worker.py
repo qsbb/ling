@@ -4504,7 +4504,9 @@ async def _advance_timeline_boundaries(
             actions.append(f"sleep_pause:{current.activity_id}")
             current = await activity.current()
         scene = await presence.scene(now=now)
-        if scene.state != "rest":
+        # Awake rest carries an activity id; sleep must not inherit it when
+        # two adjacent segments happen to share the same scene label.
+        if scene.state != "rest" or scene.activity_id is not None:
             await presence.commit_scene(state="rest", origin="simulated", now=now)
             actions.append("scene:rest")
         elif await presence.refresh_scene_ttl(
