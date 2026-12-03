@@ -1546,6 +1546,21 @@ class OneBotV11Connector(ChannelConnector):
                 return raw, raw_parsed
         return message, parsed
 
+    def inbound_mention_diagnostic(self, payload: dict) -> tuple[bool | None, bool | None]:
+        """Return only protocol evidence, not a permission decision or raw identifiers.
+
+        The event's own self_id can disagree with the configured endpoint identity.
+        Report the comparison to the event's self_id independently of normalization
+        (which retains its existing configured-ID precedence). An event omitting its
+        self_id cannot prove an event-level match.
+        """
+        if payload.get("post_type") != "message" or payload.get("message_type") != "group":
+            return None, None
+        _, parsed = self._parse_inbound_message(payload)
+        event_self = str(payload.get("self_id") or "").strip()
+        has_at = parsed.has_at_segment
+        return (event_self in parsed.mention_ids if event_self else None), has_at
+
     def sticker_collection(self, payload: dict) -> StickerCollection | None:
         config = self._config
         if (
