@@ -41,6 +41,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { api } from '../api';
+import { copyPlainText } from '../clipboard';
 import { explainError, type ExplainedError } from '../errors';
 import { emotionLabel } from '../stickerEmotions';
 import type { LogEntry, LogKind, LogLevel, LogQuery, LogsResponse } from '../types';
@@ -954,18 +955,21 @@ export function LogsList({
   kind,
   onFilterTrace,
 }: LogsListProps) {
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [copyResult, setCopyResult] = useState<{ key: string; ok: boolean } | null>(null);
+  const copyAttempt = useRef(0);
   const occurrences = new Map<string, number>();
   const lightByTurn = useMemo(() => lightInteractionsByTurn(items), [items]);
 
-  const copyEntry = (rowKey: string, entry: LogEntry) => {
-    if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) return;
-    void navigator.clipboard.writeText(formatEntryForCopy(entry)).then(() => {
-      setCopiedKey(rowKey);
-      window.setTimeout(() => {
-        setCopiedKey((current) => (current === rowKey ? null : current));
-      }, 1600);
-    });
+  useEffect(() => {
+    if (!copyResult?.ok) return;
+    const timer = window.setTimeout(() => setCopyResult(null), 1600);
+    return () => window.clearTimeout(timer);
+  }, [copyResult]);
+
+  const copyEntry = async (key: string, entry: LogEntry) => {
+    const attempt = ++copyAttempt.current;
+    const ok = await copyPlainText(formatEntryForCopy(entry));
+    if (attempt === copyAttempt.current) setCopyResult({ key, ok });
   };
 
   return (
@@ -1030,10 +1034,13 @@ export function LogsList({
                   <button
                     type="button"
                     className="button button--small button--ghost"
-                    onClick={() => copyEntry(rowKey, entry)}
+                    onClick={() => void copyEntry(rowKey, entry)}
                   >
-                    {copiedKey === rowKey ? '已复制' : '复制本条'}
+                    复制本条
                   </button>
+                  <span role="status">
+                    {copyResult?.key === rowKey && (copyResult.ok ? '已复制' : '复制失败，请手动复制下方摘要。')}
+                  </span>
                   {entry.trace_id && onFilterTrace ? (
                     <button
                       type="button"
@@ -1045,6 +1052,9 @@ export function LogsList({
                     </button>
                   ) : null}
                 </div>
+                {copyResult?.key === rowKey && !copyResult.ok && (
+                  <textarea aria-label="本条日志摘要" readOnly value={formatEntryForCopy(entry)} />
+                )}
                 <dl>
                   <dt>时间</dt><dd>{formatLogTimestampFull(entry.timestamp)}</dd>
                   <dt>来源</dt><dd>{entry.logger}</dd>
