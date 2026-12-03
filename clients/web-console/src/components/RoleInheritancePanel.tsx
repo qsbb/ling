@@ -314,7 +314,7 @@ export function RoleInheritancePanel({ bases, defaultBase, onCommitted }: Props)
                 }} />
             </label>
             <p id="inheritance-source-rule">
-              {mixed && '混合入口：粘贴聊天、小说、自写设定及世界书 JSON 均可。不必选分类；每次最多 96,000 字符、12 次模型调用。'}
+              {mixed && '混合入口：粘贴聊天、小说、自写设定及世界书 JSON 均可。不必选分类。最多可提交 96,000 字符，不保证一次读完。每次最多分析 12 段，即使连续长文也少于 72,000 字符；短行、多文件或超时会进一步减少。预览会标出未读或未能核验的原文范围。'}
               游戏和小说用 TXT/Markdown。微信/QQ 用纯文本或逐行 JSON（speaker、text，可附 time）。
               重新分析已保存的批次须重新提供同一份原文和格式。
             </p>
@@ -354,7 +354,10 @@ export function RoleInheritancePanel({ bases, defaultBase, onCommitted }: Props)
               {reviewed && <p>当前分析对象：{batch.focus}。要换角色，先用同一份原文重新分析。</p>}
               {mixed && batch.draft.parts && <details open={problems.length > 0}>
                 <summary>处理范围：{batch.draft.parts.length - problems.length}/{batch.draft.parts.length} 段完成</summary>
-                {batch.draft.parts.map((part) => <p key={part.first}>{part.first} 至 {part.last}：
+                {problems.length > 0 && <p>只可确认成功段。请从原文件按下列位置取出失败或未处理段另开一批；不会自动续跑。</p>}
+                {batch.draft.parts.map((part) => <p key={part.first}>{part.document ?? '合并原文'} · {part.start_line != null
+                    ? '第 ' + part.start_line + ' 行第 ' + part.start_column + ' 字 至 第 ' + part.end_line + ' 行第 ' + part.end_column + ' 字'
+                    : part.first + ' 至 ' + part.last}：
                   {({ ok: '已分析', budget: '未处理：调用预算', timeout: '超时', invalid: '输出无法核验',
                     unavailable: '模型不可用' } as Record<string,string>)[part.status] ?? part.status}</p>)}
               </details>}

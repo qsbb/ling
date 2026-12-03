@@ -40,6 +40,8 @@ async def test_mixed_part_budget_atomicity_and_stable_locations():
     assert calls == list(range(1, MAX_PARTS + 1))
     assert draft.parts[1].status == "invalid" and draft.parts[-1].status == "budget"
     assert draft.parts[-1].last == "s219_0"
+    assert (draft.parts[-1].end_line, draft.parts[-1].end_column) == (219, 398)
+    assert draft.parts[MAX_PARTS].start_line == draft.parts[MAX_PARTS-1].end_line + 1
     assert len(draft.people) == 0 and all(not c.accepted for c in draft.claims)
     assert len(draft.claims) == 1  # repeated same fact, no person binding
     with pytest.raises(InheritanceError, match="no_approved_candidates"):
@@ -143,6 +145,9 @@ async def test_file_boundaries_and_private_local_source_labels():
     raw = "作者笔记：甲\n\n小说小节：乙"
     draft = await extract("mixed", raw, documents=docs, focus="自动", jsonl=False, model=model)
     assert seen == ["s1_0", "s3_0"]
+    assert [(p.document, p.start_line, p.start_column, p.end_line, p.end_column) for p in draft.parts] == [
+        ("作者草案.txt", 1, 1, 1, 6), ("书中正文.md", 1, 1, 1, 6),
+    ]
     assert [(e.document, e.document_line) for c in draft.claims for e in c.evidence] == [
         ("作者草案.txt", 1), ("书中正文.md", 1),
     ]

@@ -102,6 +102,12 @@ class Claim(StrictModel):
 
 
 class Part(StrictModel):
+    # Inclusive, 1-based Unicode codepoint positions in the original file/pasted text.
+    document: str | None = None
+    start_line: int | None = None
+    start_column: int | None = None
+    end_line: int | None = None
+    end_column: int | None = None
     first: str
     last: str
     status: Literal["ok", "budget", "timeout", "invalid", "unavailable"]
@@ -131,7 +137,7 @@ class ChatLine(StrictModel):
 def parse_source(kind: SourceKind, text: str, *, jsonl: bool, documents: list[Document] | None = None) -> list[Span]:
     if len(text) > (MAX_MIXED_SOURCE if kind == "mixed" else MAX_SOURCE) or "\0" in text or not text.strip():
         raise InheritanceError("invalid_source")
-    if jsonl and kind not in ("qq", "wechat", "mixed"):
+    if jsonl and kind not in ("qq", "wechat"):
         raise InheritanceError("invalid_source_format")
     lines = text.splitlines()
     descriptors = documents or []
@@ -318,7 +324,15 @@ async def extract(
                 else:
                     status = "invalid"
         if mixed:
-            parts.append(Part(first=chunk[0].id, last=chunk[-1].id, status=status))
+            first, last = chunk[0], chunk[-1]
+            origin = first.document.first_line - 1 if first.document else 0
+            parts.append(Part(
+                first=first.id, last=last.id, status=status,
+                document=first.document.label if first.document else None,
+                start_line=first.line - origin, end_line=last.line - origin,
+                start_column=int(first.id.rsplit("_", 1)[1]) + 1,
+                end_column=int(last.id.rsplit("_", 1)[1]) + len(last.text),
+            ))
     if parts and not any(part.status == "ok" for part in parts):
         raise InheritanceError(last_error)
     if not mixed and (len(people) > MAX_PEOPLE or len(claims) > MAX_RECORDS):

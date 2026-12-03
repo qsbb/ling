@@ -61,7 +61,7 @@ export interface ShelfItem {
   people: { ref: string; label: string }[]; keys: string[];
 }
 export interface ArchiveBatch extends ArchiveSummary {
-  draft: { people: ArchivePerson[]; claims: ArchiveClaim[]; parts?: { first: string; last: string; status: string }[] } | null;
+  draft: { people: ArchivePerson[]; claims: ArchiveClaim[]; parts?: { first: string; last: string; status: string; document?: string | null; start_line?: number | null; start_column?: number | null; end_line?: number | null; end_column?: number | null }[] } | null;
   published?: ArchiveSummary;
   review_ref: string | null;
 }
