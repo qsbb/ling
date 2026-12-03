@@ -38,7 +38,7 @@ from ling.domains.attention.tickets import (
     ClaimedTicket,
     claim_due,
     finish,
-    postpone,
+    postpone_ticket,
     retry_later,
     saved_ordinary_kind,
     wake_busy,
@@ -222,14 +222,9 @@ async def _flush(app, claim: ClaimedTicket, *, now: datetime | None = None) -> s
     ):
         recheck = SLEEP_RECHECK if availability.asleep else REST_RECHECK
         async with session_scope() as session:
-            postponed = await postpone(session, claim.ticket_id, claim.generation,
-                                       due_at=moment + recheck, now=moment)
-            if postponed:
-                # A newer pending ticket may have absorbed this claim under its lock.
-                active = await session.scalar(select(AttentionTicketRow).where(
-                    AttentionTicketRow.window_id == window_id, AttentionTicketRow.state == "pending",
-                ))
-        if postponed and active is not None:
+            active = await postpone_ticket(session, claim.ticket_id, claim.generation,
+                                           due_at=moment + recheck, now=moment)
+        if active is not None:
             from ling.inbound_diagnostics import publish_inbound
 
             flags = [{"key": "dialogue.reply_when_available", "source": delay_source, "value": True}]

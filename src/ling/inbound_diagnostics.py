@@ -12,6 +12,7 @@ from typing import Any
 from sqlalchemy import delete, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ling.infra.asr_jobs import AsrJob
 from ling.infra.db import independent_session_scope
 from ling.infra.models import (
     AttentionTicketRow,
@@ -63,6 +64,10 @@ REASONS = {
     "group_generation_timeout": "群回复生成超时",
     "inbound_processing": "已收到，正在处理",
     "identity_not_bound": "未绑定可接入身份",
+    "asr_no_speech": "语音没有可识别的内容",
+    "asr_expired": "语音转写已超时过期",
+    "asr_processing": "正在转写语音",
+    "asr_unknown": "未能确认转写结果",
     "asr_queued": "语音已排队等待转写",
     "asr_failed": "语音未能转写",
     "wake_source_unavailable": "先前消息已不可用",
@@ -218,6 +223,7 @@ async def publish_inbound(
     ticket_id: str | None = None,
     defer_id: str | None = None,
     pending_id: str | None = None,
+    asr_id: str | None = None,
     **details: Any,
 ) -> None:
     """After the business commit only. An unavailable diagnostics store cannot undo delivery."""
@@ -234,6 +240,7 @@ async def publish_inbound(
                 ticket_id,
                 defer_id,
                 pending_id,
+                asr_id,
                 _phase(status, reason, moment, **details),
                 moment,
             )
@@ -251,6 +258,7 @@ async def _write(
     ticket: str | None,
     deferred: str | None,
     pending: str | None,
+    asr: str | None,
     phase: dict[str, Any],
     moment: datetime,
 ) -> None:
@@ -320,6 +328,8 @@ async def _write(
                 row.defer_id = deferred
             if _id(pending, "op"):
                 row.pending_id = pending
+            if _id(asr, "asr"):
+                row.asr_id = asr
     await session.flush()
     trim = (
         select(InboundDiagnostic.id)
@@ -335,7 +345,7 @@ def _label(phase: dict[str, Any]) -> dict[str, Any]:
 
 async def _part_receipts(
     session: AsyncSession, rows: list[InboundDiagnostic]
-) -> dict[str, tuple[int, datetime]]:
+) -> dict[str, tuple[int, bool, datetime]]:
     """Only inspect exact deterministic segment keys for known, bounded incomplete plans."""
     keys: dict[str, str] = {}
     for row in rows:
@@ -355,6 +365,7 @@ async def _part_receipts(
         await session.execute(
             select(
                 IdempotencyKey.key,
+                DeliveryReceiptRow.state,
                 DeliveryReceiptRow.observed_at,
             )
             .join(Operation, Operation.id == IdempotencyKey.result_ref)
@@ -363,29 +374,44 @@ async def _part_receipts(
                 IdempotencyKey.scope == "delivery_part",
                 IdempotencyKey.key.in_(keys),
                 Operation.kind == "delivery",
-                Operation.state == "succeeded",
-                DeliveryReceiptRow.state.in_(["sent", "delivered"]),
+                or_(
+                    (Operation.state == "succeeded")
+                    & DeliveryReceiptRow.state.in_(["sent", "delivered"]),
+                    (Operation.state == "failed")
+                    & DeliveryReceiptRow.state.in_(["failed", "unsupported"]),
+                ),
             )
             .distinct(IdempotencyKey.key)
             .order_by(IdempotencyKey.key, DeliveryReceiptRow.observed_at.desc())
         )
     ).all()
-    result: dict[str, tuple[int, datetime]] = {}
-    for key, observed in found:
+    result: dict[str, tuple[int, bool, datetime]] = {}
+    for key, state, observed in found:
         turn = keys[key]
-        count, latest = result.get(turn, (0, observed))
-        result[turn] = count + 1, max(latest, observed)
+        count, failed, latest = result.get(turn, (0, False, observed))
+        result[turn] = (
+            count + int(state in {"sent", "delivered"}),
+            failed or state in {"failed", "unsupported"},
+            max(latest, observed),
+        )
     return result
 
 
-async def recent_inbound(session: AsyncSession, limit: int) -> dict[str, Any]:
+async def recent_inbound(
+    session: AsyncSession, limit: int, *, entry_id: str | None = None
+) -> dict[str, Any]:
+    query = select(InboundDiagnostic)
+    if entry_id:
+        query = query.where(InboundDiagnostic.id == entry_id)
     rows = list(
         await session.scalars(
-            select(InboundDiagnostic)
-            .order_by(InboundDiagnostic.updated_at.desc(), InboundDiagnostic.id.desc())
-            .limit(limit)
+            query.order_by(InboundDiagnostic.updated_at.desc(), InboundDiagnostic.id.desc()).limit(
+                limit
+            )
         )
     )
+    if not rows:
+        return dict(items=[], capacity=log_buffer_stats().capacity, history_limit=HISTORY_LIMIT)
     tickets = {
         t.id: t
         for t in (
@@ -408,7 +434,10 @@ async def recent_inbound(session: AsyncSession, limit: int) -> dict[str, Any]:
                 select(
                     DeferredReply.id,
                     DeferredReply.state,
-                    DeferredReply.chosen_due_at,
+                    DeferredReply.delivery_target["window_ref"]
+                    .as_string()
+                    .is_not(None)
+                    .label("external"),
                     DeferredReply.updated_at,
                     DeferredReply.fallback_used,
                     DeferredReply.delivered_turn_id,
@@ -431,6 +460,19 @@ async def recent_inbound(session: AsyncSession, limit: int) -> dict[str, Any]:
             )
         ).all()
     }
+    asr_ids = [r.asr_id for r in rows if r.asr_id and r.phases[-1]["reason"] == "asr_queued"]
+    jobs = (
+        {
+            j.id: j
+            for j in (
+                await session.execute(
+                    select(AsrJob.id, AsrJob.state, AsrJob.updated_at).where(AsrJob.id.in_(asr_ids))
+                )
+            ).all()
+        }
+        if asr_ids
+        else {}
+    )
     receipts = await _part_receipts(session, rows)
     items = []
     for row in rows:
@@ -453,13 +495,22 @@ async def recent_inbound(session: AsyncSession, limit: int) -> dict[str, Any]:
                 op.updated_at,
                 turn_id=turn,
             )
-        elif turn in receipts:
+        elif turn in receipts and current.get("parts_total"):
             total = current["parts_total"]
-            confirmed, at = receipts[turn]
+            confirmed, failed, at = receipts[turn]
             if confirmed == total:
                 overlay = _phase(
                     "delivered",
                     "delivery_confirmed",
+                    at,
+                    turn_id=turn,
+                    parts_sent=confirmed,
+                    parts_total=total,
+                )
+            elif failed and current["status"] == "delivery_unknown":
+                overlay = _phase(
+                    "send_failed",
+                    "delivery_partial" if confirmed else "delivery_not_confirmed",
                     at,
                     turn_id=turn,
                     parts_sent=confirmed,
@@ -474,11 +525,24 @@ async def recent_inbound(session: AsyncSession, limit: int) -> dict[str, Any]:
                     parts_sent=confirmed,
                     parts_total=total,
                 )
+        job = jobs.get(row.asr_id) if row.asr_id else None
+        if job:
+            transition = {
+                "no_speech": ("rule_skip", "asr_no_speech"),
+                "unintelligible": ("processing_failed", "asr_no_speech"),
+                "expired": ("processing_failed", "asr_expired"),
+                "cancelled": ("rule_skip", "cancelled"),
+                "unknown": ("unknown", "asr_unknown"),
+                "failed": ("processing_failed", "asr_failed"),
+                "running": ("processing", "asr_processing"),
+            }.get(job.state)
+            if transition:
+                overlay = _phase(*transition, job.updated_at)
         if not overlay and current["status"] == "waiting" and defer:
             if defer.state == "delivered":
                 overlay = _phase(
-                    "delivered",
-                    "defer_fallback" if defer.fallback_used else "delivery_confirmed",
+                    "delivered" if defer.external else "delivery_unknown",
+                    ("delivery_confirmed" if defer.external else "delivery_uncertain"),
                     defer.updated_at,
                     turn_id=defer.delivered_turn_id,
                 )
@@ -488,7 +552,13 @@ async def recent_inbound(session: AsyncSession, limit: int) -> dict[str, Any]:
                 overlay = _phase("rule_skip", "defer_cancelled", defer.updated_at)
             elif defer.state == "claimed":
                 overlay = _phase("processing", "inbound_processing", defer.updated_at)
-        elif not overlay and current["status"] == "waiting" and ticket:
+        elif (
+            not overlay
+            and current["status"] == "waiting"
+            and ticket
+            and current["reason"]
+            not in {"generation_timeout_pending_delivery", "asr_queued", "model_deferred"}
+        ):
             if ticket.state == "pending":
                 current = {**current, "next_check_at": ticket.due_at.astimezone(UTC).isoformat()}
             elif ticket.state == "claimed":

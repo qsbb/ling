@@ -335,7 +335,7 @@ async def finish(
 
 async def _return_to_pending(
     session: AsyncSession, row: AttentionTicketRow, *, due_at: datetime, now: datetime
-) -> None:
+) -> AttentionTicketRow:
     """把一张认领中的票据放回待处理；窗口里已有新 pending 就并进去。"""
     await _lock_window(session, row.window_id)
     other = await _pending_for_window(session, row.window_id, exclude=row.id)
@@ -345,7 +345,7 @@ async def _return_to_pending(
         row.lease_until = None
         row.updated_at = now
         await session.flush()
-        return
+        return row
     # 新票据里是更晚的消息：本票据的消息排在前面，最早时刻取两者较早。
     merged = list(row.message_ids or [])
     for message_id in other.message_ids or []:
@@ -370,26 +370,33 @@ async def _return_to_pending(
     row.last_error = f"merged_into:{other.id}"
     row.updated_at = now
     await session.flush()
+    return other
 
 
-async def postpone(
+async def postpone_ticket(
     session: AsyncSession,
     ticket_id: str,
     generation: int,
     *,
     due_at: datetime,
     now: datetime | None = None,
-) -> bool:
+) -> AttentionTicketRow | None:
     """她瞄了一眼时仍在睡/休息：消息保持未读，推迟到 ``due_at`` 再看。"""
     moment = now or utcnow()
     row = await _owned(session, ticket_id, generation)
     if row is None:
-        return False
+        return None
     row.postponed = int(row.postponed or 0) + 1
     # 推迟不算失败重试。
     row.attempts = max(0, int(row.attempts or 0) - 1)
-    await _return_to_pending(session, row, due_at=due_at, now=moment)
-    return True
+    return await _return_to_pending(session, row, due_at=due_at, now=moment)
+
+
+async def postpone(
+    session: AsyncSession, ticket_id: str, generation: int, *, due_at: datetime,
+    now: datetime | None = None,
+) -> bool:
+    return (await postpone_ticket(session, ticket_id, generation, due_at=due_at, now=now)) is not None
 
 
 async def retry_later(

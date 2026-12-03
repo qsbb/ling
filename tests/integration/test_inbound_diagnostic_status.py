@@ -58,6 +58,11 @@ async def test_sleep_burst_and_resumption_share_receipt(logged_in: TestEnv) -> N
     assert len({r["current"]["turn_id"] for r in final}) == 1
     assert all(any(p["status"] == "waiting" for p in r["history"]) for r in final)
     assert "合成保密正文" not in str(final)
+    focused = await logged_in.client.get(URL, params={"entry_id": final[0]["id"]})
+    assert [r["id"] for r in focused.json()["items"]] == [final[0]["id"]]
+    assert (await logged_in.client.get(URL, params={"entry_id": "in_" + "f" * 40})).json()[
+        "items"
+    ] == []
 
 
 async def test_burst_is_not_busy_when_delay_disabled(logged_in: TestEnv) -> None:
@@ -87,7 +92,7 @@ async def test_status_visibility_and_limit(web_env: TestEnv) -> None:
     assert await _items(web_env) == []
     assert (await web_env.client.get(URL, params={"limit": 201})).status_code == 422
     await _login_as_member(web_env)
-    for params in ({}, {"q": "private", "limit": 1}):
+    for params in ({}, {"entry_id": "in_" + "a" * 40, "limit": 1}):
         res = await web_env.client.get(URL, params=params)
         assert res.status_code == 403 and "items" not in res.json()
     async with session_scope() as session:
@@ -150,3 +155,127 @@ async def test_bounded_storage_isolation_privacy_and_late_observation(
     assert row["current"]["status"] == "delivered" and "next_check_at" not in row["current"]
     assert len(row["history"]) == diag.HISTORY_LIMIT
     assert row["current"]["platform_has_at"] is False
+
+
+async def test_receipt_reconciliation_updates_only_exact_part_plan(logged_in: TestEnv) -> None:
+    from ling.capabilities.delivery import DeliveryService
+    from ling.contracts.v1 import DeliveryState
+    from ling.infra.models import IdempotencyKey
+    from ling.infra.security import new_id
+    from tests.integration.test_outbound_delivery_hardening import (
+        _FakeReconcileConnector,
+        _uncertain_operation,
+    )
+
+    turn = new_id("turn")
+    probe = _FakeReconcileConnector(DeliveryState.delivered)
+    op = await _uncertain_operation(logged_in, probe)
+    async with session_scope() as session:
+        session.add(
+            IdempotencyKey(
+                id=new_id("idem"), scope="delivery_part", key=f"plan_{turn}:1", result_ref=op
+            )
+        )
+    for tok in (turn, new_id("turn")):
+        await diag.publish_inbound(
+            scope="synthetic",
+            event_id=tok,
+            channel="onebot",
+            is_group=False,
+            turn_id=tok,
+            status="delivery_unknown",
+            reason="delivery_uncertain",
+            parts_sent=0,
+            parts_total=1,
+        )
+    assert all(r["current"]["status"] == "delivery_unknown" for r in await _items(logged_in))
+    async with session_scope() as session:
+        outcome = await DeliveryService(session).reconcile(probe, op)
+        assert outcome.delivered
+    by_turn = {r["current"]["turn_id"]: r for r in await _items(logged_in)}
+    confirmed = by_turn.pop(turn)
+    assert confirmed["current"]["status"] == "delivered" and confirmed["current"]["parts_sent"] == 1
+    assert confirmed["history"][-1]["status"] == "delivery_unknown"
+    assert next(iter(by_turn.values()))["current"]["status"] == "delivery_unknown"
+
+
+async def test_asr_failure_reads_only_job_state_not_its_sensitive_payload(
+    logged_in: TestEnv,
+) -> None:
+    from ling.infra.asr_jobs import AsrJob
+    from ling.infra.security import new_id
+
+    ident = new_id("asr")
+    async with session_scope() as session:
+        session.add(
+            AsrJob(
+                id=ident,
+                window_id="fixture",
+                subject_id=logged_in.subject_id,
+                actor_id=logged_in.settings.actor_id,
+                request_key="fixture",
+                fingerprint="fixture",
+                mode="send",
+                state="running",
+                payload={"unsafe": "DO-NOT-EXPORT"},
+                error_message="DO-NOT-EXPORT",
+            )
+        )
+    await diag.publish_inbound(
+        scope="synthetic",
+        event_id="asr",
+        asr_id=ident,
+        channel="onebot",
+        is_group=False,
+        status="waiting",
+        reason="asr_queued",
+    )
+    (item,) = await _items(logged_in)
+    assert item["current"]["status"] == "processing"
+    async with session_scope() as session:
+        job = await session.get(AsrJob, ident)
+        assert job is not None
+        job.state = "failed"
+    (item,) = await _items(logged_in)
+    assert (
+        item["current"]["status"] == "processing_failed"
+        and item["current"]["reason"] == "asr_failed"
+    )
+    assert "DO-NOT-EXPORT" not in str(item)
+
+
+async def test_definitive_negative_receipt_does_not_remain_unknown(logged_in: TestEnv) -> None:
+    from ling.capabilities.delivery import DeliveryService
+    from ling.contracts.v1 import DeliveryState
+    from ling.infra.models import IdempotencyKey
+    from ling.infra.security import new_id
+    from tests.integration.test_outbound_delivery_hardening import (
+        _FakeReconcileConnector,
+        _uncertain_operation,
+    )
+
+    turn = new_id("turn")
+    negative = _FakeReconcileConnector(DeliveryState.failed)
+    op = await _uncertain_operation(logged_in, negative)
+    async with session_scope() as session:
+        session.add(
+            IdempotencyKey(
+                id=new_id("idem"), scope="delivery_part", key=f"plan_{turn}:1", result_ref=op
+            )
+        )
+    await diag.publish_inbound(
+        scope="fixture",
+        event_id="negative",
+        channel="onebot",
+        is_group=False,
+        status="delivery_unknown",
+        reason="delivery_uncertain",
+        turn_id=turn,
+        parts_total=2,
+        parts_sent=0,
+    )
+    assert (await _items(logged_in))[0]["current"]["status"] == "delivery_unknown"
+    async with session_scope() as session:
+        await DeliveryService(session).reconcile(negative, op)
+    current = (await _items(logged_in))[0]["current"]
+    assert current["status"] == "send_failed" and current["parts_sent"] == 0

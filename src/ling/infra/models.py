@@ -3962,11 +3962,12 @@ class InboundDiagnostic(Base):
 
     __tablename__ = "inbound_diagnostics"
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    message_id: Mapped[str | None] = mapped_column(String(64), unique=True)
+    message_id: Mapped[str | None] = mapped_column(ForeignKey("messages.id", ondelete="CASCADE"), unique=True)
     channel: Mapped[str] = mapped_column(String(24))
     is_group: Mapped[bool | None] = mapped_column(Boolean)
     ticket_id: Mapped[str | None] = mapped_column(String(64))
     defer_id: Mapped[str | None] = mapped_column(String(64))
     pending_id: Mapped[str | None] = mapped_column(String(64))
+    asr_id: Mapped[str | None] = mapped_column(String(64))
     phases: Mapped[list[dict[str, Any]]] = mapped_column(JSON)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
