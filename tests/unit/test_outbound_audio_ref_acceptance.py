@@ -29,7 +29,8 @@ from ling.domains.media.exports import ExportTarget, ExportTransport
 from ling.ports.channel import ChannelError, ChannelErrorKind, OutboundMessage
 
 ACTOR_ID = "actor-audio-acceptance"
-WINDOW_ID = "onebot-voice:private:100200300"
+INSTANCE_ID = "audio-ref-acceptance"
+WINDOW_ID = f"{INSTANCE_ID}:private:100200300"
 ASSET_ID = "asset-audio-acceptance"
 CANONICAL_TEXT = "canonical text must remain private"
 
@@ -114,7 +115,7 @@ def _connector(capture: _OneBotCapture, **config_overrides: int):
         api_base="http://onebot.test:5700",
         access_token="fixture-token",
         self_id="10001",
-        instance_id="audio-ref-acceptance",
+        instance_id=INSTANCE_ID,
         **config_overrides,
     )
     client = httpx.AsyncClient(transport=httpx.MockTransport(capture.handle))
@@ -258,7 +259,7 @@ async def test_non_audio_base64_reference_does_not_become_record() -> None:
     connector, client = _connector(capture)
     attachment = OutboundAttachment(
         kind=AttachmentKind.image,
-        ref="base64://c2hvcnQtZml4dHVyZQ==",
+        ref="base64://iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jrZsAAAAASUVORK5CYII=",
     )
     message = OutboundMessage(
         operation_id="op_audio_ref_acceptance",
@@ -274,7 +275,7 @@ async def test_non_audio_base64_reference_does_not_become_record() -> None:
 
     assert len(capture.requests) == 1
     segments = capture.requests[0]["message"]
-    assert all(segment["type"] != "record" for segment in segments)
+    assert [segment["type"] for segment in segments] == ["image"]
 
 
 @pytest.mark.parametrize(

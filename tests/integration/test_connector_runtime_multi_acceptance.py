@@ -885,6 +885,7 @@ async def test_asr_download_and_completion_use_audio_origin_instance(
     await _bind(env, scope)
     granted = await env.client.put("/v1/consents", json={"scope": "media.inbound", "granted": True})
     assert granted.status_code == 200, granted.text
+    media_host = "audio.example.test" if scope == "onebot" else "multimedia.nt.qq.com.cn"
     downloads: list[str] = []
     phrases = {key: f"{key}语音短语-{uuid.uuid4().hex}" for key in ("alpha", "bravo")}
     recognition_calls: list[bytes] = []
@@ -924,7 +925,7 @@ async def test_asr_download_and_completion_use_audio_origin_instance(
             _event(
                 scope,
                 "",
-                audio_ref=f"https://audio.example.test/{instance_id}.wav",
+                audio_ref=f"https://{media_host}/{instance_id}.wav",
             ),
         )
         assert response.status_code == 200, response.text
@@ -945,6 +946,9 @@ async def test_asr_download_and_completion_use_audio_origin_instance(
             assert completed.submission == "committed"
     assert window_ids["alpha"] != window_ids["bravo"]
     assert downloads == [f"{scope}-alpha", f"{scope}-bravo"]
+    assert [call["host"] for call in protocol_wire.calls if call["path"].endswith(".wav")] == [
+        media_host, media_host,
+    ]
     assert len(recognition_calls) == 2
     with wave.open(io.BytesIO(_wave_bytes()), "rb") as original:
         expected_pcm = original.readframes(original.getnframes())
