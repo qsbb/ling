@@ -3,7 +3,7 @@ import react from '@vitejs/plugin-react';
 import { chromium, type Browser, type BrowserContext } from 'playwright';
 import { createServer, type ViteDevServer } from 'vite';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
-import type { InboundTraceEntry, InboundTracePhase } from './types';
+import type { InboundTraceEntry, InboundTracePhase, LogEntry } from './types';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 let browser: Browser;
@@ -47,12 +47,20 @@ afterAll(async () => {
   await server?.close();
 });
 
-async function openLogs(state: { items: InboundTraceEntry[]; reads: number; denied?: boolean }) {
+async function openLogs(state: {
+  items: InboundTraceEntry[];
+  reads: number;
+  denied?: boolean;
+  raw?: LogEntry[];
+  byId?: Record<string, InboundTraceEntry>;
+  selectedRequests?: string[];
+}, { selectView = true } = {}) {
   const context = await browser.newContext({ viewport: { width: 375, height: 720 } });
   contexts.push(context);
   const page = await context.newPage();
   await page.route('**/v1/**', async (route) => {
-    const path = new URL(route.request().url()).pathname;
+    const url = new URL(route.request().url());
+    const path = url.pathname;
     if (path === '/v1/auth/me') {
       return route.fulfill({ json: { user: {
         id: 'u', username: 'test', role: state.denied ? 'member' : 'owner',
@@ -60,18 +68,23 @@ async function openLogs(state: { items: InboundTraceEntry[]; reads: number; deni
       }, test_mode: false } });
     }
     if (path === '/v1/logs') {
-      return route.fulfill({ json: { items: [], buffered: 0, capacity: 500, denied_total: 0 } });
+      const items = state.raw ?? [];
+      return route.fulfill({ json: { items, buffered: items.length, capacity: 500, denied_total: 0 } });
     }
     if (path === '/v1/logs/inbound') {
       state.reads += 1;
+      const id = url.searchParams.get('entry_id');
+      if (id) state.selectedRequests?.push(id);
+      const item = id ? state.byId?.[id] : undefined;
+      const items = id ? (item ? [item] : []) : state.items;
       return state.denied
         ? route.fulfill({ status: 403, json: { detail: 'do not display server details' } })
-        : route.fulfill({ json: { items: state.items, capacity: 500, history_limit: 5 } });
+        : route.fulfill({ json: { items, capacity: 500, history_limit: 5 } });
     }
     return route.fulfill({ json: {} });
   });
   await page.goto(`${address}/logs`);
-  await page.getByRole('button', { name: '消息处理状态' }).click();
+  if (selectView) await page.getByRole('button', { name: '消息处理状态' }).click();
   return page;
 }
 
@@ -149,6 +162,42 @@ describe('入站消息状态 /logs Chromium', () => {
     await page.getByText('失败 · 生成').waitFor();
     await page.getByText('投递未确认').waitFor();
     expect(await page.getByText('已回复', { exact: true }).count()).toBe(0);
+  });
+
+  it('运行日志展开后，一次点击按精确 ID 打开不在近期列表内的消息', async () => {
+    const found = 'in_' + 'a'.repeat(40);
+    const missing = 'in_' + 'b'.repeat(40);
+    const raw = (message: string, id?: string): LogEntry => ({
+      timestamp: at, level: 'info', logger: 'ling.kernel.inbound', kind: 'behavior',
+      event_name: 'inbound_received', message, attributes: { attributes: { inbound_diagnostic_id: id } },
+    });
+    const selectedRequests: string[] = [];
+    const state = {
+      reads: 0,
+      items: [inbound('recent', phase('waiting', 'debounce', '正在等待你说完'))],
+      raw: [raw('已关联消息', found), raw('过期关联消息', missing), raw('旧日志没有关联')],
+      byId: { [found]: inbound(found, phase('delivered', 'delivery_confirmed', '平台已确认送达')) },
+      selectedRequests,
+    };
+    const page = await openLogs(state, { selectView: false });
+    const row = (message: string) => page.getByTestId('logs-row').filter({
+      has: page.getByText(message, { exact: true }),
+    });
+    await row('旧日志没有关联').locator('summary').click();
+    expect(await row('旧日志没有关联').getByRole('button', { name: '这条消息的处理状态' }).count()).toBe(0);
+    await row('已关联消息').locator('summary').click();
+    await row('已关联消息').getByRole('button', { name: '这条消息的处理状态' }).click();
+    await page.locator(`[data-message-id="${found}"]`).getByText('已回复', { exact: true }).waitFor();
+    expect(selectedRequests).toContain(found);
+    expect(await page.locator('[data-message-id="recent"]').count()).toBe(0);
+    await page.getByRole('button', { name: '返回近期消息' }).click();
+    await page.locator('[data-message-id="recent"]').waitFor();
+    expect(await page.locator(`[data-message-id="${found}"]`).count()).toBe(0);
+    await page.getByRole('button', { name: '运行日志', exact: true }).click();
+    await row('过期关联消息').locator('summary').click();
+    await row('过期关联消息').getByRole('button', { name: '这条消息的处理状态' }).click();
+    await page.getByText('找不到这条消息的处理记录，可能已超出保留范围。这不代表消息未回复。').waitFor();
+    expect(selectedRequests).toContain(missing);
   });
 
   it('暂停停止真实请求，继续后恢复；没有日志权限时显示明确错误', async () => {

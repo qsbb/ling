@@ -1970,8 +1970,9 @@ export const api = {
     });
   },
 
-  getInboundTraces(signal: AbortSignal): Promise<InboundTraceResponse> {
-    return request<InboundTraceResponse>('/v1/logs/inbound', { cache: 'no-store', signal });
+  getInboundTraces(signal: AbortSignal, entryId?: string): Promise<InboundTraceResponse> {
+    const query = entryId ? `?${new URLSearchParams({ entry_id: entryId })}` : '';
+    return request<InboundTraceResponse>(`/v1/logs/inbound${query}`, { cache: 'no-store', signal });
   },
 
   /* ------------------------------------------------------ Windows 桌面任务
