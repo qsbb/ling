@@ -1032,6 +1032,11 @@ class OneBotV11Connector(ChannelConnector):
             detail=detail,
         )
 
+    @property
+    def configured_account_id(self) -> str | None:
+        """The locally configured identity, not a claim that current login was verified."""
+        return self._config.self_id
+
     def platform_message_id_for_event(self, external_event_id: str) -> str | None:
         """外部事件 id → 平台 message_id（给上下文注入 `[msg_id:…]` 用）。
 

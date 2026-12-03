@@ -313,6 +313,9 @@ class Settings:
     # --- 渠道开关（默认全关：未验证的入口不向用户开放）---
     qq_enabled: bool = field(default_factory=lambda: _bool("LING_QQ_ENABLED", False))
     wechat_enabled: bool = field(default_factory=lambda: _bool("LING_WECHAT_ENABLED", False))
+    onebot_image_forward_preview: bool = field(
+        default_factory=lambda: _bool("LING_ONEBOT_IMAGE_FORWARD_PREVIEW", False)
+    )
 
     # --- QQ 官方机器人（QQ 开放平台 / QQ Bot）---
     #
