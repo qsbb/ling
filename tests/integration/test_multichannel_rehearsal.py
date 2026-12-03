@@ -27,6 +27,8 @@ PRIVATE = "纸鸢箱里的蓝钥匙"
 GROUP_NOTE = "青桐街的旧书局今天关门"
 GROUP_OTHER_TOPIC = "今晚开黑四缺一"
 OTHER_GROUP = "银砂公园周日有市集"
+GROUP_REPLY = "本轮群回复红色皮夹标记"
+NEVER_SENT_PART = "第二段黄色羊皮标记"
 
 
 class GhostDraftLeaked(AssertionError):
@@ -34,9 +36,21 @@ class GhostDraftLeaked(AssertionError):
 
 
 @pytest.mark.parametrize(("outcome", "check_next_group_turn"), [
-    ("sent", False),
+    ("sent", True),
     ("platform_rejected", False),
+    pytest.param(
+        "platform_rejected", True,
+        marks=pytest.mark.xfail(strict=True, raises=GhostDraftLeaked,
+                                reason="e3c525d: platform-rejected draft leaks into history"),
+        id="do-not-reuse-platform-rejected-draft",
+    ),
     ("source_recalled", False),
+    pytest.param(
+        "after_acceptance", True,
+        marks=pytest.mark.xfail(strict=True, raises=GhostDraftLeaked,
+                                reason="e3c525d: draft is ahead of per-segment platform receipts"),
+        id="retain-only-acknowledged-first-part",
+    ),
     pytest.param(
         "source_recalled", True,
         marks=pytest.mark.xfail(strict=True, raises=GhostDraftLeaked,
@@ -47,6 +61,7 @@ class GhostDraftLeaked(AssertionError):
 async def test_multichannel_rehearsal(logged_in, monkeypatch, outcome, check_next_group_turn):
     class Peer(ob.FakeOneBot):
         fail_one_group = False
+        recall_after_first = False
 
         async def handler(self, request):
             import httpx
@@ -56,7 +71,11 @@ async def test_multichannel_rehearsal(logged_in, monkeypatch, outcome, check_nex
                 body = json.loads(request.content)
                 self.sent.append({"action": "failed_send_group_msg", "body": body})
                 return httpx.Response(200, json={"status": "failed", "retcode": 100, "data": None})
-            return await super().handler(request)
+            response = await super().handler(request)
+            if request.url.path.endswith("/send_group_msg") and self.recall_after_first:
+                self.recall_after_first = False
+                await withdraw()
+            return response
 
     env = logged_in
     peer = Peer()
@@ -69,8 +88,16 @@ async def test_multichannel_rehearsal(logged_in, monkeypatch, outcome, check_nex
     after_focus = False
     recalled = False
 
-    async def model(config, *, profile, messages, **kwargs):
+    async def withdraw():
         nonlocal recalled
+        notice = await ob._post(env, ob._event_body(
+            post_type="notice", notice_type="group_recall", group_id=int(A),
+            message_id=8005, operator_id=int(ob.QQ_USER),
+        ))
+        assert notice.status_code == 200 and notice.json()["recalled"]
+        recalled = True
+
+    async def model(config, *, profile, messages, **kwargs):
         system = messages[0].content
         prompt = "\n".join(m.content for m in messages)
         if "在 QQ 群里挑一条你想接的话" in system:
@@ -84,14 +111,12 @@ async def test_multichannel_rehearsal(logged_in, monkeypatch, outcome, check_nex
         else:
             calls.append(("reply", prompt))
             reply = "听见了，回头接着聊。"
+            if after_focus:
+                reply = GROUP_REPLY
             if after_focus and outcome == "source_recalled" and not recalled:
-                notice = await ob._post(env, ob._event_body(
-                    post_type="notice", notice_type="group_recall", group_id=int(A),
-                    message_id=8005, operator_id=int(ob.QQ_USER),
-                ))
-                assert notice.status_code == 200 and notice.json()["recalled"]
-                recalled = True
-                reply = "已撤回红色皮夹标记"
+                await withdraw()
+            if after_focus and outcome == "after_acceptance":
+                reply += "\n\n" + NEVER_SENT_PART
         yield ModelChunk(delta=reply), StreamOutcome()
         yield ModelChunk(done=True), StreamOutcome(text=reply)
 
@@ -157,6 +182,7 @@ async def test_multichannel_rehearsal(logged_in, monkeypatch, outcome, check_nex
     focus_start = len(calls)
     after_focus = True
     peer.fail_one_group = outcome == "platform_rejected"
+    peer.recall_after_first = outcome == "after_acceptance"
     await worker.handle_attention_tick({})
     await worker.handle_attention_tick({})
     outbound = peer.sent[count0:]
@@ -164,7 +190,11 @@ async def test_multichannel_rehearsal(logged_in, monkeypatch, outcome, check_nex
         assert recalled and not outbound
     else:
         assert len(outbound) == 1, outbound
-        assert outbound[0]["action"] == ("send_group_msg" if outcome == "sent" else "failed_send_group_msg")
+        assert outbound[0]["action"] == (
+            "failed_send_group_msg" if outcome == "platform_rejected" else "send_group_msg"
+        )
+        if outcome == "after_acceptance":
+            assert recalled and NEVER_SENT_PART not in str(outbound[0]["body"])
         assert str(outbound[0]["body"]["group_id"]) == A
     foci = [text for kind, text in calls[focus_start:] if kind == "focus"]
     assert len(foci) == 2, foci
@@ -182,20 +212,35 @@ async def test_multichannel_rehearsal(logged_in, monkeypatch, outcome, check_nex
         assert actor_turn is not None and actor_turn.window_id == windows[A]
         if outcome == "sent":
             assert first_a.handled_as == "replied" and second_a.handled_as != "replied"
-            assert await s.scalar(select(Operation.id).where(Operation.subject_id == first_a.sender_subject_id))
+            assert await s.scalar(select(Operation.id).where(
+                Operation.subject_id == first_a.sender_subject_id,
+                Operation.payload["source"].as_string() == "attention.tick",
+            ))
         else:
             assert first_a.handled_as != "replied"
-        assert (first_a.retracted_at is not None) == (outcome == "source_recalled")
+        assert (first_a.retracted_at is not None) == (outcome in {"source_recalled", "after_acceptance"})
     after_focus = False
 
     qq_start = len(calls)
     if check_next_group_turn:
         # Probe whether a blocked draft nevertheless survives as a normal group
         # message and reappears in a new, independently addressed turn.
-        await group(8010, "[CQ:at,qq=10001] 能说个新话题吗？", A)
-        assert len(calls) > qq_start
-        if "已撤回红色皮夹标记" in "".join(p for _, p in calls[qq_start:]):
-            raise GhostDraftLeaked("never-delivered OneBot draft entered a later group model prompt")
+        messages = await env.client.get(f"/v1/sessions/{windows[A]}/messages")
+        assert messages.status_code == 200
+        retrigger = await group(8010, "[CQ:at,qq=10001] 能说个新话题吗？", A)
+        assert retrigger["delivered"] and len(calls) > qq_start
+        later_model = "".join(p for _, p in calls[qq_start:])
+        if outcome == "sent":
+            assert GROUP_REPLY in messages.text and GROUP_REPLY in later_model
+        elif outcome == "after_acceptance":
+            if NEVER_SENT_PART in messages.text or NEVER_SENT_PART in later_model:
+                raise GhostDraftLeaked("unacknowledged OneBot remainder entered history or next prompt")
+            assert GROUP_REPLY in messages.text and GROUP_REPLY in later_model
+        else:
+            if GROUP_REPLY in messages.text or GROUP_REPLY in later_model:
+                raise GhostDraftLeaked("never-delivered OneBot draft entered durable history or next model prompt")
+            if outcome == "source_recalled":
+                assert GROUP_NOTE not in messages.text and GROUP_NOTE not in later_model
         qq_start = len(calls)
     qa = await qq._post(env, qq._c2c_event("官方私聊问候", msg_id="qa-c2c"))
     qb = await qq._post(env, qq._group_event("<@!bot-openid> 问群里的事", msg_id="qa-group"))
@@ -216,3 +261,59 @@ async def test_multichannel_rehearsal(logged_in, monkeypatch, outcome, check_nex
         assert official["subject_private"].id != private_window
         assert official["subject_private"].subject_id == env.subject_id
         assert official["group_scope"].id not in set(windows.values())
+
+
+async def test_model_wording_cannot_persist_or_move_a_hard_appointment(logged_in, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+    from uuid import uuid4
+    from zoneinfo import ZoneInfo
+
+    from ling.domains.consent.service import ConsentService
+    from ling.infra.models import AgendaPlanRow
+
+    env = logged_in
+    peer = ob.FakeOneBot()
+    ob._install(env, peer)
+    await ob._bind(env)
+    monkeypatch.setattr(worker, "get_settings", lambda: env.settings)
+
+    async def model(config, *, profile, messages, **kwargs):
+        choice = "只输出一个 JSON 对象" in messages[0].content
+        text = ('{"respond":true,"reason":"可以接话","length":"normal"}' if choice else
+                '好，周日下午四点半。 {"date":"2090-01-01","time":"10:00"}')
+        yield ModelChunk(delta=text), StreamOutcome()
+        yield ModelChunk(done=True), StreamOutcome(text=text)
+
+    monkeypatch.setattr(env.app.state.router, "stream", model)
+    vague = await ob._post(env, ob._event_body(
+        message_id=8201, message="周日下午四点半提醒我拿伞", raw_message="周日下午四点半提醒我拿伞",
+    ))
+    assert vague.json()["delivered"] and "2090-01-01" in str(peer.sent)
+    invalid = await ob._post(env, ob._event_body(
+        message_id=8202, message="2090-02-30 16:30 提醒我拿伞", raw_message="2090-02-30 16:30 提醒我拿伞",
+    ))
+    assert invalid.status_code == 200 and invalid.json()["delivered"]
+    later = datetime.now(UTC).astimezone(ZoneInfo("Asia/Shanghai")).date() + timedelta(days=3)
+    key = str(uuid4())
+    hard = {"kind": "appointment", "title": "拿伞", "date_start": later.isoformat(),
+            "date_end": later.isoformat(), "request_key": key}
+    ambiguous = await env.client.post("/v1/life/calendar", json={**hard, "date_start": "周日"})
+    untimed = await env.client.post("/v1/life/calendar", json=hard)
+    assert ambiguous.status_code == untimed.status_code == 422
+    async with session_scope() as s:
+        assert not (await s.scalars(select(CommitmentRow))).all()
+        assert not (await s.scalars(select(AgendaPlanRow))).all()
+        await ConsentService(s).grant(subject_id=env.subject_id, scope="proactive_contact")
+
+    explicit_text = f"{later.isoformat()} 16:30 提醒我拿伞"
+    explicit = await ob._post(env, ob._event_body(message_id=8203, message=explicit_text, raw_message=explicit_text))
+    assert explicit.json()["delivered"]
+    fixed = await env.client.post("/v1/life/calendar", json={**hard, "start_minute": 990, "end_minute": 1020})
+    assert fixed.status_code == 200, fixed.text
+    async with session_scope() as s:
+        actual = await s.scalar(select(CommitmentRow))
+        assert actual is not None and actual.subject_id == env.subject_id
+        assert actual.due_at.astimezone(ZoneInfo(actual.timezone)).isoformat().startswith(f"{later.isoformat()}T16:30")
+        plan = await s.get(AgendaPlanRow, fixed.json()["id"])
+        assert plan is not None and plan.commitment_level == "confirmed"
+        assert plan.start_at.astimezone(ZoneInfo(plan.timezone)).date() == later
