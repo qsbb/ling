@@ -13,12 +13,18 @@ def upgrade() -> None:
     op.create_table(
         "inbound_diagnostics",
         sa.Column("id", sa.String(64), primary_key=True),
-        sa.Column("message_id", sa.String(64), unique=True),
+        sa.Column(
+            "message_id",
+            sa.String(64),
+            sa.ForeignKey("messages.id", ondelete="CASCADE"),
+            unique=True,
+        ),
         sa.Column("channel", sa.String(24), nullable=False),
         sa.Column("is_group", sa.Boolean()),
         sa.Column("ticket_id", sa.String(64)),
         sa.Column("defer_id", sa.String(64)),
         sa.Column("pending_id", sa.String(64)),
+        sa.Column("asr_id", sa.String(64)),
         sa.Column("phases", sa.JSON(), nullable=False),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
     )
