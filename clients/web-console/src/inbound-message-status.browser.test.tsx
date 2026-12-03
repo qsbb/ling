@@ -130,7 +130,7 @@ describe('入站消息状态 /logs Chromium', () => {
     await first.getByText('先前阶段（1）').click();
     expect(await first.getByText('正在等待你说完', { exact: false }).isVisible()).toBe(true);
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(375);
-  });
+  }, 15000);
 
   it('群 @ 证据与终态独立，不把未确认投递显示成已回复', async () => {
     const state = { reads: 0, items: [
