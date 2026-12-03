@@ -127,7 +127,10 @@ jobs:
           LING_TEST_MODE: "1"
       - name: 媒体排队延迟测试
         # 200ms 墙钟门槛需要独占测试机的执行时段，避免并行回归抢占 CPU。
-        run: pytest tests/integration/test_media_read_execution.py::test_conversation_is_not_slowed_by_a_queued_job -q
+        run: >-
+          pytest -q
+          tests/integration/test_media_read_execution.py::test_conversation_is_not_slowed_by_a_queued_job
+          tests/integration/test_media_read_execution.py::test_registration_returns_fast_while_video_is_held
         env:
           LING_TEST_MODE: "1"
       - name: 测试
@@ -141,6 +144,7 @@ jobs:
           pytest tests -q -n auto
           --ignore=tests/integration/test_login_hardening.py
           --deselect=tests/integration/test_media_read_execution.py::test_conversation_is_not_slowed_by_a_queued_job
+          --deselect=tests/integration/test_media_read_execution.py::test_registration_returns_fast_while_video_is_held
         env:
           LING_TEST_MODE: "1"
 

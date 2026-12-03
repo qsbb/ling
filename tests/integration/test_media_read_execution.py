@@ -1175,50 +1175,55 @@ async def test_registration_returns_fast_while_video_is_held(logged_in: TestEnv)
 
     describer = _Blocking()
     media_task = asyncio.create_task(_run(call_id, describer=describer, store=store))
-    for _ in range(200):
-        await asyncio.sleep(0.01)
-        if describer.calls:
-            break
-    assert describer.calls == 1, "媒体执行没进到模型，这条测试没验到东西"
+    try:
+        for _ in range(200):
+            await asyncio.sleep(0.01)
+            if describer.calls:
+                break
+        assert describer.calls == 1, "媒体执行没进到模型，这条测试没验到东西"
 
-    # 媒体卡住的这段时间：登记接口立刻返回 202
-    # 先授权：登记走的是**真实**接口链，没有 media.inbound 会被 403 挡在门口
-    from ling.domains.consent.service import ConsentService
-    from ling.domains.media.service import INBOUND_SCOPE
+        # 媒体卡住的这段时间：登记接口立刻返回 202
+        # 先授权：登记走的是**真实**接口链，没有 media.inbound 会被 403 挡在门口
+        from ling.domains.consent.service import ConsentService
+        from ling.domains.media.service import INBOUND_SCOPE
 
-    async with session_scope() as session:
-        await ConsentService(session).grant(
-            subject_id=logged_in.subject_id, scope=INBOUND_SCOPE
+        async with session_scope() as session:
+            await ConsentService(session).grant(
+                subject_id=logged_in.subject_id, scope=INBOUND_SCOPE
+            )
+        other_evidence = await _more_evidence(logged_in, window_id)
+        started = asyncio.get_running_loop().time()
+        registered = await logged_in.client.post(
+            f"/v1/sessions/{window_id}/media/{other_evidence}/read-jobs",
+            json={"feedback_mode": "evidence_only", "request_key": new_id("rk")},
         )
-    other_evidence = await _more_evidence(logged_in, window_id)
-    started = asyncio.get_running_loop().time()
-    registered = await logged_in.client.post(
-        f"/v1/sessions/{window_id}/media/{other_evidence}/read-jobs",
-        json={"feedback_mode": "evidence_only", "request_key": new_id("rk")},
-    )
-    elapsed_ms = (asyncio.get_running_loop().time() - started) * 1000
+        elapsed_ms = (asyncio.get_running_loop().time() - started) * 1000
 
-    assert registered.status_code == 202, registered.text
-    assert registered.json()["state"] == "pending"
-    # 裁决阈值 200ms；本机实测通常 <30ms，留足余量
-    assert elapsed_ms <= 200, f"登记接口被慢视频拖慢了 {elapsed_ms:.0f}ms"
+        assert registered.status_code == 202, registered.text
+        assert registered.json()["state"] == "pending"
+        # 裁决阈值 200ms；本机实测通常 <30ms，留足余量
+        assert elapsed_ms <= 200, f"登记接口被慢视频拖慢了 {elapsed_ms:.0f}ms"
 
-    # 并行普通对话也能完成
-    turn = await logged_in.client.post(
-        f"/v1/sessions/{window_id}/turns",
-        json={"client_turn_id": new_id("ct"), "text": "你在干嘛"},
-    )
-    assert turn.status_code == 200, turn.text[:200]
-    assert "event: turn.completed" in turn.text
+        # 并行普通对话也能完成
+        turn = await logged_in.client.post(
+            f"/v1/sessions/{window_id}/turns",
+            json={"client_turn_id": new_id("ct"), "text": "你在干嘛"},
+        )
+        assert turn.status_code == 200, turn.text[:200]
+        assert "event: turn.completed" in turn.text
 
-    # 媒体仍在跑（证明它没被对话"顺手跑完"）
-    assert not gate.is_set()
-    row = await _job(call_id)
-    assert row is not None and row.state == "running"
+        # 媒体仍在跑（证明它没被对话"顺手跑完"）
+        assert not gate.is_set()
+        row = await _job(call_id)
+        assert row is not None and row.state == "running"
 
-    gate.set()
-    outcome = await asyncio.wait_for(media_task, timeout=30)
-    assert outcome.state is JobState.succeeded
+        gate.set()
+        outcome = await asyncio.wait_for(media_task, timeout=30)
+        assert outcome.state is JobState.succeeded
+    finally:
+        if not media_task.done():
+            media_task.cancel()
+            await asyncio.gather(media_task, return_exceptions=True)
 
 
 async def test_conversation_is_not_slowed_by_a_queued_job(logged_in: TestEnv) -> None:  # noqa: F811
