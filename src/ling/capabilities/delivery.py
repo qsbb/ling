@@ -345,7 +345,10 @@ class DeliveryService:
             # `media_count=0`——"压根没想发媒体"——正好把语音那段丢掉的意图
             # 反过来写在记录里。
             "media_count": len(iter_outbound_attachments(message)),
-            "media_refs": list(message.media_refs),
+            "media_refs": [
+                "inline:<omitted>" if ref.startswith(("base64://", "data:")) else ref
+                for ref in message.media_refs
+            ],
             # 分段信息：一条逻辑回复可能拆成多段，每段一个 operation。
             # 事后能回答"这条回复发全了吗"。
             "reply_plan": plan_id,

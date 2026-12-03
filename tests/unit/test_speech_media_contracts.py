@@ -652,3 +652,18 @@ def test_profile_capabilities_reference_real_roles() -> None:
     assert set(PROFILE_CAPABILITIES) <= known, (
         f"PROFILE_CAPABILITIES 里有不存在的角色: {sorted(set(PROFILE_CAPABILITIES) - known)}"
     )
+
+
+def test_bounded_inline_transport_is_not_subject_to_url_length_limit() -> None:
+    from pydantic import ValidationError
+
+    from ling.contracts.v1 import AttachmentKind, OutboundAttachment
+    from ling.ports.channel import OutboundMessage, iter_outbound_attachments
+
+    ref = "base64://" + "A" * 4096
+    outbound = OutboundMessage(operation_id="o", window_ref="w", text="", media_refs=[ref])
+    assert iter_outbound_attachments(outbound)[0].ref == ref
+    with pytest.raises(ValidationError):
+        OutboundAttachment(kind=AttachmentKind.image, ref="https://a.example/" + "x" * 3000)
+    with pytest.raises(ValidationError):
+        OutboundAttachment(kind=AttachmentKind.image, ref="base64://" + "A" * 6_666_731)
