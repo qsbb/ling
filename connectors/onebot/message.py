@@ -427,3 +427,40 @@ def build_outbound_segments(
             raise ValueError(f"voice_segments 只接受 record 段，收到 {segment.get('type')!r}")
         segments.append(segment)
     return segments
+
+
+def typed_image_ref(ref: str, *, allowed_hosts: frozenset[str]) -> str:
+    """Translate caller-owned bytes, a QQ CDN reference or a native file id, but not a local path."""
+    import base64
+    import binascii
+    from urllib.parse import urlparse
+
+    from connectors.media_url import host_allowed, port_is_standard
+
+    from ling.ports.channel import ChannelError, ChannelErrorKind
+
+    error = ChannelError(ChannelErrorKind.unsupported, "OneBot 图片引用不是受支持的内联图片或可信平台引用")
+    inline = None
+    if ref.startswith("base64://"):
+        inline = ref[9:]
+    elif ref.startswith(("data:image/png;base64,", "data:image/jpeg;base64,")):
+        inline = ref.split(",", 1)[1]
+    if inline is not None:
+        try:
+            data = base64.b64decode(inline, validate=True)
+        except (ValueError, binascii.Error) as exc:
+            raise error from exc
+        if not data.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF87a", b"GIF89a")):
+            raise error
+        return "base64://" + inline
+    if ref.startswith("https://"):
+        try:
+            parsed = urlparse(ref)
+            if (not parsed.username and not parsed.password and not parsed.fragment
+                    and host_allowed(parsed.hostname or "", allowed_hosts) and port_is_standard(parsed)):
+                return ref
+        except ValueError:
+            pass
+    if re.fullmatch(r"(?i)[a-f0-9]{32}\.(?:jpg|jpeg|png|gif|image)", ref):
+        return ref
+    raise error

@@ -55,13 +55,13 @@ from ling.ports.channel import (
     ReceiptQuery,
     StickerCollection,
     delivery_text_digest,
-    iter_outbound_attachments,
 )
 
 from .message import (
     ParsedMessage,
     build_outbound_segments,
     parse_message,
+    typed_image_ref,
     window_ref_for,
 )
 from .settings import OneBotConfig
@@ -293,9 +293,22 @@ class OneBotV11Connector(ChannelConnector):
         # 语音段在**构造阶段**就确定（可能是 base64 内联，几 MB），之后
         # 两条发送路径（首次 / 去装饰重发）都用同一份：重算会读两次文件，
         # 也可能因为签名 URL 的 TTL 在两份里不同而对不上。
+        if message.attachments:
+            origin, separator, target = message.window_ref.rpartition(":")
+            expected = f"{self.instance_id}:{'group' if message.is_group else 'private'}"
+            if not separator or origin != expected or not target.isascii() or not target.isdecimal():
+                raise ChannelError(ChannelErrorKind.rejected, "附件目标与 OneBot 会话实例或群/私聊类型不一致")
+        images = list(message.media_refs)
+        for item in message.attachments:
+            if item.modality is Modality.image:
+                # Never interpret a new typed image ref as an arbitrary local path or URL.
+                # Legacy managed images retain their existing dispatch semantics.
+                images.append(typed_image_ref(item.ref, allowed_hosts=self._config.media_allowed_hosts))
+            elif item.modality is not Modality.audio:
+                raise ChannelError(ChannelErrorKind.unsupported, "OneBot 未适配该类型附件，未发送")
         voice_segments = await self._voice_segments_for(message)
         group_id = self._target_id(message.window_ref) if message.is_group else None
-        if message.actions and not (message.text or message.media_refs or voice_segments):
+        if message.actions and not (message.text or images or voice_segments):
             completed, errors = await self._send_light_actions(message, group_id=group_id)
             if not completed and errors:
                 raise next((exc for exc in errors if exc.kind is ChannelErrorKind.uncertain), errors[0])
@@ -325,7 +338,7 @@ class OneBotV11Connector(ChannelConnector):
             reply_to = None
         params["message"] = build_outbound_segments(
             message.text,
-            list(message.media_refs),
+            images,
             mentions,
             reply_to,
             voice_segments=voice_segments,
@@ -356,7 +369,7 @@ class OneBotV11Connector(ChannelConnector):
             # 一条"已去掉引用重发"。
             params["message"] = build_outbound_segments(
                 message.text,
-                list(message.media_refs),
+                images,
                 voice_segments=voice_segments,
             )
             data = await self._call(action, params)
@@ -611,7 +624,7 @@ class OneBotV11Connector(ChannelConnector):
         """
         audios = [
             attachment
-            for attachment in iter_outbound_attachments(message)
+            for attachment in message.attachments
             if attachment.modality is Modality.audio
         ]
         if not audios:
