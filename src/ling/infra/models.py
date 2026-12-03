@@ -1680,6 +1680,13 @@ class AwarenessItemRow(Base):
 # ------------------------------------------------------------------ W2 记忆域
 
 
+# Only preference facts intentionally identify several values in one turn.
+MEMORY_PREFERENCE_VALUE_SLOTS = ("likes", "dislikes")
+_MEMORY_TURN_VALUE_KEY = (
+    "CASE WHEN slot IN ('likes', 'dislikes') THEN COALESCE(trim(value), '') ELSE '' END"
+)
+
+
 class MemoryRow(Base, TimestampMixin):
     """长期记忆：情节/断言/技能。必须有证据、来源、受众与保留策略。
 
@@ -1690,10 +1697,13 @@ class MemoryRow(Base, TimestampMixin):
     __tablename__ = "memories"
     __table_args__ = (
         Index("ix_memories_subject_kind", "subject_id", "kind"),
-        # 幂等键用**稳定槽位**而不是文本：
-        # 文本会随提取规则/模板变化，规则升级后同一轮会重复长出记忆。
-        # slot 是提取器的语义槽位（如 name / likes / lives_in），与措辞无关。
-        UniqueConstraint("turn_id", "slot", "fact_phase", name="uq_memories_turn_slot_phase"),
+        # The rendered assertion is never a key. A preference uses its
+        # structured value; other slots still get one record per turn/phase.
+        Index(
+            "uq_memories_turn_slot_phase_value",
+            "turn_id", "slot", "fact_phase", sa.text(f"({_MEMORY_TURN_VALUE_KEY})"),
+            unique=True,
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)

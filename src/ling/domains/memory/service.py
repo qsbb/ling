@@ -91,6 +91,7 @@ from ling.domains.memory.recall import (
     _rank_map as _rank_map,
 )
 from ling.infra.models import (
+    MEMORY_PREFERENCE_VALUE_SLOTS,
     ActorAccount,
     CommitmentRow,
     KnowledgeItem,
@@ -295,6 +296,20 @@ def is_single_value(slot: str | None) -> bool:
     return str(slot or "") in SINGLE_VALUE_SLOTS
 
 
+def _explicit_preference_target(value: str | None, text: str) -> bool:
+    """Require a literal old value next to an explicit replacement marker."""
+    if not value or not text:
+        return False
+    escaped = re.escape(value)
+    return re.search(
+        rf"""(?:不是|不再喜欢|不喜欢)\s*["“「『]?{escaped}"""
+        r"""["”」』]?(?=$|\s|[，。；、：！？,.;!?]|而是|改成|换成|那条|那句|不对)"""
+        rf"""|(?:^|[，。；、：！？,.;!?\s"“「『]|刚才|上次|之前|把){escaped}"""
+        r"""["”」』]?\s*(?:那条|那句)?\s*(?:不对|说错了|记错了|改成|换成)""",
+        text,
+    ) is not None
+
+
 async def restore_account_memories(
     session: AsyncSession, *, subject_id: str, source_accounts: list[str],
 ) -> int:
@@ -425,12 +440,19 @@ class MemoryService:
                 select(Subject.id).where(Subject.id == subject_id).with_for_update()
             )
         phase = "historical" if fact_operation == "historical" else "current"
+        preference_slot = slot in MEMORY_PREFERENCE_VALUE_SLOTS
+        if preference_slot:
+            value = (value or "").strip() or None
         if turn_id and slot:
-            existing = await self._session.scalar(
-                select(MemoryRow).where(
-                    MemoryRow.turn_id == turn_id, MemoryRow.slot == slot, MemoryRow.fact_phase == phase,
-                )
+            lookup = select(MemoryRow).where(
+                MemoryRow.turn_id == turn_id, MemoryRow.slot == slot, MemoryRow.fact_phase == phase,
             )
+            if preference_slot:
+                # Match the database's normalized structured value, including
+                # the legacy no-value lane. Replay finds archived/retracted
+                # rows, too: an old source must never resurrect a preference.
+                lookup = lookup.where(func.coalesce(func.trim(MemoryRow.value), "") == (value or ""))
+            existing = await self._session.scalar(lookup)
             if existing is not None:
                 replacement = proposal.text.strip()
                 if (
@@ -457,26 +479,17 @@ class MemoryService:
                 source_window_id=source_window_id, source_visibility=source_visibility,
                 visibility=proposal.visibility.value,
             )
-        if slot == "likes" and proposal.kind == "assertion" and source_message_id is not None:
-            # Likes are multi-valued. An explicit revision refers to one prior
-            # statement in this window. Other preferences retain their validity.
-            scoped = select(MemoryRow).where(
-                MemoryRow.subject_id == subject_id, MemoryRow.slot == slot, MemoryRow.kind == "assertion",
-                MemoryRow.fact_phase == "current", MemoryRow.source_window_id == source_window_id,
-                MemoryRow.source_visibility == source_visibility, MemoryRow.visibility == proposal.visibility.value,
-                MemoryRow.retracted.is_(False), MemoryRow.archived_at.is_(None), active_source(MemoryRow),
-            )
-            if previous_message_id and fact_operation in {"change", "correct"}:
-                previous = list(await self._session.scalars(
-                    scoped.where(MemoryRow.source_message_id == previous_message_id),
-                ))
-            following = await self._session.scalar(
-                scoped.join(MemoryEpisode, MemoryEpisode.source_message_id == MemoryRow.source_message_id)
-                .where(
-                    MemoryEpisode.previous_message_id == source_message_id,
-                    MemoryEpisode.subject_id == subject_id, MemoryEpisode.window_id == source_window_id,
-                    MemoryRow.valid_from > effective_at, MemoryRow.fact_operation.in_(("change", "correct")),
-                ).order_by(MemoryRow.valid_from, MemoryRow.id).limit(1)
+        if slot == "likes" and proposal.kind == "assertion" and source_message_id is not None and phase == "current":
+            previous, following = await self._preference_neighbors(
+                subject_id=subject_id,
+                source_window_id=source_window_id,
+                source_visibility=source_visibility,
+                visibility=proposal.visibility.value,
+                source_message_id=source_message_id,
+                previous_message_id=previous_message_id,
+                operation=fact_operation,
+                value=value,
+                effective_at=effective_at,
             )
         if following is not None:
             following_at = following.valid_from or following.created_at
@@ -544,7 +557,8 @@ class MemoryService:
         但它不该自己查 `memories` 表（ADR-0001：跨域读投影可以，改别人的表
         不行）。让记忆域自己回答，所有权才留在本域。
 
-        与 `propose()` 里的幂等判定是同一条键，所以两处不会各说各话。
+        这是槽位存在性查询，不区分偏好的值或事实阶段。当前调用者只用于
+        固定的媒体沉降槽位；多值偏好的重试必须走 propose() 的完整键。
         """
         found = (
             await self._session.execute(
@@ -911,6 +925,65 @@ class MemoryService:
         self._session.add(new_row)
         await self.retract(old.id, reason=reason, superseded_by=new_id_value)
         return new_id_value
+
+    async def _preference_neighbors(
+        self, *, subject_id: str, source_window_id: str | None, source_visibility: str,
+        visibility: str, source_message_id: str, previous_message_id: str | None,
+        operation: str, value: str | None, effective_at: datetime,
+    ) -> tuple[list[MemoryRow], MemoryRow | None]:
+        """Replace at most one evidenced earlier preference, never its siblings."""
+        source_scope = select(MemoryRow).where(
+            MemoryRow.subject_id == subject_id, MemoryRow.slot == "likes",
+            MemoryRow.kind == "assertion", MemoryRow.fact_phase == "current",
+            MemoryRow.source_window_id == source_window_id,
+            MemoryRow.source_visibility == source_visibility, MemoryRow.visibility == visibility,
+        )
+        active = source_scope.where(
+            MemoryRow.retracted.is_(False), MemoryRow.archived_at.is_(None), active_source(MemoryRow),
+            MemoryRow.superseded_by.is_(None),
+        )
+        previous: list[MemoryRow] = []
+        if previous_message_id and operation in {"change", "correct"}:
+            # Keep tombstones in the disambiguation set. Once one of two
+            # preferences is corrected, a retry must not treat its sibling as
+            # the only value the earlier message ever contained.
+            prior = list(await self._session.scalars(source_scope.where(
+                MemoryRow.source_message_id == previous_message_id,
+            )))
+            if len(prior) > 1:
+                source_text = await self._preference_source_text(source_message_id, source_window_id)
+                prior = [
+                    old for old in prior
+                    if _explicit_preference_target((old.value or "").strip(), source_text)
+                ]
+            if len(prior) == 1:
+                matched = await self._session.scalar(active.where(MemoryRow.id == prior[0].id))
+                if matched is not None:
+                    previous = [matched]
+
+        later = await self._session.scalars(
+            active.join(MemoryEpisode, MemoryEpisode.source_message_id == MemoryRow.source_message_id)
+            .where(
+                MemoryEpisode.previous_message_id == source_message_id,
+                MemoryEpisode.subject_id == subject_id, MemoryEpisode.window_id == source_window_id,
+                MemoryRow.valid_from > effective_at, MemoryRow.fact_operation.in_(("change", "correct")),
+            ).order_by(MemoryRow.valid_from, MemoryRow.id),
+        )
+        for candidate in later:
+            # If extraction arrived out of order, the set of older siblings is
+            # not yet known. Only an explicitly named old value can be closed.
+            if (candidate.value or "").strip() == value or candidate.source_message_id is None:
+                continue
+            source_text = await self._preference_source_text(candidate.source_message_id, source_window_id)
+            if _explicit_preference_target(value, source_text):
+                return previous, candidate
+        return previous, None
+
+    async def _preference_source_text(self, message_id: str, window_id: str | None) -> str:
+        return (await self._session.scalar(select(Message.text).where(
+            Message.id == message_id, Message.window_id == window_id, Message.role == "user",
+            Message.recalled_at.is_(None), Message.retracted_at.is_(None), Message.memory_hidden_at.is_(None),
+        ))) or ""
 
     async def _fact_neighbors(
         self, *, subject_id: str, slot: str, effective_at: datetime,
