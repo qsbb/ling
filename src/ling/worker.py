@@ -2902,7 +2902,7 @@ async def _reply_in_group_window(  # noqa: ANN001
     """
     from ling.domains.conversation.service import ConversationService
     from ling.infra.security import new_id
-    from ling.kernel.turn import CancelRegistry, TurnCoordinator
+    from ling.kernel.turn import CancelRegistry, StagedReply, TurnCoordinator
     from ling.settings.window_policy import (
         record_conversation_attempt_snapshot,
         runtime_window_snapshot,
@@ -2951,6 +2951,7 @@ async def _reply_in_group_window(  # noqa: ANN001
         actor_id=settings.actor_id,
         persona_id=snapshot.persona,
         cancels=CancelRegistry(),
+        stage_reply_for_delivery=is_focused,
         # 群聊自动回复同样走记忆检索：没有这个读取器就只能用环境变量那套。
         secret_reader=_SECRET_CACHE.get,
     )
@@ -2974,6 +2975,7 @@ async def _reply_in_group_window(  # noqa: ANN001
     )
 
     reply_text = ""
+    staged_reply: StagedReply | None = None
     state = "unknown"
     expression: dict | None = None
     actions: list[LightInteractionAction] = []
@@ -2994,6 +2996,10 @@ async def _reply_in_group_window(  # noqa: ANN001
             state = str(data.get("state") or name)
             message = data.get("message") or {}
             reply_text = str(message.get("text") or "")
+            draft = data.get("staged_reply")
+            if isinstance(draft, StagedReply):
+                staged_reply = draft
+                reply_text = draft.text
             expression = data.get("expression") or expression
             actions, reply_target = read_light_interactions(data)
             if name == "turn.failed":
@@ -3007,6 +3013,10 @@ async def _reply_in_group_window(  # noqa: ANN001
                     "群聊回应轮次 %s 失败（%s）：%s", turn.id, state, failure
                 )
     if is_focused:
+        if staged_reply is None:
+            return False, f"生成没有产出文本（state={state}）"
+        if staged_reply.chose_voice:
+            return False, "试点轮询只支持文字"
         if await _focused_reply_source(session, config, window, result) != focus_platform_id:
             return False, "接话对象已经变化"
         # This pilot emits only a text reply or a separately chosen light action.
@@ -3058,6 +3068,8 @@ async def _reply_in_group_window(  # noqa: ANN001
 
     channel = str(window.channel or "")
     if channel in {"", "web"}:
+        if is_focused:
+            return False, "试点轮询需要平台投递回执"
         # Web 面板本身就是投递面：轮次已经把她的话写进 messages，
         # 用户下次打开就能看到。没有外部渠道可发，也不算失败。
         return True, ""
@@ -3198,13 +3210,18 @@ async def _reply_in_group_window(  # noqa: ANN001
         if not outcome.delivered:
             return False, f"投递失败：{outcome.detail or str(outcome.state)}"
         sent += 1
+        if staged_reply is not None:
+            # Store only what the peer acknowledged. A later recall, timeout, or
+            # rejected part must not expose the unsent remainder as history.
+            await coordinator.record_confirmed_reply_part(
+                conversation, window_id=window.id, turn_id=turn.id,
+                draft=staged_reply, part=part,
+            )
+            await session.commit()
     if sent < len(parts):
         return False, f"达到群聊回复条数上限，已发 {sent}/{len(parts)} 段"
-    from ling.domains.conversation.service import ConversationService
-
-    await ConversationService(session, actor_id=settings.actor_id).confirm_reply_delivery(
-        turn.id, window_id=window.id,
-    )
+    if not is_focused:
+        await conversation.confirm_reply_delivery(turn.id, window_id=window.id)
     return True, ""
 
 

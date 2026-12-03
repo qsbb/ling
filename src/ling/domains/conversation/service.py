@@ -1393,6 +1393,45 @@ class ConversationService:
             Message.state == TurnState.completed.value, Message.delivery_confirmed_at.is_(None),
         ).values(delivery_confirmed_at=utcnow()))
 
+    async def append_confirmed_focus_part(
+        self,
+        *,
+        window_id: str,
+        turn_id: str,
+        attempt: int,
+        part: str,
+        origin: Origin,
+        model_label: str | None,
+        context_sources: Sequence[str],
+    ) -> MessageView | None:
+        """Only a confirmed platform part may create/extend a focused actor message."""
+        turn = await self._session.scalar(
+            select(Turn).where(
+                Turn.id == turn_id, Turn.window_id == window_id, Turn.attempt == attempt,
+                Turn.state == TurnState.completed.value, Turn.client_turn_id.startswith("focus_", autoescape=True),
+            ).with_for_update()
+        )
+        if turn is None:
+            return None
+        row = await self._session.scalar(select(Message).where(
+            Message.window_id == window_id, Message.turn_id == turn_id, Message.attempt == attempt,
+            Message.role == "actor", Message.state == TurnState.completed.value,
+            Message.delivery_confirmed_at.is_not(None),
+        ))
+        if row is None:
+            view = await self.add_message(
+                window_id, role="actor", text=part, turn_id=turn_id,
+                state=TurnState.completed, origin=origin, model_label=model_label,
+                attempt=attempt, context_sources=context_sources,
+            )
+            row = await self._session.get(Message, view.message_id)
+            assert row is not None
+            row.delivery_confirmed_at = utcnow()
+        elif row.recalled_at is None and row.memory_hidden_at is None:
+            row.text = f"{row.text}\n{part}"
+        await self._session.flush()
+        return self._to_view(row)
+
     async def messages_for_prompt(
         self,
         window_id: str,

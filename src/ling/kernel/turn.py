@@ -753,6 +753,18 @@ def _repair_model_messages(
         return list(messages)
 
 
+@dataclass(frozen=True)
+class StagedReply:
+    """Worker-local output, not a conversation message or a resumable SSE event."""
+
+    text: str
+    attempt: int
+    model_label: str | None
+    origin: Origin
+    context_sources: tuple[str, ...]
+    chose_voice: bool
+
+
 class TurnCoordinator:
     """一轮对话的执行器。每次运行开自己的数据库会话。"""
 
@@ -800,6 +812,8 @@ class TurnCoordinator:
         # 只有延后回复那条路径会传它（见 `worker.py` 的 `_run_deferred_turn`）；
         # 普通对话不传 = 不设闸，行为完全不变。
         deliver_gate: Callable[[], Awaitable[bool]] | None = None,
+        # Focused QQ uses a private worker queue, then promotes only confirmed parts.
+        stage_reply_for_delivery: bool = False,
         # 默认读取本轮生效配置。显式传值的调用方仍需提供自己的注册表。
         tool_calls_enabled: bool | None = None,
         tool_registry: ToolRegistry | None = None,
@@ -841,6 +855,9 @@ class TurnCoordinator:
         self._speak_lease = speak_lease
         self._secret_reader = secret_reader
         self._deliver_gate = deliver_gate
+        if stage_reply_for_delivery and stream_log is not None:
+            raise ValueError("staged replies require a private, non-replayable queue")
+        self._stage_reply_for_delivery = stage_reply_for_delivery
 
     async def _resolve_persona_id(self, session: object) -> str:
         """这一轮用哪套人格：显式传入的优先，否则读**当前激活**的那一套。
@@ -2440,6 +2457,26 @@ class TurnCoordinator:
         except Exception as exc:  # noqa: BLE001 - 快照旁路失败不影响回复
             logger.warning("工具回灌快照保存失败 turn=%s error=%s", turn_id, type(exc).__name__)
 
+    async def record_confirmed_reply_part(
+        self,
+        conversation: ConversationService,
+        *,
+        window_id: str,
+        turn_id: str,
+        draft: StagedReply,
+        part: str,
+    ) -> None:
+        """Promote exactly the text the platform confirmed, never the rest of the draft."""
+        message = await conversation.append_confirmed_focus_part(
+            window_id=window_id, turn_id=turn_id, attempt=draft.attempt,
+            part=part, origin=draft.origin, model_label=draft.model_label,
+            context_sources=draft.context_sources,
+        )
+        if message is not None:
+            await self._bind_snapshot_message(
+                conversation, turn_id=turn_id, message_id=message.message_id, attempt=draft.attempt,
+            )
+
     async def _bind_snapshot_message(
         self, conversation: ConversationService, *, turn_id: str, message_id: str, attempt: int
     ) -> None:
@@ -3031,12 +3068,13 @@ class TurnCoordinator:
         # 再把标记从要发出去的正文里去掉（用户不该看到这行说明书）。
         recall_proposals = []
         if not literal_reply:
-            recall_proposals = await self._collect_recall_proposals(
-                conversation=conversation,
-                window_id=window_id,
-                turn_id=turn_id,
-                text=delivered,
-            )
+            if not self._stage_reply_for_delivery:
+                recall_proposals = await self._collect_recall_proposals(
+                    conversation=conversation,
+                    window_id=window_id,
+                    turn_id=turn_id,
+                    text=delivered,
+                )
             delivered = finalize_recall_text(delivered)
             without_context_tags = strip_context_bracket_tags(delivered)
             if without_context_tags != delivered:
@@ -3179,7 +3217,7 @@ class TurnCoordinator:
         # 用户主动停止且尚无输出：也要留一条可见记录。
         # 否则前端会"消息凭空消失"，用户不知道自己是停成功了还是坏了
         # （设计文档 §2：沉默/失败都要能被解释）。
-        if state is TurnState.stopped and not delivered:
+        if state is TurnState.stopped and not delivered and not self._stage_reply_for_delivery:
             actor_message = await conversation.add_message(
                 window_id,
                 role="actor",
@@ -3190,7 +3228,7 @@ class TurnCoordinator:
                 model_label=target_label,
                 attempt=attempt,
             )
-        if delivered:
+        if delivered and not self._stage_reply_for_delivery:
             # 仍然**存一条**消息（含换行）。
             #
             # 试过"一段一条消息"，但那会连带改事件结构、前端气泡、历史计数，
@@ -3666,6 +3704,15 @@ class TurnCoordinator:
                         if suppressed
                         else None
                     ),
+                    **({"staged_reply": StagedReply(
+                        text=delivered,
+                        attempt=attempt,
+                        model_label=target_label,
+                        origin=Origin.tool_receipt if literal_reply else Origin.model_inference,
+                        context_sources=tuple(context_sources),
+                        chose_voice=chose_voice,
+                    )} if self._stage_reply_for_delivery and state is TurnState.completed
+                        and delivered and not suppressed else {}),
                     "message": (
                         None
                         if suppressed
