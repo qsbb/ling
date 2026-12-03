@@ -430,21 +430,7 @@ async def share_world_creative_route(
         dnd_active=body.dnd_active,
         daily_remaining=body.daily_remaining,
     )
-    decision_to_state = {
-        "share_with_image": "shared",
-        "text_only_share": "text_only_shared",
-        "skipped": "skipped",
-    }
-    next_state = decision_to_state.get(str(plan.get("decision")), "skipped")
-    updated = store.update_draft(
-        draft_id,
-        state=next_state,
-        target_channel=str(plan.get("channel") or body.channel),
-        note=str(plan.get("reason") or ""),
-    )
-    if updated is None:
-        raise not_found("创作草稿不存在")
-    return {"plan": plan, "draft": updated.to_dict()}
+    return {"plan": plan, "draft": draft.to_dict()}
 
 
 @router.get("/world/together")

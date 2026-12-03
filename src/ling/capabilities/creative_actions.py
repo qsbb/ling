@@ -1,8 +1,7 @@
-"""模拟拍照、创作草稿与按平台能力裁决的主动分享逻辑。
+"""模拟拍照、创作草稿与不发送消息的分享预览。
 
 硬规则：
-- 是否支持图片直发严格以 ``get_platform_capabilities(channel)`` 为唯一事实源，
-  绝不在调用点硬编码平台名单。
+- 平台矩阵只用于预览，不是账号已启用或消息已送达的证据。
 - 处于勿扰时段或当日分享额度耗尽时必须跳过，绝不打扰用户。
 - 持久化采用同目录临时文件 + ``os.replace`` 原子写入。
 """
@@ -65,6 +64,9 @@ class CreativeDraft:
         raw_state = str(data.get("state") or "draft")
         if raw_state not in VALID_CREATIVE_STATES:
             raise ValueError(f"不支持的草稿状态: {raw_state!r}")
+        # Older versions stored share-preview results as if they were deliveries.
+        # No version of this store has receipts; all those rows are still drafts.
+        legacy_preview = raw_state != "draft"
         raw_img = data.get("image_url")
         raw_ch = data.get("target_channel")
         return cls(
@@ -73,9 +75,9 @@ class CreativeDraft:
             caption=str(data["caption"]),
             image_prompt=str(data.get("image_prompt") or ""),
             image_url=str(raw_img) if raw_img is not None and str(raw_img).strip() else None,
-            state=raw_state,  # type: ignore[arg-type]
-            target_channel=str(raw_ch) if raw_ch is not None and str(raw_ch).strip() else None,
-            note=str(data.get("note") or ""),
+            state="draft",
+            target_channel=(str(raw_ch) if not legacy_preview and raw_ch is not None and str(raw_ch).strip() else None),
+            note="" if legacy_preview else str(data.get("note") or ""),
             created_at=str(data.get("created_at") or ""),
             generation_state=str(data.get("generation_state") or "none"),
             generation_error=data.get("generation_error"),
@@ -250,40 +252,28 @@ def plan_share_delivery(
     dnd_active: bool = False,
     daily_remaining: int = 3,
 ) -> dict[str, Any]:
-    """根据勿扰时段、每日额度与平台能力矩阵裁决主动分享方式。"""
+    """Preview how a draft could be shared; never choose a recipient or send."""
     cap = get_platform_capabilities(channel)
+    base = {
+        "channel": cap.channel, "draft_id": draft.draft_id, "state": "draft",
+        "simulated": True, "delivered": False,
+    }
     if dnd_active:
-        return {
-            "decision": "skipped",
-            "reason": "当前处于勿扰时段，暂不主动分享",
-            "channel": cap.channel,
-            "draft_id": draft.draft_id,
-            "state": "skipped",
-        }
+        return {**base, "decision": "skipped", "reason": "按预览设置，勿扰时段不主动分享"}
     if daily_remaining <= 0:
+        return {**base, "decision": "skipped", "reason": "按预览设置，今日额度已用完"}
+    if cap.supports_stickers and draft.image_url:
         return {
-            "decision": "skipped",
-            "reason": "今日主动分享额度已用完",
-            "channel": cap.channel,
-            "draft_id": draft.draft_id,
-            "state": "skipped",
-        }
-    if cap.supports_stickers:
-        return {
+            **base,
             "decision": "share_with_image",
-            "reason": f"{cap.label}支持图片直发，可附带画面分享",
-            "channel": cap.channel,
-            "draft_id": draft.draft_id,
-            "state": "shared",
+            "reason": f"在 {cap.label} 可预览图文；实际发送还取决于会话和账号权限",
             "caption": draft.caption,
             "image_url": draft.image_url,
         }
     return {
+        **base,
         "decision": "text_only_share",
-        "reason": "当前平台不支持直接发图，已自动降级为纯文字分享",
-        "channel": cap.channel,
-        "draft_id": draft.draft_id,
-        "state": "text_only_shared",
+        "reason": "草稿无可用图片，预览为纯文字" if not draft.image_url else "该平台的预览为纯文字",
         "caption": draft.caption,
         "image_url": None,
     }

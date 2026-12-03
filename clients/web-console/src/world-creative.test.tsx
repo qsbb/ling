@@ -144,6 +144,12 @@ function installFetch(routes: RouteTable): Call[] {
     if (url === '/v1/world/creative' && method === 'GET') {
       return jsonResponse({ drafts: routes.drafts ? routes.drafts() : [DRAFT] });
     }
+    if (url === '/v1/world/creative/d1/share' && method === 'POST') {
+      return jsonResponse({
+        plan: { decision: 'share_with_image', reason: '预览', simulated: true, delivered: false },
+        draft: DRAFT,
+      });
+    }
     if (url.startsWith('/v1/world/creative/') && url.endsWith('/generate')) {
       return routes.onGenerate
         ? routes.onGenerate(body)
@@ -181,6 +187,21 @@ async function selectPrimary() {
   fireEvent.change(select, { target: { value: 'studio\u0000image-model' } });
   return select;
 }
+
+describe('创作分享预览', () => {
+  it('明确未发送，不把遗留的 shared 草稿显示为送达', async () => {
+    const calls = installFetch({ drafts: () => [{ ...DRAFT, state: 'shared', note: '历史已分享' }] });
+    render(<WorldExtrasPanel />);
+    expect((await screen.findByTestId('creative-d1')).textContent).toContain('草稿');
+    expect(screen.queryByText(/历史已分享/)).toBeNull();
+    fireEvent.change(screen.getByLabelText('预览平台'), { target: { value: 'onebot' } });
+    fireEvent.click(await screen.findByRole('button', { name: '预览分享方式' }));
+    expect((await screen.findByText(/分享预览（未发送）/)).textContent).toContain('可预览图文');
+    expect(calls.filter((call) => call.method === 'POST')).toEqual([
+      { url: '/v1/world/creative/d1/share', method: 'POST', body: { channel: 'onebot' } },
+    ]);
+  });
+});
 
 describe('创作生图：候选与请求', () => {
   it('候选只来自已发布、已启用、有地址的 openai 兼容供应商的已启用模型', () => {

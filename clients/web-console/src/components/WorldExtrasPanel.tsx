@@ -173,10 +173,12 @@ export function WorldExtrasPanel(): React.ReactElement {
 
   async function handleShareDraft(draft: CreativeDraftRecord): Promise<void> {
     setError(null);
+    setNotice(null);
     try {
       const res = await api.shareCreativeDraft(draft.draft_id, { channel: shareChannel });
-      setDrafts((prev) => prev.map((d) => (d.draft_id === draft.draft_id ? res.draft : d)));
-      setNotice(`渠道 ${shareChannel} 裁决：${res.decision}（${res.reason}）`);
+      const explanation = res.decision === 'share_with_image' ? '可预览图文'
+        : res.decision === 'text_only_share' ? '可预览纯文字' : '这次不适合分享';
+      setNotice(`分享预览（未发送）：${explanation}。`);
     } catch (err) {
       setError(explainError(err));
     }
@@ -465,16 +467,17 @@ export function WorldExtrasPanel(): React.ReactElement {
               刷新草稿状态
             </button>
             <label className="mem-field mem-field--inline">
-              <span>目标平台</span>
+              <span>预览平台</span>
               <select value={shareChannel} onChange={(e) => setShareChannel(e.target.value)}>
-                <option value="web">Web 控制台（带图）</option>
-                <option value="onebot">OneBot / NapCat（带图）</option>
-                <option value="qqbot">QQ 官方机器人（降级纯文本）</option>
-                <option value="bilibili">B站（降级纯文本）</option>
+                <option value="web">Web 控制台</option>
+                <option value="onebot">OneBot / NapCat</option>
+                <option value="qqbot">QQ 官方机器人</option>
+                <option value="bilibili">B站</option>
               </select>
             </label>
           </div>
         </div>
+        <p className="panel__note">只预览分享方式，不会向任何会话发送。</p>
         {drafts.length === 0 ? (
           <p className="panel__note" style={{ marginTop: 8 }}>暂无创作草稿；日程推理自然触发模拟拍照或随手画时将出现在这里。</p>
         ) : (
@@ -489,8 +492,7 @@ export function WorldExtrasPanel(): React.ReactElement {
                   <div className="mem-core-item__head">
                     <span className="mem-core-item__label">{draft.kind === 'photo_share' ? '模拟拍照' : '随手创作'}</span>
                     <span className="mem-core-item__meta">
-                      {draft.state}
-                      {draft.note ? ` · ${draft.note}` : ''}
+                      草稿
                     </span>
                   </div>
                   <p className="mem-core-item__text">{draft.caption}</p>
@@ -550,7 +552,7 @@ export function WorldExtrasPanel(): React.ReactElement {
                       {generateActionLabel(draft, busy)}
                     </button>
                     <button type="button" className="btn mem-action" onClick={() => void handleShareDraft(draft)}>
-                      按所选平台试发
+                      预览分享方式
                     </button>
                   </div>
                   {state === 'uncertain' ? (
