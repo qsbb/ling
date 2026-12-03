@@ -79,7 +79,7 @@ export function mainPage(props: MainPageProps): ReactElement {
         />
       );
     case 'world':
-      return <LifeNowPage onBack={goChat} liveActivity={props.liveActivity} />;
+      return <LifeNowPage onBack={goChat} liveActivity={props.liveActivity} practiceOwner={user.role === 'owner'} />;
     case 'extensions':
       return user.role === 'owner'
         ? <ExtensionsPage onBack={goChat} />

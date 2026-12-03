@@ -1,4 +1,5 @@
 import type { NaturalPersonProfile, NaturalPersonUpdate } from "./person-profile";
+import type { PracticeProposal, PracticeRecord } from "./privatePractice";
 import type { CalendarEntry, CalendarWrite, LifeCalendar } from "./life-calendar-types";
 /**
  * ling API v1 客户端。
@@ -2395,6 +2396,25 @@ export const api = {
       `/v1/world/diary/${encodeURIComponent(entryId)}`,
       { method: 'DELETE' },
     );
+  },
+
+  listPrivatePractices(signal?: AbortSignal): Promise<PracticeRecord[]> {
+    return request<PracticeRecord[]>('/v1/private-practice', { cache: 'no-store', ...(signal ? { signal } : {}) });
+  },
+
+  proposePrivatePractice(body: PracticeProposal): Promise<PracticeRecord> {
+    return request<PracticeRecord>('/v1/private-practice', jsonInit('POST', body));
+  },
+
+  approvePrivatePractice(id: string, proposalSha256: string): Promise<PracticeRecord> {
+    return request<PracticeRecord>(`/v1/private-practice/${encodeURIComponent(id)}/approve`, jsonInit('POST', {
+      proposal_sha256: proposalSha256,
+      allow_model_to_read_supplied_public_excerpts: true,
+    }));
+  },
+
+  revokePrivatePractice(id: string): Promise<PracticeRecord> {
+    return request<PracticeRecord>(`/v1/private-practice/${encodeURIComponent(id)}/revoke`, { method: 'POST' });
   },
 
   /** `GET /v1/world/creative`：列出模拟拍照与随手创作草稿。 */

@@ -27,6 +27,7 @@ import type {
   WorldRealityResponse,
 } from '../types';
 import { LivingSoulOpsPanel } from './LivingSoulOpsPanel';
+import { PrivatePracticeDisclosure } from './PrivatePracticePanel';
 
 /** 供应商下能被生图网关使用的模型：这家得是兼容供应商、已启用、有地址和模型。 */
 interface ImageModelOption {
@@ -58,7 +59,7 @@ export function imageModelOptions(providers: readonly ProviderView[]): ImageMode
   return options;
 }
 
-export function WorldExtrasPanel(): React.ReactElement {
+export function WorldExtrasPanel({ practiceOwner = false }: { practiceOwner?: boolean } = {}): React.ReactElement {
   const [reality, setReality] = useState<WorldRealityResponse | null>(null);
   const [diaries, setDiaries] = useState<DiaryEntryRecord[]>([]);
   const [drafts, setDrafts] = useState<CreativeDraftRecord[]>([]);
@@ -565,6 +566,7 @@ export function WorldExtrasPanel(): React.ReactElement {
         )}
       </section>
 
+      {practiceOwner ? <PrivatePracticeDisclosure /> : null}
       <LivingSoulOpsPanel />
     </div>
   );

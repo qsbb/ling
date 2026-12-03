@@ -150,7 +150,9 @@ function LifeRecords({
   );
 }
 
-export function LifeNowPage({ onBack, liveActivity }: { onBack: () => void; liveActivity?: string }) {
+export function LifeNowPage({ onBack, liveActivity, practiceOwner = false }: {
+  onBack: () => void; liveActivity?: string; practiceOwner?: boolean;
+}) {
   const href = useLocationHref();
   const tab = worldTabFromHref(href);
   const [activity, setActivity] = useState<ActivityResponse | null>(null);
@@ -233,7 +235,7 @@ export function LifeNowPage({ onBack, liveActivity }: { onBack: () => void; live
             <button type="button" role="tab" aria-selected={false} className="mem-subswitch__item" onClick={() => openTab('rhythm')}>作息规则</button>
           </div>
         </header>
-        {tab === 'lorebook' ? <KnowledgeWorkspace /> : <WorldExtrasPanel />}
+        {tab === 'lorebook' ? <KnowledgeWorkspace /> : <WorldExtrasPanel practiceOwner={practiceOwner} />}
       </div>
     );
   }

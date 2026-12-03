@@ -1,0 +1,7 @@
+.private-practice > summary { cursor: pointer; }
+.private-practice > summary h2 { display: inline; }
+.private-practice fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
+.private-practice__actions { display: flex; flex-wrap: wrap; align-items: center; gap: .65rem; margin: .65rem 0; }
+.private-practice__source { display: grid; gap: .4rem; margin: .65rem 0; }
+.private-practice__record { display: block; overflow-wrap: anywhere; }
+.private-practice__artifact { white-space: pre-wrap; overflow-wrap: anywhere; }
