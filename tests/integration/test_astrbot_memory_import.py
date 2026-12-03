@@ -1147,3 +1147,60 @@ def test_confirmation_binds_authenticated_actor_target_generation_and_expiry() -
     for change in changes:
         with pytest.raises(importer.ArchiveError, match="preview_invalid"):
             importer.check_confirmation(b"root", token=token, **{**inputs, "now": now, **change})
+
+
+async def test_archive_timing_reports_actual_stages_without_input_material(
+    logged_in: TestEnv, caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    await _bind(logged_in)
+    caplog.set_level(logging.INFO, logger=memory_import.__name__)
+    original = _archive(_record("nontelemetry-synthetic-id", content="禁止写入计时日志的正文"))
+
+    async def body() -> AsyncIterator[bytes]:
+        for start in range(0, len(original), 83):
+            yield original[start:start + 83]
+
+    first = await logged_in.client.post(PREFIX + "/preview", content=body(), headers=HEADERS)
+    assert first.status_code == 200 and first.json()["accepted"] == 1
+    auth = {**HEADERS, "X-Ling-Import-Token": first.json()["confirmation_token"]}
+    valid = await logged_in.client.post(PREFIX + "/commit", content=body(), headers=auth)
+    assert valid.status_code == 200 and valid.json()["imported"] == 1
+    repeat = await logged_in.client.post(PREFIX + "/commit", content=original, headers=auth)
+    assert repeat.status_code == 200 and repeat.json()["duplicates"] == 1
+    changed = original + b"\n"
+    rejected = await logged_in.client.post(PREFIX + "/commit", content=changed, headers=auth)
+    assert rejected.status_code == 409
+    assert (await _row_counts())[0] == 1
+
+    matching = [r for r in caplog.records if getattr(r, "event_name", "") == "memory_archive_import_timing"]
+    assert len(matching) == 4
+    for record, phase, outcome, byte_count in zip(
+        matching, ("preview", "commit", "commit", "commit"),
+        ("processed", "processed", "processed", "rejected"),
+        (len(original), len(original), len(original), len(changed)), strict=True,
+    ):
+        attrs = record.attributes
+        assert (attrs["phase"], attrs["outcome"], attrs["received_bytes"]) == (phase, outcome, byte_count)
+        assert {"duration_ms", "upload_ms", "header_ms", "authorization_ms"} <= attrs.keys()
+        assert set(attrs) <= {
+            "phase", "outcome", "received_bytes", "duration_ms", "upload_ms", "header_ms",
+            "source_discovery_ms", "authorization_ms", "prepare_ms", "timeline_ms", "record_parse_ms",
+            "dedup_ms", "write_ms", "speaker_links_ms", "db_commit_ms",
+        }
+        for k, v in attrs.items():
+            if k.endswith("_ms"):
+                assert isinstance(v, float) and 0 <= v <= attrs["duration_ms"]
+        rendered = record.getMessage() + str(attrs)
+        for value in ("禁止写入计时日志的正文", "nontelemetry-synthetic-id", OWNER_QQ, BOT_QQ,
+                      auth["X-Ling-Import-Token"], logged_in.subject_id):
+            assert value not in rendered
+        if outcome == "processed":
+            assert all(k in attrs for k in ("record_parse_ms", "timeline_ms", "dedup_ms"))
+        else:
+            assert "record_parse_ms" not in attrs and "db_commit_ms" not in attrs
+        if phase == "commit" and outcome == "processed":
+            assert "db_commit_ms" in attrs and "write_ms" in attrs
+        if phase == "preview":
+            assert "db_commit_ms" not in attrs and "write_ms" not in attrs
