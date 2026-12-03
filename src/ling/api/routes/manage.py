@@ -15,14 +15,14 @@ from dataclasses import asdict
 from datetime import UTC, datetime, time
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 from sqlalchemy import select
 
 from ling.api.deps import ConfigDep, CurrentAuth, DbSession, SettingsDep
 from ling.api.error_handlers import PublicValidationError
 from ling.api.errors import LingError
-from ling.api.guards import OwnerWrite, OwnerWriteAction
+from ling.api.guards import OwnerWrite, OwnerWriteAction, SameOriginWrite
 from ling.audit import audit_event
 from ling.config import Settings
 from ling.contracts.v1 import (
@@ -43,6 +43,7 @@ from ling.domains.goals.service import (
     commitment_source_available,
     commitment_source_ref,
 )
+from ling.domains.identity.profile import ProfileService, ProfileUpdate
 from ling.domains.knowledge.service import PROCEDURE_SOURCE_SLOT, KnowledgeService, KnowledgeView
 from ling.domains.memory.conflicts import (
     ConflictNotFoundError,
@@ -2383,6 +2384,25 @@ async def subject_details(
             for row in page
         ]
     return {"section": section, "access": access, "items": items, "next_cursor": next_cursor}
+
+
+@router.get("/accounts/subjects/{subject_id}/profile")
+async def subject_profile(
+    subject_id: str, response: Response, auth: CurrentAuth, session: DbSession, settings: SettingsDep,
+) -> dict[str, object]:
+    response.headers["Cache-Control"] = "no-store"
+    return await ProfileService(session, _actor_id(settings), auth.user.subject_id,
+                                owner=auth.user.role == "owner").view(subject_id)
+
+
+@router.patch("/accounts/subjects/{subject_id}/profile")
+async def update_subject_profile(
+    subject_id: str, body: ProfileUpdate, response: Response, auth: SameOriginWrite,
+    session: DbSession, settings: SettingsDep,
+) -> dict[str, object]:
+    response.headers["Cache-Control"] = "no-store"
+    return await ProfileService(session, _actor_id(settings), auth.user.subject_id,
+                                owner=auth.user.role == "owner").update(subject_id, body)
 
 
 class RenameSubjectBody(BaseModel):

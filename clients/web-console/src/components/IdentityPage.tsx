@@ -28,18 +28,20 @@ import { api } from '../api';
 import { explainError, type ExplainedError } from '../errors';
 import { accountTail, distinctHints, summarizePlatforms, summarizeSubject } from '../relationshipSummary';
 import { navigate } from '../route';
-import type { SubjectRow } from '../types';
+import type { SubjectRow, UserInfo } from '../types';
 import { AlertIcon, ArrowLeftIcon, PencilIcon, RefreshIcon } from './Icons';
 import { CandidateSearch, MergeConfirmDialog, type MergeParty } from './MergeConfirmDialog';
 import { SubjectDetail, type SubjectDetailTab } from './SubjectDetail';
+import { PersonProfile } from './PersonProfile';
 import '../identity.css';
 
 interface IdentityPageProps {
   onBack: () => void;
+  viewer?: Pick<UserInfo, 'role' | 'subject_id'>;
 }
 
 type RosterFilter = 'all' | 'trusted' | 'merged';
-type DossierTab = Exclude<SubjectDetailTab, 'all'>;
+type DossierTab = Exclude<SubjectDetailTab, 'all'> | 'profile';
 
 interface IdentityNotice {
   tone: 'ok' | 'error';
@@ -265,7 +267,7 @@ function RosterPersonRow({
   );
 }
 
-export function IdentityPage({ onBack }: IdentityPageProps) {
+export function IdentityPage({ onBack, viewer }: IdentityPageProps) {
   const initialDeepLink = useMemo(() => readInitialDeepLink(), []);
   const [subjects, setSubjects] = useState<SubjectRow[]>([]);
   const [loading, setLoading] = useState(true);
@@ -883,7 +885,10 @@ export function IdentityPage({ onBack }: IdentityPageProps) {
 
               <div className="id-dossier__tabs">
                 <div className="mem-tabs" role="tablist" aria-label="人物档案分区">
-                  {DOSSIER_TABS.map(({ id, label }) => {
+                  {(viewer && !selectedSubject.merged_into &&
+                    (viewer.role === 'owner' || viewer.subject_id === selectedSubject.subject_id)
+                    ? [{ id: 'profile' as const, label: '个人档案' }, ...DOSSIER_TABS]
+                    : DOSSIER_TABS).map(({ id, label }) => {
                     const active = dossierTab === id;
                     return (
                       <button
@@ -903,12 +908,19 @@ export function IdentityPage({ onBack }: IdentityPageProps) {
               </div>
 
               <div className="id-dossier__body">
-                <SubjectDetail
-                  key={selectedSubject.subject_id}
-                  subjectId={selectedSubject.subject_id}
-                  activeTab={dossierTab}
-                  onOpenMemory={() => openSubjectMemory(selectedSubject)}
-                />
+                {dossierTab === 'profile' && viewer && !selectedSubject.merged_into &&
+                  (viewer.role === 'owner' || viewer.subject_id === selectedSubject.subject_id) ? (
+                  <PersonProfile key={[viewer.subject_id, viewer.role, selectedSubject.subject_id].join(':')}
+                    subjectId={selectedSubject.subject_id}
+                    own={viewer.subject_id === selectedSubject.subject_id} owner={viewer.role === 'owner'} />
+                ) : (
+                  <SubjectDetail
+                    key={selectedSubject.subject_id}
+                    subjectId={selectedSubject.subject_id}
+                    activeTab={dossierTab === 'profile' ? 'accounts' : dossierTab}
+                    onOpenMemory={() => openSubjectMemory(selectedSubject)}
+                  />
+                )}
               </div>
             </article>
           ) : (

@@ -123,7 +123,7 @@ export function mainPage(props: MainPageProps): ReactElement {
       );
     case 'relationships':
       // 一级页：返回键回聊天（它不再属于设置，别把「返回设置」留在这儿）。
-      return <IdentityPage onBack={goChat} />;
+      return <IdentityPage onBack={goChat} viewer={user} />;
     case 'about':
       return <AboutPage onBack={goSettings} />;
     case 'backup':
