@@ -439,7 +439,10 @@ async def process_inbound_payload(app: object, connector: ChannelConnector, payl
         async def publish(result: BridgeResult) -> None:
             try:
                 await _publish_processing(
-                    cast("InteractionEnvelope", envelope), scope=event_scope, connector=connector,
+                    cast("InteractionEnvelope", envelope),
+                    # A resumed ticket's stored envelope may belong to a withdrawn last
+                    # input. Bind platform and local identities only at initial ingress.
+                    scope="" if _resume and source_ids else event_scope, connector=connector,
                     result=result, bridge=bridge,
                     source_ids=source_ids, protocol_at_self=protocol_at_self, protocol_has_at=protocol_has_at,
                 )
