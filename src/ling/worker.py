@@ -6981,6 +6981,11 @@ async def run_forever(poll_seconds: float = 2.0) -> None:
         _media_worker_loop(stop, poll_seconds=poll_seconds), name="media-worker"
     )
     logger.info("媒体 worker 已随主循环启动（topic=media.video.read 并发=1）")
+    shadow_task = None
+    if settings.phone_shadow_enabled and _MEMORY_ROUTER is not None:
+        from ling.kernel.phone_shadow import run as run_phone_shadow
+
+        shadow_task = asyncio.create_task(run_phone_shadow(stop, settings, _MEMORY_ROUTER), name="phone-shadow")
 
     try:
         # 周期任务统一走注册表：加了一个 handler 就必须在 PERIODIC_JOBS
@@ -7033,6 +7038,10 @@ async def run_forever(poll_seconds: float = 2.0) -> None:
         media_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await media_task
+        if shadow_task is not None:
+            shadow_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await shadow_task
         # 正常退出时主动放掉自己持有的 outbox 租约：否则重启后的 worker 要
         # 白等一个租约周期（10 分钟）才补投。崩溃走不到这里，那种情况由
         # 租约到期兜底——两条路都要有，不能只依赖优雅退出。
