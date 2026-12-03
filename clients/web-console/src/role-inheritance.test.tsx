@@ -82,3 +82,53 @@ describe('role inheritance', () => {
     await screen.findByText('我再等一小会儿');
   });
 });
+
+it('accepts untyped material, makes partial review explicit, and offers read-only shelf search', async () => {
+  const preview: ArchiveBatch = {
+    id: 'mixed-1', state: 'review_ready', display_name: '混合资料册', focus: '从资料判断',
+    source_kind: 'mixed', base_persona_id: 'base', persona_id: null,
+    revision: 1, review_ref: 'r1', expires_at: null, draft: {
+      people: [], parts: [
+        { first: 's1_0', last: 's1_0', status: 'ok' },
+        { first: 's2_0', last: 's2_400', status: 'invalid' },
+      ], claims: [{
+        id: 'x', kind: 'plot', text: '想象周末带星绘出门，但没有约定', people: [],
+        awareness: 'narrator_only', strength: 'inferred', review: 'model_proposed',
+        accepted: false, evidence: [{ span_id: 's1_0', quote: '如果周末', line: 1 }],
+      }],
+    },
+  };
+  const revised = { ...preview, revision: 2, review_ref: 'r2', draft: { ...preview.draft!,
+    claims: [{ ...preview.draft!.claims[0]!, accepted: true }] } };
+  vi.spyOn(inheritanceApi, 'list').mockResolvedValue({ items: [] });
+  vi.spyOn(inheritanceApi, 'model').mockResolvedValue({ ...model, transfer_requires_confirmation: false });
+  const analyze = vi.spyOn(inheritanceApi, 'analyze').mockResolvedValue(preview);
+  vi.spyOn(inheritanceApi, 'review').mockResolvedValue(revised);
+  const commit = vi.spyOn(inheritanceApi, 'commit').mockResolvedValue({ ...revised, state: 'committed' });
+  const lookup = vi.spyOn(inheritanceApi, 'lookup').mockResolvedValue({
+    worldline: 'mixed-1', items: [{ id: 'x', text: '周末只是设想', hypothetical: true,
+      sources: ['s1_0'], people: [], keys: [] }],
+  });
+  render(<RoleInheritancePanel bases={[{ id: 'base', label: '基础' }]} defaultBase="base" onCommitted={() => {}} />);
+  fireEvent.click(screen.getByRole('button', { name: '角色蒸馏与继承' }));
+  await waitFor(() => expect(screen.queryByText('正在处理，请稍候…')).toBeNull());
+  fireEvent.change(screen.getByLabelText('资料内容'), { target: { value: '如果周末带星绘出门' } });
+  fireEvent.click(screen.getByRole('button', { name: '核对用于分析的模型' }));
+  fireEvent.click(await screen.findByRole('button', { name: '分析并生成预览' }));
+  await screen.findByText('处理范围：1/2 段完成');
+  expect(analyze.mock.calls[0]?.[0]).toMatchObject({ source_kind: 'mixed', focus: '从资料判断' });
+  fireEvent.click(screen.getByRole('button', { name: '模拟剧情：选择／取消' }));
+  fireEvent.click(screen.getByRole('button', { name: '保存审核改动' }));
+  await screen.findByText('已保存这版审核，还没有导入。');
+  const ok = screen.getByRole('button', { name: '确认导入所选分类（不激活）' }) as HTMLButtonElement;
+  expect(ok.disabled).toBe(true);
+  fireEvent.click(screen.getByLabelText(/仅导入成功分段/));
+  fireEvent.click(ok);
+  await screen.findByText('已私下保存选中的资料，未创建或启用人格。');
+  expect(commit).toHaveBeenCalledWith('mixed-1', { revision: 2, review_ref: 'r2', accept_partial: true });
+  fireEvent.change(screen.getByLabelText('资料分类'), { target: { value: 'plot' } });
+  fireEvent.change(screen.getByLabelText(/作者检索/), { target: { value: '周末' } });
+  fireEvent.click(screen.getByRole('button', { name: '查本世界线资料' }));
+  expect(await screen.findByText(/假设 · 周末只是设想/)).toBeDefined();
+  expect(lookup).toHaveBeenCalledWith('mixed-1', 'plot', '周末');
+});

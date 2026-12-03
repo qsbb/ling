@@ -2,7 +2,7 @@ import { parseErrorResponse } from './api';
 
 const ROOT = '/v1/role-inheritance';
 
-export type RoleSource = 'wechat' | 'qq' | 'game' | 'novel';
+export type RoleSource = 'wechat' | 'qq' | 'game' | 'novel' | 'mixed';
 export type ArchiveRole = 'focus' | 'counterpart' | 'narrator' | 'uncertain';
 
 export interface ModelPreview {
@@ -17,20 +17,25 @@ export interface ArchiveEvidence {
   span_id: string;
   quote: string;
   line: number;
+  document?: string | null;
+  document_line?: number | null;
 }
 
 export interface ArchivePerson {
   id: string;
   label: string;
   role: ArchiveRole;
+  aliases?: string[];
   evidence: ArchiveEvidence[];
 }
 
 export interface ArchiveClaim {
   id: string;
-  kind: 'style' | 'value' | 'boundary' | 'relationship' | 'experience' | 'world';
+  kind: 'style' | 'value' | 'boundary' | 'relationship' | 'experience' | 'world' | 'contact' | 'worldbook' | 'plot';
   text: string;
   people: string[];
+  keys?: string[];
+  known_by?: string[];
   awareness: 'witnessed' | 'told' | 'narrator_only' | 'unknown';
   strength: 'explicit' | 'inferred' | 'conflict';
   review: 'model_proposed' | 'owner_edited' | 'owner_added';
@@ -50,8 +55,14 @@ export interface ArchiveSummary {
   expires_at: string | null;
 }
 
+export type Shelf = 'persona' | 'contacts' | 'world' | 'worldbook' | 'plot';
+export interface ShelfItem {
+  id: string; text: string; sources: string[]; hypothetical: boolean;
+  people: { ref: string; label: string }[]; keys: string[];
+}
 export interface ArchiveBatch extends ArchiveSummary {
-  draft: { people: ArchivePerson[]; claims: ArchiveClaim[] } | null;
+  draft: { people: ArchivePerson[]; claims: ArchiveClaim[]; parts?: { first: string; last: string; status: string }[] } | null;
+  published?: ArchiveSummary;
   review_ref: string | null;
 }
 
@@ -59,6 +70,7 @@ export interface ArchiveAnalysis {
   source_kind: RoleSource;
   source_format: 'text' | 'jsonl';
   source_text: string;
+  documents?: { first_line: number; label: string }[];
   focus: string;
   display_name: string;
   base_persona_id: string;
@@ -71,8 +83,10 @@ export interface ArchiveAnalysis {
 export interface ArchiveReview {
   revision: number;
   display_name: string;
-  people: Pick<ArchivePerson, 'id' | 'label' | 'role'>[];
-  claims: Pick<ArchiveClaim, 'id' | 'text' | 'accepted'>[];
+  people: (Pick<ArchivePerson, 'id' | 'label' | 'role'> & { merge_into?: string })[];
+  claims: (Pick<ArchiveClaim, 'id' | 'text' | 'accepted'> & {
+    as_plot?: boolean; reverse?: boolean; private_to_author?: boolean; keys?: string[];
+  })[];
   additions: string[];
 }
 
@@ -95,11 +109,16 @@ export const inheritanceApi = {
   analyze: (payload: ArchiveAnalysis) => call<ArchiveBatch>('/analyze', 'POST', payload),
   review: (id: string, payload: ArchiveReview) =>
     call<ArchiveBatch>('/' + encodeURIComponent(id), 'PATCH', payload),
-  commit: (id: string, payload: { revision: number; review_ref: string }) =>
+  commit: (id: string, payload: { revision: number; review_ref: string; accept_partial?: boolean; shelf?: Shelf }) =>
     call<ArchiveBatch>('/' + encodeURIComponent(id) + '/commit', 'POST', payload),
   revoke: (id: string, revision: number) =>
     call<ArchiveBatch>('/' + encodeURIComponent(id) + '/revoke', 'POST', { revision }),
+  withdrawShelf: (id: string, revision: number, shelf: Shelf) =>
+    call<ArchiveBatch>('/' + encodeURIComponent(id) + '/withdraw-shelf', 'POST', { revision, shelf }),
+  lookup: (id: string, shelf: Shelf, query: string) =>
+    call<{ items: ShelfItem[]; worldline: string }>('/' + encodeURIComponent(id)
+      + '/shelves/' + shelf + '?query=' + encodeURIComponent(query)),
   trial: (id: string, payload: {
-    revision: number; model_ref: string; allow_model_transfer: boolean; message: string;
+    revision: number; model_ref: string; allow_model_transfer: boolean; message: string; mode?: "plot"; perspective?: string;
   }) => call<{ reply: string }>('/' + encodeURIComponent(id) + '/trial', 'POST', payload),
 };
