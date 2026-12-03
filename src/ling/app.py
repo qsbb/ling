@@ -459,6 +459,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             await stop_loop(ticket_worker)
         await stop_worker(asr_worker)
         await connector_runtime.shutdown()
+        await app.state.cancels.shutdown()
         # 额度记账的后台落库任务要在引擎关闭前收尾：否则最后几轮的用量
         # 只留在内存里，下次启动就没了。
         quota = getattr(app.state, "quota", None)

@@ -1,6 +1,7 @@
 """Audio input must deliver actual recognition text through the normal dialogue entry."""
 from __future__ import annotations
 
+import asyncio
 import io
 import math
 import struct
@@ -8,12 +9,14 @@ import wave
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text
 
+import ling.app as app_module
 from ling.domains.speech.asr_runtime import process_job, submit_job
 from ling.infra.asr_jobs import AsrJob
 from ling.infra.db import session_scope
 from ling.infra.models import Message
+from ling.kernel.turn import TurnCoordinator
 from ling.ports.speech import AsrResult, SpeechUsage
 from tests.integration.conftest import TestEnv
 
@@ -79,3 +82,51 @@ async def test_draft_then_commit_is_one_real_input(logged_in: TestEnv, monkeypat
         assert len(rows) == 1
         assert rows[0].text == "蓝色风筝序号七十三"
         assert (await session.get(AsrJob, job_id)).result["audio"][0]["confidence"] is None
+
+
+async def test_shutdown_waits_for_voice_turn_database_cleanup(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entered = asyncio.Event()
+    cleaned = asyncio.Event()
+    turn_task: asyncio.Task | None = None
+
+    async def hold_turn(self, **kwargs) -> None:
+        nonlocal turn_task
+        turn_task = asyncio.current_task()
+        async with session_scope() as session:
+            await session.execute(text("SELECT 1"))
+            entered.set()
+            try:
+                await asyncio.Future()
+            finally:
+                await session.execute(text("SELECT 1"))
+                cleaned.set()
+
+    monkeypatch.setattr(TurnCoordinator, "_execute", hold_turn)
+    dispose = app_module.dispose_engine
+
+    async def dispose_after_turn() -> None:
+        try:
+            assert turn_task is not None and turn_task.done() and cleaned.is_set()
+        finally:
+            if turn_task is not None and not turn_task.done():
+                turn_task.cancel()
+                await asyncio.gather(turn_task, return_exceptions=True)
+            await dispose()
+
+    window, asset = await setup(logged_in, monkeypatch)
+    created = await logged_in.client.post(f"/v1/sessions/{window}/transcriptions", json={
+        "asset_id": asset, "client_request_id": "shutdown", "mode": "draft",
+    })
+    assert created.status_code == 202, created.text
+    job_id = created.json()["job_id"]
+    assert await process_job(logged_in.app, job_id)
+    state = (await logged_in.client.get(f"/v1/sessions/{window}/transcriptions/{job_id}")).json()
+    commit = await logged_in.client.post(
+        f"/v1/sessions/{window}/transcriptions/{job_id}/commit",
+        json={"result_revision": state["revision"]},
+    )
+    assert commit.status_code == 200, commit.text
+    await asyncio.wait_for(entered.wait(), timeout=15)
+    monkeypatch.setattr(app_module, "dispose_engine", dispose_after_turn)

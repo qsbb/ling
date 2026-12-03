@@ -639,6 +639,7 @@ class CancelRegistry:
         self._tokens: dict[str, StopToken] = {}
         self._tasks: dict[str, asyncio.Task] = {}
         self._force_cancel_tasks: dict[str, asyncio.Task] = {}
+        self._watchers: set[asyncio.Task] = set()
         # 流式中的半成品文本（内存态）：刷新后前端可继续显示
         self._partial: dict[str, str] = {}
 
@@ -648,9 +649,23 @@ class CancelRegistry:
     def partial(self, turn_id: str) -> str:
         return self._partial.get(turn_id, "")
 
-    def register(self, turn_id: str, token: StopToken, task: asyncio.Task) -> None:
+    def register(
+        self, turn_id: str, token: StopToken, task: asyncio.Task, *,
+        watcher: asyncio.Task | None = None,
+    ) -> None:
         self._tokens[turn_id] = token
         self._tasks[turn_id] = task
+        if watcher is not None:
+            self._watchers.add(watcher)
+            watcher.add_done_callback(self._watchers.discard)
+
+    async def shutdown(self) -> None:
+        """Cancel turn work and wait for its database cleanup before engine disposal."""
+        tasks = (*self._force_cancel_tasks.values(), *self._watchers, *self._tasks.values())
+        for task in tasks:
+            if not task.done() and not task.cancelling():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     def discard(self, turn_id: str, *, task: asyncio.Task | None = None) -> None:
         if task is not None and self._tasks.get(turn_id) is not task:
@@ -659,7 +674,7 @@ class CancelRegistry:
         self._tasks.pop(turn_id, None)
         self._partial.pop(turn_id, None)
         watchdog = self._force_cancel_tasks.pop(turn_id, None)
-        if watchdog is not None and not watchdog.done():
+        if watchdog is not None and not watchdog.done() and not watchdog.cancelling():
             watchdog.cancel()
 
     def stop(self, turn_id: str) -> bool:
@@ -983,7 +998,6 @@ class TurnCoordinator:
             ),
             name=f"turn:{turn_id}",
         )
-        self._cancels.register(turn_id, token, task)
         # 跨实例停止：轮询持久化信号，发现就设置本地令牌。
         # **必须带上 attempt**：retry 复用同一个 turn_id，只把 attempt 加一。
         # 信号若只按 turn_id 绑定，就是"与轮次永久绑定"——用户「停止 → 重试」
@@ -996,10 +1010,11 @@ class TurnCoordinator:
                 control.watch(turn_id, token, attempt),  # type: ignore[attr-defined]
                 name=f"stopwatch:{turn_id}",
             )
+        self._cancels.register(turn_id, token, task, watcher=watcher)
 
         def _cleanup(done: asyncio.Task) -> None:
             self._cancels.discard(turn_id, task=done)
-            if watcher is not None:
+            if watcher is not None and not watcher.done() and not watcher.cancelling():
                 watcher.cancel()
 
         task.add_done_callback(_cleanup)
