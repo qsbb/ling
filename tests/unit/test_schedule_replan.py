@@ -26,6 +26,7 @@ from ling.domains.agenda.replan import (
     parse_requested_window,
     validate_replan_segments,
 )
+from ling.domains.agenda.timeline import plan_day_for
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 DAY = date(2026, 11, 8)
@@ -125,6 +126,25 @@ def test_requested_window_is_none_when_unparseable() -> None:
     assert parse_requested_window("晚点去看电影吧", plan_day=DAY, timezone="Asia/Shanghai") is None
     assert parse_requested_window("七点去看电影吧", plan_day=DAY, timezone="Asia/Shanghai") is None
     assert parse_requested_window("几点去看电影吧", plan_day=DAY, timezone="Asia/Shanghai") is None
+
+
+@pytest.mark.parametrize(
+    "anchor", ["明天", "明早", "明晚", "大后天", "后天", "昨天", "今晚或明晚"],
+)
+def test_non_current_day_is_not_parsed_as_the_clock_of_current_local_day(anchor: str) -> None:
+    midnight = datetime(2026, 12, 31, 16, 1, tzinfo=UTC)
+    local_day = plan_day_for(midnight, SHANGHAI.key)
+    assert local_day == date(2027, 1, 1)
+    assert parse_requested_window(
+        f"{anchor}19:00去散步", plan_day=local_day, timezone=SHANGHAI.key
+    ) is None
+    current_day = parse_requested_window(
+        "今晚19:00去散步", plan_day=local_day, timezone=SHANGHAI.key
+    )
+    assert current_day is not None
+    assert current_day[0].astimezone(SHANGHAI) == datetime(
+        2027, 1, 1, 19, tzinfo=SHANGHAI
+    )
 
 
 # ---------------------------------------------------------------- 严格解析
@@ -373,6 +393,8 @@ REACHABLE_REASONS = (
     "ambiguous_question",
     "ambiguous_negation",
     "ambiguous_hypothetical",
+    "ambiguous_day",
+    "not_current_plan_day",
     # 改不动
     "plan_missing",
     "cross_midnight_plan_missing",
