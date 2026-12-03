@@ -25,14 +25,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import logging
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 from ling.infra.db import session_scope
+from ling.infra.models import utcnow
 from ling.kernel.inbound_aggregator import (
     InboundTurnItem,
     MergedInboundTurn,
@@ -52,7 +54,7 @@ if TYPE_CHECKING:
 
     from ling.contracts.v1 import ContactStatusEvent, InteractionEnvelope
     from ling.infra.models import Window
-    from ling.kernel.bridge import BridgeResult
+    from ling.kernel.bridge import BridgeResult, InboundBridge
     from ling.kernel.cadence import GroupInterestPlan
     from ling.ports.config import DialoguePolicy
 
@@ -152,6 +154,80 @@ def _connector_event_scope(
         stable_scope, instance_id = trusted_instance_key
         scope = f"connector:{stable_scope}:{instance_id}"
     return f"{scope}:recall" if recall else scope
+
+
+def _processing_status(result: BridgeResult) -> tuple[str, str]:
+    reason = result.processing_reason or "unknown"
+    if result.processing_status == "ignored":
+        return ("model_silence" if reason == "model_chose_silence" else "rule_skip"), reason
+    if result.processing_status == "failed":
+        if result.processing_stage == "provider":
+            return "provider_failed", reason
+        if result.processing_stage == "send":
+            return ("delivery_unknown" if result.delivery_uncertain else "send_failed"), reason
+        return ("generation_failed" if result.processing_stage == "generation" else "processing_failed"), reason
+    if result.processing_status == "replied":
+        return "delivered", reason
+    if result.processing_status == "processing":
+        return "processing", reason
+    if result.processing_status == "waiting":
+        if reason == "ticket_busy":
+            reason = {
+                "asleep": "ticket_sleeping", "rest": "ticket_resting", "resting": "ticket_resting",
+                "focus": "ticket_focus", "errand": "ticket_errand",
+            }.get(result.processing_busy_kind or "", reason)
+        return "waiting", reason
+    return "unknown", reason
+
+
+async def _publish_processing(
+    envelope: InteractionEnvelope,
+    *,
+    scope: str,
+    connector: ChannelConnector,
+    result: BridgeResult,
+    bridge: InboundBridge | None = None,
+    source_ids: tuple[str, ...] = (),
+    protocol_at_self: bool | None = None,
+    protocol_has_at: bool | None = None,
+) -> None:
+    from ling.inbound_diagnostics import publish_inbound
+
+    status, reason = _processing_status(result)
+    primary = result.processing_message_id or (bridge.diagnostic_message_id if bridge else None)
+    ids = tuple(dict.fromkeys((*source_ids, *result.processing_message_ids, *((primary,) if primary else ()))))
+    group = is_group_window_ref(envelope.window_ref)
+    common: dict[str, Any] = {
+        "channel": getattr(connector, "connector_id", "").split(".", 1)[0],
+        "is_group": group,
+        "status": status,
+        "reason": reason,
+        "settings": [result.processing_setting] if result.processing_setting else None,
+        "next_check_at": result.processing_next_check_at,
+        "parts_sent": result.parts_sent if result.processing_stage == "send" else None,
+        "parts_total": result.parts_total if result.processing_stage == "send" else None,
+        "observed_at": result.processing_observed_at or utcnow(),
+        "turn_id": result.turn_id or (bridge.diagnostic_turn_id if bridge else None),
+        "ticket_id": result.processing_ticket_id,
+        "defer_id": result.processing_defer_id,
+        "pending_id": result.processing_pending_id,
+        "asr_id": result.processing_asr_id,
+        "hard_rule": result.processing_hard_rule,
+    }
+    wake_source = bridge.diagnostic_wake_source_id if bridge else None
+    await publish_inbound(
+        scope=scope, event_id=envelope.external_event_id,
+        message_ids=() if wake_source else ids,
+        platform_at_self=protocol_at_self, platform_has_at=protocol_has_at,
+        mentions_actor=envelope.mentions_actor if group else None,
+        directed=bridge.diagnostic_addressed if bridge else None,
+        **common,
+    )
+    if wake_source:
+        # A bare @ can adopt the prior unread input rather than create its own
+        # Message row. Preserve the @ event's own status and separately settle
+        # the older input; its addressing evidence belongs to that older event.
+        await publish_inbound(message_ids=(wake_source,), **common)
 
 
 async def process_inbound_payload(app: object, connector: ChannelConnector, payload: dict,
@@ -269,7 +345,7 @@ async def process_inbound_payload(app: object, connector: ChannelConnector, payl
 
     from ling.domains.conversation.service import ConversationService
     from ling.kernel.access import OBSERVE_ONLY
-    from ling.kernel.bridge import InboundBridge, WindowOriginConflictError
+    from ling.kernel.bridge import BridgeResult, InboundBridge, WindowOriginConflictError
 
     connector_instance = connector.instance_id  # type: ignore[attr-defined]
     event_scope = _connector_event_scope(connector_instance, trusted_instance_key)
@@ -347,6 +423,35 @@ async def process_inbound_payload(app: object, connector: ChannelConnector, payl
             # 有没有票据循环在跑：没有就绝不把私聊消息放进票据（收下了没人看）。
             attention_tickets=bool(getattr(state, "attention_tickets_active", False)),
         )
+        # Diagnostics use the normalized envelope and only boolean raw-protocol evidence.
+        # In particular, no raw QQ account/target/user ID is written into the projection.
+        protocol_at_self = protocol_has_at = None
+        if not _resume and group_id and getattr(connector, "connector_id", "") == "onebot":
+            probe = getattr(connector, "inbound_mention_diagnostic", None)
+            if callable(probe):
+                with contextlib.suppress(Exception):
+                    protocol_at_self, protocol_has_at = probe(payload)
+        source_ids = (
+            tuple(_ticket_resume[3].message_ids) if _ticket_resume else
+            (_asr_resume[1],) if _asr_resume and _asr_resume[1] else ()
+        )
+
+        async def publish(result: BridgeResult) -> None:
+            try:
+                await _publish_processing(
+                    cast("InteractionEnvelope", envelope), scope=event_scope, connector=connector,
+                    result=result, bridge=bridge,
+                    source_ids=source_ids, protocol_at_self=protocol_at_self, protocol_has_at=protocol_has_at,
+                )
+            except Exception:  # noqa: BLE001 - diagnostics cannot affect dispatch or retries
+                logger.debug("入站处理状态未能记录")
+
+        if not has_audio and not _resume:
+            await publish(BridgeResult(
+                accepted=True, reason="", processing_status="processing",
+                processing_reason="inbound_processing", processing_observed_at=utcnow(),
+            ))
+
         try:
             enrich_display = getattr(connector, "enrich_inbound_display", None)
             if not _resume and callable(enrich_display):
@@ -380,6 +485,10 @@ async def process_inbound_payload(app: object, connector: ChannelConnector, payl
                     key=envelope.external_event_id,
                 )
             await session.commit()
+            await publish(BridgeResult(
+                accepted=False, reason="", processing_status="ignored",
+                processing_reason="inbound_conflict", processing_hard_rule=True,
+            ))
             return {
                 "accepted": False,
                 "reason": str(exc),
@@ -399,16 +508,26 @@ async def process_inbound_payload(app: object, connector: ChannelConnector, payl
             }
             if _ticket_resume:
                 failed["retry"] = True
+            await publish(BridgeResult(
+                accepted=False, reason="", processing_status="failed",
+                processing_reason="inbound_processing_failed",
+                processing_stage=bridge.diagnostic_stage,
+            ))
             return failed
+
+        await publish(result)
 
         # 行为日志：**她这一侧**发生了什么。放在这里而不是 bridge 内部，
         # 是因为 inbound_intake 是所有渠道的唯一汇合点——放 bridge 里，
         # QQ 官方机器人那条路会漏。
+        from ling.inbound_diagnostics import event_diagnostic_id
+
         _log_inbound_behavior(
             envelope,
             result,
             is_group=is_group_window_ref(envelope.window_ref),
             platform=trusted_instance_key[0] if trusted_instance_key else None,
+            inbound_diagnostic_id=event_diagnostic_id(event_scope, envelope.external_event_id) if not _resume else None,
         )
 
     if not _resume and result.accepted:
@@ -649,6 +768,7 @@ def _log_inbound_behavior(
     *,
     is_group: bool,
     platform: str | None = None,
+    inbound_diagnostic_id: str | None = None,
 ) -> None:
     """一次桥接受理只记一行，详细理由与投递回执留给展开视图。"""
     from ling.audit import behavior_event
@@ -690,6 +810,8 @@ def _log_inbound_behavior(
         outcome, status = "delivered", "已回复"
     elif result.delivery_uncertain:
         outcome, status = "reply_delivery_uncertain", "决定回复，未确认送达"
+    elif result.processing_status == "waiting" and result.processing_reason == "generation_timeout_pending_delivery":
+        outcome, status = "deferred_attention", "等待续发核对"
     elif result.decision == "reply" or result.reply_text:
         outcome, status = "reply_not_delivered", "决定回复，未送达"
     elif result.decision == "deferred_attention":
@@ -708,6 +830,7 @@ def _log_inbound_behavior(
                 "scene": scene,
                 "window_ref": envelope.window_ref,
                 "external_event_id": envelope.external_event_id,
+                **({"inbound_diagnostic_id": inbound_diagnostic_id} if inbound_diagnostic_id else {}),
                 "decision": result.decision,
                 "reason": clip(result.reason, 240),
                 **({"media_note": clip(result.media_note, 160)} if result.media_note else {}),

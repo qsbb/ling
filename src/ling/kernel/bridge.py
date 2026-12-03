@@ -25,7 +25,8 @@ import time
 import uuid
 import zlib
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, cast
+from datetime import datetime
+from typing import TYPE_CHECKING, Any, TypedDict, cast
 
 from sqlalchemy import and_, or_, select, text
 from sqlalchemy.dialects.postgresql import insert
@@ -251,6 +252,21 @@ class BridgeResult:
     parts_sent: int = 0
     delivery_uncertain: bool = False
     retry_sticker: bool = False
+    # Observation only. Do not use these values to authorize a send or change dispatch.
+    processing_status: str | None = None
+    processing_reason: str | None = None
+    processing_stage: str | None = None
+    processing_hard_rule: bool | None = None
+    processing_setting: dict[str, str | bool | int] | None = None
+    processing_next_check_at: datetime | None = None
+    processing_busy_kind: str | None = None
+    processing_ticket_id: str | None = None
+    processing_defer_id: str | None = None
+    processing_pending_id: str | None = None
+    processing_asr_id: str | None = None
+    processing_message_id: str | None = None
+    processing_message_ids: tuple[str, ...] = ()
+    processing_observed_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -277,6 +293,33 @@ class ReplyDelivery:
     @property
     def delivered(self) -> bool:
         return self.parts_total > 0 and self.parts_sent == self.parts_total
+
+
+_PROVIDER_FAILURE_CODES = frozenset({
+    "provider_unavailable", "provider_timeout", "provider_error", "rate_limited",
+    "quota_exhausted", "unauthorized", "secret_missing",
+})
+_SAFE_GENERATION_CODES = _PROVIDER_FAILURE_CODES | {
+    "unsupported_capability", "config_invalid", "cancelled", "internal",
+}
+
+
+class _DeliveryDiagnostic(TypedDict):
+    processing_status: str
+    processing_reason: str
+    processing_stage: str
+
+
+def _delivery_diagnostic(delivery: ReplyDelivery) -> _DeliveryDiagnostic:
+    if delivery.delivered:
+        return {"processing_status": "replied", "processing_reason": "delivery_confirmed", "processing_stage": "send"}
+    if 0 < delivery.parts_sent < delivery.parts_total:
+        reason = "delivery_partial"
+    elif delivery.uncertain:
+        reason = "delivery_uncertain"
+    else:
+        reason = "delivery_not_confirmed"
+    return {"processing_status": "failed", "processing_reason": reason, "processing_stage": "send"}
 
 
 @dataclass
@@ -308,6 +351,8 @@ class TurnResult:
     # 她想引用但 id 对不上（被降级为普通消息）。留痕，别让它静默消失。
     quote_dropped: str | None = None
     deferred: bool = False
+    deferred_due_at: datetime | None = None
+    deferred_id: str | None = None
     silent: bool = False
     actions: list[LightInteractionAction] = field(default_factory=list)
     reply_target: ReplyTarget | None = None
@@ -440,6 +485,11 @@ class InboundBridge:
         self._persona_id = persona_id
         self._actor_id = actor_id
         self._runtime_snapshot: RuntimeWindowSnapshot | None = None
+        self.diagnostic_addressed: bool | None = None
+        self.diagnostic_message_id: str | None = None
+        self.diagnostic_turn_id: str | None = None
+        self.diagnostic_wake_source_id: str | None = None
+        self.diagnostic_stage: str = "processing"
 
     async def handle(
         self,
@@ -512,6 +562,8 @@ class InboundBridge:
             return BridgeResult(
                 accepted=False,
                 reason="渠道账号尚未绑定到已证明的自然人，需走绑定流程",
+                processing_status="ignored", processing_reason="identity_not_bound",
+                processing_hard_rule=True,
             )
 
         # 1.5) 名字旁路：把这次看到的**昵称**同步进 `subjects.display_name`。
@@ -634,6 +686,8 @@ class InboundBridge:
             channel_mentioned=envelope.mentions_actor,
             replied_to_actor=replied_to_actor,
         )
+        if is_group:
+            self.diagnostic_addressed = addressed
         observe = self._observe_only and not (
             self._reply_when_addressed and envelope.mentions_actor
         )
@@ -723,11 +777,15 @@ class InboundBridge:
                     await self._remember_platform_message_id(job.source_message_id, envelope)
                 await self._session.commit()
                 return BridgeResult(accepted=True, reason="语音识别已排队", decision="deferred_attention",
-                                    subject_id=subject_id, window_id=window.id, media_evidence_ids=media_ids)
+                                    subject_id=subject_id, window_id=window.id, media_evidence_ids=media_ids,
+                                    processing_status="waiting", processing_reason="asr_queued",
+                                    processing_message_id=job.source_message_id, processing_asr_id=job.id)
             except TranscriptionError as exc:
                 if not readable:
                     return BridgeResult(accepted=False, reason=str(exc), subject_id=subject_id,
-                                        window_id=window.id, media_evidence_ids=media_ids)
+                                        window_id=window.id, media_evidence_ids=media_ids,
+                                        processing_status="failed", processing_reason="asr_failed",
+                                        processing_stage="processing")
                 media_note = media_note or str(exc)
 
         if has_new_audio:
@@ -767,6 +825,8 @@ class InboundBridge:
                         accepted=True, reason="反向唤醒的原消息已撤回或不可用",
                         subject_id=subject_id, window_id=window.id, turn_id=prior_turn,
                         decision="silence", handled_as="ignored",
+                        processing_status="ignored", processing_reason="wake_source_unavailable",
+                        processing_hard_rule=True,
                     )
                 text = earlier.text
                 readable = _MEDIA_MARKERS.sub("", text).strip()
@@ -792,6 +852,7 @@ class InboundBridge:
                     reverse_woke = True
         wake_source = earlier if reverse_woke else None
         if wake_source is not None:
+            self.diagnostic_wake_source_id = wake_source.id
             resume_message_id = wake_source.id
             display_text = wake_source.text
 
@@ -814,7 +875,7 @@ class InboundBridge:
             # 这条消息**落库了**，所以也要记平台 id：撤回时靠它才能找到本地那行。
             # 只在她回复的路径上记是不够的——群里被撤回的多半是她还没接话的那些。
             await self._remember_platform_message_id(pending_row.message_id, envelope)
-            await GroupAttentionScheduler(
+            due_at = await GroupAttentionScheduler(
                 self._session, actor_id=self._actor_id
             ).await_supplement(window.id)
             await self._session.commit()
@@ -831,6 +892,8 @@ class InboundBridge:
                 decision="deferred_attention",
                 media_evidence_ids=media_ids,
                 media_note=media_note,
+                processing_status="waiting", processing_reason="awaiting_mention_text",
+                processing_next_check_at=due_at, processing_message_id=pending_row.message_id,
             )
 
         if not readable:
@@ -838,6 +901,8 @@ class InboundBridge:
                 return BridgeResult(
                     accepted=False,
                     reason="已记录媒体证据，但还没有描述可读（纯媒体暂不建轮次）",
+                    processing_status="ignored", processing_reason="media_without_description",
+                    processing_hard_rule=True,
                     subject_id=subject_id,
                     window_id=window.id,
                     media_evidence_ids=media_ids,
@@ -850,6 +915,8 @@ class InboundBridge:
                 subject_id=subject_id,
                 window_id=window.id,
                 media_note=media_note,
+                processing_status="ignored", processing_reason="no_meaningful_text",
+                processing_hard_rule=True,
             )
 
         from ling.kernel.inbound_intake import (
@@ -899,6 +966,7 @@ class InboundBridge:
                         interest = GroupInterestPlan("ignore", 0, "poke_unavailable")
             if group_id and interest is None:
                 addressed = addressed or bool(jargon_audience and jargon_audience.direct)
+                self.diagnostic_addressed = addressed
                 caps = self._current_capabilities()
                 interest = await plan_group_interest(
                     self._session, window, group_id=group_id, text=current_text, addressed=addressed,
@@ -996,6 +1064,16 @@ class InboundBridge:
                 decision="deferred_attention",
                 media_evidence_ids=media_ids,
                 media_note=media_note,
+                processing_status="waiting",
+                processing_reason=(
+                    "group_observe_only" if observe else
+                    "group_focus_wait" if focused_group else "group_attention_wait"
+                ),
+                processing_setting=(
+                    self._resolved_processing_setting("group_attention_deferred")
+                    if not observe else None
+                ),
+                processing_message_id=observed_row.message_id,
             )
 
         # 3.5) 私聊待看票据：先收下、标未读，交给票据循环到点再一起看。
@@ -1085,6 +1163,18 @@ class InboundBridge:
                 media_evidence_ids=media_ids,
                 media_note=media_note,
                 handled_as="ignored",
+                processing_status="ignored", processing_reason=decision.skip_code,
+                processing_hard_rule=decision.hard,
+                processing_setting=(
+                    self._resolved_processing_setting("rest_may_skip") if decision.skip_code == "resting"
+                    else self._resolved_processing_setting("group_turn_budget")
+                    if decision.skip_code == "group_budget_exceeded"
+                    else self._resolved_processing_setting("private_may_stay_silent")
+                    if decision.skip_code == "model_chose_silence" and not is_group
+                    else self._resolved_processing_setting("group_mention_requires_reply")
+                    if decision.skip_code == "model_chose_silence" and addressed else None
+                ),
+                processing_message_id=msg.message_id,
             )
 
         emit_event(
@@ -1128,6 +1218,7 @@ class InboundBridge:
                 "config_revision": effective.revision,
             },
         )
+        self.diagnostic_turn_id = turn.id
         # 重投（事件认领被释放后 OneBot 重发）时，这一轮可能**已经生成过正文、
         # 也已经发出去几段**。那种情况只续发剩下的段：**不再调一次模型**
         # （二次生成会让同一轮出现两版不同的话，而段级幂等键是按第一版记的），
@@ -1161,6 +1252,7 @@ class InboundBridge:
             attention_state="seen",
             sender_subject_id=subject_id,
         )
+        self.diagnostic_message_id = user_row.message_id
         # 记下"这条入站消息的真实平台 id"：上下文要给模型看 `[msg_id:…]`，
         # 而 `messages` 表只有本地 id。映射写进 `idempotency_keys`
         # （scope=platform_msgid，key=本地消息 id）——不新增表、不改迁移。
@@ -1219,6 +1311,7 @@ class InboundBridge:
         shared_watch = None if control_reply else await self._watch_shared_video(text)
 
         # 5) 跑轮次，收集最终文本
+        self.diagnostic_stage = "generation"
         turn_result = TurnResult(text=control_reply, state="completed") if control_reply else await self._run_turn(
             window_id=window.id,
             subject_id=subject_id,
@@ -1253,12 +1346,21 @@ class InboundBridge:
                 accepted=True, reason="她选择不回复", subject_id=subject_id,
                 window_id=window.id, turn_id=turn.id, decision="silence",
                 media_evidence_ids=media_ids, media_note=media_note, handled_as="ignored",
+                processing_status="ignored", processing_reason="model_chose_silence",
+                processing_hard_rule=False,
             )
         if turn_result.deferred and not turn_result.timed_out:
             return BridgeResult(
                 accepted=True, reason="她选择稍后回复", subject_id=subject_id,
                 window_id=window.id, turn_id=turn.id, decision="deferred_attention",
                 media_evidence_ids=media_ids, media_note=media_note, handled_as="deferred",
+                processing_status="waiting", processing_reason="model_deferred",
+                processing_setting=(
+                    {"key": "onebot_defer_enabled", "source": "window", "value": True}
+                    if window.channel == "onebot" else None
+                ),
+                processing_next_check_at=turn_result.deferred_due_at,
+                processing_defer_id=turn_result.deferred_id,
             )
         if turn_result.timed_out:
             # **生成超时**：不许当作"没有可交付文本"草草收场。
@@ -1270,7 +1372,7 @@ class InboundBridge:
             # 某几段也不会重复。
             reason = describe_timeout(turn_result)
             await self._request_turn_stop(turn.id)
-            await self._record_pending_delivery(
+            pending_id = await self._record_pending_delivery(
                 envelope=envelope,
                 turn_id=turn.id,
                 subject_id=subject_id,
@@ -1306,6 +1408,8 @@ class InboundBridge:
                 # **不许记 replied**：这一轮还没有一个字发出去。
                 handled_as="failed",
                 delivered=False,
+                processing_status="waiting", processing_reason="generation_timeout_pending_delivery",
+                processing_stage="generation", processing_pending_id=pending_id,
             )
         if not reply_text and not turn_result.actions and not (turn_result.expression or {}).get("sticker"):
             # 轮次跑完了却没产出文本：这是"她说不出话"，与"决定不说"不同。
@@ -1366,9 +1470,18 @@ class InboundBridge:
                 media_note=media_note,
                 # 生成出来了、却一个字都没发出去：那条用户消息不能记成"已回复"。
                 handled_as="failed",
+                processing_status="ignored" if turn_result.suppressed else "failed",
+                processing_reason=(
+                    "output_suppressed" if turn_result.suppressed else
+                    code if code in _SAFE_GENERATION_CODES else
+                    "output_filtered" if turn_result.raw_chars else "no_deliverable_output"
+                ),
+                processing_stage="provider" if code in _PROVIDER_FAILURE_CODES else "generation",
+                processing_hard_rule=True if turn_result.suppressed else None,
             )
 
         # 6) 投递（分段顺序发，每段独立 Operation 与回执，可对账）
+        self.diagnostic_stage = "send"
         delivery = await self._deliver(
             envelope=envelope,
             text=reply_text,
@@ -1459,6 +1572,7 @@ class InboundBridge:
             parts_sent=delivery.parts_sent,
             delivery_uncertain=delivery.uncertain,
             retry_sticker=not reply_text and delivery.has_operation,
+            **_delivery_diagnostic(delivery),
         )
 
     # ------------------------------------------------------------ 内部
@@ -1706,6 +1820,7 @@ class InboundBridge:
         """重投时只**续发剩下的段**（已发段由段级幂等跳过）。"""
         from ling.domains.conversation.service import ConversationService
 
+        self.diagnostic_stage = "send"
         delivery = await self._deliver(
             envelope=envelope,
             text=text,
@@ -1757,6 +1872,7 @@ class InboundBridge:
             parts_sent=delivery.parts_sent,
             delivery_uncertain=delivery.uncertain,
             retry_sticker=bool(sticker and delivery.has_operation),
+            **_delivery_diagnostic(delivery),
         )
 
     # ------------------------------------------------------------ 超时收尾
@@ -1781,15 +1897,15 @@ class InboundBridge:
         turn_id: str,
         subject_id: str,
         text_len_readable: int,
-    ) -> None:
-        """落一条"该发但还没发"的投递记录。
+    ) -> str:
+        """落一条"该发但还没发"的投递记录，并返回用于核对的内部操作 id。
 
         为什么必须落库：进程一重启，"还有话没发"这件事在内存里就没了。
         `delivery.pending` 行由周期对账任务捡起来续发（段级幂等保证不重复）。
         """
         from ling.capabilities.delivery import DeliveryService
 
-        await DeliveryService(self._session).record_pending(
+        operation = await DeliveryService(self._session).record_pending(
             connector_id=getattr(self._connector, "connector_id", None),
             actor_id=self._actor_id,
             subject_id=subject_id,
@@ -1803,6 +1919,7 @@ class InboundBridge:
                 f"返回时可见正文 {text_len_readable} 字"
             ),
         )
+        return operation.id
 
     async def _record_followup(
         self,
@@ -2334,6 +2451,16 @@ class InboundBridge:
             decision="deferred_attention",
             media_evidence_ids=media_ids,
             media_note=media_note,
+            processing_status="waiting", processing_reason=f"ticket_{noted.wait_reason}",
+            processing_setting=(
+                {"key": "dialogue.reply_when_available", "source": "global", "value": True}
+                if noted.wait_reason == "busy"
+                else {"key": "dialogue.inbound_merge_enabled", "source": "global", "value": True}
+                if noted.wait_reason == "burst" else None
+            ),
+            processing_next_check_at=noted.due_at, processing_busy_kind=noted.busy_kind,
+            processing_ticket_id=noted.ticket_id, processing_message_id=row.message_id,
+            processing_message_ids=noted.message_ids, processing_observed_at=moment,
         )
 
     async def _ticket_texts(
@@ -2444,12 +2571,14 @@ class InboundBridge:
         conversation = ConversationService(self._session, actor_id=self._actor_id, persona_id=self._persona_id)
         defer_seconds = interest.defer_seconds
         deferred = defer_seconds is not None
+        next_check_at = None
         msg = await conversation.adopt_input(
             resume_message_id, window.id, role="user", text=display_text,
             handled_as=None if deferred else "ignored",
             handled_reason=INTEREST_WATCH_REASON if deferred else interest.reason,
             sender_subject_id=subject_id, attention_state="unseen" if deferred else "seen",
         )
+        self.diagnostic_message_id = msg.message_id
         await self._remember_platform_message_id(msg.message_id, envelope)
         await self._note_continuity_input(window, msg, envelope, subject_id, text)
         await self._enqueue_shared_arrangement(msg, envelope, subject_id, text, quoted_id)
@@ -2459,7 +2588,7 @@ class InboundBridge:
                     id=new_id("idem"), scope=GROUP_INTEREST_SPEAKER_SCOPE,
                     key=msg.message_id, result_ref=envelope.account_ref,
                 ).on_conflict_do_nothing(index_elements=[IdempotencyKey.scope, IdempotencyKey.key]))
-            await GroupAttentionScheduler(self._session, actor_id=self._actor_id).watch_interest(
+            next_check_at = await GroupAttentionScheduler(self._session, actor_id=self._actor_id).watch_interest(
                 window.id, message_id=msg.message_id, delay=defer_seconds,
             )
         if interest.repeat_chain_id:
@@ -2483,6 +2612,7 @@ class InboundBridge:
             elif platform_id and not interest.repeat_text:
                 actions.append(EmojiLikeAction(message_ref=platform_id, emoji_id="👍"))
             if actions or interest.repeat_text:
+                self.diagnostic_stage = "send"
                 delivery = await self._deliver(
                     envelope=envelope, text=interest.repeat_text or "", subject_id=subject_id,
                     actions=actions,
@@ -2491,13 +2621,39 @@ class InboundBridge:
                     await conversation.add_message(window.id, role="actor", text=interest.repeat_text)
                     await self._session.commit()
         record_group_interest(interest, window_id=window.id)
+        delivery_state = _delivery_diagnostic(delivery) if interest.action == "light_react" else None
         return BridgeResult(
             accepted=True, reason=interest.reason, decision=interest.action,
             subject_id=subject_id, window_id=window.id, delivered=delivery.delivered,
             parts_sent=delivery.parts_sent, parts_total=delivery.parts_total,
             media_evidence_ids=media_ids, media_note=media_note,
             handled_as=None if deferred else "ignored",
+            delivery_uncertain=delivery.uncertain,
+            processing_status=(
+                delivery_state["processing_status"] if delivery_state
+                else "waiting" if deferred else "ignored"
+            ),
+            processing_reason=(
+                delivery_state["processing_reason"] if delivery_state
+                else interest.reason
+            ),
+            processing_stage="send" if interest.action == "light_react" else None,
+            processing_next_check_at=next_check_at,
+            processing_hard_rule=True if interest.reason in {
+                "quiet_hours", "group_budget_exceeded", "repeat_already_claimed", "poke_ignored",
+                "poke_unavailable",
+            } else None,
+            processing_setting=(
+                self._resolved_processing_setting("group_turn_budget")
+                if interest.reason == "group_budget_exceeded" else None
+            ),
         )
+
+    def _resolved_processing_setting(self, key: str) -> dict[str, str | bool | int] | None:
+        if self._runtime_snapshot is None:
+            return None
+        field = getattr(self._runtime_snapshot.resolved, key)
+        return {"key": f"dialogue.{key}", "source": field.source, "value": field.value}
 
     async def _decide(
         self,
@@ -2539,6 +2695,8 @@ class InboundBridge:
             has_meaningful_text=bool(text.strip()),
             group_turn_budget=budget,
         )
+        if is_group:
+            self.diagnostic_addressed = ctx.addressed_to_actor or ctx.explicitly_asked
         situation_reader = make_situation_reader(
             self._session,
             actor_id=self._actor_id,
@@ -2710,6 +2868,8 @@ class InboundBridge:
         quote_dropped: str | None = None
         timed_out = False
         deferred = False
+        deferred_due_at: datetime | None = None
+        deferred_id: str | None = None
         silent = False
         while True:
             try:
@@ -2734,6 +2894,13 @@ class InboundBridge:
             data = getattr(event, "data", {}) or {}
             if name == "turn.deferred":
                 deferred = True
+                due_at = data.get("due_at")
+                if isinstance(due_at, str):
+                    with contextlib.suppress(ValueError):
+                        deferred_due_at = datetime.fromisoformat(due_at)
+                delay_id = data.get("delay_id")
+                if isinstance(delay_id, str):
+                    deferred_id = delay_id
                 continue
             if name == "delta":
                 # 记下已流出的部分：超时收场时要用它判断"是不是真的什么都没说"。
@@ -2795,6 +2962,8 @@ class InboundBridge:
             raw_chars=raw_chars,
             timed_out=timed_out,
             deferred=deferred,
+            deferred_due_at=deferred_due_at,
+            deferred_id=deferred_id,
             # 只报字数、不报正文：日志/返回值里不需要把她的话再抄一份。
             partial_chars=len(partial_text),
             quote_dropped=quote_dropped,

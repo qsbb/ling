@@ -69,6 +69,7 @@ class ParsedMessage:
     media_refs: list[str] = field(default_factory=list)
     # 是否 @ 了机器人自己（群聊接话判断的关键线索）
     mentions_self: bool = False
+    has_at_segment: bool = False
     # 引用的消息 id（QQ 的"回复"），用于在群里判断"是不是在跟我说话"
     reply_to_message_id: str | None = None
     forward_ids: list[str] = field(default_factory=list)
@@ -143,6 +144,7 @@ def _handle_segment(
         _append_text(result, str(data.get("text") or ""))
     elif seg_type == "at":
         qq = str(data.get("qq") or "")
+        result.has_at_segment = result.has_at_segment or bool(qq)
         if qq and qq != "all":
             result.mention_ids.append(qq)
         if self_id and qq == str(self_id):
