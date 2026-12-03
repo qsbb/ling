@@ -551,18 +551,25 @@ class QQBotConnector(ChannelConnector):
         if media_refs:
             # 与 OneBot 侧一致的占位标记：让模型知道"这里有个附件"，
             # 同时 bridge 会剥掉标记判断"有没有真话"。
-            markers = "".join(media_marker(_guess_content_type(ref)) for ref in media_refs)
-            parts[0] = InputPart(modality=Modality.text, text=f"{parsed.text}{markers}")
-            attachments = (payload.get("d") or {}).get("attachments") or []
-            for attachment in attachments:
-                if not isinstance(attachment, dict) or attachment.get("url") not in media_refs:
+            markers = []
+            allowed_refs = set(media_refs)
+            for attachment in (payload.get("d") or {}).get("attachments") or []:
+                if not isinstance(attachment, dict):
                     continue
-                ref = attachment["url"]
-                mime = str(attachment.get("content_type") or _guess_content_type(ref))
-                modality = {"audio": Modality.audio, "image": Modality.image,
-                            "video": Modality.video}.get(mime.split("/", 1)[0].lower())
+                ref = attachment.get("url")
+                if not isinstance(ref, str) or ref not in allowed_refs:
+                    continue
+                declared = attachment.get("content_type")
+                mime = declared.split(";", 1)[0].strip().lower() if isinstance(declared, str) else ""
+                # 官方的语音枚举是 voice，CDN 下载路径常常完全没有扩展名。
+                marker = media_marker(mime or _guess_content_type(ref))
+                markers.append(marker)
+                modality = {"[voice]": Modality.audio, "[image]": Modality.image,
+                            "[video]": Modality.video}.get(marker)
                 if modality is not None:
-                    parts.append(InputPart(modality=modality, media_ref=ref, mime_type=mime))
+                    # voice 是分类而非编码，不凭此假定 SILK 或 WAV。
+                    parts.append(InputPart(modality=modality, media_ref=ref, mime_type=mime if "/" in mime else None))
+            parts[0] = InputPart(modality=Modality.text, text=f"{parsed.text}{''.join(markers)}")
 
         return InteractionEnvelope(
             connector_instance=self.instance_id,
