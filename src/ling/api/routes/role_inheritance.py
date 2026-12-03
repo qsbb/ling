@@ -143,6 +143,7 @@ _ERRORS: dict[str, tuple[int, str]] = {
     "source_too_many_parts": (422, "资料过密，请拆成几份再分析"),
     "too_many_candidates": (422, "资料中人物或候选过多，请缩小范围"),
     "invalid_model_response": (422, "模型没有返回完整、有效的结构化结果，未保存任何草稿"),
+    "model_output_truncated": (422, "模型输出在长度限制处截断，未采用不完整结果；可拆小资料后重试"),
     "invalid_model_evidence": (422, "模型证据无法在对应原文中复核，未保存任何草稿"),
     "invalid_model_mapping": (422, "模型返回的人物引用无效"),
     "invalid_review": (422, "编辑内容无效，或含指令、凭据及联系方式"),
@@ -205,6 +206,7 @@ async def _complete(
 ) -> str:
     parts: list[str] = []
     size = 0
+    truncated = False
     stream = cast(AsyncGenerator[tuple[ModelChunk, StreamOutcome], None], route.stream(
         config, profile=profile, messages=[
             ChatMessageIn(role="system", content=system),
@@ -215,6 +217,8 @@ async def _complete(
     try:
         async with asyncio.timeout(45), aclosing(stream):
             async for chunk, _ in stream:
+                if chunk.done and chunk.finish_reason == "length":
+                    truncated = True
                 if chunk.tool_call is not None or chunk.tool_call_complete:
                     raise InheritanceError("invalid_model_response")
                 if chunk.delta:
@@ -226,6 +230,8 @@ async def _complete(
         raise InheritanceError("model_unavailable") from None
     except TimeoutError:
         raise InheritanceError("model_timeout") from None
+    if truncated:
+        raise InheritanceError("model_output_truncated")
     return "".join(parts)
 
 

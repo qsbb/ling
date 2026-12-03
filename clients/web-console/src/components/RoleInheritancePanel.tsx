@@ -359,7 +359,7 @@ export function RoleInheritancePanel({ bases, defaultBase, onCommitted }: Props)
                     ? '第 ' + part.start_line + ' 行第 ' + part.start_column + ' 字 至 第 ' + part.end_line + ' 行第 ' + part.end_column + ' 字'
                     : part.first + ' 至 ' + part.last}：
                   {({ ok: '已分析', budget: '未处理：调用预算', timeout: '超时', invalid: '输出无法核验',
-                    unavailable: '模型不可用' } as Record<string,string>)[part.status] ?? part.status}</p>)}
+                    unavailable: '模型不可用', truncated: '输出达到长度限制，未采用' } as Record<string,string>)[part.status] ?? part.status}</p>)}
               </details>}
               {mixed && reviewed && <div><p>没有默认勾选。可逐条编辑、核对证据，也可按分类选择：</p>
                 {SHELVES.filter((k) => claims.some((c) => SHELF[c.kind] === k)).map((k) =>

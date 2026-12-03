@@ -110,7 +110,7 @@ class Part(StrictModel):
     end_column: int | None = None
     first: str
     last: str
-    status: Literal["ok", "budget", "timeout", "invalid", "unavailable"]
+    status: Literal["ok", "budget", "timeout", "invalid", "unavailable", "truncated"]
 
 
 class Draft(StrictModel):
@@ -303,7 +303,7 @@ async def extract(
     deadline = asyncio.get_running_loop().time() + (180 if mixed else 95)
     last_error = "model_timeout"
     for index, chunk in enumerate(chunks, 1):
-        status: Literal["ok", "budget", "timeout", "invalid", "unavailable"] = "ok"
+        status: Literal["ok", "budget", "timeout", "invalid", "unavailable", "truncated"] = "ok"
         remaining = deadline - asyncio.get_running_loop().time()
         if mixed and index > MAX_PARTS:
             status = "budget"
@@ -321,6 +321,8 @@ async def extract(
                     status = "timeout"
                 elif last_error == "model_unavailable":
                     status = "unavailable"
+                elif last_error == "model_output_truncated":
+                    status = "truncated"
                 else:
                     status = "invalid"
         if mixed:

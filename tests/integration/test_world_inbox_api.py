@@ -189,3 +189,45 @@ async def test_incremental_per_shelf_commit_can_retry_without_losing_other_draft
     assert last["state"] == "withdrawn" and last["draft"] is None
     assert last["published"]["id"] != pending["published"]["id"]
     assert (await client.get(ROOT + "/" + last["published"]["id"] + "/shelves/plot")).json()["worldline"] == draft["id"]
+
+
+async def test_explicit_length_discards_even_parseable_output_and_marks_only_its_segment(logged_in, monkeypatch):
+    client = logged_in.client
+    calls = []
+    finish_by_part = {1: "stop", 2: "length"}
+
+    async def fake(config, *, profile, messages, allow_fallback, tools):
+        assert not allow_fallback and not tools
+        request = json.loads(messages[-1].content)
+        part = request["part"]
+        calls.append(part)
+        span = request["spans"][0]
+        raw = {"people": [], "claims": [{
+            "kind": "world", "text": f"可核对的虚构设定 {part}", "people": [],
+            "awareness": "narrator_only", "strength": "explicit",
+            "evidence": [{"span_id": span["span_id"], "quote": span["text"][0:2]}],
+        }]}
+        yield ModelChunk(delta=json.dumps(raw)), None
+        yield ModelChunk(done=True, finish_reason=finish_by_part[part]), None
+
+    monkeypatch.setattr(logged_in.app.state.router, "stream", fake)
+    base = (await client.post("/v1/personas", json={
+        "display_name": "原角色", "system_prompt": "一个隔离基准人格",
+    })).json()["persona_id"]
+    model = (await client.get(ROOT + "/model")).json()["model_ref"]
+    common = dict(base_persona_id=base, display_name="输出边界测试", model_ref=model)
+    line = "白塔和纸灯是这里的设定"
+    accepted = await client.post(ROOT + "/analyze", json={
+        **common, "source_text": line + "\n" + line * 600,
+    })
+    assert accepted.status_code == 200, accepted.text
+    result = accepted.json()
+    assert calls == [1, 2]
+    assert [part["status"] for part in result["draft"]["parts"]] == ["ok", "truncated"]
+    assert [c["text"] for c in result["draft"]["claims"]] == ["可核对的虚构设定 1"]
+
+    drafts_before = (await client.get(ROOT)).json()["items"]
+    finish_by_part[1] = "length"
+    rejected = await client.post(ROOT + "/analyze", json={**common, "source_text": line})
+    assert rejected.status_code == 422 and rejected.json()["error"]["detail"] == "model_output_truncated"
+    assert (await client.get(ROOT)).json()["items"] == drafts_before
