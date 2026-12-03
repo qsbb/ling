@@ -141,6 +141,9 @@ class NaturalPersonProfile(Base):
     facts_source: Mapped[str | None] = mapped_column(String(16), nullable=True)
     facts: Mapped[dict] = mapped_column(JSON, default=dict)
     actor_view: Mapped[dict] = mapped_column(JSON, default=dict)
+    # Subject's separate opt-in; references, not a second copy of conversation text.
+    organize_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    organized_refs: Mapped[list | None] = mapped_column(JSON(none_as_null=True))
 
 
 class ActorAccount(Base, TimestampMixin):

@@ -1,4 +1,4 @@
-"""Private human-authored dossier; proven Subject identity remains independent."""
+"""Private subject dossier; proven Subject identity remains independent."""
 
 from __future__ import annotations
 
@@ -97,6 +97,7 @@ class ProfileUpdate(ProfileData):
     generation: Annotated[int, Field(ge=0)]
     facts: PersonFacts | None = None
     actor_view: ActorPerspective | None = None
+    auto_organize: bool | None = None
 
 
 def _denied() -> LingError:
@@ -138,7 +139,12 @@ class ProfileService:
         if self.owner:
             state = (await self.session.execute(select(RelationshipState.familiarity, RelationshipState.trust)
                 .where(RelationshipState.actor_id == self.actor, RelationshipState.subject_id == subject_id))).one_or_none()
+        from ling.domains.identity.organizer import project
+
+        enabled = bool(row and row.organize_since and self.viewer == subject_id)
         return {
+            "auto_organize": enabled,
+            "organized": await project(self.session, row, owner=self.owner) if enabled and row else {},
             "subject_id": subject_id, "display_name": subject.display_name, "generation": subject.forget_generation,
             "revision": row.revision if row else 0, "facts_source": source if facts_visible else None,
             "facts_editable": facts_editable, "facts": facts, "actor_view": perspective,
@@ -156,7 +162,9 @@ class ProfileService:
             body.facts.use_in_private_chat or (row and row.facts_source == "self")
         ):
             raise _denied()
-        if body.facts is None and body.actor_view is None:
+        if body.auto_organize is not None and self.viewer != subject_id:
+            raise _denied()
+        if body.facts is None and body.actor_view is None and body.auto_organize is None:
             raise LingError(ErrorCode.invalid_request, "没有要保存的修改", status_code=422)
         if row is None:
             row = NaturalPersonProfile(actor_id=self.actor, subject_id=subject_id, revision=0, facts={}, actor_view={})
@@ -166,6 +174,13 @@ class ProfileService:
             row.facts_source = "self" if self.viewer == subject_id else "owner_note"
         if body.actor_view is not None:
             row.actor_view = body.actor_view.model_dump(mode="json")
+        if body.auto_organize is not None:
+            from ling.infra.models import utcnow
+
+            if not body.auto_organize:
+                row.organize_since, row.organized_refs = None, None
+            elif row.organize_since is None:
+                row.organize_since, row.organized_refs = utcnow(), None
         row.revision += 1
         await self.session.flush()
         return await self.view(subject_id)
