@@ -171,6 +171,7 @@ class AnthropicProvider(ModelUsageTracker):
                         ModelErrorKind.unavailable,
                         f"供应商 {self.provider_id} 限流，请稍后重试",
                         retriable=True,
+                        http_status=response.status_code,
                     )
                 if response.status_code >= 400:
                     body = (await response.aread()).decode("utf-8", "replace")[:400]
@@ -178,6 +179,7 @@ class AnthropicProvider(ModelUsageTracker):
                         ModelErrorKind.error,
                         f"供应商返回 HTTP {response.status_code}: {body}",
                         retriable=response.status_code >= 500,
+                        http_status=response.status_code,
                     )
                 blocks = _ToolBlocks() if use_tools else None
                 stop: str | None = None

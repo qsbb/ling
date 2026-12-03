@@ -181,24 +181,27 @@ class OpenAICompatibleProvider(ModelUsageTracker):
                             ModelErrorKind.unavailable,
                             f"供应商 {self.provider_id} 限流，请稍后重试",
                             retriable=True,
+                            http_status=response.status_code,
                         )
                     if response.status_code >= 400:
-                        # Read at most a bounded error prefix for known codes. Arbitrary error
-                        # bodies can contain credentials and must not be repeated in exceptions.
-                        raw = b""
-                        async for prefix in response.aiter_bytes(chunk_size=16_384):
-                            raw = prefix
-                            break
-                        try:
-                            parsed_error = json.loads(raw)
-                        except (ValueError, UnicodeError):
-                            parsed_error = None
-                        if isinstance(parsed_error, dict):
-                            _raise_known_api_error(parsed_error.get("error"))
+                        if response.status_code < 500 and response.status_code != 408:
+                            # Read at most a bounded error prefix for known codes. Arbitrary error
+                            # bodies can contain credentials and must not be repeated in exceptions.
+                            raw = b""
+                            async for prefix in response.aiter_bytes(chunk_size=16_384):
+                                raw = prefix
+                                break
+                            try:
+                                parsed_error = json.loads(raw)
+                            except (ValueError, UnicodeError):
+                                parsed_error = None
+                            if isinstance(parsed_error, dict):
+                                _raise_known_api_error(parsed_error.get("error"))
                         raise ModelError(
                             ModelErrorKind.error,
                             f"供应商返回 HTTP {response.status_code}",
                             retriable=response.status_code >= 500,
+                            http_status=response.status_code,
                         )
                     async for line in response.aiter_lines():
                         line = line.strip()

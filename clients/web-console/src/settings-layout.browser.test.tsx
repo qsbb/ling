@@ -340,6 +340,10 @@ describe('模型设置 · 单模型测试', () => {
     const button = page.getByRole('button', { name: `测试模型 ${model}` });
     const responseCases = [
       ['inconclusive', false, '本次探测达到输出上限，未收到可见文本', '未能判定 · 本次探测达到输出上限，未收到可见文本'],
+      ['inconclusive', false, '供应商限流（HTTP 429），可稍后手动重试', '未能判定 · 供应商限流（HTTP 429），可稍后手动重试'],
+      ['inconclusive', false, '供应商服务暂时异常（HTTP 503），可稍后手动重试', '未能判定 · 供应商服务暂时异常（HTTP 503），可稍后手动重试'],
+      ['inconclusive', false, '模型探测超时，可稍后手动重试', '未能判定 · 模型探测超时，可稍后手动重试'],
+      ['inconclusive', false, '未能连接供应商或连接中断，可稍后手动重试', '未能判定 · 未能连接供应商或连接中断，可稍后手动重试'],
       ['available', true, '模型已返回文本', '可用 · 125 毫秒'],
       ['unavailable', false, '鉴权失败', '不可用 · 鉴权失败'],
     ] as const;
@@ -353,7 +357,7 @@ describe('模型设置 · 单模型测试', () => {
     });
     for (const [status, , , label] of responseCases) {
       await button.click();
-      const row = page.locator(`.ms-model__probe-result--${status}`);
+      const row = page.locator(`.ms-model__probe-result--${status}`).filter({ hasText: label });
       await row.waitFor();
       expect(await row.textContent()).toBe(label);
       expect(await page.locator('.ms-model__probe-result').count()).toBe(1);

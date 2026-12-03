@@ -39,6 +39,27 @@ from ling.ports.model import (
 logger = logging.getLogger("ling.models.router")
 
 
+def _model_probe_error(exc: ModelError) -> tuple[str, bool]:
+    """Return safe detail and whether this attempt failed to establish availability."""
+    if isinstance(exc, ModelNotFoundError):
+        return ModelNotFoundError.safe_detail, False
+    if exc.kind is ModelErrorKind.auth or exc.http_status in {401, 403}:
+        return "鉴权失败，请检查密钥及模型访问权限", False
+    if exc.kind is ModelErrorKind.missing_secret:
+        return "供应商密钥未配置或无法读取", False
+    if exc.kind is ModelErrorKind.timeout or exc.http_status == 408:
+        return "模型探测超时，可稍后手动重试", True
+    if exc.http_status == 429:
+        return "供应商限流（HTTP 429），可稍后手动重试", True
+    if exc.http_status is not None and 500 <= exc.http_status <= 599:
+        return f"供应商服务暂时异常（HTTP {exc.http_status}），可稍后手动重试", True
+    if exc.kind is ModelErrorKind.unavailable and exc.retriable:
+        return "未能连接供应商或连接中断，可稍后手动重试", True
+    if exc.retriable:
+        return "供应商暂时未能完成请求，可稍后手动重试", True
+    return "供应商返回错误，请检查端点和模型 ID", False
+
+
 @dataclass
 class HealthRecord:
     consecutive_failures: int = 0
@@ -570,17 +591,11 @@ class ModelRouter:
                 latency_ms=int((time.monotonic() - started) * 1000),
             )
         except ModelError as exc:
+            detail, inconclusive = _model_probe_error(exc)
             return ProbeResult(
                 ok=False,
-                detail=(
-                    ModelNotFoundError.safe_detail
-                    if isinstance(exc, ModelNotFoundError)
-                    else {
-                        ModelErrorKind.auth: "鉴权失败，请检查密钥及模型访问权限",
-                        ModelErrorKind.missing_secret: "供应商密钥未配置或无法读取",
-                        ModelErrorKind.error: "供应商返回错误，请检查端点和模型 ID",
-                    }.get(exc.kind, f"模型调用失败（{exc.kind.value}）")
-                ),
+                detail=detail,
+                inconclusive=inconclusive,
                 latency_ms=int((time.monotonic() - started) * 1000),
             )
         except Exception:  # noqa: BLE001
