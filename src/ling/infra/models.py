@@ -2835,7 +2835,7 @@ class AttentionTicketRow(Base, TimestampMixin):
     due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     # 为什么在等：burst（等对方说完）/ busy（她在忙，等她瞄一眼或忙完）
     wait_reason: Mapped[str] = mapped_column(String(16), default="burst")
-    # 忙的类型（resting / focus / rest / errand / asleep），给续跑时的处境说明用
+    # 可向普通对话说明的等待类型（ok:kind）；旧的无来源标签不再讲述。
     busy_kind: Mapped[str | None] = mapped_column(String(16), nullable=True)
     # 她忙完的时刻（已知时）。瞄一眼之后仍在忙、选择先放着，就推到这里。
     free_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

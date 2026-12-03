@@ -32,7 +32,7 @@ from datetime import datetime, timedelta
 
 from sqlalchemy import select
 
-from ling.domains.attention.availability import FREE, SLEEP_RECHECK, Availability, read_availability
+from ling.domains.attention.availability import FREE, SLEEP_RECHECK, Availability
 from ling.domains.attention.tickets import (
     MAX_WAIT,
     ClaimedTicket,
@@ -40,10 +40,12 @@ from ling.domains.attention.tickets import (
     finish,
     postpone,
     retry_later,
+    saved_ordinary_kind,
     wake_busy,
 )
 from ling.infra.db import session_scope
 from ling.infra.models import AttentionTicketRow, Message, utcnow
+from ling.kernel.ticket_availability import current_ticket_availability as _current_availability
 
 __all__ = [
     "POLL_SECONDS",
@@ -115,24 +117,6 @@ def attention_note_for(
     if count > 1:
         return f"对方连着发了 {count} 条，你一起看到了。"
     return ""
-
-
-async def _current_availability(session, actor_id: str) -> Availability:  # noqa: ANN001
-    from ling.domains.presence.service import PresenceService
-
-    try:
-        presence = PresenceService(session, actor_id=actor_id)
-        view = await presence.view()
-        scene = await presence.scene()
-    except Exception as exc:  # noqa: BLE001 - 读不到按有空，不猜她在忙
-        logger.info("有空度读取失败，按有空处理: %s", type(exc).__name__)
-        return FREE
-    return read_availability(
-        presence_availability=view.availability,
-        scene_state=scene.state,
-        scene_activity_id=scene.activity_id,
-        scene_expired=scene.expired,
-    )
 
 
 async def _dialogue_flags(app, window_id: str) -> tuple[bool, bool]:  # noqa: ANN001
@@ -223,7 +207,7 @@ async def _flush(app, claim: ClaimedTicket, *, now: datetime | None = None) -> s
         actor_id = str(row.actor_id)
         first_at = _utc(row.first_at)
         wait_reason = str(row.wait_reason or "")
-        waited_kind = row.busy_kind
+        waited_kind = saved_ordinary_kind(row.busy_kind)
         availability = await _current_availability(session, actor_id)
 
     reply_when_available, rest_may_skip = await _dialogue_flags(app, window_id)
@@ -239,11 +223,11 @@ async def _flush(app, claim: ClaimedTicket, *, now: datetime | None = None) -> s
         async with session_scope() as session:
             await postpone(session, claim.ticket_id, claim.generation,
                            due_at=moment + recheck, now=moment)
-        logger.info("待看票据推迟：她%s ticket=%s", availability.label, claim.ticket_id)
+        logger.info("待看票据推迟 ticket=%s", claim.ticket_id)
         return "postponed"
 
     note = attention_note_for(
-        availability=availability if reply_when_available else FREE,
+        availability=availability.ordinary if reply_when_available else FREE,
         waited_kind=waited_kind,
         first_at=first_at,
         now=moment,
