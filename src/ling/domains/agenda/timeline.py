@@ -3133,14 +3133,14 @@ async def _commit_revision(
         created: list[tuple[ScheduleSegmentRow, SegmentDraft]] = []
         for draft in drafts:
             if draft.calendar_intention_id:
-                intent = intent_rows.get(draft.calendar_intention_id)
-                if intent is None or intent.calendar_selected_day not in (None, row.plan_day):
+                selected_intent = intent_rows.get(draft.calendar_intention_id)
+                if selected_intent is None or selected_intent.calendar_selected_day not in (None, row.plan_day):
                     # Stale cross-day proposal: do not quietly move it elsewhere.
                     continue
-                if intent.calendar_selected_day is None:
-                    intent.calendar_selected_day = row.plan_day
-                    intent.revision += 1
-                    intent.horizon_rev += 1
+                if selected_intent.calendar_selected_day is None:
+                    selected_intent.calendar_selected_day = row.plan_day
+                    selected_intent.revision += 1
+                    selected_intent.horizon_rev += 1
             segment = ScheduleSegmentRow(
                 id=new_id("seg"),
                 plan_id=row.id,

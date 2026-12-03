@@ -157,7 +157,9 @@ def _rule(row: ScheduleRecurrenceRuleRow) -> CalendarEntry:
     )
 
 
-async def _read_month(session: DbSession, actor: str, first: date, timezone: str):
+async def _read_month(
+    session: DbSession, actor: str, first: date, timezone: str,
+) -> tuple[list[CalendarEntry], list[CalendarEntry], dict[date, str], dict[str, list[date]]]:
     until = _next_month(first)
     display_days = _days(first, until - timedelta(days=1))
     windows = {d: plan_day_window(d, timezone) for d in display_days}
@@ -206,32 +208,35 @@ async def _read_month(session: DbSession, actor: str, first: date, timezone: str
             ScheduleRecurrenceExceptionRow.start_minute.is_(None),
         ).order_by(ScheduleRecurrenceExceptionRow.occurrence_day)):
             skipped.setdefault(exception.rule_id, []).append(exception.occurrence_day)
-    for item in await load_occurrences(
+    for occurrence in await load_occurrences(
         session, actor_id=actor, window_start=window_start, window_end=window_end,
     ):
         # Instance identity is its source rule plus original rule-local date.
         put(CalendarEntry(
-            id=item.rule_id, kind="weekly", title=item.title, state="active",
-            revision=item.revision, timezone=next(rule.timezone for rule in rules if rule.id == item.rule_id),
-            date_start=item.occurrence_day, date_end=item.occurrence_day,
-            occurrence_day=item.occurrence_day, start_at=item.start_at, end_at=item.end_at,
-            overridden=item.overridden,
+            id=occurrence.rule_id, kind="weekly", title=occurrence.title, state="active",
+            revision=occurrence.revision,
+            timezone=next(rule.timezone for rule in rules if rule.id == occurrence.rule_id),
+            date_start=occurrence.occurrence_day, date_end=occurrence.occurrence_day,
+            occurrence_day=occurrence.occurrence_day, start_at=occurrence.start_at, end_at=occurrence.end_at,
+            overridden=occurrence.overridden,
         ))
-    timed = sorted(
-        (item for item in entries if item.start_at is not None and item.end_at is not None),
-        key=lambda item: (item.start_at, item.end_at, item.id),
-    )
-    for index, left in enumerate(timed):
-        for right in timed[index + 1:]:
-            if right.start_at >= left.end_at:
+    timed = [
+        (item.start_at, item.end_at, item)
+        for item in entries if item.start_at is not None and item.end_at is not None
+    ]
+    timed.sort(key=lambda value: (value[0], value[1], value[2].id))
+    for index, (_, left_end, left) in enumerate(timed):
+        for right_start, _, right in timed[index + 1:]:
+            if right_start >= left_end:
                 break
             left.conflict = right.conflict = True
-    states = {}
-    for row in await session.scalars(select(DayPlanRow).where(
+    states: dict[date, str] = {}
+    for plan in await session.scalars(select(DayPlanRow).where(
         DayPlanRow.actor_id == actor,
         DayPlanRow.window_start_at < window_end, DayPlanRow.window_end_at > window_start,
     )):
-        states[display_day_for(_utc(row.window_start_at), timezone)] = "pending" if row.calendar_refresh_required else row.state
+        day = display_day_for(_utc(plan.window_start_at), timezone)
+        states[day] = "pending" if plan.calendar_refresh_required else plan.state
     entries.sort(key=lambda item: (item.display_dates[0], item.start_at or window_start, item.kind, item.id))
     return entries, rules, states, skipped
 
@@ -354,8 +359,11 @@ async def write(
                 raise _invalid("已经开始的安排不能改期")
             timezone = row.timezone
             old_sources = (f"agenda_plan:{row.id}",)
-            old = _appointment(row)
-            await _flag(session, actor=actor, first=old.date_start, last=old.date_end, now=now, sources=old_sources, refresh_hard=True, preserve_changed=False)
+            previous_appointment = _appointment(row)
+            await _flag(
+                session, actor=actor, first=previous_appointment.date_start, last=previous_appointment.date_end,
+                now=now, sources=old_sources, refresh_hard=True, preserve_changed=False,
+            )
         elif entry_id is not None:
             raise _not_found()
         if body.date_start != body.date_end:
@@ -463,6 +471,8 @@ async def remove(kind: Literal["intent", "appointment", "weekly"], entry_id: str
     await _authorize(auth, session)
     actor, now = settings.actor_id, datetime.now(UTC)
     await _lock_writes(session, actor)
+    sources: tuple[str, ...]
+    recurrence_weekday: int | None = None
     if kind == "intent":
         item = await session.scalar(select(ScheduleIntentionRow).where(
             ScheduleIntentionRow.id == entry_id, ScheduleIntentionRow.actor_id == actor,
@@ -494,6 +504,7 @@ async def remove(kind: Literal["intent", "appointment", "weekly"], entry_id: str
             raise _not_found()
         _check_revision(rule.revision, revision)
         start, end = rule.effective_start_day, rule.effective_end_day
+        recurrence_weekday = rule.weekday
         today = display_day_for(now, rule.timezone)
         sources = tuple(
             f"recurrence:{rule.id}:{d}" for d in _days(max(start, today), min(end, today + timedelta(days=90)))
@@ -502,5 +513,5 @@ async def remove(kind: Literal["intent", "appointment", "weekly"], entry_id: str
         rule.state, rule.revision = "cancelled", rule.revision + 1
     await session.flush()
     await _flag(session, actor=actor, first=start, last=end, now=now, sources=sources,
-                refresh_hard=kind != "intent", weekday=rule.weekday if kind == "weekly" else None)
+                refresh_hard=kind != "intent", weekday=recurrence_weekday)
     return {"id": entry_id}
