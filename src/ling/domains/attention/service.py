@@ -30,7 +30,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Protocol
@@ -45,10 +45,9 @@ from ling.domains.attention.focused import (
     FOCUSED_SOURCE_TTL,
     FOCUSED_WATCH,
     FocusedChoice,
-    FocusedChooser,
     ReadinessCheck,
 )
-from ling.domains.conversation.service import ConversationService
+from ling.domains.conversation.service import ConversationService, MessageView
 from ling.infra.models import AttentionCursorRow, Message, utcnow
 from ling.ports.channel import GroupJargonAudience
 
@@ -123,6 +122,9 @@ MAX_WINDOWS_PER_TICK = 5
 # 熟不熟。不带发言人就只能用窗口的 subject——那是主人，不是"对谁"。
 Chooser = Callable[..., Awaitable[object]]
 """把「这一批消息」拼成一段文本，交给决策，返回带 .respond/.reason 的对象。"""
+
+
+FocusedChooser = Callable[[Sequence[MessageView], dict[str, str]], Awaitable[FocusedChoice]]
 
 
 class _InterestPlan(Protocol):
@@ -760,7 +762,8 @@ def _narrate_poll(result: PollResult) -> str:
     if result.decision == "reaction_selected":
         return f"看了下，{result.unseen_count} 条新消息，决定用表情接一下"
     if result.decision == "skipped":
-        return "这次还没打开群看消息"
+        when = {"quiet_hours": "现在是免打扰时段", "actor_unavailable": "现在忙或在休息"}.get(result.reason or "")
+        return f"有 {result.unseen_count} 条新消息，这次还没打开群看" + (f"：{when}" if when else "")
     if result.decision == "watch":
         return "扫了一眼，想等群友说完再看"
     if result.decision == "ignored":

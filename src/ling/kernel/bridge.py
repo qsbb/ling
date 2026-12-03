@@ -866,7 +866,7 @@ class InboundBridge:
         poke_banter = False
         focused_group = False
         if onebot and group_id and not observe and command is None and not addressed and not _looks_urgent(text):
-            from ling.domains.attention.focused import focused_mode
+            from ling.kernel.group_focus import focused_mode
 
             if focused_mode(self._settings, window) != "off" and await self._defer_group_attention():
                 focused_group = not await self._names_actor(window, text)
@@ -948,8 +948,8 @@ class InboundBridge:
                 FOCUSED_ACCOUNT_KEY,
                 FOCUSED_OBSERVE_ONLY,
                 FOCUSED_PENDING,
-                focused_mode,
             )
+            from ling.kernel.group_focus import focused_mode
             conversation = ConversationService(
                 self._session, actor_id=self._actor_id, persona_id=self._persona_id
             )

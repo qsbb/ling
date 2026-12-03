@@ -2787,11 +2787,11 @@ async def _focused_reply_source(session, config, window, result):
         FOCUSED_ACCOUNT_KEY,
         FOCUSED_PICKED,
         FOCUSED_SOURCE_TTL,
-        focused_mode,
     )
     from ling.domains.conversation.service import PLATFORM_MESSAGE_ID_SCOPE
     from ling.infra.models import IdempotencyKey, Message, Window
     from ling.kernel.access import check_access
+    from ling.kernel.group_focus import focused_mode
     from ling.kernel.visibility import group_id_from_window_ref
 
     if not await _group_reply_delivery_enabled(config):
@@ -3790,16 +3790,16 @@ async def handle_attention_tick(payload: dict) -> None:
     关键成本事实：这里省的是**决策次数**。"说什么"的生成是另一次调用，
     发生在决定要回之后。把两者混成一个数字会让"省了成本"变成空话。
     """
-    from ling.domains.attention.focused import (
-        focused_mode,
-        make_focused_chooser,
-        make_focused_readiness,
-    )
     from ling.domains.attention.service import (
         GroupAttentionScheduler,
         make_group_chooser,
     )
     from ling.infra.security import SecretBox
+    from ling.kernel.group_focus import (
+        focused_mode,
+        make_focused_chooser,
+        make_focused_readiness,
+    )
     from ling.settings.service import ConfigService
 
     actor_id = get_settings().actor_id

@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 from ling.config import Settings
-from ling.domains.attention.focused import focused_mode, parse_focused_choice
+from ling.kernel.group_focus import focused_mode, parse_focused_choice
 
 
 @pytest.mark.parametrize(("output", "action", "target"), [

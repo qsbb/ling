@@ -896,6 +896,23 @@ class ConversationService:
         await self._session.flush()
         return self._to_view(row)
 
+    async def previously_seen_speakers(
+        self, window_id: str, messages: Sequence[MessageView], *, since: datetime,
+    ) -> set[str]:
+        """Confirmed earlier exposure in this window; never consult another group or DM."""
+        ids = {item.sender_subject_id for item in messages if item.sender_subject_id}
+        if not ids:
+            return set()
+        speakers = await self._session.scalars(select(Message.sender_subject_id).where(
+            Message.window_id == window_id,
+            Message.role == "user", Message.attention_state == "seen",
+            Message.sender_subject_id.in_(ids),
+            Message.retracted_at.is_(None), Message.memory_hidden_at.is_(None),
+            Message.sequence < min(item.sequence for item in messages),
+            Message.created_at >= since,
+        ).distinct())
+        return {speaker for speaker in speakers if speaker}
+
     async def unseen_messages(
         self, window_id: str, *, limit: int = 20, since: datetime | None = None,
         only_reasons: tuple[str, ...] = (), exclude_reasons: tuple[str, ...] = (),
