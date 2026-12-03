@@ -1541,9 +1541,15 @@ class ContextCompiler:
                     text += f"\n{label}：{note}"
             from ling.domains.identity.profile import private_profile_facts
 
-            dossier = await private_profile_facts(
-                self._session, snapshot, window_row, actor_id=self._actor_id, message=user_text,
-            )
+            dossier: dict[str, str | list[str]] = {}
+            try:
+                # Optional profile data must not drop the existing relationship
+                # boundary text. The optional reader isolates its SQL failures.
+                dossier = await private_profile_facts(
+                    self._session, snapshot, window_row, actor_id=self._actor_id, message=user_text,
+                )
+            except Exception as exc:  # noqa: BLE001 - fail closed for the optional projection
+                logger.debug("私聊名片不可用 type=%s", type(exc).__name__)
             if dossier:
                 import json
 
