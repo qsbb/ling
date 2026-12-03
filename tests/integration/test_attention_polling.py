@@ -20,13 +20,14 @@ from types import SimpleNamespace
 import pytest
 
 from ling.domains.attention.service import (
+    INTEREST_WATCH_REASON,
     MAX_BATCH,
     GroupAttentionScheduler,
     build_batch_text,
 )
 from ling.domains.conversation.service import ConversationService
 from ling.infra.db import session_scope
-from ling.infra.models import Message, Window
+from ling.infra.models import AttentionCursorRow, Message, Window
 from tests.integration.conftest import TestEnv
 
 pytestmark = pytest.mark.w0_web
@@ -319,6 +320,30 @@ async def test_cooldown_blocks_second_call(logged_in: TestEnv) -> None:  # noqa:
             window_id, chooser=chooser, now=now + timedelta(seconds=60)
         )
     assert third.llm_calls == 1
+
+
+async def test_shared_watch_reports_deadline_saved_for_first_message(logged_in: TestEnv) -> None:
+    window_id = await _group_window(logged_in, "共同观察")
+    first_id, second_id = await _seed_unseen(window_id, ["第一句", "下一句"])
+    now = datetime.now(UTC)
+    async with session_scope() as session:
+        scheduler = GroupAttentionScheduler(session, actor_id=ACTOR)
+        first = await session.get(Message, first_id)
+        assert first is not None
+        first.handled_reason = INTEREST_WATCH_REASON
+        first_due = await scheduler.watch_interest(window_id, message_id=first_id, delay=5, now=now)
+    async with session_scope() as session:
+        scheduler = GroupAttentionScheduler(session, actor_id=ACTOR)
+        second = await session.get(Message, second_id)
+        assert second is not None
+        second.handled_reason = INTEREST_WATCH_REASON
+        second_due = await scheduler.watch_interest(
+            window_id, message_id=second_id, delay=5, now=now + timedelta(seconds=2),
+        )
+    async with session_scope() as session:
+        cursor = await session.get(AttentionCursorRow, window_id)
+        assert cursor is not None
+        assert first_due == second_due == cursor.next_due_at == now + timedelta(seconds=5)
 
 
 # ---------------------------------------------------------------- 批量文本
