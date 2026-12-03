@@ -921,6 +921,7 @@ export interface LogsListProps {
   kind?: LogKindFilter;
   /** 点击展开区「按此 trace 筛选」时触发：直接串联同一条链路的全部日志。 */
   onFilterTrace?: (traceId: string) => void;
+  onOpenInbound?: (entryId: string) => void;
 }
 
 /** 生成可复制的单条排查摘要（已脱敏，不含任何未脱敏原文）。 */
@@ -955,6 +956,7 @@ export function LogsList({
   showMillis = true,
   kind,
   onFilterTrace,
+  onOpenInbound,
 }: LogsListProps) {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const occurrences = new Map<string, number>();
@@ -985,6 +987,7 @@ export function LogsList({
         const rowKey = `${identity}:${occurrence}`;
         const attrs = entry.attributes;
         const inbound = entry.event_name === 'inbound_received' ? attrs?.attributes as Record<string, unknown> | undefined : undefined;
+        const inboundId = inbound?.inbound_diagnostic_id;
         const light = rowLightInteractions(entry, lightByTurn);
         const lightText = light.length > 0 ? formatLightInteractions(light) : null;
         const blankMessage = !parts.message.trim();
@@ -1046,6 +1049,15 @@ export function LogsList({
                       按此 trace 筛选
                     </button>
                   ) : null}
+                  {onOpenInbound && typeof inboundId === 'string' && /^in_[a-f0-9]{40}$/.test(inboundId) ? (
+                    <button
+                      type="button"
+                      className="button button--small button--ghost"
+                      onClick={() => onOpenInbound(inboundId)}
+                    >
+                      这条消息的处理状态
+                    </button>
+                  ) : null}
                 </div>
                 <dl>
                   <dt>时间</dt><dd>{formatLogTimestampFull(entry.timestamp)}</dd>
@@ -1104,6 +1116,7 @@ export function LogsPage() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [telemetryOpen, setTelemetryOpen] = useState(false);
   const [showInbound, setShowInbound] = useState(false);
+  const [inboundEntryId, setInboundEntryId] = useState<string>();
   const [awayFromBottom, setAwayFromBottom] = useState(false);
   const [view, setView] = useState<LogsView>({ status: 'loading' });
   const [refreshNonce, setRefreshNonce] = useState(0);
@@ -1230,7 +1243,9 @@ export function LogsPage() {
       <LogsHeader
         counts={showInbound ? '' : counts}
         kindHint={showInbound ? '展开消息查看原因、回执和先前阶段。' : describeKindFilter(kind)}
-        subtitle={showInbound ? '每条消息只显示一个当前状态，最新更新的排在最上面。' : undefined}
+        subtitle={showInbound
+          ? inboundEntryId ? '正在查看关联的那条消息。' : '每条消息只显示一个当前状态，最新更新的排在最上面。'
+          : undefined}
         settings={showInbound ? undefined : (
           <div className="logs__head-controls">
             <span
@@ -1264,12 +1279,21 @@ export function LogsPage() {
         <button type="button" className="button button--small button--ghost" aria-pressed={!showInbound} onClick={() => setShowInbound(false)}>
           运行日志
         </button>
-        <button type="button" className="button button--small button--ghost" aria-pressed={showInbound} onClick={() => setShowInbound(true)}>
+        <button type="button" className="button button--small button--ghost" aria-pressed={showInbound} onClick={() => {
+          setInboundEntryId(undefined);
+          setShowInbound(true);
+        }}>
           消息处理状态
         </button>
       </div>
 
-      {showInbound ? <InboundMessageStatus /> : <>
+      {showInbound ? (
+        <InboundMessageStatus
+          key={inboundEntryId ?? 'recent'}
+          entryId={inboundEntryId}
+          onClearSelection={() => setInboundEntryId(undefined)}
+        />
+      ) : <>
       {telemetryOpen ? (
         <div className="logs__telemetry-drawer" data-testid="logs-telemetry-drawer">
           <TurnTelemetryPanel />
@@ -1367,6 +1391,10 @@ export function LogsPage() {
               showLogger={settings.showLogger}
               showMillis={settings.showMillis}
               onFilterTrace={filterByTrace}
+              onOpenInbound={(id) => {
+                setInboundEntryId(id);
+                setShowInbound(true);
+              }}
             />
           )}
         </div>
