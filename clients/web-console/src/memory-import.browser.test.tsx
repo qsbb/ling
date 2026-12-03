@@ -192,7 +192,8 @@ async function open(options: MockOptions = {}) {
     return route.fulfill(apiError('not_found', `${request.method()} ${path}`, 404));
   });
 
-  await page.goto(`${baseUrl}/memory?tab=content`, { waitUntil: 'domcontentloaded' });
+  // The first navigation also compiles the Vite test bundle on a cold runner.
+  await page.goto(`${baseUrl}/memory?tab=content`, { waitUntil: 'domcontentloaded', timeout: 30_000 });
   await page.getByRole('button', { name: '列表', exact: true }).click();
   await page.getByTestId('mem-import-entry').waitFor({ state: 'visible' });
   return { page, reads, imports };
