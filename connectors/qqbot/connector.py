@@ -581,34 +581,55 @@ class QQBotConnector(ChannelConnector):
         )
 
     async def fetch_media(self, media_ref: str) -> tuple[bytes, str]:
-        """下载附件。
+        """仅从已知的腾讯附件 CDN 流式读取；不转发 API 客户端凭据、不跟随跳转。"""
+        from urllib.parse import urlparse
 
-        官方给的是带时效的 https 地址；只接受 https，不做域名白名单猜测——
-        **未核实**附件实际域名（会随产品线变化），因此把"来源可信"这件事
-        交给调用方的存储侧约束，而不是在这里硬编码一个可能过时的列表。
-        """
-        if not media_ref.startswith("https://"):
-            raise ChannelError(
-                ChannelErrorKind.unsupported, "QQ 官方附件只接受 https 地址"
+        from connectors.media_url import host_allowed, port_is_standard
+
+        try:
+            parsed = urlparse(media_ref)
+            approved = (
+                parsed.scheme == "https"
+                and parsed.username is None
+                and parsed.password is None
+                and host_allowed(parsed.hostname or "", {"multimedia.nt.qq.com.cn", "qpic.cn"})
+                and port_is_standard(parsed)
+                and "\\" not in media_ref
+                and not any(ord(ch) < 32 for ch in media_ref)
             )
+        except ValueError:
+            approved = False
+        if not approved:
+            raise ChannelError(ChannelErrorKind.rejected, "QQ 附件仅允许已验证的 HTTPS 媒体域名和标准端口")
+        limit = self._config.media_download_max_bytes
         client, owns = self._client()
         try:
-            response = await client.get(media_ref)
+            # 独立 Request 不继承 client 默认的 Authorization 或 Cookie。
+            response = await client.send(
+                httpx.Request("GET", media_ref, headers={"Accept-Encoding": "identity"}),
+                auth=None, follow_redirects=False, stream=True,
+            )
+            try:
+                if response.status_code != 200:
+                    raise ChannelError(ChannelErrorKind.rejected, f"附件下载 HTTP {response.status_code}")
+                if response.headers.get("content-encoding", "identity").lower() != "identity":
+                    raise ChannelError(ChannelErrorKind.rejected, "QQ 附件不接受额外的传输压缩")
+                declared = response.headers.get("content-length", "")
+                if declared.isascii() and declared.isdecimal() and (len(declared) > 12 or int(declared) > limit):
+                    raise ChannelError(ChannelErrorKind.rejected, "QQ 附件超过下载上限")
+                data = bytearray()
+                async for chunk in response.aiter_bytes():
+                    if len(data) + len(chunk) > limit:
+                        raise ChannelError(ChannelErrorKind.rejected, "QQ 附件超过下载上限")
+                    data.extend(chunk)
+                return bytes(data), response.headers.get("content-type", "application/octet-stream")
+            finally:
+                await response.aclose()
         except httpx.HTTPError as exc:
-            raise ChannelError(
-                ChannelErrorKind.unreachable,
-                f"附件下载失败: {type(exc).__name__}",
-                retriable=True,
-            ) from exc
+            raise ChannelError(ChannelErrorKind.unreachable, f"附件下载失败: {type(exc).__name__}", retriable=True) from exc
         finally:
             if owns:
                 await client.aclose()
-        if response.status_code != 200:
-            raise ChannelError(
-                ChannelErrorKind.rejected,
-                f"附件下载 HTTP {response.status_code}",
-            )
-        return response.content, response.headers.get("content-type", "application/octet-stream")
 
     def render_output(self, text: str, *, modalities: list[Modality]) -> list[str]:
         """按单条上限分片（中文句末标点优先），不截断、不丢字。"""
