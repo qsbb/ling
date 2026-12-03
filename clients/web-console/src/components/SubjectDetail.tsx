@@ -44,7 +44,7 @@ function useDetailSection<K extends SubjectDetailSection>(
     setError(null);
     setPage(null);
     void api.subjectDetails(subjectId, section, null, active.signal)
-      .then(setPage)
+      .then((next) => { if (!active.signal.aborted) setPage(next); })
       .catch((err: unknown) => {
         if (!active.signal.aborted) setError(explainError(err));
       })
@@ -62,6 +62,7 @@ function useDetailSection<K extends SubjectDetailSection>(
     setError(null);
     try {
       const next = await api.subjectDetails(subjectId, section, page.next_cursor, signal);
+      if (signal?.aborted) return;
       setPage((current) => (
         current && current.access === next.access
           ? { ...next, items: [...current.items, ...next.items] }
@@ -83,7 +84,7 @@ function useDetailSection<K extends SubjectDetailSection>(
     }
   };
 
-  return { page, loading, error, loadMore, retry };
+  return { page, loading, error, loadMore, retry, refresh: () => setAttempt((current) => current + 1) };
 }
 
 const INTERACTION_LABELS: Record<string, string> = {
@@ -163,12 +164,14 @@ export interface SubjectDetailProps {
   subjectId: string;
   activeTab?: SubjectDetailTab;
   onOpenMemory?: () => void;
+  onClearMemoryFilter?: () => void;
 }
 
 export function SubjectDetail({
   subjectId,
   activeTab = 'all',
   onOpenMemory,
+  onClearMemoryFilter,
 }: SubjectDetailProps) {
   const showAccounts = activeTab === 'all' || activeTab === 'accounts';
   const showEvents = activeTab === 'all' || activeTab === 'events';
@@ -243,7 +246,7 @@ export function SubjectDetail({
         <section className="identity-detail__section" aria-label="可见记忆">
           <div className="identity-detail__section-head">
             <h3>
-              可见记忆
+              {onClearMemoryFilter ? `自然人筛选：${memories.page?.subject_name || subjectId}` : '可见记忆'}
               {memoryRows.length > 0 ? <span className="identity-detail__count">{memoryRows.length}</span> : null}
             </h3>
             {onOpenMemory ? (
@@ -257,6 +260,11 @@ export function SubjectDetail({
               </button>
             ) : null}
           </div>
+          {onClearMemoryFilter && <div>
+            <p>仅列出明确归属此人的可见记忆，不按姓名或别名搜索正文。</p>
+            <button type="button" className="btn" onClick={onClearMemoryFilter}>清除自然人筛选</button>{' '}
+            <button type="button" className="btn" disabled={memories.loading} onClick={memories.refresh}>刷新相关记忆</button>
+          </div>}
           {memories.page?.access === 'public' ? <p className="page__hint">仅显示公开记忆。</p> : null}
           {memories.page?.access === 'purging' ? (
             <p className="page__hint">记忆正在清理。</p>

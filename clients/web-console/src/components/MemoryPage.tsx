@@ -44,6 +44,7 @@ import {
 import { MemoryFocusLens } from './MemoryFocusLens';
 import { MemoryGraphWorkspace } from './MemoryGraphWorkspace';
 import { MemoryRecallDebugger } from './MemoryRecallDebugger';
+import { SubjectDetail } from './SubjectDetail';
 import { MemoryConflictInbox } from './MemoryConflictInbox';
 import { openSourceSession, SleepReviewSection, sourceSessionHref } from './SleepReview';
 import { PolicyForm, type PolicyField } from './PolicyForm';
@@ -3391,7 +3392,11 @@ export function MemoryPage({
   forcedTab?: MemoryTab;
 } = {}): React.ReactElement {
   const href = useLocationHref();
-  const tab = forcedTab ?? memoryTabFromHref(href);
+  // Presence (including an invalid/empty ID) must never fall back to the full library.
+  const subjects = new URLSearchParams(href.split('?')[1] ?? '').getAll('subject');
+  const scoped = subjects.length > 0;
+  const subjectId = subjects.length === 1 && /^[a-zA-Z0-9_-]{1,64}$/.test(subjects[0] ?? '') ? subjects[0] : null;
+  const tab = scoped ? 'content' : forcedTab ?? memoryTabFromHref(href);
   const [graphVisited, setGraphVisited] = useState(tab === 'graph');
 
   useEffect(() => {
@@ -3456,9 +3461,16 @@ export function MemoryPage({
         ) : null}
       </div>
       <div hidden={tab === 'settings' || tab === 'graph' || tab === 'debug' || tab === 'conflicts'}>
-        <MemoryContent tab={tab} />
+        {scoped ? (
+          subjectId ? <section className="panel mem-tab-narrow" aria-label="相关记忆">
+            <SubjectDetail key={`${user?.subject_id ?? ''}:${subjectId}`} subjectId={subjectId}
+              activeTab="memories" onClearMemoryFilter={() => navigate(memoryTabHref('content'))} />
+          </section> : <div role="alert" className="panel">无效的自然人筛选。
+            <button type="button" className="btn" onClick={() => navigate(memoryTabHref('content'))}>清除自然人筛选</button>
+          </div>
+        ) : <MemoryContent tab={tab} />}
       </div>
-      {graphVisited ? (
+      {!scoped && graphVisited ? (
         <div hidden={tab !== 'graph'}>
           <MemoryGraphWorkspace user={user} active={tab === 'graph'} />
         </div>
