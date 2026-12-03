@@ -1,5 +1,6 @@
 import type { NaturalPersonProfile, NaturalPersonUpdate } from "./person-profile";
 import type { PracticeProposal, PracticeRecord } from "./privatePractice";
+import type { OrdinaryWorldbook, WorldbookChange } from "./worldbook-chat";
 import type { CalendarEntry, CalendarWrite, LifeCalendar } from "./life-calendar-types";
 /**
  * ling API v1 客户端。
@@ -760,6 +761,13 @@ export const api = {
   setOnebotDeferred(sessionId: string, enabled: boolean): Promise<OneBotDeferredSetting> {
     return request(`/v1/sessions/${encodeURIComponent(sessionId)}/onebot-deferred`,
       jsonInit('PUT', { enabled }));
+  },
+  ordinaryWorldbook(sessionId: string, signal?: AbortSignal): Promise<OrdinaryWorldbook> {
+    return request<OrdinaryWorldbook>(`/v1/sessions/${encodeURIComponent(sessionId)}/worldbook`,
+      { signal, cache: 'no-store' });
+  },
+  changeOrdinaryWorldbook(sessionId: string, body: WorldbookChange): Promise<{ revision: number }> {
+    return request(`/v1/sessions/${encodeURIComponent(sessionId)}/worldbook`, jsonInit('PUT', body));
   },
   windowOriginBinding(sessionId: string): Promise<WindowOriginBindingOptions> {
     return request(`/v1/sessions/${encodeURIComponent(sessionId)}/origin-binding`);

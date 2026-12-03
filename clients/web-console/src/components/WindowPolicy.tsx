@@ -1,3 +1,4 @@
+import { WorldbookScope } from './WorldbookScope';
 import { useEffect, useState } from 'react';
 import '../window-policy.css';
 import {
@@ -471,7 +472,7 @@ function GroupReplyLimit({ sessionId, initial, onSaved }: {
   );
 }
 
-export function WindowPolicy({ sessionId, onClose, accessTarget, groupReplyLimit, onGroupReplyLimitSaved, onebotDeferred = false }: {
+export function WindowPolicy({ sessionId, onClose, accessTarget, groupReplyLimit, onGroupReplyLimitSaved, onebotDeferred = false, allowWorldbook = false }: {
   sessionId: string;
   onClose: () => void;
   accessTarget?: AccessTarget;
@@ -479,6 +480,7 @@ export function WindowPolicy({ sessionId, onClose, accessTarget, groupReplyLimit
   onGroupReplyLimitSaved?: () => void;
   /** 只有 OneBot 私聊有这个设置；其他会话服务端一律 422，这里也就不挂载。 */
   onebotDeferred?: boolean;
+  allowWorldbook?: boolean;
 }) {
   const [policy, setPolicy] = useState<WindowDialoguePolicy | null>(null);
   const [selections, setSelections] = useState(EMPTY_SELECTIONS);
@@ -566,6 +568,8 @@ export function WindowPolicy({ sessionId, onClose, accessTarget, groupReplyLimit
       {groupReplyLimit !== undefined
         ? <GroupReplyLimit sessionId={sessionId} initial={groupReplyLimit} onSaved={onGroupReplyLimitSaved} />
         : null}
+      {allowWorldbook && <WorldbookScope key={sessionId} sessionId={sessionId}
+        personaKey={policy ? JSON.stringify(fieldState(policy, 'persona_id')) : ''} />}
       {onebotDeferred ? <OneBotDeferred key={sessionId} sessionId={sessionId} /> : null}
       {policy ? (
         <>

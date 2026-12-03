@@ -59,6 +59,7 @@ function SessionSettingsPanel({
   sessionId,
   groupReplyLimit,
   onebotDeferred,
+  allowWorldbook,
   accessTarget,
   onGroupReplyLimitSaved,
   onClose,
@@ -67,6 +68,7 @@ function SessionSettingsPanel({
   sessionId: string;
   groupReplyLimit: number | null | undefined;
   onebotDeferred: boolean;
+  allowWorldbook: boolean;
   accessTarget: { kind: 'group' | 'private'; id: string } | undefined;
   onGroupReplyLimitSaved: () => void;
   onClose: () => void;
@@ -110,6 +112,7 @@ function SessionSettingsPanel({
           sessionId={sessionId}
           groupReplyLimit={groupReplyLimit}
           onebotDeferred={onebotDeferred}
+          allowWorldbook={allowWorldbook}
           onGroupReplyLimitSaved={onGroupReplyLimitSaved}
           accessTarget={accessTarget}
           onClose={onClose}
@@ -528,6 +531,7 @@ export function ChatPage({
             sessionId={session.session_id}
             groupReplyLimit={heading?.kind === 'group' ? session.group_reply_max_parts ?? null : undefined}
             onebotDeferred={!session.archived && supportsOneBotDeferred(session)}
+            allowWorldbook={session.channel === 'web' && heading?.kind !== 'group'}
             accessTarget={(heading?.kind === 'group' || heading?.kind === 'private') && session.peer_id
               ? { kind: heading.kind, id: session.peer_id }
               : undefined}
