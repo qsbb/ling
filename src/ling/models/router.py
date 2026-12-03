@@ -14,6 +14,7 @@ import logging
 import time
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
+from typing import Literal
 
 from ling.models.quota import TokenQuotaStore, estimate_tokens_for
 from ling.models.registry import ProviderRegistry, UnknownProviderError
@@ -69,6 +70,15 @@ class StreamOutcome:
     usage: Usage | None = None
     ttft_ms: float = 0.0
     latency_ms: float = 0.0
+
+    @property
+    def no_output_reason(self) -> Literal["output_limit", "empty", "missing_finish"] | None:
+        """Classify an exhausted stream, not the role's decision to stay silent."""
+        if self.error is not None or self.text.strip() or self.tool_call_proposed:
+            return None
+        if self.finish_reason in {"length", "max_tokens", "max_output_tokens"}:
+            return "output_limit"
+        return "empty" if self.finish_reason else "missing_finish"
 
 
 class ModelRouter:
@@ -368,6 +378,18 @@ class ModelRouter:
                     if chunk.done:
                         outcome.finish_reason = chunk.finish_reason
                     yield chunk, outcome
+                no_output = outcome.no_output_reason
+                if no_output is not None:
+                    # Only the code and configured limit: do not log prompts,
+                    # private reasoning, provider body, or emitted content.
+                    logger.warning(
+                        "模型流无可见输出 provider=%s model=%s profile=%s code=%s max_output=%s",
+                        target.provider_id,
+                        target.model_id,
+                        profile,
+                        no_output,
+                        request.max_tokens,
+                    )
                 health.consecutive_failures = 0
                 health.last_latency_ms = int((time.monotonic() - started) * 1000)
                 health.last_error = None
@@ -516,16 +538,22 @@ class ModelRouter:
         started = time.monotonic()
         try:
             async for chunk in stream:
-                if chunk.delta:
+                if chunk.delta.strip():
                     return ProbeResult(
                         ok=True,
                         detail="模型已返回文本",
                         latency_ms=int((time.monotonic() - started) * 1000),
                     )
                 if chunk.done:
+                    outcome = StreamOutcome(finish_reason=chunk.finish_reason)
+                    detail = (
+                        "探测达到输出上限，未收到可见文本；这不代表模型不可用"
+                        if outcome.no_output_reason == "output_limit"
+                        else "模型请求完成，但没有返回文本"
+                    )
                     return ProbeResult(
                         ok=False,
-                        detail="模型请求完成，但没有返回文本",
+                        detail=detail,
                         latency_ms=int((time.monotonic() - started) * 1000),
                     )
             return ProbeResult(
