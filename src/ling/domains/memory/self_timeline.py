@@ -223,9 +223,11 @@ class SelfTimelineService:
 
     async def library_records(
         self, *, allow_actor_private: bool, since: datetime | None = None,
-        experience_id: str | None = None,
+        experience_id: str | None = None, limit: int | None = None,
     ) -> list[tuple[SelfExperienceRow, ActivityRow]]:
-        """Check the current activity before exposing a self-experience."""
+        """Check activity evidence; a limited preview pages until it has enough visible rows."""
+        if limit is not None and limit <= 0:
+            return []
         allowed = {"public", "actor_private"} if allow_actor_private else {"public"}
         receipt_id = ActivityRow.checkpoint["desktop_task_id"].as_string()
         verified_task = select(DesktopTaskRow.id).where(
@@ -243,24 +245,68 @@ class SelfTimelineService:
                 ActivityRow.origin == "tool_receipt", ActivityRow.visibility == "subject_private",
                 verified_task,
             ))
-        query = (
-            select(SelfExperienceRow, ActivityRow)
-            .join(ActivityRow, SelfExperienceRow.dedupe_key == func.concat("activity:", ActivityRow.id))
-            .where(
-                SelfExperienceRow.actor_id == self._actor_id,
-                ActivityRow.actor_id == self._actor_id,
-                SelfExperienceRow.archived_at.is_(None),
-                SelfExperienceRow.visibility.in_(allowed),
-                visible_activity,
-                or_(ActivityRow.origin != "tool_receipt", receipt_id.is_(None), verified_task),
-            )
-            .order_by(SelfExperienceRow.occurred_at.desc(), SelfExperienceRow.id.desc())
-        )
+        experience_filter = [
+            SelfExperienceRow.actor_id == self._actor_id,
+            SelfExperienceRow.archived_at.is_(None),
+            SelfExperienceRow.visibility.in_(allowed),
+        ]
         if since is not None:
-            query = query.where(SelfExperienceRow.occurred_at >= since)
+            experience_filter.append(SelfExperienceRow.occurred_at >= since)
         if experience_id is not None:
-            query = query.where(SelfExperienceRow.id == experience_id)
-        rows = (await self._session.execute(query)).all()
+            experience_filter.append(SelfExperienceRow.id == experience_id)
+        activity_filter = [
+            ActivityRow.actor_id == self._actor_id,
+            visible_activity,
+            or_(ActivityRow.origin != "tool_receipt", receipt_id.is_(None), verified_task),
+        ]
+        order_by = (SelfExperienceRow.occurred_at.desc(), SelfExperienceRow.id.desc())
+        if limit is None:
+            query = (
+                select(SelfExperienceRow, ActivityRow)
+                .join(ActivityRow, SelfExperienceRow.dedupe_key == func.concat("activity:", ActivityRow.id))
+                .where(*experience_filter, *activity_filter)
+                .order_by(*order_by)
+            )
+            rows = (await self._session.execute(query)).all()
+            return await self._verify_library_rows([(experience, activity) for experience, activity in rows])
+
+        # Page experience IDs BEFORE joining evidence. LIMIT after a join can
+        # still let PostgreSQL plan work proportional to all historical activities.
+        # The follow-up activity lookup gets only up to *batch_size* indexed IDs.
+        batch_size = max(24, min(limit * 4, 256))
+        accepted: list[tuple[SelfExperienceRow, ActivityRow]] = []
+        experience_query = select(SelfExperienceRow).where(
+            *experience_filter, SelfExperienceRow.dedupe_key.like("activity:%"),
+        ).order_by(*order_by)
+        page_query = experience_query
+        while True:
+            page = list(await self._session.scalars(page_query.limit(batch_size)))
+            if not page:
+                return accepted[:limit]
+            ids = {row.dedupe_key.removeprefix("activity:") for row in page}
+            activities = {activity.id: activity for activity in await self._session.scalars(
+                select(ActivityRow).where(ActivityRow.id.in_(ids), *activity_filter)
+            )}
+            accepted.extend(await self._verify_library_rows([
+                (row, activity) for row in page
+                if (activity := activities.get(row.dedupe_key.removeprefix("activity:"))) is not None
+            ]))
+            # Candidates still need evidence/access validation; do not let a full
+            # page of old or inaccessible candidates displace older viable rows.
+            if len(accepted) >= limit or len(page) < batch_size:
+                return accepted[:limit]
+            tail = page[-1]
+            page_query = experience_query.where(or_(
+                SelfExperienceRow.occurred_at < tail.occurred_at,
+                and_(
+                    SelfExperienceRow.occurred_at == tail.occurred_at,
+                    SelfExperienceRow.id < tail.id,
+                ),
+            ))
+
+    async def _verify_library_rows(
+        self, rows: list[tuple[SelfExperienceRow, ActivityRow]],
+    ) -> list[tuple[SelfExperienceRow, ActivityRow]]:
         candidates = [
             (experience, activity)
             for experience, activity in rows

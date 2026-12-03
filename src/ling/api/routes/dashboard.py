@@ -38,9 +38,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import time
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Request
 
@@ -49,6 +48,7 @@ from ling.api.routes.life_timeline import (
     INTENT_HORIZON_LIMIT,
     OUTLINE_MAX_ITEMS,
     TEASER_MAX_ITEMS,
+    ActorDayView,
     intent_horizon,
     intent_teaser_items,
     load_actor_day,
@@ -80,7 +80,7 @@ from ling.domains.goals.service import GoalsService
 from ling.domains.memory.purge import has_open_purge
 from ling.domains.memory.self_timeline import SelfTimelineService
 from ling.domains.memory.service import MemoryService
-from ling.domains.phone.service import PhoneService, ScheduleNow, schedule_dependency
+from ling.domains.phone.service import PhoneService, schedule_dependency
 from ling.domains.presence.service import PresenceService
 from ling.domains.proactive.service import ProactivityService
 from ling.domains.relationship.service import RelationshipService
@@ -128,55 +128,6 @@ def _degraded_connectivity_channels() -> list[dict[str, Any]]:
     ]
 
 
-async def _schedule_dependency(
-    session: Any,
-    *,
-    actor_id: str,
-    settings: Any,
-    actor_timezone: str | None = None,
-    cached_actor_day: Any | None = None,
-    cached_actor_day_elapsed: float | None = None,
-    moment: datetime | None = None,
-) -> DependencyValue[ScheduleNow]:
-    """在**有界预算**内读一次日程，折成回退契约的输入。
-
-    为什么要有界：这一段挂在首屏（以及"下次什么时候看手机"）。日程可能因为
-    生成/查询变慢，而"她什么时候看手机"是轻量信息——不能因为上游慢就整页
-    卡住。超时按 `unavailable` 回退到本域默认值（见 `domains/fallback.py`）。
-    """
-    now = moment or datetime.now(UTC)
-    if cached_actor_day is not None:
-        if (
-            cached_actor_day_elapsed is not None
-            and cached_actor_day_elapsed > SCHEDULE_READ_BUDGET_SECONDS
-        ):
-            return DependencyValue(
-                state=DependencyState.unavailable,
-                upstream="schedule",
-                reason=f"timeout>{SCHEDULE_READ_BUDGET_SECONDS:.2f}s",
-            )
-        return schedule_dependency(cached_actor_day, now=now)
-
-    if actor_timezone is None:
-        actor_timezone, _source = await resolve_actor_timezone(
-            session, env=getattr(settings, "user_timezone", None)
-        )
-
-    async def _read() -> object:
-        return await load_actor_day(
-            session, actor_id=actor_id, now=now, actor_timezone=actor_timezone
-        )
-
-    read = await read_within_budget(
-        _read(), upstream="schedule", budget=SCHEDULE_READ_BUDGET_SECONDS
-    )
-    if read.state is not DependencyState.ready:
-        return DependencyValue(
-            state=read.state, upstream="schedule", reason=read.reason
-        )
-    return schedule_dependency(read.value, now=now)
-
-
 def _fallback_payload(notice: dict[str, object]) -> dict[str, object]:
     """用契约模型把标记定型（形状只有一份，测试也照着它断言）。"""
     return FallbackNotice.model_validate(notice).model_dump(mode="json")
@@ -221,6 +172,7 @@ async def get_dashboard(
     session: DbSession,
     settings: SettingsDep,
     config: ConfigDep,
+    scope: Literal["all", "core", "details"] = "all",
 ) -> dict:
     actor_id = settings.actor_id
     subject_id = auth.user.subject_id
@@ -241,9 +193,7 @@ async def get_dashboard(
     # 请求级共享查询缓存：同一轮总览里多个片段共用的查询只打一次库，
     # 同时保留惰性求值，让各片段继续享有 `_guard` 的故障隔离（单块失败不拖垮整页）。
     cached_actor_timezone: str | None = None
-    cached_actor_day_loaded = False
-    cached_actor_day: Any = None
-    cached_actor_day_elapsed: float | None = None
+    cached_actor_day: DependencyValue[ActorDayView] | None = None
     cached_actor_day_moment: datetime | None = None
     cached_purge_open: bool | None = None
     cached_owner_subject_loaded = False
@@ -257,20 +207,23 @@ async def get_dashboard(
             )
         return cached_actor_timezone
 
-    async def get_actor_day(moment: datetime) -> tuple[Any, float]:
-        nonlocal cached_actor_day_loaded, cached_actor_day
-        nonlocal cached_actor_day_elapsed, cached_actor_day_moment
-        if not cached_actor_day_loaded:
+    async def get_actor_day(moment: datetime) -> DependencyValue[ActorDayView]:
+        # Share the bounded result (including timeout) across the outline and phone
+        # cards. A post-hoc duration check cannot release the HTTP response.
+        nonlocal cached_actor_day, cached_actor_day_moment
+        if cached_actor_day is None:
             actor_timezone = await get_actor_timezone()
-            started = time.monotonic()
-            view = await load_actor_day(
-                session, actor_id=actor_id, now=moment, actor_timezone=actor_timezone
-            )
-            cached_actor_day = view
-            cached_actor_day_elapsed = time.monotonic() - started
             cached_actor_day_moment = moment
-            cached_actor_day_loaded = True
-        return cached_actor_day, cached_actor_day_elapsed or 0.0
+            cached_actor_day = await read_within_budget(
+                load_actor_day(session, actor_id=actor_id, now=moment, actor_timezone=actor_timezone),
+                upstream="schedule",
+                budget=SCHEDULE_READ_BUDGET_SECONDS,
+            )
+            if cached_actor_day.state is not DependencyState.ready:
+                # SQL cancellation or failure may leave the shared transaction aborted.
+                await session.rollback()
+                logger.info("仪表盘日程读取降级：%s", cached_actor_day.reason)
+        return cached_actor_day
 
     async def get_purge_open() -> bool:
         nonlocal cached_purge_open
@@ -526,7 +479,10 @@ async def get_dashboard(
         """
         moment = datetime.now(UTC)
         actor_timezone = await get_actor_timezone()
-        view, _elapsed = await get_actor_day(moment)
+        read = await get_actor_day(moment)
+        view = read.value
+        if read.state is not DependencyState.ready or view is None:
+            return _section(SECTION_UNAVAILABLE)
         is_owner = viewer_is_owner(
             role=auth.user.role, subject_id=auth.user.subject_id,
             owner_subject=await get_owner_subject(),
@@ -594,6 +550,7 @@ async def get_dashboard(
         service = SelfTimelineService(session, actor_id=actor_id)
         events = await service.library_records(
             allow_actor_private=allow_actor_private, since=datetime.now(UTC) - timedelta(days=3),
+            limit=5,
         )
         if not events:
             return _section(SECTION_EMPTY)
@@ -608,7 +565,7 @@ async def get_dashboard(
                         "origin": e.origin,
                         "occurred_at": e.occurred_at.isoformat(),
                     }
-                    for e, _ in events[:5]
+                    for e, _ in events
                 ]
             },
         )
@@ -664,20 +621,14 @@ async def get_dashboard(
         # 「下次什么时候看手机」由日程决定（在忙拉长、睡着不排）。日程是**上游**：
         # 还没生成 / 生成失败 / 读不到时，用本域自己的默认节奏跑这一次，
         # 并在 `fallback` 里说清"这次用了默认值，因为……"。见 `domains/fallback.py`。
-        actor_timezone = await get_actor_timezone()
-        interval = PhoneService(
-            session, actor_id=actor_id
-        ).interval_from_schedule(
-            await _schedule_dependency(
-                session,
-                actor_id=actor_id,
-                settings=settings,
-                actor_timezone=actor_timezone,
-                cached_actor_day=cached_actor_day if cached_actor_day_loaded else None,
-                cached_actor_day_elapsed=cached_actor_day_elapsed,
-                moment=cached_actor_day_moment,
+        moment = cached_actor_day_moment or datetime.now(UTC)
+        schedule = await get_actor_day(moment)
+        dependency = schedule_dependency(schedule.value, now=moment)
+        if schedule.state is not DependencyState.ready:
+            dependency = DependencyValue(
+                state=schedule.state, upstream="schedule", reason=schedule.reason,
             )
-        )
+        interval = PhoneService(session, actor_id=actor_id).interval_from_schedule(dependency)
         fallback = _fallback_payload(interval.notice())
         never_looked = (
             view.last_looked_at is None
@@ -778,21 +729,27 @@ async def get_dashboard(
             data["activity_id"] = holder.get("activity_id")
         return _section(SECTION_OK, data)
 
+    # Keep the existing full contract for older clients. Core does not even
+    # construct coroutines for recent records, relationship state or diagnostics.
+    readers = (
+        ("activity", activity, "core"),
+        ("affect", affect, "core"),
+        ("proactive", proactive, "details"),
+        ("memories", memories, "details"),
+        ("relationship", relationship, "details"),
+        ("connectivity", connectivity, "details"),
+        ("presence", presence, "core"),
+        ("agenda", agenda, "core"),
+        ("today_outline", today_outline, "core"),
+        ("intent_teaser", intent_teaser, "core"),
+        ("timeline", timeline, "details"),
+        ("phone", phone, "core"),
+        ("media", media, "core"),
+    )
     sections = {
-        "activity": await _guard("activity", activity(), session),
-        "affect": await _guard("affect", affect(), session),
-        "proactive": await _guard("proactive", proactive(), session),
-        "memories": await _guard("memories", memories(), session),
-        "relationship": await _guard("relationship", relationship(), session),
-        "connectivity": await _guard("connectivity", connectivity(), session),
-        "presence": await _guard("presence", presence(), session),
-        "agenda": await _guard("agenda", agenda(), session),
-        # 新增两块与 agenda 并列：旧 agenda 的"最多几件小事"语义一点不改。
-        "today_outline": await _guard("today_outline", today_outline(), session),
-        "intent_teaser": await _guard("intent_teaser", intent_teaser(), session),
-        "timeline": await _guard("timeline", timeline(), session),
-        "phone": await _guard("phone", phone(), session),
-        "media": await _guard("media", media(), session),
+        name: await _guard(name, read(), session)
+        for name, read, group in readers
+        if scope == "all" or scope == group
     }
 
     return {
@@ -803,4 +760,5 @@ async def get_dashboard(
         # "今天"就按它算，用户有权知道它从哪来（分不清时就以为是自己的设置）。
         "timezone_source": timezone_source.value,
         "sections": sections,
+        **({"scope": scope} if scope != "all" else {}),
     }

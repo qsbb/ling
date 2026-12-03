@@ -2086,6 +2086,14 @@ export interface DashboardResponse {
   };
 }
 
+/** Only an explicitly requested scope may omit the other section group. */
+export type DashboardScope = 'core' | 'details';
+export type DashboardPayload = Omit<DashboardResponse, 'sections'> & {
+  scope?: DashboardScope;
+  sections: Partial<DashboardResponse['sections']>;
+};
+
+
 /* ------------------------------------------------------------ 运行日志 */
 
 /**

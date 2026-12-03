@@ -13,11 +13,11 @@
  * 3. **候选不等于已发送**。主动联系那块要同时给出"有几条候选""能不能发
  *    "和"为什么不能发"，不能只显示一句"她想找你"。
  */
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api';
 import { explainError, type ExplainedError } from '../errors';
 import type {
-  DashboardResponse,
+  DashboardPayload,
   DashboardSection,
   FallbackNotice,
   IntentTeaserOut,
@@ -180,7 +180,8 @@ export const CARD_LIST_PREVIEW = 3;
 
 export interface CardProps {
   title: string;
-  section: DashboardSection;
+  section?: DashboardSection;
+  loading?: boolean;
   span?: CardSpan;
   /**
    * 锚点目标。
@@ -223,6 +224,7 @@ export interface CardProps {
 export function Card({
   title,
   section,
+  loading = false,
   span = 6,
   id,
   badge,
@@ -231,7 +233,7 @@ export function Card({
   renderWhenEmpty,
   children,
 }: CardProps) {
-  const status = section?.status ?? 'unavailable';
+  const status = section?.status ?? (loading ? 'loading' : 'unavailable');
   return (
     <section
       className={`dash-card dash-card--span${span}`}
@@ -247,7 +249,7 @@ export function Card({
             `as_of`；不给时间人就没法判断这句"没有内容"是什么时候的结论。
             只有 `unavailable`（查询失败）不标时间——那本来就没有可信时刻。
           */}
-          {status === 'ok' || status === 'empty' ? <span>更新于 {formatClock(section.as_of)}</span> : null}
+          {status === 'ok' || status === 'empty' ? <span>更新于 {formatClock(section?.as_of ?? '')}</span> : null}
           {action ? (
             <button type="button" className="dash-card__action" onClick={action.onClick}>
               {action.label}
@@ -256,7 +258,9 @@ export function Card({
         </div>
       </header>
       <div className="dash-card__body">
-        {status === 'unavailable' ? (
+        {status === 'loading' ? (
+          <p className="dash-card__muted" role="status">正在读取这块数据…</p>
+        ) : status === 'unavailable' ? (
           /*
            * 分段级"读不到"必须和"确实没有"（`empty`）长得不一样：
            * 前者是故障、后者是事实。整页失败用 `.dash-error` 告警面板，
@@ -274,7 +278,7 @@ export function Card({
         ) : status === 'empty' && !renderWhenEmpty ? (
           <p className="dash-card__muted">{emptyText(title)}</p>
         ) : (
-          children((section.data as Record<string, unknown>) ?? {})
+          children((section?.data as Record<string, unknown>) ?? {})
         )}
       </div>
     </section>
@@ -826,12 +830,14 @@ export function DashboardBody({
   onOpenChat,
   onOpenSettings,
   onRetry,
+  loadingDetails = false,
 }: {
-  data: DashboardResponse;
+  data: DashboardPayload;
   onOpenNow: () => void;
   onOpenChat: () => void;
   onOpenSettings: () => void;
   onRetry: () => void;
+  loadingDetails?: boolean;
 }) {
   const s = data.sections;
   const outline: DashboardSection = s.today_outline ?? MISSING_SECTION;
@@ -975,7 +981,7 @@ export function DashboardBody({
         不能发），用一句"没有待处理的候选"盖掉它，就等于把「渠道不支持主动
         联系」这件事藏起来了。
       */}
-      <Card title="主动联系" span={6} section={s.proactive} renderWhenEmpty onRetry={onRetry}>
+      <Card title="主动联系" span={6} section={s.proactive} loading={loadingDetails} renderWhenEmpty onRetry={onRetry}>
         {(d) => {
           const pending = Number(d.pending_count ?? 0);
           return (
@@ -1038,7 +1044,7 @@ export function DashboardBody({
 
       <section className="dash-board__stream" aria-label="最近发生">
       <DashboardZone id="records" title="最近发生" />
-      <Card title="近期生活" span={6} section={s.timeline} onRetry={onRetry}>
+      <Card title="近期生活" span={6} section={s.timeline} loading={loadingDetails} onRetry={onRetry}>
         {(d) => {
           const items = (d.items as Array<Record<string, unknown>>) ?? [];
           return (
@@ -1061,7 +1067,7 @@ export function DashboardBody({
       <details className="dash-board__details">
       <summary>记忆与关系</summary>
       <div className="dash-board__main">
-      <Card title="最近记住的事" span={6} section={s.memories} onRetry={onRetry}>
+      <Card title="最近记住的事" span={6} section={s.memories} loading={loadingDetails} onRetry={onRetry}>
         {(d) => {
           const items = (d.items as Array<Record<string, unknown>>) ?? [];
           return (
@@ -1083,7 +1089,7 @@ export function DashboardBody({
       <Card
         title="关系"
         span={12}
-        section={s.relationship}
+        section={s.relationship} loading={loadingDetails}
         onRetry={onRetry}
         action={{ label: '设置', onClick: onOpenSettings }}
       >
@@ -1108,7 +1114,7 @@ export function DashboardBody({
         title="渠道与模型"
         span={12}
         id="dash-connectivity"
-        section={s.connectivity}
+        section={s.connectivity} loading={loadingDetails}
         onRetry={onRetry}
         action={{ label: '去设置', onClick: onOpenSettings }}
       >
@@ -1149,7 +1155,7 @@ export function DashboardBody({
 const DASHBOARD_CACHE_TTL_MS = 60_000;
 
 interface DashboardSnapshot {
-  data: DashboardResponse;
+  data: DashboardPayload;
   cachedAt: number;
 }
 
@@ -1158,7 +1164,7 @@ export interface DashboardCache {
 }
 
 export function DashboardPage({ onOpenNow, onOpenChat, onOpenSettings, cache }: DashboardPageProps) {
-  const [data, setData] = useState<DashboardResponse | null>(() => {
+  const [data, setData] = useState<DashboardPayload | null>(() => {
     const snapshot = cache?.current;
     return snapshot && Date.now() - snapshot.cachedAt <= DASHBOARD_CACHE_TTL_MS
       ? snapshot.data
@@ -1177,22 +1183,55 @@ export function DashboardPage({ onOpenNow, onOpenChat, onOpenSettings, cache }: 
    */
   const [refreshFailedAt, setRefreshFailedAt] = useState<string | null>(null);
 
-  const load = useCallback(async (signal?: AbortSignal) => {
+  const dataRef = useRef(data);
+  const active = useRef<AbortController | null>(null);
+  const [loadingDetails, setLoadingDetails] = useState(false);
+  const [detailError, setDetailError] = useState(false);
+
+  const load = useCallback(async () => {
+    if (active.current) return;
+    const controller = new AbortController();
+    active.current = controller;
+    const signal = controller.signal;
     setRefreshing(true);
+    setDetailError(false);
+
+    const store = (value: DashboardPayload) => {
+      dataRef.current = value;
+      if (cache) cache.current = { data: value, cachedAt: Date.now() };
+      setData(value);
+    };
+
     try {
-      const next = await api.dashboard(signal);
-      if (signal?.aborted) return;
-      if (cache) cache.current = { data: next, cachedAt: Date.now() };
-      setData(next);
+      const core = await api.dashboard(signal, 'core');
+      if (signal.aborted) return;
+      setLoading(false);
       setError(null);
       setRefreshFailedAt(null);
+      // Older backends ignore the query and return an unmarked full response.
+      if (core.scope !== 'core') {
+        store(core);
+        return;
+      }
+      store({ ...core, sections: { ...dataRef.current?.sections, ...core.sections } });
+      setLoadingDetails(true);
+      try {
+        const details = await api.dashboard(signal, 'details');
+        if (signal.aborted) return;
+        store({ ...core, sections: { ...core.sections, ...details.sections } });
+      } catch {
+        if (!signal.aborted) setDetailError(true);
+      } finally {
+        if (!signal.aborted) setLoadingDetails(false);
+      }
     } catch (cause) {
-      if (signal?.aborted) return;
+      if (signal.aborted) return;
       const explained = explainError(cause);
       setError((current) => current ?? explained);
       setRefreshFailedAt((current) => current ?? new Date().toISOString());
     } finally {
-      if (!signal?.aborted) {
+      if (active.current === controller) active.current = null;
+      if (!signal.aborted) {
         setLoading(false);
         setRefreshing(false);
       }
@@ -1200,14 +1239,14 @@ export function DashboardPage({ onOpenNow, onOpenChat, onOpenSettings, cache }: 
   }, [cache]);
 
   useEffect(() => {
-    const controller = new AbortController();
-    void load(controller.signal);
-    // 只在页面可见时刷新：后台标签页没必要一直打请求
+    void load();
+    // In-flight refreshes never overlap, and navigating away cancels both phases.
     const timer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') void load(controller.signal);
+      if (document.visibilityState === 'visible') void load();
     }, 60_000);
     return () => {
-      controller.abort();
+      active.current?.abort();
+      active.current = null;
       window.clearInterval(timer);
     };
   }, [load]);
@@ -1281,8 +1320,12 @@ export function DashboardPage({ onOpenNow, onOpenChat, onOpenSettings, cache }: 
         </a>
       ) : null}
 
+      {detailError ? (
+        <p className="dash-jump" role="status">部分详情未能更新，当前状态仍可查看。</p>
+      ) : null}
       <DashboardBody
         data={data}
+        loadingDetails={loadingDetails}
         onOpenNow={onOpenNow}
         onOpenChat={onOpenChat}
         onOpenSettings={onOpenSettings}
