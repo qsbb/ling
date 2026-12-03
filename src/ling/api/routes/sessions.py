@@ -47,6 +47,12 @@ from ling.ports.channel import ChannelConnector
 router = APIRouter(tags=["sessions"])
 
 
+def _web_window_creator(request: Request, session: DbSession) -> ConversationService:
+    # New web windows pin the currently active persona at creation. Other API
+    # paths continue to use their existing conversation binding.
+    return ConversationService(session, actor_id=request.app.state.settings.actor_id)
+
+
 class SessionListOut(BaseModel):
     sessions: list[SessionRecord]
 
@@ -189,7 +195,7 @@ async def list_sessions(
     if not windows:
         # Do not commit another dependency's work or hold the lock for network I/O.
         async with independent_session_scope() as session:
-            window = await conversation.with_session(session).ensure_default_window(
+            window = await _web_window_creator(request, session).ensure_default_window(
                 auth.user.subject_id
             )
         windows = [window]
@@ -259,7 +265,7 @@ async def create_session(
     body: CreateSessionBody,
     request: Request,
     auth: CurrentAuth,
-    conversation: ConversationDep,
+    conversation: Annotated[ConversationService, Depends(_web_window_creator)],
 ) -> SessionRecord:
     window = await conversation.create_window(
         subject_id=auth.user.subject_id, title=body.title
