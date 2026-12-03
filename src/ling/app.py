@@ -520,6 +520,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     from ling.api.routes import logs as logs_routes
     from ling.api.routes import mcp as mcp_routes
     from ling.api.routes import persona as persona_routes
+    from ling.api.routes import onebot_forward as onebot_forward_routes
     from ling.api.routes import recall as recall_routes
     from ling.api.routes import role_inheritance as role_inheritance_routes
     from ling.api.routes import settings as settings_routes
@@ -575,6 +576,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(transcriptions.router, prefix="/v1")
     # 主动撤回自己发的消息（破坏性动作，独立路由与独立授权边界）
     app.include_router(recall_routes.router, prefix="/v1")
+    app.include_router(onebot_forward_routes.router, prefix="/v1")
     # 生成媒体的读取（SP03）：一条签名 URL（无登录态，`<audio>` 用）+ 三条
     # 登录态端点（会话里的语音列表、单条语音、播放上报）。**无条件注册**：
     # 它只读本项目自己的表与本地媒体目录，没有外部依赖。
