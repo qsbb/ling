@@ -525,10 +525,33 @@ async def test_config_is_fixed_between_decision_and_generation(
     assert (await logged_in.client.get(f"/v1/sessions/{window}/dialogue-policy")).json()["effective"] is True
 
 
+async def _wait_for_asr_stage(
+    env: TestEnv, *, window: str, job_id: str, submitted: bool = False
+) -> dict:
+    """Wait for the lifespan worker's durable HTTP state, not ownership of its queue claim."""
+    stage = "committed submission" if submitted else "successful recognition"
+    path = f"/v1/sessions/{window}/transcriptions/{job_id}"
+    last: dict = {}
+    try:
+        async with asyncio.timeout(15):
+            while True:
+                response = await env.client.get(path)
+                assert response.status_code == 200, response.text
+                last = response.json()
+                assert last["state"] in {"queued", "running", "succeeded"}, last
+                assert last["submission"] != "suppressed", last
+                if submitted and last["submission"] == "committed":
+                    return last
+                if not submitted and last["state"] == "succeeded":
+                    return last
+                await asyncio.sleep(0.05)
+    except TimeoutError:
+        pytest.fail(f"ASR job {job_id} did not reach {stage}; last state: {last}")
+
+
 async def test_asr_submission_uses_policy_at_submission_time(
     logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from ling.domains.speech.asr_runtime import process_job, submit_job
     from tests.integration.test_asr_input import setup
 
     window, asset = await setup(logged_in, monkeypatch)
@@ -545,16 +568,16 @@ async def test_asr_submission_uses_policy_at_submission_time(
     )
     assert created.status_code == 202, created.text
     job_id = created.json()["job_id"]
-    assert await process_job(logged_in.app, job_id)
-    state = (await logged_in.client.get(f"/v1/sessions/{window}/transcriptions/{job_id}")).json()
-    assert state["state"] == "succeeded"
+    state = await _wait_for_asr_stage(logged_in, window=window, job_id=job_id)
+    assert state["text"] == "蓝色风筝序号七十三"
     await set_policy(logged_in, window, True)
     committed = await logged_in.client.post(
         f"/v1/sessions/{window}/transcriptions/{job_id}/commit",
         json={"result_revision": state["revision"]},
     )
     assert committed.status_code == 200, committed.text
-    await submit_job(logged_in.app, job_id)
+    submitted = await _wait_for_asr_stage(logged_in, window=window, job_id=job_id, submitted=True)
+    assert submitted["message_id"], submitted
     assert len(router.calls) == 1
     assert router.calls[0].dialogue.private_may_stay_silent is True
     async with session_scope() as session:
@@ -681,7 +704,6 @@ async def test_asr_explicit_false_overrides_true_global(
 ) -> None:
     """转写提交使用显式 false，而不是因缺少覆盖而沿用 true。"""
     from ling.api.routes import chat
-    from ling.domains.speech.asr_runtime import process_job, submit_job
     from tests.integration.test_asr_input import setup
 
     window, asset = await setup(logged_in, monkeypatch)
@@ -716,14 +738,15 @@ async def test_asr_explicit_false_overrides_true_global(
     )
     assert created.status_code == 202, created.text
     job_id = created.json()["job_id"]
-    assert await process_job(logged_in.app, job_id)
-    state = (await logged_in.client.get(f"/v1/sessions/{window}/transcriptions/{job_id}")).json()
+    state = await _wait_for_asr_stage(logged_in, window=window, job_id=job_id)
+    assert state["text"] == "蓝色风筝序号七十三"
     committed = await logged_in.client.post(
         f"/v1/sessions/{window}/transcriptions/{job_id}/commit",
         json={"result_revision": state["revision"]},
     )
     assert committed.status_code == 200, committed.text
-    await submit_job(logged_in.app, job_id)
+    submitted = await _wait_for_asr_stage(logged_in, window=window, job_id=job_id, submitted=True)
+    assert submitted["message_id"], submitted
     assert decision_values == [False]
     assert generation_values == [False]
     assert router.calls == []
