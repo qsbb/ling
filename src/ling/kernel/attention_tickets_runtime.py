@@ -119,7 +119,7 @@ def attention_note_for(
     return ""
 
 
-async def _dialogue_flags(app, window_id: str) -> tuple[bool, bool]:  # noqa: ANN001
+async def _dialogue_flags(app, window_id: str) -> tuple[bool, bool, str, str]:  # noqa: ANN001
     """(reply_when_available, rest_may_skip)，按窗口的运行配置读。读不到按默认。"""
     from ling.settings.service import ConfigService
     from ling.settings.window_policy import runtime_window_snapshot_in_session
@@ -135,10 +135,11 @@ async def _dialogue_flags(app, window_id: str) -> tuple[bool, bool]:  # noqa: AN
                 window_id,
             )
             dialogue = snapshot.config.dialogue
-            return bool(dialogue.reply_when_available), bool(dialogue.rest_may_skip)
+            return (bool(dialogue.reply_when_available), bool(dialogue.rest_may_skip),
+                    "global", snapshot.resolved.rest_may_skip.source)
     except Exception as exc:  # noqa: BLE001 - 配置读不到不能卡住票据
         logger.info("票据处理读配置失败，按默认: %s", type(exc).__name__)
-        return True, True
+        return True, True, "fallback", "fallback"
 
 
 def _connector_for(app, row: AttentionTicketRow):  # noqa: ANN001, ANN202
@@ -210,7 +211,7 @@ async def _flush(app, claim: ClaimedTicket, *, now: datetime | None = None) -> s
         waited_kind = saved_ordinary_kind(row.busy_kind)
         availability = await _current_availability(session, actor_id)
 
-    reply_when_available, rest_may_skip = await _dialogue_flags(app, window_id)
+    reply_when_available, rest_may_skip, delay_source, rest_source = await _dialogue_flags(app, window_id)
     if (
         not resuming_seen
         and wait_reason != "urgent"
@@ -221,8 +222,26 @@ async def _flush(app, claim: ClaimedTicket, *, now: datetime | None = None) -> s
     ):
         recheck = SLEEP_RECHECK if availability.asleep else REST_RECHECK
         async with session_scope() as session:
-            await postpone(session, claim.ticket_id, claim.generation,
-                           due_at=moment + recheck, now=moment)
+            postponed = await postpone(session, claim.ticket_id, claim.generation,
+                                       due_at=moment + recheck, now=moment)
+            if postponed:
+                # A newer pending ticket may have absorbed this claim under its lock.
+                active = await session.scalar(select(AttentionTicketRow).where(
+                    AttentionTicketRow.window_id == window_id, AttentionTicketRow.state == "pending",
+                ))
+        if postponed and active is not None:
+            from ling.inbound_diagnostics import publish_inbound
+
+            flags = [{"key": "dialogue.reply_when_available", "source": delay_source, "value": True}]
+            if not availability.asleep:
+                flags.append({"key": "dialogue.rest_may_skip", "source": rest_source, "value": True})
+            reason = {"asleep": "ticket_sleeping", "resting": "ticket_resting"}.get(
+                availability.ordinary.kind, "ticket_busy")
+            await publish_inbound(
+                channel=row.channel, is_group=False, message_ids=tuple(visible),
+                status="waiting", reason=reason,
+                ticket_id=active.id, next_check_at=active.due_at, settings=flags,
+            )
         logger.info("待看票据推迟 ticket=%s", claim.ticket_id)
         return "postponed"
 

@@ -3955,3 +3955,18 @@ class ExternalPluginStateRow(Base):
     value: Mapped[str] = mapped_column(Text, nullable=False)
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class InboundDiagnostic(Base):
+    """Bounded, content-free operator projection. IDs are internal or scoped digests."""
+
+    __tablename__ = "inbound_diagnostics"
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    message_id: Mapped[str | None] = mapped_column(String(64), unique=True)
+    channel: Mapped[str] = mapped_column(String(24))
+    is_group: Mapped[bool | None] = mapped_column(Boolean)
+    ticket_id: Mapped[str | None] = mapped_column(String(64))
+    defer_id: Mapped[str | None] = mapped_column(String(64))
+    pending_id: Mapped[str | None] = mapped_column(String(64))
+    phases: Mapped[list[dict[str, Any]]] = mapped_column(JSON)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
