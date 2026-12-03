@@ -1,7 +1,7 @@
 """P1A + P1B + P2: real producer routes/PG, a recording model, no external messages."""
+import json
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
-import json
 
 import pytest
 

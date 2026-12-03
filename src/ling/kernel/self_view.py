@@ -22,8 +22,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts.v1 import Origin, Visibility
-from ling.infra.models import User, utcnow
-
+from ling.infra.models import ActivityRow, SceneCommitRow, User, utcnow
+from ling.kernel.calendar_lineage import CalendarLineage
 
 if TYPE_CHECKING:
     from ling.kernel.disclosure import Projection
@@ -89,6 +89,7 @@ class SelfViewBuilder:
         is_group: bool = False,
     ) -> None:
         self._session = session
+        self._calendar = CalendarLineage(session, actor_id)
         self._actor_id = actor_id
         self._subject_id = subject_id
         self._window_id = window_id
@@ -141,6 +142,16 @@ class SelfViewBuilder:
         try:
             from ling.domains.presence.service import PresenceService
 
+            raw = await self._session.get(SceneCommitRow, self._actor_id)
+            if raw is not None and (
+                await self._calendar.referenced(raw.source_event_ids)
+                or raw.activity_id and await self._calendar.activity(
+                    await self._session.get(ActivityRow, raw.activity_id)
+                )
+            ):
+                # Even reporting "busy" or telling diagnostics something was
+                # withheld reveals an otherwise undisclosed appointment.
+                return
             scene = await PresenceService(
                 self._session, actor_id=self._actor_id
             ).scene()
@@ -193,7 +204,13 @@ class SelfViewBuilder:
         except Exception:  # noqa: BLE001
             view.dropped.append(("self_timeline", "读取失败"))
             return
-        for experience, activity in experiences[:3]:
+        visible_count = 0
+        for experience, activity in experiences:
+            if visible_count >= 3:
+                break
+            if await self._calendar.activity(activity):
+                continue
+            visible_count += 1
             origin = Origin.user_statement if activity.origin == "user_stated" else Origin(activity.origin)
             label = {
                 Origin.tool_receipt: "有实际工具回执的动作",

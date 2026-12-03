@@ -133,3 +133,43 @@ async def test_unknown_model_guess_never_expands_input(logged_in: TestEnv, monke
     result = await env.client.post(url, json={"message": SECRET + "？", "approved_target": target})
     assert result.json()["reply"] == "（沉默）"
     assert SECRET not in str(requests[0][:-1]) and "[]" in requests[0][-2].content
+
+
+async def test_private_calendar_ancestor_cannot_become_public_scene_or_memory(logged_in):
+    from ling.domains.presence.service import PresenceService
+    from ling.infra.models import ActivityRow, ScheduleSegmentRow
+    from ling.kernel.self_view import SelfViewBuilder
+    from tests.integration.test_life_timeline import _insert_plan, _insert_segment
+    from tests.integration.test_self_timeline import _completed_activity
+
+    env = logged_in
+    moment = datetime.now(UTC)
+    plan = await _insert_plan(moment.date())
+    top = await _insert_segment(plan, start_at=moment, end_at=moment + timedelta(hours=2),
+                                title="不可披露的约定", is_leaf=False)
+    leaf = await _insert_segment(plan, start_at=moment, end_at=moment + timedelta(hours=1),
+                                 title="泛化后的子段", parent_id=top, layer="hour")
+    # Completed evidence is intentionally public; that flag is NOT the source permission.
+    act = await _completed_activity(env, evidence="回家后收起伞", visibility="public")
+    async with session_scope() as s:
+        row = await s.get(ActivityRow, act)
+        row.schedule_segment_id = leaf
+        await PresenceService(s, actor_id=ACTOR).commit_scene(
+            state="errand", activity_id=act, source_event_ids=["schedule_segment:" + leaf],
+        )
+
+    async def fragments():
+        async with session_scope() as s:
+            subjects = ((env.subject_id, False), ("another-subject", False), ("another-subject", True))
+            return [await SelfViewBuilder(s, actor_id=ACTOR, subject_id=subject, window_id="w",
+                                          is_group=group).build() for subject, group in subjects]
+
+    before = await fragments()
+    assert all("scene" in v.sources() for v in before)
+    assert all("self_timeline" in v.sources() for v in before[:2])
+    async with session_scope() as s:
+        (await s.get(ScheduleSegmentRow, top)).source_event_ids = ["life_calendar"]
+    after = await fragments()
+    for view in after:
+        assert "scene" not in view.sources() and "self_timeline" not in view.sources()
+        assert "外面办事" not in view.render()
