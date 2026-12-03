@@ -417,7 +417,9 @@ async def _add_knowledge(
         return item.item_id
 
 
-@pytest.mark.parametrize("availability", ["readable", "local_tool", "unrelated_query", "blocked", "sealed"])
+@pytest.mark.parametrize("availability", [
+    "readable", "local_tool", "unrelated_query", "blocked", "sealed", "quoted-readable", "quoted-sealed",
+])
 async def test_explicit_public_search_in_the_web_tool_loop(
     logged_in: TestEnv, endpoint: _ToolEndpoint, monkeypatch: pytest.MonkeyPatch, availability: str,
 ) -> None:
@@ -457,12 +459,14 @@ async def test_explicit_public_search_in_the_web_tool_loop(
         endpoint.arguments = {"tz": "Asia/Shanghai"}
     elif availability == "unrelated_query":
         endpoint.arguments = {"query": "旧消息里的任何号码"}
-    if availability == "sealed":
+    if availability in {"sealed", "quoted-sealed"}:
         changed = await logged_in.client.put("/v1/isolation", json={"mode": "sealed"})
         assert changed.status_code == 200
     text = "公开资料中的开放日期是几号？" if native else "搜索：公开资料"
+    if availability.startswith("quoted-"):
+        text = "帮我搜一下『公开资料』"
     reply = await _web_reply(logged_in, text=text)
-    if availability == "sealed":
+    if availability in {"sealed", "quoted-sealed"}:
         assert requests == []
         assert opened == []
         assert endpoint.requests == []
@@ -486,7 +490,7 @@ async def test_explicit_public_search_in_the_web_tool_loop(
     assert payload["untrusted"] is True
     data = json.loads(payload["data"])
     assert data["results"][0]["url"] == article
-    if availability == "readable":
+    if availability in {"readable", "quoted-readable"}:
         assert data["page"]["url"] == canonical and data["page"]["text"] == evidence
         assert canonical in reply and evidence in reply
     else:
@@ -495,16 +499,17 @@ async def test_explicit_public_search_in_the_web_tool_loop(
         assert article in reply and evidence not in reply
 
 
+@pytest.mark.parametrize("text", ["/search 公开资料", "请帮我搜一下「公开资料」"])
 @pytest.mark.parametrize("enabled", [False, True], ids=["switch-off", "provider-ignored-tools"])
 async def test_explicit_search_never_claims_it_ran_without_a_call(
-    logged_in: TestEnv, endpoint: _ToolEndpoint, enabled: bool,
+    logged_in: TestEnv, endpoint: _ToolEndpoint, enabled: bool, text: str,
 ) -> None:
     logged_in.app.state.settings = replace(
         logged_in.app.state.settings, brave_search_api_key="fixture-search-key",
     )
     await _bind_model(logged_in, enabled=enabled)
     endpoint.script = [({"content": "我已经查到了（其实没有调用）。"}, "stop")]
-    reply = await _web_reply(logged_in, text="/search 公开资料")
+    reply = await _web_reply(logged_in, text=text)
     if enabled:
         request, = endpoint.requests
         assert request["tool_choice"] == "required"

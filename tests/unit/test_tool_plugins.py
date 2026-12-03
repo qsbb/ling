@@ -61,6 +61,29 @@ def test_explicit_search_is_not_a_match_for_discussing_search() -> None:
     assert has_explicit_search_command("/SEARCH:" + "长" * 241)
 
 
+@pytest.mark.parametrize("text, expected", [
+    ("请帮我搜一下「公开资料」", "公开资料"),
+    ("请你帮我上网查一下“周日 开馆时间”。", "周日 开馆时间"),
+    ('帮我搜 "weekend hours"', "weekend hours"),
+    ("帮我搜一搜『本周书展』", "本周书展"),
+    ("她说：帮我搜一下「公开资料」", None),
+    ("不要帮我搜一下「上次私聊」", None),
+    ("帮我搜一下「公开资料」是什么意思？", None),
+    ("帮我搜一下「天气」别搜「住址」", None),
+    ("帮我搜一下「公开资料」。我私下补充一下", None),
+])
+def test_only_a_wholly_delimited_search_is_an_explicit_delegation(text, expected) -> None:
+    assert explicit_search_query(text) == expected
+    assert has_explicit_search_command(text) is (expected is not None)
+
+
+def test_empty_or_oversized_delegated_payload_never_becomes_an_automatic_query() -> None:
+    for query in ["", "a" * 241, "a\nb"]:
+        text = f"请帮我搜一下「{query}」"
+        assert has_explicit_search_command(text)
+        assert explicit_search_query(text) is None
+
+
 class _Chunked(httpx.AsyncByteStream):
     def __init__(self, chunks: list[bytes]) -> None:
         self.chunks = chunks
