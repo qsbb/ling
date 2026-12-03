@@ -664,17 +664,10 @@ class QQBotConnector(ChannelConnector):
         )
 
     async def recall(self, request: RecallRequest) -> RecallReceipt:
-        """QQ 官方机器人**不支持撤回**已发消息（如实报 unsupported）。
+        """Ling 的官方 QQ 适配器尚未接入撤回，因此不发出删除请求。
 
-        官方 v2 开放接口里没有"删除已发消息"的能力（``supports_edit`` 也一直
-        是 False，同样原因）。这里**必须返回 ``unsupported`` 而不是抛异常或
-        假装成功**：
-
-        - 假装成功（返回 ``recalled``）会让用户以为撤掉了，而平台上那条还在；
-        - 抛异常会让上层把"这个渠道没这个能力"记成"这次撤回失败"，
-          于是每次点都产生一条失败审计，看起来像故障。
-
-        注意：这是**能力缺失**，不是"这一次没撤成"——所以不发任何网络请求。
+        平台已有群聊撤回接口；这不意味着可以开放对任意消息的删除，
+        也不能据此声明所有窗口均支持撤回。
         """
         return RecallReceipt(
             receipt_id=new_id("rcpt"),
@@ -682,7 +675,7 @@ class QQBotConnector(ChannelConnector):
             state=OutboundRecallState.unsupported,
             platform_message_id=request.platform_message_id or None,
             observed_at=datetime.now(UTC),
-            detail="QQ 官方机器人接口不支持撤回已发消息",
+            detail="Ling 的 QQ 官方适配器暂不支持撤回已发消息",
         )
 
     def capabilities(self) -> CapabilityDescriptor:
