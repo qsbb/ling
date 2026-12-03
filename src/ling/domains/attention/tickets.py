@@ -41,6 +41,7 @@ __all__ = [
     "note_inbound",
     "postpone",
     "retry_later",
+    "saved_ordinary_kind",
     "wake_busy",
 ]
 
@@ -68,6 +69,18 @@ BURST_QUIET_MS: dict[str, int] = {
     "qqbot": 1000,
     "wechat": 1000,
 }
+
+
+_ORDINARY_KIND_PREFIX = "ok:"
+
+
+def saved_ordinary_kind(value: str | None) -> str | None:
+    """Unprefixed tickets predate provenance checks and must not narrate old scenes."""
+    if value and value.startswith(_ORDINARY_KIND_PREFIX):
+        kind = value.removeprefix(_ORDINARY_KIND_PREFIX)
+        if kind in {"rest", "resting", "focus", "errand", "asleep"}:
+            return kind
+    return None
 
 
 def burst_quiet(channel: str) -> timedelta:
@@ -225,7 +238,10 @@ async def note_inbound(
     )
     row.due_at = due
     row.wait_reason = reason
-    row.busy_kind = availability.kind if availability.busy else None
+    # Only the ordinary projection may survive the scene. Old raw labels have
+    # no evidence of their source and are never narrated after an upgrade.
+    ordinary = availability.ordinary
+    row.busy_kind = f"{_ORDINARY_KIND_PREFIX}{ordinary.kind}" if ordinary.busy else None
     row.updated_at = moment
     await session.flush()
     return TicketNote(
@@ -233,7 +249,7 @@ async def note_inbound(
         due_at=due,
         wait_reason=reason,
         count=len(row.message_ids or []),
-        busy_kind=row.busy_kind,
+        busy_kind=ordinary.kind if ordinary.busy else None,
     )
 
 

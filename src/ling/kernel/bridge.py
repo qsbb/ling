@@ -2242,25 +2242,6 @@ class InboundBridge:
             return False
         return bool(getattr(snapshot.config.dialogue, "inbound_merge_enabled", False))
 
-    async def _current_availability(self):  # noqa: ANN202
-        """她此刻有没有空看手机。读不到按"有空"处理——**不猜她在忙**。"""
-        from ling.domains.attention.availability import FREE, read_availability
-        from ling.domains.presence.service import PresenceService
-
-        try:
-            presence = PresenceService(self._session, actor_id=self._actor_id)
-            view = await presence.view()
-            scene = await presence.scene()
-        except Exception as exc:  # noqa: BLE001 - 状态读不到不能阻断收消息
-            logger.info("有空度读取失败，按有空处理: %s", type(exc).__name__)
-            return FREE
-        return read_availability(
-            presence_availability=view.availability,
-            scene_state=scene.state,
-            scene_activity_id=scene.activity_id,
-            scene_expired=scene.expired,
-        )
-
     async def _enter_ticket(
         self,
         envelope: InteractionEnvelope,
@@ -2280,6 +2261,7 @@ class InboundBridge:
         """
         from ling.domains.attention.tickets import note_inbound
         from ling.infra.models import utcnow
+        from ling.kernel.ticket_availability import current_ticket_availability
 
         conversation = ConversationService(
             self._session, actor_id=self._actor_id, persona_id=self._persona_id
@@ -2293,7 +2275,7 @@ class InboundBridge:
         )
         # 撤回要靠平台 id 找到本地那行；续跑时也按本地 id 查回平台 id。
         await self._remember_platform_message_id(row.message_id, envelope)
-        availability = await self._current_availability()
+        availability = await current_ticket_availability(self._session, self._actor_id)
         snapshot = self._runtime_snapshot
         reply_when_available = bool(
             snapshot is not None
@@ -2337,8 +2319,8 @@ class InboundBridge:
                 "due_in_ms": max(0, int((noted.due_at - moment).total_seconds() * 1000)),
             },
         )
-        if noted.wait_reason == "busy":
-            reason = f"她{availability.label}，等她瞄到消息或忙完再看"
+        if noted.wait_reason == "busy" and availability.ordinary.busy:
+            reason = f"她{availability.ordinary.label}，等她瞄到消息或忙完再看"
         elif noted.wait_reason == "urgent":
             reason = "看起来很急，马上看"
         else:

@@ -44,6 +44,12 @@ async def _set_scene(env: TestEnv, state: str | None, *, activity_id: str | None
         if state is None:
             await presence.clear_scene()
         else:
+            # Ordinary activity must exist: an unresolved source is not a witness
+            # for describing the scene in an ordinary chat.
+            if activity_id:
+                from ling.infra.models import ActivityRow
+
+                session.add(ActivityRow(id=activity_id, actor_id=env.settings.actor_id, kind=state, state="running"))
             await presence.commit_scene(
                 state=state, origin="simulated", activity_id=activity_id,
                 ttl=timedelta(hours=2),
