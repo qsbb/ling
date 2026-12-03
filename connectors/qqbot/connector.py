@@ -82,6 +82,11 @@ logger = logging.getLogger("ling.connectors.qqbot")
 # 避免有人录下一条合法请求反复重放。
 _REPLAY_WINDOW_SECONDS = 300
 
+# 腾讯的 2 分钟从发送算。保守使用请求开始时刻（不是回执到达时刻）。
+_RECALL_SECONDS = 120
+_QQ_SEGMENT = re.compile(r"[A-Za-z0-9_-]{1,128}")
+_RECALL_HISTORY = 4096
+
 
 @dataclass(frozen=True)
 class _PassiveWindow:
@@ -126,6 +131,7 @@ class QQBotConnector(ChannelConnector):
         # 并如实拒绝（见 settings 与 docs 的限制说明）。
         self._passive: dict[str, _PassiveWindow] = {}
         self._recent_windows: OrderedDict[tuple[str, str], None] = OrderedDict()
+        self._own_group_sends: OrderedDict[tuple[str, str], float] = OrderedDict()
 
     @property
     def config(self) -> QQBotConfig:
@@ -271,6 +277,7 @@ class QQBotConnector(ChannelConnector):
             media=media,
         )
 
+        sent_after = self._now()
         data = await self._post(path, body)
 
         platform_message_id = None
@@ -285,6 +292,12 @@ class QQBotConnector(ChannelConnector):
                 ChannelErrorKind.uncertain,
                 f"平台返回 200 但缺少消息 id，投递结果未知: {data!r}"[:300],
             )
+        if is_group and self._config.own_group_recall and _QQ_SEGMENT.fullmatch(platform_message_id):
+            key = (message.window_ref, platform_message_id)
+            # Never renew or reopen eligibility if a platform id is ever repeated.
+            self._own_group_sends.setdefault(key, sent_after)
+            while len(self._own_group_sends) > _RECALL_HISTORY:
+                self._own_group_sends.popitem(last=False)
         return DeliveryReceipt(
             receipt_id=new_id("rcpt"),
             operation_id=message.operation_id,
@@ -664,19 +677,76 @@ class QQBotConnector(ChannelConnector):
         )
 
     async def recall(self, request: RecallRequest) -> RecallReceipt:
-        """Ling 的官方 QQ 适配器尚未接入撤回，因此不发出删除请求。
+        """Only withdraw a recent confirmed send of this process to the exact group.
 
-        平台已有群聊撤回接口；这不意味着可以开放对任意消息的删除，
-        也不能据此声明所有窗口均支持撤回。
+        The owner confirmation route independently checks the persisted delivery receipt.
+        This stricter second check rejects history from other processes or bot accounts.
+        No inbound message ever gains recall authority from a role such as group admin.
         """
-        return RecallReceipt(
-            receipt_id=new_id("rcpt"),
-            channel=self.connector_id,
-            state=OutboundRecallState.unsupported,
-            platform_message_id=request.platform_message_id or None,
-            observed_at=datetime.now(UTC),
-            detail="Ling 的 QQ 官方适配器暂不支持撤回已发消息",
-        )
+        mid = request.platform_message_id
+
+        def result(state: OutboundRecallState, detail: str) -> RecallReceipt:
+            return RecallReceipt(
+                receipt_id=new_id("rcpt"), channel=self.connector_id, state=state,
+                platform_message_id=mid if _QQ_SEGMENT.fullmatch(mid) else None,
+                observed_at=datetime.now(UTC), detail=detail,
+            )
+
+        if not (self._config.own_group_recall and self._config.supports_group and request.is_group):
+            return result(OutboundRecallState.unsupported, "未启用官方 QQ 群聊自发消息撤回，不支持撤回其他消息")
+        schedule = request.window_ref.split(":")
+        if (
+            len(schedule) != 3 or schedule[0] != self.instance_id or schedule[1] != "group"
+            or not _QQ_SEGMENT.fullmatch(schedule[2]) or not _QQ_SEGMENT.fullmatch(mid)
+        ):
+            return result(OutboundRecallState.unsupported, "撤回必须使用本实例有效的群会话和平台消息 ID")
+        key = (request.window_ref, mid)
+        sent_after = self._own_group_sends.get(key)
+        if sent_after is None:
+            return result(OutboundRecallState.unsupported, "没有本进程向此群成功发送的记录，未调用撤回")
+        if sent_after == float("-inf"):
+            return result(OutboundRecallState.uncertain, "该回执已有撤回请求，不会重发")
+        if self._now() - sent_after >= _RECALL_SECONDS:
+            return result(OutboundRecallState.expired, "已超过 QQ 官方群消息撤回的两分钟窗口")
+
+        try:
+            token = await self.access_token()
+        except ChannelError:
+            return result(OutboundRecallState.uncertain, "暂时无法取得 QQ 访问凭据，未调用撤回")
+        # Token fetching or another task may have crossed the deadline or consumed this exact receipt.
+        if self._now() - sent_after >= _RECALL_SECONDS:
+            return result(OutboundRecallState.expired, "已超过 QQ 官方群消息撤回的两分钟窗口")
+        if self._own_group_sends.get(key) != sent_after:
+            return result(OutboundRecallState.uncertain, "该回执已有撤回请求，不会重发")
+        # Mark as consumed before the first network await. Unknown results must never be retried blindly.
+        self._own_group_sends[key] = float("-inf")
+        path = send_path(is_group=True, target_id=schedule[2]) + "/" + mid
+        client, owns = self._client()
+        try:
+            response = await client.delete(
+                f"{self._config.base_url}{path}", follow_redirects=False,
+                headers={"Authorization": f"QQBot {token}", "X-Union-Appid": self._config.app_id},
+            )
+        except httpx.HTTPError:
+            return result(OutboundRecallState.uncertain, "未取得可靠的 QQ 官方撤回回执")
+        finally:
+            if owns:
+                await client.aclose()
+        if response.status_code == 200 and not response.content:
+            # 官方接口明确约定 HTTP 200 空响应体成功；不能把任意 2xx 或 JSON 当作成功。
+            return result(OutboundRecallState.recalled, "QQ 官方平台已确认撤回")
+        try:
+            outcome = response.json()
+        except ValueError:
+            outcome = {}
+        code = str(outcome.get("err_code") or outcome.get("code") or "") if isinstance(outcome, dict) else ""
+        if code == "40064004":
+            return result(OutboundRecallState.expired, "QQ 官方拒绝：消息已过撤回期限")
+        if code in {"40064009", "40064010"} or response.status_code == 404:
+            return result(OutboundRecallState.not_found, "平台上已找不到该消息，未确认本次撤回成功")
+        if code == "40062003" or response.status_code in {401, 403, 429}:
+            return result(OutboundRecallState.unsupported, "QQ 官方暂未授权或拒绝本次撤回")
+        return result(OutboundRecallState.uncertain, "未取得符合官方约定的撤回回执")
 
     def capabilities(self) -> CapabilityDescriptor:
         """能力声明。
@@ -694,8 +764,8 @@ class QQBotConnector(ChannelConnector):
             supports_proactive=self._config.supports_proactive,
             # 官方接口不支持编辑已发消息
             supports_edit=False,
-            # 也没有撤回已发消息的接口（见 recall()）
-            supports_recall=False,
+            # 始终不撤私聊/他人的消息；官方群撤回仅 opt-in。
+            supports_recall=self._config.supports_group and self._config.own_group_recall,
             # QQ 官方接口没有拍一拍。显式写 False 而不是靠字段默认值：默认值将来若被
             # 改动，这里不会跟着变——**能力声明要写在知道实情的地方**。
             supports_poke=False,

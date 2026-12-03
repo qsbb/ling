@@ -32,7 +32,7 @@ from sqlalchemy import select, update
 
 from ling.api.deps import ConversationDep, CurrentAuth, DbSession
 from ling.api.errors import LingError
-from ling.api.guards import OwnerWriteAction
+from ling.api.guards import OwnerWriteAction, OwnerWriteGuard
 from ling.contracts.v1 import ErrorCode, RecallMessageOut, RecallProposalOut
 from ling.domains.conversation.recall import (
     RECALL_LIMITER,
@@ -42,6 +42,7 @@ from ling.domains.conversation.recall import (
     perform_recall,
     resolve_recall_target,
 )
+from ling.infra.models import Window
 
 logger = logging.getLogger("ling.api.recall")
 
@@ -57,12 +58,20 @@ class RecallContext(BaseModel):
     """
 
 
-def _connector_for_window(request: Request, window_title: str) -> object | None:
+def _connector_for_window(request: Request, window: Window) -> object | None:
     """用平台窗口的账号命名空间选择原实例。"""
-    from ling.capabilities.channels import connector_for_namespace
+    from ling.capabilities.channels import connector_for_instance, connector_for_namespace
 
-    namespace = window_title.split(":", 1)[0]
-    for scope in ("onebot", "qqbot", "qq"):
+    namespace = window.platform_reference.split(":", 1)[0]
+    if window.channel == "qqbot":
+        key = window.trusted_instance_key
+        if key is None:
+            return connector_for_namespace(request.app, "qqbot", namespace)
+        if key[0] != "qqbot":
+            return None
+        connector = connector_for_instance(request.app, *key)
+        return connector if getattr(connector, "instance_id", None) == namespace else None
+    for scope in ("onebot", "qq"):
         connector = connector_for_namespace(request.app, scope, namespace)
         if connector is not None:
             return connector
@@ -111,6 +120,9 @@ async def recall_message(
 
     # 归属校验：窗口必须属于当前登录者（跨用户一律 404，不泄露存在性）。
     window = await conversation.get_window(conversation_id, subject_id=auth.user.subject_id)
+    if window.channel == "qqbot":
+        # This adapter can now actually delete; require same-origin browser owner intent.
+        OwnerWriteGuard(content_type=None)(request, auth)
 
     try:
         target = await resolve_recall_target(
@@ -130,7 +142,7 @@ async def recall_message(
             detail=rejected.code,
         ) from rejected
 
-    connector = _connector_for_window(request, str(window.title or ""))
+    connector = _connector_for_window(request, window)
     if connector is None:
         # 没有连接器 = 这个渠道现在不在这儿（例如纯 Web 会话）。
         # **不发 action**，也不当失败：如实说"这个接入方式不支持撤回"。
@@ -368,7 +380,7 @@ async def confirm_recall_proposal(
             ErrorCode.unsupported_capability, "工具注册表未装配", status_code=503
         )
 
-    connector = _connector_for_window(request, str(window.title or ""))
+    connector = _connector_for_window(request, window)
     from ling.capabilities.tools import RECALL_TOOL_ID, ToolOutcome
 
     result = await registry.call(

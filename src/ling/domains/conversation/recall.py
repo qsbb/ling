@@ -345,7 +345,7 @@ async def resolve_recall_target(
     return RecallTarget(
         message_id=str(row.id),
         window_id=str(window_id),
-        window_ref=str(window.title or ""),
+        window_ref=window.platform_reference,
         # 群聊判定读**权威列** `Window.visibility`，不再拿 `title` 做字符串匹配。
         #
         # 这里原来写的是 `":group:" in str(window.title or "")`——而 `window` 是

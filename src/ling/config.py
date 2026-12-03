@@ -358,6 +358,9 @@ class Settings:
     qqbot_proactive: bool = field(
         default_factory=lambda: _bool("LING_QQBOT_PROACTIVE", False)
     )
+    qqbot_own_group_recall: bool = field(
+        default_factory=lambda: _bool("LING_QQBOT_OWN_GROUP_RECALL", False)
+    )
     qqbot_accept_full_group: bool = field(
         default_factory=lambda: _bool("LING_QQBOT_ACCEPT_FULL_GROUP", False)
     )

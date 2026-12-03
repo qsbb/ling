@@ -486,7 +486,7 @@ class OutboundRecallState(StrEnum):
     - ``recalled``：平台确认已撤回（**唯一**可以说"撤回了"的状态）；
     - ``not_found``：平台上已经没有这条（可能早被删、id 过期）；
     - ``expired``：超过平台允许的撤回时间窗，**根本没发 action**；
-    - ``unsupported``：这个接入方式不支持撤回（QQ 官方机器人）；
+    - ``unsupported``：当前接入方式或消息来源不满足撤回条件；
     - ``uncertain``：没拿到回执，**不确定**是否撤回成功——不许说成功。
     """
 

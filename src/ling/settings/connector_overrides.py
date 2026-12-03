@@ -238,6 +238,7 @@ _SETTINGS_ATTRS: dict[str, str] = {
     "LING_QQBOT_PROACTIVE": "qqbot_proactive",
     "LING_QQBOT_SUPPORTS_GROUP": "qqbot_supports_group",
     "LING_QQBOT_ACCEPT_FULL_GROUP": "qqbot_accept_full_group",
+    "LING_QQBOT_OWN_GROUP_RECALL": "qqbot_own_group_recall",
 }
 
 #: 注册表 key → ``OneBotConfig`` 上的属性名
@@ -276,6 +277,7 @@ _QQBOT_ATTRS: dict[str, str] = {
     "LING_QQBOT_PROACTIVE": "supports_proactive",
     "LING_QQBOT_SUPPORTS_GROUP": "supports_group",
     "LING_QQBOT_ACCEPT_FULL_GROUP": "accept_full_group",
+    "LING_QQBOT_OWN_GROUP_RECALL": "own_group_recall",
 }
 
 
@@ -594,6 +596,7 @@ def build_qqbot_config_from(values: dict[str, Any]):  # noqa: ANN201
         supports_proactive=flag("LING_QQBOT_PROACTIVE"),
         supports_group=flag("LING_QQBOT_SUPPORTS_GROUP"),
         accept_full_group=flag("LING_QQBOT_ACCEPT_FULL_GROUP"),
+        own_group_recall=flag("LING_QQBOT_OWN_GROUP_RECALL"),
     )
 
 
