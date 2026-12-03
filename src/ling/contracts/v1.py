@@ -950,7 +950,7 @@ class OutboundAttachment(StrictModel):
     """
 
     kind: AttachmentKind
-    ref: str = Field(min_length=1, max_length=2048)
+    ref: str = Field(min_length=1, max_length=6_666_730, repr=False)
     """平台侧的引用：URL、不透明 id、或 ``asset:<id>``。
 
     **不套 ``MediaRef``**：入站那个类型只允许 http/https 或不透明 id，是为了
@@ -960,6 +960,16 @@ class OutboundAttachment(StrictModel):
     mime_type: str | None = Field(default=None, max_length=128)
     caption: str | None = Field(default=None, max_length=1024)
     """给附件配的一句话说明。语音附件**不建议**填——说了什么已经在正文里了。"""
+
+    @field_validator("ref")
+    @classmethod
+    def _bound_external_ref(cls, value: str) -> str:
+        # Only bounded inline transport may exceed the public URL/opaque-id limit.
+        if len(value) > 2048 and not value.startswith((
+            "base64://", "data:image/png;base64,", "data:image/jpeg;base64,", "data:audio/silk;base64,",
+        )):
+            raise ValueError("non-inline media ref exceeds 2048 characters")
+        return value
 
     @property
     def modality(self) -> Modality:
