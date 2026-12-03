@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 from scripts.export_astrbot_memories import convert
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 
 from ling.api.routes import memory_import
 from ling.contracts.v1 import Visibility
@@ -557,6 +557,92 @@ async def test_existing_archive_summary_can_add_its_cited_speaker(logged_in: Tes
     assert (await preview(full_export))["speaker_links"] == 0
     async with session_scope() as session:
         assert await session.scalar(select(func.count()).select_from(Message)) == 0
+
+
+async def test_reimport_checks_owner_and_each_speaker_proof_after_key_lookup(logged_in: TestEnv) -> None:
+    await _bind(logged_in)
+    kinds = ("valid", "retracted", "archived", "superseded", "account", "visibility", "text", "evidence")
+    records = [_group_record(kind, content="合成群友提到画册", source_event_ids=[kind]) for kind in kinds]
+    first = _archive(*records)
+    options = "?include_group=true"
+    async def post(mode: str, archive: bytes, token: str | None = None):
+        headers = {**HEADERS, **({"X-Ling-Import-Token": token} if token else {})}
+        result = await logged_in.client.post(f"{PREFIX}/{mode}{options}", content=archive, headers=headers)
+        assert result.status_code == 200, result.text
+        return result.json()
+
+    # The source key alone (without subject) cannot deduplicate another owner's item.
+    source = importer.SourcePair(owner_qq=OWNER_QQ, bot_qq=BOT_QQ)
+    async with session_scope() as session:
+        session.add(Subject(id="sub_scale_other", display_name="另一个合成用户"))
+        session.add(MemoryRow(
+            id="other-copy", subject_id="sub_scale_other", kind="episode", text="另一个人的历史",
+            origin="model_inference", visibility="subject_private", import_key=importer._import_key(source, "valid"),
+        ))
+        await session.flush()
+    report = await post("preview", first)
+    assert (report["accepted"], report["duplicates"]) == (len(records), 0)
+    assert (await post("commit", first, report["confirmation_token"]))["imported"] == len(records)
+    async with session_scope() as session:
+        rows = {r.import_source["record_id"]: r for r in (await session.scalars(
+            select(MemoryRow).where(MemoryRow.subject_id == logged_in.subject_id),
+        )).all()}
+        rows["retracted"].retracted = True
+        rows["archived"].archived_at = datetime.now(UTC)
+        rows["superseded"].supersedes = rows["valid"].id
+        rows["account"].source_account = "another-connector:other-user"
+        rows["visibility"].source_visibility = "subject_private"
+        rows["text"].text = "已修正"
+        rows["evidence"].source_event_ids = []
+    timeline = [{"record_type": "timeline", "data": {
+        "id": kind, "event_type": "user_message", "scope": "group", "session_id": records[0]["session_id"],
+        "subject_id": "100200501", "object_id": GROUP_ID,
+        "metadata": {"owner_bot_id": BOT_QQ, "platform": "aiocqhttp", "sender_name": "合成群友"},
+    }} for kind in kinds]
+    more = _archive(*records, *timeline)
+    second = await post("preview", more)
+    assert (second["accepted"], second["duplicates"], second["speaker_links"]) == (0, len(kinds), 1)
+    after = await post("commit", more, second["confirmation_token"])
+    assert (after["imported"], after["speaker_links"]) == (0, 1)
+    async with session_scope() as session:
+        links = (await session.execute(select(
+            MemoryEntityRow.source_reference, MemoryRow.subject_id,
+        ).join(MemoryRow, MemoryRow.id == MemoryEntityRow.memory_id).where(MemoryEntityRow.role == "speaker"))).all()
+        assert links == [("valid", logged_in.subject_id)]
+        assert (await session.get_one(MemoryRow, "other-copy")).text == "另一个人的历史"
+
+
+async def test_import_db_failure_in_later_batch_rolls_back_and_retries(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await _bind(logged_in)
+    size = importer.RECORD_BATCH_SIZE + 1
+    data = _archive(*(_group_record(f"atomic-{idx}") for idx in range(size)))
+    path = PREFIX + "/commit?include_group=true"
+    preview = await logged_in.client.post(PREFIX + "/preview?include_group=true", content=data, headers=HEADERS)
+    assert preview.status_code == 200 and preview.json()["accepted"] == size
+    headers = {**HEADERS, "X-Ling-Import-Token": preview.json()["confirmation_token"]}
+    original = importer._insert_memories
+    batches = 0
+
+    async def fail_second(session, **kwargs):
+        nonlocal batches
+        batches += 1
+        if batches == 2:
+            await session.execute(text("select 1 / 0"))  # An actual failed PostgreSQL transaction.
+        return await original(session, **kwargs)
+
+    with monkeypatch.context() as probe:
+        probe.setattr(importer, "_insert_memories", fail_second)
+        failed = await logged_in.client.post(path, content=data, headers=headers)
+        assert batches == 2 and failed.status_code == 500
+    async with session_scope() as session:
+        for table in (MemoryRow, MemoryEntityRow, EntityRow):
+            assert await session.scalar(select(func.count()).select_from(table)) == 0
+    retry = await logged_in.client.post(path, content=data, headers=headers)
+    assert retry.status_code == 200 and retry.json()["imported"] == size
+    replay = await logged_in.client.post(path, content=data, headers=headers)
+    assert replay.status_code == 200 and replay.json()["duplicates"] == size
 
 
 async def test_forgetting_imported_source_blocks_archive_reupload_and_restore(logged_in: TestEnv) -> None:

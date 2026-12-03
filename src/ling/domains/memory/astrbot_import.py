@@ -531,9 +531,15 @@ async def process_archive(
         if not candidates:
             continue
         # Account splits keep the memory ID but change its owning subject.
-        existing_rows = (await session.execute(select(MemoryRow.import_key, MemoryRow.id).where(
-            MemoryRow.subject_id == target.destination.subject_id, MemoryRow.import_key.in_(keys),
-        ).order_by(MemoryRow.id.desc()))).tuples().all()
+        # Look up this small batch by its indexed source keys before testing ownership.
+        # During a large, atomic import PG's stats can lag; starting with subject_id
+        # otherwise scans the same growing history for each batch.
+        keyed = select(MemoryRow.import_key, MemoryRow.id, MemoryRow.subject_id).where(
+            MemoryRow.import_key == any_(bindparam("source_keys", list(keys), type_=ARRAY(String))),
+        ).cte("batch_import_keys").prefix_with("MATERIALIZED")
+        existing_rows = (await session.execute(select(keyed.c.import_key, keyed.c.id).where(
+            keyed.c.subject_id == target.destination.subject_id,
+        ).order_by(keyed.c.id.desc()))).tuples().all()
         existing_by_key = {key: row_id for key, row_id in existing_rows if key is not None}
         for source_key, existing_id in existing_by_key.items():
             incoming_id = keys[source_key]
@@ -623,14 +629,22 @@ async def _speaker_links(
     existing = set(summaries) if write else summaries.keys() & (existing_ids or set())
     prefix = f"astrbot:{source.bot_qq}:{source.owner_qq}:event:"
     if existing:
-        rows = (await session.execute(select(
+        # Group/private evidence and retraction checks remain in SQL. Limit their
+        # input by primary key first so stale stats cannot choose a subject- or
+        # archived_at-first scan of the whole library once per batch.
+        keyed = select(
             MemoryRow.id, MemoryRow.text, MemoryRow.source_event_ids, MemoryRow.import_source,
-            MemoryRow.visibility, MemoryRow.source_visibility,
+            MemoryRow.visibility, MemoryRow.source_visibility, MemoryRow.subject_id,
+            MemoryRow.retracted, MemoryRow.archived_at, MemoryRow.supersedes, MemoryRow.source_account,
         ).where(
-            MemoryRow.id.in_(existing), MemoryRow.subject_id == owner,
-            MemoryRow.retracted.is_(False), MemoryRow.archived_at.is_(None),
-            MemoryRow.supersedes.is_(None),
-            MemoryRow.source_account == f"{target.instance_id}:{source.owner_qq}",
+            MemoryRow.id == any_(bindparam("summary_ids", list(existing), type_=ARRAY(String))),
+        ).cte("batch_summaries").prefix_with("MATERIALIZED")
+        c = keyed.c
+        rows = (await session.execute(select(
+            c.id, c.text, c.source_event_ids, c.import_source, c.visibility, c.source_visibility,
+        ).where(
+            c.subject_id == owner, c.retracted.is_(False), c.archived_at.is_(None),
+            c.supersedes.is_(None), c.source_account == f"{target.instance_id}:{source.owner_qq}",
         ))).all()
         allowed = {
             row.id for row in rows
@@ -691,9 +705,19 @@ async def _speaker_links(
             for (mid, key), observation in links.items()
         ])
         return len(list(created))
-    joined_links = (await session.execute(select(MemoryEntityRow.memory_id, MemoryEntityRow.entity_id).where(
-        MemoryEntityRow.memory_id.in_(summaries), MemoryEntityRow.record_type == "memory",
-        MemoryEntityRow.entity_id == any_(bindparam("entity_ids", list(entity_ids.values()), type_=ARRAY(String))),
+    if not entity_ids:
+        return len(links)
+    # Prefer the memory-leading primary key over the entity index: a popular
+    # speaker can have links throughout the archive, not just in this batch.
+    batch_links = select(
+        MemoryEntityRow.memory_id, MemoryEntityRow.entity_id, MemoryEntityRow.record_type,
+    ).where(
+        MemoryEntityRow.memory_id == any_(bindparam("linked_mids", list(summaries), type_=ARRAY(String))),
+    ).cte("batch_links").prefix_with("MATERIALIZED")
+    c_links = batch_links.c
+    joined_links = (await session.execute(select(c_links.memory_id, c_links.entity_id).where(
+        c_links.record_type == "memory",
+        c_links.entity_id == any_(bindparam("entity_ids", list(entity_ids.values()), type_=ARRAY(String))),
     ))).tuples().all()
     existing_links = {(memory_id, entity_id) for memory_id, entity_id in joined_links}
     return sum((mid, entity_ids.get(key)) not in existing_links for mid, key in links)
