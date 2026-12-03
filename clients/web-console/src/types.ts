@@ -1156,6 +1156,8 @@ export interface SecretStatus {
 export interface ProbeResult {
   /** 单模型探测时后端会回填被测模型；目录探测没有这一项。 */
   model_id?: string;
+  /** 单模型探测；旧服务端和目录探测没有 status。ok 仅表示已证实可用。 */
+  status?: 'available' | 'inconclusive' | 'unavailable';
   provider_id: string;
   ok: boolean;
   detail: string;

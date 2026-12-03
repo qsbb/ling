@@ -520,6 +520,15 @@ class ModelError(Exception):
         self.retriable = retriable
 
 
+class ModelNotFoundError(ModelError):
+    """The provider explicitly rejected the model ID (not merely an HTTP 404)."""
+
+    safe_detail = "供应商找不到该模型，请检查模型 ID 和访问权限"
+
+    def __init__(self) -> None:
+        super().__init__(ModelErrorKind.error, self.safe_detail, retriable=False)
+
+
 @dataclass(frozen=True)
 class ToolDefinition:
     """一个可以被模型调用的工具（**与供应商无关**的定义）。
@@ -664,6 +673,8 @@ class ProbeResult:
     detail: str
     latency_ms: int | None = None
     models: list[str] = field(default_factory=list)
+    # Keep ok=False for clients expecting a bool; no visible output is not a rejection.
+    inconclusive: bool = False
 
 
 @dataclass
