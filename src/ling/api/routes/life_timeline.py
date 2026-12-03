@@ -57,6 +57,7 @@ from fastapi import APIRouter, Query, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from ling.api.deps import ConfigDep, CurrentAuth, DbSession, RouterDep, SettingsDep
 from ling.api.errors import LingError
@@ -609,28 +610,44 @@ async def _load_facts(
             reaches_window,
         )
         .order_by(activity_start, ActivityRow.id)
-        .limit(FACTS_LIMIT)
     )
-    rows = list((await session.execute(stmt)).scalars())
-
-    private_segment_ids: set[str] = set()
-    if not is_owner:
-        segment_ids = {item.schedule_segment_id for item in rows if item.schedule_segment_id}
-        if segment_ids:
-            private_segment_ids = {
-                item.id for item in await session.scalars(select(ScheduleSegmentRow).where(
-                    ScheduleSegmentRow.actor_id == actor_id, ScheduleSegmentRow.id.in_(segment_ids),
-                )) if calendar_source_refs(item.source_event_ids)
-            }
+    if is_owner:
+        rows = list((await session.execute(stmt.limit(FACTS_LIMIT))).scalars())
+    else:
+        # Refinement only writes a parent reference; activities may get only
+        # that immediate leaf's references. Check all three legal levels,
+        # including superseded ancestors and ancestors outside the view window.
+        leaf = aliased(ScheduleSegmentRow)
+        parent = aliased(ScheduleSegmentRow)
+        root = aliased(ScheduleSegmentRow)
+        lineage = (
+            stmt.add_columns(leaf.id, leaf.source_event_ids, parent.source_event_ids, root.source_event_ids)
+            .outerjoin(leaf, and_(leaf.id == ActivityRow.schedule_segment_id, leaf.actor_id == actor_id))
+            .outerjoin(parent, and_(parent.id == leaf.parent_id, parent.plan_id == leaf.plan_id))
+            .outerjoin(root, and_(root.id == parent.parent_id, root.plan_id == parent.plan_id))
+        )
+        rows = []
+        # Stop after the same public cap, not after FACTS_LIMIT raw rows:
+        # otherwise private facts can displace public facts and reveal existence.
+        stream = await session.stream(lineage.execution_options(yield_per=FACTS_LIMIT))
+        try:
+            async for activity, leaf_id, leaf_refs, parent_refs, root_refs in stream:
+                if (
+                    (activity.schedule_segment_id and leaf_id is None)
+                    or (activity.plan_id and activity.plan_id.startswith("lcal_"))
+                    or any(calendar_source_refs(refs) for refs in (
+                        activity.source_event_ids, leaf_refs, parent_refs, root_refs,
+                    ))
+                ):
+                    continue
+                rows.append(activity)
+                if len(rows) >= FACTS_LIMIT:
+                    break
+        finally:
+            await stream.close()
     facts: list[LifeTimelineFact] = []
     hidden = 0
     for row in rows:
-        if not is_owner and (
-            calendar_source_refs(row.source_event_ids)
-            or row.schedule_segment_id in private_segment_ids
-            or bool(row.plan_id and row.plan_id.startswith("lcal_"))
-        ):
-            continue
         if not visible_to(row.visibility, is_owner=is_owner):
             hidden += 1
             continue

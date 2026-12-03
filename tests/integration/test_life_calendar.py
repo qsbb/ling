@@ -111,3 +111,96 @@ async def test_calendar_source_is_private_without_counts_or_exact_free_slots(log
         assert not any(item["anchor_kind"] == "commitment" for item in day["segments"])
         before = (await member.get(f"/v1/life/timeline?date={DAY - timedelta(days=1)}")).json()
         assert before["hidden_intent_count"] == 0 and not before["has_private_content"]
+
+
+async def test_refined_calendar_activity_has_no_member_busy_time_or_hidden_count(logged_in, monkeypatch):
+    from ling.api.routes import life_timeline
+    from ling.domains.agenda.timeline import (
+        CoarseSegment,
+        RefineChild,
+        RefineTarget,
+        _commit_refinement,
+        local_minute_instant,
+    )
+    from ling.infra.models import ActivityRow, SceneCommitRow
+    from tests.integration.test_life_timeline import _login, _member_client
+
+    start = local_minute_instant(DAY, 600, ZONE)
+    now = start + timedelta(minutes=15)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    monkeypatch.setattr(life_timeline, "datetime", Clock)
+    async with session_scope() as session:
+        plan = await ensure_day_plan(session, actor_id=ACTOR, plan_day=DAY, timezone=ZONE, now=NOW)
+        parent = ScheduleSegmentRow(
+            id="private-calendar-block", plan_id=plan.plan_id, actor_id=ACTOR,
+            kind="leisure", title="私人安排", start_at=start, end_at=start + timedelta(hours=2),
+            source_event_ids=["life_calendar", "intention:private-mall"], revision_created=plan.revision,
+        )
+        session.add(parent)
+        await session.flush()
+
+        def target(item, revision, next_layer):
+            return RefineTarget(
+                plan_id=plan.plan_id, plan_day=DAY, revision=revision,
+                parent=CoarseSegment(item.id, item.layer, item.kind, item.title, item.start_at, item.end_at),
+                window_start=item.start_at, window_end=item.end_at, child_layer=next_layer, actor_id=ACTOR,
+            )
+
+        hour_end = start + timedelta(hours=1)
+        revision = await _commit_refinement(
+            session, target=target(parent, plan.revision, "hour"),
+            children=[RefineChild("hour", "leisure", "细化到小时", start, hour_end, None)], now=NOW,
+        )
+        hour = (await session.scalars(select(ScheduleSegmentRow).where(
+            ScheduleSegmentRow.parent_id == parent.id,
+        ))).one()
+        await _commit_refinement(
+            session, target=target(hour, revision, "minute"),
+            children=[RefineChild("minute", "leisure", "细化到分钟", start, hour_end, None)], now=NOW,
+        )
+        leaf = (await session.scalars(select(ScheduleSegmentRow).where(
+            ScheduleSegmentRow.parent_id == hour.id,
+        ))).one()
+        # Assert the production refinement path really does omit the direct marker;
+        # the test must exercise the ancestor-only path, not direct filtering.
+        assert leaf.source_event_ids == [f"refine:{hour.id}"]
+        assert hour.source_event_ids == [f"refine:{parent.id}"]
+        session.add_all([
+            ActivityRow(
+                id="private-refined-activity", actor_id=ACTOR, kind="leisure", state="running",
+                started_at=start, origin="simulated", schedule_segment_id=leaf.id,
+                source_event_ids=leaf.source_event_ids, visibility="subject_private",
+            ),
+            ActivityRow(
+                id="ordinary-activity", actor_id=ACTOR, kind="reading", state="running",
+                started_at=start + timedelta(minutes=5), origin="simulated", visibility="subject_private",
+            ),
+            SceneCommitRow(
+                actor_id=ACTOR, state="errand", activity_id="private-refined-activity",
+                committed_at=start, valid_until=hour_end,
+            ),
+        ])
+
+    async def get_timeline(client):
+        response = await client.get(f"/v1/life/timeline?date={DAY}")
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    owner = await get_timeline(logged_in.client)
+    assert {item["activity_id"] for item in owner["facts"]} == {"private-refined-activity", "ordinary-activity"}
+    assert next(item for item in owner["facts"] if item["activity_id"] == "private-refined-activity")["scene_valid_until"]
+
+    await _create_member()
+    async with _member_client(logged_in) as member:
+        await _login(member)
+        view = await get_timeline(member)
+    assert {item["activity_id"] for item in view["facts"]} == {"ordinary-activity"}
+    assert view["facts"][0]["scene_valid_until"] is None
+    assert view["hidden_fact_count"] == 0
+    assert view["hidden_segment_count"] == 0
+    assert not view["has_private_content"]
