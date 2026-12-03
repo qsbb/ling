@@ -283,6 +283,23 @@ async def _write(
     for i, msg in enumerate(targets):
         last = i == len(targets) - 1
         row = by_msg.get(msg) if msg else by_event
+        if (
+            row is not None
+            and msg
+            and last
+            and event_key
+            and row.id == _digest("local", msg)
+            and (by_event is None or by_event.message_id is None)
+        ):
+            # The worker can finish after the business commit but before this
+            # initial intake observation. Promote the *local-only* alias to the
+            # canonical raw-log link; never merge two independently bound events.
+            if by_event is not None:
+                row.phases = [*row.phases, *by_event.phases]
+                row.updated_at = max(row.updated_at, by_event.updated_at)
+                await session.delete(by_event)
+                await session.flush()  # free canonical PK before promotion
+            row.id = event_key
         if row is None and last and by_event and by_event.message_id in (None, msg):
             row = by_event
         if row is None:

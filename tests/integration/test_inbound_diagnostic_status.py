@@ -279,3 +279,53 @@ async def test_definitive_negative_receipt_does_not_remain_unknown(logged_in: Te
         await DeliveryService(session).reconcile(negative, op)
     current = (await _items(logged_in))[0]["current"]
     assert current["status"] == "send_failed" and current["parts_sent"] == 0
+
+
+async def test_late_intake_promotes_completed_local_alias_and_preserves_exact_raw_link(
+    logged_in: TestEnv,
+) -> None:
+    from sqlalchemy import delete
+
+    from ling.infra.models import InboundDiagnostic, Message
+
+    await _setup(logged_in)
+    await _say(logged_in, "并发样本", 901)
+    async with session_scope() as session:
+        source = await session.scalar(select(Message.id).where(Message.role == "user"))
+        assert source
+        await session.execute(delete(InboundDiagnostic))
+    now = utcnow()
+    event = dict(
+        scope="synthetic-scope", event_id="same-opaque-event", channel="onebot", is_group=False
+    )
+    other = dict(event, scope="separate-connector")
+    # Same time / same external ID in another scope must *not* share the reply.
+    await diag.publish_inbound(**other, status="waiting", reason="ticket_burst", observed_at=now)
+    await diag.publish_inbound(
+        **event, status="processing", reason="inbound_processing", observed_at=now
+    )
+    await diag.publish_inbound(
+        channel="onebot",
+        is_group=False,
+        message_ids=(source,),
+        status="delivered",
+        reason="delivery_confirmed",
+        observed_at=now + timedelta(seconds=2),
+        parts_sent=1,
+        parts_total=1,
+    )
+    await diag.publish_inbound(
+        **event,
+        message_ids=(source,),
+        status="waiting",
+        reason="ticket_burst",
+        observed_at=now + timedelta(seconds=1),
+    )
+    canonical = diag.event_diagnostic_id(event["scope"], event["event_id"])
+    found = (await logged_in.client.get(URL, params={"entry_id": canonical})).json()["items"]
+    (row,) = found
+    assert row["current"]["status"] == "delivered" and row["current"]["parts_sent"] == 1
+    assert [phase["status"] for phase in row["history"]] == ["processing", "waiting"]
+    all_rows = await _items(logged_in)
+    assert len(all_rows) == 2
+    assert [r["current"]["status"] for r in all_rows if r["id"] != canonical] == ["waiting"]
