@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 
 import httpx
 import pytest
 
+from ling.api.routes import settings as settings_routes
 from tests.integration.conftest import TestEnv
 
 pytestmark = pytest.mark.w0_web
@@ -28,9 +30,14 @@ async def test_model_probe_distinguishes_evidence_without_echoing_provider_data(
         "denied": ("unavailable", "鉴权失败"),
         "unknown-model": ("unavailable", "找不到该模型"),
         "stream-error": ("unavailable", "找不到该模型"),
+        "rate-limit": ("inconclusive", "限流（HTTP 429）"),
+        "unavailable-upstream": ("inconclusive", "服务暂时异常（HTTP 503）"),
+        "upstream-timeout": ("inconclusive", "模型探测超时"),
+        "read-timeout": ("inconclusive", "模型探测超时"),
+        "connection-refused": ("inconclusive", "未能连接供应商"),
         "bad-endpoint": ("unavailable", "检查端点"),
     }
-    models = [{"model_id": model_id} for model_id in cases]
+    models = [{"model_id": model_id} for model_id in (*cases, "probe-deadline")]
     draft = await logged_in.client.put(
         "/v1/settings/draft",
         json={
@@ -70,7 +77,9 @@ async def test_model_probe_distinguishes_evidence_without_echoing_provider_data(
     assert published.status_code == 200, published.text
     calls = []
 
-    def upstream(request: httpx.Request) -> httpx.Response:
+    cancelled = asyncio.Event()
+
+    async def upstream(request: httpx.Request) -> httpx.Response:
         assert (
             request.method == "POST"
             and str(request.url) == "http://stub.invalid/v1/chat/completions"
@@ -84,6 +93,22 @@ async def test_model_probe_distinguishes_evidence_without_echoing_provider_data(
             return httpx.Response(
                 {"auth": 401, "denied": 403, "bad-endpoint": 404}[model], text=secret
             )
+        if model == "rate-limit":
+            return httpx.Response(429, text=secret)
+        if model == "unavailable-upstream":
+            # A 5xx status is transient evidence, even if a broken gateway echoes this code.
+            return httpx.Response(503, json=err)
+        if model == "upstream-timeout":
+            return httpx.Response(408, text=secret)
+        if model == "read-timeout":
+            raise httpx.ReadTimeout(secret, request=request)
+        if model == "connection-refused":
+            raise httpx.ConnectError(secret, request=request)
+        if model == "probe-deadline":
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
         if model == "unknown-model":
             return httpx.Response(404, json=err)
         events: list[dict] = [{"choices": [{"delta": {"reasoning_content": reasoning}}]}]
@@ -125,7 +150,18 @@ async def test_model_probe_distinguishes_evidence_without_echoing_provider_data(
         "/v1/settings/providers/capped/model-probe", json={"model_id": "visible"}
     )
     assert limited.json()["status"] == "available"
-    assert [name for name, _ in calls] == [*cases, "visible"]  # no retries, no catalog, no fallback
-    assert all(4 < budget <= 512 for _, budget in calls[:-1])
     assert calls[-1][1] == 32
+    monkeypatch.setattr(settings_routes, "_CHAT_MODEL_PROBE_TIMEOUT_SECONDS", 0.05)
+    deadline = await logged_in.client.post(
+        "/v1/settings/providers/fixture/model-probe", json={"model_id": "probe-deadline"}
+    )
+    assert deadline.status_code == 200
+    assert deadline.json()["ok"] is False and deadline.json()["status"] == "inconclusive"
+    assert "模型探测超时" in deadline.json()["detail"] and cancelled.is_set()
+    assert [name for name, _ in calls] == [
+        *cases,
+        "visible",
+        "probe-deadline",
+    ]  # exactly one attempt
+    assert all(4 < budget <= 512 for _, budget in calls[: len(cases)])
     assert reasoning not in caplog.text and secret not in caplog.text

@@ -169,6 +169,7 @@ class ChatResponsesProvider(ModelUsageTracker):
                         ModelErrorKind.unavailable,
                         f"供应商 {self.provider_id} 限流，请稍后重试",
                         retriable=True,
+                        http_status=response.status_code,
                     )
                 if response.status_code >= 400:
                     body = (await response.aread()).decode("utf-8", "replace")[:400]
@@ -176,6 +177,7 @@ class ChatResponsesProvider(ModelUsageTracker):
                         ModelErrorKind.error,
                         f"供应商返回 HTTP {response.status_code}: {body}",
                         retriable=response.status_code >= 500,
+                        http_status=response.status_code,
                     )
                 # 官方 completed 带最终 output。兼容只在 output_item.done 给出
                 # 完整 item 的端点，但仍然要求整步结束；绝不执行未完成的参数分片。

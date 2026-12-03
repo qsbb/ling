@@ -1894,6 +1894,9 @@ async def probe_provider(
     }
 
 
+_CHAT_MODEL_PROBE_TIMEOUT_SECONDS = 20
+
+
 @router.post("/settings/providers/{provider_id}/model-probe")
 async def probe_provider_model(
     provider_id: str,
@@ -1925,10 +1928,13 @@ async def probe_provider_model(
         )
     else:
         try:
-            async with asyncio.timeout(20):
+            async with asyncio.timeout(_CHAT_MODEL_PROBE_TIMEOUT_SECONDS):
                 result = await router_.probe_model(effective, provider_id, model_id)
         except TimeoutError:
-            result = ProbeResult(ok=False, detail="模型连接检查超时", latency_ms=20_000)
+            result = ProbeResult(
+                ok=False, detail="模型探测超时，可稍后手动重试", inconclusive=True,
+                latency_ms=int(_CHAT_MODEL_PROBE_TIMEOUT_SECONDS * 1000),
+            )
     return {
         "provider_id": provider_id,
         "model_id": model_id,
