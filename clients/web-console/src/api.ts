@@ -1453,7 +1453,7 @@ export const api = {
     if (cursor) params.set('cursor', cursor);
     return request<SubjectDetailPage<SubjectDetailItems[K]>>(
       `/v1/accounts/subjects/${encodeURIComponent(subjectId)}/details?${params}`,
-      { signal },
+      { signal, cache: 'no-store' },
     );
   },
   mergeSubjects(body: { source_id: string; target_id: string }): Promise<MergeResult> {

@@ -242,6 +242,9 @@ async function openRelations(
       if (failDetail && section === 'memories') {
         return route.fulfill(json({ error: { code: 'internal', message: '暂时无法读取记忆' } }, 503));
       }
+      if (!store.some((row) => row.subject_id === subjectId)) return route.fulfill(json({
+        error: { code: 'not_found', message: '身份不存在' },
+      }, 404));
       const isSelf = subjectId === 'subj_0000';
       const cursor = url.searchParams.get('cursor');
       if (section === 'accounts') {
@@ -268,7 +271,9 @@ async function openRelations(
       const items = isSelf
         ? [{ memory_id: cursor ? 'memory-b' : 'memory-a', text: cursor ? '第二条记忆' : '第一条记忆', kind: 'assertion', visibility: 'subject_private', created_at: null, valid_until: null }]
         : [{ memory_id: 'memory-public', text: '第二个人的公开记忆', kind: 'assertion', visibility: 'public', created_at: null, valid_until: null }];
-      return route.fulfill(json({ section, access: isSelf ? 'full' : 'public', items, next_cursor: isSelf && !cursor ? 'next' : null }));
+      return route.fulfill(json({ section, access: isSelf ? 'full' : 'public',
+        subject_name: store.find((row) => row.subject_id === subjectId)?.display_name,
+        items, next_cursor: isSelf && !cursor ? 'next' : null }));
     }
     if (pathname === '/v1/accounts/subjects/merge' && method === 'POST') {
       const body = JSON.parse(route.request().postData() ?? '{}') as {
@@ -444,6 +449,53 @@ describe('关系页：不再卡死（真浏览器）', () => {
     const section = page.getByTestId('subject-detail').getByLabel('近期关系事件');
     await expect.poll(async () => section.innerText()).toContain('暂无可显示的关系事件');
     expect(await section.innerText()).toContain('可追溯到本人未撤回私聊的关系事件');
+  }, TEST_TIMEOUT);
+
+  it('个人档案 → 相关记忆按 ID 而非同名正文；换页、刷新、清除后可后退', async (ctx) => {
+    if (skip(ctx)) return;
+    resetStore(SUBJECTS.slice(0, 2).map((person) => ({ ...person, display_name: '同名' })));
+    const { page, calls } = await openRelations({ width: 375, height: 812 });
+    const unfiltered: string[] = [];
+    page.on('request', (request) => {
+      if (new URL(request.url()).pathname === '/v1/memory') unfiltered.push(request.url());
+    });
+    await page.getByTestId('dossier-tab-profile').click();
+    await page.getByRole('button', { name: '查看相关记忆' }).click();
+    const heading = page.getByRole('heading', { name: /自然人筛选：同名/ });
+    await heading.waitFor();
+    expect(new URL(page.url()).searchParams.get('subject')).toBe('subj_0000');
+    expect(new URL(page.url()).searchParams.has('q')).toBe(false);
+    await page.getByRole('button', { name: '加载更多记忆' }).click();
+    await page.getByText('第二条记忆', { exact: true }).waitFor();
+    expect(calls.some((c) => c.path.endsWith('/subj_0000/details') && c.query.cursor === 'next')).toBe(true);
+    await page.reload();
+    await page.getByText('第一条记忆', { exact: true }).waitFor();
+    expect(await page.getByText('第二个人的公开记忆').count()).toBe(0);
+    await page.getByRole('button', { name: '刷新相关记忆' }).click();
+    await heading.waitFor();
+    expect(unfiltered).toEqual([]);
+    await page.getByRole('button', { name: '清除自然人筛选' }).click();
+    await expect.poll(() => unfiltered.length).toBeGreaterThan(0);
+    expect(new URL(page.url()).searchParams.has('subject')).toBe(false);
+    await page.goBack();
+    await heading.waitFor();
+  }, TEST_TIMEOUT);
+
+  it('未知、空白、重复的自然人 ID 不回退到全部记忆', async (ctx) => {
+    if (skip(ctx)) return;
+    resetStore();
+    const { page } = await openRelations({ width: 1440, height: 900 });
+    const paths: string[] = [];
+    page.on('request', (request) => { paths.push(new URL(request.url()).pathname); });
+    for (const query of ['subject=', 'subject=subj_0000&subject=subj_0001']) {
+      await page.goto(`${baseUrl}/memory?tab=list&${query}`);
+      await page.getByText('无效的自然人筛选。', { exact: false }).last().waitFor();
+    }
+    await page.goto(`${baseUrl}/memory?tab=list&subject=missing`);
+    await page.getByRole('button', { name: '重试', exact: true }).waitFor();
+    expect(paths).toContain('/v1/accounts/subjects/missing/details');
+    expect(paths).not.toContain('/v1/memory');
+    expect(await page.getByText('第一条记忆', { exact: true }).count()).toBe(0);
   }, TEST_TIMEOUT);
 
   it('详情某一部分失败时保留其他部分并可重试', async (ctx) => {

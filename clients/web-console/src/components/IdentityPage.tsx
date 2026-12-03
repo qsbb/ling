@@ -6,7 +6,7 @@
  * - **左栏（320px 通讯录名册）**：服务端搜索 + 快捷筛选（全部 / 主人与认识 / 已合并）
  *   + 紧凑自然人条目（暖色首字头像、姓名、信任等级、平台概况与尾号），选中即在右栏展开。
  * - **右栏（1fr 统一人物档案卡）**：大号首字头像、姓名与信任/合并徽标、账号概况、
- *   操作栏（改名 / 合并到别人 / 拆开合并 / 在记忆页查看 →），以及分段标签
+ *   操作栏（改名 / 合并到别人 / 拆开合并 / 查看相关记忆），以及分段标签
  *   （关联账号 / 关系事件 / 可见记忆）。
  * - **URL 深链**：支持 `/relationships?subject=<id>` 与 `/relationships?q=<name>`，
  *   从记忆页跳转过来时自动筛选并选中对应的人。
@@ -46,7 +46,7 @@ type DossierTab = Exclude<SubjectDetailTab, 'all'> | 'profile';
 interface IdentityNotice {
   tone: 'ok' | 'error';
   text: string;
-  memoryQuery?: string;
+  memorySubjectId?: string;
 }
 
 const TRUST_LABELS: Record<string, string> = {
@@ -104,9 +104,8 @@ function readInitialDeepLink(): { subjectId: string | null; query: string } {
   return { subjectId, query };
 }
 
-function memoryHrefFor(displayName: string | null | undefined, fallbackId?: string): string {
-  const query = (displayName ?? '').trim() || (fallbackId ?? '').trim();
-  return query ? `/memory?tab=list&q=${encodeURIComponent(query)}` : '/memory?tab=list';
+function memoryHrefFor(subjectId: string): string {
+  return `/memory?tab=list&subject=${encodeURIComponent(subjectId)}`;
 }
 
 function trustLabel(trustLevel: string): string {
@@ -436,7 +435,7 @@ export function IdentityPage({ onBack, viewer }: IdentityPageProps) {
         text: result.moved === 0
           ? `已把「${mergeSource.displayName || '未命名'}」认成「${targetLabel}」。数据没有搬动，随时可以拆开。`
           : `已合并，但有 ${result.moved} 条数据被搬动了——这不该发生，请检查实现。`,
-        memoryQuery: mergeTarget.displayName || mergeTarget.subjectId,
+        memorySubjectId: mergeTarget.subjectId,
       });
       const targetId = mergeTarget.subjectId;
       setMergeSource(null);
@@ -462,7 +461,7 @@ export function IdentityPage({ onBack, viewer }: IdentityPageProps) {
         text: result.restored_memories > 0
           ? `已拆开「${sourceName || '未命名记录'}」，并把合并期间写的 ${result.restored_memories} 条记忆归还原主。`
           : `已拆开「${sourceName || '未命名记录'}」。`,
-        memoryQuery: sourceName || source.subject_id,
+        memorySubjectId: source.subject_id,
       });
       await load(appliedSearch, { preferredSubjectId: source.subject_id });
       setReturnTo(source.subject_id);
@@ -550,7 +549,7 @@ export function IdentityPage({ onBack, viewer }: IdentityPageProps) {
   );
 
   const openSubjectMemory = (person: SubjectRow) => {
-    navigate(memoryHrefFor(person.display_name, person.subject_id));
+    navigate(memoryHrefFor(person.subject_id));
   };
 
   const noneAtAll = !loading && !error && subjects.length === 0;
@@ -595,11 +594,11 @@ export function IdentityPage({ onBack, viewer }: IdentityPageProps) {
           data-testid="identity-message"
         >
           <span className="id-notice__text">{notice.text}</span>
-          {notice.tone === 'ok' && notice.memoryQuery ? (
+          {notice.tone === 'ok' && notice.memorySubjectId ? (
             <button
               type="button"
               className="btn id-notice__action"
-              onClick={() => navigate(memoryHrefFor(notice.memoryQuery))}
+              onClick={() => { if (notice.memorySubjectId) navigate(memoryHrefFor(notice.memorySubjectId)); }}
               data-testid="notice-check-memory"
             >
               去记忆页核对归属 →
@@ -878,7 +877,7 @@ export function IdentityPage({ onBack, viewer }: IdentityPageProps) {
                     onClick={() => openSubjectMemory(selectedSubject)}
                     data-testid="open-memory-link"
                   >
-                    在记忆页查看 →
+                    查看相关记忆
                   </button>
                 </div>
               </header>

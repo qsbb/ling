@@ -2232,6 +2232,7 @@ def _parse_subject_detail_cursor(
 @router.get("/accounts/subjects/{subject_id}/details")
 async def subject_details(
     subject_id: str,
+    response: Response,
     auth: CurrentAuth,
     session: DbSession,
     settings: SettingsDep,
@@ -2244,12 +2245,15 @@ async def subject_details(
 
     from ling.domains.identity.service import IdentityService
     from ling.domains.memory.purge import open_purge_subjects
+    from ling.domains.memory.service import active_source
+    from ling.domains.persona.current import effective_persona_id
     from ling.infra.models import (
         ActorAccount,
         MemoryPurgeTombstone,
         MemoryRow,
         Message,
         RelationshipEvent,
+        SessionPolicyRow,
         Subject,
         Turn,
         Window,
@@ -2258,7 +2262,9 @@ async def subject_details(
     if not 1 <= limit <= 100:
         raise LingError(ErrorCode.invalid_request, "limit 必须在 1..100 之间", status_code=422)
     cursor_id, cursor_at = _parse_subject_detail_cursor(section, cursor)
-    if await session.get(Subject, subject_id) is None:
+    response.headers["Cache-Control"] = "no-store"
+    subject = await session.get(Subject, subject_id)
+    if subject is None:
         raise LingError(ErrorCode.not_found, "身份不存在", status_code=404)
 
     # 合并只改变账号的归属视图，不向其他主体授予私有内容的权限。
@@ -2322,13 +2328,26 @@ async def subject_details(
     else:
         group = await IdentityService(session).subject_group(subject_id)
         if own_subject and await open_purge_subjects(session, subject_ids=list(group)):
-            return {"section": section, "access": "purging", "items": [], "next_cursor": None}
+            return {"section": section, "subject_name": subject.display_name, "access": "purging",
+                    "items": [], "next_cursor": None}
         access = "full" if own_subject else "public"
         visible = ("subject_private", "public") if own_subject else ("public",)
         # 两个字段都要核验：从群聊或私聊得来的内容不能仅因 visibility 标为
         # public 就跨来源公开。清理墓碑也参与每次查询，避免清理前残留被读到。
+        persona_id = await effective_persona_id(session)
         query = select(MemoryRow).where(
             MemoryRow.subject_id == subject_id,
+            active_source(MemoryRow),
+            # Global/manual records have no source window. Window-bound evidence must
+            # still belong to this actor/persona and be visible at its actual source.
+            or_(
+                and_(MemoryRow.source_window_id.is_(None), MemoryRow.turn_id.is_(None)),
+                exists().where(
+                    Window.id == MemoryRow.source_window_id,
+                    Window.actor_id == _actor_id(settings), Window.persona_id == persona_id,
+                    Window.subject_id == subject_id, Window.visibility.in_(visible),
+                ),
+            ),
             MemoryRow.retracted.is_(False),
             MemoryRow.archived_at.is_(None),
             MemoryRow.visibility.in_(visible),
@@ -2338,6 +2357,10 @@ async def subject_details(
                 MemoryPurgeTombstone.state.in_(("pending", "running", "failed")),
             ),
         )
+        if not own_subject:
+            query = query.where(~exists().where(
+                SessionPolicyRow.subject_id == subject_id, SessionPolicyRow.mode == "sealed",
+            ))
         if cursor_id is not None and cursor_at is not None:
             query = query.where(
                 or_(
@@ -2383,7 +2406,10 @@ async def subject_details(
             }
             for row in page
         ]
-    return {"section": section, "access": access, "items": items, "next_cursor": next_cursor}
+    return {
+        "section": section, "access": access, "items": items, "next_cursor": next_cursor,
+        **({"subject_name": subject.display_name} if section == "memories" else {}),
+    }
 
 
 @router.get("/accounts/subjects/{subject_id}/profile")
