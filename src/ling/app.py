@@ -564,6 +564,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(backup_restore.router, prefix="/v1")
     app.include_router(sessions.router, prefix="/v1")
     app.include_router(window_policy_routes.router, prefix="/v1")
+    from ling.api.routes import chat_disclosure
+    app.include_router(chat_disclosure.router, prefix="/v1")
     app.include_router(chat.router, prefix="/v1")
     app.include_router(desktop.router, prefix="/v1")
     from ling.api.routes import live, transcriptions

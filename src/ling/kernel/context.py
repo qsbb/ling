@@ -736,7 +736,6 @@ class ContextCompiler:
 
     async def _living_soul_context(
         self, snapshot: AudienceSnapshot, *, is_group: bool, purge_open: bool,
-        agenda_summary: str = "",
     ) -> list[ContextContribution]:
         if purge_open or not snapshot.allows_long_term_memory():
             return []
@@ -860,7 +859,6 @@ class ContextCompiler:
             from ling.domains.persona.self_canon import (
                 SELF_CANON_FILENAME,
                 SelfCanonStore,
-                reconcile_with_agenda,
                 render_self_canon_hint,
             )
 
@@ -869,10 +867,6 @@ class ContextCompiler:
             )
             text = render_self_canon_hint(entries)
             if text:
-                if agenda_summary and not is_group:
-                    warnings = reconcile_with_agenda(entries, agenda_summary)
-                    if warnings:
-                        text += "\n日程对账提醒：" + "；".join(warnings)
                 contributions.append(ContextContribution(
                     lane="self_state", text=text, origin=Origin.model_inference,
                     visibility=Visibility.public if is_group else Visibility.subject_private,
@@ -1475,7 +1469,8 @@ class ContextCompiler:
         # 自我投影：精力/场景等"我此刻是什么状态"。
         # 与情绪分开：情绪是**短时反应**，这里是**持续生活**。
         # 聚合走 kernel/self_view，避免每个调用点自己发明过滤规则。
-        agenda_summary = ""
+        # Ordinary streaming/retained turns have no disclosure delivery guard.
+        # Do not derive reconciliation warnings from private calendar material.
         try:
             from ling.kernel.self_view import SelfViewBuilder
 
@@ -1487,9 +1482,7 @@ class ContextCompiler:
                 sealed=snapshot.mode.value == "sealed",
                 is_group=bool(getattr(snapshot, "is_group", False)),
             ).build()
-            agenda_summary = "；".join(
-                fragment.text for fragment in self_view.fragments if fragment.source == "agenda"
-            )
+            self_view = self_view.for_ordinary_turn()
             rendered = self_view.render(budget_chars=DEFAULT_BUDGETS["self_state"])
             if rendered:
                 contributions.append(
@@ -2338,7 +2331,6 @@ class ContextCompiler:
         try:
             living_contributions = await self._living_soul_context(
                 snapshot, is_group=is_group, purge_open=purge_in_progress,
-                agenda_summary=agenda_summary,
             )
         except Exception as exc:  # noqa: BLE001 - 可选上下文的装配失败不阻断对话
             logger.debug("活人演化上下文不可用 type=%s", type(exc).__name__)
