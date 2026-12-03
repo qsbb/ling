@@ -67,7 +67,7 @@ async def resolve_scope(session: AsyncSession, *, owner: str, actor: str, window
         from ling.domains.role_inheritance.service import load_committed_owner_material
         material = await load_committed_owner_material(
             session, actor_id=actor, persona_id=preview_persona_id, viewer_subject_id=owner,
-            forget_generation=row.forget_generation, is_group=False, sealed=False,
+            forget_generation=row.forget_generation, is_group=False, sealed=False, message=None,
         )
         revision = await session.scalar(select(Persona.revision).where(Persona.id == preview_persona_id))
         if not material or revision is None:
@@ -94,7 +94,9 @@ def _when(dt: datetime, tz: str) -> str:
     return dt.astimezone(resolve_timezone(tz)).strftime("%Y-%m-%d %H:%M")
 
 
-async def _source(session: AsyncSession, scope: Scope, ref: str) -> Source | None:
+async def _source(
+    session: AsyncSession, scope: Scope, ref: str, *, message: str | None = None,
+) -> Source | None:
     kind, _, key = ref.partition(":")
     if not key or not scope.readable:
         return None
@@ -137,7 +139,7 @@ async def _source(session: AsyncSession, scope: Scope, ref: str) -> Source | Non
 
         rows = await load_committed_owner_material(
             session, actor_id=scope.actor, persona_id=scope.persona, viewer_subject_id=scope.subject,
-            forget_generation=scope.generation, is_group=False, sealed=False,
+            forget_generation=scope.generation, is_group=False, sealed=False, message=message,
         )
         for item in rows:
             if item.get("source_ref") != ref or item.get("audience") != "owner_private":
@@ -147,6 +149,10 @@ async def _source(session: AsyncSession, scope: Scope, ref: str) -> Source | Non
             revision = item.get("revision")
             if not isinstance(revision, int):
                 continue
+            if item.get("kind") == "worldbook":
+                return Source(revision, "inheritance",
+                              summary="有一条命中话题的已审核世界设定。",
+                              detail=f"世界设定（{item['strength']}；{item['awareness']}）：{item['text']}")
             return Source(revision, "inheritance",
                           summary="有一条与角色有关的已审核前史材料。",
                           detail=f"角色前史（{item['strength']}；{item['awareness']}）：{item['text']}")
@@ -208,7 +214,9 @@ class Projection:
     fields: tuple[Field, ...]
 
 
-async def project(session: AsyncSession, scope: Scope, *, limit: int = 12) -> Projection:
+async def project(
+    session: AsyncSession, scope: Scope, *, limit: int = 12, message: str = "",
+) -> Projection:
     if not scope.readable:
         return Projection(scope, ())
     grants = await session.scalars(select(Grant).where(
@@ -217,7 +225,7 @@ async def project(session: AsyncSession, scope: Scope, *, limit: int = 12) -> Pr
     fields: list[Field] = []
     # A stale or ineligible record cannot consume the visible budget.
     for grant in grants:
-        source = await _source(session, scope, grant.source_ref)
+        source = await _source(session, scope, grant.source_ref, message=message)
         if source is None or source.revision != grant.source_revision:
             continue
         text = source.field(grant.level)

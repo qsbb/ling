@@ -224,7 +224,7 @@ def approved(draft: Draft) -> Draft:
     )
 
 
-def chat_material(draft: Draft, *, message: str = "", perspective: str | None = None) -> list[dict[str, object]]:
+def chat_material(draft: Draft, *, message: str | None = "", perspective: str | None = None) -> list[dict[str, object]]:
     """No quotations, private identifiers, or narrator-only details go to trial/runtime."""
     people = {p.id: p for p in draft.people}
     if draft.parts:
@@ -255,7 +255,7 @@ def chat_material(draft: Draft, *, message: str = "", perspective: str | None = 
                 not claim.people or claim.people[0] != perspective
             ):
                 continue
-            if claim.kind == "worldbook" and not any(
+            if claim.kind == "worldbook" and message is not None and not any(
                 key.casefold() in message.casefold() for key in claim.keys
             ):
                 continue
@@ -343,8 +343,13 @@ async def load_committed_owner_material(
     forget_generation: int,
     is_group: bool,
     sealed: bool,
+    message: str | None = "",
 ) -> list[dict[str, object]]:
-    """P2 contract. Call only with trusted window identity; no raw evidence is returned."""
+    """Return safe owner material; raw evidence is never returned.
+
+    `message=None` is only for authorizing a source reference, not prompt assembly.
+    A prompt call must supply the actual message (or empty text for no worldbook).
+    """
     if is_group or sealed:
         return []
     row = await session.scalar(select(RoleInheritanceBatch).where(
@@ -362,5 +367,5 @@ async def load_committed_owner_material(
             "source_ref": f"role-inheritance:{row.id}:{item['claim_id']}",
             "audience": "owner_private", "revision": row.revision,
         }
-        for item in chat_material(Draft.model_validate(row.draft))
+        for item in chat_material(Draft.model_validate(row.draft), message=message)
     ]

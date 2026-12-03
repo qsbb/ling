@@ -127,7 +127,7 @@ async def trial(window_id: str, body: TrialIn, response: Response, auth: OwnerWr
     async def fresh():
         scope = await resolve_scope(session, owner=auth.user.subject_id, actor=settings.actor_id,
                                     window=window_id, preview_persona_id=body.preview_persona_id)
-        return await project(session, scope)
+        return await project(session, scope, message=body.message)
 
     try:
         effective = await config.effective()
