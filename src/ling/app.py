@@ -519,8 +519,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     from ling.api.routes import living_soul as living_soul_routes
     from ling.api.routes import logs as logs_routes
     from ling.api.routes import mcp as mcp_routes
-    from ling.api.routes import persona as persona_routes
     from ling.api.routes import onebot_forward as onebot_forward_routes
+    from ling.api.routes import persona as persona_routes
     from ling.api.routes import recall as recall_routes
     from ling.api.routes import role_inheritance as role_inheritance_routes
     from ling.api.routes import settings as settings_routes
