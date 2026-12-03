@@ -15,6 +15,7 @@ import { KnowledgeWorkspace } from './KnowledgeWorkspace';
 import { WorldExtrasPanel } from './WorldExtrasPanel';
 import { LifePage } from './LifePage';
 import { LifeTimelinePanel } from './LifeTimeline';
+import { LifeCalendarDisclosure } from './LifeCalendar';
 import { activityKind, LifeDay } from './LifeDay';
 import { AlertIcon, ArrowLeftIcon, RefreshIcon } from './Icons';
 import { ProactiveDraft } from './ProactiveDraft';
@@ -387,6 +388,7 @@ export function LifeNowPage({ onBack, liveActivity }: { onBack: () => void; live
           )}
         </div>
       </details>
+      <LifeCalendarDisclosure />
       <details className="life-full-schedule life-records-disclosure" open={showRecords}
         onToggle={(event) => setShowRecords(event.currentTarget.open)}>
         <summary>更多生活记录</summary>

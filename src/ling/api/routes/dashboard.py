@@ -66,6 +66,7 @@ from ling.contracts.v1 import (
 )
 from ling.domains.activity.service import ActivityService
 from ling.domains.affect.service import AffectService
+from ling.domains.agenda.calendar import calendar_source_refs
 from ling.domains.agenda.intents import IntentService
 from ling.domains.agenda.service import AgendaService, local_today
 from ling.domains.agenda.timeline import display_day_for, plan_day_for
@@ -526,9 +527,14 @@ async def get_dashboard(
         moment = datetime.now(UTC)
         actor_timezone = await get_actor_timezone()
         view, _elapsed = await get_actor_day(moment)
-        items = select_today_outline(
-            view.segments, now=moment, limit=OUTLINE_MAX_ITEMS
+        is_owner = viewer_is_owner(
+            role=auth.user.role, subject_id=auth.user.subject_id,
+            owner_subject=await get_owner_subject(),
         )
+        segments = [row for row in view.segments if (
+            is_owner or not calendar_source_refs(row.source_event_ids)
+        )]
+        items = select_today_outline(segments, now=moment, limit=OUTLINE_MAX_ITEMS)
         data = TodayOutlineOut(
             state=view.state,
             display_date=display_day_for(moment, user_timezone),

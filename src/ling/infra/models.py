@@ -1347,6 +1347,8 @@ class AgendaPlanRow(Base, TimestampMixin):
     actor_id: Mapped[str] = mapped_column(String(64), index=True)
     kind: Mapped[str] = mapped_column(String(32))
     title: Mapped[str] = mapped_column(String(120))
+    # The owner-only name never enters legacy agenda text.
+    calendar_title: Mapped[str | None] = mapped_column(String(120), nullable=True)
     start_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     end_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     timezone: Mapped[str] = mapped_column(
@@ -3017,6 +3019,7 @@ class DayPlanRow(Base, TimestampMixin):
     generation_source: Mapped[str] = mapped_column(
         String(16), default="rule", server_default="rule"
     )
+    calendar_refresh_required: Mapped[bool] = mapped_column(Boolean, default=False, server_default=sa.false())
     # 最近一次失败/降级的确定性原因码（不含正文、不含路径）
     last_error_code: Mapped[str | None] = mapped_column(String(48), nullable=True)
     # 最近一次模型大纲成功提交的时间；旧数据与只有规则兜底时为未知。
@@ -3154,6 +3157,8 @@ class ScheduleIntentionRow(Base, TimestampMixin):
     prep_due_day: Mapped[date | None] = mapped_column(Date, nullable=True)
     # 0-100。展望排序在同状态内用它打破平手，不改变状态优先级。
     priority: Mapped[int] = mapped_column(Integer, default=50, server_default="50")
+    calendar_selected_day: Mapped[date | None] = mapped_column(Date)
+    calendar_duration_minutes: Mapped[int | None] = mapped_column(Integer)
     horizon_rev: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
     # actor_private / subject_private / window_private / group_scope / public
     visibility: Mapped[str] = mapped_column(
@@ -3165,10 +3170,7 @@ class ScheduleIntentionRow(Base, TimestampMixin):
 class ScheduleRecurrenceRuleRow(Base, TimestampMixin):
     """用户确认的周期规则：**精确本地时段 + 有效期**（设计 §6）。
 
-    ## 本批只建表，展开**未启用**
-
-    这一批只落结构与约束：没有任何代码会读它生成 occurrence、也不会把它变成
-    时间轴上的硬锚点。展开要在夜间输入装配/周期接线那一批做，并且必须：
+    展开由 agenda.calendar 完成：
 
     - 只在**用户确认了精确时段和有效期**后建 ``active``（`confirmation_source_ref`
       必填且每 actor 唯一）；
@@ -3209,6 +3211,7 @@ class ScheduleRecurrenceRuleRow(Base, TimestampMixin):
     subject_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     # 0=周一 … 6=周日（与设计 §6 一致；Python 的 weekday() 同一口径）
     weekday: Mapped[int] = mapped_column(Integer)
+    title: Mapped[str] = mapped_column(String(120), default="固定作息", server_default="固定作息")
     start_local_minute: Mapped[int] = mapped_column(Integer)
     end_local_minute: Mapped[int] = mapped_column(Integer)
     timezone: Mapped[str] = mapped_column(
@@ -3224,6 +3227,28 @@ class ScheduleRecurrenceRuleRow(Base, TimestampMixin):
     visibility: Mapped[str] = mapped_column(
         String(32), default="subject_private", server_default="subject_private"
     )
+
+
+class ScheduleRecurrenceExceptionRow(Base):
+    """Change or skip one occurrence, keyed by its original local date."""
+
+    __tablename__ = "schedule_recurrence_exceptions"
+    __table_args__ = (
+        CheckConstraint(
+            "(start_minute IS NULL AND end_minute IS NULL) OR "
+            "(start_minute IS NOT NULL AND end_minute IS NOT NULL "
+            "AND start_minute >= 0 AND end_minute <= 1440 AND start_minute < end_minute)",
+            name="ck_schedule_recurrence_exception_minutes",
+        ),
+    )
+
+    rule_id: Mapped[str] = mapped_column(
+        ForeignKey("schedule_recurrence_rules.id", ondelete="CASCADE"), primary_key=True
+    )
+    occurrence_day: Mapped[date] = mapped_column(Date, primary_key=True)
+    # Both absent means skip. Both present override the interval on this date.
+    start_minute: Mapped[int | None] = mapped_column(Integer)
+    end_minute: Mapped[int | None] = mapped_column(Integer)
 
 
 class ScheduleSegmentRow(Base, TimestampMixin):
@@ -3630,6 +3655,7 @@ __all__ = [
     "DreamReportRow",
     "ScheduleChangeRequestRow",
     "ScheduleIntentionRow",
+    "ScheduleRecurrenceExceptionRow",
     "ScheduleRecurrenceRuleRow",
     "ScheduleSegmentRow",
     "SleepSettlementRow",

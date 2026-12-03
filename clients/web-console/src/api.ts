@@ -1,3 +1,4 @@
+import type { CalendarEntry, CalendarWrite, LifeCalendar } from "./life-calendar-types";
 /**
  * ling API v1 客户端。
  *
@@ -1318,6 +1319,34 @@ export const api = {
   lifeTimeline(date?: string): Promise<LifeTimelineOut> {
     const query = date ? `?date=${encodeURIComponent(date)}` : '';
     return request<LifeTimelineOut>(`/v1/life/timeline${query}`);
+  },
+  lifeCalendar(month?: string): Promise<LifeCalendar> {
+    return request('/v1/life/calendar' + (month ? '?month=' + encodeURIComponent(month) : ''));
+  },
+
+  writeLifeCalendar(body: CalendarWrite, id?: string): Promise<{ id: string }> {
+    return request('/v1/life/calendar' + (id ? '/' + encodeURIComponent(id) : ''), {
+      method: id ? 'PUT' : 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  },
+
+  removeLifeCalendar(entry: CalendarEntry): Promise<{ id: string }> {
+    return request('/v1/life/calendar/' + entry.kind + '/' + encodeURIComponent(entry.id) +
+      '?revision=' + entry.revision, { method: 'DELETE' });
+  },
+
+  lifeCalendarException(
+    id: string,
+    day: string,
+    body: { action: 'skip' | 'override' | 'restore'; revision: number; start_minute?: number; end_minute?: number },
+  ): Promise<{ id: string }> {
+    return request('/v1/life/calendar/weekly/' + encodeURIComponent(id) + '/' + encodeURIComponent(day), {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
   },
   /**
    * 手动生成某一天的日程（owner only，`POST /v1/life/outline-jobs`）。

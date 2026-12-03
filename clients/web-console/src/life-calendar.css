@@ -1,0 +1,15 @@
+.life-calendar { display: grid; gap: 1rem; }
+.life-calendar__toolbar, .life-calendar__quick { display: flex; align-items: end; gap: .55rem; flex-wrap: wrap; }
+.life-calendar__grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: .25rem; }
+.life-calendar__weekday { font-size: .8rem; text-align: center; opacity: .75; }
+.life-calendar__grid button { display: grid; align-content: start; min-height: 3.4rem; text-align: left; gap: .15rem; padding: .3rem; }
+.life-calendar__grid button[aria-pressed="true"] { outline: 2px solid currentColor; outline-offset: -2px; }
+.life-calendar__grid small { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.life-calendar__conflict { text-decoration: underline wavy; }
+.life-calendar__form { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); gap: .6rem; }
+.life-calendar__quick label, .life-calendar__form label { display: grid; gap: .2rem; }
+.life-calendar li { margin-block: .35rem; }
+.life-calendar li button { margin-inline-start: .45em; }
+@media (max-width: 580px) {
+  .life-calendar__grid button { min-height: 3rem; font-size: .8rem; }
+}
