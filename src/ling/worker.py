@@ -4583,6 +4583,13 @@ async def _advance_timeline_boundaries(
     return actions
 
 
+@handler("private_practice.run")
+async def handle_private_practice(payload: dict) -> None:
+    from ling.kernel.private_practice import perform
+
+    await perform(get_settings(), _MEMORY_ROUTER, clock=utcnow, **payload)
+
+
 @handler("desktop.activity.decide")
 async def handle_desktop_activity_decide(payload: dict) -> None:
     from ling.kernel.desktop_activity import decide_activity
@@ -7145,6 +7152,7 @@ OUTBOX_TOPICS: frozenset[str] = frozenset({
     PLUGIN_COMPLETED_TOPIC,
     "commitment.dispatch",
     "desktop.activity.decide",
+    "private_practice.run",
     "dream.generate",
     "livestream.decide",
     "livestream.speech",
