@@ -346,8 +346,8 @@ class GroupAttentionScheduler:
 
     async def watch_interest(
         self, window_id: str, *, message_id: str, delay: int, now: datetime | None = None,
-    ) -> None:
-        """Schedule a short shared watch window. Later messages keep the first deadline."""
+    ) -> datetime:
+        """Return the actual shared watch deadline, which later messages do not replace."""
         from sqlalchemy.dialects.postgresql import insert
 
         moment = now or utcnow()
@@ -362,6 +362,7 @@ class GroupAttentionScheduler:
             and (cursor.mention_deadline is None or cursor.mention_deadline <= moment)
         ):
             cursor.next_due_at = target
+        return cursor.next_due_at
 
     async def poll_window(
         self,
