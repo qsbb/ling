@@ -15,6 +15,7 @@ from ling.domains.attention.focused import FocusedChoice, FocusedReadiness, Read
 from ling.domains.attention.service import FocusedChooser
 from ling.domains.conversation.service import ConversationService, MessageView
 from ling.infra.models import Window, utcnow
+from ling.kernel.calendar_lineage import CalendarLineage
 from ling.kernel.visibility import is_group_visibility
 from ling.ports.model import ChatMessageIn, ModelError
 
@@ -79,7 +80,11 @@ def make_focused_readiness(
         live = await presence.view()
         scene = await presence.scene(now=moment)
         if policy.rest_may_skip and (live.availability == "resting" or scene.state in {"focus", "rest"}):
-            return FocusedReadiness(False, "actor_unavailable", scene.state, live.availability)
+            return FocusedReadiness(False, "actor_unavailable", "unknown", "unknown")
+        # The real scene can decide whether she is free to look; it must not
+        # be exposed to the group model when it comes from her private calendar.
+        if await CalendarLineage(session, window.actor_id).scene(scene):
+            return FocusedReadiness(True, "can_look", "unknown", "unknown")
         return FocusedReadiness(True, "can_look", scene.state, live.availability)
 
     return readiness

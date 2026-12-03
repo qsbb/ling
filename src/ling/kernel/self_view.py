@@ -22,7 +22,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts.v1 import Origin, Visibility
-from ling.infra.models import ActivityRow, SceneCommitRow, User, utcnow
+from ling.infra.models import User, utcnow
 from ling.kernel.calendar_lineage import CalendarLineage
 
 if TYPE_CHECKING:
@@ -142,19 +142,13 @@ class SelfViewBuilder:
         try:
             from ling.domains.presence.service import PresenceService
 
-            raw = await self._session.get(SceneCommitRow, self._actor_id)
-            if raw is not None and (
-                await self._calendar.referenced(raw.source_event_ids)
-                or raw.activity_id and await self._calendar.activity(
-                    await self._session.get(ActivityRow, raw.activity_id)
-                )
-            ):
-                # Even reporting "busy" or telling diagnostics something was
-                # withheld reveals an otherwise undisclosed appointment.
-                return
             scene = await PresenceService(
                 self._session, actor_id=self._actor_id
             ).scene()
+            if await self._calendar.scene(scene):
+                # Even reporting "busy" or telling diagnostics something was
+                # withheld reveals an otherwise undisclosed appointment.
+                return
         except Exception:  # noqa: BLE001
             view.dropped.append(("scene", "读取失败"))
             return

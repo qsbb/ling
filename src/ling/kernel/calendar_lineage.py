@@ -1,10 +1,13 @@
 """Do not let a private calendar event reappear as a scene or a past activity."""
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.agenda.calendar import calendar_source_refs
+from ling.domains.presence.service import SceneView
 from ling.infra.models import ActivityRow, AgendaPlanRow, ScheduleSegmentRow
 
 
@@ -22,19 +25,28 @@ class CalendarLineage:
             if segment_id in seen or len(seen) >= 8:
                 return True
             seen.add(segment_id)
-            segment = await self.session.get(ScheduleSegmentRow, segment_id)
+            segment = await self.session.get(ScheduleSegmentRow, segment_id, populate_existing=True)
             if not segment or segment.actor_id != self.actor_id or calendar_source_refs(segment.source_event_ids):
                 return True
             segment_id = segment.parent_id or ""
         return False
 
-    async def referenced(self, refs: list | None) -> bool:
+    async def referenced(self, refs: Sequence[object] | None) -> bool:
         if calendar_source_refs(refs):
             return True
         for ref in refs or []:
             if isinstance(ref, str) and ref.startswith("schedule_segment:") and await self._segment(ref.removeprefix("schedule_segment:")):
                 return True
         return False
+
+    async def scene(self, scene: SceneView) -> bool:
+        """Scene facts from calendar ancestry have no ordinary chat/model witness."""
+        if await self.referenced(scene.source_event_ids):
+            return True
+        if not scene.activity_id:
+            return False
+        activity = await self.session.get(ActivityRow, scene.activity_id, populate_existing=True)
+        return await self.activity(activity)
 
     async def activity(self, row: ActivityRow | None) -> bool:
         if row is None or row.actor_id != self.actor_id or await self.referenced(row.source_event_ids):

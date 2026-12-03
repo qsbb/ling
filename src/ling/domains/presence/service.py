@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
@@ -164,6 +164,8 @@ class SceneView:
     origin: str
     committed_at: datetime | None
     expired: bool
+    # Internal audience evidence; descriptions and channel responses do not emit it.
+    source_event_ids: tuple[object, ...] = field(default=(), repr=False, compare=False)
 
     def dependency(self) -> DependencyValue[SceneView]:
         """投影成回退契约要的上游状态。
@@ -484,6 +486,7 @@ class PresenceService:
         row = (
             await self._session.execute(
                 select(SceneCommitRow).where(SceneCommitRow.actor_id == self._actor_id)
+                .execution_options(populate_existing=True)
             )
         ).scalar_one_or_none()
         if row is None:
@@ -504,6 +507,7 @@ class PresenceService:
             origin=str(row.origin),
             committed_at=row.committed_at,
             expired=False,
+            source_event_ids=tuple(row.source_event_ids or ()),
         )
 
 
