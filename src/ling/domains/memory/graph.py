@@ -13,11 +13,12 @@ from __future__ import annotations
 
 import hashlib
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, NamedTuple
 
-from sqlalchemy import and_, delete, func, or_, select
+from sqlalchemy import and_, delete, func, or_, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only
 
@@ -85,7 +86,9 @@ def _source_time(row: MemoryRow | MemoryEpisode) -> datetime:
     return _aware(row.valid_from or row.created_at)
 
 
-def _active_graph_source(model: type[MemoryRow] | type[MemoryEpisode]) -> Any:
+def _active_graph_source(
+    model: type[MemoryRow] | type[MemoryEpisode], *, scoped_subject_id: str | None = None,
+) -> Any:
     """Apply the memory source gate and require linked messages to be complete."""
     source_message_id = model.source_message_id
     complete_message = select(Message.id).where(
@@ -94,7 +97,7 @@ def _active_graph_source(model: type[MemoryRow] | type[MemoryEpisode]) -> Any:
         Message.text != "",
     ).exists()
     return and_(
-        active_source(model),
+        active_source(model, scoped_subject_id=scoped_subject_id),
         or_(source_message_id.is_(None), complete_message),
     )
 
@@ -183,7 +186,14 @@ def _source_keys(source: _Source) -> tuple[str, ...]:
     return (f"{boundary}:record:{source.kind}:{source.id}",)
 
 
-def _event_summary(sources: list[_Source]) -> str:
+class _SummaryPart(NamedTuple):
+    kind: str
+    id: str
+    text: str
+    occurred_at: datetime
+
+
+def _event_summary(sources: Sequence[_Source | _SummaryPart]) -> str:
     """Compile source text without inventing a result or a participant."""
     ordered = sorted(sources, key=lambda item: (item.occurred_at, item.id))
     episodes = [item for item in ordered if item.kind == "episode" and item.text]
@@ -456,6 +466,23 @@ async def clear_memory_graph(session: AsyncSession, *, subject_id: str) -> None:
     ))
 
 
+def _live_memory(subject_id: str, moment: datetime) -> Any:
+    return and_(
+        MemoryRow.subject_id == subject_id,
+        MemoryRow.retracted.is_(False), MemoryRow.archived_at.is_(None), MemoryRow.text != "",
+        or_(MemoryRow.valid_until.is_(None), MemoryRow.valid_until > moment),
+        _active_graph_source(MemoryRow, scoped_subject_id=subject_id),
+    )
+
+
+def _live_episode(subject_id: str) -> Any:
+    return and_(
+        MemoryEpisode.subject_id == subject_id,
+        MemoryEpisode.archived_at.is_(None), MemoryEpisode.summary != "",
+        _active_graph_source(MemoryEpisode),
+    )
+
+
 async def _active_source_map(
     session: AsyncSession,
     *,
@@ -498,11 +525,7 @@ async def _active_source_map(
             )
             .where(
                 MemoryRow.id.in_(memory_ids),
-                MemoryRow.subject_id == subject_id,
-                MemoryRow.retracted.is_(False),
-                MemoryRow.archived_at.is_(None),
-                or_(MemoryRow.valid_until.is_(None), MemoryRow.valid_until > now),
-                _active_graph_source(MemoryRow),
+                _live_memory(subject_id, now),
             )
         )
         for row in await session.scalars(memory_query):
@@ -528,10 +551,7 @@ async def _active_source_map(
             )
             .where(
                 MemoryEpisode.id.in_(episode_ids),
-                MemoryEpisode.subject_id == subject_id,
-                MemoryEpisode.archived_at.is_(None),
-                MemoryEpisode.summary != "",
-                _active_graph_source(MemoryEpisode),
+                _live_episode(subject_id),
             )
         )
         for episode_row in await session.scalars(episode_query):
@@ -618,6 +638,91 @@ def _event_payload(
     }
 
 
+async def _read_graph_page(
+    session: AsyncSession, *, subject_id: str, moment: datetime,
+    event_scope: list[Any], limit: int, offset: int,
+) -> tuple[int, list[str]]:
+    link = MemoryGraphEventSourceRow
+    memory_event_ids = select(link.event_id).join(MemoryRow, link.source_id == MemoryRow.id).where(
+        link.source_kind == "memory", _live_memory(subject_id, moment),
+    )
+    episode_event_ids = select(link.event_id).join(MemoryEpisode, link.source_id == MemoryEpisode.id).where(
+        link.source_kind == "episode", _live_episode(subject_id),
+    )
+    # IN is a semi-join: multiple qualifying sources are still one event.
+    # The count and page share one scoped result and one statement snapshot.
+    event = MemoryGraphEventRow
+    visible = select(event.id, event.occurred_start).where(
+        *event_scope, event.id.in_(memory_event_ids.union_all(episode_event_ids)),
+    ).cte("visible_events")
+    count = select(func.count().label("total")).select_from(visible).subquery()
+    page = select(visible).order_by(
+        visible.c.occurred_start.desc(), visible.c.id.desc(),
+    ).limit(max(0, limit)).offset(max(0, offset)).subquery()
+    stmt = select(count.c.total, page.c.id).select_from(count.outerjoin(page, true())).order_by(
+        page.c.occurred_start.desc(), page.c.id.desc(),
+    )
+    rows = (await session.execute(stmt)).all()
+    return rows[0].total, [row.id for row in rows if row.id is not None]
+
+
+async def _graph_themes(
+    session: AsyncSession, *, subject_id: str, moment: datetime,
+    event_scope: list[Any], theme_scope: list[Any],
+) -> list[dict[str, Any]]:
+    theme_row = MemoryGraphThemeRow
+    themes = list(await session.scalars(select(theme_row).where(*theme_scope).order_by(
+        theme_row.period_start.desc(), theme_row.id.desc(),
+    )))
+    if not themes:
+        return []
+
+    # Themes cover the entire date range (even on an empty page), not just
+    # this page's events. Only the minimal live summary inputs need to cross
+    # the DB boundary; never trust cached event/period summaries after revoke.
+    member = MemoryGraphThemeMemberRow
+    link = MemoryGraphEventSourceRow
+    event = MemoryGraphEventRow
+    scoped = select(member.theme_id, member.event_id, member.position).join(
+        event, member.event_id == event.id,
+    ).join(theme_row, member.theme_id == theme_row.id).where(*event_scope, *theme_scope).cte("theme_members")
+    cols = (scoped.c.theme_id, scoped.c.event_id, scoped.c.position, link.source_kind, link.source_id)
+    memory_parts = select(*cols, MemoryRow.text, func.coalesce(MemoryRow.valid_from, MemoryRow.created_at)).join_from(
+        scoped, link, link.event_id == scoped.c.event_id,
+    ).join(MemoryRow, MemoryRow.id == link.source_id).where(
+        link.source_kind == "memory", _live_memory(subject_id, moment),
+    )
+    episode_parts = select(*cols, MemoryEpisode.summary, MemoryEpisode.occurred_at).join_from(
+        scoped, link, link.event_id == scoped.c.event_id,
+    ).join(MemoryEpisode, MemoryEpisode.id == link.source_id).where(
+        link.source_kind == "episode", _live_episode(subject_id),
+    )
+
+    # Do not hydrate whole source/event ORM objects for a member outside the
+    # current page. _event_summary is shared, including episode preference,
+    # chronology, distinct memory text and length bounds.
+    groups: dict[str, dict[tuple[int, str], list[_SummaryPart]]] = defaultdict(lambda: defaultdict(list))
+    for tid, eid, position, kind, sid, body, at in await session.execute(memory_parts.union_all(episode_parts)):
+        groups[tid][(position, eid)].append(_SummaryPart(kind, sid, body.strip(), _aware(at)))
+    result = []
+    for theme in themes:
+        members = groups.get(theme.id, {})
+        if len(members) < 2:
+            continue
+        ordered = sorted(members)
+        terms = _topic_terms([_event_summary(members[key]) for key in ordered])
+        if terms:
+            result.append({
+                "id": theme.id, "node_type": "theme", "summary": _theme_summary(terms),
+                "summary_origin": theme.summary_origin, "visibility": theme.visibility,
+                "source_visibility": theme.source_visibility, "source_window_id": theme.source_window_id,
+                "period_start": _aware(theme.period_start).isoformat(),
+                "period_end": _aware(theme.period_end).isoformat(), "topic_terms": terms,
+                "confidence": theme.confidence, "event_ids": [eid for _, eid in ordered],
+            })
+    return result
+
+
 async def read_graph(
     session: AsyncSession,
     *,
@@ -636,50 +741,18 @@ async def read_graph(
     from_at = _aware(from_at) if from_at else None
     to_at = _aware(to_at) if to_at else None
     moment = utcnow()
-    memory_event_ids = select(MemoryGraphEventSourceRow.event_id).join(
-        MemoryRow,
-        MemoryGraphEventSourceRow.source_id == MemoryRow.id,
-    ).where(
-        MemoryGraphEventSourceRow.source_kind == "memory",
-        MemoryRow.subject_id == subject_id,
-        MemoryRow.retracted.is_(False),
-        MemoryRow.archived_at.is_(None),
-        MemoryRow.text != "",
-        or_(MemoryRow.valid_until.is_(None), MemoryRow.valid_until > moment),
-        _active_graph_source(MemoryRow),
-    )
-    episode_event_ids = select(MemoryGraphEventSourceRow.event_id).join(
-        MemoryEpisode,
-        MemoryGraphEventSourceRow.source_id == MemoryEpisode.id,
-    ).where(
-        MemoryGraphEventSourceRow.source_kind == "episode",
-        MemoryEpisode.subject_id == subject_id,
-        MemoryEpisode.archived_at.is_(None),
-        MemoryEpisode.summary != "",
-        _active_graph_source(MemoryEpisode),
-    )
-    scoped_id_query = select(MemoryGraphEventRow.id).where(
-        MemoryGraphEventRow.subject_id == subject_id,
-        MemoryGraphEventRow.state == "active",
-        MemoryGraphEventRow.id.in_(memory_event_ids.union(episode_event_ids)),
-    )
+    event_scope = [MemoryGraphEventRow.subject_id == subject_id, MemoryGraphEventRow.state == "active"]
+    theme_scope = [MemoryGraphThemeRow.subject_id == subject_id, MemoryGraphThemeRow.state == "active"]
     if from_at is not None:
-        scoped_id_query = scoped_id_query.where(MemoryGraphEventRow.occurred_end >= from_at)
+        event_scope.append(MemoryGraphEventRow.occurred_end >= from_at)
+        theme_scope.append(MemoryGraphThemeRow.period_end >= from_at)
     if to_at is not None:
-        scoped_id_query = scoped_id_query.where(MemoryGraphEventRow.occurred_start < to_at)
-
-    # Materialize active scoped event IDs once in display order so count, page
-    # slicing, and theme membership reuse the same result without re-executing
-    # the UNION JOIN three times.
-    all_event_ids = list(await session.scalars(
-        scoped_id_query.order_by(
-            MemoryGraphEventRow.occurred_start.desc(), MemoryGraphEventRow.id.desc()
-        )
-    ))
-    total = len(all_event_ids)
-    safe_offset = max(0, offset)
-    safe_limit = max(0, limit)
-    if not all_event_ids:
+        event_scope.append(MemoryGraphEventRow.occurred_start < to_at)
+        theme_scope.append(MemoryGraphThemeRow.period_start < to_at)
+    total, page_ids = await _read_graph_page(
+        session, subject_id=subject_id, moment=moment, event_scope=event_scope, limit=limit, offset=offset,
+    )
+    if not total:
         return {
             "graph_version": GRAPH_VERSION,
             "generated_at": None,
@@ -694,40 +767,17 @@ async def read_graph(
             "state": "ready",
         }
 
-    page_ids = all_event_ids[safe_offset : safe_offset + safe_limit]
-
-    theme_query = select(MemoryGraphThemeRow).where(
-        MemoryGraphThemeRow.subject_id == subject_id,
-        MemoryGraphThemeRow.state == "active",
-    )
-    if from_at is not None:
-        theme_query = theme_query.where(MemoryGraphThemeRow.period_end >= from_at)
-    if to_at is not None:
-        theme_query = theme_query.where(MemoryGraphThemeRow.period_start < to_at)
-    themes = list(await session.scalars(theme_query.order_by(
-        MemoryGraphThemeRow.period_start.desc(), MemoryGraphThemeRow.id.desc()
-    )))
-    theme_links: list[MemoryGraphThemeMemberRow] = []
-    if themes:
-        theme_links = list(await session.scalars(select(MemoryGraphThemeMemberRow).where(
-            MemoryGraphThemeMemberRow.theme_id.in_([theme.id for theme in themes]),
-            MemoryGraphThemeMemberRow.event_id.in_(all_event_ids),
-        ).order_by(MemoryGraphThemeMemberRow.position, MemoryGraphThemeMemberRow.event_id)))
-
-    member_event_ids = {link.event_id for link in theme_links}
-    needed_event_ids = list(dict.fromkeys([*page_ids, *(link.event_id for link in theme_links)]))
-
     rows_by_id: dict[str, MemoryGraphEventRow] = {}
     all_source_links: list[MemoryGraphEventSourceRow] = []
-    if needed_event_ids:
+    if page_ids:
         fetched_rows = list(await session.scalars(select(MemoryGraphEventRow).where(
-            MemoryGraphEventRow.id.in_(needed_event_ids),
+            MemoryGraphEventRow.id.in_(page_ids),
             MemoryGraphEventRow.subject_id == subject_id,
             MemoryGraphEventRow.state == "active",
         )))
         rows_by_id = {row.id: row for row in fetched_rows}
         all_source_links = list(await session.scalars(select(MemoryGraphEventSourceRow).where(
-            MemoryGraphEventSourceRow.event_id.in_(needed_event_ids),
+            MemoryGraphEventSourceRow.event_id.in_(page_ids),
         ).order_by(MemoryGraphEventSourceRow.position, MemoryGraphEventSourceRow.source_id)))
 
     records = await _active_source_map(
@@ -747,48 +797,9 @@ async def read_graph(
         current_sources = [records[(link.source_kind, link.source_id)] for link in event_links]
         events.append(_event_payload(row, source_records=current_sources))
 
-    theme_events: dict[str, dict[str, Any]] = {
-        event["id"]: event for event in events if event["id"] in member_event_ids
-    }
-    for missing_id in member_event_ids - theme_events.keys():
-        event_row = rows_by_id.get(missing_id)
-        if event_row is None:
-            continue
-        current_sources = [
-            records[(link.source_kind, link.source_id)]
-            for link in by_event.get(missing_id, [])
-        ]
-        if current_sources:
-            theme_events[missing_id] = _event_payload(
-                event_row, source_records=current_sources
-            )
-    members: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for member_link in theme_links:
-        member_event = theme_events.get(member_link.event_id)
-        if member_event is not None:
-            members[member_link.theme_id].append(member_event)
-    theme_payload: list[dict[str, Any]] = []
-    for theme in themes:
-        member_events = members.get(theme.id, [])
-        if len(member_events) < 2:
-            continue
-        terms = _topic_terms([event["summary"] for event in member_events])
-        if not terms:
-            continue
-        theme_payload.append({
-            "id": theme.id,
-            "node_type": "theme",
-            "summary": _theme_summary(terms),
-            "summary_origin": theme.summary_origin,
-            "visibility": theme.visibility,
-            "source_visibility": theme.source_visibility,
-            "source_window_id": theme.source_window_id,
-            "period_start": _aware(theme.period_start).isoformat(),
-            "period_end": _aware(theme.period_end).isoformat(),
-            "topic_terms": terms,
-            "confidence": theme.confidence,
-            "event_ids": [event["id"] for event in member_events],
-        })
+    theme_payload = await _graph_themes(
+        session, subject_id=subject_id, moment=moment, event_scope=event_scope, theme_scope=theme_scope,
+    )
     themed_ids = {event_id for theme in theme_payload for event_id in theme["event_ids"]}
     generated = max((row.updated_at for row in rows), default=None)
     return {

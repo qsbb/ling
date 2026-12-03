@@ -260,3 +260,136 @@ async def test_graph_api_rebuild_and_read(logged_in: TestEnv) -> None:
     detail = await logged_in.client.get(f"/v1/memory/graph/events/{event_id}")
     assert detail.status_code == 200, detail.text
     assert detail.json()["sources"]
+
+
+async def test_graph_import_pairs_revalidated_for_page_count_and_off_page_themes(logged_in: TestEnv) -> None:
+    from ling.infra.models import ActorAccount, MemoryImportForgetMarker, Subject, User
+
+    owner = logged_in.subject_id
+    at = datetime(2025, 1, 10, tzinfo=UTC)
+    names = ("own", "alias", "revoked", "unproven", "notmerged", "login", "forgotten", "pair", "wrongqq")
+    async with session_scope() as session:
+        session.add_all([Subject(id=name, merged_into=owner) for name in ("alias", "notmerged", "login")])
+        for key in names:
+            account_subject = key if key in ("alias", "notmerged", "login") else owner
+            session.add(ActorAccount(id=key, connector_instance="fake", external_account_id=key,
+                                     subject_id=account_subject, proof="proven"))
+            session.add(MemoryRow(
+                id=key, subject_id=owner, kind="assertion", text=f"orchard {key}", origin="user_statement",
+                visibility="subject_private", valid_from=at, import_key=key,
+                import_source={"owner_qq": key}, source_account=f"fake:{key}",
+            ))
+    async with session_scope() as session:
+        await build_memory_graph(session, subject_id=owner)
+
+    async def page(offset: int, **kwargs: str) -> dict:
+        response = await logged_in.client.get("/v1/memory/graph", params={"limit": 1, "offset": offset, **kwargs})
+        assert response.status_code == 200
+        return response.json()
+
+    assert (await page(0))["total_events"] == len(names)
+    async with session_scope() as session:
+        await session.execute(update(ActorAccount).where(ActorAccount.id == "revoked").values(revoked_at=at))
+        await session.execute(update(ActorAccount).where(ActorAccount.id == "unproven").values(proof="pending"))
+        await session.execute(update(Subject).where(Subject.id == "notmerged").values(merged_into=None))
+        session.add(User(id="login", username="login", password_hash="not-a-password", subject_id="login"))
+        session.add(MemoryImportForgetMarker(source_key="forgotten", subject_id=owner, forgotten_at=at))
+        # Both halves of the pair exist independently; they must not cross-match.
+        await session.execute(update(MemoryRow).where(MemoryRow.id == "pair").values(source_account="fake:own"))
+        await session.execute(update(MemoryRow).where(MemoryRow.id == "wrongqq").values(import_source={"owner_qq": "own"}))
+
+    first, second, beyond = await page(0), await page(1), await page(2)
+    assert [p["total_events"] for p in (first, second, beyond)] == [2, 2, 2]
+    assert [p["has_more"] for p in (first, second, beyond)] == [True, False, False]
+    events = [first["events"][0], second["events"][0]]
+    assert {e["source_ids"][0] for e in events} == {"own", "alias"}
+    assert events[0]["id"] > events[1]["id"]  # timestamps tie.
+    assert beyond["events"] == [] and beyond["generated_at"] is None
+    assert first["themes"] == second["themes"] == beyond["themes"]
+    assert beyond["themes"][0]["event_ids"] == [events[1]["id"], events[0]["id"]]
+    assert (await page(0, from_at=at.isoformat()))["total_events"] == 2
+    before = await page(0, to_at=at.isoformat())
+    assert before["total_events"] == 0 and not before["themes"]
+
+
+async def test_graph_hidden_or_expired_source_cannot_survive_in_global_topic(logged_in: TestEnv) -> None:
+    from ling.infra.models import Message
+
+    now = datetime.now(UTC)
+    window = (await logged_in.client.post("/v1/sessions", json={"title": "合成星图"})).json()["session_id"]
+    async with session_scope() as session:
+        message = await ConversationService(session).add_message(
+            window, role="user", text="synthetic", turn_id="graph-turn", sender_subject_id=logged_in.subject_id,
+        )
+        # The hidden episode and a live memory share one event. The expired
+        # source is a second event and the live control is a third.
+        for key, mark, text_value in (
+            ("kept", "same", "orchard weekend"), ("expire", "expire", "secretorchid orchard"),
+            ("control", "control", "orchard sunny"),
+        ):
+            session.add(MemoryRow(
+                id=key, subject_id=logged_in.subject_id, kind="assertion", text=text_value,
+                origin="user_statement", visibility="subject_private", source_window_id=window,
+                source_event_ids=[mark], valid_from=now,
+            ))
+        session.add(MemoryEpisode(
+            id="hideme", subject_id=logged_in.subject_id, window_id=window, summary="secretorchid orchard",
+            origin="user_statement", visibility="subject_private", source_event_ids=["same"],
+            source_message_id=message.message_id, occurred_at=now,
+        ))
+    async with session_scope() as session:
+        result = await build_memory_graph(session, subject_id=logged_in.subject_id)
+        assert result.events == 3
+    start = (await logged_in.client.get("/v1/memory/graph", params={"offset": 100})).json()
+    assert "secretorchid" in start["themes"][0]["topic_terms"]
+    async with session_scope() as session:
+        await session.execute(update(Message).where(Message.id == message.message_id).values(memory_hidden_at=now))
+        await session.execute(update(MemoryRow).where(MemoryRow.id == "expire").values(valid_until=now))
+    response = await logged_in.client.get("/v1/memory/graph", params={"offset": 100})
+    body = response.json()
+    assert body["events"] == [] and body["total_events"] == 2 and body["total_themes"] == 1
+    assert "secretorchid" not in response.text
+    assert len(body["themes"][0]["event_ids"]) == 2
+    top = (await logged_in.client.get("/v1/memory/graph")).json()
+    assert {tuple(e["source_ids"]) for e in top["events"]} == {("kept",), ("control",)}
+    assert top["themes"] == body["themes"]
+    async with session_scope() as session:
+        await session.execute(update(MemoryRow).where(MemoryRow.id == "kept").values(retracted=True))
+    last = (await logged_in.client.get("/v1/memory/graph")).json()
+    assert last["total_events"] == 1 and last["themes"] == []
+    assert last["unclustered_event_ids"] == [last["events"][0]["id"]]
+
+
+async def test_date_window_filters_members_before_recomputing_theme(logged_in: TestEnv) -> None:
+    await _seed_sources(logged_in.subject_id)
+    async with session_scope() as session:
+        await build_memory_graph(session, subject_id=logged_in.subject_id)
+    body = (await logged_in.client.get("/v1/memory/graph", params={
+        "from_at": "2026-11-14T12:00:00Z", "to_at": "2026-11-16T12:00:00Z",
+    })).json()
+    assert body["total_events"] == 2
+    assert body["themes"] == []
+    assert body["unclustered_event_ids"] == [e["id"] for e in body["events"]]
+
+
+async def test_mixed_event_omits_blank_or_foreign_sources_after_build(logged_in: TestEnv) -> None:
+    async with session_scope() as session:
+        for key in ("kept", "blank", "foreign"):
+            session.add(MemoryRow(
+                id=key, subject_id=logged_in.subject_id, kind="assertion", text=f"visible {key}",
+                origin="user_statement", visibility="subject_private", source_event_ids=["shared"],
+            ))
+    async with session_scope() as session:
+        await build_memory_graph(session, subject_id=logged_in.subject_id)
+        await session.execute(update(MemoryRow).where(MemoryRow.id == "blank").values(
+            text="", source_event_ids=["blank-reference"],
+        ))
+        await session.execute(update(MemoryRow).where(MemoryRow.id == "foreign").values(
+            subject_id="someone-else", source_event_ids=["foreign-reference"],
+        ))
+    response = await logged_in.client.get("/v1/memory/graph")
+    body = response.json()
+    assert body["total_events"] == 1 and body["events"][0]["source_ids"] == ["kept"]
+    details = await logged_in.client.get("/v1/memory/graph/events/" + body["events"][0]["id"])
+    assert [row["source_id"] for row in details.json()["sources"]] == ["kept"]
+    assert all("blank-reference" not in r.text and "foreign-reference" not in r.text for r in (response, details))

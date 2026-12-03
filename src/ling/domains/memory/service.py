@@ -22,7 +22,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Literal, Protocol
 
-from sqlalchemy import ColumnElement, and_, case, delete, func, literal, or_, select, update
+from sqlalchemy import ColumnElement, and_, case, delete, func, literal, or_, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts.v1 import MemoryProposal, Origin, TurnState, Visibility
@@ -120,7 +120,9 @@ MAX_RETENTION_DAYS = 3650
 _RERANK_INACTIVE_WARNED = False
 
 
-def active_source(model: type[MemoryRow] | type[MemoryEpisode]) -> ColumnElement[bool]:
+def active_source(
+    model: type[MemoryRow] | type[MemoryEpisode], *, scoped_subject_id: str | None = None,
+) -> ColumnElement[bool]:
     """A linked source must still belong to its original window and be available."""
     window_id = model.source_window_id if issubclass(model, MemoryRow) else model.window_id
     speaker = Message.role == "user"
@@ -166,19 +168,27 @@ def active_source(model: type[MemoryRow] | type[MemoryEpisode]) -> ColumnElement
             MemoryImportForgetMarker.source_key == MemoryRow.import_key,
         ).exists()
         owner_has_login = select(User.id).where(User.subject_id == Subject.id).correlate(Subject).exists()
-        verified_import = select(ActorAccount.id).join(
+        account_key = func.concat(ActorAccount.connector_instance, ":", ActorAccount.external_account_id)
+        owner_qq = MemoryRow.import_source["owner_qq"].as_string()
+        target = MemoryRow.subject_id if scoped_subject_id is None else literal(scoped_subject_id)
+        bindings = select(ActorAccount.external_account_id, account_key).join(
             Subject, Subject.id == ActorAccount.subject_id,
         ).where(
             ActorAccount.revoked_at.is_(None),
             ActorAccount.proof.in_(("proven", "admin")),
-            ActorAccount.external_account_id == MemoryRow.import_source["owner_qq"].as_string(),
-            func.concat(ActorAccount.connector_instance, ":", ActorAccount.external_account_id)
-            == MemoryRow.source_account,
-            or_(
-                Subject.id == MemoryRow.subject_id,
-                (Subject.merged_into == MemoryRow.subject_id) & ~owner_has_login,
-            ),
-        ).correlate(MemoryRow).exists()
+            or_(Subject.id == target, (Subject.merged_into == target) & ~owner_has_login),
+        )
+        verified_import: ColumnElement[bool]
+        if scoped_subject_id is None:
+            verified_import = bindings.where(
+                ActorAccount.external_account_id == owner_qq, account_key == MemoryRow.source_account,
+            ).correlate(MemoryRow).exists()
+        else:
+            # One subject's current account pairs can be hashed once in this
+            # statement, not searched once per imported assertion. Never cache
+            # authorization between queries. Enforce the asserted scope here.
+            eligible = eligible & (MemoryRow.subject_id == scoped_subject_id)
+            verified_import = tuple_(owner_qq, MemoryRow.source_account).in_(bindings)
         eligible = eligible & or_(MemoryRow.import_key.is_(None), ~forgotten_import & verified_import)
     return eligible
 
