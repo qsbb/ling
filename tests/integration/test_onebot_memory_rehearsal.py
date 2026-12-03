@@ -174,15 +174,6 @@ async def test_platform_recall_fences_worker_replay_and_library(
     assert all(text not in m["content"] for m in snapshot["messages"] if m["lane"] == "evidence")
 
 
-class MissingSecondPreference(AssertionError):
-    """Only the reproduced first-value-wins signature is an expected baseline failure."""
-
-
-@pytest.mark.xfail(
-    strict=True,
-    raises=MissingSecondPreference,
-    reason="e3c525d deduplicates two distinct likes by (turn, slot, phase)",
-)
 @pytest.mark.parametrize("use_model", [False, True], ids=["local-fallback", "model-candidates"])
 async def test_two_grounded_preferences_in_same_turn_survive_retries(
     logged_in: TestEnv,
@@ -218,8 +209,6 @@ async def test_two_grounded_preferences_in_same_turn_survive_retries(
                 )
             )
         ).all()
-    if rows == [values[0]]:
-        raise MissingSecondPreference(f"got {rows}, expected both of {values}")
     assert sorted(rows) == sorted(values), (
         "distinct supported preferences must not collide on outbox replay"
     )
