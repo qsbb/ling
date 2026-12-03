@@ -245,7 +245,7 @@ async def _link_entity_for(
 
 
 async def _extract_candidates(
-    *, user_text: str, actor_text: str, is_group: bool
+    *, user_text: str, actor_text: str, is_group: bool, dossier_labels: list[dict] | None = None,
 ) -> list:
     """用模型提炼候选断言；模型不可用时退回正则。
 
@@ -278,7 +278,8 @@ async def _extract_candidates(
                 ChatMessageIn(
                     role="user",
                     content=build_prompt(
-                        user_text=user_text, actor_text=actor_text, is_group=is_group
+                        user_text=user_text, actor_text=actor_text, is_group=is_group,
+                        dossier_labels=dossier_labels,
                     ),
                 )
             ]
@@ -292,6 +293,7 @@ async def _extract_candidates(
             # 能不能提炼**不在这里判断**：`resolve_profile` 说了算，
             # 它把「显式 → 创作槽位 → 不可用」判完，路由再据此抛错。
             chunks: list[str] = []
+            terminal = None
             async for chunk, _outcome in router.stream(  # type: ignore[attr-defined]
                 effective,
                 profile="memory.extract",
@@ -299,10 +301,12 @@ async def _extract_candidates(
                 # 提炼失败就用降级路径，不要让路由再换模型重试
                 allow_fallback=False,
             ):
+                if reason := getattr(chunk, "finish_reason", None):
+                    terminal = reason
                 if chunk.delta:
                     chunks.append(chunk.delta)
         # 模型明确给出空结果，说明"确实没有可记的"，不用正则硬凑
-        return parse_candidates("".join(chunks))
+        return parse_candidates("".join(chunks), dossier_count=len(dossier_labels or []) if terminal == "stop" else 0)
     except Exception as exc:  # noqa: BLE001 - 提炼失败不能影响主流程
         # **只记异常类型是不够的**：`ModelError` 有十几种原因（超时、限流、
         # 密钥无效、职责没绑…），类型名一律是 "ModelError"，光看它没法排查。
@@ -588,6 +592,7 @@ async def handle_memory_extract(payload: dict) -> None:
         # 事务里了，它会被一起提交。表现是"删完记忆之后库里又多了一条情节"。
         # 顺序调过来之后，两道栅栏之间**没有任何写入**，作废才是真的作废。
         from ling.contracts.v1 import MemoryProposal
+        from ling.domains.identity import organizer
         from ling.domains.memory.entities import EntityService
         from ling.domains.memory.extract import (
             MAX_CANDIDATES,
@@ -599,10 +604,18 @@ async def handle_memory_extract(payload: dict) -> None:
         )
         from ling.infra.models import MemoryEpisode
 
+        dossier = (
+            await organizer.prepare(session, window.actor_id, subject_id, source)
+            if source is not None and window is not None and not is_group else None
+        )
+        usable = dossier is not None and bool(dossier.choices)
+        dossier_digest = dossier.digest() if dossier and usable else ""
         candidates = await _extract_candidates(
             user_text=source.text if source is not None else user_text,
-            actor_text=actor_text,
+            actor_text=dossier.reply.text if dossier and usable else actor_text,
             is_group=is_group,
+            **({"dossier_labels": [{"field": c.field, "value": c.value} for c in dossier.choices]}
+               if dossier and usable else {}),
         )
         # **第二次栅栏**：模型提炼是慢操作（可能几十秒）。前面那次检查之后
         # 用户完全可能已经点了删除——不在这里再确认一次，提炼结果就会在
@@ -617,6 +630,12 @@ async def handle_memory_extract(payload: dict) -> None:
                 "memory.extract 作废：模型提炼期间发生过遗忘请求 turn=%s", turn_id
             )
             return
+
+        if dossier and dossier_digest and source is not None and window is not None:
+            await organizer.record(
+                session, window.actor_id, subject_id, source, dossier,
+                [c for c in candidates if isinstance(c, organizer.DossierPick)], dossier_digest,
+            )
 
         # The long-term index keeps the user's account of the conversation.
         # Ling's previous reply remains available from the retained transcript on
