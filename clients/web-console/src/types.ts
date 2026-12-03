@@ -2157,6 +2157,42 @@ export interface LogQuery {
   kind?: LogKind | null;
 }
 
+/** 独立的近期消息诊断；缺失字段表示服务端没有这项证据。 */
+export interface InboundTracePhase {
+  at: string;
+  status:
+    | 'waiting' | 'processing' | 'model_silence' | 'rule_skip'
+    | 'provider_failed' | 'generation_failed' | 'send_failed'
+    | 'delivery_unknown' | 'delivered' | 'unknown';
+  reason: string;
+  reason_label: string;
+  next_check_at?: string;
+  settings?: { key: string; source: string; value: boolean | number }[];
+  parts_sent?: number;
+  parts_total?: number;
+  platform_has_at?: boolean;
+  platform_at_self?: boolean;
+  mentions_actor?: boolean;
+  directed?: boolean;
+  turn_id?: string;
+}
+
+export interface InboundTraceEntry {
+  id: string;
+  channel: string;
+  is_group: boolean | null;
+  current: InboundTracePhase;
+  /** 仅较早阶段；按时间正序，不含 current。 */
+  history: InboundTracePhase[];
+}
+
+export interface InboundTraceResponse {
+  /** 最近更新者在前。 */
+  items: InboundTraceEntry[];
+  capacity: number;
+  history_limit: number;
+}
+
 /* ------------------------------------------------------------ 关于与版本 */
 
 export interface VersionInfo {

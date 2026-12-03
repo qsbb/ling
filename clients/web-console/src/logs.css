@@ -788,3 +788,49 @@
 :root[data-theme="dark"] .logs__message-empty {
   color: var(--ink-faint, #7e796e);
 }
+
+/* 消息处理状态与运行日志共用同一个页面，但不把历史事件当成当前处理结果。 */
+.logs__trace-views,
+.logs__trace-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.logs__trace-views button[aria-pressed='true'] {
+  border-color: var(--line-strong);
+  background: var(--paper-raised);
+  font-weight: 600;
+}
+
+.logs__trace-controls .logs__live-pill { margin-inline-start: auto; }
+.logs__trace-list { list-style: none; margin: 0; padding: 0; }
+.logs__trace-row { border-bottom: 1px solid var(--line); }
+.logs__trace-row:last-child { border-bottom: 0; }
+.logs__trace-row summary { cursor: pointer; padding: 12px; overflow-wrap: anywhere; }
+.logs__trace-status { display: inline-block; font-weight: 600; margin-inline-end: 8px; }
+.logs__trace-time { color: var(--ink-faint); font-size: 12px; }
+.logs__trace-reason { display: block; margin: 4px 0 0 16px; }
+.logs__trace-facts {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 5px 12px;
+  margin: 0;
+  padding: 4px 12px 12px 28px;
+  font-size: 13px;
+}
+.logs__trace-facts dt { color: var(--ink-faint); }
+.logs__trace-facts dd { margin: 0; overflow-wrap: anywhere; }
+.logs__trace-history { margin: 0 12px 12px 28px; font-size: 13px; }
+.logs__trace-history ol { padding-left: 24px; }
+.logs__trace-history li { margin: 4px 0; overflow-wrap: anywhere; }
+
+@media (max-width: 600px) {
+  .logs__trace-views button, .logs__trace-controls button { min-height: 44px; }
+  .logs__trace-controls .logs__live-pill { margin-inline-start: 0; }
+}
+.logs__trace-fact { display: contents; }
+.logs__trace-history > summary { padding: 4px 0; }
+.logs__trace-history .logs__trace-facts { padding: 4px 0 0; }
+.logs__trace-facts dd code { font-size: 12px; }
