@@ -21,16 +21,37 @@ _PAGE_EXCERPT_CHARS = 1800
 _COMMAND = re.compile(r"^(?:/search(?:$|[\s:：])|搜索\s*[:：])", re.IGNORECASE)
 
 
+# A direct delegation with a quoted payload is as unambiguous as /search.
+# Do not convert everyday conversation or text before/after a quote into a query.
+_QUOTED_REQUEST = re.compile(r"^(?:请)?(?:你)?帮我(?:上网)?(?:搜索|搜一下|搜一搜|查一下|查一查|搜)\s*")
+_QUOTE_PAIRS = {"「": "」", "『": "』", "“": "”", '"': '"'}
+
+
+def _delegated_payload(text: str) -> str | None:
+    match = _QUOTED_REQUEST.match(text)
+    if match is None:
+        return None
+    quoted = text[match.end():].strip().removesuffix("。").strip()
+    close = _QUOTE_PAIRS.get(quoted[:1])
+    if len(quoted) < 2 or close is None or not quoted.endswith(close):
+        return None
+    inner = quoted[1:-1]
+    if any(char in inner for char in (quoted[0], close)):
+        return None
+    return inner
+
+
 def has_explicit_search_command(user_text: str) -> bool:
-    """Recognize slash/colon command syntax even when the query is invalid."""
-    return _COMMAND.match(user_text.strip()) is not None
+    """Recognize explicit syntax even if the bounded query is invalid."""
+    text = user_text.strip()
+    return _COMMAND.match(text) is not None or _delegated_payload(text) is not None
 
 
 def explicit_search_query(user_text: str) -> str | None:
-    """Parse the deliberate slash or colon command."""
+    """Parse a command or the exact quoted text the user delegated."""
     text = user_text.strip()
     command = _COMMAND.match(text)
-    return _query_text(text[command.end():]) if command else None
+    return _query_text(text[command.end():] if command else _delegated_payload(text))
 
 
 def _query_text(value: object) -> str | None:
