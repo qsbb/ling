@@ -98,6 +98,7 @@ class TicketNote:
     wait_reason: str
     count: int
     busy_kind: str | None
+    message_ids: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -246,6 +247,7 @@ async def note_inbound(
     await session.flush()
     return TicketNote(
         ticket_id=row.id,
+        message_ids=tuple(row.message_ids),
         due_at=due,
         wait_reason=reason,
         count=len(row.message_ids or []),

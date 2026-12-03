@@ -2162,7 +2162,7 @@ export interface InboundTracePhase {
   at: string;
   status:
     | 'waiting' | 'processing' | 'model_silence' | 'rule_skip'
-    | 'provider_failed' | 'generation_failed' | 'send_failed'
+    | 'processing_failed' | 'provider_failed' | 'generation_failed' | 'send_failed'
     | 'delivery_unknown' | 'delivered' | 'unknown';
   reason: string;
   reason_label: string;
@@ -2170,6 +2170,7 @@ export interface InboundTracePhase {
   settings?: { key: string; source: string; value: boolean | number }[];
   parts_sent?: number;
   parts_total?: number;
+  hard_rule?: boolean;
   platform_has_at?: boolean;
   platform_at_self?: boolean;
   mentions_actor?: boolean;

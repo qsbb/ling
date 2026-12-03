@@ -1,0 +1,152 @@
+"""Exercise the operator view through real inbound HTTP, ticket resume and a fresh GET."""
+
+from __future__ import annotations
+
+from datetime import timedelta
+from types import SimpleNamespace
+
+from sqlalchemy import select
+
+from ling import inbound_diagnostics as diag
+from ling.domains.identity.service import IdentityService
+from ling.infra.db import session_scope
+from ling.infra.models import AttentionTicketRow, utcnow
+from ling.kernel.attention_tickets_runtime import process_due_tickets
+from tests.integration.conftest import TestEnv
+from tests.integration.test_attention_tickets import _say, _sends, _set_scene, _setup
+from tests.integration.test_logs_api import _login_as_member, _login_as_owner
+
+URL = "/v1/logs/inbound"
+
+
+async def _items(env: TestEnv) -> list[dict]:
+    response = await env.client.get(URL)
+    assert response.status_code == 200, response.text
+    return response.json()["items"]
+
+
+async def test_sleep_burst_and_resumption_share_receipt(logged_in: TestEnv) -> None:
+    fake = await _setup(logged_in)
+    await _set_scene(logged_in, "rest")
+    for msg in (501, 502):
+        assert (await _say(logged_in, "合成保密正文", msg))["accepted"]
+    waiting = await _items(logged_in)
+    assert len(waiting) == 2, waiting
+    assert all(row["current"]["reason"] == "ticket_sleeping" for row in waiting)
+    assert all(
+        row["current"]["settings"]
+        == [{"key": "dialogue.reply_when_available", "value": True, "source": "global"}]
+        for row in waiting
+    )
+    now = utcnow()
+    assert await process_due_tickets(logged_in.app, now=now + timedelta(minutes=20)) == [
+        "postponed"
+    ]
+    async with session_scope() as session:
+        due = await session.scalar(select(AttentionTicketRow.due_at))
+    assert due is not None
+    recheck = await _items(logged_in)
+    assert {r["current"]["next_check_at"] for r in recheck} == {due.isoformat()}
+    assert not _sends(fake)
+    await _set_scene(logged_in, None)
+    assert await process_due_tickets(logged_in.app, now=now + timedelta(minutes=50)) == ["done"]
+    final = await _items(logged_in)
+    assert _sends(fake)
+    assert {r["id"] for r in final} == {r["id"] for r in waiting}
+    assert all(r["current"]["status"] == "delivered" for r in final), final
+    assert all(r["current"]["parts_sent"] == r["current"]["parts_total"] > 0 for r in final)
+    assert len({r["current"]["turn_id"] for r in final}) == 1
+    assert all(any(p["status"] == "waiting" for p in r["history"]) for r in final)
+    assert "合成保密正文" not in str(final)
+
+
+async def test_burst_is_not_busy_when_delay_disabled(logged_in: TestEnv) -> None:
+    await _setup(logged_in)
+    await _set_scene(logged_in, "rest")
+    draft = await logged_in.client.put(
+        "/v1/settings/draft",
+        json={"dialogue": {"reply_when_available": False, "inbound_merge_enabled": True}},
+    )
+    assert draft.status_code == 200
+    assert (
+        await logged_in.client.post(
+            "/v1/settings/publish", json={"revision": draft.json()["revision"]}
+        )
+    ).status_code == 200
+    assert (await _say(logged_in, "一条", 503))["accepted"]
+    (row,) = await _items(logged_in)
+    assert row["current"]["reason_label"] == "正在等待你说完"
+    assert row["current"]["settings"] == [
+        {"key": "dialogue.inbound_merge_enabled", "value": True, "source": "global"}
+    ]
+
+
+async def test_status_visibility_and_limit(web_env: TestEnv) -> None:
+    assert (await web_env.client.get(URL)).status_code == 401
+    await _login_as_owner(web_env)
+    assert await _items(web_env) == []
+    assert (await web_env.client.get(URL, params={"limit": 201})).status_code == 422
+    await _login_as_member(web_env)
+    for params in ({}, {"q": "private", "limit": 1}):
+        res = await web_env.client.get(URL, params=params)
+        assert res.status_code == 403 and "items" not in res.json()
+    async with session_scope() as session:
+        await IdentityService(session).create_user(
+            username="logs-admin", password="tester-password", role="admin"
+        )
+    assert (
+        await web_env.client.post(
+            "/v1/auth/login", json={"username": "logs-admin", "password": "tester-password"}
+        )
+    ).status_code == 200
+    assert await _items(web_env) == []
+
+
+async def test_bounded_storage_isolation_privacy_and_late_observation(
+    logged_in: TestEnv, monkeypatch
+) -> None:
+    monkeypatch.setattr(diag, "log_buffer_stats", lambda: SimpleNamespace(capacity=2))
+    secret = "private://opaque-content-never-export"
+    moment = utcnow()
+    base = dict(event_id=secret, channel="onebot", is_group=True)
+    for n in range(3):
+        await diag.publish_inbound(
+            **base,
+            scope=f"scope{n}",
+            status="waiting",
+            reason=secret,
+            next_check_at=moment,
+            settings=[{"key": "dialogue.rest_may_skip", "source": secret, "value": True}],
+            turn_id=secret,
+            prompt=secret,
+            platform_has_at=False,
+        )
+    rows = await _items(logged_in)
+    assert len(rows) == len({r["id"] for r in rows}) == 2
+    assert secret not in str(rows)
+    for n in range(12):
+        await diag.publish_inbound(
+            **base,
+            scope="scope2",
+            status="processing" if n % 2 else "waiting",
+            reason="inbound_processing",
+            observed_at=moment + timedelta(seconds=n + 1),
+        )
+    await diag.publish_inbound(
+        **base,
+        scope="scope2",
+        status="delivered",
+        reason="delivery_confirmed",
+        observed_at=moment + timedelta(seconds=14),
+    )
+    await diag.publish_inbound(
+        **base,
+        scope="scope2",
+        status="waiting",
+        reason="ticket_burst",
+        observed_at=moment + timedelta(seconds=13),
+    )
+    row = (await _items(logged_in))[0]
+    assert row["current"]["status"] == "delivered" and "next_check_at" not in row["current"]
+    assert len(row["history"]) == diag.HISTORY_LIMIT
+    assert row["current"]["platform_has_at"] is False

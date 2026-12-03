@@ -24,6 +24,7 @@ const statuses: Record<InboundTracePhase['status'], string> = {
   processing: '正在处理',
   model_silence: '未回复 · 模型选择',
   rule_skip: '未回复 · 规则跳过',
+  processing_failed: '失败 · 处理',
   provider_failed: '失败 · 模型提供商',
   generation_failed: '失败 · 生成',
   send_failed: '失败 · 发送',
@@ -38,6 +39,7 @@ const settingLabels: Record<string, string> = {
   'dialogue.reply_when_available': 'QQ 私聊有空才回',
   'dialogue.inbound_merge_enabled': '连发合并',
   'dialogue.group_attention_deferred': '普通群消息稍后查看',
+  'dialogue.group_reply_delivery_enabled': '群轮询回复投递',
   'dialogue.group_turn_budget': '群聊发言预算',
 };
 
@@ -46,6 +48,8 @@ const scopeLabels: Record<string, string> = {
   window: '当前会话',
   session: '当前会话',
   instance: '接入器实例',
+  default: '默认值',
+  fallback: '配置读取失败时的默认值',
   connector: '接入器',
 };
 
@@ -70,6 +74,7 @@ function PhaseFacts({ phase, groupEvidence = false, historical = false }: { phas
       {phase.status === 'waiting' && phase.next_check_at ? (
         <><dt>{historical ? '当时计划检查' : '下次检查'}</dt><dd><time dateTime={phase.next_check_at}>{showTime(phase.next_check_at)}</time></dd></>
       ) : null}
+      {phase.status === 'rule_skip' && phase.hard_rule != null ? <><dt>判断类型</dt><dd>{phase.hard_rule ? '硬规则' : '策略判断'}</dd></> : null}
       {phase.settings?.map(({ key, source, value }) => (
         <div className="logs__trace-fact" key={key}>
           <dt>生效设置</dt>
