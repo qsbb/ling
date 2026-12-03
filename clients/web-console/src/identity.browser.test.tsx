@@ -1030,3 +1030,53 @@ describe('关系页：375 / 1440 不横向溢出', () => {
     }, TEST_TIMEOUT);
   }
 });
+
+it('keeps natural-person forms, birthday precision and chat permissions distinct', async (ctx) => {
+  if (skip(ctx)) return;
+  resetStore();
+  const { page } = await openRelations({ width: 1440, height: 900 });
+  const profile = {
+    subject_id: 'subj_0000', display_name: '主人', revision: 0, generation: 0,
+    facts_source: null as string | null, facts_editable: true, observed: null,
+    facts: { birthday: null as string | null, gender: null as string | null,
+      aliases: [] as string[], use_in_private_chat: [] as string[] },
+    actor_view: null as { relationship: string; impression: string; affinity: number } | null,
+  };
+  const writes: unknown[] = [];
+  await page.route('**/v1/accounts/subjects/subj_0000/profile', async (route) => {
+    if (route.request().method() === 'PATCH') {
+      const body = route.request().postDataJSON() as {
+        facts: typeof profile.facts; actor_view: typeof profile.actor_view;
+      };
+      writes.push(body);
+      Object.assign(profile, { facts: body.facts, actor_view: body.actor_view,
+        facts_source: 'self', revision: profile.revision + 1 });
+    }
+    return route.fulfill(json(profile));
+  });
+  await page.getByTestId('dossier-tab-profile').click();
+  await page.getByLabel('生日', { exact: true }).fill('02-29');
+  await page.getByLabel('性别', { exact: true }).fill('本人自定');
+  await page.getByLabel('别名（每行一个）').fill('本人称呼\n小号昵称');
+  await page.getByLabel('关系', { exact: true }).fill('旧朋友');
+  await page.getByLabel('印象', { exact: true }).fill('遇事先慢慢想');
+  await page.getByLabel('好感', { exact: true }).fill('0');
+  expect(await page.getByLabel('允许在我的私聊参考生日').isChecked()).toBe(false);
+  await page.getByLabel('允许在我的私聊参考生日').check();
+  await page.getByRole('button', { name: '保存个人档案' }).click();
+  await page.getByText('档案已保存。').waitFor();
+  expect(writes).toEqual([{
+    revision: 0, generation: 0,
+    facts: { birthday: '02-29', gender: '本人自定', aliases: ['本人称呼', '小号昵称'],
+      use_in_private_chat: ['birthday'] },
+    actor_view: { relationship: '旧朋友', impression: '遇事先慢慢想', affinity: 0 },
+  }]);
+  await page.reload();
+  await page.getByTestId('dossier-tab-profile').click();
+  await expect.poll(() => page.getByLabel('生日', { exact: true }).inputValue()).toBe('02-29');
+  expect(await page.getByLabel('好感', { exact: true }).inputValue()).toBe('0');
+  expect(await page.getByLabel('允许在我的私聊参考生日').isChecked()).toBe(true);
+  expect(await page.getByLabel('允许在我的私聊参考性别').isChecked()).toBe(false);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await assertNoHorizontalOverflow(page, '390px 自然人档案');
+}, TEST_TIMEOUT);

@@ -1,3 +1,4 @@
+import type { NaturalPersonProfile, NaturalPersonUpdate } from "./person-profile";
 import type { CalendarEntry, CalendarWrite, LifeCalendar } from "./life-calendar-types";
 /**
  * ling API v1 客户端。
@@ -1448,6 +1449,14 @@ export const api = {
   },
   mergeSubjects(body: { source_id: string; target_id: string }): Promise<MergeResult> {
     return request<MergeResult>('/v1/accounts/subjects/merge', jsonInit('POST', body));
+  },
+  naturalPersonProfile(subjectId: string, signal?: AbortSignal): Promise<NaturalPersonProfile> {
+    return request<NaturalPersonProfile>(`/v1/accounts/subjects/${encodeURIComponent(subjectId)}/profile`,
+      { signal, cache: 'no-store' });
+  },
+  updateNaturalPersonProfile(subjectId: string, body: NaturalPersonUpdate): Promise<NaturalPersonProfile> {
+    return request<NaturalPersonProfile>(`/v1/accounts/subjects/${encodeURIComponent(subjectId)}/profile`,
+      jsonInit('PATCH', body));
   },
   renameSubject(subjectId: string, displayName: string): Promise<{ subject_id: string; display_name: string }> {
     return request<{ subject_id: string; display_name: string }>(

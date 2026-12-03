@@ -251,6 +251,11 @@ async def request_purge(
         # 往返，且中间主体被删掉时会写出一行没有主体的墓碑。
         raise MemoryPurgeError("subject_not_found", "这个账号没有记忆记录")
     generation = int(generation)
+    # Authored dossier data is stored independently of messages, but must not
+    # survive a full memory purge. Subject row locking serializes profile edits.
+    from ling.infra.models import NaturalPersonProfile
+    await session.execute(delete(NaturalPersonProfile).where(NaturalPersonProfile.subject_id == subject_id))
+
 
     # 2) 取消并**脱敏**该主体在途的事件。
     #

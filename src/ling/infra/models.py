@@ -128,6 +128,21 @@ class Subject(Base, TimestampMixin):
     )
 
 
+class NaturalPersonProfile(Base):
+    """Optional dossier data; never an identity proof or relationship event."""
+
+    __tablename__ = "natural_person_profiles"
+
+    actor_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    subject_id: Mapped[str] = mapped_column(
+        ForeignKey("subjects.id", ondelete="CASCADE"), primary_key=True, index=True,
+    )
+    revision: Mapped[int] = mapped_column(Integer, default=1)
+    facts_source: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    facts: Mapped[dict] = mapped_column(JSON, default=dict)
+    actor_view: Mapped[dict] = mapped_column(JSON, default=dict)
+
+
 class ActorAccount(Base, TimestampMixin):
     """渠道外部账号 → subject 的绑定（QQ/微信/设备）。绑定需证明，可撤销。"""
 
