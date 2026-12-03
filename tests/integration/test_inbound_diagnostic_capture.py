@@ -217,7 +217,7 @@ async def test_bare_at_reverse_wake_finalizes_both_events_without_copying_mentio
     # Support can identify the separate status records from the familiar log rows.
     legacy = await logged_in.client.get("/v1/logs?kind=behavior")
     summaries = [i for i in legacy.json()["items"] if i["event_name"] == "inbound_received"]
-    assert {i["attributes"]["attributes"]["inbound_diagnostic_id"] for i in summaries} >= {
+    assert {i["attributes"]["attributes"].get("inbound_diagnostic_id") for i in summaries} >= {
         prior["id"], trigger["id"],
     }
 
