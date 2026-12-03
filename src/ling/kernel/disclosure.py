@@ -85,7 +85,7 @@ class Source:
     summary: str = ""
     detail: str = ""
 
-    def field(self, level: Level) -> str:
+    def field(self, level: str) -> str:
         return {"busy": self.busy, "summary": self.summary, "detail": self.detail}.get(level, "")
 
 
@@ -144,7 +144,10 @@ async def _source(session: AsyncSession, scope: Scope, ref: str) -> Source | Non
                 continue
             if not ref.startswith(f"role-inheritance:{item['namespace']}:"):
                 continue
-            return Source(int(item["revision"]), "inheritance",
+            revision = item.get("revision")
+            if not isinstance(revision, int):
+                continue
+            return Source(revision, "inheritance",
                           summary="有一条与角色有关的已审核前史材料。",
                           detail=f"角色前史（{item['strength']}；{item['awareness']}）：{item['text']}")
     return None

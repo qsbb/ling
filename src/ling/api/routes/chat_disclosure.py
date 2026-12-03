@@ -4,8 +4,10 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+from collections.abc import AsyncGenerator
 from contextlib import aclosing
 from datetime import datetime
+from typing import cast
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Response
@@ -18,7 +20,8 @@ from ling.contracts.v1 import ErrorCode
 from ling.domains.identity.service import IdentityService
 from ling.kernel.disclosure import DisclosureUnavailable, Level, project, resolve_scope, set_grant
 from ling.kernel.self_view import projected_agenda
-from ling.ports.model import ChatMessageIn, ModelError
+from ling.models.router import StreamOutcome
+from ling.ports.model import ChatMessageIn, ModelChunk, ModelError
 
 router = APIRouter(prefix="/disclosure", tags=["isolated disclosure"])
 PROFILE = "dialogue.fast"
@@ -143,9 +146,10 @@ async def trial(window_id: str, body: TrialIn, response: Response, auth: OwnerWr
             ChatMessageIn("user", body.message),
         ]
         answer = ""
-        async with asyncio.timeout(75), aclosing(models.stream(
+        stream = cast(AsyncGenerator[tuple[ModelChunk, StreamOutcome], None], models.stream(
             effective, profile=PROFILE, messages=messages, allow_fallback=False, tools=(),
-        )) as stream:
+        ))
+        async with asyncio.timeout(75), aclosing(stream):
             async for chunk, _ in stream:
                 if chunk.is_tool_event() or len(answer) + len(chunk.delta) > 6000:
                     raise _closed()
