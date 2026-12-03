@@ -1682,8 +1682,15 @@ class AwarenessItemRow(Base):
 
 # Only preference facts intentionally identify several values in one turn.
 MEMORY_PREFERENCE_VALUE_SLOTS = ("likes", "dislikes")
+# Match PostgreSQL's reflected expression, not SQL shorthand that the server
+# rewrites (IN -> ANY and trim(value) -> TRIM(BOTH FROM value)). Match the
+# reflected CASE line breaks too: Alembic compares them. Keep in sync with 0109.
 _MEMORY_TURN_VALUE_KEY = (
-    "CASE WHEN slot IN ('likes', 'dislikes') THEN COALESCE(trim(value), '') ELSE '' END"
+    "\nCASE\n"
+    "    WHEN slot::text = ANY (ARRAY['likes'::text, 'dislikes'::text]) "
+    "THEN COALESCE(TRIM(BOTH FROM value), ''::text)\n"
+    "    ELSE ''::text\n"
+    "END"
 )
 
 

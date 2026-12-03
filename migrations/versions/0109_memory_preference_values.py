@@ -8,7 +8,15 @@ down_revision = "0108_next_life"
 branch_labels = None
 depends_on = None
 
-_KEY = sa.text("(CASE WHEN slot IN ('likes', 'dislikes') THEN COALESCE(trim(value), '') ELSE '' END)")
+# Use the same reflected form as MemoryRow metadata so alembic check can
+# compare the generated index expression without suppressing any difference.
+_KEY = sa.text(
+    "(\nCASE\n"
+    "    WHEN slot::text = ANY (ARRAY['likes'::text, 'dislikes'::text]) "
+    "THEN COALESCE(TRIM(BOTH FROM value), ''::text)\n"
+    "    ELSE ''::text\n"
+    "END)"
+)
 
 
 def upgrade() -> None:
