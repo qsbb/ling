@@ -646,8 +646,10 @@ class ContextCompiler:
         attention_note: str = "",
         # 对方分享的 B 站视频她看到了什么（带来源标注、按不可信外部文本处理）。
         shared_media_note: str = "",
+        focus_only: bool = False,
     ) -> None:
         self._session = session
+        self._focus_only = focus_only
         self._channel_capabilities = channel_capabilities
         self._group_history = group_history
         self._voice_help = voice_help
@@ -1582,7 +1584,7 @@ class ContextCompiler:
             if self._memory_policy.shared_events == "enabled" and snapshot.allows_long_term_memory()
             else frozenset()
         )
-        ctx = await self._conversation.read_window_context(
+        ctx = None if self._focus_only else await self._conversation.read_window_context(
             window_id, expired_ok=True, group_sources=group_memory_sources,
         )
         self._window_ctx_cache = ctx
@@ -1984,7 +1986,7 @@ class ContextCompiler:
         truncated = 0
         newer_at = datetime.now(UTC)
         greeting_since = newer_at - _GREETING_CONTINUITY
-        while history_scope != "opening":
+        while not self._focus_only and history_scope != "opening":
             page = await self._conversation.messages_for_prompt(
                 window_id,
                 limit=page_size,

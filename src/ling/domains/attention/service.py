@@ -38,6 +38,7 @@ from typing import Protocol
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ling.domains.attention.focused import FOCUSED_PENDING, FOCUSED_PICKED, FocusedChooser
 from ling.domains.conversation.service import ConversationService
 from ling.infra.models import AttentionCursorRow, Message, utcnow
 from ling.ports.channel import GroupJargonAudience
@@ -132,6 +133,8 @@ class PollResult:
     # Only set after the scheduler commits a successful read decision. The
     # count of unread candidates by itself does not mean she looked at them.
     read_count: int = 0
+    focused: bool = False
+    read_message_ids: tuple[str, ...] = ()
     # **决策**调用次数（0 或 1）。
     # 注意：这里只统计"要不要说话"的判断。"说什么"的生成是另一次调用，
     # 发生在决定要回之后——所以省下来的是**决策次数**，不是总调用数。
@@ -346,6 +349,7 @@ class GroupAttentionScheduler:
         *,
         chooser: Chooser,
         recheck_interest: InterestRecheck | None = None,
+        focused_chooser: FocusedChooser | None = None,
         now: datetime | None = None,
     ) -> PollResult:
         """刷一次这个窗口。
@@ -358,9 +362,19 @@ class GroupAttentionScheduler:
             self._session, actor_id=self._actor_id
         )
         watch_pending = recheck_interest is not None and await self.has_interest_watch(window_id)
-        unseen = await conversation.unseen_messages(
-            window_id, limit=MAX_BATCH, since=moment - timedelta(seconds=30) if watch_pending else None,
-        )
+        focused = False
+        unseen = []
+        if focused_chooser is not None and not watch_pending:
+            unseen = await conversation.unseen_messages(
+                window_id, limit=MAX_BATCH, only_reason=FOCUSED_PENDING,
+            )
+            focused = bool(unseen)
+        if not focused:
+            unseen = await conversation.unseen_messages(
+                window_id, limit=MAX_BATCH,
+                since=moment - timedelta(seconds=30) if watch_pending else None,
+                exclude_reason=FOCUSED_PENDING,
+            )
         cursor = await self.ensure_cursor(window_id, now=moment)
 
         if not unseen:
@@ -455,7 +469,9 @@ class GroupAttentionScheduler:
         )
 
         try:
-            if interest_recheck is not None:
+            if focused and focused_chooser is not None:
+                choice = await focused_chooser(unseen, names)
+            elif interest_recheck is not None:
                 speaker = target.sender_subject_id
                 interest_plan, audience = await interest_recheck(unseen, target=target)
                 choice = interest_plan
@@ -480,6 +496,21 @@ class GroupAttentionScheduler:
         reacts = interest_plan is not None and interest_plan.action == "light_react"
         reason = str(getattr(choice, "reason", "") or "")
         ids = [m.message_id for m in unseen]
+        if focused:
+            from ling.domains.attention.focused import FocusedChoice
+
+            selected = next((
+                m for m in unseen if isinstance(choice, FocusedChoice)
+                and m.message_id == choice.message_id and m.sender_subject_id
+            ), None)
+            speaker = selected.sender_subject_id if selected is not None else None
+            respond = bool(isinstance(choice, FocusedChoice) and choice.action == "speak" and selected)
+            if respond and selected is not None:
+                target = selected
+                selected_text = build_batch_text(
+                    [selected.text[:600]], names=names, senders=[speaker],
+                )
+                batch_text = f"你选中接的话：{selected_text}\n\n这次扫到的其他消息（不需要逐条回复）：\n{batch_text}"
 
         # 决策成功之后才标已看
         await conversation.mark_seen(window_id, message_ids=ids)
@@ -487,7 +518,8 @@ class GroupAttentionScheduler:
         for message in unseen:
             if respond and message.message_id == target_id:
                 await conversation.mark_handled(
-                    message.message_id, handled_as="replied", handled_reason=reason
+                    message.message_id, handled_as="replied",
+                    handled_reason=FOCUSED_PICKED if focused else reason,
                 )
             else:
                 await conversation.mark_handled(
@@ -508,6 +540,8 @@ class GroupAttentionScheduler:
             window_id=window_id,
             unseen_count=len(unseen),
             read_count=len(ids),
+            focused=focused,
+            read_message_ids=tuple(ids) if focused and respond else (),
             llm_calls=0 if interest_watch else 1,
             baseline_calls=len(unseen),
             decision="replied" if respond else "ignored",

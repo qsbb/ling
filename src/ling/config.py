@@ -181,6 +181,17 @@ class Settings:
     onebot_ws_url: str | None = field(
         default_factory=lambda: os.environ.get("LING_ONEBOT_WS_URL") or None
     )
+    # Pilot ordinary OneBot group participation: explicit window allowlist + off/shadow/on.
+    onebot_focused_group_mode: str = field(
+        default_factory=lambda: os.environ.get("LING_ONEBOT_FOCUSED_GROUP_MODE", "off").strip()
+    )
+    onebot_focused_group_windows: frozenset[str] = field(
+        default_factory=lambda: frozenset(
+            item.strip()
+            for item in os.environ.get("LING_ONEBOT_FOCUSED_GROUP_WINDOWS", "").split(",")
+            if item.strip()
+        )
+    )
     # 出入许可：谁可以跟她说话。默认白名单——陌生人默认不该进对话链路。
     # 默认 `off`（谁都能说话）——这与改动前的行为一致，不悄悄改变部署表现。
     # 要收紧就显式设 `LING_ACCESS_MODE=whitelist`（dev_env.sh 里已给）。

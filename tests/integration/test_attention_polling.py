@@ -765,3 +765,43 @@ async def test_group_relationship_reaches_the_prompt(logged_in: TestEnv) -> None
 
     prompt = captured.get("prompt", "")
     assert "我和这个人的关系" in prompt, f"关系没进群聊决策：{prompt[:400]}"
+
+
+@pytest.mark.parametrize("selected_index", [0, None])
+async def test_focused_poll_does_not_use_tail_speaker_or_unlicensed_context(logged_in, selected_index):
+    from sqlalchemy import update
+
+    from ling.domains.attention.focused import FOCUSED_PENDING, FocusedChoice
+
+    window_id = await _group_window(logged_in, "并行话题")
+    ids = await _seed_unseen(
+        window_id, ["地点关了", "旁听内容不能供选择", "今晚开黑"], senders=["甲", "乙", "丙"],
+    )
+    async with session_scope() as session:
+        await session.execute(update(Message).where(Message.id.in_([ids[0], ids[2]])).values(
+            handled_reason=FOCUSED_PENDING,
+        ))
+
+    async def choose(candidates, names):
+        assert [m.message_id for m in candidates] == [ids[0], ids[2]]
+        return FocusedChoice("speak", ids[0] if selected_index is not None else ids[1])
+
+    async with session_scope() as session:
+        result = await GroupAttentionScheduler(session, actor_id=ACTOR).poll_window(
+            window_id, chooser=_Chooser(respond=True), focused_chooser=choose,
+        )
+        messages = [await session.get(Message, ident) for ident in ids]
+        assert messages[1].attention_state == "unseen"
+        assert messages[0].attention_state == "seen"
+        assert messages[2].attention_state == "seen"
+
+    if selected_index is None:
+        assert result.target_message_id is None
+        assert result.speaker_subject_id is None
+        assert result.decision == "ignored"
+    else:
+        assert result.target_message_id == ids[0]
+        assert result.speaker_subject_id == "甲"
+        assert "地点关了" in result.batch_text
+        assert "旁听内容不能供选择" not in result.batch_text
+        assert result.read_message_ids == (ids[0], ids[2])

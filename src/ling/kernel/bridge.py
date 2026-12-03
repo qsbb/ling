@@ -864,7 +864,13 @@ class InboundBridge:
         jargon_audience = None
         poke_light = None
         poke_banter = False
-        if onebot and not observe and command is None:
+        focused_group = False
+        if onebot and group_id and not observe and command is None and not addressed and not _looks_urgent(text):
+            from ling.domains.attention.focused import focused_mode
+
+            if focused_mode(self._settings, window) != "off" and await self._defer_group_attention():
+                focused_group = not await self._names_actor(window, text)
+        if onebot and not observe and command is None and not focused_group:
             # Bridge only from the actual speaker's latest message. Reversed-wake and
             # attention merges may include text from earlier messages.
             current_text = "".join(part.text or "" for part in envelope.parts if part.modality.value == "text")
@@ -937,7 +943,8 @@ class InboundBridge:
         # 先放着"，管的是策略；这里管的是资格（这个人/这个群有没有资格让她
         # 主动说话）。把两件事合并，配置一改就会让陌生人获得发言权。
         plain_group = is_group and not addressed and not _looks_urgent(text)
-        if observe or (interest is None and plain_group and await self._defer_group_attention()):
+        if observe or focused_group or (interest is None and plain_group and await self._defer_group_attention()):
+            from ling.domains.attention.focused import FOCUSED_PENDING
             conversation = ConversationService(
                 self._session, actor_id=self._actor_id, persona_id=self._persona_id
             )
@@ -946,6 +953,7 @@ class InboundBridge:
                 role="user",
                 text=display_text,
                 attention_state="unseen",
+                handled_reason=FOCUSED_PENDING if focused_group else None,
                 sender_subject_id=subject_id,
             )
             # 同上：这条也可能被撤回。映射不属于"回复"，属于"消息存在过"。

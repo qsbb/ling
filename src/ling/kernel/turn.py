@@ -935,6 +935,7 @@ class TurnCoordinator:
         # 标注的外部观察，进上下文的 media 车道。
         shared_media_note: str = "",
         jargon_audience: GroupJargonAudience | None = None,
+        focus_only: bool = False,
     ) -> asyncio.Queue[TurnStreamEvent | None]:
         queue: asyncio.Queue[TurnStreamEvent | None] = asyncio.Queue()
         token = StopToken()
@@ -961,6 +962,7 @@ class TurnCoordinator:
                 attention_note=attention_note,
                 shared_media_note=shared_media_note,
                 jargon_audience=jargon_audience,
+                focus_only=focus_only,
             ),
             name=f"turn:{turn_id}",
         )
@@ -1011,6 +1013,7 @@ class TurnCoordinator:
         attention_note: str = "",
         shared_media_note: str = "",
         jargon_audience: GroupJargonAudience | None = None,
+        focus_only: bool = False,
     ) -> None:
         started_at = time.monotonic()
         settings = self._settings
@@ -1232,6 +1235,7 @@ class TurnCoordinator:
                     # 渠道能力决定提示词能列哪些动作（见 `run_turn` 的说明）。
                     channel_capabilities=channel_capabilities,
                     group_history=group_history,
+                    focus_only=focus_only,
                     voice_help=voice_prompt,
                     attention_note=attention_note,
                     shared_media_note=shared_media_note,

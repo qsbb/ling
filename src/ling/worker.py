@@ -2781,6 +2781,55 @@ async def _proactive_voice_allowed(
         return bool(current.dialogue.proactive_delivery_enabled)
 
 
+async def _focused_reply_source(session, window, result):
+    """Return the local platform id only if the full approved batch is still live."""
+    from ling.domains.attention.focused import FOCUSED_PICKED, focused_mode
+    from ling.domains.conversation.service import PLATFORM_MESSAGE_ID_SCOPE
+    from ling.infra.models import IdempotencyKey, Message, Window
+
+    current = await session.get(Window, window.id, populate_existing=True)
+    if (
+        focused_mode(get_settings(), current) != "on"
+        or current is None or not current.platform_reference
+        or not result.speaker_subject_id or result.target_message_id not in result.read_message_ids
+    ):
+        return None
+    sources = (await session.scalars(select(Message).where(
+        Message.window_id == current.id, Message.role == "user",
+        Message.id.in_(result.read_message_ids), Message.attention_state == "seen",
+        Message.retracted_at.is_(None), Message.memory_hidden_at.is_(None),
+    ).execution_options(populate_existing=True))).all()
+    if len(sources) != len(set(result.read_message_ids)):
+        return None
+    source = next((msg for msg in sources if msg.id == result.target_message_id), None)
+    if (
+        source is None or source.sender_subject_id != result.speaker_subject_id
+        or source.handled_reason != FOCUSED_PICKED
+        or source.created_at < utcnow() - timedelta(minutes=2)
+    ):
+        return None
+    return await session.scalar(select(IdempotencyKey.result_ref).where(
+        IdempotencyKey.scope == PLATFORM_MESSAGE_ID_SCOPE,
+        IdempotencyKey.key == source.id,
+    ))
+
+
+async def _claim_focused_reply(session, window_id: str, message_id: str) -> bool:
+    from sqlalchemy.dialects.postgresql import insert
+
+    from ling.infra.models import IdempotencyKey
+    from ling.infra.security import new_id
+
+    claim = await session.scalar(insert(IdempotencyKey).values(
+        id=new_id("idem"), scope="group_participation", key=message_id, result_ref=window_id,
+    ).on_conflict_do_nothing(
+        index_elements=[IdempotencyKey.scope, IdempotencyKey.key],
+    ).returning(IdempotencyKey.id))
+    # Persist before generation and any network send. Unknown outcomes never auto-retry.
+    await session.commit()
+    return claim is not None
+
+
 async def _reply_in_group_window(  # noqa: ANN001
     *,
     session,
@@ -2816,13 +2865,21 @@ async def _reply_in_group_window(  # noqa: ANN001
 
     # 生成用的 subject 是**最近开口的那个人**：群窗口的 subject 是主人，
     # 拿它当"对谁"是错误归属（与决策侧取 speaker 保持一致）。
-    subject_id = result.speaker_subject_id or window.subject_id
+    is_focused = bool(getattr(result, "focused", False))
+    focus_platform_id = None
+    if is_focused:
+        focus_platform_id = await _focused_reply_source(session, window, result)
+        if not focus_platform_id or not await _claim_focused_reply(session, window.id, result.target_message_id):
+            return False, "接话对象已失效或这次参与已认领"
+        subject_id = result.speaker_subject_id
+    else:
+        subject_id = result.speaker_subject_id or window.subject_id
     snapshot = runtime_snapshot or await runtime_window_snapshot(config, window.id)
     effective = snapshot.config
     conversation = ConversationService(session, actor_id=settings.actor_id)
     turn = await conversation.create_turn(
         window.id,
-        client_turn_id=new_id("attn"),
+        client_turn_id=f"focus_{result.target_message_id}" if is_focused else new_id("attn"),
         config_revision=effective.revision,
     )
     group_interest = getattr(result, "group_interest", None)
@@ -2854,6 +2911,9 @@ async def _reply_in_group_window(  # noqa: ANN001
         # 这一批消息在 poll 之前就已经落库，会作为窗口历史进上下文；
         # 这里把批次文本作为"她正在回什么"的输入。
         user_text=result.batch_text,
+        **({
+            "focus_only": True, "current_message_platform_id": focus_platform_id,
+        } if is_focused else {}),
         **({"jargon_audience": result.jargon_audience} if getattr(result, "jargon_audience", None) else {}),
         config=effective,
         persona_id=snapshot.persona,
@@ -2897,6 +2957,18 @@ async def _reply_in_group_window(  # noqa: ANN001
                 logger.warning(
                     "群聊回应轮次 %s 失败（%s）：%s", turn.id, state, failure
                 )
+    if is_focused:
+        if await _focused_reply_source(session, window, result) != focus_platform_id:
+            return False, "接话对象已经变化"
+        # This pilot emits only a text reply or a separately chosen light action.
+        # Never let generated markers redirect it to a different participant.
+        expression = {}
+        actions = []
+        if reply_target is not None:
+            if reply_target.message_ref != focus_platform_id:
+                return False, "引用与选择对象不一致"
+            reply_target = ReplyTarget(message_ref=focus_platform_id)
+
     from ling.capabilities.voice_reply import VoiceReplyService
     from ling.infra.models import Message
 
@@ -2910,6 +2982,8 @@ async def _reply_in_group_window(  # noqa: ANN001
         .limit(1)
     )
     if voice_message is not None:
+        if is_focused:
+            return False, "试点轮询只支持文字"
         channel = str(window.channel or "")
         if channel in {"", "web"}:
             return voice_message.speech_state == "ready", ""
@@ -2987,7 +3061,7 @@ async def _reply_in_group_window(  # noqa: ANN001
     # 正是为此提供的字段——"调用方必须用这个，不能用原始文本"。
     speak_choice = parse_speak_choice(reply_text)
     speech = None
-    if speak_choice.speak:
+    if speak_choice.speak and not is_focused:
         speech = await _prepare_speech_reply(effective=effective, session=session)
     # 只在她**真的选了语音**时才用剥过的正文：没写 `[speak]` 时 `text` 与原文
     # 逐字节相同（`parse_speak_choice` 只在匹配到起始控制区时才改它），所以
@@ -3007,13 +3081,15 @@ async def _reply_in_group_window(  # noqa: ANN001
         return False, "回复文本为空"
 
     service = DeliveryService(session)
-    plan_id = f"plan_{new_id('attn')}"
+    plan_id = f"focus_{result.target_message_id}" if is_focused else f"plan_{new_id('attn')}"
     sent = 0
     sendable = parts[:budget] if is_group and speech is None else parts
     for index, part in enumerate(sendable, 1):
         if index > 1:
             # 上一段已经拿到回执才走到这里。停顿只是节奏，不是回执。
             await asyncio.sleep(PART_DELAY_SECONDS)
+        if is_focused and await _focused_reply_source(session, window, result) != focus_platform_id:
+            return False, "接话对象已经变化"
         part_expression = {} if is_group and index > 1 else (expression or {})
         mentions = list(part_expression.get("at") or [])
         reply_to = part_expression.get("quote")
@@ -3665,6 +3741,7 @@ async def handle_attention_tick(payload: dict) -> None:
     关键成本事实：这里省的是**决策次数**。"说什么"的生成是另一次调用，
     发生在决定要回之后。把两者混成一个数字会让"省了成本"变成空话。
     """
+    from ling.domains.attention.focused import focused_mode, make_focused_chooser
     from ling.domains.attention.service import (
         GroupAttentionScheduler,
         make_group_chooser,
@@ -3758,16 +3835,26 @@ async def handle_attention_tick(payload: dict) -> None:
                     raise RuntimeError("等待重判的群窗口不可用")
                 return await _recheck_group_interest(session, window, snapshot, batch, target=target)
 
-            result = await scheduler.poll_window(
-                window_id, chooser=_chooser, recheck_interest=_recheck,
+            window = await session.get(Window, window_id)
+            mode = focused_mode(settings, window) if snapshot is not None else "off"
+            selection = (
+                make_focused_chooser(
+                    session=session, actor_id=actor_id, window_id=window_id,
+                    router=router, config=snapshot.config, persona_id=snapshot.persona,
+                )
+                if mode != "off" and snapshot is not None else None
             )
+            result = await scheduler.poll_window(
+                window_id, chooser=_chooser, recheck_interest=_recheck, focused_chooser=selection,
+            )
+            can_send = reply_delivery_enabled and (not result.focused or mode == "on")
             polls += 1
             calls += result.llm_calls
             baseline += result.baseline_calls
             failure = ""
             text_delivered: bool | None = None
             if result.decision == "replied":
-                if not reply_delivery_enabled:
+                if not can_send:
                     # 默认路径：决策即止（不花生成调用）。`replied` 在这里
                     # 表示"她决定回"，与"真的发出去了"靠 reply_delivery_enabled
                     # / reply_failure 区分。
@@ -3830,6 +3917,7 @@ async def handle_attention_tick(payload: dict) -> None:
                     "baseline_calls": result.baseline_calls,
                     "reply_failure": failure,
                     "reply_delivery_enabled": reply_delivery_enabled,
+                    "focus_strategy": mode if result.focused else "legacy",
                     **result.observation(text_delivered=text_delivered, light_delivered=reaction_delivery),
                     **({"light_delivered": light_delivered} if light_delivered is not None else {}),
                 },
