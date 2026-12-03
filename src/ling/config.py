@@ -192,6 +192,17 @@ class Settings:
             if item.strip()
         )
     )
+    # Shadow second opinion. No changes to phone state/read markers/sends; explicit windows only.
+    phone_shadow_enabled: bool = field(
+        default_factory=lambda: _bool("LING_PHONE_SHADOW_ENABLED", False)
+    )
+    phone_shadow_windows: frozenset[str] = field(
+        default_factory=lambda: frozenset(
+            item.strip()
+            for item in os.environ.get("LING_PHONE_SHADOW_WINDOWS", "").split(",")
+            if item.strip()
+        )
+    )
     # 出入许可：谁可以跟她说话。默认白名单——陌生人默认不该进对话链路。
     # 默认 `off`（谁都能说话）——这与改动前的行为一致，不悄悄改变部署表现。
     # 要收紧就显式设 `LING_ACCESS_MODE=whitelist`（dev_env.sh 里已给）。
