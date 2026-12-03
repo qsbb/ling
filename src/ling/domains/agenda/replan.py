@@ -159,6 +159,8 @@ REASON_IN_PROGRESS = "in_progress"
 REASON_AMBIGUOUS_QUESTION = "ambiguous_question"
 REASON_AMBIGUOUS_NEGATION = "ambiguous_negation"
 REASON_AMBIGUOUS_HYPOTHETICAL = "ambiguous_hypothetical"
+REASON_AMBIGUOUS_DAY = "ambiguous_day"
+REASON_OTHER_DAY = "not_current_plan_day"
 REASON_PLAN_MISSING = "plan_missing"
 REASON_SLEEP_WINDOW = "sleep_window"
 REASON_REST_WINDOW = "rest_window"
@@ -245,6 +247,21 @@ _HYPOTHETICAL_MARKERS: tuple[str, ...] = (
 # 中文数字（"七点"）不支持——宁可解析不出来（作用域退回默认范围），也不猜。
 _CLOCK_RE = re.compile(r"(?<!\d)(\d{1,2})\s*[:：]\s*(\d{2})(?!\d)")
 _OCLOCK_RE = re.compile(r"(?<!\d)(\d{1,2})\s*点\s*(半|\d{1,2}\s*分)?")
+
+# Only recognized relative-day anchors make this local replan unsafe. Do not
+# infer dates from weekdays, scene descriptions, or a model's completion.
+_RELATIVE_DAY_OFFSETS = {
+    "前天": -2,
+    "昨天": -1, "昨日": -1, "昨晚": -1, "昨夜": -1,
+    "今天": 0, "今日": 0, "今早": 0, "今晚": 0, "今夜": 0,
+    "明天": 1, "明日": 1, "明早": 1, "明晚": 1, "明夜": 1,
+    "后天": 2, "大后天": 3,
+}
+_RELATIVE_DAY_RE = re.compile("|".join(sorted(_RELATIVE_DAY_OFFSETS, key=len, reverse=True)))
+
+
+def _relative_day_offsets(text: str) -> set[int]:
+    return {_RELATIVE_DAY_OFFSETS[word] for word in _RELATIVE_DAY_RE.findall(text or "")}
 
 
 @dataclass(frozen=True)
@@ -341,6 +358,9 @@ def parse_requested_window(
     from ling.domains.agenda.timeline import local_minute_instant
 
     raw = text or ""
+    if _relative_day_offsets(raw) - {0}:
+        # A non-current or mixed anchor must never acquire today's clock.
+        return None
     minute: int | None = None
     match = _CLOCK_RE.search(raw)
     if match is not None:
@@ -651,6 +671,7 @@ async def evaluate_gates(
     signal: ProposalSignal,
     now: datetime,
     timezone: str,
+    day_guard: str | None = None,
 ) -> GateVerdict:
     """硬门：**代码**说能不能改，模型没有发言权。
 
@@ -682,6 +703,14 @@ async def evaluate_gates(
         )
 
     plan_day = plan_day_for(moment, timezone)
+    if day_guard is not None:
+        return GateVerdict(
+            ok=False,
+            reason_code=day_guard,
+            decision="defer",
+            detail="日期不在本次局部重排的当前计划日内；不改安排",
+            plan_day=plan_day,
+        )
     row = await load_day_plan(session, actor_id=actor_id, plan_day=plan_day)
     if row is None:
         return GateVerdict(
@@ -1313,6 +1342,8 @@ REPLAN_NOTICE_TEXTS: dict[str, str] = {
     REASON_AMBIGUOUS_QUESTION: "这句我先当聊天，安排不动",
     REASON_AMBIGUOUS_NEGATION: "这句我先当聊天，安排不动",
     REASON_AMBIGUOUS_HYPOTHETICAL: "这句我先当聊天，安排不动",
+    REASON_AMBIGUOUS_DAY: "日期还不确定，先不改安排",
+    REASON_OTHER_DAY: "这不是今天的安排，先不改动",
     # —— 改不动：没有可改的时间轴、空档太小、跨日超出局部范围 ——
     REASON_PLAN_MISSING: "今天的安排还没排好，先不改了",
     REASON_CROSS_MIDNIGHT_MISSING: "另一天的安排还没排好，先不改了",
@@ -1634,7 +1665,27 @@ async def replan_work(
             notice="",
         )
     plan_day = plan_day_for(moment, timezone)
-    requested = parse_requested_window(user_text, plan_day=plan_day, timezone=timezone)
+    offsets = _relative_day_offsets(user_text)
+    day_guard = None
+    if len(offsets) > 1:
+        day_guard = REASON_AMBIGUOUS_DAY
+    elif offsets - {0}:
+        # A future intent/calendar mutation needs its own authorization and
+        # target-day path; do not pass it to the current-day replan model.
+        day_guard = REASON_OTHER_DAY
+    elif offsets:
+        event = await session.get(OutboxEvent, f"replan:{turn_id}")
+        # The sender's "today" is anchored at enqueue, not a late worker's
+        # clock. The row is created by this domain, not by channel text.
+        if (
+            event is not None and event.topic == "schedule.replan"
+            and plan_day_for(_aware(event.created_at), timezone) != plan_day
+        ):
+            day_guard = REASON_OTHER_DAY
+    requested = (
+        parse_requested_window(user_text, plan_day=plan_day, timezone=timezone)
+        if day_guard is None else None
+    )
     if requested is not None:
         signal = replace(
             signal, requested_start=requested[0], requested_end=requested[1]
@@ -1661,7 +1712,8 @@ async def replan_work(
         )
 
     verdict = await evaluate_gates(
-        session, actor_id=actor_id, signal=signal, now=moment, timezone=timezone
+        session, actor_id=actor_id, signal=signal, now=moment, timezone=timezone,
+        day_guard=day_guard,
     )
     if not verdict.ok:
         _record(

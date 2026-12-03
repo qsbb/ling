@@ -26,7 +26,7 @@ from datetime import UTC, date, datetime, timedelta
 import pytest
 from sqlalchemy import delete, func, select
 
-from ling.domains.agenda.replan import REPLAN_NOTICE_TEXTS, replan_work
+from ling.domains.agenda.replan import REPLAN_NOTICE_TEXTS, note_schedule_proposal, replan_work
 from ling.domains.agenda.timeline import (
     ScopedDraft,
     ScopeEdit,
@@ -611,6 +611,64 @@ async def _count(model) -> int:  # noqa: ANN001
         return int(
             (await session.execute(select(func.count()).select_from(model))).scalar_one()
         )
+
+
+@pytest.mark.parametrize(
+    ("phrase", "reason"),
+    [
+        ("明天19:00去看电影吧", "not_current_plan_day"),
+        ("后天19:00去看电影吧", "not_current_plan_day"),
+        ("今晚或明晚19:00去看电影吧", "ambiguous_day"),
+    ],
+)
+async def test_replan_non_current_date_never_mutates_today(
+    web_env: TestEnv, phrase: str, reason: str,  # noqa: ARG001
+) -> None:
+    await _seed_routine()
+    ids = await _seed_day()
+    before = await _snapshots(ids["plan"])
+    outcome, router = await _replan(
+        _at(18 * 60 + 30), phrase, turn_id="turn-relative-block",
+        responses=[_reply(spans=[(19 * 60, 21 * 60)])],
+    )
+    assert outcome.state == "deferred" and outcome.reason_code == reason
+    assert outcome.calls == router.calls == 0
+    assert (await _plan_row(ids["plan"])).revision == 1
+    assert await _snapshots(ids["plan"]) == before
+    assert await _count(ActivityRow) == await _count(SelfExperienceRow) == 0
+
+
+async def test_replan_today_enqueued_before_local_midnight_does_not_move_to_next_day(
+    web_env: TestEnv,  # noqa: ARG001
+) -> None:
+    await _seed_routine()
+    ids = await _seed_day()
+    phrase = "今晚19:00去看电影吧"
+    async with session_scope() as session:
+        await note_schedule_proposal(
+            session, actor_id=ACTOR, window_id="win-ling",
+            turn_id="turn-before-midnight", text=phrase,
+            now=_at(23 * 60 + 59, day=DAY - timedelta(days=1)),
+        )
+    outcome, router = await _replan(
+        _at(18 * 60 + 30), phrase, turn_id="turn-before-midnight",
+        responses=[_reply(spans=[(19 * 60, 21 * 60)])],
+    )
+    assert outcome.state == "deferred" and outcome.reason_code == "not_current_plan_day"
+    assert outcome.calls == router.calls == 0
+    assert (await _plan_row(ids["plan"])).revision == 1
+
+
+async def test_replan_explicit_current_local_day_still_works(web_env: TestEnv) -> None:  # noqa: ARG001
+    await _seed_routine()
+    ids = await _seed_day()
+    outcome, router = await _replan(
+        _at(18 * 60 + 30), "今晚19:00去看电影吧", turn_id="turn-explicit-today",
+        responses=[_reply(spans=[(19 * 60, 21 * 60)])],
+    )
+    assert outcome.state == "accepted" and outcome.calls == router.calls == 1
+    assert outcome.scope_start == _at(19 * 60)
+    assert outcome.plan_id == ids["plan"] and outcome.revision_after == 2
 
 
 # ---------------------------------------------------------------- 接受：局部替换
