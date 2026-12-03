@@ -944,7 +944,12 @@ class InboundBridge:
         # 主动说话）。把两件事合并，配置一改就会让陌生人获得发言权。
         plain_group = is_group and not addressed and not _looks_urgent(text)
         if observe or focused_group or (interest is None and plain_group and await self._defer_group_attention()):
-            from ling.domains.attention.focused import FOCUSED_PENDING
+            from ling.domains.attention.focused import (
+                FOCUSED_ACCOUNT_KEY,
+                FOCUSED_OBSERVE_ONLY,
+                FOCUSED_PENDING,
+                focused_mode,
+            )
             conversation = ConversationService(
                 self._session, actor_id=self._actor_id, persona_id=self._persona_id
             )
@@ -953,11 +958,19 @@ class InboundBridge:
                 role="user",
                 text=display_text,
                 attention_state="unseen",
-                handled_reason=FOCUSED_PENDING if focused_group else None,
+                handled_reason=(
+                    FOCUSED_PENDING if focused_group else
+                    FOCUSED_OBSERVE_ONLY if observe and focused_mode(self._settings, window) != "off" else None
+                ),
                 sender_subject_id=subject_id,
             )
             # 同上：这条也可能被撤回。映射不属于"回复"，属于"消息存在过"。
             await self._remember_platform_message_id(observed_row.message_id, envelope)
+            if focused_group and envelope.account_ref:
+                await self._session.execute(insert(IdempotencyKey).values(
+                    id=new_id("idem"), scope=FOCUSED_ACCOUNT_KEY,
+                    key=observed_row.message_id, result_ref=envelope.account_ref,
+                ).on_conflict_do_nothing(index_elements=[IdempotencyKey.scope, IdempotencyKey.key]))
             if command is None:
                 await self._note_continuity_input(window, observed_row, envelope, subject_id, readable)
             await self._enqueue_shared_arrangement(observed_row, envelope, subject_id, text, quoted_id)

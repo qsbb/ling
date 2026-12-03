@@ -805,3 +805,76 @@ async def test_focused_poll_does_not_use_tail_speaker_or_unlicensed_context(logg
         assert "地点关了" in result.batch_text
         assert "旁听内容不能供选择" not in result.batch_text
         assert result.read_message_ids == (ids[0], ids[2])
+
+
+async def test_focus_not_looking_then_watches_only_once(logged_in):
+    from sqlalchemy import update
+
+    from ling.domains.attention.focused import FOCUSED_PENDING, FocusedChoice, FocusedReadiness
+
+    now = datetime.now(UTC)
+    window_id = await _group_window(logged_in, "不抢话")
+    ids = await _seed_unseen(window_id, ["图还没说完"], senders=["甲"])
+    async with session_scope() as session:
+        await session.execute(update(Message).where(Message.id == ids[0]).values(
+            handled_reason=FOCUSED_PENDING,
+        ))
+
+    calls = []
+
+    async def watch(candidates, names):
+        calls.append(tuple(m.message_id for m in candidates))
+        return FocusedChoice("watch", reason="short_watch")
+
+    async def busy(moment):
+        return FocusedReadiness(False, "actor_unavailable", "focus", "low")
+
+    async with session_scope() as session:
+        scheduler = GroupAttentionScheduler(session, actor_id=ACTOR)
+        missed = await scheduler.poll_window(
+            window_id, chooser=_Chooser(), focused_chooser=watch, focused_readiness=busy, now=now,
+        )
+        assert missed.observation()["read"] == "not_looked"
+        assert missed.llm_calls == 0
+        assert calls == []
+        assert (await session.get(Message, ids[0])).attention_state == "unseen"
+
+        watching = await scheduler.poll_window(
+            window_id, chooser=_Chooser(), focused_chooser=watch, now=now + timedelta(seconds=30),
+        )
+        assert watching.focused_action == "watch"
+        assert watching.observation()["read"] == "looked"
+
+        later = await scheduler.poll_window(
+            window_id, chooser=_Chooser(), focused_chooser=watch, now=now + timedelta(seconds=46),
+        )
+        assert later.focused_action == "pass"
+        assert (await session.get(Message, ids[0])).attention_state == "seen"
+        assert calls == [(ids[0],), (ids[0],)]
+
+
+async def test_focused_react_owns_exactly_the_chosen_source(logged_in):
+    from sqlalchemy import update
+
+    from ling.domains.attention.focused import FOCUSED_PENDING, FOCUSED_PICKED, FocusedChoice
+
+    window_id = await _group_window(logged_in, "表情也有对象")
+    ids = await _seed_unseen(window_id, ["第一句", "第二句"], senders=["甲", "乙"])
+    async with session_scope() as session:
+        await session.execute(update(Message).where(Message.id.in_(ids)).values(
+            handled_reason=FOCUSED_PENDING,
+        ))
+
+    async def react(candidates, names):
+        return FocusedChoice("react", candidates[0].message_id)
+
+    async with session_scope() as session:
+        result = await GroupAttentionScheduler(session, actor_id=ACTOR).poll_window(
+            window_id, chooser=_Chooser(), focused_chooser=react,
+        )
+        assert result.target_message_id == ids[0]
+        assert result.speaker_subject_id == "甲"
+        assert result.read_message_ids == tuple(ids)
+        assert result.observation()["action"] == "react"
+        assert result.observation()["delivery"] == "not_attempted"
+        assert (await session.get(Message, ids[0])).handled_reason == FOCUSED_PICKED

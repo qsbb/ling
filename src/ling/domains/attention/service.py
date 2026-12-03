@@ -38,7 +38,16 @@ from typing import Protocol
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ling.domains.attention.focused import FOCUSED_PENDING, FOCUSED_PICKED, FocusedChooser
+from ling.domains.attention.focused import (
+    FOCUSED_OBSERVE_ONLY,
+    FOCUSED_PICKED,
+    FOCUSED_REASONS,
+    FOCUSED_SOURCE_TTL,
+    FOCUSED_WATCH,
+    FocusedChoice,
+    FocusedChooser,
+    ReadinessCheck,
+)
 from ling.domains.conversation.service import ConversationService
 from ling.infra.models import AttentionCursorRow, Message, utcnow
 from ling.ports.channel import GroupJargonAudience
@@ -134,6 +143,7 @@ class PollResult:
     # count of unread candidates by itself does not mean she looked at them.
     read_count: int = 0
     focused: bool = False
+    focused_action: str | None = None
     read_message_ids: tuple[str, ...] = ()
     # **决策**调用次数（0 或 1）。
     # 注意：这里只统计"要不要说话"的判断。"说什么"的生成是另一次调用，
@@ -170,13 +180,15 @@ class PollResult:
         Legacy delivery helpers use bool: False does not distinguish an
         explicit refusal from a network timeout. Never call it confirmed.
         """
-        reacts = (self.group_interest or {}).get("decision") == "light_react"
+        reacts = self.focused_action == "react" or (self.group_interest or {}).get("decision") == "light_react"
         speaks = self.decision in {"replied", "reply_failed"}
         delivery = light_delivered if reacts else text_delivered if speaks else None
         return {
             "read": "looked" if self.read_count else "not_looked",
             "read_count": self.read_count,
-            "action": "react" if reacts else "speak" if speaks else "pass" if self.read_count else "none",
+            "action": self.focused_action or (
+                "react" if reacts else "speak" if speaks else "pass" if self.read_count else "none"
+            ),
             "delivery": (
                 "not_attempted" if delivery is None else "confirmed" if delivery else "unconfirmed"
             ),
@@ -350,6 +362,7 @@ class GroupAttentionScheduler:
         chooser: Chooser,
         recheck_interest: InterestRecheck | None = None,
         focused_chooser: FocusedChooser | None = None,
+        focused_readiness: ReadinessCheck | None = None,
         now: datetime | None = None,
     ) -> PollResult:
         """刷一次这个窗口。
@@ -366,14 +379,14 @@ class GroupAttentionScheduler:
         unseen = []
         if focused_chooser is not None and not watch_pending:
             unseen = await conversation.unseen_messages(
-                window_id, limit=MAX_BATCH, only_reason=FOCUSED_PENDING,
+                window_id, limit=MAX_BATCH, only_reasons=FOCUSED_REASONS,
             )
             focused = bool(unseen)
         if not focused:
             unseen = await conversation.unseen_messages(
                 window_id, limit=MAX_BATCH,
                 since=moment - timedelta(seconds=30) if watch_pending else None,
-                exclude_reason=FOCUSED_PENDING,
+                exclude_reasons=(*FOCUSED_REASONS, FOCUSED_OBSERVE_ONLY),
             )
         cursor = await self.ensure_cursor(window_id, now=moment)
 
@@ -406,7 +419,9 @@ class GroupAttentionScheduler:
 
         # 先丢掉过期的：她忙了一下午，不该现在去回那条 5 小时前的
         # "下午三点开会"。晚到的回复比没有回复更像故障。
-        fresh, stale = self._split_stale(unseen, moment)
+        fresh, stale = self._split_stale(
+            unseen, moment, ttl=FOCUSED_SOURCE_TTL if focused else timedelta(minutes=RELEVANCE_TTL_MINUTES),
+        )
         if stale and not fresh:
             for message in stale:
                 await conversation.mark_handled(
@@ -445,6 +460,19 @@ class GroupAttentionScheduler:
                 window_id, message_ids=[m.message_id for m in stale]
             )
         unseen = fresh
+        if focused and focused_readiness is not None:
+            readiness = await focused_readiness(moment)
+            if not readiness.can_look:
+                cursor.next_due_at = moment + self._interval(cursor, moment)
+                cursor.lease_until = None
+                cursor.updated_at = moment
+                skipped = PollResult(
+                    window_id=window_id, unseen_count=len(unseen), focused=True,
+                    decision="skipped", reason=readiness.reason,
+                )
+                await self._log(skipped, moment)
+                return skipped
+
         watched = [message for message in unseen if message.handled_reason == INTEREST_WATCH_REASON]
         interest_recheck = recheck_interest if watched else None
         interest_watch = interest_recheck is not None
@@ -460,7 +488,7 @@ class GroupAttentionScheduler:
         names = await _sender_names(self._session, senders)
         batch_text = (
             build_batch_text(
-                [m.text for m in unseen], names=names, senders=senders
+                [m.text[:600] if focused else m.text for m in unseen], names=names, senders=senders
             )
             or MENTION_ONLY_HINT
         )
@@ -496,16 +524,42 @@ class GroupAttentionScheduler:
         reacts = interest_plan is not None and interest_plan.action == "light_react"
         reason = str(getattr(choice, "reason", "") or "")
         ids = [m.message_id for m in unseen]
+        focus_action = None
         if focused:
-            from ling.domains.attention.focused import FocusedChoice
-
             selected = next((
                 m for m in unseen if isinstance(choice, FocusedChoice)
                 and m.message_id == choice.message_id and m.sender_subject_id
             ), None)
             speaker = selected.sender_subject_id if selected is not None else None
             respond = bool(isinstance(choice, FocusedChoice) and choice.action == "speak" and selected)
-            if respond and selected is not None:
+            reacts = bool(isinstance(choice, FocusedChoice) and choice.action == "react" and selected)
+            watch = (
+                isinstance(choice, FocusedChoice) and choice.action == "watch"
+                and not any(m.handled_reason == FOCUSED_WATCH for m in unseen)
+            )
+            focus_action = "speak" if respond else "react" if reacts else "watch" if watch else "pass"
+            if watch:
+                # Reuse this window's existing scheduler, with a single short recheck.
+                # Keep the read snapshot pending on the first observation, never indefinitely.
+                from sqlalchemy import update
+
+                await self._session.execute(update(Message).where(
+                    Message.window_id == window_id, Message.id.in_(ids),
+                    Message.attention_state == "unseen", Message.retracted_at.is_(None),
+                ).values(handled_reason=FOCUSED_WATCH))
+                cursor.last_call_at = moment
+                cursor.updated_at = moment
+                cursor.next_due_at = moment + self._min_llm
+                cursor.lease_until = None
+                result = PollResult(
+                    window_id=window_id, unseen_count=len(unseen),
+                    llm_calls=choice.model_calls if isinstance(choice, FocusedChoice) else 1,
+                    baseline_calls=len(unseen),
+                    read_count=len(ids), focused=True, focused_action="watch",
+                    decision="watch", reason="short_watch",
+                )
+                return replace(result, poll_log_id=await self._log(result, moment))
+            if (respond or reacts) and selected is not None:
                 target = selected
                 selected_text = build_batch_text(
                     [selected.text[:600]], names=names, senders=[speaker],
@@ -516,9 +570,9 @@ class GroupAttentionScheduler:
         await conversation.mark_seen(window_id, message_ids=ids)
         target_id = target.message_id
         for message in unseen:
-            if respond and message.message_id == target_id:
+            if (respond or (focused and reacts)) and message.message_id == target_id:
                 await conversation.mark_handled(
-                    message.message_id, handled_as="replied",
+                    message.message_id, handled_as="replied" if respond else "ignored",
                     handled_reason=FOCUSED_PICKED if focused else reason,
                 )
             else:
@@ -541,8 +595,9 @@ class GroupAttentionScheduler:
             unseen_count=len(unseen),
             read_count=len(ids),
             focused=focused,
-            read_message_ids=tuple(ids) if focused and respond else (),
-            llm_calls=0 if interest_watch else 1,
+            focused_action=focus_action,
+            read_message_ids=tuple(ids) if focused and (respond or reacts) else (),
+            llm_calls=choice.model_calls if isinstance(choice, FocusedChoice) else (0 if interest_watch else 1),
             baseline_calls=len(unseen),
             decision="replied" if respond else "ignored",
             reason=reason,
@@ -590,13 +645,13 @@ class GroupAttentionScheduler:
         await self._session.flush()
         return replace(result, decision="reply_failed", reason=reason)
 
-    def _split_stale(self, unseen: list, moment: datetime) -> tuple[list, list]:
+    def _split_stale(self, unseen: list, moment: datetime, *, ttl: timedelta) -> tuple[list, list]:
         """按时效把未读分成（还没过期的，过了期的）。
 
         `created_at` 缺失时**当作新鲜**——宁可多看一眼，也不要因为读不到
         时间戳就把消息判成错过（那会静默吞掉她的消息）。
         """
-        cutoff = moment - timedelta(minutes=RELEVANCE_TTL_MINUTES)
+        cutoff = moment - ttl
         fresh: list = []
         stale: list = []
         for message in unseen:
@@ -681,6 +736,8 @@ def _narrate_poll(result: PollResult) -> str:
         return f"看了下，{result.unseen_count} 条新消息，决定接话"
     if result.decision == "skipped":
         return "这次还没打开群看消息"
+    if result.decision == "watch":
+        return "扫了一眼，想等群友说完再看"
     if result.decision == "ignored":
         tail = f"：{result.reason}" if result.reason else ""
         return f"看了下 {result.unseen_count} 条新消息，没接话{tail}"

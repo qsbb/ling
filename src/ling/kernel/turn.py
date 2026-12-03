@@ -1095,6 +1095,7 @@ class TurnCoordinator:
                 if token.stopped:
                     # 编译前就被要求停止：直接收敛，不浪费模型调用
                     await self._finalize(
+                        derive_input_facts=not focus_only,
                         conversation=conversation,
                         persona_id=persona_id,
                         voice_state=voice_state,
@@ -1160,6 +1161,7 @@ class TurnCoordinator:
                                 source=source, quoted_id=None, config=config,
                             )
                             await self._finalize(
+                                derive_input_facts=not focus_only,
                                 conversation=conversation, persona_id=persona_id, window_id=window_id,
                                 subject_id=subject_id, turn_id=turn_id, delivered=delivered, target_label=None,
                                 stopped=False, error=None, queue=queue, attempt=attempt, floor_held=held_by_me,
@@ -1317,6 +1319,7 @@ class TurnCoordinator:
                         "轮次被权限硬门拦下 turn=%s: %s", turn_id, verdict.reasons
                     )
                     await self._finalize(
+                        derive_input_facts=not focus_only,
                         conversation=conversation,
                         persona_id=persona_id,
                         voice_state=voice_state,
@@ -1344,6 +1347,7 @@ class TurnCoordinator:
                 if token.stopped:
                     # 编译期间被要求停止
                     await self._finalize(
+                        derive_input_facts=not focus_only,
                         conversation=conversation,
                         persona_id=persona_id,
                         voice_state=voice_state,
@@ -1391,6 +1395,7 @@ class TurnCoordinator:
                     if not ext_allowed:
                         delivered = "外部插件命令只在非密封私聊中使用，这次没有发送内容。"
                         await self._finalize(
+                            derive_input_facts=not focus_only,
                             conversation=conversation,
                             persona_id=persona_id,
                             voice_state=voice_state,
@@ -1427,6 +1432,7 @@ class TurnCoordinator:
                     except PluginServiceError:
                         delivered = "插件调用失败，请检查插件是否已启用且服务可用。"
                     await self._finalize(
+                        derive_input_facts=not focus_only,
                         conversation=conversation,
                         persona_id=persona_id,
                         voice_state=voice_state,
@@ -1509,6 +1515,7 @@ class TurnCoordinator:
                             },
                         )
                     await self._finalize(
+                        derive_input_facts=not focus_only,
                         conversation=conversation, persona_id=persona_id, window_id=window_id,
                         subject_id=subject_id, turn_id=turn_id,
                         delivered="" if token.stopped else delivered, target_label=None,
@@ -2002,6 +2009,7 @@ class TurnCoordinator:
                             TurnStreamEvent(event="turn.deferred", data=defer_plan)
                         )
                         await self._finalize(
+                            derive_input_facts=not focus_only,
                             conversation=conversation,
                             persona_id=persona_id,
                             voice_state=voice_state,
@@ -2122,6 +2130,7 @@ class TurnCoordinator:
                     # （context.py 的描述块），**不再额外发一条消息**。
 
                 await self._finalize(
+                    derive_input_facts=not focus_only,
                     conversation=conversation,
                     persona_id=persona_id,
                     voice_state=voice_state,
@@ -2160,6 +2169,7 @@ class TurnCoordinator:
                         persona_id=cancelled_persona_id,
                     )
                     await self._finalize(
+                        derive_input_facts=not focus_only,
                         conversation=conversation,
                         persona_id=cancelled_persona_id,
                         voice_state=voice_state,
@@ -2946,6 +2956,7 @@ class TurnCoordinator:
         literal_reply: bool = False,
         speech_text: str | None = None,
         source_generation: int | None = None,
+        derive_input_facts: bool = True,
     ) -> None:
         if error is not None:
             state = TurnState.failed
@@ -3354,49 +3365,52 @@ class TurnCoordinator:
             await conversation.correct_handled_for_turn(
                 turn_id, outcome="failed", reason="生成失败，没有内容"
             )
-        # 跨会话意识：从本轮用户输入派生"事实"条目（ADR-0004）。
-        # 只在 continuous 模式生效；sealed/per_window 时 service 内部直接返回空。
-        try:
-            from ling.domains.awareness.service import AwarenessService
+        # A poll prompt can include other visible speakers. Never attribute that
+        # synthetic batch to the selected participant for memory or relationship writes.
+        if derive_input_facts:
+            # 跨会话意识：从本轮用户输入派生"事实"条目（ADR-0004）。
+            # 只在 continuous 模式生效；sealed/per_window 时 service 内部直接返回空。
+            try:
+                from ling.domains.awareness.service import AwarenessService
 
-            window_row = await conversation.get_window_for_turn(
-                window_id, subject_id=subject_id
-            )
-            if window_row.channel == "web" and floor_held and user_text.strip():
-                from ling.domains.relationship.continuity import note_impression
-                from ling.domains.relationship.preferences import note_expression
-                from ling.kernel.continuity_sharing import (
-                    acknowledge_share,
-                    note_natural_continuation,
+                window_row = await conversation.get_window_for_turn(
+                    window_id, subject_id=subject_id
                 )
+                if window_row.channel == "web" and floor_held and user_text.strip():
+                    from ling.domains.relationship.continuity import note_impression
+                    from ling.domains.relationship.preferences import note_expression
+                    from ling.kernel.continuity_sharing import (
+                        acknowledge_share,
+                        note_natural_continuation,
+                    )
 
-                source = await conversation.session.scalar(select(Message).where(
-                    Message.window_id == window_id, Message.turn_id == turn_id, Message.role == "user",
-                    Message.memory_hidden_at.is_(None), Message.retracted_at.is_(None),
-                ).order_by(Message.sequence.desc()).limit(1))
-                if source is not None:
-                    await note_expression(
-                        conversation.session, window=window_row, subject_id=subject_id, source=source, text=user_text,
+                    source = await conversation.session.scalar(select(Message).where(
+                        Message.window_id == window_id, Message.turn_id == turn_id, Message.role == "user",
+                        Message.memory_hidden_at.is_(None), Message.retracted_at.is_(None),
+                    ).order_by(Message.sequence.desc()).limit(1))
+                    if source is not None:
+                        await note_expression(
+                            conversation.session, window=window_row, subject_id=subject_id, source=source, text=user_text,
+                        )
+                        await acknowledge_share(
+                            conversation.session, window=window_row, subject_id=subject_id, source=source,
+                            quoted_platform_id=None,
+                        )
+                    await note_impression(
+                        conversation.session, window=window_row, subject_id=subject_id, turn_id=turn_id, reply=delivered,
                     )
-                    await acknowledge_share(
-                        conversation.session, window=window_row, subject_id=subject_id, source=source,
-                        quoted_platform_id=None,
+                    await note_natural_continuation(
+                        conversation.session, window=window_row, subject_id=subject_id, turn_id=turn_id, reply=delivered,
                     )
-                await note_impression(
-                    conversation.session, window=window_row, subject_id=subject_id, turn_id=turn_id, reply=delivered,
+                await AwarenessService(conversation.session).derive_from_turn(
+                    subject_id=subject_id,
+                    window_id=window_id,
+                    window_visibility=window_row.visibility,
+                    user_text=user_text,
+                    turn_id=turn_id,
                 )
-                await note_natural_continuation(
-                    conversation.session, window=window_row, subject_id=subject_id, turn_id=turn_id, reply=delivered,
-                )
-            await AwarenessService(conversation.session).derive_from_turn(
-                subject_id=subject_id,
-                window_id=window_id,
-                window_visibility=window_row.visibility,
-                user_text=user_text,
-                turn_id=turn_id,
-            )
-        except Exception:  # noqa: BLE001 - 派生失败不影响已完成的回复
-            pass
+            except Exception:  # noqa: BLE001 - 派生失败不影响已完成的回复
+                pass
 
         # 记忆提取：在**同一事务**里登记 outbox 任务（不是同步调用模型）。
         # 失败只是"暂缓写长期记忆"，原始事件已落库，可重放（设计文档 §4.3）。
@@ -3412,7 +3426,7 @@ class TurnCoordinator:
             )
         else:
             forget_generation = None
-        if state is TurnState.completed and delivered and (
+        if derive_input_facts and state is TurnState.completed and delivered and (
             forget_generation == source_generation or source_generation is None
         ):
             conversation.session.add(

@@ -898,7 +898,7 @@ class ConversationService:
 
     async def unseen_messages(
         self, window_id: str, *, limit: int = 20, since: datetime | None = None,
-        only_reason: str | None = None, exclude_reason: str | None = None,
+        only_reasons: tuple[str, ...] = (), exclude_reasons: tuple[str, ...] = (),
     ) -> list[MessageView]:
         """这个窗口里**还没看到**的用户消息，按时间正序。
 
@@ -918,10 +918,10 @@ class ConversationService:
         )
         if since is not None:
             query = query.where(Message.created_at >= since)
-        if only_reason is not None:
-            query = query.where(Message.handled_reason == only_reason)
-        if exclude_reason is not None:
-            query = query.where(Message.handled_reason.is_distinct_from(exclude_reason))
+        if only_reasons:
+            query = query.where(Message.handled_reason.in_(only_reasons))
+        if exclude_reasons:
+            query = query.where(Message.handled_reason.is_(None) | Message.handled_reason.not_in(exclude_reasons))
         rows = await self._session.scalars(query.order_by(Message.sequence).limit(limit))
         return [self._to_view(r) for r in rows]
 
