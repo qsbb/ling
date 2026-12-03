@@ -22,8 +22,8 @@ from ling.infra.models import (
     WindowDialogueOverride,
 )
 from ling.infra.worldbook_scope import WorldbookChatGrant as Grant
-from ling.kernel.audience import AudienceSnapshot
 from ling.models.router import ModelRouter
+from ling.ports.audience import FreezeAudience
 from ling.ports.config import EffectiveConfig
 from ling.ports.model import ModelError
 
@@ -92,7 +92,8 @@ def model_pin(router: ModelRouter, config: EffectiveConfig) -> Pin:
 
 
 async def scope_for(
-    session: AsyncSession, *, window_id: str, subject_id: str, actor_id: str, persona_id: str,
+    session: AsyncSession, *, freeze_audience: FreezeAudience,
+    window_id: str, subject_id: str, actor_id: str, persona_id: str,
     persona_revision: int | None, window_revision: int, owner_user: str | None = None,
 ) -> Scope:
     if not persona_id or persona_revision is None:
@@ -116,7 +117,7 @@ async def scope_for(
     generation, user_id, actual_persona_revision, visibility, override_revision = rows[0]
     if actual_persona_revision != persona_revision or (override_revision or 0) != window_revision:
         raise WorldbookUnavailable("scope_changed")
-    audience = await AudienceSnapshot.freeze(
+    audience = await freeze_audience(
         session, subject_id=subject_id, window_id=window_id, window_visibility=visibility,
     )
     return Scope(actor_id, user_id, subject_id, window_id, persona_id, persona_revision,
@@ -189,7 +190,7 @@ def validate_expiry(expires: datetime) -> None:
 
 
 async def for_turn(
-    session: AsyncSession, *, turn_id: str, attempt: int, window_id: str, subject_id: str,
+    session: AsyncSession, *, freeze_audience: FreezeAudience, turn_id: str, attempt: int, window_id: str, subject_id: str,
     actor_id: str, persona_id: str | None, config: EffectiveConfig, profile: str,
     router: ModelRouter, message: str,
 ) -> tuple[AuthorizedItem, ...]:
@@ -209,7 +210,8 @@ async def for_turn(
     try:
         pin = model_pin(router, config)
         scope = await scope_for(
-            session, window_id=window_id, subject_id=subject_id, actor_id=actor_id, persona_id=persona_id,
+            session, freeze_audience=freeze_audience, window_id=window_id, subject_id=subject_id,
+            actor_id=actor_id, persona_id=persona_id,
             persona_revision=attempt_row.persona_revision, window_revision=attempt_row.session_revision,
         )
     except WorldbookUnavailable:

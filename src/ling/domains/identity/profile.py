@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Callable
 from datetime import date
 from typing import Annotated, Literal
 
@@ -15,14 +16,14 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from sqlalchemy import select
+from sqlalchemy import ColumnElement, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ling.api.errors import LingError, not_found
+from ling.contracts.errors import LingError
 from ling.contracts.v1 import ErrorCode
 from ling.domains.identity.service import IdentityService
 from ling.infra.models import NaturalPersonProfile, RelationshipState, Subject, Window
-from ling.kernel.audience import AudienceSnapshot
+from ling.ports.audience import AudienceView
 
 Short = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=48)]
 Note = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=280)]
@@ -109,7 +110,11 @@ def _conflict() -> LingError:
 
 
 class ProfileService:
-    def __init__(self, session: AsyncSession, actor_id: str, viewer: str, *, owner: bool) -> None:
+    def __init__(
+        self, session: AsyncSession, actor_id: str, viewer: str, *,
+        owner: bool, completed_reply: Callable[[], ColumnElement[bool]],
+    ) -> None:
+        self.completed_reply = completed_reply
         self.session, self.actor, self.viewer, self.owner = session, actor_id, viewer, owner
 
     async def _subject(self, subject_id: str, *, lock: bool = False) -> Subject:
@@ -120,7 +125,7 @@ class ProfileService:
             stmt = stmt.with_for_update().execution_options(populate_existing=True)
         subject = await self.session.scalar(stmt)
         if subject is None:
-            raise not_found("身份不存在")
+            raise LingError(ErrorCode.not_found, "身份不存在", status_code=404)
         if subject.merged_into is not None:
             raise _conflict()
         return subject
@@ -144,7 +149,7 @@ class ProfileService:
         enabled = bool(row and row.organize_since and self.viewer == subject_id)
         return {
             "auto_organize": enabled,
-            "organized": await project(self.session, row, owner=self.owner) if enabled and row else {},
+            "organized": await project(self.session, row, owner=self.owner, completed_reply=self.completed_reply) if enabled and row else {},
             "subject_id": subject_id, "display_name": subject.display_name, "generation": subject.forget_generation,
             "revision": row.revision if row else 0, "facts_source": source if facts_visible else None,
             "facts_editable": facts_editable, "facts": facts, "actor_view": perspective,
@@ -197,7 +202,7 @@ _RELEVANCE: dict[FactField, re.Pattern[str]] = {
 
 
 async def private_profile_facts(
-    session: AsyncSession, snapshot: AudienceSnapshot, window: Window, *, actor_id: str, message: str,
+    session: AsyncSession, snapshot: AudienceView, window: Window, *, actor_id: str, message: str,
 ) -> dict[str, str | list[str]]:
     """Project only self-shared, directly relevant fields to that private participant."""
     if (
@@ -211,14 +216,17 @@ async def private_profile_facts(
     fields = [key for key, pattern in _RELEVANCE.items() if pattern.search(message)]
     if not fields:
         return {}
-    if window.channel != "web" and not await IdentityService(session).owns_private_window(window, snapshot.subject_id):
-        return {}
-    raw = await session.scalar(
-        select(NaturalPersonProfile.facts)
-        .join(Subject, NaturalPersonProfile.subject_id == Subject.id)
-        .where(NaturalPersonProfile.actor_id == actor_id, Subject.id == snapshot.subject_id,
-               Subject.merged_into.is_(None), NaturalPersonProfile.facts_source == "self")
-    )
+    # Do not open a savepoint on unrelated turns; isolate the optional reads
+    # so a storage error cannot lose the caller's ordinary relationship context.
+    async with session.begin_nested():
+        if window.channel != "web" and not await IdentityService(session).owns_private_window(window, snapshot.subject_id):
+            return {}
+        raw = await session.scalar(
+            select(NaturalPersonProfile.facts)
+            .join(Subject, NaturalPersonProfile.subject_id == Subject.id)
+            .where(NaturalPersonProfile.actor_id == actor_id, Subject.id == snapshot.subject_id,
+                   Subject.merged_into.is_(None), NaturalPersonProfile.facts_source == "self")
+        )
     if not raw:
         return {}
     facts = PersonFacts.model_validate(raw)

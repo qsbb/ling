@@ -54,13 +54,13 @@ from ling.infra.models import (
     WindowContext,
     utcnow,
 )
+from ling.infra.platform_messages import PLATFORM_MESSAGE_ID_SCOPE as PLATFORM_MESSAGE_ID_SCOPE
 from ling.infra.security import new_id
 
 logger = logging.getLogger("ling.conversation")
 
 DEFAULT_WINDOW_TITLE = "新的对话"
 MAX_TITLE_LEN = 60
-PLATFORM_MESSAGE_ID_SCOPE = "platform_msgid"
 _WINDOWS_TABLE = cast(Table, Window.__table__)
 
 # 渠道窗口 ``title`` 里存的平台窗口标识形如 ``<instance>:<kind>:<target>``，

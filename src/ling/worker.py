@@ -603,9 +603,12 @@ async def handle_memory_extract(payload: dict) -> None:
             gate,
         )
         from ling.infra.models import MemoryEpisode
+        from ling.ports.memory_extract import DossierPick
 
         dossier = (
-            await organizer.prepare(session, window.actor_id, subject_id, source)
+            await organizer.prepare(
+                session, window.actor_id, subject_id, source, completed_reply=completed_actor_message,
+            )
             if source is not None and window is not None and not is_group else None
         )
         usable = dossier is not None and bool(dossier.choices)
@@ -634,7 +637,8 @@ async def handle_memory_extract(payload: dict) -> None:
         if dossier and dossier_digest and source is not None and window is not None:
             await organizer.record(
                 session, window.actor_id, subject_id, source, dossier,
-                [c for c in candidates if isinstance(c, organizer.DossierPick)], dossier_digest,
+                [c for c in candidates if isinstance(c, DossierPick)], dossier_digest,
+                completed_reply=completed_actor_message,
             )
 
         # The long-term index keeps the user's account of the conversation.

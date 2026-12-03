@@ -23,6 +23,7 @@ from ling.domains.role_inheritance.worldbook_chat import (
 )
 from ling.infra.models import Window
 from ling.infra.worldbook_scope import WorldbookChatGrant as Grant
+from ling.kernel.audience import AudienceSnapshot
 from ling.settings.window_policy import runtime_window_snapshot
 
 router = APIRouter(prefix="/sessions", tags=["ordinary worldbook"])
@@ -79,7 +80,8 @@ async def list_worldbook(
     try:
         runtime = await runtime_window_snapshot(config, window_id)
         scope = await scope_for(
-            session, window_id=window_id, subject_id=auth.user.subject_id, actor_id=settings.actor_id,
+            session, freeze_audience=AudienceSnapshot.freeze, window_id=window_id,
+            subject_id=auth.user.subject_id, actor_id=settings.actor_id,
             persona_id=runtime.resolved.persona_id.value or "", persona_revision=runtime.persona_revision,
             window_revision=runtime.session_revision, owner_user=auth.user.id,
         )
@@ -122,7 +124,8 @@ async def change_worldbook(
     try:
         runtime = await runtime_window_snapshot(config, window_id)
         scope = await scope_for(
-            session, window_id=window_id, subject_id=auth.user.subject_id, actor_id=settings.actor_id,
+            session, freeze_audience=AudienceSnapshot.freeze, window_id=window_id,
+            subject_id=auth.user.subject_id, actor_id=settings.actor_id,
             persona_id=runtime.resolved.persona_id.value or "", persona_revision=runtime.persona_revision,
             window_revision=runtime.session_revision, owner_user=auth.user.id,
         )

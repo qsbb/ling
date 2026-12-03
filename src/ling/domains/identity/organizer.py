@@ -5,16 +5,16 @@ from __future__ import annotations
 import hashlib
 import re
 from collections import defaultdict
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from datetime import date
 
-from sqlalchemy import or_, select
+from sqlalchemy import ColumnElement, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ling.domains.conversation.service import completed_actor_message
 from ling.domains.identity.service import IdentityService
 from ling.infra.models import Message, NaturalPersonProfile, SessionPolicyRow, Subject, Window
+from ling.ports.memory_extract import DossierPick
 
 # The extractor chooses among attested personal fields, not identities. A message
 # containing narrative framing, quoted examples or conditional clauses is not a
@@ -106,13 +106,9 @@ class Material:
         return hashlib.sha256((self.source.text + "\x00" + self.reply.text).encode()).hexdigest()
 
 
-@dataclass(frozen=True)
-class DossierPick:
-    index: int
-
-
 async def _materials(
     session: AsyncSession, row: NaturalPersonProfile, ids: Collection[str],
+    completed_reply: Callable[[], ColumnElement[bool]],
 ) -> dict[str, Material]:
     if not row.organize_since or not ids:
         return {}
@@ -149,7 +145,7 @@ async def _materials(
         return {}
     replies: dict[tuple[str, str | None], list[Message]] = defaultdict(list)
     for reply in await session.scalars(select(Message).where(
-        Message.turn_id.in_({s.turn_id for s in sources}), completed_actor_message(),
+        Message.turn_id.in_({s.turn_id for s in sources}), completed_reply(),
     ).execution_options(populate_existing=True)):
         replies[reply.window_id, reply.turn_id].append(reply)
     result = {}
@@ -165,21 +161,23 @@ async def _materials(
 
 
 async def prepare(
-    session: AsyncSession, actor: str, subject: str, source: Message,
+    session: AsyncSession, actor: str, subject: str, source: Message, *,
+    completed_reply: Callable[[], ColumnElement[bool]],
 ) -> Material | None:
     row = await session.get(NaturalPersonProfile, (actor, subject), populate_existing=True)
-    return (await _materials(session, row, [source.id])).get(source.id) if row and row.organize_since else None
+    return (await _materials(session, row, [source.id], completed_reply)).get(source.id) if row and row.organize_since else None
 
 
 async def record(
     session: AsyncSession, actor: str, subject: str, source: Message, before: Material,
-    picked: list[DossierPick], original_digest: str,
+    picked: list[DossierPick], original_digest: str, *,
+    completed_reply: Callable[[], ColumnElement[bool]],
 ) -> None:
     # Caller already holds the Subject lock, shared by consent edits and forgetting.
     row = await session.get(NaturalPersonProfile, (actor, subject), populate_existing=True)
     if not row or not row.organize_since or not picked:
         return
-    fresh = (await _materials(session, row, [source.id])).get(source.id)
+    fresh = (await _materials(session, row, [source.id], completed_reply)).get(source.id)
     if not fresh or fresh.reply.id != before.reply.id or original_digest != fresh.digest():
         return
     refs = list(row.organized_refs or [])
@@ -202,11 +200,12 @@ async def record(
 
 async def project(
     session: AsyncSession, row: NaturalPersonProfile, *, owner: bool,
+    completed_reply: Callable[[], ColumnElement[bool]],
 ) -> dict[str, object]:
     """Caller has verified this viewer is the subject. No raw conversation leaves."""
     out: dict[str, object] = {}
     refs = [ref for ref in row.organized_refs or [] if owner or ref["k"] not in _PERSPECTIVE]
-    cache = await _materials(session, row, {ref["u"] for ref in refs})
+    cache = await _materials(session, row, {ref["u"] for ref in refs}, completed_reply)
     for ref in refs:
         current = cache.get(ref["u"])
         if not current or current.reply.id != ref["a"] or current.digest() != ref["h"]:

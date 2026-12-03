@@ -36,9 +36,9 @@ import re
 from dataclasses import dataclass, field
 from typing import Literal
 
-from ling.domains.identity.organizer import DossierPick
 from ling.domains.memory.entities import OBJECT_KINDS
 from ling.domains.memory.mention_policy import clause_level_personal_fact_gate
+from ling.ports.memory_extract import DossierPick
 
 # 允许的槽位。与契约 Skill/Assertion 的稳定标识对应，**不含文本**，
 # 这样换措辞、换模型都不影响去重（文本作键的老问题已修过一次）。

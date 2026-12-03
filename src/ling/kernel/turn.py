@@ -1596,7 +1596,7 @@ class TurnCoordinator:
                     try:
                         async with session_scope() as consent_session:
                             return await for_turn(
-                                consent_session, turn_id=turn_id, attempt=attempt,
+                                consent_session, freeze_audience=AudienceSnapshot.freeze, turn_id=turn_id, attempt=attempt,
                                 window_id=window_id, subject_id=subject_id, actor_id=self._actor_id,
                                 persona_id=str(persona_id) if persona_id else None, config=config,
                                 profile=profile, router=self._router, message=user_text,

@@ -2417,8 +2417,11 @@ async def subject_profile(
     subject_id: str, response: Response, auth: CurrentAuth, session: DbSession, settings: SettingsDep,
 ) -> dict[str, object]:
     response.headers["Cache-Control"] = "no-store"
-    return await ProfileService(session, _actor_id(settings), auth.user.subject_id,
-                                owner=auth.user.role == "owner").view(subject_id)
+    service = ProfileService(
+        session, _actor_id(settings), auth.user.subject_id,
+        owner=auth.user.role == "owner", completed_reply=completed_actor_message,
+    )
+    return await service.view(subject_id)
 
 
 @router.patch("/accounts/subjects/{subject_id}/profile")
@@ -2427,8 +2430,11 @@ async def update_subject_profile(
     session: DbSession, settings: SettingsDep,
 ) -> dict[str, object]:
     response.headers["Cache-Control"] = "no-store"
-    return await ProfileService(session, _actor_id(settings), auth.user.subject_id,
-                                owner=auth.user.role == "owner").update(subject_id, body)
+    service = ProfileService(
+        session, _actor_id(settings), auth.user.subject_id,
+        owner=auth.user.role == "owner", completed_reply=completed_actor_message,
+    )
+    return await service.update(subject_id, body)
 
 
 class RenameSubjectBody(BaseModel):

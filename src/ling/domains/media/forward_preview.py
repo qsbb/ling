@@ -9,9 +9,7 @@ from datetime import UTC, datetime
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ling.domains.conversation.service import PLATFORM_MESSAGE_ID_SCOPE
 from ling.domains.media.service import readable_media_evidence
-from ling.domains.speech.transcription import quote_was_retracted
 from ling.infra.models import (
     ActorAccount,
     ConnectorInstance,
@@ -20,6 +18,7 @@ from ling.infra.models import (
     Message,
     Window,
 )
+from ling.infra.platform_messages import PLATFORM_MESSAGE_ID_SCOPE, platform_message_retracted
 
 _ACCOUNT = re.compile(r"[1-9][0-9]{0,19}")
 _PLATFORM_MESSAGE = re.compile(r"-?[0-9]{1,20}")
@@ -150,15 +149,9 @@ async def validate_owner_image(
     ):
         raise ForwardPreviewRefused
     event_id = f"{self_id}:{platform_id}"
-    if await quote_was_retracted(
-        session,
-        {
-            "event_id": event_id,
-            "platform_id": platform_id,
-            "recall_scopes": recall_scopes,
-            "recall_key": f"{windows.namespace}:recall:{platform_id}",
-        },
-        window_id=windows.source.id,
+    if await platform_message_retracted(
+        session, window_id=windows.source.id, platform_id=platform_id,
+        recall_key=f"{windows.namespace}:recall:{platform_id}", recall_scopes=recall_scopes,
     ):
         raise ForwardPreviewRefused
     now = datetime.now(UTC)
