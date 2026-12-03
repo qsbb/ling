@@ -3014,7 +3014,8 @@ async def _reply_in_group_window(  # noqa: ANN001
                 )
     if is_focused:
         if staged_reply is None:
-            return False, f"生成没有产出文本（state={state}）"
+            why = f"state={state}" + (f"，{failure}" if failure else "")
+            return False, f"生成没有产出文本（{why}）"
         if staged_reply.chose_voice:
             return False, "试点轮询只支持文字"
         if await _focused_reply_source(session, config, window, result) != focus_platform_id:
