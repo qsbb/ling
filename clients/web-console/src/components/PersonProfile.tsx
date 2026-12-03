@@ -1,13 +1,22 @@
 import { useEffect, useState } from 'react';
 import { api } from '../api';
 import { explainError } from '../errors';
-import type { NaturalPersonProfile, NaturalPersonUpdate, SharedPersonField } from '../person-profile';
+import type { NaturalPersonProfile, NaturalPersonUpdate, OrganizedPersonFields, SharedPersonField } from '../person-profile';
 
 const SHARING: Array<[SharedPersonField, string]> = [
   ['birthday', '生日'], ['gender', '性别'], ['aliases', '别名'],
 ];
 
 const optional = (text: string): string | null => text.trim() || null;
+
+function organizedRows(fields: OrganizedPersonFields | undefined, canSeePerspective: boolean) {
+  if (!fields) return [];
+  const rows: Array<[string, string | number | undefined]> = [
+    ['姓名', fields.name], ['生日', fields.birthday], ['性别', fields.gender], ['别名', fields.aliases?.join('、')],
+  ];
+  if (canSeePerspective) rows.push(['关系', fields.relationship], ['印象', fields.impression], ['好感', fields.affinity]);
+  return rows.filter(([, value]) => value != null && value !== '');
+}
 
 export function PersonProfile({ subjectId, own, owner }: {
   subjectId: string; own: boolean; owner: boolean;
@@ -26,6 +35,10 @@ export function PersonProfile({ subjectId, own, owner }: {
   const [refreshCount, refresh] = useState(0);
   const [factsDirty, setFactsDirty] = useState(false);
   const [viewDirty, setViewDirty] = useState(false);
+  const [autoOrganize, setAutoOrganize] = useState(false);
+  const canOrganize = own && version?.auto_organize !== undefined;
+  const organizeDirty = canOrganize && autoOrganize !== version?.auto_organize;
+  const organized = own && version?.auto_organize ? organizedRows(version.organized, owner) : [];
 
   function apply(profile: NaturalPersonProfile) {
     setVersion(profile);
@@ -36,6 +49,7 @@ export function PersonProfile({ subjectId, own, owner }: {
     setRelationship(profile.actor_view?.relationship ?? '');
     setImpression(profile.actor_view?.impression ?? '');
     setAffinity(profile.actor_view?.affinity?.toString() ?? '');
+    setAutoOrganize(profile.auto_organize === true);
     setFactsDirty(false);
     setViewDirty(false);
   }
@@ -52,7 +66,7 @@ export function PersonProfile({ subjectId, own, owner }: {
   }, [subjectId, refreshCount]);
 
   async function save() {
-    if (!version || saving || (!factsDirty && !viewDirty)) return;
+    if (!version || saving || (!factsDirty && !viewDirty && !organizeDirty)) return;
     const changes: NaturalPersonUpdate = { revision: version.revision, generation: version.generation };
     if (factsDirty && version.facts_editable) {
       const aliasesList = aliases.split('\n').map((item) => item.trim()).filter(Boolean);
@@ -72,6 +86,7 @@ export function PersonProfile({ subjectId, own, owner }: {
       }
       changes.actor_view = { relationship: optional(relationship), impression: optional(impression), affinity: number };
     }
+    if (organizeDirty) changes.auto_organize = autoOrganize;
     setSaving(true); setError(''); setNotice('');
     try {
       apply(await api.updateNaturalPersonProfile(subjectId, changes));
@@ -122,7 +137,18 @@ export function PersonProfile({ subjectId, own, owner }: {
             onChange={(e) => { setAffinity(e.target.value); setViewDirty(true); }} /></label>
           {version.observed && <p>由互动产生的熟悉度、信任仍按互动变化，不受这里的好感影响。</p>}
         </fieldset>}
-        <button type="submit" className="btn btn--primary" disabled={saving || (!factsDirty && !viewDirty)}>
+        {canOrganize && <fieldset className="person-profile-fields" disabled={saving}>
+          <legend>Ling 自动整理</legend>
+          <label className="person-profile-check">
+            <input type="checkbox" checked={autoOrganize} onChange={(e) => setAutoOrganize(e.target.checked)} />
+            允许 Ling 根据我的私聊整理档案
+          </label>
+          <p>只用开启后的非密封私聊。Ling 有依据才填写，结果单独显示，不覆盖手填档案，也不代表允许在聊天里使用。关闭并保存会清除自动整理的内容。</p>
+          {version.auto_organize && (organized.length > 0 ? <dl style={{ overflowWrap: 'anywhere' }}>
+            {organized.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
+          </dl> : <p>还没有可整理的内容。之后聊到相关事情时，Ling 可以自己补上。</p>)}
+        </fieldset>}
+        <button type="submit" className="btn btn--primary" disabled={saving || (!factsDirty && !viewDirty && !organizeDirty)}>
           {saving ? '保存中…' : '保存个人档案'}
         </button>
       </form>}

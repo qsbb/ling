@@ -11,6 +11,15 @@ export interface ActorPerspective {
   impression: string | null;
   affinity: number | null;
 }
+export interface OrganizedPersonFields {
+  name?: string;
+  birthday?: string;
+  gender?: string;
+  aliases?: string[];
+  relationship?: string;
+  impression?: string;
+  affinity?: number;
+}
 export interface NaturalPersonProfile {
   subject_id: string;
   display_name: string;
@@ -21,6 +30,8 @@ export interface NaturalPersonProfile {
   facts: PersonFacts;
   actor_view: ActorPerspective | null;
   observed: { familiarity: number; trust: number } | null;
+  auto_organize?: boolean;
+  organized?: OrganizedPersonFields;
 }
 
 export interface NaturalPersonUpdate {
@@ -28,4 +39,5 @@ export interface NaturalPersonUpdate {
   generation: number;
   facts?: PersonFacts;
   actor_view?: ActorPerspective;
+  auto_organize?: boolean;
 }

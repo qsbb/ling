@@ -1080,3 +1080,56 @@ it('keeps natural-person forms, birthday precision and chat permissions distinct
   await page.setViewportSize({ width: 390, height: 844 });
   await assertNoHorizontalOverflow(page, '390px 自然人档案');
 }, TEST_TIMEOUT);
+
+it('opts in separately, shows Ling’s organized fields, and clears them after revocation', async (ctx) => {
+  if (skip(ctx)) return;
+  resetStore();
+  const { page } = await openRelations({ width: 1440, height: 900 });
+  page.setDefaultTimeout(5000);
+  const profile = {
+    subject_id: 'subj_0000', display_name: '主人', revision: 1, generation: 0,
+    facts_source: 'self', facts_editable: true, observed: null,
+    facts: { birthday: '02-29', gender: null, aliases: [], use_in_private_chat: [] },
+    actor_view: { relationship: null, impression: '手填印象', affinity: null },
+    auto_organize: false, organized: {} as { impression?: string; affinity?: number },
+  };
+  const writes: unknown[] = [];
+  await page.route('**/v1/accounts/subjects/subj_0000/profile', async (route) => {
+    if (route.request().method() === 'PATCH') {
+      const body = route.request().postDataJSON() as { auto_organize: boolean };
+      writes.push(body);
+      profile.auto_organize = body.auto_organize;
+      profile.revision++;
+      if (!profile.auto_organize) profile.organized = {};
+    }
+    await route.fulfill(json(profile));
+  });
+  await page.getByTestId('dossier-tab-profile').click();
+  const autosave = page.getByRole('checkbox', { name: '允许 Ling 根据我的私聊整理档案' });
+  const area = page.getByRole('group', { name: 'Ling 自动整理' });
+  await autosave.waitFor();
+  expect(await autosave.isChecked()).toBe(false);
+  await autosave.check();
+  expect(writes).toHaveLength(0);
+  await page.getByRole('button', { name: '保存个人档案' }).click();
+  await area.getByText('还没有可整理的内容。', { exact: false }).waitFor();
+  expect(writes).toEqual([{ revision: 1, generation: 0, auto_organize: true }]);
+  profile.organized = { impression: 'Ling 写下的独立印象', affinity: 0 };
+  profile.revision++;
+  await page.reload();
+  await page.getByTestId('dossier-tab-profile').click();
+  await area.getByText('Ling 写下的独立印象').waitFor();
+  expect(await area.getByText('0', { exact: true }).count()).toBe(1);
+  expect(await page.getByRole('group', { name: 'Ling 对这个人的看法' }).locator('textarea').inputValue()).toBe('手填印象');
+  expect(await page.getByLabel('允许在我的私聊参考生日').isChecked()).toBe(false);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await assertNoHorizontalOverflow(page, '390px 自动整理');
+  await autosave.uncheck();
+  await page.getByRole('button', { name: '保存个人档案' }).click();
+  await area.getByText('Ling 写下的独立印象').waitFor({ state: 'hidden' });
+  expect(writes).toEqual([
+    { revision: 1, generation: 0, auto_organize: true },
+    { revision: 3, generation: 0, auto_organize: false },
+  ]);
+  expect(await page.getByLabel('生日', { exact: true }).inputValue()).toBe('02-29');
+}, TEST_TIMEOUT);
