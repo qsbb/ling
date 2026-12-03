@@ -95,6 +95,10 @@ async def test_focused_participation_real_entrypoint(logged_in, monkeypatch, mod
     assert [entry["action"] for entry in actual] == ([sent_action] if sent_action else [])
     assert len([prompt for profile, prompt in profiles if profile == "dialogue.group"]) == 1
     async with session_scope() as session:
+        first_row = await session.get(Message, input_rows[0].id)
+        assert first_row.handled_as == {
+            None: "pending", "send_group_msg": "replied", "set_msg_emoji_like": "reacted",
+        }[sent_action]
         operation = await session.scalar(select(Operation).where(Operation.subject_id == first_subject))
         if sent_action is not None:
             assert operation is not None

@@ -3910,7 +3910,7 @@ async def handle_attention_tick(payload: dict) -> None:
             baseline += result.baseline_calls
             failure = ""
             text_delivered: bool | None = None
-            if result.decision == "replied":
+            if result.decision in {"replied", "speak_selected"}:
                 if not can_send:
                     # 默认路径：决策即止（不花生成调用）。`replied` 在这里
                     # 表示"她决定回"，与"真的发出去了"靠 reply_delivery_enabled
@@ -3935,6 +3935,8 @@ async def handle_attention_tick(payload: dict) -> None:
                         delivered, failure = False, f"生成/投递异常：{type(exc).__name__}"
                     text_delivered = delivered
                     if delivered:
+                        if result.focused:
+                            result = await scheduler.confirm_focused_action(result)
                         replied += 1
                     else:
                         reply_failed += 1
@@ -3954,6 +3956,8 @@ async def handle_attention_tick(payload: dict) -> None:
                     await session.rollback()
                     reaction_delivery, failure = False, "focused_reaction_unconfirmed"
                     logger.exception("群聊轻互动投递异常 window=%s", window_id)
+                if reaction_delivery is True:
+                    result = await scheduler.confirm_focused_action(result)
             elif (getattr(result, "group_interest", None) or {}).get("decision") == "light_react":
                 light_delivered = False
                 if reply_delivery_enabled:

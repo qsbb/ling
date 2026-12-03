@@ -572,7 +572,7 @@ class GroupAttentionScheduler:
         for message in unseen:
             if (respond or (focused and reacts)) and message.message_id == target_id:
                 await conversation.mark_handled(
-                    message.message_id, handled_as="replied" if respond else "ignored",
+                    message.message_id, handled_as="pending" if focused else "replied",
                     handled_reason=FOCUSED_PICKED if focused else reason,
                 )
             else:
@@ -599,7 +599,11 @@ class GroupAttentionScheduler:
             read_message_ids=tuple(ids) if focused and (respond or reacts) else (),
             llm_calls=choice.model_calls if isinstance(choice, FocusedChoice) else (0 if interest_watch else 1),
             baseline_calls=len(unseen),
-            decision="replied" if respond else "ignored",
+            decision=(
+                "speak_selected" if focused and respond else
+                "reaction_selected" if focused and reacts else
+                "replied" if respond else "ignored"
+            ),
             reason=reason,
             # 只有决定开口才需要生成；"不回"时把批次文本也丢掉，
             # 免得调用方误以为还能拿它发点什么。
@@ -613,6 +617,23 @@ class GroupAttentionScheduler:
         # `reply_failed`。不带这个 id，"日志说回了、群里没动静"就没人能对上。
         result = replace(result, poll_log_id=await self._log(result, moment))
         return result
+
+    async def confirm_focused_action(self, result: PollResult) -> PollResult:
+        """Only a confirmed channel acknowledgement moves a pilot choice to sent."""
+        from ling.infra.models import AttentionPollLogRow
+
+        if not result.focused or result.focused_action not in {"speak", "react"} or not result.target_message_id:
+            return result
+        confirmed = "replied" if result.focused_action == "speak" else "reacted"
+        await ConversationService(self._session, actor_id=self._actor_id).mark_handled(
+            result.target_message_id, handled_as=confirmed, handled_reason=FOCUSED_PICKED,
+        )
+        if result.poll_log_id:
+            row = await self._session.get(AttentionPollLogRow, result.poll_log_id)
+            if row is not None:
+                row.decision = confirmed
+        await self._session.flush()
+        return replace(result, decision=confirmed)
 
     async def mark_reply_failed(self, result: PollResult, *, reason: str) -> PollResult:
         """决定回应、但**没发出去**：把记录改成如实的结果。
@@ -734,8 +755,10 @@ def _narrate_poll(result: PollResult) -> str:
     """
     if result.decision == "empty":
         return ""
-    if result.decision == "replied":
+    if result.decision in {"replied", "speak_selected"}:
         return f"看了下，{result.unseen_count} 条新消息，决定接话"
+    if result.decision == "reaction_selected":
+        return f"看了下，{result.unseen_count} 条新消息，决定用表情接一下"
     if result.decision == "skipped":
         return "这次还没打开群看消息"
     if result.decision == "watch":
