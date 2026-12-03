@@ -10,5 +10,6 @@ def import_all_models() -> None:
         media_playback,
         models,
         proactive_quota,
+        role_inheritance,
         sticker_candidates,
     )

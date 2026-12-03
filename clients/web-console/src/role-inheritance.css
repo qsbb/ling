@@ -1,0 +1,52 @@
+.inheritance-panel {
+  margin-block: 0 1rem;
+}
+
+.inheritance-body,
+.inheritance-fields,
+.inheritance-entry {
+  display: grid;
+  gap: 0.65rem;
+}
+
+.inheritance-body {
+  margin-top: 0.75rem;
+  max-width: 54rem;
+}
+
+.inheritance-fields,
+.inheritance-entry {
+  min-width: 0;
+  padding: 0.75rem;
+  border: 1px solid currentColor;
+  border-color: color-mix(in srgb, currentColor 22%, transparent);
+  border-radius: 0.5rem;
+}
+
+.inheritance-fields label:not(.inheritance-check) {
+  display: grid;
+  gap: 0.35rem;
+}
+
+.inheritance-fields textarea,
+.inheritance-trial-reply {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.inheritance-fields button {
+  justify-self: start;
+}
+
+.inheritance-check {
+  display: flex;
+  gap: 0.5rem;
+  align-items: start;
+}
+
+.inheritance-evidence blockquote {
+  margin: 0.4rem 0;
+  padding-inline-start: 0.75rem;
+  border-inline-start: 2px solid currentColor;
+  overflow-wrap: anywhere;
+}
