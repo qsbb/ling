@@ -19,7 +19,7 @@ from typing import cast
 from fastapi import FastAPI
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import select, text
+from sqlalchemy import select
 from starlette.convertors import PathConvertor, register_url_convertor
 from starlette.middleware.base import BaseHTTPMiddleware, Response
 
@@ -154,8 +154,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         # 开发/测试：自动建表。生产由 Alembic 迁移负责。
         await create_all_for_dev(engine)
     else:
+        from ling.kernel.onebot_recovery import require_archive_acl_schema
+
         async with engine.connect() as conn:
-            await conn.execute(text("SELECT 1"))
+            await require_archive_acl_schema(conn)
     box = SecretBox(settings)
     app.state.secret_box = box
     # 登录失败限速计数器。挂在 app.state 上而不是模块全局：

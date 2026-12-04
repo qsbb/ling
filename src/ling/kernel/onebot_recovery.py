@@ -11,7 +11,7 @@ from datetime import timedelta
 from typing import Any
 
 from sqlalchemy import select, text, update
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
 from ling.capabilities.channels import connector_for_instance
 from ling.config import Settings
@@ -37,6 +37,21 @@ logger = logging.getLogger(__name__)
 _PENDING_TTL = timedelta(hours=24)
 _MAX_TEXT = 24_000
 MODE = "receive_only"
+
+
+async def require_archive_acl_schema(conn: AsyncConnection) -> None:
+    """Fail production startup before intake on an unprotected schema, even with the flag off."""
+    safe = await conn.scalar(text("""
+        SELECT count(*) = 3
+        FROM pg_constraint
+        WHERE contype = 'c' AND convalidated AND (
+            (conrelid = to_regclass('windows') AND conname = 'ck_windows_recovery_acl')
+            OR (conrelid = to_regclass('users') AND conname = 'ck_users_no_archive_subject')
+            OR (conrelid = to_regclass('subjects') AND conname = 'ck_subjects_no_archive_subject')
+        )
+    """))
+    if not safe:
+        raise RuntimeError("OneBot recovery archive requires Alembic revision 0115_recovery_archive_acl or newer")
 
 
 def applies(settings: Settings, connector: Any, trusted: tuple[str, str] | None,
@@ -317,10 +332,18 @@ def _discard(row: OneBotRecoveryInput, reason: str) -> bool:
 async def _attach_projection(db: AsyncSession, settings: Settings, bound: OneBotRecoveryReceiver,
                              route: OneBotRecoveryRoute, row: OneBotRecoveryInput, display: str) -> None:
     window = await db.get(Window, route.window_id, with_for_update=True) if route.window_id else None
+    if window is not None and (
+        window.actor_id != route.actor_id
+        or window.recovery_owner_subject_id != bound.owner_subject_id
+        or not (window.connector_window_ref or "").startswith(f"recovery/{route.id}/")
+    ):
+        raise ValueError("recovery window owner or source mismatch")
     if window is None or window.archived:
+        window_id = new_id("win")
         window = Window(
-            id=new_id("win"), actor_id=settings.actor_id, persona_id=settings.persona_id,
-            subject_id=bound.owner_subject_id, title=f"QQ 群 {route.group_id} · 仅接收",
+            id=window_id, actor_id=settings.actor_id, persona_id=settings.persona_id,
+            subject_id=f"qrecwin:{window_id}", recovery_owner_subject_id=bound.owner_subject_id,
+            title=f"QQ 群 {route.group_id} · 仅接收",
             display_name_override=f"QQ 群 {route.group_id} · 仅接收",
             channel="onebot", visibility="admin_only", origin_status="unknown",
             # Deliberately NOT a valid protocol reference. Legacy lookup never finds

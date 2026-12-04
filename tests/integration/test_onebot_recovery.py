@@ -14,7 +14,7 @@ import websockets
 from connectors.onebot.connector import OneBotV11Connector
 from connectors.onebot.settings import OneBotConfig
 from connectors.onebot.ws_server import OneBotWsServer
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 
 from ling.domains.conversation.service import ConversationService
 from ling.infra.db import session_scope
@@ -442,3 +442,109 @@ asyncio.run(main())
         assert projected.text == "committed before the worker crash"
         assert projected.recovery_record_only
         assert await db.scalar(select(func.count(Turn.id))) == 0
+
+
+async def test_detached_archive_requires_current_actor_and_owner_even_with_switch_off(logged_in: TestEnv) -> None:
+    from ling.domains.identity.service import IdentityService
+    from ling.infra.models import User
+
+    env = logged_in
+    marker = "sealed synthetic archive marker 714"
+    async with httpx.AsyncClient(transport=httpx.MockTransport(Probe().handler)) as adapter:
+        _connector(env, adapter)
+        await _bind(env, 0)
+        assert (await _send(env.client, _message(714, marker))).json()["accepted"]
+        assert await onebot_recovery.drain(env.app) == 1
+        event = (await _state(env))["events"][0]
+        assert (await _send(env.client, _message(715, "stays pending"))).json()["accepted"]
+        async with session_scope() as db:
+            archive = await db.get(Window, event["window_id"])
+            assert archive is not None and archive.subject_id == f"qrecwin:{archive.id}"
+            assert archive.recovery_owner_subject_id == env.subject_id
+            assert not await db.scalar(select(User.id).where(User.subject_id == archive.subject_id))
+            identities = IdentityService(db)
+            await identities.create_user(username="same-subject-admin", password="synthetic-password",
+                                         subject_id=env.subject_id, role="admin")
+            await identities.create_user(username="other-subject-owner", password="synthetic-password",
+                                         role="owner")
+
+        window = f"/v1/sessions/{event['window_id']}"
+        app_settings = env.app.state.settings
+        env.app.state.settings = replace(app_settings, onebot_recovery_instances=frozenset())
+        info = (await env.client.get(window)).json()
+        assert info["receive_only"] and info["subject_id"] == env.subject_id
+        assert (await env.client.get("/v1/sessions")).is_success
+        assert event["window_id"] in (await env.client.get("/v1/sessions")).text
+        shown = await env.client.get(window + "/messages")
+        assert shown.status_code == 200 and marker in shown.text and event["message_id"] in shown.text
+        assert (await env.client.post(window + "/pin", json={"pinned": True})).status_code == 200
+        assert (await env.client.patch(window, json={"title": "local archive label"})).status_code == 200
+        assert (await env.client.post(window + "/turns",
+                                      json={"text": "no", "client_turn_id": "no"})).status_code == 409
+        assert (await env.client.post(f"/v1/turns/{event['message_id']}/retry")).status_code == 404
+        for memory in ("/v1/memory", "/v1/memory/graph"):
+            response = await env.client.get(memory)
+            assert response.status_code == 200 and marker not in response.text
+        replay = await env.client.post(STATUS + "/replay", json={"expected_epoch": 1})
+        assert replay.status_code == 200 and replay.json()["handled"] == 0
+        assert (await _state(env))["enabled"] is False
+
+        for username, expected_diagnostic in (
+            ("same-subject-admin", 403), ("other-subject-owner", 404),
+        ):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=env.app), base_url="http://testserver",
+                headers={"Origin": "http://testserver"},
+            ) as outsider:
+                assert (await outsider.post("/v1/auth/login", json={
+                    "username": username, "password": "synthetic-password",
+                })).status_code == 200
+                assert (await outsider.get(window)).status_code == 404
+                assert (await outsider.get(window + "/messages")).status_code == 404
+                assert (await outsider.get(STATUS)).status_code == expected_diagnostic
+                assert event["window_id"] not in (await outsider.get("/v1/sessions")).text
+        env.app.state.settings = replace(env.app.state.settings, actor_id="other-test-actor")
+        assert (await env.client.get(window)).status_code == 404
+        assert (await env.client.get(window + "/messages")).status_code == 404
+        assert event["window_id"] not in (await env.client.get("/v1/sessions")).text
+        env.app.state.settings = app_settings
+        # Real recall still hits the exact projected row, no body or reappearance.
+        assert (await _send(env.client, _recall(714))).json()["status"] == "withdrawn"
+        assert marker not in (await env.client.get(window + "/messages")).text
+        assert (await _send(env.client, _message(714, marker))).json()["status"] == "withdrawn"
+
+
+async def test_database_reserves_archive_identity_and_rejects_old_unsafe_write(logged_in: TestEnv) -> None:
+    from sqlalchemy.exc import IntegrityError
+
+    from ling.infra.models import Subject, User
+
+    env = logged_in
+    rows = (
+        (Subject(id="qrecwin:existing-archive", display_name="reserved"), "ck_subjects_no_archive_subject"),
+        (User(id="bad_user", username="bad-user", password_hash="fixture", role="owner",
+              subject_id="qrecwin:existing-archive"), "ck_users_no_archive_subject"),
+        (Window(id="win_unsafe_legacy_write", subject_id=env.subject_id, actor_id=env.settings.actor_id,
+                persona_id=env.settings.persona_id, channel="onebot", visibility="admin_only",
+                origin_status="unknown", connector_window_ref="recovery/fake-source/fake-input"),
+         "ck_windows_recovery_acl"),
+    )
+    for row, constraint in rows:
+        with pytest.raises(IntegrityError, match=constraint):
+            async with session_scope() as db:
+                db.add(row)
+                await db.flush()
+
+
+async def test_archive_acl_schema_guard_refuses_unprotected_database(logged_in: TestEnv) -> None:
+    async with session_scope() as db:
+        conn = await db.connection()
+        await onebot_recovery.require_archive_acl_schema(conn)
+        tx = await conn.begin_nested()
+        try:
+            await conn.execute(text("ALTER TABLE users DROP CONSTRAINT ck_users_no_archive_subject"))
+            with pytest.raises(RuntimeError, match="0115_recovery_archive_acl"):
+                await onebot_recovery.require_archive_acl_schema(conn)
+        finally:
+            await tx.rollback()
+        await onebot_recovery.require_archive_acl_schema(conn)

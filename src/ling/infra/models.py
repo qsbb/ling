@@ -67,6 +67,7 @@ class User(Base, TimestampMixin):
     """管理/登录账号。W0 的一个 user 对应一个已证明的 subject。"""
 
     __tablename__ = "users"
+    __table_args__ = (CheckConstraint("left(subject_id, 8) <> 'qrecwin:'", name="ck_users_no_archive_subject"),)
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     username: Mapped[str] = mapped_column(String(128), unique=True, index=True)
@@ -100,6 +101,7 @@ class Subject(Base, TimestampMixin):
     """经证明的自然人。渠道账号/设备都绑定到这里，但不等于这里。"""
 
     __tablename__ = "subjects"
+    __table_args__ = (CheckConstraint("left(id, 8) <> 'qrecwin:'", name="ck_subjects_no_archive_subject"),)
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     display_name: Mapped[str] = mapped_column(String(128), default="用户")
@@ -246,6 +248,20 @@ class Window(Base, TimestampMixin):
             "(channel <> 'web' AND origin_status <> 'not_applicable')",
             name="ck_window_origin_web_only",
         ),
+        CheckConstraint(
+            "(recovery_owner_subject_id IS NULL AND left(subject_id, 8) <> 'qrecwin:' "
+            "AND NOT (channel = 'onebot' AND visibility = 'admin_only' "
+            "AND coalesce(connector_window_ref LIKE 'recovery/%', false))) OR "
+            "(recovery_owner_subject_id IS NOT NULL AND subject_id = 'qrecwin:' || id "
+            "AND channel = 'onebot' AND visibility = 'admin_only' "
+            "AND connector_window_ref IS NOT NULL AND connector_window_ref LIKE 'recovery/%' "
+            "AND left(recovery_owner_subject_id, 8) <> 'qrecwin:')",
+            name="ck_windows_recovery_acl",
+        ),
+        Index(
+            "ix_windows_recovery_owner", "actor_id", "recovery_owner_subject_id",
+            postgresql_where=text("recovery_owner_subject_id IS NOT NULL"),
+        ),
         Index(
             "ix_windows_connector_ref",
             "actor_id",
@@ -264,6 +280,9 @@ class Window(Base, TimestampMixin):
     actor_id: Mapped[str] = mapped_column(String(64), index=True)
     persona_id: Mapped[str] = mapped_column(String(64))
     subject_id: Mapped[str] = mapped_column(String(64), index=True)
+    # Set only by a verified recovery route. The subject_id on these windows
+    # cannot be authenticated, even by older readers.
+    recovery_owner_subject_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     title: Mapped[str] = mapped_column(String(128), default="新的对话")
     display_name_override: Mapped[str | None] = mapped_column(String(60), nullable=True)
     manual_order: Mapped[int | None] = mapped_column(Integer, nullable=True)

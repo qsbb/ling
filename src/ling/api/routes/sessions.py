@@ -180,11 +180,6 @@ async def _session_records(
     ]
 
 
-def _require_recovery_owner(window: Window, role: str) -> None:
-    if window.onebot_receive_only and role != "owner":
-        raise not_found("会话不存在")
-
-
 async def _session_record(
     request: Request, conversation: ConversationService, window: Window
 ) -> SessionRecord:
@@ -196,7 +191,9 @@ async def list_sessions(
     request: Request, auth: CurrentAuth, conversation: ConversationDep
 ) -> SessionListOut:
     """按置顶、手动顺序和最近收到的消息列出会话。"""
-    windows = await conversation.list_windows(auth.user.subject_id)
+    windows = await conversation.list_windows(
+        auth.user.subject_id, recovery_owner=auth.user.role == "owner",
+    )
     if not windows:
         # Do not commit another dependency's work or hold the lock for network I/O.
         async with independent_session_scope() as session:
@@ -204,8 +201,6 @@ async def list_sessions(
                 auth.user.subject_id
             )
         windows = [window]
-    if auth.user.role != "owner":
-        windows = [window for window in windows if not window.onebot_receive_only]
     return SessionListOut(sessions=await _session_records(request, conversation, windows))
 
 
@@ -227,13 +222,9 @@ async def move_session(
 ) -> None:
     if auth.user.role not in {"owner", "admin"}:
         raise LingError(ErrorCode.forbidden, "需要管理员权限", status_code=403)
-    if auth.user.role != "owner":
-        existing = await conversation.get_window(session_id, subject_id=auth.user.subject_id)
-        _require_recovery_owner(existing, auth.user.role)
-        anchor = await conversation.get_window(body.anchor_id, subject_id=auth.user.subject_id)
-        _require_recovery_owner(anchor, auth.user.role)
     await conversation.move_window(
-        session_id, subject_id=auth.user.subject_id, anchor_id=body.anchor_id, before=body.before
+        session_id, subject_id=auth.user.subject_id, anchor_id=body.anchor_id, before=body.before,
+        recovery_owner=auth.user.role == "owner",
     )
 
 
@@ -262,15 +253,13 @@ async def pin_session(
 
     列表的更新顺序可通过 `GET /sessions` 获取。
     """
-    if auth.user.role != "owner":
-        existing = await conversation.get_window(session_id, subject_id=auth.user.subject_id)
-        _require_recovery_owner(existing, auth.user.role)
     async with independent_session_scope() as session:
         window = await conversation.with_session(session).set_window_pinned(
             session_id,
             subject_id=auth.user.subject_id,
             pinned=body.pinned,
             operator=auth.user.role in {"owner", "admin"},
+            recovery_owner=auth.user.role == "owner",
         )
     return await _session_record(request, conversation, window)
 
@@ -295,8 +284,9 @@ async def get_session(
     auth: CurrentAuth,
     conversation: ConversationDep,
 ) -> SessionRecord:
-    window = await conversation.get_window(session_id, subject_id=auth.user.subject_id)
-    _require_recovery_owner(window, auth.user.role)
+    window = await conversation.get_window(
+        session_id, subject_id=auth.user.subject_id, recovery_owner=auth.user.role == "owner",
+    )
     return await _session_record(request, conversation, window)
 
 
@@ -308,15 +298,13 @@ async def update_session(
     auth: CurrentAuth,
     conversation: ConversationDep,
 ) -> SessionRecord:
-    if auth.user.role != "owner":
-        existing = await conversation.get_window(session_id, subject_id=auth.user.subject_id)
-        _require_recovery_owner(existing, auth.user.role)
     window = await conversation.update_window(
         session_id,
         subject_id=auth.user.subject_id,
         title=body.title,
         archived=body.archived,
         operator=auth.user.role in {"owner", "admin"},
+        recovery_owner=auth.user.role == "owner",
     )
     return await _session_record(request, conversation, window)
 
@@ -328,11 +316,9 @@ async def archive_session(
     auth: CurrentAuth,
     conversation: ConversationDep,
 ) -> SessionRecord:
-    if auth.user.role != "owner":
-        existing = await conversation.get_window(session_id, subject_id=auth.user.subject_id)
-        _require_recovery_owner(existing, auth.user.role)
     window = await conversation.update_window(
-        session_id, subject_id=auth.user.subject_id, archived=True
+        session_id, subject_id=auth.user.subject_id, archived=True,
+        recovery_owner=auth.user.role == "owner",
     )
     return await _session_record(request, conversation, window)
 
@@ -348,8 +334,9 @@ async def list_messages(
     view: str = "participant",
 ) -> MessagesOut:
     operator = authorize_message_view(auth, view)
-    window = await conversation.get_window(session_id, subject_id=auth.user.subject_id)
-    _require_recovery_owner(window, auth.user.role)
+    await conversation.get_window(
+        session_id, subject_id=auth.user.subject_id, recovery_owner=auth.user.role == "owner",
+    )
     views = await conversation.list_messages(
         session_id, limit=limit, before_sequence=before_sequence
     )
