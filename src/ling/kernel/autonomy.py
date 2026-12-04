@@ -237,10 +237,10 @@ class AutonomyTurnService:
         timestamp_ms: int | None = None,
         air_guard: AirGuard | None = None,
         group_target_signals: GroupTargetSignals | None = None,
+        direct_inbound_debug: bool = False,
     ) -> TurnChoice:
         baseline = DecisionEngine().decide(ctx)
-        policy = await self._policy()
-        situation = await self._situation()
+        situation = Situation() if direct_inbound_debug else await self._situation()
 
         # ---- L0：这些结论永远不由模型改 ----
         if self._is_safety_silence(baseline):
@@ -273,7 +273,8 @@ class AutonomyTurnService:
         if assessment.hard is not None:
             return assessment.hard
 
-        if not self._model_may_decide(ctx, policy, baseline):
+        policy = _PolicyView() if direct_inbound_debug else await self._policy()
+        if direct_inbound_debug or not self._model_may_decide(ctx, policy, baseline):
             return TurnChoice(
                 respond=baseline.decision is not TurnDecision.silence,
                 reason=baseline.reason,

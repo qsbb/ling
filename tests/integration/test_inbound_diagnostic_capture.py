@@ -293,3 +293,31 @@ async def test_generation_timeout_remains_waiting_with_exact_reconciliation_oper
         operation = await session.get(Operation, result["pending_id"])
         assert operation is not None and operation.kind == "delivery.pending"
         assert operation.payload["turn_id"] == result["turn_id"]
+
+
+@pytest.mark.parametrize(("target", "should_reply"), [("10001", True), ("10002", False)])
+async def test_direct_inbound_debug_respects_protocol_mention(
+    logged_in: TestEnv, captured: list[dict[str, Any]], target: str, should_reply: bool,
+) -> None:
+    draft = await logged_in.client.put(
+        "/v1/settings/draft",
+        json={"dialogue": {"direct_inbound_debug": True, "group_mention_requires_reply": False}},
+    )
+    assert draft.status_code == 200, draft.text
+    publish = await logged_in.client.post(
+        "/v1/settings/publish", json={"revision": draft.json()["revision"]},
+    )
+    assert publish.status_code == 200, publish.text
+    fake = _FakeOneBot()
+    _install(logged_in, fake)
+    message = f"[CQ:at,qq={target}]你说下午几点开会？"
+    body = _event_body(
+        message_type="group", group_id=int(GROUP), self_id=10001, message=message, raw_message=message,
+    )
+    result = await _post(logged_in, body)
+    assert result.status_code == 200
+    assert result.json()["delivered"] is should_reply
+    sent = [record for record in fake.sent if record["action"] == "send_group_msg"]
+    assert bool(sent) is should_reply
+    assert captured[-1]["directed"] is should_reply
+    assert captured[-1]["reason"] == ("delivery_confirmed" if should_reply else "group_target_to_other")

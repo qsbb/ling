@@ -290,6 +290,9 @@ class DialoguePolicy:
     默认值 = 原常量，不配置时行为完全不变。
     """
 
+    direct_inbound_debug: bool = False
+    """Process new inbound messages without simulated waiting or voluntary silence."""
+
     group_turn_budget: int = 3
     proactive_daily_limit: int = 2
     # 免打扰窗（当天分钟数）。**默认关闭**：起点等于终点时恒不成立

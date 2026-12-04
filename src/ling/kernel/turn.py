@@ -968,6 +968,7 @@ class TurnCoordinator:
         shared_media_note: str = "",
         jargon_audience: GroupJargonAudience | None = None,
         focus_only: bool = False,
+        direct_inbound_debug: bool = False,
     ) -> asyncio.Queue[TurnStreamEvent | None]:
         queue: asyncio.Queue[TurnStreamEvent | None] = asyncio.Queue()
         token = StopToken()
@@ -995,6 +996,7 @@ class TurnCoordinator:
                 shared_media_note=shared_media_note,
                 jargon_audience=jargon_audience,
                 focus_only=focus_only,
+                direct_inbound_debug=direct_inbound_debug,
             ),
             name=f"turn:{turn_id}",
         )
@@ -1046,6 +1048,7 @@ class TurnCoordinator:
         shared_media_note: str = "",
         jargon_audience: GroupJargonAudience | None = None,
         focus_only: bool = False,
+        direct_inbound_debug: bool = False,
     ) -> None:
         started_at = time.monotonic()
         settings = self._settings
@@ -1274,6 +1277,7 @@ class TurnCoordinator:
                     voice_help=voice_prompt,
                     attention_note=attention_note,
                     shared_media_note=shared_media_note,
+                    direct_inbound_debug=direct_inbound_debug,
                 ).compile(
                     subject_id=subject_id,
                     window_id=window_id,
@@ -2063,7 +2067,10 @@ class TurnCoordinator:
                             "cause": "volition",
                         },
                     )
-                if defer_intent is not None and not delivered.strip() and not worldbook_private:
+                if (
+                    defer_intent is not None and not delivered.strip()
+                    and not worldbook_private and not direct_inbound_debug
+                ):
                     # 合法延后：到点再说。**本轮不产生任何外发**。
                     defer_plan = await self._schedule_deferred(
                         conversation=conversation,
@@ -2160,7 +2167,7 @@ class TurnCoordinator:
                         # 理由与 `must_rewrite` 同一条（D2：写"看了"时手里一个字
                         # 都没有，那句可能是假的）：正文与标记是同一次生成，
                         # 它写在"看"之前，不可能真的描述这段视频。
-                        # `_follow_up_after_watch` 不回传原正文，所以这里是
+                        # 补生成不回传原正文，所以这里是
                         # "旧正文被丢弃、只留按观察重写的那一段"，不会拼出
                         # "看了…"+"其实是紫色背景"两句自相矛盾的话。
                         #
@@ -2171,11 +2178,12 @@ class TurnCoordinator:
                         # 代价：这一轮多一次模型调用（只在她**真要**看视频
                         # 时发生，普通轮次一次都不多）。换来的是"描述视频的那句
                         # 话一定拿得到观察"。
-                        delivered = await self._follow_up_after_watch(
+                        delivered = await self._stream_follow_up(
                             messages=messages,
-                            observation=observation,
-                            skipped=None,
-                            denied_kind=str(denied_kind) if denied_kind else None,
+                            instruction=self._watch_follow_up_fact(
+                                observation=observation, skipped=None,
+                                denied_kind=str(denied_kind) if denied_kind else None,
+                            ),
                             config=config,
                             profile=profile,
                             turn_id=turn_id,
@@ -2185,11 +2193,12 @@ class TurnCoordinator:
                         )
                         speech_text = None
                     elif skipped and (not delivered.strip() or withheld or must_rewrite):
-                        delivered = await self._follow_up_after_watch(
+                        delivered = await self._stream_follow_up(
                             messages=messages,
-                            observation=observation,
-                            skipped=str(skipped) if skipped else None,
-                            denied_kind=str(denied_kind) if denied_kind else None,
+                            instruction=self._watch_follow_up_fact(
+                                observation=observation, skipped=str(skipped),
+                                denied_kind=str(denied_kind) if denied_kind else None,
+                            ),
                             config=config,
                             profile=profile,
                             turn_id=turn_id,
@@ -2200,6 +2209,24 @@ class TurnCoordinator:
                         speech_text = None
                     # 正文非空时：观察已经写进证据，下一轮上下文会自动带上
                     # （context.py 的描述块），**不再额外发一条消息**。
+
+                if direct_inbound_debug and not (stopped or token.stopped or error or worldbook_private):
+                    from ling.kernel.autonomy import is_explicit_silence
+
+                    requested_delay = defer_intent is not None and not delivered.strip()
+                    if not speech_text and (requested_delay or is_explicit_silence(delivered)):
+                        delivered = await self._stream_follow_up(
+                            messages=messages,
+                            instruction="请现在直接回答前一条消息，只输出要发给对方的回复。",
+                            config=config, profile=profile, turn_id=turn_id, token=token, queue=queue,
+                            held_by_me=held_by_me and voice_state is None and not guarded_stream,
+                        )
+                        stopped = token.stopped
+
+                if direct_inbound_debug:
+                    from ling.kernel.autonomy import strip_silence_marker
+
+                    delivered = strip_silence_marker(strip_defer_markers(delivered))
 
                 await self._finalize(
                     derive_input_facts=not focus_only and not worldbook_private,
@@ -2792,15 +2819,11 @@ class TurnCoordinator:
             return {"observed": result, "skipped": None, "denied_kind": None, "reads": 0}
         return dict(result)
 
-    async def _follow_up_after_watch(
+    async def _stream_follow_up(
         self,
         *,
-        # 同 `_capture_prompt_snapshot`：调用方传的是 `list[ChatMessageIn]`，
-        # 这里只读（再拼上一条观察/一条事实）后交给路由器，所以收 `Sequence`。
         messages: Sequence[ChatMessageIn],
-        observation: str = "",
-        skipped: str | None = None,
-        denied_kind: str | None = None,
+        instruction: str,
         config: EffectiveConfig,
         profile: str,
         turn_id: str,
@@ -2808,45 +2831,8 @@ class TurnCoordinator:
         queue: asyncio.Queue[TurnStreamEvent | None],
         held_by_me: bool,
     ) -> str:
-        """她这轮只写了标记（正文被剥光）时，**在同一轮里**再生成一次。
-
-        ## 为什么不是"发一条空消息再补一条"
-
-        用户看到的第一条会是空气泡（或者干脆什么都没有），第二条才是她
-        真正想说的话——中间那段静默没法解释。同一轮里补一次生成，对外
-        仍然只有一条回复，符合"她看了一眼才说话"的直觉。
-
-        ## 两种"补"：看到了 / 没看成
-
-        **看到了**（``observation`` 非空）：把观察作为事实告诉她，让她接着说。
-
-        **没看成**（``observation`` 空 + ``skipped`` 非空）：用户原话是
-        「看视频额度如果没了的话，直接把事实告诉主回复链路，让他进行按人设
-        自然的回复，例如懒得看或者什么样」。所以这里给的是**事实 + 边界**：
-
-        - 事实：「你没能看这个视频（<原因>）」——这是真的发生了什么；
-        - 边界：「**不要说你看过了**，也不要说里面是什么」——她可以按人设
-          说"今天不想看了""有点累""改天吧"，但**绝不能假装看过**。
-
-        两类的措辞必须不同（用户原话把这条讲得很清楚）：
-
-        - ``quota``：额度用完了。这不是故障，是今天没余力——该说"今天不想看了/
-          有点累"，说成"打不开"等于谎报技术故障。
-        - ``missing`` / ``error``：真的没读到（找不到/打不开）。该说"看不了/
-          打不开"，说成"不想看"会让人以为她敷衍。
-        - ``busy``：她此刻正忙着看别的东西（全局媒体槽位）。该说"我正忙着
-          看点别的、等会儿"，说成"打不开"是谎报故障。
-
-        为什么**不给**她"其实我看了"这个选项：提示词里已经明说不能声称看过，
-        而且 ``observed`` 是空的——她手里根本没有可说的内容。这条防线在
-        提示词里只是第一层，真正的保证是"没有内容可编"。
-        """
-        observation_line = ChatMessageIn(
-            role="user",
-            content=self._watch_follow_up_fact(
-                observation=observation, skipped=skipped, denied_kind=denied_kind
-            ),
-        )
+        """Generate a replacement reply within the existing turn."""
+        follow_up = ChatMessageIn(role="user", content=instruction)
         text = ""
         hold = ""
         speech_hold = ""
@@ -2854,7 +2840,7 @@ class TurnCoordinator:
             async for chunk, _outcome in self._router.stream(
                 config,
                 profile=profile,
-                messages=cast(list[ChatMessageIn], _repair_model_messages([*messages, observation_line])),
+                messages=cast(list[ChatMessageIn], _repair_model_messages([*messages, follow_up])),
             ):
                 if getattr(token, "stopped", False):
                     break
@@ -2866,9 +2852,12 @@ class TurnCoordinator:
                 # 同一个过滤器：这条补生成的正文里也可能出现撤回标记。
                 ready_bracket, hold_bracket = stream_safe_brackets(hold)
                 ready, hold = stream_safe_all(hold)
+                ready_defer, hold_defer = stream_safe_deferred(ready + hold)
                 if len(hold_bracket) > len(hold):
                     ready, hold = ready_bracket, hold_bracket
-                visible = strip_bracket_tags(strip_all_markers(ready))
+                if len(hold_defer) > len(hold):
+                    ready, hold = ready_defer, hold_defer
+                visible = strip_bracket_tags(strip_all_markers(strip_defer_markers(ready)))
                 if visible and held_by_me:
                     await queue.put(
                         TurnStreamEvent(
@@ -2878,7 +2867,7 @@ class TurnCoordinator:
                     )
         except ModelError as exc:
             # 补一次生成失败：正文仍然是空的 → 什么都不发（不是伪装成功）
-            logger.info("看视频后的跟进生成失败：%s", exc.kind.value)
+            logger.info("同轮跟进生成失败：%s", exc.kind.value)
             return ""
         cleaned, _refs = parse_watch_markers(stream_safe_speech(text)[0])
         return cleaned

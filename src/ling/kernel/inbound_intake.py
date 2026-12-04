@@ -197,12 +197,15 @@ async def _publish_processing(
     primary = result.processing_message_id or (bridge.diagnostic_message_id if bridge else None)
     ids = tuple(dict.fromkeys((*source_ids, *result.processing_message_ids, *((primary,) if primary else ()))))
     group = is_group_window_ref(envelope.window_ref)
+    settings = [result.processing_setting] if result.processing_setting else []
+    if bridge and bridge.direct_inbound_debug:
+        settings.append({"key": "dialogue.direct_inbound_debug", "source": "global", "value": True})
     common: dict[str, Any] = {
         "channel": getattr(connector, "connector_id", "").split(".", 1)[0],
         "is_group": group,
         "status": status,
         "reason": reason,
-        "settings": [result.processing_setting] if result.processing_setting else None,
+        "settings": settings or None,
         "next_check_at": result.processing_next_check_at,
         "parts_sent": result.parts_sent if result.processing_stage == "send" else None,
         "parts_total": result.parts_total if result.processing_stage == "send" else None,

@@ -727,6 +727,7 @@ export interface LifePolicy {
 }
 
 export interface DialoguePolicy {
+  direct_inbound_debug?: boolean;
   group_turn_budget: number;
   proactive_daily_limit: number;
   quiet_start_minute: number;
