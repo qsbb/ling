@@ -1344,7 +1344,42 @@ class OneBotV11Connector(ChannelConnector):
         ).hexdigest()
         return hmac.compare_digest(signature[len("sha1=") :], expected)
 
-    def normalize_inbound(self, payload: dict) -> InteractionEnvelope | RecallEvent | ContactStatusEvent:
+    @property
+    def recovery_http_signed(self) -> bool:
+        return bool(self._config.secret)
+
+    def recovery_header_matches(self, asserted_id: str | None) -> bool:
+        # This is a transport claim, not authority. Ingress independently requires
+        # a signed/token-authenticated transport and a verified configured account.
+        return bool(self._config.self_id and asserted_id and asserted_id == self._config.self_id)
+
+    async def verified_recovery_receiver(self, *, refresh: bool = False) -> str | None:
+        """Compare the configured identity with the API, never an inbound payload."""
+        expected = str(self._config.self_id or "")
+        if not expected.isascii() or not expected.isdecimal() or len(expected) > 32:
+            return None
+        lock = getattr(self, "_recovery_receiver_lock", None)
+        if lock is None:
+            lock = self._recovery_receiver_lock = asyncio.Lock()
+        async with lock:
+            now = time.monotonic()
+            cached = getattr(self, "_recovery_receiver_cache", None)
+            if not refresh and cached is not None and now < cached[0]:
+                return cached[1]
+            try:
+                data = await self._call("get_login_info", {})
+            except ChannelError:
+                data = None
+            got = str(data.get("user_id", "")) if isinstance(data, dict) else ""
+            verified = expected if got == expected else None
+            self._recovery_receiver_cache = (now + 10.0, verified)
+            return verified
+
+    def normalize_recovery(self, payload: dict) -> InteractionEnvelope | RecallEvent | ContactStatusEvent:
+        return self.normalize_inbound(payload, remember_platform_id=False)
+
+    def normalize_inbound(self, payload: dict, *, remember_platform_id: bool = True
+                          ) -> InteractionEnvelope | RecallEvent | ContactStatusEvent:
         """把 OneBot 事件翻译成交互信封；**撤回**除外（返回 `RecallEvent`）。
 
         只翻译，不改写语义：文本原样进 ``parts``，
@@ -1457,7 +1492,7 @@ class OneBotV11Connector(ChannelConnector):
         # 这条入站消息的**真实平台 id**有两个用处：
         # 1. 出站引用白名单（引用一个没见过的 id，NapCat 只会静默丢段，§4.4）；
         # 2. 上下文里给模型看 `[msg_id:…]`（§5 P0-4）。
-        if message_id:
+        if message_id and remember_platform_id:
             self._remember_message_id(message_id, external_event_id)
 
         occurred = payload.get("time")

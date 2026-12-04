@@ -162,6 +162,13 @@ class Settings:
     group_mention_on_reply: bool = field(
         default_factory=lambda: os.environ.get("LING_GROUP_MENTION", "1") != "0"
     )
+    # Explicit opt-in instance IDs. The recovery lane receives only; it never replies.
+    onebot_recovery_instances: frozenset[str] = field(
+        default_factory=lambda: frozenset(
+            value.strip() for value in os.environ.get("LING_ONEBOT_RECOVERY_INSTANCES", "").split(",")
+            if value.strip()
+        )
+    )
     # OneBot WS **服务端**（推荐）：ling 监听，NapCat 作为客户端连过来。
     # 实测这个方向能稳定收到消息事件；反向（ling 当客户端连 NapCat）
     # 只收得到心跳，收不到消息事件。

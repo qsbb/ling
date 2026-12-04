@@ -1,0 +1,397 @@
+"""Opt-in OneBot recovery. The complete route in this phase is receive-only."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+from collections.abc import Mapping
+from datetime import timedelta
+from typing import Any
+
+from sqlalchemy import select, text, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ling.capabilities.channels import connector_for_instance
+from ling.config import Settings
+from ling.contracts.v1 import InteractionEnvelope, Modality, RecallEvent, TurnState, new_id
+from ling.infra.db import session_scope
+from ling.infra.models import (
+    IdempotencyKey,
+    Message,
+    OneBotRecoveryInput,
+    OneBotRecoveryReceiver,
+    OneBotRecoveryRoute,
+    User,
+    Window,
+    utcnow,
+)
+from ling.kernel.access import check_access
+from ling.kernel.visibility import group_id_from_window_ref
+from ling.settings.connector_overrides import current_access_snapshot
+
+logger = logging.getLogger(__name__)
+
+# Pending bodies cannot wait indefinitely for a configuration repair.
+_PENDING_TTL = timedelta(hours=24)
+_MAX_TEXT = 24_000
+MODE = "receive_only"
+
+
+def applies(settings: Settings, connector: Any, trusted: tuple[str, str] | None,
+            payload: Mapping[str, Any]) -> bool:
+    return (getattr(connector, "connector_id", None) == "onebot"
+            and trusted is not None and trusted[0] == "onebot"
+            and trusted[1] in getattr(settings, "onebot_recovery_instances", ())
+            and ((payload.get("post_type") == "message" and payload.get("message_type") == "group")
+                 or (payload.get("post_type") == "notice" and payload.get("notice_type") == "group_recall")))
+
+
+def _stable_id(value: object, *, signed: bool = False) -> str | None:
+    if type(value) not in {str, int}:
+        return None
+    result = str(value)
+    digits = result[1:] if signed and result.startswith("-") else result
+    return result if len(result) <= 32 and digits.isascii() and digits.isdecimal() else None
+
+
+def _account_digest(value: str) -> str:
+    return hashlib.sha256(("onebot-receiver:" + value).encode()).hexdigest()
+
+
+async def _lock_receiver(session: AsyncSession, actor_id: str, instance_id: str) -> None:
+    # Serialize admission, owner rebind, revoke and projection for this stream.
+    # No await of a model/platform within this transaction. A crash releases the lock.
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+        {"key": f"onebot-recovery:{actor_id}:{instance_id}"},
+    )
+
+
+async def _active_owner(session: AsyncSession, subject_id: str) -> bool:
+    owner = await session.scalar(select(User.id).where(
+        User.subject_id == subject_id, User.role == "owner", User.disabled.is_(False)
+    ).limit(1))
+    return owner is not None
+
+
+async def bind_receiver(app: Any, connector: Any, instance_id: str, *,
+                        owner_subject_id: str, expected_epoch: int,
+                        rotate_generation: bool = False) -> tuple[int | None, str]:
+    # Do not accept an account identifier supplied by the owner UI or by an event.
+    settings = app.state.settings
+    if instance_id not in settings.onebot_recovery_instances:
+        return None, "recovery_not_enabled"
+    verify = getattr(connector, "verified_recovery_receiver", None)
+    account = _stable_id(await verify(refresh=True)) if callable(verify) else None
+    if not account or getattr(connector, "_ling_runtime_active", True) is False:
+        return None, "receiver_unverified"
+    async with session_scope() as db:
+        await _lock_receiver(db, settings.actor_id, instance_id)
+        if not await _active_owner(db, owner_subject_id):
+            return None, "owner_unavailable"
+        if getattr(connector, "_ling_runtime_active", True) is False:
+            return None, "receiver_unverified"
+        key = (settings.actor_id, instance_id)
+        row = await db.get(OneBotRecoveryReceiver, key)
+        accounts_match = row is not None and row.account_digest == _account_digest(account)
+        if row is not None and row.owner_subject_id != owner_subject_id:
+            return None, "binding_not_found"
+        if expected_epoch != (row.epoch if row is not None else 0):
+            return None, "binding_epoch_changed"
+        if row is None:
+            row = OneBotRecoveryReceiver(
+                actor_id=settings.actor_id, instance_id=instance_id,
+                owner_subject_id=owner_subject_id, account_digest=_account_digest(account),
+                epoch=1, updated_at=utcnow(),
+            )
+            db.add(row)
+        elif not accounts_match or rotate_generation:
+            old_route_ids = select(OneBotRecoveryRoute.id).where(
+                OneBotRecoveryRoute.actor_id == settings.actor_id,
+                OneBotRecoveryRoute.instance_id == instance_id,
+                OneBotRecoveryRoute.epoch == row.epoch,
+            )
+            await db.execute(update(OneBotRecoveryInput).where(
+                OneBotRecoveryInput.route_id.in_(old_route_ids),
+                OneBotRecoveryInput.status == "saved",
+            ).values(ciphertext=None, status="discarded", reason="retired_receiver_epoch"))
+            row.account_digest = _account_digest(account)
+            row.epoch += 1
+            row.updated_at = utcnow()
+        await db.flush()
+        return row.epoch, MODE
+
+
+async def _observable(db: AsyncSession, settings: Settings, sender: str, group_id: str) -> bool:
+    policy = await current_access_snapshot(db, settings=settings)
+    return check_access(sender, mode=policy.mode, allow_list=policy.allow_list,
+                        group_id=group_id, allow_groups=policy.allow_groups).observable
+
+
+def _result(status: str, *, accepted: bool = False, **kwargs: Any) -> dict[str, Any]:
+    return {"accepted": accepted, "recovery": MODE, "status": status, **kwargs}
+
+
+async def capture_receiver_epoch(actor_id: str, instance_id: str) -> int | None:
+    async with session_scope() as db:
+        return await db.scalar(select(OneBotRecoveryReceiver.epoch).where(
+            OneBotRecoveryReceiver.actor_id == actor_id,
+            OneBotRecoveryReceiver.instance_id == instance_id,
+        ))
+
+
+async def receive(app: Any, connector: Any, instance_id: str, payload: dict,
+                  envelope: InteractionEnvelope | RecallEvent, *, verified_transport: bool,
+                  connection_epoch: int | None = None) -> dict[str, Any]:
+    """Persist a verified group message or recall: do not enqueue model/tool work."""
+    if not verified_transport:
+        return _result("rejected", reason="transport_unverified")
+    settings = app.state.settings
+    if instance_id not in settings.onebot_recovery_instances:
+        return _result("rejected", reason="recovery_not_enabled")
+    payload_id = _stable_id(payload.get("self_id"))
+    group = _stable_id(payload.get("group_id"))
+    if not payload_id or not group or group_id_from_window_ref(envelope.window_ref) != group:
+        return _result("rejected", reason="source_invalid")
+    recall = isinstance(envelope, RecallEvent)
+    platform_id = _stable_id(payload.get("message_id"), signed=True)
+    if isinstance(envelope, RecallEvent) and (not platform_id or envelope.platform_message_id != platform_id):
+        return _result("rejected", reason="recall_invalid")
+    if not recall and payload.get("message_id") is not None and platform_id is None:
+        return _result("rejected", reason="message_id_invalid")
+    sender = _stable_id(envelope.account_ref) if isinstance(envelope, InteractionEnvelope) else None
+    if not recall and (not sender or sender == payload_id):
+        return _result("rejected", reason="access_denied")
+    # Capture the epoch before any asynchronous API identity probe. If the account
+    # switches away and back in the interim, the event must not cross the fence.
+    try:
+        capture_epoch = await capture_receiver_epoch(settings.actor_id, instance_id)
+    except Exception as exc:
+        logger.warning("OneBot recovery binding read failed type=%s", type(exc).__name__)
+        return _result("not_saved", reason="storage_unavailable")
+    if capture_epoch is None or (connection_epoch is not None and connection_epoch != capture_epoch):
+        return _result("rejected", reason="receiver_not_bound")
+    verify = getattr(connector, "verified_recovery_receiver", None)
+    account = _stable_id(await verify()) if callable(verify) else None
+    if not account:
+        return _result("not_saved", reason="receiver_unverified")
+    if account != payload_id or getattr(connector, "_ling_runtime_active", True) is False:
+        return _result("rejected", reason="receiver_mismatch")
+
+    plain = None
+    if isinstance(envelope, InteractionEnvelope):
+        display = envelope.display_text or "".join(
+            part.text or "" for part in envelope.parts if part.modality == Modality.text
+        )
+        if not display.strip():
+            display = "[附件：此接收模式不提取媒体]" if envelope.media_refs else "[群消息无文字]"
+        if len(display) > _MAX_TEXT:
+            return _result("rejected", reason="message_too_large")
+        # Only normalized display text and sender for permission replay. Do not put
+        # raw payloads, vendor media URLs/tokens or configuration in this envelope.
+        plain = json.dumps({"sender": sender, "body": display}, ensure_ascii=False)
+
+    try:
+        async with session_scope() as db:
+            await _lock_receiver(db, settings.actor_id, instance_id)
+            bound = await db.get(OneBotRecoveryReceiver, (settings.actor_id, instance_id))
+            if (bound is None or bound.epoch != capture_epoch or bound.account_digest != _account_digest(account)
+                    or not await _active_owner(db, bound.owner_subject_id)
+                    or getattr(connector, "_ling_runtime_active", True) is False):
+                return _result("rejected", reason="receiver_not_bound")
+            if sender is not None and not await _observable(db, settings, sender, group):
+                return _result("rejected", reason="access_denied")
+            route = await db.scalar(select(OneBotRecoveryRoute).where(
+                OneBotRecoveryRoute.actor_id == settings.actor_id,
+                OneBotRecoveryRoute.instance_id == instance_id,
+                OneBotRecoveryRoute.epoch == bound.epoch,
+                OneBotRecoveryRoute.group_id == group,
+            ))
+            if route is None:
+                route = OneBotRecoveryRoute(id=new_id("qroute"), actor_id=settings.actor_id,
+                                            instance_id=instance_id, epoch=bound.epoch, group_id=group)
+                db.add(route)
+                await db.flush()
+            prior = await db.scalar(select(OneBotRecoveryInput).where(
+                OneBotRecoveryInput.route_id == route.id,
+                OneBotRecoveryInput.platform_id == platform_id,
+            )) if platform_id is not None else None
+            result = await _record(db, app, route, prior, envelope, account, platform_id, plain)
+        # Only leaving session_scope successfully earns an ACK.
+        return result
+    except Exception as exc:
+        # No raw SQL parameters, provider error, sender, group or body in this log.
+        logger.warning("OneBot recovery could not commit type=%s", type(exc).__name__)
+        return _result("not_saved", reason="storage_unavailable")
+
+
+async def _record(db: AsyncSession, app: Any, route: OneBotRecoveryRoute,
+                  prior: OneBotRecoveryInput | None, envelope: InteractionEnvelope | RecallEvent,
+                  account: str, platform_id: str | None, plain: str | None) -> dict[str, Any]:
+    is_recall = isinstance(envelope, RecallEvent)
+    if prior is not None:
+        if is_recall and prior.status != "withdrawn":
+            prior.status = "withdrawn"
+            prior.reason = "platform_recall"
+            prior.ciphertext = None
+            if prior.message_id is not None:
+                message = await db.get(Message, prior.message_id)
+                if message is not None:
+                    message.text = ""
+                    message.retracted_after_seen = False
+                    message.retracted_at = utcnow()
+        return _result(prior.status, accepted=True, duplicate=True, event_id=prior.id)
+    legacy = False
+    if platform_id is not None and not is_recall:
+        legacy = bool(await db.scalar(select(IdempotencyKey.id).where(
+            IdempotencyKey.scope == f"connector:onebot:{route.instance_id}",
+            IdempotencyKey.key == f"{account}:{platform_id}",
+        )))
+    # A legacy key does not prove a saved message or receipt. Do not replay it or
+    # manufacture a match to legacy history when the source cannot be proven.
+    row = OneBotRecoveryInput(
+        id=new_id("qrecv"), route_id=route.id, platform_id=platform_id,
+        occurred_at=envelope.occurred_at, received_at=utcnow(),
+        status="withdrawn" if is_recall else "legacy_unconfirmed" if legacy else "saved",
+        reason="platform_recall" if is_recall else "legacy_claim_unverified" if legacy else
+        "missing_platform_id" if platform_id is None else None,
+        ciphertext=app.state.secret_box.encrypt(plain) if plain is not None and not legacy else None,
+        mentions_actor=envelope.mentions_actor if isinstance(envelope, InteractionEnvelope) else None,
+    )
+    db.add(row)
+    await db.flush()
+    return _result(row.status, accepted=True, event_id=row.id, stable_id=platform_id is not None)
+
+
+async def _project_one(db: AsyncSession, app: Any, instance_id: str, *,
+                       proved_epoch: int, account_digest: str | None) -> bool:
+    settings = app.state.settings
+    await _lock_receiver(db, settings.actor_id, instance_id)
+    bound = await db.get(OneBotRecoveryReceiver, (settings.actor_id, instance_id))
+    if bound is None or bound.epoch != proved_epoch:
+        return False
+    chosen = (await db.execute(
+        select(OneBotRecoveryInput, OneBotRecoveryRoute)
+        .join(OneBotRecoveryRoute, OneBotRecoveryInput.route_id == OneBotRecoveryRoute.id)
+        .where(OneBotRecoveryRoute.actor_id == settings.actor_id,
+               OneBotRecoveryRoute.instance_id == instance_id, OneBotRecoveryInput.status == "saved")
+        .order_by(OneBotRecoveryInput.ordinal).limit(1)
+    )).first()
+    if chosen is None:
+        return False
+    row, route = chosen
+    if route.epoch != bound.epoch or not await _active_owner(db, bound.owner_subject_id):
+        return _discard(row, "receiver_changed")
+    if row.received_at < utcnow() - _PENDING_TTL:
+        return _discard(row, "retention_elapsed")
+    if account_digest is None or account_digest != bound.account_digest:
+        # Temporary login/config mismatch is not permission to attach old messages.
+        return False
+    if row.ciphertext is None:
+        return _discard(row, "payload_unavailable")
+    try:
+        body = json.loads(app.state.secret_box.decrypt(row.ciphertext))
+        sender, display = body["sender"], body["body"]
+        if not isinstance(sender, str) or not isinstance(display, str):
+            raise ValueError("invalid recovery payload")
+    except Exception:
+        # A rolling key change can be temporary. Do not silently destroy accepted
+        # content before TTL; let the operator restore the old key or wait for expiry.
+        row.reason = "payload_unavailable"
+        return False
+    if not await _observable(db, app.state.settings, sender, route.group_id):
+        return _discard(row, "access_revoked")
+    await _attach_projection(db, settings, bound, route, row, display)
+    return True
+
+
+def _discard(row: OneBotRecoveryInput, reason: str) -> bool:
+    row.status = "discarded"
+    row.reason = reason
+    row.ciphertext = None
+    return True
+
+
+async def _attach_projection(db: AsyncSession, settings: Settings, bound: OneBotRecoveryReceiver,
+                             route: OneBotRecoveryRoute, row: OneBotRecoveryInput, display: str) -> None:
+    window = await db.get(Window, route.window_id, with_for_update=True) if route.window_id else None
+    if window is None or window.archived:
+        window = Window(
+            id=new_id("win"), actor_id=settings.actor_id, persona_id=settings.persona_id,
+            subject_id=bound.owner_subject_id, title=f"QQ 群 {route.group_id} · 仅接收",
+            display_name_override=f"QQ 群 {route.group_id} · 仅接收",
+            channel="onebot", visibility="admin_only", origin_status="unknown",
+            # Deliberately NOT a valid protocol reference. Legacy lookup never finds
+            # this window by group, title or an account generation.
+            connector_window_ref=f"recovery/{route.id}/{row.id}",
+        )
+        db.add(window)
+        await db.flush()
+        route.window_id = window.id
+    # A receive-only message never becomes unseen, a prompt input, or a turn. The
+    # stopped state also excludes it from existing history selection on binary rollback.
+    sequence = await db.scalar(select(Message.sequence).where(Message.window_id == window.id)
+                               .order_by(Message.sequence.desc()).limit(1))
+    message = Message(
+        id=new_id("msg"), window_id=window.id, role="user", state=TurnState.stopped.value,
+        sequence=(sequence or 0) + 1, text=display, recovery_record_only=True,
+        created_at=row.occurred_at or row.received_at,
+    )
+    db.add(message)
+    await db.flush()
+    row.message_id = message.id
+    row.status = "projected"
+    row.ciphertext = None
+    row.reason = "missing_platform_id" if row.platform_id is None else None
+    window.message_count = int(window.message_count or 0) + 1
+    window.last_message_at = row.received_at
+    window.updated_at = utcnow()
+
+
+async def drain(app: Any, *, max_per_instance: int = 16,
+                instance_only: str | None = None, only_epoch: int | None = None) -> int:
+    """Atomic bounded projection: no abandoned claim, and no network operation."""
+    count = 0
+    settings = app.state.settings
+    for instance_id in sorted(settings.onebot_recovery_instances):
+        if instance_only is not None and instance_id != instance_only:
+            continue
+        async with session_scope() as db:
+            pending_epoch = await db.scalar(select(OneBotRecoveryReceiver.epoch)
+                .join(OneBotRecoveryRoute,
+                      (OneBotRecoveryRoute.actor_id == OneBotRecoveryReceiver.actor_id)
+                      & (OneBotRecoveryRoute.instance_id == OneBotRecoveryReceiver.instance_id))
+                .join(OneBotRecoveryInput, OneBotRecoveryInput.route_id == OneBotRecoveryRoute.id)
+                .where(OneBotRecoveryReceiver.actor_id == settings.actor_id,
+                       OneBotRecoveryReceiver.instance_id == instance_id,
+                       OneBotRecoveryInput.status == "saved").limit(1))
+        if pending_epoch is None or (only_epoch is not None and pending_epoch != only_epoch):
+            continue
+        connector = connector_for_instance(app, "onebot", instance_id)
+        verify = getattr(connector, "verified_recovery_receiver", None)
+        account = _stable_id(await verify()) if callable(verify) else None
+        if connector is None or getattr(connector, "_ling_runtime_active", True) is False:
+            account = None
+        for _ in range(max_per_instance):
+            if connector is not None and getattr(connector, "_ling_runtime_active", True) is False:
+                break
+            async with session_scope() as db:
+                if not await _project_one(
+                    db, app, instance_id, proved_epoch=pending_epoch,
+                    account_digest=_account_digest(account) if account else None,
+                ):
+                    break
+            count += 1
+    return count
+
+
+async def worker_loop(app: Any) -> None:
+    while True:
+        try:
+            count = await drain(app)
+        except Exception as exc:
+            logger.warning("OneBot recovery projection paused type=%s", type(exc).__name__)
+            count = 0
+        await asyncio.sleep(0.2 if count else 1.0)

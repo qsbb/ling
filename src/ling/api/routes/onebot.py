@@ -12,12 +12,21 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
+from sqlalchemy import select
 
-from ling.api.deps import CurrentAuth
+from ling.api.deps import CurrentAuth, DbSession
 from ling.api.errors import LingError
+from ling.api.guards import OwnerAuth, OwnerWrite
 from ling.contracts.v1 import ErrorCode
+from ling.infra.models import (
+    Message,
+    OneBotRecoveryInput,
+    OneBotRecoveryReceiver,
+    OneBotRecoveryRoute,
+)
 
 logger = logging.getLogger("ling.api.onebot")
 
@@ -76,14 +85,79 @@ async def onebot_events(request: Request, instance_id: str = "default") -> JSONR
     # 决策、投递），分成几份实现迟早有一条忘了某个检查，而且是静默的。
     from ling.kernel.inbound_intake import process_inbound_payload
 
-    return JSONResponse(
-        await process_inbound_payload(
-            request.app,
-            connector,
-            payload,
-            trusted_instance_key=("onebot", instance_id),
-        )
+    result = await process_inbound_payload(
+        request.app, connector, payload, trusted_instance_key=("onebot", instance_id),
+        recovery_transport_verified=bool(getattr(connector, "recovery_http_signed", False)),
     )
+    # Existing legacy webhook behavior is untouched. For the opted-in branch, do
+    # not pretend storage failure was acknowledged; NapCat replay is not assumed.
+    status = 503 if result.get("status") == "not_saved" and result.get("recovery") else 200
+    return JSONResponse(result, status_code=status)
+
+
+class RecoveryEpochBody(BaseModel):
+    expected_epoch: int = Field(ge=0)
+
+
+class BindRecoveryBody(RecoveryEpochBody):
+    rotate_generation: bool = False
+
+
+@router.put("/instances/{instance_id}/recovery/binding")
+async def bind_recovery(instance_id: str, body: BindRecoveryBody, request: Request,
+                        auth: OwnerWrite) -> dict:
+    from ling.kernel.onebot_recovery import bind_receiver
+
+    epoch, result = await bind_receiver(
+        request.app, _connector(request, instance_id), instance_id,
+        owner_subject_id=auth.user.subject_id, expected_epoch=body.expected_epoch,
+        rotate_generation=body.rotate_generation,
+    )
+    if epoch is None:
+        raise LingError(ErrorCode.conflict, "接收来源未绑定或已经变化", status_code=409, detail=result)
+    return {"mode": result, "epoch": epoch, "replies_enabled": False}
+
+
+@router.post("/instances/{instance_id}/recovery/replay")
+async def replay_recovery(instance_id: str, body: RecoveryEpochBody, request: Request,
+                          auth: OwnerWrite, session: DbSession) -> dict:
+    """Reproject saved records only. This endpoint never accepts transcript bodies."""
+    from ling.kernel.onebot_recovery import drain
+
+    key = (request.app.state.settings.actor_id, instance_id)
+    binding = await session.get(OneBotRecoveryReceiver, key)
+    if binding is None or binding.owner_subject_id != auth.user.subject_id:
+        raise LingError(ErrorCode.not_found, "找不到接收来源", status_code=404)
+    if binding.epoch != body.expected_epoch:
+        raise LingError(ErrorCode.conflict, "接收来源已经变化", status_code=409)
+    handled = await drain(request.app, instance_only=instance_id, only_epoch=binding.epoch)
+    return {"mode": "receive_only", "handled": handled, "replies_enabled": False}
+
+
+@router.get("/instances/{instance_id}/recovery")
+async def recovery_status(instance_id: str, request: Request, auth: OwnerAuth,
+                          session: DbSession, limit: int = Query(50, ge=1, le=100)) -> dict:
+    actor_id = request.app.state.settings.actor_id
+    binding = await session.get(OneBotRecoveryReceiver, (actor_id, instance_id))
+    if binding is not None and binding.owner_subject_id != auth.user.subject_id:
+        raise LingError(ErrorCode.not_found, "找不到接收来源", status_code=404)
+    query = (select(OneBotRecoveryInput, OneBotRecoveryRoute, Message.window_id)
+             .select_from(OneBotRecoveryInput)
+             .join(OneBotRecoveryRoute, OneBotRecoveryRoute.id == OneBotRecoveryInput.route_id)
+             .outerjoin(Message, Message.id == OneBotRecoveryInput.message_id)
+             .where(OneBotRecoveryRoute.actor_id == actor_id, OneBotRecoveryRoute.instance_id == instance_id)
+             .order_by(OneBotRecoveryInput.ordinal.desc()).limit(limit))
+    rows = (await session.execute(query)).all() if binding is not None else []
+    return {
+        "enabled": instance_id in request.app.state.settings.onebot_recovery_instances,
+        "mode": "receive_only", "replies_enabled": False, "epoch": binding.epoch if binding else 0,
+        "events": [{
+            "event_id": event.id, "epoch": route.epoch, "state": event.status, "reason": event.reason,
+            "at_self": event.mentions_actor, "received_at": event.received_at.isoformat(),
+            "message_id": event.message_id, "window_id": window_id,
+            "stable_id": event.platform_id is not None,
+        } for event, route, window_id in rows],
+    }
 
 
 @router.get("/instances/{instance_id}/health")

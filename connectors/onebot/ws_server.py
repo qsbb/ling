@@ -96,7 +96,8 @@ class OneBotWsServer:
 
     # ------------------------------------------------------------ 单条消息
 
-    async def handle_raw(self, raw: str | bytes) -> dict | None:
+    async def handle_raw(self, raw: str | bytes, *, recovery_transport_verified: bool = False,
+                         recovery_connection_epoch: int | None = None) -> dict | None:
         """解析一条原始帧并处理。坏帧只丢一条，不断连接。"""
         try:
             payload = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
@@ -117,6 +118,8 @@ class OneBotWsServer:
                 self._connector,
                 payload,
                 trusted_instance_key=self._trusted_instance_key,
+                recovery_transport_verified=recovery_transport_verified,
+                recovery_connection_epoch=recovery_connection_epoch,
             )
         except Exception as exc:  # noqa: BLE001 - 单条失败不能断连接
             logger.exception("WS 入站处理失败（连接保持）")
@@ -129,7 +132,7 @@ class OneBotWsServer:
         # 消息处理成功时**什么日志都没有**——我一直在 grep 一个不存在的行，
         # 于是把"已经通了"误判成"帧根本没到"。心跳（meta_event）刷屏的时候
         # 尤其容易看不出来。
-        if post_type == "message":
+        if post_type == "message" and not result.get("recovery"):
             logger.info(
                 "WS 入站消息：user=%s group=%s → %s（%s）",
                 payload.get("user_id"),
@@ -151,11 +154,29 @@ class OneBotWsServer:
             await ws.close(code=1008, reason="unauthorized")
             return
 
+        matches = getattr(self._connector, "recovery_header_matches", None)
+        headers_ci = {str(k).lower(): v for k, v in headers.items()}
+        recovery_verified = bool(self.token and callable(matches) and matches(headers_ci.get("x-self-id")))
+        recovery_epoch = None
+        state = getattr(self._app, "state", None)
+        settings = getattr(state, "settings", None)
+        trusted = self._trusted_instance_key
+        if (recovery_verified and trusted and settings is not None
+                and trusted[1] in getattr(settings, "onebot_recovery_instances", ())):
+            from ling.kernel.onebot_recovery import capture_receiver_epoch
+
+            try:
+                recovery_epoch = await capture_receiver_epoch(settings.actor_id, trusted[1])
+            except Exception as exc:
+                logger.warning("OneBot recovery WS generation unavailable type=%s", type(exc).__name__)
         self.clients += 1
         logger.info("NapCat 已连入 OneBot WS 服务端（当前 %d 个连接）", self.clients)
         try:
             async for raw in ws:
-                await self.handle_raw(raw)
+                await self.handle_raw(
+                    raw, recovery_transport_verified=recovery_verified and recovery_epoch is not None,
+                    recovery_connection_epoch=recovery_epoch,
+                )
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - 单个连接出错不影响其它

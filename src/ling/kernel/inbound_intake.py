@@ -233,6 +233,8 @@ async def _publish_processing(
 async def process_inbound_payload(app: object, connector: ChannelConnector, payload: dict,
                                   *,
                                   trusted_instance_key: tuple[str, str] | None = None,
+                                  recovery_transport_verified: bool = False,
+                                  recovery_connection_epoch: int | None = None,
                                   _asr_resume: tuple | None = None,
                                   _ticket_resume: tuple | None = None) -> dict:
     """处理一条已经解析好的平台事件（字典）。
@@ -253,9 +255,24 @@ async def process_inbound_payload(app: object, connector: ChannelConnector, payl
     # （`_ticket_resume`，见 `kernel/attention_tickets_runtime`）。续跑的事件在
     # 第一次收到时已经认领过，这里不再认领、不再补昵称、失败也不撤回认领。
     _resume = _asr_resume or _ticket_resume
+    from ling.kernel.onebot_recovery import applies, receive
+
+    recovery = trusted_instance_key is not None and applies(
+        app.state.settings, connector, trusted_instance_key, payload,  # type: ignore[attr-defined]
+    )
     try:
-        envelope = _resume[0] if _resume else connector.normalize_inbound(payload)  # type: ignore[attr-defined]
+        if recovery:
+            normalizer = getattr(connector, "normalize_recovery", None)
+            if not recovery_transport_verified or not callable(normalizer) or _resume:
+                return {"accepted": False, "recovery": "receive_only", "status": "rejected",
+                        "reason": "transport_unverified"}
+            envelope = normalizer(payload)
+        else:
+            envelope = _resume[0] if _resume else connector.normalize_inbound(payload)  # type: ignore[attr-defined]
     except ChannelError as exc:
+        if recovery:
+            return {"accepted": False, "recovery": "receive_only", "status": "rejected",
+                    "reason": "invalid_event"}
         from ling.ports.channel import ChannelErrorKind
 
         # ``ignored`` 是"按设计静默丢弃"（心跳等），**不记日志**：
@@ -265,6 +282,9 @@ async def process_inbound_payload(app: object, connector: ChannelConnector, payl
             logger.info("忽略事件: %s", exc.message)
         return {"accepted": False, "reason": exc.message}
     except ValueError as exc:
+        if recovery:
+            return {"accepted": False, "recovery": "receive_only", "status": "rejected",
+                    "reason": "invalid_event"}
         # 契约校验失败（典型：媒体引用带了 ``file:``/``data:`` 这类危险协议）。
         #
         # 这是**外部输入**的问题，不是本进程的故障。必须在这里收成
@@ -281,6 +301,16 @@ async def process_inbound_payload(app: object, connector: ChannelConnector, payl
             detail = f"{loc}: {first.get('msg', '')}" if loc else str(first.get("msg", ""))
         logger.warning("入站事件未通过契约校验（已丢弃）: %s", detail)
         return {"accepted": False, "reason": "事件格式不合法"}
+
+    if recovery and trusted_instance_key is not None:
+        from ling.contracts.v1 import InteractionEnvelope, RecallEvent
+
+        if _resume or not isinstance(envelope, (InteractionEnvelope, RecallEvent)):
+            return {"accepted": False, "reason": "recovery_not_live"}
+        return await receive(
+            app, connector, trusted_instance_key[1], payload, envelope,
+            verified_transport=recovery_transport_verified, connection_epoch=recovery_connection_epoch,
+        )
 
     # **撤回通知不是一条消息**：它有自己的类型，走自己的处理路径。
     # 放在白名单/去重/决策之前一点点，但仍然走完整的去重与日志——

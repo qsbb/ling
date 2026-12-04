@@ -869,6 +869,8 @@ async def send_transcribed_turn(
     # 配置可能刚被另一个副本改过：按修订号懒刷新密钥，
     # 否则本进程会继续用旧密钥，表现为"有时能聊有时不能"。
     window = await conversation.get_window(session_id, subject_id=auth.user.subject_id)
+    if window.onebot_receive_only:
+        raise LingError(ErrorCode.conflict, "QQ 收信恢复会话只读，不会回复", status_code=409)
     text = body.text.strip()
     if not text:
         raise LingError(ErrorCode.invalid_request, "消息不能为空", status_code=422)

@@ -100,7 +100,7 @@ def visible_to_model(*, group_sources: Collection[str] = ()) -> ColumnElement[bo
     三处各写一遍必然漂——而漂的后果是某一条路径把撤回的消息又捞回去，
     而且**只在特定入口**出现，最难查。
     """
-    return Message.memory_hidden_at.is_(None) & context_sources_available(
+    return Message.recovery_record_only.is_(False) & Message.memory_hidden_at.is_(None) & context_sources_available(
         Message, group_sources=group_sources,
     ) & or_(
         Message.retracted_at.is_(None),
@@ -659,6 +659,7 @@ class ConversationService:
             updated_at=_as_utc(window.updated_at),
             message_count=window.message_count or 0,
             archived=bool(window.archived),
+            receive_only=window.onebot_receive_only,
             display_name=window.display_name_override or display_name,
             channel=channel,
             peer_id=peer_id,

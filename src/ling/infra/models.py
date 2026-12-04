@@ -335,6 +335,11 @@ class Window(Base, TimestampMixin):
         return str(self.title or "")
 
     @property
+    def onebot_receive_only(self) -> bool:
+        return (self.channel == "onebot" and self.visibility == "admin_only"
+                and (self.connector_window_ref or "").startswith("recovery/"))
+
+    @property
     def trusted_instance_key(self) -> tuple[str, str] | None:
         """只返回已持久化的可信实例身份。"""
         if self.origin_status == "known" and self.origin_scope and self.origin_instance_id:
@@ -546,6 +551,7 @@ class Message(Base):
         String(64), nullable=True, index=True
     )
     text: Mapped[str] = mapped_column(Text, default="")
+    recovery_record_only: Mapped[bool] = mapped_column(Boolean, default=False, server_default=sa.false())
     output_modality: Mapped[str] = mapped_column(String(16), default="text", server_default="text")
     audio_asset_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     speech_state: Mapped[str] = mapped_column(String(24), default="none", server_default="none")
@@ -3971,3 +3977,65 @@ class InboundDiagnostic(Base):
     asr_id: Mapped[str | None] = mapped_column(String(64))
     phases: Mapped[list[dict[str, Any]]] = mapped_column(JSON)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class OneBotRecoveryReceiver(Base):
+    """Current owner-confirmed receiver for an opted-in actor/instance."""
+
+    __tablename__ = "onebot_recovery_receivers"
+    actor_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    instance_id: Mapped[str] = mapped_column(String(16), primary_key=True)
+    owner_subject_id: Mapped[str] = mapped_column(ForeignKey("subjects.id", ondelete="RESTRICT"))
+    account_digest: Mapped[str] = mapped_column(String(64))
+    epoch: Mapped[int] = mapped_column(BigInteger)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class OneBotRecoveryRoute(Base):
+    """An isolated receive-only window, never inferred from a historic title."""
+
+    __tablename__ = "onebot_recovery_routes"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["actor_id", "instance_id"],
+            ["onebot_recovery_receivers.actor_id", "onebot_recovery_receivers.instance_id"],
+            ondelete="RESTRICT",
+        ),
+        UniqueConstraint("actor_id", "instance_id", "epoch", "group_id",
+                         name="uq_onebot_recovery_route"),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    actor_id: Mapped[str] = mapped_column(String(64))
+    instance_id: Mapped[str] = mapped_column(String(16))
+    epoch: Mapped[int] = mapped_column(BigInteger)
+    group_id: Mapped[str] = mapped_column(String(32))
+    window_id: Mapped[str | None] = mapped_column(
+        ForeignKey("windows.id", ondelete="SET NULL"), unique=True
+    )
+
+
+class OneBotRecoveryInput(Base):
+    """Committed receipt with short-lived encrypted input and durable tombstone."""
+
+    __tablename__ = "onebot_recovery_inputs"
+    __table_args__ = (
+        UniqueConstraint("route_id", "platform_id", name="uq_onebot_recovery_platform"),
+        Index("ix_onebot_recovery_pending", "route_id", "ordinal",
+              postgresql_where=text("status = 'saved'")),
+    )
+    ordinal: Mapped[int] = mapped_column(BigInteger, sa.Identity(), primary_key=True)
+    id: Mapped[str] = mapped_column(String(64), unique=True)
+    route_id: Mapped[str] = mapped_column(
+        ForeignKey("onebot_recovery_routes.id", ondelete="RESTRICT")
+    )
+    # PostgreSQL permits multiple NULLs so unkeyed messages are honestly independent.
+    platform_id: Mapped[str | None] = mapped_column(String(128))
+    occurred_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    status: Mapped[str] = mapped_column(String(24))
+    ciphertext: Mapped[str | None] = mapped_column(Text)
+    message_id: Mapped[str | None] = mapped_column(
+        ForeignKey("messages.id", ondelete="SET NULL"), unique=True
+    )
+    mentions_actor: Mapped[bool | None] = mapped_column(Boolean)
+    reason: Mapped[str | None] = mapped_column(String(40))
