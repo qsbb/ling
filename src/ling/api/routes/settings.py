@@ -192,6 +192,7 @@ class DialoguePolicyIn(BaseModel):
     proactive_daily_limit: int | None = Field(default=None, ge=0, le=20)
     quiet_start_minute: int | None = Field(default=None, ge=0, le=1439)
     quiet_end_minute: int | None = Field(default=None, ge=0, le=1439)
+    direct_inbound_debug: bool | None = None
     # 自主度开关：她能否自己决定不回
     private_may_stay_silent: bool | None = None
     group_mention_requires_reply: bool | None = None
@@ -450,6 +451,7 @@ async def get_config(auth: CurrentAuth, config: ConfigDep) -> dict:
             "max_live_plans": effective.life.max_live_plans,
         },
         "dialogue": {
+            "direct_inbound_debug": effective.dialogue.direct_inbound_debug,
             "group_turn_budget": effective.dialogue.group_turn_budget,
             "proactive_daily_limit": effective.dialogue.proactive_daily_limit,
             "quiet_start_minute": effective.dialogue.quiet_start_minute,

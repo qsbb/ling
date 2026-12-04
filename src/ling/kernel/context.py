@@ -647,9 +647,11 @@ class ContextCompiler:
         # 对方分享的 B 站视频她看到了什么（带来源标注、按不可信外部文本处理）。
         shared_media_note: str = "",
         focus_only: bool = False,
+        direct_inbound_debug: bool = False,
     ) -> None:
         self._session = session
         self._focus_only = focus_only
+        self._direct_inbound_debug = direct_inbound_debug
         self._channel_capabilities = channel_capabilities
         self._group_history = group_history
         self._voice_help = voice_help
@@ -1471,36 +1473,37 @@ class ContextCompiler:
         # 聚合走 kernel/self_view，避免每个调用点自己发明过滤规则。
         # Ordinary streaming/retained turns have no disclosure delivery guard.
         # Do not derive reconciliation warnings from private calendar material.
-        try:
-            from ling.kernel.self_view import SelfViewBuilder
+        if not self._direct_inbound_debug:
+            try:
+                from ling.kernel.self_view import SelfViewBuilder
 
-            self_view = await SelfViewBuilder(
-                self._session,
-                actor_id=self._actor_id,
-                subject_id=subject_id,
-                window_id=window_id,
-                sealed=snapshot.mode.value == "sealed",
-                is_group=bool(getattr(snapshot, "is_group", False)),
-            ).build()
-            self_view = self_view.for_ordinary_turn()
-            rendered = self_view.render(budget_chars=DEFAULT_BUDGETS["self_state"])
-            if rendered:
-                contributions.append(
-                    ContextContribution(
-                        lane="self_state",
-                        text=rendered,
-                        origin=Origin.simulated,
-                        visibility=Visibility.actor_private,
-                        token_budget=DEFAULT_BUDGETS["self_state"],
+                self_view = await SelfViewBuilder(
+                    self._session,
+                    actor_id=self._actor_id,
+                    subject_id=subject_id,
+                    window_id=window_id,
+                    sealed=snapshot.mode.value == "sealed",
+                    is_group=bool(getattr(snapshot, "is_group", False)),
+                ).build()
+                self_view = self_view.for_ordinary_turn()
+                rendered = self_view.render(budget_chars=DEFAULT_BUDGETS["self_state"])
+                if rendered:
+                    contributions.append(
+                        ContextContribution(
+                            lane="self_state",
+                            text=rendered,
+                            origin=Origin.simulated,
+                            visibility=Visibility.actor_private,
+                            token_budget=DEFAULT_BUDGETS["self_state"],
+                        )
                     )
-                )
-            compiled_meta["self_view_sources"] = self_view.sources()
-            if self_view.dropped:
-                compiled_meta["self_view_dropped"] = [
-                    f"{name}:{why}" for name, why in self_view.dropped
-                ]
-        except Exception as exc:  # noqa: BLE001 - 自我投影失败不阻断对话
-            compiled_meta["self_view_error"] = type(exc).__name__
+                compiled_meta["self_view_sources"] = self_view.sources()
+                if self_view.dropped:
+                    compiled_meta["self_view_dropped"] = [
+                        f"{name}:{why}" for name, why in self_view.dropped
+                    ]
+            except Exception as exc:  # noqa: BLE001 - 自我投影失败不阻断对话
+                compiled_meta["self_view_error"] = type(exc).__name__
 
         from ling.domains.relationship.preferences import (
             blocks_topic,
@@ -1952,13 +1955,21 @@ class ContextCompiler:
         #
         # 现在两处读同一个判据：给她的选项就是真的能执行的选项。
         onebot_target = None
-        if channel == "onebot" and not is_group and user_text.strip():
+        if not self._direct_inbound_debug and channel == "onebot" and not is_group and user_text.strip():
             from ling.kernel.onebot_deferred import current_onebot_target
 
             onebot_target = await current_onebot_target(
                 self._session, window_id=window_id, subject_id=subject_id,
             )
-        if defer_available(turn_env) or onebot_target is not None:
+        if self._direct_inbound_debug:
+            contributions.append(ContextContribution(
+                lane="capabilities",
+                text="请直接回应本轮消息。不要因为虚拟作息、忙碌或精力推迟、拒绝回复，也不要输出沉默或延后标记。",
+                origin=Origin.verified_source,
+                visibility=Visibility.subject_private,
+                token_budget=DEFAULT_BUDGETS["capabilities"],
+            ))
+        elif defer_available(turn_env) or onebot_target is not None:
             contributions.append(
                 ContextContribution(
                     lane="capabilities",

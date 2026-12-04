@@ -53,6 +53,7 @@ from ling.infra.models import IdempotencyKey, Message, Operation, Turn, Window
 from ling.infra.security import new_id
 from ling.kernel.autonomy import (
     AutonomyTurnService,
+    GroupTargetSignals,
     _looks_urgent,
     make_persona_reader,
     make_situation_reader,
@@ -475,6 +476,7 @@ class InboundBridge:
         self._router = router
         # 配置读失败时的兜底。默认延后——见 _defer_group_attention 的说明。
         self._group_attention_deferred = True
+        self.direct_inbound_debug = False
         self._secret_box = secret_box
         self._test_mode_default = test_mode_default
         self._group_mention_on_reply = group_mention_on_reply
@@ -625,6 +627,7 @@ class InboundBridge:
                 await self._session.flush()
 
         self._runtime_snapshot = runtime_snapshot
+        self.direct_inbound_debug = ticket is None and runtime_snapshot.config.dialogue.direct_inbound_debug
         self._persona_id = runtime_snapshot.persona
         has_new_audio = resume_message_id is None and any(
             part.modality.value == "audio" for part in envelope.parts
@@ -680,7 +683,14 @@ class InboundBridge:
 
         # 「是不是冲她说的」要在"有没有可读文本"**之前**算：
         # 只有 @ 没有正文是真实场景，先按"没文本"拒掉就永远等不到补充。
-        addressed = self._is_addressed(
+        # OneBot only sets display_text when a protocol @ names an individual.
+        # Keep that evidence on resumed voice messages, where the raw event is gone.
+        debug_target_is_other = (
+            self.direct_inbound_debug and is_group and window.channel == "onebot"
+            and envelope.display_text is not None
+            and not (envelope.mentions_actor or replied_to_actor)
+        )
+        addressed = not debug_target_is_other and self._is_addressed(
             envelope,
             text,
             channel_mentioned=envelope.mentions_actor,
@@ -858,7 +868,10 @@ class InboundBridge:
 
         # 群里被 @ 但**没有正文**：等对方补一句。
         # QQ 里「先 @ 再发正文」很常见，立刻决策只能看到孤零零一个 @。
-        if is_group and addressed and not observe and not text.strip() and not media_ids:
+        bare_mention = is_group and addressed and not observe and not text.strip() and not media_ids
+        if bare_mention and self.direct_inbound_debug:
+            text = readable = "（对方点名叫你，尚未说明来意。）"
+        elif bare_mention:
             from ling.domains.attention.service import GroupAttentionScheduler
 
             conversation = ConversationService(
@@ -937,7 +950,7 @@ class InboundBridge:
 
             if focused_mode(self._settings, window) != "off" and await self._defer_group_attention():
                 focused_group = not await self._names_actor(window, text)
-        if onebot and not observe and command is None and not focused_group:
+        if onebot and not observe and command is None and not (focused_group or debug_target_is_other):
             # Bridge only from the actual speaker's latest message. Reversed-wake and
             # attention merges may include text from earlier messages.
             current_text = "".join(part.text or "" for part in envelope.parts if part.modality.value == "text")
@@ -978,7 +991,9 @@ class InboundBridge:
                 )
                 # Unconfigured groups keep their existing policy for ordinary chatter.
                 # Matching vocabulary, interest and repetition can still create a plan.
-                if interest.reason not in {"directly_addressed", "quiet_hours", "group_budget_exceeded"}:
+                if not self.direct_inbound_debug and interest.reason not in {
+                    "directly_addressed", "quiet_hours", "group_budget_exceeded",
+                }:
                     from ling.domains.attention.service import GroupAttentionScheduler
                     from ling.kernel.cadence import GroupInterestPlan
 
@@ -990,6 +1005,8 @@ class InboundBridge:
                     if await self._session.get(GroupCultureSettings, group_id) is None:
                         record_group_interest(interest, window_id=window.id)
                         interest = None
+            if self.direct_inbound_debug and interest is not None and interest.action == "defer_and_watch":
+                interest = None
             if (
                 interest is not None and not interest.respond
                 and not (_looks_urgent(text) and interest.reason not in {"quiet_hours", "group_budget_exceeded"})
@@ -1099,6 +1116,7 @@ class InboundBridge:
             window, text, subject_id, is_group,
             channel_mentioned=envelope.mentions_actor,
             replied_to_actor=replied_to_actor or (addressed and not envelope.mentions_actor),
+            debug_target_is_other=debug_target_is_other,
             **({"interest_reply": True} if interest and interest.reason == "topic_interest" else {}),
             attention_note=ticket.note if ticket is not None else "",
         )
@@ -1216,6 +1234,7 @@ class InboundBridge:
                 "is_group": is_group,
                 "source": "connector",
                 "config_revision": effective.revision,
+                "direct_inbound_debug": self.direct_inbound_debug,
             },
         )
         self.diagnostic_turn_id = turn.id
@@ -1312,6 +1331,11 @@ class InboundBridge:
 
         # 5) 跑轮次，收集最终文本
         self.diagnostic_stage = "generation"
+        if self.direct_inbound_debug and not control_reply:
+            emit_event(
+                logger, logging.INFO, event_name="direct_inbound_generation_started",
+                message="调试模式开始生成", attributes={"turn_id": turn.id},
+            )
         turn_result = TurnResult(text=control_reply, state="completed") if control_reply else await self._run_turn(
             window_id=window.id,
             subject_id=subject_id,
@@ -2344,6 +2368,7 @@ class InboundBridge:
         """
         if (
             not self._attention_tickets
+            or self.direct_inbound_debug
             or is_group
             or self._observe_only
             or command is not None
@@ -2520,6 +2545,8 @@ class InboundBridge:
 
         宁可少说一句，也不要在"她本来没在看"的时候突然插话。
         """
+        if self.direct_inbound_debug:
+            return False
         if not self._group_attention_deferred:
             return True
         if self._runtime_snapshot is not None:
@@ -2665,10 +2692,13 @@ class InboundBridge:
         channel_mentioned: bool = False,
         replied_to_actor: bool = False,
         interest_reply: bool = False,
+        debug_target_is_other: bool = False,
         # 票据续跑时她看到这些消息的处境（见 `TicketResume.note`）。
         attention_note: str = "",
     ):  # noqa: ANN202
         is_question, text_mentioned, explicitly_asked = classify_text(text)
+        if debug_target_is_other:
+            text_mentioned = explicitly_asked = False
         mentioned = channel_mentioned or text_mentioned or replied_to_actor
         recent = await self._recent_actor_turns(window.id)
         budget = DecisionContext.group_turn_budget
@@ -2731,6 +2761,8 @@ class InboundBridge:
             window_id=window.id,
             speaker_id=subject_id,
             is_bot_speaker=False,
+            group_target_signals=GroupTargetSignals(mentions_other_name=True) if debug_target_is_other else None,
+            direct_inbound_debug=self.direct_inbound_debug,
         )
 
     async def _recent_actor_turns(self, window_id: str) -> int:
@@ -2855,6 +2887,7 @@ class InboundBridge:
             **({"user_sent_voice": True} if user_sent_voice else {}),
             **({"attention_note": attention_note} if attention_note else {}),
             **({"shared_media_note": shared_media_note} if shared_media_note else {}),
+            **({"direct_inbound_debug": True} if self.direct_inbound_debug else {}),
         )
         reply_text = ""
         partial_text = ""
@@ -3089,6 +3122,8 @@ class InboundBridge:
                     **cast(Any, {"reply_target": reply_target} if reply_target else {}),
                 )
                 await self._session.commit()
+                if delivered and self.direct_inbound_debug:
+                    self._log_first_debug_delivery(turn_id)
                 return ReplyDelivery(
                     parts_sent=int(delivered),
                     parts_total=1,
@@ -3146,7 +3181,7 @@ class InboundBridge:
             }
             async with gate.lock:
                 # 节奏与令牌桶都在锁内：同一窗口的两个轮次不会交错发送。
-                await gate.pace(first=attempted == 0)
+                await gate.pace(first=self.direct_inbound_debug or attempted == 0)
                 if not await delivery_allowed():
                     break
                 outcome = await service.deliver(
@@ -3209,6 +3244,8 @@ class InboundBridge:
                     )
                     await self._session.commit()
                     if outcome.state is OperationState.succeeded:
+                        if sent == 0 and self.direct_inbound_debug:
+                            self._log_first_debug_delivery(turn_id)
                         sent += 1
                         continue
                 uncertain = outcome.state is OperationState.uncertain
@@ -3235,6 +3272,8 @@ class InboundBridge:
                     },
                 )
                 break
+            if sent == 0 and self.direct_inbound_debug:
+                self._log_first_debug_delivery(turn_id)
             sent += 1
 
         if sent < len(parts):
@@ -3285,6 +3324,13 @@ class InboundBridge:
 
         return ReplyDelivery(parts_sent=sent, parts_total=len(parts), uncertain=uncertain)
 
+    @staticmethod
+    def _log_first_debug_delivery(turn_id: str | None) -> None:
+        emit_event(
+            logger, logging.INFO, event_name="direct_inbound_first_part_confirmed",
+            message="调试模式首段获渠道确认", attributes={"turn_id": turn_id},
+        )
+
     async def _deliver_sticker(
         self,
         *,
@@ -3320,7 +3366,7 @@ class InboundBridge:
             # 冷却判定、发送、冷却记账必须在**同一把窗口发送锁**里完成：锁外判定的话，
             # 同一窗口并发的两轮会都看到"不在冷却"，再先后拿锁各发一张。
             async with gate.lock:  # type: ignore[attr-defined]
-                await gate.pace(first=first)  # type: ignore[attr-defined]
+                await gate.pace(first=self.direct_inbound_debug or first)  # type: ignore[attr-defined]
                 if not await delivery_allowed():  # type: ignore[operator]
                     return unavailable
                 previous = await self._sticker_operation(plan_id) if first and plan_id else None
