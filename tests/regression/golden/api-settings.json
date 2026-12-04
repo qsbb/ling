@@ -137,6 +137,7 @@
   "settingsConfig": {
     "body": {
       "dialogue": {
+        "direct_inbound_debug": "boolean",
         "group_attention_deferred": "boolean",
         "group_mention_requires_reply": "boolean",
         "group_reply_delivery_enabled": "boolean",
