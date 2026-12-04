@@ -445,8 +445,17 @@ asyncio.run(main())
 
 
 async def test_detached_archive_requires_current_actor_and_owner_even_with_switch_off(logged_in: TestEnv) -> None:
+    from types import SimpleNamespace
+    from typing import cast
+
+    from fastapi import Request
+
+    from ling.api.deps import AuthContext
+    from ling.api.routes.chat import SendTurnBody, send_transcribed_turn
+    from ling.contracts.errors import LingError
     from ling.domains.identity.service import IdentityService
     from ling.infra.models import User
+    from ling.settings.service import ConfigService
 
     env = logged_in
     marker = "sealed synthetic archive marker 714"
@@ -481,6 +490,19 @@ async def test_detached_archive_requires_current_actor_and_owner_even_with_switc
         assert (await env.client.patch(window, json={"title": "local archive label"})).status_code == 200
         assert (await env.client.post(window + "/turns",
                                       json={"text": "no", "client_turn_id": "no"})).status_code == 409
+        # The stock Web transcription worker supplies this exact subject-only
+        # context. It has no owner role even when the subject is the bound owner.
+        async with session_scope() as db:
+            request = Request({"type": "http", "app": env.app, "path": "/v1/asr/internal", "headers": []})
+            auth = cast(AuthContext, SimpleNamespace(user=SimpleNamespace(subject_id=env.subject_id)))
+            with pytest.raises(LingError) as blocked:
+                await send_transcribed_turn(
+                    event["window_id"], SendTurnBody(client_turn_id="asr:fixture", text="no archive write"),
+                    request, auth, ConversationService(db, actor_id=env.settings.actor_id),
+                    env.app.state.router, ConfigService(db, env.app.state.secret_box), env.settings,
+                )
+            assert blocked.value.status_code == 404
+            assert not await db.scalar(select(Turn.id).where(Turn.window_id == event["window_id"]))
         assert (await env.client.post(f"/v1/turns/{event['message_id']}/retry")).status_code == 404
         for memory in ("/v1/memory", "/v1/memory/graph"):
             response = await env.client.get(memory)

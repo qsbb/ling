@@ -185,6 +185,8 @@ async def test_send_uses_recognized_phrase_in_chat_http_and_is_idempotent(
     async with session_scope() as session:
         turns = list((await session.scalars(select(Turn).where(Turn.window_id == window))).all())
     assert len(turns) == 1
+    assert turns[0].client_turn_id == f"asr:{created['job_id']}"
+    assert user_rows[0].turn_id == turns[0].id
     assert recognition.calls == 1
     assert state["result"]["audio"][0]["confidence"] is None
 
