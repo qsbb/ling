@@ -8,7 +8,7 @@ import json
 import logging
 from collections.abc import Mapping
 from datetime import timedelta
-from typing import Any
+from typing import Any, Literal
 
 from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
@@ -54,13 +54,89 @@ async def require_archive_acl_schema(conn: AsyncConnection) -> None:
         raise RuntimeError("OneBot recovery archive requires Alembic revision 0115_recovery_archive_acl or newer")
 
 
+GroupMode = Literal["ordinary", "receive_only", "paused_bound"]
+
+
+def group_mode(*, enabled: bool, bound: bool) -> GroupMode:
+    # Turning off intake/projection is not authority to send from an account
+    # previously used for a quarantined route or to reuse unknown legacy history.
+    if enabled:
+        return "receive_only"
+    return "paused_bound" if bound else "ordinary"
+
+
+def group_event_kind(payload: Mapping[str, Any], *, resumed_group: bool = False) -> str | None:
+    """Identify inputs that can converse, not membership/privacy lifecycle notices."""
+    if resumed_group:
+        return "resume"
+    kind = payload.get("post_type")
+    if kind == "message" and payload.get("message_type") == "group":
+        return "message"
+    if kind == "notice" and payload.get("notice_type") == "group_recall":
+        return "recall"
+    if (kind == "notice" and payload.get("notice_type") == "notify"
+            and payload.get("sub_type") == "poke" and payload.get("group_id")):
+        return "poke"
+    return None
+
+
+async def bound_group_guard(app: Any, connector: Any, trusted: tuple[str, str] | None,
+                            kind: str | None) -> dict[str, Any] | None:
+    """Refuse unsafe fallback *before* normalizing/storing ids or entering Bridge.
+
+    This is only an admission fence, not authorization to send, and it does not
+    retroactively cancel ordinary work already admitted before a cutover.
+    A durable positive binding must still fence another process after restart.
+    No negative cache: a cache miss cannot outlive an owner's bind.
+    """
+    if kind is None or getattr(connector, "connector_id", None) != "onebot":
+        return None
+    settings = app.state.settings
+    configured = getattr(settings, "onebot_recovery_instances", ())
+    # Internal old ASR jobs might lack a stable instance key. A locally published
+    # identity may be used to *refuse* a fallback, never to authorize capture.
+    published = getattr(connector, "_ling_instance_key", None)
+    if published is not None and trusted is not None and published != trusted:
+        return {"accepted": False, "recovery": "unknown", "status": "rejected",
+                "reason": "source_unverified"}
+    key = trusted or published
+    if key is None and getattr(app.state, "onebot_connector", None) is connector:
+        key = ("onebot", "default")
+    if key is not None and (key[0] != "onebot" or not key[1]):
+        return {"accepted": False, "recovery": "unknown", "status": "rejected",
+                "reason": "source_unverified"}
+    if key is not None and key[1] in configured:
+        if trusted is not None and kind in {"message", "recall"}:
+            return None  # signed/epoch-bound durable receive() owns this branch
+        return {"accepted": False, "recovery": MODE, "status": "rejected",
+                "reason": "recovery_not_live"}
+    try:
+        if key is None:
+            # Unknown old resume has no right to pick one of several bindings.
+            if configured:
+                return {"accepted": False, "recovery": "unknown", "status": "rejected",
+                        "reason": "source_unverified"}
+            async with session_scope() as db:
+                bound = await db.scalar(select(OneBotRecoveryReceiver.epoch).where(
+                    OneBotRecoveryReceiver.actor_id == settings.actor_id).limit(1)) is not None
+        else:
+            bound = await capture_receiver_epoch(settings.actor_id, key[1]) is not None
+    except Exception as exc:
+        logger.warning("OneBot group mode read failed type=%s", type(exc).__name__)
+        return {"accepted": False, "recovery": "unknown", "status": "not_saved",
+                "reason": "storage_unavailable"}
+    if bound:
+        return {"accepted": False, "recovery": "paused_bound", "status": "rejected",
+                "reason": "bound_group_intake_paused"}
+    return None
+
+
 def applies(settings: Settings, connector: Any, trusted: tuple[str, str] | None,
             payload: Mapping[str, Any]) -> bool:
     return (getattr(connector, "connector_id", None) == "onebot"
             and trusted is not None and trusted[0] == "onebot"
             and trusted[1] in getattr(settings, "onebot_recovery_instances", ())
-            and ((payload.get("post_type") == "message" and payload.get("message_type") == "group")
-                 or (payload.get("post_type") == "notice" and payload.get("notice_type") == "group_recall")))
+            and group_event_kind(payload) in {"message", "recall"})
 
 
 def _stable_id(value: object, *, signed: bool = False) -> str | None:
@@ -146,7 +222,8 @@ async def _observable(db: AsyncSession, settings: Settings, sender: str, group_i
 
 
 def _result(status: str, *, accepted: bool = False, **kwargs: Any) -> dict[str, Any]:
-    return {"accepted": accepted, "recovery": MODE, "status": status, **kwargs}
+    return {"accepted": accepted, "recovery": MODE, "status": status,
+            "reply_attempted": False, **kwargs}
 
 
 async def capture_receiver_epoch(actor_id: str, instance_id: str) -> int | None:

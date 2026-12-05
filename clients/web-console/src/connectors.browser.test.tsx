@@ -736,3 +736,38 @@ it('群消息恢复绑定保留失败状态，成功后提示重新连接', asyn
   expect(requests).toEqual([{ expected_epoch: 0 }, { expected_epoch: 0 }]);
   expect(await panel.getByRole('button', { name: '绑定当前接收账号' }).count()).toBe(0);
 }, TIMEOUT);
+
+it('群接收按真实模式解释；核对已有绑定需二次点击，旧后端不冒称已恢复', async (ctx) => {
+  if (skip(ctx)) return;
+  const { page } = await openConnectors({ width: 1160, height: 800 }, [], { compact: true });
+  const path = '**/v1/onebot/instances/default/recovery**';
+  let backend = { enabled: true, mode: 'receive_only', epoch: 1 };
+  const writes: unknown[] = [];
+  await page.route(path, async route => {
+    if (route.request().method() === 'GET') return route.fulfill(json(backend));
+    writes.push(route.request().postDataJSON());
+    return route.fulfill(json({ epoch: backend.epoch }));
+  });
+  const panel = page.getByRole('region', { name: '群消息恢复' });
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await expect.poll(() => panel.textContent()).toContain('即使 @ 她也不会触发回复');
+  await panel.getByRole('button', { name: '重新核对当前账号' }).click();
+  expect(writes).toEqual([]);
+  expect(await panel.textContent()).toContain('旧账号待归档的消息将被丢弃');
+  await panel.getByRole('button', { name: '取消' }).click();
+  expect(writes).toEqual([]);
+  await panel.getByRole('button', { name: '重新核对当前账号' }).click();
+  await panel.getByRole('button', { name: '确认核对当前账号' }).click();
+  await expect.poll(() => writes.length).toBe(1);
+  expect(writes).toEqual([{ expected_epoch: 1 }]);
+  for (const [mode, epoch, text] of [
+    ['paused_bound', 1, '新群消息不会归档或回复'],
+    ['ordinary', 0, '群消息按常规接话规则处理'],
+    ['receive_only', 1, '不能据此判定群回复已恢复'],
+  ] as const) {
+    backend = { enabled: false, mode, epoch };
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await expect.poll(() => panel.textContent()).toContain(text);
+    expect(await panel.getByRole('button').count()).toBe(0);
+  }
+}, TIMEOUT);

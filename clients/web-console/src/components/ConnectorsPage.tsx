@@ -1249,7 +1249,8 @@ interface ConnectorCardProps extends ConnectorFormProps {
 }
 
 function OneBotRecoveryBinding({ instanceId }: { instanceId: string }) {
-  const [status, setStatus] = useState<{ enabled: boolean; epoch: number } | null>(null);
+  const [status, setStatus] = useState<Awaited<ReturnType<typeof api.onebotRecovery>> | null>(null);
+  const [confirming, setConfirming] = useState(false);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
 
@@ -1266,35 +1267,51 @@ function OneBotRecoveryBinding({ instanceId }: { instanceId: string }) {
   useEffect(() => { void reload(); }, [reload]);
 
   async function bind() {
-    if (!status) return;
+    if (!status?.enabled || busy) return;
     setBusy(true);
     try {
       await api.bindOnebotRecovery(instanceId, status.epoch);
+      setConfirming(false);
       await reload();
     } catch (cause) {
       const explained = explainError(cause);
-      setError(explained.reason || '绑定失败，请核对接入账号与连接状态。');
+      setError(explained.reason || '核对失败，请检查接入账号与连接状态。');
     } finally {
       setBusy(false);
     }
   }
 
-  if (status && !status.enabled) return null;
   return (
     <section className="connector-card" aria-label="群消息恢复">
       <h2 className="connector-card__title">群消息恢复</h2>
-      {status ? (
+      {status?.enabled ? (
         <>
           <p>{status.epoch > 0
-            ? '接收账号已绑定。群消息会保存到只读会话，不会自动回复。'
-            : '绑定后接收群消息并保存到只读会话，群里暂时不会自动回复。'}</p>
-          <p>绑定或重新核对后，需要重新连接 NapCat 才能开始接收。</p>
+            ? '接收账号已绑定。群消息只存入只读会话，即使 @ 她也不会触发回复。'
+            : '绑定前不接收这路群消息；绑定后只存入只读会话，不会触发回复。'}</p>
+          <p>首次绑定或切换账号后，请重新连接 NapCat。私聊不受这项设置影响。</p>
           {status.epoch === 0 ? (
             <button type="button" disabled={busy} onClick={() => void bind()}>
               {busy ? '正在核对账号…' : '绑定当前接收账号'}
             </button>
-          ) : null}
+          ) : confirming ? (
+            <>
+              <p>如果账号已变，更换后旧账号待归档的消息将被丢弃。已归档的记录保留并隔离。账号未变则维持原绑定。</p>
+              <button type="button" disabled={busy} onClick={() => void bind()}>
+                {busy ? '正在核对账号…' : '确认核对当前账号'}
+              </button>
+              <button type="button" disabled={busy} onClick={() => setConfirming(false)}>取消</button>
+            </>
+          ) : (
+            <button type="button" onClick={() => setConfirming(true)}>重新核对当前账号</button>
+          )}
         </>
+      ) : status ? (
+        <p>{status.mode === 'paused_bound'
+          ? '恢复接收已暂停。已绑定来源的新群消息不会归档或回复，已有档案保持只读；不会自动切回历史会话。私聊不受影响。'
+          : status.mode === 'ordinary'
+            ? '群消息按常规接话规则处理；是否回复取决于访问权限、注意力和角色判断。'
+            : '恢复接收开关已关闭；当前后端未报告关闭后的实际路由，不能据此判定群回复已恢复。'}</p>
       ) : null}
       {error ? <p role="alert">{error}</p> : null}
     </section>

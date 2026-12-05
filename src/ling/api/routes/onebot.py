@@ -148,9 +148,16 @@ async def recovery_status(instance_id: str, request: Request, auth: OwnerAuth,
              .where(OneBotRecoveryRoute.actor_id == actor_id, OneBotRecoveryRoute.instance_id == instance_id)
              .order_by(OneBotRecoveryInput.ordinal.desc()).limit(limit))
     rows = (await session.execute(query)).all() if binding is not None else []
+    from ling.kernel.onebot_recovery import group_mode
+
+    enabled = instance_id in request.app.state.settings.onebot_recovery_instances
+    mode = group_mode(enabled=enabled, bound=binding is not None)
     return {
-        "enabled": instance_id in request.app.state.settings.onebot_recovery_instances,
-        "mode": "receive_only", "replies_enabled": False, "epoch": binding.epoch if binding else 0,
+        "enabled": enabled, "mode": mode,
+        # Ordinary admission does not itself promise a reply; access, attention,
+        # model choice and channel delivery still apply. Never show a false green.
+        "replies_enabled": None if mode == "ordinary" else False,
+        "epoch": binding.epoch if binding else 0,
         "events": [{
             "event_id": event.id, "epoch": route.epoch, "state": event.status, "reason": event.reason,
             "at_self": event.mentions_actor, "received_at": event.received_at.isoformat(),
