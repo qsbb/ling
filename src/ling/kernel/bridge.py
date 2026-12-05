@@ -1353,6 +1353,19 @@ class InboundBridge:
         # 轮次任务用自己的会话，必须先提交，否则后台看不到 turn 行
         await self._session.commit()
 
+        if (
+            reply_reference and reply_reference.attachments and control_reply is None
+            and not observe and (not is_group or addressed or (
+                not debug_target_is_other and await self._names_actor(window, readable)
+            ))
+        ):
+            from ling.kernel.quote_resolver import read_quote_files
+
+            reply_reference = await read_quote_files(
+                self._session, reply_reference, window=window, envelope=envelope, connector=self._connector,
+            )
+            await self._session.commit()
+
         # 4.5) 对方分享了 B 站视频：回复前先"看"一遍（限时、限量；看不成就如实
         # 告诉她没打开，不让她凭标题编内容）。控制命令不看。
         shared_watch = None if control_reply else await self._watch_shared_video(text)

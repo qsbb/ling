@@ -15,6 +15,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import re
 import time
 from collections import Counter
 from collections.abc import Awaitable, Callable, Sequence
@@ -235,6 +236,11 @@ class _SnapshotEntry(TypedDict):
     truncated: bool
 
 
+_QUOTED_ATTACHMENT_BODY = re.compile(
+    r'<external_data kind="quoted_attachment_content" untrusted="true">.*?</external_data>', re.DOTALL,
+)
+
+
 def _snapshot_entry(item: CompiledMessage, index: int) -> _SnapshotEntry:
     """一条消息 → 快照里的一项（含语义块标签与 token 估算）。"""
     return {
@@ -243,7 +249,7 @@ def _snapshot_entry(item: CompiledMessage, index: int) -> _SnapshotEntry:
         "key": item.key,
         "lane": item.lane,
         "tokens": estimate_tokens(item.content),
-        "content": item.content,
+        "content": _QUOTED_ATTACHMENT_BODY.sub("（本轮读到的附件正文不保留在快照中）", item.content),
         "sender": item.sender,
         "at": item.at.isoformat() if item.at is not None else None,
         "truncated": False,
@@ -1070,6 +1076,7 @@ class TurnCoordinator:
         voice_probe_selected = False
         guarded_stream = False
         worldbook_private = False
+        quoted_external_content = bool(reply_reference and any(a.excerpt for a in reply_reference.attachments))
         source_generation: int | None = None
         # 本轮上下文里渲染给她的 `[msg_id:…]` → 原始平台 id。
         # 初始为 None（= "还没编译，无从校验"）：编译前就失败的路径不该
@@ -1131,7 +1138,7 @@ class TurnCoordinator:
                 if token.stopped:
                     # 编译前就被要求停止：直接收敛，不浪费模型调用
                     await self._finalize(
-                        derive_input_facts=not focus_only,
+                        derive_input_facts=not quoted_external_content and not focus_only,
                         conversation=conversation,
                         persona_id=persona_id,
                         voice_state=voice_state,
@@ -1197,7 +1204,7 @@ class TurnCoordinator:
                                 source=source, quoted_id=None, config=config,
                             )
                             await self._finalize(
-                                derive_input_facts=not focus_only,
+                                derive_input_facts=not quoted_external_content and not focus_only,
                                 conversation=conversation, persona_id=persona_id, window_id=window_id,
                                 subject_id=subject_id, turn_id=turn_id, delivered=delivered, target_label=None,
                                 stopped=False, error=None, queue=queue, attempt=attempt, floor_held=held_by_me,
@@ -1356,7 +1363,7 @@ class TurnCoordinator:
                         "轮次被权限硬门拦下 turn=%s: %s", turn_id, verdict.reasons
                     )
                     await self._finalize(
-                        derive_input_facts=not focus_only,
+                        derive_input_facts=not quoted_external_content and not focus_only,
                         conversation=conversation,
                         persona_id=persona_id,
                         voice_state=voice_state,
@@ -1384,7 +1391,7 @@ class TurnCoordinator:
                 if token.stopped:
                     # 编译期间被要求停止
                     await self._finalize(
-                        derive_input_facts=not focus_only,
+                        derive_input_facts=not quoted_external_content and not focus_only,
                         conversation=conversation,
                         persona_id=persona_id,
                         voice_state=voice_state,
@@ -1432,7 +1439,7 @@ class TurnCoordinator:
                     if not ext_allowed:
                         delivered = "外部插件命令只在非密封私聊中使用，这次没有发送内容。"
                         await self._finalize(
-                            derive_input_facts=not focus_only,
+                            derive_input_facts=not quoted_external_content and not focus_only,
                             conversation=conversation,
                             persona_id=persona_id,
                             voice_state=voice_state,
@@ -1469,7 +1476,7 @@ class TurnCoordinator:
                     except PluginServiceError:
                         delivered = "插件调用失败，请检查插件是否已启用且服务可用。"
                     await self._finalize(
-                        derive_input_facts=not focus_only,
+                        derive_input_facts=not quoted_external_content and not focus_only,
                         conversation=conversation,
                         persona_id=persona_id,
                         voice_state=voice_state,
@@ -1552,7 +1559,7 @@ class TurnCoordinator:
                             },
                         )
                     await self._finalize(
-                        derive_input_facts=not focus_only,
+                        derive_input_facts=not quoted_external_content and not focus_only,
                         conversation=conversation, persona_id=persona_id, window_id=window_id,
                         subject_id=subject_id, turn_id=turn_id,
                         delivered="" if token.stopped else delivered, target_label=None,
@@ -2088,7 +2095,7 @@ class TurnCoordinator:
                             TurnStreamEvent(event="turn.deferred", data=defer_plan)
                         )
                         await self._finalize(
-                            derive_input_facts=not focus_only,
+                            derive_input_facts=not quoted_external_content and not focus_only,
                             conversation=conversation,
                             persona_id=persona_id,
                             voice_state=voice_state,
@@ -2229,7 +2236,7 @@ class TurnCoordinator:
                     delivered = strip_silence_marker(strip_defer_markers(delivered))
 
                 await self._finalize(
-                    derive_input_facts=not focus_only and not worldbook_private,
+                    derive_input_facts=not quoted_external_content and not focus_only and not worldbook_private,
                     worldbook_private=worldbook_private,
                     conversation=conversation,
                     persona_id=persona_id,
@@ -2269,7 +2276,7 @@ class TurnCoordinator:
                         persona_id=cancelled_persona_id,
                     )
                     await self._finalize(
-                        derive_input_facts=not focus_only and not worldbook_private,
+                        derive_input_facts=not quoted_external_content and not focus_only and not worldbook_private,
                         worldbook_private=worldbook_private,
                         conversation=conversation,
                         persona_id=cancelled_persona_id,

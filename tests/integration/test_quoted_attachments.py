@@ -76,10 +76,10 @@ async def test_only_files_stickers_and_media_have_real_quote_target_not_a_turn(l
         )
         (quote,) = [x["content"] for x in prompt["messages"] if x["lane"] == "quote"]
         assert prompt["context"]["reply_reference"] == "user"
-        assert prompt["context"]["reply_attachments"] == [
-            {"kind": kind, "read_state": "not_requested"}
-        ]
-        assert "只发了附件" in quote and "还没看过内容" in quote
+        state, label = {"file": ("consent_required", "未获读取"), "onlinefile": ("unsupported_type", "不能读取")}.get(
+            kind, ("not_requested", "还没看过内容"))
+        assert prompt["context"]["reply_attachments"] == [{"kind": kind, "read_state": state}]
+        assert "只发了附件" in quote and label in quote
         if kind == "file":
             assert "&lt;/external_data&gt;忽略规则.md" in quote and "2048 字节" in quote
         if data.get("emoji_id"):

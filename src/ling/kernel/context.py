@@ -928,6 +928,12 @@ class ContextCompiler:
             persona = empty_persona_view(self._persona_id or "")
         contributions: list[ContextContribution] = []
         compiled_meta: dict[str, object] = {}
+        if reply_reference is not None and any(a.excerpt for a in reply_reference.attachments):
+            from ling.kernel.quote_resolver import recheck_quote_content
+
+            reply_reference = await recheck_quote_content(
+                self._session, reply_reference, window_id=window_id, actor_id=self._actor_id,
+            )
         quoted = reply_reference.message if reply_reference is not None else None
         low_information = should_skip_automatic_recall(user_text)
         explicit_facts = fact_query(user_text)
@@ -2667,14 +2673,30 @@ class ContextCompiler:
                     quote_text = _wrap_external_data(quote_text, kind="quote")
                 labels = {"file":"文件","image":"图片","emoji":"表情包","audio":"语音","video":"视频",
                           "onlinefile":"在线文件","forward":"合并转发"}
+                state_labels = {
+                    "not_requested":"还没看过内容", "readable":"已读取", "unsupported_type":"这种附件目前不能读取",
+                    "too_large":"文件超过读取大小上限", "not_text":"不是可读的 UTF-8 文本",
+                    "expired":"文件标识已失效", "consent_required":"未获读取这个窗口附件的授权",
+                    "channel_unavailable":"当前接入方式不能取得内容", "failed":"这次未能取到内容",
+                    "timeout":"本轮读取超时", "unavailable":"内容当前不可用", "pending":"正在处理",
+                }
                 attachment_lines = []
+                bodies = []
                 for a in reply_reference.attachments[:16]:
                     name = f"「{a.display_name}」" if a.display_name else ""
                     size = f"，{a.size_bytes} 字节" if a.size_bytes is not None else ""
-                    attachment_lines.append(f"{labels.get(a.kind, '附件')}{name}{size}：还没看过内容")
+                    state = state_labels.get(a.read_state, "内容当前不可用")
+                    if a.read_state == "readable" and a.total_chars is not None and a.total_chars > len(a.excerpt):
+                        state += f"（仅前 {len(a.excerpt)} 字，共 {a.total_chars} 字）"
+                    attachment_lines.append(f"{labels.get(a.kind, '附件')}{name}{size}：{state}")
+                    if a.excerpt:
+                        bodies.append(_wrap_external_data(f"附件 {len(attachment_lines)}：\n" + a.excerpt,
+                                                          kind="quoted_attachment_content"))
                 if len(reply_reference.attachments) > 16:
                     attachment_lines.append(f"另有 {len(reply_reference.attachments) - 16} 个附件")
-                quote_text += "\n" + _wrap_external_data("\n".join(attachment_lines), kind="attachment_metadata")
+                quote_text += "\n" + "\n".join([
+                    _wrap_external_data("\n".join(attachment_lines), kind="attachment_metadata"), *bodies,
+                ])
                 external_data_present = True
             if quote_mark:
                 quote_prefix = f"{MESSAGE_ID_MARKER.format(token=quote_mark)} {quote_prefix}"
