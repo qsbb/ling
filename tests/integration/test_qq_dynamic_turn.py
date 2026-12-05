@@ -348,13 +348,19 @@ async def test_qq_view_and_main_turn_hide_signed_urls_from_model_and_snapshot(lo
     _install(logged_in, FakeOneBot())
     await _bind(logged_in)
     await _bind_model(logged_in, enabled=False)
-    await _publish(logged_in, await _draft(logged_in, {"dialogue": {"group_attention_deferred": False}}))
-    endpoint.script.append(({"content": "<SILENCE/>"}, "stop"))
+    await _publish(logged_in, await _draft(logged_in, {
+        "dialogue": {"group_attention_deferred": False},
+        "profiles": [{"profile": kind, "provider_id": "fixture", "model_id": "fixture-chat"}
+                     for kind in ("dialogue.fast", "memory.extract")],
+    }))
+    endpoint.script.extend([
+        ({"content": "<SILENCE/>"}, "stop"),
+        ({"content": '{"fact":"本群取消原定的排练。","evidence":"排练取消了。"}'}, "stop"),
+    ])
     sent = await _post(logged_in, _event_body(
         message_id=22610, message_type="group", group_id=int(GROUP), sub_type="normal",
         message=[{"type": "text", "data": {"text": (
-            "资料在 https://events.example.test/a?secret=signed-fixture-230 "
-            "另附 https://events.example.test/rules"
+            "资料在 https://events.example.test/a?secret=signed-fixture-230。排练取消了。"
         )}}],
     ))
     outcome = sent.json()
@@ -362,6 +368,94 @@ async def test_qq_view_and_main_turn_hide_signed_urls_from_model_and_snapshot(lo
     request = json.dumps(endpoint.requests, ensure_ascii=False)
     assert "events.example.test" in request and "signed-fixture-230" not in request
     assert "https://events.example.test" not in request
+    assert len(endpoint.requests) == 2
+    assert all("排练取消了" in json.dumps(r, ensure_ascii=False) for r in endpoint.requests)
     async with session_scope() as session:
         snapshot = await session.scalar(select(PromptSnapshot).where(PromptSnapshot.turn_id == outcome["turn_id"]))
         assert snapshot and "signed-fixture-230" not in json.dumps(snapshot.payload)
+        memory = await session.scalar(select(MemoryEpisode))
+        assert memory and memory.summary == "本群取消原定的排练。"
+
+
+async def test_new_group_voice_reads_the_actual_app_secret_and_uses_asr_protocol(
+    logged_in, monkeypatch, endpoint,
+):
+    import shutil
+    from functools import partial
+    from types import SimpleNamespace
+
+    import httpx
+
+    from ling.infra.asr_jobs import AsrCallReservation, AsrJob
+    from ling.models import siliconflow_asr
+    from tests.integration.test_asr_input import audio
+
+    if not shutil.which("ffmpeg"):
+        pytest.skip("the actual audio decoder is required for this route test")
+    fake = FakeOneBot()
+    connector = _install(logged_in, fake)
+    await _bind(logged_in)
+    await _grant_inbound(logged_in)
+    key = "test-secret-encrypted-under-this-app-root"
+    await _publish(logged_in, await _draft(logged_in, {
+        "providers": [
+            {"provider_id": "fixture", "kind": "openai_compatible", "enabled": True,
+             "base_url": "https://model.example.test/v1", "extra": {"native_tools": True},
+             "models": [{"model_id": "fixture-chat"}]},
+            {"provider_id": "injected-qq-asr", "kind": "siliconflow_asr", "enabled": True,
+             "base_url": "https://asr.example.test/v1", "extra": {"asr_daily_seconds": 5},
+             "models": [{"model_id": "qq-fixture-listen"}]},
+        ],
+        "profiles": [
+            {"profile": "dialogue.fast", "provider_id": "fixture", "model_id": "fixture-chat"},
+            {"profile": "speech.asr", "provider_id": "injected-qq-asr", "model_id": "qq-fixture-listen"},
+        ],
+        "dialogue": {"tools_enabled": False, "group_attention_deferred": False},
+    }))
+    saved = await logged_in.client.put("/v1/settings/providers/injected-qq-asr/secret", json={"secret": key})
+    assert saved.status_code == 200, saved.text
+    file_bytes = audio()
+    media_calls = []
+    asr_calls = []
+    transcript = "从练习场西门集合"
+
+    async def fetch(ref):
+        media_calls.append(ref)
+        return file_bytes, "audio/wav"
+
+    async def wire(req):
+        asr_calls.append(req.url.path)
+        assert req.headers["authorization"] == f"Bearer {key}"
+        assert b"qq-fixture-listen" in req.content and b"RIFF" in req.content
+        async with session_scope() as concurrent:
+            billing = await concurrent.scalar(select(AsrCallReservation))
+            assert billing and billing.seconds > 0
+        return httpx.Response(200, json={"text": transcript})
+
+    monkeypatch.setattr(connector, "fetch_media", fetch)
+    monkeypatch.setattr(siliconflow_asr, "httpx", SimpleNamespace(**(
+        vars(httpx) | {"AsyncClient": partial(httpx.AsyncClient, transport=httpx.MockTransport(wire))}
+    )))
+    endpoint.script.extend([
+        ({"tool_calls": [{
+            "index": 0, "id": "selected-audio", "type": "function", "function": {
+                "name": "qq_open", "arguments": '{"message_id":"22612","item_number":1}',
+            },
+        }]}, "tool_calls"),
+        ({"content": "<SILENCE/>"}, "stop"),
+    ])
+    result = (await _post(logged_in, _event_body(
+        message_id=22612, message_type="group", group_id=int(GROUP), sub_type="normal",
+        message=[{"type": "record", "data": {"file": "actual-fixture-voice.wav"}}],
+    ))).json()
+    assert result["accepted"] and result["decision"] == "silence" and not result["delivered"], result
+    assert media_calls == ["actual-fixture-voice.wav"] and asr_calls == ["/v1/audio/transcriptions"]
+    turn_content = endpoint.requests[1]["messages"][-1]["content"]
+    assert transcript in turn_content and key not in turn_content
+    async with session_scope() as db:
+        assert await db.scalar(select(Message).where(Message.role == "actor")) is None
+        job = await db.scalar(select(AsrJob))
+        assert job and job.mode == "observe" and job.state == "succeeded" and not job.text and not job.result
+        prompt = await db.scalar(select(PromptSnapshot).where(PromptSnapshot.turn_id == result["turn_id"]))
+        assert prompt and not any(text in json.dumps(prompt.payload, ensure_ascii=False) for text in (key, transcript))
+    assert not any(event["action"] == "send_group_msg" for event in fake.sent)

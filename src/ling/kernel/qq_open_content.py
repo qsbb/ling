@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.conversation.service import ConversationService, QuoteAttachment, ReplyReference
 from ling.infra.models import MessageAttachment, Window
+from ling.infra.security import SecretBox
 from ling.kernel.onebot_group_pilot import current_worker_source
 from ling.kernel.quote_media import read_target_media
 from ling.kernel.quote_resolver import (
@@ -41,6 +42,7 @@ async def open_content(
     session: AsyncSession, *, window: Window, receiver_account_ref: str, connector: object,
     platform_message_id: str, attachment_id: str, router: object | None = None,
     config_reader=None, detail: bool = False,
+    asr_secret_box: SecretBox | None = None, asr_timezone: str | None = None,
 ) -> OpenedContent:
     """Read a viewport-selected target without initiating a second reading-intent model call."""
     blank = OpenedContent("unknown", "unavailable", platform_message_id, attachment_id)
@@ -96,6 +98,7 @@ async def open_content(
         result = await read_target_media(
             session, reference=ref, window=window, actor_id=window.actor_id, origin=origin,
             connector=connector, router=router, config_reader=config_reader, explicit_open=True, detail=detail,
+            asr_secret_box=asr_secret_box, asr_timezone=asr_timezone,
         )
     else:
         return replace(blank, kind=row.kind, state="unsupported_type", message_id=message.message_id)

@@ -69,14 +69,15 @@ def media_segment_label(seg_type: str) -> str:
 
 # Keep clickable objects bound to their exact authored source. Never expose/store a URL in
 # attachment metadata; a rendered domain alone cannot authorize a network request.
-_LINK = re.compile(r"""https?://[^\s<>"'《》「」【】（），。；！、：？]+""", re.IGNORECASE)
+CHAT_URL_TAIL = r"""[^\s<>"'《》「」【】（），。；！、：？]+"""
+CHAT_HTTP_URL = re.compile(r"https?://" + CHAT_URL_TAIL, re.IGNORECASE)
 
 
 def source_links(text: str) -> dict[str, tuple[str, str]]:
     from ling.capabilities.web_read import PublicWebReadError, _checked_url
 
     result: dict[str, tuple[str, str]] = {}
-    for match in _LINK.finditer(text):
+    for match in CHAT_HTTP_URL.finditer(text):
         value = match.group().rstrip(".,，。;；!！")
         try:
             checked = _checked_url(value)

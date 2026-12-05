@@ -723,6 +723,7 @@ class InboundBridge:
         )
         browse = QQBrowse.create(
             window, envelope.receiver_account_ref, self._connector, self._router, runtime_snapshot.config,
+            secret_box=self._secret_box, timezone=self._settings.user_timezone if self._settings else None,
         ) if command is None and not observe else None
         if browse is not None and envelope.attachments and not readable:
             # Pure media is visible, not a mandate to generate or fetch.

@@ -14,6 +14,7 @@ from ling.infra.models import Message, Window
 from ling.ports.model import ChatMessageIn
 
 if TYPE_CHECKING:
+    from ling.infra.security import SecretBox
     from ling.kernel.qq_open_content import OpenedContent
     from ling.models.router import ModelRouter
     from ling.ports.config import EffectiveConfig
@@ -58,7 +59,7 @@ _OPEN = ToolSpec(
 class QQBrowse:
     def __init__(
         self, window: Window, receiver: str, connector: Any, router: ModelRouter,
-        config: EffectiveConfig,
+        config: EffectiveConfig, *, secret_box: SecretBox | None = None, timezone: str | None = None,
     ) -> None:
         from ling.kernel.qq_viewport import QQViewport
 
@@ -68,13 +69,16 @@ class QQBrowse:
         self.connector = connector
         self.router = router
         self.config = config
+        self.secret_box = secret_box
+        self.timezone = timezone
         self.viewport = QQViewport(window.id, window.actor_id, connector.instance_id, receiver)
         self.opened: dict[str, OpenedContent] = {}
 
     @classmethod
     def create(
         cls, window: Window, receiver: str | None, connector: Any,
-        router: ModelRouter | None, config: EffectiveConfig,
+        router: ModelRouter | None, config: EffectiveConfig, *,
+        secret_box: SecretBox | None = None, timezone: str | None = None,
     ) -> QQBrowse | None:
         matches = getattr(connector, "recovery_header_matches", None)
         tools = getattr(router, "native_tools_support", None)
@@ -85,7 +89,7 @@ class QQBrowse:
             or not callable(tools) or not tools(config, "dialogue.fast") or router is None
         ):
             return None
-        return cls(window, receiver, connector, router, config)
+        return cls(window, receiver, connector, router, config, secret_box=secret_box, timezone=timezone)
 
     def specs(self) -> Sequence[tuple[ToolSpec, ToolHandler]]:
         return ((_VIEW, self.navigate), (_OPEN, self.open))
@@ -127,6 +131,7 @@ class QQBrowse:
                 session, window=window, receiver_account_ref=self.receiver, connector=self.connector,
                 platform_message_id=mid, attachment_id=attachment.id, router=self.router,
                 config_reader=FixedConfigReader(self.config), detail=args.get("detail", False),
+                asr_secret_box=self.secret_box, asr_timezone=self.timezone,
             )
         if result.state == "readable" and result.body:
             self.opened[attachment.id] = result

@@ -7,7 +7,6 @@ from datetime import timedelta
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ling.config import get_settings
 from ling.domains.media.service import EvidenceView, MediaEvidenceService
 from ling.domains.speech.asr_providers import build_asr_provider
 from ling.domains.speech.audio_input import prepare_audio
@@ -26,12 +25,11 @@ async def listen_to_voice(
     session: AsyncSession, *, window: Window, evidence: EvidenceView, author: str, message_id: str,
     fetch: Callable[[str], Awaitable[tuple[bytes, str]]],
     visible: Callable[[], Awaitable[bool]], config: EffectiveConfig,
+    secret_box: SecretBox, timezone: str | None,
 ) -> tuple[str, str]:
     """Only the ephemeral returned text may enter the dialog; store billing and outcome, not audio/text."""
-    settings = get_settings()
-
     async def secret(provider: str) -> str | None:
-        return await ConfigService(session, SecretBox(settings)).read_secret(provider)
+        return await ConfigService(session, secret_box).read_secret(provider)
 
     binding = await build_asr_provider(config, secret_reader=secret)
     if not binding.ok or not binding.capabilities.file_transcription:
@@ -55,7 +53,7 @@ async def listen_to_voice(
     # Keep only the actual usage reservation. Reuse the same provider/day/accounting
     # lock as normal ASR so a read-only listen cannot exceed the published limit.
     job_id = new_id("asr")
-    day = local_day(timezone=settings.user_timezone)
+    day = local_day(timezone=timezone)
     async with session_scope() as billing:
         # Share the regular ASR worker's two slots and its one-job-per-window rule.
         await lock_scope(billing, "asr:workers")

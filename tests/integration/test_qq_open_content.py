@@ -260,7 +260,7 @@ async def test_fresh_group_voice_uses_asr_as_read_only_not_send(logged_in, monke
         assert await session.scalar(select(AsrJob)) is None
         result = await open_content(
             session, window=w, receiver_account_ref="10001", connector=connector,
-            platform_message_id="77905", attachment_id=a.id,
+            platform_message_id="77905", attachment_id=a.id, asr_secret_box=logged_in.app.state.secret_box,
             config_reader=FixedConfigReader(SimpleNamespace(
                 providers={"fixture-tts": SimpleNamespace(extra={"asr_daily_seconds": 2})}, revision=4,
             )),

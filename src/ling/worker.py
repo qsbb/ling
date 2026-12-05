@@ -4056,7 +4056,10 @@ async def handle_attention_tick(payload: dict) -> None:
                 if callable(identity) and callable(supports_tools) and supports_tools(snapshot.config, "dialogue.fast"):
                     try:
                         receiver = await identity()
-                        browse = QQBrowse.create(window, receiver, connector, router, snapshot.config)
+                        browse = QQBrowse.create(
+                            window, receiver, connector, router, snapshot.config,
+                            secret_box=SecretBox(settings), timezone=settings.user_timezone,
+                        )
                     except Exception as exc:  # noqa: BLE001 - another live window must still be polled
                         logger.info("QQ window view unavailable type=%s", type(exc).__name__)
             result = await scheduler.poll_window(

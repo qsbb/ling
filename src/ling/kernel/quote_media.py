@@ -16,6 +16,7 @@ from ling.domains.media.service import MediaEvidenceService
 from ling.domains.media.video import short_ref_for
 from ling.infra.asr_jobs import AsrJob
 from ling.infra.models import MediaReadJob, MessageAttachment, Window
+from ling.infra.security import SecretBox
 from ling.kernel.onebot_group_pilot import current_worker_source
 from ling.kernel.quote_resolver import ContentOrigin, _authorized, _visible
 from ling.ports.channel import ChannelError
@@ -114,6 +115,7 @@ async def read_target_media(
     session: AsyncSession, *, reference: ReplyReference, window: Window, actor_id: str,
     origin: ContentOrigin, connector: object, router: object | None = None, config_reader=None,
     explicit_open: bool = False, detail: bool = False,
+    asr_secret_box: SecretBox | None = None, asr_timezone: str | None = None,
 ) -> ReplyReference:
     """Read the exact scoped media objects already chosen by an existing, lawful caller."""
     if reference.message is None:
@@ -211,6 +213,7 @@ async def read_target_media(
                     namespace=namespace,
                 )
                 if (explicit_open and state == "not_requested" and config_reader is not None
+                        and asr_secret_box is not None
                         and callable(getattr(connector, "fetch_media", None))):
                     from ling.kernel.qq_voice_open import listen_to_voice
 
@@ -219,6 +222,7 @@ async def read_target_media(
                             session, window=window, evidence=evidence, author=author, message_id=message_id,
                             fetch=connector.fetch_media, visible=visible,  # type: ignore[attr-defined]
                             config=await config_reader.effective(),
+                            secret_box=asr_secret_box, timezone=asr_timezone,
                         )
                 prepared = (
                     _excerpt(prepared, "语音转写：", words, budget)

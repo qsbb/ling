@@ -10,6 +10,7 @@ from collections import defaultdict
 from typing import Any
 from urllib.parse import urlsplit
 
+from connectors.onebot.message import CHAT_HTTP_URL
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -36,7 +37,6 @@ from ling.infra.security import new_id
 from ling.kernel.onebot_recovery import _account_digest, _stable_id
 
 _VIEW_SOURCE = "onebot_view_source"
-_URL = re.compile(r"""https?://[^\s<>"']+""", re.IGNORECASE)
 
 
 def hide_link_locations(text: str) -> str:
@@ -49,7 +49,7 @@ def hide_link_locations(text: str) -> str:
             host = None
         return "[链接：" + (host or "网站") + "]"
 
-    return _URL.sub(chip, text)
+    return CHAT_HTTP_URL.sub(chip, text)
 
 
 def _label(text: str | None, limit: int) -> str:
