@@ -128,6 +128,11 @@ class SecretBox:
         self._key = _load_root_key(settings)
         self._aead = AESGCM(self._key)
 
+    def onebot_source_label(self, material: bytes) -> str:
+        """Opaque local label, with a purpose-specific key separate from encryption."""
+        key = hmac.digest(self._key, b"ling:onebot:recovery-source:v1", "sha256")
+        return hmac.digest(key, material, "sha256").hex()[:32]
+
     def encrypt(self, plaintext: str) -> str:
         nonce = os.urandom(12)
         ct = self._aead.encrypt(nonce, plaintext.encode("utf-8"), b"ling-secret-v1")

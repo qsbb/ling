@@ -629,7 +629,8 @@ asyncio.run(main())
         assert not differences, "\n".join(differences)
 
         seeds = {
-            "dialogue epoch (0075)": ("SELECT id, generation FROM dialogue_config_guard", [(1, 0)]),
+            # The 0115 archive UPDATE fires the 0075 statement trigger even on an empty database.
+            "dialogue epoch (0075, 0115)": ("SELECT id, generation FROM dialogue_config_guard", [(1, 1)]),
             "media slot (0061)": (
                 "SELECT resource_key, holder_id, phase, generation FROM media_slots",
                 [("media.attention", None, "held", 0)],

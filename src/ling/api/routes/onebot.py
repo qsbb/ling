@@ -177,7 +177,7 @@ async def recovery_status(instance_id: str, request: Request, auth: OwnerAuth,
             "event_id": event.id, "epoch": route.epoch, "state": event.status, "reason": event.reason,
             "at_self": event.mentions_actor, "received_at": event.received_at.isoformat(),
             "message_id": event.message_id, "window_id": window_id,
-            "stable_id": event.platform_id is not None,
+            "stable_id": event.platform_id is not None, "source": event.source_labels,
         } for event, route, window_id in rows],
         "reverse_ws": reverse_ws,
     }
