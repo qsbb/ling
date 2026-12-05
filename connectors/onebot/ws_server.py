@@ -36,6 +36,7 @@ import asyncio
 import contextlib
 import json
 import logging
+from datetime import UTC, datetime
 from typing import Any
 
 from connectors.inbound_access import source_allowed
@@ -43,6 +44,16 @@ from connectors.inbound_access import source_allowed
 from ling.ports.channel import ChannelConnector
 
 logger = logging.getLogger("ling.connectors.onebot.ws_server")
+
+# A single observer per reverse listener, not one SQL poll per frame or socket.
+_GENERATION_CHECK_INTERVAL = 3.0
+_GENERATION_LOOKUP_TIMEOUT = 2.0
+_GENERATION_CLOSE_REASON = "onebot receiver generation changed"
+_RECOVERY_REASONS = frozenset({
+    "access_denied", "invalid_event", "message_id_invalid", "message_too_large",
+    "receiver_mismatch", "receiver_not_bound", "receiver_unverified", "recall_invalid",
+    "source_invalid", "storage_unavailable", "transport_unverified",
+})
 
 
 class OneBotWsServer:
@@ -70,6 +81,18 @@ class OneBotWsServer:
         self.received = 0
         self.last_error: str | None = None
         self._server: Any = None
+        self._generation_watch: asyncio.Task[None] | None = None
+        self._generation_sockets: dict[Any, int | None] = {}
+        self._generation_lookup_failed = False
+        self._generation_reconnects = 0
+        self._last_heartbeat_at: str | None = None
+        self._last_heartbeat_reported_online: bool | None = None
+        self._last_message_frame_at: str | None = None
+        self._last_recovery_accepted_at: str | None = None
+        self._last_recovery_rejection_at: str | None = None
+        self._last_recovery_reason: str | None = None
+        self._processing_frames = 0
+        self._last_processing_completed_at: str | None = None
 
     # ------------------------------------------------------------ 鉴权
 
@@ -112,6 +135,15 @@ class OneBotWsServer:
 
         self.received += 1
         post_type = payload.get("post_type")
+        now = datetime.now(UTC).isoformat()
+        if post_type == "meta_event" and payload.get("meta_event_type") == "heartbeat":
+            self._last_heartbeat_at = now
+            reported_status = payload.get("status")
+            online = reported_status.get("online") if isinstance(reported_status, dict) else None
+            self._last_heartbeat_reported_online = online if isinstance(online, bool) else None
+        if post_type == "message":
+            self._last_message_frame_at = now
+        self._processing_frames += 1
         try:
             result = await process_inbound_payload(
                 self._app,
@@ -122,9 +154,23 @@ class OneBotWsServer:
                 recovery_connection_epoch=recovery_connection_epoch,
             )
         except Exception as exc:  # noqa: BLE001 - 单条失败不能断连接
-            logger.exception("WS 入站处理失败（连接保持）")
-            self.last_error = f"{type(exc).__name__}: {exc}"[:200]
+            # Some nested exceptions contain platform payloads or secrets.
+            logger.warning("WS 入站处理失败（连接保持）: %s", type(exc).__name__)
+            self.last_error = f"intake_failed:{type(exc).__name__}"
             return {"accepted": False, "reason": "处理失败"}
+        finally:
+            self._processing_frames -= 1
+            self._last_processing_completed_at = datetime.now(UTC).isoformat()
+
+        if result.get("recovery"):
+            if result.get("accepted"):
+                self._last_recovery_accepted_at = self._last_processing_completed_at
+            else:
+                self._last_recovery_rejection_at = self._last_processing_completed_at
+                reason = result.get("reason")
+                self._last_recovery_reason = (
+                    reason if isinstance(reason, str) and reason in _RECOVERY_REASONS else "not_admitted"
+                )
 
         # **成功路径也要留一行**。
         #
@@ -144,6 +190,54 @@ class OneBotWsServer:
 
     # ------------------------------------------------------------ 连接处理
 
+    def _recovery_scope(self) -> tuple[str, str] | None:
+        settings = getattr(getattr(self._app, "state", None), "settings", None)
+        trusted = self._trusted_instance_key
+        if (self.token and trusted and trusted[0] == "onebot" and settings is not None
+                and trusted[1] in getattr(settings, "onebot_recovery_instances", ())):
+            return settings.actor_id, trusted[1]
+        return None
+
+    async def _current_generation(self, scope: tuple[str, str]) -> int | None:
+        from ling.kernel.onebot_recovery import capture_receiver_epoch
+
+        try:
+            async with asyncio.timeout(_GENERATION_LOOKUP_TIMEOUT):
+                epoch = await capture_receiver_epoch(*scope)
+        except Exception as exc:  # noqa: BLE001 - no epoch proof means no reconnect decision
+            if not self._generation_lookup_failed:
+                logger.warning("OneBot recovery WS generation unavailable type=%s", type(exc).__name__)
+            self._generation_lookup_failed = True
+            return None
+        self._generation_lookup_failed = False
+        return epoch
+
+    async def _watch_recovery_generation(self) -> None:
+        while True:
+            await asyncio.sleep(_GENERATION_CHECK_INTERVAL)
+            scope = self._recovery_scope()
+            # Freeze this set before awaiting SQL, so a connection registered after
+            # the snapshot cannot be closed using old observation state.
+            candidates = tuple(self._generation_sockets.items())
+            if scope is None or not candidates:
+                continue
+            current = await self._current_generation(scope)
+            if current is None:
+                # Before initial binding or during a DB failure, keep the original
+                # intake fence, and don't induce an unbounded reconnect storm.
+                continue
+            outdated = [socket for socket, epoch in candidates if epoch != current
+                        and socket in self._generation_sockets]
+            for socket in outdated:
+                self._generation_sockets.pop(socket, None)
+                self._generation_reconnects += 1
+                logger.info("OneBot recovery WS reconnect requested: receiver_generation_changed")
+            if outdated:
+                await asyncio.gather(
+                    *(socket.close(code=1012, reason=_GENERATION_CLOSE_REASON) for socket in outdated),
+                    return_exceptions=True,
+                )
+
     async def _handler(self, ws: Any) -> None:
         path = getattr(getattr(ws, "request", None), "path", "") or ""
         headers = getattr(getattr(ws, "request", None), "headers", {}) or {}
@@ -158,17 +252,12 @@ class OneBotWsServer:
         headers_ci = {str(k).lower(): v for k, v in headers.items()}
         recovery_verified = bool(self.token and callable(matches) and matches(headers_ci.get("x-self-id")))
         recovery_epoch = None
-        state = getattr(self._app, "state", None)
-        settings = getattr(state, "settings", None)
-        trusted = self._trusted_instance_key
-        if (recovery_verified and trusted and settings is not None
-                and trusted[1] in getattr(settings, "onebot_recovery_instances", ())):
-            from ling.kernel.onebot_recovery import capture_receiver_epoch
-
-            try:
-                recovery_epoch = await capture_receiver_epoch(settings.actor_id, trusted[1])
-            except Exception as exc:
-                logger.warning("OneBot recovery WS generation unavailable type=%s", type(exc).__name__)
+        scope = self._recovery_scope() if recovery_verified else None
+        if scope is not None:
+            recovery_epoch = await self._current_generation(scope)
+            # The epoch stays immutable. Reconnect on a verified change rather than
+            # silently promoting an earlier socket to another receiver generation.
+            self._generation_sockets[ws] = recovery_epoch
         self.clients += 1
         logger.info("NapCat 已连入 OneBot WS 服务端（当前 %d 个连接）", self.clients)
         try:
@@ -180,9 +269,10 @@ class OneBotWsServer:
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - 单个连接出错不影响其它
-            self.last_error = f"{type(exc).__name__}: {exc}"[:200]
+            self.last_error = f"connection_closed:{type(exc).__name__}"
             logger.warning("OneBot WS 连接异常结束：%s", self.last_error)
         finally:
+            self._generation_sockets.pop(ws, None)
             self.clients = max(0, self.clients - 1)
             logger.info("NapCat 断开 OneBot WS 服务端（剩余 %d 个连接）", self.clients)
 
@@ -193,9 +283,18 @@ class OneBotWsServer:
         import websockets
 
         self._server = await websockets.serve(self._handler, self.host, self.port)
+        if self._recovery_scope() is not None:
+            self._generation_watch = asyncio.create_task(
+                self._watch_recovery_generation(), name="onebot-reverse-generation",
+            )
         logger.info("OneBot WS 服务端已监听 ws://%s:%d", self.host, self.port)
 
     async def stop(self) -> None:
+        if self._generation_watch is not None:
+            self._generation_watch.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._generation_watch
+            self._generation_watch = None
         if self._server is not None:
             self._server.close()
             with contextlib.suppress(Exception):
@@ -211,6 +310,18 @@ class OneBotWsServer:
             "received": self.received,
             "token_configured": bool(self.token),
             "last_error": self.last_error,
+            "inbound": {
+                "last_heartbeat_at": self._last_heartbeat_at,
+                "last_heartbeat_reported_online": self._last_heartbeat_reported_online,
+                "last_message_frame_at": self._last_message_frame_at,
+                "processing_frames": self._processing_frames,
+                "last_processing_completed_at": self._last_processing_completed_at,
+                "last_recovery_accepted_at": self._last_recovery_accepted_at,
+                "last_recovery_rejection_at": self._last_recovery_rejection_at,
+                "last_recovery_reason": self._last_recovery_reason,
+                "generation_lookup_failed": self._generation_lookup_failed,
+                "generation_reconnects": self._generation_reconnects,
+            },
         }
 
 
