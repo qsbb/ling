@@ -1597,7 +1597,13 @@ class TurnCoordinator:
                 turn_tools = qq_browse.specs() if qq_browse is not None else ()
                 if qq_browse is not None:
                     split = next((i for i, m in enumerate(messages) if m.role != "system"), len(messages))
-                    messages[split:split] = await qq_browse.initial()
+                    viewport = await qq_browse.initial()
+                    messages[split:split] = viewport
+                    if len(compiled.annotated) == len(messages) - len(viewport):
+                        compiled.annotated[split:split] = [
+                            CompiledMessage(role=m.role, content=m.content, key="other", lane="qq_viewport")
+                            for m in viewport
+                        ]
                 tool_ledger = self._tool_ledger_for_turn(
                     config=config,
                     profile=profile,
@@ -4177,6 +4183,11 @@ class TurnCoordinator:
         # ---- 工具轮次 ----
         definitions = [asdict(tool) for tool in ledger.availability.tools] if ledger.availability else []
         allowed_names = {tool["name"] for tool in definitions}
+        # A continuous look can take one round trip per scroll/jump/return.
+        # Use the existing total call budget, without extending other tools.
+        batch_limit = 1 if ledger.explicit_tool_id else (
+            MAX_TOOL_CALLS_PER_TURN if ledger.turn_tool_ids else MAX_TOOL_BATCHES
+        )
         request_messages: list[ChatMessageIn] = list(messages)
         pending_results: list[ChatMessageIn] = []
         try:
@@ -4185,9 +4196,12 @@ class TurnCoordinator:
                 candidate_text: list[str] = []
                 tool_finish = False
                 stop_active = self._emergency_stops.is_stopped(window_id)
+                step_tools = allowed_names if rounds.batches < MAX_TOOL_BATCHES else (
+                    set(ledger.turn_tool_ids) or allowed_names
+                )
                 request_tools = tuple(
                     ToolDefinition(**tool) for tool in compile_tool_view(
-                        definitions, role="assistant", allowed_tools=allowed_names, stop_active=stop_active,
+                        definitions, role="assistant", allowed_tools=step_tools, stop_active=stop_active,
                     )
                 )
                 async for chunk, outcome in self._router.stream(
@@ -4201,7 +4215,7 @@ class TurnCoordinator:
                         None if not request_tools else
                         ("required" if rounds.batches == 0 else "none")
                         if ledger.explicit_tool_id
-                        else "none" if rounds.batches >= MAX_TOOL_BATCHES else "auto"
+                        else "none" if rounds.batches >= batch_limit else "auto"
                     ),
                     # 本期不主动开并行：各家支持度不同，而"结果按提出顺序
                     # 回灌"已经能容纳乱序完成。留给供应商默认。
@@ -4255,7 +4269,7 @@ class TurnCoordinator:
                     state.delivered = delivered
                     state.target_label = target_label
                     return
-                if rounds.batches >= (1 if ledger.explicit_tool_id else MAX_TOOL_BATCHES):
+                if rounds.batches >= batch_limit:
                     raise ModelError(
                         ModelErrorKind.error,
                         "工具调用已达批次上限，模型没有给出最终回答",
@@ -4397,7 +4411,8 @@ class TurnCoordinator:
                 else call.name in self._tool_allowlist or call.name in ledger.external_tool_ids
                 or call.name in ledger.turn_tool_ids
             )
-            if spec is None or not spec.model_callable or not allowed:
+            if (spec is None or not spec.model_callable or not allowed
+                    or (step > MAX_TOOL_BATCHES and call.name not in ledger.turn_tool_ids)):
                 _reject("tool_not_available", "这一轮没有开放这个工具，未执行")
                 continue
             try:

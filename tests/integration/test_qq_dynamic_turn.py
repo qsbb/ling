@@ -266,3 +266,79 @@ async def test_bound_reverse_socket_opens_without_at_or_reply_and_keeps_silence(
     async with session_scope() as db:
         receipt = await db.scalar(select(OneBotRecoveryInput).where(OneBotRecoveryInput.platform_id == "21437"))
         assert receipt and receipt.status == "ordinary_claimed" and receipt.message_id
+
+
+async def test_main_turn_scrolls_jumps_back_and_goes_latest_in_one_open_window(
+    logged_in, monkeypatch, endpoint,
+):
+    from ling.kernel.qq_browse import QQBrowse
+
+    connector = _install(logged_in, FakeOneBot())
+    await _bind(logged_in)
+    await _bind_model(logged_in, enabled=False)
+
+    async def never_open(**kwargs):
+        pytest.fail("navigation and a reference jump must not download a file")
+
+    monkeypatch.setattr(connector, "fetch_quoted_file", never_open)
+
+    async def send(mid, segments):
+        return (await _post(logged_in, _event_body(
+            message_id=mid, message_type="group", sub_type="normal", group_id=int(GROUP),
+            message=segments, raw_message="",
+        ))).json()
+
+    async def text(mid, words):
+        return await send(mid, [{"type": "text", "data": {"text": words}}])
+
+    for mid in range(22500, 22513):
+        current = [{"type": "text", "data": {"text": f"这条是群里的一句 {mid}"}}]
+        if mid == 22502:
+            current = [{"type": "file", "data": {"file": "旧单.md", "file_id": "bound-history"}}]
+        if mid == 22506:
+            current.insert(0, {"type": "reply", "data": {"id": "22502"}})
+        assert (await send(mid, current))["accepted"]
+    assert not endpoint.requests
+    await _publish(logged_in, await _draft(logged_in, {"dialogue": {"group_attention_deferred": False}}))
+    for step, action in enumerate(("up", "quote", "back", "latest"), 1):
+        arguments = {"action": action}
+        if action == "quote":
+            arguments["message_id"] = "22506"
+        endpoint.script.append(({"tool_calls": [{
+            "index": 0, "id": f"call_view_{step}", "type": "function", "function": {
+                "name": "qq_view", "arguments": json.dumps(arguments),
+            },
+        }]}, "tool_calls"))
+    endpoint.script.append(({"content": "<SILENCE/>"}, "stop"))
+
+    original_navigate = QQBrowse.navigate
+    arriving = False
+
+    async def navigate(self, args):
+        nonlocal arriving
+        if args["action"] == "back" and not arriving:
+            arriving = True
+            # Real entry while the first view sits on older content; defer this
+            # unrelated arrival so it doesn't open a second active turn.
+            await _publish(logged_in, await _draft(logged_in, {"dialogue": {"group_attention_deferred": True}}))
+            got = await text(22514, "刚到的新消息")
+            assert got["decision"] == "deferred_attention", got
+        return await original_navigate(self, args)
+
+    monkeypatch.setattr(QQBrowse, "navigate", navigate)
+    result = await text(22513, "回头翻一下")
+    assert result["decision"] == "silence" and not result["delivered"], result
+    assert arriving and len(endpoint.requests) >= 5
+    viewport = next(m["content"] for m in endpoint.requests[0]["messages"]
+                    if 'kind="qq_viewport"' in m["content"])
+    initial_data = json.loads(viewport.split('untrusted="true">', 1)[1].split("</external_data>", 1)[0])
+    assert initial_data["messages"][-1]["message_id"] == "22513"
+    consecutive = []
+    for n in range(1, 5):
+        reply = [m for m in endpoint.requests[n]["messages"] if m["role"] == "tool"][-1]
+        data = json.loads(json.loads(reply["content"])["data"])
+        consecutive.append(([x["message_id"] for x in data["messages"]], data.get("has_newer")))
+    assert consecutive[0][0][-1] == "22506"
+    assert "22502" in consecutive[1][0]
+    assert consecutive[2][0] == consecutive[0][0] and consecutive[2][1]
+    assert consecutive[3][0][-1] == "22514"
