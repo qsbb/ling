@@ -62,6 +62,10 @@ async def record_view_source(db: AsyncSession, message_id: str, envelope: Intera
     proof = f"{account}:{mid}:{quote}"
     if len(proof) + 1 + len(sender) <= 128:
         proof += ":" + sender
+        # The group card is a per-bubble label, not the person's global name/identity.
+        room_name = _label(envelope.sender_name, 64).replace("\x00", "").strip()
+        if room_name and len(proof) + 1 < 128:
+            proof += ":" + room_name[:127 - len(proof)]
     await db.execute(insert(IdempotencyKey).values(
         id=new_id("idem"), key=message_id, scope=_VIEW_SOURCE, result_ref=proof,
     ).on_conflict_do_nothing(index_elements=[IdempotencyKey.scope, IdempotencyKey.key]))
@@ -127,6 +131,14 @@ class QQViewport:
             return None
         matches = (await db.execute(query.where(query.selected_columns.mid == mid).limit(2))).all()
         return matches[0] if len(matches) == 1 else None
+
+    async def source(self, db: AsyncSession, local_id: str) -> Message | None:
+        """Revalidate an already-observed source for aftercare; no navigation/read side effect."""
+        query = await self._query(db)
+        if query is None or not local_id:
+            return None
+        rows = (await db.execute(query.where(Message.id == local_id).limit(2))).all()
+        return rows[0][0] if len(rows) == 1 else None
 
     async def target(self, db: AsyncSession, message_id: str, item_number: int) -> tuple[Message, MessageAttachment] | None:
         if type(item_number) is not int:
@@ -215,7 +227,7 @@ class QQViewport:
         rendered = []
         self._quotes.clear()
         for row, mid, proof in rows:
-            origin = (proof or "").split(":")
+            origin = (proof or "").split(":", 4)
             quote = origin[2] if len(origin) > 2 else ""
             sender = origin[3] if len(origin) > 3 else ""
             if quote:
@@ -228,8 +240,8 @@ class QQViewport:
                 self._items[mid, num] = a.id
                 chips.append({"number": num, "kind": a.kind, "name": _label(a.display_name, 150),
                               "size_bytes": a.size_bytes})
-            rendered.append({"message_id": mid, "sender": _label(labels.get(row.sender_subject_id), 80),
-                             "sender_account": sender or accounts.get(row.sender_subject_id),
+            rendered.append({"message_id": mid, "sender": _label(origin[4] if len(origin) > 4 else labels.get(row.sender_subject_id or ""), 80),
+                             "sender_account": sender or accounts.get(row.sender_subject_id or ""),
                              "text": _label(row.text, 480), "time": row.created_at.isoformat(),
                              "unread": row.attention_state == "unseen" and row.seen_at is None,
                              "quote_message_id": quote or None, "attachments": chips})

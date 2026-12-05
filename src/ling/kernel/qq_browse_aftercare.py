@@ -20,8 +20,8 @@ from ling.domains.memory.purge import current_generation, has_open_purge
 from ling.domains.memory.service import MemoryService
 from ling.infra.models import IdempotencyKey, Message, MessageAttachment, Subject, Window
 from ling.kernel.onebot_group_pilot import current_worker_source
-from ling.kernel.quote_resolver import _authorized, _visible
-from ling.kernel.visibility import group_id_from_window_ref
+from ling.kernel.qq_viewport import QQViewport
+from ling.kernel.quote_resolver import _authorized
 from ling.logging_setup import redact_value
 from ling.ports.model import ModelError
 from ling.settings.service import published_memory_policy
@@ -71,13 +71,10 @@ async def after_browse(
 
     async def source() -> Message | None:
         room = await session.get(Window, window_id, populate_existing=True)
-        if not room or room.archived or room.contact_unavailable or room.channel != "onebot":
+        if room is None:
             return None
-        gid = group_id_from_window_ref(room.platform_reference)
-        if (not gid or room.visibility != Visibility.group_scope
-                or room.platform_reference != f"{connector_instance}:group:{gid}"):
-            return None
-        msg = await _visible(session, message_id, room)
+        view = QQViewport(room.id, room.actor_id, connector_instance, receiver_account_ref)
+        msg = await view.source(session, message_id)
         if (not msg or msg.role != "user" or not msg.sender_subject_id
                 or not await current_worker_source(session, room, msg.id)):
             return None
@@ -143,7 +140,10 @@ async def after_browse(
     gen = await session.scalar(select(Subject.forget_generation).where(
         Subject.id == author,
     ).with_for_update())
-    if gen != generation or not await source():
+    if gen != generation:
+        return None
+    await session.scalar(select(Message.id).where(Message.id == message_id).with_for_update())
+    if not await source():
         return None
     refs = [f"message:{message_id}"]
     if attachment_id:
