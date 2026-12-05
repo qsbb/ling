@@ -111,3 +111,94 @@ async def test_clickable_public_link_uses_exact_authored_address_only(logged_in,
         assert opened.state == "readable" and opened.body == "纸灯活动改在周六。"
         assert urls == ["https://events.example.test/schedule"]
         assert item.text_excerpt is None and opened.body not in repr(opened)
+
+
+async def test_same_open_action_for_picture_voice_video_and_forward(logged_in, monkeypatch):
+    from types import SimpleNamespace
+
+    from ling.domains.media.describe import MediaDescriber, VideoRead
+    from ling.infra.asr_jobs import AsrJob
+    from ling.infra.models import MediaEvidenceRow, Message, utcnow
+    from ling.settings.window_policy import FixedConfigReader
+
+    fake = FakeOneBot()
+    connector = _install(logged_in, fake)
+    await _bind(logged_in)
+    await _grant_inbound(logged_in)
+    calls = []
+
+    async def get_forward(ids):
+        calls.append(("forward", ids))
+        return ["[合并转发记录(共1条):\n群友：转发里的路线已调整\n]"]
+
+    async def get_bytes(ref):
+        calls.append(("bytes", ref))
+        return b"dummy-video", "video/mp4"
+
+    async def describe_video(self, evidence, *, mode):
+        assert await self._fetch(evidence.media_ref) == (b"dummy-video", "video/mp4")
+        calls.append(("video-mode", mode))
+        return VideoRead("画面是一条湖边路", mode="frames", frames=4)
+
+    monkeypatch.setattr(connector, "_expand_forwards", get_forward)
+    monkeypatch.setattr(connector, "fetch_media", get_bytes)
+    monkeypatch.setattr(MediaDescriber, "describe_video", describe_video)
+
+    payloads = {
+        77901: ("image", {"file": "photo"}, "image"),
+        77902: ("record", {"file": "voice.silk"}, "audio"),
+        77903: ("video", {"file": "clip.mp4"}, "video"),
+        77904: ("forward", {"id": "forward-exact"}, "forward"),
+    }
+    for mid, (segment, data, _) in payloads.items():
+        incoming = await _post(logged_in, _event_body(
+            message_id=mid, message_type="group", group_id=int(GROUP), sub_type="normal",
+            message=[{"type": segment, "data": data}], raw_message="",
+        ))
+        assert incoming.json()["accepted"], incoming.text
+    assert not calls  # The observable cost is zero downloads or transcriptions on ingress.
+    assert not [x for x in fake.sent if x["action"] in {"send_group_msg", "get_forward_msg"}]
+
+    async with session_scope() as session:
+        rows = {a.kind: a for a in (await session.scalars(select(MessageAttachment))).all()}
+        w = await session.get(Window, rows["video"].window_id)
+        image = await session.get(MediaEvidenceRow, rows["image"].evidence_id)
+        image.description = "一幅手绘路线图"
+        image.description_origin = "model_inference"
+        audio = await session.get(Message, rows["audio"].message_id)
+        await session.flush()
+
+        async def read(kind, mid):
+            return await open_content(
+                session, window=w, receiver_account_ref="10001", connector=connector,
+                platform_message_id=str(mid), attachment_id=rows[kind].id,
+                router=SimpleNamespace(quota=None),
+                config_reader=FixedConfigReader(SimpleNamespace(
+                    resolve_profile=lambda _: SimpleNamespace(usable=True, enabled=True),
+                )),
+            )
+
+        opened = await read("image", 77901)
+        assert opened.state == "readable" and "推断" in opened.body and "手绘路线图" in opened.body
+        assert (await read("audio", 77902)).state == "no_transcript"
+        session.add(AsrJob(
+            id="fixture-read-only-existing-receipt", actor_id=w.actor_id, subject_id=audio.sender_subject_id,
+            window_id=w.id, mode="send", state="succeeded", request_key="fixture-77902", fingerprint="fixture-source-fprint",
+            source_message_id=audio.id, queued_at=utcnow(), text="语音里说从北边入口集合。",
+            payload={
+                "envelope": {"connector_instance": connector.instance_id, "external_event_id": "10001:77902"},
+                "audio": [{"evidence_id": rows["audio"].evidence_id}],
+            },
+            result={"audio": [{"text": "语音里说从北边入口集合。"}]},
+        ))
+        await session.flush()
+        audio_result = await read("audio", 77902)
+        assert audio_result.state == "readable" and "北边入口" in audio_result.body
+        forward = await read("forward", 77904)
+        assert forward.state == "readable" and "转发里的路线已调整" in forward.body
+        assert calls == [("forward", ["forward-exact"])]
+        video = await read("video", 77903)
+        assert video.state == "readable" and "湖边路" in video.body and "不代表看完" in video.body
+        assert calls[-2:] == [("bytes", "clip.mp4"), ("video-mode", "frames")]
+
+    assert not [x for x in fake.sent if x["action"] == "send_group_msg"]

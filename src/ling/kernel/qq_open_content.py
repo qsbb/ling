@@ -95,7 +95,7 @@ async def open_content(
     elif row.kind in {"image", "emoji", "audio", "video", "forward"}:
         result = await read_target_media(
             session, reference=ref, window=window, actor_id=window.actor_id, origin=origin,
-            connector=connector, router=router, config_reader=config_reader,
+            connector=connector, router=router, config_reader=config_reader, explicit_open=True, detail=detail,
         )
     else:
         return replace(blank, kind=row.kind, state="unsupported_type", message_id=message.message_id)
