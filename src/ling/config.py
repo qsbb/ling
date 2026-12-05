@@ -169,6 +169,7 @@ class Settings:
             if value.strip()
         )
     )
+    onebot_group_pilot: str = field(default_factory=lambda: os.environ.get("LING_ONEBOT_GROUP_PILOT", "").strip())
     # OneBot WS **服务端**（推荐）：ling 监听，NapCat 作为客户端连过来。
     # 实测这个方向能稳定收到消息事件；反向（ling 当客户端连 NapCat）
     # 只收得到心跳，收不到消息事件。

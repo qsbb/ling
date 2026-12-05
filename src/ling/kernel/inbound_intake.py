@@ -238,6 +238,7 @@ async def process_inbound_payload(app: object, connector: ChannelConnector, payl
                                   trusted_instance_key: tuple[str, str] | None = None,
                                   recovery_transport_verified: bool = False,
                                   recovery_connection_epoch: int | None = None,
+                                  group_pilot: Any = None,
                                   _asr_resume: tuple | None = None,
                                   _ticket_resume: tuple | None = None) -> dict:
     """处理一条已经解析好的平台事件（字典）。
@@ -249,7 +250,6 @@ async def process_inbound_payload(app: object, connector: ChannelConnector, payl
     ``connector`` 只要求满足 `ChannelConnector` 里被用到的部分：
     ``normalize_inbound`` 与 ``instance_id``。
     """
-    from ling.kernel.access import check_access
     from ling.ports.channel import ChannelError
 
     if getattr(connector, "_ling_runtime_active", True) is False:
@@ -319,11 +319,39 @@ async def process_inbound_payload(app: object, connector: ChannelConnector, payl
 
         if _resume or not isinstance(envelope, (InteractionEnvelope, RecallEvent)):
             return {"accepted": False, "reason": "recovery_not_live"}
-        return await receive(
+        from ling.kernel.onebot_group_pilot import dispatch
+
+        pilot = (group_pilot if group_pilot is not None
+                 and str(payload.get("group_id")) == group_pilot.group
+                 and str(payload.get("self_id")) == group_pilot.account
+                 and group_pilot.current() else None)
+        received = await receive(
             app, connector, trusted_instance_key[1], payload, envelope,
             verified_transport=recovery_transport_verified, connection_epoch=recovery_connection_epoch,
+            pilot=pilot,
         )
+        if pilot is None or "pilot_claim" not in received:
+            return received
+        pilot.receipt_id = received["pilot_claim"]
+        token = dispatch.set(pilot)
+        try:
+            if not await pilot.valid():
+                return {"accepted": False, "reason": "pilot_source_changed"}
+            normal = connector.normalize_inbound({**payload, "message_id": str(int(payload["message_id"]))})  # type: ignore[attr-defined]
+            return await _ordinary_inbound(app, connector, payload, normal, trusted_instance_key, preclaimed=True)
+        finally:
+            pilot.open = False
+            dispatch.reset(token)
+    return await _ordinary_inbound(app, connector, payload, envelope, trusted_instance_key,
+                                   _asr_resume=_asr_resume, _ticket_resume=_ticket_resume)
 
+
+async def _ordinary_inbound(app: Any, connector: Any, payload: dict, envelope: Any,
+                            trusted_instance_key: tuple[str, str] | None, *, preclaimed: bool = False,
+                            _asr_resume: tuple | None = None, _ticket_resume: tuple | None = None) -> dict:
+    from ling.kernel.access import check_access
+
+    _resume = _asr_resume or _ticket_resume
     # **撤回通知不是一条消息**：它有自己的类型，走自己的处理路径。
     # 放在白名单/去重/决策之前一点点，但仍然走完整的去重与日志——
     # 早退会把"重复撤回只记一条日志"这件事交给调用方，那是错的。
@@ -393,7 +421,7 @@ async def process_inbound_payload(app: object, connector: ChannelConnector, payl
     event_scope = _connector_event_scope(connector_instance, trusted_instance_key)
     async with session_scope() as session:
         conversation = ConversationService(session)
-        claimed = None if _resume else await conversation.claim_event(
+        claimed = None if _resume or preclaimed else await conversation.claim_event(
             scope=event_scope,
             key=envelope.external_event_id,
         )
@@ -516,7 +544,7 @@ async def process_inbound_payload(app: object, connector: ChannelConnector, payl
                 )
             else:
                 result = await bridge.handle(envelope)
-            if not _resume and result.accepted and (result.reply_text or result.retry_sticker) and not result.delivered:
+            if not _resume and not preclaimed and result.accepted and (result.reply_text or result.retry_sticker) and not result.delivered:
                 await conversation.release_event(scope=event_scope, key=envelope.external_event_id)
             # Pure media leaves the write pending in this session. Commit before reporting
             # success, inside the same retry boundary as the rest of inbound processing.
@@ -524,7 +552,7 @@ async def process_inbound_payload(app: object, connector: ChannelConnector, payl
         except WindowOriginConflictError as exc:
             logger.warning("平台会话归属冲突，事件暂不处理: %s", exc)
             await session.rollback()
-            if not _resume:
+            if not _resume and not preclaimed:
                 await conversation.release_event(
                     scope=event_scope,
                     key=envelope.external_event_id,
@@ -541,7 +569,7 @@ async def process_inbound_payload(app: object, connector: ChannelConnector, payl
         except Exception as exc:  # noqa: BLE001 - 任何失败都要能重投
             logger.exception("事件处理失败，撤回认领以便重投")
             await session.rollback()
-            if not _resume:
+            if not _resume and not preclaimed:
                 await conversation.release_event(
                     scope=event_scope,
                     key=envelope.external_event_id,
@@ -549,7 +577,7 @@ async def process_inbound_payload(app: object, connector: ChannelConnector, payl
             await session.commit()
             failed: dict = {
                 "accepted": False,
-                "reason": f"处理失败，可重投: {type(exc).__name__}",
+                "reason": f"处理失败: {type(exc).__name__}" if preclaimed else f"处理失败，可重投: {type(exc).__name__}",
             }
             if _ticket_resume:
                 failed["retry"] = True

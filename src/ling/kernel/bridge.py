@@ -62,6 +62,7 @@ from ling.kernel.autonomy import (
     shared_air_guard,
 )
 from ling.kernel.decision import DecisionContext, classify_text
+from ling.kernel.onebot_group_pilot import dispatch as pilot_dispatch
 from ling.kernel.turn import describe_turn_failure
 from ling.kernel.visibility import group_id_from_window_ref, is_group_window_ref
 from ling.logging_setup import emit_event
@@ -938,7 +939,8 @@ class InboundBridge:
             record_group_interest,
         )
 
-        group_id = group_id_from_window_ref(envelope.window_ref) if window.channel == "onebot" else None
+        group_id = (group_id_from_window_ref(envelope.window_ref)
+                    if window.channel == "onebot" and pilot_dispatch.get() is None else None)
         onebot = window.channel == "onebot"
         interest = None
         jargon_audience = None
@@ -954,7 +956,7 @@ class InboundBridge:
             # Bridge only from the actual speaker's latest message. Reversed-wake and
             # attention merges may include text from earlier messages.
             current_text = "".join(part.text or "" for part in envelope.parts if part.modality.value == "text")
-            if not current_text.startswith("[戳一戳："):
+            if pilot_dispatch.get() is None and not current_text.startswith("[戳一戳："):
                 direct = not is_group or envelope.mentions_actor or replied_to_actor
                 if not direct and is_group:
                     direct = await self._names_actor(window, current_text)
@@ -1613,7 +1615,8 @@ class InboundBridge:
         message = await self._session.get(Message, view.message_id)
         if message is None or message.memory_hidden_at is not None or message.retracted_at is not None:
             return
-        group_id = group_id_from_window_ref(envelope.window_ref) if window.channel == "onebot" else None
+        group_id = (group_id_from_window_ref(envelope.window_ref)
+                    if window.channel == "onebot" and pilot_dispatch.get() is None else None)
         if group_id and text and not text.startswith("[戳一戳：") and "[合并转发记录" not in text:
             from ling.domains.memory.group_jargon import enqueue_group_jargon
 
@@ -1651,7 +1654,7 @@ class InboundBridge:
 
     async def _group_history_access(self, window: Window, window_ref: str) -> GroupHistoryAccess | None:
         if (
-            window.visibility != "group_scope"
+            window.visibility != "group_scope" or pilot_dispatch.get() is not None
             or self._runtime_snapshot is None
             or self._runtime_snapshot.config.memory.shared_events != "enabled"
             or not isinstance(self._connector, GroupHistoryProvider)
@@ -2225,7 +2228,8 @@ class InboundBridge:
         channel: str,
         instance_key: tuple[str, str] | None,
     ) -> tuple[Window, bool]:
-        reference = str(envelope.window_ref or "")
+        pilot = pilot_dispatch.get()
+        reference = pilot.target if pilot is not None else str(envelope.window_ref or "")
         reference_match = or_(
             Window.connector_window_ref == reference,
             and_(Window.connector_window_ref.is_(None), Window.title == reference),
@@ -2268,7 +2272,7 @@ class InboundBridge:
             if bound_to_another is not None:
                 raise WindowOriginConflictError("平台会话已绑定其他实例，请先检查会话归属")
 
-        unknown_rows = list(
+        unknown_rows = [] if pilot is not None else list(
             (
                 await self._session.execute(
                     base.where(Window.origin_status == "unknown").limit(2)
@@ -2285,7 +2289,7 @@ class InboundBridge:
             actor_id=self._actor_id,
             persona_id=str(self._persona_id or ""),
             subject_id=subject_id,
-            title=envelope.window_ref,
+            title=f"QQ 群 {pilot.group}" if pilot is not None else envelope.window_ref,
             channel=channel,
             visibility="group_scope" if is_group else "subject_private",
             connector_window_ref=reference,
@@ -3052,6 +3056,9 @@ class InboundBridge:
 
         is_group = is_group_window_ref(envelope.window_ref)
         async def delivery_allowed() -> bool:
+            pilot = pilot_dispatch.get()
+            if pilot is not None and not await pilot.valid():
+                return False
             withdrawn = False
             window_matches = True
             if turn_id:
@@ -3060,7 +3067,7 @@ class InboundBridge:
                     current = await self._session.get(Window, delivery_turn.window_id, populate_existing=True)
                     window_matches = (
                         current is not None and not current.archived
-                        and current.platform_reference == envelope.window_ref
+                        and current.platform_reference == (pilot.target if pilot else envelope.window_ref)
                     )
                     # 票据续跑：一起看的其余几条也算这一轮的输入，撤回任何一条都中止。
                     source_match = Message.turn_id == turn_id

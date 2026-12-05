@@ -1206,6 +1206,18 @@ class OneBotV11Connector(ChannelConnector):
 
     async def _call(self, action: str, params: dict) -> object:
         """调用 OneBot HTTP API。"""
+        from ling.kernel.onebot_group_pilot import PREFIX, dispatch
+
+        # A background operation cannot turn a pilot storage reference into a platform target.
+        if str(params.get("group_id", "")).startswith(PREFIX) or str(params.get("user_id", "")).startswith(PREFIX):
+            raise ChannelError(ChannelErrorKind.rejected, "试点会话不是平台发送目标")
+        pilot = dispatch.get()
+        if pilot is not None:
+            if self is not pilot.connector or not await pilot.valid():
+                raise ChannelError(ChannelErrorKind.rejected, "试点连接或消息状态已变，本次不发送")
+            if (action == "send_private_msg" or (action == "send_group_msg" and str(params.get("group_id")) != pilot.group)
+                    or ("group_id" in params and str(params["group_id"]) != pilot.group)):
+                raise ChannelError(ChannelErrorKind.rejected, "试点回复只能发回原群")
         url = f"{self._config.api_base.rstrip('/')}/{action}"
         headers = {"Content-Type": "application/json"}
         if self._config.access_token:

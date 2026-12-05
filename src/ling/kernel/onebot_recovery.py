@@ -27,6 +27,7 @@ from ling.infra.models import (
     Window,
     utcnow,
 )
+from ling.kernel import onebot_group_pilot as gp
 from ling.kernel.access import check_access
 from ling.kernel.visibility import group_id_from_window_ref
 from ling.settings.connector_overrides import current_access_snapshot
@@ -236,7 +237,7 @@ async def capture_receiver_epoch(actor_id: str, instance_id: str) -> int | None:
 
 async def receive(app: Any, connector: Any, instance_id: str, payload: dict,
                   envelope: InteractionEnvelope | RecallEvent, *, verified_transport: bool,
-                  connection_epoch: int | None = None) -> dict[str, Any]:
+                  connection_epoch: int | None = None, pilot: gp.Pilot | None = None) -> dict[str, Any]:
     """Persist a verified group message or recall: do not enqueue model/tool work."""
     if not verified_transport:
         return _result("rejected", reason="transport_unverified")
@@ -266,7 +267,8 @@ async def receive(app: Any, connector: Any, instance_id: str, payload: dict,
     if capture_epoch is None or (connection_epoch is not None and connection_epoch != capture_epoch):
         return _result("rejected", reason="receiver_not_bound")
     verify = getattr(connector, "verified_recovery_receiver", None)
-    account = _stable_id(await verify()) if callable(verify) else None
+    account = (pilot.account if pilot is not None and pilot.current() else
+               _stable_id(await verify()) if callable(verify) else None)
     if not account:
         return _result("not_saved", reason="receiver_unverified")
     if account != payload_id or getattr(connector, "_ling_runtime_active", True) is False:
@@ -306,11 +308,38 @@ async def receive(app: Any, connector: Any, instance_id: str, payload: dict,
                                             instance_id=instance_id, epoch=bound.epoch, group_id=group)
                 db.add(route)
                 await db.flush()
-            prior = await db.scalar(select(OneBotRecoveryInput).where(
-                OneBotRecoveryInput.route_id == route.id,
-                OneBotRecoveryInput.platform_id == platform_id,
-            )) if platform_id is not None else None
-            result = await _record(db, app, route, prior, envelope, account, platform_id, plain)
+            # Shared route arbitration covers earlier epochs and legacy numeric spellings;
+            # an ordinary claim is never derived from "the new window was empty".
+            if platform_id is not None:
+                prior_query = select(OneBotRecoveryInput).join(OneBotRecoveryRoute).where(
+                    OneBotRecoveryRoute.actor_id == settings.actor_id,
+                    OneBotRecoveryRoute.instance_id == instance_id,
+                    OneBotRecoveryRoute.group_id == group,
+                    OneBotRecoveryInput.platform_id.in_(gp.spellings(platform_id)),
+                )
+                if not recall and pilot is None:
+                    # Existing capture-only behavior in other groups/epochs.
+                    prior_query = prior_query.where(OneBotRecoveryInput.route_id == route.id)
+                priors = list((await db.scalars(prior_query)).all())
+            else:
+                priors = []
+            if priors:
+                result = {}
+                for prior in priors:
+                    if recall and prior.status == "ordinary_claimed":
+                        from ling.domains.conversation.service import ConversationService
+
+                        await ConversationService(db, actor_id=settings.actor_id).retract_message(
+                            window_ref=gp.window_target(instance_id, account, group),
+                            platform_message_id=str(int(platform_id)),  # type: ignore[arg-type]
+                            trusted_instance_key=("onebot", instance_id),
+                        )
+                    result = await _record(db, app, route, prior, envelope, account, platform_id, plain)
+            elif (pilot is not None and pilot.current() and platform_id is not None
+                    and not recall and gp.eligible(payload, cutover=pilot.cutover)):
+                result = await gp.reserve(db, route, envelope, pilot, platform_id)
+            else:
+                result = await _record(db, app, route, None, envelope, account, platform_id, plain)
         # Only leaving session_scope successfully earns an ACK.
         return result
     except Exception as exc:

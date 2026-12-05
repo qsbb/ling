@@ -36,12 +36,13 @@ import asyncio
 import contextlib
 import json
 import logging
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
 
 from connectors.inbound_access import source_allowed
 
+from ling.kernel.onebot_group_pilot import Pilot, configured
 from ling.ports.channel import ChannelConnector
 
 logger = logging.getLogger("ling.connectors.onebot.ws_server")
@@ -129,6 +130,7 @@ class OneBotWsServer:
         self._server: Any = None
         self._generation_watch: asyncio.Task[None] | None = None
         self._generation_sockets: dict[Any, _RecoveryPeer] = {}
+        self._pilot_socket: Any = None
         self._generation_lookup_failed = False
         self._generation_reconnects = 0
         self._listener_history = _InboundObservation()
@@ -160,6 +162,7 @@ class OneBotWsServer:
 
     async def handle_raw(self, raw: str | bytes, *, recovery_transport_verified: bool = False,
                          recovery_connection_epoch: int | None = None,
+                         _pilot: Pilot | None = None,
                          _observation: _InboundObservation | None = None) -> dict | None:
         """解析一条原始帧并处理。坏帧只丢一条，不断连接。"""
         try:
@@ -202,6 +205,7 @@ class OneBotWsServer:
                 trusted_instance_key=self._trusted_instance_key,
                 recovery_transport_verified=recovery_transport_verified,
                 recovery_connection_epoch=recovery_connection_epoch,
+                **({"group_pilot": replace(_pilot)} if _pilot is not None else {}),
             )
         except Exception as exc:  # noqa: BLE001 - 单条失败不能断连接
             # Some nested exceptions contain platform payloads or secrets.
@@ -319,6 +323,24 @@ class OneBotWsServer:
             recovery_peer = _RecoveryPeer(scope, generation, _account_digest(asserted_id))
             self._generation_sockets[ws] = recovery_peer
         recovery_epoch = recovery_peer.generation.epoch if recovery_peer else None
+        pilot = None
+        if scope and recovery_epoch is not None and asserted_id is not None:
+            from websockets.protocol import State
+
+            settings = self._app.state.settings  # type: ignore[attr-defined]
+            cutover = configured(settings, scope[1], asserted_id)
+            if cutover is not None:
+                self._pilot_socket = ws
+                # HTTP provides send_group_msg even though ingress uses reverse WS.
+                # Do this once per socket, never on every pilot message.
+                verify = getattr(self._connector, "verified_recovery_receiver", None)
+                if callable(verify) and await verify(refresh=True) == asserted_id:
+                    pilot = Pilot(
+                        self._app, self._connector, scope[1], asserted_id,
+                        settings.onebot_group_pilot.split("/")[2], recovery_epoch, cutover,
+                        lambda: self._pilot_socket is ws and ws.state is State.OPEN
+                        and self._generation_sockets.get(ws) is recovery_peer,
+                    )
         self.clients += 1
         logger.info("NapCat 已连入 OneBot WS 服务端（当前 %d 个连接）", self.clients)
         try:
@@ -326,6 +348,7 @@ class OneBotWsServer:
                 await self.handle_raw(
                     raw, recovery_transport_verified=recovery_verified and recovery_epoch is not None,
                     recovery_connection_epoch=recovery_epoch,
+                    _pilot=pilot,
                     _observation=(recovery_peer.observation
                                   if recovery_epoch is not None and recovery_peer else None),
                 )
@@ -335,6 +358,8 @@ class OneBotWsServer:
             self.last_error = f"connection_closed:{type(exc).__name__}"
             logger.warning("OneBot WS 连接异常结束：%s", self.last_error)
         finally:
+            if self._pilot_socket is ws:
+                self._pilot_socket = None
             self._generation_sockets.pop(ws, None)
             self.clients = max(0, self.clients - 1)
             logger.info("NapCat 断开 OneBot WS 服务端（剩余 %d 个连接）", self.clients)
