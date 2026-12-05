@@ -906,6 +906,14 @@ outbox handler 里有非幂等副作用（记忆提取会写 Episode/Assertion�
 
 ## 6. 接入 QQ（OneBot V11）
 
+**引用文本文件**：默认只记录附件信息，不读取文件字节。确认该实例实际返回的文件 CDN 主机名后，
+可在连接器设置或 `LING_ONEBOT_FILE_ALLOWED_HOSTS` 显式配置**精确**域名（逗号分隔），
+不支持通配或自动信任子域，不要照搬图片域名。引用时优先使用消息段提供的受信 HTTPS 地址；
+群文件若没有可用地址，会尝试该群的 `get_group_file_url(group_id, file_id)`，此动作依赖
+NapCat 的 packet 后端。未取得受信地址时如实显示不可读。不需要开启 `enableLocalFile2Url`：
+该设置会使某些 `get_file` 响应包含体积膨胀的 base64；此实现不调用 `get_file`，也不读 NapCat 本机路径。
+
+
 OneBot V11 是 NapCat / Lagrange / go-cqhttp 共同实现的协议。ling 提供
 `POST /v1/onebot/events` 作为**事件上报地址**。
 

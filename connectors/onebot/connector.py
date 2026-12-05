@@ -47,6 +47,7 @@ from ling.contracts.v1 import (
     new_id,
 )
 from ling.ports.channel import (
+    AttachmentReadError,
     ChannelConnector,
     ChannelError,
     ChannelErrorKind,
@@ -1227,7 +1228,23 @@ class OneBotV11Connector(ChannelConnector):
         if client is None:
             client = httpx.AsyncClient(timeout=self._config.timeout_seconds)
         try:
-            response = await client.post(url, json=params, headers=headers)
+            if action in {"get_group_file_url", "get_msg"}:
+                from .quoted_file import CONTROL_BYTES, MESSAGE_BYTES, bounded_body
+
+                limit = MESSAGE_BYTES if action == "get_msg" else CONTROL_BYTES
+
+                async with client.stream(
+                    "POST", url, json=params, headers={**headers, "Accept-Encoding": "identity"},
+                    follow_redirects=False,
+                ) as streaming:
+                    try:
+                        # This is a small control response, never the file bytes.
+                        raw = await bounded_body(streaming, limit) if streaming.status_code == 200 else b""
+                    except AttachmentReadError:
+                        raise ChannelError(ChannelErrorKind.rejected, "文件链接响应超过限制或编码无效") from None
+                    response = httpx.Response(streaming.status_code, content=raw)
+            else:
+                response = await client.post(url, json=params, headers=headers)
         except httpx.HTTPError as exc:
             if action in {"send_private_msg", "send_group_msg"} and isinstance(
                 exc, (httpx.ReadError, httpx.ReadTimeout, httpx.WriteError, httpx.WriteTimeout, httpx.RemoteProtocolError),
@@ -1288,6 +1305,17 @@ class OneBotV11Connector(ChannelConnector):
                 if actual and self._config.self_id and actual != self._config.self_id:
                     self._pilot_identity_revision = getattr(self, "_pilot_identity_revision", 0) + 1
             return data
+        if action == "get_group_file_url":
+            from .quoted_file import EXPIRED, NO_PACKET
+
+            detail = next((body[k] for k in ("wording", "message", "msg") if body.get(k)), "")
+            if detail == EXPIRED:
+                raise ChannelError(ChannelErrorKind.rejected, EXPIRED)
+            if isinstance(detail, str) and (detail == NO_PACKET or detail.startswith(NO_PACKET + "，")):
+                raise ChannelError(ChannelErrorKind.unsupported, NO_PACKET)
+            # No raw URLs, filenames, credentials or backend stack traces from this action.
+            kind = ChannelErrorKind.unsupported if retcode == 1404 else ChannelErrorKind.rejected
+            raise ChannelError(kind, "未取得群文件链接")
         if status == "async" or retcode == 1:
             # 异步提交：结果未知，不能算成功也不能算失败
             raise ChannelError(
@@ -1816,6 +1844,17 @@ class OneBotV11Connector(ChannelConnector):
             return block + "\n]"
 
         return [await expand(forward_id, 1, frozenset()) for forward_id in forward_ids]
+
+    async def fetch_quoted_file(
+        self, *, file_id: str | None, url: str | None, group_id: str | None, max_bytes: int,
+    ) -> bytes:
+        """Read one proven quote's file; never invoke NapCat's on-disk get_file."""
+        from .quoted_file import fetch
+
+        return await fetch(
+            self._call, hosts=self._config.file_allowed_hosts, file_id=file_id,
+            url=url, group_id=group_id, max_bytes=max_bytes,
+        )
 
     async def fetch_media(self, media_ref: str) -> tuple[bytes, str]:
         """下载媒体。OneBot 的图片/语音给的是 http(s) url 或本地 file 路径。
