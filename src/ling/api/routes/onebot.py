@@ -157,8 +157,10 @@ async def recovery_status(instance_id: str, request: Request, auth: OwnerAuth,
         server = getattr(state, "onebot_ws_server", None)
     reverse_ws = None
     if isinstance(server, OneBotWsServer):
-        status = server.status()
-        reverse_ws = {"clients": status["clients"], "received": status["received"], **status["inbound"]}
+        reverse_ws = server.recovery_status(
+            scope=(actor_id, instance_id), epoch=binding.epoch if binding else None,
+            account_digest=binding.account_digest if binding else None,
+        )
     return {
         "enabled": instance_id in request.app.state.settings.onebot_recovery_instances,
         "mode": "receive_only", "replies_enabled": False, "epoch": binding.epoch if binding else 0,
