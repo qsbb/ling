@@ -12,13 +12,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts.v1 import InteractionEnvelope
 from ling.domains.consent.service import ConsentService
-from ling.domains.conversation.service import QuoteAttachment, ReplyReference
+from ling.domains.conversation.service import MAX_QUOTE_ATTACHMENTS_SHOWN, ReplyReference
 from ling.domains.media.service import INBOUND_SCOPE
 from ling.domains.media.text_reader import (
     DEADLINE_SECONDS,
     MAX_BYTES,
     MAX_CHARS,
-    MAX_FILES,
     RETRY_SECONDS,
     AttachmentReadError,
     preflight,
@@ -26,7 +25,7 @@ from ling.domains.media.text_reader import (
 )
 from ling.infra.models import Message, MessageAttachment, Window, utcnow
 from ling.kernel.visibility import group_id_from_window_ref
-from ling.kernel.voice_quotes import choose_to_read_file
+from ling.kernel.voice_quotes import QuotedFileCandidate, choose_quoted_files
 
 if TYPE_CHECKING:
     from ling.models.router import ModelRouter
@@ -75,6 +74,16 @@ async def _authorized(session: AsyncSession, sender: str | None, owner: str | No
     return False
 
 
+
+def _prior_failure(row: MessageAttachment) -> str | None:
+    if row.read_state in {"expired", "unsupported_type", "not_text", "too_large"} or (
+        row.read_state in {"channel_unavailable", "failed", "timeout"}
+        and row.read_at and utcnow() - row.read_at < timedelta(seconds=RETRY_SECONDS)
+    ):
+        return row.read_state
+    return None
+
+
 async def read_quote_files(
     session: AsyncSession,
     reference: ReplyReference,
@@ -89,87 +98,103 @@ async def read_quote_files(
 ) -> ReplyReference:
     if (
         not reference.message
-        or not reference.attachments
+        or not any(a.kind in {"file", "onlinefile", "unknown"} for a in reference.attachments)
         or window.channel != "onebot"
         or window.archived
     ):
         return reference
     mid = reference.message.message_id
     group = group_id_from_window_ref(envelope.window_ref)
-    deadline: float | None = None
-    wants_content: bool | None = None
-    remaining_chars = MAX_CHARS
-    count = 0
-    items: list[QuoteAttachment] = []
-    for item in reference.attachments:
-        if item.kind not in {"file", "onlinefile", "unknown"}:
-            items.append(item)
-            continue
+    items = list(reference.attachments)
+    candidates: dict[int, MessageAttachment] = {}
+    receiver = envelope.receiver_account_ref
+    getter = getattr(connector, "fetch_quoted_file", None)
+    check = getattr(connector, "recovery_header_matches", None)
+    message = await _visible(session, mid, window)
+    if not message:
+        return replace(reference, message=None, attachments=())
+    authorized = await _authorized(session, message.sender_subject_id, window.subject_id)
+    shown = reference.attachments[:MAX_QUOTE_ATTACHMENTS_SHOWN]
+    scoped = select(MessageAttachment).where(
+        MessageAttachment.actor_id == window.actor_id,
+        MessageAttachment.window_id == window.id,
+        MessageAttachment.message_id == mid,
+    )
+    file_ids = [a.id for a in shown if a.kind == "file"]
+    rows = {
+        r.id: r for r in (await session.scalars(scoped.where(MessageAttachment.id.in_(file_ids)))).all()
+    } if file_ids else {}
+    for number, item in enumerate(shown, start=1):
+        if item.kind in {"onlinefile", "unknown"}:
+            items[number - 1] = replace(item, read_state="unsupported_type")
         if item.kind != "file":
-            items.append(replace(item, read_state="unsupported_type"))
             continue
-        if count >= MAX_FILES or remaining_chars <= 0:
-            items.append(item)
-            continue
-        count += 1
-        row = await session.scalar(
-            select(MessageAttachment)
-            .where(
-                MessageAttachment.id == item.id,
-                MessageAttachment.actor_id == window.actor_id,
-                MessageAttachment.window_id == window.id,
-                MessageAttachment.message_id == mid,
-            )
-            .with_for_update(skip_locked=True)
-        )
-        message = await _visible(session, mid, window)
-        if not message:
-            return replace(reference, message=None, attachments=())
+        row = rows.get(item.id)
         if row is None:
-            items.append(replace(item, read_state="unavailable"))
+            items[number - 1] = replace(item, read_state="unavailable")
             continue
-        # Keep the source scope independent of the questioner's identity.
         ref = row.platform_ref
-        receiver = envelope.receiver_account_ref
         if (
             not receiver
             or ref.get("instance") != envelope.connector_instance
             or ref.get("receiver") != receiver
             or getattr(connector, "instance_id", None) != envelope.connector_instance
         ):
-            items.append(replace(item, read_state="channel_unavailable"))
+            items[number - 1] = replace(item, read_state="channel_unavailable")
             continue
-        moment = utcnow()
-        excerpt = ""
-        total = None
-        if not await _authorized(session, message.sender_subject_id, window.subject_id):
-            items.append(replace(item, read_state="consent_required"))
+        if not authorized:
+            items[number - 1] = replace(item, read_state="consent_required")
             continue
-        if row.read_state in {"expired", "unsupported_type", "not_text", "too_large"} or (
-            row.read_state in {"channel_unavailable", "failed", "timeout"}
-            and row.read_at
-            and moment - row.read_at < timedelta(seconds=RETRY_SECONDS)
-        ):
-            items.append(replace(item, read_state=row.read_state))
+        if prior := _prior_failure(row):
+            items[number - 1] = replace(item, read_state=prior)
             continue
         try:
             preflight(row.display_name, row.size_bytes)
-            getter = getattr(connector, "fetch_quoted_file", None)
-            check = getattr(connector, "recovery_header_matches", None)
             if not callable(getter) or not callable(check) or not check(receiver):
                 raise AttachmentReadError("channel_unavailable")
-            if wants_content is None:
-                wants_content = await choose_to_read_file(router, config, question)
-                if wants_content:
-                    deadline = asyncio.get_running_loop().time() + DEADLINE_SECONDS
-            if not wants_content:
-                items.append(replace(item, read_state="not_requested"))
-                continue
+        except AttachmentReadError as exc:
+            items[number - 1] = replace(item, read_state=exc.state)
+            continue
+        candidates[number] = row
+        # A previously read file still must be selected in *this* turn.
+        items[number - 1] = replace(item, read_state="not_requested")
+
+    if not candidates or not callable(getter) or not callable(check):
+        return replace(reference, attachments=tuple(items))
+    selected = await choose_quoted_files(
+        router, config, question,
+        tuple(QuotedFileCandidate(n, row.kind, row.display_name, row.size_bytes) for n, row in candidates.items()),
+        allow_implicit=sum(a.kind in {"file", "onlinefile"} for a in reference.attachments) == 1,
+    )
+    deadline = asyncio.get_running_loop().time() + DEADLINE_SECONDS
+    remaining_chars = MAX_CHARS
+    for number, candidate in candidates.items():
+        if number not in selected or remaining_chars <= 0:
+            continue
+        item = items[number - 1]
+        # Two turns choosing different files should not block each other's read.
+        row = await session.scalar(
+            scoped.where(MessageAttachment.id == candidate.id)
+            .with_for_update(skip_locked=True).execution_options(populate_existing=True)
+        )
+        if row is None:
+            items[number - 1] = replace(item, read_state="unavailable")
+            continue
+        if prior := _prior_failure(row):
+            items[number - 1] = replace(item, read_state=prior)
+            continue
+        ref = row.platform_ref
+        moment = utcnow()
+        excerpt = ""
+        total = None
+        try:
             # Do not rely on pre-model checks for external I/O after a slow choice.
             if not await _visible(session, mid, window):
                 return replace(reference, message=None, attachments=())
-            if not check(receiver):
+            if (ref.get("instance") != envelope.connector_instance
+                    or ref.get("receiver") != receiver or not check(receiver)):
                 raise AttachmentReadError("channel_unavailable")
+            preflight(row.display_name, row.size_bytes)
             if not await _authorized(session, message.sender_subject_id, window.subject_id):
                 raise AttachmentReadError("consent_required")
             async with asyncio.timeout_at(deadline):
@@ -211,7 +236,7 @@ async def read_quote_files(
         # Deliberately retain *zero* bytes after this turn, not a durable plaintext cache.
         row.read_state, row.read_reason, row.read_at = state, state, moment
         row.expires_at, row.text_excerpt = moment, None
-        items.append(replace(item, read_state=state, excerpt=excerpt, total_chars=total))
+        items[number - 1] = replace(item, read_state=state, excerpt=excerpt, total_chars=total)
         logger.info("quote_attachment_read kind=file state=%s", state)
     return replace(reference, attachments=tuple(items))
 

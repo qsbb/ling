@@ -307,6 +307,9 @@ def _as_utc(value: datetime) -> datetime:
     return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
 
 
+MAX_QUOTE_ATTACHMENTS_SHOWN = 16
+
+
 @dataclass(frozen=True)
 class QuoteAttachment:
     id: str

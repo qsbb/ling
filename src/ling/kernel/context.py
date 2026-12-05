@@ -32,6 +32,7 @@ from ling.config import get_settings
 from ling.contracts.v1 import CapabilityDescriptor, ContextContribution, Origin, Visibility
 from ling.domains.consent.service import ConsentService
 from ling.domains.conversation.service import (
+    MAX_QUOTE_ATTACHMENTS_SHOWN,
     PLATFORM_MESSAGE_ID_SCOPE,
     ConversationService,
     MessageView,
@@ -2684,7 +2685,7 @@ class ContextCompiler:
                 }
                 attachment_lines = []
                 bodies = []
-                for a in reply_reference.attachments[:16]:
+                for a in reply_reference.attachments[:MAX_QUOTE_ATTACHMENTS_SHOWN]:
                     name = f"「{a.display_name}」" if a.display_name else ""
                     size = f"，{a.size_bytes} 字节" if a.size_bytes is not None else ""
                     state = state_labels.get(a.read_state, "内容当前不可用")
@@ -2694,8 +2695,8 @@ class ContextCompiler:
                     if a.excerpt:
                         bodies.append(_wrap_external_data(f"附件 {len(attachment_lines)}：\n" + a.excerpt,
                                                           kind="quoted_attachment_content"))
-                if len(reply_reference.attachments) > 16:
-                    attachment_lines.append(f"另有 {len(reply_reference.attachments) - 16} 个附件")
+                if len(reply_reference.attachments) > MAX_QUOTE_ATTACHMENTS_SHOWN:
+                    attachment_lines.append(f"另有 {len(reply_reference.attachments) - MAX_QUOTE_ATTACHMENTS_SHOWN} 个附件")
                 quote_text += "\n" + "\n".join([
                     _wrap_external_data("\n".join(attachment_lines), kind="attachment_metadata"), *bodies,
                 ])

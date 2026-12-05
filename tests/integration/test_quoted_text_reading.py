@@ -24,7 +24,7 @@ from tests.integration.test_onebot_loop import (
 pytestmark = pytest.mark.w0_web
 
 
-def _model_choice(env, monkeypatch, *, action="read", payload=None):
+def _model_choice(env, monkeypatch, *, action="read", payload=None, metadata=None):
     """Stub the provider only; the real application builds and parses the choice call."""
     router = env.app.state.router
     original = router.stream
@@ -33,7 +33,10 @@ def _model_choice(env, monkeypatch, *, action="read", payload=None):
     async def stream(config, *, messages, **kwargs):
         if messages[0].content == FILE_DECISION_PROMPT:
             assert kwargs["profile"] == "dialogue.fast" and not kwargs["allow_fallback"]
-            seen.append(messages[1].content)
+            request = json.loads(messages[1].content)
+            seen.append(request["request"])
+            if metadata is not None:
+                metadata.append(request["quoted_attachment_metadata"])
             output = json.dumps({"action": action}) if payload is None else payload
             split = len(output) // 2
             yield ModelChunk(delta=output[:split]), StreamOutcome()
@@ -237,3 +240,76 @@ async def test_quote_and_mention_do_not_automatically_open_files(
     assert decisions == ([instruction] if allowed else [])
     assert len(downloads) == int(expected == "readable")
     assert prompt["context"]["reply_attachments"] == [{"kind": "file", "read_state": expected}]
+
+
+@pytest.mark.parametrize(
+    ("question", "payload", "selected"),
+    [
+        ("只看计划 A，不看 B", '{"action":"read","items":[1]}', ("opaque-alpha",)),
+        ("只看计划 B，不看 A", '{"action":"read","items":[2]}', ("opaque-beta",)),
+        ("都不要打开，回复收到", '{"action":"respond"}', ()),
+        ("没说要哪份，你先回复", '{"action":"read"}', ()),
+        ("只看第五份说明，前面的不用打开", '{"action":"read","items":[5]}', ("opaque-fifth",)),
+    ],
+)
+async def test_multi_file_quote_reads_only_explicit_model_selections(
+    logged_in, monkeypatch, question, payload, selected,
+):
+    connector = _install(logged_in, FakeOneBot())
+    await _bind(logged_in)
+    await _grant_inbound(logged_in)
+    metadata = []
+    decisions = _model_choice(logged_in, monkeypatch, payload=payload, metadata=metadata)
+    downloads = []
+
+    async def fetch(**kwargs):
+        downloads.append(kwargs["file_id"])
+        return b"fixture"
+
+    monkeypatch.setattr(connector, "fetch_quoted_file", fetch)
+
+    async def post(mid, segments):
+        response = await _post(
+            logged_in,
+            _event_body(
+                message_id=mid, message_type="group", group_id=int(GROUP),
+                sub_type="normal", message=segments, raw_message="",
+            ),
+        )
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    await post(99021, [
+        {"type": "file", "data": {
+            "file": "计划 A.md", "file_id": "opaque-alpha", "file_size": 12,
+            "url": "https://file.invalid/secret-alpha",
+        }},
+        {"type": "file", "data": {
+            "file": "计划 B.txt", "file_id": "opaque-beta", "file_size": 24,
+            "url": "https://file.invalid/secret-beta",
+        }},
+        {"type": "file", "data": {"file": "展开.pdf", "file_id": "opaque-pdf"}},
+        {"type": "file", "data": {"file": "历史.zip", "file_id": "opaque-zip"}},
+        {"type": "file", "data": {"file": "第五份说明.md", "file_id": "opaque-fifth", "file_size": 48}},
+    ])
+    assert not decisions and not downloads
+    response = await post(99022, [
+        {"type": "reply", "data": {"id": 99021}},
+        {"type": "at", "data": {"qq": "10001"}},
+        {"type": "text", "data": {"text": question}},
+    ])
+    assert decisions == [question]
+    assert metadata == [[
+        {"number": 1, "kind": "file", "name": "计划 A.md", "size_bytes": 12},
+        {"number": 2, "kind": "file", "name": "计划 B.txt", "size_bytes": 24},
+        {"number": 5, "kind": "file", "name": "第五份说明.md", "size_bytes": 48},
+    ]]
+    assert tuple(downloads) == selected
+    prompt = await _prompt_for(response)
+    assert prompt["context"]["reply_attachments"] == [
+        {"kind": "file", "read_state": (
+            "readable" if key in selected else
+            "unsupported_type" if key in {"opaque-pdf", "opaque-zip"} else "not_requested"
+        )}
+        for key in ("opaque-alpha", "opaque-beta", "opaque-pdf", "opaque-zip", "opaque-fifth")
+    ]
