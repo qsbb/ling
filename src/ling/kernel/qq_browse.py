@@ -43,7 +43,7 @@ _OPEN = ToolSpec(
         "打开这一轮你在当前 QQ 会话实际看见的具体内容。输入消息 ID 和它显示的附件/链接/卡片编号。"
         "没被点名也可以出于兴趣打开，别自动打开每样东西；只知道标题时不要说读过正文。"
     ),
-    ToolRisk.read_only, False, True, model_callable=True, model_result_chars=4500,
+    ToolRisk.read_only, False, True, timeout_seconds=30.0, model_callable=True, model_result_chars=4500,
     input_schema={
         "type": "object",
         "required": ["message_id", "item_number"],

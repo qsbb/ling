@@ -18,6 +18,8 @@ from ling.infra.asr_jobs import AsrJob
 from ling.infra.models import MediaReadJob, MessageAttachment, Window
 from ling.kernel.onebot_group_pilot import current_worker_source
 from ling.kernel.quote_resolver import ContentOrigin, _authorized, _visible
+from ling.ports.channel import ChannelError
+from ling.ports.speech import SpeechError
 
 _KINDS = {"image", "emoji", "audio", "video", "forward"}
 _MAX_ITEMS = 8
@@ -147,7 +149,7 @@ async def read_target_media(
     if not await visible():
         return blank
     author = reference.message.sender_subject_id
-    deadline = asyncio.get_running_loop().time() + 6
+    deadline = asyncio.get_running_loop().time() + (26 if explicit_open else 6)
     budget = _MAX_CHARS
     results = []
     for i, item in enumerate(reference.attachments):
@@ -208,6 +210,16 @@ async def read_target_media(
                     source_event=f"{receiver}:{reference.platform_id}",
                     namespace=namespace,
                 )
+                if (explicit_open and state == "not_requested" and config_reader is not None
+                        and callable(getattr(connector, "fetch_media", None))):
+                    from ling.kernel.qq_voice_open import listen_to_voice
+
+                    async with asyncio.timeout_at(deadline):
+                        state, words = await listen_to_voice(
+                            session, window=window, evidence=evidence, author=author, message_id=message_id,
+                            fetch=connector.fetch_media, visible=visible,  # type: ignore[attr-defined]
+                            config=await config_reader.effective(),
+                        )
                 prepared = (
                     _excerpt(prepared, "语音转写：", words, budget)
                     if words
@@ -313,7 +325,7 @@ async def read_target_media(
                         except LookupError:
                             return blank
                         prepared = _excerpt(prepared, "视觉模型的推断：", result, budget)
-        except (TimeoutError, MediaDescribeError):
+        except (TimeoutError, MediaDescribeError, SpeechError, ChannelError):
             prepared = replace(prepared, read_state="failed", excerpt="", total_chars=None)
 
         if not await visible():

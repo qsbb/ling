@@ -175,6 +175,7 @@ async def test_same_open_action_for_picture_voice_video_and_forward(logged_in, m
                 router=SimpleNamespace(quota=None),
                 config_reader=FixedConfigReader(SimpleNamespace(
                     resolve_profile=lambda _: SimpleNamespace(usable=True, enabled=True),
+                    binding=lambda _: None,
                 )),
             )
 
@@ -200,5 +201,74 @@ async def test_same_open_action_for_picture_voice_video_and_forward(logged_in, m
         video = await read("video", 77903)
         assert video.state == "readable" and "湖边路" in video.body and "不代表看完" in video.body
         assert calls[-2:] == [("bytes", "clip.mp4"), ("video-mode", "frames")]
+
+    assert not [x for x in fake.sent if x["action"] == "send_group_msg"]
+
+
+async def test_fresh_group_voice_uses_asr_as_read_only_not_send(logged_in, monkeypatch):
+    import io
+    import shutil
+    import wave
+    from types import SimpleNamespace
+
+    if not shutil.which("ffmpeg"):
+        pytest.skip("the actual QQ audio preparation path depends on ffmpeg")
+
+    from ling.infra.asr_jobs import AsrCallReservation, AsrJob
+    from ling.settings.window_policy import FixedConfigReader
+
+    fake = FakeOneBot()
+    connector = _install(logged_in, fake)
+    await _bind(logged_in)
+    await _grant_inbound(logged_in)
+    open_calls = []
+
+    content = io.BytesIO()
+    with wave.open(content, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(16000)
+        wav.writeframes(b"\x00\x10\x00\xf0" * 16000)
+
+    async def fetch(ref):
+        open_calls.append(ref)
+        return content.getvalue(), "audio/wav"
+
+    async def transcribe(req, *, call):
+        assert req.model_id == "fixture-asr" and req.audio.content.startswith(b"RIFF")
+        async with session_scope() as concurrent:
+            reservation = await concurrent.get(AsrCallReservation, (call.operation_id, 1, 0))
+            assert reservation and reservation.seconds == 2
+        return SimpleNamespace(text="请从后面的小门进。")
+
+    async def provider(*args, **kwargs):
+        return SimpleNamespace(
+            ok=True, model_id="fixture-asr", provider_id="fixture-tts",
+            provider=SimpleNamespace(transcribe=transcribe), capabilities=SimpleNamespace(file_transcription=True),
+        )
+
+    monkeypatch.setattr(connector, "fetch_media", fetch)
+    monkeypatch.setattr("ling.kernel.qq_voice_open.build_asr_provider", provider)
+    got = await _post(logged_in, _event_body(
+        message_id=77905, message_type="group", group_id=int(GROUP), sub_type="normal",
+        message=[{"type": "record", "data": {"file": "new-voice.silk"}}], raw_message="",
+    ))
+    assert got.json()["accepted"] and not open_calls
+    async with session_scope() as session:
+        a = await session.scalar(select(MessageAttachment).where(MessageAttachment.kind == "audio"))
+        w = await session.get(Window, a.window_id)
+        assert await session.scalar(select(AsrJob)) is None
+        result = await open_content(
+            session, window=w, receiver_account_ref="10001", connector=connector,
+            platform_message_id="77905", attachment_id=a.id,
+            config_reader=FixedConfigReader(SimpleNamespace(
+                providers={"fixture-tts": SimpleNamespace(extra={"asr_daily_seconds": 2})}, revision=4,
+            )),
+        )
+        assert result.state == "readable" and "小门" in result.body
+        assert open_calls == ["new-voice.silk"]
+        asr = await session.scalar(select(AsrJob))
+        assert asr and asr.mode == "observe" and asr.submission == "suppressed"
+        assert asr.state == "succeeded" and not (asr.text or asr.payload or asr.result)
 
     assert not [x for x in fake.sent if x["action"] == "send_group_msg"]
