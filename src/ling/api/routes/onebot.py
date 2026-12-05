@@ -150,6 +150,8 @@ async def recovery_status(instance_id: str, request: Request, auth: OwnerAuth,
     rows = (await session.execute(query)).all() if binding is not None else []
     from connectors.onebot.ws_server import OneBotWsServer
 
+    from ling.kernel.onebot_recovery import group_mode
+
     state = request.app.state
     runtime = getattr(state, "connector_runtime", None)
     server = runtime.components("onebot", instance_id).get("onebot_ws_server") if runtime else None
@@ -161,9 +163,15 @@ async def recovery_status(instance_id: str, request: Request, auth: OwnerAuth,
             scope=(actor_id, instance_id), epoch=binding.epoch if binding else None,
             account_digest=binding.account_digest if binding else None,
         )
+
+    enabled = instance_id in state.settings.onebot_recovery_instances
+    mode = group_mode(enabled=enabled, bound=binding is not None)
     return {
-        "enabled": instance_id in request.app.state.settings.onebot_recovery_instances,
-        "mode": "receive_only", "replies_enabled": False, "epoch": binding.epoch if binding else 0,
+        "enabled": enabled, "mode": mode,
+        # Ordinary admission does not itself promise a reply; access, attention,
+        # model choice and channel delivery still apply. Never show a false green.
+        "replies_enabled": None if mode == "ordinary" else False,
+        "epoch": binding.epoch if binding else 0,
         "events": [{
             "event_id": event.id, "epoch": route.epoch, "state": event.status, "reason": event.reason,
             "at_self": event.mentions_actor, "received_at": event.received_at.isoformat(),

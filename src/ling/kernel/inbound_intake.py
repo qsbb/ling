@@ -258,7 +258,16 @@ async def process_inbound_payload(app: object, connector: ChannelConnector, payl
     # （`_ticket_resume`，见 `kernel/attention_tickets_runtime`）。续跑的事件在
     # 第一次收到时已经认领过，这里不再认领、不再补昵称、失败也不撤回认领。
     _resume = _asr_resume or _ticket_resume
-    from ling.kernel.onebot_recovery import applies, receive
+    from ling.kernel.onebot_recovery import applies, bound_group_guard, group_event_kind, receive
+
+    group_guard = await bound_group_guard(
+        app, connector, trusted_instance_key,
+        group_event_kind(payload, resumed_group=bool(
+            _resume and is_group_window_ref(_resume[0].window_ref)
+        )),
+    )
+    if group_guard is not None:
+        return group_guard
 
     recovery = trusted_instance_key is not None and applies(
         app.state.settings, connector, trusted_instance_key, payload,  # type: ignore[attr-defined]
