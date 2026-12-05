@@ -148,6 +148,17 @@ async def recovery_status(instance_id: str, request: Request, auth: OwnerAuth,
              .where(OneBotRecoveryRoute.actor_id == actor_id, OneBotRecoveryRoute.instance_id == instance_id)
              .order_by(OneBotRecoveryInput.ordinal.desc()).limit(limit))
     rows = (await session.execute(query)).all() if binding is not None else []
+    from connectors.onebot.ws_server import OneBotWsServer
+
+    state = request.app.state
+    runtime = getattr(state, "connector_runtime", None)
+    server = runtime.components("onebot", instance_id).get("onebot_ws_server") if runtime else None
+    if server is None and instance_id == "default":
+        server = getattr(state, "onebot_ws_server", None)
+    reverse_ws = None
+    if isinstance(server, OneBotWsServer):
+        status = server.status()
+        reverse_ws = {"clients": status["clients"], "received": status["received"], **status["inbound"]}
     return {
         "enabled": instance_id in request.app.state.settings.onebot_recovery_instances,
         "mode": "receive_only", "replies_enabled": False, "epoch": binding.epoch if binding else 0,
@@ -157,6 +168,7 @@ async def recovery_status(instance_id: str, request: Request, auth: OwnerAuth,
             "message_id": event.message_id, "window_id": window_id,
             "stable_id": event.platform_id is not None,
         } for event, route, window_id in rows],
+        "reverse_ws": reverse_ws,
     }
 
 
