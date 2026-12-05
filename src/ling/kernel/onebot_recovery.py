@@ -8,7 +8,10 @@ import json
 import logging
 from collections.abc import Mapping
 from datetime import timedelta
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    from ling.kernel.onebot_fresh_reply import BoundPeer
 
 from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
@@ -237,7 +240,8 @@ async def capture_receiver_epoch(actor_id: str, instance_id: str) -> int | None:
 
 async def receive(app: Any, connector: Any, instance_id: str, payload: dict,
                   envelope: InteractionEnvelope | RecallEvent, *, verified_transport: bool,
-                  connection_epoch: int | None = None, pilot: gp.Pilot | None = None) -> dict[str, Any]:
+                  connection_epoch: int | None = None, pilot: gp.Pilot | None = None,
+                  recovery_peer: BoundPeer | None = None) -> dict[str, Any]:
     """Persist a verified group message or recall: do not enqueue model/tool work."""
     if not verified_transport:
         return _result("rejected", reason="transport_unverified")
@@ -353,7 +357,16 @@ async def receive(app: Any, connector: Any, instance_id: str, payload: dict,
 
         await after_fresh_receipt(app, connector, instance_id, payload, envelope, account=account,
                                   group=group, connection_epoch=connection_epoch, result=result)
+    # Recovery ACK and projection are separate from any fresh reply. Only
+    # the first live, committed receipt can offer the in-memory fresh text.
+    if (pilot is None and recovery_peer is not None and connection_epoch is not None
+            and isinstance(envelope, InteractionEnvelope) and sender and settings.onebot_fresh_mention_route):
+        from ling.kernel.onebot_fresh_reply import offer
+
+        offer(app, connector, recovery_peer, instance_id, account, group, connection_epoch,
+              payload, envelope, result)
     return result
+
 
 
 def _source_labels(app: Any, route: OneBotRecoveryRoute, account: str, sender: str | None,
@@ -369,6 +382,7 @@ def _source_labels(app: Any, route: OneBotRecoveryRoute, account: str, sender: s
             "connected_account": tag("account"), "sender": tag("sender", sender) if sender else None,
             "room": tag("room", route.group_id),
             "platform_message": tag("message", route.group_id, platform_id) if platform_id else None}
+
 
 
 async def _record(db: AsyncSession, app: Any, route: OneBotRecoveryRoute,
@@ -499,7 +513,8 @@ async def _attach_projection(db: AsyncSession, settings: Settings, bound: OneBot
     row.message_id = message.id
     row.status = "projected"
     row.ciphertext = None
-    row.reason = "missing_platform_id" if row.platform_id is None else None
+    if row.platform_id is None:
+        row.reason = "missing_platform_id"
     window.message_count = int(window.message_count or 0) + 1
     window.last_message_at = row.received_at
     window.updated_at = utcnow()
