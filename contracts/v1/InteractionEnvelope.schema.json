@@ -64,6 +64,7 @@
             "video",
             "emoji",
             "forward",
+            "link",
             "unknown"
           ],
           "title": "Kind",

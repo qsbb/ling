@@ -17,6 +17,7 @@ from ling.kernel.onebot_group_pilot import current_worker_source
 from ling.kernel.quote_media import read_target_media
 from ling.kernel.quote_resolver import (
     ContentOrigin,
+    _authorized,
     _visible,
     open_selected_file,
     recheck_quote_content,
@@ -66,7 +67,28 @@ async def open_content(
     item = QuoteAttachment(row.id, row.kind, row.display_name, row.size_bytes)
     ref = ReplyReference(platform_message_id, message, attachments=(item,))
     origin = ContentOrigin(instance, receiver_account_ref, window.platform_reference)
-    if row.kind == "file":
+    if row.kind == "link":
+        from connectors.onebot.message import source_links
+
+        from ling.capabilities.web_read import PublicWebReadError, read_public_page
+
+        link = source_links(message.text or "").get(row.platform_ref.get("file_id", ""))
+        empty = replace(blank, kind="link", message_id=message.message_id)
+        if not link or link[1] != row.display_name:
+            return empty
+        if not await _authorized(session, message.sender_subject_id, window.subject_id):
+            return replace(empty, state="consent_required")
+        try:
+            page = await read_public_page(link[0])
+        except PublicWebReadError as exc:
+            return replace(empty, state=exc.reason)
+        if not page.text.strip() or page.text.strip() == page.title.strip():
+            return replace(empty, state="no_content")
+        # Keep title-only cards out of the aftercare evidence lane, and ask the existing
+        # visibility/consent checks again after the anonymous bounded request, as for files.
+        result = replace(ref, attachments=(replace(item, read_state="readable",
+                         excerpt=page.text[:2400], total_chars=len(page.text)),))
+    elif row.kind == "file":
         result = await open_selected_file(
             session, ref, window=window, origin=origin, connector=connector, selected_id=row.id,
         )

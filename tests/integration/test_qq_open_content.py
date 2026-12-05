@@ -68,3 +68,46 @@ async def test_open_exact_visible_markdown_without_reply_or_mention(logged_in, m
         await session.refresh(b)
         assert a.read_at is None and b.read_at is not None
         assert b.text_excerpt is None and "visible observation" not in repr(got)
+
+
+async def test_clickable_public_link_uses_exact_authored_address_only(logged_in, monkeypatch):
+    from ling.capabilities.web_read import PublicWebPage
+
+    connector = _install(logged_in, FakeOneBot())
+    await _bind(logged_in)
+    await _grant_inbound(logged_in)
+    urls = []
+
+    async def read_page(url):
+        urls.append(url)
+        return PublicWebPage("活动安排", url, "纸灯活动改在周六。", False)
+
+    monkeypatch.setattr("ling.capabilities.web_read.read_public_page", read_page)
+    sent = await _post(logged_in, _event_body(
+        message_id=77885, message_type="group", group_id=int(GROUP), sub_type="normal",
+        message=[{"type": "text", "data": {"text": (
+            "链接 https://events.example.test/schedule。另一个是 "
+            "https://events.example.test/private?token=SECRET_FIXTURE"
+        )}}],
+        raw_message="",
+    ))
+    assert sent.json()["accepted"] and not urls
+    async with session_scope() as session:
+        rows = list((await session.scalars(select(MessageAttachment))).all())
+        assert len(rows) == 1 and rows[0].kind == "link"
+        item = rows[0]
+        assert item.display_name == "events.example.test"
+        assert ".example.test" not in str(item.platform_ref) and "SECRET_FIXTURE" not in str(item.platform_ref)
+        window = await session.get(Window, item.window_id)
+
+        async def open_link(mid):
+            return await open_content(
+                session, window=window, receiver_account_ref="10001", connector=connector,
+                platform_message_id=mid, attachment_id=item.id,
+            )
+
+        assert (await open_link("99999")).state == "unavailable" and not urls
+        opened = await open_link("77885")
+        assert opened.state == "readable" and opened.body == "纸灯活动改在周六。"
+        assert urls == ["https://events.example.test/schedule"]
+        assert item.text_excerpt is None and opened.body not in repr(opened)
