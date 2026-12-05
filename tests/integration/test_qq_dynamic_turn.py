@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 
 import pytest
+from fastapi import Request
 from sqlalchemy import select
 
 from ling.infra.db import session_scope
@@ -175,3 +176,93 @@ async def test_default_attention_opens_unaddressed_file_with_delivery_left_off(
         row = await db.scalar(select(Message).where(Message.role == "user"))
         assert row and row.attention_state == "seen"
         assert await db.scalar(select(Message).where(Message.role == "actor")) is None
+
+
+async def test_bound_reverse_socket_opens_without_at_or_reply_and_keeps_silence(
+    logged_in, monkeypatch, endpoint,
+):
+    import asyncio
+    import time
+    from dataclasses import replace
+
+    import websockets
+    from connectors.onebot.connector import OneBotV11Connector
+    from connectors.onebot.settings import OneBotConfig
+    from connectors.onebot.ws_server import OneBotWsServer
+    from fastapi import FastAPI
+
+    from ling.infra.models import OneBotRecoveryInput
+    from tests.integration.test_onebot_fresh_fixture import _bind as bind_live
+    from tests.integration.test_onebot_recovery import RECEIVER, _message, _real_http
+
+    env = logged_in
+    await _bind_model(env, enabled=False)
+    await _publish(env, await _draft(env, {"dialogue": {"group_attention_deferred": False}}))
+    await _grant_inbound(env)
+    api = FastAPI()
+    wire = []
+
+    @api.post("/{action}")
+    async def fixture(action: str, request: Request):
+        wire.append(action)
+        await request.json()
+        return {"status": "ok", "retcode": 0,
+                "data": {"user_id": int(RECEIVER)} if action == "get_login_info" else {}}
+
+    endpoint.script.extend([
+        ({"tool_calls": [{
+            "index": 0, "id": "call_bound_ws", "type": "function", "function": {
+                "name": "qq_open", "arguments": '{"message_id":"21437","item_number":1}',
+            },
+        }]}, "tool_calls"),
+        ({"content": "<SILENCE/>"}, "stop"),
+    ])
+    async with _real_http(api) as http:
+        connector = OneBotV11Connector(OneBotConfig(
+            api_base=str(http.base_url), self_id=RECEIVER, instance_id="onebot-synthetic",
+        ), http=http)
+        env.app.state.onebot_connector = connector
+        env.app.state.settings = replace(env.app.state.settings, onebot_recovery_instances=frozenset({"default"}))
+        assert await bind_live(env, 0) == 1
+        opened = []
+
+        async def open_original_file(**kwargs):
+            opened.append(kwargs)
+            return b"read-through-actual-bound-ws"
+
+        monkeypatch.setattr(connector, "fetch_quoted_file", open_original_file)
+        server = OneBotWsServer(
+            host="127.0.0.1", port=0, token="offline", app=env.app, connector=connector,
+            trusted_instance_key=("onebot", "default"),
+        )
+        outcomes = []
+        received = server.handle_raw
+
+        async def observe(*args, **kwargs):
+            outcome = await received(*args, **kwargs)
+            outcomes.append(outcome)
+            return outcome
+
+        monkeypatch.setattr(server, "handle_raw", observe)
+        await server.start()
+        try:
+            port = server._server.sockets[0].getsockname()[1]
+            async with websockets.connect(f"ws://127.0.0.1:{port}", additional_headers={
+                "Authorization": "Bearer offline", "X-Self-ID": RECEIVER,
+            }) as socket:
+                await socket.send(json.dumps({
+                    **_message(21437, ""), "time": int(time.time()),
+                    "message": [{"type": "file", "data": {"file": "live.md", "file_id": "fixture-ws"}}],
+                }))
+                async with asyncio.timeout(5):
+                    while not outcomes:
+                        await asyncio.sleep(.01)
+        finally:
+            await server.stop()
+    assert outcomes[-1]["accepted"] and outcomes[-1]["decision"] == "silence", outcomes
+    assert len(opened) == 1 and opened[0]["file_id"] == "fixture-ws"
+    assert "read-through-actual-bound-ws" in endpoint.requests[1]["messages"][-1]["content"]
+    assert "get_login_info" in wire and "send_group_msg" not in wire
+    async with session_scope() as db:
+        receipt = await db.scalar(select(OneBotRecoveryInput).where(OneBotRecoveryInput.platform_id == "21437"))
+        assert receipt and receipt.status == "ordinary_claimed" and receipt.message_id
