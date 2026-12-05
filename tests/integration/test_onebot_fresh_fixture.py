@@ -100,7 +100,7 @@ async def _bind(env: TestEnv, epoch: int) -> int:
     return result
 
 
-def _direct(number: int | None, words: str = "今天还去商场吗", *, mention: str = RECEIVER) -> dict:
+def _direct(number: int | str | None, words: str = "今天还去商场吗", *, mention: str = RECEIVER) -> dict:
     event = _message(number, words)
     return dict(event, time=int(utcnow().timestamp()),
                 message=[{"type": "at", "data": {"qq": mention}}, {"type": "text", "data": {"text": words}}])
@@ -335,3 +335,76 @@ async def test_cancel_after_provider_acceptance_leaves_consumed_fence(logged_in:
             await _finish(ws, server, 3)
         assert model.input == ["今天还去商场吗"]
         assert len(provider.calls) == 1 and await _fences() == [(nonce, "reserved")]
+
+
+@pytest.mark.parametrize(("first", "second", "accepted"), [
+    (991, "0991", 1),
+    ("0991", 991, 0),
+    (991, "991", 1),
+    ("991", 991, 1),
+    (-991, "-0991", 1),
+    ("-0991", -991, 0),
+    (-991, "-991", 1),
+    ("-991", -991, 1),
+    (0, "-0", 1),
+    ("-0", 0, 0),
+    ("-00", "00", 0),
+])
+async def test_one_numeric_identity_cannot_be_respelled(logged_in: TestEnv, monkeypatch,
+                                                       first: int | str, second: int | str, accepted: int) -> None:
+    env = logged_in
+    model = FixtureModel()
+    provider = _enable(env, model)
+    async with _listener(env, monkeypatch) as (server, uri, _):
+        await _bind(env, 0)
+        async with websockets.connect(uri, additional_headers=_HEADERS) as ws:
+            await ws.send(json.dumps(_direct(first, "第一次写法")))
+            await ws.send(json.dumps(_direct(second, "第二次写法")))
+            await _finish(ws, server, 3)
+            assert model.input == (["第一次写法"] if accepted else [])
+            assert len(provider.calls) == len(provider.accepted) == len(await _fences()) == accepted
+            await ws.send(json.dumps(_direct(995, "另一条正常消息")))
+            await _finish(ws, server, 5)
+            assert model.input[-1] == "另一条正常消息"
+            assert len(provider.accepted) == accepted + 1
+
+
+async def test_earlier_padded_archive_recall_and_ordinary_claim_are_ambiguous(logged_in: TestEnv, monkeypatch) -> None:
+    env = logged_in
+    model = FixtureModel()
+    provider = _enable(env, model)
+    async with _listener(env, monkeypatch) as (server, uri, _):
+        await _bind(env, 0)
+        assert (await _send(env.client, _direct("000981"))).json()["status"] == "saved"
+        assert (await _send(env.client, dict(_recall(982), message_id="-0982"))).json()["status"] == "withdrawn"
+        assert await onebot_recovery.drain(env.app) == 1
+        async with session_scope() as db:
+            db.add(IdempotencyKey(id="idem_group_padded_alias", scope="connector:onebot:default",
+                                 key=f"{RECEIVER}:0983"))
+        async with websockets.connect(uri, additional_headers=_HEADERS) as ws:
+            for numeric in (981, -982, 983, 984):
+                await ws.send(json.dumps(_direct(numeric, f"这条的测试序号是{abs(numeric)}")))
+            await _finish(ws, server, 5)
+        assert model.input == ["这条的测试序号是984"]
+        assert len(provider.accepted) == len(await _fences()) == 1
+
+
+async def test_event_time_equal_to_cutover_is_not_proven_fresh(logged_in: TestEnv, monkeypatch) -> None:
+    env = logged_in
+    model = FixtureModel()
+    provider = _enable(env, model)
+    async with _listener(env, monkeypatch) as (server, uri, _):
+        await _bind(env, 0)
+        cutover = int(utcnow().timestamp())
+        fixture = env.app.state._onebot_fresh_group_fixture
+        env.app.state._onebot_fresh_group_fixture = replace(fixture, cutover=datetime.fromtimestamp(cutover, tz=UTC))
+        async with websockets.connect(uri, additional_headers=_HEADERS) as ws:
+            await ws.send(json.dumps(dict(_direct(982, "不能同秒触发"), time=cutover)))
+            await _finish(ws, server, 2)
+            assert model.input == [] and provider.calls == []
+            async with asyncio.timeout(1.1):
+                while int(utcnow().timestamp()) == cutover:
+                    await asyncio.sleep(.01)
+            await ws.send(json.dumps(_direct(983, "确认此后才触发")))
+            await _finish(ws, server, 4)
+        assert model.input == ["确认此后才触发"] and len(provider.accepted) == 1

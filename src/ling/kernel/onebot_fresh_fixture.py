@@ -9,6 +9,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Protocol
@@ -41,6 +42,10 @@ FENCE_SCOPE = "onebot:fresh:fixture:send:v1"
 _MAX_AGE = timedelta(seconds=20)
 _SYNTH_DRAFT_SECONDS = 3
 _SYNTH_SEND_SECONDS = 1
+# Recovery archive accepts up to 32 characters; do not alter that stored
+# contract for the fixture. Only one canonical decimal spelling may reply.
+_MAX_PLATFORM_ID = 32
+_CANONICAL_ID = re.compile(r"(?:0|-?[1-9][0-9]{0,31})")
 _PUNCT = frozenset(" ，。！？、；！?，!,；")
 
 
@@ -111,15 +116,25 @@ def _direct_text(payload: dict, account: str) -> str | None:
     return _plain(" ".join(text), limit=512) if mentions == 1 else None
 
 
+def _id_spellings(platform_id: str) -> tuple[str, ...]:
+    """Exact, bounded candidates without coercing arbitrary strings from PostgreSQL."""
+    digits = platform_id.removeprefix("-")
+    signs = ("", "-") if platform_id == "0" else ("-",) if platform_id.startswith("-") else ("",)
+    return tuple(
+        f"{sign}{'0' * pad}{digits}"
+        for sign in signs
+        for pad in range(1 + _MAX_PLATFORM_ID - len(digits) - len(sign))
+    )
+
+
 def _fresh(cutover: datetime, occurred: datetime | None, received: datetime) -> bool:
     now = utcnow()
-    return (occurred is not None and cutover <= occurred <= received <= now
-            and cutover <= received and now - occurred <= _MAX_AGE)
+    return (occurred is not None and cutover < occurred <= received <= now and now - occurred <= _MAX_AGE)
 
 
 async def _authorize(
     db: AsyncSession, app: Any, connector: Any, fixture: FreshGroupFixture,
-    event_id: str, sender: str, /,
+    event_id: str, sender: str, verified_account: str, /,
 ) -> tuple[AccessSnapshot, str] | None:
     actor, instance, epoch, account, group = (
         fixture.receiver.actor_id, fixture.receiver.instance_id, fixture.receiver.epoch,
@@ -143,24 +158,33 @@ async def _authorize(
     )).first()
     if row is None:
         return None
-    event, route = row
-    if (event.status not in {"saved", "projected"} or not event.platform_id or not event.mentions_actor
+    event, _ = row
+    platform_id = event.platform_id
+    if (event.status not in {"saved", "projected"} or not event.mentions_actor or platform_id is None
+            or len(platform_id) > _MAX_PLATFORM_ID or not _CANONICAL_ID.fullmatch(platform_id)
             or not _fresh(max(fixture.cutover, bound.updated_at), event.occurred_at, event.received_at)):
         return None
-    # A prior archived ID or tombstone does not become fresh solely by demoting
-    # then rebinding the same account. IDs shared across epochs are withheld.
+    # Announce no freshness if a recognized old spelling was already archived,
+    # withdrawn or claimed by the legacy parser, including across epochs/groups.
+    # Allowing only canonical input is not sufficient for the padded-first case.
+    aliases = _id_spellings(platform_id)
     if await db.scalar(
         select(OneBotRecoveryInput.id)
         .join(OneBotRecoveryRoute, OneBotRecoveryRoute.id == OneBotRecoveryInput.route_id)
         .where(OneBotRecoveryRoute.actor_id == actor, OneBotRecoveryRoute.instance_id == instance,
-               OneBotRecoveryRoute.id != route.id, OneBotRecoveryInput.platform_id == event.platform_id)
+               OneBotRecoveryInput.id != event.id, OneBotRecoveryInput.platform_id.in_(aliases))
         .limit(1)
     ):
+        return None
+    if await db.scalar(select(IdempotencyKey.id).where(
+        IdempotencyKey.scope == f"connector:onebot:{instance}",
+        IdempotencyKey.key.in_([f"{verified_account}:{value}" for value in aliases]),
+    ).limit(1)):
         return None
     snapshot = await current_access_snapshot(db, settings=settings)
     access = check_access(sender, mode=snapshot.mode, allow_list=snapshot.allow_list,
                           group_id=group, allow_groups=snapshot.allow_groups)
-    return (snapshot, event.platform_id) if access.allowed or access.reply_when_addressed else None
+    return (snapshot, platform_id) if access.allowed or access.reply_when_addressed else None
 
 
 async def after_fresh_receipt(
@@ -182,7 +206,7 @@ async def after_fresh_receipt(
     # Never return draft text, sender IDs or provider receipts to the platform ACK.
     try:
         async with session_scope() as db:
-            admitted = await _authorize(db, app, connector, fixture, event_id, sender)
+            admitted = await _authorize(db, app, connector, fixture, event_id, sender, account)
         if admitted is None:
             return
         async with asyncio.timeout(_SYNTH_DRAFT_SECONDS):
@@ -195,7 +219,7 @@ async def after_fresh_receipt(
              receiver.group_id, admitted[1]], separators=(",", ":")).encode()).hexdigest()
         claim_id = new_id("qsend")
         async with session_scope() as db:
-            if await _authorize(db, app, connector, fixture, event_id, sender) != admitted:
+            if await _authorize(db, app, connector, fixture, event_id, sender, account) != admitted:
                 return
             won = await db.scalar(insert(IdempotencyKey).values(
                 id=claim_id, scope=FENCE_SCOPE, key=nonce, result_ref="reserved",
@@ -212,7 +236,7 @@ async def after_fresh_receipt(
             claim = await db.get(IdempotencyKey, claim_id)
             if claim is None or claim.result_ref != "reserved":
                 return
-            if await _authorize(db, app, connector, fixture, event_id, sender) != admitted:
+            if await _authorize(db, app, connector, fixture, event_id, sender, account) != admitted:
                 claim.result_ref = "blocked_after_reserve"
                 return
             try:
