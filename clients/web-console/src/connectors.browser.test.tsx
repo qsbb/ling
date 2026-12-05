@@ -440,7 +440,11 @@ describe('接入器：真的能改并保存', () => {
 
     await showAccess(page);
     await page.getByTestId('connector-input-LING_ACCESS_LIST').fill('100200300\n0456');
+    // A fresh access policy is a singleton, not a directory instance.
+    const request = page.waitForRequest((r) =>
+      r.method() === 'PUT' && new URL(r.url()).pathname.endsWith('/connectors/access'));
     await page.getByTestId('connector-access-save').click();
+    expect(new URL((await request).url()).search).toBe('');
     await page.getByTestId('connector-access-notice').waitFor();
 
     expect(puts[0]?.scope).toBe('access');

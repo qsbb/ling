@@ -649,6 +649,15 @@ export function describeSaveError(error: unknown): SaveNotice {
   const message = (error as Error | null)?.message ?? explained.reason;
   const field = connectorErrorField(error);
 
+  if ((status === 404 && explained.detail === 'instance_not_found') ||
+      (status === 409 && explained.detail === 'instance_deleted')) {
+    return {
+      tone: 'error',
+      text: '选择的接入器实例不存在或已删除，改动没有提交。',
+      detail: message,
+      retryWithReload: true,
+    };
+  }
   if (status === 409) {
     // 两种 409 的下一步不一样：代际冲突要刷新后重试，另一处正在生效要等它完成。
     // 用后端给的**稳定原因码**判定（`error.detail`），文案只作兜底。
@@ -1801,6 +1810,9 @@ export function AccessCard({
   const mode = group.fields.find((field) => field.key === 'LING_ACCESS_MODE');
   const list = group.fields.find((field) => field.key === 'LING_ACCESS_LIST');
   const items = list ? listValueOf(list) : [];
+  const groupsField = group.fields.find((field) => field.key === 'LING_ACCESS_GROUPS');
+  const groups = groupsField ? listValueOf(groupsField) : [];
+  const activeMode = mode ? textValueOf(mode) || 'off' : null;
   return (
     <section
       className="connector-card connector-card--neutral"
@@ -1823,11 +1835,15 @@ export function AccessCard({
         所以这里没有"未连接"这种状态。
       </p>
       <p className="connector-card__reason" data-testid="connector-access-reason">
-        <strong>当前情况：</strong>
-        模式 <code className="connector-inline-code">{mode ? textValueOf(mode) || 'off' : '—'}</code>
-        {list ? `，名单里 ${items.length} 项` : ''}
-        {items.length === 0
-          ? '。白名单模式下列表为空会导致谁都不能说话，这种组合后端会直接拒绝。'
+        <strong>当前生效：</strong>
+        模式 <code className="connector-inline-code">{activeMode ?? '—'}</code>
+        {list ? `，发送者名单 ${items.length} 项` : ''}
+        {groupsField ? `，群聊名单 ${groups.length} 项` : ''}
+        {activeMode === 'whitelist' && groupsField && groups.length === 0
+          ? '。没有列入任何群；只有名单内的发送者可以触发回复，其他群友即使 @ 也只旁听。'
+          : ''}
+        {activeMode === 'whitelist' && list && groupsField && items.length === 0 && groups.length === 0
+          ? '白名单模式要求发送者或群聊名单至少填写一项。'
           : ''}
       </p>
 
@@ -2386,7 +2402,9 @@ export function ConnectorsPage({ onBack, embedded = false }: ConnectorsPageProps
         [scope]: { saving: true, notice: null, fieldError: null },
       }));
       try {
-        const result = await api.saveConnectorConfig(scope, change, generation, instanceId);
+        // access 没有账号选择器；“default”只是本地草稿分区，不是远端实例。
+        const target = scope === 'access' ? undefined : instanceId;
+        const result = await api.saveConnectorConfig(scope, change, generation, target);
         const settled = result.state === 'active' || result.state === 'unchanged';
         // 只有真正生效（或确实什么都没变）才丢掉草案；rolled_back / degraded
         // 一律保留用户填的内容，方便他改完再存。

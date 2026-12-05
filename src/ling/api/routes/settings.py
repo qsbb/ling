@@ -1330,7 +1330,9 @@ async def put_connector_config(
     instances = ConnectorInstanceService(session)
     target_instance = instance_id or DEFAULT_INSTANCE_ID
     try:
-        if instance_id is None:
+        # access 是全局门禁。旧控制台也会发 ?instance_id=default；
+        # 与无参请求是同一份全局配置，不依赖曾有人保存过。命名渠道保持严格检查。
+        if instance_id is None or (scope == cf.SCOPE_ACCESS and instance_id == DEFAULT_INSTANCE_ID):
             await instances.ensure_default(scope=scope)
         await instances.require_live(scope=scope, instance_id=target_instance)
     except ConnectorInstanceError as exc:
