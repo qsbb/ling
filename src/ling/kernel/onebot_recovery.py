@@ -340,12 +340,20 @@ async def receive(app: Any, connector: Any, instance_id: str, payload: dict,
                 result = await gp.reserve(db, route, envelope, pilot, platform_id)
             else:
                 result = await _record(db, app, route, None, envelope, account, platform_id, plain)
-        # Only leaving session_scope successfully earns an ACK.
-        return result
     except Exception as exc:
         # No raw SQL parameters, provider error, sender, group or body in this log.
         logger.warning("OneBot recovery could not commit type=%s", type(exc).__name__)
         return _result("not_saved", reason="storage_unavailable")
+    # Receipt already committed. Never reach this fixture from projection/replay
+    # or in a production app, even if a test helper is accidentally installed.
+    if (settings.env == "test" and settings.test_mode and connection_epoch is not None
+            and isinstance(envelope, InteractionEnvelope)
+            and getattr(app.state, "_onebot_fresh_group_fixture", None) is not None):
+        from ling.kernel.onebot_fresh_fixture import after_fresh_receipt
+
+        await after_fresh_receipt(app, connector, instance_id, payload, envelope, account=account,
+                                  group=group, connection_epoch=connection_epoch, result=result)
+    return result
 
 
 def _source_labels(app: Any, route: OneBotRecoveryRoute, account: str, sender: str | None,
