@@ -569,6 +569,7 @@ class Message(Base):
     sender_subject_id: Mapped[str | None] = mapped_column(
         String(64), nullable=True, index=True
     )
+    attachment_display: Mapped[str | None] = mapped_column(Text, nullable=True)
     text: Mapped[str] = mapped_column(Text, default="")
     recovery_record_only: Mapped[bool] = mapped_column(Boolean, default=False, server_default=sa.false())
     output_modality: Mapped[str] = mapped_column(String(16), default="text", server_default="text")

@@ -2532,7 +2532,7 @@ class ContextCompiler:
             if quoted is not None and msg.message_id == quoted.message_id:
                 continue
             role = "user" if msg.role == "user" else "assistant"
-            content = msg.text
+            content = msg.attachment_display or msg.text
             name = speaker_names.get(msg.sender_subject_id or "")
             if name and role == "user":
                 content = f"{name}：{content}"
@@ -2556,7 +2556,7 @@ class ContextCompiler:
             # 自己上一条回复在说什么（和入站"已看过"那条同理）。
             if getattr(msg, "recalled_at", None) is not None:
                 content = f"{content}{SELF_RECALLED_NOTE}"
-            if msg.origin in {Origin.external_observation, Origin.verified_source} or msg.handled_reason == "media_only_no_turn":
+            if msg.origin in {Origin.external_observation, Origin.verified_source} or msg.attachment_display:
                 content = _wrap_external_data(content, kind="history")
                 external_data_present = True
             # 媒体块那边的变量叫 `media_mark`（不是 `mark`），就是为了让这里

@@ -23,6 +23,8 @@ async def record_attachments(
     msg = await session.get(Message, message_id)
     if msg is None or msg.recovery_record_only:
         return
+    if envelope.display_text and msg.attachment_display is None:
+        msg.attachment_display = envelope.display_text
     by_ref = {}
     if evidence_ids:
         rows = await session.scalars(

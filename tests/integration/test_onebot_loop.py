@@ -716,7 +716,7 @@ async def test_qq_image_urls_are_stored_intact_and_deduped(logged_in: TestEnv) -
         assert {r.source_event_id for r in rows} == {"10001:777", "10001:778"}
         assert len({r.dedupe_key for r in rows}) == 4
         assert await session.scalar(select(Message.id).where(
-            Message.role == "user", Message.text == "这两张图有什么区别？[图片][图片]"
+            Message.role == "user", Message.text == "这两张图有什么区别？[image][image]"
         ))
 
 

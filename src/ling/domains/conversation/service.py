@@ -226,13 +226,14 @@ class MessageView:
     speech_state: str = "none"
     speech_delivery_state: str | None = None
     context_sources: tuple[str, ...] = ()
+    attachment_display: str | None = None
 
     def to_contract(self, *, operator: bool = False) -> ChatMessage:
         return ChatMessage(
             message_id=self.message_id,
             turn_id=self.turn_id,
             role=self.role,  # type: ignore[arg-type]
-            text=self.text if operator or self.output_modality != "voice" else "",
+            text=(self.attachment_display or self.text) if operator or self.output_modality != "voice" else "",
             output_modality=cast(Literal["text", "voice"], self.output_modality),
             audio_asset_id=self.audio_asset_id,
             speech_state=cast(
@@ -1549,6 +1550,7 @@ class ConversationService:
             turn_id=row.turn_id,
             role=row.role,
             text=row.text,
+            attachment_display=row.attachment_display,
             output_modality=row.output_modality,
             audio_asset_id=row.audio_asset_id,
             speech_state=row.speech_state,

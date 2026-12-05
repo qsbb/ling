@@ -640,7 +640,9 @@ class InboundBridge:
         text = "".join(
             part.text or "" for part in envelope.parts if part.modality.value == "text"
         ).strip()
-        display_text = (envelope.display_text or text).strip()
+        # The human label is not authored speech. Attention/merging uses the original
+        # CQ machine text; UI and explicitly quoted metadata have a separate projection.
+        display_text = (text if envelope.attachments else envelope.display_text or text).strip()
         from ling.kernel.continuity_commands import read_command
 
         command = read_command(text) if window.channel in {"onebot", "qqbot"} else None
@@ -837,6 +839,7 @@ class InboundBridge:
                 Message.window_id == window.id,
                 Message.role == "user",
                 Message.sender_subject_id == subject_id,
+                Message.handled_reason.is_distinct_from("media_only_no_turn"),
             )
             if prior_turn is not None:
                 earlier = await self._session.scalar(
