@@ -319,6 +319,21 @@ async def receive(app: Any, connector: Any, instance_id: str, payload: dict,
         return _result("not_saved", reason="storage_unavailable")
 
 
+def _source_labels(app: Any, route: OneBotRecoveryRoute, account: str, sender: str | None,
+                   platform_id: str | None) -> dict[str, str | None]:
+    # Called only after receive() has matched the connector proof to the locked binding.
+    # Namespace every identifier: an equal integer in two roles is not an identity link.
+    def tag(kind: str, *ids: str) -> str:
+        data = json.dumps([route.actor_id, route.instance_id, kind, account, *ids],
+                          ensure_ascii=True, separators=(",", ":")).encode()
+        return app.state.secret_box.onebot_source_label(data)
+
+    return {"platform": "onebot", "instance": route.instance_id,
+            "connected_account": tag("account"), "sender": tag("sender", sender) if sender else None,
+            "room": tag("room", route.group_id),
+            "platform_message": tag("message", route.group_id, platform_id) if platform_id else None}
+
+
 async def _record(db: AsyncSession, app: Any, route: OneBotRecoveryRoute,
                   prior: OneBotRecoveryInput | None, envelope: InteractionEnvelope | RecallEvent,
                   account: str, platform_id: str | None, plain: str | None) -> dict[str, Any]:
@@ -345,6 +360,9 @@ async def _record(db: AsyncSession, app: Any, route: OneBotRecoveryRoute,
     # manufacture a match to legacy history when the source cannot be proven.
     row = OneBotRecoveryInput(
         id=new_id("qrecv"), route_id=route.id, platform_id=platform_id,
+        source_labels=_source_labels(app, route, account,
+                                     envelope.account_ref if isinstance(envelope, InteractionEnvelope) else None,
+                                     platform_id),
         occurred_at=envelope.occurred_at, received_at=utcnow(),
         status="withdrawn" if is_recall else "legacy_unconfirmed" if legacy else "saved",
         reason="platform_recall" if is_recall else "legacy_claim_unverified" if legacy else
