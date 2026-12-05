@@ -182,6 +182,7 @@ async def test_tombstone_before_admission_and_atomic_projection_retry(
         await _bind(env, 0)
         assert (await _send(env.client, _recall(201))).json()["status"] == "withdrawn"
         assert (await _send(env.client, _message(201, "never show"))).json()["status"] == "withdrawn"
+        assert (await _state(env))["events"][0]["source"]["sender"] is None  # recall operator is not the author
         assert (await _send(env.client, _message(202, "resume body"))).json()["status"] == "saved"
         async with session_scope() as db:
             queued = await db.scalar(select(OneBotRecoveryInput).where(
@@ -223,6 +224,10 @@ async def test_rebind_owner_gate_transport_claim_and_missing_id(logged_in: TestE
         assert (await _send(env.client, _message(151, "bad signature"), valid=False)).status_code == 403
         assert (await _send(env.client, _message(151, "bad body account", account="9011002"))).json()["accepted"] is False
         assert (await _send(env.client, _message(151, "rebind must discard"))).json()["accepted"]
+        original = (await _state(env))["events"][0]["source"]
+        assert original["platform"] == "onebot" and original["instance"] == "default"
+        assert len({original[k] for k in ("connected_account", "sender", "room", "platform_message")}) == 4
+        assert not any(value in json.dumps(original) for value in (RECEIVER, str(SENDER), str(GROUP)))
         probe.account = "9011002"
         _connector(env, adapter, account=probe.account)
         response = await _send(env.client, _message(151, "pre-confirmation", account=probe.account), account=probe.account)
@@ -237,6 +242,10 @@ async def test_rebind_owner_gate_transport_claim_and_missing_id(logged_in: TestE
         result = await _state(env)
         assert [evt["state"] for evt in result["events"]] == ["projected", "projected", "discarded"]
         assert {evt["epoch"] for evt in result["events"]} == {1, 2}
+        new, other_new, old = [evt["source"] for evt in result["events"]]
+        assert old == original  # never attach current receiver to old history
+        assert new == other_new and new["platform_message"] is None
+        assert all(new[k] != old[k] for k in ("connected_account", "sender", "room"))
         async with session_scope() as db:
             assert (await db.scalar(select(func.count(OneBotRecoveryRoute.id)))) == 2
             assert [m.text for m in await db.scalars(select(Message).order_by(Message.sequence))] == [
@@ -570,3 +579,30 @@ async def test_archive_acl_schema_guard_refuses_unprotected_database(logged_in: 
         finally:
             await tx.rollback()
         await onebot_recovery.require_archive_acl_schema(conn)
+
+
+async def test_source_ids_only_describe_the_admitted_sender_group_and_message(logged_in: TestEnv) -> None:
+    env = logged_in
+    async with httpx.AsyncClient(transport=httpx.MockTransport(Probe().handler)) as adapter:
+        _connector(env, adapter)
+        await _bind(env, 0)
+        async def admit(payload: dict) -> dict:
+            response = await _send(env.client, payload)
+            assert response.json()["accepted"], response.text
+            return (await _state(env))["events"][0]["source"]
+
+        original = await admit(_message(701, "first synthetic message"))
+        other_author = await admit({**_message(702, "second synthetic message"), "user_id": SENDER + 1})
+        other_group = await admit(_message(701, "same numeric message id in another group", group=GROUP + 1))
+        assert original["connected_account"] == other_author["connected_account"] == other_group["connected_account"]
+        assert other_author["sender"] != original["sender"] == other_group["sender"]
+        assert other_group["room"] != original["room"] == other_author["room"]
+        assert len({r["platform_message"] for r in (original, other_author, other_group)}) == 3
+
+        # An 0115 receipt has no snapshot. Even replayed events do not backfill from live settings.
+        async with session_scope() as db:
+            row = await db.scalar(select(OneBotRecoveryInput).order_by(OneBotRecoveryInput.ordinal.desc()))
+            assert row
+            row.source_labels = None
+        duplicate = await _send(env.client, _message(701, "duplicate", group=GROUP + 1))
+        assert duplicate.json()["duplicate"] and (await _state(env))["events"][0]["source"] is None

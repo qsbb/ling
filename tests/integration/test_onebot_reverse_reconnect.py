@@ -124,8 +124,22 @@ async def test_open_before_binding_must_reconnect_not_stay_online_unread(
             current = evidence["current_binding"]
             assert current["last_recovery_accepted_at"] > history["last_recovery_rejection_at"]
             assert current["last_recovery_rejection_at"] is None
+        # Ordinary reconnect under the same binding must neither rotate the source
+        # nor split this group's window. The new event still has its own message tag.
+        async with websockets.connect(uri, additional_headers=_HEADERS) as same:
+            await same.send(json.dumps(_message(87, "after ordinary reconnect")))
+            await _has_recovery_events(logged_in, 2)
+            assert await onebot_recovery.drain(logged_in.app) == 1
+            new_event, prior = (await _state(logged_in))["events"]
+            assert new_event["epoch"] == prior["epoch"] == 1
+            assert new_event["window_id"] == prior["window_id"]
+            assert all(new_event["source"][key] == prior["source"][key]
+                       for key in ("connected_account", "sender", "room"))
+            assert new_event["source"]["platform_message"] != prior["source"]["platform_message"]
         async with session_scope() as db:
-            assert list(await db.scalars(select(Message.text))) == ["new connection only"]
+            assert list(await db.scalars(select(Message.text).order_by(Message.sequence))) == [
+                "new connection only", "after ordinary reconnect",
+            ]
             assert await db.scalar(select(func.count(Turn.id))) == 0
         assert set(probe.actions) == {"/get_login_info"}
 
@@ -162,6 +176,9 @@ async def test_stale_only_reconnects_after_rotation_not_bad_events(
                 await fresh.send(json.dumps(_message(85, "valid generation two")))
                 state = await _has_recovery_events(logged_in, 2)
                 assert sorted(row["epoch"] for row in state["events"]) == [1, 2]
+                newest, oldest = [event["source"] for event in state["events"]]
+                assert all(newest[key] == oldest[key] for key in ("connected_account", "sender", "room"))
+                assert newest["platform_message"] != oldest["platform_message"]
                 await _ping(fresh)
             # There was no account/credential bypass and no model call.
             async with session_scope() as db:
