@@ -1,0 +1,284 @@
+"""Resolve non-file evidence by attachment, not by recency in the window."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import replace
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ling.contracts.v1 import InteractionEnvelope
+from ling.domains.conversation.service import ConversationService, QuoteAttachment, ReplyReference
+from ling.domains.media.describe import VISION_PROFILE, MediaDescriber
+from ling.domains.media.errors import MediaDescribeError
+from ling.domains.media.service import MediaEvidenceService
+from ling.domains.media.video import short_ref_for
+from ling.infra.asr_jobs import AsrJob
+from ling.infra.models import MediaReadJob, MessageAttachment, Window
+from ling.kernel.onebot_group_pilot import current_worker_source
+from ling.kernel.quote_resolver import _authorized, _visible
+
+_KINDS = {"image", "emoji", "audio", "video", "forward"}
+_MAX_ITEMS = 8
+_MAX_CHARS = 2400
+
+
+def _excerpt(a: QuoteAttachment, prefix: str, text: str, budget: int) -> QuoteAttachment:
+    full = prefix + text
+    return replace(a, read_state="readable", excerpt=full[:budget], total_chars=len(full))
+
+
+async def _voice_result(
+    db: AsyncSession,
+    *,
+    actor: str,
+    window: str,
+    message_id: str,
+    author: str,
+    evidence_id: str,
+    source_event: str,
+    namespace: str,
+) -> tuple[str, str]:
+    # Only automatic inbound jobs with a committed source; never an editable studio draft.
+    jobs = (
+        await db.scalars(
+            select(AsrJob)
+            .where(
+                AsrJob.actor_id == actor,
+                AsrJob.window_id == window,
+                AsrJob.subject_id == author,
+                AsrJob.mode == "send",
+                AsrJob.source_message_id == message_id,
+                AsrJob.payload["envelope"]["connector_instance"].as_string() == namespace,
+                AsrJob.payload["envelope"]["external_event_id"].as_string() == source_event,
+            )
+            .order_by(AsrJob.queued_at.desc())
+            .limit(4)
+        )
+    ).all()
+    for job in jobs:
+        audio = job.payload.get("audio")
+        if not isinstance(audio, list):
+            continue
+        # ASR job.text may have fallback/caption text or multiple voices.
+        # Per-item recognition is the only item whose origin we can assert here.
+        for i, item in enumerate(audio):
+            if not isinstance(item, dict) or item.get("evidence_id") != evidence_id:
+                continue
+            if job.state in {"queued", "running"}:
+                return "pending", ""
+            results = (job.result or {}).get("audio", [])
+            if job.state == "succeeded" and isinstance(results, list) and i < len(results):
+                piece = results[i]
+                if (
+                    isinstance(piece, dict)
+                    and isinstance(piece.get("text"), str)
+                    and piece["text"].strip()
+                ):
+                    return "readable", piece["text"].strip()
+            return "failed", ""
+    return "not_requested", ""
+
+
+async def prepare_media_quote(
+    session: AsyncSession,
+    *,
+    reference: ReplyReference,
+    window: Window,
+    actor_id: str,
+    envelope: InteractionEnvelope,
+    addressed: bool,
+    connector: object,
+    router: object | None = None,
+    config_reader=None,
+) -> ReplyReference:
+    """Read only the authorized target of an already selected reply. Never post or create a turn."""
+    if (
+        not addressed
+        or not reference.message
+        or envelope.reply_to != reference.platform_id
+        or not any(a.kind in _KINDS for a in reference.attachments)
+    ):
+        return reference
+    blank = replace(reference, attachments=(), message=None, voice_text="", voice_note=None)
+    namespace, receiver = envelope.connector_instance, envelope.receiver_account_ref
+    if (
+        window.channel != "onebot"
+        or window.actor_id != actor_id
+        or window.archived
+        or window.platform_reference != envelope.window_ref
+        or not receiver
+        or getattr(connector, "instance_id", None) != namespace
+    ):
+        return blank
+    conv = ConversationService(session, actor_id=actor_id)
+    message_id = reference.message.message_id
+    media = MediaEvidenceService(session, actor_id=actor_id)
+
+    async def visible() -> bool:
+        matches = getattr(connector, "recovery_header_matches", None)
+        if callable(matches) and not matches(receiver):
+            return False
+        if not await _visible(session, message_id, window) or not await current_worker_source(
+            session, window, message_id
+        ):
+            return False
+        m = await conv.quoted_message(window.id, reference.platform_id)
+        return bool(
+            m and m.message_id == message_id and m.retracted_at is None and m.role == "user"
+        )
+
+    if not await visible():
+        return blank
+    author = reference.message.sender_subject_id
+    deadline = asyncio.get_running_loop().time() + 6
+    budget = _MAX_CHARS
+    results = []
+    for i, item in enumerate(reference.attachments):
+        if item.kind not in _KINDS or i >= _MAX_ITEMS or budget <= 0:
+            results.append(item)
+            continue
+        row = await session.scalar(
+            select(MessageAttachment).where(
+                MessageAttachment.id == item.id,
+                MessageAttachment.kind == item.kind,
+                MessageAttachment.message_id == message_id,
+                MessageAttachment.window_id == window.id,
+                MessageAttachment.actor_id == actor_id,
+            )
+        )
+        if (
+            row is None
+            or row.platform_ref.get("instance") != namespace
+            or row.platform_ref.get("receiver") != receiver
+        ):
+            return blank
+        prepared = replace(item, read_state="not_requested", excerpt="", total_chars=None)
+        if not author or not await _authorized(session, author, window.subject_id):
+            results.append(replace(prepared, read_state="consent_required"))
+            continue
+        evidence = (
+            await media.get(row.evidence_id, window_id=window.id, require_authorization=True)
+            if row.evidence_id
+            else None
+        )
+        if evidence and (evidence.subject_id != author or evidence.kind != item.kind):
+            return blank
+        try:
+            if item.kind == "forward":
+                # Use the connector's existing bounded expansion, not a guess based on a quoted text label.
+                expand = getattr(connector, "_expand_forwards", None)
+                conf = getattr(connector, "_config", None)
+                fid = row.platform_ref.get("file_id")
+                if not getattr(conf, "forward_parse_enabled", False) or not callable(expand):
+                    prepared = replace(prepared, read_state="channel_unavailable")
+                elif isinstance(fid, str) and 0 < len(fid) <= 256:
+                    async with asyncio.timeout_at(deadline):
+                        blocks = await expand([fid])
+                    if len(blocks) == 1 and blocks[0].startswith("[合并转发记录(共"):
+                        prepared = _excerpt(prepared, "转发预览：", blocks[0], budget)
+                    else:
+                        prepared = replace(prepared, read_state="unavailable")
+            elif evidence is None:
+                prepared = replace(prepared, read_state="unavailable")
+            elif item.kind == "audio":
+                state, words = await _voice_result(
+                    session,
+                    actor=actor_id,
+                    window=window.id,
+                    message_id=message_id,
+                    author=author,
+                    evidence_id=evidence.evidence_id,
+                    source_event=f"{receiver}:{reference.platform_id}",
+                    namespace=namespace,
+                )
+                prepared = (
+                    _excerpt(prepared, "语音转写：", words, budget)
+                    if words
+                    else replace(prepared, read_state=state)
+                )
+            elif evidence.description:
+                mark = (
+                    "视觉模型的推断："
+                    if evidence.description_origin == "model_inference"
+                    else "已有描述："
+                )
+                prepared = _excerpt(prepared, mark, evidence.description, budget)
+            elif evidence.describe_failed_at is not None:
+                prepared = replace(prepared, read_state="failed")
+            elif item.kind == "video":
+                job_state = await session.scalar(
+                    select(MediaReadJob.state)
+                    .where(
+                        MediaReadJob.actor_id == actor_id,
+                        MediaReadJob.window_id == window.id,
+                        MediaReadJob.evidence_id == evidence.evidence_id,
+                    )
+                    .order_by(MediaReadJob.requested_at.desc())
+                    .limit(1)
+                )
+                mark = short_ref_for(evidence.evidence_id)
+                prepared = replace(
+                    prepared,
+                    display_name=f"短号 {mark}",
+                    read_state=(
+                        "pending"
+                        if job_state in {"running", "pending"}
+                        else "failed"
+                        if job_state
+                        else "not_requested"
+                    ),
+                )
+            elif (
+                router is not None
+                and config_reader is not None
+                and callable(getattr(connector, "fetch_media", None))
+            ):
+                async with asyncio.timeout_at(deadline):
+                    config = await config_reader.effective()
+                    profile = config.resolve_profile(VISION_PROFILE)
+                    if profile.usable and profile.enabled and not config.test_mode:
+                        # Gate immediately before download, and again before the vision call via MediaDescriber.
+                        async def fetch(ref: str):
+                            if not await visible():
+                                raise ValueError("quote source unavailable")
+                            data = await connector.fetch_media(ref)  # type: ignore[attr-defined]
+                            if not await visible():
+                                raise ValueError("quote source unavailable")
+                            return data
+
+                        describer = MediaDescriber(
+                            service=media,
+                            fetch_media=fetch,
+                            router=router,
+                            config_reader=config_reader,
+                        )
+                        try:
+                            async with session.begin_nested():
+                                result = await describer.describe_one(evidence)
+                                if not await visible():
+                                    raise LookupError("original was removed")
+                        except LookupError:
+                            return blank
+                        prepared = _excerpt(prepared, "视觉模型的推断：", result, budget)
+        except (TimeoutError, MediaDescribeError):
+            prepared = replace(prepared, read_state="failed", excerpt="", total_chars=None)
+
+        if not await visible():
+            return blank
+        if prepared.excerpt and (
+            not await _authorized(session, author, window.subject_id)
+            or (
+                evidence is not None
+                and not await media.get(
+                    evidence.evidence_id, window_id=window.id, require_authorization=True
+                )
+            )
+        ):
+            prepared = replace(
+                prepared, read_state="consent_required", excerpt="", total_chars=None
+            )
+        budget -= len(prepared.excerpt)
+        results.append(prepared)
+    return replace(reference, attachments=tuple(results))

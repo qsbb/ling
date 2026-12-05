@@ -78,7 +78,7 @@ async def test_only_files_stickers_and_media_have_real_quote_target_not_a_turn(l
         (quote,) = [x["content"] for x in prompt["messages"] if x["lane"] == "quote"]
         assert prompt["context"]["reply_reference"] == "user"
         state, label = {"file": ("consent_required", "未获读取"), "onlinefile": ("unsupported_type", "不能读取")}.get(
-            kind, ("not_requested", "还没看过内容"))
+            kind, ("consent_required", "未获读取"))
         assert prompt["context"]["reply_attachments"] == [{"kind": kind, "read_state": state}]
         assert label in quote
         if kind == "file":

@@ -1368,12 +1368,20 @@ class InboundBridge:
                 not debug_target_is_other and await self._names_actor(window, readable)
             ))
         ):
+            from ling.kernel.quote_media import prepare_media_quote
             from ling.kernel.quote_resolver import read_quote_files
 
             reply_reference = await read_quote_files(
                 self._session, reply_reference, window=window, envelope=envelope, connector=self._connector,
                 router=self._router, config=runtime_snapshot.config, question=text,
             )
+            if not (not is_group and (reply_reference.voice_text or reply_reference.voice_note)
+                    and all(a.kind == "audio" for a in reply_reference.attachments)):
+                reply_reference = await prepare_media_quote(
+                    self._session, reference=reply_reference, window=window, actor_id=self._actor_id,
+                    envelope=envelope, addressed=True, connector=self._connector, router=self._router,
+                    config_reader=self._config_service(),
+                )
             await self._session.commit()
 
         # 4.5) 对方分享了 B 站视频：回复前先"看"一遍（限时、限量；看不成就如实
