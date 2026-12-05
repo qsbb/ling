@@ -1282,7 +1282,12 @@ class OneBotV11Connector(ChannelConnector):
         # 失败被记成"已送达"，既不会重试也不会告警。
         # 两个字段冲突时按失败处理（宁可多一次重投，也不能谎报送达）。
         if retcode == 0 and status != "failed":
-            return body.get("data")
+            data = body.get("data")
+            if action == "get_login_info" and isinstance(data, dict):
+                actual = str(data.get("user_id") or "")
+                if actual and self._config.self_id and actual != self._config.self_id:
+                    self._pilot_identity_revision = getattr(self, "_pilot_identity_revision", 0) + 1
+            return data
         if status == "async" or retcode == 1:
             # 异步提交：结果未知，不能算成功也不能算失败
             raise ChannelError(

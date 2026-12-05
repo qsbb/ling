@@ -317,7 +317,7 @@ async def receive(app: Any, connector: Any, instance_id: str, payload: dict,
                     OneBotRecoveryRoute.group_id == group,
                     OneBotRecoveryInput.platform_id.in_(gp.spellings(platform_id)),
                 )
-                if not recall and pilot is None:
+                if recall or pilot is None:
                     # Existing capture-only behavior in other groups/epochs.
                     prior_query = prior_query.where(OneBotRecoveryInput.route_id == route.id)
                 priors = list((await db.scalars(prior_query)).all())
@@ -336,7 +336,8 @@ async def receive(app: Any, connector: Any, instance_id: str, payload: dict,
                         )
                     result = await _record(db, app, route, prior, envelope, account, platform_id, plain)
             elif (pilot is not None and pilot.current() and platform_id is not None
-                    and not recall and gp.eligible(payload, cutover=pilot.cutover)):
+                    and isinstance(envelope, InteractionEnvelope) and envelope.mentions_actor
+                    and gp.eligible(payload, cutover=pilot.cutover)):
                 result = await gp.reserve(db, route, envelope, pilot, platform_id)
             else:
                 result = await _record(db, app, route, None, envelope, account, platform_id, plain)

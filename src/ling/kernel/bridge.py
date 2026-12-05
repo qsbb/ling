@@ -1398,6 +1398,15 @@ class InboundBridge:
             # 某几段也不会重复。
             reason = describe_timeout(turn_result)
             await self._request_turn_stop(turn.id)
+            if pilot_dispatch.get() is not None:
+                # Its authority is this live inbound only; never export a naked QQ target
+                # to the unconditional pending-delivery worker.
+                await conversation.correct_handled_for_turn(turn.id, outcome="failed", reason=reason)
+                return BridgeResult(
+                    accepted=True, reason=reason, subject_id=subject_id, window_id=window.id,
+                    turn_id=turn.id, decision="reply", handled_as="failed", delivered=False,
+                    processing_status="failed", processing_reason="group_generation_timeout", processing_stage="generation",
+                )
             pending_id = await self._record_pending_delivery(
                 envelope=envelope,
                 turn_id=turn.id,

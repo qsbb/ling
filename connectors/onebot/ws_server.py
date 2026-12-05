@@ -131,6 +131,7 @@ class OneBotWsServer:
         self._generation_watch: asyncio.Task[None] | None = None
         self._generation_sockets: dict[Any, _RecoveryPeer] = {}
         self._pilot_socket: Any = None
+        self._pilot_handshake = 0
         self._generation_lookup_failed = False
         self._generation_reconnects = 0
         self._listener_history = _InboundObservation()
@@ -323,27 +324,32 @@ class OneBotWsServer:
             recovery_peer = _RecoveryPeer(scope, generation, _account_digest(asserted_id))
             self._generation_sockets[ws] = recovery_peer
         recovery_epoch = recovery_peer.generation.epoch if recovery_peer else None
-        pilot = None
-        if scope and recovery_epoch is not None and asserted_id is not None:
-            from websockets.protocol import State
-
-            settings = self._app.state.settings  # type: ignore[attr-defined]
-            cutover = configured(settings, scope[1], asserted_id)
-            if cutover is not None:
-                self._pilot_socket = ws
-                # HTTP provides send_group_msg even though ingress uses reverse WS.
-                # Do this once per socket, never on every pilot message.
-                verify = getattr(self._connector, "verified_recovery_receiver", None)
-                if callable(verify) and await verify(refresh=True) == asserted_id:
-                    pilot = Pilot(
-                        self._app, self._connector, scope[1], asserted_id,
-                        settings.onebot_group_pilot.split("/")[2], recovery_epoch, cutover,
-                        lambda: self._pilot_socket is ws and ws.state is State.OPEN
-                        and self._generation_sockets.get(ws) is recovery_peer,
-                    )
         self.clients += 1
         logger.info("NapCat 已连入 OneBot WS 服务端（当前 %d 个连接）", self.clients)
         try:
+            pilot = None
+            if scope and recovery_epoch is not None and asserted_id is not None:
+                from websockets.protocol import State
+
+                settings = self._app.state.settings  # type: ignore[attr-defined]
+                cutover = configured(settings, scope[1], asserted_id)
+                if cutover is not None:
+                    self._pilot_handshake += 1
+                    handshake = self._pilot_handshake
+                    # HTTP provides send_group_msg even though ingress uses reverse WS.
+                    # Do this once per socket, never on every pilot message.
+                    verify = getattr(self._connector, "verified_recovery_receiver", None)
+                    if (callable(verify) and await verify(refresh=True) == asserted_id
+                            and handshake == self._pilot_handshake and ws.state is State.OPEN):
+                        self._pilot_socket = ws
+                        revision = getattr(self._connector, "_pilot_identity_revision", 0)
+                        pilot = Pilot(
+                            self._app, self._connector, scope[1], asserted_id,
+                            settings.onebot_group_pilot.split("/")[2], recovery_epoch, cutover,
+                            lambda: self._pilot_socket is ws and ws.state is State.OPEN
+                            and self._generation_sockets.get(ws) is recovery_peer
+                            and getattr(self._connector, "_pilot_identity_revision", 0) == revision,
+                        )
             async for raw in ws:
                 await self.handle_raw(
                     raw, recovery_transport_verified=recovery_verified and recovery_epoch is not None,
