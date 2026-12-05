@@ -709,3 +709,30 @@ describe('接入器：非 owner 只读', () => {
     expect(await page.getByTestId('connectors-reset').count()).toBe(0);
   }, TIMEOUT);
 });
+
+it('群消息恢复绑定保留失败状态，成功后提示重新连接', async (ctx) => {
+  if (skip(ctx)) return;
+  const { page } = await openConnectors({ width: 1440, height: 900 }, [], { compact: true });
+  let epoch = 0;
+  let fail = true;
+  const requests: unknown[] = [];
+  await page.route('**/v1/onebot/instances/default/recovery**', async (route) => {
+    if (route.request().method() === 'GET') return route.fulfill(json({ enabled: true, epoch }));
+    requests.push(route.request().postDataJSON());
+    if (fail) return route.fulfill(json({ error: { code: 'conflict', message: '账号核验失败' } }, 409));
+    epoch = 1;
+    return route.fulfill(json({ epoch }));
+  });
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  const panel = page.getByRole('region', { name: '群消息恢复' });
+  const button = panel.getByRole('button', { name: '绑定当前接收账号' });
+  await button.click();
+  await expect.poll(() => panel.getByRole('alert').count()).toBe(1);
+  expect(await button.isVisible()).toBe(true);
+  fail = false;
+  await button.click();
+  await expect.poll(() => panel.textContent()).toContain('接收账号已绑定');
+  expect(await panel.textContent()).toContain('重新连接 NapCat');
+  expect(requests).toEqual([{ expected_epoch: 0 }, { expected_epoch: 0 }]);
+  expect(await panel.getByRole('button', { name: '绑定当前接收账号' }).count()).toBe(0);
+}, TIMEOUT);

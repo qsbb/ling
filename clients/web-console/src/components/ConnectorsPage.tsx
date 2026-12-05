@@ -1248,6 +1248,59 @@ interface ConnectorCardProps extends ConnectorFormProps {
   onToggleCadence?: (key: CadenceKey, nextValue: boolean) => void;
 }
 
+function OneBotRecoveryBinding({ instanceId }: { instanceId: string }) {
+  const [status, setStatus] = useState<{ enabled: boolean; epoch: number } | null>(null);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const reload = useCallback(async () => {
+    try {
+      setStatus(await api.onebotRecovery(instanceId));
+      setError('');
+    } catch {
+      setStatus(null);
+      setError('无法读取群消息恢复状态，请刷新后重试。');
+    }
+  }, [instanceId]);
+
+  useEffect(() => { void reload(); }, [reload]);
+
+  async function bind() {
+    if (!status) return;
+    setBusy(true);
+    try {
+      await api.bindOnebotRecovery(instanceId, status.epoch);
+      await reload();
+    } catch (cause) {
+      const explained = explainError(cause);
+      setError(explained.reason || '绑定失败，请核对接入账号与连接状态。');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (status && !status.enabled) return null;
+  return (
+    <section className="connector-card" aria-label="群消息恢复">
+      <h2 className="connector-card__title">群消息恢复</h2>
+      {status ? (
+        <>
+          <p>{status.epoch > 0
+            ? '接收账号已绑定。群消息会保存到只读会话，不会自动回复。'
+            : '绑定后接收群消息并保存到只读会话，群里暂时不会自动回复。'}</p>
+          <p>绑定或重新核对后，需要重新连接 NapCat 才能开始接收。</p>
+          {status.epoch === 0 ? (
+            <button type="button" disabled={busy} onClick={() => void bind()}>
+              {busy ? '正在核对账号…' : '绑定当前接收账号'}
+            </button>
+          ) : null}
+        </>
+      ) : null}
+      {error ? <p role="alert">{error}</p> : null}
+    </section>
+  );
+}
+
 /** 平台图标里的两个字母：后端 scope 只有 onebot / qqbot，直播间是本地一项。 */
 function platformBadge(id: string): string {
   if (id === 'onebot') return 'Ob';
@@ -2614,6 +2667,9 @@ export function ConnectorsPage({ onBack, embedded = false }: ConnectorsPageProps
                     }
                     {...formPropsFor(connector.id, instanceId, fields, generation)}
                   />
+                  {canEdit && connector.id === 'onebot' && activePlatform === 'onebot' ? (
+                    <OneBotRecoveryBinding key={instanceId} instanceId={instanceId} />
+                  ) : null}
                 </div>
               );
             })}
