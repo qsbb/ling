@@ -1363,17 +1363,34 @@ class InboundBridge:
         await self._session.commit()
 
         if (
-            reply_reference and reply_reference.attachments and control_reply is None
+            reply_reference and control_reply is None
             and not observe and (not is_group or addressed or (
                 not debug_target_is_other and await self._names_actor(window, readable)
             ))
         ):
+            from functools import partial
+
+            from ling.domains.conversation.attachments import quoted_attachments
+            from ling.kernel.onebot_quote_recovery import recover_file_quote, refresh_attachment_row
             from ling.kernel.quote_media import prepare_media_quote
             from ling.kernel.quote_resolver import read_quote_files
 
+            if not reply_reference.message and not (reply_reference.voice_text or reply_reference.voice_note):
+                recovered = await recover_file_quote(
+                    self._session, window=window, connector=self._connector, envelope=envelope,
+                )
+                if recovered is not None:
+                    specs = await quoted_attachments(
+                        self._session, actor_id=self._actor_id, window_id=window.id,
+                        message_id=recovered.message_id, envelope=envelope,
+                    )
+                    if specs:
+                        reply_reference = replace(reply_reference, message=recovered, attachments=specs)
             reply_reference = await read_quote_files(
                 self._session, reply_reference, window=window, envelope=envelope, connector=self._connector,
                 router=self._router, config=runtime_snapshot.config, question=text,
+                refresh=partial(refresh_attachment_row, self._session, window=window,
+                                connector=self._connector, envelope=envelope),
             )
             if not (not is_group and (reply_reference.voice_text or reply_reference.voice_note)
                     and all(a.kind == "audio" for a in reply_reference.attachments)):
