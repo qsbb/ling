@@ -308,8 +308,13 @@ async def test_visibility_set_matches_audience(logged_in: TestEnv) -> None:
 # ------------------------------------------------------------------ 情绪分层
 
 
-async def test_sealed_does_not_inject_any_affect(logged_in: TestEnv) -> None:
+async def test_sealed_does_not_inject_any_affect(logged_in: TestEnv, monkeypatch) -> None:
     """sealed 下不注入任何情绪：否则"完全隔离"名不副实（ADR 待办 1）。"""
+    # 固定测试情绪回退路径，避免活人状态按时间出现时覆盖同一车道。
+    async def no_living_state(*args, **kwargs):
+        return []
+
+    monkeypatch.setattr(ContextCompiler, "_living_soul_context", no_living_state)
     from ling.contracts.v1 import Visibility
     from ling.domains.affect.service import AffectService
 
