@@ -79,3 +79,39 @@ async def test_unaddressed_file_uses_same_group_chooser_in_both_directions(
             )
             == "2221"
         )
+
+
+@pytest.mark.parametrize("speak", [True, False])
+async def test_default_group_poll_sees_unopened_file_and_can_pass_or_reply(
+    logged_in, monkeypatch, speak
+):
+    from ling.domains.attention.service import GroupAttentionScheduler
+    from tests.integration.test_attention_polling import _Chooser
+
+    fake = FakeOneBot()
+    connector = _install(logged_in, fake)
+    await _bind(logged_in)
+
+    async def no_fetch(**kwargs):
+        pytest.fail("an ordinary attention poll may examine metadata, not the file body")
+
+    monkeypatch.setattr(connector, "fetch_quoted_file", no_fetch)
+    response = (await _post(logged_in, _event_body(
+        message_id=2232, message_type="group", group_id=int(GROUP), sub_type="normal",
+        raw_message="", message=[{
+            "type": "file", "data": {"file": "演出时间.md", "file_id": "opaque-not-a-prompt"},
+        }],
+    ))).json()
+    assert response["accepted"] and not response["delivered"]
+    chooser = _Chooser(respond=speak)
+    async with session_scope() as session:
+        message = await session.scalar(select(Message).where(Message.role == "user"))
+        assert message and message.text == "[file]" and message.attention_state == "unseen"
+        result = await GroupAttentionScheduler(session, actor_id="actor_ling").poll_window(
+            message.window_id, chooser=chooser,
+        )
+        assert result.target_message_id == (message.id if speak else None)
+    assert result.unseen_count == result.llm_calls == len(chooser.calls) == 1
+    assert result.decision == ("replied" if speak else "ignored")
+    assert "演出时间.md" in chooser.calls[0] and "opaque-not-a-prompt" not in chooser.calls[0]
+    assert not [s for s in fake.sent if s["action"] == "send_group_msg"]
