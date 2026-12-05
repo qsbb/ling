@@ -1541,9 +1541,12 @@ class OneBotV11Connector(ChannelConnector):
             # 于是空正文的 @ 直接被契约校验拒掉，连 bridge 都到不了——
             # 用户看到的是"@ 了她却毫无反应"。
             parts=[InputPart(modality=Modality.text, text=parsed.text), *parsed.parts],
-            display_text=parsed.display_text if parsed.mention_ids else None,
+            display_text=parsed.display_text if parsed.mention_ids or parsed.attachments else None,
+            platform_mentions_people=bool(parsed.mention_ids),
+            receiver_account_ref=str(self._config.self_id or payload.get("self_id") or "") or None,
             reply_to=parsed.reply_to_message_id,
             media_refs=parsed.media_refs,
+            attachments=parsed.attachments,
             mentions_actor=parsed.mentions_self,
         )
 

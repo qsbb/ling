@@ -1,0 +1,1 @@
+{"connector_instance":"onebot-default","external_event_id":"group:100:200","window_ref":"onebot-default:group:100","parts":[{"modality":"text","text":"[file]"}],"attachments":[{"kind":"file","segment_type":"file","display_name":"notes.md","size_bytes":2048,"file_id":"opaque-123"}],"receiver_account_ref":"300","platform_mentions_people":false}

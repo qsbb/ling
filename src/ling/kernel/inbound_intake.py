@@ -607,7 +607,7 @@ async def _ordinary_inbound(app: Any, connector: Any, payload: dict, envelope: A
             inbound_diagnostic_id=event_diagnostic_id(event_scope, envelope.external_event_id) if not _resume else None,
         )
 
-    if not _resume and result.accepted:
+    if not _resume and result.accepted and result.decision != "media_only":
         await _collect_inbound_stickers(connector, payload, envelope, event_scope, settings.data_dir)
 
     outcome = {
@@ -617,6 +617,7 @@ async def _ordinary_inbound(app: Any, connector: Any, payload: dict, envelope: A
         "delivered": result.delivered,
         "turn_id": result.turn_id,
         "media_evidence_ids": result.media_evidence_ids,
+        "message_id": result.processing_message_id,
         "media_note": result.media_note,
         "handled_as": result.handled_as,
         "parts_total": result.parts_total,
@@ -873,7 +874,9 @@ def _log_inbound_behavior(
         message_kind = f"[{media}]"
     else:
         message_kind = "[media]" if envelope.media_refs else "空消息"
-    if not result.accepted and result.media_evidence_ids:
+    if result.decision == "media_only":
+        outcome, status = "media_recorded", "已登记媒体" if result.media_evidence_ids else "已记录附件"
+    elif not result.accepted and result.media_evidence_ids:
         outcome, status = "media_recorded", "已登记媒体"
     elif not result.accepted:
         outcome, status = "rejected", "未受理"

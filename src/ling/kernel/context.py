@@ -955,6 +955,9 @@ class ContextCompiler:
         if reply_reference is not None:
             target = quoted.role if quoted else "unresolved"
             compiled_meta["reply_reference"] = "voice" if reply_reference.voice_text else target
+            compiled_meta["reply_attachments"] = [
+                {"kind": a.kind, "read_state": a.read_state} for a in reply_reference.attachments
+            ]
 
         # 她**现在还真撤得动**的那几条：本地消息 id → 撤回短号。
         #
@@ -2553,7 +2556,7 @@ class ContextCompiler:
             # 自己上一条回复在说什么（和入站"已看过"那条同理）。
             if getattr(msg, "recalled_at", None) is not None:
                 content = f"{content}{SELF_RECALLED_NOTE}"
-            if msg.origin in {Origin.external_observation, Origin.verified_source}:
+            if msg.origin in {Origin.external_observation, Origin.verified_source} or msg.handled_reason == "media_only_no_turn":
                 content = _wrap_external_data(content, kind="history")
                 external_data_present = True
             # 媒体块那边的变量叫 `media_mark`（不是 `mark`），就是为了让这里
@@ -2656,6 +2659,22 @@ class ContextCompiler:
                 quote_text += RETRACTED_NOTE
             if quoted.origin in {Origin.external_observation, Origin.verified_source}:
                 quote_text = _wrap_external_data(quote_text, kind="quote")
+                external_data_present = True
+            if reply_reference and reply_reference.attachments:
+                if quoted.handled_reason == "media_only_no_turn":
+                    quote_text = "（只发了附件，没有文字）"
+                elif quoted.origin not in {Origin.external_observation, Origin.verified_source}:
+                    quote_text = _wrap_external_data(quote_text, kind="quote")
+                labels = {"file":"文件","image":"图片","emoji":"表情包","audio":"语音","video":"视频",
+                          "onlinefile":"在线文件","forward":"合并转发"}
+                attachment_lines = []
+                for a in reply_reference.attachments[:16]:
+                    name = f"「{a.display_name}」" if a.display_name else ""
+                    size = f"，{a.size_bytes} 字节" if a.size_bytes is not None else ""
+                    attachment_lines.append(f"{labels.get(a.kind, '附件')}{name}{size}：还没看过内容")
+                if len(reply_reference.attachments) > 16:
+                    attachment_lines.append(f"另有 {len(reply_reference.attachments) - 16} 个附件")
+                quote_text += "\n" + _wrap_external_data("\n".join(attachment_lines), kind="attachment_metadata")
                 external_data_present = True
             if quote_mark:
                 quote_prefix = f"{MESSAGE_ID_MARKER.format(token=quote_mark)} {quote_prefix}"

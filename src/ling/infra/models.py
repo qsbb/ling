@@ -2496,6 +2496,30 @@ class ConsentRule(Base, TimestampMixin):
     note: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
+class MessageAttachment(Base):
+    __tablename__ = "message_attachments"
+    __table_args__ = (UniqueConstraint("message_id", "ordinal", name="uq_attachment_message_ordinal"),)
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    message_id: Mapped[str] = mapped_column(ForeignKey("messages.id", ondelete="CASCADE"))
+    actor_id: Mapped[str] = mapped_column(String(64))
+    window_id: Mapped[str] = mapped_column(String(64))
+    ordinal: Mapped[int] = mapped_column(Integer)
+    kind: Mapped[str] = mapped_column(String(16))
+    display_name: Mapped[str | None] = mapped_column(String(200))
+    size_bytes: Mapped[int | None] = mapped_column(BigInteger)
+    platform_ref: Mapped[dict] = mapped_column(JSON)
+    evidence_id: Mapped[str | None] = mapped_column(ForeignKey("media_evidence.id", ondelete="SET NULL"))
+    read_state: Mapped[str] = mapped_column(String(32), server_default="not_requested", default="not_requested")
+    read_reason: Mapped[str | None] = mapped_column(String(48))
+    text_excerpt: Mapped[str | None] = mapped_column(Text)
+    text_chars_total: Mapped[int | None] = mapped_column(Integer)
+    content_sha256: Mapped[str | None] = mapped_column(String(64))
+    read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
 class MediaEvidenceRow(Base, TimestampMixin):
     """媒体证据：一段图片/音频**被看到或被推断出**什么。
 

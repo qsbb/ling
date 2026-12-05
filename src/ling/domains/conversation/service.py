@@ -292,11 +292,23 @@ def _as_utc(value: datetime) -> datetime:
 
 
 @dataclass(frozen=True)
+class QuoteAttachment:
+    id: str
+    kind: str
+    display_name: str | None
+    size_bytes: int | None
+    read_state: str = "not_requested"
+    excerpt: str = ""
+    total_chars: int | None = None
+
+
+@dataclass(frozen=True)
 class ReplyReference:
     platform_id: str
     message: MessageView | None
     voice_text: str = ""
     voice_note: str | None = None
+    attachments: tuple[QuoteAttachment, ...] = ()
 
 
 class ConversationService:
@@ -948,6 +960,7 @@ class ConversationService:
             Message.window_id == window_id,
             Message.role == "user",
             Message.attention_state == "unseen",
+            Message.handled_reason.is_distinct_from("media_only_no_turn"),
             visible_to_model(),
         )
         if since is not None:

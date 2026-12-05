@@ -2464,6 +2464,7 @@ class TurnCoordinator:
                 "summary_included": "summary" in lanes,
                 "quote_included": "quote" in lanes,
                 "reply_reference": compiled.meta.get("reply_reference"),
+                "reply_attachments": compiled.meta.get("reply_attachments", []),
                 "automatic_memories": len(compiled.memory_ids) if "evidence" in lanes else 0,
                 "memory_recall_skipped": compiled.meta.get("memory_recall_skipped"),
             }

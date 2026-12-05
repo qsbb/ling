@@ -641,7 +641,7 @@ async def test_image_without_consent_is_not_silently_dropped(logged_in: TestEnv)
         await _post(logged_in, _event_body(message=_IMAGE_CQ, raw_message=_IMAGE_CQ))
     ).json()
 
-    assert body["accepted"] is False
+    assert body["accepted"] is True and body["decision"] == "media_only" and body["turn_id"] is None
     assert body["media_evidence_ids"] == []
     assert body["media_note"] and INBOUND_SCOPE in body["media_note"], body
     assert not fake.sent, "没理解内容就不应该发回复"
@@ -658,7 +658,7 @@ async def test_image_with_consent_is_recorded(logged_in: TestEnv) -> None:
         await _post(logged_in, _event_body(message=_IMAGE_CQ, raw_message=_IMAGE_CQ))
     ).json()
 
-    assert body["accepted"] is False, "纯媒体还没有描述，不建轮次"
+    assert body["accepted"] is True and body["decision"] == "media_only" and body["turn_id"] is None
     assert len(body["media_evidence_ids"]) == 1, body
     assert "已记录媒体证据" in body["reason"]
     assert body["media_note"] is None
@@ -716,7 +716,7 @@ async def test_qq_image_urls_are_stored_intact_and_deduped(logged_in: TestEnv) -
         assert {r.source_event_id for r in rows} == {"10001:777", "10001:778"}
         assert len({r.dedupe_key for r in rows}) == 4
         assert await session.scalar(select(Message.id).where(
-            Message.role == "user", Message.text == "这两张图有什么区别？[image][image]"
+            Message.role == "user", Message.text == "这两张图有什么区别？[图片][图片]"
         ))
 
 
@@ -736,9 +736,9 @@ async def test_onebot_keeps_text_when_asr_is_unconfigured(
     event = _event_body(message=segments)
     response = (await _post(logged_in, event)).json()
     assert len(response["media_evidence_ids"]) == 1, response
-    assert response["accepted"] is with_text, response
+    assert response["accepted"] is True, response
     assert response["delivered"] is with_text
-    notice = response["media_note"] if with_text else response["reason"]
+    notice = response["media_note"]
     assert "绑定并启用语音识别模型" in (notice or ""), response
     assert bool(fake.sent) is with_text
     assert (await _post(logged_in, event)).json()["duplicate"] is True
@@ -749,7 +749,7 @@ async def test_onebot_keeps_text_when_asr_is_unconfigured(
         if with_text:
             assert row is not None and caption in row.text
         else:
-            assert row is None
+            assert row is not None and row.turn_id is None and row.handled_reason == "media_only_no_turn"
 
 
 async def test_pure_image_is_retryable_if_postgres_rejects_commit(

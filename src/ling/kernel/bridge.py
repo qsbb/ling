@@ -667,12 +667,19 @@ class InboundBridge:
             owner_subject_id=window.subject_id,
         )
 
+        self._attachment_evidence_ids = media_ids
         reply_reference = None
         if envelope.reply_to:
             quoted = await ConversationService(self._session).quoted_message(
                 window.id, envelope.reply_to
             )
-            reply_reference = ReplyReference(envelope.reply_to, quoted)
+            from ling.domains.conversation.attachments import quoted_attachments
+
+            items = await quoted_attachments(
+                self._session, window_id=window.id, actor_id=self._actor_id,
+                message_id=quoted.message_id, envelope=envelope,
+            ) if quoted is not None and quoted.retracted_at is None else ()
+            reply_reference = ReplyReference(envelope.reply_to, quoted if items is not None else None, attachments=items or ())
         quoted_id = (
             reply_reference.message.message_id
             if reply_reference and reply_reference.message and reply_reference.message.role == "user"
@@ -688,7 +695,8 @@ class InboundBridge:
         # Keep that evidence on resumed voice messages, where the raw event is gone.
         debug_target_is_other = (
             self.direct_inbound_debug and is_group and window.channel == "onebot"
-            and envelope.display_text is not None
+            and (envelope.platform_mentions_people if envelope.platform_mentions_people is not None
+                 else envelope.display_text is not None)
             and not (envelope.mentions_actor or replied_to_actor)
         )
         addressed = not debug_target_is_other and self._is_addressed(
@@ -747,7 +755,7 @@ class InboundBridge:
                         if voice is not None and voice.items:
                             audio_ids = voice.items
                             quoted_source = source
-                if voice is not None:
+                if voice is not None and (voice.text or voice.items or not reply_reference.attachments):
                     note = "引用了一条尚未转写的语音" if voice.items and not audio_ids else voice.note
                     reply_reference = replace(
                         reply_reference,
@@ -792,7 +800,7 @@ class InboundBridge:
                                     processing_status="waiting", processing_reason="asr_queued",
                                     processing_message_id=job.source_message_id, processing_asr_id=job.id)
             except TranscriptionError as exc:
-                if not readable:
+                if not readable and not envelope.attachments:
                     return BridgeResult(accepted=False, reason=str(exc), subject_id=subject_id,
                                         window_id=window.id, media_evidence_ids=media_ids,
                                         processing_status="failed", processing_reason="asr_failed",
@@ -911,6 +919,19 @@ class InboundBridge:
             )
 
         if not readable:
+            if envelope.attachments:
+                conversation = ConversationService(self._session, actor_id=self._actor_id, persona_id=self._persona_id)
+                row = await conversation.adopt_input(
+                    resume_message_id, window.id, role="user", text=display_text,
+                    attention_state="unseen", handled_reason="media_only_no_turn", sender_subject_id=subject_id,
+                )
+                await self._remember_platform_message_id(row.message_id, envelope)
+                await self._session.commit()
+                return BridgeResult(accepted=True, decision="media_only",
+                                    reason="已记录媒体证据，未单独发起对话" if media_ids else "附件已收到，未单独发起对话",
+                                    subject_id=subject_id, window_id=window.id, processing_message_id=row.message_id,
+                                    processing_status="ignored", processing_reason="media_only_no_turn",
+                                    media_evidence_ids=media_ids, media_note=media_note)
             if media_ids:
                 return BridgeResult(
                     accepted=False,
@@ -1748,6 +1769,15 @@ class InboundBridge:
            ``PendingRollbackError``——消息照样被拒收，只是换了个地方炸。
            包在 SAVEPOINT 里之后，失败只回滚这一段，主流程照常提交。
         """
+        if envelope.attachments:
+            from ling.domains.conversation.attachments import record_attachments
+
+            try:
+                async with self._session.begin_nested():
+                    await record_attachments(self._session, message_id, envelope, actor_id=self._actor_id,
+                                             evidence_ids=getattr(self, "_attachment_evidence_ids", []))
+            except DBAPIError as exc:
+                logger.warning("attachment_metadata_write_failed (%s)", type(exc).__name__)
         platform_id = self._platform_message_id(envelope)
         if not platform_id:
             return
@@ -2044,9 +2074,12 @@ class InboundBridge:
         for part in envelope.parts:
             if part.modality.value == "text" or not part.media_ref:
                 continue
-            kinds[part.media_ref] = _kind_of(part.modality.value, part.mime_type)
-        for ref in envelope.media_refs:
-            kinds.setdefault(ref, "image")
+            kind = _kind_of(part.modality.value, part.mime_type)
+            if kind:
+                kinds[part.media_ref] = kind
+        for attachment in envelope.attachments:
+            if attachment.kind in {"image", "audio", "video", "emoji"} and attachment.media_ref:
+                kinds[attachment.media_ref] = attachment.kind
 
         if not kinds:
             return [], None
@@ -3505,12 +3538,12 @@ _MIME_KIND = {
 }
 
 
-def _kind_of(modality: str, mime_type: str | None) -> str:
-    """从 modality / mime 推断媒体类型。未知一律按 image——它是最常见的入站媒体。"""
+def _kind_of(modality: str, mime_type: str | None) -> str | None:
+    """No type evidence means unknown, never an implicit image."""
     if modality in _MIME_KIND:
         return _MIME_KIND[modality]
     if mime_type:
         head = mime_type.split("/", 1)[0].lower()
         if head in _MIME_KIND:
             return _MIME_KIND[head]
-    return "image"
+    return None
