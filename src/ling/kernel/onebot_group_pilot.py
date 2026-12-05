@@ -9,7 +9,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 
 from ling.capabilities.channels import connector_for_instance
 from ling.infra.db import session_scope
@@ -39,7 +39,7 @@ def eligible(payload: dict, *, cutover: int) -> bool:
     at = payload.get("time")
     # OneBot timestamps have seconds precision. The cutover second is ambiguous.
     now = int(time.time())
-    return type(at) is int and cutover < at <= now and now - at <= 60
+    return type(at) is int and cutover < at <= now
 
 
 def spellings(mid: str) -> tuple[str, ...]:
@@ -68,11 +68,12 @@ class Pilot:
         return window_target(self.instance, self.account, self.group)
 
     def current(self) -> bool:
+        matches = getattr(self.connector, "recovery_header_matches", None)
         return (self.open and self.socket_active()
                 and configured(self.app.state.settings, self.instance, self.account, self.group) == self.cutover
                 and connector_for_instance(self.app, "onebot", self.instance) is self.connector
                 and getattr(self.connector, "_ling_runtime_active", True) is not False
-                and self.connector.recovery_header_matches(self.account))
+                and callable(matches) and matches(self.account))
 
     async def valid(self) -> bool:
         from ling.kernel.onebot_recovery import _account_digest
@@ -97,15 +98,29 @@ async def reserve(db: Any, route: Any, envelope: Any, pilot: Pilot, mid: str) ->
     """Called only under the existing receiver lock after archive arbitration."""
     from ling.contracts.v1 import new_id
     from ling.domains.conversation.service import ConversationService
-    from ling.infra.models import IdempotencyKey, utcnow
+    from ling.infra.models import IdempotencyKey, Message, Window, utcnow
+    from ling.infra.platform_messages import PLATFORM_MESSAGE_ID_SCOPE
 
     canonical = str(int(mid))
     scope = f"connector:onebot:{pilot.instance}"
-    keys = [f"{pilot.account}:{alias}" for alias in spellings(mid)]
-    already = await db.scalar(select(IdempotencyKey.id).where(
-        IdempotencyKey.scope.in_((scope, f"connector:{pilot.connector.instance_id}")),
-        IdempotencyKey.key.in_(keys),
-    ).limit(1))
+    aliases = spellings(mid)
+    namespace = pilot.connector.instance_id
+    scopes = (scope, f"connector:{namespace}")
+    already = await db.scalar(select(IdempotencyKey.id).where(or_(
+        and_(IdempotencyKey.scope.in_(scopes),
+             IdempotencyKey.key.in_([f"{pilot.account}:{alias}" for alias in aliases])),
+        and_(IdempotencyKey.scope.in_([f"{s}:recall" for s in scopes]),
+             IdempotencyKey.key.in_([f"{namespace}:recall:{alias}" for alias in aliases])),
+    )).limit(1))
+    # A failed ordinary send may have released its event key, but the actual
+    # message/withdrawal mapping still proves this is not a new notification.
+    if not already:
+        already = await db.scalar(select(IdempotencyKey.id)
+            .join(Message, Message.id == IdempotencyKey.key).join(Window, Window.id == Message.window_id)
+            .where(IdempotencyKey.scope == PLATFORM_MESSAGE_ID_SCOPE, IdempotencyKey.result_ref.in_(aliases),
+                   Window.actor_id == route.actor_id, Window.channel == "onebot",
+                   or_(Window.connector_window_ref.in_((pilot.target, envelope.window_ref)),
+                       and_(Window.connector_window_ref.is_(None), Window.title == envelope.window_ref))).limit(1))
     if already or await ConversationService(db).claim_event(scope=scope, key=f"{pilot.account}:{canonical}"):
         return {"accepted": True, "duplicate": True, "recovery": "receive_only",
                 "status": "legacy_unconfirmed", "reply_attempted": False}

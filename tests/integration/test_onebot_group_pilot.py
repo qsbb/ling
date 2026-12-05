@@ -35,23 +35,42 @@ async def test_archive_reconnect_and_cutover_into_stock_dispatch(logged_in, monk
     env = logged_in
     actions, inputs, processed = [], [], []
     provider = FastAPI()
+    unknown = False
+    disable_while_generating = False
+    change_account = False
+    http_account = RECEIVER
 
     @provider.post("/{action}")
     async def adapter(action: str, request: Request):
         actions.append((action, await request.json()))
-        data = {"user_id": RECEIVER} if action == "get_login_info" else {"message_id": 990011}
+        data = {"user_id": http_account} if action == "get_login_info" else {"message_id": 990011}
+        if action == "send_group_msg" and unknown:
+            data = {}
         return {"retcode": 0, "status": "ok", "data": data}
 
-    draft = await env.client.put("/v1/settings/draft", json={"dialogue": {
-        "direct_inbound_debug": True, "group_mention_requires_reply": False}})
-    assert draft.status_code == 200
-    assert (await env.client.post("/v1/settings/publish", json={"revision": draft.json()["revision"]})).status_code == 200
+    async def debug(enabled):
+        draft = await env.client.put("/v1/settings/draft", json={"dialogue": {
+            "direct_inbound_debug": enabled, "group_mention_requires_reply": False,
+            "group_attention_deferred": False}})
+        assert draft.status_code == 200
+        assert (await env.client.post("/v1/settings/publish", json={"revision": draft.json()["revision"]})).status_code == 200
+
+    await debug(True)
     from ling.models.router import StreamOutcome
     from ling.ports.model import ModelChunk
 
     async def counted(*args, **kwargs):
+        nonlocal http_account
         inputs.append(str(kwargs.get("messages", "")))
-        answer = "收到了"
+        if change_account:
+            http_account = "9912345"
+            assert await connector.verified_recovery_receiver(refresh=True) is None
+        if disable_while_generating:
+            env.app.state.settings = replace(env.app.state.settings, onebot_group_pilot="")
+        from tests.integration.test_reply_failure_diagnosis import _is_choice_call
+
+        answer = json.dumps({"respond": False, "reason": "听到了但这句不接", "length": "normal"}) if _is_choice_call(
+            kwargs["messages"]) else "收到了"
         yield ModelChunk(delta=answer), StreamOutcome()
         yield ModelChunk(done=True), StreamOutcome(text=answer)
 
@@ -68,12 +87,23 @@ async def test_archive_reconnect_and_cutover_into_stock_dispatch(logged_in, monk
         from ling.kernel.onebot_recovery import drain
 
         await drain(env.app)
+        rotate = await env.client.put("/v1/onebot/instances/default/recovery/binding", json={
+            "expected_epoch": 1, "rotate_generation": True})
+        assert rotate.json().get("epoch") == 2
         async with session_scope() as db:
             legacy = Window(id="old_unverified_window", actor_id="actor_ling", persona_id="persona_ling",
                             subject_id=env.subject_id, title=f"onebot-synthetic:group:{GROUP}",
                             channel="onebot", visibility="group_scope", origin_status="unknown")
             db.add(legacy)
             await db.flush()
+            from ling.domains.conversation.service import ConversationService
+            from ling.infra.models import IdempotencyKey
+            from ling.infra.platform_messages import PLATFORM_MESSAGE_ID_SCOPE
+
+            await ConversationService(db).claim_event(scope="connector:onebot:default:recall",
+                                                      key="onebot-synthetic:recall:00447")
+            db.add(IdempotencyKey(id="test_local_map", scope=PLATFORM_MESSAGE_ID_SCOPE,
+                                  key="old_secret_message", result_ref="00448"))
             db.add(Message(id="old_secret_message", window_id=legacy.id, role="user", state="completed",
                            sequence=1, text="old-secret-legacy"))
         env.app.state.settings = replace(env.app.state.settings,
@@ -109,6 +139,8 @@ async def test_archive_reconnect_and_cutover_into_stock_dispatch(logged_in, monk
                 assert (await event(socket, 441))["duplicate"]
                 for mid, msg in [(450, "hello everyone"), (451, "[CQ:at,qq=98888]hi")]:
                     assert (await event(socket, mid, msg))["status"] == "saved"
+                assert (await event(socket, 447))["duplicate"]
+                assert (await event(socket, 448))["duplicate"]
                 assert not inputs
                 logins = sum(a == "get_login_info" for a, _ in actions)
                 for mid in (442, 443):
@@ -126,5 +158,32 @@ async def test_archive_reconnect_and_cutover_into_stock_dispatch(logged_in, monk
                     window = await db.get(Window, turns[0].window_id)
                     assert window.origin_status == "known" and window.origin_instance_id == "default"
                     assert window.platform_reference == window_target("default", RECEIVER, str(GROUP))
+                # Uncertain receipt is neither success nor permission to send again.
+                unknown = True
+                before = sum(a == "send_group_msg" for a, _ in actions)
+                result = await event(socket, 461)
+                assert result["delivered"] is False and "未确认" in result["reason"], result
+                assert (await event(socket, 461))["duplicate"]
+                assert sum(a == "send_group_msg" for a, _ in actions) == before + 1
+                unknown = False
+
+                await debug(False)
+                result = await event(socket, 462)
+                assert result["decision"] == "silence" and not result["delivered"], result
+                await debug(True)
+                before = sum(a == "send_group_msg" for a, _ in actions)
+                change_account = True
+                result = await event(socket, 466)
+                assert not result["delivered"] and sum(a == "send_group_msg" for a, _ in actions) == before
+            # Restoring the HTTP account does not reauthorize the stale socket.
+            # Reconnect (fresh proof), then roll back the group setting during generation.
+            change_account = False
+            http_account = RECEIVER
+            async with websockets.connect(url, additional_headers=headers) as socket:
+                disable_while_generating = True
+                result = await event(socket, 463)
+                assert not result["delivered"], result
+                assert (await event(socket, 464))["status"] == "saved"
+                assert sum(a == "send_group_msg" for a, _ in actions) == before
         finally:
             await server.stop()

@@ -206,7 +206,7 @@ class OneBotWsServer:
                 trusted_instance_key=self._trusted_instance_key,
                 recovery_transport_verified=recovery_transport_verified,
                 recovery_connection_epoch=recovery_connection_epoch,
-                **({"group_pilot": replace(_pilot)} if _pilot is not None else {}),
+                group_pilot=replace(_pilot) if _pilot is not None else None,
             )
         except Exception as exc:  # noqa: BLE001 - 单条失败不能断连接
             # Some nested exceptions contain platform payloads or secrets.

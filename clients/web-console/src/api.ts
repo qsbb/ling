@@ -1078,7 +1078,7 @@ export const api = {
    */
   onebotRecovery(instanceId: string): Promise<{
     enabled: boolean; epoch: number; mode?: 'ordinary' | 'receive_only' | 'paused_bound';
-    replies_enabled?: boolean | null;
+    replies_enabled?: boolean | null; configured_mention_pilot_group?: string | null;
   }> {
     return request(`/v1/onebot/instances/${encodeURIComponent(instanceId)}/recovery`);
   },

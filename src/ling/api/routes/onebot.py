@@ -166,11 +166,16 @@ async def recovery_status(instance_id: str, request: Request, auth: OwnerAuth,
 
     enabled = instance_id in state.settings.onebot_recovery_instances
     mode = group_mode(enabled=enabled, bound=binding is not None)
+    from ling.kernel.onebot_group_pilot import configured
+
+    parts = state.settings.onebot_group_pilot.split("/")
+    pilot_group = parts[2] if len(parts) == 4 and configured(state.settings, instance_id, parts[1]) else None
     return {
         "enabled": enabled, "mode": mode,
         # Ordinary admission does not itself promise a reply; access, attention,
         # model choice and channel delivery still apply. Never show a false green.
-        "replies_enabled": None if mode == "ordinary" else False,
+        "replies_enabled": None if mode == "ordinary" or pilot_group else False,
+        "configured_mention_pilot_group": pilot_group,
         "epoch": binding.epoch if binding else 0,
         "events": [{
             "event_id": event.id, "epoch": route.epoch, "state": event.status, "reason": event.reason,
