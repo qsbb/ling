@@ -62,6 +62,7 @@ from ling.kernel.autonomy import (
     shared_air_guard,
 )
 from ling.kernel.decision import DecisionContext, classify_text
+from ling.kernel.onebot_group_pilot import dispatch as pilot_dispatch
 from ling.kernel.turn import describe_turn_failure
 from ling.kernel.visibility import group_id_from_window_ref, is_group_window_ref
 from ling.logging_setup import emit_event
@@ -639,7 +640,9 @@ class InboundBridge:
         text = "".join(
             part.text or "" for part in envelope.parts if part.modality.value == "text"
         ).strip()
-        display_text = (envelope.display_text or text).strip()
+        # The human label is not authored speech. Attention/merging uses the original
+        # CQ machine text; UI and explicitly quoted metadata have a separate projection.
+        display_text = (text if envelope.attachments else envelope.display_text or text).strip()
         from ling.kernel.continuity_commands import read_command
 
         command = read_command(text) if window.channel in {"onebot", "qqbot"} else None
@@ -654,6 +657,14 @@ class InboundBridge:
         # 连接器插入的媒体标记留在上下文里。判断用户写没写正文时只看可读文字。
         readable = _MEDIA_MARKERS.sub("", text).strip()
 
+        # A group member sharing a file is an ordinary social event even without
+        # words. Keep its real machine text/ID; only the chooser sees the label.
+        share_hint = ""
+        if is_group and not readable and envelope.attachments and all(a.kind == "file" for a in envelope.attachments):
+            from ling.domains.conversation.service import file_share_observation
+
+            share_hint = file_share_observation(envelope.display_text or "[文件]")
+            readable = "群友分享了文件"
         # 媒体必须在文本判断**之前**登记，否则纯图片消息会被整条丢掉，
         # 连"收到过一张图"都留不下痕迹，描述任务也就无从捡起。
         media_ids, media_note = await self._ingest_media(
@@ -666,12 +677,19 @@ class InboundBridge:
             owner_subject_id=window.subject_id,
         )
 
+        self._attachment_evidence_ids = media_ids
         reply_reference = None
         if envelope.reply_to:
             quoted = await ConversationService(self._session).quoted_message(
                 window.id, envelope.reply_to
             )
-            reply_reference = ReplyReference(envelope.reply_to, quoted)
+            from ling.domains.conversation.attachments import quoted_attachments
+
+            items = await quoted_attachments(
+                self._session, window_id=window.id, actor_id=self._actor_id,
+                message_id=quoted.message_id, envelope=envelope,
+            ) if quoted is not None and quoted.retracted_at is None else ()
+            reply_reference = ReplyReference(envelope.reply_to, quoted if items is not None else None, attachments=items or ())
         quoted_id = (
             reply_reference.message.message_id
             if reply_reference and reply_reference.message and reply_reference.message.role == "user"
@@ -687,7 +705,8 @@ class InboundBridge:
         # Keep that evidence on resumed voice messages, where the raw event is gone.
         debug_target_is_other = (
             self.direct_inbound_debug and is_group and window.channel == "onebot"
-            and envelope.display_text is not None
+            and (envelope.platform_mentions_people if envelope.platform_mentions_people is not None
+                 else envelope.display_text is not None)
             and not (envelope.mentions_actor or replied_to_actor)
         )
         addressed = not debug_target_is_other and self._is_addressed(
@@ -746,11 +765,14 @@ class InboundBridge:
                         if voice is not None and voice.items:
                             audio_ids = voice.items
                             quoted_source = source
-                if voice is not None:
+                if voice is not None and (
+                    voice.text or voice.items or not reply_reference.attachments
+                    or any(a.kind == "audio" for a in reply_reference.attachments)
+                ):
                     note = "引用了一条尚未转写的语音" if voice.items and not audio_ids else voice.note
                     reply_reference = replace(
                         reply_reference,
-                        message=reply_reference.message if voice.text else None,
+                        message=reply_reference.message if voice.text or reply_reference.attachments else None,
                         voice_text=voice.text, voice_note=note,
                     )
 
@@ -791,7 +813,7 @@ class InboundBridge:
                                     processing_status="waiting", processing_reason="asr_queued",
                                     processing_message_id=job.source_message_id, processing_asr_id=job.id)
             except TranscriptionError as exc:
-                if not readable:
+                if not readable and not envelope.attachments:
                     return BridgeResult(accepted=False, reason=str(exc), subject_id=subject_id,
                                         window_id=window.id, media_evidence_ids=media_ids,
                                         processing_status="failed", processing_reason="asr_failed",
@@ -825,6 +847,7 @@ class InboundBridge:
                 Message.window_id == window.id,
                 Message.role == "user",
                 Message.sender_subject_id == subject_id,
+                Message.handled_reason.is_distinct_from("media_only_no_turn"),
             )
             if prior_turn is not None:
                 earlier = await self._session.scalar(
@@ -910,6 +933,19 @@ class InboundBridge:
             )
 
         if not readable:
+            if envelope.attachments:
+                conversation = ConversationService(self._session, actor_id=self._actor_id, persona_id=self._persona_id)
+                row = await conversation.adopt_input(
+                    resume_message_id, window.id, role="user", text=display_text,
+                    attention_state="unseen", handled_reason="media_only_no_turn", sender_subject_id=subject_id,
+                )
+                await self._remember_platform_message_id(row.message_id, envelope)
+                await self._session.commit()
+                return BridgeResult(accepted=True, decision="media_only",
+                                    reason="已记录媒体证据，未单独发起对话" if media_ids else "附件已收到，未单独发起对话",
+                                    subject_id=subject_id, window_id=window.id, processing_message_id=row.message_id,
+                                    processing_status="ignored", processing_reason="media_only_no_turn",
+                                    media_evidence_ids=media_ids, media_note=media_note)
             if media_ids:
                 return BridgeResult(
                     accepted=False,
@@ -1114,6 +1150,7 @@ class InboundBridge:
         # 4) 接话决策：硬规则优先，模型只在弹性区间
         decision = await self._decide(
             window, text, subject_id, is_group,
+            observed_input=share_hint,
             channel_mentioned=envelope.mentions_actor,
             replied_to_actor=replied_to_actor or (addressed and not envelope.mentions_actor),
             debug_target_is_other=debug_target_is_other,
@@ -1325,6 +1362,45 @@ class InboundBridge:
         # 轮次任务用自己的会话，必须先提交，否则后台看不到 turn 行
         await self._session.commit()
 
+        if (
+            reply_reference and control_reply is None
+            and not observe and (not is_group or addressed or (
+                not debug_target_is_other and await self._names_actor(window, readable)
+            ))
+        ):
+            from functools import partial
+
+            from ling.domains.conversation.attachments import quoted_attachments
+            from ling.kernel.onebot_quote_recovery import recover_file_quote, refresh_attachment_row
+            from ling.kernel.quote_media import prepare_media_quote
+            from ling.kernel.quote_resolver import read_quote_files
+
+            if not reply_reference.message and not (reply_reference.voice_text or reply_reference.voice_note):
+                recovered = await recover_file_quote(
+                    self._session, window=window, connector=self._connector, envelope=envelope,
+                )
+                if recovered is not None:
+                    specs = await quoted_attachments(
+                        self._session, actor_id=self._actor_id, window_id=window.id,
+                        message_id=recovered.message_id, envelope=envelope,
+                    )
+                    if specs:
+                        reply_reference = replace(reply_reference, message=recovered, attachments=specs)
+            reply_reference = await read_quote_files(
+                self._session, reply_reference, window=window, envelope=envelope, connector=self._connector,
+                router=self._router, config=runtime_snapshot.config, question=text,
+                refresh=partial(refresh_attachment_row, self._session, window=window,
+                                connector=self._connector, envelope=envelope),
+            )
+            if not (not is_group and (reply_reference.voice_text or reply_reference.voice_note)
+                    and all(a.kind == "audio" for a in reply_reference.attachments)):
+                reply_reference = await prepare_media_quote(
+                    self._session, reference=reply_reference, window=window, actor_id=self._actor_id,
+                    envelope=envelope, addressed=True, connector=self._connector, router=self._router,
+                    config_reader=self._config_service(),
+                )
+            await self._session.commit()
+
         # 4.5) 对方分享了 B 站视频：回复前先"看"一遍（限时、限量；看不成就如实
         # 告诉她没打开，不让她凭标题编内容）。控制命令不看。
         shared_watch = None if control_reply else await self._watch_shared_video(text)
@@ -1362,7 +1438,7 @@ class InboundBridge:
                 ticket.note if ticket is not None else
                 "对方刚戳了你一下，可以自然调侃一句。" if poke_banter else ""
             ),
-            shared_media_note=shared_watch.prompt if shared_watch is not None else "",
+            shared_media_note=share_hint or (shared_watch.prompt if shared_watch is not None else ""),
         )
         reply_text = turn_result.text
         if turn_result.silent and not turn_result.timed_out:
@@ -1396,6 +1472,14 @@ class InboundBridge:
             # 某几段也不会重复。
             reason = describe_timeout(turn_result)
             await self._request_turn_stop(turn.id)
+            if pilot_dispatch.get() is not None:
+                # An ambiguous or expired live inbound reply is not retried in background.
+                await conversation.correct_handled_for_turn(turn.id, outcome="failed", reason=reason)
+                return BridgeResult(
+                    accepted=True, reason=reason, subject_id=subject_id, window_id=window.id,
+                    turn_id=turn.id, decision="reply", handled_as="failed", delivered=False,
+                    processing_status="failed", processing_reason="group_generation_timeout", processing_stage="generation",
+                )
             pending_id = await self._record_pending_delivery(
                 envelope=envelope,
                 turn_id=turn.id,
@@ -1739,6 +1823,15 @@ class InboundBridge:
            ``PendingRollbackError``——消息照样被拒收，只是换了个地方炸。
            包在 SAVEPOINT 里之后，失败只回滚这一段，主流程照常提交。
         """
+        if envelope.attachments:
+            from ling.domains.conversation.attachments import record_attachments
+
+            try:
+                async with self._session.begin_nested():
+                    await record_attachments(self._session, message_id, envelope, actor_id=self._actor_id,
+                                             evidence_ids=getattr(self, "_attachment_evidence_ids", []))
+            except DBAPIError as exc:
+                logger.warning("attachment_metadata_write_failed (%s)", type(exc).__name__)
         platform_id = self._platform_message_id(envelope)
         if not platform_id:
             return
@@ -1746,6 +1839,24 @@ class InboundBridge:
 
         from ling.infra.models import IdempotencyKey
         from ling.infra.security import new_id
+
+        live = pilot_dispatch.get()
+        if live is not None and live.receipt_id:
+            from sqlalchemy import update
+
+            from ling.domains.attention.focused import FOCUSED_ACCOUNT_KEY
+            from ling.infra.models import OneBotRecoveryInput
+
+            # Link the admitted event to the ordinary message in its own write
+            # transaction. The archive route never points at an ordinary window.
+            await self._session.execute(update(OneBotRecoveryInput).where(
+                OneBotRecoveryInput.id == live.receipt_id,
+                OneBotRecoveryInput.status == "ordinary_claimed",
+                OneBotRecoveryInput.message_id.is_(None),
+            ).values(message_id=message_id))
+            await self._session.execute(pg_insert(IdempotencyKey).values(
+                id=new_id("idem"), scope=FOCUSED_ACCOUNT_KEY, key=message_id, result_ref=envelope.account_ref,
+            ).on_conflict_do_nothing(index_elements=[IdempotencyKey.scope, IdempotencyKey.key]))
 
         try:
             async with self._session.begin_nested():
@@ -2017,9 +2128,12 @@ class InboundBridge:
         for part in envelope.parts:
             if part.modality.value == "text" or not part.media_ref:
                 continue
-            kinds[part.media_ref] = _kind_of(part.modality.value, part.mime_type)
-        for ref in envelope.media_refs:
-            kinds.setdefault(ref, "image")
+            kind = _kind_of(part.modality.value, part.mime_type)
+            if kind:
+                kinds[part.media_ref] = kind
+        for attachment in envelope.attachments:
+            if attachment.kind in {"image", "audio", "video", "emoji"} and attachment.media_ref:
+                kinds[attachment.media_ref] = attachment.kind
 
         if not kinds:
             return [], None
@@ -2225,7 +2339,8 @@ class InboundBridge:
         channel: str,
         instance_key: tuple[str, str] | None,
     ) -> tuple[Window, bool]:
-        reference = str(envelope.window_ref or "")
+        pilot = pilot_dispatch.get()
+        reference = pilot.target if pilot is not None else str(envelope.window_ref or "")
         reference_match = or_(
             Window.connector_window_ref == reference,
             and_(Window.connector_window_ref.is_(None), Window.title == reference),
@@ -2268,7 +2383,7 @@ class InboundBridge:
             if bound_to_another is not None:
                 raise WindowOriginConflictError("平台会话已绑定其他实例，请先检查会话归属")
 
-        unknown_rows = list(
+        unknown_rows = [] if pilot is not None else list(
             (
                 await self._session.execute(
                     base.where(Window.origin_status == "unknown").limit(2)
@@ -2285,7 +2400,7 @@ class InboundBridge:
             actor_id=self._actor_id,
             persona_id=str(self._persona_id or ""),
             subject_id=subject_id,
-            title=envelope.window_ref,
+            title=f"QQ 群 {pilot.group}" if pilot is not None else envelope.window_ref,
             channel=channel,
             visibility="group_scope" if is_group else "subject_private",
             connector_window_ref=reference,
@@ -2693,6 +2808,7 @@ class InboundBridge:
         replied_to_actor: bool = False,
         interest_reply: bool = False,
         debug_target_is_other: bool = False,
+        observed_input: str = "",
         # 票据续跑时她看到这些消息的处境（见 `TicketResume.note`）。
         attention_note: str = "",
     ):  # noqa: ANN202
@@ -2754,7 +2870,7 @@ class InboundBridge:
             ),
         ).choose(
             ctx,
-            text=text,
+            text=observed_input or text,
             # 零 LLM 客套闭环熔断：同一窗口的连续几句由进程级守卫记着，
             # 她自己发出去的话在投递确认后由 `record_actor_utterance` 补进来。
             air_guard=shared_air_guard(),
@@ -3052,6 +3168,9 @@ class InboundBridge:
 
         is_group = is_group_window_ref(envelope.window_ref)
         async def delivery_allowed() -> bool:
+            pilot = pilot_dispatch.get()
+            if pilot is not None and not await pilot.valid():
+                return False
             withdrawn = False
             window_matches = True
             if turn_id:
@@ -3060,7 +3179,7 @@ class InboundBridge:
                     current = await self._session.get(Window, delivery_turn.window_id, populate_existing=True)
                     window_matches = (
                         current is not None and not current.archived
-                        and current.platform_reference == envelope.window_ref
+                        and current.platform_reference == (pilot.target if pilot else envelope.window_ref)
                     )
                     # 票据续跑：一起看的其余几条也算这一轮的输入，撤回任何一条都中止。
                     source_match = Message.turn_id == turn_id
@@ -3474,12 +3593,12 @@ _MIME_KIND = {
 }
 
 
-def _kind_of(modality: str, mime_type: str | None) -> str:
-    """从 modality / mime 推断媒体类型。未知一律按 image——它是最常见的入站媒体。"""
+def _kind_of(modality: str, mime_type: str | None) -> str | None:
+    """No type evidence means unknown, never an implicit image."""
     if modality in _MIME_KIND:
         return _MIME_KIND[modality]
     if mime_type:
         head = mime_type.split("/", 1)[0].lower()
         if head in _MIME_KIND:
             return _MIME_KIND[head]
-    return "image"
+    return None

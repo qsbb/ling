@@ -494,7 +494,7 @@ export function ChatPage({
                 她的视角{povOpen ? ' ▾' : ' ▸'}
               </button>
             ) : null}
-            {session && !session.archived ? (
+            {session && !session.archived && !session.receive_only ? (
               <button
                 type="button"
                 className="ghost-button"
@@ -531,7 +531,7 @@ export function ChatPage({
             sessionId={session.session_id}
             groupReplyLimit={heading?.kind === 'group' ? session.group_reply_max_parts ?? null : undefined}
             onebotDeferred={!session.archived && supportsOneBotDeferred(session)}
-            allowWorldbook={session.channel === 'web' && heading?.kind !== 'group'}
+            allowWorldbook={!session.receive_only && session.channel === 'web' && heading?.kind !== 'group'}
             accessTarget={(heading?.kind === 'group' || heading?.kind === 'private') && session.peer_id
               ? { kind: heading.kind, id: session.peer_id }
               : undefined}
@@ -757,7 +757,7 @@ export function ChatPage({
               promptOpenKey={promptOpenKey}
               highlightMessageId={targetMessageId}
               onOpenPrompt={togglePrompt}
-              onPinMessage={session && !session.archived ? (id) => api.pinMemoryMessage(session.session_id, id) : undefined}
+              onPinMessage={session && !session.archived && !session.receive_only ? (id) => api.pinMemoryMessage(session.session_id, id) : undefined}
               recallProposals={chat.recallProposals}
               recallUnavailable={chat.recallProposalsUnavailable}
               onReloadRecall={chat.reloadRecallProposals}
@@ -770,7 +770,9 @@ export function ChatPage({
           )}
         </div>
 
-        <Composer
+        {session?.receive_only ? (
+          <p className="chat-receive-only" role="status">仅接收和查看，本会话不会回复 QQ 消息。</p>
+        ) : <Composer
           busy={busy}
           stopping={stopping}
           disabled={!chat.currentId || chat.bootstrapping}
@@ -781,10 +783,10 @@ export function ChatPage({
             chat.reloadMessages();
             chat.reloadSessions();
           }}
-        />
+        />}
 
         <VoiceCallOverlay
-          open={voiceCallOpen}
+          open={voiceCallOpen && !session?.receive_only}
           busy={busy}
           lastReplyText={[...chat.messages].reverse().find((m) => m.role === 'actor')?.text || ''}
           onSendText={(text) => chat.send(text)}

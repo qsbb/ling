@@ -324,6 +324,7 @@ ONEBOT_FIELDS: tuple[FieldSpec, ...] = (
     ),
     _switch("LING_ONEBOT_SUPPORTS_GROUP", SCOPE_ONEBOT, "声明支持群聊", default=True),
     _switch("LING_ONEBOT_PROACTIVE", SCOPE_ONEBOT, "声明支持主动推送", default=False),
+    _list("LING_ONEBOT_FILE_ALLOWED_HOSTS", SCOPE_ONEBOT, "引用文件下载域名（精确主机名；留空=只看元数据）"),
     _list("LING_ONEBOT_MEDIA_HOSTS", SCOPE_ONEBOT, "媒体下载域名白名单（留空=用内置默认）"),
     _switch("LING_ONEBOT_FORWARD_PARSE_ENABLED", SCOPE_ONEBOT, "展开合并转发", default=True),
     _text(

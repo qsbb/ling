@@ -47,6 +47,7 @@ from ling.contracts.v1 import (
     new_id,
 )
 from ling.ports.channel import (
+    AttachmentReadError,
     ChannelConnector,
     ChannelError,
     ChannelErrorKind,
@@ -1206,6 +1207,18 @@ class OneBotV11Connector(ChannelConnector):
 
     async def _call(self, action: str, params: dict) -> object:
         """调用 OneBot HTTP API。"""
+        from ling.kernel.onebot_group_pilot import PREFIX, dispatch
+
+        # A background operation cannot turn a pilot storage reference into a platform target.
+        if str(params.get("group_id", "")).startswith(PREFIX) or str(params.get("user_id", "")).startswith(PREFIX):
+            raise ChannelError(ChannelErrorKind.rejected, "旧隔离会话不是平台发送目标")
+        pilot = dispatch.get()
+        if pilot is not None:
+            if self is not pilot.connector or not await pilot.valid():
+                raise ChannelError(ChannelErrorKind.rejected, "连接或消息状态已变，本次不发送")
+            if (action == "send_private_msg" or (action == "send_group_msg" and str(params.get("group_id")) != pilot.group)
+                    or ("group_id" in params and str(params["group_id"]) != pilot.group)):
+                raise ChannelError(ChannelErrorKind.rejected, "群聊回复只能发回原群")
         url = f"{self._config.api_base.rstrip('/')}/{action}"
         headers = {"Content-Type": "application/json"}
         if self._config.access_token:
@@ -1215,7 +1228,23 @@ class OneBotV11Connector(ChannelConnector):
         if client is None:
             client = httpx.AsyncClient(timeout=self._config.timeout_seconds)
         try:
-            response = await client.post(url, json=params, headers=headers)
+            if action in {"get_group_file_url", "get_msg"}:
+                from .quoted_file import CONTROL_BYTES, MESSAGE_BYTES, bounded_body
+
+                limit = MESSAGE_BYTES if action == "get_msg" else CONTROL_BYTES
+
+                async with client.stream(
+                    "POST", url, json=params, headers={**headers, "Accept-Encoding": "identity"},
+                    follow_redirects=False,
+                ) as streaming:
+                    try:
+                        # This is a small control response, never the file bytes.
+                        raw = await bounded_body(streaming, limit) if streaming.status_code == 200 else b""
+                    except AttachmentReadError:
+                        raise ChannelError(ChannelErrorKind.rejected, "文件链接响应超过限制或编码无效") from None
+                    response = httpx.Response(streaming.status_code, content=raw)
+            else:
+                response = await client.post(url, json=params, headers=headers)
         except httpx.HTTPError as exc:
             if action in {"send_private_msg", "send_group_msg"} and isinstance(
                 exc, (httpx.ReadError, httpx.ReadTimeout, httpx.WriteError, httpx.WriteTimeout, httpx.RemoteProtocolError),
@@ -1270,7 +1299,23 @@ class OneBotV11Connector(ChannelConnector):
         # 失败被记成"已送达"，既不会重试也不会告警。
         # 两个字段冲突时按失败处理（宁可多一次重投，也不能谎报送达）。
         if retcode == 0 and status != "failed":
-            return body.get("data")
+            data = body.get("data")
+            if action == "get_login_info" and isinstance(data, dict):
+                actual = str(data.get("user_id") or "")
+                if actual and self._config.self_id and actual != self._config.self_id:
+                    self._pilot_identity_revision = getattr(self, "_pilot_identity_revision", 0) + 1
+            return data
+        if action == "get_group_file_url":
+            from .quoted_file import EXPIRED, NO_PACKET
+
+            detail = next((body[k] for k in ("wording", "message", "msg") if body.get(k)), "")
+            if detail == EXPIRED:
+                raise ChannelError(ChannelErrorKind.rejected, EXPIRED)
+            if isinstance(detail, str) and (detail == NO_PACKET or detail.startswith(NO_PACKET + "，")):
+                raise ChannelError(ChannelErrorKind.unsupported, NO_PACKET)
+            # No raw URLs, filenames, credentials or backend stack traces from this action.
+            kind = ChannelErrorKind.unsupported if retcode == 1404 else ChannelErrorKind.rejected
+            raise ChannelError(kind, "未取得群文件链接")
         if status == "async" or retcode == 1:
             # 异步提交：结果未知，不能算成功也不能算失败
             raise ChannelError(
@@ -1344,7 +1389,42 @@ class OneBotV11Connector(ChannelConnector):
         ).hexdigest()
         return hmac.compare_digest(signature[len("sha1=") :], expected)
 
-    def normalize_inbound(self, payload: dict) -> InteractionEnvelope | RecallEvent | ContactStatusEvent:
+    @property
+    def recovery_http_signed(self) -> bool:
+        return bool(self._config.secret)
+
+    def recovery_header_matches(self, asserted_id: str | None) -> bool:
+        # This is a transport claim, not authority. Ingress independently requires
+        # a signed/token-authenticated transport and a verified configured account.
+        return bool(self._config.self_id and asserted_id and asserted_id == self._config.self_id)
+
+    async def verified_recovery_receiver(self, *, refresh: bool = False) -> str | None:
+        """Compare the configured identity with the API, never an inbound payload."""
+        expected = str(self._config.self_id or "")
+        if not expected.isascii() or not expected.isdecimal() or len(expected) > 32:
+            return None
+        lock = getattr(self, "_recovery_receiver_lock", None)
+        if lock is None:
+            lock = self._recovery_receiver_lock = asyncio.Lock()
+        async with lock:
+            now = time.monotonic()
+            cached = getattr(self, "_recovery_receiver_cache", None)
+            if not refresh and cached is not None and now < cached[0]:
+                return cached[1]
+            try:
+                data = await self._call("get_login_info", {})
+            except ChannelError:
+                data = None
+            got = str(data.get("user_id", "")) if isinstance(data, dict) else ""
+            verified = expected if got == expected else None
+            self._recovery_receiver_cache = (now + 10.0, verified)
+            return verified
+
+    def normalize_recovery(self, payload: dict) -> InteractionEnvelope | RecallEvent | ContactStatusEvent:
+        return self.normalize_inbound(payload, remember_platform_id=False)
+
+    def normalize_inbound(self, payload: dict, *, remember_platform_id: bool = True
+                          ) -> InteractionEnvelope | RecallEvent | ContactStatusEvent:
         """把 OneBot 事件翻译成交互信封；**撤回**除外（返回 `RecallEvent`）。
 
         只翻译，不改写语义：文本原样进 ``parts``，
@@ -1457,7 +1537,7 @@ class OneBotV11Connector(ChannelConnector):
         # 这条入站消息的**真实平台 id**有两个用处：
         # 1. 出站引用白名单（引用一个没见过的 id，NapCat 只会静默丢段，§4.4）；
         # 2. 上下文里给模型看 `[msg_id:…]`（§5 P0-4）。
-        if message_id:
+        if message_id and remember_platform_id:
             self._remember_message_id(message_id, external_event_id)
 
         occurred = payload.get("time")
@@ -1489,9 +1569,12 @@ class OneBotV11Connector(ChannelConnector):
             # 于是空正文的 @ 直接被契约校验拒掉，连 bridge 都到不了——
             # 用户看到的是"@ 了她却毫无反应"。
             parts=[InputPart(modality=Modality.text, text=parsed.text), *parsed.parts],
-            display_text=parsed.display_text if parsed.mention_ids else None,
+            display_text=parsed.display_text if parsed.mention_ids or parsed.attachments else None,
+            platform_mentions_people=bool(parsed.mention_ids),
+            receiver_account_ref=str(self._config.self_id or payload.get("self_id") or "") or None,
             reply_to=parsed.reply_to_message_id,
             media_refs=parsed.media_refs,
+            attachments=parsed.attachments,
             mentions_actor=parsed.mentions_self,
         )
 
@@ -1761,6 +1844,17 @@ class OneBotV11Connector(ChannelConnector):
             return block + "\n]"
 
         return [await expand(forward_id, 1, frozenset()) for forward_id in forward_ids]
+
+    async def fetch_quoted_file(
+        self, *, file_id: str | None, url: str | None, group_id: str | None, max_bytes: int,
+    ) -> bytes:
+        """Read one proven quote's file; never invoke NapCat's on-disk get_file."""
+        from .quoted_file import fetch
+
+        return await fetch(
+            self._call, hosts=self._config.file_allowed_hosts, file_id=file_id,
+            url=url, group_id=group_id, max_bytes=max_bytes,
+        )
 
     async def fetch_media(self, media_ref: str) -> tuple[bytes, str]:
         """下载媒体。OneBot 的图片/语音给的是 http(s) url 或本地 file 路径。

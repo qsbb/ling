@@ -251,6 +251,7 @@ _ONEBOT_ATTRS: dict[str, str] = {
     "LING_ONEBOT_INSTANCE_ID": "instance_id",
     "LING_ONEBOT_WS_HOST": "ws_host",
     "LING_ONEBOT_MEDIA_HOSTS": "media_allowed_hosts",
+    "LING_ONEBOT_FILE_ALLOWED_HOSTS": "file_allowed_hosts",
     "LING_ONEBOT_SUPPORTS_GROUP": "supports_group",
     "LING_ONEBOT_PROACTIVE": "supports_proactive",
     "LING_ONEBOT_FORWARD_PARSE_ENABLED": "forward_parse_enabled",
@@ -282,7 +283,7 @@ _QQBOT_ATTRS: dict[str, str] = {
 
 
 #: 名单类字段（值是集合/列表，需要先摊平成逗号串再解析）
-_LIST_KEYS = frozenset({"LING_ONEBOT_MEDIA_HOSTS", "LING_ACCESS_LIST", "LING_ACCESS_GROUPS"})
+_LIST_KEYS = frozenset({"LING_ONEBOT_FILE_ALLOWED_HOSTS", "LING_ONEBOT_MEDIA_HOSTS", "LING_ACCESS_LIST", "LING_ACCESS_GROUPS"})
 
 
 def _as_textish(value: Any) -> Any:
@@ -554,6 +555,7 @@ def build_onebot_config_from(values: dict[str, Any]):  # noqa: ANN201
         supports_group=flag("LING_ONEBOT_SUPPORTS_GROUP"),
         supports_proactive=flag("LING_ONEBOT_PROACTIVE"),
         media_allowed_hosts=frozenset(hosts) or DEFAULT_MEDIA_HOSTS,
+        file_allowed_hosts=frozenset(host.lower() for host in cf.normalize_list(values.get("LING_ONEBOT_FILE_ALLOWED_HOSTS"))),
         ws_host=text("LING_ONEBOT_WS_HOST") or "127.0.0.1",
         forward_parse_enabled=flag("LING_ONEBOT_FORWARD_PARSE_ENABLED")
         if "LING_ONEBOT_FORWARD_PARSE_ENABLED" in values else True,

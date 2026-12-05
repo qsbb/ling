@@ -1076,6 +1076,19 @@ export const api = {
    * 保存配置（不带 `instance_id`）时才 `ensure_default` 补建它。
    * 所以空列表必须在页面上有一个"新建第一个实例"的入口，不能当作错误。
    */
+  onebotRecovery(instanceId: string): Promise<{
+    enabled: boolean; epoch: number; mode?: 'ordinary' | 'receive_only' | 'paused_bound';
+    replies_enabled?: boolean | null; normal_live_group_ingress?: boolean;
+  }> {
+    return request(`/v1/onebot/instances/${encodeURIComponent(instanceId)}/recovery`);
+  },
+  bindOnebotRecovery(instanceId: string, epoch: number): Promise<{ epoch: number }> {
+    return request(`/v1/onebot/instances/${encodeURIComponent(instanceId)}/recovery/binding`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ expected_epoch: epoch }),
+    });
+  },
   connectorInstances(scope: string): Promise<ConnectorInstancesResponse> {
     return request<ConnectorInstancesResponse>(
       `/v1/settings/connectors/${encodeURIComponent(scope)}/instances`,

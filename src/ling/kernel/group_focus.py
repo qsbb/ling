@@ -117,7 +117,7 @@ def make_focused_chooser(
         items = [
             {
                 "i": idx,
-                "text": msg.text[:600],
+                "text": msg.attention_text[:600],
                 "sender": names.get(msg.sender_subject_id or "", "")[:60],
                 "known_in_this_group": msg.sender_subject_id in familiar,
             }

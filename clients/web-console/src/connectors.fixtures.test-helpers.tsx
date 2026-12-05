@@ -260,6 +260,14 @@ export function accessFields(): ConnectorField[] {
       set: false,
       label: '发送者白名单（QQ 号，按字符串比较）',
     }),
+    makeField({
+      key: 'LING_ACCESS_GROUPS',
+      scope: 'access',
+      value: [],
+      configured: false,
+      set: false,
+      label: '群聊白名单（按群标识匹配）',
+    }),
   ];
 }
 

@@ -440,7 +440,11 @@ describe('接入器：真的能改并保存', () => {
 
     await showAccess(page);
     await page.getByTestId('connector-input-LING_ACCESS_LIST').fill('100200300\n0456');
+    // A fresh access policy is a singleton, not a directory instance.
+    const request = page.waitForRequest((r) =>
+      r.method() === 'PUT' && new URL(r.url()).pathname.endsWith('/connectors/access'));
     await page.getByTestId('connector-access-save').click();
+    expect(new URL((await request).url()).search).toBe('');
     await page.getByTestId('connector-access-notice').waitFor();
 
     expect(puts[0]?.scope).toBe('access');
@@ -709,3 +713,78 @@ describe('接入器：非 owner 只读', () => {
     expect(await page.getByTestId('connectors-reset').count()).toBe(0);
   }, TIMEOUT);
 });
+
+it('群消息恢复绑定保留失败状态，成功后提示重新连接', async (ctx) => {
+  if (skip(ctx)) return;
+  const { page } = await openConnectors({ width: 1440, height: 900 }, [], { compact: true });
+  let epoch = 0;
+  let fail = true;
+  const requests: unknown[] = [];
+  await page.route('**/v1/onebot/instances/default/recovery**', async (route) => {
+    if (route.request().method() === 'GET') return route.fulfill(json({ enabled: true, epoch }));
+    requests.push(route.request().postDataJSON());
+    if (fail) return route.fulfill(json({ error: { code: 'conflict', message: '账号核验失败' } }, 409));
+    epoch = 1;
+    return route.fulfill(json({ epoch }));
+  });
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  const panel = page.getByRole('region', { name: '群消息恢复' });
+  const button = panel.getByRole('button', { name: '绑定当前接收账号' });
+  await button.click();
+  await expect.poll(() => panel.getByRole('alert').count()).toBe(1);
+  expect(await button.isVisible()).toBe(true);
+  fail = false;
+  await button.click();
+  await expect.poll(() => panel.textContent()).toContain('接收账号已绑定');
+  expect(await panel.textContent()).toContain('重新连接 NapCat');
+  expect(requests).toEqual([{ expected_epoch: 0 }, { expected_epoch: 0 }]);
+  expect(await panel.getByRole('button', { name: '绑定当前接收账号' }).count()).toBe(0);
+}, TIMEOUT);
+
+it('群接收按真实模式解释；核对已有绑定需二次点击，旧后端不冒称已恢复', async (ctx) => {
+  if (skip(ctx)) return;
+  const { page } = await openConnectors({ width: 1160, height: 800 }, [], { compact: true });
+  const path = '**/v1/onebot/instances/default/recovery**';
+  let backend = { enabled: true, mode: 'receive_only', epoch: 1 };
+  const writes: unknown[] = [];
+  await page.route(path, async route => {
+    if (route.request().method() === 'GET') return route.fulfill(json(backend));
+    writes.push(route.request().postDataJSON());
+    return route.fulfill(json({ epoch: backend.epoch }));
+  });
+  const panel = page.getByRole('region', { name: '群消息恢复' });
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await expect.poll(() => panel.textContent()).toContain('即使 @ 她也不会触发回复');
+  await panel.getByRole('button', { name: '重新核对当前账号' }).click();
+  expect(writes).toEqual([]);
+  expect(await panel.textContent()).toContain('旧账号待归档的消息将被丢弃');
+  await panel.getByRole('button', { name: '取消' }).click();
+  expect(writes).toEqual([]);
+  await panel.getByRole('button', { name: '重新核对当前账号' }).click();
+  await panel.getByRole('button', { name: '确认核对当前账号' }).click();
+  await expect.poll(() => writes.length).toBe(1);
+  expect(writes).toEqual([{ expected_epoch: 1 }]);
+  for (const [mode, epoch, text] of [
+    ['paused_bound', 1, '新群消息不会归档或回复'],
+    ['ordinary', 0, '群消息按常规接话规则处理'],
+    ['receive_only', 1, '不能据此判定群回复已恢复'],
+  ] as const) {
+    backend = { enabled: false, mode, epoch };
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await expect.poll(() => panel.textContent()).toContain(text);
+    expect(await panel.getByRole('button').count()).toBe(0);
+  }
+}, TIMEOUT);
+
+
+it('新群消息走正常处理，不要求指定群，也不声称已送达', async (ctx) => {
+  if (skip(ctx)) return;
+  const { page } = await openConnectors({ width: 1160, height: 800 }, [], { compact: true });
+  await page.route('**/v1/onebot/instances/default/recovery**', route =>
+    route.fulfill(json({ enabled: true, epoch: 1, mode: 'receive_only', normal_live_group_ingress: true })));
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  const panel = page.getByRole('region', { name: '群消息恢复' });
+  await expect.poll(() => panel.textContent()).toContain('正常连接收到的新群消息按现有规则处理');
+  expect(await panel.textContent()).toContain('旧档案不补回');
+  expect(await panel.textContent()).not.toContain('即使 @ 她也不会触发回复');
+}, TIMEOUT);

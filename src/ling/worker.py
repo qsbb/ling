@@ -2903,8 +2903,11 @@ async def _deliver_focused_reaction(
     from ling.capabilities.delivery import DeliveryService
     from ling.contracts.v1 import EmojiLikeAction
     from ling.infra.security import new_id
+    from ling.kernel.onebot_group_pilot import current_worker_source
     from ling.ports.channel import OutboundMessage
 
+    if not await current_worker_source(session, window, result.target_message_id):
+        return None, "group_reply_source_unavailable"
     platform_id = await _focused_reply_source(session, config, window, result)
     if not platform_id:
         return None, "focus_no_longer_available"
@@ -2952,12 +2955,17 @@ async def _reply_in_group_window(  # noqa: ANN001
     """
     from ling.domains.conversation.service import ConversationService
     from ling.infra.security import new_id
+    from ling.kernel.onebot_group_pilot import current_worker_source
     from ling.kernel.turn import CancelRegistry, StagedReply, TurnCoordinator
     from ling.settings.window_policy import (
         record_conversation_attempt_snapshot,
         runtime_window_snapshot,
     )
 
+    if not await current_worker_source(session, window, getattr(result, "target_message_id", None)):
+        if evidence is not None:
+            evidence.status, evidence.reason = "rule_skip", "group_reply_source_unavailable"
+        return False, "群消息来源已变化"
     settings = get_settings()
     router = _MEMORY_ROUTER
     if router is None:
@@ -3096,6 +3104,10 @@ async def _reply_in_group_window(  # noqa: ANN001
                 return False, "引用与选择对象不一致"
             reply_target = ReplyTarget(message_ref=focus_platform_id)
 
+    if not await current_worker_source(session, window, getattr(result, "target_message_id", None)):
+        if evidence is not None:
+            evidence.status, evidence.reason = "rule_skip", "group_reply_source_unavailable"
+        return False, "群消息来源已变化"
     from ling.capabilities.voice_reply import VoiceReplyService
     from ling.infra.models import Message
 
@@ -3862,6 +3874,10 @@ async def _deliver_watched_reaction(
 
     window = await session.get(Window, window_id)
     if window is None or window.archived or not result.speaker_subject_id:
+        return False
+    from ling.kernel.onebot_group_pilot import current_worker_source
+
+    if not await current_worker_source(session, window, result.target_message_id):
         return False
     platform_id = await session.scalar(
         select(IdempotencyKey.result_ref).join(Message, Message.id == IdempotencyKey.key).where(

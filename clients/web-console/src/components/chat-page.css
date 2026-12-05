@@ -813,3 +813,9 @@
   border-color: var(--border-subtle, #2e2d29);
   color: var(--ink-muted, #a9a296);
 }
+
+.chat-receive-only {
+  margin: 0;
+  padding: 12px 20px;
+  text-align: center;
+}

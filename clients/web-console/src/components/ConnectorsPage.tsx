@@ -649,6 +649,15 @@ export function describeSaveError(error: unknown): SaveNotice {
   const message = (error as Error | null)?.message ?? explained.reason;
   const field = connectorErrorField(error);
 
+  if ((status === 404 && explained.detail === 'instance_not_found') ||
+      (status === 409 && explained.detail === 'instance_deleted')) {
+    return {
+      tone: 'error',
+      text: '选择的接入器实例不存在或已删除，改动没有提交。',
+      detail: message,
+      retryWithReload: true,
+    };
+  }
   if (status === 409) {
     // 两种 409 的下一步不一样：代际冲突要刷新后重试，另一处正在生效要等它完成。
     // 用后端给的**稳定原因码**判定（`error.detail`），文案只作兜底。
@@ -1248,6 +1257,78 @@ interface ConnectorCardProps extends ConnectorFormProps {
   onToggleCadence?: (key: CadenceKey, nextValue: boolean) => void;
 }
 
+function OneBotRecoveryBinding({ instanceId }: { instanceId: string }) {
+  const [status, setStatus] = useState<Awaited<ReturnType<typeof api.onebotRecovery>> | null>(null);
+  const [confirming, setConfirming] = useState(false);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const reload = useCallback(async () => {
+    try {
+      setStatus(await api.onebotRecovery(instanceId));
+      setError('');
+    } catch {
+      setStatus(null);
+      setError('无法读取群消息恢复状态，请刷新后重试。');
+    }
+  }, [instanceId]);
+
+  useEffect(() => { void reload(); }, [reload]);
+
+  async function bind() {
+    if (!status?.enabled || busy) return;
+    setBusy(true);
+    try {
+      await api.bindOnebotRecovery(instanceId, status.epoch);
+      setConfirming(false);
+      await reload();
+    } catch (cause) {
+      const explained = explainError(cause);
+      setError(explained.reason || '核对失败，请检查接入账号与连接状态。');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="connector-card" aria-label="群消息恢复">
+      <h2 className="connector-card__title">群消息恢复</h2>
+      {status?.enabled ? (
+        <>
+          <p>{status.normal_live_group_ingress
+            ? '正常连接收到的新群消息按现有规则处理；直入调试时立即处理，否则由角色决定是否回复。旧档案不补回。'
+            : status.epoch > 0
+            ? '接收账号已绑定。群消息只存入只读会话，即使 @ 她也不会触发回复。'
+            : '绑定并重新连接后，新群消息走正常接话；不能确认连接时不会发送。'}</p>
+          <p>首次绑定或切换账号后，请重新连接 NapCat。私聊不受这项设置影响。</p>
+          {status.epoch === 0 ? (
+            <button type="button" disabled={busy} onClick={() => void bind()}>
+              {busy ? '正在核对账号…' : '绑定当前接收账号'}
+            </button>
+          ) : confirming ? (
+            <>
+              <p>如果账号已变，更换后旧账号待归档的消息将被丢弃。已归档的记录保留并隔离。账号未变则维持原绑定。</p>
+              <button type="button" disabled={busy} onClick={() => void bind()}>
+                {busy ? '正在核对账号…' : '确认核对当前账号'}
+              </button>
+              <button type="button" disabled={busy} onClick={() => setConfirming(false)}>取消</button>
+            </>
+          ) : (
+            <button type="button" onClick={() => setConfirming(true)}>重新核对当前账号</button>
+          )}
+        </>
+      ) : status ? (
+        <p>{status.mode === 'paused_bound'
+          ? '恢复接收已暂停。已绑定来源的新群消息不会归档或回复，已有档案保持只读；不会自动切回历史会话。私聊不受影响。'
+          : status.mode === 'ordinary'
+            ? '群消息按常规接话规则处理；是否回复取决于访问权限、注意力和角色判断。'
+            : '恢复接收开关已关闭；当前后端未报告关闭后的实际路由，不能据此判定群回复已恢复。'}</p>
+      ) : null}
+      {error ? <p role="alert">{error}</p> : null}
+    </section>
+  );
+}
+
 /** 平台图标里的两个字母：后端 scope 只有 onebot / qqbot，直播间是本地一项。 */
 function platformBadge(id: string): string {
   if (id === 'onebot') return 'Ob';
@@ -1748,6 +1829,9 @@ export function AccessCard({
   const mode = group.fields.find((field) => field.key === 'LING_ACCESS_MODE');
   const list = group.fields.find((field) => field.key === 'LING_ACCESS_LIST');
   const items = list ? listValueOf(list) : [];
+  const groupsField = group.fields.find((field) => field.key === 'LING_ACCESS_GROUPS');
+  const groups = groupsField ? listValueOf(groupsField) : [];
+  const activeMode = mode ? textValueOf(mode) || 'off' : null;
   return (
     <section
       className="connector-card connector-card--neutral"
@@ -1770,11 +1854,15 @@ export function AccessCard({
         所以这里没有"未连接"这种状态。
       </p>
       <p className="connector-card__reason" data-testid="connector-access-reason">
-        <strong>当前情况：</strong>
-        模式 <code className="connector-inline-code">{mode ? textValueOf(mode) || 'off' : '—'}</code>
-        {list ? `，名单里 ${items.length} 项` : ''}
-        {items.length === 0
-          ? '。白名单模式下列表为空会导致谁都不能说话，这种组合后端会直接拒绝。'
+        <strong>当前生效：</strong>
+        模式 <code className="connector-inline-code">{activeMode ?? '—'}</code>
+        {list ? `，发送者名单 ${items.length} 项` : ''}
+        {groupsField ? `，群聊名单 ${groups.length} 项` : ''}
+        {activeMode === 'whitelist' && groupsField && groups.length === 0
+          ? '。没有列入任何群；只有名单内的发送者可以触发回复，其他群友即使 @ 也只旁听。'
+          : ''}
+        {activeMode === 'whitelist' && list && groupsField && items.length === 0 && groups.length === 0
+          ? '白名单模式要求发送者或群聊名单至少填写一项。'
           : ''}
       </p>
 
@@ -2333,7 +2421,9 @@ export function ConnectorsPage({ onBack, embedded = false }: ConnectorsPageProps
         [scope]: { saving: true, notice: null, fieldError: null },
       }));
       try {
-        const result = await api.saveConnectorConfig(scope, change, generation, instanceId);
+        // access 没有账号选择器；“default”只是本地草稿分区，不是远端实例。
+        const target = scope === 'access' ? undefined : instanceId;
+        const result = await api.saveConnectorConfig(scope, change, generation, target);
         const settled = result.state === 'active' || result.state === 'unchanged';
         // 只有真正生效（或确实什么都没变）才丢掉草案；rolled_back / degraded
         // 一律保留用户填的内容，方便他改完再存。
@@ -2614,6 +2704,9 @@ export function ConnectorsPage({ onBack, embedded = false }: ConnectorsPageProps
                     }
                     {...formPropsFor(connector.id, instanceId, fields, generation)}
                   />
+                  {canEdit && connector.id === 'onebot' && activePlatform === 'onebot' ? (
+                    <OneBotRecoveryBinding key={instanceId} instanceId={instanceId} />
+                  ) : null}
                 </div>
               );
             })}

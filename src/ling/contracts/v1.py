@@ -308,6 +308,30 @@ class InputPart(StrictModel):
     mime_type: str | None = None
 
 
+class StickerIdentity(StrictModel):
+    source: Literal["market", "favorite"]
+    package_id: str | None = Field(None, max_length=200)
+    emoji_id: str | None = Field(None, max_length=200)
+    key: str | None = Field(None, max_length=256)
+    name_generic: bool = False
+
+
+class InputAttachment(StrictModel):
+    """外部消息的结构化附件。文件名不是可用于下载的标识。"""
+
+    kind: Literal["file", "onlinefile", "image", "audio", "video", "emoji", "forward", "unknown"]
+    segment_type: str = Field(max_length=32)
+    display_name: str | None = Field(default=None, max_length=200)
+    size_bytes: int | None = Field(default=None, ge=0, le=2**63 - 1)
+    file_id: str | None = Field(default=None, max_length=512)
+    url: str | None = Field(default=None, max_length=2048)
+    media_ref: MediaRef | None = None
+    is_dir: bool | None = None
+    sticker: StickerIdentity | None = None
+    element_id: str | None = Field(default=None, max_length=128)
+    msg_id: str | None = Field(default=None, max_length=128)
+
+
 class InteractionEnvelope(StrictModel):
     """入站交互信封。渠道只做协议翻译，不改写语义。"""
 
@@ -358,6 +382,9 @@ class InteractionEnvelope(StrictModel):
     )
     modality: Modality = Modality.text
     parts: list[InputPart] = Field(default_factory=list)
+    platform_mentions_people: bool | None = None
+    receiver_account_ref: IdStr | None = None
+    attachments: list[InputAttachment] = Field(default_factory=list, max_length=128)
     # 文本片段用于决策；这里保留不算正文的显示内容（例如给角色自己的 @）。
     display_text: str | None = None
     reply_to: IdStr | None = None
@@ -831,6 +858,7 @@ class SessionRecord(StrictModel):
     updated_at: datetime
     message_count: int = Field(default=0, ge=0)
     archived: bool = False
+    receive_only: bool = False
     # 这个会话**叫什么**（群名 / 渠道侧昵称）。``title`` 不承担这个职责：
     # 渠道窗口的 title 里存的是平台窗口标识（``onebot-x:group:100…``），
     # 那是投递用的坐标，不是给人看的名字。

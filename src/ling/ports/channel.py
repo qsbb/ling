@@ -73,6 +73,23 @@ class ChannelErrorKind(StrEnum):
     ignored = "ignored_event"
 
 
+class AttachmentReadError(Exception):
+    """Portable read outcome. Keep provider details and file contents out of diagnostics."""
+
+    def __init__(self, state: str) -> None:
+        super().__init__(state)
+        self.state = state
+
+
+@runtime_checkable
+class QuotedFileReader(Protocol):
+    """Optional capability; accepting a request is not evidence that bytes are reachable."""
+
+    async def fetch_quoted_file(
+        self, *, file_id: str | None, url: str | None, group_id: str | None, max_bytes: int,
+    ) -> bytes: ...
+
+
 class ChannelError(Exception):
     """渠道失败的确定性分类。``uncertain`` 表示结果未知，必须对账而非重发。"""
 
@@ -321,6 +338,8 @@ class ChannelConnector(Protocol):
 
 
 __all__ = [
+    "AttachmentReadError",
+    "QuotedFileReader",
     "ChannelConnector",
     "ChannelError",
     "ChannelErrorKind",
