@@ -657,6 +657,14 @@ class InboundBridge:
         # 连接器插入的媒体标记留在上下文里。判断用户写没写正文时只看可读文字。
         readable = _MEDIA_MARKERS.sub("", text).strip()
 
+        # A group member sharing a file is an ordinary social event even without
+        # words. Keep its real machine text/ID; only the chooser sees the label.
+        share_hint = ""
+        if is_group and not readable and envelope.attachments and all(a.kind == "file" for a in envelope.attachments):
+            from ling.domains.conversation.service import file_share_observation
+
+            share_hint = file_share_observation(envelope.display_text or "[文件]")
+            readable = "群友分享了文件"
         # 媒体必须在文本判断**之前**登记，否则纯图片消息会被整条丢掉，
         # 连"收到过一张图"都留不下痕迹，描述任务也就无从捡起。
         media_ids, media_note = await self._ingest_media(
@@ -1142,6 +1150,7 @@ class InboundBridge:
         # 4) 接话决策：硬规则优先，模型只在弹性区间
         decision = await self._decide(
             window, text, subject_id, is_group,
+            observed_input=share_hint,
             channel_mentioned=envelope.mentions_actor,
             replied_to_actor=replied_to_actor or (addressed and not envelope.mentions_actor),
             debug_target_is_other=debug_target_is_other,
@@ -1403,7 +1412,7 @@ class InboundBridge:
                 ticket.note if ticket is not None else
                 "对方刚戳了你一下，可以自然调侃一句。" if poke_banter else ""
             ),
-            shared_media_note=shared_watch.prompt if shared_watch is not None else "",
+            shared_media_note=share_hint or (shared_watch.prompt if shared_watch is not None else ""),
         )
         reply_text = turn_result.text
         if turn_result.silent and not turn_result.timed_out:
@@ -2773,6 +2782,7 @@ class InboundBridge:
         replied_to_actor: bool = False,
         interest_reply: bool = False,
         debug_target_is_other: bool = False,
+        observed_input: str = "",
         # 票据续跑时她看到这些消息的处境（见 `TicketResume.note`）。
         attention_note: str = "",
     ):  # noqa: ANN202
@@ -2834,7 +2844,7 @@ class InboundBridge:
             ),
         ).choose(
             ctx,
-            text=text,
+            text=observed_input or text,
             # 零 LLM 客套闭环熔断：同一窗口的连续几句由进程级守卫记着，
             # 她自己发出去的话在投递确认后由 `record_actor_utterance` 补进来。
             air_guard=shared_air_guard(),

@@ -2667,7 +2667,9 @@ class ContextCompiler:
                 quote_text = _wrap_external_data(quote_text, kind="quote")
                 external_data_present = True
             if reply_reference and reply_reference.attachments:
-                if quoted.handled_reason == "media_only_no_turn":
+                if quoted.handled_reason == "media_only_no_turn" or (
+                    quoted.text and not quoted.text.replace("[file]", "").strip()
+                ):
                     quote_text = "（只发了附件，没有文字）"
                 elif quoted.origin not in {Origin.external_observation, Origin.verified_source}:
                     quote_text = _wrap_external_data(quote_text, kind="quote")
