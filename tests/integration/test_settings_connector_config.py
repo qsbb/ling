@@ -722,6 +722,38 @@ async def test_inbound_reads_the_same_effective_snapshot(
     assert snapshot.mode == "whitelist"
 
 
+@pytest.mark.parametrize("query", ["?instance_id=default", ""])
+async def test_first_global_access_save_from_env_without_instance(
+    web_env: TestEnv, logged_in: TestEnv, query: str  # noqa: F811
+) -> None:
+    from dataclasses import replace
+
+    from ling.infra.models import ConnectorInstance
+
+    state = web_env.app.state
+    state.connector_config_baseline = replace(
+        state.connector_config_baseline, access_mode="whitelist",
+        access_list=frozenset({"020", "030"}), access_groups=frozenset(),
+    )
+    before = await _get(web_env)
+    assert _field(before, "access", "LING_ACCESS_MODE")["value"] == "whitelist"
+    async with session_scope() as session:
+        assert await session.get(ConnectorInstance, ("access", "default")) is None
+    req = {"set": {"LING_ACCESS_MODE": "off"}}
+    rsp = await _put(web_env, "access" + query, req, headers={"If-Match": "0"})
+    assert rsp.status_code == 202, rsp.text
+    assert rsp.json()["state"] == "active" and rsp.json()["instance_id"] == "default"
+    assert state.access_snapshot.mode == "off"
+    after = await _get(web_env)
+    assert _field(after, "access", "LING_ACCESS_MODE")["value"] == "off"
+    assert _generation(after, "access") == 1
+    # No fallback for an unknown explicit id, or stale owner write.
+    bad = await _put(web_env, "access?instance_id=typo", req)
+    assert bad.status_code == 404 and bad.json()["error"]["detail"] == "instance_not_found"
+    stale = await _put(web_env, "access", req, headers={"If-Match": "0"})
+    assert stale.status_code == 409 and _generation(await _get(web_env), "access") == 1
+
+
 async def test_group_allowlist_can_override_and_restore_bootstrap_values(
     web_env: TestEnv, logged_in: TestEnv  # noqa: F811
 ) -> None:
