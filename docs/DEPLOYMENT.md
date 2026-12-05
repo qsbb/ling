@@ -906,12 +906,10 @@ outbox handler 里有非幂等副作用（记忆提取会写 Episode/Assertion�
 
 ## 6. 接入 QQ（OneBot V11）
 
-**引用文本文件**：默认只记录附件信息，不读取文件字节。确认该实例实际返回的文件 CDN 主机名后，
-可在连接器设置或 `LING_ONEBOT_FILE_ALLOWED_HOSTS` 显式配置**精确**域名（逗号分隔），
-不支持通配或自动信任子域，不要照搬图片域名。引用时优先使用消息段提供的受信 HTTPS 地址；
-群文件若没有可用地址，会尝试该群的 `get_group_file_url(group_id, file_id)`，此动作依赖
-NapCat 的 packet 后端。未取得受信地址时如实显示不可读。不需要开启 `enableLocalFile2Url`：
-该设置会使某些 `get_file` 响应包含体积膨胀的 base64；此实现不调用 `get_file`，也不读 NapCat 本机路径。
+**引用群聊文本文件**：不需要为下载配置域名。Ling 用当前接入的 NapCat 按原群和文件 ID 请求
+`get_group_file_url(group_id, file_id)`（依赖 NapCat 的 packet 后端）。只读取该动作返回的公网 HTTPS 地址，
+不打开群消息附带的下载地址，不跟随跳转，不读 NapCat 本机路径，也不需要开启 `enableLocalFile2Url`。
+NapCat 未返回可用地址时会说明没能打开。QQ 私聊文件目前只展示已记录的附件信息。
 
 在群里，单发文件和普通发言一样可以被 Ling 注意到，也可以被她略过。看见文件名、决定接话、读取正文是三件不同的事：
 就算被 @，对方只问「收到没」也不需要下载。引用后确实需要正文时，才会按当前请求选具体附件；

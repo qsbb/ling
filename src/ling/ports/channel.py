@@ -86,7 +86,7 @@ class QuotedFileReader(Protocol):
     """Optional capability; accepting a request is not evidence that bytes are reachable."""
 
     async def fetch_quoted_file(
-        self, *, file_id: str | None, url: str | None, group_id: str | None, max_bytes: int,
+        self, *, file_id: str | None, group_id: str, max_bytes: int,
     ) -> bytes: ...
 
 

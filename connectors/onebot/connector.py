@@ -1846,15 +1846,12 @@ class OneBotV11Connector(ChannelConnector):
         return [await expand(forward_id, 1, frozenset()) for forward_id in forward_ids]
 
     async def fetch_quoted_file(
-        self, *, file_id: str | None, url: str | None, group_id: str | None, max_bytes: int,
+        self, *, file_id: str | None, group_id: str, max_bytes: int,
     ) -> bytes:
         """Read one proven quote's file; never invoke NapCat's on-disk get_file."""
         from .quoted_file import fetch
 
-        return await fetch(
-            self._call, hosts=self._config.file_allowed_hosts, file_id=file_id,
-            url=url, group_id=group_id, max_bytes=max_bytes,
-        )
+        return await fetch(self._call, file_id=file_id, group_id=group_id, max_bytes=max_bytes)
 
     async def fetch_media(self, media_ref: str) -> tuple[bytes, str]:
         """下载媒体。OneBot 的图片/语音给的是 http(s) url 或本地 file 路径。

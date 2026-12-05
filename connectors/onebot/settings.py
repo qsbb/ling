@@ -95,8 +95,6 @@ class OneBotConfig:
     )
     # 单次媒体下载上限（字节）。超过就中断下载，**不把整个响应读进内存**。
     media_max_bytes: int = 32 * 1024 * 1024
-    # Only exact, operator-confirmed CDN hosts may serve quoted files; empty means metadata only.
-    file_allowed_hosts: frozenset[str] = field(default_factory=frozenset)
 
     # ---- 语音条**发送**（`connectors/onebot/voice.py`）----
     #

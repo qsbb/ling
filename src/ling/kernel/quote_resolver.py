@@ -77,7 +77,8 @@ async def _authorized(session: AsyncSession, sender: str | None, owner: str | No
 
 def _prior_failure(row: MessageAttachment) -> str | None:
     if row.read_state in {"expired", "unsupported_type", "not_text", "too_large"} or (
-        row.read_state in {"channel_unavailable", "failed", "timeout"}
+        (row.read_state in {"failed", "timeout"} or
+         (row.read_state == "channel_unavailable" and row.read_reason == "channel_unavailable_direct"))
         and row.read_at and utcnow() - row.read_at < timedelta(seconds=RETRY_SECONDS)
     ):
         return row.read_state
@@ -150,7 +151,7 @@ async def read_quote_files(
             continue
         try:
             preflight(row.display_name, row.size_bytes)
-            if not callable(getter) or not callable(check) or not check(receiver):
+            if not group or not callable(getter) or not callable(check) or not check(receiver):
                 raise AttachmentReadError("channel_unavailable")
         except AttachmentReadError as exc:
             items[number - 1] = replace(item, read_state=exc.state)
@@ -159,7 +160,7 @@ async def read_quote_files(
         # A previously read file still must be selected in *this* turn.
         items[number - 1] = replace(item, read_state="not_requested")
 
-    if not candidates or not callable(getter) or not callable(check):
+    if not group or not candidates or not callable(getter) or not callable(check):
         return replace(reference, attachments=tuple(items))
     selected = await choose_quoted_files(
         router, config, question,
@@ -201,7 +202,6 @@ async def read_quote_files(
                 try:
                     raw = await getter(
                         file_id=ref.get("file_id"),
-                        url=ref.get("url"),
                         group_id=group,
                         max_bytes=MAX_BYTES,
                     )
@@ -213,7 +213,6 @@ async def read_quote_files(
                         raise
                     raw = await getter(
                         file_id=fresh.get("file_id"),
-                        url=fresh.get("url"),
                         group_id=group,
                         max_bytes=MAX_BYTES,
                     )
@@ -234,7 +233,9 @@ async def read_quote_files(
         except (ConnectionError, OSError):
             state = "failed"
         # Deliberately retain *zero* bytes after this turn, not a durable plaintext cache.
-        row.read_state, row.read_reason, row.read_at = state, state, moment
+        # Legacy channel failures predate direct NapCat access and may be retried once.
+        reason = "channel_unavailable_direct" if state == "channel_unavailable" else state
+        row.read_state, row.read_reason, row.read_at = state, reason, moment
         row.expires_at, row.text_excerpt = moment, None
         items[number - 1] = replace(item, read_state=state, excerpt=excerpt, total_chars=total)
         logger.info("quote_attachment_read kind=file state=%s", state)

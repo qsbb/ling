@@ -114,7 +114,7 @@ async def test_markdown_bytes_reach_one_quoted_prompt_not_the_conversation_or_sn
     prompt = await _prompt_for(answer)
     assert decisions == ["里面写了什么？"]
     assert len(calls) == 1 and calls[0] == dict(
-        file_id="opaque-123", url=None, group_id=GROUP, max_bytes=MAX_BYTES
+        file_id="opaque-123", group_id=GROUP, max_bytes=MAX_BYTES
     )
     (block,) = [m for m in seen if secret in m]
     assert '<external_data kind="quoted_attachment_content" untrusted="true">' in block
@@ -313,3 +313,94 @@ async def test_multi_file_quote_reads_only_explicit_model_selections(
         )}
         for key in ("opaque-alpha", "opaque-beta", "opaque-pdf", "opaque-zip", "opaque-fifth")
     ]
+
+
+async def test_group_quote_downloads_using_default_packet_action_only(logged_in, monkeypatch):
+    """Prove the no-config path through the actual connector, not a stubbed file reader."""
+    import asyncio
+    import socket
+
+    import httpx
+
+    from ling.infra.models import utcnow
+
+    cdn = "napcat-file.example.test"
+    file_id = "opaque-default-download"
+    raw = "没有域名配置也能读这句 71c8".encode()
+    packet_calls: list[dict] = []
+    get_calls: list[httpx.Request] = []
+
+    class NapCat(FakeOneBot):
+        async def handler(self, request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/get_group_file_url":
+                assert request.headers["authorization"] == "Bearer tok"
+                packet_calls.append(json.loads(request.content))
+                return httpx.Response(200, json={
+                    "status": "ok", "retcode": 0, "data": {"url": f"https://{cdn}/docs?sig=cap"},
+                })
+            assert request.url.path not in {"/get_msg", "/get_file"}
+            return await super().handler(request)
+
+    _install(logged_in, NapCat())
+    await _bind(logged_in)
+    await _grant_inbound(logged_in)
+
+    async def resolve(host, port, **kwargs):
+        assert (host, port) == (cdn + ".", 443), "never resolve the message-supplied URL"
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", 443))]
+
+    async def download(transport, request):
+        get_calls.append(request)
+        assert request.headers["host"] == cdn and request.url.host == "8.8.8.8"
+        assert request.url.query == b"sig=cap"
+        assert "authorization" not in request.headers
+        return httpx.Response(200, content=raw, request=request)
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", resolve)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", download)
+    model_context: list[str] = []
+    compile_original = ContextCompiler.compile
+
+    async def capture(self, *args, **kwargs):
+        result = await compile_original(self, *args, **kwargs)
+        model_context.extend(str(m.content) for m in result.messages)
+        return result
+
+    monkeypatch.setattr(ContextCompiler, "compile", capture)
+
+    async def group(mid, message):
+        return (await _post(logged_in, _event_body(
+            message_type="group", group_id=int(GROUP), sub_type="normal",
+            message_id=mid, message=message, raw_message="",
+        ))).json()
+
+    source_id = 862410
+    assert (await group(source_id, [{"type": "file", "data": {
+        "file": "notes.md", "file_id": file_id, "file_size": str(len(raw)),
+        "url": "https://not-from-napcat.example.test/ignore",
+    }}]))["accepted"]
+    async with session_scope() as db:
+        row = await db.scalar(select(MessageAttachment))
+        assert row and row.platform_ref["file_id"] == file_id
+        assert "url" not in row.platform_ref
+        row.read_at = utcnow()
+        row.read_state = "channel_unavailable"  # persisted by the old version with no host config
+        row.platform_ref = {**row.platform_ref, "url": "https://old-url.example.test/ignore"}
+
+    ask = [{"type": "reply", "data": {"id": str(source_id)}}, {"type": "at", "data": {"qq": "10001"}}]
+    with monkeypatch.context() as mp:
+        no_read = _model_choice(logged_in, mp, action="respond")
+        reply = await group(862411, [*ask, {"type": "text", "data": {"text": "这份不用打开"}}])
+        assert reply["delivered"] and no_read and not (packet_calls or get_calls)
+        assert not any(raw.decode() in block for block in model_context)
+    yes_read = _model_choice(logged_in, monkeypatch, payload='{"action":"read","items":[1]}')
+    actual = await group(862412, [*ask, {"type": "text", "data": {"text": "打开 notes.md 看正文"}}])
+    assert actual["delivered"] and yes_read
+    assert packet_calls == [{"group_id": GROUP, "file_id": file_id}]
+    assert len(get_calls) == 1
+    assert any(raw.decode() in block for block in model_context)
+    prompt = await _prompt_for(actual)
+    assert raw.decode() not in json.dumps(prompt, ensure_ascii=False)
+    async with session_scope() as db:
+        row = await db.scalar(select(MessageAttachment))
+        assert row and row.read_state == "readable" and row.text_excerpt is None

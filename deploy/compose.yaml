@@ -64,7 +64,6 @@ x-app-env: &app-env
   LING_ONEBOT_WS_URL: ${LING_ONEBOT_WS_URL:-}
   # 媒体域名白名单（逗号分隔，可覆盖默认的 QQ/微信图床）。留空 = 用默认值。
   LING_ONEBOT_MEDIA_HOSTS: ${LING_ONEBOT_MEDIA_HOSTS:-}
-  LING_ONEBOT_FILE_ALLOWED_HOSTS: ${LING_ONEBOT_FILE_ALLOWED_HOSTS:-}
   # 语义检索（可选）。只在 env.example 里写是不够的——变量必须真正传进容器，
   # 否则配了 BGE 也永远走 BM25 降级，表现为"配了却没效果"。
   # QQ 官方机器人（WebSocket 网关，不需要公网回调地址、不需要扫码）。

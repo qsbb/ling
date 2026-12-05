@@ -41,9 +41,6 @@ def onebot_config():  # noqa: ANN201
         supports_group=os.environ.get("LING_ONEBOT_SUPPORTS_GROUP", "1") == "1",
         supports_proactive=os.environ.get("LING_ONEBOT_PROACTIVE", "0") == "1",
         media_allowed_hosts=hosts or DEFAULT_MEDIA_HOSTS,
-        file_allowed_hosts=frozenset(
-            host.strip().lower() for host in os.getenv("LING_ONEBOT_FILE_ALLOWED_HOSTS", "").split(",") if host.strip()
-        ),
         # WS 默认只监听本机；跨容器连接需显式修改监听地址。
         ws_host=os.environ.get("LING_ONEBOT_WS_HOST", "127.0.0.1"),
         forward_parse_enabled=os.environ.get("LING_ONEBOT_FORWARD_PARSE_ENABLED", "1") == "1",
