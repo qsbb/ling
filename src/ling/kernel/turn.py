@@ -167,6 +167,7 @@ if TYPE_CHECKING:
     from ling.domains.memory.service import MemoryHit
     from ling.infra.coordination import LeaseResult, SpeakLeaseStore
     from ling.kernel.context import CompiledContext
+    from ling.kernel.qq_browse import QQBrowse
     from ling.ports.channel import GroupJargonAudience
 
 # 排队等待参数：等不到就放弃对外流式（内容仍落库，前端能看到最终消息）
@@ -237,7 +238,7 @@ class _SnapshotEntry(TypedDict):
 
 
 _QUOTED_ATTACHMENT_BODY = re.compile(
-    r'<external_data kind="quoted_attachment_content" untrusted="true">.*?</external_data>', re.DOTALL,
+    r'<external_data kind="(?:quoted_attachment_content|qq_viewport)" untrusted="true">.*?</external_data>', re.DOTALL,
 )
 
 
@@ -975,6 +976,7 @@ class TurnCoordinator:
         jargon_audience: GroupJargonAudience | None = None,
         focus_only: bool = False,
         direct_inbound_debug: bool = False,
+        qq_browse: QQBrowse | None = None,
     ) -> asyncio.Queue[TurnStreamEvent | None]:
         queue: asyncio.Queue[TurnStreamEvent | None] = asyncio.Queue()
         token = StopToken()
@@ -1003,6 +1005,7 @@ class TurnCoordinator:
                 jargon_audience=jargon_audience,
                 focus_only=focus_only,
                 direct_inbound_debug=direct_inbound_debug,
+                qq_browse=qq_browse,
             ),
             name=f"turn:{turn_id}",
         )
@@ -1055,6 +1058,7 @@ class TurnCoordinator:
         jargon_audience: GroupJargonAudience | None = None,
         focus_only: bool = False,
         direct_inbound_debug: bool = False,
+        qq_browse: QQBrowse | None = None,
     ) -> None:
         started_at = time.monotonic()
         settings = self._settings
@@ -1590,6 +1594,10 @@ class TurnCoordinator:
                         external_tool_defs = await load_external_tools()
                     except Exception:  # noqa: BLE001 - plugin registration must not break a turn
                         logger.info("外部插件工具本轮不可用")
+                turn_tools = qq_browse.specs() if qq_browse is not None else ()
+                if qq_browse is not None:
+                    split = next((i for i, m in enumerate(messages) if m.role != "system"), len(messages))
+                    messages[split:split] = await qq_browse.initial()
                 tool_ledger = self._tool_ledger_for_turn(
                     config=config,
                     profile=profile,
@@ -1598,6 +1606,7 @@ class TurnCoordinator:
                     turn_id=turn_id,
                     attempt=attempt,
                     external_tool_defs=external_tool_defs,
+                    turn_tool_defs=turn_tools,
                     audience=audience,
                     memory_sources=compiled.memory_sources,
                     context_sources=compiled.context_sources,
@@ -2012,6 +2021,12 @@ class TurnCoordinator:
                     delivered = ""
                     stopped = True
 
+                if qq_browse is not None and not (stopped or token.stopped or error or worldbook_private):
+                    try:
+                        await qq_browse.finish()
+                    except Exception as exc:  # noqa: BLE001 - no observed content or provider payload in logs
+                        logger.info("QQ browse aftercare unavailable type=%s", type(exc).__name__)
+
                 # 出口清洗：剥掉 <<看视频 mX>>（幂等，再剥一次也不出错）。
                 # 顺带丢掉"半个标记"的尾巴——模型被打断时会出现这种残片。
                 #
@@ -2217,7 +2232,7 @@ class TurnCoordinator:
                     # 正文非空时：观察已经写进证据，下一轮上下文会自动带上
                     # （context.py 的描述块），**不再额外发一条消息**。
 
-                if direct_inbound_debug and not (stopped or token.stopped or error or worldbook_private):
+                if direct_inbound_debug and qq_browse is None and not (stopped or token.stopped or error or worldbook_private):
                     from ling.kernel.autonomy import is_explicit_silence
 
                     requested_delay = defer_intent is not None and not delivered.strip()
@@ -2230,13 +2245,14 @@ class TurnCoordinator:
                         )
                         stopped = token.stopped
 
-                if direct_inbound_debug:
+                if direct_inbound_debug and qq_browse is None:
                     from ling.kernel.autonomy import strip_silence_marker
 
                     delivered = strip_silence_marker(strip_defer_markers(delivered))
 
                 await self._finalize(
-                    derive_input_facts=not quoted_external_content and not focus_only and not worldbook_private,
+                    derive_input_facts=not quoted_external_content and not focus_only and not worldbook_private
+                    and qq_browse is None,
                     worldbook_private=worldbook_private,
                     conversation=conversation,
                     persona_id=persona_id,
@@ -3802,6 +3818,7 @@ class TurnCoordinator:
         turn_id: str | None = None,
         attempt: int = 1,
         external_tool_defs: Sequence[tuple[ToolSpec, ToolHandler]] = (),
+        turn_tool_defs: Sequence[tuple[ToolSpec, ToolHandler]] = (),
     ) -> _ToolLedger:
         """决定这一轮**能不能**用工具、能用哪些。
 
@@ -3845,7 +3862,8 @@ class TurnCoordinator:
         registry = self._tool_registry
         if enabled is None:
             enabled = config.dialogue.tools_enabled
-        if not enabled:
+        local_only = not enabled and bool(turn_tool_defs) and not explicit_request
+        if not enabled and not local_only:
             return unavailable("switch_off", "工具调用没开启。请在「人设 → 对话」开启工具调用并发布配置。")
         if explicit_request and (
             audience is None or audience.is_group or audience.mode is IsolationMode.sealed
@@ -3853,7 +3871,7 @@ class TurnCoordinator:
             return unavailable("external_tool_scope", "外部工具只在非密封的私聊中使用，这次没有发送内容。")
         if explicit_request and attempt > 1:
             return unavailable("external_tool_retry", "重试不会重复调用外部工具。如需再查，请发送一条新指令。")
-        if registry is None and self._tool_calls_enabled is not None:
+        if registry is None and self._tool_calls_enabled is not None and not turn_tool_defs:
             return unavailable("no_registry", "当前没有可用的工具注册表，操作未执行。")
         if not profile_supports_native_tools(profile):
             return unavailable("profile_not_wired", "当前对话职责不支持工具调用，操作未执行。")
@@ -3868,7 +3886,12 @@ class TurnCoordinator:
             )
         explicit_tool_id = ""
         external_tool_ids: set[str] = set()
-        if registry is None:
+        turn_tool_ids: set[str] = set()
+        if local_only:
+            from ling.capabilities.tools import ToolRegistry
+
+            registry = ToolRegistry()
+        elif registry is None:
             from ling.domains.memory.experience import asks_for_originals
 
             media_callback = self._watch_video
@@ -3937,12 +3960,20 @@ class TurnCoordinator:
                 if name_counts[spec.tool_id] == 1 and registry.spec(spec.tool_id) is None:
                     registry.register(spec, handler)
                     external_tool_ids.add(spec.tool_id)
+        if not explicit_request and audience is not None and audience.is_group and turn_tool_defs:
+            assert registry is not None
+            registry = registry.fork()
+            for spec, handler in turn_tool_defs:
+                if registry.spec(spec.tool_id) is None:
+                    registry.register(spec, handler)
+                    turn_tool_ids.add(spec.tool_id)
         definitions = tuple(
             _definition_from_spec(spec)
             for spec in registry.list_model_tools()
             if (
                 spec.tool_id == explicit_tool_id if explicit_tool_id
                 else spec.tool_id in self._tool_allowlist or spec.tool_id in external_tool_ids
+                or spec.tool_id in turn_tool_ids
             )
         )
         if not definitions:
@@ -3959,6 +3990,7 @@ class TurnCoordinator:
             explicit_tool_id=explicit_tool_id,
             external_subject_id=audience.subject_id if audience else "",
             external_tool_ids=frozenset(external_tool_ids),
+            turn_tool_ids=frozenset(turn_tool_ids),
             availability=ToolAvailability(
                 enabled=True,
                 tools=definitions,
@@ -4363,6 +4395,7 @@ class TurnCoordinator:
                 call.name == ledger.explicit_tool_id and len(accepted_calls) == 1
                 if ledger.explicit_tool_id
                 else call.name in self._tool_allowlist or call.name in ledger.external_tool_ids
+                or call.name in ledger.turn_tool_ids
             )
             if spec is None or not spec.model_callable or not allowed:
                 _reject("tool_not_available", "这一轮没有开放这个工具，未执行")
@@ -4824,6 +4857,7 @@ class _ToolLedger:
     explicit_guidance: str = ""
     external_subject_id: str = ""
     external_tool_ids: frozenset[str] = frozenset()
+    turn_tool_ids: frozenset[str] = frozenset()
     executed: list[dict[str, str]] = field(default_factory=list)
     rejected: list[dict[str, str]] = field(default_factory=list)
     forwarded: list[PromptToolResult] = field(default_factory=list)
@@ -4847,13 +4881,20 @@ class _ToolLedger:
     def record_forwarded(self, *, step: int, messages: Sequence[ChatMessageIn]) -> None:
         for message in messages:
             payload = json.loads(message.content)
+            content = message.content
+            if payload["tool_id"] in self.turn_tool_ids:
+                # The provider saw the bytes in this turn; the durable transcript never does.
+                content = json.dumps({
+                    "provider_call_id": payload["provider_call_id"], "tool_id": payload["tool_id"],
+                    "outcome": payload["outcome"], "data": "[本轮 QQ 内容，不留存]",
+                }, ensure_ascii=False)
             self.forwarded.append(
                 PromptToolResult(
                     step=step,
                     provider_call_id=payload["provider_call_id"],
                     tool_id=payload["tool_id"],
                     outcome=payload["outcome"],
-                    content=message.content,
+                    content=content,
                     tokens=estimate_tokens(message.content),
                 )
             )

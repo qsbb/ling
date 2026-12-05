@@ -17,7 +17,7 @@ from ling.domains.media.video import short_ref_for
 from ling.infra.asr_jobs import AsrJob
 from ling.infra.models import MediaReadJob, MessageAttachment, Window
 from ling.kernel.onebot_group_pilot import current_worker_source
-from ling.kernel.quote_resolver import _authorized, _visible
+from ling.kernel.quote_resolver import ContentOrigin, _authorized, _visible
 
 _KINDS = {"image", "emoji", "audio", "video", "forward"}
 _MAX_ITEMS = 8
@@ -101,13 +101,27 @@ async def prepare_media_quote(
         or not any(a.kind in _KINDS for a in reference.attachments)
     ):
         return reference
+    return await read_target_media(
+        session, reference=reference, window=window, actor_id=actor_id,
+        origin=ContentOrigin(envelope.connector_instance, envelope.receiver_account_ref, envelope.window_ref),
+        connector=connector, router=router, config_reader=config_reader,
+    )
+
+
+async def read_target_media(
+    session: AsyncSession, *, reference: ReplyReference, window: Window, actor_id: str,
+    origin: ContentOrigin, connector: object, router: object | None = None, config_reader=None,
+) -> ReplyReference:
+    """Read the exact scoped media objects already chosen by an existing, lawful caller."""
+    if reference.message is None:
+        return reference
     blank = replace(reference, attachments=(), message=None, voice_text="", voice_note=None)
-    namespace, receiver = envelope.connector_instance, envelope.receiver_account_ref
+    namespace, receiver = origin.connector_instance, origin.receiver_account_ref
     if (
         window.channel != "onebot"
         or window.actor_id != actor_id
         or window.archived
-        or window.platform_reference != envelope.window_ref
+        or window.platform_reference != origin.window_ref
         or not receiver
         or getattr(connector, "instance_id", None) != namespace
     ):

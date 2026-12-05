@@ -1,0 +1,236 @@
+"""A turn-local, continuously scrollable view of real messages in one QQ group.
+
+Ingress already owns message storage. Keep only the receiver and clickable edge alongside its
+existing platform-ID mapping; do not copy message/attachment bodies or create a second timeline.
+"""
+from __future__ import annotations
+
+import re
+from collections import defaultdict
+from typing import Any
+from urllib.parse import urlsplit
+
+from sqlalchemy import and_, func, or_, select
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased, load_only
+
+from ling.contracts.v1 import InteractionEnvelope
+from ling.domains.conversation.service import (
+    MAX_QUOTE_ATTACHMENTS_SHOWN,
+    ConversationService,
+    split_window_ref,
+    visible_to_model,
+)
+from ling.infra.models import (
+    IdempotencyKey,
+    Message,
+    MessageAttachment,
+    OneBotRecoveryInput,
+    OneBotRecoveryReceiver,
+    OneBotRecoveryRoute,
+    Window,
+)
+from ling.infra.platform_messages import PLATFORM_MESSAGE_ID_SCOPE
+from ling.infra.security import new_id
+from ling.kernel.onebot_recovery import _account_digest, _stable_id
+
+_VIEW_SOURCE = "onebot_view_source"
+_URL = re.compile(r"""https?://[^\s<>"']+""", re.IGNORECASE)
+
+
+def _label(text: str | None, limit: int) -> str:
+    def chip(match: re.Match) -> str:
+        try:
+            host = urlsplit(match.group()).hostname
+        except ValueError:
+            host = None
+        return "[链接：" + (host or "网站") + "]"
+
+    return _URL.sub(chip, text or "")[:limit]
+
+
+async def record_view_source(db: AsyncSession, message_id: str, envelope: InteractionEnvelope) -> None:
+    parts = split_window_ref(envelope.window_ref)
+    account, sep, mid = envelope.external_event_id.partition(":")
+    if (not parts or parts[:2] != (envelope.connector_instance, "group")
+            or not _stable_id(parts[2]) or not sep or not _stable_id(mid, signed=True)
+            or not _stable_id(account) or account != envelope.receiver_account_ref):
+        return
+    quote = _stable_id(envelope.reply_to, signed=True) or ""
+    sender = _stable_id(envelope.account_ref) or ""
+    proof = f"{account}:{mid}:{quote}"
+    if len(proof) + 1 + len(sender) <= 128:
+        proof += ":" + sender
+    await db.execute(insert(IdempotencyKey).values(
+        id=new_id("idem"), key=message_id, scope=_VIEW_SOURCE, result_ref=proof,
+    ).on_conflict_do_nothing(index_elements=[IdempotencyKey.scope, IdempotencyKey.key]))
+
+
+class QQViewport:
+    def __init__(self, window_id: str, actor_id: str, connector_instance: str,
+                 receiver: str, *, page_size: int = 8) -> None:
+        self.window_id, self.actor_id = window_id, actor_id
+        self.instance, self.receiver = connector_instance, receiver
+        self.size = max(2, min(16, page_size))
+        self.seen_message_ids: set[str] = set()
+        self._at: tuple[int, int] | None = None
+        self._back: list[tuple[int, int]] = []
+        self._quotes: dict[str, str] = {}
+        self._messages: dict[str, str] = {}
+        self._items: dict[tuple[str, int], str] = {}
+
+    async def _query(self, db: AsyncSession):
+        w = await db.get(Window, self.window_id, populate_existing=True)
+        if (not w or w.actor_id != self.actor_id or w.channel != "onebot" or w.archived
+                or w.contact_unavailable or w.visibility != "group_scope" or not _stable_id(self.receiver)):
+            return None
+        parts = split_window_ref(w.platform_reference)
+        if not parts or parts[:2] != (self.instance, "group") or not _stable_id(parts[2]):
+            return None
+        mp, origin = aliased(IdempotencyKey), aliased(IdempotencyKey)
+        base = select(Message, mp.result_ref.label("mid"), origin.result_ref.label("proof")).join(
+            mp, and_(mp.key == Message.id, mp.scope == PLATFORM_MESSAGE_ID_SCOPE),
+        ).outerjoin(origin, and_(origin.key == Message.id, origin.scope == _VIEW_SOURCE)).where(
+            Message.window_id == w.id, Message.role == "user", Message.state == "completed",
+            Message.retracted_at.is_(None), Message.recalled_at.is_(None), visible_to_model(),
+            mp.result_ref.is_not(None),
+        ).execution_options(populate_existing=True)
+        proof = and_(func.split_part(origin.result_ref, ":", 1) == self.receiver,
+                     func.split_part(origin.result_ref, ":", 2) == mp.result_ref)
+        bound = (await db.get(OneBotRecoveryReceiver, (w.actor_id, w.origin_instance_id),
+                             populate_existing=True)) if w.origin_instance_id else None
+        if bound is not None:
+            if bound.account_digest != _account_digest(self.receiver):
+                return None
+            receipt = select(OneBotRecoveryInput.ordinal).join(OneBotRecoveryRoute).where(
+                OneBotRecoveryRoute.actor_id == w.actor_id, OneBotRecoveryRoute.instance_id == w.origin_instance_id,
+                OneBotRecoveryRoute.epoch == bound.epoch, OneBotRecoveryRoute.group_id == parts[2],
+                OneBotRecoveryInput.status == "ordinary_claimed", OneBotRecoveryInput.message_id == Message.id,
+                OneBotRecoveryInput.platform_id == mp.result_ref,
+            ).correlate(Message, mp).exists()
+            base = base.where(receipt, or_(origin.id.is_(None), proof))
+        else:
+            # Legacy plain rows lack receiver evidence. An actual scoped attachment can vouch for
+            # its own message, never for an adjacent one. New ingress writes proof for plain text too.
+            item = select(MessageAttachment.id).where(
+                MessageAttachment.message_id == Message.id, MessageAttachment.window_id == w.id,
+                MessageAttachment.actor_id == w.actor_id,
+                MessageAttachment.platform_ref["receiver"].as_string() == self.receiver,
+                MessageAttachment.platform_ref["instance"].as_string() == self.instance,
+            ).correlate(Message).exists()
+            base = base.where(or_(proof, and_(origin.id.is_(None), item)))
+        return base
+
+    async def _one(self, db: AsyncSession, query, mid: str):
+        if not _stable_id(mid, signed=True):
+            return None
+        matches = (await db.execute(query.where(query.selected_columns.mid == mid).limit(2))).all()
+        return matches[0] if len(matches) == 1 else None
+
+    async def target(self, db: AsyncSession, message_id: str, item_number: int) -> tuple[Message, MessageAttachment] | None:
+        if type(item_number) is not int:
+            return None
+        aid = self._items.get((message_id, item_number))
+        q = await self._query(db) if aid else None
+        line = await self._one(db, q, message_id) if q is not None else None
+        if not line or line[0].id != self._messages.get(message_id):
+            return None
+        a = await db.scalar(select(MessageAttachment).where(
+            MessageAttachment.id == aid, MessageAttachment.message_id == line[0].id,
+            MessageAttachment.window_id == self.window_id, MessageAttachment.actor_id == self.actor_id,
+            MessageAttachment.ordinal == item_number - 1,
+            MessageAttachment.platform_ref["receiver"].as_string() == self.receiver,
+            MessageAttachment.platform_ref["instance"].as_string() == self.instance,
+        ).execution_options(populate_existing=True))
+        return (line[0], a) if a else None
+
+    async def navigate(self, db: AsyncSession, action: str = "current",
+                       message_id: str | None = None) -> dict[str, Any]:
+        unavailable = {"state": "unavailable", "messages": []}
+        q = await self._query(db)
+        if q is None or action not in {"current", "latest", "down", "up", "quote", "back"}:
+            return unavailable
+
+        async def get(query, *, reverse: bool = False, limit: int | None = None):
+            order = Message.sequence.desc() if reverse else Message.sequence.asc()
+            rows = list((await db.execute(query.order_by(order, Message.id).limit(limit or self.size))).all())
+            return rows[::-1] if reverse else rows
+
+        at = self._at
+        if action == "quote":
+            quoted = self._quotes.get(message_id or "")
+            source = await self._one(db, q, message_id or "") if quoted else None
+            if not source or source[0].id != self._messages.get(message_id or "") or not source.proof:
+                return unavailable
+            if source.proof.split(":")[2] != quoted:
+                return unavailable
+            dest = await self._one(db, q, quoted)
+            if not dest:
+                return unavailable
+            pivot = dest[0].sequence
+            before = await get(q.where(Message.sequence <= pivot), reverse=True, limit=self.size // 2)
+            rows = before + await get(q.where(Message.sequence > pivot), limit=self.size - len(before))
+            if at:
+                self._back.append(at)
+        else:
+            if action == "back":
+                if not self._back:
+                    return unavailable
+                at = self._back.pop()
+            if action == "latest" or not at:
+                rows = await get(q, reverse=True)
+            elif action in {"up", "down"}:
+                up = action == "up"
+                rows = await get(q.where(Message.sequence <= at[0] if up else Message.sequence >= at[1]),
+                                 reverse=up)
+                if len(rows) <= 1:
+                    rows = await get(q.where(Message.sequence.between(*at)))
+            else:
+                rows = await get(q.where(Message.sequence.between(*at)))
+
+        rows = [r for r in rows if _stable_id(r.mid, signed=True)]
+        if not rows:
+            self._quotes.clear()
+            return {"state": "ok", "messages": [], "has_older": False, "has_newer": False}
+        self._at = rows[0][0].sequence, rows[-1][0].sequence
+        older = await db.scalar(select(q.where(Message.sequence < self._at[0]).exists()))
+        newer = await db.scalar(select(q.where(Message.sequence > self._at[1]).exists()))
+        items = await db.scalars(select(MessageAttachment).options(load_only(
+            MessageAttachment.id, MessageAttachment.message_id, MessageAttachment.ordinal,
+            MessageAttachment.kind, MessageAttachment.display_name, MessageAttachment.size_bytes,
+        )).where(
+            MessageAttachment.message_id.in_([r[0].id for r in rows]),
+            MessageAttachment.window_id == self.window_id, MessageAttachment.actor_id == self.actor_id,
+            MessageAttachment.ordinal < MAX_QUOTE_ATTACHMENTS_SHOWN,
+            MessageAttachment.platform_ref["receiver"].as_string() == self.receiver,
+            MessageAttachment.platform_ref["instance"].as_string() == self.instance,
+        ).order_by(MessageAttachment.ordinal))
+        by_message: dict[str, list[MessageAttachment]] = defaultdict(list)
+        for item in items:
+            by_message[item.message_id].append(item)
+        labels, accounts = await ConversationService(db, actor_id=self.actor_id)._sender_labels(
+            self.window_id, [r[0] for r in rows],
+        )
+        rendered = []
+        self._quotes.clear()
+        for row, mid, proof in rows:
+            origin = (proof or "").split(":")
+            quote = origin[2] if len(origin) > 2 else ""
+            sender = origin[3] if len(origin) > 3 else ""
+            if quote:
+                self._quotes[mid] = quote
+            self._messages[mid] = row.id
+            self.seen_message_ids.add(row.id)
+            chips = []
+            for a in by_message[row.id]:
+                num = a.ordinal + 1
+                self._items[mid, num] = a.id
+                chips.append({"number": num, "kind": a.kind, "name": _label(a.display_name, 150),
+                              "size_bytes": a.size_bytes})
+            rendered.append({"message_id": mid, "sender": _label(labels.get(row.sender_subject_id), 80),
+                             "sender_account": sender or accounts.get(row.sender_subject_id),
+                             "text": _label(row.text, 480), "time": row.created_at.isoformat(),
+                             "unread": row.attention_state == "unseen" and row.seen_at is None,
+                             "quote_message_id": quote or None, "attachments": chips})
+        return {"state": "ok", "messages": rendered, "has_older": bool(older), "has_newer": bool(newer)}
