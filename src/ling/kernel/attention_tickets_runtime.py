@@ -32,18 +32,20 @@ from datetime import datetime, timedelta
 
 from sqlalchemy import select
 
-from ling.domains.attention.availability import FREE, SLEEP_RECHECK, Availability, read_availability
+from ling.domains.attention.availability import FREE, SLEEP_RECHECK, Availability
 from ling.domains.attention.tickets import (
     MAX_WAIT,
     ClaimedTicket,
     claim_due,
     finish,
-    postpone,
+    postpone_ticket,
     retry_later,
+    saved_ordinary_kind,
     wake_busy,
 )
 from ling.infra.db import session_scope
 from ling.infra.models import AttentionTicketRow, Message, utcnow
+from ling.kernel.ticket_availability import current_ticket_availability as _current_availability
 
 __all__ = [
     "POLL_SECONDS",
@@ -117,25 +119,7 @@ def attention_note_for(
     return ""
 
 
-async def _current_availability(session, actor_id: str) -> Availability:  # noqa: ANN001
-    from ling.domains.presence.service import PresenceService
-
-    try:
-        presence = PresenceService(session, actor_id=actor_id)
-        view = await presence.view()
-        scene = await presence.scene()
-    except Exception as exc:  # noqa: BLE001 - 读不到按有空，不猜她在忙
-        logger.info("有空度读取失败，按有空处理: %s", type(exc).__name__)
-        return FREE
-    return read_availability(
-        presence_availability=view.availability,
-        scene_state=scene.state,
-        scene_activity_id=scene.activity_id,
-        scene_expired=scene.expired,
-    )
-
-
-async def _dialogue_flags(app, window_id: str) -> tuple[bool, bool]:  # noqa: ANN001
+async def _dialogue_flags(app, window_id: str) -> tuple[bool, bool, str, str]:  # noqa: ANN001
     """(reply_when_available, rest_may_skip)，按窗口的运行配置读。读不到按默认。"""
     from ling.settings.service import ConfigService
     from ling.settings.window_policy import runtime_window_snapshot_in_session
@@ -151,10 +135,11 @@ async def _dialogue_flags(app, window_id: str) -> tuple[bool, bool]:  # noqa: AN
                 window_id,
             )
             dialogue = snapshot.config.dialogue
-            return bool(dialogue.reply_when_available), bool(dialogue.rest_may_skip)
+            return (bool(dialogue.reply_when_available), bool(dialogue.rest_may_skip),
+                    "global", snapshot.resolved.rest_may_skip.source)
     except Exception as exc:  # noqa: BLE001 - 配置读不到不能卡住票据
         logger.info("票据处理读配置失败，按默认: %s", type(exc).__name__)
-        return True, True
+        return True, True, "fallback", "fallback"
 
 
 def _connector_for(app, row: AttentionTicketRow):  # noqa: ANN001, ANN202
@@ -223,10 +208,10 @@ async def _flush(app, claim: ClaimedTicket, *, now: datetime | None = None) -> s
         actor_id = str(row.actor_id)
         first_at = _utc(row.first_at)
         wait_reason = str(row.wait_reason or "")
-        waited_kind = row.busy_kind
+        waited_kind = saved_ordinary_kind(row.busy_kind)
         availability = await _current_availability(session, actor_id)
 
-    reply_when_available, rest_may_skip = await _dialogue_flags(app, window_id)
+    reply_when_available, rest_may_skip, delay_source, rest_source = await _dialogue_flags(app, window_id)
     if (
         not resuming_seen
         and wait_reason != "urgent"
@@ -237,13 +222,26 @@ async def _flush(app, claim: ClaimedTicket, *, now: datetime | None = None) -> s
     ):
         recheck = SLEEP_RECHECK if availability.asleep else REST_RECHECK
         async with session_scope() as session:
-            await postpone(session, claim.ticket_id, claim.generation,
-                           due_at=moment + recheck, now=moment)
-        logger.info("待看票据推迟：她%s ticket=%s", availability.label, claim.ticket_id)
+            active = await postpone_ticket(session, claim.ticket_id, claim.generation,
+                                           due_at=moment + recheck, now=moment)
+        if active is not None:
+            from ling.inbound_diagnostics import publish_inbound
+
+            flags = [{"key": "dialogue.reply_when_available", "source": delay_source, "value": True}]
+            if not availability.asleep:
+                flags.append({"key": "dialogue.rest_may_skip", "source": rest_source, "value": True})
+            reason = {"asleep": "ticket_sleeping", "resting": "ticket_resting"}.get(
+                availability.ordinary.kind, "ticket_busy")
+            await publish_inbound(
+                channel=row.channel, is_group=False, message_ids=tuple(visible),
+                status="waiting", reason=reason,
+                ticket_id=active.id, next_check_at=active.due_at, settings=flags,
+            )
+        logger.info("待看票据推迟 ticket=%s", claim.ticket_id)
         return "postponed"
 
     note = attention_note_for(
-        availability=availability if reply_when_available else FREE,
+        availability=availability.ordinary if reply_when_available else FREE,
         waited_kind=waited_kind,
         first_at=first_at,
         now=moment,

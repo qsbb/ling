@@ -356,3 +356,39 @@ async def test_detail_rejects_bad_cursor_and_missing_subject(logged_in: TestEnv)
         "/v1/accounts/subjects/missing/details", params={"section": "memories"}
     )
     assert missing.status_code == 404
+
+
+async def test_person_memory_filter_checks_live_source_and_persona(logged_in: TestEnv) -> None:
+    other = await _other_user()
+    async with session_scope() as session:
+        owner = await session.get(Subject, logged_in.subject_id)
+        target = await session.get(Subject, other)
+        assert owner and target
+        owner.display_name = target.display_name = "同名"
+        for suffix, actor, persona, visibility, hidden in [
+            ("allowed", "actor_ling", "persona_ling", "public", False),
+            ("withdrawn", "actor_ling", "persona_ling", "public", True),
+            ("group", "actor_ling", "persona_ling", "group_scope", False),
+            ("other_persona", "actor_ling", "different", "public", False),
+            ("other_actor", "different", "persona_ling", "public", False),
+        ]:
+            wid = f"window_{suffix}"
+            mid = f"message_{suffix}"
+            session.add(Window(id=wid, actor_id=actor, persona_id=persona, subject_id=other, visibility=visibility))
+            await session.flush()
+            session.add(Message(id=mid, window_id=wid, role="user", text="不含名字", sender_subject_id=other,
+                                memory_hidden_at=STAMP if hidden else None))
+            record = _memory(suffix, other, visibility="public", source="public")
+            record.text = "不含名字"
+            record.source_window_id, record.source_message_id = wid, mid
+            session.add(record)
+        unrelated = _memory("same_name_unrelated", logged_in.subject_id, visibility="public", source="public")
+        unrelated.text = "同名"
+        session.add(unrelated)
+    public = await _detail(logged_in, other, "memories")
+    assert [item["memory_id"] for item in public["items"]] == ["allowed"]
+    assert public["subject_name"] == "同名"
+    async with session_scope() as session:
+        from ling.infra.models import SessionPolicyRow
+        session.add(SessionPolicyRow(subject_id=other, mode="sealed"))
+    assert (await _detail(logged_in, other, "memories"))["items"] == []

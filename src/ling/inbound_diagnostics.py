@@ -1,0 +1,616 @@
+"""Bounded operational evidence, not a transcript or source of dispatch decisions."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import logging
+import re
+from datetime import UTC, datetime
+from typing import Any
+
+from sqlalchemy import delete, or_, select, text
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ling.infra.asr_jobs import AsrJob
+from ling.infra.db import independent_session_scope
+from ling.infra.models import (
+    AttentionTicketRow,
+    DeferredReply,
+    DeliveryReceiptRow,
+    IdempotencyKey,
+    InboundDiagnostic,
+    Operation,
+    utcnow,
+)
+from ling.logging_setup import log_buffer_stats
+
+logger = logging.getLogger(__name__)
+HISTORY_LIMIT = 8
+STATUSES = frozenset(
+    [
+        "waiting",
+        "processing",
+        "model_silence",
+        "rule_skip",
+        "processing_failed",
+        "provider_failed",
+        "generation_failed",
+        "send_failed",
+        "delivery_unknown",
+        "delivered",
+        "unknown",
+    ]
+)
+# Only static enumerations are persisted, never vendor errors or a model's explanation.
+REASONS = {
+    "unknown": "没有足够的处理记录",
+    "pending_delivery_failed": "续发结束，未能确认完整送达",
+    "group_poll_invalid_decision": "模型未返回有效群聊选择",
+    "group_poll_expired": "群消息已过查看时效",
+    "group_poll_cooldown": "等待群查看冷却结束",
+    "group_poll_not_ready": "此时不便查看这个群",
+    "group_poll_watch": "已看过，暂时继续观察",
+    "group_poll_retry": "群消息处理等待复查",
+    "group_poll_not_selected": "本轮选的是批次里的另一条消息",
+    "group_poll_pass": "本轮未选择回应",
+    "group_reply_delivery_disabled": "群轮询回复投递已关闭，未发送",
+    "group_reply_config_unavailable": "未能读取群投递配置，未发送",
+    "group_focus_shadow": "群聊试运行只记录选择，未发送",
+    "group_reply_source_unavailable": "原群消息已不可用",
+    "group_reply_web_visible": "回复已在 Web 可见，未取得平台回执",
+    "group_reaction_unavailable": "渠道无法执行这项轻互动",
+    "group_voice_unconfirmed": "语音未取得可验证的送达回执",
+    "group_generation_timeout": "群回复生成超时",
+    "inbound_processing": "已收到，正在处理",
+    "identity_not_bound": "未绑定可接入身份",
+    "asr_no_speech": "语音没有可识别的内容",
+    "asr_expired": "语音转写已超时过期",
+    "asr_processing": "正在转写语音",
+    "asr_unknown": "未能确认转写结果",
+    "asr_queued": "语音已排队等待转写",
+    "asr_failed": "语音未能转写",
+    "wake_source_unavailable": "先前消息已不可用",
+    "awaiting_mention_text": "只有点名，等待补充正文",
+    "media_without_description": "已登记媒体，尚无可读描述",
+    "no_meaningful_text": "没有可处理的内容",
+    "group_observe_only": "当前群消息仅允许观察",
+    "group_focus_wait": "等待群注意力轮询",
+    "group_attention_wait": "群消息暂未查看",
+    "model_chose_silence": "模型明确选择不接话",
+    "model_deferred": "模型选择稍后回复",
+    "generation_timeout_pending_delivery": "生成超时，留待续发核对",
+    "output_suppressed": "生成内容被发言仲裁拦下",
+    "output_filtered": "输出清理后没有可发内容",
+    "no_deliverable_output": "未生成可交付内容",
+    "delivery_confirmed": "平台已确认送达",
+    "delivery_partial": "平台只确认了部分投递",
+    "delivery_uncertain": "投递结果不确定，未得到完整回执",
+    "delivery_not_confirmed": "未能确认投递成功",
+    "ticket_burst": "正在等待你说完",
+    "ticket_urgent": "已排入立即查看",
+    "ticket_busy": "暂时不便查看",
+    "ticket_sleeping": "她在睡觉，消息仍在等待",
+    "ticket_resting": "她在休息，消息仍在等待",
+    "ticket_focus": "她正在专注做事",
+    "ticket_errand": "她正在办事",
+    "ticket_retry": "上次处理未完成，已排队重试",
+    "ticket_exhausted": "重试次数用尽",
+    "ticket_cancelled": "已无可处理的消息，等待取消",
+    "ticket_closed": "票据已结束，但缺少最终处理证据",
+    "ticket_claimed": "已开始复查消息",
+    "defer_cancelled": "延后任务已取消",
+    "defer_failed": "延后任务失败，未确认交付",
+    "defer_fallback": "平台已确认送达兜底回复",
+    "private_direct": "私聊直接对话",
+    "clarify_no_text": "没有可读正文，需要澄清",
+    "group_mentioned": "群里被点名",
+    "group_thread_continuation": "延续群内对话",
+    "group_no_meaningful_text": "群消息没有可处理正文",
+    "group_budget_exceeded": "群内发言预算已用尽",
+    "group_question_not_addressed": "泛问句没有指向她",
+    "group_not_addressed": "本条群消息未指向她",
+    "model_replied": "决定回复，尚不等于送达",
+    "resting": "休息规则允许本次不回复",
+    "access_denied": "出入许可不允许回应",
+    "quiet_hours": "处于勿扰时段",
+    "duplicate_event": "重复事件",
+    "connector_unavailable": "连接器暂不可用",
+    "group_target_to_other": "这句话是对别人说的",
+    "poke_ignored": "本次戳一戳不回应",
+    "poke_unavailable": "渠道不支持戳一戳",
+    "repeat_already_claimed": "复读已由其他处理认领",
+    "watch_topic": "等待话题后续",
+    "join_watch": "加入正在观察的话题",
+    "low_interest": "群参与策略未选择这条消息",
+    "mention_others": "点名的是群内其他人",
+    "provider_unavailable": "模型供应商不可用",
+    "provider_timeout": "模型供应商响应超时",
+    "provider_error": "模型调用未完成",
+    "rate_limited": "模型供应商限流",
+    "quota_exhausted": "模型配额用尽",
+    "unauthorized": "模型供应商拒绝认证",
+    "secret_missing": "缺少模型凭据",
+    "unsupported_capability": "所需模型能力不可用",
+    "config_invalid": "配置无效",
+    "cancelled": "处理已取消",
+    "internal": "内部处理失败",
+    "inbound_conflict": "会话归属冲突，未处理",
+    "inbound_processing_failed": "入站处理失败，可重新投递",
+}
+_SETTING_KEYS = frozenset(
+    [
+        "dialogue.direct_inbound_debug",
+        "dialogue.reply_when_available",
+        "dialogue.inbound_merge_enabled",
+        "dialogue.group_attention_deferred",
+        "dialogue.rest_may_skip",
+        "dialogue.private_may_stay_silent",
+        "dialogue.group_mention_requires_reply",
+        "dialogue.group_reply_delivery_enabled",
+        "dialogue.group_turn_budget",
+        "onebot_defer_enabled",
+    ]
+)
+_SOURCES = frozenset(
+    ["global", "session", "instance", "window", "connector", "default", "fallback"]
+)
+_AT = ("platform_has_at", "platform_at_self", "mentions_actor", "directed")
+_CHANNELS = frozenset(["onebot", "qqbot", "qq", "wechat", "bilibili", "stage", "desktop", "web"])
+
+
+def _id(value: object, prefix: str) -> str | None:
+    return (
+        value if isinstance(value, str) and re.fullmatch(prefix + r"_[a-f0-9]{24}", value) else None
+    )
+
+
+def _digest(*parts: str) -> str:
+    return "in_" + hashlib.sha256(b"\0".join(p.encode() for p in parts)).hexdigest()[:40]
+
+
+def event_diagnostic_id(scope: str, event_id: str) -> str:
+    return _digest("event", scope, event_id)
+
+
+def _phase(status: str, reason: str, moment: datetime, **details: Any) -> dict[str, Any]:
+    phase: dict[str, Any] = {
+        "at": moment.astimezone(UTC).isoformat(),
+        "status": status if status in STATUSES else "unknown",
+        "reason": reason if reason in REASONS else "unknown",
+    }
+    for key in (*_AT, "hard_rule"):
+        if type(details.get(key)) is bool:
+            phase[key] = details[key]
+    for key in ("parts_sent", "parts_total"):
+        n = details.get(key)
+        if type(n) is int and 0 <= n <= 10_000:
+            phase[key] = n
+    for entry in (details.get("settings") or [])[:10]:
+        if (
+            isinstance(entry, dict)
+            and entry.get("key") in _SETTING_KEYS
+            and entry.get("source") in _SOURCES
+            and (
+                type(entry.get("value")) is bool
+                or (
+                    entry["key"] == "dialogue.group_turn_budget"
+                    and type(entry.get("value")) is int
+                    and 0 <= entry["value"] <= 1000
+                )
+            )
+        ):
+            phase.setdefault("settings", []).append(
+                {k: entry[k] for k in ("key", "source", "value")}
+            )
+    if turn := _id(details.get("turn_id"), "turn"):
+        phase["turn_id"] = turn
+    due = details.get("next_check_at")
+    if status == "waiting" and isinstance(due, datetime) and due.tzinfo is not None:
+        phase["next_check_at"] = due.astimezone(UTC).isoformat()
+    return phase
+
+
+async def publish_inbound(
+    *,
+    scope: str = "",
+    event_id: str = "",
+    channel: str,
+    is_group: bool | None,
+    message_ids: tuple[str, ...] = (),
+    status: str,
+    reason: str,
+    observed_at: datetime | None = None,
+    ticket_id: str | None = None,
+    defer_id: str | None = None,
+    pending_id: str | None = None,
+    asr_id: str | None = None,
+    **details: Any,
+) -> None:
+    """After the business commit only. An unavailable diagnostics store cannot undo delivery."""
+    moment = observed_at or utcnow()
+    try:
+        async with asyncio.timeout(1.5), independent_session_scope() as session:
+            await _write(
+                session,
+                scope,
+                event_id,
+                message_ids,
+                channel,
+                is_group,
+                ticket_id,
+                defer_id,
+                pending_id,
+                asr_id,
+                _phase(status, reason, moment, **details),
+                moment,
+            )
+    except Exception as exc:
+        logger.warning("入站诊断未保存（%s）", type(exc).__name__)
+
+
+async def _write(
+    session: AsyncSession,
+    scope: str,
+    event_id: str,
+    source_ids: tuple[str, ...],
+    channel: str,
+    is_group: bool | None,
+    ticket: str | None,
+    deferred: str | None,
+    pending: str | None,
+    asr: str | None,
+    phase: dict[str, Any],
+    moment: datetime,
+) -> None:
+    cap = log_buffer_stats().capacity
+    ids = list(dict.fromkeys(i for i in source_ids if _id(i, "msg")))[-cap:]
+    event_key = event_diagnostic_id(scope, event_id) if scope and event_id else None
+    if not ids and not event_key:
+        return
+    # The cap, source-to-event binding and per-message history are one short transaction.
+    # No prompt/model/platform work happens under this lock.
+    await session.execute(text("SELECT pg_advisory_xact_lock(710238175290)"))
+    rows = list(
+        await session.scalars(
+            select(InboundDiagnostic).where(
+                or_(InboundDiagnostic.id == event_key, InboundDiagnostic.message_id.in_(ids))
+            )
+        )
+    )
+    by_msg = {r.message_id: r for r in rows if r.message_id}
+    by_event = next((r for r in rows if r.id == event_key), None)
+    targets: list[str | None] = list(ids) if ids else [None]
+    for i, msg in enumerate(targets):
+        last = i == len(targets) - 1
+        row = by_msg.get(msg) if msg else by_event
+        if (
+            row is not None
+            and msg
+            and last
+            and event_key
+            and row.id == _digest("local", msg)
+            and (by_event is None or by_event.message_id is None)
+        ):
+            # The worker can finish after the business commit but before this
+            # initial intake observation. Promote the *local-only* alias to the
+            # canonical raw-log link; never merge two independently bound events.
+            if by_event is not None:
+                row.phases = [*row.phases, *by_event.phases]
+                row.updated_at = max(row.updated_at, by_event.updated_at)
+                await session.delete(by_event)
+                await session.flush()  # free canonical PK before promotion
+            row.id = event_key
+        if row is None and last and by_event and by_event.message_id in (None, msg):
+            row = by_event
+        if row is None:
+            key = (
+                event_key
+                if last and event_key and by_event is None
+                else _digest("local", msg or "")
+            )
+            row = InboundDiagnostic(
+                id=key,
+                channel=channel if channel in _CHANNELS else "other",
+                is_group=is_group,
+                message_id=msg,
+                phases=[],
+                updated_at=moment,
+            )
+            session.add(row)
+        elif msg and not row.message_id:
+            row.message_id = msg
+        previous = list(row.phases)
+        incoming = dict(phase)
+        # @ evidence belongs to the individual source, never copy the last sender's to a batch.
+        if not last:
+            for name in _AT:
+                incoming.pop(name, None)
+        phases = sorted([*previous, incoming], key=lambda item: item["at"])
+        evidence: dict[str, bool] = {}
+        history: list[dict[str, Any]] = []
+        for item in phases:
+            evidence.update({k: item[k] for k in _AT if k in item})
+            item = {**evidence, **item}
+            if history and {k: v for k, v in item.items() if k != "at"} == {
+                k: v for k, v in history[-1].items() if k != "at"
+            }:
+                continue
+            history.append(item)
+        row.phases = history[-(HISTORY_LIMIT + 1) :]
+        if moment >= row.updated_at:
+            row.updated_at = moment
+            if ticket and _id(ticket, "atk"):
+                row.ticket_id = ticket
+            if _id(deferred, "dfr_turn"):
+                row.defer_id = deferred
+            if _id(pending, "op"):
+                row.pending_id = pending
+            if _id(asr, "asr"):
+                row.asr_id = asr
+    await session.flush()
+    trim = (
+        select(InboundDiagnostic.id)
+        .order_by(InboundDiagnostic.updated_at.desc(), InboundDiagnostic.id.desc())
+        .offset(cap)
+    )
+    await session.execute(delete(InboundDiagnostic).where(InboundDiagnostic.id.in_(trim)))
+
+
+def _label(phase: dict[str, Any]) -> dict[str, Any]:
+    return {**phase, "reason_label": REASONS.get(phase["reason"], REASONS["unknown"])}
+
+
+async def _part_receipts(
+    session: AsyncSession, rows: list[InboundDiagnostic]
+) -> dict[str, tuple[int, bool, datetime]]:
+    """Only inspect exact deterministic segment keys for known, bounded incomplete plans."""
+    keys: dict[str, str] = {}
+    for row in rows:
+        current = row.phases[-1]
+        turn, total = current.get("turn_id"), current.get("parts_total")
+        if (
+            current["status"] in {"send_failed", "delivery_unknown"}
+            and turn
+            and isinstance(total, int)
+            and 0 < total <= 32
+        ):
+            for ordinal in range(1, total + 1):
+                keys[f"plan_{turn}:{ordinal}"] = turn
+    if not keys:
+        return {}
+    found = (
+        await session.execute(
+            select(
+                IdempotencyKey.key,
+                DeliveryReceiptRow.state,
+                DeliveryReceiptRow.observed_at,
+            )
+            .join(Operation, Operation.id == IdempotencyKey.result_ref)
+            .join(DeliveryReceiptRow, DeliveryReceiptRow.operation_id == Operation.id)
+            .where(
+                IdempotencyKey.scope == "delivery_part",
+                IdempotencyKey.key.in_(keys),
+                Operation.kind == "delivery",
+                or_(
+                    (Operation.state == "succeeded")
+                    & DeliveryReceiptRow.state.in_(["sent", "delivered"]),
+                    (Operation.state == "failed")
+                    & DeliveryReceiptRow.state.in_(["failed", "unsupported"]),
+                ),
+            )
+            .distinct(IdempotencyKey.key)
+            .order_by(IdempotencyKey.key, DeliveryReceiptRow.observed_at.desc())
+        )
+    ).all()
+    result: dict[str, tuple[int, bool, datetime]] = {}
+    for key, state, observed in found:
+        turn = keys[key]
+        count, failed, latest = result.get(turn, (0, False, observed))
+        result[turn] = (
+            count + int(state in {"sent", "delivered"}),
+            failed or state in {"failed", "unsupported"},
+            max(latest, observed),
+        )
+    return result
+
+
+async def recent_inbound(
+    session: AsyncSession, limit: int, *, entry_id: str | None = None
+) -> dict[str, Any]:
+    query = select(InboundDiagnostic)
+    if entry_id:
+        query = query.where(InboundDiagnostic.id == entry_id)
+    rows = list(
+        await session.scalars(
+            query.order_by(InboundDiagnostic.updated_at.desc(), InboundDiagnostic.id.desc()).limit(
+                limit
+            )
+        )
+    )
+    if not rows:
+        return dict(items=[], capacity=log_buffer_stats().capacity, history_limit=HISTORY_LIMIT)
+    tickets = {
+        t.id: t
+        for t in (
+            await session.execute(
+                select(
+                    AttentionTicketRow.id,
+                    AttentionTicketRow.state,
+                    AttentionTicketRow.due_at,
+                    (AttentionTicketRow.last_error == "no_visible_messages").label("withdrawn"),
+                    AttentionTicketRow.last_error.is_not(None).label("errored"),
+                    AttentionTicketRow.updated_at,
+                ).where(AttentionTicketRow.id.in_([r.ticket_id for r in rows if r.ticket_id]))
+            )
+        ).all()
+    }
+    defers = {
+        d.id: d
+        for d in (
+            await session.execute(
+                select(
+                    DeferredReply.id,
+                    DeferredReply.state,
+                    DeferredReply.delivery_target["window_ref"]
+                    .as_string()
+                    .is_not(None)
+                    .label("external"),
+                    DeferredReply.updated_at,
+                    DeferredReply.fallback_used,
+                    DeferredReply.delivered_turn_id,
+                ).where(DeferredReply.id.in_([r.defer_id for r in rows if r.defer_id]))
+            )
+        ).all()
+    }
+    pending = {
+        op.id: op
+        for op in (
+            await session.execute(
+                select(
+                    Operation.id,
+                    Operation.state,
+                    Operation.updated_at,
+                ).where(
+                    Operation.kind == "delivery.pending",
+                    Operation.id.in_([r.pending_id for r in rows if r.pending_id]),
+                )
+            )
+        ).all()
+    }
+    asr_ids = [r.asr_id for r in rows if r.asr_id and r.phases[-1]["reason"] == "asr_queued"]
+    jobs = (
+        {
+            j.id: j
+            for j in (
+                await session.execute(
+                    select(AsrJob.id, AsrJob.state, AsrJob.updated_at).where(AsrJob.id.in_(asr_ids))
+                )
+            ).all()
+        }
+        if asr_ids
+        else {}
+    )
+    receipts = await _part_receipts(session, rows)
+    items = []
+    for row in rows:
+        phases = list(row.phases)
+        current = phases[-1]
+        history = phases[:-1]
+        overlay: dict[str, Any] | None = None
+        ticket = tickets.get(row.ticket_id) if row.ticket_id else None
+        defer = defers.get(row.defer_id) if row.defer_id else None
+        op = pending.get(row.pending_id) if row.pending_id else None
+        turn = current.get("turn_id")
+        if (
+            op
+            and current["reason"] == "generation_timeout_pending_delivery"
+            and op.state in {"succeeded", "failed"}
+        ):
+            overlay = _phase(
+                "delivered" if op.state == "succeeded" else "send_failed",
+                "delivery_confirmed" if op.state == "succeeded" else "pending_delivery_failed",
+                op.updated_at,
+                turn_id=turn,
+            )
+        elif turn in receipts and current.get("parts_total"):
+            total = current["parts_total"]
+            confirmed, failed, at = receipts[turn]
+            if confirmed == total:
+                overlay = _phase(
+                    "delivered",
+                    "delivery_confirmed",
+                    at,
+                    turn_id=turn,
+                    parts_sent=confirmed,
+                    parts_total=total,
+                )
+            elif failed and current["status"] == "delivery_unknown":
+                overlay = _phase(
+                    "send_failed",
+                    "delivery_partial" if confirmed else "delivery_not_confirmed",
+                    at,
+                    turn_id=turn,
+                    parts_sent=confirmed,
+                    parts_total=total,
+                )
+            elif confirmed > current.get("parts_sent", 0):
+                overlay = _phase(
+                    "delivery_unknown",
+                    "delivery_partial",
+                    at,
+                    turn_id=turn,
+                    parts_sent=confirmed,
+                    parts_total=total,
+                )
+        job = jobs.get(row.asr_id) if row.asr_id else None
+        if job:
+            transition = {
+                "no_speech": ("rule_skip", "asr_no_speech"),
+                "unintelligible": ("processing_failed", "asr_no_speech"),
+                "expired": ("processing_failed", "asr_expired"),
+                "cancelled": ("rule_skip", "cancelled"),
+                "unknown": ("unknown", "asr_unknown"),
+                "failed": ("processing_failed", "asr_failed"),
+                "running": ("processing", "asr_processing"),
+            }.get(job.state)
+            if transition:
+                overlay = _phase(*transition, job.updated_at)
+        if not overlay and current["status"] == "waiting" and defer:
+            if defer.state == "delivered":
+                overlay = _phase(
+                    "delivered" if defer.external else "delivery_unknown",
+                    ("delivery_confirmed" if defer.external else "delivery_uncertain"),
+                    defer.updated_at,
+                    turn_id=defer.delivered_turn_id,
+                )
+            elif defer.state == "failed":
+                overlay = _phase("delivery_unknown", "defer_failed", defer.updated_at)
+            elif defer.state == "cancelled":
+                overlay = _phase("rule_skip", "defer_cancelled", defer.updated_at)
+            elif defer.state == "claimed":
+                overlay = _phase("processing", "inbound_processing", defer.updated_at)
+        elif (
+            not overlay
+            and current["status"] == "waiting"
+            and ticket
+            and current["reason"]
+            not in {"generation_timeout_pending_delivery", "asr_queued", "model_deferred"}
+        ):
+            if ticket.state == "pending":
+                current = {**current, "next_check_at": ticket.due_at.astimezone(UTC).isoformat()}
+            elif ticket.state == "claimed":
+                overlay = _phase("processing", "ticket_claimed", ticket.updated_at)
+            elif ticket.state == "cancelled":
+                # A cancelled lease may have been merged, not actually dropped.
+                reason = "ticket_cancelled" if ticket.withdrawn else "ticket_closed"
+                overlay = _phase(
+                    "rule_skip" if reason == "ticket_cancelled" else "unknown",
+                    reason,
+                    ticket.updated_at,
+                )
+            else:
+                overlay = _phase("unknown", "ticket_closed", ticket.updated_at)
+        elif (
+            not overlay
+            and ticket
+            and ticket.state == "pending"
+            and ticket.errored
+            and current["status"] in {"delivery_unknown", "send_failed", "processing_failed"}
+        ):
+            overlay = _phase(
+                "waiting", "ticket_retry", ticket.updated_at, next_check_at=ticket.due_at
+            )
+        if overlay:
+            history = [*history, current][-HISTORY_LIMIT:]
+            current = {**{k: current[k] for k in _AT if k in current}, **overlay}
+        items.append(
+            dict(
+                id=row.id,
+                channel=row.channel,
+                is_group=row.is_group,
+                current=_label(current),
+                history=[_label(p) for p in history],
+            )
+        )
+    return dict(items=items, capacity=log_buffer_stats().capacity, history_limit=HISTORY_LIMIT)

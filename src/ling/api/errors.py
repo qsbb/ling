@@ -8,27 +8,8 @@ from __future__ import annotations
 from fastapi import Request
 from fastapi.responses import JSONResponse
 
+from ling.contracts.errors import LingError as LingError
 from ling.contracts.v1 import ErrorBody, ErrorCode, ErrorResponse
-
-
-class LingError(Exception):
-    def __init__(
-        self,
-        code: ErrorCode,
-        message: str,
-        *,
-        status_code: int = 400,
-        retriable: bool = False,
-        detail: str | None = None,
-        field: str | None = None,
-    ) -> None:
-        super().__init__(message)
-        self.code = code
-        self.message = message
-        self.status_code = status_code
-        self.retriable = retriable
-        self.detail = detail
-        self.field = field
 
 
 def error_response(

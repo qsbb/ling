@@ -110,7 +110,10 @@ def inputs(tmp_path, monkeypatch):
             anti_prompt_leak=True,
         ),
     )
-    window = SimpleNamespace(id=WINDOW, visibility="subject_private", channel="qqbot")
+    window = SimpleNamespace(
+        id=WINDOW, visibility="subject_private", channel="qqbot",
+        actor_id=ACTOR, subject_id=SUBJECT, archived=False,
+    )
 
     async def read_persona(*args, **kwargs):
         return data.persona
@@ -310,6 +313,18 @@ def test_coalescer_orders_lanes_and_omits_empty_tiers():
     dynamic_only, absent_hash = coalesce_system_contributions([contribution("world", "下雨了")])
     assert [m.key for m in dynamic_only] == ["system_dynamic"]
     assert absent_hash == ""
+
+
+async def test_optional_profile_failure_keeps_private_relationship_boundaries(inputs, monkeypatch):
+    from ling.domains.identity import profile
+
+    unavailable = AsyncMock(side_effect=RuntimeError("profile query unavailable"))
+    monkeypatch.setattr(profile, "private_profile_facts", unavailable)
+    _, dynamic = _system_texts(await inputs.compile())
+
+    unavailable.assert_awaited_once()
+    assert "认识这个人" in dynamic and RELATIONSHIP_BOUNDARY in dynamic
+    assert "私聊名片" not in dynamic
 
 
 async def test_ph_c2_effective_living_state_replaces_affect_and_preserves_lane_audit(inputs):

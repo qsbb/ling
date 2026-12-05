@@ -50,7 +50,7 @@ def post_turn(inputs):
     return post
 
 
-async def test_self_canon_is_written_and_compiled_with_audience_and_agenda(inputs, post_turn, monkeypatch):
+async def test_self_canon_is_written_and_compiled_without_ungranted_agenda(inputs, post_turn, monkeypatch):
     private = "我中午吃了拉面"
     public = "我比较喜欢喝拿铁"
     assert private not in _prompt(await inputs.compile())
@@ -66,7 +66,9 @@ async def test_self_canon_is_written_and_compiled_with_audience_and_agenda(input
     assert any(c.lane == "self_state" and private in c.text for c in compiled.contributions)
     dm_prompt = _prompt(compiled)
     assert private in dm_prompt and public in dm_prompt
-    assert "日程对账提醒" in dm_prompt and "餐食内容冲突" in dm_prompt
+    # Even a legacy producer cannot smuggle a private calendar row through a summary.
+    assert "日程对账提醒" not in dm_prompt and "餐食内容冲突" not in dm_prompt
+    assert agenda.text not in dm_prompt and "agenda" not in compiled.meta["self_view_sources"]
     assert "咖喱饭" not in dm_prompt
 
     async def compile_for(subject_id, *, is_group):
@@ -87,7 +89,7 @@ async def test_self_canon_is_written_and_compiled_with_audience_and_agenda(input
 
     group_prompt = await compile_for(SUBJECT, is_group=True)
     assert public in group_prompt and private not in group_prompt
-    assert "日程对账提醒" not in group_prompt
+    assert "日程对账提醒" not in group_prompt and agenda.text not in group_prompt
     other_prompt = await compile_for("another-subject", is_group=False)
     assert public in other_prompt and private not in other_prompt
 

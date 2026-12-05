@@ -513,11 +513,28 @@ class ModelErrorKind(StrEnum):
 class ModelError(Exception):
     """provider 失败的确定性分类，内核据此给用户可执行的提示。"""
 
-    def __init__(self, kind: ModelErrorKind, message: str, retriable: bool = True) -> None:
+    def __init__(
+        self,
+        kind: ModelErrorKind,
+        message: str,
+        retriable: bool = True,
+        *,
+        http_status: int | None = None,
+    ) -> None:
         super().__init__(message)
         self.kind = kind
         self.message = message
         self.retriable = retriable
+        self.http_status = http_status
+
+
+class ModelNotFoundError(ModelError):
+    """The provider explicitly rejected the model ID (not merely an HTTP 404)."""
+
+    safe_detail = "供应商找不到该模型，请检查模型 ID 和访问权限"
+
+    def __init__(self) -> None:
+        super().__init__(ModelErrorKind.error, self.safe_detail, retriable=False)
 
 
 @dataclass(frozen=True)
@@ -664,6 +681,8 @@ class ProbeResult:
     detail: str
     latency_ms: int | None = None
     models: list[str] = field(default_factory=list)
+    # Keep ok=False for clients expecting a bool; no visible output is not a rejection.
+    inconclusive: bool = False
 
 
 @dataclass

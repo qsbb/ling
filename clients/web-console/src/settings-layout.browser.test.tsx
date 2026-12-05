@@ -104,6 +104,7 @@ async function openSettings(
   path: string,
   viewport: { width: number; height: number },
   waitFor: string, // CSS 选择器
+  extraApi?: (path: string) => unknown,
 ): Promise<Page> {
   if (!browser || launchError) throw new Error(launchError ?? '浏览器未启动');
   const context = await browser.newContext({ viewport, reducedMotion: 'reduce' });
@@ -114,6 +115,8 @@ async function openSettings(
     const url = new URL(route.request().url());
     const p = url.pathname;
     if (!p.startsWith('/v1/')) return route.continue();
+    const extra = extraApi?.(p);
+    if (extra !== undefined) return route.fulfill(json(extra));
     if (p === '/v1/auth/me') {
       return route.fulfill(
         json({
@@ -316,5 +319,49 @@ describe('权限页：一条权限 = 一行', () => {
     // 触控下限 44×44（量不到按钮就是真 bug，不能当成 0 蒙混过去）
     expect(info.h).toBeGreaterThanOrEqual(44);
     expect(info.w).toBeGreaterThanOrEqual(44);
+  }, TIMEOUT);
+});
+
+describe('模型设置 · 单模型测试', () => {
+  it('从供应商卡片打开抽屉，同一模型按每次证据区分未判定、可用和不可用', async (ctx) => {
+    if (skip(ctx)) return;
+    const model = 'hy4flash-free';
+    const provider = { provider_id: 'fixture', kind: 'openai_compatible', capabilities: ['chat'],
+      base_url: 'https://stub.invalid/v1', enabled: true, has_secret: true, secret_last4: 'test',
+      secret_fingerprint: '', extra: {}, models: [{ model_id: model, enabled: true, note: '' }],
+      timeout_seconds: 30, max_output_tokens: null, daily_token_limit: null };
+    const page = await openSettings('/settings/model', { width: 1280, height: 900 }, '.ms-prov-card', (p) => {
+      if (p === '/v1/settings/config') return { revision: 1, providers: [provider], profiles: [],
+        revisions: [], known_kinds: [provider.kind], known_profiles: [], test_mode: true, log_access_denials: true };
+      if (p === '/v1/settings/resolve') return { profile_resolutions: [], slots: [] };
+      return undefined;
+    });
+    await page.getByRole('button', { name: /fixture/ }).click();
+    const button = page.getByRole('button', { name: `测试模型 ${model}` });
+    const responseCases = [
+      ['inconclusive', false, '本次探测达到输出上限，未收到可见文本', '未能判定 · 本次探测达到输出上限，未收到可见文本'],
+      ['inconclusive', false, '供应商限流（HTTP 429），可稍后手动重试', '未能判定 · 供应商限流（HTTP 429），可稍后手动重试'],
+      ['inconclusive', false, '供应商服务暂时异常（HTTP 503），可稍后手动重试', '未能判定 · 供应商服务暂时异常（HTTP 503），可稍后手动重试'],
+      ['inconclusive', false, '模型探测超时，可稍后手动重试', '未能判定 · 模型探测超时，可稍后手动重试'],
+      ['inconclusive', false, '未能连接供应商或连接中断，可稍后手动重试', '未能判定 · 未能连接供应商或连接中断，可稍后手动重试'],
+      ['available', true, '模型已返回文本', '可用 · 125 毫秒'],
+      ['unavailable', false, '鉴权失败', '不可用 · 鉴权失败'],
+    ] as const;
+    const calls: unknown[] = [];
+    await page.route('**/v1/settings/providers/fixture/model-probe', (route) => {
+      const next = responseCases[calls.length];
+      if (!next) throw new Error('单次点击不应自动重试');
+      const [status, ok, detail] = next;
+      calls.push([route.request().method(), route.request().postDataJSON()]);
+      return route.fulfill(json({ model_id: model, provider_id: 'fixture', status, ok, detail, latency_ms: 125, models: [] }));
+    });
+    for (const [status, , , label] of responseCases) {
+      await button.click();
+      const row = page.locator(`.ms-model__probe-result--${status}`).filter({ hasText: label });
+      await row.waitFor();
+      expect(await row.textContent()).toBe(label);
+      expect(await page.locator('.ms-model__probe-result').count()).toBe(1);
+    }
+    expect(calls).toEqual(responseCases.map(() => ['POST', { model_id: model }]));
   }, TIMEOUT);
 });

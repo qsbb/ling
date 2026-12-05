@@ -147,18 +147,13 @@ export function modelProbeLabel(
   return '测试';
 }
 
-/**
- * 单模型探测的结果分成两件事来说：
- *
- * - HTTP 200 但 `ok:false`（provider 拒答、缺音色、模型不存在）**是失败**，
- *   不是"连上了"；
- * - `latency_ms` 为 0 且失败时不该显示"0 毫秒"，那是占位值不是测量值。
- */
-export function describeModelProbe(result: ProbeResult): { text: string; ok: boolean } {
-  const text = result.ok
+/** 旧服务端只有 ok；新服务端能区分明确失败和这次探测未能证实。 */
+export function describeModelProbe(result: ProbeResult) {
+  const status = result.status ?? (result.ok ? 'available' : 'unavailable');
+  const text = status === 'available'
     ? `可用${result.latency_ms > 0 ? ` · ${result.latency_ms} 毫秒` : ''}`
-    : `不可用 · ${result.detail}`;
-  return { text, ok: result.ok };
+    : `${status === 'inconclusive' ? '未能判定' : '不可用'} · ${result.detail}`;
+  return { text, status };
 }
 
 function newModelError(models: ProviderModel[], modelId: string): string {
@@ -905,7 +900,7 @@ export function ProvidersPanel({
                 {(selected.models ?? []).map((model) => {
                   const bound = rolesForModel(resolutions, selected.provider_id, model.model_id);
                   const modelProbeKey = `${selected.provider_id}/${model.model_id}`;
-                  const modelProbe = modelProbes[modelProbeKey];
+                  const modelProbe = modelProbes[modelProbeKey] && describeModelProbe(modelProbes[modelProbeKey]);
                   /*
                    * 单模型探测与目录探测**分开判**：这里不引用 `canProbe`
                    * （它带的是 `probeUnsupported`——嵌入/重排没有目录端点，
@@ -973,11 +968,11 @@ export function ProvidersPanel({
                       </button>
                       {modelProbe ? (
                         <p
-                          className={`ms-model__probe-result${describeModelProbe(modelProbe).ok ? ' ms-model__probe-result--ok' : ' ms-model__probe-result--error'}`}
+                          className={`ms-model__probe-result ms-model__probe-result--${modelProbe.status}`}
                           role="status"
                           data-testid={`model-probe-${model.model_id}`}
                         >
-                          {describeModelProbe(modelProbe).text}
+                          {modelProbe.text}
                         </p>
                       ) : null}
                     </div>

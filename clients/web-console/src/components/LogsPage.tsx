@@ -41,11 +41,13 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { api } from '../api';
+import { copyPlainText } from '../clipboard';
 import { explainError, type ExplainedError } from '../errors';
 import { emotionLabel } from '../stickerEmotions';
 import type { LogEntry, LogKind, LogLevel, LogQuery, LogsResponse } from '../types';
 import { AlertIcon, RefreshIcon, SettingsIcon } from './Icons';
 import { TurnTelemetryPanel } from './TurnTelemetryPanel';
+import { InboundMessageStatus } from './InboundMessageStatus';
 import { GroupDecisionBadges } from './GroupDecisionBadges';
 import { crossGroupCountFromLogEntry, decisionFromLogEntry } from '../groupCulture';
 import '../logs.css';
@@ -610,6 +612,7 @@ export interface LogsHeaderProps {
   counts: string;
   /** 当前分类说明（见 `describeKindFilter`）。 */
   kindHint: string;
+  subtitle?: string;
   /** 右上角的操作（日志设置按钮 + 面板）。不传就不渲染——单独测页头时不必造控件。 */
   settings?: ReactNode;
 }
@@ -624,13 +627,13 @@ export interface LogsHeaderProps {
  * 布局用 `grid` 而不是沿用 `page__head` 的 flex：窄屏时 `page__head` 会转成
  * 纵向排列，设置按钮就会掉到标题下面去；这里要的是**任何宽度都在右上角**。
  */
-export function LogsHeader({ counts, kindHint, settings }: LogsHeaderProps) {
+export function LogsHeader({ counts, kindHint, settings, subtitle }: LogsHeaderProps) {
   return (
     <div className="page__head logs__head" data-testid="logs-head">
       <h1 className="page__title logs__title">日志</h1>
       <div className="logs__head-main">
         <p className="page__subtitle">
-          每次最多 {LOG_LIMIT} 条，按时间正序排列，最新的在最下面，每 {LOG_POLL_MS / 1000} 秒自动刷新。
+          {subtitle ?? `每次最多 ${LOG_LIMIT} 条，按时间正序排列，最新的在最下面，每 ${LOG_POLL_MS / 1000} 秒自动刷新。`}
         </p>
         <p className="logs__kind-hint" data-testid="logs-kind-hint">
           {kindHint}
@@ -919,6 +922,7 @@ export interface LogsListProps {
   kind?: LogKindFilter;
   /** 点击展开区「按此 trace 筛选」时触发：直接串联同一条链路的全部日志。 */
   onFilterTrace?: (traceId: string) => void;
+  onOpenInbound?: (entryId: string) => void;
 }
 
 /** 生成可复制的单条排查摘要（已脱敏，不含任何未脱敏原文）。 */
@@ -953,19 +957,23 @@ export function LogsList({
   showMillis = true,
   kind,
   onFilterTrace,
+  onOpenInbound,
 }: LogsListProps) {
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [copyResult, setCopyResult] = useState<{ key: string; ok: boolean } | null>(null);
+  const copyAttempt = useRef(0);
   const occurrences = new Map<string, number>();
   const lightByTurn = useMemo(() => lightInteractionsByTurn(items), [items]);
 
-  const copyEntry = (rowKey: string, entry: LogEntry) => {
-    if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) return;
-    void navigator.clipboard.writeText(formatEntryForCopy(entry)).then(() => {
-      setCopiedKey(rowKey);
-      window.setTimeout(() => {
-        setCopiedKey((current) => (current === rowKey ? null : current));
-      }, 1600);
-    });
+  useEffect(() => {
+    if (!copyResult?.ok) return;
+    const timer = window.setTimeout(() => setCopyResult(null), 1600);
+    return () => window.clearTimeout(timer);
+  }, [copyResult]);
+
+  const copyEntry = async (key: string, entry: LogEntry) => {
+    const attempt = ++copyAttempt.current;
+    const ok = await copyPlainText(formatEntryForCopy(entry));
+    if (attempt === copyAttempt.current) setCopyResult({ key, ok });
   };
 
   return (
@@ -983,6 +991,7 @@ export function LogsList({
         const rowKey = `${identity}:${occurrence}`;
         const attrs = entry.attributes;
         const inbound = entry.event_name === 'inbound_received' ? attrs?.attributes as Record<string, unknown> | undefined : undefined;
+        const inboundId = inbound?.inbound_diagnostic_id;
         const light = rowLightInteractions(entry, lightByTurn);
         const lightText = light.length > 0 ? formatLightInteractions(light) : null;
         const blankMessage = !parts.message.trim();
@@ -1030,10 +1039,13 @@ export function LogsList({
                   <button
                     type="button"
                     className="button button--small button--ghost"
-                    onClick={() => copyEntry(rowKey, entry)}
+                    onClick={() => void copyEntry(rowKey, entry)}
                   >
-                    {copiedKey === rowKey ? '已复制' : '复制本条'}
+                    复制本条
                   </button>
+                  <span role="status">
+                    {copyResult?.key === rowKey && (copyResult.ok ? '已复制' : '复制失败，请手动复制下方摘要。')}
+                  </span>
                   {entry.trace_id && onFilterTrace ? (
                     <button
                       type="button"
@@ -1044,7 +1056,19 @@ export function LogsList({
                       按此 trace 筛选
                     </button>
                   ) : null}
+                  {onOpenInbound && typeof inboundId === 'string' && /^in_[a-f0-9]{40}$/.test(inboundId) ? (
+                    <button
+                      type="button"
+                      className="button button--small button--ghost"
+                      onClick={() => onOpenInbound(inboundId)}
+                    >
+                      这条消息的处理状态
+                    </button>
+                  ) : null}
                 </div>
+                {copyResult?.key === rowKey && !copyResult.ok && (
+                  <textarea aria-label="本条日志摘要" readOnly value={formatEntryForCopy(entry)} />
+                )}
                 <dl>
                   <dt>时间</dt><dd>{formatLogTimestampFull(entry.timestamp)}</dd>
                   <dt>来源</dt><dd>{entry.logger}</dd>
@@ -1101,6 +1125,8 @@ export function LogsPage() {
   //（"关掉后状态保持"就是这么来的，不需要额外存一份）。
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [telemetryOpen, setTelemetryOpen] = useState(false);
+  const [showInbound, setShowInbound] = useState(false);
+  const [inboundEntryId, setInboundEntryId] = useState<string>();
   const [awayFromBottom, setAwayFromBottom] = useState(false);
   const [view, setView] = useState<LogsView>({ status: 'loading' });
   const [refreshNonce, setRefreshNonce] = useState(0);
@@ -1142,7 +1168,7 @@ export function LogsPage() {
   );
 
   useEffect(() => {
-    if (paused) return;
+    if (paused || showInbound) return;
     const stop = startLogPolling({
       fetchOnce,
       isPaused: () => pausedRef.current,
@@ -1150,7 +1176,7 @@ export function LogsPage() {
       onError: (error) => setView({ status: 'error', error: logsErrorCopy(error) }),
     });
     return stop;
-  }, [fetchOnce, paused, refreshNonce]);
+  }, [fetchOnce, paused, refreshNonce, showInbound]);
 
   // 换筛选条件或点刷新时回到「正在读取」：否则旧级别/旧分类的内容会留在屏幕上，
   // 让人以为那就是新的筛选结果。
@@ -1225,9 +1251,12 @@ export function LogsPage() {
   return (
     <div className="page logs-page" data-testid="logs-page">
       <LogsHeader
-        counts={counts}
-        kindHint={describeKindFilter(kind)}
-        settings={
+        counts={showInbound ? '' : counts}
+        kindHint={showInbound ? '展开消息查看原因、回执和先前阶段。' : describeKindFilter(kind)}
+        subtitle={showInbound
+          ? inboundEntryId ? '正在查看关联的那条消息。' : '每条消息只显示一个当前状态，最新更新的排在最上面。'
+          : undefined}
+        settings={showInbound ? undefined : (
           <div className="logs__head-controls">
             <span
               className={`logs__live-pill${paused ? ' logs__live-pill--paused' : ''}`}
@@ -1253,9 +1282,28 @@ export function LogsPage() {
               onReset={() => setSettings(DEFAULT_LOG_SETTINGS)}
             />
           </div>
-        }
+        )}
       />
 
+      <div className="logs__trace-views" role="group" aria-label="日志视图">
+        <button type="button" className="button button--small button--ghost" aria-pressed={!showInbound} onClick={() => setShowInbound(false)}>
+          运行日志
+        </button>
+        <button type="button" className="button button--small button--ghost" aria-pressed={showInbound} onClick={() => {
+          setInboundEntryId(undefined);
+          setShowInbound(true);
+        }}>
+          消息处理状态
+        </button>
+      </div>
+
+      {showInbound ? (
+        <InboundMessageStatus
+          key={inboundEntryId ?? 'recent'}
+          entryId={inboundEntryId}
+          onClearSelection={() => setInboundEntryId(undefined)}
+        />
+      ) : <>
       {telemetryOpen ? (
         <div className="logs__telemetry-drawer" data-testid="logs-telemetry-drawer">
           <TurnTelemetryPanel />
@@ -1353,6 +1401,10 @@ export function LogsPage() {
               showLogger={settings.showLogger}
               showMillis={settings.showMillis}
               onFilterTrace={filterByTrace}
+              onOpenInbound={(id) => {
+                setInboundEntryId(id);
+                setShowInbound(true);
+              }}
             />
           )}
         </div>
@@ -1371,6 +1423,7 @@ export function LogsPage() {
       <p className="logs__boundary logs__boundary--footer" data-testid="logs-boundary">
         仅本进程内存环形缓冲（写满覆盖，长历史请看容器日志采集）· 凭据类内容已在服务端脱敏为 [REDACTED]，界面不做还原。
       </p>
+      </>}
     </div>
   );
 }

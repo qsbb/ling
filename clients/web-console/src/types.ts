@@ -726,6 +726,7 @@ export interface LifePolicy {
 }
 
 export interface DialoguePolicy {
+  direct_inbound_debug?: boolean;
   group_turn_budget: number;
   proactive_daily_limit: number;
   quiet_start_minute: number;
@@ -1156,6 +1157,8 @@ export interface SecretStatus {
 export interface ProbeResult {
   /** 单模型探测时后端会回填被测模型；目录探测没有这一项。 */
   model_id?: string;
+  /** 单模型探测；旧服务端和目录探测没有 status。ok 仅表示已证实可用。 */
+  status?: 'available' | 'inconclusive' | 'unavailable';
   provider_id: string;
   ok: boolean;
   detail: string;
@@ -2086,6 +2089,14 @@ export interface DashboardResponse {
   };
 }
 
+/** Only an explicitly requested scope may omit the other section group. */
+export type DashboardScope = 'core' | 'details';
+export type DashboardPayload = Omit<DashboardResponse, 'sections'> & {
+  scope?: DashboardScope;
+  sections: Partial<DashboardResponse['sections']>;
+};
+
+
 /* ------------------------------------------------------------ 运行日志 */
 
 /**
@@ -2145,6 +2156,43 @@ export interface LogQuery {
   q?: string | null;
   /** 空值表示不筛选（不要传空串，那是语义不同的请求）。 */
   kind?: LogKind | null;
+}
+
+/** 独立的近期消息诊断；缺失字段表示服务端没有这项证据。 */
+export interface InboundTracePhase {
+  at: string;
+  status:
+    | 'waiting' | 'processing' | 'model_silence' | 'rule_skip'
+    | 'processing_failed' | 'provider_failed' | 'generation_failed' | 'send_failed'
+    | 'delivery_unknown' | 'delivered' | 'unknown';
+  reason: string;
+  reason_label: string;
+  next_check_at?: string;
+  settings?: { key: string; source: string; value: boolean | number }[];
+  parts_sent?: number;
+  parts_total?: number;
+  hard_rule?: boolean;
+  platform_has_at?: boolean;
+  platform_at_self?: boolean;
+  mentions_actor?: boolean;
+  directed?: boolean;
+  turn_id?: string;
+}
+
+export interface InboundTraceEntry {
+  id: string;
+  channel: string;
+  is_group: boolean | null;
+  current: InboundTracePhase;
+  /** 仅较早阶段；按时间正序，不含 current。 */
+  history: InboundTracePhase[];
+}
+
+export interface InboundTraceResponse {
+  /** 最近更新者在前。 */
+  items: InboundTraceEntry[];
+  capacity: number;
+  history_limit: number;
 }
 
 /* ------------------------------------------------------------ 关于与版本 */

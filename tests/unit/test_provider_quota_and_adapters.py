@@ -530,3 +530,39 @@ async def test_record_returns_running_total_after_a_successful_write() -> None:
     assert await store.used("p1") == 500
     # 收掉后台补写任务：否则 pytest 退出时会报 "Task was destroyed"
     await store.aclose()
+
+
+@pytest.mark.parametrize(
+    ("kind", "wire_path"),
+    [("anthropic", "/v1/messages"), ("chat_responses", "/v1/responses")],
+)
+@pytest.mark.parametrize(
+    ("http_status", "inconclusive", "detail"),
+    [(403, False, "鉴权失败"), (429, True, "限流"), (503, True, "服务暂时异常")],
+)
+async def test_native_chat_probes_classify_http_errors_with_one_attempt(
+    kind: str,
+    wire_path: str,
+    http_status: int,
+    inconclusive: bool,
+    detail: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    canary = "probe-credential-do-not-repeat"
+    paths = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        return httpx.Response(http_status, text=canary)
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(upstream), **kw)
+    )
+    configs = {"stub": ProviderConfig(provider_id="stub", kind=kind, base_url="http://stub.invalid/v1")}
+    result = await ModelRouter(ProviderRegistry(lambda _: canary)).probe_model(
+        EffectiveConfig(revision=1, providers=configs), "stub", "test-model",
+    )
+    assert paths == [wire_path]
+    assert result.ok is False and result.inconclusive is inconclusive
+    assert detail in result.detail and canary not in result.detail

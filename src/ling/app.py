@@ -459,6 +459,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             await stop_loop(ticket_worker)
         await stop_worker(asr_worker)
         await connector_runtime.shutdown()
+        await app.state.cancels.shutdown()
         # 额度记账的后台落库任务要在引擎关闭前收尾：否则最后几轮的用量
         # 只留在内存里，下次启动就没了。
         quota = getattr(app.state, "quota", None)
@@ -504,6 +505,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         backup_restore,
         chat,
         desktop,
+        group_culture,
         health,
         manage,
         media,
@@ -518,8 +520,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     from ling.api.routes import living_soul as living_soul_routes
     from ling.api.routes import logs as logs_routes
     from ling.api.routes import mcp as mcp_routes
+    from ling.api.routes import onebot_forward as onebot_forward_routes
     from ling.api.routes import persona as persona_routes
     from ling.api.routes import recall as recall_routes
+    from ling.api.routes import role_inheritance as role_inheritance_routes
     from ling.api.routes import settings as settings_routes
     from ling.api.routes import stickers as stickers_routes
     from ling.api.routes import sync as sync_routes
@@ -562,15 +566,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(backup_restore.router, prefix="/v1")
     app.include_router(sessions.router, prefix="/v1")
     app.include_router(window_policy_routes.router, prefix="/v1")
+    from ling.api.routes import chat_disclosure, worldbook_chat
+    app.include_router(chat_disclosure.router, prefix="/v1")
+    app.include_router(worldbook_chat.router, prefix="/v1")
     app.include_router(chat.router, prefix="/v1")
     app.include_router(desktop.router, prefix="/v1")
-    from ling.api.routes import live, transcriptions
+    from ling.api.routes import live, private_practice, transcriptions
+    app.include_router(private_practice.router, prefix="/v1")
     app.include_router(live.router, prefix="/v1")
     app.include_router(memory_import.router, prefix="/v1")
     app.include_router(memory_graph.router, prefix="/v1")
     app.include_router(transcriptions.router, prefix="/v1")
     # 主动撤回自己发的消息（破坏性动作，独立路由与独立授权边界）
     app.include_router(recall_routes.router, prefix="/v1")
+    app.include_router(onebot_forward_routes.router, prefix="/v1")
     # 生成媒体的读取（SP03）：一条签名 URL（无登录态，`<audio>` 用）+ 三条
     # 登录态端点（会话里的语音列表、单条语音、播放上报）。**无条件注册**：
     # 它只读本项目自己的表与本地媒体目录，没有外部依赖。
@@ -581,6 +590,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(external_plugins_routes.router, prefix="/v1")
     app.include_router(mcp_routes.router, prefix="/v1")
     app.include_router(stickers_routes.router, prefix="/v1")
+    app.include_router(group_culture.router, prefix="/v1")
     app.include_router(world_extras_routes.router, prefix="/v1")
     app.include_router(living_soul_routes.router, prefix="/v1")
     app.include_router(telemetry_routes.router, prefix="/v1")
@@ -588,6 +598,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # 多套人格（`/v1/personas`）：列表/新建/详情/编辑/删除/切换。
     # 与 `actor.py` 里的单例 `/v1/persona`（= 当前激活人格的快捷方式）并存。
     app.include_router(persona_routes.router, prefix="/v1")
+    app.include_router(role_inheritance_routes.router, prefix="/v1")
     app.include_router(version_routes.router, prefix="/v1")
     app.include_router(sync_routes.router, prefix="/v1")
     # 运行日志（本进程的环形缓冲）。观察代价极低，且日志页是运维的常驻入口，
@@ -600,6 +611,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # 只读生活时间轴（设计 §7）：双时区、计划/事实分层、未来意向与梦卡片。
     # 与 dashboard 一样**无条件注册**：它只读本项目自己的表，没有外部依赖。
     app.include_router(life_timeline_routes.router, prefix="/v1")
+    from ling.api.routes import life_calendar as life_calendar_routes
+
+    app.include_router(life_calendar_routes.router, prefix="/v1")
     # W2 管理端点：已实现未测试；前端未开放入口，只供鉴权后的 API 使用
     app.include_router(manage.router, prefix="/v1")
     if settings.qq_enabled and should_start_external_connectors(settings):

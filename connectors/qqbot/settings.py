@@ -71,13 +71,17 @@ class QQBotConfig:
     # 所以默认 False，必须显式配置后才声明支持。
     supports_proactive: bool = False
     supports_group: bool = True
-    # 富媒体发送要先上传文件拿 file_info，再带 media 字段发消息（三步流程）。
-    # 未实现完整流程前声明 False：宁可如实拒绝，也不要"发出文本、图静默丢失
-    # 却照样拿到回执"。
-    supports_media: bool = False
+    # 平台群主授权 + Webhook 订阅之外，本地还须主动选择收取普通群消息。
+    accept_full_group: bool = False
+    # 群聊、自发回执、短时有效；不开通私聊/管理员代撤。
+    own_group_recall: bool = False
+    # v2 仅声明已适配的单个 JPEG/PNG 或 Tencent SILK；权限仍由平台判定。
+    supports_media: bool = True
     # 单条文本长度上限。**未核实**：官方文档没有给出稳定数字（群/C2C 与
     # 频道各不相同），这里取保守值，部署时按实测调整。
     max_text_length: int = 1500
+    # 下载限制不等于直传上传限制，按解码后的实际流计数。
+    media_download_max_bytes: int = 32 * 1024 * 1024
     # 被动回复窗口：一条用户消息允许几次回复、多久内有效。
     #
     # **已核实**（官方文档「消息收发概述 → 频率与时效规则」）：

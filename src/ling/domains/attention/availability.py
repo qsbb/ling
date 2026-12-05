@@ -67,9 +67,15 @@ _LABELS = {
 
 @dataclass(frozen=True)
 class Availability:
-    """此刻能不能看消息。``kind`` 是受控枚举，``label`` 给提示词用。"""
+    """Internal scheduling state; ordinary dialogue may have a narrower view."""
 
     kind: str
+    # None means no restriction; otherwise use the scene-independent energy projection.
+    ordinary_kind: str | None = None
+
+    @property
+    def ordinary(self) -> Availability:
+        return self if self.ordinary_kind is None else Availability(self.ordinary_kind)
 
     @property
     def busy(self) -> bool:

@@ -10,9 +10,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts.v1 import new_id
 from ling.domains.consent.service import ConsentService
-from ling.domains.conversation.service import PLATFORM_MESSAGE_ID_SCOPE, ConversationService
+from ling.domains.conversation.service import ConversationService
 from ling.infra.asr_jobs import AsrJob
-from ling.infra.models import IdempotencyKey, Message, Window
+from ling.infra.models import Message, Window
+from ling.infra.platform_messages import platform_message_retracted
 from ling.ports.config import EffectiveConfig
 from ling.settings.service import payload_from_effective
 
@@ -34,22 +35,10 @@ class QuotedVoiceSource(TypedDict):
 async def quote_was_retracted(
     session: AsyncSession, source: QuotedVoiceSource, *, window_id: str,
 ) -> bool:
-    # A recall event also exists when the original audio had no text message.
-    if await session.scalar(select(IdempotencyKey.id).where(
-        IdempotencyKey.scope.in_(source["recall_scopes"]),
-        IdempotencyKey.key == source["recall_key"],
-    ).limit(1)) is not None:
-        return True
-    return await session.scalar(
-        select(Message.id)
-        .join(IdempotencyKey, IdempotencyKey.key == Message.id)
-        .where(
-            Message.window_id == window_id, Message.role == "user",
-            Message.retracted_at.is_not(None),
-            IdempotencyKey.scope == PLATFORM_MESSAGE_ID_SCOPE,
-            IdempotencyKey.result_ref == source["platform_id"],
-        ).limit(1)
-    ) is not None
+    return await platform_message_retracted(
+        session, window_id=window_id, platform_id=source["platform_id"],
+        recall_key=source["recall_key"], recall_scopes=source["recall_scopes"],
+    )
 
 
 async def lock_scope(session: AsyncSession, key: str) -> None:

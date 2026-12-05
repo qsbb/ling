@@ -237,10 +237,10 @@ class AutonomyTurnService:
         timestamp_ms: int | None = None,
         air_guard: AirGuard | None = None,
         group_target_signals: GroupTargetSignals | None = None,
+        direct_inbound_debug: bool = False,
     ) -> TurnChoice:
         baseline = DecisionEngine().decide(ctx)
-        policy = await self._policy()
-        situation = await self._situation()
+        situation = Situation() if direct_inbound_debug else await self._situation()
 
         # ---- L0：这些结论永远不由模型改 ----
         if self._is_safety_silence(baseline):
@@ -273,7 +273,8 @@ class AutonomyTurnService:
         if assessment.hard is not None:
             return assessment.hard
 
-        if not self._model_may_decide(ctx, policy, baseline):
+        policy = _PolicyView() if direct_inbound_debug else await self._policy()
+        if direct_inbound_debug or not self._model_may_decide(ctx, policy, baseline):
             return TurnChoice(
                 respond=baseline.decision is not TurnDecision.silence,
                 reason=baseline.reason,
@@ -945,12 +946,18 @@ def make_situation_reader(
 
 # 紧急信号的保守匹配。**宁可误判为紧急，也不要漏掉求救**——
 # 误判的代价只是"休息时也回了一句"，漏判的代价是一条求助被默默吞掉。
+# Only mask unambiguous everyday uses; other cues in the same message still win.
+# Preserve a question like "这不是紧急情况吗？" and an instruction like "赶快递给我".
+_ORDINARY_URGENCY_WORDS = re.compile(
+    r"快乐|(?<!赶)(?<!尽)快递|(?:不是|并非)紧急情况(?=\s*(?:$|[，。；,.;]))"
+)
 _URGENT = re.compile(
     r"救命|求助|帮帮我|帮我一下|急用|紧急|出事了|怎么办|快|在吗.*急|"
+    r"我(?:刚刚|刚)?(?:摔倒|跌倒)(?:了)?[，,、\s]*(?:起不来|站不起来|动不了)|"
     r"help|urgent|emergency|asap",
     re.IGNORECASE,
 )
 
 
 def _looks_urgent(text: str) -> bool:
-    return bool(_URGENT.search(text or ""))
+    return bool(_URGENT.search(_ORDINARY_URGENCY_WORDS.sub(" ", text or "")))

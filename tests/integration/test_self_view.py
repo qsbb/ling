@@ -165,8 +165,10 @@ async def test_empty_state_renders_empty(logged_in: TestEnv) -> None:
 # ------------------------------------------------------------------ 日程注入
 
 
-async def test_agenda_injected_with_hedged_wording(logged_in: TestEnv) -> None:
-    """tentative 计划必须以"可能"出现，不能用确定语气。"""
+@pytest.mark.parametrize("confirmed", [True, False])
+@pytest.mark.parametrize("is_group", [True, False])
+async def test_live_turn_never_reads_unwitnessed_agenda(logged_in: TestEnv, confirmed, is_group) -> None:
+    """Regular SSE and queued connectors do not have per-send disclosure witnesses."""
     from datetime import UTC, datetime, timedelta
 
     from ling.domains.agenda.service import AgendaService
@@ -174,51 +176,12 @@ async def test_agenda_injected_with_hedged_wording(logged_in: TestEnv) -> None:
     now = datetime.now(UTC)
     async with session_scope() as session:
         await AgendaService(session, actor_id=ACTOR).propose_plan(
-            kind="reading",
-            title="读书",
-            start_at=now + timedelta(hours=1),
-            end_at=now + timedelta(hours=2),
-            commitment_level="tentative",
+            kind="reading", title="仅自己知道的书店", start_at=now + timedelta(hours=1),
+            end_at=now + timedelta(hours=2), commitment_level="confirmed" if confirmed else "tentative",
         )
-    rendered, sources, _ = await _build(logged_in)
-    assert "agenda" in sources
-    assert "可能" in rendered
-    assert "约好" not in rendered
-
-
-async def test_confirmed_plan_uses_firm_wording(logged_in: TestEnv) -> None:
-    from datetime import UTC, datetime, timedelta
-
-    from ling.domains.agenda.service import AgendaService
-
-    now = datetime.now(UTC)
-    async with session_scope() as session:
-        await AgendaService(session, actor_id=ACTOR).propose_plan(
-            kind="reading",
-            title="读书",
-            start_at=now + timedelta(hours=1),
-            end_at=now + timedelta(hours=2),
-            commitment_level="confirmed",
-        )
-    rendered, _, _ = await _build(logged_in)
-    assert "约好" in rendered
-
-
-async def test_agenda_not_injected_in_group(logged_in: TestEnv) -> None:
-    """群聊里不报自己的行程——对别人没意义，还像自言自语。"""
-    from datetime import UTC, datetime, timedelta
-
-    from ling.domains.agenda.service import AgendaService
-
-    now = datetime.now(UTC)
-    async with session_scope() as session:
-        await AgendaService(session, actor_id=ACTOR).propose_plan(
-            kind="reading", title="读书", start_at=now + timedelta(hours=1),
-            end_at=now + timedelta(hours=2),
-        )
-    _, sources, dropped = await _build(logged_in, is_group=True)
-    assert "agenda" not in sources
-    assert any("群聊不注入个人行程" in d for d in dropped)
+    rendered, sources, dropped = await _build(logged_in, is_group=is_group)
+    assert "书店" not in rendered and "agenda" not in sources
+    assert not any("agenda" in reason for reason in dropped)  # no existence/count signal
 
 
 async def test_no_plan_no_agenda_fragment(logged_in: TestEnv) -> None:

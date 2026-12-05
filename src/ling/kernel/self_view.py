@@ -16,12 +16,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from typing import TYPE_CHECKING
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts.v1 import Origin, Visibility
 from ling.infra.models import User, utcnow
+from ling.kernel.calendar_lineage import CalendarLineage
+
+if TYPE_CHECKING:
+    from ling.kernel.disclosure import Projection
 
 
 @dataclass(frozen=True)
@@ -60,6 +65,12 @@ class SelfView:
             used += cost
         return "；".join(parts)
 
+    def for_ordinary_turn(self) -> SelfView:
+        """No unversioned calendar/inheritance fragments in retained/live prompts."""
+        protected = {"agenda", "inheritance"}
+        return SelfView([frag for frag in self.fragments if frag.source not in protected],
+                        [(name, why) for name, why in self.dropped if name not in protected])
+
     def sources(self) -> list[str]:
         return [f.source for f in self.fragments]
 
@@ -78,6 +89,7 @@ class SelfViewBuilder:
         is_group: bool = False,
     ) -> None:
         self._session = session
+        self._calendar = CalendarLineage(session, actor_id)
         self._actor_id = actor_id
         self._subject_id = subject_id
         self._window_id = window_id
@@ -96,7 +108,8 @@ class SelfViewBuilder:
 
         await self._add_presence(view)
         await self._add_scene(view)
-        await self._add_agenda(view)
+        # Ordinary chat does not consume the actor calendar: streamed replies,
+        # retained prompts and connector queues have no per-delivery witness.
         await self._add_self_timeline(view)
         return view
 
@@ -132,6 +145,10 @@ class SelfViewBuilder:
             scene = await PresenceService(
                 self._session, actor_id=self._actor_id
             ).scene()
+            if await self._calendar.scene(scene):
+                # Even reporting "busy" or telling diagnostics something was
+                # withheld reveals an otherwise undisclosed appointment.
+                return
         except Exception:  # noqa: BLE001
             view.dropped.append(("scene", "读取失败"))
             return
@@ -160,38 +177,6 @@ class SelfViewBuilder:
         )
 
 
-    async def _add_agenda(self, view: SelfView) -> None:
-        """把"今天打算做什么"注入。
-
-        措辞**必须区分 tentative / confirmed**：用户会据此判断能不能当约定依赖。
-        tentative 说"可能…想"，confirmed 说"约好"。
-        没有计划时**什么都不加**——不硬编"我今天很充实"。
-        """
-        try:
-            from ling.domains.agenda.service import AgendaService
-
-            agenda = AgendaService(self._session, actor_id=self._actor_id)
-            upcoming = await agenda.upcoming(limit=2)
-        except Exception:  # noqa: BLE001
-            view.dropped.append(("agenda", "读取失败"))
-            return
-        if not upcoming:
-            return
-        # 群聊里不报自己的行程：那对群里其他人没有意义，还像在自言自语
-        if self._is_group:
-            view.dropped.append(("agenda", "群聊不注入个人行程"))
-            return
-        text = "；".join(p.describe() for p in upcoming)
-        view.fragments.append(
-            SelfFragment(
-                text=f"你手头的打算：{text}",
-                source="agenda",
-                origin=Origin.simulated,
-                visibility=Visibility.subject_private,
-            )
-        )
-
-
     async def _add_self_timeline(self, view: SelfView) -> None:
         """"我今天做过什么"。
 
@@ -213,7 +198,13 @@ class SelfViewBuilder:
         except Exception:  # noqa: BLE001
             view.dropped.append(("self_timeline", "读取失败"))
             return
-        for experience, activity in experiences[:3]:
+        visible_count = 0
+        for experience, activity in experiences:
+            if visible_count >= 3:
+                break
+            if await self._calendar.activity(activity):
+                continue
+            visible_count += 1
             origin = Origin.user_statement if activity.origin == "user_stated" else Origin(activity.origin)
             label = {
                 Origin.tool_receipt: "有实际工具回执的动作",
@@ -230,6 +221,11 @@ class SelfViewBuilder:
                 origin=origin,
                 visibility=visibility,
             ))
+
+
+def projected_agenda(projection: Projection) -> str:
+    """Render the calendar lane without access to the raw schedule."""
+    return "；".join(field.text for field in projection.fields if field.lane == "agenda")
 
 
 __all__ = ["SelfFragment", "SelfView", "SelfViewBuilder"]

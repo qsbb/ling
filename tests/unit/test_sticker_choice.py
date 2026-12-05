@@ -184,6 +184,7 @@ def _bridge(tmp_path: Path):  # noqa: ANN202
         return None
 
     bridge = InboundBridge.__new__(InboundBridge)
+    bridge.direct_inbound_debug = False
     bridge._session = SimpleNamespace(get=get, commit=commit)
     bridge._connector = SimpleNamespace(connector_id="onebot")
     bridge._settings = SimpleNamespace(data_dir=tmp_path)

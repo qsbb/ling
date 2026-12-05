@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 from scripts.export_astrbot_memories import convert
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 
 from ling.api.routes import memory_import
 from ling.contracts.v1 import Visibility
@@ -559,6 +559,92 @@ async def test_existing_archive_summary_can_add_its_cited_speaker(logged_in: Tes
         assert await session.scalar(select(func.count()).select_from(Message)) == 0
 
 
+async def test_reimport_checks_owner_and_each_speaker_proof_after_key_lookup(logged_in: TestEnv) -> None:
+    await _bind(logged_in)
+    kinds = ("valid", "retracted", "archived", "superseded", "account", "visibility", "text", "evidence")
+    records = [_group_record(kind, content="合成群友提到画册", source_event_ids=[kind]) for kind in kinds]
+    first = _archive(*records)
+    options = "?include_group=true"
+    async def post(mode: str, archive: bytes, token: str | None = None):
+        headers = {**HEADERS, **({"X-Ling-Import-Token": token} if token else {})}
+        result = await logged_in.client.post(f"{PREFIX}/{mode}{options}", content=archive, headers=headers)
+        assert result.status_code == 200, result.text
+        return result.json()
+
+    # The source key alone (without subject) cannot deduplicate another owner's item.
+    source = importer.SourcePair(owner_qq=OWNER_QQ, bot_qq=BOT_QQ)
+    async with session_scope() as session:
+        session.add(Subject(id="sub_scale_other", display_name="另一个合成用户"))
+        session.add(MemoryRow(
+            id="other-copy", subject_id="sub_scale_other", kind="episode", text="另一个人的历史",
+            origin="model_inference", visibility="subject_private", import_key=importer._import_key(source, "valid"),
+        ))
+        await session.flush()
+    report = await post("preview", first)
+    assert (report["accepted"], report["duplicates"]) == (len(records), 0)
+    assert (await post("commit", first, report["confirmation_token"]))["imported"] == len(records)
+    async with session_scope() as session:
+        rows = {r.import_source["record_id"]: r for r in (await session.scalars(
+            select(MemoryRow).where(MemoryRow.subject_id == logged_in.subject_id),
+        )).all()}
+        rows["retracted"].retracted = True
+        rows["archived"].archived_at = datetime.now(UTC)
+        rows["superseded"].supersedes = rows["valid"].id
+        rows["account"].source_account = "another-connector:other-user"
+        rows["visibility"].source_visibility = "subject_private"
+        rows["text"].text = "已修正"
+        rows["evidence"].source_event_ids = []
+    timeline = [{"record_type": "timeline", "data": {
+        "id": kind, "event_type": "user_message", "scope": "group", "session_id": records[0]["session_id"],
+        "subject_id": "100200501", "object_id": GROUP_ID,
+        "metadata": {"owner_bot_id": BOT_QQ, "platform": "aiocqhttp", "sender_name": "合成群友"},
+    }} for kind in kinds]
+    more = _archive(*records, *timeline)
+    second = await post("preview", more)
+    assert (second["accepted"], second["duplicates"], second["speaker_links"]) == (0, len(kinds), 1)
+    after = await post("commit", more, second["confirmation_token"])
+    assert (after["imported"], after["speaker_links"]) == (0, 1)
+    async with session_scope() as session:
+        links = (await session.execute(select(
+            MemoryEntityRow.source_reference, MemoryRow.subject_id,
+        ).join(MemoryRow, MemoryRow.id == MemoryEntityRow.memory_id).where(MemoryEntityRow.role == "speaker"))).all()
+        assert links == [("valid", logged_in.subject_id)]
+        assert (await session.get_one(MemoryRow, "other-copy")).text == "另一个人的历史"
+
+
+async def test_import_db_failure_in_later_batch_rolls_back_and_retries(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await _bind(logged_in)
+    size = importer.RECORD_BATCH_SIZE + 1
+    data = _archive(*(_group_record(f"atomic-{idx}") for idx in range(size)))
+    path = PREFIX + "/commit?include_group=true"
+    preview = await logged_in.client.post(PREFIX + "/preview?include_group=true", content=data, headers=HEADERS)
+    assert preview.status_code == 200 and preview.json()["accepted"] == size
+    headers = {**HEADERS, "X-Ling-Import-Token": preview.json()["confirmation_token"]}
+    original = importer._insert_memories
+    batches = 0
+
+    async def fail_second(session, **kwargs):
+        nonlocal batches
+        batches += 1
+        if batches == 2:
+            await session.execute(text("select 1 / 0"))  # An actual failed PostgreSQL transaction.
+        return await original(session, **kwargs)
+
+    with monkeypatch.context() as probe:
+        probe.setattr(importer, "_insert_memories", fail_second)
+        failed = await logged_in.client.post(path, content=data, headers=headers)
+        assert batches == 2 and failed.status_code == 500
+    async with session_scope() as session:
+        for table in (MemoryRow, MemoryEntityRow, EntityRow):
+            assert await session.scalar(select(func.count()).select_from(table)) == 0
+    retry = await logged_in.client.post(path, content=data, headers=headers)
+    assert retry.status_code == 200 and retry.json()["imported"] == size
+    replay = await logged_in.client.post(path, content=data, headers=headers)
+    assert replay.status_code == 200 and replay.json()["duplicates"] == size
+
+
 async def test_forgetting_imported_source_blocks_archive_reupload_and_restore(logged_in: TestEnv) -> None:
     await _bind(logged_in)
     env = logged_in
@@ -1061,3 +1147,60 @@ def test_confirmation_binds_authenticated_actor_target_generation_and_expiry() -
     for change in changes:
         with pytest.raises(importer.ArchiveError, match="preview_invalid"):
             importer.check_confirmation(b"root", token=token, **{**inputs, "now": now, **change})
+
+
+async def test_archive_timing_reports_actual_stages_without_input_material(
+    logged_in: TestEnv, caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    await _bind(logged_in)
+    caplog.set_level(logging.INFO, logger=memory_import.__name__)
+    original = _archive(_record("nontelemetry-synthetic-id", content="禁止写入计时日志的正文"))
+
+    async def body() -> AsyncIterator[bytes]:
+        for start in range(0, len(original), 83):
+            yield original[start:start + 83]
+
+    first = await logged_in.client.post(PREFIX + "/preview", content=body(), headers=HEADERS)
+    assert first.status_code == 200 and first.json()["accepted"] == 1
+    auth = {**HEADERS, "X-Ling-Import-Token": first.json()["confirmation_token"]}
+    valid = await logged_in.client.post(PREFIX + "/commit", content=body(), headers=auth)
+    assert valid.status_code == 200 and valid.json()["imported"] == 1
+    repeat = await logged_in.client.post(PREFIX + "/commit", content=original, headers=auth)
+    assert repeat.status_code == 200 and repeat.json()["duplicates"] == 1
+    changed = original + b"\n"
+    rejected = await logged_in.client.post(PREFIX + "/commit", content=changed, headers=auth)
+    assert rejected.status_code == 409
+    assert (await _row_counts())[0] == 1
+
+    matching = [r for r in caplog.records if getattr(r, "event_name", "") == "memory_archive_import_timing"]
+    assert len(matching) == 4
+    for record, phase, outcome, byte_count in zip(
+        matching, ("preview", "commit", "commit", "commit"),
+        ("processed", "processed", "processed", "rejected"),
+        (len(original), len(original), len(original), len(changed)), strict=True,
+    ):
+        attrs = record.attributes
+        assert (attrs["phase"], attrs["outcome"], attrs["received_bytes"]) == (phase, outcome, byte_count)
+        assert {"duration_ms", "upload_ms", "header_ms", "authorization_ms"} <= attrs.keys()
+        assert set(attrs) <= {
+            "phase", "outcome", "received_bytes", "duration_ms", "upload_ms", "header_ms",
+            "source_discovery_ms", "authorization_ms", "prepare_ms", "timeline_ms", "record_parse_ms",
+            "dedup_ms", "write_ms", "speaker_links_ms", "db_commit_ms",
+        }
+        for k, v in attrs.items():
+            if k.endswith("_ms"):
+                assert isinstance(v, float) and 0 <= v <= attrs["duration_ms"]
+        rendered = record.getMessage() + str(attrs)
+        for value in ("禁止写入计时日志的正文", "nontelemetry-synthetic-id", OWNER_QQ, BOT_QQ,
+                      auth["X-Ling-Import-Token"], logged_in.subject_id):
+            assert value not in rendered
+        if outcome == "processed":
+            assert all(k in attrs for k in ("record_parse_ms", "timeline_ms", "dedup_ms"))
+        else:
+            assert "record_parse_ms" not in attrs and "db_commit_ms" not in attrs
+        if phase == "commit" and outcome == "processed":
+            assert "db_commit_ms" in attrs and "write_ms" in attrs
+        if phase == "preview":
+            assert "db_commit_ms" not in attrs and "write_ms" not in attrs

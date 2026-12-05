@@ -15,6 +15,7 @@ import { KnowledgeWorkspace } from './KnowledgeWorkspace';
 import { WorldExtrasPanel } from './WorldExtrasPanel';
 import { LifePage } from './LifePage';
 import { LifeTimelinePanel } from './LifeTimeline';
+import { LifeCalendarDisclosure } from './LifeCalendar';
 import { activityKind, LifeDay } from './LifeDay';
 import { AlertIcon, ArrowLeftIcon, RefreshIcon } from './Icons';
 import { ProactiveDraft } from './ProactiveDraft';
@@ -149,7 +150,9 @@ function LifeRecords({
   );
 }
 
-export function LifeNowPage({ onBack, liveActivity }: { onBack: () => void; liveActivity?: string }) {
+export function LifeNowPage({ onBack, liveActivity, practiceOwner = false }: {
+  onBack: () => void; liveActivity?: string; practiceOwner?: boolean;
+}) {
   const href = useLocationHref();
   const tab = worldTabFromHref(href);
   const [activity, setActivity] = useState<ActivityResponse | null>(null);
@@ -232,7 +235,7 @@ export function LifeNowPage({ onBack, liveActivity }: { onBack: () => void; live
             <button type="button" role="tab" aria-selected={false} className="mem-subswitch__item" onClick={() => openTab('rhythm')}>作息规则</button>
           </div>
         </header>
-        {tab === 'lorebook' ? <KnowledgeWorkspace /> : <WorldExtrasPanel />}
+        {tab === 'lorebook' ? <KnowledgeWorkspace /> : <WorldExtrasPanel practiceOwner={practiceOwner} />}
       </div>
     );
   }
@@ -387,6 +390,7 @@ export function LifeNowPage({ onBack, liveActivity }: { onBack: () => void; live
           )}
         </div>
       </details>
+      <LifeCalendarDisclosure />
       <details className="life-full-schedule life-records-disclosure" open={showRecords}
         onToggle={(event) => setShowRecords(event.currentTarget.open)}>
         <summary>更多生活记录</summary>

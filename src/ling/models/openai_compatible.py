@@ -46,6 +46,7 @@ from ling.ports.model import (
     ModelChunkKind,
     ModelError,
     ModelErrorKind,
+    ModelNotFoundError,
     ModelRequest,
     ModelUsageTracker,
     ProbeResult,
@@ -53,6 +54,18 @@ from ling.ports.model import (
     ToolCall,
     Usage,
 )
+
+
+def _raise_known_api_error(error: object) -> None:
+    """Only use machine-readable codes, never echo provider text or credentials."""
+    if not isinstance(error, dict):
+        return
+    code = error.get("code")
+    if code == "model_not_found":
+        raise ModelNotFoundError()
+    if code in ("invalid_api_key", "invalid_authentication", "permission_denied"):
+        raise ModelError(ModelErrorKind.auth, "供应商鉴权失败", retriable=False)
+
 
 # Chat Completions 的函数名不接受点号。领域工具 ID 仍用于权限与审计。
 _TOOL_WIRE_NAMES = {
@@ -157,7 +170,7 @@ class OpenAICompatibleProvider(ModelUsageTracker):
                 httpx.AsyncClient(timeout=self._timeout) as client,
                 client.stream("POST", url, headers=self._headers(), json=payload) as response,
             ):
-                    if response.status_code == 401:
+                    if response.status_code in {401, 403}:
                         raise ModelError(
                             ModelErrorKind.auth,
                             f"供应商 {self.provider_id} 鉴权失败（密钥无效或权限不足）",
@@ -168,13 +181,27 @@ class OpenAICompatibleProvider(ModelUsageTracker):
                             ModelErrorKind.unavailable,
                             f"供应商 {self.provider_id} 限流，请稍后重试",
                             retriable=True,
+                            http_status=response.status_code,
                         )
                     if response.status_code >= 400:
-                        body = (await response.aread()).decode("utf-8", "replace")[:400]
+                        if response.status_code < 500 and response.status_code != 408:
+                            # Read at most a bounded error prefix for known codes. Arbitrary error
+                            # bodies can contain credentials and must not be repeated in exceptions.
+                            raw = b""
+                            async for prefix in response.aiter_bytes(chunk_size=16_384):
+                                raw = prefix
+                                break
+                            try:
+                                parsed_error = json.loads(raw)
+                            except (ValueError, UnicodeError):
+                                parsed_error = None
+                            if isinstance(parsed_error, dict):
+                                _raise_known_api_error(parsed_error.get("error"))
                         raise ModelError(
                             ModelErrorKind.error,
-                            f"供应商返回 HTTP {response.status_code}: {body}",
+                            f"供应商返回 HTTP {response.status_code}",
                             retriable=response.status_code >= 500,
+                            http_status=response.status_code,
                         )
                     async for line in response.aiter_lines():
                         line = line.strip()
@@ -187,6 +214,9 @@ class OpenAICompatibleProvider(ModelUsageTracker):
                             parsed = json.loads(data)
                         except json.JSONDecodeError:
                             continue
+                        if parsed.get("error") is not None:
+                            _raise_known_api_error(parsed["error"])
+                            raise ModelError(ModelErrorKind.error, "供应商在响应流中返回错误")
                         usage = parsed.get("usage")
                         if usage:
                             details = usage.get("prompt_tokens_details") or {}

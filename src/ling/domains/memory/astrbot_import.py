@@ -8,9 +8,11 @@ import json
 import re
 from collections import Counter
 from collections.abc import Iterator
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from itertools import islice
+from time import perf_counter
 from typing import Annotated, Any, BinaryIO, Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError, field_validator
@@ -460,6 +462,28 @@ class ImportResult:
     sample: list[ImportSample]
 
 
+ArchiveStage = Literal[
+    "upload", "header", "source_discovery", "authorization", "prepare",
+    "timeline", "record_parse", "dedup", "write", "speaker_links", "db_commit",
+]
+
+
+@dataclass
+class ArchiveTiming:
+    """One archive request; durations exclude unrelated work and never capture input values."""
+
+    seconds: dict[ArchiveStage, float] = field(default_factory=dict)
+    received_bytes: int = 0
+
+    @contextmanager
+    def stage(self, name: ArchiveStage) -> Iterator[None]:
+        start = perf_counter()
+        try:
+            yield
+        finally:
+            self.seconds[name] = self.seconds.get(name, 0.0) + (perf_counter() - start)
+
+
 def _memory_id(subject_id: str, source: SourcePair, source_id: str) -> str:
     key = json.dumps([subject_id, source.bot_qq, source.owner_qq, source_id], separators=(",", ":"))
     return "mem_as_" + hashlib.sha256(key.encode()).hexdigest()[:56]
@@ -485,7 +509,9 @@ async def process_archive(
     retention_days: int,
     reviewed_at: datetime | None = None,
     write: bool = False,
+    timing: ArchiveTiming | None = None,
 ) -> ImportResult:
+    timing = timing if timing is not None else ArchiveTiming()
     cutoff = now - timedelta(days=retention_days)
     review_time = reviewed_at or now
     skip_reasons: Counter[SkipReason] = Counter()
@@ -493,84 +519,101 @@ async def process_archive(
     sample: list[ImportSample] = []
     total = duplicates = accepted = speaker_links = 0
     accepted_scopes: Counter[str] = Counter()
-    if write:
-        await lock_archive_account(session, archive.source.owner_qq)
-    else:
-        await session.execute(CreateTable(_PREVIEW_IDS))
-    has_speakers = await _stage_speaker_sources(session, archive, target)
-    while batch := await run_in_threadpool(list, islice(archive.records, RECORD_BATCH_SIZE)):
-        total += len(batch)
-        candidates: dict[str, ArchiveRecord] = {}
-        for record in batch:
-            reason = "invalid_record" if record is None else record.skip_reason(
-                archive.source, now=now, reviewed_at=review_time, retention_cutoff=cutoff,
-            )
-            if reason is None and record is not None and record.is_group and not target.include_group:
-                reason = "group_not_selected"
-            if reason is not None:
-                skip_reasons[reason] += 1
-                scope = record.scope if record is not None and record.scope in {"private", "group"} else "unknown"
-                scope_skip_reasons.setdefault(scope, Counter())[reason] += 1
-                continue
-            assert record is not None
-            memory_id = _memory_id(target.destination.subject_id, archive.source, record.id)
-            if memory_id in candidates:
-                duplicates += 1
-                continue
-            candidates[memory_id] = record
-
-        keys = {_import_key(archive.source, record.id): memory_id for memory_id, record in candidates.items()}
-        if keys:
-            forgotten = await session.scalars(select(MemoryImportForgetMarker.source_key).where(
-                MemoryImportForgetMarker.source_key.in_(keys),
-            ))
-            for key in forgotten:
-                record = candidates.pop(keys[key])
-                skip_reasons["forgotten"] += 1
-                scope_skip_reasons.setdefault(record.scope, Counter())["forgotten"] += 1
-        if not candidates:
-            continue
-        # Account splits keep the memory ID but change its owning subject.
-        existing_rows = (await session.execute(select(MemoryRow.import_key, MemoryRow.id).where(
-            MemoryRow.subject_id == target.destination.subject_id, MemoryRow.import_key.in_(keys),
-        ).order_by(MemoryRow.id.desc()))).tuples().all()
-        existing_by_key = {key: row_id for key, row_id in existing_rows if key is not None}
-        for source_key, existing_id in existing_by_key.items():
-            incoming_id = keys[source_key]
-            if existing_id != incoming_id and incoming_id in candidates:
-                candidates[existing_id] = candidates.pop(incoming_id)
+    with timing.stage("prepare"):
         if write:
-            inserted, inserted_scopes = await _insert_memories(
-                session, source=archive.source, target=target, candidates=candidates,
-                retention_days=retention_days,
-            )
+            await lock_archive_account(session, archive.source.owner_qq)
+        else:
+            await session.execute(CreateTable(_PREVIEW_IDS))
+    with timing.stage("timeline"):
+        has_speakers = await _stage_speaker_sources(session, archive, target)
+    while True:
+        with timing.stage("record_parse"):
+            batch = await run_in_threadpool(list, islice(archive.records, RECORD_BATCH_SIZE))
+        if not batch:
+            break
+        total += len(batch)
+        with timing.stage("dedup"):
+            candidates: dict[str, ArchiveRecord] = {}
+            for record in batch:
+                reason = "invalid_record" if record is None else record.skip_reason(
+                    archive.source, now=now, reviewed_at=review_time, retention_cutoff=cutoff,
+                )
+                if reason is None and record is not None and record.is_group and not target.include_group:
+                    reason = "group_not_selected"
+                if reason is not None:
+                    skip_reasons[reason] += 1
+                    scope = record.scope if record is not None and record.scope in {"private", "group"} else "unknown"
+                    scope_skip_reasons.setdefault(scope, Counter())[reason] += 1
+                    continue
+                assert record is not None
+                memory_id = _memory_id(target.destination.subject_id, archive.source, record.id)
+                if memory_id in candidates:
+                    duplicates += 1
+                    continue
+                candidates[memory_id] = record
+
+            keys = {_import_key(archive.source, record.id): memory_id for memory_id, record in candidates.items()}
+            if keys:
+                forgotten = await session.scalars(select(MemoryImportForgetMarker.source_key).where(
+                    MemoryImportForgetMarker.source_key.in_(keys),
+                ))
+                for key in forgotten:
+                    record = candidates.pop(keys[key])
+                    skip_reasons["forgotten"] += 1
+                    scope_skip_reasons.setdefault(record.scope, Counter())["forgotten"] += 1
+            if not candidates:
+                continue
+            # Account splits keep the memory ID but change its owning subject.
+            # Look up this small batch by its indexed source keys before testing ownership.
+            # During a large, atomic import PG's stats can lag; starting with subject_id
+            # otherwise scans the same growing history for each batch.
+            keyed = select(MemoryRow.import_key, MemoryRow.id, MemoryRow.subject_id).where(
+                MemoryRow.import_key == any_(bindparam("source_keys", list(keys), type_=ARRAY(String))),
+            ).cte("batch_import_keys").prefix_with("MATERIALIZED")
+            existing_rows = (await session.execute(select(keyed.c.import_key, keyed.c.id).where(
+                keyed.c.subject_id == target.destination.subject_id,
+            ).order_by(keyed.c.id.desc()))).tuples().all()
+            existing_by_key = {key: row_id for key, row_id in existing_rows if key is not None}
+            for source_key, existing_id in existing_by_key.items():
+                incoming_id = keys[source_key]
+                if existing_id != incoming_id and incoming_id in candidates:
+                    candidates[existing_id] = candidates.pop(incoming_id)
+        if write:
+            with timing.stage("write"):
+                inserted, inserted_scopes = await _insert_memories(
+                    session, source=archive.source, target=target, candidates=candidates,
+                    retention_days=retention_days,
+                )
             accepted += inserted
             accepted_scopes.update(inserted_scopes)
             duplicates += len(candidates) - inserted
             if has_speakers:
-                speaker_links += await _speaker_links(session, archive.source, target, candidates, write=True)
+                with timing.stage("speaker_links"):
+                    speaker_links += await _speaker_links(session, archive.source, target, candidates, write=True)
             continue
 
-        # The transaction's temporary index deduplicates across batches without retaining all IDs in the API process.
-        fresh = set(await session.scalars(
-            insert(_PREVIEW_IDS).on_conflict_do_nothing().returning(_PREVIEW_IDS.c.id),
-            [{"id": memory_id} for memory_id in candidates],
-        ))
-        duplicates += len(candidates) - len(fresh)
-        if not fresh:
-            continue
-        existing = set(await session.scalars(
-            select(MemoryRow.id).where(MemoryRow.id.in_(fresh))
-        ))
-        duplicates += len(existing)
-        accepted += len(fresh) - len(existing)
-        for memory_id in fresh - existing:
-            accepted_scopes[candidates[memory_id].scope] += 1
+        with timing.stage("dedup"):
+            # The transaction's temporary index deduplicates across batches without retaining all IDs in the API process.
+            fresh = set(await session.scalars(
+                insert(_PREVIEW_IDS).on_conflict_do_nothing().returning(_PREVIEW_IDS.c.id),
+                [{"id": memory_id} for memory_id in candidates],
+            ))
+            duplicates += len(candidates) - len(fresh)
+            if not fresh:
+                continue
+            existing = set(await session.scalars(
+                select(MemoryRow.id).where(MemoryRow.id.in_(fresh))
+            ))
+            duplicates += len(existing)
+            accepted += len(fresh) - len(existing)
+            for memory_id in fresh - existing:
+                accepted_scopes[candidates[memory_id].scope] += 1
         if has_speakers:
-            speaker_links += await _speaker_links(
-                session, archive.source, target, {mid: candidates[mid] for mid in fresh},
-                existing_ids=existing,
-            )
+            with timing.stage("speaker_links"):
+                speaker_links += await _speaker_links(
+                    session, archive.source, target, {mid: candidates[mid] for mid in fresh},
+                    existing_ids=existing,
+                )
         if len(sample) < PREVIEW_LIMIT:
             for memory_id, record in candidates.items():
                 if memory_id in fresh and memory_id not in existing:
@@ -623,14 +666,22 @@ async def _speaker_links(
     existing = set(summaries) if write else summaries.keys() & (existing_ids or set())
     prefix = f"astrbot:{source.bot_qq}:{source.owner_qq}:event:"
     if existing:
-        rows = (await session.execute(select(
+        # Group/private evidence and retraction checks remain in SQL. Limit their
+        # input by primary key first so stale stats cannot choose a subject- or
+        # archived_at-first scan of the whole library once per batch.
+        keyed = select(
             MemoryRow.id, MemoryRow.text, MemoryRow.source_event_ids, MemoryRow.import_source,
-            MemoryRow.visibility, MemoryRow.source_visibility,
+            MemoryRow.visibility, MemoryRow.source_visibility, MemoryRow.subject_id,
+            MemoryRow.retracted, MemoryRow.archived_at, MemoryRow.supersedes, MemoryRow.source_account,
         ).where(
-            MemoryRow.id.in_(existing), MemoryRow.subject_id == owner,
-            MemoryRow.retracted.is_(False), MemoryRow.archived_at.is_(None),
-            MemoryRow.supersedes.is_(None),
-            MemoryRow.source_account == f"{target.instance_id}:{source.owner_qq}",
+            MemoryRow.id == any_(bindparam("summary_ids", list(existing), type_=ARRAY(String))),
+        ).cte("batch_summaries").prefix_with("MATERIALIZED")
+        c = keyed.c
+        rows = (await session.execute(select(
+            c.id, c.text, c.source_event_ids, c.import_source, c.visibility, c.source_visibility,
+        ).where(
+            c.subject_id == owner, c.retracted.is_(False), c.archived_at.is_(None),
+            c.supersedes.is_(None), c.source_account == f"{target.instance_id}:{source.owner_qq}",
         ))).all()
         allowed = {
             row.id for row in rows
@@ -691,9 +742,19 @@ async def _speaker_links(
             for (mid, key), observation in links.items()
         ])
         return len(list(created))
-    joined_links = (await session.execute(select(MemoryEntityRow.memory_id, MemoryEntityRow.entity_id).where(
-        MemoryEntityRow.memory_id.in_(summaries), MemoryEntityRow.record_type == "memory",
-        MemoryEntityRow.entity_id == any_(bindparam("entity_ids", list(entity_ids.values()), type_=ARRAY(String))),
+    if not entity_ids:
+        return len(links)
+    # Prefer the memory-leading primary key over the entity index: a popular
+    # speaker can have links throughout the archive, not just in this batch.
+    batch_links = select(
+        MemoryEntityRow.memory_id, MemoryEntityRow.entity_id, MemoryEntityRow.record_type,
+    ).where(
+        MemoryEntityRow.memory_id == any_(bindparam("linked_mids", list(summaries), type_=ARRAY(String))),
+    ).cte("batch_links").prefix_with("MATERIALIZED")
+    c_links = batch_links.c
+    joined_links = (await session.execute(select(c_links.memory_id, c_links.entity_id).where(
+        c_links.record_type == "memory",
+        c_links.entity_id == any_(bindparam("entity_ids", list(entity_ids.values()), type_=ARRAY(String))),
     ))).tuples().all()
     existing_links = {(memory_id, entity_id) for memory_id, entity_id in joined_links}
     return sum((mid, entity_ids.get(key)) not in existing_links for mid, key in links)

@@ -181,6 +181,28 @@ class Settings:
     onebot_ws_url: str | None = field(
         default_factory=lambda: os.environ.get("LING_ONEBOT_WS_URL") or None
     )
+    # Pilot ordinary OneBot group participation: explicit window allowlist + off/shadow/on.
+    onebot_focused_group_mode: str = field(
+        default_factory=lambda: os.environ.get("LING_ONEBOT_FOCUSED_GROUP_MODE", "off").strip()
+    )
+    onebot_focused_group_windows: frozenset[str] = field(
+        default_factory=lambda: frozenset(
+            item.strip()
+            for item in os.environ.get("LING_ONEBOT_FOCUSED_GROUP_WINDOWS", "").split(",")
+            if item.strip()
+        )
+    )
+    # Shadow second opinion. No changes to phone state/read markers/sends; explicit windows only.
+    phone_shadow_enabled: bool = field(
+        default_factory=lambda: _bool("LING_PHONE_SHADOW_ENABLED", False)
+    )
+    phone_shadow_windows: frozenset[str] = field(
+        default_factory=lambda: frozenset(
+            item.strip()
+            for item in os.environ.get("LING_PHONE_SHADOW_WINDOWS", "").split(",")
+            if item.strip()
+        )
+    )
     # 出入许可：谁可以跟她说话。默认白名单——陌生人默认不该进对话链路。
     # 默认 `off`（谁都能说话）——这与改动前的行为一致，不悄悄改变部署表现。
     # 要收紧就显式设 `LING_ACCESS_MODE=whitelist`（dev_env.sh 里已给）。
@@ -302,6 +324,9 @@ class Settings:
     # --- 渠道开关（默认全关：未验证的入口不向用户开放）---
     qq_enabled: bool = field(default_factory=lambda: _bool("LING_QQ_ENABLED", False))
     wechat_enabled: bool = field(default_factory=lambda: _bool("LING_WECHAT_ENABLED", False))
+    onebot_image_forward_preview: bool = field(
+        default_factory=lambda: _bool("LING_ONEBOT_IMAGE_FORWARD_PREVIEW", False)
+    )
 
     # --- QQ 官方机器人（QQ 开放平台 / QQ Bot）---
     #
@@ -343,6 +368,12 @@ class Settings:
     # 照样发不出去，系统会如实标记不可达。
     qqbot_proactive: bool = field(
         default_factory=lambda: _bool("LING_QQBOT_PROACTIVE", False)
+    )
+    qqbot_own_group_recall: bool = field(
+        default_factory=lambda: _bool("LING_QQBOT_OWN_GROUP_RECALL", False)
+    )
+    qqbot_accept_full_group: bool = field(
+        default_factory=lambda: _bool("LING_QQBOT_ACCEPT_FULL_GROUP", False)
     )
     qqbot_supports_group: bool = field(
         default_factory=lambda: _bool("LING_QQBOT_SUPPORTS_GROUP", True)

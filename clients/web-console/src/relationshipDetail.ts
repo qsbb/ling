@@ -39,6 +39,7 @@ export type SubjectDetailSection = keyof SubjectDetailItems;
 
 export interface SubjectDetailPage<T> {
   section: SubjectDetailSection;
+  subject_name?: string | null;
   access: 'full' | 'public' | 'restricted' | 'purging';
   items: T[];
   next_cursor: string | null;

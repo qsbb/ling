@@ -1,3 +1,7 @@
+import type { NaturalPersonProfile, NaturalPersonUpdate } from "./person-profile";
+import type { PracticeProposal, PracticeRecord } from "./privatePractice";
+import type { OrdinaryWorldbook, WorldbookChange } from "./worldbook-chat";
+import type { CalendarEntry, CalendarWrite, LifeCalendar } from "./life-calendar-types";
 /**
  * ling API v1 客户端。
  *
@@ -49,7 +53,8 @@ import type {
   MergeResult,
   UnmergeResult,
   UserInfo,
-  DashboardResponse,
+  DashboardScope,
+  DashboardPayload,
   VersionInfo,
   ReleaseCheck,
   ImageUpdateV2,
@@ -125,6 +130,7 @@ import type {
   UnsentDraftRecord,
   LogQuery,
   LogsResponse,
+  InboundTraceResponse,
   RecallProposal,
   RecallResult,
   RelationshipPreference,
@@ -757,6 +763,13 @@ export const api = {
     return request(`/v1/sessions/${encodeURIComponent(sessionId)}/onebot-deferred`,
       jsonInit('PUT', { enabled }));
   },
+  ordinaryWorldbook(sessionId: string, signal?: AbortSignal): Promise<OrdinaryWorldbook> {
+    return request<OrdinaryWorldbook>(`/v1/sessions/${encodeURIComponent(sessionId)}/worldbook`,
+      { signal, cache: 'no-store' });
+  },
+  changeOrdinaryWorldbook(sessionId: string, body: WorldbookChange): Promise<{ revision: number }> {
+    return request(`/v1/sessions/${encodeURIComponent(sessionId)}/worldbook`, jsonInit('PUT', body));
+  },
   windowOriginBinding(sessionId: string): Promise<WindowOriginBindingOptions> {
     return request(`/v1/sessions/${encodeURIComponent(sessionId)}/origin-binding`);
   },
@@ -841,8 +854,9 @@ export const api = {
   me(): Promise<AuthResponse> {
     return request<AuthResponse>('/v1/auth/me');
   },
-  dashboard(signal?: AbortSignal): Promise<DashboardResponse> {
-    return request<DashboardResponse>('/v1/dashboard', signal ? { signal } : undefined);
+  dashboard(signal?: AbortSignal, scope?: DashboardScope): Promise<DashboardPayload> {
+    const query = scope ? '?scope=' + scope : '';
+    return request<DashboardPayload>('/v1/dashboard' + query, { signal });
   },
   changeAccount(current: string, username: string): Promise<{ username: string }> {
     return request<{ username: string }>(
@@ -1319,6 +1333,34 @@ export const api = {
     const query = date ? `?date=${encodeURIComponent(date)}` : '';
     return request<LifeTimelineOut>(`/v1/life/timeline${query}`);
   },
+  lifeCalendar(month?: string): Promise<LifeCalendar> {
+    return request('/v1/life/calendar' + (month ? '?month=' + encodeURIComponent(month) : ''));
+  },
+
+  writeLifeCalendar(body: CalendarWrite, id?: string): Promise<{ id: string }> {
+    return request('/v1/life/calendar' + (id ? '/' + encodeURIComponent(id) : ''), {
+      method: id ? 'PUT' : 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  },
+
+  removeLifeCalendar(entry: CalendarEntry): Promise<{ id: string }> {
+    return request('/v1/life/calendar/' + entry.kind + '/' + encodeURIComponent(entry.id) +
+      '?revision=' + entry.revision, { method: 'DELETE' });
+  },
+
+  lifeCalendarException(
+    id: string,
+    day: string,
+    body: { action: 'skip' | 'override' | 'restore'; revision: number; start_minute?: number; end_minute?: number },
+  ): Promise<{ id: string }> {
+    return request('/v1/life/calendar/weekly/' + encodeURIComponent(id) + '/' + encodeURIComponent(day), {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  },
   /**
    * 手动生成某一天的日程（owner only，`POST /v1/life/outline-jobs`）。
    *
@@ -1412,11 +1454,19 @@ export const api = {
     if (cursor) params.set('cursor', cursor);
     return request<SubjectDetailPage<SubjectDetailItems[K]>>(
       `/v1/accounts/subjects/${encodeURIComponent(subjectId)}/details?${params}`,
-      { signal },
+      { signal, cache: 'no-store' },
     );
   },
   mergeSubjects(body: { source_id: string; target_id: string }): Promise<MergeResult> {
     return request<MergeResult>('/v1/accounts/subjects/merge', jsonInit('POST', body));
+  },
+  naturalPersonProfile(subjectId: string, signal?: AbortSignal): Promise<NaturalPersonProfile> {
+    return request<NaturalPersonProfile>(`/v1/accounts/subjects/${encodeURIComponent(subjectId)}/profile`,
+      { signal, cache: 'no-store' });
+  },
+  updateNaturalPersonProfile(subjectId: string, body: NaturalPersonUpdate): Promise<NaturalPersonProfile> {
+    return request<NaturalPersonProfile>(`/v1/accounts/subjects/${encodeURIComponent(subjectId)}/profile`,
+      jsonInit('PATCH', body));
   },
   renameSubject(subjectId: string, displayName: string): Promise<{ subject_id: string; display_name: string }> {
     return request<{ subject_id: string; display_name: string }>(
@@ -1920,6 +1970,11 @@ export const api = {
     });
   },
 
+  getInboundTraces(signal: AbortSignal, entryId?: string): Promise<InboundTraceResponse> {
+    const query = entryId ? `?${new URLSearchParams({ entry_id: entryId })}` : '';
+    return request<InboundTraceResponse>(`/v1/logs/inbound${query}`, { cache: 'no-store', signal });
+  },
+
   /* ------------------------------------------------------ Windows 桌面任务
    *
    * 只有所有者能调（普通成员收到 403）。写请求走同源 Cookie + JSON，
@@ -2357,6 +2412,25 @@ export const api = {
     );
   },
 
+  listPrivatePractices(signal?: AbortSignal): Promise<PracticeRecord[]> {
+    return request<PracticeRecord[]>('/v1/private-practice', { cache: 'no-store', ...(signal ? { signal } : {}) });
+  },
+
+  proposePrivatePractice(body: PracticeProposal): Promise<PracticeRecord> {
+    return request<PracticeRecord>('/v1/private-practice', jsonInit('POST', body));
+  },
+
+  approvePrivatePractice(id: string, proposalSha256: string): Promise<PracticeRecord> {
+    return request<PracticeRecord>(`/v1/private-practice/${encodeURIComponent(id)}/approve`, jsonInit('POST', {
+      proposal_sha256: proposalSha256,
+      allow_model_to_read_supplied_public_excerpts: true,
+    }));
+  },
+
+  revokePrivatePractice(id: string): Promise<PracticeRecord> {
+    return request<PracticeRecord>(`/v1/private-practice/${encodeURIComponent(id)}/revoke`, { method: 'POST' });
+  },
+
   /** `GET /v1/world/creative`：列出模拟拍照与随手创作草稿。 */
   listCreativeDrafts(signal?: AbortSignal): Promise<CreativeListResponse> {
     return request<CreativeListResponse>('/v1/world/creative', {
@@ -2379,15 +2453,15 @@ export const api = {
     return 'draft' in raw && raw.draft ? raw.draft : (raw as CreativeDraftRecord);
   },
 
-  /** `POST /v1/world/creative/{id}/share`：按目标平台能力矩阵裁决分享。 */
+  /** `POST /v1/world/creative/{id}/share`：按平台能力矩阵预览，不投递消息。 */
   async shareCreativeDraft(
     draftId: string,
     body: { channel: string; dnd_active?: boolean; daily_remaining?: number },
-  ): Promise<{ decision: string; reason: string; draft: CreativeDraftRecord }> {
+  ): Promise<{ decision: string; reason: string; simulated: boolean; delivered: boolean; draft: CreativeDraftRecord }> {
     const raw = await request<{
       decision?: string;
       reason?: string;
-      plan?: { decision?: string; reason?: string };
+      plan?: { decision?: string; reason?: string; simulated?: boolean; delivered?: boolean };
       draft: CreativeDraftRecord;
     }>(
       `/v1/world/creative/${encodeURIComponent(draftId)}/share`,
@@ -2396,6 +2470,8 @@ export const api = {
     return {
       decision: raw.decision ?? raw.plan?.decision ?? '',
       reason: raw.reason ?? raw.plan?.reason ?? '',
+      simulated: raw.plan?.simulated ?? true,
+      delivered: raw.plan?.delivered ?? false,
       draft: raw.draft,
     };
   },

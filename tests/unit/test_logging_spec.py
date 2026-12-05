@@ -340,10 +340,7 @@ def test_worker_emits_structured_attention_and_proactive_events() -> None:
     ):
         assert event in source, f"缺少事件 {event}"
 
-    # 每个窗口都要记，不能只在"决定回应"时记
-    assert "result.decision == \"replied\"" in source
-    idx = source.index("attention_window_polled")
-    assert idx > 0
+    # Actual muted and failed poll records are asserted in test_attention_reply_delivery.
 
 
 def test_empty_attention_tick_is_debug_not_info() -> None:

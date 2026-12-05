@@ -52,6 +52,12 @@ interface DialoguePageProps {
 
 const FIELDS: PolicyField[] = [
   {
+    key: 'direct_inbound_debug',
+    label: '调试模式 · 直入处理',
+    hint: '新消息跳过忙碌、睡眠、连发等待和主动晚回。私聊和群里点名直接进入回复，群聊权限和发言限制照常。',
+    kind: 'bool',
+  },
+  {
     key: 'group_turn_budget',
     label: '群聊发言预算',
     hint: '近期已在群里说了几次就不再接话。调大 = 更爱说；被点名时不受这条限制。',

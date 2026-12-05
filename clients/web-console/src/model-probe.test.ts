@@ -56,7 +56,7 @@ describe('describeModelProbe', () => {
     const described = describeModelProbe(
       result({ ok: false, detail: '请配置与该语音供应商匹配的角色音色', latency_ms: 120 }),
     );
-    expect(described.ok).toBe(false);
+    expect(described.status).toBe('unavailable');
     expect(described.text).toContain('不可用');
     expect(described.text).toContain('角色音色');
   });

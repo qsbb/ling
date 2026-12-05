@@ -198,6 +198,7 @@ def test_creative_store_and_plan_share_delivery_branches(tmp_path: Path) -> None
         assert plan["decision"] == "share_with_image"
         assert plan["channel"] == channel
         assert plan["image_url"] == "https://example.invalid/sunset.png"
+        assert (plan["simulated"], plan["delivered"], plan["state"]) == (True, False, "draft")
 
     # 不支持直接发图的平台：qqbot / bilibili 自动降级为纯文字
     for channel in ("qqbot", "bilibili"):
@@ -346,12 +347,33 @@ def test_world_extras_routes_lifecycle_and_extra_forbid(tmp_path: Path) -> None:
     )
     assert s_qqbot.status_code == 200
     assert s_qqbot.json()["plan"]["decision"] == "text_only_share"
-    assert s_qqbot.json()["draft"]["state"] == "text_only_shared"
+    plan, unchanged = s_qqbot.json()["plan"], s_qqbot.json()["draft"]
+    assert (plan["simulated"], plan["delivered"], plan["state"]) == (True, False, "draft")
+    assert unchanged == c_post.json()["draft"]
+    assert client.get("/v1/world/creative").json()["drafts"] == [unchanged]
+    # An image-capable platform still cannot preview an image that does not exist.
+    web_plan = client.post(
+        f"/v1/world/creative/{draft_id}/share", json={"channel": "web"},
+    ).json()["plan"]
+    assert web_plan["decision"] == "text_only_share"
+    assert web_plan["image_url"] is None and web_plan["delivered"] is False
 
     # Together: 未初始化 DB 时异常安全返回空列表
     t_resp = client.get("/v1/world/together")
     assert t_resp.status_code == 200
     assert t_resp.json() == {"sessions": []}
+
+
+
+def test_legacy_share_status_never_implies_that_a_draft_was_delivered(tmp_path: Path) -> None:
+    store = CreativeStudioStore(tmp_path / "creative_drafts.json")
+    draft = store.create_draft("photo_share", "傍晚", "sunset", "https://example.invalid/sunset.png")
+    store.update_draft(draft.draft_id, state="shared", target_channel="onebot", note="已分享的旧标记")
+
+    recovered, = store.list_drafts()
+    assert recovered.state == "draft"
+    assert recovered.target_channel is None and recovered.note == ""
+    assert recovered.image_url == draft.image_url
 
 
 def test_world_extras_routes_enforce_owner_for_writes(tmp_path: Path) -> None:

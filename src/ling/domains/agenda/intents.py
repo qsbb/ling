@@ -404,6 +404,8 @@ class IntentView:
     resolved_at: datetime | None
     created_at: datetime
     updated_at: datetime
+    calendar_selected_day: date | None = None
+    calendar_duration_minutes: int | None = None
 
     @property
     def is_terminal(self) -> bool:
@@ -1107,6 +1109,8 @@ class IntentService:
             resolved_at=row.resolved_at,
             created_at=row.created_at,
             updated_at=row.updated_at,
+            calendar_selected_day=row.calendar_selected_day,
+            calendar_duration_minutes=row.calendar_duration_minutes,
         )
 
     def _terminate(

@@ -14,6 +14,7 @@ import logging
 import time
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
+from typing import Literal
 
 from ling.models.quota import TokenQuotaStore, estimate_tokens_for
 from ling.models.registry import ProviderRegistry, UnknownProviderError
@@ -24,6 +25,7 @@ from ling.ports.model import (
     ModelChunkKind,
     ModelError,
     ModelErrorKind,
+    ModelNotFoundError,
     ModelProvider,
     ModelRequest,
     ModelTarget,
@@ -35,6 +37,27 @@ from ling.ports.model import (
 )
 
 logger = logging.getLogger("ling.models.router")
+
+
+def _model_probe_error(exc: ModelError) -> tuple[str, bool]:
+    """Return safe detail and whether this attempt failed to establish availability."""
+    if isinstance(exc, ModelNotFoundError):
+        return ModelNotFoundError.safe_detail, False
+    if exc.kind is ModelErrorKind.auth or exc.http_status in {401, 403}:
+        return "鉴权失败，请检查密钥及模型访问权限", False
+    if exc.kind is ModelErrorKind.missing_secret:
+        return "供应商密钥未配置或无法读取", False
+    if exc.kind is ModelErrorKind.timeout or exc.http_status == 408:
+        return "模型探测超时，可稍后手动重试", True
+    if exc.http_status == 429:
+        return "供应商限流（HTTP 429），可稍后手动重试", True
+    if exc.http_status is not None and 500 <= exc.http_status <= 599:
+        return f"供应商服务暂时异常（HTTP {exc.http_status}），可稍后手动重试", True
+    if exc.kind is ModelErrorKind.unavailable and exc.retriable:
+        return "未能连接供应商或连接中断，可稍后手动重试", True
+    if exc.retriable:
+        return "供应商暂时未能完成请求，可稍后手动重试", True
+    return "供应商返回错误，请检查端点和模型 ID", False
 
 
 @dataclass
@@ -70,10 +93,20 @@ class StreamOutcome:
     ttft_ms: float = 0.0
     latency_ms: float = 0.0
 
+    @property
+    def no_output_reason(self) -> Literal["output_limit", "empty", "missing_finish"] | None:
+        """Classify an exhausted stream, not the role's decision to stay silent."""
+        if self.error is not None or self.text.strip() or self.tool_call_proposed:
+            return None
+        if self.finish_reason in {"length", "max_tokens", "max_output_tokens"}:
+            return "output_limit"
+        return "empty" if self.finish_reason else "missing_finish"
+
 
 class ModelRouter:
     """把 profile → provider/model 的解析与调用集中在一处。"""
 
+    MODEL_PROBE_MAX_TOKENS = 512
     BREAKER_THRESHOLD = 3
     BREAKER_COOLDOWN_SECONDS = 20.0
 
@@ -368,6 +401,18 @@ class ModelRouter:
                     if chunk.done:
                         outcome.finish_reason = chunk.finish_reason
                     yield chunk, outcome
+                no_output = outcome.no_output_reason
+                if no_output is not None:
+                    # Only the code and configured limit: do not log prompts,
+                    # private reasoning, provider body, or emitted content.
+                    logger.warning(
+                        "模型流无可见输出 provider=%s model=%s profile=%s code=%s max_output=%s",
+                        target.provider_id,
+                        target.model_id,
+                        profile,
+                        no_output,
+                        request.max_tokens,
+                    )
                 health.consecutive_failures = 0
                 health.last_latency_ms = int((time.monotonic() - started) * 1000)
                 health.last_error = None
@@ -495,7 +540,7 @@ class ModelRouter:
     async def probe_model(
         self, config: EffectiveConfig, provider_id: str, model_id: str
     ) -> ProbeResult:
-        """Use a tiny text request to verify that one listed model can generate."""
+        """Verify visible text with one bounded request; do not retry or fall back."""
         cfg = config.providers.get(provider_id)
         if cfg is None:
             return ProbeResult(ok=False, detail=f"provider 未登记: {provider_id}")
@@ -507,7 +552,11 @@ class ModelRouter:
         request = ModelRequest(
             model_id=model_id,
             messages=[ChatMessageIn(role="user", content="Reply with OK.")],
-            max_tokens=4,
+            # Reasoning and visible text can share this budget. Respect a smaller
+            # configured provider cap; stop reading as soon as visible text arrives.
+            max_tokens=min(
+                self.MODEL_PROBE_MAX_TOKENS, cfg.max_output_effective() or self.MODEL_PROBE_MAX_TOKENS,
+            ),
             profile="dialogue.fast",
             config_revision=config.revision,
             timeout_seconds=min(cfg.timeout_seconds, 30.0),
@@ -516,27 +565,37 @@ class ModelRouter:
         started = time.monotonic()
         try:
             async for chunk in stream:
-                if chunk.delta:
+                if chunk.delta.strip():
                     return ProbeResult(
                         ok=True,
                         detail="模型已返回文本",
                         latency_ms=int((time.monotonic() - started) * 1000),
                     )
                 if chunk.done:
+                    outcome = StreamOutcome(finish_reason=chunk.finish_reason)
+                    detail = (
+                        "本次探测达到输出上限，未收到可见文本"
+                        if outcome.no_output_reason == "output_limit"
+                        else "模型请求完成，但没有返回文本"
+                    )
                     return ProbeResult(
                         ok=False,
-                        detail="模型请求完成，但没有返回文本",
+                        detail=detail,
+                        inconclusive=True,
                         latency_ms=int((time.monotonic() - started) * 1000),
                     )
             return ProbeResult(
                 ok=False,
-                detail="模型连接结束，没有返回结果",
+                detail="连接已结束，未收到可见文本或结束标记",
+                inconclusive=True,
                 latency_ms=int((time.monotonic() - started) * 1000),
             )
         except ModelError as exc:
+            detail, inconclusive = _model_probe_error(exc)
             return ProbeResult(
                 ok=False,
-                detail=f"模型调用失败（{exc.kind.value}）",
+                detail=detail,
+                inconclusive=inconclusive,
                 latency_ms=int((time.monotonic() - started) * 1000),
             )
         except Exception:  # noqa: BLE001

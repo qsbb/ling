@@ -1475,6 +1475,7 @@ _MEMORY_BOUNDS: dict[str, tuple[float, float]] = {
 
 # 对话节奏的取值范围。同样单独一张表。
 _DIALOGUE_BOUNDS: dict[str, tuple[float, float]] = {
+    "direct_inbound_debug": (0, 1),
     "group_turn_budget": (1, 20),
     "proactive_daily_limit": (0, 20),
     "quiet_start_minute": (0, 1439),
@@ -1814,6 +1815,16 @@ def _dialogue_policy(raw: object) -> DialoguePolicy:
                 )
             )
         ),
+        direct_inbound_debug=bool(
+            int(
+                _clamp_in(
+                    _DIALOGUE_BOUNDS,
+                    "direct_inbound_debug",
+                    data.get("direct_inbound_debug"),
+                    int(d.direct_inbound_debug),
+                )
+            )
+        ),
         inbound_merge_enabled=bool(
             int(
                 _clamp_in(
@@ -2022,6 +2033,7 @@ def _dialogue_to_dict(policy: DialoguePolicy) -> dict[str, object]:
     等于 `dataclasses.fields(DialoguePolicy)`，漏字段会立刻红。
     """
     return {
+        "direct_inbound_debug": policy.direct_inbound_debug,
         "group_turn_budget": policy.group_turn_budget,
         "proactive_daily_limit": policy.proactive_daily_limit,
         "quiet_start_minute": policy.quiet_start_minute,

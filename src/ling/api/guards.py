@@ -115,3 +115,14 @@ OwnerWriteAction = Annotated[AuthContext, Depends(OwnerWriteGuard(content_type=N
 OwnerWriteUpload = Annotated[AuthContext, Depends(OwnerWriteGuard(content_type="multipart/form-data"))]
 # Preserve the update client's two specific origin error details.
 OwnerWriteUpdate = Annotated[AuthContext, Depends(OwnerWriteGuard(update_origin_details=True))]
+
+
+def same_origin_json_write(request: Request, auth: CurrentAuth) -> AuthContext:
+    """Authenticate writes where object-level policy allows the subject themself."""
+    _require_json_content_type(request)
+    if _origin_problem(request, auth) is not None:
+        raise LingError(ErrorCode.forbidden, "这个请求的来源不可信", status_code=403, detail="bad_origin")
+    return auth
+
+
+SameOriginWrite = Annotated[AuthContext, Depends(same_origin_json_write)]

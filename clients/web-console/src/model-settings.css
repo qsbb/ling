@@ -773,11 +773,15 @@
   overflow-wrap: anywhere;
 }
 
-.ms-model__probe-result--ok {
+.ms-model__probe-result--available {
   color: var(--ms-success, #28774b);
 }
 
-.ms-model__probe-result--error {
+.ms-model__probe-result--inconclusive {
+  color: var(--ms-muted);
+}
+
+.ms-model__probe-result--unavailable {
   color: var(--ms-danger);
 }
 

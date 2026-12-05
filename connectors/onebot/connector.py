@@ -55,13 +55,13 @@ from ling.ports.channel import (
     ReceiptQuery,
     StickerCollection,
     delivery_text_digest,
-    iter_outbound_attachments,
 )
 
 from .message import (
     ParsedMessage,
     build_outbound_segments,
     parse_message,
+    typed_image_ref,
     window_ref_for,
 )
 from .settings import OneBotConfig
@@ -293,9 +293,22 @@ class OneBotV11Connector(ChannelConnector):
         # 语音段在**构造阶段**就确定（可能是 base64 内联，几 MB），之后
         # 两条发送路径（首次 / 去装饰重发）都用同一份：重算会读两次文件，
         # 也可能因为签名 URL 的 TTL 在两份里不同而对不上。
+        if message.attachments:
+            origin, separator, target = message.window_ref.rpartition(":")
+            expected = f"{self.instance_id}:{'group' if message.is_group else 'private'}"
+            if not separator or origin != expected or not target.isascii() or not target.isdecimal():
+                raise ChannelError(ChannelErrorKind.rejected, "附件目标与 OneBot 会话实例或群/私聊类型不一致")
+        images = list(message.media_refs)
+        for item in message.attachments:
+            if item.modality is Modality.image:
+                # Never interpret a new typed image ref as an arbitrary local path or URL.
+                # Legacy managed images retain their existing dispatch semantics.
+                images.append(typed_image_ref(item.ref, allowed_hosts=self._config.media_allowed_hosts))
+            elif item.modality is not Modality.audio:
+                raise ChannelError(ChannelErrorKind.unsupported, "OneBot 未适配该类型附件，未发送")
         voice_segments = await self._voice_segments_for(message)
         group_id = self._target_id(message.window_ref) if message.is_group else None
-        if message.actions and not (message.text or message.media_refs or voice_segments):
+        if message.actions and not (message.text or images or voice_segments):
             completed, errors = await self._send_light_actions(message, group_id=group_id)
             if not completed and errors:
                 raise next((exc for exc in errors if exc.kind is ChannelErrorKind.uncertain), errors[0])
@@ -325,7 +338,7 @@ class OneBotV11Connector(ChannelConnector):
             reply_to = None
         params["message"] = build_outbound_segments(
             message.text,
-            list(message.media_refs),
+            images,
             mentions,
             reply_to,
             voice_segments=voice_segments,
@@ -356,7 +369,7 @@ class OneBotV11Connector(ChannelConnector):
             # 一条"已去掉引用重发"。
             params["message"] = build_outbound_segments(
                 message.text,
-                list(message.media_refs),
+                images,
                 voice_segments=voice_segments,
             )
             data = await self._call(action, params)
@@ -611,7 +624,7 @@ class OneBotV11Connector(ChannelConnector):
         """
         audios = [
             attachment
-            for attachment in iter_outbound_attachments(message)
+            for attachment in message.attachments
             if attachment.modality is Modality.audio
         ]
         if not audios:
@@ -1019,6 +1032,11 @@ class OneBotV11Connector(ChannelConnector):
             detail=detail,
         )
 
+    @property
+    def configured_account_id(self) -> str | None:
+        """The locally configured identity, not a claim that current login was verified."""
+        return self._config.self_id
+
     def platform_message_id_for_event(self, external_event_id: str) -> str | None:
         """外部事件 id → 平台 message_id（给上下文注入 `[msg_id:…]` 用）。
 
@@ -1242,6 +1260,8 @@ class OneBotV11Connector(ChannelConnector):
                 "OneBot 响应不是 JSON（可能已发送但无法确认）",
             ) from exc
 
+        if not isinstance(body, dict):
+            raise ChannelError(ChannelErrorKind.uncertain, "OneBot 响应缺少回执字段")
         status = str(body.get("status") or "")
         retcode = body.get("retcode")
         # **retcode 是权威字段**：成功必须 retcode == 0 且 status 不是 failed。
@@ -1526,6 +1546,21 @@ class OneBotV11Connector(ChannelConnector):
                 return raw, raw_parsed
         return message, parsed
 
+    def inbound_mention_diagnostic(self, payload: dict) -> tuple[bool | None, bool | None]:
+        """Return only protocol evidence, not a permission decision or raw identifiers.
+
+        The event's own self_id can disagree with the configured endpoint identity.
+        Report the comparison to the event's self_id independently of normalization
+        (which retains its existing configured-ID precedence). An event omitting its
+        self_id cannot prove an event-level match.
+        """
+        if payload.get("post_type") != "message" or payload.get("message_type") != "group":
+            return None, None
+        _, parsed = self._parse_inbound_message(payload)
+        event_self = str(payload.get("self_id") or "").strip()
+        has_at = parsed.has_at_segment
+        return (event_self in parsed.mention_ids if event_self else None), has_at
+
     def sticker_collection(self, payload: dict) -> StickerCollection | None:
         config = self._config
         if (
@@ -1603,6 +1638,38 @@ class OneBotV11Connector(ChannelConnector):
                 text = parse_message(source, self_id=self_id, forward_texts=iter(forwards)).text if names else named.text
                 updates["parts"] = [InputPart(modality=Modality.text, text=text), *envelope.parts[1:]]
         return envelope.model_copy(update=updates) if updates else envelope
+
+    async def mutual_group_ids(
+        self, *, account_ref: str, candidates: frozenset[str],
+    ) -> frozenset[str]:
+        """Verify server-side membership for the connected bot and the exact QQ account."""
+        if not candidates or not account_ref.isascii() or not account_ref.isdigit():
+            return frozenset()
+        try:
+            async with asyncio.timeout(2):
+                groups = await self._call("get_group_list", {"no_cache": True})
+                if not isinstance(groups, list):
+                    return frozenset()
+                joined = {str(row.get("group_id")) for row in groups if isinstance(row, dict)}
+                semaphore = asyncio.Semaphore(8)
+
+                async def is_member(group_id: str) -> str | None:
+                    async with semaphore:
+                        try:
+                            member = await self._call("get_group_member_info", {
+                                "group_id": group_id, "user_id": account_ref, "no_cache": True,
+                            })
+                        except ChannelError:
+                            return None
+                    if (isinstance(member, dict) and str(member.get("user_id")) == account_ref
+                            and str(member.get("group_id")) == group_id):
+                        return group_id
+                    return None
+
+                results = await asyncio.gather(*(is_member(group) for group in candidates & joined))
+                return frozenset(group for group in results if group is not None)
+        except (ChannelError, TimeoutError):
+            return frozenset()
 
     async def _group_member_info(self, group_id: str, account: str) -> dict:
         key = (group_id, account)

@@ -106,6 +106,7 @@ from ling.infra.models import (
     PresenceState,
     RelationshipState,
     SceneCommitRow,
+    ScheduleIntentionRow,
     ScheduleSegmentRow,
     SelfExperienceRow,
     WorldPlace,
@@ -497,7 +498,8 @@ _OUTLINE_INSTRUCTIONS = """你是角色「{name}」的日计划器。
    "intention_proposals": [{{"theme": "...", "target_start_day": "YYYY-MM-DD",
    "target_end_day": "YYYY-MM-DD", "source_ref": "输入里的短 ID"}}]}}
    `intention_proposals` 可省略；**不要**输出解释、Markdown 代码块或其它字段。
-2. 5–8 个大块为目标；可以更少，但**不能为空**。这些是**意向**，不是已经发生的事。
+2. 这些是**意向**，不是已经发生的事。没有合适活动可以留空：
+   有 calendar_target 的输入允许 segments=[]；其他输入至少一段，不要为填满而安排。
 3. 时间必须是带时区偏移的 ISO-8601，精确到分钟；`end_at` 必须晚于 `start_at`。
 4. 不得写过去；不得早于上面说的可变起点；不得跨出计划日窗口。
 5. 段与段之间**不得重叠**（可以有空档，空档表示还没决定，不是你随便填的理由）。
@@ -511,7 +513,9 @@ _OUTLINE_INSTRUCTIONS = """你是角色「{name}」的日计划器。
     具体时段仍待定。
 11. 引用意向只能在 `intention_id` 里填 `future_intents.items[].id` 给出的**短 ID**；
     不要编造 ID。只有出现在 `future_intents.prep_ready` 里（已确认且有可信准备
-    依据）的意向，才允许为她写"为它做准备"的段；其它意向最多影响她的措辞。
+    依据）的意向，才允许为她写"为它做准备"的段。
+    calendar_target 则是角色当天可以选择尝试的软事项：她可以不做。若挑中它，请在
+    它自己的日期范围内只安排一次、保留 intention_id，时长仅供参考；不要把它当约定。
 12. `intention_proposals` 至多 2 条，只能是她**新的候选**（系统只会把它们记成
     `proposed`）：不得给状态/优先级/可见范围；`source_ref` 必须是输入里给出的
     短 ID（`future_intents.items[].id` 或 `memory.evidenced_experiences[].id`），
@@ -1034,6 +1038,7 @@ async def load_commitment_anchors(
     每条锚点都带可追溯的 ``source_id``（``commitment:<id>`` /
     ``agenda_plan:<id>``）：冲突清单与段的 ``source_event_ids`` 要能指回来源。
     """
+    from ling.domains.agenda.calendar import PRIVATE_APPOINTMENT, load_occurrences
     from ling.domains.goals.service import commitment_source_ref, readable_commitment
 
     anchors: list[Anchor] = []
@@ -1085,7 +1090,17 @@ async def load_commitment_anchors(
                 source_id=f"agenda_plan:{plan_row.id}",
             )
         )
-    anchors.sort(key=lambda item: item.start_at)
+    for occurrence in await load_occurrences(
+        session, actor_id=actor_id, window_start=window_start, window_end=window_end,
+    ):
+        anchors.append(Anchor(
+            kind=COMMITMENT_ANCHOR,
+            start_at=occurrence.start_at,
+            end_at=occurrence.end_at,
+            title=PRIVATE_APPOINTMENT,
+            source_id=occurrence.source_id,
+        ))
+    anchors.sort(key=lambda item: (item.start_at, item.end_at, item.source_id))
     return anchors
 
 
@@ -1122,6 +1137,7 @@ class PlannedBlock:
     intention_short_id: str | None = None
     intention_id: str | None = None
     preparation: bool = False
+    calendar_target: bool = False
 
 
 @dataclass(frozen=True)
@@ -1234,7 +1250,9 @@ def validate_outline(
     problems: list[str] = []
     if not isinstance(segments, list):
         raise OutlineValidationError(["segments 必须是数组"])
-    if len(segments) < OUTLINE_MIN_BLOCKS:
+    if len(segments) < OUTLINE_MIN_BLOCKS and not (
+        future_intents and any(item.calendar_timezone for item in future_intents.items)
+    ):
         raise OutlineValidationError(["segments 为空：至少要有 1 个意向块"])
     if len(segments) > OUTLINE_MAX_BLOCKS:
         problems.append(
@@ -1246,6 +1264,7 @@ def validate_outline(
     }
 
     blocks: list[PlannedBlock] = []
+    selected_calendar: set[str] = set()
     for index, raw in enumerate(segments):
         label = f"segments[{index}]"
         if not isinstance(raw, dict):
@@ -1291,7 +1310,7 @@ def validate_outline(
                     "（只能引用 future_intents.items[].id 给出的短 ID）"
                 )
                 continue
-            if cited.state == "confirmed" and not cited.prep_ready:
+            if cited.state == "confirmed" and not (cited.prep_ready or cited.calendar_timezone):
                 # 已确认的目标被引用，只可能是"给它做准备"——但用户确认目标**不**
                 # 顺带确认准备事项（设计 §3A）：还要另有 prep_source_ref，且今天
                 # 确实到了准备截止日。两条缺一条都不能写准备段。
@@ -1317,6 +1336,18 @@ def validate_outline(
         if end <= start:
             problems.append(f"{label} 的 end_at 必须晚于 start_at")
             continue
+        if cited and cited.calendar_timezone:
+            zone = cited.calendar_timezone
+            if not (
+                cited.target_start_day <= plan_day_for(start, zone)
+                <= plan_day_for(end - timedelta(microseconds=1), zone) <= cited.target_end_day
+            ):
+                problems.append(f"{label} 超出日历意向日期")
+                continue
+            if cited.intention_id in selected_calendar:
+                problems.append(f"{label} 与另一段使用了同一个日历意向")
+                continue
+            selected_calendar.add(cited.intention_id)
         if start < not_before:
             problems.append(f"{label} 写到了过去/早于可变起点（{start.isoformat()}）")
             continue
@@ -1337,7 +1368,8 @@ def validate_outline(
                 flexibility=flexibility,
                 intention_short_id=cited.short_id if cited else None,
                 intention_id=cited.intention_id if cited else None,
-                preparation=bool(cited and cited.state == "confirmed"),
+                preparation=bool(cited and cited.state == "confirmed" and not cited.calendar_timezone),
+                calendar_target=bool(cited and cited.calendar_timezone),
             )
         )
 
@@ -2070,10 +2102,12 @@ class FutureIntent:
     source_kind: str
     priority: int
     prep_ready: bool = False
+    calendar_timezone: str | None = None
+    calendar_duration_minutes: int | None = None
 
     def as_dict(self) -> dict[str, object]:
         """给 prompt 的形状：只有设计 §3A 允许的短字段（无可见范围/证据/正文）。"""
-        return {
+        payload: dict[str, object] = {
             "id": self.short_id,
             "kind": self.kind,
             "title": self.title,
@@ -2083,6 +2117,14 @@ class FutureIntent:
             "source_kind": self.source_kind,
             "priority": self.priority,
         }
+        if self.calendar_timezone:
+            payload["calendar_target"] = {"timezone": self.calendar_timezone}
+            if self.calendar_duration_minutes is not None:
+                payload["calendar_target"] = {
+                    "timezone": self.calendar_timezone,
+                    "duration_minutes_hint": self.calendar_duration_minutes,
+                }
+        return payload
 
 
 @dataclass(frozen=True)
@@ -2194,15 +2236,25 @@ async def load_future_intents(
     进 prompt 之前调 :meth:`IntentService.expire_due`（零模型、纯状态机）完成。
     本函数只负责"读当前有效的行、做有界截断"。
     """
+    from ling.domains.agenda.calendar import CALENDAR_SOURCE
+
     service = IntentService(session, actor_id=actor_id)
     horizon_end = plan_day + timedelta(days=FUTURE_INTENT_DAYS)
     views = await service.list_active(start_day=plan_day, end_day=horizon_end)
 
     eligible = [
         view for view in views if str(view.visibility) in INTENT_PROMPT_VISIBILITIES
+        and (
+            not view.source_ref.startswith(f"{CALENDAR_SOURCE}:")
+            or view.calendar_selected_day in (None, plan_day)
+        )
     ]
     # 受众过滤掉的行**不**计入 "还有 N 条"：那是"她看不到内容的私有目标"，
     # 连条数都不该被拿去猜（与时间轴只报 `has_private_content` 同口径）。
+    if any(view.source_ref.startswith(f"{CALENDAR_SOURCE}:") for view in eligible):
+        # Only transport order for a bounded prompt, not a role-choice policy.
+        # No user/model/confirmed ranking decides which calendar event is done.
+        eligible.sort(key=lambda view: (view.target_start_day, view.intention_id))
     aliases = _alias_many([view.intention_id for view in eligible])
 
     per_day: dict[date, int] = {}
@@ -2226,6 +2278,10 @@ async def load_future_intents(
                 source_kind=view.source_kind,
                 priority=view.priority,
                 prep_ready=intent_prep_ready(view, plan_day=plan_day),
+                calendar_timezone=(
+                    view.target_timezone if view.source_ref.startswith(f"{CALENDAR_SOURCE}:") else None
+                ),
+                calendar_duration_minutes=view.calendar_duration_minutes,
             )
         )
     omitted = len(eligible) - len(chosen)
@@ -2887,6 +2943,8 @@ class SegmentDraft:
     parent_id: str | None = None
     intention_id: str | None = None
     preparation_for_day: date | None = None
+    calendar_intention_id: str | None = None
+    visibility: str | None = None
     # 来源 id 与 ``reason:<code>``。原因码只落这里和 `day_plans.last_error_code`
     # （设计 §6），不新增列/表。
     source_event_ids: list[str] = field(default_factory=list)
@@ -3003,6 +3061,15 @@ async def _commit_revision(
     floor = max(now, _aware(row.window_start_at), not_before or now)
 
     async with session.begin_nested():
+        requested = sorted({s.calendar_intention_id for s in segments if s.calendar_intention_id})
+        intent_rows = {}
+        if requested:
+            for intent in await session.scalars(select(ScheduleIntentionRow).where(
+                ScheduleIntentionRow.actor_id == row.actor_id,
+                ScheduleIntentionRow.id.in_(requested),
+                ScheduleIntentionRow.state.in_(("planned", "confirmed")),
+            ).order_by(ScheduleIntentionRow.id).with_for_update()):
+                intent_rows[intent.id] = intent
         # 只动"还没开始"的当前段：已过去的、已经开始的段是历史，不改写。
         # 锚点若已开始（当天凌晨那段预计睡眠）也保留，避免把"正在睡"翻成缺口。
         await session.execute(
@@ -3043,6 +3110,7 @@ async def _commit_revision(
             "state": state,
             "generation_source": source,
             "last_error_code": error_code,
+            "calendar_refresh_required": False,
             "timezone": timezone,
             "timezone_source": timezone_source,
             "timezone_revision": timezone_revision,
@@ -3064,6 +3132,15 @@ async def _commit_revision(
             raise StaleRevisionError(expected)
         created: list[tuple[ScheduleSegmentRow, SegmentDraft]] = []
         for draft in drafts:
+            if draft.calendar_intention_id:
+                selected_intent = intent_rows.get(draft.calendar_intention_id)
+                if selected_intent is None or selected_intent.calendar_selected_day not in (None, row.plan_day):
+                    # Stale cross-day proposal: do not quietly move it elsewhere.
+                    continue
+                if selected_intent.calendar_selected_day is None:
+                    selected_intent.calendar_selected_day = row.plan_day
+                    selected_intent.revision += 1
+                    selected_intent.horizon_rev += 1
             segment = ScheduleSegmentRow(
                 id=new_id("seg"),
                 plan_id=row.id,
@@ -3084,6 +3161,7 @@ async def _commit_revision(
                 revision_created=new_revision,
                 revision_ended=None,
                 source_event_ids=list(draft.source_event_ids),
+                visibility=draft.visibility,
                 created_at=now,
                 updated_at=now,
             )
@@ -3091,7 +3169,7 @@ async def _commit_revision(
             created.append((segment, draft))
         await session.flush()
     await session.refresh(row)
-    return new_revision, len(drafts), created
+    return new_revision, len(created), created
 
 
 class StaleRevisionError(RuntimeError):
@@ -3768,6 +3846,7 @@ async def ensure_day_plan(
         row.state in ("ready", "degraded")
         and int(row.revision) > 0
         and snapshot_same
+        and not row.calendar_refresh_required
         and not force
     ):
         return _outcome(
@@ -3952,6 +4031,8 @@ async def ensure_day_plan(
                 source_event_ids: list[str] = []
                 if block.intention_id:
                     source_event_ids.append(f"intention:{block.intention_id}")
+                    if block.calendar_target:
+                        source_event_ids.append("life_calendar")
                 if link is None and block.preparation and unplaced_reason:
                     # 本来要当准备段却没落成（没空档/资格在调用间变了）：只记原因码，
                     # 段本身仍是普通可选块，不冒充"今天要准备"。
@@ -3959,13 +4040,17 @@ async def ensure_day_plan(
                 drafts.append(
                     SegmentDraft(
                         kind=block.kind,
-                        title=block.title,
+                        # The full text was needed by the planner, not the legacy timeline
+                        # or chat. Owner calendar can still resolve the source intention.
+                        title="私人安排" if block.calendar_target else block.title,
                         start_at=block.start_at,
                         end_at=block.end_at,
                         place_id=block.place_id,
                         source="model",
                         intention_id=link.intention_id if link else None,
                         preparation_for_day=link.preparation_for_day if link else None,
+                        calendar_intention_id=block.intention_id if block.calendar_target else None,
+                        visibility=Visibility.actor_private.value if block.calendar_target else None,
                         source_event_ids=source_event_ids,
                     )
                 )

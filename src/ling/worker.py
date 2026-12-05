@@ -41,6 +41,7 @@ from ling.config import get_settings, warn_deprecated_env
 from ling.contracts.v1 import CapabilityDescriptor, LightInteractionAction, ReplyTarget
 from ling.domains.media.errors import MediaRefError
 from ling.domains.media.jobs import MEDIA_READ_TOPIC, STICKER_TAG_TOPIC
+from ling.domains.memory.group_jargon import GROUP_JARGON_TOPIC
 from ling.infra.db import dispose_engine, init_engine, session_scope
 from ling.infra.models import OutboxEvent, Turn, utcnow
 from ling.kernel.visibility import (
@@ -244,7 +245,7 @@ async def _link_entity_for(
 
 
 async def _extract_candidates(
-    *, user_text: str, actor_text: str, is_group: bool
+    *, user_text: str, actor_text: str, is_group: bool, dossier_labels: list[dict] | None = None,
 ) -> list:
     """用模型提炼候选断言；模型不可用时退回正则。
 
@@ -277,7 +278,8 @@ async def _extract_candidates(
                 ChatMessageIn(
                     role="user",
                     content=build_prompt(
-                        user_text=user_text, actor_text=actor_text, is_group=is_group
+                        user_text=user_text, actor_text=actor_text, is_group=is_group,
+                        dossier_labels=dossier_labels,
                     ),
                 )
             ]
@@ -291,6 +293,7 @@ async def _extract_candidates(
             # 能不能提炼**不在这里判断**：`resolve_profile` 说了算，
             # 它把「显式 → 创作槽位 → 不可用」判完，路由再据此抛错。
             chunks: list[str] = []
+            terminal = None
             async for chunk, _outcome in router.stream(  # type: ignore[attr-defined]
                 effective,
                 profile="memory.extract",
@@ -298,10 +301,12 @@ async def _extract_candidates(
                 # 提炼失败就用降级路径，不要让路由再换模型重试
                 allow_fallback=False,
             ):
+                if reason := getattr(chunk, "finish_reason", None):
+                    terminal = reason
                 if chunk.delta:
                     chunks.append(chunk.delta)
         # 模型明确给出空结果，说明"确实没有可记的"，不用正则硬凑
-        return parse_candidates("".join(chunks))
+        return parse_candidates("".join(chunks), dossier_count=len(dossier_labels or []) if terminal == "stop" else 0)
     except Exception as exc:  # noqa: BLE001 - 提炼失败不能影响主流程
         # **只记异常类型是不够的**：`ModelError` 有十几种原因（超时、限流、
         # 密钥无效、职责没绑…），类型名一律是 "ModelError"，光看它没法排查。
@@ -456,6 +461,33 @@ async def handle_shared_arrangement(payload: dict) -> None:
         )
 
 
+@handler(GROUP_JARGON_TOPIC)
+async def handle_group_jargon(payload: dict) -> None:
+    from ling.domains.memory.group_jargon import extract_group_jargon
+    from ling.infra.security import SecretBox
+    from ling.settings.service import ConfigService
+
+    router = _MEMORY_ROUTER
+    if router is None:
+        raise RuntimeError("群词汇提炼模型路由未就绪")
+    settings = get_settings()
+    async with session_scope() as session:
+        effective = await ConfigService(
+            session, SecretBox(settings), test_mode_default=settings.test_mode,
+            persona_id=settings.persona_id,
+        ).effective()
+    if not effective.resolve_profile("memory.extract").usable:
+        return
+
+    async def generate(prompt: str, source: str) -> str:
+        return await _stream_memory_extract(router, effective, prompt, source)
+
+    await extract_group_jargon(
+        group_id=payload["group_id"], window_id=payload["window_id"],
+        bucket=payload["bucket"], slice_id=payload["slice_id"], generate=generate,
+    )
+
+
 @handler("memory.extract")
 async def handle_memory_extract(payload: dict) -> None:
     """从一轮已完成对话中提取记忆（设计文档 §8.1 memory.extract 职责）。
@@ -560,6 +592,7 @@ async def handle_memory_extract(payload: dict) -> None:
         # 事务里了，它会被一起提交。表现是"删完记忆之后库里又多了一条情节"。
         # 顺序调过来之后，两道栅栏之间**没有任何写入**，作废才是真的作废。
         from ling.contracts.v1 import MemoryProposal
+        from ling.domains.identity import organizer
         from ling.domains.memory.entities import EntityService
         from ling.domains.memory.extract import (
             MAX_CANDIDATES,
@@ -570,11 +603,22 @@ async def handle_memory_extract(payload: dict) -> None:
             gate,
         )
         from ling.infra.models import MemoryEpisode
+        from ling.ports.memory_extract import DossierPick
 
+        dossier = (
+            await organizer.prepare(
+                session, window.actor_id, subject_id, source, completed_reply=completed_actor_message,
+            )
+            if source is not None and window is not None and not is_group else None
+        )
+        usable = dossier is not None and bool(dossier.choices)
+        dossier_digest = dossier.digest() if dossier and usable else ""
         candidates = await _extract_candidates(
             user_text=source.text if source is not None else user_text,
-            actor_text=actor_text,
+            actor_text=dossier.reply.text if dossier and usable else actor_text,
             is_group=is_group,
+            **({"dossier_labels": [{"field": c.field, "value": c.value} for c in dossier.choices]}
+               if dossier and usable else {}),
         )
         # **第二次栅栏**：模型提炼是慢操作（可能几十秒）。前面那次检查之后
         # 用户完全可能已经点了删除——不在这里再确认一次，提炼结果就会在
@@ -589,6 +633,13 @@ async def handle_memory_extract(payload: dict) -> None:
                 "memory.extract 作废：模型提炼期间发生过遗忘请求 turn=%s", turn_id
             )
             return
+
+        if dossier and dossier_digest and source is not None and window is not None:
+            await organizer.record(
+                session, window.actor_id, subject_id, source, dossier,
+                [c for c in candidates if isinstance(c, DossierPick)], dossier_digest,
+                completed_reply=completed_actor_message,
+            )
 
         # The long-term index keeps the user's account of the conversation.
         # Ling's previous reply remains available from the retained transcript on
@@ -896,7 +947,9 @@ async def handle_commitment_dispatch(payload: dict) -> None:
             from ling.infra.models import CommitmentRow, Window
 
             row = await session.get(CommitmentRow, commitment.commitment_id, with_for_update=True, populate_existing=True)
-            if row is None or row.state != "active":
+            # The due scan is only a candidate snapshot. Reschedule can commit
+            # before this row lock without changing the active state.
+            if row is None or row.state != "active" or row.due_at > utcnow():
                 continue
             route_window = await session.get(Window, commitment.window_id) if commitment.window_id else None
             if commitment.conversation_source:
@@ -2753,6 +2806,129 @@ async def _proactive_voice_allowed(
         return bool(current.dialogue.proactive_delivery_enabled)
 
 
+async def _focused_reply_source(session, config, window, result):
+    """Return the local platform id only if the full approved batch is still live."""
+    from ling.domains.attention.focused import (
+        FOCUSED_ACCOUNT_KEY,
+        FOCUSED_PICKED,
+        FOCUSED_SOURCE_TTL,
+    )
+    from ling.domains.conversation.service import PLATFORM_MESSAGE_ID_SCOPE
+    from ling.infra.models import IdempotencyKey, Message, Window
+    from ling.kernel.access import check_access
+    from ling.kernel.group_focus import focused_mode
+    from ling.kernel.visibility import group_id_from_window_ref
+
+    if not await _group_reply_delivery_enabled(config):
+        return None
+    settings = get_settings()
+    current = await session.get(Window, window.id, populate_existing=True)
+    if (
+        focused_mode(settings, current) != "on"
+        or current is None or not current.platform_reference
+        or not result.speaker_subject_id or result.target_message_id not in result.read_message_ids
+    ):
+        return None
+    sources = (await session.scalars(select(Message).where(
+        Message.window_id == current.id, Message.role == "user",
+        Message.id.in_(result.read_message_ids), Message.attention_state == "seen",
+        Message.retracted_at.is_(None), Message.memory_hidden_at.is_(None),
+    ).execution_options(populate_existing=True))).all()
+    if len(sources) != len(set(result.read_message_ids)):
+        return None
+    group_id = group_id_from_window_ref(current.platform_reference)
+    if not group_id:
+        return None
+    accounts = dict((await session.execute(select(IdempotencyKey.key, IdempotencyKey.result_ref).where(
+        IdempotencyKey.scope == FOCUSED_ACCOUNT_KEY,
+        IdempotencyKey.key.in_(result.read_message_ids),
+    ))).all())
+    if any(not accounts.get(item.id) or not check_access(
+        accounts[item.id], mode=settings.access_mode, allow_list=settings.access_list,
+        group_id=group_id, allow_groups=settings.access_groups,
+    ).allowed for item in sources):
+        return None
+    source = next((msg for msg in sources if msg.id == result.target_message_id), None)
+    if (
+        source is None or source.sender_subject_id != result.speaker_subject_id
+        or source.handled_reason != FOCUSED_PICKED
+        or source.created_at < utcnow() - FOCUSED_SOURCE_TTL
+    ):
+        return None
+    return await session.scalar(select(IdempotencyKey.result_ref).where(
+        IdempotencyKey.scope == PLATFORM_MESSAGE_ID_SCOPE,
+        IdempotencyKey.key == source.id,
+    ))
+
+
+async def _claim_focused_reply(session, window_id: str, message_id: str) -> bool:
+    from sqlalchemy.dialects.postgresql import insert
+
+    from ling.infra.models import IdempotencyKey
+    from ling.infra.security import new_id
+
+    claim = await session.scalar(insert(IdempotencyKey).values(
+        id=new_id("idem"), scope="group_participation", key=message_id, result_ref=window_id,
+    ).on_conflict_do_nothing(
+        index_elements=[IdempotencyKey.scope, IdempotencyKey.key],
+    ).returning(IdempotencyKey.id))
+    # Persist before generation and any network send. Unknown outcomes never auto-retry.
+    await session.commit()
+    return claim is not None
+
+
+@dataclass
+class _GroupReplyEvidence:
+    status: str = "generation_failed"
+    reason: str = "no_deliverable_output"
+    turn_id: str | None = None
+    parts_sent: int | None = None
+    parts_total: int | None = None
+
+    def receipt_progress(self, sent: int, total: int, *, uncertain: bool = False) -> None:
+        self.parts_sent, self.parts_total = sent, total
+        if uncertain:
+            self.status, self.reason = "delivery_unknown", "delivery_uncertain"
+        elif sent == total:
+            self.status, self.reason = "delivered", "delivery_confirmed"
+        elif sent:
+            self.status, self.reason = "send_failed", "delivery_partial"
+        else:
+            self.status, self.reason = "send_failed", "delivery_not_confirmed"
+
+
+async def _deliver_focused_reaction(
+    session, config, window, result, *, evidence: _GroupReplyEvidence | None = None,
+) -> tuple[bool | None, str]:
+    from ling.capabilities.delivery import DeliveryService
+    from ling.contracts.v1 import EmojiLikeAction
+    from ling.infra.security import new_id
+    from ling.ports.channel import OutboundMessage
+
+    platform_id = await _focused_reply_source(session, config, window, result)
+    if not platform_id:
+        return None, "focus_no_longer_available"
+    connector = await _connector_for_window(window)
+    if connector is None or not connector.capabilities().supports_emoji_like:
+        return None, "reaction_unsupported"
+    if not await _claim_focused_reply(session, window.id, result.target_message_id):
+        return None, "participation_already_claimed"
+    if await _focused_reply_source(session, config, window, result) != platform_id:
+        return None, "focus_no_longer_available"
+    outcome = await DeliveryService(session).deliver(
+        connector=connector,
+        message=OutboundMessage(
+            operation_id=new_id("op"), window_ref=window.platform_reference,
+            is_group=True, text="", actions=[EmojiLikeAction(message_ref=platform_id, emoji_id="👍")],
+        ),
+        actor_id=window.actor_id, subject_id=result.speaker_subject_id,
+        plan_id=f"focus_{result.target_message_id}", part_ordinal=1,
+    )
+    if evidence is not None:
+        evidence.receipt_progress(int(outcome.delivered), 1, uncertain=outcome.state.value == "uncertain")
+    return outcome.delivered, "" if outcome.delivered else outcome.state.value
+
+
 async def _reply_in_group_window(  # noqa: ANN001
     *,
     session,
@@ -2760,6 +2936,7 @@ async def _reply_in_group_window(  # noqa: ANN001
     window,
     result,
     runtime_snapshot=None,
+    evidence: _GroupReplyEvidence | None = None,
 ) -> tuple[bool, str]:
     """把「决定回了」变成「真的发出去了」：生成 → 投递。
 
@@ -2775,7 +2952,7 @@ async def _reply_in_group_window(  # noqa: ANN001
     """
     from ling.domains.conversation.service import ConversationService
     from ling.infra.security import new_id
-    from ling.kernel.turn import CancelRegistry, TurnCoordinator
+    from ling.kernel.turn import CancelRegistry, StagedReply, TurnCoordinator
     from ling.settings.window_policy import (
         record_conversation_attempt_snapshot,
         runtime_window_snapshot,
@@ -2784,19 +2961,36 @@ async def _reply_in_group_window(  # noqa: ANN001
     settings = get_settings()
     router = _MEMORY_ROUTER
     if router is None:
+        if evidence is not None:
+            evidence.status, evidence.reason = "provider_failed", "provider_unavailable"
         return False, "模型路由未就绪"
 
     # 生成用的 subject 是**最近开口的那个人**：群窗口的 subject 是主人，
     # 拿它当"对谁"是错误归属（与决策侧取 speaker 保持一致）。
-    subject_id = result.speaker_subject_id or window.subject_id
+    is_focused = bool(getattr(result, "focused", False))
+    focus_platform_id = None
+    if is_focused:
+        focus_platform_id = await _focused_reply_source(session, config, window, result)
+        if not focus_platform_id or not await _claim_focused_reply(session, window.id, result.target_message_id):
+            if evidence is not None:
+                evidence.status, evidence.reason = "rule_skip", "group_reply_source_unavailable"
+            return False, "接话对象已失效或这次参与已认领"
+        subject_id = result.speaker_subject_id
+    else:
+        subject_id = result.speaker_subject_id or window.subject_id
     snapshot = runtime_snapshot or await runtime_window_snapshot(config, window.id)
     effective = snapshot.config
     conversation = ConversationService(session, actor_id=settings.actor_id)
     turn = await conversation.create_turn(
         window.id,
-        client_turn_id=new_id("attn"),
+        client_turn_id=f"focus_{result.target_message_id}" if is_focused else new_id("attn"),
         config_revision=effective.revision,
     )
+    if evidence is not None:
+        evidence.turn_id = turn.id
+    group_interest = getattr(result, "group_interest", None)
+    if group_interest is not None:
+        turn.group_interest = group_interest
     await record_conversation_attempt_snapshot(
         session,
         turn_id=turn.id,
@@ -2813,6 +3007,7 @@ async def _reply_in_group_window(  # noqa: ANN001
         actor_id=settings.actor_id,
         persona_id=snapshot.persona,
         cancels=CancelRegistry(),
+        stage_reply_for_delivery=is_focused,
         # 群聊自动回复同样走记忆检索：没有这个读取器就只能用环境变量那套。
         secret_reader=_SECRET_CACHE.get,
     )
@@ -2823,6 +3018,9 @@ async def _reply_in_group_window(  # noqa: ANN001
         # 这一批消息在 poll 之前就已经落库，会作为窗口历史进上下文；
         # 这里把批次文本作为"她正在回什么"的输入。
         user_text=result.batch_text,
+        focus_only=is_focused,
+        current_message_platform_id=focus_platform_id,
+        **({"jargon_audience": result.jargon_audience} if getattr(result, "jargon_audience", None) else {}),
         config=effective,
         persona_id=snapshot.persona,
         # 群回复发生在窗口所属渠道上，能力取自该渠道的连接器声明。
@@ -2833,6 +3031,7 @@ async def _reply_in_group_window(  # noqa: ANN001
     )
 
     reply_text = ""
+    staged_reply: StagedReply | None = None
     state = "unknown"
     expression: dict | None = None
     actions: list[LightInteractionAction] = []
@@ -2844,6 +3043,8 @@ async def _reply_in_group_window(  # noqa: ANN001
         try:
             event = await asyncio.wait_for(queue.get(), timeout=180.0)
         except TimeoutError:
+            if evidence is not None:
+                evidence.reason = "group_generation_timeout"
             return False, "生成超时"
         if event is None:
             break
@@ -2853,9 +3054,22 @@ async def _reply_in_group_window(  # noqa: ANN001
             state = str(data.get("state") or name)
             message = data.get("message") or {}
             reply_text = str(message.get("text") or "")
+            draft = data.get("staged_reply")
+            if isinstance(draft, StagedReply):
+                staged_reply = draft
+                reply_text = draft.text
             expression = data.get("expression") or expression
             actions, reply_target = read_light_interactions(data)
+            if evidence is not None and data.get("decision") == "silence":
+                evidence.status, evidence.reason = "model_silence", "model_chose_silence"
             if name == "turn.failed":
+                if evidence is not None:
+                    from ling.kernel.bridge import _PROVIDER_FAILURE_CODES
+
+                    error = data.get("error")
+                    code = error.get("code") if isinstance(error, dict) else None
+                    if isinstance(code, str) and code in _PROVIDER_FAILURE_CODES:
+                        evidence.status, evidence.reason = "provider_failed", code
                 # 与入站桥同一段说明（`describe_turn_failure`）：``ModelError``
                 # 那条路不填 ``detail``，只读 detail 会让日志只剩
                 # 「失败：turn.failed |」——用户无从知道该改密钥、模型名还是额度。
@@ -2865,6 +3079,23 @@ async def _reply_in_group_window(  # noqa: ANN001
                 logger.warning(
                     "群聊回应轮次 %s 失败（%s）：%s", turn.id, state, failure
                 )
+    if is_focused:
+        if staged_reply is None:
+            why = f"state={state}" + (f"，{failure}" if failure else "")
+            return False, f"生成没有产出文本（{why}）"
+        if staged_reply.chose_voice:
+            return False, "试点轮询只支持文字"
+        if await _focused_reply_source(session, config, window, result) != focus_platform_id:
+            return False, "接话对象已经变化"
+        # This pilot emits only a text reply or a separately chosen light action.
+        # Never let generated markers redirect it to a different participant.
+        expression = {}
+        actions = []
+        if reply_target is not None:
+            if reply_target.message_ref != focus_platform_id:
+                return False, "引用与选择对象不一致"
+            reply_target = ReplyTarget(message_ref=focus_platform_id)
+
     from ling.capabilities.voice_reply import VoiceReplyService
     from ling.infra.models import Message
 
@@ -2878,12 +3109,20 @@ async def _reply_in_group_window(  # noqa: ANN001
         .limit(1)
     )
     if voice_message is not None:
+        if is_focused:
+            return False, "试点轮询只支持文字"
         channel = str(window.channel or "")
         if channel in {"", "web"}:
+            if evidence is not None and voice_message.speech_state == "ready":
+                evidence.status, evidence.reason = "delivered", "group_reply_web_visible"
             return voice_message.speech_state == "ready", ""
         connector = await _connector_for_window(window)
         if connector is None:
+            if evidence is not None:
+                evidence.status, evidence.reason = "send_failed", "connector_unavailable"
             return False, "语音来源实例当前不可用"
+        if evidence is not None:
+            evidence.status, evidence.reason = "delivery_unknown", "group_voice_unconfirmed"
         delivered = await VoiceReplyService(session, settings=settings).deliver(
             voice_message,
             connector=connector,
@@ -2903,20 +3142,30 @@ async def _reply_in_group_window(  # noqa: ANN001
 
     channel = str(window.channel or "")
     if channel in {"", "web"}:
+        if is_focused:
+            return False, "试点轮询需要平台投递回执"
         # Web 面板本身就是投递面：轮次已经把她的话写进 messages，
         # 用户下次打开就能看到。没有外部渠道可发，也不算失败。
+        if evidence is not None:
+            evidence.status, evidence.reason = "delivered", "group_reply_web_visible"
         return True, ""
 
     window_ref = window.platform_reference
     try:
         connector = await _connector_for_window(window)
     except Exception as exc:  # noqa: BLE001 - 构造失败按"没发出去"处理
+        if evidence is not None:
+            evidence.status, evidence.reason = "send_failed", "connector_unavailable"
         return False, f"渠道 {channel} 连接器构造失败：{type(exc).__name__}"
     if connector is None:
+        if evidence is not None:
+            evidence.status, evidence.reason = "send_failed", "connector_unavailable"
         return False, f"渠道 {channel} 没有可用的连接器"
 
     window_ref = window.platform_reference
     if not window_ref:
+        if evidence is not None:
+            evidence.status, evidence.reason = "rule_skip", "group_reply_source_unavailable"
         return False, "窗口缺少平台标识（window_ref），无法投递"
 
     from ling.capabilities.chunking import PART_DELAY_SECONDS, plan_parts
@@ -2955,7 +3204,7 @@ async def _reply_in_group_window(  # noqa: ANN001
     # 正是为此提供的字段——"调用方必须用这个，不能用原始文本"。
     speak_choice = parse_speak_choice(reply_text)
     speech = None
-    if speak_choice.speak:
+    if speak_choice.speak and not is_focused:
         speech = await _prepare_speech_reply(effective=effective, session=session)
     # 只在她**真的选了语音**时才用剥过的正文：没写 `[speak]` 时 `text` 与原文
     # 逐字节相同（`parse_speak_choice` 只在匹配到起始控制区时才改它），所以
@@ -2975,19 +3224,31 @@ async def _reply_in_group_window(  # noqa: ANN001
         return False, "回复文本为空"
 
     service = DeliveryService(session)
-    plan_id = f"plan_{new_id('attn')}"
+    plan_id = f"focus_{result.target_message_id}" if is_focused else f"plan_{new_id('attn')}"
     sent = 0
+    confirmed = 0
+    uncertain_voice = False
     sendable = parts[:budget] if is_group and speech is None else parts
     for index, part in enumerate(sendable, 1):
         if index > 1:
             # 上一段已经拿到回执才走到这里。停顿只是节奏，不是回执。
             await asyncio.sleep(PART_DELAY_SECONDS)
+        if is_focused and await _focused_reply_source(session, config, window, result) != focus_platform_id:
+            if evidence is not None:
+                if confirmed:
+                    evidence.receipt_progress(confirmed, len(parts))
+                else:
+                    evidence.status, evidence.reason = "rule_skip", "group_reply_source_unavailable"
+            return False, "接话对象已经变化"
         part_expression = {} if is_group and index > 1 else (expression or {})
         mentions = list(part_expression.get("at") or [])
         reply_to = part_expression.get("quote")
         if speech is not None and index == 1:
             # **只有首段**走语音裁决：一条语音对应一条消息。第二段起走下面的纯文字段
             # （降级时同理——`deliver_speech` 也只发一段）。
+            uncertain_voice = True
+            if evidence is not None:
+                evidence.status, evidence.reason = "delivery_unknown", "group_voice_unconfirmed"
             ok = await _deliver_speech_reply(
                 speech=speech,
                 session=session,
@@ -3008,6 +3269,8 @@ async def _reply_in_group_window(  # noqa: ANN001
                 return False, "语音投递失败（降级文字也没发出去）"
             sent += 1
             continue
+        if evidence is not None:
+            evidence.receipt_progress(confirmed, len(parts), uncertain=True)
         try:
             outcome = await service.deliver(
                 connector=connector,  # type: ignore[arg-type]
@@ -3039,15 +3302,25 @@ async def _reply_in_group_window(  # noqa: ANN001
             return False, f"投递异常：{type(exc).__name__}"
         # `delivered` 是唯一判据，不在这里另写一种拼法。
         if not outcome.delivered:
+            if evidence is not None:
+                evidence.receipt_progress(confirmed, len(parts), uncertain=uncertain_voice or outcome.state.value == "uncertain")
             return False, f"投递失败：{outcome.detail or str(outcome.state)}"
         sent += 1
+        confirmed += 1
+        if evidence is not None:
+            evidence.receipt_progress(confirmed, len(parts), uncertain=uncertain_voice)
+        if staged_reply is not None:
+            # Store only what the peer acknowledged. A later recall, timeout, or
+            # rejected part must not expose the unsent remainder as history.
+            await coordinator.record_confirmed_reply_part(
+                conversation, window_id=window.id, turn_id=turn.id,
+                draft=staged_reply, part=part,
+            )
+            await session.commit()
     if sent < len(parts):
         return False, f"达到群聊回复条数上限，已发 {sent}/{len(parts)} 段"
-    from ling.domains.conversation.service import ConversationService
-
-    await ConversationService(session, actor_id=settings.actor_id).confirm_reply_delivery(
-        turn.id, window_id=window.id,
-    )
+    if not is_focused:
+        await conversation.confirm_reply_delivery(turn.id, window_id=window.id)
     return True, ""
 
 
@@ -3449,17 +3722,16 @@ async def _deliver_speech_reply(
     return result.state not in {SpeechDeliveryState.failed, SpeechDeliveryState.unsupported}
 
 
-async def _group_reply_delivery_enabled(config) -> bool:  # noqa: ANN001
+async def _group_reply_delivery_enabled(config) -> bool | None:  # noqa: ANN001
     """群聊回复是否真的发出去：读**已发布配置**，默认关。
 
-    读不到配置时返回 False（不发）——与 `proactive.dispatch` 一致：
-    把"不确定"当成"不发"，而不是当成"发"。在群里说错话比不说更难收拾。
+    读不到配置时返回 None，与关闭一样不发；诊断仍区分显式关闭和读取失败。
     """
     try:
         effective = await config.effective()  # type: ignore[attr-defined]
     except Exception as exc:  # noqa: BLE001 - 读不到配置就不发
         logger.warning("群聊回复跳过：配置不可用（%s）", type(exc).__name__)
-        return False
+        return None
     return bool(effective.dialogue.group_reply_delivery_enabled)
 
 
@@ -3533,6 +3805,92 @@ async def handle_delivery_reconcile(payload: dict) -> None:  # noqa: ARG001
     )
 
 
+async def _recheck_group_interest(session, window, snapshot, batch, *, target):
+    from ling.infra.models import IdempotencyKey
+    from ling.kernel.cadence import GroupInterestPlan
+    from ling.kernel.inbound_intake import (
+        GROUP_INTEREST_SPEAKER_SCOPE,
+        group_jargon_audience,
+        plan_group_interest,
+        record_group_interest,
+    )
+    from ling.kernel.visibility import group_id_from_window_ref
+
+    group_id = group_id_from_window_ref(window.connector_window_ref) if window.channel == "onebot" else None
+    if group_id is None or window.archived:
+        return GroupInterestPlan("ignore", 0, "window_unavailable"), None
+    if target.created_at < utcnow() - timedelta(seconds=60):
+        plan = GroupInterestPlan("ignore", 0, "watch_expired")
+        record_group_interest(plan, window_id=window.id)
+        return plan, None
+    original = await session.scalar(select(IdempotencyKey.result_ref).where(
+        IdempotencyKey.scope == GROUP_INTEREST_SPEAKER_SCOPE,
+        IdempotencyKey.key == target.message_id,
+    ))
+    relevant = [
+        message.text for message in batch
+        if message.sender_subject_id == target.sender_subject_id
+        and message.created_at >= target.created_at - timedelta(seconds=12)
+    ]
+    text = "\n".join(relevant[-6:])
+    connector = await _connector_for_window(window) if original else None
+    audience = await group_jargon_audience(
+        session, connector, account_ref=original, group_id=group_id, text=target.text, direct=False,
+    )
+    # The exact speaker's current message alone can match foreign vocabulary.
+    # The rest of the batch may contribute local vocabulary and topic signals.
+    plan = await plan_group_interest(
+        session, window, group_id=group_id, text=text, addressed=False,
+        budget=snapshot.resolved.group_turn_budget.value,
+        policy=snapshot.config.dialogue, env_timezone=get_settings().user_timezone,
+        audience=audience, recheck=True,
+        can_react=bool(connector and connector.capabilities().supports_emoji_like),
+    )
+    record_group_interest(plan, window_id=window.id)
+    return plan, audience
+
+
+async def _deliver_watched_reaction(
+    session, window_id: str, result, *, evidence: _GroupReplyEvidence | None = None,
+) -> bool:
+    from ling.capabilities.delivery import DeliveryService
+    from ling.contracts.v1 import EmojiLikeAction, OperationState
+    from ling.domains.conversation.service import PLATFORM_MESSAGE_ID_SCOPE
+    from ling.infra.models import IdempotencyKey, Message, Window
+    from ling.infra.security import new_id
+    from ling.ports.channel import OutboundMessage
+
+    window = await session.get(Window, window_id)
+    if window is None or window.archived or not result.speaker_subject_id:
+        return False
+    platform_id = await session.scalar(
+        select(IdempotencyKey.result_ref).join(Message, Message.id == IdempotencyKey.key).where(
+            IdempotencyKey.scope == PLATFORM_MESSAGE_ID_SCOPE,
+            Message.id == result.target_message_id, Message.window_id == window_id,
+            Message.retracted_at.is_(None), Message.memory_hidden_at.is_(None),
+        )
+    )
+    if not platform_id:
+        return False
+    connector = await _connector_for_window(window)
+    if connector is None or not connector.capabilities().supports_emoji_like:
+        return False
+    receipt = await DeliveryService(session).deliver(
+        connector=connector,
+        message=OutboundMessage(
+            operation_id=new_id("op"), window_ref=window.platform_reference, is_group=True, text="",
+            actions=[EmojiLikeAction(message_ref=platform_id, emoji_id="👍")],
+        ),
+        actor_id=window.actor_id, subject_id=result.speaker_subject_id,
+        plan_id=f"interest_{result.target_message_id}", part_ordinal=1,
+    )
+    await session.commit()
+    delivered = receipt.state is OperationState.succeeded
+    if evidence is not None:
+        evidence.receipt_progress(int(receipt.delivered), 1, uncertain=receipt.state is OperationState.uncertain)
+    return delivered
+
+
 @handler("attention.tick")
 async def handle_attention_tick(payload: dict) -> None:
     """群聊轮询：刷到才看，**一次轮询最多一次决策调用**。
@@ -3556,7 +3914,13 @@ async def handle_attention_tick(payload: dict) -> None:
         GroupAttentionScheduler,
         make_group_chooser,
     )
+    from ling.inbound_diagnostics import REASONS, publish_inbound
     from ling.infra.security import SecretBox
+    from ling.kernel.group_focus import (
+        focused_mode,
+        make_focused_chooser,
+        make_focused_readiness,
+    )
     from ling.settings.service import ConfigService
 
     actor_id = get_settings().actor_id
@@ -3573,6 +3937,7 @@ async def handle_attention_tick(payload: dict) -> None:
 
     settings = get_settings()
     polls = calls = baseline = replied = reply_failed = 0
+    diagnostic_updates: list[dict[str, Any]] = []
     async with session_scope() as session:
         scheduler = GroupAttentionScheduler(session, actor_id=actor_id)
         # 有未读的群窗口才需要游标
@@ -3609,7 +3974,7 @@ async def handle_attention_tick(payload: dict) -> None:
         due_windows = await scheduler.due_windows()
         # 是否真的发出去看**已发布配置**（默认关），不看 payload。
         # 只在真有窗口到期时读一次：tick 每 5 秒一次，空轮询不该多一次查询。
-        reply_delivery_enabled = False
+        reply_delivery_enabled: bool | None = False
         if due_windows:
             reply_delivery_enabled = await _group_reply_delivery_enabled(config)
         from ling.settings.window_policy import FixedConfigReader, runtime_window_snapshot
@@ -3639,13 +4004,40 @@ async def handle_attention_tick(payload: dict) -> None:
                     persona_id=snapshot.persona,
                 )
 
-            result = await scheduler.poll_window(window_id, chooser=_chooser)
+            async def _recheck(batch, *, target, window_id=window_id, snapshot=snapshot):
+                window = await session.get(Window, window_id)
+                if window is None or snapshot is None:
+                    raise RuntimeError("等待重判的群窗口不可用")
+                return await _recheck_group_interest(session, window, snapshot, batch, target=target)
+
+            window = await session.get(Window, window_id)
+            diagnostic_channel = str(window.channel or "") if window is not None else ""
+            mode = focused_mode(settings, window) if snapshot is not None else "off"
+            selection = readiness = None
+            if mode != "off" and snapshot is not None and window is not None:
+                readiness = make_focused_readiness(
+                    session=session, window=window, policy=snapshot.config.dialogue,
+                    timezone=settings.user_timezone,
+                )
+                selection = make_focused_chooser(
+                    session=session, window_id=window_id, router=router, config=snapshot.config,
+                    persona_id=snapshot.persona, readiness=readiness,
+                )
+            result = await scheduler.poll_window(
+                window_id, chooser=_chooser, recheck_interest=_recheck,
+                focused_chooser=selection, focused_readiness=readiness,
+            )
+            can_send = bool(reply_delivery_enabled) and (not result.focused or mode == "on")
+            delivery_evidence = _GroupReplyEvidence()
+            watched_reaction = (getattr(result, "group_interest", None) or {}).get("decision") == "light_react"
+            was_selected = result.decision in {"replied", "speak_selected", "reaction_selected"} or watched_reaction
             polls += 1
             calls += result.llm_calls
             baseline += result.baseline_calls
             failure = ""
-            if result.decision == "replied":
-                if not reply_delivery_enabled:
+            text_delivered: bool | None = None
+            if result.decision in {"replied", "speak_selected"}:
+                if not can_send:
                     # 默认路径：决策即止（不花生成调用）。`replied` 在这里
                     # 表示"她决定回"，与"真的发出去了"靠 reply_delivery_enabled
                     # / reply_failure 区分。
@@ -3656,6 +4048,7 @@ async def handle_attention_tick(payload: dict) -> None:
                         window = await session.get(Window, window_id)
                         if window is None:
                             delivered, failure = False, "窗口不存在"
+                            delivery_evidence.status, delivery_evidence.reason = "rule_skip", "group_reply_source_unavailable"
                         else:
                             delivered, failure = await _reply_in_group_window(
                                 session=session,
@@ -3663,11 +4056,15 @@ async def handle_attention_tick(payload: dict) -> None:
                                 window=window,
                                 result=result,
                                 runtime_snapshot=snapshot,
+                                evidence=delivery_evidence,
                             )
                     except Exception as exc:  # noqa: BLE001 - 一个窗口失败不能拖垮整轮
                         logger.exception("群聊回应生成/投递异常 window=%s", window_id)
                         delivered, failure = False, f"生成/投递异常：{type(exc).__name__}"
+                    text_delivered = delivered
                     if delivered:
+                        if result.focused:
+                            result = await scheduler.confirm_focused_action(result)
                         replied += 1
                     else:
                         reply_failed += 1
@@ -3677,6 +4074,81 @@ async def handle_attention_tick(payload: dict) -> None:
                             result = await scheduler.mark_reply_failed(
                                 result, reason=failure or "未送达"
                             )
+            light_delivered = None
+            reaction_delivery: bool | None = None
+            if result.focused_action == "react" and can_send and window is not None:
+                await session.commit()
+                try:
+                    delivery_evidence.status, delivery_evidence.reason = "rule_skip", "group_reaction_unavailable"
+                    reaction_delivery, failure = await _deliver_focused_reaction(
+                        session, config, window, result, evidence=delivery_evidence,
+                    )
+                except Exception:  # noqa: BLE001 - channel outcome may be unknown
+                    await session.rollback()
+                    reaction_delivery, failure = False, "focused_reaction_unconfirmed"
+                    delivery_evidence.status, delivery_evidence.reason = "delivery_unknown", "delivery_uncertain"
+                    logger.exception("群聊轻互动投递异常 window=%s", window_id)
+                if reaction_delivery is True:
+                    result = await scheduler.confirm_focused_action(result)
+            elif watched_reaction:
+                light_delivered = False
+                if reply_delivery_enabled:
+                    # Persist the watch verdict before performing the network action.
+                    await session.commit()
+                    try:
+                        delivery_evidence.status, delivery_evidence.reason = "rule_skip", "group_reaction_unavailable"
+                        light_delivered = await _deliver_watched_reaction(
+                            session, window_id, result, evidence=delivery_evidence,
+                        )
+                    except Exception:  # noqa: BLE001 - a single delivery cannot abort the tick
+                        await session.rollback()
+                        delivery_evidence.status, delivery_evidence.reason = "delivery_unknown", "delivery_uncertain"
+                        logger.exception("延后轻互动投递异常 window=%s", window_id)
+                    reaction_delivery = light_delivered
+            if diagnostic_channel:
+                common = {"channel": diagnostic_channel, "is_group": True, "observed_at": utcnow()}
+                if result.diagnostic_expired:
+                    diagnostic_updates.append(dict(
+                        common, message_ids=result.diagnostic_expired,
+                        status="rule_skip", reason="group_poll_expired",
+                    ))
+                candidates = result.diagnostic_candidates
+                target = result.target_message_id if was_selected else None
+                if target and target in candidates:
+                    setting = ([{"key": "dialogue.group_reply_delivery_enabled", "source": "global",
+                                 "value": reply_delivery_enabled}] if reply_delivery_enabled is not None else None)
+                    if not can_send:
+                        delivery_evidence.status = "rule_skip" if reply_delivery_enabled is not None else "unknown"
+                        delivery_evidence.reason = (
+                            "group_reply_config_unavailable" if reply_delivery_enabled is None else
+                            "group_reply_delivery_disabled" if not reply_delivery_enabled else "group_focus_shadow"
+                        )
+                    diagnostic_updates.append(dict(
+                        common, message_ids=(target,), status=delivery_evidence.status,
+                        reason=delivery_evidence.reason, turn_id=delivery_evidence.turn_id,
+                        parts_sent=delivery_evidence.parts_sent, parts_total=delivery_evidence.parts_total,
+                        settings=setting,
+                    ))
+                others = tuple(message_id for message_id in candidates if message_id != target)
+                if others:
+                    reason = str(result.diagnostic_reason)
+                    status = (
+                        "waiting" if result.diagnostic_next_check else
+                        "model_silence" if reason == "model_chose_silence" else
+                        "generation_failed" if reason == "group_poll_invalid_decision" else "rule_skip"
+                    )
+                    if target:
+                        reason, status = "group_poll_not_selected", "rule_skip"
+                    elif reason not in REASONS:
+                        reason = "group_poll_pass"
+                    setting = None
+                    if reason == "group_poll_not_ready" and snapshot is not None:
+                        rest = snapshot.resolved.rest_may_skip
+                        setting = [{"key": "dialogue.rest_may_skip", "source": rest.source, "value": rest.value}]
+                    diagnostic_updates.append(dict(
+                        common, message_ids=others, status=status, reason=reason,
+                        next_check_at=result.diagnostic_next_check, settings=setting,
+                    ))
             # **每个窗口都记一条**，包括"没回"。
             # 只记"决定回应"的话，"她为什么在群里不吭声"就查不到了——
             # 而那才是绝大多数情况。decision/reason 与私聊用同一套语义。
@@ -3693,9 +4165,17 @@ async def handle_attention_tick(payload: dict) -> None:
                     "llm_calls": result.llm_calls,
                     "baseline_calls": result.baseline_calls,
                     "reply_failure": failure,
-                    "reply_delivery_enabled": reply_delivery_enabled,
+                    "reply_delivery_enabled": bool(reply_delivery_enabled),
+                    "focus_strategy": mode if result.focused else "legacy",
+                    **result.observation(text_delivered=text_delivered, light_delivered=reaction_delivery),
+                    **({"light_delivered": light_delivered} if light_delivered is not None else {}),
                 },
             )
+
+    # The owning session_scope has committed. This observability-only write
+    # can neither publish a rolled back choice nor own delivery authorization.
+    for diagnostic in diagnostic_updates:
+        await publish_inbound(**diagnostic)
 
     # **无条件记一条**，但空轮询降到 DEBUG。
     #
@@ -3716,7 +4196,7 @@ async def handle_attention_tick(payload: dict) -> None:
             "saved_calls": saved,
             "replied": replied,
             "reply_failed": reply_failed,
-            "reply_delivery_enabled": reply_delivery_enabled,
+            "reply_delivery_enabled": bool(reply_delivery_enabled),
         },
     )
 
@@ -4191,7 +4671,9 @@ async def _advance_timeline_boundaries(
             actions.append(f"sleep_pause:{current.activity_id}")
             current = await activity.current()
         scene = await presence.scene(now=now)
-        if scene.state != "rest":
+        # Awake rest carries an activity id; sleep must not inherit it when
+        # two adjacent segments happen to share the same scene label.
+        if scene.state != "rest" or scene.activity_id is not None:
             await presence.commit_scene(state="rest", origin="simulated", now=now)
             actions.append("scene:rest")
         elif await presence.refresh_scene_ttl(
@@ -4264,6 +4746,13 @@ async def _advance_timeline_boundaries(
             await presence.clear_scene(now=now)
             actions.append("scene:unknown")
     return actions
+
+
+@handler("private_practice.run")
+async def handle_private_practice(payload: dict) -> None:
+    from ling.kernel.private_practice import perform
+
+    await perform(get_settings(), _MEMORY_ROUTER, clock=utcnow, **payload)
 
 
 @handler("desktop.activity.decide")
@@ -4539,6 +5028,10 @@ async def _rewrite_summary(router: object, effective: object, original: str) -> 
     只用这一个职责，**不做跨职责回退**——用 dialogue 模型顺手重写摘要，
     会让对话预算被摘要任务吃掉，而且摘要质量与对话质量是两回事。
     """
+    return await _stream_memory_extract(router, effective, SUMMARY_PROMPT, original[:6000])
+
+
+async def _stream_memory_extract(router: object, effective: object, prompt: str, source: str) -> str:
     from ling.ports.model import ChatMessageIn
 
     chunks: list[str] = []
@@ -4546,8 +5039,8 @@ async def _rewrite_summary(router: object, effective: object, original: str) -> 
         effective,
         profile="memory.extract",
         messages=[
-            ChatMessageIn(role="system", content=SUMMARY_PROMPT),
-            ChatMessageIn(role="user", content=original[:6000]),
+            ChatMessageIn(role="system", content=prompt),
+            ChatMessageIn(role="user", content=source),
         ],
         allow_fallback=False,
     ):
@@ -6660,6 +7153,11 @@ async def run_forever(poll_seconds: float = 2.0) -> None:
         _media_worker_loop(stop, poll_seconds=poll_seconds), name="media-worker"
     )
     logger.info("媒体 worker 已随主循环启动（topic=media.video.read 并发=1）")
+    shadow_task = None
+    if settings.phone_shadow_enabled and _MEMORY_ROUTER is not None:
+        from ling.kernel.phone_shadow import run as run_phone_shadow
+
+        shadow_task = asyncio.create_task(run_phone_shadow(stop, settings, _MEMORY_ROUTER), name="phone-shadow")
 
     try:
         # 周期任务统一走注册表：加了一个 handler 就必须在 PERIODIC_JOBS
@@ -6712,6 +7210,10 @@ async def run_forever(poll_seconds: float = 2.0) -> None:
         media_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await media_task
+        if shadow_task is not None:
+            shadow_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await shadow_task
         # 正常退出时主动放掉自己持有的 outbox 租约：否则重启后的 worker 要
         # 白等一个租约周期（10 分钟）才补投。崩溃走不到这里，那种情况由
         # 租约到期兜底——两条路都要有，不能只依赖优雅退出。
@@ -6824,11 +7326,13 @@ OUTBOX_TOPICS: frozenset[str] = frozenset({
     PLUGIN_COMPLETED_TOPIC,
     "commitment.dispatch",
     "desktop.activity.decide",
+    "private_practice.run",
     "dream.generate",
     "livestream.decide",
     "livestream.speech",
     "memory.archive",
     "memory.extract",
+    GROUP_JARGON_TOPIC,
     # 真删的清理阶段：由 `POST /v1/memory/forget` 在**同一事务**里投递。
     # 不能做成周期任务——墓碑 id 在 payload 里，清理要跟着那次请求走。
     # 它与 `memory.purge.sweep` 互补：一条保证"请求必然触发立即清理"，

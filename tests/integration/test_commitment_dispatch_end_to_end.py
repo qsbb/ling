@@ -182,3 +182,33 @@ async def test_each_commitment_goes_to_its_own_window(
         view = await _view(cid)
         assert view.state == "delivered", f"{cid} 没被投递: {view.state}"
         assert view.delivery_state == "sent"
+
+
+async def test_reschedule_after_due_scan_never_dispatches_at_the_old_time(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An hourly sweep is not an authorization to send at a superseded time."""
+    window_id = await _private_window(logged_in, ref="e2e-test:private:24001")
+    commitment_id = await _due_commitment(logged_in, window_id=window_id)
+    scan = GoalsService.due_commitments
+    postponed_to = datetime.now(UTC) + timedelta(hours=2)
+    observed_due = False
+
+    async def scan_then_reschedule(goals, **kwargs):
+        nonlocal observed_due
+        due = await scan(goals, **kwargs)
+        if any(item.commitment_id == commitment_id for item in due):
+            observed_due = True
+            # Use a separate transaction so the worker has a stale candidate but
+            # will see the updated committed row when it acquires the send lock.
+            async with session_scope() as session:
+                await GoalsService(session).reschedule(commitment_id, postponed_to)
+        return due
+
+    monkeypatch.setattr(GoalsService, "due_commitments", scan_then_reschedule)
+    sent = await _run_production_dispatch(monkeypatch)
+    assert observed_due
+    assert not sent, "rescheduled reminder was sent before its new due time"
+    updated = await _view(commitment_id)
+    assert updated.state == "active" and updated.due_at == postponed_to
+    assert updated.delivery_state is None

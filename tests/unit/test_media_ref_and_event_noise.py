@@ -378,11 +378,15 @@ def test_attention_narration_is_human_readable() -> None:
     """轮询结果要能读成人话，而不是 `decision=silent`。"""
     from ling.domains.attention.service import PollResult, _narrate_poll
 
-    skipped = _narrate_poll(
-        PollResult(window_id="w", unseen_count=7, decision="skipped",
+    ignored = _narrate_poll(
+        PollResult(window_id="w", unseen_count=7, decision="ignored",
                    reason="他们在聊游戏，插不上嘴")
     )
-    assert "7" in skipped and "没接话" in skipped and "插不上嘴" in skipped
+    assert "7" in ignored and "没接话" in ignored and "插不上嘴" in ignored
+
+    skipped = _narrate_poll(PollResult(window_id="w", unseen_count=7, decision="skipped", reason="quiet_hours"))
+    assert "7" in skipped and "没打开群" in skipped and "免打扰" in skipped
+    assert "没接话" not in skipped and "quiet_hours" not in skipped
 
     replied = _narrate_poll(
         PollResult(window_id="w", unseen_count=2, decision="replied")

@@ -34,7 +34,9 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -62,6 +64,7 @@ from ling.ports.channel import (
     ReceiptQuery,
 )
 
+from .media import upload_body
 from .message import (
     build_message_body,
     media_marker,
@@ -78,6 +81,11 @@ logger = logging.getLogger("ling.connectors.qqbot")
 # Webhook 签名的重放窗口（秒）。平台会带 event_ts，超过这个窗口的请求一律拒绝，
 # 避免有人录下一条合法请求反复重放。
 _REPLAY_WINDOW_SECONDS = 300
+
+# 腾讯的 2 分钟从发送算。保守使用请求开始时刻（不是回执到达时刻）。
+_RECALL_SECONDS = 120
+_QQ_SEGMENT = re.compile(r"[A-Za-z0-9_-]{1,128}")
+_RECALL_HISTORY = 4096
 
 
 @dataclass(frozen=True)
@@ -122,6 +130,8 @@ class QQBotConnector(ChannelConnector):
         # 若回复由另一个副本发出，本副本没有窗口，会退化成"需要主动推送权限"
         # 并如实拒绝（见 settings 与 docs 的限制说明）。
         self._passive: dict[str, _PassiveWindow] = {}
+        self._recent_windows: OrderedDict[tuple[str, str], None] = OrderedDict()
+        self._own_group_sends: OrderedDict[tuple[str, str], float] = OrderedDict()
 
     @property
     def config(self) -> QQBotConfig:
@@ -213,7 +223,17 @@ class QQBotConnector(ChannelConnector):
     async def send(self, message: OutboundMessage) -> DeliveryReceipt:
         """发送一条消息。**没有窗口又没主动权限时必须失败，不能假装送达。**"""
         is_group, target_id = target_from_window(message.window_ref)
-        if not message.text.strip():
+        if not message.window_ref.startswith(self.instance_id + ":") or not re.fullmatch(
+            r"[A-Za-z0-9_-]{1,128}", target_id
+        ):
+            raise ChannelError(ChannelErrorKind.rejected, "QQ 目标不是本连接实例的有效会话")
+        if is_group and not self._config.supports_group:
+            raise ChannelError(ChannelErrorKind.unsupported, "此 QQ 实例未启用群聊")
+        has_media = bool(message.media_refs or message.attachments)
+        if has_media and not self._config.supports_media:
+            raise ChannelError(ChannelErrorKind.unsupported, "此 QQ 实例未启用富媒体")
+        upload = upload_body(message) if has_media else None
+        if not upload and not message.text.strip():
             raise ChannelError(ChannelErrorKind.rejected, "消息正文为空，未发送")
 
         if len(message.text) > self._config.max_text_length:
@@ -225,17 +245,11 @@ class QQBotConnector(ChannelConnector):
                 "应先分片再发送",
             )
 
-        if message.media_refs:
-            # 富媒体是"先上传拿 file_info 再带 media 发送"的三步流程，当前未实现。
-            # 明确拒绝而不是只发文字：只发文字却拿到回执 = 图被静默丢弃，
-            # 而本地记录写的是"已送达"。
-            raise ChannelError(
-                ChannelErrorKind.unsupported,
-                f"QQ 官方富媒体发送流程未实现（{len(message.media_refs)} 个媒体未发送）",
-            )
-
         # 配额在**发送前**记账：宁可多发失败时白耗一次额度，
         # 也不让两条并发回复拿到同一个 msg_seq（平台会按重复回复拒绝）。
+        known = self._passive.get(message.window_ref)
+        if upload is not None and message.reply_to and (not known or known.msg_id != message.reply_to):
+            raise ChannelError(ChannelErrorKind.rejected, "富媒体被动回复凭据不属于此目标的当前窗口")
         passive = self._take_passive(message.window_ref, message.reply_to)
         if passive is None and not self._config.supports_proactive:
             raise ChannelError(
@@ -245,14 +259,25 @@ class QQBotConnector(ChannelConnector):
             )
 
         msg_id, msg_seq = passive if passive else (None, None)
+        path = send_path(is_group=is_group, target_id=target_id)
+        media = None
+        if upload is not None:
+            # Stage only after the same destination's send authority was checked.
+            # Staging is not a message receipt, and no bytes/file_info go in diagnostics.
+            staged = await self._post(path.removesuffix("/messages") + "/files", upload)
+            info = staged.get("file_info") if isinstance(staged, dict) else None
+            if not isinstance(info, str) or not info.strip():
+                raise ChannelError(ChannelErrorKind.rejected, "QQ 富媒体上传缺少 file_info，未发送")
+            media = {"file_info": info}
         body = build_message_body(
             message.text,
             msg_id=msg_id,
             msg_seq=msg_seq,
-            msg_type=self._config.msg_type,
+            msg_type=7 if media else self._config.msg_type,
+            media=media,
         )
 
-        path = send_path(is_group=is_group, target_id=target_id)
+        sent_after = self._now()
         data = await self._post(path, body)
 
         platform_message_id = None
@@ -267,6 +292,12 @@ class QQBotConnector(ChannelConnector):
                 ChannelErrorKind.uncertain,
                 f"平台返回 200 但缺少消息 id，投递结果未知: {data!r}"[:300],
             )
+        if is_group and self._config.own_group_recall and _QQ_SEGMENT.fullmatch(platform_message_id):
+            key = (message.window_ref, platform_message_id)
+            # Never renew or reopen eligibility if a platform id is ever repeated.
+            self._own_group_sends.setdefault(key, sent_after)
+            while len(self._own_group_sends) > _RECALL_HISTORY:
+                self._own_group_sends.popitem(last=False)
         return DeliveryReceipt(
             receipt_id=new_id("rcpt"),
             operation_id=message.operation_id,
@@ -375,7 +406,7 @@ class QQBotConnector(ChannelConnector):
         # 不认这个字段的话，一次失败的发送会被当成成功（而它没有 id，
         # 只会退化成 uncertain——分类不准，运维排查时看不到真正原因）。
         if isinstance(data, dict):
-            err_code = data.get("err_code")
+            err_code = next((data.get(k) for k in ("err_code", "code") if data.get(k) not in (None, 0, "0")), None)
             if err_code not in (None, 0, "0"):
                 raise ChannelError(
                     ChannelErrorKind.rejected,
@@ -447,6 +478,12 @@ class QQBotConnector(ChannelConnector):
         self, window_ref: str, msg_id: str, *, is_group: bool
     ) -> None:
         """记下一条入站消息开启的被动回复窗口。"""
+        key = (window_ref, msg_id)
+        if key in self._recent_windows:
+            return  # Signed Webhook retry / duplicate @ and full event must not renew quota or TTL.
+        self._recent_windows[key] = None
+        if len(self._recent_windows) > 8192:
+            self._recent_windows.popitem(last=False)
         self._prune_passive()
         self._passive[window_ref] = _PassiveWindow(
             msg_id=msg_id, opened_at=self._now(), used=0, is_group=is_group
@@ -503,7 +540,11 @@ class QQBotConnector(ChannelConnector):
         **身份不在这里解析**：``account_ref`` 只是渠道侧 openid，
         服务器再按 (instance, openid) 查绑定表。
         """
-        parsed = parse_inbound_event(payload)
+        parsed = parse_inbound_event(
+            payload, accept_full_group=self._config.accept_full_group and self._config.supports_group
+        )
+        if parsed.is_group and not self._config.supports_group:
+            raise ChannelError(ChannelErrorKind.unsupported, "此 QQ 实例未启用群聊")
         # parse_inbound_event 已经保证群消息带 group_openid、私聊带 openid，
         # 这里的 or "" 只是让类型收敛；真为空会在下面 envelope 校验里暴露。
         target_id = (parsed.group_openid or "") if parsed.is_group else parsed.account_ref
@@ -523,18 +564,25 @@ class QQBotConnector(ChannelConnector):
         if media_refs:
             # 与 OneBot 侧一致的占位标记：让模型知道"这里有个附件"，
             # 同时 bridge 会剥掉标记判断"有没有真话"。
-            markers = "".join(media_marker(_guess_content_type(ref)) for ref in media_refs)
-            parts[0] = InputPart(modality=Modality.text, text=f"{parsed.text}{markers}")
-            attachments = (payload.get("d") or {}).get("attachments") or []
-            for attachment in attachments:
-                if not isinstance(attachment, dict) or attachment.get("url") not in media_refs:
+            markers = []
+            allowed_refs = set(media_refs)
+            for attachment in (payload.get("d") or {}).get("attachments") or []:
+                if not isinstance(attachment, dict):
                     continue
-                ref = attachment["url"]
-                mime = str(attachment.get("content_type") or _guess_content_type(ref))
-                modality = {"audio": Modality.audio, "image": Modality.image,
-                            "video": Modality.video}.get(mime.split("/", 1)[0].lower())
+                ref = attachment.get("url")
+                if not isinstance(ref, str) or ref not in allowed_refs:
+                    continue
+                declared = attachment.get("content_type")
+                mime = declared.split(";", 1)[0].strip().lower() if isinstance(declared, str) else ""
+                # 官方的语音枚举是 voice，CDN 下载路径常常完全没有扩展名。
+                marker = media_marker(mime or _guess_content_type(ref))
+                markers.append(marker)
+                modality = {"[voice]": Modality.audio, "[image]": Modality.image,
+                            "[video]": Modality.video}.get(marker)
                 if modality is not None:
-                    parts.append(InputPart(modality=modality, media_ref=ref, mime_type=mime))
+                    # voice 是分类而非编码，不凭此假定 SILK 或 WAV。
+                    parts.append(InputPart(modality=modality, media_ref=ref, mime_type=mime if "/" in mime else None))
+            parts[0] = InputPart(modality=Modality.text, text=f"{parsed.text}{''.join(markers)}")
 
         return InteractionEnvelope(
             connector_instance=self.instance_id,
@@ -553,34 +601,55 @@ class QQBotConnector(ChannelConnector):
         )
 
     async def fetch_media(self, media_ref: str) -> tuple[bytes, str]:
-        """下载附件。
+        """仅从已知的腾讯附件 CDN 流式读取；不转发 API 客户端凭据、不跟随跳转。"""
+        from urllib.parse import urlparse
 
-        官方给的是带时效的 https 地址；只接受 https，不做域名白名单猜测——
-        **未核实**附件实际域名（会随产品线变化），因此把"来源可信"这件事
-        交给调用方的存储侧约束，而不是在这里硬编码一个可能过时的列表。
-        """
-        if not media_ref.startswith("https://"):
-            raise ChannelError(
-                ChannelErrorKind.unsupported, "QQ 官方附件只接受 https 地址"
+        from connectors.media_url import host_allowed, port_is_standard
+
+        try:
+            parsed = urlparse(media_ref)
+            approved = (
+                parsed.scheme == "https"
+                and parsed.username is None
+                and parsed.password is None
+                and host_allowed(parsed.hostname or "", {"multimedia.nt.qq.com.cn", "qpic.cn"})
+                and port_is_standard(parsed)
+                and "\\" not in media_ref
+                and not any(ord(ch) < 32 for ch in media_ref)
             )
+        except ValueError:
+            approved = False
+        if not approved:
+            raise ChannelError(ChannelErrorKind.rejected, "QQ 附件仅允许已验证的 HTTPS 媒体域名和标准端口")
+        limit = self._config.media_download_max_bytes
         client, owns = self._client()
         try:
-            response = await client.get(media_ref)
+            # 独立 Request 不继承 client 默认的 Authorization 或 Cookie。
+            response = await client.send(
+                httpx.Request("GET", media_ref, headers={"Accept-Encoding": "identity"}),
+                auth=None, follow_redirects=False, stream=True,
+            )
+            try:
+                if response.status_code != 200:
+                    raise ChannelError(ChannelErrorKind.rejected, f"附件下载 HTTP {response.status_code}")
+                if response.headers.get("content-encoding", "identity").lower() != "identity":
+                    raise ChannelError(ChannelErrorKind.rejected, "QQ 附件不接受额外的传输压缩")
+                declared = response.headers.get("content-length", "")
+                if declared.isascii() and declared.isdecimal() and (len(declared) > 12 or int(declared) > limit):
+                    raise ChannelError(ChannelErrorKind.rejected, "QQ 附件超过下载上限")
+                data = bytearray()
+                async for chunk in response.aiter_bytes():
+                    if len(data) + len(chunk) > limit:
+                        raise ChannelError(ChannelErrorKind.rejected, "QQ 附件超过下载上限")
+                    data.extend(chunk)
+                return bytes(data), response.headers.get("content-type", "application/octet-stream")
+            finally:
+                await response.aclose()
         except httpx.HTTPError as exc:
-            raise ChannelError(
-                ChannelErrorKind.unreachable,
-                f"附件下载失败: {type(exc).__name__}",
-                retriable=True,
-            ) from exc
+            raise ChannelError(ChannelErrorKind.unreachable, f"附件下载失败: {type(exc).__name__}", retriable=True) from exc
         finally:
             if owns:
                 await client.aclose()
-        if response.status_code != 200:
-            raise ChannelError(
-                ChannelErrorKind.rejected,
-                f"附件下载 HTTP {response.status_code}",
-            )
-        return response.content, response.headers.get("content-type", "application/octet-stream")
 
     def render_output(self, text: str, *, modalities: list[Modality]) -> list[str]:
         """按单条上限分片（中文句末标点优先），不截断、不丢字。"""
@@ -608,26 +677,76 @@ class QQBotConnector(ChannelConnector):
         )
 
     async def recall(self, request: RecallRequest) -> RecallReceipt:
-        """QQ 官方机器人**不支持撤回**已发消息（如实报 unsupported）。
+        """Only withdraw a recent confirmed send of this process to the exact group.
 
-        官方 v2 开放接口里没有"删除已发消息"的能力（``supports_edit`` 也一直
-        是 False，同样原因）。这里**必须返回 ``unsupported`` 而不是抛异常或
-        假装成功**：
-
-        - 假装成功（返回 ``recalled``）会让用户以为撤掉了，而平台上那条还在；
-        - 抛异常会让上层把"这个渠道没这个能力"记成"这次撤回失败"，
-          于是每次点都产生一条失败审计，看起来像故障。
-
-        注意：这是**能力缺失**，不是"这一次没撤成"——所以不发任何网络请求。
+        The owner confirmation route independently checks the persisted delivery receipt.
+        This stricter second check rejects history from other processes or bot accounts.
+        No inbound message ever gains recall authority from a role such as group admin.
         """
-        return RecallReceipt(
-            receipt_id=new_id("rcpt"),
-            channel=self.connector_id,
-            state=OutboundRecallState.unsupported,
-            platform_message_id=request.platform_message_id or None,
-            observed_at=datetime.now(UTC),
-            detail="QQ 官方机器人接口不支持撤回已发消息",
-        )
+        mid = request.platform_message_id
+
+        def result(state: OutboundRecallState, detail: str) -> RecallReceipt:
+            return RecallReceipt(
+                receipt_id=new_id("rcpt"), channel=self.connector_id, state=state,
+                platform_message_id=mid if _QQ_SEGMENT.fullmatch(mid) else None,
+                observed_at=datetime.now(UTC), detail=detail,
+            )
+
+        if not (self._config.own_group_recall and self._config.supports_group and request.is_group):
+            return result(OutboundRecallState.unsupported, "未启用官方 QQ 群聊自发消息撤回，不支持撤回其他消息")
+        schedule = request.window_ref.split(":")
+        if (
+            len(schedule) != 3 or schedule[0] != self.instance_id or schedule[1] != "group"
+            or not _QQ_SEGMENT.fullmatch(schedule[2]) or not _QQ_SEGMENT.fullmatch(mid)
+        ):
+            return result(OutboundRecallState.unsupported, "撤回必须使用本实例有效的群会话和平台消息 ID")
+        key = (request.window_ref, mid)
+        sent_after = self._own_group_sends.get(key)
+        if sent_after is None:
+            return result(OutboundRecallState.unsupported, "没有本进程向此群成功发送的记录，未调用撤回")
+        if sent_after == float("-inf"):
+            return result(OutboundRecallState.uncertain, "该回执已有撤回请求，不会重发")
+        if self._now() - sent_after >= _RECALL_SECONDS:
+            return result(OutboundRecallState.expired, "已超过 QQ 官方群消息撤回的两分钟窗口")
+
+        try:
+            token = await self.access_token()
+        except ChannelError:
+            return result(OutboundRecallState.uncertain, "暂时无法取得 QQ 访问凭据，未调用撤回")
+        # Token fetching or another task may have crossed the deadline or consumed this exact receipt.
+        if self._now() - sent_after >= _RECALL_SECONDS:
+            return result(OutboundRecallState.expired, "已超过 QQ 官方群消息撤回的两分钟窗口")
+        if self._own_group_sends.get(key) != sent_after:
+            return result(OutboundRecallState.uncertain, "该回执已有撤回请求，不会重发")
+        # Mark as consumed before the first network await. Unknown results must never be retried blindly.
+        self._own_group_sends[key] = float("-inf")
+        path = send_path(is_group=True, target_id=schedule[2]) + "/" + mid
+        client, owns = self._client()
+        try:
+            response = await client.delete(
+                f"{self._config.base_url}{path}", follow_redirects=False,
+                headers={"Authorization": f"QQBot {token}", "X-Union-Appid": self._config.app_id},
+            )
+        except httpx.HTTPError:
+            return result(OutboundRecallState.uncertain, "未取得可靠的 QQ 官方撤回回执")
+        finally:
+            if owns:
+                await client.aclose()
+        if response.status_code == 200 and not response.content:
+            # 官方接口明确约定 HTTP 200 空响应体成功；不能把任意 2xx 或 JSON 当作成功。
+            return result(OutboundRecallState.recalled, "QQ 官方平台已确认撤回")
+        try:
+            outcome = response.json()
+        except ValueError:
+            outcome = {}
+        code = str(outcome.get("err_code") or outcome.get("code") or "") if isinstance(outcome, dict) else ""
+        if code == "40064004":
+            return result(OutboundRecallState.expired, "QQ 官方拒绝：消息已过撤回期限")
+        if code in {"40064009", "40064010"} or response.status_code == 404:
+            return result(OutboundRecallState.not_found, "平台上已找不到该消息，未确认本次撤回成功")
+        if code == "40062003" or response.status_code in {401, 403, 429}:
+            return result(OutboundRecallState.unsupported, "QQ 官方暂未授权或拒绝本次撤回")
+        return result(OutboundRecallState.uncertain, "未取得符合官方约定的撤回回执")
 
     def capabilities(self) -> CapabilityDescriptor:
         """能力声明。
@@ -645,12 +764,15 @@ class QQBotConnector(ChannelConnector):
             supports_proactive=self._config.supports_proactive,
             # 官方接口不支持编辑已发消息
             supports_edit=False,
-            # 也没有撤回已发消息的接口（见 recall()）
-            supports_recall=False,
+            # 始终不撤私聊/他人的消息；官方群撤回仅 opt-in。
+            supports_recall=self._config.supports_group and self._config.own_group_recall,
             # QQ 官方接口没有拍一拍。显式写 False 而不是靠字段默认值：默认值将来若被
             # 改动，这里不会跟着变——**能力声明要写在知道实情的地方**。
             supports_poke=False,
-            supports_media=self._config.supports_media,
+            supports_media=self._config.supports_media and self._config.configured,
+            supported_media=(
+                [Modality.image, Modality.audio] if self._config.supports_media and self._config.configured else []
+            ),
             max_text_length=self._config.max_text_length,
             receipt_reliability="best_effort",
             enabled=self._config.configured,

@@ -38,6 +38,7 @@ from typing import Literal
 
 from ling.domains.memory.entities import OBJECT_KINDS
 from ling.domains.memory.mention_policy import clause_level_personal_fact_gate
+from ling.ports.memory_extract import DossierPick
 
 # 允许的槽位。与契约 Skill/Assertion 的稳定标识对应，**不含文本**，
 # 这样换措辞、换模型都不影响去重（文本作键的老问题已修过一次）。
@@ -188,7 +189,9 @@ _EXTRACT_STATIC_PREFIX = (
 )
 
 
-def build_prompt(*, user_text: str, actor_text: str, is_group: bool = False) -> str:
+def build_prompt(
+    *, user_text: str, actor_text: str, is_group: bool = False, dossier_labels: list[dict] | None = None,
+) -> str:
     """构造提炼提示（Prompt Cache 友好：静态规则前置，动态对话后置）。
 
     只让模型看**用户说的话**为主：角色自己生成的句子不能反过来变成用户的档案
@@ -200,11 +203,19 @@ def build_prompt(*, user_text: str, actor_text: str, is_group: bool = False) -> 
     ]
     if is_group:
         dynamic_parts.append("（这是群聊，只提炼其中明确属于用户本人的内容）\n")
+    if dossier_labels and not is_group:
+        dynamic_parts.append(
+            "本人另外开启了私密档案整理。以下仅是有原话依据的候选；判断哪些值得留在档案，"
+            "不必填满或复述内容。若选中，在同一个数组另加 {\"dossier_index\":整数}，索引从0开始。"
+            "关系、印象、好感只能表示角色自己的看法，不是这个人的客观属性。"
+            "有歧义、玩笑、暂时感想或无关时全部略过。候选数据："
+            + json.dumps(dossier_labels, ensure_ascii=False) + "\n"
+        )
     dynamic_parts.append("JSON：")
     return _EXTRACT_STATIC_PREFIX + "".join(dynamic_parts)
 
 
-def parse_candidates(raw: str) -> list[Candidate | ObjectMention]:
+def parse_candidates(raw: str, *, dossier_count: int = 0) -> list[Candidate | ObjectMention | DossierPick]:
     """解析模型输出。容错：截取第一个 JSON 数组，忽略多余文字。"""
     if not raw:
         return []
@@ -213,15 +224,21 @@ def parse_candidates(raw: str) -> list[Candidate | ObjectMention]:
     end = text.rfind("]")
     if start < 0 or end <= start:
         return []
+    dossier_count = dossier_count if start == 0 and end == len(text) - 1 else 0
     try:
         data = json.loads(text[start : end + 1])
     except (ValueError, TypeError):
         return []
     if not isinstance(data, list):
         return []
-    out: list[Candidate | ObjectMention] = []
+    out: list[Candidate | ObjectMention | DossierPick] = []
     for item in data[: MAX_CANDIDATES * 2]:
         if not isinstance(item, dict):
+            continue
+        if "dossier_index" in item:
+            idx = item["dossier_index"]
+            if type(idx) is int and 0 <= idx < dossier_count and set(item) == {"dossier_index"}:
+                out.append(DossierPick(idx))
             continue
         if "object" in item:
             name, kind = item["object"], item.get("kind")

@@ -314,7 +314,7 @@ async def test_each_group_window_uses_its_persona_for_decision_and_reply(
 
 
 async def test_group_attention_applies_window_turn_budget_before_model(
-    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """该窗口的人格策略覆盖应在决策时生效，避免无谓的模型调用。"""
     from ling import worker
@@ -339,8 +339,18 @@ async def test_group_attention_applies_window_turn_budget_before_model(
             )
         )
 
-    await worker.handle_attention_tick({})
+    with caplog.at_level(logging.INFO):
+        await worker.handle_attention_tick({})
 
+    window_events = [
+        record.attributes for record in caplog.records
+        if getattr(record, "event_name", "") == "attention_window_polled"
+        and record.attributes.get("window_id") == window_id
+    ]
+    assert len(window_events) == 1
+    assert window_events[0]["decision"] == "ignored"
+    assert window_events[0]["reason"]
+    assert window_events[0]["delivery"] == "not_attempted"
     assert router.decision_calls == 0, (
         "窗口预算为 1 且近期已发言 1 次时，应在发起模型调用前停止"
     )

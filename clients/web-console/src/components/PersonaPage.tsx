@@ -34,6 +34,7 @@ import { personaTabFromHref, personaTabHref, type PersonaTab } from '../tabs';
 import { StickerExpressionPanel } from './StickerExpressionPanel';
 import type { Persona, PersonaScenario, PersonaSummary } from '../types';
 import '../persona.css';
+import { RoleInheritancePanel } from './RoleInheritancePanel';
 import { DialoguePage } from './DialoguePage';
 import { GroupCulturePanel } from './GroupCulturePanel';
 import { AlertIcon, ArrowLeftIcon, CheckIcon, PencilIcon, PlusIcon, RefreshIcon } from './Icons';
@@ -856,6 +857,15 @@ function PersonaSettings() {
           {formError}
         </div>
       ) : null}
+
+      <RoleInheritancePanel
+        bases={personas.flatMap((p) => {
+          const id = personaId(p);
+          return id ? [{ id, label: personaTitle(p) }] : [];
+        })}
+        defaultBase={activeId}
+        onCommitted={() => { void load(); }}
+      />
 
       {!hasAny || personas.length === 0 ? (
         <PersonaEmptyState onCreate={openCreate} />

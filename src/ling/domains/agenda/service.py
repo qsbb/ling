@@ -339,7 +339,9 @@ class AgendaService:
         昨天 23:30 开始、今天 00:30 结束的计划**不属于今天**（它昨天已经出现过）。
         这样"今天"和前端按 ``start_at`` 判定的"不是今天"用同一套语义。
         """
-        rows = await self._live_plans()
+        # Owner-managed appointments only go through calendar/audience projections;
+        # legacy subject-unscoped upcoming readers must not get their time slots.
+        rows = [row for row in await self._live_plans() if row.calendar_title is None]
         if on_date is not None:
             tz_name = timezone or (await self.routine()).timezone
             start, end = local_day_bounds(on_date, tz_name)

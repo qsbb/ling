@@ -8,7 +8,8 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime
 from tempfile import TemporaryFile
-from typing import Annotated, BinaryIO
+from time import perf_counter
+from typing import Annotated, BinaryIO, Literal
 
 from fastapi import APIRouter, Depends, Header, Request, Response
 from pydantic import BaseModel, ValidationError
@@ -28,6 +29,7 @@ from ling.domains.memory.purge import has_open_purge
 from ling.domains.memory.service import MemoryService
 from ling.infra.models import utcnow
 from ling.infra.security import load_signing_root_key
+from ling.logging_setup import emit_event
 from ling.settings.connector_fields import SCOPE_ONEBOT
 from ling.settings.connector_instances import DEFAULT_INSTANCE_ID, ConnectorInstanceService
 from ling.settings.connector_overrides import resolve_field_values
@@ -84,19 +86,41 @@ def _public_error(exc: importer.ArchiveError) -> LingError:
 
 @asynccontextmanager
 async def _uploaded_archive(
-    request: Request, settings: Settings,
+    request: Request, settings: Settings, timing: importer.ArchiveTiming,
 ) -> AsyncIterator[tuple[BinaryIO, str, importer.ArchiveHeader | importer.AstrBotNativeHeader]]:
     # Use the data volume: /tmp may be a memory-backed filesystem in Compose.
     settings.data_dir.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha256()
     with TemporaryFile(dir=settings.data_dir) as file:
-        async for chunk in request.stream():
-            if chunk:
-                await run_in_threadpool(file.write, chunk)
-                digest.update(chunk)
-        await run_in_threadpool(file.seek, 0)
-        header = await run_in_threadpool(importer.read_archive_header, file)
+        # This is stream wait + disk spool + hashing, not pure network time.
+        with timing.stage("upload"):
+            async for chunk in request.stream():
+                if chunk:
+                    timing.received_bytes += len(chunk)
+                    await run_in_threadpool(file.write, chunk)
+                    digest.update(chunk)
+        with timing.stage("header"):
+            await run_in_threadpool(file.seek, 0)
+            header = await run_in_threadpool(importer.read_archive_header, file)
         yield file, digest.hexdigest(), header
+
+
+def _log_archive_timing(
+    timing: importer.ArchiveTiming,
+    *,
+    started: float,
+    phase: Literal["preview", "commit"],
+    outcome: Literal["processed", "choose_source", "rejected", "failed", "incomplete"],
+) -> None:
+    emit_event(
+        logger, logging.INFO, event_name="memory_archive_import_timing",
+        message="旧记忆导入分阶段计时",
+        attributes={
+            "phase": phase, "outcome": outcome, "received_bytes": timing.received_bytes,
+            "duration_ms": round((perf_counter() - started) * 1_000, 2),
+            **{f"{name}_ms": round(seconds * 1_000, 2) for name, seconds in timing.seconds.items()},
+        },
+    )
 
 
 def _requested_source(request: Request) -> importer.SourcePair | None:
@@ -157,8 +181,10 @@ async def preview(
 ) -> PreviewOut | SourceChoicesOut:
     settings: Settings = request.app.state.settings
     response.headers["Cache-Control"] = "no-store"
+    timing, started = importer.ArchiveTiming(), perf_counter()
+    outcome: Literal["processed", "choose_source", "rejected", "incomplete"] = "incomplete"
     try:
-        async with _uploaded_archive(request, settings) as (file, digest, header):
+        async with _uploaded_archive(request, settings, timing) as (file, digest, header):
             namespaces = await _onebot_namespaces(session, settings)
             source = None
             if isinstance(header, importer.AstrBotNativeHeader):
@@ -169,25 +195,33 @@ async def preview(
                     )
                     if not owners:
                         raise importer.ArchiveError("qq_binding_required")
-                    choices = await run_in_threadpool(importer.find_native_sources, file, owners)
+                    with timing.stage("source_discovery"):
+                        choices = await run_in_threadpool(importer.find_native_sources, file, owners)
                     if not choices:
                         raise importer.ArchiveError("astrbot_source_unmatched")
                     if len(choices) > 1:
+                        outcome = "choose_source"
                         return SourceChoicesOut(sources=choices)
                     source = choices[0]
             archive = importer.open_archive(file, digest=digest, header=header, source=source)
-            effective = await config.effective()
-            target = await _resolve_target(
-                session, auth, archive.source, namespaces, settings, persona_id=effective.persona_id,
-                include_group=include_group,
-            )
-            reviewed_at = utcnow().replace(microsecond=0)
-            retention = MemoryService(session, policy=effective.memory).write_retention_days()
+            with timing.stage("authorization"):
+                effective = await config.effective()
+                target = await _resolve_target(
+                    session, auth, archive.source, namespaces, settings, persona_id=effective.persona_id,
+                    include_group=include_group,
+                )
+                reviewed_at = utcnow().replace(microsecond=0)
+                retention = MemoryService(session, policy=effective.memory).write_retention_days()
             result = await importer.process_archive(
                 session, archive=archive, target=target, now=reviewed_at, retention_days=retention,
+                timing=timing,
             )
+        outcome = "processed"
     except importer.ArchiveError as exc:
+        outcome = "rejected"
         raise _public_error(exc) from None
+    finally:
+        _log_archive_timing(timing, started=started, phase="preview", outcome=outcome)
 
     expires = utcnow().replace(microsecond=0) + importer.TOKEN_TTL
     return PreviewOut(
@@ -212,35 +246,44 @@ async def commit(
 ) -> CommitOut:
     settings: Settings = request.app.state.settings
     submitted_at = utcnow()
+    timing, started = importer.ArchiveTiming(), perf_counter()
+    outcome: Literal["processed", "rejected", "failed", "incomplete"] = "incomplete"
     try:
         if not token:
             raise importer.ArchiveError("preview_invalid")
-        async with _uploaded_archive(request, settings) as (file, digest, header):
+        async with _uploaded_archive(request, settings, timing) as (file, digest, header):
             source = _requested_source(request) if isinstance(header, importer.AstrBotNativeHeader) else None
             archive = importer.open_archive(file, digest=digest, header=header, source=source)
-            effective = await config.effective()
-            target = await _resolve_target(
-                session, auth, archive.source, await _onebot_namespaces(session, settings),
-                settings, persona_id=effective.persona_id, include_group=include_group, lock=True,
-            )
-            retention = MemoryService(session, policy=effective.memory).write_retention_days()
-            reviewed_at = importer.check_confirmation(
-                load_signing_root_key(settings),
-                token=token, user_id=auth.user.id, target=target, digest=archive.digest,
-                now=submitted_at, retention_days=retention,
-            )
+            with timing.stage("authorization"):
+                effective = await config.effective()
+                target = await _resolve_target(
+                    session, auth, archive.source, await _onebot_namespaces(session, settings),
+                    settings, persona_id=effective.persona_id, include_group=include_group, lock=True,
+                )
+                retention = MemoryService(session, policy=effective.memory).write_retention_days()
+                reviewed_at = importer.check_confirmation(
+                    load_signing_root_key(settings),
+                    token=token, user_id=auth.user.id, target=target, digest=archive.digest,
+                    now=submitted_at, retention_days=retention,
+                )
             result = await importer.process_archive(
                 session, archive=archive, target=target, now=utcnow(), retention_days=retention,
-                reviewed_at=reviewed_at, write=True,
+                reviewed_at=reviewed_at, write=True, timing=timing,
             )
-        await session.commit()
+        with timing.stage("db_commit"):
+            await session.commit()
+        outcome = "processed"
     except importer.ArchiveError as exc:
+        outcome = "rejected"
         raise _public_error(exc) from None
     except DBAPIError as exc:
+        outcome = "failed"
         logger.error("写入迁移记忆失败（%s）", type(exc).__name__)
         raise LingError(
             ErrorCode.internal, "导入未完成，可以重试", status_code=500, retriable=True,
         ) from None
+    finally:
+        _log_archive_timing(timing, started=started, phase="commit", outcome=outcome)
 
     if result.accepted or result.counts.speaker_links:
         audit_event(

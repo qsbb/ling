@@ -128,6 +128,24 @@ class Subject(Base, TimestampMixin):
     )
 
 
+class NaturalPersonProfile(Base):
+    """Optional dossier data; never an identity proof or relationship event."""
+
+    __tablename__ = "natural_person_profiles"
+
+    actor_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    subject_id: Mapped[str] = mapped_column(
+        ForeignKey("subjects.id", ondelete="CASCADE"), primary_key=True, index=True,
+    )
+    revision: Mapped[int] = mapped_column(Integer, default=1)
+    facts_source: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    facts: Mapped[dict] = mapped_column(JSON, default=dict)
+    actor_view: Mapped[dict] = mapped_column(JSON, default=dict)
+    # Subject's separate opt-in; references, not a second copy of conversation text.
+    organize_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    organized_refs: Mapped[list | None] = mapped_column(JSON(none_as_null=True))
+
+
 class ActorAccount(Base, TimestampMixin):
     """渠道外部账号 → subject 的绑定（QQ/微信/设备）。绑定需证明，可撤销。"""
 
@@ -410,6 +428,7 @@ class Turn(Base):
     )
     client_turn_id: Mapped[str] = mapped_column(String(128))
     state: Mapped[str] = mapped_column(String(32), default="pending", index=True)
+    group_interest: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     model_label: Mapped[str | None] = mapped_column(String(128), nullable=True)
     config_revision: Mapped[int] = mapped_column(Integer, default=0)
     error_code: Mapped[str | None] = mapped_column(String(48), nullable=True)
@@ -1346,6 +1365,8 @@ class AgendaPlanRow(Base, TimestampMixin):
     actor_id: Mapped[str] = mapped_column(String(64), index=True)
     kind: Mapped[str] = mapped_column(String(32))
     title: Mapped[str] = mapped_column(String(120))
+    # The owner-only name never enters legacy agenda text.
+    calendar_title: Mapped[str | None] = mapped_column(String(120), nullable=True)
     start_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     end_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     timezone: Mapped[str] = mapped_column(
@@ -1677,6 +1698,20 @@ class AwarenessItemRow(Base):
 # ------------------------------------------------------------------ W2 记忆域
 
 
+# Only preference facts intentionally identify several values in one turn.
+MEMORY_PREFERENCE_VALUE_SLOTS = ("likes", "dislikes")
+# Match PostgreSQL's reflected expression, not SQL shorthand that the server
+# rewrites (IN -> ANY and trim(value) -> TRIM(BOTH FROM value)). Match the
+# reflected CASE line breaks too: Alembic compares them. Keep in sync with 0109.
+_MEMORY_TURN_VALUE_KEY = (
+    "\nCASE\n"
+    "    WHEN slot::text = ANY (ARRAY['likes'::text, 'dislikes'::text]) "
+    "THEN COALESCE(TRIM(BOTH FROM value), ''::text)\n"
+    "    ELSE ''::text\n"
+    "END"
+)
+
+
 class MemoryRow(Base, TimestampMixin):
     """长期记忆：情节/断言/技能。必须有证据、来源、受众与保留策略。
 
@@ -1687,10 +1722,13 @@ class MemoryRow(Base, TimestampMixin):
     __tablename__ = "memories"
     __table_args__ = (
         Index("ix_memories_subject_kind", "subject_id", "kind"),
-        # 幂等键用**稳定槽位**而不是文本：
-        # 文本会随提取规则/模板变化，规则升级后同一轮会重复长出记忆。
-        # slot 是提取器的语义槽位（如 name / likes / lives_in），与措辞无关。
-        UniqueConstraint("turn_id", "slot", "fact_phase", name="uq_memories_turn_slot_phase"),
+        # The rendered assertion is never a key. A preference uses its
+        # structured value; other slots still get one record per turn/phase.
+        Index(
+            "uq_memories_turn_slot_phase_value",
+            "turn_id", "slot", "fact_phase", sa.text(f"({_MEMORY_TURN_VALUE_KEY})"),
+            unique=True,
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -2815,7 +2853,7 @@ class AttentionTicketRow(Base, TimestampMixin):
     due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     # 为什么在等：burst（等对方说完）/ busy（她在忙，等她瞄一眼或忙完）
     wait_reason: Mapped[str] = mapped_column(String(16), default="burst")
-    # 忙的类型（resting / focus / rest / errand / asleep），给续跑时的处境说明用
+    # 可向普通对话说明的等待类型（ok:kind）；旧的无来源标签不再讲述。
     busy_kind: Mapped[str | None] = mapped_column(String(16), nullable=True)
     # 她忙完的时刻（已知时）。瞄一眼之后仍在忙、选择先放着，就推到这里。
     free_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -3016,6 +3054,7 @@ class DayPlanRow(Base, TimestampMixin):
     generation_source: Mapped[str] = mapped_column(
         String(16), default="rule", server_default="rule"
     )
+    calendar_refresh_required: Mapped[bool] = mapped_column(Boolean, default=False, server_default=sa.false())
     # 最近一次失败/降级的确定性原因码（不含正文、不含路径）
     last_error_code: Mapped[str | None] = mapped_column(String(48), nullable=True)
     # 最近一次模型大纲成功提交的时间；旧数据与只有规则兜底时为未知。
@@ -3153,6 +3192,8 @@ class ScheduleIntentionRow(Base, TimestampMixin):
     prep_due_day: Mapped[date | None] = mapped_column(Date, nullable=True)
     # 0-100。展望排序在同状态内用它打破平手，不改变状态优先级。
     priority: Mapped[int] = mapped_column(Integer, default=50, server_default="50")
+    calendar_selected_day: Mapped[date | None] = mapped_column(Date)
+    calendar_duration_minutes: Mapped[int | None] = mapped_column(Integer)
     horizon_rev: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
     # actor_private / subject_private / window_private / group_scope / public
     visibility: Mapped[str] = mapped_column(
@@ -3164,10 +3205,7 @@ class ScheduleIntentionRow(Base, TimestampMixin):
 class ScheduleRecurrenceRuleRow(Base, TimestampMixin):
     """用户确认的周期规则：**精确本地时段 + 有效期**（设计 §6）。
 
-    ## 本批只建表，展开**未启用**
-
-    这一批只落结构与约束：没有任何代码会读它生成 occurrence、也不会把它变成
-    时间轴上的硬锚点。展开要在夜间输入装配/周期接线那一批做，并且必须：
+    展开由 agenda.calendar 完成：
 
     - 只在**用户确认了精确时段和有效期**后建 ``active``（`confirmation_source_ref`
       必填且每 actor 唯一）；
@@ -3208,6 +3246,7 @@ class ScheduleRecurrenceRuleRow(Base, TimestampMixin):
     subject_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     # 0=周一 … 6=周日（与设计 §6 一致；Python 的 weekday() 同一口径）
     weekday: Mapped[int] = mapped_column(Integer)
+    title: Mapped[str] = mapped_column(String(120), default="固定作息", server_default="固定作息")
     start_local_minute: Mapped[int] = mapped_column(Integer)
     end_local_minute: Mapped[int] = mapped_column(Integer)
     timezone: Mapped[str] = mapped_column(
@@ -3223,6 +3262,28 @@ class ScheduleRecurrenceRuleRow(Base, TimestampMixin):
     visibility: Mapped[str] = mapped_column(
         String(32), default="subject_private", server_default="subject_private"
     )
+
+
+class ScheduleRecurrenceExceptionRow(Base):
+    """Change or skip one occurrence, keyed by its original local date."""
+
+    __tablename__ = "schedule_recurrence_exceptions"
+    __table_args__ = (
+        CheckConstraint(
+            "(start_minute IS NULL AND end_minute IS NULL) OR "
+            "(start_minute IS NOT NULL AND end_minute IS NOT NULL "
+            "AND start_minute >= 0 AND end_minute <= 1440 AND start_minute < end_minute)",
+            name="ck_schedule_recurrence_exception_minutes",
+        ),
+    )
+
+    rule_id: Mapped[str] = mapped_column(
+        ForeignKey("schedule_recurrence_rules.id", ondelete="CASCADE"), primary_key=True
+    )
+    occurrence_day: Mapped[date] = mapped_column(Date, primary_key=True)
+    # Both absent means skip. Both present override the interval on this date.
+    start_minute: Mapped[int | None] = mapped_column(Integer)
+    end_minute: Mapped[int | None] = mapped_column(Integer)
 
 
 class ScheduleSegmentRow(Base, TimestampMixin):
@@ -3629,6 +3690,7 @@ __all__ = [
     "DreamReportRow",
     "ScheduleChangeRequestRow",
     "ScheduleIntentionRow",
+    "ScheduleRecurrenceExceptionRow",
     "ScheduleRecurrenceRuleRow",
     "ScheduleSegmentRow",
     "SleepSettlementRow",
@@ -3893,3 +3955,19 @@ class ExternalPluginStateRow(Base):
     value: Mapped[str] = mapped_column(Text, nullable=False)
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class InboundDiagnostic(Base):
+    """Bounded, content-free operator projection. IDs are internal or scoped digests."""
+
+    __tablename__ = "inbound_diagnostics"
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    message_id: Mapped[str | None] = mapped_column(ForeignKey("messages.id", ondelete="CASCADE"), unique=True)
+    channel: Mapped[str] = mapped_column(String(24))
+    is_group: Mapped[bool | None] = mapped_column(Boolean)
+    ticket_id: Mapped[str | None] = mapped_column(String(64))
+    defer_id: Mapped[str | None] = mapped_column(String(64))
+    pending_id: Mapped[str | None] = mapped_column(String(64))
+    asr_id: Mapped[str | None] = mapped_column(String(64))
+    phases: Mapped[list[dict[str, Any]]] = mapped_column(JSON)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)

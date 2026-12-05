@@ -54,13 +54,13 @@ from ling.infra.models import (
     WindowContext,
     utcnow,
 )
+from ling.infra.platform_messages import PLATFORM_MESSAGE_ID_SCOPE as PLATFORM_MESSAGE_ID_SCOPE
 from ling.infra.security import new_id
 
 logger = logging.getLogger("ling.conversation")
 
 DEFAULT_WINDOW_TITLE = "新的对话"
 MAX_TITLE_LEN = 60
-PLATFORM_MESSAGE_ID_SCOPE = "platform_msgid"
 _WINDOWS_TABLE = cast(Table, Window.__table__)
 
 # 渠道窗口 ``title`` 里存的平台窗口标识形如 ``<instance>:<kind>:<target>``，
@@ -896,8 +896,26 @@ class ConversationService:
         await self._session.flush()
         return self._to_view(row)
 
+    async def previously_seen_speakers(
+        self, window_id: str, messages: Sequence[MessageView], *, since: datetime,
+    ) -> set[str]:
+        """Confirmed earlier exposure in this window; never consult another group or DM."""
+        ids = {item.sender_subject_id for item in messages if item.sender_subject_id}
+        if not ids:
+            return set()
+        speakers = await self._session.scalars(select(Message.sender_subject_id).where(
+            Message.window_id == window_id,
+            Message.role == "user", Message.attention_state == "seen",
+            Message.sender_subject_id.in_(ids),
+            Message.retracted_at.is_(None), Message.memory_hidden_at.is_(None),
+            Message.sequence < min(item.sequence for item in messages),
+            Message.created_at >= since,
+        ).distinct())
+        return {speaker for speaker in speakers if speaker}
+
     async def unseen_messages(
-        self, window_id: str, *, limit: int = 20
+        self, window_id: str, *, limit: int = 20, since: datetime | None = None,
+        only_reasons: tuple[str, ...] = (), exclude_reasons: tuple[str, ...] = (),
     ) -> list[MessageView]:
         """这个窗口里**还没看到**的用户消息，按时间正序。
 
@@ -909,23 +927,19 @@ class ConversationService:
         而撤回的语义是"等同没看见"。留在队列里会让她在下一轮刷到时
         把一条已经不存在的消息读进决策——那正是"撤回没生效"。
         """
-        rows = (
-            (
-                await self._session.execute(
-                    select(Message)
-                    .where(
-                        Message.window_id == window_id,
-                        Message.role == "user",
-                        Message.attention_state == "unseen",
-                        visible_to_model(),
-                    )
-                    .order_by(Message.sequence)
-                    .limit(limit)
-                )
-            )
-            .scalars()
-            .all()
+        query = select(Message).where(
+            Message.window_id == window_id,
+            Message.role == "user",
+            Message.attention_state == "unseen",
+            visible_to_model(),
         )
+        if since is not None:
+            query = query.where(Message.created_at >= since)
+        if only_reasons:
+            query = query.where(Message.handled_reason.in_(only_reasons))
+        if exclude_reasons:
+            query = query.where(Message.handled_reason.is_(None) | Message.handled_reason.not_in(exclude_reasons))
+        rows = await self._session.scalars(query.order_by(Message.sequence).limit(limit))
         return [self._to_view(r) for r in rows]
 
     async def mark_seen(self, window_id: str, *, message_ids: list[str]) -> int:
@@ -1378,6 +1392,45 @@ class ConversationService:
             Message.role == "actor", Message.attempt == turn.attempt,
             Message.state == TurnState.completed.value, Message.delivery_confirmed_at.is_(None),
         ).values(delivery_confirmed_at=utcnow()))
+
+    async def append_confirmed_focus_part(
+        self,
+        *,
+        window_id: str,
+        turn_id: str,
+        attempt: int,
+        part: str,
+        origin: Origin,
+        model_label: str | None,
+        context_sources: Sequence[str],
+    ) -> MessageView | None:
+        """Only a confirmed platform part may create/extend a focused actor message."""
+        turn = await self._session.scalar(
+            select(Turn).where(
+                Turn.id == turn_id, Turn.window_id == window_id, Turn.attempt == attempt,
+                Turn.state == TurnState.completed.value, Turn.client_turn_id.startswith("focus_", autoescape=True),
+            ).with_for_update()
+        )
+        if turn is None:
+            return None
+        row = await self._session.scalar(select(Message).where(
+            Message.window_id == window_id, Message.turn_id == turn_id, Message.attempt == attempt,
+            Message.role == "actor", Message.state == TurnState.completed.value,
+            Message.delivery_confirmed_at.is_not(None),
+        ))
+        if row is None:
+            view = await self.add_message(
+                window_id, role="actor", text=part, turn_id=turn_id,
+                state=TurnState.completed, origin=origin, model_label=model_label,
+                attempt=attempt, context_sources=context_sources,
+            )
+            row = await self._session.get(Message, view.message_id)
+            assert row is not None
+            row.delivery_confirmed_at = utcnow()
+        elif row.recalled_at is None and row.memory_hidden_at is None:
+            row.text = f"{row.text}\n{part}"
+        await self._session.flush()
+        return self._to_view(row)
 
     async def messages_for_prompt(
         self,

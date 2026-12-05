@@ -977,3 +977,30 @@
     white-space: normal;
   }
 }
+
+.person-profile-fields {
+  display: grid;
+  gap: .8rem;
+  margin: 1rem 0;
+  min-width: 0;
+  border: 1px solid var(--border, #7775);
+  border-radius: .65rem;
+  padding: .8rem;
+}
+.person-profile-fields label:not(.person-profile-check) {
+  display: grid;
+  gap: .25rem;
+}
+.person-profile-fields input:not([type="checkbox"]),
+.person-profile-fields textarea {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  font: inherit;
+}
+.person-profile-check {
+  display: flex;
+  align-items: center;
+  gap: .5rem;
+  min-height: 2rem;
+}

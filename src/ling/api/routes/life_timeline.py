@@ -57,6 +57,7 @@ from fastapi import APIRouter, Query, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from ling.api.deps import ConfigDep, CurrentAuth, DbSession, RouterDep, SettingsDep
 from ling.api.errors import LingError
@@ -74,6 +75,7 @@ from ling.contracts.v1 import (
     TimelineState,
     TodayOutlineItem,
 )
+from ling.domains.agenda.calendar import CALENDAR_SOURCE, calendar_source_refs
 from ling.domains.agenda.intents import IntentService, IntentView
 from ling.domains.agenda.timeline import (
     COMMITMENT_ANCHOR,
@@ -286,7 +288,16 @@ def project_segments(
     visible: list[LifeTimelineSegment] = []
     hidden = 0
     superseded = 0
+    # Hidden calendar records (including any child drafts) do not increase
+    # either the hidden-content count or the historical revision count.
+    private_calendar = {
+        row.id for row, _day in rows if calendar_source_refs(getattr(row, "source_event_ids", None))
+    }
+    for _ in range(2):  # existing block → hour → minute depth
+        private_calendar.update(row.id for row, _day in rows if row.parent_id in private_calendar)
     for row, plan_day in rows:
+        if not is_owner and row.id in private_calendar:
+            continue
         clipped = clip_to_window(
             row.start_at, row.end_at, window_start, window_end
         )
@@ -599,10 +610,41 @@ async def _load_facts(
             reaches_window,
         )
         .order_by(activity_start, ActivityRow.id)
-        .limit(FACTS_LIMIT)
     )
-    rows = list((await session.execute(stmt)).scalars())
-
+    if is_owner:
+        rows = list((await session.execute(stmt.limit(FACTS_LIMIT))).scalars())
+    else:
+        # Refinement only writes a parent reference; activities may get only
+        # that immediate leaf's references. Check all three legal levels,
+        # including superseded ancestors and ancestors outside the view window.
+        leaf = aliased(ScheduleSegmentRow)
+        parent = aliased(ScheduleSegmentRow)
+        root = aliased(ScheduleSegmentRow)
+        lineage = (
+            stmt.add_columns(leaf.id, leaf.source_event_ids, parent.source_event_ids, root.source_event_ids)
+            .outerjoin(leaf, and_(leaf.id == ActivityRow.schedule_segment_id, leaf.actor_id == actor_id))
+            .outerjoin(parent, and_(parent.id == leaf.parent_id, parent.plan_id == leaf.plan_id))
+            .outerjoin(root, and_(root.id == parent.parent_id, root.plan_id == parent.plan_id))
+        )
+        rows = []
+        # Stop after the same public cap, not after FACTS_LIMIT raw rows:
+        # otherwise private facts can displace public facts and reveal existence.
+        stream = await session.stream(lineage.execution_options(yield_per=FACTS_LIMIT))
+        try:
+            async for activity, leaf_id, leaf_refs, parent_refs, root_refs in stream:
+                if (
+                    (activity.schedule_segment_id and leaf_id is None)
+                    or (activity.plan_id and activity.plan_id.startswith("lcal_"))
+                    or any(calendar_source_refs(refs) for refs in (
+                        activity.source_event_ids, leaf_refs, parent_refs, root_refs,
+                    ))
+                ):
+                    continue
+                rows.append(activity)
+                if len(rows) >= FACTS_LIMIT:
+                    break
+        finally:
+            await stream.close()
     facts: list[LifeTimelineFact] = []
     hidden = 0
     for row in rows:
@@ -695,11 +737,15 @@ async def _load_intents(
     view = IntentService(session, actor_id=actor_id)
     start_day, end_day = intent_horizon(plan_day)
     items = await view.list_active(
-        start_day=start_day, end_day=end_day, limit=INTENT_HORIZON_LIMIT
+        start_day=start_day, end_day=end_day
     )
     visible: list[DayIntentSummary] = []
     hidden = 0
-    for item in items:
+    filtered = [
+        item for item in items
+        if is_owner or not item.source_ref.startswith(f"{CALENDAR_SOURCE}:")
+    ]
+    for item in filtered[:INTENT_HORIZON_LIMIT]:
         if not visible_to(item.visibility, is_owner=is_owner):
             hidden += 1
             continue
@@ -780,7 +826,18 @@ def unplanned_periods(
         return None
 
     occupied: list[tuple[datetime, datetime]] = []
+    private_calendar = {
+        row.id for row, _day in inputs.segment_rows
+        if calendar_source_refs(getattr(row, "source_event_ids", None))
+    }
+    for _ in range(2):
+        private_calendar.update(row.id for row, _day in inputs.segment_rows if row.parent_id in private_calendar)
     for row, _plan_day in inputs.segment_rows:
+        # A member's projection describes only what that viewer can see. Do
+        # not change even the availability of this projection based on omitted
+        # calendar content; that would itself signal the content's existence.
+        if not inputs.is_owner and row.id in private_calendar:
+            continue
         if str(row.status) != "current":
             continue
         clipped = clip_to_window(row.start_at, row.end_at, *scope)
@@ -829,7 +886,7 @@ def build_timeline(
     return LifeTimelineOut(
         state=state,
         plan_state=str(plan.state) if plan is not None else None,
-        revision=int(plan.revision or 0) if plan is not None else 0,
+        revision=int(plan.revision or 0) if plan is not None and inputs.is_owner else 0,
         last_error_code=str(plan.last_error_code) if plan is not None and plan.last_error_code else None,
         reason_explanation=reason_explanation(state, plan.last_error_code if plan is not None else None),
         display_date=window.display_date,
@@ -846,9 +903,9 @@ def build_timeline(
         timezone_source=str(plan.timezone_source)
         if plan is not None
         else inputs.actor_timezone_source,
-        generated_at=_aware(plan.updated_at) if plan is not None and plan.updated_at else None,
+        generated_at=_aware(plan.updated_at) if plan is not None and plan.updated_at and inputs.is_owner else None,
         last_model_outline_at=_aware(inputs.last_model_outline_at)
-        if inputs.last_model_outline_at is not None
+        if inputs.last_model_outline_at is not None and inputs.is_owner
         else None,
         segments=list(projection.segments),
         unplanned=unplanned_periods(inputs, window=window, state=state),
