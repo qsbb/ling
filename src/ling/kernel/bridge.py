@@ -939,8 +939,7 @@ class InboundBridge:
             record_group_interest,
         )
 
-        group_id = (group_id_from_window_ref(envelope.window_ref)
-                    if window.channel == "onebot" and pilot_dispatch.get() is None else None)
+        group_id = group_id_from_window_ref(envelope.window_ref) if window.channel == "onebot" else None
         onebot = window.channel == "onebot"
         interest = None
         jargon_audience = None
@@ -956,7 +955,7 @@ class InboundBridge:
             # Bridge only from the actual speaker's latest message. Reversed-wake and
             # attention merges may include text from earlier messages.
             current_text = "".join(part.text or "" for part in envelope.parts if part.modality.value == "text")
-            if pilot_dispatch.get() is None and not current_text.startswith("[戳一戳："):
+            if not current_text.startswith("[戳一戳："):
                 direct = not is_group or envelope.mentions_actor or replied_to_actor
                 if not direct and is_group:
                     direct = await self._names_actor(window, current_text)
@@ -1399,8 +1398,7 @@ class InboundBridge:
             reason = describe_timeout(turn_result)
             await self._request_turn_stop(turn.id)
             if pilot_dispatch.get() is not None:
-                # Its authority is this live inbound only; never export a naked QQ target
-                # to the unconditional pending-delivery worker.
+                # An ambiguous or expired live inbound reply is not retried in background.
                 await conversation.correct_handled_for_turn(turn.id, outcome="failed", reason=reason)
                 return BridgeResult(
                     accepted=True, reason=reason, subject_id=subject_id, window_id=window.id,
@@ -1624,8 +1622,7 @@ class InboundBridge:
         message = await self._session.get(Message, view.message_id)
         if message is None or message.memory_hidden_at is not None or message.retracted_at is not None:
             return
-        group_id = (group_id_from_window_ref(envelope.window_ref)
-                    if window.channel == "onebot" and pilot_dispatch.get() is None else None)
+        group_id = group_id_from_window_ref(envelope.window_ref) if window.channel == "onebot" else None
         if group_id and text and not text.startswith("[戳一戳：") and "[合并转发记录" not in text:
             from ling.domains.memory.group_jargon import enqueue_group_jargon
 
@@ -1663,7 +1660,7 @@ class InboundBridge:
 
     async def _group_history_access(self, window: Window, window_ref: str) -> GroupHistoryAccess | None:
         if (
-            window.visibility != "group_scope" or pilot_dispatch.get() is not None
+            window.visibility != "group_scope"
             or self._runtime_snapshot is None
             or self._runtime_snapshot.config.memory.shared_events != "enabled"
             or not isinstance(self._connector, GroupHistoryProvider)
@@ -1758,6 +1755,24 @@ class InboundBridge:
 
         from ling.infra.models import IdempotencyKey
         from ling.infra.security import new_id
+
+        live = pilot_dispatch.get()
+        if live is not None and live.receipt_id:
+            from sqlalchemy import update
+
+            from ling.domains.attention.focused import FOCUSED_ACCOUNT_KEY
+            from ling.infra.models import OneBotRecoveryInput
+
+            # Link the admitted event to the ordinary message in its own write
+            # transaction. The archive route never points at an ordinary window.
+            await self._session.execute(update(OneBotRecoveryInput).where(
+                OneBotRecoveryInput.id == live.receipt_id,
+                OneBotRecoveryInput.status == "ordinary_claimed",
+                OneBotRecoveryInput.message_id.is_(None),
+            ).values(message_id=message_id))
+            await self._session.execute(pg_insert(IdempotencyKey).values(
+                id=new_id("idem"), scope=FOCUSED_ACCOUNT_KEY, key=message_id, result_ref=envelope.account_ref,
+            ).on_conflict_do_nothing(index_elements=[IdempotencyKey.scope, IdempotencyKey.key]))
 
         try:
             async with self._session.begin_nested():

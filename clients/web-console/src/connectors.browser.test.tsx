@@ -777,14 +777,14 @@ it('群接收按真实模式解释；核对已有绑定需二次点击，旧后�
 }, TIMEOUT);
 
 
-it('单群试点说明只表示允许新的真实 @ 进入接话，不声称已送达', async (ctx) => {
+it('新群消息走正常处理，不要求指定群，也不声称已送达', async (ctx) => {
   if (skip(ctx)) return;
   const { page } = await openConnectors({ width: 1160, height: 800 }, [], { compact: true });
   await page.route('**/v1/onebot/instances/default/recovery**', route =>
-    route.fulfill(json({ enabled: true, epoch: 1, mode: 'receive_only', configured_mention_pilot_group: '123456' })));
+    route.fulfill(json({ enabled: true, epoch: 1, mode: 'receive_only', normal_live_group_ingress: true })));
   await page.reload({ waitUntil: 'domcontentloaded' });
   const panel = page.getByRole('region', { name: '群消息恢复' });
-  await expect.poll(() => panel.textContent()).toContain('群 123456 已配置为试点');
-  expect(await panel.textContent()).toContain('其他群消息仍只归档');
+  await expect.poll(() => panel.textContent()).toContain('正常连接收到的新群消息按现有规则处理');
+  expect(await panel.textContent()).toContain('旧档案不补回');
   expect(await panel.textContent()).not.toContain('即使 @ 她也不会触发回复');
 }, TIMEOUT);

@@ -42,7 +42,7 @@ from typing import Any
 
 from connectors.inbound_access import source_allowed
 
-from ling.kernel.onebot_group_pilot import Pilot, configured
+from ling.kernel.onebot_group_pilot import Pilot
 from ling.ports.channel import ChannelConnector
 
 logger = logging.getLogger("ling.connectors.onebot.ws_server")
@@ -206,7 +206,7 @@ class OneBotWsServer:
                 trusted_instance_key=self._trusted_instance_key,
                 recovery_transport_verified=recovery_transport_verified,
                 recovery_connection_epoch=recovery_connection_epoch,
-                group_pilot=replace(_pilot) if _pilot is not None else None,
+                group_pilot=replace(_pilot, group=str(payload.get("group_id", ""))) if _pilot is not None else None,
             )
         except Exception as exc:  # noqa: BLE001 - 单条失败不能断连接
             # Some nested exceptions contain platform payloads or secrets.
@@ -219,7 +219,7 @@ class OneBotWsServer:
                 observed.processing_frames -= 1
                 observed.last_processing_completed_at = completed
 
-        if result.get("recovery"):
+        if result.get("recovery") or result.get("group_ingress") == "ordinary":
             for observed in observations:
                 if result.get("accepted"):
                     observed.last_recovery_accepted_at = completed
@@ -299,6 +299,10 @@ class OneBotWsServer:
                     return_exceptions=True,
                 )
 
+    async def _live_receiver_matches(self, account: str) -> bool:
+        verify = getattr(self._connector, "verified_recovery_receiver", None)
+        return bool(callable(verify) and await verify(refresh=True) == account)
+
     async def _handler(self, ws: Any) -> None:
         path = getattr(getattr(ws, "request", None), "path", "") or ""
         headers = getattr(getattr(ws, "request", None), "headers", {}) or {}
@@ -332,24 +336,23 @@ class OneBotWsServer:
                 from websockets.protocol import State
 
                 settings = self._app.state.settings  # type: ignore[attr-defined]
-                cutover = configured(settings, scope[1], asserted_id)
-                if cutover is not None:
+                if scope[1] in settings.onebot_recovery_instances:
                     self._pilot_handshake += 1
                     handshake = self._pilot_handshake
                     # HTTP provides send_group_msg even though ingress uses reverse WS.
                     # Do this once per socket, never on every pilot message.
-                    verify = getattr(self._connector, "verified_recovery_receiver", None)
-                    if (callable(verify) and await verify(refresh=True) == asserted_id
+                    if (await self._live_receiver_matches(asserted_id)
                             and handshake == self._pilot_handshake and ws.state is State.OPEN):
                         self._pilot_socket = ws
                         revision = getattr(self._connector, "_pilot_identity_revision", 0)
                         pilot = Pilot(
                             self._app, self._connector, scope[1], asserted_id,
-                            settings.onebot_group_pilot.split("/")[2], recovery_epoch, cutover,
+                            "", recovery_epoch,
                             lambda: self._pilot_socket is ws and ws.state is State.OPEN
                             and self._generation_sockets.get(ws) is recovery_peer
                             and getattr(self._connector, "_pilot_identity_revision", 0) == revision,
                         )
+                        logger.info("OneBot 当前连接已核对接收账号，新群消息走常规接话")
             async for raw in ws:
                 await self.handle_raw(
                     raw, recovery_transport_verified=recovery_verified and recovery_epoch is not None,

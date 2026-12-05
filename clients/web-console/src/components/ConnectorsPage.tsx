@@ -1295,11 +1295,11 @@ function OneBotRecoveryBinding({ instanceId }: { instanceId: string }) {
       <h2 className="connector-card__title">群消息恢复</h2>
       {status?.enabled ? (
         <>
-          <p>{status.configured_mention_pilot_group
-            ? `群 ${status.configured_mention_pilot_group} 已配置为试点。绑定后重新连接，核对账号成功后，只有新收到的真实 @ 才进入正常接话；其他群消息仍只归档。配置试点不代表已经发送成功。`
+          <p>{status.normal_live_group_ingress
+            ? '正常连接收到的新群消息按现有规则处理；直入调试时立即处理，否则由角色决定是否回复。旧档案不补回。'
             : status.epoch > 0
             ? '接收账号已绑定。群消息只存入只读会话，即使 @ 她也不会触发回复。'
-            : '绑定前不接收这路群消息；绑定后只存入只读会话，不会触发回复。'}</p>
+            : '绑定并重新连接后，新群消息走正常接话；不能确认连接时不会发送。'}</p>
           <p>首次绑定或切换账号后，请重新连接 NapCat。私聊不受这项设置影响。</p>
           {status.epoch === 0 ? (
             <button type="button" disabled={busy} onClick={() => void bind()}>

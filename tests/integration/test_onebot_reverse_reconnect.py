@@ -48,6 +48,12 @@ async def _listener(env: TestEnv, monkeypatch: pytest.MonkeyPatch, *, enabled: b
             env.app.state.settings = replace(env.app.state.settings, onebot_recovery_instances=frozenset())
         server = OneBotWsServer(host="127.0.0.1", port=0, app=env.app, connector=connector,
                                 token="fixture-ws-token", trusted_instance_key=("onebot", "default"))
+        async def no_live_sender(_account: str) -> bool:
+            # This suite exercises recovery transport and the failing-sender
+            # fallback, not the ordinary group flow covered by its own tests.
+            return False
+
+        monkeypatch.setattr(server, "_live_receiver_matches", no_live_sender)
         env.app.state.onebot_ws_server = server
         await server.start()
         try:

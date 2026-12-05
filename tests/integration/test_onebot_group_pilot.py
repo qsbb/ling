@@ -16,7 +16,6 @@ from sqlalchemy import select
 
 from ling.infra.db import session_scope
 from ling.infra.models import Message, Turn, Window
-from ling.kernel.onebot_group_pilot import window_target
 from tests.integration.test_onebot_recovery import (
     GROUP,
     RECEIVER,
@@ -31,7 +30,7 @@ from tests.integration.test_onebot_recovery import (
 pytestmark = pytest.mark.w0_web
 
 
-async def test_archive_reconnect_and_cutover_into_stock_dispatch(logged_in, monkeypatch):
+async def test_archive_reconnect_and_multiple_groups_use_stock_dispatch(logged_in, monkeypatch):
     env = logged_in
     actions, inputs, processed = [], [], []
     provider = FastAPI()
@@ -51,7 +50,7 @@ async def test_archive_reconnect_and_cutover_into_stock_dispatch(logged_in, monk
     async def debug(enabled):
         draft = await env.client.put("/v1/settings/draft", json={"dialogue": {
             "direct_inbound_debug": enabled, "group_mention_requires_reply": False,
-            "group_attention_deferred": False}})
+            "group_attention_deferred": not enabled}})
         assert draft.status_code == 200
         assert (await env.client.post("/v1/settings/publish", json={"revision": draft.json()["revision"]})).status_code == 200
 
@@ -66,7 +65,7 @@ async def test_archive_reconnect_and_cutover_into_stock_dispatch(logged_in, monk
             http_account = "9912345"
             assert await connector.verified_recovery_receiver(refresh=True) is None
         if disable_while_generating:
-            env.app.state.settings = replace(env.app.state.settings, onebot_group_pilot="")
+            env.app.state.settings = replace(env.app.state.settings, onebot_recovery_instances=frozenset())
         from tests.integration.test_reply_failure_diagnosis import _is_choice_call
 
         answer = json.dumps({"respond": False, "reason": "听到了但这句不接", "length": "normal"}) if _is_choice_call(
@@ -106,8 +105,6 @@ async def test_archive_reconnect_and_cutover_into_stock_dispatch(logged_in, monk
                                   key="old_secret_message", result_ref="00448"))
             db.add(Message(id="old_secret_message", window_id=legacy.id, role="user", state="completed",
                            sequence=1, text="old-secret-legacy"))
-        env.app.state.settings = replace(env.app.state.settings,
-            onebot_group_pilot=f"default/{RECEIVER}/{GROUP}/{int(time.time())-3}")
         server = OneBotWsServer(host="127.0.0.1", port=0, token="test-ws", app=env.app,
                                 connector=connector, trusted_instance_key=("onebot", "default"))
         handle = server.handle_raw
@@ -117,11 +114,11 @@ async def test_archive_reconnect_and_cutover_into_stock_dispatch(logged_in, monk
             processed.append(result)
             return result
 
-        async def event(socket, mid, words=None):
+        async def event(socket, mid, words=None, group=GROUP):
             if words is None:
                 words = f"[CQ:at,qq={RECEIVER}]今天下午开会吗？"
             n = len(processed)
-            await socket.send(json.dumps({**_message(mid, words), "time": int(time.time())}))
+            await socket.send(json.dumps({**_message(mid, words), "time": int(time.time()), "group_id": group}))
             async with asyncio.timeout(12):
                 while len(processed) == n:
                     await asyncio.sleep(.01)
@@ -137,27 +134,38 @@ async def test_archive_reconnect_and_cutover_into_stock_dispatch(logged_in, monk
             async with websockets.connect(url, additional_headers=headers) as socket:
                 assert (await event(socket, "0445"))["duplicate"]
                 assert (await event(socket, 441))["duplicate"]
-                for mid, msg in [(450, "hello everyone"), (451, "[CQ:at,qq=98888]hi")]:
-                    assert (await event(socket, mid, msg))["status"] == "saved"
                 assert (await event(socket, 447))["duplicate"]
                 assert (await event(socket, 448))["duplicate"]
                 assert not inputs
                 logins = sum(a == "get_login_info" for a, _ in actions)
-                for mid in (442, 443):
-                    got = await event(socket, mid)
+                other = GROUP + 1
+                for mid, group in ((442, GROUP), (443, other)):
+                    got = await event(socket, mid, group=group)
                     assert got.get("delivered") is True, got
-                    assert (await event(socket, f"0{mid}"))["duplicate"]
+                    assert (await event(socket, f"0{mid}", group=group))["duplicate"]
                 assert len(inputs) >= 2 and "old-secret" not in "".join(inputs)
                 assert sum(a == "get_login_info" for a, _ in actions) == logins
                 sends = [data for a, data in actions if a == "send_group_msg"]
-                assert len(sends) == 2 and all(str(s["group_id"]) == str(GROUP) for s in sends)
+                assert len(sends) == 2 and {str(s["group_id"]) for s in sends} == {str(GROUP), str(other)}
                 assert not any(a == "send_private_msg" for a, _ in actions)
                 async with session_scope() as db:
                     turns = list((await db.scalars(select(Turn))).all())
-                    assert len(turns) == 2 and turns[0].window_id == turns[1].window_id
-                    window = await db.get(Window, turns[0].window_id)
-                    assert window.origin_status == "known" and window.origin_instance_id == "default"
-                    assert window.platform_reference == window_target("default", RECEIVER, str(GROUP))
+                    assert len(turns) == 2 and turns[0].window_id != turns[1].window_id
+                    windows = [await db.get(Window, turn.window_id) for turn in turns]
+                    assert all(w.origin_status == "known" and w.origin_instance_id == "default" for w in windows)
+                    assert {w.platform_reference for w in windows} == {
+                        f"onebot-synthetic:group:{GROUP}", f"onebot-synthetic:group:{other}",
+                    }
+                ordinary = await event(socket, 450, "hello everyone", group=other)
+                assert ordinary["accepted"] and "pilot_claim" not in ordinary and ordinary.get("status") != "saved", ordinary
+                # Existing permissions can still restrict a real @ in a different group.
+                prior_settings = env.app.state.settings
+                env.app.state.settings = replace(prior_settings, access_mode="whitelist",
+                                                 access_list=frozenset(), access_groups=frozenset({str(GROUP)}))
+                restricted = await event(socket, 452, group=other)
+                assert restricted["accepted"] and not restricted.get("delivered"), restricted
+                assert restricted["decision"] == "deferred_attention", restricted
+                env.app.state.settings = prior_settings
                 # Uncertain receipt is neither success nor permission to send again.
                 unknown = True
                 before = sum(a == "send_group_msg" for a, _ in actions)
@@ -170,20 +178,37 @@ async def test_archive_reconnect_and_cutover_into_stock_dispatch(logged_in, monk
                 await debug(False)
                 result = await event(socket, 462)
                 assert result["decision"] == "silence" and not result["delivered"], result
+                ambient = await event(socket, 465, "another ordinary group message", group=other)
+                assert ambient["accepted"] and ambient["decision"] == "deferred_attention", ambient
+                from ling.infra.models import OneBotRecoveryInput, OneBotRecoveryReceiver
+                from ling.kernel.onebot_group_pilot import current_worker_source
+
+                async with session_scope() as db:
+                    receipt = await db.scalar(select(OneBotRecoveryInput).where(OneBotRecoveryInput.platform_id == "465"))
+                    message = await db.get(Message, receipt.message_id)
+                    window = await db.get(Window, message.window_id)
+                    assert message.attention_state == "unseen"
+                    assert await current_worker_source(db, window, message.id)
+                    assert not await current_worker_source(db, window, "different-message")
+                    binding = await db.get(OneBotRecoveryReceiver, (env.settings.actor_id, "default"))
+                    binding.epoch += 1
+                    await db.flush()
+                    assert not await current_worker_source(db, window, message.id)
+                    await db.rollback()
                 await debug(True)
                 before = sum(a == "send_group_msg" for a, _ in actions)
                 change_account = True
                 result = await event(socket, 466)
                 assert not result["delivered"] and sum(a == "send_group_msg" for a, _ in actions) == before
             # Restoring the HTTP account does not reauthorize the stale socket.
-            # Reconnect (fresh proof), then roll back the group setting during generation.
+            # Reconnect (fresh proof), then pause the connector during generation.
             change_account = False
             http_account = RECEIVER
             async with websockets.connect(url, additional_headers=headers) as socket:
                 disable_while_generating = True
                 result = await event(socket, 463)
                 assert not result["delivered"], result
-                assert (await event(socket, 464))["status"] == "saved"
+                assert (await event(socket, 464))["reason"] == "bound_group_intake_paused"
                 assert sum(a == "send_group_msg" for a, _ in actions) == before
         finally:
             await server.stop()

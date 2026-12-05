@@ -338,7 +338,8 @@ async def process_inbound_payload(app: object, connector: ChannelConnector, payl
             if not await pilot.valid():
                 return {"accepted": False, "reason": "pilot_source_changed"}
             normal = connector.normalize_inbound({**payload, "message_id": str(int(payload["message_id"]))})  # type: ignore[attr-defined]
-            return await _ordinary_inbound(app, connector, payload, normal, trusted_instance_key, preclaimed=True)
+            result = await _ordinary_inbound(app, connector, payload, normal, trusted_instance_key, preclaimed=True)
+            return {**result, "group_ingress": "ordinary"}
         finally:
             pilot.open = False
             dispatch.reset(token)
@@ -374,14 +375,17 @@ async def _ordinary_inbound(app: Any, connector: Any, payload: dict, envelope: A
     # 原来的内联切分是同一逻辑的第二份拷贝：两处只要有一处改了判据
     # （第几段、要不要 `:group:` 字样），就会出现"一个说有群号、一个说没有"。
     group_id = group_id_from_window_ref(scene)
+    mode, allowed_accounts, allowed_groups = settings.access_mode, settings.access_list, settings.access_groups
+    if preclaimed:
+        from ling.settings.connector_overrides import current_access_snapshot
+
+        async with session_scope() as session:
+            access = await current_access_snapshot(session, settings=settings)
+        mode, allowed_accounts, allowed_groups = access.mode, access.allow_list, access.allow_groups
     decision = check_access(
-        envelope.account_ref,
-        mode=settings.access_mode,
-        allow_list=settings.access_list,
-        group_id=group_id,
-        allow_groups=settings.access_groups,
+        envelope.account_ref, mode=mode, allow_list=allowed_accounts, group_id=group_id, allow_groups=allowed_groups,
     )
-    if settings.access_mode == "off":
+    if mode == "off":
         logger.warning(
             "出入许可已关闭（LING_ACCESS_MODE=off）：任何账号都能跟她对话"
         )

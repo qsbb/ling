@@ -108,7 +108,7 @@ async def _real_http(app):
             await task
 
 
-async def test_http_ws_duplicate_projects_once_without_importing_history(logged_in: TestEnv) -> None:
+async def test_http_ws_archive_fallback_projects_once_without_importing_history(logged_in: TestEnv, monkeypatch) -> None:
     env = logged_in
     probe = Probe()
     async with httpx.AsyncClient(transport=httpx.MockTransport(probe.handler)) as adapter:
@@ -124,6 +124,14 @@ async def test_http_ws_duplicate_projects_once_without_importing_history(logged_
                 await db.flush()
                 db.add(Message(id=f"msg_history_{n}", window_id=window.id,
                                role="user", text=f"forbidden-history-{n}", sequence=1))
+        original_receiver = connector.verified_recovery_receiver
+
+        async def cached_receiver(*, refresh=False):
+            # The previous archive receiver still resolves, but this socket
+            # cannot prove that the live HTTP sender is the same account.
+            return None if refresh else await original_receiver()
+
+        monkeypatch.setattr(connector, "verified_recovery_receiver", cached_receiver)
         server = OneBotWsServer(host="127.0.0.1", port=0, app=env.app, connector=connector,
                                 token="synthetic-ws-token", trusted_instance_key=("onebot", "default"))
         await server.start()
@@ -152,7 +160,7 @@ async def test_http_ws_duplicate_projects_once_without_importing_history(logged_
         finally:
             await server.stop()
         result = await _state(env)
-        assert result["mode"] == "receive_only" and result["replies_enabled"] is False
+        assert result["mode"] == "receive_only" and result["replies_enabled"] is None
         assert "ordinary durable body" not in json.dumps(result)
         async with session_scope() as db:
             rows = list(await db.scalars(select(Message).where(Message.recovery_record_only.is_(True))

@@ -1,9 +1,7 @@
-"""An opt-in exception at the existing recovery/ordinary fork, not a second reply engine."""
+"""Live receiver authority and durable arbitration at the ordinary group ingress."""
 
 from __future__ import annotations
 
-import hashlib
-import time
 from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -13,33 +11,17 @@ from sqlalchemy import and_, or_, select
 
 from ling.capabilities.channels import connector_for_instance
 from ling.infra.db import session_scope
-from ling.infra.models import OneBotRecoveryInput, OneBotRecoveryReceiver
+from ling.infra.models import (
+    Message,
+    OneBotRecoveryInput,
+    OneBotRecoveryReceiver,
+    OneBotRecoveryRoute,
+    Window,
+)
 
 # Non-protocol target: the existing background workers cannot turn it back into a QQ group.
 PREFIX = "lqp_"
 
-
-def window_target(instance: str, account: str, group: str) -> str:
-    return PREFIX + hashlib.sha256(f"onebot/{instance}/{account}/{group}".encode()).hexdigest()[:24]
-
-
-def configured(settings: Any, instance: str, account: str, group: str | None = None) -> int | None:
-    """One reversible setting: management instance / expected self / group / UTC Unix cutover second."""
-    parts = getattr(settings, "onebot_group_pilot", "").split("/")
-    if (len(parts) != 4 or parts[:2] != [instance, account] or not instance
-            or instance not in settings.onebot_recovery_instances
-            or any(not p.isascii() or not p.isdecimal() or not 0 < len(p) <= 32
-                   or p.startswith("0") for p in parts[1:])
-            or (group is not None and group != parts[2])):
-        return None
-    return int(parts[3])
-
-
-def eligible(payload: dict, *, cutover: int) -> bool:
-    at = payload.get("time")
-    # OneBot timestamps have seconds precision. The cutover second is ambiguous.
-    now = int(time.time())
-    return type(at) is int and cutover < at <= now
 
 
 def spellings(mid: str) -> tuple[str, ...]:
@@ -58,19 +40,18 @@ class Pilot:
     account: str
     group: str
     epoch: int
-    cutover: int
     socket_active: Callable[[], bool]
     receipt_id: str = ""
     open: bool = True
 
     @property
     def target(self) -> str:
-        return window_target(self.instance, self.account, self.group)
+        return f"{self.connector.instance_id}:group:{self.group}"
 
     def current(self) -> bool:
         matches = getattr(self.connector, "recovery_header_matches", None)
         return (self.open and self.socket_active()
-                and configured(self.app.state.settings, self.instance, self.account, self.group) == self.cutover
+                and self.instance in self.app.state.settings.onebot_recovery_instances
                 and connector_for_instance(self.app, "onebot", self.instance) is self.connector
                 and getattr(self.connector, "_ling_runtime_active", True) is not False
                 and callable(matches) and matches(self.account))
@@ -94,11 +75,45 @@ class Pilot:
 dispatch: ContextVar[Pilot | None] = ContextVar("onebot_group_pilot_dispatch", default=None)
 
 
+async def current_worker_source(db: Any, window: Window, message_id: str | None) -> bool:
+    """Use the recorded origin after the live inbound task has handed off to attention."""
+    from ling.kernel.visibility import group_id_from_window_ref
+
+    instance = window.origin_instance_id
+    if window.channel != "onebot" or instance is None:
+        return True  # Existing unbound connectors retain their ordinary behavior.
+    bound = await db.get(OneBotRecoveryReceiver, (window.actor_id, instance), populate_existing=True)
+    if bound is None:
+        return True
+    if not message_id or window.archived:
+        return False
+    from ling.config import get_settings
+    from ling.domains.attention.focused import FOCUSED_ACCOUNT_KEY
+    from ling.infra.models import IdempotencyKey
+    from ling.kernel.access import check_access
+    from ling.settings.connector_overrides import current_access_snapshot
+
+    group = group_id_from_window_ref(window.platform_reference)
+    sender = await db.scalar(select(IdempotencyKey.result_ref).join(
+        OneBotRecoveryInput, OneBotRecoveryInput.message_id == IdempotencyKey.key,
+    ).join(OneBotRecoveryRoute).join(Message, Message.id == OneBotRecoveryInput.message_id)
+        .where(OneBotRecoveryRoute.actor_id == window.actor_id,
+               OneBotRecoveryRoute.instance_id == instance, OneBotRecoveryRoute.epoch == bound.epoch,
+               OneBotRecoveryRoute.group_id == group, OneBotRecoveryInput.status == "ordinary_claimed",
+               Message.id == message_id, Message.window_id == window.id, Message.retracted_at.is_(None),
+               Message.memory_hidden_at.is_(None), IdempotencyKey.scope == FOCUSED_ACCOUNT_KEY).limit(1))
+    if not sender or not group:
+        return False
+    access = await current_access_snapshot(db, settings=get_settings())
+    return check_access(sender, mode=access.mode, allow_list=access.allow_list,
+                        group_id=group, allow_groups=access.allow_groups).allowed
+
+
 async def reserve(db: Any, route: Any, envelope: Any, pilot: Pilot, mid: str) -> dict[str, Any]:
     """Called only under the existing receiver lock after archive arbitration."""
     from ling.contracts.v1 import new_id
     from ling.domains.conversation.service import ConversationService
-    from ling.infra.models import IdempotencyKey, Message, Window, utcnow
+    from ling.infra.models import IdempotencyKey, utcnow
     from ling.infra.platform_messages import PLATFORM_MESSAGE_ID_SCOPE
 
     canonical = str(int(mid))

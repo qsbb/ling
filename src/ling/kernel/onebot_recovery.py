@@ -330,14 +330,13 @@ async def receive(app: Any, connector: Any, instance_id: str, payload: dict,
                         from ling.domains.conversation.service import ConversationService
 
                         await ConversationService(db, actor_id=settings.actor_id).retract_message(
-                            window_ref=gp.window_target(instance_id, account, group),
+                            window_ref=pilot.target if pilot is not None else f"{connector.instance_id}:group:{group}",
                             platform_message_id=str(int(platform_id)),  # type: ignore[arg-type]
                             trusted_instance_key=("onebot", instance_id),
                         )
                     result = await _record(db, app, route, prior, envelope, account, platform_id, plain)
             elif (pilot is not None and pilot.current() and platform_id is not None
-                    and isinstance(envelope, InteractionEnvelope) and envelope.mentions_actor
-                    and gp.eligible(payload, cutover=pilot.cutover)):
+                    and isinstance(envelope, InteractionEnvelope)):
                 result = await gp.reserve(db, route, envelope, pilot, platform_id)
             else:
                 result = await _record(db, app, route, None, envelope, account, platform_id, plain)
