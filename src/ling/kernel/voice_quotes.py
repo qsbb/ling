@@ -34,6 +34,15 @@ VOICE_DECISION_PROMPT = (
 )
 
 
+FILE_DECISION_PROMPT = (
+    "对方当前发言引用了含有文本附件的消息。请判断是否需要打开附件、阅读其实际正文，"
+    "才能处理对方这一次的请求。如果对方只是确认收到、询问附件名称或发送结果、"
+    "明确说不用打开、话题无关或需要先澄清，都选择 respond，不打开文件。"
+    "被点名或引用仅说明他们在跟你说话，不等于要你打开文件。仅在确实需要正文时选择 read。"
+    '只返回 JSON 对象 {"action":"read"} 或 {"action":"respond"}。'
+)
+
+
 @dataclass(frozen=True)
 class QuotedVoice:
     items: list[dict[str, str]]
@@ -44,7 +53,20 @@ class QuotedVoice:
 async def choose_to_listen(router: ModelRouter | None, config: EffectiveConfig, text: str) -> bool:
     """Let the dialogue model choose whether the quoted content is needed."""
     asr = config.resolve_profile("speech.asr")
-    if router is None or not asr.usable or not asr.enabled:
+    if not asr.usable or not asr.enabled:
+        return False
+    return await _choose_quoted_content(router, config, text, prompt=VOICE_DECISION_PROMPT, action="listen")
+
+
+async def choose_to_read_file(router: ModelRouter | None, config: EffectiveConfig, text: str) -> bool:
+    """Ask whether the current conversation needs the contents, without sending attachment data."""
+    return await _choose_quoted_content(router, config, text, prompt=FILE_DECISION_PROMPT, action="read")
+
+
+async def _choose_quoted_content(
+    router: ModelRouter | None, config: EffectiveConfig, text: str, *, prompt: str, action: str,
+) -> bool:
+    if router is None or not text.strip():
         return False
     chunks: list[str] = []
     characters = 0
@@ -53,7 +75,7 @@ async def choose_to_listen(router: ModelRouter | None, config: EffectiveConfig, 
             async for chunk, outcome in router.stream(
                 config, profile="dialogue.fast", allow_fallback=False,
                 messages=[
-                    ChatMessageIn(role="system", content=VOICE_DECISION_PROMPT),
+                    ChatMessageIn(role="system", content=prompt),
                     ChatMessageIn(role="user", content=text[:1000]),
                 ],
             ):
@@ -67,7 +89,7 @@ async def choose_to_listen(router: ModelRouter | None, config: EffectiveConfig, 
         packed = json.loads("".join(chunks))
     except (ModelError, TimeoutError, ValueError, RecursionError):
         return False
-    return isinstance(packed, dict) and packed.get("action") == "listen"
+    return packed == {"action": action}
 
 
 def make_quote_source(

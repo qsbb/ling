@@ -1372,6 +1372,7 @@ class InboundBridge:
 
             reply_reference = await read_quote_files(
                 self._session, reply_reference, window=window, envelope=envelope, connector=self._connector,
+                router=self._router, config=runtime_snapshot.config, question=text,
             )
             await self._session.commit()
 

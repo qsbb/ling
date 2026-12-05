@@ -5,6 +5,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from datetime import timedelta
+from typing import TYPE_CHECKING
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -25,6 +26,11 @@ from ling.domains.media.text_reader import (
 )
 from ling.infra.models import Message, MessageAttachment, Window, utcnow
 from ling.kernel.visibility import group_id_from_window_ref
+from ling.kernel.voice_quotes import choose_to_read_file
+
+if TYPE_CHECKING:
+    from ling.models.router import ModelRouter
+    from ling.ports.config import EffectiveConfig
 
 logger = logging.getLogger("ling.kernel.quotes")
 STATES = frozenset(
@@ -76,6 +82,9 @@ async def read_quote_files(
     window: Window,
     envelope: InteractionEnvelope,
     connector: object,
+    router: "ModelRouter | None",
+    config: "EffectiveConfig",
+    question: str,
     refresh: Refresh | None = None,
 ) -> ReplyReference:
     if (
@@ -87,7 +96,8 @@ async def read_quote_files(
         return reference
     mid = reference.message.message_id
     group = group_id_from_window_ref(envelope.window_ref)
-    deadline = asyncio.get_running_loop().time() + DEADLINE_SECONDS
+    deadline: float | None = None
+    wants_content: bool | None = None
     remaining_chars = MAX_CHARS
     count = 0
     items: list[QuoteAttachment] = []
@@ -148,6 +158,20 @@ async def read_quote_files(
             check = getattr(connector, "recovery_header_matches", None)
             if not callable(getter) or not callable(check) or not check(receiver):
                 raise AttachmentReadError("channel_unavailable")
+            if wants_content is None:
+                wants_content = await choose_to_read_file(router, config, question)
+                if wants_content:
+                    deadline = asyncio.get_running_loop().time() + DEADLINE_SECONDS
+            if not wants_content:
+                items.append(replace(item, read_state="not_requested"))
+                continue
+            # Do not rely on pre-model checks for external I/O after a slow choice.
+            if not await _visible(session, mid, window):
+                return replace(reference, message=None, attachments=())
+            if not check(receiver):
+                raise AttachmentReadError("channel_unavailable")
+            if not await _authorized(session, message.sender_subject_id, window.subject_id):
+                raise AttachmentReadError("consent_required")
             async with asyncio.timeout_at(deadline):
                 try:
                     raw = await getter(
