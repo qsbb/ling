@@ -150,7 +150,9 @@ class QQBrowse:
             return
         from ling.kernel.qq_browse_aftercare import after_browse
 
-        observed = [(event.message_id, event.attachment_id, event.body) for event in self.opened.values()]
+        observed: list[tuple[str, str | None, str]] = [
+            (event.message_id, event.attachment_id, event.body) for event in self.opened.values()
+        ]
         observed.extend((mid, None, text) for mid, text in plain if not any(mid == x[0] for x in observed))
         for mid, attachment, text in observed:
             async with session_scope() as session:

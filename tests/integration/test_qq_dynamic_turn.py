@@ -342,3 +342,26 @@ async def test_main_turn_scrolls_jumps_back_and_goes_latest_in_one_open_window(
     assert "22502" in consecutive[1][0]
     assert consecutive[2][0] == consecutive[0][0] and consecutive[2][1]
     assert consecutive[3][0][-1] == "22514"
+
+
+async def test_qq_view_and_main_turn_hide_signed_urls_from_model_and_snapshot(logged_in, endpoint):
+    _install(logged_in, FakeOneBot())
+    await _bind(logged_in)
+    await _bind_model(logged_in, enabled=False)
+    await _publish(logged_in, await _draft(logged_in, {"dialogue": {"group_attention_deferred": False}}))
+    endpoint.script.append(({"content": "<SILENCE/>"}, "stop"))
+    sent = await _post(logged_in, _event_body(
+        message_id=22610, message_type="group", group_id=int(GROUP), sub_type="normal",
+        message=[{"type": "text", "data": {"text": (
+            "资料在 https://events.example.test/a?secret=signed-fixture-230 "
+            "另附 https://events.example.test/rules"
+        )}}],
+    ))
+    outcome = sent.json()
+    assert outcome["accepted"] and outcome["decision"] == "silence"
+    request = json.dumps(endpoint.requests, ensure_ascii=False)
+    assert "events.example.test" in request and "signed-fixture-230" not in request
+    assert "https://events.example.test" not in request
+    async with session_scope() as session:
+        snapshot = await session.scalar(select(PromptSnapshot).where(PromptSnapshot.turn_id == outcome["turn_id"]))
+        assert snapshot and "signed-fixture-230" not in json.dumps(snapshot.payload)

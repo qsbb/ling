@@ -1596,6 +1596,15 @@ class TurnCoordinator:
                         logger.info("外部插件工具本轮不可用")
                 turn_tools = qq_browse.specs() if qq_browse is not None else ()
                 if qq_browse is not None:
+                    from ling.kernel.qq_viewport import hide_link_locations
+
+                    messages = [replace(m, content=hide_link_locations(m.content)) for m in messages]
+                    compiled.annotated[:] = [
+                        replace(m, content=hide_link_locations(m.content)) for m in compiled.annotated
+                    ]
+                    compiled.contributions[:] = [
+                        c.model_copy(update={"text": hide_link_locations(c.text)}) for c in compiled.contributions
+                    ]
                     split = next((i for i, m in enumerate(messages) if m.role != "system"), len(messages))
                     viewport = await qq_browse.initial()
                     messages[split:split] = viewport

@@ -39,7 +39,9 @@ _VIEW_SOURCE = "onebot_view_source"
 _URL = re.compile(r"""https?://[^\s<>"']+""", re.IGNORECASE)
 
 
-def _label(text: str | None, limit: int) -> str:
+def hide_link_locations(text: str) -> str:
+    """The bubble may show a link host; its locator remains in the source message."""
+
     def chip(match: re.Match) -> str:
         try:
             host = urlsplit(match.group()).hostname
@@ -47,7 +49,11 @@ def _label(text: str | None, limit: int) -> str:
             host = None
         return "[链接：" + (host or "网站") + "]"
 
-    return _URL.sub(chip, text or "")[:limit]
+    return _URL.sub(chip, text)
+
+
+def _label(text: str | None, limit: int) -> str:
+    return hide_link_locations(text or "")[:limit]
 
 
 async def record_view_source(db: AsyncSession, message_id: str, envelope: InteractionEnvelope) -> None:
@@ -172,7 +178,9 @@ class QQViewport:
         at = self._at
         if action == "quote":
             quoted = self._quotes.get(message_id or "")
-            source = await self._one(db, q, message_id or "") if quoted else None
+            if not quoted:
+                return unavailable
+            source = await self._one(db, q, message_id or "")
             if not source or source[0].id != self._messages.get(message_id or "") or not source.proof:
                 return unavailable
             if source.proof.split(":")[2] != quoted:
