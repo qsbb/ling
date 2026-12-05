@@ -321,15 +321,15 @@ class InputAttachment(StrictModel):
 
     kind: Literal["file", "onlinefile", "image", "audio", "video", "emoji", "forward", "unknown"]
     segment_type: str = Field(max_length=32)
-    display_name: str | None = Field(None, max_length=200)
-    size_bytes: int | None = Field(None, ge=0, le=2**63 - 1)
-    file_id: str | None = Field(None, max_length=512)
-    url: str | None = Field(None, max_length=2048)
+    display_name: str | None = Field(default=None, max_length=200)
+    size_bytes: int | None = Field(default=None, ge=0, le=2**63 - 1)
+    file_id: str | None = Field(default=None, max_length=512)
+    url: str | None = Field(default=None, max_length=2048)
     media_ref: MediaRef | None = None
     is_dir: bool | None = None
     sticker: StickerIdentity | None = None
-    element_id: str | None = Field(None, max_length=128)
-    msg_id: str | None = Field(None, max_length=128)
+    element_id: str | None = Field(default=None, max_length=128)
+    msg_id: str | None = Field(default=None, max_length=128)
 
 
 class InteractionEnvelope(StrictModel):

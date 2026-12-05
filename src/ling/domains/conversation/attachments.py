@@ -50,7 +50,7 @@ async def record_attachments(
                 display_name=spec.display_name,
                 size_bytes=spec.size_bytes,
                 platform_ref=ref,
-                evidence_id=by_ref.get((spec.media_ref, spec.kind)),
+                evidence_id=by_ref.get((spec.media_ref, spec.kind)) if spec.media_ref else None,
             )
         )
     await session.execute(
