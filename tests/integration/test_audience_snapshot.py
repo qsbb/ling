@@ -308,13 +308,17 @@ async def test_visibility_set_matches_audience(logged_in: TestEnv) -> None:
 # ------------------------------------------------------------------ 情绪分层
 
 
-async def test_sealed_does_not_inject_any_affect(logged_in: TestEnv, monkeypatch) -> None:
-    """sealed 下不注入任何情绪：否则"完全隔离"名不副实（ADR 待办 1）。"""
-    # 固定测试情绪回退路径，避免活人状态按时间出现时覆盖同一车道。
+@pytest.fixture
+def affect_fallback_without_living_state(monkeypatch):
+    """固定情绪回退路径，避免活人状态按时间出现时覆盖同一车道。"""
     async def no_living_state(*args, **kwargs):
         return []
 
     monkeypatch.setattr(ContextCompiler, "_living_soul_context", no_living_state)
+
+
+async def test_sealed_does_not_inject_any_affect(logged_in: TestEnv, affect_fallback_without_living_state) -> None:
+    """sealed 下不注入任何情绪：否则"完全隔离"名不副实（ADR 待办 1）。"""
     from ling.contracts.v1 import Visibility
     from ling.domains.affect.service import AffectService
 
@@ -342,7 +346,7 @@ async def test_sealed_does_not_inject_any_affect(logged_in: TestEnv, monkeypatch
     _ = Visibility  # 保持 import 有用
 
 
-async def test_window_affect_does_not_cross_windows(logged_in: TestEnv) -> None:
+async def test_window_affect_does_not_cross_windows(logged_in: TestEnv, affect_fallback_without_living_state) -> None:
     """窗口局部情绪只在本窗口可见。"""
     from ling.domains.affect.service import AffectService
 
@@ -368,7 +372,7 @@ async def test_window_affect_does_not_cross_windows(logged_in: TestEnv) -> None:
     assert "不安" in "\n".join(m.content for m in compiled_a.messages)
 
 
-async def test_global_affect_is_weak_trend_only(logged_in: TestEnv) -> None:
+async def test_global_affect_is_weak_trend_only(logged_in: TestEnv, affect_fallback_without_living_state) -> None:
     """全局情绪只给粗粒度趋势，不带原因与对象。
 
     极低的全局趋势（<0.15）刻意不注入：那只是背景噪声，
