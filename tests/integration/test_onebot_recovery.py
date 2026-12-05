@@ -599,10 +599,30 @@ async def test_source_ids_only_describe_the_admitted_sender_group_and_message(lo
         assert other_group["room"] != original["room"] == other_author["room"]
         assert len({r["platform_message"] for r in (original, other_author, other_group)}) == 3
 
-        # An 0115 receipt has no snapshot. Even replayed events do not backfill from live settings.
+        # Schema rollback removes labels only, even with nonempty real receipts, windows
+        # and projections. Re-upgrade may not infer historical tags from this binding.
+        import runpy
+        from pathlib import Path
+
+        from alembic.migration import MigrationContext
+        from alembic.operations import Operations
+
+        assert await onebot_recovery.drain(env.app) == 3
+        before = (await _state(env))["events"]
+        migration = runpy.run_path(str(Path(__file__).resolve().parents[2] /
+                                   "migrations/versions/0116_onebot_source_labels.py"))
+
+        def downgrade_and_upgrade(conn):
+            with Operations.context(MigrationContext.configure(conn)):
+                migration["downgrade"]()
+                assert conn.scalar(text("SELECT count(*) FROM onebot_recovery_inputs")) == 3
+                assert conn.scalar(text("SELECT count(*) FROM messages WHERE recovery_record_only")) == 3
+                assert conn.scalar(text("SELECT count(*) FROM windows WHERE recovery_owner_subject_id IS NOT NULL")) == 2
+                migration["upgrade"]()
+
         async with session_scope() as db:
-            row = await db.scalar(select(OneBotRecoveryInput).order_by(OneBotRecoveryInput.ordinal.desc()))
-            assert row
-            row.source_labels = None
+            await (await db.connection()).run_sync(downgrade_and_upgrade)
+        after = (await _state(env))["events"]
+        assert after == [{**evt, "source": None} for evt in before]
         duplicate = await _send(env.client, _message(701, "duplicate", group=GROUP + 1))
         assert duplicate.json()["duplicate"] and (await _state(env))["events"][0]["source"] is None
