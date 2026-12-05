@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import Awaitable, Callable, Collection
+from collections.abc import Awaitable, Callable
 from urllib.parse import urlsplit
 
 import httpx
@@ -25,7 +25,7 @@ EXPIRED = "real fileUUID not found!"
 NO_PACKET = "packetBackend不可用"
 
 
-def _location(raw: object, hosts: Collection[str]) -> httpx.URL | None:
+def _location(raw: object) -> httpx.URL | None:
     if not isinstance(raw, str) or not raw or len(raw) > 4096 or "\\" in raw or "#" in raw:
         return None
     if any(ord(ch) < 32 or 127 <= ord(ch) < 160 or ch.isspace() for ch in raw):
@@ -36,7 +36,6 @@ def _location(raw: object, hosts: Collection[str]) -> httpx.URL | None:
         if (
             parts.scheme != "https" or not parts.hostname or "@" in parts.netloc
             or parts.port not in {None, 443} or url.userinfo
-            or url.raw_host.decode("ascii") not in hosts
         ):
             return None
     except (ValueError, httpx.InvalidURL):
@@ -80,18 +79,12 @@ async def bounded_body(response: httpx.Response, limit: int) -> bytes:
     return bytes(body)
 
 
-class _StaleLocation(AttachmentReadError):
-    """The cached CDN link is unavailable; this is not a NapCat stale file ID."""
-
-
 async def _download(url: httpx.URL, limit: int) -> bytes:
     async with httpx.AsyncHTTPTransport(trust_env=False, retries=0) as transport:
         # No cookies, OneBot bearer header, redirects or environmental proxies.
         # The projection into a public IP retains the original Host and TLS identity.
         response = await request_public_get(transport, url)
         try:
-            if response.status_code in {401, 403, 404, 410}:
-                raise _StaleLocation("failed")
             if response.status_code != 200:
                 raise AttachmentReadError("failed")
             mime = response.headers.get("content-type", "").partition(";")[0].strip().lower()
@@ -106,36 +99,22 @@ async def _download(url: httpx.URL, limit: int) -> bytes:
 
 
 async def fetch(
-    call: Callable[[str, dict], Awaitable[object]], *, hosts: Collection[str], file_id: str | None,
-    url: str | None, group_id: str | None, max_bytes: int,
+    call: Callable[[str, dict], Awaitable[object]], *, file_id: str | None,
+    group_id: str, max_bytes: int,
 ) -> bytes:
-    if not hosts:
-        raise AttachmentReadError("channel_unavailable")
     if max_bytes < 1:
         raise AttachmentReadError("too_large")
-    target = _location(url, hosts)
+    if not re.fullmatch(r"[0-9]{1,20}", group_id) or not file_id or not _OPAQUE.fullmatch(file_id):
+        raise AttachmentReadError("channel_unavailable")
     try:
         async with asyncio.timeout(TOTAL_SECONDS):
-            limit = min(max_bytes, FILE_BYTES)
-            if target is not None:
-                try:
-                    return await _download(target, limit)
-                except _StaleLocation:
-                    # A signed segment URL may age before the file. Try the ordinary
-                    # group link provider once, never treat CDN 403/404 as a reason for get_msg.
-                    pass
-            if (
-                not group_id or not re.fullmatch(r"[0-9]{1,20}", group_id)
-                or not file_id or not _OPAQUE.fullmatch(file_id)
-            ):
-                raise AttachmentReadError("channel_unavailable" if target is None else "failed")
+            # Only the configured connector can provide the CDN location for this
+            # exact group file. Message segments and model output never provide URLs.
             data = await call("get_group_file_url", {"group_id": group_id, "file_id": file_id})
-            fresh = _location(data.get("url"), hosts) if isinstance(data, dict) else None
-            if fresh is None:
+            target = _location(data.get("url")) if isinstance(data, dict) else None
+            if target is None:
                 raise AttachmentReadError("channel_unavailable")
-            if fresh == target:
-                raise AttachmentReadError("failed")
-            return await _download(fresh, limit)
+            return await _download(target, min(max_bytes, FILE_BYTES))
     except ChannelError as exc:
         if exc.message == EXPIRED:
             raise AttachmentReadError("expired") from None

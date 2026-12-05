@@ -412,7 +412,7 @@ async def test_production_ingress_reply_reads_legacy_group_file_without_linking_
         finally:
             await server.stop()
 
-    expected = {"url": None, "group_id": str(GROUP), "max_bytes": MAX_BYTES}
+    expected = {"group_id": str(GROUP), "max_bytes": MAX_BYTES}
     assert reads == [{"file_id": fid, **expected} for fid in ("stale-id", "fresh-id")]
     assert intents == [text]
     assert [p for a, p in actions if a == "get_msg"] == [{"message_id": str(source_id)}] * 2

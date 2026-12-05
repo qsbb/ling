@@ -77,7 +77,7 @@ async def _authorized(session: AsyncSession, sender: str | None, owner: str | No
 
 def _prior_failure(row: MessageAttachment) -> str | None:
     if row.read_state in {"expired", "unsupported_type", "not_text", "too_large"} or (
-        row.read_state in {"channel_unavailable", "failed", "timeout"}
+        row.read_state in {"failed", "timeout"}
         and row.read_at and utcnow() - row.read_at < timedelta(seconds=RETRY_SECONDS)
     ):
         return row.read_state
@@ -150,7 +150,7 @@ async def read_quote_files(
             continue
         try:
             preflight(row.display_name, row.size_bytes)
-            if not callable(getter) or not callable(check) or not check(receiver):
+            if not group or not callable(getter) or not callable(check) or not check(receiver):
                 raise AttachmentReadError("channel_unavailable")
         except AttachmentReadError as exc:
             items[number - 1] = replace(item, read_state=exc.state)
@@ -159,7 +159,7 @@ async def read_quote_files(
         # A previously read file still must be selected in *this* turn.
         items[number - 1] = replace(item, read_state="not_requested")
 
-    if not candidates or not callable(getter) or not callable(check):
+    if not group or not candidates or not callable(getter) or not callable(check):
         return replace(reference, attachments=tuple(items))
     selected = await choose_quoted_files(
         router, config, question,
@@ -201,7 +201,6 @@ async def read_quote_files(
                 try:
                     raw = await getter(
                         file_id=ref.get("file_id"),
-                        url=ref.get("url"),
                         group_id=group,
                         max_bytes=MAX_BYTES,
                     )
@@ -213,7 +212,6 @@ async def read_quote_files(
                         raise
                     raw = await getter(
                         file_id=fresh.get("file_id"),
-                        url=fresh.get("url"),
                         group_id=group,
                         max_bytes=MAX_BYTES,
                     )

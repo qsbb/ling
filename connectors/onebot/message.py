@@ -165,7 +165,7 @@ def _attachment(t: str, d: dict) -> InputAttachment | None:
     if t not in kinds:
         return None
     k = kinds[t]
-    url = _opaque(d.get("url"), 2048)
+    url = _opaque(d.get("url"), 2048) if t not in {"file", "onlinefile"} else None
     if url and not url.startswith("https://"):
         url = None
     raw = d.get("fileSize" if t == "onlinefile" else "file_size")

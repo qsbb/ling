@@ -401,7 +401,6 @@ async def refresh_attachment_row(
         display_name=row.display_name,
         size_bytes=row.size_bytes,
         file_id=ref.get("file_id"),
-        url=ref.get("url"),
     )
     fresh = await refresh_file_spec(
         session,
@@ -414,5 +413,5 @@ async def refresh_attachment_row(
     )
     if fresh is None:
         return None
-    row.platform_ref = {**ref, "file_id": fresh.file_id, "url": fresh.url}
+    row.platform_ref = {**ref, "file_id": fresh.file_id}
     return row.platform_ref
