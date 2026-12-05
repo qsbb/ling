@@ -755,11 +755,14 @@ class InboundBridge:
                         if voice is not None and voice.items:
                             audio_ids = voice.items
                             quoted_source = source
-                if voice is not None and (voice.text or voice.items or not reply_reference.attachments):
+                if voice is not None and (
+                    voice.text or voice.items or not reply_reference.attachments
+                    or any(a.kind == "audio" for a in reply_reference.attachments)
+                ):
                     note = "引用了一条尚未转写的语音" if voice.items and not audio_ids else voice.note
                     reply_reference = replace(
                         reply_reference,
-                        message=reply_reference.message if voice.text else None,
+                        message=reply_reference.message if voice.text or reply_reference.attachments else None,
                         voice_text=voice.text, voice_note=note,
                     )
 
