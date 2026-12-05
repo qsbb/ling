@@ -31,15 +31,19 @@ from tests.integration.test_onebot_recovery import (
 
 pytestmark = pytest.mark.w0_web
 _HEADERS = {"Authorization": "Bearer fixture-ws-token", "X-Self-ID": RECEIVER}
-_HEARTBEAT = {"post_type": "meta_event", "meta_event_type": "heartbeat", "status": {"online": True}}
+_HEARTBEAT = {
+    "post_type": "meta_event", "meta_event_type": "heartbeat",
+    "self_id": RECEIVER, "status": {"online": True},
+}
 
 
 @asynccontextmanager
-async def _listener(env: TestEnv, monkeypatch: pytest.MonkeyPatch, *, enabled: bool = True):
+async def _listener(env: TestEnv, monkeypatch: pytest.MonkeyPatch, *, enabled: bool = True,
+                    account: str = RECEIVER):
     monkeypatch.setattr(ws_server, "_GENERATION_CHECK_INTERVAL", 0.03, raising=False)
-    probe = Probe()
+    probe = Probe(account)
     async with httpx.AsyncClient(transport=httpx.MockTransport(probe.handler)) as adapter:
-        connector = _connector(env, adapter)
+        connector = _connector(env, adapter, account=account)
         if not enabled:
             env.app.state.settings = replace(env.app.state.settings, onebot_recovery_instances=frozenset())
         server = OneBotWsServer(host="127.0.0.1", port=0, app=env.app, connector=connector,
@@ -91,11 +95,13 @@ async def test_open_before_binding_must_reconnect_not_stay_online_unread(
             status = await _state(logged_in)
             assert status["events"] == []
             evidence = status["reverse_ws"]
-            assert evidence["clients"] == 1 and evidence["received"] == 2
-            assert evidence["last_heartbeat_at"] and evidence["last_message_frame_at"]
-            assert evidence["last_recovery_accepted_at"] is None
-            assert evidence["last_recovery_rejection_at"]
-            assert evidence["last_recovery_reason"] == "transport_unverified"
+            assert evidence["clients"] == 1 and evidence["current_binding"]["clients"] == 0
+            history = evidence["listener_history"]
+            assert history["received"] == 2
+            assert history["last_heartbeat_at"] and history["last_message_frame_at"]
+            assert history["last_recovery_accepted_at"] is None
+            assert history["last_recovery_rejection_at"]
+            assert history["last_recovery_reason"] == "transport_unverified"
             assert "sentinel" not in json.dumps(evidence) and "token" not in evidence
             # An unbound connector doesn't flap while waiting for first owner binding.
             await asyncio.sleep(.12)
@@ -115,7 +121,9 @@ async def test_open_before_binding_must_reconnect_not_stay_online_unread(
             await _ping(new)
             evidence = (await _state(logged_in))["reverse_ws"]
             assert evidence["generation_reconnects"] == 1
-            assert evidence["last_recovery_accepted_at"] > evidence["last_recovery_rejection_at"]
+            current = evidence["current_binding"]
+            assert current["last_recovery_accepted_at"] > history["last_recovery_rejection_at"]
+            assert current["last_recovery_rejection_at"] is None
         async with session_scope() as db:
             assert list(await db.scalars(select(Message.text))) == ["new connection only"]
             assert await db.scalar(select(func.count(Turn.id))) == 0
@@ -173,11 +181,12 @@ async def test_nonrecovery_reverse_socket_remains_connected(
         await _ping(socket)
         assert server.clients == 1
         initial = (await _state(logged_in))["reverse_ws"]
-        assert initial["last_heartbeat_reported_online"] is True
+        assert initial["current_binding"]["clients"] == 0
+        assert initial["listener_history"]["last_heartbeat_reported_online"] is True
         await socket.send(json.dumps({**_HEARTBEAT, "status": {"online": False}}))
         await _seen(server, 2)
         offline = (await _state(logged_in))["reverse_ws"]
-        assert offline["last_heartbeat_reported_online"] is False
+        assert offline["listener_history"]["last_heartbeat_reported_online"] is False
         assert offline["generation_reconnects"] == 0
         await _ping(socket)  # provider reports account offline but its transport is alive
 
@@ -208,17 +217,18 @@ async def test_pong_does_not_hide_serial_intake_stall_or_force_reconnect(
                 await socket.send(json.dumps(_HEARTBEAT))
                 await _ping(socket)
                 await asyncio.sleep(.12)
-                evidence = server.status()["inbound"]
+                snapshot = (await _state(logged_in))["reverse_ws"]
+                evidence = snapshot["current_binding"]
                 assert evidence["last_message_frame_at"] and evidence["processing_frames"] == 1
                 assert evidence["last_processing_completed_at"] is None
                 assert evidence["last_heartbeat_at"] is None  # app JSON is queued, Pong wasn't
-                assert evidence["generation_reconnects"] == 0 and server.clients == 1
+                assert snapshot["generation_reconnects"] == 0 and server.clients == 1
                 assert (await _state(logged_in))["events"] == []
             finally:
                 release.set()
             await _seen(server, 2)
             assert await onebot_recovery.drain(logged_in.app) == 1
-            assert server.status()["inbound"]["processing_frames"] == 0
+            assert server.status()["listener_history"]["processing_frames"] == 0
 
 
 async def test_failed_generation_probe_waits_for_positive_db_evidence(
@@ -235,7 +245,7 @@ async def test_failed_generation_probe_waits_for_positive_db_evidence(
 
                 patch.setattr(onebot_recovery, "capture_receiver_epoch", failing_probe)
                 async with asyncio.timeout(1):
-                    while not server.status()["inbound"]["generation_lookup_failed"]:
+                    while not server.status()["generation_lookup_failed"]:
                         await asyncio.sleep(.01)
                 result = await logged_in.client.put(
                     STATUS + "/binding", json={"expected_epoch": 1, "rotate_generation": True},
@@ -243,7 +253,119 @@ async def test_failed_generation_probe_waits_for_positive_db_evidence(
                 assert result.status_code == 200 and result.json()["epoch"] == 2
                 await asyncio.sleep(.12)
                 await _ping(socket)
-                assert server.status()["inbound"]["generation_reconnects"] == 0
+                assert server.status()["generation_reconnects"] == 0
             await _confirmed_reconnect(socket)
         assert "opaque credential sentinel" not in caplog.text
-        assert server.status()["inbound"]["generation_lookup_failed"] is False
+        assert server.status()["generation_lookup_failed"] is False
+
+
+async def _scope_with_clients(env: TestEnv, count: int) -> dict:
+    async with asyncio.timeout(2):
+        while (diagnostics := (await _state(env))["reverse_ws"])["current_binding"]["clients"] != count:
+            await asyncio.sleep(.01)
+        return diagnostics
+
+
+async def test_current_status_ignores_old_and_unmatched_heartbeats(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with _listener(logged_in, monkeypatch) as (server, uri, _probe):
+        assert await _bind(logged_in, 0) == 1
+        async with websockets.connect(uri, additional_headers=_HEADERS) as old:
+            await old.send(json.dumps(_HEARTBEAT))
+            await _seen(server, 1)
+            first = (await _scope_with_clients(logged_in, 1))["current_binding"]
+            assert first["last_heartbeat_reported_online"] is True
+            response = await logged_in.client.put(
+                STATUS + "/binding", json={"expected_epoch": 1, "rotate_generation": True},
+            )
+            assert response.status_code == 200
+            # Must immediately use the queried DB epoch, even before the observer closes the peer.
+            stale = (await _state(logged_in))["reverse_ws"]
+            assert stale["current_binding"]["clients"] == 0
+            assert stale["current_binding"]["last_heartbeat_reported_online"] is None
+            await _confirmed_reconnect(old)
+
+        async with (
+            websockets.connect(uri, additional_headers=_HEADERS) as fresh,
+            websockets.connect(uri, additional_headers={**_HEADERS, "X-Self-ID": "123"}) as other,
+        ):
+            await other.send(json.dumps(_HEARTBEAT))  # correct-looking body cannot prove socket identity
+            await fresh.send(json.dumps({**_HEARTBEAT, "self_id": 123}))
+            await _seen(server, 3)
+            fresh_state = await _scope_with_clients(logged_in, 1)
+            assert fresh_state["current_binding"]["received"] == 0
+            assert fresh_state["current_binding"]["last_heartbeat_at"] is None
+            assert fresh_state["current_binding"]["last_heartbeat_reported_online"] is None
+            assert fresh_state["listener_history"]["last_heartbeat_reported_online"] is True
+
+            await fresh.send(json.dumps({**_HEARTBEAT, "status": {"online": False}}))
+            await _seen(server, 4)
+            primary = (await _scope_with_clients(logged_in, 1))["current_binding"]
+            assert primary["last_heartbeat_reported_online"] is False
+            async with websockets.connect(uri, additional_headers=_HEADERS) as secondary:
+                assert (await _scope_with_clients(logged_in, 2))["current_binding"] == {**primary, "clients": 2}
+                await secondary.send(json.dumps(_HEARTBEAT))
+                await _seen(server, 5)
+                updated = (await _scope_with_clients(logged_in, 2))["current_binding"]
+                assert updated["last_heartbeat_reported_online"] is True
+                assert updated["last_heartbeat_at"] > primary["last_heartbeat_at"]
+            assert (await _scope_with_clients(logged_in, 1))["current_binding"] == primary
+
+
+async def test_unknown_handshake_epoch_is_not_misreported_or_reconnect_loop(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with _listener(logged_in, monkeypatch) as (server, uri, _probe):
+        assert await _bind(logged_in, 0) == 1
+        real_epoch = onebot_recovery.capture_receiver_epoch
+
+        async def fail_handshake_only(*args):
+            task = asyncio.current_task()
+            if task and task.get_name() != "onebot-reverse-generation":
+                await asyncio.sleep(1)  # actual transport timeout, not DB confirmed absent
+            return await real_epoch(*args)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(ws_server, "_GENERATION_LOOKUP_TIMEOUT", .03)
+            patch.setattr(onebot_recovery, "capture_receiver_epoch", fail_handshake_only)
+            for n in range(2):
+                async with websockets.connect(uri, additional_headers=_HEADERS) as unproved:
+                    await unproved.send(json.dumps(_HEARTBEAT))
+                    await _seen(server, n + 1)
+                    await asyncio.sleep(.13)
+                    await _ping(unproved)
+                    evidence = (await _state(logged_in))["reverse_ws"]
+                    assert evidence["unproven_clients"] == 1 and evidence["generation_reconnects"] == 0
+                    assert evidence["current_binding"]["clients"] == 0
+                    assert evidence["current_binding"]["last_heartbeat_at"] is None
+        async with websockets.connect(uri, additional_headers=_HEADERS) as fresh:
+            await fresh.send(json.dumps(_message(89, "known handshake still works")))
+            assert len((await _has_recovery_events(logged_in, 1))["events"]) == 1
+            assert (await _scope_with_clients(logged_in, 1))["current_binding"]["last_recovery_accepted_at"]
+
+
+async def test_account_digest_has_to_match_even_at_same_db_epoch(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    other_account = "9011002"
+    async with _listener(logged_in, monkeypatch):
+        assert await _bind(logged_in, 0) == 1
+
+    async with _listener(logged_in, monkeypatch, account=other_account) as (server, uri, _probe):
+        headers = {**_HEADERS, "X-Self-ID": other_account}
+        async with websockets.connect(uri, additional_headers=headers) as socket:
+            await socket.send(json.dumps({**_HEARTBEAT, "self_id": other_account}))
+            await _seen(server, 1)
+            state = await _state(logged_in)
+            assert state["epoch"] == 1
+            assert state["reverse_ws"]["listener_history"]["last_heartbeat_reported_online"] is True
+            assert state["reverse_ws"]["current_binding"]["clients"] == 0
+            assert state["reverse_ws"]["current_binding"]["last_heartbeat_at"] is None
+            assert await _bind(logged_in, 1) == 2
+            await _confirmed_reconnect(socket)
+        async with websockets.connect(uri, additional_headers=headers) as new:
+            await new.send(json.dumps({**_HEARTBEAT, "self_id": other_account}))
+            await _seen(server, 2)
+            current = (await _scope_with_clients(logged_in, 1))["current_binding"]
+            assert current["last_heartbeat_reported_online"] is True
