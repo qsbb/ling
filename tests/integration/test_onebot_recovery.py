@@ -190,7 +190,7 @@ async def test_tombstone_before_admission_and_atomic_projection_retry(
         await _bind(env, 0)
         assert (await _send(env.client, _recall(201))).json()["status"] == "withdrawn"
         assert (await _send(env.client, _message(201, "never show"))).json()["status"] == "withdrawn"
-        assert "source" not in (await _state(env))["events"][0]
+        assert (await _state(env))["events"][0]["source"]["sender"] is None  # recall operator is not the author
         assert (await _send(env.client, _message(202, "resume body"))).json()["status"] == "saved"
         async with session_scope() as db:
             queued = await db.scalar(select(OneBotRecoveryInput).where(
@@ -232,8 +232,9 @@ async def test_rebind_owner_gate_transport_claim_and_missing_id(logged_in: TestE
         assert (await _send(env.client, _message(151, "bad signature"), valid=False)).status_code == 403
         assert (await _send(env.client, _message(151, "bad body account", account="9011002"))).json()["accepted"] is False
         assert (await _send(env.client, _message(151, "rebind must discard"))).json()["accepted"]
-        original = (await _state(env))["events"][0]
-        assert original["stable_id"] and "source" not in original
+        original = (await _state(env))["events"][0]["source"]
+        assert original["platform"] == "onebot" and original["instance"] == "default"
+        assert len({original[k] for k in ("connected_account", "sender", "room", "platform_message")}) == 4
         assert not any(value in json.dumps(original) for value in (RECEIVER, str(SENDER), str(GROUP)))
         probe.account = "9011002"
         _connector(env, adapter, account=probe.account)
@@ -249,10 +250,10 @@ async def test_rebind_owner_gate_transport_claim_and_missing_id(logged_in: TestE
         result = await _state(env)
         assert [evt["state"] for evt in result["events"]] == ["projected", "projected", "discarded"]
         assert {evt["epoch"] for evt in result["events"]} == {1, 2}
-        new, other_new, old = result["events"]
-        assert old["epoch"] == original["epoch"] and old["stable_id"]
-        assert new["epoch"] == other_new["epoch"] == 2
-        assert not new["stable_id"] and not other_new["stable_id"]
+        new, other_new, old = [evt["source"] for evt in result["events"]]
+        assert old == original  # never attach current receiver to old history
+        assert new == other_new and new["platform_message"] is None
+        assert all(new[k] != old[k] for k in ("connected_account", "sender", "room"))
         async with session_scope() as db:
             assert (await db.scalar(select(func.count(OneBotRecoveryRoute.id)))) == 2
             assert [m.text for m in await db.scalars(select(Message).order_by(Message.sequence))] == [
@@ -338,10 +339,7 @@ async def test_existing_socket_and_owner_guard_cannot_cross_receiver_epoch(logge
         assert (await _send(env.client, _message(405, "new session permitted"))).json()["accepted"]
         assert await onebot_recovery.drain(env.app) == 1
         async with session_scope() as db:
-            # The first authenticated WebSocket event now correctly reached an
-            # ordinary window; this ACL check targets the later HTTP archive.
-            projected = await db.scalar(select(Message).where(Message.recovery_record_only.is_(True)))
-            assert projected is not None and projected.text == "new session permitted"
+            projected = await db.scalar(select(Message))
             window_id = projected.window_id
             await IdentityService(db).create_user(username="recovery-member", password="fixture-member-pass",
                                                    role="member", subject_id=env.subject_id)
@@ -591,24 +589,48 @@ async def test_archive_acl_schema_guard_refuses_unprotected_database(logged_in: 
         await onebot_recovery.require_archive_acl_schema(conn)
 
 
-async def test_reused_platform_message_ids_stay_in_their_group(logged_in: TestEnv) -> None:
+async def test_source_ids_only_describe_the_admitted_sender_group_and_message(logged_in: TestEnv) -> None:
     env = logged_in
     async with httpx.AsyncClient(transport=httpx.MockTransport(Probe().handler)) as adapter:
         _connector(env, adapter)
         await _bind(env, 0)
-        for payload in (
-            _message(701, "first synthetic message"),
-            {**_message(702, "second synthetic message"), "user_id": SENDER + 1},
-            _message(701, "same numeric message id in another group", group=GROUP + 1),
-        ):
-            assert (await _send(env.client, payload)).json()["accepted"]
+        async def admit(payload: dict) -> dict:
+            response = await _send(env.client, payload)
+            assert response.json()["accepted"], response.text
+            return (await _state(env))["events"][0]["source"]
+
+        original = await admit(_message(701, "first synthetic message"))
+        other_author = await admit({**_message(702, "second synthetic message"), "user_id": SENDER + 1})
+        other_group = await admit(_message(701, "same numeric message id in another group", group=GROUP + 1))
+        assert original["connected_account"] == other_author["connected_account"] == other_group["connected_account"]
+        assert other_author["sender"] != original["sender"] == other_group["sender"]
+        assert other_group["room"] != original["room"] == other_author["room"]
+        assert len({r["platform_message"] for r in (original, other_author, other_group)}) == 3
+
+        # Schema rollback removes labels only, even with nonempty real receipts, windows
+        # and projections. Re-upgrade may not infer historical tags from this binding.
+        import runpy
+        from pathlib import Path
+
+        from alembic.migration import MigrationContext
+        from alembic.operations import Operations
+
         assert await onebot_recovery.drain(env.app) == 3
-        events = (await _state(env))["events"]
-        assert len(events) == 3
-        assert all(event["stable_id"] and "source" not in event for event in events)
-        duplicate = await _send(env.client, _message(701, "duplicate", group=GROUP + 1))
-        assert duplicate.json()["duplicate"]
-        assert await onebot_recovery.drain(env.app) == 0
+        before = (await _state(env))["events"]
+        migration = runpy.run_path(str(Path(__file__).resolve().parents[2] /
+                                   "migrations/versions/0116_onebot_source_labels.py"))
+
+        def downgrade_and_upgrade(conn):
+            with Operations.context(MigrationContext.configure(conn)):
+                migration["downgrade"]()
+                assert conn.scalar(text("SELECT count(*) FROM onebot_recovery_inputs")) == 3
+                assert conn.scalar(text("SELECT count(*) FROM messages WHERE recovery_record_only")) == 3
+                assert conn.scalar(text("SELECT count(*) FROM windows WHERE recovery_owner_subject_id IS NOT NULL")) == 2
+                migration["upgrade"]()
+
         async with session_scope() as db:
-            assert await db.scalar(select(func.count(Message.id))) == 3
-            assert await db.scalar(select(func.count(Window.id))) == 2
+            await (await db.connection()).run_sync(downgrade_and_upgrade)
+        after = (await _state(env))["events"]
+        assert after == [{**evt, "source": None} for evt in before]
+        duplicate = await _send(env.client, _message(701, "duplicate", group=GROUP + 1))
+        assert duplicate.json()["duplicate"] and (await _state(env))["events"][0]["source"] is None

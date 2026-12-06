@@ -461,6 +461,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        await app.state.onebot_fresh_work.stop()
         if recovery_worker is not None:
             await stop_loop(recovery_worker)
         app.state.attention_tickets_active = False
@@ -503,6 +504,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         openapi_url="/api/openapi.json" if settings.env != "production" else None,
     )
     app.state.settings = settings
+    from ling.kernel.onebot_fresh_reply import FreshWork
+
+    app.state.onebot_fresh_work = FreshWork()
     app.state.connector_config_baseline = settings
     register_error_handlers(app)
 

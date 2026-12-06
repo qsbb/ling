@@ -56,6 +56,7 @@ if TYPE_CHECKING:
     from ling.infra.models import Window
     from ling.kernel.bridge import BridgeResult, InboundBridge
     from ling.kernel.cadence import GroupInterestPlan
+    from ling.kernel.onebot_fresh_reply import BoundPeer
     from ling.ports.config import DialoguePolicy
 
 logger = logging.getLogger("ling.kernel.inbound")
@@ -239,6 +240,7 @@ async def process_inbound_payload(app: object, connector: ChannelConnector, payl
                                   recovery_transport_verified: bool = False,
                                   recovery_connection_epoch: int | None = None,
                                   group_pilot: Any = None,
+                                  recovery_peer: BoundPeer | None = None,
                                   _asr_resume: tuple | None = None,
                                   _ticket_resume: tuple | None = None) -> dict:
     """处理一条已经解析好的平台事件（字典）。
@@ -328,7 +330,7 @@ async def process_inbound_payload(app: object, connector: ChannelConnector, payl
         received = await receive(
             app, connector, trusted_instance_key[1], payload, envelope,
             verified_transport=recovery_transport_verified, connection_epoch=recovery_connection_epoch,
-            pilot=pilot,
+            pilot=pilot, recovery_peer=recovery_peer,
         )
         if pilot is None or "pilot_claim" not in received:
             return received
