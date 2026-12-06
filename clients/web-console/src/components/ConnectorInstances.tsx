@@ -43,32 +43,18 @@ import type {
   ConnectorView,
 } from '../types';
 import {
-  buildConnectorChange,
+  DEFAULT_INSTANCE_ID,
   draftFromFields,
+  instanceFormKey,
   type FieldDraft,
   type SaveNotice,
-} from './ConnectorsPage';
+} from '../connectors/model';
 
-/** 实现在这里只用作类型标注，避免为了一个枚举值去拉整个组件树。 */
 type Scope = string;
 
-/** 默认实例的身份。与后端 `DEFAULT_INSTANCE_ID` 同值。 */
-export const DEFAULT_INSTANCE_ID = 'default';
+export { DEFAULT_INSTANCE_ID, instanceFormKey };
 
 /* ------------------------------------------------------------------ 纯函数 */
-
-/**
- * 一个实例的草案分区键。
- *
- * **必须同时含 scope 与 instance_id**：`instance_id` 只在 scope 内唯一
- * （主键是 `(scope, instance_id)`），只用 instance_id 会让 onebot 的
- * "default" 与 qqbot 的 "default" 共用一份草案。
- *
- * 分隔符用 `::`：后端派生出的 id 只含 `[a-z0-9._-]`，不会出现冒号。
- */
-export function instanceFormKey(scope: Scope, instanceId: string): string {
-  return `${scope}::${instanceId}`;
-}
 
 /** 页面上一个实例的编辑状态（草案 + 待清除的键 + 提交状态）。 */
 export interface InstanceFormState {
@@ -449,7 +435,6 @@ export function ConnectorInstancePanel({
   const [list, setList] = useState<ListState>({ status: 'loading' });
   const createDialog = useRef<HTMLDialogElement>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [forms, setForms] = useState<Record<string, InstanceFormState>>({});
   const [mutation, setMutation] = useState<SaveNotice | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
   const [renaming, setRenaming] = useState<{ id: string; name: string } | null>(null);
@@ -615,16 +600,6 @@ export function ConnectorInstancePanel({
           ? scoped.view
           : null;
 
-  /**
-   * 表单基线：只有 ``view`` 可信时才建；否则为 ``null``，右侧不画表单。
-   *
-   * 注意这里**不能**在 ``view === null`` 时退回 ``connector.fields``。
-   */
-  const form =
-    selectedId === null || view === null
-      ? null
-      : instanceFormOf(forms, scope, selectedId, view.fields);
-
   /* ------------------------------------------------ 实例目录的写操作 */
 
   const runMutation = useCallback(
@@ -658,13 +633,6 @@ export function ConnectorInstancePanel({
     );
 
   const remove = (instance: ConnectorInstance) => {
-    // 删掉的实例不再出现在列表里，它那份草案也就没有落点了：留着只会在
-    // 有人用一个**同名新实例**（身份不同）时被"捡回来"当成它的草稿。
-    setForms((previous) => {
-      const next = { ...previous };
-      delete next[instanceFormKey(scope, instance.instance_id)];
-      return next;
-    });
     setMutation(null);
     void (async () => {
       try {
@@ -696,45 +664,12 @@ export function ConnectorInstancePanel({
 
   /* ------------------------------------------------ 渲染 */
 
-  const busy = pageBusy || form?.saving === true;
+  const busy = pageBusy;
   const editable = canEdit;
-  const selfDirtyIds = useMemo(() => {
-    const out = new Set<string>();
-    // `view === null`（读不到选中实例的视图）时**算不出**基线，此时不能判"没改"。
-    // 保守起见把建过草案的都标脏——让"有未保存改动"不会因为读失败被抹掉。
-    const baselineFields = view?.fields ?? null;
-    for (const [key, value] of Object.entries(forms)) {
-      if (!key.startsWith(`${scope}::`)) continue;
-      const id = key.slice(scope.length + 2);
-      if (baselineFields === null) {
-        if (value.clearKeys.length > 0 || Object.keys(value.draft).length > 0) out.add(id);
-        continue;
-      }
-      const baseline = buildConnectorChange(baselineFields, value.draft, value.clearKeys);
-      if (baseline.dirty || value.clearKeys.length > 0) out.add(id);
-    }
-    return out;
-  }, [forms, scope, view]);
-
-  /**
-   * 列表上真正画的脏集合。
-   *
-   * **外部给了就以外部为准**：草案由页面持有（字段输入框读写的是页面的
-   * `forms[instanceFormKey]`），面板那份 `selfDirtyIds` 只反映实例级动作，
-   * 拿它画脏标会让"用户改了字段但列表没标脏"。
-   *
-   * 两者取并集而不是取外部一份：面板自己发起的改名/启停也可能留下未提交态，
-   * 丢弃会让它变得更不准。
-   */
-  const effectiveDirtyIds = useMemo(() => {
-    if (dirtyInstanceIds === undefined) return selfDirtyIds;
-    const merged = new Set<string>(dirtyInstanceIds);
-    for (const id of selfDirtyIds) merged.add(id);
-    return merged;
-  }, [dirtyInstanceIds, selfDirtyIds]);
+  const effectiveDirtyIds = dirtyInstanceIds;
 
   /** 有没有选中一个可操作的实例。实例级动作只在有选中时才画。 */
-  const hasSelection = selectedId !== null && form !== null;
+  const hasSelection = selectedId !== null && view !== null;
 
   const blockReason = deleteBlockReason(selected);
   /**

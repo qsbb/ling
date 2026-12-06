@@ -5,16 +5,14 @@ import type { ProbeResult, ProfileResolution, ProviderDraftInput, ProviderView, 
 import { PlusIcon, RefreshIcon } from '../Icons';
 import {
   LimitField,
-  baseUrlPlaceholder,
-  describeModelProbe,
-  modelProbeBlocker,
-  modelProbeLabel,
-} from './ProvidersPanel';
-import {
   MessageBanner,
   MsSwitch,
   PROVIDER_KIND_OPTIONS,
+  baseUrlPlaceholder,
+  describeModelProbe,
   kindLabel,
+  modelProbeBlocker,
+  modelProbeLabel,
   providerEquals,
   providerShapeIssues,
   roleShort,

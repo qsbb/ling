@@ -15,8 +15,8 @@ export function TurnTelemetryPanel(): React.ReactElement | null {
   const s = data.summary;
 
   return (
-    <section className="panel mem-section" data-testid="turn-telemetry-panel" style={{ marginBottom: 14 }}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+    <section className="panel mem-section turn-telemetry" data-testid="turn-telemetry-panel">
+      <div className="turn-telemetry__head">
         <h2>轮次耗时与 Prompt Cache 观测</h2>
         <span className="mem-core-item__meta">最近 {s.total_turns} 轮</span>
       </div>
