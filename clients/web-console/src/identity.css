@@ -90,9 +90,10 @@
   min-width: 0;
   min-height: 36px;
   padding: 6px 10px;
-  border: 1px solid rgba(58, 52, 42, 0.16);
+  border: 1px solid var(--line-strong);
   border-radius: 9px;
   background: var(--paper);
+  color: var(--ink);
   font-size: 13px;
 }
 
@@ -138,15 +139,15 @@
 }
 
 .id-filter-chip:hover {
-  background: #ede8df;
+  background: var(--paper-hover);
   color: var(--ink);
 }
 
 .id-filter-chip--active,
 .id-filter-chip--active:hover {
-  background: var(--accent, #6a7258);
-  border-color: var(--accent, #6a7258);
-  color: #fcfaf6;
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
 }
 
 .id-filter-chip__count {
@@ -983,9 +984,10 @@
   gap: .8rem;
   margin: 1rem 0;
   min-width: 0;
-  border: 1px solid var(--border, #7775);
+  border: 1px solid var(--line-hairline);
   border-radius: .65rem;
   padding: .8rem;
+  background: var(--paper);
 }
 .person-profile-fields label:not(.person-profile-check) {
   display: grid;
@@ -1003,4 +1005,125 @@
   align-items: center;
   gap: .5rem;
   min-height: 2rem;
+}
+
+/* ------------------------------------------------------------ 暗色主题 */
+
+:root[data-theme='dark'] .id-roster,
+:root[data-theme='dark'] .id-dossier,
+:root[data-theme='dark'] .merge-dialog,
+:root[data-theme='dark'] .rename-dialog {
+  background: var(--paper-elevated);
+  border-color: var(--line);
+  color: var(--ink);
+}
+
+:root[data-theme='dark'] .identity-page .identity-search input,
+:root[data-theme='dark'] .id-roster__list,
+:root[data-theme='dark'] .identity-detail,
+:root[data-theme='dark'] .identity-detail__row,
+:root[data-theme='dark'] .identity-detail__memory,
+:root[data-theme='dark'] .merge-dialog__party,
+:root[data-theme='dark'] .merge-candidates__option,
+:root[data-theme='dark'] .person-profile-fields {
+  background: var(--paper);
+  border-color: var(--line);
+  color: var(--ink);
+}
+
+:root[data-theme='dark'] .identity-page .identity-search input:focus {
+  background: var(--paper-raised);
+  border-color: var(--accent);
+}
+
+:root[data-theme='dark'] .id-filter-chip {
+  background: var(--paper);
+  border-color: var(--line);
+  color: var(--ink-soft);
+}
+
+:root[data-theme='dark'] .id-filter-chip:hover {
+  background: var(--paper-hover);
+  color: var(--ink);
+}
+
+:root[data-theme='dark'] .id-filter-chip--active,
+:root[data-theme='dark'] .id-filter-chip--active:hover {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
+
+:root[data-theme='dark'] .id-person-row__trigger:hover {
+  background: var(--paper-hover);
+}
+
+:root[data-theme='dark'] .id-person-row--merged .id-person-row__trigger {
+  background: rgba(37, 37, 34, 0.55);
+}
+
+:root[data-theme='dark'] .id-person-row--selected .id-person-row__trigger,
+:root[data-theme='dark'] .id-person-row--merged.id-person-row--selected .id-person-row__trigger {
+  background: var(--paper-elevated);
+}
+
+:root[data-theme='dark'] .id-avatar {
+  background: var(--accent-soft);
+  border-color: rgba(149, 173, 126, 0.3);
+  color: var(--accent);
+}
+
+:root[data-theme='dark'] .id-avatar--muted {
+  background: var(--paper-sunken);
+  border-color: var(--line);
+  color: var(--ink-faint);
+}
+
+:root[data-theme='dark'] .id-trust-pill--owner {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: rgba(149, 173, 126, 0.34);
+}
+
+:root[data-theme='dark'] .id-trust-pill--known {
+  background: var(--paper-sunken);
+  color: var(--ink-soft);
+  border-color: var(--line);
+}
+
+:root[data-theme='dark'] .platform-chip {
+  background: var(--paper-raised);
+  border-color: var(--line);
+  color: var(--ink-soft);
+}
+
+:root[data-theme='dark'] .platform-chip__count {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+:root[data-theme='dark'] .id-dossier__head {
+  background: linear-gradient(180deg, var(--paper-elevated) 0%, var(--paper-raised) 100%);
+  border-bottom-color: var(--line);
+}
+
+:root[data-theme='dark'] .id-dossier__tabs {
+  background: var(--paper-elevated);
+}
+
+:root[data-theme='dark'] .identity-orphans,
+:root[data-theme='dark'] .merge-dialog__platform {
+  background: var(--paper-sunken);
+  border-color: var(--line);
+}
+
+:root[data-theme='dark'] .merge-dialog__party--target,
+:root[data-theme='dark'] .merge-candidates__option--selected {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+
+:root[data-theme='dark'] .merge-dialog::backdrop,
+:root[data-theme='dark'] .rename-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.62);
 }

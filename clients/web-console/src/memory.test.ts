@@ -60,10 +60,12 @@ import {
   type TombstoneFlags,
 } from './components/MemoryPage';
 import { CoreMemorySection } from './components/MemoryPage';
+import { MemoryFocusLens } from './components/MemoryFocusLens';
 import {
   buildMemoryMicroBeats,
   buildStarChartModel,
   connectedStarEntries,
+  starAffinity,
   type StarChartModel,
 } from './components/MemoryStarMap';
 import { parseRoute, routePath } from './route';
@@ -1758,5 +1760,48 @@ describe('记忆星图模型：时间、月份与依据', () => {
     expect(links.find((link) => link.kind === 'correction')?.reason).toContain('纠正链');
     expect(links.find((link) => link.kind === 'source')?.reason).toContain('evt_1');
     expect(links.find((link) => link.kind === 'source')?.row.memory_id).toBe('d');
+  });
+
+  it('MemoryListSection 默认渲染列表视图而非第二个星图', () => {
+    const html = renderToStaticMarkup(
+      h(MemoryListSection, {
+        state: ok(listResponse([MEM_A])),
+        include: null,
+        flags: FLAGS_OFF,
+        onFlagsChange: () => undefined,
+        limit: 50,
+        onLimitChange: () => undefined,
+        filters: DEFAULT_FILTERS,
+        onFiltersChange: () => undefined,
+        handlers: HANDLERS,
+        onReload: () => undefined,
+      }),
+    );
+    expect(html).toContain('data-testid="mem-results"');
+    expect(html).toContain('mem-index__rows');
+    expect(html).not.toContain('data-testid="mem-star-canvas"');
+  });
+
+  it('MemoryFocusLens 不重复渲染正文，也不在侧边卡片使用上下尖角类', () => {
+    const row = starMemory('lens_a', '唯一的镜片正文内容', '2025-05-01T00:00:00Z');
+    const model = chart([row]);
+    const affinity = starAffinity(model, row.memory_id)!;
+    const html = renderToStaticMarkup(
+      h(MemoryFocusLens, {
+        model,
+        affinity,
+        row,
+        kindText: kindLabel,
+        originText: originLabel,
+        statusText: () => null,
+        onSelectMemory: () => undefined,
+        onOpenDetail: () => undefined,
+        onClose: () => undefined,
+      }),
+    );
+    expect(html.split(row.text).length - 1).toBe(2); // 1x in aria-label + 1x in title heading
+    expect(html).toContain('mem-lens--side');
+    expect(html).not.toContain('mem-lens--below');
+    expect(html).not.toContain('mem-lens--above');
   });
 });

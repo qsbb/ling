@@ -1,15 +1,3 @@
-/**
- * 记忆星图工作区（`/memory?tab=graph` 与 `/memory/graph`）。
- *
- * 数据完全来自 `/v1/memory/graph` 及其详情与重建端点：
- * - `GET /v1/memory/graph`（时间范围筛选 `from_at`/`to_at`、分页 `limit`/`offset`）
- * - `GET /v1/memory/graph/themes/{theme_id}`（展开主题，补齐当前分页之外的事件）
- * - `GET /v1/memory/graph/events/{event_id}`（事件与实时复核后的来源）
- * - `POST /v1/memory/graph/rebuild`（owner 手动重建星图，`max_sources` 1..10000）
- *
- * 展示组件 `MemoryGraphView` 与数据容器 `MemoryGraphWorkspace` 分离，
- * 使空态、purging、错误、跨页主题展开、权限与重建结果都可以独立测试。
- */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api';
 import { explainError, type ExplainedError } from '../errors';
@@ -31,10 +19,7 @@ import {
 } from '../memoryGraph';
 import { navigate } from '../route';
 import type {
-  MemoryGraphEvent,
-  MemoryGraphEventDetail,
   MemoryGraphRebuildResponse,
-  MemoryGraphResponse,
   MemoryGraphSource,
   MemoryGraphThemeDetail,
   UserInfo,
@@ -43,112 +28,35 @@ import { AlertIcon, RefreshIcon } from './Icons';
 import { MemoryGraphCanvas, type StarMapPlate } from './MemoryGraphCanvas';
 import { MemoryGraphInspector, type DetailSectionState } from './MemoryGraphInspector';
 import { OriginalDialogueModal } from './OriginalDialogueModal';
+import {
+  clearMemoryGraphCache,
+  collectUnclusteredEvents,
+  computeGraphPagination,
+  filterMatchedThemes,
+  findSummaryEvent,
+  findSummaryTheme,
+  graphErrorCopy,
+  IDLE_EVENT_DETAIL,
+  IDLE_THEME_DETAIL,
+  memoryGraphCacheKey,
+  PRESET_OPTIONS,
+  readFreshMemoryGraphCache,
+  rebuildErrorCopy,
+  writeMemoryGraphCache,
+  type GraphErrorCopy,
+  type GraphLoadState,
+  type GraphSelection,
+} from './memory/graphUtils';
 import '../memory-graph.css';
 
-export type GraphLoadState =
-  | { status: 'loading'; data: MemoryGraphResponse | null; error: null }
-  | { status: 'ok'; data: MemoryGraphResponse; error: null }
-  | { status: 'error'; data: MemoryGraphResponse | null; error: ExplainedError };
-
-export type GraphSelection =
-  | { kind: 'theme'; themeId: string }
-  | { kind: 'event'; eventId: string; fromThemeId: string | null }
-  | null;
-
-export interface GraphErrorCopy {
-  title: string;
-  detail: string;
-  retryable: boolean;
-  needsPasswordChange: boolean;
-}
-
-export function graphErrorCopy(error: ExplainedError | null): GraphErrorCopy {
-  if (!error) {
-    return {
-      title: '记忆星图读取失败',
-      detail: '请求未能完成，请稍后重试。',
-      retryable: true,
-      needsPasswordChange: false,
-    };
-  }
-  if (error.code === 'forbidden') {
-    if (error.detail === 'must_change_password') {
-      return {
-        title: '当前账号需要先修改初始密码',
-        detail: '请先前往「设置 → 账号」完成密码修改，再返回查看记忆星图。',
-        retryable: false,
-        needsPasswordChange: true,
-      };
-    }
-    return {
-      title: '当前账号无权读取记忆星图',
-      detail: '该接口按登录账号授权，重试不会改变权限结果。',
-      retryable: false,
-      needsPasswordChange: false,
-    };
-  }
-  if (error.code === 'invalid_request') {
-    return {
-      title: '筛选参数无效',
-      detail: error.reason || '请检查开始时间、结束时间与分页参数（开始时间必须早于结束时间）。',
-      retryable: false,
-      needsPasswordChange: false,
-    };
-  }
-  if (error.code === 'internal') {
-    return {
-      title: '服务端读取星图时发生内部错误',
-      detail: '这不是你的数据丢失，而是服务端异常，可以直接重试。',
-      retryable: true,
-      needsPasswordChange: false,
-    };
-  }
-  if (error.code === 'network_error') {
-    return {
-      title: '无法连接服务端',
-      detail: '请求未到达后端，请确认网络或 Ling 后端运行正常后重试。',
-      retryable: true,
-      needsPasswordChange: false,
-    };
-  }
-  return {
-    title: '记忆星图读取失败',
-    detail: error.reason || '请稍后重试。',
-    retryable: error.retriable,
-    needsPasswordChange: false,
-  };
-}
-
-export function rebuildErrorCopy(error: ExplainedError | null): { title: string; detail: string; retryable: boolean } {
-  if (!error) return { title: '重建失败', detail: '请稍后重试。', retryable: true };
-  if (error.code === 'forbidden') {
-    return {
-      title: '仅所有者可执行重建',
-      detail: '手动重建记忆星图需要 owner 权限，当前账号无权提交。',
-      retryable: false,
-    };
-  }
-  if (error.code === 'invalid_request') {
-    return {
-      title: '重建参数无效',
-      detail: `max_sources 必须是 ${MEMORY_GRAPH_MAX_SOURCES_MIN} 到 ${MEMORY_GRAPH_MAX_SOURCES_MAX} 之间的整数。`,
-      retryable: false,
-    };
-  }
-  return {
-    title: '手动重建星图失败',
-    detail: error.reason || '请稍后重试。',
-    retryable: error.retriable,
-  };
-}
-
-const PRESET_OPTIONS: Array<{ id: Exclude<TimeRangePreset, 'custom'>; label: string }> = [
-  { id: 'all', label: '全部时间' },
-  { id: '7d', label: '近 7 天' },
-  { id: '30d', label: '近 30 天' },
-  { id: '90d', label: '近 90 天' },
-  { id: 'year', label: '今年' },
-];
+export {
+  clearMemoryGraphCache,
+  graphErrorCopy,
+  rebuildErrorCopy,
+  type GraphErrorCopy,
+  type GraphLoadState,
+  type GraphSelection,
+};
 
 export interface MemoryGraphViewProps {
   graphState: GraphLoadState;
@@ -171,7 +79,6 @@ export interface MemoryGraphViewProps {
   onLimitChange: (limit: number) => void;
   onOffsetChange: (offset: number) => void;
   onReload: () => void;
-  /** 是否显示手动重建入口（后端要求 owner 权限）。 */
   canRebuild: boolean;
   rebuildOpen: boolean;
   maxSourcesInput: string;
@@ -194,6 +101,8 @@ export interface MemoryGraphViewProps {
   onRetryEvent: (eventId: string) => void;
   onOpenOriginal: (source: MemoryGraphSource, sessionId: string, messageId: string) => void;
 }
+
+type MemoryGraphEventDetail = import('../types').MemoryGraphEventDetail;
 
 export function MemoryGraphView({
   graphState,
@@ -259,8 +168,6 @@ export function MemoryGraphView({
     return buildMemoryGraphLayout(data, hydratedThemes);
   }, [data, hydratedThemes, isPurging]);
 
-  /* ------------------------------------------------ 画布内时期索引条 */
-
   const periods = layout?.periods ?? [];
   const [activePeriodKey, setActivePeriodKey] = useState<string | null>(null);
   const [themeQuery, setThemeQuery] = useState('');
@@ -272,7 +179,6 @@ export function MemoryGraphView({
   } | null>(null);
   const focusNonce = useRef(0);
 
-  // 主题集合变化时清掉过期的索引选中态，避免指向已不在当前页的时期
   useEffect(() => {
     if (activePeriodKey && !periods.some((p) => p.key === activePeriodKey)) {
       setActivePeriodKey(null);
@@ -285,21 +191,10 @@ export function MemoryGraphView({
     setFocusRequest({ x: entry.x, y: entry.y, nonce: focusNonce.current });
   }, []);
 
-  /** 主题速查：在 34+ 主题的高密度星图里按关键词实时定位并高亮星团。 */
-  const matchedThemes = useMemo(() => {
-    const q = themeQuery.trim().toLowerCase();
-    if (!q || !layout) return [];
-    return layout.themes.filter((cluster) => {
-      const hay = [
-        cluster.theme.summary,
-        ...cluster.theme.topic_terms,
-        formatThemePeriod(cluster.theme.period_start, cluster.theme.period_end),
-      ]
-        .join(' ')
-        .toLowerCase();
-      return hay.includes(q);
-    });
-  }, [layout, themeQuery]);
+  const matchedThemes = useMemo(
+    () => filterMatchedThemes(layout, themeQuery),
+    [layout, themeQuery],
+  );
 
   const highlightedThemeIds = useMemo<ReadonlySet<string> | null>(() => {
     if (!themeQuery.trim()) return null;
@@ -315,16 +210,9 @@ export function MemoryGraphView({
     [onSelectTheme],
   );
 
-  /* ------------------------------------------------ 分页直达跳转 */
-
   const [pageJumpInput, setPageJumpInput] = useState('');
-
-  const totalEvents = data?.total_events ?? 0;
-  const totalThemes = data?.total_themes ?? 0;
-  const pageCount = Math.max(1, Math.ceil(totalEvents / Math.max(1, limit)));
-  const currentPage = Math.floor(offset / Math.max(1, limit)) + 1;
-  const rangeStart = data && data.events.length > 0 ? offset + 1 : 0;
-  const rangeEnd = data ? offset + data.events.length : 0;
+  const { totalEvents, totalThemes, pageCount, currentPage, rangeStart, rangeEnd } =
+    computeGraphPagination(data, limit, offset);
 
   const goToPage = useCallback(
     (page: number) => {
@@ -344,106 +232,148 @@ export function MemoryGraphView({
     goToPage(Number(trimmed));
   };
 
-  const unclusteredEvents = useMemo<MemoryGraphEvent[]>(() => {
-    if (!data) return [];
-    const set = new Set(data.unclustered_event_ids);
-    const themed = new Set(data.themes.flatMap((t) => t.event_ids));
-    return data.events.filter((ev) => set.has(ev.id) || !themed.has(ev.id));
-  }, [data]);
-
-  const summaryTheme = useMemo(() => {
-    if (selection?.kind !== 'theme' || !data) return null;
-    return data.themes.find((t) => t.id === selection.themeId) ?? null;
-  }, [data, selection]);
-
-  const summaryEvent = useMemo(() => {
-    if (selection?.kind !== 'event') return null;
-    const fromPage = data?.events.find((e) => e.id === selection.eventId);
-    if (fromPage) return fromPage;
-    for (const detail of Object.values(hydratedThemes)) {
-      const found = detail.events.find((e) => e.id === selection.eventId);
-      if (found) return found;
-    }
-    return null;
-  }, [data, hydratedThemes, selection]);
+  const unclusteredEvents = useMemo(() => collectUnclusteredEvents(data), [data]);
+  const summaryTheme = useMemo(() => findSummaryTheme(data, selection), [data, selection]);
+  const summaryEvent = useMemo(
+    () => findSummaryEvent(data, hydratedThemes, selection),
+    [data, hydratedThemes, selection],
+  );
 
   const errCopy = graphState.status === 'error' ? graphErrorCopy(graphState.error) : null;
   const rebuildErr = rebuildError ? rebuildErrorCopy(rebuildError) : null;
 
   return (
     <section className="mg-workspace" aria-label="记忆星图" data-testid="mg-workspace">
-      {/* 顶部控制栏：统计摘要 + 视图切换 + 重建/刷新 */}
       <header className="mg-topbar">
-        <div className="mg-topbar__title-block">
-          <div className="mg-topbar__heading">
-            <h2>记忆星图</h2>
-            {data ? (
-              <span className="mg-version-tag" title="图谱投影版本">
-                {data.graph_version}
-              </span>
-            ) : null}
+        <div className="mg-topbar__row">
+          <div className="mg-topbar__title-block">
+            <div className="mg-topbar__heading">
+              <h2>记忆星图</h2>
+            </div>
+            {data && !isPurging ? (
+              <p className="mg-topbar__stats" data-testid="mg-stats" role="status">
+                <span>{totalThemes} 个时期主题</span>
+                <span>共 {totalEvents} 件事件</span>
+                <span>
+                  当前页 {data.events.length} 件（独立 {data.unclustered_event_ids.length} 件）
+                </span>
+                {data.generated_at ? <span>更新于 {formatGraphDateTime(data.generated_at)}</span> : null}
+              </p>
+            ) : (
+              <p className="mg-topbar__stats">按时间与主题梳理过往记忆，并关联原始对话依据。</p>
+            )}
           </div>
-          {data && !isPurging ? (
-            <p className="mg-topbar__stats" data-testid="mg-stats" role="status">
-              <span>{totalThemes} 个时期主题</span>
-              <span>共 {totalEvents} 件事件</span>
-              <span>当前页 {data.events.length} 件（独立 {data.unclustered_event_ids.length} 件）</span>
-              {data.generated_at ? (
-                <span>更新于 {formatGraphDateTime(data.generated_at)}</span>
-              ) : null}
-            </p>
-          ) : (
-            <p className="mg-topbar__stats">按后端来源关系呈现时期主题、事件节点与原对话依据。</p>
-          )}
+
+          <div className="mg-topbar__actions">
+            <div className="mg-segmented" role="group" aria-label="展示模式">
+              <button
+                type="button"
+                aria-pressed={viewMode === 'star'}
+                data-testid="mg-view-star"
+                onClick={() => onViewModeChange('star')}
+              >
+                星图
+              </button>
+              <button
+                type="button"
+                aria-pressed={viewMode === 'list'}
+                data-testid="mg-view-list"
+                onClick={() => onViewModeChange('list')}
+              >
+                脉络清单
+              </button>
+            </div>
+
+            {canRebuild ? (
+              <button
+                type="button"
+                className="button button--small"
+                data-testid="mg-rebuild-toggle"
+                aria-expanded={rebuildOpen}
+                disabled={rebuilding}
+                onClick={onToggleRebuild}
+              >
+                {rebuilding ? '重建中…' : '重建星图'}
+              </button>
+            ) : null}
+
+            <button
+              type="button"
+              className="ghost-button"
+              data-testid="mg-reload"
+              aria-label="刷新星图"
+              disabled={graphState.status === 'loading'}
+              onClick={onReload}
+            >
+              <RefreshIcon size={15} /> 刷新
+            </button>
+          </div>
         </div>
 
-        <div className="mg-topbar__actions">
-          <div className="mg-segmented" role="group" aria-label="展示模式">
-            <button
-              type="button"
-              aria-pressed={viewMode === 'star'}
-              data-testid="mg-view-star"
-              onClick={() => onViewModeChange('star')}
-            >
-              星图
-            </button>
-            <button
-              type="button"
-              aria-pressed={viewMode === 'list'}
-              data-testid="mg-view-list"
-              onClick={() => onViewModeChange('list')}
-            >
-              脉络清单
-            </button>
+        <div className="mg-filterbar" aria-label="时间范围筛选">
+          <div className="mg-presets" role="group" aria-label="快捷时间范围">
+            {PRESET_OPTIONS.map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                className={`mg-chip-btn${preset === opt.id ? ' is-active' : ''}`}
+                aria-pressed={preset === opt.id}
+                data-testid={`mg-preset-${opt.id}`}
+                onClick={() => onSelectPreset(opt.id)}
+              >
+                {opt.label}
+              </button>
+            ))}
           </div>
 
-          {canRebuild ? (
-            <button
-              type="button"
-              className="button button--small"
-              data-testid="mg-rebuild-toggle"
-              aria-expanded={rebuildOpen}
-              disabled={rebuilding}
-              onClick={onToggleRebuild}
-            >
-              {rebuilding ? '重建中…' : '重建星图'}
-            </button>
-          ) : null}
-
-          <button
-            type="button"
-            className="ghost-button"
-            data-testid="mg-reload"
-            aria-label="刷新星图"
-            disabled={graphState.status === 'loading'}
-            onClick={onReload}
+          <form
+            className="mg-range-form"
+            aria-label="自定义时间范围"
+            onSubmit={(event) => {
+              event.preventDefault();
+              onApplyCustomRange();
+            }}
           >
-            <RefreshIcon size={15} /> 刷新
-          </button>
+            <label className="mg-range-field">
+              <span>开始</span>
+              <input
+                type="datetime-local"
+                value={fromInput}
+                aria-label="开始时间"
+                data-testid="mg-from-at"
+                onChange={(event) => onFromInputChange(event.target.value)}
+              />
+            </label>
+            <span className="mg-range-sep" aria-hidden="true">
+              至
+            </span>
+            <label className="mg-range-field">
+              <span>结束</span>
+              <input
+                type="datetime-local"
+                value={toInput}
+                aria-label="结束时间"
+                data-testid="mg-to-at"
+                onChange={(event) => onToInputChange(event.target.value)}
+              />
+            </label>
+            <button type="submit" className="button button--small" data-testid="mg-apply-range">
+              筛选
+            </button>
+            {hasActiveRangeFilter ? (
+              <button
+                type="button"
+                className="ghost-button"
+                data-testid="mg-clear-range"
+                onClick={onClearRange}
+              >
+                清除
+              </button>
+            ) : null}
+          </form>
         </div>
       </header>
 
-      {/* 手动重建星图面板（owner 权限） */}
       {canRebuild && rebuildOpen ? (
         <form
           className="mg-rebuild-panel"
@@ -456,12 +386,12 @@ export function MemoryGraphView({
         >
           <div className="mg-rebuild-panel__head">
             <strong>手动重建星图</strong>
-            <span>同步按当前有效记忆与经历重算星图投影（需要 owner 权限）。</span>
+            <span>按当前有效记忆与经历重新整理星图（仅所有者可用）。</span>
           </div>
 
           <div className="mg-rebuild-panel__controls">
             <label className="mg-field">
-              <span>最大来源数（max_sources，1–10000）</span>
+              <span>最多纳入记忆条数（1–10000）</span>
               <input
                 type="number"
                 min={MEMORY_GRAPH_MAX_SOURCES_MIN}
@@ -495,12 +425,7 @@ export function MemoryGraphView({
               >
                 {rebuilding ? '正在重建…' : '开始重建'}
               </button>
-              <button
-                type="button"
-                className="button button--small"
-                disabled={rebuilding}
-                onClick={onToggleRebuild}
-              >
+              <button type="button" className="button button--small" disabled={rebuilding} onClick={onToggleRebuild}>
                 收起
               </button>
             </div>
@@ -534,19 +459,21 @@ export function MemoryGraphView({
         </form>
       ) : null}
 
-      {/* 重建完成结果回执 */}
       {rebuildResult ? (
-        <div
-          className="mg-result-banner"
-          role="status"
-          data-testid="mg-rebuild-result"
-        >
+        <div className="mg-result-banner" role="status" data-testid="mg-rebuild-result">
           <div>
             <strong>星图重建完成</strong>
             <span>
-              {' · '}状态 {rebuildResult.state === 'ready' ? '已就绪' : rebuildResult.state === 'empty' ? '空图谱' : rebuildResult.state}
-              {' · '}{rebuildResult.themes} 个主题
-              {' · '}{rebuildResult.events} 件事件
+              {' · '}状态{' '}
+              {rebuildResult.state === 'ready'
+                ? '已就绪'
+                : rebuildResult.state === 'empty'
+                  ? '空图谱'
+                  : rebuildResult.state}
+              {' · '}
+              {rebuildResult.themes} 个主题
+              {' · '}
+              {rebuildResult.events} 件事件
               {' · '}处理 {rebuildResult.sources} 条来源
               {rebuildResult.skipped_sources > 0 ? `（跳过 ${rebuildResult.skipped_sources} 条）` : ''}
               {' · '}构建于 {formatGraphDateTime(rebuildResult.built_at)}
@@ -558,79 +485,12 @@ export function MemoryGraphView({
         </div>
       ) : null}
 
-      {/* 时间范围筛选栏与分页条 */}
-      <div className="mg-filterbar" aria-label="时间范围与分页">
-        <div className="mg-presets" role="group" aria-label="快捷时间范围">
-          {PRESET_OPTIONS.map((opt) => (
-            <button
-              key={opt.id}
-              type="button"
-              className={`mg-chip-btn${preset === opt.id ? ' is-active' : ''}`}
-              aria-pressed={preset === opt.id}
-              data-testid={`mg-preset-${opt.id}`}
-              onClick={() => onSelectPreset(opt.id)}
-            >
-              {opt.label}
-            </button>
-          ))}
-        </div>
-
-        <form
-          className="mg-range-form"
-          aria-label="自定义时间范围"
-          onSubmit={(event) => {
-            event.preventDefault();
-            onApplyCustomRange();
-          }}
-        >
-          <label className="mg-range-field">
-            <span>开始</span>
-            <input
-              type="datetime-local"
-              value={fromInput}
-              aria-label="开始时间"
-              data-testid="mg-from-at"
-              onChange={(event) => onFromInputChange(event.target.value)}
-            />
-          </label>
-          <span className="mg-range-sep" aria-hidden="true">至</span>
-          <label className="mg-range-field">
-            <span>结束</span>
-            <input
-              type="datetime-local"
-              value={toInput}
-              aria-label="结束时间"
-              data-testid="mg-to-at"
-              onChange={(event) => onToInputChange(event.target.value)}
-            />
-          </label>
-          <button
-            type="submit"
-            className="button button--small"
-            data-testid="mg-apply-range"
-          >
-            筛选
-          </button>
-          {hasActiveRangeFilter ? (
-            <button
-              type="button"
-              className="ghost-button"
-              data-testid="mg-clear-range"
-              onClick={onClearRange}
-            >
-              清除
-            </button>
-          ) : null}
-        </form>
-      </div>
-
       {rangeError ? (
         <p className="mg-field-error" role="alert" data-testid="mg-range-error">
           {rangeError}
         </p>
       ) : null}
 
-      {/* 主体状态分支 */}
       {graphState.status === 'loading' && !data ? (
         <div className="mg-state-card mg-state-card--loading" role="status" data-testid="mg-loading">
           <div className="mg-orbit-loader" aria-hidden="true">
@@ -652,9 +512,7 @@ export function MemoryGraphView({
           <div className="mg-state-card__content">
             <strong>{errCopy.title}</strong>
             <p>{errCopy.detail}</p>
-            {graphState.error.traceId ? (
-              <p className="mg-muted">trace：{graphState.error.traceId}</p>
-            ) : null}
+            {graphState.error.traceId ? <p className="mg-muted">trace：{graphState.error.traceId}</p> : null}
             <div className="mg-state-card__actions">
               {errCopy.needsPasswordChange ? (
                 <a
@@ -669,12 +527,7 @@ export function MemoryGraphView({
                 </a>
               ) : null}
               {errCopy.retryable ? (
-                <button
-                  type="button"
-                  className="button button--small"
-                  data-testid="mg-retry"
-                  onClick={onReload}
-                >
+                <button type="button" className="button button--small" data-testid="mg-retry" onClick={onReload}>
                   <RefreshIcon size={14} /> 重试
                 </button>
               ) : null}
@@ -711,23 +564,19 @@ export function MemoryGraphView({
           className="mg-state-card mg-state-card--empty"
           data-testid={hasActiveRangeFilter ? 'mg-filtered-empty' : 'mg-empty'}
         >
-          <span className="mg-empty-glyph" aria-hidden="true">✦</span>
+          <span className="mg-empty-glyph" aria-hidden="true">
+            ✦
+          </span>
           <div className="mg-state-card__content">
-            <strong>
-              {hasActiveRangeFilter ? '所选时间范围内没有记忆事件' : '当前还没有可展示的记忆星图'}
-            </strong>
+            <strong>{hasActiveRangeFilter ? '所选时间范围内没有记忆事件' : '当前还没有可展示的记忆星图'}</strong>
             <p>
               {hasActiveRangeFilter
                 ? '你可以放宽开始/结束时间，或清除筛选以查看全部时期的主题与往事。'
-                : '当产生有效记忆或经历并生成星图投影后，时期主题与独立往事会在这里展开。'}
+                : '当产生有效记忆或经历并生成星图后，时期主题与独立往事会在这里展开。'}
             </p>
             <div className="mg-state-card__actions">
               {hasActiveRangeFilter ? (
-                <button
-                  type="button"
-                  className="button button--small"
-                  onClick={onClearRange}
-                >
+                <button type="button" className="button button--small" onClick={onClearRange}>
                   清除时间筛选
                 </button>
               ) : canRebuild ? (
@@ -745,7 +594,6 @@ export function MemoryGraphView({
         </div>
       ) : null}
 
-      {/* 主舞台（星图 / 脉络清单）+ 右侧详情检视 */}
       {data && !isPurging && !isEmpty && layout ? (
         <div
           className={`mg-body${selection ? ' mg-body--with-inspector' : ''}${
@@ -761,9 +609,7 @@ export function MemoryGraphView({
                       <button
                         key={entry.key}
                         type="button"
-                        className={`mg-period-index__item${
-                          activePeriodKey === entry.key ? ' is-active' : ''
-                        }`}
+                        className={`mg-period-index__item${activePeriodKey === entry.key ? ' is-active' : ''}`}
                         aria-pressed={activePeriodKey === entry.key}
                         data-testid="mg-period-jump"
                         data-period-key={entry.key}
@@ -839,17 +685,13 @@ export function MemoryGraphView({
                     </header>
                     <ul className="mg-atlas-cards">
                       {data.themes.map((theme) => {
-                        const isSelected =
-                          selection?.kind === 'theme' && selection.themeId === theme.id;
+                        const isSelected = selection?.kind === 'theme' && selection.themeId === theme.id;
                         const detail = hydratedThemes[theme.id];
                         const loadedCount = theme.event_ids.filter((id) => pageEventIds.has(id)).length;
                         const missingCount = Math.max(0, theme.event_ids.length - loadedCount);
                         return (
                           <li key={theme.id}>
-                            <div
-                              className={`mg-atlas-theme${isSelected ? ' is-selected' : ''}`}
-                              data-theme-id={theme.id}
-                            >
+                            <div className={`mg-atlas-theme${isSelected ? ' is-selected' : ''}`} data-theme-id={theme.id}>
                               <button
                                 type="button"
                                 className="mg-atlas-theme__trigger"
@@ -862,9 +704,7 @@ export function MemoryGraphView({
                                   </span>
                                   <span className="mg-muted">
                                     {theme.event_ids.length} 件事件
-                                    {missingCount > 0 && !detail
-                                      ? `（${missingCount} 件在分页外，点击展开）`
-                                      : ''}
+                                    {missingCount > 0 && !detail ? `（${missingCount} 件在分页外，点击展开）` : ''}
                                   </span>
                                 </div>
                                 <p className="mg-atlas-theme__summary">{theme.summary}</p>
@@ -894,8 +734,7 @@ export function MemoryGraphView({
                     </header>
                     <ul className="mg-atlas-cards mg-atlas-cards--events">
                       {unclusteredEvents.map((ev) => {
-                        const isSelected =
-                          selection?.kind === 'event' && selection.eventId === ev.id;
+                        const isSelected = selection?.kind === 'event' && selection.eventId === ev.id;
                         return (
                           <li key={ev.id}>
                             <button
@@ -930,7 +769,6 @@ export function MemoryGraphView({
               </div>
             )}
 
-            {/* 底部分页条 */}
             <nav className="mg-pagination" aria-label="事件分页" data-testid="mg-pagination">
               <div className="mg-pagination__info">
                 <span>
@@ -1055,77 +893,9 @@ export function MemoryGraphView({
   );
 }
 
-/* ==================================================================== 数据容器 */
-
 export interface MemoryGraphWorkspaceProps {
-  /** 登录用户信息；用于判断 owner 重建入口权限。 */
   user?: UserInfo | null;
-  /** 当作为记忆页 tab 隐藏时不主动拉取；激活后拉取。 */
   active?: boolean;
-}
-
-const IDLE_THEME_DETAIL: DetailSectionState<MemoryGraphThemeDetail> = {
-  status: 'idle',
-  data: null,
-  error: null,
-};
-
-const IDLE_EVENT_DETAIL: DetailSectionState<MemoryGraphEventDetail> = {
-  status: 'idle',
-  data: null,
-  error: null,
-};
-
-const MEMORY_GRAPH_CACHE_TTL_MS = 60_000;
-const MEMORY_GRAPH_CACHE_MAX_ENTRIES = 16;
-
-interface MemoryGraphCacheEntry {
-  data: MemoryGraphResponse;
-  cachedAt: number;
-}
-
-/**
- * 模块级 SWR 缓存：按 `(from_at, to_at, limit, offset)` 索引，切换页签或返回
- * 记忆星图时立即回显最近结果并在后台静默刷新；手动刷新或重建星图时整表失效。
- */
-const memoryGraphCache = new Map<string, MemoryGraphCacheEntry>();
-
-function memoryGraphCacheKey(params: {
-  from_at: string | null;
-  to_at: string | null;
-  limit: number;
-  offset: number;
-}): string {
-  return JSON.stringify([params.from_at ?? '', params.to_at ?? '', params.limit, params.offset]);
-}
-
-function readFreshMemoryGraphCache(key: string): MemoryGraphResponse | null {
-  const entry = memoryGraphCache.get(key);
-  if (!entry) return null;
-  if (Date.now() - entry.cachedAt > MEMORY_GRAPH_CACHE_TTL_MS) {
-    memoryGraphCache.delete(key);
-    return null;
-  }
-  return entry.data;
-}
-
-function writeMemoryGraphCache(key: string, data: MemoryGraphResponse): void {
-  if (data.state === 'purging') {
-    memoryGraphCache.delete(key);
-    return;
-  }
-  memoryGraphCache.delete(key);
-  memoryGraphCache.set(key, { data, cachedAt: Date.now() });
-  while (memoryGraphCache.size > MEMORY_GRAPH_CACHE_MAX_ENTRIES) {
-    const oldestKey = memoryGraphCache.keys().next().value;
-    if (oldestKey === undefined) break;
-    memoryGraphCache.delete(oldestKey);
-  }
-}
-
-/** 供测试清理记忆星图 SWR 缓存。 */
-export function clearMemoryGraphCache(): void {
-  memoryGraphCache.clear();
 }
 
 export function MemoryGraphWorkspace({
@@ -1149,7 +919,6 @@ export function MemoryGraphWorkspace({
   const [viewMode, setViewMode] = useState<'star' | 'list'>('star');
   const [plate, setPlate] = useState<StarMapPlate>('sky');
 
-  // 筛选与分页参数
   const [preset, setPreset] = useState<TimeRangePreset>('all');
   const [fromInput, setFromInput] = useState('');
   const [toInput, setToInput] = useState('');
@@ -1160,7 +929,6 @@ export function MemoryGraphWorkspace({
   const [offset, setOffset] = useState<number>(0);
   const [reloadNonce, setReloadNonce] = useState(0);
 
-  // 选中节点与详情状态
   const [selection, setSelection] = useState<GraphSelection>(null);
   const [hydratedThemes, setHydratedThemes] = useState<Record<string, MemoryGraphThemeDetail>>({});
   const [themeDetail, setThemeDetail] =
@@ -1168,14 +936,12 @@ export function MemoryGraphWorkspace({
   const [eventDetail, setEventDetail] =
     useState<DetailSectionState<MemoryGraphEventDetail>>(IDLE_EVENT_DETAIL);
 
-  // 手动重建状态
   const [rebuildOpen, setRebuildOpen] = useState(false);
   const [maxSourcesInput, setMaxSourcesInput] = useState(String(MEMORY_GRAPH_DEFAULT_MAX_SOURCES));
   const [rebuilding, setRebuilding] = useState(false);
   const [rebuildError, setRebuildError] = useState<ExplainedError | null>(null);
   const [rebuildResult, setRebuildResult] = useState<MemoryGraphRebuildResponse | null>(null);
 
-  // 原对话定位弹窗
   const [originalTarget, setOriginalTarget] = useState<{
     source: MemoryGraphSource;
     sessionId: string;
@@ -1192,7 +958,6 @@ export function MemoryGraphWorkspace({
   const maxSourcesValidation = validateMaxSources(maxSourcesInput);
   const maxSourcesError = maxSourcesValidation.ok ? null : maxSourcesValidation.message;
 
-  // 加载星图主数据（命中 SWR 缓存时先回显旧快照，同时后台静默刷新）
   useEffect(() => {
     if (!active) return undefined;
     const seq = ++graphReqSeq.current;
@@ -1205,8 +970,10 @@ export function MemoryGraphWorkspace({
     });
     const cached = readFreshMemoryGraphCache(cacheKey);
     if (cached) {
-      setGraphState({ status: 'loading', data: cached, error: null });
+      // Keep status 'ok' during silent SWR revalidation to avoid dimming/disabling flicker.
+      setGraphState({ status: 'ok', data: cached, error: null });
     } else {
+      // Keep prior data visible while fetching uncached filter/page changes.
       setGraphState((prev) => ({ status: 'loading', data: prev.data, error: null }));
     }
 
@@ -1228,7 +995,7 @@ export function MemoryGraphWorkspace({
       .catch((cause) => {
         if (cause instanceof DOMException && cause.name === 'AbortError') return;
         if (seq !== graphReqSeq.current) return;
-        setGraphState({ status: 'error', data: null, error: explainError(cause) });
+        setGraphState((prev) => ({ status: 'error', data: prev.data, error: explainError(cause) }));
       });
 
     return () => {
@@ -1310,7 +1077,7 @@ export function MemoryGraphWorkspace({
   }, []);
 
   const handleReload = useCallback(() => {
-    memoryGraphCache.clear();
+    clearMemoryGraphCache();
     setHydratedThemes({});
     setReloadNonce((n) => n + 1);
     if (selection?.kind === 'theme') {
@@ -1376,7 +1143,7 @@ export function MemoryGraphWorkspace({
     setRebuildError(null);
     try {
       const result = await api.rebuildMemoryGraph({ max_sources: validated.value });
-      memoryGraphCache.clear();
+      clearMemoryGraphCache();
       setRebuildResult(result);
       setRebuildOpen(false);
       setOffset(0);

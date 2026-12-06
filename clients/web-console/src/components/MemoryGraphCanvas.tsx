@@ -196,9 +196,26 @@ export function MemoryGraphCanvas({
     });
   }, []);
 
+  const layoutDatasetKey = useMemo(
+    () =>
+      [
+        layout.width,
+        layout.height,
+        layout.themes.map((c) => c.theme.id).join(','),
+        layout.events
+          .filter((e) => !e.fromThemeDetail)
+          .map((e) => e.event.id)
+          .join(','),
+      ].join('|'),
+    [layout.events, layout.height, layout.themes, layout.width],
+  );
+  const lastFocusedDatasetRef = useRef<string | null>(null);
+
   useEffect(() => {
+    if (lastFocusedDatasetRef.current === layoutDatasetKey) return;
+    lastFocusedDatasetRef.current = layoutDatasetKey;
     focusDefaultView();
-  }, [focusDefaultView]);
+  }, [focusDefaultView, layoutDatasetKey]);
 
   /** 外部定位请求（时期索引条/主题速查）：把镜头平滑移到目标星域。 */
   const lastFocusNonce = useRef<number | null>(null);
@@ -260,46 +277,29 @@ export function MemoryGraphCanvas({
   }, []);
 
   /**
-   * 原生 non-passive wheel 监听：
-   * - `Ctrl`/`Meta` + 滚轮（含触控板捏合，浏览器会带上 ctrlKey）以指针为中心缩放；
-   * - 普通滚轮/双指滑动平移星盘，不再吞掉横向滑动；
-   * - 画布已可上下滚动且用户已缩放到出现留白时，才在边界处放行给页面滚动。
+   * Only intercept wheel events for Ctrl/Cmd + wheel zoom (including trackpad pinch).
+   * Normal wheel scrolling passes through to the page.
    */
   useEffect(() => {
     const el = viewportRef.current;
     if (!el) return undefined;
     const onNativeWheel = (event: WheelEvent) => {
-      const wantsZoom = event.ctrlKey || event.metaKey;
-      if (wantsZoom) {
-        event.preventDefault();
-        setAnimateGlide(false);
-        const rect = el.getBoundingClientRect();
-        const pointerX = event.clientX - rect.left;
-        const pointerY = event.clientY - rect.top;
-        const factor = event.deltaY < 0 ? 1.12 : 0.89;
-        setTransform((prev) => {
-          const nextScale = clampScale(Number((prev.scale * factor).toFixed(3)));
-          const ratio = nextScale / prev.scale;
-          return {
-            scale: nextScale,
-            x: Math.round(pointerX - (pointerX - prev.x) * ratio),
-            y: Math.round(pointerY - (pointerY - prev.y) * ratio),
-          };
-        });
-        return;
-      }
-
-      // 平移：横向用 deltaX（触控板双指左右滑），纵向用 deltaY
-      const dx = event.deltaX;
-      const dy = event.deltaY;
-      if (dx === 0 && dy === 0) return;
+      if (!event.ctrlKey && !event.metaKey) return;
       event.preventDefault();
       setAnimateGlide(false);
-      setTransform((prev) => ({
-        ...prev,
-        x: Math.round(prev.x - dx),
-        y: Math.round(prev.y - dy),
-      }));
+      const rect = el.getBoundingClientRect();
+      const pointerX = event.clientX - rect.left;
+      const pointerY = event.clientY - rect.top;
+      const factor = event.deltaY < 0 ? 1.12 : 0.89;
+      setTransform((prev) => {
+        const nextScale = clampScale(Number((prev.scale * factor).toFixed(3)));
+        const ratio = nextScale / prev.scale;
+        return {
+          scale: nextScale,
+          x: Math.round(pointerX - (pointerX - prev.x) * ratio),
+          y: Math.round(pointerY - (pointerY - prev.y) * ratio),
+        };
+      });
     };
     el.addEventListener('wheel', onNativeWheel, { passive: false });
     return () => el.removeEventListener('wheel', onNativeWheel);

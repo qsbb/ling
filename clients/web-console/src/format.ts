@@ -1,5 +1,3 @@
-/** 时间、标题等显示格式（只影响展示，不影响事实）。 */
-
 const clockFormatter = new Intl.DateTimeFormat('zh-CN', {
   hour: '2-digit',
   minute: '2-digit',
@@ -11,15 +9,50 @@ const dayFormatter = new Intl.DateTimeFormat('zh-CN', {
   day: 'numeric',
 });
 
+const dateTimeFormatter = new Intl.DateTimeFormat('zh-CN', {
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+});
+
 function toDate(value: string | null | undefined): Date | null {
   if (!value) return null;
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? null : date;
 }
 
+function pad2(value: number): string {
+  return String(value).padStart(2, '0');
+}
+
 export function formatClock(value: string | null | undefined): string {
   const date = toDate(value);
   return date ? clockFormatter.format(date) : '';
+}
+
+export function formatDayTime(value: string | null | undefined): string {
+  const date = toDate(value);
+  if (!date) return '';
+  return `${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+}
+
+export function formatDateTime(value: string | null | undefined): string {
+  const date = toDate(value);
+  if (!date) return '';
+  return dateTimeFormatter.format(date);
+}
+
+export function isToday(value: string | null | undefined, now: Date = new Date()): boolean {
+  const date = toDate(value);
+  if (!date) return false;
+  return (
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate()
+  );
 }
 
 export function formatSessionTime(value: string | null | undefined): string {
@@ -49,10 +82,6 @@ export function formatDuration(seconds: number): string {
   return rest ? `${minutes} 分 ${rest} 秒` : `${minutes} 分钟`;
 }
 
-/**
- * 模型标识在服务端记成 `provider/model`（如 `hy3gw2/hy3`），那是内部称呼。
- * 气泡上只露模型名，完整标识放在 title 里，排查时还看得到。
- */
 export function formatModelLabel(value: string): string {
   const text = value.trim();
   const slash = text.lastIndexOf('/');
@@ -60,12 +89,15 @@ export function formatModelLabel(value: string): string {
   return text.slice(slash + 1) || text;
 }
 
-export function truncate(value: string, max: number): string {
-  return value.length > max ? `${value.slice(0, max)}…` : value;
+export function browserTimeZone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  } catch {
+    return 'UTC';
+  }
 }
 
-/** 兼容非安全上下文（localhost 之外的 http）：优先用 crypto.randomUUID。 */
-export function newClientTurnId(): string {
+export function createUuid(): string {
   const cryptoObj = globalThis.crypto;
   if (cryptoObj && typeof cryptoObj.randomUUID === 'function') {
     return cryptoObj.randomUUID();
@@ -81,3 +113,5 @@ export function newClientTurnId(): string {
   const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
+
+export const newClientTurnId = createUuid;

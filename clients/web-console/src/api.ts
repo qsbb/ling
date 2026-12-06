@@ -239,6 +239,10 @@ export function setUnauthorizedHandler(handler: (() => void) | null): void {
   unauthorizedHandler = handler;
 }
 
+export function notifyUnauthorized(): void {
+  unauthorizedHandler?.();
+}
+
 const HTTP_ERROR_CODES: Partial<Record<number, string>> = {
   401: 'unauthorized',
   403: 'forbidden',
@@ -1448,14 +1452,17 @@ export const api = {
    * `q` 由**服务端**筛选（昵称 / subject_id / 账号外部 id）；前端不做本地过滤，
    * 否则"只搜当前页"会骗人。
    */
-  subjects(query: SubjectsQuery = {}): Promise<SubjectsResponse> {
+  subjects(query: SubjectsQuery = {}, signal?: AbortSignal): Promise<SubjectsResponse> {
     const params = new URLSearchParams();
     if (query.limit !== undefined) params.set('limit', String(query.limit));
     if (query.offset !== undefined) params.set('offset', String(query.offset));
     const q = query.q?.trim();
     if (q) params.set('q', q);
     const suffix = params.toString();
-    return request<SubjectsResponse>(`/v1/accounts/subjects${suffix ? `?${suffix}` : ''}`);
+    return request<SubjectsResponse>(
+      `/v1/accounts/subjects${suffix ? `?${suffix}` : ''}`,
+      signal ? { signal } : {},
+    );
   },
   subjectDetails<K extends SubjectDetailSection>(
     subjectId: string,
@@ -2445,6 +2452,16 @@ export const api = {
   },
 
   /** `GET /v1/world/creative`：列出模拟拍照与随手创作草稿。 */
+  toolStatus(): Promise<{
+    tools_enabled: boolean;
+    search_configured: boolean;
+    profiles: Record<string, string>;
+    manifest_valid: boolean;
+    plugins: Array<{ id: string; name: string; enabled: boolean }>;
+  }> {
+    return request('/v1/settings/tool-status', { cache: 'no-store' });
+  },
+
   listCreativeDrafts(signal?: AbortSignal): Promise<CreativeListResponse> {
     return request<CreativeListResponse>('/v1/world/creative', {
       cache: 'no-store',
