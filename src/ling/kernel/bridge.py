@@ -63,6 +63,7 @@ from ling.kernel.autonomy import (
 )
 from ling.kernel.decision import DecisionContext, classify_text
 from ling.kernel.onebot_group_pilot import dispatch as pilot_dispatch
+from ling.kernel.qq_browse import QQBrowse
 from ling.kernel.turn import describe_turn_failure
 from ling.kernel.visibility import group_id_from_window_ref, is_group_window_ref
 from ling.logging_setup import emit_event
@@ -720,6 +721,13 @@ class InboundBridge:
         observe = self._observe_only and not (
             self._reply_when_addressed and envelope.mentions_actor
         )
+        browse = QQBrowse.create(
+            window, envelope.receiver_account_ref, self._connector, self._router, runtime_snapshot.config,
+            secret_box=self._secret_box, timezone=self._settings.user_timezone if self._settings else None,
+        ) if command is None and not observe else None
+        if browse is not None and envelope.attachments and not readable:
+            # Pure media is visible, not a mandate to generate or fetch.
+            readable = "群友分享了一项内容"
 
         from ling.domains.speech.transcription import (
             TranscriptionError,
@@ -782,7 +790,7 @@ class InboundBridge:
                 evidence = await svc.get(eid, window_id=window.id)
                 if evidence is not None and evidence.kind == "audio":
                     audio_ids.append({"evidence_id": eid, "ref": evidence.media_ref})
-        if audio_ids and can_auto_transcribe(
+        if browse is None and audio_ids and can_auto_transcribe(
             is_group=is_group,
             mentions_actor=envelope.mentions_actor,
             may_reply=not self._observe_only,
@@ -1147,7 +1155,8 @@ class InboundBridge:
                 media_note=media_note,
             )
 
-        # 4) 接话决策：硬规则优先，模型只在弹性区间
+        # When attention has admitted this window, looking is not a decision to speak.
+        # Keep the legacy path for channels/models without the read-only QQ view.
         decision = await self._decide(
             window, text, subject_id, is_group,
             observed_input=share_hint,
@@ -1156,8 +1165,8 @@ class InboundBridge:
             debug_target_is_other=debug_target_is_other,
             **({"interest_reply": True} if interest and interest.reason == "topic_interest" else {}),
             attention_note=ticket.note if ticket is not None else "",
-        )
-        if not decision.respond and (command is None or is_group):
+        ) if browse is None else None
+        if decision is not None and not decision.respond and (command is None or is_group):
             # **沉默不等于没看见。** 消息必须落库，否则她不会记得有人
             # 跟她说过话，而"她选择不回"和"她根本没收到"也再也分不开。
             conversation = ConversationService(
@@ -1236,13 +1245,13 @@ class InboundBridge:
             logger,
             logging.INFO,
             event_name="reply_decision_made",
-            message="决定回应",
+            message="打开 QQ 窗口，由本轮选择是否参与" if browse else "决定回应",
             attributes={
-                "decision": decision.decision.value,
-                "skip_code": decision.skip_code,
-                "hard_rule": decision.hard,
+                "decision": decision.decision.value if decision else "browse",
+                "skip_code": decision.skip_code if decision else "",
+                "hard_rule": decision.hard if decision else False,
                 "is_group": is_group,
-                "reason": decision.reason,
+                "reason": decision.reason if decision else "已打开当前 QQ 窗口",
             },
         )
 
@@ -1303,9 +1312,9 @@ class InboundBridge:
             role="user",
             text=display_text,
             turn_id=turn.id,
-            handled_as="replied",
-            handled_reason=decision.reason,
-            attention_state="seen",
+            handled_as="replied" if decision else None,
+            handled_reason=decision.reason if decision else None,
+            attention_state="seen" if decision else "unseen",
             sender_subject_id=subject_id,
         )
         self.diagnostic_message_id = user_row.message_id
@@ -1323,16 +1332,15 @@ class InboundBridge:
                 IdempotencyKey.scope == PLATFORM_MESSAGE_ID_SCOPE,
                 IdempotencyKey.key == source_id,
             ))
-        await self._settle_merged_inputs(handled_as="replied", handled_reason=decision.reason)
+        if decision is not None:
+            await self._settle_merged_inputs(handled_as="replied", handled_reason=decision.reason)
         if command is None:
             await self._note_continuity_input(window, user_row, envelope, subject_id, readable)
         await self._enqueue_shared_arrangement(user_row, envelope, subject_id, text, quoted_id)
-        await self._record_followup(
-            decision,
-            subject_id=subject_id,
-            window_id=window.id,
-            message_id=user_row.message_id,
-        )
+        if decision is not None:
+            await self._record_followup(
+                decision, subject_id=subject_id, window_id=window.id, message_id=user_row.message_id,
+            )
         from ling.settings.window_policy import record_conversation_attempt_snapshot
 
         await record_conversation_attempt_snapshot(
@@ -1363,7 +1371,7 @@ class InboundBridge:
         await self._session.commit()
 
         if (
-            reply_reference and control_reply is None
+            reply_reference and control_reply is None and browse is None
             and not observe and (not is_group or addressed or (
                 not debug_target_is_other and await self._names_actor(window, readable)
             ))
@@ -1403,7 +1411,7 @@ class InboundBridge:
 
         # 4.5) 对方分享了 B 站视频：回复前先"看"一遍（限时、限量；看不成就如实
         # 告诉她没打开，不让她凭标题编内容）。控制命令不看。
-        shared_watch = None if control_reply else await self._watch_shared_video(text)
+        shared_watch = None if control_reply or browse else await self._watch_shared_video(text)
 
         # 5) 跑轮次，收集最终文本
         self.diagnostic_stage = "generation"
@@ -1439,6 +1447,7 @@ class InboundBridge:
                 "对方刚戳了你一下，可以自然调侃一句。" if poke_banter else ""
             ),
             shared_media_note=share_hint or (shared_watch.prompt if shared_watch is not None else ""),
+            qq_browse=browse,
         )
         reply_text = turn_result.text
         if turn_result.silent and not turn_result.timed_out:
@@ -1860,6 +1869,10 @@ class InboundBridge:
 
         try:
             async with self._session.begin_nested():
+                if getattr(self._connector, "connector_id", None) == "onebot":
+                    from ling.kernel.qq_viewport import record_view_source
+
+                    await record_view_source(self._session, message_id, envelope)
                 await self._session.execute(
                     pg_insert(IdempotencyKey)
                     .values(
@@ -2963,6 +2976,7 @@ class InboundBridge:
         attention_note: str = "",
         # 对方分享的 B 站视频她看到了什么（带来源标注的外部观察），进 media 车道。
         shared_media_note: str = "",
+        qq_browse: QQBrowse | None = None,
     ) -> TurnResult:
         """跑一轮，返回 ``TurnResult``（正文/状态/表达方式/失败原因/为什么没交付）。
 
@@ -3004,6 +3018,7 @@ class InboundBridge:
             **({"attention_note": attention_note} if attention_note else {}),
             **({"shared_media_note": shared_media_note} if shared_media_note else {}),
             **({"direct_inbound_debug": True} if self.direct_inbound_debug else {}),
+            **({"qq_browse": qq_browse} if qq_browse is not None else {}),
         )
         reply_text = ""
         partial_text = ""

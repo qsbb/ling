@@ -10,6 +10,7 @@ OneBot 的 ``message`` 字段有两种等价形态：
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -66,6 +67,29 @@ def media_segment_label(seg_type: str) -> str:
     return _MEDIA_LABELS.get(seg_type, seg_type)
 
 
+# Keep clickable objects bound to their exact authored source. Never expose/store a URL in
+# attachment metadata; a rendered domain alone cannot authorize a network request.
+CHAT_URL_TAIL = r"""[^\s<>"'《》「」【】（），。；！、：？]+"""
+CHAT_HTTP_URL = re.compile(r"https?://" + CHAT_URL_TAIL, re.IGNORECASE)
+
+
+def source_links(text: str) -> dict[str, tuple[str, str]]:
+    from ling.capabilities.web_read import PublicWebReadError, _checked_url
+
+    result: dict[str, tuple[str, str]] = {}
+    for match in CHAT_HTTP_URL.finditer(text):
+        value = match.group().rstrip(".,，。;；!！")
+        try:
+            checked = _checked_url(value)
+        except PublicWebReadError:
+            continue
+        key = hashlib.sha256(value.encode()).hexdigest()
+        result[key] = (value, checked.host)
+        if len(result) >= 128:
+            break
+    return result
+
+
 @dataclass
 class ParsedMessage:
     """解析结果：给模型看的文本 + 结构化元信息。"""
@@ -83,6 +107,13 @@ class ParsedMessage:
     reply_to_message_id: str | None = None
     forward_ids: list[str] = field(default_factory=list)
     sticker_refs: list[str] = field(default_factory=list)
+
+    def group_link_items(self) -> list[InputAttachment]:
+        """Text and recognized rendered share cards only; never turn a media URL into a link."""
+        return [
+            InputAttachment(kind="link", segment_type="link", display_name=host, file_id=key)
+            for key, (_, host) in source_links(self.text).items()
+        ][:max(0, 128 - len(self.attachments))]
 
     def modality(self) -> Modality:
         if self.media_refs and not self.text.strip():

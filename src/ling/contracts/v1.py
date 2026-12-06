@@ -319,7 +319,7 @@ class StickerIdentity(StrictModel):
 class InputAttachment(StrictModel):
     """外部消息的结构化附件。文件名不是可用于下载的标识。"""
 
-    kind: Literal["file", "onlinefile", "image", "audio", "video", "emoji", "forward", "unknown"]
+    kind: Literal["file", "onlinefile", "image", "audio", "video", "emoji", "forward", "link", "unknown"]
     segment_type: str = Field(max_length=32)
     display_name: str | None = Field(default=None, max_length=200)
     size_bytes: int | None = Field(default=None, ge=0, le=2**63 - 1)

@@ -10,14 +10,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts.v1 import InteractionEnvelope
 from ling.domains.conversation.service import ConversationService, QuoteAttachment, ReplyReference
-from ling.domains.media.describe import VISION_PROFILE, MediaDescriber
+from ling.domains.media.describe import VIDEO_PROFILE, VISION_PROFILE, MediaDescriber
 from ling.domains.media.errors import MediaDescribeError
 from ling.domains.media.service import MediaEvidenceService
 from ling.domains.media.video import short_ref_for
 from ling.infra.asr_jobs import AsrJob
 from ling.infra.models import MediaReadJob, MessageAttachment, Window
+from ling.infra.security import SecretBox
 from ling.kernel.onebot_group_pilot import current_worker_source
-from ling.kernel.quote_resolver import _authorized, _visible
+from ling.kernel.quote_resolver import ContentOrigin, _authorized, _visible
+from ling.ports.channel import ChannelError
+from ling.ports.speech import SpeechError
 
 _KINDS = {"image", "emoji", "audio", "video", "forward"}
 _MAX_ITEMS = 8
@@ -101,13 +104,29 @@ async def prepare_media_quote(
         or not any(a.kind in _KINDS for a in reference.attachments)
     ):
         return reference
+    return await read_target_media(
+        session, reference=reference, window=window, actor_id=actor_id,
+        origin=ContentOrigin(envelope.connector_instance, envelope.receiver_account_ref, envelope.window_ref),
+        connector=connector, router=router, config_reader=config_reader,
+    )
+
+
+async def read_target_media(
+    session: AsyncSession, *, reference: ReplyReference, window: Window, actor_id: str,
+    origin: ContentOrigin, connector: object, router: object | None = None, config_reader=None,
+    explicit_open: bool = False, detail: bool = False,
+    asr_secret_box: SecretBox | None = None, asr_timezone: str | None = None,
+) -> ReplyReference:
+    """Read the exact scoped media objects already chosen by an existing, lawful caller."""
+    if reference.message is None:
+        return reference
     blank = replace(reference, attachments=(), message=None, voice_text="", voice_note=None)
-    namespace, receiver = envelope.connector_instance, envelope.receiver_account_ref
+    namespace, receiver = origin.connector_instance, origin.receiver_account_ref
     if (
         window.channel != "onebot"
         or window.actor_id != actor_id
         or window.archived
-        or window.platform_reference != envelope.window_ref
+        or window.platform_reference != origin.window_ref
         or not receiver
         or getattr(connector, "instance_id", None) != namespace
     ):
@@ -132,7 +151,7 @@ async def prepare_media_quote(
     if not await visible():
         return blank
     author = reference.message.sender_subject_id
-    deadline = asyncio.get_running_loop().time() + 6
+    deadline = asyncio.get_running_loop().time() + (26 if explicit_open else 6)
     budget = _MAX_CHARS
     results = []
     for i, item in enumerate(reference.attachments):
@@ -193,16 +212,28 @@ async def prepare_media_quote(
                     source_event=f"{receiver}:{reference.platform_id}",
                     namespace=namespace,
                 )
+                if (explicit_open and state == "not_requested" and config_reader is not None
+                        and asr_secret_box is not None
+                        and callable(getattr(connector, "fetch_media", None))):
+                    from ling.kernel.qq_voice_open import listen_to_voice
+
+                    async with asyncio.timeout_at(deadline):
+                        state, words = await listen_to_voice(
+                            session, window=window, evidence=evidence, author=author, message_id=message_id,
+                            fetch=connector.fetch_media, visible=visible,  # type: ignore[attr-defined]
+                            config=await config_reader.effective(),
+                            secret_box=asr_secret_box, timezone=asr_timezone,
+                        )
                 prepared = (
                     _excerpt(prepared, "语音转写：", words, budget)
                     if words
-                    else replace(prepared, read_state=state)
+                    else replace(prepared, read_state="no_transcript" if explicit_open and state == "not_requested"
+                                 else state)
                 )
             elif evidence.description:
                 mark = (
-                    "视觉模型的推断："
-                    if evidence.description_origin == "model_inference"
-                    else "已有描述："
+                    "已有视频描述（不是本轮观看证明）：" if explicit_open and item.kind == "video" else
+                    "视觉模型的推断：" if evidence.description_origin == "model_inference" else "已有描述："
                 )
                 prepared = _excerpt(prepared, mark, evidence.description, budget)
             elif evidence.describe_failed_at is not None:
@@ -219,17 +250,53 @@ async def prepare_media_quote(
                     .limit(1)
                 )
                 mark = short_ref_for(evidence.evidence_id)
-                prepared = replace(
-                    prepared,
-                    display_name=f"短号 {mark}",
-                    read_state=(
-                        "pending"
-                        if job_state in {"running", "pending"}
-                        else "failed"
-                        if job_state
-                        else "not_requested"
-                    ),
-                )
+                if (explicit_open and job_state not in {"running", "pending"} and router is not None
+                        and config_reader is not None and callable(getattr(connector, "fetch_media", None))):
+                    from functools import partial
+
+                    from ling.domains.media.watch import VideoWatchService, video_quota_denial
+
+                    config = await config_reader.effective()
+                    binding = config.resolve_profile(VIDEO_PROFILE)
+                    if not binding.usable or not binding.enabled:
+                        results.append(replace(prepared, read_state="channel_unavailable"))
+                        continue
+
+                    async def fetch_video(ref: str, original_ref: str = evidence.media_ref):
+                        if ref != original_ref or not await visible():
+                            raise ValueError("original video unavailable")
+                        data = await connector.fetch_media(ref)  # type: ignore[attr-defined]
+                        if not await visible():
+                            raise ValueError("original video unavailable")
+                        return data
+
+                    describer = MediaDescriber(
+                        service=media, fetch_media=fetch_video, router=router, config_reader=config_reader,
+                    )
+                    watch = VideoWatchService(
+                        session, actor_id=actor_id, describer=describer, enforce_slot=True,
+                        quota_denial=partial(video_quota_denial, config_reader=config_reader,
+                                             quota=getattr(router, "quota", None), profile=VIDEO_PROFILE),
+                    )
+                    # Preserve the one shared media slot and budget, and make the
+                    # result distinguish sampled/available evidence from a full playback.
+                    async with asyncio.timeout_at(deadline):
+                        seen = await watch.watch(window_id=window.id, refs=[mark], mode="native" if detail else "frames")
+                    if seen.ok and seen.evidence_ids == [evidence.evidence_id]:
+                        prepared = _excerpt(
+                            prepared, "按需视频预览（可能只是抽帧，不代表看完或听到音轨）：", seen.observed, budget,
+                        )
+                    else:
+                        prepared = replace(prepared, read_state=seen.denied_kind or "unavailable")
+                else:
+                    prepared = replace(
+                        prepared,
+                        display_name=f"短号 {mark}",
+                        read_state=(
+                            "pending" if job_state in {"running", "pending"} else
+                            "failed" if job_state else "not_requested"
+                        ),
+                    )
             elif (
                 router is not None
                 and config_reader is not None
@@ -262,7 +329,7 @@ async def prepare_media_quote(
                         except LookupError:
                             return blank
                         prepared = _excerpt(prepared, "视觉模型的推断：", result, budget)
-        except (TimeoutError, MediaDescribeError):
+        except (TimeoutError, MediaDescribeError, SpeechError, ChannelError):
             prepared = replace(prepared, read_state="failed", excerpt="", total_chars=None)
 
         if not await visible():

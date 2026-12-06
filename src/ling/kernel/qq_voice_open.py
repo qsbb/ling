@@ -1,0 +1,101 @@
+"""Listen to one selected QQ voice. Use the existing ASR provider and billing, never send."""
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable
+from datetime import timedelta
+
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ling.domains.media.service import EvidenceView, MediaEvidenceService
+from ling.domains.speech.asr_providers import build_asr_provider
+from ling.domains.speech.audio_input import prepare_audio
+from ling.domains.speech.transcription import lock_scope
+from ling.infra.asr_jobs import AsrCallReservation, AsrJob
+from ling.infra.db import session_scope
+from ling.infra.models import Window, utcnow
+from ling.infra.security import SecretBox, new_id
+from ling.models.quota import local_day
+from ling.ports.config import EffectiveConfig
+from ling.ports.speech import AsrRequest, SpeechCall
+from ling.settings.service import ConfigService
+
+
+async def listen_to_voice(
+    session: AsyncSession, *, window: Window, evidence: EvidenceView, author: str, message_id: str,
+    fetch: Callable[[str], Awaitable[tuple[bytes, str]]],
+    visible: Callable[[], Awaitable[bool]], config: EffectiveConfig,
+    secret_box: SecretBox, timezone: str | None,
+) -> tuple[str, str]:
+    """Only the ephemeral returned text may enter the dialog; store billing and outcome, not audio/text."""
+    async def secret(provider: str) -> str | None:
+        return await ConfigService(session, secret_box).read_secret(provider)
+
+    binding = await build_asr_provider(config, secret_reader=secret)
+    if not binding.ok or not binding.capabilities.file_transcription:
+        return "no_transcript", ""
+    media = MediaEvidenceService(session, actor_id=window.actor_id)
+
+    async def still_visible() -> bool:
+        return await visible() and await media.get(
+            evidence.evidence_id, window_id=window.id, require_authorization=True,
+        ) is not None
+
+    if not await still_visible():
+        return "unavailable", ""
+    data, _ = await fetch(evidence.media_ref)
+    prepared = await prepare_audio(data)
+    if prepared.silent:
+        return "no_speech", ""
+    if not await still_visible():
+        return "unavailable", ""
+
+    # Keep only the actual usage reservation. Reuse the same provider/day/accounting
+    # lock as normal ASR so a read-only listen cannot exceed the published limit.
+    job_id = new_id("asr")
+    day = local_day(timezone=timezone)
+    async with session_scope() as billing:
+        # Share the regular ASR worker's two slots and its one-job-per-window rule.
+        await lock_scope(billing, "asr:workers")
+        active = list((await billing.scalars(select(AsrJob.window_id).where(
+            AsrJob.state == "running", AsrJob.lease_until > utcnow(),
+        ))).all())
+        if len(active) >= 2 or window.id in active:
+            return "busy", ""
+        await lock_scope(billing, f"asr:budget:{binding.provider_id}")
+        limit = float(config.providers[binding.provider_id].extra.get("asr_daily_seconds") or 0)
+        used = await billing.scalar(select(func.sum(AsrCallReservation.seconds)).where(
+            AsrCallReservation.provider_id == binding.provider_id, AsrCallReservation.day == day,
+        )) or 0
+        if limit > 0 and used + prepared.duration_seconds > limit:
+            return "quota", ""
+        billing.add(AsrJob(
+            id=job_id, mode="observe", state="running", submission="suppressed", request_key=job_id,
+            fingerprint=evidence.evidence_id, actor_id=window.actor_id, window_id=window.id,
+            subject_id=author, source_message_id=message_id, attempt=1,
+            provider_id=binding.provider_id, config_revision=config.revision,
+            lease_until=utcnow() + timedelta(seconds=90), charged_seconds=prepared.duration_seconds,
+        ))
+        await billing.flush()
+        billing.add(AsrCallReservation(
+            job_id=job_id, attempt=1, audio_index=0, provider_id=binding.provider_id, day=day,
+            seconds=prepared.duration_seconds,
+        ))
+    state = "failed"
+    try:
+        if not await still_visible():
+            return "unavailable", ""
+        result = await binding.provider.transcribe(
+            AsrRequest(binding.model_id, prepared.audio),
+            call=SpeechCall(job_id, f"{job_id}:1", window.id, None, config.revision),
+        )
+        if not await still_visible():
+            return "unavailable", ""
+        text = result.text.strip()
+        state = "succeeded" if text else "no_speech"
+        return ("readable", text[:2400]) if text else ("no_speech", "")
+    finally:
+        async with session_scope() as billing:
+            job = await billing.get(AsrJob, job_id)
+            if job is not None and job.state == "running":
+                job.state, job.lease_until = state, None

@@ -3,7 +3,7 @@
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from typing import TYPE_CHECKING
 
@@ -85,6 +85,13 @@ def _prior_failure(row: MessageAttachment) -> str | None:
     return None
 
 
+@dataclass(frozen=True)
+class ContentOrigin:
+    connector_instance: str
+    receiver_account_ref: str | None
+    window_ref: str
+
+
 async def read_quote_files(
     session: AsyncSession,
     reference: ReplyReference,
@@ -97,6 +104,29 @@ async def read_quote_files(
     question: str,
     refresh: Refresh | None = None,
 ) -> ReplyReference:
+    return await _resolve_files(
+        session, reference, window=window,
+        origin=ContentOrigin(envelope.connector_instance, envelope.receiver_account_ref, envelope.window_ref),
+        connector=connector, router=router, config=config, question=question, refresh=refresh,
+    )
+
+
+async def open_selected_file(
+    session: AsyncSession, reference: ReplyReference, *, window: Window, origin: ContentOrigin,
+    connector: object, selected_id: str,
+) -> ReplyReference:
+    """An explicit current-turn Open action already selected exactly one visible attachment."""
+    return await _resolve_files(
+        session, reference, window=window, origin=origin, connector=connector,
+        router=None, config=None, question="", refresh=None, selected_id=selected_id,
+    )
+
+
+async def _resolve_files(
+    session: AsyncSession, reference: ReplyReference, *, window: Window, origin: ContentOrigin,
+    connector: object, router: "ModelRouter | None", config: "EffectiveConfig | None", question: str,
+    refresh: Refresh | None, selected_id: str | None = None,
+) -> ReplyReference:
     if (
         not reference.message
         or not any(a.kind in {"file", "onlinefile", "unknown"} for a in reference.attachments)
@@ -105,10 +135,10 @@ async def read_quote_files(
     ):
         return reference
     mid = reference.message.message_id
-    group = group_id_from_window_ref(envelope.window_ref)
+    group = group_id_from_window_ref(origin.window_ref)
     items = list(reference.attachments)
     candidates: dict[int, MessageAttachment] = {}
-    receiver = envelope.receiver_account_ref
+    receiver = origin.receiver_account_ref
     getter = getattr(connector, "fetch_quoted_file", None)
     check = getattr(connector, "recovery_header_matches", None)
     message = await _visible(session, mid, window)
@@ -137,9 +167,9 @@ async def read_quote_files(
         ref = row.platform_ref
         if (
             not receiver
-            or ref.get("instance") != envelope.connector_instance
+            or ref.get("instance") != origin.connector_instance
             or ref.get("receiver") != receiver
-            or getattr(connector, "instance_id", None) != envelope.connector_instance
+            or getattr(connector, "instance_id", None) != origin.connector_instance
         ):
             items[number - 1] = replace(item, read_state="channel_unavailable")
             continue
@@ -162,11 +192,16 @@ async def read_quote_files(
 
     if not group or not candidates or not callable(getter) or not callable(check):
         return replace(reference, attachments=tuple(items))
-    selected = await choose_quoted_files(
-        router, config, question,
-        tuple(QuotedFileCandidate(n, row.kind, row.display_name, row.size_bytes) for n, row in candidates.items()),
-        allow_implicit=sum(a.kind in {"file", "onlinefile"} for a in reference.attachments) == 1,
-    )
+    if selected_id is not None:
+        selected = frozenset(n for n, row in candidates.items() if row.id == selected_id)
+    elif config is not None:
+        selected = await choose_quoted_files(
+            router, config, question,
+            tuple(QuotedFileCandidate(n, row.kind, row.display_name, row.size_bytes) for n, row in candidates.items()),
+            allow_implicit=sum(a.kind in {"file", "onlinefile"} for a in reference.attachments) == 1,
+        )
+    else:
+        return replace(reference, attachments=tuple(items))
     deadline = asyncio.get_running_loop().time() + DEADLINE_SECONDS
     remaining_chars = MAX_CHARS
     for number, candidate in candidates.items():
@@ -192,7 +227,7 @@ async def read_quote_files(
             # Do not rely on pre-model checks for external I/O after a slow choice.
             if not await _visible(session, mid, window):
                 return replace(reference, message=None, attachments=())
-            if (ref.get("instance") != envelope.connector_instance
+            if (ref.get("instance") != origin.connector_instance
                     or ref.get("receiver") != receiver or not check(receiver)):
                 raise AttachmentReadError("channel_unavailable")
             preflight(row.display_name, row.size_bytes)

@@ -1574,7 +1574,7 @@ class OneBotV11Connector(ChannelConnector):
             receiver_account_ref=str(self._config.self_id or payload.get("self_id") or "") or None,
             reply_to=parsed.reply_to_message_id,
             media_refs=parsed.media_refs,
-            attachments=parsed.attachments,
+            attachments=parsed.attachments + (parsed.group_link_items() if is_group else []),
             mentions_actor=parsed.mentions_self,
         )
 
@@ -1707,7 +1707,7 @@ class OneBotV11Connector(ChannelConnector):
                     sender_role=envelope.sender_role or _group_role(member),
                 )
         forwards = []
-        if parsed.forward_ids and self._config.forward_parse_enabled:
+        if not is_group and parsed.forward_ids and self._config.forward_parse_enabled:
             forwards = await self._expand_forwards(parsed.forward_ids)
         if forwards or names:
             self_id = str(self._config.self_id or payload.get("self_id") or "").strip()

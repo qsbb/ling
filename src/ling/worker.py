@@ -2940,6 +2940,8 @@ async def _reply_in_group_window(  # noqa: ANN001
     result,
     runtime_snapshot=None,
     evidence: _GroupReplyEvidence | None = None,
+    qq_browse=None,
+    allow_delivery: bool = True,
 ) -> tuple[bool, str]:
     """把「决定回了」变成「真的发出去了」：生成 → 投递。
 
@@ -3015,7 +3017,7 @@ async def _reply_in_group_window(  # noqa: ANN001
         actor_id=settings.actor_id,
         persona_id=snapshot.persona,
         cancels=CancelRegistry(),
-        stage_reply_for_delivery=is_focused,
+        stage_reply_for_delivery=is_focused or not allow_delivery,
         # 群聊自动回复同样走记忆检索：没有这个读取器就只能用环境变量那套。
         secret_reader=_SECRET_CACHE.get,
     )
@@ -3028,6 +3030,7 @@ async def _reply_in_group_window(  # noqa: ANN001
         user_text=result.batch_text,
         focus_only=is_focused,
         current_message_platform_id=focus_platform_id,
+        **({"qq_browse": qq_browse} if qq_browse is not None else {}),
         **({"jargon_audience": result.jargon_audience} if getattr(result, "jargon_audience", None) else {}),
         config=effective,
         persona_id=snapshot.persona,
@@ -3087,6 +3090,10 @@ async def _reply_in_group_window(  # noqa: ANN001
                 logger.warning(
                     "群聊回应轮次 %s 失败（%s）：%s", turn.id, state, failure
                 )
+    if not allow_delivery:
+        if evidence is not None and evidence.status != "model_silence":
+            evidence.status, evidence.reason = "rule_skip", "group_reply_delivery_disabled"
+        return False, "本轮只查看，没有对外发送"
     if is_focused:
         if staged_reply is None:
             why = f"state={state}" + (f"，{failure}" if failure else "")
@@ -4039,20 +4046,52 @@ async def handle_attention_tick(payload: dict) -> None:
                     session=session, window_id=window_id, router=router, config=snapshot.config,
                     persona_id=snapshot.persona, readiness=readiness,
                 )
+            browse = None
+            if window is not None and window.channel == "onebot" and snapshot is not None and mode == "off":
+                from ling.kernel.qq_browse import QQBrowse
+
+                connector = await _connector_for_window(window)
+                identity = getattr(connector, "verified_recovery_receiver", None)
+                supports_tools = getattr(router, "native_tools_support", None)
+                if callable(identity) and callable(supports_tools) and supports_tools(snapshot.config, "dialogue.fast"):
+                    try:
+                        receiver = await identity()
+                        browse = QQBrowse.create(
+                            window, receiver, connector, router, snapshot.config,
+                            secret_box=SecretBox(settings), timezone=settings.user_timezone,
+                        )
+                    except Exception as exc:  # noqa: BLE001 - another live window must still be polled
+                        logger.info("QQ window view unavailable type=%s", type(exc).__name__)
             result = await scheduler.poll_window(
                 window_id, chooser=_chooser, recheck_interest=_recheck,
                 focused_chooser=selection, focused_readiness=readiness,
+                **({"browse_current": True} if browse is not None else {}),
             )
             can_send = bool(reply_delivery_enabled) and (not result.focused or mode == "on")
             delivery_evidence = _GroupReplyEvidence()
             watched_reaction = (getattr(result, "group_interest", None) or {}).get("decision") == "light_react"
-            was_selected = result.decision in {"replied", "speak_selected", "reaction_selected"} or watched_reaction
+            was_selected = result.decision in {
+                "replied", "speak_selected", "reaction_selected", "browse",
+            } or watched_reaction
             polls += 1
             calls += result.llm_calls
             baseline += result.baseline_calls
             failure = ""
             text_delivered: bool | None = None
-            if result.decision in {"replied", "speak_selected"}:
+            if result.decision == "browse" and browse is not None and window is not None:
+                try:
+                    delivered, failure = await _reply_in_group_window(
+                        session=session, config=config, window=window, result=result,
+                        runtime_snapshot=snapshot, evidence=delivery_evidence,
+                        qq_browse=browse, allow_delivery=can_send,
+                    )
+                    text_delivered = delivered
+                    replied += int(delivered)
+                except Exception as exc:  # noqa: BLE001 - this window must not interrupt other looks
+                    await session.rollback()
+                    logger.info("QQ window turn failed type=%s", type(exc).__name__)
+                    delivery_evidence.status = "generation_failed"
+            elif result.decision in {"replied", "speak_selected"}:
                 if not can_send:
                     # 默认路径：决策即止（不花生成调用）。`replied` 在这里
                     # 表示"她决定回"，与"真的发出去了"靠 reply_delivery_enabled
@@ -5063,7 +5102,7 @@ async def _stream_memory_extract(router: object, effective: object, prompt: str,
         if chunk.delta:
             chunks.append(chunk.delta)
         if outcome.error is not None:
-            raise RuntimeError(outcome.error.message)
+            raise RuntimeError(outcome.error.message) from outcome.error
     return "".join(chunks).strip()
 
 
