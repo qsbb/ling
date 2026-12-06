@@ -408,8 +408,8 @@ export function StickerCandidatePool({
           {filter === 'pending_review' ? (
             <p className="stk-pool__empty-hint">
               白名单群里反复出现的表情，识别后会出现在这里。
-              <button type="button" className="link-button" onClick={() => navigate('/settings/connectors')}>
-                去接入器设置采集
+              <button type="button" className="link-button" onClick={() => navigate('/extensions')}>
+                去扩展页设置采集
               </button>
             </p>
           ) : null}

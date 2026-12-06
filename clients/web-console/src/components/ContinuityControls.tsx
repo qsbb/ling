@@ -117,9 +117,9 @@ export function ContinuityControls({
             </label>
             <button type="submit" className="button button--small" disabled={busy || text.trim().length < 2}>添加边界</button>
           </form>
-          {data.preferences.length ? (
+          {(data.preferences ?? []).length ? (
             <ul className="life-list">
-              {data.preferences.map((item) => (
+              {(data.preferences ?? []).map((item) => (
                 <PreferenceRow key={item.id} item={item} busy={busy}
                   onSave={(state, value) => void run(() => api.editRelationshipPreference(item.id, state, value))} />
               ))}

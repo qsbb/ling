@@ -1,28 +1,4 @@
-/**
- * ⑤ 对话与主动性。表单本体在 PolicyForm，这里只给字段定义 + 语音设置面板。
- *
- * 三组参数：
- *
- * - **对话节奏**（`PolicyForm` 的数字字段）：群聊里说多少、什么时候主动找你、
- *   免打扰时段。免打扰用时间选择器——让人手填"1380 分钟"表示 23:00 是不可用的。
- * - **意愿档位**（`VoiceSettings`）：她愿不愿意开口说话。三档语义，不是概率。
- * - **音色**（`VoiceSettings`）：三家各管各的字段，MiMo 要上传参考音频。
- *
- * ## 为什么这一页自己再读一次 `/v1/settings/config`
- *
- * `PolicyForm` 只从 `dialogue` 段取**数字**（它的 `Values` 是 `Record<string, number>`），
- * `voice_willingness` 是枚举、`voice` 是对象，塞不进去。与其把 `PolicyForm` 的
- * 类型改成 `unknown` 的袋子（那样每个数字字段都要自己收敛类型），不如让面板
- * 自己拿一份结构化数据：
- *
- * - 两者读的是**同一个**端点，所以不会出现"数字来自 A、音色来自 B"的漂移；
- * - 保存仍只发**一次** `PUT /v1/settings/draft`——由 `PolicyForm` 发，`voice`
- *   与 `voice_willingness` 通过 `beforeSave` 那一刻的闭包并进去。
- *
- * 本次只读不改 `PolicyForm` 的接口之外的东西（它新增的是可选 props）。
- */
-import { useCallback, useEffect, useMemo, useRef, useState, type SetStateAction } from 'react';
-import { api } from '../api';
+import { useCallback, useMemo, useRef, useState, type SetStateAction } from 'react';
 import { explainError, type ExplainedError } from '../errors';
 import {
   blockingSaveReason,
@@ -34,7 +10,7 @@ import {
   type VoiceDraft,
   type VoiceField,
 } from '../voiceSettings';
-import type { VoiceWillingness } from '../types';
+import type { SettingsConfig, VoiceWillingness } from '../types';
 import { PolicyForm, fieldKeyWithinSection, type PolicyField } from './PolicyForm';
 import { ToolStatus } from './ToolStatus';
 import { VoiceSettings } from './VoiceSettings';
@@ -162,9 +138,8 @@ export function DialoguePage({ onBack, backLabel, embedded = false }: DialoguePa
     new Map(),
   );
 
-  const loadVoice = useCallback(async () => {
+  const handleConfigLoaded = useCallback((config: SettingsConfig) => {
     try {
-      const config = await api.settingsConfig();
       const dialogue = config.dialogue ?? {};
       setVoice({
         loaded: true,
@@ -174,14 +149,9 @@ export function DialoguePage({ onBack, backLabel, embedded = false }: DialoguePa
       });
       setFieldIssues(new Map());
     } catch (err) {
-      // 读不到就把话说出来，且**不假装默认值就是你存的值**。
       setVoice((current) => ({ ...current, loaded: true, error: explainError(err) }));
     }
   }, []);
-
-  useEffect(() => {
-    void loadVoice();
-  }, [loadVoice]);
 
   const setDraft = useCallback((next: SetStateAction<VoiceDraft>) => {
     setVoice((current) => ({
@@ -282,10 +252,9 @@ export function DialoguePage({ onBack, backLabel, embedded = false }: DialoguePa
       extraValues={extraDialogue}
       onDraftIssues={collectDraftIssues}
       onSaveError={collectErrorIssue}
+      onConfigLoaded={handleConfigLoaded}
       busy={uploading}
       sections={({ saving, issues }) => {
-        // 把 PolicyForm 收敛过的短名错误并进面板：`dialogue.voice.voice_id`
-        // 已经被 `fieldKeyWithinSection` 去掉 `dialogue.` → `voice.voice_id`。
         const merged = new Map<VoiceField | 'kind', string>();
         for (const [key, value] of [...issuesForPanel, ...issues]) {
           const short = fieldKeyWithinSection(key, 'voice');
@@ -300,18 +269,15 @@ export function DialoguePage({ onBack, backLabel, embedded = false }: DialoguePa
         if (voice.error) {
           return (
             <>
-            <ToolStatus />
-            <div className="banner banner--error" role="status">
-              <div>
-                <strong>没能读取语音设置</strong>
-                <div className="banner__detail">
-                  {voice.error.reason}。下面的音色是默认值，不是你之前存的那份。
+              <ToolStatus />
+              <div className="banner banner--error" role="status">
+                <div>
+                  <strong>没能读取语音设置</strong>
+                  <div className="banner__detail">
+                    {voice.error.reason}。下面的音色是默认值，不是你之前存的那份。
+                  </div>
                 </div>
               </div>
-              <button type="button" className="button button--small" onClick={() => void loadVoice()}>
-                重试
-              </button>
-            </div>
             </>
           );
         }

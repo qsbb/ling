@@ -1,15 +1,112 @@
-.life-calendar { display: grid; gap: 1rem; }
-.life-calendar__toolbar, .life-calendar__quick { display: flex; align-items: end; gap: .55rem; flex-wrap: wrap; }
-.life-calendar__grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: .25rem; }
-.life-calendar__weekday { font-size: .8rem; text-align: center; opacity: .75; }
-.life-calendar__grid button { display: grid; align-content: start; min-height: 3.4rem; text-align: left; gap: .15rem; padding: .3rem; }
-.life-calendar__grid button[aria-pressed="true"] { outline: 2px solid currentColor; outline-offset: -2px; }
-.life-calendar__grid small { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.life-calendar__conflict { text-decoration: underline wavy; }
-.life-calendar__form { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); gap: .6rem; }
-.life-calendar__quick label, .life-calendar__form label { display: grid; gap: .2rem; }
-.life-calendar li { margin-block: .35rem; }
-.life-calendar li button { margin-inline-start: .45em; }
+.life-calendar {
+  display: grid;
+  gap: 1.25rem;
+  color: var(--ink);
+}
+
+.life-calendar__toolbar,
+.life-calendar__quick {
+  display: flex;
+  align-items: end;
+  gap: 0.65rem;
+  flex-wrap: wrap;
+}
+
+.life-calendar__grid {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 0.35rem;
+}
+
+.life-calendar__weekday {
+  font-size: 0.8rem;
+  text-align: center;
+  color: var(--ink-faint);
+}
+
+.life-calendar__grid button {
+  display: grid;
+  align-content: start;
+  min-height: 3.6rem;
+  text-align: left;
+  gap: 0.2rem;
+  padding: 0.4rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--paper-raised);
+  color: var(--ink);
+}
+
+.life-calendar__grid button:hover {
+  background: var(--paper-hover);
+  border-color: var(--line-strong);
+}
+
+.life-calendar__grid button[aria-pressed='true'] {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  background: var(--accent-soft);
+}
+
+.life-calendar__grid small {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--ink-soft);
+}
+
+.life-calendar__conflict {
+  text-decoration: underline wavy;
+  color: var(--danger);
+}
+
+.life-calendar__form {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+  gap: 0.75rem;
+}
+
+.life-calendar__quick label,
+.life-calendar__form label {
+  display: grid;
+  gap: 0.3rem;
+  color: var(--ink-soft);
+  font-size: 0.85rem;
+}
+
+.life-calendar__toolbar button,
+.life-calendar__quick button,
+.life-calendar li button,
+.life-calendar > section > button {
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--paper-raised);
+  color: var(--ink);
+  padding: 0.35rem 0.75rem;
+}
+
+.life-calendar li {
+  margin-block: 0.45rem;
+}
+
+.life-calendar li button {
+  margin-inline-start: 0.5em;
+}
+
 @media (max-width: 580px) {
-  .life-calendar__grid button { min-height: 3rem; font-size: .8rem; }
+  .life-calendar__grid button {
+    min-height: 3rem;
+    font-size: 0.8rem;
+  }
+}
+
+:root[data-theme='dark'] .life-calendar__grid button {
+  background: var(--paper-raised);
+  border-color: var(--line);
+  color: var(--ink);
+}
+
+:root[data-theme='dark'] .life-calendar__grid button[aria-pressed='true'] {
+  background: var(--accent-soft);
+  outline-color: var(--accent);
 }
