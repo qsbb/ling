@@ -4072,6 +4072,8 @@ class OneBotRecoveryInput(Base):
     route_id: Mapped[str] = mapped_column(
         ForeignKey("onebot_recovery_routes.id", ondelete="RESTRICT")
     )
+    # NULL on pre-label receipts. Never infer these from the current receiver.
+    source_labels: Mapped[dict[str, str | None] | None] = mapped_column(JSON(none_as_null=True))
     # PostgreSQL permits multiple NULLs so unkeyed messages are honestly independent.
     platform_id: Mapped[str | None] = mapped_column(String(128))
     occurred_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

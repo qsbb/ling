@@ -192,7 +192,8 @@ async def test_bound_reverse_socket_opens_without_at_or_reply_and_keeps_silence(
     from fastapi import FastAPI
 
     from ling.infra.models import OneBotRecoveryInput
-    from tests.integration.test_onebot_recovery import RECEIVER, _bind, _message, _real_http
+    from tests.integration.test_onebot_fresh_fixture import _bind as bind_live
+    from tests.integration.test_onebot_recovery import RECEIVER, _message, _real_http
 
     env = logged_in
     await _bind_model(env, enabled=False)
@@ -222,13 +223,7 @@ async def test_bound_reverse_socket_opens_without_at_or_reply_and_keeps_silence(
         ), http=http)
         env.app.state.onebot_connector = connector
         env.app.state.settings = replace(env.app.state.settings, onebot_recovery_instances=frozenset({"default"}))
-        assert await _bind(env, 0) == 1
-        # The platform supplies whole-second timestamps. Make the synthetic
-        # live message unambiguously newer than the binding.
-        bound_second = int(time.time())
-        async with asyncio.timeout(1.1):
-            while int(time.time()) == bound_second:
-                await asyncio.sleep(.01)
+        assert await bind_live(env, 0) == 1
         opened = []
 
         async def open_original_file(**kwargs):
@@ -240,12 +235,12 @@ async def test_bound_reverse_socket_opens_without_at_or_reply_and_keeps_silence(
             host="127.0.0.1", port=0, token="offline", app=env.app, connector=connector,
             trusted_instance_key=("onebot", "default"),
         )
-        outcomes = []
+        outcomes: asyncio.Queue[dict | None] = asyncio.Queue()
         received = server.handle_raw
 
         async def observe(*args, **kwargs):
             outcome = await received(*args, **kwargs)
-            outcomes.append(outcome)
+            outcomes.put_nowait(outcome)
             return outcome
 
         monkeypatch.setattr(server, "handle_raw", observe)
@@ -259,12 +254,12 @@ async def test_bound_reverse_socket_opens_without_at_or_reply_and_keeps_silence(
                     **_message(21437, ""), "time": int(time.time()),
                     "message": [{"type": "file", "data": {"file": "live.md", "file_id": "fixture-ws"}}],
                 }))
-                async with asyncio.timeout(5):
-                    while not outcomes:
-                        await asyncio.sleep(.01)
+                # The socket must stay open until intake, the file tool and the second
+                # model step finish. This watchdog catches missing completion, not latency.
+                outcome = await asyncio.wait_for(outcomes.get(), timeout=30)
         finally:
             await server.stop()
-    assert outcomes[-1]["accepted"] and outcomes[-1]["decision"] == "silence", outcomes
+    assert outcome and outcome["accepted"] and outcome["decision"] == "silence", outcome
     assert len(opened) == 1 and opened[0]["file_id"] == "fixture-ws"
     assert "read-through-actual-bound-ws" in endpoint.requests[1]["messages"][-1]["content"]
     assert "get_login_info" in wire and "send_group_msg" not in wire

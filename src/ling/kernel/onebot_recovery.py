@@ -8,7 +8,10 @@ import json
 import logging
 from collections.abc import Mapping
 from datetime import timedelta
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    from ling.kernel.onebot_fresh_reply import BoundPeer
 
 from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
@@ -237,7 +240,8 @@ async def capture_receiver_epoch(actor_id: str, instance_id: str) -> int | None:
 
 async def receive(app: Any, connector: Any, instance_id: str, payload: dict,
                   envelope: InteractionEnvelope | RecallEvent, *, verified_transport: bool,
-                  connection_epoch: int | None = None, pilot: gp.Pilot | None = None) -> dict[str, Any]:
+                  connection_epoch: int | None = None, pilot: gp.Pilot | None = None,
+                  recovery_peer: BoundPeer | None = None) -> dict[str, Any]:
     """Persist a verified group message or recall: do not enqueue model/tool work."""
     if not verified_transport:
         return _result("rejected", reason="transport_unverified")
@@ -340,12 +344,45 @@ async def receive(app: Any, connector: Any, instance_id: str, payload: dict,
                 result = await gp.reserve(db, route, envelope, pilot, platform_id)
             else:
                 result = await _record(db, app, route, None, envelope, account, platform_id, plain)
-        # Only leaving session_scope successfully earns an ACK.
-        return result
     except Exception as exc:
         # No raw SQL parameters, provider error, sender, group or body in this log.
         logger.warning("OneBot recovery could not commit type=%s", type(exc).__name__)
         return _result("not_saved", reason="storage_unavailable")
+    # Receipt already committed. Never reach this fixture from projection/replay
+    # or in a production app, even if a test helper is accidentally installed.
+    if (settings.env == "test" and settings.test_mode and connection_epoch is not None
+            and isinstance(envelope, InteractionEnvelope)
+            and getattr(app.state, "_onebot_fresh_group_fixture", None) is not None):
+        from ling.kernel.onebot_fresh_fixture import after_fresh_receipt
+
+        await after_fresh_receipt(app, connector, instance_id, payload, envelope, account=account,
+                                  group=group, connection_epoch=connection_epoch, result=result)
+    # Recovery ACK and projection are separate from any fresh reply. Only
+    # the first live, committed receipt can offer the in-memory fresh text.
+    if (pilot is None and recovery_peer is not None and connection_epoch is not None
+            and isinstance(envelope, InteractionEnvelope) and sender and settings.onebot_fresh_mention_route):
+        from ling.kernel.onebot_fresh_reply import offer
+
+        offer(app, connector, recovery_peer, instance_id, account, group, connection_epoch,
+              payload, envelope, result)
+    return result
+
+
+
+def _source_labels(app: Any, route: OneBotRecoveryRoute, account: str, sender: str | None,
+                   platform_id: str | None) -> dict[str, str | None]:
+    # Called only after receive() has matched the connector proof to the locked binding.
+    # Namespace every identifier: an equal integer in two roles is not an identity link.
+    def tag(kind: str, *ids: str) -> str:
+        data = json.dumps([route.actor_id, route.instance_id, kind, account, *ids],
+                          ensure_ascii=True, separators=(",", ":")).encode()
+        return app.state.secret_box.onebot_source_label(data)
+
+    return {"platform": "onebot", "instance": route.instance_id,
+            "connected_account": tag("account"), "sender": tag("sender", sender) if sender else None,
+            "room": tag("room", route.group_id),
+            "platform_message": tag("message", route.group_id, platform_id) if platform_id else None}
+
 
 
 async def _record(db: AsyncSession, app: Any, route: OneBotRecoveryRoute,
@@ -374,6 +411,9 @@ async def _record(db: AsyncSession, app: Any, route: OneBotRecoveryRoute,
     # manufacture a match to legacy history when the source cannot be proven.
     row = OneBotRecoveryInput(
         id=new_id("qrecv"), route_id=route.id, platform_id=platform_id,
+        source_labels=_source_labels(app, route, account,
+                                     envelope.account_ref if isinstance(envelope, InteractionEnvelope) else None,
+                                     platform_id),
         occurred_at=envelope.occurred_at, received_at=utcnow(),
         status="withdrawn" if is_recall else "legacy_unconfirmed" if legacy else "saved",
         reason="platform_recall" if is_recall else "legacy_claim_unverified" if legacy else
@@ -473,7 +513,8 @@ async def _attach_projection(db: AsyncSession, settings: Settings, bound: OneBot
     row.message_id = message.id
     row.status = "projected"
     row.ciphertext = None
-    row.reason = "missing_platform_id" if row.platform_id is None else None
+    if row.platform_id is None:
+        row.reason = "missing_platform_id"
     window.message_count = int(window.message_count or 0) + 1
     window.last_message_at = row.received_at
     window.updated_at = utcnow()

@@ -309,8 +309,9 @@ def _current_version(url: str) -> str:
 @pytest.mark.parametrize("from_revision", [
     pytest.param("0113_inbound_diagnostics", id="official-0.1.10"),
     pytest.param("0117_attachment_display", id="already-on-attachment-schema"),
+    pytest.param("0118_merge_attach_labels", id="already-on-unified-schema"),
 ])
-def test_0117_release_upgrade_preserves_existing_qq_messages(from_revision: str) -> None:
+def test_unified_upgrade_preserves_existing_qq_messages(from_revision: str) -> None:
     with _temporary_database() as url:
         # Apply the real historical migration files, not a synthetic stamp.
         _run_alembic("upgrade", url, from_revision)
@@ -329,7 +330,7 @@ def test_0117_release_upgrade_preserves_existing_qq_messages(from_revision: str)
                     'completed', 'user_statement', 1, 'seen', now())
         """))
         message_sql = "SELECT id, text, sequence, attention_state, xmin::text FROM messages"
-        if from_revision == "0117_attachment_display":
+        if from_revision != "0113_inbound_diagnostics":
             asyncio.run(_execute(url, """
                 UPDATE messages SET attachment_display = '[文件] note.md' WHERE id = 'fixture_msg'
             """))
@@ -344,15 +345,16 @@ def test_0117_release_upgrade_preserves_existing_qq_messages(from_revision: str)
         version_row = asyncio.run(_fetch(url, "SELECT xmin::text FROM alembic_version"))
 
         _run_alembic("upgrade", url, "head")
-        assert _current_version(url) == "0117_attachment_display"
+        assert _current_version(url) == "0118_merge_attach_labels"
         assert asyncio.run(_fetch(url, message_sql)) == original_message
         assert asyncio.run(_fetch(url, "SELECT count(*) FROM onebot_recovery_receivers")) == [(0,)]
         files = asyncio.run(_fetch(url, "SELECT id, message_id, display_name FROM message_attachments"))
         displays = asyncio.run(_fetch(url, "SELECT attachment_display FROM messages"))
-        if from_revision == "0117_attachment_display":
+        if from_revision != "0113_inbound_diagnostics":
             assert files == [("fixture_file", "fixture_msg", "note.md")]
             assert displays == [("[文件] note.md",)]
-            assert asyncio.run(_fetch(url, "SELECT xmin::text FROM alembic_version")) == version_row
+            if from_revision == "0118_merge_attach_labels":
+                assert asyncio.run(_fetch(url, "SELECT xmin::text FROM alembic_version")) == version_row
         else:
             assert not files and displays == [(None,)]
 
