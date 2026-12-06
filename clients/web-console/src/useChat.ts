@@ -11,6 +11,7 @@ import { api, ApiError, serverNowMsFromResponse } from './api';
 import { explainError, type ExplainedError } from './errors';
 import {
   fetchVoiceMessages,
+  indexVoicesByMessage,
   refetchVoiceUrl,
   reportPlayback,
 } from './voiceMessages';
@@ -229,15 +230,10 @@ export interface ChatState {
   moveSession: (sessionId: string, anchorId: string, before: boolean) => Promise<void>;
   selectSession: (sessionId: string) => void;
   dismissNotice: () => void;
-  /** 她提议撤回、还没处理完的（挂在对应消息下面）。 */
   recallProposals: RecallProposalView[];
-  /** 撤回提议列表读不到（只影响卡片区，聊天照常）。 */
   recallProposalsUnavailable: boolean;
-  /** 语音消息（SP03）：`message_id → 可播放的语音`；缺省空 Map 表示没有语音。 */
   voices: Map<string, VoiceMessageView>;
-  /** 语音列表**没取到**（与"没有语音"是两件事，界面要提示）。 */
   voicesUnavailable: boolean;
-  /** 上报一次播放（本地立刻推进状态 + 后台累加）。 */
   noteVoicePlayed: (
     messageId: string,
     info: { positionMs?: number; completed?: boolean },
@@ -261,18 +257,7 @@ export interface ChatState {
  *
  * 导出它是为了让单测直接断言文案，而不是去点 DOM 猜。
  */
-export function describeDeferral(info: TurnDeferredData): string {
-  const applied = Math.round(Number(info.applied_seconds ?? 0));
-  const requested = Math.round(Number(info.requested_seconds ?? applied));
-  const human = formatDuration(applied);
-  if (info.clamped && requested > applied) {
-    return `她说等会儿再回（本来想等 ${formatDuration(requested)}，最长只能等 ${human}）`;
-  }
-  return `她说等会儿再回（大约 ${human} 后）`;
-}
-
-/** 秒 → 人话时长。60 秒以上说"X 分钟"，否则说"X 秒"。 */
-function formatDuration(seconds: number): string {
+function formatDeferralDuration(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds <= 0) return '一会儿';
   if (seconds >= 60) {
     const minutes = seconds / 60;
@@ -280,6 +265,16 @@ function formatDuration(seconds: number): string {
     return `${Number.isInteger(rounded) ? rounded : rounded.toFixed(1)} 分钟`;
   }
   return `${Math.round(seconds)} 秒`;
+}
+
+export function describeDeferral(info: TurnDeferredData): string {
+  const applied = Math.round(Number(info.applied_seconds ?? 0));
+  const requested = Math.round(Number(info.requested_seconds ?? applied));
+  const human = formatDeferralDuration(applied);
+  if (info.clamped && requested > applied) {
+    return `她说等会儿再回（本来想等 ${formatDeferralDuration(requested)}，最长只能等 ${human}）`;
+  }
+  return `她说等会儿再回（大约 ${human} 后）`;
 }
 
 /**
@@ -605,14 +600,8 @@ export function useChat(
     if (!sessionId) return;
     const { voices: list, failed } = await fetchVoiceMessages(sessionId);
     if (currentIdRef.current !== sessionId) return;
-    if (failed) {
-      setVoicesUnavailable(true);
-      return;
-    }
-    setVoicesUnavailable(false);
-    // 换成一个新 Map（而不是原地改）：MessageList 按引用比较，
-    // 原地改会让 React 认为"没变"。
-    setVoices(new Map(list.map((voice) => [voice.message_id, voice])));
+    setVoicesUnavailable(failed);
+    if (!failed) setVoices(indexVoicesByMessage(list));
   }, []);
 
   /**

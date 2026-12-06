@@ -1,21 +1,12 @@
 /**
- * 总览：登录后第一眼看到的页面。
- *
- * 这一页不是服务器监控大盘，而是「她此刻怎样」——在做什么、情绪如何、
- * 有没有想找我、最近记住了什么、渠道通不通。
- *
- * 三条设计上的硬要求：
- *
- * 1. **不把快照说成实时**。每块数据都带 `as_of`，界面上标"更新于"，
- *    而不是画个绿点写"实时"。
- * 2. **空数据和查询失败必须长得不一样**。前者是事实（她此刻没在做什么），
- *    后者是故障（读不到）。混在一起会让人对系统状态产生错误判断。
- * 3. **候选不等于已发送**。主动联系那块要同时给出"有几条候选""能不能发
- *    "和"为什么不能发"，不能只显示一句"她想找你"。
+ * 总览：登录后「她此刻怎样」的全局快照。
+ * 每块标注采集时刻 as_of，区分 empty 与 unavailable，候选不等于已发送。
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api';
 import { explainError, type ExplainedError } from '../errors';
+import { formatClock, formatDayTime, isToday } from '../format';
+import { EMOTION_LABELS, ORIGIN_LABELS as ORIGIN_LABEL } from '../shared/labels';
 import type {
   DashboardPayload,
   DashboardSection,
@@ -28,11 +19,14 @@ import type {
 import { AlertIcon, RefreshIcon } from './Icons';
 import '../life-overview.css';
 
+export { formatClock, formatDayTime, isToday };
+
 interface DashboardPageProps {
-  /** 「详细」入口：生活页（`/life`）。 */
   onOpenNow: () => void;
   onOpenChat: () => void;
   onOpenSettings: () => void;
+  onOpenRelationships?: () => void;
+  onOpenModel?: () => void;
   cache?: DashboardCache;
 }
 
@@ -57,38 +51,12 @@ const PLAN_LEVEL_LABEL: Record<string, string> = {
   soft: '随口提的',
 };
 
-const ORIGIN_LABEL: Record<string, string> = {
-  simulated: '模拟',
-  user_statement: '你说的',
-  external_observation: '观察到的',
-  verified_source: '查到的',
-  tool_receipt: '有回执',
-  model_inference: '推测',
-};
-
-/**
- * 情绪的中文映射（后端 `EMOTIONS` 是闭集：calm/warm/tired/curious/uneasy/content）。
- *
- * 原来这里直接 `String(d.emotion)`，界面上就成了「calm 强度 0%」——
- * 同一页里状态、可用性、来源都有中文表，只有情绪漏了。
- */
-const EMOTION_LABEL: Record<string, string> = {
-  calm: '平静',
-  warm: '温暖',
-  tired: '疲惫',
-  curious: '好奇',
-  uneasy: '不安',
-  content: '满足',
-};
-
-/** 认不出来的情绪值原样显示，不吞、不瞎翻译成"未知"。 */
 export function emotionLabel(value: unknown): string {
   const raw = String(value ?? '').trim();
   if (!raw) return '未知';
-  return EMOTION_LABEL[raw] ?? raw;
+  return EMOTION_LABELS[raw] ?? raw;
 }
 
-/** 计划的 state（后端 `PLAN_STATES`：planned/active/done/cancelled/skipped）。 */
 const PLAN_STATE_LABEL: Record<string, string> = {
   planned: '计划中',
   active: '进行中',
@@ -126,56 +94,8 @@ export function planStateLabel(value: unknown): string {
   return PLAN_STATE_LABEL[raw] ?? raw;
 }
 
-function pad2(value: number): string {
-  return String(value).padStart(2, '0');
-}
-
-function parseDate(iso: string | null | undefined): Date | null {
-  if (!iso) return null;
-  const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? null : d;
-}
-
-export function formatClock(iso: string | null | undefined): string {
-  const d = parseDate(iso);
-  if (!d) return '';
-  return d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
-}
-
-/**
- * 「月-日 时:分」（本地时区）。
- *
- * 原来的「今天的安排」只渲染 `HH:mm`，于是 10-30 的两条日程在 10-31 的
- * 首屏上看上去就是今天的 15:00 / 20:00。日期必须一起显示，标题写着
- * "今天"的卡片才不会被昨天的数据冒充。
- */
-export function formatDayTime(iso: string | null | undefined): string {
-  const d = parseDate(iso);
-  if (!d) return '';
-  return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
-}
-
-/** 这个时间戳是不是"今天"（按浏览器本地时区判断，和用户看到的一致）。 */
-export function isToday(iso: string | null | undefined, now: Date = new Date()): boolean {
-  const d = parseDate(iso);
-  if (!d) return false;
-  return (
-    d.getFullYear() === now.getFullYear() &&
-    d.getMonth() === now.getMonth() &&
-    d.getDate() === now.getDate()
-  );
-}
-
-/**
- * 卡片在 12 列网格里占几列。
- *
- * 3 列只给「一个短值 + 一句解释」的小卡（可用性/情绪）：再放列表就会每行
- * 只剩两三个字。长列表一律 6 列起。窄屏怎么塌陷由 `dashboard.css` 统一处理，
- * 组件不按视口做判断。
- */
 export type CardSpan = 3 | 6 | 12;
 
-/** 卡片里最多先给几行，剩下的交给原页面的详情入口（§5：不超过 3 行）。 */
 export const CARD_LIST_PREVIEW = 3;
 
 export interface CardProps {
@@ -829,6 +749,8 @@ export function DashboardBody({
   onOpenNow,
   onOpenChat,
   onOpenSettings,
+  onOpenRelationships,
+  onOpenModel,
   onRetry,
   loadingDetails = false,
 }: {
@@ -836,6 +758,8 @@ export function DashboardBody({
   onOpenNow: () => void;
   onOpenChat: () => void;
   onOpenSettings: () => void;
+  onOpenRelationships?: () => void;
+  onOpenModel?: () => void;
   onRetry: () => void;
   loadingDetails?: boolean;
 }) {
@@ -852,7 +776,7 @@ export function DashboardBody({
       {needsModel ? (
         <div className="dash-jump" role="status">
           <span>尚未绑定对话模型，聊天可能无法回复。</span>
-          <button type="button" className="dash__refresh" onClick={onOpenSettings}>去设置</button>
+          <button type="button" className="dash__refresh" onClick={onOpenModel ?? onOpenSettings}>去配置模型</button>
         </div>
       ) : null}
       <div className="dash-board__main">
@@ -860,7 +784,7 @@ export function DashboardBody({
       <DashboardZone id="now" title="她现在怎样" />
       <div className="dash-board__actions">
         <button type="button" className="button" onClick={onOpenChat}>去聊天</button>
-        <button type="button" className="dash__refresh" onClick={onOpenNow}>查看生活</button>
+        <button type="button" className="dash__refresh" onClick={onOpenNow}>查看世界</button>
       </div>
       <Card
         title="此刻"
@@ -1091,7 +1015,7 @@ export function DashboardBody({
         span={12}
         section={s.relationship} loading={loadingDetails}
         onRetry={onRetry}
-        action={{ label: '设置', onClick: onOpenSettings }}
+        action={{ label: '查看关系', onClick: onOpenRelationships ?? onOpenSettings }}
       >
         {(d) => (
           <>
@@ -1163,7 +1087,14 @@ export interface DashboardCache {
   current: DashboardSnapshot | null;
 }
 
-export function DashboardPage({ onOpenNow, onOpenChat, onOpenSettings, cache }: DashboardPageProps) {
+export function DashboardPage({
+  onOpenNow,
+  onOpenChat,
+  onOpenSettings,
+  onOpenRelationships,
+  onOpenModel,
+  cache,
+}: DashboardPageProps) {
   const [data, setData] = useState<DashboardPayload | null>(() => {
     const snapshot = cache?.current;
     return snapshot && Date.now() - snapshot.cachedAt <= DASHBOARD_CACHE_TTL_MS
@@ -1329,6 +1260,8 @@ export function DashboardPage({ onOpenNow, onOpenChat, onOpenSettings, cache }: 
         onOpenNow={onOpenNow}
         onOpenChat={onOpenChat}
         onOpenSettings={onOpenSettings}
+        onOpenRelationships={onOpenRelationships}
+        onOpenModel={onOpenModel}
         onRetry={reload}
       />
 

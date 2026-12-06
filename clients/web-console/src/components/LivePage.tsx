@@ -324,7 +324,7 @@ export function LivePage({ current, statusError, refresh, onGo, onStop }: LivePa
             onClick={() => { setSettingsId(connectorId ?? ''); setSettingsOpen(true); }}>
             <SettingsIcon /> 直播间设置
           </button>
-          <button type="button" className="button button--small" onClick={() => onGo('/settings/connectors')}>接入设置</button>
+          <button type="button" className="button button--small" onClick={() => onGo('/extensions')}>接入设置</button>
         </div>
       </header>
       {statusError || loadError || actionError ? <p className="live-error" role="alert">{actionError || statusError || loadError}</p> : null}

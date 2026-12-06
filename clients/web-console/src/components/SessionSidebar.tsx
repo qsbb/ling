@@ -246,9 +246,6 @@ interface SessionSidebarProps {
   onRename: (sessionId: string, title: string) => Promise<boolean>;
   onPin: (sessionId: string, pinned: boolean) => Promise<void>;
   onMove: (sessionId: string, anchorId: string, before: boolean) => Promise<void>;
-  onNavigateSettings?: () => void;
-  onNavigatePersona?: () => void;
-  onLogout?: () => void;
 }
 
 /** 菜单在同一时刻只能开一个：开着 A 点 B 是"换到 B"，不是两个都开。 */
@@ -579,13 +576,6 @@ export function SessionSidebar({
             })
           )}
         </nav>
-
-        <div className="sidebar__footer">
-          <div className="sidebar__user">
-            <span className="sidebar__user-name">{user.display_name || user.username}</span>
-            <span className="sidebar__user-role">{user.role}</span>
-          </div>
-        </div>
       </aside>
     </div>
   );

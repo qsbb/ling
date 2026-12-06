@@ -92,7 +92,7 @@
   gap: 10px;
   padding: 14px 16px 12px;
   border-bottom: 1px solid var(--line);
-  background: rgba(248, 245, 239, 0.7);
+  background: color-mix(in srgb, var(--paper) 88%, transparent);
 }
 
 .prompt-drawer__head-text {
@@ -127,7 +127,7 @@
   padding: 0;
   border: 1px solid var(--line);
   border-radius: 9px;
-  background: rgba(255, 255, 255, 0.6);
+  background: var(--paper-raised);
   color: var(--ink-soft);
   font-size: 18px;
   line-height: 1;
@@ -197,7 +197,7 @@
 .prompt-drawer__truncated {
   margin: 0 0 12px;
   padding: 7px 10px;
-  border: 1px solid #ecd9b4;
+  border: 1px solid color-mix(in srgb, var(--warn) 38%, transparent);
   border-radius: 9px;
   background: var(--warn-soft);
   color: var(--warn);
@@ -210,7 +210,7 @@
   padding: 10px 12px 8px;
   border: 1px solid var(--line);
   border-radius: 12px;
-  background: #fffdf8;
+  background: var(--paper);
 }
 
 .prompt-drawer__section-head {
@@ -242,7 +242,7 @@
 .prompt-drawer__item {
   margin: 0;
   padding: 4px 0;
-  border-top: 1px solid rgba(227, 219, 205, 0.55);
+  border-top: 1px solid var(--line);
   font-size: 12.5px;
   line-height: 1.7;
   color: var(--ink-soft);
@@ -277,7 +277,7 @@
   padding: 3px 9px;
   border: 1px solid var(--line);
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.4);
+  background: var(--paper-raised);
   color: var(--ink-soft);
   font-size: 11px;
   line-height: 1.5;
@@ -285,7 +285,7 @@
 
 .prompt-drawer__more:hover {
   border-color: var(--line-strong);
-  background: #fff;
+  background: var(--paper-hover);
 }
 
 .prompt-drawer__notice {
@@ -298,7 +298,7 @@
 
 .prompt-drawer__notice--error {
   border-style: solid;
-  border-color: #eccfc8;
+  border-color: color-mix(in srgb, var(--danger) 35%, transparent);
   background: var(--danger-soft);
 }
 

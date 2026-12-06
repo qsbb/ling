@@ -189,3 +189,19 @@
 @media (max-width: 375px) {
   .live-header__stop > span { display: none; }
 }
+
+:root[data-theme="dark"] .live-state,
+:root[data-theme="dark"] .live-header,
+:root[data-theme="dark"] .live-dialog {
+  background: var(--paper-raised);
+}
+
+:root[data-theme="dark"] .live-dialog::backdrop {
+  background: rgb(0 0 0 / 60%);
+}
+
+:root[data-theme="dark"] .live-page :is(input:not([type="checkbox"], [type="radio"]), select) {
+  background: var(--paper-sunken);
+  color: var(--ink);
+  border-color: var(--line-strong);
+}

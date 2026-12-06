@@ -7,6 +7,7 @@
   --paper-raised: #fbf9f4;
   --paper-elevated: #fcfaf6;
   --paper-sunken: #efe9de;
+  --paper-hover: #f3eee4;
   --ink: #26221d;
   --ink-soft: #5d564c;
   --ink-faint: #8b8274;
@@ -16,6 +17,7 @@
   --accent: #6a7258;
   --accent-hover: #5b634a;
   --accent-soft: #e7e6d6;
+  --accent-ink: #fcfaf6;
   --user-bubble: #e9dfcd;
   --actor-bubble: #fcfaf6;
   --danger: #9d453a;
@@ -29,6 +31,9 @@
   --radius-lg: 18px;
   --radius-md: 12px;
   --radius-sm: 8px;
+  --page-width-narrow: 780px;
+  --page-width-standard: 1040px;
+  --page-width-wide: 1240px;
   --font-ui: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Hiragino Sans GB',
     'Noto Sans CJK SC', 'Source Han Sans SC', 'Microsoft YaHei', sans-serif;
   --font-serif: 'Songti SC', 'STSong', 'Noto Serif CJK SC', ui-serif, Georgia, serif;
@@ -152,12 +157,6 @@ button {
   flex: 1;
 }
 
-.app-header__nav {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-
 .header-link {
   display: inline-flex;
   align-items: center;
@@ -172,11 +171,6 @@ button {
 
 .header-link:hover {
   background: rgba(0, 0, 0, 0.045);
-  color: var(--ink);
-}
-
-.header-link--active {
-  background: rgba(106, 114, 88, 0.12);
   color: var(--ink);
 }
 
@@ -254,11 +248,34 @@ button {
 .button--primary {
   background: var(--ink);
   border-color: var(--ink);
-  color: #faf6ee;
+  color: var(--paper-elevated);
 }
 
 .button--primary:hover:not(:disabled) {
   background: #39332c;
+}
+
+.button--ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--ink-soft);
+}
+
+.button--ghost:hover:not(:disabled) {
+  background: var(--paper-hover);
+  border-color: transparent;
+  color: var(--ink);
+}
+
+.button--danger {
+  background: var(--danger-soft);
+  border-color: color-mix(in srgb, var(--danger) 30%, transparent);
+  color: var(--danger);
+}
+
+.button--danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 16%, transparent);
+  border-color: color-mix(in srgb, var(--danger) 48%, transparent);
 }
 
 .button--small {
@@ -730,18 +747,6 @@ button {
   color: var(--ink-faint);
 }
 
-.session__edit-button {
-  width: 30px;
-  opacity: 0;
-  transition: opacity 0.15s ease;
-}
-
-.session:hover .session__edit-button,
-.session:focus-within .session__edit-button,
-.session--active .session__edit-button {
-  opacity: 1;
-}
-
 .session__edit {
   display: flex;
   gap: 5px;
@@ -788,29 +793,6 @@ button {
   padding: 0 7px;
 }
 
-.sidebar__nav {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 2px;
-}
-
-.sidebar__nav-item {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  border: 0;
-  background: transparent;
-  color: var(--ink-faint);
-  font-size: 12px;
-  padding: 5px 7px;
-  border-radius: 7px;
-}
-
-.sidebar__nav-item:hover {
-  background: rgba(0, 0, 0, 0.045);
-  color: var(--ink);
-}
-
 /* ------------------------------------------------------------ 聊天主区 */
 
 .chat-main {
@@ -830,10 +812,6 @@ button {
   border-bottom: 1px solid var(--line);
   background: rgba(248, 245, 239, 0.6);
   min-height: 58px;
-}
-
-.chat-titlebar__menu {
-  display: none;
 }
 
 .chat-titlebar__titles {
@@ -1108,19 +1086,10 @@ button {
   max-width: min(560px, 86%);
 }
 
-/* 别人的正文占满剩余宽度（头像已在左侧），气泡本身仍按内容收缩。 */
 .message--inbound .message__body {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-}
-
-.message__author {
-  font-family: var(--font-serif);
-  font-size: 12.5px;
-  letter-spacing: 0.08em;
-  color: var(--ink-faint);
-  margin: 0 0 4px 3px;
 }
 
 .message__bubble {
@@ -1231,21 +1200,8 @@ button {
   color: var(--ink-faint);
 }
 
-/* 她的话在右，状态/时间也贴右；别人的贴左（默认）。 */
 .message__meta--own {
   justify-content: flex-end;
-}
-
-/* 她选择不回时的理由。
-   刻意用柔和的中性色、不用错误红：这不是错误，是她的选择。
-   但也不能做得太隐蔽——用户需要知道"她看到了，只是没回"。 */
-.message__silence {
-  margin: 0.35rem 0 0;
-  padding-left: 0.1rem;
-  font-size: 0.75rem;
-  line-height: 1.5;
-  color: var(--muted, #8a8a8a);
-  font-style: italic;
 }
 
 .state {
@@ -1275,15 +1231,6 @@ button {
   border-radius: 50%;
   background: currentColor;
   animation: pulse 1.3s ease-in-out infinite;
-}
-
-.message__model {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 10.5px;
-  color: var(--ink-faint);
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  padding: 0 7px;
 }
 
 .message__attempt {
@@ -1552,10 +1499,143 @@ button {
   box-sizing: border-box;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 24px max(32px, calc((100% - 980px) / 2)) 72px;
+  padding: 28px max(32px, calc((100% - 980px) / 2)) 72px;
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: 20px;
+}
+
+.page--narrow {
+  padding: 36px max(24px, calc((100% - var(--page-width-narrow)) / 2)) 72px;
+  gap: 24px;
+}
+
+.page--standard {
+  padding: 28px max(24px, calc((100% - var(--page-width-standard)) / 2)) 64px;
+  gap: 22px;
+}
+
+.page--wide {
+  padding: 24px max(24px, calc((100% - var(--page-width-wide)) / 2)) 56px;
+  gap: 20px;
+}
+
+.state-box {
+  max-width: 560px;
+  margin: 48px auto;
+  padding: 28px 32px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--line-hairline);
+  background: var(--paper-elevated);
+  box-shadow: var(--shadow-card);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.card {
+  background: var(--paper-elevated);
+  border: 1px solid var(--line-hairline);
+  border-radius: var(--radius-lg);
+  padding: 22px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  box-shadow: var(--shadow-card);
+}
+
+.card__title {
+  margin: 0;
+  font-family: var(--font-serif);
+  font-size: 16px;
+  font-weight: 500;
+  letter-spacing: 0.03em;
+  color: var(--ink);
+}
+
+.card__hint {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--ink-faint);
+}
+
+.form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.field__error {
+  margin: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--danger);
+}
+
+.field__ok {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--ok);
+}
+
+.domain-tabs {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--paper-raised);
+  align-self: flex-start;
+  max-width: 100%;
+}
+
+.domain-tabs--sub {
+  padding: 2px;
+  border-radius: 10px;
+  background: var(--paper-sunken);
+}
+
+.domain-tab {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-soft);
+  font-size: 13.5px;
+  padding: 7px 14px;
+  border-radius: 9px;
+  min-height: 36px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.domain-tabs--sub .domain-tab {
+  font-size: 12.5px;
+  padding: 5px 12px;
+  min-height: 32px;
+  border-radius: 8px;
+}
+
+.domain-tab:hover {
+  background: var(--paper-hover);
+  color: var(--ink);
+}
+
+.domain-tab--active {
+  background: var(--paper-elevated);
+  border-color: var(--line-strong);
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.domain-tabpanel > .page {
+  padding: 0;
+  overflow: visible;
+  flex: none;
 }
 
 .page__loading {
@@ -2027,24 +2107,15 @@ button {
     display: inline-flex;
   }
 
-  .chat-titlebar__menu {
-    display: inline-flex;
-  }
-
-  .session__edit-button {
-    opacity: 1;
-  }
-
-  .app-header__nav {
-    display: none;
-  }
-
   .app-header__user {
     display: none;
   }
 
-  .page {
-    padding: 20px 20px 64px;
+  .page,
+  .page--narrow,
+  .page--standard,
+  .page--wide {
+    padding: 20px 18px 64px;
   }
 
   .page__head {
@@ -2164,80 +2235,11 @@ button {
   }
 }
 
-/* ---------------------------------------------------------------- 设置中心 */
-
 .page__hint {
   margin: 0 0 18px;
-  color: var(--muted, #6b7280);
+  color: var(--ink-faint);
   font-size: 13px;
   line-height: 1.7;
-}
-
-.settings-hub {
-  display: grid;
-  gap: 12px;
-  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
-}
-
-.settings-hub__card {
-  display: flex;
-  gap: 14px;
-  align-items: flex-start;
-  padding: 16px 18px;
-  text-align: left;
-  background: var(--surface, #fff);
-  border: 1px solid var(--border, #e5e7eb);
-  border-radius: 10px;
-  cursor: pointer;
-  transition: border-color 120ms ease, transform 120ms ease;
-}
-
-.settings-hub__card:hover {
-  border-color: var(--accent, #3b82f6);
-  transform: translateY(-1px);
-}
-
-.settings-hub__index {
-  flex: 0 0 26px;
-  height: 26px;
-  display: grid;
-  place-items: center;
-  border-radius: 50%;
-  background: var(--accent-soft, #eff6ff);
-  color: var(--accent, #3b82f6);
-  font-size: 12px;
-  font-weight: 600;
-}
-
-.settings-hub__body {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  min-width: 0;
-}
-
-.settings-hub__label {
-  font-size: 15px;
-  font-weight: 600;
-}
-
-.settings-hub__verb {
-  color: var(--muted, #6b7280);
-  font-size: 12px;
-}
-
-.settings-hub__groups {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 2px;
-}
-
-.settings-hub__pending {
-  margin-top: 22px;
-  padding-top: 14px;
-  border-top: 1px dashed var(--border, #e5e7eb);
-  font-size: 12px;
 }
 
 /* ---------------------------------------------------------------- 关于与版本 */
@@ -2336,14 +2338,14 @@ button {
   color: var(--ok);
 }
 
-.update-progress {
+.update-progress--bar {
   height: 4px;
   border-radius: 999px;
   background: var(--paper-sunken);
   overflow: hidden;
 }
 
-.update-progress span {
+.update-progress--bar span {
   display: block;
   height: 100%;
   border-radius: inherit;
@@ -2462,69 +2464,6 @@ button {
   }
 }
 
-/* ---------------------------------------------------------------- 授权列表 */
-
-.consent-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: grid;
-  gap: 10px;
-}
-
-.consent-list__item {
-  display: flex;
-  gap: 16px;
-  align-items: center;
-  justify-content: space-between;
-  padding: 14px 16px;
-  background: var(--surface, #fff);
-  border: 1px solid var(--border, #e5e7eb);
-  border-radius: 10px;
-}
-
-.consent-list__body {
-  min-width: 0;
-}
-
-.consent-list__title {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 14px;
-  font-weight: 600;
-}
-
-.consent-list__hint {
-  margin-top: 4px;
-  color: var(--muted, #6b7280);
-  font-size: 12px;
-  line-height: 1.6;
-}
-
-.consent-list__meta {
-  margin-top: 6px;
-  color: var(--muted, #9ca3af);
-  font-size: 11px;
-}
-
-.consent-list__meta code {
-  background: var(--accent-soft, #eff6ff);
-  padding: 1px 4px;
-  border-radius: 4px;
-}
-
-@media (max-width: 640px) {
-  .settings-hub {
-    grid-template-columns: 1fr;
-  }
-
-  .consent-list__item {
-    flex-direction: column;
-    align-items: stretch;
-  }
-}
-
 /* ---------------------------------------------------------------- 记忆策略 */
 
 .memory-form {
@@ -2535,10 +2474,10 @@ button {
 
 .memory-form__row {
   display: block;
-  padding: 14px 16px;
-  background: var(--surface, #fff);
-  border: 1px solid var(--border, #e5e7eb);
-  border-radius: 10px;
+  padding: 16px 18px;
+  background: var(--paper-elevated);
+  border: 1px solid var(--line);
+  border-radius: 12px;
 }
 
 .memory-form__head {
@@ -2556,8 +2495,9 @@ button {
 .memory-form__input {
   width: 120px;
   padding: 6px 10px;
-  border: 1px solid var(--border, #e5e7eb);
+  border: 1px solid var(--line-strong);
   border-radius: 8px;
+  background: var(--paper-raised);
   font-size: 14px;
   text-align: right;
 }
@@ -2565,7 +2505,7 @@ button {
 .memory-form__hint {
   display: block;
   margin-top: 6px;
-  color: var(--muted, #6b7280);
+  color: var(--ink-faint);
   font-size: 12px;
   line-height: 1.6;
 }
@@ -2576,42 +2516,14 @@ button {
   margin-top: 6px;
 }
 
-/* ---------------------------------------------------------------- 生活页 */
-
-.life-now {
-  padding: 18px 20px;
-  margin-bottom: 8px;
-  background: var(--surface, #fff);
-  border: 1px solid var(--border, #e5e7eb);
-  border-radius: 12px;
-}
-
-.life-now__title {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  font-size: 18px;
-  font-weight: 600;
-}
-
-.life-now__meta {
-  margin-top: 6px;
-  color: var(--muted, #6b7280);
-  font-size: 12px;
-}
+/* ---------------------------------------------------------------- 生活/世界列表 */
 
 .life-section {
   margin: 26px 0 8px;
   font-size: 14px;
   font-weight: 600;
-  color: var(--muted, #6b7280);
+  color: var(--ink-soft);
   letter-spacing: 0.04em;
-}
-
-.life-gate {
-  display: block;
-  margin-top: 4px;
-  color: var(--muted, #9ca3af);
 }
 
 .life-list {
@@ -2628,8 +2540,8 @@ button {
   align-items: baseline;
   justify-content: space-between;
   padding: 11px 14px;
-  background: var(--surface, #fff);
-  border: 1px solid var(--border, #e5e7eb);
+  background: var(--paper-elevated);
+  border: 1px solid var(--line);
   border-radius: 9px;
 }
 
@@ -2639,13 +2551,13 @@ button {
 }
 
 .life-list__note {
-  color: var(--muted, #6b7280);
+  color: var(--ink-faint);
   font-size: 12px;
 }
 
 .life-list__meta {
   flex: 0 0 auto;
-  color: var(--muted, #9ca3af);
+  color: var(--ink-faint);
   font-size: 12px;
 }
 
@@ -2669,9 +2581,9 @@ button {
   min-width: 0;
   overflow-wrap: anywhere;
   padding: 12px 14px;
-  border: 1px solid var(--border, #e5e7eb);
+  border: 1px solid var(--line);
   border-radius: 9px;
-  background: var(--surface, #fff);
+  background: var(--paper-elevated);
   font-size: 13px;
 }
 
@@ -2683,7 +2595,7 @@ button {
 }
 
 .proactive-history__heading time {
-  color: var(--muted, #6b7280);
+  color: var(--ink-faint);
 }
 
 .proactive-history__item p {
@@ -2693,7 +2605,8 @@ button {
 .life-foot {
   margin-top: 26px;
   padding-top: 14px;
-  border-top: 1px dashed var(--border, #e5e7eb);
+  border-top: 1px dashed var(--line);
+  text-wrap: pretty;
 }
 
 .link-button {
@@ -2746,34 +2659,8 @@ button {
 }
 
 
-/* 图片上传：文件输入隐藏，用回形针按钮触发。 */
 .composer__file {
   display: none;
-}
-
-.composer__attach-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 2rem;
-  height: 2rem;
-  padding: 0;
-  border: none;
-  border-radius: 0.5rem;
-  background: transparent;
-  color: inherit;
-  opacity: 0.65;
-  cursor: pointer;
-}
-
-.composer__attach-btn:hover:not(:disabled) {
-  opacity: 1;
-  background: rgba(0, 0, 0, 0.05);
-}
-
-.composer__attach-btn:disabled {
-  opacity: 0.3;
-  cursor: not-allowed;
 }
 
 .composer__attach {
@@ -2808,22 +2695,18 @@ button {
   opacity: 1;
 }
 
-.composer__attach-note {
-  color: var(--muted, #8a8a8a);
-}
-
 .composer__attach-error {
-  color: #b3261e;
+  color: var(--danger);
 }
 
 /* ---------------------------------------------------------------- 多用户与账号 */
 
 .account-card {
-  border: 1px solid var(--border);
+  border: 1px solid var(--line);
   border-radius: 10px;
   padding: 12px 14px;
   margin-bottom: 10px;
-  background: var(--surface);
+  background: var(--paper-raised);
 }
 
 .account-card__head {
@@ -2949,36 +2832,12 @@ button {
   font-size: 13px;
 }
 
-.banner--ok {
-  border-color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 10%, transparent);
-  padding: 10px 12px;
-  border-radius: 8px;
-  margin: 10px 0;
-}
-
 /* ------------------------------------------------------------ 总览（仪表盘） */
 
-/*
- * 总览用满主区宽度（不再限 1200 居中）。
- *
- * 实测：1440 视口下主区只有 1148px，而 1200 的上限让它"看起来居中、实际贴左"，
- * 右边留一条空带；窄一点的桌面（1100–1200）反而被这层限宽挤到只剩 860–960，
- * 4 个区块要竖着堆。全宽之后每个断点的列宽都实打实给到内容。
- *
- * 行宽由卡片自己把关：一列卡最多 3 行、一行一个字条，不会出现"一行字横跨
- * 整个屏幕"的读不下去。
- */
 .dash {
   width: 100%;
 }
 
-/*
- * 页头：左「总览 + 一句说明」，右「更新时间 + 刷新」。
- *
- * 窄屏改成纵向堆叠（见 dashboard.css 的 560px 断点）：两段挤在一行时，
- * 更新时间与刷新按钮会把标题挤到换行。
- */
 .dash__head {
   display: flex;
   align-items: flex-start;
@@ -2993,16 +2852,17 @@ button {
 
 .dash__title {
   margin: 0;
-  font-size: 20px;
-  font-weight: 600;
+  font-family: var(--font-serif);
+  font-size: 24px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
 }
 
-/* 页头副标题：告诉人这页从上往下该按什么顺序读，而不是再复述一遍状态。 */
 .dash__subtitle {
-  margin: 2px 0 0;
+  margin: 4px 0 0;
   font-size: 12.5px;
   line-height: 1.6;
-  color: var(--muted, #6b7280);
+  color: var(--ink-faint);
 }
 
 .dash__meta {
@@ -3010,14 +2870,10 @@ button {
   align-items: center;
   gap: 12px;
   font-size: 12px;
-  color: var(--muted, #6b7280);
+  color: var(--ink-faint);
   flex: none;
 }
 
-/*
- * 后台刷新失败：旧卡片留着，但必须明说"这不是刚读到的"。
- * 用警示色而不是错误红——数据还在，只是没更新上。
- */
 .dash__stale {
   color: var(--warn);
   font-size: 11.5px;
@@ -3056,47 +2912,17 @@ button {
   background: rgba(127, 127, 127, 0.12);
 }
 
-/*
- * 12 列网格：卡片按「3 / 6 / 12」占列（`CardSpan`），区块标题占整行。
- *
- * `container-type: inline-size`：卡片多宽由视口决定（左导航在 ≤900 会收起、
- * `.page` 的内边距也随断点变），固定列数在 941–1200 这段会把两张 6 列卡挤成
- * 340px。改成按网格自身宽度查询后，规则与"这行还能不能放下两张卡"直接对应
- * （见 dashboard.css 的两条 `@container`）。
- */
-.dash__grid {
-  display: grid;
-  grid-template-columns: repeat(12, minmax(0, 1fr));
-  gap: 14px;
-  align-items: start;
-  container-type: inline-size;
-  container-name: dashgrid;
-}
-
 .dash-card {
-  background: var(--surface, #fff);
-  border: 1px solid var(--border, rgba(0, 0, 0, 0.08));
+  background: var(--paper-elevated);
+  border: 1px solid var(--line);
   border-radius: 12px;
   padding: 14px 16px;
   min-height: 96px;
   display: flex;
   flex-direction: column;
-  /*
-   * 网格项默认 `min-width: auto`：卡片里的 `.dash-list__meta` 是 `white-space:
-   * nowrap`，会把卡片的最小宽度顶到内容宽度，3/6 列的卡就被撑成几十像素宽
-   * （实测 1440 下每列 8px、文字竖排）。这里必须显式归零，让省略号生效。
-   */
   min-width: 0;
 }
 
-.dash-card--span3 { grid-column: span 3; }
-.dash-card--span6 { grid-column: span 6; }
-.dash-card--span12 { grid-column: span 12; }
-
-/*
- * 区块标题（现在 / 接下来 / 已留下的记录 / 连接状态）。
- * 整行 + 上边距：四个区块在版面上有明确的分界，避免 12 张卡平铺成一堵墙。
- */
 .dash-zone {
   grid-column: 1 / -1;
   display: flex;
@@ -3108,7 +2934,6 @@ button {
   border-top: 1px solid var(--line);
 }
 
-/* 第一区块不需要顶部分隔线（头顶就是页头）。 */
 .dash-zone:first-child {
   margin-top: 0;
   padding-top: 0;
@@ -3122,13 +2947,6 @@ button {
   font-weight: 500;
   letter-spacing: 0.06em;
   color: var(--ink);
-}
-
-.dash-zone__hint {
-  margin: 0;
-  font-size: 11.5px;
-  line-height: 1.5;
-  color: var(--ink-faint);
 }
 
 .dash-card__head {
@@ -3146,7 +2964,7 @@ button {
   font-size: 13px;
   font-weight: 600;
   letter-spacing: 0.02em;
-  color: var(--muted, #6b7280);
+  color: var(--ink-soft);
 }
 
 .dash-card__meta {
@@ -3154,7 +2972,7 @@ button {
   align-items: center;
   gap: 8px;
   font-size: 11px;
-  color: var(--muted, #6b7280);
+  color: var(--ink-faint);
   min-width: 0;
   flex-wrap: wrap;
 }
@@ -3176,7 +2994,7 @@ button {
 }
 
 .dash-card__muted {
-  color: var(--muted, #6b7280);
+  color: var(--ink-faint);
   margin: 4px 0 0;
   font-size: 12px;
 }
@@ -3191,21 +3009,21 @@ button {
 
 .dash-now__kind {
   font-size: 12px;
-  color: var(--muted, #6b7280);
+  color: var(--ink-faint);
 }
 
 .dash-now__origin {
   margin: 8px 0 0;
   font-size: 11px;
-  color: var(--muted, #6b7280);
+  color: var(--ink-faint);
 }
 
 .dash-quote {
   margin: 8px 0 0;
   padding-left: 8px;
-  border-left: 2px solid var(--border, rgba(0, 0, 0, 0.12));
+  border-left: 2px solid var(--line-strong);
   font-size: 12px;
-  color: var(--muted, #6b7280);
+  color: var(--ink-soft);
 }
 
 .dash-list {
@@ -3219,8 +3037,7 @@ button {
   gap: 8px;
   align-items: baseline;
   padding: 4px 0;
-  border-bottom: 1px solid var(--border, rgba(0, 0, 0, 0.06));
-  /* 与 `.dash-card` 同一个理由：不让 nowrap 的元信息顶宽整行。 */
+  border-bottom: 1px solid var(--line-hairline);
   min-width: 0;
 }
 
@@ -3231,7 +3048,7 @@ button {
 .dash-list__kind {
   flex: none;
   font-size: 11px;
-  color: var(--muted, #6b7280);
+  color: var(--ink-faint);
   min-width: 56px;
 }
 
@@ -3246,27 +3063,9 @@ button {
 .dash-list__meta {
   flex: none;
   font-size: 11px;
-  color: var(--muted, #6b7280);
+  color: var(--ink-faint);
 }
 
-.dash__foot {
-  margin-top: 16px;
-  text-align: center;
-}
-
-/* ---------------------------------------------------------------- 视觉修复（TASK-VISUAL-FIX） */
-
-/*
- * m-1：聊天气泡末行孤字。`mobile-02-chat` 实测 7 行 / 100 字，末行只剩「力。」。
- * 根因是默认 `text-wrap: wrap` 只按字宽断行、不管末行；`pretty` 会让浏览器
- * 在断行时照顾末行（Chromium 117+ 支持，148 已稳定）。
- *
- * 只加 `pretty` 实测仍剩 7 行、末行「能力。」（2 汉字+句号，仍属孤字）；
- * `balance` 在 7 行时超出 Chromium 的行数上限被整段跳过，`letter-spacing`
- * 微调也不足以多容纳一个字。实测把气泡左右内边距 14→10px 后正文降到 6 行，
- * `pretty` 生效，末行变成「…对话能力。」（完整短语，不再孤字）。
- * 因此窄屏下只收一点内边距，字号、行高、配色都不动。
- */
 .message__bubble {
   text-wrap: pretty;
 }
@@ -3276,15 +3075,6 @@ button {
     padding-left: 10px;
     padding-right: 10px;
   }
-}
-
-/*
- * m-2：生活页页尾说明末行过短。`mobile-05-life` 实测 2 行，末行只有「设置。」
- * （3 字）；按钮文案改成「生活节奏」后仍是 2 行、断行位置同样不受控。
- * 与 m-1 同一修法：让浏览器照顾末行长度（当前实测末行「生活节奏。」5 字）。
- */
-.life-foot {
-  text-wrap: pretty;
 }
 
 /*
@@ -3950,76 +3740,9 @@ button {
   overflow-wrap: anywhere;
 }
 
-/* =========================================================================
-   侧栏主题切换器（浅色 / 夜间 / 跟随系统）
-   ========================================================================= */
-
-.sidenav__theme {
-  flex: none;
-  padding-top: 6px;
-}
-
-.sidenav__theme-btn {
-  width: 100%;
-  min-height: 34px;
-  padding: 6px 10px;
-  justify-content: flex-start;
-  gap: 8px;
-  font-size: 12.5px;
-  color: var(--ink-soft);
-  background: transparent;
-  border-color: var(--line);
-  box-shadow: none;
-}
-
-.sidenav__theme-btn:hover:not(:disabled) {
-  color: var(--ink);
-}
-
-.sidenav__theme-icon {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 16px;
-  height: 16px;
-}
-
-.sidenav__theme-label {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.sidenav[data-expanded='false'] .sidenav__theme {
-  display: flex;
-  justify-content: center;
-}
-
-.sidenav[data-expanded='false'] .sidenav__theme-btn {
-  width: 34px;
-  height: 34px;
-  min-height: 34px;
-  padding: 0;
-  justify-content: center;
-}
-
-.sidenav[data-expanded='false'] .sidenav__theme-label {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  margin: -1px;
-  padding: 0;
-  overflow: hidden;
-  clip-path: inset(50%);
-  white-space: nowrap;
-  border: 0;
-}
-
-/* =========================================================================
+/* -------------------------------------------------------------------------
    夜间模式（Nocturne Atelier · 暖炭黑低眩光调色板）
-   ========================================================================= */
+   ------------------------------------------------------------------------- */
 
 :root[data-theme='dark'] {
   --paper: #141413;
@@ -4079,10 +3802,6 @@ button {
   box-shadow: 0 0 0 3px rgba(149, 173, 126, 0.22);
 }
 
-:root[data-theme='dark'] .header-link--active {
-  background: var(--accent-soft);
-}
-
 :root[data-theme='dark'] .sidenav {
   background: rgba(27, 27, 25, 0.82);
   border-right-color: var(--line);
@@ -4137,10 +3856,54 @@ button {
 
 /* 通用面板与表单原语 */
 
-:root[data-theme='dark'] .panel {
+:root[data-theme='dark'] .panel,
+:root[data-theme='dark'] .card,
+:root[data-theme='dark'] .state-box {
   background: var(--paper-raised);
   border-color: var(--line);
   box-shadow: var(--shadow-card);
+}
+
+:root[data-theme='dark'] .composer__box,
+:root[data-theme='dark'] .switch,
+:root[data-theme='dark'] .profile-card,
+:root[data-theme='dark'] .provider,
+:root[data-theme='dark'] .revision,
+:root[data-theme='dark'] .message__media,
+:root[data-theme='dark'] .messages__edge-button,
+:root[data-theme='dark'] .recall-card__state,
+:root[data-theme='dark'] .message__silence-tag {
+  background: var(--paper-elevated);
+  border-color: var(--line-strong);
+  color: var(--ink);
+}
+
+:root[data-theme='dark'] .composer__send {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
+
+:root[data-theme='dark'] .composer__send:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+
+:root[data-theme='dark'] .composer__send:disabled {
+  background: var(--paper-sunken);
+  border-color: var(--line);
+  color: var(--ink-faint);
+}
+
+:root[data-theme='dark'] .composer__stop {
+  background: var(--warn-soft);
+  border-color: rgba(224, 168, 92, 0.34);
+  color: var(--warn);
+}
+
+:root[data-theme='dark'] .field__input:disabled {
+  background: var(--paper-sunken);
+  color: var(--ink-faint);
 }
 
 :root[data-theme='dark'] input:not([type='checkbox']):not([type='radio']):not([type='range']):not([type='file']),
@@ -4194,6 +3957,35 @@ button {
   color: var(--accent-ink);
 }
 
+:root[data-theme='dark'] .button--primary:disabled {
+  background: var(--paper-sunken);
+  border-color: var(--line);
+  color: var(--ink-faint);
+  opacity: 1;
+}
+
+:root[data-theme='dark'] .button--ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--ink-soft);
+}
+
+:root[data-theme='dark'] .button--ghost:hover:not(:disabled) {
+  background: var(--paper-hover);
+  color: var(--ink);
+}
+
+:root[data-theme='dark'] .button--danger {
+  background: var(--danger-soft);
+  border-color: rgba(224, 123, 114, 0.34);
+  color: var(--danger);
+}
+
+:root[data-theme='dark'] .button--danger:hover:not(:disabled) {
+  background: rgba(224, 123, 114, 0.24);
+  border-color: rgba(224, 123, 114, 0.5);
+}
+
 :root[data-theme='dark'] .btn {
   background: var(--paper-raised);
   border-color: var(--line-strong);
@@ -4244,19 +4036,6 @@ button {
   background: rgba(224, 123, 114, 0.24);
   border-color: rgba(224, 123, 114, 0.48);
   color: var(--danger);
-}
-
-:root[data-theme='dark'] .sidenav__theme-btn {
-  background: transparent;
-  border-color: var(--line);
-  color: var(--ink-soft);
-  box-shadow: none;
-}
-
-:root[data-theme='dark'] .sidenav__theme-btn:hover:not(:disabled) {
-  background: var(--paper-hover);
-  border-color: var(--line-strong);
-  color: var(--ink);
 }
 
 /* 标签栏（.mem-tabs） */

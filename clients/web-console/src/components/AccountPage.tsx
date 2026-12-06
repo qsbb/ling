@@ -1,19 +1,11 @@
 /**
  * 账号页：改登录名、改密码、退出登录。
- *
- * 为什么单独一页而不是塞进"设置中心"的某个分类：设置中心的分类来自
- * `/v1/settings/taxonomy`（人格、模型、记忆…都是**她**的配置），
- * 而这里是**你**的登录凭据，不该被当成她的某个设置项。
- *
- * 两条硬要求：
- * 1. **改任何一项都要当前密码**。cookie 被盗时改名/改密是接管账号的第一步。
- * 2. **改完别把人踢下线**。后端保留当前会话、吊销其它会话；这里改完
- *    直接把新用户名显示出来，不需要重新登录。
  */
 import { useState, type FormEvent } from 'react';
 import { api } from '../api';
 import { explainError, type ExplainedError } from '../errors';
-import { AlertIcon } from './Icons';
+import { AlertIcon, ArrowLeftIcon } from './Icons';
+import '../settings.css';
 
 interface AccountPageProps {
   username: string;
@@ -24,8 +16,6 @@ interface AccountPageProps {
 
 export function AccountPage({ username, onBack, onRenamed, onLogout }: AccountPageProps) {
   const [currentForName, setCurrentForName] = useState('');
-  // 「新的登录名」从空白开始：预填当前值会让人以为"新的"就是旧值，
-  // 并且让下面的"登录名没有变化。"变成一句常驻废话。
   const [newName, setNewName] = useState('');
   const [namePending, setNamePending] = useState(false);
   const [nameError, setNameError] = useState<ExplainedError | null>(null);
@@ -53,7 +43,6 @@ export function AccountPage({ username, onBack, onRenamed, onLogout }: AccountPa
     try {
       const result = await api.changeAccount(currentForName, newName.trim());
       onRenamed(result.username);
-      // 改完之后输入框回到空白：这里要的是"新的登录名"，不是当前值的副本。
       setNewName('');
       setCurrentForName('');
       setNameDone(`已改为「${result.username}」，其它设备上的登录已失效`);
@@ -84,14 +73,14 @@ export function AccountPage({ username, onBack, onRenamed, onLogout }: AccountPa
   };
 
   return (
-    <div className="page">
-      <div className="page__head">
-        <button type="button" className="button button--ghost" onClick={onBack}>
-          返回
+    <section className="page page--narrow">
+      <header className="page__head">
+        <button type="button" className="back-link" onClick={onBack}>
+          <ArrowLeftIcon /> 返回设置
         </button>
         <h1 className="page__title">账号</h1>
-        <p className="page__hint">这里的改动只影响你的登录，不改她的人设。</p>
-      </div>
+        <p className="page__subtitle">这里的改动只影响你的登录，不改她的人设。</p>
+      </header>
 
       <section className="card">
         <h2 className="card__title">登录名</h2>
@@ -200,6 +189,6 @@ export function AccountPage({ username, onBack, onRenamed, onLogout }: AccountPa
           退出登录
         </button>
       </section>
-    </div>
+    </section>
   );
 }

@@ -371,7 +371,7 @@ describe('路由表与页面表一一对应', () => {
 
     const life = renderRoute(parseRoute('/settings/life'));
     expect(life).not.toContain('data-testid="unknown-route"');
-    expect(life).toContain('作息规则');
+    expect(life).toContain('生活节奏');
 
     // 「关系」搬家：旧地址首帧直接渲染关系页。标题是新的「关系」，
     // 返回键回聊天——它已经不是设置子页了，不能还写着「返回设置」。
@@ -573,7 +573,7 @@ describe('未知路由的兜底是可见的', () => {
     expect(markup).toContain('无法识别的路由');
     expect(markup).toContain('data-testid="unknown-route"');
     // 面板类名必须真有样式：`page__error` 当初就没有，失败态只剩裸文字
-    expect(markup).toContain('class="dash-error"');
+    expect(markup).toContain('class="state-box"');
     for (const marker of PERSONA_MARKERS) {
       expect(markup).not.toContain(marker);
     }
@@ -1072,7 +1072,7 @@ describe('§5 总览布局：区块顺序与栅格跨度', () => {
 
   it('每张有内容的卡都带一个明确入口（不把功能藏进"详细"两个字）', () => {
     const markup = renderBody(readyPayload());
-    expect(markup).toContain('查看生活');
+    expect(markup).toContain('查看世界');
     expect(markup).toContain('去聊天');
     expect(markup).toContain('去设置');
   });

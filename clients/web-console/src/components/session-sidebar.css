@@ -320,8 +320,8 @@
 }
 
 :root[data-theme="dark"] .session__menu {
-  background: var(--bg-surface, #1d1d1a);
-  border-color: var(--border-subtle, #2e2d29);
+  background: var(--paper-raised);
+  border-color: var(--line);
 }
 
 :root[data-theme="dark"] .session__menu-item:hover {
