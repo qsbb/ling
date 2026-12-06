@@ -102,8 +102,9 @@ def _forward(forward_id: str) -> dict:
     ids=["depth-limit", "shared-node-budget"],
 )
 @pytest.mark.asyncio
+@pytest.mark.parametrize("chat_kind", ["group", "private"])
 async def test_forward_enrichment_expands_nested_nodes_with_depth_and_node_limits(
-    max_nodes: int, expected_lines: tuple[str, ...], omitted: tuple[str, ...],
+    chat_kind: str, max_nodes: int, expected_lines: tuple[str, ...], omitted: tuple[str, ...],
 ) -> None:
     responses = {
         "root": [
@@ -124,17 +125,31 @@ async def test_forward_enrichment_expands_nested_nodes_with_depth_and_node_limit
         return _ok({"messages": responses[forward_id]})
 
     payload = _event("转发前[CQ:forward,id=root]转发后")
+    if chat_kind == "private":
+        payload["message_type"] = "private"
+        del payload["group_id"]
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
         connector = onebot.OneBotV11Connector(replace(CONFIG, forward_max_nodes=max_nodes), http=client)
         envelope = connector.normalize_inbound(payload)
         assert isinstance(envelope, InteractionEnvelope)
         assert envelope.parts[0].text == "转发前[合并转发记录]转发后"
         enriched = await connector.enrich_inbound_display(envelope, payload)
+        if chat_kind == "group":
+            # Group ingress only registers the card. Its selected open uses this
+            # same connector operation from quote_media, not an inline body.
+            assert calls == []
+            assert enriched.parts[0].text == "转发前[合并转发记录]转发后"
+            (card,) = enriched.attachments
+            assert (card.kind, card.file_id) == ("forward", "root")
+            (text,) = await connector._expand_forwards([card.file_id])
+            assert text.startswith("[合并转发记录") and text.endswith("]")
+        else:
+            # Private chat retains its configured inline enrichment.
+            text = enriched.parts[0].text
+            assert text is not None
+            assert text.startswith("转发前[合并转发记录") and text.endswith("]转发后")
 
     assert calls == ["root", "child"]
-    text = enriched.parts[0].text
-    assert text is not None
-    assert text.startswith("转发前[合并转发记录") and text.endswith("]转发后")
     offsets = [text.index(line) for line in expected_lines]
     assert offsets == sorted(offsets)
     assert "[合并转发记录：已截断]" in text
