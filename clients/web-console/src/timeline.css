@@ -668,7 +668,7 @@
 
 /* 失败/超时用警示色，但**不用**危险的红色块——它只说明"这次没成"，不是错误页。 */
 .tl-gen__status--error {
-  color: var(--warn-strong, #8a5a12);
+  color: var(--warn);
 }
 
 .tl-gen__confirm {

@@ -1,46 +1,17 @@
-/**
- * 「这两个号是不是同一个人」——合并前的确认。
- *
- * ## 为什么必须有一张确认面板
- *
- * 合并只写一个指针，但**它的后果是"以后分不清谁是谁"**：A 的记忆会被算到 B
- * 头上，拆开时要靠 `source_account` 一条条归位。原实现是列表里一个 `<select>`
- * 加一个「合并」按钮，选完直接提交——用户看不到自己选中的人是谁、双方各挂着
- * 哪些号，只能凭下拉里一行昵称判断。而**同名正是最常见的场景**（群昵称撞车），
- * 那行昵称恰好不携带任何区分信息。
- *
- * 所以确认面板把三件事摊开：
- *
- * 1. **源**：将被并入别人的那个人（会变成「已合并」，不能再改名）。
- * 2. **目标**：保留下来的自然人（合并后由它承载这段关系，可以改名）。
- * 3. **双方的平台账号**：唯一的区分依据。
- *
- * ## 候选为什么走服务端
- *
- * 候选原来只从「当前已加载的一页」里取。要合并的人在第 3 页时，下拉里根本
- * 没有他——用户会得出「系统里没这个人」的结论。服务端 `GET /v1/accounts/subjects`
- * 的 `q` 本来就按昵称 / subject_id / 账号 id 筛，所以这里把它当搜索用：
- * **跨分页**，按需加载，不再预取全量。
- */
-
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { api } from '../api';
-import { explainError, type ExplainedError } from '../errors';
-import { accountTail, platformLabel, summarizePlatforms } from '../relationshipSummary';
-import type { AccountRow, SubjectRow } from '../types';
-import { AlertIcon } from './Icons';
+import { api } from '../../api';
+import { explainError, type ExplainedError } from '../../errors';
+import { accountTail, platformLabel, summarizePlatforms } from '../../relationshipSummary';
+import type { AccountRow, SubjectRow } from '../../types';
+import { AlertIcon } from '../Icons';
 
-/** 候选搜索的每页条数。够看、不至于让弹层里的列表长到需要滚很久。 */
 export const MERGE_CANDIDATE_LIMIT = 20;
-/** 输入防抖：连续敲字只发最后一次请求。 */
 const SEARCH_DEBOUNCE_MS = 250;
 
-/** 弹层里要展示的「一方」：姓名 + 平台账号。 */
 export interface MergeParty {
   subjectId: string;
   displayName: string;
   accounts: AccountRow[];
-  /** 是否已绑定账号；没有账号的一方要说清，而不是显示一片空白。 */
   trustLevel?: string;
 }
 
@@ -53,12 +24,6 @@ function partyOf(subject: SubjectRow): MergeParty {
   };
 }
 
-/**
- * 一方的账号清单。
- *
- * 完整外部 ID 在这里**照实显示**：确认面板正是核对的地方，"…0001" 这种列表上
- * 的缩写不足以让人确认"这就是那个号"。所以这里不做截断。
- */
 function PartyAccounts({ party }: { party: MergeParty }) {
   const platforms = summarizePlatforms(party.accounts);
   if (party.accounts.length === 0) {
@@ -70,9 +35,12 @@ function PartyAccounts({ party }: { party: MergeParty }) {
         <li key={account.account_id} className="merge-dialog__account">
           <span className="merge-dialog__platform">{platformLabel(account.connector_instance)}</span>
           <code className="merge-dialog__id">{account.external_account_id}</code>
-          <span className={account.proof === 'proven' || account.proof === 'admin'
-            ? 'badge badge--ok'
-            : 'badge badge--muted'}
+          <span
+            className={
+              account.proof === 'proven' || account.proof === 'admin'
+                ? 'badge badge--ok'
+                : 'badge badge--muted'
+            }
           >
             {account.proof === 'proven' || account.proof === 'admin' ? '已验证' : '未验证'}
           </span>
@@ -89,13 +57,10 @@ function PartyAccounts({ party }: { party: MergeParty }) {
 }
 
 interface MergeConfirmDialogProps {
-  /** 将被合并掉的一方（源）。 */
   source: MergeParty;
-  /** 合并后保留的一方（目标）。`null` = 还没选，此时不能提交。 */
   target: MergeParty | null;
   busy: boolean;
   error: ExplainedError | null;
-  /** 候选选择区（由调用方提供，通常是 {@link CandidateSearch}）。 */
   children: ReactNode;
   onCancel: () => void;
   onConfirm: () => void;
@@ -179,27 +144,13 @@ export function MergeConfirmDialog({
 }
 
 interface CandidateSearchProps {
-  /** 当前要合并掉的人；不出现在候选里。 */
   sourceId: string;
   selected: MergeParty | null;
   onSelect: (party: MergeParty | null) => void;
-  /** 首屏已加载的人，用来在搜索词为空时先给一批候选。 */
   initialCandidates: readonly SubjectRow[];
   disabled?: boolean;
 }
 
-/**
- * 候选搜索：**跨分页**，走服务端 `q`。
- *
- * 三个刻意的取舍：
- *
- * 1. 搜索词为空时用「已加载的人」当初始候选——用户常常就在当前页里找；
- *    这不需要额外请求，也不假装那是全量。
- * 2. 一旦输入搜索词，就换成服务端结果，并明确写出「共 N 人匹配」——
- *    否则用户会以为搜索只在已加载的人里做。
- * 3. 已被合并的人**不能当目标**：合并到"别人的小号"会让指针成环，拆开时
- *    说不清谁是谁。服务端不会拦这一步，所以这里过滤掉。
- */
 export function CandidateSearch({
   sourceId,
   selected,
@@ -227,26 +178,29 @@ export function CandidateSearch({
       setTotal(0);
       setSearched(false);
       setError(null);
+      setLoading(false);
       return;
     }
     const ticket = ++requestId.current;
     const controller = new AbortController();
     setLoading(true);
     setError(null);
-    void api.subjects({ limit: MERGE_CANDIDATE_LIMIT, offset: 0, q: debounced })
+    void api
+      .subjects({ limit: MERGE_CANDIDATE_LIMIT, offset: 0, q: debounced }, controller.signal)
       .then((data) => {
-        if (ticket !== requestId.current) return;
+        if (controller.signal.aborted || ticket !== requestId.current) return;
         setRows(data.subjects);
         setTotal(data.total);
         setSearched(true);
       })
       .catch((err: unknown) => {
-        if (ticket !== requestId.current) return;
+        if (controller.signal.aborted || ticket !== requestId.current) return;
         setError(explainError(err));
       })
       .finally(() => {
-        if (ticket !== requestId.current) return;
-        setLoading(false);
+        if (!controller.signal.aborted && ticket === requestId.current) {
+          setLoading(false);
+        }
       });
     return () => controller.abort();
   }, [debounced]);
@@ -256,13 +210,16 @@ export function CandidateSearch({
     return source.filter((row) => row.subject_id !== sourceId && !row.merged_into);
   }, [debounced, rows, initialCandidates, sourceId]);
 
-  const pick = useCallback((row: SubjectRow) => {
-    if (selected?.subjectId === row.subject_id) {
-      onSelect(null);
-      return;
-    }
-    onSelect(partyOf(row));
-  }, [onSelect, selected]);
+  const pick = useCallback(
+    (row: SubjectRow) => {
+      if (selected?.subjectId === row.subject_id) {
+        onSelect(null);
+        return;
+      }
+      onSelect(partyOf(row));
+    },
+    [onSelect, selected],
+  );
 
   return (
     <div className="merge-candidates" data-testid="merge-candidates">
@@ -319,20 +276,17 @@ export function CandidateSearch({
                   type="button"
                   role="option"
                   aria-selected={isSelected}
-                  className={isSelected
-                    ? 'merge-candidates__option merge-candidates__option--selected'
-                    : 'merge-candidates__option'}
+                  className={
+                    isSelected
+                      ? 'merge-candidates__option merge-candidates__option--selected'
+                      : 'merge-candidates__option'
+                  }
                   disabled={disabled}
                   onClick={() => pick(row)}
                   data-testid="merge-candidate"
-                  /* 同名的人很多：候选项必须能被**按身份**定位，不能只靠名字。 */
                   data-subject-id={row.subject_id}
                 >
                   <span className="merge-candidates__name">{(row.display_name ?? '').trim() || '未命名'}</span>
-                  {/*
-                    * 右侧只给"一共几个号"：平台与尾号已经在下面一行逐个写出，
-                    * 再按平台统计一遍是同一信息的第二次陈述。
-                    */}
                   <span className="merge-candidates__meta">
                     {summary.length === 0 ? '没有绑定账号' : `${(row.accounts ?? []).length} 个号`}
                   </span>

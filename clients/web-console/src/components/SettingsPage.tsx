@@ -16,7 +16,7 @@ import type {
   ValidationIssue,
 } from '../types';
 import { AlertIcon, ArrowLeftIcon, PlusIcon, RefreshIcon } from './Icons';
-import { VideoModeSection } from './SettingsHub';
+import { VideoModeSection } from './model-settings/VideoModeSection';
 import { ProviderDrawer, ProviderProbePill } from './model-settings/ProviderDrawer';
 import { RolesPanel } from './model-settings/RolesPanel';
 import {

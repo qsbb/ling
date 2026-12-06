@@ -312,7 +312,7 @@ export function ExternalPluginsPage({ onBack, embedded = false }: ExternalPlugin
         {data && data.legacy.length > 0 ? <LegacyList legacy={data.legacy} /> : null}
       </section>
 
-      <McpServersPanel />
+      {!embedded ? <McpServersPanel /> : null}
     </section>
   );
 }

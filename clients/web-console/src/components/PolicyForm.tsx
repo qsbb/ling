@@ -6,9 +6,10 @@
  * 浏览器静默拦截提交、按钮点了没反应）会在其中一份里重演。
  * 步长、校验、severity 处理都收在一处。
  */
-import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { api } from '../api';
 import { explainError, type ExplainedError } from '../errors';
+import type { SettingsConfig } from '../types';
 import { voiceIssueFromError } from '../voiceSettings';
 import { AlertIcon, ArrowLeftIcon, RefreshIcon } from './Icons';
 
@@ -102,8 +103,10 @@ interface PolicyFormProps {
    * 横幅里、对不上任何输入框。
    */
   onDraftIssues?: (issues: readonly DraftIssue[]) => void;
-  /** 草稿/发布请求**抛错**时的回调：`error.field` 挂在 `ApiError` 上。 */
+  /** 草稿/发布请求抛错时的回调：`error.field` 挂在 `ApiError` 上。 */
   onSaveError?: (error: unknown) => void;
+  /** 每次加载 `/v1/settings/config` 成功后的回调，供外层共享配置避免重复请求。 */
+  onConfigLoaded?: (config: SettingsConfig) => void;
 }
 
 /** 后端 `ValidationIssue.to_dict()` 的形状。 */
@@ -184,19 +187,16 @@ export function PolicyForm({
   extraValues,
   onDraftIssues,
   onSaveError,
+  onConfigLoaded,
 }: PolicyFormProps) {
   const [values, setValues] = useState<Values | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<ExplainedError | null>(null);
   const [message, setMessage] = useState<string | null>(null);
-  /**
-   * 字段级错误：`error.field`（或草稿 `validation_errors[].field`）按段收敛后的短名。
-   *
-   * 为什么单独存而不是塞进 `ExplainedError`：横幅回答"为什么没保存成"，
-   * 这一份回答"哪一格错了"。一条错误可以两者都有；多条字段错误就只有一个横幅。
-   */
   const [issues, setIssues] = useState<ReadonlyMap<string, string>>(new Map());
+  const onConfigLoadedRef = useRef(onConfigLoaded);
+  onConfigLoadedRef.current = onConfigLoaded;
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -204,6 +204,7 @@ export function PolicyForm({
     setIssues(new Map());
     try {
       const config = await api.settingsConfig();
+      onConfigLoadedRef.current?.(config);
       const raw = config[section] as unknown as Values;
       setValues(raw);
     } catch (err) {

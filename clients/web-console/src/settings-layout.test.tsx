@@ -65,12 +65,11 @@ describe('设置页：分组与顺序', () => {
     expect(cards.indexOf('model')).toBeLessThan(cards.indexOf('about'));
   });
 
-  it('页面渲染出三组标题、说明与健康脉搏（不是只有一个组）', () => {
+  it('页面渲染出三组标题与说明（不是只有一个组）', () => {
     const html = renderHub();
     for (const title of ['基础运行', '模型与能力', '安全与维护']) {
       expect(html, `缺少分组标题 ${title}`).toContain(title);
     }
-    expect(html).toContain('data-testid="settings-health-pulse"');
     expect(html).toContain('data-settings-group="about-her"');
     expect(html).toContain('data-settings-group="model"');
     expect(html).toContain('data-settings-group="security-ops"');
@@ -78,7 +77,7 @@ describe('设置页：分组与顺序', () => {
 
   it('入口一个都没少：SETTINGS_GROUPS 里的每个 testid 都出现在页面上', () => {
     const html = renderHub();
-    for (const entry of SETTINGS_GROUPS.filter((group) => group.key !== 'connectors').flatMap((group) => group.entries)) {
+    for (const entry of SETTINGS_GROUPS.flatMap((group) => group.entries)) {
       const testid = entry.testid ?? `open-${entry.key}`;
       expect(html, `缺少入口 ${testid}`).toContain(`data-testid="${testid}"`);
     }

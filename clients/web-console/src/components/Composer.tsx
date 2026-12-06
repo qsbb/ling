@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api } from '../api';
 import type { MediaUploadResponse } from '../types';
 import { AttachIcon, MicIcon, PlusIcon, SendIcon, StopIcon } from './Icons';
@@ -68,6 +68,8 @@ export function Composer({
    * 这里只读 `assetId/requestId/mode` 的形状，不解释业务字段。
    */
   useEffect(() => {
+    setAttached(null);
+    setAttachError(null);
     if (!sessionId) return;
     const panelKey = `ling-composer-panel:${sessionId}`;
     try {
@@ -119,7 +121,8 @@ export function Composer({
     try {
       const res: MediaUploadResponse = await api.uploadMedia(sessionId, file);
       setAttached({ evidenceId: res.evidence_id, name: file.name, mime: res.mime });
-  } catch (err) {
+      onAttached?.();
+    } catch (err) {
       // 服务端对缺授权给了可执行指引，直接显示它，不要自己编一句"上传失败"。
       setAttachError(err instanceof Error ? err.message : '上传失败');
     } finally {
@@ -140,6 +143,7 @@ export function Composer({
     if (!trimmed || busy || disabled) return;
     onSend(trimmed);
     setText('');
+    setAttached(null);
     const node = textareaRef.current;
     if (node) {
       node.style.height = 'auto';
@@ -148,10 +152,6 @@ export function Composer({
       else node.focus();
     }
   };
-
-  const afterAttach = useCallback(() => {
-    onAttached?.();
-  }, [onAttached]);
 
   return (
     <div className="composer">
@@ -203,9 +203,8 @@ export function Composer({
               {attachError}
             </span>
           ) : null}
-          {/* 限制只在用到时说：格式与"她什么时候能看到"。 */}
           <p className="composer__panel-note">
-            PNG / JPEG / WebP / GIF。图片由视觉模型在**下一轮**描述后她才能看到，需要在设置里绑好视觉模型。
+            PNG / JPEG / WebP / GIF。图片由视觉模型在<strong>下一轮</strong>描述后她才能看到，需要在设置里绑好视觉模型。
           </p>
           <button
             type="button"
@@ -234,7 +233,7 @@ export function Composer({
           <AudioInputComposer
             sessionId={sessionId}
             disabled={busy || disabled}
-            onUpdated={afterAttach}
+            onUpdated={() => onAttached?.()}
           />
         </div>
       ) : null}

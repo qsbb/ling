@@ -326,11 +326,17 @@
 /* ------------------------------------------------------------ 删除确认 */
 
 .persona-dialog {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  z-index: 60;
   width: min(420px, calc(100vw - 32px));
-  padding: 20px;
+  max-height: calc(100vh - 32px);
+  overflow: auto;
+  padding: 22px;
   border: 1px solid var(--line-strong);
   border-radius: var(--radius-lg);
-  background: var(--paper-raised);
+  background: var(--paper-elevated);
   color: var(--ink);
   box-shadow: var(--shadow-soft);
   display: flex;
@@ -339,7 +345,8 @@
 }
 
 .persona-dialog::backdrop {
-  background: rgba(38, 34, 29, 0.28);
+  background: rgba(38, 34, 29, 0.36);
+  backdrop-filter: blur(2px);
 }
 
 .persona-dialog__title {
@@ -365,12 +372,40 @@
 .button--danger {
   border-color: var(--danger);
   background: var(--danger);
-  color: #fff;
+  color: var(--accent-ink);
 }
 
 .button--danger:hover:not(:disabled) {
-  background: #873a30;
-  border-color: #873a30;
+  background: color-mix(in srgb, var(--danger) 85%, var(--ink));
+  border-color: color-mix(in srgb, var(--danger) 85%, var(--ink));
+}
+
+:root[data-theme='dark'] .persona-empty,
+:root[data-theme='dark'] .persona-card,
+:root[data-theme='dark'] .persona-card__dropdown {
+  background: var(--paper-raised);
+  border-color: var(--line);
+}
+
+:root[data-theme='dark'] .persona-card--active {
+  border-color: var(--accent);
+  background: linear-gradient(to right, var(--accent-soft), var(--paper-raised) 42%);
+}
+
+:root[data-theme='dark'] .persona-card__active {
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+:root[data-theme='dark'] .persona-dialog {
+  background: var(--paper-elevated);
+  border-color: var(--line-strong);
+  color: var(--ink);
+  box-shadow: var(--shadow-soft);
+}
+
+:root[data-theme='dark'] .persona-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.62);
 }
 
 @media (max-width: 900px) {

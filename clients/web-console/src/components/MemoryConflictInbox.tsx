@@ -1,6 +1,9 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { api } from '../api';
 import { explainError, type ExplainedError } from '../errors';
+import { formatDateTime } from '../format';
+import { MEMORY_SCOPE_VISIBILITY } from '../memory/memoryHelpers';
+import { ORIGIN_LABELS } from '../shared/labels';
 import type {
   MemoryConflictCluster,
   MemoryConflictResolveAction,
@@ -21,23 +24,9 @@ const SLOT_LABELS: Record<string, string> = {
   'likes/dislikes': '好恶对立',
 };
 
-const VISIBILITY_LABELS: Record<string, string> = {
-  subject_private: '仅私聊',
-  group_scope: '群内可见',
-  public: '公开',
-};
-
-const ORIGIN_LABELS: Record<string, string> = {
-  user_statement: '用户陈述',
-  external_observation: '外部观察',
-  model_inference: '模型推断',
-};
-
 function formatTime(iso: string | null | undefined): string {
   if (!iso) return '时间未知';
-  const parsed = new Date(iso);
-  if (Number.isNaN(parsed.getTime())) return iso;
-  return parsed.toLocaleString('zh-CN', { hour12: false });
+  return formatDateTime(iso) || iso;
 }
 
 export interface MemoryConflictInboxProps {
@@ -166,7 +155,7 @@ export function MemoryConflictInbox({
                       {cluster.kind === 'opposite_preference' ? '好恶矛盾' : '单值冲突'}
                     </span>
                     <span className="mem-conflicts__pill">
-                      {VISIBILITY_LABELS[cluster.visibility] ?? cluster.visibility}
+                      {MEMORY_SCOPE_VISIBILITY[cluster.visibility] ?? cluster.visibility}
                     </span>
                   </div>
                   <button

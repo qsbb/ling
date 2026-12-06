@@ -27,6 +27,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ApiError, api } from '../api';
+import { copyPlainText } from '../clipboard';
 import {
   DESKTOP_POLL_MS,
   isActive,
@@ -58,32 +59,6 @@ import '../desktop.css';
 
 /* ------------------------------------------------------------------ 小件 */
 
-/** 复制到剪贴板。非安全上下文没有 `navigator.clipboard`，退回到选区复制。 */
-async function copyText(text: string): Promise<boolean> {
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // 权限被拒时落到下面的兜底
-  }
-  try {
-    const area = document.createElement('textarea');
-    area.value = text;
-    area.setAttribute('readonly', '');
-    area.style.position = 'fixed';
-    area.style.opacity = '0';
-    document.body.appendChild(area);
-    area.select();
-    const ok = document.execCommand('copy');
-    document.body.removeChild(area);
-    return ok;
-  } catch {
-    return false;
-  }
-}
-
 function useCopy(): { copied: string | null; copy: (key: string, text: string) => Promise<void> } {
   const [copied, setCopied] = useState<string | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -91,7 +66,7 @@ function useCopy(): { copied: string | null; copy: (key: string, text: string) =
     if (timer.current) clearTimeout(timer.current);
   }, []);
   const copy = useCallback(async (key: string, text: string) => {
-    const ok = await copyText(text);
+    const ok = await copyPlainText(text);
     setCopied(ok ? key : `failed:${key}`);
     if (timer.current) clearTimeout(timer.current);
     timer.current = setTimeout(() => setCopied(null), 2400);

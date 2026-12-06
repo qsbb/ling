@@ -22,7 +22,7 @@ import {
   parseRoleSelectValue,
   roleSelectValue,
 } from './components/model-settings/RolesPanel';
-import { ProvidersPanel } from './components/model-settings/ProvidersPanel';
+import { ProviderDrawer } from './components/model-settings/ProviderDrawer';
 import {
   effectiveNote,
   groupSlotOptions,
@@ -303,34 +303,31 @@ function render(overrides: {
   );
 }
 
-/** 「供应商」视图的渲染夹具：只关心当前这一家的表单。 */
+/** 「供应商」视图的渲染夹具：只关心当前这一家的抽屉表单。 */
 function renderProvider(provider: ProviderDraftInput, knownKinds: string[] = []): string {
   return renderToStaticMarkup(
-    <ProvidersPanel
-      config={{
-        ...CONFIG,
-        known_kinds:
-          knownKinds.length > 0
-            ? knownKinds
-            : ['openai_compatible', 'cloudflare_embedding', 'siliconflow_rerank', 'local', 'fake'],
-      }}
+    <ProviderDrawer
+      knownKinds={
+        knownKinds.length > 0
+          ? knownKinds
+          : ['openai_compatible', 'cloudflare_embedding', 'siliconflow_rerank', 'local', 'fake']
+      }
       providers={[provider]}
+      provider={provider}
+      saved={undefined}
+      secretStatus={undefined}
+      supportsCatalog={false}
+      probe={undefined}
       resolutions={[]}
-      selectedId={provider.provider_id}
       saving={false}
       dirtyCount={1}
-      onSelect={NOOP}
+      saveMessage={null}
+      onCreate={NOOP}
       onPatch={NOOP}
-      onAddProvider={NOOP}
-      onDiscard={NOOP}
-      onSave={NOOP}
       onSecretsChanged={NOOP}
-      onShowHistory={NOOP}
-      testMode={false}
-      logDenials={true}
-      onTestMode={NOOP}
-      onLogDenials={NOOP}
-      usage={{}}
+      onProbe={NOOP}
+      onSave={NOOP}
+      onClose={NOOP}
     />,
   );
 }
@@ -1021,14 +1018,14 @@ describe('两种新供应商类型的必填项', () => {
     const cf = MEMORY_PROVIDERS.find((item) => item.provider_id === 'cf')!;
     const cfHtml = renderProvider({ ...cf, extra: {} });
     expect(cfHtml).toContain('嵌入（Cloudflare）');
-    expect(cfHtml).toContain('账号 ID（Account ID）');
+    expect(cfHtml).toContain('Cloudflare Account ID');
     // 两样都没填时给出"发布前还差…"，但不拦保存草稿。
     expect(cfHtml).toContain('发布前还差');
 
     const sf = MEMORY_PROVIDERS.find((item) => item.provider_id === 'sf')!;
     const sfHtml = renderProvider(sf);
     expect(sfHtml).toContain('重排（SiliconFlow）');
-    expect(sfHtml).not.toContain('账号 ID（Account ID）');
+    expect(sfHtml).not.toContain('Cloudflare Account ID');
   });
 });
 

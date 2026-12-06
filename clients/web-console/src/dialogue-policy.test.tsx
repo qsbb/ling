@@ -1,0 +1,84 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { DialoguePage } from './components/DialoguePage';
+import { ToolStatus } from './components/ToolStatus';
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+function json(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  });
+}
+
+describe('dialogue policy & tool status', () => {
+  it('fetches /v1/settings/config only once when mounting DialoguePage', async () => {
+    let configCalls = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === '/v1/settings/config') {
+          configCalls += 1;
+          return json({
+            dialogue: {
+              group_turn_budget: 3,
+              proactive_daily_limit: 2,
+              quiet_start_minute: 1380,
+              quiet_end_minute: 420,
+              private_may_stay_silent: 0,
+              group_mention_requires_reply: 1,
+              proactive_delivery_enabled: 0,
+              group_reply_delivery_enabled: 0,
+              tools_enabled: 0,
+              rest_may_skip: 1,
+              inbound_merge_enabled: 1,
+              reply_when_available: 0,
+              voice_willingness: 'natural',
+              voice: { kind: 'none' },
+            },
+            memory: {},
+            life: {},
+            providers: [],
+          });
+        }
+        return json({});
+      }),
+    );
+
+    render(<DialoguePage embedded onBack={() => {}} />);
+    await screen.findByText('群聊发言预算');
+    await screen.findByText('她用谁的声音');
+    expect(configCalls).toBe(1);
+  });
+
+  it('loads tool status via api.toolStatus()', async () => {
+    const fetchMock = vi.fn(async () =>
+      json({
+        tools_enabled: true,
+        search_configured: false,
+        profiles: { 'dialogue.fast': 'ready' },
+        manifest_valid: true,
+        plugins: [],
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { container } = render(<ToolStatus />);
+    const details = container.querySelector('details')!;
+    details.open = true;
+    fireEvent(details, new Event('toggle'));
+
+    await waitFor(() => expect(screen.getByText(/已发布的对话工具开关：开启/)).toBeTruthy());
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/v1/settings/tool-status',
+      expect.objectContaining({ cache: 'no-store', credentials: 'same-origin' }),
+    );
+  });
+});

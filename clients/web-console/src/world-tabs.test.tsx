@@ -1,0 +1,113 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { LifeNowPage } from './components/LifeNowPage';
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  window.history.replaceState(null, '', '/');
+});
+
+function json(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  });
+}
+
+describe('LifeNowPage unified tabs and single h1', () => {
+  it('keeps header and PageTabs mounted on tab=rhythm with a single h1 and deduplicated proactive fetch', async () => {
+    window.history.replaceState(null, '', '/world');
+    let proactiveCalls = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const path = String(input);
+        if (path === '/v1/activity') return json({ current: null, history: [], note: '' });
+        if (path === '/v1/life/timeline') {
+          return json({
+            display_date: '2026-12-06',
+            display_timezone: 'Asia/Shanghai',
+            display_timezone_source: 'preference',
+            plan_day: '2026-12-06',
+            actor_timezone: 'Asia/Shanghai',
+            actor_timezone_source: 'default',
+            display_window_start_at: '2026-12-05T16:00:00Z',
+            display_window_end_at: '2026-12-06T16:00:00Z',
+            state: 'empty',
+            plan_state: 'empty',
+            revision: 1,
+            outline_due_at: '2026-12-06T00:00:00Z',
+            generated_at: null,
+            last_model_outline_at: null,
+            last_error_code: null,
+            reason_explanation: null,
+            note: '',
+            superseded_segment_count: 0,
+            has_private_content: false,
+            hidden_segment_count: 0,
+            hidden_fact_count: 0,
+            hidden_intent_count: 0,
+            horizon_unplanned: true,
+            segments: [],
+            facts: [],
+            intents: [],
+            dream: null,
+            unplanned: null,
+          });
+        }
+        if (path === '/v1/proactive') {
+          proactiveCalls += 1;
+          return json({
+            gate: true,
+            gate_reasons: [],
+            pending: [],
+            recent: [],
+            delivery_enabled: true,
+            share_pause: { paused: false, until: null },
+          });
+        }
+        if (path === '/v1/relationship/preferences') {
+          return json({
+            preferences: [],
+            share_pause: { paused: false, until: null },
+          });
+        }
+        if (path === '/v1/goals') return json({ goals: [] });
+        if (path === '/v1/settings/config') {
+          return json({
+            life: {
+              scene_ttl_minutes: 30,
+              energy_decay_per_hour: 5,
+              social_load_per_turn: 3,
+              social_load_decay_per_hour: 2,
+              max_live_plans: 3,
+            },
+            dialogue: {},
+            memory: {},
+            providers: [],
+          });
+        }
+        return json({});
+      }),
+    );
+
+    const { container } = render(<LifeNowPage onBack={() => {}} />);
+    await screen.findByTestId('life-now-headline');
+    expect(container.querySelectorAll('h1')).toHaveLength(1);
+    expect(proactiveCalls).toBe(1);
+
+    fireEvent.click(screen.getByText('更多生活记录'));
+    await screen.findByRole('heading', { name: '目标' });
+    expect(proactiveCalls).toBe(1);
+
+    fireEvent.click(screen.getByRole('tab', { name: '生活节奏' }));
+    await waitFor(() =>
+      expect(screen.getByRole('tab', { name: '生活节奏' }).getAttribute('aria-selected')).toBe('true'),
+    );
+    await screen.findByText('场景有效期（分钟）');
+    expect(container.querySelectorAll('h1')).toHaveLength(1);
+    expect(screen.getByRole('heading', { level: 1, name: '世界' })).toBeTruthy();
+  });
+});

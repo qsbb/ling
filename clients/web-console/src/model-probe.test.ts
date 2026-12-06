@@ -7,7 +7,7 @@
  * 而那正是最需要单模型探测的一类供应商。
  */
 import { describe, expect, it } from 'vitest';
-import { describeModelProbe, modelProbeBlocker, modelProbeLabel } from './components/model-settings/ProvidersPanel';
+import { describeModelProbe, modelProbeBlocker, modelProbeLabel } from './components/model-settings/shared';
 import type { ProbeResult } from './types';
 
 function result(overrides: Partial<ProbeResult> = {}): ProbeResult {

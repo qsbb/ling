@@ -1,6 +1,8 @@
 import React, { useRef, useState } from 'react';
 import { api } from '../api';
 import { explainError, type ExplainedError } from '../errors';
+import { MEMORY_SCOPE_VISIBILITY } from '../memory/memoryHelpers';
+import { ORIGIN_LABELS } from '../shared/labels';
 import type {
   MemoryRecallDebugResponse,
   MemoryRecallDebugScope,
@@ -21,20 +23,12 @@ const USAGE_META: Record<string, { label: string; tone: string }> = {
 };
 
 const ORIGIN_TEXT: Record<string, string> = {
-  user_statement: '用户陈述',
-  external_observation: '外部观察',
-  model_inference: '模型推断',
+  ...ORIGIN_LABELS,
   derived_summary: '整理摘要',
 };
 
-const VISIBILITY_TEXT: Record<string, string> = {
-  subject_private: '仅私聊',
-  group_scope: '群内可见',
-  public: '公开',
-};
-
 const SKIPPED_TEXT: Record<string, string> = {
-  low_information_greeting: '低信息寒暄或简短应答，自动对话轮次会跳过召回',
+  low_information_greeting: '简短寒暄或低信息应答，对话轮次会自动跳过记忆召回',
 };
 
 function formatSignal(value: number | null | undefined, digits = 2): string | null {
@@ -125,7 +119,7 @@ export function MemoryRecallDebugger({
               className="mem-debug__query"
               value={query}
               maxLength={500}
-              placeholder="输入一句模拟消息，查看多路候选与最终注入证据…"
+              placeholder="输入一句模拟消息，查看会想起哪些记忆与参考内容…"
               aria-label="模拟召回消息"
               data-testid="recall-debug-query"
               onChange={(e) => setQuery(e.target.value)}
@@ -204,18 +198,18 @@ export function MemoryRecallDebugger({
               {result.history_mode ? (
                 <span className="mem-debug__pill mem-debug__pill--history">历史回溯已开启</span>
               ) : null}
-              <span className="mem-debug__pill mem-debug__pill--readonly">只读无副作用</span>
+              <span className="mem-debug__pill mem-debug__pill--readonly">仅模拟测试，不会影响记忆</span>
             </div>
 
             {result.skipped_reason ? (
               <div className="mem-debug__notice" data-testid="recall-debug-skipped">
-                {SKIPPED_TEXT[result.skipped_reason] ?? `自动召回跳过原因：${result.skipped_reason}`}
+                {SKIPPED_TEXT[result.skipped_reason] ?? `跳过原因：${result.skipped_reason}`}
               </div>
             ) : null}
 
             <div className="mem-debug__funnel">
               <div className="mem-debug__metric-group">
-                <div className="mem-debug__metric-title">断言多路候选</div>
+                <div className="mem-debug__metric-title">记忆候选召回</div>
                 <div className="mem-debug__metric-row">
                   <span>最近 <strong>{diag.assertion_paths.recent}</strong></span>
                   <span>热度 <strong>{diag.assertion_paths.hot}</strong></span>
@@ -226,20 +220,20 @@ export function MemoryRecallDebugger({
               </div>
 
               <div className="mem-debug__metric-group">
-                <div className="mem-debug__metric-title">情节池</div>
+                <div className="mem-debug__metric-title">过往经历</div>
                 <div className="mem-debug__metric-row">
-                  <span>有界拉取 <strong>{diag.episode_fetched}</strong></span>
-                  <span>事件簇去重 <strong>{diag.episode_deduped}</strong></span>
+                  <span>初选条数 <strong>{diag.episode_fetched}</strong></span>
+                  <span>合并去重 <strong>{diag.episode_deduped}</strong></span>
                 </div>
               </div>
 
               <div className="mem-debug__metric-group">
-                <div className="mem-debug__metric-title">门控与裁剪</div>
+                <div className="mem-debug__metric-title">过滤与裁剪</div>
                 <div className="mem-debug__metric-row">
-                  <span>受众/时效过滤 <strong>{diag.filtered_out}</strong></span>
-                  <span>绝对门拦截 <strong>{diag.absolute_gate_rejected}</strong></span>
-                  <span>相对下限 <strong>{diag.relative_floor_rejected}</strong></span>
-                  <span>预算截断 <strong>{diag.budget_truncated}</strong></span>
+                  <span>范围与时效过滤 <strong>{diag.filtered_out}</strong></span>
+                  <span>相关度过滤 <strong>{diag.absolute_gate_rejected}</strong></span>
+                  <span>阈值过滤 <strong>{diag.relative_floor_rejected}</strong></span>
+                  <span>条数限制裁剪 <strong>{diag.budget_truncated}</strong></span>
                 </div>
               </div>
             </div>
@@ -247,14 +241,14 @@ export function MemoryRecallDebugger({
 
           <section className="panel mem-section mem-debug__hits" data-testid="recall-debug-hits">
             <header className="mem-debug__section-head">
-              <h2>命中证据（{result.hits.length}）</h2>
+              <h2>召回结果（{result.hits.length}）</h2>
             </header>
 
             {result.hits.length === 0 ? (
               <div className="mem-debug__empty" data-testid="recall-debug-zero">
                 {result.strategy === 'purge_pending'
-                  ? '当前账号存在进行中的清理任务，读侧硬门已阻断全部召回。'
-                  : '本轮零注入：没有记忆同时通过受众、有效期与绝对相关性门。'}
+                  ? '记忆正在清理中，暂时不会召回任何记录。'
+                  : '本轮没有召回任何记忆（均未达到可见范围、时效或相关度要求）。'}
               </div>
             ) : (
               <div className="mem-debug__groups">
@@ -276,9 +270,9 @@ export function MemoryRecallDebugger({
                               <div className="mem-debug__card-meta">
                                 <span>{hit.kind === 'episode' ? '情节' : '断言'}</span>
                                 <span>{ORIGIN_TEXT[hit.origin] ?? hit.origin}</span>
-                                <span>{VISIBILITY_TEXT[hit.visibility] ?? hit.visibility}</span>
+                                <span>{MEMORY_SCOPE_VISIBILITY[hit.visibility] ?? hit.visibility}</span>
                                 <span>置信 {Math.round(hit.confidence * 100)}%</span>
-                                <span>融合分 {hit.score.toFixed(4)}</span>
+                                <span>综合分 {hit.score.toFixed(4)}</span>
                               </div>
                               <div className="mem-debug__signals">
                                 {bm25 !== null ? <span className="mem-debug__sig">BM25 {bm25}</span> : null}
@@ -302,7 +296,7 @@ export function MemoryRecallDebugger({
           {result.rendered_evidence ? (
             <section className="panel mem-section mem-debug__preview" data-testid="recall-debug-rendered">
               <header className="mem-debug__section-head">
-                <h2>注入上下文预览</h2>
+                <h2>实际带入对话的记忆参考</h2>
               </header>
               <pre className="mem-debug__pre">{result.rendered_evidence}</pre>
             </section>

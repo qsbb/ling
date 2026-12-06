@@ -1,52 +1,12 @@
-/**
- * 总览页的布局补丁。
- *
- * 为什么单独一个文件：`styles.css` 由并行任务在改，这里只在**必须**改布局时
- * 覆写总览相关的规则，类名沿用 `dash` / `dash-` 前缀，不碰其它页面。
- *
- * 修的是什么：`.page` 的横向 padding 是 `max(14px, (100% - 980px) / 2)`——
- * 那是「正文 980 居中」的老公式，百分比 padding 相对的是**父元素**（`main`）宽度，
- * 而不是 `.page` 自己的宽度。总览自己又有 `max-width: 1200px; margin: 0 auto`。
- * 两套居中叠加，1440 视口下算下来是：page 1200 宽，左右各被 230px 的
- * 老公式 padding 削掉，内容只剩 740px，12 列网格每列 48.8px（要求 ≥ 60px）。
- * 这里把总览页的横向 gutter 固定成一个小的常数值，让 1200 的宽度真正给到网格。
- */
-
 .page.dash {
-  padding-left: 22px;
-  padding-right: 22px;
+  max-width: 1120px;
+  margin-inline: auto;
+  padding: 28px 24px 48px;
 }
 
 @media (max-width: 900px) {
-  /* 窄屏沿用 styles.css 的窄 gutter，避免手机上白白吃掉 16px。 */
   .page.dash {
-    padding-left: 14px;
-    padding-right: 14px;
-  }
-}
-
-/*
- * 卡片的塌陷分两件事，别混在一起：
- *
- * 1. 3 列小卡在桌面窄档放不下（≤900 内容宽时只剩 ≤203px，"精力 82 · 社交负担 12"
- *    会断成三行）——按**网格自己的宽度**查询，因为左导航在 ≤900 会收起，同一
- *    视口宽下内容宽可能差 130px，按视口写死必然一半错。
- * 2. 单列是文档定的手机档（§5：≤768px 单列），按视口切，与"这一行放不放得下"
- *    无关；769–940 保持两列 6/6。
- */
-/*
- * 阈值 1128px 的来由（实测，不是拍脑袋）：
- *
- * 3 列卡改 6 列后，同一行里 6/12 的卡会跟着半宽，观察到的 6 列卡最窄是
- * 289px（1440）；而 3 列卡要 ≥260px 才不至于把"精力 82 · 社交负担 12"
- * 断成三行，此时网格右边界 ≈ 1128。所以两头能同时满足的区间就是
- * 「网格宽 ≥ 1128」，低于它就让 3 列改 6 列。
- */
-@container dashgrid (max-width: 1128px) {
-  /* 0,3,0：`styles.css` 里 `.dash-card--span3` 是 0,1,0，`.dash__grid …` 只有
-   * 0,2,0——0,2,0 与它打平会输给加载顺序，必须再高一档。 */
-  .dash .dash__grid .dash-card--span3 {
-    grid-column: span 6;
+    padding: 20px 16px 36px;
   }
 }
 
@@ -58,22 +18,6 @@
   }
 }
 
-/*
- * 不支持容器查询的环境：退回视口断点。左导航常驻时内容宽 ≈ 视口 − 244，
- * 所以网格 1128 对应视口 ≈1378。
- */
-@supports not (container-type: inline-size) {
-  @media (max-width: 1378px) {
-    .dash .dash__grid .dash-card--span3 {
-      grid-column: span 6;
-    }
-  }
-}
-
-/*
- * 375px：页头纵向堆叠（标题一行、更新时间与刷新一行），
- * 否则"更新于 …"和"刷新"会把标题挤到换行。
- */
 @media (max-width: 560px) {
   .dash__head {
     flex-direction: column;
@@ -92,15 +36,6 @@
   }
 }
 
-/*
- * 失败态面板。
- *
- * 原来这里用的是 `page__error`——而这个类在 `styles.css` 里**根本不存在**
- * （用 `document.styleSheets` 逐条找过，一条规则都没有），于是「读不到数据」
- * 只剩一行裸文字：图标飘在文字上方、没有边框底色、也不像告警。
- * 现在给它一个真的告警外观：左侧色条 + 浅底 + 一行图标/正文/按钮。
- * 类名带 `dash-` 前缀，不动别的页面；App.tsx 里「无法识别的路由」也复用这个面板。
- */
 .dash-error {
   display: flex;
   align-items: center;
@@ -138,7 +73,6 @@
   flex: none;
 }
 
-/* 「无法识别的路由」面板上的两个出口（回到总览 / 回到聊天）。 */
 .dash-error .dash-error__actions {
   flex: none;
   display: flex;
@@ -146,23 +80,12 @@
   gap: 8px;
 }
 
-/* 窄屏：正文与按钮不再挤在同一行，按钮单独占一行。 */
 @media (max-width: 560px) {
   .dash-error .dash-error__actions {
     width: 100%;
   }
 }
 
-/* ---------------------------------------------------------- 分段失败与空态 */
-
-/*
- * 分段级 `unavailable`（这块读不到）与 `empty`（确实没有）必须长得不一样。
- *
- * 原来两者共用 `.dash-card__muted`：同一种 12px 灰字，只有文案不同，
- * 而"查询失败"和"事实为空"的处理方式完全不同。这里给失败态一个卡内小告警条
- * （图标 + 淡警示底），与 `empty` 的裸灰字区分开；整页失败仍是 `.dash-error`
- * 那个横跨全页的大面板，两者分量与范围都不同，不会撞车。
- */
 .dash-card__unavailable {
   display: flex;
   align-items: center;
@@ -181,15 +104,11 @@
   margin-top: 1px;
 }
 
-/* 文字允许换行（375px 下"暂时读不到这块数据 + 重试"不能撑破卡片）。 */
 .dash-card__unavailable-text {
   flex: 1 1 auto;
   min-width: 0;
 }
 
-/* ------------------------------------------------------------ 日程/承诺标记 */
-
-/* 日程/承诺右侧的元信息（不是今天、状态、承诺等级）排成一行，靠 gap 分隔。 */
 .dash .dash-list__meta {
   display: inline-flex;
   align-items: center;
@@ -200,7 +119,6 @@
   white-space: nowrap;
 }
 
-/* 「不是今天」：后端 agenda 会把过期日程一并返回，日期之外再给一个显式标记。 */
 .dash-list__flag {
   display: inline-block;
   padding: 0 4px;
@@ -213,27 +131,8 @@
   white-space: nowrap;
 }
 
-/* 已取消 / 送不出去 / 已送到：别让它们看起来和待履行一样。
- * 选择器必须带 `.dash`（0,2,0）：dashboard.css 先于 styles.css 加载，
- * 裸类名会被 styles.css 里 `.dash-list__meta` 的灰色压掉（实测过一次）。 */
 .dash .dash-list__meta--inactive {
   color: var(--warn);
-}
-
-/* ---------------------------------------------------------------- hover 反馈 */
-
-/*
- * 卡片与「详细」此前没有任何 hover 态（实测前后 computed style 完全一致），
- * 让人看不出"这里能点 / 这张卡是活的"。卡片只做轻微描边+投影（整卡不可点，
- * 所以不给 cursor:pointer），按钮再叠一层浅底，两者观感一致。
- */
-.dash-card {
-  transition: border-color 120ms ease, box-shadow 120ms ease;
-}
-
-.dash-card:hover {
-  border-color: var(--line-strong);
-  box-shadow: var(--shadow-card);
 }
 
 .dash .dash-card__action {
@@ -246,15 +145,6 @@
   background: var(--accent-soft);
 }
 
-/* ------------------------------------------------------------ 手机触控目标 */
-
-/*
- * 手机上「详细」22.5×17.6、「刷新」51.5×23.2，低于 44×44 的触控下限。
- * 用 padding + 等量负 margin 把**命中区**撑到 44×44，视觉密度不变
- * （字号、字距、行高、相对位置都没动，只是可点范围变大）。
- * 选择器带 `.dash` 前缀（0,2,0）：dashboard.css 在 styles.css 之前加载，
- * 同等特异度会输给它。
- */
 @media (max-width: 900px) {
   .dash .dash__refresh,
   .dash .dash-card__action {
@@ -263,33 +153,29 @@
     justify-content: center;
     min-width: 44px;
     min-height: 44px;
-    padding: 14px 8px;
-    margin: -14px -8px;
+    padding: 8px 12px;
+  }
+
+  .dash .dash-card__retry {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 44px;
+    min-height: 44px;
+    padding: 8px 12px;
   }
 }
 
-
-/* ------------------------------------------------ 卡片首层的视觉收敛（§5） */
-
-/*
- * 卡片标题降到 h3 之后字号也跟着收敛：标题只做"这块是什么"的定位，
- * 主值（`.dash-now__line strong`）才是人扫一眼要看到的东西。
- */
 .dash .dash-card__title {
   font-size: 12.5px;
   letter-spacing: 0.04em;
 }
 
-/* 卡片主体的主值统一一档：区块多了以后，卡片内部不能再各说各的字号。 */
 .dash .dash-card__body {
   font-size: 13px;
   line-height: 1.55;
 }
 
-/*
- * 右上角的语义标记（如「未安排」）。
- * 只表达结论，不表达状态码；虚线边框与「接下来」的虚线关系标签同一种语言。
- */
 .dash .dash-card__badge {
   padding: 0 6px;
   border: 1px dashed var(--line-strong);
@@ -300,12 +186,10 @@
   white-space: nowrap;
 }
 
-/* 「未来意向」是意向不是日程：整块用更低的对比度，别和「今天的节奏」抢注意力。 */
 .dash .dash-card[data-testid='dash-未来意向'] {
-  background: color-mix(in srgb, var(--paper-sunken) 45%, var(--surface, #fff));
+  background: color-mix(in srgb, var(--paper-sunken) 45%, var(--paper-raised));
 }
 
-/* 失败态里的重试按钮：和告警条同一行，命中区在窄屏 ≥44px（见下方媒体查询）。 */
 .dash .dash-card__retry {
   background: none;
   border: 1px solid currentColor;
@@ -322,29 +206,12 @@
   background: color-mix(in srgb, var(--warn) 14%, transparent);
 }
 
-@media (max-width: 900px) {
-  .dash .dash-card__retry {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    min-width: 44px;
-    min-height: 44px;
-    padding: 10px 12px;
-    margin: -10px -6px -10px 0;
-  }
-}
-
-/* ------------------------------------------------ 连接状态：页顶可跳转告警 */
-
-/*
- * 「渠道与模型」在页尾。它读不到时人不会滚下去看，而这正是"她没反应"
- * 最常见的原因——页顶给一条能跳过去的告警条。
- */
 .dash .dash-jump {
   grid-column: 1 / -1;
   display: flex;
   align-items: center;
-  gap: 6px;
+  justify-content: space-between;
+  gap: 8px;
   padding: 8px 12px;
   border: 1px solid var(--line-strong);
   border-left: 3px solid var(--warn);
@@ -355,31 +222,18 @@
   text-decoration: none;
 }
 
+.dash .dash-jump button {
+  flex-shrink: 0;
+}
+
 .dash .dash-jump:hover {
   text-decoration: underline;
 }
 
-/* 锚点跳转时给目标卡片一个短暂的视觉落点，别让人自己找。 */
 .dash .dash-card[data-testid='dash-渠道与模型'] {
   scroll-margin-top: 12px;
 }
 
-/* ------------------------------------------------------ 上游回退（默认参数）提示 */
-
-/*
- * 「这个数字是兜底值」的提示条（`FallbackHint`）。
- *
- * 为什么它必须存在：同一句「下次大约 14:20」在"日程真的算出来的"和"日程读不到、
- * 回退到默认节奏"两种情况下长得一模一样。不标来源 = 把兜底值伪装成她的真实
- * 状态，而这正是本项目「不编造」要挡的事。
- *
- * 为什么**不**用 `--warn`（告警黄）：上游为空（今天没排日程）是正常状态，
- * 不是故障。用告警色会把"今天没安排"读成"出错了"，与 `dash-card__unavailable`
- * （真的读不到）就分不开了。这里用中性底 + 左侧虚线，只表示"这句有附加说明"。
- *
- * 选择器带 `.dash`（0,2,0）：dashboard.css 先于 styles.css 加载，
- * 裸类名会被同等特异度的规则压掉（`.dash-list__meta` 那次踩过）。
- */
 .dash .dash-fallback {
   margin: 8px 0 0;
   padding: 6px 8px;
@@ -389,7 +243,6 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
-  /* 长句必须能断行：375px 下"默认参数 + 原因"这一行是卡里最长的文本。 */
   min-width: 0;
   overflow-wrap: anywhere;
 }
@@ -401,8 +254,6 @@
   line-height: 1.5;
 }
 
-/* 标签本身不换行，但**不**强撑宽度：`max-width: 100%` + 行内流式排布，
- * 所以它后面那半句在窄屏上照样能折行。 */
 .dash .dash-fallback__tag {
   display: inline-block;
   max-width: 100%;
@@ -416,15 +267,25 @@
   white-space: nowrap;
 }
 
-/* 第二行是"这不是她的状态"那句：比原因低一档，但仍是正文色阶，不是灰到看不见。 */
 .dash .dash-fallback__note {
   margin: 0;
   color: var(--ink-faint);
   font-size: 11.5px;
   line-height: 1.5;
 }
-.dash .dash-board { display: grid; gap: 22px; }
-.dash .dash-board__main { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 4fr); gap: clamp(20px, 3.6vw, 48px); align-items: start; }
+
+.dash .dash-board {
+  display: grid;
+  gap: 22px;
+}
+
+.dash .dash-board__main {
+  display: grid;
+  grid-template-columns: minmax(0, 5fr) minmax(0, 4fr);
+  gap: clamp(20px, 3.6vw, 48px);
+  align-items: start;
+}
+
 .dash .dash-board__stream {
   min-width: 0;
   padding: 16px 18px 8px;
@@ -432,7 +293,14 @@
   border-radius: 14px;
   background: var(--paper-raised);
 }
-.dash .dash-board .dash-zone { display: block; margin: 0; padding: 0 0 10px; border: 0; }
+
+.dash .dash-board .dash-zone {
+  display: block;
+  margin: 0;
+  padding: 0 0 10px;
+  border: 0;
+}
+
 .dash .dash-board .dash-zone__title {
   font-family: var(--font-serif);
   font-size: 17px;
@@ -440,8 +308,19 @@
   letter-spacing: 0.02em;
   color: var(--ink);
 }
-.dash .dash-board__actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 10px; }
-.dash .dash-board__actions button { min-height: 44px; }
+
+.dash .dash-board__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  margin-bottom: 10px;
+}
+
+.dash .dash-board__actions button {
+  min-height: 44px;
+}
+
 .dash .dash-board .dash-card {
   grid-column: auto;
   background: none;
@@ -453,11 +332,11 @@
   overflow-wrap: anywhere;
   box-shadow: none;
 }
-.dash .dash-board .dash-card:hover {
-  border-color: var(--line);
-  box-shadow: none;
+
+.dash .dash-board [data-testid='dash-此刻'] .dash-now__line strong {
+  font-size: 22px;
 }
-.dash .dash-board [data-testid='dash-此刻'] .dash-now__line strong { font-size: 22px; }
+
 .dash .dash-board__details {
   min-width: 0;
   border: 1px solid var(--line);
@@ -465,9 +344,11 @@
   background: var(--paper-raised);
   padding: 0 18px;
 }
+
 .dash .dash-board__details[open] {
   padding-bottom: 12px;
 }
+
 .dash .dash-board__details > summary {
   display: flex;
   align-items: center;
@@ -484,9 +365,11 @@
   font-weight: 500;
   user-select: none;
 }
+
 .dash .dash-board__details > summary::-webkit-details-marker {
   display: none;
 }
+
 .dash .dash-board__details > summary::after {
   content: '';
   flex: none;
@@ -498,23 +381,35 @@
   transform: rotate(-45deg);
   transition: transform 0.16s ease, border-color 0.16s ease;
 }
+
 .dash .dash-board__details[open] > summary::after {
   transform: rotate(45deg);
   border-color: var(--accent);
 }
+
 .dash .dash-board__details > summary:hover {
   color: var(--accent);
 }
+
 .dash .dash-board__details > .dash-board__main {
   gap: 18px 32px;
 }
-.dash .dash-board .dash-jump { justify-content: space-between; }
-.dash .dash-board .dash-jump button { flex-shrink: 0; }
+
 @media (max-width: 900px) {
-  .dash .dash-board__main { grid-template-columns: minmax(0, 1fr); gap: 16px; }
-  .dash .dash-board__stream { padding: 14px 14px 6px; }
-  .dash .dash-board__details { padding: 0 14px; }
+  .dash .dash-board__main {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 16px;
+  }
+
+  .dash .dash-board__stream {
+    padding: 14px 14px 6px;
+  }
+
+  .dash .dash-board__details {
+    padding: 0 14px;
+  }
 }
+
 @media (prefers-reduced-motion: reduce) {
   .dash .dash-board__details > summary::after {
     transition: none;

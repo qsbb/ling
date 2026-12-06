@@ -657,102 +657,112 @@
   flex: none;
 }
 
+.turn-telemetry {
+  margin-bottom: 14px;
+}
+
+.turn-telemetry__head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 8px;
+}
+
 /* ----------------------------------------------------- 夜间模式 Nocturne Atelier */
 
 :root[data-theme="dark"] .logs__viewport,
 :root[data-theme="dark"] .logs__telemetry-drawer,
 :root[data-theme="dark"] .logs__settings-panel {
-  background: var(--bg-surface, #1d1d1a);
-  border-color: var(--border-subtle, #2e2d29);
+  background: var(--paper-raised);
+  border-color: var(--line-strong);
 }
 
 :root[data-theme="dark"] .logs__select,
 :root[data-theme="dark"] .logs__input,
 :root[data-theme="dark"] .logs__chip {
-  background: var(--bg-surface, #1d1d1a);
-  border-color: var(--border-subtle, #2e2d29);
-  color: var(--ink, #e9e4db);
+  background: var(--paper-raised);
+  border-color: var(--line-strong);
+  color: var(--ink);
 }
 
 :root[data-theme="dark"] .logs__chip:hover {
-  border-color: #95ad7e;
+  border-color: var(--accent);
 }
 
 :root[data-theme="dark"] .logs__chip--active {
-  background: rgba(149, 173, 126, 0.18);
-  border-color: rgba(149, 173, 126, 0.48);
-  color: #c9dbb7;
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent-hover);
 }
 
 :root[data-theme="dark"] .logs__chip--danger {
-  color: #e48e82;
-  border-color: rgba(228, 142, 130, 0.36);
-  background: rgba(228, 142, 130, 0.1);
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 40%, transparent);
+  background: var(--danger-soft);
 }
 
 :root[data-theme="dark"] .logs__chip--warn {
-  color: #e0bf78;
-  border-color: rgba(224, 191, 120, 0.34);
-  background: rgba(224, 191, 120, 0.09);
+  color: var(--warn);
+  border-color: color-mix(in srgb, var(--warn) 40%, transparent);
+  background: var(--warn-soft);
 }
 
 :root[data-theme="dark"] .logs__live-pill {
-  color: #b7cca3;
-  background: rgba(149, 173, 126, 0.16);
-  border-color: rgba(149, 173, 126, 0.35);
+  color: var(--ok);
+  background: var(--ok-soft);
+  border-color: color-mix(in srgb, var(--ok) 35%, transparent);
 }
 
 :root[data-theme="dark"] .logs__live-pill--paused {
-  color: #e0bf78;
-  background: rgba(224, 191, 120, 0.12);
-  border-color: rgba(224, 191, 120, 0.32);
+  color: var(--warn);
+  background: var(--warn-soft);
+  border-color: color-mix(in srgb, var(--warn) 35%, transparent);
 }
 
 :root[data-theme="dark"] .logs__boundary {
-  background: rgba(255, 255, 255, 0.025);
-  border-left-color: var(--border-subtle, #3a3832);
-  color: var(--ink-faint, #8f887d);
+  background: var(--paper-sunken);
+  border-left-color: var(--line-strong);
+  color: var(--ink-faint);
 }
 
 :root[data-theme="dark"] .logs__row:hover {
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--paper-hover);
 }
 
 :root[data-theme="dark"] .logs__row--error {
-  border-left-color: #e48e82;
-  background: rgba(228, 142, 130, 0.09);
+  border-left-color: var(--danger);
+  background: var(--danger-soft);
 }
 
 :root[data-theme="dark"] .logs__row--warning {
-  border-left-color: #e0bf78;
-  background: rgba(224, 191, 120, 0.07);
+  border-left-color: var(--warn);
+  background: var(--warn-soft);
 }
 
 :root[data-theme="dark"] .logs__level--error {
-  color: #e48e82;
+  color: var(--danger);
 }
 
 :root[data-theme="dark"] .logs__level--warning {
-  color: #e0bf78;
+  color: var(--warn);
 }
 
 :root[data-theme="dark"] .logs__logger {
-  color: #95ad7e;
+  color: var(--accent);
 }
 
 :root[data-theme="dark"] .logs__setting:hover {
-  background: rgba(255, 255, 255, 0.05);
+  background: var(--paper-hover);
 }
 
 :root[data-theme="dark"] .logs__jump-bottom {
-  background: #95ad7e;
-  border-color: #95ad7e;
-  color: #141413;
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
 }
 
 /* ------------------------------------------------- 轻互动微标签（零正文回合） */
 
-/* 贴表情 / 戳一戳 / 表情包：一枚小胶囊，跟在消息后面；零正文时它就是整条消息。 */
 .logs__light {
   display: inline-flex;
   align-items: center;
@@ -760,7 +770,7 @@
   margin-left: 8px;
   padding: 0 8px;
   border-radius: 999px;
-  border: 1px solid rgba(106, 114, 88, 0.32);
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
   background: var(--accent-soft);
   color: var(--accent-hover);
   font-family: var(--font-ui);
@@ -780,13 +790,13 @@
 }
 
 :root[data-theme="dark"] .logs__light {
-  border-color: rgba(149, 173, 126, 0.38);
-  background: rgba(149, 173, 126, 0.14);
-  color: #c9dbb7;
+  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+  background: var(--accent-soft);
+  color: var(--accent-hover);
 }
 
 :root[data-theme="dark"] .logs__message-empty {
-  color: var(--ink-faint, #7e796e);
+  color: var(--ink-faint);
 }
 
 /* 消息处理状态与运行日志共用同一个页面，但不把历史事件当成当前处理结果。 */

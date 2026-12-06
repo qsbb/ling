@@ -13,6 +13,13 @@ function errorText(cause: unknown) {
   return cause instanceof Error ? cause.message : '操作失败，请刷新后再试。';
 }
 
+function approvalKeyOf(rows: readonly PracticeRecord[] | null | undefined): string | null {
+  const active = rows?.find((row) => isActivePractice(row.state));
+  return active?.state === 'proposed' && active.proposal_sha256
+    ? `${active.id}:${active.proposal_sha256}`
+    : null;
+}
+
 export function PrivatePracticeDisclosure() {
   const [opened, setOpened] = useState(false);
   return (
@@ -49,7 +56,9 @@ export function PrivatePracticePanel({ active = true }: { active?: boolean }) {
     try {
       const current = await api.listPrivatePractices(control.signal);
       if (!control.signal.aborted && version === revision.current) {
+        const nextKey = approvalKeyOf(current);
         setRows(current);
+        setCheckedDigest((prev) => (prev === nextKey ? prev : null));
         setReady(true);
         setUnavailable(false);
       }
@@ -150,7 +159,6 @@ export function PrivatePracticePanel({ active = true }: { active?: boolean }) {
 
   const proposeDigest = outstanding?.state === 'proposed' ? outstanding.proposal_sha256 : null;
   const approvalKey = proposeDigest && outstanding ? `${outstanding.id}:${proposeDigest}` : null;
-  useEffect(() => { setCheckedDigest(null); }, [approvalKey]);
   return (
     <section aria-label="私下练习工作区">
       <p className="panel__note">你先定一个时间范围，角色可以选时间，也可以不做。提交只请求选时间；未经第二次批准，摘录不会发送给执行模型。产物仅在此处查看，不进入聊天或日历。</p>

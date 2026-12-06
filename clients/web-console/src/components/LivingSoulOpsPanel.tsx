@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { api } from '../api';
+import { ApiError, api } from '../api';
+import { explainError, type ExplainedError } from '../errors';
 import type {
   LivingStateResponse,
   LivingStrataResponse,
@@ -35,9 +36,14 @@ export function LivingSoulOpsPanel(): React.ReactElement {
   const [state, setState] = useState<LivingStateResponse | null>(null);
   const [unsent, setUnsent] = useState<UnsentDraftRecord[]>([]);
   const [canon, setCanon] = useState<SelfCanonRecord[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<ExplainedError | null>(null);
+  const [resolvingId, setResolvingId] = useState<string | null>(null);
 
   const load = useCallback(async (signal?: AbortSignal) => {
-    const [l, st, ls, ud, sc] = await Promise.allSettled([
+    setLoading(true);
+    setError(null);
+    const results = await Promise.allSettled([
       api.livingOpenLoops(signal),
       api.livingStrata(signal),
       api.livingState(signal),
@@ -45,11 +51,25 @@ export function LivingSoulOpsPanel(): React.ReactElement {
       api.livingSelfCanon(signal),
     ]);
     if (signal?.aborted) return;
+
+    const [l, st, ls, ud, sc] = results;
     if (l.status === 'fulfilled') setLoops(l.value.loops);
     if (st.status === 'fulfilled') setStrata(st.value);
     if (ls.status === 'fulfilled') setState(ls.value);
     if (ud.status === 'fulfilled') setUnsent(ud.value.drafts);
     if (sc.status === 'fulfilled') setCanon(sc.value.entries);
+
+    const firstRejected = results.find(
+      (result): result is PromiseRejectedResult => result.status === 'rejected',
+    );
+    if (
+      firstRejected &&
+      results.every((result) => result.status === 'rejected') &&
+      !(firstRejected.reason instanceof ApiError && [403, 404, 405].includes(firstRejected.reason.status))
+    ) {
+      setError(explainError(firstRejected.reason));
+    }
+    setLoading(false);
   }, []);
 
   useEffect(() => {
@@ -59,20 +79,39 @@ export function LivingSoulOpsPanel(): React.ReactElement {
   }, [load]);
 
   async function handleResolve(loopId: string): Promise<void> {
+    if (resolvingId) return;
+    setResolvingId(loopId);
+    setError(null);
     try {
       await api.resolveOpenLoop(loopId);
       setLoops((prev) => prev.map((x) => (x.loop_id === loopId ? { ...x, state: 'resolved' } : x)));
-    } catch {
-      /* 运维视图静默忽略 */
+    } catch (cause) {
+      setError(explainError(cause));
+    } finally {
+      setResolvingId(null);
     }
   }
 
   return (
     <div className="mem-content" data-testid="living-soul-ops-panel">
+      {loading ? (
+        <p className="page__hint" role="status">正在读取动态自我状态…</p>
+      ) : null}
+
+      {error ? (
+        <div className="kb__error" role="alert">
+          <strong>{error.reason}</strong>
+          {error.hint ? <p>{error.hint}</p> : null}
+          <button type="button" className="button button--small" onClick={() => void load()}>
+            重试
+          </button>
+        </div>
+      ) : null}
+
       {state ? (
         <section className="panel mem-section">
           <h2>动态自我状态（情绪惯性与社交电量）</h2>
-          <div className="mem-debug__funnel" style={{ marginTop: 8 }}>
+          <div className="mem-debug__funnel world-section__list">
             <div className="mem-debug__metric-group">
               <div className="mem-debug__metric-title">情绪与电量</div>
               <div className="mem-debug__metric-row">
@@ -104,7 +143,7 @@ export function LivingSoulOpsPanel(): React.ReactElement {
         {loops.length === 0 ? (
           <p className="panel__note">暂无活跃牵挂线头或角色多日弧线。</p>
         ) : (
-          <ul className="mem-core-list" style={{ marginTop: 8 }}>
+          <ul className="mem-core-list world-section__list">
             {loops.map((loop) => (
               <li key={loop.loop_id} className="mem-core-item">
                 <div className="mem-core-item__head">
@@ -116,8 +155,13 @@ export function LivingSoulOpsPanel(): React.ReactElement {
                 {loop.context_note ? <p className="mem-core-item__text">{loop.context_note}</p> : null}
                 {(loop.state === 'open' || loop.state === 'mentioned') ? (
                   <div className="mem-core-item__actions">
-                    <button type="button" className="btn mem-action" onClick={() => void handleResolve(loop.loop_id)}>
-                      标记闭合
+                    <button
+                      type="button"
+                      className="btn mem-action"
+                      disabled={resolvingId !== null}
+                      onClick={() => void handleResolve(loop.loop_id)}
+                    >
+                      {resolvingId === loop.loop_id ? '处理中…' : '标记闭合'}
                     </button>
                   </div>
                 ) : null}
@@ -130,7 +174,7 @@ export function LivingSoulOpsPanel(): React.ReactElement {
       {strata && (strata.shared_symbols.length > 0 || strata.milestones.length > 0) ? (
         <section className="panel mem-section">
           <h2>专属暗梗与关系里程碑</h2>
-          <ul className="mem-core-list" style={{ marginTop: 8 }}>
+          <ul className="mem-core-list world-section__list">
             {strata.shared_symbols.map((sym) => (
               <li key={sym.symbol_id} className="mem-core-item">
                 <div className="mem-core-item__head">
@@ -156,7 +200,7 @@ export function LivingSoulOpsPanel(): React.ReactElement {
       {canon.length > 0 ? (
         <section className="panel mem-section" data-testid="living-self-canon">
           <h2>她说过的自己（{canon.length}）</h2>
-          <ul className="mem-core-list" style={{ marginTop: 8 }}>
+          <ul className="mem-core-list world-section__list">
             {canon.map((entry) => (
               <li key={entry.entry_id} className="mem-core-item">
                 <div className="mem-core-item__head">
@@ -176,7 +220,7 @@ export function LivingSoulOpsPanel(): React.ReactElement {
       {unsent.length > 0 ? (
         <section className="panel mem-section">
           <h2>未发出的关心草稿（仅私聊留白）</h2>
-          <ul className="mem-core-list" style={{ marginTop: 8 }}>
+          <ul className="mem-core-list world-section__list">
             {unsent.map((d) => (
               <li key={d.draft_id} className="mem-core-item">
                 <div className="mem-core-item__head">

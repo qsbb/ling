@@ -8,6 +8,7 @@
 
 import type {
   BindingMode,
+  ProbeResult,
   ProfileDraftInput,
   ProfileResolution,
   ProviderDraftInput,
@@ -846,4 +847,79 @@ export function MessageBanner({ message }: { message: PanelMessage }) {
       {message.detail ? <div className="ms-banner__detail">{message.detail}</div> : null}
     </div>
   );
+}
+
+export function LimitField({
+  label,
+  value,
+  onChange,
+}: {
+  label: string;
+  value: number | null;
+  onChange: (value: number | null) => void;
+}) {
+  const shown = value === null || value < 0 ? '' : String(value);
+  return (
+    <label className="ms-field">
+      <span className="ms-field__label">{label}</span>
+      <input
+        className="ms-input"
+        type="number"
+        min={-1}
+        value={shown}
+        placeholder="-1"
+        onChange={(event) => {
+          const raw = event.target.value.trim();
+          if (raw === '') {
+            onChange(-1);
+            return;
+          }
+          const next = Number.parseInt(raw, 10);
+          onChange(Number.isFinite(next) ? next : -1);
+        }}
+      />
+    </label>
+  );
+}
+
+export function modelProbeBlocker(input: {
+  published: boolean;
+  dirty: boolean;
+  probing: boolean;
+}): 'published' | 'dirty' | 'probing' | null {
+  if (!input.published) return 'published';
+  if (input.dirty) return 'dirty';
+  if (input.probing) return 'probing';
+  return null;
+}
+
+export function modelProbeLabel(
+  probing: boolean,
+  blocker: 'published' | 'dirty' | 'probing' | null,
+): string {
+  if (probing || blocker === 'probing') return '测试中…';
+  if (blocker === 'published') return '先保存';
+  if (blocker === 'dirty') return '先保存修改';
+  return '测试';
+}
+
+export function describeModelProbe(result: ProbeResult) {
+  const status = result.status ?? (result.ok ? 'available' : 'unavailable');
+  const text = status === 'available'
+    ? `可用${result.latency_ms > 0 ? ` · ${result.latency_ms} 毫秒` : ''}`
+    : `${status === 'inconclusive' ? '未能判定' : '不可用'} · ${result.detail}`;
+  return { text, status };
+}
+
+export function baseUrlPlaceholder(kind: string): string {
+  if (kind === 'fake') return '内置供应商不需要地址';
+  if (kind === 'cloudflare_embedding') {
+    return '可留空（用账号 ID 拼官方端点），或填完整地址';
+  }
+  if (kind === 'openai_embedding') return 'https://api.openai.com/v1（或 Ollama / 硅基流动等兼容地址）';
+  if (kind === 'siliconflow_rerank') return 'https://api.siliconflow.cn/v1';
+  if (kind === 'openai_rerank') return 'https://…/v1（兼容 /rerank 接口）';
+  if (kind === 'siliconflow_asr') return '可留空，默认 https://api.siliconflow.cn/v1';
+  if (kind === 'dashscope_asr') return '可填百炼工作空间地址，留空使用北京默认端点';
+  return 'https://…/v1';
 }

@@ -29,7 +29,6 @@ import {
   formatAsOf,
   formsOf,
 } from './components/ConnectorsPage';
-import { SETTINGS_GROUPS } from './components/SettingsHub';
 import {
   FIELD_IDS_FOR_TESTS,
   makeAccessGroup,
@@ -735,19 +734,12 @@ describe('页面状态：草稿从 GET 来，按 (scope, instance_id) 分区', (
 });
 
 describe('路由与入口', () => {
-  it('解析 /settings/connectors 并可反向生成同一路径', () => {
+  it('解析 /settings/connectors 与 /extensions 并可反向生成同一路径', () => {
     expect(parseRoute('/settings/connectors')).toEqual({ name: 'connectors' });
     expect(parseRoute('/settings/connectors/')).toEqual({ name: 'connectors' });
     expect(routePath({ name: 'connectors' })).toBe('/settings/connectors');
-  });
-
-  it('设置中心的入口指向真实路由（不是拼错的地址）', () => {
-    const entry = SETTINGS_GROUPS.flatMap((group) => group.entries).find(
-      (item) => item.testid === 'open-connectors',
-    );
-    expect(entry).toBeDefined();
-    expect(entry?.path).toBe('/settings/connectors');
-    expect(parseRoute(entry?.path ?? '')).toEqual({ name: 'connectors' });
+    expect(parseRoute('/extensions')).toEqual({ name: 'extensions' });
+    expect(routePath({ name: 'extensions' })).toBe('/extensions');
   });
 });
 

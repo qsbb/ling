@@ -29,8 +29,6 @@ interface ChatPageProps {
   onCloseSidebar: () => void;
   onTestMode: (value: boolean) => void;
   onOpenSettings: () => void;
-  onOpenPersona: () => void;
-  onLogout: () => void;
 }
 
 function useElapsed(startedAt: number | null): string {
@@ -129,8 +127,6 @@ export function ChatPage({
   onCloseSidebar,
   onTestMode,
   onOpenSettings,
-  onOpenPersona,
-  onLogout,
 }: ChatPageProps) {
   const chat = useChat(sessionId, onTestMode);
   const locationHref = useLocationHref();
@@ -360,6 +356,8 @@ export function ChatPage({
         closePrompt();
         return;
       }
+      setSettingsOpen(false);
+      setVoiceCallOpen(false);
       promptOpenerRef.current = trigger;
       promptScrollRef.current = listRef.current?.scrollTop ?? null;
       setPromptOpenKey(message.key);
@@ -397,9 +395,6 @@ export function ChatPage({
         onRename={chat.renameSession}
         onPin={chat.pinSession}
         onMove={chat.moveSession}
-        onNavigateSettings={onOpenSettings}
-        onNavigatePersona={onOpenPersona}
-        onLogout={onLogout}
       />
 
       <section className="chat-main" aria-label="对话">
@@ -499,7 +494,11 @@ export function ChatPage({
                 type="button"
                 className="ghost-button"
                 data-testid="voice-call-toggle"
-                onClick={() => setVoiceCallOpen(true)}
+                onClick={() => {
+                  setSettingsOpen(false);
+                  if (promptOpenKey !== null) closePrompt();
+                  setVoiceCallOpen(true);
+                }}
               >
                 语音通话
               </button>
@@ -512,7 +511,11 @@ export function ChatPage({
                 aria-expanded={settingsOpen}
                 aria-controls="active-window-policy"
                 data-testid="session-settings-toggle"
-                onClick={() => setSettingsOpen((current) => !current)}
+                onClick={() => {
+                  setVoiceCallOpen(false);
+                  if (promptOpenKey !== null) closePrompt();
+                  setSettingsOpen((current) => !current);
+                }}
               >
                 会话设置
               </button>
@@ -525,6 +528,7 @@ export function ChatPage({
           </div>
         </header>
 
+        <div className="chat-main__body">
         {canEditPolicy && session ? (
           <SessionSettingsPanel
             open={settingsOpen}
@@ -786,7 +790,7 @@ export function ChatPage({
         <VoiceCallOverlay
           open={voiceCallOpen}
           busy={busy}
-          lastReplyText={[...chat.messages].reverse().find((m) => m.role === 'actor')?.text || ''}
+          lastReplyText={latestActorMessage?.text || ''}
           onSendText={(text) => chat.send(text)}
           onInterrupt={() => chat.stop()}
           onOpenModelSettings={() => {
@@ -812,6 +816,7 @@ export function ChatPage({
             </button>
           </div>
         ) : null}
+        </div>
       </section>
 
       {promptEnabled ? (

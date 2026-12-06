@@ -110,9 +110,6 @@ function renderSidebar(sessions: SessionRecord[], user = USER): string {
       onRename={async () => true}
       onPin={async () => undefined}
       onMove={async () => undefined}
-      onNavigateSettings={() => undefined}
-      onNavigatePersona={() => undefined}
-      onLogout={() => undefined}
     />,
   );
 }

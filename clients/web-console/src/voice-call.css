@@ -85,7 +85,7 @@
 .vcall-error {
   padding: 10px 12px;
   border-radius: 10px;
-  border: 1px solid #d8b4ac;
+  border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent);
   background: var(--danger-soft);
   color: var(--danger);
   font-size: 13px;

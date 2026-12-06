@@ -53,7 +53,6 @@ export function mainPage(props: MainPageProps): ReactElement {
   const { route, user, sidebarOpen, onCloseSidebar, onTestMode, onUserChange, onLogout, onGo } = props;
   const goSettings = () => onGo(routePath({ name: 'settings' }));
   const goChat = () => onGo(routePath({ name: 'chat', sessionId: null }));
-  const goPersona = () => onGo(routePath({ name: 'persona' }));
 
   switch (route.name) {
     case 'dashboard':
@@ -63,6 +62,8 @@ export function mainPage(props: MainPageProps): ReactElement {
           onOpenNow={() => onGo(routePath({ name: 'world' }))}
           onOpenChat={goChat}
           onOpenSettings={goSettings}
+          onOpenRelationships={() => onGo(routePath({ name: 'relationships' }))}
+          onOpenModel={() => onGo(routePath({ name: 'model' }))}
         />
       );
     case 'chat':
@@ -74,8 +75,6 @@ export function mainPage(props: MainPageProps): ReactElement {
           onCloseSidebar={onCloseSidebar}
           onTestMode={onTestMode}
           onOpenSettings={goSettings}
-          onOpenPersona={goPersona}
-          onLogout={onLogout}
         />
       );
     case 'world':
@@ -83,12 +82,12 @@ export function mainPage(props: MainPageProps): ReactElement {
     case 'extensions':
       return user.role === 'owner'
         ? <ExtensionsPage onBack={goChat} />
-        : <p className="page__hint">扩展与渠道由所有者管理。</p>;
+        : <ForbiddenPage title="扩展与渠道" detail="扩展与渠道由所有者管理。" onGo={onGo} />;
     case 'live':
       return user.role === 'owner' && props.live ? (
         <LivePage current={props.live.data} statusError={props.live.error} refresh={props.live.refresh}
           onGo={onGo} onStop={props.onStopLive ?? (() => undefined)} />
-      ) : <p className="page__hint">直播控制台由所有者管理。</p>;
+      ) : <ForbiddenPage title="直播控制台" detail="直播控制台由所有者管理。" onGo={onGo} />;
     case 'settings':
       return <SettingsHub onBack={goChat} onOpen={onGo} />;
     case 'model':
@@ -98,13 +97,8 @@ export function mainPage(props: MainPageProps): ReactElement {
     case 'memoryGraph':
       return <MemoryPage user={user} forcedTab="graph" />;
     case 'logs':
-      // 日志页自己拉数据、自己轮询，不需要壳层传会话/设置上下文。
       return <LogsPage />;
     case 'desktop':
-      // 桌面任务页：**入口**只对所有者出现，但**路由**对所有人都存在。
-      // 成员直接敲地址时先在壳层挡下，给同一块"只对所有者开放"的说明——
-      // 不是 404（地址没错，是权限不够），也不让页面先发一轮注定 403 的请求。
-      // 页面里仍然保留 403 分支：所有者会话在浏览中被降级时，第一拍就会撞上它。
       return user.role === 'owner' ? (
         <DesktopPage siteUrl={props.siteUrl} />
       ) : (
@@ -122,71 +116,79 @@ export function mainPage(props: MainPageProps): ReactElement {
         />
       );
     case 'relationships':
-      // 一级页：返回键回聊天（它不再属于设置，别把「返回设置」留在这儿）。
       return <IdentityPage onBack={goChat} viewer={user} />;
     case 'about':
-      return <AboutPage onBack={goSettings} />;
+      return <AboutPage onBack={goSettings} user={user} />;
     case 'backup':
       return user.role === 'owner'
         ? <BackupRestorePage onBack={goSettings} />
-        : <p className="page__hint">备份与恢复由所有者管理。</p>;
+        : <ForbiddenPage title="备份与恢复" detail="备份与恢复由所有者管理。" onGo={onGo} />;
     case 'connectors':
-      // 接入器：只读诊断（值在宿主 `.env`，页面不给编辑入口）。
       return <ConnectorsPage onBack={goSettings} />;
     case 'plugins':
-      // 外部插件：登记/授权/启停第三方的 HTTP 插件。后端自己按角色拦（403），
-      // 页面不另做一份权限判断——两份判断迟早会走散。
       return <ExternalPluginsPage onBack={goSettings} />;
     case 'persona':
       return <PersonaPage onBack={goChat} />;
     case 'legacyRedirect':
-      // 旧地址（`/settings/memory` 等四条）的首帧：`replace` 在壳层的 effect 里，
-      // 所以这一帧地址还是旧的。这里**直接渲染目标页的内容**，而不是先画一帧
-      // 「无法识别的路由」——否则每次点旧书签都会闪一下 404。
-      // 递归只有一层：`legacyRedirectTarget` 对"目标又是旧地址"返回 `notFound`。
       return mainPage({ ...props, route: legacyRedirectTarget(route.to) });
     case 'notFound':
-      // `parseRoute` 对认不出来的 pathname 给的就是它（拼错的链接、过期书签）。
-      // 这里渲染可见的「无法识别的路由」面板，并给一个回总览的入口——
-      // 不是静默跳聊天，也不是死胡同。
       return <NotFoundPage onGo={onGo} />;
     default:
-      // 这一行既是穷尽性检查（新增 Route 分支却忘了 case → tsc 报错），
-      // 也是唯一还剩的类型：never。运行时真拿到没见过的路由名时，给一个
-      // 明确的「无法识别的路由」，而不是把角色页当成兜底顶上去。
       return <UnknownRoutePage route={route} onGo={onGo} />;
   }
 }
 
-/**
- * 未知路由的可见兜底。
- *
- * 不静默：既写进界面（人可以看见并回总览），也带 `data-testid`（测试可断言）。
- * 为什么不是「跳回聊天」：静默跳转会让人以为链接没错，而 404 式的页面
- * 才能暴露「路由表与页面表脱节」。
- */
+function ForbiddenPage({
+  title,
+  detail,
+  onGo,
+}: {
+  title: string;
+  detail: string;
+  onGo: (path: string) => void;
+}): ReactElement {
+  return (
+    <section className="page page--narrow">
+      <div className="state-box" role="alert">
+        <AlertIcon />
+        <div className="state-box__body">
+          <strong>{title}</strong>
+          <p className="page__hint">{detail}</p>
+        </div>
+        <div className="state-box__actions">
+          <button type="button" className="button button--primary" onClick={() => onGo(routePath({ name: 'dashboard' }))}>
+            回到总览
+          </button>
+          <button type="button" className="button button--ghost" onClick={() => onGo(routePath({ name: 'chat', sessionId: null }))}>
+            回到聊天
+          </button>
+        </div>
+      </div>
+    </section>
+  );
+}
+
 export function NotFoundPage({
   detail,
   onGo,
 }: {
   detail?: string;
-  /** 走壳层的跳转入口（和页头导航同一条路径，不绕过侧栏收起的逻辑）。 */
   onGo: (path: string) => void;
 }): ReactElement {
   return (
-    <div className="page">
-      <div className="dash-error" role="alert" data-testid="unknown-route">
+    <div className="page page--narrow">
+      <div className="state-box" role="alert" data-testid="unknown-route">
         <AlertIcon />
-        <div>
+        <div className="state-box__body">
           <strong>无法识别的路由</strong>
           <p>
             {detail ? `这个地址（${detail}）没有对应的界面。` : '这个地址没有对应的界面。'}
           </p>
         </div>
-        <div className="dash-error__actions">
+        <div className="state-box__actions">
           <button
             type="button"
-            className="button"
+            className="button button--primary"
             data-testid="unknown-route-home"
             onClick={() => onGo(routePath({ name: 'dashboard' }))}
           >
@@ -216,24 +218,18 @@ export function UnknownRoutePage({
   return <NotFoundPage detail={String(unknown?.name ?? '未知')} onGo={onGo} />;
 }
 
-/**
- * 成员直接访问 `/desktop` 时的说明。
- *
- * 与页面内部的 403 分支共用同一套文案意图：说清**为什么**只有所有者能进
- * （配对令牌能让一台电脑登录并写记事本），而不是一句"无权限"。
- */
 export function DesktopForbiddenPage(): ReactElement {
   return (
-    <section className="page" data-testid="desktop-forbidden">
+    <section className="page page--narrow" data-testid="desktop-forbidden">
       <h1 className="page__title">Windows 桌面任务</h1>
-      <div className="banner banner--error desktop-banner" role="alert">
+      <div className="state-box" role="alert">
         <AlertIcon />
-        <div className="desktop-banner__body">
+        <div className="state-box__body">
           <strong>这个页面只对所有者开放</strong>
-          <div className="banner__detail">
+          <p>
             配对令牌能让那台电脑登录并写记事本，所以配对、暂停与限时授权都只给所有者。
             当前账号是普通成员，接口会返回 403。
-          </div>
+          </p>
         </div>
       </div>
     </section>

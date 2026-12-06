@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { useFocusTrap } from '../shell';
 import '../voice-call.css';
 
-export type VoiceCallPhase = 'listening' | 'thinking' | 'speaking' | 'muted' | 'unavailable';
+export type VoiceCallPhase = 'listening' | 'thinking' | 'muted' | 'unavailable';
 
 export interface VoiceCallOverlayProps {
   open: boolean;
@@ -38,12 +40,29 @@ export function VoiceCallOverlay({
   const [errorText, setErrorText] = useState<string | null>(null);
   const [bargeInCount, setBargeInCount] = useState(0);
 
+  const panelRef = useRef<HTMLDivElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const ctxRef = useRef<AudioContext | null>(null);
   const rafRef = useRef<number | null>(null);
   const speechFramesRef = useRef(0);
   const busyRef = useRef(busy);
   busyRef.current = busy;
+  const mutedRef = useRef(muted);
+  mutedRef.current = muted;
+
+  useFocusTrap(panelRef, open);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.stopPropagation();
+        onClose();
+      }
+    };
+    document.addEventListener('keydown', onKeyDown, true);
+    return () => document.removeEventListener('keydown', onKeyDown, true);
+  }, [open, onClose]);
 
   const stopAudioCapture = useCallback(() => {
     if (rafRef.current !== null) {
@@ -94,10 +113,9 @@ export function VoiceCallOverlay({
           let sum = 0;
           for (let i = 0; i < buf.length; i++) sum += (buf[i] ?? 0) * (buf[i] ?? 0);
           const rms = Math.sqrt(sum / buf.length);
-          setLevel(muted ? 0 : Math.min(1, rms * 8));
+          setLevel(mutedRef.current ? 0 : Math.min(1, rms * 8));
 
-          // 开口打断（Barge-in）：检测到持续人声时立即中止在途生成并停播页面音频
-          if (!muted && busyRef.current && rms >= VAD_RMS_THRESHOLD) {
+          if (!mutedRef.current && busyRef.current && rms >= VAD_RMS_THRESHOLD) {
             speechFramesRef.current += 1;
             if (speechFramesRef.current >= VAD_BARGE_IN_FRAMES) {
               speechFramesRef.current = 0;
@@ -126,7 +144,7 @@ export function VoiceCallOverlay({
       cancelled = true;
       stopAudioCapture();
     };
-  }, [open, muted, onInterrupt, stopAudioCapture]);
+  }, [open, onInterrupt, stopAudioCapture]);
 
   if (!open) return null;
 
@@ -141,7 +159,6 @@ export function VoiceCallOverlay({
   const phaseLabel: Record<VoiceCallPhase, string> = {
     listening: '聆听中 · 随时可开口说话',
     thinking: '回应中 · 开口可直接打断',
-    speaking: '说话中 · 开口可直接打断',
     muted: '已静音',
     unavailable: '麦克风不可用',
   };
@@ -154,9 +171,9 @@ export function VoiceCallOverlay({
     await onSendText(text);
   }
 
-  return (
+  const overlay = (
     <div className="vcall-backdrop" role="dialog" aria-modal="true" aria-label="实时语音通话" data-testid="voice-call-overlay">
-      <div className="vcall-panel">
+      <div className="vcall-panel" ref={panelRef} tabIndex={-1}>
         <header className="vcall-head">
           <span className="vcall-badge">Web 实时通话 · 支持开口打断</span>
           <button type="button" className="vcall-close" aria-label="挂断并关闭" onClick={onClose}>
@@ -214,11 +231,13 @@ export function VoiceCallOverlay({
               立即打断
             </button>
           ) : null}
-          <button type="button" className="btn mem-action--danger" onClick={onClose}>
+          <button type="button" className="btn button--danger" onClick={onClose}>
             挂断
           </button>
         </footer>
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(overlay, document.body) : overlay;
 }

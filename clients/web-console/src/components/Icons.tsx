@@ -44,14 +44,6 @@ export function NavIcon({ size = 20, className }: IconProps) {
   );
 }
 
-export function ChevronRightIcon({ size = 16, className }: IconProps) {
-  return <ChevronIcon size={size} className={className} />;
-}
-
-export function MessageIcon({ size = 17, className }: IconProps) {
-  return <ChatIcon size={size} className={className} />;
-}
-
 export function SlidersIcon({ size = 17, className }: IconProps) {
   return (
     <svg {...base(size, className)}>
@@ -292,6 +284,54 @@ export function MicIcon({ size = 18, className }: IconProps) {
     <svg {...base(size, className)}>
       <rect x="9" y="3" width="6" height="11" rx="3" />
       <path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3" />
+    </svg>
+  );
+}
+
+/** 扩展与插件：四宫格拼图。 */
+export function ExtensionsIcon({ size = 17, className }: IconProps) {
+  return (
+    <svg {...base(size, className)}>
+      <rect x="3.5" y="3.5" width="7" height="7" rx="1.5" />
+      <rect x="13.5" y="3.5" width="7" height="7" rx="1.5" />
+      <rect x="3.5" y="13.5" width="7" height="7" rx="1.5" />
+      <rect x="13.5" y="13.5" width="7" height="7" rx="1.5" />
+    </svg>
+  );
+}
+
+/** 直播控制台：广播信号。 */
+export function LiveIcon({ size = 17, className }: IconProps) {
+  return (
+    <svg {...base(size, className)}>
+      <circle cx="12" cy="12" r="2.2" fill="currentColor" stroke="none" />
+      <path d="M7.8 16.2a6 6 0 0 1 0-8.4M16.2 7.8a6 6 0 0 1 0 8.4" />
+      <path d="M4.9 19.1a10 10 0 0 1 0-14.2M19.1 4.9a10 10 0 0 1 0 14.2" />
+    </svg>
+  );
+}
+
+export function ThemeIcon({ mode, size = 15, className }: IconProps & { mode: 'light' | 'dark' | 'system' }) {
+  if (mode === 'dark') {
+    return (
+      <svg {...base(size, className)}>
+        <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+      </svg>
+    );
+  }
+  if (mode === 'system') {
+    return (
+      <svg {...base(size, className)}>
+        <circle cx="12" cy="12" r="9" />
+        <path d="M12 3v18" />
+        <path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor" stroke="none" opacity="0.35" />
+      </svg>
+    );
+  }
+  return (
+    <svg {...base(size, className)}>
+      <circle cx="12" cy="12" r="4" />
+      <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" />
     </svg>
   );
 }

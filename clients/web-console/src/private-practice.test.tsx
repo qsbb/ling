@@ -137,6 +137,7 @@ it('proposes with correct explicit offset/materials, then separately grants exac
   accept = screen.getByRole('button', { name: '批准这项练习' });
   expect((accept as HTMLButtonElement).disabled).toBe(true);
   fireEvent.click(screen.getByRole('checkbox'));
+  expect((accept as HTMLButtonElement).disabled).toBe(false);
   fireEvent.click(accept);
   await screen.findByText('已批准，等到选定时间');
   expect(writes()[1]).toEqual({
