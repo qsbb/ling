@@ -86,7 +86,7 @@ async def read_public_page(url: str) -> PublicWebPage:
             ) as transport,
         ):
             for hop in range(_MAX_REDIRECTS + 1):
-                response = await _request_page(transport, target)
+                response = await request_public_get(transport, target)
                 try:
                     if response.status_code not in _REDIRECT_STATUSES:
                         return await _read_response(response, target)
@@ -168,7 +168,8 @@ async def _public_addresses(url: httpx.URL) -> tuple[IPv4Address | IPv6Address, 
     return addresses[:_MAX_CONNECT_ADDRESSES]
 
 
-async def _request_page(transport: httpx.AsyncHTTPTransport, url: httpx.URL) -> httpx.Response:
+async def request_public_get(transport: httpx.AsyncHTTPTransport, url: httpx.URL) -> httpx.Response:
+    """One anonymous GET pinned to a checked public address; caller validates URL, bounds and closes response."""
     addresses = await _public_addresses(url)
     for address in addresses:
         # Dial the inspected IP while retaining HTTP Host and TLS certificate identity.

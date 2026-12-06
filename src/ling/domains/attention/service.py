@@ -372,6 +372,7 @@ class GroupAttentionScheduler:
         recheck_interest: InterestRecheck | None = None,
         focused_chooser: FocusedChooser | None = None,
         focused_readiness: ReadinessCheck | None = None,
+        browse_current: bool = False,
         now: datetime | None = None,
     ) -> PollResult:
         """刷一次这个窗口。
@@ -505,7 +506,7 @@ class GroupAttentionScheduler:
         names = await _sender_names(self._session, senders)
         batch_text = (
             build_batch_text(
-                [m.text[:600] if focused else m.text for m in unseen], names=names, senders=senders
+                [m.attention_text[:600] if focused else m.attention_text for m in unseen], names=names, senders=senders
             )
             or MENTION_ONLY_HINT
         )
@@ -513,6 +514,20 @@ class GroupAttentionScheduler:
             (s for s in reversed(senders) if s), None
         )
 
+        if browse_current and not focused and not interest_watch:
+            # Reserve one real look at this window. The main turn marks only
+            # messages it actually displayed, not everything in this batch.
+            cursor.last_call_at = moment
+            cursor.updated_at = moment
+            cursor.next_due_at = moment + self._interval(cursor, moment)
+            result = PollResult(
+                window_id=window_id, unseen_count=len(unseen), decision="browse",
+                target_message_id=target.message_id, batch_text=batch_text,
+                speaker_subject_id=speaker, baseline_calls=len(unseen),
+                diagnostic_candidates=tuple(m.message_id for m in unseen),
+                diagnostic_expired=tuple(m.message_id for m in stale),
+            )
+            return replace(result, poll_log_id=await self._log(result, moment))
         try:
             if focused and focused_chooser is not None:
                 choice = await focused_chooser(unseen, names)
@@ -587,7 +602,7 @@ class GroupAttentionScheduler:
             if (respond or reacts) and selected is not None:
                 target = selected
                 selected_text = build_batch_text(
-                    [selected.text[:600]], names=names, senders=[speaker],
+                    [selected.attention_text[:600]], names=names, senders=[speaker],
                 )
                 batch_text = f"你选中接的话：{selected_text}\n\n这次扫到的其他消息（不需要逐条回复）：\n{batch_text}"
 

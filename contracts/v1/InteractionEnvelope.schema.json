@@ -1,5 +1,153 @@
 {
   "$defs": {
+    "InputAttachment": {
+      "additionalProperties": false,
+      "description": "外部消息的结构化附件。文件名不是可用于下载的标识。",
+      "properties": {
+        "display_name": {
+          "anyOf": [
+            {
+              "maxLength": 200,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Display Name"
+        },
+        "element_id": {
+          "anyOf": [
+            {
+              "maxLength": 128,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Element Id"
+        },
+        "file_id": {
+          "anyOf": [
+            {
+              "maxLength": 512,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "File Id"
+        },
+        "is_dir": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Is Dir"
+        },
+        "kind": {
+          "enum": [
+            "file",
+            "onlinefile",
+            "image",
+            "audio",
+            "video",
+            "emoji",
+            "forward",
+            "link",
+            "unknown"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "media_ref": {
+          "anyOf": [
+            {
+              "maxLength": 2048,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Media Ref"
+        },
+        "msg_id": {
+          "anyOf": [
+            {
+              "maxLength": 128,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Msg Id"
+        },
+        "segment_type": {
+          "maxLength": 32,
+          "title": "Segment Type",
+          "type": "string"
+        },
+        "size_bytes": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Size Bytes"
+        },
+        "sticker": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StickerIdentity"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "url": {
+          "anyOf": [
+            {
+              "maxLength": 2048,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Url"
+        }
+      },
+      "required": [
+        "kind",
+        "segment_type"
+      ],
+      "title": "InputAttachment",
+      "type": "object"
+    },
     "InputPart": {
       "additionalProperties": false,
       "properties": {
@@ -74,6 +222,68 @@
       ],
       "title": "Origin",
       "type": "string"
+    },
+    "StickerIdentity": {
+      "additionalProperties": false,
+      "properties": {
+        "emoji_id": {
+          "anyOf": [
+            {
+              "maxLength": 200,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Emoji Id"
+        },
+        "key": {
+          "anyOf": [
+            {
+              "maxLength": 256,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Key"
+        },
+        "name_generic": {
+          "default": false,
+          "title": "Name Generic",
+          "type": "boolean"
+        },
+        "package_id": {
+          "anyOf": [
+            {
+              "maxLength": 200,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Package Id"
+        },
+        "source": {
+          "enum": [
+            "market",
+            "favorite"
+          ],
+          "title": "Source",
+          "type": "string"
+        }
+      },
+      "required": [
+        "source"
+      ],
+      "title": "StickerIdentity",
+      "type": "object"
     }
   },
   "$id": "https://ling.local/contracts/v1/InteractionEnvelope.schema.json",
@@ -93,6 +303,14 @@
       ],
       "default": null,
       "title": "Account Ref"
+    },
+    "attachments": {
+      "items": {
+        "$ref": "#/$defs/InputAttachment"
+      },
+      "maxItems": 128,
+      "title": "Attachments",
+      "type": "array"
     },
     "audience_ref": {
       "anyOf": [
@@ -218,6 +436,18 @@
       "title": "Parts",
       "type": "array"
     },
+    "platform_mentions_people": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Platform Mentions People"
+    },
     "received_at": {
       "anyOf": [
         {
@@ -230,6 +460,20 @@
       ],
       "default": null,
       "title": "Received At"
+    },
+    "receiver_account_ref": {
+      "anyOf": [
+        {
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Receiver Account Ref"
     },
     "reply_to": {
       "anyOf": [

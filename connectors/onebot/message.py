@@ -10,14 +10,23 @@ OneBot 的 ``message`` 字段有两种等价形态：
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
+import unicodedata
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from html import escape
 from urllib.parse import urlsplit
 
-from ling.contracts.v1 import InputPart, Modality, media_ref_is_valid
+from ling.contracts.v1 import (
+    InputAttachment,
+    InputPart,
+    Modality,
+    StickerIdentity,
+    media_ref_is_valid,
+)
 from ling.domains.world.bili_video import parse_video_url
 
 logger = logging.getLogger("ling.connectors.onebot.message")
@@ -58,6 +67,29 @@ def media_segment_label(seg_type: str) -> str:
     return _MEDIA_LABELS.get(seg_type, seg_type)
 
 
+# Keep clickable objects bound to their exact authored source. Never expose/store a URL in
+# attachment metadata; a rendered domain alone cannot authorize a network request.
+CHAT_URL_TAIL = r"""[^\s<>"'《》「」【】（），。；！、：？]+"""
+CHAT_HTTP_URL = re.compile(r"https?://" + CHAT_URL_TAIL, re.IGNORECASE)
+
+
+def source_links(text: str) -> dict[str, tuple[str, str]]:
+    from ling.capabilities.web_read import PublicWebReadError, _checked_url
+
+    result: dict[str, tuple[str, str]] = {}
+    for match in CHAT_HTTP_URL.finditer(text):
+        value = match.group().rstrip(".,，。;；!！")
+        try:
+            checked = _checked_url(value)
+        except PublicWebReadError:
+            continue
+        key = hashlib.sha256(value.encode()).hexdigest()
+        result[key] = (value, checked.host)
+        if len(result) >= 128:
+            break
+    return result
+
+
 @dataclass
 class ParsedMessage:
     """解析结果：给模型看的文本 + 结构化元信息。"""
@@ -65,6 +97,7 @@ class ParsedMessage:
     text: str = ""
     display_text: str = ""
     mention_ids: list[str] = field(default_factory=list)
+    attachments: list[InputAttachment] = field(default_factory=list)
     parts: list[InputPart] = field(default_factory=list)
     media_refs: list[str] = field(default_factory=list)
     # 是否 @ 了机器人自己（群聊接话判断的关键线索）
@@ -74,6 +107,13 @@ class ParsedMessage:
     reply_to_message_id: str | None = None
     forward_ids: list[str] = field(default_factory=list)
     sticker_refs: list[str] = field(default_factory=list)
+
+    def group_link_items(self) -> list[InputAttachment]:
+        """Text and recognized rendered share cards only; never turn a media URL into a link."""
+        return [
+            InputAttachment(kind="link", segment_type="link", display_name=host, file_id=key)
+            for key, (_, host) in source_links(self.text).items()
+        ][:max(0, 128 - len(self.attachments))]
 
     def modality(self) -> Modality:
         if self.media_refs and not self.text.strip():
@@ -136,11 +176,71 @@ def _parse_array(
     return result
 
 
+def _field(value: object, limit: int = 200) -> str | None:
+    if not isinstance(value, (int, str)) or isinstance(value, bool):
+        return None
+    return "".join(c for c in str(value)[:limit * 2] if not unicodedata.category(c).startswith("C")).strip()[:limit] or None
+
+
+def _opaque(value: object, limit: int) -> str | None:
+    # Never shorten or repair an identifier: that could address a different file.
+    if not isinstance(value, (str, int)) or isinstance(value, bool):
+        return None
+    raw = str(value)
+    return raw if raw and len(raw) <= limit and raw == _field(raw, limit) else None
+
+
+def _attachment(t: str, d: dict) -> InputAttachment | None:
+    kinds = {"file": "file", "onlinefile": "onlinefile", "image": "image", "voice": "audio",
+             "record": "audio", "video": "video", "mface": "emoji", "forward": "forward"}
+    if t not in kinds:
+        return None
+    k = kinds[t]
+    url = _opaque(d.get("url"), 2048) if t not in {"file", "onlinefile"} else None
+    if url and not url.startswith("https://"):
+        url = None
+    raw = d.get("fileSize" if t == "onlinefile" else "file_size")
+    raw_size = str(raw)
+    size = int(raw_size) if len(raw_size) <= 19 and raw_size.isascii() and raw_size.isdigit() else None
+    file_id = _opaque(d.get("file_id" if t == "file" else "id"), 512) if t in {"file", "forward"} else None
+    name = _field(d.get("file" if t == "file" else "fileName")) if k in {"file","onlinefile"} else None
+    ref = str(d.get("url") or d.get("file") or "") if k in {"image","emoji","audio","video"} else ""
+    sticker = None
+    package = _opaque(d.get("emoji_package_id"), 200)
+    emoji = _opaque(d.get("emoji_id"), 200)
+    if t == "mface" or (t == "image" and ((package and emoji) or str(d.get("sub_type")) == "1")):
+        k = "emoji"
+        name = (_field(d.get("summary"), 200) or "").strip("[]【】").strip()[:40]
+        generic = not name or name in {"动画表情", "商城表情", "表情包", "表情", "收藏表情"}
+        name = None if generic else name
+        sticker = StickerIdentity(source="market" if t == "mface" or package and emoji else "favorite",
+                                 package_id=package, emoji_id=emoji, key=_opaque(d.get("key"),256),
+                                 name_generic=generic)
+    return InputAttachment(kind=k, segment_type=t, display_name=name,  # type: ignore[arg-type]
+                           size_bytes=size if size is None or size < 2**63 else None, file_id=file_id, url=url,
+                           media_ref=ref if ref and media_ref_is_valid(ref) else None, sticker=sticker,
+                           is_dir=str(d.get("isDir")).lower() in {"true","1"} if t == "onlinefile" else None,
+                           element_id=_opaque(d.get("elementId"),128) if t == "onlinefile" else None,
+                           msg_id=_opaque(d.get("msgId"),128) if t == "onlinefile" else None)
+
+
+def _append_attachment_marker(result: ParsedMessage, marker: str, a: InputAttachment) -> None:
+    result.text += marker
+    label = {"file":"文件","onlinefile":"在线文件夹" if a.is_dir else "在线文件",
+             "audio":"语音","image":"图片","video":"视频","emoji":"表情包"}.get(a.kind, "附件")
+    result.display_text += "[" + label + ("：" + escape(a.display_name, quote=False) if a.display_name else "") + "]"
+
+
 def _handle_segment(
     result: ParsedMessage, seg_type: str, data: dict, self_id: str | None,
     names: dict[str, str], forwards: Iterator[str] | None,
 ) -> None:
-    if seg_type == "text":
+    att = _attachment(seg_type, data)
+    if att is not None and len(result.attachments) < 128:
+        result.attachments.append(att)
+    if seg_type in {"file", "onlinefile"} and att is not None:
+        _append_attachment_marker(result, "[file]", att)
+    elif seg_type == "text":
         _append_text(result, str(data.get("text") or ""))
     elif seg_type == "at":
         qq = str(data.get("qq") or "")
@@ -180,7 +280,8 @@ def _handle_segment(
                 )
             # 占位用**规范段名**：`record` 也写成 `[voice]`，与老别名同一形态，
             # `bridge._MEDIA_MARKERS` 才能把它从"有没有真话"的判断里剥掉。
-            _append_text(result, "[voice]" if seg_type == "record" else f"[{seg_type}]")
+        if att is not None:
+            _append_attachment_marker(result, "[voice]" if seg_type == "record" else f"[{seg_type}]", att)
         if seg_type == "image":
             market_face = data.get("emoji_package_id") and data.get("emoji_id")
             if str(data.get("sub_type")) == "1" or market_face:
@@ -200,7 +301,8 @@ def _handle_segment(
                     seg_type,
                     len(ref),
                 )
-        _append_text(result, "[表情包]")
+        if att is not None:
+            _append_attachment_marker(result, "[表情包]", att)
     elif seg_type == "face":
         _append_text(result, "[表情]")
     elif seg_type == "json":

@@ -133,6 +133,7 @@ async def _choose_by_autonomy(
     window_id: str,
     subject_id: str,
     persona_id: str | None = None,
+    direct_inbound_debug: bool = False,
 ) -> TurnChoice:
     """Web 路径的「回不回」——与 QQ 用**同一个**选择器。
 
@@ -160,7 +161,7 @@ async def _choose_by_autonomy(
             persona_id=persona_id,
             scenario=scenario_key_for(ctx),  # type: ignore[arg-type]
         ),
-    ).choose(ctx, text=text)  # type: ignore[arg-type]
+    ).choose(ctx, text=text, direct_inbound_debug=direct_inbound_debug)  # type: ignore[arg-type]
 
 
 async def _evaluate_turn_decision(
@@ -173,6 +174,7 @@ async def _evaluate_turn_decision(
     config_session: object,
     actor_id: str,
     persona_id: str | None = None,
+    direct_inbound_debug: bool = False,
 ) -> TurnChoice:
     """计算本轮接话决策。
 
@@ -213,6 +215,7 @@ async def _evaluate_turn_decision(
         window_id=window_id,
         subject_id=subject_id,
         persona_id=persona_id,
+        direct_inbound_debug=direct_inbound_debug,
     )
 
 
@@ -851,8 +854,10 @@ async def send_turn(
     config: ConfigDep,
     settings: SettingsDep,
 ) -> StreamingResponse:
-    return await send_transcribed_turn(session_id, body, request, auth, conversation,
-                                       router_, config, settings)
+    return await send_transcribed_turn(
+        session_id, body, request, auth, conversation, router_, config, settings,
+        recovery_owner=auth.user.role == "owner",
+    )
 
 
 async def send_transcribed_turn(
@@ -865,10 +870,17 @@ async def send_transcribed_turn(
     config: ConfigDep,
     settings: SettingsDep,
     *, source_message_id: str | None = None,
+    recovery_owner: bool = False,
 ) -> StreamingResponse:
     # 配置可能刚被另一个副本改过：按修订号懒刷新密钥，
     # 否则本进程会继续用旧密钥，表现为"有时能聊有时不能"。
-    window = await conversation.get_window(session_id, subject_id=auth.user.subject_id)
+    # Only the authenticated public entry opts in. Internal ASR has a subject,
+    # not a browser role, and has no authority over recovery archives.
+    window = await conversation.get_window(
+        session_id, subject_id=auth.user.subject_id, recovery_owner=recovery_owner,
+    )
+    if window.onebot_receive_only:
+        raise LingError(ErrorCode.conflict, "QQ 收信恢复会话只读，不会回复", status_code=409)
     text = body.text.strip()
     if not text:
         raise LingError(ErrorCode.invalid_request, "消息不能为空", status_code=422)
@@ -976,6 +988,7 @@ async def send_transcribed_turn(
             config_session=conversation.session,
             actor_id=settings.actor_id,
             persona_id=persona_id,
+            direct_inbound_debug=effective.dialogue.direct_inbound_debug,
         )
     else:
         decision = TurnChoice(respond=True, reason="处理定向遗忘请求")
@@ -1141,6 +1154,7 @@ async def send_transcribed_turn(
         # 所以没有渠道能力可声明。显式传 None（不是忘了传）——提示词据此
         # 不列 `[poke:…]` 这类渠道动作，因为它们在 Web 上无处执行。
         channel_capabilities=None,
+        direct_inbound_debug=effective.dialogue.direct_inbound_debug,
     )
     started = _sse(
         "turn.started",
@@ -1419,6 +1433,7 @@ async def retry_turn(
         # 所以没有渠道能力可声明。显式传 None（不是忘了传）——提示词据此
         # 不列 `[poke:…]` 这类渠道动作，因为它们在 Web 上无处执行。
         channel_capabilities=None,
+        direct_inbound_debug=effective.dialogue.direct_inbound_debug,
     )
     started = _sse(
         "turn.started",

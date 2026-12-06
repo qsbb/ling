@@ -140,6 +140,7 @@ REASONS = {
 }
 _SETTING_KEYS = frozenset(
     [
+        "dialogue.direct_inbound_debug",
         "dialogue.reply_when_available",
         "dialogue.inbound_merge_enabled",
         "dialogue.group_attention_deferred",

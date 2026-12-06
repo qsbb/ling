@@ -1,0 +1,149 @@
+"""Live receiver authority and durable arbitration at the ordinary group ingress."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from contextvars import ContextVar
+from dataclasses import dataclass
+from typing import Any
+
+from sqlalchemy import and_, or_, select
+
+from ling.capabilities.channels import connector_for_instance
+from ling.infra.db import session_scope
+from ling.infra.models import (
+    Message,
+    OneBotRecoveryInput,
+    OneBotRecoveryReceiver,
+    OneBotRecoveryRoute,
+    Window,
+)
+
+# Non-protocol target: the existing background workers cannot turn it back into a QQ group.
+PREFIX = "lqp_"
+
+
+
+def spellings(mid: str) -> tuple[str, ...]:
+    """v11 accepts signed decimal IDs. Look up legacy padded forms using existing indexes."""
+    value = int(mid)
+    digits = str(abs(value))
+    signs = ("-", "") if value == 0 else ("-",) if value < 0 else ("",)
+    return tuple(s + digits.zfill(n) for s in signs for n in range(len(digits), 33 - len(s)))
+
+
+@dataclass
+class Pilot:
+    app: Any
+    connector: Any
+    instance: str
+    account: str
+    group: str
+    epoch: int
+    socket_active: Callable[[], bool]
+    receipt_id: str = ""
+    open: bool = True
+
+    @property
+    def target(self) -> str:
+        return f"{self.connector.instance_id}:group:{self.group}"
+
+    def current(self) -> bool:
+        matches = getattr(self.connector, "recovery_header_matches", None)
+        return (self.open and self.socket_active()
+                and self.instance in self.app.state.settings.onebot_recovery_instances
+                and connector_for_instance(self.app, "onebot", self.instance) is self.connector
+                and getattr(self.connector, "_ling_runtime_active", True) is not False
+                and callable(matches) and matches(self.account))
+
+    async def valid(self) -> bool:
+        from ling.kernel.onebot_recovery import _account_digest
+
+        if not self.current():
+            return False
+        async with session_scope() as db:
+            status = await db.scalar(select(OneBotRecoveryInput.status).where(
+                OneBotRecoveryInput.id == self.receipt_id,
+            ))
+            bound = await db.get(OneBotRecoveryReceiver, (self.app.state.settings.actor_id, self.instance))
+            matches = (bound is not None and bound.epoch == self.epoch
+                       and bound.account_digest == _account_digest(self.account))
+        return status == "ordinary_claimed" and matches and self.current()
+
+
+# Only the immediate inbound task holds this authority. Inherited tasks see open=False after return.
+dispatch: ContextVar[Pilot | None] = ContextVar("onebot_group_pilot_dispatch", default=None)
+
+
+async def current_worker_source(db: Any, window: Window, message_id: str | None) -> bool:
+    """Use the recorded origin after the live inbound task has handed off to attention."""
+    from ling.kernel.visibility import group_id_from_window_ref
+
+    instance = window.origin_instance_id
+    if window.channel != "onebot" or instance is None:
+        return True  # Existing unbound connectors retain their ordinary behavior.
+    bound = await db.get(OneBotRecoveryReceiver, (window.actor_id, instance), populate_existing=True)
+    if bound is None:
+        return True
+    if not message_id or window.archived:
+        return False
+    from ling.config import get_settings
+    from ling.domains.attention.focused import FOCUSED_ACCOUNT_KEY
+    from ling.infra.models import IdempotencyKey
+    from ling.kernel.access import check_access
+    from ling.settings.connector_overrides import current_access_snapshot
+
+    group = group_id_from_window_ref(window.platform_reference)
+    sender = await db.scalar(select(IdempotencyKey.result_ref).join(
+        OneBotRecoveryInput, OneBotRecoveryInput.message_id == IdempotencyKey.key,
+    ).join(OneBotRecoveryRoute).join(Message, Message.id == OneBotRecoveryInput.message_id)
+        .where(OneBotRecoveryRoute.actor_id == window.actor_id,
+               OneBotRecoveryRoute.instance_id == instance, OneBotRecoveryRoute.epoch == bound.epoch,
+               OneBotRecoveryRoute.group_id == group, OneBotRecoveryInput.status == "ordinary_claimed",
+               Message.id == message_id, Message.window_id == window.id, Message.retracted_at.is_(None),
+               Message.memory_hidden_at.is_(None), IdempotencyKey.scope == FOCUSED_ACCOUNT_KEY).limit(1))
+    if not sender or not group:
+        return False
+    access = await current_access_snapshot(db, settings=get_settings())
+    return check_access(sender, mode=access.mode, allow_list=access.allow_list,
+                        group_id=group, allow_groups=access.allow_groups).allowed
+
+
+async def reserve(db: Any, route: Any, envelope: Any, pilot: Pilot, mid: str) -> dict[str, Any]:
+    """Called only under the existing receiver lock after archive arbitration."""
+    from ling.contracts.v1 import new_id
+    from ling.domains.conversation.service import ConversationService
+    from ling.infra.models import IdempotencyKey, utcnow
+    from ling.infra.platform_messages import PLATFORM_MESSAGE_ID_SCOPE
+
+    canonical = str(int(mid))
+    scope = f"connector:onebot:{pilot.instance}"
+    aliases = spellings(mid)
+    namespace = pilot.connector.instance_id
+    scopes = (scope, f"connector:{namespace}")
+    already = await db.scalar(select(IdempotencyKey.id).where(or_(
+        and_(IdempotencyKey.scope.in_(scopes),
+             IdempotencyKey.key.in_([f"{pilot.account}:{alias}" for alias in aliases])),
+        and_(IdempotencyKey.scope.in_([f"{s}:recall" for s in scopes]),
+             IdempotencyKey.key.in_([f"{namespace}:recall:{alias}" for alias in aliases])),
+    )).limit(1))
+    # A failed ordinary send may have released its event key, but the actual
+    # message/withdrawal mapping still proves this is not a new notification.
+    if not already:
+        already = await db.scalar(select(IdempotencyKey.id)
+            .join(Message, Message.id == IdempotencyKey.key).join(Window, Window.id == Message.window_id)
+            .where(IdempotencyKey.scope == PLATFORM_MESSAGE_ID_SCOPE, IdempotencyKey.result_ref.in_(aliases),
+                   Window.actor_id == route.actor_id, Window.channel == "onebot",
+                   or_(Window.connector_window_ref.in_((pilot.target, envelope.window_ref)),
+                       and_(Window.connector_window_ref.is_(None), Window.title == envelope.window_ref))).limit(1))
+    if already or await ConversationService(db).claim_event(scope=scope, key=f"{pilot.account}:{canonical}"):
+        return {"accepted": True, "duplicate": True, "recovery": "receive_only",
+                "status": "legacy_unconfirmed", "reply_attempted": False}
+    record = OneBotRecoveryInput(
+        id=new_id("qrecv"), route_id=route.id, platform_id=canonical,
+        occurred_at=envelope.occurred_at, received_at=utcnow(), mentions_actor=envelope.mentions_actor,
+        status="ordinary_claimed",
+    )
+    db.add(record)
+    await db.flush()
+    return {"accepted": True, "pilot_claim": record.id}

@@ -313,6 +313,21 @@ describe('可编辑：每个字段都有控件，密钥只有密码框', () => {
     expect(markup).not.toContain('connector-card--warn');
   });
 
+  it('按已经生效的发送者与群名单分别解释，不误报群名单或草稿是生效状态', () => {
+    const group = makeAccessGroup();
+    const fields = group.fields.map(f => f.key === 'LING_ACCESS_MODE'
+      ? {...f, value: 'whitelist'} : f.key === 'LING_ACCESS_LIST'
+      ? {...f, value: ['001', '002']} : f);
+    const show = (fs: typeof fields) => renderToStaticMarkup(renderAccessCard({...group, fields: fs}));
+    expect(show(fields)).toContain('发送者名单 2 项');
+    expect(show(fields)).toContain('群聊名单 0 项');
+    expect(show(fields)).toContain('其他群友即使 @ 也只旁听');
+    const groupOnly = fields.map(f => f.key === 'LING_ACCESS_LIST' ? {...f, value: []}
+      : f.key === 'LING_ACCESS_GROUPS' ? {...f, value: ['100']} : f);
+    expect(show(groupOnly)).not.toContain('至少填写一项');
+    expect(show(groupOnly)).not.toContain('没有列入任何群');
+  });
+
   it('非 owner 只读：控件与保存按钮 disabled，并说明原因', () => {
     const markup = render(makeConnector({ editable: false }));
     expect(markup).toContain('disabled');
@@ -488,6 +503,20 @@ describe('保存失败：状态码各说各的话', () => {
   function apiError(status: number, code: string, message: string, detail: string | null = null) {
     return new ApiError(status, code, message, false, detail);
   }
+
+  it('实例不存在或已删除和真正的未知接入器有不同的提示', () => {
+    for (const error of [
+      apiError(404, 'not_found', '没有实例 other', 'instance_not_found'),
+      apiError(409, 'conflict', '实例已删除', 'instance_deleted'),
+    ]) {
+      const notice = describeSaveError(error);
+      expect(notice.text).toContain('实例');
+      expect(notice.text).not.toContain('版本');
+      expect(notice.retryWithReload).toBe(true);
+    }
+    expect(describeSaveError(apiError(404, 'not_found', '没有这个接入器')).text)
+      .toContain('后端没有这个接入器');
+  });
 
   it('409 并发冲突：说"别处改过了"并要求刷新后重试', () => {
     const notice = describeSaveError(

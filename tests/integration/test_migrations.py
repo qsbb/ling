@@ -306,6 +306,57 @@ def _current_version(url: str) -> str:
     return str(rows[0][0])
 
 
+@pytest.mark.parametrize("from_revision", [
+    pytest.param("0113_inbound_diagnostics", id="official-0.1.10"),
+    pytest.param("0117_attachment_display", id="already-on-attachment-schema"),
+])
+def test_0117_release_upgrade_preserves_existing_qq_messages(from_revision: str) -> None:
+    with _temporary_database() as url:
+        # Apply the real historical migration files, not a synthetic stamp.
+        _run_alembic("upgrade", url, from_revision)
+        assert _current_version(url) == from_revision
+        asyncio.run(_execute(url, """
+            INSERT INTO windows (
+                id, actor_id, persona_id, subject_id, title, channel, visibility, archived,
+                message_count, created_at, updated_at
+            ) VALUES ('fixture_window', 'fixture_actor', 'fixture_persona', 'fixture_subject',
+                      '验收群', 'onebot', 'group_scope', false, 1, now(), now())
+        """))
+        asyncio.run(_execute(url, """
+            INSERT INTO messages (id, window_id, role, text, sequence, state, origin,
+                                  attempt, attention_state, created_at)
+            VALUES ('fixture_msg', 'fixture_window', 'user', '群聊原文应保留', 1,
+                    'completed', 'user_statement', 1, 'seen', now())
+        """))
+        message_sql = "SELECT id, text, sequence, attention_state, xmin::text FROM messages"
+        if from_revision == "0117_attachment_display":
+            asyncio.run(_execute(url, """
+                UPDATE messages SET attachment_display = '[文件] note.md' WHERE id = 'fixture_msg'
+            """))
+            asyncio.run(_execute(url, """
+                INSERT INTO message_attachments
+                   (id, message_id, window_id, actor_id, ordinal, kind, display_name, platform_ref,
+                    read_state, created_at)
+                VALUES ('fixture_file', 'fixture_msg', 'fixture_window', 'fixture_actor', 1, 'file',
+                        'note.md', '{"file_id":"fixture-file-reference"}', 'not_requested', now())
+            """))
+        original_message = asyncio.run(_fetch(url, message_sql))
+        version_row = asyncio.run(_fetch(url, "SELECT xmin::text FROM alembic_version"))
+
+        _run_alembic("upgrade", url, "head")
+        assert _current_version(url) == "0117_attachment_display"
+        assert asyncio.run(_fetch(url, message_sql)) == original_message
+        assert asyncio.run(_fetch(url, "SELECT count(*) FROM onebot_recovery_receivers")) == [(0,)]
+        files = asyncio.run(_fetch(url, "SELECT id, message_id, display_name FROM message_attachments"))
+        displays = asyncio.run(_fetch(url, "SELECT attachment_display FROM messages"))
+        if from_revision == "0117_attachment_display":
+            assert files == [("fixture_file", "fixture_msg", "note.md")]
+            assert displays == [("[文件] note.md",)]
+            assert asyncio.run(_fetch(url, "SELECT xmin::text FROM alembic_version")) == version_row
+        else:
+            assert not files and displays == [(None,)]
+
+
 def test_upgrade_head_creates_key_tables(migrated_db: MigratedDatabase) -> None:
     rows = asyncio.run(
         _fetch(
@@ -629,7 +680,8 @@ asyncio.run(main())
         assert not differences, "\n".join(differences)
 
         seeds = {
-            "dialogue epoch (0075)": ("SELECT id, generation FROM dialogue_config_guard", [(1, 0)]),
+            # The 0115 archive UPDATE fires the 0075 statement trigger even on an empty database.
+            "dialogue epoch (0075, 0115)": ("SELECT id, generation FROM dialogue_config_guard", [(1, 1)]),
             "media slot (0061)": (
                 "SELECT resource_key, holder_id, phase, generation FROM media_slots",
                 [("media.attention", None, "held", 0)],

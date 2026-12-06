@@ -27,6 +27,7 @@ pytestmark = pytest.mark.w0_web
 ACTOR = "actor_ling"
 
 DEFAULTS = {
+    "direct_inbound_debug": False,
     "group_turn_budget": 3,
     "proactive_daily_limit": 2,
     # 免打扰默认关闭（起点==终点恒不成立），见 ports/config.py 的说明
@@ -83,6 +84,7 @@ async def test_dialogue_roundtrip(logged_in: TestEnv) -> None:
         logged_in,
         {
             "dialogue": {
+                "direct_inbound_debug": True,
                 "group_turn_budget": 5,
                 "proactive_daily_limit": 1,
                 "quiet_start_minute": 1320,  # 22:00
@@ -94,6 +96,7 @@ async def test_dialogue_roundtrip(logged_in: TestEnv) -> None:
         },
     )
     assert body["dialogue"] == {
+        "direct_inbound_debug": True,
         "group_turn_budget": 5,
         "proactive_daily_limit": 1,
         "quiet_start_minute": 1320,

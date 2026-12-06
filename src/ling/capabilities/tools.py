@@ -144,6 +144,13 @@ class ToolRegistry:
         self._specs[spec.tool_id] = spec
         self._handlers[spec.tool_id] = handler
 
+    def fork(self) -> ToolRegistry:
+        """Copy the registry before adding handlers that belong to just one turn."""
+        result = ToolRegistry(allow_irreversible=self._allow_irreversible)
+        result._specs.update(self._specs)
+        result._handlers.update(self._handlers)
+        return result
+
     def list_specs(self) -> list[ToolSpec]:
         return sorted(self._specs.values(), key=lambda s: s.tool_id)
 

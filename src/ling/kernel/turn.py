@@ -15,6 +15,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import re
 import time
 from collections import Counter
 from collections.abc import Awaitable, Callable, Sequence
@@ -166,6 +167,7 @@ if TYPE_CHECKING:
     from ling.domains.memory.service import MemoryHit
     from ling.infra.coordination import LeaseResult, SpeakLeaseStore
     from ling.kernel.context import CompiledContext
+    from ling.kernel.qq_browse import QQBrowse
     from ling.ports.channel import GroupJargonAudience
 
 # 排队等待参数：等不到就放弃对外流式（内容仍落库，前端能看到最终消息）
@@ -235,6 +237,11 @@ class _SnapshotEntry(TypedDict):
     truncated: bool
 
 
+_QUOTED_ATTACHMENT_BODY = re.compile(
+    r'<external_data kind="(?:quoted_attachment_content|qq_viewport)" untrusted="true">.*?</external_data>', re.DOTALL,
+)
+
+
 def _snapshot_entry(item: CompiledMessage, index: int) -> _SnapshotEntry:
     """一条消息 → 快照里的一项（含语义块标签与 token 估算）。"""
     return {
@@ -243,7 +250,7 @@ def _snapshot_entry(item: CompiledMessage, index: int) -> _SnapshotEntry:
         "key": item.key,
         "lane": item.lane,
         "tokens": estimate_tokens(item.content),
-        "content": item.content,
+        "content": _QUOTED_ATTACHMENT_BODY.sub("（本轮读到的附件正文不保留在快照中）", item.content),
         "sender": item.sender,
         "at": item.at.isoformat() if item.at is not None else None,
         "truncated": False,
@@ -968,6 +975,8 @@ class TurnCoordinator:
         shared_media_note: str = "",
         jargon_audience: GroupJargonAudience | None = None,
         focus_only: bool = False,
+        direct_inbound_debug: bool = False,
+        qq_browse: QQBrowse | None = None,
     ) -> asyncio.Queue[TurnStreamEvent | None]:
         queue: asyncio.Queue[TurnStreamEvent | None] = asyncio.Queue()
         token = StopToken()
@@ -995,6 +1004,8 @@ class TurnCoordinator:
                 shared_media_note=shared_media_note,
                 jargon_audience=jargon_audience,
                 focus_only=focus_only,
+                direct_inbound_debug=direct_inbound_debug,
+                qq_browse=qq_browse,
             ),
             name=f"turn:{turn_id}",
         )
@@ -1046,6 +1057,8 @@ class TurnCoordinator:
         shared_media_note: str = "",
         jargon_audience: GroupJargonAudience | None = None,
         focus_only: bool = False,
+        direct_inbound_debug: bool = False,
+        qq_browse: QQBrowse | None = None,
     ) -> None:
         started_at = time.monotonic()
         settings = self._settings
@@ -1067,6 +1080,7 @@ class TurnCoordinator:
         voice_probe_selected = False
         guarded_stream = False
         worldbook_private = False
+        quoted_external_content = bool(reply_reference and any(a.excerpt for a in reply_reference.attachments))
         source_generation: int | None = None
         # 本轮上下文里渲染给她的 `[msg_id:…]` → 原始平台 id。
         # 初始为 None（= "还没编译，无从校验"）：编译前就失败的路径不该
@@ -1128,7 +1142,7 @@ class TurnCoordinator:
                 if token.stopped:
                     # 编译前就被要求停止：直接收敛，不浪费模型调用
                     await self._finalize(
-                        derive_input_facts=not focus_only,
+                        derive_input_facts=not quoted_external_content and not focus_only,
                         conversation=conversation,
                         persona_id=persona_id,
                         voice_state=voice_state,
@@ -1194,7 +1208,7 @@ class TurnCoordinator:
                                 source=source, quoted_id=None, config=config,
                             )
                             await self._finalize(
-                                derive_input_facts=not focus_only,
+                                derive_input_facts=not quoted_external_content and not focus_only,
                                 conversation=conversation, persona_id=persona_id, window_id=window_id,
                                 subject_id=subject_id, turn_id=turn_id, delivered=delivered, target_label=None,
                                 stopped=False, error=None, queue=queue, attempt=attempt, floor_held=held_by_me,
@@ -1274,6 +1288,7 @@ class TurnCoordinator:
                     voice_help=voice_prompt,
                     attention_note=attention_note,
                     shared_media_note=shared_media_note,
+                    direct_inbound_debug=direct_inbound_debug,
                 ).compile(
                     subject_id=subject_id,
                     window_id=window_id,
@@ -1352,7 +1367,7 @@ class TurnCoordinator:
                         "轮次被权限硬门拦下 turn=%s: %s", turn_id, verdict.reasons
                     )
                     await self._finalize(
-                        derive_input_facts=not focus_only,
+                        derive_input_facts=not quoted_external_content and not focus_only,
                         conversation=conversation,
                         persona_id=persona_id,
                         voice_state=voice_state,
@@ -1380,7 +1395,7 @@ class TurnCoordinator:
                 if token.stopped:
                     # 编译期间被要求停止
                     await self._finalize(
-                        derive_input_facts=not focus_only,
+                        derive_input_facts=not quoted_external_content and not focus_only,
                         conversation=conversation,
                         persona_id=persona_id,
                         voice_state=voice_state,
@@ -1428,7 +1443,7 @@ class TurnCoordinator:
                     if not ext_allowed:
                         delivered = "外部插件命令只在非密封私聊中使用，这次没有发送内容。"
                         await self._finalize(
-                            derive_input_facts=not focus_only,
+                            derive_input_facts=not quoted_external_content and not focus_only,
                             conversation=conversation,
                             persona_id=persona_id,
                             voice_state=voice_state,
@@ -1465,7 +1480,7 @@ class TurnCoordinator:
                     except PluginServiceError:
                         delivered = "插件调用失败，请检查插件是否已启用且服务可用。"
                     await self._finalize(
-                        derive_input_facts=not focus_only,
+                        derive_input_facts=not quoted_external_content and not focus_only,
                         conversation=conversation,
                         persona_id=persona_id,
                         voice_state=voice_state,
@@ -1548,7 +1563,7 @@ class TurnCoordinator:
                             },
                         )
                     await self._finalize(
-                        derive_input_facts=not focus_only,
+                        derive_input_facts=not quoted_external_content and not focus_only,
                         conversation=conversation, persona_id=persona_id, window_id=window_id,
                         subject_id=subject_id, turn_id=turn_id,
                         delivered="" if token.stopped else delivered, target_label=None,
@@ -1579,6 +1594,25 @@ class TurnCoordinator:
                         external_tool_defs = await load_external_tools()
                     except Exception:  # noqa: BLE001 - plugin registration must not break a turn
                         logger.info("外部插件工具本轮不可用")
+                turn_tools = qq_browse.specs() if qq_browse is not None else ()
+                if qq_browse is not None:
+                    from ling.kernel.qq_viewport import hide_link_locations
+
+                    messages = [replace(m, content=hide_link_locations(m.content)) for m in messages]
+                    compiled.annotated[:] = [
+                        replace(m, content=hide_link_locations(m.content)) for m in compiled.annotated
+                    ]
+                    compiled.contributions[:] = [
+                        c.model_copy(update={"text": hide_link_locations(c.text)}) for c in compiled.contributions
+                    ]
+                    split = next((i for i, m in enumerate(messages) if m.role != "system"), len(messages))
+                    viewport = await qq_browse.initial()
+                    messages[split:split] = viewport
+                    if len(compiled.annotated) == len(messages) - len(viewport):
+                        compiled.annotated[split:split] = [
+                            CompiledMessage(role=m.role, content=m.content, key="other", lane="qq_viewport")
+                            for m in viewport
+                        ]
                 tool_ledger = self._tool_ledger_for_turn(
                     config=config,
                     profile=profile,
@@ -1587,6 +1621,7 @@ class TurnCoordinator:
                     turn_id=turn_id,
                     attempt=attempt,
                     external_tool_defs=external_tool_defs,
+                    turn_tool_defs=turn_tools,
                     audience=audience,
                     memory_sources=compiled.memory_sources,
                     context_sources=compiled.context_sources,
@@ -2001,6 +2036,12 @@ class TurnCoordinator:
                     delivered = ""
                     stopped = True
 
+                if qq_browse is not None and not (stopped or token.stopped or error or worldbook_private):
+                    try:
+                        await qq_browse.finish()
+                    except Exception as exc:  # noqa: BLE001 - no observed content or provider payload in logs
+                        logger.info("QQ browse aftercare unavailable type=%s", type(exc).__name__)
+
                 # 出口清洗：剥掉 <<看视频 mX>>（幂等，再剥一次也不出错）。
                 # 顺带丢掉"半个标记"的尾巴——模型被打断时会出现这种残片。
                 #
@@ -2063,7 +2104,10 @@ class TurnCoordinator:
                             "cause": "volition",
                         },
                     )
-                if defer_intent is not None and not delivered.strip() and not worldbook_private:
+                if (
+                    defer_intent is not None and not delivered.strip()
+                    and not worldbook_private and not direct_inbound_debug
+                ):
                     # 合法延后：到点再说。**本轮不产生任何外发**。
                     defer_plan = await self._schedule_deferred(
                         conversation=conversation,
@@ -2081,7 +2125,7 @@ class TurnCoordinator:
                             TurnStreamEvent(event="turn.deferred", data=defer_plan)
                         )
                         await self._finalize(
-                            derive_input_facts=not focus_only,
+                            derive_input_facts=not quoted_external_content and not focus_only,
                             conversation=conversation,
                             persona_id=persona_id,
                             voice_state=voice_state,
@@ -2160,7 +2204,7 @@ class TurnCoordinator:
                         # 理由与 `must_rewrite` 同一条（D2：写"看了"时手里一个字
                         # 都没有，那句可能是假的）：正文与标记是同一次生成，
                         # 它写在"看"之前，不可能真的描述这段视频。
-                        # `_follow_up_after_watch` 不回传原正文，所以这里是
+                        # 补生成不回传原正文，所以这里是
                         # "旧正文被丢弃、只留按观察重写的那一段"，不会拼出
                         # "看了…"+"其实是紫色背景"两句自相矛盾的话。
                         #
@@ -2171,11 +2215,12 @@ class TurnCoordinator:
                         # 代价：这一轮多一次模型调用（只在她**真要**看视频
                         # 时发生，普通轮次一次都不多）。换来的是"描述视频的那句
                         # 话一定拿得到观察"。
-                        delivered = await self._follow_up_after_watch(
+                        delivered = await self._stream_follow_up(
                             messages=messages,
-                            observation=observation,
-                            skipped=None,
-                            denied_kind=str(denied_kind) if denied_kind else None,
+                            instruction=self._watch_follow_up_fact(
+                                observation=observation, skipped=None,
+                                denied_kind=str(denied_kind) if denied_kind else None,
+                            ),
                             config=config,
                             profile=profile,
                             turn_id=turn_id,
@@ -2185,11 +2230,12 @@ class TurnCoordinator:
                         )
                         speech_text = None
                     elif skipped and (not delivered.strip() or withheld or must_rewrite):
-                        delivered = await self._follow_up_after_watch(
+                        delivered = await self._stream_follow_up(
                             messages=messages,
-                            observation=observation,
-                            skipped=str(skipped) if skipped else None,
-                            denied_kind=str(denied_kind) if denied_kind else None,
+                            instruction=self._watch_follow_up_fact(
+                                observation=observation, skipped=str(skipped),
+                                denied_kind=str(denied_kind) if denied_kind else None,
+                            ),
                             config=config,
                             profile=profile,
                             turn_id=turn_id,
@@ -2201,8 +2247,27 @@ class TurnCoordinator:
                     # 正文非空时：观察已经写进证据，下一轮上下文会自动带上
                     # （context.py 的描述块），**不再额外发一条消息**。
 
+                if direct_inbound_debug and qq_browse is None and not (stopped or token.stopped or error or worldbook_private):
+                    from ling.kernel.autonomy import is_explicit_silence
+
+                    requested_delay = defer_intent is not None and not delivered.strip()
+                    if not speech_text and (requested_delay or is_explicit_silence(delivered)):
+                        delivered = await self._stream_follow_up(
+                            messages=messages,
+                            instruction="请现在直接回答前一条消息，只输出要发给对方的回复。",
+                            config=config, profile=profile, turn_id=turn_id, token=token, queue=queue,
+                            held_by_me=held_by_me and voice_state is None and not guarded_stream,
+                        )
+                        stopped = token.stopped
+
+                if direct_inbound_debug and qq_browse is None:
+                    from ling.kernel.autonomy import strip_silence_marker
+
+                    delivered = strip_silence_marker(strip_defer_markers(delivered))
+
                 await self._finalize(
-                    derive_input_facts=not focus_only and not worldbook_private,
+                    derive_input_facts=not quoted_external_content and not focus_only and not worldbook_private
+                    and qq_browse is None,
                     worldbook_private=worldbook_private,
                     conversation=conversation,
                     persona_id=persona_id,
@@ -2242,7 +2307,7 @@ class TurnCoordinator:
                         persona_id=cancelled_persona_id,
                     )
                     await self._finalize(
-                        derive_input_facts=not focus_only and not worldbook_private,
+                        derive_input_facts=not quoted_external_content and not focus_only and not worldbook_private,
                         worldbook_private=worldbook_private,
                         conversation=conversation,
                         persona_id=cancelled_persona_id,
@@ -2437,6 +2502,7 @@ class TurnCoordinator:
                 "summary_included": "summary" in lanes,
                 "quote_included": "quote" in lanes,
                 "reply_reference": compiled.meta.get("reply_reference"),
+                "reply_attachments": compiled.meta.get("reply_attachments", []),
                 "automatic_memories": len(compiled.memory_ids) if "evidence" in lanes else 0,
                 "memory_recall_skipped": compiled.meta.get("memory_recall_skipped"),
             }
@@ -2792,15 +2858,11 @@ class TurnCoordinator:
             return {"observed": result, "skipped": None, "denied_kind": None, "reads": 0}
         return dict(result)
 
-    async def _follow_up_after_watch(
+    async def _stream_follow_up(
         self,
         *,
-        # 同 `_capture_prompt_snapshot`：调用方传的是 `list[ChatMessageIn]`，
-        # 这里只读（再拼上一条观察/一条事实）后交给路由器，所以收 `Sequence`。
         messages: Sequence[ChatMessageIn],
-        observation: str = "",
-        skipped: str | None = None,
-        denied_kind: str | None = None,
+        instruction: str,
         config: EffectiveConfig,
         profile: str,
         turn_id: str,
@@ -2808,45 +2870,8 @@ class TurnCoordinator:
         queue: asyncio.Queue[TurnStreamEvent | None],
         held_by_me: bool,
     ) -> str:
-        """她这轮只写了标记（正文被剥光）时，**在同一轮里**再生成一次。
-
-        ## 为什么不是"发一条空消息再补一条"
-
-        用户看到的第一条会是空气泡（或者干脆什么都没有），第二条才是她
-        真正想说的话——中间那段静默没法解释。同一轮里补一次生成，对外
-        仍然只有一条回复，符合"她看了一眼才说话"的直觉。
-
-        ## 两种"补"：看到了 / 没看成
-
-        **看到了**（``observation`` 非空）：把观察作为事实告诉她，让她接着说。
-
-        **没看成**（``observation`` 空 + ``skipped`` 非空）：用户原话是
-        「看视频额度如果没了的话，直接把事实告诉主回复链路，让他进行按人设
-        自然的回复，例如懒得看或者什么样」。所以这里给的是**事实 + 边界**：
-
-        - 事实：「你没能看这个视频（<原因>）」——这是真的发生了什么；
-        - 边界：「**不要说你看过了**，也不要说里面是什么」——她可以按人设
-          说"今天不想看了""有点累""改天吧"，但**绝不能假装看过**。
-
-        两类的措辞必须不同（用户原话把这条讲得很清楚）：
-
-        - ``quota``：额度用完了。这不是故障，是今天没余力——该说"今天不想看了/
-          有点累"，说成"打不开"等于谎报技术故障。
-        - ``missing`` / ``error``：真的没读到（找不到/打不开）。该说"看不了/
-          打不开"，说成"不想看"会让人以为她敷衍。
-        - ``busy``：她此刻正忙着看别的东西（全局媒体槽位）。该说"我正忙着
-          看点别的、等会儿"，说成"打不开"是谎报故障。
-
-        为什么**不给**她"其实我看了"这个选项：提示词里已经明说不能声称看过，
-        而且 ``observed`` 是空的——她手里根本没有可说的内容。这条防线在
-        提示词里只是第一层，真正的保证是"没有内容可编"。
-        """
-        observation_line = ChatMessageIn(
-            role="user",
-            content=self._watch_follow_up_fact(
-                observation=observation, skipped=skipped, denied_kind=denied_kind
-            ),
-        )
+        """Generate a replacement reply within the existing turn."""
+        follow_up = ChatMessageIn(role="user", content=instruction)
         text = ""
         hold = ""
         speech_hold = ""
@@ -2854,7 +2879,7 @@ class TurnCoordinator:
             async for chunk, _outcome in self._router.stream(
                 config,
                 profile=profile,
-                messages=cast(list[ChatMessageIn], _repair_model_messages([*messages, observation_line])),
+                messages=cast(list[ChatMessageIn], _repair_model_messages([*messages, follow_up])),
             ):
                 if getattr(token, "stopped", False):
                     break
@@ -2866,9 +2891,12 @@ class TurnCoordinator:
                 # 同一个过滤器：这条补生成的正文里也可能出现撤回标记。
                 ready_bracket, hold_bracket = stream_safe_brackets(hold)
                 ready, hold = stream_safe_all(hold)
+                ready_defer, hold_defer = stream_safe_deferred(ready + hold)
                 if len(hold_bracket) > len(hold):
                     ready, hold = ready_bracket, hold_bracket
-                visible = strip_bracket_tags(strip_all_markers(ready))
+                if len(hold_defer) > len(hold):
+                    ready, hold = ready_defer, hold_defer
+                visible = strip_bracket_tags(strip_all_markers(strip_defer_markers(ready)))
                 if visible and held_by_me:
                     await queue.put(
                         TurnStreamEvent(
@@ -2878,7 +2906,7 @@ class TurnCoordinator:
                     )
         except ModelError as exc:
             # 补一次生成失败：正文仍然是空的 → 什么都不发（不是伪装成功）
-            logger.info("看视频后的跟进生成失败：%s", exc.kind.value)
+            logger.info("同轮跟进生成失败：%s", exc.kind.value)
             return ""
         cleaned, _refs = parse_watch_markers(stream_safe_speech(text)[0])
         return cleaned
@@ -3805,6 +3833,7 @@ class TurnCoordinator:
         turn_id: str | None = None,
         attempt: int = 1,
         external_tool_defs: Sequence[tuple[ToolSpec, ToolHandler]] = (),
+        turn_tool_defs: Sequence[tuple[ToolSpec, ToolHandler]] = (),
     ) -> _ToolLedger:
         """决定这一轮**能不能**用工具、能用哪些。
 
@@ -3848,7 +3877,8 @@ class TurnCoordinator:
         registry = self._tool_registry
         if enabled is None:
             enabled = config.dialogue.tools_enabled
-        if not enabled:
+        local_only = not enabled and bool(turn_tool_defs) and not explicit_request
+        if not enabled and not local_only:
             return unavailable("switch_off", "工具调用没开启。请在「人设 → 对话」开启工具调用并发布配置。")
         if explicit_request and (
             audience is None or audience.is_group or audience.mode is IsolationMode.sealed
@@ -3856,7 +3886,7 @@ class TurnCoordinator:
             return unavailable("external_tool_scope", "外部工具只在非密封的私聊中使用，这次没有发送内容。")
         if explicit_request and attempt > 1:
             return unavailable("external_tool_retry", "重试不会重复调用外部工具。如需再查，请发送一条新指令。")
-        if registry is None and self._tool_calls_enabled is not None:
+        if registry is None and self._tool_calls_enabled is not None and not turn_tool_defs:
             return unavailable("no_registry", "当前没有可用的工具注册表，操作未执行。")
         if not profile_supports_native_tools(profile):
             return unavailable("profile_not_wired", "当前对话职责不支持工具调用，操作未执行。")
@@ -3871,7 +3901,12 @@ class TurnCoordinator:
             )
         explicit_tool_id = ""
         external_tool_ids: set[str] = set()
-        if registry is None:
+        turn_tool_ids: set[str] = set()
+        if local_only:
+            from ling.capabilities.tools import ToolRegistry
+
+            registry = ToolRegistry()
+        elif registry is None:
             from ling.domains.memory.experience import asks_for_originals
 
             media_callback = self._watch_video
@@ -3940,12 +3975,20 @@ class TurnCoordinator:
                 if name_counts[spec.tool_id] == 1 and registry.spec(spec.tool_id) is None:
                     registry.register(spec, handler)
                     external_tool_ids.add(spec.tool_id)
+        if not explicit_request and audience is not None and audience.is_group and turn_tool_defs:
+            assert registry is not None
+            registry = registry.fork()
+            for spec, handler in turn_tool_defs:
+                if registry.spec(spec.tool_id) is None:
+                    registry.register(spec, handler)
+                    turn_tool_ids.add(spec.tool_id)
         definitions = tuple(
             _definition_from_spec(spec)
             for spec in registry.list_model_tools()
             if (
                 spec.tool_id == explicit_tool_id if explicit_tool_id
                 else spec.tool_id in self._tool_allowlist or spec.tool_id in external_tool_ids
+                or spec.tool_id in turn_tool_ids
             )
         )
         if not definitions:
@@ -3962,6 +4005,7 @@ class TurnCoordinator:
             explicit_tool_id=explicit_tool_id,
             external_subject_id=audience.subject_id if audience else "",
             external_tool_ids=frozenset(external_tool_ids),
+            turn_tool_ids=frozenset(turn_tool_ids),
             availability=ToolAvailability(
                 enabled=True,
                 tools=definitions,
@@ -4148,6 +4192,11 @@ class TurnCoordinator:
         # ---- 工具轮次 ----
         definitions = [asdict(tool) for tool in ledger.availability.tools] if ledger.availability else []
         allowed_names = {tool["name"] for tool in definitions}
+        # A continuous look can take one round trip per scroll/jump/return.
+        # Use the existing total call budget, without extending other tools.
+        batch_limit = 1 if ledger.explicit_tool_id else (
+            MAX_TOOL_CALLS_PER_TURN if ledger.turn_tool_ids else MAX_TOOL_BATCHES
+        )
         request_messages: list[ChatMessageIn] = list(messages)
         pending_results: list[ChatMessageIn] = []
         try:
@@ -4156,9 +4205,12 @@ class TurnCoordinator:
                 candidate_text: list[str] = []
                 tool_finish = False
                 stop_active = self._emergency_stops.is_stopped(window_id)
+                step_tools = allowed_names if rounds.batches < MAX_TOOL_BATCHES else (
+                    set(ledger.turn_tool_ids) or allowed_names
+                )
                 request_tools = tuple(
                     ToolDefinition(**tool) for tool in compile_tool_view(
-                        definitions, role="assistant", allowed_tools=allowed_names, stop_active=stop_active,
+                        definitions, role="assistant", allowed_tools=step_tools, stop_active=stop_active,
                     )
                 )
                 async for chunk, outcome in self._router.stream(
@@ -4172,7 +4224,7 @@ class TurnCoordinator:
                         None if not request_tools else
                         ("required" if rounds.batches == 0 else "none")
                         if ledger.explicit_tool_id
-                        else "none" if rounds.batches >= MAX_TOOL_BATCHES else "auto"
+                        else "none" if rounds.batches >= batch_limit else "auto"
                     ),
                     # 本期不主动开并行：各家支持度不同，而"结果按提出顺序
                     # 回灌"已经能容纳乱序完成。留给供应商默认。
@@ -4226,7 +4278,7 @@ class TurnCoordinator:
                     state.delivered = delivered
                     state.target_label = target_label
                     return
-                if rounds.batches >= (1 if ledger.explicit_tool_id else MAX_TOOL_BATCHES):
+                if rounds.batches >= batch_limit:
                     raise ModelError(
                         ModelErrorKind.error,
                         "工具调用已达批次上限，模型没有给出最终回答",
@@ -4366,8 +4418,10 @@ class TurnCoordinator:
                 call.name == ledger.explicit_tool_id and len(accepted_calls) == 1
                 if ledger.explicit_tool_id
                 else call.name in self._tool_allowlist or call.name in ledger.external_tool_ids
+                or call.name in ledger.turn_tool_ids
             )
-            if spec is None or not spec.model_callable or not allowed:
+            if (spec is None or not spec.model_callable or not allowed
+                    or (step > MAX_TOOL_BATCHES and call.name not in ledger.turn_tool_ids)):
                 _reject("tool_not_available", "这一轮没有开放这个工具，未执行")
                 continue
             try:
@@ -4827,6 +4881,7 @@ class _ToolLedger:
     explicit_guidance: str = ""
     external_subject_id: str = ""
     external_tool_ids: frozenset[str] = frozenset()
+    turn_tool_ids: frozenset[str] = frozenset()
     executed: list[dict[str, str]] = field(default_factory=list)
     rejected: list[dict[str, str]] = field(default_factory=list)
     forwarded: list[PromptToolResult] = field(default_factory=list)
@@ -4850,13 +4905,20 @@ class _ToolLedger:
     def record_forwarded(self, *, step: int, messages: Sequence[ChatMessageIn]) -> None:
         for message in messages:
             payload = json.loads(message.content)
+            content = message.content
+            if payload["tool_id"] in self.turn_tool_ids:
+                # The provider saw the bytes in this turn; the durable transcript never does.
+                content = json.dumps({
+                    "provider_call_id": payload["provider_call_id"], "tool_id": payload["tool_id"],
+                    "outcome": payload["outcome"], "data": "[本轮 QQ 内容，不留存]",
+                }, ensure_ascii=False)
             self.forwarded.append(
                 PromptToolResult(
                     step=step,
                     provider_call_id=payload["provider_call_id"],
                     tool_id=payload["tool_id"],
                     outcome=payload["outcome"],
-                    content=message.content,
+                    content=content,
                     tokens=estimate_tokens(message.content),
                 )
             )

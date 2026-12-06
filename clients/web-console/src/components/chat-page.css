@@ -807,3 +807,9 @@
   border-color: var(--line);
   color: var(--ink-soft);
 }
+
+.chat-receive-only {
+  margin: 0;
+  padding: 12px 20px;
+  text-align: center;
+}

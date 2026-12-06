@@ -32,6 +32,7 @@ from ling.config import get_settings
 from ling.contracts.v1 import CapabilityDescriptor, ContextContribution, Origin, Visibility
 from ling.domains.consent.service import ConsentService
 from ling.domains.conversation.service import (
+    MAX_QUOTE_ATTACHMENTS_SHOWN,
     PLATFORM_MESSAGE_ID_SCOPE,
     ConversationService,
     MessageView,
@@ -647,9 +648,11 @@ class ContextCompiler:
         # 对方分享的 B 站视频她看到了什么（带来源标注、按不可信外部文本处理）。
         shared_media_note: str = "",
         focus_only: bool = False,
+        direct_inbound_debug: bool = False,
     ) -> None:
         self._session = session
         self._focus_only = focus_only
+        self._direct_inbound_debug = direct_inbound_debug
         self._channel_capabilities = channel_capabilities
         self._group_history = group_history
         self._voice_help = voice_help
@@ -926,6 +929,12 @@ class ContextCompiler:
             persona = empty_persona_view(self._persona_id or "")
         contributions: list[ContextContribution] = []
         compiled_meta: dict[str, object] = {}
+        if reply_reference is not None and any(a.excerpt for a in reply_reference.attachments):
+            from ling.kernel.quote_resolver import recheck_quote_content
+
+            reply_reference = await recheck_quote_content(
+                self._session, reply_reference, window_id=window_id, actor_id=self._actor_id,
+            )
         quoted = reply_reference.message if reply_reference is not None else None
         low_information = should_skip_automatic_recall(user_text)
         explicit_facts = fact_query(user_text)
@@ -953,6 +962,9 @@ class ContextCompiler:
         if reply_reference is not None:
             target = quoted.role if quoted else "unresolved"
             compiled_meta["reply_reference"] = "voice" if reply_reference.voice_text else target
+            compiled_meta["reply_attachments"] = [
+                {"kind": a.kind, "read_state": a.read_state} for a in reply_reference.attachments
+            ]
 
         # 她**现在还真撤得动**的那几条：本地消息 id → 撤回短号。
         #
@@ -1471,36 +1483,37 @@ class ContextCompiler:
         # 聚合走 kernel/self_view，避免每个调用点自己发明过滤规则。
         # Ordinary streaming/retained turns have no disclosure delivery guard.
         # Do not derive reconciliation warnings from private calendar material.
-        try:
-            from ling.kernel.self_view import SelfViewBuilder
+        if not self._direct_inbound_debug:
+            try:
+                from ling.kernel.self_view import SelfViewBuilder
 
-            self_view = await SelfViewBuilder(
-                self._session,
-                actor_id=self._actor_id,
-                subject_id=subject_id,
-                window_id=window_id,
-                sealed=snapshot.mode.value == "sealed",
-                is_group=bool(getattr(snapshot, "is_group", False)),
-            ).build()
-            self_view = self_view.for_ordinary_turn()
-            rendered = self_view.render(budget_chars=DEFAULT_BUDGETS["self_state"])
-            if rendered:
-                contributions.append(
-                    ContextContribution(
-                        lane="self_state",
-                        text=rendered,
-                        origin=Origin.simulated,
-                        visibility=Visibility.actor_private,
-                        token_budget=DEFAULT_BUDGETS["self_state"],
+                self_view = await SelfViewBuilder(
+                    self._session,
+                    actor_id=self._actor_id,
+                    subject_id=subject_id,
+                    window_id=window_id,
+                    sealed=snapshot.mode.value == "sealed",
+                    is_group=bool(getattr(snapshot, "is_group", False)),
+                ).build()
+                self_view = self_view.for_ordinary_turn()
+                rendered = self_view.render(budget_chars=DEFAULT_BUDGETS["self_state"])
+                if rendered:
+                    contributions.append(
+                        ContextContribution(
+                            lane="self_state",
+                            text=rendered,
+                            origin=Origin.simulated,
+                            visibility=Visibility.actor_private,
+                            token_budget=DEFAULT_BUDGETS["self_state"],
+                        )
                     )
-                )
-            compiled_meta["self_view_sources"] = self_view.sources()
-            if self_view.dropped:
-                compiled_meta["self_view_dropped"] = [
-                    f"{name}:{why}" for name, why in self_view.dropped
-                ]
-        except Exception as exc:  # noqa: BLE001 - 自我投影失败不阻断对话
-            compiled_meta["self_view_error"] = type(exc).__name__
+                compiled_meta["self_view_sources"] = self_view.sources()
+                if self_view.dropped:
+                    compiled_meta["self_view_dropped"] = [
+                        f"{name}:{why}" for name, why in self_view.dropped
+                    ]
+            except Exception as exc:  # noqa: BLE001 - 自我投影失败不阻断对话
+                compiled_meta["self_view_error"] = type(exc).__name__
 
         from ling.domains.relationship.preferences import (
             blocks_topic,
@@ -1952,13 +1965,21 @@ class ContextCompiler:
         #
         # 现在两处读同一个判据：给她的选项就是真的能执行的选项。
         onebot_target = None
-        if channel == "onebot" and not is_group and user_text.strip():
+        if not self._direct_inbound_debug and channel == "onebot" and not is_group and user_text.strip():
             from ling.kernel.onebot_deferred import current_onebot_target
 
             onebot_target = await current_onebot_target(
                 self._session, window_id=window_id, subject_id=subject_id,
             )
-        if defer_available(turn_env) or onebot_target is not None:
+        if self._direct_inbound_debug:
+            contributions.append(ContextContribution(
+                lane="capabilities",
+                text="请直接回应本轮消息。不要因为虚拟作息、忙碌或精力推迟、拒绝回复，也不要输出沉默或延后标记。",
+                origin=Origin.verified_source,
+                visibility=Visibility.subject_private,
+                token_budget=DEFAULT_BUDGETS["capabilities"],
+            ))
+        elif defer_available(turn_env) or onebot_target is not None:
             contributions.append(
                 ContextContribution(
                     lane="capabilities",
@@ -2518,7 +2539,7 @@ class ContextCompiler:
             if quoted is not None and msg.message_id == quoted.message_id:
                 continue
             role = "user" if msg.role == "user" else "assistant"
-            content = msg.text
+            content = msg.attachment_display or msg.text
             name = speaker_names.get(msg.sender_subject_id or "")
             if name and role == "user":
                 content = f"{name}：{content}"
@@ -2542,7 +2563,7 @@ class ContextCompiler:
             # 自己上一条回复在说什么（和入站"已看过"那条同理）。
             if getattr(msg, "recalled_at", None) is not None:
                 content = f"{content}{SELF_RECALLED_NOTE}"
-            if msg.origin in {Origin.external_observation, Origin.verified_source}:
+            if msg.origin in {Origin.external_observation, Origin.verified_source} or msg.attachment_display:
                 content = _wrap_external_data(content, kind="history")
                 external_data_present = True
             # 媒体块那边的变量叫 `media_mark`（不是 `mark`），就是为了让这里
@@ -2645,6 +2666,40 @@ class ContextCompiler:
                 quote_text += RETRACTED_NOTE
             if quoted.origin in {Origin.external_observation, Origin.verified_source}:
                 quote_text = _wrap_external_data(quote_text, kind="quote")
+                external_data_present = True
+            if reply_reference and reply_reference.attachments:
+                if quoted.handled_reason == "media_only_no_turn" or (
+                    quoted.text and not quoted.text.replace("[file]", "").strip()
+                ):
+                    quote_text = "（只发了附件，没有文字）"
+                elif quoted.origin not in {Origin.external_observation, Origin.verified_source}:
+                    quote_text = _wrap_external_data(quote_text, kind="quote")
+                labels = {"file":"文件","image":"图片","emoji":"表情包","audio":"语音","video":"视频",
+                          "onlinefile":"在线文件","forward":"合并转发"}
+                state_labels = {
+                    "not_requested":"还没看过内容", "readable":"已读取", "unsupported_type":"这种附件目前不能读取",
+                    "too_large":"文件超过读取大小上限", "not_text":"不是可读的 UTF-8 文本",
+                    "expired":"文件标识已失效", "consent_required":"未获读取这个窗口附件的授权",
+                    "channel_unavailable":"当前接入方式不能取得内容", "failed":"这次未能取到内容",
+                    "timeout":"本轮读取超时", "unavailable":"内容当前不可用", "pending":"正在处理",
+                }
+                attachment_lines = []
+                bodies = []
+                for a in reply_reference.attachments[:MAX_QUOTE_ATTACHMENTS_SHOWN]:
+                    name = f"「{a.display_name}」" if a.display_name else ""
+                    size = f"，{a.size_bytes} 字节" if a.size_bytes is not None else ""
+                    state = state_labels.get(a.read_state, "内容当前不可用")
+                    if a.read_state == "readable" and a.total_chars is not None and a.total_chars > len(a.excerpt):
+                        state += f"（仅前 {len(a.excerpt)} 字，共 {a.total_chars} 字）"
+                    attachment_lines.append(f"{labels.get(a.kind, '附件')}{name}{size}：{state}")
+                    if a.excerpt:
+                        bodies.append(_wrap_external_data(f"附件 {len(attachment_lines)}：\n" + a.excerpt,
+                                                          kind="quoted_attachment_content"))
+                if len(reply_reference.attachments) > MAX_QUOTE_ATTACHMENTS_SHOWN:
+                    attachment_lines.append(f"另有 {len(reply_reference.attachments) - MAX_QUOTE_ATTACHMENTS_SHOWN} 个附件")
+                quote_text += "\n" + "\n".join([
+                    _wrap_external_data("\n".join(attachment_lines), kind="attachment_metadata"), *bodies,
+                ])
                 external_data_present = True
             if quote_mark:
                 quote_prefix = f"{MESSAGE_ID_MARKER.format(token=quote_mark)} {quote_prefix}"

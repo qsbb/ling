@@ -67,6 +67,7 @@ class User(Base, TimestampMixin):
     """管理/登录账号。W0 的一个 user 对应一个已证明的 subject。"""
 
     __tablename__ = "users"
+    __table_args__ = (CheckConstraint("left(subject_id, 8) <> 'qrecwin:'", name="ck_users_no_archive_subject"),)
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     username: Mapped[str] = mapped_column(String(128), unique=True, index=True)
@@ -100,6 +101,7 @@ class Subject(Base, TimestampMixin):
     """经证明的自然人。渠道账号/设备都绑定到这里，但不等于这里。"""
 
     __tablename__ = "subjects"
+    __table_args__ = (CheckConstraint("left(id, 8) <> 'qrecwin:'", name="ck_subjects_no_archive_subject"),)
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     display_name: Mapped[str] = mapped_column(String(128), default="用户")
@@ -246,6 +248,20 @@ class Window(Base, TimestampMixin):
             "(channel <> 'web' AND origin_status <> 'not_applicable')",
             name="ck_window_origin_web_only",
         ),
+        CheckConstraint(
+            "(recovery_owner_subject_id IS NULL AND left(subject_id, 8) <> 'qrecwin:' "
+            "AND NOT (channel = 'onebot' AND visibility = 'admin_only' "
+            "AND coalesce(connector_window_ref LIKE 'recovery/%', false))) OR "
+            "(recovery_owner_subject_id IS NOT NULL AND subject_id = 'qrecwin:' || id "
+            "AND channel = 'onebot' AND visibility = 'admin_only' "
+            "AND connector_window_ref IS NOT NULL AND connector_window_ref LIKE 'recovery/%' "
+            "AND left(recovery_owner_subject_id, 8) <> 'qrecwin:')",
+            name="ck_windows_recovery_acl",
+        ),
+        Index(
+            "ix_windows_recovery_owner", "actor_id", "recovery_owner_subject_id",
+            postgresql_where=text("recovery_owner_subject_id IS NOT NULL"),
+        ),
         Index(
             "ix_windows_connector_ref",
             "actor_id",
@@ -264,6 +280,9 @@ class Window(Base, TimestampMixin):
     actor_id: Mapped[str] = mapped_column(String(64), index=True)
     persona_id: Mapped[str] = mapped_column(String(64))
     subject_id: Mapped[str] = mapped_column(String(64), index=True)
+    # Set only by a verified recovery route. The subject_id on these windows
+    # cannot be authenticated, even by older readers.
+    recovery_owner_subject_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     title: Mapped[str] = mapped_column(String(128), default="新的对话")
     display_name_override: Mapped[str | None] = mapped_column(String(60), nullable=True)
     manual_order: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -333,6 +352,11 @@ class Window(Base, TimestampMixin):
         if self.connector_window_ref is not None:
             return self.connector_window_ref
         return str(self.title or "")
+
+    @property
+    def onebot_receive_only(self) -> bool:
+        return (self.channel == "onebot" and self.visibility == "admin_only"
+                and (self.connector_window_ref or "").startswith("recovery/"))
 
     @property
     def trusted_instance_key(self) -> tuple[str, str] | None:
@@ -545,7 +569,9 @@ class Message(Base):
     sender_subject_id: Mapped[str | None] = mapped_column(
         String(64), nullable=True, index=True
     )
+    attachment_display: Mapped[str | None] = mapped_column(Text, nullable=True)
     text: Mapped[str] = mapped_column(Text, default="")
+    recovery_record_only: Mapped[bool] = mapped_column(Boolean, default=False, server_default=sa.false())
     output_modality: Mapped[str] = mapped_column(String(16), default="text", server_default="text")
     audio_asset_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     speech_state: Mapped[str] = mapped_column(String(24), default="none", server_default="none")
@@ -2471,6 +2497,30 @@ class ConsentRule(Base, TimestampMixin):
     note: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
+class MessageAttachment(Base):
+    __tablename__ = "message_attachments"
+    __table_args__ = (UniqueConstraint("message_id", "ordinal", name="uq_attachment_message_ordinal"),)
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    message_id: Mapped[str] = mapped_column(ForeignKey("messages.id", ondelete="CASCADE"))
+    actor_id: Mapped[str] = mapped_column(String(64))
+    window_id: Mapped[str] = mapped_column(String(64))
+    ordinal: Mapped[int] = mapped_column(Integer)
+    kind: Mapped[str] = mapped_column(String(16))
+    display_name: Mapped[str | None] = mapped_column(String(200))
+    size_bytes: Mapped[int | None] = mapped_column(BigInteger)
+    platform_ref: Mapped[dict] = mapped_column(JSON)
+    evidence_id: Mapped[str | None] = mapped_column(ForeignKey("media_evidence.id", ondelete="SET NULL"))
+    read_state: Mapped[str] = mapped_column(String(32), server_default="not_requested", default="not_requested")
+    read_reason: Mapped[str | None] = mapped_column(String(48))
+    text_excerpt: Mapped[str | None] = mapped_column(Text)
+    text_chars_total: Mapped[int | None] = mapped_column(Integer)
+    content_sha256: Mapped[str | None] = mapped_column(String(64))
+    read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
 class MediaEvidenceRow(Base, TimestampMixin):
     """媒体证据：一段图片/音频**被看到或被推断出**什么。
 
@@ -3971,3 +4021,65 @@ class InboundDiagnostic(Base):
     asr_id: Mapped[str | None] = mapped_column(String(64))
     phases: Mapped[list[dict[str, Any]]] = mapped_column(JSON)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class OneBotRecoveryReceiver(Base):
+    """Current owner-confirmed receiver for an opted-in actor/instance."""
+
+    __tablename__ = "onebot_recovery_receivers"
+    actor_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    instance_id: Mapped[str] = mapped_column(String(16), primary_key=True)
+    owner_subject_id: Mapped[str] = mapped_column(ForeignKey("subjects.id", ondelete="RESTRICT"))
+    account_digest: Mapped[str] = mapped_column(String(64))
+    epoch: Mapped[int] = mapped_column(BigInteger)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class OneBotRecoveryRoute(Base):
+    """An isolated receive-only window, never inferred from a historic title."""
+
+    __tablename__ = "onebot_recovery_routes"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["actor_id", "instance_id"],
+            ["onebot_recovery_receivers.actor_id", "onebot_recovery_receivers.instance_id"],
+            ondelete="RESTRICT",
+        ),
+        UniqueConstraint("actor_id", "instance_id", "epoch", "group_id",
+                         name="uq_onebot_recovery_route"),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    actor_id: Mapped[str] = mapped_column(String(64))
+    instance_id: Mapped[str] = mapped_column(String(16))
+    epoch: Mapped[int] = mapped_column(BigInteger)
+    group_id: Mapped[str] = mapped_column(String(32))
+    window_id: Mapped[str | None] = mapped_column(
+        ForeignKey("windows.id", ondelete="SET NULL"), unique=True
+    )
+
+
+class OneBotRecoveryInput(Base):
+    """Committed receipt with short-lived encrypted input and durable tombstone."""
+
+    __tablename__ = "onebot_recovery_inputs"
+    __table_args__ = (
+        UniqueConstraint("route_id", "platform_id", name="uq_onebot_recovery_platform"),
+        Index("ix_onebot_recovery_pending", "route_id", "ordinal",
+              postgresql_where=text("status = 'saved'")),
+    )
+    ordinal: Mapped[int] = mapped_column(BigInteger, sa.Identity(), primary_key=True)
+    id: Mapped[str] = mapped_column(String(64), unique=True)
+    route_id: Mapped[str] = mapped_column(
+        ForeignKey("onebot_recovery_routes.id", ondelete="RESTRICT")
+    )
+    # PostgreSQL permits multiple NULLs so unkeyed messages are honestly independent.
+    platform_id: Mapped[str | None] = mapped_column(String(128))
+    occurred_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    status: Mapped[str] = mapped_column(String(24))
+    ciphertext: Mapped[str | None] = mapped_column(Text)
+    message_id: Mapped[str | None] = mapped_column(
+        ForeignKey("messages.id", ondelete="SET NULL"), unique=True
+    )
+    mentions_actor: Mapped[bool | None] = mapped_column(Boolean)
+    reason: Mapped[str | None] = mapped_column(String(40))

@@ -34,6 +34,7 @@ const statuses: Record<InboundTracePhase['status'], string> = {
 };
 
 const settingLabels: Record<string, string> = {
+  'dialogue.direct_inbound_debug': '调试模式 · 直入处理',
   onebot_defer_enabled: '允许晚点回',
   'dialogue.rest_may_skip': '在休息时可以先不回',
   'dialogue.reply_when_available': 'QQ 私聊有空才回',

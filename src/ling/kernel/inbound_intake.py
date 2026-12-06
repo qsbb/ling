@@ -197,12 +197,15 @@ async def _publish_processing(
     primary = result.processing_message_id or (bridge.diagnostic_message_id if bridge else None)
     ids = tuple(dict.fromkeys((*source_ids, *result.processing_message_ids, *((primary,) if primary else ()))))
     group = is_group_window_ref(envelope.window_ref)
+    settings = [result.processing_setting] if result.processing_setting else []
+    if bridge and bridge.direct_inbound_debug:
+        settings.append({"key": "dialogue.direct_inbound_debug", "source": "global", "value": True})
     common: dict[str, Any] = {
         "channel": getattr(connector, "connector_id", "").split(".", 1)[0],
         "is_group": group,
         "status": status,
         "reason": reason,
-        "settings": [result.processing_setting] if result.processing_setting else None,
+        "settings": settings or None,
         "next_check_at": result.processing_next_check_at,
         "parts_sent": result.parts_sent if result.processing_stage == "send" else None,
         "parts_total": result.parts_total if result.processing_stage == "send" else None,
@@ -233,6 +236,9 @@ async def _publish_processing(
 async def process_inbound_payload(app: object, connector: ChannelConnector, payload: dict,
                                   *,
                                   trusted_instance_key: tuple[str, str] | None = None,
+                                  recovery_transport_verified: bool = False,
+                                  recovery_connection_epoch: int | None = None,
+                                  group_pilot: Any = None,
                                   _asr_resume: tuple | None = None,
                                   _ticket_resume: tuple | None = None) -> dict:
     """处理一条已经解析好的平台事件（字典）。
@@ -244,7 +250,6 @@ async def process_inbound_payload(app: object, connector: ChannelConnector, payl
     ``connector`` 只要求满足 `ChannelConnector` 里被用到的部分：
     ``normalize_inbound`` 与 ``instance_id``。
     """
-    from ling.kernel.access import check_access
     from ling.ports.channel import ChannelError
 
     if getattr(connector, "_ling_runtime_active", True) is False:
@@ -253,9 +258,33 @@ async def process_inbound_payload(app: object, connector: ChannelConnector, payl
     # （`_ticket_resume`，见 `kernel/attention_tickets_runtime`）。续跑的事件在
     # 第一次收到时已经认领过，这里不再认领、不再补昵称、失败也不撤回认领。
     _resume = _asr_resume or _ticket_resume
+    from ling.kernel.onebot_recovery import applies, bound_group_guard, group_event_kind, receive
+
+    group_guard = await bound_group_guard(
+        app, connector, trusted_instance_key,
+        group_event_kind(payload, resumed_group=bool(
+            _resume and is_group_window_ref(_resume[0].window_ref)
+        )),
+    )
+    if group_guard is not None:
+        return group_guard
+
+    recovery = trusted_instance_key is not None and applies(
+        app.state.settings, connector, trusted_instance_key, payload,  # type: ignore[attr-defined]
+    )
     try:
-        envelope = _resume[0] if _resume else connector.normalize_inbound(payload)  # type: ignore[attr-defined]
+        if recovery:
+            normalizer = getattr(connector, "normalize_recovery", None)
+            if not recovery_transport_verified or not callable(normalizer) or _resume:
+                return {"accepted": False, "recovery": "receive_only", "status": "rejected",
+                        "reason": "transport_unverified"}
+            envelope = normalizer(payload)
+        else:
+            envelope = _resume[0] if _resume else connector.normalize_inbound(payload)  # type: ignore[attr-defined]
     except ChannelError as exc:
+        if recovery:
+            return {"accepted": False, "recovery": "receive_only", "status": "rejected",
+                    "reason": "invalid_event"}
         from ling.ports.channel import ChannelErrorKind
 
         # ``ignored`` 是"按设计静默丢弃"（心跳等），**不记日志**：
@@ -265,6 +294,9 @@ async def process_inbound_payload(app: object, connector: ChannelConnector, payl
             logger.info("忽略事件: %s", exc.message)
         return {"accepted": False, "reason": exc.message}
     except ValueError as exc:
+        if recovery:
+            return {"accepted": False, "recovery": "receive_only", "status": "rejected",
+                    "reason": "invalid_event"}
         # 契约校验失败（典型：媒体引用带了 ``file:``/``data:`` 这类危险协议）。
         #
         # 这是**外部输入**的问题，不是本进程的故障。必须在这里收成
@@ -282,6 +314,45 @@ async def process_inbound_payload(app: object, connector: ChannelConnector, payl
         logger.warning("入站事件未通过契约校验（已丢弃）: %s", detail)
         return {"accepted": False, "reason": "事件格式不合法"}
 
+    if recovery and trusted_instance_key is not None:
+        from ling.contracts.v1 import InteractionEnvelope, RecallEvent
+
+        if _resume or not isinstance(envelope, (InteractionEnvelope, RecallEvent)):
+            return {"accepted": False, "reason": "recovery_not_live"}
+        from ling.kernel.onebot_group_pilot import dispatch
+
+        pilot = (group_pilot if group_pilot is not None
+                 and str(payload.get("group_id")) == group_pilot.group
+                 and str(payload.get("self_id")) == group_pilot.account
+                 and group_pilot.current() else None)
+        received = await receive(
+            app, connector, trusted_instance_key[1], payload, envelope,
+            verified_transport=recovery_transport_verified, connection_epoch=recovery_connection_epoch,
+            pilot=pilot,
+        )
+        if pilot is None or "pilot_claim" not in received:
+            return received
+        pilot.receipt_id = received["pilot_claim"]
+        token = dispatch.set(pilot)
+        try:
+            if not await pilot.valid():
+                return {"accepted": False, "reason": "pilot_source_changed"}
+            normal = connector.normalize_inbound({**payload, "message_id": str(int(payload["message_id"]))})  # type: ignore[attr-defined]
+            result = await _ordinary_inbound(app, connector, payload, normal, trusted_instance_key, preclaimed=True)
+            return {**result, "group_ingress": "ordinary"}
+        finally:
+            pilot.open = False
+            dispatch.reset(token)
+    return await _ordinary_inbound(app, connector, payload, envelope, trusted_instance_key,
+                                   _asr_resume=_asr_resume, _ticket_resume=_ticket_resume)
+
+
+async def _ordinary_inbound(app: Any, connector: Any, payload: dict, envelope: Any,
+                            trusted_instance_key: tuple[str, str] | None, *, preclaimed: bool = False,
+                            _asr_resume: tuple | None = None, _ticket_resume: tuple | None = None) -> dict:
+    from ling.kernel.access import check_access
+
+    _resume = _asr_resume or _ticket_resume
     # **撤回通知不是一条消息**：它有自己的类型，走自己的处理路径。
     # 放在白名单/去重/决策之前一点点，但仍然走完整的去重与日志——
     # 早退会把"重复撤回只记一条日志"这件事交给调用方，那是错的。
@@ -304,14 +375,17 @@ async def process_inbound_payload(app: object, connector: ChannelConnector, payl
     # 原来的内联切分是同一逻辑的第二份拷贝：两处只要有一处改了判据
     # （第几段、要不要 `:group:` 字样），就会出现"一个说有群号、一个说没有"。
     group_id = group_id_from_window_ref(scene)
+    mode, allowed_accounts, allowed_groups = settings.access_mode, settings.access_list, settings.access_groups
+    if preclaimed:
+        from ling.settings.connector_overrides import current_access_snapshot
+
+        async with session_scope() as session:
+            access = await current_access_snapshot(session, settings=settings)
+        mode, allowed_accounts, allowed_groups = access.mode, access.allow_list, access.allow_groups
     decision = check_access(
-        envelope.account_ref,
-        mode=settings.access_mode,
-        allow_list=settings.access_list,
-        group_id=group_id,
-        allow_groups=settings.access_groups,
+        envelope.account_ref, mode=mode, allow_list=allowed_accounts, group_id=group_id, allow_groups=allowed_groups,
     )
-    if settings.access_mode == "off":
+    if mode == "off":
         logger.warning(
             "出入许可已关闭（LING_ACCESS_MODE=off）：任何账号都能跟她对话"
         )
@@ -351,7 +425,7 @@ async def process_inbound_payload(app: object, connector: ChannelConnector, payl
     event_scope = _connector_event_scope(connector_instance, trusted_instance_key)
     async with session_scope() as session:
         conversation = ConversationService(session)
-        claimed = None if _resume else await conversation.claim_event(
+        claimed = None if _resume or preclaimed else await conversation.claim_event(
             scope=event_scope,
             key=envelope.external_event_id,
         )
@@ -474,7 +548,7 @@ async def process_inbound_payload(app: object, connector: ChannelConnector, payl
                 )
             else:
                 result = await bridge.handle(envelope)
-            if not _resume and result.accepted and (result.reply_text or result.retry_sticker) and not result.delivered:
+            if not _resume and not preclaimed and result.accepted and (result.reply_text or result.retry_sticker) and not result.delivered:
                 await conversation.release_event(scope=event_scope, key=envelope.external_event_id)
             # Pure media leaves the write pending in this session. Commit before reporting
             # success, inside the same retry boundary as the rest of inbound processing.
@@ -482,7 +556,7 @@ async def process_inbound_payload(app: object, connector: ChannelConnector, payl
         except WindowOriginConflictError as exc:
             logger.warning("平台会话归属冲突，事件暂不处理: %s", exc)
             await session.rollback()
-            if not _resume:
+            if not _resume and not preclaimed:
                 await conversation.release_event(
                     scope=event_scope,
                     key=envelope.external_event_id,
@@ -499,7 +573,7 @@ async def process_inbound_payload(app: object, connector: ChannelConnector, payl
         except Exception as exc:  # noqa: BLE001 - 任何失败都要能重投
             logger.exception("事件处理失败，撤回认领以便重投")
             await session.rollback()
-            if not _resume:
+            if not _resume and not preclaimed:
                 await conversation.release_event(
                     scope=event_scope,
                     key=envelope.external_event_id,
@@ -507,7 +581,7 @@ async def process_inbound_payload(app: object, connector: ChannelConnector, payl
             await session.commit()
             failed: dict = {
                 "accepted": False,
-                "reason": f"处理失败，可重投: {type(exc).__name__}",
+                "reason": f"处理失败: {type(exc).__name__}" if preclaimed else f"处理失败，可重投: {type(exc).__name__}",
             }
             if _ticket_resume:
                 failed["retry"] = True
@@ -533,7 +607,7 @@ async def process_inbound_payload(app: object, connector: ChannelConnector, payl
             inbound_diagnostic_id=event_diagnostic_id(event_scope, envelope.external_event_id) if not _resume else None,
         )
 
-    if not _resume and result.accepted:
+    if not _resume and result.accepted and result.decision != "media_only":
         await _collect_inbound_stickers(connector, payload, envelope, event_scope, settings.data_dir)
 
     outcome = {
@@ -543,6 +617,7 @@ async def process_inbound_payload(app: object, connector: ChannelConnector, payl
         "delivered": result.delivered,
         "turn_id": result.turn_id,
         "media_evidence_ids": result.media_evidence_ids,
+        "message_id": result.processing_message_id,
         "media_note": result.media_note,
         "handled_as": result.handled_as,
         "parts_total": result.parts_total,
@@ -799,7 +874,9 @@ def _log_inbound_behavior(
         message_kind = f"[{media}]"
     else:
         message_kind = "[media]" if envelope.media_refs else "空消息"
-    if not result.accepted and result.media_evidence_ids:
+    if result.decision == "media_only":
+        outcome, status = "media_recorded", "已登记媒体" if result.media_evidence_ids else "已记录附件"
+    elif not result.accepted and result.media_evidence_ids:
         outcome, status = "media_recorded", "已登记媒体"
     elif not result.accepted:
         outcome, status = "rejected", "未受理"

@@ -13,6 +13,7 @@ export interface SessionRecord {
   updated_at: string;
   message_count: number;
   archived: boolean;
+  receive_only?: boolean;
   /**
    * 群名 / 对方昵称。**读不到就是 null**：渠道窗口的 `title` 是
    * `onebot-default:group:100200400` 这类机器键，拿它当标题等于什么都没说。
@@ -726,6 +727,7 @@ export interface LifePolicy {
 }
 
 export interface DialoguePolicy {
+  direct_inbound_debug?: boolean;
   group_turn_budget: number;
   proactive_daily_limit: number;
   quiet_start_minute: number;

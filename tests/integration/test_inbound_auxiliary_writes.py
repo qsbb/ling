@@ -110,8 +110,8 @@ async def _post(env: TestEnv, body: bytes) -> dict:
 
 
 def _envelope(external_event_id: str) -> object:
-    """只带 `external_event_id`：`_platform_message_id` 只需要它。"""
-    return type("Env", (), {"external_event_id": external_event_id})()
+    """模拟无附件的入站消息，覆盖平台消息 ID 的辅助写入。"""
+    return type("Env", (), {"external_event_id": external_event_id, "attachments": []})()
 
 
 def _bridge(session: object) -> InboundBridge:

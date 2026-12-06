@@ -45,7 +45,14 @@ from ling.domains.media.stickers import (
     StickerTags,
 )
 from ling.infra.db import Base, dispose_engine, init_engine, session_scope
-from ling.infra.models import IdempotencyKey, OutboxEvent, Turn, Window
+from ling.infra.models import (
+    IdempotencyKey,
+    OneBotRecoveryReceiver,
+    OutboxEvent,
+    Subject,
+    Turn,
+    Window,
+)
 from ling.kernel import bridge, inbound_intake
 from ling.ports.channel import StickerCollection
 from ling.settings.connector_overrides import build_onebot_config_from
@@ -89,7 +96,8 @@ async def settings(tmp_path: Path):
         async with engine.begin() as conn:
             await conn.run_sync(
                 lambda sync_conn: Base.metadata.create_all(
-                    sync_conn, tables=[StickerCandidate.__table__, OutboxEvent.__table__, IdempotencyKey.__table__],
+                    sync_conn, tables=[StickerCandidate.__table__, OutboxEvent.__table__, IdempotencyKey.__table__,
+                            Subject.__table__, OneBotRecoveryReceiver.__table__],
                 )
             )
         yield config
