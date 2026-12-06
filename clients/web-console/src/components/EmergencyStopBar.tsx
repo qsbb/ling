@@ -65,7 +65,7 @@ export function EmergencyStopBar({ compact = false }: EmergencyStopBarProps): Re
 
   const globalActive = status?.global_active === true;
   const stateUnavailable = status?.state_unavailable === true;
-  const windowCount = status ? Object.keys(status.windows).length : 0;
+  const windowCount = status?.windows ? Object.keys(status.windows).length : 0;
   const activatedLabel = formatActivatedAt(status?.global_activated_at ?? null);
 
   const handleToggle = async () => {

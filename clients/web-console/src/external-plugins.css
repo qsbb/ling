@@ -39,13 +39,13 @@
 }
 
 .ep-notice[data-tone='ok'] {
-  border-color: #c8d6bf;
+  border-color: rgba(79, 107, 82, 0.32);
   background: var(--ok-soft);
   color: var(--ok);
 }
 
 .ep-notice[data-tone='error'] {
-  border-color: #e2c3bb;
+  border-color: rgba(157, 69, 58, 0.32);
   background: var(--danger-soft);
   color: var(--danger);
 }
@@ -104,7 +104,7 @@
 }
 
 .ep-register__toggle:hover {
-  background: #f7f3ea;
+  background: var(--paper-hover);
 }
 
 .ep-register__plus {
@@ -150,7 +150,7 @@
   padding: 9px 11px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--line-strong);
-  background: #fffdf9;
+  background: var(--paper-elevated);
   color: var(--ink);
   font-size: 14px;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -162,7 +162,7 @@
 }
 
 .ep-field input[aria-invalid='true'] {
-  border-color: #c58d80;
+  border-color: var(--danger);
 }
 
 .ep-field__help {
@@ -207,7 +207,7 @@
   padding: 9px 11px;
   border: 1px solid var(--line);
   border-radius: var(--radius-sm);
-  background: #fffdf9;
+  background: var(--paper-elevated);
   cursor: pointer;
 }
 
@@ -404,7 +404,7 @@
 .ep-badge[data-tone='ok'] {
   background: var(--ok-soft);
   color: var(--ok);
-  border-color: #c8d6bf;
+  border-color: rgba(79, 107, 82, 0.32);
 }
 
 .ep-badge[data-tone='off'] {
@@ -416,13 +416,13 @@
 .ep-badge[data-tone='error'] {
   background: var(--danger-soft);
   color: var(--danger);
-  border-color: #e2c3bb;
+  border-color: rgba(157, 69, 58, 0.32);
 }
 
 .ep-badge[data-tone='warn'] {
   background: var(--warn-soft);
   color: var(--warn);
-  border-color: #e5d3ae;
+  border-color: rgba(125, 95, 34, 0.32);
 }
 
 /* 能力格：未声明的灰掉，声明未授予的是空心。 */
@@ -455,7 +455,7 @@
 }
 
 .ep-cap[data-on='true'] {
-  border-color: #c8d6bf;
+  border-color: rgba(79, 107, 82, 0.32);
   background: var(--ok-soft);
   color: var(--ok);
 }
@@ -489,7 +489,7 @@
 }
 
 .ep-icon-button:hover:not(:disabled) {
-  background: #f3eee4;
+  background: var(--paper-hover);
   color: var(--ink);
 }
 
@@ -512,13 +512,14 @@
 }
 
 .button--danger {
-  border-color: #c58d80;
+  border-color: rgba(157, 69, 58, 0.45);
   background: var(--danger-soft);
   color: var(--danger);
 }
 
 .button--danger:hover:not(:disabled) {
-  background: #f0d5cd;
+  border-color: var(--danger);
+  background: var(--danger-soft);
 }
 
 /* 失败原因块：紧贴现有一行，占满整行宽度。 */
@@ -713,7 +714,205 @@
 /* 读失败时的占位：明显不是"空列表"，也不假装知道有没有插件。 */
 .ep-empty--failed {
   border-style: solid;
-  border-color: #e2c3bb;
+  border-color: rgba(157, 69, 58, 0.35);
   color: var(--danger);
   background: var(--danger-soft);
+}
+
+/* ---------------------------------------------------------------- MCP 服务 */
+
+.mcp-section {
+  gap: 14px;
+}
+
+.mcp-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px 16px;
+  flex-wrap: wrap;
+}
+
+.mcp-head .page__hint {
+  margin: 4px 0 0;
+  max-width: 68ch;
+  color: var(--ink-soft);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+.mcp-form {
+  gap: 14px;
+}
+
+.mcp-form__grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 14px;
+}
+
+.mcp-tools-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--line);
+  font-size: 12.5px;
+  color: var(--ink);
+}
+
+.mcp-tool-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mcp-tool-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--paper-raised);
+  min-width: 0;
+}
+
+.mcp-tool-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--ink-soft);
+  cursor: pointer;
+}
+
+.mcp-tool-check strong {
+  color: var(--ink);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+}
+
+.mcp-tool-check span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.mcp-tool-confirm {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  font-size: 12px;
+  color: var(--ink-soft);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.mcp-tool-check input,
+.mcp-tool-confirm input {
+  accent-color: var(--accent);
+  width: 15px;
+  height: 15px;
+  margin-top: 2px;
+  flex: none;
+}
+
+.mcp-card {
+  gap: 12px;
+}
+
+.mcp-card__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px 14px;
+  flex-wrap: wrap;
+}
+
+.mcp-card__head > div:first-child {
+  min-width: 0;
+  flex: 1 1 240px;
+}
+
+.mcp-card__head strong {
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.mcp-card__meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  margin-top: 3px;
+  font-size: 11.5px;
+  color: var(--ink-faint);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 760px) {
+  .mcp-form__grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .mcp-tool-row {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .mcp-tool-check input,
+  .mcp-tool-confirm input {
+    width: 18px;
+    height: 18px;
+  }
+}
+
+:root[data-theme='dark'] .ep-notice[data-tone='ok'],
+:root[data-theme='dark'] .ep-badge[data-tone='ok'],
+:root[data-theme='dark'] .ep-cap[data-on='true'] {
+  border-color: rgba(120, 194, 138, 0.34);
+}
+
+:root[data-theme='dark'] .ep-notice[data-tone='error'],
+:root[data-theme='dark'] .ep-badge[data-tone='error'],
+:root[data-theme='dark'] .ep-empty--failed,
+:root[data-theme='dark'] .button--danger {
+  border-color: rgba(224, 123, 114, 0.38);
+}
+
+:root[data-theme='dark'] .ep-badge[data-tone='warn'] {
+  border-color: rgba(224, 168, 92, 0.36);
+}
+
+:root[data-theme='dark'] .ep-register,
+:root[data-theme='dark'] .ep-row,
+:root[data-theme='dark'] .ep-icon-button,
+:root[data-theme='dark'] .mcp-tool-row {
+  background: var(--paper-elevated);
+  border-color: var(--line);
+}
+
+:root[data-theme='dark'] .ep-field input[type='text'],
+:root[data-theme='dark'] .ep-grant {
+  background: var(--paper-sunken);
+  border-color: var(--line-strong);
+}
+
+:root[data-theme='dark'] .ep-grant[data-checked='true'] {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+
+:root[data-theme='dark'] .mcp-card {
+  background: var(--paper-elevated);
+  border-color: var(--line);
 }

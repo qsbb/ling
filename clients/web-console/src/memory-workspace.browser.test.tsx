@@ -265,11 +265,12 @@ async function openWorkspace(options: MockOptions = {}) {
   });
   await page.goto(`${baseUrl}${TABS[options.start ?? '记忆库']}`, { waitUntil: 'domcontentloaded' });
   const view = options.view ?? 'list';
-  if ((options.start ?? '记忆库') === '记忆库' && view === 'list') {
-    const listButton = page.getByRole('button', { name: '列表', exact: true });
-    await listButton.waitFor({ state: 'visible' });
-    await listButton.click();
-    await expect.poll(() => listButton.getAttribute('aria-pressed'), { timeout: WAIT }).toBe('true');
+  if ((options.start ?? '记忆库') === '记忆库' && (view === 'list' || view === 'stars')) {
+    const label = view === 'stars' ? '星图' : '列表';
+    const viewButton = page.getByRole('button', { name: label, exact: true });
+    await viewButton.waitFor({ state: 'visible' });
+    await viewButton.click();
+    await expect.poll(() => viewButton.getAttribute('aria-pressed'), { timeout: WAIT }).toBe('true');
   }
   return { page, reads, writes, heldRequests, heldDone: () => heldSettled, settledDone };
 }
@@ -866,7 +867,7 @@ describe('记忆工作区：独立浏览器验收', () => {
   it('星图：连续时间轴、同年/跨年弧线、依据连线、未知发生日期与列表共用详情', async () => {
     await mkdir(SHOTS, { recursive: true });
     const { page, reads } = await openWorkspace({
-      memories: STAR_ROWS, view: 'default', viewport: { width: 1440, height: 1000 },
+      memories: STAR_ROWS, view: 'stars', viewport: { width: 1440, height: 1000 },
     });
     const canvas = page.getByTestId('mem-star-canvas');
     await visible(canvas);

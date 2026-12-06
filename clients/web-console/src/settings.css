@@ -210,9 +210,9 @@
 }
 
 .estop-bar--active {
-  background: #fdf6f4;
+  background: var(--danger-soft);
   border-color: rgba(157, 69, 58, 0.28);
-  border-left-color: var(--danger, #9d453a);
+  border-left-color: var(--danger);
 }
 
 .estop-bar--unavailable {
@@ -440,9 +440,9 @@
 }
 
 .settings-card:hover {
-  border-color: rgba(106, 114, 88, 0.38);
-  background: #fffdf9;
-  box-shadow: 0 4px 14px rgba(58, 48, 34, 0.06);
+  border-color: var(--accent);
+  background: var(--paper-hover);
+  box-shadow: var(--shadow-card);
 }
 
 .settings-card:focus-visible {
@@ -778,7 +778,7 @@
 
 .consent-row__badge--granted {
   background: var(--ok-soft);
-  border-color: #cfdcc6;
+  border-color: rgba(79, 107, 82, 0.28);
   color: var(--ok);
 }
 
@@ -790,15 +790,10 @@
 
 .consent-row__hint {
   margin: 0;
-  color: var(--ink-faint);
-  font-size: 12px;
-  line-height: 1.6;
-  display: -webkit-box;
-  /* 只留一行：一条权限一眼看完。两行说明会把行高从 65 顶到 84，八条多半屏。
-     完整说明挂在行的 `title` 上（悬停/读屏都能拿到）。 */
-  -webkit-line-clamp: 1;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
+  color: var(--ink-soft);
+  font-size: 12.5px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
 }
 
 /* 窄屏：按钮独占一行（仍在卡片内），触控 ≥44。 */
@@ -809,76 +804,88 @@
     gap: 8px;
   }
 
+  .consent-row__title {
+    flex-wrap: wrap;
+    row-gap: 4px;
+  }
+
+  .consent-row__name {
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+  }
+
   .consent-row__action .button {
     min-height: 44px;
     align-self: flex-start;
   }
 }
 
-/* ------------------------------------------------------------------ 系统健康脉搏栏（紧凑行内胶囊，不占整行空白） */
+/* ------------------------------------------------------------------ 简单设置页（留白容器） */
 
-.settings-pulse {
-  display: inline-flex;
-  align-items: center;
-  flex-wrap: wrap;
+.page.page--narrow {
+  padding: 40px max(24px, calc((100% - var(--page-width-narrow)) / 2)) 80px;
+  gap: 24px;
+}
+
+.page.page--narrow .page__head {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
   gap: 6px;
-  margin: 0;
 }
 
-.settings-pulse__item {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 5px 10px;
-  border-radius: 999px;
-  border: 1px solid var(--line-hairline, rgba(58, 52, 42, 0.11));
-  background: var(--paper-elevated, #fcfaf6);
-  color: var(--ink);
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
-  min-width: 0;
-  transition: border-color 140ms ease, background 140ms ease;
+.page.page--narrow .page__title {
+  margin: 4px 0 2px;
 }
 
-.settings-pulse__item:hover {
-  border-color: rgba(106, 114, 88, 0.38);
-  background: #fffdf9;
+.page.page--narrow .card {
+  padding: 24px 26px;
+  gap: 16px;
 }
 
-.settings-pulse__label {
-  font-size: 11px;
-  color: var(--ink-faint);
+.ms-timezone .field__label {
+  text-wrap: pretty;
 }
 
-.settings-pulse__value {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--ink);
-  white-space: nowrap;
-}
+@media (max-width: 700px) {
+  .ms-timezone .button,
+  .ms-timezone .field__input {
+    min-height: 44px;
+  }
 
-@media (max-width: 760px) {
-  .settings-pulse {
-    width: 100%;
+  .ms-timezone .button {
+    min-width: 44px;
+  }
+
+  .settings-hub__back {
+    min-height: 44px;
+  }
+
+  .page.page--narrow {
+    padding: 24px 16px 64px;
+    gap: 20px;
+  }
+
+  .page.page--narrow .card {
+    padding: 18px;
   }
 }
 
-:root[data-theme="dark"] .settings-pulse__item {
-  background: var(--bg-surface, #1d1d1a);
-  border-color: var(--border-subtle, #2e2d29);
-  color: var(--ink, #e9e4db);
+:root[data-theme='dark'] .consent-row__badge--granted {
+  border-color: rgba(120, 194, 138, 0.34);
 }
 
-:root[data-theme="dark"] .settings-pulse__item:hover {
-  border-color: rgba(149, 173, 126, 0.45);
-  background: #23231f;
+:root[data-theme='dark'] .settings-card__badge {
+  background: var(--accent-soft);
+  border-color: rgba(149, 173, 126, 0.32);
 }
 
-:root[data-theme="dark"] .settings-pulse__label {
-  color: var(--ink-faint, #847e73);
+:root[data-theme='dark'] .consent-row {
+  background: var(--paper-elevated);
+  border-color: var(--line);
 }
 
-:root[data-theme="dark"] .settings-pulse__value {
-  color: var(--ink, #e9e4db);
+:root[data-theme='dark'] .consent-row[data-state='granted'] {
+  border-left-color: var(--ok);
 }

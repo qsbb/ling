@@ -711,7 +711,7 @@ export function MessageList({
          */
         const emptyFailure = message.state === 'failed' && !streaming && !message.text;
         const clock = formatClock(message.createdAt);
-        const inboundState = row.inbound ? statusText(message, liveTurnId, variant) : '';
+        const rowStatus = statusText(message, liveTurnId, variant);
         /*
          * 行的左右只由"是谁说的"决定（与 `role` 一一对应）：
          * - 她：`message--actor`（右对齐）+ `message--own`（她的气泡色）；
@@ -865,13 +865,13 @@ export function MessageList({
               <div
                 className={`message__meta${row.own ? ' message__meta--own' : ''}`}
               >
-                {statusText(message, liveTurnId, variant) ? (
+                {rowStatus ? (
                   <span className={`state state--${message.state}`}>
                     {message.state === 'completed' ? <CheckIcon size={12} /> : null}
                     {message.state === 'streaming' || message.state === 'pending' ? (
                       <span className="state__pulse" aria-hidden="true" />
                     ) : null}
-                    {statusText(message, liveTurnId, variant)}
+                    {rowStatus}
                   </span>
                 ) : null}
                 {message.state === 'stopped' && message.turnId ? (
@@ -884,9 +884,6 @@ export function MessageList({
                   </button>
                 ) : null}
                 {clock ? <span className="message__time">{clock}</span> : null}
-                {inboundState && !statusText(message, liveTurnId, variant) ? (
-                  <span className={`state state--${message.state}`}>{inboundState}</span>
-                ) : null}
               </div>
               <div className={`message__actions-row${row.own ? ' message__actions-row--own' : ''}`}>
                 <MessagePinButton

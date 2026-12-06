@@ -1,14 +1,7 @@
-/**
- * 记忆库星图视图：把 `/v1/memory` 返回的 `MemoryRecord[]` 投影到「时间 × 类型」星图，
- * 并用十二月令环连接同月记录、用事件显微镜拆解单条记忆的来龙去脉。
- *
- * 时间口径是这个文件最重要的一条边界：
- * - 已核验的 `occurred_at` 是事情发生的时间。
- * - `created_at` 只说明「这条记忆被记下」；
- * - 导入条目缺 `occurred_at` 时**不拿记下时间顶替**，放进「发生日期未知」列。
- * 星图横轴按实际时间间隔连续排布，不改成等宽月份表格。
- */
+/** 记忆库星图视图：将记忆按发生/记下时间与类型投影为时间轴星图与十二月令环。 */
 import { useMemo, useRef, useState } from 'react';
+import { formatClock as formatSharedClock } from '../format';
+import { formatAbsoluteTime } from '../memory/memoryHelpers';
 import type { MemoryRecord } from '../types';
 import '../memory-star-map.css';
 
@@ -151,22 +144,12 @@ function parseRecordDate(raw: string | null | undefined): Date | null {
   return Number.isNaN(parsed.getTime()) ? null : parsed;
 }
 
-function pad2(value: number): string {
-  return String(value).padStart(2, '0');
-}
-
 function formatShortDate(iso: string | null | undefined): string {
-  if (!iso) return '时间未知';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '时间未知';
-  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  return formatAbsoluteTime(iso);
 }
 
 function formatClock(iso: string | null | undefined): string {
-  if (!iso) return '时刻未知';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '时刻未知';
-  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  return formatSharedClock(iso) || '时刻未知';
 }
 
 function sessionScope(row: MemoryRecord): '群聊' | '私聊' | null {

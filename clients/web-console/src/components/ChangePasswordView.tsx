@@ -58,9 +58,10 @@ export function ChangePasswordView({ username, onSuccess, onLogout }: ChangePass
           才能继续使用。
         </p>
 
-        <label className="login__field">
-          <span>当前密码</span>
+        <label className="field">
+          <span className="field__label">当前密码</span>
           <input
+            className="field__input"
             type="password"
             autoComplete="current-password"
             value={current}
@@ -68,9 +69,10 @@ export function ChangePasswordView({ username, onSuccess, onLogout }: ChangePass
             data-testid="current-password"
           />
         </label>
-        <label className="login__field">
-          <span>新密码（至少 8 位）</span>
+        <label className="field">
+          <span className="field__label">新密码（至少 8 位）</span>
           <input
+            className="field__input"
             type="password"
             autoComplete="new-password"
             value={next}
@@ -78,9 +80,10 @@ export function ChangePasswordView({ username, onSuccess, onLogout }: ChangePass
             data-testid="new-password"
           />
         </label>
-        <label className="login__field">
-          <span>再输一次</span>
+        <label className="field">
+          <span className="field__label">再输一次</span>
           <input
+            className="field__input"
             type="password"
             autoComplete="new-password"
             value={confirm}
@@ -99,10 +102,10 @@ export function ChangePasswordView({ username, onSuccess, onLogout }: ChangePass
           </p>
         )}
 
-        <button className="login__submit" type="submit" disabled={!canSubmit} data-testid="change-password">
+        <button className="button button--primary login__submit" type="submit" disabled={!canSubmit} data-testid="change-password">
           {pending ? '保存中…' : '保存并继续'}
         </button>
-        <button className="login__link" type="button" onClick={onLogout}>
+        <button className="button button--ghost login__submit" type="button" onClick={onLogout}>
           换个账号登录
         </button>
       </form>

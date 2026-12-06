@@ -1,31 +1,20 @@
-/*
- * 模型设置页（供应商 / 职责绑定）。
- *
- * 与全站共用暖纸底色，但这一页的绿更深一点：它要表达「正在生效」的状态，
- * 用 accent 太浅会和「已停用」的灰分不开。所有类名以 `ms-` 开头，
- * 避免和 styles.css 里的 .provider / .profile-card 等旧类互相影响。
- *
- * 三条硬约束：
- * 1. 375px 单列、无横向溢出（`min-width: 0` + `overflow-wrap: anywhere`）；
- * 2. 触控 ≥ 44×44（窄屏），桌面保留紧凑密度；
- * 3. 状态不能只靠颜色：都有文字/图标，色弱可辨。
- */
+/* 模型设置页（供应商抽屉、职责路由与视频输入偏好）。 */
 
 .model-page {
-  --ms-card: #fdfbf6;
-  --ms-card-strong: #fffdf8;
-  --ms-line: #e6ddcd;
-  --ms-line-strong: #d7cbb8;
-  --ms-ink: #2f2b24;
-  --ms-muted: #8a8172;
-  --ms-faint: #a99f8e;
-  --ms-accent: #3f6b4f;
-  --ms-accent-dark: #27432f;
-  --ms-accent-soft: #e7efe6;
-  --ms-warn: #8a5a1f;
-  --ms-warn-soft: #f7ead2;
-  --ms-danger: #9d453a;
-  --ms-danger-soft: #f6e6e1;
+  --ms-card: var(--paper-elevated);
+  --ms-card-strong: var(--paper-raised);
+  --ms-line: var(--line);
+  --ms-line-strong: var(--line-strong);
+  --ms-ink: var(--ink);
+  --ms-muted: var(--ink-soft);
+  --ms-faint: var(--ink-faint);
+  --ms-accent: var(--accent);
+  --ms-accent-dark: var(--accent-hover);
+  --ms-accent-soft: var(--accent-soft);
+  --ms-warn: var(--warn);
+  --ms-warn-soft: var(--warn-soft);
+  --ms-danger: var(--danger);
+  --ms-danger-soft: var(--danger-soft);
   gap: 14px;
   padding-top: 18px;
 }
@@ -81,85 +70,7 @@
   white-space: nowrap;
 }
 
-/* ------------------------------------------------------------------ tab */
-
-.ms-tabs {
-  display: flex;
-  gap: 26px;
-  border-bottom: 1px solid var(--ms-line);
-  margin-top: 2px;
-}
-
-.ms-tab {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  border: 0;
-  background: transparent;
-  padding: 10px 1px 11px;
-  color: var(--ms-muted);
-  font-size: 13.5px;
-  cursor: pointer;
-}
-
-.ms-tab:hover {
-  color: var(--ms-ink);
-}
-
-.ms-tab--active {
-  color: var(--ms-ink);
-  font-weight: 600;
-}
-
-.ms-tab--active::after {
-  content: '';
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: -1px;
-  height: 2px;
-  border-radius: 2px;
-  background: var(--ms-accent);
-}
-
-.ms-tab__count {
-  min-width: 18px;
-  height: 18px;
-  padding: 0 5px;
-  border-radius: 999px;
-  background: #eee7da;
-  color: var(--ms-muted);
-  font-size: 10.5px;
-  font-weight: 500;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  font-variant-numeric: tabular-nums;
-}
-
-.ms-tab--active .ms-tab__count {
-  background: var(--ms-accent-soft);
-  color: var(--ms-accent);
-}
-
-.ms-tab__dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--ms-warn);
-  display: inline-block;
-}
-
 /* ------------------------------------------------------------------ 通用 */
-
-.ms-card {
-  background: var(--ms-card);
-  border: 1px solid var(--ms-line);
-  border-radius: 18px;
-  box-shadow: 0 1px 2px rgba(58, 48, 34, 0.04), 0 12px 30px rgba(58, 48, 34, 0.045);
-  min-width: 0;
-}
 
 .ms-chip {
   display: inline-flex;
@@ -167,21 +78,17 @@
   white-space: nowrap;
   padding: 2px 8px;
   border-radius: 999px;
-  border: 1px solid transparent;
-  background: #ede7db;
+  border: 1px solid var(--ms-line);
+  background: var(--paper-sunken);
   color: var(--ms-muted);
   font-size: 10.5px;
   line-height: 1.6;
 }
 
 .ms-chip--on {
-  background: var(--ms-accent-soft);
-  color: var(--ms-accent);
-}
-
-.ms-chip--bad {
-  background: var(--ms-danger-soft);
-  color: var(--ms-danger);
+  background: var(--ok-soft);
+  border-color: rgba(79, 107, 82, 0.25);
+  color: var(--ok);
 }
 
 .ms-chip--test {
@@ -207,7 +114,7 @@
 }
 
 .ms-btn:hover:not(:disabled) {
-  background: #f5efe3;
+  background: var(--paper-hover);
 }
 
 .ms-btn:active:not(:disabled) {
@@ -220,27 +127,20 @@
 }
 
 .ms-btn--primary {
-  background: var(--ms-accent-dark);
-  border-color: var(--ms-accent-dark);
-  color: #faf7ef;
+  background: var(--ms-accent);
+  border-color: var(--ms-accent);
+  color: var(--accent-ink);
 }
 
 .ms-btn--primary:hover:not(:disabled) {
-  background: #1d3425;
+  background: var(--ms-accent-dark);
+  border-color: var(--ms-accent-dark);
 }
 
 .ms-btn--sm {
   min-height: 30px;
   padding: 4px 11px;
   font-size: 12px;
-}
-
-.ms-btn--icon {
-  width: 34px;
-  padding: 0;
-  font-size: 17px;
-  line-height: 1;
-  color: var(--ms-muted);
 }
 
 .ms-icon-btn {
@@ -260,7 +160,7 @@
 }
 
 .ms-icon-btn:hover {
-  background: rgba(80, 66, 45, 0.06);
+  background: var(--paper-hover);
   color: var(--ms-ink);
 }
 
@@ -283,12 +183,8 @@
   cursor: not-allowed;
 }
 
-.ms-link--danger {
-  color: var(--ms-danger);
-}
-
-.ms-link--danger:hover:not(:disabled) {
-  background: var(--ms-danger-soft);
+.ms-link--faint {
+  color: var(--ms-faint);
 }
 
 .ms-field {
@@ -323,28 +219,18 @@
 
 .ms-input:focus {
   outline: none;
-  border-color: #b9af99;
-  box-shadow: 0 0 0 3px rgba(63, 107, 79, 0.1);
+  border-color: var(--ms-accent);
+  box-shadow: 0 0 0 3px var(--ms-accent-soft);
 }
 
 .ms-input:disabled {
-  background: #f2ede3;
+  background: var(--paper-sunken);
   color: var(--ms-faint);
 }
 
 .ms-input--mono {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 12.5px;
-}
-
-.ms-form-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px 14px;
-}
-
-.ms-form-grid--compact {
-  margin-top: 10px;
 }
 
 .ms-hint {
@@ -355,29 +241,8 @@
   overflow-wrap: anywhere;
 }
 
-/* 「发布前还差…」：是提示不是错误，用琥珀色，和红色的校验失败分开。 */
 .ms-hint--warn {
   color: var(--ms-warn);
-}
-
-.ms-shape {
-  display: flex;
-  align-items: flex-start;
-  gap: 7px;
-  margin: 10px 24px 0;
-  padding: 8px 11px;
-  border: 1px solid #e2cda2;
-  border-radius: 10px;
-  background: var(--ms-warn-soft);
-  color: var(--ms-warn);
-  font-size: 11.5px;
-  line-height: 1.6;
-  overflow-wrap: anywhere;
-}
-
-.ms-shape svg {
-  flex-shrink: 0;
-  margin-top: 2px;
 }
 
 .ms-error-text {
@@ -386,902 +251,15 @@
   font-size: 12px;
 }
 
-.ms-note {
-  margin: 0;
-  font-size: 12px;
-  line-height: 1.7;
-  color: var(--ms-muted);
-}
-
-.ms-note--quiet {
-  padding: 0 24px 4px;
-}
-
-/* ------------------------------------------------------------------ 布局 */
-
-.ms-layout {
-  display: grid;
-  grid-template-columns: 236px minmax(0, 1fr);
-  gap: 18px;
-  align-items: start;
-}
-
-/* ------------------------------------------------------------------ 左栏 */
-
-.ms-rail {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  min-width: 0;
-}
-
-.ms-rail__head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 0 4px 2px;
-  font-size: 11px;
-  letter-spacing: 0.08em;
+.ms-faint {
   color: var(--ms-faint);
 }
 
-.ms-rail__count {
-  font-variant-numeric: tabular-nums;
-}
-
-.ms-rail__list {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
-}
-
-.ms-rail-item {
-  display: grid;
-  grid-template-columns: 30px minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 10px;
-  width: 100%;
-  padding: 10px 10px;
-  border: 1px solid transparent;
-  border-radius: 12px;
-  background: transparent;
-  text-align: left;
-  cursor: pointer;
-  color: var(--ms-ink);
-  min-width: 0;
-}
-
-.ms-rail-item:hover {
-  background: rgba(255, 253, 248, 0.6);
-}
-
-.ms-rail-item--active {
-  background: var(--ms-card-strong);
-  border-color: var(--ms-line);
-  box-shadow: 0 1px 2px rgba(58, 48, 34, 0.04);
-}
-
-.ms-rail-item__main {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  min-width: 0;
-}
-
-.ms-rail-item__name {
-  font-size: 13px;
-  font-weight: 600;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.ms-rail-item__meta {
-  font-size: 10.5px;
-  color: var(--ms-faint);
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.ms-glyph {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 30px;
-  height: 30px;
-  border-radius: 9px;
-  background: #eee7da;
-  color: #8a7d68;
-  font-size: 13px;
-  font-weight: 600;
-  flex-shrink: 0;
-}
-
-.ms-glyph--active {
-  background: var(--ms-accent-soft);
-  color: var(--ms-accent);
-}
-
-.ms-glyph--lg {
-  width: 42px;
-  height: 42px;
-  border-radius: 12px;
-  font-size: 17px;
-}
-
-.ms-add-rail {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  margin-top: 4px;
-  padding: 10px;
-  border: 1px dashed var(--ms-line-strong);
-  border-radius: 11px;
-  background: transparent;
-  color: var(--ms-muted);
-  font-size: 12px;
-  cursor: pointer;
-}
-
-.ms-add-rail:hover {
-  color: var(--ms-ink);
-  background: rgba(255, 253, 248, 0.55);
-}
-
-.ms-new-provider {
-  display: flex;
-  flex-direction: column;
-  gap: 9px;
-  padding: 12px;
-  border: 1px solid var(--ms-line);
-  border-radius: 12px;
-  background: var(--ms-card-strong);
-}
-
-.ms-new-provider__actions {
-  display: flex;
-  gap: 8px;
-}
-
-/* ------------------------------------------------------------------ 供应商详情 */
-
-.ms-provider-head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 16px;
-  padding: 20px 24px 14px;
-}
-
-.ms-provider-head__id {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  min-width: 0;
-}
-
-.ms-provider-title {
-  margin: 0;
-  font-size: 20px;
-  font-weight: 650;
-  letter-spacing: 0.01em;
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  flex-wrap: wrap;
-  overflow-wrap: anywhere;
-}
-
-.ms-kind {
-  font-size: 10.5px;
-  font-weight: 500;
-  letter-spacing: 0;
-  color: var(--ms-muted);
-  background: #efe9dd;
-  border-radius: 999px;
-  padding: 2px 8px;
-}
-
-.ms-provider-meta {
-  margin: 3px 0 0;
-  font-size: 11.5px;
-  color: var(--ms-faint);
-  overflow-wrap: anywhere;
-}
-
-.ms-inline-switch {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 11.5px;
-  color: var(--ms-muted);
-  flex-shrink: 0;
-  margin-top: 3px;
-}
-
-.ms-dirtybar {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin: 0 24px 14px;
-  padding: 7px 10px;
-  border: 1px solid #e3d8bc;
-  border-radius: 9px;
-  background: #faf3e2;
-  color: var(--ms-warn);
-  font-size: 11.5px;
-}
-
-.ms-dirtybar__dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--ms-warn);
-  flex-shrink: 0;
-}
-
-.ms-dirtybar__spacer {
-  flex: 1;
-}
-
-.ms-form-grid {
-  padding: 4px 24px 0;
-}
-
-.ms-secret {
-  padding: 18px 24px 0;
-}
-
-.ms-secret__summary {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-  margin-top: 5px;
-  min-height: 38px;
-  padding: 0 11px;
-  border: 1px solid var(--ms-line);
-  border-radius: 9px;
-  background: #f7f2e8;
-}
-
-.ms-secret__mask {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  color: var(--ms-faint);
-  letter-spacing: 0.12em;
-  font-size: 12px;
-}
-
-.ms-secret__status {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-size: 11.5px;
-  color: var(--ms-muted);
-}
-
-.ms-secret__status--missing {
-  color: var(--ms-warn);
-}
-
-.ms-secret__spacer {
-  flex: 1;
-}
-
-.ms-secret__edit {
-  display: flex;
-  gap: 8px;
-  margin-top: 5px;
-  min-width: 0;
-  flex-wrap: wrap;
-}
-
-.ms-secret__edit .ms-input {
-  flex: 1 1 220px;
-}
-
-/* ------------------------------------------------------------------ 模型 */
-
-.ms-models {
-  margin: 20px 24px 0;
-  border-top: 1px solid var(--ms-line);
-}
-
-.ms-models__head {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 13px 0 8px;
-  flex-wrap: wrap;
-}
-
-.ms-models__head h3 {
-  margin: 0;
-  font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0.06em;
-  color: var(--ms-muted);
-}
-
-.ms-models__head .ms-muted {
-  font-size: 10.5px;
-}
-
-.ms-model-list {
-  display: flex;
-  flex-direction: column;
-}
-
-.ms-model {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto 40px 28px;
-  align-items: center;
-  gap: 12px;
-  padding: 9px 2px;
-  border-top: 1px solid #efe8db;
-  min-width: 0;
-}
-
-.ms-model--off .ms-model__id {
-  color: var(--ms-faint);
-  text-decoration: line-through;
-  text-decoration-thickness: 1px;
-}
-
-.ms-model__main {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  min-width: 0;
-}
-
-.ms-model__id {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 12.5px;
-  color: var(--ms-ink);
-  overflow-wrap: anywhere;
-}
-
-.ms-model__roles {
-  display: flex;
-  gap: 4px;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-}
-
-.ms-model__nobind {
-  font-size: 10.5px;
-}
-
-.ms-model__probe {
-  flex: 0 0 auto;
-  min-height: 26px;
-  padding: 3px 7px;
-  font-size: 10.5px;
-}
-
-.ms-model__probe-result {
-  grid-column: 1 / -1;
-  margin: 0;
-  font-size: 11px;
-  line-height: 1.5;
-  overflow-wrap: anywhere;
-}
-
-.ms-model__probe-result--available {
-  color: var(--ms-success, #28774b);
-}
-
-.ms-model__probe-result--inconclusive {
-  color: var(--ms-muted);
-}
-
-.ms-model__probe-result--unavailable {
-  color: var(--ms-danger);
-}
-
-.ms-rolechip {
-  display: inline-flex;
-  align-items: center;
-  padding: 1px 7px;
-  border-radius: 999px;
-  background: var(--ms-accent-soft);
-  color: var(--ms-accent);
-  font-size: 10.5px;
-  white-space: nowrap;
-}
-
-.ms-model-add {
-  display: flex;
-  gap: 8px;
-  padding: 10px 0 2px;
-  border-top: 1px solid #efe8db;
-  flex-wrap: wrap;
-}
-
-.ms-model-add .ms-input {
-  flex: 1 1 240px;
-}
-
-.ms-add-model {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  border: 0;
-  background: transparent;
-  color: var(--ms-accent);
-  font-size: 12px;
-  padding: 9px 2px 4px;
-  cursor: pointer;
-  border-top: 1px solid #efe8db;
-  width: 100%;
-  text-align: left;
-}
-
-.ms-add-model:hover {
-  color: var(--ms-accent-dark);
-}
-
-.ms-found {
-  margin-top: 10px;
-  padding: 9px 11px;
-  border-radius: 9px;
-  background: #f3f5ec;
-  border: 1px solid #dde4d3;
-  display: flex;
-  gap: 8px;
-  align-items: center;
-  flex-wrap: wrap;
-}
-
-.ms-found__label {
-  font-size: 11px;
-  color: var(--ms-muted);
-}
-
-.ms-found__items {
-  display: flex;
-  gap: 5px;
-  flex-wrap: wrap;
-}
-
-.ms-found__chip {
-  border: 1px solid #cfd8c4;
-  background: var(--ms-card-strong);
-  color: var(--ms-accent);
-  border-radius: 999px;
-  padding: 2px 8px;
-  font-size: 10.5px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  cursor: pointer;
-}
-
-.ms-found__chip:hover {
-  background: var(--ms-accent-soft);
-}
-
-.ms-empty {
-  padding: 30px 24px;
-  text-align: center;
-  color: var(--ms-muted);
-  font-size: 13px;
-}
-
-.ms-empty--models {
-  padding: 14px 0 10px;
-  text-align: left;
-  font-size: 12.5px;
-}
-
-.ms-empty p {
-  margin: 0 0 4px;
-}
-
-/* ------------------------------------------------------------------ 底部 / 探测 */
-
-.ms-card-foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  margin-top: 18px;
-  padding: 12px 24px 16px;
-  border-top: 1px solid var(--ms-line);
-  background: #faf6ed;
-  border-radius: 0 0 18px 18px;
-  flex-wrap: wrap;
-}
-
-.ms-probe {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 11.5px;
-  color: var(--ms-muted);
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-
-.ms-probe--ok {
-  color: #446a4b;
-}
-
-.ms-probe--danger {
-  color: var(--ms-danger);
-}
-
-.ms-card-foot__actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-left: auto;
-}
-
-.ms-menu-wrap {
-  position: relative;
-}
-
-.ms-menu {
-  position: absolute;
-  right: 0;
-  bottom: calc(100% + 6px);
-  min-width: 140px;
-  padding: 4px;
-  border: 1px solid var(--ms-line);
-  border-radius: 10px;
-  background: var(--ms-card-strong);
-  box-shadow: 0 10px 26px rgba(58, 48, 34, 0.14);
-  z-index: 5;
-  display: flex;
-  flex-direction: column;
-}
-
-.ms-menu button {
-  border: 0;
-  background: transparent;
-  text-align: left;
-  padding: 7px 9px;
-  border-radius: 6px;
-  font-size: 12px;
-  color: var(--ms-ink);
-  cursor: pointer;
-}
-
-.ms-menu button:hover {
-  background: #f3eee4;
-}
-
-/* ------------------------------------------------------------------ 运行设置 */
-
-.ms-run {
+.ms-panel {
+  padding: 16px 18px;
   border: 1px solid var(--ms-line);
   border-radius: 14px;
-  background: rgba(253, 251, 246, 0.7);
-}
-
-.ms-run > summary {
-  cursor: pointer;
-  padding: 11px 16px;
-  font-size: 12.5px;
-  color: var(--ms-muted);
-  list-style: none;
-}
-
-.ms-run > summary::-webkit-details-marker {
-  display: none;
-}
-
-.ms-run > summary::before {
-  content: '›';
-  display: inline-block;
-  margin-right: 8px;
-  transform: rotate(0deg);
-  transition: transform 0.15s ease;
-  color: var(--ms-faint);
-}
-
-.ms-run[open] > summary::before {
-  transform: rotate(90deg);
-}
-
-.ms-run__body {
-  padding: 2px 16px 14px;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  border-top: 1px solid var(--ms-line);
-}
-
-.ms-run__row {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 18px;
-  padding-top: 12px;
-}
-
-.ms-run__row strong {
-  font-size: 12.5px;
-}
-
-.ms-run__row p {
-  margin: 2px 0 0;
-  font-size: 11.5px;
-  line-height: 1.7;
-  max-width: 620px;
-}
-
-/* ------------------------------------------------------------------ 职责绑定 */
-
-.ms-roles {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-
-.ms-roles__head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 18px;
-  padding: 4px 2px 2px;
-}
-
-.ms-roles__head h2 {
-  margin: 0 0 3px;
-  font-size: 17px;
-  font-weight: 650;
-  letter-spacing: 0.01em;
-}
-
-.ms-roles__head p {
-  margin: 0;
-  font-size: 12px;
-  line-height: 1.7;
-  max-width: 640px;
-}
-
-.ms-roles__actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-shrink: 0;
-}
-
-.ms-dirty {
-  font-size: 11.5px;
-  color: var(--ms-warn);
-  white-space: nowrap;
-}
-
-.ms-role-list {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.ms-role {
   background: var(--ms-card);
-  border: 1px solid var(--ms-line);
-  border-radius: 16px;
-  padding: 16px 18px 12px;
-  box-shadow: 0 1px 2px rgba(58, 48, 34, 0.035);
-  display: grid;
-  grid-template-columns: minmax(180px, 0.85fr) minmax(280px, 1.15fr);
-  gap: 8px 22px;
-  align-items: start;
-  min-width: 0;
-}
-
-.ms-role__head {
-  display: flex;
-  gap: 10px;
-  min-width: 0;
-  padding-top: 2px;
-}
-
-.ms-role__icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 30px;
-  height: 30px;
-  border-radius: 9px;
-  background: #f0eadf;
-  color: #7c6f5a;
-  flex-shrink: 0;
-}
-
-.ms-role__title {
-  min-width: 0;
-}
-
-.ms-role__title h3 {
-  margin: 0;
-  font-size: 14px;
-  font-weight: 650;
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.ms-role__title code {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 10.5px;
-  font-weight: 400;
-  color: var(--ms-faint);
-}
-
-.ms-role__title p {
-  margin: 2px 0 0;
-  font-size: 11.5px;
-  line-height: 1.65;
-  color: var(--ms-muted);
-}
-
-.ms-role__fields {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
-  gap: 9px;
-  min-width: 0;
-}
-
-.ms-role__empty {
-  grid-column: 1 / -1;
-  margin: 0;
-  font-size: 11.5px;
-  color: var(--ms-warn);
-  display: flex;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-.ms-role__foot {
-  grid-column: 1 / -1;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding-top: 8px;
-  border-top: 1px solid #efe8db;
-  font-size: 11.5px;
-  flex-wrap: wrap;
-}
-
-.ms-role__status {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-
-.ms-role__status--ok {
-  color: #446a4b;
-}
-
-.ms-role__status--warn {
-  color: var(--ms-warn);
-}
-
-.ms-role__status--danger {
-  color: var(--ms-danger);
-}
-
-.ms-role__status--idle {
-  color: var(--ms-faint);
-}
-
-.ms-role__advanced {
-  grid-column: 1 / -1;
-  margin-top: 2px;
-}
-
-.ms-role__advanced > summary {
-  cursor: pointer;
-  font-size: 11.5px;
-  color: var(--ms-faint);
-  list-style: none;
-  display: inline-block;
-  padding: 2px 0;
-}
-
-.ms-role__advanced > summary::-webkit-details-marker {
-  display: none;
-}
-
-.ms-role__advanced > summary::before {
-  content: '›';
-  display: inline-block;
-  margin-right: 6px;
-  transition: transform 0.15s ease;
-}
-
-.ms-role__advanced[open] > summary::before {
-  transform: rotate(90deg);
-}
-
-.ms-role__advanced-body {
-  padding: 4px 0 2px;
-}
-
-.ms-checkbox {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  margin-top: 10px;
-  font-size: 11.5px;
-  color: var(--ms-muted);
-}
-
-.ms-checkbox input {
-  accent-color: var(--ms-accent);
-}
-
-.ms-role--compact {
-  padding: 12px 14px 9px;
-  grid-template-columns: minmax(140px, 0.7fr) minmax(260px, 1.3fr);
-}
-
-.ms-role--compact .ms-role__icon {
-  width: 26px;
-  height: 26px;
-  border-radius: 8px;
-}
-
-.ms-role--compact .ms-role__title h3 {
-  font-size: 13px;
-}
-
-.ms-role--compact .ms-role__foot {
-  padding-top: 6px;
-}
-
-.ms-extra {
-  border: 1px dashed var(--ms-line-strong);
-  border-radius: 14px;
-  padding: 4px 14px 12px;
-}
-
-.ms-extra > summary {
-  cursor: pointer;
-  padding: 8px 0;
-  font-size: 12.5px;
-  color: var(--ms-muted);
-  list-style: none;
-  display: flex;
-  gap: 10px;
-  align-items: baseline;
-  flex-wrap: wrap;
-}
-
-.ms-extra > summary::-webkit-details-marker {
-  display: none;
-}
-
-.ms-extra > summary::before {
-  content: '›';
-  display: inline-block;
-  margin-right: 6px;
-  transition: transform 0.15s ease;
-  color: var(--ms-faint);
-}
-
-.ms-extra[open] > summary::before {
-  transform: rotate(90deg);
-}
-
-.ms-extra > summary .ms-muted {
-  font-size: 11px;
-}
-
-.ms-extra .ms-role-list {
-  margin-top: 4px;
 }
 
 /* ------------------------------------------------------------------ 提示 / 状态点 */
@@ -1295,11 +273,11 @@
 }
 
 .ms-dot--ok {
-  background: #4f7a58;
+  background: var(--ok);
 }
 
 .ms-dot--warn {
-  background: #b8862f;
+  background: var(--warn);
 }
 
 .ms-dot--danger {
@@ -1307,7 +285,7 @@
 }
 
 .ms-dot--idle {
-  background: #c5bbaa;
+  background: var(--ms-faint);
 }
 
 .ms-switch {
@@ -1316,7 +294,7 @@
   border-radius: 999px;
   border: 0;
   padding: 2px;
-  background: #ddd5c6;
+  background: var(--ms-line-strong);
   cursor: pointer;
   flex-shrink: 0;
   transition: background 0.16s ease;
@@ -1327,7 +305,7 @@
   width: 18px;
   height: 18px;
   border-radius: 50%;
-  background: #fffdf8;
+  background: var(--paper-elevated);
   box-shadow: 0 1px 2px rgba(58, 48, 34, 0.2);
   transition: transform 0.18s ease;
 }
@@ -1354,19 +332,19 @@
 }
 
 .ms-banner--ok {
-  border-color: #cfdcc6;
-  background: #edf3e8;
-  color: #3f6447;
+  border-color: rgba(79, 107, 82, 0.28);
+  background: var(--ok-soft);
+  color: var(--ok);
 }
 
 .ms-banner--error {
-  border-color: #eccfc8;
+  border-color: rgba(157, 69, 58, 0.3);
   background: var(--ms-danger-soft);
   color: var(--ms-danger);
 }
 
 .ms-banner--warn {
-  border-color: #e8d7b4;
+  border-color: rgba(125, 95, 34, 0.3);
   background: var(--ms-warn-soft);
   color: var(--ms-warn);
 }
@@ -1380,8 +358,8 @@
 }
 
 .ms-issues {
-  border: 1px solid #eccfc8;
-  background: #fbf1ee;
+  border: 1px solid rgba(157, 69, 58, 0.3);
+  background: var(--ms-danger-soft);
   border-radius: 11px;
   padding: 9px 13px;
   font-size: 12px;
@@ -1389,7 +367,7 @@
 }
 
 .ms-issues--warn {
-  border-color: #e8d7b4;
+  border-color: rgba(125, 95, 34, 0.3);
   background: var(--ms-warn-soft);
   color: var(--ms-warn);
 }
@@ -1405,16 +383,8 @@
 .ms-issues code {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 10.5px;
-  opacity: 0.8;
+  opacity: 0.85;
   overflow-wrap: anywhere;
-}
-
-.ms-footnote {
-  margin: 2px 0 0;
-  font-size: 11px;
-  line-height: 1.7;
-  color: var(--ms-faint);
-  max-width: 760px;
 }
 
 /* ------------------------------------------------------------------ 修订历史 */
@@ -1432,7 +402,7 @@
 .ms-modal__backdrop {
   position: absolute;
   inset: 0;
-  background: rgba(38, 34, 29, 0.34);
+  background: rgba(24, 21, 16, 0.44);
   backdrop-filter: blur(2px);
 }
 
@@ -1444,7 +414,7 @@
   background: var(--ms-card);
   border: 1px solid var(--ms-line);
   border-radius: 16px;
-  box-shadow: 0 24px 70px rgba(38, 34, 29, 0.28);
+  box-shadow: var(--shadow-soft);
   padding: 18px 20px 12px;
 }
 
@@ -1480,7 +450,7 @@
   justify-content: space-between;
   gap: 12px;
   padding: 10px 2px;
-  border-bottom: 1px solid #efe8db;
+  border-bottom: 1px solid var(--ms-line);
   flex-wrap: wrap;
 }
 
@@ -1518,93 +488,42 @@
   white-space: nowrap;
 }
 
-/* --------------------------------------------------- 供应商：高级配置 */
+/* ------------------------------------------------------- 职责绑定 */
 
-.ms-adv {
-  margin: 14px 24px 0;
-  border: 1px solid var(--ms-line);
-  border-radius: 12px;
-  background: #fbf7ec;
-}
-
-.ms-adv > summary {
+.ms-roles {
   display: flex;
-  align-items: baseline;
-  gap: 10px;
-  cursor: pointer;
-  list-style: none;
-  padding: 10px 14px;
-  font-size: 12px;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.ms-roles__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 18px;
+  padding: 4px 2px 2px;
+}
+
+.ms-roles__head h2 {
+  margin: 0 0 3px;
+  font-size: 17px;
   font-weight: 650;
+  letter-spacing: 0.01em;
 }
 
-.ms-adv > summary::-webkit-details-marker {
-  display: none;
+.ms-roles__head p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.7;
+  max-width: 640px;
 }
 
-.ms-adv__summary {
-  font-size: 11px;
-  font-weight: 400;
-  color: var(--ms-faint);
-}
-
-/* 折叠态摘要右对齐，展开时跟着一起藏起来——展开后字段本身就是摘要。 */
-.ms-adv[open] .ms-adv__summary {
-  display: none;
-}
-
-.ms-adv__body {
-  padding: 0 14px 12px;
-}
-
-.ms-adv__grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 10px 12px;
-}
-
-/* 额度输入框的 placeholder 是 -1（不限制），要让它看起来像"虚字"而不是
-   真的填了值：颜色更浅，与实值区分。 */
-.ms-adv__grid input::placeholder {
-  color: var(--ms-faint);
-  font-style: italic;
-}
-
-.ms-adv__note {
-  margin: 10px 0 0;
-  padding-top: 9px;
-  border-top: 1px solid #efe8db;
-  font-size: 11px;
-  color: var(--ms-muted);
-  line-height: 1.6;
-}
-
-.ms-adv__usage {
-  margin: 6px 0 0;
-  font-size: 11px;
-  color: var(--ms-faint);
-}
-
-.ms-provider-head__actions {
+.ms-roles__actions {
   display: flex;
   align-items: center;
   gap: 8px;
-  flex-wrap: wrap;
+  flex-shrink: 0;
 }
-
-.ms-provider-head__history {
-  font-size: 11px;
-  color: var(--ms-faint);
-}
-
-/* ------------------------------------------------------- 职责绑定：分组行 */
-
-/*
- * 一行一个职责，点开就地展开。
- *
- * 行高刻意压得比卡片低（58px 左右）：五个职责要能一屏看完，否则"还有哪条
- * 没配"就得滚动才能答上来，那正是卡片式的问题。
- */
 
 .ms-role-groups {
   display: flex;
@@ -1625,7 +544,7 @@
   align-items: baseline;
   gap: 8px;
   padding: 9px 16px;
-  background: #f4efe4;
+  background: var(--paper-sunken);
   border-bottom: 1px solid var(--ms-line);
 }
 
@@ -1644,8 +563,6 @@
 
 .ms-slots {
   display: grid;
-  /* 按可用宽度自动排：槽位从 4 个变成 5 个（多了「视频」），写死
-     `repeat(4, …)` 会让第五张卡单独掉到下一行、右边空三格。 */
   grid-template-columns: repeat(auto-fit, minmax(196px, 1fr));
   gap: 10px;
   margin-top: 12px;
@@ -1662,7 +579,6 @@
   background: var(--ms-card);
 }
 
-/* 配过模型的槽位描边深一点：槽位里"还没填"的那几个要一眼看出来。 */
 .ms-slot--set {
   border-color: var(--ms-line-strong);
   background: var(--ms-card-strong);
@@ -1687,14 +603,9 @@
   overflow-wrap: anywhere;
 }
 
-/*
- * §1：默认槽位不再是"点「更换默认」才出现表单"，而是一直显示一个可选下拉。
- * 这里只补槽位自己的排版，不碰职责行（两处形态一致但列宽不同）。
- */
 .ms-slot__select {
   width: 100%;
   min-width: 0;
-  /* 长模型名不许把卡片撑宽：375 下会横向溢出。 */
   max-width: 100%;
   text-overflow: ellipsis;
 }
@@ -1755,17 +666,12 @@
   color: var(--ms-faint);
 }
 
-.ms-faint {
-  color: var(--ms-faint);
-}
-
-/* 历史槽位绑了嵌入/重排：不藏起来，但在卡片里说清它会失败。 */
 .ms-slot__warn {
   display: flex;
   align-items: flex-start;
   gap: 5px;
   padding: 6px 8px;
-  border: 1px solid #d9a79d;
+  border: 1px solid rgba(157, 69, 58, 0.35);
   border-radius: 8px;
   background: var(--ms-danger-soft);
   color: var(--ms-danger);
@@ -1779,19 +685,15 @@
   margin-top: 2px;
 }
 
-/* ------------------------------------------------------ 职责行（一行一模型） */
+/* ------------------------------------------------------ 职责行 */
 
 .ms-role-row {
   display: grid;
-  /* 职责 · 下拉 · 实际生效。窄屏会退化成单列，见文件末尾的媒体查询。
-     最后一列从 220 放宽到 264：验收实测「这个职责只能单独指定模型：它没有
-     默认槽位」(20 字 × 11px = 220px) 正好卡在 220 上，末行只剩「位」；
-     「没配模型，暂时借主对话的模型代跑」同理。放宽 + pretty 一起解决。 */
   grid-template-columns: auto minmax(140px, 1fr) minmax(180px, 280px) minmax(160px, 264px);
   align-items: center;
   gap: 12px;
   padding: 11px 16px;
-  border-bottom: 1px solid #efe8db;
+  border-bottom: 1px solid var(--ms-line);
 }
 
 .ms-role-row:last-child {
@@ -1805,7 +707,7 @@
   width: 26px;
   height: 26px;
   border-radius: 8px;
-  background: #f1ebdd;
+  background: var(--paper-sunken);
   color: var(--ms-muted);
   flex-shrink: 0;
 }
@@ -1850,18 +752,13 @@
   min-width: 0;
 }
 
-/*
- * 历史绑定与能力不匹配：这是**警告不是错误**——用户没做错什么，只是后端
- * 新增了能力层。下拉里保留那一家（不要悄悄消失），并用整行说明为什么
- * 发布会被拦下。放在 pick 列里会在桌面挤成五六行，所以单独占一行。
- */
 .ms-role-row__warn {
   grid-column: 1 / -1;
   display: flex;
   align-items: flex-start;
   gap: 5px;
   padding: 7px 10px;
-  border: 1px solid #d9a79d;
+  border: 1px solid rgba(157, 69, 58, 0.35);
   border-radius: 8px;
   background: var(--ms-danger-soft);
   color: var(--ms-danger);
@@ -1875,30 +772,26 @@
   margin-top: 2px;
 }
 
-/* 三种来源的边框语义。**不能只靠颜色**：边框形状（实线/虚线）也一起变，
-   否则色弱用户分不出「单独指定」和「继承」。 */
 .ms-select--inherit {
   border-style: dashed;
   border-color: var(--ms-line-strong);
   color: var(--ms-muted);
 }
 
-/* 环境变量提供的能力：没有网页绑定，但也不是"不可用"。虚线 + 琥珀色，
-   和灰色虚线（继承）区分开，文字标签同时写明「环境变量」。 */
 .ms-select--env {
   border-style: dashed;
-  border-color: #d9c08a;
+  border-color: var(--ms-warn);
   color: var(--ms-warn);
 }
 
 .ms-select--fell_back {
-  border-color: #d9a79d;
+  border-color: var(--ms-danger);
   background: var(--ms-danger-soft);
   color: var(--ms-danger);
 }
 
 .ms-select--unavailable {
-  border-color: #d9a79d;
+  border-color: var(--ms-danger);
   color: var(--ms-danger);
 }
 
@@ -1913,9 +806,9 @@
 }
 
 .ms-badge--explicit {
-  border-color: #bcd0bc;
-  background: var(--ms-accent-soft);
-  color: var(--ms-accent-dark);
+  border-color: rgba(79, 107, 82, 0.32);
+  background: var(--ok-soft);
+  color: var(--ok);
 }
 
 .ms-badge--inherit {
@@ -1924,35 +817,26 @@
   color: var(--ms-faint);
 }
 
-/*
- * 旧版兼容：既不是用户选的（不是实线绿），也不是槽位（不是虚线灰），
- * 更不能跟"不可用"混淆（那是红的、表示真的没有模型）。
- * 用琥珀色 + 点状边框，和这三种都能一眼分开——不只靠颜色区分。
- */
 .ms-badge--legacy {
-  border-color: #d9c08a;
+  border-color: rgba(125, 95, 34, 0.35);
   border-style: dotted;
-  background: #fdf6e3;
-  color: #8a6d1f;
+  background: var(--ms-warn-soft);
+  color: var(--ms-warn);
 }
 
 .ms-role-row--legacy .ms-role-row__effective-model {
-  color: #8a6d1f;
+  color: var(--ms-warn);
 }
 
-/*
- * 环境变量提供：和「旧版兼容」的琥珀色同族，但用实线边框——它不是兼容
- * 逻辑兜出来的，而是用户自己配在宿主环境里的真实来源。
- */
 .ms-badge--env {
-  border-color: #d9c08a;
-  background: #fdf6e3;
+  border-color: rgba(125, 95, 34, 0.35);
+  background: var(--ms-warn-soft);
   color: var(--ms-warn);
 }
 
 .ms-badge--fell_back,
 .ms-badge--unavailable {
-  border-color: #d9a79d;
+  border-color: rgba(157, 69, 58, 0.35);
   background: var(--ms-danger-soft);
   color: var(--ms-danger);
 }
@@ -1989,7 +873,6 @@
   font-size: 11px;
   color: var(--ms-muted);
   overflow-wrap: anywhere;
-  /* 中文长句优先把字挤在上一行，不留 1–3 字孤行（R1/R3）。 */
   text-wrap: pretty;
 }
 
@@ -2004,11 +887,6 @@
   font-size: 11px;
 }
 
-/*
- * 「配置来源」单独占一行（grid 的第 5 个孩子自动换行到 1/-1）。
- * 嵌入/重排有两种来源：网页绑定与环境变量。看不清来源，用户就会把
- * "env 已经配好"误认为"网页没配 = 没生效"——这正是这一轮要修的问题。
- */
 .ms-role-row__source {
   grid-column: 1 / -1;
   display: flex;
@@ -2039,8 +917,54 @@
   color: var(--ms-danger);
 }
 
-.ms-link--faint {
-  color: var(--ms-faint);
+.ms-rolechip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--ms-accent-soft);
+  color: var(--ms-accent);
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.ms-found__items {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.ms-found__chip {
+  border: 1px solid var(--ms-line-strong);
+  background: var(--ms-card-strong);
+  color: var(--ms-accent);
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 10.5px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  cursor: pointer;
+}
+
+.ms-found__chip:hover {
+  background: var(--ms-accent-soft);
+}
+
+.ms-model__probe-result {
+  grid-column: 1 / -1;
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.ms-model__probe-result--available {
+  color: var(--ok);
+}
+
+.ms-model__probe-result--inconclusive { color: var(--ms-muted); }
+
+.ms-model__probe-result--unavailable {
+  color: var(--ms-danger);
 }
 
 /* ------------------------------------------------------ 快速配置二次确认 */
@@ -2066,7 +990,7 @@
 
 .ms-quick td {
   padding: 7px 8px;
-  border-bottom: 1px solid #efe8db;
+  border-bottom: 1px solid var(--ms-line);
   color: var(--ms-ink);
   overflow-wrap: anywhere;
 }
@@ -2077,19 +1001,10 @@
   color: var(--ms-faint);
 }
 
-/* 表格外面这层只为"宁可横向滚，也不要把词拆断"：验收实测桌面端把
-   `daily-chat` 折成 `daily-/chat`、`vision-see` 折成 `vision-/see`。 */
 .ms-quick-wrap {
   overflow-x: auto;
 }
 
-/*
- * 桌面（>700px）：表头与标识符一律不折行。
- *
- * 验收实测 1440 下「配置为」列只有 48.4px，折成「配置」/「为」（1 字孤行）；
- * 具体模型列 71.5px，`daily-chat` 被连字符拆开。右边「变化」是中文长句，
- * 折行本身没问题，但要 `text-wrap: pretty` 管住 1–3 字孤行。
- */
 @media (min-width: 701px) {
   .ms-quick th {
     white-space: nowrap;
@@ -2106,7 +1021,6 @@
   }
 }
 
-/* 变化按"要不要动手"分级：覆盖是提醒，仍然不可用是警告。 */
 .ms-quick__row--override td:last-child { color: var(--ms-warn); }
 .ms-quick__row--unavailable td:last-child { color: var(--ms-danger); }
 .ms-quick__row--same td:last-child { color: var(--ms-muted); }
@@ -2134,8 +1048,6 @@
   color: var(--ms-muted);
 }
 
-/* 计数项整体换行，不要在「6 个职 / 责」这种位置被压断。
-   375 下多出「来自环境变量」一项后，不换行会挤成两行碎字。 */
 .ms-roles__counts > span {
   white-space: nowrap;
 }
@@ -2143,18 +1055,15 @@
 .ms-roles__counts--warn { color: var(--ms-warn); }
 .ms-roles__counts--danger { color: var(--ms-danger); }
 .ms-roles__counts--env { color: var(--ms-warn); }
-/* 旧版兼容：与徽标同一档颜色。它必须**单列**——混进「继承」会让摘要
-   说 4 个继承、而徽标里只有 3 个（验收 M2/R4）。 */
-.ms-roles__counts--legacy { color: #8a6d1f; }
+.ms-roles__counts--legacy { color: var(--ms-warn); }
 
-/* 底部保存栏：和供应商页同一套"改动未保存 + 撤销 / 保存" */
 .ms-savebar {
   display: flex;
   align-items: center;
   gap: 8px;
   margin-top: 16px;
   padding: 10px 14px;
-  border: 1px solid #e3d8bc;
+  border: 1px solid rgba(125, 95, 34, 0.3);
   border-radius: 12px;
   background: var(--ms-card-strong);
   font-size: 11.5px;
@@ -2176,37 +1085,6 @@
 /* ------------------------------------------------------------------ 响应式 */
 
 @media (max-width: 900px) {
-  .ms-layout {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 12px;
-  }
-
-  .ms-rail__list {
-    flex-direction: row;
-    overflow-x: auto;
-    padding-bottom: 3px;
-    scrollbar-width: thin;
-  }
-
-  .ms-rail-item {
-    min-width: 205px;
-    border-color: var(--ms-line);
-    background: rgba(253, 251, 246, 0.55);
-  }
-
-  .ms-add-rail {
-    margin-top: 0;
-  }
-
-  .ms-role {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 10px;
-  }
-
-  .ms-role__fields {
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  }
-
   .ms-roles__head {
     flex-direction: column;
     gap: 10px;
@@ -2217,7 +1095,6 @@
     justify-content: flex-end;
   }
 
-  /* 槽位在平板上退成两列：一行五个会把模型名挤到换行。 */
   .ms-slots {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -2241,116 +1118,6 @@
 
   .ms-head__title {
     font-size: 23px;
-  }
-
-  .ms-tabs {
-    gap: 20px;
-  }
-
-  .ms-tab {
-    min-height: 44px;
-    font-size: 14px;
-  }
-
-  .ms-form-grid,
-  .ms-role__fields {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  /* 窄屏把供应商横排改成整行竖排，避免第二张卡被裁掉且没有滑动提示 */
-  .ms-rail__list {
-    flex-direction: column;
-    overflow-x: visible;
-    padding-bottom: 0;
-  }
-
-  .ms-rail-item {
-    min-width: 0;
-  }
-
-  .ms-provider-head {
-    flex-direction: column;
-    padding: 16px 16px 12px;
-    gap: 8px;
-  }
-
-  .ms-inline-switch {
-    margin-top: 0;
-  }
-
-  .ms-dirtybar,
-  .ms-form-grid,
-  .ms-secret,
-  .ms-models {
-    margin-left: 16px;
-    margin-right: 16px;
-    padding-left: 0;
-    padding-right: 0;
-  }
-
-  /* 提示条自己带左右内边距：和上面那组不同，不能把 padding 清掉，
-     否则文字会贴着边框。 */
-  .ms-shape {
-    margin-left: 16px;
-    margin-right: 16px;
-  }
-
-  .ms-dirtybar {
-    margin: 0 16px 12px;
-    padding: 8px 10px;
-  }
-
-  .ms-card-foot {
-    padding: 12px 16px 14px;
-  }
-
-  /* 窄屏的密钥行：省略装饰性掩码，让「更换 / 删除」留在同一行 */
-  .ms-secret__summary {
-    flex-wrap: wrap;
-    row-gap: 6px;
-    padding: 8px 11px;
-  }
-
-  .ms-secret__mask {
-    display: none;
-  }
-
-  .ms-secret__spacer {
-    flex: 1 1 0;
-  }
-
-  .ms-model {
-    grid-template-columns: minmax(0, 1fr) 38px 30px;
-    grid-template-areas:
-      'main switch remove'
-      'roles roles roles';
-    gap: 6px 10px;
-    padding: 11px 0;
-  }
-
-  .ms-model__main {
-    grid-area: main;
-  }
-
-  .ms-model .ms-switch {
-    grid-area: switch;
-  }
-
-  .ms-model .ms-icon-btn {
-    grid-area: remove;
-  }
-
-  .ms-model__roles {
-    grid-area: roles;
-    justify-content: flex-start;
-  }
-
-  .ms-model-add {
-    flex-direction: column;
-  }
-
-  .ms-model-add .ms-btn {
-    min-height: 40px;
   }
 
   .ms-btn,
@@ -2404,8 +1171,6 @@
     padding: 14px 14px 10px;
   }
 
-  /* 375 窄屏：槽位单列，职责行拆成「图标+文字 / 下拉 / 实际生效」三行。
-     不这样拆的话，四个网格列会把模型名压成两三个字一行。 */
   .ms-slots {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -2422,15 +1187,6 @@
   }
 }
 
-/*
- * 窄屏：快速配置的 diff 表格改成"每条一段"。
- *
- * 四列表格在 375px 下每列只剩约 80px，配上 `overflow-wrap: anywhere` 会把
- * `perception.vision`、`fast-mini` 这种标识符拆成一字一行 —— 而这个弹窗存在的
- * 唯一意义就是让人看清"点下去会发生什么"，读不了的 diff 等于没有。
- *
- * 用 `data-label` 取表头文案，不在这里另写一份中文，避免两处说岔。
- */
 @media (max-width: 700px) {
   .ms-quick thead {
     display: none;
@@ -2446,7 +1202,7 @@
 
   .ms-quick tr {
     padding: 10px 0;
-    border-bottom: 1px solid #efe8db;
+    border-bottom: 1px solid var(--ms-line);
   }
 
   .ms-quick tr:last-child {
@@ -2459,7 +1215,6 @@
     align-items: baseline;
     padding: 3px 0;
     border-bottom: 0;
-    /* 标识符不许在任意位置断开：那是"可读"与"不可读"的分界。 */
     overflow-wrap: break-word;
     word-break: normal;
   }
@@ -2474,16 +1229,7 @@
   .ms-quick td code {
     margin-left: 0;
   }
-}
 
-/*
- * 触控目标：窄屏下所有可点元素 ≥44×44。
- *
- * 桌面鼠标能点 21px 高的「停用」，手指点不到 —— 视觉验收实测移动端有 10 个
- * 控件低于这个尺寸。用 `min-height` 把命中区撑开，不改字号与排版密度，
- * 所以桌面观感不受影响（媒体查询只在窄屏生效）。
- */
-@media (max-width: 700px) {
   .ms-btn,
   .ms-btn--sm,
   .ms-icon-btn,
@@ -2491,49 +1237,32 @@
   .ms-role-row button,
   .ms-modal__foot button,
   .ms-select,
-  .ms-input {
+  .ms-input,
+  .ms-head .back-link {
     min-height: 44px;
   }
 
   .ms-icon-btn,
   .ms-badge--action,
-  .ms-role-row button {
+  .ms-role-row button,
+  .ms-head .back-link {
     min-width: 44px;
-  }
-
-  /* 验收 M3/R5 残留：「返回设置」80×28；时区「保存时区」73×32、输入框 39.6。
-     时区小节在设置中心（不在模型页），所以只借用这份文件的触控规则，不碰
-     它的颜色变量。 */
-  .ms-head .back-link,
-  .ms-timezone .button,
-  .ms-timezone .field__input {
-    min-height: 44px;
-  }
-
-  .ms-head .back-link,
-  .ms-timezone .button {
-    min-width: 44px;
-  }
-
-  /* 设置中心自己的「返回聊天」也是同一种返回按钮（验收 M3 的同族残留）。 */
-  .settings-hub__back {
-    min-height: 44px;
   }
 }
 
-/* 时区说明文字同样不允许 1–3 字孤行（验收 O3）。 */
-.ms-timezone .field__label {
-  text-wrap: pretty;
+/* ------------------------------------------------------------------ 视觉/视频输入偏好 */
+
+.settings-tile__body {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12.5px;
+  line-height: 1.6;
 }
 
-/*
- * 设置中心的「媒体与视频」单选项（`SettingsHub.tsx::VideoModeSection`）。
- *
- * `label` 默认是 `display:inline`，两个选项会挤成一整段：桌面连在一起，
- * 375 下第二个 radio 掉进句中，文字被拆成「原生视频输 / 入：…」（验收 B2）。
- * 每个选项独占一行、radio 与文字顶对齐；可点区域 ≥44 高（radio 本体可以
- * 保持 13×13，手指点的是 label），这与「窄屏触控 ≥44」是同一条要求。
- */
 .settings-tile__body label {
   display: flex;
   align-items: flex-start;
@@ -2542,16 +1271,11 @@
   padding: 6px 0;
   line-height: 1.65;
   cursor: pointer;
-  /* 中文换行没有词边界，浏览器按字断行很容易在末行剩 1–3 个字
-     （验收实测 1440 下「…并记录原因。」末行是「原因。」）。
-     `pretty` 在 Chrome 对中文不生效（试过，仍剩「原因。」），改用 `balance`：
-     这几行文本都很短，均分两行/四行即可，不存在"每行都变短"的代价。 */
   text-wrap: balance;
 }
 
 .settings-tile__body label input[type='radio'] {
   flex: 0 0 auto;
-  /* 与首行文字的中线对齐；radio 比行高小，不顶对齐会悬在半空。 */
   margin-top: 4px;
 }
 
@@ -2560,8 +1284,6 @@
   color: var(--ink-faint);
   padding: 0 0 4px;
 }
-
-/* ------------------------------------------------------------------ 视觉/视频输入偏好（从 /settings 首页迁入 /settings/model） */
 
 .ms-video-card {
   margin-top: 20px;
@@ -2596,20 +1318,7 @@
   color: var(--ms-muted);
 }
 
-:root[data-theme="dark"] .ms-video-card {
-  background: var(--bg-surface, #1d1d1a);
-  border-color: var(--border-subtle, #2e2d29);
-}
-
-:root[data-theme="dark"] .ms-video-card__title {
-  color: var(--ink, #e9e4db);
-}
-
-:root[data-theme="dark"] .ms-video-card__desc {
-  color: var(--ink-muted, #a9a296);
-}
-
-/* ------------------------------------------------------------------ 驾驶舱布局 + 右侧滑出供应商抽屉 */
+/* ------------------------------------------------------------------ 驾驶舱布局 + 供应商抽屉 */
 
 .ms-head__draft {
   display: inline-flex;
@@ -2617,14 +1326,14 @@
   gap: 8px;
   padding: 4px 6px 4px 12px;
   border-radius: 999px;
-  background: rgba(154, 107, 47, 0.1);
-  border: 1px solid rgba(154, 107, 47, 0.28);
+  background: var(--ms-warn-soft);
+  border: 1px solid rgba(125, 95, 34, 0.28);
 }
 
 .ms-draft-count {
   font-size: 12px;
   font-weight: 600;
-  color: var(--ms-warn, #9a6b2f);
+  color: var(--ms-warn);
   white-space: nowrap;
 }
 
@@ -2636,26 +1345,26 @@
 }
 
 .ms-kpi {
-  background: var(--ms-card, #fcfaf6);
-  border: 1px solid var(--ms-line, #e6dfd2);
+  background: var(--ms-card);
+  border: 1px solid var(--ms-line);
   border-radius: 14px;
   padding: 14px 18px;
   display: flex;
   flex-direction: column;
   gap: 4px;
-  box-shadow: 0 1px 2px rgba(58, 48, 34, 0.03);
+  box-shadow: var(--shadow-card);
 }
 
 .ms-kpi dt {
   font-size: 12px;
-  color: var(--ms-muted, #6f6659);
+  color: var(--ms-muted);
   font-weight: 500;
 }
 
 .ms-kpi dd {
   margin: 0;
   font-size: 13px;
-  color: var(--ms-ink, #2a241d);
+  color: var(--ms-ink);
   display: flex;
   align-items: baseline;
   gap: 6px;
@@ -2671,20 +1380,20 @@
 
 .ms-kpi__note {
   font-size: 11.5px !important;
-  color: var(--ms-muted, #6f6659) !important;
+  color: var(--ms-muted) !important;
 }
 
 .ms-kpi[data-tone="warn"] {
-  border-color: rgba(154, 107, 47, 0.4);
-  background: rgba(154, 107, 47, 0.05);
+  border-color: rgba(125, 95, 34, 0.35);
+  background: var(--ms-warn-soft);
 }
 
 .ms-kpi[data-tone="warn"] dd strong {
-  color: var(--ms-warn, #9a6b2f);
+  color: var(--ms-warn);
 }
 
 .ms-kpi[data-tone="ok"] dd strong {
-  color: var(--ms-accent, #6a7258);
+  color: var(--ms-accent);
 }
 
 .ms-cockpit {
@@ -2701,16 +1410,15 @@
   gap: 16px;
 }
 
-/* 左侧供应商链路与模型库 */
 .ms-library {
-  background: var(--ms-card, #fcfaf6);
-  border: 1px solid var(--ms-line, #e6dfd2);
+  background: var(--ms-card);
+  border: 1px solid var(--ms-line);
   border-radius: 16px;
   padding: 16px;
   display: flex;
   flex-direction: column;
   gap: 12px;
-  box-shadow: 0 1px 2px rgba(58, 48, 34, 0.035);
+  box-shadow: var(--shadow-card);
 }
 
 .ms-library__head {
@@ -2724,13 +1432,13 @@
   margin: 0;
   font-size: 14.5px;
   font-weight: 650;
-  color: var(--ms-ink, #2a241d);
+  color: var(--ms-ink);
 }
 
 .ms-library__head p {
   margin: 2px 0 0;
   font-size: 11.5px;
-  color: var(--ms-muted, #6f6659);
+  color: var(--ms-muted);
 }
 
 .ms-library__actions {
@@ -2748,9 +1456,9 @@
 
 .ms-capability-filters button {
   appearance: none;
-  border: 1px solid var(--ms-line, #e6dfd2);
+  border: 1px solid var(--ms-line);
   background: transparent;
-  color: var(--ms-muted, #6f6659);
+  color: var(--ms-muted);
   border-radius: 999px;
   padding: 4px 11px;
   font-size: 12px;
@@ -2760,23 +1468,23 @@
 }
 
 .ms-capability-filters button:hover {
-  border-color: var(--ms-accent, #6a7258);
-  color: var(--ms-ink, #2a241d);
+  border-color: var(--ms-accent);
+  color: var(--ms-ink);
 }
 
 .ms-capability-filters button[aria-pressed="true"] {
-  background: var(--ms-accent, #6a7258);
-  border-color: var(--ms-accent, #6a7258);
-  color: #fcfaf6;
+  background: var(--ms-accent);
+  border-color: var(--ms-accent);
+  color: var(--accent-ink);
 }
 
 .ms-library__empty {
   margin: 8px 0;
   padding: 18px 14px;
   border-radius: 12px;
-  border: 1px dashed var(--ms-line, #e6dfd2);
+  border: 1px dashed var(--ms-line);
   font-size: 12.5px;
-  color: var(--ms-muted, #6f6659);
+  color: var(--ms-muted);
   text-align: center;
 }
 
@@ -2793,8 +1501,8 @@
   width: 100%;
   text-align: left;
   appearance: none;
-  background: var(--ms-bg, #f5f2ec);
-  border: 1px solid var(--ms-line, #e6dfd2);
+  background: var(--paper);
+  border: 1px solid var(--ms-line);
   border-radius: 12px;
   padding: 11px 13px;
   cursor: pointer;
@@ -2809,13 +1517,13 @@
 }
 
 .ms-prov-card:hover {
-  border-color: var(--ms-accent, #6a7258);
-  background: var(--ms-card, #fcfaf6);
-  box-shadow: 0 2px 8px rgba(58, 48, 34, 0.06);
+  border-color: var(--ms-accent);
+  background: var(--ms-card-strong);
+  box-shadow: var(--shadow-card);
 }
 
 .ms-prov-card:focus-visible {
-  outline: 2px solid var(--ms-accent, #6a7258);
+  outline: 2px solid var(--ms-accent);
   outline-offset: 2px;
 }
 
@@ -2824,8 +1532,8 @@
   width: 30px;
   height: 30px;
   border-radius: 8px;
-  background: rgba(106, 114, 88, 0.12);
-  color: var(--ms-accent, #6a7258);
+  background: var(--ms-accent-soft);
+  color: var(--ms-accent);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -2844,7 +1552,7 @@
 .ms-prov-card__identity strong {
   font-size: 13.5px;
   font-weight: 650;
-  color: var(--ms-ink, #2a241d);
+  color: var(--ms-ink);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -2852,7 +1560,7 @@
 
 .ms-prov-card__identity span {
   font-size: 11.5px;
-  color: var(--ms-muted, #6f6659);
+  color: var(--ms-muted);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -2862,12 +1570,12 @@
   grid-area: summary;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 11.5px;
-  color: var(--ms-muted, #6f6659);
+  color: var(--ms-muted);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   padding-top: 2px;
-  border-top: 1px dashed rgba(111, 102, 89, 0.18);
+  border-top: 1px dashed var(--ms-line);
 }
 
 .ms-probe-pill {
@@ -2880,22 +1588,22 @@
   font-weight: 600;
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
-  background: rgba(111, 102, 89, 0.1);
-  color: var(--ms-muted, #6f6659);
+  background: var(--paper-sunken);
+  color: var(--ms-muted);
 }
 
 .ms-probe-pill[data-tone="ok"] {
-  background: rgba(106, 114, 88, 0.14);
-  color: #465438;
+  background: var(--ok-soft);
+  color: var(--ok);
 }
 
 .ms-probe-pill[data-tone="error"] {
-  background: rgba(176, 62, 54, 0.12);
-  color: var(--ms-danger, #b03e36);
+  background: var(--ms-danger-soft);
+  color: var(--ms-danger);
 }
 
 .ms-library__run {
-  border-top: 1px solid var(--ms-line, #e6dfd2);
+  border-top: 1px solid var(--ms-line);
   padding-top: 10px;
   margin-top: 2px;
 }
@@ -2904,7 +1612,7 @@
   cursor: pointer;
   font-size: 12px;
   font-weight: 600;
-  color: var(--ms-muted, #6f6659);
+  color: var(--ms-muted);
   list-style: none;
 }
 
@@ -2923,10 +1631,28 @@
   transform: rotate(90deg);
 }
 
-/* 右侧默认槽位折叠条 */
+.ms-run__row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 18px;
+  padding-top: 12px;
+}
+
+.ms-run__row strong {
+  font-size: 12.5px;
+}
+
+.ms-run__row p {
+  margin: 2px 0 0;
+  font-size: 11.5px;
+  line-height: 1.7;
+  max-width: 620px;
+}
+
 .ms-slots-disclosure {
-  background: var(--ms-card, #fcfaf6);
-  border: 1px solid var(--ms-line, #e6dfd2);
+  background: var(--ms-card);
+  border: 1px solid var(--ms-line);
   border-radius: 14px;
   padding: 10px 14px;
 }
@@ -2935,7 +1661,7 @@
   cursor: pointer;
   font-size: 13px;
   font-weight: 600;
-  color: var(--ms-ink, #2a241d);
+  color: var(--ms-ink);
   list-style: none;
   display: flex;
   align-items: center;
@@ -2949,7 +1675,7 @@
 .ms-slots-disclosure > summary::before {
   content: '›';
   display: inline-block;
-  color: var(--ms-muted, #6f6659);
+  color: var(--ms-muted);
   transition: transform 0.15s ease;
 }
 
@@ -2972,7 +1698,7 @@
   height: 100dvh;
   max-height: 100dvh;
   overflow: visible;
-  color: var(--ms-ink, #2a241d);
+  color: var(--ms-ink);
 }
 
 .ms-drawer::backdrop {
@@ -2997,8 +1723,8 @@
 
 .ms-drawer__surface {
   height: 100%;
-  background: var(--ms-card, #fcfaf6);
-  border-left: 1px solid var(--ms-line, #e6dfd2);
+  background: var(--ms-card);
+  border-left: 1px solid var(--ms-line);
   box-shadow: -12px 0 36px rgba(24, 21, 16, 0.16);
   display: flex;
   flex-direction: column;
@@ -3007,7 +1733,7 @@
 
 .ms-drawer__head {
   padding: 18px 20px 14px;
-  border-bottom: 1px solid var(--ms-line, #e6dfd2);
+  border-bottom: 1px solid var(--ms-line);
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
@@ -3019,14 +1745,14 @@
   margin: 0;
   font-size: 16px;
   font-weight: 700;
-  color: var(--ms-ink, #2a241d);
+  color: var(--ms-ink);
 }
 
 .ms-drawer__head p {
   margin: 4px 0 0;
   font-size: 12px;
   line-height: 1.55;
-  color: var(--ms-muted, #6f6659);
+  color: var(--ms-muted);
 }
 
 .ms-drawer__close {
@@ -3078,11 +1804,11 @@
   justify-content: space-between;
   gap: 10px;
   padding: 8px 10px;
-  border: 1px solid var(--ms-line, #e6dfd2);
+  border: 1px solid var(--ms-line);
   border-radius: 10px;
-  background: var(--ms-bg, #f5f2ec);
+  background: var(--paper);
   font-size: 12.5px;
-  color: var(--ms-ink, #2a241d);
+  color: var(--ms-ink);
 }
 
 .ms-drawer__section {
@@ -3090,14 +1816,14 @@
   flex-direction: column;
   gap: 10px;
   padding-top: 12px;
-  border-top: 1px solid var(--ms-line, #e6dfd2);
+  border-top: 1px solid var(--ms-line);
 }
 
 .ms-drawer__section h3 {
   margin: 0;
   font-size: 13px;
   font-weight: 650;
-  color: var(--ms-ink, #2a241d);
+  color: var(--ms-ink);
 }
 
 .ms-drawer__section-head {
@@ -3129,9 +1855,9 @@
 }
 
 .ms-drawer-model {
-  border: 1px solid var(--ms-line, #e6dfd2);
+  border: 1px solid var(--ms-line);
   border-radius: 10px;
-  background: var(--ms-bg, #f5f2ec);
+  background: var(--paper);
   padding: 9px 11px;
   display: flex;
   flex-direction: column;
@@ -3150,7 +1876,7 @@
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 12.5px;
   font-weight: 600;
-  color: var(--ms-ink, #2a241d);
+  color: var(--ms-ink);
   word-break: break-all;
 }
 
@@ -3169,17 +1895,17 @@
 }
 
 .ms-drawer__advanced {
-  border: 1px solid var(--ms-line, #e6dfd2);
+  border: 1px solid var(--ms-line);
   border-radius: 12px;
   padding: 10px 12px;
-  background: var(--ms-bg, #f5f2ec);
+  background: var(--paper);
 }
 
 .ms-drawer__advanced > summary {
   cursor: pointer;
   font-size: 12.5px;
   font-weight: 600;
-  color: var(--ms-muted, #6f6659);
+  color: var(--ms-muted);
   list-style: none;
 }
 
@@ -3193,8 +1919,8 @@
 
 .ms-drawer__foot {
   padding: 14px 20px;
-  border-top: 1px solid var(--ms-line, #e6dfd2);
-  background: var(--ms-card, #fcfaf6);
+  border-top: 1px solid var(--ms-line);
+  background: var(--ms-card);
   display: flex;
   align-items: center;
   justify-content: flex-end;
@@ -3208,7 +1934,6 @@
   margin: 0 0 4px;
 }
 
-/* 响应式：中小屏堆叠 */
 @media (max-width: 1080px) {
   .ms-cockpit {
     grid-template-columns: minmax(0, 1fr);
@@ -3226,96 +1951,46 @@
   }
 }
 
-/* Nocturne Atelier 暗色模式适配 */
+/* 暗色模式覆盖 */
 :root[data-theme="dark"] .ms-kpi,
 :root[data-theme="dark"] .ms-library,
 :root[data-theme="dark"] .ms-slots-disclosure,
 :root[data-theme="dark"] .ms-drawer__surface,
-:root[data-theme="dark"] .ms-drawer__foot {
-  background: var(--bg-surface, #1d1d1a);
-  border-color: var(--border-subtle, #2e2d29);
-}
-
-:root[data-theme="dark"] .ms-kpi dt,
-:root[data-theme="dark"] .ms-kpi__note,
-:root[data-theme="dark"] .ms-library__head p,
-:root[data-theme="dark"] .ms-prov-card__identity span,
-:root[data-theme="dark"] .ms-prov-card__summary,
-:root[data-theme="dark"] .ms-drawer__head p {
-  color: var(--ink-muted, #a9a296);
-}
-
-:root[data-theme="dark"] .ms-kpi dd,
-:root[data-theme="dark"] .ms-library__head h2,
-:root[data-theme="dark"] .ms-prov-card__identity strong,
-:root[data-theme="dark"] .ms-slots-disclosure > summary,
-:root[data-theme="dark"] .ms-drawer,
-:root[data-theme="dark"] .ms-drawer__head h2,
-:root[data-theme="dark"] .ms-drawer__section h3,
-:root[data-theme="dark"] .ms-drawer-model__identity code,
-:root[data-theme="dark"] .ms-drawer__switch {
-  color: var(--ink, #e9e4db);
-}
-
-:root[data-theme="dark"] .ms-kpi[data-tone="ok"] dd strong {
-  color: var(--accent, #95ad7e);
-}
-
-:root[data-theme="dark"] .ms-kpi[data-tone="warn"] {
-  border-color: rgba(217, 165, 92, 0.38);
-  background: rgba(217, 165, 92, 0.08);
-}
-
-:root[data-theme="dark"] .ms-kpi[data-tone="warn"] dd strong,
-:root[data-theme="dark"] .ms-draft-count {
-  color: #e2b46d;
-}
-
-:root[data-theme="dark"] .ms-prov-card,
-:root[data-theme="dark"] .ms-drawer__switch,
-:root[data-theme="dark"] .ms-drawer-model,
-:root[data-theme="dark"] .ms-drawer__advanced {
-  background: var(--bg-canvas, #141413);
-  border-color: var(--border-subtle, #2e2d29);
+:root[data-theme="dark"] .ms-drawer__foot,
+:root[data-theme="dark"] .ms-video-card {
+  background: var(--paper-elevated);
+  border-color: var(--line);
 }
 
 :root[data-theme="dark"] .ms-prov-card:hover {
-  border-color: var(--accent, #95ad7e);
-  background: #23231f;
-}
-
-:root[data-theme="dark"] .ms-prov-card__glyph {
-  background: rgba(149, 173, 126, 0.16);
-  color: var(--accent, #95ad7e);
-}
-
-:root[data-theme="dark"] .ms-capability-filters button {
-  border-color: var(--border-subtle, #2e2d29);
-  color: var(--ink-muted, #a9a296);
-}
-
-:root[data-theme="dark"] .ms-capability-filters button[aria-pressed="true"] {
-  background: var(--accent, #95ad7e);
-  border-color: var(--accent, #95ad7e);
-  color: #141413;
-}
-
-:root[data-theme="dark"] .ms-probe-pill[data-tone="ok"] {
-  background: rgba(149, 173, 126, 0.18);
-  color: #b7cea0;
-}
-
-:root[data-theme="dark"] .ms-probe-pill[data-tone="error"] {
-  background: rgba(214, 98, 90, 0.18);
-  color: #f0958e;
-}
-
-:root[data-theme="dark"] .ms-drawer__head,
-:root[data-theme="dark"] .ms-drawer__section,
-:root[data-theme="dark"] .ms-library__run {
-  border-color: var(--border-subtle, #2e2d29);
+  border-color: var(--accent);
+  background: var(--paper-hover);
 }
 
 :root[data-theme="dark"] .ms-drawer::backdrop {
   background: rgba(8, 8, 7, 0.65);
+}
+
+:root[data-theme="dark"] .ms-chip--on,
+:root[data-theme="dark"] .ms-badge--explicit,
+:root[data-theme="dark"] .ms-banner--ok {
+  border-color: rgba(120, 194, 138, 0.34);
+}
+
+:root[data-theme="dark"] .ms-banner--error,
+:root[data-theme="dark"] .ms-issues,
+:root[data-theme="dark"] .ms-slot__warn,
+:root[data-theme="dark"] .ms-role-row__warn,
+:root[data-theme="dark"] .ms-badge--fell_back,
+:root[data-theme="dark"] .ms-badge--unavailable {
+  border-color: rgba(224, 123, 114, 0.38);
+}
+
+:root[data-theme="dark"] .ms-banner--warn,
+:root[data-theme="dark"] .ms-issues--warn,
+:root[data-theme="dark"] .ms-badge--legacy,
+:root[data-theme="dark"] .ms-badge--env,
+:root[data-theme="dark"] .ms-head__draft,
+:root[data-theme="dark"] .ms-savebar {
+  border-color: rgba(224, 168, 92, 0.36);
 }

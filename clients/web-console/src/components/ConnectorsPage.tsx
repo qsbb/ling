@@ -1,65 +1,70 @@
 /**
- * 接入器（设置 → 接入与连接 → 接入器）：**她从哪条线收发消息**，以及在这里改。
- *
- * ## 为什么这里能改了
- *
- * 之前这一页只读，是因为"值存哪、密钥怎么加密、改完怎么让进程重读"三个问题
- * 都没有答案。现在后端把它们全答了（`ling/settings/connector_service.py`、
- * `PUT /v1/settings/connectors/{scope}`）：值落 DB 覆盖层、密钥只在受控路径解密、
- * 保存是一次"写候选修订 → 事务外切换 → 成功才提 generation，失败回滚旧配置"。
- * 页面这边只剩一件事：**把那次保存的真实结果如实画出来**。
- *
- * ## 四条不能违反的规矩
- *
- * 1. **密钥绝不回显**。后端视图里 `kind==='secret'` 的 `value` 恒为 null，
- *    前端也没有任何"显示密钥"的路径。密码框**永远是空的**，占位符写
- *    「已设置（留空则不修改）」；要清除只能点「清除」（走 `clear`）。
- *    这不只是美观问题：后端把"密钥给空串"定义成**不改**
- *    （`connector_service.py:198-205`），所以"清空输入框"本来也不该等于"删除"。
- *    可选的 `preview`（前 7 字符 + `••••`）只在输入框**旁边**作为"当前值…"
- *    出现，不塞进任何输入框——把可用凭据的前缀画成可编辑文本没有收益。
- * 2. **不乐观更新**。只有 `state==='active'` 才算生效；`rolled_back` 是失败
- *    （新配置没起来、已恢复旧配置），`degraded` 是"本机生效但远端没连上"
- *    （或回退本身失败）——三者文案必须分开，否则用户会以为保存成功了。
- *    提交期间按钮禁用、表单只读，避免连点产生第二次并发写。
- * 3. **状态码各说各的话**：`409` 是别处改过（要刷新后重试）、`422` 是字段不合法
- *    （逐个指出哪个键，并说明**此时一个连接都没停过**）、`503` 是切换器不可用
- *    （改不了，不是改错了）、`403` 要区分"不是 owner / 来源不可信"。
- * 4. **只发真正改过的键**。后端把"`set` 里没出现的键"定义成"不改"；把没动过的
- *    项一起发过去虽然也会被判成 `unchanged`，但会让审计里多出一堆"改了"的字段。
- *
- * ## 四态，不是一个"不可用"
- *
- * `not_configured`（还没填）/ `disabled`（填了但开关关着）/
- * `configured_disconnected`（填了、开着、但没连上）/ `connected`。
- * 混成一句"不可用"，用户就分不清是漏填变量还是连接坏了——这两件事的下一步
- * 完全相反。视觉上除了颜色，徽标文案与左侧色条也各自不同（不只靠颜色区分）。
- * 后端已经给了每个原因的**中文说明**与"怎么改"，这里原样展示，不在前端另编
- * 一套理由：判定只有一份，翻译也只有一份。
- *
- * ## 字段来源（`source`）
- *
- * `db`（网页上存过）/ `env`（进程启动时的环境变量）/ `default`（代码默认）。
- * "清除"一项 = 删掉 DB 覆盖、回退到 env 或默认，**不是写空串**——空串在密钥上
- * 是"没设过"、在文本上是"显式空值"，混起来会让"我明明清掉了"变成一个查不出来
- * 的怪现象（`connector_fields.py:19-21`）。
+ * 接入器配置与诊断工作台（`/extensions` 消息渠道 / `/settings/connectors`）。
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { api, connectorErrorField, type ApiError } from '../api';
+import { api, connectorErrorField } from '../api';
+import {
+  ACCESS_MODES,
+  ASYNC_CADENCE_SCOPES,
+  INITIAL_CADENCE,
+  ONEBOT_FEATURE_KEYS,
+  ONEBOT_FIELD_PRESETS,
+  ONEBOT_INTERACTION_KEYS,
+  ONEBOT_IPS,
+  ONEBOT_METHODS,
+  ONEBOT_MODE_OPTIONS,
+  ONEBOT_PRIMARY,
+  ONEBOT_SEND_ADDRESS,
+  ONEBOT_SEND_TOKEN,
+  ONEBOT_STICKER_COLLECT_KEYS,
+  PLATFORM_CAPABILITIES,
+  PLATFORM_NAMES,
+  PLATFORM_SUMMARY,
+  SELECT_UNSET,
+  STICKER_COLLECT_MODES,
+  buildConnectorChange,
+  cadencePill,
+  connectorFieldKey,
+  connectorFieldState,
+  describeChangeResult,
+  describeConnectorStatus,
+  describeResetResult,
+  describeSaveError,
+  describeVerifyState,
+  draftFromFields,
+  ensureInstanceForm,
+  fieldPresetOf,
+  fieldsForKeys,
+  formatAsOf,
+  formsOf,
+  inactiveFieldNote,
+  isFieldSet,
+  listValueOf,
+  platformBadge,
+  sourceLabel,
+  switchOn,
+  textValueOf,
+  type AsyncCadenceState,
+  type CadenceKey,
+  type ConnectorStatusPresentation,
+  type ConnectorTone,
+  type FieldDraft,
+  type FieldPreset,
+  type FormState,
+  type NoticeTone,
+  type OneBotMethod,
+  type SaveNotice,
+} from '../connectors/model';
 import { explainError, type ExplainedError } from '../errors';
 import { navigate } from '../route';
 import type {
   ConnectorAccessGroup,
   ConnectorChangeRequest,
-  ConnectorChangeResult,
   ConnectorField,
-  ConnectorResetResponse,
   ConnectorsResponse,
   ConnectorView,
-  OneBotQqFeatureFieldKey,
-  OneBotStickerCollectMode,
 } from '../types';
-import { AlertIcon, ArrowLeftIcon, CheckIcon, ChevronRightIcon, MessageIcon, RefreshIcon, SlidersIcon } from './Icons';
+import { AlertIcon, ArrowLeftIcon, ChatIcon, CheckIcon, ChevronIcon, RefreshIcon, SlidersIcon } from './Icons';
 import {
   connectorViewOf,
   ConnectorInstancePanel,
@@ -69,58 +74,41 @@ import {
 import { LiveRoomsPanel, useLiveRooms } from './LiveRooms';
 import '../connectors.css';
 
+export {
+  ACCESS_MODES,
+  ONEBOT_FIELD_PRESETS,
+  ONEBOT_INTERACTION_KEYS,
+  ONEBOT_STICKER_COLLECT_KEYS,
+  SELECT_UNSET,
+  STICKER_COLLECT_MODES,
+  buildConnectorChange,
+  connectorFieldState,
+  describeChangeResult,
+  describeConnectorStatus,
+  describeResetResult,
+  describeSaveError,
+  describeVerifyState,
+  draftFromFields,
+  ensureInstanceForm,
+  fieldPresetOf,
+  formatAsOf,
+  formsOf,
+  inactiveFieldNote,
+  isFieldSet,
+  sourceLabel,
+  switchOn,
+  type ConnectorStatusPresentation,
+  type ConnectorTone,
+  type FieldDraft,
+  type FieldPreset,
+  type FormState,
+  type NoticeTone,
+  type SaveNotice,
+};
+
 interface ConnectorsPageProps {
   onBack: () => void;
   embedded?: boolean;
-}
-
-const PLATFORM_NAMES: Record<string, string> = {
-  onebot: 'OneBot', qqbot: 'QQ 官方机器人', live: '直播间', access: '出入许可',
-};
-
-const PLATFORM_SUMMARY: Record<string, string> = {
-  onebot: 'QQ · 表情/语音/合并',
-  qqbot: '官方接口 · 纯文本',
-  live: 'OBS 舞台 · 弹幕播报',
-  access: '黑白名单 · 访客门禁',
-};
-
-const PLATFORM_CAPABILITIES: Record<string, readonly string[]> = {
-  onebot: ['表情包外发', '语音消息', '连发合并', '有空才回', 'QQ 分享卡片'],
-  qqbot: ['纯文本降级', 'Webhook 回调', '沙箱联调'],
-  live: ['弹幕与播报', 'OBS 舞台令牌'],
-};
-
-const ASYNC_CADENCE_SCOPES = new Set(['onebot', 'qqbot', 'wechat']);
-
-type CadenceKey = 'inbound_merge_enabled' | 'reply_when_available';
-
-interface AsyncCadenceState {
-  status: 'loading' | 'ready' | 'unavailable';
-  inboundMergeEnabled: boolean | null;
-  replyWhenAvailable: boolean | null;
-  saving: boolean;
-  feedback: string | null;
-  error: string | null;
-}
-
-const INITIAL_CADENCE: AsyncCadenceState = {
-  status: 'loading',
-  inboundMergeEnabled: null,
-  replyWhenAvailable: null,
-  saving: false,
-  feedback: null,
-  error: null,
-};
-
-function cadencePill(
-  status: AsyncCadenceState['status'],
-  value: boolean | null,
-): { label: string; tone: 'on' | 'off' | 'muted' } {
-  if (status === 'loading') return { label: '读取中…', tone: 'muted' };
-  if (value === true) return { label: '已开启', tone: 'on' };
-  if (value === false) return { label: '已关闭', tone: 'off' };
-  return { label: '未读取', tone: 'muted' };
 }
 
 function AsyncPrivateCadenceSection({
@@ -275,598 +263,6 @@ export function renderInlineCode(text: string): ReactNode[] {
       part
     ),
   );
-}
-
-export type ConnectorTone = 'ok' | 'warn' | 'muted' | 'neutral';
-
-export interface ConnectorStatusPresentation {
-  /** 徽标文案。四态必须一字之差也读得出来，不能都叫"不可用"。 */
-  label: string;
-  /** 视觉基调（颜色 + 左侧色条）。**不只靠颜色**：文案本身也不同。 */
-  tone: ConnectorTone;
-  /** 徽标之外的一句解释："这意味着什么、现在该做什么"。 */
-  hint: string;
-}
-
-/**
- * 状态码 → 徽标。**未知码不猜**：给一个明确的"状态未知"，而不是挑一个
- * 看起来最像的态（那会把"后端加了新状态"伪装成"一切正常/一切坏了"）。
- */
-export function describeConnectorStatus(status: string, reason?: string): ConnectorStatusPresentation {
-  if (reason === 'onebot_http_only') {
-    return { label: 'HTTP 上报', tone: 'neutral', hint: '按请求接收，不保持长连接。' };
-  }
-  if (reason === 'onebot_ws_server_waiting') {
-    return { label: '等待 OneBot 连入', tone: 'neutral', hint: 'Ling 正在监听。' };
-  }
-  switch (status) {
-    case 'not_configured':
-      return {
-        label: '未配置',
-        tone: 'neutral',
-        hint: '还没填齐配置：要先把下面没设的项补上。这时还没有任何连接可谈，不用去查网络或 NapCat。',
-      };
-    case 'disabled':
-      return {
-        label: '已配置 · 渠道已关闭',
-        tone: 'muted',
-        hint: '凭据齐全，但渠道开关是关的：开关打开之前不会有任何连接被建立。',
-      };
-    case 'configured_disconnected':
-      return {
-        label: '已配置 · 未连接',
-        tone: 'warn',
-        hint: '配置齐了但当前没连上：看下面的原因和改法，不用重新填凭据。',
-      };
-    case 'connected':
-      return {
-        label: '已连接',
-        tone: 'ok',
-        hint: '当前连着，不需要改任何东西。',
-      };
-    case 'http_received':
-      return { label: 'HTTP 上报', tone: 'ok', hint: '已收到此账号的 HTTP 上报。' };
-    default:
-      return {
-        label: '状态未知',
-        tone: 'neutral',
-        hint: '后端给了一个本页不认识的状态码：先刷新；仍然是它就看服务端日志。',
-      };
-  }
-}
-
-/** 开关的当前值（后端给布尔；旧后端给 `'1'`/`'0'` 字符串也认）。 */
-export function switchOn(field: ConnectorField): boolean {
-  const raw = field.value;
-  if (typeof raw === 'boolean') return raw;
-  if (typeof raw === 'string') return raw === '1' || raw === 'true';
-  return false;
-}
-
-function textValueOf(field: ConnectorField): string {
-  return typeof field.value === 'string' ? field.value : '';
-}
-
-function listValueOf(field: ConnectorField): string[] {
-  const raw = field.value;
-  if (Array.isArray(raw)) return raw.map((item) => String(item));
-  if (typeof raw === 'string' && raw !== '') return raw.split(',');
-  return [];
-}
-
-/** 这一项有没有生效值（`configured` 是契约名，`set` 是兼容别名）。 */
-export function isFieldSet(field: ConnectorField): boolean {
-  return field.configured === true || field.set === true;
-}
-
-/**
- * 一项配置的"值"栏文案（**只读**展示用；表单里由输入框本身显示值）。
- *
- * 密钥只可能是"已设置/未设置"——后端不回值，这里也就没有可显示的值。
- * 开关显示开/关（它有默认值，"未设置"没有意义）；名单显示成"a, b"；其余显示真实值。
- */
-export function connectorFieldState(field: ConnectorField): string {
-  if (field.kind === 'switch') return switchOn(field) ? '开' : '关';
-  if (field.kind === 'secret') return isFieldSet(field) ? '已设置' : '未设置';
-  if (field.kind === 'list') {
-    const items = listValueOf(field);
-    return items.length === 0 ? '未设置' : items.join(', ');
-  }
-  const value = textValueOf(field);
-  return value === '' ? '未设置' : value;
-}
-
-/** 来源徽标文案：DB 覆盖 / 环境变量 / 默认值。未知来源如实说"来源未知"。 */
-export function sourceLabel(source: string): string {
-  switch (source) {
-    case 'db':
-      return '网页上保存的';
-    case 'env':
-      return '来自环境变量';
-    case 'default':
-      return '默认值';
-    default:
-      return `来源未知（${source}）`;
-  }
-}
-
-/* ------------------------------------------------------------------ 表单值 */
-
-/**
- * 表单里的一个值。
- *
- * 密钥字段的值**只可能是"这次要写入的新串"**：初始恒为空串，从不为了回显
- * 而初始化。这是"密钥绝不回显"在数据结构上的保证，而不是靠渲染时记得别画。
- */
-export type FieldDraft =
-  | { kind: 'text'; value: string }
-  | { kind: 'secret'; value: string }
-  | { kind: 'switch'; value: boolean }
-  | { kind: 'list'; items: string[] }
-  | { kind: 'select'; value: string };
-
-/**
- * `<select>` 里的"清除"选项值。
- *
- * 为什么需要它：`LING_ACCESS_MODE` 有代码默认值（`off`），空串是没法从下拉里
- * 表达的；而"清除覆盖、回退默认"本身是合法操作（走 `clear` 而不是 `set: ''`，
- * 后者会被字段校验拒成 422）。用一个不可能与真实取值相撞的哨兵值区分。
- */
-export const SELECT_UNSET = '__unset__';
-
-/** `LING_ACCESS_MODE` 的三个合法取值（见 `connector_fields.py:67`）。 */
-export const ACCESS_MODES = ['off', 'whitelist', 'blacklist'] as const;
-
-/** 从后端字段初始化表单：密钥是空串（**绝不预填**）。 */
-export function draftFromFields(fields: ConnectorField[]): Record<string, FieldDraft> {
-  const draft: Record<string, FieldDraft> = {};
-  for (const field of fields) {
-    const key = field.key || field.name;
-    switch (field.kind) {
-      case 'secret':
-        draft[key] = { kind: 'secret', value: '' };
-        break;
-      case 'switch':
-        draft[key] = { kind: 'switch', value: switchOn(field) };
-        break;
-      case 'list':
-        draft[key] = { kind: 'list', items: listValueOf(field) };
-        break;
-      case 'text':
-        draft[key] =
-          field.control === 'select'
-            ? { kind: 'select', value: textValueOf(field) }
-            : { kind: 'text', value: textValueOf(field) };
-        break;
-      default:
-        draft[key] = { kind: 'text', value: textValueOf(field) };
-    }
-  }
-  return draft;
-}
-
-/** 名单去空（保留字符串与顺序：QQ 号可能有前导零，**绝不转数字**）。 */
-function normalizedItems(items: readonly string[]): string[] {
-  return items.map((item) => item.trim()).filter((item) => item !== '');
-}
-
-/**
- * 按 `ChangeRequest.build` 的真实语义算这次要发的请求体
- * （对齐 `connector_service.py:161-212`，以及 `settings.py:776-785` 的字段说明）。
- *
- * 规则逐条：
- * - 文本：变了且非空 → `set`；**清空**一个原本有值的项 → `clear`
- *   （= 删掉覆盖、回退 env/默认，不是写空串）；
- * - 名单：变了 → `set` 数组；清空 → `clear`；
- * - 开关：变了才发（布尔）；
- * - 下拉：选「清除」→ `clear`；其余 → `set`；
- * - 密钥：**空串一律不发**（后端同义：不改）；非空才进 `set`；
- *   点过「清除」→ 进 `clear`。
- *
- * 只发改过的键：没动过的项一个都不出现，审计里也就不会多出"改了"的字段。
- * 返回 `{ change, dirty }`，`dirty` 只用于"有未保存的改动"这句提示。
- */
-export function buildConnectorChange(
-  fields: ConnectorField[],
-  draft: Record<string, FieldDraft>,
-  clearKeys: readonly string[] = [],
-): { change: ConnectorChangeRequest; dirty: boolean } {
-  const change: ConnectorChangeRequest = { set: {}, clear: [] };
-  const clearSet = new Set(clearKeys);
-  const initial = draftFromFields(fields);
-  let dirty = false;
-
-  const addClear = (key: string) => {
-    if (!change.clear.includes(key)) change.clear.push(key);
-    delete change.set[key];
-    dirty = true;
-  };
-
-  for (const field of fields) {
-    const key = field.key || field.name;
-    const current = draft[key];
-    if (!current) continue;
-    const before = initial[key];
-
-    if (clearSet.has(key)) {
-      addClear(key);
-      continue;
-    }
-
-    switch (current.kind) {
-      case 'secret': {
-        // 空串 = 不改。这就是"密码框留空不修改"的全部实现。
-        if (current.value !== '') {
-          change.set[key] = current.value;
-          dirty = true;
-        }
-        break;
-      }
-      case 'switch': {
-        const previous = before?.kind === 'switch' ? before.value : false;
-        if (current.value !== previous) {
-          change.set[key] = current.value;
-          dirty = true;
-        }
-        break;
-      }
-      case 'list': {
-        const items = normalizedItems(current.items);
-        const previous = before?.kind === 'list' ? normalizedItems(before.items) : [];
-        const same =
-          items.length === previous.length && items.every((item, i) => item === previous[i]);
-        if (same) break;
-        if (items.length === 0) addClear(key);
-        else {
-          change.set[key] = items;
-          dirty = true;
-        }
-        break;
-      }
-      case 'select': {
-        if (current.value === SELECT_UNSET) {
-          addClear(key);
-          break;
-        }
-        const previous = before?.kind === 'select' ? before.value : '';
-        if (current.value !== previous) {
-          change.set[key] = current.value;
-          dirty = true;
-        }
-        break;
-      }
-      case 'text':
-      default: {
-        const value = (current as { value: string }).value;
-        const previous = before && 'value' in before ? String(before.value) : '';
-        if (value === previous) break;
-        if (value === '') addClear(key);
-        else {
-          change.set[key] = value;
-          dirty = true;
-        }
-        break;
-      }
-    }
-  }
-
-  // 显式标记要清除、但上面没走到的键（例如字段列表里没有它的旧草案）。
-  for (const key of clearKeys) addClear(key);
-
-  return { change, dirty };
-}
-
-/* ------------------------------------------------------------------ 保存结果 */
-
-export type NoticeTone = 'ok' | 'warn' | 'error';
-
-export interface SaveNotice {
-  tone: NoticeTone;
-  /** 一句话结论。必须能单独读：不能只说"完成"。 */
-  text: string;
-  /** 细节：后端给的安全文案 + 要用户做的下一步。 */
-  detail?: string;
-  /** 需要"刷新后重试"时，界面给一个刷新动作。 */
-  retryWithReload?: boolean;
-}
-
-/** 生效终态的中文：`active` 之外一律不是成功。 */
-export function describeVerifyState(state: string | null | undefined): string {
-  switch (state) {
-    case 'active':
-      return '已生效';
-    case 'unchanged':
-      return '没有变化';
-    case 'activating':
-      return '正在切换（还没到终态）';
-    case 'rolled_back':
-      return '新配置没起来，已回滚';
-    case 'degraded':
-      return '本机生效但远端没连上，或回退本身失败';
-    default:
-      return '状态未知';
-  }
-}
-
-/**
- * `PUT` 成功（HTTP 2xx）之后，按**返回的 `state`** 翻译成结论。
- *
- * 这正是最容易骗人的地方：后端在 `rolled_back` 时仍返回 **202**
- * （`settings.py:966-968`），只看 HTTP 状态码就会把"失败并已回滚"画成成功。
- */
-export function describeChangeResult(result: ConnectorChangeResult): SaveNotice {
-  const backend = result.error_safe ? `后端说明：${result.error_safe}` : '';
-  switch (result.state) {
-    case 'active':
-      return {
-        tone: 'ok',
-        text: '已生效：新配置已经在运行，连接已按新配置重建。',
-      };
-    case 'unchanged':
-      return {
-        tone: 'ok',
-        text: '没有变化：提交的值与当前生效的完全一致，没有重建连接。',
-      };
-    case 'rolled_back':
-      return {
-        tone: 'error',
-        text: '新配置没起来，已恢复旧配置——这次保存没有生效。',
-        detail: `她现在用的还是改之前那一份，旧连接也已经恢复。请按下面的原因改好再保存。${
-          backend ? ` ${backend}` : ''
-        }`,
-      };
-    case 'degraded':
-      return {
-        tone: 'warn',
-        text: '配置已写入，但没能完全生效（远端没连上，或回退本身失败）。',
-        detail: `这不等于"连上了"：看卡片上的状态与原因。${backend ? ` ${backend}` : ''}`,
-      };
-    case 'activating':
-      return {
-        tone: 'warn',
-        text: '已提交，正在切换——还不算生效。',
-        detail: '稍等几秒后点「刷新状态」看终态；在那之前不要说它已经生效。',
-      };
-    default:
-      return {
-        tone: 'warn',
-        text: `保存返回了一个本页不认识的终态：${result.state}。`,
-        detail: `不能当作成功：请刷新后用服务端日志确认。${backend ? ` ${backend}` : ''}`,
-      };
-  }
-}
-
-/**
- * `PUT` 失败（4xx/5xx）的状态码 → 原因与下一步。
- *
- * 422 的关键那句是"**一个连接都没停过**"：后端在静态校验阶段就返回
- * （`ChangeRequest.build` 与 `validate_full` 都在切换之前），所以修字段时
- * 不用担心她的连接被这段坏配置打断。
- */
-export function describeSaveError(error: unknown): SaveNotice {
-  const status = (error as Partial<ApiError> | null)?.status;
-  const explained = explainError(error);
-  const message = (error as Error | null)?.message ?? explained.reason;
-  const field = connectorErrorField(error);
-
-  if ((status === 404 && explained.detail === 'instance_not_found') ||
-      (status === 409 && explained.detail === 'instance_deleted')) {
-    return {
-      tone: 'error',
-      text: '选择的接入器实例不存在或已删除，改动没有提交。',
-      detail: message,
-      retryWithReload: true,
-    };
-  }
-  if (status === 409) {
-    // 两种 409 的下一步不一样：代际冲突要刷新后重试，另一处正在生效要等它完成。
-    // 用后端给的**稳定原因码**判定（`error.detail`），文案只作兜底。
-    const inProgress =
-      explained.detail === 'activation_in_progress' || message.includes('正在生效');
-    return {
-      tone: 'error',
-      text: inProgress
-        ? '另一处保存正在生效，这次的改动没有提交。'
-        : '别处已经改过了，这次的改动没有提交。',
-      detail: inProgress
-        ? `${message}。等那一处完成后点「刷新状态」，再按最新配置重试。`
-        : `${message}。请先点「刷新状态」拿到最新配置，再重新修改并保存——直接重试会再次撞车。`,
-      retryWithReload: true,
-    };
-  }
-  if (status === 422) {
-    return {
-      tone: 'error',
-      text: field
-        ? `配置项 ${field} 不合法，这次没有保存（一个连接都没停过）。`
-        : '有配置项不合法，这次没有保存（一个连接都没停过）。',
-      detail: `${message}${field ? `（${field}）` : ''}。修好这一项再保存。`,
-    };
-  }
-  if (status === 503) {
-    return {
-      tone: 'error',
-      text: '这个进程现在切换不了接入器，配置没有写入。',
-      detail: `${message}。这不是你填错了：请确认在 API 进程上操作（worker 进程不具备切换能力）。`,
-    };
-  }
-  if (status === 403) {
-    const detail = explained.detail;
-    if (detail === 'bad_origin') {
-      return {
-        tone: 'error',
-        text: '这个请求的来源不可信（来源校验没通过），改动没有提交。',
-        detail: '请用部署时配置的正式地址打开控制台，不要用别的域名或端口转发。',
-      };
-    }
-    if (detail === 'not_owner') {
-      return {
-        tone: 'error',
-        text: '只有所有者可以修改接入器配置。',
-        detail: '当前登录的账号不是所有者；请让所有者来改。',
-      };
-    }
-    return { tone: 'error', text: '没有权限修改接入器配置。', detail: message };
-  }
-  if (status === 404) {
-    return {
-      tone: 'error',
-      text: '后端没有这个接入器（版本可能不匹配）。',
-      detail: `${message}。先确认前端与后端版本一致。`,
-    };
-  }
-  return {
-    tone: 'error',
-    text: `保存失败：${explained.reason}`,
-    detail: explained.detail ?? explained.hint ?? message,
-  };
-}
-
-/** `POST /reset` 的结果 → 结论。`ok:false` 时**绝不能说"已恢复默认"**。 */
-export function describeResetResult(result: ConnectorResetResponse): SaveNotice {
-  const failed = result.results.filter((item) => item.state === 'failed');
-  const rolled = result.results.filter(
-    (item) => item.state === 'rolled_back' || item.state === 'degraded',
-  );
-  if (result.ok && rolled.length === 0) {
-    const cleared = result.results.flatMap((item) => item.cleared);
-    return {
-      tone: 'ok',
-      text:
-        cleared.length > 0
-          ? '已恢复默认：网页上存过的覆盖都清掉了。'
-          : '网页上没有存过覆盖，配置本来就是环境变量 / 默认值。',
-      ...(cleared.length > 0
-        ? { detail: `回退到环境变量或代码默认：${cleared.join('、')}` }
-        : {}),
-    };
-  }
-  const parts = [...failed, ...rolled].map((item) => {
-    const reason = item.error_safe ?? item.error_code ?? item.state;
-    return `${item.scope}：${reason}`;
-  });
-  return {
-    tone: 'error',
-    text: '恢复默认没有全部成功——没清干净的部分仍按旧配置运行。',
-    detail: `${parts.join('；')}。这不是"部分成功"：请刷新后逐个接入器检查。`,
-  };
-}
-
-/* ------------------------------------------------------- QQ 群聊互动与表情采集 */
-
-/**
- * QQ Phase 1/2 新增的 OneBot 字段在界面上的呈现。
- *
- * 后端注册表只有 `text / switch / list` 三种控件提示，数字和枚举都按 `text` 下发；
- * 这里按键名补上控件形态（数字框 / 下拉）与界面文案。**校验仍以后端为准**
- * （`connector_fields.py` 的 `_check_*`），前端的 `min/max` 只是输入提示。
- */
-export type FieldPreset =
-  | { label: string; hint?: string; control?: undefined }
-  | { label: string; hint?: string; control: 'number'; min: number; max?: number; unit: string }
-  | {
-      label: string;
-      hint?: string;
-      control: 'choice';
-      options: readonly { value: string; label: string }[];
-      /** 后端默认值（清除覆盖后回退到它）。 */
-      fallback: string;
-    }
-  | { label: string; hint?: string; control: 'list'; placeholder: string };
-
-/** 采集模式三档，顺序即下拉顺序。 */
-export const STICKER_COLLECT_MODES: readonly { value: OneBotStickerCollectMode; label: string }[] = [
-  { value: 'off', label: '关闭' },
-  { value: 'review', label: '进入待审池' },
-  { value: 'auto', label: '自动入库' },
-];
-
-export const ONEBOT_FIELD_PRESETS: Readonly<Record<OneBotQqFeatureFieldKey, FieldPreset>> = {
-  LING_ONEBOT_FORWARD_PARSE_ENABLED: {
-    label: '合并转发解析',
-    hint: '把聊天记录卡片展开成逐条消息再交给她读。',
-  },
-  LING_ONEBOT_FORWARD_MAX_NODES: {
-    label: '最多展开条数',
-    control: 'number',
-    min: 1,
-    max: 999,
-    unit: '条',
-  },
-  LING_ONEBOT_EMOJI_LIKE_ENABLED: {
-    label: '主动贴表情',
-    hint: '允许她给群消息贴表情回应，不必每次都开口。',
-  },
-  LING_ONEBOT_POKE_BYSTANDER_ENABLED: {
-    label: '围观互戳',
-    hint: '群友之间互戳也告诉她；关闭时只接收戳她本人的。',
-  },
-  LING_ONEBOT_STICKER_COLLECT_MODE: {
-    label: '采集模式',
-    hint: '待审池：识别后等你在「人设 › 表情与形象」里审核；自动入库：高置信度直接收录。',
-    control: 'choice',
-    options: STICKER_COLLECT_MODES,
-    fallback: 'review',
-  },
-  LING_ONEBOT_STICKER_MIN_SEEN: {
-    label: '触发次数阈值',
-    hint: '同一张图在群里出现满这么多次才交给视觉模型打标。',
-    control: 'number',
-    min: 1,
-    unit: '次',
-  },
-  LING_ONEBOT_STICKER_DAILY_QUOTA: {
-    label: '每日最大打标配额',
-    hint: '每天最多新增多少张候选；0 = 暂停新增。',
-    control: 'number',
-    min: 0,
-    unit: '张 / 天',
-  },
-  LING_ONEBOT_STICKER_GROUP_WHITELIST: {
-    label: '群白名单',
-    control: 'list',
-    placeholder: '每行一个群号。留空 = 不在任何群采集',
-  },
-};
-
-export function fieldPresetOf(key: string): FieldPreset | undefined {
-  return (ONEBOT_FIELD_PRESETS as Readonly<Record<string, FieldPreset>>)[key];
-}
-
-/** 「群聊互动与消息解析」组的键（顺序即展示顺序）。 */
-export const ONEBOT_INTERACTION_KEYS = [
-  'LING_ONEBOT_FORWARD_PARSE_ENABLED',
-  'LING_ONEBOT_FORWARD_MAX_NODES',
-  'LING_ONEBOT_EMOJI_LIKE_ENABLED',
-  'LING_ONEBOT_POKE_BYSTANDER_ENABLED',
-] as const satisfies readonly OneBotQqFeatureFieldKey[];
-
-/** 「表情包自动采集」组的键。 */
-export const ONEBOT_STICKER_COLLECT_KEYS = [
-  'LING_ONEBOT_STICKER_COLLECT_MODE',
-  'LING_ONEBOT_STICKER_MIN_SEEN',
-  'LING_ONEBOT_STICKER_DAILY_QUOTA',
-  'LING_ONEBOT_STICKER_GROUP_WHITELIST',
-] as const satisfies readonly OneBotQqFeatureFieldKey[];
-
-const ONEBOT_FEATURE_KEYS: readonly string[] = [...ONEBOT_INTERACTION_KEYS, ...ONEBOT_STICKER_COLLECT_KEYS];
-
-/**
- * 依赖总开关的子项：总开关在**草稿**里关掉时，子项标成「暂不生效」。
- *
- * 不禁用输入框：先调好数值再打开总开关是正常操作；保存与否仍由用户决定。
- */
-export function inactiveFieldNote(key: string, draft: Record<string, FieldDraft>): string | null {
-  if (key === 'LING_ONEBOT_FORWARD_MAX_NODES') {
-    const parent = draft.LING_ONEBOT_FORWARD_PARSE_ENABLED;
-    return parent?.kind === 'switch' && !parent.value ? '合并转发解析已关闭，此项暂不生效' : null;
-  }
-  if (key === 'LING_ONEBOT_STICKER_COLLECT_MODE' || !(ONEBOT_STICKER_COLLECT_KEYS as readonly string[]).includes(key)) {
-    return null;
-  }
-  const mode = draft.LING_ONEBOT_STICKER_COLLECT_MODE;
-  const value = mode && 'value' in mode ? String(mode.value) : '';
-  return value === 'off' ? '采集模式已关闭，此项暂不生效' : null;
 }
 
 /* ------------------------------------------------------------------ 表单控件 */
@@ -1330,11 +726,6 @@ function OneBotRecoveryBinding({ instanceId }: { instanceId: string }) {
 }
 
 /** 平台图标里的两个字母：后端 scope 只有 onebot / qqbot，直播间是本地一项。 */
-function platformBadge(id: string): string {
-  if (id === 'onebot') return 'Ob';
-  if (id === 'qqbot') return 'Q';
-  return 'L';
-}
 
 /** 页面级平台导航：只负责选择平台，不把导航误当成连接动作。 */
 function ConnectorNavigation({
@@ -1349,17 +740,13 @@ function ConnectorNavigation({
   selected: string | undefined;
   hasAccess: boolean;
   hasLive: boolean;
-  /**
-   * 直播间的状态点。`null` = 还没有任何直播间（灰点）；其余按"有没有可用的
-   * 房间"给同一个绿/黄语义，与 OneBot/QQ 那边用的是同一套点，不新造一套。
-   */
   liveStatus: 'connected' | 'configured_disconnected' | null;
   onSelect: (scope: string) => void;
 }) {
   return (
     <nav className="connectors-platforms" aria-label="平台">
       <div className="connectors-platforms__head">
-        <MessageIcon />
+        <ChatIcon />
         <h2>平台</h2>
       </div>
       {connectors.map((connector) => (
@@ -1379,14 +766,9 @@ function ConnectorNavigation({
             ) : null}
           </span>
           <span className={`connectors-platform__dot connectors-platform__dot--${connector.status}`} aria-hidden="true" />
-          <ChevronRightIcon />
+          <ChevronIcon />
         </button>
       ))}
-      {/*
-        直播间与 OneBot / QQ 官方机器人同级：它同样是"接一个外部平台"，
-        只是那一边的协议是直播舞台（OBS 推流 + 房间事件），而不是消息收发。
-        放在这里而不是页面顶部单独一块，是因为人找"我接了什么"时看的是同一列。
-      */}
       {hasLive ? (
         <button
           type="button"
@@ -1404,7 +786,7 @@ function ConnectorNavigation({
             className={`connectors-platform__dot${liveStatus ? ` connectors-platform__dot--${liveStatus}` : ''}`}
             aria-hidden="true"
           />
-          <ChevronRightIcon />
+          <ChevronIcon />
         </button>
       ) : null}
       {hasAccess ? (
@@ -1422,35 +804,11 @@ function ConnectorNavigation({
             <span className="connectors-platform__name">谁能使用 Ling</span>
             <span className="connectors-platform__summary">{PLATFORM_SUMMARY.access}</span>
           </span>
-          <ChevronRightIcon />
+          <ChevronIcon />
         </button>
       ) : null}
     </nav>
   );
-}
-
-const ONEBOT_METHODS = ['reverse', 'direct', 'http'] as const;
-type OneBotMethod = typeof ONEBOT_METHODS[number];
-
-const ONEBOT_PRIMARY: Record<OneBotMethod, readonly string[]> = {
-  reverse: ['LING_ONEBOT_WS_PORT'],
-  direct: ['LING_ONEBOT_WS_URL'],
-  http: ['LING_ONEBOT_API_BASE'],
-};
-const ONEBOT_MODE_OPTIONS: Record<OneBotMethod, readonly string[]> = {
-  reverse: ['LING_ONEBOT_WS_HOST', 'LING_ONEBOT_WS_TOKEN'],
-  direct: [],
-  http: ['LING_ONEBOT_SECRET'],
-};
-const ONEBOT_SEND_ADDRESS = 'LING_ONEBOT_API_BASE';
-const ONEBOT_SEND_TOKEN = 'LING_ONEBOT_ACCESS_TOKEN';
-const ONEBOT_IPS = 'LING_ONEBOT_SOURCE_IPS';
-
-function connectorFieldKey(field: ConnectorField) { return field.key || field.name; }
-
-function fieldsForKeys(fields: ConnectorField[], keys: readonly string[]) {
-  const byKey = new Map(fields.map((field) => [connectorFieldKey(field), field]));
-  return keys.flatMap((key) => byKey.get(key) ?? []);
 }
 
 /**
@@ -1946,83 +1304,6 @@ interface PendingState {
 }
 
 const IDLE: PendingState = { saving: false, notice: null, fieldError: null };
-
-/**
- * 页面上的表单状态（草案 + 待清除的键），按 **`instanceFormKey(scope, instanceId)`**
- * 分开存——不是按 scope。
- *
- * 为什么必须带上实例：保存走的是 `PUT .../{scope}?instance_id=`，写的是**当前选中
- * 那个实例**。只按 scope 分区的话，在实例 A 里改了不保存、切到 B，B 的输入框画的
- * 就是 A 的草案，点保存就把 A 的改动存进了 B，而且服务端返回成功——这是一条
- * 会静默写错账号的路径。分区键用面板里那个 `instanceFormKey`，两处必须是
- * **同一个函数**，否则页面与面板各说一套。
- */
-interface FormState {
-  draft: Record<string, FieldDraft>;
-  clearKeys: string[];
-}
-
-/**
- * 从一次 GET 构造各 scope **默认实例**的初始草案。
- *
- * 页面级 GET（不带 `?instance_id=`）读到的是默认实例的视图，所以这里只建
- * `default` 那一份键。非默认实例的草案由 `ensureInstanceForm` 在**切换时**
- * 按那个实例自己的字段视图按需建立——不从别处借。
- */
-export function formsOf(body: ConnectorsResponse): Record<string, FormState> {
-  const forms: Record<string, FormState> = {
-    [instanceFormKey('access', DEFAULT_INSTANCE_ID)]: {
-      draft: draftFromFields(body.access?.fields ?? []),
-      clearKeys: [],
-    },
-  };
-  for (const connector of body.connectors) {
-    forms[instanceFormKey(connector.id, DEFAULT_INSTANCE_ID)] = {
-      draft: draftFromFields(connector.fields),
-      clearKeys: [],
-    };
-  }
-  return forms;
-}
-
-/**
- * 按需给一个 `(scope, instanceId)` 建草案，**只用那个实例自己的字段视图**。
- *
- * - 已经建好 → 原样返回（切回 A 时 A 的未保存内容还在）。
- * - 没建好 → 用 `fields` 建一份。`fields` 必须是**这个实例**的已保存值；
- *   拿不到就传空数组，让输入框空着，**不要**借默认实例的值冒充它。
- */
-export function ensureInstanceForm(
-  forms: Record<string, FormState>,
-  scope: string,
-  instanceId: string,
-  fields: ConnectorField[],
-): Record<string, FormState> {
-  const key = instanceFormKey(scope, instanceId);
-  const existing = forms[key];
-  if (existing !== undefined) {
-    /*
-     * 已有键时**不能无条件早退**。
-     *
-     * 这个键可能在"字段视图还没回来"时就用**空字段列表**建过了
-     * （`handleInstanceView(..., null)` → `ensureInstanceForm(..., [])`）。
-     * 之后视图真的到了，若这里直接 return，草案就永远停在空的那份：字段行
-     * 照画（`connector.fields` 来自视图），输入框却全是空——
-     * 用户看到 14 个空框，以为这个实例什么都没配，而保存会把空值写上去。
-     *
-     * 所以只在"现有草案是空的、而新字段不为空"时重建。用户已经改过的草案
-     * （`draft` 非空或 `clearKeys` 非空）一律保留——那是他的未保存输入。
-     */
-    const untouched =
-      existing.clearKeys.length === 0 && Object.keys(existing.draft).length === 0;
-    if (!untouched || fields.length === 0) return forms;
-    return { ...forms, [key]: { draft: draftFromFields(fields), clearKeys: [] } };
-  }
-  return {
-    ...forms,
-    [key]: { draft: draftFromFields(fields), clearKeys: [] },
-  };
-}
 
 export function ConnectorsPage({ onBack, embedded = false }: ConnectorsPageProps) {
   const [state, setState] = useState<LoadState>({ status: 'loading' });
@@ -2740,14 +2021,4 @@ export function ConnectorsPage({ onBack, embedded = false }: ConnectorsPageProps
       ) : null}
     </section>
   );
-}
-
-/** 时间戳只用于"这次读取发生在什么时候"；解析不了就照原样显示，不编时间。 */
-export function formatAsOf(value: string): string {
-  const parsed = new Date(value);
-  if (Number.isNaN(parsed.getTime())) return value;
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${parsed.getFullYear()}-${pad(parsed.getMonth() + 1)}-${pad(parsed.getDate())} ${pad(
-    parsed.getHours(),
-  )}:${pad(parsed.getMinutes())}:${pad(parsed.getSeconds())}`;
 }

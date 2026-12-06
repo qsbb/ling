@@ -15,14 +15,20 @@
 
 .mg-topbar {
   display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 10px 16px;
+  flex-direction: column;
+  gap: 10px;
   padding: 12px 16px;
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
   background: var(--paper-raised);
+}
+
+.mg-topbar__row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 16px;
 }
 
 .mg-topbar__title-block {
@@ -167,7 +173,7 @@
   justify-content: space-between;
   gap: 12px;
   padding: 9px 14px;
-  border: 1px solid #c2d2bc;
+  border: 1px solid color-mix(in srgb, var(--ok) 36%, var(--line));
   border-radius: 10px;
   background: var(--ok-soft);
   color: var(--ok);
@@ -182,10 +188,8 @@
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px 14px;
-  padding: 8px 14px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-md);
-  background: var(--paper-raised);
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
 }
 
 .mg-presets {
@@ -278,14 +282,14 @@
 }
 
 .mg-state-card--error {
-  border-color: #e6c6be;
+  border-color: color-mix(in srgb, var(--danger) 35%, var(--line));
   border-left: 3px solid var(--danger);
   background: var(--danger-soft);
   color: var(--danger);
 }
 
 .mg-state-card--purging {
-  border-color: #dec99d;
+  border-color: color-mix(in srgb, var(--warn) 38%, var(--line));
   border-left: 3px solid var(--warn);
   background: var(--warn-soft);
   color: var(--warn);
@@ -1259,9 +1263,9 @@
 .mg-term-chip {
   padding: 2px 8px;
   border-radius: 999px;
-  border: 1px solid color-mix(in srgb, #b6843c 32%, var(--line));
-  background: #f8f0df;
-  color: #6b4e1e;
+  border: 1px solid color-mix(in srgb, var(--warn) 32%, var(--line));
+  background: var(--warn-soft);
+  color: var(--warn);
   font-size: 11px;
 }
 
@@ -1278,16 +1282,16 @@
 }
 
 .mg-pill--theme {
-  border-color: #dec495;
-  background: #f8eed9;
-  color: #775520;
+  border-color: color-mix(in srgb, var(--warn) 40%, var(--line));
+  background: var(--warn-soft);
+  color: var(--warn);
   font-weight: 600;
 }
 
 .mg-pill--event {
-  border-color: #b7cfd8;
-  background: #ebf3f6;
-  color: #2c647f;
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--line));
+  background: var(--accent-soft);
+  color: var(--ink);
   font-weight: 600;
 }
 
@@ -1298,19 +1302,19 @@
 }
 
 .mg-pill--kind-episode {
-  border-color: #b7cfd8;
-  background: #eef5f7;
-  color: #2c647f;
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--line));
+  background: var(--accent-soft);
+  color: var(--ink);
 }
 
 .mg-pill--kind-memory {
-  border-color: #cdd5c1;
-  background: #eff3ea;
-  color: #4f6b52;
+  border-color: color-mix(in srgb, var(--ok) 40%, var(--line));
+  background: var(--ok-soft);
+  color: var(--ok);
 }
 
 .mg-pill--warn {
-  border-color: #e0c48d;
+  border-color: color-mix(in srgb, var(--warn) 42%, var(--line));
   background: var(--warn-soft);
   color: var(--warn);
 }
@@ -1386,7 +1390,7 @@
 
 .mg-source-card--inferred {
   border-style: dashed;
-  border-color: #dcc390;
+  border-color: color-mix(in srgb, var(--warn) 45%, var(--line));
 }
 
 .mg-source-card__top {
@@ -1519,7 +1523,7 @@
   align-items: flex-start;
   gap: 8px;
   padding: 10px 12px;
-  border: 1px solid #eccfc8;
+  border: 1px solid color-mix(in srgb, var(--danger) 34%, var(--line));
   border-left: 3px solid var(--danger);
   border-radius: 9px;
   background: var(--danger-soft);
@@ -1698,9 +1702,9 @@
 }
 
 .mg-dialogue__item--target {
-  border-color: #c88e32;
-  background: #fdf6e6;
-  box-shadow: 0 0 0 2px rgba(200, 142, 50, 0.24);
+  border-color: var(--warn);
+  background: var(--warn-soft);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--warn) 26%, transparent);
 }
 
 .mg-dialogue__meta {
@@ -1756,7 +1760,6 @@
 
 @media (max-width: 640px) {
   .mg-topbar,
-  .mg-filterbar,
   .mg-pagination {
     padding: 10px 12px;
   }
@@ -1913,34 +1916,33 @@
 
 /* ------------------------------------------------ 夜间模式 Nocturne Atelier */
 
-:root[data-theme="dark"] .mg-topbar,
-:root[data-theme="dark"] .mg-filterbar,
-:root[data-theme="dark"] .mg-rebuild-panel,
-:root[data-theme="dark"] .mg-pagination,
-:root[data-theme="dark"] .mg-inspector,
-:root[data-theme="dark"] .mg-state-card,
-:root[data-theme="dark"] .mg-atlas-theme,
-:root[data-theme="dark"] .mg-period-index {
-  background: var(--bg-surface, #1d1d1a);
-  border-color: var(--border-subtle, #2e2d29);
+:root[data-theme='dark'] .mg-topbar,
+:root[data-theme='dark'] .mg-rebuild-panel,
+:root[data-theme='dark'] .mg-pagination,
+:root[data-theme='dark'] .mg-inspector,
+:root[data-theme='dark'] .mg-state-card,
+:root[data-theme='dark'] .mg-atlas-theme,
+:root[data-theme='dark'] .mg-period-index {
+  background: var(--paper-raised);
+  border-color: var(--line);
 }
 
-:root[data-theme="dark"] .mg-segmented,
-:root[data-theme="dark"] .mg-chip-btn,
-:root[data-theme="dark"] .mg-version-tag,
-:root[data-theme="dark"] .mg-range-field input,
-:root[data-theme="dark"] .mg-field input,
-:root[data-theme="dark"] .mg-theme-search__input,
-:root[data-theme="dark"] .mg-period-index__item {
-  background: #141413;
-  border-color: var(--border-subtle, #2e2d29);
-  color: var(--ink, #e9e4db);
+:root[data-theme='dark'] .mg-segmented,
+:root[data-theme='dark'] .mg-chip-btn,
+:root[data-theme='dark'] .mg-version-tag,
+:root[data-theme='dark'] .mg-range-field input,
+:root[data-theme='dark'] .mg-field input,
+:root[data-theme='dark'] .mg-theme-search__input,
+:root[data-theme='dark'] .mg-period-index__item {
+  background: var(--paper);
+  border-color: var(--line);
+  color: var(--ink);
 }
 
-:root[data-theme="dark"] .mg-segmented > button[aria-pressed='true'],
-:root[data-theme="dark"] .mg-chip-btn.is-active,
-:root[data-theme="dark"] .mg-period-index__item.is-active {
-  background: rgba(149, 173, 126, 0.18);
-  border-color: rgba(149, 173, 126, 0.45);
-  color: #c9dbb7;
+:root[data-theme='dark'] .mg-segmented > button[aria-pressed='true'],
+:root[data-theme='dark'] .mg-chip-btn.is-active,
+:root[data-theme='dark'] .mg-period-index__item.is-active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--ink);
 }

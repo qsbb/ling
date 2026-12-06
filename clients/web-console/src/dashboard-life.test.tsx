@@ -280,12 +280,12 @@ describe('两块各自的 status（一块坏不影响整页）', () => {
   });
 });
 
-describe('查看生活入口', () => {
-  it('首屏操作区提供唯一的「查看生活」按钮', () => {
+describe('查看世界入口', () => {
+  it('首屏操作区提供唯一的「查看世界」按钮', () => {
     const html = renderCards(section('ok', TODAY), section('ok', INTENT));
     const actions = html.match(/<div class="dash-board__actions">(.*?)<\/div>/)?.[1];
-    expect(actions).toMatch(/<button[^>]*>查看生活<\/button>/);
-    expect(html.match(/>查看生活<\/button>/g)).toHaveLength(1);
+    expect(actions).toMatch(/<button[^>]*>查看世界<\/button>/);
+    expect(html.match(/>查看世界<\/button>/g)).toHaveLength(1);
   });
 
   it('状态文案六值各有中文', () => {

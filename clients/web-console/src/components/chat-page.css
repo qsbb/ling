@@ -129,7 +129,8 @@
   padding: 6px 9px;
   border: 1px solid var(--line-strong);
   border-radius: 8px;
-  background: #fffdf8;
+  background: var(--paper-raised);
+  color: var(--ink);
   font-size: 14px;
 }
 
@@ -140,25 +141,18 @@
   flex: none;
 }
 
-/* ------------------------------------------------------------ 会话设置浮层 */
+.chat-main__body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
 
-/*
-   一个浮层、一个开关。重复点按钮 = toggle；切会话时上面那个 effect 把
-   `settingsOpen` 清零，所以既不会叠层，也不会把上一条会话的设置留在新会话上。
-   浮层只用 `position: absolute` 贴在消息区里，不推挤正文（窄屏推挤会把正文
-   挤到看不见），也不锁背景滚动。
-*/
-/*
-   遮罩从**标题栏下沿**开始（`top: 56px`），不盖住"会话设置"按钮本身：
-   否则小屏上第一次点开之后，按钮就被自己的遮罩压住，"再点一次 = 收起"
-   永远点不到（375 的验收路径正好走在这条线上）。
-*/
 .session-settings {
   position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  top: 56px;
+  inset: 0;
   z-index: 30;
   display: flex;
   justify-content: center;
@@ -783,18 +777,18 @@
 /* ------------------------------------------------------------ 夜间模式 Nocturne Atelier */
 
 :root[data-theme="dark"] .chat-titlebar {
-  background: var(--bg-canvas, #141413);
-  border-bottom-color: var(--border-subtle, #2e2d29);
+  background: var(--paper);
+  border-bottom-color: var(--line);
 }
 
 :root[data-theme="dark"] .chat-pov {
-  background: #181816;
-  border-bottom-color: var(--border-subtle, #2e2d29);
+  background: var(--paper-sunken);
+  border-bottom-color: var(--line);
 }
 
 :root[data-theme="dark"] .chat-pov__col {
-  background: var(--bg-surface, #1d1d1a);
-  border-color: var(--border-subtle, #2e2d29);
+  background: var(--paper-raised);
+  border-color: var(--line);
 }
 
 :root[data-theme="dark"] .chat-pov__pill {
@@ -805,13 +799,13 @@
 
 :root[data-theme="dark"] .chat-pov__refresh,
 :root[data-theme="dark"] .chat-pov__link {
-  color: #95ad7e;
+  color: var(--accent);
 }
 
 :root[data-theme="dark"] .chat-pov__tag {
-  background: #252420;
-  border-color: var(--border-subtle, #2e2d29);
-  color: var(--ink-muted, #a9a296);
+  background: var(--paper-sunken);
+  border-color: var(--line);
+  color: var(--ink-soft);
 }
 
 .chat-receive-only {

@@ -168,7 +168,7 @@ function SourceCard({
           </div>
         ) : original.status === 'missing_session' ? (
           <span className="mg-source-card__hint" data-testid="mg-original-missing-window">
-            缺少所属会话编号（source_window_id），无法直接定位原对话 · 消息{' '}
+            缺少所属会话记录，无法直接定位原对话 · 消息{' '}
             <code>{original.messageId}</code>
           </span>
         ) : original.status === 'missing_message' ? (
@@ -186,24 +186,24 @@ function SourceCard({
         <summary>来源技术标识</summary>
         <dl className="mg-tech-list">
           <div>
-            <dt>source_id</dt>
+            <dt>来源编号</dt>
             <dd><code>{source.source_id}</code></dd>
           </div>
           {source.source_window_id ? (
             <div>
-              <dt>source_window_id</dt>
+              <dt>所属会话</dt>
               <dd><code>{source.source_window_id}</code></dd>
             </div>
           ) : null}
           {source.source_message_id ? (
             <div>
-              <dt>source_message_id</dt>
+              <dt>原消息编号</dt>
               <dd><code>{source.source_message_id}</code></dd>
             </div>
           ) : null}
           {source.source_event_ids.length > 0 ? (
             <div className="mg-tech-list__wide">
-              <dt>source_event_ids</dt>
+              <dt>关联事件</dt>
               <dd>{source.source_event_ids.map((id) => <code key={id}>{id}</code>)}</dd>
             </div>
           ) : null}
@@ -524,13 +524,13 @@ export function MemoryGraphInspector({
               ) : null}
               {ev.source_event_ids.length > 0 ? (
                 <div className="mg-tech-list__wide">
-                  <dt>source_event_ids</dt>
+                  <dt>关联事件</dt>
                   <dd>{ev.source_event_ids.map((id) => <code key={id}>{id}</code>)}</dd>
                 </div>
               ) : null}
               {ev.source_ids.length > 0 ? (
                 <div className="mg-tech-list__wide">
-                  <dt>source_ids</dt>
+                  <dt>原始来源</dt>
                   <dd>{ev.source_ids.map((id) => <code key={id}>{id}</code>)}</dd>
                 </div>
               ) : null}

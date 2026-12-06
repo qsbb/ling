@@ -3,9 +3,9 @@
   gap: 0.6rem;
   margin: 0.75rem 1rem;
   padding: 1rem;
-  border: 1px solid var(--border, #ded6c8);
+  border: 1px solid var(--line);
   border-radius: 12px;
-  background: var(--surface, #faf8f3);
+  background: var(--paper-raised);
 }
 
 .window-policy__heading {
@@ -18,7 +18,7 @@
   display: grid;
   gap: 0.3rem;
   padding-bottom: 0.6rem;
-  border-bottom: 1px solid var(--border, #ded6c8);
+  border-bottom: 1px solid var(--line);
 }
 
 .window-policy__access label {
@@ -29,7 +29,7 @@
 }
 
 .window-policy__access small {
-  color: var(--text-muted, #766e61);
+  color: var(--ink-soft);
 }
 
 .window-policy__reply-limit {
@@ -47,7 +47,7 @@
 .window-policy select {
   width: min(100%, 24rem);
   padding: 0.5rem;
-  border: 1px solid var(--border, #ded6c8);
+  border: 1px solid var(--line);
   border-radius: 6px;
   background: transparent;
   color: inherit;
@@ -55,7 +55,7 @@
 
 .window-policy p {
   margin: 0;
-  color: var(--text-muted, #766e61);
+  color: var(--ink-soft);
   font-size: 0.875rem;
 }
 
@@ -74,7 +74,7 @@
   display: grid;
   gap: 0.5rem;
   padding-top: 0.7rem;
-  border-top: 1px solid var(--border, #ded6c8);
+  border-top: 1px solid var(--line);
 }
 
 .window-policy__origin-heading,
@@ -86,7 +86,7 @@
 }
 
 .window-policy__origin-controls label {
-  color: var(--text-muted, #766e61);
+  color: var(--ink-soft);
 }
 
 .window-policy__origin-controls select {
@@ -95,7 +95,7 @@
 }
 
 .window-policy__origin-empty {
-  color: var(--text-muted, #766e61);
+  color: var(--ink-soft);
   font-size: 0.875rem;
 }
 

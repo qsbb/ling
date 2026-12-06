@@ -1,18 +1,18 @@
 import { useCallback, useState } from 'react';
+import { api } from '../api';
 
-type ConfiguredToolStatus = {
-  tools_enabled: boolean;
-  search_configured: boolean;
-  profiles: Record<string, string>;
-  manifest_valid: boolean;
-  plugins: Array<{ id: string; name: string; enabled: boolean }>;
-};
+type ConfiguredToolStatus = Awaited<ReturnType<typeof api.toolStatus>>;
 
 const PROFILES: Record<string, string> = {
-  'dialogue.fast': '快速对话', 'dialogue.deep': '深入对话', 'dialogue.group': '群聊对话',
+  'dialogue.fast': '快速对话',
+  'dialogue.deep': '深入对话',
+  'dialogue.group': '群聊对话',
 };
+
 const STATES: Record<string, string> = {
-  ready: '已声明支持', unbound: '未绑定模型', unsupported_protocol: '此协议未接入工具',
+  ready: '已声明支持',
+  unbound: '未绑定模型',
+  unsupported_protocol: '此协议未接入工具',
   instance_not_enabled: '未启用原生工具',
 };
 
@@ -20,13 +20,12 @@ export function ToolStatus() {
   const [status, setStatus] = useState<ConfiguredToolStatus | null>(null);
   const [loading, setLoading] = useState(false);
   const [failed, setFailed] = useState(false);
+
   const load = useCallback(async () => {
     setLoading(true);
     setFailed(false);
     try {
-      const response = await fetch('/v1/settings/tool-status', { credentials: 'same-origin' });
-      if (!response.ok) throw new Error('tool status unavailable');
-      setStatus(await response.json() as ConfiguredToolStatus);
+      setStatus(await api.toolStatus());
     } catch {
       setFailed(true);
     } finally {

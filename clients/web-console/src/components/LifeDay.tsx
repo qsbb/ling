@@ -160,7 +160,7 @@ export function LifeDay({ timeline, timelineFailed = false, fallbackCurrent, now
           <div className="life-hero__eyebrow"><span className="life-hero__dot" />此刻的她</div>
           {headlineKind ? (
             <>
-              <h1 data-testid="life-now-headline">正在{activityName(headlineKind)}</h1>
+              <h2 data-testid="life-now-headline">正在{activityName(headlineKind)}</h2>
               <div className="life-hero__meta" data-testid="life-now-basis">
                 {headlineStart ? (
                   <span>
@@ -171,14 +171,13 @@ export function LifeDay({ timeline, timelineFailed = false, fallbackCurrent, now
                   <span>情景有效至 {formatInZone(headlineUntil, timeline!.display_timezone)}</span>
                 ) : null}
               </div>
-              {/* 活动接口自带的一句近况；时间线那份事实里没有这个字段，所以只在这里出。 */}
               {fallbackScene?.note ? (
                 <p className="life-hero__note" data-testid="life-now-note">{fallbackScene.note}</p>
               ) : null}
             </>
           ) : (
             <>
-              <h1 data-testid="life-now-headline">暂无当前活动记录</h1>
+              <h2 data-testid="life-now-headline">暂无当前活动记录</h2>
               <div className="life-hero__meta" data-testid="life-now-basis">
                 <span>情景已经过期，或者这一刻还没有提交过记录</span>
               </div>

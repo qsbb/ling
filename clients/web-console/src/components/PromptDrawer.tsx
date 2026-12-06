@@ -1,32 +1,10 @@
-/**
- * 对话页右侧抽屉：「她这次看到了什么」。
- *
- * 用户要的是"她这次回复时到底看到了什么"，不是"系统怎么运行的"。所以这里
- * 只做三件事：按后端给的顺序原样展示注入内容、把机器键换成后端给的人话
- * 标题、把长段落折起来。**不在前端重新编排提示词**——那样看到的就不是她
- * 真正看到的那一份了。
- *
- * 几条硬约束：
- * - 三态（available / expired / unavailable）互不串：后两者各有一句人话，
- *   绝不渲染成"没有条目"的空白；404（消息不存在或不是你的）单独一句
- *   「这次没有记录」。
- * - 未知 `key` / 未知 `state` 不吞：未知分区照样按 label 渲染；未知状态
- *   落到"没有保存下来"而不是空白。
- * - 打开时背景**不做全屏禁用**：不锁 body/html 滚动、不给 app 加 inert，
- *   遮罩只是变淡的一层（`pointer-events: none`），背后的对话仍然可读、可滚。
- *   点"外面"由文档级的 click 捕获处理：关掉抽屉，并拦住这次点击落到背后的
- *   控件上（否则会一边收起一边误触）。
- *
- * 交互（X / Esc / 点遮罩 / 再点入口）与焦点回归由 ChatPage 持有开关、
- * 本组件负责键盘与焦点：入口元素由 ChatPage 在点击时记下，关闭后还焦点。
- * 遮罩不拦指针，所以入口仍然点得到——"同一条再点 = 收起"是真的能点。
- * 仓库没有 jsdom，真实按键由 `prompt.browser.test.tsx` 在浏览器里验证，
- * 纯逻辑（折叠判定、发言人回落、404 映射）在这里导出给单测。
- */
+/** 对话页右侧抽屉：「她这次看到了什么」。 */
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { api, ApiError } from '../api';
 import { explainError, type ExplainedError } from '../errors';
 import { formatSessionTime } from '../format';
+import { useFocusTrap } from '../shell';
 import type {
   PromptItem,
   PromptModelInfo,
@@ -282,7 +260,7 @@ export interface PromptDrawerViewProps {
   view: PromptView;
   /** 分区展开状态：键是 `index:section.key`。缺省 = 按默认折叠规则。 */
   expanded?: Record<string, boolean>;
-  onToggleSection?: (key: string) => void;
+  onToggleSection?: (key: string, defaultExpanded: boolean) => void;
   onRetry?: () => void;
 }
 
@@ -348,7 +326,7 @@ export function PromptDrawerView({
 export interface PromptSnapshotBodyProps {
   snapshot: PromptSnapshotOut;
   expanded?: Record<string, boolean>;
-  onToggleSection?: (key: string) => void;
+  onToggleSection?: (key: string, defaultExpanded: boolean) => void;
 }
 
 /**
@@ -416,7 +394,7 @@ export function PromptSnapshotBody({
               key={key}
               section={section}
               expanded={isExpanded}
-              onToggle={() => onToggleSection?.(key)}
+              onToggle={() => onToggleSection?.(key, defaultExpanded)}
             />
           );
         })
@@ -455,20 +433,14 @@ export interface PromptDrawerProps {
   onClose: () => void;
 }
 
-function focusablesIn(panel: HTMLElement): HTMLElement[] {
-  const selector =
-    'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
-  return Array.from(panel.querySelectorAll<HTMLElement>(selector)).filter(
-    (node) => node.getClientRects().length > 0,
-  );
-}
-
 export function PromptDrawer({ open, messageId, onClose }: PromptDrawerProps) {
   const [view, setView] = useState<PromptView>({ kind: 'loading' });
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [reloadToken, setReloadToken] = useState(0);
   const panelRef = useRef<HTMLElement | null>(null);
   const closeRef = useRef<HTMLButtonElement | null>(null);
+
+  useFocusTrap(panelRef, open);
 
   useEffect(() => {
     if (!open) return;
@@ -483,29 +455,20 @@ export function PromptDrawer({ open, messageId, onClose }: PromptDrawerProps) {
     };
   }, [open, messageId, reloadToken]);
 
-  // 打开时焦点进抽屉（落在关闭键上，读屏第一句就是标题）；Esc 收起。
-  // Tab 在抽屉内循环：`aria-modal` 已经把"外面不许交互"告诉读屏，
-  // 键盘也要做到同一件事，否则焦点会跑到背后被遮住的内容上。
   useEffect(() => {
     if (!open) return;
     closeRef.current?.focus();
 
-    /*
-     * 点外面收起。
-     *
-     * 遮罩是 `pointer-events: none`（见 CSS）：如果让遮罩吃掉指针，滚轮就
-     * 滚不动背后的对话列表——需求明确要求"不阻塞对话页滚动"。所以用文档级
-     * 捕获阶段的 click 判断"在不在抽屉里"：
-     * - 在抽屉里：什么都不做，按钮自己处理；
-     * - 在入口上：放行，入口的 onClick 会切到收起（同一条再点 = 收起）；
-     * - 其它地方：收起，并 stopPropagation/preventDefault，免得这次点击
-     *   又激活了背后被遮住的控件。
-     */
     const onDocumentClick = (event: MouseEvent) => {
       const target = event.target;
       if (!(target instanceof Node)) return;
       if (panelRef.current?.contains(target)) return;
-      if (target instanceof Element && target.closest('[data-testid="prompt-entry"]')) return;
+      if (
+        target instanceof Element
+        && (target.closest('[data-testid="prompt-entry"]') || target.closest('[data-testid="chat-pov-open-prompt"]'))
+      ) {
+        return;
+      }
       event.stopPropagation();
       event.preventDefault();
       onClose();
@@ -515,29 +478,6 @@ export function PromptDrawer({ open, messageId, onClose }: PromptDrawerProps) {
       if (event.key === 'Escape') {
         event.stopPropagation();
         onClose();
-        return;
-      }
-      if (event.key !== 'Tab') return;
-      const panel = panelRef.current;
-      if (!panel) return;
-      const focusables = focusablesIn(panel);
-      if (focusables.length === 0) {
-        event.preventDefault();
-        panel.focus();
-        return;
-      }
-      const first = focusables[0];
-      const last = focusables[focusables.length - 1];
-      if (!first || !last) return;
-      if (!event.shiftKey && document.activeElement === last) {
-        event.preventDefault();
-        first.focus();
-      } else if (
-        event.shiftKey &&
-        (document.activeElement === first || document.activeElement === panel)
-      ) {
-        event.preventDefault();
-        last.focus();
       }
     };
 
@@ -549,24 +489,17 @@ export function PromptDrawer({ open, messageId, onClose }: PromptDrawerProps) {
     };
   }, [open, onClose]);
 
-  const toggleSection = useCallback((key: string) => {
-    setExpanded((current) => {
-      const next = { ...current };
-      if (next[key]) delete next[key];
-      else next[key] = true;
-      return next;
-    });
+  const toggleSection = useCallback((key: string, defaultExpanded: boolean) => {
+    setExpanded((current) => ({
+      ...current,
+      [key]: !(current[key] ?? defaultExpanded),
+    }));
   }, []);
 
   if (!open) return null;
 
-  return (
+  const drawer = (
     <div className="prompt-drawer" data-testid="prompt-drawer-overlay">
-      {/*
-        遮罩只是"变淡"与"点外收起"的视觉提示，不接指针（pointer-events:
-        none）：滚轮/触控滚动仍然落在背后的对话列表上。真正的收起判定在
-        上面的 document click 捕获里。`aria-hidden` 因为它不是控件。
-      */}
       <div className="prompt-drawer__scrim" data-testid="prompt-scrim" aria-hidden="true" />
       <aside
         className="prompt-drawer__panel"
@@ -607,4 +540,6 @@ export function PromptDrawer({ open, messageId, onClose }: PromptDrawerProps) {
       </aside>
     </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(drawer, document.body) : drawer;
 }

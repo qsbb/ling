@@ -1,6 +1,7 @@
 /* 生活首页：先看一个人，再看这一天；运营状态不占据首屏。 */
 .life-page {
-  color: #3f413b;
+  color: var(--ink);
+  gap: 18px;
 }
 
 .life-page__header {
@@ -18,14 +19,14 @@
   align-items: center;
   gap: 6px;
   padding: 7px 10px;
-  color: var(--muted);
+  color: var(--ink-soft);
   background: transparent;
   border: 0;
   border-radius: 7px;
   cursor: pointer;
   font-size: 13px;
 }
-.life-rhythm-link:hover { color: var(--text); background: var(--accent-soft); }
+.life-rhythm-link:hover { color: var(--ink); background: var(--accent-soft); }
 
 .life-hero {
   position: relative;
@@ -34,10 +35,10 @@
   align-items: center;
   min-height: 274px;
   overflow: hidden;
-  padding: 34px 44px;
-  border: 1px solid #e3dccd;
-  border-radius: 18px;
-  background: linear-gradient(112deg, #f8f4e9 0%, #f3eddf 65%, #ebe5d6 100%);
+  padding: 36px 44px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: linear-gradient(112deg, var(--paper-elevated) 0%, var(--paper-raised) 65%, var(--paper-sunken) 100%);
 }
 
 .life-hero__copy { position: relative; z-index: 1; }
@@ -46,7 +47,7 @@
   align-items: center;
   gap: 8px;
   margin-bottom: 19px;
-  color: #7c806e;
+  color: var(--ink-soft);
   font-size: 13px;
   letter-spacing: .12em;
 }
@@ -54,14 +55,18 @@
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: #a1a28f;
+  background: var(--ink-faint);
 }
-.life-hero--active .life-hero__dot { background: #778c69; box-shadow: 0 0 0 4px #778c6912; }
-.life-hero h1 {
+.life-hero--active .life-hero__dot {
+  background: var(--accent);
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 16%, transparent);
+}
+.life-hero h1,
+.life-hero h2 {
   max-width: 390px;
   margin: 0;
-  color: #45473e;
-  font-family: Georgia, 'Songti SC', 'Noto Serif CJK SC', serif;
+  color: var(--ink);
+  font-family: var(--font-serif);
   font-size: clamp(26px, 3.1vw, 36px);
   font-weight: 500;
   line-height: 1.5;
@@ -70,11 +75,11 @@
 .life-hero__copy > p {
   max-width: 390px;
   margin: 12px 0 0;
-  color: #888578;
+  color: var(--ink-soft);
   font-size: 14px;
   line-height: 1.9;
 }
-.life-hero__meta { display: flex; gap: 14px; margin-top: 18px; color: #999181; font-size: 12px; }
+.life-hero__meta { display: flex; gap: 14px; margin-top: 18px; color: var(--ink-faint); font-size: 12px; }
 .life-scene { width: 100%; height: auto; opacity: .94; }
 .life-scene__steam { opacity: .6; }
 @media (prefers-reduced-motion: no-preference) {
@@ -82,46 +87,46 @@
   @keyframes life-steam { 50% { opacity: .2; transform: translateY(-3px); } }
 }
 
-.life-today { margin: 35px 5px 0; }
+.life-today { margin: 36px 4px 0; }
 .life-section-heading { display: flex; align-items: baseline; gap: 16px; }
 .life-section-heading h2, .life-later h2 {
   margin: 0;
-  color: #53564b;
-  font-family: Georgia, 'Songti SC', serif;
+  color: var(--ink);
+  font-family: var(--font-serif);
   font-size: 22px;
   font-weight: 500;
 }
-.life-section-heading time { color: #9b9689; font-size: 12px; }
+.life-section-heading time { color: var(--ink-faint); font-size: 12px; }
 .life-day-list { list-style: none; padding: 0; margin: 22px 0 0; }
 .life-day-list li { display: grid; grid-template-columns: 56px 20px minmax(0, 1fr); min-height: 65px; }
-.life-day-list > li > time { padding-top: 3px; color: #8e8b7d; font-size: 13px; font-variant-numeric: tabular-nums; }
+.life-day-list > li > time { padding-top: 3px; color: var(--ink-soft); font-size: 13px; font-variant-numeric: tabular-nums; }
 .life-day-list__line { position: relative; display: flex; justify-content: center; }
-.life-day-list__line::after { content: ''; position: absolute; top: 12px; bottom: -2px; width: 1px; background: #e3ddcf; }
+.life-day-list__line::after { content: ''; position: absolute; top: 12px; bottom: -2px; width: 1px; background: var(--line); }
 .life-day-list li:last-child .life-day-list__line::after { display: none; }
-.life-day-list__line i { z-index: 1; width: 7px; height: 7px; margin-top: 7px; border: 1px solid #b0ad9c; border-radius: 50%; background: var(--bg); }
-.life-day-list li:first-child .life-day-list__line i { border-color: #829274; background: #829274; box-shadow: 0 0 0 4px #82927410; }
+.life-day-list__line i { z-index: 1; width: 7px; height: 7px; margin-top: 7px; border: 1px solid var(--line-strong); border-radius: 50%; background: var(--paper); }
+.life-day-list li:first-child .life-day-list__line i { border-color: var(--accent); background: var(--accent); box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 16%, transparent); }
 .life-day-list li > div { display: flex; align-items: baseline; justify-content: space-between; gap: 14px; padding: 0 0 22px 9px; }
-.life-day-list strong { color: #55574e; font-size: 15px; font-weight: 500; }
-.life-day-list li > div > span { flex: none; color: #aaa395; font-size: 11px; }
-.life-day-empty { margin: 20px 0 0 76px; color: #969184; font-size: 14px; }
-.life-happened { margin: 1px 0 0 76px; padding: 17px 20px; border-left: 2px solid #ded8c9; background: #eee9dc55; }
-.life-happened h3 { margin: 0 0 7px; color: #969082; font-size: 11px; font-weight: 500; }
-.life-happened ul { list-style: none; margin: 0; padding: 0; color: #6c6c60; font-size: 13px; line-height: 1.7; }
+.life-day-list strong { color: var(--ink); font-size: 15px; font-weight: 500; }
+.life-day-list li > div > span { flex: none; color: var(--ink-faint); font-size: 11px; }
+.life-day-empty { margin: 20px 0 0 76px; color: var(--ink-soft); font-size: 14px; }
+.life-happened { margin: 1px 0 0 76px; padding: 17px 20px; border-left: 2px solid var(--line-strong); background: var(--paper-sunken); }
+.life-happened h3 { margin: 0 0 7px; color: var(--ink-faint); font-size: 11px; font-weight: 500; }
+.life-happened ul { list-style: none; margin: 0; padding: 0; color: var(--ink-soft); font-size: 13px; line-height: 1.7; }
 
-.life-later { margin: 33px 5px 0; padding-top: 27px; border-top: 1px solid #e4dfd4; }
+.life-later { margin: 34px 4px 0; padding-top: 28px; border-top: 1px solid var(--line); }
 .life-later h2 { font-size: 18px; }
 .life-later__items { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 25px; margin-top: 20px; }
 .life-later__items > div { display: flex; flex-direction: column; gap: 7px; }
-.life-later__items span { color: #aaa395; font-size: 11px; }
-.life-later__items strong { color: #68695e; font-size: 14px; font-weight: 500; }
-.life-later__items time { color: #969184; font-size: 12px; }
+.life-later__items span { color: var(--ink-faint); font-size: 11px; }
+.life-later__items strong { color: var(--ink); font-size: 14px; font-weight: 500; }
+.life-later__items time { color: var(--ink-soft); font-size: 12px; }
 
-.life-full-schedule { margin: 36px 5px 0; border-top: 1px solid #e1dcd0; }
-.life-full-schedule > summary { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 19px 2px; color: #77796e; cursor: pointer; font-size: 14px; list-style: none; }
+.life-full-schedule { margin: 36px 4px 0; border-top: 1px solid var(--line); }
+.life-full-schedule > summary { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 19px 2px; color: var(--ink-soft); cursor: pointer; font-size: 14px; list-style: none; }
 .life-full-schedule > summary::-webkit-details-marker { display: none; }
-.life-full-schedule > summary::after { content: '+'; order: 3; color: #9e9b8e; font-size: 19px; }
+.life-full-schedule > summary::after { content: '+'; order: 3; color: var(--ink-faint); font-size: 19px; }
 .life-full-schedule[open] > summary::after { content: '−'; }
-.life-full-schedule__body { padding: 0 0 20px; }
+.life-full-schedule__body { padding: 0 0 24px; }
 .life-full-schedule .tl-panel__title { display: none; }
 .life-full-schedule .tl-window { margin-top: 0; }
 .life-records-disclosure { margin-top: 0; }
@@ -131,7 +136,8 @@
 @media (max-width: 700px) {
   .life-page__header { margin-bottom: 14px; }
   .life-hero { grid-template-columns: minmax(0, 1fr) 155px; min-height: 235px; padding: 28px 24px; }
-  .life-hero h1 { font-size: 25px; }
+  .life-hero h1,
+  .life-hero h2 { font-size: 25px; }
   .life-hero__copy > p { font-size: 13px; }
   .life-scene { width: 185px; max-width: none; margin-left: -25px; }
   .life-later__items { grid-template-columns: 1fr; gap: 19px; }
@@ -139,7 +145,8 @@
 @media (max-width: 460px) {
   .life-hero { display: block; padding: 27px 24px 18px; }
   .life-hero__copy { max-width: 100%; }
-  .life-hero h1 { max-width: 280px; font-size: 25px; }
+  .life-hero h1,
+  .life-hero h2 { max-width: 280px; font-size: 25px; }
   .life-scene { display: block; width: 170px; margin: -12px -4px -8px auto; }
   .life-today { margin-top: 28px; }
   .life-day-list li { grid-template-columns: 48px 18px minmax(0, 1fr); }
@@ -148,36 +155,31 @@
   .life-day-empty, .life-happened { margin-left: 66px; }
 }
 
-/* 「接下来」：此刻之下、时间线之上的一行。
- * 它只承担一件事——现在之后的第一件计划。不要再加"下一项计划"这类标题，
- * 位置和字号已经把"次要于此刻、优先于整天列表"说清楚了。 */
 .life-next {
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
   gap: 4px 12px;
-  margin: 16px 5px 0;
-  padding: 11px 15px;
-  border: 1px solid #e3dccd;
-  border-radius: 12px;
-  background: #faf7f0;
+  margin: 18px 4px 0;
+  padding: 12px 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--paper-raised);
 }
 
-.life-next__label { color: #a29c8c; font-size: 11px; letter-spacing: .1em; }
-.life-next__title { color: #55574e; font-size: 14px; font-weight: 500; }
-.life-next__time { margin-left: auto; color: #a29c8c; font-size: 12px; font-variant-numeric: tabular-nums; }
+.life-next__label { color: var(--ink-faint); font-size: 11px; letter-spacing: .1em; }
+.life-next__title { color: var(--ink); font-size: 14px; font-weight: 500; }
+.life-next__time { margin-left: auto; color: var(--ink-faint); font-size: 12px; font-variant-numeric: tabular-nums; }
 
-.life-happened__state { color: #aaa395; font-size: 11.5px; }
+.life-happened__state { color: var(--ink-faint); font-size: 11.5px; }
 
 @media (max-width: 460px) {
   .life-next__time { margin-left: 0; }
 }
 
-/* 兜底路径（时间轴读不到）才有的一句近况。 */
-.life-hero__note { max-width: 390px; margin: 10px 0 0; color: #888578; font-size: 13px; line-height: 1.8; }
+.life-hero__note { max-width: 390px; margin: 10px 0 0; color: var(--ink-soft); font-size: 13px; line-height: 1.8; }
 
-/* 首屏只报"留下几条"，内容在完整安排里（避免同一条活动出现两次）。 */
-.life-happened-count { margin: 14px 0 0 76px; color: #969184; font-size: 13px; }
+.life-happened-count { margin: 14px 0 0 76px; color: var(--ink-faint); font-size: 13px; }
 @media (max-width: 460px) { .life-happened-count { margin-left: 66px; } }
 
 /* ------------------------------------------------ 主动分享状态、边界与投递结果 */
@@ -519,4 +521,113 @@
   .life-proactive-preview__top time {
     margin-left: 0;
   }
+}
+
+/* --------------------------------------------------------- 创作生图与衣橱 */
+
+.world-creative__head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.world-creative__toolbar {
+  display: flex;
+  gap: 10px;
+  align-items: flex-end;
+  flex-wrap: wrap;
+}
+
+.world-section__list {
+  margin-top: 12px;
+}
+
+.world-section__note {
+  margin-top: 8px;
+}
+
+.creative-draft__image {
+  display: block;
+  width: min(100%, 420px);
+  margin: 10px 0;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-md);
+  background: var(--paper-raised);
+}
+
+.creative-draft__targets {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 12px;
+  margin: 10px 0;
+}
+
+.wardrobe-weather {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  margin: 12px 0;
+  font-size: 13px;
+  color: var(--ink-soft);
+}
+
+.wardrobe-weather__item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  cursor: pointer;
+}
+
+/* --------------------------------------------------------- 暗色主题 */
+
+:root[data-theme='dark'] .life-hero {
+  background: linear-gradient(112deg, var(--paper-elevated) 0%, var(--paper-raised) 65%, var(--paper-sunken) 100%);
+  border-color: var(--line);
+}
+
+:root[data-theme='dark'] .life-next,
+:root[data-theme='dark'] .life-proactive-card,
+:root[data-theme='dark'] .proactive-history,
+:root[data-theme='dark'] .life-controls {
+  background: var(--paper-raised);
+  border-color: var(--line);
+}
+
+:root[data-theme='dark'] .life-proactive-preview__item,
+:root[data-theme='dark'] .proactive-history__item {
+  background: var(--paper);
+  border-color: var(--line);
+}
+
+:root[data-theme='dark'] .proactive-badge {
+  background: var(--paper-sunken);
+  border-color: var(--line-strong);
+  color: var(--ink-soft);
+}
+
+:root[data-theme='dark'] .proactive-badge--delivered {
+  background: var(--ok-soft);
+  border-color: rgba(120, 194, 138, 0.34);
+  color: var(--ok);
+}
+
+:root[data-theme='dark'] .proactive-badge--sent_unconfirmed {
+  background: rgba(114, 174, 204, 0.16);
+  border-color: rgba(114, 174, 204, 0.34);
+  color: #8cc5e0;
+}
+
+:root[data-theme='dark'] .proactive-badge--uncertain {
+  background: var(--warn-soft);
+  border-color: rgba(224, 168, 92, 0.34);
+  color: var(--warn);
+}
+
+:root[data-theme='dark'] .proactive-badge--failed {
+  background: var(--danger-soft);
+  border-color: rgba(224, 123, 114, 0.34);
+  color: var(--danger);
 }

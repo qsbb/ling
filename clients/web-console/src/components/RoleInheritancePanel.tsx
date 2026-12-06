@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { explainError } from '../errors';
 import {
   inheritanceApi,
@@ -61,6 +61,8 @@ function EvidenceList({ items }: { items: ArchiveEvidence[] }) {
 
 export function RoleInheritancePanel({ bases, defaultBase, onCommitted }: Props) {
   const [open, setOpen] = useState(false);
+  const openRef = useRef(false);
+  openRef.current = open;
   const [kind, setKind] = useState<RoleSource>('mixed');
   const [format, setFormat] = useState<'text' | 'jsonl'>('text');
   const [base, setBase] = useState('');
@@ -137,13 +139,17 @@ export function RoleInheritancePanel({ bases, defaultBase, onCommitted }: Props)
     setItems((await inheritanceApi.list()).items);
   }
 
-  async function show() {
+  async function toggleOpen() {
     if (open) {
       setOpen(false);
       return;
     }
     setOpen(true);
-    await run(refreshBatches);
+    if (working) return;
+    await run(async () => {
+      const res = await inheritanceApi.list();
+      if (openRef.current) setItems(res.items);
+    });
   }
 
   async function readFiles(files: File[]) {
@@ -246,8 +252,8 @@ export function RoleInheritancePanel({ bases, defaultBase, onCommitted }: Props)
 
   return (
     <section className="inheritance-panel">
-      <button type="button" className="button button--small" onClick={() => void show()}
-        disabled={working} aria-expanded={open}>
+      <button type="button" className="button button--small" onClick={() => void toggleOpen()}
+        aria-expanded={open}>
         角色蒸馏与继承
       </button>
       {open && (

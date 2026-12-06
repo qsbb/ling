@@ -1,26 +1,8 @@
-/**
- * 「导入旧记忆」：把 AstrBot Memory Companion 的迁移文件带进记忆库。
- *
- * 用户要完成的事只有一件：**确认这次会带来什么、记到谁名下，然后导完去得能看到**。
- * 所以页面的信息顺序是固定的，不按服务端字段顺序排：
- *
- *   1. 目标自然人 + QQ 私聊来源 + 可导入条数 —— 三个"会不会导错"的判断；
- *   2. 真实样本 —— 让人看见自己认得的内容，而不是一个总数；
- *   3. 重复与跳过原因 —— 次要，折叠在下面；零条时才升上来当主信息；
- *   4. 确认后的真实结果 + 「查看 AstrBot 记忆」—— 去得看，才叫导完。
- *
- * 三条不会妥协的实现约束：
- *
- * - **请求体是文件原始字节**。服务端按字节算摘要并签确认令牌，所以这里绝不
- *   把 File 读成文本再拼回去；`body: file` 就是原文。
- * - **结果以服务端为准**。确认后显示 `imported`，不是预览的 `accepted`——
- *   两者不同（确认时又有到期的、并发已写入的），拿 accepted 顶替就是说谎。
- * - **预览失效时保留已选文件**。用户不需要重新找文件：一步「重新预览」。
- *   文件错了才需要换文件，那是另一条路径。
- */
+/** 导入 AstrBot Memory Companion 迁移文件。 */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, ApiError } from '../api';
 import { explainError, type ExplainedError } from '../errors';
+import { formatYmdHm } from '../memory/memoryHelpers';
 import type {
   MemoryImportCommit,
   MemoryImportDestination,
@@ -209,18 +191,8 @@ export function importErrorCopy(error: ImportError): ImportErrorCopy {
 
 /* ==================================================================== 时间 */
 
-function pad2(value: number): string {
-  return String(value).padStart(2, '0');
-}
-
-/** 绝对时间；拿不到就返回 null，**不猜**。 */
 export function sampleTime(iso: string | null | undefined): string | null {
-  if (!iso) return null;
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return null;
-  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${pad2(
-    date.getHours(),
-  )}:${pad2(date.getMinutes())}`;
+  return formatYmdHm(iso);
 }
 
 /**

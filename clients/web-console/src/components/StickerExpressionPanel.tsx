@@ -105,7 +105,7 @@ export function StickerExpressionPanel(): React.ReactElement {
       setNotice(
         created.emotion
           ? `已添加「${EMOTION_LABELS[created.emotion] ?? created.emotion}」表情包。`
-          : '已添加表情包，标签订为空；可以稍后批量自动打标。',
+          : '已添加表情包，标签暂时为空；可以稍后批量自动打标。',
       );
     } catch (err) {
       setError(explainError(err));
@@ -135,9 +135,7 @@ export function StickerExpressionPanel(): React.ReactElement {
     try {
       const result = await api.autoTagStickers();
       setTagResult(result);
-      // 计数是服务端算的，列表以刷新结果为准：两者不一致时，界面必须显示刷新后的状态。
-      const res = await api.listStickers();
-      setItems(res.items);
+      await load(undefined, true);
     } catch (err) {
       const explained = explainError(err);
       setError(explained);

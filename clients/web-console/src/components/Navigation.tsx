@@ -1,20 +1,6 @@
 /**
  * 左导航（桌面 56px rail ↔ 200px 展开）与窄屏抽屉（portal 到 body）。
- *
- * 视觉参考 `shots/ia-research/proto/`（A 方案已通过），但**没有**照抄那边的
- * 代码结构：原型是 `data-route` + `innerHTML` 拼字符串的单页演示，这里接的是
- * 真实路由（`routePath()`）与真实的登录态壳层，导航项由数据表驱动，
- * 当前项用 `aria-current="page"` 表达，不靠 class 名。
- *
- * 两条硬约束决定了这里的形状：
- * 1. **顺序是产品契约**：总览 → 对话 → 记忆 → 人设 → 关系 → 生活 → 日志，
- *    底部固定「设置」+ 版本号。顺序写在 `PRIMARY_NAV` 里，测试按顺序断言。
- *    「日志」排在「生活」之后、「设置」之前：它和设置在性质上是一类（程序与运维），
- *    但它是**常驻入口**——出问题时第一件事就是看它，不该再进设置里点两层。
- *    「关系」插在「人设」与「生活」之间，理由见 `PRIMARY_NAV` 上的注释。
- * 2. 抽屉必须 **portal 到 body**：`.app-header` 有 `backdrop-filter: blur(10px)`，
- *    它会让 header 成为 `position: fixed` 的包含块——抽屉若留在 header 里，
- *    `inset: 0` 只盖住 header 自己那 56px，正文照样露在下面。
+ * 抽屉必须 portal 到 body，避免 `.app-header` 的 `backdrop-filter` 限制 fixed 包含块。
  */
 import { useRef, useState, type ReactElement } from 'react';
 import { createPortal } from 'react-dom';
@@ -27,14 +13,16 @@ import {
   CloseIcon,
   DashboardIcon,
   DesktopIcon,
+  ExtensionsIcon,
   LifeIcon,
+  LiveIcon,
   LogoutIcon,
   LogsIcon,
   MemoryIcon,
   PersonaIcon,
   RelationshipsIcon,
   SettingsIcon,
-  StopIcon,
+  ThemeIcon,
 } from './Icons';
 
 /** 一级导航项的身份（与路由名分开：`now` 路由对应的是「生活」这一项）。 */
@@ -56,36 +44,24 @@ export type NavGroupId = 'interaction' | 'character' | 'reach' | 'system';
 
 export interface NavItemSpec {
   id: NavSectionId;
-  /** E2E / 单测的公开选择器；改名必须同步改测试。 */
   testid: string;
   label: string;
   path: string;
-  /** 语义分组，供声明式导航注册表、分组渲染与未来快捷搜索复用。 */
   group?: NavGroupId;
-  /** 仅所有者可见。 */
   ownerOnly?: boolean;
-  /** 供未来全局快捷跳转（Cmd/Ctrl+K）检索的关键词。 */
-  keywords?: readonly string[];
 }
 
-/**
- * 声明式全站导航注册表（4 大语义域）：
- * 1. interaction（交互空间）：总览、对话
- * 2. character（角色与认知）：记忆、人设、关系、生活
- * 3. reach（舞台与延伸 · 仅所有者）：直播、桌面
- * 4. system（系统与运维 · 底部收口）：日志、设置
- */
 export const NAV_REGISTRY: readonly NavItemSpec[] = [
-  { id: 'dashboard', testid: 'nav-dashboard', label: '总览', path: '/dashboard', group: 'interaction', keywords: ['总览', '仪表盘', 'dashboard'] },
-  { id: 'chat', testid: 'nav-chat', label: '对话', path: '/', group: 'interaction', keywords: ['对话', '聊天', 'chat'] },
-  { id: 'memory', testid: 'nav-memory', label: '记忆', path: '/memory', group: 'character', keywords: ['记忆', '星图', '冲突', '召回', 'memory'] },
-  { id: 'persona', testid: 'nav-persona', label: '人设', path: '/persona', group: 'character', keywords: ['人设', '角色', '性格', '表情', 'persona'] },
-  { id: 'relationships', testid: 'nav-relationships', label: '关系', path: '/relationships', group: 'character', keywords: ['关系', '身份', '账号', 'relationships'] },
-  { id: 'world', testid: 'nav-world', label: '世界', path: '/world', group: 'character', keywords: ['世界', '日程', '世界书', '作息', 'world'] },
-  { id: 'extensions', testid: 'nav-extensions', label: '扩展', path: '/extensions', group: 'reach', ownerOnly: true, keywords: ['扩展', '渠道', 'mcp', '插件', 'extensions'] },
-  { id: 'live', testid: 'nav-live', label: '直播', path: '/live', group: 'reach', ownerOnly: true, keywords: ['直播', '舞台', 'vts', 'obs', 'live'] },
-  { id: 'desktop', testid: 'nav-desktop', label: '桌面', path: '/desktop', group: 'reach', ownerOnly: true, keywords: ['桌面', '伴生端', 'desktop'] },
-  { id: 'logs', testid: 'nav-logs', label: '日志', path: '/logs', group: 'system', keywords: ['日志', '排障', 'logs'] },
+  { id: 'dashboard', testid: 'nav-dashboard', label: '总览', path: '/dashboard', group: 'interaction' },
+  { id: 'chat', testid: 'nav-chat', label: '对话', path: '/', group: 'interaction' },
+  { id: 'memory', testid: 'nav-memory', label: '记忆', path: '/memory', group: 'character' },
+  { id: 'persona', testid: 'nav-persona', label: '人设', path: '/persona', group: 'character' },
+  { id: 'relationships', testid: 'nav-relationships', label: '关系', path: '/relationships', group: 'character' },
+  { id: 'world', testid: 'nav-world', label: '世界', path: '/world', group: 'character' },
+  { id: 'extensions', testid: 'nav-extensions', label: '扩展', path: '/extensions', group: 'reach', ownerOnly: true },
+  { id: 'live', testid: 'nav-live', label: '直播', path: '/live', group: 'reach', ownerOnly: true },
+  { id: 'desktop', testid: 'nav-desktop', label: '桌面', path: '/desktop', group: 'reach', ownerOnly: true },
+  { id: 'logs', testid: 'nav-logs', label: '日志', path: '/logs', group: 'system' },
 ];
 
 export const INTERACTION_NAV: readonly NavItemSpec[] = NAV_REGISTRY.filter((i) => i.group === 'interaction');
@@ -134,9 +110,9 @@ const ICONS: Record<NavSectionId, ReactElement> = {
   persona: <PersonaIcon />,
   relationships: <RelationshipsIcon />,
   world: <LifeIcon />,
-  extensions: <SettingsIcon />,
+  extensions: <ExtensionsIcon />,
   desktop: <DesktopIcon />,
-  live: <StopIcon />,
+  live: <LiveIcon />,
   logs: <LogsIcon />,
   settings: <SettingsIcon />,
 };
@@ -313,31 +289,6 @@ const THEME_LABELS: Record<ThemeMode, string> = {
   dark: '夜间',
   system: '跟随系统',
 };
-
-function ThemeIcon({ mode }: { mode: ThemeMode }): ReactElement {
-  if (mode === 'dark') {
-    return (
-      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-        <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
-      </svg>
-    );
-  }
-  if (mode === 'system') {
-    return (
-      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-        <circle cx="12" cy="12" r="9" />
-        <path d="M12 3v18" />
-        <path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor" stroke="none" opacity="0.35" />
-      </svg>
-    );
-  }
-  return (
-    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-      <circle cx="12" cy="12" r="4" />
-      <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" />
-    </svg>
-  );
-}
 
 function ThemeToggleButton({ expanded }: { expanded: boolean }): ReactElement {
   const [mode, setMode] = useState<ThemeMode>(() => getStoredTheme());
@@ -531,7 +482,7 @@ export function NavDrawer({
   onLogout,
 }: NavDrawerProps): ReactElement | null {
   const rootRef = useRef<HTMLDivElement | null>(null);
-  useFocusTrap(rootRef, open, onClose);
+  useFocusTrap(rootRef, open);
 
   if (!open) return null;
   if (typeof document === 'undefined') return null;

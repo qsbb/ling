@@ -584,7 +584,7 @@ it('1920：生活页在主栏内居中，状态标题保持单行', async (ctx) 
     const main = card.closest('main')!.getBoundingClientRect();
     const bounds = card.getBoundingClientRect();
     const title = document.createRange();
-    title.selectNodeContents(card.querySelector('h1')!);
+    title.selectNodeContents(card.querySelector('[data-testid="life-now-headline"]')!);
     return {
       width: bounds.width,
       left: bounds.left - main.left,
@@ -655,17 +655,17 @@ it('分享状态读取失败时保留投递历史，并区分暂停和可用状�
       await page.getByRole('heading', { name: '主动联系', exact: true }).waitFor();
       await page.getByRole('heading', { name: '目标', exact: true }).waitFor();
       await assertNoHorizontalOverflow(page, 'life 375 更多记录', ['page']);
-      await page.getByRole('tab', { name: '作息规则' }).click();
-      await page.getByRole('heading', { name: '生活与活动', exact: true }).waitFor();
+      await page.getByRole('tab', { name: '生活节奏' }).click();
+      await page.getByText('改的是「它自己在干嘛」').waitFor();
       const rhythm = new URL(page.url());
       expect(rhythm.pathname + rhythm.search).toBe('/world?from=test&tab=rhythm');
       await page.reload({ waitUntil: 'domcontentloaded' });
-      await page.getByRole('heading', { name: '生活与活动', exact: true }).waitFor();
-      await page.getByRole('button', { name: '返回世界' }).click();
+      await page.getByText('改的是「它自己在干嘛」').waitFor();
+      await page.getByRole('tab', { name: '此刻与日程' }).click();
       await page.locator('[data-testid="life-presence"]').waitFor();
       expect(new URL(page.url()).search).toBe('?from=test');
       await page.goBack();
-      await page.getByRole('heading', { name: '生活与活动', exact: true }).waitFor();
+      await page.getByText('改的是「它自己在干嘛」').waitFor();
       await page.goForward();
       await page.locator('[data-testid="life-presence"]').waitFor();
       expect(new URL(page.url()).search).toBe('?from=test');
@@ -692,9 +692,9 @@ it('分享状态读取失败时保留投递历史，并区分暂停和可用状�
         }
         return route.continue();
       });
-      await page.getByRole('tab', { name: '作息规则' }).click();
-      await page.getByRole('heading', { name: '生活与活动', exact: true }).waitFor();
-      await page.getByRole('button', { name: '返回世界' }).click();
+      await page.getByRole('tab', { name: '生活节奏' }).click();
+      await page.getByText('改的是「它自己在干嘛」').waitFor();
+      await page.getByRole('tab', { name: '此刻与日程' }).click();
       await expect.poll(() => page.locator('[data-testid="life-presence"]').innerText()).toContain('正在读书');
       await expect.poll(() => page.locator('[data-testid="life-presence"]').innerText()).toContain('窗边有点风。');
       await expect.poll(() => page.getByRole('alert').innerText()).toContain('timeline offline');
@@ -762,7 +762,7 @@ describe('真实浏览器：生活时间轴与总览两块', () => {
       const dash = await openRoute('/dashboard', { width: 1440, height: 900 }, 'dash-今天的节奏');
       await dash.locator('[data-testid="dash-outline-list"]').waitFor();
       await assertNoHorizontalOverflow(dash, 'dashboard 1440', ['page', 'overview']);
-      expect(await dash.getByText('查看生活').count()).toBeGreaterThan(0);
+      expect(await dash.getByText('查看世界').count()).toBeGreaterThan(0);
     },
     TIMEOUT,
   );

@@ -140,9 +140,6 @@ describe('会话行：主行只读名称/群聊/近期活动', () => {
         onRename={async () => true}
         onPin={async () => undefined}
         onMove={async () => undefined}
-        onNavigateSettings={() => undefined}
-        onNavigatePersona={() => undefined}
-        onLogout={() => undefined}
       />,
     );
     expect(sidebar).toContain('阿懒的家');
@@ -231,9 +228,6 @@ describe('不在的联系：整行置灰但还能点开', () => {
         onRename={async () => true}
         onPin={async () => undefined}
         onMove={async () => undefined}
-        onNavigateSettings={() => undefined}
-        onNavigatePersona={() => undefined}
-        onLogout={() => undefined}
       />,
     );
     // 只有不在的那三条带灰行类；还在的那条不带——反例：把类无条件加上，

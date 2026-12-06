@@ -12,6 +12,16 @@
  * 3. 危险操作不能只靠颜色区分——危险块同时有图标、文字标题、「不可撤销」文案与虚线边框。
  */
 
+.page.mem {
+  --mem-lunar: #2c647f;
+  --mem-lunar-soft: #edf3f6;
+}
+
+:root[data-theme='dark'] .page.mem {
+  --mem-lunar: #7cbcd8;
+  --mem-lunar-soft: rgba(124, 188, 216, 0.14);
+}
+
 .page.mem p,
 .page.mem li {
   text-wrap: pretty;
@@ -230,13 +240,13 @@
 
 /* 危险按钮：颜色之外还有边框与文字，不只靠红色区分。 */
 .mem-action--danger {
-  border-color: #d8b4ac;
+  border-color: color-mix(in srgb, var(--danger) 38%, var(--line-strong));
   background: var(--danger-soft);
   color: var(--danger);
 }
 
 .mem-action--danger:hover:not(:disabled) {
-  background: #f1d9d3;
+  background: color-mix(in srgb, var(--danger) 22%, var(--paper-raised));
 }
 
 .mem-check {
@@ -278,7 +288,7 @@
 }
 
 .mem-badge--ok {
-  border-color: #c2d2bc;
+  border-color: color-mix(in srgb, var(--ok) 36%, var(--line-strong));
   background: var(--ok-soft);
   color: var(--ok);
 }
@@ -291,13 +301,13 @@
 }
 
 .mem-badge--tombstone {
-  border-color: #cbbfa8;
+  border-color: color-mix(in srgb, var(--warn) 36%, var(--line-strong));
   background: var(--warn-soft);
   color: var(--warn);
 }
 
 .mem-badge--warn {
-  border-color: #e0c48d;
+  border-color: color-mix(in srgb, var(--warn) 45%, var(--line-strong));
   background: var(--warn-soft);
   color: var(--warn);
 }
@@ -306,7 +316,7 @@
 
 .mem-confirm {
   margin-top: 10px;
-  border: 1px dashed #d8b4ac;
+  border: 1px dashed color-mix(in srgb, var(--danger) 42%, var(--line-strong));
   border-radius: 9px;
   background: var(--danger-soft);
   padding: 10px 12px;
@@ -350,7 +360,7 @@
   align-items: flex-start;
   gap: 8px;
   padding: 10px 12px;
-  border: 1px solid #eccfc8;
+  border: 1px solid color-mix(in srgb, var(--danger) 32%, var(--line));
   border-left: 3px solid var(--danger);
   border-radius: 9px;
   background: var(--danger-soft);
@@ -566,11 +576,11 @@
 .mem-danger__confirm-button {
   border-color: var(--danger);
   background: var(--danger);
-  color: #fdf6f2;
+  color: var(--paper-raised);
 }
 
 .mem-danger__confirm-button:hover:not(:disabled) {
-  background: #8b3a30;
+  background: color-mix(in srgb, var(--danger) 84%, var(--ink));
 }
 
 /* --------------------------------------------------------------- 调参 tab */
@@ -643,7 +653,7 @@
 
 .mem-policy-status__list code {
   font-size: 11.5px;
-  background: rgba(0, 0, 0, 0.05);
+  background: var(--paper-sunken);
   padding: 0 4px;
   border-radius: 4px;
 }
@@ -1006,7 +1016,7 @@
   align-items: flex-start;
   gap: 8px;
   padding: 9px 11px;
-  border: 1px solid #e0c48d;
+  border: 1px solid color-mix(in srgb, var(--warn) 38%, var(--line));
   border-left: 3px solid var(--warn);
   border-radius: 8px;
   background: var(--warn-soft);
@@ -1337,6 +1347,12 @@
   color: var(--ink-soft);
   font-size: 11px;
 }
+.mem-object-active__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .mem-object-active button {
   border: 0;
   background: transparent;
@@ -1373,8 +1389,8 @@
 }
 
 .sleep-life-row--simulated { border-left-color: #7e8a6b; }
-.sleep-life-row--plan { border-left-color: #c29b53; background: color-mix(in srgb, var(--warn-soft) 35%, var(--paper)); }
-.sleep-life-row--dream { border-left-color: #6b7f99; background: #f3f5f8; }
+.sleep-life-row--plan { border-left-color: var(--warn); background: color-mix(in srgb, var(--warn-soft) 35%, var(--paper)); }
+.sleep-life-row--dream { border-left-color: #6b7f99; background: color-mix(in srgb, #6b7f99 9%, var(--paper)); }
 .sleep-life-row--clarification { border-left-color: var(--ok); background: color-mix(in srgb, var(--ok-soft) 45%, var(--paper)); }
 .sleep-life-row--impression { border-left-color: #9e7b6b; }
 .sleep-life-row--intention { border-left-color: var(--accent); }
@@ -1400,12 +1416,12 @@
   line-height: 1.6;
 }
 
-.sleep-life-badge--simulated { border-color: #c5cfb6; background: #eef1e7; color: #546244; }
-.sleep-life-badge--plan { border-color: #e0c48d; background: var(--warn-soft); color: var(--warn); }
-.sleep-life-badge--dream { border-color: #c6d1df; background: #e8eef5; color: #3c5470; }
-.sleep-life-badge--clarification { border-color: #c2d2bc; background: var(--ok-soft); color: var(--ok); }
-.sleep-life-badge--impression { border-color: #d8c6bc; background: #f5ece7; color: #7a5545; }
-.sleep-life-badge--intention { border-color: #cfd3c2; background: var(--accent-soft); color: var(--accent); }
+.sleep-life-badge--simulated { border-color: color-mix(in srgb, var(--accent) 40%, var(--line)); background: var(--accent-soft); color: var(--accent); }
+.sleep-life-badge--plan { border-color: color-mix(in srgb, var(--warn) 40%, var(--line)); background: var(--warn-soft); color: var(--warn); }
+.sleep-life-badge--dream { border-color: color-mix(in srgb, #6b7f99 40%, var(--line)); background: color-mix(in srgb, #6b7f99 14%, var(--paper)); color: var(--ink-soft); }
+.sleep-life-badge--clarification { border-color: color-mix(in srgb, var(--ok) 40%, var(--line)); background: var(--ok-soft); color: var(--ok); }
+.sleep-life-badge--impression { border-color: color-mix(in srgb, #9e7b6b 40%, var(--line)); background: color-mix(in srgb, #9e7b6b 14%, var(--paper)); color: var(--ink-soft); }
+.sleep-life-badge--intention { border-color: color-mix(in srgb, var(--accent) 40%, var(--line)); background: var(--accent-soft); color: var(--accent); }
 
 .sleep-life-time {
   font-size: 11px;
@@ -1428,39 +1444,4 @@
     display: inline-flex;
     align-items: center;
   }
-}
-
-/* --------------------------------------------------------- 创作生图与衣橱 */
-
-.creative-draft__image {
-  display: block;
-  width: min(100%, 420px);
-  margin: 8px 0;
-  border: 1px solid var(--line-strong);
-  border-radius: 10px;
-  background: var(--paper-raised);
-}
-
-.creative-draft__targets {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-  gap: 10px;
-  margin: 8px 0;
-}
-
-.wardrobe-weather {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px 14px;
-  margin: 10px 0;
-  font-size: 13px;
-  color: var(--ink-soft);
-}
-
-.wardrobe-weather__item {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-height: 32px;
-  cursor: pointer;
 }
