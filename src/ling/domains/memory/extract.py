@@ -39,6 +39,7 @@ from typing import Literal
 from ling.domains.memory.entities import OBJECT_KINDS
 from ling.domains.memory.mention_policy import clause_level_personal_fact_gate
 from ling.ports.memory_extract import DossierPick
+from ling.ports.model import ChatMessageIn
 
 # 允许的槽位。与契约 Skill/Assertion 的稳定标识对应，**不含文本**，
 # 这样换措辞、换模型都不影响去重（文本作键的老问题已修过一次）。
@@ -485,6 +486,26 @@ def expressed_impression(text: str) -> str | None:
     return None
 
 
+async def stream_memory_extract(router: object, effective: object, prompt: str, source: str) -> str:
+    """Run the configured extraction profile without dialogue fallback."""
+
+    chunks: list[str] = []
+    async for chunk, outcome in router.stream(  # type: ignore[attr-defined]
+        effective,
+        profile="memory.extract",
+        messages=[
+            ChatMessageIn(role="system", content=prompt),
+            ChatMessageIn(role="user", content=source),
+        ],
+        allow_fallback=False,
+    ):
+        if chunk.delta:
+            chunks.append(chunk.delta)
+        if outcome.error is not None:
+            raise RuntimeError(outcome.error.message) from outcome.error
+    return "".join(chunks).strip()
+
+
 __all__ = [
     "ALLOWED_SLOTS",
     "Candidate",
@@ -493,4 +514,5 @@ __all__ = [
     "fallback_candidates",
     "gate",
     "parse_candidates",
+    "stream_memory_extract",
 ]

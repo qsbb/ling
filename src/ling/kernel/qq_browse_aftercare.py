@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ling.contracts.v1 import Origin, Visibility, new_id
 from ling.domains.media.service import MediaEvidenceService
 from ling.domains.media.text_reader import MAX_CHARS
+from ling.domains.memory.extract import stream_memory_extract
 from ling.domains.memory.purge import current_generation, has_open_purge
 from ling.domains.memory.service import MemoryService
 from ling.infra.models import IdempotencyKey, Message, MessageAttachment, Subject, Window
@@ -65,8 +66,6 @@ async def after_browse(
     Caller passes the *displayed* excerpt, not the file itself or a generated summary.
     The same source may be seen again; concurrent/replayed observations have one outcome.
     """
-    from ling.worker import _stream_memory_extract
-
     if not observed_text.strip() or not receiver_account_ref or not connector_instance:
         return None
 
@@ -122,7 +121,7 @@ async def after_browse(
     # Use the existing memory.extract profile, without chat-generation or a new provider.
     for attempt in range(2):
         try:
-            raw = await _stream_memory_extract(
+            raw = await stream_memory_extract(
                 router, config, OBSERVATION_PROMPT, json.dumps({"source": observed}, ensure_ascii=False),
             )
             break

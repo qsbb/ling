@@ -41,6 +41,7 @@ from ling.config import get_settings, warn_deprecated_env
 from ling.contracts.v1 import CapabilityDescriptor, LightInteractionAction, ReplyTarget
 from ling.domains.media.errors import MediaRefError
 from ling.domains.media.jobs import MEDIA_READ_TOPIC, STICKER_TAG_TOPIC
+from ling.domains.memory.extract import stream_memory_extract
 from ling.domains.memory.group_jargon import GROUP_JARGON_TOPIC
 from ling.infra.db import dispose_engine, init_engine, session_scope
 from ling.infra.models import OutboxEvent, Turn, utcnow
@@ -480,7 +481,7 @@ async def handle_group_jargon(payload: dict) -> None:
         return
 
     async def generate(prompt: str, source: str) -> str:
-        return await _stream_memory_extract(router, effective, prompt, source)
+        return await stream_memory_extract(router, effective, prompt, source)
 
     await extract_group_jargon(
         group_id=payload["group_id"], window_id=payload["window_id"],
@@ -5083,27 +5084,7 @@ async def _rewrite_summary(router: object, effective: object, original: str) -> 
     只用这一个职责，**不做跨职责回退**——用 dialogue 模型顺手重写摘要，
     会让对话预算被摘要任务吃掉，而且摘要质量与对话质量是两回事。
     """
-    return await _stream_memory_extract(router, effective, SUMMARY_PROMPT, original[:6000])
-
-
-async def _stream_memory_extract(router: object, effective: object, prompt: str, source: str) -> str:
-    from ling.ports.model import ChatMessageIn
-
-    chunks: list[str] = []
-    async for chunk, outcome in router.stream(  # type: ignore[attr-defined]
-        effective,
-        profile="memory.extract",
-        messages=[
-            ChatMessageIn(role="system", content=prompt),
-            ChatMessageIn(role="user", content=source),
-        ],
-        allow_fallback=False,
-    ):
-        if chunk.delta:
-            chunks.append(chunk.delta)
-        if outcome.error is not None:
-            raise RuntimeError(outcome.error.message) from outcome.error
-    return "".join(chunks).strip()
+    return await stream_memory_extract(router, effective, SUMMARY_PROMPT, original[:6000])
 
 
 # 轮次多久没更新就认定"悬空"# 轮次多久没更新就认定"悬空"。真实模型一轮可能几十秒，
