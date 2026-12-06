@@ -90,6 +90,9 @@ async def compile_prompt(
         compiled = await ContextCompiler(
             session, actor_id=env.settings.actor_id, persona_id=env.settings.persona_id,
             group_history=group_history, data_dir=env.settings.data_dir,
+            # Snapshot completed retrieval, not the live turn's latency fallback.
+            # test_recall_budget_abandons_slow_retrieval_and_leaves_metadata covers that path.
+            recall_timeout_seconds=30,
         ).compile(
             subject_id=env.subject_id,
             window_id=window_id,
@@ -97,6 +100,8 @@ async def compile_prompt(
             is_group=group,
             user_sender_name="样本群友" if group else None,
         )
+        assert not compiled.meta.get("recall_budget_tripped"), "golden fixture: recall timed out"
+        assert "recall_error" not in compiled.meta, compiled.meta.get("recall_error")
         return project_messages(compiled.messages)
 
 
