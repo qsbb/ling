@@ -304,6 +304,12 @@ def _handle_segment(
         if att is not None:
             _append_attachment_marker(result, "[表情包]", att)
     elif seg_type == "face":
+        face_id = _opaque(data.get("id"), 16)
+        if face_id and face_id.isascii() and face_id.isdecimal() and len(result.attachments) < 128:
+            result.attachments.append(InputAttachment(
+                kind="emoji", segment_type="face", element_id=face_id,
+                display_name="QQ 表情",
+            ))
         _append_text(result, "[表情]")
     elif seg_type == "json":
         _append_text(result, _card_text(data.get("data")))

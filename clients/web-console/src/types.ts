@@ -64,7 +64,9 @@ export interface ReplyPreview {
 }
 
 export interface MessageAttachment {
-  kind: 'image' | 'sticker' | 'voice' | 'video' | 'file';
+  kind: 'image' | 'sticker' | 'voice' | 'video' | 'file' | 'face';
+  face_id?: string | null;
+  segment_type?: string | null;
   evidence_id?: string | null;
   sticker_id?: string | null;
   preview_url?: string | null;

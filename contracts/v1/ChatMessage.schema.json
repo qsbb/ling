@@ -49,13 +49,26 @@
           "default": null,
           "title": "Evidence Id"
         },
+        "face_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Face Id"
+        },
         "kind": {
           "enum": [
             "image",
             "sticker",
             "voice",
             "video",
-            "file"
+            "file",
+            "face"
           ],
           "title": "Kind",
           "type": "string"
@@ -95,6 +108,18 @@
           ],
           "default": null,
           "title": "Preview Url"
+        },
+        "segment_type": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Segment Type"
         },
         "sticker_id": {
           "anyOf": [
