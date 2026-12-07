@@ -133,16 +133,21 @@ jobs:
           tests/integration/test_media_read_execution.py::test_registration_returns_fast_while_video_is_held
         env:
           LING_TEST_MODE: "1"
+      - name: 多实例真实投递与来源验收
+        # PostgreSQL advisory lock 按数据库隔离，不随 schema 隔离。
+        # 这组夹具重复使用 alpha/bravo 的真实锁键；在全量并行之外完整执行。
+        run: pytest -q tests/integration/test_connector_runtime_multi_acceptance.py
+        env:
+          LING_TEST_MODE: "1"
       - name: 测试
-        # `-n auto` 用满 runner 的核：3126 个用例串行要 35 分钟，4 核并行约
-        # 5 分钟。集成用例每个模块用自己的 schema（`t_<uuid>`），本来就互不
-        # 干扰，所以并行是安全的——不是"跑得快一点、偶尔假绿"。
+        # `-n auto` 用满 runner 的核；涉及同名数据库级锁和时间门槛的组已独立执行。
         #
         # 不用 `-n logical`：那个按超线程数开，对 I/O 密集的用例收益不大，
         # 反而更容易把 PostgreSQL 连接数顶上去。
         run: >-
           pytest tests -q -n auto
           --ignore=tests/integration/test_login_hardening.py
+          --ignore=tests/integration/test_connector_runtime_multi_acceptance.py
           --deselect=tests/integration/test_media_read_execution.py::test_conversation_is_not_slowed_by_a_queued_job
           --deselect=tests/integration/test_media_read_execution.py::test_registration_returns_fast_while_video_is_held
         env:
