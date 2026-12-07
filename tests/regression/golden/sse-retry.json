@@ -33,6 +33,7 @@
         "sticker": "null"
       },
       "message": {
+        "attachments": [],
         "attempt": "integer",
         "audio_asset_id": "null",
         "created_at": "string",
@@ -43,8 +44,11 @@
         "model_label": "string",
         "origin": "string",
         "output_modality": "string",
+        "reactions": [],
         "recall_state": "null",
         "recalled_at": "null",
+        "reply_preview": "null",
+        "reply_to_message_id": "null",
         "retracted_at": "null",
         "role": "string",
         "schema_version": "string",
