@@ -84,7 +84,7 @@ async def test_onebot_timeline_displays_stored_attachments_not_web_json(logged_i
 
 
 async def test_outbound_sticker_needs_confirmed_receipt_and_never_duplicates(logged_in):
-    from ling.domains.conversation.sticker_timeline import record_confirmed_sticker
+    from ling.capabilities.sticker_timeline import record_confirmed_sticker
     from ling.infra.models import DeliveryReceiptRow
 
     env = logged_in
