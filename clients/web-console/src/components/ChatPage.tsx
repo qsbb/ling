@@ -10,6 +10,7 @@ import { useChat, type UiMessage } from '../useChat';
 import { Composer } from './Composer';
 import { AlertIcon, PencilIcon } from './Icons';
 import { avatarInitial, avatarTone, MessageList, speakerLabel } from './MessageList';
+import { PlatformAvatar } from './PlatformAvatar';
 import { canOpenPromptSnapshot, promptEntryAction } from './PromptDrawer';
 import {
   canRenameSession,
@@ -644,7 +645,7 @@ export function ChatPage({
                   data-tone={titleAvatarTone}
                   aria-hidden="true"
                 >
-                  {titleAvatarText}
+                  <PlatformAvatar url={session?.avatar_url} fallback={titleAvatarText} />
                 </span>
               ) : null}
               <div className="chat-titlebar__titles">

@@ -50,6 +50,10 @@
 | POST | `/v1/sessions/{id}/recall-proposals/{pid}/decline` | 不要撤 → `204`，**平台零调用** |
 | GET / PUT | `/v1/sessions/{id}/onebot-deferred` | 所有者读取或更新 OneBot 私聊的晚回设置。请求和响应使用 `{"enabled": true}` 或 `{"enabled": false}`。默认关闭。开启时须有已确认的接入实例，否则返回 409。 |
 
+OneBot 会话的 `avatar_url` 是已知对端的腾讯头像地址：私聊对应 QQ 号，群聊对应群号。
+入站消息可带 `sender_avatar_url`，群聊依据当时的发信账号，不从昵称或后来的绑定推断。
+无可靠账号、匿名或她自己的消息不提供该头像。浏览器可独立加载图片，失败时保留首字头像。
+
 `ChatMessage` 来自 `contracts/v1`。`TurnView`：
 
 ```json

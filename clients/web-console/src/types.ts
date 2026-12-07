@@ -32,6 +32,7 @@ export interface SessionRecord {
   channel?: string;
   /** 群号 / QQ 号。没有具体对端（网页会话）时为 null。 */
   peer_id?: string | null;
+  avatar_url?: string | null;
   group_reply_max_parts?: number | null;
   /**
    * 是否置顶。后端早在 `contracts/v1.py` 返回这个字段，前端一直没消费——
@@ -133,6 +134,7 @@ export interface ChatMessage {
   sender_name?: string | null;
   /** 发言人的平台号码（QQ 号）或 subject id；和名字分两行显示，不要挤一起。 */
   sender_id?: string | null;
+  sender_avatar_url?: string | null;
   /**
    * 这条被**对方**撤回了（入站撤回，迁移 0055）。非空 = 撤回时刻。
    * 与下面的 `recalled_at` 分开：那个是"她自己收回了"。

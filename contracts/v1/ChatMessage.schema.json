@@ -426,6 +426,18 @@
       "title": "Schema Version",
       "type": "string"
     },
+    "sender_avatar_url": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Sender Avatar Url"
+    },
     "sender_id": {
       "anyOf": [
         {

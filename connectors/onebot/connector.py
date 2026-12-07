@@ -1552,6 +1552,9 @@ class OneBotV11Connector(ChannelConnector):
             sender_name=sender_name,
             sender_nickname=sender_nickname,
             sender_role=_group_role(sender) if is_group and isinstance(sender, dict) else None,
+            sender_is_anonymous=is_group and (
+                payload.get("sub_type") == "anonymous" or bool(payload.get("anonymous"))
+            ),
             window_ref=window_ref_for(
                 is_group=is_group,
                 target_id=group_id if is_group else user_id,
@@ -1683,7 +1686,7 @@ class OneBotV11Connector(ChannelConnector):
         sender = payload.get("sender")
         sender = sender if isinstance(sender, dict) else {}
         lookup_sender = (
-            sender_id.isascii() and sender_id.isdigit()
+            not envelope.sender_is_anonymous and sender_id.isascii() and sender_id.isdigit()
             and ("card" not in sender or not envelope.sender_nickname or not envelope.sender_role)
         )
         updates: dict = {}

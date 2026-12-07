@@ -10,6 +10,7 @@ import { ChatContextMenu, type ContextMenuItem } from './chat/ChatContextMenu';
 import { QuoteBlock, parseQuotedMessageText, type QuoteReference } from './chat/QuoteBlock';
 import { AlertIcon, CheckIcon, PinIcon, RefreshIcon, StopIcon } from './Icons';
 import { PROMPT_DRAWER_ID, PROMPT_ENTRY_LABEL } from './PromptDrawer';
+import { PlatformAvatar } from './PlatformAvatar';
 import { RecallCard, RecallUnavailableCard } from './RecallCard';
 import { VoicePlayer, type VoiceMessageView } from './VoicePlayer';
 import { bubbleText } from '../displayText';
@@ -311,7 +312,7 @@ export function buildDialogueRows(
      */
     const own = message.role === 'actor';
     const speaker = speakerLabel(message, variant);
-    const speakerKey = speaker ? `${speaker.name}|${speaker.id ?? ''}` : null;
+    const speakerKey = speaker ? `${speaker.name}|${speaker.id ?? ''}|${message.senderAvatarUrl ?? ''}` : null;
     const showSpeaker = speaker !== null && speakerKey !== previousSpeaker;
     rows.push({ message, own, inbound: speaker !== null, speaker, showSpeaker, silence: null });
     previousSpeaker = speakerKey;
@@ -942,6 +943,7 @@ function sameSenderGroup(prev: DialogueRow | null, curr: DialogueRow): boolean {
   if (!prev || prev.message.system || curr.message.system) return false;
   if (prev.message.role !== curr.message.role) return false;
   if (curr.message.role === 'actor') return true;
+  if ((prev.message.senderAvatarUrl ?? null) !== (curr.message.senderAvatarUrl ?? null)) return false;
   if (prev.speaker || curr.speaker) {
     return (
       prev.speaker?.name === curr.speaker?.name &&
@@ -1471,20 +1473,16 @@ export function MessageList({
                   <div className="message__avatar" role="img" aria-label={actorName} title={actorName}>
                     <span />
                   </div>
-                ) : row.inbound ? (
-                  // 群成员头像用名字首字 + 稳定色号：不同人一眼能分开，
-                  // 但不用颜色表示身份（同名不同人靠下面的号码区分）。
+                ) : (
                   <span
                     className="message__avatar message__avatar--member"
-                    data-tone={avatarTone(row.speaker?.name ?? message.key)}
+                    data-tone={avatarTone(message.senderId ?? row.speaker?.name ?? message.key)}
                     aria-hidden="true"
                   >
-                    {avatarInitial(row.speaker?.name)}
-                  </span>
-                ) : (
-                  // 渠道私聊里对方没有群名片：给一个中性头像，别让整行只剩气泡。
-                  <span className="message__avatar message__avatar--member" data-tone={avatarTone(message.key)} aria-hidden="true">
-                    ·
+                    <PlatformAvatar
+                      url={message.senderAvatarUrl}
+                      fallback={avatarInitial(row.speaker?.name ?? message.senderName)}
+                    />
                   </span>
                 )}
                 <div className="message__body">

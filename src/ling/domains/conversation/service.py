@@ -29,6 +29,7 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from ling.api.errors import LingError, not_found
 from ling.contracts.v1 import (
@@ -53,7 +54,6 @@ from ling.infra.models import (
     IdempotencyKey,
     MediaEvidenceRow,
     Message,
-    MessageAttachment as AttachmentRow,
     MessageReaction,
     Operation,
     Subject,
@@ -61,6 +61,14 @@ from ling.infra.models import (
     Window,
     WindowContext,
     utcnow,
+)
+from ling.infra.models import (
+    MessageAttachment as AttachmentRow,
+)
+from ling.infra.platform_messages import (
+    ONEBOT_ANONYMOUS_SENDER,
+    ONEBOT_ANONYMOUS_SENDER_IDS,
+    ONEBOT_VIEW_SOURCE_SCOPE,
 )
 from ling.infra.platform_messages import PLATFORM_MESSAGE_ID_SCOPE as PLATFORM_MESSAGE_ID_SCOPE
 from ling.infra.security import new_id
@@ -223,6 +231,20 @@ def split_window_ref(ref: str) -> tuple[str, str, str] | None:
     return instance, kind, target
 
 
+def _onebot_native_id(value: str | None) -> bool:
+    return bool(value and len(value) <= 32 and value.isascii() and value.isdecimal() and value.strip("0"))
+
+
+def _qq_avatar_url(kind: str, native_id: str | None) -> str | None:
+    if not _onebot_native_id(native_id):
+        return None
+    if kind == "group":
+        return f"https://p.qlogo.cn/gh/{native_id}/{native_id}/0/"
+    if kind == "private":
+        return f"https://q1.qlogo.cn/g?b=qq&nk={native_id}&s=100"
+    return None
+
+
 def window_target(window: Window) -> tuple[str, str, str | None]:
     """从平台引用解析渠道、会话类型和平台对端 ID。"""
     channel = str(getattr(window, "channel", "") or "web")
@@ -289,6 +311,7 @@ class MessageView:
     sender_name: str | None = None
     # 发言人的平台账号（QQ 号）；解析不到时由调用方退回 subject id。
     sender_id: str | None = None
+    sender_avatar_url: str | None = None
     # 这条消息在平台上被撤回了（非空 = 撤回时刻）。
     #
     # 界面上据此标"已撤回"；模型上下文里分两种（见 `messages_for_prompt`）：
@@ -342,6 +365,7 @@ class MessageView:
             handled_reason=self.handled_reason,
             sender_name=self.sender_name,
             sender_id=self.sender_id,
+            sender_avatar_url=self.sender_avatar_url,
             retracted_at=self.retracted_at,
             recalled_at=self.recalled_at,
             recall_state=self.recall_state,
@@ -919,6 +943,9 @@ class ConversationService:
         群成员状态取自窗口，好友状态由调用方从平台读取。
         """
         channel, _kind, peer_id = window_target(window)
+        # Titles can be edited. Only a durable protocol target is avatar evidence.
+        onebot_ref = split_window_ref(window.connector_window_ref or "") if channel == "onebot" else None
+        avatar_url = _qq_avatar_url(*onebot_ref[1:]) if onebot_ref else None
         reason = window.contact_unavailable_reason or contact_unavailable
         fallback_time = window.last_message_at
         last_message_at = (
@@ -940,6 +967,7 @@ class ConversationService:
             display_name=window.display_name_override or display_name,
             channel=channel,
             peer_id=peer_id,
+            avatar_url=avatar_url,
             group_reply_max_parts=window.group_reply_max_parts,
             pinned=getattr(window, "pinned_at", None) is not None,
             familiarity=familiarity,
@@ -1571,9 +1599,23 @@ class ConversationService:
         if not rows:
             return []
         reply_targets = await self._load_reply_targets(window_id, rows)
-        names, accounts = await self._sender_labels(
-            window_id, [*rows, *reply_targets.values()]
-        )
+        senders = [*rows, *reply_targets.values()]
+        window = await self._session.get(Window, window_id)
+        names, accounts = await self._sender_labels(window_id, senders)
+        private_peer, group_senders = await self._qq_message_senders(window, senders)
+
+        def sender_name(row: Message) -> str | None:
+            if group_senders.get(row.id) == ONEBOT_ANONYMOUS_SENDER:
+                return "匿名群友"
+            return names.get(row.sender_subject_id or "")
+
+        def sender_id(row: Message) -> str | None:
+            native_id = group_senders.get(row.id)
+            if native_id == ONEBOT_ANONYMOUS_SENDER:
+                return None
+            if row.role == "user" and private_peer is not None:
+                return private_peer
+            return native_id or accounts.get(row.sender_subject_id or "") or row.sender_subject_id
         attachments_by_msg = await self._load_attachments(window_id, rows)
         reactions_by_msg = await self._load_reactions(
             window_id, [r.id for r in rows], viewer_subject_id=viewer_subject_id
@@ -1600,9 +1642,7 @@ class ConversationService:
             )
             reply_previews[target_id] = ReplyPreview(
                 message_id=target.id,
-                sender_name=names.get(target.sender_subject_id or "")
-                if target.sender_subject_id
-                else None,
+                sender_name=sender_name(target),
                 role=role,
                 excerpt=excerpt,
                 recalled=recalled,
@@ -1611,16 +1651,51 @@ class ConversationService:
         return [
             self._to_view(
                 r,
-                sender_name=names.get(r.sender_subject_id or ""),
-                # 账号解析不到就用 subject id 兜底：前端要的是"同一个人
-                # 始终同一个值"，具体是 QQ 号还是 subj_xxx 都能分组。
-                sender_id=accounts.get(r.sender_subject_id or "") or r.sender_subject_id,
+                sender_name=sender_name(r),
+                sender_id=sender_id(r),
+                sender_avatar_url=_qq_avatar_url("private", private_peer or group_senders.get(r.id))
+                if r.role == "user" else None,
                 reply_preview=reply_previews.get(r.reply_to_message_id or ""),
                 attachments=attachments_by_msg.get(r.id, ()),
                 reactions=reactions_by_msg.get(r.id, ()),
             )
             for r in rows
         ]
+
+    async def _qq_message_senders(
+        self, window: Window | None, rows: Sequence[Message],
+    ) -> tuple[str | None, dict[str, str]]:
+        """Read the peer of a private chat, or the speaker proved for each group message."""
+        if window is None or window.channel != "onebot":
+            return None, {}
+        reference = split_window_ref(window.platform_reference)
+        if not reference:
+            return None, {}
+        if reference[1] == "private" and window.connector_window_ref:
+            return reference[2] if _onebot_native_id(reference[2]) else None, {}
+        inbound_ids = {r.id for r in rows if r.role == "user"}
+        if reference[1] != "group" or not inbound_ids:
+            return None, {}
+        mapped = aliased(IdempotencyKey)
+        sources = await self._session.execute(
+            select(IdempotencyKey.key, IdempotencyKey.result_ref, mapped.result_ref)
+            .join(mapped, and_(mapped.key == IdempotencyKey.key, mapped.scope == PLATFORM_MESSAGE_ID_SCOPE))
+            .where(IdempotencyKey.key.in_(inbound_ids), IdempotencyKey.scope == ONEBOT_VIEW_SOURCE_SCOPE)
+        )
+        senders: dict[str, str] = {}
+        for row_id, proof, platform_id in sources:
+            origin = (proof or "").split(":", 4)
+            if len(origin) < 4 or origin[1] != platform_id:
+                continue
+            receiver, _, _, sender = origin[:4]
+            if sender in ONEBOT_ANONYMOUS_SENDER_IDS:
+                senders[row_id] = ONEBOT_ANONYMOUS_SENDER
+            elif (
+                _onebot_native_id(receiver) and _onebot_native_id(sender) and sender != receiver
+                and (window.platform_account_ref is None or window.platform_account_ref == receiver)
+            ):
+                senders[row_id] = sender
+        return None, senders
 
     async def _load_reply_targets(
         self, window_id: str, rows: Sequence[Message]
@@ -1998,7 +2073,7 @@ class ConversationService:
 
         ## 账号：只在与"实例内唯一"时使用
 
-        ``messages`` 表只存 subject_id，不存 QQ 号（不为此加列）。这里按
+        老消息通常只存 subject_id；这不是逐条发信账号的证据。这里按
         窗口所属实例回查 ``actor_accounts``：
         同一个人在这个实例下**只有一个有效账号**时用它，否则退回 subject id。
         一个 subject 绑了两个 QQ 号时，历史消息到底是哪个号发的已经无从判断，
@@ -2021,9 +2096,8 @@ class ConversationService:
 
         accounts: dict[str, str] = {}
         window = await self._session.get(Window, window_id)
-        parts = split_window_ref(str(getattr(window, "title", "") or "")) if window else None
-        # web 窗口（以及 title 已被改名的窗口）没有平台实例，无从回查账号；
-        # 那时 sender_id 就是 subject id，对前端足够。
+        parts = split_window_ref(window.platform_reference) if window and window.channel != "web" else None
+        # 优先使用独立的平台引用。旧窗口尚未保存该字段时才回退到旧键。
         if parts is not None:
             instance = parts[0]
             account_rows = (
@@ -2226,6 +2300,7 @@ class ConversationService:
         *,
         sender_name: str | None = None,
         sender_id: str | None = None,
+        sender_avatar_url: str | None = None,
         reply_preview: ReplyPreview | None = None,
         attachments: tuple[MessageAttachment, ...] = (),
         reactions: tuple[MessageReactionSummary, ...] = (),
@@ -2252,6 +2327,7 @@ class ConversationService:
             sender_subject_id=row.sender_subject_id,
             sender_name=sender_name,
             sender_id=sender_id,
+            sender_avatar_url=sender_avatar_url,
             retracted_at=row.retracted_at,
             retracted_after_seen=row.retracted_after_seen,
             recalled_at=getattr(row, "recalled_at", None),

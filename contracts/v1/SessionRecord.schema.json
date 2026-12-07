@@ -26,6 +26,18 @@
       "title": "Archived",
       "type": "boolean"
     },
+    "avatar_url": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Avatar Url"
+    },
     "channel": {
       "default": "web",
       "title": "Channel",

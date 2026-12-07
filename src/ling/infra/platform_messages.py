@@ -6,6 +6,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ling.infra.models import IdempotencyKey, Message
 
 PLATFORM_MESSAGE_ID_SCOPE = "platform_msgid"
+ONEBOT_VIEW_SOURCE_SCOPE = "onebot_view_source"
+ONEBOT_ANONYMOUS_SENDER = "-"
+# Older OneBot implementations used this number as the group-anonymous placeholder.
+ONEBOT_ANONYMOUS_SENDER_IDS = frozenset({ONEBOT_ANONYMOUS_SENDER, "80000000"})
 
 
 async def platform_message_retracted(

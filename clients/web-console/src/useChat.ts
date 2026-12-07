@@ -207,6 +207,7 @@ export interface UiMessage {
   senderName: string | null;
   /** 发言人的平台号码（QQ 号）。界面上和名字分两行，不挤成 `@号码 名字`。 */
   senderId: string | null;
+  senderAvatarUrl?: string | null;
   /**
    * 这条消息已被撤回的时刻（`null` = 没撤）。
    *
@@ -289,6 +290,7 @@ function buildServerMessage(message: ChatMessage): UiMessage {
         : null,
     senderName: optionalText(message.sender_name),
     senderId: optionalText(message.sender_id),
+    senderAvatarUrl: optionalText(message.sender_avatar_url),
     // 她自己撤回优先：`recalled_at` 非空说明这条是她的发言被收回，
     // 此时 `retracted_at` 不该覆盖它（那是"对方撤回"，语义不同）。
     recalledAt: optionalText(message.recalled_at) ?? optionalText(message.retracted_at),
@@ -1391,6 +1393,7 @@ export function useChat(
                 errorCode: null,
                 senderName: optionalText(data.user_message.sender_name),
                 senderId: optionalText(data.user_message.sender_id),
+                senderAvatarUrl: optionalText(data.user_message.sender_avatar_url),
                 ...(typeof data.user_message.text === 'string' && data.user_message.text
                   ? { text: data.user_message.text }
                   : {}),
