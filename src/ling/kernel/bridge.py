@@ -2291,7 +2291,8 @@ class InboundBridge:
                 raise ValueError("平台入站实例身份与连接器协议不匹配")
             await self._ensure_connector_instance(scope, instance_id)
             from ling.domains.conversation.platform_window import (
-                platform_window_identity, resolve_platform_window,
+                platform_window_identity,
+                resolve_platform_window,
             )
 
             account = str(envelope.receiver_account_ref or "")

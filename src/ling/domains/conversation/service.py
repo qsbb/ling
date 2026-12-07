@@ -1743,11 +1743,12 @@ class ConversationService:
             item: dict[str, Any] = {"kind": "face" if face_id else kind, "evidence_id": record.evidence_id,
                                     "face_id": face_id, "label": record.display_name,
                                     "platform": True, "segment_type": ref.get("segment_type")}
-            if kind in ("image", "sticker") and not face_id:
-                if ref.get("media_ref") or ref.get("url") or record.evidence_id:
-                    item["preview_url"] = (
-                        f"/v1/sessions/{window_id}/messages/{record.message_id}/attachments/{record.id}/preview"
-                    )
+            if kind in ("image", "sticker") and not face_id and (
+                ref.get("media_ref") or ref.get("url") or record.evidence_id
+            ):
+                item["preview_url"] = (
+                    f"/v1/sessions/{window_id}/messages/{record.message_id}/attachments/{record.id}/preview"
+                )
             stored.setdefault(record.message_id, []).append(item)
         raw_by_msg = {}
         evidence_ids: set[str] = set()

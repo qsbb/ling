@@ -7,7 +7,12 @@ from ling.domains.conversation.service import ConversationService
 from ling.infra.db import session_scope
 from ling.infra.models import Message, MessageAttachment
 from tests.integration.test_onebot_loop import (
-    CFG, GROUP, FakeOneBot, _bind, _event_body, _install, _post,
+    GROUP,
+    FakeOneBot,
+    _bind,
+    _event_body,
+    _install,
+    _post,
 )
 
 pytestmark = pytest.mark.w0_web

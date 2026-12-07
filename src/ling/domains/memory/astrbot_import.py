@@ -33,7 +33,6 @@ from ling.infra.models import (
     MemoryEntityRow,
     MemoryImportForgetMarker,
     MemoryRow,
-    Window,
 )
 from ling.infra.security import new_id
 
