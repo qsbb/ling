@@ -768,8 +768,11 @@ async def test_pending_purge_hides_private_knowledge_from_prompt_tool_and_list(
 
 @pytest.mark.parametrize("same_window", [True, False])
 async def test_web_memory_source_is_bound_to_visible_history(
-    logged_in: TestEnv, endpoint: _ToolEndpoint, same_window: bool,
+    logged_in: TestEnv, endpoint: _ToolEndpoint, same_window: bool, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # This tests source visibility *after* retrieval, not the live latency fallback.
+    # The budget-breaker test separately verifies that a slow recall is omitted.
+    monkeypatch.setenv("LING_RECALL_TIMEOUT_SECONDS", "30")
     await _bind_model(logged_in, enabled=True)
     endpoint.tool_name = MEMORY_SOURCE_TOOL_ID
     endpoint.arguments = {"ref": "m1"}
