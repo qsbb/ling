@@ -669,3 +669,17 @@ async def get_message_attachment_preview(
     return Response(content=data, media_type=mime, headers={
         "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
     })
+
+
+@router.get("/media/qq-faces/{face_id}", response_class=Response)
+async def get_qq_native_face(face_id: str, _auth: CurrentAuth) -> Response:
+    """Show original public QQ bitmap/APNG bytes without touching message state."""
+    from ling.domains.media.qq_face import qq_face_image
+
+    png = await qq_face_image(face_id)
+    if png is None:
+        raise not_found(_MEDIA_MISSING)
+    return Response(
+        content=png, media_type="image/png",
+        headers={"Cache-Control": "private, max-age=86400", "X-Content-Type-Options": "nosniff"},
+    )

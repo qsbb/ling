@@ -443,6 +443,21 @@
   max-width: 300px;
 }
 
+.message__attachment-face {
+  display: inline-flex;
+  align-items: center;
+  vertical-align: middle;
+  min-height: 24px;
+  font-size: 0.85em;
+}
+
+.message__attachment-face img {
+  display: block;
+  width: 24px;
+  height: 24px;
+  object-fit: contain;
+}
+
 .message__attachment-image-btn {
   appearance: none;
   padding: 0;
