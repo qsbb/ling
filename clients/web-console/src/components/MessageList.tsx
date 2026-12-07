@@ -510,6 +510,7 @@ const MEDIA_LABELS: Record<string, string> = {
   voice: '语音',
   video: '视频',
   file: '文件',
+  face: 'QQ 表情',
   '表情包': '表情包',
   '表情': '表情',
 };
@@ -714,6 +715,20 @@ function summarizeAttachments(attachments: MessageAttachment[]): string {
   return `[${MEDIA_LABELS[first.kind] ?? '附件'}]`;
 }
 
+function QQNativeFace({ id }: { id?: string | null }) {
+  const [broken, setBroken] = useState(false);
+  const label = id ? `QQ 表情 #${id}` : 'QQ 表情';
+  return (
+    <span className="message__attachment-face" data-kind="face" data-testid="message-attachment-face"
+      title={label}>
+      {id && /^(0|[1-9][0-9]{0,5})$/.test(id) && !broken ? (
+        <img width={24} height={24} src={`/v1/media/qq-faces/${id}`}
+          alt={label} loading="lazy" onError={() => setBroken(true)} />
+      ) : label}
+    </span>
+  );
+}
+
 function MessageAttachments({
   attachments,
   own,
@@ -740,10 +755,7 @@ function MessageAttachments({
         const key = `${att.evidence_id ?? att.sticker_id ?? att.face_id ?? att.kind}-${index}`;
         const url = cleanText(att.preview_url);
         const label = cleanText(att.label) ?? MEDIA_LABELS[att.kind] ?? '附件';
-        if (att.kind === 'face') {
-          return <span key={key} className="message__media" data-kind="face"
-            data-testid="message-attachment-face" title={`QQ 表情 ${att.face_id ?? ''}`}>☺ {label}</span>;
-        }
+        if (att.kind === 'face') return <QQNativeFace key={key} id={att.face_id} />;
         const isBroken = Boolean(broken[index]);
 
         if (att.kind === 'image' && url && !isBroken) {
@@ -1646,8 +1658,12 @@ export function MessageList({
                         {interleaved ? interleaved.map((part, index) => (
                           <Fragment key={index}>
                             {part ? <span className="message__text"><MediaTokens text={part} own={row.own} /></span> : null}
-                            {attachments[index] ? <MessageAttachments attachments={[attachments[index]!]}
-                              own={row.own} onPreviewImage={onPreviewImage} /> : null}
+                            {attachments[index]?.kind === 'face' ? (
+                              <QQNativeFace key={attachments[index]?.face_id} id={attachments[index]?.face_id} />
+                            ) : attachments[index] ? (
+                              <MessageAttachments attachments={[attachments[index]!]}
+                                own={row.own} onPreviewImage={onPreviewImage} />
+                            ) : null}
                           </Fragment>
                         )) : attachments.length > 0 ? (
                           <MessageAttachments
