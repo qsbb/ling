@@ -1,10 +1,88 @@
 /* -------------------------------------------------------------------------
-   会话侧栏：主行只读"名称 + 群/私聊 + 近期活动"，操作收进 ⋯ 菜单。
-
-   图七的问题：每条会话常驻改名/置顶/上移/下移四个图标，把标题挤成
-   一截省略号，而"这条是群还是私聊、多久没说话"反而读不到。这里把
-   操作降级成按需菜单，信息层回到主行。
+   会话侧栏：双行 IM 排版（头像 + 名称/徽标/时间 + 摘要/未读），
+   顶部搜索与渠道筛选胶囊，操作收进 ⋯ 菜单与右键菜单。
    ---------------------------------------------------------------------- */
+
+.sidebar__search {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.sidebar__search-input {
+  width: 100%;
+  min-width: 0;
+  padding: 7px 30px 7px 11px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--paper-raised);
+  color: var(--ink);
+  font-size: 12.5px;
+  line-height: 1.4;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.sidebar__search-input::placeholder {
+  color: var(--ink-faint);
+}
+
+.sidebar__search-input:focus {
+  outline: none;
+  border-color: var(--accent);
+  background: var(--paper-elevated);
+}
+
+.sidebar__search-clear {
+  position: absolute;
+  right: 4px;
+  width: 24px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--ink-faint);
+  cursor: pointer;
+}
+
+.sidebar__search-clear:hover {
+  background: var(--paper-sunken);
+  color: var(--ink);
+}
+
+.sidebar__filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.sidebar__filter-pill {
+  flex: none;
+  padding: 4px 9px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink-soft);
+  font-size: 11.5px;
+  line-height: 1.3;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.sidebar__filter-pill:hover {
+  background: var(--paper-hover);
+  color: var(--ink);
+}
+
+.sidebar__filter-pill--active,
+.sidebar__filter-pill--active:hover {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--line));
+  color: var(--ink);
+  font-weight: 500;
+}
 
 .session {
   display: flex;
@@ -20,14 +98,9 @@
    处置是**整行降透明度**，但**仍然可点**：用户要能翻旧记录，像 QQ/微信
    那样"灰着还能点开看历史"。所以这里只动颜色，不动 pointer-events、
    不动 cursor、不隐藏条目——一条点不开的灰行看起来像 bug。
-
-   为什么用 opacity 而不是逐个属性改色：标题、时间、条数、徽标四个地方
-   各自有自己的颜色变量，逐个改要同步维护四份；整行降透明度只需要一处，
-   且天然保持它们之间的相对层次（标题仍比时间重）。
    ---------------------------------------------------------------------- */
 
-.session--unavailable .session__main,
-.session--unavailable .session__more {
+.session--unavailable .session__main {
   opacity: 0.42;
 }
 
@@ -51,9 +124,11 @@
 }
 
 .session__main {
-  display: grid;
-  gap: 3px;
-  padding: 8px 6px 8px 11px;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 6px 8px 9px;
   border: 0;
   background: transparent;
   text-align: left;
@@ -61,13 +136,57 @@
   cursor: pointer;
   border-radius: 11px;
   min-width: 0;
+  flex: 1 1 0;
+}
+
+/* 36px 圆角头像：暖纸低饱和色阶，网页会话用淡橄榄印记。 */
+.session__avatar {
+  width: 36px;
+  height: 36px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 10px;
+  font-family: var(--font-serif);
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1;
+  color: #fbf8f1;
+  background: #b6a992;
+  border: 1px solid transparent;
+  user-select: none;
+}
+
+.session__avatar[data-tone='1'] {
+  background: #a89a86;
+}
+
+.session__avatar[data-tone='2'] {
+  background: #9da58f;
+}
+
+.session__avatar[data-tone='3'] {
+  background: #b3a08c;
+}
+
+.session__avatar[data-avatar-kind='web'] {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 32%, var(--line));
+  color: var(--accent);
+}
+
+.session__body {
   flex: 1 1 auto;
+  min-width: 0;
+  display: grid;
+  gap: 3px;
 }
 
 .session__heading {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   min-width: 0;
 }
 
@@ -77,6 +196,7 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   font-size: 13.5px;
+  line-height: 1.3;
   color: var(--ink);
 }
 
@@ -88,7 +208,7 @@
 .session__pin-flag {
   display: inline-flex;
   color: var(--accent);
-  opacity: 0.8;
+  opacity: 0.85;
   flex: none;
 }
 
@@ -116,24 +236,56 @@
   background: rgba(246, 251, 244, 0.75);
 }
 
-/* 近期活动优先于条数：时间在左，条数是次要信息。 */
-.session__meta {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 11px;
-  color: var(--ink-faint);
-  min-width: 0;
-}
-
 .session__time {
+  margin-left: auto;
+  flex: none;
+  font-size: 10.5px;
+  color: var(--ink-faint);
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
 
-.session__count {
-  opacity: 0.75;
+/* 第二行：左摘要/条数，右未读计数。 */
+.session__meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--ink-faint);
+  min-width: 0;
+}
+
+.session__preview {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
+  color: var(--ink-faint);
+}
+
+.session__count {
+  opacity: 0.8;
+  white-space: nowrap;
+}
+
+.session__unread {
+  flex: none;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-variant-numeric: tabular-nums;
 }
 
 .session__more {
@@ -141,7 +293,7 @@
   flex: none;
   width: 26px;
   height: 26px;
-  margin-right: 5px;
+  margin-right: 4px;
   border-radius: 7px;
   border: 1px solid transparent;
   background: transparent;
@@ -158,13 +310,20 @@
   opacity: 1;
 }
 
+.session--unavailable:hover .session__more,
+.session--unavailable:focus-within .session__more,
+.session--unavailable.session--active .session__more,
+.session--unavailable.session--menu-open .session__more {
+  opacity: 0.62;
+}
+
 .session__more:hover {
-  background: rgba(255, 255, 255, 0.8);
+  background: var(--paper-raised);
   color: var(--ink);
 }
 
 .session__more[aria-expanded='true'] {
-  background: rgba(255, 255, 255, 0.9);
+  background: var(--paper-elevated);
   border-color: var(--line);
   color: var(--ink);
 }
@@ -212,16 +371,50 @@
   color: var(--accent);
 }
 
+.session__menu-item--danger {
+  color: var(--danger);
+}
+
+.session__menu-item--danger:hover:not(:disabled) {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.session__archive-confirm {
+  flex: 1 0 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin: 2px 6px 8px 9px;
+  padding: 9px 10px;
+  border: 1px solid color-mix(in srgb, var(--danger) 30%, var(--line));
+  border-radius: 10px;
+  background: var(--danger-soft);
+  font-size: 12px;
+  color: var(--ink);
+}
+
+.session__archive-confirm-text {
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.session__archive-confirm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
 /* 会话信息：默认收起，展开后是两列事实，不挤标题。 */
 .session__detail {
-  flex-basis: 100%;
+  flex: 1 0 100%;
   display: grid;
   gap: 3px;
   margin: 2px 6px 8px 11px;
   padding: 8px 10px;
   border: 1px solid var(--line);
   border-radius: 9px;
-  background: rgba(255, 255, 255, 0.6);
+  background: var(--paper-raised);
   font-size: 11px;
 }
 
@@ -267,7 +460,8 @@
   padding: 6px 8px;
   border: 1px solid var(--line-strong);
   border-radius: 8px;
-  background: #fffdf8;
+  background: var(--paper-elevated);
+  color: var(--ink);
   font-size: 13px;
 }
 
@@ -279,6 +473,24 @@
     min-height: 44px;
   }
 
+  .sidebar__search-input {
+    min-height: 44px;
+    padding: 9px 44px 9px 12px;
+    font-size: 14px;
+  }
+
+  .sidebar__search-clear {
+    width: 44px;
+    height: 44px;
+    right: 0;
+  }
+
+  .sidebar__filter-pill {
+    min-height: 44px;
+    padding: 8px 14px;
+    font-size: 13px;
+  }
+
   .session__more {
     opacity: 1;
     width: 44px;
@@ -287,19 +499,30 @@
     min-height: 44px;
   }
 
+  .session--unavailable .session__more {
+    opacity: 0.62;
+  }
+
   .session__menu-item {
     min-height: 44px;
     padding: 10px 12px;
     font-size: 13.5px;
   }
 
+  .session__archive-confirm .button {
+    min-height: 44px;
+    padding: 8px 14px;
+  }
+
   .session__main {
-    min-height: 48px;
+    min-height: 54px;
     padding: 9px 4px 9px 10px;
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .sidebar__search-input,
+  .sidebar__filter-pill,
   .session__more {
     transition: none;
   }
@@ -307,23 +530,92 @@
 
 /* ----------------------------------------------------- 夜间模式 Nocturne Atelier */
 
-:root[data-theme="dark"] .session__channel[data-kind='group'] {
+:root[data-theme='dark'] .sidebar__search-input {
+  background: var(--paper);
+  border-color: var(--line);
+  color: var(--ink);
+}
+
+:root[data-theme='dark'] .sidebar__search-input:focus {
+  border-color: var(--accent);
+  background: var(--paper-raised);
+}
+
+:root[data-theme='dark'] .sidebar__filter-pill {
+  border-color: var(--line);
+  color: var(--ink-soft);
+}
+
+:root[data-theme='dark'] .sidebar__filter-pill:hover {
+  background: var(--paper-hover);
+  color: var(--ink);
+}
+
+:root[data-theme='dark'] .sidebar__filter-pill--active,
+:root[data-theme='dark'] .sidebar__filter-pill--active:hover {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 48%, var(--line));
+  color: var(--ink);
+}
+
+:root[data-theme='dark'] .session__avatar {
+  color: #f6f2e8;
+  background: #6c6252;
+}
+
+:root[data-theme='dark'] .session__avatar[data-tone='1'] {
+  background: #5f584d;
+}
+
+:root[data-theme='dark'] .session__avatar[data-tone='2'] {
+  background: #5c6652;
+}
+
+:root[data-theme='dark'] .session__avatar[data-tone='3'] {
+  background: #6d5d50;
+}
+
+:root[data-theme='dark'] .session__avatar[data-avatar-kind='web'] {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 44%, var(--line));
+  color: var(--accent);
+}
+
+:root[data-theme='dark'] .session__channel[data-kind='group'] {
   color: #e0bf78;
   border-color: rgba(224, 191, 120, 0.34);
   background: rgba(224, 191, 120, 0.1);
 }
 
-:root[data-theme="dark"] .session__channel[data-kind='private'] {
+:root[data-theme='dark'] .session__channel[data-kind='private'] {
   color: #b7cca3;
   border-color: rgba(149, 173, 126, 0.34);
   background: rgba(149, 173, 126, 0.12);
 }
 
-:root[data-theme="dark"] .session__menu {
-  background: var(--paper-raised);
-  border-color: var(--line);
+:root[data-theme='dark'] .session__more:hover,
+:root[data-theme='dark'] .session__more[aria-expanded='true'] {
+  background: var(--paper-hover);
+  color: var(--ink);
 }
 
-:root[data-theme="dark"] .session__menu-item:hover {
-  background: rgba(255, 255, 255, 0.06);
+:root[data-theme='dark'] .session__menu {
+  background: var(--paper-raised);
+  border-color: var(--line-strong);
+  box-shadow: 0 14px 32px rgba(0, 0, 0, 0.45);
+}
+
+:root[data-theme='dark'] .session__menu-item:hover:not(:disabled) {
+  background: var(--paper-hover);
+  color: var(--ink);
+}
+
+:root[data-theme='dark'] .session__menu-item--danger:hover:not(:disabled) {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+:root[data-theme='dark'] .session__detail {
+  background: var(--paper-raised);
+  border-color: var(--line);
 }

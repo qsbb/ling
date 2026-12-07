@@ -46,6 +46,59 @@ export interface SessionRecord {
    * 旧服务端没有这个字段，所以可选。
    */
   contact_unavailable?: 'left' | 'kicked' | 'friend_deleted' | null;
+  /** Phase 2 服务端权威摘要与未读游标（旧服务端缺失时回退本地基线）。 */
+  last_message_preview?: string | null;
+  last_message_at?: string | null;
+  last_message_role?: 'user' | 'actor' | 'system' | null;
+  latest_sequence?: number;
+  last_read_sequence?: number | null;
+  unread_count?: number;
+}
+
+export interface ReplyPreview {
+  message_id: string;
+  sender_name?: string | null;
+  role: 'user' | 'actor' | 'system';
+  excerpt: string;
+  recalled?: boolean;
+}
+
+export interface MessageAttachment {
+  kind: 'image' | 'sticker' | 'voice' | 'video' | 'file';
+  evidence_id?: string | null;
+  sticker_id?: string | null;
+  preview_url?: string | null;
+  label?: string | null;
+  mime?: string | null;
+  description?: string | null;
+}
+
+export interface MessageReactionSummary {
+  emoji: string;
+  count: number;
+  reacted_by_me: boolean;
+}
+
+export interface SendTurnOptions {
+  replyToMessageId?: string | null;
+  attachmentEvidenceIds?: string[];
+  stickerId?: string | null;
+}
+
+export interface SearchMessagesResponse {
+  messages: ChatMessage[];
+  has_more: boolean;
+}
+
+export interface ToggleReactionResponse {
+  message_id: string;
+  reactions: MessageReactionSummary[];
+}
+
+export interface MarkReadResponse {
+  session_id: string;
+  last_read_sequence: number;
+  unread_count: number;
 }
 
 export interface ChatMessage {
@@ -90,6 +143,11 @@ export interface ChatMessage {
    * `uncertain` 是"没拿到回执"，界面不能说成功。
    */
   recall_state?: string | null;
+  /** Phase 2 结构化引用、附件与表情回应（旧服务端缺失时默认为空）。 */
+  reply_to_message_id?: string | null;
+  reply_preview?: ReplyPreview | null;
+  attachments?: MessageAttachment[];
+  reactions?: MessageReactionSummary[];
 }
 
 export interface TurnView {
@@ -1915,6 +1973,7 @@ export interface MediaUploadResponse {
   mime: string;
   bytes: number;
   note: string;
+  preview_url?: string | null;
 }
 
 

@@ -133,7 +133,7 @@ describe('refactor regression fixes', () => {
     fireEvent.change(input, { target: { value: 'hello' } });
     fireEvent.click(screen.getByLabelText('发送消息'));
 
-    expect(onSend).toHaveBeenCalledWith('hello');
+    expect(onSend).toHaveBeenCalledWith('hello', { attachmentEvidenceIds: ['ev-1'] });
     expect(screen.queryByTestId('composer-attached-hint')).toBeNull();
 
     // Re-attach on sess-1, then switch to sess-2

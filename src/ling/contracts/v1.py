@@ -889,6 +889,43 @@ class SessionRecord(StrictModel):
     # 收到新消息。三个取值见 :class:`ContactAvailability`——不合并成一个布尔，
     # 因为"我自己退的"和"被踢出来"在排障时是两件事。
     contact_unavailable: ContactAvailability | None = None
+    # 最近一条可见消息的摘要（<=80 字；已撤回时展示占位文案，不泄露原文）
+    last_message_preview: str | None = None
+    last_message_at: datetime | None = None
+    last_message_role: Literal["user", "actor", "system"] | None = None
+    latest_sequence: int = Field(default=0, ge=0)
+    last_read_sequence: int | None = None
+    unread_count: int = Field(default=0, ge=0)
+
+
+class ReplyPreview(StrictModel):
+    """被引用消息的紧凑预览（原消息已撤回时不泄露正文）。"""
+
+    message_id: IdStr
+    sender_name: str | None = None
+    role: Literal["user", "actor", "system"] = "user"
+    excerpt: str
+    recalled: bool = False
+
+
+class MessageAttachment(StrictModel):
+    """消息内的结构化附件展示项（图片/表情包/语音/视频/文件）。"""
+
+    kind: Literal["image", "sticker", "voice", "video", "file"]
+    evidence_id: str | None = None
+    sticker_id: str | None = None
+    preview_url: str | None = None
+    label: str | None = None
+    mime: str | None = None
+    description: str | None = None
+
+
+class MessageReactionSummary(StrictModel):
+    """单条消息上某个表情回应的聚合计数。"""
+
+    emoji: str = Field(min_length=1, max_length=16)
+    count: int = Field(ge=1)
+    reacted_by_me: bool = False
 
 
 class ChatMessage(StrictModel):
@@ -941,6 +978,11 @@ class ChatMessage(StrictModel):
     # `unsupported`）。**只有 `recalled` 等于"撤回了"**——`uncertain` 是
     # "没拿到回执，不确定"，不能显示成成功。
     recall_state: str | None = None
+    # 结构化引用回复与附件/表情回应（Phase 2 IM 能力，全可选向后兼容）
+    reply_to_message_id: str | None = None
+    reply_preview: ReplyPreview | None = None
+    attachments: list[MessageAttachment] = Field(default_factory=list)
+    reactions: list[MessageReactionSummary] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------- 出站附件

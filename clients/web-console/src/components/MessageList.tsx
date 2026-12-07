@@ -1,16 +1,20 @@
-import { useState } from 'react';
-import { formatClock, formatModelLabel } from '../format';
+import { Fragment, useEffect, useRef, useState } from 'react';
+import { copyPlainText } from '../clipboard';
+import { formatClock, formatDateTime, formatModelLabel } from '../format';
 import { retryLabel } from '../errors';
 import { usePersonaName } from '../personaName';
 import type { RecallProposalView } from '../recall';
 import type { LiveTurn, UiMessage } from '../useChat';
-import type { TurnView } from '../types';
+import type { MessageAttachment, TurnView } from '../types';
+import { ChatContextMenu, type ContextMenuItem } from './chat/ChatContextMenu';
+import { QuoteBlock, parseQuotedMessageText, type QuoteReference } from './chat/QuoteBlock';
 import { AlertIcon, CheckIcon, PinIcon, RefreshIcon, StopIcon } from './Icons';
 import { PROMPT_DRAWER_ID, PROMPT_ENTRY_LABEL } from './PromptDrawer';
 import { RecallCard, RecallUnavailableCard } from './RecallCard';
 import { VoicePlayer, type VoiceMessageView } from './VoicePlayer';
 import { bubbleText } from '../displayText';
 import { fetchOperatorSpeechText } from '../voiceMessages';
+import './message-list-im.css';
 
 export function OperatorSpeechText({ messageId }: { messageId: string }) {
   const [text, setText] = useState<string | null>(null);
@@ -83,7 +87,8 @@ export interface DialogueRow {
   silence: { text: string; run: number } | null;
 }
 
-interface MessageListProps {
+export interface MessageListProps {
+  receiveOnly?: boolean;
   messages: UiMessage[];
   activeTurn: TurnView | null;
   live: LiveTurn | null;
@@ -136,6 +141,81 @@ interface MessageListProps {
   onVoicePlayed?: (messageId: string, info: { positionMs?: number; completed?: boolean }) => void;
   /** 签名 URL 过期后重取地址。不传则过期时直接报错。 */
   onRefreshVoiceUrl?: (messageId: string) => Promise<string | null>;
+  /** 消息密度：舒适（默认）或紧凑。 */
+  density?: 'comfortable' | 'compact';
+  /** 点击「引用回复」时回调。 */
+  onReplyMessage?: (quote: QuoteReference) => void;
+  /** 点击气泡内引用块跳转原消息。 */
+  onJumpToMessage?: (messageId: string) => void;
+  /** 点击可预览图片时打开灯箱（预留给图片消息/缩略图预览）。 */
+  onPreviewImage?: (src: string, alt?: string) => void;
+  /** 是否处于多选模式。 */
+  selectionMode?: boolean;
+  /** 当前已选中的消息 key 集合。 */
+  selectedMessageKeys?: ReadonlySet<string>;
+  /** 从单条消息菜单进入多选模式并勾选该条。 */
+  onEnterSelectionMode?: (initialKey: string) => void;
+  /** 多选模式下切换某条消息的选中态。 */
+  onToggleSelectMessage?: (key: string) => void;
+  /** 点击或快捷切换某条消息的 emoji 回应（Phase 2）。 */
+  onToggleReaction?: (messageId: string, emoji: string) => void;
+}
+
+export const QUICK_REACTION_EMOJIS = ['👍', '❤️', '😂', '😮', '🙏'] as const;
+
+const TIME_DIVIDER_GAP_MS = 5 * 60 * 1000;
+
+/**
+ * 判断两条消息之间是否需要插入居中时间分割线：
+ * - 第一条消息（`prevCreatedAt` 为空）：显示日期/时间头；
+ * - 跨本地自然日：始终插入；
+ * - 同日间隔 ≥ 5 分钟：插入。
+ */
+export function shouldShowTimeDivider(
+  prevCreatedAt: string | null | undefined,
+  currCreatedAt: string | null | undefined,
+): boolean {
+  if (!currCreatedAt) return false;
+  const curr = new Date(currCreatedAt);
+  if (Number.isNaN(curr.getTime())) return false;
+  if (!prevCreatedAt) return true;
+  const prev = new Date(prevCreatedAt);
+  if (Number.isNaN(prev.getTime())) return true;
+  const differentDay =
+    prev.getFullYear() !== curr.getFullYear() ||
+    prev.getMonth() !== curr.getMonth() ||
+    prev.getDate() !== curr.getDate();
+  if (differentDay) return true;
+  return Math.abs(curr.getTime() - prev.getTime()) >= TIME_DIVIDER_GAP_MS;
+}
+
+/** 格式化消息时间分割线文案（今天 HH:mm / 昨天 HH:mm / MM-DD HH:mm）。 */
+export function formatDividerTime(
+  iso: string | null | undefined,
+  now: Date = new Date(),
+): string {
+  if (!iso) return '';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  const pad2 = (value: number) => String(value).padStart(2, '0');
+  const hhmm = `${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+  const isSameDay = (a: Date, b: Date) =>
+    a.getFullYear() === b.getFullYear() &&
+    a.getMonth() === b.getMonth() &&
+    a.getDate() === b.getDate();
+  if (isSameDay(date, now)) {
+    return `今天 ${hhmm}`;
+  }
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  if (isSameDay(date, yesterday)) {
+    return `昨天 ${hhmm}`;
+  }
+  const mmdd = `${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+  if (date.getFullYear() !== now.getFullYear()) {
+    return `${date.getFullYear()}-${mmdd} ${hhmm}`;
+  }
+  return `${mmdd} ${hhmm}`;
 }
 
 /**
@@ -434,12 +514,114 @@ const MEDIA_LABELS: Record<string, string> = {
   '表情': '表情',
 };
 
+function MediaKindIcon({ kind }: { kind: string }) {
+  const props = {
+    width: 14,
+    height: 14,
+    viewBox: '0 0 24 24',
+    fill: 'none',
+    stroke: 'currentColor',
+    strokeWidth: 1.75,
+    strokeLinecap: 'round' as const,
+    strokeLinejoin: 'round' as const,
+    'aria-hidden': true,
+    focusable: false,
+  };
+  switch (kind) {
+    case 'image':
+      return (
+        <svg {...props}>
+          <rect x="3.5" y="4.5" width="17" height="15" rx="2.5" />
+          <circle cx="9" cy="9.5" r="1.4" />
+          <path d="m4.5 16.5 4.5-4.5 3.5 3.5 2.5-2.5 4.5 3.5" />
+        </svg>
+      );
+    case 'voice':
+      return (
+        <svg {...props}>
+          <rect x="9" y="3.5" width="6" height="10.5" rx="3" />
+          <path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v2.5" />
+        </svg>
+      );
+    case 'video':
+      return (
+        <svg {...props}>
+          <rect x="3.5" y="5" width="17" height="14" rx="2.5" />
+          <path d="m10 9.2 5.2 2.8L10 14.8Z" fill="currentColor" stroke="none" />
+        </svg>
+      );
+    case 'file':
+      return (
+        <svg {...props}>
+          <path d="M6 3.5h8l4 4v13H6Z" />
+          <path d="M14 3.5V7.5h4" />
+          <path d="M9 12h6M9 15.5h4.5" />
+        </svg>
+      );
+    default:
+      return (
+        <svg {...props}>
+          <circle cx="12" cy="12" r="8.5" />
+          <circle cx="9.2" cy="10" r="0.9" fill="currentColor" stroke="none" />
+          <circle cx="14.8" cy="10" r="0.9" fill="currentColor" stroke="none" />
+          <path d="M8.8 14.5c.8 1.2 1.9 1.8 3.2 1.8s2.4-.6 3.2-1.8" />
+        </svg>
+      );
+  }
+}
+
+function QuickActionIcon({ kind }: { kind: 'copy' | 'reply' | 'select' | 'more' }) {
+  const props = {
+    width: 13,
+    height: 13,
+    viewBox: '0 0 24 24',
+    fill: 'none',
+    stroke: 'currentColor',
+    strokeWidth: 1.8,
+    strokeLinecap: 'round' as const,
+    strokeLinejoin: 'round' as const,
+    'aria-hidden': true,
+    focusable: false,
+  };
+  switch (kind) {
+    case 'copy':
+      return (
+        <svg {...props}>
+          <rect x="9" y="9" width="11" height="11" rx="2" />
+          <path d="M5 15H4.5A1.5 1.5 0 0 1 3 13.5v-9A1.5 1.5 0 0 1 4.5 3h9A1.5 1.5 0 0 1 15 4.5V5" />
+        </svg>
+      );
+    case 'reply':
+      return (
+        <svg {...props}>
+          <path d="M9 10 4 15l5 5" />
+          <path d="M4 15h10.5a5.5 5.5 0 0 0 5.5-5.5V6" />
+        </svg>
+      );
+    case 'select':
+      return (
+        <svg {...props}>
+          <rect x="4" y="4" width="16" height="16" rx="3" />
+          <path d="m8.5 12.2 2.3 2.3 4.8-5" />
+        </svg>
+      );
+    case 'more':
+      return (
+        <svg {...props}>
+          <circle cx="6" cy="12" r="1.4" fill="currentColor" stroke="none" />
+          <circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none" />
+          <circle cx="18" cy="12" r="1.4" fill="currentColor" stroke="none" />
+        </svg>
+      );
+  }
+}
+
 /**
  * 正文里的媒体占位（`[image]` / `[voice]` …）。
  *
  * 连接器把入站媒体的**位置**以方括号标记写进正文（`bridge._MEDIA_MARKERS`
  * 认的就是这一套），但没有任何字节或 URL 随消息契约下发——入站媒体按设计
- * 不落本地盘。所以这里**不画一张假图片**：画成"这里有一张图片"的可读块，
+ * 不落本地盘。所以这里**不画一张假图片**：画成"这里有一张图片"的结构化卡片，
  * 让版式、阅读顺序和"她看到的是占位"这件事都不被藏起来。
  */
 function MediaTokens({
@@ -467,8 +649,12 @@ function MediaTokens({
             data-testid="message-media"
             data-own={own ? 'true' : undefined}
           >
-            <span className="message__media-mark" aria-hidden="true" />
-            {MEDIA_LABELS[key] ?? '附件'}
+            <span className="message__media-icon" aria-hidden="true">
+              <MediaKindIcon kind={key} />
+            </span>
+            <span className="message__media-info">
+              <span className="message__media-label">{MEDIA_LABELS[key] ?? '附件'}</span>
+            </span>
           </span>
         );
       })}
@@ -476,14 +662,145 @@ function MediaTokens({
   );
 }
 
+function shouldHideFallbackBodyText(body: string, attachments: MessageAttachment[]): boolean {
+  if (attachments.length === 0) return false;
+  const trimmed = body.trim();
+  if (!trimmed) return true;
+  const hasStickerPreview = attachments.some((att) => att.kind === 'sticker' && Boolean(att.preview_url));
+  if (hasStickerPreview && /^(?:\[表情包(?::[^\]]*)?\]\s*)+$/.test(trimmed)) {
+    return true;
+  }
+  const hasImagePreview = attachments.some((att) => att.kind === 'image' && Boolean(att.preview_url));
+  if (hasImagePreview && /^(?:\[image\]\s*)+$/i.test(trimmed)) {
+    return true;
+  }
+  return false;
+}
+
+function summarizeAttachments(attachments: MessageAttachment[]): string {
+  const first = attachments[0];
+  if (!first) return '';
+  if (first.kind === 'sticker') {
+    return first.label ? `[表情包] ${first.label}` : '[表情包]';
+  }
+  if (first.kind === 'image') {
+    if (attachments.length > 1) return `[图片 ×${attachments.length}]`;
+    return first.label ? `[图片] ${first.label}` : '[图片]';
+  }
+  return `[${MEDIA_LABELS[first.kind] ?? '附件'}]`;
+}
+
+function MessageAttachments({
+  attachments,
+  own,
+  onPreviewImage,
+}: {
+  attachments: MessageAttachment[];
+  own: boolean;
+  onPreviewImage?: (src: string, alt?: string) => void;
+}) {
+  const [broken, setBroken] = useState<Record<number, boolean>>({});
+  if (attachments.length === 0) return null;
+
+  const imageCount = attachments.filter((att) => att.kind === 'image' && Boolean(att.preview_url)).length;
+  const containerClass = [
+    'message__attachments',
+    imageCount >= 2 ? 'message__attachments--multi' : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  return (
+    <div className={containerClass} data-testid="message-attachments">
+      {attachments.map((att, index) => {
+        const key = att.evidence_id ?? att.sticker_id ?? `${att.kind}-${index}`;
+        const url = cleanText(att.preview_url);
+        const label = cleanText(att.label) ?? MEDIA_LABELS[att.kind] ?? '附件';
+        const isBroken = Boolean(broken[index]);
+
+        if (att.kind === 'image' && url && !isBroken) {
+          return (
+            <button
+              key={key}
+              type="button"
+              className="message__attachment-image-btn"
+              aria-label={`预览图片：${label}`}
+              onClick={() => onPreviewImage?.(url, label)}
+            >
+              <img
+                src={url}
+                alt={label}
+                loading="lazy"
+                className="message__attachment-image"
+                data-testid="message-attachment-image"
+                onError={() => setBroken((prev) => ({ ...prev, [index]: true }))}
+              />
+            </button>
+          );
+        }
+
+        if (att.kind === 'sticker' && url && !isBroken) {
+          return (
+            <button
+              key={key}
+              type="button"
+              className="message__attachment-sticker-btn"
+              aria-label={`查看表情包：${label}`}
+              onClick={() => onPreviewImage?.(url, label)}
+            >
+              <img
+                src={url}
+                alt={label}
+                loading="lazy"
+                className="message__attachment-sticker"
+                data-testid="message-attachment-sticker"
+                onError={() => setBroken((prev) => ({ ...prev, [index]: true }))}
+              />
+            </button>
+          );
+        }
+
+        const fallbackHint = isBroken
+          ? att.kind === 'sticker'
+            ? '表情包暂不可预览'
+            : '图片暂不可预览'
+          : cleanText(att.description);
+
+        return (
+          <span
+            key={key}
+            className="message__media"
+            data-kind={att.kind}
+            data-testid={isBroken ? 'message-attachment-fallback' : 'message-media'}
+            data-own={own ? 'true' : undefined}
+          >
+            <span className="message__media-icon" aria-hidden="true">
+              <MediaKindIcon kind={att.kind} />
+            </span>
+            <span className="message__media-info">
+              <span className="message__media-label">{label}</span>
+              {fallbackHint ? <span className="message__media-hint">{fallbackHint}</span> : null}
+            </span>
+          </span>
+        );
+      })}
+    </div>
+  );
+}
+
+type PinStatus = 'idle' | 'pending' | 'saved' | 'failed';
+
 function MessagePinButton({
   message,
   onPinMessage,
+  pinState,
+  onPin,
 }: {
   message: UiMessage;
   onPinMessage?: (messageId: string) => Promise<unknown>;
+  pinState: PinStatus;
+  onPin: () => void;
 }) {
-  const [pinState, setPinState] = useState<'idle' | 'pending' | 'saved' | 'failed'>('idle');
   const pinnable = Boolean(onPinMessage && message.messageId && message.state === 'completed' && message.text.trim());
   if (!pinnable) return null;
 
@@ -494,16 +811,7 @@ function MessagePinButton({
         className={`message__pin${pinState === 'saved' ? ' message__pin--saved' : ''}`}
         data-testid="message-pin"
         disabled={pinState === 'pending' || pinState === 'saved'}
-        onClick={async () => {
-          if (!onPinMessage || !message.messageId) return;
-          setPinState('pending');
-          try {
-            await onPinMessage(message.messageId);
-            setPinState('saved');
-          } catch {
-            setPinState('failed');
-          }
-        }}
+        onClick={onPin}
       >
         {pinState === 'saved' ? <CheckIcon size={12} /> : <PinIcon size={12} />}
         <span>
@@ -590,7 +898,32 @@ function MessageDetails({
   );
 }
 
+function sameSenderGroup(prev: DialogueRow | null, curr: DialogueRow): boolean {
+  if (!prev || prev.message.system || curr.message.system) return false;
+  if (prev.message.role !== curr.message.role) return false;
+  if (curr.message.role === 'actor') return true;
+  if (prev.speaker || curr.speaker) {
+    return (
+      prev.speaker?.name === curr.speaker?.name &&
+      prev.speaker?.id === curr.speaker?.id
+    );
+  }
+  return (
+    cleanText(prev.message.senderId) === cleanText(curr.message.senderId) &&
+    cleanText(prev.message.senderName) === cleanText(curr.message.senderName)
+  );
+}
+
+function buildQuoteExcerpt(text: string): string {
+  const trimmed = text.trim();
+  if (!trimmed) return '（无内容）';
+  const firstLine = trimmed.split('\n')[0] ?? trimmed;
+  const compact = firstLine.replace(/\s+/g, ' ');
+  return compact.length > 80 ? `${compact.slice(0, 80)}…` : compact;
+}
+
 export function MessageList({
+  receiveOnly = false,
   messages,
   activeTurn,
   live,
@@ -618,10 +951,259 @@ export function MessageList({
   voices,
   onVoicePlayed,
   onRefreshVoiceUrl,
+  density = 'comfortable',
+  onReplyMessage,
+  onJumpToMessage,
+  onPreviewImage,
+  selectionMode = false,
+  selectedMessageKeys,
+  onEnterSelectionMode,
+  onToggleSelectMessage,
+  onToggleReaction,
 }: MessageListProps) {
   const liveTurnId = live?.turnId ?? null;
   const actorName = usePersonaName();
   const rows = buildDialogueRows(messages, variant);
+  const [pinStates, setPinStates] = useState<Record<string, PinStatus>>({});
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [contextMenu, setContextMenu] = useState<{
+    messageKey: string;
+    x: number;
+    y: number;
+    triggerEl: HTMLElement | null;
+  } | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+  const longPressTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      if (longPressTimerRef.current !== null) {
+        window.clearTimeout(longPressTimerRef.current);
+      }
+    };
+  }, []);
+
+  const clearLongPress = () => {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+  };
+
+  const handleCopyMessage = async (messageKey: string, text: string) => {
+    const clean = text.trim();
+    if (!clean) return;
+    const ok = await copyPlainText(clean);
+    if (!ok) return;
+    setCopiedKey(messageKey);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => {
+      setCopiedKey((prev) => (prev === messageKey ? null : prev));
+    }, 1800);
+  };
+
+  const handlePinMessage = async (message: UiMessage) => {
+    if (!onPinMessage || variant === 'group' || !message.messageId) return;
+    const current = pinStates[message.key] ?? 'idle';
+    if (current === 'pending' || current === 'saved') return;
+    setPinStates((prev) => ({ ...prev, [message.key]: 'pending' }));
+    try {
+      await onPinMessage(message.messageId);
+      setPinStates((prev) => ({ ...prev, [message.key]: 'saved' }));
+    } catch {
+      setPinStates((prev) => ({ ...prev, [message.key]: 'failed' }));
+    }
+  };
+
+  const resolveSenderName = (row: DialogueRow): string => {
+    if (row.own) return actorName;
+    if (row.speaker?.name) return row.speaker.name;
+    return cleanText(row.message.senderName) ?? (variant === 'web' ? '我' : '对方');
+  };
+
+  const getMessageDisplayParts = (message: UiMessage) => {
+    const raw = bubbleText(message.text);
+    const parsed = raw ? parseQuotedMessageText(raw) : { quote: null, body: '' };
+    const structured = message.replyPreview
+      ? {
+          messageId: message.replyPreview.message_id || null,
+          senderName:
+            cleanText(message.replyPreview.sender_name) ??
+            (message.replyPreview.role === 'actor'
+              ? actorName
+              : message.replyPreview.role === 'system'
+                ? '系统'
+                : '对方'),
+          excerpt: message.replyPreview.recalled
+            ? '原消息已撤回'
+            : message.replyPreview.excerpt.trim() || '（原消息）',
+        }
+      : null;
+    // Only legacy text-only messages own their embedded quote. A structured reply
+    // with no server preview must not revive an unavailable excerpt.
+    const quote = structured ?? (message.replyToMessageId ? null : parsed.quote);
+    const body = structured ? (parsed.quote ? parsed.body : raw) : parsed.body;
+    const attachments = message.attachments ?? [];
+    const hideFallbackBody = shouldHideFallbackBodyText(body, attachments);
+    const visibleBody = hideFallbackBody ? '' : body;
+    const copyable = (visibleBody || body || (message.replyToMessageId ? '' : raw)).trim();
+    return {
+      raw,
+      quote,
+      body,
+      visibleBody,
+      attachments,
+      copyable,
+    };
+  };
+
+  const triggerReply = (row: DialogueRow) => {
+    if (!onReplyMessage) return;
+    const { visibleBody, body, raw, attachments } = getMessageDisplayParts(row.message);
+    const source = visibleBody || body || raw || summarizeAttachments(attachments);
+    onReplyMessage({
+      messageId: row.message.messageId,
+      senderName: resolveSenderName(row),
+      excerpt: buildQuoteExcerpt(source),
+    });
+  };
+
+  const openMenuAt = (
+    messageKey: string,
+    x: number,
+    y: number,
+    triggerEl: HTMLElement | null,
+  ) => {
+    setContextMenu({ messageKey, x, y, triggerEl });
+  };
+
+  const activeMenuRow = contextMenu
+    ? rows.find((item) => item.message.key === contextMenu.messageKey && !item.message.system) ?? null
+    : null;
+
+  const activeMenuItems: ContextMenuItem[] = (() => {
+    if (!contextMenu || !activeMenuRow) return [];
+    const { message } = activeMenuRow;
+    const { copyable } = getMessageDisplayParts(message);
+    const items: ContextMenuItem[] = [];
+
+    if (copyable) {
+      items.push({
+        id: 'copy',
+        label: copiedKey === message.key ? '已复制正文' : '复制正文',
+        onSelect: () => {
+          void handleCopyMessage(message.key, copyable);
+        },
+      });
+    }
+
+    if (onReplyMessage) {
+      items.push({
+        id: 'reply',
+        label: '引用回复',
+        onSelect: () => triggerReply(activeMenuRow),
+      });
+    }
+
+    const pinnable = Boolean(
+      onPinMessage &&
+        variant !== 'group' &&
+        message.messageId &&
+        message.state === 'completed' &&
+        message.text.trim(),
+    );
+    if (pinnable) {
+      const status = pinStates[message.key] ?? 'idle';
+      items.push({
+        id: 'pin',
+        label:
+          status === 'saved'
+            ? '已固定到记忆库'
+            : status === 'pending'
+              ? '正在固定…'
+              : '记住这条',
+        disabled: status === 'saved' || status === 'pending',
+        onSelect: () => {
+          void handlePinMessage(message);
+        },
+      });
+    }
+
+    if (promptEnabled && message.role === 'actor' && onOpenPrompt) {
+      items.push({
+        id: 'prompt',
+        label: '查看这次视野',
+        onSelect: () => {
+          const trigger =
+            contextMenu.triggerEl ??
+            (typeof document !== 'undefined' ? document.body : null);
+          if (trigger) {
+            onOpenPrompt(message, trigger);
+          }
+        },
+      });
+    }
+
+    const canRetryActor =
+      message.role !== 'user' &&
+      message.turnId !== null &&
+      ((message.state === 'failed' && message.retriable) || message.state === 'stopped');
+    if (canRetryActor && message.turnId) {
+      const turnId = message.turnId;
+      items.push({
+        id: 'retry',
+        label: message.state === 'stopped' ? '继续这一轮' : retryLabel(message.state),
+        dividerBefore: items.length > 0,
+        onSelect: () => onRetry(turnId),
+      });
+    }
+
+    const canResendUser =
+      message.role === 'user' &&
+      (message.state === 'failed' || message.state === 'stopped') &&
+      message.local &&
+      message.clientTurnId !== null;
+    if (canResendUser) {
+      items.push({
+        id: 'resend',
+        label: '重新发送',
+        dividerBefore: items.length > 0,
+        onSelect: () => onResend(message),
+      });
+    }
+
+    if (onEnterSelectionMode && !selectionMode) {
+      items.push({
+        id: 'select',
+        label: '多选',
+        dividerBefore: items.length > 0,
+        onSelect: () => onEnterSelectionMode(message.key),
+      });
+    }
+
+    if (onToggleReaction && message.messageId) {
+      const targetMessageId = message.messageId;
+      QUICK_REACTION_EMOJIS.forEach((emoji, idx) => {
+        const reacted = Boolean(
+          message.reactions?.some((reaction) => reaction.emoji === emoji && reaction.reacted_by_me),
+        );
+        items.push({
+          id: `react-${idx}`,
+          label: reacted ? `取消回应 ${emoji}` : `回应 ${emoji}`,
+          dividerBefore: idx === 0 && items.length > 0,
+          onSelect: () => onToggleReaction(targetMessageId, emoji),
+        });
+      });
+    }
+
+    return items;
+  })();
+
   /*
    * 提议按 `message_id` 分桶：卡片挂在"她想撤的那条"下面。
    * 找不到对应消息的提议**不能丢**——那条消息可能已经滚出这一页（后端只给
@@ -682,282 +1264,591 @@ export function MessageList({
     );
   }
 
+  let prevNonSystemRow: DialogueRow | null = null;
+  let prevNonSystemCreatedAt: string | null = null;
+
+  const listClass = [
+    'messages__list',
+    density === 'compact' ? 'messages__list--compact' : '',
+    selectionMode ? 'messages__list--selecting' : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+
   return (
-    <ol className="messages__list" aria-live="polite">
-      {messages.length > 0 ? (
-        <HistoryEdge loading={loadingOlder} hasMore={hasMoreHistory} onLoad={onLoadOlder} />
-      ) : null}
-      {messages.length === 0 ? (
-        <li className="messages__empty">
-          <p className="messages__empty-title">开始一段对话</p>
-          <p className="messages__empty-text">发送第一句话，回复会逐段出现在这里。</p>
-        </li>
-      ) : null}
+    <>
+      <ol className={listClass} aria-live="polite">
+        {messages.length > 0 ? (
+          <HistoryEdge loading={loadingOlder} hasMore={hasMoreHistory} onLoad={onLoadOlder} />
+        ) : null}
+        {messages.length === 0 ? (
+          <li className="messages__empty">
+            <p className="messages__empty-title">{receiveOnly ? '暂无接收记录' : '开始一段对话'}</p>
+            <p className="messages__empty-text">{receiveOnly ? '收到的群消息会显示在这里。' : '发送第一句话，回复会逐段出现在这里。'}</p>
+          </li>
+        ) : null}
 
-      {rows.map((row) => {
-        const { message } = row;
-        if (message.system) {
-          return (
-            <li key={message.key} className="message message--system">
-              <p>{message.text}</p>
-            </li>
+        {rows.map((row) => {
+          const { message } = row;
+          if (message.system) {
+            return (
+              <li key={message.key} className="message message--system">
+                <p>{message.text}</p>
+              </li>
+            );
+          }
+
+          const showDivider = shouldShowTimeDivider(prevNonSystemCreatedAt, message.createdAt);
+          const dividerLabel = showDivider ? formatDividerTime(message.createdAt) : '';
+          const grouped = !showDivider && sameSenderGroup(prevNonSystemRow, row);
+          prevNonSystemRow = row;
+          prevNonSystemCreatedAt = message.createdAt;
+
+          const streaming = message.state === 'streaming' || message.state === 'pending';
+          const {
+            quote,
+            visibleBody: displayBodyText,
+            attachments,
+            copyable,
+          } = getMessageDisplayParts(message);
+          const reactions = message.reactions ?? [];
+          /*
+           * 失败且没有任何正文：气泡不画。错误卡片（下面）已经说清了失败原因
+           * 与可做的动作；再留一个空壳气泡，读者只会看到一块莫名其妙的色块。
+           * 有正文或附件时气泡照旧保留——那是失败前已经生成出来的部分，不该藏。
+           */
+          const emptyFailure =
+            message.state === 'failed' && !streaming && !message.text && attachments.length === 0;
+          const clock = formatClock(message.createdAt);
+          const exactTime = formatDateTime(message.createdAt) || clock;
+          const rowStatus = statusText(message, liveTurnId, variant);
+          const isSelected = Boolean(selectionMode && selectedMessageKeys?.has(message.key));
+          const menuOpenForRow = contextMenu?.messageKey === message.key;
+          const isStickerOnlyBubble =
+            attachments.length > 0 &&
+            attachments.every((att) => att.kind === 'sticker' && Boolean(att.preview_url)) &&
+            !displayBodyText &&
+            !quote &&
+            !message.recalledAt;
+
+          /*
+           * 行的左右只由"是谁说的"决定（与 `role` 一一对应）：
+           * - 她：`message--actor`（右对齐）+ `message--own`（她的气泡色）；
+           * - 别人：`message--user`（左对齐）+ `message--inbound`（对方的泡泡）。
+           *
+           * `message--actor` / `message--user` 这两个类以前就存在（选择器和测试
+           * 都在用），只是含义从"谁发起的请求"变成"谁说的话"——`data-role`
+           * 仍是权威且不变。
+           */
+          const isHighlighted = Boolean(
+            highlightMessageId && message.messageId === highlightMessageId,
           );
-        }
-        const streaming = message.state === 'streaming' || message.state === 'pending';
-        /*
-         * 失败且没有任何正文：气泡不画。错误卡片（下面）已经说清了失败原因
-         * 与可做的动作；再留一个空壳气泡，读者只会看到一块莫名其妙的色块。
-         * 有正文时气泡照旧保留——那是失败前已经生成出来的部分，不该藏。
-         */
-        const emptyFailure = message.state === 'failed' && !streaming && !message.text;
-        const clock = formatClock(message.createdAt);
-        const rowStatus = statusText(message, liveTurnId, variant);
-        /*
-         * 行的左右只由"是谁说的"决定（与 `role` 一一对应）：
-         * - 她：`message--actor`（右对齐）+ `message--own`（她的气泡色）；
-         * - 别人：`message--user`（左对齐）+ `message--inbound`（对方的泡泡）。
-         *
-         * `message--actor` / `message--user` 这两个类以前就存在（选择器和测试
-         * 都在用），只是含义从"谁发起的请求"变成"谁说的话"——`data-role`
-         * 仍是权威且不变。
-         */
-        const isHighlighted = Boolean(
-          highlightMessageId && message.messageId === highlightMessageId,
-        );
-        const rowClass = [
-          'message',
-          row.own ? 'message--actor message--own' : 'message--user message--inbound',
-          row.speaker && !row.showSpeaker ? 'message--continued' : '',
-          isHighlighted ? 'message--highlighted' : '',
-        ]
-          .filter(Boolean)
-          .join(' ');
-        return (
-          <li
-            key={message.key}
-            className={rowClass}
-            data-state={message.state}
-            data-role={message.role}
-            data-message-id={message.messageId ?? undefined}
-            data-highlighted={isHighlighted ? 'true' : undefined}
-            /*
-              服务端序号：分页/轮询的游标与顺序都以它为准，也是真实浏览器里
-              唯一能"按序号断言"的东西（本地未落库的消息没有序号）。
-            */
-            data-sequence={message.sequence ?? undefined}
-          >
-            {/*
-              头像与气泡**同侧**：她的话语在右，头像也在右（CSS 的
-              `row-reverse` 把它甩到气泡右边）；别人的头像在左。
-              DOM 顺序始终"头像 → 正文"，视觉左右只由 CSS 决定——
-              这样键盘/读屏的阅读顺序不因左右对调而颠倒。
-            */}
-            {row.own ? (
-              <div className="message__avatar" role="img" aria-label={actorName} title={actorName}>
-                <span />
-              </div>
-            ) : row.inbound ? (
-              // 群成员头像用名字首字 + 稳定色号：不同人一眼能分开，
-              // 但不用颜色表示身份（同名不同人靠下面的号码区分）。
-              <span
-                className="message__avatar message__avatar--member"
-                data-tone={avatarTone(row.speaker?.name ?? message.key)}
-                aria-hidden="true"
-              >
-                {avatarInitial(row.speaker?.name)}
-              </span>
-            ) : (
-              // 渠道私聊里对方没有群名片：给一个中性头像，别让整行只剩气泡。
-              <span className="message__avatar message__avatar--member" data-tone={avatarTone(message.key)} aria-hidden="true">
-                ·
-              </span>
-            )}
-            <div className="message__body">
-              {row.speaker && row.showSpeaker ? (
-                <div className="message__sender">
-                  <span className="message__sender-name" title={row.speaker.name}>
-                    {row.speaker.name}
-                  </span>
-                  {row.speaker.id ? (
-                    <span className="message__sender-id" title={row.speaker.id}>
-                      {row.speaker.id}
-                    </span>
-                  ) : null}
-                </div>
-              ) : null}
-              {emptyFailure ? null : (
-              <div
-                className={`message__bubble ${streaming ? 'message__bubble--streaming' : ''}${
-                  message.recalledAt ? ' message__bubble--recalled' : ''
-                }`}
-              >
-                {/*
-                  撤回后的气泡：正文仍然显示（用户可能正需要确认撤掉的是哪一句），
-                  但整体降权 + 一个「已撤回」徽标。**不能**把正文换成"已撤回"三个字
-                  ——那就等于替用户决定了"内容不重要"，而撤回恰恰是因为内容重要。
-                */}
-                {message.recalledAt ? (
-                  <span className="message__recalled" data-testid="message-recalled">
-                    {message.recalledByActor ? '她撤回了这条' : '对方撤回了一条消息'}
-                  </span>
-                ) : null}
-                {bubbleText(message.text) ? (
-                  <span className="message__text">
-                    <MediaTokens text={bubbleText(message.text)} own={row.own} />
-                  </span>
-                ) : streaming ? (
-                  <span className="message__typing" aria-label="正在生成">
-                    <i />
-                    <i />
-                    <i />
-                  </span>
-                ) : message.outputModality === 'voice' ? (
-                  <span className="message__empty">
-                    语音 · {message.speechState === 'ready' ? '已生成' :
-                      message.speechState === 'failed' ? '生成失败' :
-                      message.speechState === 'cancelled' ? '已取消' : '处理中'}
-                  </span>
-                ) : message.state === 'stopped' ? (
-                  <span className="message__empty">已停止，未生成内容</span>
-                ) : message.state === 'failed' ? (
-                  // 失败时正文本来就可能是空的，而下面紧跟着错误卡片。
-                  // 再写一句「（无内容）」等于同一件事说两遍，还把错误推远。
-                  null
-                ) : (
-                  <span className="message__empty">（无内容）</span>
-                )}
-                {streaming && message.text ? <span className="caret" aria-hidden="true" /> : null}
-              </div>
-              )}
-              {/*
-                语音消息（SP03）：`<audio>` 放不进气泡文本里——它是块级控件，
-                塞进 `message__text` 会让正文与播放器互相挤。所以挂在气泡**下面**，
-                与撤回卡片同一位置约定（"紧贴这条消息"）。
+          const rowClass = [
+            'message',
+            row.own ? 'message--actor message--own' : 'message--user message--inbound',
+            row.speaker && !row.showSpeaker ? 'message--continued' : '',
+            grouped ? 'message--grouped' : '',
+            isHighlighted ? 'message--highlighted' : '',
+            selectionMode ? 'message--selectable' : '',
+            isSelected ? 'message--selected' : '',
+            menuOpenForRow ? 'message--menu-open' : '',
+          ]
+            .filter(Boolean)
+            .join(' ');
 
-                只画她自己说的（`row.own`）：用户的语音属于入站媒体，另一套授权。
-              */}
-              {row.own && voiceFor(message.messageId) ? (
-                <VoicePlayer
-                  voice={voiceFor(message.messageId)!}
-                  onPlayed={onVoicePlayed}
-                  refreshUrl={onRefreshVoiceUrl}
-                />
+          const canShowQuickbar = !selectionMode && !emptyFailure;
+          const canReact = Boolean(onToggleReaction && message.messageId);
+          const canOpenMenu =
+            Boolean(copyable) ||
+            Boolean(onReplyMessage) ||
+            Boolean(onEnterSelectionMode) ||
+            canReact ||
+            Boolean(promptEnabled && message.role === 'actor' && onOpenPrompt) ||
+            Boolean(onPinMessage && variant !== 'group' && message.messageId && message.state === 'completed' && message.text.trim()) ||
+            message.state === 'failed' ||
+            message.state === 'stopped';
+
+          return (
+            <Fragment key={message.key}>
+              {showDivider && dividerLabel ? (
+                <li
+                  className="messages__time-divider"
+                  data-testid="time-divider"
+                  aria-label={dividerLabel}
+                >
+                  <span className="messages__time-divider-pill">{dividerLabel}</span>
+                </li>
               ) : null}
-              {row.own && canViewVoiceTranscript && message.outputModality === 'voice' ? (
-                <OperatorSpeechText messageId={message.messageId ?? message.key} />
-              ) : null}
-              {message.state === 'failed' ? (
-                <ErrorCard
-                  message={message}
-                  onRetry={onRetry}
-                  onResend={onResend}
-                  onOpenSettings={onOpenSettings}
-                />
-              ) : null}
-              {/* 她想撤回这条：卡片紧贴在这条消息下面，不另找地方。 */}
-              {renderProposals(message.messageId)}
-              {/*
-                主行只留**要人处理的信号**：失败/停止/生成中，以及"继续这一轮"。
-                模型名、第几次尝试这类"事后想核对"的信息收进下面的详情折叠区
-                （图七的问题就是它们逐条挤在气泡之间）。
-                时间保留在主行：读历史时"这条是什么时候说的"是阅读本身需要的。
-              */}
-              <div
-                className={`message__meta${row.own ? ' message__meta--own' : ''}`}
+              <li
+                className={rowClass}
+                data-state={message.state}
+                data-role={message.role}
+                data-message-id={message.messageId ?? undefined}
+                data-highlighted={isHighlighted ? 'true' : undefined}
+                data-selected={isSelected ? 'true' : undefined}
+                /*
+                  服务端序号：分页/轮询的游标与顺序都以它为准，也是真实浏览器里
+                  唯一能"按序号断言"的东西（本地未落库的消息没有序号）。
+                */
+                data-sequence={message.sequence ?? undefined}
+                onClick={
+                  selectionMode
+                    ? (event) => {
+                        const target = event.target as HTMLElement | null;
+                        if (target?.closest('button, a, input, label, summary, audio')) return;
+                        onToggleSelectMessage?.(message.key);
+                      }
+                    : undefined
+                }
               >
-                {rowStatus ? (
-                  <span className={`state state--${message.state}`}>
-                    {message.state === 'completed' ? <CheckIcon size={12} /> : null}
-                    {message.state === 'streaming' || message.state === 'pending' ? (
-                      <span className="state__pulse" aria-hidden="true" />
-                    ) : null}
-                    {rowStatus}
-                  </span>
-                ) : null}
-                {message.state === 'stopped' && message.turnId ? (
-                  <button
-                    type="button"
-                    className="button button--small"
-                    onClick={() => onRetry(message.turnId as string)}
+                {selectionMode ? (
+                  <label
+                    className="message__select"
+                    onClick={(event) => event.stopPropagation()}
                   >
-                    <RefreshIcon /> 继续这一轮
-                  </button>
+                    <input
+                      type="checkbox"
+                      className="message__select-input"
+                      data-testid="message-select-checkbox"
+                      checked={isSelected}
+                      aria-label={`选择${resolveSenderName(row)}的消息`}
+                      onChange={() => onToggleSelectMessage?.(message.key)}
+                    />
+                    <span className="message__select-box" aria-hidden="true">
+                      {isSelected ? <CheckIcon size={12} /> : null}
+                    </span>
+                  </label>
                 ) : null}
-                {clock ? <span className="message__time">{clock}</span> : null}
-              </div>
-              <div className={`message__actions-row${row.own ? ' message__actions-row--own' : ''}`}>
-                <MessagePinButton
-                  message={message}
-                  onPinMessage={variant === 'group' ? undefined : onPinMessage}
-                />
                 {/*
-                  详情折叠：模型、尝试次数、精确时间，以及「她这次看到了什么」。
-                  没有 turn_id / 已经被归档的消息**也要能点**——服务端 404 时
-                  抽屉里给「这次没有记录」，不在入口上提前猜。
+                  头像与气泡**同侧**：她的话语在右，头像也在右（CSS 的
+                  `row-reverse` 把它甩到气泡右边）；别人的头像在左。
+                  DOM 顺序始终"头像 → 正文"，视觉左右只由 CSS 决定——
+                  这样键盘/读屏的阅读顺序不因左右对调而颠倒。
                 */}
-                <MessageDetails
-                  message={message}
-                  align={row.own ? 'end' : 'start'}
-                  promptEnabled={promptEnabled}
-                  promptOpen={promptOpenKey === message.key}
-                  clock={clock}
-                  onOpenPrompt={onOpenPrompt}
-                />
+                {row.own ? (
+                  <div className="message__avatar" role="img" aria-label={actorName} title={actorName}>
+                    <span />
+                  </div>
+                ) : row.inbound ? (
+                  // 群成员头像用名字首字 + 稳定色号：不同人一眼能分开，
+                  // 但不用颜色表示身份（同名不同人靠下面的号码区分）。
+                  <span
+                    className="message__avatar message__avatar--member"
+                    data-tone={avatarTone(row.speaker?.name ?? message.key)}
+                    aria-hidden="true"
+                  >
+                    {avatarInitial(row.speaker?.name)}
+                  </span>
+                ) : (
+                  // 渠道私聊里对方没有群名片：给一个中性头像，别让整行只剩气泡。
+                  <span className="message__avatar message__avatar--member" data-tone={avatarTone(message.key)} aria-hidden="true">
+                    ·
+                  </span>
+                )}
+                <div className="message__body">
+                  {row.speaker && row.showSpeaker ? (
+                    <div className="message__sender">
+                      <span className="message__sender-name" title={row.speaker.name}>
+                        {row.speaker.name}
+                      </span>
+                      {row.speaker.id ? (
+                        <span className="message__sender-id" title={row.speaker.id}>
+                          {row.speaker.id}
+                        </span>
+                      ) : null}
+                    </div>
+                  ) : null}
+                  {emptyFailure ? null : (
+                    <div className="message__bubble-wrap">
+                      {canShowQuickbar && canOpenMenu ? (
+                        <div
+                          className="message__quickbar"
+                          data-testid="message-quickbar"
+                          role="toolbar"
+                          aria-label="消息快捷操作"
+                        >
+                          {canReact && message.messageId ? (
+                            <>
+                              <div
+                                className="message__quickbar-reactions"
+                                data-testid="message-quick-reactions"
+                              >
+                                {QUICK_REACTION_EMOJIS.map((emoji) => {
+                                  const reacted = reactions.some(
+                                    (item) => item.emoji === emoji && item.reacted_by_me,
+                                  );
+                                  return (
+                                    <button
+                                      key={emoji}
+                                      type="button"
+                                      className={`message__quickbtn message__quickbtn--emoji${
+                                        reacted ? ' message__quickbtn--emoji-active' : ''
+                                      }`}
+                                      data-testid={`quick-react-${emoji}`}
+                                      title={reacted ? `取消回应 ${emoji}` : `回应 ${emoji}`}
+                                      aria-label={reacted ? `取消回应 ${emoji}` : `回应 ${emoji}`}
+                                      aria-pressed={reacted}
+                                      onClick={() => onToggleReaction?.(message.messageId!, emoji)}
+                                    >
+                                      {emoji}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                              <span className="message__quickbar-sep" aria-hidden="true" />
+                            </>
+                          ) : null}
+                          {copyable ? (
+                            <button
+                              type="button"
+                              className={`message__quickbtn${copiedKey === message.key ? ' message__quickbtn--done' : ''}`}
+                              data-testid="message-copy-action"
+                              title="复制正文"
+                              aria-label="复制正文"
+                              onClick={() => void handleCopyMessage(message.key, copyable)}
+                            >
+                              {copiedKey === message.key ? (
+                                <>
+                                  <CheckIcon size={12} />
+                                  <span>已复制</span>
+                                </>
+                              ) : (
+                                <>
+                                  <QuickActionIcon kind="copy" />
+                                  <span>复制</span>
+                                </>
+                              )}
+                            </button>
+                          ) : null}
+                          {onReplyMessage ? (
+                            <button
+                              type="button"
+                              className="message__quickbtn"
+                              data-testid="message-reply-action"
+                              title="引用回复"
+                              aria-label="引用回复"
+                              onClick={() => triggerReply(row)}
+                            >
+                              <QuickActionIcon kind="reply" />
+                              <span>引用</span>
+                            </button>
+                          ) : null}
+                          {onEnterSelectionMode ? (
+                            <button
+                              type="button"
+                              className="message__quickbtn"
+                              data-testid="message-select-action"
+                              title="多选"
+                              aria-label="多选"
+                              onClick={() => onEnterSelectionMode(message.key)}
+                            >
+                              <QuickActionIcon kind="select" />
+                              <span>多选</span>
+                            </button>
+                          ) : null}
+                          <button
+                            type="button"
+                            className="message__quickbtn message__quickbtn--icon"
+                            data-testid="message-more-action"
+                            title="更多操作"
+                            aria-label="更多操作"
+                            aria-haspopup="menu"
+                            aria-expanded={menuOpenForRow}
+                            onClick={(event) => {
+                              const rect = event.currentTarget.getBoundingClientRect();
+                              openMenuAt(message.key, rect.left, rect.bottom + 4, event.currentTarget);
+                            }}
+                          >
+                            <QuickActionIcon kind="more" />
+                          </button>
+                        </div>
+                      ) : null}
+                      <div
+                        className={`message__bubble ${streaming ? 'message__bubble--streaming' : ''}${
+                          message.recalledAt ? ' message__bubble--recalled' : ''
+                        }${isStickerOnlyBubble ? ' message__bubble--sticker-only' : ''}`}
+                        onContextMenu={
+                          !selectionMode && canOpenMenu
+                            ? (event) => {
+                                event.preventDefault();
+                                openMenuAt(
+                                  message.key,
+                                  event.clientX,
+                                  event.clientY,
+                                  event.currentTarget,
+                                );
+                              }
+                            : undefined
+                        }
+                        onTouchStart={
+                          !selectionMode && canOpenMenu
+                            ? (event) => {
+                                const touch = event.touches[0];
+                                if (!touch) return;
+                                const x = touch.clientX;
+                                const y = touch.clientY;
+                                const targetEl = event.currentTarget;
+                                clearLongPress();
+                                longPressTimerRef.current = window.setTimeout(() => {
+                                  openMenuAt(message.key, x, y, targetEl);
+                                  longPressTimerRef.current = null;
+                                }, 520);
+                              }
+                            : undefined
+                        }
+                        onTouchMove={clearLongPress}
+                        onTouchEnd={clearLongPress}
+                        onTouchCancel={clearLongPress}
+                      >
+                        {/*
+                          撤回后的气泡：正文仍然显示（用户可能正需要确认撤掉的是哪一句），
+                          但整体降权 + 一个「已撤回」徽标。**不能**把正文换成"已撤回"三个字
+                          ——那就等于替用户决定了"内容不重要"，而撤回恰恰是因为内容重要。
+                        */}
+                        {message.recalledAt ? (
+                          <span className="message__recalled" data-testid="message-recalled">
+                            {message.recalledByActor ? '她撤回了这条' : '对方撤回了一条消息'}
+                          </span>
+                        ) : null}
+                        {quote ? (
+                          <QuoteBlock quote={quote} own={row.own} onJump={onJumpToMessage} />
+                        ) : null}
+                        {attachments.length > 0 ? (
+                          <MessageAttachments
+                            attachments={attachments}
+                            own={row.own}
+                            onPreviewImage={onPreviewImage}
+                          />
+                        ) : null}
+                        {displayBodyText ? (
+                          <span className="message__text">
+                            <MediaTokens text={displayBodyText} own={row.own} />
+                          </span>
+                        ) : quote || attachments.length > 0 ? null : streaming ? (
+                          <span className="message__typing" aria-label="正在生成">
+                            <i />
+                            <i />
+                            <i />
+                          </span>
+                        ) : message.outputModality === 'voice' ? (
+                          <span className="message__empty">
+                            语音 · {message.speechState === 'ready' ? '已生成' :
+                              message.speechState === 'failed' ? '生成失败' :
+                              message.speechState === 'cancelled' ? '已取消' : '处理中'}
+                          </span>
+                        ) : message.state === 'stopped' ? (
+                          <span className="message__empty">已停止，未生成内容</span>
+                        ) : message.state === 'failed' ? (
+                          // 失败时正文本来就可能是空的，而下面紧跟着错误卡片。
+                          // 再写一句「（无内容）」等于同一件事说两遍，还把错误推远。
+                          null
+                        ) : (
+                          <span className="message__empty">（无内容）</span>
+                        )}
+                        {streaming && message.text ? <span className="caret" aria-hidden="true" /> : null}
+                      </div>
+                    </div>
+                  )}
+                  {reactions.length > 0 ? (
+                    <div
+                      className={`message__reactions${row.own ? ' message__reactions--own' : ''}`}
+                      data-testid="message-reactions"
+                      role="group"
+                      aria-label="消息回应"
+                    >
+                      {reactions.map((reaction) => (
+                        <button
+                          key={reaction.emoji}
+                          type="button"
+                          className={`message__reaction-pill${
+                            reaction.reacted_by_me ? ' message__reaction-pill--active' : ''
+                          }`}
+                          data-testid="reaction-pill"
+                          data-emoji={reaction.emoji}
+                          data-reacted={reaction.reacted_by_me ? 'true' : undefined}
+                          aria-pressed={reaction.reacted_by_me}
+                          disabled={!onToggleReaction || !message.messageId}
+                          title={
+                            reaction.reacted_by_me
+                              ? `取消回应 ${reaction.emoji}`
+                              : `回应 ${reaction.emoji}`
+                          }
+                          onClick={() => {
+                            if (onToggleReaction && message.messageId) {
+                              onToggleReaction(message.messageId, reaction.emoji);
+                            }
+                          }}
+                        >
+                          <span className="message__reaction-emoji" aria-hidden="true">
+                            {reaction.emoji}
+                          </span>
+                          <span className="message__reaction-count">{reaction.count}</span>
+                        </button>
+                      ))}
+                    </div>
+                  ) : null}
+                  {/*
+                    语音消息（SP03）：`<audio>` 放不进气泡文本里——它是块级控件，
+                    塞进 `message__text` 会让正文与播放器互相挤。所以挂在气泡**下面**，
+                    与撤回卡片同一位置约定（"紧贴这条消息"）。
+
+                    只画她自己说的（`row.own`）：用户的语音属于入站媒体，另一套授权。
+                  */}
+                  {row.own && voiceFor(message.messageId) ? (
+                    <VoicePlayer
+                      voice={voiceFor(message.messageId)!}
+                      onPlayed={onVoicePlayed}
+                      refreshUrl={onRefreshVoiceUrl}
+                    />
+                  ) : null}
+                  {row.own && canViewVoiceTranscript && message.outputModality === 'voice' ? (
+                    <OperatorSpeechText messageId={message.messageId ?? message.key} />
+                  ) : null}
+                  {message.state === 'failed' ? (
+                    <ErrorCard
+                      message={message}
+                      onRetry={onRetry}
+                      onResend={onResend}
+                      onOpenSettings={onOpenSettings}
+                    />
+                  ) : null}
+                  {/* 她想撤回这条：卡片紧贴在这条消息下面，不另找地方。 */}
+                  {renderProposals(message.messageId)}
+                  {/*
+                    主行只留**要人处理的信号**：失败/停止/生成中，以及"继续这一轮"。
+                    模型名、第几次尝试这类"事后想核对"的信息收进下面的详情折叠区
+                    （图七的问题就是它们逐条挤在气泡之间）。
+                    时间保留在主行：读历史时"这条是什么时候说的"是阅读本身需要的。
+                  */}
+                  <div
+                    className={`message__meta${row.own ? ' message__meta--own' : ''}`}
+                  >
+                    {rowStatus ? (
+                      <span className={`state state--${message.state}`}>
+                        {message.state === 'completed' ? <CheckIcon size={12} /> : null}
+                        {message.state === 'streaming' || message.state === 'pending' ? (
+                          <span className="state__pulse" aria-hidden="true" />
+                        ) : null}
+                        {rowStatus}
+                      </span>
+                    ) : null}
+                    {message.state === 'stopped' && message.turnId ? (
+                      <button
+                        type="button"
+                        className="button button--small"
+                        onClick={() => onRetry(message.turnId as string)}
+                      >
+                        <RefreshIcon /> 继续这一轮
+                      </button>
+                    ) : null}
+                    {clock ? (
+                      <span className="message__time" title={exactTime}>
+                        {clock}
+                      </span>
+                    ) : null}
+                  </div>
+                  <div className={`message__actions-row${row.own ? ' message__actions-row--own' : ''}`}>
+                    {canShowQuickbar && canOpenMenu ? (
+                      <button
+                        type="button"
+                        className="message__mobile-more"
+                        aria-label="更多消息操作"
+                        aria-haspopup="menu"
+                        aria-expanded={menuOpenForRow}
+                        onClick={(event) => {
+                          const rect = event.currentTarget.getBoundingClientRect();
+                          openMenuAt(message.key, rect.left, rect.bottom + 4, event.currentTarget);
+                        }}
+                      >
+                        <QuickActionIcon kind="more" />
+                      </button>
+                    ) : null}
+                    <MessagePinButton
+                      message={message}
+                      onPinMessage={variant === 'group' ? undefined : onPinMessage}
+                      pinState={pinStates[message.key] ?? 'idle'}
+                      onPin={() => void handlePinMessage(message)}
+                    />
+                    {/*
+                      详情折叠：模型、尝试次数、精确时间，以及「她这次看到了什么」。
+                      没有 turn_id / 已经被归档的消息**也要能点**——服务端 404 时
+                      抽屉里给「这次没有记录」，不在入口上提前猜。
+                    */}
+                    <MessageDetails
+                      message={message}
+                      align={row.own ? 'end' : 'start'}
+                      promptEnabled={promptEnabled}
+                      promptOpen={promptOpenKey === message.key}
+                      clock={clock}
+                      onOpenPrompt={onOpenPrompt}
+                    />
+                  </div>
+                  {row.silence ? <SilenceNote note={row.silence} /> : null}
+                </div>
+              </li>
+            </Fragment>
+          );
+        })}
+
+        {orphans.length > 0 ? (
+          <li className="messages__recall-orphans" data-testid="recall-orphans">
+            <p className="messages__recall-orphans-title">其它还没处理的撤回提议</p>
+            {orphans.map((proposal) => (
+              <RecallCard
+                key={proposal.proposalId}
+                proposal={proposal}
+                excerpt={null}
+                onConfirm={onConfirmRecall ?? (() => undefined)}
+                onDecline={onDeclineRecall ?? (() => undefined)}
+                {...(recallClock ? { clock: recallClock } : {})}
+              />
+            ))}
+          </li>
+        ) : null}
+
+        {recallUnavailable ? (
+          <li className="messages__recall-unavailable">
+            <RecallUnavailableCard {...(onReloadRecall ? { onRetry: onReloadRecall } : {})} />
+          </li>
+        ) : null}
+
+        {showGeneratingRow && activeTurn ? (
+          <li className="message message--actor message--generating" data-role="actor">
+            <div className="message__avatar" role="img" aria-label={actorName} title={actorName}>
+              <span className="message__avatar-pulse" />
+            </div>
+            <div className="message__body">
+              <div className="message__bubble message__bubble--streaming">
+                <span className="message__typing" aria-label="服务端仍在生成">
+                  <i />
+                  <i />
+                  <i />
+                </span>
               </div>
-              {row.silence ? <SilenceNote note={row.silence} /> : null}
+              <div className="message__meta">
+                <span className="state state--streaming">
+                  <span className="state__pulse" aria-hidden="true" />
+                  服务端仍在生成
+                </span>
+                <span className="message__attempt">刷新不会中断生成</span>
+                <button type="button" className="button button--small" onClick={onStop}>
+                  <StopIcon size={12} /> 停止
+                </button>
+              </div>
             </div>
           </li>
-        );
-      })}
-
-      {orphans.length > 0 ? (
-        <li className="messages__recall-orphans" data-testid="recall-orphans">
-          <p className="messages__recall-orphans-title">其它还没处理的撤回提议</p>
-          {orphans.map((proposal) => (
-            <RecallCard
-              key={proposal.proposalId}
-              proposal={proposal}
-              excerpt={null}
-              onConfirm={onConfirmRecall ?? (() => undefined)}
-              onDecline={onDeclineRecall ?? (() => undefined)}
-              {...(recallClock ? { clock: recallClock } : {})}
-            />
-          ))}
-        </li>
+        ) : null}
+      </ol>
+      {contextMenu && activeMenuItems.length > 0 ? (
+        <ChatContextMenu
+          open={true}
+          x={contextMenu.x}
+          y={contextMenu.y}
+          items={activeMenuItems}
+          onClose={() => setContextMenu(null)}
+          ariaLabel="消息操作菜单"
+        />
       ) : null}
-
-      {recallUnavailable ? (
-        <li className="messages__recall-unavailable">
-          <RecallUnavailableCard {...(onReloadRecall ? { onRetry: onReloadRecall } : {})} />
-        </li>
-      ) : null}
-
-      {showGeneratingRow && activeTurn ? (
-        <li className="message message--actor message--generating" data-role="actor">
-          <div className="message__avatar" role="img" aria-label={actorName} title={actorName}>
-            <span className="message__avatar-pulse" />
-          </div>
-          <div className="message__body">
-            <div className="message__bubble message__bubble--streaming">
-              <span className="message__typing" aria-label="服务端仍在生成">
-                <i />
-                <i />
-                <i />
-              </span>
-            </div>
-            <div className="message__meta">
-              <span className="state state--streaming">
-                <span className="state__pulse" aria-hidden="true" />
-                服务端仍在生成
-              </span>
-              <span className="message__attempt">刷新不会中断生成</span>
-              <button type="button" className="button button--small" onClick={onStop}>
-                <StopIcon size={12} /> 停止
-              </button>
-            </div>
-          </div>
-        </li>
-      ) : null}
-    </ol>
+    </>
   );
 }

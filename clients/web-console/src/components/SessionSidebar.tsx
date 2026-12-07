@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { copyPlainText } from '../clipboard';
 import { formatSessionTime } from '../format';
 import type { SessionRecord, UserInfo } from '../types';
+import { ChatContextMenu, type ContextMenuItem } from './chat/ChatContextMenu';
 import {
   CloseIcon,
   PencilIcon,
@@ -152,7 +154,7 @@ export function canRenameSession(session: SessionLike, role?: string): boolean {
  * 列表里"一行能读到什么"：
  *
  * 名称 → 群/私聊 → 选中 → 近期活动。操作（改名/置顶/排序/外部 ID）不进主行，
- * 收进每条的「更多」菜单，避免图七那种"每条常驻四个图标"把可读信息挤走。
+ * 收进每条的「更多」菜单与右键菜单，避免每条常驻多个图标把可读信息挤走。
  */
 export interface SessionRow {
   session: SessionRecord;
@@ -235,7 +237,45 @@ export function buildSessionRows(
   });
 }
 
-interface SessionSidebarProps {
+type ChannelFilter = 'all' | 'web' | 'group' | 'private';
+
+const FILTER_OPTIONS: ReadonlyArray<{ id: ChannelFilter; label: string }> = [
+  { id: 'all', label: '全部' },
+  { id: 'web', label: '网页' },
+  { id: 'group', label: '群' },
+  { id: 'private', label: '私聊' },
+];
+
+/** 与 MessageList.avatarTone 保持同一哈希色阶，同一会话永远稳定同色。 */
+function sessionAvatarTone(session: SessionRecord, heading: SessionHeading): number {
+  const key = (session.peer_id ?? '').trim() || heading.title || session.session_id;
+  let sum = 0;
+  for (const char of key) {
+    sum = (sum + (char.codePointAt(0) ?? 0)) % 9973;
+  }
+  return sum % 4;
+}
+
+function sessionAvatarInitial(heading: SessionHeading): string {
+  const text = heading.title.trim();
+  if (!text) return '·';
+  const first = Array.from(text)[0] ?? '·';
+  return first.toUpperCase();
+}
+
+function matchesSearch(row: SessionRow, needle: string): boolean {
+  if (!needle) return true;
+  const fields = [
+    row.heading.title,
+    row.session.display_name,
+    row.session.title,
+    row.session.peer_id,
+    row.session.session_id,
+  ];
+  return fields.some((field) => typeof field === 'string' && field.toLowerCase().includes(needle));
+}
+
+export interface SessionSidebarProps {
   sessions: SessionRecord[];
   currentId: string | null;
   open: boolean;
@@ -246,6 +286,11 @@ interface SessionSidebarProps {
   onRename: (sessionId: string, title: string) => Promise<boolean>;
   onPin: (sessionId: string, pinned: boolean) => Promise<void>;
   onMove: (sessionId: string, anchorId: string, before: boolean) => Promise<void>;
+  unreadBySession?: Record<string, number>;
+  lastPreviewBySession?: Record<string, string>;
+  onArchive?: (sessionId: string) => Promise<void>;
+  onUnarchive?: (sessionId: string) => Promise<void>;
+  onMarkRead?: (sessionId: string) => void;
 }
 
 /** 菜单在同一时刻只能开一个：开着 A 点 B 是"换到 B"，不是两个都开。 */
@@ -288,6 +333,12 @@ function useExclusiveMenu() {
   };
 }
 
+interface ContextMenuState {
+  sessionId: string;
+  x: number;
+  y: number;
+}
+
 export function SessionSidebar({
   sessions,
   currentId,
@@ -299,36 +350,70 @@ export function SessionSidebar({
   onRename,
   onPin,
   onMove,
+  unreadBySession,
+  lastPreviewBySession,
+  onArchive,
+  onUnarchive,
+  onMarkRead,
 }: SessionSidebarProps) {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draft, setDraft] = useState('');
   const [orderBusy, setOrderBusy] = useState(false);
   const [savingName, setSavingName] = useState(false);
+  const [archiveBusyId, setArchiveBusyId] = useState<string | null>(null);
+  const [confirmArchiveId, setConfirmArchiveId] = useState<string | null>(null);
   const [detailId, setDetailId] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [channelFilter, setChannelFilter] = useState<ChannelFilter>('all');
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const menu = useExclusiveMenu();
+
   const rows = useMemo(
     () => buildSessionRows(sessions, currentId, user.role),
     [sessions, currentId, user.role],
   );
 
+  const visibleFilters = useMemo(() => {
+    const present = new Set(rows.map((row) => row.heading.kind));
+    return FILTER_OPTIONS.filter((option) => option.id === 'all' || present.has(option.id));
+  }, [rows]);
+
+  const effectiveFilter: ChannelFilter = visibleFilters.some((opt) => opt.id === channelFilter)
+    ? channelFilter
+    : 'all';
+
+  const filteredRows = useMemo(() => {
+    const needle = searchQuery.trim().toLowerCase();
+    return rows.filter((row) => {
+      if (effectiveFilter !== 'all' && row.heading.kind !== effectiveFilter) return false;
+      return matchesSearch(row, needle);
+    });
+  }, [rows, effectiveFilter, searchQuery]);
+
   useEffect(() => {
     if (editingId) inputRef.current?.focus();
   }, [editingId]);
 
-  // 换会话 / 收起侧栏时把菜单与"按需展开的外部 ID"一起收掉：
+  // 换会话 / 收起侧栏时把菜单、右键菜单与"按需展开的外部 ID"一起收掉：
   // 留着它们等于让上一条会话的操作挂在新会话上。
   useEffect(() => {
     menu.close();
+    setContextMenu(null);
+    setConfirmArchiveId(null);
     setDetailId(null);
   }, [currentId, menu.close]);
 
-  const startEdit = (session: SessionRecord) => {
-    setEditingId(session.session_id);
-    // 改的是给人看的名字，不是机器键。
-    setDraft(describeSession(session).title);
-    menu.close();
-  };
+  const startEdit = useCallback(
+    (session: SessionRecord) => {
+      setEditingId(session.session_id);
+      // 改的是给人看的名字，不是机器键。
+      setDraft(describeSession(session).title);
+      setConfirmArchiveId(null);
+      menu.close();
+    },
+    [menu],
+  );
 
   const commit = async () => {
     const session = sessions.find((item) => item.session_id === editingId);
@@ -343,16 +428,153 @@ export function SessionSidebar({
     }
   };
 
-  const changeOrder = async (action: () => Promise<void>) => {
-    if (orderBusy) return;
-    setOrderBusy(true);
-    try {
-      await action();
-    } finally {
-      setOrderBusy(false);
-      menu.close();
+  const changeOrder = useCallback(
+    async (action: () => Promise<void>) => {
+      if (orderBusy) return;
+      setOrderBusy(true);
+      try {
+        await action();
+      } finally {
+        setOrderBusy(false);
+        menu.close();
+      }
+    },
+    [menu, orderBusy],
+  );
+
+  const runArchive = useCallback(
+    async (sessionId: string) => {
+      if (!onArchive || archiveBusyId) return;
+      setArchiveBusyId(sessionId);
+      try {
+        await onArchive(sessionId);
+        setConfirmArchiveId((cur) => (cur === sessionId ? null : cur));
+      } finally {
+        setArchiveBusyId(null);
+        menu.close();
+      }
+    },
+    [archiveBusyId, menu, onArchive],
+  );
+
+  const runUnarchive = useCallback(
+    async (sessionId: string) => {
+      if (!onUnarchive || archiveBusyId) return;
+      setArchiveBusyId(sessionId);
+      try {
+        await onUnarchive(sessionId);
+      } finally {
+        setArchiveBusyId(null);
+        menu.close();
+      }
+    },
+    [archiveBusyId, menu, onUnarchive],
+  );
+
+  const closeContextMenu = useCallback(() => setContextMenu(null), []);
+
+  const contextRow = useMemo(
+    () => (contextMenu ? rows.find((item) => item.session.session_id === contextMenu.sessionId) ?? null : null),
+    [contextMenu, rows],
+  );
+
+  const contextItems = useMemo<ContextMenuItem[]>(() => {
+    if (!contextRow) return [];
+    const { session, heading, renamable, previous, next } = contextRow;
+    const items: ContextMenuItem[] = [];
+    if (renamable) {
+      items.push({
+        id: 'pin',
+        label: session.pinned ? '取消置顶' : '置顶',
+        disabled: orderBusy,
+        onSelect: () => {
+          void changeOrder(() => onPin(session.session_id, !session.pinned));
+        },
+      });
+      items.push({
+        id: 'rename',
+        label: '改名',
+        onSelect: () => startEdit(session),
+      });
     }
-  };
+    if (onMarkRead) {
+      items.push({
+        id: 'mark-read',
+        label: '标为已读',
+        onSelect: () => onMarkRead(session.session_id),
+      });
+    }
+    items.push({
+      id: 'copy-key',
+      label: '复制会话键',
+      onSelect: () => {
+        void copyPlainText(heading.subtitle);
+      },
+    });
+    items.push({
+      id: 'details',
+      label: detailId === session.session_id ? '收起会话信息' : '会话信息',
+      onSelect: () => setDetailId((cur) => (cur === session.session_id ? null : session.session_id)),
+    });
+    if (previous) {
+      items.push({
+        id: 'move-up',
+        label: '↑ 上移',
+        dividerBefore: true,
+        disabled: orderBusy,
+        onSelect: () => {
+          void changeOrder(() => onMove(session.session_id, previous.session_id, true));
+        },
+      });
+    }
+    if (next) {
+      items.push({
+        id: 'move-down',
+        label: '↓ 下移',
+        dividerBefore: !previous,
+        disabled: orderBusy,
+        onSelect: () => {
+          void changeOrder(() => onMove(session.session_id, next.session_id, false));
+        },
+      });
+    }
+    if (session.archived && onUnarchive) {
+      items.push({
+        id: 'unarchive',
+        label: '恢复会话',
+        dividerBefore: true,
+        disabled: archiveBusyId === session.session_id,
+        onSelect: () => {
+          void runUnarchive(session.session_id);
+        },
+      });
+    } else if (!session.archived && onArchive) {
+      items.push({
+        id: 'archive',
+        label: '归档会话',
+        danger: true,
+        dividerBefore: true,
+        disabled: archiveBusyId === session.session_id,
+        onSelect: () => {
+          setConfirmArchiveId(session.session_id);
+        },
+      });
+    }
+    return items;
+  }, [
+    archiveBusyId,
+    changeOrder,
+    contextRow,
+    detailId,
+    onArchive,
+    onMarkRead,
+    onMove,
+    onPin,
+    onUnarchive,
+    orderBusy,
+    runUnarchive,
+    startEdit,
+  ]);
 
   return (
     <div className={`sidebar ${open ? 'sidebar--open' : ''}`} aria-label="会话列表">
@@ -368,6 +590,53 @@ export function SessionSidebar({
           </button>
         </div>
 
+        <div className="sidebar__search">
+          <input
+            type="text"
+            className="sidebar__search-input"
+            data-testid="session-search-input"
+            aria-label="搜索会话"
+            placeholder="搜索会话 / 群号 / QQ号"
+            value={searchQuery}
+            onChange={(event) => setSearchQuery(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Escape' && searchQuery) {
+                event.preventDefault();
+                setSearchQuery('');
+              }
+            }}
+          />
+          {searchQuery ? (
+            <button
+              type="button"
+              className="sidebar__search-clear"
+              data-testid="session-search-clear"
+              aria-label="清空搜索"
+              onClick={() => setSearchQuery('')}
+            >
+              <CloseIcon size={14} />
+            </button>
+          ) : null}
+        </div>
+
+        <div className="sidebar__filters" role="group" aria-label="按渠道筛选会话" data-testid="session-filter-pills">
+          {visibleFilters.map((option) => {
+            const activePill = effectiveFilter === option.id;
+            return (
+              <button
+                key={option.id}
+                type="button"
+                className={`sidebar__filter-pill${activePill ? ' sidebar__filter-pill--active' : ''}`}
+                data-testid={`session-filter-${option.id}`}
+                aria-pressed={activePill}
+                onClick={() => setChannelFilter(option.id)}
+              >
+                {option.label}
+              </button>
+            );
+          })}
+        </div>
+
         <button type="button" className="sidebar__new" onClick={onCreate} data-testid="new-session">
           <PlusIcon /> 新建对话
         </button>
@@ -375,11 +644,27 @@ export function SessionSidebar({
         <nav className="sidebar__list" aria-label="我的会话">
           {rows.length === 0 ? (
             <p className="sidebar__empty">还没有会话</p>
+          ) : filteredRows.length === 0 ? (
+            <p className="sidebar__empty" data-testid="session-search-empty">
+              没有匹配的会话
+            </p>
           ) : (
-            rows.map(({ session, heading, active, renamable, unavailable, badge, previous, next }) => {
+            filteredRows.map(({ session, heading, active, renamable, unavailable, badge, previous, next }) => {
               const editing = editingId === session.session_id;
               const menuOpen = menu.openId === session.session_id;
               const detailOpen = detailId === session.session_id;
+              const confirmingArchive = confirmArchiveId === session.session_id;
+              const unreadCount =
+                unreadBySession && session.session_id in unreadBySession
+                  ? (unreadBySession[session.session_id] ?? 0)
+                  : !active && typeof session.unread_count === 'number' && Number.isFinite(session.unread_count)
+                    ? Math.max(0, Math.trunc(session.unread_count))
+                    : 0;
+              const serverPreview = (session.last_message_preview ?? '').trim();
+              const localPreview = (lastPreviewBySession?.[session.session_id] ?? '').trim();
+              const previewText = active ? localPreview || serverPreview : serverPreview || localPreview;
+              const activityTime = session.last_message_at || session.updated_at;
+              const tone = sessionAvatarTone(session, heading);
               return (
                 <div
                   key={session.session_id}
@@ -389,6 +674,16 @@ export function SessionSidebar({
                   } ${menuOpen ? 'session--menu-open' : ''}`}
                   data-session-id={session.session_id}
                   data-kind={heading.kind}
+                  onContextMenu={(event) => {
+                    if (editing) return;
+                    event.preventDefault();
+                    menu.close();
+                    setContextMenu({
+                      sessionId: session.session_id,
+                      x: event.clientX,
+                      y: event.clientY,
+                    });
+                  }}
                 >
                   {editing ? (
                     <form
@@ -439,29 +734,53 @@ export function SessionSidebar({
                         // 「会话信息」里，不跟着主行的提示浮出来。
                         title={heading.title}
                       >
-                        <span className="session__heading">
-                          <span className="session__title" title={heading.title}>
-                            {heading.title}
-                          </span>
-                          {session.pinned ? (
-                            <span className="session__pin-flag" title="已置顶">
-                              <PinIcon filled />
-                            </span>
-                          ) : null}
-                          <span
-                            className="session__channel"
-                            // 置灰的会话把徽标换成状态词，样式也跟着换成"不在"，
-                            // 免得「已退群」还带着群聊那块暖色底看起来像在用的群。
-                            data-kind={unavailable ? 'unavailable' : heading.kind}
-                          >
-                            {badge}
-                          </span>
+                        <span
+                          className="session__avatar"
+                          data-avatar-kind={heading.kind}
+                          data-tone={tone}
+                          aria-hidden="true"
+                        >
+                          {sessionAvatarInitial(heading)}
                         </span>
-                        {/* 主行只读"名称 + 群/私聊 + 近期活动"。外部键按需展开，
-                            不占默认阅读宽度。 */}
-                        <span className="session__meta">
-                          <span className="session__time">{formatSessionTime(session.updated_at)}</span>
-                          <span className="session__count">{session.message_count} 条</span>
+                        <span className="session__body">
+                          <span className="session__heading">
+                            <span className="session__title" title={heading.title}>
+                              {heading.title}
+                            </span>
+                            {session.pinned ? (
+                              <span className="session__pin-flag" title="已置顶">
+                                <PinIcon filled />
+                              </span>
+                            ) : null}
+                            <span
+                              className="session__channel"
+                              // 置灰的会话把徽标换成状态词，样式也跟着换成"不在"，
+                              // 免得「已退群」还带着群聊那块暖色底看起来像在用的群。
+                              data-kind={unavailable ? 'unavailable' : heading.kind}
+                            >
+                              {badge}
+                            </span>
+                            <span className="session__time">{formatSessionTime(activityTime)}</span>
+                          </span>
+                          {/* 主行第二行：优先展示权威/本地摘要，否则回退消息条数；右侧展示未读计数。 */}
+                          <span className="session__meta">
+                            {previewText ? (
+                              <span className="session__preview" title={previewText}>
+                                {previewText}
+                              </span>
+                            ) : (
+                              <span className="session__count">{session.message_count} 条</span>
+                            )}
+                            {unreadCount > 0 ? (
+                              <span
+                                className="session__unread"
+                                data-testid="session-unread-badge"
+                                aria-label={`${unreadCount} 条未读`}
+                              >
+                                {unreadCount > 99 ? '99+' : unreadCount}
+                              </span>
+                            ) : null}
+                          </span>
                         </span>
                       </button>
                       <button
@@ -471,7 +790,10 @@ export function SessionSidebar({
                         aria-haspopup="menu"
                         aria-expanded={menuOpen}
                         title="更多操作"
-                        onClick={() => menu.toggle(session.session_id)}
+                        onClick={() => {
+                          setContextMenu(null);
+                          menu.toggle(session.session_id);
+                        }}
                       >
                         <span aria-hidden="true">⋯</span>
                       </button>
@@ -503,6 +825,20 @@ export function SessionSidebar({
                             >
                               <PinIcon filled={Boolean(session.pinned)} />
                               {session.pinned ? '取消置顶' : '置顶'}
+                            </button>
+                          ) : null}
+                          {onMarkRead ? (
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className="session__menu-item"
+                              aria-label={`标为已读：${heading.title}`}
+                              onClick={() => {
+                                onMarkRead(session.session_id);
+                                menu.close();
+                              }}
+                            >
+                              标为已读
                             </button>
                           ) : null}
                           {previous ? (
@@ -537,16 +873,78 @@ export function SessionSidebar({
                             type="button"
                             role="menuitem"
                             className="session__menu-item"
+                            aria-label={`复制会话键：${heading.title}`}
+                            onClick={() => {
+                              void copyPlainText(heading.subtitle);
+                              menu.close();
+                            }}
+                          >
+                            复制会话键
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="session__menu-item"
                             aria-expanded={detailOpen}
                             aria-label={`会话信息：${heading.title}`}
                             onClick={() => setDetailId(detailOpen ? null : session.session_id)}
                           >
                             会话信息
                           </button>
+                          {session.archived && onUnarchive ? (
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className="session__menu-item"
+                              aria-label={`恢复会话：${heading.title}`}
+                              disabled={archiveBusyId === session.session_id}
+                              onClick={() => void runUnarchive(session.session_id)}
+                            >
+                              恢复会话
+                            </button>
+                          ) : !session.archived && onArchive ? (
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className="session__menu-item session__menu-item--danger"
+                              aria-label={`归档会话：${heading.title}`}
+                              disabled={archiveBusyId === session.session_id}
+                              onClick={() => {
+                                menu.close();
+                                setConfirmArchiveId(session.session_id);
+                              }}
+                            >
+                              归档会话
+                            </button>
+                          ) : null}
                         </div>
                       ) : null}
                     </>
                   )}
+                  {confirmingArchive && !editing ? (
+                    <div className="session__archive-confirm" data-testid="session-archive-confirm" role="alert">
+                      <span className="session__archive-confirm-text">确定归档「{heading.title}」？</span>
+                      <div className="session__archive-confirm-actions">
+                        <button
+                          type="button"
+                          className="button button--small button--danger"
+                          data-testid="session-archive-confirm-btn"
+                          disabled={archiveBusyId === session.session_id}
+                          onClick={() => void runArchive(session.session_id)}
+                        >
+                          {archiveBusyId === session.session_id ? '归档中…' : '确认归档'}
+                        </button>
+                        <button
+                          type="button"
+                          className="button button--small"
+                          disabled={archiveBusyId === session.session_id}
+                          onClick={() => setConfirmArchiveId(null)}
+                        >
+                          取消
+                        </button>
+                      </div>
+                    </div>
+                  ) : null}
                   {detailOpen && !editing ? (
                     <dl className="session__detail" data-testid="session-detail">
                       <div>
@@ -577,6 +975,15 @@ export function SessionSidebar({
           )}
         </nav>
       </aside>
+
+      <ChatContextMenu
+        open={Boolean(contextMenu && contextRow)}
+        x={contextMenu?.x ?? 0}
+        y={contextMenu?.y ?? 0}
+        items={contextItems}
+        onClose={closeContextMenu}
+        ariaLabel={contextRow ? `会话操作：${contextRow.heading.title}` : '会话操作'}
+      />
     </div>
   );
 }

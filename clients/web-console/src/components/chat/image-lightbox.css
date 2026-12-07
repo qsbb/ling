@@ -1,0 +1,145 @@
+/* 全屏图片灯箱：支持滚轮/按钮缩放、适应/1:1、下载与 Esc/背景关闭 */
+
+.image-lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  display: flex;
+  flex-direction: column;
+  background: rgba(18, 17, 15, 0.88);
+  backdrop-filter: blur(6px);
+  color: #f5f2ec;
+  animation: lightbox-fade-in 0.14s ease-out both;
+}
+
+@keyframes lightbox-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.image-lightbox__toolbar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  background: linear-gradient(to bottom, rgba(18, 17, 15, 0.72), transparent);
+}
+
+.image-lightbox__caption {
+  min-width: 0;
+  flex: 1;
+  font-size: 13px;
+  color: rgba(245, 242, 236, 0.88);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.image-lightbox__controls {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.image-lightbox__scale {
+  min-width: 44px;
+  text-align: center;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: rgba(245, 242, 236, 0.85);
+}
+
+.image-lightbox__btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 34px;
+  height: 34px;
+  padding: 0 8px;
+  border: 1px solid rgba(245, 242, 236, 0.22);
+  border-radius: 9px;
+  background: rgba(28, 27, 24, 0.78);
+  color: #f5f2ec;
+  font-size: 15px;
+  line-height: 1;
+  text-decoration: none;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.image-lightbox__btn--text {
+  font-size: 12.5px;
+  padding: 0 10px;
+}
+
+.image-lightbox__btn--close {
+  font-size: 19px;
+}
+
+.image-lightbox__btn:hover:not(:disabled) {
+  background: rgba(54, 52, 46, 0.92);
+  border-color: rgba(245, 242, 236, 0.45);
+}
+
+.image-lightbox__btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.image-lightbox__stage {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: auto;
+  padding: 16px 24px 28px;
+}
+
+.image-lightbox__img {
+  display: block;
+  max-width: none;
+  max-height: none;
+  border-radius: 8px;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.45);
+  transform-origin: center center;
+  transition: transform 0.14s ease-out;
+  user-select: none;
+}
+
+.image-lightbox__img--fit {
+  max-width: min(92vw, 1280px);
+  max-height: 82vh;
+  object-fit: contain;
+}
+
+@media (max-width: 640px) {
+  .image-lightbox__toolbar {
+    flex-wrap: wrap;
+    padding: 10px 12px;
+  }
+
+  .image-lightbox__caption {
+    flex-basis: 100%;
+  }
+
+  .image-lightbox__btn {
+    min-width: 44px;
+    height: 44px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .image-lightbox,
+  .image-lightbox__img {
+    animation: none;
+    transition: none;
+  }
+}

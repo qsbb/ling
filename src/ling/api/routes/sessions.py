@@ -7,8 +7,8 @@ from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Request
-from pydantic import BaseModel, Field, ValidationError
+from fastapi import APIRouter, Depends, Query, Request
+from pydantic import BaseModel, Field, ValidationError, field_validator
 from sqlalchemy import select
 
 from ling.api.deps import (
@@ -18,6 +18,7 @@ from ling.api.deps import (
     DbSession,
     authorize_message_view,
 )
+from ling.api.error_handlers import PublicValidationError
 from ling.api.errors import LingError, not_found
 from ling.api.guards import OwnerGuard
 from ling.capabilities.channels import connector_for_instance, connector_for_namespace
@@ -69,6 +70,38 @@ class UpdateSessionBody(BaseModel):
 class MessagesOut(BaseModel):
     messages: list[dict]
     active_turn: dict | None = None
+
+
+class MarkSessionReadBody(BaseModel):
+    sequence: int = Field(ge=0)
+
+
+class MarkSessionReadOut(BaseModel):
+    session_id: str
+    last_read_sequence: int
+    unread_count: int
+
+
+class SearchMessagesOut(BaseModel):
+    messages: list[dict]
+    has_more: bool
+
+
+class ToggleReactionBody(BaseModel):
+    emoji: str = Field(min_length=1, max_length=32)
+
+    @field_validator("emoji")
+    @classmethod
+    def _clean_emoji(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned or len(cleaned) > 16:
+            raise PublicValidationError("emoji", "表情长度需在 1 到 16 个字符之间")
+        return cleaned
+
+
+class ToggleReactionOut(BaseModel):
+    message_id: str
+    reactions: list[dict]
 
 
 def _window_connector(request: Request, window: Window) -> ChannelConnector | None:
@@ -169,12 +202,14 @@ async def _session_records(
     names = await conversation.peer_display_names(unnamed, private_names)
     names.update(await _group_display_names(request, unnamed))
     familiarity = await conversation.familiarities(windows)
+    summaries = await conversation.window_summaries(windows)
     return [
         conversation.to_session_record(
             window,
             display_name=names.get(window.id),
             familiarity=familiarity.get(str(window.subject_id)),
             contact_unavailable=contacts.get(window.id),
+            summary=summaries.get(window.id),
         )
         for window in windows
     ]
@@ -338,7 +373,10 @@ async def list_messages(
         session_id, subject_id=auth.user.subject_id, recovery_owner=auth.user.role == "owner",
     )
     views = await conversation.list_messages(
-        session_id, limit=limit, before_sequence=before_sequence
+        session_id,
+        limit=limit,
+        before_sequence=before_sequence,
+        viewer_subject_id=auth.user.subject_id,
     )
     active = await conversation.active_turn(session_id)
     active_view = None
@@ -354,6 +392,83 @@ async def list_messages(
     return MessagesOut(
         messages=[v.to_contract(operator=operator).model_dump(mode="json") for v in views],
         active_turn=active_view,
+    )
+
+
+@router.post("/sessions/{session_id}/read", response_model=MarkSessionReadOut)
+async def mark_session_read(
+    session_id: str,
+    body: MarkSessionReadBody,
+    auth: CurrentAuth,
+    conversation: ConversationDep,
+) -> MarkSessionReadOut:
+    """推进会话已读游标并返回最新的已读序号与未读数。"""
+    last_read_sequence, unread_count = await conversation.mark_window_read(
+        session_id,
+        subject_id=auth.user.subject_id,
+        sequence=body.sequence,
+        recovery_owner=auth.user.role == "owner",
+    )
+    return MarkSessionReadOut(
+        session_id=session_id,
+        last_read_sequence=last_read_sequence,
+        unread_count=unread_count,
+    )
+
+
+@router.get("/sessions/{session_id}/messages/search", response_model=SearchMessagesOut)
+async def search_session_messages(
+    session_id: str,
+    auth: CurrentAuth,
+    conversation: ConversationDep,
+    q: Annotated[str, Query(min_length=1, max_length=200)],
+    limit: Annotated[int, Query(ge=1, le=100)] = 30,
+    before_sequence: int | None = None,
+    view: str = "participant",
+) -> SearchMessagesOut:
+    """在当前会话内按关键词检索历史消息（排除已撤回与已隐藏消息）。"""
+    operator = authorize_message_view(auth, view)
+    await conversation.get_window(
+        session_id,
+        subject_id=auth.user.subject_id,
+        recovery_owner=auth.user.role == "owner",
+    )
+    views, has_more = await conversation.search_messages(
+        session_id,
+        query=q,
+        limit=limit,
+        before_sequence=before_sequence,
+        viewer_subject_id=auth.user.subject_id,
+        operator=operator,
+    )
+    return SearchMessagesOut(
+        messages=[v.to_contract(operator=operator).model_dump(mode="json") for v in views],
+        has_more=has_more,
+    )
+
+
+@router.post(
+    "/sessions/{session_id}/messages/{message_id}/reactions",
+    response_model=ToggleReactionOut,
+)
+async def toggle_message_reaction(
+    session_id: str,
+    message_id: str,
+    body: ToggleReactionBody,
+    auth: CurrentAuth,
+    conversation: ConversationDep,
+) -> ToggleReactionOut:
+    """切换当前用户对会话内指定消息的表情回应。"""
+    reactions = await conversation.toggle_reaction(
+        session_id,
+        message_id,
+        subject_id=auth.user.subject_id,
+        emoji=body.emoji,
+        recovery_owner=auth.user.role == "owner",
+    )
+    return ToggleReactionOut(
+        message_id=message_id,
+        reactions=[r.model_dump(mode="json") for r in reactions],
     )
 
 

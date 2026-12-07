@@ -1,0 +1,711 @@
+/* =========================================================================
+   MessageList IM 交互增强样式（Phase 1）
+   - 时间分割线（.messages__time-divider）
+   - 连续消息紧凑分组（.message--grouped）
+   - 紧凑密度模式（.messages__list--compact）
+   - 悬浮快捷操作条（.message__quickbar）& 窄屏更多按钮（.message__mobile-more）
+   - 多选模式（.message--selectable / .message--selected / .message__select）
+   - 结构化媒体占位卡片（.message__media）
+   全部基于 ling 暖纸 / Nocturne Atelier CSS 变量，支持亮色与暗色主题。
+   ========================================================================= */
+
+/* ------------------------------------------------------------ 时间分割线 */
+
+.messages__time-divider {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 6px 0 2px;
+  margin: 0;
+  user-select: none;
+}
+
+.messages__time-divider::before,
+.messages__time-divider::after {
+  content: '';
+  flex: 1;
+  max-width: 110px;
+  height: 1px;
+  background: var(--line-hairline, var(--line));
+}
+
+.messages__time-divider-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 10px;
+  border-radius: 999px;
+  background: var(--paper-sunken);
+  border: 1px solid var(--line-hairline, var(--line));
+  color: var(--ink-faint);
+  font-size: 11px;
+  line-height: 1.5;
+  letter-spacing: 0.02em;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* ------------------------------------------------------------ 连续消息分组 */
+
+.message--grouped {
+  margin-top: -10px;
+}
+
+.message--grouped .message__avatar {
+  opacity: 0;
+  margin-top: 4px;
+  transition: opacity 0.16s ease;
+}
+
+.message--grouped:hover .message__avatar,
+.message--grouped:focus-within .message__avatar {
+  opacity: 0.65;
+}
+
+.message--grouped.message--own .message__bubble {
+  border-top-right-radius: 12px;
+}
+
+.message--grouped.message--inbound .message__bubble {
+  border-top-left-radius: 12px;
+}
+
+.message--grouped .message__meta {
+  margin-top: 3px;
+}
+
+.message--grouped .message__time {
+  opacity: 0.58;
+  transition: opacity 0.15s ease;
+}
+
+.message--grouped:hover .message__time,
+.message--grouped:focus-within .message__time {
+  opacity: 1;
+}
+
+/* ------------------------------------------------------------ 紧凑密度模式 */
+
+.messages__list--compact {
+  gap: 10px;
+}
+
+.messages__list--compact .messages__time-divider {
+  padding: 2px 0 0;
+}
+
+.messages__list--compact .message {
+  gap: 8px;
+}
+
+.messages__list--compact .message--grouped,
+.messages__list--compact .message--continued {
+  margin-top: -5px;
+}
+
+.messages__list--compact .message__avatar {
+  width: 22px;
+  height: 22px;
+  margin-top: 14px;
+}
+
+.messages__list--compact .message--grouped .message__avatar {
+  margin-top: 2px;
+}
+
+.messages__list--compact .message__bubble {
+  padding: 7px 11px;
+  border-radius: 4px 12px 12px 12px;
+}
+
+.messages__list--compact .message--own .message__bubble {
+  border-radius: 12px 4px 12px 12px;
+}
+
+.messages__list--compact .message__text {
+  font-size: 14px;
+  line-height: 1.55;
+}
+
+.messages__list--compact .message--own .message__text {
+  font-size: 13.5px;
+  line-height: 1.52;
+}
+
+.messages__list--compact .message__meta {
+  margin-top: 3px;
+  font-size: 11px;
+  gap: 6px;
+}
+
+.messages__list--compact .message__actions-row {
+  margin-top: 1px;
+}
+
+/* ------------------------------------------------------------ 气泡包裹 & 悬浮工具条 */
+
+.message__body {
+  min-width: 0;
+}
+
+.message__bubble-wrap {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.message--own .message__bubble-wrap {
+  align-items: flex-end;
+}
+
+.message__bubble {
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.message__quickbar {
+  position: absolute;
+  bottom: 100%;
+  left: 0;
+  z-index: 6;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 4px;
+  margin-bottom: 4px;
+  border-radius: 9px;
+  border: 1px solid var(--line-strong);
+  background: var(--paper-elevated, var(--paper-raised));
+  box-shadow: var(--shadow-soft);
+  opacity: 0;
+  transform: translateY(3px);
+  pointer-events: none;
+  transition: opacity 0.14s ease, transform 0.14s ease;
+  white-space: nowrap;
+}
+
+/* 不可见悬停桥，避免鼠标从气泡直上移入工具条时闪烁消失 */
+.message__quickbar::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 100%;
+  height: 8px;
+}
+
+.message--own .message__quickbar {
+  left: auto;
+  right: 0;
+}
+
+.message__bubble-wrap:hover .message__quickbar,
+.message__bubble-wrap:focus-within .message__quickbar,
+.message--menu-open .message__quickbar {
+  opacity: 1;
+  transform: translateY(0);
+  pointer-events: auto;
+}
+
+.message__quickbtn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink-soft);
+  font-size: 11.5px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.message__quickbtn:hover:not(:disabled) {
+  background: var(--paper-hover, var(--paper-sunken));
+  color: var(--ink);
+}
+
+.message__quickbtn--done {
+  color: var(--ok);
+}
+
+.message__quickbtn--icon {
+  padding: 0 6px;
+}
+
+.message__quickbar-reactions {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+}
+
+.message__quickbtn--emoji {
+  width: 26px;
+  padding: 0;
+  font-size: 13.5px;
+  line-height: 1;
+}
+
+.message__quickbtn--emoji-active {
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 40%, transparent);
+}
+
+.message__quickbar-sep {
+  width: 1px;
+  height: 14px;
+  margin: 0 3px;
+  background: var(--line);
+  flex: none;
+}
+
+.message__mobile-more {
+  display: none;
+  appearance: none;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink-faint);
+  font-size: 11.5px;
+  line-height: 1;
+  padding: 2px 8px;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.message__mobile-more:hover {
+  background: var(--paper-sunken);
+  border-color: var(--line);
+  color: var(--ink);
+}
+
+/* ------------------------------------------------------------ 多选模式 */
+
+.message--selectable {
+  position: relative;
+  border-radius: 12px;
+  padding: 4px 6px;
+  margin-inline: -6px;
+  cursor: pointer;
+  transition: background 0.14s ease;
+}
+
+.message--selectable:hover {
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
+}
+
+.message--selected {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+
+.message--selected:hover {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+}
+
+.message__select {
+  position: relative;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  align-self: flex-start;
+  margin-top: 20px;
+  width: 28px;
+  height: 28px;
+  cursor: pointer;
+}
+
+.message--grouped .message__select {
+  margin-top: 4px;
+}
+
+/* 无论左/右消息，勾选框统一排在左侧纵列 */
+.message--own .message__select {
+  order: 10;
+  margin-right: auto;
+}
+
+.message__select-input {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.message__select-box {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: 1.5px solid var(--line-strong);
+  background: var(--paper-raised);
+  color: var(--accent-ink, #fcfaf6);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.14s ease, border-color 0.14s ease, transform 0.1s ease;
+}
+
+.message__select-input:checked + .message__select-box {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.message__select-input:focus-visible + .message__select-box {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* ------------------------------------------------------------ 结构化媒体占位卡片 */
+
+.message__media {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin: 2px 4px 2px 0;
+  padding: 5px 10px 5px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  background: var(--paper-raised);
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--ink-soft);
+  vertical-align: middle;
+  max-width: 100%;
+  box-shadow: 0 1px 2px rgba(58, 48, 34, 0.04);
+}
+
+.message__media[data-own='true'] {
+  background: color-mix(in srgb, var(--paper-elevated, var(--paper-raised)) 78%, transparent);
+}
+
+.message__media-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  background: var(--paper-sunken);
+  color: var(--accent);
+  flex: none;
+}
+
+.message__media-info {
+  display: inline-flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.message__media-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink);
+  line-height: 1.25;
+}
+
+.message__media-hint {
+  font-size: 10.5px;
+  color: var(--ink-faint);
+  line-height: 1.2;
+}
+
+/* ------------------------------------------------------------ 气泡内图片与表情包附件 */
+
+.message__attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 6px;
+  max-width: 100%;
+}
+
+.message__attachments:last-child {
+  margin-bottom: 0;
+}
+
+.message__attachments--multi {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  max-width: 300px;
+}
+
+.message__attachment-image-btn {
+  appearance: none;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--paper-sunken);
+  overflow: hidden;
+  display: block;
+  max-width: 260px;
+  cursor: zoom-in;
+  line-height: 0;
+  transition: transform 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.message__attachment-image-btn:hover {
+  border-color: var(--line-strong);
+  box-shadow: var(--shadow-soft);
+}
+
+.message__attachment-image {
+  display: block;
+  width: 100%;
+  max-width: 260px;
+  max-height: 240px;
+  object-fit: cover;
+  border-radius: 9px;
+}
+
+.message__attachments--multi .message__attachment-image-btn {
+  max-width: none;
+}
+
+.message__attachments--multi .message__attachment-image {
+  height: 112px;
+  max-height: 112px;
+}
+
+.message__attachment-sticker-btn {
+  appearance: none;
+  padding: 4px;
+  border: 1px solid transparent;
+  border-radius: 12px;
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: zoom-in;
+  line-height: 0;
+  transition: transform 0.14s ease, background 0.14s ease, border-color 0.14s ease;
+}
+
+.message__attachment-sticker-btn:hover {
+  transform: scale(1.03);
+  background: color-mix(in srgb, var(--paper-sunken) 65%, transparent);
+  border-color: var(--line);
+}
+
+.message__attachment-sticker {
+  display: block;
+  max-width: 140px;
+  max-height: 140px;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  border-radius: 10px;
+}
+
+/* 纯表情包消息：轻边框/去重底色，像原生 IM 表情包一样清爽 */
+.message__bubble--sticker-only,
+.message--own .message__bubble--sticker-only,
+.message--inbound .message__bubble--sticker-only {
+  padding: 4px 6px;
+  background: color-mix(in srgb, var(--paper-raised) 55%, transparent);
+  border-color: var(--line-hairline, var(--line));
+  box-shadow: none;
+}
+
+/* ------------------------------------------------------------ 表情回应胶囊行 */
+
+.message__reactions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin-top: 5px;
+  max-width: 100%;
+}
+
+.message__reactions--own {
+  justify-content: flex-end;
+  align-self: flex-end;
+}
+
+.message__reaction-pill {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--paper-raised);
+  color: var(--ink-soft);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.1s ease;
+}
+
+.message__reaction-pill:hover:not(:disabled) {
+  background: var(--paper-hover, var(--paper-sunken));
+  border-color: var(--line-strong);
+  color: var(--ink);
+}
+
+.message__reaction-pill:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+.message__reaction-pill:disabled {
+  cursor: default;
+  opacity: 0.78;
+}
+
+.message__reaction-pill--active {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  color: var(--ink);
+  font-weight: 500;
+}
+
+.message__reaction-pill--active:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 22%, var(--paper-raised));
+  border-color: var(--accent);
+}
+
+.message__reaction-emoji {
+  font-size: 13px;
+  line-height: 1;
+}
+
+.message__reaction-count {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ------------------------------------------------------------ 气泡内引用块间距 */
+
+.message__bubble .quote-block {
+  margin-bottom: 6px;
+}
+
+.message__bubble .quote-block:last-child {
+  margin-bottom: 0;
+}
+
+/* ------------------------------------------------------------ 夜间模式微调 */
+
+:root[data-theme='dark'] .messages__time-divider-pill {
+  background: var(--paper-raised);
+  border-color: var(--line);
+  color: var(--ink-faint);
+}
+
+:root[data-theme='dark'] .message__quickbar {
+  background: var(--paper-elevated);
+  border-color: var(--line-strong);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.42);
+}
+
+:root[data-theme='dark'] .message__media {
+  background: var(--paper-elevated);
+  border-color: var(--line-strong);
+  box-shadow: none;
+}
+
+:root[data-theme='dark'] .message__media-icon {
+  background: var(--paper-sunken);
+  color: var(--accent);
+}
+
+:root[data-theme='dark'] .message__select-box {
+  background: var(--paper-elevated);
+  border-color: var(--line-strong);
+}
+
+:root[data-theme='dark'] .message__attachment-image-btn {
+  background: var(--paper-sunken);
+  border-color: var(--line);
+}
+
+:root[data-theme='dark'] .message__bubble--sticker-only,
+:root[data-theme='dark'] .message--own .message__bubble--sticker-only,
+:root[data-theme='dark'] .message--inbound .message__bubble--sticker-only {
+  background: color-mix(in srgb, var(--paper-elevated) 50%, transparent);
+  border-color: var(--line);
+}
+
+:root[data-theme='dark'] .message__reaction-pill {
+  background: var(--paper-elevated);
+  border-color: var(--line);
+  color: var(--ink-soft);
+}
+
+:root[data-theme='dark'] .message__reaction-pill--active {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  color: var(--ink);
+}
+
+/* ------------------------------------------------------------ 窄屏 / 触控适配 */
+
+@media (max-width: 900px), (hover: none) {
+  .message__quickbar {
+    display: none;
+  }
+
+  .message__mobile-more {
+    display: inline-flex;
+    min-width: 44px;
+    min-height: 44px;
+    padding-inline: 10px;
+  }
+
+  .message__reaction-pill {
+    min-width: 44px;
+    min-height: 44px;
+    padding: 0 11px;
+  }
+
+  .message__attachment-image {
+    max-width: 220px;
+    max-height: 200px;
+  }
+
+  .message__attachment-sticker {
+    max-width: 120px;
+    max-height: 120px;
+  }
+
+  .message__select {
+    min-width: 44px;
+    min-height: 44px;
+    margin-top: 12px;
+    margin-left: -6px;
+  }
+
+  .message--grouped .message__select {
+    margin-top: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .message__quickbar,
+  .message--grouped .message__avatar,
+  .message--grouped .message__time,
+  .message--selectable,
+  .message__select-box,
+  .message__attachment-image-btn,
+  .message__attachment-sticker-btn,
+  .message__reaction-pill {
+    transition: none;
+  }
+}

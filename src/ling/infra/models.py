@@ -304,6 +304,7 @@ class Window(Base, TimestampMixin):
     last_message_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    last_read_sequence: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     # 置顶时刻（迁移 0059）。``NULL`` = 没置顶。
     #
@@ -570,6 +571,15 @@ class Message(Base):
         String(64), nullable=True, index=True
     )
     attachment_display: Mapped[str | None] = mapped_column(Text, nullable=True)
+    reply_to_message_id: Mapped[str | None] = mapped_column(
+        String(64),
+        ForeignKey("messages.id", ondelete="SET NULL", name="fk_messages_reply_to_message_id"),
+        nullable=True,
+        index=True,
+    )
+    attachments_json: Mapped[list[dict[str, Any]] | None] = mapped_column(
+        JSON(none_as_null=True), nullable=True
+    )
     text: Mapped[str] = mapped_column(Text, default="")
     recovery_record_only: Mapped[bool] = mapped_column(Boolean, default=False, server_default=sa.false())
     output_modality: Mapped[str] = mapped_column(String(16), default="text", server_default="text")
@@ -652,6 +662,29 @@ class Message(Base):
     recall_attempted_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow
+    )
+
+
+class MessageReaction(Base):
+    """消息上的表情回应（每个主体对同一消息的同一 emoji 最多一条）。"""
+
+    __tablename__ = "message_reactions"
+    __table_args__ = (
+        UniqueConstraint("message_id", "subject_id", "emoji", name="uq_message_reactions_msg_subj_emoji"),
+        Index("ix_message_reactions_window_msg", "window_id", "message_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    window_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("windows.id", ondelete="CASCADE"), index=True
+    )
+    message_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("messages.id", ondelete="CASCADE"), index=True
+    )
+    subject_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    emoji: Mapped[str] = mapped_column(String(32), nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow
     )

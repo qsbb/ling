@@ -8,6 +8,7 @@
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, ApiError, serverNowMsFromResponse } from './api';
+import { bubbleText } from './displayText';
 import { explainError, type ExplainedError } from './errors';
 import {
   fetchVoiceMessages,
@@ -30,6 +31,10 @@ import {
 import type {
   ChatMessage,
   DeltaData,
+  MessageAttachment,
+  MessageReactionSummary,
+  ReplyPreview,
+  SendTurnOptions,
   SessionRecord,
   SseEvent,
   TurnDeferredData,
@@ -46,6 +51,134 @@ const SESSION_LIST_POLL_MS = 5_000;
 /** 一页历史条数。与后端 `list_messages` 的上限（500）留出余量。 */
 const PAGE_SIZE = 100;
 const STOP_FALLBACK_MS = 5_000;
+const SEEN_COUNTS_STORAGE_KEY = 'ling.chat.seenCounts.v1';
+const LAST_PREVIEW_STORAGE_KEY = 'ling.chat.lastPreviews.v1';
+const MAX_STORED_SESSION_META = 200;
+const QUOTE_PREFIX_RE = /^>\s*\[quote:[^\]\n]*\][^\n]*\n+/;
+
+function readStoredNumberMap(key: string): Record<string, number> {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return {};
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const result: Record<string, number> = {};
+    for (const [id, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+        result[id] = Math.trunc(value);
+      }
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
+
+function readStoredStringMap(key: string): Record<string, string> {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return {};
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const result: Record<string, string> = {};
+    for (const [id, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof value === 'string' && value.trim()) {
+        result[id] = value;
+      }
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
+
+function writeStoredMap(key: string, map: Record<string, number | string>): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    const entries = Object.entries(map);
+    const trimmed =
+      entries.length > MAX_STORED_SESSION_META
+        ? Object.fromEntries(entries.slice(entries.length - MAX_STORED_SESSION_META))
+        : map;
+    window.localStorage.setItem(key, JSON.stringify(trimmed));
+  } catch {
+    // 隐私模式或存储配额不足时静默降级，绝不影响聊天主流程。
+  }
+}
+
+function summarizeMessagePreview(message: UiMessage): string {
+  if (message.recalledAt) return '消息已撤回';
+  const cleaned = bubbleText(message.text).replace(QUOTE_PREFIX_RE, '').replace(/\s+/g, ' ').trim();
+  const attachmentFallback =
+    message.attachments?.some((att) => att.kind === 'sticker')
+      ? '[表情包]'
+      : message.attachments?.some((att) => att.kind === 'image')
+        ? '[图片]'
+        : '';
+  const base =
+    cleaned ||
+    attachmentFallback ||
+    (message.outputModality === 'voice' ? '[语音]' : message.silenceReason ? '（沉默）' : '');
+  if (!base) return '';
+  const prefixed =
+    message.role === 'user' && message.senderName ? `${message.senderName}: ${base}` : base;
+  return prefixed.length > 60 ? `${prefixed.slice(0, 60)}…` : prefixed;
+}
+
+function lastPreviewFromMessages(list: UiMessage[]): string | null {
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const item = list[i];
+    if (!item || item.system) continue;
+    const snippet = summarizeMessagePreview(item);
+    if (snippet) return snippet;
+  }
+  return null;
+}
+
+function shallowEqualNumberMap(a: Record<string, number>, b: Record<string, number>): boolean {
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    if (a[key] !== b[key]) return false;
+  }
+  return true;
+}
+
+function applyOptimisticReaction(
+  reactions: MessageReactionSummary[] | undefined,
+  emoji: string,
+): MessageReactionSummary[] {
+  const list = reactions ? reactions.map((item) => ({ ...item })) : [];
+  const index = list.findIndex((item) => item.emoji === emoji);
+  if (index === -1) {
+    list.push({ emoji, count: 1, reacted_by_me: true });
+    return list;
+  }
+  const existing = list[index]!;
+  if (existing.reacted_by_me) {
+    if (existing.count <= 1) {
+      list.splice(index, 1);
+    } else {
+      list[index] = { ...existing, count: existing.count - 1, reacted_by_me: false };
+    }
+  } else {
+    list[index] = { ...existing, count: existing.count + 1, reacted_by_me: true };
+  }
+  return list;
+}
+
+function maxSequenceFromMessages(list: UiMessage[]): number {
+  let maxSeq = 0;
+  for (const item of list) {
+    if (typeof item.sequence === 'number' && Number.isFinite(item.sequence) && item.sequence > maxSeq) {
+      maxSeq = item.sequence;
+    }
+  }
+  return maxSeq;
+}
 
 export interface UiMessage {
   key: string;
@@ -90,6 +223,13 @@ export interface UiMessage {
    * 可选：既有测试 fixture 按旧字段集构造，缺省按 `null` 处理（= 不可作游标）。
    */
   sequence?: number | null;
+  /** Phase 2 结构化引用、附件与表情回应（旧服务端/fixture 缺省时安全兜底）。 */
+  replyToMessageId?: string | null;
+  replyPreview?: ReplyPreview | null;
+  attachments?: MessageAttachment[];
+  reactions?: MessageReactionSummary[];
+  /** 本地失败重发时保留的原始发送选项（不落库）。 */
+  sendOptions?: SendTurnOptions;
 }
 
 export interface LiveTurn {
@@ -154,6 +294,10 @@ function buildServerMessage(message: ChatMessage): UiMessage {
     recalledAt: optionalText(message.recalled_at) ?? optionalText(message.retracted_at),
     recalledByActor: Boolean(optionalText(message.recalled_at)),
     sequence: typeof message.sequence === 'number' ? message.sequence : null,
+    replyToMessageId: message.reply_to_message_id ?? null,
+    replyPreview: message.reply_preview ?? null,
+    attachments: Array.isArray(message.attachments) ? message.attachments : [],
+    reactions: Array.isArray(message.reactions) ? message.reactions : [],
   };
 }
 
@@ -189,6 +333,10 @@ function emptyActor(key: string, turnId: string | null): UiMessage {
     recalledAt: null,
     recalledByActor: false,
     sequence: null,
+    replyToMessageId: null,
+    replyPreview: null,
+    attachments: [],
+    reactions: [],
   };
 }
 
@@ -200,6 +348,7 @@ interface PumpOptions {
   turnId: string | null;
   actorKey: string;
   userKey: string | null;
+  sendOptions?: SendTurnOptions;
 }
 
 export interface ChatState {
@@ -218,16 +367,22 @@ export interface ChatState {
   /** 取更早的一页，并把它拼在现有消息前面（失败只落 notice，不动现有视图）。 */
   loadOlder: () => void;
   loadError: ExplainedError | null;
-  send: (text: string) => void;
+  send: (text: string, options?: SendTurnOptions) => void;
   resend: (message: UiMessage) => void;
   retry: (turnId: string) => void;
   stop: () => void;
+  toggleReaction: (messageId: string, emoji: string) => Promise<void>;
   reloadMessages: () => void;
   reloadSessions: () => void;
   createSession: () => void;
   renameSession: (sessionId: string, title: string) => Promise<boolean>;
   pinSession: (sessionId: string, pinned: boolean) => Promise<void>;
   moveSession: (sessionId: string, anchorId: string, before: boolean) => Promise<void>;
+  archiveSession: (sessionId: string) => Promise<void>;
+  unarchiveSession: (sessionId: string) => Promise<void>;
+  markSessionRead: (sessionId: string) => void;
+  unreadBySession: Record<string, number>;
+  lastPreviewBySession: Record<string, string>;
   selectSession: (sessionId: string) => void;
   dismissNotice: () => void;
   recallProposals: RecallProposalView[];
@@ -397,8 +552,15 @@ export function useChat(
    */
   const [voices, setVoices] = useState<Map<string, VoiceMessageView>>(new Map());
   const [voicesUnavailable, setVoicesUnavailable] = useState(false);
+  const [unreadBySession, setUnreadBySession] = useState<Record<string, number>>({});
+  const [lastPreviewBySession, setLastPreviewBySession] = useState<Record<string, string>>(() =>
+    readStoredStringMap(LAST_PREVIEW_STORAGE_KEY),
+  );
 
   const currentIdRef = useRef<string | null>(null);
+  const sessionsRef = useRef<SessionRecord[]>([]);
+  const seenCountsRef = useRef<Record<string, number>>(readStoredNumberMap(SEEN_COUNTS_STORAGE_KEY));
+  const lastReportedReadSeqRef = useRef<Record<string, number>>({});
   const liveRef = useRef<LiveTurn | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const messagesRef = useRef<UiMessage[]>([]);
@@ -410,8 +572,104 @@ export function useChat(
   const sessionsAppliedRef = useRef(0);
 
   useEffect(() => {
+    sessionsRef.current = sessions;
+  }, [sessions]);
+
+  useEffect(() => {
     messagesRef.current = messages;
   }, [messages]);
+
+  const reportReadToServer = useCallback((sessionId: string, sequence: number, force: boolean) => {
+    if (!sessionId) return;
+    const normalized = Math.max(0, Math.trunc(sequence));
+    const lastReported = lastReportedReadSeqRef.current[sessionId] ?? -1;
+    if (!force && (normalized <= 0 || normalized <= lastReported)) return;
+    if (normalized <= lastReported && !force) return;
+    lastReportedReadSeqRef.current[sessionId] = Math.max(lastReported, normalized);
+    void api.markSessionRead(sessionId, normalized).catch(() => undefined);
+  }, []);
+
+  const syncSessionReadState = useCallback(
+    (sessionId: string, explicit: boolean) => {
+      if (!sessionId) return;
+      const found = sessionsRef.current.find((item) => item.session_id === sessionId);
+      const knownCount =
+        found && typeof found.message_count === 'number' && Number.isFinite(found.message_count)
+          ? Math.max(0, Math.trunc(found.message_count))
+          : null;
+      if (knownCount !== null) {
+        const prevSeen = seenCountsRef.current[sessionId] ?? 0;
+        if (knownCount !== prevSeen) {
+          seenCountsRef.current = {
+            ...seenCountsRef.current,
+            [sessionId]: Math.max(prevSeen, knownCount),
+          };
+          writeStoredMap(SEEN_COUNTS_STORAGE_KEY, seenCountsRef.current);
+        }
+      }
+      setUnreadBySession((prev) => {
+        if (!(sessionId in prev)) return prev;
+        const next = { ...prev };
+        delete next[sessionId];
+        return next;
+      });
+      const activeMaxSeq =
+        currentIdRef.current === sessionId ? maxSequenceFromMessages(messagesRef.current) : 0;
+      const serverLatestSeq =
+        found && typeof found.latest_sequence === 'number' && Number.isFinite(found.latest_sequence)
+          ? Math.max(0, Math.trunc(found.latest_sequence))
+          : 0;
+      const hasServerCursor =
+        found !== undefined &&
+        (typeof found.latest_sequence === 'number' || typeof found.unread_count === 'number');
+      const targetSeq = Math.max(serverLatestSeq, activeMaxSeq, knownCount ?? 0);
+
+      if (found && (found.unread_count ?? 0) > 0) {
+        setSessions((prev) =>
+          prev.map((item) =>
+            item.session_id === sessionId
+              ? {
+                  ...item,
+                  unread_count: 0,
+                  last_read_sequence: Math.max(item.last_read_sequence ?? 0, targetSeq),
+                }
+              : item,
+          ),
+        );
+      }
+
+      if (explicit) {
+        reportReadToServer(sessionId, targetSeq, true);
+      } else if (hasServerCursor && (targetSeq > 0 || (found?.unread_count ?? 0) > 0)) {
+        reportReadToServer(sessionId, targetSeq, (found?.unread_count ?? 0) > 0);
+      }
+    },
+    [reportReadToServer],
+  );
+
+  const markSessionRead = useCallback(
+    (sessionId: string) => {
+      syncSessionReadState(sessionId, true);
+    },
+    [syncSessionReadState],
+  );
+
+  const recordSessionPreview = useCallback((sessionId: string, list: UiMessage[]) => {
+    if (!sessionId || list.length === 0) return;
+    const snippet = lastPreviewFromMessages(list);
+    if (!snippet) return;
+    setLastPreviewBySession((prev) => {
+      if (prev[sessionId] === snippet) return prev;
+      const next = { ...prev, [sessionId]: snippet };
+      writeStoredMap(LAST_PREVIEW_STORAGE_KEY, next);
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!currentId || messages.length === 0) return;
+    recordSessionPreview(currentId, messages);
+  }, [currentId, messages, recordSessionPreview]);
 
   useEffect(() => {
     activeTurnRef.current = activeTurn;
@@ -471,9 +729,76 @@ export function useChat(
       seen.add(item.session_id);
       return true;
     });
+    sessionsRef.current = unique;
     setSessions(unique);
+
+    // 优先采用 Phase 2 服务端权威摘要与未读数，旧服务端回退到本地 message_count 基线。
+    const activeId = currentIdRef.current;
+    const nextSeen = { ...seenCountsRef.current };
+    let seenChanged = false;
+    const nextUnread: Record<string, number> = {};
+    const serverPreviews: Record<string, string> = {};
+    for (const item of unique) {
+      const count =
+        typeof item.message_count === 'number' && Number.isFinite(item.message_count)
+          ? Math.max(0, Math.trunc(item.message_count))
+          : 0;
+      if (typeof item.last_message_preview === 'string' && item.last_message_preview.trim()) {
+        serverPreviews[item.session_id] = item.last_message_preview.trim();
+      }
+      const hasServerUnread =
+        typeof item.unread_count === 'number' && Number.isFinite(item.unread_count);
+      const recorded = nextSeen[item.session_id];
+      if (item.session_id === activeId) {
+        const target = Math.max(recorded ?? 0, count);
+        if (recorded !== target) {
+          nextSeen[item.session_id] = target;
+          seenChanged = true;
+        }
+        if (hasServerUnread && (item.unread_count ?? 0) > 0) {
+          const seq = Math.max(item.latest_sequence ?? 0, count);
+          reportReadToServer(activeId, seq, true);
+        }
+      } else if (hasServerUnread) {
+        const unread = Math.max(0, Math.trunc(item.unread_count!));
+        if (unread > 0) nextUnread[item.session_id] = unread;
+        if (recorded !== count) {
+          nextSeen[item.session_id] = count;
+          seenChanged = true;
+        }
+      } else if (recorded === undefined) {
+        // 首次在本浏览器见到该会话时，以当前条数为基线，避免旧历史全部亮红点。
+        nextSeen[item.session_id] = count;
+        seenChanged = true;
+      } else if (count > recorded) {
+        nextUnread[item.session_id] = count - recorded;
+      } else if (count < recorded) {
+        nextSeen[item.session_id] = count;
+        seenChanged = true;
+      }
+    }
+    if (seenChanged) {
+      seenCountsRef.current = nextSeen;
+      writeStoredMap(SEEN_COUNTS_STORAGE_KEY, nextSeen);
+    }
+    if (Object.keys(serverPreviews).length > 0) {
+      setLastPreviewBySession((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const [id, preview] of Object.entries(serverPreviews)) {
+          if (next[id] !== preview) {
+            next[id] = preview;
+            changed = true;
+          }
+        }
+        if (!changed) return prev;
+        writeStoredMap(LAST_PREVIEW_STORAGE_KEY, next);
+        return next;
+      });
+    }
+    setUnreadBySession((prev) => (shallowEqualNumberMap(prev, nextUnread) ? prev : nextUnread));
     return unique;
-  }, []);
+  }, [reportReadToServer]);
 
   const reloadSessions = useCallback(() => {
     void loadSessions().catch(() => undefined);
@@ -502,6 +827,7 @@ export function useChat(
       if (viewWasEmpty) {
         setHasMoreHistory(data.messages.length >= PAGE_SIZE);
       }
+      syncSessionReadState(sessionId, false);
     } catch (error) {
       if (currentIdRef.current !== sessionId) return;
       const explained = explainError(error);
@@ -509,7 +835,7 @@ export function useChat(
     } finally {
       if (currentIdRef.current === sessionId) setLoadingMessages(false);
     }
-  }, []);
+  }, [syncSessionReadState]);
 
   /**
    * 往上取一页。
@@ -693,6 +1019,7 @@ export function useChat(
         }
         currentIdRef.current = target;
         setCurrentId(target);
+        syncSessionReadState(target, false);
         setBootstrapping(false);
         await Promise.all([
           loadMessages(target),
@@ -710,7 +1037,7 @@ export function useChat(
     return () => {
       cancelled = true;
     };
-  }, [routeSessionId, loadMessages, loadRecallProposals, loadSessions, commitLive]);
+  }, [routeSessionId, loadMessages, loadRecallProposals, loadSessions, loadVoices, commitLive, syncSessionReadState]);
 
   useEffect(() => {
     if (!currentId) return;
@@ -941,6 +1268,18 @@ export function useChat(
             errorTraceId: null,
             retriable: serverMessage.state === 'stopped',
             local: false,
+            ...(serverMessage.reply_to_message_id !== undefined
+              ? { replyToMessageId: serverMessage.reply_to_message_id }
+              : {}),
+            ...(serverMessage.reply_preview !== undefined
+              ? { replyPreview: serverMessage.reply_preview }
+              : {}),
+            ...(Array.isArray(serverMessage.attachments)
+              ? { attachments: serverMessage.attachments }
+              : {}),
+            ...(Array.isArray(serverMessage.reactions)
+              ? { reactions: serverMessage.reactions }
+              : {}),
           });
         } else {
           updateActor({
@@ -1022,6 +1361,21 @@ export function useChat(
                 errorCode: null,
                 senderName: optionalText(data.user_message.sender_name),
                 senderId: optionalText(data.user_message.sender_id),
+                ...(typeof data.user_message.text === 'string' && data.user_message.text
+                  ? { text: data.user_message.text }
+                  : {}),
+                ...(data.user_message.reply_to_message_id !== undefined
+                  ? { replyToMessageId: data.user_message.reply_to_message_id }
+                  : {}),
+                ...(data.user_message.reply_preview !== undefined
+                  ? { replyPreview: data.user_message.reply_preview }
+                  : {}),
+                ...(Array.isArray(data.user_message.attachments)
+                  ? { attachments: data.user_message.attachments }
+                  : {}),
+                ...(Array.isArray(data.user_message.reactions)
+                  ? { reactions: data.user_message.reactions }
+                  : {}),
               });
             } else if (userKey) {
               updateUser({ state: 'completed', local: false });
@@ -1125,7 +1479,13 @@ export function useChat(
       try {
         const response =
           kind === 'send'
-            ? await api.sendTurn(sessionId, options.clientTurnId ?? '', options.text ?? '', controller.signal)
+            ? await api.sendTurn(
+                sessionId,
+                options.clientTurnId ?? '',
+                options.text ?? '',
+                controller.signal,
+                options.sendOptions,
+              )
             : await api.retryTurn(turnId ?? '', controller.signal);
         streamServerNowMs = serverNowMsFromResponse(response);
         await consumeSse(response, handleEvent, {
@@ -1215,13 +1575,55 @@ export function useChat(
 
   /* ------------------------------------------------------------ 用户动作 */
   const send = useCallback(
-    (rawText: string) => {
+    (rawText: string, options?: SendTurnOptions) => {
       const text = rawText.trim();
       const sessionId = currentIdRef.current;
-      if (!text || !sessionId || liveRef.current) return;
+      const evidenceIds = options?.attachmentEvidenceIds?.filter(Boolean) ?? [];
+      const stickerId = options?.stickerId?.trim() || null;
+      const replyToMessageId = options?.replyToMessageId?.trim() || null;
+      const hasPayload = Boolean(text) || evidenceIds.length > 0 || Boolean(stickerId);
+      if (!hasPayload || !sessionId || liveRef.current) return;
+      const normalizedOptions: SendTurnOptions | undefined =
+        replyToMessageId || evidenceIds.length > 0 || stickerId
+          ? {
+              ...(replyToMessageId ? { replyToMessageId } : {}),
+              ...(evidenceIds.length > 0 ? { attachmentEvidenceIds: evidenceIds } : {}),
+              ...(stickerId ? { stickerId } : {}),
+            }
+          : undefined;
       const clientTurnId = newClientTurnId();
       const userKey = `local-user-${clientTurnId}`;
       const actorKey = `local-actor-${clientTurnId}`;
+      const quotedTarget = replyToMessageId
+        ? messagesRef.current.find((item) => item.messageId === replyToMessageId) ?? null
+        : null;
+      const optimisticReplyPreview: ReplyPreview | null = quotedTarget
+        ? {
+            message_id: quotedTarget.messageId ?? replyToMessageId!,
+            sender_name: quotedTarget.senderName,
+            role: quotedTarget.system ? 'system' : quotedTarget.role,
+            excerpt: quotedTarget.recalledAt
+              ? '原消息已撤回'
+              : summarizeMessagePreview(quotedTarget) || '…',
+            recalled: Boolean(quotedTarget.recalledAt),
+          }
+        : null;
+      const optimisticAttachments: MessageAttachment[] = [
+        ...evidenceIds.map((evidenceId) => ({
+          kind: 'image' as const,
+          evidence_id: evidenceId,
+          preview_url: api.mediaPreviewUrl(sessionId, evidenceId),
+        })),
+        ...(stickerId
+          ? [
+              {
+                kind: 'sticker' as const,
+                sticker_id: stickerId,
+                label: '表情包',
+              },
+            ]
+          : []),
+      ];
       setMessages((prev) => [
         ...prev,
         {
@@ -1231,7 +1633,7 @@ export function useChat(
           clientTurnId,
           role: 'user',
           system: false,
-          text,
+          text: text || (stickerId ? '[表情包]' : ''),
           state: 'pending',
           createdAt: new Date().toISOString(),
           modelLabel: null,
@@ -1248,6 +1650,11 @@ export function useChat(
           recalledAt: null,
           recalledByActor: false,
           sequence: null,
+          replyToMessageId,
+          replyPreview: optimisticReplyPreview,
+          attachments: optimisticAttachments,
+          reactions: [],
+          sendOptions: normalizedOptions,
         },
       ]);
       void pump({
@@ -1258,6 +1665,7 @@ export function useChat(
         turnId: null,
         actorKey,
         userKey,
+        sendOptions: normalizedOptions,
       });
     },
     [pump],
@@ -1290,10 +1698,45 @@ export function useChat(
         turnId: null,
         actorKey: `local-actor-${message.clientTurnId}`,
         userKey: message.key,
+        sendOptions: message.sendOptions,
       });
     },
     [pump],
   );
+
+  const toggleReaction = useCallback(async (messageId: string, emoji: string) => {
+    const sessionId = currentIdRef.current;
+    const cleanEmoji = emoji.trim();
+    if (!sessionId || !messageId || !cleanEmoji) return;
+    const target = messagesRef.current.find((item) => item.messageId === messageId);
+    const previousReactions = target?.reactions;
+    setMessages((prev) =>
+      prev.map((item) =>
+        item.messageId === messageId
+          ? { ...item, reactions: applyOptimisticReaction(item.reactions, cleanEmoji) }
+          : item,
+      ),
+    );
+    try {
+      const result = await api.toggleMessageReaction(sessionId, messageId, cleanEmoji);
+      if (currentIdRef.current !== sessionId) return;
+      setMessages((prev) =>
+        prev.map((item) =>
+          item.messageId === messageId ? { ...item, reactions: result.reactions } : item,
+        ),
+      );
+    } catch (error) {
+      if (currentIdRef.current === sessionId) {
+        setMessages((prev) =>
+          prev.map((item) =>
+            item.messageId === messageId ? { ...item, reactions: previousReactions ?? [] } : item,
+          ),
+        );
+      }
+      const explained = explainError(error);
+      setNotice({ kind: 'error', text: `回应失败：${explained.reason}` });
+    }
+  }, []);
 
   const retry = useCallback(
     (turnId: string) => {
@@ -1463,10 +1906,66 @@ export function useChat(
     await refreshOrder();
   }, [refreshOrder]);
 
-  const selectSession = useCallback((sessionId: string) => {
-    if (sessionId === currentIdRef.current) return;
-    navigate(routePath({ name: 'chat', sessionId }));
-  }, []);
+  const archiveSession = useCallback(
+    async (sessionId: string) => {
+      try {
+        await api.archiveSession(sessionId);
+        sessionsRevisionRef.current += 1;
+        setUnreadBySession((prev) => {
+          if (!(sessionId in prev)) return prev;
+          const next = { ...prev };
+          delete next[sessionId];
+          return next;
+        });
+        setSessions((prev) => prev.filter((session) => session.session_id !== sessionId));
+        const refreshed = await loadSessions().catch(() => null);
+        if (currentIdRef.current === sessionId) {
+          const remaining =
+            refreshed?.filter((item) => item.session_id !== sessionId && !item.archived) ??
+            sessionsRef.current.filter((item) => item.session_id !== sessionId && !item.archived);
+          const next = remaining[0];
+          if (next) {
+            navigate(routePath({ name: 'chat', sessionId: next.session_id }), { replace: true });
+          }
+        }
+      } catch (error) {
+        const explained = explainError(error);
+        setNotice({ kind: 'error', text: `归档失败：${explained.reason}` });
+      }
+    },
+    [loadSessions],
+  );
+
+  const unarchiveSession = useCallback(
+    async (sessionId: string) => {
+      try {
+        const updated = await api.unarchiveSession(sessionId);
+        sessionsRevisionRef.current += 1;
+        if (updated && updated.session_id) {
+          setSessions((prev) => {
+            const exists = prev.some((session) => session.session_id === updated.session_id);
+            return exists
+              ? prev.map((session) => (session.session_id === updated.session_id ? updated : session))
+              : [updated, ...prev];
+          });
+        }
+        await loadSessions().catch(() => undefined);
+      } catch (error) {
+        const explained = explainError(error);
+        setNotice({ kind: 'error', text: `取消归档失败：${explained.reason}` });
+      }
+    },
+    [loadSessions],
+  );
+
+  const selectSession = useCallback(
+    (sessionId: string) => {
+      syncSessionReadState(sessionId, false);
+      if (sessionId === currentIdRef.current) return;
+      navigate(routePath({ name: 'chat', sessionId }));
+    },
+    [syncSessionReadState],
+  );
 
   const reloadRecallProposals = useCallback(() => {
     const sessionId = currentIdRef.current;
@@ -1600,12 +2099,18 @@ export function useChat(
     resend,
     retry,
     stop,
+    toggleReaction,
     reloadMessages,
     reloadSessions,
     createSession,
     renameSession,
     pinSession,
     moveSession,
+    archiveSession,
+    unarchiveSession,
+    markSessionRead,
+    unreadBySession,
+    lastPreviewBySession,
     selectSession,
     dismissNotice,
     recallProposals,

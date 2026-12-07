@@ -308,7 +308,7 @@ describe('夜间回顾（真浏览器）', () => {
     await gardenOpen.first().click();
     // 真的落到那个会话：URL 与页面上的消息都要对得上。
     await page.waitForURL(/\/s\/win_mem_garden$/);
-    await page.getByText('来自 win_mem_garden 的一句话').waitFor({ state: 'visible' });
+    await page.getByTestId('message-scroll').getByText('来自 win_mem_garden 的一句话').waitFor({ state: 'visible' });
     await shot(page, 'H-source-garden.png');
 
     // 回来看第二条，必须跳到**另一个**窗口，不是第一条那个。
@@ -321,7 +321,7 @@ describe('夜间回顾（真浏览器）', () => {
     expect(await bridgeOpen.first().getAttribute('data-window-id')).toBe('win_mem_bridge');
     await bridgeOpen.first().click();
     await page.waitForURL(/\/s\/win_mem_bridge$/);
-    await page.getByText('来自 win_mem_bridge 的一句话').waitFor({ state: 'visible' });
+    await page.getByTestId('message-scroll').getByText('来自 win_mem_bridge 的一句话').waitFor({ state: 'visible' });
     await shot(page, 'H-source-bridge.png');
   }, CASE_TIMEOUT);
 

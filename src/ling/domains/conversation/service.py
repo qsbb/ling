@@ -13,13 +13,14 @@ import logging
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Literal, cast
+from typing import Any, Literal, cast
 
 from sqlalchemy import (
     ColumnElement,
     Table,
     and_,
     bindparam,
+    case,
     delete,
     func,
     literal,
@@ -34,19 +35,25 @@ from ling.contracts.v1 import (
     ChatMessage,
     ContactAvailability,
     ErrorCode,
+    MessageAttachment,
+    MessageReactionSummary,
     Origin,
+    ReplyPreview,
     SessionRecord,
     TurnState,
 )
 from ling.domains.conversation.context_sources import (
     context_sources_available as context_sources_available,
 )
+from ling.domains.conversation.context_sources import media_source_available
 from ling.infra.models import (
     ActorAccount,
     DeliveryReceiptRow,
     HandoffCapsuleRow,
     IdempotencyKey,
+    MediaEvidenceRow,
     Message,
+    MessageReaction,
     Operation,
     Subject,
     Turn,
@@ -61,7 +68,70 @@ logger = logging.getLogger("ling.conversation")
 
 DEFAULT_WINDOW_TITLE = "新的对话"
 MAX_TITLE_LEN = 60
+MAX_PREVIEW_LEN = 80
+MAX_REPLY_EXCERPT_LEN = 120
+RECALLED_PREVIEW_TEXT = "撤回了一条消息"
+RECALLED_REPLY_EXCERPT = "原消息已撤回"
+_ATTACHMENT_KINDS = frozenset({"image", "sticker", "voice", "video", "file"})
+_MESSAGE_ROLES = frozenset({"user", "actor", "system"})
 _WINDOWS_TABLE = cast(Table, Window.__table__)
+
+
+def _truncate_preview(text: str, max_len: int = MAX_PREVIEW_LEN) -> str:
+    collapsed = " ".join((text or "").split())
+    if len(collapsed) <= max_len:
+        return collapsed
+    return collapsed[: max_len - 1] + "…"
+
+
+def _attachment_fallback_label(attachments_json: Sequence[dict[str, Any]] | None) -> str:
+    if not attachments_json:
+        return ""
+    for item in attachments_json:
+        if not isinstance(item, dict):
+            continue
+        kind = str(item.get("kind") or "")
+        label = str(item.get("label") or "").strip()
+        if kind == "sticker":
+            return f"[表情包:{label}]" if label else "[表情包]"
+        if kind == "image":
+            return "[图片]"
+        if kind == "voice":
+            return "[语音]"
+        if kind == "video":
+            return "[视频]"
+        if kind == "file":
+            return f"[文件:{label}]" if label else "[文件]"
+    return ""
+
+
+def _message_preview_text(
+    row: Message, *, recalled_text: str, max_len: int = MAX_PREVIEW_LEN
+) -> str:
+    if row.retracted_at is not None or row.recalled_at is not None:
+        return recalled_text
+    if getattr(row, "memory_hidden_at", None) is not None:
+        return ""
+    if row.output_modality == "voice":
+        return "[语音]"
+    raw = (row.attachment_display or row.text or "").strip()
+    if not raw:
+        raw = _attachment_fallback_label(getattr(row, "attachments_json", None))
+    if not raw:
+        return ""
+    return _truncate_preview(raw, max_len)
+
+
+@dataclass(frozen=True)
+class WindowSummary:
+    """会话列表摘要：最近可见消息预览、最新序号与未读计数。"""
+
+    last_message_preview: str | None = None
+    last_message_at: datetime | None = None
+    last_message_role: Literal["user", "actor", "system"] | None = None
+    latest_sequence: int = 0
+    last_read_sequence: int | None = None
+    unread_count: int = 0
 
 # 渠道窗口 ``title`` 里存的平台窗口标识形如 ``<instance>:<kind>:<target>``，
 # kind 只可能是这两种。其它形态一律当作"不是平台标识"——
@@ -235,6 +305,10 @@ class MessageView:
     speech_delivery_state: str | None = None
     context_sources: tuple[str, ...] = ()
     attachment_display: str | None = None
+    reply_to_message_id: str | None = None
+    reply_preview: ReplyPreview | None = None
+    attachments: tuple[MessageAttachment, ...] = ()
+    reactions: tuple[MessageReactionSummary, ...] = ()
 
     @property
     def attention_text(self) -> str:
@@ -270,6 +344,10 @@ class MessageView:
             retracted_at=self.retracted_at,
             recalled_at=self.recalled_at,
             recall_state=self.recall_state,
+            reply_to_message_id=self.reply_to_message_id,
+            reply_preview=self.reply_preview,
+            attachments=list(self.attachments),
+            reactions=list(self.reactions),
         )
 
 
@@ -677,6 +755,147 @@ class ConversationService:
                 out[str(subject_id)] = value
         return out
 
+    async def window_summaries(
+        self, windows: Sequence[Window]
+    ) -> dict[str, WindowSummary]:
+        """批量加载每个窗口的最近可见消息摘要、最新序号与未读计数（避免 N+1）。"""
+        window_ids = [w.id for w in windows]
+        if not window_ids:
+            return {}
+
+        latest_seq_subq = (
+            select(
+                Message.window_id.label("window_id"),
+                func.max(Message.sequence).label("max_seq"),
+            )
+            .where(Message.window_id.in_(window_ids))
+            .group_by(Message.window_id)
+            .subquery()
+        )
+        latest_rows = (
+            await self._session.scalars(
+                select(Message).join(
+                    latest_seq_subq,
+                    and_(
+                        Message.window_id == latest_seq_subq.c.window_id,
+                        Message.sequence == latest_seq_subq.c.max_seq,
+                    ),
+                )
+            )
+        ).all()
+
+        latest_by_window: dict[str, Message] = {}
+        for row in latest_rows:
+            prev = latest_by_window.get(row.window_id)
+            if prev is None or (
+                int(row.sequence or 0),
+                _as_utc(row.created_at),
+                row.id,
+            ) > (
+                int(prev.sequence or 0),
+                _as_utc(prev.created_at),
+                prev.id,
+            ):
+                latest_by_window[row.window_id] = row
+
+        unread_rows = (
+            await self._session.execute(
+                select(Message.window_id, func.count(Message.id))
+                .join(Window, Window.id == Message.window_id)
+                .where(
+                    Message.window_id.in_(window_ids),
+                    Message.sequence > func.coalesce(Window.last_read_sequence, 0),
+                )
+                .group_by(Message.window_id)
+            )
+        ).all()
+        unread_by_window = {str(wid): int(cnt or 0) for wid, cnt in unread_rows}
+
+        summaries: dict[str, WindowSummary] = {}
+        for window in windows:
+            latest = latest_by_window.get(window.id)
+            latest_seq = int(latest.sequence or 0) if latest is not None else 0
+            last_read = getattr(window, "last_read_sequence", None)
+            if latest is None:
+                preview = None
+                fallback_time = window.last_message_at
+                last_at = _as_utc(fallback_time) if fallback_time is not None else None
+                last_role: Literal["user", "actor", "system"] | None = None
+                unread = 0
+            else:
+                preview_text = _message_preview_text(
+                    latest,
+                    recalled_text=RECALLED_PREVIEW_TEXT,
+                    max_len=MAX_PREVIEW_LEN,
+                )
+                preview = preview_text or None
+                last_at = _as_utc(latest.created_at)
+                last_role = (
+                    cast(Literal["user", "actor", "system"], latest.role)
+                    if latest.role in _MESSAGE_ROLES
+                    else None
+                )
+                unread = unread_by_window.get(window.id, 0)
+            summaries[window.id] = WindowSummary(
+                last_message_preview=preview,
+                last_message_at=last_at,
+                last_message_role=last_role,
+                latest_sequence=latest_seq,
+                last_read_sequence=last_read,
+                unread_count=unread,
+            )
+        return summaries
+
+    async def mark_window_read(
+        self,
+        window_id: str,
+        *,
+        subject_id: str,
+        sequence: int,
+        recovery_owner: bool = False,
+    ) -> tuple[int, int]:
+        """单调推进窗口已读游标（上限钳制到 latest_sequence），返回 (last_read_sequence, unread_count)。"""
+        window = await self.get_window(
+            window_id, subject_id=subject_id, recovery_owner=recovery_owner
+        )
+        latest_seq = int(
+            (
+                await self._session.scalar(
+                    select(func.max(Message.sequence)).where(Message.window_id == window_id)
+                )
+            )
+            or 0
+        )
+        requested = max(0, int(sequence))
+        current = int(window.last_read_sequence or 0)
+        target = min(latest_seq, max(current, requested))
+        monotonic_cursor = case(
+            (Window.last_read_sequence.is_(None), target),
+            (Window.last_read_sequence < target, target),
+            else_=Window.last_read_sequence,
+        )
+        await self._session.execute(
+            _WINDOWS_TABLE.update()
+            .where(Window.id == window_id)
+            .values(last_read_sequence=monotonic_cursor, updated_at=Window.updated_at)
+        )
+        await self._session.refresh(window)
+        # Another request may have read a newly arrived message while this request
+        # waited for the row lock. Never overwrite that cursor with our older cap.
+        final_cursor = int(window.last_read_sequence or 0)
+        unread_count = int(
+            (
+                await self._session.scalar(
+                    select(func.count(Message.id)).where(
+                        Message.window_id == window_id,
+                        Message.sequence > final_cursor,
+                    )
+                )
+            )
+            or 0
+        )
+        return final_cursor, unread_count
+
     @staticmethod
     def to_session_record(
         window: Window,
@@ -684,6 +903,7 @@ class ConversationService:
         display_name: str | None = None,
         familiarity: float | None = None,
         contact_unavailable: ContactAvailability | None = None,
+        summary: WindowSummary | None = None,
     ) -> SessionRecord:
         """窗口 → 契约记录。
 
@@ -696,6 +916,12 @@ class ConversationService:
         """
         channel, _kind, peer_id = window_target(window)
         reason = window.contact_unavailable_reason or contact_unavailable
+        fallback_time = window.last_message_at
+        last_message_at = (
+            summary.last_message_at if summary is not None
+            else _as_utc(fallback_time) if fallback_time is not None
+            else None
+        )
         return SessionRecord(
             session_id=window.id,
             actor_id=window.actor_id,
@@ -714,6 +940,16 @@ class ConversationService:
             pinned=getattr(window, "pinned_at", None) is not None,
             familiarity=familiarity,
             contact_unavailable=ContactAvailability(reason) if reason else None,
+            last_message_preview=summary.last_message_preview if summary is not None else None,
+            last_message_at=last_message_at,
+            last_message_role=summary.last_message_role if summary is not None else None,
+            latest_sequence=summary.latest_sequence if summary is not None else 0,
+            last_read_sequence=(
+                summary.last_read_sequence
+                if summary is not None
+                else getattr(window, "last_read_sequence", None)
+            ),
+            unread_count=summary.unread_count if summary is not None else 0,
         )
 
     async def peer_display_names(
@@ -891,7 +1127,19 @@ class ConversationService:
         attention_state: str | None = None,
         sender_subject_id: str | None = None,
         context_sources: Sequence[str] = (),
+        reply_to_message_id: str | None = None,
+        attachments_json: Sequence[dict[str, Any]] | None = None,
     ) -> MessageView:
+        if reply_to_message_id is not None:
+            target_exists = await self._session.scalar(
+                select(Message.id).where(
+                    Message.id == reply_to_message_id,
+                    Message.window_id == window_id,
+                )
+            )
+            if target_exists is None:
+                raise not_found("被引用的消息不存在")
+        attachments_payload = [dict(item) for item in attachments_json] if attachments_json else None
         seq = sequence if sequence is not None else await self.next_sequence(window_id)
         row = Message(
             id=new_id("msg"),
@@ -910,6 +1158,8 @@ class ConversationService:
             attention_state=attention_state,
             sender_subject_id=sender_subject_id,
             context_sources=list(context_sources) or None,
+            reply_to_message_id=reply_to_message_id,
+            attachments_json=attachments_payload,
             seen_at=utcnow() if attention_state == "seen" else None,
         )
         self._session.add(row)
@@ -921,6 +1171,12 @@ class ConversationService:
             if window.title == DEFAULT_WINDOW_TITLE and role == "user" and text.strip():
                 window.title = text.strip().replace("\n", " ")[:MAX_TITLE_LEN]
         await self._session.flush()
+        if reply_to_message_id is not None or attachments_payload:
+            return (
+                await self._hydrate_message_views(
+                    window_id, [row], viewer_subject_id=sender_subject_id
+                )
+            )[0]
         return self._to_view(row)
 
     async def adopt_input(self, message_id: str | None, window_id: str, **kwargs) -> MessageView:
@@ -936,12 +1192,33 @@ class ConversationService:
             or row.memory_hidden_at is not None or row.role != "user"
         ):
             raise not_found("原消息已删除或撤回")
+        if "reply_to_message_id" in kwargs:
+            reply_id = kwargs["reply_to_message_id"]
+            if reply_id is not None:
+                target_exists = await self._session.scalar(
+                    select(Message.id).where(
+                        Message.id == reply_id,
+                        Message.window_id == window_id,
+                    )
+                )
+                if target_exists is None:
+                    raise not_found("被引用的消息不存在")
+            row.reply_to_message_id = reply_id
+        if "attachments_json" in kwargs:
+            raw_attachments = kwargs["attachments_json"]
+            row.attachments_json = [dict(item) for item in raw_attachments] if raw_attachments else None
         for key in ("text", "turn_id", "handled_as", "handled_reason", "attention_state", "sender_subject_id"):
             if key in kwargs:
                 setattr(row, key, kwargs[key])
         if kwargs.get("attention_state") == "seen":
             row.seen_at = utcnow()
         await self._session.flush()
+        if row.reply_to_message_id is not None or row.attachments_json:
+            return (
+                await self._hydrate_message_views(
+                    window_id, [row], viewer_subject_id=row.sender_subject_id
+                )
+            )[0]
         return self._to_view(row)
 
     async def previously_seen_speakers(
@@ -1122,7 +1399,12 @@ class ConversationService:
         return self._to_view(row)
 
     async def list_messages(
-        self, window_id: str, *, limit: int = 100, before_sequence: int | None = None
+        self,
+        window_id: str,
+        *,
+        limit: int = 100,
+        before_sequence: int | None = None,
+        viewer_subject_id: str | None = None,
     ) -> list[MessageView]:
         """界面用的历史消息：**包含**被撤回的那些。
 
@@ -1136,7 +1418,192 @@ class ConversationService:
         stmt = stmt.order_by(Message.sequence.desc()).limit(max(1, min(limit, 500)))
         rows = list((await self._session.execute(stmt)).scalars())
         rows.reverse()
-        names, accounts = await self._sender_labels(window_id, rows)
+        return await self._hydrate_message_views(
+            window_id, rows, viewer_subject_id=viewer_subject_id
+        )
+
+    async def get_message(
+        self,
+        window_id: str,
+        message_id: str,
+        *,
+        viewer_subject_id: str | None = None,
+    ) -> MessageView | None:
+        """读取窗口内单条消息并水合引用/附件/表情回应；不存在或跨窗口返回 ``None``。"""
+        row = await self._session.scalar(
+            select(Message).where(
+                Message.id == message_id,
+                Message.window_id == window_id,
+            )
+        )
+        if row is None:
+            return None
+        return (
+            await self._hydrate_message_views(
+                window_id, [row], viewer_subject_id=viewer_subject_id
+            )
+        )[0]
+
+    async def search_messages(
+        self,
+        window_id: str,
+        *,
+        query: str,
+        limit: int = 30,
+        before_sequence: int | None = None,
+        viewer_subject_id: str | None = None,
+        operator: bool = False,
+    ) -> tuple[list[MessageView], bool]:
+        """窗口内服务端全文搜索（大小写不敏感，排除已撤回/已隐藏消息）。
+
+        返回 ``(messages, has_more)``，结果按 ``sequence DESC``（最新优先）排序；
+        翻页时将 ``before_sequence`` 设为上一页最后一条的 ``sequence``。
+        """
+        cleaned = (query or "").strip()
+        if not cleaned:
+            return [], False
+        page_limit = max(1, min(int(limit), 100))
+        escaped = (
+            cleaned.replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+        )
+        pattern = f"%{escaped.lower()}%"
+        text_match = or_(
+            func.lower(Message.text).like(pattern, escape="\\"),
+            func.lower(func.coalesce(Message.attachment_display, "")).like(
+                pattern, escape="\\"
+            ),
+        )
+        conditions: list[ColumnElement[bool]] = [
+            Message.window_id == window_id,
+            Message.retracted_at.is_(None),
+            Message.recalled_at.is_(None),
+            Message.memory_hidden_at.is_(None),
+            text_match,
+        ]
+        if not operator:
+            conditions.append(Message.output_modality != "voice")
+        if before_sequence is not None:
+            conditions.append(Message.sequence < before_sequence)
+        stmt = (
+            select(Message)
+            .where(*conditions)
+            .order_by(Message.sequence.desc(), Message.created_at.desc())
+            .limit(page_limit + 1)
+        )
+        rows = list((await self._session.scalars(stmt)).all())
+        has_more = len(rows) > page_limit
+        page_rows = rows[:page_limit]
+        views = await self._hydrate_message_views(
+            window_id, page_rows, viewer_subject_id=viewer_subject_id
+        )
+        return views, has_more
+
+    async def toggle_reaction(
+        self,
+        window_id: str,
+        message_id: str,
+        *,
+        subject_id: str,
+        emoji: str,
+        recovery_owner: bool = False,
+    ) -> list[MessageReactionSummary]:
+        """在窗口内切换某条消息的单个表情回应；跨用户或跨窗口一律 404。"""
+        window = await self.get_window(
+            window_id, subject_id=subject_id, recovery_owner=recovery_owner
+        )
+        if window.onebot_receive_only:
+            raise LingError(ErrorCode.conflict, "QQ 收信恢复会话只读", status_code=409)
+        # Serialize toggles on the same message, including across browser tabs.
+        exists = await self._session.scalar(
+            select(Message.id).where(
+                Message.id == message_id,
+                Message.window_id == window_id,
+                Message.recalled_at.is_(None),
+                Message.retracted_at.is_(None),
+                Message.memory_hidden_at.is_(None),
+            ).with_for_update()
+        )
+        if exists is None:
+            raise not_found("消息不存在")
+        clean_emoji = (emoji or "").strip()
+        if not clean_emoji or len(clean_emoji) > 16:
+            raise LingError(ErrorCode.invalid_request, "表情格式无效", status_code=422)
+
+        existing = await self._session.scalar(
+            select(MessageReaction).where(
+                MessageReaction.window_id == window_id,
+                MessageReaction.message_id == message_id,
+                MessageReaction.subject_id == subject_id,
+                MessageReaction.emoji == clean_emoji,
+            )
+        )
+        if existing is not None:
+            await self._session.delete(existing)
+        else:
+            self._session.add(
+                MessageReaction(
+                    id=new_id("mrx"),
+                    window_id=window_id,
+                    message_id=message_id,
+                    subject_id=subject_id,
+                    emoji=clean_emoji,
+                )
+            )
+        await self._session.flush()
+        reactions_by_msg = await self._load_reactions(
+            window_id, [message_id], viewer_subject_id=subject_id
+        )
+        return list(reactions_by_msg.get(message_id, ()))
+
+    async def _hydrate_message_views(
+        self,
+        window_id: str,
+        rows: list[Message],
+        *,
+        viewer_subject_id: str | None = None,
+    ) -> list[MessageView]:
+        if not rows:
+            return []
+        reply_targets = await self._load_reply_targets(window_id, rows)
+        names, accounts = await self._sender_labels(
+            window_id, [*rows, *reply_targets.values()]
+        )
+        attachments_by_msg = await self._load_attachments(window_id, rows)
+        reactions_by_msg = await self._load_reactions(
+            window_id, [r.id for r in rows], viewer_subject_id=viewer_subject_id
+        )
+
+        reply_previews: dict[str, ReplyPreview] = {}
+        for target_id, target in reply_targets.items():
+            recalled = (
+                target.retracted_at is not None or target.recalled_at is not None
+            )
+            excerpt = (
+                RECALLED_REPLY_EXCERPT
+                if recalled
+                else _message_preview_text(
+                    target,
+                    recalled_text=RECALLED_REPLY_EXCERPT,
+                    max_len=MAX_REPLY_EXCERPT_LEN,
+                )
+            )
+            role = (
+                cast(Literal["user", "actor", "system"], target.role)
+                if target.role in _MESSAGE_ROLES
+                else "user"
+            )
+            reply_previews[target_id] = ReplyPreview(
+                message_id=target.id,
+                sender_name=names.get(target.sender_subject_id or "")
+                if target.sender_subject_id
+                else None,
+                role=role,
+                excerpt=excerpt,
+                recalled=recalled,
+            )
+
         return [
             self._to_view(
                 r,
@@ -1144,9 +1611,166 @@ class ConversationService:
                 # 账号解析不到就用 subject id 兜底：前端要的是"同一个人
                 # 始终同一个值"，具体是 QQ 号还是 subj_xxx 都能分组。
                 sender_id=accounts.get(r.sender_subject_id or "") or r.sender_subject_id,
+                reply_preview=reply_previews.get(r.reply_to_message_id or ""),
+                attachments=attachments_by_msg.get(r.id, ()),
+                reactions=reactions_by_msg.get(r.id, ()),
             )
             for r in rows
         ]
+
+    async def _load_reply_targets(
+        self, window_id: str, rows: Sequence[Message]
+    ) -> dict[str, Message]:
+        wanted = {r.reply_to_message_id for r in rows if r.reply_to_message_id}
+        if not wanted:
+            return {}
+        targets = (
+            await self._session.scalars(
+                select(Message).where(
+                    Message.window_id == window_id,
+                    Message.id.in_(list(wanted)),
+                    Message.memory_hidden_at.is_(None),
+                )
+            )
+        ).all()
+        return {t.id: t for t in targets}
+
+    async def _load_attachments(
+        self, window_id: str, rows: Sequence[Message]
+    ) -> dict[str, tuple[MessageAttachment, ...]]:
+        rows = [
+            row for row in rows
+            if row.recalled_at is None and row.retracted_at is None and row.memory_hidden_at is None
+        ]
+        evidence_ids: set[str] = set()
+        for row in rows:
+            raw_list = getattr(row, "attachments_json", None)
+            if not isinstance(raw_list, list):
+                continue
+            for item in raw_list:
+                if isinstance(item, dict) and item.get("evidence_id"):
+                    evidence_ids.add(str(item["evidence_id"]).strip())
+
+        descriptions: dict[str, str] = {}
+        if evidence_ids:
+            now = utcnow()
+            ev_rows = (
+                await self._session.execute(
+                    select(MediaEvidenceRow.id, MediaEvidenceRow.description).where(
+                        MediaEvidenceRow.actor_id == self._actor_id,
+                        MediaEvidenceRow.window_id == window_id,
+                        MediaEvidenceRow.id.in_(list(evidence_ids)),
+                        media_source_available(now=now),
+                    )
+                )
+            ).all()
+            for eid, desc in ev_rows:
+                text_desc = str(desc or "").strip()
+                if text_desc:
+                    descriptions[str(eid)] = text_desc
+
+        result: dict[str, tuple[MessageAttachment, ...]] = {}
+        for row in rows:
+            raw_list = getattr(row, "attachments_json", None)
+            if not isinstance(raw_list, list) or not raw_list:
+                continue
+            parsed: list[MessageAttachment] = []
+            for item in raw_list:
+                if not isinstance(item, dict):
+                    continue
+                kind = str(item.get("kind") or "").strip()
+                if kind not in _ATTACHMENT_KINDS:
+                    continue
+                evidence_id = (
+                    str(item["evidence_id"]).strip() if item.get("evidence_id") else None
+                )
+                sticker_id = (
+                    str(item["sticker_id"]).strip() if item.get("sticker_id") else None
+                )
+                preview_url = (
+                    str(item["preview_url"]).strip()
+                    if item.get("preview_url")
+                    else (
+                        str(item["image_url"]).strip()
+                        if item.get("image_url")
+                        else None
+                    )
+                )
+                if evidence_id and not preview_url:
+                    preview_url = f"/v1/sessions/{window_id}/media/{evidence_id}/preview"
+                label = str(item["label"]).strip() if item.get("label") else None
+                mime = (
+                    str(item["mime"]).strip()
+                    if item.get("mime")
+                    else (
+                        str(item["mime_type"]).strip()
+                        if item.get("mime_type")
+                        else None
+                    )
+                )
+                description = (
+                    str(item["description"]).strip()
+                    if item.get("description")
+                    else None
+                )
+                if evidence_id and not description:
+                    description = descriptions.get(evidence_id)
+                parsed.append(
+                    MessageAttachment(
+                        kind=cast(
+                            Literal["image", "sticker", "voice", "video", "file"], kind
+                        ),
+                        evidence_id=evidence_id,
+                        sticker_id=sticker_id,
+                        preview_url=preview_url,
+                        label=label,
+                        mime=mime,
+                        description=description,
+                    )
+                )
+            if parsed:
+                result[row.id] = tuple(parsed)
+        return result
+
+    async def _load_reactions(
+        self,
+        window_id: str,
+        message_ids: Sequence[str],
+        *,
+        viewer_subject_id: str | None = None,
+    ) -> dict[str, tuple[MessageReactionSummary, ...]]:
+        ids = [mid for mid in message_ids if mid]
+        if not ids:
+            return {}
+        reaction_rows = (
+            await self._session.execute(
+                select(
+                    MessageReaction.message_id,
+                    MessageReaction.emoji,
+                    MessageReaction.subject_id,
+                )
+                .where(
+                    MessageReaction.window_id == window_id,
+                    MessageReaction.message_id.in_(ids),
+                )
+                .order_by(MessageReaction.created_at.asc(), MessageReaction.id.asc())
+            )
+        ).all()
+        grouped: dict[str, dict[str, tuple[int, bool]]] = {}
+        for mid, emoji, subj in reaction_rows:
+            msg_bucket = grouped.setdefault(str(mid), {})
+            count, reacted = msg_bucket.get(str(emoji), (0, False))
+            is_me = reacted or (
+                viewer_subject_id is not None and str(subj) == viewer_subject_id
+            )
+            msg_bucket[str(emoji)] = (count + 1, is_me)
+        return {
+            mid: tuple(
+                MessageReactionSummary(emoji=em, count=cnt, reacted_by_me=reacted)
+                for em, (cnt, reacted) in bucket.items()
+            )
+            for mid, bucket in grouped.items()
+        }
 
     # ---------------------------------------------------------- 撤回
 
@@ -1552,6 +2176,7 @@ class ConversationService:
         window = await self._session.get(Window, window_id)
         if window is not None:
             window.message_count = 0
+            window.last_read_sequence = None
             window.updated_at = utcnow()
         await self._session.flush()
         return int(getattr(result, "rowcount", 0) or 0)
@@ -1562,6 +2187,9 @@ class ConversationService:
         *,
         sender_name: str | None = None,
         sender_id: str | None = None,
+        reply_preview: ReplyPreview | None = None,
+        attachments: tuple[MessageAttachment, ...] = (),
+        reactions: tuple[MessageReactionSummary, ...] = (),
     ) -> MessageView:
         return MessageView(
             message_id=row.id,
@@ -1590,6 +2218,10 @@ class ConversationService:
             recalled_at=getattr(row, "recalled_at", None),
             recall_state=getattr(row, "recall_state", None),
             context_sources=tuple(row.context_sources or ()),
+            reply_to_message_id=getattr(row, "reply_to_message_id", None),
+            reply_preview=reply_preview,
+            attachments=attachments,
+            reactions=reactions,
         )
 
     # ---------------------------------------------------------- 窗口短记忆

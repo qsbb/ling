@@ -317,11 +317,19 @@ async def test_existing_socket_and_owner_guard_cannot_cross_receiver_epoch(logge
             port = server._server.sockets[0].getsockname()[1]
             headers = {"Authorization": "Bearer synthetic-ws-token", "X-Self-ID": RECEIVER}
             async with websockets.connect(f"ws://127.0.0.1:{port}", additional_headers=headers) as websocket:
-                # Show this socket did hold a valid generation before changing accounts.
-                await websocket.send(json.dumps(_message(403, "authenticated in epoch one")))
-                async with asyncio.timeout(5):
-                    while len((await _state(env))["events"]) != 1:
+                # The live socket has authority in epoch one. Wait for the ordinary
+                # message, not just the claim that is committed before it is attached.
+                await websocket.send(json.dumps({
+                    **_message(403, "authenticated in epoch one"),
+                    "sender": {"nickname": "fixture sender", "card": "", "role": "member"},
+                }))
+                async with asyncio.timeout(10):
+                    events = (await _state(env))["events"]
+                    while not events or not events[0]["message_id"]:
                         await asyncio.sleep(.02)
+                        events = (await _state(env))["events"]
+                first, = events
+                assert (first["epoch"], first["state"]) == (1, "ordinary_claimed"), first
                 probe.account = "9011002"
                 _connector(env, adapter, account=probe.account)
                 assert await _bind(env, 1) == 2
@@ -335,14 +343,30 @@ async def test_existing_socket_and_owner_guard_cannot_cross_receiver_epoch(logge
         finally:
             await server.stop()
         assert await onebot_recovery.drain(env.app) == 0
-        assert len((await _state(env))["events"]) == 1
-        assert (await _send(env.client, _message(405, "new session permitted"))).json()["accepted"]
+        state = await _state(env)
+        assert state["epoch"] == 3
+        assert [event["event_id"] for event in state["events"]] == [first["event_id"]]
+        marker = "new session permitted"
+        ack = (await _send(env.client, _message(405, marker))).json()
+        assert ack["accepted"] and ack["status"] == "saved", ack
         assert await onebot_recovery.drain(env.app) == 1
+        # The archive ACL applies to this projection; the earlier live message
+        # is intentionally in an ordinary window and must not be selected.
+        events_by_id = {event["event_id"]: event for event in (await _state(env))["events"]}
+        archive = events_by_id[ack["event_id"]]
+        assert (archive["epoch"], archive["state"]) == (3, "projected"), archive
+        window_id = archive["window_id"]
+        assert window_id and window_id != first["window_id"]
         async with session_scope() as db:
-            projected = await db.scalar(select(Message))
-            window_id = projected.window_id
+            live = await db.get(Message, first["message_id"])
+            assert live is not None and not live.recovery_record_only
+            projected = await db.get(Message, archive["message_id"])
+            assert projected is not None and projected.window_id == window_id
+            assert projected.recovery_record_only and projected.text == marker
             await IdentityService(db).create_user(username="recovery-member", password="fixture-member-pass",
                                                    role="member", subject_id=env.subject_id)
+        owner_messages = await env.client.get(f"/v1/sessions/{window_id}/messages")
+        assert owner_messages.status_code == 200 and marker in owner_messages.text
         transport = httpx.ASGITransport(app=env.app)
         async with httpx.AsyncClient(
             transport=transport, base_url="http://testserver", headers={"Origin": "http://testserver"}

@@ -216,7 +216,8 @@
       "evidence_id": "string",
       "kind": "string",
       "mime": "string",
-      "note": "string"
+      "note": "string",
+      "preview_url": "string"
     },
     "media_type": "application/json",
     "operation": "POST /v1/sessions/{session_id}/media",
@@ -239,6 +240,7 @@
   "voiceMessages.fetchOperatorSpeechText": {
     "body": {
       "message": {
+        "attachments": [],
         "attempt": "integer",
         "audio_asset_id": "string",
         "created_at": "string",
@@ -249,8 +251,11 @@
         "model_label": "null",
         "origin": "string",
         "output_modality": "string",
+        "reactions": [],
         "recall_state": "null",
         "recalled_at": "null",
+        "reply_preview": "null",
+        "reply_to_message_id": "null",
         "retracted_at": "null",
         "role": "string",
         "schema_version": "string",
