@@ -778,7 +778,7 @@ async def _ensure_group_window(
     record: ArchiveRecord,
 ) -> str:
     """The explicitly reviewed archive agrees on account, but never establishes a send route."""
-    from ling.domains.conversation.platform_window import resolve_platform_window
+    from ling.infra.platform_window import resolve_platform_window
 
     ref = f"{target.instance_id}:group:{record.group_id}"
     window, _ = await resolve_platform_window(

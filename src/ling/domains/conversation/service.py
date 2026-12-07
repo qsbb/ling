@@ -71,6 +71,7 @@ from ling.infra.platform_messages import (
     ONEBOT_VIEW_SOURCE_SCOPE,
 )
 from ling.infra.platform_messages import PLATFORM_MESSAGE_ID_SCOPE as PLATFORM_MESSAGE_ID_SCOPE
+from ling.infra.platform_window import split_window_ref as split_window_ref
 from ling.infra.security import new_id
 
 logger = logging.getLogger("ling.conversation")
@@ -142,12 +143,6 @@ class WindowSummary:
     last_read_sequence: int | None = None
     unread_count: int = 0
 
-# 渠道窗口 ``title`` 里存的平台窗口标识形如 ``<instance>:<kind>:<target>``，
-# kind 只可能是这两种。其它形态一律当作"不是平台标识"——
-# web 窗口的 title 是用户随手起的名字，长得像 ref 也不能当群号用。
-WINDOW_REF_KINDS = frozenset({"group", "private"})
-
-
 # 她"已经看过"这条消息的**既有事实**（不要新造字段）。
 #
 # 两档，缺一不可：
@@ -218,17 +213,6 @@ def saw_it_before_recall(row: Message) -> bool:
         return True
     handled = str(row.handled_as or "")
     return bool(handled) and handled not in NOT_SEEN_HANDLED_AS
-
-
-def split_window_ref(ref: str) -> tuple[str, str, str] | None:
-    """拆 ``<instance>:<kind>:<target>``；不是这个形态就返回 ``None``。"""
-    head, sep, target = (ref or "").rpartition(":")
-    if not sep or not target:
-        return None
-    instance, sep2, kind = head.rpartition(":")
-    if not sep2 or not instance or kind not in WINDOW_REF_KINDS:
-        return None
-    return instance, kind, target
 
 
 def _onebot_native_id(value: str | None) -> bool:
