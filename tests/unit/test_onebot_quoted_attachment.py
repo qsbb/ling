@@ -50,4 +50,7 @@ def test_equivalent_market_emoji_and_no_heuristic_for_gif():
     assert (
         parse_message([{"type": "image", "data": {"file": "f.gif"}}]).attachments[0].kind == "image"
     )
-    assert not parse_message([{"type": "face", "data": {"id": 12}}]).attachments
+    native = parse_message([{"type": "face", "data": {"id": 12}}])
+    assert len(native.attachments) == 1
+    assert native.attachments[0].segment_type == "face"
+    assert native.attachments[0].element_id == "12" and native.attachments[0].sticker is None

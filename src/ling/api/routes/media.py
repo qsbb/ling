@@ -587,3 +587,85 @@ async def get_media_preview(
 
 
 __all__ = ["router", "parse_range", "WEB_URL_TTL_SECONDS"]
+
+
+@router.get("/sessions/{session_id}/messages/{message_id}/attachments/{attachment_id}/preview")
+async def get_message_attachment_preview(
+    session_id: str, message_id: str, attachment_id: str, request: Request,
+    auth: CurrentAuth, session: DbSession, settings: SettingsDep,
+) -> Response:
+    """Display the already received image without viewing it on Ling's behalf."""
+    from sqlalchemy import select
+
+    from ling.api.routes.sessions import _window_connector
+    from ling.domains.conversation.service import ConversationService
+    from ling.domains.media.service import MediaEvidenceService
+    from ling.infra.models import Message, MessageAttachment, utcnow
+    from ling.ports.channel import ChannelError
+
+    conversation = ConversationService(session, actor_id=settings.actor_id)
+    try:
+        window = await conversation.get_window(
+            session_id, subject_id=auth.user.subject_id, recovery_owner=auth.user.role == "owner",
+        )
+    except LingError:
+        raise not_found(_MEDIA_MISSING) from None
+    row = await session.scalar(
+        select(MessageAttachment)
+        .join(Message, Message.id == MessageAttachment.message_id)
+        .where(
+            MessageAttachment.id == attachment_id, MessageAttachment.actor_id == settings.actor_id,
+            MessageAttachment.window_id == session_id, MessageAttachment.message_id == message_id,
+            Message.window_id == session_id, Message.retracted_at.is_(None),
+            Message.recalled_at.is_(None), Message.memory_hidden_at.is_(None),
+            MessageAttachment.kind.in_(("image", "emoji")),
+        )
+    )
+    if (row is None or window.actor_id != settings.actor_id
+            or (row.expires_at is not None and row.expires_at <= utcnow())):
+        raise not_found(_MEDIA_MISSING)
+    ref = row.platform_ref or {}
+    evidence = None
+    if row.evidence_id:
+        evidence = await MediaEvidenceService(session, actor_id=settings.actor_id).get(
+            row.evidence_id, window_id=window.id,
+        )
+        if evidence is None:
+            raise not_found(_MEDIA_MISSING)
+    loaded = _read_local_preview_image(
+        evidence.media_ref, media_root=settings.data_dir / "media",
+    ) if evidence is not None else None
+    if loaded is None:
+        receiver = ref.get("receiver")
+        connector = _window_connector(request, window)
+        route = window
+        if connector is None and window.historical_parent_id:
+            from ling.infra.models import Window
+
+            current = await session.get(Window, window.historical_parent_id)
+            if (current is not None and current.actor_id == window.actor_id
+                    and current.subject_id == window.subject_id and current.channel == window.channel):
+                route = current
+                connector = _window_connector(request, current)
+        url = (evidence.media_ref if evidence is not None else None) or ref.get("media_ref") or ref.get("url")
+        if (
+            window.channel != "onebot" or connector is None
+            or (ref.get("instance") != connector.instance_id and route.platform_account_ref != receiver)
+            or not receiver or receiver != getattr(connector, "configured_account_id", None)
+            or not isinstance(url, str) or not url.startswith(("http://", "https://"))
+        ):
+            raise not_found(_MEDIA_MISSING)
+        try:
+            # Reuse the connector's existing media transport/limits, not a browser
+            # URL or a new caller-selected proxy.
+            data, _ = await connector.fetch_media(url)
+        except ChannelError:
+            raise not_found(_MEDIA_MISSING) from None
+        mime = _sniff_image_mime(data)
+        if mime is None or len(data) > _MAX_PREVIEW_IMAGE_BYTES:
+            raise not_found(_MEDIA_MISSING)
+    else:
+        data, mime = loaded
+    return Response(content=data, media_type=mime, headers={
+        "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
+    })

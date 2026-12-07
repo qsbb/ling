@@ -139,6 +139,8 @@ export function activeNavId(route: Route): NavSectionId | null {
       return 'dashboard';
     case 'chat':
       return 'chat';
+    case 'agentChat':
+      return null;
     case 'memory':
     case 'memoryGraph':
       return 'memory';

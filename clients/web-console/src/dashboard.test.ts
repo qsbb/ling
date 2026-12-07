@@ -189,6 +189,7 @@ const PRIMARY_NAV = [
 const ROUTE_NAME_SET = {
   dashboard: true,
   chat: true,
+  agentChat: true,
   world: true,
   live: true,
   settings: true,

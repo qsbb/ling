@@ -67,8 +67,11 @@ export function mainPage(props: MainPageProps): ReactElement {
         />
       );
     case 'chat':
+    case 'agentChat':
       return (
         <ChatPage
+          key={route.name}
+          mode={route.name === 'agentChat' ? 'agent' : 'platform'}
           sessionId={route.sessionId}
           user={user}
           sidebarOpen={sidebarOpen}
@@ -379,7 +382,8 @@ export function AppShell({
   );
 
   // 路由变化自动关闭浮层。带上 sessionId：`/s/a → /s/b` 也算换页。
-  const routeKey = route.name === 'chat' ? `chat:${route.sessionId ?? ''}` : route.name;
+  const isConversationPage = route.name === 'chat' || route.name === 'agentChat';
+  const routeKey = isConversationPage ? `${route.name}:${route.sessionId ?? ''}` : route.name;
   useEffect(() => {
     overlay.close();
     // 只在路由真的变了时收；overlay.close 是稳定引用。
@@ -428,7 +432,7 @@ export function AppShell({
           并且只在 ≤900 是真正的入口——>900 由 nav.css 隐藏（桌面上会话列表
           是常驻的一列，这个按钮点了没有可开可关的东西，见 nav.css 的说明）。
         */}
-        {route.name === 'chat' ? (
+        {isConversationPage ? (
           <button
             type="button"
             className="icon-button app-header__menu"
@@ -455,6 +459,11 @@ export function AppShell({
         >
           <span className="brand__dot" aria-hidden="true" />
           <span className="brand__text">ling</span>
+        </button>
+        <button type="button" className="ghost-button app-header__chat"
+          data-testid="agent-chat-entry" aria-current={route.name === 'agentChat' ? 'page' : undefined}
+          onClick={() => onGo(routePath({ name: 'agentChat', sessionId: null }))}>
+          聊天
         </button>
         <div className="app-header__spacer" />
         {running ? <LiveHeader run={running} reachable={!live.error} onGo={() => onGo('/live')}

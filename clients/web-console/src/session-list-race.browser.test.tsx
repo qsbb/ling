@@ -109,7 +109,7 @@ async function exerciseRace(width: number, order: 'list-first' | 'stale-list-las
     releaseFinalList.resolve();
   } else {
     releaseCreate.resolve();
-    await page.waitForURL('**/s/new');
+    await page.waitForURL('**/chat/new');
     await page.locator('[data-session-id="new"]').waitFor({ state: 'attached' });
     releaseList.resolve();
     await page.waitForTimeout(100);
@@ -137,8 +137,9 @@ it('管理员可在侧栏改渠道会话名并保存手动顺序', async () => {
   const page = await context.newPage();
   const groupKey = 'onebot-default:group:100200300';
   const group = { ...session('group'), title: groupKey, channel: 'onebot', display_name: '渠道群名' };
-  const web = { ...session('web'), title: '网页会话' };
-  let sessions = [web, group];
+  const other = { ...session('other'), title: 'onebot-default:group:100200301',
+    channel: 'onebot', display_name: '另一个群' };
+  let sessions = [other, group];
   const requests: unknown[] = [];
   await page.route('**/v1/**', async (route) => {
     const request = route.request();
@@ -158,7 +159,7 @@ it('管理员可在侧栏改渠道会话名并保存手动顺序', async () => {
     }
     if (path === '/v1/sessions/group/move' && request.method() === 'POST') {
       requests.push(request.postDataJSON());
-      sessions = [group, web];
+      sessions = [group, other];
       return route.fulfill({ status: 204 });
     }
     if (path === '/v1/sessions/group/messages') {
@@ -190,8 +191,8 @@ it('管理员可在侧栏改渠道会话名并保存手动顺序', async () => {
   const ids = () => page.locator('[data-session-id]').evaluateAll(
     (nodes) => nodes.map((node) => node.getAttribute('data-session-id')),
   );
-  await expect.poll(ids).toEqual(['group', 'web']);
-  expect(requests).toEqual([{ title: '管理员群名' }, { anchor_id: 'web', before: true }]);
+  await expect.poll(ids).toEqual(['group', 'other']);
+  expect(requests).toEqual([{ title: '管理员群名' }, { anchor_id: 'other', before: true }]);
   await page.reload({ waitUntil: 'domcontentloaded' });
-  await expect.poll(ids).toEqual(['group', 'web']);
+  await expect.poll(ids).toEqual(['group', 'other']);
 }, 20000);

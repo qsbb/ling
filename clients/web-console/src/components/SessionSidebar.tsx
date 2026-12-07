@@ -282,7 +282,7 @@ export interface SessionSidebarProps {
   user: UserInfo;
   onClose: () => void;
   onSelect: (sessionId: string) => void;
-  onCreate: () => void;
+  onCreate?: () => void;
   onRename: (sessionId: string, title: string) => Promise<boolean>;
   onPin: (sessionId: string, pinned: boolean) => Promise<void>;
   onMove: (sessionId: string, anchorId: string, before: boolean) => Promise<void>;
@@ -637,9 +637,11 @@ export function SessionSidebar({
           })}
         </div>
 
-        <button type="button" className="sidebar__new" onClick={onCreate} data-testid="new-session">
-          <PlusIcon /> 新建对话
-        </button>
+        {onCreate ? (
+          <button type="button" className="sidebar__new" onClick={onCreate} data-testid="new-session">
+            <PlusIcon /> 新建对话
+          </button>
+        ) : null}
 
         <nav className="sidebar__list" aria-label="我的会话">
           {rows.length === 0 ? (

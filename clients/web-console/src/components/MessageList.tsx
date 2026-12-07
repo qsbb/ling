@@ -662,6 +662,30 @@ function MediaTokens({
   );
 }
 
+// A connector's display text includes markers at the original segment positions.
+const PLATFORM_MARKERS: Record<string, string> = {
+  图片: 'image', 表情: 'face', 表情包: 'sticker', 语音: 'voice',
+  视频: 'video', 文件: 'file', 在线文件: 'file', 在线文件夹: 'file',
+};
+
+function interleavePlatformAttachments(body: string, attachments: MessageAttachment[]) {
+  if (!attachments.length || attachments.some((item) => !item.segment_type)) return null;
+  const markers = [...body.matchAll(/\[(图片|表情包|表情|语音|视频|文件|在线文件夹?)(?:[：:][^\]]*)?\]/g)];
+  if (markers.length !== attachments.length || markers.some((marker, i) => {
+    const item = attachments[i];
+    return PLATFORM_MARKERS[marker[1]!] !== item?.kind &&
+      !(marker[1] === '图片' && item?.kind === 'sticker' && item.segment_type === 'image');
+  })) return null;
+  let end = 0;
+  const parts = markers.map((marker) => {
+    const start = marker.index!;
+    const text = body.slice(end, start);
+    end = start + marker[0].length;
+    return text;
+  });
+  return [...parts, body.slice(end)];
+}
+
 function shouldHideFallbackBodyText(body: string, attachments: MessageAttachment[]): boolean {
   if (attachments.length === 0) return false;
   const trimmed = body.trim();
@@ -713,9 +737,13 @@ function MessageAttachments({
   return (
     <div className={containerClass} data-testid="message-attachments">
       {attachments.map((att, index) => {
-        const key = att.evidence_id ?? att.sticker_id ?? `${att.kind}-${index}`;
+        const key = `${att.evidence_id ?? att.sticker_id ?? att.face_id ?? att.kind}-${index}`;
         const url = cleanText(att.preview_url);
         const label = cleanText(att.label) ?? MEDIA_LABELS[att.kind] ?? '附件';
+        if (att.kind === 'face') {
+          return <span key={key} className="message__media" data-kind="face"
+            data-testid="message-attachment-face" title={`QQ 表情 ${att.face_id ?? ''}`}>☺ {label}</span>;
+        }
         const isBroken = Boolean(broken[index]);
 
         if (att.kind === 'image' && url && !isBroken) {
@@ -760,7 +788,7 @@ function MessageAttachments({
           );
         }
 
-        const fallbackHint = isBroken
+        const fallbackHint = isBroken || (!url && (att.kind === 'image' || att.kind === 'sticker'))
           ? att.kind === 'sticker'
             ? '表情包暂不可预览'
             : '图片暂不可预览'
@@ -771,7 +799,7 @@ function MessageAttachments({
             key={key}
             className="message__media"
             data-kind={att.kind}
-            data-testid={isBroken ? 'message-attachment-fallback' : 'message-media'}
+            data-testid={isBroken || (!url && (att.kind === 'image' || att.kind === 'sticker')) ? 'message-attachment-fallback' : 'message-media'}
             data-own={own ? 'true' : undefined}
           >
             <span className="message__media-icon" aria-hidden="true">
@@ -1308,6 +1336,7 @@ export function MessageList({
           const {
             quote,
             visibleBody: displayBodyText,
+            body,
             attachments,
             copyable,
           } = getMessageDisplayParts(message);
@@ -1324,6 +1353,7 @@ export function MessageList({
           const rowStatus = statusText(message, liveTurnId, variant);
           const isSelected = Boolean(selectionMode && selectedMessageKeys?.has(message.key));
           const menuOpenForRow = contextMenu?.messageKey === message.key;
+          const interleaved = interleavePlatformAttachments(body, attachments);
           const isStickerOnlyBubble =
             attachments.length > 0 &&
             attachments.every((att) => att.kind === 'sticker' && Boolean(att.preview_url)) &&
@@ -1613,14 +1643,20 @@ export function MessageList({
                         {quote ? (
                           <QuoteBlock quote={quote} own={row.own} onJump={onJumpToMessage} />
                         ) : null}
-                        {attachments.length > 0 ? (
+                        {interleaved ? interleaved.map((part, index) => (
+                          <Fragment key={index}>
+                            {part ? <span className="message__text"><MediaTokens text={part} own={row.own} /></span> : null}
+                            {attachments[index] ? <MessageAttachments attachments={[attachments[index]!]}
+                              own={row.own} onPreviewImage={onPreviewImage} /> : null}
+                          </Fragment>
+                        )) : attachments.length > 0 ? (
                           <MessageAttachments
                             attachments={attachments}
                             own={row.own}
                             onPreviewImage={onPreviewImage}
                           />
                         ) : null}
-                        {displayBodyText ? (
+                        {interleaved ? null : displayBodyText ? (
                           <span className="message__text">
                             <MediaTokens text={displayBodyText} own={row.own} />
                           </span>

@@ -3,6 +3,7 @@ import { useSyncExternalStore } from 'react';
 export type Route =
   | { name: 'dashboard' }
   | { name: 'chat'; sessionId: string | null }
+  | { name: 'agentChat'; sessionId: string | null }
   | { name: 'world' }
   | { name: 'extensions' }
   | { name: 'live' }
@@ -35,6 +36,7 @@ export function parseRoute(pathname: string): Route {
   const redirected = LEGACY_REDIRECTS[path];
   if (redirected) return { name: 'legacyRedirect', to: redirected };
   if (path === '/') return { name: 'chat', sessionId: null };
+  if (path === '/chat') return { name: 'agentChat', sessionId: null };
   if (path === '/dashboard') return { name: 'dashboard' };
   if (path === '/world' || path === '/life') return { name: 'world' };
   if (path === '/extensions') return { name: 'extensions' };
@@ -53,12 +55,13 @@ export function parseRoute(pathname: string): Route {
   if (path === '/logs') return { name: 'logs' };
   if (path === '/desktop') return { name: 'desktop' };
   if (path === '/settings/account') return { name: 'account' };
-  const match = /^\/s\/([^/]+)$/.exec(path);
-  if (match && match[1]) {
+  const match = /^\/(s|chat)\/([^/]+)$/.exec(path);
+  if (match && match[2]) {
+    const name = match[1] === 'chat' ? 'agentChat' : 'chat';
     try {
-      return { name: 'chat', sessionId: decodeURIComponent(match[1]) };
+      return { name, sessionId: decodeURIComponent(match[2]) };
     } catch {
-      return { name: 'chat', sessionId: match[1] };
+      return { name, sessionId: match[2] };
     }
   }
   return { name: 'notFound' };
@@ -108,6 +111,8 @@ export function routePath(route: Route): string {
       return '/logs';
     case 'desktop':
       return '/desktop';
+    case 'agentChat':
+      return route.sessionId ? `/chat/${encodeURIComponent(route.sessionId)}` : '/chat';
     case 'chat':
       return route.sessionId ? `/s/${encodeURIComponent(route.sessionId)}` : '/';
     case 'legacyRedirect':

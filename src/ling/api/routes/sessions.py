@@ -5,17 +5,18 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field, ValidationError, field_validator
-from sqlalchemy import select
+from sqlalchemy import select, text as sql_text
 
 from ling.api.deps import (
     AuthContext,
     ConversationDep,
     CurrentAuth,
     DbSession,
+    SettingsDep,
     authorize_message_view,
 )
 from ling.api.error_handlers import PublicValidationError
@@ -23,9 +24,14 @@ from ling.api.errors import LingError, not_found
 from ling.api.guards import OwnerGuard
 from ling.capabilities.channels import connector_for_instance, connector_for_namespace
 from ling.contracts.v1 import (
+    AttachmentKind,
     ContactAvailability,
+    DeliveryState,
     ErrorCode,
     IdStr,
+    OperationState,
+    Origin,
+    OutboundAttachment,
     PromptBlock,
     PromptSnapshotItem,
     PromptSnapshotModel,
@@ -43,7 +49,7 @@ from ling.domains.conversation.service import (
 from ling.infra.db import independent_session_scope
 from ling.infra.models import Message, PromptSnapshot, Window
 from ling.kernel.context import KEY_LABELS, KEY_ORDER, estimate_tokens
-from ling.ports.channel import ChannelConnector
+from ling.ports.channel import ChannelConnector, OutboundMessage
 
 router = APIRouter(tags=["sessions"])
 
@@ -114,6 +120,156 @@ def _window_connector(request: Request, window: Window) -> ChannelConnector | No
         connector = connector_for_instance(request.app, *key)
         return connector if connector is not None and connector.instance_id == namespace else None
     return connector_for_namespace(request.app, window.channel, namespace)
+
+
+def _platform_sender(request: Request, window: Window) -> tuple[ChannelConnector | None, str | None]:
+    _, kind, peer_id = window_target(window)
+    if window.historical_parent_id:
+        return None, "这是旧记录，请在当前会话发送"
+    if window.archived or window.onebot_receive_only or window.contact_unavailable:
+        return None, "此会话目前只能查看"
+    if not peer_id or kind not in {"group", "private"}:
+        return None, "这个会话没有可发送的渠道"
+    if window.trusted_instance_key is None:
+        return None, "尚未确定此会话使用的账号"
+    connector = _window_connector(request, window)
+    if connector is None:
+        return None, "当前发送账号未连接"
+    if window.platform_account_ref and window.platform_account_ref != getattr(connector, "configured_account_id", None):
+        return None, "原账号未连接"
+    caps = connector.capabilities()
+    if not caps.enabled or not (caps.supports_group if kind == "group" else caps.supports_private):
+        return None, "当前渠道不支持向这里发送"
+    # The official QQ connector validates its own passive window at send time.
+    # OneBot's proactive setting affects Ling's autonomous initiation, not a
+    # direct click in an already identified chat.
+    return connector, None
+
+
+class PlatformSendBody(BaseModel):
+    client_message_id: IdStr
+    text: str = Field(default="", max_length=8000)
+    reply_to_message_id: IdStr | None = None
+    attachment_evidence_ids: list[IdStr] = Field(default_factory=list, max_length=9)
+    sticker_id: IdStr | None = None
+
+
+class PlatformSendOut(BaseModel):
+    state: Literal["sent", "failed", "uncertain"]
+    message_id: str | None = None
+    detail: str | None = None
+
+
+@router.post("/sessions/{session_id}/send", response_model=PlatformSendOut)
+async def send_as_ling(
+    session_id: str, body: PlatformSendBody, request: Request, auth: CurrentAuth,
+    conversation: ConversationDep, settings: SettingsDep,
+) -> PlatformSendOut:
+    """Send into a real platform window without creating a model turn."""
+    from base64 import b64encode
+
+    from sqlalchemy.dialects.postgresql import insert
+
+    from ling.api.routes.media import _read_local_preview_image
+    from ling.capabilities.delivery import DeliveryService
+    from ling.domains.media.service import MediaEvidenceService
+    from ling.domains.media.stickers import StickerStore
+    from ling.infra.models import IdempotencyKey
+    from ling.infra.platform_messages import PLATFORM_MESSAGE_ID_SCOPE
+    from ling.infra.security import new_id
+
+    if auth.user.role not in {"owner", "admin"}:
+        raise LingError(ErrorCode.forbidden, "需要管理员权限", status_code=403)
+    window = await conversation.get_window(
+        session_id, subject_id=auth.user.subject_id, recovery_owner=auth.user.role == "owner",
+    )
+    if window.actor_id != settings.actor_id or window.channel == "web":
+        raise not_found("平台会话不存在")
+    connector, reason = _platform_sender(request, window)
+    if connector is None:
+        raise LingError(ErrorCode.unsupported_capability, reason or "不可发送", status_code=409)
+    metadata: list[dict] = []
+    outgoing: list[OutboundAttachment] = []
+    text = body.text.strip()
+    if body.attachment_evidence_ids:
+        media = MediaEvidenceService(conversation.session, actor_id=settings.actor_id)
+        for eid in dict.fromkeys(body.attachment_evidence_ids):
+            evidence = await media.get(eid, window_id=window.id)
+            if evidence is None or evidence.kind != "image" or evidence.subject_id != auth.user.subject_id:
+                raise not_found("附件不存在")
+            loaded = _read_local_preview_image(evidence.media_ref, media_root=settings.data_dir / "media")
+            if loaded is None or len(loaded[0]) > 5_000_000:
+                raise LingError(ErrorCode.unsupported_capability, "这张图片无法通过当前会话发送", status_code=422)
+            data, mime = loaded
+            outgoing.append(OutboundAttachment(kind=AttachmentKind.image,
+                ref="base64://" + b64encode(data).decode("ascii"), mime_type=mime))
+            metadata.append({"kind": "image", "evidence_id": eid, "label": "图片", "mime": mime})
+    if body.sticker_id is not None:
+        item = next((row for row in StickerStore(settings.data_dir / "stickers.json").list_records()
+                     if row.sticker_id == body.sticker_id), None)
+        if item is None:
+            raise not_found("表情包不存在")
+        if not item.image_url:
+            raise LingError(ErrorCode.unsupported_capability, "这个表情包没有可发送的图片", status_code=422)
+        outgoing.append(OutboundAttachment(kind=AttachmentKind.image, ref=item.image_url, mime_type=item.mime_type))
+        metadata.append({"kind": "sticker", "sticker_id": item.sticker_id, "label": item.label,
+                         "preview_url": item.image_url, "mime": item.mime_type})
+    if not text and not outgoing:
+        raise PublicValidationError("text", "消息不能为空")
+    native_quote = None
+    if body.reply_to_message_id:
+        native_quote = await conversation.session.scalar(
+            select(IdempotencyKey.result_ref).join(Message, IdempotencyKey.key == Message.id).where(
+                Message.id == body.reply_to_message_id, Message.window_id == window.id,
+                Message.retracted_at.is_(None), Message.recalled_at.is_(None),
+                Message.memory_hidden_at.is_(None), IdempotencyKey.scope == PLATFORM_MESSAGE_ID_SCOPE,
+            )
+        )
+        if native_quote is None:
+            raise not_found("找不到当前会话可引用的原消息")
+    await conversation.session.execute(
+        sql_text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+        {"key": f"ling-web-send:{window.id}:{body.client_message_id}"},
+    )
+    outcome = await DeliveryService(conversation.session).deliver(
+        connector=connector,
+        message=OutboundMessage(
+            operation_id="", window_ref=window.platform_reference, text=text, reply_to=native_quote,
+            is_group=window_target(window)[1] == "group", attachments=outgoing,
+        ),
+        actor_id=window.actor_id, subject_id=auth.user.subject_id,
+        payload_extra={"manual_window_id": window.id},
+        plan_id=f"web-send:{window.id}:{body.client_message_id}", part_ordinal=0,
+    )
+    if not outcome.delivered:
+        if outcome.state == OperationState.uncertain:
+            return PlatformSendOut(state="uncertain", detail="平台未确认发送，未自动重发")
+        unsupported = outcome.receipt is not None and outcome.receipt.state == DeliveryState.unsupported
+        return PlatformSendOut(state="failed", detail=(
+            "当前渠道不支持这条消息" if unsupported else "平台未能发送这条消息"
+        ))
+    if outcome.skipped:
+        return PlatformSendOut(state="sent")
+    native_id = outcome.receipt.platform_message_id if outcome.receipt is not None else None
+    if not native_id:
+        return PlatformSendOut(state="uncertain", detail="平台未返回消息编号，未自动重发")
+    existing = await conversation.session.scalar(
+        select(Message.id).join(IdempotencyKey, IdempotencyKey.key == Message.id).where(
+            Message.window_id == window.id, Message.role == "actor",
+            IdempotencyKey.scope == PLATFORM_MESSAGE_ID_SCOPE,
+            IdempotencyKey.result_ref == native_id,
+        ).limit(1)
+    )
+    if existing:
+        return PlatformSendOut(state="sent", message_id=existing)
+    saved = await conversation.add_message(
+        window.id, role="actor", text=text, origin=Origin.tool_receipt,
+        reply_to_message_id=body.reply_to_message_id, attachments_json=metadata,
+    )
+    await conversation.session.execute(insert(IdempotencyKey).values(
+        id=new_id("idem"), scope=PLATFORM_MESSAGE_ID_SCOPE, key=saved.message_id, result_ref=native_id,
+    ).on_conflict_do_nothing(index_elements=[IdempotencyKey.scope, IdempotencyKey.key]))
+    return PlatformSendOut(state="sent", message_id=saved.message_id)
 
 
 async def _group_display_names(
@@ -203,16 +359,31 @@ async def _session_records(
     names.update(await _group_display_names(request, unnamed))
     familiarity = await conversation.familiarities(windows)
     summaries = await conversation.window_summaries(windows)
-    return [
-        conversation.to_session_record(
-            window,
-            display_name=names.get(window.id),
-            familiarity=familiarity.get(str(window.subject_id)),
-            contact_unavailable=contacts.get(window.id),
-            summary=summaries.get(window.id),
+    previous: dict[str, list[str]] = {}
+    if ids := [window.id for window in windows if window.channel != "web"]:
+        for parent_id, child_id in await conversation.session.execute(
+            select(Window.historical_parent_id, Window.id)
+            .where(Window.historical_parent_id.in_(ids), Window.actor_id == request.app.state.settings.actor_id)
+            .order_by(Window.created_at, Window.id)
+        ):
+            if parent_id:
+                previous.setdefault(parent_id, []).append(child_id)
+    records = []
+    for window in windows:
+        record = conversation.to_session_record(
+            window, display_name=names.get(window.id), familiarity=familiarity.get(str(window.subject_id)),
+            contact_unavailable=contacts.get(window.id), summary=summaries.get(window.id),
         )
-        for window in windows
-    ]
+        if window.channel != "web":
+            connector, reason = _platform_sender(request, window)
+            record = record.model_copy(update={
+                "historical_session_ids": previous.get(window.id, []),
+                "current_session_id": window.historical_parent_id,
+                "send_unavailable_reason": reason,
+                "sending_account": getattr(connector, "configured_account_id", None) if connector else None,
+            })
+        records.append(record)
+    return records
 
 
 async def _session_record(

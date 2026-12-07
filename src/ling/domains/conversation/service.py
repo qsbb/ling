@@ -53,6 +53,7 @@ from ling.infra.models import (
     IdempotencyKey,
     MediaEvidenceRow,
     Message,
+    MessageAttachment as AttachmentRow,
     MessageReaction,
     Operation,
     Subject,
@@ -72,7 +73,7 @@ MAX_PREVIEW_LEN = 80
 MAX_REPLY_EXCERPT_LEN = 120
 RECALLED_PREVIEW_TEXT = "撤回了一条消息"
 RECALLED_REPLY_EXCERPT = "原消息已撤回"
-_ATTACHMENT_KINDS = frozenset({"image", "sticker", "voice", "video", "file"})
+_ATTACHMENT_KINDS = frozenset({"image", "sticker", "voice", "video", "file", "face"})
 _MESSAGE_ROLES = frozenset({"user", "actor", "system"})
 _WINDOWS_TABLE = cast(Table, Window.__table__)
 
@@ -489,7 +490,10 @@ class ConversationService:
             .limit(1)
             .scalar_subquery()
         )
-        stmt = select(Window).where(self._window_owner_scope(subject_id, recovery_owner=recovery_owner))
+        stmt = select(Window).where(
+            self._window_owner_scope(subject_id, recovery_owner=recovery_owner),
+            Window.historical_parent_id.is_(None),
+        )
         if not include_archived:
             stmt = stmt.where(Window.archived.is_(False))
         return list(await self._session.scalars(stmt.order_by(
@@ -1642,14 +1646,47 @@ class ConversationService:
             row for row in rows
             if row.recalled_at is None and row.retracted_at is None and row.memory_hidden_at is None
         ]
+        if not rows:
+            return {}
+        source_ids = [row.id for row in rows]
+        stored: dict[str, list[dict[str, Any]]] = {}
+        platform_kinds = {"image": "image", "emoji": "sticker", "audio": "voice",
+                          "video": "video", "file": "file", "onlinefile": "file"}
+        records = await self._session.scalars(
+            select(AttachmentRow).where(
+                AttachmentRow.actor_id == self._actor_id,
+                AttachmentRow.window_id == window_id,
+                AttachmentRow.message_id.in_(source_ids),
+            ).order_by(AttachmentRow.ordinal)
+        )
+        for record in records:
+            kind = platform_kinds.get(record.kind)
+            if kind is None:
+                continue
+            ref = record.platform_ref or {}
+            face_id = ref.get("element_id") if ref.get("segment_type") == "face" else None
+            item: dict[str, Any] = {"kind": "face" if face_id else kind, "evidence_id": record.evidence_id,
+                                    "face_id": face_id, "label": record.display_name,
+                                    "platform": True, "segment_type": ref.get("segment_type")}
+            if kind in ("image", "sticker") and not face_id:
+                if ref.get("media_ref") or ref.get("url") or record.evidence_id:
+                    item["preview_url"] = (
+                        f"/v1/sessions/{window_id}/messages/{record.message_id}/attachments/{record.id}/preview"
+                    )
+            stored.setdefault(record.message_id, []).append(item)
+        raw_by_msg = {}
         evidence_ids: set[str] = set()
         for row in rows:
-            raw_list = getattr(row, "attachments_json", None)
-            if not isinstance(raw_list, list):
-                continue
-            for item in raw_list:
-                if isinstance(item, dict) and item.get("evidence_id"):
-                    evidence_ids.add(str(item["evidence_id"]).strip())
+            raw = getattr(row, "attachments_json", None) or []
+            items = list(stored.get(row.id, ()))
+            # Attachments already recorded on this message are compared by identity,
+            # not URL. Repeated sticker/image sends remain distinct.
+            covered = {item["evidence_id"] for item in items if item.get("evidence_id")}
+            items.extend(item for item in raw if isinstance(item, dict)
+                         and str(item.get("evidence_id") or "") not in covered)
+            raw_by_msg[row.id] = items
+            evidence_ids.update(str(item["evidence_id"]).strip()
+                                for item in items if item.get("evidence_id"))
 
         descriptions: dict[str, str] = {}
         if evidence_ids:
@@ -1671,7 +1708,7 @@ class ConversationService:
 
         result: dict[str, tuple[MessageAttachment, ...]] = {}
         for row in rows:
-            raw_list = getattr(row, "attachments_json", None)
+            raw_list = raw_by_msg[row.id]
             if not isinstance(raw_list, list) or not raw_list:
                 continue
             parsed: list[MessageAttachment] = []
@@ -1696,7 +1733,7 @@ class ConversationService:
                         else None
                     )
                 )
-                if evidence_id and not preview_url:
+                if evidence_id and not preview_url and not item.get("platform"):
                     preview_url = f"/v1/sessions/{window_id}/media/{evidence_id}/preview"
                 label = str(item["label"]).strip() if item.get("label") else None
                 mime = (
@@ -1718,9 +1755,11 @@ class ConversationService:
                 parsed.append(
                     MessageAttachment(
                         kind=cast(
-                            Literal["image", "sticker", "voice", "video", "file"], kind
+                            Literal["image", "sticker", "voice", "video", "file", "face"], kind
                         ),
                         evidence_id=evidence_id,
+                        face_id=item.get("face_id"),
+                        segment_type=item.get("segment_type"),
                         sticker_id=sticker_id,
                         preview_url=preview_url,
                         label=label,

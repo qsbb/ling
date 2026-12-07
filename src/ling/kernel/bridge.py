@@ -629,6 +629,11 @@ class InboundBridge:
                 window.persona_id = str(runtime_snapshot.resolved.persona_id.value or "")
                 await self._session.flush()
 
+        if not is_group and window.platform_identity is not None:
+            # Equivalent OneBot transports may provision a different namespace
+            # binding for the same verified native peer. The existing private
+            # window retains its established subject and access scope.
+            subject_id = window.subject_id
         self._runtime_snapshot = runtime_snapshot
         self.direct_inbound_debug = ticket is None and runtime_snapshot.config.dialogue.direct_inbound_debug
         self._persona_id = runtime_snapshot.persona
@@ -2285,6 +2290,20 @@ class InboundBridge:
             if scope != channel or not instance_id:
                 raise ValueError("平台入站实例身份与连接器协议不匹配")
             await self._ensure_connector_instance(scope, instance_id)
+            from ling.domains.conversation.platform_window import (
+                platform_window_identity, resolve_platform_window,
+            )
+
+            account = str(envelope.receiver_account_ref or "")
+            configured = getattr(self._connector, "configured_account_id", None)
+            if (pilot_dispatch.get() is None and channel in {"onebot", "qqbot"}
+                    and configured and configured == account
+                    and platform_window_identity(self._actor_id, channel, account, reference)):
+                return await resolve_platform_window(
+                    self._session, actor_id=self._actor_id, persona_id=str(self._persona_id or ""),
+                    subject_id=subject_id, channel=channel, reference=reference, account=account,
+                    instance_key=instance_key,
+                )
 
         lock_key = "ling-window-origin:" + ":".join(
             (self._actor_id, channel, "group" if is_group else subject_id, reference)
@@ -2364,6 +2383,7 @@ class InboundBridge:
         base = select(Window).where(
             Window.actor_id == self._actor_id,
             Window.channel == channel,
+            Window.platform_identity.is_(None), Window.historical_parent_id.is_(None),
             reference_match,
         )
         if not is_group:
@@ -3488,6 +3508,7 @@ class InboundBridge:
         from ling.capabilities.sticker_choice import pick_sticker_ref, record_sticker_sent
         from ling.config import get_settings
         from ling.contracts.v1 import OperationState
+        from ling.domains.conversation.sticker_timeline import record_confirmed_sticker
         from ling.ports.channel import OutboundMessage
 
         channel = str(getattr(self._connector, "connector_id", ""))
@@ -3499,6 +3520,21 @@ class InboundBridge:
         except Exception as exc:  # noqa: BLE001 - 选图失败不影响正文
             logger.debug("表情包选择失败 turn=%s type=%s", turn_id, type(exc).__name__)
             return unavailable
+        async def show_receipt(outcome: object, sticker_id: str) -> None:
+            receipt = getattr(outcome, "receipt", None)
+            if not window_id or receipt is None:
+                return
+            try:
+                async with self._session.begin_nested():
+                    await record_confirmed_sticker(
+                        self._session, receipt=receipt, data_dir=data_dir, actor_id=self._actor_id,
+                        window_id=window_id, turn_id=turn_id, sticker_id=sticker_id,
+                    )
+                await self._session.commit()
+            except DBAPIError as exc:
+                await self._session.rollback()
+                logger.warning("sticker_timeline_write_failed (%s)", type(exc).__name__)
+
         try:
             # 冷却判定、发送、冷却记账必须在**同一把窗口发送锁**里完成：锁外判定的话，
             # 同一窗口并发的两轮会都看到"不在冷却"，再先后拿锁各发一张。
@@ -3514,7 +3550,9 @@ class InboundBridge:
                         await self._session.commit()
                         state = settled.state
                         if state == OperationState.succeeded:
-                            record_sticker_sent(data_dir, window_id, sticker_id=previous.payload["sticker_id"])
+                            sticker_id = previous.payload["sticker_id"]
+                            record_sticker_sent(data_dir, window_id, sticker_id=sticker_id)
+                            await show_receipt(settled, sticker_id)
                     return ReplyDelivery(
                         parts_sent=int(state == OperationState.succeeded), parts_total=1,
                         uncertain=state not in (OperationState.succeeded, OperationState.failed),
@@ -3573,6 +3611,7 @@ class InboundBridge:
                 )
                 if delivered:
                     record_sticker_sent(data_dir, window_id, sticker_id=sticker_id)
+                    await show_receipt(outcome, sticker_id)
         except Exception as exc:  # noqa: BLE001 - 表情包发送失败不影响正文
             logger.debug("表情包发送失败 turn=%s type=%s", turn_id, type(exc).__name__)
             return unavailable

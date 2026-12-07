@@ -786,7 +786,7 @@ async def test_archive_provenance_survives_account_split(logged_in: TestEnv) -> 
     assert preview_after.json()["speaker_links"] == 0
 
 
-async def test_group_import_reuses_unverified_window_without_granting_live_recall(logged_in: TestEnv) -> None:
+async def test_group_import_does_not_adopt_unverified_window_or_grant_live_recall(logged_in: TestEnv) -> None:
     """An existing but unverified group window is not history visibility proof."""
     await _bind(logged_in)
     live_id = "win_live_group_reuse"
@@ -812,7 +812,11 @@ async def test_group_import_reuses_unverified_window_without_granting_live_recal
         row = (await session.execute(
             select(MemoryRow).where(MemoryRow.import_source["record_id"].as_string() == "window-reuse")
         )).scalar_one()
-        assert row.source_window_id == live_id
+        assert row.source_window_id and row.source_window_id != live_id
+        imported = await session.get(Window, row.source_window_id)
+        assert imported.origin_status == "unknown" and imported.platform_account_ref == BOT_QQ
+        untouched = await session.get(Window, live_id)
+        assert untouched.platform_identity is None and untouched.historical_parent_id is None
         audience = await AudienceSnapshot.freeze(
             session, subject_id=logged_in.subject_id,
             window_id=live_id, window_visibility="group_scope",

@@ -859,6 +859,10 @@ class SessionRecord(StrictModel):
     message_count: int = Field(default=0, ge=0)
     archived: bool = False
     receive_only: bool = False
+    send_unavailable_reason: str | None = None
+    sending_account: str | None = None
+    historical_session_ids: list[IdStr] = Field(default_factory=list)
+    current_session_id: IdStr | None = None
     # 这个会话**叫什么**（群名 / 渠道侧昵称）。``title`` 不承担这个职责：
     # 渠道窗口的 title 里存的是平台窗口标识（``onebot-x:group:100…``），
     # 那是投递用的坐标，不是给人看的名字。
@@ -911,7 +915,9 @@ class ReplyPreview(StrictModel):
 class MessageAttachment(StrictModel):
     """消息内的结构化附件展示项（图片/表情包/语音/视频/文件）。"""
 
-    kind: Literal["image", "sticker", "voice", "video", "file"]
+    kind: Literal["image", "sticker", "voice", "video", "file", "face"]
+    face_id: str | None = None
+    segment_type: str | None = None
     evidence_id: str | None = None
     sticker_id: str | None = None
     preview_url: str | None = None
