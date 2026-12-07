@@ -10,9 +10,13 @@ import type { CalendarEntry, CalendarWrite, LifeCalendar } from "./life-calendar
  */
 import type {
   AuthResponse,
+  MarkReadResponse,
   MediaUploadResponse,
   DraftResponse,
   MessagesResponse,
+  SearchMessagesResponse,
+  SendTurnOptions,
+  ToggleReactionResponse,
   Persona,
   PersonaCreate,
   PersonaSummary,
@@ -903,6 +907,48 @@ export const api = {
       ...jsonInit('PATCH', { title }),
     });
   },
+  archiveSession(sessionId: string): Promise<SessionRecord> {
+    return request<SessionRecord>(`/v1/sessions/${encodeURIComponent(sessionId)}`, {
+      method: 'DELETE',
+    });
+  },
+  unarchiveSession(sessionId: string): Promise<SessionRecord> {
+    return request<SessionRecord>(`/v1/sessions/${encodeURIComponent(sessionId)}`, {
+      ...jsonInit('PATCH', { archived: false }),
+    });
+  },
+  markSessionRead(sessionId: string, sequence: number): Promise<MarkReadResponse> {
+    return request<MarkReadResponse>(
+      `/v1/sessions/${encodeURIComponent(sessionId)}/read`,
+      jsonInit('POST', { sequence: Math.max(0, Math.trunc(sequence)) }),
+    );
+  },
+  searchSessionMessages(
+    sessionId: string,
+    query: string,
+    opts?: { limit?: number; beforeSequence?: number; signal?: AbortSignal },
+  ): Promise<SearchMessagesResponse> {
+    const params = new URLSearchParams({ q: query });
+    if (opts?.limit !== undefined) params.set('limit', String(opts.limit));
+    if (opts?.beforeSequence !== undefined) params.set('before_sequence', String(opts.beforeSequence));
+    return request<SearchMessagesResponse>(
+      `/v1/sessions/${encodeURIComponent(sessionId)}/messages/search?${params.toString()}`,
+      opts?.signal ? { signal: opts.signal } : {},
+    );
+  },
+  toggleMessageReaction(
+    sessionId: string,
+    messageId: string,
+    emoji: string,
+  ): Promise<ToggleReactionResponse> {
+    return request<ToggleReactionResponse>(
+      `/v1/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/reactions`,
+      jsonInit('POST', { emoji }),
+    );
+  },
+  mediaPreviewUrl(sessionId: string, evidenceId: string): string {
+    return `/v1/sessions/${encodeURIComponent(sessionId)}/media/${encodeURIComponent(evidenceId)}/preview`;
+  },
   setGroupReplyLimit(sessionId: string, maxParts: number | null): Promise<{ max_parts: number | null }> {
     return request(`/v1/sessions/${encodeURIComponent(sessionId)}/group-reply-limit`, {
       ...jsonInit('PUT', { max_parts: maxParts }),
@@ -987,10 +1033,22 @@ export const api = {
   },
 
   /* ------------------------------------------------------------ 轮次 */
-  sendTurn(sessionId: string, clientTurnId: string, text: string, signal: AbortSignal) {
+  sendTurn(
+    sessionId: string,
+    clientTurnId: string,
+    text: string,
+    signal: AbortSignal,
+    options?: SendTurnOptions,
+  ) {
+    const body: Record<string, unknown> = { client_turn_id: clientTurnId, text };
+    if (options?.replyToMessageId) body.reply_to_message_id = options.replyToMessageId;
+    if (options?.attachmentEvidenceIds && options.attachmentEvidenceIds.length > 0) {
+      body.attachment_evidence_ids = options.attachmentEvidenceIds;
+    }
+    if (options?.stickerId) body.sticker_id = options.stickerId;
     return postStream(
       `/v1/sessions/${encodeURIComponent(sessionId)}/turns`,
-      { client_turn_id: clientTurnId, text },
+      body,
       signal,
     );
   },

@@ -21,6 +21,128 @@
       "title": "ErrorCode",
       "type": "string"
     },
+    "MessageAttachment": {
+      "additionalProperties": false,
+      "description": "消息内的结构化附件展示项（图片/表情包/语音/视频/文件）。",
+      "properties": {
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Description"
+        },
+        "evidence_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Evidence Id"
+        },
+        "kind": {
+          "enum": [
+            "image",
+            "sticker",
+            "voice",
+            "video",
+            "file"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "label": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Label"
+        },
+        "mime": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Mime"
+        },
+        "preview_url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Preview Url"
+        },
+        "sticker_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Sticker Id"
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "title": "MessageAttachment",
+      "type": "object"
+    },
+    "MessageReactionSummary": {
+      "additionalProperties": false,
+      "description": "单条消息上某个表情回应的聚合计数。",
+      "properties": {
+        "count": {
+          "minimum": 1,
+          "title": "Count",
+          "type": "integer"
+        },
+        "emoji": {
+          "maxLength": 16,
+          "minLength": 1,
+          "title": "Emoji",
+          "type": "string"
+        },
+        "reacted_by_me": {
+          "default": false,
+          "title": "Reacted By Me",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "emoji",
+        "count"
+      ],
+      "title": "MessageReactionSummary",
+      "type": "object"
+    },
     "Origin": {
       "description": "经历来源。六者永不混写为同一种事实。",
       "enum": [
@@ -33,6 +155,55 @@
       ],
       "title": "Origin",
       "type": "string"
+    },
+    "ReplyPreview": {
+      "additionalProperties": false,
+      "description": "被引用消息的紧凑预览（原消息已撤回时不泄露正文）。",
+      "properties": {
+        "excerpt": {
+          "title": "Excerpt",
+          "type": "string"
+        },
+        "message_id": {
+          "maxLength": 128,
+          "minLength": 1,
+          "title": "Message Id",
+          "type": "string"
+        },
+        "recalled": {
+          "default": false,
+          "title": "Recalled",
+          "type": "boolean"
+        },
+        "role": {
+          "default": "user",
+          "enum": [
+            "user",
+            "actor",
+            "system"
+          ],
+          "title": "Role",
+          "type": "string"
+        },
+        "sender_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Sender Name"
+        }
+      },
+      "required": [
+        "message_id",
+        "excerpt"
+      ],
+      "title": "ReplyPreview",
+      "type": "object"
     },
     "TurnState": {
       "description": "一个聊天轮次的服务端权威状态。",
@@ -51,6 +222,13 @@
   "$id": "https://ling.local/contracts/v1/ChatMessage.schema.json",
   "additionalProperties": false,
   "properties": {
+    "attachments": {
+      "items": {
+        "$ref": "#/$defs/MessageAttachment"
+      },
+      "title": "Attachments",
+      "type": "array"
+    },
     "attempt": {
       "default": 1,
       "minimum": 1,
@@ -140,6 +318,13 @@
       "title": "Output Modality",
       "type": "string"
     },
+    "reactions": {
+      "items": {
+        "$ref": "#/$defs/MessageReactionSummary"
+      },
+      "title": "Reactions",
+      "type": "array"
+    },
     "recall_state": {
       "anyOf": [
         {
@@ -164,6 +349,29 @@
       ],
       "default": null,
       "title": "Recalled At"
+    },
+    "reply_preview": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ReplyPreview"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "reply_to_message_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Reply To Message Id"
     },
     "retracted_at": {
       "anyOf": [

@@ -310,6 +310,7 @@ def _current_version(url: str) -> str:
     pytest.param("0113_inbound_diagnostics", id="official-0.1.10"),
     pytest.param("0117_attachment_display", id="already-on-attachment-schema"),
     pytest.param("0118_merge_attach_labels", id="already-on-unified-schema"),
+    pytest.param("0119_im_chat_phase2", id="already-on-im-schema"),
 ])
 def test_unified_upgrade_preserves_existing_qq_messages(from_revision: str) -> None:
     with _temporary_database() as url:
@@ -345,7 +346,9 @@ def test_unified_upgrade_preserves_existing_qq_messages(from_revision: str) -> N
         version_row = asyncio.run(_fetch(url, "SELECT xmin::text FROM alembic_version"))
 
         _run_alembic("upgrade", url, "head")
-        assert _current_version(url) == "0118_merge_attach_labels"
+        assert _current_version(url) == _chain().head
+        if from_revision == _chain().head:
+            assert asyncio.run(_fetch(url, "SELECT xmin::text FROM alembic_version")) == version_row
         assert asyncio.run(_fetch(url, message_sql)) == original_message
         assert asyncio.run(_fetch(url, "SELECT count(*) FROM onebot_recovery_receivers")) == [(0,)]
         files = asyncio.run(_fetch(url, "SELECT id, message_id, display_name FROM message_attachments"))
@@ -353,10 +356,64 @@ def test_unified_upgrade_preserves_existing_qq_messages(from_revision: str) -> N
         if from_revision != "0113_inbound_diagnostics":
             assert files == [("fixture_file", "fixture_msg", "note.md")]
             assert displays == [("[文件] note.md",)]
-            if from_revision == "0118_merge_attach_labels":
-                assert asyncio.run(_fetch(url, "SELECT xmin::text FROM alembic_version")) == version_row
         else:
             assert not files and displays == [(None,)]
+
+
+def test_im_migration_roundtrip_keeps_history_and_drops_only_im_metadata() -> None:
+    before, after = "0118_merge_attach_labels", "0119_im_chat_phase2"
+    with _temporary_database() as url:
+        _run_alembic("upgrade", url, before)
+        assert _current_version(url) == before
+        asyncio.run(_execute(url, """
+            INSERT INTO windows
+                (id, actor_id, persona_id, subject_id, title, channel, origin_status, visibility,
+                 archived, message_count, created_at, updated_at)
+            VALUES ('w', 'actor', 'persona', 'subject', '历史会话', 'web', 'not_applicable', 'subject_private',
+                    false, 1, now(), now())
+        """))
+        asyncio.run(_execute(url, """
+            INSERT INTO messages (id, window_id, role, text, sequence, state, origin,
+                                  attempt, attention_state, created_at)
+            VALUES ('old', 'w', 'user', '历史消息', 1, 'completed', 'user_statement', 1, 'seen', now())
+        """))
+        history = "SELECT id, text, sequence FROM messages ORDER BY sequence"
+
+        _run_alembic("upgrade", url, after)
+        assert _current_version(url) == after
+        assert asyncio.run(_fetch(url, "SELECT last_read_sequence FROM windows")) == [(None,)]
+        assert asyncio.run(_fetch(url, "SELECT reply_to_message_id, attachments_json FROM messages")) == [(None, None)]
+        asyncio.run(_execute(url, "UPDATE windows SET last_read_sequence = 1 WHERE id = 'w'"))
+        asyncio.run(_execute(url, """
+            INSERT INTO messages (id, window_id, role, text, sequence, state, origin,
+                                  attempt, attention_state, created_at, reply_to_message_id, attachments_json)
+            VALUES ('reply', 'w', 'user', '附图回复', 2, 'completed', 'user_statement', 1, 'seen', now(),
+                    'old', '[{"kind":"image","evidence_id":"fixture_image"}]')
+        """))
+        asyncio.run(_execute(url, """
+            INSERT INTO message_reactions (id, window_id, message_id, subject_id, emoji, created_at)
+            VALUES ('reaction', 'w', 'reply', 'subject', '👍', now())
+        """))
+        assert asyncio.run(_fetch(url, """
+            SELECT w.last_read_sequence, m.reply_to_message_id, m.attachments_json->0->>'evidence_id', r.emoji
+            FROM windows w JOIN messages m ON m.window_id = w.id
+            JOIN message_reactions r ON r.message_id = m.id AND r.window_id = w.id
+        """)) == [(1, "old", "fixture_image", "👍")]
+
+        # Downgrade drops IM-only relationships and the cursor, not the messages
+        # a user received before the upgrade or sent while running the new version.
+        _run_alembic("downgrade", url, before)
+        assert _current_version(url) == before
+        assert "last_read_sequence" not in _columns(url, "windows")
+        assert {"reply_to_message_id", "attachments_json"}.isdisjoint(_columns(url, "messages"))
+        assert asyncio.run(_fetch(url, "SELECT to_regclass('public.message_reactions')")) == [(None,)]
+        expected = [("old", "历史消息", 1), ("reply", "附图回复", 2)]
+        assert asyncio.run(_fetch(url, history)) == expected
+
+        _run_alembic("upgrade", url, after)
+        assert _current_version(url) == after
+        assert asyncio.run(_fetch(url, history)) == expected
+        assert asyncio.run(_fetch(url, "SELECT count(*) FROM message_reactions")) == [(0,)]
 
 
 def test_upgrade_head_creates_key_tables(migrated_db: MigratedDatabase) -> None:

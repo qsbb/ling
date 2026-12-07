@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Collection
+from datetime import datetime
 
 from sqlalchemy import ColumnElement, case, func, or_, select
 from sqlalchemy.orm import aliased
@@ -17,11 +18,19 @@ from ling.infra.models import (
 )
 
 
+def media_source_available(*, now: datetime) -> ColumnElement[bool]:
+    """Keep chat previews and context aligned with the media grant and retention."""
+    from ling.domains.media.service import readable_media_evidence
+
+    return readable_media_evidence(now=now) & or_(
+        MediaEvidenceRow.expires_at.is_(None), MediaEvidenceRow.expires_at > now,
+    )
+
+
 def context_sources_available(
     owner: type[Message] | type[WindowContext], *, group_sources: Collection[str] = (),
 ) -> ColumnElement[bool]:
     from ling.domains.knowledge.service import current_knowledge, knowledge_visible_to
-    from ling.domains.media.service import readable_media_evidence
 
     now = utcnow()
     refs = func.unnest(owner.context_sources).table_valued("ref").render_derived(name="context_source")
@@ -37,8 +46,7 @@ def context_sources_available(
         message.retracted_at.is_(None), message.recalled_at.is_(None), ~forgotten,
     ).correlate(refs).exists()
     media_available = select(MediaEvidenceRow.id).where(
-        MediaEvidenceRow.id == source_id, readable_media_evidence(now=now),
-        or_(MediaEvidenceRow.expires_at.is_(None), MediaEvidenceRow.expires_at > now),
+        MediaEvidenceRow.id == source_id, media_source_available(now=now),
     ).correlate(refs).exists()
     knowledge_available = select(KnowledgeItem.id).where(
         KnowledgeItem.id == source_id, knowledge_visible_to(KnowledgeItem.owner_subject_id),

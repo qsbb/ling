@@ -19,11 +19,13 @@ import logging
 import time
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, File, Request, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -38,13 +40,14 @@ from ling.api.deps import (
 from ling.api.error_handlers import PublicValidationError
 from ling.api.errors import LingError, not_found
 from ling.audit import audit_event
-from ling.contracts.v1 import ErrorCode, MediaReadJobOut, TurnState
+from ling.contracts.v1 import ErrorCode, IdStr, MediaReadJobOut, TurnState
+from ling.domains.conversation.service import ReplyReference
 from ling.domains.memory.forget_source import (
     FORGET_CLARIFICATION,
     forget_from_conversation,
     parse_forget_request,
 )
-from ling.infra.models import Window
+from ling.infra.models import Message, Window
 from ling.kernel.autonomy import TurnChoice
 from ling.kernel.decision import TurnDecision
 from ling.kernel.turn import TurnCoordinator, TurnStreamEvent
@@ -64,7 +67,20 @@ SSE_HEADERS = {
 
 class SendTurnBody(BaseModel):
     client_turn_id: str = Field(min_length=1, max_length=128)
-    text: str = Field(min_length=1, max_length=8000)
+    text: str = Field(default="", max_length=8000)
+    reply_to_message_id: IdStr | None = None
+    attachment_evidence_ids: list[IdStr] = Field(default_factory=list, max_length=9)
+    sticker_id: IdStr | None = None
+
+    @model_validator(mode="after")
+    def _require_content(self) -> SendTurnBody:
+        if (
+            not self.text.strip()
+            and not self.attachment_evidence_ids
+            and not self.sticker_id
+        ):
+            raise PublicValidationError("text", "消息不能为空")
+        return self
 
 
 def _sse(event: str, data: dict) -> bytes:
@@ -320,6 +336,22 @@ _IMAGE_MIME = {
     "image/gif": ".gif",
 }
 
+_IMAGE_SUFFIX_MIME = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+
+
+def _mime_from_media_ref(media_ref: str) -> str | None:
+    ref = (media_ref or "").strip()
+    if not ref.startswith("file:"):
+        return None
+    suffix = Path(ref[len("file:") :]).suffix.lower()
+    return _IMAGE_SUFFIX_MIME.get(suffix)
+
 
 @router.post("/sessions/{session_id}/media")
 async def upload_media(
@@ -352,11 +384,12 @@ async def upload_media(
         raise LingError(ErrorCode.invalid_request, "上传内容为空", status_code=422)
 
     conversation = ConversationService(session, actor_id=settings.actor_id)
+    # Upload can schedule a model read. Receive-only archives are not upload targets.
     window = await conversation.get_window(session_id, subject_id=auth.user.subject_id)
     if window is None:
         raise LingError(ErrorCode.not_found, "会话不存在", status_code=404)
 
-    media_dir = settings.data_dir / "media"
+    media_dir = settings.data_dir.resolve() / "media"
     media_dir.mkdir(parents=True, exist_ok=True)
     # 用 evidence id 当文件名：不信任客户端给的文件名（路径穿越）
     from ling.domains.media.service import MediaEvidenceError
@@ -397,6 +430,7 @@ async def upload_media(
         "kind": "image",
         "mime": mime,
         "bytes": len(data),
+        "preview_url": f"/v1/sessions/{session_id}/media/{evidence.evidence_id}/preview",
         # **别指路到不存在的字段**。原来这里写着"把 evidence_id 放进
         # media_evidence_ids"，而 `SendTurnBody` 根本没有这个字段——照着做
         # 什么也不会发生。真实链路是：上传 → worker 用视觉模型描述 →
@@ -881,16 +915,11 @@ async def send_transcribed_turn(
     )
     if window.onebot_receive_only:
         raise LingError(ErrorCode.conflict, "QQ 收信恢复会话只读，不会回复", status_code=409)
-    text = body.text.strip()
-    if not text:
-        raise LingError(ErrorCode.invalid_request, "消息不能为空", status_code=422)
 
     existing = await conversation.find_turn(window.id, body.client_turn_id)
     if existing is not None:
         view = await conversation.turn_view(existing)
-        from sqlalchemy import select
-
-        from ling.infra.models import ConversationAttemptSnapshot, Message
+        from ling.infra.models import ConversationAttemptSnapshot
 
         attempt = int(existing.attempt or 1)
         snapshot_record = await conversation.session.get(
@@ -906,7 +935,15 @@ async def send_transcribed_turn(
             .order_by(Message.sequence.desc())
             .limit(1)
         )
-        actor_message = conversation._to_view(actor_msg) if actor_msg is not None else None
+        actor_message = (
+            await conversation.get_message(
+                window.id, actor_msg.id, viewer_subject_id=auth.user.subject_id
+            )
+            if actor_msg is not None
+            else None
+        )
+        if actor_message is None and actor_msg is not None:
+            actor_message = conversation._to_view(actor_msg)
         replay_test_mode = None if snapshot_record is None else snapshot_record.test_mode
 
         async def replay() -> AsyncIterator[bytes]:
@@ -963,6 +1000,90 @@ async def send_transcribed_turn(
 
         return StreamingResponse(replay(), media_type="text/event-stream", headers=SSE_HEADERS)
 
+    reply_reference: ReplyReference | None = None
+    if body.reply_to_message_id is not None:
+        reply_row = await conversation.session.scalar(
+            select(Message).where(
+                Message.id == body.reply_to_message_id,
+                Message.window_id == window.id,
+            )
+        )
+        if reply_row is None:
+            raise not_found("被引用的消息不存在")
+        if (
+            reply_row.retracted_at is None
+            and reply_row.recalled_at is None
+            and reply_row.memory_hidden_at is None
+        ):
+            reply_view = await conversation.get_message(
+                window.id, reply_row.id, viewer_subject_id=auth.user.subject_id
+            )
+            if reply_view is not None:
+                reply_reference = ReplyReference(
+                    platform_id=reply_row.id,
+                    message=reply_view,
+                )
+
+    attachments_json: list[dict[str, object]] = []
+    image_count = 0
+    if body.attachment_evidence_ids:
+        from ling.domains.media.service import MediaEvidenceService
+
+        media_service = MediaEvidenceService(
+            conversation.session, actor_id=settings.actor_id
+        )
+        for evidence_id in dict.fromkeys(body.attachment_evidence_ids):
+            evidence = await media_service.get(evidence_id, window_id=window.id)
+            if evidence is None:
+                raise not_found("附件不存在")
+            if evidence.kind != "image":
+                raise LingError(
+                    ErrorCode.invalid_request,
+                    "只支持发送图片附件",
+                    status_code=422,
+                )
+            mime = _mime_from_media_ref(evidence.media_ref)
+            entry: dict[str, object] = {
+                "kind": "image",
+                "evidence_id": evidence.evidence_id,
+                "label": "图片",
+            }
+            if mime is not None:
+                entry["mime"] = mime
+            attachments_json.append(entry)
+            image_count += 1
+
+    sticker_label: str | None = None
+    if body.sticker_id is not None:
+        from ling.domains.media.stickers import StickerStore
+
+        store = StickerStore(settings.data_dir / "stickers.json")
+        sticker = next(
+            (item for item in store.list_records() if item.sticker_id == body.sticker_id),
+            None,
+        )
+        if sticker is None:
+            raise not_found("表情包不存在")
+        sticker_label = sticker.label
+        attachments_json.append(
+            {
+                "kind": "sticker",
+                "sticker_id": sticker.sticker_id,
+                "label": sticker.label,
+                "preview_url": sticker.image_url,
+                "mime": sticker.mime_type,
+            }
+        )
+
+    text = body.text.strip()
+    if not text:
+        fallback_parts: list[str] = ["[image]"] * image_count
+        if sticker_label is not None:
+            fallback_parts.append(f"[表情包:{sticker_label}]")
+        text = " ".join(fallback_parts).strip()
+    if not text:
+        raise LingError(ErrorCode.invalid_request, "消息不能为空", status_code=422)
+
     await _refresh_config_if_stale(request)
     from ling.settings.window_policy import (
         FixedConfigReader,
@@ -1006,6 +1127,8 @@ async def send_transcribed_turn(
         handled_as="replied" if decision.respond else "ignored",
         handled_reason=decision.reason,
         sender_subject_id=auth.user.subject_id,
+        reply_to_message_id=body.reply_to_message_id,
+        attachments_json=attachments_json or None,
     )
 
     if forget is not None:
@@ -1154,6 +1277,7 @@ async def send_transcribed_turn(
         # 所以没有渠道能力可声明。显式传 None（不是忘了传）——提示词据此
         # 不列 `[poke:…]` 这类渠道动作，因为它们在 Web 上无处执行。
         channel_capabilities=None,
+        reply_reference=reply_reference,
         direct_inbound_debug=effective.dialogue.direct_inbound_debug,
     )
     started = _sse(
@@ -1400,12 +1524,36 @@ async def retry_turn(
     persona_id = snapshot.persona
     messages = await conversation.list_messages(window.id, limit=400)
     user_text = ""
+    retry_reply_to_id: str | None = None
     for msg in reversed(messages):
         if msg.turn_id == turn_id and msg.role == "user":
             user_text = msg.text
+            retry_reply_to_id = msg.reply_to_message_id
             break
     if not user_text:
         raise LingError(ErrorCode.conflict, "找不到原始输入，无法重试", status_code=409)
+    reply_reference: ReplyReference | None = None
+    if retry_reply_to_id is not None:
+        reply_row = await conversation.session.scalar(
+            select(Message).where(
+                Message.id == retry_reply_to_id,
+                Message.window_id == window.id,
+            )
+        )
+        if (
+            reply_row is not None
+            and reply_row.retracted_at is None
+            and reply_row.recalled_at is None
+            and reply_row.memory_hidden_at is None
+        ):
+            reply_view = await conversation.get_message(
+                window.id, reply_row.id, viewer_subject_id=auth.user.subject_id
+            )
+            if reply_view is not None:
+                reply_reference = ReplyReference(
+                    platform_id=reply_row.id,
+                    message=reply_view,
+                )
 
     # 不删除上一轮已交付的文本：设计文档 §4.3「已经送达的句子不能假装撤回」。
     # 重试产生一条新的 actor 消息（attempt+1），界面按 attempt 编组展示，
@@ -1433,6 +1581,7 @@ async def retry_turn(
         # 所以没有渠道能力可声明。显式传 None（不是忘了传）——提示词据此
         # 不列 `[poke:…]` 这类渠道动作，因为它们在 Web 上无处执行。
         channel_capabilities=None,
+        reply_reference=reply_reference,
         direct_inbound_debug=effective.dialogue.direct_inbound_debug,
     )
     started = _sse(

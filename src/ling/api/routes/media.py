@@ -53,6 +53,7 @@ URL 的设计目标就是"没有 cookie 也能取"（见 `domains/media/exports.
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Request
@@ -473,6 +474,116 @@ async def report_playback(
         # 播放成功不代表渠道送达成功。
         "delivered": asset.delivered,
     }
+
+
+#: Web 预览仅允许的本地上传图片 MIME（内容嗅探，不信扩展名或客户端头）。
+_ALLOWED_PREVIEW_IMAGE_MIMES = frozenset({
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/gif",
+})
+_MAX_PREVIEW_IMAGE_BYTES = 16 * 1024 * 1024
+
+
+def _sniff_image_mime(data: bytes) -> str | None:
+    """按文件魔数嗅探允许预览的图片 MIME；未知格式返回 ``None``。"""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def _read_local_preview_image(media_ref: str, *, media_root: Path) -> tuple[bytes, str] | None:
+    """仅从 ``<data_dir>/media`` 内读取 Web 本地上传图片，绝不外呼或越界读盘。"""
+    ref = (media_ref or "").strip()
+    if not ref.startswith("file:"):
+        return None
+    raw_path = ref[len("file:") :]
+    if not raw_path or "\x00" in raw_path or raw_path.startswith(("//", "\\\\")):
+        return None
+    candidate = Path(raw_path)
+    if not candidate.is_absolute():
+        return None
+    try:
+        root = media_root.resolve()
+        resolved = candidate.resolve()
+    except (OSError, ValueError):
+        return None
+    if not resolved.is_relative_to(root) or resolved == root:
+        return None
+    try:
+        if not resolved.is_file():
+            return None
+        size = resolved.stat().st_size
+        if size <= 0 or size > _MAX_PREVIEW_IMAGE_BYTES:
+            return None
+        data = resolved.read_bytes()
+    except OSError:
+        return None
+    if not data or len(data) > _MAX_PREVIEW_IMAGE_BYTES:
+        return None
+    mime = _sniff_image_mime(data)
+    if mime not in _ALLOWED_PREVIEW_IMAGE_MIMES:
+        return None
+    return data, mime
+
+
+@router.get("/sessions/{session_id}/media/{evidence_id}/preview")
+async def get_media_preview(
+    session_id: str,
+    evidence_id: str,
+    auth: CurrentAuth,
+    session: DbSession,
+    settings: SettingsDep,
+) -> Response:
+    """`GET /v1/sessions/{id}/media/{evidence_id}/preview` —— 预览本会话 Web 上传图片。
+
+    安全不变量：
+    - 必须校验当前登录用户对 ``session_id`` 的归属（不匹配一律 404）；
+    - ``MediaEvidence`` 必须存在且属于 ``window_id == session_id``（否则 404）；
+    - 仅服务 ``file:`` 开头且解析后严格位于 ``<data_dir>/media`` 内的本地图片文件，
+      绝不拉取 http/https 或入站渠道媒体；
+    - 按真实字节头嗅探允许的图片 MIME，并附 ``X-Content-Type-Options: nosniff``。
+    """
+    from ling.domains.conversation.service import ConversationService
+    from ling.domains.media.service import MediaEvidenceService
+
+    conversation = ConversationService(session, actor_id=settings.actor_id)
+    try:
+        await conversation.get_window(
+            session_id,
+            subject_id=auth.user.subject_id,
+            recovery_owner=auth.user.role == "owner",
+        )
+    except LingError:
+        raise not_found(_MEDIA_MISSING) from None
+
+    evidence = await MediaEvidenceService(
+        session, actor_id=settings.actor_id
+    ).get(evidence_id, window_id=session_id)
+    if evidence is None or evidence.kind != "image":
+        raise not_found(_MEDIA_MISSING)
+
+    loaded = _read_local_preview_image(
+        evidence.media_ref, media_root=settings.data_dir / "media"
+    )
+    if loaded is None:
+        raise not_found(_MEDIA_MISSING)
+    data, mime = loaded
+    return Response(
+        content=data,
+        media_type=mime,
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, max-age=300",
+        },
+    )
 
 
 __all__ = ["router", "parse_range", "WEB_URL_TTL_SECONDS"]
