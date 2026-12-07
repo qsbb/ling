@@ -510,6 +510,11 @@
       "title": "Schema Version",
       "type": "string"
     },
+    "sender_is_anonymous": {
+      "default": false,
+      "title": "Sender Is Anonymous",
+      "type": "boolean"
+    },
     "sender_name": {
       "anyOf": [
         {

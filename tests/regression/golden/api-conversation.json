@@ -3,6 +3,7 @@
     "body": {
       "actor_id": "string",
       "archived": "boolean",
+      "avatar_url": "null",
       "channel": "string",
       "contact_unavailable": "null",
       "created_at": "string",
@@ -38,6 +39,7 @@
     "body": {
       "actor_id": "string",
       "archived": "boolean",
+      "avatar_url": "null",
       "channel": "string",
       "contact_unavailable": "null",
       "created_at": "string",
@@ -75,6 +77,7 @@
         {
           "actor_id": "string",
           "archived": "boolean",
+          "avatar_url": "null",
           "channel": "string",
           "contact_unavailable": "null",
           "created_at": "string",
@@ -114,6 +117,7 @@
         {
           "actor_id": "string",
           "archived": "boolean",
+          "avatar_url": "null",
           "channel": "string",
           "contact_unavailable": "null",
           "created_at": "string",
@@ -290,6 +294,7 @@
           "retracted_at": "null",
           "role": "string",
           "schema_version": "string",
+          "sender_avatar_url": "null",
           "sender_id": "null",
           "sender_name": "null",
           "sequence": "integer",
@@ -319,6 +324,7 @@
           "retracted_at": "null",
           "role": "string",
           "schema_version": "string",
+          "sender_avatar_url": "null",
           "sender_id": "null",
           "sender_name": "null",
           "sequence": "integer",
@@ -348,6 +354,7 @@
           "retracted_at": "null",
           "role": "string",
           "schema_version": "string",
+          "sender_avatar_url": "null",
           "sender_id": "string",
           "sender_name": "string",
           "sequence": "integer",
@@ -372,6 +379,7 @@
     "body": {
       "actor_id": "string",
       "archived": "boolean",
+      "avatar_url": "null",
       "channel": "string",
       "contact_unavailable": "null",
       "created_at": "string",
@@ -407,6 +415,7 @@
     "body": {
       "actor_id": "string",
       "archived": "boolean",
+      "avatar_url": "null",
       "channel": "string",
       "contact_unavailable": "null",
       "created_at": "string",

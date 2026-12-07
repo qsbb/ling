@@ -365,6 +365,7 @@ class InteractionEnvelope(StrictModel):
         description="发送者昵称（人级、跨群稳定）；缺省时落库退回使用 sender_name",
     )
     sender_role: str | None = None
+    sender_is_anonymous: bool = False
     device_ref: IdStr | None = Field(
         default=None, description="保留位：目前没有设备概念，读它永远得到 None"
     )
@@ -876,6 +877,7 @@ class SessionRecord(StrictModel):
     channel: str = "web"
     # 平台侧对端 id：群聊是群号、私聊是对方 QQ 号；web 窗口为 ``null``。
     peer_id: str | None = None
+    avatar_url: str | None = None
     group_reply_max_parts: int | None = None
     # 是否已置顶。**列表排序的第一关键字**：置顶的永远在最前。
     #
@@ -970,6 +972,7 @@ class ChatMessage(StrictModel):
     # 发言人的平台标识（QQ 号；解析不到时退回 subject id）。
     # 前端用它把人分组，所以它必须对同一个人**始终是同一个值**。
     sender_id: str | None = None
+    sender_avatar_url: str | None = None
     # 这条消息在平台上被**对方**撤回了（入站撤回，迁移 0055）。
     # 非空 = 撤回时刻。界面据此标"已撤回"；上下文按
     # `retracted_after_seen` 分两种处理（看过 → 保留并加注记）。

@@ -32,11 +32,14 @@ from ling.infra.models import (
     OneBotRecoveryRoute,
     Window,
 )
-from ling.infra.platform_messages import PLATFORM_MESSAGE_ID_SCOPE
+from ling.infra.platform_messages import (
+    ONEBOT_ANONYMOUS_SENDER,
+    ONEBOT_ANONYMOUS_SENDER_IDS,
+    ONEBOT_VIEW_SOURCE_SCOPE,
+    PLATFORM_MESSAGE_ID_SCOPE,
+)
 from ling.infra.security import new_id
 from ling.kernel.onebot_recovery import _account_digest, _stable_id
-
-_VIEW_SOURCE = "onebot_view_source"
 
 
 def hide_link_locations(text: str) -> str:
@@ -64,16 +67,16 @@ async def record_view_source(db: AsyncSession, message_id: str, envelope: Intera
             or not _stable_id(account) or account != envelope.receiver_account_ref):
         return
     quote = _stable_id(envelope.reply_to, signed=True) or ""
-    sender = _stable_id(envelope.account_ref) or ""
+    sender = ONEBOT_ANONYMOUS_SENDER if envelope.sender_is_anonymous else _stable_id(envelope.account_ref) or ""
     proof = f"{account}:{mid}:{quote}"
     if len(proof) + 1 + len(sender) <= 128:
         proof += ":" + sender
         # The group card is a per-bubble label, not the person's global name/identity.
         room_name = _label(envelope.sender_name, 64).replace("\x00", "").strip()
-        if room_name and len(proof) + 1 < 128:
+        if room_name and not envelope.sender_is_anonymous and len(proof) + 1 < 128:
             proof += ":" + room_name[:127 - len(proof)]
     await db.execute(insert(IdempotencyKey).values(
-        id=new_id("idem"), key=message_id, scope=_VIEW_SOURCE, result_ref=proof,
+        id=new_id("idem"), key=message_id, scope=ONEBOT_VIEW_SOURCE_SCOPE, result_ref=proof,
     ).on_conflict_do_nothing(index_elements=[IdempotencyKey.scope, IdempotencyKey.key]))
 
 
@@ -101,7 +104,7 @@ class QQViewport:
         mp, origin = aliased(IdempotencyKey), aliased(IdempotencyKey)
         base = select(Message, mp.result_ref.label("mid"), origin.result_ref.label("proof")).join(
             mp, and_(mp.key == Message.id, mp.scope == PLATFORM_MESSAGE_ID_SCOPE),
-        ).outerjoin(origin, and_(origin.key == Message.id, origin.scope == _VIEW_SOURCE)).where(
+        ).outerjoin(origin, and_(origin.key == Message.id, origin.scope == ONEBOT_VIEW_SOURCE_SCOPE)).where(
             Message.window_id == w.id, Message.role == "user", Message.state == "completed",
             Message.retracted_at.is_(None), Message.recalled_at.is_(None), visible_to_model(),
             mp.result_ref.is_not(None),
@@ -238,6 +241,7 @@ class QQViewport:
             origin = (proof or "").split(":", 4)
             quote = origin[2] if len(origin) > 2 else ""
             sender = origin[3] if len(origin) > 3 else ""
+            anonymous = sender in ONEBOT_ANONYMOUS_SENDER_IDS
             if quote:
                 self._quotes[mid] = quote
             self._messages[mid] = row.id
@@ -248,8 +252,9 @@ class QQViewport:
                 self._items[mid, num] = a.id
                 chips.append({"number": num, "kind": a.kind, "name": _label(a.display_name, 150),
                               "size_bytes": a.size_bytes})
-            rendered.append({"message_id": mid, "sender": _label(origin[4] if len(origin) > 4 else labels.get(row.sender_subject_id or ""), 80),
-                             "sender_account": sender or accounts.get(row.sender_subject_id or ""),
+            rendered.append({"message_id": mid, "sender": "匿名群友" if anonymous else _label(
+                                 origin[4] if len(origin) > 4 else labels.get(row.sender_subject_id or ""), 80),
+                             "sender_account": None if anonymous else (sender or accounts.get(row.sender_subject_id or "")),
                              "text": _label(row.text, 480), "time": row.created_at.isoformat(),
                              "unread": row.attention_state == "unseen" and row.seen_at is None,
                              "quote_message_id": quote or None, "attachments": chips})
