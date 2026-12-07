@@ -3508,6 +3508,7 @@ class InboundBridge:
         from ling.capabilities.sticker_choice import pick_sticker_ref, record_sticker_sent
         from ling.config import get_settings
         from ling.contracts.v1 import OperationState
+        from ling.domains.conversation.sticker_timeline import record_confirmed_sticker
         from ling.ports.channel import OutboundMessage
 
         channel = str(getattr(self._connector, "connector_id", ""))
@@ -3519,6 +3520,21 @@ class InboundBridge:
         except Exception as exc:  # noqa: BLE001 - 选图失败不影响正文
             logger.debug("表情包选择失败 turn=%s type=%s", turn_id, type(exc).__name__)
             return unavailable
+        async def show_receipt(outcome: object, sticker_id: str) -> None:
+            receipt = getattr(outcome, "receipt", None)
+            if not window_id or receipt is None:
+                return
+            try:
+                async with self._session.begin_nested():
+                    await record_confirmed_sticker(
+                        self._session, receipt=receipt, data_dir=data_dir, actor_id=self._actor_id,
+                        window_id=window_id, turn_id=turn_id, sticker_id=sticker_id,
+                    )
+                await self._session.commit()
+            except DBAPIError as exc:
+                await self._session.rollback()
+                logger.warning("sticker_timeline_write_failed (%s)", type(exc).__name__)
+
         try:
             # 冷却判定、发送、冷却记账必须在**同一把窗口发送锁**里完成：锁外判定的话，
             # 同一窗口并发的两轮会都看到"不在冷却"，再先后拿锁各发一张。
@@ -3534,7 +3550,9 @@ class InboundBridge:
                         await self._session.commit()
                         state = settled.state
                         if state == OperationState.succeeded:
-                            record_sticker_sent(data_dir, window_id, sticker_id=previous.payload["sticker_id"])
+                            sticker_id = previous.payload["sticker_id"]
+                            record_sticker_sent(data_dir, window_id, sticker_id=sticker_id)
+                            await show_receipt(settled, sticker_id)
                     return ReplyDelivery(
                         parts_sent=int(state == OperationState.succeeded), parts_total=1,
                         uncertain=state not in (OperationState.succeeded, OperationState.failed),
@@ -3593,6 +3611,7 @@ class InboundBridge:
                 )
                 if delivered:
                     record_sticker_sent(data_dir, window_id, sticker_id=sticker_id)
+                    await show_receipt(outcome, sticker_id)
         except Exception as exc:  # noqa: BLE001 - 表情包发送失败不影响正文
             logger.debug("表情包发送失败 turn=%s type=%s", turn_id, type(exc).__name__)
             return unavailable
