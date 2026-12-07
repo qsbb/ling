@@ -636,11 +636,21 @@ async def get_message_attachment_preview(
         evidence.media_ref, media_root=settings.data_dir / "media",
     ) if evidence is not None else None
     if loaded is None:
-        connector = _window_connector(request, window)
         receiver = ref.get("receiver")
+        connector = _window_connector(request, window)
+        route = window
+        if connector is None and window.historical_parent_id:
+            from ling.infra.models import Window
+
+            current = await session.get(Window, window.historical_parent_id)
+            if (current is not None and current.actor_id == window.actor_id
+                    and current.subject_id == window.subject_id and current.channel == window.channel):
+                route = current
+                connector = _window_connector(request, current)
         url = (evidence.media_ref if evidence is not None else None) or ref.get("media_ref") or ref.get("url")
         if (
-            window.channel != "onebot" or connector is None or ref.get("instance") != connector.instance_id
+            window.channel != "onebot" or connector is None
+            or (ref.get("instance") != connector.instance_id and route.platform_account_ref != receiver)
             or not receiver or receiver != getattr(connector, "configured_account_id", None)
             or not isinstance(url, str) or not url.startswith(("http://", "https://"))
         ):

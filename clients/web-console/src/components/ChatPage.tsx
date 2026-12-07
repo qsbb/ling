@@ -689,6 +689,21 @@ export function ChatPage({
                 语音通话
               </button>
             ) : null}
+            {session?.current_session_id ? (
+              <button type="button" className="ghost-button"
+                onClick={() => chat.selectSession(session.current_session_id!)}>
+                返回当前会话
+              </button>
+            ) : session?.historical_session_ids?.length ? (
+              <details className="chat-titlebar__history">
+                <summary>旧记录</summary>
+                {session.historical_session_ids.map((id, index) => (
+                  <button key={id} type="button" className="ghost-button" onClick={() => chat.selectSession(id)}>
+                    记录 {index + 1}
+                  </button>
+                ))}
+              </details>
+            ) : null}
             {session ? (
               <button
                 type="button"
@@ -919,7 +934,6 @@ export function ChatPage({
             <p className="chat-receive-only" role="status">{sendUnavailable}</p>
           ) : (
             <Composer
-              key={chat.currentId ?? 'empty'}
               platform={platform}
               destinationHint={destinationHint}
               busy={busy}

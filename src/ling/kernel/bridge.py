@@ -629,6 +629,11 @@ class InboundBridge:
                 window.persona_id = str(runtime_snapshot.resolved.persona_id.value or "")
                 await self._session.flush()
 
+        if not is_group and window.platform_identity is not None:
+            # Equivalent OneBot transports may provision a different namespace
+            # binding for the same verified native peer. The existing private
+            # window retains its established subject and access scope.
+            subject_id = window.subject_id
         self._runtime_snapshot = runtime_snapshot
         self.direct_inbound_debug = ticket is None and runtime_snapshot.config.dialogue.direct_inbound_debug
         self._persona_id = runtime_snapshot.persona
@@ -2285,6 +2290,20 @@ class InboundBridge:
             if scope != channel or not instance_id:
                 raise ValueError("平台入站实例身份与连接器协议不匹配")
             await self._ensure_connector_instance(scope, instance_id)
+            from ling.domains.conversation.platform_window import (
+                platform_window_identity, resolve_platform_window,
+            )
+
+            account = str(envelope.receiver_account_ref or "")
+            configured = getattr(self._connector, "configured_account_id", None)
+            if (pilot_dispatch.get() is None and channel in {"onebot", "qqbot"}
+                    and configured and configured == account
+                    and platform_window_identity(self._actor_id, channel, account, reference)):
+                return await resolve_platform_window(
+                    self._session, actor_id=self._actor_id, persona_id=str(self._persona_id or ""),
+                    subject_id=subject_id, channel=channel, reference=reference, account=account,
+                    instance_key=instance_key,
+                )
 
         lock_key = "ling-window-origin:" + ":".join(
             (self._actor_id, channel, "group" if is_group else subject_id, reference)
@@ -2364,6 +2383,7 @@ class InboundBridge:
         base = select(Window).where(
             Window.actor_id == self._actor_id,
             Window.channel == channel,
+            Window.platform_identity.is_(None), Window.historical_parent_id.is_(None),
             reference_match,
         )
         if not is_group:

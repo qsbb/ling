@@ -490,7 +490,10 @@ class ConversationService:
             .limit(1)
             .scalar_subquery()
         )
-        stmt = select(Window).where(self._window_owner_scope(subject_id, recovery_owner=recovery_owner))
+        stmt = select(Window).where(
+            self._window_owner_scope(subject_id, recovery_owner=recovery_owner),
+            Window.historical_parent_id.is_(None),
+        )
         if not include_archived:
             stmt = stmt.where(Window.archived.is_(False))
         return list(await self._session.scalars(stmt.order_by(

@@ -268,6 +268,7 @@ class Window(Base, TimestampMixin):
             "channel",
             "connector_window_ref",
         ),
+        Index("uq_windows_platform_identity", "platform_identity", unique=True),
         Index(
             "ix_windows_origin_instance",
             "origin_scope",
@@ -291,6 +292,12 @@ class Window(Base, TimestampMixin):
     channel: Mapped[str] = mapped_column(String(32), default="web")
     visibility: Mapped[str] = mapped_column(String(32), default="subject_private")
     connector_window_ref: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    platform_identity: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    platform_account_ref: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    historical_parent_id: Mapped[str | None] = mapped_column(
+        ForeignKey("windows.id", name="fk_windows_historical_parent", ondelete="SET NULL"),
+        nullable=True, index=True,
+    )
     origin_scope: Mapped[str | None] = mapped_column(String(16), nullable=True)
     origin_instance_id: Mapped[str | None] = mapped_column(String(16), nullable=True)
     origin_status: Mapped[str] = mapped_column(

@@ -182,6 +182,7 @@ export function Composer({
    * 有残留就直接展开语音区，把恢复交还给它。
    */
   useEffect(() => {
+    setText('');
     clearAttachments();
     setDragOver(false);
     dragDepthRef.current = 0;

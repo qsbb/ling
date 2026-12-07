@@ -735,6 +735,10 @@ export function useChat(
       return true;
     });
     const unique = mode ? all.filter((item) => ((item.channel ?? 'web') === 'web') === (mode === 'agent')) : all;
+    const focused = sessionsRef.current.find((item) => item.session_id === currentIdRef.current);
+    if (focused?.current_session_id && !unique.some((item) => item.session_id === focused.session_id)) {
+      unique.push(focused);
+    }
     sessionsRef.current = unique;
     setSessions(unique);
 
@@ -1011,7 +1015,9 @@ export function useChat(
         if (target && !selected && mode) {
           selected = await api.getSession(target);
           if (cancelled) return;
-          setSessions((prev) => [selected!, ...prev.filter((item) => item.session_id !== selected!.session_id)]);
+          const detail = selected;
+          sessionsRef.current = [...sessionsRef.current.filter((item) => item.session_id !== detail.session_id), detail];
+          setSessions(sessionsRef.current);
         }
         if (selected && mode) {
           const selectedMode = (selected.channel ?? 'web') === 'web' ? 'agent' : 'platform';

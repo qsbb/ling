@@ -47,6 +47,20 @@
       "title": "Created At",
       "type": "string"
     },
+    "current_session_id": {
+      "anyOf": [
+        {
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Current Session Id"
+    },
     "display_name": {
       "anyOf": [
         {
@@ -82,6 +96,15 @@
       ],
       "default": null,
       "title": "Group Reply Max Parts"
+    },
+    "historical_session_ids": {
+      "items": {
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "title": "Historical Session Ids",
+      "type": "array"
     },
     "last_message_at": {
       "anyOf": [

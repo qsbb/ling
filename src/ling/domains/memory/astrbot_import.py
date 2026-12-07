@@ -778,40 +778,15 @@ async def _ensure_group_window(
     target: ImportTarget,
     record: ArchiveRecord,
 ) -> str:
-    """历史群窗口：以导入端默认实例 + 群号建，来源未知，不冒充已核验。
+    """The explicitly reviewed archive agrees on account, but never establishes a send route."""
+    from ling.domains.conversation.platform_window import resolve_platform_window
 
-    这个窗口用于给群记忆一个可追溯的 `source_window_id`。它不会被当成
-    已证明的群受众；群回复是否可用仍由现有 audience/window 检查决定。
-    """
     ref = f"{target.instance_id}:group:{record.group_id}"
-    existing = await session.scalar(
-        select(Window).where(
-            Window.actor_id == target.actor_id,
-            Window.connector_window_ref == ref,
-        ).limit(1)
+    window, _ = await resolve_platform_window(
+        session, actor_id=target.actor_id, persona_id=target.persona_id,
+        subject_id=target.destination.subject_id, channel="onebot", reference=ref,
+        account=target.destination.bot_qq, instance_key=None,
     )
-    if existing is not None:
-        return existing.id
-    window_id = "win_as_" + hashlib.sha256(
-        f"{target.actor_id}:{ref}".encode()
-    ).hexdigest()[:24]
-    cached = await session.get(Window, window_id)
-    if cached is not None:
-        return cached.id
-    window = Window(
-        id=window_id,
-        actor_id=target.actor_id,
-        persona_id=target.persona_id,
-        subject_id=target.destination.subject_id,
-        title=ref[:128],
-        channel="onebot",
-        visibility="group_scope",
-        connector_window_ref=ref,
-        origin_status="unknown",
-        message_count=0,
-    )
-    session.add(window)
-    await session.flush()
     return window.id
 
 

@@ -9,7 +9,7 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field, ValidationError, field_validator
-from sqlalchemy import select
+from sqlalchemy import select, text as sql_text
 
 from ling.api.deps import (
     AuthContext,
@@ -123,7 +123,9 @@ def _window_connector(request: Request, window: Window) -> ChannelConnector | No
 
 
 def _platform_sender(request: Request, window: Window) -> tuple[ChannelConnector | None, str | None]:
-    channel, kind, peer_id = window_target(window)
+    _, kind, peer_id = window_target(window)
+    if window.historical_parent_id:
+        return None, "这是旧记录，请在当前会话发送"
     if window.archived or window.onebot_receive_only or window.contact_unavailable:
         return None, "此会话目前只能查看"
     if not peer_id or kind not in {"group", "private"}:
@@ -133,6 +135,8 @@ def _platform_sender(request: Request, window: Window) -> tuple[ChannelConnector
     connector = _window_connector(request, window)
     if connector is None:
         return None, "当前发送账号未连接"
+    if window.platform_account_ref and window.platform_account_ref != getattr(connector, "configured_account_id", None):
+        return None, "原账号未连接"
     caps = connector.capabilities()
     if not caps.enabled or not (caps.supports_group if kind == "group" else caps.supports_private):
         return None, "当前渠道不支持向这里发送"
@@ -223,6 +227,10 @@ async def send_as_ling(
         )
         if native_quote is None:
             raise not_found("找不到当前会话可引用的原消息")
+    await conversation.session.execute(
+        sql_text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+        {"key": f"ling-web-send:{window.id}:{body.client_message_id}"},
+    )
     outcome = await DeliveryService(conversation.session).deliver(
         connector=connector,
         message=OutboundMessage(
@@ -245,6 +253,15 @@ async def send_as_ling(
     native_id = outcome.receipt.platform_message_id if outcome.receipt is not None else None
     if not native_id:
         return PlatformSendOut(state="uncertain", detail="平台未返回消息编号，未自动重发")
+    existing = await conversation.session.scalar(
+        select(Message.id).join(IdempotencyKey, IdempotencyKey.key == Message.id).where(
+            Message.window_id == window.id, Message.role == "actor",
+            IdempotencyKey.scope == PLATFORM_MESSAGE_ID_SCOPE,
+            IdempotencyKey.result_ref == native_id,
+        ).limit(1)
+    )
+    if existing:
+        return PlatformSendOut(state="sent", message_id=existing)
     saved = await conversation.add_message(
         window.id, role="actor", text=text, origin=Origin.tool_receipt,
         reply_to_message_id=body.reply_to_message_id, attachments_json=metadata,
@@ -342,6 +359,15 @@ async def _session_records(
     names.update(await _group_display_names(request, unnamed))
     familiarity = await conversation.familiarities(windows)
     summaries = await conversation.window_summaries(windows)
+    previous: dict[str, list[str]] = {}
+    if ids := [window.id for window in windows if window.channel != "web"]:
+        for parent_id, child_id in await conversation.session.execute(
+            select(Window.historical_parent_id, Window.id)
+            .where(Window.historical_parent_id.in_(ids), Window.actor_id == request.app.state.settings.actor_id)
+            .order_by(Window.created_at, Window.id)
+        ):
+            if parent_id:
+                previous.setdefault(parent_id, []).append(child_id)
     records = []
     for window in windows:
         record = conversation.to_session_record(
@@ -350,9 +376,12 @@ async def _session_records(
         )
         if window.channel != "web":
             connector, reason = _platform_sender(request, window)
-            record.send_unavailable_reason = reason
-            if connector is not None:
-                record.sending_account = getattr(connector, "configured_account_id", None)
+            record = record.model_copy(update={
+                "historical_session_ids": previous.get(window.id, []),
+                "current_session_id": window.historical_parent_id,
+                "send_unavailable_reason": reason,
+                "sending_account": getattr(connector, "configured_account_id", None) if connector else None,
+            })
         records.append(record)
     return records
 
