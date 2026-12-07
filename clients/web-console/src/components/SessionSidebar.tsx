@@ -9,6 +9,7 @@ import {
   PinIcon,
   PlusIcon,
 } from './Icons';
+import { PlatformAvatar } from './PlatformAvatar';
 import './session-sidebar.css';
 
 /**
@@ -742,7 +743,7 @@ export function SessionSidebar({
                           data-tone={tone}
                           aria-hidden="true"
                         >
-                          {sessionAvatarInitial(heading)}
+                          <PlatformAvatar url={session.avatar_url} fallback={sessionAvatarInitial(heading)} />
                         </span>
                         <span className="session__body">
                           <span className="session__heading">
