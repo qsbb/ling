@@ -129,8 +129,8 @@ const sessions = [
   },
   {
     session_id: 'win_mem_bridge', window_id: 'win_mem_bridge', actor_id: 'a', subject_id: 's',
-    title: '城西的石桥', created_at: STAMP, updated_at: STAMP, message_count: 1,
-    archived: false, display_name: '城西的石桥', channel: 'web', peer_id: null, pinned: false,
+    title: 'onebot-fixture:group:100200300', created_at: STAMP, updated_at: STAMP, message_count: 1,
+    archived: false, display_name: '城西的石桥', channel: 'onebot', peer_id: '100200300', pinned: false,
   },
 ];
 
@@ -306,12 +306,12 @@ describe('夜间回顾（真浏览器）', () => {
     await gardenOpen.first().waitFor({ state: 'visible' });
     expect(await gardenOpen.first().getAttribute('data-window-id')).toBe('win_mem_garden');
     await gardenOpen.first().click();
-    // 真的落到那个会话：URL 与页面上的消息都要对得上。
-    await page.waitForURL(/\/s\/win_mem_garden$/);
+    // 网页来源最终进入 Agent 聊天，而不是只经过兼容的 /s 地址。
+    await page.waitForURL(/\/chat\/win_mem_garden$/);
     await page.getByTestId('message-scroll').getByText('来自 win_mem_garden 的一句话').waitFor({ state: 'visible' });
     await shot(page, 'H-source-garden.png');
 
-    // 回来看第二条，必须跳到**另一个**窗口，不是第一条那个。
+    // 回看另一条的平台来源：应打开真正的会话页，而不是停在 Agent 聊天。
     await page.goBack();
     await page.waitForURL(/\?tab=review$/);
     const bridgeRow = page.getByTestId('sleep-item-1');
