@@ -460,7 +460,8 @@ def test_alembic_migration_chain_single_head_and_phase2_schema_alignment() -> No
 
     heads = [rev for rev, kids in children.items() if not kids]
     assert len(heads) == 1, f"Alembic 必须保持单 head，当前为: {heads}"
-    assert heads[0] == "0119_im_chat_phase2", f"期望 head 为 0119_im_chat_phase2，实际为 {heads[0]}"
+    assert heads[0] == "0120_platform_window_identity"
+    assert revisions[heads[0]][0] == ("0119_im_chat_phase2",)
 
     queue = deque(rev for rev in revisions if indegree[rev] == 0)
     visited: list[str] = []
@@ -1550,6 +1551,8 @@ async def test_structured_turn_submission_reply_attachments_and_sticker(
     assert img_user_msg["attachments"] == [
         {
             "kind": "image",
+            "face_id": None,
+            "segment_type": None,
             "evidence_id": image_id,
             "sticker_id": None,
             "preview_url": f"/v1/sessions/{sid_a}/media/{image_id}/preview",
