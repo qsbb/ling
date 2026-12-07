@@ -14,6 +14,8 @@ export interface SessionRecord {
   message_count: number;
   archived: boolean;
   receive_only?: boolean;
+  send_unavailable_reason?: string | null;
+  sending_account?: string | null;
   /**
    * 群名 / 对方昵称。**读不到就是 null**：渠道窗口的 `title` 是
    * `onebot-default:group:100200400` 这类机器键，拿它当标题等于什么都没说。

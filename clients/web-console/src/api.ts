@@ -1032,6 +1032,24 @@ export const api = {
     );
   },
 
+  getSession(sessionId: string): Promise<SessionRecord> {
+    return request<SessionRecord>(`/v1/sessions/${encodeURIComponent(sessionId)}`);
+  },
+
+  sendPlatformMessage(sessionId: string, clientMessageId: string, text: string, options?: SendTurnOptions) {
+    return request<{ state: 'sent' | 'failed' | 'uncertain'; message_id: string | null; detail: string | null }>(
+      `/v1/sessions/${encodeURIComponent(sessionId)}/send`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          client_message_id: clientMessageId, text,
+          reply_to_message_id: options?.replyToMessageId || null,
+          attachment_evidence_ids: options?.attachmentEvidenceIds ?? [],
+          sticker_id: options?.stickerId || null,
+        }),
+      },
+    );
+  },
+
   /* ------------------------------------------------------------ 轮次 */
   sendTurn(
     sessionId: string,

@@ -23,6 +23,8 @@ export interface ComposerProps {
   busy: boolean;
   stopping: boolean;
   disabled: boolean;
+  platform?: boolean;
+  destinationHint?: string;
   sessionId: string | null;
   onSend: (text: string, options?: SendTurnOptions) => void;
   onStop: () => void;
@@ -111,6 +113,8 @@ export function Composer({
   busy,
   stopping,
   disabled,
+  platform = false,
+  destinationHint,
   sessionId,
   onSend,
   onStop,
@@ -545,7 +549,7 @@ export function Composer({
         </div>
       ) : null}
 
-      {panel === 'audio' && sessionId ? (
+      {!platform && panel === 'audio' && sessionId ? (
         <div className="composer__panel" data-testid="composer-audio-panel">
           <div className="composer__panel-head">
             <span className="composer__panel-title">语音</span>
@@ -678,6 +682,7 @@ export function Composer({
           >
             <SmileIcon />
           </button>
+          {!platform ? (
           <button
             type="button"
             className={`composer__tool ${panel === 'audio' ? 'is-open' : ''}`}
@@ -690,6 +695,7 @@ export function Composer({
           >
             <MicIcon />
           </button>
+          ) : null}
         </div>
         <textarea
           ref={textareaRef}
@@ -698,10 +704,10 @@ export function Composer({
           rows={1}
           placeholder={
             busy
-              ? '正在回应…可随时停止'
+              ? platform ? '正在发送…' : '正在回应…可随时停止'
               : attachments.length > 0
                 ? '附言（可选），按 Enter 直接发送图片'
-                : '说点什么吧'
+                : destinationHint ?? '说点什么吧'
           }
           aria-label="消息输入框"
           disabled={disabled}
@@ -733,7 +739,7 @@ export function Composer({
           }}
         />
         <div className="composer__actions">
-          {busy ? (
+          {busy && !platform ? (
             <button
               type="button"
               className="composer__stop"

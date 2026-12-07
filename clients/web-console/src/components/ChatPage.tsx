@@ -25,6 +25,7 @@ import './chat-page.css';
 
 interface ChatPageProps {
   sessionId: string | null;
+  mode?: 'platform' | 'agent';
   user: UserInfo;
   sidebarOpen: boolean;
   onCloseSidebar: () => void;
@@ -73,13 +74,15 @@ function PersonaNameSync({ onChange }: { onChange: (name: string) => void }) {
 
 export function ChatPage({
   sessionId,
+  mode,
   user,
   sidebarOpen,
   onCloseSidebar,
   onTestMode,
   onOpenSettings,
 }: ChatPageProps) {
-  const chat = useChat(sessionId, onTestMode);
+  const chat = useChat(sessionId, onTestMode, mode);
+  const platform = mode === 'platform';
   const [clientMounted, setClientMounted] = useState(false);
   const [personaName, setPersonaName] = useState('她');
   useEffect(() => {
@@ -181,7 +184,14 @@ export function ChatPage({
   const renamable = session ? canRenameSession(session, user.role) : false;
   const editingTitle = renamable && editingTitleId !== null && editingTitleId === chat.currentId;
   const titleRequired = heading?.kind === 'web';
-  const busy = chat.live !== null || chat.activeTurn !== null;
+  const busy = chat.live !== null || chat.activeTurn !== null || Boolean(chat.platformSending);
+  const operator = user.role === 'owner' || user.role === 'admin';
+  const sendUnavailable = platform && session
+    ? !operator ? '此账号只能查看会话' : session.send_unavailable_reason
+    : null;
+  const destinationHint = platform && heading
+    ? `以 Ling 发送到${heading.title}`
+    : mode === 'agent' ? '给 Ling 发消息' : undefined;
   const stopping = chat.live?.state === 'stopping' || chat.activeTurn?.state === 'stopping';
   const elapsed = useElapsed(chat.live?.startedAt ?? null);
   const canBatchPin = Boolean(
@@ -574,7 +584,7 @@ export function ChatPage({
         user={user}
         onClose={onCloseSidebar}
         onSelect={chat.selectSession}
-        onCreate={() => {
+        onCreate={platform ? undefined : () => {
           onCloseSidebar();
           chat.createSession();
         }}
@@ -639,9 +649,14 @@ export function ChatPage({
               ) : null}
               <div className="chat-titlebar__titles">
                 <h1 className="chat-titlebar__title" data-testid="session-title" title={heading?.title}>
-                  {heading?.title ?? '对话'}
+                  {heading?.title ?? (platform ? '会话' : '和 Ling 聊')}
                 </h1>
                 <p className="chat-titlebar__sub">
+                  {platform && session?.sending_account && chat.sessions.some((item) =>
+                    item.session_id !== session.session_id && item.sending_account &&
+                    item.sending_account !== session.sending_account) ? (
+                    <span className="chat-titlebar__stat">账号 {session.sending_account}</span>
+                  ) : null}
                   {meta.map((item) => (
                     <span key={item} className="chat-titlebar__stat">
                       {item}
@@ -650,7 +665,7 @@ export function ChatPage({
                   {session?.archived ? (
                     <span className="chat-titlebar__stat chat-titlebar__stat--archived">已归档</span>
                   ) : null}
-                  {busy ? (
+                  {busy && !platform ? (
                     <span className="chat-titlebar__stat chat-titlebar__stat--busy" data-testid="generating-badge">
                       {elapsed ? `生成中 · 已等待 ${elapsed}` : '生成中…'}
                     </span>
@@ -661,7 +676,7 @@ export function ChatPage({
           )}
 
           <div className="chat-titlebar__actions">
-            {session && !session.archived && !session.receive_only ? (
+            {!platform && session && !session.archived && !session.receive_only ? (
               <button
                 type="button"
                 className="ghost-button"
@@ -900,8 +915,13 @@ export function ChatPage({
 
           {session?.receive_only && !selectionMode ? (
             <p className="chat-receive-only" role="status">仅接收和查看，本会话不会回复 QQ 消息。</p>
+          ) : sendUnavailable && !session?.archived && !selectionMode ? (
+            <p className="chat-receive-only" role="status">{sendUnavailable}</p>
           ) : (
             <Composer
+              key={chat.currentId ?? 'empty'}
+              platform={platform}
+              destinationHint={destinationHint}
               busy={busy}
               stopping={stopping}
               disabled={!chat.currentId || chat.bootstrapping}
@@ -936,7 +956,7 @@ export function ChatPage({
           )}
 
           <VoiceCallOverlay
-            open={voiceCallOpen && !session?.receive_only}
+            open={!platform && voiceCallOpen && !session?.receive_only}
             busy={busy}
             lastReplyText={latestActorMessage?.text || ''}
             onSendText={(text) => handleSend(text)}

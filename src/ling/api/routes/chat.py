@@ -915,6 +915,8 @@ async def send_transcribed_turn(
     )
     if window.onebot_receive_only:
         raise LingError(ErrorCode.conflict, "QQ 收信恢复会话只读，不会回复", status_code=409)
+    if window.channel != "web":
+        raise LingError(ErrorCode.conflict, "平台会话使用渠道发送，不能启动网页对话轮次", status_code=409)
 
     existing = await conversation.find_turn(window.id, body.client_turn_id)
     if existing is not None:

@@ -177,6 +177,30 @@
       "title": "Schema Version",
       "type": "string"
     },
+    "send_unavailable_reason": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Send Unavailable Reason"
+    },
+    "sending_account": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Sending Account"
+    },
     "session_id": {
       "maxLength": 128,
       "minLength": 1,

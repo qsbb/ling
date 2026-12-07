@@ -642,7 +642,7 @@ async def get_message_attachment_preview(
         if (
             window.channel != "onebot" or connector is None or ref.get("instance") != connector.instance_id
             or not receiver or receiver != getattr(connector, "configured_account_id", None)
-            or not isinstance(url, str) or not url.startswith("https://")
+            or not isinstance(url, str) or not url.startswith(("http://", "https://"))
         ):
             raise not_found(_MEDIA_MISSING)
         try:

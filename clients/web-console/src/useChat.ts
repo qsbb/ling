@@ -375,6 +375,7 @@ export interface ChatState {
   reloadMessages: () => void;
   reloadSessions: () => void;
   createSession: () => void;
+  platformSending?: boolean;
   renameSession: (sessionId: string, title: string) => Promise<boolean>;
   pinSession: (sessionId: string, pinned: boolean) => Promise<void>;
   moveSession: (sessionId: string, anchorId: string, before: boolean) => Promise<void>;
@@ -520,7 +521,11 @@ export function mergeLatestPage(prev: UiMessage[], latest: UiMessage[]): UiMessa
 export function useChat(
   routeSessionId: string | null,
   onTestMode: (value: boolean) => void,
+  mode?: 'platform' | 'agent',
 ): ChatState {
+  const routeName = mode === 'agent' ? 'agentChat' : 'chat';
+  const sending = useRef(false);
+  const [platformSending, setPlatformSending] = useState(false);
   const [sessions, setSessions] = useState<SessionRecord[]>([]);
   const [currentId, setCurrentId] = useState<string | null>(null);
   const [messages, setMessages] = useState<UiMessage[]>([]);
@@ -724,11 +729,12 @@ export function useChat(
     }
     sessionsAppliedRef.current = request;
     const seen = new Set<string>();
-    const unique = list.filter((item) => {
+    const all = list.filter((item) => {
       if (seen.has(item.session_id)) return false;
       seen.add(item.session_id);
       return true;
     });
+    const unique = mode ? all.filter((item) => ((item.channel ?? 'web') === 'web') === (mode === 'agent')) : all;
     sessionsRef.current = unique;
     setSessions(unique);
 
@@ -797,8 +803,8 @@ export function useChat(
       });
     }
     setUnreadBySession((prev) => (shallowEqualNumberMap(prev, nextUnread) ? prev : nextUnread));
-    return unique;
-  }, [reportReadToServer]);
+    return all;
+  }, [mode, reportReadToServer]);
 
   const reloadSessions = useCallback(() => {
     void loadSessions().catch(() => undefined);
@@ -1001,20 +1007,36 @@ export function useChat(
         }
         if (cancelled || list === null) return;
         let target = routeSessionId;
-        if (target && !list.some((session) => session.session_id === target)) {
-          target = null;
+        let selected = list.find((session) => session.session_id === target);
+        if (target && !selected && mode) {
+          selected = await api.getSession(target);
+          if (cancelled) return;
+          setSessions((prev) => [selected!, ...prev.filter((item) => item.session_id !== selected!.session_id)]);
         }
+        if (selected && mode) {
+          const selectedMode = (selected.channel ?? 'web') === 'web' ? 'agent' : 'platform';
+          if (mode !== selectedMode) {
+            navigate(routePath({ name: selectedMode === 'agent' ? 'agentChat' : 'chat',
+              sessionId: selected.session_id }) + window.location.search, { replace: true });
+            return;
+          }
+        }
+        if (target && !selected) target = null;
         if (!target) {
-          if (list.length > 0) {
-            target = list[0]!.session_id;
-          } else {
+          const visible = mode ? sessionsRef.current : list;
+          if (visible.length > 0) {
+            target = visible[0]!.session_id;
+          } else if (mode !== 'platform') {
             const created = await api.createSession();
             if (cancelled) return;
             sessionsRevisionRef.current += 1;
             setSessions((prev) => [created, ...prev.filter((item) => item.session_id !== created.session_id)]);
             target = created.session_id;
+          } else {
+            setBootstrapping(false);
+            return;
           }
-          navigate(routePath({ name: 'chat', sessionId: target }), { replace: true });
+          navigate(routePath({ name: routeName, sessionId: target }), { replace: true });
           return;
         }
         currentIdRef.current = target;
@@ -1037,7 +1059,7 @@ export function useChat(
     return () => {
       cancelled = true;
     };
-  }, [routeSessionId, loadMessages, loadRecallProposals, loadSessions, loadVoices, commitLive, syncSessionReadState]);
+  }, [routeSessionId, mode, routeName, loadMessages, loadRecallProposals, loadSessions, loadVoices, commitLive, syncSessionReadState]);
 
   useEffect(() => {
     if (!currentId) return;
@@ -1591,6 +1613,32 @@ export function useChat(
               ...(stickerId ? { stickerId } : {}),
             }
           : undefined;
+      if (mode === 'platform') {
+        if (sending.current) return;
+        sending.current = true;
+        setPlatformSending(true);
+        void api.sendPlatformMessage(sessionId, newClientTurnId(), text, normalizedOptions)
+          .then((result) => {
+            if (currentIdRef.current !== sessionId) return;
+            if (result.state !== 'sent') {
+              setNotice({ kind: 'error', text: result.detail ||
+                (result.state === 'uncertain' ? '平台未确认发送，未自动重发' : '未能发送') });
+            }
+            void loadMessages(sessionId);
+            void loadSessions().catch(() => undefined);
+          })
+          .catch((error) => {
+            if (currentIdRef.current !== sessionId) return;
+            const explained = explainError(error);
+            setNotice({ kind: 'error', text: explained.code
+              ? explained.reason : '未收到发送结果，未自动重发' });
+          })
+          .finally(() => {
+            sending.current = false;
+            setPlatformSending(false);
+          });
+        return;
+      }
       const clientTurnId = newClientTurnId();
       const userKey = `local-user-${clientTurnId}`;
       const actorKey = `local-actor-${clientTurnId}`;
@@ -1668,7 +1716,7 @@ export function useChat(
         sendOptions: normalizedOptions,
       });
     },
-    [pump],
+    [mode, loadMessages, loadSessions, pump],
   );
 
   const resend = useCallback(
@@ -1838,19 +1886,19 @@ export function useChat(
   }, [commitLive, loadMessages]);
 
   const createSession = useCallback(() => {
-    if (liveRef.current) return;
+    if (mode === 'platform' || liveRef.current) return;
     void api
       .createSession()
       .then((created) => {
         sessionsRevisionRef.current += 1;
         setSessions((prev) => [created, ...prev.filter((item) => item.session_id !== created.session_id)]);
-        navigate(routePath({ name: 'chat', sessionId: created.session_id }));
+        navigate(routePath({ name: routeName, sessionId: created.session_id }));
       })
       .catch((error: unknown) => {
         const explained = explainError(error);
         setNotice({ kind: 'error', text: `新建会话失败：${explained.reason}` });
       });
-  }, []);
+  }, [mode, routeName]);
 
   const renameSession = useCallback(async (sessionId: string, title: string) => {
     try {
@@ -1923,9 +1971,9 @@ export function useChat(
           const remaining =
             refreshed?.filter((item) => item.session_id !== sessionId && !item.archived) ??
             sessionsRef.current.filter((item) => item.session_id !== sessionId && !item.archived);
-          const next = remaining[0];
+          const next = remaining.find((item) => !mode || ((item.channel ?? 'web') === 'web') === (mode === 'agent'));
           if (next) {
-            navigate(routePath({ name: 'chat', sessionId: next.session_id }), { replace: true });
+            navigate(routePath({ name: routeName, sessionId: next.session_id }), { replace: true });
           }
         }
       } catch (error) {
@@ -1933,7 +1981,7 @@ export function useChat(
         setNotice({ kind: 'error', text: `归档失败：${explained.reason}` });
       }
     },
-    [loadSessions],
+    [loadSessions, mode, routeName],
   );
 
   const unarchiveSession = useCallback(
@@ -1962,9 +2010,9 @@ export function useChat(
     (sessionId: string) => {
       syncSessionReadState(sessionId, false);
       if (sessionId === currentIdRef.current) return;
-      navigate(routePath({ name: 'chat', sessionId }));
+      navigate(routePath({ name: routeName, sessionId }));
     },
-    [syncSessionReadState],
+    [routeName, syncSessionReadState],
   );
 
   const reloadRecallProposals = useCallback(() => {
@@ -2096,6 +2144,7 @@ export function useChat(
     loadOlder,
     loadError,
     send,
+    platformSending,
     resend,
     retry,
     stop,
