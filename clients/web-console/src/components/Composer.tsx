@@ -126,7 +126,16 @@ export function Composer({
   onUnarchive,
   selectionBar = null,
 }: ComposerProps) {
-  const [text, setText] = useState('');
+  const [draft, setDraft] = useState({ sessionId, text: '' });
+  const text = draft.sessionId === sessionId ? draft.text : '';
+  const setText = useCallback((value: string | ((previous: string) => string)) => {
+    setDraft((previous) => ({
+      sessionId,
+      text: typeof value === 'function'
+        ? value(previous.sessionId === sessionId ? previous.text : '')
+        : value,
+    }));
+  }, [sessionId]);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const composingRef = useRef(false);
   const fileRef = useRef<HTMLInputElement | null>(null);
@@ -182,7 +191,6 @@ export function Composer({
    * 有残留就直接展开语音区，把恢复交还给它。
    */
   useEffect(() => {
-    setText('');
     clearAttachments();
     setDragOver(false);
     dragDepthRef.current = 0;
@@ -329,7 +337,7 @@ export function Composer({
         /* 某些受控状态下忽略选区设置错误 */
       }
     });
-  }, [text.length]);
+  }, [setText, text.length]);
 
   const handlePaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
     if (busy || disabled || archived || !sessionId) return;

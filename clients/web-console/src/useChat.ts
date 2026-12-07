@@ -1029,7 +1029,9 @@ export function useChat(
         }
         if (target && !selected) target = null;
         if (!target) {
-          const visible = mode ? sessionsRef.current : list;
+          const visible = mode
+            ? list.filter((item) => ((item.channel ?? 'web') === 'web') === (mode === 'agent'))
+            : list;
           if (visible.length > 0) {
             target = visible[0]!.session_id;
           } else if (mode !== 'platform') {
@@ -1610,7 +1612,7 @@ export function useChat(
       const stickerId = options?.stickerId?.trim() || null;
       const replyToMessageId = options?.replyToMessageId?.trim() || null;
       const hasPayload = Boolean(text) || evidenceIds.length > 0 || Boolean(stickerId);
-      if (!hasPayload || !sessionId || liveRef.current) return;
+      if (!hasPayload || !sessionId || liveRef.current || (mode && sessionId !== routeSessionId)) return;
       const normalizedOptions: SendTurnOptions | undefined =
         replyToMessageId || evidenceIds.length > 0 || stickerId
           ? {
@@ -1722,7 +1724,7 @@ export function useChat(
         sendOptions: normalizedOptions,
       });
     },
-    [mode, loadMessages, loadSessions, pump],
+    [mode, routeSessionId, loadMessages, loadSessions, pump],
   );
 
   const resend = useCallback(

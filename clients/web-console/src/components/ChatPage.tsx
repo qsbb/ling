@@ -938,7 +938,7 @@ export function ChatPage({
               destinationHint={destinationHint}
               busy={busy}
               stopping={stopping}
-              disabled={!chat.currentId || chat.bootstrapping}
+              disabled={!chat.currentId || chat.bootstrapping || Boolean(mode && chat.currentId !== sessionId)}
               sessionId={chat.currentId}
               onSend={handleSend}
               onStop={() => void chat.stop()}

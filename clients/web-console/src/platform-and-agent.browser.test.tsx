@@ -30,6 +30,11 @@ it('keeps account and agent sending separate on desktop and phone', async () => 
       try {
         const page = await context.newPage();
         const requests: { path: string; text: string }[] = [];
+        const created: string[] = [];
+        let agentListStarted!: () => void;
+        let releaseAgentList!: () => void;
+        const waitingForAgentList = new Promise<void>((resolve) => { agentListStarted = resolve; });
+        const heldAgentList = new Promise<void>((resolve) => { releaseAgentList = resolve; });
         const sessions = [
           { ...example('win_qq', 'onebot', 'onebot-loop:group:97888'), display_name: '测试群',
             sending_account: '10001' },
@@ -44,7 +49,17 @@ it('keeps account and agent sending separate on desktop and phone', async () => 
                 id: 'user_test', role: 'owner', subject_id: 'subj_test', display_name: '测试', username: 'test',
               } } });
           }
-          if (path === '/v1/sessions' && method === 'GET') return route.fulfill({ json: { sessions } });
+          if (path === '/v1/sessions' && method === 'GET') {
+            if (new URL(page.url()).pathname === '/chat') {
+              agentListStarted();
+              await heldAgentList;
+            }
+            return route.fulfill({ json: { sessions } });
+          }
+          if (path === '/v1/sessions' && method === 'POST') {
+            created.push(path);
+            return route.fulfill({ status: 500, json: { error: { code: 'internal', message: 'unexpected create' } } });
+          }
           if (path.endsWith('/messages')) return route.fulfill({ json: { messages: [], active_turn: null } });
           if (method === 'POST' && (path.endsWith('/send') || path.endsWith('/turns'))) {
             requests.push({ path, text: route.request().postDataJSON().text });
@@ -68,11 +83,37 @@ it('keeps account and agent sending separate on desktop and phone', async () => 
         await expect.poll(() => requests.length).toBe(1);
         await platformInput.fill('不能串草稿');
         await entry.click();
+        await waitingForAgentList;
+        const input = page.getByRole('textbox', { name: '消息输入框' });
+        expect(await input.isDisabled()).toBe(true);
+        expect(await input.inputValue()).toBe('');
+        // Type in the very first writable DOM update, before any later passive
+        // effect can accidentally clear input entered for the new session.
+        await page.evaluate(() => {
+          const ready = window as Window & { firstAgentInput?: Promise<void> };
+          ready.firstAgentInput = new Promise((resolve) => {
+            const observer = new MutationObserver(() => {
+              const box = document.querySelector<HTMLTextAreaElement>('textarea[aria-label="消息输入框"]');
+              if (!box || box.disabled || box.placeholder !== '给 Ling 发消息') return;
+              observer.disconnect();
+              Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(box, '在吗');
+              box.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: '在吗' }));
+              resolve();
+            });
+            observer.observe(document.body, { subtree: true, childList: true, attributes: true });
+          });
+        });
+        releaseAgentList();
+        await page.evaluate(() => {
+          const done = (window as Window & { firstAgentInput?: Promise<void> }).firstAgentInput;
+          if (!done) throw new Error('First-input observation was not installed');
+          return done;
+        });
+        await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
         const agentInput = page.getByPlaceholder('给 Ling 发消息');
-        await agentInput.waitFor();
-        expect(await agentInput.inputValue()).toBe('');
+        expect(await agentInput.inputValue()).toBe('在吗');
         expect(await page.getByTestId('new-session').count()).toBe(1);
-        await agentInput.fill('在吗');
+        expect(created).toEqual([]);
         await agentInput.press('Enter');
         await expect.poll(() => requests.length).toBe(2);
         expect(requests).toEqual([
