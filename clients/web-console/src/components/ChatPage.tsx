@@ -973,6 +973,7 @@ export function ChatPage({
           )}
 
           <VoiceCallOverlay
+            nativeOwner={user.role === 'owner' && variant !== 'group'}
             open={!platform && voiceCallOpen && !session?.receive_only}
             busy={busy}
             lastReplyText={latestActorMessage?.text || ''}
