@@ -11,6 +11,7 @@ from ling.domains.deferred.markers import strip_defer_markers
 from ling.infra.db import session_scope
 from ling.infra.models import LiveSessionRow, LiveViewerRow, Message, Persona, Window, utcnow
 from ling.infra.security import SecretBox
+from ling.kernel.activity_focus import current_view
 from ling.kernel.marker_stream import strip_all_markers, strip_bracket_tags
 from ling.models.router import ModelRouter
 from ling.ports.model import ChatMessageIn
@@ -82,6 +83,11 @@ async def build_speech(
                 "主播称呼": run.runtime.get("host_name") or "主播",
                 "主持人递话" if comment.get("operator_cue") else "当前弹幕": comment["text"],
             }
+            # The live decision can follow a witnessed public step; personal chats and
+            # private task checkpoints are never part of its input.
+            current = await current_view(session, actor=run.actor_id, window=window) if window else None
+            if current and current.visibility == "public":
+                public["当前可公开的活动"] = current.attention.render()
             if digest := pending.get("danmaku_digest"):
                 public["近期公开弹幕摘要"] = digest
             config = ConfigService(
