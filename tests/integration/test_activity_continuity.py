@@ -2,6 +2,7 @@
 
 from datetime import UTC, datetime, timedelta
 
+import pytest
 from sqlalchemy import select
 
 from ling import worker
@@ -44,8 +45,6 @@ async def test_moved_work_ignores_old_revision_then_can_cancel(logged_in):
 
 
 async def test_simulated_progress_has_its_own_recall_not_a_real_receipt(logged_in):
-    import pytest
-
     from ling.domains.activity.service import ActivityService, InvalidTransition
     from ling.domains.memory.self_timeline import SelfTimelineService
     from ling.kernel.self_view import SelfViewBuilder
@@ -81,8 +80,14 @@ async def test_simulated_progress_has_its_own_recall_not_a_real_receipt(logged_i
         assert "self_timeline" not in projected.sources()
 
 
-async def test_repair_must_reread_selected_copy_before_continuing(logged_in, monkeypatch, tmp_path):
+@pytest.mark.parametrize("authorize_editor", [False, True])
+async def test_repair_must_reread_selected_copy_before_continuing(
+    logged_in, monkeypatch, tmp_path, authorize_editor
+):
+    from uuid import uuid4
+
     from connectors.desktop.checkpoint import verify_copy
+    from connectors.desktop.companion import DesktopCompanion
 
     from ling.infra.db import dispose_engine, init_engine
     from ling.kernel import independent_activity as lane
@@ -96,6 +101,8 @@ async def test_repair_must_reread_selected_copy_before_continuing(logged_in, mon
 
     async def choose(_s, _r, _p, context):
         calls.append(context)
+        if context["上一步真实结果"] and "write" in context["工具"]:
+            return {"action": "write"}
         return (
             {"action": "finish"}
             if context["上一步真实结果"]
@@ -122,6 +129,18 @@ async def test_repair_must_reread_selected_copy_before_continuing(logged_in, mon
         assert len(calls) == 1
         other_file.write_text("已保存的稿子")
         assert await verify_copy(device, aid, other_file)
+        if authorize_editor:
+            now = datetime.now(UTC)
+            result = await owner.put(
+                f"{PATH}/autonomy",
+                json={
+                    "request_id": str(uuid4()),
+                    "start_at": (now - timedelta(seconds=1)).isoformat(),
+                    "end_at": (now + timedelta(minutes=5)).isoformat(),
+                    "text": "新设备上另起的第二段",
+                },
+            )
+            assert result.status_code == 200, result.text
     async with session_scope() as db:
         row = await db.get(ActivityRow, aid)
         revision = row.checkpoint["step"]
@@ -129,6 +148,32 @@ async def test_repair_must_reread_selected_copy_before_continuing(logged_in, mon
         settings, None, activity_id=aid, revision=revision, clock=lambda: datetime.now(UTC)
     )
     assert calls[-1]["已核对的设备副本"]["file"] == other_file.name
+    assert ("write" in calls[-1]["工具"]) == authorize_editor
+    if authorize_editor:
+        # A file-backed stand-in for the native Notepad editor, using the production
+        # polling/ordered step protocol. No physical Windows desktop or external message.
+        target = tmp_path / "device-B-editor.txt"
+
+        class FileEditor:
+            def ready(self):
+                return True
+
+            async def open(self, directory, deadline):
+                target.touch(exist_ok=False)
+
+            def write(self, text, deadline):
+                target.write_text(text)
+
+            def read(self, deadline):
+                return target.read_text()
+
+        async with session_scope() as db:
+            assert (await db.get(ActivityRow, aid)).state == "running"
+        async with _client(logged_in, token) as device:
+            companion = DesktopCompanion(device, FileEditor())
+            await companion.tick()
+            await companion.tick()
+        assert target.read_text() == "新设备上另起的第二段"
     async with session_scope() as db:
         row = await db.get(ActivityRow, aid)
         assert row.state == "completed"
