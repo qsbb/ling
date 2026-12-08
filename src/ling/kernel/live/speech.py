@@ -9,7 +9,7 @@ from ling.capabilities.voice_reply import VoiceReplyService
 from ling.config import Settings
 from ling.domains.deferred.markers import strip_defer_markers
 from ling.infra.db import session_scope
-from ling.infra.models import LiveSessionRow, LiveViewerRow, Message, utcnow
+from ling.infra.models import LiveSessionRow, LiveViewerRow, Message, Persona, Window, utcnow
 from ling.infra.security import SecretBox
 from ling.kernel.marker_stream import strip_all_markers, strip_bracket_tags
 from ling.models.router import ModelRouter
@@ -70,7 +70,11 @@ async def build_speech(
                 for entry in run.runtime.get("history", [])
                 if account and entry["account_ref"] == account
             ][-3:]
+            window = await session.get(Window, run.window_id)
+            persona = await session.get(Persona, window.persona_id) if window else None
             public = {
+                # Only the public persona name goes on air, not private character notes.
+                "我的名字": persona.display_name if persona else "Ling",
                 "公开主题": run.runtime["topic"],
                 "称呼": comment["display_name"] or "一位观众",
                 "前文": history,

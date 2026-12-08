@@ -256,4 +256,4 @@ class StageAgent:
             result = Playback("interrupted", 0)
         except Exception as exc:
             logger.warning("播放中断，类型=%s", type(exc).__name__)
-        return {"speech_id": identity, "state": result.state}
+        return {"speech_id": identity, "state": result.state, "played_ms": result.played_ms}

@@ -23,6 +23,7 @@ class PlaybackReport(BaseModel):
 
     speech_id: str = Field(max_length=64)
     state: Literal["completed", "interrupted", "failed"]
+    played_ms: int | None = Field(default=None, ge=0)  # older agents only reported OBS ended
 
 
 class StageStatus(BaseModel):
@@ -74,6 +75,36 @@ async def _operation(
     run.runtime = {**run.runtime, key: operation_id}
 
 
+async def _started_activity(session: AsyncSession, run: LiveSessionRow, now: datetime) -> str:
+    service = ActivityService(session, actor_id=run.actor_id)
+    view = await service.propose(
+        kind="livestream", origin="tool_receipt", visibility="public", source_event_ids=[run.id],
+    )
+    await service.transition(view.activity_id, "running")
+    await service.observe(
+        view.activity_id, receipt_ref=f"live:{run.id}:attached", at=now, foreground=True,
+        focus="直播间", step="舞台已接入，平台已确认开播", last_operation="核对本场舞台和平台状态",
+        resume_point="查看本场新的公开弹幕",
+    )
+    return view.activity_id
+
+
+async def _playback(session: AsyncSession, run: LiveSessionRow, report: PlaybackReport) -> None:
+    pending = run.runtime.get("speech") or {}
+    if pending.get("id") != report.speech_id or pending.get("phase") != "sent":
+        return
+    # Legacy stage reports are OBS ended events without a measured duration.
+    state = "failed" if report.state == "completed" and report.played_ms == 0 else report.state
+    settle_speech(run, speech_id=report.speech_id, state=state, played_ms=report.played_ms)
+    observed = run.runtime.get("last_playback") or {}
+    if observed.get("speech_id") == report.speech_id and (activity := run.runtime.get("activity_id")):
+        await ActivityService(session, actor_id=run.actor_id).observe(
+            activity, receipt_ref=f"live:{run.id}:{report.speech_id}", at=datetime.fromisoformat(observed["at"]),
+            focus="直播间", step="舞台已播出一段语音", last_operation="收到本场舞台播放结束回执",
+            resume_point="查看本场新的公开弹幕",
+        )
+
+
 async def update_stage(session: AsyncSession, run: LiveSessionRow, report: StageStatus) -> dict:
     now = utcnow()
     runtime = run.runtime
@@ -111,6 +142,11 @@ async def update_stage(session: AsyncSession, run: LiveSessionRow, report: Stage
             request_stop(run)
         if run.state == "stopping":
             if report.control == "detached":
+                if activity := runtime.get("activity_id"):
+                    await ActivityService(session, actor_id=run.actor_id).transition(
+                        activity, "completed", completion_evidence="舞台已确认退出陪伴，不代表主播已下播",
+                        evidence_kind="observed",
+                    )
                 finish_session(run, detail="陪伴已结束")
                 return {"session_id": None, "action": "hold"}
             return {**base, "action": "detach"}
@@ -121,6 +157,7 @@ async def update_stage(session: AsyncSession, run: LiveSessionRow, report: Stage
             run.state = "live"
             run.runtime = {
                 **run.runtime, "confirmed_live_at": now.isoformat(), "attachment_id": report.attachment_id,
+                "activity_id": await _started_activity(session, run, now),
             }
         if not report.ready or not (
             (run.state == "preview" and not report.obs_active and platform_live is not True)
@@ -128,7 +165,7 @@ async def update_stage(session: AsyncSession, run: LiveSessionRow, report: Stage
         ):
             return {**base, "action": "hold"}
         if report.playback:
-            settle_speech(run, speech_id=report.playback.speech_id, state=report.playback.state)
+            await _playback(session, run, report.playback)
         return {**base, **(next_speech(session, run, now=now) or {"action": "ready"})}
     if report.control == "started" and runtime.get("start_operation") and report.obs_active:
         run.runtime = {**run.runtime, "owns_output": True}
@@ -139,9 +176,6 @@ async def update_stage(session: AsyncSession, run: LiveSessionRow, report: Stage
         request_stop(run)
         reason = "开播状态待核实" if report.control == "uncertain" else "OBS 已有其他推流或配置未就绪"
         run.runtime = {**run.runtime, "detail": reason}
-    if report.playback:
-        settle_speech(run, speech_id=report.playback.speech_id, state=report.playback.state)
-
     owns_output = bool(run.runtime.get("owns_output"))
     if run.state == "stopping":
         obs_stopped = not report.obs_active and not report.obs_reconnecting
@@ -185,14 +219,9 @@ async def update_stage(session: AsyncSession, run: LiveSessionRow, report: Stage
 
     if run.state == "starting":
         if owns_output and report.obs_active and not report.obs_reconnecting and platform_live is True:
-            activity = ActivityService(session, actor_id=run.actor_id)
-            view = await activity.propose(
-                kind="livestream", origin="tool_receipt", visibility="public",
-                source_event_ids=[run.id],
-            )
-            await activity.transition(view.activity_id, "running")
+            activity_id = await _started_activity(session, run, now)
             await _operation(session, run, "start", "succeeded")
-            run.runtime = {**run.runtime, "activity_id": view.activity_id, "confirmed_live_at": now.isoformat()}
+            run.runtime = {**run.runtime, "activity_id": activity_id, "confirmed_live_at": now.isoformat()}
             run.state = "live"
         elif not runtime.get("start_operation") and not report.obs_active and not report.obs_reconnecting and report.ready:
             await _operation(session, run, "start", "running")
@@ -213,6 +242,8 @@ async def update_stage(session: AsyncSession, run: LiveSessionRow, report: Stage
         or (run.state == "live" and owns_output and report.obs_active and not report.obs_reconnecting
             and platform_live is True)
     ):
+        if report.playback:
+            await _playback(session, run, report.playback)
         speech = next_speech(session, run, now=now)
         return {**base, **(speech or {"action": "ready"})}
     return {**base, "action": "hold"}
