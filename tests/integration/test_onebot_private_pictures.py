@@ -11,7 +11,7 @@ import pytest
 from sqlalchemy import select
 
 from ling.infra.db import session_scope
-from ling.infra.models import MediaEvidenceRow, MessageAttachment
+from ling.infra.models import MediaEvidenceRow, MessageAttachment, PromptSnapshot
 from ling.models import openai_compatible
 from tests.integration.test_onebot_loop import (
     GROUP,
@@ -28,9 +28,10 @@ from tests.integration.test_tools_turn_wiring import endpoint as endpoint  # noq
 pytestmark = pytest.mark.w0_web
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+yh1sAAAAASUVORK5CYII=")
 DESC = "测试图片里是一盏蓝色台灯"
+VIDEO = b"\x00\x00\x00\x18ftypisom" + b"synthetic-onebot-video"
 
 
-async def prepare(env, monkeypatch, *, native=False, vision=True):
+async def prepare(env, monkeypatch, *, native=False, vision=True, vision_disabled=False):
     fake = FakeOneBot()
     connector = _install(env, fake)
     await _bind(env)
@@ -38,19 +39,25 @@ async def prepare(env, monkeypatch, *, native=False, vision=True):
     await _bind_model(env, native_tools=native, enabled=False)
     profiles = [{"profile": profile, "provider_id": "fixture", "model_id": "fixture-chat"}
                 for profile in ("dialogue.fast", "dialogue.group", "memory.extract")]
-    if vision:
-        profiles.append({"profile": "perception.vision", "provider_id": "fixture", "model_id": "fixture-chat"})
+    if vision or vision_disabled:
+        profiles.append({"profile": "perception.vision", "provider_id": "fixture", "model_id": "fixture-chat",
+                         "enabled": not vision_disabled})
     await _publish(env, await _draft(env, {"test_mode": False, "profiles": profiles,
-        "dialogue": {"inbound_merge_enabled": False, "private_may_stay_silent": False}}))
+        "dialogue": {"inbound_merge_enabled": False, "private_may_stay_silent": False, "group_attention_deferred": False}}))
     calls, state = [], {"choice": True, "native": native}
 
     def handle(req):
         body = json.loads(req.content)
         messages = body["messages"]
         content = messages[-1]["content"]
-        if isinstance(content, list) and any(p.get("type") == "image_url" for p in content):
-            assert any(p.get("image_url", {}).get("url", "").endswith(base64.b64encode(PNG).decode()) for p in content)
-            calls.append(("vision", "bytes"))
+        payloads = [(m, p) for m in messages if isinstance(m["content"], list)
+                    for p in m["content"] if p.get("type") in ("image_url", "video_url")]
+        if payloads:
+            for msg, part in payloads:
+                kind = part["type"]
+                expected = VIDEO if kind == "video_url" else PNG
+                assert msg["role"] == "user" and part[kind]["url"].endswith(base64.b64encode(expected).decode())
+                calls.append(("vision" if len(messages) == 1 else "direct", kind))
             return _model_response({"content": DESC}, "stop")
         if "独立决定要不要打开哪一张" in messages[0]["content"]:
             calls.append(("choose", content))
@@ -70,7 +77,7 @@ async def prepare(env, monkeypatch, *, native=False, vision=True):
 
     async def fetch(ref):
         calls.append(("fetch", ref))
-        return PNG, "image/png"
+        return (VIDEO, "application/octet-stream") if ref.endswith(".mp4") else (PNG, "image/png")
 
     monkeypatch.setattr(connector, "fetch_media", fetch)
     return calls, state
@@ -124,8 +131,62 @@ async def test_later_unquoted_or_quoted_question_reads_own_description_not_anoth
     assert not any(k in ("vision", "fetch") for k, _ in calls)
 
 
-async def test_unconfigured_vision_receipt_is_not_a_successful_read(logged_in, monkeypatch, endpoint):
-    calls, _ = await prepare(logged_in, monkeypatch, vision=False)
+@pytest.mark.parametrize("kind,native,group", [
+    ("image", False, False), ("video", False, False), ("image", True, False),
+    ("video", True, True), ("image", False, True),
+])
+async def test_current_original_in_actual_dialogue_without_selector_or_specialist(
+    logged_in, monkeypatch, endpoint, kind, native, group,
+):
+    calls, _ = await prepare(logged_in, monkeypatch, native=native, vision=False)
+    segment = pic() if kind == "image" else {"type": "video", "data": {"file": "clip.mp4"}}
+    prefix = [{"type": "at", "data": {"qq": "10001"}}] if group else []
+    group_args = {"message_type": "group", "group_id": int(GROUP), "sub_type": "normal"} if group else {}
+    result = await post(logged_in, 31101, *prefix, segment, words("看看这个"), **group_args)
+    assert ("direct", kind + "_url") in calls, (result, calls)
+    assert not any(k in {"choose", "vision"} for k, _ in calls), calls
+    assert len([c for c in calls if c[0] == "fetch"]) == 1
+    async with session_scope() as db:
+        snapshot = await db.scalar(select(PromptSnapshot).where(PromptSnapshot.turn_id == result["turn_id"]))
+        assert snapshot and "base64," not in json.dumps(snapshot.payload)
+
+
+async def test_explicit_disabled_vision_does_not_send_original(logged_in, monkeypatch, endpoint):
+    calls, _ = await prepare(logged_in, monkeypatch, vision=False, vision_disabled=True)
     await post(logged_in, 31101, pic(), words("这是什么？"))
-    assert not any(k in ("vision", "fetch") for k, _ in calls)
-    assert any(k == "dialogue" and "vision_unavailable" in s and DESC not in s for k, s in calls), calls
+    assert not any(k in ("vision", "fetch", "direct") for k, _ in calls)
+    assert any(k == "dialogue" and "vision_unavailable" in s for k, s in calls)
+
+
+@pytest.mark.parametrize("native", [False, True])
+async def test_only_selected_prior_original_reaches_same_dialogue(logged_in, monkeypatch, endpoint, native):
+    calls, state = await prepare(logged_in, monkeypatch, native=native, vision=False)
+    await post(logged_in, 31101, pic())
+    calls.clear()
+    state["choice"] = True
+    await post(logged_in, 31103, {"type": "reply", "data": {"id": "31101"}}, words("这张呢？"))
+    assert ("direct", "image_url") in calls and ("fetch", "photo.png") in calls, calls
+    assert not any(k == "vision" for k, _ in calls)
+
+
+async def test_deferred_group_turn_projects_admitted_image_not_a_stale_window_image(logged_in, monkeypatch, endpoint):
+    from ling import worker
+
+    calls, _ = await prepare(logged_in, monkeypatch, native=True, vision=False)
+    await _publish(logged_in, await _draft(logged_in, {"dialogue": {"group_attention_deferred": True}}))
+    connector = logged_in.app.state.onebot_connector
+
+    async def window_connector(w):
+        return connector
+
+    async def receiver():
+        return "10001"
+
+    monkeypatch.setattr(worker, "_connector_for_window", window_connector)
+    monkeypatch.setattr(connector, "verified_recovery_receiver", receiver)
+    monkeypatch.setattr(worker, "get_settings", lambda: logged_in.settings)
+    reply = await post(logged_in, 31101, pic(), message_type="group", sub_type="normal", group_id=int(GROUP))
+    assert reply["decision"] == "deferred_attention" and not calls
+    await worker.handle_attention_tick({})
+    assert [c for c in calls if c[0] == "direct"] == [("direct", "image_url")], calls
+    assert [c for c in calls if c[0] == "fetch"] == [("fetch", "photo.png")]

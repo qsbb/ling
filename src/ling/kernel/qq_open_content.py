@@ -12,6 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.conversation.service import ConversationService, QuoteAttachment, ReplyReference
+from ling.domains.media.routing import VISUAL_KINDS, use_dialogue_original
 from ling.infra.models import MessageAttachment, Window
 from ling.infra.platform_window import split_window_ref
 from ling.infra.security import SecretBox
@@ -23,6 +24,7 @@ from ling.kernel.quote_resolver import (
     open_selected_file,
     recheck_quote_content,
 )
+from ling.ports.model import ChatMessageIn
 
 
 @dataclass(frozen=True)
@@ -35,12 +37,13 @@ class OpenedContent:
     sender_subject_id: str | None = None
     body: str = field(default="", repr=False)
     total_chars: int | None = None
+    original: ChatMessageIn | None = field(default=None, repr=False)
 
 
 async def open_content(
     session: AsyncSession, *, window: Window, receiver_account_ref: str, connector: object,
     platform_message_id: str, attachment_id: str, router: object | None = None,
-    config_reader=None, detail: bool = False,
+    config_reader=None, detail: bool = False, dialogue_original: bool = False,
     asr_secret_box: SecretBox | None = None, asr_timezone: str | None = None,
 ) -> OpenedContent:
     """Read a viewport-selected target without initiating a second reading-intent model call."""
@@ -68,8 +71,17 @@ async def open_content(
         return blank
     item = QuoteAttachment(row.id, row.kind, row.display_name, row.size_bytes)
     ref = ReplyReference(platform_message_id, message, attachments=(item,))
-    if parts[1] == "private" and row.kind not in {"image", "emoji"}:
+    if parts[1] == "private" and row.kind not in VISUAL_KINDS:
         return blank
+    if (dialogue_original and row.kind in VISUAL_KINDS and config_reader is not None
+            and use_dialogue_original(await config_reader.effective(), row.kind)):
+        from ling.kernel.qq_direct_media import direct_original
+
+        state, original = await direct_original(session, window=window, connector=connector, row=row,
+            origin=origin, message_id=message.message_id, platform_id=platform_message_id,
+            author=message.sender_subject_id)
+        return OpenedContent(row.kind, state, platform_message_id, attachment_id, message.message_id,
+                             message.sender_subject_id, original=original)
     if row.kind == "link":
         from connectors.onebot.message import source_links
 
