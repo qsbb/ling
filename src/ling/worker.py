@@ -2991,6 +2991,13 @@ async def _reply_in_group_window(  # noqa: ANN001
         subject_id = result.speaker_subject_id or window.subject_id
     snapshot = runtime_snapshot or await runtime_window_snapshot(config, window.id)
     effective = snapshot.config
+    from ling.kernel.qq_browse import QQBrowse
+
+    qq_browse = await QQBrowse.for_group_batch(
+        session, window, result, router, effective, qq_browse, _connector_for_window,
+        settings=settings,
+    )
+
     conversation = ConversationService(session, actor_id=settings.actor_id)
     turn = await conversation.create_turn(
         window.id,

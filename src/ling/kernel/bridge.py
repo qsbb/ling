@@ -727,27 +727,28 @@ class InboundBridge:
         observe = self._observe_only and not (
             self._reply_when_addressed and envelope.mentions_actor
         )
+        from ling.domains.media.routing import VISUAL_KINDS
+
+        incoming_visual = any(a.kind in VISUAL_KINDS for a in envelope.attachments)
+        quoted_visual = bool(reply_reference and any(a.kind in VISUAL_KINDS for a in reply_reference.attachments))
         browse = QQBrowse.create(
             window, envelope.receiver_account_ref, self._connector,
             cast("ModelRouter | None", self._router), runtime_snapshot.config,
             secret_box=cast("SecretBox | None", self._secret_box),
             timezone=self._settings.user_timezone if self._settings else None,
+            group_media_turn=is_group and (incoming_visual or quoted_visual),
         ) if command is None and not observe else None
-        private_image = any(a.kind in {"image", "emoji"} for a in envelope.attachments)
-        private_quote_image = bool(reply_reference and any(
-            a.kind in {"image", "emoji"} for a in reply_reference.attachments
-        ))
-        if (browse is not None and not is_group and not (private_image or private_quote_image)
-                and not await browse.viewport.has_recent_image(self._session)):
+        if (browse is not None and not is_group and not (incoming_visual or quoted_visual)
+                and not await browse.viewport.has_recent_visual(self._session)):
             browse = None
-        if browse is not None and not is_group:
+        if browse is not None:
             browse.question = text
             browse.current_mid = self._platform_message_id(envelope)
             browse.quoted_mid = envelope.reply_to
-        group_browse = browse is not None and is_group
-        if browse is not None and (envelope.attachments if is_group else private_image) and not readable:
+        group_browse = browse is not None and is_group and browse.native_tools
+        if browse is not None and (envelope.attachments if is_group else incoming_visual) and not readable:
             # Pure media is visible, not a mandate to generate or fetch.
-            readable = "群友分享了一项内容" if is_group else "对方发来了图片"
+            readable = "群友分享了一项内容" if is_group else "对方发来了图片或视频"
 
         from ling.domains.speech.transcription import (
             TranscriptionError,
@@ -1392,8 +1393,8 @@ class InboundBridge:
 
         if (
             reply_reference and control_reply is None and not group_browse
-            and not (browse is not None and private_quote_image and all(
-                a.kind in {"image", "emoji"} for a in reply_reference.attachments
+            and not (browse is not None and quoted_visual and all(
+                a.kind in VISUAL_KINDS for a in reply_reference.attachments
             ))
             and not observe and (not is_group or addressed or (
                 not debug_target_is_other and await self._names_actor(window, readable)

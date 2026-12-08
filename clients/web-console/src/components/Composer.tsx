@@ -59,6 +59,11 @@ function isSupportedImageFile(file: File): boolean {
   return /\.(png|jpe?g|webp|gif)$/i.test(file.name);
 }
 
+function supportsAttachment(file: File, platform: boolean): boolean {
+  return isSupportedImageFile(file) || (!platform &&
+    (['video/mp4', 'video/webm'].includes(file.type.toLowerCase()) || /\.(mp4|webm)$/i.test(file.name)));
+}
+
 function createPreviewUrl(file: File): string | null {
   if (typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') return null;
   try {
@@ -252,8 +257,8 @@ export function Composer({
 
   const upload = useCallback(async (file: File) => {
     if (!sessionId || busy || disabled || archived) return;
-    if (!isSupportedImageFile(file)) {
-      setAttachError(`不支持的文件格式（${file.name || file.type || '未知'}），请上传 PNG / JPEG / WebP / GIF 图片。`);
+    if (!supportsAttachment(file, platform)) {
+      setAttachError(`不支持的文件格式（${file.name || file.type || '未知'}），请上传支持的图片${platform ? '' : '或 MP4 / WebM 视频'}。`);
       return;
     }
     const generation = uploadGeneration.current;
@@ -262,7 +267,7 @@ export function Composer({
     try {
       const res: MediaUploadResponse = await api.uploadMedia(sessionId, file);
       if (generation !== uploadGeneration.current) return;
-      const previewUrl = createPreviewUrl(file);
+      const previewUrl = res.kind === 'video' ? null : createPreviewUrl(file);
       if (previewUrl) objectUrlsRef.current.add(previewUrl);
       const displayName = file.name || `图片.${(res.mime.split('/')[1] || 'png').replace('jpeg', 'jpg')}`;
       setAttachments((current) => {
@@ -284,27 +289,27 @@ export function Composer({
         if (fileRef.current) fileRef.current.value = '';
       }
     }
-  }, [sessionId, busy, disabled, archived, onAttached]);
+  }, [sessionId, busy, disabled, archived, onAttached, platform]);
 
   const uploadMany = useCallback((files: File[]) => {
     if (!files.length) return;
     const valid: File[] = [];
     let skipped = 0;
     for (const file of files) {
-      if (isSupportedImageFile(file)) valid.push(file);
+      if (supportsAttachment(file, platform)) valid.push(file);
       else skipped += 1;
     }
     if (skipped > 0 && valid.length === 0) {
-      setAttachError('仅支持上传 PNG / JPEG / WebP / GIF 格式的图片。');
+      setAttachError(platform ? '仅支持上传 PNG / JPEG / WebP / GIF 格式的图片。' : '请选择 PNG、JPEG、WebP、GIF 图片或 MP4、WebM 视频。');
       return;
     }
     if (skipped > 0) {
-      setAttachError(`已跳过 ${skipped} 个非图片文件，仅上传支持的图片。`);
+      setAttachError(`已跳过 ${skipped} 个不支持的文件，仅上传其余附件。`);
     }
     for (const file of valid) {
       void upload(file);
     }
-  }, [upload]);
+  }, [upload, platform]);
 
   useEffect(() => {
     const node = textareaRef.current;
@@ -346,7 +351,7 @@ export function Composer({
     const imageFiles: File[] = [];
     for (let i = 0; i < items.length; i += 1) {
       const item = items[i];
-      if (item && item.kind === 'file' && item.type.startsWith('image/')) {
+      if (item && item.kind === 'file' && (item.type.startsWith('image/') || (!platform && item.type.startsWith('video/')))) {
         const file = item.getAsFile();
         if (file) imageFiles.push(file);
       }
@@ -509,10 +514,10 @@ export function Composer({
       <input
         ref={fileRef}
         type="file"
-        accept="image/png,image/jpeg,image/webp,image/gif"
+        accept={`image/png,image/jpeg,image/webp,image/gif${platform ? '' : ',video/mp4,video/webm'}`}
         multiple
         className="composer__file"
-        aria-label="选择图片"
+        aria-label={platform ? '选择图片' : '选择图片或视频'}
         onChange={(event) => {
           const files = Array.from(event.target.files ?? []);
           if (files.length > 0) uploadMany(files);
@@ -521,7 +526,7 @@ export function Composer({
 
       {dragOver ? (
         <div className="composer__drop-hint" aria-live="polite" data-testid="composer-drop-hint">
-          松开即可上传图片
+          松开即可上传附件
         </div>
       ) : null}
 
@@ -545,7 +550,7 @@ export function Composer({
             </span>
           ) : null}
           <p className="composer__panel-note">
-            PNG / JPEG / WebP / GIF，支持直接粘贴或拖入图片。图片由视觉模型在<strong>下一轮</strong>描述后她才能看到，需要在设置里绑好视觉模型。
+            {platform ? 'PNG / JPEG / WebP / GIF，支持粘贴或拖入图片。' : '图片或 MP4 / WebM 视频，每个最多 8 MB。'}
           </p>
           <button
             type="button"
@@ -553,7 +558,7 @@ export function Composer({
             onClick={pickFile}
             disabled={busy || disabled || attaching || !sessionId}
           >
-            选择图片
+            {platform ? '选择图片' : '选择图片或视频'}
           </button>
         </div>
       ) : null}
@@ -643,7 +648,7 @@ export function Composer({
               <button
                 type="button"
                 className="composer__attach-remove"
-                aria-label="移除图片"
+                aria-label={item.mime.startsWith('video/') ? '移除视频' : '移除图片'}
                 onClick={() => removeAttachment(item.evidenceId)}
               >
                 ×
@@ -651,7 +656,7 @@ export function Composer({
             </div>
           ))}
           {attaching ? (
-            <span className="composer__uploading-pill">上传图片中…</span>
+            <span className="composer__uploading-pill">上传附件中…</span>
           ) : null}
         </div>
       ) : null}

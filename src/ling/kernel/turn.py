@@ -977,6 +977,7 @@ class TurnCoordinator:
         focus_only: bool = False,
         direct_inbound_debug: bool = False,
         qq_browse: QQBrowse | None = None,
+        dialogue_media: Callable[[], Awaitable[list[ChatMessageIn]]] | None = None,
     ) -> asyncio.Queue[TurnStreamEvent | None]:
         queue: asyncio.Queue[TurnStreamEvent | None] = asyncio.Queue()
         token = StopToken()
@@ -1005,7 +1006,7 @@ class TurnCoordinator:
                 jargon_audience=jargon_audience,
                 focus_only=focus_only,
                 direct_inbound_debug=direct_inbound_debug,
-                qq_browse=qq_browse,
+                qq_browse=qq_browse, dialogue_media=dialogue_media,
             ),
             name=f"turn:{turn_id}",
         )
@@ -1059,6 +1060,7 @@ class TurnCoordinator:
         focus_only: bool = False,
         direct_inbound_debug: bool = False,
         qq_browse: QQBrowse | None = None,
+        dialogue_media: Callable[[], Awaitable[list[ChatMessageIn]]] | None = None,
     ) -> None:
         started_at = time.monotonic()
         settings = self._settings
@@ -1613,6 +1615,12 @@ class TurnCoordinator:
                             CompiledMessage(role=m.role, content=m.content, key="other", lane="qq_viewport")
                             for m in viewport
                         ]
+                # Attach bytes only to the in-memory dialogue request; snapshots/history store
+                # text only. A typed user part is neither tool-result JSON nor authored speech.
+                originals = qq_browse.take_originals() if qq_browse is not None else []
+                if dialogue_media is not None:
+                    originals.extend(await dialogue_media())
+                messages.extend(originals)
                 tool_ledger = self._tool_ledger_for_turn(
                     config=config,
                     profile=profile,
@@ -1627,6 +1635,8 @@ class TurnCoordinator:
                     context_sources=compiled.context_sources,
                 )
                 tool_ledger.turn_id = turn_id
+                if qq_browse is not None:
+                    tool_ledger.take_media = qq_browse.take_originals
                 if not tool_ledger.explicit_guidance:
                     await self._capture_prompt_snapshot(
                         window_id=window_id,
@@ -4113,7 +4123,9 @@ class TurnCoordinator:
             streamed = ""
             withheld_any = False
             try:
-                stream_scope: _StreamPrivacyOptions = {} if allow_fallback else {"allow_fallback": False}
+                stream_scope: _StreamPrivacyOptions = ({} if allow_fallback and not any(
+                    m.images or m.videos for m in messages
+                ) else {"allow_fallback": False})
                 async for chunk, outcome in self._router.stream(
                     config, profile=profile,
                     messages=cast(list[ChatMessageIn], _repair_model_messages(messages)),
@@ -4229,6 +4241,7 @@ class TurnCoordinator:
                     # 本期不主动开并行：各家支持度不同，而"结果按提出顺序
                     # 回灌"已经能容纳乱序完成。留给供应商默认。
                     parallel_tool_calls=None,
+                    **({"allow_fallback": False} if any(m.images or m.videos for m in request_messages) else {}),
                 ):
                     state.observe(outcome)
                     if pending_results:
@@ -4323,7 +4336,7 @@ class TurnCoordinator:
                     state.delivered = f"这次没有完成工具操作：{failure}"
                     await on_visible(state.delivered)
                     return
-                request_messages = [*request_messages, *tail]
+                request_messages = [*request_messages, *tail, *(ledger.take_media() if ledger.take_media else [])]
                 pending_results = tail[1:]
         except ModelError as exc:
             state.delivered = delivered
@@ -4875,6 +4888,7 @@ class _ToolLedger:
     """
 
     turn_id: str = ""
+    take_media: Callable[[], list[ChatMessageIn]] | None = None
     availability: ToolAvailability | None = None
     registry: ToolRegistry | None = None
     explicit_tool_id: str = ""

@@ -338,10 +338,8 @@ SLOT_LABELS: dict[ProviderSlot, str] = {
 SLOT_HINTS: dict[ProviderSlot, str] = {
     ProviderSlot.fast: "回消息最常走的一条路，要快",
     ProviderSlot.creation: "想清楚再写：提炼、创作、要质量的活",
-    ProviderSlot.vision: "必须能看图：把图片转成文字描述",
-    # 与「识图」的区别要直接写出来，否则用户会以为"能看图就能看视频"。
-    # 半句"她主动想看时才读"是给成本预期：视频描述不是逐条自动跑的。
-    ProviderSlot.video: "必须能看懂视频：把视频转成文字描述（她主动想看时才读，不逐条自动读）",
+    ProviderSlot.vision: "可选。不配时，原图直接交给当前对话模型；单独配置则用它读图。",
+    ProviderSlot.video: "可选。不配时，原视频直接交给当前对话模型；需要能看懂视频的模型和接口。",
     ProviderSlot.daily: "群里闲聊，可以慢一点、便宜一点",
 }
 
@@ -404,9 +402,7 @@ class VideoPart:
     与 ``ImagePart`` 同一个理由：端口只传递平台无关的引用（https 或 data URL），
     具体怎么塞进请求由适配器决定。
 
-    原生视频输入**不是所有供应商都支持**（目前 Gemini / Qwen-VL / 豆包 /
-    智谱 / Kimi 一类才收）。不支持时适配器必须明确报 ``unsupported``，
-    让调用方退回抽帧——静默丢掉视频会让模型凭空回答"我看了"。
+    支不支持原视频取决于协议和模型。不要把视频当文本，也不要丢掉后假装看过。
     """
 
     url: str
@@ -486,6 +482,10 @@ class ModelRequest:
     # 最小闭环先限单调用；``True`` 不是"允许并行"的保证，各家支持度不同。
     parallel_tool_calls: bool | None = None
 
+    @property
+    def has_media(self) -> bool:
+        return any(msg.images or msg.videos for msg in self.messages)
+
 
 def has_images(messages: list[ChatMessageIn]) -> bool:
     return any(m.images for m in messages)
@@ -526,6 +526,22 @@ class ModelError(Exception):
         self.message = message
         self.retriable = retriable
         self.http_status = http_status
+
+
+def media_request_error(status: int | None = None) -> ModelError:
+    """Provider errors may quote the original media or signed URLs. Never surface their body."""
+    if status == 413:
+        detail = "媒体请求超过供应商的大小限制"
+    elif status in {400, 415, 422}:
+        detail = "供应商未接受这次媒体请求，请检查文件格式及当前模型支持的输入类型"
+    else:
+        detail = "供应商处理媒体请求失败"
+    return ModelError(
+        ModelErrorKind.error,
+        f"{detail}（HTTP {status}）" if status is not None else detail,
+        retriable=status is not None and status >= 500,
+        http_status=status,
+    )
 
 
 class ModelNotFoundError(ModelError):

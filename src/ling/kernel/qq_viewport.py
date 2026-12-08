@@ -140,7 +140,7 @@ class QQViewport:
             base = base.where(or_(proof, and_(origin.id.is_(None), item)))
         return base
 
-    async def has_recent_image(self, db: AsyncSession) -> bool:
+    async def has_recent_visual(self, db: AsyncSession) -> bool:
         """Only offer the private picture reader if an image is actually in the current chat view."""
         q = await self._query(db)
         if q is None:
@@ -148,7 +148,7 @@ class QQViewport:
         recent = q.with_only_columns(Message.id).order_by(Message.sequence.desc(), Message.id).limit(self.size)
         return bool(await db.scalar(select(MessageAttachment.id).where(
             MessageAttachment.message_id.in_(recent), MessageAttachment.window_id == self.window_id,
-            MessageAttachment.actor_id == self.actor_id, MessageAttachment.kind.in_(("image", "emoji")),
+            MessageAttachment.actor_id == self.actor_id, MessageAttachment.kind.in_(("image", "emoji", "video")),
             MessageAttachment.platform_ref["receiver"].as_string() == self.receiver,
             MessageAttachment.platform_ref["instance"].as_string() == self.instance,
         ).limit(1)))
