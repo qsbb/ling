@@ -6,8 +6,9 @@ from connectors.sdk.embodiment import NativeCall
 from sqlalchemy import select
 
 from ling.api.routes import embodiment
+from ling.domains.activity.service import ActivityService
 from ling.infra.db import session_scope
-from ling.infra.models import Operation
+from ling.infra.models import Operation, utcnow
 
 
 async def test_native_rounds_are_local_interruptible_and_receipted(logged_in, monkeypatch):
@@ -41,6 +42,22 @@ async def test_native_rounds_are_local_interruptible_and_receipted(logged_in, mo
             physical.append("done:" + action)
             return True
 
+    async def focus(visibility, fact):
+        async with session_scope() as db:
+            svc = ActivityService(db, actor_id=logged_in.settings.actor_id)
+            view = await svc.propose(
+                kind="livestream", origin="tool_receipt", visibility=visibility
+            )
+            await svc.transition(view.activity_id, "running")
+            await svc.observe(
+                view.activity_id,
+                receipt_ref=view.activity_id,
+                at=utcnow(),
+                foreground=True,
+                focus=fact,
+            )
+
+    await focus("public", "公开场次观察哨兵")
     monkeypatch.setattr(embodiment, "_decision", decide)
     client = logged_in.client
     call = NativeCall(client, Device())
@@ -55,6 +72,8 @@ async def test_native_rounds_are_local_interruptible_and_receipted(logged_in, mo
     slow_return.set()
     assert await delayed == {"state": "ignored"}
     assert physical == []
+    assert transcript_seen[0]["当前可公开的活动"]["焦点"] == "公开场次观察哨兵"
+    await focus("actor_private", "不可进入当前设备输入的其他私事")
     active = asyncio.create_task(call.observe(current, 0, "barge", final=True))
     await asyncio.wait_for(playing.wait(), 5)
     await call.interrupt()
@@ -68,10 +87,14 @@ async def test_native_rounds_are_local_interruptible_and_receipted(logged_in, mo
     result = await call.observe(gesture, 0, "nod", final=True)
     assert result["receipt"]["executed"]
     assert transcript_seen[-1]["上次设备回执"]["turn_id"] == fresh
+    assert transcript_seen[-1]["当前可公开的活动"] is None
+    assert "不可进入当前设备输入的其他私事" not in str(transcript_seen)
     assert physical == ["start:barge", "stopped:barge", "start:new", "done:nod"]
     await call.close()
     async with session_scope() as db:
-        rows = (await db.scalars(select(Operation).where(Operation.kind.like("embodiment.%")))).all()
+        rows = (
+            await db.scalars(select(Operation).where(Operation.kind.like("embodiment.%")))
+        ).all()
         assert {r.kind for r in rows} == {"embodiment.speak", "embodiment.gesture"}
         assert len(rows) == 2
         assert all(r.state == "succeeded" and r.subject_id == logged_in.subject_id for r in rows)

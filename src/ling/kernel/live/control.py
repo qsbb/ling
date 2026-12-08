@@ -98,9 +98,10 @@ async def _playback(session: AsyncSession, run: LiveSessionRow, report: Playback
     settle_speech(run, speech_id=report.speech_id, state=state, played_ms=report.played_ms)
     observed = run.runtime.get("last_playback") or {}
     if observed.get("speech_id") == report.speech_id and (activity := run.runtime.get("activity_id")):
+        step = {"completed": "舞台已播出一段语音", "interrupted": "本段语音中断", "failed": "本段语音未能播完"}[state]
         await ActivityService(session, actor_id=run.actor_id).observe(
             activity, receipt_ref=f"live:{run.id}:{report.speech_id}", at=datetime.fromisoformat(observed["at"]),
-            focus="直播间", step="舞台已播出一段语音", last_operation="收到本场舞台播放结束回执",
+            focus="直播间", step=step, last_operation="收到本场舞台播放回执",
             resume_point="查看本场新的公开弹幕",
         )
 
@@ -127,6 +128,10 @@ async def update_stage(session: AsyncSession, run: LiveSessionRow, report: Stage
         "obs_active": report.obs_active, "obs_reconnecting": report.obs_reconnecting,
         "stage_ready": report.ready,
     }
+    if report.playback and report.playback.state != "completed":
+        # Even if OBS is now unready its matched driver's interruption is a fact.
+        # Never count it as a completed reply or a known viewer interaction.
+        await _playback(session, run, report.playback)
     broadcast = runtime["mode"] == "broadcast"
     platform_live = observed_platform(runtime, now)
     if now >= run.deadline_at:

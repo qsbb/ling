@@ -271,9 +271,15 @@ def settle_speech(run: LiveSessionRow, *, speech_id: str, state: str, played_ms:
     if not pending or pending["id"] != speech_id or pending["phase"] != "sent":
         return
     runtime.pop("speech")
+    fresh = utcnow() < min(run.deadline_at, datetime.fromisoformat(pending["expires_at"]))
+    if fresh and (state != "completed" or run.state in {"preview", "live"}):
+        runtime["last_playback"] = {
+            "speech_id": speech_id, "state": state, "device_id": runtime.get("device_id"),
+            "mode": runtime["mode"], "played_ms": played_ms, "at": utcnow().isoformat(),
+        }
     if (
         state == "completed" and run.state in {"preview", "live"}
-        and utcnow() < min(run.deadline_at, datetime.fromisoformat(pending["expires_at"]))
+        and fresh
     ):
         comment = pending["comment"]
         history = runtime.get("history", [])
@@ -284,10 +290,6 @@ def settle_speech(run: LiveSessionRow, *, speech_id: str, state: str, played_ms:
             "reply": pending["text"],
         }][-MAX_HISTORY:]
         runtime["played_count"] = runtime.get("played_count", 0) + 1
-        runtime["last_playback"] = {
-            "speech_id": speech_id, "state": state, "device_id": runtime.get("device_id"),
-            "mode": runtime["mode"], "played_ms": played_ms, "at": utcnow().isoformat(),
-        }
         account = comment["account_ref"]
         if account:
             viewers = dict(runtime.get("interacted", {}))

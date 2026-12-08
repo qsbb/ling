@@ -82,3 +82,22 @@ def test_old_comment_cannot_survive_reconnection_as_new_speech():
     assert datetime.fromisoformat(pending["expires_at"]) == now + timedelta(seconds=1)
     assert next_speech(store, run, now=now + timedelta(seconds=2)) is None
     assert "speech" not in run.runtime
+
+
+def test_partial_stage_playback_is_not_a_completed_public_reply():
+    from ling.kernel.live.room import settle_speech
+
+    now = datetime.now(UTC)
+    pending = {"id": "sp", "phase": "sent", "expires_at": (now + timedelta(seconds=20)).isoformat()}
+    run = SimpleNamespace(
+        state="live",
+        deadline_at=now + timedelta(minutes=1),
+        runtime={"speech": pending, "mode": "broadcast", "device_id": "room-device"},
+    )
+    settle_speech(run, speech_id="sp", state="interrupted", played_ms=100)
+    assert run.runtime["last_playback"]["state"] == "interrupted"
+    assert run.runtime["last_playback"]["played_ms"] == 100
+    assert "interacted" not in run.runtime and not run.runtime.get("played_count")
+    before = run.runtime.copy()
+    settle_speech(run, speech_id="sp", state="completed", played_ms=100)
+    assert run.runtime == before
