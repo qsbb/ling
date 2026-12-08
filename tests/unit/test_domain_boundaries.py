@@ -105,6 +105,10 @@ class Violation:
 
 
 ALLOWED: dict[tuple[str, str], str] = {
+    ("intent/self_source.py", "ling.domains.memory.service"): (
+        "Self-motivated intents verify a memory through its public active-source and retention rules; "
+        "the intent domain never writes another domain’s memory."
+    ),
     ("agenda/service.py", "ling.domains.world.service"): (
         "日程通过世界域公开接口读取天气和角色弧线，并委托世界域写入日记。"
     ),
@@ -241,11 +245,6 @@ ALLOWED: dict[tuple[str, str], str] = {
         "ConversationService.add_message（带 origin=simulated）。这是主动域"
         "唯一能向 Web 面板交付的路径，仍然是 conversation 域自己写自己的表。"
         "函数内 import：绝大多数 dispatch 调用不需要这条路径。"
-    ),
-    ("proactive/sources.py", "ling.domains.intent.service"): (
-        "「她自己说过过会儿要处理的事」到点了——这是主动候选的一类来源，"
-        "IntentService.due(now=) 是它的唯一入口。主动域的工作本来就是"
-        "巡视别的域的到期项，这不是实现细节泄漏，而是数据源。"
     ),
     ("agenda/timeline.py", "ling.domains.persona.service"): (
         "日程投影要带「她是谁」（人格名 / 性格 / 场景偏好的结构化短项）。"

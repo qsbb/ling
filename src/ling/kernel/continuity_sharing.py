@@ -204,6 +204,10 @@ async def share_evidence(
 async def share_decision(
     session: AsyncSession, row: ProactiveOpportunity, *, now: datetime, in_conversation: bool = False,
 ) -> ShareDecision | None:
+    from ling.kernel.intent_handoff import speech_source_available
+
+    if not await speech_source_available(session, row):
+        return ShareDecision("原来想提起这件事的来源现在不可用", True)
     if row.reason_code == REASON_COMMITMENT_DUE or row.kind in {"commitment_due", "user_asked_later"}:
         return None
     if (await share_pause(session, row.subject_id, now=now)).paused:

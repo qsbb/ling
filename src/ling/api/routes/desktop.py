@@ -38,7 +38,7 @@ from ling.domains.activity.service import ActivityService
 from ling.domains.desktop import service as tasks
 from ling.domains.desktop.service import QUEUE_TTL
 from ling.domains.memory.self_timeline import SelfTimelineService
-from ling.infra.models import DesktopDeviceRow, DesktopTaskRow, utcnow
+from ling.infra.models import ActivityRow, DesktopDeviceRow, DesktopTaskRow, utcnow
 from ling.infra.security import hash_token, new_token
 
 router = APIRouter(prefix="/desktop", tags=["desktop"])
@@ -55,6 +55,17 @@ async def _record_verified_activity(session: DbSession, task: DesktopTaskRow) ->
     if task.source != "life":
         return
     service = ActivityService(session, actor_id=task.actor_id)
+    if task.intent_id:
+        row = await session.scalar(select(ActivityRow).where(
+            ActivityRow.actor_id == task.actor_id, ActivityRow.intent_id == task.intent_id,
+        ).with_for_update())
+        if row is not None and row.state == "running" and row.checkpoint.get("desktop_task_id") == task.id:
+            await service.transition(
+                row.id, "completed", completion_evidence="Windows 记事本回读与任务文本一致",
+                evidence_kind="observed", checkpoint={**row.checkpoint, "outcome": "verified"},
+                now=task.finished_at,
+            )
+        return
     sources = [f"desktop_task:{task.id}"]
     if task.source_segment_id:
         sources.append(f"schedule_segment:{task.source_segment_id}")

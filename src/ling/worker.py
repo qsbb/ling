@@ -2602,7 +2602,10 @@ async def handle_proactive_draft(payload: dict) -> None:
                 bool(choice.explicit and choice.rejected),
             )
 
+        from ling.kernel.intent_handoff import speech_source_available
+
         stats = await draft_bound_pending(
+            intent_source_ok=speech_source_available,
             actor_id=settings.actor_id,
             router=router,
             config=config,
@@ -4266,52 +4269,14 @@ async def handle_attention_tick(payload: dict) -> None:
 
 @handler("intent.tick")
 async def handle_intent_tick(payload: dict) -> None:
-    """把到期的念头变成主动机会。**仍然只登记，不发送。**
+    """Atomically hand each due intent to exactly one owner."""
+    from ling.kernel.independent_activity import reconcile_desktop
+    from ling.kernel.intent_handoff import handoff_due
 
-    意图到期 ≠ 立刻发消息。它只是"更想说了"，仍要过
-    `ProactivityService.gate()` 那套硬门（勿扰/日限额/渠道能力）。
-    这样影子模式依旧有效，自主性不会绕过安全边界。
-
-    过期未兑现的念头标记 expired，**不补发**——攒一批一起丢出去
-    比不发更糟。
-    """
-    from ling.domains.intent.service import IntentService
-    from ling.domains.proactive.service import ProactivityService
-    from ling.domains.proactive.sources import REASON_INTENT_DUE
-
-    actor_id = get_settings().actor_id
-    limit = int(payload.get("limit") or 20)
-    created = 0
     async with session_scope() as session:
-        service = IntentService(session, actor_id=actor_id)
-        expired = await service.expire_overdue()
-        proactive = ProactivityService(session, actor_id=actor_id)
-        for intent in await service.due(limit=limit):
-            if intent.subject_id is None:
-                # 没有当事人的念头没法投递给谁，直接丢弃（也不该被产生）
-                await service.mark(intent.intent_id, "dropped", reason="没有当事人")
-                continue
-            opportunity = await proactive.propose(
-                subject_id=intent.subject_id,
-                kind=intent.kind,
-                reason=intent.goal,
-                # 来源必须是具体意图 id：事后能回答"她当时为什么想提这个"
-                source_event_id=f"intent:{intent.intent_id}",
-                dedupe_key=f"intent:{intent.intent_id}",
-                reason_code=REASON_INTENT_DUE,
-                not_before=intent.not_before,
-                best_until=intent.expires_at,
-                visibility=intent.visibility,
-            )
-            await service.mark(
-                intent.intent_id,
-                "consumed",
-                reason="已登记为主动机会",
-            )
-            if opportunity is not None:
-                created += 1
-    if created or expired:
-        logger.info("意图队列：新增机会 %d 条、过期 %d 条", created, expired)
+        await reconcile_desktop(session, actor=get_settings().actor_id, now=utcnow())
+        await handoff_due(session, actor_id=get_settings().actor_id, now=utcnow(),
+                          limit=int(payload.get("limit") or 20))
 
 
 @handler("proactive.collect")
@@ -4764,6 +4729,10 @@ async def _advance_timeline_boundaries(
             ],
             now=now,
         )
+        if started.created:
+            from ling.kernel.independent_activity import offer
+
+            await offer(session, actor=actor_id, activity_id=started.activity.activity_id, now=now)
         if started.action == "existing":
             progressed = await activity.advance_simulation(segment.segment_id, now=now, active=True)
             if progressed:
@@ -4809,6 +4778,21 @@ async def _advance_timeline_boundaries(
             await presence.clear_scene(now=now)
             actions.append("scene:unknown")
     return actions
+
+
+@handler("activity.intent.consider")
+async def handle_activity_intent_consider(payload: dict) -> None:
+    from ling.kernel.independent_activity import consider
+
+    await consider(get_settings(), _MEMORY_ROUTER, source_activity_id=payload["source_activity_id"], now=utcnow())
+
+
+@handler("activity.intent.step")
+async def handle_activity_intent_step(payload: dict) -> None:
+    from ling.kernel.independent_activity import step
+
+    await step(get_settings(), _MEMORY_ROUTER, activity_id=payload["activity_id"],
+               revision=int(payload["step"]), clock=utcnow)
 
 
 @handler("private_practice.run")
@@ -7368,6 +7352,8 @@ MEDIA_EXCLUDED_FROM_MAIN_WORKER: frozenset[str] = frozenset({MEDIA_READ_TOPIC, S
 OUTBOX_TOPICS: frozenset[str] = frozenset({
     PLUGIN_COMPLETED_TOPIC,
     "commitment.dispatch",
+    "activity.intent.consider",
+    "activity.intent.step",
     "desktop.activity.decide",
     "private_practice.run",
     "dream.generate",

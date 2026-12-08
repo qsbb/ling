@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 
 
 async def _target(
-    *, actor_id: str, subject_id: str,
+    *, actor_id: str, subject_id: str, pinned: str | None = None,
     connector_for_window: Callable[[Window], Awaitable[ChannelConnector | None]],
 ) -> tuple[Window, bool] | None:
     async with session_scope() as session:
@@ -44,7 +44,7 @@ async def _target(
                 Window.visibility == "subject_private",
                 Window.archived.is_(False),
                 Window.channel.in_(("onebot", "qqbot", "web")),
-            ).order_by(Window.last_message_at.desc().nulls_last(), Window.id)
+            ).where(Window.id == pinned if pinned is not None else True).order_by(Window.last_message_at.desc().nulls_last(), Window.id)
         )).all())
     for window in windows:
         if window.channel == "web":
@@ -70,6 +70,7 @@ async def draft_bound_pending(
     voice_help_for: Callable[[Window, RuntimeWindowSnapshot, bool], Awaitable[tuple[str, bool]]],
     interpret_draft: Callable[[str], tuple[str, str, bool]],
     limit: int = 5,
+    intent_source_ok=None,
 ) -> dict[str, int]:
     """Use short claims; never hold a database transaction during model generation."""
     now = utcnow()
@@ -101,7 +102,14 @@ async def draft_bound_pending(
             continue
         started = False
         try:
-            target = await _target(actor_id=actor_id, subject_id=claim.subject_id,
+            async with session_scope() as session:
+                row = await session.get(ProactiveOpportunity, opportunity_id)
+                pinned = row.target_window_id if row and row.reason_code == "intent_due" else None
+                if row and intent_source_ok is not None and not await intent_source_ok(session, row):
+                    await release_preparing(session, claim=claim)
+                    row.state = "rejected"
+                    continue
+            target = await _target(actor_id=actor_id, subject_id=claim.subject_id, pinned=pinned,
                                    connector_for_window=connector_for_window)
             if target is None:
                 async with session_scope() as session:

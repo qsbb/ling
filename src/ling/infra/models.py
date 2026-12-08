@@ -954,6 +954,7 @@ class DesktopTaskRow(Base):
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     source: Mapped[str] = mapped_column(String(16), server_default="manual")
+    intent_id: Mapped[str | None] = mapped_column(String(64), unique=True)
     source_segment_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     authorized_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
@@ -2291,6 +2292,7 @@ class ActivityRow(Base, TimestampMixin):
     completion_evidence: Mapped[str | None] = mapped_column(Text, nullable=True)
     simulation_observed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     simulation_action: Mapped[str | None] = mapped_column(String(120))
+    intent_id: Mapped[str | None] = mapped_column(String(64), unique=True)
     # 来源计划（可空：临时起意没有计划）
     plan_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     # simulated（模拟生活）/ tool_receipt（真实回执）/ user_stated
@@ -2759,6 +2761,19 @@ class MediaReadJob(Base):
     lease_generation: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
 
 
+class ActorIntentNote(Base):
+    """A private note, not a fact about the world or a message to someone."""
+    __tablename__ = "actor_intent_notes"
+    intent_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    actor_id: Mapped[str] = mapped_column(String(64), index=True)
+    text: Mapped[str] = mapped_column(Text)
+    source_ref: Mapped[str] = mapped_column(String(128))
+    window_id: Mapped[str | None] = mapped_column(String(64))
+    subject_id: Mapped[str | None] = mapped_column(String(64))
+    visibility: Mapped[str] = mapped_column(String(32))
+    state: Mapped[str] = mapped_column(String(24))
+
+
 class IntentRow(Base, TimestampMixin):
     """她自己产生的「想做什么」——一个跨轮的待办念头。
 
@@ -2806,6 +2821,8 @@ class IntentRow(Base, TimestampMixin):
         String(32), default="subject_private", server_default="subject_private"
     )
 
+    # V1 handoffs retain legacy states on old rows; the new consumer only sets handed_off.
+    handoff_ref: Mapped[str | None] = mapped_column(String(160), nullable=True)
     # open | consumed | dropped | expired
     state: Mapped[str] = mapped_column(
         String(24), default="open", index=True, server_default="open"
@@ -3948,6 +3965,7 @@ class DeferredReply(Base):
     subject_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
     # --- 因果 ---
+    intent_id: Mapped[str | None] = mapped_column(String(64), unique=True)
     source_turn_id: Mapped[str] = mapped_column(String(64))
     source_message_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     delivery_target: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)

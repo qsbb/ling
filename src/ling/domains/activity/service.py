@@ -38,7 +38,7 @@ from ling.domains.evidence import (
     evidence_kind_from_origin,
     parse_completion_evidence,
 )
-from ling.infra.models import ActivityRow, ScheduleSegmentRow, utcnow
+from ling.infra.models import ActivityRow, OutboxEvent, ScheduleSegmentRow, utcnow
 from ling.infra.security import new_id
 
 VALID_STATES = {"proposed", "running", "paused", "completed", "failed", "cancelled"}
@@ -160,6 +160,22 @@ class ActivityService:
         await self._session.flush()
         return self._view(row)
 
+    async def accept_intent(self, item, *, now: datetime, reason: str | None = None) -> str:
+        """Register the activity and its first decision alongside the intent handoff."""
+        row = ActivityRow(
+            id=new_id("act"), intent_id=item.intent_id, actor_id=self._actor_id, kind="independent",
+            state="cancelled" if reason else "proposed", ended_at=now if reason else None,
+            origin="model_inference", visibility=item.visibility,
+            source_event_ids=[f"intent:{item.intent_id}", item.source_ref],
+            checkpoint={"outcome": reason} if reason else {"goal": item.goal, "step": 0},
+        )
+        self._session.add(row)
+        if not reason:
+            self._session.add(OutboxEvent(id=f"step_{row.id}_0", topic="activity.intent.step",
+                                          available_at=now, payload={"activity_id": row.id, "step": 0}))
+        await self._session.flush()
+        return f"activity:{row.id}"
+
     async def _get(self, activity_id: str) -> ActivityRow:
         row = await self._session.get(ActivityRow, activity_id)
         if row is None or row.actor_id != self._actor_id:
@@ -206,6 +222,8 @@ class ActivityService:
         if to_state in {"completed", "failed", "cancelled"}:
             row.ended_at = moment
         if completion_evidence and kind is not None:
+            if row.intent_id and kind is EvidenceKind.observed:
+                row.origin = "tool_receipt"
             if kind is EvidenceKind.simulated_outcome and row.simulation_observed_at is None:
                 row.simulation_observed_at = moment
                 row.simulation_action = completion_evidence[:120]
