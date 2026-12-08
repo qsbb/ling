@@ -1420,6 +1420,7 @@ class ConversationService:
         *,
         limit: int = 100,
         before_sequence: int | None = None,
+        after_sequence: int | None = None,
         viewer_subject_id: str | None = None,
     ) -> list[MessageView]:
         """界面用的历史消息：**包含**被撤回的那些。
@@ -1431,9 +1432,14 @@ class ConversationService:
         stmt = select(Message).where(Message.window_id == window_id)
         if before_sequence is not None:
             stmt = stmt.where(Message.sequence < before_sequence)
-        stmt = stmt.order_by(Message.sequence.desc()).limit(max(1, min(limit, 500)))
+        if after_sequence is not None:
+            stmt = stmt.where(Message.sequence > after_sequence)
+        # Catch up from the cursor in order; taking the newest page would skip bursts.
+        ordering = Message.sequence.desc() if after_sequence is None else Message.sequence.asc()
+        stmt = stmt.order_by(ordering).limit(max(1, min(limit, 500)))
         rows = list((await self._session.execute(stmt)).scalars())
-        rows.reverse()
+        if after_sequence is None:
+            rows.reverse()
         return await self._hydrate_message_views(
             window_id, rows, viewer_subject_id=viewer_subject_id
         )

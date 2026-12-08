@@ -538,6 +538,7 @@ async def list_messages(
     conversation: ConversationDep,
     limit: int = 100,
     before_sequence: int | None = None,
+    after_sequence: Annotated[int | None, Query(ge=0)] = None,
     view: str = "participant",
 ) -> MessagesOut:
     operator = authorize_message_view(auth, view)
@@ -548,6 +549,7 @@ async def list_messages(
         session_id,
         limit=limit,
         before_sequence=before_sequence,
+        after_sequence=after_sequence,
         viewer_subject_id=auth.user.subject_id,
     )
     active = await conversation.active_turn(session_id)
