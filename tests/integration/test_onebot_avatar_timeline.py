@@ -92,6 +92,7 @@ async def test_onebot_avatars_use_platform_targets_and_each_message_author(logge
             id="win_qqbot_openid", actor_id=logged_in.settings.actor_id,
             persona_id=logged_in.settings.persona_id, subject_id=logged_in.subject_id,
             title="QQ 官方，不是 QQ 号", channel="qqbot", connector_window_ref="qqbot-test:private:20003",
+            platform_account_ref="12345",
         )
         title_only = Window(
             id="win_title_only", actor_id=logged_in.settings.actor_id,
@@ -103,7 +104,13 @@ async def test_onebot_avatars_use_platform_targets_and_each_message_author(logge
             persona_id=logged_in.settings.persona_id, subject_id=logged_in.subject_id,
             title="零号不是账号", channel="onebot", connector_window_ref="onebot-test:private:00000",
         )
-        db.add_all([other, title_only, zero_peer])
+        alternate = Window(
+            id="win_other_self", actor_id=logged_in.settings.actor_id,
+            persona_id=logged_in.settings.persona_id, subject_id=logged_in.subject_id,
+            title="同一个群，另一个离线的本方账号", channel="onebot",
+            connector_window_ref=f"other-bot:group:{GROUP}", platform_account_ref="10002",
+        )
+        db.add_all([other, title_only, zero_peer, alternate])
         await db.commit()
 
     client = logged_in.client
@@ -114,6 +121,13 @@ async def test_onebot_avatars_use_platform_targets_and_each_message_author(logge
     sessions = {item["session_id"]: item for item in (await client.get("/v1/sessions")).json()["sessions"]}
     assert sessions[group_window_id]["avatar_url"] == group_avatar
     assert sessions[private_window_id]["avatar_url"] == personal(QQ_USER)
+    for key in (group_window_id, private_window_id):
+        assert sessions[key]["actor_avatar_url"] == personal("10001")
+        assert sessions[key]["actor_avatar_url"] != sessions[key]["avatar_url"]
+    assert sessions["win_other_self"]["avatar_url"] == group_avatar
+    assert sessions["win_other_self"]["actor_avatar_url"] == personal("10002")
+    for key in ("win_qqbot_openid", "win_title_only", "win_zero_peer"):
+        assert sessions[key]["actor_avatar_url"] is None
     assert sessions["win_qqbot_openid"]["avatar_url"] is None
     assert sessions["win_title_only"]["avatar_url"] is None
     assert sessions["win_zero_peer"]["avatar_url"] is None

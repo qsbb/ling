@@ -33,6 +33,7 @@ export interface SessionRecord {
   /** 群号 / QQ 号。没有具体对端（网页会话）时为 null。 */
   peer_id?: string | null;
   avatar_url?: string | null;
+  actor_avatar_url?: string | null;
   group_reply_max_parts?: number | null;
   /**
    * 是否置顶。后端早在 `contracts/v1.py` 返回这个字段，前端一直没消费——

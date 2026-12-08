@@ -13,9 +13,9 @@ const personal = (id: string) => `https://q1.qlogo.cn/g?b=qq&nk=${id}&s=100`;
 
 const fixtureSessions = [
   { session_id: 'win_demo_group', title: 'onebot-demo:group:88888', display_name: '改过名的群',
-    peer_id: '88888', avatar_url: GROUP_AVATAR },
+    peer_id: '88888', avatar_url: GROUP_AVATAR, actor_avatar_url: personal('10001') },
   { session_id: 'win_demo_private', title: 'onebot-demo:private:20002', display_name: '私聊收件人',
-    peer_id: '20002', avatar_url: personal('20002') },
+    peer_id: '20002', avatar_url: personal('20002'), actor_avatar_url: personal('10009') },
   { session_id: 'win_demo_unknown', title: 'onebot-demo:private:00000', display_name: '旧会话',
     peer_id: null, avatar_url: null },
 ].map((session) => ({
@@ -63,10 +63,10 @@ it('shows group, private and per-message avatars with initials on 404 or unknown
             avatarsRequested.add(url.href);
             const referer = await route.request().headerValue('referer');
             if (referer) referers.add(referer);
-            if (![GROUP_AVATAR, personal('20002'), personal('20003'), personal('20004')].includes(url.href)) {
+            if (![GROUP_AVATAR, personal('20002'), personal('20003'), personal('20004'), personal('10001'), personal('10009')].includes(url.href)) {
               return route.abort();
             }
-            return url.href === personal('20004')
+            return [personal('10009'), personal('20004')].includes(url.href)
               ? route.fulfill({ status: 404 })
               : route.fulfill({ contentType: 'image/png', body: PNG });
           }
@@ -75,13 +75,17 @@ it('shows group, private and per-message avatars with initials on 404 or unknown
             user: { id: 'owner', username: 'fixture', role: 'owner', subject_id: 'self' },
             test_mode: false, csrf_token: 'fixture', config_revision: 1,
           } });
+          if (p === '/v1/persona') return route.fulfill({ json: { display_name: '心夏' } });
           if (p === '/v1/sessions') return route.fulfill({ json: { sessions: fixtureSessions } });
           if (p === '/v1/sessions/win_demo_group/messages') {
-            return route.fulfill({ json: { active_turn: null, messages: groupMessages } });
+            return route.fulfill({ json: { active_turn: { turn_id: 'remote', state: 'streaming', attempt: 1 }, messages: groupMessages } });
           }
           if (p === '/v1/sessions/win_demo_private/messages') {
             return route.fulfill({ json: { active_turn: null, messages: privateMessages } });
           }
+          if (p === '/v1/sessions/win_demo_unknown/messages') return route.fulfill({ json: {
+            active_turn: null, messages: [message(1, '没有本方账号的消息', { role: 'actor' })],
+          } });
           if (p.startsWith('/v1/')) return route.fulfill({ json: { unread_count: 0, voices: [], proposals: [] } });
           return route.continue();
         });
@@ -103,7 +107,8 @@ it('shows group, private and per-message avatars with initials on 404 or unknown
         await expectPicture(bubble('第二个同名的人'), personal('20003'));
         await expect.poll(() => bubble('找不到头像的消息也在').textContent()).toBe('无');
         await expect.poll(() => bubble('匿名消息也在').textContent()).toBe('匿');
-        expect(await bubble('这是 Ling 发的').locator('img').count()).toBe(0);
+        await expectPicture(bubble('这是 Ling 发的'), personal('10001'));
+        await expectPicture(page.locator('.message--generating .message__avatar'), personal('10001'));
 
         // At mobile widths the same sidebar is brought forward by the back button.
         if (viewport.width === 375) await page.getByRole('button', { name: '打开会话列表' }).click();
@@ -116,9 +121,12 @@ it('shows group, private and per-message avatars with initials on 404 or unknown
         await page.waitForURL('**/s/win_demo_private');
         await expectPicture(top, personal('20002'));
         await expectPicture(bubble('私聊收到的消息'), personal('20002'));
-        expect(await bubble('Ling 私聊发出的消息').locator('img').count()).toBe(0);
+        // This window has a different local account and its avatar fails to load.
+        await expect.poll(() => bubble('Ling 私聊发出的消息').textContent()).toBe('心');
+        await page.goto(`${origin}/s/win_demo_unknown`);
+        await expect.poll(() => bubble('没有本方账号的消息').textContent()).toBe('心');
         expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
-        expect(avatarsRequested).toEqual(new Set([GROUP_AVATAR, personal('20002'), personal('20003'), personal('20004')]));
+        expect(avatarsRequested).toEqual(new Set([GROUP_AVATAR, personal('20002'), personal('20003'), personal('20004'), personal('10001'), personal('10009')]));
         expect(referers.size).toBe(0);
       } finally {
         await context.close();

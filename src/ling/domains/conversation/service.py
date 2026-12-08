@@ -952,6 +952,8 @@ class ConversationService:
             channel=channel,
             peer_id=peer_id,
             avatar_url=avatar_url,
+            actor_avatar_url=_qq_avatar_url("private", window.platform_account_ref)
+            if channel == "onebot" else None,
             group_reply_max_parts=window.group_reply_max_parts,
             pinned=getattr(window, "pinned_at", None) is not None,
             familiarity=familiarity,
