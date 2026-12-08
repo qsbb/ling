@@ -46,11 +46,24 @@ def available(root: Path, actor: str) -> bool:
         return False
 
 
+def writable(root: Path, actor: str) -> bool:
+    try:
+        with _desk(root, actor) as fd:
+            return not (os.fstatvfs(fd).f_flag & os.ST_RDONLY) and os.access(".", os.W_OK, dir_fd=fd)
+    except (OSError, ValueError, NotImplementedError):
+        return False
+
+
 def inventory(root: Path, actor: str) -> list[str]:
     with _desk(root, actor) as directory, os.scandir(directory) as listing:
-        return sorted(
-            f.name for f in listing if _NAME.fullmatch(f.name) and f.is_file(follow_symlinks=False)
-        )[-48:]
+        versions = []
+        for entry in listing:
+            if not _NAME.fullmatch(entry.name):
+                continue
+            info = entry.stat(follow_symlinks=False)
+            if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= MAX_BYTES:
+                versions.append((info.st_mtime_ns, entry.name))
+        return [name for _, name in sorted(versions, reverse=True)[:48]]
 
 
 def _read(directory: int, file: str) -> bytes:

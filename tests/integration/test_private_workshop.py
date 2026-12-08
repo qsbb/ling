@@ -39,11 +39,13 @@ async def test_save_check_revise_from_private_intent(logged_in, monkeypatch, tmp
     async def choose(_settings, _router, _prompt, data):
         inputs.append(data)
         if len(inputs) == 1:
-            assert "save_work" in data["工具"]
+            assert "save_work" in data["工具"] and "open_work" not in data["工具"]
+            assert "check_python" not in data["工具"]
             return {"action": "save_work", "text": "def bad(", "format": "py"}
         last = data["上一步真实结果"]
         if len(inputs) in {2, 4}:
             assert (root / last["file"]).is_file()
+            assert {"open_work","check_python"} <= set(data["工具"])
             return {"action": "check_python", "file": last["file"]}
         if len(inputs) == 3:
             assert last["syntax_ok"] is False

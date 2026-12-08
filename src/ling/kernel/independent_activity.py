@@ -47,9 +47,11 @@ def action_formats(actions: list[str]) -> str:
     if "search" in actions:
         prompt += '检索时填 query，格式示例：{"action":"search","query":"要查的关键词"}。'
     if "save_work" in actions:
-        prompt += ("在服务器自己的作品区可以 save_work（format 为 md 或 py，text 是正文，"
-                   "每次存为新版本）、open_work 或 check_python（file 是自己的现有作品名）。"
-                   "检查只解析语法，不执行程序或测试。")
+        prompt += "save_work 把 text 正文存为自己作品的新版本（format 为 md 或 py）。"
+    if "open_work" in actions:
+        prompt += "open_work 的 file 是列出的现有作品名。"
+    if "check_python" in actions:
+        prompt += "check_python 的 file 是自己的 .py 作品；只解析语法，不运行程序或测试。"
     goals = [name for name in actions if name in {"act", "reach_out"}]
     if goals:
         prompt += f"{' 或 '.join(goals)} 用 goal 填这一步的目的。"
@@ -246,10 +248,22 @@ async def step(
             files = local_workshop.inventory(settings.data_dir, row.actor_id) if desk else []
         except (OSError, ValueError):
             desk, files = False, []
+        desk_actions = []
+        if desk:
+            if local_workshop.writable(settings.data_dir, row.actor_id):
+                desk_actions.append("save_work")
+            prior = row.checkpoint.get("observation") or {}
+            if prior.get("tool") == "workshop" and prior.get("file") not in files:
+                # The resume gate already reread this exact file; newer drafts do not displace it.
+                files.append(prior["file"])
+            if files:
+                desk_actions.append("open_work")
+            if any(file.endswith(".py") for file in files):
+                desk_actions.append("check_python")
         context = {
             "目的": row.checkpoint["goal"],
             "工具": ["search"]
-            + (["save_work", "open_work", "check_python"] if desk else [])
+            + desk_actions
             + (["write"] if write else [])
             + (["reach_out"] if can_speak else []),
             "上一步真实结果": row.checkpoint.get("observation"),
@@ -323,7 +337,7 @@ async def step(
                     payload={"activity_id": row.id, "step": revision + 1},
                 )
             )
-        elif isinstance(action, str) and action in {"save_work", "open_work", "check_python"} and desk:
+        elif isinstance(action, str) and action in desk_actions:
             intent = await session.get(IntentRow, row.intent_id)
             if (row.visibility != "actor_private" or not intent or intent.window_id or intent.subject_id
                     or (action != "save_work" and decision.get("file") not in files)):
