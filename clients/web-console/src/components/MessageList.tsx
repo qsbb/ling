@@ -1863,7 +1863,7 @@ export function MessageList({
         ) : null}
 
         {showGeneratingRow && activeTurn ? (
-          <li className="message message--actor message--generating" data-role="actor">
+          <li className="message message--actor message--own message--generating" data-role="actor">
             <div className="message__avatar" role="img" aria-label={actorName} title={actorName}>
               <span className="message__avatar-pulse" />
             </div>
@@ -1875,7 +1875,7 @@ export function MessageList({
                   <i />
                 </span>
               </div>
-              <div className="message__meta">
+              <div className="message__meta message__meta--own">
                 <span className="state state--streaming">
                   <span className="state__pulse" aria-hidden="true" />
                   服务端仍在生成

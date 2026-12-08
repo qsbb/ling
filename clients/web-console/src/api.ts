@@ -971,9 +971,11 @@ export const api = {
     sessionId: string,
     limit = 200,
     beforeSequence?: number | null,
+    afterSequence?: number,
   ): Promise<MessagesResponse> {
     const query = new URLSearchParams({ limit: String(limit) });
     if (beforeSequence != null) query.set('before_sequence', String(beforeSequence));
+    if (afterSequence != null) query.set('after_sequence', String(afterSequence));
     return request<MessagesResponse>(
       `/v1/sessions/${encodeURIComponent(sessionId)}/messages?${query.toString()}`,
     );

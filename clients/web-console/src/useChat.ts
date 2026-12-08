@@ -577,6 +577,7 @@ export function useChat(
   const sessionsRevisionRef = useRef(0);
   const sessionsRequestRef = useRef(0);
   const sessionsAppliedRef = useRef(0);
+  const historyRevision = useRef(0);
 
   useEffect(() => {
     sessionsRef.current = sessions;
@@ -818,11 +819,12 @@ export function useChat(
 
   const loadMessages = useCallback(async (sessionId: string) => {
     if (!sessionId) return;
+    const revision = ++historyRevision.current;
     setLoadingMessages(true);
     setLoadError(null);
     try {
       const data = await api.messages(sessionId, PAGE_SIZE);
-      if (currentIdRef.current !== sessionId) return;
+      if (currentIdRef.current !== sessionId || revision !== historyRevision.current) return;
       const latest = mapServerMessages(data.messages);
       /*
        * 视野是不是空的，**在更新函数外面**读 ref 决定。
@@ -841,11 +843,11 @@ export function useChat(
       }
       syncSessionReadState(sessionId, false);
     } catch (error) {
-      if (currentIdRef.current !== sessionId) return;
+      if (currentIdRef.current !== sessionId || revision !== historyRevision.current) return;
       const explained = explainError(error);
       if (explained.code !== 'unauthorized') setLoadError(explained);
     } finally {
-      if (currentIdRef.current === sessionId) setLoadingMessages(false);
+      if (currentIdRef.current === sessionId && revision === historyRevision.current) setLoadingMessages(false);
     }
   }, [syncSessionReadState]);
 
@@ -1095,33 +1097,59 @@ export function useChat(
     [],
   );
 
-  /* ------------------------------------------------------------ 服务端仍在生成时轮询 */
+  // An open platform window can receive messages independently of any browser turn.
+  // Idle reads request only new sequences; a known remote turn also needs in-place
+  // state updates. Local Agent SSE remains the owner while it is streaming.
   const activeTurnId = activeTurn?.turn_id ?? null;
-  const liveTurnId = live?.turnId ?? null;
+  const watchPlatform = mode === 'platform';
+  const hasLocalStream = live !== null;
   useEffect(() => {
-    if (!activeTurnId || !currentId) return;
-    if (liveTurnId === activeTurnId) return;
+    if (!currentId || loadingMessages || hasLocalStream || (!watchPlatform && !activeTurnId)) return;
     let cancelled = false;
+    let busy = false;
+    let timer: number;
     const tick = async () => {
-      if (cancelled) return;
+      window.clearTimeout(timer);
+      if (busy || cancelled || document.visibilityState !== 'visible') return;
+      busy = true;
+      const revision = historyRevision.current;
+      const stale = () => cancelled || currentIdRef.current !== currentId
+        || revision !== historyRevision.current || Boolean(liveRef.current);
       try {
-        const data = await api.messages(currentId, PAGE_SIZE);
-        if (cancelled) return;
-        // 合并而不是替换：轮询只负责"最新发生了什么"，不负责清空历史。
-        setMessages((prev) => mergeLatestPage(prev, mapServerMessages(data.messages)));
+        const cursor = maxSequenceFromMessages(messagesRef.current);
+        const after = watchPlatform && !activeTurnId ? cursor : undefined;
+        let data = await api.messages(currentId, PAGE_SIZE, undefined, after);
+        // A busy group can advance by more than a full page during a turn.
+        // Bridge that gap from our cursor instead of jumping to the latest page.
+        if (watchPlatform && activeTurnId && data.messages.length === PAGE_SIZE
+            && (data.messages[0]?.sequence ?? 0) > cursor + 1) {
+          if (stale()) return;
+          data = await api.messages(currentId, PAGE_SIZE, undefined, cursor);
+        }
+        if (stale()) return;
+        if (data.messages.length) {
+          setMessages((prev) => mergeLatestPage(prev, mapServerMessages(data.messages)));
+        }
         setActiveTurn(data.active_turn);
       } catch {
-        /* 网络抖动时保留当前视图，下个周期再试 */
+        // Keep the current timeline on transient errors; retry from the same cursor.
+      } finally {
+        busy = false;
+        if (!cancelled && document.visibilityState === 'visible') timer = window.setTimeout(tick, POLL_MS);
       }
     };
-    const timer = window.setInterval(() => {
-      void tick();
-    }, POLL_MS);
+    const onVisibility = () => {
+      window.clearTimeout(timer);
+      if (document.visibilityState === 'visible') void tick();
+    };
+    if (document.visibilityState === 'visible') timer = window.setTimeout(tick, POLL_MS);
+    document.addEventListener('visibilitychange', onVisibility);
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [activeTurnId, liveTurnId, currentId]);
+  }, [watchPlatform, activeTurnId, hasLocalStream, currentId, loadingMessages]);
 
   /* ------------------------------------------------------------ 流处理 */
   const pump = useCallback(
