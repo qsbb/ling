@@ -64,9 +64,9 @@ def conversation_surface(window: Window) -> bool:
     from ling.domains.conversation.service import split_window_ref
 
     address = split_window_ref(window.platform_reference)
-    return bool(window.trusted_instance_key and address and not window.historical_parent_id
+    return bool(window.trusted_instance_key and window.platform_account_ref and address and not window.historical_parent_id
                 and not window.onebot_receive_only and not window.contact_unavailable
-                and window.channel in {"onebot", "qqbot", "wechat"})
+                and window.trusted_instance_key[0] == window.channel and window.channel in {"onebot", "qqbot"})
 
 
 async def conversation_clues(session, *, actor: str, subject: str | None, window_id: str):
@@ -117,10 +117,28 @@ def conversation_focus_tool(*, actor: str, subject_id: str, window_id: str, turn
             if not window or window.actor_id != actor or (window.visibility != "group_scope" and window.subject_id != subject_id) or window.archived:
                 return "当前对话已变化"
             view = await conversation_clues(session, actor=actor, subject=subject_id, window_id=window_id)
-            msg = await session.scalar(select(Message.id).where(
+            query = select(Message.id).where(
                 Message.window_id == window_id, Message.turn_id == turn_id, Message.role == "user",
                 Message.retracted_at.is_(None), Message.recalled_at.is_(None), Message.memory_hidden_at.is_(None),
-            ).limit(1))
+            )
+            if window.channel == "onebot":
+                from ling.domains.conversation.service import split_window_ref
+                from ling.kernel.qq_viewport import QQViewport
+
+                address = split_window_ref(window.platform_reference)
+                if not address or not window.platform_account_ref:
+                    return "无法确认当前账号的原消息"
+                screen = QQViewport(window.id, actor, address[0], window.platform_account_ref)
+                msg = await screen.witnessed_turn(session, turn_id)
+            else:
+                if window.channel != "web":
+                    from ling.infra.models import IdempotencyKey
+                    from ling.infra.platform_messages import PLATFORM_MESSAGE_ID_SCOPE
+
+                    query = query.join(IdempotencyKey, IdempotencyKey.key == Message.id).where(
+                        IdempotencyKey.scope == PLATFORM_MESSAGE_ID_SCOPE, IdempotencyKey.result_ref != "",
+                    )
+                msg = await session.scalar(query.limit(1))
             if not msg or not view or view.activity_id != current_id:
                 return "原活动已不在前台"
             switched = await ActivityService(session, actor_id=actor).switch_to_conversation(
