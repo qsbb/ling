@@ -79,13 +79,16 @@ def register_web_search(
             rows = json.loads(result)["results"]
             if not 1 <= number <= len(rows):
                 raise ValueError("没有这个搜索结果")
-            if number not in opened:
-                # Never accept a model-supplied URL; retain the public-reader restrictions.
-                url = rows[number - 1]["url"]
-                first = json.loads(result)
-                details = ({k: first[k] for k in ("page", "page_error") if k in first}
-                           if number == 1 else await _open_page(url))
-                opened[number] = json.dumps({"result_number": number, **details}, ensure_ascii=False)
+            if number in opened:
+                return json.dumps({**json.loads(opened[number]), "reused": True}, ensure_ascii=False)
+            # Never accept a model-supplied URL; retain the public-reader restrictions.
+            url = rows[number - 1]["url"]
+            first = json.loads(result)
+            details = ({k: first[k] for k in ("page", "page_error") if k in first}
+                       if number == 1 else await _open_page(url))
+            opened[number] = json.dumps(
+                {"result_number": number, "reused": number == 1, **details}, ensure_ascii=False
+            )
             return opened[number]
         selected: str | None
         if query is not None:

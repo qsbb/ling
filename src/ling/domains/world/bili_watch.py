@@ -79,6 +79,7 @@ class SharedWatch:
     watched: bool
     title: str = ""
     page_opened: bool = False
+    cached: bool = False
     subtitle_starts: tuple[float, ...] = ()
 
 
@@ -176,7 +177,9 @@ async def watch_shared_video(
     _prune_cache(now_mono)
     key = _cache_key(ref)
     cached = _cache.get(key) or _cache.get(ref.url)
-    if cached is not None and cached[0] > now_mono:
+    used_cache = cached is not None and cached[0] > now_mono
+    if used_cache:
+        assert cached is not None
         digest = cached[1]
     else:
         if not _take_budget(data_dir, now or datetime.now(UTC)):
@@ -202,11 +205,12 @@ async def watch_shared_video(
         return SharedWatch(prompt=_UNOPENED.format(why=_failure_reason(digest)), watched=False)
     starts: list[float] = []
     body = render_for_prompt(digest, budget_chars=PROMPT_BUDGET, subtitle_starts=starts)
-    lead = "打开了对方分享的B站视频资料页；没有实际播放，也没看到画面。"
+    lead = ("使用已有的视频资料，没有重新打开资料页" if used_cache else "打开了对方分享的B站视频资料页")
+    lead += "；没有实际播放，也没看到画面。"
     if not digest.has_subtitles:
         lead += "没有取得字幕。"
     return SharedWatch(prompt=f"{lead}\n{body}", watched=False, title=digest.title,
-                       page_opened=True, subtitle_starts=tuple(starts))
+                       page_opened=not used_cache, cached=used_cache, subtitle_starts=tuple(starts))
 
 
 def _reset_for_tests() -> None:

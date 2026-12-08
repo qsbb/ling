@@ -76,7 +76,9 @@ async def test_same_video_is_not_fetched_twice_within_the_cache_window(
     first = await bili_watch.watch_shared_video(LINK, data_dir=tmp_path, now=NOW)
     requests = len(mock.requests)
     second = await bili_watch.watch_shared_video(LINK, data_dir=tmp_path, now=NOW)
-    assert first == second
+    assert first.page_opened and not first.cached
+    assert second.cached and not second.page_opened and not second.watched
+    assert second.title == first.title and second.subtitle_starts == first.subtitle_starts
     assert len(mock.requests) == requests
 
 
@@ -166,7 +168,8 @@ async def test_short_link_and_canonical_bv_url_share_cache(
     second = await bili_watch.watch_shared_video(
         f"再看 https://www.bilibili.com/video/{_BV}?p=2", data_dir=tmp_path, now=NOW
     )
-    assert second == first
+    assert second.cached and not second.page_opened
+    assert second.title == first.title and second.subtitle_starts == first.subtitle_starts
     assert len(mock.requests) == count_after_short
     state = json.loads((tmp_path / bili_watch.BUDGET_FILENAME).read_text(encoding="utf-8"))
     assert state == {"day": "2026-12-01", "count": 1}

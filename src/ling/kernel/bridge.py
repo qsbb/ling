@@ -2484,8 +2484,9 @@ class InboundBridge:
                 logger,
                 logging.INFO,
                 event_name="shared_video_observation",
-                message="打开了视频资料页" if watch.page_opened else "没有读到视频资料",
-                attributes={"page_opened": watch.page_opened, "watched": watch.watched,
+                message=("使用已有视频资料" if watch.cached else
+                         "打开了视频资料页" if watch.page_opened else "没有读到视频资料"),
+                attributes={"page_opened": watch.page_opened, "watched": watch.watched, "cached": watch.cached,
                             "subtitle_starts": list(watch.subtitle_starts)},
             )
         return watch
