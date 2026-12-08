@@ -589,7 +589,7 @@ class QQBotConnector(ChannelConnector):
             # 去重键：消息 id 在同一机器人下唯一；带上 app_id 让多机器人共库时
             # 也不会互相覆盖。
             external_event_id=f"{self._config.app_id}:{parsed.message_id}",
-            receiver_account_ref=self._config.app_id,
+            receiver_account_ref=self.configured_account_id or None,
             account_ref=parsed.account_ref,
             sender_name=parsed.display_name,
             window_ref=window_ref,
@@ -603,7 +603,7 @@ class QQBotConnector(ChannelConnector):
 
     @property
     def configured_account_id(self) -> str:
-        return self._config.app_id
+        return self._config.app_id.strip()
 
     async def fetch_media(self, media_ref: str) -> tuple[bytes, str]:
         """仅从已知的腾讯附件 CDN 流式读取；不转发 API 客户端凭据、不跟随跳转。"""

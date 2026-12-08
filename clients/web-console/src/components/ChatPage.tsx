@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api';
 import { copyPlainText } from '../clipboard';
 import { bubbleText } from '../displayText';
@@ -199,8 +199,8 @@ export function ChatPage({
     session && !session.archived && !session.receive_only && variant !== 'group',
   );
 
-  // 切换会话时彻底重置抽屉、引用、多选、未读胶囊与定位状态，防止串会话。
-  useEffect(() => {
+  // 先重置旧会话的抽屉和定位，再让新会话可操作，避免随后把第一次点击清掉。
+  useLayoutEffect(() => {
     stickToBottom.current = !urlTargetMessageId;
     isNearBottomRef.current = !urlTargetMessageId;
     setIsNearBottom(!urlTargetMessageId);
@@ -721,6 +721,7 @@ export function ChatPage({
                 type="button"
                 className={`ghost-button${inspectorTab === 'pov' ? ' chat-pov-btn--active chat-titlebar__action--active' : ''}`}
                 data-testid="chat-pov-toggle"
+                disabled={chat.bootstrapping || Boolean(mode && sessionId && chat.currentId !== sessionId)}
                 aria-expanded={inspectorTab === 'pov'}
                 onClick={() => toggleInspectorTab('pov')}
               >

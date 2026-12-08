@@ -2290,8 +2290,9 @@ class InboundBridge:
             if scope != channel or not instance_id:
                 raise ValueError("平台入站实例身份与连接器协议不匹配")
             await self._ensure_connector_instance(scope, instance_id)
-            from ling.domains.conversation.platform_window import (
-                platform_window_identity, resolve_platform_window,
+            from ling.infra.platform_window import (
+                platform_window_identity,
+                resolve_platform_window,
             )
 
             account = str(envelope.receiver_account_ref or "")
@@ -3506,9 +3507,9 @@ class InboundBridge:
     ) -> ReplyDelivery:
         """发送纯图或给已送达的正文补图。投递前核对库存和窗口冷却。"""
         from ling.capabilities.sticker_choice import pick_sticker_ref, record_sticker_sent
+        from ling.capabilities.sticker_timeline import record_confirmed_sticker
         from ling.config import get_settings
         from ling.contracts.v1 import OperationState
-        from ling.domains.conversation.sticker_timeline import record_confirmed_sticker
         from ling.ports.channel import OutboundMessage
 
         channel = str(getattr(self._connector, "connector_id", ""))
@@ -3531,8 +3532,9 @@ class InboundBridge:
                         window_id=window_id, turn_id=turn_id, sticker_id=sticker_id,
                     )
                 await self._session.commit()
-            except DBAPIError as exc:
-                await self._session.rollback()
+            except Exception as exc:  # noqa: BLE001 - the platform receipt is already committed
+                with contextlib.suppress(Exception):
+                    await self._session.rollback()
                 logger.warning("sticker_timeline_write_failed (%s)", type(exc).__name__)
 
         try:

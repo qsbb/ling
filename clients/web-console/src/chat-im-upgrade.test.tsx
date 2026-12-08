@@ -720,7 +720,7 @@ describe('Composer IM 升级与边界守卫', () => {
 /* ---------------------------------------------------------- 4. ChatPage & ImageLightbox */
 
 describe('ChatPage 统一抽屉、滚动胶囊、焦点恢复与图片灯箱', () => {
-  function stubChatBackend() {
+  function stubChatBackend(listReady?: Promise<void>) {
     const s1 = makeSession({ session_id: 's1', title: '对话一', message_count: 2 });
     const s2 = makeSession({ session_id: 's2', title: '对话二', message_count: 1 });
 
@@ -773,6 +773,7 @@ describe('ChatPage 统一抽屉、滚动胶囊、焦点恢复与图片灯箱', (
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url === '/v1/sessions' || url.startsWith('/v1/sessions?')) {
+        await listReady;
         return jsonResponse({ schema_version: 'v1', sessions: [s1, s2] });
       }
       if (url.includes('/sessions/s1/messages')) {
@@ -825,6 +826,35 @@ describe('ChatPage 统一抽屉、滚动胶囊、焦点恢复与图片灯箱', (
     return { fetchMock };
   }
 
+  it('等待会话归属期间不能先打开视角抽屉，确认后第一次点击就生效', async () => {
+    let releaseList!: () => void;
+    stubChatBackend(new Promise<void>((resolve) => { releaseList = resolve; }));
+    render(
+      <ChatPage
+        sessionId="s1"
+        mode="agent"
+        user={OWNER}
+        sidebarOpen={false}
+        onCloseSidebar={() => undefined}
+        onTestMode={() => undefined}
+        onOpenSettings={() => undefined}
+      />,
+    );
+    try {
+      const toggle = screen.getByTestId<HTMLButtonElement>('chat-pov-toggle');
+      expect(toggle.disabled).toBe(true);
+      fireEvent.click(toggle);
+      expect(screen.queryByTestId('chat-pov-panel')).toBeNull();
+    } finally {
+      releaseList();
+    }
+    await within(screen.getByTestId('message-scroll')).findByText('早安，今天想聊什么？');
+    const toggle = screen.getByTestId<HTMLButtonElement>('chat-pov-toggle');
+    expect(toggle.disabled).toBe(false);
+    fireEvent.click(toggle);
+    expect(await screen.findByTestId('chat-pov-panel')).toBeTruthy();
+  });
+
   it('右侧检查器单实例切换、PromptDrawer 滚动/焦点恢复、切换会话复位及回底胶囊', async () => {
     stubChatBackend();
 
@@ -839,7 +869,7 @@ describe('ChatPage 统一抽屉、滚动胶囊、焦点恢复与图片灯箱', (
       />,
     );
 
-    await screen.findByText('早安，今天想聊什么？');
+    await within(screen.getByTestId('message-scroll')).findByText('早安，今天想聊什么？');
 
     // 1. 单实例切换：打开 POV -> 切换 Search -> 切换 Overview
     fireEvent.click(screen.getByTestId('chat-pov-toggle'));
@@ -899,7 +929,7 @@ describe('ChatPage 统一抽屉、滚动胶囊、焦点恢复与图片灯箱', (
         onOpenSettings={() => undefined}
       />,
     );
-    await screen.findByText('另一个会话的消息');
+    await within(screen.getByTestId('message-scroll')).findByText('另一个会话的消息');
     expect(screen.queryByTestId('in-chat-search-input')).toBeNull();
     expect(screen.queryByTestId('chat-pov-panel')).toBeNull();
     expect(screen.queryByTestId('session-details')).toBeNull();

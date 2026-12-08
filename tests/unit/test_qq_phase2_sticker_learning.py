@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import os
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -414,15 +415,16 @@ async def test_candidate_api_auth_filters_overrides_and_permanent_block(settings
 
 
 @pytest.mark.parametrize(
-    ("model_text", "expected_segments"),
+    ("model_text", "expected_segments", "projection_fails"),
     [
-        ("[sticker:happy]", [["image"]]),
-        ("恭喜赢下比赛[sticker:happy]", [["text"], ["image"]]),
-        ("[sticker:shy]", []),
+        ("[sticker:happy]", [["image"]], False),
+        ("恭喜赢下比赛[sticker:happy]", [["text"], ["image"]], False),
+        ("[sticker:shy]", [], False),
+        ("[sticker:happy]", [["image"]], True),
     ],
 )
 async def test_bridge_delivers_pure_sticker_and_text_plus_sticker(
-    tmp_path: Path, monkeypatch, model_text: str, expected_segments: list[list[str]],
+    tmp_path: Path, monkeypatch, model_text: str, expected_segments: list[list[str]], projection_fails: bool,
 ):
     settings = SimpleNamespace(data_dir=tmp_path)
     store = StickerStore(tmp_path / "stickers.json")
@@ -451,6 +453,16 @@ async def test_bridge_delivers_pure_sticker_and_text_plus_sticker(
         session.execute.return_value = Mock(
             one_or_none=Mock(return_value=None), scalar_one_or_none=Mock(return_value=None),
         )
+        if projection_fails:
+            from ling.capabilities import sticker_timeline
+
+            @asynccontextmanager
+            async def nested():
+                yield
+
+            projection = AsyncMock(side_effect=RuntimeError("synthetic timeline failure"))
+            monkeypatch.setattr(sticker_timeline, "record_confirmed_sticker", projection)
+            session.begin_nested.side_effect = nested
         monkeypatch.setattr(bridge, "_gate_for", lambda _: SimpleNamespace(
             lock=asyncio.Lock(), pace=AsyncMock(),
         ))
@@ -464,6 +476,9 @@ async def test_bridge_delivers_pure_sticker_and_text_plus_sticker(
         )
     assert [[segment["type"] for segment in request] for request in requests] == expected_segments
     assert result.delivered is bool(expected_segments)
+    if projection_fails:
+        projection.assert_awaited_once()
+        session.rollback.assert_awaited_once()
     if expected_segments:
         assert requests[-1] == [{"type": "image", "data": {"file": _url("winner")}}]
 
