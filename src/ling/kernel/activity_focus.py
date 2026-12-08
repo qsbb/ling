@@ -1,0 +1,102 @@
+"""Project witnessed activity into the current decision and switch attention on explicit choice."""
+from __future__ import annotations
+
+import json
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ling.capabilities.tools import ToolRisk, ToolSpec
+from ling.domains.activity.service import ActivityService
+from ling.infra.db import session_scope
+from ling.infra.models import ActivityRow, DesktopTaskRow, IntentRow, Message, Window, utcnow
+from ling.kernel.calendar_lineage import CalendarLineage
+
+
+async def _visible(session, row, window):
+    if await session.scalar(select(DesktopTaskRow.id).where(
+        DesktopTaskRow.actor_id == row.actor_id, DesktopTaskRow.activity_id == row.id,
+        DesktopTaskRow.state.in_(("failed", "interrupted", "cancelled")),
+    ).limit(1)):
+        return False
+    lineage = CalendarLineage(session, row.actor_id)
+    if await lineage.activity(row):
+        return False
+    intent = await session.get(IntentRow, row.intent_id) if row.intent_id else None
+    if intent and intent.source_kind == "self":
+        from ling.domains.intent.self_source import source_visibility
+
+        if not await source_visibility(session, actor=row.actor_id, ref=intent.source_ref or "",
+                                       window_id=intent.window_id, subject_id=intent.subject_id, kind="act"):
+            return False
+        if intent.source_ref.startswith("segment:") and await lineage.referenced([
+            intent.source_ref.replace("segment:", "schedule_segment:", 1)
+        ]):
+            return False
+    bound = bool(intent and (intent.subject_id or intent.window_id))
+    if window is None:
+        return not bound and row.visibility in {"actor_private", "public"}
+    if row.actor_id != window.actor_id:
+        return False
+    if bound:
+        return bool(intent.window_id == window.id and intent.subject_id == window.subject_id
+                    and row.visibility in {"window_private", "subject_private", "public"}
+                    and window.visibility == "subject_private")
+    return row.visibility == "public"
+
+
+async def current_view(session: AsyncSession, *, actor: str, window: Window | None = None):
+    svc = ActivityService(session, actor_id=actor)
+    current = await svc.current()
+    if current:
+        row = await session.get(ActivityRow, current.activity_id)
+        if await _visible(session, row, window):
+            return current
+    return None
+
+
+async def own_clues(session, actor: str) -> dict:
+    svc = ActivityService(session, actor_id=actor)
+    current = await current_view(session, actor=actor)
+    rows = await session.scalars(select(ActivityRow).where(
+        ActivityRow.actor_id == actor, ActivityRow.state.in_(["running", "paused"]),
+        ActivityRow.attention.is_not(None),
+    ).order_by(ActivityRow.updated_at.desc(), ActivityRow.id))
+    unfinished = []
+    for row in rows:
+        if current and row.id == current.activity_id:
+            continue
+        if await _visible(session, row, None):
+            unfinished.append(svc._view(row).attention.render())
+        if len(unfinished) == 3:
+            break
+    return {"眼前": current.attention.render() if current else "不确定", "手上未完": unfinished}
+
+
+def web_focus_tool(*, actor: str, subject_id: str, window_id: str, turn_id: str, current_id: str):
+    spec = ToolSpec(
+        "focus_conversation", "1", "把注意力从手头的活动切到当前对话，并留下原来的恢复点。"
+        "只看一眼或顺手回话也可以继续原来的事。",
+        ToolRisk.reversible, False, True, model_callable=True, output_untrusted=False,
+        input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+    )
+
+    async def switch(args: dict) -> str:
+        if args:
+            raise ValueError("不需要指定会话")
+        async with session_scope() as session:
+            window = await session.get(Window, window_id)
+            if not window or window.actor_id != actor or window.subject_id != subject_id or window.archived:
+                return "当前对话已变化"
+            view = await current_view(session, actor=actor, window=window)
+            msg = await session.scalar(select(Message.id).where(
+                Message.window_id == window_id, Message.turn_id == turn_id, Message.role == "user",
+            ).limit(1))
+            if not msg or not view or view.activity_id != current_id:
+                return "原活动已不在前台"
+            switched = await ActivityService(session, actor_id=actor).switch_to_conversation(
+                window_id=window_id, expected_activity_id=current_id, receipt_ref=f"web_turn:{turn_id}", at=utcnow(),
+            )
+            return json.dumps({"切到本对话": switched, "打开的消息": msg if switched else None}, ensure_ascii=False)
+
+    return spec, switch

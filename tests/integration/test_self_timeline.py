@@ -374,8 +374,8 @@ async def test_plan_window_end_completes_activity(logged_in: TestEnv) -> None:
     from ling.domains.activity.service import ActivityService
 
     async with session_scope() as session:
-        current = await ActivityService(session, actor_id=ACTOR).current()
-    assert current is None or current.state != "running", "窗口结束后活动仍在运行"
+        rows = await ActivityService(session, actor_id=ACTOR).scheduled()
+    assert all(row.state != "running" for row in rows), "窗口结束后活动仍在运行"
 
     # 证据种类必须是 clock_only：从计划时段结束推导出的完成不是真实经历。
     from ling.domains.evidence import activity_evidence_kind, is_fact_eligible

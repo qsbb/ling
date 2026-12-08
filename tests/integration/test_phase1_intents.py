@@ -179,7 +179,7 @@ async def test_self_started_activity_real_result_interrupt_resume_no_share(
     async def stream(config, *, profile, messages, **kwargs):
         ctx = json.loads(messages[-1].content)
         inputs.append(ctx)
-        if "刚开始的时段" in ctx:
+        if "刚开始的时段" in ctx or "当前时段" in ctx:
             output = {"action": "act", "goal": "我想找点星图资料决定要不要记下来"}
         elif ctx["上一步真实结果"] is None:
             output = {"action": "search", "query": "星图"}

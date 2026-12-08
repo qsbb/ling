@@ -38,7 +38,13 @@ from ling.domains.evidence import (
     evidence_kind_from_origin,
     parse_completion_evidence,
 )
-from ling.infra.models import ActivityRow, OutboxEvent, ScheduleSegmentRow, utcnow
+from ling.infra.models import (
+    ActivityForeground,
+    ActivityRow,
+    OutboxEvent,
+    ScheduleSegmentRow,
+    utcnow,
+)
 from ling.infra.security import new_id
 
 VALID_STATES = {"proposed", "running", "paused", "completed", "failed", "cancelled"}
@@ -64,6 +70,23 @@ class InvalidTransition(Exception):
 
 
 @dataclass(frozen=True)
+class AttentionClues:
+    focus: str | None = None
+    step: str | None = None
+    stopping_place: str | None = None
+    last_operation: str | None = None
+    waiting_environment: bool | None = None
+    resume_point: str | None = None
+
+    def render(self) -> dict:
+        return {label: value if value is not None else "不确定" for label, value in (
+            ("焦点", self.focus), ("步骤", self.step), ("可以停在哪", self.stopping_place),
+            ("上次实际操作", self.last_operation), ("是否在等环境", self.waiting_environment),
+            ("恢复点", self.resume_point),
+        )}
+
+
+@dataclass(frozen=True)
 class ActivityView:
     activity_id: str
     kind: str
@@ -83,6 +106,8 @@ class ActivityView:
     # 这条活动由哪个日程叶段启动（新时间轴）。旧 `plan_id` 指的不是同一张表：
     # 计划时段结束**不是**完成证据，见 `end_schedule_window`。
     schedule_segment_id: str | None = None
+
+    attention: AttentionClues = field(default_factory=AttentionClues)
 
     @property
     def is_active(self) -> bool:
@@ -265,21 +290,89 @@ class ActivityService:
         await self._session.flush()
         return self._view(row)
 
+    async def observe(
+        self, activity_id: str, *, receipt_ref: str, at: datetime, foreground: bool = False,
+        focus: str | None = None, step: str | None = None, stopping_place: str | None = None,
+        last_operation: str | None = None, waiting_environment: bool | None = None,
+        resume_point: str | None = None,
+    ) -> ActivityView:
+        """Replace the observed snapshot. A background receipt advances just its own activity."""
+        if not receipt_ref.strip() or len(receipt_ref) > 240 or at.tzinfo is None:
+            raise ValueError("需要观察回执")
+        if foreground:
+            await self._lock_focus()
+        row = await self._session.get(ActivityRow, activity_id, with_for_update=True, populate_existing=True)
+        if row is None or row.actor_id != self._actor_id:
+            raise KeyError(activity_id)
+        if row.origin == "simulated":
+            raise ValueError("模拟活动没有真实操作回执")
+        old = row.attention or {}
+        if old.get("receipt_ref") == receipt_ref or (
+            old.get("at") and datetime.fromisoformat(old["at"]) > at
+        ):
+            return self._view(row)
+        if foreground and row.state in {"running", "paused"}:
+            await self._switch(f"activity:{activity_id}", receipt_ref, at)
+        row.attention = {
+            **({"interruption": old["interruption"]} if "interruption" in old else {}),
+            "receipt_ref": receipt_ref, "at": at.isoformat(),
+            "focus": focus, "step": step, "stopping_place": stopping_place,
+            "last_operation": last_operation, "waiting_environment": waiting_environment,
+            "resume_point": resume_point,
+        }
+        await self._session.flush()
+        return self._view(row)
+
+    async def _lock_focus(self) -> None:
+        if self._session.get_bind().dialect.name == "postgresql":
+            await self._session.execute(sa.text("SELECT pg_advisory_xact_lock(hashtextextended(:key,0))"),
+                                        {"key": f"activity-focus:{self._actor_id}"})
+
+    async def _switch(self, target: str, receipt_ref: str, at: datetime, *, expected: str | None = None) -> bool:
+        pointer = await self._session.get(ActivityForeground, self._actor_id, populate_existing=True)
+        if expected and (pointer is None or pointer.target_ref != expected):
+            return False
+        if pointer is not None and (pointer.observed_at > at or pointer.receipt_ref == receipt_ref):
+            return False
+        if pointer is not None and pointer.target_ref != target and pointer.target_ref.startswith("activity:"):
+            old_id = pointer.target_ref.removeprefix("activity:")
+            previous = await self._session.get(ActivityRow, old_id, with_for_update=True, populate_existing=True)
+            if previous and previous.actor_id == self._actor_id and previous.state in {"running", "paused"}:
+                snapshot = previous.attention or {}
+                previous.attention = {**snapshot, "interruption": {
+                    "at": at.isoformat(), "source_ref": receipt_ref,
+                    "resume_point": snapshot.get("resume_point"), "step": snapshot.get("step"),
+                    "observed_ref": snapshot.get("receipt_ref"),
+                }}
+        if pointer is None:
+            self._session.add(ActivityForeground(actor_id=self._actor_id, target_ref=target,
+                                                 receipt_ref=receipt_ref, observed_at=at))
+        else:
+            pointer.target_ref, pointer.receipt_ref, pointer.observed_at = target, receipt_ref, at
+        await self._session.flush()
+        return True
+
+    async def switch_to_conversation(self, *, window_id: str, expected_activity_id: str,
+                                     receipt_ref: str, at: datetime) -> bool:
+        await self._lock_focus()
+        return await self._switch(f"window:{window_id}", receipt_ref, at, expected=f"activity:{expected_activity_id}")
+
     async def current(self, *, visibility: str | None = None) -> ActivityView | None:
-        query = select(ActivityRow).where(
-            ActivityRow.actor_id == self._actor_id,
+        pointer = await self._session.get(ActivityForeground, self._actor_id)
+        if pointer is None or not pointer.target_ref.startswith("activity:"):
+            return None
+        row = await self._session.get(ActivityRow, pointer.target_ref.removeprefix("activity:"))
+        if (row is None or row.actor_id != self._actor_id or row.state not in {"running", "paused"}
+                or (visibility is not None and row.visibility != visibility)):
+            return None
+        return self._view(row)
+
+    async def scheduled(self) -> list[ActivityView]:
+        rows = await self._session.scalars(select(ActivityRow).where(
+            ActivityRow.actor_id == self._actor_id, ActivityRow.origin == "simulated",
             ActivityRow.state.in_(["running", "paused"]),
-        )
-        if visibility is not None:
-            query = query.where(ActivityRow.visibility == visibility)
-        row = (
-            await self._session.execute(
-                query.order_by(
-                    (ActivityRow.state == "running").desc(), ActivityRow.updated_at.desc(),
-                ).limit(1)
-            )
-        ).scalar_one_or_none()
-        return self._view(row) if row else None
+        ).order_by(ActivityRow.created_at, ActivityRow.id))
+        return [self._view(row) for row in rows]
 
     async def history(self, limit: int = 20, *, visibility: str | None = None) -> list[ActivityView]:
         query = select(ActivityRow).where(ActivityRow.actor_id == self._actor_id)
@@ -310,7 +403,9 @@ class ActivityService:
             kind=row.kind,
             state=row.state,
             place_id=row.place_id,
-            checkpoint=dict(row.checkpoint or {}),
+            checkpoint={**(row.checkpoint or {}), **({"interruption": row.attention["interruption"]}
+                       if row.attention and "interruption" in row.attention else {})},
+            attention=AttentionClues(**{k: (row.attention or {}).get(k) for k in AttentionClues.__dataclass_fields__}),
             started_at=_utc(row.started_at),
             ended_at=_utc(row.ended_at),
             completion_evidence=evidence_text or None,

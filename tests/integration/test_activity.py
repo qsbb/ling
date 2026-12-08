@@ -137,7 +137,7 @@ async def test_checkpoint_is_recorded(logged_in: TestEnv) -> None:
             checkpoint={"progress": "写完第一节", "next": "写第二节"},
         )
     async with session_scope() as session:
-        view = await ActivityService(session).current()
+        view = next(a for a in await ActivityService(session).history() if a.activity_id == activity.activity_id)
     assert view is not None
     assert view.checkpoint, "检查点没记录下来"
     assert "写完第一节" in str(view.checkpoint)

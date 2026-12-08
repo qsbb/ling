@@ -66,6 +66,7 @@ async def test_life_worker_spends_one_grant_and_records_only_verified_activity(
             started.set()
             await release.wait()
         output = {
+            "rest": '{"action":"write"}',
             "chose_rest": '{"action":"rest"}',
             "invalid": "我去写一段吧",
         }.get(outcome, '{"action":"write"}')
@@ -86,7 +87,7 @@ async def test_life_worker_spends_one_grant_and_records_only_verified_activity(
     await worker.handle_life_tick({})
     await worker.handle_life_tick({})
     pending = (await owner.get(f"{PATH}/autonomy")).json()["grant"]
-    assert pending["decision"] == ("rest" if outcome == "rest" else "deciding")
+    assert pending["decision"] == "deciding"
     assert (await owner.get(PATH)).json()["tasks"] == [] and calls == []
     drain = asyncio.create_task(worker.drain_outbox(only_topic=AUTONOMY_TOPIC))
     if paused_choice:
@@ -102,12 +103,12 @@ async def test_life_worker_spends_one_grant_and_records_only_verified_activity(
                     leaf.kind = "work"
         finally:
             release.set()
-    assert await asyncio.wait_for(drain, timeout=8) == int(outcome != "rest")
-    assert len(calls) == int(outcome != "rest")
+    assert await asyncio.wait_for(drain, timeout=8) == 1
+    assert len(calls) == 1
     state = (await owner.get(f"{PATH}/autonomy")).json()["grant"]
     decision = {
-        "rest": "rest", "chose_rest": "rest", "invalid": "unavailable",
-        "revoked_during_choice": "revoked", "changed_during_choice": "unavailable",
+        "rest": "queued", "chose_rest": "rest", "invalid": "unavailable",
+        "revoked_during_choice": "revoked", "changed_during_choice": "queued",
     }.get(outcome, "queued")
     assert state["decision"] == decision
 
@@ -131,13 +132,15 @@ async def test_life_worker_spends_one_grant_and_records_only_verified_activity(
             clock += timedelta(seconds=1)
         assert await _report(
             companion, task, "verified", readback="不同的内容" if outcome == "mismatch" else note,
-        ) is (outcome in {"verified", "mismatch"})
+        ) is (outcome in {"verified", "mismatch", "rest", "changed_during_choice"})
         assert not await _report(companion, task, "verified", readback=note)
         all_tasks = (await owner.get(PATH)).json()["tasks"]
         recorded, = all_tasks
         assert recorded["source"] == "life" and recorded["source_segment_id"] == ids["work"]
         expected = {
             "verified": ("succeeded", None),
+            "rest": ("succeeded", None),
+            "changed_during_choice": ("succeeded", None),
             "revoked": ("interrupted", "authorization_revoked"),
             "expired": ("interrupted", "authorization_expired"),
             "locked": ("interrupted", "desktop_unavailable"),
@@ -148,8 +151,8 @@ async def test_life_worker_spends_one_grant_and_records_only_verified_activity(
         assert (await owner.get(PATH)).json()["tasks"] == all_tasks
 
     async with session_scope() as session:
-        facts = list(await session.scalars(select(ActivityRow).where(ActivityRow.origin == "tool_receipt")))
-        assert len(facts) == (1 if outcome == "verified" else 0)
+        facts = list(await session.scalars(select(ActivityRow).where(ActivityRow.origin == "tool_receipt", ActivityRow.state == "completed")))
+        assert len(facts) == (1 if outcome in {"verified", "rest", "changed_during_choice"} else 0)
         if facts:
             fact, = facts
             assert fact.state == "completed" and fact.kind == "writing"
@@ -158,8 +161,8 @@ async def test_life_worker_spends_one_grant_and_records_only_verified_activity(
     library = await owner.get("/v1/memory", params={"view": "library", "object_id": "self"})
     assert library.status_code == 200, library.text
     receipts = [row for row in library.json()["memories"] if row["origin"] == "tool_receipt"]
-    assert len(receipts) == (1 if outcome == "verified" else 0)
-    if outcome == "verified":
+    assert len(receipts) == (1 if outcome in {"verified", "rest", "changed_during_choice"} else 0)
+    if outcome in {"verified", "rest", "changed_during_choice"}:
         assert f"activity:{facts[0].id}" in receipts[0]["source_event_ids"]
         source = await owner.get(f"/v1/memory/{receipts[0]['memory_id']}/activity-source")
         assert source.status_code == 200, source.text

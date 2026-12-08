@@ -954,6 +954,7 @@ class DesktopTaskRow(Base):
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     source: Mapped[str] = mapped_column(String(16), server_default="manual")
+    activity_id: Mapped[str | None] = mapped_column(String(64), unique=True)
     intent_id: Mapped[str | None] = mapped_column(String(64), unique=True)
     source_segment_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     authorized_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -2287,6 +2288,7 @@ class ActivityRow(Base, TimestampMixin):
     state: Mapped[str] = mapped_column(String(24), default="proposed", index=True)
     place_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     checkpoint: Mapped[dict] = mapped_column(JSON, default=dict)
+    attention: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     completion_evidence: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -2313,6 +2315,17 @@ class ActivityRow(Base, TimestampMixin):
         nullable=True,
         index=True,
     )
+
+
+class ActivityForeground(Base):
+    """The last witnessed attention switch for one actor."""
+
+    __tablename__ = "activity_foregrounds"
+
+    actor_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    target_ref: Mapped[str] = mapped_column(String(160))
+    receipt_ref: Mapped[str] = mapped_column(String(240))
+    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
 class ActivityCompletionNotice(Base):
