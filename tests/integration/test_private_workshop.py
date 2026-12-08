@@ -2,6 +2,8 @@
 
 from datetime import UTC, datetime
 
+import pytest
+
 from sqlalchemy import select
 
 from ling import worker
@@ -11,7 +13,8 @@ from ling.infra.models import ActivityRow, Message
 from ling.kernel import independent_activity as lane
 
 
-async def test_save_check_revise_from_private_intent(logged_in, monkeypatch, tmp_path):
+@pytest.mark.parametrize("revise", [True, False])
+async def test_save_check_revise_from_private_intent(logged_in, monkeypatch, tmp_path, revise):
     settings = logged_in.settings
     root = settings.data_dir / "actor-workspaces" / settings.actor_id
     root.mkdir(parents=True)
@@ -44,20 +47,27 @@ async def test_save_check_revise_from_private_intent(logged_in, monkeypatch, tmp
             return {"action": "check_python", "file": last["file"]}
         if len(inputs) == 3:
             assert last["syntax_ok"] is False
+            if not revise:
+                return {"action": "finish"}
             return {"action": "save_work", "format": "py", "text": content}
         assert last["syntax_ok"] is True
         return {"action": "finish"}
 
     monkeypatch.setattr(lane, "_decision", choose)
-    for i in range(5):
+    total = 5 if revise else 3
+    for i in range(total):
         await lane.step(
             settings, None, activity_id=aid, revision=i, clock=lambda: datetime.now(UTC)
         )
-    assert len(inputs) == 5
+    assert len(inputs) == total
     assert not marker.exists()
-    assert {f.read_text() for f in root.iterdir()} == {"def bad(", content}
+    assert {f.read_text() for f in root.iterdir()} == ({"def bad(", content} if revise else {"def bad("})
     async with session_scope() as s:
         row = await s.get(ActivityRow, aid)
+        if not revise:
+            assert row.state == "failed" and not row.completion_evidence
+            assert row.checkpoint["outcome"] == "syntax_check_failed"
+            return
         assert row.state == "completed"
         assert row.completion_evidence == "kind=observed;Python 语法检查通过，没有运行程序或测试"
         assert not list(await s.scalars(select(Message)))

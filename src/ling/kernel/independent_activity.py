@@ -412,6 +412,10 @@ async def step(
             )
         elif action == "finish" and cp.get("observation"):
             obs = cp["observation"]
+            if obs.get("tool") == "workshop" and obs.get("syntax_ok") is False:
+                await svc.transition(row.id, "failed", checkpoint={**cp, "outcome": "syntax_check_failed"}, now=now)
+                return
+
             await svc.transition(
                 row.id,
                 "completed",
