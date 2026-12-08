@@ -85,9 +85,12 @@ async def test_completion_notifies_only_a_confirmed_promise(linked, logged_in, m
     picks = []
 
     async def model(config, *, profile, messages, **opts):
-        system = str(messages[0].content)
-        if "已送达的发言" in system:
-            inputs = json.loads(messages[-1].content)
+        packet = str(messages[-1].content)
+        try:
+            inputs = json.loads(packet)
+        except ValueError:
+            inputs = {}
+        if isinstance(inputs, dict) and "已送达的发言" in inputs:
             picks.append(inputs)
             assert inputs["已送达的发言"] == statement
             assert {r["id"] for r in inputs["活动"]} == set(aids[:2])
@@ -99,9 +102,9 @@ async def test_completion_notifies_only_a_confirmed_promise(linked, logged_in, m
                     else [aids[2 if case == "unoffered" else int(case == "other_activity")]]
                 }
             )
-        elif "根据眼下真正可用的能力" in system:
+        elif isinstance(inputs, dict) and "上一步真实结果" in inputs:
             reply = '{"action":"write"}'
-        elif "只输出一个 JSON 对象" in system:
+        elif packet.startswith("场景：") and "是否问句：" in packet:
             reply = '{"respond":true,"length":"normal","reason":"想接话"}'
         else:
             reply = receipt_text if completed else statement
