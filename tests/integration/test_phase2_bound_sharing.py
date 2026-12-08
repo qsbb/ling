@@ -12,8 +12,8 @@ from ling.infra.db import session_scope
 from ling.infra.models import IdempotencyKey, IntentRow, Message, ProactiveOpportunity
 from tests.integration.test_independent_activity import _base
 from tests.integration.test_independent_onebot import _consent
+from tests.integration.test_onebot_loop import GROUP, FakeOneBot
 from tests.integration.test_platform_manual_send import _window
-from tests.integration.test_onebot_loop import FakeOneBot, GROUP
 from tests.integration.test_w0_web import _new_session
 
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+kmV8AAAAASUVORK5CYII=")
@@ -77,7 +77,7 @@ async def test_public_link_goes_through_speech_never_copies_private_text(logged_
     async with session_scope() as db:
         conv = ConversationService(db, actor_id=logged_in.settings.actor_id)
         m = await conv.add_message(source,role="user",text=f"私有说明不分享 {URL}",sender_subject_id=logged_in.subject_id)
-        item = await KnowledgeService(db).add(topic="公共资料",claim="公开记录",source_url=URL,visibility="public")
+        await KnowledgeService(db).add(topic="公共资料",claim="公开记录",source_url=URL,visibility="public")
     base = {"source_window_id":source,"source_message_id":m.message_id}
     path = f"/v1/sessions/{target}/share"
     keep = await client.post(path,json={**base,"client_message_id":"keep","format":"original"})
@@ -108,8 +108,17 @@ async def test_official_qq_uses_destination_passive_token_not_source_or_upload_i
 
     import httpx
 
-    from tests.integration.test_qqbot_loop import APP_ID, OPENID, FakeClock, FakeQQBot, _bind, _c2c_event, _install, _post
     from ling.infra.models import Window
+    from tests.integration.test_qqbot_loop import (
+        APP_ID,
+        OPENID,
+        FakeClock,
+        FakeQQBot,
+        _bind,
+        _c2c_event,
+        _install,
+        _post,
+    )
 
     class Official(FakeQQBot):
         async def handler(self, request):

@@ -164,7 +164,13 @@ async def share_from_window(
 ) -> dict[str, str]:
     """Save a selected source or hand its public URL to the speech delivery lane."""
     from ling.contracts.v1 import Modality
-    from ling.kernel.im_share import choose, observed_url, public_source_for, route_stamp, select_owner_share
+    from ling.kernel.im_share import (
+        choose,
+        observed_url,
+        public_source_for,
+        route_stamp,
+        select_owner_share,
+    )
 
     if auth.user.role != "owner":
         raise LingError(ErrorCode.forbidden, "需要所有者权限", status_code=403)

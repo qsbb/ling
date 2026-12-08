@@ -11,7 +11,15 @@ from sqlalchemy import select, text
 
 from ling.domains.intent.service import IntentService
 from ling.domains.proactive.binding import target_fingerprint
-from ling.infra.models import ActivityRow, IdempotencyKey, IntentRow, KnowledgeItem, Message, Window, utcnow
+from ling.infra.models import (
+    ActivityRow,
+    IdempotencyKey,
+    IntentRow,
+    KnowledgeItem,
+    Message,
+    Window,
+    utcnow,
+)
 from ling.kernel.activity_focus import conversation_surface
 
 
