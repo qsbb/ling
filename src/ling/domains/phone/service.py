@@ -210,6 +210,7 @@ class PhoneService:
     async def observe_qq_view(self, *, message_count: int, now: datetime | None = None) -> None:
         """An explicit successful QQ viewport action; not a physical unlock, reply or read receipt."""
         from sqlalchemy.dialects.postgresql import insert
+
         from ling.infra.models import PhoneStateRow
 
         if message_count < 1:
