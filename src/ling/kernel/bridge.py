@@ -733,9 +733,21 @@ class InboundBridge:
             secret_box=cast("SecretBox | None", self._secret_box),
             timezone=self._settings.user_timezone if self._settings else None,
         ) if command is None and not observe else None
-        if browse is not None and envelope.attachments and not readable:
+        private_image = any(a.kind in {"image", "emoji"} for a in envelope.attachments)
+        private_quote_image = bool(reply_reference and any(
+            a.kind in {"image", "emoji"} for a in reply_reference.attachments
+        ))
+        if (browse is not None and not is_group and not (private_image or private_quote_image)
+                and not await browse.viewport.has_recent_image(self._session)):
+            browse = None
+        if browse is not None and not is_group:
+            browse.question = text
+            browse.current_mid = self._platform_message_id(envelope)
+            browse.quoted_mid = envelope.reply_to
+        group_browse = browse is not None and is_group
+        if browse is not None and (envelope.attachments if is_group else private_image) and not readable:
             # Pure media is visible, not a mandate to generate or fetch.
-            readable = "群友分享了一项内容"
+            readable = "群友分享了一项内容" if is_group else "对方发来了图片"
 
         from ling.domains.speech.transcription import (
             TranscriptionError,
@@ -798,7 +810,7 @@ class InboundBridge:
                 evidence = await svc.get(eid, window_id=window.id)
                 if evidence is not None and evidence.kind == "audio":
                     audio_ids.append({"evidence_id": eid, "ref": evidence.media_ref})
-        if browse is None and audio_ids and can_auto_transcribe(
+        if not group_browse and audio_ids and can_auto_transcribe(
             is_group=is_group,
             mentions_actor=envelope.mentions_actor,
             may_reply=not self._observe_only,
@@ -1173,7 +1185,7 @@ class InboundBridge:
             debug_target_is_other=debug_target_is_other,
             **({"interest_reply": True} if interest and interest.reason == "topic_interest" else {}),
             attention_note=ticket.note if ticket is not None else "",
-        ) if browse is None else None
+        ) if not group_browse else None
         if decision is not None and not decision.respond and (command is None or is_group):
             # **沉默不等于没看见。** 消息必须落库，否则她不会记得有人
             # 跟她说过话，而"她选择不回"和"她根本没收到"也再也分不开。
@@ -1253,7 +1265,7 @@ class InboundBridge:
             logger,
             logging.INFO,
             event_name="reply_decision_made",
-            message="打开 QQ 窗口，由本轮选择是否参与" if browse else "决定回应",
+            message="打开 QQ 窗口，由本轮选择是否参与" if group_browse else "决定回应",
             attributes={
                 "decision": decision.decision.value if decision else "browse",
                 "skip_code": decision.skip_code if decision else "",
@@ -1379,7 +1391,10 @@ class InboundBridge:
         await self._session.commit()
 
         if (
-            reply_reference and control_reply is None and browse is None
+            reply_reference and control_reply is None and not group_browse
+            and not (browse is not None and private_quote_image and all(
+                a.kind in {"image", "emoji"} for a in reply_reference.attachments
+            ))
             and not observe and (not is_group or addressed or (
                 not debug_target_is_other and await self._names_actor(window, readable)
             ))
@@ -1419,7 +1434,7 @@ class InboundBridge:
 
         # 4.5) 对方分享了 B 站视频：回复前先"看"一遍（限时、限量；看不成就如实
         # 告诉她没打开，不让她凭标题编内容）。控制命令不看。
-        shared_watch = None if control_reply or browse else await self._watch_shared_video(text)
+        shared_watch = None if control_reply or group_browse else await self._watch_shared_video(text)
 
         # 5) 跑轮次，收集最终文本
         self.diagnostic_stage = "generation"

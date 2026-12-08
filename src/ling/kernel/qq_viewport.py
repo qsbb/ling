@@ -1,4 +1,4 @@
-"""A turn-local, continuously scrollable view of real messages in one QQ group.
+"""A turn-local, continuously scrollable view of real messages in one QQ conversation.
 
 Ingress already owns message storage. Keep only the receiver and clickable edge alongside its
 existing platform-ID mapping; do not copy message/attachment bodies or create a second timeline.
@@ -62,7 +62,8 @@ def _label(text: str | None, limit: int) -> str:
 async def record_view_source(db: AsyncSession, message_id: str, envelope: InteractionEnvelope) -> None:
     parts = split_window_ref(envelope.window_ref)
     account, sep, mid = envelope.external_event_id.partition(":")
-    if (not parts or parts[:2] != (envelope.connector_instance, "group")
+    if (not parts or parts[0] != envelope.connector_instance
+            or (parts[1] == "private" and parts[2] != envelope.account_ref)
             or not _stable_id(parts[2]) or not sep or not _stable_id(mid, signed=True)
             or not _stable_id(account) or account != envelope.receiver_account_ref):
         return
@@ -96,10 +97,12 @@ class QQViewport:
     async def _query(self, db: AsyncSession):
         w = await db.get(Window, self.window_id, populate_existing=True)
         if (not w or w.actor_id != self.actor_id or w.channel != "onebot" or w.archived
-                or w.contact_unavailable or w.visibility != "group_scope" or not _stable_id(self.receiver)):
+                or w.contact_unavailable or not _stable_id(self.receiver)):
             return None
         parts = split_window_ref(w.platform_reference)
-        if not parts or parts[:2] != (self.instance, "group") or not _stable_id(parts[2]):
+        if (not parts or parts[0] != self.instance or not _stable_id(parts[2])
+                or w.visibility != ("group_scope" if parts[1] == "group" else "subject_private")
+                or (w.platform_account_ref and w.platform_account_ref != self.receiver)):
             return None
         mp, origin = aliased(IdempotencyKey), aliased(IdempotencyKey)
         base = select(Message, mp.result_ref.label("mid"), origin.result_ref.label("proof")).join(
@@ -113,9 +116,11 @@ class QQViewport:
                      func.split_part(origin.result_ref, ":", 2) == mp.result_ref)
         bound = (await db.get(OneBotRecoveryReceiver, (w.actor_id, w.origin_instance_id),
                              populate_existing=True)) if w.origin_instance_id else None
-        if bound is not None:
-            if bound.account_digest != _account_digest(self.receiver):
-                return None
+        if bound is not None and bound.account_digest != _account_digest(self.receiver):
+            return None
+        if parts[1] == "private":
+            base = base.where(Message.sender_subject_id == w.subject_id)
+        if bound is not None and parts[1] == "group":
             receipt = select(OneBotRecoveryInput.ordinal).join(OneBotRecoveryRoute).where(
                 OneBotRecoveryRoute.actor_id == w.actor_id, OneBotRecoveryRoute.instance_id == w.origin_instance_id,
                 OneBotRecoveryRoute.epoch == bound.epoch, OneBotRecoveryRoute.group_id == parts[2],
@@ -134,6 +139,19 @@ class QQViewport:
             ).correlate(Message).exists()
             base = base.where(or_(proof, and_(origin.id.is_(None), item)))
         return base
+
+    async def has_recent_image(self, db: AsyncSession) -> bool:
+        """Only offer the private picture reader if an image is actually in the current chat view."""
+        q = await self._query(db)
+        if q is None:
+            return False
+        recent = q.with_only_columns(Message.id).order_by(Message.sequence.desc(), Message.id).limit(self.size)
+        return bool(await db.scalar(select(MessageAttachment.id).where(
+            MessageAttachment.message_id.in_(recent), MessageAttachment.window_id == self.window_id,
+            MessageAttachment.actor_id == self.actor_id, MessageAttachment.kind.in_(("image", "emoji")),
+            MessageAttachment.platform_ref["receiver"].as_string() == self.receiver,
+            MessageAttachment.platform_ref["instance"].as_string() == self.instance,
+        ).limit(1)))
 
     async def _one(self, db: AsyncSession, query, mid: str):
         if not _stable_id(mid, signed=True):
