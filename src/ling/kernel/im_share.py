@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import ipaddress
+import json
 from urllib.parse import urlsplit
 
 from connectors.onebot.message import CHAT_HTTP_URL
@@ -10,7 +11,7 @@ from sqlalchemy import select, text
 
 from ling.domains.intent.service import IntentService
 from ling.domains.proactive.binding import target_fingerprint
-from ling.infra.models import ActivityRow, IntentRow, KnowledgeItem, Message, Window, utcnow
+from ling.infra.models import ActivityRow, IdempotencyKey, IntentRow, KnowledgeItem, Message, Window, utcnow
 from ling.kernel.activity_focus import conversation_surface
 
 
@@ -110,3 +111,27 @@ async def share_text(session, *, actor: str, item) -> str | None:
         return None
     url = await observed_url(session, actor=actor, source_ref=item.source_ref or "", target=target)
     return url if url and item.rationale == route_stamp(target) + ":" + _digest(url) else None
+
+async def select_owner_share(session, *, actor: str, subject: str, request_key: str, target: Window,
+                             source_id: str, choice: tuple):
+    from ling.infra.security import new_id
+
+    key = _digest(json.dumps([actor, subject, request_key]))
+    fingerprint = _digest(json.dumps([source_id, target.id, route_stamp(target), choice]))
+    await session.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": key})
+    selection = await session.scalar(select(IdempotencyKey).where(
+        IdempotencyKey.scope == "owner_im_share", IdempotencyKey.key == key,
+    ))
+    if selection is None:
+        selection = IdempotencyKey(id=new_id("idem"), scope="owner_im_share", key=key, result_ref=fingerprint)
+        session.add(selection)
+        await session.flush()
+    parts = (selection.result_ref or "").split("|")
+    if parts[0] != fingerprint:
+        raise ValueError("这次分享已经绑定其他来源或目标")
+    result = None
+    if len(parts) == 3:
+        result = {"state": parts[1]}
+        if parts[2]:
+            result["intent_id" if parts[1] in {"draft", "queued"} else "message_id"] = parts[2]
+    return selection, result
