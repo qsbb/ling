@@ -11,7 +11,7 @@ from ling.domains.intent.self_source import source_visibility
 from ling.domains.intent.service import IntentService
 from ling.domains.proactive.binding import target_fingerprint
 from ling.infra.models import ActivityCompletionNotice as Notice
-from ling.infra.models import ActivityRow, IntentRow, Message, OutboxEvent, Window
+from ling.infra.models import ActivityRow, IdempotencyKey, IntentRow, Message, OutboxEvent, Window
 from ling.infra.security import new_id
 
 RECOGNIZE = "activity.notice.recognize"
@@ -124,6 +124,11 @@ async def recognize(settings, router, *, message_id, activity_ids, recipient):
 
     actor = settings.actor_id
     async with session_scope() as db:
+        recorded = select(IdempotencyKey.id).where(
+            IdempotencyKey.scope == RECOGNIZE, IdempotencyKey.key == message_id
+        )
+        if await db.scalar(recorded):
+            return
         source = await _source(db, message_id=message_id, actor=actor)
         if not source or target_fingerprint(source[1]) != recipient:
             return
@@ -141,13 +146,20 @@ async def recognize(settings, router, *, message_id, activity_ids, recipient):
     selected = sorted(
         {i for i in verdict["activity_ids"] if isinstance(i, str) and i in candidates}
     )
-    if not selected:
-        return
     async with session_scope() as db:
         source = await _source(db, message_id=message_id, actor=actor)
         if not source or target_fingerprint(source[1]) != recipient:
             return
         message, window = source
+        # A retried recognition keeps the first committed choice, including an empty choice.
+        won = await db.scalar(
+            insert(IdempotencyKey)
+            .values(id=new_id("idem"), scope=RECOGNIZE, key=message_id, result_ref=None)
+            .on_conflict_do_nothing(index_elements=[IdempotencyKey.scope, IdempotencyKey.key])
+            .returning(IdempotencyKey.id)
+        )
+        if not won or not selected:
+            return
         rows = await _candidates(db, actor, window, selected, lock=True)
         for row, _ in rows.values():
             await db.execute(
