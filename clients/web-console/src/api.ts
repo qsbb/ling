@@ -1038,6 +1038,15 @@ export const api = {
     return request<SessionRecord>(`/v1/sessions/${encodeURIComponent(sessionId)}`);
   },
 
+  shareMessage(target: string, selection: {
+    client_message_id: string; source_window_id: string; source_message_id: string;
+    format: 'original' | 'public_link'; attachment_evidence_id?: string; public_url?: string;
+  }) {
+    return request<{ state: 'sent' | 'draft' | 'queued' | 'uncertain' | 'failed' }>(
+      `/v1/sessions/${encodeURIComponent(target)}/share`, jsonInit('POST', selection),
+    );
+  },
+
   sendPlatformMessage(sessionId: string, clientMessageId: string, text: string, options?: SendTurnOptions) {
     return request<{ state: 'sent' | 'failed' | 'uncertain'; message_id: string | null; detail: string | null }>(
       `/v1/sessions/${encodeURIComponent(sessionId)}/send`, {

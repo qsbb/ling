@@ -20,6 +20,7 @@ import {
 } from './SessionSidebar';
 import { VoiceCallOverlay } from './VoiceCallOverlay';
 import { ChatInspectorDrawer, type InspectorTab } from './chat/ChatInspectorDrawer';
+import { ShareMessageDialog } from './chat/ShareMessageDialog';
 import { ImageLightbox, type LightboxImage } from './chat/ImageLightbox';
 import { parseQuotedMessageText, type QuoteReference } from './chat/QuoteBlock';
 import './chat-page.css';
@@ -117,6 +118,7 @@ export function ChatPage({
   /** 输入区引用回复目标。 */
   const [quoteTarget, setQuoteTarget] = useState<QuoteReference | null>(null);
   /** 图片灯箱预览目标。 */
+  const [shareMessage, setShareMessage] = useState<UiMessage | null>(null);
   const [lightboxImage, setLightboxImage] = useState<LightboxImage | null>(null);
 
   /** 轻量多选模式。 */
@@ -216,6 +218,7 @@ export function ChatPage({
     setEditingTitleId(null);
     setJumpTargetId(null);
     setLightboxImage(null);
+    setShareMessage(null);
     locatedMessageRef.current = null;
     locatePagesRef.current = 0;
   }, [chat.currentId, urlTargetMessageId]);
@@ -885,6 +888,7 @@ export function ChatPage({
                     ? (id) => api.pinMemoryMessage(session.session_id, id)
                     : undefined
                 }
+                onShareMessage={user.role === 'owner' && session && !session.archived && !session.receive_only ? setShareMessage : undefined}
                 onReplyMessage={
                   session && !session.archived && !session.receive_only
                     ? (quote) => {
@@ -1055,6 +1059,7 @@ export function ChatPage({
         </div>
       </section>
 
+      {shareMessage && session && <ShareMessageDialog source={session} message={shareMessage} close={() => setShareMessage(null)} />}
       <ImageLightbox
         image={lightboxImage}
         onClose={() => setLightboxImage(null)}
