@@ -53,6 +53,7 @@ from ling.ports.model import (
     ProviderKind,
     ToolCall,
     Usage,
+    media_request_error,
 )
 
 
@@ -197,6 +198,8 @@ class OpenAICompatibleProvider(ModelUsageTracker):
                                 parsed_error = None
                             if isinstance(parsed_error, dict):
                                 _raise_known_api_error(parsed_error.get("error"))
+                        if request.has_media:
+                            raise media_request_error(response.status_code)
                         raise ModelError(
                             ModelErrorKind.error,
                             f"供应商返回 HTTP {response.status_code}",
@@ -216,6 +219,8 @@ class OpenAICompatibleProvider(ModelUsageTracker):
                             continue
                         if parsed.get("error") is not None:
                             _raise_known_api_error(parsed["error"])
+                            if request.has_media:
+                                raise media_request_error()
                             raise ModelError(ModelErrorKind.error, "供应商在响应流中返回错误")
                         usage = parsed.get("usage")
                         if usage:
@@ -482,9 +487,8 @@ def _encode_message(message: object) -> dict[str, Any]:
             parts.append({"type": "text", "text": content})
         for image in images:
             parts.append({"type": "image_url", "image_url": {"url": image.url}})
-        # 原生视频输入：OpenAI 兼容世界里的事实标准是 ``video_url`` 段
-        # （Gemini / Qwen-VL / 豆包 / 智谱 / Kimi 的兼容层都收这个形状）。
-        # 不支持的端点会明确报错，由调用方退回抽帧——这里不做能力猜测。
+        # video_url 是部分兼容端点（如阿里云 Qwen-VL）的扩展，不是 OpenAI
+        # Chat Completions 的通用能力。兼容网关后的模型由供应商判断，不凭模型名猜。
         for video in videos:
             parts.append({"type": "video_url", "video_url": {"url": video.url}})
         encoded["content"] = parts

@@ -47,6 +47,7 @@ from ling.ports.model import (
     ProviderToolReplay,
     ToolCall,
     Usage,
+    media_request_error,
 )
 
 
@@ -160,7 +161,7 @@ class AnthropicProvider(ModelUsageTracker):
                 httpx.AsyncClient(timeout=self._timeout) as client,
                 client.stream("POST", url, headers=self._headers(), json=payload) as response,
             ):
-                if response.status_code == 401:
+                if response.status_code in {401, 403}:
                     raise ModelError(
                         ModelErrorKind.auth,
                         f"供应商 {self.provider_id} 鉴权失败（密钥无效或权限不足）",
@@ -174,6 +175,8 @@ class AnthropicProvider(ModelUsageTracker):
                         http_status=response.status_code,
                     )
                 if response.status_code >= 400:
+                    if request.has_media:
+                        raise media_request_error(response.status_code)
                     body = (await response.aread()).decode("utf-8", "replace")[:400]
                     raise ModelError(
                         ModelErrorKind.error,
@@ -241,6 +244,8 @@ class AnthropicProvider(ModelUsageTracker):
                         yield ModelChunk(done=True, finish_reason=stop or "stop")
                         return
                     elif event == "error":
+                        if request.has_media:
+                            raise media_request_error()
                         detail = (parsed.get("error") or {}).get("message") or "未知错误"
                         raise ModelError(
                             ModelErrorKind.error,
