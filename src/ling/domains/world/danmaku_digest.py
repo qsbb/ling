@@ -422,6 +422,7 @@ def build_bili_watch_canon_entry(
     actor_id: str,
     video_title: str,
     impression: str,
+    page_only: bool = False,
     created_at: datetime | None = None,
     ttl_hours: float | None = None,
     visibility: Literal["actor_public", "subject_private"] = "actor_public",
@@ -450,7 +451,9 @@ def build_bili_watch_canon_entry(
     clean_impression = _sanitize_canon_text(
         impression, max_len=_CANON_IMPRESSION_MAX_LEN
     ).rstrip("。；;，, ")
-    if clean_impression:
+    if page_only:
+        statement = f"我打开了B站视频《{clean_title}》的资料页"
+    elif clean_impression:
         statement = f"我看了B站视频《{clean_title}》，{clean_impression}"
     else:
         statement = f"我看了B站视频《{clean_title}》"

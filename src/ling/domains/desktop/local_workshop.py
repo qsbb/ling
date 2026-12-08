@@ -4,6 +4,7 @@ No desktop, repository, interpreter execution, or other actor directory is expos
 Saves are immutable versions. A file left by an interrupted save cannot be mistaken
 for a successful retry (bytes are reread and compared).
 """
+
 from __future__ import annotations
 
 import ast
@@ -47,8 +48,9 @@ def available(root: Path, actor: str) -> bool:
 
 def inventory(root: Path, actor: str) -> list[str]:
     with _desk(root, actor) as directory, os.scandir(directory) as listing:
-        return sorted(f.name for f in listing
-                      if _NAME.fullmatch(f.name) and f.is_file(follow_symlinks=False))[-48:]
+        return sorted(
+            f.name for f in listing if _NAME.fullmatch(f.name) and f.is_file(follow_symlinks=False)
+        )[-48:]
 
 
 def _read(directory: int, file: str) -> bytes:
@@ -67,8 +69,13 @@ def _read(directory: int, file: str) -> bytes:
 
 def _receipt(file: str, data: bytes) -> dict:
     content = data.decode("utf-8")
-    return {"file": file, "sha256": hashlib.sha256(data).hexdigest(), "text": content[:2400],
-            "truncated": len(content) > 2400, "bytes": len(data)}
+    return {
+        "file": file,
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "text": content[:2400],
+        "truncated": len(content) > 2400,
+        "bytes": len(data),
+    }
 
 
 def read_work(root: Path, actor: str, file: str) -> dict:
@@ -91,8 +98,9 @@ def perform(root: Path, actor: str, activity: str, revision: int, choice: dict) 
             key = hashlib.sha256(f"{activity}:{revision}".encode()).hexdigest()[:24]
             file = f"work-{key}.{form}"
             try:
-                fd = os.open(file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                             0o600, dir_fd=folder)
+                fd = os.open(
+                    file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=folder
+                )
             except FileExistsError:
                 pass
             else:
@@ -108,15 +116,23 @@ def perform(root: Path, actor: str, activity: str, revision: int, choice: dict) 
             file = choice.get("file")
             actual = _read(folder, file)
             summary = "已打开专属作品"
-        result = {"tool": "workshop", "action": action, **_receipt(file, actual), "summary": summary}
+        result = {
+            "tool": "workshop",
+            "action": action,
+            **_receipt(file, actual),
+            "summary": summary,
+        }
         if action == "check_python":
             if not file.endswith(".py"):
                 raise ValueError("只能检查 Python 作品")
             try:
                 ast.parse(actual.decode("utf-8"), filename=file)
             except (SyntaxError, ValueError, RecursionError) as exc:
-                result.update(syntax_ok=False, summary="Python 语法检查未通过，没有运行程序",
-                              diagnostic=f"{type(exc).__name__}: {str(exc)[:240]}")
+                result.update(
+                    syntax_ok=False,
+                    summary="Python 语法检查未通过，没有运行程序",
+                    diagnostic=f"{type(exc).__name__}: {str(exc)[:240]}",
+                )
             else:
                 result.update(syntax_ok=True, summary="Python 语法检查通过，没有运行程序或测试")
         return result

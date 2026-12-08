@@ -4213,9 +4213,12 @@ class TurnCoordinator:
         allowed_names = {tool["name"] for tool in definitions}
         # A continuous look can take one round trip per scroll/jump/return.
         # Use the existing total call budget, without extending other tools.
-        batch_limit = 1 if ledger.explicit_tool_id else (
-            MAX_TOOL_CALLS_PER_TURN if ledger.turn_tool_ids else MAX_TOOL_BATCHES
-        )
+        if ledger.explicit_tool_id == WEB_SEARCH_TOOL_ID:
+            batch_limit = MAX_TOOL_BATCHES  # may open a numbered result, not issue a different search
+        elif ledger.explicit_tool_id:
+            batch_limit = 1
+        else:
+            batch_limit = MAX_TOOL_CALLS_PER_TURN if ledger.turn_tool_ids else MAX_TOOL_BATCHES
         request_messages: list[ChatMessageIn] = list(messages)
         pending_results: list[ChatMessageIn] = []
         try:
@@ -4241,8 +4244,7 @@ class TurnCoordinator:
                     # 而不是再提出一批永远得不到执行的调用。
                     tool_choice=(
                         None if not request_tools else
-                        ("required" if rounds.batches == 0 else "none")
-                        if ledger.explicit_tool_id
+                        "required" if ledger.explicit_tool_id and not rounds.batches
                         else "none" if rounds.batches >= batch_limit else "auto"
                     ),
                     # 本期不主动开并行：各家支持度不同，而"结果按提出顺序

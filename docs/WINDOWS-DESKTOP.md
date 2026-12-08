@@ -73,3 +73,16 @@
 暂停、取消或撤销配对后，旧租期不再接受回执。Windows 已开始的单次编辑动作可能先完成，界面保留最后收到的步骤。断线期间的尝试也不重放。
 
 Windows 端固定启动系统记事本，用临时文档名找到唯一的窗口和编辑控件。每步重新核对交互会话、窗口、活动标签和前台切换情况。首版操作经典 `Edit` 或 `RichEditD2DPT` 编辑控件，文本发送到该控件并从同一控件回读。参见 [Windows 11 记事本实现](https://devblogs.microsoft.com/math-in-office/windows-11-notepad/) 和 [Windows 文本读取接口](https://learn.microsoft.com/en-us/windows/win32/winmsg/wm-gettext)。
+
+### 服务器私有作品区（与 Windows 配对无关）
+
+如果希望让该角色在自己的活动里写作品，由部署者在 Ling 的数据目录里建
+`actor-workspaces/<actor_id>/`（例如 `actor-workspaces/actor_ling/`），只授予
+Ling 服务账户访问这个空目录。不要把现有项目目录、网盘或用户家目录挂到这里。
+没有这个目录时不开放作品工具。撤销目录的访问后，新动作和断点复核都无法再读取。
+这些动作只出现在无收件人、无窗口的角色私有活动，不会把作品发给别人。
+
+角色可读现有稿、另存一个 Markdown 或 Python 新版本，或检查自己已存版本的
+Python 语法。每版最多 8 KiB；版本不覆盖，回执来自实际文件读回，有文件名和
+SHA-256。语法检查只解析，不执行脚本、运行项目测试、提交或推送。它不使用
+Windows 身份，也不表示 Windows 上已打开或保存了文件。

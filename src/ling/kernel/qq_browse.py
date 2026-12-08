@@ -224,6 +224,12 @@ class QQBrowse:
             data = await self.viewport.navigate(
                 session, action=args["action"], message_id=args.get("message_id"),
             )
+            if data.get("state") == "ok" and data.get("messages"):
+                from ling.domains.phone import PhoneService
+
+                await PhoneService(session, actor_id=self.actor_id).observe_qq_view(
+                    message_count=len(data["messages"])
+                )
         return json.dumps(data, ensure_ascii=False)
 
     async def open(self, args: dict[str, Any]) -> str:

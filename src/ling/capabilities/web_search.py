@@ -68,9 +68,25 @@ def register_web_search(
 ) -> None:
     result: str | None = None
     sent_query: str | None = None
+    opened: dict[int, str] = {}
 
     async def search(args: dict[str, object]) -> str:
         nonlocal result, sent_query
+        if "open_result" in args:
+            number = args["open_result"]
+            if type(number) is not int or set(args) != {"open_result"} or result is None:
+                raise ValueError("只能按本轮已经返回的结果序号打开正文")
+            rows = json.loads(result)["results"]
+            if not 1 <= number <= len(rows):
+                raise ValueError("没有这个搜索结果")
+            if number not in opened:
+                # Never accept a model-supplied URL; retain the public-reader restrictions.
+                url = rows[number - 1]["url"]
+                first = json.loads(result)
+                details = ({k: first[k] for k in ("page", "page_error") if k in first}
+                           if number == 1 else await _open_page(url))
+                opened[number] = json.dumps({"result_number": number, **details}, ensure_ascii=False)
+            return opened[number]
         selected: str | None
         if query is not None:
             if args:
@@ -89,11 +105,11 @@ def register_web_search(
         return result
 
     parameters: dict[str, object] = {"type": "object", "properties": {}, "additionalProperties": False}
+    properties = {"open_result": {"type": "integer", "minimum": 1, "maximum": _RESULTS,
+        "description": "可选。已有结果后，只填其序号（从 1 起）打开正文。"}}
     if query is None:
-        parameters["properties"] = {
-            "query": {"type": "string", "minLength": 1, "maxLength": _MAX_QUERY},
-        }
-        parameters["required"] = ["query"]
+        properties["query"] = {"type": "string", "minLength": 1, "maxLength": _MAX_QUERY}
+    parameters["properties"] = properties
     query_help = "本次查询词由用户指定，无需参数。" if query else "query 要从当前用户消息中原样摘取。"
     registry.register(
         ToolSpec(
@@ -102,7 +118,7 @@ def register_web_search(
             description=(
                 "查询需要公网资料才能回答的问题，并尝试读取第一条结果的正文。"
                 f"{query_help}"
-                "有正文时引用实际读到的来源链接；只拿到摘要时说明依据是搜索摘要。"
+                "可另选已返回结果，只传 open_result 序号。搜索摘要不等于打开正文。"
             ),
             risk=ToolRisk.read_only,
             requires_confirmation=False,
@@ -178,16 +194,16 @@ async def _search(key: str, query: str) -> str:
         })
     payload: dict[str, object] = {"results": results}
     if results:
-        url = results[0]["url"]
-        try:
-            page = await read_public_page(url)
-        except PublicWebReadError as exc:
-            payload["page_error"] = {"url": url, "reason": exc.reason, "detail": str(exc)}
-        else:
-            payload["page"] = {
-                "url": page.url,
-                "title": page.title,
-                "text": page.text[:_PAGE_EXCERPT_CHARS],
-                "truncated": page.truncated or len(page.text) > _PAGE_EXCERPT_CHARS,
-            }
+        payload.update(await _open_page(results[0]["url"]))
     return json.dumps(payload, ensure_ascii=False)
+
+
+async def _open_page(url: str) -> dict:
+    try:
+        page = await read_public_page(url)
+    except PublicWebReadError as exc:
+        return {"page_error": {"url": url, "reason": exc.reason, "detail": str(exc)}}
+    return {"page": {
+        "url": page.url, "title": page.title, "text": page.text[:_PAGE_EXCERPT_CHARS],
+        "truncated": page.truncated or len(page.text) > _PAGE_EXCERPT_CHARS,
+    }}

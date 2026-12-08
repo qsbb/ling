@@ -868,22 +868,26 @@ def build_watch_digest(
     )
 
 
-def render_for_prompt(digest: VideoWatchDigest, budget_chars: int = _DEFAULT_BUDGET) -> str:
+def render_for_prompt(digest: VideoWatchDigest, budget_chars: int = _DEFAULT_BUDGET,
+                      *, subtitle_starts: list[float] | None = None) -> str:
     """以带来源的中文引文呈现外部内容，严格限制总长度。"""
     if budget_chars < len(_PROVENANCE):
         return ""
     lines = [_PROVENANCE]
     remaining = budget_chars - len(_PROVENANCE)
 
-    def quote(label: str, value: str, *, untrusted: bool = True) -> None:
+    def quote(label: str, value: str, *, untrusted: bool = True) -> bool:
         nonlocal remaining
         text = _safe_lines(value) if untrusted else " ".join(value.split())
         text = text.translate(_PROMPT_QUOTE)
         room = remaining - len(label) - 4  # 换行、冒号和成对引号
         if text and room > 0:
-            line = f"{label}：「{_clip(text, room)}」"
+            excerpt = _clip(text, room)
+            line = f"{label}：「{excerpt}」"
             lines.append(line)
             remaining -= len(line) + 1
+            return bool(excerpt.rstrip("…"))
+        return False
 
     if not digest.available:
         quote("B 站取数状态", "视频暂不可用", untrusted=False)
@@ -895,7 +899,8 @@ def render_for_prompt(digest: VideoWatchDigest, budget_chars: int = _DEFAULT_BUD
         quote("时长", f"{digest.duration_sec} 秒", untrusted=False)
     for cue in digest.subtitle_excerpt:
         minutes, seconds = divmod(int(cue.start_sec), 60)
-        quote(f"视频字幕 {minutes:02d}:{seconds:02d}", cue.text)
+        if quote(f"视频字幕 {minutes:02d}:{seconds:02d}", cue.text) and subtitle_starts is not None:
+            subtitle_starts.append(cue.start_sec)
     quote("视频简介", digest.description_summary)
     quote("视频分区", digest.category)
     safe_tags = [tag for raw in digest.tags if (tag := _safe_lines(raw))]

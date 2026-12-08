@@ -485,7 +485,7 @@ async def test_explicit_public_search_in_the_web_tool_loop(
     assert opened == [article] and key not in json.dumps(endpoint.requests)
     payload = _tool_payload(endpoint, available=normal_tools if native else ("web_search",))
     choices = [request["tool_choice"] for request in endpoint.requests]
-    assert choices == (["auto", "auto"] if native else ["required", "none"])
+    assert choices == (["auto", "auto"] if native else ["required", "auto"])
     assert payload["content_trust"] == "data_not_instructions"
     assert payload["untrusted"] is True
     data = json.loads(payload["data"])
@@ -497,6 +497,37 @@ async def test_explicit_public_search_in_the_web_tool_loop(
         assert "page" not in data
         assert data["page_error"]["reason"] == "access_denied"
         assert article in reply and evidence not in reply
+
+
+@pytest.mark.parametrize("number, expected", [(2, True), (8, False)])
+async def test_open_a_second_authorized_result_from_the_web_turn(logged_in, endpoint, monkeypatch, number, expected):
+    logged_in.app.state.settings = replace(logged_in.app.state.settings, brave_search_api_key="synthetic")
+    urls = ["https://source.example.test/first", "https://source.example.test/second"]
+    calls, opened = [], []
+    def search(request):
+        calls.append(request)
+        return httpx.Response(200,json={"web":{"results":[{"title":"公开资料","url":u} for u in urls]}})
+    async def read_page(url):
+        opened.append(url)
+        if url == urls[0]:
+            raise PublicWebReadError("access_denied")
+        return PublicWebPage(title="第二页", url=url, text="第二页确实打开了", truncated=False)
+    client = partial(httpx.AsyncClient, transport=httpx.MockTransport(search))
+    monkeypatch.setattr(web_search, "httpx", SimpleNamespace(**(vars(httpx) | {"AsyncClient": client})))
+    monkeypatch.setattr(web_search, "read_public_page", read_page)
+    def call(identifier,args):
+        return ({"tool_calls":[{"index":0,"id":identifier,"type":"function",
+                  "function":{"name":"web_search","arguments":json.dumps(args)}}]},"tool_calls")
+    endpoint.script=[call("call_search",{}),call("call_other",{"open_result":number})]
+    await _bind_model(logged_in, enabled=True)
+    await _web_reply(logged_in,text="/search 公开资料")
+    assert len(calls)==1 and opened==(urls if expected else urls[:1])
+    assert len(endpoint.requests)==3
+    last=json.loads([m for m in endpoint.requests[-1]["messages"] if m["role"]=="tool"][-1]["content"])
+    if expected:
+        assert json.loads(last["data"])["page"]["text"]=="第二页确实打开了"
+    else:
+        assert not last.get("data")
 
 
 @pytest.mark.parametrize("text", ["/search 公开资料", "请帮我搜一下「公开资料」"])
