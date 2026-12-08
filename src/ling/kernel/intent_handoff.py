@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import select
+from sqlalchemy import case, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.activity.service import ActivityService
@@ -68,8 +68,28 @@ async def handoff_due(
                 .where(
                     ProactiveOpportunity.actor_id == actor_id,
                     ProactiveOpportunity.source_event_id == key,
+                    ProactiveOpportunity.reason_code == REASON_INTENT_DUE,
                 )
-                .order_by(ProactiveOpportunity.created_at)
+                .order_by(
+                    # 0121 retains delivery attempts and rejects surplus unsent rows.
+                    case(
+                        (
+                            or_(
+                                ProactiveOpportunity.delivery_operation_id.is_not(None),
+                                ProactiveOpportunity.delivery_state.is_not(None),
+                                ProactiveOpportunity.sent_at.is_not(None),
+                                ProactiveOpportunity.state.in_(
+                                    ("dispatching", "sent", "uncertain", "continued")
+                                ),
+                            ),
+                            0,
+                        ),
+                        (ProactiveOpportunity.state == "rejected", 2),
+                        else_=1,
+                    ),
+                    ProactiveOpportunity.created_at,
+                    ProactiveOpportunity.id,
+                )
                 .limit(1)
             )
             ref = f"opportunity:{prior.id}" if prior else None
