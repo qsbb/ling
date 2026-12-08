@@ -47,6 +47,16 @@ def _public_url(item: KnowledgeItem | None) -> str | None:
     return url
 
 
+async def public_source_for(session, *, message: Message, url: str):
+    if url not in CHAT_HTTP_URL.findall(message.text or ""):
+        return None
+    rows = await session.scalars(select(KnowledgeItem).where(
+        KnowledgeItem.source_url == url, KnowledgeItem.visibility == "public",
+        KnowledgeItem.source_kind == "verified_source", KnowledgeItem.owner_subject_id.is_(None),
+    ).order_by(KnowledgeItem.observed_at.desc()))
+    return next((row.id for row in rows if _public_url(row) == url), None)
+
+
 async def observed_url(session, *, actor: str, source_ref: str, target: Window) -> str | None:
     parts = source_ref.split(":")
     if len(parts) != 3 or parts[0] not in {"share_msg", "share_act"}:

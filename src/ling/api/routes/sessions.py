@@ -152,6 +152,7 @@ class PlatformShareBody(BaseModel):
     source_window_id: IdStr
     source_message_id: IdStr
     format: Literal["original", "public_link"]
+    public_url: str | None = Field(default=None, max_length=1000)
     knowledge_id: IdStr | None = None
     attachment_evidence_id: IdStr | None = None
 
@@ -163,7 +164,7 @@ async def share_from_window(
 ) -> dict[str, str]:
     """Save a selected source or hand its public URL to the speech delivery lane."""
     from ling.contracts.v1 import Modality
-    from ling.kernel.im_share import choose, select_owner_share
+    from ling.kernel.im_share import choose, observed_url, public_source_for, route_stamp, select_owner_share
 
     if auth.user.role != "owner":
         raise LingError(ErrorCode.forbidden, "需要所有者权限", status_code=403)
@@ -179,17 +180,33 @@ async def share_from_window(
         selection, previous = await select_owner_share(
             conversation.session, actor=settings.actor_id, subject=auth.user.subject_id,
             request_key=body.client_message_id, target=target, source_id=message.id,
-            choice=(body.format, body.attachment_evidence_id, body.knowledge_id),
+            choice=(body.format, body.attachment_evidence_id, body.knowledge_id, body.public_url),
         )
     except ValueError as exc:
         raise LingError(ErrorCode.conflict, str(exc), status_code=409) from exc
     if previous:
         return previous
-    if body.format == "original" and body.attachment_evidence_id and source.channel == "web" and target.channel == "onebot":
+    fingerprint = selection.result_ref
+    manual = (target.channel == "qqbot" or
+              (target.channel == "onebot" and body.format == "original" and bool(body.attachment_evidence_id)))
+    if manual:
+        # This request may cross the process boundary. Persist its claim *before*
+        # touching the provider: a crash after acceptance must not cause a second send.
+        stamp = route_stamp(target)
+        selection.result_ref = fingerprint + "|uncertain|"
+        await conversation.session.commit()
+        for row in (source, target, message):
+            await conversation.session.refresh(row)
+        if (source.archived or source.subject_id != auth.user.subject_id or message.window_id != source.id
+                or source.actor_id != settings.actor_id or message.retracted_at or message.recalled_at
+                or message.memory_hidden_at or message.state != "completed" or route_stamp(target) != stamp):
+            raise LingError(ErrorCode.conflict, "来源或目标已变化，没有发送", status_code=409)
+    if body.format == "original" and body.attachment_evidence_id and source.channel == "web" and target.channel in {"onebot", "qqbot"}:
         connector, _ = _platform_sender(request, target)
         if (source.subject_id == auth.user.subject_id and message.role == "user"
                 and message.sender_subject_id == auth.user.subject_id and connector
-                and target.platform_account_ref and connector.capabilities().media_supported(Modality.image)):
+                and target.platform_account_ref and connector.capabilities().supports_media
+                and connector.capabilities().media_supported(Modality.image)):
             selected = await _owner_uploaded_image(conversation, settings, auth.user.subject_id,
                                                    source, message, body.attachment_evidence_id)
             if selected:
@@ -201,10 +218,14 @@ async def share_from_window(
                     outgoing=[attachment], metadata=[{"kind": "image", "label": "图片", "mime": mime}],
                     plan="owner-share:" + selection.key,
                 )
-                result = sent.model_dump(exclude_none=True)
-                selection.result_ref += "|" + sent.state + "|" + (sent.message_id or "")
-                return result
-    ref = f"share_msg:{message.id}:{body.knowledge_id}" if body.format == "public_link" and body.knowledge_id else (
+                if sent.state != "failed":
+                    selection.result_ref = fingerprint + "|" + sent.state + "|" + (sent.message_id or "")
+                    return sent.model_dump(exclude_none=True)
+                # A definite platform refusal keeps a private draft. Uncertain sends never retry.
+    kid = body.knowledge_id
+    if body.format == "public_link" and body.public_url and not kid:
+        kid = await public_source_for(conversation.session, message=message, url=body.public_url)
+    ref = f"share_msg:{message.id}:{kid}" if body.format == "public_link" and kid else (
         f"keep:{message.id}:{target.id}"
     )
     usable = target.channel == "web" and not target.archived
@@ -212,13 +233,26 @@ async def share_from_window(
         connector, _ = _platform_sender(request, target)
         caps = connector.capabilities() if connector is not None else None
         usable = bool(caps and caps.supports_proactive and Modality.text in caps.modalities)
+        if (target.channel == "qqbot" and caps and not caps.supports_proactive
+                and body.format == "public_link" and target.platform_account_ref and Modality.text in caps.modalities):
+            url = await observed_url(conversation.session, actor=settings.actor_id, source_ref=ref, target=target)
+            if url:
+                # Use only the destination's own live passive reply window. The source
+                # message ID cannot authorize a reply on the other endpoint.
+                sent = await _deliver_manual(
+                    conversation, connector, target, subject=auth.user.subject_id, text=url,
+                    outgoing=[], metadata=[], plan="owner-share:" + selection.key,
+                )
+                if sent.state != "failed":
+                    selection.result_ref = fingerprint + "|" + sent.state + "|" + (sent.message_id or "")
+                    return sent.model_dump(exclude_none=True)
     try:
         state, intent_id = await choose(conversation.session, actor=settings.actor_id, target=target,
                                         ref=ref, key=body.client_message_id, may_send=usable,
                                         origin="user_statement")
     except ValueError as exc:
         raise LingError(ErrorCode.conflict, str(exc), status_code=409) from exc
-    selection.result_ref += "|" + state + "|" + intent_id
+    selection.result_ref = fingerprint + "|" + state + "|" + intent_id
     return {"state": state, "intent_id": intent_id}
 
 
