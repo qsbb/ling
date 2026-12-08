@@ -11,7 +11,6 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.config import Settings
-from ling.domains.activity import continuity
 from ling.domains.activity.service import ActivityService, InvalidTransition
 from ling.domains.desktop import local_workshop
 from ling.domains.desktop import service as desktop
@@ -28,6 +27,7 @@ from ling.infra.models import (
     Window,
 )
 from ling.infra.security import SecretBox
+from ling.kernel import activity_continuity as continuity
 from ling.kernel.activity_focus import own_clues
 from ling.models.router import ModelRouter
 from ling.ports.model import ChatMessageIn, ModelError
@@ -213,7 +213,7 @@ async def step(
         intent = await session.get(IntentRow, row.intent_id)
         if not intent or (intent.explicit_deadline and intent.expires_at and intent.expires_at <= now):
             return "expired"
-        from ling.domains.activity.provenance import source_current
+        from ling.domains.activity_sources import source_current
         if not await source_current(session, row):
             return "source_unavailable"
         return None

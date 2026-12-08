@@ -1416,6 +1416,15 @@ export const api = {
   activity(): Promise<ActivityResponse> {
     return request<ActivityResponse>('/v1/activity');
   },
+  activityNotices(id: string): Promise<{ notices: import('./types').ActivityNotice[] }> {
+    return request(`/v1/activity/${encodeURIComponent(id)}/notices`);
+  },
+  amendActivity(id: string, notice: string | null, change: {not_before: string} | {cancel: true} | {reassess: true}): Promise<unknown> {
+    const path = notice === null ? 'schedule' : `notices/${encodeURIComponent(notice)}`;
+    return request(`/v1/activity/${encodeURIComponent(id)}/${path}`, {
+      method: 'PATCH', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(change),
+    });
+  },
   goals(): Promise<GoalsResponse> {
     return request<GoalsResponse>('/v1/goals');
   },

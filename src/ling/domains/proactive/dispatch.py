@@ -398,6 +398,8 @@ async def _claim_opportunity(
     ).with_for_update().execution_options(populate_existing=True))
     if current is None or current.state not in {"candidate", "bound_candidate", "dispatching"}:
         return "skipped"
+    if current.state != "dispatching" and current.not_before and current.not_before > now:
+        return "skipped"
     opportunity = current
     claim = await session.scalar(
         select(IdempotencyKey).where(

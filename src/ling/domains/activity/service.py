@@ -262,7 +262,7 @@ class ActivityService:
         row.updated_at = moment
         await self._session.flush()
         if to_state == "completed" and row.intent_id:
-            from ling.domains.activity.notices import on_completion
+            from ling.kernel.activity_notices import on_completion
 
             await on_completion(self._session, row)
         return self._view(row)

@@ -7,8 +7,8 @@ from datetime import datetime
 from sqlalchemy import and_, or_, select
 from sqlalchemy.dialects.postgresql import insert
 
-from ling.domains.activity.provenance import source_current
 from ling.domains.activity.service import InvalidTransition
+from ling.domains.activity_sources import source_current
 from ling.domains.conversation.service import completed_actor_message
 from ling.domains.evidence import EvidenceKind, activity_evidence_kind
 from ling.domains.intent.self_source import source_visibility
@@ -179,7 +179,7 @@ async def recognize(settings, router, *, message_id, activity_ids, recipient):
             return
         changes = verdict.get("changes")
         if isinstance(changes, list) and existing:
-            from ling.domains.activity.continuity import move_notice
+            from ling.kernel.activity_continuity import move_notice
             for change in changes:
                 if not isinstance(change, dict) or not isinstance(nid := change.get("notice_id"), str) or nid not in existing:
                     continue
@@ -243,6 +243,9 @@ async def available(db, *, notice, actor, window_id, subject_id):
 
 
 async def on_completion(db, row):
+    """Settle the verified fact first, whether or not anyone was promised a message."""
+    from ling.domains.memory.self_timeline import SelfTimelineService
+    await SelfTimelineService(db, actor_id=row.actor_id).record_completed_activity(row.id)
     if not row.intent_id or not _observed(row):
         return
     for notice in await db.scalars(select(Notice).where(Notice.activity_id == row.id)):

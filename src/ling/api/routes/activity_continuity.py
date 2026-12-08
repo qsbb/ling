@@ -10,11 +10,12 @@ from ling.api.deps import DbSession, SettingsDep
 from ling.api.errors import LingError, not_found
 from ling.api.guards import OwnerAuth, OwnerWrite
 from ling.contracts.v1 import ErrorCode
-from ling.domains.activity import continuity, device_review
 from ling.domains.activity.service import InvalidTransition
 from ling.domains.desktop import service as desktop
 from ling.infra.models import ActivityCompletionNotice as Notice
 from ling.infra.models import utcnow
+from ling.kernel import activity_continuity as continuity
+from ling.kernel import activity_device_review as device_review
 
 router = APIRouter(tags=["activity"])
 
@@ -24,11 +25,21 @@ class Amendment(BaseModel):
     not_before: AwareDatetime | None = None
     cancel: StrictBool = False
 
+    def selections(self):
+        return int(self.cancel) + int(self.not_before is not None)
+
     @model_validator(mode="after")
     def exclusive(self) -> Self:
-        if self.cancel == (self.not_before is not None):
-            raise ValueError("请选择改期或取消其中一项")
+        if self.selections() != 1:
+            raise ValueError("请选择一种更改")
         return self
+
+
+class WorkAmendment(Amendment):
+    reassess: StrictBool = False
+
+    def selections(self):
+        return super().selections() + int(self.reassess)
 
 
 def notice_view(notice):
@@ -60,14 +71,21 @@ async def list_notices(
 
 @router.patch("/activity/{activity_id}/schedule")
 async def move_work(
-    activity_id: str, body: Amendment, auth: OwnerWrite, session: DbSession, settings: SettingsDep
+    activity_id: str,
+    body: WorkAmendment,
+    auth: OwnerWrite,
+    session: DbSession,
+    settings: SettingsDep,
 ):
     try:
         await desktop.lock_device(session, settings.actor_id)
         row = await continuity.work_row(session, settings.actor_id, activity_id)
-        await continuity.move_work(
-            session, row, due=body.not_before, cancel=body.cancel, now=utcnow()
-        )
+        if body.reassess:
+            await continuity.reassess(session, row, utcnow())
+        else:
+            await continuity.move_work(
+                session, row, due=body.not_before, cancel=body.cancel, now=utcnow()
+            )
     except KeyError as exc:
         raise not_found("活动不存在") from exc
     except InvalidTransition as exc:

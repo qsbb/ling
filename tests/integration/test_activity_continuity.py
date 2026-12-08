@@ -139,7 +139,7 @@ async def test_repair_must_reread_selected_copy_before_continuing(logged_in, mon
 async def test_derived_memory_only_in_originating_dm_and_revocation_wins(logged_in, monkeypatch):
     from ling.domains.knowledge.service import KnowledgeService
     from ling.domains.memory.self_timeline import SelfTimelineService
-    from ling.infra.models import Message
+    from ling.infra.models import Message, SelfExperienceRow
     from ling.kernel import independent_activity as lane
     from ling.kernel.self_view import SelfViewBuilder
     from tests.integration.test_w0_web import _new_session, _send
@@ -189,7 +189,9 @@ async def test_derived_memory_only_in_originating_dm_and_revocation_wins(logged_
         )
     async with session_scope() as db:
         timeline = SelfTimelineService(db, actor_id=actor)
-        assert await timeline.record_completed_activity(aid)
+        assert await db.scalar(
+            select(SelfExperienceRow.id).where(SelfExperienceRow.dedupe_key == f"activity:{aid}")
+        )
         for win, visible in ((window, True), (other, False)):
             ctx = await SelfViewBuilder(
                 db, actor_id=actor, subject_id=person, window_id=win
@@ -200,3 +202,47 @@ async def test_derived_memory_only_in_originating_dm_and_revocation_wins(logged_
         assert not await timeline.recent()
         ctx = await SelfViewBuilder(db, actor_id=actor, subject_id=person, window_id=window).build()
         assert "self_timeline" not in ctx.sources()
+
+
+async def test_changed_source_requires_explicit_fresh_observation(logged_in, monkeypatch):
+    from ling.domains.knowledge.service import KnowledgeService
+    from ling.infra.models import KnowledgeItem
+    from ling.kernel import independent_activity as lane
+
+    aid = await new_activity(logged_in)
+    async with session_scope() as db:
+        source = await KnowledgeService(db).add(
+            topic="作品编号",
+            claim="旧版本3817",
+            visibility="public",
+            source_url="https://example.org/version",
+        )
+        key = source.item_id
+    seen = []
+
+    async def choose(_s, _r, _p, ctx):
+        seen.append(ctx["上一步真实结果"])
+        return {"action": "finish"} if seen[-1] else {"action": "search", "query": "作品编号"}
+
+    monkeypatch.setattr(lane, "_decision", choose)
+
+    async def step(rev):
+        await lane.step(
+            logged_in.settings, None, activity_id=aid, revision=rev, clock=lambda: datetime.now(UTC)
+        )
+
+    await step(0)
+    async with session_scope() as db:
+        (await db.get(KnowledgeItem, key)).claim = "新版本1925"
+    await step(1)
+    assert seen == [None]
+    async with session_scope() as db:
+        assert (await db.get(ActivityRow, aid)).state == "paused"
+    r = await logged_in.client.patch(f"/v1/activity/{aid}/schedule", json={"reassess": True})
+    assert r.status_code == 200, r.text
+    for rev in (r.json()["step"], r.json()["step"] + 1):
+        await step(rev)
+    assert seen[:2] == [None, None]
+    assert "新版本1925" in str(seen[-1]) and "旧版本3817" not in str(seen)
+    async with session_scope() as db:
+        assert (await db.get(ActivityRow, aid)).state == "completed"

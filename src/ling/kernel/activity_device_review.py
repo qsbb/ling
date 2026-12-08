@@ -4,8 +4,8 @@ from datetime import datetime, timedelta
 from hashlib import sha256
 from secrets import token_urlsafe
 
-from ling.domains.activity.continuity import enqueue
 from ling.domains.activity.service import InvalidTransition
+from ling.kernel.activity_continuity import enqueue
 
 
 def pairing(device):

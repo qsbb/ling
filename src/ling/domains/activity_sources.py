@@ -3,8 +3,7 @@
 from sqlalchemy import select
 
 from ling.domains.intent.self_source import source_visibility
-from ling.domains.memory.experience import active_message
-from ling.infra.memory_privacy import open_purge_exists
+from ling.infra.memory_privacy import active_message, open_purge_exists
 from ling.infra.models import IntentRow, Message, Window
 
 
@@ -69,3 +68,11 @@ async def source_current(db, activity):
         if set(await db.scalars(stmt)) != ids:
             return False
     return True
+
+
+async def unbound(db, activity):
+    """Reads with no recipient must not turn a window-bound receipt into general self lore."""
+    if not activity.intent_id:
+        return True
+    intent = await db.get(IntentRow, activity.intent_id)
+    return bool(intent and intent.actor_id == activity.actor_id and not intent.subject_id and not intent.window_id)

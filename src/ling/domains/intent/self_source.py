@@ -43,8 +43,7 @@ async def source_visibility(
         if not original or original.actor_id != actor:
             return None
         if original.source_kind == "message":
-            from ling.domains.memory.experience import active_message
-            from ling.infra.memory_privacy import open_purge_exists
+            from ling.infra.memory_privacy import active_message, open_purge_exists
             from ling.infra.models import Message
             prefix, _, key = (original.source_ref or "").partition(":")
             if prefix not in {"message", "msg"} or not await session.scalar(

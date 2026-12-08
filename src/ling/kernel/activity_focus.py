@@ -7,8 +7,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.capabilities.tools import ToolRisk, ToolSpec
-from ling.domains.activity.provenance import source_current
 from ling.domains.activity.service import ActivityService
+from ling.domains.activity_sources import source_current
 from ling.infra.db import session_scope
 from ling.infra.models import ActivityRow, DesktopTaskRow, IntentRow, Message, Window, utcnow
 from ling.kernel.calendar_lineage import CalendarLineage

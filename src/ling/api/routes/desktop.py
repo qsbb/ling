@@ -34,13 +34,13 @@ from ling.contracts.desktop import (
     normalize_note,
 )
 from ling.contracts.v1 import ErrorCode
-from ling.domains.activity.continuity import may_claim_desktop
 from ling.domains.activity.service import ActivityService
 from ling.domains.desktop import service as tasks
 from ling.domains.desktop.service import QUEUE_TTL
 from ling.domains.memory.self_timeline import SelfTimelineService
 from ling.infra.models import ActivityRow, DesktopDeviceRow, DesktopTaskRow, utcnow
 from ling.infra.security import hash_token, new_token
+from ling.kernel.activity_continuity import may_claim_desktop
 
 router = APIRouter(prefix="/desktop", tags=["desktop"])
 LEASE_SECONDS = 20

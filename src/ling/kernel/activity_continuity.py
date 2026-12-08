@@ -159,6 +159,35 @@ async def move_notice(db, row, notice_id, *, now, due=None, cancel=False):
     return notice
 
 
+async def reassess(db, row, now):
+    """An explicit fresh decision is not a resume from obsolete evidence."""
+    from ling.domains.activity_sources import source_current
+
+    cp = dict(row.checkpoint)
+    if (
+        row.state != "paused"
+        or cp.get("outcome") != "source_changed"
+        or cp.get("await_device")
+        or cp.get("desktop_task_id")
+        or cp.get("device_readback")
+        or not await source_current(db, row)
+    ):
+        raise InvalidTransition("只有来源仍可用、未交给设备的失效断点可以重新查看")
+    intent = await db.get(IntentRow, row.intent_id)
+    if not intent or (intent.explicit_deadline and intent.expires_at and now >= intent.expires_at):
+        raise InvalidTransition("原约定已过期")
+    previous = cp.pop("observation", {}) or {}
+    cp.update(
+        last_checked={k: previous[k] for k in ("tool", "file", "sha256") if k in previous},
+        step=cp["step"] + 1,
+        resume_scheduled=True,
+        outcome="requested_fresh_observation",
+    )
+    cp.pop("not_before", None)
+    row.checkpoint = cp
+    enqueue(db, row, now)
+
+
 def ready(row, now):
     cp = row.checkpoint
     if cp.get("await_device") or (row.state == "paused" and not cp.get("resume_scheduled")):
@@ -171,8 +200,8 @@ async def reread(session, settings, row, search):
     """Only present a saved search or file as current after checking its real owner again."""
     proof = row.checkpoint.get("device_readback")
     if proof:
-        from ling.domains.activity.device_review import pairing
         from ling.infra.models import DesktopDeviceRow
+        from ling.kernel.activity_device_review import pairing
 
         device = await session.get(DesktopDeviceRow, row.actor_id, populate_existing=True)
         if not device or not device.token_hash or device.paused or proof["pair"] != pairing(device):
@@ -223,6 +252,6 @@ async def may_claim_desktop(db, task, now):
         return False
     if not ready(row, now):
         return False
-    from ling.domains.activity.provenance import source_current
+    from ling.domains.activity_sources import source_current
 
     return await source_current(db, row)

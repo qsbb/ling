@@ -25,9 +25,10 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import ColumnElement, and_, func, or_, select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ling.domains.activity.provenance import source_current
+from ling.domains.activity_sources import source_current, unbound
 from ling.domains.evidence import (
     activity_evidence_kind,
     activity_ids_of_experience,
@@ -117,7 +118,7 @@ class SelfTimelineService:
             return self._view(existing) if is_fact_eligible(existing) else None
 
         summary = self._summarize(row)
-        created = SelfExperienceRow(
+        values = dict(
             id=new_id("selfexp"),
             actor_id=self._actor_id,
             kind="activity",
@@ -132,9 +133,11 @@ class SelfTimelineService:
             visibility="public" if row.visibility == "public" else DEFAULT_VISIBILITY,
             occurred_at=row.ended_at or utcnow(),
         )
-        self._session.add(created)
-        await self._session.flush()
-        return self._view(created)
+        await self._session.execute(insert(SelfExperienceRow).values(**values).on_conflict_do_nothing(
+            index_elements=[SelfExperienceRow.dedupe_key],
+        ))
+        stored = await self._session.scalar(select(SelfExperienceRow).where(SelfExperienceRow.dedupe_key == key))
+        return self._view(stored) if stored and is_fact_eligible(stored) else None
 
     async def backfill(self, *, limit: int = 50) -> int:
         """补齐历史：把已完成、有事实级证据、但还没有经历的活动补上。
@@ -318,7 +321,7 @@ class SelfTimelineService:
             and experience.origin == activity.origin
             and experience.summary == self._summarize(activity)
         ]
-        candidates = [(e, a) for e, a in candidates if await source_current(self._session, a)]
+        candidates = [(e, a) for e, a in candidates if await unbound(self._session, a) and await source_current(self._session, a)]
         message_ids = {
             activity.id: {
                 value.removeprefix("message:") for value in activity.source_event_ids or []
@@ -374,7 +377,7 @@ class SelfTimelineService:
         ).order_by(ActivityRow.ended_at.desc()))
         accepted = []
         for row in rows:
-            if await source_current(self._session, row):
+            if await unbound(self._session, row) and await source_current(self._session, row):
                 accepted.append(row)
                 if len(accepted) >= limit:
                     break
