@@ -4780,6 +4780,13 @@ async def _advance_timeline_boundaries(
     return actions
 
 
+@handler("activity.notice.recognize")
+async def handle_activity_notice(payload: dict) -> None:
+    from ling.domains.activity.notices import recognize
+
+    await recognize(get_settings(), _MEMORY_ROUTER, **payload)
+
+
 @handler("activity.intent.consider")
 async def handle_activity_intent_consider(payload: dict) -> None:
     from ling.kernel.independent_activity import consider

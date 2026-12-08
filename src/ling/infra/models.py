@@ -2315,6 +2315,20 @@ class ActivityRow(Base, TimestampMixin):
     )
 
 
+class ActivityCompletionNotice(Base):
+    """她已在原会话答应，在这项活动完成后告诉对方。"""
+
+    __tablename__ = "activity_completion_notices"
+    __table_args__ = (UniqueConstraint("activity_id", "window_id", name="uq_activity_notice_recipient"),)
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    activity_id: Mapped[str] = mapped_column(ForeignKey("activities.id", ondelete="CASCADE"))
+    window_id: Mapped[str] = mapped_column(ForeignKey("windows.id", ondelete="CASCADE"))
+    message_id: Mapped[str] = mapped_column(ForeignKey("messages.id", ondelete="CASCADE"))
+    subject_id: Mapped[str] = mapped_column(String(64))
+    target_fingerprint: Mapped[str] = mapped_column(String(64))
+
+
 class GoalRow(Base, TimestampMixin):
     """角色目标（自己的长期项目/短期打算）。"""
 

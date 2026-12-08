@@ -997,6 +997,12 @@ async def dispatch_pending(
                 if await reserve(row):
                     await settle_blocked(row, _ShareBlocked(reason="原会话目标已不可用", terminal=True))
                 continue
+            if binding is not None:
+                if binding.target_window_id != target.id:
+                    continue
+                from ling.domains.proactive.binding import target_fingerprint
+
+                selected_target_fingerprint = target_fingerprint(target)
             if target.channel == "web":
                 bound_web_window, selected = target, None
             else:
