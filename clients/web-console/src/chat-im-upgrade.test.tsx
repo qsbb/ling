@@ -659,7 +659,7 @@ describe('Composer IM 升级与边界守卫', () => {
     const props = { busy: false, stopping: false, disabled: false, onSend: vi.fn(), onStop: vi.fn(), onAttached };
     const { rerender } = render(<Composer {...props} sessionId="a" />);
     const file = new File(['test'], '只属于A.png', { type: 'image/png' });
-    fireEvent.change(screen.getByLabelText('选择图片'), { target: { files: [file] } });
+    fireEvent.change(screen.getByLabelText('选择图片或视频'), { target: { files: [file] } });
     expect(typeof complete).toBe('function');
     rerender(<Composer {...props} sessionId="b" />);
     await act(async () => { complete(jsonResponse({ evidence_id: 'old-image', mime: 'image/png' })); });
