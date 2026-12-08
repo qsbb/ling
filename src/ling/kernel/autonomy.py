@@ -875,7 +875,7 @@ def make_situation_reader(
     actor_id: str,
     window_id: str,
     subject_id: str | None = None,
-    include_web_activity: bool = False,
+    include_activity: bool = False,
 ):
     """构造处境读取器：精力/倦怠 + 这个窗口的交互负担。
 
@@ -938,10 +938,10 @@ def make_situation_reader(
             except Exception as exc:  # noqa: BLE001 - 关系读不到不影响判断
                 logger.info("关系读取失败: %s", type(exc).__name__)
         activity_text = ""
-        if include_web_activity and subject_id:
-            from ling.kernel.activity_focus import web_clues
+        if include_activity:
+            from ling.kernel.activity_focus import conversation_clues
 
-            view = await web_clues(session, actor=actor_id, subject=subject_id, window_id=window_id)
+            view = await conversation_clues(session, actor=actor_id, subject=subject_id, window_id=window_id)
             if view:
                 activity_text = json.dumps(view.attention.render(), ensure_ascii=False)
         return Situation(

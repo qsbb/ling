@@ -1597,10 +1597,10 @@ class TurnCoordinator:
                     except Exception:  # noqa: BLE001 - plugin registration must not break a turn
                         logger.info("外部插件工具本轮不可用")
                 turn_tools = qq_browse.specs() if qq_browse is not None else ()
-                if window.channel == "web" and (foreground_id := compiled.meta.get("foreground_activity_id")):
-                    from ling.kernel.activity_focus import web_focus_tool
+                if foreground_id := compiled.meta.get("foreground_activity_id"):
+                    from ling.kernel.activity_focus import conversation_focus_tool
 
-                    turn_tools = (*turn_tools, web_focus_tool(
+                    turn_tools = (*turn_tools, conversation_focus_tool(
                         actor=window.actor_id, subject_id=subject_id, window_id=window.id, turn_id=turn_id,
                         current_id=str(foreground_id),
                     ))

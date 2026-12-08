@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.config import Settings
 from ling.domains.activity.service import ActivityService
+from ling.domains.desktop import local_workshop
 from ling.domains.desktop import service as desktop
 from ling.domains.intent.self_source import source_visibility
 from ling.domains.intent.service import IntentService
@@ -45,9 +46,15 @@ def action_formats(actions: list[str]) -> str:
     prompt = f"从{'、'.join(actions)}中只选一个动作。回复必须是一个 JSON 对象，写完该对象即结束。action 写选中的动作名。"
     if "search" in actions:
         prompt += '检索时填 query，格式示例：{"action":"search","query":"要查的关键词"}。'
+    if "save_work" in actions:
+        prompt += ("在服务器自己的作品区可以 save_work（format 为 md 或 py，text 是正文，"
+                   "每次存为新版本）、open_work 或 check_python（file 是自己的现有作品名）。"
+                   "检查只解析语法，不执行程序或测试。")
     goals = [name for name in actions if name in {"act", "reach_out"}]
     if goals:
         prompt += f"{' 或 '.join(goals)} 用 goal 填这一步的目的。"
+    if "share_link" in actions:
+        prompt += "分享链接时用 knowledge_id 填候选来源的 id，发送到原会话。"
     return prompt
 
 
@@ -231,14 +238,33 @@ async def step(
             and window.visibility == "subject_private"
             and row.visibility in {"window_private", "subject_private", "public"}
         )
+        desk = (row.visibility == "actor_private" and not intent.window_id and not intent.subject_id
+                and local_workshop.available(settings.data_dir, row.actor_id))
+        try:
+            files = local_workshop.inventory(settings.data_dir, row.actor_id) if desk else []
+        except (OSError, ValueError):
+            desk, files = False, []
         context = {
             "目的": row.checkpoint["goal"],
             "工具": ["search"]
+            + (["save_work", "open_work", "check_python"] if desk else [])
             + (["write"] if write else [])
             + (["reach_out"] if can_speak else []),
             "上一步真实结果": row.checkpoint.get("observation"),
+            **({"自己的作品": files} if desk else {}),
             **await own_clues(session, settings.actor_id),
         }
+        if can_speak:
+            from ling.kernel.im_share import observed_url
+
+            shares = []
+            for item in (row.checkpoint.get("observation") or {}).get("items", []):
+                kid = item["id"]
+                if await observed_url(session, actor=row.actor_id, target=window, source_ref=f"share_act:{row.id}:{kid}"):
+                    shares.append(kid)
+            if shares:
+                context["工具"].append("share_link")
+                context["可分享的公开来源"] = shares
     prompt = CHOOSE + action_formats([*context["工具"], "finish", "stop"])
     decision = await _decision(settings, router, prompt, context)
     now = clock()
@@ -280,6 +306,28 @@ async def step(
                     payload={"activity_id": row.id, "step": revision + 1},
                 )
             )
+        elif isinstance(action, str) and action in {"save_work", "open_work", "check_python"} and desk:
+            intent = await session.get(IntentRow, row.intent_id)
+            if (row.visibility != "actor_private" or not intent or intent.window_id or intent.subject_id
+                    or (action != "save_work" and decision.get("file") not in files)):
+                await svc.transition(row.id, "paused", checkpoint={**cp, "outcome": "work_unavailable"}, now=now)
+                return
+            try:
+                obs = local_workshop.perform(settings.data_dir, row.actor_id, row.id, revision, decision)
+            except (OSError, UnicodeError, ValueError):
+                # Never count an inaccessible/replaced file or mismatched readback as completion.
+                await svc.transition(row.id, "paused", checkpoint={**cp, "outcome": "work_unavailable"}, now=now)
+                return
+            if obs == cp.get("observation"):
+                await svc.transition(row.id, "paused", checkpoint={**cp, "outcome": "no_new_observation"}, now=now)
+                return
+            cp.update(step=revision + 1, observation=obs)
+            await svc.save_checkpoint(row.id, cp)
+            await svc.observe(row.id, receipt_ref=f"work:{row.id}:{revision}:{obs['sha256']}", at=now,
+                              focus="自己的作品区", step=obs["summary"], last_operation=obs["summary"],
+                              stopping_place=obs["file"], waiting_environment=False, resume_point=obs["file"])
+            session.add(OutboxEvent(id=f"step_{row.id}_{revision + 1}", topic=STEP, available_at=now,
+                                    payload={"activity_id": row.id, "step": revision + 1}))
         elif action == "write" and grant_id:
             fresh = await _usable_write(session, settings.actor_id, now)
             if fresh and str(fresh[1].request_id) == grant_id:
@@ -300,6 +348,19 @@ async def step(
             await svc.transition(
                 row.id, "failed", checkpoint={**cp, "outcome": "desktop_unavailable"}, now=now
             )
+        elif (action == "share_link" and can_speak and isinstance(decision.get("knowledge_id"), str)
+              and decision["knowledge_id"] in context.get("可分享的公开来源", [])):
+            from ling.kernel.im_share import choose
+
+            intent = await session.get(IntentRow, row.intent_id)
+            window = await session.get(Window, intent.window_id, populate_existing=True)
+            if window is None or window.actor_id != row.actor_id or window.subject_id != intent.subject_id:
+                await svc.transition(row.id, "cancelled", checkpoint={**cp, "outcome": "source_unavailable"}, now=now)
+                return
+            state, iid = await choose(session, actor=row.actor_id, target=window,
+                                      ref=f"share_act:{row.id}:{decision['knowledge_id']}",
+                                      key=f"{row.id}:{revision}", may_send=True, origin="model_inference")
+            await svc.transition(row.id, "paused", checkpoint={**cp, "outcome": state, "share_intent_id": iid}, now=now)
         elif (
             action == "reach_out"
             and can_speak
@@ -338,7 +399,8 @@ async def step(
                 row.id,
                 "completed",
                 evidence_kind="observed",
-                completion_evidence=f"本地资料检索返回 {len(obs['items'])} 条",
+                completion_evidence=(obs["summary"] if obs.get("tool") == "workshop"
+                                     else f"本地资料检索返回 {len(obs['items'])} 条"),
                 checkpoint={**cp, "outcome": "finished"},
                 now=now,
             )

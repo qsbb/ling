@@ -99,9 +99,17 @@ async def handoff_due(
                 )
             if ref is None and item.subject_id:
                 svc = ProactivityService(session, actor_id=actor_id)
+                is_link = item.source_kind == "event" and (item.source_ref or "").startswith(("share_msg:", "share_act:"))
+                link = None
+                if is_link:
+                    from ling.kernel.im_share import share_text
+
+                    link = await share_text(session, actor=actor_id, item=item)
+                    if not link:
+                        reason = reason or "source_unavailable"
                 opp = await svc.propose(
                     subject_id=item.subject_id,
-                    kind="reach_out",
+                    kind="public_link" if is_link else "reach_out",
                     reason=item.goal,
                     source_event_id=key,
                     dedupe_key=key,
@@ -109,7 +117,7 @@ async def handoff_due(
                     visibility=item.visibility,
                     not_before=item.not_before,
                     best_until=item.expires_at,
-                    target_window_id=item.window_id,
+                    target_window_id=item.window_id, draft_text=link if not reason else None,
                 )
                 assert opp is not None
                 if reason:
@@ -205,6 +213,12 @@ async def speech_source_available(session: AsyncSession, row: ProactiveOpportuni
     intent = await session.get(IntentRow, row.source_event_id.removeprefix("intent:"))
     if not intent or intent.actor_id != row.actor_id:
         return False
+    if row.kind == "public_link":
+        from ling.kernel.im_share import share_text
+
+        link = await share_text(session, actor=row.actor_id, item=intent)
+        return bool(link and link == row.draft_text and intent.window_id == row.target_window_id
+                    and intent.subject_id == row.subject_id and row.output_modality == "text")
     if intent.source_kind == "activity" and (intent.source_ref or "").startswith("notice:"):
         from ling.domains.activity.notices import available
         from ling.infra.models import ActivityCompletionNotice

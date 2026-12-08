@@ -147,6 +147,49 @@ def _platform_sender(request: Request, window: Window) -> tuple[ChannelConnector
     return connector, None
 
 
+class PlatformShareBody(BaseModel):
+    client_message_id: IdStr
+    source_window_id: IdStr
+    source_message_id: IdStr
+    format: Literal["original", "public_link"]
+    knowledge_id: IdStr | None = None
+
+
+@router.post("/sessions/{session_id}/share")
+async def share_from_window(
+    session_id: str, body: PlatformShareBody, request: Request, auth: CurrentAuth,
+    conversation: ConversationDep, settings: SettingsDep,
+) -> dict[str, str]:
+    """Save a selected source or hand its public URL to the speech delivery lane."""
+    from ling.contracts.v1 import Modality
+    from ling.kernel.im_share import choose
+
+    if auth.user.role != "owner":
+        raise LingError(ErrorCode.forbidden, "需要所有者权限", status_code=403)
+    source = await conversation.get_window(body.source_window_id, subject_id=auth.user.subject_id)
+    target = await conversation.get_window(session_id, subject_id=auth.user.subject_id)
+    message = await conversation.session.get(Message, body.source_message_id)
+    if (not message or message.window_id != source.id or source.actor_id != settings.actor_id
+            or target.actor_id != settings.actor_id or source.archived or message.retracted_at
+            or message.recalled_at or message.memory_hidden_at or message.state != "completed"):
+        raise not_found("找不到这条来源消息")
+    ref = f"share_msg:{message.id}:{body.knowledge_id}" if body.format == "public_link" and body.knowledge_id else (
+        f"keep:{message.id}:{target.id}"
+    )
+    usable = target.channel == "web" and not target.archived
+    if target.channel != "web":
+        connector, _ = _platform_sender(request, target)
+        caps = connector.capabilities() if connector is not None else None
+        usable = bool(caps and caps.supports_proactive and Modality.text in caps.modalities)
+    try:
+        state, intent_id = await choose(conversation.session, actor=settings.actor_id, target=target,
+                                        ref=ref, key=body.client_message_id, may_send=usable,
+                                        origin="user_statement")
+    except ValueError as exc:
+        raise LingError(ErrorCode.conflict, str(exc), status_code=409) from exc
+    return {"state": state, "intent_id": intent_id}
+
+
 class PlatformSendBody(BaseModel):
     client_message_id: IdStr
     text: str = Field(default="", max_length=8000)

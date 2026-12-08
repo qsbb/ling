@@ -2904,6 +2904,7 @@ class InboundBridge:
             # 而那批消息可能来自陌生人——把"对主人的熟悉度"当成"对说话人
             # 的熟悉度"是错误归属。
             subject_id=None if is_group else subject_id,
+            include_activity=True,
         )
         if attention_note:
             base_reader = situation_reader

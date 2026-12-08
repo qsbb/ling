@@ -1518,10 +1518,10 @@ class ContextCompiler:
         # Keep the witnessed foreground separate from the simulated self-state lane.
         if snapshot.mode.value != "sealed":
             from ling.infra.models import Window as FocusWindow
-            from ling.kernel.activity_focus import current_view
+            from ling.kernel.activity_focus import conversation_surface, current_view
 
             focus_window = await self._session.get(FocusWindow, window_id)
-            if focus_window is not None and focus_window.channel == "web":
+            if focus_window is not None and conversation_surface(focus_window):
                 foreground = await current_view(self._session, actor=self._actor_id, window=focus_window)
                 if foreground is not None:
                     import json as focus_json

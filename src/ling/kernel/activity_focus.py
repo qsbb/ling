@@ -55,14 +55,25 @@ async def current_view(session: AsyncSession, *, actor: str, window: Window | No
     return None
 
 
-async def web_clues(session, *, actor: str, subject: str, window_id: str):
+def conversation_surface(window: Window) -> bool:
+    if window.channel == "web":
+        return True
+    from ling.domains.conversation.service import split_window_ref
+
+    address = split_window_ref(window.platform_reference)
+    return bool(window.trusted_instance_key and address and not window.historical_parent_id
+                and not window.onebot_receive_only and not window.contact_unavailable
+                and window.channel in {"onebot", "qqbot", "wechat"})
+
+
+async def conversation_clues(session, *, actor: str, subject: str | None, window_id: str):
     from ling.kernel.audience import AudienceSnapshot
 
     window = await session.get(Window, window_id)
-    if (window is None or window.actor_id != actor or window.subject_id != subject or window.archived
-            or window.channel != "web"):
+    if (window is None or window.actor_id != actor or window.archived or not conversation_surface(window)
+            or (window.visibility != "group_scope" and window.subject_id != subject)):
         return None
-    snapshot = await AudienceSnapshot.freeze(session, subject_id=subject, window_id=window_id,
+    snapshot = await AudienceSnapshot.freeze(session, subject_id=window.subject_id, window_id=window_id,
                                               window_visibility=window.visibility)
     if snapshot.mode.value == "sealed":
         return None
@@ -87,7 +98,7 @@ async def own_clues(session, actor: str) -> dict:
     return {"眼前": current.attention.render() if current else "不确定", "手上未完": unfinished}
 
 
-def web_focus_tool(*, actor: str, subject_id: str, window_id: str, turn_id: str, current_id: str):
+def conversation_focus_tool(*, actor: str, subject_id: str, window_id: str, turn_id: str, current_id: str):
     spec = ToolSpec(
         "focus_conversation", "1", "把注意力从手头的活动切到当前对话，并留下原来的恢复点。"
         "只看一眼或顺手回话也可以继续原来的事。",
@@ -100,16 +111,17 @@ def web_focus_tool(*, actor: str, subject_id: str, window_id: str, turn_id: str,
             raise ValueError("不需要指定会话")
         async with session_scope() as session:
             window = await session.get(Window, window_id)
-            if not window or window.actor_id != actor or window.subject_id != subject_id or window.archived:
+            if not window or window.actor_id != actor or (window.visibility != "group_scope" and window.subject_id != subject_id) or window.archived:
                 return "当前对话已变化"
-            view = await web_clues(session, actor=actor, subject=subject_id, window_id=window_id)
+            view = await conversation_clues(session, actor=actor, subject=subject_id, window_id=window_id)
             msg = await session.scalar(select(Message.id).where(
                 Message.window_id == window_id, Message.turn_id == turn_id, Message.role == "user",
+                Message.retracted_at.is_(None), Message.recalled_at.is_(None), Message.memory_hidden_at.is_(None),
             ).limit(1))
             if not msg or not view or view.activity_id != current_id:
                 return "原活动已不在前台"
             switched = await ActivityService(session, actor_id=actor).switch_to_conversation(
-                window_id=window_id, expected_activity_id=current_id, receipt_ref=f"web_turn:{turn_id}", at=utcnow(),
+                window_id=window_id, expected_activity_id=current_id, receipt_ref=f"{window.channel}_turn:{turn_id}", at=utcnow(),
             )
             return json.dumps({"切到本对话": switched, "打开的消息": msg if switched else None}, ensure_ascii=False)
 
