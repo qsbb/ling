@@ -233,6 +233,12 @@ async def step(
         write = await _usable_write(session, settings.actor_id, now)
         grant_id = str(write[1].request_id) if write else None
         intent = await session.get(IntentRow, row.intent_id)
+        if intent is None:
+            # Same missing-source outcome as usable_source if the intent disappeared since review.
+            await ActivityService(session, actor_id=settings.actor_id).transition(
+                row.id, "cancelled", checkpoint={**row.checkpoint, "outcome": "expired"}, now=now
+            )
+            return
         window = await session.get(Window, intent.window_id) if intent.window_id else None
         can_speak = bool(
             window
@@ -272,7 +278,7 @@ async def step(
         }
         if proof := row.checkpoint.get("device_readback"):
             context["已核对的设备副本"] = {k: proof[k] for k in ("device", "file", "at")}
-        if can_speak:
+        if can_speak and window is not None:
             from ling.kernel.im_share import observed_url
 
             shares = []
@@ -384,8 +390,9 @@ async def step(
             from ling.kernel.im_share import choose
 
             intent = await session.get(IntentRow, row.intent_id)
-            window = await session.get(Window, intent.window_id, populate_existing=True)
-            if window is None or window.actor_id != row.actor_id or window.subject_id != intent.subject_id:
+            window = (await session.get(Window, intent.window_id, populate_existing=True)
+                      if intent is not None and intent.window_id else None)
+            if intent is None or window is None or window.actor_id != row.actor_id or window.subject_id != intent.subject_id:
                 await svc.transition(row.id, "cancelled", checkpoint={**cp, "outcome": "source_unavailable"}, now=now)
                 return
             state, iid = await choose(session, actor=row.actor_id, target=window,

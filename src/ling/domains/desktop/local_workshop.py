@@ -126,7 +126,10 @@ def perform(root: Path, actor: str, activity: str, revision: int, choice: dict) 
                 raise ValueError("已有版本与本次内容不一致，没有覆盖")
             summary = "已保存作品新版本并逐字读回"
         else:
-            file = choice.get("file")
+            requested = choice.get("file")
+            if not isinstance(requested, str):
+                raise ValueError("不在专属作品区内")
+            file = requested
             actual = _read(folder, file)
             summary = "已打开专属作品"
         result = {
