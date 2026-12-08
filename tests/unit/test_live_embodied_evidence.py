@@ -101,3 +101,43 @@ def test_partial_stage_playback_is_not_a_completed_public_reply():
     before = run.runtime.copy()
     settle_speech(run, speech_id="sp", state="completed", played_ms=100)
     assert run.runtime == before
+
+
+def test_identical_named_viewers_can_be_chosen_from_one_batch_without_mixing_receipts():
+    from ling.kernel.live.events import CustomEvent
+    from ling.kernel.live.room import receive_event, settle_speech
+    from ling.kernel.live.speech import select_public_reply
+
+    now = datetime.now(UTC)
+    run = SimpleNamespace(
+        id="run",
+        room_id="r",
+        state="live",
+        created_at=now,
+        deadline_at=now + timedelta(minutes=2),
+        runtime={"mode": "broadcast", "topic": ""},
+    )
+    for account in ["one", "two"]:
+        event = CustomEvent(
+            event_id="e" + account,
+            kind="comment",
+            room_id="r",
+            session_id="run",
+            occurred_at=now,
+            text="你好",
+            sender={"id": account, "name": "同名"},
+        )
+        assert receive_event(run, event, now=now) == "accepted"
+    jobs = []
+    store = SimpleNamespace(add=jobs.append)
+    next_speech(store, run, now=now)
+    offer = run.runtime["speech"]
+    assert len(jobs) == 1 and len(offer["visible_comments"]) == 2 and run.runtime["queue"] == []
+    text, target = select_public_reply('{"reply_to":2,"text":"你好呀"}', offer)
+    assert (text, target["account_ref"]) == ("你好呀", "one")
+    assert select_public_reply('{"reply_to":"同名","text":"错了"}', offer)[0] == ""
+    offer.update(phase="sent", comment=target, text=text)
+    settle_speech(run, speech_id=offer["id"], state="completed", played_ms=500)
+    assert set(run.runtime["interacted"]) == {"one"}
+    next_speech(store, run, now=now + timedelta(minutes=1))
+    assert len(jobs) == 1

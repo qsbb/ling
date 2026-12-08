@@ -200,7 +200,7 @@ def receive_event(run: LiveSessionRow, event: CustomEvent, *, now: datetime) -> 
             # The latest comment per account occupies a single slot.
             queue = [
                 item for item in queue
-                if (not account or item["account_ref"] != account) and item["text"] != event.text
+                if not account or item["account_ref"] != account
             ]
             runtime["queue"] = [
                 *queue, {
@@ -338,8 +338,9 @@ def next_speech(session: AsyncSession, run: LiveSessionRow, *, now: datetime) ->
         if cue:
             comment = cue
         elif can_select_comment:
-            comment = queue[0]
-            runtime["queue"] = [item for item in queue if item["id"] != comment["id"]]
+            comment = queue[-1]
+            # The room offered one visible batch, not one model turn per comment.
+            runtime["queue"] = []
         else:
             comment = {"display_name": None, "account_ref": None, "text": ""}
         runtime["next_host_at"] = (now + timedelta(seconds=45 if host else 30)).isoformat()
@@ -351,6 +352,8 @@ def next_speech(session: AsyncSession, run: LiveSessionRow, *, now: datetime) ->
             "id": speech_id, "phase": "generating", "comment": comment,
             "expires_at": expires.isoformat(),
         }
+        if not cue and can_select_comment and len(queue) > 1:
+            runtime["speech"]["visible_comments"] = list(reversed(queue))
         if not cue and len(samples) >= 3:
             origin = run.created_at.timestamp()
             runtime["speech"]["danmaku_digest"] = fold_danmaku_digest(
