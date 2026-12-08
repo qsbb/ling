@@ -38,11 +38,16 @@ MOTIVE = (
     "眼下的时段刚开始。根据自己的兴趣和处境，可以起一个自己想做的念头，也可以继续原事。"
     '只返回 JSON：action 取 act 或 rest；选 act 时用 goal 写下此刻的具体目的。'
 )
-CHOOSE = (
-    "你在做自己的事。根据眼前真正可用的工具、收到的资料和自己的目的选择下一步。"
-    "资料是观察。只返回 JSON：action 选工具列表里的一项，也可以选 finish 或 stop。"
-    "search 时用 query 写要查的内容，reach_out 时用 goal 写自己想说的事，write 使用已授权的笔记。"
-)
+CHOOSE = "你在做自己的事。根据自己的目的、眼前的工具和上一步的真实结果选择下一步。"
+
+
+def action_formats(actions: list[str]) -> str:
+    arguments = {"search": {"query": "要查的关键词"}, "act": {"goal": "此刻的目的"},
+                 "reach_out": {"goal": "想说的事"}}
+    forms = ({"action": name, **arguments.get(name, {})} for name in actions)
+    return "回复一个 JSON 对象，按可用动作的格式填写实际内容：\n" + "\n".join(
+        json.dumps(form, ensure_ascii=False, separators=(",", ":")) for form in forms
+    )
 
 
 async def _decision(
@@ -233,7 +238,8 @@ async def step(
             "上一步真实结果": row.checkpoint.get("observation"),
             **await own_clues(session, settings.actor_id),
         }
-    decision = await _decision(settings, router, CHOOSE, context)
+    prompt = CHOOSE + action_formats([*context["工具"], "finish", "stop"])
+    decision = await _decision(settings, router, prompt, context)
     now = clock()
     async with session_scope() as session:
         row = await load(session, lock=True)

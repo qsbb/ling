@@ -14,14 +14,11 @@ from ling.domains.intent.service import IntentService
 from ling.infra.db import session_scope
 from ling.infra.models import OutboxEvent
 from ling.kernel.activity_focus import own_clues
-from ling.kernel.independent_activity import CONSIDER, _decision, search_observation
+from ling.kernel.independent_activity import CONSIDER, _decision, action_formats, search_observation
 from ling.models.router import ModelRouter
 
 AUTONOMY_TOPIC = CONSIDER
-_PROMPT = (
-    "按你的人设、眼下的情况和真实可做的事，选这一步。只返回一个 JSON 对象。"
-    "action 用列出的名称。search 用 query 写查询内容，act 用 goal 写下此刻的目的。"
-)
+_PROMPT = "按你的人设、眼下的情况和真实可做的事，选这一步。"
 
 
 async def offer_activity(
@@ -77,7 +74,7 @@ async def decide_activity(
                         "write": "在这台电脑写入已授权的笔记"}
         data = {"当前时段": leaf.title if leaf else "无当前时段", "工具": operations,
                 "能力说明": {key: descriptions[key] for key in operations}, **await own_clues(session, actor)}
-    decision = await _decision(settings, router, _PROMPT, data)
+    decision = await _decision(settings, router, _PROMPT + action_formats(operations), data)
     async with session_scope() as session:
         fetched = await snapshot(session)
         if fetched is None:
