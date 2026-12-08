@@ -42,12 +42,13 @@ CHOOSE = "你在做自己的事。根据自己的目的、眼前的工具和上�
 
 
 def action_formats(actions: list[str]) -> str:
-    arguments = {"search": {"query": "要查的关键词"}, "act": {"goal": "此刻的目的"},
-                 "reach_out": {"goal": "想说的事"}}
-    forms = ({"action": name, **arguments.get(name, {})} for name in actions)
-    return "回复一个 JSON 对象，按可用动作的格式填写实际内容：\n" + "\n".join(
-        json.dumps(form, ensure_ascii=False, separators=(",", ":")) for form in forms
-    )
+    prompt = f"从{'、'.join(actions)}中只选一个动作。回复必须是一个 JSON 对象，写完该对象即结束。action 写选中的动作名。"
+    if "search" in actions:
+        prompt += '检索时填 query，格式示例：{"action":"search","query":"要查的关键词"}。'
+    goals = [name for name in actions if name in {"act", "reach_out"}]
+    if goals:
+        prompt += f"{' 或 '.join(goals)} 用 goal 填这一步的目的。"
+    return prompt
 
 
 async def _decision(
