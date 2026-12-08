@@ -55,6 +55,20 @@ async def current_view(session: AsyncSession, *, actor: str, window: Window | No
     return None
 
 
+async def web_clues(session, *, actor: str, subject: str, window_id: str):
+    from ling.kernel.audience import AudienceSnapshot
+
+    window = await session.get(Window, window_id)
+    if (window is None or window.actor_id != actor or window.subject_id != subject or window.archived
+            or window.channel != "web"):
+        return None
+    snapshot = await AudienceSnapshot.freeze(session, subject_id=subject, window_id=window_id,
+                                              window_visibility=window.visibility)
+    if snapshot.mode.value == "sealed":
+        return None
+    return await current_view(session, actor=actor, window=window)
+
+
 async def own_clues(session, actor: str) -> dict:
     svc = ActivityService(session, actor_id=actor)
     current = await current_view(session, actor=actor)
@@ -88,7 +102,7 @@ def web_focus_tool(*, actor: str, subject_id: str, window_id: str, turn_id: str,
             window = await session.get(Window, window_id)
             if not window or window.actor_id != actor or window.subject_id != subject_id or window.archived:
                 return "当前对话已变化"
-            view = await current_view(session, actor=actor, window=window)
+            view = await web_clues(session, actor=actor, subject=subject_id, window_id=window_id)
             msg = await session.scalar(select(Message.id).where(
                 Message.window_id == window_id, Message.turn_id == turn_id, Message.role == "user",
             ).limit(1))

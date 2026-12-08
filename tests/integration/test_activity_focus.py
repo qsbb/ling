@@ -1,10 +1,12 @@
 """Foreground ownership, witnessed context and the stage-one activity entry."""
+import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from ling.domains.activity.service import ActivityService
 from ling.infra.db import session_scope
+from tests.integration.test_tools_turn_wiring import endpoint as endpoint
 
 pytestmark = pytest.mark.w0_web
 NOW = datetime(2026, 6, 8, 10, tzinfo=UTC)
@@ -74,3 +76,26 @@ async def test_own_private_clues_stay_on_personal_lane(logged_in):
                 assert visible.activity_id == item.activity_id
             else:
                 assert visible is None
+
+
+@pytest.mark.parametrize("visibility", ["actor_private", "public"])
+async def test_web_decides_whether_to_reply_with_visible_focus(logged_in, endpoint, visibility):
+    from tests.integration.test_tools_turn_wiring import _bind_model, _draft, _publish
+    from tests.integration.test_w0_web import _new_session, _send
+
+    await _bind_model(logged_in, enabled=False)
+    await _publish(logged_in, await _draft(logged_in, {"dialogue": {"private_may_stay_silent": True}}))
+    window = await _new_session(logged_in.client, "聊天")
+    async with session_scope() as session:
+        svc = ActivityService(session, actor_id=logged_in.settings.actor_id)
+        item = await svc.propose(kind="editor", origin="tool_receipt", visibility=visibility)
+        await svc.transition(item.activity_id, "running", now=NOW)
+        await svc.observe(item.activity_id, receipt_ref="editor:cursor", at=NOW, foreground=True,
+                          step="写到红砖窗台", resume_point="继续画第八块砖")
+    endpoint.script.append(({"content": json.dumps({"respond": False, "reason": "先忙", "length": "brief"})}, "stop"))
+    await _send(logged_in.client, window, "有空聊两句吗？")
+    request, = endpoint.requests
+    body = " ".join(str(x.get("content", "")) for x in request["messages"])
+    assert "respond" in body
+    assert ("写到红砖窗台" in body) == (visibility == "public")
+    assert ("继续画第八块砖" in body) == (visibility == "public")
