@@ -1,6 +1,7 @@
 {
   "createSession": {
     "body": {
+      "actor_avatar_url": "null",
       "actor_id": "string",
       "archived": "boolean",
       "avatar_url": "null",
@@ -37,6 +38,7 @@
   },
   "createSession/unnamed": {
     "body": {
+      "actor_avatar_url": "null",
       "actor_id": "string",
       "archived": "boolean",
       "avatar_url": "null",
@@ -75,6 +77,7 @@
     "body": {
       "sessions": [
         {
+          "actor_avatar_url": "null",
           "actor_id": "string",
           "archived": "boolean",
           "avatar_url": "null",
@@ -115,6 +118,7 @@
     "body": {
       "sessions": [
         {
+          "actor_avatar_url": "null",
           "actor_id": "string",
           "archived": "boolean",
           "avatar_url": "null",
@@ -377,6 +381,7 @@
   },
   "pinSession": {
     "body": {
+      "actor_avatar_url": "null",
       "actor_id": "string",
       "archived": "boolean",
       "avatar_url": "null",
@@ -413,6 +418,7 @@
   },
   "renameSession": {
     "body": {
+      "actor_avatar_url": "null",
       "actor_id": "string",
       "archived": "boolean",
       "avatar_url": "null",

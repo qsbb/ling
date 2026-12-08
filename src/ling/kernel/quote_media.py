@@ -111,6 +111,19 @@ async def prepare_media_quote(
     )
 
 
+async def current_media_source(session, window, message_id, origin: ContentOrigin) -> bool:
+    if window.visibility != "subject_private":
+        return await current_worker_source(session, window, message_id)
+    # Private messages do not have group-recovery receipts. Verify this message's own
+    # account/peer/namespace proof instead, even when the connector also hosts bound groups.
+    from ling.kernel.qq_viewport import QQViewport
+
+    if not origin.receiver_account_ref or window.platform_reference != origin.window_ref:
+        return False
+    view = QQViewport(window.id, window.actor_id, origin.connector_instance, origin.receiver_account_ref)
+    return await view.source(session, message_id) is not None
+
+
 async def read_target_media(
     session: AsyncSession, *, reference: ReplyReference, window: Window, actor_id: str,
     origin: ContentOrigin, connector: object, router: object | None = None, config_reader=None,
@@ -139,8 +152,8 @@ async def read_target_media(
         matches = getattr(connector, "recovery_header_matches", None)
         if callable(matches) and not matches(receiver):
             return False
-        if not await _visible(session, message_id, window) or not await current_worker_source(
-            session, window, message_id
+        if not await _visible(session, message_id, window) or not await current_media_source(
+            session, window, message_id, origin
         ):
             return False
         m = await conv.quoted_message(window.id, reference.platform_id)
@@ -331,6 +344,8 @@ async def read_target_media(
                         except LookupError:
                             return blank
                         prepared = _excerpt(prepared, "视觉模型的推断：", result, budget)
+                    elif explicit_open:
+                        prepared = replace(prepared, read_state="vision_unavailable")
         except (TimeoutError, MediaDescribeError, SpeechError, ChannelError):
             prepared = replace(prepared, read_state="failed", excerpt="", total_chars=None)
 

@@ -104,6 +104,7 @@ export interface MessageListProps {
   onStop: () => void;
   onOpenSettings: () => void;
   variant?: DialogueVariant;
+  actorAvatarUrl?: string | null;
   /**
    * 「她这次看到了什么」入口是否可见：只有 owner 能看（后端对其他人 404）。
    * 默认关，既有页面与测试不受影响。
@@ -978,6 +979,7 @@ export function MessageList({
   onStop,
   onOpenSettings,
   variant = 'web',
+  actorAvatarUrl,
   promptEnabled = false,
   canViewVoiceTranscript = false,
   promptOpenKey = null,
@@ -1005,6 +1007,11 @@ export function MessageList({
 }: MessageListProps) {
   const liveTurnId = live?.turnId ?? null;
   const actorName = usePersonaName();
+  const actorAvatar = (
+    <div className="message__avatar message__avatar--self" role="img" aria-label={actorName} title={actorName}>
+      <PlatformAvatar url={actorAvatarUrl} fallback={avatarInitial(actorName)} />
+    </div>
+  );
   const rows = buildDialogueRows(messages, variant);
   const [pinStates, setPinStates] = useState<Record<string, PinStatus>>({});
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -1470,9 +1477,7 @@ export function MessageList({
                   这样键盘/读屏的阅读顺序不因左右对调而颠倒。
                 */}
                 {row.own ? (
-                  <div className="message__avatar" role="img" aria-label={actorName} title={actorName}>
-                    <span />
-                  </div>
+                  actorAvatar
                 ) : (
                   <span
                     className="message__avatar message__avatar--member"
@@ -1864,9 +1869,7 @@ export function MessageList({
 
         {showGeneratingRow && activeTurn ? (
           <li className="message message--actor message--own message--generating" data-role="actor">
-            <div className="message__avatar" role="img" aria-label={actorName} title={actorName}>
-              <span className="message__avatar-pulse" />
-            </div>
+            {actorAvatar}
             <div className="message__body">
               <div className="message__bubble message__bubble--streaming">
                 <span className="message__typing" aria-label="服务端仍在生成">

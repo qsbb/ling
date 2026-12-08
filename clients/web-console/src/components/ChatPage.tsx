@@ -861,6 +861,7 @@ export function ChatPage({
             ) : (
               <MessageList
                 messages={chat.messages}
+                actorAvatarUrl={platform ? session?.actor_avatar_url : null}
                 receiveOnly={Boolean(session?.receive_only)}
                 activeTurn={chat.activeTurn}
                 live={chat.live}

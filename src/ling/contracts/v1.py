@@ -878,6 +878,7 @@ class SessionRecord(StrictModel):
     # 平台侧对端 id：群聊是群号、私聊是对方 QQ 号；web 窗口为 ``null``。
     peer_id: str | None = None
     avatar_url: str | None = None
+    actor_avatar_url: str | None = None  # 本窗口已确认的本方平台账号头像，与对端无关
     group_reply_max_parts: int | None = None
     # 是否已置顶。**列表排序的第一关键字**：置顶的永远在最前。
     #

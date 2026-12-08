@@ -2247,7 +2247,7 @@ class TurnCoordinator:
                     # 正文非空时：观察已经写进证据，下一轮上下文会自动带上
                     # （context.py 的描述块），**不再额外发一条消息**。
 
-                if direct_inbound_debug and qq_browse is None and not (stopped or token.stopped or error or worldbook_private):
+                if direct_inbound_debug and (qq_browse is None or qq_browse.private_chat) and not (stopped or token.stopped or error or worldbook_private):
                     from ling.kernel.autonomy import is_explicit_silence
 
                     requested_delay = defer_intent is not None and not delivered.strip()
@@ -2260,14 +2260,14 @@ class TurnCoordinator:
                         )
                         stopped = token.stopped
 
-                if direct_inbound_debug and qq_browse is None:
+                if direct_inbound_debug and (qq_browse is None or qq_browse.private_chat):
                     from ling.kernel.autonomy import strip_silence_marker
 
                     delivered = strip_silence_marker(strip_defer_markers(delivered))
 
                 await self._finalize(
                     derive_input_facts=not quoted_external_content and not focus_only and not worldbook_private
-                    and qq_browse is None,
+                    and (qq_browse is None or (qq_browse.private_chat and not qq_browse.opened)),
                     worldbook_private=worldbook_private,
                     conversation=conversation,
                     persona_id=persona_id,
@@ -3975,7 +3975,7 @@ class TurnCoordinator:
                 if name_counts[spec.tool_id] == 1 and registry.spec(spec.tool_id) is None:
                     registry.register(spec, handler)
                     external_tool_ids.add(spec.tool_id)
-        if not explicit_request and audience is not None and audience.is_group and turn_tool_defs:
+        if not explicit_request and audience is not None and turn_tool_defs:
             assert registry is not None
             registry = registry.fork()
             for spec, handler in turn_tool_defs:
