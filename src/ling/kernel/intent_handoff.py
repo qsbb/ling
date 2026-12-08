@@ -205,6 +205,13 @@ async def speech_source_available(session: AsyncSession, row: ProactiveOpportuni
     intent = await session.get(IntentRow, row.source_event_id.removeprefix("intent:"))
     if not intent or intent.actor_id != row.actor_id:
         return False
+    if intent.source_kind == "activity" and (intent.source_ref or "").startswith("notice:"):
+        from ling.domains.activity.notices import available
+        from ling.infra.models import ActivityCompletionNotice
+
+        notice = await session.get(ActivityCompletionNotice, intent.source_ref.removeprefix("notice:"))
+        return await available(session, notice=notice, actor=row.actor_id,
+                               window_id=row.target_window_id, subject_id=row.subject_id)
     if intent.source_kind == "activity" and (intent.source_ref or "").startswith("activity:"):
         activity = await session.get(ActivityRow, intent.source_ref.removeprefix("activity:"))
         if not activity or activity.actor_id != row.actor_id or not activity.intent_id:

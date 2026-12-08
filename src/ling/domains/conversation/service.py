@@ -2166,11 +2166,15 @@ class ConversationService:
         turn = await self._session.get(Turn, turn_id, populate_existing=True)
         if turn is None or turn.window_id != window_id or turn.state != TurnState.completed.value:
             return
-        await self._session.execute(update(Message).where(
+        confirmed = await self._session.scalars(update(Message).where(
             Message.window_id == window_id, Message.turn_id == turn_id,
             Message.role == "actor", Message.attempt == turn.attempt,
             Message.state == TurnState.completed.value, Message.delivery_confirmed_at.is_(None),
-        ).values(delivery_confirmed_at=utcnow()))
+        ).values(delivery_confirmed_at=utcnow()).returning(Message.id))
+        from ling.domains.activity.notices import offer
+
+        for message_id in confirmed:
+            await offer(self._session, actor=self._actor_id, message_id=message_id)
 
     async def append_confirmed_focus_part(
         self,
