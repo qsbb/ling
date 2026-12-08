@@ -2340,6 +2340,9 @@ class ActivityCompletionNotice(Base):
     message_id: Mapped[str] = mapped_column(ForeignKey("messages.id", ondelete="CASCADE"))
     subject_id: Mapped[str] = mapped_column(String(64))
     target_fingerprint: Mapped[str] = mapped_column(String(64))
+    not_before: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    amended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class GoalRow(Base, TimestampMixin):
@@ -2829,6 +2832,8 @@ class IntentRow(Base, TimestampMixin):
     # 产生时的窗口：决定可见性上限，不能用来跨窗口
     window_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
+    # The default TTL bounds the wait for a handoff; an explicit deadline also bounds the work.
+    explicit_deadline: Mapped[bool] = mapped_column(Boolean, server_default=sa.true())
     # reply | note | act | reach_out
     kind: Mapped[str] = mapped_column(String(24), default="reach_out", server_default="reach_out")
     # 想达成什么（不是最终文案）

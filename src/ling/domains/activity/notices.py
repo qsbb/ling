@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+
 from sqlalchemy import and_, or_, select
 from sqlalchemy.dialects.postgresql import insert
 
+from ling.domains.activity.provenance import source_current
+from ling.domains.activity.service import InvalidTransition
 from ling.domains.conversation.service import completed_actor_message
 from ling.domains.evidence import EvidenceKind, activity_evidence_kind
 from ling.domains.intent.self_source import source_visibility
@@ -105,6 +109,8 @@ async def _candidates(db, actor, window, ids, *, lock=False):
         query = query.with_for_update(of=ActivityRow)
     found = {}
     for activity, intent in await db.execute(query):
+        if not await source_current(db, activity):
+            continue
         if intent.source_kind == "self" and not await source_visibility(
             db,
             actor=actor,
@@ -140,7 +146,18 @@ async def recognize(settings, router, *, message_id, activity_ids, recipient):
             "已送达的发言": message.text,
             "活动": [{"id": k, "目标": v} for k, (_, v) in candidates.items()],
         }
-    verdict = await _decision(settings, router, QUESTION, data)
+        existing = {n.id: n.activity_id for n in await db.scalars(select(Notice).where(
+            Notice.activity_id.in_(candidates), Notice.window_id == window.id, Notice.subject_id == window.subject_id,
+            Notice.target_fingerprint == recipient, Notice.cancelled_at.is_(None),
+        )) if await _source(db, message_id=n.message_id, actor=actor)}
+        prompt = QUESTION
+        if existing:
+            data["本会话已有完成通知"] = existing
+            data["发言送达时间"] = message.delivery_confirmed_at.isoformat()
+            prompt += ('仅当这条已送达发言本身明确取消或改期已有通知时，另填 changes 数组：'
+                       '每项用 notice_id 和 cancel:true 或 not_before（带时区的 ISO 时间）；'
+                       '没有明确变更就留空。改变通知不改变工作。')
+    verdict = await _decision(settings, router, prompt, data)
     if not isinstance(verdict.get("activity_ids"), list):
         raise RuntimeError("活动承诺识别未返回选择")
     selected = sorted(
@@ -158,7 +175,35 @@ async def recognize(settings, router, *, message_id, activity_ids, recipient):
             .on_conflict_do_nothing(index_elements=[IdempotencyKey.scope, IdempotencyKey.key])
             .returning(IdempotencyKey.id)
         )
-        if not won or not selected:
+        if not won:
+            return
+        changes = verdict.get("changes")
+        if isinstance(changes, list) and existing:
+            from ling.domains.activity.continuity import move_notice
+            for change in changes:
+                if not isinstance(change, dict) or not isinstance(nid := change.get("notice_id"), str) or nid not in existing:
+                    continue
+                # Only the exact prior promise, in its still-active original audience.
+                approved = await _candidates(db, actor, window, [existing[nid]], lock=True)
+                if existing[nid] not in approved:
+                    continue
+                n = await db.get(Notice, nid, with_for_update=True)
+                if (not n or n.window_id != window.id or n.target_fingerprint != recipient
+                        or not await _source(db, message_id=n.message_id, actor=actor)):
+                    continue
+                cancel = change.get("cancel") is True
+                try:
+                    due = datetime.fromisoformat(change["not_before"]) if "not_before" in change else None
+                    if cancel == (due is not None) or (due and (due.tzinfo is None or due <= message.delivery_confirmed_at)):
+                        continue
+                    # A retried, older recognition cannot supersede a later delivered amendment.
+                    if n.amended_at and n.amended_at >= message.delivery_confirmed_at:
+                        continue
+                    await move_notice(db, approved[existing[nid]][0], nid, now=message.delivery_confirmed_at,
+                                      due=due, cancel=cancel)
+                except (InvalidTransition, TypeError, ValueError):
+                    continue
+        if not selected:
             return
         rows = await _candidates(db, actor, window, selected, lock=True)
         for row, _ in rows.values():
@@ -186,7 +231,7 @@ def _observed(row):
 
 
 async def available(db, *, notice, actor, window_id, subject_id):
-    if not notice or (notice.window_id, notice.subject_id) != (window_id, subject_id):
+    if not notice or notice.cancelled_at or (notice.window_id, notice.subject_id) != (window_id, subject_id):
         return False
     source = await _source(db, message_id=notice.message_id, actor=actor)
     if not source or (source[1].id, source[1].subject_id) != (window_id, subject_id):
@@ -214,6 +259,7 @@ async def on_completion(db, row):
             kind="reach_out",
             source_kind="activity",
             source_ref=f"notice:{notice.id}",
+            not_before=notice.not_before,
             subject_id=notice.subject_id,
             window_id=notice.window_id,
             visibility="window_private",

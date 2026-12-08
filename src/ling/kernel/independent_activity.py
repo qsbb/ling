@@ -11,10 +11,10 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.config import Settings
-from ling.domains.activity.service import ActivityService
+from ling.domains.activity import continuity
+from ling.domains.activity.service import ActivityService, InvalidTransition
 from ling.domains.desktop import local_workshop
 from ling.domains.desktop import service as desktop
-from ling.domains.intent.self_source import source_visibility
 from ling.domains.intent.service import IntentService
 from ling.domains.knowledge.service import KnowledgeService
 from ling.infra.db import session_scope
@@ -129,6 +129,7 @@ async def consider(
         if (
             not segment
             or segment.actor_id != settings.actor_id
+            or segment.status in {"cancelled", "superseded"}
             or not (segment.start_at <= now < segment.end_at)
         ):
             return
@@ -146,6 +147,9 @@ async def consider(
     if choice.get("action") != "act" or not isinstance(goal, str) or not goal.strip():
         return
     async with session_scope() as session:
+        from ling.domains.intent.self_source import source_visibility
+        if not await source_visibility(session, actor=settings.actor_id, ref=ref, window_id=None, subject_id=None, kind="act"):
+            return
         await IntentService(session, actor_id=settings.actor_id).propose(
             source_kind="self",
             source_ref=ref,
@@ -195,7 +199,8 @@ async def step(
             not row
             or row.actor_id != settings.actor_id
             or not row.intent_id
-            or row.state not in {"proposed", "running"}
+            or row.state not in {"proposed", "running", "paused"}
+            or not continuity.ready(row, now)
             or row.checkpoint.get("step") != revision
             or row.checkpoint.get("desktop_task_id")
         ):
@@ -204,27 +209,24 @@ async def step(
 
     async def usable_source(session, row, now):
         intent = await session.get(IntentRow, row.intent_id)
-        if not intent or (intent.expires_at and intent.expires_at <= now):
+        if not intent or (intent.explicit_deadline and intent.expires_at and intent.expires_at <= now):
             return "expired"
-        if intent.source_kind == "self" and not await source_visibility(
-            session,
-            actor=row.actor_id,
-            ref=intent.source_ref,
-            window_id=intent.window_id,
-            subject_id=intent.subject_id,
-            kind="act",
-        ):
+        from ling.domains.activity.provenance import source_current
+        if not await source_current(session, row):
             return "source_unavailable"
         return None
 
     async with session_scope() as session:
-        row = await load(session)
+        await desktop.lock_device(session, settings.actor_id)
+        row = await load(session, lock=True)
         if row is None:
             return
         if reason := await usable_source(session, row, now):
             await ActivityService(session, actor_id=settings.actor_id).transition(
-                row.id, "cancelled", checkpoint={"outcome": reason}, now=now
+                row.id, "cancelled", checkpoint={**row.checkpoint, "outcome": reason}, now=now
             )
+            return
+        if not await continuity.review(session, settings, row, search_observation, now):
             return
         write = await _usable_write(session, settings.actor_id, now)
         grant_id = str(write[1].request_id) if write else None
@@ -254,6 +256,8 @@ async def step(
             **({"自己的作品": files} if desk else {}),
             **await own_clues(session, settings.actor_id),
         }
+        if proof := row.checkpoint.get("device_readback"):
+            context["已核对的设备副本"] = {k: proof[k] for k in ("device", "file", "at")}
         if can_speak:
             from ling.kernel.im_share import observed_url
 
@@ -265,21 +269,34 @@ async def step(
             if shares:
                 context["工具"].append("share_link")
                 context["可分享的公开来源"] = shares
-    prompt = CHOOSE + action_formats([*context["工具"], "finish", "stop"])
+    prompt = CHOOSE + action_formats([*context["工具"], "postpone", "finish", "stop"])
+    prompt += f" 现在是 {now.isoformat()}。想在另一时间再继续时选 postpone，not_before 填带时区的未来 ISO 日期时间。"
     decision = await _decision(settings, router, prompt, context)
     now = clock()
     async with session_scope() as session:
+        await desktop.lock_device(session, settings.actor_id)
         row = await load(session, lock=True)
         if row is None:
             return
         svc = ActivityService(session, actor_id=settings.actor_id)
-        if row.state == "proposed":
+        if not await continuity.review(session, settings, row, search_observation, now):
+            return
+        if row.state in {"proposed", "paused"}:
             await svc.transition(row.id, "running", now=now)
         cp = dict(row.checkpoint)
         if reason := await usable_source(session, row, now):
-            await svc.transition(row.id, "cancelled", checkpoint={"outcome": reason}, now=now)
+            await svc.transition(row.id, "cancelled", checkpoint={**row.checkpoint, "outcome": reason}, now=now)
             return
         action = decision.get("action")
+        if action == "postpone":
+            try:
+                due = datetime.fromisoformat(decision.get("not_before", ""))
+                if due.tzinfo is None or due <= now:
+                    raise ValueError
+                await continuity.move_work(session, row, now=now, due=due)
+            except (ValueError, TypeError, InvalidTransition):
+                await svc.transition(row.id, "paused", checkpoint={**cp, "outcome": "invalid_schedule"}, now=now)
+            return
         if (
             action == "search"
             and isinstance(decision.get("query"), str)

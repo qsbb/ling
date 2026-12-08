@@ -236,6 +236,8 @@ class ActivityService:
                 "计划不等于完成，不能仅凭自称就标记做完"
             )
         kind = self._resolve_evidence_kind(row, evidence_kind) if completion_evidence else None
+        if row.origin == "simulated" and kind in (EvidenceKind.observed, EvidenceKind.user_confirmed):
+            raise InvalidTransition("模拟活动只能记录模拟结果；现实回执应登记在其实际执行的活动上")
         if kind is EvidenceKind.simulated_outcome and (
             to_state != "completed" or row.origin != "simulated" or row.started_at is None
         ):

@@ -1,0 +1,202 @@
+"""A scheduled decision reopens its actual source; a clock is not a completion receipt."""
+
+from datetime import UTC, datetime, timedelta
+
+from sqlalchemy import select
+
+from ling import worker
+from ling.domains.intent.service import IntentService
+from ling.infra.db import session_scope
+from ling.infra.models import ActivityRow
+
+
+async def new_activity(env):
+    async with session_scope() as db:
+        item = await IntentService(db, actor_id=env.settings.actor_id).propose(
+            kind="act",
+            goal="明天继续查资料",
+            source_kind="event",
+            source_ref="continuity-test",
+            visibility="actor_private",
+        )
+    await worker.handle_intent_tick({})
+    async with session_scope() as db:
+        return await db.scalar(
+            select(ActivityRow.id).where(ActivityRow.intent_id == item.intent_id)
+        )
+
+
+async def test_moved_work_ignores_old_revision_then_can_cancel(logged_in):
+    aid = await new_activity(logged_in)
+    url = f"/v1/activity/{aid}/schedule"
+    due = datetime.now(UTC) + timedelta(days=3)
+    changed = await logged_in.client.patch(url, json={"not_before": due.isoformat()})
+    assert changed.status_code == 200, changed.text
+    assert changed.json()["step"] == 1
+    for revision in (0, 1):
+        await worker.handle_activity_intent_step({"activity_id": aid, "step": revision})
+    async with session_scope() as db:
+        row = await db.get(ActivityRow, aid)
+        assert row.state == "proposed" and not row.completion_evidence
+    cancelled = await logged_in.client.patch(url, json={"cancel": True})
+    assert cancelled.status_code == 200, cancelled.text
+    assert cancelled.json()["state"] == "cancelled"
+
+
+async def test_simulated_progress_has_its_own_recall_not_a_real_receipt(logged_in):
+    import pytest
+
+    from ling.domains.activity.service import ActivityService, InvalidTransition
+    from ling.domains.memory.self_timeline import SelfTimelineService
+    from ling.kernel.self_view import SelfViewBuilder
+
+    actor = logged_in.settings.actor_id
+    async with session_scope() as db:
+        svc = ActivityService(db, actor_id=actor)
+        activity = await svc.propose(
+            kind="shopping", origin="simulated", visibility="actor_private"
+        )
+        await svc.transition(activity.activity_id, "running")
+        with pytest.raises(InvalidTransition):
+            await svc.transition(
+                activity.activity_id,
+                "completed",
+                evidence_kind="observed",
+                completion_evidence="付款",
+            )
+        await svc.transition(
+            activity.activity_id,
+            "completed",
+            evidence_kind="simulated_outcome",
+            completion_evidence="模拟逛书店",
+        )
+        mem = SelfTimelineService(db, actor_id=actor)
+        assert await mem.record_completed_activity(activity.activity_id) is None
+        projected = await SelfViewBuilder(
+            db, actor_id=actor, subject_id=logged_in.subject_id, window_id="win"
+        ).build()
+        assert any(
+            f.source == "simulated_activity" and "模拟逛书店" in f.text for f in projected.fragments
+        )
+        assert "self_timeline" not in projected.sources()
+
+
+async def test_repair_must_reread_selected_copy_before_continuing(logged_in, monkeypatch, tmp_path):
+    from connectors.desktop.checkpoint import verify_copy
+
+    from ling.infra.db import dispose_engine, init_engine
+    from ling.kernel import independent_activity as lane
+    from tests.integration.test_desktop_tasks import PATH, POLL, _client, _pair
+
+    settings = logged_in.settings
+    desk = settings.data_dir / "actor-workspaces" / settings.actor_id
+    desk.mkdir(parents=True, exist_ok=True)
+    aid = await new_activity(logged_in)
+    calls = []
+
+    async def choose(_s, _r, _p, context):
+        calls.append(context)
+        return (
+            {"action": "finish"}
+            if context["上一步真实结果"]
+            else {"action": "save_work", "format": "md", "text": "已保存的稿子"}
+        )
+
+    monkeypatch.setattr(lane, "_decision", choose)
+    await lane.step(settings, None, activity_id=aid, revision=0, clock=lambda: datetime.now(UTC))
+    async with session_scope() as db:
+        obs = (await db.get(ActivityRow, aid)).checkpoint["observation"]
+    other_file = tmp_path / obs["file"]
+    other_file.write_text("同名但已改过的稿子")
+    owner = logged_in.client
+    token = await _pair(owner)
+    async with _client(logged_in, token) as device:
+        await device.post(POLL, json={"ready": True})
+        await owner.put(f"{PATH}/control", json={"paused": False})
+        assert not await verify_copy(device, aid, other_file)
+        await dispose_engine()
+        init_engine(settings)
+        await lane.step(
+            settings, None, activity_id=aid, revision=1, clock=lambda: datetime.now(UTC)
+        )
+        assert len(calls) == 1
+        other_file.write_text("已保存的稿子")
+        assert await verify_copy(device, aid, other_file)
+    async with session_scope() as db:
+        row = await db.get(ActivityRow, aid)
+        revision = row.checkpoint["step"]
+    await lane.step(
+        settings, None, activity_id=aid, revision=revision, clock=lambda: datetime.now(UTC)
+    )
+    assert calls[-1]["已核对的设备副本"]["file"] == other_file.name
+    async with session_scope() as db:
+        row = await db.get(ActivityRow, aid)
+        assert row.state == "completed"
+    assert list(desk.iterdir()) == [desk / obs["file"]]
+    assert other_file.read_text() == "已保存的稿子"
+
+
+async def test_derived_memory_only_in_originating_dm_and_revocation_wins(logged_in, monkeypatch):
+    from ling.domains.knowledge.service import KnowledgeService
+    from ling.domains.memory.self_timeline import SelfTimelineService
+    from ling.infra.models import Message
+    from ling.kernel import independent_activity as lane
+    from ling.kernel.self_view import SelfViewBuilder
+    from tests.integration.test_w0_web import _new_session, _send
+
+    person, actor = logged_in.subject_id, logged_in.settings.actor_id
+    window = await _new_session(logged_in.client, "原会话")
+    other = await _new_session(logged_in.client, "另一个会话")
+    await _send(logged_in.client, window, "查了之后记一下这事")
+    async with session_scope() as db:
+        mid = await db.scalar(
+            select(Message.id).where(Message.window_id == window, Message.role == "user")
+        )
+        await KnowledgeService(db).add(
+            topic="水彩",
+            claim="湿画法",
+            visibility="public",
+            source_url="https://example.org/paint",
+        )
+        intent = await IntentService(db, actor_id=actor).propose(
+            kind="act",
+            goal="查水彩",
+            source_kind="message",
+            source_ref=f"msg:{mid}",
+            window_id=window,
+            subject_id=person,
+            visibility="window_private",
+        )
+    await worker.handle_intent_tick({})
+    async with session_scope() as db:
+        aid = await db.scalar(
+            select(ActivityRow.id).where(ActivityRow.intent_id == intent.intent_id)
+        )
+
+    async def choose(_s, _r, _p, ctx):
+        return (
+            {"action": "finish"} if ctx["上一步真实结果"] else {"action": "search", "query": "水彩"}
+        )
+
+    monkeypatch.setattr(lane, "_decision", choose)
+    for revision in (0, 1):
+        await lane.step(
+            logged_in.settings,
+            None,
+            activity_id=aid,
+            revision=revision,
+            clock=lambda: datetime.now(UTC),
+        )
+    async with session_scope() as db:
+        timeline = SelfTimelineService(db, actor_id=actor)
+        assert await timeline.record_completed_activity(aid)
+        for win, visible in ((window, True), (other, False)):
+            ctx = await SelfViewBuilder(
+                db, actor_id=actor, subject_id=person, window_id=win
+            ).build()
+            assert ("self_timeline" in ctx.sources()) == visible
+        (await db.get(Message, mid)).retracted_at = datetime.now(UTC)
+        await db.flush()
+        assert not await timeline.recent()
+        ctx = await SelfViewBuilder(db, actor_id=actor, subject_id=person, window_id=window).build()
+        assert "self_timeline" not in ctx.sources()

@@ -8,27 +8,35 @@ import getpass
 import logging
 import os
 import sys
+from pathlib import Path
 
 import httpx
 
 from connectors.desktop.companion import DesktopCompanion
 
 
-async def _run(url: httpx.URL, token: str) -> None:
-    from connectors.desktop.windows import WindowsNotepad
+async def _run(url: httpx.URL, token: str, review: list[str] | None = None) -> None:
 
     async with httpx.AsyncClient(
         base_url=url, headers={"Authorization": f"Bearer {token}"},
         follow_redirects=False, trust_env=False,
     ) as http:
+        if review:
+            from connectors.desktop.checkpoint import verify_copy
+            if not await verify_copy(http, review[0], Path(review[1])):
+                raise ValueError("所选作品与断点不符")
+            print("已在这台设备核对相同版本；没有改写文件。")
+            return
+        from connectors.desktop.windows import WindowsNotepad
         await DesktopCompanion(http, WindowsNotepad()).run()
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Ling 的 Windows 记事本伴生端")
     parser.add_argument("--url", required=True, help="Ling API 地址，如 https://ling.example")
+    parser.add_argument("--verify-copy", nargs=2, metavar=("ACTIVITY", "LOCAL_FILE"), help="只读核对另一台设备的作品断点")
     args = parser.parse_args()
-    if sys.platform != "win32":
+    if sys.platform != "win32" and not args.verify_copy:
         parser.error("请在已登录的 Windows 桌面中启动伴生端")
     try:
         url = httpx.URL(args.url)
@@ -46,7 +54,7 @@ def main() -> int:
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger(__name__).info("正在连接 Ling，按 Ctrl+C 可退出")
     try:
-        asyncio.run(_run(url, token))
+        asyncio.run(_run(url, token, args.verify_copy))
     except KeyboardInterrupt:
         return 0
     except httpx.HTTPStatusError as exc:

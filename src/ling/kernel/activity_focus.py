@@ -7,6 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.capabilities.tools import ToolRisk, ToolSpec
+from ling.domains.activity.provenance import source_current
 from ling.domains.activity.service import ActivityService
 from ling.infra.db import session_scope
 from ling.infra.models import ActivityRow, DesktopTaskRow, IntentRow, Message, Window, utcnow
@@ -14,6 +15,8 @@ from ling.kernel.calendar_lineage import CalendarLineage
 
 
 async def _visible(session, row, window):
+    if not await source_current(session, row):
+        return False
     if await session.scalar(select(DesktopTaskRow.id).where(
         DesktopTaskRow.actor_id == row.actor_id, DesktopTaskRow.activity_id == row.id,
         DesktopTaskRow.state.in_(("failed", "interrupted", "cancelled")),

@@ -34,6 +34,7 @@ from ling.contracts.desktop import (
     normalize_note,
 )
 from ling.contracts.v1 import ErrorCode
+from ling.domains.activity.continuity import may_claim_desktop
 from ling.domains.activity.service import ActivityService
 from ling.domains.desktop import service as tasks
 from ling.domains.desktop.service import QUEUE_TTL
@@ -308,7 +309,8 @@ async def poll_desktop(
         tasks.finish(task, "interrupted", "desktop_unavailable", now)
         await _record_activity_step(session, task, now)
         device.paused = True
-    elif task is not None and task.state == "queued" and not device.paused:
+    elif (task is not None and task.state == "queued" and not device.paused
+          and await may_claim_desktop(session, task, now)):
         token = new_token()
         task.state = "running"
         task.started_at = now

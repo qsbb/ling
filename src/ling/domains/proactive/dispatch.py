@@ -856,6 +856,7 @@ async def dispatch_pending(
                     ProactiveOpportunity.actor_id == actor_id,
                     ProactiveOpportunity.state.in_(("candidate", "bound_candidate")),
                     ProactiveOpportunity.draft_text.is_not(None),
+                    (ProactiveOpportunity.not_before.is_(None) | (ProactiveOpportunity.not_before <= moment)),
                     ProactiveOpportunity.expires_at > moment,  # type: ignore[arg-type]
                 )
                 .order_by(ProactiveOpportunity.created_at)
@@ -871,6 +872,8 @@ async def dispatch_pending(
 
     async def continuity_gate(row: ProactiveOpportunity, target: Window | None) -> None:
         checked = now or utcnow()
+        if row.not_before and row.not_before > checked:
+            raise _ShareBlocked(reason="通知已改期")
         if row.target_window_id is not None:
             from ling.settings.user_preferences import load_user_timezone
 
