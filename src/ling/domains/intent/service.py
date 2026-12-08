@@ -7,20 +7,7 @@
 
 没有这一层，她每轮都从零开始想，记不住自己刚才决定"稍后再说"。
 
-## 三条硬规则
-
-1. **没有来源的意图不许产生。** `source_ref` 必须有具体引用
-   （`msg:xxx` / `activity:xxx` / `commit:xxx`）。
-   "凭空想打个招呼"正是路线图明确排除的假自主——它没有来源，所以进不来。
-2. **念头不是承诺。** 到期没做只是 `expired`，不补发、不道歉。
-   这和 `agenda_plans`（承诺）是两回事。
-3. **同一件事只产生一条。** `dedupe_key` 唯一，反复想不会堆出十条。
-
-## 与 proactive 的关系
-
-到期的意图**不直接发消息**，而是变成一条 `ProactiveOpportunity`，
-继续过 `ProactivityService.gate()` 那套硬门（勿扰/日限额/渠道能力）。
-影子模式仍然有效——意图到期只是"更想说了"，不是"绕过硬门"。
+到期后由 intent.tick 唯一分流；意向只记录交接，执行结果归接手方。
 """
 
 from __future__ import annotations
@@ -105,6 +92,16 @@ class IntentService:
         if not goal.strip():
             raise IntentError("意图必须有目标（goal）")
 
+        if source_kind == "self":
+            from ling.domains.intent.self_source import source_visibility
+
+            bound = await source_visibility(self._session, actor=self._actor_id, ref=source_ref,
+                                            window_id=window_id, subject_id=subject_id, kind=kind)
+            if bound is None:
+                raise IntentError("自己的念头缺少当前可用的来源")
+            if bound != "public":
+                visibility = bound if visibility != "actor_private" else visibility
+
         key = dedupe_key or f"{source_kind}:{source_ref}:{kind}"
         existing = (
             await self._session.execute(
@@ -159,46 +156,18 @@ class IntentService:
         )
         return [_view(row) for row in rows]
 
-    async def expire_overdue(self, *, now: datetime | None = None) -> int:
-        """把过期未兑现的念头标记为 expired。返回条数。
+    async def claim_handoffs(self, *, now: datetime, limit: int = 20) -> list[IntentView]:
+        rows = await self._session.scalars(select(IntentRow).where(
+            IntentRow.actor_id == self._actor_id, IntentRow.state == STATE_OPEN,
+            (IntentRow.not_before <= now) | (IntentRow.expires_at <= now),
+        ).order_by(IntentRow.not_before, IntentRow.id).limit(limit).with_for_update(skip_locked=True))
+        return [_view(row) for row in rows]
 
-        **不补发**：过期的念头过期就是过期了。补发等于"攒了一批打扰
-        一起丢出去"，比不发更糟。
-        """
-        moment = now or utcnow()
-        rows = (
-            (
-                await self._session.execute(
-                    select(IntentRow).where(
-                        IntentRow.actor_id == self._actor_id,
-                        IntentRow.state == STATE_OPEN,
-                        IntentRow.expires_at <= moment,
-                    )
-                )
-            )
-            .scalars()
-            .all()
-        )
-        for row in rows:
-            row.state = STATE_EXPIRED
-            row.updated_at = moment
-        if rows:
-            await self._session.flush()
-        return len(rows)
-
-    async def mark(self, intent_id: str, state: str, *, reason: str | None = None) -> None:
-        """推进念头状态。``consumed`` 表示已经变成过一次主动机会。"""
-        if state not in (STATE_CONSUMED, STATE_DROPPED, STATE_EXPIRED):
-            raise IntentError(f"未知目标状态: {state}")
+    async def handed_off(self, intent_id: str, owner_ref: str) -> None:
         row = await self._session.get(IntentRow, intent_id)
-        if row is None or row.actor_id != self._actor_id:
-            return
-        row.state = state
-        if reason:
-            # 追加而不是覆盖——原有的 rationale 是"为什么想到"，
-            # 这里是"后来怎么处理的"，两者都值得留。
-            row.rationale = f"{row.rationale or ''}\n[{state}] {reason}".strip()
-        row.updated_at = utcnow()
+        if row is None or row.actor_id != self._actor_id or row.state != STATE_OPEN:
+            raise IntentError("意向已不在待交接状态")
+        row.state, row.handoff_ref = "handed_off", owner_ref
         await self._session.flush()
 
 

@@ -1,0 +1,204 @@
+"""Route a locked intent. No model/network calls inside the handoff transaction."""
+
+from __future__ import annotations
+
+from datetime import datetime
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ling.domains.activity.service import ActivityService
+from ling.domains.deferred import service as deferred
+from ling.domains.intent.self_source import source_visibility
+from ling.domains.intent.service import IntentService, IntentView
+from ling.domains.proactive.service import ProactivityService
+from ling.domains.proactive.sources import REASON_INTENT_DUE
+from ling.infra.models import (
+    ActivityRow,
+    ActorIntentNote,
+    DeferredReply,
+    IntentRow,
+    Message,
+    OutboxEvent,
+    ProactiveOpportunity,
+    Window,
+)
+from ling.kernel.onebot_deferred import current_onebot_target
+
+
+async def handoff_due(
+    session: AsyncSession, *, actor_id: str, now: datetime, limit: int = 20
+) -> None:
+    intents = IntentService(session, actor_id=actor_id)
+    for item in await intents.claim_handoffs(now=now, limit=limit):
+        expired = bool(item.expires_at and item.expires_at <= now)
+        unavailable = item.source_kind == "self" and not await source_visibility(
+            session,
+            actor=actor_id,
+            ref=item.source_ref or "",
+            window_id=item.window_id,
+            subject_id=item.subject_id,
+            kind=item.kind,
+        )
+        reason = "expired" if expired else "source_unavailable" if unavailable else None
+        if item.kind == "act":
+            ref = await ActivityService(session, actor_id=actor_id).accept_intent(
+                item, now=now, reason=reason
+            )
+        elif item.kind == "note":
+            note = ActorIntentNote(
+                intent_id=item.intent_id,
+                actor_id=actor_id,
+                text="" if reason else item.goal,
+                visibility=item.visibility,
+                window_id=item.window_id,
+                subject_id=item.subject_id,
+                source_ref=item.source_ref or "",
+                state=reason or "saved",
+            )
+            session.add(note)
+            ref = f"note:{item.intent_id}"
+        elif item.kind == "reply":
+            ref = None if reason else await _reply(session, actor_id, item, now)
+        else:
+            key = f"intent:{item.intent_id}"
+            # Include legacy collector registrations during an in-place upgrade.
+            prior = await session.scalar(
+                select(ProactiveOpportunity)
+                .where(
+                    ProactiveOpportunity.actor_id == actor_id,
+                    ProactiveOpportunity.source_event_id == key,
+                )
+                .order_by(ProactiveOpportunity.created_at)
+                .limit(1)
+            )
+            ref = f"opportunity:{prior.id}" if prior else None
+            if prior and reason and prior.state in {"candidate", "bound_candidate"}:
+                await ProactivityService(session, actor_id=actor_id).mark(
+                    prior.id, state="expired" if expired else "rejected", reason=reason
+                )
+            if ref is None and item.subject_id:
+                svc = ProactivityService(session, actor_id=actor_id)
+                opp = await svc.propose(
+                    subject_id=item.subject_id,
+                    kind="reach_out",
+                    reason=item.goal,
+                    source_event_id=key,
+                    dedupe_key=key,
+                    reason_code=REASON_INTENT_DUE,
+                    visibility=item.visibility,
+                    not_before=item.not_before,
+                    best_until=item.expires_at,
+                    target_window_id=item.window_id,
+                )
+                assert opp is not None
+                if reason:
+                    await svc.mark(
+                        opp.opportunity_id,
+                        state="expired" if expired else "rejected",
+                        reason=reason,
+                    )
+                ref = f"opportunity:{opp.opportunity_id}"
+        if ref is None:
+            # An undeliverable speech intent has no valid conversation/subject to register in.
+            # Leave the receiving lane's terminal receipt without inventing a target.
+            event = OutboxEvent(
+                id=f"decline_{item.intent_id}",
+                topic=f"speech.{item.kind}.declined",
+                state="done",
+                processed_at=now,
+                payload={
+                    "intent_id": item.intent_id,
+                    "reason": reason or "no_original_target",
+                },
+            )
+            session.add(event)
+            ref = f"speech_receipt:{event.id}"
+        await session.flush()
+        await intents.handed_off(item.intent_id, ref)
+
+
+async def _reply(session: AsyncSession, actor: str, item: IntentView, now: datetime) -> str | None:
+    if not item.window_id or not item.subject_id or item.source_kind != "message":
+        return None
+    window = await session.get(Window, item.window_id)
+    ref = (item.source_ref or "").removeprefix("message:").removeprefix("msg:")
+    source = await session.get(Message, ref)
+    if (
+        not window
+        or window.actor_id != actor
+        or window.archived
+        or window.subject_id != item.subject_id
+        or not source
+        or source.window_id != window.id
+        or source.role != "user"
+        or not source.turn_id
+        or source.sender_subject_id not in {None, item.subject_id}
+        or source.state != "completed"
+        or source.retracted_at
+        or source.recalled_at
+        or source.memory_hidden_at
+    ):
+        return None
+    target = None
+    if window.channel not in deferred.SUPPORTED_CHANNELS:
+        target = await current_onebot_target(
+            session, window_id=window.id, subject_id=item.subject_id
+        )
+        if target is None:
+            return None
+    row = await deferred.schedule(
+        session,
+        actor_id=actor,
+        window_id=window.id,
+        subject_id=item.subject_id,
+        source_turn_id=source.turn_id,
+        source_message_id=source.id,
+        input_sequence=source.sequence,
+        applied_delay_ms=0,
+        requested_delay_ms=0,
+        clamped=False,
+        now=now,
+        delivery_target=target,
+    )
+    if row is None:
+        row = await session.get(
+            DeferredReply, deferred.defer_reply_id_for(source.turn_id), with_for_update=True
+        )
+        if (
+            not row
+            or row.actor_id != actor
+            or row.window_id != window.id
+            or row.source_message_id != source.id
+            or row.intent_id not in {None, item.intent_id}
+        ):
+            return None
+    row.intent_id = item.intent_id
+    return f"deferred_reply:{row.id}"
+
+
+async def speech_source_available(session: AsyncSession, row: ProactiveOpportunity) -> bool:
+    if row.reason_code != REASON_INTENT_DUE or not (row.source_event_id or "").startswith(
+        "intent:"
+    ):
+        return True
+    intent = await session.get(IntentRow, row.source_event_id.removeprefix("intent:"))
+    if not intent or intent.actor_id != row.actor_id:
+        return False
+    if intent.source_kind == "activity" and (intent.source_ref or "").startswith("activity:"):
+        activity = await session.get(ActivityRow, intent.source_ref.removeprefix("activity:"))
+        if not activity or activity.actor_id != row.actor_id or not activity.intent_id:
+            return False
+        intent = await session.get(IntentRow, activity.intent_id)
+        if not intent or intent.actor_id != row.actor_id:
+            return False
+    return intent.source_kind != "self" or bool(
+        await source_visibility(
+            session,
+            actor=row.actor_id,
+            ref=intent.source_ref or "",
+            window_id=row.target_window_id,
+            subject_id=row.subject_id,
+            kind="reach_out",
+        )
+    )

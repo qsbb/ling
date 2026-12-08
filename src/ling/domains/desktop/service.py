@@ -83,7 +83,7 @@ async def revoke_grant(
 
 async def queue_granted_write(
     session: AsyncSession, device: DesktopDeviceRow, grant: DesktopActivityGrant, *,
-    now: datetime, segment_id: str, segment_end: datetime,
+    now: datetime, segment_id: str | None, segment_end: datetime,
 ) -> None:
     if await active_task(session, device, now) is not None or device.paused or not ready(device, now):
         grant.decision = "unavailable"
