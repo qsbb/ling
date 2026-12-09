@@ -23,6 +23,7 @@ from ling.api.deps import ConfigDep, CurrentAuth, DbSession, SettingsDep
 from ling.api.error_handlers import PublicValidationError
 from ling.api.errors import LingError
 from ling.api.guards import OwnerWrite, OwnerWriteAction, SameOriginWrite
+from ling.api.routes import activity_continuity
 from ling.audit import audit_event
 from ling.config import Settings
 from ling.contracts.v1 import (
@@ -71,6 +72,7 @@ if TYPE_CHECKING:  # 仅为类型标注：core 在端点内按需导入，避免
     from ling.infra.models import Subject
 
 router = APIRouter(tags=["manage"])
+router.include_router(activity_continuity.router)
 
 
 def _actor_id(settings: SettingsDep) -> str:
@@ -892,6 +894,7 @@ async def list_activity(auth: CurrentAuth, session: DbSession, settings: Setting
     return {
         "current": _activity_dict(current) if current else None,
         "history": [_activity_dict(a) for a in history],
+        "can_manage": auth.user.role == "owner",
         "note": "模拟活动不是现实人体经历；完成必须有证据",
     }
 
@@ -912,6 +915,9 @@ async def transition_activity(
 ) -> dict:
     service = ActivityService(session, actor_id=_actor_id(settings))
     try:
+        current = await service._get(activity_id)
+        if current.intent_id:
+            raise InvalidTransition("独立活动的状态由实际执行回执推进；请使用改期或取消入口")
         view = await service.transition(
             activity_id,
             body.to_state,

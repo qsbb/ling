@@ -55,6 +55,7 @@ export interface DesktopStatus {
 export type GrantDecision =
   | 'pending'
   | 'deciding'
+  | 'available'
   | 'rest'
   | 'queued'
   | 'expired'
@@ -526,21 +527,23 @@ export function grantView(grant: DesktopActivityGrant): GrantView {
     case 'pending':
       return {
         title: '等待时段与设备',
-        detail: '还没到授权时段，或电脑暂时不可用。进入时段且桌面就绪后会交给模型决定写还是休息。',
+        detail: '还没到授权时段，或电脑暂时不可用。时段内电脑就绪后，她会决定接下来做什么。',
         settled: false,
         taskId: null,
       };
     case 'deciding':
       return {
-        title: '模型正在决定写还是休息',
+        title: '她正在选择下一步',
         detail: '它会结合人设与当前时段选择；结果出现后这里会更新。',
         settled: false,
         taskId: null,
       };
+    case 'available':
+      return { title: '已选其他事情', detail: '这份笔记授权仍可在到期前使用。', settled: false, taskId: null };
     case 'rest':
       return {
-        title: '本次按安排休息',
-        detail: '模型（或日程的休息安排）选择了不写。每份授权最多执行一次，不会在本时段再写。',
+        title: '这次选择休息',
+        detail: '她决定这次先不写笔记。',
         settled: true,
         taskId: null,
       };
@@ -572,7 +575,7 @@ export function grantView(grant: DesktopActivityGrant): GrantView {
 /** 授权是否还"活着"（能被后续轮询改变）。已结束的决定不必再追它。 */
 export function grantIsLive(grant: DesktopActivityGrant | null): boolean {
   if (!grant) return false;
-  return ['pending', 'deciding', 'queued'].includes(grant.decision);
+  return ['pending', 'deciding', 'available', 'queued'].includes(grant.decision);
 }
 
 export function checkGrantWindow(startLocal: string, endLocal: string, now = Date.now()): NoteCheck {

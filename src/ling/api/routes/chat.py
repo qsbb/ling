@@ -172,6 +172,7 @@ async def _choose_by_autonomy(
             actor_id=actor_id,
             window_id=window_id,
             subject_id=subject_id,
+            include_activity=True,
         ),
         persona_reader=make_persona_reader(
             config_session,

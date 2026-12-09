@@ -40,6 +40,7 @@ from ling.domains.desktop.service import QUEUE_TTL
 from ling.domains.memory.self_timeline import SelfTimelineService
 from ling.infra.models import ActivityRow, DesktopDeviceRow, DesktopTaskRow, utcnow
 from ling.infra.security import hash_token, new_token
+from ling.kernel.activity_continuity import may_claim_desktop
 
 router = APIRouter(prefix="/desktop", tags=["desktop"])
 LEASE_SECONDS = 20
@@ -51,33 +52,50 @@ def _view(task: DesktopTaskRow) -> DesktopTask:
     return DesktopTask.model_validate(task, from_attributes=True)
 
 
-async def _record_verified_activity(session: DbSession, task: DesktopTaskRow) -> None:
+async def _record_activity_step(session: DbSession, task: DesktopTaskRow, now) -> None:
+    """Use the ordered companion receipt; an assignment alone has not opened an editor."""
     if task.source != "life":
         return
-    service = ActivityService(session, actor_id=task.actor_id)
-    if task.intent_id:
+    svc = ActivityService(session, actor_id=task.actor_id)
+    row = None
+    if task.activity_id:
+        row = await session.get(ActivityRow, task.activity_id)
+    elif task.intent_id:
         row = await session.scalar(select(ActivityRow).where(
             ActivityRow.actor_id == task.actor_id, ActivityRow.intent_id == task.intent_id,
-        ).with_for_update())
-        if row is not None and row.state == "running" and row.checkpoint.get("desktop_task_id") == task.id:
-            await service.transition(
-                row.id, "completed", completion_evidence="Windows 记事本回读与任务文本一致",
-                evidence_kind="observed", checkpoint={**row.checkpoint, "outcome": "verified"},
-                now=task.finished_at,
-            )
+        ))
+    if row is None and task.step == "opened" and task.state == "running" and not task.intent_id:
+        sources = [f"desktop_task:{task.id}"]
+        if task.source_segment_id:
+            sources.append(f"schedule_segment:{task.source_segment_id}")
+        item = await svc.propose(kind="writing", origin="tool_receipt", visibility="actor_private",
+                                 source_event_ids=sources)
+        await svc.transition(item.activity_id, "running", checkpoint={"desktop_task_id": task.id}, now=now)
+        row = await session.get(ActivityRow, item.activity_id)
+    if row is None or row.actor_id != task.actor_id or row.state != "running":
         return
-    sources = [f"desktop_task:{task.id}"]
-    if task.source_segment_id:
-        sources.append(f"schedule_segment:{task.source_segment_id}")
-    activity = await service.propose(
-        kind="writing", origin="tool_receipt", visibility="actor_private", source_event_ids=sources,
-    )
-    await service.transition(activity.activity_id, "running", now=task.started_at)
-    await service.transition(
-        activity.activity_id, "completed", completion_evidence="Windows 记事本回读与任务文本一致",
-        checkpoint={"desktop_task_id": task.id}, now=task.finished_at,
-    )
-    await SelfTimelineService(session, actor_id=task.actor_id).record_completed_activity(activity.activity_id)
+    task.activity_id = row.id
+    if task.state in {"failed", "interrupted", "cancelled"}:
+        await svc.transition(row.id, "cancelled" if task.state == "cancelled" else "failed",
+                             checkpoint={**row.checkpoint, "outcome": task.reason or task.state}, now=now)
+        return
+    facts = {
+        "opened": ("等待写入", "已打开记事本", None, "当前编辑器"),
+        "written": ("等待回读", "已写入授权文本", None, "核对编辑器内容"),
+        "verified": ("回读完成", "已核对编辑器内容", "已核对", "已核对的笔记"),
+    }
+    if task.step in facts:
+        step, actual, safe, resume = facts[task.step]
+        await svc.observe(row.id, receipt_ref=f"desktop_task:{task.id}:{task.step}", at=now,
+                          foreground=task.step == "opened", focus="Windows 记事本", step=step,
+                          last_operation=actual, stopping_place=safe, waiting_environment=task.step != "verified",
+                          resume_point=resume)
+    if task.state == "succeeded" and task.step == "verified":
+        cp = {**row.checkpoint, **({"outcome": "verified"} if task.intent_id else {})}
+        await svc.transition(row.id, "completed", completion_evidence="Windows 记事本回读与任务文本一致",
+                             evidence_kind="observed", checkpoint=cp, now=now)
+        if not task.intent_id:
+            await SelfTimelineService(session, actor_id=task.actor_id).record_completed_activity(row.id)
 
 
 async def _status(
@@ -126,7 +144,7 @@ async def desktop_status(_auth: OwnerAuth, session: DbSession, settings: Setting
     device = await tasks.lock_device(session, settings.actor_id)
     now = utcnow()
     if device is not None:
-        await tasks.active_task(session, device, now)
+        await tasks.active_task(session, device, now, on_terminal=_record_activity_step)
     return await _status(session, settings.actor_id, device, now)
 
 
@@ -141,9 +159,10 @@ async def pair_desktop(
     device = await tasks.lock_device(session, settings.actor_id)
     assert device is not None
     now = utcnow()
-    task = await tasks.active_task(session, device, now)
+    task = await tasks.active_task(session, device, now, on_terminal=_record_activity_step)
     if task is not None:
         tasks.finish(task, "interrupted", "pairing_changed", now)
+        await _record_activity_step(session, task, now)
     token = new_token()
     device.name, device.token_hash = body.name, hash_token(token)
     device.paused, device.ready, device.last_seen_at = True, False, None
@@ -160,9 +179,10 @@ async def unpair_desktop(
     device = await tasks.lock_device(session, settings.actor_id)
     if device is not None:
         now = utcnow()
-        task = await tasks.active_task(session, device, now)
+        task = await tasks.active_task(session, device, now, on_terminal=_record_activity_step)
         if task is not None:
             tasks.finish(task, "interrupted", "pairing_changed", now)
+            await _record_activity_step(session, task, now)
         device.name, device.token_hash = None, None
         device.paused, device.ready, device.last_seen_at = True, False, None
         device.activity_grant = None
@@ -176,13 +196,14 @@ async def desktop_control(
 ) -> DesktopStatus:
     device = _require_pairing(await tasks.lock_device(session, settings.actor_id))
     now = utcnow()
-    task = await tasks.active_task(session, device, now)
+    task = await tasks.active_task(session, device, now, on_terminal=_record_activity_step)
     if not body.paused and not tasks.ready(device, now):
         raise _conflict("请先连接伴生端并解锁 Windows 桌面", "desktop_not_ready")
     device.paused = body.paused
     if body.paused and task is not None:
         state: TaskState = "interrupted" if task.state == "running" else "cancelled"
         tasks.finish(task, state, "owner_paused", now)
+        await _record_activity_step(session, task, now)
     return await _status(session, settings.actor_id, device, now)
 
 
@@ -213,7 +234,7 @@ async def authorize_desktop_activity(
         raise _conflict("授权时间已过", "authorization_expired")
     if await session.get(DesktopTaskRow, (settings.actor_id, str(body.request_id))) is not None:
         raise _conflict("这个授权编号已被使用", "request_id_conflict")
-    await tasks.revoke_grant(session, device, now)
+    await tasks.revoke_grant(session, device, now, on_terminal=_record_activity_step)
     grant = DesktopActivityGrant(**requested)
     tasks.store_grant(device, grant)
     await session.commit()
@@ -225,7 +246,7 @@ async def revoke_desktop_activity(
     _auth: OwnerWriteAction, session: DbSession, settings: SettingsDep,
 ) -> DesktopActivityStatus:
     device = await tasks.lock_device(session, settings.actor_id)
-    grant = await tasks.revoke_grant(session, device, utcnow()) if device is not None else None
+    grant = await tasks.revoke_grant(session, device, utcnow(), on_terminal=_record_activity_step) if device is not None else None
     await session.commit()
     return DesktopActivityStatus(grant=grant)
 
@@ -236,7 +257,7 @@ async def create_desktop_task(
 ) -> DesktopTask:
     device = _require_pairing(await tasks.lock_device(session, settings.actor_id))
     now = utcnow()
-    active = await tasks.active_task(session, device, now)
+    active = await tasks.active_task(session, device, now, on_terminal=_record_activity_step)
     task_id = str(body.request_id)
     task = await session.get(DesktopTaskRow, (settings.actor_id, task_id))
     if task is None:
@@ -266,9 +287,10 @@ async def cancel_desktop_task(
     if device is None or task is None:
         raise not_found("桌面任务不存在")
     now = utcnow()
-    await tasks.active_task(session, device, now)
+    await tasks.active_task(session, device, now, on_terminal=_record_activity_step)
     if task.state in tasks.ACTIVE:
         tasks.finish(task, "cancelled", "owner_cancelled", now)
+        await _record_activity_step(session, task, now)
     await session.commit()
     return _view(task)
 
@@ -280,13 +302,15 @@ async def poll_desktop(
 ) -> DesktopPoll:
     device = await _companion(request, session, settings.actor_id)
     now = utcnow()
-    task = await tasks.active_task(session, device, now)
+    task = await tasks.active_task(session, device, now, on_terminal=_record_activity_step)
     device.ready, device.last_seen_at = body.ready, now
     assignment = None
     if task is not None and not body.ready:
         tasks.finish(task, "interrupted", "desktop_unavailable", now)
+        await _record_activity_step(session, task, now)
         device.paused = True
-    elif task is not None and task.state == "queued" and not device.paused:
+    elif (task is not None and task.state == "queued" and not device.paused
+          and await may_claim_desktop(session, task, now)):
         token = new_token()
         task.state = "running"
         task.started_at = now
@@ -310,7 +334,7 @@ async def report_desktop(
 ) -> DesktopReportResult:
     device = await _companion(request, session, settings.actor_id)
     now = utcnow()
-    task = await tasks.active_task(session, device, now)
+    task = await tasks.active_task(session, device, now, on_terminal=_record_activity_step)
     if (
         device.paused or task is None or task.id != str(task_id)
         or task.state != "running" or task.lease_hash is None
@@ -333,11 +357,11 @@ async def report_desktop(
         if body.readback is not None and normalize_note(body.readback) == task.text:
             task.step = "verified"
             tasks.finish(task, "succeeded", None, now)
-            await _record_verified_activity(session, task)
         else:
             tasks.finish(task, "failed", "readback_mismatch", now)
     else:
         task.step = body.step
+    await _record_activity_step(session, task, now)
     # The companion uses this acknowledgement to authorize the next step.
     await session.commit()
     return DesktopReportResult(accepted=True)

@@ -133,6 +133,7 @@ class Situation:
     # 例如"你在外面办事，刚瞄了一眼手机；最早一条是 12 分钟前发来的"）。
     # 同样只陈述事实：晚看到要不要解释、忙着要不要先简短回一句，由人设决定。
     attention_text: str = ""
+    activity_text: str = ""
 
     @property
     def resting(self) -> bool:
@@ -498,6 +499,8 @@ def _describe(
             parts.append(f"我此刻的情绪：{situation.affect_text}")
         if situation.relationship_hint:
             parts.append(f"我和这个人的关系：{situation.relationship_hint}")
+        if situation.activity_text:
+            parts.append(f"手头的实际情况：{situation.activity_text}")
         if situation.attention_text:
             parts.append(f"看到消息的情况：{situation.attention_text}")
     if social_note:
@@ -872,6 +875,7 @@ def make_situation_reader(
     actor_id: str,
     window_id: str,
     subject_id: str | None = None,
+    include_activity: bool = False,
 ):
     """构造处境读取器：精力/倦怠 + 这个窗口的交互负担。
 
@@ -933,12 +937,20 @@ def make_situation_reader(
                 )
             except Exception as exc:  # noqa: BLE001 - 关系读不到不影响判断
                 logger.info("关系读取失败: %s", type(exc).__name__)
+        activity_text = ""
+        if include_activity:
+            from ling.kernel.activity_focus import conversation_clues
+
+            view = await conversation_clues(session, actor=actor_id, subject=subject_id, window_id=window_id)
+            if view:
+                activity_text = json.dumps(view.attention.render(), ensure_ascii=False)
         return Situation(
             availability=availability,
             load_band=band,
             load_text=load_text,
             affect_text=affect_text,
             relationship_hint=relationship_hint,
+            activity_text=activity_text,
         )
 
     return _read

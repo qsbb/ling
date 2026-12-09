@@ -2171,7 +2171,7 @@ class ConversationService:
             Message.role == "actor", Message.attempt == turn.attempt,
             Message.state == TurnState.completed.value, Message.delivery_confirmed_at.is_(None),
         ).values(delivery_confirmed_at=utcnow()).returning(Message.id))
-        from ling.domains.activity.notices import offer
+        from ling.domains.activity_promises import offer
 
         for message_id in confirmed:
             await offer(self._session, actor=self._actor_id, message_id=message_id)

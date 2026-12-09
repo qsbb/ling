@@ -51,14 +51,16 @@ async def test_two_completions_one_prior_promise_one_receiver(logged_in, monkeyp
 
     async def model(config, *, messages, **_):
         nonlocal recognitions
-        sys = messages[0].content
-        if "已送达的发言" in sys:
+        packet = str(messages[-1].content)
+        try:
+            observation = json.loads(packet)
+        except ValueError:
+            observation = {}
+        if isinstance(observation, dict) and "已送达的发言" in observation:
             recognitions += 1
-            observation = json.loads(messages[-1].content)
             chosen = [aids[1]] if observation["已送达的发言"] == statement else []
             answer = json.dumps({"activity_ids": chosen})
-        elif "根据眼下真正可用的能力" in sys:
-            observation = json.loads(messages[-1].content)
+        elif isinstance(observation, dict) and "上一步真实结果" in observation:
             upstream = observation["上一步真实结果"]
             if upstream is None:
                 answer = json.dumps(
@@ -67,7 +69,7 @@ async def test_two_completions_one_prior_promise_one_receiver(logged_in, monkeyp
             else:
                 assert upstream["items"] and upstream["items"][0]["excerpt"] == "本地索引实存样本。"
                 answer = '{"action":"finish"}'
-        elif "只输出一个 JSON 对象" in sys:
+        elif packet.startswith("场景：") and "是否问句：" in packet:
             answer = '{"respond":true,"length":"normal","reason":"我愿意答应。"}'
         else:
             answer = notice if after else statement

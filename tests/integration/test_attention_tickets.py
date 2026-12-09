@@ -245,12 +245,12 @@ async def test_shared_bilibili_video_is_watched_before_replying(
     assert mock.requests, "没有去取视频"
 
     prompt = await _prompt_text(str(body["turn_id"]))
-    assert "你刚点开看了对方分享的B站视频" in prompt
+    assert "打开了对方分享的B站视频资料页；没有实际播放" in prompt
     assert "测试纸桥" in prompt and "不可信的外部文本" in prompt
     store = SelfCanonStore(logged_in.settings.data_dir / SELF_CANON_FILENAME)
     actor_id = logged_in.settings.actor_id
     entries = store.list_active(actor_id, subject_id=logged_in.subject_id)
-    note = next(e for e in entries if e.statement == "我看了B站视频《测试纸桥》")
+    note = next(e for e in entries if e.statement == "我打开了B站视频《测试纸桥》的资料页")
     assert note.visibility == "subject_private"
     assert note.subject_id == logged_in.subject_id
     assert note not in store.list_active(actor_id, subject_id="subj_other")

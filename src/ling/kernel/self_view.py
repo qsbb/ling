@@ -192,9 +192,11 @@ class SelfViewBuilder:
             owner = await self._session.scalar(select(User.id).where(
                 User.subject_id == self._subject_id, User.role == "owner", User.disabled.is_(False),
             ).limit(1))
-            experiences = await SelfTimelineService(
-                self._session, actor_id=self._actor_id
-            ).library_records(allow_actor_private=owner is not None, since=utcnow() - timedelta(days=1))
+            timeline = SelfTimelineService(self._session, actor_id=self._actor_id)
+            since = utcnow() - timedelta(days=1)
+            experiences = await timeline.conversation_records(self._window_id, self._subject_id, since=since)
+            experiences += await timeline.library_records(allow_actor_private=owner is not None, since=since)
+            simulated = await timeline.simulated_records(allow_actor_private=owner is not None, since=since)
         except Exception:  # noqa: BLE001
             view.dropped.append(("self_timeline", "读取失败"))
             return
@@ -213,6 +215,7 @@ class SelfViewBuilder:
             }.get(origin, "有证据的角色活动")
             visibility = (
                 Visibility.public if experience.visibility == activity.visibility == "public"
+                else Visibility.subject_private if activity.visibility in {"subject_private", "window_private"}
                 else Visibility.actor_private
             )
             view.fragments.append(SelfFragment(
@@ -221,6 +224,13 @@ class SelfViewBuilder:
                 origin=origin,
                 visibility=visibility,
             ))
+
+        for row in simulated:
+            if not await self._calendar.activity(row):
+                view.fragments.append(SelfFragment(text=f"模拟生活中：{row.simulation_action}",
+                                                   source="simulated_activity", origin=Origin.simulated,
+                                                   visibility=Visibility(row.visibility)))
+                break
 
 
 def projected_agenda(projection: Projection) -> str:

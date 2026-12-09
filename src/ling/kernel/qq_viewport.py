@@ -140,6 +140,12 @@ class QQViewport:
             base = base.where(or_(proof, and_(origin.id.is_(None), item)))
         return base
 
+    async def witnessed_turn(self, db: AsyncSession, turn_id: str) -> str | None:
+        q = await self._query(db)
+        if q is None:
+            return None
+        return await db.scalar(q.with_only_columns(Message.id).where(Message.turn_id == turn_id).limit(1))
+
     async def has_recent_visual(self, db: AsyncSession) -> bool:
         """Only offer the private picture reader if an image is actually in the current chat view."""
         q = await self._query(db)

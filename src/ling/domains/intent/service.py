@@ -126,7 +126,8 @@ class IntentService:
             visibility=visibility,
             state=STATE_OPEN,
             not_before=not_before or now,
-            expires_at=expires_at or (now + timedelta(hours=DEFAULT_TTL_HOURS)),
+            explicit_deadline=expires_at is not None,
+            expires_at=expires_at or (max(now, not_before or now) + timedelta(hours=DEFAULT_TTL_HOURS)),
             confidence=max(0.0, min(1.0, confidence)),
             dedupe_key=key,
         )

@@ -827,8 +827,7 @@ export function GrantPanel({
       ) : null}
 
       <p className="desktop-card__note">
-        在指定时段里，模型结合人设与当前安排决定<b>写作</b>还是<b>休息</b>；日程已安排休息时直接休息。
-        每份授权最多执行一次，保存在本地，结果只从真实回读产生。
+        授权时段内，她可以写下这条笔记，也可以选择其他事情。写入结果以电脑回读为准。
       </p>
 
       {canAuthorize ? (

@@ -1,25 +1,21 @@
-"""完成通知只带原会话里已经说过的承诺。"""
-
-from __future__ import annotations
-
+"""Transactional completion promises shared by delivery, activity, and memory.
+No model or network calls: the caller owns the transaction. When completion and
+recognition race, both paths settle the same unique (activity, window) promise.
+"""
 from sqlalchemy import and_, or_, select
 from sqlalchemy.dialects.postgresql import insert
 
+from ling.domains.activity_sources import source_current
 from ling.domains.conversation.service import completed_actor_message
 from ling.domains.evidence import EvidenceKind, activity_evidence_kind
 from ling.domains.intent.self_source import source_visibility
 from ling.domains.intent.service import IntentService
 from ling.domains.proactive.binding import target_fingerprint
 from ling.infra.models import ActivityCompletionNotice as Notice
-from ling.infra.models import ActivityRow, IdempotencyKey, IntentRow, Message, OutboxEvent, Window
+from ling.infra.models import ActivityRow, IntentRow, Message, OutboxEvent, Window
 from ling.infra.security import new_id
 
 RECOGNIZE = "activity.notice.recognize"
-QUESTION = (
-    "这是你已送达的发言。你在这句话里明确答应过哪件事做完会通知对方？"
-    "从活动里选出原本指的 ID；仅感兴趣、没有答应或指向不清时留空。"
-    '返回 {"activity_ids": [...]}。'
-)
 
 
 def _visible(actor, window):
@@ -46,7 +42,7 @@ def _visible(actor, window):
     )
 
 
-async def _source(db, *, message_id, actor):
+async def delivered_source(db, *, message_id, actor):
     pair = (
         await db.execute(
             select(Message, Window)
@@ -66,7 +62,7 @@ async def _source(db, *, message_id, actor):
 
 
 async def offer(db, *, actor, message_id):
-    source = await _source(db, message_id=message_id, actor=actor)
+    source = await delivered_source(db, message_id=message_id, actor=actor)
     if not source:
         return
     _, window = source
@@ -94,7 +90,7 @@ async def offer(db, *, actor, message_id):
         )
 
 
-async def _candidates(db, actor, window, ids, *, lock=False):
+async def candidates_for(db, actor, window, ids, *, lock=False):
     query = (
         _visible(actor, window)
         .add_columns(IntentRow)
@@ -105,6 +101,8 @@ async def _candidates(db, actor, window, ids, *, lock=False):
         query = query.with_for_update(of=ActivityRow)
     found = {}
     for activity, intent in await db.execute(query):
+        if not await source_current(db, activity):
+            continue
         if intent.source_kind == "self" and not await source_visibility(
             db,
             actor=actor,
@@ -118,65 +116,6 @@ async def _candidates(db, actor, window, ids, *, lock=False):
     return found
 
 
-async def recognize(settings, router, *, message_id, activity_ids, recipient):
-    from ling.infra.db import session_scope
-    from ling.kernel.independent_activity import _decision
-
-    actor = settings.actor_id
-    async with session_scope() as db:
-        recorded = select(IdempotencyKey.id).where(
-            IdempotencyKey.scope == RECOGNIZE, IdempotencyKey.key == message_id
-        )
-        if await db.scalar(recorded):
-            return
-        source = await _source(db, message_id=message_id, actor=actor)
-        if not source or target_fingerprint(source[1]) != recipient:
-            return
-        message, window = source
-        candidates = await _candidates(db, actor, window, activity_ids)
-        if not candidates:
-            return
-        data = {
-            "已送达的发言": message.text,
-            "活动": [{"id": k, "目标": v} for k, (_, v) in candidates.items()],
-        }
-    verdict = await _decision(settings, router, QUESTION, data)
-    if not isinstance(verdict.get("activity_ids"), list):
-        raise RuntimeError("活动承诺识别未返回选择")
-    selected = sorted(
-        {i for i in verdict["activity_ids"] if isinstance(i, str) and i in candidates}
-    )
-    async with session_scope() as db:
-        source = await _source(db, message_id=message_id, actor=actor)
-        if not source or target_fingerprint(source[1]) != recipient:
-            return
-        message, window = source
-        # A retried recognition keeps the first committed choice, including an empty choice.
-        won = await db.scalar(
-            insert(IdempotencyKey)
-            .values(id=new_id("idem"), scope=RECOGNIZE, key=message_id, result_ref=None)
-            .on_conflict_do_nothing(index_elements=[IdempotencyKey.scope, IdempotencyKey.key])
-            .returning(IdempotencyKey.id)
-        )
-        if not won or not selected:
-            return
-        rows = await _candidates(db, actor, window, selected, lock=True)
-        for row, _ in rows.values():
-            await db.execute(
-                insert(Notice)
-                .values(
-                    id=new_id("notice"),
-                    message_id=message.id,
-                    target_fingerprint=recipient,
-                    activity_id=row.id,
-                    window_id=window.id,
-                    subject_id=window.subject_id,
-                )
-                .on_conflict_do_nothing(index_elements=[Notice.activity_id, Notice.window_id])
-            )
-            await on_completion(db, row)
-
-
 def _observed(row):
     return (
         row.state == "completed"
@@ -186,18 +125,21 @@ def _observed(row):
 
 
 async def available(db, *, notice, actor, window_id, subject_id):
-    if not notice or (notice.window_id, notice.subject_id) != (window_id, subject_id):
+    if not notice or notice.cancelled_at or (notice.window_id, notice.subject_id) != (window_id, subject_id):
         return False
-    source = await _source(db, message_id=notice.message_id, actor=actor)
+    source = await delivered_source(db, message_id=notice.message_id, actor=actor)
     if not source or (source[1].id, source[1].subject_id) != (window_id, subject_id):
         return False
     if target_fingerprint(source[1]) != notice.target_fingerprint:
         return False
-    rows = await _candidates(db, actor, source[1], [notice.activity_id])
+    rows = await candidates_for(db, actor, source[1], [notice.activity_id])
     return notice.activity_id in rows and _observed(rows[notice.activity_id][0])
 
 
 async def on_completion(db, row):
+    """Settle the verified fact first, whether or not anyone was promised a message."""
+    from ling.domains.memory.self_timeline import SelfTimelineService
+    await SelfTimelineService(db, actor_id=row.actor_id).record_completed_activity(row.id)
     if not row.intent_id or not _observed(row):
         return
     for notice in await db.scalars(select(Notice).where(Notice.activity_id == row.id)):
@@ -214,8 +156,25 @@ async def on_completion(db, row):
             kind="reach_out",
             source_kind="activity",
             source_ref=f"notice:{notice.id}",
+            not_before=notice.not_before,
             subject_id=notice.subject_id,
             window_id=notice.window_id,
             visibility="window_private",
             goal=f"当时你说：{message.text[:500]}。你答应通知的那件事刚刚做完了，告诉原来的人。",
         )
+
+
+async def register(db, row, window, message, recipient):
+    await db.execute(
+        insert(Notice)
+        .values(
+            id=new_id("notice"),
+            message_id=message.id,
+            target_fingerprint=recipient,
+            activity_id=row.id,
+            window_id=window.id,
+            subject_id=window.subject_id,
+        )
+        .on_conflict_do_nothing(index_elements=[Notice.activity_id, Notice.window_id])
+    )
+    await on_completion(db, row)

@@ -328,7 +328,7 @@ class VideoWatchService:
                 _log_skipped(ref, DESCRIPTION_DENIED)
                 break
             if evidence.description:
-                lines.append(f"- {ref}（之前看过的）：{evidence.description}")
+                lines.append(f"- {ref}（已有描述，未重新取画面）：{evidence.description}")
                 outcome.evidence_ids.append(evidence_id)
                 _log_viewed(ref, "上次已经看过，用已有描述", cached=True)
                 continue
@@ -380,7 +380,13 @@ class VideoWatchService:
 
             elapsed = time.perf_counter() - started
             outcome.reads += 1
-            lines.append(f"- {ref}：{read.text}")
+            if read.mode == "frames":
+                scope = f"仅抽取 {read.frames} 帧，未连续播放"
+            elif read.mode == "native":
+                scope = "原件交给模型，没有逐段播放回执"
+            else:
+                scope = "已有描述，未重新取画面"
+            lines.append(f"- {ref}（{scope}）：{read.text}")
             outcome.evidence_ids.append(evidence_id)
             detail = _describe_read(read, elapsed)
             _log_viewed(ref, detail, cached=read.cached)

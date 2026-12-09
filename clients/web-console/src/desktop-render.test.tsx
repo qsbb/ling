@@ -331,13 +331,13 @@ describe('授权块', () => {
     );
   }
 
-  it('未授权：有开始/截止输入与原文输入，说明"写作或休息"由模型决定', () => {
+  it('未授权：有开始/截止输入与原文输入，说明笔记可由她自行选择', () => {
     const html = grantHtml(null);
     expect(html).toContain('data-testid="desktop-grant-start"');
     expect(html).toContain('data-testid="desktop-grant-end"');
     expect(html).toContain('data-testid="desktop-grant-text"');
-    expect(html).toContain('写作');
-    expect(html).toContain('休息');
+    expect(html).toContain('选择其他事情');
+    expect(html).toContain('电脑回读');
   });
 
   it('queued：明确"入队不等于写成功"，并指向任务列表', () => {

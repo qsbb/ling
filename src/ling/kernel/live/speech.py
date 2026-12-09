@@ -3,14 +3,15 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from ling.capabilities.voice_reply import VoiceReplyService
 from ling.config import Settings
 from ling.domains.deferred.markers import strip_defer_markers
 from ling.infra.db import session_scope
-from ling.infra.models import LiveSessionRow, LiveViewerRow, Message, utcnow
+from ling.infra.models import LiveSessionRow, LiveViewerRow, Message, Persona, Window, utcnow
 from ling.infra.security import SecretBox
+from ling.kernel.activity_focus import current_view
 from ling.kernel.marker_stream import strip_all_markers, strip_bracket_tags
 from ling.models.router import ModelRouter
 from ling.ports.model import ChatMessageIn
@@ -30,6 +31,24 @@ COMPANION_PROMPT = (
 )
 
 
+def select_public_reply(raw: str, pending: dict) -> tuple[str, dict]:
+    """Numbers are local to this witnessed batch; display names are never addresses."""
+    options = pending.get("visible_comments") or []
+    chosen = pending["comment"]
+    if options and raw.lstrip().startswith(("{", "```")):
+        try:
+            choice = json.loads(raw)
+        except ValueError:
+            return "", chosen
+        if not isinstance(choice, dict):
+            return "", chosen
+        idx = choice.get("reply_to")
+        if type(idx) is not int or not 1 <= idx <= len(options) or not isinstance(choice.get("text"), str):
+            return "", chosen
+        chosen, raw = options[idx - 1], choice["text"]
+    return raw.strip(), chosen
+
+
 def _pending(run: LiveSessionRow | None, speech_id: str) -> dict | None:
     if run is None or run.state not in {"live", "preview"} or utcnow() >= run.deadline_at:
         return None
@@ -47,9 +66,13 @@ async def build_speech(
 ) -> None:
     text = ""
     asset = None
+    selected = None
+    selected_expires = None
     detail = ""
 
     async def allowed() -> bool:
+        if selected_expires and utcnow() >= selected_expires:
+            return False
         async with session_scope() as check:
             return _pending(await check.get(LiveSessionRow, session_id), speech_id) is not None
 
@@ -70,7 +93,11 @@ async def build_speech(
                 for entry in run.runtime.get("history", [])
                 if account and entry["account_ref"] == account
             ][-3:]
+            window = await session.get(Window, run.window_id)
+            persona = await session.get(Persona, window.persona_id) if window else None
             public = {
+                # Only the public persona name goes on air, not private character notes.
+                "我的名字": persona.display_name if persona else "Ling",
                 "公开主题": run.runtime["topic"],
                 "称呼": comment["display_name"] or "一位观众",
                 "前文": history,
@@ -78,6 +105,17 @@ async def build_speech(
                 "主播称呼": run.runtime.get("host_name") or "主播",
                 "主持人递话" if comment.get("operator_cue") else "当前弹幕": comment["text"],
             }
+            # The live decision can follow a witnessed public step; personal chats and
+            # private task checkpoints are never part of its input.
+            current = await current_view(session, actor=run.actor_id, window=window) if window else None
+            if current and current.visibility == "public":
+                public["当前可公开的活动"] = current.attention.render()
+            options = pending.get("visible_comments") or []
+            if options:
+                public["可看的弹幕"] = [
+                    {"序号": i, "称呼": v["display_name"] or "一位观众", "弹幕": v["text"]}
+                    for i, v in enumerate(options, 1)
+                ]
             if digest := pending.get("danmaku_digest"):
                 public["近期公开弹幕摘要"] = digest
             config = ConfigService(
@@ -94,7 +132,10 @@ async def build_speech(
                 async for chunk, outcome in router.stream(effective, profile="dialogue.fast", messages=[
                     ChatMessageIn(
                         role="system",
-                        content=PUBLIC_PROMPT + (COMPANION_PROMPT if run.runtime.get("role") == "companion" else ""),
+                        content=PUBLIC_PROMPT + (COMPANION_PROMPT if run.runtime.get("role") == "companion" else "")
+                        + ('如果要回另一条弹幕，返回 {"reply_to":序号,"text":"说的话"}。'
+                           '纯文本只回最近一条（序号1），观众前文与备注仅属于此人。也可以跳过整批。'
+                           if options else ""),
                     ),
                     ChatMessageIn(role="user", content=json.dumps(public, ensure_ascii=False)),
                 ]):
@@ -102,10 +143,17 @@ async def build_speech(
                         raise outcome.error
                     if chunk.delta:
                         parts.append(chunk.delta)
-                text = strip_bracket_tags(strip_all_markers(strip_defer_markers("".join(parts))))
+                output, selected = select_public_reply("".join(parts), pending)
+                if selected.get("at"):
+                    selected_expires = datetime.fromisoformat(selected["at"]) + timedelta(seconds=30)
+                text = strip_bracket_tags(strip_all_markers(strip_defer_markers(output)))
                 text = " ".join(text.split())[:160]
                 if text and text != "跳过" and await allowed():
                     message = await session.get(Message, speech_id)
+                    if message is not None and options:
+                        # A crash left audio but no bound target. Don't attach the draft
+                        # from one choice to another on a retried generation.
+                        raise ValueError("批次的旧语音没有已确认的归属")
                     if message is None:
                         message = Message(
                             id=speech_id, window_id=run.window_id, role="actor", text=text,
@@ -133,9 +181,13 @@ async def build_speech(
         if run is None or (pending := _pending(run, speech_id)) is None:
             return
         runtime = dict(run.runtime)
-        if asset is not None and asset.format in {"wav", "mp3"}:
+        if (asset is not None and asset.format in {"wav", "mp3"}
+                and (selected_expires is None or utcnow() < selected_expires)):
             runtime["speech"] = {
                 **pending, "phase": "ready", "asset": asset.asset_id or asset.digest,
+                "comment": selected or pending["comment"],
+                "expires_at": min(datetime.fromisoformat(pending["expires_at"]), selected_expires).isoformat()
+                if selected_expires else pending["expires_at"],
                 "mime_type": asset.mime_type, "format": asset.format, "text": text,
             }
         else:

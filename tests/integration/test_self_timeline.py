@@ -34,7 +34,7 @@ async def _completed_activity(
     *,
     evidence: str = "读完了第二章",
     record: bool = True,
-    origin: str = "simulated",
+    origin: str = "tool_receipt",
     evidence_kind: str | None = None,
     visibility: str = "actor_private",
 ) -> str:
@@ -43,9 +43,7 @@ async def _completed_activity(
     生产里由 `self.timeline` handler 的 backfill 完成派生，
     所以涉及"读时间线"的测试必须先派生——只完成活动是不会有经历的。
 
-    ``origin`` 默认 ``simulated``（模拟生活），但**默认证据种类仍是
-    ``observed``**：这是"真的读完了第二章"这种有观测支撑的情形，
-    属于事实侧；纯时钟证据（``clock_only``）由 ``test_clock_only_*`` 单独覆盖。
+    事实夹具使用实际工具来源。模拟结果由单独的模拟经历读取测试覆盖。
     """
     async with session_scope() as session:
         svc = ActivityService(session, actor_id=ACTOR)
@@ -76,7 +74,7 @@ async def test_completed_with_evidence_creates_experience(logged_in: TestEnv) ->
         ).record_completed_activity(activity_id)
     assert view is not None
     assert "读" in view.summary
-    assert view.origin == "simulated"
+    assert view.origin == "tool_receipt"
 
 
 async def test_running_activity_not_recorded(logged_in: TestEnv) -> None:
@@ -207,7 +205,7 @@ async def test_injected_in_private_chat(logged_in: TestEnv) -> None:
         ).build()
     assert "self_timeline" in view.sources()
     text = view.render()
-    assert "模拟" in text, "自我经历没有标明是模拟生活"
+    assert "有实际工具回执" in text
 
 
 async def test_self_library_checks_activity_evidence_and_viewer(logged_in: TestEnv) -> None:
@@ -261,7 +259,7 @@ async def test_self_library_checks_activity_evidence_and_viewer(logged_in: TestE
     assert {item["experience_id"] for item in owner_dashboard["data"]["items"]} == {
         private_record_id, public_record["memory_id"],
     }
-    assert public_record["origin"] == "simulated"
+    assert public_record["origin"] == "tool_receipt"
     assert public_record["occurred_at"] == event_time.isoformat()
     assert public_record["created_at"] != public_record["occurred_at"]
     assert (await logged_in.client.get(path, params={**params, "q": "末页"})).json()["total"] == 1
@@ -374,8 +372,8 @@ async def test_plan_window_end_completes_activity(logged_in: TestEnv) -> None:
     from ling.domains.activity.service import ActivityService
 
     async with session_scope() as session:
-        current = await ActivityService(session, actor_id=ACTOR).current()
-    assert current is None or current.state != "running", "窗口结束后活动仍在运行"
+        rows = await ActivityService(session, actor_id=ACTOR).scheduled()
+    assert all(row.state != "running" for row in rows), "窗口结束后活动仍在运行"
 
     # 证据种类必须是 clock_only：从计划时段结束推导出的完成不是真实经历。
     from ling.domains.evidence import activity_evidence_kind, is_fact_eligible

@@ -1038,6 +1038,15 @@ export const api = {
     return request<SessionRecord>(`/v1/sessions/${encodeURIComponent(sessionId)}`);
   },
 
+  shareMessage(target: string, selection: {
+    client_message_id: string; source_window_id: string; source_message_id: string;
+    format: 'original' | 'public_link'; attachment_evidence_id?: string; public_url?: string;
+  }) {
+    return request<{ state: 'sent' | 'draft' | 'queued' | 'uncertain' | 'failed' }>(
+      `/v1/sessions/${encodeURIComponent(target)}/share`, jsonInit('POST', selection),
+    );
+  },
+
   sendPlatformMessage(sessionId: string, clientMessageId: string, text: string, options?: SendTurnOptions) {
     return request<{ state: 'sent' | 'failed' | 'uncertain'; message_id: string | null; detail: string | null }>(
       `/v1/sessions/${encodeURIComponent(sessionId)}/send`, {
@@ -1406,6 +1415,15 @@ export const api = {
   /* ------------------------------------------------------------ 生活 */
   activity(): Promise<ActivityResponse> {
     return request<ActivityResponse>('/v1/activity');
+  },
+  activityNotices(id: string): Promise<{ notices: import('./types').ActivityNotice[] }> {
+    return request(`/v1/activity/${encodeURIComponent(id)}/notices`);
+  },
+  amendActivity(id: string, notice: string | null, change: {not_before: string} | {cancel: true} | {reassess: true}): Promise<unknown> {
+    const path = notice === null ? 'schedule' : `notices/${encodeURIComponent(notice)}`;
+    return request(`/v1/activity/${encodeURIComponent(id)}/${path}`, {
+      method: 'PATCH', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(change),
+    });
   },
   goals(): Promise<GoalsResponse> {
     return request<GoalsResponse>('/v1/goals');

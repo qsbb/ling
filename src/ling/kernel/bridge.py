@@ -1637,8 +1637,9 @@ class InboundBridge:
         if reply_text and delivery.parts_sent > 0:
             # 对方真的看见了，这一句才算进客套闭环的判据（看的是双方）。
             record_actor_utterance(window.id, reply_text, actor_id=self._actor_id)
-            if shared_watch is not None and shared_watch.watched and self._settings is not None:
-                # 真的看成、也聊过了，才记进自述台账：之后被问起能前后一致。
+            if (shared_watch is not None and shared_watch.page_opened and not is_group
+                    and self._settings is not None):
+                # 资料页只证明打开。群内行为不能被公开自述带到其他群。
                 self._record_watch_note(
                     shared_watch.title,
                     is_group=is_group,
@@ -2482,9 +2483,11 @@ class InboundBridge:
             emit_event(
                 logger,
                 logging.INFO,
-                event_name="shared_video_watched",
-                message="看了对方分享的B站视频" if watch.watched else "对方分享的B站视频没能打开",
-                attributes={"watched": watch.watched},
+                event_name="shared_video_observation",
+                message=("使用已有视频资料" if watch.cached else
+                         "打开了视频资料页" if watch.page_opened else "没有读到视频资料"),
+                attributes={"page_opened": watch.page_opened, "watched": watch.watched, "cached": watch.cached,
+                            "subtitle_starts": list(watch.subtitle_starts)},
             )
         return watch
 
@@ -2495,22 +2498,22 @@ class InboundBridge:
         is_group: bool = False,
         subject_id: str | None = None,
     ) -> bool:
-        """把「我看了B站视频《…》」写进自述台账。失败只记日志，返回是否写入。"""
+        """仅私聊内记下打开资料页，不记作观看视频。"""
         from ling.domains.persona.self_canon import SELF_CANON_FILENAME, SelfCanonStore
         from ling.domains.world.bili_watch import CANON_TTL_HOURS
         from ling.domains.world.danmaku_digest import build_bili_watch_canon_entry
 
-        if self._settings is None or not (title or "").strip():
+        if self._settings is None or is_group or not subject_id or not (title or "").strip():
             return False
-        scoped_subject_id = subject_id if not is_group else None
         try:
             entry = build_bili_watch_canon_entry(
                 actor_id=self._actor_id,
                 video_title=title,
+                page_only=True,
                 impression="",
                 ttl_hours=CANON_TTL_HOURS,
-                visibility="actor_public" if is_group else "subject_private",
-                subject_id=scoped_subject_id,
+                visibility="subject_private",
+                subject_id=subject_id,
             )
             SelfCanonStore(self._settings.data_dir / SELF_CANON_FILENAME).add_entry(entry)
         except (OSError, ValueError) as exc:
@@ -2904,6 +2907,7 @@ class InboundBridge:
             # 而那批消息可能来自陌生人——把"对主人的熟悉度"当成"对说话人
             # 的熟悉度"是错误归属。
             subject_id=None if is_group else subject_id,
+            include_activity=True,
         )
         if attention_note:
             base_reader = situation_reader

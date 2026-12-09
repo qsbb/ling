@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 
 from sqlalchemy import select
@@ -28,7 +29,8 @@ def finish(task: DesktopTaskRow, state: TaskState, reason: TaskReason | None, no
 
 
 async def active_task(
-    session: AsyncSession, device: DesktopDeviceRow, now: datetime,
+    session: AsyncSession, device: DesktopDeviceRow, now: datetime, *,
+    on_terminal: Callable[[AsyncSession, DesktopTaskRow, datetime], Awaitable[None]] | None = None,
 ) -> DesktopTaskRow | None:
     task = await session.scalar(select(DesktopTaskRow).where(
         DesktopTaskRow.actor_id == device.actor_id, DesktopTaskRow.state.in_(ACTIVE),
@@ -44,6 +46,8 @@ async def active_task(
         finish(task, "interrupted", "authorization_expired" if expired_grant else "lease_expired", now)
         if not expired_grant:
             device.paused = True
+    if on_terminal:
+        await on_terminal(session, task, now)
     return None
 
 
@@ -59,23 +63,26 @@ def current_grant(device: DesktopDeviceRow, now: datetime) -> DesktopActivityGra
     if device.activity_grant is None:
         return None
     grant = DesktopActivityGrant.model_validate(device.activity_grant)
-    if grant.decision in {"pending", "deciding"} and grant.end_at <= now:
+    if grant.decision in {"pending", "deciding", "available"} and grant.end_at <= now:
         grant.decision = "expired"
         store_grant(device, grant)
     return grant
 
 
 async def revoke_grant(
-    session: AsyncSession, device: DesktopDeviceRow, now: datetime,
+    session: AsyncSession, device: DesktopDeviceRow, now: datetime, *,
+    on_terminal: Callable[[AsyncSession, DesktopTaskRow, datetime], Awaitable[None]] | None = None,
 ) -> DesktopActivityGrant | None:
     grant = current_grant(device, now)
     if grant is None:
         return None
-    task = await active_task(session, device, now)
+    task = await active_task(session, device, now, on_terminal=on_terminal)
     if task is not None and task.source == "life" and task.id == str(grant.task_id):
         state: TaskState = "interrupted" if task.state == "running" else "cancelled"
         finish(task, state, "authorization_revoked", now)
-    if grant.decision in {"pending", "deciding", "queued"}:
+        if on_terminal:
+            await on_terminal(session, task, now)
+    if grant.decision in {"pending", "deciding", "available", "queued"}:
         grant.decision = "revoked"
         store_grant(device, grant)
     return grant

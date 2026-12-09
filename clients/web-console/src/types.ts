@@ -1635,6 +1635,7 @@ export interface ConsentUpdate {
 /* ---------------------------------------------------------------- 生活 */
 
 export interface ActivityRecord {
+  checkpoint?: { goal?: string; outcome?: string; not_before?: string };
   activity_id: string;
   kind: string;
   state: string;
@@ -1649,7 +1650,16 @@ export interface ActivityRecord {
   completion_evidence: string | null;
 }
 
+export interface ActivityNotice {
+  notice_id: string;
+  window_id: string;
+  message_id: string;
+  not_before: string | null;
+  cancelled_at: string | null;
+}
+
 export interface ActivityResponse {
+  can_manage?: boolean;
   current: ActivityRecord | null;
   history: ActivityRecord[];
   note: string;

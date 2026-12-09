@@ -252,7 +252,7 @@ def is_fact_eligible(row: object) -> bool:
     if hasattr(row, "completion_evidence"):
         if str(getattr(row, "state", "completed")) != "completed":
             return False
-        return activity_evidence_kind(row) in FACT_KINDS
+        return getattr(row, "origin", None) != "simulated" and activity_evidence_kind(row) in FACT_KINDS
     return experience_evidence_kind(row) in FACT_KINDS
 
 
@@ -290,6 +290,8 @@ async def fact_eligible_experiences(
     没有 ``activity:`` 来源标签的行（未来 scene/milestone 之类）保守排除；
     要放进事实层，就得像活动派生一样把证据种类写进来并有意修改本规则。
     """
+    from ling.domains.activity_sources import source_current, unbound
+
     candidates = [row for row in rows if experience_evidence_kind(row) in FACT_KINDS]
     if not candidates:
         return []
@@ -307,6 +309,12 @@ async def fact_eligible_experiences(
             (source := sources.get(activity_id)) is None or not is_fact_eligible(source)
             for activity_id in source_ids
         ):
+            continue
+        if any(sources[aid].actor_id != row.actor_id or sources[aid].origin != row.origin
+               or (row.visibility == "public" and sources[aid].visibility != "public")
+               for aid in source_ids):
+            continue
+        if not all([await unbound(session, sources[aid]) and await source_current(session, sources[aid]) for aid in source_ids]):
             continue
         eligible.append(row)
         if limit is not None and len(eligible) >= limit:

@@ -147,6 +147,121 @@ def _platform_sender(request: Request, window: Window) -> tuple[ChannelConnector
     return connector, None
 
 
+class PlatformShareBody(BaseModel):
+    client_message_id: IdStr
+    source_window_id: IdStr
+    source_message_id: IdStr
+    format: Literal["original", "public_link"]
+    public_url: str | None = Field(default=None, max_length=1000)
+    knowledge_id: IdStr | None = None
+    attachment_evidence_id: IdStr | None = None
+
+
+@router.post("/sessions/{session_id}/share")
+async def share_from_window(
+    session_id: str, body: PlatformShareBody, request: Request, auth: CurrentAuth,
+    conversation: ConversationDep, settings: SettingsDep,
+) -> dict[str, str]:
+    """Save a selected source or hand its public URL to the speech delivery lane."""
+    from ling.contracts.v1 import Modality
+    from ling.kernel.im_share import (
+        choose,
+        observed_url,
+        public_source_for,
+        route_stamp,
+        select_owner_share,
+    )
+
+    if auth.user.role != "owner":
+        raise LingError(ErrorCode.forbidden, "需要所有者权限", status_code=403)
+    source = await conversation.get_window(body.source_window_id, subject_id=auth.user.subject_id)
+    target = await conversation.get_window(session_id, subject_id=auth.user.subject_id)
+    message = await conversation.session.get(Message, body.source_message_id)
+    if (not message or message.window_id != source.id or source.actor_id != settings.actor_id
+            or target.actor_id != settings.actor_id or source.archived or message.retracted_at
+            or message.recalled_at or message.memory_hidden_at or message.state != "completed"):
+        raise not_found("找不到这条来源消息")
+    # A request key cannot be reused to switch target, source, format, or attachment.
+    try:
+        selection, previous = await select_owner_share(
+            conversation.session, actor=settings.actor_id, subject=auth.user.subject_id,
+            request_key=body.client_message_id, target=target, source_id=message.id,
+            choice=(body.format, body.attachment_evidence_id, body.knowledge_id, body.public_url),
+        )
+    except ValueError as exc:
+        raise LingError(ErrorCode.conflict, str(exc), status_code=409) from exc
+    if previous:
+        return previous
+    fingerprint = selection.result_ref
+    manual = (target.channel == "qqbot" or
+              (target.channel == "onebot" and body.format == "original" and bool(body.attachment_evidence_id)))
+    if manual:
+        # This request may cross the process boundary. Persist its claim *before*
+        # touching the provider: a crash after acceptance must not cause a second send.
+        stamp = route_stamp(target)
+        selection.result_ref = fingerprint + "|uncertain|"
+        await conversation.session.commit()
+        for row in (source, target, message):
+            await conversation.session.refresh(row)
+        if (source.archived or source.subject_id != auth.user.subject_id or message.window_id != source.id
+                or source.actor_id != settings.actor_id or message.retracted_at or message.recalled_at
+                or message.memory_hidden_at or message.state != "completed" or route_stamp(target) != stamp):
+            raise LingError(ErrorCode.conflict, "来源或目标已变化，没有发送", status_code=409)
+    if body.format == "original" and body.attachment_evidence_id and source.channel == "web" and target.channel in {"onebot", "qqbot"}:
+        connector, _ = _platform_sender(request, target)
+        if (source.subject_id == auth.user.subject_id and message.role == "user"
+                and message.sender_subject_id == auth.user.subject_id and connector
+                and target.platform_account_ref and connector.capabilities().supports_media
+                and connector.capabilities().media_supported(Modality.image)):
+            selected = await _owner_uploaded_image(conversation, settings, auth.user.subject_id,
+                                                   source, message, body.attachment_evidence_id)
+            if selected:
+                attachment, mime = selected
+                # The target only receives the explicitly selected bytes. No caption, foreign
+                # evidence ID, private filename, source window, or platform reference is copied.
+                sent = await _deliver_manual(
+                    conversation, connector, target, subject=auth.user.subject_id, text="",
+                    outgoing=[attachment], metadata=[{"kind": "image", "label": "图片", "mime": mime}],
+                    plan="owner-share:" + selection.key,
+                )
+                if sent.state != "failed":
+                    selection.result_ref = fingerprint + "|" + sent.state + "|" + (sent.message_id or "")
+                    return sent.model_dump(exclude_none=True)
+                # A definite platform refusal keeps a private draft. Uncertain sends never retry.
+    kid = body.knowledge_id
+    if body.format == "public_link" and body.public_url and not kid:
+        kid = await public_source_for(conversation.session, message=message, url=body.public_url)
+    ref = f"share_msg:{message.id}:{kid}" if body.format == "public_link" and kid else (
+        f"keep:{message.id}:{target.id}"
+    )
+    usable = target.channel == "web" and not target.archived
+    if target.channel != "web":
+        connector, _ = _platform_sender(request, target)
+        caps = connector.capabilities() if connector is not None else None
+        usable = bool(caps and caps.supports_proactive and Modality.text in caps.modalities)
+        if (target.channel == "qqbot" and caps and not caps.supports_proactive
+                and body.format == "public_link" and target.platform_account_ref and Modality.text in caps.modalities):
+            url = await observed_url(conversation.session, actor=settings.actor_id, source_ref=ref, target=target)
+            if url:
+                # Use only the destination's own live passive reply window. The source
+                # message ID cannot authorize a reply on the other endpoint.
+                sent = await _deliver_manual(
+                    conversation, connector, target, subject=auth.user.subject_id, text=url,
+                    outgoing=[], metadata=[], plan="owner-share:" + selection.key,
+                )
+                if sent.state != "failed":
+                    selection.result_ref = fingerprint + "|" + sent.state + "|" + (sent.message_id or "")
+                    return sent.model_dump(exclude_none=True)
+    try:
+        state, intent_id = await choose(conversation.session, actor=settings.actor_id, target=target,
+                                        ref=ref, key=body.client_message_id, may_send=usable,
+                                        origin="user_statement")
+    except ValueError as exc:
+        raise LingError(ErrorCode.conflict, str(exc), status_code=409) from exc
+    selection.result_ref = fingerprint + "|" + state + "|" + intent_id
+    return {"state": state, "intent_id": intent_id}
+
+
 class PlatformSendBody(BaseModel):
     client_message_id: IdStr
     text: str = Field(default="", max_length=8000)
@@ -169,15 +284,11 @@ async def send_as_ling(
     """Send into a real platform window without creating a model turn."""
     from base64 import b64encode
 
-    from sqlalchemy.dialects.postgresql import insert
-
     from ling.api.routes.media import _read_local_preview_image
-    from ling.capabilities.delivery import DeliveryService
     from ling.domains.media.service import MediaEvidenceService
     from ling.domains.media.stickers import StickerStore
     from ling.infra.models import IdempotencyKey
     from ling.infra.platform_messages import PLATFORM_MESSAGE_ID_SCOPE
-    from ling.infra.security import new_id
 
     if auth.user.role not in {"owner", "admin"}:
         raise LingError(ErrorCode.forbidden, "需要管理员权限", status_code=403)
@@ -228,9 +339,56 @@ async def send_as_ling(
         )
         if native_quote is None:
             raise not_found("找不到当前会话可引用的原消息")
+    return await _deliver_manual(
+        conversation, connector, window, subject=auth.user.subject_id, text=text,
+        outgoing=outgoing, metadata=metadata, native_quote=native_quote,
+        reply_id=body.reply_to_message_id, plan=f"web-send:{window.id}:{body.client_message_id}",
+    )
+
+
+async def _owner_uploaded_image(conversation, settings, subject: str, window, message, eid):
+    import hashlib
+    from base64 import b64encode
+
+    from ling.api.routes.media import _read_local_preview_image
+    from ling.domains.media.service import MediaEvidenceService, dedupe_key_for
+    from ling.infra.models import MediaEvidenceRow
+
+    if not any(a.get("evidence_id") == eid and a.get("kind") == "image"
+               for a in (message.attachments_json or []) if isinstance(a, dict)):
+        return None
+    evidence = await MediaEvidenceService(conversation.session, actor_id=settings.actor_id).get(
+        eid, window_id=window.id, require_authorization=True,
+    )
+    if (not evidence or evidence.subject_id != subject or evidence.kind != "image"
+            or evidence.origin != "user_upload"):
+        return None
+    loaded = _read_local_preview_image(evidence.media_ref, media_root=settings.data_dir / "media")
+    if not loaded or len(loaded[0]) > 5_000_000:
+        return None
+    data, mime = loaded
+    row = await conversation.session.get(MediaEvidenceRow, eid)
+    upload = f"pending:upload:{hashlib.sha256(data).hexdigest()[:32]}"
+    if not row or row.dedupe_key not in {dedupe_key_for(upload), dedupe_key_for(
+        f"{upload}:grant:{row.consent_subject_id}:{row.consent_revision}"
+    )}:
+        return None
+    return OutboundAttachment(kind=AttachmentKind.image,
+                              ref="base64://" + b64encode(data).decode("ascii"), mime_type=mime), mime
+
+
+async def _deliver_manual(conversation, connector, window, *, subject, text, outgoing, metadata, plan,
+                          native_quote=None, reply_id=None) -> PlatformSendOut:
+    from sqlalchemy.dialects.postgresql import insert
+
+    from ling.capabilities.delivery import DeliveryService
+    from ling.infra.models import IdempotencyKey
+    from ling.infra.platform_messages import PLATFORM_MESSAGE_ID_SCOPE
+    from ling.infra.security import new_id
+
     await conversation.session.execute(
         sql_text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
-        {"key": f"ling-web-send:{window.id}:{body.client_message_id}"},
+        {"key": plan},
     )
     outcome = await DeliveryService(conversation.session).deliver(
         connector=connector,
@@ -238,9 +396,9 @@ async def send_as_ling(
             operation_id="", window_ref=window.platform_reference, text=text, reply_to=native_quote,
             is_group=window_target(window)[1] == "group", attachments=outgoing,
         ),
-        actor_id=window.actor_id, subject_id=auth.user.subject_id,
+        actor_id=window.actor_id, subject_id=subject,
         payload_extra={"manual_window_id": window.id},
-        plan_id=f"web-send:{window.id}:{body.client_message_id}", part_ordinal=0,
+        plan_id=plan, part_ordinal=0,
     )
     if not outcome.delivered:
         if outcome.state == OperationState.uncertain:
@@ -249,8 +407,6 @@ async def send_as_ling(
         return PlatformSendOut(state="failed", detail=(
             "当前渠道不支持这条消息" if unsupported else "平台未能发送这条消息"
         ))
-    if outcome.skipped:
-        return PlatformSendOut(state="sent")
     native_id = outcome.receipt.platform_message_id if outcome.receipt is not None else None
     if not native_id:
         return PlatformSendOut(state="uncertain", detail="平台未返回消息编号，未自动重发")
@@ -265,7 +421,7 @@ async def send_as_ling(
         return PlatformSendOut(state="sent", message_id=existing)
     saved = await conversation.add_message(
         window.id, role="actor", text=text, origin=Origin.tool_receipt,
-        reply_to_message_id=body.reply_to_message_id, attachments_json=metadata,
+        reply_to_message_id=reply_id, attachments_json=metadata,
     )
     await conversation.session.execute(insert(IdempotencyKey).values(
         id=new_id("idem"), scope=PLATFORM_MESSAGE_ID_SCOPE, key=saved.message_id, result_ref=native_id,

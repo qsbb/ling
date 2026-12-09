@@ -42,6 +42,19 @@ async def source_visibility(
         original = await session.get(IntentRow, note.intent_id)
         if not original or original.actor_id != actor:
             return None
+        if original.source_kind == "message":
+            from ling.infra.memory_privacy import active_message, open_purge_exists
+            from ling.infra.models import Message
+            prefix, _, key = (original.source_ref or "").partition(":")
+            if prefix not in {"message", "msg"} or not await session.scalar(
+                select(Message.id).join(Window, Window.id == Message.window_id).where(
+                    Message.id == key, active_message(), Message.recovery_record_only.is_(False),
+                    Window.actor_id == actor, Window.id == original.window_id,
+                    Window.subject_id == original.subject_id, Window.archived.is_(False),
+                    ~open_purge_exists(Window.subject_id),
+                )
+            ):
+                return None
         if original.source_kind == "self" and not await source_visibility(
             session,
             actor=actor,
@@ -82,7 +95,7 @@ async def source_visibility(
                 ActivityRow.started_at.is_not(None),
             )
         )
-        if not segment or segment.actor_id != actor or not began:
+        if not segment or segment.actor_id != actor or segment.status in {"cancelled", "superseded"} or not began:
             return None
         return (
             (segment.visibility or "actor_private")

@@ -4661,43 +4661,24 @@ async def _advance_timeline_boundaries(
     await offer_activity(session, actor_id=actor_id, view=view, now=now)
     actions: list[str] = []
 
-    current = await activity.current()
-    # ① 来源段结束或取消，先结算，再推进下一段。
-    if (
-        current is not None
-        and current.schedule_segment_id
-        and current.state in {"running", "proposed", "paused"}
-    ):
-        if not view.covers_segment(current.schedule_segment_id):
-            settled = await activity.advance_simulation(current.schedule_segment_id, now=now, active=False)
-            if settled is None and current.state != "paused":
-                ended = await activity.end_schedule_window(current.schedule_segment_id, now=now)
+    scheduled = await activity.scheduled()
+    for item in scheduled:
+        if item.schedule_segment_id and not view.covers_segment(item.schedule_segment_id):
+            settled = await activity.advance_simulation(item.schedule_segment_id, now=now, active=False)
+            if settled is None and item.state != "paused":
+                ended = await activity.end_schedule_window(item.schedule_segment_id, now=now)
                 settled = ended.action
             if settled:
-                actions.append(f"end:{current.schedule_segment_id}:{settled}")
-                current = await activity.current()
-    elif (
-        current is not None
-        and current.schedule_segment_id is None
-        and current.plan_id
-        # 切到新时间轴之前就在跑的旧活动：窗口结束也只暂停（不回退成完成路径）。
-        and current.state == "running"
-        and await _plan_window_ended(session, current.plan_id, now=now)
-    ):
-        await activity.transition(current.activity_id, "paused", now=now)
-        actions.append(f"end_legacy:{current.activity_id}")
-        current = await activity.current()
+                actions.append(f"end:{item.schedule_segment_id}:{settled}")
+        elif item.plan_id and not item.schedule_segment_id and item.state == "running" and await _plan_window_ended(session, item.plan_id, now=now):
+            await activity.transition(item.activity_id, "paused", now=now)
+            actions.append(f"end_legacy:{item.activity_id}")
 
-    # ② 睡眠锚点覆盖此刻：暂停 + 场景 rest。睡眠不产生活动。
     if view.sleep is not None:
-        if (
-            current is not None
-            and current.state == "running"
-            and current.origin == "simulated"
-        ):
-            await activity.transition(current.activity_id, "paused", now=now)
-            actions.append(f"sleep_pause:{current.activity_id}")
-            current = await activity.current()
+        for item in await activity.scheduled():
+            if item.state == "running":
+                await activity.transition(item.activity_id, "paused", now=now)
+                actions.append(f"sleep_pause:{item.activity_id}")
         scene = await presence.scene(now=now)
         # Awake rest carries an activity id; sleep must not inherit it when
         # two adjacent segments happen to share the same scene label.
@@ -4772,7 +4753,7 @@ async def _advance_timeline_boundaries(
     # ④ 此刻没有任何覆盖段：场景回 unknown，别拿旧场景自述。
     # 只有"她还声称在做事、但其实没有活动在跑"时才清：对话场景（chat）由
     # 对话路径维护，不在这里踩掉。
-    if current is None or current.state != "running":
+    if not any(item.state == "running" for item in await activity.scheduled()):
         scene = await presence.scene(now=now)
         if scene.state not in {"unknown", "chat"}:
             await presence.clear_scene(now=now)
@@ -4782,7 +4763,7 @@ async def _advance_timeline_boundaries(
 
 @handler("activity.notice.recognize")
 async def handle_activity_notice(payload: dict) -> None:
-    from ling.domains.activity.notices import recognize
+    from ling.kernel.activity_notices import recognize
 
     await recognize(get_settings(), _MEMORY_ROUTER, **payload)
 
@@ -4791,6 +4772,11 @@ async def handle_activity_notice(payload: dict) -> None:
 async def handle_activity_intent_consider(payload: dict) -> None:
     from ling.kernel.independent_activity import consider
 
+    if "request_id" in payload:
+        from ling.kernel.desktop_activity import decide_activity
+
+        await decide_activity(get_settings(), _MEMORY_ROUTER, clock=utcnow, **payload)
+        return
     await consider(get_settings(), _MEMORY_ROUTER, source_activity_id=payload["source_activity_id"], now=utcnow())
 
 
@@ -4854,77 +4840,36 @@ async def handle_life_tick(payload: dict) -> None:
             return
 
         awake = routine.is_awake(now)
-        current = await activity.current()
-
+        # Legacy plans advance independently of both attention and the newer segment timeline.
+        scheduled = [a for a in await activity.scheduled() if a.plan_id and not a.schedule_segment_id]
         if not awake:
-            # 该歇了：把进行中的模拟活动暂停（不是完成——没做完就不算做完）
-            if current is not None and current.state == "running":
-                if current.origin == "simulated":
-                    await activity.transition(current.activity_id, "paused")
-                await presence.commit_scene(state="rest", origin="simulated")
-            elif current is None:
-                await presence.commit_scene(state="rest", origin="simulated")
+            for item in scheduled:
+                if item.state == "running":
+                    await activity.transition(item.activity_id, "paused")
+            await presence.commit_scene(state="rest", origin="simulated")
             return
 
-        # 计划窗口已结束且活动还在跑 → 收尾（**模拟活动**才有这条路径）。
-        # 没有这条路径的话，活动永远不会 completed，自我时间线永远是空的。
-        # 证据只描述"模拟活动的窗口结束了"，不冒充真实世界发生了什么。
-        # **只对旧 `agenda_plans` 的活动生效**：带 `schedule_segment_id` 的新时间轴
-        # 活动走上面那条分支，不会到这里（多一层防御，不靠调用顺序）。
-        if (
-            current is not None
-            and current.state == "running"
-            and current.origin == "simulated"
-            and current.plan_id
-            and current.schedule_segment_id is None
-            and await _plan_window_ended(session, current.plan_id, now=now)
-        ):
-            try:
+        for item in scheduled:
+            if item.state == "running" and await _plan_window_ended(session, item.plan_id, now=now):
                 await activity.transition(
-                    current.activity_id,
-                    "completed",
-                    completion_evidence=(
-                        f"模拟活动「{current.kind}」的计划时段已结束（非真实经历）"
-                    ),
+                    item.activity_id, "completed", completion_evidence=f"模拟活动「{item.kind}」的计划时段已结束",
                 )
-                await agenda.on_activity_completed(current.plan_id)
-                await presence.clear_scene()
-                logger.info("生活推进：收尾 %s", current.kind)
-            except Exception as exc:  # noqa: BLE001
-                logger.info("活动收尾失败: %s", exc)
-            current = await activity.current()
-
-        # 醒着：有到点的计划就开一件
-        if current is None or current.state in {"proposed", "paused"}:
-            due = await agenda.due_plans(now=now)
-            if due:
-                plan = due[0]
-                if current is not None and current.state == "paused":
-                    await activity.transition(current.activity_id, "running")
-                    await presence.commit_scene(
-                        state="focus",
-                        activity_id=current.activity_id,
-                        origin="simulated",
-                    )
-                else:
-                    proposed = await activity.propose(
-                        kind=plan.kind,
-                        plan_id=plan.plan_id,
-                        origin="simulated",
-                        source_event_ids=[f"plan:{plan.plan_id}"],
-                    )
-                    await activity.transition(proposed.activity_id, "running")
-                    await agenda.set_state(plan.plan_id, "active")
-                    await presence.commit_scene(
-                        state="focus",
-                        activity_id=proposed.activity_id,
-                        origin="simulated",
-                    )
-                logger.info("生活推进：开始 %s", plan.title)
-            elif current is None:
-                # 没有计划也没有活动：不硬编一个"我在看书"。
-                # 把场景收回到 unknown，让"被问在干什么"能诚实回答。
-                await presence.clear_scene()
+                await agenda.on_activity_completed(item.plan_id)
+        due = await agenda.due_plans(now=now)
+        for plan in due:
+            if plan.end_at and plan.end_at <= now:
+                continue
+            existing = next((item for item in scheduled if item.plan_id == plan.plan_id), None)
+            if existing and existing.state == "running":
+                continue
+            if existing is None:
+                existing = await activity.propose(kind=plan.kind, plan_id=plan.plan_id, origin="simulated",
+                                                  source_event_ids=[f"plan:{plan.plan_id}"])
+                await agenda.set_state(plan.plan_id, "active")
+            await activity.transition(existing.activity_id, "running")
+            await presence.commit_scene(state="focus", activity_id=existing.activity_id, origin="simulated")
+        if not due:
+            await presence.clear_scene()
 
 
 @handler("memory.archive")

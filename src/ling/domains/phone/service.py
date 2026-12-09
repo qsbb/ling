@@ -207,6 +207,23 @@ class PhoneService:
             return False
         return view.next_look_at <= (now or utcnow())
 
+    async def observe_qq_view(self, *, message_count: int, now: datetime | None = None) -> None:
+        """An explicit successful QQ viewport action; not a physical unlock, reply or read receipt."""
+        from sqlalchemy.dialects.postgresql import insert
+
+        from ling.infra.models import PhoneStateRow
+
+        if message_count < 1:
+            return
+        at = now or utcnow()
+        values = {"last_looked_at": at, "last_result": f"QQ 会话视窗返回 {message_count} 条消息"}
+        stmt = insert(PhoneStateRow).values(actor_id=self._actor_id, **values)
+        await self._session.execute(stmt.on_conflict_do_update(
+            index_elements=[PhoneStateRow.actor_id], set_=values,
+            where=(PhoneStateRow.last_looked_at.is_(None) | (PhoneStateRow.last_looked_at <= at)),
+        ))
+        # Do not copy content, infer a reply, or reschedule the next look.
+
     async def start_watching(
         self,
         *,

@@ -148,7 +148,7 @@ async def test_life_tick_starts_an_activity_from_a_due_plan(web_env, monkeypatch
     await worker.handle_life_tick({})
 
     async with session_scope() as session:
-        current = await ActivityService(session, actor_id="actor_ling").current()
+        current, = await ActivityService(session, actor_id="actor_ling").scheduled()
     assert current is not None, "到点的计划没有变成活动"
     assert current.state == "running"
     assert current.origin == "simulated", "模拟活动必须标明来源，不能冒充真实经历"
