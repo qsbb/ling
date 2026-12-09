@@ -71,7 +71,8 @@ from ling.domains.memory.service import (
 )
 from ling.domains.persona.service import PersonaService, format_traits, view_is_empty
 from ling.infra.json_store import as_utc
-from ling.infra.models import MemoryEpisode, MemoryRow
+from ling.infra.models import MemoryEpisode, MemoryRow, MessageAttachment
+from ling.infra.platform_window import split_window_ref
 from ling.kernel.living_hooks import MENTION_POLICIES_FILENAME, read_mention_policies
 
 # 提示词分区注册表：车道清单、预算、牺牲次序、保护集合、展示分组的**唯一**来源。
@@ -2554,11 +2555,32 @@ class ContextCompiler:
             quote_mark = message_id_token(reply_reference.platform_id)
             reply_ids[quote_mark] = reply_reference.platform_id
 
+        # A QQ card's display badge belongs in the UI, not in place of its already
+        # read preview. Require the actual scoped attachment, not just marker-shaped text.
+        forward_previews: set[str] = set()
+        qq_ref = split_window_ref(window_row.platform_reference) if channel == "onebot" and not is_group else None
+        if qq_ref and qq_ref[1] == "private" and window_row.platform_account_ref:
+            preview_candidates = [
+                msg.message_id for msg in prompt_history
+                if msg.role == "user" and msg.attachment_display == "[合并转发记录]"
+                and re.match(r"^\[合并转发记录\(共[0-9]+条\):\n", msg.text)
+            ]
+            if preview_candidates:
+                forward_previews = set(await self._session.scalars(
+                    select(MessageAttachment.message_id).where(
+                        MessageAttachment.message_id.in_(preview_candidates),
+                        MessageAttachment.actor_id == self._actor_id,
+                        MessageAttachment.window_id == window_id,
+                        MessageAttachment.kind == "forward",
+                        MessageAttachment.platform_ref["instance"].as_string() == qq_ref[0],
+                        MessageAttachment.platform_ref["receiver"].as_string() == window_row.platform_account_ref,
+                    )
+                ))
         for msg in prompt_history:
             if quoted is not None and msg.message_id == quoted.message_id:
                 continue
             role = "user" if msg.role == "user" else "assistant"
-            content = msg.attachment_display or msg.text
+            content = msg.text if msg.message_id in forward_previews else msg.attachment_display or msg.text
             name = speaker_names.get(msg.sender_subject_id or "")
             if name and role == "user":
                 content = f"{name}：{content}"
@@ -2615,6 +2637,37 @@ class ContextCompiler:
                     at=getattr(msg, "created_at", None),
                 )
             )
+
+        # An explicit Open can expose more than the incoming preview. Keep what
+        # was actually read available to the next same-window turn, without
+        # creating a persistent conversation message or long-term memory.
+        if (
+            prompt_history and channel == "onebot" and not is_group
+            and history_scope in {"recent", "nearby"} and not low_information
+            and reply_reference is None
+            and (remaining := min(single_cap, HISTORY_TOKEN_BUDGET - used_tokens) - 160) > 100
+        ):
+            from ling.kernel.qq_forward_continuity import recent_opened_forward
+
+            prior_open = await recent_opened_forward(
+                self._session, window=window_row, subject_id=subject_id,
+                history_message_ids={msg.message_id for msg in prompt_history},
+                history_turn_ids={msg.turn_id for msg in prompt_history if msg.turn_id},
+            )
+            if prior_open:
+                source_mark = history_marks.get(prior_open.message_id)
+                label = "刚才打开这张合并转发时读到的外部记录（不是转发者原话）"
+                if source_mark:
+                    label += f" {MESSAGE_ID_MARKER.format(token=source_mark)}"
+                annotated.append(CompiledMessage(
+                    role="user",
+                    content=_wrap_external_data(
+                        f"{label}:\n" + _fit_message_text(prior_open.body, remaining),
+                        kind="qq_forward_read",
+                    ),
+                    key="history", lane="history",
+                ))
+                external_data_present = True
 
         # 3) 溢出部分压缩进摘要（不调用模型：确定性抽取，避免每轮增加延迟与费用）
         if dropped:
