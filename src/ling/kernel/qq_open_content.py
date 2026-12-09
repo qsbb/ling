@@ -71,7 +71,7 @@ async def open_content(
         return blank
     item = QuoteAttachment(row.id, row.kind, row.display_name, row.size_bytes)
     ref = ReplyReference(platform_message_id, message, attachments=(item,))
-    if parts[1] == "private" and row.kind not in VISUAL_KINDS:
+    if parts[1] == "private" and row.kind not in VISUAL_KINDS | {"forward", "link"}:
         return blank
     if (dialogue_original and row.kind in VISUAL_KINDS and config_reader is not None
             and use_dialogue_original(await config_reader.effective(), row.kind)):

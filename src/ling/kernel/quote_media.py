@@ -25,6 +25,7 @@ from ling.ports.speech import SpeechError
 _KINDS = {"image", "emoji", "audio", "video", "forward"}
 _MAX_ITEMS = 8
 _MAX_CHARS = 2400
+_QUOTED_FORWARD_CHARS = 16_000
 
 
 def _excerpt(a: QuoteAttachment, prefix: str, text: str, budget: int) -> QuoteAttachment:
@@ -164,7 +165,8 @@ async def read_target_media(
     if not await visible():
         return blank
     author = reference.message.sender_subject_id
-    deadline = asyncio.get_running_loop().time() + (26 if explicit_open else 6)
+    has_forward = any(item.kind == "forward" for item in reference.attachments)
+    deadline = asyncio.get_running_loop().time() + (26 if explicit_open or has_forward else 6)
     budget = _MAX_CHARS
     results = []
     for i, item in enumerate(reference.attachments):
@@ -199,17 +201,22 @@ async def read_target_media(
             return blank
         try:
             if item.kind == "forward":
-                # Use the connector's existing bounded expansion, not a guess based on a quoted text label.
-                expand = getattr(connector, "_expand_forwards", None)
+                # A selected card is an Open, not the inbound 20-node preview.
+                open_forward = getattr(connector, "_open_forward", None)
                 conf = getattr(connector, "_config", None)
                 fid = row.platform_ref.get("file_id")
-                if not getattr(conf, "forward_parse_enabled", False) or not callable(expand):
+                if not getattr(conf, "forward_parse_enabled", False) or not callable(open_forward):
                     prepared = replace(prepared, read_state="channel_unavailable")
                 elif isinstance(fid, str) and 0 < len(fid) <= 256:
                     async with asyncio.timeout_at(deadline):
-                        blocks = await expand([fid])
-                    if len(blocks) == 1 and blocks[0].startswith("[合并转发记录(共"):
-                        prepared = _excerpt(prepared, "转发预览：", blocks[0], budget)
+                        block = await open_forward(fid)
+                    if block.startswith("[合并转发记录(共"):
+                        if explicit_open:
+                            prepared = _excerpt(prepared, "", block, len(block))
+                        else:
+                            # Inline quotes have a finite context budget. Preserve the true length,
+                            # so a larger card remains a partial observation, not "fully read".
+                            prepared = _excerpt(prepared, "", block, max(budget, _QUOTED_FORWARD_CHARS))
                     else:
                         prepared = replace(prepared, read_state="unavailable")
             elif evidence is None:
@@ -363,6 +370,6 @@ async def read_target_media(
             prepared = replace(
                 prepared, read_state="consent_required", excerpt="", total_chars=None
             )
-        budget -= len(prepared.excerpt)
+        budget -= min(_MAX_CHARS, len(prepared.excerpt))
         results.append(prepared)
     return replace(reference, attachments=tuple(results))

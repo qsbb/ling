@@ -582,6 +582,12 @@ async def handle_memory_extract(payload: dict) -> None:
                 return
             source = matches[0]
             source_ids.append(f"message:{source.id}")
+            from ling.domains.memory.experience import has_forward_preview
+
+            # The inbound display preview contains other people's words, not
+            # durable statements by the person who happened to share the card.
+            if await has_forward_preview(session, window, source):
+                return
 
         # 断言记忆：**模型提炼 + 代码闸门**。
         # 旧实现只匹配「我叫/我喜欢/我住在」三个正则，参照稿明确记录过这条路线的

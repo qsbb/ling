@@ -34,7 +34,7 @@ from ling.domains.goals.service import (
     commitment_source_available,
 )
 from ling.domains.knowledge.service import PROCEDURE_SOURCE_SLOT, procedure_source_available
-from ling.domains.media.service import SEDIMENT_SLOT, readable_media_evidence
+from ling.domains.media.service import INBOUND_SCOPE, SEDIMENT_SLOT, readable_media_evidence
 from ling.domains.memory import recall as recall_engine
 from ling.domains.memory.evidence import (
     HISTORY_QUERY_MARKERS,
@@ -94,6 +94,7 @@ from ling.infra.models import (
     MEMORY_PREFERENCE_VALUE_SLOTS,
     ActorAccount,
     CommitmentRow,
+    ConsentRule,
     KnowledgeItem,
     MediaEvidenceRow,
     MemoryEmbeddingRow,
@@ -102,6 +103,7 @@ from ling.infra.models import (
     MemoryRetrievalLog,
     MemoryRow,
     Message,
+    MessageAttachment,
     Subject,
     Turn,
     User,
@@ -164,6 +166,39 @@ def active_source(
             readable_media_evidence(now=utcnow()), MediaEvidenceRow.describe_failed_at.is_(None),
         ).correlate(MemoryRow).exists()
         eligible = eligible & or_(MemoryRow.slot.is_distinct_from(SEDIMENT_SLOT), current_material)
+        # A selected read pin uses its typed attachment ID as its value. An
+        # ordinary text pin has no value. Keep the former tied to that exact QQ
+        # route and to the original subject's currently permitted evidence.
+        grant = select(ConsentRule.id).where(
+            ConsentRule.subject_id == MemoryRow.subject_id,
+            ConsentRule.scope == INBOUND_SCOPE,
+            ConsentRule.granted.is_(True),
+            or_(ConsentRule.valid_until.is_(None), ConsentRule.valid_until > utcnow()),
+        ).correlate(MemoryRow).exists()
+        source_read = select(MessageAttachment.id).join(Window, Window.id == MessageAttachment.window_id).where(
+            MessageAttachment.id == MemoryRow.value,
+            MessageAttachment.message_id == MemoryRow.source_message_id,
+            Window.id == MemoryRow.source_window_id,
+            Window.subject_id == MemoryRow.subject_id,
+            Window.channel == "onebot", Window.visibility.in_(("window_private", "subject_private")),
+            Window.archived.is_(False), Window.contact_unavailable_reason.is_(None),
+            MessageAttachment.actor_id == Window.actor_id,
+            Window.platform_account_ref == MemoryRow.source_account,
+            MessageAttachment.platform_ref["receiver"].as_string() == Window.platform_account_ref,
+            MessageAttachment.platform_ref["instance"].as_string() == func.split_part(
+                func.coalesce(Window.connector_window_ref, Window.title), ":private:", 1,
+            ),
+            or_(
+                MessageAttachment.kind.in_(("file", "forward", "link")),
+                select(MediaEvidenceRow.id).where(
+                    MediaEvidenceRow.id == MessageAttachment.evidence_id,
+                    readable_media_evidence(now=utcnow()),
+                ).correlate(MessageAttachment).exists(),
+            ),
+        ).correlate(MemoryRow).exists()
+        eligible = eligible & or_(
+            MemoryRow.slot.is_distinct_from("pinned_message"), MemoryRow.value.is_(None), grant & source_read,
+        )
         forgotten_import = select(MemoryImportForgetMarker.source_key).where(
             MemoryImportForgetMarker.source_key == MemoryRow.import_key,
         ).exists()
@@ -920,6 +955,9 @@ class MemoryService:
             import_source=old.import_source,
             import_key=old.import_key,
             slot=old.slot,
+            # A read pin's value locates its consent-gated original attachment;
+            # correcting its wording must not turn off that source check.
+            value=old.value if old.slot == "pinned_message" else None,
             fact_phase=old.fact_phase,
             fact_operation="correct",
             valid_from=old.valid_from if old.fact_phase == "historical" else utcnow(),

@@ -180,7 +180,14 @@ def test_cards_summarize_recognized_providers_and_ignore_host_lookalikes(
     card = {"type": "json", "data": {"data": json.dumps({"meta": {kind: {**fields, link_key: url}}})}}
     body = {"type": "text", "data": {"text": "正文"}}
     parsed = parse_message([card, body])
-    assert parsed.text == parsed.display_text == f"{summary}正文"
+    assert parsed.display_text == f"{summary}正文"
+    if kind == "news":
+        assert parsed.text == f"{summary} {url} 正文"
+        assert len(parsed.link_items()) == 1
+    else:
+        # These known music providers require query parameters; keep their title,
+        # never bypass the existing no-credential/no-query public reader.
+        assert parsed.text == parsed.display_text and not parsed.link_items()
     assert parsed.parts == parsed.media_refs == []
 
     link = urlsplit(url)
@@ -201,7 +208,9 @@ def test_news_link_alias_is_used_only_when_the_primary_link_is_missing(alias: st
     body = {"type": "text", "data": {"text": "正文"}}
 
     parsed = parse_message([card, body])
-    assert parsed.text == parsed.display_text == "[公众号文章《桥梁实验》]正文"
+    assert parsed.display_text == "[公众号文章《桥梁实验》]正文"
+    assert "https://mp.weixin.qq.com/s/FakeArticle" in parsed.text
+    assert len(parsed.link_items()) == 1
 
     news["jumpUrl"] = "https://other.invalid"
     parsed = parse_message([card, body])
@@ -304,3 +313,81 @@ async def test_turn_delivery_sends_light_actions_even_without_text(
         ]
     else:
         session.add.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_open_forward_reads_all_95_nodes_but_ingress_is_still_a_preview() -> None:
+    from ling.kernel.qq_browse import _OPEN_RESULT_CHARS, _open_page
+    from ling.kernel.qq_open_content import OpenedContent
+
+    nodes = [_node("群友", f"节点 {n:02} 号") for n in range(1, 96)]
+    calls = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/get_forward_msg"
+        calls.append(json.loads(request.content))
+        return _ok({"messages": nodes})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        connector = onebot.OneBotV11Connector(replace(CONFIG, forward_max_nodes=20), http=client)
+        parsed = parse_message([{"type": "forward", "data": {"forward_id": "canonical"}}])
+        assert parsed.forward_ids == [parsed.attachments[0].file_id] == ["canonical"]
+        (preview,) = await connector._expand_forwards(parsed.forward_ids)
+        assert "节点 20 号" in preview and "节点 21 号" not in preview
+        assert "已截断" in preview
+        full = await connector._open_forward(parsed.forward_ids[0])
+    assert calls == [{"id": "canonical", "message_id": "canonical"}] * 2
+    assert all(f"节点 {n:02} 号" in full for n in range(1, 96)) and "已截断" not in full
+    opened = OpenedContent("forward", "readable", "123", "attachment", body=full)
+    encoded, excerpt = _open_page(opened, 0)
+    assert len(encoded) < _OPEN_RESULT_CHARS and excerpt == full
+    assert "next_offset" not in json.loads(encoded)
+
+
+def test_large_forward_pages_are_valid_json_and_tied_to_the_same_record() -> None:
+    from ling.kernel.qq_browse import _OPEN_RESULT_CHARS, _open_page
+    from ling.kernel.qq_open_content import OpenedContent
+
+    text = '\\"转发这一段\n' * 3000
+    opened = OpenedContent("forward", "readable", "123", "attachment", body=text)
+    offset, version, consumed = 0, None, []
+    while True:
+        encoded, excerpt = _open_page(opened, offset, version)
+        result = json.loads(encoded)
+        assert len(encoded) <= _OPEN_RESULT_CHARS and excerpt == result["body"]
+        assert result["offset"] == offset and result["total_chars"] == len(text)
+        consumed.append(excerpt)
+        if "next_offset" not in result:
+            break
+        offset, version = result["next_offset"], result["content_version"]
+        assert json.loads(_open_page(replace(opened, body=text + "变了"), offset, version)[0])["state"] == "content_changed"
+    assert "".join(consumed) == text
+
+
+
+def test_news_card_registers_exact_public_jump_only() -> None:
+    from connectors.onebot.message import source_links
+
+    url = "https://paper.example.test/local/story"
+    card = {"type": "json", "data": {"data": {"meta": {"news": {
+        "title": "市集改期", "jumpUrl": url,
+        "url": "https://wrong.example.test/alias", "preview": "https://wrong.example.test/image",
+    }}}}}
+    parsed = parse_message([card])
+    assert parsed.display_text == "[链接卡片《市集改期》]"
+    (link,) = parsed.link_items()
+    assert link.display_name == "paper.example.test"
+    assert source_links(parsed.text) == {link.file_id: (url, "paper.example.test")}
+    card["data"]["data"]["meta"]["news"]["jumpUrl"] = url + "?token=SECRET_FIXTURE"
+    unsafe = parse_message([card])
+    assert not unsafe.link_items() and "SECRET_FIXTURE" not in unsafe.text
+
+
+
+@pytest.mark.parametrize("question", ["那个链接别打开", "展开前面那份聊天记录？不用展开了", "这个链接先不要点"])
+def test_negative_reference_does_not_auto_open(question: str) -> None:
+    from ling.kernel.qq_browse import mentioned_card_kinds
+
+    assert not mentioned_card_kinds(question)
+    assert mentioned_card_kinds("打开刚才那个链接") == {"link"}
+    assert mentioned_card_kinds("上面那个聊天记录讲了啥") == {"forward"}

@@ -150,12 +150,15 @@ async def execute_command(
             return "已授权这句在指定群接续，有效时间 30 分钟。"
         return "无法续接。请核对群会话、本人账号和跨端公开授权。"
     if kind in {"pin_text", "pin_quote"}:
+        from ling.kernel.qq_forward_continuity import visible_read_for_source
+
         target_message_id = source.id if kind == "pin_text" else quoted_id
         if target_message_id is None:
             return "请引用要记住的消息，或发「记住：内容」。"
         memory_id = await pin_message(
             session, subject_id=subject_id, window=window, message_id=target_message_id,
             service=MemoryService(session, policy=config.memory),
+            read_for_source=visible_read_for_source,
         )
         return f"已固定这条记忆（{memory_id}）。" if memory_id else "现在无法固定这条原话。"
     if kind == "forget":

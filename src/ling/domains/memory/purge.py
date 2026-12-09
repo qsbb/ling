@@ -84,6 +84,7 @@ pending 的 `memory.extract`，payload 里带 `user_text` / `actor_text` 原文�
 | --- | --- |
 | `relationship_events.note` | `note = user_text[:200]`，**就是原文**。但这张表是关系投影（`relationship_states.familiarity/trust`）的可重算来源：删行会让投影再也算不回来，所以只把 `note` 置 NULL，保留 `kind/weight/origin/occurred_at` 这些纯结构化事实 |
 | `outbox_events.payload` | 换成 `{"purged": True}`，行留作"为什么这件事没发生"的解释 |
+| `window_contexts.read_observations` | 只移除来源是该主体消息的附件阅读摘要；保留同窗中其他人的来源与旧聊天摘要 |
 
 ### 保留
 
@@ -319,6 +320,33 @@ async def request_purge(
     )
 
 
+async def _clear_subject_read_observations(session: AsyncSession, subject_id: str) -> int:
+    # Match the retained source message, not the owner of the window. In a group the
+    # owner may differ from the sender; only delete the sender's entries and keep order.
+    result = await session.execute(text("""
+        UPDATE window_contexts AS ctx
+        SET read_observations = (
+            SELECT json_agg(entry.item ORDER BY entry.ordinal)
+            FROM json_array_elements(ctx.read_observations) WITH ORDINALITY AS entry(item, ordinal)
+            WHERE NOT EXISTS (
+                SELECT 1 FROM messages AS src
+                WHERE src.id = entry.item->>'message_id'
+                  AND src.window_id = ctx.window_id AND src.sender_subject_id = :subject_id
+            )
+        )
+        WHERE EXISTS (
+            SELECT 1
+            FROM json_array_elements(
+                CASE WHEN json_typeof(ctx.read_observations) = 'array'
+                     THEN ctx.read_observations ELSE '[]'::json END
+            ) AS candidate(item)
+            JOIN messages AS src ON src.id = candidate.item->>'message_id'
+            WHERE src.window_id = ctx.window_id AND src.sender_subject_id = :subject_id
+        )
+    """), {"subject_id": subject_id})
+    return int(getattr(result, "rowcount", 0) or 0)
+
+
 async def purge_subject(
     session: AsyncSession,
     *,
@@ -359,6 +387,11 @@ async def purge_subject(
                     select(Window.id).where(Window.subject_id == subject_id)
                 )
             ).scalars()
+        )
+
+        # Attachment reads are derived notes, not historical transcript summaries.
+        result.details["window_read_contexts_scrubbed"] = await _clear_subject_read_observations(
+            session, subject_id,
         )
 
         # 1) 记忆行与它们的向量/实体关联。

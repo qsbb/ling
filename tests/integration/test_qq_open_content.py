@@ -127,7 +127,7 @@ async def test_same_open_action_for_picture_voice_video_and_forward(logged_in, m
     await _grant_inbound(logged_in)
     calls = []
 
-    async def get_forward(ids):
+    async def get_forward(ids, *, opened=False):
         calls.append(("forward", ids))
         return ["[合并转发记录(共1条):\n群友：转发里的路线已调整\n]"]
 
