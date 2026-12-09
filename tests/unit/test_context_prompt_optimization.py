@@ -32,6 +32,7 @@ from ling.domains.persona.living_state import (
 from ling.domains.persona.service import PersonaService, PersonaView
 from ling.domains.relationship import continuity, preferences, strata
 from ling.domains.relationship.service import RelationshipService, RelationshipView
+from ling.infra.models import Window
 from ling.kernel import context as context_module
 from ling.kernel import continuity_sharing, env_facts
 from ling.kernel import turn as turn_module
@@ -110,10 +111,15 @@ def inputs(tmp_path, monkeypatch):
             anti_prompt_leak=True,
         ),
     )
-    window = SimpleNamespace(
-        id=WINDOW, visibility="subject_private", channel="qqbot",
-        actor_id=ACTOR, subject_id=SUBJECT, archived=False,
+    window = Window(
+        id=WINDOW, visibility="subject_private", channel="qqbot", title="qqbot-test:private:subject-test",
+        actor_id=ACTOR, subject_id=SUBJECT, archived=False, origin_status="known",
+        origin_scope="qqbot", origin_instance_id="default", platform_account_ref="test-app",
     )
+    # Both the conversation reader and foreground lookup see the same window.
+    # There is no foreground receipt in this fixture.
+    rows = {(Window, WINDOW): window}
+    session.get = AsyncMock(side_effect=lambda model, key, **_: rows.get((model, key)))
 
     async def read_persona(*args, **kwargs):
         return data.persona
