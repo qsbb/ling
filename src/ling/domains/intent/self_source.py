@@ -103,9 +103,9 @@ async def source_visibility(
             else None
         )
     if prefix == "memory" and window_id and subject_id:
+        from ling.domains.audience import AudienceSnapshot
         from ling.domains.memory.service import MemoryService, active_source
         from ling.infra.memory_privacy import open_purge_exists
-        from ling.kernel.audience import AudienceSnapshot
         from ling.settings.service import published_memory_policy
 
         window = await session.get(Window, window_id)

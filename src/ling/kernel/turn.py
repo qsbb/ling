@@ -4235,6 +4235,9 @@ class TurnCoordinator:
                         definitions, role="assistant", allowed_tools=step_tools, stop_active=stop_active,
                     )
                 )
+                tool_stream_scope: _StreamPrivacyOptions = (
+                    {"allow_fallback": False} if any(m.images or m.videos for m in request_messages) else {}
+                )
                 async for chunk, outcome in self._router.stream(
                     config,
                     profile=profile,
@@ -4250,7 +4253,7 @@ class TurnCoordinator:
                     # 本期不主动开并行：各家支持度不同，而"结果按提出顺序
                     # 回灌"已经能容纳乱序完成。留给供应商默认。
                     parallel_tool_calls=None,
-                    **({"allow_fallback": False} if any(m.images or m.videos for m in request_messages) else {}),
+                    **tool_stream_scope,
                 ):
                     state.observe(outcome)
                     if pending_results:

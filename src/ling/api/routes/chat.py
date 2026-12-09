@@ -1271,7 +1271,7 @@ async def send_transcribed_turn(
         attachments=media_inputs if window.channel == "web" else (),
     )
     queue = await coordinator.run_turn(
-        **({"dialogue_media": media_loader} if media_loader is not None else {}),
+        dialogue_media=media_loader,
         window_id=window.id,
         subject_id=auth.user.subject_id,
         turn_id=turn.id,
@@ -1583,7 +1583,7 @@ async def retry_turn(
         attachments=media_inputs if window.channel == "web" else (),
     )
     queue = await coordinator.run_turn(
-        **({"dialogue_media": media_loader} if media_loader is not None else {}),
+        dialogue_media=media_loader,
         window_id=window.id,
         subject_id=auth.user.subject_id,
         turn_id=turn_id,

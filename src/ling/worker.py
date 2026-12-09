@@ -4850,7 +4850,7 @@ async def handle_life_tick(payload: dict) -> None:
             return
 
         for item in scheduled:
-            if item.state == "running" and await _plan_window_ended(session, item.plan_id, now=now):
+            if item.state == "running" and item.plan_id and await _plan_window_ended(session, item.plan_id, now=now):
                 await activity.transition(
                     item.activity_id, "completed", completion_evidence=f"模拟活动「{item.kind}」的计划时段已结束",
                 )
