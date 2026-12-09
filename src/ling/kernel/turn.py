@@ -238,7 +238,7 @@ class _SnapshotEntry(TypedDict):
 
 
 _QUOTED_ATTACHMENT_BODY = re.compile(
-    r'<external_data kind="(?:quoted_attachment_content|qq_viewport)" untrusted="true">.*?</external_data>', re.DOTALL,
+    r'<external_data kind="(?:quoted_attachment_content|qq_viewport|qq_forward_read|qq_read_observation)" untrusted="true">.*?</external_data>', re.DOTALL,
 )
 
 
@@ -2065,7 +2065,7 @@ class TurnCoordinator:
                             read = compiled.read_quote
                             if parts and read.message:
                                 for attachment in read.attachments:
-                                    remember_read(
+                                    await remember_read(
                                         actor_id=self._actor_id, window_id=window_id,
                                         receiver=window.platform_account_ref, instance=parts[0],
                                         message_id=read.message.message_id, attachment_id=attachment.id,

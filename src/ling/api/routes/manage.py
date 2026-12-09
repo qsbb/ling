@@ -191,6 +191,7 @@ async def pin_conversation_message(
 ) -> dict:
     from ling.domains.memory.experience import pin_message
     from ling.infra.models import Window
+    from ling.kernel.qq_forward_continuity import visible_read_for_source
 
     subject_id = auth.user.subject_id
     window = await session.get(Window, body.window_id)
@@ -199,6 +200,7 @@ async def pin_conversation_message(
     memory_id = await pin_message(
         session, subject_id=subject_id, window=window, message_id=body.message_id,
         service=MemoryService(session, policy=(await config.effective()).memory),
+        read_for_source=visible_read_for_source,
     )
     if memory_id is None:
         raise LingError(ErrorCode.not_found, "原始发言不可用", status_code=404)
@@ -587,11 +589,22 @@ async def read_memory_source(
     window_id = record.source_window_id if isinstance(record, MemoryRow) else record.window_id
     window = await session.get(Window, window_id) if window_id else None
     impression = assertion is not None and assertion.slot == ACTOR_IMPRESSION_SLOT
+    scoped_pin = (
+        assertion is not None and assertion.slot == PINNED_SLOT
+        and record.source_visibility == "window_private"
+    )
+    if scoped_pin and assertion is not None and assertion.value is not None:
+        from ling.domains.memory.service import active_source
+
+        if not await session.scalar(select(MemoryRow.id).where(
+            MemoryRow.id == assertion.id, active_source(MemoryRow),
+        )):
+            raise missing
     if (
         window is None or window.archived or window.subject_id != subject_id
         or window.actor_id != settings.actor_id
         or window.visibility not in {"subject_private", "window_private"}
-        or (window.visibility != record.source_visibility and not impression)
+        or (window.visibility != record.source_visibility and not (impression or scoped_pin))
     ):
         raise missing
     eligibility = user_in(window, subject_id)

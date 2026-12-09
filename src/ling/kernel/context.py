@@ -2557,22 +2557,23 @@ class ContextCompiler:
             quote_mark = message_id_token(reply_reference.platform_id)
             reply_ids[quote_mark] = reply_reference.platform_id
 
-        # Continuity uses only read evidence, independently of durable memory.
+        # Read observations belong to the same short-memory row and budget as window topics.
         # The opening turn still sees the original; later turns use its grounded
         # summary when ready and scoped. Exact wording may reopen the source.
         read_history: list[CompiledMessage] = []
         summarized_sources: set[str] = set()
         read_source_ids: set[str] = set()
-        remaining = min(single_cap, HISTORY_TOKEN_BUDGET - used_tokens) - 160
+        short_used = sum(estimate_tokens(c.text) for c in contributions if c.lane == "short_memory")
+        remaining = min(single_cap, DEFAULT_BUDGETS["short_memory"] - short_used, HISTORY_TOKEN_BUDGET - used_tokens) - 160
         if (
-            prompt_history and channel == "onebot" and remaining > 100
+            prompt_history and channel == "onebot" and window_ctx is not None and _window_topic_live(window_ctx) and remaining > 100
             and history_scope in {"recent", "nearby"} and not low_information
             and reply_reference is None
         ):
             from ling.kernel.qq_forward_continuity import recent_reads
 
             prior_reads = await recent_reads(
-                self._session, window=window_row, subject_id=subject_id,
+                self._session, window=window_row, subject_id=subject_id, context=window_ctx,
                 history_message_ids={msg.message_id for msg in prompt_history},
                 history_turn_ids={msg.turn_id for msg in prompt_history if msg.turn_id},
             )
@@ -2582,16 +2583,21 @@ class ContextCompiler:
                 if source:
                     label += f"；源消息 {MESSAGE_ID_MARKER.format(token=source)}"
                 label += "；不是分享者自己的发言"
-                use_digest = bool(prior.digest) and not explicit_originals
+                use_digest = bool(prior.digest) and (not explicit_originals or not prior.body)
                 text = prior.digest if use_digest and prior.digest is not None else prior.body
                 prefix = "刚才读到的摘要（不是原文，原文仍可打开）" if use_digest else "刚才读到的外部材料"
+                if not text:
+                    # Losing processor scratch is not forgetting the reference, and
+                    # does not mean an unread/reopened attachment has become visible.
+                    prefix = "刚才打开过这项材料（未保留正文或摘要，需要原文请重新打开源消息）"
                 fitted = _fit_message_text(text, remaining)
                 content = _wrap_external_data(
                     f"{prefix}：{label}\n{fitted}",
-                    kind="qq_forward_read" if prior.kind == "forward" else "qq_read_observation",
+                    kind=("qq_read_digest" if use_digest else "qq_read_reference" if not text
+                          else "qq_forward_read" if prior.kind == "forward" else "qq_read_observation"),
                 )
                 read_history.append(CompiledMessage(
-                    role="user", content=content, key="history", lane="history",
+                    role="user", content=content, key=lane_key("short_memory"), lane="short_memory",
                 ))
                 read_source_ids.add(prior.message_id)
                 if use_digest:

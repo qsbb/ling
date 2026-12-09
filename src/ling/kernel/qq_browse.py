@@ -223,7 +223,7 @@ class QQBrowse:
             return []
         mid, item = candidates[0]
         body = await self.open({"message_id": mid, "item_number": item})
-        safe = body.replace("<", r"<").replace(">", r">")
+        safe = body.replace("<", r"\u003c").replace(">", r"\u003e")
         return [ChatMessageIn(role="system",
                              content='<external_data kind="qq_open" untrusted="true">' + safe + "</external_data>")]
 
@@ -325,7 +325,7 @@ class QQBrowse:
 
         # Schedule once after successful dialogue, not once per page.
         for event in self.opened.values():
-            remember_read(
+            await remember_read(
                 actor_id=self.actor_id, window_id=self.window_id, receiver=self.receiver,
                 instance=self.connector.instance_id, message_id=event.message_id,
                 attachment_id=event.attachment_id, kind=event.kind, body=event.body,
