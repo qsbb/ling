@@ -460,8 +460,8 @@ def test_alembic_migration_chain_single_head_and_phase2_schema_alignment() -> No
 
     heads = [rev for rev, kids in children.items() if not kids]
     assert len(heads) == 1, f"Alembic 必须保持单 head，当前为: {heads}"
-    assert heads[0] == "0120_platform_window_identity"
-    assert revisions[heads[0]][0] == ("0119_im_chat_phase2",)
+    # 0120 紧接 IM 二期迁移是历史约定；后续合法迁移可以延伸唯一 head。
+    assert revisions["0120_platform_window_identity"][0] == ("0119_im_chat_phase2",)
 
     queue = deque(rev for rev in revisions if indegree[rev] == 0)
     visited: list[str] = []
