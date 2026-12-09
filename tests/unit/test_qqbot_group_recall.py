@@ -82,6 +82,9 @@ async def test_official_recall_stays_scoped(
         follow_redirects=True,
     ) as http:
         bot = QQBotConnector(cfg, http=http, now=lambda: moment)
+        bot.normalize_inbound({"op": 0, "t": "GROUP_AT_MESSAGE_CREATE",
+                               "d": {"id": "source", "group_openid": "group-1",
+                                     "author": {"member_openid": "tester"}, "content": "hello"}})
         receipt = await bot.send(OutboundMessage("op", GROUP_WINDOW, "已发送", is_group=True))
         assert receipt.platform_message_id == OWN
         assert bot.capabilities().supports_recall is (case != "off")
@@ -130,6 +133,9 @@ async def test_parallel_recall_claims_own_receipt_before_platform_await() -> Non
     )
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
         bot = QQBotConnector(cfg, http=http)
+        bot.normalize_inbound({"op": 0, "t": "GROUP_AT_MESSAGE_CREATE",
+                               "d": {"id": "source", "group_openid": "group-1",
+                                     "author": {"member_openid": "tester"}, "content": "hello"}})
         await bot.send(OutboundMessage("op", GROUP_WINDOW, "已发送", is_group=True))
         request = RecallRequest(OWN, GROUP_WINDOW, is_group=True)
         first = asyncio.create_task(bot.recall(request))

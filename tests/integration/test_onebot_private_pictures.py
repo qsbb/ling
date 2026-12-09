@@ -37,6 +37,11 @@ async def prepare(env, monkeypatch, *, native=False, vision=True, vision_disable
     await _bind(env)
     await _grant_inbound(env)
     await _bind_model(env, native_tools=native, enabled=False)
+    if not native:
+        # Exercise the actual legacy text-only adapter contract, not the obsolete
+        # provider metadata flag (which no longer withholds native tools).
+        monkeypatch.setattr("ling.models.router.provider_native_tools_support", lambda _provider: False)
+
     profiles = [{"profile": profile, "provider_id": "fixture", "model_id": "fixture-chat"}
                 for profile in ("dialogue.fast", "dialogue.group", "memory.extract")]
     if vision or vision_disabled:
@@ -48,6 +53,8 @@ async def prepare(env, monkeypatch, *, native=False, vision=True, vision_disable
 
     def handle(req):
         body = json.loads(req.content)
+        if not native:
+            assert not body.get("tools")
         messages = body["messages"]
         content = messages[-1]["content"]
         payloads = [(m, p) for m in messages if isinstance(m["content"], list)

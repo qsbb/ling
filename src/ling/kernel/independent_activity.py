@@ -30,7 +30,7 @@ from ling.infra.security import SecretBox
 from ling.kernel import activity_continuity as continuity
 from ling.kernel.activity_focus import own_clues
 from ling.models.router import ModelRouter
-from ling.ports.model import ChatMessageIn, ModelError
+from ling.ports.model import ChatMessageIn, ModelError, ToolDefinition
 from ling.settings.service import ConfigService
 
 CONSIDER = "activity.intent.consider"
@@ -61,7 +61,7 @@ def action_formats(actions: list[str]) -> str:
 
 
 async def _decision(
-    settings: Settings, router: ModelRouter | None, prompt: str, data: dict
+    settings: Settings, router: ModelRouter | None, prompt: str, data: dict, *, action_tools=(), wire_rows=None
 ) -> dict:
     if router is None:
         return {}
@@ -79,22 +79,48 @@ async def _decision(
             **data,
         }
     try:
+        from ling.models.tool_wire import collect_wire
         text = ""
-        async with asyncio.timeout(20):
+        calls = []
+        finished = False
+        from ling.kernel import action_choice
+        local_choices = action_choice.definitions(data.get("工具",[])) if cfg.dialogue.tools_enabled else ()
+        definitions = tuple(ToolDefinition(name=x.tool_id, description=x.description, parameters=x.input_schema) for x,_ in action_tools) if cfg.dialogue.tools_enabled else ()
+        definitions = (*definitions,*local_choices)
+        with collect_wire() as wire:
+          async with asyncio.timeout(20):
             async for chunk, outcome in router.stream(
                 cfg,
                 profile="dialogue.fast",
                 allow_fallback=False,
+                **action_choice.options(definitions),
                 messages=[
                     ChatMessageIn(role="system", content=prompt),
                     ChatMessageIn(role="user", content=json.dumps(context, ensure_ascii=False)),
                 ],
             ):
-                if outcome.error is not None or chunk.is_tool_event() or len(text) > 4096:
+                if outcome.error is not None or len(text) > 4096:
                     return {}
+                if chunk.tool_call_complete and chunk.tool_call is not None:
+                    calls.append(chunk.tool_call)
+                if chunk.done and chunk.finish_reason == "tool_calls":
+                    finished = True
                 text += chunk.delta or ""
+        if wire_rows is not None:
+            wire_rows.extend(wire)
+        if calls or finished:
+            if not finished or len(calls) != 1 or not calls[0].provider_call_id or calls[0].name not in {t.name for t in definitions}:
+                return {}
+            # Do not dispatch while the model stream is open. Revalidate the activity/permission below.
+            if calls[0].name.startswith("activity_"):
+                return action_choice.resolve(calls[0],local_choices) or {}
+            return {"action":"__qq_tool", "name":calls[0].name, "args":calls[0].parsed_arguments()}
         parsed = json.loads(text)
-        return parsed if isinstance(parsed, dict) else {}
+        if not isinstance(parsed,dict):
+            return {}
+        if "activity_"+str(parsed.get("action","")) in {t.name for t in local_choices} and parsed.get("action") not in {"rest","act"}:
+            return {}  # text is not an external action request once actual tools were offered
+        return parsed
     except (ValueError, TimeoutError, ModelError):
         return {}
 
@@ -192,6 +218,7 @@ async def step(
     activity_id: str,
     revision: int,
     clock: Callable[[], datetime],
+    capability_resolver=None,
 ) -> None:
     now = clock()
 
@@ -291,7 +318,13 @@ async def step(
                 context["可分享的公开来源"] = shares
     prompt = CHOOSE + action_formats([*context["工具"], "postpone", "finish", "stop"])
     prompt += f" 现在是 {now.isoformat()}。想在另一时间再继续时选 postpone，not_before 填带时区的未来 ISO 日期时间。"
-    decision = await _decision(settings, router, prompt, context)
+    action_tools = []
+    if window and intent.subject_id and (window.tool_grants or {}).get("tools"):
+        from ling.kernel.channel_actions import project_tools
+        action_tools = await project_tools(settings=settings, source=window, subject=intent.subject_id,
+            origin=f"activity:{activity_id}:{revision}", resolve=capability_resolver)
+    wire: list[dict] = []
+    decision = await _decision(settings, router, prompt, context, **({"action_tools":action_tools, "wire_rows":wire} if action_tools else {}))
     now = clock()
     async with session_scope() as session:
         await desktop.lock_device(session, settings.actor_id)
@@ -308,6 +341,26 @@ async def step(
             await svc.transition(row.id, "cancelled", checkpoint={**row.checkpoint, "outcome": reason}, now=now)
             return
         action = decision.get("action")
+        if action == "__qq_tool" and action_tools:
+            chosen = next((handler for spec,handler in action_tools if spec.tool_id == decision.get("name")),None)
+            if chosen is None or not isinstance(decision.get("args"),dict):
+                return
+            result = json.loads(await chosen(decision["args"]))
+            # Checkpoints carry provenance, not private platform data/arguments; speech is a separate intent.
+            observation = {k:result[k] for k in ("operation_id","status","summary","evidence_type","evidence_ref","reason") if k in result}
+            observation["tool"] = decision["name"]
+            cp.update(step=revision+1, observation=observation, tool_wire=[{k:v for k,v in r.items() if k!="names"} for r in wire])
+            await svc.save_checkpoint(row.id,cp)
+            waiting = result.get("status") in {"awaiting_confirmation","unknown","dispatching","waiting_human","submitted"}
+            await svc.observe(row.id,receipt_ref=result.get("operation_id") or f"scope:{row.id}:{revision}",at=now,
+                focus="QQ 操作", step=str(result.get("status")), last_operation=str(result.get("summary") or result.get("reason") or "尚无回执"),
+                stopping_place="核对原操作的回执",waiting_environment=waiting,resume_point="从原操作编号核对，不重复派发")
+            if waiting:
+                await svc.transition(row.id,"paused",checkpoint=cp,now=now)
+            else:
+                session.add(OutboxEvent(id=f"step_{row.id}_{revision+1}",topic=STEP,available_at=now,
+                                        payload={"activity_id":row.id,"step":revision+1}))
+            return
         if action == "postpone":
             try:
                 due = datetime.fromisoformat(decision.get("not_before", ""))

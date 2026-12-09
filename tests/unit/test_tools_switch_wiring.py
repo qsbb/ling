@@ -271,7 +271,7 @@ def test_enabled_setting_with_unsupported_instance_sends_no_tools() -> None:
     ledger = _ledger(
         enabled=None, registry=None, declared=False, config=_config(tools_enabled=True)
     )
-    assert ledger.availability.reason == "instance_has_no_native_tools"
+    assert ledger.availability.reason == "adapter_not_implemented"
     assert ledger.availability.tools == ()
 
 
@@ -379,11 +379,10 @@ async def test_router_does_not_send_native_tools_to_incapable_fallback(has_tool_
                 pass
         assert not requests
     else:
-        assert [chunk.delta async for chunk, _ in stream] == ["fallback"]
-        assert len(requests) == 1
-        assert requests[0].tools == ()
-        assert requests[0].tool_choice is None
-        assert requests[0].parallel_tool_calls is None
+        with pytest.raises(ModelError, match="没有工具协议编码"):
+            async for _ in stream:
+                pass
+        assert not requests  # incapable fallback never receives a stripped plain-text request
 
 
 def test_tool_budget_excludes_time_between_batches(monkeypatch: pytest.MonkeyPatch) -> None:

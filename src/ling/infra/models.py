@@ -288,6 +288,7 @@ class Window(Base, TimestampMixin):
     display_name_override: Mapped[str | None] = mapped_column(String(60), nullable=True)
     manual_order: Mapped[int | None] = mapped_column(Integer, nullable=True)
     group_reply_max_parts: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    tool_grants: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     onebot_defer_enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default=sa.false())
     channel: Mapped[str] = mapped_column(String(32), default="web")
     visibility: Mapped[str] = mapped_column(String(32), default="subject_private")
@@ -921,6 +922,9 @@ class DesktopDeviceRow(Base):
 
     __tablename__ = "desktop_devices"
 
+    # Explicit QQ device/account/operation grant; never inherited from a desktop workshop grant.
+    qq_grant: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)
+
     actor_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     name: Mapped[str | None] = mapped_column(String(64))
     token_hash: Mapped[str | None] = mapped_column(String(64))
@@ -1208,6 +1212,7 @@ class Operation(Base, TimestampMixin):
 
 
 class DeliveryReceiptRow(Base):
+    action_evidence: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     __tablename__ = "delivery_receipts"
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)

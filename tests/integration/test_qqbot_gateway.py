@@ -230,7 +230,8 @@ async def test_gateway_control_frame_reconnects_and_receives_message(
     handshakes = []
     inbound = asyncio.get_running_loop().create_future()
 
-    async def receive(_app, _connector, frame, *, trusted_instance_key):  # noqa: ANN001, ANN202
+    async def receive(_app, _connector, frame, *, trusted_instance_key, recovery_transport_verified):  # noqa: ANN001, ANN202
+        assert recovery_transport_verified is True
         inbound.set_result((frame["d"]["id"], trusted_instance_key))
         return {"accepted": True}
 

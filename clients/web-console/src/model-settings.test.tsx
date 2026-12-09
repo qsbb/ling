@@ -334,18 +334,13 @@ function renderProvider(provider: ProviderDraftInput, knownKinds: string[] = [])
 
 describe('供应商原生工具配置', () => {
   it.each(['chat_responses', 'anthropic', 'openai_compatible', 'local'])(
-    '%s 必须显式开启才显示已启用',
+    '%s 默认带上已授权工具，不把旧端点标志当授权开关',
     (kind) => {
-      const provider = { ...PROVIDERS[0]!, kind };
-      const toolSwitch = (html: string) =>
-        html.match(/<button[^>]*aria-label="端点支持原生工具调用"[^>]*>/)?.[0];
-      expect(toolSwitch(renderProvider(provider))).toContain('aria-checked="false"');
-      expect(toolSwitch(renderProvider({ ...provider, extra: { native_tools: 'true' } }))).toContain(
-        'aria-checked="false"',
-      );
-      expect(toolSwitch(renderProvider({ ...provider, extra: { native_tools: true } }))).toContain(
-        'aria-checked="true"',
-      );
+      for(const value of [undefined,false,true,'true']) {
+        const html=renderProvider({...PROVIDERS[0]!,kind,extra:{native_tools:value}});
+        expect(html).not.toContain('aria-label="端点支持原生工具调用"');
+        expect(html).toContain('已授权工具将随请求发送');
+      }
     },
   );
 

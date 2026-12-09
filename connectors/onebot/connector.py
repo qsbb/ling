@@ -1219,6 +1219,8 @@ class OneBotV11Connector(ChannelConnector):
             if (action == "send_private_msg" or (action == "send_group_msg" and str(params.get("group_id")) != pilot.group)
                     or ("group_id" in params and str(params["group_id"]) != pilot.group)):
                 raise ChannelError(ChannelErrorKind.rejected, "群聊回复只能发回原群")
+        from .business import bounded_business
+
         url = f"{self._config.api_base.rstrip('/')}/{action}"
         headers = {"Content-Type": "application/json"}
         if self._config.access_token:
@@ -1228,10 +1230,10 @@ class OneBotV11Connector(ChannelConnector):
         if client is None:
             client = httpx.AsyncClient(timeout=self._config.timeout_seconds)
         try:
-            if action in {"get_group_file_url", "get_msg", "get_forward_msg"}:
+            if bounded_business.get() or action in {"get_group_file_url", "get_msg", "get_forward_msg"}:
                 from .quoted_file import CONTROL_BYTES, MESSAGE_BYTES, bounded_body
 
-                limit = {"get_msg": MESSAGE_BYTES, "get_forward_msg": 4 * 1024 * 1024}.get(action, CONTROL_BYTES)
+                limit = {"get_msg": MESSAGE_BYTES, "get_forward_msg": 4 * 1024 * 1024}.get(action, 2 * 1024 * 1024 if bounded_business.get() else CONTROL_BYTES)
 
                 async with client.stream(
                     "POST", url, json=params, headers={**headers, "Accept-Encoding": "identity"},
@@ -1275,12 +1277,18 @@ class OneBotV11Connector(ChannelConnector):
                 f"OneBot 实现不支持该 API: {action}",
                 retriable=False,
             )
+        if bounded_business.get() and response.status_code >= 500:
+            raise ChannelError(ChannelErrorKind.uncertain, "平台异常，不能确认动作是否生效")
         if response.status_code != 200:
             raise ChannelError(
                 ChannelErrorKind.rejected,
                 f"OneBot 返回 {response.status_code}",
                 retriable=False,
             )
+        if bounded_business.get() and action in {"download_file_stream","download_file_image_stream","download_file_record_stream"}:
+            from .business import decode_download_stream
+
+            return decode_download_stream(response.content)
         try:
             body = response.json()
         except ValueError as exc:
@@ -1298,7 +1306,7 @@ class OneBotV11Connector(ChannelConnector):
         # 于是 `status="ok" + retcode=100`（平台明确报错）被当成发送成功，
         # 失败被记成"已送达"，既不会重试也不会告警。
         # 两个字段冲突时按失败处理（宁可多一次重投，也不能谎报送达）。
-        if retcode == 0 and status != "failed":
+        if (not bounded_business.get() or (type(retcode) is int and status == "ok")) and retcode == 0 and status != "failed":
             data = body.get("data")
             if action == "get_login_info" and isinstance(data, dict):
                 actual = str(data.get("user_id") or "")

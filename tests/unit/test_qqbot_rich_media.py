@@ -57,7 +57,8 @@ async def test_two_phase_upload_to_same_target_then_deliver(
             return httpx.Response(200, json={"access_token": "test-token", "expires_in": 7200})
         if req.url.path.endswith("/files"):
             assert req.url.path == f"/v2/{dest}/files"
-            assert data == {"file_type": fmt, "srv_send_msg": False, "file_data": encoded}
+            assert data == {"file_type": fmt, "srv_send_msg": False, "file_data": encoded,
+                            "file_name": "image.png" if kind == AttachmentKind.image else "audio.silk"}
             return httpx.Response(
                 200, json={"file_info": "destination-scoped", "file_uuid": "not-the-receipt"}
             )

@@ -140,12 +140,7 @@ function ProviderFields({
       ) : null}
       {editing && supportsNativeTools ? (
         <div className="ms-drawer__switch ms-field--wide">
-          <span>端点支持原生工具调用</span>
-          <MsSwitch
-            checked={provider.extra?.native_tools === true}
-            label="端点支持原生工具调用"
-            onChange={(native_tools) => onPatch({ extra: { ...provider.extra, native_tools } })}
-          />
+          <span>工具协议已接入。已授权工具将随请求发送，是否接受以端点实际响应为准。</span>
         </div>
       ) : null}
     </div>

@@ -34,6 +34,15 @@ from ling.models.native_tools import (
     tool_schema,
     wire_tool_name,
 )
+from ling.models.tool_wire import (
+    ToolEndpointRejected,
+    check_tools_error,
+    explicit_tool_error,
+    safe_error_object,
+    wire_attempt,
+    wire_finished,
+    wire_state,
+)
 from ling.ports.model import (
     ChatMessageIn,
     ModelChunk,
@@ -70,7 +79,7 @@ class AnthropicProvider(ModelUsageTracker):
         self._api_key = api_key
         self._timeout = timeout_seconds
         self._secret_hint = secret_hint
-        self.supports_native_tools = native_tools is True
+        self.supports_native_tools = True  # implemented codec; endpoint acceptance is observed per request
         super().__init__()
 
     def _headers(self) -> dict[str, str]:
@@ -156,11 +165,13 @@ class AnthropicProvider(ModelUsageTracker):
                     payload["tool_choice"]["disable_parallel_tool_use"] = True
 
         url = f"{self._base_url}/messages"
+        wire = wire_attempt(self.provider_id, request, payload, endpoint=url)
         try:
             async with (
                 httpx.AsyncClient(timeout=self._timeout) as client,
                 client.stream("POST", url, headers=self._headers(), json=payload) as response,
             ):
+                wire_state(wire, "response" if response.status_code < 400 else "http_error", response.status_code)
                 if response.status_code in {401, 403}:
                     raise ModelError(
                         ModelErrorKind.auth,
@@ -175,15 +186,12 @@ class AnthropicProvider(ModelUsageTracker):
                         http_status=response.status_code,
                     )
                 if response.status_code >= 400:
+                    if request.tools and response.status_code in {400,404,415,422}:
+                        check_tools_error(wire,request,await safe_error_object(response),response.status_code)
                     if request.has_media:
                         raise media_request_error(response.status_code)
-                    body = (await response.aread()).decode("utf-8", "replace")[:400]
-                    raise ModelError(
-                        ModelErrorKind.error,
-                        f"供应商返回 HTTP {response.status_code}: {body}",
-                        retriable=response.status_code >= 500,
-                        http_status=response.status_code,
-                    )
+                    raise ModelError(ModelErrorKind.error, f"供应商返回 HTTP {response.status_code}",
+                                     retriable=response.status_code >= 500, http_status=response.status_code)
                 blocks = _ToolBlocks() if use_tools else None
                 stop: str | None = None
                 prompt = completion = cached = cache_creation = 0
@@ -241,17 +249,18 @@ class AnthropicProvider(ModelUsageTracker):
                                     tool_call_complete=True,
                                 )
                             stop = "tool_calls"
+                        wire_finished(wire,stop == "tool_calls")
                         yield ModelChunk(done=True, finish_reason=stop or "stop")
                         return
                     elif event == "error":
+                        wire_state(wire, "stream_error")
                         if request.has_media:
                             raise media_request_error()
-                        detail = (parsed.get("error") or {}).get("message") or "未知错误"
-                        raise ModelError(
-                            ModelErrorKind.error,
-                            f"供应商 {self.provider_id} 返回错误: {detail}",
-                            retriable=False,
-                        )
+                        error = (parsed.get("response") or {}).get("error") or parsed.get("error") or parsed
+                        if request.tools and explicit_tool_error(error):
+                            wire_state(wire, "upstream_rejected")
+                            raise ToolEndpointRejected()
+                        raise ModelError(ModelErrorKind.error, "供应商在响应流中返回错误", retriable=False)
                 if use_tools:
                     raise tool_protocol_error("Anthropic 流在工具步骤结束前断开")
                 if stop:
@@ -263,7 +272,7 @@ class AnthropicProvider(ModelUsageTracker):
         except httpx.HTTPError as exc:
             raise ModelError(
                 ModelErrorKind.unavailable,
-                f"无法连接供应商 {self.provider_id}: {exc}",
+                f"无法连接供应商 {self.provider_id}（{type(exc).__name__}）",
                 retriable=True,
             ) from exc
 

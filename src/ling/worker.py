@@ -1860,6 +1860,7 @@ async def _run_deferred_turn(
 
     cancels = CancelRegistry()
     coordinator = TurnCoordinator(
+        capability_resolver=_connector_for_window,
         settings=settings,
         router=router,  # type: ignore[arg-type]
         actor_id=settings.actor_id,
@@ -3029,6 +3030,7 @@ async def _reply_in_group_window(  # noqa: ANN001
     await session.commit()
 
     coordinator = TurnCoordinator(
+        capability_resolver=_connector_for_window,
         settings=settings,
         router=router,
         actor_id=settings.actor_id,
@@ -4069,8 +4071,7 @@ async def handle_attention_tick(payload: dict) -> None:
 
                 connector = await _connector_for_window(window)
                 identity = getattr(connector, "verified_recovery_receiver", None)
-                supports_tools = getattr(router, "native_tools_support", None)
-                if callable(identity) and callable(supports_tools) and supports_tools(snapshot.config, "dialogue.fast"):
+                if callable(identity) and QQBrowse.profile_encodes_tools(router, snapshot.config, "dialogue.fast"):
                     try:
                         receiver = await identity()
                         browse = QQBrowse.create(
@@ -4786,12 +4787,33 @@ async def handle_activity_intent_consider(payload: dict) -> None:
     await consider(get_settings(), _MEMORY_ROUTER, source_activity_id=payload["source_activity_id"], now=utcnow())
 
 
+@handler("qq.action.check_claim")
+async def handle_qq_action_claim_check(payload: dict) -> None:
+    from ling.kernel.channel_actions import check_dispatch_claim
+    if payload.get("contract") == 1 and isinstance(payload.get("operation_id"), str):
+        await check_dispatch_claim(get_settings(), payload["operation_id"])
+
+
+@handler("qq.action.observed")
+async def handle_qq_action_observed(payload: dict) -> None:
+    from ling.kernel.channel_actions import resume_observed_activity
+    if payload.get("contract") == 1 and isinstance(payload.get("operation_id"),str):
+        await resume_observed_activity(get_settings(),payload["operation_id"])
+
+
+@handler("qq.action.reserved")
+async def handle_reserved_qq_action(payload: dict) -> None:
+    from ling.kernel.channel_actions import dispatch
+    if payload.get("contract") == 1 and isinstance(payload.get("operation_id"),str):
+        await dispatch(get_settings(),payload["operation_id"],_connector_for_window,decision="execute")
+
+
 @handler("activity.intent.step")
 async def handle_activity_intent_step(payload: dict) -> None:
     from ling.kernel.independent_activity import step
 
     await step(get_settings(), _MEMORY_ROUTER, activity_id=payload["activity_id"],
-               revision=int(payload["step"]), clock=utcnow)
+               revision=int(payload["step"]), clock=utcnow, capability_resolver=_connector_for_window)
 
 
 @handler("private_practice.run")
@@ -7308,6 +7330,9 @@ MEDIA_EXCLUDED_FROM_MAIN_WORKER: frozenset[str] = frozenset({MEDIA_READ_TOPIC, S
 # `schedule.*` / `dream.*` / `sleep.*` 由 `life.schedule` 在到期边界投递，
 # 真正的模型调用发生在这些 handler 里（认领事务之外，见 outbox 小节）。
 OUTBOX_TOPICS: frozenset[str] = frozenset({
+    "qq.action.reserved",
+    "qq.action.observed",
+    "qq.action.check_claim",
     PLUGIN_COMPLETED_TOPIC,
     "commitment.dispatch",
     # 已确认送达后由 activity_promises.offer 入队，无定时扫描。

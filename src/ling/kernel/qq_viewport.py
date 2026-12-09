@@ -259,6 +259,20 @@ class QQViewport:
         labels, accounts = await ConversationService(db, actor_id=self.actor_id)._sender_labels(
             self.window_id, [r[0] for r in rows],
         )
+        # Dialogue short memory carries the grounded digest. Do not re-inject the
+        # synthetic preview through a second native-tool viewport after that read.
+        # The original handle stays navigable; explicit qq_open can read it again.
+        candidates = {r.id for r, _, _ in rows if r.attachment_display == "[合并转发记录]"
+                      and any(a.kind == "forward" for a in by_message[r.id])}
+        digested: set[str] = set()
+        if candidates:
+            from ling.kernel.qq_forward_continuity import recent_reads
+
+            win = await db.get(Window, self.window_id)
+            if win is not None:
+                reads = await recent_reads(db, window=win, subject_id=win.subject_id or "",
+                                           history_message_ids=candidates, history_turn_ids=set())
+                digested = {r.message_id for r in reads if r.kind == "forward" and r.digest}
         rendered = []
         self._quotes.clear()
         for row, mid, proof in rows:
@@ -279,7 +293,7 @@ class QQViewport:
             rendered.append({"message_id": mid, "sender": "匿名群友" if anonymous else _label(
                                  origin[4] if len(origin) > 4 else labels.get(row.sender_subject_id or ""), 80),
                              "sender_account": None if anonymous else (sender or accounts.get(row.sender_subject_id or "")),
-                             "text": _label(row.text, 480), "time": row.created_at.isoformat(),
+                             "text": _label(row.attachment_display if row.id in digested else row.text, 480), "time": row.created_at.isoformat(),
                              "unread": row.attention_state == "unseen" and row.seen_at is None,
                              "quote_message_id": quote or None, "attachments": chips})
         return {"state": "ok", "messages": rendered, "has_older": bool(older), "has_newer": bool(newer)}

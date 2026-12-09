@@ -134,7 +134,7 @@ class QQBotGateway:
         connector: Any,
         app: Any,
         trusted_instance_key: tuple[str, str] | None = None,
-        intents: int = INTENTS_GROUP_AND_C2C,
+        intents: int | None = None,
         shard: tuple[int, int] = (0, 1),
         reconnect_min: float = RECONNECT_MIN,
         reconnect_max: float = RECONNECT_MAX,
@@ -142,8 +142,13 @@ class QQBotGateway:
         self._connector = connector
         self._app = app
         self._trusted_instance_key = trusted_instance_key
-        self.intents = intents
+        from .surfaces import gateway_intents
+
+        self.intents = intents if intents is not None else gateway_intents(
+            getattr(getattr(connector, "config", None), "official_scopes", frozenset())
+        )
         self.shard = shard
+        self._authenticated_socket = False
         self._min = reconnect_min
         self._max = reconnect_max
         self.state = GatewayState()
@@ -221,6 +226,7 @@ class QQBotGateway:
                     self._connector,
                     frame,
                     trusted_instance_key=self._trusted_instance_key,
+                    recovery_transport_verified=self._authenticated_socket and (self.connected or self.state.can_resume),
                 )
             except Exception as exc:  # noqa: BLE001 - 单条失败不能断连接
                 logger.exception("QQ 网关事件处理失败（连接保持）")
@@ -317,11 +323,13 @@ class QQBotGateway:
                                 )
                             )
                         )
+                    self._authenticated_socket = True
                     heartbeat = asyncio.create_task(self._heartbeat_loop(ws))
                     try:
                         async for raw in ws:
                             await self.handle_frame(raw)
                     finally:
+                        self._authenticated_socket = False
                         heartbeat.cancel()
                         with contextlib.suppress(asyncio.CancelledError, Exception):
                             await heartbeat

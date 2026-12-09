@@ -116,7 +116,7 @@ PROVIDER_CAPABILITIES: dict[ProviderKind, frozenset[ModelCapability]] = {
     #
     # 所以工具能力走两条更窄的通道：
     # - `ADAPTER_NATIVE_TOOLS_KINDS`：**本仓库适配器**实现了编解码的 kind；
-    # - `provider_native_tools_support()`：具体实例的显式声明。
+    # - `provider_native_tools_support()`：本地适配器的编解码能力（不是上游证明）。
     ProviderKind.openai_compatible: frozenset({ModelCapability.chat}),
     ProviderKind.anthropic: frozenset({ModelCapability.chat}),
     ProviderKind.chat_responses: frozenset({ModelCapability.chat}),
@@ -265,8 +265,7 @@ ADAPTER_NATIVE_TOOLS_KINDS: frozenset[str] = frozenset(
 def kind_may_have_native_tools(kind: str) -> bool:
     """这个 kind 的**协议 + 本仓库适配器**有没有工具编解码能力。
 
-    这是必要条件，不是充分条件：每个端点还要显式启用
-    （:func:`provider_native_tools_support`）。
+    这是编码层声明，不证明端点会接受，也不是对某个账号或模型的授权。
 
     未知 kind → ``False``（失败关闭）。
     """

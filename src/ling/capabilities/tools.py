@@ -79,6 +79,8 @@ class ToolSpec:
     # 那是注册表给调用方（API 审计、领域代码）的原始输出；这里是给**模型**看的
     # 单次结果上限。超限必须置 ``truncated=true``，不能悄悄截。
     model_result_chars: int = 2000
+    # Output carries an authoritative operation status; generic success means only the local handler returned.
+    action_receipt: bool = False
 
 
 @dataclass(frozen=True)

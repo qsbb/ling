@@ -2548,12 +2548,42 @@ export const api = {
   },
 
   /** `GET /v1/world/creative`：列出模拟拍照与随手创作草稿。 */
+  qqDevice(): Promise<{grant:QQDeviceGrant|null; available:string[]}> {
+    return request('/v1/desktop/qq/grant',{cache:'no-store'});
+  },
+  saveQQDevice(grant:QQDeviceGrant): Promise<{granted:boolean}> {
+    return request('/v1/desktop/qq/grant',{method:'PUT',body:JSON.stringify(grant)});
+  },
+  revokeQQDevice(): Promise<{granted:boolean}> {return request('/v1/desktop/qq/grant',{method:'DELETE'});},
+  reconcileQQDevice(operation_id:string,group_number:string): Promise<{state:string;can_submit:boolean}> {
+    return request('/v1/desktop/qq/reconcile',{method:'POST',body:JSON.stringify({operation_id,group_number})});
+  },
+  qqCapabilities(): Promise<QQCapabilityOverview> {
+    return request('/v1/settings/qq-capabilities', {cache:'no-store'});
+  },
+  qqGrant(id: string): Promise<QQGrant> {
+    return request('/v1/settings/qq-capabilities/windows/' + encodeURIComponent(id), {cache:'no-store'});
+  },
+  setQQGrant(id: string, body: QQGrant): Promise<QQGrant> {
+    return request('/v1/settings/qq-capabilities/windows/' + encodeURIComponent(id), {method:'PUT', body:JSON.stringify(body)});
+  },
+  qqOperation(id: string): Promise<QQOperation> {
+    return request('/v1/settings/qq-capabilities/operations/' + encodeURIComponent(id), {cache:'no-store'});
+  },
+  qqDecision(id: string, decision: 'confirm'|'cancel', digest: string): Promise<QQOperation> {
+    return request('/v1/settings/qq-capabilities/operations/' + encodeURIComponent(id) + '/' + decision,
+      {method:'POST', body:JSON.stringify({digest})});
+  },
+  setNaturalGrant(id:string,revision:string,enabled:boolean):Promise<{revision:string;enabled:boolean}> {
+    return request('/v1/settings/tool-plugins/'+encodeURIComponent(id)+'/natural',{method:'PUT',body:JSON.stringify({revision,enabled})});
+  },
   toolStatus(): Promise<{
     tools_enabled: boolean;
     search_configured: boolean;
     profiles: Record<string, string>;
     manifest_valid: boolean;
-    plugins: Array<{ id: string; name: string; enabled: boolean }>;
+    manifest_revision?: string;
+    plugins: Array<{ id: string; name: string; enabled: boolean; model_callable?: boolean }>;
   }> {
     return request('/v1/settings/tool-status', { cache: 'no-store' });
   },
@@ -2728,3 +2758,12 @@ export const api = {
 };
 
 export type { UserInfo };
+
+export type QQDeviceGrant = {search_names?:string[]; client_kind?:"windows_uia"|"android_uiautomator2"; host_binding?:string; instance_id:string; receiver:string; window_id:string; subject_id:string; actions:string[]; targets:string[]};
+export type QQWindow = {instance_id?:string; receiver?:string; id:string; title:string; channel:string; visibility:string; subject_id:string; bound:boolean; grant_revision:number};
+export type QQCapability = {tool_id:string; capability_id:string; channel:string; grant_key:string; label:string; category:string;
+  action:string|null; versions?:string[]; model_callable:boolean; requires_confirmation:boolean; effect:string; route:string; evidence:string; live_verified?:boolean};
+export type QQGrant = {revision:number; tools:string[]; target_window_id:string|null; last_projection?:{at:string;forwarded:string[];has_wire:boolean;names_complete:boolean;gate?:string}|null};
+export type QQOperation = {id:string; state:string; digest:string; summary:string; tool_id:string; window_id:string; target_window_id?:string;
+  evidence_type?:string; evidence_ref?:string; arguments?:Record<string, unknown>; objects?:Record<string,string>; can_confirm?:boolean; receipts?:Array<{state:string; observed_at:string; evidence_type?:string; evidence_ref?:string}>};
+export type QQCapabilityOverview = {catalog:QQCapability[]; windows:QQWindow[]; operations:QQOperation[]};

@@ -262,6 +262,24 @@ async def process_inbound_payload(app: object, connector: ChannelConnector, payl
     _resume = _asr_resume or _ticket_resume
     from ling.kernel.onebot_recovery import applies, bound_group_guard, group_event_kind, receive
 
+    if not _resume and trusted_instance_key is not None:
+        from ling.capabilities.qq_events import observe_event
+        if getattr(connector, "connector_id", None) in {"onebot", "qqbot"}:
+            from ling.infra.security import SecretBox
+
+            runtime = cast(Any, app).state
+            owned_box = getattr(runtime, "secret_box", None) or SecretBox(runtime.settings)
+            if getattr(connector, "connector_id", None) == "onebot":
+                from ling.kernel.qq_native_witness import install
+
+                install(connector, box=owned_box)
+            else:
+                cast(Any, connector)._qq_ref_box = owned_box
+        event = await observe_event(app=app, connector=connector, payload=payload, instance=trusted_instance_key,
+                                    transport_verified=recovery_transport_verified)
+        if event is not None:
+            return event
+
     group_guard = await bound_group_guard(
         app, connector, trusted_instance_key,
         group_event_kind(payload, resumed_group=bool(
@@ -468,7 +486,10 @@ async def _ordinary_inbound(app: Any, connector: Any, payload: dict, envelope: A
 
         coordinator = getattr(state, "bridge_coordinator", None)
         if coordinator is None:
+            from ling.kernel.channel_actions import app_resolver
+
             coordinator = TurnCoordinator(
+                capability_resolver=app_resolver(app),
                 settings=settings,
                 router=state.router,
                 actor_id=settings.actor_id,

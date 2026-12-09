@@ -1033,6 +1033,7 @@ async def get_message_prompt(
         sections=_snapshot_sections(payload),
         tool_transcript=_snapshot_tool_results(payload),
         tool_transcript_truncated=bool(payload.get("tool_transcript_truncated")),
+        tool_evidence=payload.get("tool_evidence") if isinstance(payload.get("tool_evidence"), dict) else None,
         memory_recall=memory_recall,
         note=note,
     )

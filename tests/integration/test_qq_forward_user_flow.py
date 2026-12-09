@@ -80,7 +80,7 @@ async def test_next_plain_private_question_keeps_already_read_forward_source(log
     assert len([r for r in fake.sent if r["action"] == "get_forward_msg"]) == 1
 
 
-async def test_legacy_quoted_private_card_reaches_last_node_and_followup(logged_in, endpoint):
+async def test_legacy_quoted_private_card_reaches_last_node_and_followup(logged_in, monkeypatch, endpoint):
     """A deployed-version card opens by exact reference and carries the read forward."""
     fake = ForwardFixture()
     _install(logged_in, fake)
@@ -88,6 +88,8 @@ async def test_legacy_quoted_private_card_reaches_last_node_and_followup(logged_
     await _grant_inbound(logged_in)
     # Reproduce the entry path even for a provider that cannot call native tools.
     await _bind_model(logged_in, enabled=False, native_tools=False)
+    # This scenario exercises a codec that actually cannot encode tools.
+    monkeypatch.setattr("ling.models.router.provider_native_tools_support", lambda _provider: False)
     endpoint.script.extend([({"content": reply}, "stop") for reply in ("收到。", "我看完了。", "我接着说。")])
 
     async def send(mid, segments):
@@ -125,6 +127,8 @@ async def test_private_mention_opens_only_the_visible_public_link(logged_in, mon
     await _bind(logged_in)
     await _grant_inbound(logged_in)
     await _bind_model(logged_in, enabled=False, native_tools=False)
+    # This scenario exercises a codec that actually cannot encode tools.
+    monkeypatch.setattr("ling.models.router.provider_native_tools_support", lambda _provider: False)
     # Tool-less QQ browsing is intentionally disabled in runtime test mode. The provider
     # transport and QQ are still mocked, and the database is still the isolated test schema.
     await _publish(logged_in, await _draft(logged_in, {

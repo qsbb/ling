@@ -330,14 +330,13 @@ async def test_onebot_direct_reply_uses_published_switch(
     assert endpoint.reply in sent
 
 
-async def test_unconfirmed_compatible_endpoint_uses_plain_dialogue(
+async def test_unverified_compatible_endpoint_attempts_authorized_tools(
     logged_in: TestEnv, endpoint: _ToolEndpoint
 ) -> None:
     await _bind_model(logged_in, enabled=True, native_tools=None)
     assert await _enabled(logged_in) is True
-    assert await _web_reply(logged_in) == PLAIN_REPLY
-    assert len(endpoint.requests) == 1
-    assert "tools" not in endpoint.requests[0]
+    assert await _web_reply(logged_in) == endpoint.reply
+    _assert_clock_result(endpoint)
 
 
 async def test_deferred_worker_uses_published_switch(
@@ -648,10 +647,10 @@ async def test_operator_http_plugin_requires_explicit_private_command(
     status = await logged_in.client.get("/v1/settings/tool-status")
     assert status.status_code == 200, status.text
     assert status.json()["plugins"] == [
-        {"id": "catalog", "name": "查目录", "enabled": scenario != "disabled"},
+        {"id": "catalog", "name": "查目录", "enabled": scenario != "disabled", "model_callable": False},
     ]
     assert plugin_url not in status.text
-    assert status.json()["profiles"]["dialogue.fast"] == "ready"
+    assert status.json()["profiles"]["dialogue.fast"] in {"unverified", "response"}
     http_requests: list[httpx.Request] = []
 
     def plugin(request: httpx.Request) -> httpx.Response:

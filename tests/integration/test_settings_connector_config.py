@@ -160,7 +160,8 @@ async def test_empty_overrides_match_pre_upgrade(web_env: TestEnv, logged_in: Te
     keys = {f["key"] for f in _scope(body, "onebot")["fields"]}
     assert {"LING_ONEBOT_ACCESS_TOKEN", "LING_ONEBOT_SELF_ID"} <= keys
     assert len(_scope(body, "onebot")["fields"]) == 21
-    assert len(_scope(body, "qqbot")["fields"]) == 14
+    assert len(_scope(body, "qqbot")["fields"]) == 15
+    assert _field(body, "qqbot", "LING_QQBOT_OFFICIAL_SCOPES")["value"] is None
     for key in ("LING_QQBOT_ACCEPT_FULL_GROUP", "LING_QQBOT_OWN_GROUP_RECALL"):
         assert _field(body, "qqbot", key)["value"] is False
     assert {field["key"] for field in _scope(body, "access")["fields"]} == {

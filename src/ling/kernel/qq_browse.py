@@ -102,11 +102,22 @@ class QQBrowse:
         self.opened: dict[str, OpenedContent] = {}
         self._read_offsets: dict[str, int] = {}
 
+    @staticmethod
+    def profile_encodes_tools(router, config, profile: str) -> bool:
+        primary = getattr(router, "native_tools_support", None)
+        fallback = getattr(router, "fallback_encodes_tools", None)
+        return bool(callable(primary) and (primary(config, profile)
+                    or callable(fallback) and fallback(config, profile)))
+
+    def bind_profile(self, profile: str) -> None:
+        self.native_tools = self.profile_encodes_tools(self.router, self.config, profile)
+
     @classmethod
     def create(
         cls, window: Window, receiver: str | None, connector: Any,
         router: ModelRouter | None, config: EffectiveConfig, *,
         secret_box: SecretBox | None = None, timezone: str | None = None, group_media_turn: bool = False,
+        profile: str = "dialogue.fast",
     ) -> QQBrowse | None:
         matches = getattr(connector, "recovery_header_matches", None)
         tools = getattr(router, "native_tools_support", None)
@@ -117,7 +128,7 @@ class QQBrowse:
             or not callable(tools) or router is None
         ):
             return None
-        native_tools = tools(config, "dialogue.fast")
+        native_tools = cls.profile_encodes_tools(router, config, profile)
         if not native_tools and ((not group_media_turn and window.visibility != "subject_private") or config.test_mode):
             return None
         reader = cls(window, receiver, connector, router, config, secret_box=secret_box, timezone=timezone)

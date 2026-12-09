@@ -1,0 +1,905 @@
+"""One scoped action ledger for a dialogue turn, independent activity, and operator review.
+
+A model never supplies account, origin window, permission revision or confirmation.
+The first dispatcher commits its claim before touching an external interface. A lost
+response remains unknown. A read/observation is not a send or proof of membership.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import inspect
+import json
+from dataclasses import dataclass, replace
+from datetime import timedelta
+from typing import Any
+
+from jsonschema import Draft202012Validator
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ling.capabilities.tools import ToolHandler, ToolRisk, ToolSpec
+from ling.config import Settings
+from ling.infra.db import independent_session_scope
+from ling.infra.models import (
+    DeliveryReceiptRow,
+    IdempotencyKey,
+    Message,
+    Operation,
+    OutboxEvent,
+    Window,
+    utcnow,
+)
+from ling.infra.security import SecretBox, new_id
+from ling.kernel.activity_focus import conversation_surface
+from ling.settings.service import ConfigService
+
+KIND = "qq.capability"
+WAIT = "awaiting_confirmation"
+STATES = frozenset(
+    {
+        "observed",
+        "submitted",
+        "succeeded",
+        "denied",
+        "unsupported",
+        "waiting_human",
+        "failed",
+        "unknown",
+    }
+)
+ACTIVE_APPLY = {WAIT, "dispatching", "unknown", "submitted", "waiting_human"}
+SENSITIVE = {
+    "token",
+    "access_token",
+    "cookie",
+    "password",
+    "raw",
+    "secret",
+    "flag",
+    "headers",
+    "authorization",
+}
+
+
+class ScopeError(ValueError):
+    pass
+
+
+def digest(value: Any) -> str:
+    return hashlib.sha256(
+        json.dumps(
+            value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+        ).encode()
+    ).hexdigest()
+
+
+def catalog() -> list[dict]:
+    from ling.capabilities.qq_catalog import capability_catalog
+
+    return list(capability_catalog())
+
+
+def grant_data(window: Window) -> dict:
+    return dict(window.tool_grants or {"revision": 0, "tools": [], "target_window_id": None})
+
+
+def origin_allowed(source: Window, target: Window) -> bool:
+    if (
+        source.archived
+        or target.archived
+        or target.channel not in {"onebot", "qqbot"}
+        or not conversation_surface(target)
+    ):
+        return False
+    if source.actor_id != target.actor_id:
+        return False
+    if source.id == target.id:
+        return source.visibility in {"subject_private", "group_scope"}
+    return (
+        source.channel == "web"
+        and source.visibility == target.visibility == "subject_private"
+        and source.subject_id == target.subject_id
+    )
+
+
+def binding(target: Window) -> str:
+    return digest(
+        [
+            target.actor_id,
+            target.id,
+            target.subject_id,
+            target.visibility,
+            target.trusted_instance_key,
+            target.platform_account_ref,
+            target.platform_reference,
+        ]
+    )
+
+
+async def set_grants(
+    session: AsyncSession,
+    *,
+    actor: str,
+    window_id: str,
+    revision: int,
+    tools: list[str],
+    target_window_id: str | None,
+) -> dict:
+    source = await session.scalar(
+        select(Window).where(Window.id == window_id, Window.actor_id == actor).with_for_update()
+    )
+    if source is None:
+        raise ScopeError("window_not_found")
+    prev = grant_data(source)
+    if revision != prev["revision"]:
+        raise ScopeError("revision_conflict")
+    target = await session.get(Window, target_window_id or source.id)
+    normalized = sorted(set(tools))
+    if normalized:
+        if not target or not origin_allowed(source, target):
+            raise ScopeError("target_not_bound")
+        valid = {
+            row["grant_key"]
+            for row in catalog()
+            if row.get("model_callable") and row["channel"] == target.channel
+        }
+        if set(normalized) - valid:
+            raise ScopeError("not_grantable")
+    source.tool_grants = {
+        "revision": revision + 1,
+        "tools": normalized,
+        "target_window_id": target.id if target and normalized else None,
+        "binding": binding(target) if target and normalized else None,
+    }
+    return {k: v for k, v in source.tool_grants.items() if k != "binding"}
+
+
+def app_resolver(app):
+    from ling.capabilities.channels import connector_for_instance
+
+    def resolve(window):
+        key = window.trusted_instance_key
+        return connector_for_instance(app, *key) if key and key[0] == window.channel else None
+
+    return resolve
+
+
+@dataclass(frozen=True)
+class Scope:
+    actor: str
+    subject: str
+    source: str
+    origin: str
+    revision: int
+
+
+async def _source_withdrawn(db, scope: Scope) -> bool:
+    """A later stop/recall cancels a pending external action, even after operator confirmation."""
+    from ling.infra.models import ActivityRow, IntentRow, Turn, utcnow
+
+    if scope.origin.startswith("turn:"):
+        tid = scope.origin[5:]
+        turn = await db.get(Turn, tid)
+        # Some internally supplied manual/legacy source IDs have no turn row. They
+        # carry no new authority; the persisted window grant and owner review are still mandatory.
+        if turn is not None:
+            if turn.window_id != scope.source or turn.state in {
+                "stopping",
+                "stopped",
+                "cancelled",
+                "failed",
+            }:
+                return True
+            return bool(
+                await db.scalar(
+                    select(Message.id)
+                    .where(
+                        Message.turn_id == tid,
+                        Message.window_id == scope.source,
+                        Message.role == "user",
+                        Message.retracted_at.is_not(None) | Message.recalled_at.is_not(None),
+                    )
+                    .limit(1)
+                )
+            )
+    elif scope.origin.startswith("activity:"):
+        from ling.domains.activity_sources import source_current
+
+        split = scope.origin.rsplit(":", 1)[0][len("activity:") :]
+        activity = await db.get(ActivityRow, split)
+        if (
+            not activity
+            or activity.actor_id != scope.actor
+            or activity.state in {"cancelled", "failed"}
+            or not await source_current(db, activity)
+        ):
+            return True
+        intent = await db.get(IntentRow, activity.intent_id)
+        return bool(
+            not intent
+            or intent.window_id != scope.source
+            or intent.subject_id != scope.subject
+            or intent.explicit_deadline
+            and intent.expires_at
+            and intent.expires_at <= utcnow()
+        )
+    return False
+
+
+async def _bound(
+    db: AsyncSession, scope: Scope, resolve, *, settings: Settings, lock: bool = False
+):
+    from ling.capabilities.qq_catalog import capability_specs
+    from ling.kernel.audience import AudienceSnapshot
+
+    if await _source_withdrawn(db, scope):
+        raise ScopeError("source_withdrawn")
+    query = select(Window).where(Window.id == scope.source, Window.actor_id == scope.actor)
+    source = await db.scalar(query.with_for_update() if lock else query)
+    if not source:
+        raise ScopeError("window_not_found")
+    grant = grant_data(source)
+    if not grant["tools"] or scope.revision != grant["revision"]:
+        raise ScopeError("grant_revoked")
+    target = await db.get(Window, grant["target_window_id"])
+    if (
+        not target
+        or not origin_allowed(source, target)
+        or grant.get("binding") != binding(target)
+        or (source.visibility != "group_scope" and scope.subject != source.subject_id)
+    ):
+        raise ScopeError("binding_changed")
+    audience = await AudienceSnapshot.freeze(
+        db, subject_id=scope.subject, window_id=source.id, window_visibility=source.visibility
+    )
+    if audience.mode.value == "sealed":
+        raise ScopeError("sealed")
+    connector = resolve(target) if resolve else None
+    if inspect.isawaitable(connector):
+        connector = await connector
+    if (
+        connector is None
+        or getattr(connector, "_ling_runtime_active", True) is False
+        or not getattr(connector, "configured_account_id", None)
+        or str(connector.configured_account_id) != str(target.platform_account_ref)
+    ):
+        raise ScopeError("account_unavailable")
+    client_grants: set[str] = set()
+    group_role = None
+    if target.channel == "onebot":
+        from connectors.desktop.qq_actions import available_client_actions
+
+        from ling.capabilities.qq_catalog import current_role_for_projection, observe_version
+        from ling.kernel.qq_native_witness import install
+
+        current_receiver = getattr(connector, "verified_recovery_receiver", None)
+        if not callable(current_receiver) or await current_receiver() != str(
+            target.platform_account_ref
+        ):
+            raise ScopeError("account_unavailable")
+        install(connector, box=SecretBox(settings))
+        await observe_version(connector, stable_instance=target.origin_instance_id)
+        group_role = await current_role_for_projection(connector, target, frozenset(grant["tools"]))
+        client_grants = await available_client_actions(
+            connector=connector,
+            window=target,
+            receiver=target.platform_account_ref,
+            subject_id=scope.subject,
+            db=db,
+        )
+    elif target.channel == "qqbot":
+        connector._qq_ref_box = SecretBox(settings)
+    specs = capability_specs(
+        channel=target.channel,
+        grants=frozenset(grant["tools"]),
+        window=target,
+        connector=connector,
+        client_grants=frozenset(client_grants),
+        group_role=group_role,
+    )
+    return target, connector, {x.tool_id: x for x in specs}
+
+
+def public_operation(op: Operation) -> dict:
+    p = op.payload or {}
+    return {
+        "id": op.id,
+        "operation_id": op.id,
+        "state": op.state,
+        "status": op.state,
+        "tool_id": p.get("tool"),
+        "window_id": p.get("source"),
+        "target_window_id": p.get("target"),
+        "summary": op.detail,
+        "digest": p.get("digest"),
+        "evidence_type": p.get("evidence_type"),
+        "evidence_ref": p.get("evidence_ref"),
+        "updated_at": str(op.updated_at or ""),
+    }
+
+
+def _review_args(value: Any, depth: int = 0) -> Any:
+    if depth > 10:
+        raise ScopeError("arguments_too_deep")
+    if isinstance(value, dict):
+        if any(str(k).lower() in SENSITIVE for k in value):
+            raise ScopeError("credential_fields_forbidden")
+        return {k: _review_args(v, depth + 1) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_review_args(v, depth + 1) for v in value]
+    return value
+
+
+def _receipt(db, op, target, state: str, evidence: dict) -> None:
+    db.add(
+        DeliveryReceiptRow(
+            id=new_id("rcpt"),
+            operation_id=op.id,
+            channel=target.channel if target else "qq",
+            state=state,
+            action_evidence=evidence,
+        )
+    )
+
+
+async def review_objects(db, target, subject: str, args: dict, *, settings: Settings) -> dict:
+    if target.channel == "qqbot":
+        from ling.capabilities.qq_official import describe_review_refs as official_refs
+
+        return await official_refs(db, target, subject, args, box=SecretBox(settings))
+    from ling.capabilities.qq_state import describe_review_refs
+    from ling.kernel.qq_native_witness import READER
+
+    return await describe_review_refs(
+        db, target, subject, args, read_port=READER, box=SecretBox(settings)
+    )
+
+
+async def inspect_operation(db: AsyncSession, settings: Settings, op_id: str) -> dict:
+    op = await db.get(Operation, op_id)
+    if not op or op.kind != KIND or op.actor_id != settings.actor_id:
+        raise ScopeError("operation_not_found")
+    out = public_operation(op)
+    if op.state == WAIT:
+        out["arguments"] = _review_args(
+            json.loads(SecretBox(settings).decrypt(op.payload["sealed"]))
+        )
+        target = await db.get(Window, op.payload["target"])
+        out["objects"] = (
+            await review_objects(
+                db, target, str(op.subject_id), out["arguments"], settings=settings
+            )
+            if target
+            else {}
+        )
+        out["can_confirm"] = bool(
+            target and not any(str(v).startswith("不可核准") for v in out["objects"].values())
+        )
+    receipts = (
+        await db.scalars(
+            select(DeliveryReceiptRow)
+            .where(DeliveryReceiptRow.operation_id == op.id)
+            .order_by(DeliveryReceiptRow.observed_at, DeliveryReceiptRow.id)
+        )
+    ).all()
+    out["receipts"] = [
+        {"state": r.state, "observed_at": str(r.observed_at), **(r.action_evidence or {})}
+        for r in receipts
+    ]
+    return out
+
+
+async def project_tools(
+    *, settings: Settings, source: Window, subject: str, origin: str, resolve
+) -> list[tuple[ToolSpec, ToolHandler]]:
+    if not (source.tool_grants or {}).get("tools"):
+        return []
+    scope = Scope(source.actor_id, subject, source.id, origin, grant_data(source)["revision"])
+    async with independent_session_scope() as db:
+        try:
+            _, _, specs = await _bound(db, scope, resolve, settings=settings)
+        except ScopeError:
+            return []
+    result: list[tuple[ToolSpec, ToolHandler]] = []
+    for name, spec in specs.items():
+
+        async def handle(args, name=name):
+            try:
+                result = await propose(settings, scope, resolve, name, args)
+            except ScopeError as exc:
+                result = {"status": "denied", "reason": str(exc)}
+            return json.dumps(result, ensure_ascii=False)
+
+        # The model can propose a private review, never approve or run the protected action.
+        advertised = (
+            replace(
+                spec,
+                risk=ToolRisk.reversible,
+                requires_confirmation=False,
+                description=spec.description + "（本工具仅提交待确认提案；管理员核准后才执行。）",
+            )
+            if spec.requires_confirmation
+            else spec
+        )
+        result.append((replace(advertised, action_receipt=True), handle))
+    return result
+
+
+def _stopped(settings, window: str) -> bool:
+    from ling.kernel.tool_view import EMERGENCY_STOP_FILENAME, EmergencyStopRegistry
+
+    return EmergencyStopRegistry(settings.data_dir / EMERGENCY_STOP_FILENAME).is_stopped(window)
+
+
+async def _effective(db, settings) -> bool:
+    return (
+        await ConfigService(
+            db,
+            SecretBox(settings),
+            test_mode_default=settings.test_mode,
+            persona_id=settings.persona_id,
+        ).effective()
+    ).dialogue.tools_enabled
+
+
+async def propose(settings: Settings, scope: Scope, resolve, name: str, args: dict) -> dict:
+    if len(json.dumps(args, ensure_ascii=False)) > 32768:
+        raise ScopeError("arguments_too_large")
+    _review_args(args)
+    async with independent_session_scope() as db:
+        if _stopped(settings, scope.source) or not await _effective(db, settings):
+            raise ScopeError("switch_off")
+        target, _, specs = await _bound(db, scope, resolve, settings=settings, lock=True)
+        spec = specs.get(name)
+        if spec is None or not Draft202012Validator(spec.input_schema).is_valid(args):
+            raise ScopeError("not_granted_or_invalid_arguments")
+        answer = args.get("verification_answer")
+        if answer:
+            if not isinstance(answer, str) or not scope.origin.startswith("turn:"):
+                raise ScopeError("verification_answer_requires_user_input")
+            supplied = await db.scalars(
+                select(Message.text).where(
+                    Message.window_id == scope.source,
+                    Message.turn_id == scope.origin.removeprefix("turn:"),
+                    Message.role == "user",
+                    Message.retracted_at.is_(None),
+                    Message.recalled_at.is_(None),
+                    (Message.sender_subject_id == scope.subject)
+                    | Message.sender_subject_id.is_(None),
+                )
+            )
+            if not any(answer in text for text in supplied):
+                raise ScopeError("verification_answer_requires_user_input")
+        scope_key = digest(
+            [scope.actor, scope.subject, scope.source, scope.origin, binding(target), name, args]
+        )
+        # The semantic identity of a pending application ignores narrative text & callback IDs.
+        group = args.get("group_id") or args.get("group_number") or args.get("group")
+        apply_key = (
+            digest([target.channel, target.platform_account_ref, group])
+            if name == "qq_membership_apply" and group
+            else ""
+        )
+        await db.execute(select(func.pg_advisory_xact_lock(int((apply_key or scope_key)[:15], 16))))
+        prior = await db.scalar(
+            select(IdempotencyKey.result_ref).where(
+                IdempotencyKey.scope == KIND, IdempotencyKey.key == scope_key
+            )
+        )
+        if prior:
+            existing = await db.get(Operation, prior)
+            if existing:
+                return public_operation(existing)
+        if apply_key:
+            active = await db.scalar(
+                select(Operation)
+                .where(
+                    Operation.kind == KIND,
+                    Operation.actor_id == scope.actor,
+                    Operation.state.in_(ACTIVE_APPLY),
+                    Operation.payload["apply_key"].as_string() == apply_key,
+                )
+                .limit(1)
+            )
+            if active and (
+                active.payload.get("source") != scope.source or active.subject_id != scope.subject
+            ):
+                return {"status": "denied", "reason": "already_pending"}
+            if (
+                active
+                and active.state == "waiting_human"
+                and active.payload.get("evidence_type") in {"needs_answer", "personal_check"}
+                and answer
+                and active.payload.get("origin") != scope.origin
+            ):
+                # Deliberate new, user-supplied answer. Only a *proven pre-submit* human handoff may be superseded.
+                active.state = "superseded"
+                _receipt(
+                    db, active, target, "superseded", {"evidence_type": "new_verified_user_input"}
+                )
+                active = None
+            if active:
+                return public_operation(active)
+        box = SecretBox(settings)
+        op = Operation(
+            id=new_id("op"),
+            actor_id=scope.actor,
+            subject_id=scope.subject,
+            kind=KIND,
+            state=WAIT if spec.requires_confirmation else "reserved",
+            payload={
+                "v": 1,
+                "tool": name,
+                "source": scope.source,
+                "origin": scope.origin,
+                "revision": scope.revision,
+                "target": target.id,
+                "binding": binding(target),
+                "digest": digest([name, binding(target), args]),
+                "apply_key": apply_key,
+                "sealed": box.encrypt(json.dumps(args, ensure_ascii=False)),
+            },
+            detail="等待管理员核对目标和参数" if spec.requires_confirmation else "已登记，尚未派发",
+        )
+        db.add_all(
+            [op, IdempotencyKey(id=new_id("idem"), scope=KIND, key=scope_key, result_ref=op.id)]
+        )
+        await db.flush()
+        if spec.requires_confirmation:
+            return public_operation(op)
+        op_id = op.id
+        # A crash prior to the dispatch claim is recoverable. After the claim, a
+        # duplicate worker only reads the existing state and can never repeat a write.
+        if spec.risk != ToolRisk.read_only:
+            db.add(
+                OutboxEvent(
+                    id="qqact_" + op_id,
+                    topic="qq.action.reserved",
+                    payload={"operation_id": op_id, "contract": 1},
+                )
+            )
+    return await dispatch(settings, op_id, resolve, decision="execute")
+
+
+async def dispatch(
+    settings: Settings,
+    op_id: str,
+    resolve,
+    *,
+    decision: str,
+    expected_digest: str = "",
+    operator: str = "",
+) -> dict:
+    from ling.capabilities.qq_catalog import execute_capability
+
+    async with independent_session_scope() as db:
+        op = await db.scalar(
+            select(Operation)
+            .where(
+                Operation.id == op_id,
+                Operation.actor_id == settings.actor_id,
+                Operation.kind == KIND,
+            )
+            .with_for_update()
+        )
+        if not op:
+            raise ScopeError("operation_not_found")
+        p = op.payload
+        if decision in {"confirm", "cancel"} and (
+            not operator or not expected_digest or expected_digest != p.get("digest")
+        ):
+            raise ScopeError("proposal_changed")
+        if op.state == "dispatching":
+            return {
+                **public_operation(op),
+                "status": "unknown",
+                "summary": "已认领，尚无终态证据；不可重发",
+            }
+        if op.state != (WAIT if decision in {"cancel", "confirm"} else "reserved"):
+            return public_operation(op)
+        if decision == "cancel":
+            op.state, op.detail = "cancelled", "已在派发前取消"
+            op.payload = {k: v for k, v in p.items() if k != "sealed"}
+            _receipt(
+                db,
+                op,
+                None,
+                op.state,
+                {"evidence_type": "operator_cancelled", "operator": operator},
+            )
+            await enqueue_activity_receipt(db, op)
+            return public_operation(op)
+        scope = Scope(op.actor_id, str(op.subject_id), p["source"], p["origin"], p["revision"])
+        target = None
+        try:
+            if _stopped(settings, scope.source) or not await _effective(db, settings):
+                raise ScopeError("switch_off")
+            target, connector, specs = await _bound(
+                db, scope, resolve, settings=settings, lock=True
+            )
+            spec = specs.get(p["tool"])
+            if (
+                not spec
+                or (spec.requires_confirmation and decision != "confirm")
+                or binding(target) != p["binding"]
+            ):
+                raise ScopeError("permission_changed")
+            args = json.loads(SecretBox(settings).decrypt(p["sealed"]))
+            if decision == "confirm":
+                review = await review_objects(
+                    db, target, str(op.subject_id), args, settings=settings
+                )
+                if any(str(v).startswith("不可核准") for v in review.values()):
+                    raise ScopeError("unknown_review_target")
+            if digest([p["tool"], binding(target), args]) != p[
+                "digest"
+            ] or not Draft202012Validator(spec.input_schema).is_valid(args):
+                raise ScopeError("proposal_changed")
+        except ScopeError as exc:
+            op.state, op.detail = "denied", str(exc)
+            op.payload = {k: v for k, v in p.items() if k != "sealed"}
+            _receipt(db, op, target, op.state, {"evidence_type": "permission_recheck"})
+            await enqueue_activity_receipt(db, op)
+            return public_operation(op)
+        op.state, op.detail = "dispatching", "已认领；尚无平台结果"
+        if decision == "confirm":
+            _receipt(
+                db,
+                op,
+                target,
+                "confirmed",
+                {
+                    "evidence_type": "operator_confirmation",
+                    "digest": expected_digest,
+                    "operator": operator,
+                },
+            )
+        op.payload = {k: v for k, v in p.items() if k != "sealed"}
+        channel = target.channel
+        # Crash recovery is observation only. Even if the transport was never actually
+        # reached, neither this watch nor an old/restarted worker may repeat dispatch.
+        db.add(
+            OutboxEvent(
+                id="qqwatch_" + op.id,
+                topic="qq.action.check_claim",
+                payload={"contract": 1, "operation_id": op.id},
+                state="pending",
+                available_at=utcnow() + timedelta(minutes=15),
+            )
+        )
+    # This commit marks the side-effect boundary. Never switch route/replay on lost acknowledgement.
+    try:
+        from connectors.desktop.qq_actions import qq_execution_settings
+
+        with qq_execution_settings(settings):
+            result = await execute_capability(
+                connector=connector,
+                window=target,
+                receiver=target.platform_account_ref,
+                capability=p["tool"],
+                args=args,
+                operation_id=op_id,
+                subject_id=scope.subject,
+            )
+        if not isinstance(result, dict) or result.get("status") not in STATES:
+            result = {"status": "unknown", "evidence_type": "invalid_receipt"}
+        if result.get("status") in {"submitted", "succeeded", "observed"} and not result.get(
+            "evidence_type"
+        ):
+            result = {"status": "unknown", "evidence_type": "missing_evidence"}
+    except asyncio.CancelledError:
+        await asyncio.shield(
+            _finish(
+                op_id, channel, {"status": "unknown", "evidence_type": "interrupted_after_dispatch"}
+            )
+        )
+        raise
+    except Exception:
+        result = {"status": "unknown", "evidence_type": "connection_or_receipt_lost"}
+    out = await _finish(op_id, channel, result)
+    if "data" in result:
+        out["data"] = result["data"]  # scoped to this tool call, not persisted to logs/receipts
+    return out
+
+
+async def check_dispatch_claim(settings: Settings, op_id: str) -> None:
+    """A physically lost process cannot write its finally block. Never redrive the effect."""
+    async with independent_session_scope() as db:
+        op = await db.scalar(
+            select(Operation)
+            .where(
+                Operation.id == op_id,
+                Operation.kind == KIND,
+                Operation.actor_id == settings.actor_id,
+            )
+            .with_for_update()
+        )
+        if not op or op.state != "dispatching":
+            return
+        watch = await db.get(OutboxEvent, "qqwatch_" + op_id)
+        if not watch or watch.available_at > utcnow():
+            return
+        op.state, op.detail = "unknown", "派发已认领，仍未取得平台回执。不重发，请只读核对原操作。"
+        evidence = {"evidence_type": "dispatch_claim_without_receipt"}
+        op.payload = {**op.payload, **evidence}
+        target = await db.get(Window, op.payload.get("target"))
+        _receipt(db, op, target, op.state, evidence)
+
+
+async def _finish(op_id: str, channel: str, result: dict) -> dict:
+    async with independent_session_scope() as db:
+        op = await db.scalar(select(Operation).where(Operation.id == op_id).with_for_update())
+        if op is None:
+            raise ScopeError("operation_not_found")
+        # A late return from the original dispatcher can resolve the watch's unknown.
+        # A separate authenticated observation that already resolved it always wins.
+        if op.state != "dispatching" and not (
+            op.state == "unknown"
+            and op.payload.get("evidence_type") == "dispatch_claim_without_receipt"
+        ):
+            return public_operation(op)
+        evidence = {
+            key: str(result[key])[:256]
+            for key in ("evidence_type", "evidence_ref")
+            if result.get(key)
+        }
+        op.state = str(result["status"])
+        op.detail = str(result.get("safe_summary") or op.state)[:512]
+        op.payload = {**op.payload, **evidence}
+        db.add(
+            DeliveryReceiptRow(
+                id=new_id("rcpt"),
+                operation_id=op.id,
+                channel=channel,
+                state=op.state,
+                action_evidence=evidence,
+            )
+        )
+        await enqueue_activity_receipt(db, op)
+        return public_operation(op)
+
+
+async def valid_device_operation(
+    db: AsyncSession,
+    settings: Settings,
+    *,
+    operation_id: str,
+    window_id: str,
+    tool_id: str,
+    subject_id: str,
+    reconciliation: bool = False,
+) -> bool:
+    """Companion lease/final-submit recheck using server-bound state, never model/provider metadata."""
+    op = await db.get(Operation, operation_id, populate_existing=True)
+    if (
+        not op
+        or op.actor_id != settings.actor_id
+        or op.subject_id != subject_id
+        or op.kind != KIND
+        or op.state
+        not in (
+            {"submitted", "unknown", "dispatching", "waiting_human"}
+            if reconciliation
+            else {"dispatching"}
+        )
+        or op.payload.get("target") != window_id
+        or op.payload.get("tool") != tool_id
+    ):
+        return False
+    source = await db.get(Window, op.payload.get("source"), populate_existing=True)
+    target = await db.get(Window, window_id, populate_existing=True)
+    if (
+        not source
+        or not target
+        or not origin_allowed(source, target)
+        or _stopped(settings, source.id)
+    ):
+        return False
+    if await _source_withdrawn(
+        db,
+        Scope(
+            op.actor_id,
+            subject_id,
+            source.id,
+            str(op.payload.get("origin", "")),
+            op.payload.get("revision", 0),
+        ),
+    ):
+        return False
+    grant = grant_data(source)
+    if (
+        not await _effective(db, settings)
+        or grant["revision"] != op.payload["revision"]
+        or tool_id not in grant["tools"]
+        or grant.get("target_window_id") != window_id
+        or grant.get("binding") != binding(target)
+        or grant.get("binding") != op.payload.get("binding")
+    ):
+        return False
+    from ling.kernel.audience import AudienceSnapshot
+
+    audience = await AudienceSnapshot.freeze(
+        db, subject_id=subject_id, window_id=source.id, window_visibility=source.visibility
+    )
+    return audience.mode.value != "sealed"
+
+
+def _activity_receipt_statement(op: Operation):
+    """Receipt consumer rechecks the intent before a paused activity becomes eligible again."""
+    if str(op.payload.get("origin", "")).startswith("activity:") and op.state in {
+        "succeeded",
+        "denied",
+        "cancelled",
+        "failed",
+        "observed",
+        "unsupported",
+    }:
+        from sqlalchemy.dialects.postgresql import insert
+
+        return (
+            insert(OutboxEvent)
+            .values(
+                id="qqproof_" + digest([op.id, op.state])[:40],
+                topic="qq.action.observed",
+                payload={"operation_id": op.id, "contract": 1},
+                state="pending",
+            )
+            .on_conflict_do_nothing(index_elements=["id"])
+        )
+
+
+async def enqueue_activity_receipt(db, op) -> None:
+    statement = _activity_receipt_statement(op)
+    if statement is not None:
+        await db.execute(statement)
+
+
+async def resume_observed_activity(settings: Settings, op_id: str) -> None:
+    from sqlalchemy.dialects.postgresql import insert
+
+    from ling.domains.activity.service import ActivityService
+    from ling.domains.activity_sources import source_current
+    from ling.infra.models import ActivityRow, utcnow
+
+    async with independent_session_scope() as db:
+        op = await db.get(Operation, op_id)
+        if (
+            not op
+            or op.kind != KIND
+            or op.actor_id != settings.actor_id
+            or not str(op.payload.get("origin", "")).startswith("activity:")
+        ):
+            return
+        _, activity_id, offered = op.payload["origin"].split(":")
+        row = await db.get(ActivityRow, activity_id, with_for_update=True)
+        if (
+            not row
+            or row.actor_id != op.actor_id
+            or row.state != "paused"
+            or not await source_current(db, row)
+        ):
+            return
+        cp = dict(row.checkpoint or {})
+        observation = cp.get("observation") or {}
+        if observation.get("operation_id") != op_id or cp.get("step") != int(offered) + 1:
+            return
+        observation = {
+            **observation,
+            "status": op.state,
+            "summary": op.detail,
+            "evidence_type": op.payload.get("evidence_type"),
+        }
+        cp.update(observation=observation)
+        svc = ActivityService(db, actor_id=op.actor_id)
+        await svc.transition(row.id, "running", checkpoint=cp, now=utcnow())
+        await db.execute(
+            insert(OutboxEvent)
+            .values(
+                id=f"step_{row.id}_{cp['step']}",
+                topic="activity.intent.step",
+                payload={"activity_id": row.id, "step": cp["step"]},
+            )
+            .on_conflict_do_nothing(index_elements=["id"])
+        )

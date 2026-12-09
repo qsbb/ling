@@ -114,6 +114,7 @@ async def qqbot_events(request: Request, instance_id: str = "default") -> JSONRe
             connector,
             payload,
             trusted_instance_key=("qqbot", instance_id),
+            recovery_transport_verified=bool(verified),
         )
     )
 
