@@ -1479,18 +1479,6 @@ class InboundBridge:
             shared_media_note=share_hint or (shared_watch.prompt if shared_watch is not None else ""),
             qq_browse=browse,
         )
-        if (control_reply is None and turn_result.state == "completed" and not turn_result.timed_out
-                and not is_group and window.channel == "onebot" and envelope.receiver_account_ref
-                and reply_reference and (quoted_forward := reply_reference.message) is not None):
-            from ling.kernel.qq_forward_continuity import remember_opened_forward
-
-            for attachment in reply_reference.attachments:
-                if attachment.kind == "forward" and attachment.read_state == "readable" and attachment.excerpt:
-                    remember_opened_forward(
-                        actor_id=self._actor_id, window_id=window.id, receiver=envelope.receiver_account_ref,
-                        instance=envelope.connector_instance, message_id=quoted_forward.message_id,
-                        attachment_id=attachment.id, body=attachment.excerpt, turn_id=turn.id,
-                    )
         reply_text = turn_result.text
         if turn_result.silent and not turn_result.timed_out:
             return BridgeResult(

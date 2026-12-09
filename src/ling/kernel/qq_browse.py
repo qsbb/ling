@@ -100,6 +100,7 @@ class QQBrowse:
         self.viewport = QQViewport(window.id, window.actor_id, connector.instance_id, receiver)
         self._originals: dict[str, ChatMessageIn] = {}
         self.opened: dict[str, OpenedContent] = {}
+        self._read_offsets: dict[str, int] = {}
 
     @classmethod
     def create(
@@ -306,22 +307,32 @@ class QQBrowse:
         offset = args.get("offset", 0)
         data, excerpt = _open_page(result, offset, args.get("content_version"))
         if excerpt:
-            # Record only the portion this turn could actually see, not the whole remote body.
+            # Observe exactly what crossed the tool boundary, not undisplayed pages.
             previous = self.opened.get(attachment.id)
-            observed = previous.body + excerpt if previous and offset == len(previous.body) else excerpt
-            self.opened[attachment.id] = replace(result, body=observed)
-            if self.private_chat and result.kind == "forward":
-                from ling.kernel.qq_forward_continuity import remember_opened_forward
-
-                remember_opened_forward(
-                    actor_id=self.actor_id, window_id=self.window_id, receiver=self.receiver,
-                    instance=self.connector.instance_id, message_id=result.message_id,
-                    attachment_id=result.attachment_id, body=observed, turn_id=self.turn_id,
-                )
+            start = self._read_offsets.get(attachment.id, 0)
+            if (previous and offset == start + len(previous.body)
+                    and result.body[start:offset] == previous.body):
+                observed = previous.body + excerpt
+            else:
+                start, observed = offset, excerpt
+            self._read_offsets[attachment.id] = start
+            self.opened[attachment.id] = replace(result, body=observed, total_chars=result.total_chars or len(result.body))
         return data
 
     async def finish(self) -> None:
         from ling.domains.conversation.service import ConversationService
+        from ling.kernel.qq_forward_continuity import remember_read
+
+        # Schedule once after successful dialogue, not once per page.
+        for event in self.opened.values():
+            remember_read(
+                actor_id=self.actor_id, window_id=self.window_id, receiver=self.receiver,
+                instance=self.connector.instance_id, message_id=event.message_id,
+                attachment_id=event.attachment_id, kind=event.kind, body=event.body,
+                platform_id=event.platform_message_id, turn_id=self.turn_id,
+                offset=self._read_offsets.get(event.attachment_id, 0), total_chars=event.total_chars,
+                router=self.router, config=self.config,
+            )
 
         # Private turns keep their existing seen/aftercare and never create group-scoped memories.
         if self.private_chat or not self.native_tools:

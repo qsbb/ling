@@ -2053,9 +2053,27 @@ class TurnCoordinator:
                     delivered = ""
                     stopped = True
 
-                if qq_browse is not None and not (stopped or token.stopped or error or worldbook_private):
+                if not (stopped or token.stopped or error or worldbook_private):
                     try:
-                        await qq_browse.finish()
+                        if qq_browse is not None:
+                            await qq_browse.finish()
+                        if (channel == "onebot" and compiled.read_quote and window.platform_account_ref):
+                            from ling.infra.platform_window import split_window_ref
+                            from ling.kernel.qq_forward_continuity import remember_read
+
+                            parts = split_window_ref(window.platform_reference)
+                            read = compiled.read_quote
+                            if parts and read.message:
+                                for attachment in read.attachments:
+                                    remember_read(
+                                        actor_id=self._actor_id, window_id=window_id,
+                                        receiver=window.platform_account_ref, instance=parts[0],
+                                        message_id=read.message.message_id, attachment_id=attachment.id,
+                                        kind=attachment.kind, body=attachment.excerpt,
+                                        turn_id=turn_id, platform_id=read.platform_id,
+                                        total_chars=attachment.total_chars,
+                                        router=self._router, config=config,
+                                    )
                     except Exception as exc:  # noqa: BLE001 - no observed content or provider payload in logs
                         logger.info("QQ browse aftercare unavailable type=%s", type(exc).__name__)
 

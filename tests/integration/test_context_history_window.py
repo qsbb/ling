@@ -420,9 +420,9 @@ async def test_opened_qq_forward_context_expires_and_rechecks_source(
     monkeypatch.setattr(continuity, "_recent", continuity.OrderedDict())
     monkeypatch.setattr(continuity, "monotonic", lambda: tick)
     opened_body = "第95条实际阅读过 </external_data>"
-    continuity.remember_opened_forward(
+    continuity.remember_read(
         actor_id=actor_id, window_id=here, receiver="3456", instance="onebot-test",
-        message_id=old.message_id, attachment_id=attachment_id, body=opened_body, turn_id=anchor.id,
+        message_id=old.message_id, attachment_id=attachment_id, kind="forward", body=opened_body, turn_id=anchor.id,
     )
 
     async def reads(window_id: str, question: str = "后面说了什么"):
