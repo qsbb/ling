@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Literal
+from typing import Literal, Protocol
 
 from sqlalchemy import and_, case, func, literal, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -20,13 +20,14 @@ from ling.domains.memory.recall_query import (
     opens_new_topic,
     should_skip_automatic_recall,
 )
-from ling.domains.memory.service import MemoryService, _topic_tokens
+from ling.domains.memory.service import MemoryService, _topic_tokens, active_source
 from ling.infra.memory_privacy import active_message
 from ling.infra.models import (
     CommitmentRow,
     MemoryEpisode,
     MemoryRow,
     Message,
+    MessageAttachment,
     Subject,
     Turn,
     Window,
@@ -34,6 +35,10 @@ from ling.infra.models import (
 )
 
 PINNED_SLOT = "pinned_message"
+EXTERNAL_READ_LABELS = {
+    "forward": "合并转发", "link": "网页", "file": "文件",
+    "audio": "语音转写", "image": "图像描述", "emoji": "表情描述", "video": "视频预览",
+}
 PRIVATE_VISIBILITIES = ("subject_private", "window_private")
 MAX_SOURCE_TURNS = 5
 MAX_ORIGINAL_CHARS = 300
@@ -140,6 +145,41 @@ async def preceding_message(
     return None
 
 
+class _ReadCoverage(Protocol):
+    @property
+    def partial(self) -> bool: ...
+
+
+class _SelectedRead(Protocol):
+    @property
+    def kind(self) -> str: ...
+
+    @property
+    def coverage(self) -> _ReadCoverage: ...
+
+    @property
+    def attachment_id(self) -> str: ...
+
+    @property
+    def turn_id(self) -> str | None: ...
+
+
+class ReadForSource(Protocol):
+    async def __call__(
+        self, session: AsyncSession, *, window: Window, subject_id: str, message_id: str,
+    ) -> _SelectedRead | None: ...
+
+
+async def has_forward_preview(session: AsyncSession, window: Window, message: Message) -> bool:
+    """A structured QQ card preview is external material, not the sender's own speech."""
+    if window.channel != "onebot" or "[合并转发记录" not in message.text:
+        return False
+    return (await session.scalar(select(MessageAttachment.id).where(
+        MessageAttachment.message_id == message.id, MessageAttachment.window_id == window.id,
+        MessageAttachment.actor_id == window.actor_id, MessageAttachment.kind == "forward",
+    ).limit(1))) is not None
+
+
 async def pin_message(
     session: AsyncSession,
     *,
@@ -147,6 +187,7 @@ async def pin_message(
     window: Window,
     message_id: str,
     service: MemoryService,
+    read_for_source: ReadForSource | None = None,
 ) -> str | None:
     await session.execute(select(Subject.id).where(Subject.id == subject_id).with_for_update())
     if window.archived or await has_open_purge(session, subject_id=subject_id):
@@ -162,23 +203,46 @@ async def pin_message(
     ).with_for_update())
     if message is None:
         return None
-    existing = await session.scalar(select(MemoryRow.id).where(
+    existing = (await session.execute(select(MemoryRow.id, active_source(MemoryRow)).where(
         MemoryRow.subject_id == subject_id, MemoryRow.source_message_id == message.id,
         MemoryRow.slot == PINNED_SLOT, MemoryRow.retracted.is_(False),
         MemoryRow.archived_at.is_(None),
-    ).limit(1))
+    ).limit(1))).one_or_none()
     if existing:
-        return existing
+        return existing[0] if existing[1] else None
     origin = Origin.user_statement if message.role == "user" else Origin.external_observation
-    visibility = Visibility(window.visibility)
+    scope = window.visibility
+    text = message.text[:4000]
+    attachment_id = None
+    occurred_at = message.created_at
+    read = await read_for_source(
+        session, window=window, subject_id=subject_id, message_id=message.id,
+    ) if read_for_source is not None and window.channel == "onebot" and private else None
+    if read is not None and (label := EXTERNAL_READ_LABELS.get(read.kind)):
+        # Pin the observed action, not what the source claimed or the model's digest.
+        text = f"我打开过这份{label}" + ("（只读到部分材料）。" if read.coverage.partial else "。")
+        origin = Origin.external_observation
+        scope = "window_private"
+        attachment_id = read.attachment_id
+        if read.turn_id:
+            read_turn = await session.get(Turn, read.turn_id)
+            if read_turn is not None and read_turn.window_id == window.id:
+                occurred_at = read_turn.created_at
+    elif await has_forward_preview(session, window, message):
+        # An unread card still has a usable original anchor but isn't a read experience.
+        text = "对方分享过一份合并转发。"
+        origin = Origin.external_observation
+        if private:
+            scope = "window_private"
     return await service.propose(
         MemoryProposal(
-            proposal_id=f"pin:{message.id}", kind="episode", text=message.text[:4000],
-            origin=origin, source_event_ids=[f"message:{message.id}"], visibility=visibility,
+            proposal_id=f"pin:{message.id}", kind="episode", text=text,
+            origin=origin, source_event_ids=[f"message:{message.id}"], visibility=Visibility(scope),
             confidence=1.0,
         ),
-        subject_id=subject_id, source_window_id=window.id, source_visibility=window.visibility,
-        source_message_id=message.id, slot=PINNED_SLOT, occurred_at=message.created_at,
+        subject_id=subject_id, source_window_id=window.id, source_visibility=scope,
+        source_account=window.platform_account_ref if attachment_id else None,
+        source_message_id=message.id, slot=PINNED_SLOT, value=attachment_id, occurred_at=occurred_at,
     )
 
 

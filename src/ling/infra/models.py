@@ -707,6 +707,8 @@ class WindowContext(Base):
     topic: Mapped[str | None] = mapped_column(Text, nullable=True)
     open_questions: Mapped[list] = mapped_column(JSON, default=list)
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Same short-term expiry as topic/open questions. Never stores attachment bodies.
+    read_observations: Mapped[list[dict] | None] = mapped_column(JSON, nullable=True)
     # --- 分层上下文（设计文档 §6.2：短时窗口上下文 + 滚动摘要）---
     # 已滚出原文窗口的早期对话摘要。由 Conversation 域维护，不是长期记忆。
     summary: Mapped[str | None] = mapped_column(Text, nullable=True)

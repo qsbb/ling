@@ -36,6 +36,7 @@ from ling.domains.conversation.service import (
     PLATFORM_MESSAGE_ID_SCOPE,
     ConversationService,
     MessageView,
+    QuoteAttachment,
     ReplyReference,
     visible_to_model,
 )
@@ -71,7 +72,8 @@ from ling.domains.memory.service import (
 )
 from ling.domains.persona.service import PersonaService, format_traits, view_is_empty
 from ling.infra.json_store import as_utc
-from ling.infra.models import MemoryEpisode, MemoryRow
+from ling.infra.models import MemoryEpisode, MemoryRow, MessageAttachment
+from ling.infra.platform_window import split_window_ref
 from ling.kernel.living_hooks import MENTION_POLICIES_FILENAME, read_mention_policies
 
 # 提示词分区注册表：车道清单、预算、牺牲次序、保护集合、展示分组的**唯一**来源。
@@ -602,6 +604,7 @@ class CompiledContext:
     # 入参类型，多带字段要么被供应商拒、要么在适配器里被丢掉。
     annotated: list[CompiledMessage] = field(default_factory=list)
     experience: OriginalSearch | None = None
+    read_quote: ReplyReference | None = field(default=None, repr=False)
 
     def summary(self) -> dict[str, object]:
         return {
@@ -2554,11 +2557,82 @@ class ContextCompiler:
             quote_mark = message_id_token(reply_reference.platform_id)
             reply_ids[quote_mark] = reply_reference.platform_id
 
+        # Read observations belong to the same short-memory row and budget as window topics.
+        # The opening turn still sees the original; later turns use its grounded
+        # summary when ready and scoped. Exact wording may reopen the source.
+        read_history: list[CompiledMessage] = []
+        summarized_sources: set[str] = set()
+        read_source_ids: set[str] = set()
+        short_used = sum(estimate_tokens(c.text) for c in contributions if c.lane == "short_memory")
+        remaining = min(single_cap, DEFAULT_BUDGETS["short_memory"] - short_used, HISTORY_TOKEN_BUDGET - used_tokens) - 160
+        if (
+            prompt_history and channel == "onebot" and window_ctx is not None and _window_topic_live(window_ctx) and remaining > 100
+            and history_scope in {"recent", "nearby"} and not low_information
+            and reply_reference is None
+        ):
+            from ling.kernel.qq_forward_continuity import recent_reads
+
+            prior_reads = await recent_reads(
+                self._session, window=window_row, subject_id=subject_id, context=window_ctx,
+                history_message_ids={msg.message_id for msg in prompt_history},
+                history_turn_ids={msg.turn_id for msg in prompt_history if msg.turn_id},
+            )
+            for prior in prior_reads:
+                source = history_marks.get(prior.message_id) or prior.platform_id
+                label = prior.coverage.label(prior.kind)
+                if source:
+                    label += f"；源消息 {MESSAGE_ID_MARKER.format(token=source)}"
+                label += "；不是分享者自己的发言"
+                use_digest = bool(prior.digest) and (not explicit_originals or not prior.body)
+                text = prior.digest if use_digest and prior.digest is not None else prior.body
+                prefix = "刚才读到的摘要（不是原文，原文仍可打开）" if use_digest else "刚才读到的外部材料"
+                if not text:
+                    # Losing processor scratch is not forgetting the reference, and
+                    # does not mean an unread/reopened attachment has become visible.
+                    prefix = "刚才打开过这项材料（未保留正文或摘要，需要原文请重新打开源消息）"
+                fitted = _fit_message_text(text, remaining)
+                content = _wrap_external_data(
+                    f"{prefix}：{label}\n{fitted}",
+                    kind=("qq_read_digest" if use_digest else "qq_read_reference" if not text
+                          else "qq_forward_read" if prior.kind == "forward" else "qq_read_observation"),
+                )
+                read_history.append(CompiledMessage(
+                    role="user", content=content, key=lane_key("short_memory"), lane="short_memory",
+                ))
+                read_source_ids.add(prior.message_id)
+                if use_digest:
+                    summarized_sources.add(prior.message_id)
+                remaining -= estimate_tokens(content)
+                if remaining <= 100:
+                    break
+
+        # A QQ card's display badge belongs in the UI, not in place of its already
+        # read preview. Require the actual scoped attachment, not just marker-shaped text.
+        forward_previews: set[str] = set()
+        qq_ref = split_window_ref(window_row.platform_reference) if channel == "onebot" and not is_group else None
+        if qq_ref and qq_ref[1] == "private" and window_row.platform_account_ref:
+            preview_candidates = [
+                msg.message_id for msg in prompt_history
+                if msg.role == "user" and msg.attachment_display == "[合并转发记录]"
+                and msg.message_id not in summarized_sources
+                and re.match(r"^\[合并转发记录\(共[0-9]+条\):\n", msg.text)
+            ]
+            if preview_candidates:
+                forward_previews = set(await self._session.scalars(
+                    select(MessageAttachment.message_id).where(
+                        MessageAttachment.message_id.in_(preview_candidates),
+                        MessageAttachment.actor_id == self._actor_id,
+                        MessageAttachment.window_id == window_id,
+                        MessageAttachment.kind == "forward",
+                        MessageAttachment.platform_ref["instance"].as_string() == qq_ref[0],
+                        MessageAttachment.platform_ref["receiver"].as_string() == window_row.platform_account_ref,
+                    )
+                ))
         for msg in prompt_history:
             if quoted is not None and msg.message_id == quoted.message_id:
                 continue
             role = "user" if msg.role == "user" else "assistant"
-            content = msg.attachment_display or msg.text
+            content = msg.text if msg.message_id in forward_previews else msg.attachment_display or msg.text
             name = speaker_names.get(msg.sender_subject_id or "")
             if name and role == "user":
                 content = f"{name}：{content}"
@@ -2616,6 +2690,10 @@ class ContextCompiler:
                 )
             )
 
+        if read_history:
+            annotated.extend(read_history)
+            external_data_present = True
+
         # 3) 溢出部分压缩进摘要（不调用模型：确定性抽取，避免每轮增加延迟与费用）
         if dropped:
             # `through` 用**保留窗口的起点**推，而不是"被丢弃里最大的那个 sequence"：
@@ -2661,8 +2739,15 @@ class ContextCompiler:
             # 谁多传一次，她就会在私聊里收到「阿岚：今天有点累」——看起来像
             # 群里有人在说话，而不是用户在跟她说话。
             user_sender_name = None
+        read_quote: ReplyReference | None = None
         if reply_reference is not None and reply_reference.voice_text:
             transcript = _fit_message_text(reply_reference.voice_text, QUOTE_TOKEN_BUDGET)
+            audio = [a for a in reply_reference.attachments if a.kind == "audio"]
+            if quoted is not None and len(audio) == 1:
+                read_quote = replace(reply_reference, attachments=(replace(
+                    audio[0], read_state="readable", excerpt=transcript,
+                    total_chars=len(reply_reference.voice_text),
+                ),))
             wrapped = _wrap_external_data(transcript, kind="voice_transcript")
             external_data_present = True
             annotated.append(CompiledMessage(
@@ -2704,6 +2789,7 @@ class ContextCompiler:
                 }
                 attachment_lines = []
                 bodies = []
+                actually_read: list[QuoteAttachment] = []
                 for a in reply_reference.attachments[:MAX_QUOTE_ATTACHMENTS_SHOWN]:
                     name = f"「{a.display_name}」" if a.display_name else ""
                     size = f"，{a.size_bytes} 字节" if a.size_bytes is not None else ""
@@ -2712,10 +2798,14 @@ class ContextCompiler:
                         state += f"（仅前 {len(a.excerpt)} 字，共 {a.total_chars} 字）"
                     attachment_lines.append(f"{labels.get(a.kind, '附件')}{name}{size}：{state}")
                     if a.excerpt:
+                        if a.read_state == "readable":
+                            actually_read.append(a)
                         bodies.append(_wrap_external_data(f"附件 {len(attachment_lines)}：\n" + a.excerpt,
                                                           kind="quoted_attachment_content"))
                 if len(reply_reference.attachments) > MAX_QUOTE_ATTACHMENTS_SHOWN:
                     attachment_lines.append(f"另有 {len(reply_reference.attachments) - MAX_QUOTE_ATTACHMENTS_SHOWN} 个附件")
+                if actually_read:
+                    read_quote = replace(reply_reference, attachments=tuple(actually_read))
                 quote_text += "\n" + "\n".join([
                     _wrap_external_data("\n".join(attachment_lines), kind="attachment_metadata"), *bodies,
                 ])
@@ -2775,6 +2865,7 @@ class ContextCompiler:
             context_sources.update(message.context_sources)
             if message.role == "user" and message.retracted_at is None:
                 context_sources.add(f"message:{message.message_id}")
+        context_sources.update(f"message:{mid}" for mid in read_source_ids)
         if quoted is not None:
             context_sources.update(quoted.context_sources)
             context_sources.add(f"message:{quoted.message_id}")
@@ -2808,6 +2899,7 @@ class ContextCompiler:
             annotated=annotated,
             reply_ids=dict(reply_ids),
             experience=experience,
+            read_quote=read_quote,
         )
 
     async def _has_replyable_ids(self, window_id: str) -> bool:

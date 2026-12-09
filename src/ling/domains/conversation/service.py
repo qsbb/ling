@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -28,8 +29,10 @@ from sqlalchemy import (
     select,
     text,
 )
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
+from sqlalchemy.orm.attributes import flag_modified
 
 from ling.api.errors import LingError, not_found
 from ling.contracts.v1 import (
@@ -85,6 +88,56 @@ RECALLED_REPLY_EXCERPT = "原消息已撤回"
 _ATTACHMENT_KINDS = frozenset({"image", "sticker", "voice", "video", "file", "face"})
 _MESSAGE_ROLES = frozenset({"user", "actor", "system"})
 _WINDOWS_TABLE = cast(Table, Window.__table__)
+
+
+_WINDOW_CONTEXT_TTL_MINUTES = 120
+_MAX_WINDOW_READS = 3
+_READ_SOURCE_KEYS = ("receiver", "instance", "message_id", "attachment_id", "kind", "platform_id")
+_READ_KINDS = frozenset({"forward", "link", "file", "audio", "image", "emoji", "video"})
+_READ_SIGNATURE = re.compile(r"[a-f0-9]{64}")
+_MAX_READ_DIGEST_CHARS = 800
+
+
+def _read_source_metadata(observation: dict[str, Any]) -> dict[str, Any] | None:
+    # Reconstruct, do not copy opaque payloads. No body, URL, or media can land here.
+    if not all(
+        isinstance(observation.get(key), str) and 0 < len(observation[key]) <= 256
+        for key in _READ_SOURCE_KEYS
+        if key != "platform_id"
+    ) or observation["kind"] not in _READ_KINDS:
+        return None
+    if any(
+        observation.get(key) is not None and not (
+            isinstance(observation[key], str) and 0 < len(observation[key]) <= 256
+        )
+        for key in ("platform_id", "turn_id")
+    ):
+        return None
+    signature = observation.get("signature")
+    coverage = observation.get("coverage")
+    if not isinstance(signature, str) or not _READ_SIGNATURE.fullmatch(signature) or not isinstance(coverage, dict):
+        return None
+    offset, length, total, partial = (coverage.get(key) for key in ("offset", "length", "total_chars", "partial"))
+    if (
+        type(offset) is not int or offset < 0 or type(length) is not int or length <= 0
+        or (total is not None and (type(total) is not int or total < offset + length))
+        or type(partial) is not bool
+    ):
+        return None
+    return {
+        **{key: observation.get(key) for key in _READ_SOURCE_KEYS},
+        "turn_id": observation.get("turn_id"),
+        "signature": signature,
+        "coverage": {"offset": offset, "length": length, "total_chars": total, "partial": partial},
+    }
+
+
+def _same_window_read(left: dict[str, Any], right: dict[str, Any]) -> bool:
+    return all(left.get(key) == right[key] for key in (*_READ_SOURCE_KEYS, "signature", "coverage"))
+
+
+def _short_context_expired(row: WindowContext, now: datetime) -> bool:
+    return row.expires_at is not None and _as_utc(row.expires_at) <= now
 
 
 def _truncate_preview(text: str, max_len: int = MAX_PREVIEW_LEN) -> str:
@@ -2338,38 +2391,93 @@ class ConversationService:
 
     # ---------------------------------------------------------- 窗口短记忆
 
+    async def _window_context_for_update(
+        self, window_id: str, *, create: bool,
+    ) -> WindowContext | None:
+        """Serialize the existing window short-memory row, including concurrent first writes."""
+        if create:
+            await self._session.execute(
+                insert(WindowContext).values(id=new_id("wctx"), window_id=window_id, open_questions=[])
+                .on_conflict_do_nothing(index_elements=[WindowContext.window_id])
+            )
+        return await self._session.scalar(
+            select(WindowContext).where(WindowContext.window_id == window_id)
+            .with_for_update().execution_options(populate_existing=True)
+        )
+
     async def upsert_window_context(
         self,
         window_id: str,
         *,
         topic: str | None = None,
         open_questions: list[str] | None = None,
-        ttl_minutes: int = 120,
+        ttl_minutes: int = _WINDOW_CONTEXT_TTL_MINUTES,
     ) -> WindowContext:
-        row = (
-            await self._session.execute(
-                select(WindowContext).where(WindowContext.window_id == window_id)
-            )
-        ).scalar_one_or_none()
-        expires_at = datetime.now(UTC) + timedelta(minutes=ttl_minutes)
-        if row is None:
-            row = WindowContext(
-                id=new_id("wctx"),
-                window_id=window_id,
-                topic=topic,
-                open_questions=open_questions or [],
-                expires_at=expires_at,
-            )
-            self._session.add(row)
-        else:
-            if topic is not None:
-                row.topic = topic
-            if open_questions is not None:
-                row.open_questions = open_questions
-            row.expires_at = expires_at
-            row.updated_at = utcnow()
+        row = await self._window_context_for_update(window_id, create=True)
+        assert row is not None
+        now = utcnow()
+        if _short_context_expired(row, now):
+            row.read_observations = None
+        if topic is not None:
+            row.topic = topic
+        if open_questions is not None:
+            row.open_questions = open_questions
+        row.expires_at = now + timedelta(minutes=ttl_minutes)
+        row.updated_at = now
         await self._session.flush()
         return row
+
+    async def upsert_read_observation(
+        self, window_id: str, observation: dict[str, Any], *, max_items: int = _MAX_WINDOW_READS,
+    ) -> dict[str, Any] | None:
+        """Record a successful read's source and extent, not its body or a promoted event."""
+        entry = _read_source_metadata(observation)
+        if entry is None or max_items < 1:
+            return None
+        row = await self._window_context_for_update(window_id, create=True)
+        assert row is not None
+        now = utcnow()
+        expired = _short_context_expired(row, now)
+        entries = [] if expired else row.read_observations or []
+        if expired:
+            # Refreshing the shared TTL for a new observation cannot renew stale pointers.
+            row.topic = None
+            row.open_questions = []
+        remaining = []
+        entry["digest"] = None
+        for previous in entries:
+            if previous.get("attachment_id") == entry["attachment_id"]:
+                if _same_window_read(previous, entry):
+                    entry["digest"] = previous.get("digest")
+                    entry["turn_id"] = entry["turn_id"] or previous.get("turn_id")
+            else:
+                remaining.append(previous)
+        row.read_observations = [entry, *remaining][:min(max_items, _MAX_WINDOW_READS)]
+        row.expires_at = now + timedelta(minutes=_WINDOW_CONTEXT_TTL_MINUTES)
+        # A short read must not make rolling summaries look newly generated to workers.
+        flag_modified(row, "updated_at")
+        await self._session.flush()
+        return entry
+
+    async def set_read_digest(self, window_id: str, observation: dict[str, Any], digest: str) -> bool:
+        """Set only for the same current read, without extending its life or recreating it."""
+        expected = _read_source_metadata(observation)
+        digest = digest.strip()
+        if expected is None or not digest or len(digest) > _MAX_READ_DIGEST_CHARS:
+            return False
+        row = await self._window_context_for_update(window_id, create=False)
+        if row is None or _short_context_expired(row, utcnow()):
+            return False
+        entries = row.read_observations or []
+        for i, current in enumerate(entries):
+            if _same_window_read(current, expected):
+                if current.get("digest") is not None:
+                    return False
+                row.read_observations = [*entries[:i], {**current, "digest": digest}, *entries[i+1:]]
+                flag_modified(row, "updated_at")
+                await self._session.flush()
+                return True
+        return False
 
     async def save_summary(
         self,
@@ -2381,14 +2489,8 @@ class ConversationService:
         context_sources: Sequence[str] = (),
     ) -> None:
         """保存滚动摘要。调用方保证 ``through_sequence`` 之前的内容已被压缩。"""
-        row = (
-            await self._session.execute(
-                select(WindowContext).where(WindowContext.window_id == window_id)
-            )
-        ).scalar_one_or_none()
-        if row is None:
-            row = WindowContext(id=new_id("wctx"), window_id=window_id, open_questions=[])
-            self._session.add(row)
+        row = await self._window_context_for_update(window_id, create=True)
+        assert row is not None
         row.summary = summary[:8000]
         row.summary_through_sequence = max(0, through_sequence)
         row.summary_message_count = max(0, message_count)
@@ -2402,7 +2504,7 @@ class ConversationService:
         """读取窗口短记忆行。过期即视为不存在（不返回陈旧指代）。
 
         ``expired_ok=True`` 时**跳过时效过滤**。为什么需要：这一行同时装着
-        两样东西——短记忆（``topic`` / ``open_questions``，有 ``expires_at``）
+        两样东西——短记忆（``topic`` / ``open_questions`` / 阅读摘要，有 ``expires_at``）
         和**滚动摘要**（``summary`` / ``summary_through_sequence``）。
         只有前者是"闲置即过期"的；按 TTL 把整行当不存在，会让闲置两小时的窗口
         连摘要一起丢掉，而下一轮还会用空的 ``prev_summary`` 覆盖掉旧摘要
@@ -2422,7 +2524,7 @@ class ConversationService:
             return None
         if expired_ok:
             return row
-        if row.expires_at is not None and _as_utc(row.expires_at) <= datetime.now(UTC):
+        if _short_context_expired(row, utcnow()):
             return None
         return row
 
