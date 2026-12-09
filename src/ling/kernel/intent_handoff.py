@@ -41,6 +41,7 @@ async def handoff_due(
             kind=item.kind,
         )
         reason = "expired" if expired else "source_unavailable" if unavailable else None
+        ref: str | None
         if item.kind == "act":
             ref = await ActivityService(session, actor_id=actor_id).accept_intent(
                 item, now=now, reason=reason
@@ -206,11 +207,10 @@ async def _reply(session: AsyncSession, actor: str, item: IntentView, now: datet
 
 
 async def speech_source_available(session: AsyncSession, row: ProactiveOpportunity) -> bool:
-    if row.reason_code != REASON_INTENT_DUE or not (row.source_event_id or "").startswith(
-        "intent:"
-    ):
+    event_id = row.source_event_id or ""
+    if row.reason_code != REASON_INTENT_DUE or not event_id.startswith("intent:"):
         return True
-    intent = await session.get(IntentRow, row.source_event_id.removeprefix("intent:"))
+    intent = await session.get(IntentRow, event_id.removeprefix("intent:"))
     if not intent or intent.actor_id != row.actor_id:
         return False
     if row.kind == "public_link":
@@ -219,15 +219,16 @@ async def speech_source_available(session: AsyncSession, row: ProactiveOpportuni
         link = await share_text(session, actor=row.actor_id, item=intent)
         return bool(link and link == row.draft_text and intent.window_id == row.target_window_id
                     and intent.subject_id == row.subject_id and row.output_modality == "text")
-    if intent.source_kind == "activity" and (intent.source_ref or "").startswith("notice:"):
+    source_ref = intent.source_ref or ""
+    if intent.source_kind == "activity" and source_ref.startswith("notice:"):
         from ling.domains.activity_promises import available
         from ling.infra.models import ActivityCompletionNotice
 
-        notice = await session.get(ActivityCompletionNotice, intent.source_ref.removeprefix("notice:"))
+        notice = await session.get(ActivityCompletionNotice, source_ref.removeprefix("notice:"))
         return await available(session, notice=notice, actor=row.actor_id,
                                window_id=row.target_window_id, subject_id=row.subject_id)
-    if intent.source_kind == "activity" and (intent.source_ref or "").startswith("activity:"):
-        activity = await session.get(ActivityRow, intent.source_ref.removeprefix("activity:"))
+    if intent.source_kind == "activity" and source_ref.startswith("activity:"):
+        activity = await session.get(ActivityRow, source_ref.removeprefix("activity:"))
         if not activity or activity.actor_id != row.actor_id or not activity.intent_id:
             return False
         intent = await session.get(IntentRow, activity.intent_id)

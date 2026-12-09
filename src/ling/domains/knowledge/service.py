@@ -23,7 +23,7 @@ from ling.infra.models import KnowledgeItem
 from ling.infra.security import new_id
 
 if TYPE_CHECKING:
-    from ling.kernel.audience import AudienceSnapshot
+    from ling.domains.audience import AudienceSnapshot
 
 DEFAULT_TTL_HOURS = 24
 PROCEDURE_SOURCE_SLOT = "knowledge_procedure"

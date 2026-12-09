@@ -1,6 +1,5 @@
 [
   ["domains/media/stickers.py", "<module>", "ling.capabilities.platform_matrix.get_platform_capabilities"],
-  ["capabilities/tools.py", "<module>", "ling.kernel.audience.AudienceSnapshot"],
   ["domains/agenda/outline_jobs.py", "<module>", "ling.kernel.outbox.like_prefix"],
   ["domains/agenda/timeline.py", "_estimate_projection_tokens", "ling.kernel.context.estimate_tokens"],
   ["domains/agenda/timeline.py", "_estimate_text_tokens", "ling.kernel.context.estimate_tokens"],
@@ -9,7 +8,6 @@
   ["domains/attention/service.py", "make_group_chooser._choose", "ling.kernel.autonomy.make_situation_reader"],
   ["domains/attention/service.py", "make_group_chooser._choose", "ling.kernel.autonomy.scenario_key_for"],
   ["domains/attention/service.py", "make_group_chooser._choose", "ling.kernel.decision.DecisionContext"],
-  ["domains/consent/service.py", "ConsentService.allowed_visibilities", "ling.kernel.audience.readable_visibilities"],
   ["domains/conversation/recall.py", "<module>", "ling.kernel.marker_stream.PENDING_MARKER_RE"],
   ["domains/conversation/recall.py", "<module>", "ling.kernel.visibility.is_group_visibility"],
   ["domains/conversation/service.py", "<module>", "ling.api.errors.LingError"],
@@ -23,7 +21,6 @@
   ["domains/identity/service.py", "<module>", "ling.api.errors.LingError"],
   ["domains/identity/service.py", "<module>", "ling.api.errors.not_found"],
   ["domains/identity/service.py", "<module>", "ling.api.errors.unauthorized"],
-  ["domains/knowledge/service.py", "<module>", "ling.kernel.audience.AudienceSnapshot"],
   ["domains/media/video.py", "<module>", "ling.kernel.marker_stream.PENDING_MARKER_RE"],
   ["domains/media/watch.py", "default_watch_callback.watch", "ling.capabilities.channels.load_window_connector"],
   ["domains/media/watch.py", "default_watch_callback.watch", "ling.worker.make_media_fetcher"],

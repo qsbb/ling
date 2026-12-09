@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable
 from datetime import timedelta
 from typing import TYPE_CHECKING
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, or_, select, true
 
 from ling.contracts.v1 import Modality
 from ling.domains.proactive.binding import (
@@ -44,7 +44,7 @@ async def _target(
                 Window.visibility == "subject_private",
                 Window.archived.is_(False),
                 Window.channel.in_(("onebot", "qqbot", "web")),
-            ).where(Window.id == pinned if pinned is not None else True).order_by(Window.last_message_at.desc().nulls_last(), Window.id)
+            ).where(Window.id == pinned if pinned is not None else true()).order_by(Window.last_message_at.desc().nulls_last(), Window.id)
         )).all())
     for window in windows:
         if window.channel == "web":

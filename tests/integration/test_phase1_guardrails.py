@@ -17,6 +17,8 @@ from tests.integration.test_proactive_dispatch import (
     _Connector,
     _dispatch,
     _settlement,
+)
+from tests.integration.test_proactive_dispatch import (
     _window as delivery_window,
 )
 

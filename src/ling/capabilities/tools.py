@@ -22,8 +22,8 @@ from typing import TYPE_CHECKING, Any, cast
 from ling.contracts.v1 import new_id
 
 if TYPE_CHECKING:
+    from ling.domains.audience import AudienceSnapshot
     from ling.domains.memory.service import MemoryHit
-    from ling.kernel.audience import AudienceSnapshot
 
 
 class ToolRisk(StrEnum):

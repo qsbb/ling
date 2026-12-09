@@ -173,9 +173,9 @@ class ConsentService:
         """本轮可读取的记忆可见范围集合（委托到唯一权威实现）。
 
         保留这个方法是为了让 consent 域的调用方不必直接依赖 kernel，
-        但规则本身必须来自 kernel.audience.readable_visibilities。
+        但规则本身必须来自 domains.audience.readable_visibilities。
         """
-        from ling.kernel.audience import readable_visibilities
+        from ling.domains.audience import readable_visibilities
 
         return readable_visibilities(
             is_group=is_group,

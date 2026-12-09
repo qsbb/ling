@@ -406,9 +406,9 @@ async def step(
             and decision["goal"].strip()
         ):
             intent = await session.get(IntentRow, row.intent_id)
-            window = await session.get(Window, intent.window_id) if intent.window_id else None
+            window = await session.get(Window, intent.window_id) if intent and intent.window_id else None
             if (
-                not window
+                not intent or not window
                 or window.archived
                 or window.actor_id != row.actor_id
                 or window.subject_id != intent.subject_id
