@@ -1228,10 +1228,10 @@ class OneBotV11Connector(ChannelConnector):
         if client is None:
             client = httpx.AsyncClient(timeout=self._config.timeout_seconds)
         try:
-            if action in {"get_group_file_url", "get_msg"}:
+            if action in {"get_group_file_url", "get_msg", "get_forward_msg"}:
                 from .quoted_file import CONTROL_BYTES, MESSAGE_BYTES, bounded_body
 
-                limit = MESSAGE_BYTES if action == "get_msg" else CONTROL_BYTES
+                limit = {"get_msg": MESSAGE_BYTES, "get_forward_msg": 4 * 1024 * 1024}.get(action, CONTROL_BYTES)
 
                 async with client.stream(
                     "POST", url, json=params, headers={**headers, "Accept-Encoding": "identity"},
@@ -1241,7 +1241,7 @@ class OneBotV11Connector(ChannelConnector):
                         # This is a small control response, never the file bytes.
                         raw = await bounded_body(streaming, limit) if streaming.status_code == 200 else b""
                     except AttachmentReadError:
-                        raise ChannelError(ChannelErrorKind.rejected, "文件链接响应超过限制或编码无效") from None
+                        raise ChannelError(ChannelErrorKind.rejected, "平台读取响应超过限制或编码无效") from None
                     response = httpx.Response(streaming.status_code, content=raw)
             else:
                 response = await client.post(url, json=params, headers=headers)
@@ -1572,12 +1572,12 @@ class OneBotV11Connector(ChannelConnector):
             # 于是空正文的 @ 直接被契约校验拒掉，连 bridge 都到不了——
             # 用户看到的是"@ 了她却毫无反应"。
             parts=[InputPart(modality=Modality.text, text=parsed.text), *parsed.parts],
-            display_text=parsed.display_text if parsed.mention_ids or parsed.attachments else None,
+            display_text=parsed.display_text if parsed.mention_ids or parsed.attachments or parsed.has_link_card else None,
             platform_mentions_people=bool(parsed.mention_ids),
             receiver_account_ref=str(self._config.self_id or payload.get("self_id") or "") or None,
             reply_to=parsed.reply_to_message_id,
             media_refs=parsed.media_refs,
-            attachments=parsed.attachments + (parsed.group_link_items() if is_group else []),
+            attachments=parsed.attachments + parsed.link_items(),
             mentions_actor=parsed.mentions_self,
         )
 
@@ -1791,15 +1791,23 @@ class OneBotV11Connector(ChannelConnector):
             self._group_member_cache.popitem(last=False)
         return member
 
-    async def _expand_forwards(self, forward_ids: list[str]) -> list[str]:
-        remaining = self._config.forward_max_nodes
-        remaining_calls = remaining
-        deadline = time.monotonic() + _FORWARD_TIMEOUT
+    async def _open_forward(self, forward_id: str) -> str:
+        # Opening is not a preview. The complete text is made available to the caller,
+        # which can paginate at its observation budget, not the connector preview limit.
+        return (await self._expand_forwards([forward_id], opened=True))[0]
+
+    async def _expand_forwards(self, forward_ids: list[str], *, opened: bool = False) -> list[str]:
+        remaining = None if opened else self._config.forward_max_nodes
+        remaining_calls = 64 if opened else self._config.forward_max_nodes
+        deadline = time.monotonic() + (20.0 if opened else _FORWARD_TIMEOUT)
+        media_labels = {"image": "图片", "audio": "语音", "video": "视频", "file": "文件",
+                        "onlinefile": "在线文件", "emoji": "表情包"}
 
         async def expand(forward_id: str, depth: int, parents: frozenset[str]) -> str:
             nonlocal remaining, remaining_calls
-            if depth > _FORWARD_DEPTH or remaining <= 0 or remaining_calls <= 0 or forward_id in parents:
-                return "[合并转发记录：已截断]"
+            if (not opened and depth > _FORWARD_DEPTH or remaining is not None and remaining <= 0
+                    or remaining_calls <= 0 or forward_id in parents):
+                return "[内嵌转发未读完：超过读取限制或循环引用]" if opened else "[合并转发记录：已截断]"
             timeout = deadline - time.monotonic()
             if timeout <= 0:
                 return "[合并转发记录：读取超时]"
@@ -1818,31 +1826,34 @@ class OneBotV11Connector(ChannelConnector):
                 return "[合并转发记录：暂不可读取]"
             lines = []
             for node in nodes:
-                if remaining <= 0:
-                    lines.append("…（已截断）")
-                    break
-                remaining -= 1
+                if remaining is not None:
+                    if remaining <= 0:
+                        lines.append("…（已截断）")
+                        break
+                    remaining -= 1
                 if not isinstance(node, dict):
+                    if opened:
+                        lines.append("（此条记录无法解析）")
                     continue
                 if node.get("type") == "node" and isinstance(node.get("data"), dict):
                     node = node["data"]
                 content = node.get("message") or node.get("content") or node.get("raw_message")
                 parsed = parse_message(content)
-                nested = [
-                    await expand(child, depth + 1, parents | {forward_id})
-                    for child in parsed.forward_ids[:self._config.forward_max_nodes]
-                ]
-                body = " ".join(parsed.text.split())
-                if len(body) > _FORWARD_NODE_CHARS:
+                children = parsed.forward_ids if opened else parsed.forward_ids[:self._config.forward_max_nodes]
+                nested = [await expand(child, depth + 1, parents | {forward_id}) for child in children]
+                body = parsed.text.strip() if opened else " ".join(parsed.text.split())
+                if not opened and len(body) > _FORWARD_NODE_CHARS:
                     body = body[:_FORWARD_NODE_CHARS] + "…"
                 name, _ = _sender_fields(node)
                 name = name or _clean_name(node.get("nickname")) or _clean_name(node.get("name")) or "群友"
-                lines.append(f"{name}：{body or '（无正文）'}")
+                media = dict.fromkeys(media_labels[a.kind] for a in parsed.attachments if a.kind in media_labels)
+                notes = ("（" + "、".join(media) + "仅显示附件，未查看内容）") if opened and media else ""
+                lines.append(f"{name}：{body or '（无正文）'}{notes}")
                 lines.extend(nested)
             if not lines:
                 return f"[合并转发记录(共{len(nodes)}条)]"
             block = f"[合并转发记录(共{len(nodes)}条):\n" + "\n".join(lines)
-            if len(block) > _FORWARD_BLOCK_CHARS:
+            if not opened and len(block) > _FORWARD_BLOCK_CHARS:
                 block = block[:_FORWARD_BLOCK_CHARS] + "\n…（已截断）"
             return block + "\n]"
 

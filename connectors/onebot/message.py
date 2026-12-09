@@ -107,8 +107,9 @@ class ParsedMessage:
     reply_to_message_id: str | None = None
     forward_ids: list[str] = field(default_factory=list)
     sticker_refs: list[str] = field(default_factory=list)
+    has_link_card: bool = False
 
-    def group_link_items(self) -> list[InputAttachment]:
+    def link_items(self) -> list[InputAttachment]:
         """Text and recognized rendered share cards only; never turn a media URL into a link."""
         return [
             InputAttachment(kind="link", segment_type="link", display_name=host, file_id=key)
@@ -190,6 +191,13 @@ def _opaque(value: object, limit: int) -> str | None:
     return raw if raw and len(raw) <= limit and raw == _field(raw, limit) else None
 
 
+def _forward_id(data: dict) -> str | None:
+    raw = data.get("id") or data.get("forward_id")
+    if isinstance(raw, (str, int)) and not isinstance(raw, bool):
+        return _opaque(str(raw).strip(), 256)
+    return None
+
+
 def _attachment(t: str, d: dict) -> InputAttachment | None:
     kinds = {"file": "file", "onlinefile": "onlinefile", "image": "image", "voice": "audio",
              "record": "audio", "video": "video", "mface": "emoji", "forward": "forward"}
@@ -202,7 +210,8 @@ def _attachment(t: str, d: dict) -> InputAttachment | None:
     raw = d.get("fileSize" if t == "onlinefile" else "file_size")
     raw_size = str(raw)
     size = int(raw_size) if len(raw_size) <= 19 and raw_size.isascii() and raw_size.isdigit() else None
-    file_id = _opaque(d.get("file_id" if t == "file" else "id"), 512) if t in {"file", "forward"} else None
+    file_id = (_forward_id(d) if t == "forward" else
+               _opaque(d.get("file_id"), 512) if t == "file" else None)
     name = _field(d.get("file" if t == "file" else "fileName")) if k in {"file","onlinefile"} else None
     ref = str(d.get("url") or d.get("file") or "") if k in {"image","emoji","audio","video"} else ""
     sticker = None
@@ -312,23 +321,28 @@ def _handle_segment(
             ))
         _append_text(result, "[表情]")
     elif seg_type == "json":
-        _append_text(result, _card_text(data.get("data")))
+        label, locator = _card_text(data.get("data"))
+        _append_text(result, label)
+        if locator:
+            # Store the exact authored public locator in the source message, not the
+            # display label or attachment metadata. Open resolves it again by digest.
+            result.text += f" {locator} "
+            result.has_link_card = True
     elif seg_type == "forward":
-        forward_id = data.get("id") or data.get("forward_id")
+        forward_id = _forward_id(data)
         summary = "[合并转发记录]"
-        if isinstance(forward_id, (str, int)) and not isinstance(forward_id, bool):
-            token = str(forward_id).strip()
-            if 0 < len(token) <= 256:
-                result.forward_ids.append(token)
-                if forwards is not None:
-                    summary = next(forwards, summary)
+        if forward_id:
+            result.forward_ids.append(forward_id)
+            if forwards is not None:
+                summary = next(forwards, summary)
         _append_text(result, summary)
     # dice / rps / shake / share / location 等**明确不处理**：没有可读文本，
     # 也没有可下载的媒体（`share` / `location` 的 url 是外部网页或坐标，
     # 不是附件），硬塞进正文只会让模型困惑。
 
 
-def _card_text(raw: object) -> str:
+def _card_text(raw: object) -> tuple[str, str]:
+    from ling.capabilities.web_read import PublicWebReadError, _checked_url
     try:
         if isinstance(raw, str) and raw.lstrip().startswith(r'{\"'):
             raw = json.loads(f'"{raw.strip()}"')
@@ -337,10 +351,10 @@ def _card_text(raw: object) -> str:
                 break
             raw = json.loads(raw)
     except (ValueError, RecursionError):
-        return ""
+        return "", ""
     meta = raw.get("meta") if isinstance(raw, dict) else None
     if not isinstance(meta, dict):
-        return ""
+        return "", ""
     for key in ("detail_1", "music", "news"):
         fields = meta.get(key)
         if not isinstance(fields, dict):
@@ -365,7 +379,7 @@ def _card_text(raw: object) -> str:
                 if key == "detail_1":
                     title = _card_field(fields, "desc", "title", "name")
                     author = author or _card_field(fields, "title")
-                return _format_card("分享了B站视频", title, author, summary, url=ref.url)
+                return _format_card("分享了B站视频", title, author, summary, url=ref.url), ""
             try:
                 link = urlsplit(url)
                 host = link.hostname or ""
@@ -379,9 +393,17 @@ def _card_text(raw: object) -> str:
                 label = "QQ音乐"
             elif host == "mp.weixin.qq.com":
                 label = "公众号文章"
-        if label and title:
-            return _format_card(label, title, author, summary)
-    return ""
+            locator = ""
+            if (label or key == "news") and not host.endswith(".invalid"):
+                try:
+                    _checked_url(url)
+                except PublicWebReadError:
+                    pass
+                else:
+                    locator = url
+            if title and (label or locator):
+                return _format_card(label or "链接卡片", title, author, summary), locator
+    return "", ""
 
 
 _CARD_TRANSLATION = str.maketrans("/《》[]", "／〈〉［］")

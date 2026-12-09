@@ -63,7 +63,7 @@ from ling.kernel.autonomy import (
 )
 from ling.kernel.decision import DecisionContext, classify_text
 from ling.kernel.onebot_group_pilot import dispatch as pilot_dispatch
-from ling.kernel.qq_browse import QQBrowse
+from ling.kernel.qq_browse import QQBrowse, mentioned_card_kinds
 from ling.kernel.turn import describe_turn_failure
 from ling.kernel.visibility import group_id_from_window_ref, is_group_window_ref
 from ling.logging_setup import emit_event
@@ -729,17 +729,21 @@ class InboundBridge:
         )
         from ling.domains.media.routing import VISUAL_KINDS
 
+        openable_kinds = VISUAL_KINDS | {"forward", "link"}
         incoming_visual = any(a.kind in VISUAL_KINDS for a in envelope.attachments)
         quoted_visual = bool(reply_reference and any(a.kind in VISUAL_KINDS for a in reply_reference.attachments))
+        card_mentioned = bool(mentioned_card_kinds(text))
+        incoming_openable = any(a.kind in openable_kinds for a in envelope.attachments)
+        quoted_openable = bool(reply_reference and any(a.kind in openable_kinds for a in reply_reference.attachments))
         browse = QQBrowse.create(
             window, envelope.receiver_account_ref, self._connector,
             cast("ModelRouter | None", self._router), runtime_snapshot.config,
             secret_box=cast("SecretBox | None", self._secret_box),
             timezone=self._settings.user_timezone if self._settings else None,
-            group_media_turn=is_group and (incoming_visual or quoted_visual),
+            group_media_turn=is_group and (incoming_openable or quoted_openable or card_mentioned),
         ) if command is None and not observe else None
-        if (browse is not None and not is_group and not (incoming_visual or quoted_visual)
-                and not await browse.viewport.has_recent_visual(self._session)):
+        if (browse is not None and not is_group and not (incoming_openable or quoted_openable or card_mentioned)
+                and not await browse.viewport.has_recent_openable(self._session)):
             browse = None
         if browse is not None:
             browse.question = text
@@ -1438,6 +1442,8 @@ class InboundBridge:
         shared_watch = None if control_reply or group_browse else await self._watch_shared_video(text)
 
         # 5) 跑轮次，收集最终文本
+        if browse is not None:
+            browse.turn_id = turn.id
         self.diagnostic_stage = "generation"
         if self.direct_inbound_debug and not control_reply:
             emit_event(
@@ -1473,6 +1479,18 @@ class InboundBridge:
             shared_media_note=share_hint or (shared_watch.prompt if shared_watch is not None else ""),
             qq_browse=browse,
         )
+        if (control_reply is None and turn_result.state == "completed" and not turn_result.timed_out
+                and not is_group and window.channel == "onebot" and envelope.receiver_account_ref
+                and reply_reference and (quoted_forward := reply_reference.message) is not None):
+            from ling.kernel.qq_forward_continuity import remember_opened_forward
+
+            for attachment in reply_reference.attachments:
+                if attachment.kind == "forward" and attachment.read_state == "readable" and attachment.excerpt:
+                    remember_opened_forward(
+                        actor_id=self._actor_id, window_id=window.id, receiver=envelope.receiver_account_ref,
+                        instance=envelope.connector_instance, message_id=quoted_forward.message_id,
+                        attachment_id=attachment.id, body=attachment.excerpt, turn_id=turn.id,
+                    )
         reply_text = turn_result.text
         if turn_result.silent and not turn_result.timed_out:
             return BridgeResult(

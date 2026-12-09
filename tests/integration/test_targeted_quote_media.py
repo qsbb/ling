@@ -196,7 +196,7 @@ async def test_forward_expands_its_own_id_only_when_enabled_and_video_state_scop
     await _grant_inbound(logged_in)
     calls = []
 
-    async def expand(ids):
+    async def expand(ids, *, opened=False):
         calls.append(ids)
         return ["[合并转发记录(共1条):\n转发者：仅此预览\n]"]
 

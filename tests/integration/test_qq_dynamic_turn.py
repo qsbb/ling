@@ -466,3 +466,50 @@ async def test_new_group_voice_reads_the_actual_app_secret_and_uses_asr_protocol
         prompt = await db.scalar(select(PromptSnapshot).where(PromptSnapshot.turn_id == result["turn_id"]))
         assert prompt and not any(text in json.dumps(prompt.payload, ensure_ascii=False) for text in (key, transcript))
     assert not any(event["action"] == "send_group_msg" for event in fake.sent)
+
+
+async def test_private_qq_open_exposes_all_95_nodes_in_the_actual_provider_tool_result(
+    logged_in, monkeypatch, endpoint,
+):
+    fake = FakeOneBot()
+    connector = _install(logged_in, fake)
+    await _bind(logged_in)
+    await _grant_inbound(logged_in)
+    await _bind_model(logged_in, enabled=False)
+    await _publish(logged_in, await _draft(logged_in, {"dialogue": {"group_attention_deferred": False}}))
+    original_call = connector._call
+    calls = []
+
+    async def request_onebot(action, params):
+        if action != "get_forward_msg":
+            return await original_call(action, params)
+        calls.append(params["id"])
+        return {"messages": [
+            {"sender": {"nickname": "卡片里的名字"}, "message": [
+                {"type": "text", "data": {"text": f"forward fixture node [{i:03d}]"}}]}
+            for i in range(1, 96)
+        ]}
+
+    monkeypatch.setattr(connector, "_call", request_onebot)
+    endpoint.script.extend([
+        ({"tool_calls": [{
+            "index": 0, "id": "call_forward_open", "type": "function", "function": {
+                "name": "qq_open", "arguments": '{"message_id":"21488","item_number":1}',
+            },
+        }]}, "tool_calls"),
+        ({"content": "我看到最后一条了。"}, "stop"),
+    ])
+    response = await _post(logged_in, _event_body(
+        message_id=21488, raw_message="",
+        message=[{"type": "forward", "data": {"forward_id": "id-present-in-both-paths"}}],
+    ))
+    assert response.status_code == 200 and response.json()["accepted"]
+    assert calls == ["id-present-in-both-paths"] * 2
+    assert "forward fixture node [020]" in json.dumps(endpoint.requests[0]["messages"], ensure_ascii=False)
+    assert "forward fixture node [021]" not in json.dumps(endpoint.requests[0]["messages"], ensure_ascii=False)
+    actual = next(m["content"] for m in endpoint.requests[1]["messages"] if m["role"] == "tool")
+    outer = json.loads(actual)
+    assert not outer.get("truncated", False)
+    data = json.loads(outer["data"])
+    assert "next_offset" not in data and data["state"] == "readable"
+    assert all(f"forward fixture node [{i:03d}]" in data["body"] for i in range(1, 96))
