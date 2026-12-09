@@ -38,7 +38,8 @@ async def _scene(env: TestEnv):  # noqa: ANN202
 
 async def _current_activity(env: TestEnv):  # noqa: ANN202
     async with session_scope() as session:
-        return await ActivityService(session, actor_id=ACTOR).current()
+        rows = await ActivityService(session, actor_id=ACTOR).scheduled()
+        return rows[0] if rows else None
 
 
 async def test_awake_with_due_plan_starts_activity(logged_in: TestEnv) -> None:

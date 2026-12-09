@@ -7,9 +7,8 @@
    有人刷链接让她一直往外发请求）。
 2. **限时**：回复前最多等 `WATCH_TIMEOUT_SECONDS`；超时/失败就如实告诉她
    "没能打开"——**宁可说没看成，也不能让她凭标题编内容**。
-3. **观影笔记**：真的看成且回复已发出后，由调用方（`kernel/bridge`）把
-   「我看了B站视频《…》」写进自述台账（`actor_public`，`CANON_TTL_HOURS`），
-   之后聊天能前后一致地提起。写台账跨到 persona 领域，所以不放在这里。
+3. **资料观察**：成功只证明打开资料页和交给本轮的字幕节选；没有播放或取帧回执。
+   私聊可记下与该联系人一起读过资料页，群聊不写全角色公开自述。
 """
 
 from __future__ import annotations
@@ -62,7 +61,7 @@ _UNOPENED = (
     "你不知道视频里讲了什么，不要编造视频内容。"
 )
 _OVER_LIMIT = (
-    "对方分享了一个B站视频，你今天已经看了很多视频，这次没有点开。"
+    "对方分享了一个B站视频，今天的视频资料读取次数已用完，这次没有点开。"
     "你不知道视频里讲了什么，不要编造视频内容。"
 )
 
@@ -74,11 +73,14 @@ _cooldowns: dict[str, _Cooldown] = {}
 
 @dataclass(frozen=True)
 class SharedWatch:
-    """这次看视频的结果。``prompt`` 进本轮上下文；``watched`` 为真才写观影笔记。"""
+    """这次资料页访问的结果。``prompt`` 进本轮上下文；``watched`` 只表示真实播放，不由资料页置真。"""
 
     prompt: str
     watched: bool
     title: str = ""
+    page_opened: bool = False
+    cached: bool = False
+    subtitle_starts: tuple[float, ...] = ()
 
 
 def _take_budget(data_dir: Path, now: datetime) -> bool:
@@ -175,7 +177,9 @@ async def watch_shared_video(
     _prune_cache(now_mono)
     key = _cache_key(ref)
     cached = _cache.get(key) or _cache.get(ref.url)
-    if cached is not None and cached[0] > now_mono:
+    used_cache = cached is not None and cached[0] > now_mono
+    if used_cache:
+        assert cached is not None
         digest = cached[1]
     else:
         if not _take_budget(data_dir, now or datetime.now(UTC)):
@@ -199,11 +203,14 @@ async def watch_shared_video(
         _store_cache(ref, digest, now_mono=time.monotonic(), ttl_seconds=ttl)
     if not digest.available:
         return SharedWatch(prompt=_UNOPENED.format(why=_failure_reason(digest)), watched=False)
-    body = render_for_prompt(digest, budget_chars=PROMPT_BUDGET)
-    lead = "你刚点开看了对方分享的B站视频。"
+    starts: list[float] = []
+    body = render_for_prompt(digest, budget_chars=PROMPT_BUDGET, subtitle_starts=starts)
+    lead = ("使用已有的视频资料，没有重新打开资料页" if used_cache else "打开了对方分享的B站视频资料页")
+    lead += "；没有实际播放，也没看到画面。"
     if not digest.has_subtitles:
-        lead += "这个视频没取到字幕，你只知道下面这些信息，不清楚的部分不要编。"
-    return SharedWatch(prompt=f"{lead}\n{body}", watched=True, title=digest.title)
+        lead += "没有取得字幕。"
+    return SharedWatch(prompt=f"{lead}\n{body}", watched=False, title=digest.title,
+                       page_opened=not used_cache, cached=used_cache, subtitle_starts=tuple(starts))
 
 
 def _reset_for_tests() -> None:

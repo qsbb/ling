@@ -39,6 +39,7 @@ from ling.api.deps import (
 )
 from ling.api.error_handlers import PublicValidationError
 from ling.api.errors import LingError, not_found
+from ling.api.web_chat_media import MAX_UPLOAD_BYTES, VIDEO_SUFFIXES, original_loader, sniff_upload
 from ling.audit import audit_event
 from ling.contracts.v1 import ErrorCode, IdStr, MediaReadJobOut, TurnState
 from ling.domains.conversation.service import ReplyReference
@@ -171,6 +172,7 @@ async def _choose_by_autonomy(
             actor_id=actor_id,
             window_id=window_id,
             subject_id=subject_id,
+            include_activity=True,
         ),
         persona_reader=make_persona_reader(
             config_session,
@@ -288,15 +290,6 @@ async def _refresh_config_if_stale(request: Request) -> None:
         )
 
 
-# 图片上传：Web 端唯一的入站媒体入口。
-#
-# 为什么需要它：QQ 那边有媒体通道，Web 这边**完全没有**——用户在网页上
-# 根本没法给她看任何东西。而"她能看见你发的东西"是拟人的一部分。
-#
-# 只收图片、只落本地、只登记证据。**不在这里生成描述**：描述要视觉模型，
-# 由 worker 的 media.describe 异步做，且拿不到就留空、下次再试。
-MAX_UPLOAD_BYTES = 8 * 1024 * 1024
-
 #: 音色参考音频的**唯一**字节上限。
 #:
 #: 两个端点共用一个常量，因为**四处**必须同时成立，否则表现成"上传说成功、
@@ -350,7 +343,7 @@ def _mime_from_media_ref(media_ref: str) -> str | None:
     if not ref.startswith("file:"):
         return None
     suffix = Path(ref[len("file:") :]).suffix.lower()
-    return _IMAGE_SUFFIX_MIME.get(suffix)
+    return _IMAGE_SUFFIX_MIME.get(suffix) or next((mime for mime, ext in VIDEO_SUFFIXES.items() if ext == suffix), None)
 
 
 @router.post("/sessions/{session_id}/media")
@@ -362,32 +355,40 @@ async def upload_media(
     settings: SettingsDep,
     upload: UploadFile = File(...),
 ) -> dict:
-    """上传一张图片，返回可在发消息时引用的 evidence id。"""
+    """上传当前消息的图片或视频，返回可在发消息时引用的 evidence id。"""
     from ling.domains.conversation.service import ConversationService
     from ling.domains.media.service import MediaEvidenceService
 
     mime = (upload.content_type or "").split(";")[0].strip().lower()
-    if mime not in _IMAGE_MIME:
+    suffixes = {**_IMAGE_MIME, **VIDEO_SUFFIXES}
+    if mime not in suffixes:
         raise LingError(
             ErrorCode.invalid_request,
-            f"只支持图片（png/jpeg/webp/gif），收到 {mime or '未知类型'}",
+            f"只支持图片（PNG/JPEG/WebP/GIF）或视频（MP4/WebM），收到 {mime or '未知类型'}",
             status_code=422,
         )
     data = await upload.read(MAX_UPLOAD_BYTES + 1)
     if len(data) > MAX_UPLOAD_BYTES:
         raise LingError(
             ErrorCode.invalid_request,
-            f"图片超过 {MAX_UPLOAD_BYTES // (1024 * 1024)}MB",
+            f"附件超过 {MAX_UPLOAD_BYTES // (1024 * 1024)}MB",
             status_code=422,
         )
     if not data:
         raise LingError(ErrorCode.invalid_request, "上传内容为空", status_code=422)
+
+    if sniff_upload(data) != mime:
+        raise LingError(ErrorCode.invalid_request, "文件内容与声明的图片或视频格式不符", status_code=422)
+    kind = mime.split("/", 1)[0]
 
     conversation = ConversationService(session, actor_id=settings.actor_id)
     # Upload can schedule a model read. Receive-only archives are not upload targets.
     window = await conversation.get_window(session_id, subject_id=auth.user.subject_id)
     if window is None:
         raise LingError(ErrorCode.not_found, "会话不存在", status_code=404)
+
+    if kind == "video" and window.channel != "web":
+        raise LingError(ErrorCode.invalid_request, "此平台会话暂不支持上传视频", status_code=422)
 
     media_dir = settings.data_dir.resolve() / "media"
     media_dir.mkdir(parents=True, exist_ok=True)
@@ -404,7 +405,7 @@ async def upload_media(
             # 从第二张图起会被判成"已登记"，直接返回**第一张图**的证据——
             # 消息里引用的就不是用户刚发的那张。
             media_ref=f"pending:upload:{hashlib.sha256(data).hexdigest()[:32]}",
-            kind="image",
+            kind=kind,
         )
     except MediaEvidenceError as exc:
         # 入站媒体要有 `media.inbound` 授权。这是隐私门，不能绕过；
@@ -414,7 +415,7 @@ async def upload_media(
             f"{exc}。请先在「授权」页允许「接收媒体」（scope=media.inbound）",
             status_code=403,
         ) from exc
-    path = media_dir / f"{evidence.evidence_id}{_IMAGE_MIME[mime]}"
+    path = media_dir / f"{evidence.evidence_id}{suffixes[mime]}"
     path.write_bytes(data)
     # 文件名用 evidence id 生成，所以只能先 record 拿到 id 再回填 ref。
     # 不接受客户端文件名：那是一条路径穿越入口。
@@ -427,15 +428,11 @@ async def upload_media(
     await session.commit()
     return {
         "evidence_id": evidence.evidence_id,
-        "kind": "image",
+        "kind": kind,
         "mime": mime,
         "bytes": len(data),
-        "preview_url": f"/v1/sessions/{session_id}/media/{evidence.evidence_id}/preview",
-        # **别指路到不存在的字段**。原来这里写着"把 evidence_id 放进
-        # media_evidence_ids"，而 `SendTurnBody` 根本没有这个字段——照着做
-        # 什么也不会发生。真实链路是：上传 → worker 用视觉模型描述 →
-        # 下一轮自动进她的上下文（同一窗口，最多 3 张）。
-        "note": "图片会在被识别后自动进入该会话的下一轮对话，无需额外传参",
+        "preview_url": f"/v1/sessions/{session_id}/media/{evidence.evidence_id}/preview" if kind == "image" else None,
+        "note": "发送消息时通过 attachment_evidence_ids 引用此附件。",
     }
 
 
@@ -1027,7 +1024,7 @@ async def send_transcribed_turn(
                 )
 
     attachments_json: list[dict[str, object]] = []
-    image_count = 0
+    media_inputs: list[tuple[str, str]] = []
     if body.attachment_evidence_ids:
         from ling.domains.media.service import MediaEvidenceService
 
@@ -1038,22 +1035,22 @@ async def send_transcribed_turn(
             evidence = await media_service.get(evidence_id, window_id=window.id)
             if evidence is None:
                 raise not_found("附件不存在")
-            if evidence.kind != "image":
+            if evidence.kind not in {"image", "video"} or (evidence.kind == "video" and window.channel != "web"):
                 raise LingError(
                     ErrorCode.invalid_request,
-                    "只支持发送图片附件",
+                    "此会话不支持这种附件",
                     status_code=422,
                 )
             mime = _mime_from_media_ref(evidence.media_ref)
             entry: dict[str, object] = {
-                "kind": "image",
+                "kind": evidence.kind,
                 "evidence_id": evidence.evidence_id,
-                "label": "图片",
+                "label": "视频" if evidence.kind == "video" else "图片",
             }
             if mime is not None:
                 entry["mime"] = mime
             attachments_json.append(entry)
-            image_count += 1
+            media_inputs.append((evidence.evidence_id, evidence.kind))
 
     sticker_label: str | None = None
     if body.sticker_id is not None:
@@ -1079,7 +1076,7 @@ async def send_transcribed_turn(
 
     text = body.text.strip()
     if not text:
-        fallback_parts: list[str] = ["[image]"] * image_count
+        fallback_parts = [f"[{kind}]" for _, kind in media_inputs]
         if sticker_label is not None:
             fallback_parts.append(f"[表情包:{sticker_label}]")
         text = " ".join(fallback_parts).strip()
@@ -1268,7 +1265,13 @@ async def send_transcribed_turn(
     # 轮次任务使用自己的数据库会话：必须先提交请求会话，否则后台看不到 turn 行
     await conversation.session.commit()
     coordinator = _coordinator(request, settings, router_, persona_id=persona_id)
+    media_loader = original_loader(
+        config=effective, actor_id=settings.actor_id, subject_id=auth.user.subject_id,
+        window_id=window.id, turn_id=turn.id, media_root=settings.data_dir / "media",
+        attachments=media_inputs if window.channel == "web" else (),
+    )
     queue = await coordinator.run_turn(
+        dialogue_media=media_loader,
         window_id=window.id,
         subject_id=auth.user.subject_id,
         turn_id=turn.id,
@@ -1527,10 +1530,13 @@ async def retry_turn(
     messages = await conversation.list_messages(window.id, limit=400)
     user_text = ""
     retry_reply_to_id: str | None = None
+    media_inputs: list[tuple[str, str]] = []
     for msg in reversed(messages):
         if msg.turn_id == turn_id and msg.role == "user":
             user_text = msg.text
             retry_reply_to_id = msg.reply_to_message_id
+            media_inputs = [(a.evidence_id, a.kind) for a in msg.attachments
+                            if a.evidence_id and a.kind in {"image", "video"}]
             break
     if not user_text:
         raise LingError(ErrorCode.conflict, "找不到原始输入，无法重试", status_code=409)
@@ -1571,7 +1577,13 @@ async def retry_turn(
     await conversation.session.commit()
 
     coordinator = _coordinator(request, settings, router_, persona_id=persona_id)
+    media_loader = original_loader(
+        config=effective, actor_id=settings.actor_id, subject_id=auth.user.subject_id,
+        window_id=window.id, turn_id=turn_id, media_root=settings.data_dir / "media",
+        attachments=media_inputs if window.channel == "web" else (),
+    )
     queue = await coordinator.run_turn(
+        dialogue_media=media_loader,
         window_id=window.id,
         subject_id=auth.user.subject_id,
         turn_id=turn_id,

@@ -291,20 +291,21 @@ async def test_due_intent_becomes_a_proactive_opportunity(logged_in: TestEnv) ->
             source_kind="message",
             source_ref="turn_intent_test",
             subject_id=logged_in.subject_id,
-            window_id="win_intent_test",
             not_before=now - timedelta(minutes=5),
             expires_at=now + timedelta(hours=3),
         )
 
     async with session_scope() as session:
         result = await ProactivityService(session, actor_id="actor_ling").collect_candidates()
-    assert result["created"] >= 1, f"到点的念头没变成机会：{result}"
+    assert result["created"] == 0
+    from ling.worker import handle_intent_tick
+    await handle_intent_tick({})
 
     async with session_scope() as session:
         row = (
             await session.execute(
                 select(ProactiveOpportunity).where(
-                    ProactiveOpportunity.kind == "intent_due"
+                    ProactiveOpportunity.reason_code == "intent_due"
                 )
             )
         ).scalars().first()

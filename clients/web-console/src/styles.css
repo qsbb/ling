@@ -1058,20 +1058,9 @@ button {
   justify-content: center;
 }
 
-.message__avatar span {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--accent);
-  opacity: 0.75;
-}
-
-.message__avatar-pulse {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--accent);
-  animation: pulse 1.4s ease-in-out infinite;
+.message__avatar--self {
+  font: 600 12px/1 var(--font-serif);
+  color: var(--ink);
 }
 
 .message__body {
@@ -3302,7 +3291,7 @@ button {
   text-overflow: ellipsis;
 }
 
-/* 成员头像：名字首字 + 稳定色号；她自己的头像仍是暖色圆点 */
+/* 成员头像：名字首字 + 稳定色号；她的头像沿用暖色底 */
 .message__avatar--member {
   font-family: var(--font-serif);
   font-size: 11px;

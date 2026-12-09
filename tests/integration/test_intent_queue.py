@@ -145,13 +145,17 @@ async def test_expired_intent_leaves_the_queue(logged_in: TestEnv) -> None:  # n
             expires_at=now - timedelta(minutes=1),
         )
         assert await service.due(now=now) == []
-        assert await service.expire_overdue(now=now) == 1
+    await handle_intent_tick({})
+    async with session_scope() as session:
         again = (
             await session.execute(
                 select(IntentRow).where(IntentRow.source_ref == "m_old")
             )
         ).scalar_one()
-        assert again.state == "expired"
+        assert again.state == "handed_off"
+        from ling.infra.models import OutboxEvent
+        receipt = await session.get(OutboxEvent, again.handoff_ref.split(":", 1)[1])
+        assert receipt.payload == {"intent_id": again.id, "reason": "expired"}
 
 
 # ---------------------------------------------------------------- 兑现
@@ -193,7 +197,7 @@ async def test_due_intent_becomes_proactive_opportunity(logged_in: TestEnv) -> N
                 select(IntentRow).where(IntentRow.source_ref == "msg_due")
             )
         ).scalar_one()
-        assert intent.state == "consumed"
+        assert intent.state == "handed_off" and intent.handoff_ref == f"opportunity:{opps[0].id}"
 
 
 async def test_intent_without_subject_is_dropped(logged_in: TestEnv) -> None:  # noqa: ARG001
@@ -215,7 +219,9 @@ async def test_intent_without_subject_is_dropped(logged_in: TestEnv) -> None:  #
                 select(IntentRow).where(IntentRow.source_ref == "msg_nosub")
             )
         ).scalar_one()
-    assert intent.state == "dropped"
+        from ling.infra.models import OutboxEvent
+        receipt = await session.get(OutboxEvent, intent.handoff_ref.split(":", 1)[1])
+        assert intent.state == "handed_off" and receipt.payload["reason"] == "no_original_target"
 
 
 async def test_tick_is_idempotent(logged_in: TestEnv) -> None:  # noqa: ARG001

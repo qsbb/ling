@@ -1515,6 +1515,25 @@ class ContextCompiler:
             except Exception as exc:  # noqa: BLE001 - 自我投影失败不阻断对话
                 compiled_meta["self_view_error"] = type(exc).__name__
 
+        # Keep the witnessed foreground separate from the simulated self-state lane.
+        if snapshot.mode.value != "sealed":
+            from ling.infra.models import Window as FocusWindow
+            from ling.kernel.activity_focus import conversation_surface, current_view
+
+            focus_window = await self._session.get(FocusWindow, window_id)
+            if focus_window is not None and conversation_surface(focus_window):
+                foreground = await current_view(self._session, actor=self._actor_id, window=focus_window)
+                if foreground is not None:
+                    import json as focus_json
+
+                    contributions.append(ContextContribution(
+                        lane="self_state", text="手头的实际情况：" + focus_json.dumps(
+                            foreground.attention.render(), ensure_ascii=False),
+                        origin=Origin.tool_receipt, visibility=Visibility.window_private,
+                        token_budget=DEFAULT_BUDGETS["self_state"],
+                    ))
+                    compiled_meta["foreground_activity_id"] = foreground.activity_id
+
         from ling.domains.relationship.preferences import (
             blocks_topic,
             preference_scope,

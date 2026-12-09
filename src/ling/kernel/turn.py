@@ -977,6 +977,7 @@ class TurnCoordinator:
         focus_only: bool = False,
         direct_inbound_debug: bool = False,
         qq_browse: QQBrowse | None = None,
+        dialogue_media: Callable[[], Awaitable[list[ChatMessageIn]]] | None = None,
     ) -> asyncio.Queue[TurnStreamEvent | None]:
         queue: asyncio.Queue[TurnStreamEvent | None] = asyncio.Queue()
         token = StopToken()
@@ -1005,7 +1006,7 @@ class TurnCoordinator:
                 jargon_audience=jargon_audience,
                 focus_only=focus_only,
                 direct_inbound_debug=direct_inbound_debug,
-                qq_browse=qq_browse,
+                qq_browse=qq_browse, dialogue_media=dialogue_media,
             ),
             name=f"turn:{turn_id}",
         )
@@ -1059,6 +1060,7 @@ class TurnCoordinator:
         focus_only: bool = False,
         direct_inbound_debug: bool = False,
         qq_browse: QQBrowse | None = None,
+        dialogue_media: Callable[[], Awaitable[list[ChatMessageIn]]] | None = None,
     ) -> None:
         started_at = time.monotonic()
         settings = self._settings
@@ -1595,6 +1597,13 @@ class TurnCoordinator:
                     except Exception:  # noqa: BLE001 - plugin registration must not break a turn
                         logger.info("外部插件工具本轮不可用")
                 turn_tools = qq_browse.specs() if qq_browse is not None else ()
+                if foreground_id := compiled.meta.get("foreground_activity_id"):
+                    from ling.kernel.activity_focus import conversation_focus_tool
+
+                    turn_tools = (*turn_tools, conversation_focus_tool(
+                        actor=window.actor_id, subject_id=subject_id, window_id=window.id, turn_id=turn_id,
+                        current_id=str(foreground_id),
+                    ))
                 if qq_browse is not None:
                     from ling.kernel.qq_viewport import hide_link_locations
 
@@ -1613,6 +1622,12 @@ class TurnCoordinator:
                             CompiledMessage(role=m.role, content=m.content, key="other", lane="qq_viewport")
                             for m in viewport
                         ]
+                # Attach bytes only to the in-memory dialogue request; snapshots/history store
+                # text only. A typed user part is neither tool-result JSON nor authored speech.
+                originals = qq_browse.take_originals() if qq_browse is not None else []
+                if dialogue_media is not None:
+                    originals.extend(await dialogue_media())
+                messages.extend(originals)
                 tool_ledger = self._tool_ledger_for_turn(
                     config=config,
                     profile=profile,
@@ -1627,6 +1642,8 @@ class TurnCoordinator:
                     context_sources=compiled.context_sources,
                 )
                 tool_ledger.turn_id = turn_id
+                if qq_browse is not None:
+                    tool_ledger.take_media = qq_browse.take_originals
                 if not tool_ledger.explicit_guidance:
                     await self._capture_prompt_snapshot(
                         window_id=window_id,
@@ -2247,7 +2264,7 @@ class TurnCoordinator:
                     # 正文非空时：观察已经写进证据，下一轮上下文会自动带上
                     # （context.py 的描述块），**不再额外发一条消息**。
 
-                if direct_inbound_debug and qq_browse is None and not (stopped or token.stopped or error or worldbook_private):
+                if direct_inbound_debug and (qq_browse is None or qq_browse.private_chat) and not (stopped or token.stopped or error or worldbook_private):
                     from ling.kernel.autonomy import is_explicit_silence
 
                     requested_delay = defer_intent is not None and not delivered.strip()
@@ -2260,14 +2277,14 @@ class TurnCoordinator:
                         )
                         stopped = token.stopped
 
-                if direct_inbound_debug and qq_browse is None:
+                if direct_inbound_debug and (qq_browse is None or qq_browse.private_chat):
                     from ling.kernel.autonomy import strip_silence_marker
 
                     delivered = strip_silence_marker(strip_defer_markers(delivered))
 
                 await self._finalize(
                     derive_input_facts=not quoted_external_content and not focus_only and not worldbook_private
-                    and qq_browse is None,
+                    and (qq_browse is None or (qq_browse.private_chat and not qq_browse.opened)),
                     worldbook_private=worldbook_private,
                     conversation=conversation,
                     persona_id=persona_id,
@@ -3975,7 +3992,7 @@ class TurnCoordinator:
                 if name_counts[spec.tool_id] == 1 and registry.spec(spec.tool_id) is None:
                     registry.register(spec, handler)
                     external_tool_ids.add(spec.tool_id)
-        if not explicit_request and audience is not None and audience.is_group and turn_tool_defs:
+        if not explicit_request and audience is not None and turn_tool_defs:
             assert registry is not None
             registry = registry.fork()
             for spec, handler in turn_tool_defs:
@@ -4113,7 +4130,9 @@ class TurnCoordinator:
             streamed = ""
             withheld_any = False
             try:
-                stream_scope: _StreamPrivacyOptions = {} if allow_fallback else {"allow_fallback": False}
+                stream_scope: _StreamPrivacyOptions = ({} if allow_fallback and not any(
+                    m.images or m.videos for m in messages
+                ) else {"allow_fallback": False})
                 async for chunk, outcome in self._router.stream(
                     config, profile=profile,
                     messages=cast(list[ChatMessageIn], _repair_model_messages(messages)),
@@ -4194,9 +4213,12 @@ class TurnCoordinator:
         allowed_names = {tool["name"] for tool in definitions}
         # A continuous look can take one round trip per scroll/jump/return.
         # Use the existing total call budget, without extending other tools.
-        batch_limit = 1 if ledger.explicit_tool_id else (
-            MAX_TOOL_CALLS_PER_TURN if ledger.turn_tool_ids else MAX_TOOL_BATCHES
-        )
+        if ledger.explicit_tool_id == WEB_SEARCH_TOOL_ID:
+            batch_limit = MAX_TOOL_BATCHES  # may open a numbered result, not issue a different search
+        elif ledger.explicit_tool_id:
+            batch_limit = 1
+        else:
+            batch_limit = MAX_TOOL_CALLS_PER_TURN if ledger.turn_tool_ids else MAX_TOOL_BATCHES
         request_messages: list[ChatMessageIn] = list(messages)
         pending_results: list[ChatMessageIn] = []
         try:
@@ -4213,6 +4235,9 @@ class TurnCoordinator:
                         definitions, role="assistant", allowed_tools=step_tools, stop_active=stop_active,
                     )
                 )
+                tool_stream_scope: _StreamPrivacyOptions = (
+                    {"allow_fallback": False} if any(m.images or m.videos for m in request_messages) else {}
+                )
                 async for chunk, outcome in self._router.stream(
                     config,
                     profile=profile,
@@ -4222,13 +4247,13 @@ class TurnCoordinator:
                     # 而不是再提出一批永远得不到执行的调用。
                     tool_choice=(
                         None if not request_tools else
-                        ("required" if rounds.batches == 0 else "none")
-                        if ledger.explicit_tool_id
+                        "required" if ledger.explicit_tool_id and not rounds.batches
                         else "none" if rounds.batches >= batch_limit else "auto"
                     ),
                     # 本期不主动开并行：各家支持度不同，而"结果按提出顺序
                     # 回灌"已经能容纳乱序完成。留给供应商默认。
                     parallel_tool_calls=None,
+                    **tool_stream_scope,
                 ):
                     state.observe(outcome)
                     if pending_results:
@@ -4323,7 +4348,7 @@ class TurnCoordinator:
                     state.delivered = f"这次没有完成工具操作：{failure}"
                     await on_visible(state.delivered)
                     return
-                request_messages = [*request_messages, *tail]
+                request_messages = [*request_messages, *tail, *(ledger.take_media() if ledger.take_media else [])]
                 pending_results = tail[1:]
         except ModelError as exc:
             state.delivered = delivered
@@ -4875,6 +4900,7 @@ class _ToolLedger:
     """
 
     turn_id: str = ""
+    take_media: Callable[[], list[ChatMessageIn]] | None = None
     availability: ToolAvailability | None = None
     registry: ToolRegistry | None = None
     explicit_tool_id: str = ""

@@ -460,8 +460,8 @@ def test_alembic_migration_chain_single_head_and_phase2_schema_alignment() -> No
 
     heads = [rev for rev, kids in children.items() if not kids]
     assert len(heads) == 1, f"Alembic 必须保持单 head，当前为: {heads}"
-    assert heads[0] == "0120_platform_window_identity"
-    assert revisions[heads[0]][0] == ("0119_im_chat_phase2",)
+    # 0120 紧接 IM 二期迁移是历史约定；后续合法迁移可以延伸唯一 head。
+    assert revisions["0120_platform_window_identity"][0] == ("0119_im_chat_phase2",)
 
     queue = deque(rev for rev in revisions if indegree[rev] == 0)
     visited: list[str] = []
@@ -910,9 +910,11 @@ async def test_sessions_phase2_routes_wiring_unit() -> None:
             return clamped, max(0, 5 - clamped)
 
         async def list_messages(
-            self, window_id: str, *, limit: int = 100, before_sequence: int | None = None, viewer_subject_id: str | None = None
+            self, window_id: str, *, limit: int = 100, before_sequence: int | None = None,
+            after_sequence: int | None = None, viewer_subject_id: str | None = None,
         ):
-            calls.append(("list_messages", {"window_id": window_id, "viewer_subject_id": viewer_subject_id}))
+            calls.append(("list_messages", {"window_id": window_id, "viewer_subject_id": viewer_subject_id,
+                                            "after_sequence": after_sequence}))
             return [sample_view]
 
         async def active_turn(self, window_id: str):
@@ -988,13 +990,14 @@ async def test_sessions_phase2_routes_wiring_unit() -> None:
         assert r_read_bad.status_code == 422
 
         # GET /messages 透传 viewer_subject_id
-        r_msgs = await client.get("/v1/sessions/win_a/messages")
+        r_msgs = await client.get("/v1/sessions/win_a/messages", params={"after_sequence": 2})
         assert r_msgs.status_code == 200, r_msgs.text
         assert r_msgs.json()["messages"][0]["reactions"] == [
             {"emoji": "👍", "count": 2, "reacted_by_me": True}
         ]
         assert any(
             name == "list_messages" and payload["viewer_subject_id"] == "subj_owner"
+            and payload["after_sequence"] == 2
             for name, payload in calls
         )
 

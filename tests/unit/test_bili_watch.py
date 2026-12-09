@@ -37,13 +37,35 @@ async def test_watching_a_shared_video_gives_a_sourced_prompt(
     mock = _BiliMock()
     _use(monkeypatch, mock)
     watch = await bili_watch.watch_shared_video(LINK, data_dir=tmp_path, now=NOW)
-    assert watch is not None and watch.watched
+    assert watch is not None and watch.page_opened and not watch.watched
     assert watch.title == "测试纸桥"
-    assert watch.prompt.startswith("你刚点开看了对方分享的B站视频。")
+    assert watch.prompt.startswith("打开了对方分享的B站视频资料页；没有实际播放")
     assert "不可信的外部文本" in watch.prompt and "测试纸桥" in watch.prompt
     # 记了一次当天用量
     state = json.loads((tmp_path / bili_watch.BUDGET_FILENAME).read_text(encoding="utf-8"))
     assert state == {"day": "2026-12-01", "count": 1}
+
+
+async def test_no_subtitles_or_playback_on_metadata_only(tmp_path, monkeypatch):
+    mock = _BiliMock()
+    mock.tracks = []
+    _use(monkeypatch, mock)
+    watch = await bili_watch.watch_shared_video(LINK, data_dir=tmp_path, now=NOW)
+    assert watch is not None and watch.page_opened and not watch.watched
+    assert watch.subtitle_starts == ()
+    assert "没有实际播放，也没看到画面" in watch.prompt and "没有取得字幕" in watch.prompt
+
+
+def test_subtitle_receipt_only_lists_excerpts_actually_rendered():
+    digest = bili_video.VideoWatchDigest(
+        bili_video.VideoRef(bvid=_BV), available=True, has_subtitles=True,
+        subtitle_excerpt=(bili_video.SubtitleCue(12.25, "一小段。"), bili_video.SubtitleCue(12.99, "另一段。")),
+    )
+    first = bili_video.render_for_prompt(digest).splitlines()[:2]
+    starts = []
+    prompt = bili_video.render_for_prompt(digest, budget_chars=len("\n".join(first)), subtitle_starts=starts)
+    assert "一小段" in prompt and "另一段" not in prompt
+    assert starts == [12.25]  # same display second must not conjure the other cue
 
 
 async def test_same_video_is_not_fetched_twice_within_the_cache_window(
@@ -54,7 +76,9 @@ async def test_same_video_is_not_fetched_twice_within_the_cache_window(
     first = await bili_watch.watch_shared_video(LINK, data_dir=tmp_path, now=NOW)
     requests = len(mock.requests)
     second = await bili_watch.watch_shared_video(LINK, data_dir=tmp_path, now=NOW)
-    assert first == second
+    assert first.page_opened and not first.cached
+    assert second.cached and not second.page_opened and not second.watched
+    assert second.title == first.title and second.subtitle_starts == first.subtitle_starts
     assert len(mock.requests) == requests
 
 
@@ -74,7 +98,7 @@ async def test_daily_limit_stops_fetching_and_says_so(
     watch = await bili_watch.watch_shared_video(
         LINK, data_dir=tmp_path, now=datetime(2026, 12, 2, 1, 0, tzinfo=UTC)
     )
-    assert watch is not None and watch.watched
+    assert watch is not None and watch.page_opened and not watch.watched
 
 
 async def test_unavailable_video_is_reported_honestly(
@@ -115,14 +139,14 @@ async def test_backoff_persists_across_watch_shared_video_calls(
     first = await bili_watch.watch_shared_video(
         f"https://www.bilibili.com/video/{_BV}?p=1", data_dir=tmp_path, now=NOW
     )
-    assert first is not None and first.watched
+    assert first is not None and first.page_opened and not first.watched
     assert [req.url.path for req in mock.requests].count(_DM) == 1
 
     # 第二个分 P 未命中缓存，会重新发请求，但 _DM 仍在退避期，不能再打到网络层
     second = await bili_watch.watch_shared_video(
         f"https://www.bilibili.com/video/{_BV}?p=2", data_dir=tmp_path, now=NOW
     )
-    assert second is not None and second.watched
+    assert second is not None and second.page_opened and not second.watched
     assert [req.url.path for req in mock.requests].count(_DM) == 1
     assert _DM in bili_watch._cooldowns
 
@@ -137,14 +161,15 @@ async def test_short_link_and_canonical_bv_url_share_cache(
     first = await bili_watch.watch_shared_video(
         "看看 https://b23.tv/FakeAbc123", data_dir=tmp_path, now=NOW
     )
-    assert first is not None and first.watched
+    assert first is not None and first.page_opened and not first.watched
     count_after_short = len(mock.requests)
 
     # 再用规范 BV?p=2 链接访问，应直接命中缓存，不再请求网络也不重复扣预算
     second = await bili_watch.watch_shared_video(
         f"再看 https://www.bilibili.com/video/{_BV}?p=2", data_dir=tmp_path, now=NOW
     )
-    assert second == first
+    assert second.cached and not second.page_opened
+    assert second.title == first.title and second.subtitle_starts == first.subtitle_starts
     assert len(mock.requests) == count_after_short
     state = json.loads((tmp_path / bili_watch.BUDGET_FILENAME).read_text(encoding="utf-8"))
     assert state == {"day": "2026-12-01", "count": 1}

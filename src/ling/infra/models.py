@@ -933,6 +933,8 @@ class DesktopTaskRow(Base):
 
     __tablename__ = "desktop_tasks"
     __table_args__ = (
+        UniqueConstraint("activity_id", name="uq_desktop_tasks_activity_id"),
+        UniqueConstraint("intent_id", name="uq_desktop_tasks_intent_id"),
         Index("ix_desktop_tasks_history", "actor_id", "created_at"),
         Index(
             "uq_desktop_tasks_active_actor", "actor_id", unique=True,
@@ -954,6 +956,8 @@ class DesktopTaskRow(Base):
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     source: Mapped[str] = mapped_column(String(16), server_default="manual")
+    activity_id: Mapped[str | None] = mapped_column(String(64))
+    intent_id: Mapped[str | None] = mapped_column(String(64))
     source_segment_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     authorized_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
@@ -2279,6 +2283,9 @@ class ActivityRow(Base, TimestampMixin):
     """活动进程状态机：proposed → running → paused/completed/failed/cancelled。"""
 
     __tablename__ = "activities"
+    __table_args__ = (
+        UniqueConstraint("intent_id", name="uq_activities_intent_id"),
+    )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     actor_id: Mapped[str] = mapped_column(String(64), index=True)
@@ -2286,11 +2293,13 @@ class ActivityRow(Base, TimestampMixin):
     state: Mapped[str] = mapped_column(String(24), default="proposed", index=True)
     place_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     checkpoint: Mapped[dict] = mapped_column(JSON, default=dict)
+    attention: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     completion_evidence: Mapped[str | None] = mapped_column(Text, nullable=True)
     simulation_observed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     simulation_action: Mapped[str | None] = mapped_column(String(120))
+    intent_id: Mapped[str | None] = mapped_column(String(64))
     # 来源计划（可空：临时起意没有计划）
     plan_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     # simulated（模拟生活）/ tool_receipt（真实回执）/ user_stated
@@ -2311,6 +2320,34 @@ class ActivityRow(Base, TimestampMixin):
         nullable=True,
         index=True,
     )
+
+
+class ActivityForeground(Base):
+    """The last witnessed attention switch for one actor."""
+
+    __tablename__ = "activity_foregrounds"
+
+    actor_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    target_ref: Mapped[str] = mapped_column(String(160))
+    receipt_ref: Mapped[str] = mapped_column(String(240))
+    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class ActivityCompletionNotice(Base):
+    """她已在原会话答应，在这项活动完成后告诉对方。"""
+
+    __tablename__ = "activity_completion_notices"
+    __table_args__ = (UniqueConstraint("activity_id", "window_id", name="uq_activity_notice_recipient"),)
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    activity_id: Mapped[str] = mapped_column(ForeignKey("activities.id", ondelete="CASCADE"))
+    window_id: Mapped[str] = mapped_column(ForeignKey("windows.id", ondelete="CASCADE"))
+    message_id: Mapped[str] = mapped_column(ForeignKey("messages.id", ondelete="CASCADE"))
+    subject_id: Mapped[str] = mapped_column(String(64))
+    target_fingerprint: Mapped[str] = mapped_column(String(64))
+    not_before: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    amended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class GoalRow(Base, TimestampMixin):
@@ -2759,6 +2796,19 @@ class MediaReadJob(Base):
     lease_generation: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
 
 
+class ActorIntentNote(Base):
+    """A private note, not a fact about the world or a message to someone."""
+    __tablename__ = "actor_intent_notes"
+    intent_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    actor_id: Mapped[str] = mapped_column(String(64), index=True)
+    text: Mapped[str] = mapped_column(Text)
+    source_ref: Mapped[str] = mapped_column(String(128))
+    window_id: Mapped[str | None] = mapped_column(String(64))
+    subject_id: Mapped[str | None] = mapped_column(String(64))
+    visibility: Mapped[str] = mapped_column(String(32))
+    state: Mapped[str] = mapped_column(String(24))
+
+
 class IntentRow(Base, TimestampMixin):
     """她自己产生的「想做什么」——一个跨轮的待办念头。
 
@@ -2787,6 +2837,8 @@ class IntentRow(Base, TimestampMixin):
     # 产生时的窗口：决定可见性上限，不能用来跨窗口
     window_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
+    # The default TTL bounds the wait for a handoff; an explicit deadline also bounds the work.
+    explicit_deadline: Mapped[bool] = mapped_column(Boolean, server_default=sa.true())
     # reply | note | act | reach_out
     kind: Mapped[str] = mapped_column(String(24), default="reach_out", server_default="reach_out")
     # 想达成什么（不是最终文案）
@@ -2806,6 +2858,8 @@ class IntentRow(Base, TimestampMixin):
         String(32), default="subject_private", server_default="subject_private"
     )
 
+    # V1 handoffs retain legacy states on old rows; the new consumer only sets handed_off.
+    handoff_ref: Mapped[str | None] = mapped_column(String(160), nullable=True)
     # open | consumed | dropped | expired
     state: Mapped[str] = mapped_column(
         String(24), default="open", index=True, server_default="open"
@@ -3923,6 +3977,7 @@ class DeferredReply(Base):
 
     __tablename__ = "deferred_replies"
     __table_args__ = (
+        UniqueConstraint("intent_id", name="uq_deferred_replies_intent_id"),
         CheckConstraint(
             "state IN ('pending', 'claimed', 'delivered', 'cancelled', 'failed')",
             name="ck_deferred_replies_state",
@@ -3948,6 +4003,7 @@ class DeferredReply(Base):
     subject_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
     # --- 因果 ---
+    intent_id: Mapped[str | None] = mapped_column(String(64))
     source_turn_id: Mapped[str] = mapped_column(String(64))
     source_message_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     delivery_target: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)

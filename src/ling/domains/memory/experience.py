@@ -21,6 +21,7 @@ from ling.domains.memory.recall_query import (
     should_skip_automatic_recall,
 )
 from ling.domains.memory.service import MemoryService, _topic_tokens
+from ling.infra.memory_privacy import active_message
 from ling.infra.models import (
     CommitmentRow,
     MemoryEpisode,
@@ -79,13 +80,6 @@ def shares_topic(left: str, right: str) -> bool:
     tokens = _topic_tokens(left) & _topic_tokens(right)
     # A single two-character Chinese token can easily be incidental.
     return len(tokens) >= 2 or any(len(token) >= 4 for token in tokens)
-
-
-def active_message() -> ColumnElement[bool]:
-    return and_(
-        Message.retracted_at.is_(None), Message.memory_hidden_at.is_(None),
-        Message.recalled_at.is_(None), Message.state == "completed", Message.text != "",
-    )
 
 
 def user_in(window: Window, subject_id: str) -> ColumnElement[bool]:

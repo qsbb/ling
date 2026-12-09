@@ -12,10 +12,11 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.conversation.service import ConversationService, QuoteAttachment, ReplyReference
+from ling.domains.media.routing import VISUAL_KINDS, use_dialogue_original
 from ling.infra.models import MessageAttachment, Window
+from ling.infra.platform_window import split_window_ref
 from ling.infra.security import SecretBox
-from ling.kernel.onebot_group_pilot import current_worker_source
-from ling.kernel.quote_media import read_target_media
+from ling.kernel.quote_media import current_media_source, read_target_media
 from ling.kernel.quote_resolver import (
     ContentOrigin,
     _authorized,
@@ -23,7 +24,7 @@ from ling.kernel.quote_resolver import (
     open_selected_file,
     recheck_quote_content,
 )
-from ling.kernel.visibility import group_id_from_window_ref
+from ling.ports.model import ChatMessageIn
 
 
 @dataclass(frozen=True)
@@ -36,27 +37,29 @@ class OpenedContent:
     sender_subject_id: str | None = None
     body: str = field(default="", repr=False)
     total_chars: int | None = None
+    original: ChatMessageIn | None = field(default=None, repr=False)
 
 
 async def open_content(
     session: AsyncSession, *, window: Window, receiver_account_ref: str, connector: object,
     platform_message_id: str, attachment_id: str, router: object | None = None,
-    config_reader=None, detail: bool = False,
+    config_reader=None, detail: bool = False, dialogue_original: bool = False,
     asr_secret_box: SecretBox | None = None, asr_timezone: str | None = None,
 ) -> OpenedContent:
     """Read a viewport-selected target without initiating a second reading-intent model call."""
     blank = OpenedContent("unknown", "unavailable", platform_message_id, attachment_id)
-    group = group_id_from_window_ref(window.platform_reference)
+    parts = split_window_ref(window.platform_reference)
     instance = getattr(connector, "instance_id", None)
     check = getattr(connector, "recovery_header_matches", None)
     if (not instance or not receiver_account_ref or not callable(check) or not check(receiver_account_ref)
-            or not group or window.channel != "onebot" or window.archived or window.contact_unavailable
-            or window.visibility != "group_scope" or window.platform_reference != f"{instance}:group:{group}"):
+            or not parts or parts[0] != instance or window.channel != "onebot" or window.archived
+            or window.contact_unavailable or window.visibility != ("group_scope" if parts[1] == "group" else "subject_private")):
         return blank
+    origin = ContentOrigin(instance, receiver_account_ref, window.platform_reference)
     conv = ConversationService(session, actor_id=window.actor_id)
     message = await conv.quoted_message(window.id, platform_message_id)
     if (message is None or message.role != "user" or message.retracted_at or not message.sender_subject_id
-            or not await current_worker_source(session, window, message.message_id)
+            or not await current_media_source(session, window, message.message_id, origin)
             or not await _visible(session, message.message_id, window)):
         return blank
     row = await session.scalar(select(MessageAttachment).where(
@@ -68,7 +71,17 @@ async def open_content(
         return blank
     item = QuoteAttachment(row.id, row.kind, row.display_name, row.size_bytes)
     ref = ReplyReference(platform_message_id, message, attachments=(item,))
-    origin = ContentOrigin(instance, receiver_account_ref, window.platform_reference)
+    if parts[1] == "private" and row.kind not in VISUAL_KINDS:
+        return blank
+    if (dialogue_original and row.kind in VISUAL_KINDS and config_reader is not None
+            and use_dialogue_original(await config_reader.effective(), row.kind)):
+        from ling.kernel.qq_direct_media import direct_original
+
+        state, original = await direct_original(session, window=window, connector=connector, row=row,
+            origin=origin, message_id=message.message_id, platform_id=platform_message_id,
+            author=message.sender_subject_id)
+        return OpenedContent(row.kind, state, platform_message_id, attachment_id, message.message_id,
+                             message.sender_subject_id, original=original)
     if row.kind == "link":
         from connectors.onebot.message import source_links
 
@@ -104,7 +117,7 @@ async def open_content(
         return replace(blank, kind=row.kind, state="unsupported_type", message_id=message.message_id)
     result = await recheck_quote_content(session, result, window_id=window.id, actor_id=window.actor_id)
     if (not result.message or len(result.attachments) != 1 or result.attachments[0].id != attachment_id
-            or not check(receiver_account_ref) or not await current_worker_source(session, window, message.message_id)):
+            or not check(receiver_account_ref) or not await current_media_source(session, window, message.message_id, origin)):
         return blank
     opened = result.attachments[0]
     state = "unavailable" if opened.read_state == "not_requested" else opened.read_state

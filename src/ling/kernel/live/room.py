@@ -25,7 +25,6 @@ MAX_RECENT_IDS = 512
 MAX_VIEWERS = 40
 MAX_HISTORY = 8
 MAX_DIGEST_COMMENTS = 64
-LIGHT_COMMENTS = {"你好", "来了", "哈哈", "哈哈哈", "贴贴", "晚安", "6", "666"}
 
 
 class LiveConflict(ValueError):
@@ -97,6 +96,7 @@ def session_view(row: LiveSessionRow) -> dict:
         "viewers": list(runtime.get("interacted", {}).values()),
         "counts": runtime.get("counts", {}),
         "played_count": runtime.get("played_count", 0),
+        "last_playback": runtime.get("last_playback"),
         "replies": [item["reply"] for item in runtime.get("history", [])],
         "detail": runtime.get("detail"),
     }
@@ -194,13 +194,13 @@ def receive_event(run: LiveSessionRow, event: CustomEvent, *, now: datetime) -> 
                 *_fresh_digest_comments(runtime, now),
                 {"at": event.occurred_at.timestamp(), "text": event.text[:200]},
             ][-MAX_DIGEST_COMMENTS:]
-        if event.kind == "comment" and event.text and event.text.strip(" !！。~～") not in LIGHT_COMMENTS:
+        if event.kind == "comment" and event.text:
             queue = fresh_comments(runtime, now)
             account = event.sender.id if event.sender else None
             # The latest comment per account occupies a single slot.
             queue = [
                 item for item in queue
-                if (not account or item["account_ref"] != account) and item["text"] != event.text
+                if not account or item["account_ref"] != account
             ]
             runtime["queue"] = [
                 *queue, {
@@ -265,15 +265,21 @@ async def save_viewer(
     return row
 
 
-def settle_speech(run: LiveSessionRow, *, speech_id: str, state: str) -> None:
+def settle_speech(run: LiveSessionRow, *, speech_id: str, state: str, played_ms: int | None = None) -> None:
     runtime = dict(run.runtime)
     pending = runtime.get("speech")
     if not pending or pending["id"] != speech_id or pending["phase"] != "sent":
         return
     runtime.pop("speech")
+    fresh = utcnow() < min(run.deadline_at, datetime.fromisoformat(pending["expires_at"]))
+    if fresh and (state != "completed" or run.state in {"preview", "live"}):
+        runtime["last_playback"] = {
+            "speech_id": speech_id, "state": state, "device_id": runtime.get("device_id"),
+            "mode": runtime["mode"], "played_ms": played_ms, "at": utcnow().isoformat(),
+        }
     if (
         state == "completed" and run.state in {"preview", "live"}
-        and utcnow() < min(run.deadline_at, datetime.fromisoformat(pending["expires_at"]))
+        and fresh
     ):
         comment = pending["comment"]
         history = runtime.get("history", [])
@@ -317,28 +323,37 @@ def next_speech(session: AsyncSession, run: LiveSessionRow, *, now: datetime) ->
     runtime["digest_comments"] = samples
     host = runtime.get("role", "host") == "host"
     elapsed = datetime.fromisoformat(runtime.get("next_host_at") or run.created_at.isoformat()) <= now
-    host_due = host and runtime["mode"] == "broadcast" and runtime["topic"] and elapsed
+    # An already-running pre-upgrade room moved its cursor on its first opportunity.
+    before_first_offer = not runtime.get("opening_offered") and (
+        not runtime.get("next_host_at") or datetime.fromisoformat(runtime["next_host_at"]) <= run.created_at
+    )
+    host_due = host and runtime["mode"] == "broadcast" and runtime["topic"] and before_first_offer
     can_select_comment = bool(queue) and (host or (runtime.get("companion_auto_reply") and elapsed))
     cue = runtime.pop("cue", None)
     if cue and datetime.fromisoformat(cue["at"]) < now - timedelta(seconds=30):
         cue = None
     if cue or can_select_comment or host_due:
-        interacted = runtime.get("interacted", {})
-        followup = next((item for item in queue if item["account_ref"] in interacted), None)
+        if host and runtime["mode"] == "broadcast":
+            runtime["opening_offered"] = True
         if cue:
             comment = cue
         elif can_select_comment:
-            comment = followup if followup and not runtime.get("last_was_followup") else queue[0]
-            runtime["queue"] = [item for item in queue if item["id"] != comment["id"]]
+            comment = queue[-1]
+            # The room offered one visible batch, not one model turn per comment.
+            runtime["queue"] = []
         else:
             comment = {"display_name": None, "account_ref": None, "text": ""}
         runtime["next_host_at"] = (now + timedelta(seconds=45 if host else 30)).isoformat()
-        runtime["last_was_followup"] = comment["account_ref"] in interacted
         speech_id = new_id("speech")
+        expires = now + timedelta(seconds=40)
+        if comment.get("at"):
+            expires = min(expires, datetime.fromisoformat(comment["at"]) + timedelta(seconds=30))
         runtime["speech"] = {
             "id": speech_id, "phase": "generating", "comment": comment,
-            "expires_at": (now + timedelta(seconds=40)).isoformat(),
+            "expires_at": expires.isoformat(),
         }
+        if not cue and can_select_comment and len(queue) > 1:
+            runtime["speech"]["visible_comments"] = list(reversed(queue))
         if not cue and len(samples) >= 3:
             origin = run.created_at.timestamp()
             runtime["speech"]["danmaku_digest"] = fold_danmaku_digest(
@@ -360,7 +375,7 @@ def finish_session(run: LiveSessionRow, *, detail: str) -> None:
         if key in {
             "mode", "role", "topic", "host_name", "autonomous", "interacted", "counts",
             "obs_active", "platform_live", "stage_seen_at", "platform_observed_at",
-            "confirmed_live_at", "played_count", "history", "stop_output_confirmed", "stop_platform_confirmed",
+            "confirmed_live_at", "played_count", "last_playback", "history", "stop_output_confirmed", "stop_platform_confirmed",
         }
     } | {"detail": detail, "ended_at": utcnow().isoformat()}
 

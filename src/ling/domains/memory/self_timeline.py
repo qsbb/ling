@@ -25,8 +25,10 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import ColumnElement, and_, func, or_, select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ling.domains.activity_sources import source_current, unbound
 from ling.domains.evidence import (
     activity_evidence_kind,
     activity_ids_of_experience,
@@ -99,7 +101,7 @@ class SelfTimelineService:
         if not (row.completion_evidence or "").strip():
             # 没有证据就不算做过——宁可少记一条，也不能编
             return None
-        if not is_fact_eligible(row):
+        if not is_fact_eligible(row) or not await source_current(self._session, row):
             # P0.5：证据种类判定。clock_only（典型：模拟活动的计划时段结束）
             # 只能证明"时间到了"，不能写成"她做过"。
             return None
@@ -116,7 +118,7 @@ class SelfTimelineService:
             return self._view(existing) if is_fact_eligible(existing) else None
 
         summary = self._summarize(row)
-        created = SelfExperienceRow(
+        values = dict(
             id=new_id("selfexp"),
             actor_id=self._actor_id,
             kind="activity",
@@ -131,9 +133,11 @@ class SelfTimelineService:
             visibility="public" if row.visibility == "public" else DEFAULT_VISIBILITY,
             occurred_at=row.ended_at or utcnow(),
         )
-        self._session.add(created)
-        await self._session.flush()
-        return self._view(created)
+        await self._session.execute(insert(SelfExperienceRow).values(**values).on_conflict_do_nothing(
+            index_elements=[SelfExperienceRow.dedupe_key],
+        ))
+        stored = await self._session.scalar(select(SelfExperienceRow).where(SelfExperienceRow.dedupe_key == key))
+        return self._view(stored) if stored and is_fact_eligible(stored) else None
 
     async def backfill(self, *, limit: int = 50) -> int:
         """补齐历史：把已完成、有事实级证据、但还没有经历的活动补上。
@@ -317,6 +321,7 @@ class SelfTimelineService:
             and experience.origin == activity.origin
             and experience.summary == self._summarize(activity)
         ]
+        candidates = [(e, a) for e, a in candidates if await unbound(self._session, a) and await source_current(self._session, a)]
         message_ids = {
             activity.id: {
                 value.removeprefix("message:") for value in activity.source_event_ids or []
@@ -334,6 +339,49 @@ class SelfTimelineService:
             (experience, activity) for experience, activity in candidates
             if message_ids[activity.id] <= public_ids
         ]
+
+    async def conversation_records(self, window_id: str, subject_id: str, *, since: datetime, limit: int = 3):
+        """Exact originating DM only. Other DMs, even another DM of the owner, are not interchangeable."""
+        from ling.infra.models import IntentRow
+        window = await self._session.get(Window, window_id)
+        if not window or window.actor_id != self._actor_id or window.archived or window.subject_id != subject_id or window.visibility != "subject_private":
+            return []
+        stmt = (select(SelfExperienceRow, ActivityRow)
+                .join(ActivityRow, SelfExperienceRow.dedupe_key == func.concat("activity:", ActivityRow.id))
+                .join(IntentRow, IntentRow.id == ActivityRow.intent_id)
+                .where(SelfExperienceRow.actor_id == self._actor_id, SelfExperienceRow.archived_at.is_(None),
+                       SelfExperienceRow.occurred_at >= since, ActivityRow.actor_id == self._actor_id,
+                       IntentRow.actor_id == self._actor_id, IntentRow.window_id == window_id,
+                       IntentRow.subject_id == subject_id, IntentRow.visibility.in_(("subject_private", "window_private")),
+                       ActivityRow.visibility.in_(("subject_private", "window_private")))
+                .order_by(SelfExperienceRow.occurred_at.desc(), SelfExperienceRow.id.desc()))
+        results = []
+        for exp, act in await self._session.execute(stmt):
+            if (activity_ids_of_experience(exp) == [act.id] and is_fact_eligible(act) and is_fact_eligible(exp)
+                    and exp.origin == act.origin and exp.summary == self._summarize(act)
+                    and experience_evidence_kind(exp) == activity_evidence_kind(act)
+                    and await source_current(self._session, act)):
+                results.append((exp, act))
+                if len(results) >= limit:
+                    break
+        return results
+
+    async def simulated_records(self, *, allow_actor_private: bool, since: datetime, limit: int = 3):
+        """The simulation ledger is the simulated activity itself, never a real-world memory."""
+        visible = ("public", "actor_private") if allow_actor_private else ("public",)
+        rows = await self._session.scalars(select(ActivityRow).where(
+            ActivityRow.actor_id == self._actor_id, ActivityRow.state == "completed",
+            ActivityRow.origin == "simulated", ActivityRow.simulation_observed_at.is_not(None),
+            ActivityRow.completion_evidence.startswith("kind=simulated_outcome;"),
+            ActivityRow.ended_at >= since, ActivityRow.visibility.in_(visible),
+        ).order_by(ActivityRow.ended_at.desc()))
+        accepted = []
+        for row in rows:
+            if await unbound(self._session, row) and await source_current(self._session, row):
+                accepted.append(row)
+                if len(accepted) >= limit:
+                    break
+        return accepted
 
     async def library_source(self, experience_id: str, *, allow_actor_private: bool) -> dict | None:
         records = await self.library_records(

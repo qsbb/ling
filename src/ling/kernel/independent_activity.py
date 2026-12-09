@@ -1,0 +1,497 @@
+"""One independent activity: factual cue, optional intent, an observable step, reconsideration."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import Callable
+from datetime import datetime
+
+from sqlalchemy import or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ling.config import Settings
+from ling.domains.activity.service import ActivityService, InvalidTransition
+from ling.domains.desktop import local_workshop
+from ling.domains.desktop import service as desktop
+from ling.domains.intent.service import IntentService
+from ling.domains.knowledge.service import KnowledgeService
+from ling.infra.db import session_scope
+from ling.infra.models import (
+    ActivityRow,
+    DesktopTaskRow,
+    IntentRow,
+    OutboxEvent,
+    Persona,
+    ScheduleSegmentRow,
+    Window,
+)
+from ling.infra.security import SecretBox
+from ling.kernel import activity_continuity as continuity
+from ling.kernel.activity_focus import own_clues
+from ling.models.router import ModelRouter
+from ling.ports.model import ChatMessageIn, ModelError
+from ling.settings.service import ConfigService
+
+CONSIDER = "activity.intent.consider"
+STEP = "activity.intent.step"
+MOTIVE = (
+    "眼下的时段刚开始。根据自己的兴趣和处境，可以起一个自己想做的念头，也可以继续原事。"
+    '只返回 JSON：action 取 act 或 rest；选 act 时用 goal 写下此刻的具体目的。'
+)
+CHOOSE = "你在做自己的事。根据自己的目的、眼前的工具和上一步的真实结果选择下一步。资料是观察。"
+
+
+def action_formats(actions: list[str]) -> str:
+    prompt = f"从{'、'.join(actions)}中只选一个动作。回复必须是一个 JSON 对象，写完该对象即结束。action 写选中的动作名。"
+    if "search" in actions:
+        prompt += '检索时填 query，格式示例：{"action":"search","query":"要查的关键词"}。'
+    if "save_work" in actions:
+        prompt += "save_work 把 text 正文存为自己作品的新版本（format 为 md 或 py）。"
+    if "open_work" in actions:
+        prompt += "open_work 的 file 是列出的现有作品名。"
+    if "check_python" in actions:
+        prompt += "check_python 的 file 是自己的 .py 作品；只解析语法，不运行程序或测试。"
+    goals = [name for name in actions if name in {"act", "reach_out"}]
+    if goals:
+        prompt += f"{' 或 '.join(goals)} 用 goal 填这一步的目的。"
+    if "share_link" in actions:
+        prompt += "分享链接时用 knowledge_id 填候选来源的 id，发送到原会话。"
+    return prompt
+
+
+async def _decision(
+    settings: Settings, router: ModelRouter | None, prompt: str, data: dict
+) -> dict:
+    if router is None:
+        return {}
+    async with session_scope() as session:
+        cfg = await ConfigService(
+            session,
+            SecretBox(settings),
+            test_mode_default=settings.test_mode,
+            persona_id=settings.persona_id,
+        ).effective()
+        persona = await session.get(Persona, cfg.persona_id)
+        context = {
+            "角色": persona.system_prompt[:1600] if persona and persona.system_prompt else "",
+            "兴趣性格": persona.traits if persona else {},
+            **data,
+        }
+    try:
+        text = ""
+        async with asyncio.timeout(20):
+            async for chunk, outcome in router.stream(
+                cfg,
+                profile="dialogue.fast",
+                allow_fallback=False,
+                messages=[
+                    ChatMessageIn(role="system", content=prompt),
+                    ChatMessageIn(role="user", content=json.dumps(context, ensure_ascii=False)),
+                ],
+            ):
+                if outcome.error is not None or chunk.is_tool_event() or len(text) > 4096:
+                    return {}
+                text += chunk.delta or ""
+        parsed = json.loads(text)
+        return parsed if isinstance(parsed, dict) else {}
+    except (ValueError, TimeoutError, ModelError):
+        return {}
+
+
+async def offer(session: AsyncSession, *, actor: str, activity_id: str, now: datetime) -> None:
+    # The one-off explicit desktop offer already owns its decision for this boundary.
+    device = await desktop.lock_device(session, actor)
+    grant = desktop.current_grant(device, now) if device else None
+    if grant and grant.decision == "deciding":
+        return
+    session.add(
+        OutboxEvent(
+            id=f"offer_{activity_id}",
+            topic=CONSIDER,
+            available_at=now,
+            payload={"source_activity_id": activity_id},
+        )
+    )
+
+
+async def consider(
+    settings: Settings, router: ModelRouter | None, *, source_activity_id: str, now: datetime
+) -> None:
+    async with session_scope() as session:
+        activity = await session.get(ActivityRow, source_activity_id)
+        if (
+            not activity
+            or activity.actor_id != settings.actor_id
+            or not activity.started_at
+            or not activity.schedule_segment_id
+        ):
+            return
+        segment = await session.get(ScheduleSegmentRow, activity.schedule_segment_id)
+        if (
+            not segment
+            or segment.actor_id != settings.actor_id
+            or segment.status in {"cancelled", "superseded"}
+            or not (segment.start_at <= now < segment.end_at)
+        ):
+            return
+        ref, title = f"segment:{segment.id}", segment.title
+        if await session.scalar(
+            select(IntentRow.id).where(
+                IntentRow.actor_id == settings.actor_id,
+                IntentRow.dedupe_key == f"initiative:{source_activity_id}",
+            )
+        ):
+            return
+        clues = await own_clues(session, settings.actor_id)
+    choice = await _decision(settings, router, MOTIVE, {"刚开始的时段": title, **clues})
+    goal = choice.get("goal")
+    if choice.get("action") != "act" or not isinstance(goal, str) or not goal.strip():
+        return
+    async with session_scope() as session:
+        from ling.domains.intent.self_source import source_visibility
+        if not await source_visibility(session, actor=settings.actor_id, ref=ref, window_id=None, subject_id=None, kind="act"):
+            return
+        await IntentService(session, actor_id=settings.actor_id).propose(
+            source_kind="self",
+            source_ref=ref,
+            goal=goal,
+            visibility="actor_private",
+            kind="act",
+            dedupe_key=f"initiative:{source_activity_id}",
+            not_before=now,
+        )
+
+
+async def search_observation(session, query: str) -> dict:
+    hits = await KnowledgeService(session).search(query, subject_id=None)
+    return {"tool": "search", "query": query,
+            "items": [{"id": h.item_id, "title": h.topic[:120], "excerpt": h.claim[:500]}
+                      for h in hits if not h.expired]}
+
+
+async def _usable_write(session: AsyncSession, actor: str, now: datetime):
+    device = await desktop.lock_device(session, actor)
+    if not device or not device.token_hash or device.paused or not desktop.ready(device, now):
+        return None
+    grant = desktop.current_grant(device, now)
+    if (
+        not grant
+        or grant.decision not in {"pending", "available"}
+        or not (grant.start_at <= now < grant.end_at)
+        or await desktop.active_task(session, device, now)
+    ):
+        return None
+    return device, grant
+
+
+async def step(
+    settings: Settings,
+    router: ModelRouter | None,
+    *,
+    activity_id: str,
+    revision: int,
+    clock: Callable[[], datetime],
+) -> None:
+    now = clock()
+
+    async def load(session: AsyncSession, *, lock: bool = False):
+        row = await session.get(ActivityRow, activity_id, with_for_update=lock)
+        if (
+            not row
+            or row.actor_id != settings.actor_id
+            or not row.intent_id
+            or row.state not in {"proposed", "running", "paused"}
+            or not continuity.ready(row, now)
+            or row.checkpoint.get("step") != revision
+            or row.checkpoint.get("desktop_task_id")
+        ):
+            return None
+        return row
+
+    async def usable_source(session, row, now):
+        intent = await session.get(IntentRow, row.intent_id)
+        if not intent or (intent.explicit_deadline and intent.expires_at and intent.expires_at <= now):
+            return "expired"
+        from ling.domains.activity_sources import source_current
+        if not await source_current(session, row):
+            return "source_unavailable"
+        return None
+
+    async with session_scope() as session:
+        await desktop.lock_device(session, settings.actor_id)
+        row = await load(session, lock=True)
+        if row is None:
+            return
+        if reason := await usable_source(session, row, now):
+            await ActivityService(session, actor_id=settings.actor_id).transition(
+                row.id, "cancelled", checkpoint={**row.checkpoint, "outcome": reason}, now=now
+            )
+            return
+        if not await continuity.review(session, settings, row, search_observation, now):
+            return
+        write = await _usable_write(session, settings.actor_id, now)
+        grant_id = str(write[1].request_id) if write else None
+        intent = await session.get(IntentRow, row.intent_id)
+        if intent is None:
+            # Same missing-source outcome as usable_source if the intent disappeared since review.
+            await ActivityService(session, actor_id=settings.actor_id).transition(
+                row.id, "cancelled", checkpoint={**row.checkpoint, "outcome": "expired"}, now=now
+            )
+            return
+        window = await session.get(Window, intent.window_id) if intent.window_id else None
+        can_speak = bool(
+            window
+            and not window.archived
+            and window.actor_id == settings.actor_id
+            and window.subject_id == intent.subject_id
+            and window.visibility == "subject_private"
+            and row.visibility in {"window_private", "subject_private", "public"}
+        )
+        desk = (row.visibility == "actor_private" and not intent.window_id and not intent.subject_id
+                and local_workshop.available(settings.data_dir, row.actor_id))
+        try:
+            files = local_workshop.inventory(settings.data_dir, row.actor_id) if desk else []
+        except (OSError, ValueError):
+            desk, files = False, []
+        desk_actions = []
+        if desk:
+            if local_workshop.writable(settings.data_dir, row.actor_id):
+                desk_actions.append("save_work")
+            prior = row.checkpoint.get("observation") or {}
+            if prior.get("tool") == "workshop" and prior.get("file") not in files:
+                # The resume gate already reread this exact file; newer drafts do not displace it.
+                files.append(prior["file"])
+            if files:
+                desk_actions.append("open_work")
+            if any(file.endswith(".py") for file in files):
+                desk_actions.append("check_python")
+        context = {
+            "目的": row.checkpoint["goal"],
+            "工具": ["search"]
+            + desk_actions
+            + (["write"] if write else [])
+            + (["reach_out"] if can_speak else []),
+            "上一步真实结果": row.checkpoint.get("observation"),
+            **({"自己的作品": files} if desk else {}),
+            **await own_clues(session, settings.actor_id),
+        }
+        if proof := row.checkpoint.get("device_readback"):
+            context["已核对的设备副本"] = {k: proof[k] for k in ("device", "file", "at")}
+        if can_speak and window is not None:
+            from ling.kernel.im_share import observed_url
+
+            shares = []
+            for item in (row.checkpoint.get("observation") or {}).get("items", []):
+                kid = item["id"]
+                if await observed_url(session, actor=row.actor_id, target=window, source_ref=f"share_act:{row.id}:{kid}"):
+                    shares.append(kid)
+            if shares:
+                context["工具"].append("share_link")
+                context["可分享的公开来源"] = shares
+    prompt = CHOOSE + action_formats([*context["工具"], "postpone", "finish", "stop"])
+    prompt += f" 现在是 {now.isoformat()}。想在另一时间再继续时选 postpone，not_before 填带时区的未来 ISO 日期时间。"
+    decision = await _decision(settings, router, prompt, context)
+    now = clock()
+    async with session_scope() as session:
+        await desktop.lock_device(session, settings.actor_id)
+        row = await load(session, lock=True)
+        if row is None:
+            return
+        svc = ActivityService(session, actor_id=settings.actor_id)
+        if not await continuity.review(session, settings, row, search_observation, now):
+            return
+        if row.state in {"proposed", "paused"}:
+            await svc.transition(row.id, "running", now=now)
+        cp = dict(row.checkpoint)
+        if reason := await usable_source(session, row, now):
+            await svc.transition(row.id, "cancelled", checkpoint={**row.checkpoint, "outcome": reason}, now=now)
+            return
+        action = decision.get("action")
+        if action == "postpone":
+            try:
+                due = datetime.fromisoformat(decision.get("not_before", ""))
+                if due.tzinfo is None or due <= now:
+                    raise ValueError
+                await continuity.move_work(session, row, now=now, due=due)
+            except (ValueError, TypeError, InvalidTransition):
+                await svc.transition(row.id, "paused", checkpoint={**cp, "outcome": "invalid_schedule"}, now=now)
+            return
+        if (
+            action == "search"
+            and isinstance(decision.get("query"), str)
+            and (q := decision["query"].strip()[:200])
+        ):
+            # Only shared local material is used on the autonomous lane. No user's private library is borrowed.
+            obs = await search_observation(session, q)
+            items = obs["items"]
+            if obs == cp.get("observation"):
+                await svc.transition(
+                    row.id, "paused", checkpoint={**cp, "outcome": "no_new_observation"}, now=now
+                )
+                return
+            cp.update(step=revision + 1, observation=obs)
+            await svc.save_checkpoint(row.id, cp)
+            await svc.observe(row.id, receipt_ref=f"search:{row.id}:{revision}", at=now,
+                              focus="本地资料检索", step="查询结果已返回", last_operation=f"检索返回 {len(items)} 条",
+                              stopping_place="结果已返回", waiting_environment=False, resume_point=f"查询：{q}")
+            session.add(
+                OutboxEvent(
+                    id=f"step_{row.id}_{revision + 1}",
+                    topic=STEP,
+                    available_at=now,
+                    payload={"activity_id": row.id, "step": revision + 1},
+                )
+            )
+        elif isinstance(action, str) and action in desk_actions:
+            intent = await session.get(IntentRow, row.intent_id)
+            if (row.visibility != "actor_private" or not intent or intent.window_id or intent.subject_id
+                    or (action != "save_work" and decision.get("file") not in files)):
+                await svc.transition(row.id, "paused", checkpoint={**cp, "outcome": "work_unavailable"}, now=now)
+                return
+            try:
+                obs = local_workshop.perform(settings.data_dir, row.actor_id, row.id, revision, decision)
+            except (OSError, UnicodeError, ValueError):
+                # Never count an inaccessible/replaced file or mismatched readback as completion.
+                await svc.transition(row.id, "paused", checkpoint={**cp, "outcome": "work_unavailable"}, now=now)
+                return
+            if obs == cp.get("observation"):
+                await svc.transition(row.id, "paused", checkpoint={**cp, "outcome": "no_new_observation"}, now=now)
+                return
+            cp.update(step=revision + 1, observation=obs)
+            await svc.save_checkpoint(row.id, cp)
+            await svc.observe(row.id, receipt_ref=f"work:{row.id}:{revision}:{obs['sha256']}", at=now,
+                              focus="自己的作品区", step=obs["summary"], last_operation=obs["summary"],
+                              stopping_place=obs["file"], waiting_environment=False, resume_point=obs["file"])
+            session.add(OutboxEvent(id=f"step_{row.id}_{revision + 1}", topic=STEP, available_at=now,
+                                    payload={"activity_id": row.id, "step": revision + 1}))
+        elif action == "write" and grant_id:
+            fresh = await _usable_write(session, settings.actor_id, now)
+            if fresh and str(fresh[1].request_id) == grant_id:
+                device, grant = fresh
+                await desktop.queue_granted_write(
+                    session, device, grant, now=now, segment_id=None, segment_end=grant.end_at
+                )
+                if grant.decision == "queued":
+                    await session.flush()
+                    task = await session.get(DesktopTaskRow, (settings.actor_id, grant_id))
+                    assert task is not None
+                    task.intent_id = row.intent_id
+                    cp.update(desktop_task_id=grant_id, step=revision + 1)
+                    await svc.save_checkpoint(row.id, cp)
+                    await svc.observe(row.id, receipt_ref=f"desktop_queued:{grant_id}", at=now,
+                                      step="等电脑领取任务", last_operation="笔记任务已登记", waiting_environment=True)
+                    return
+            await svc.transition(
+                row.id, "failed", checkpoint={**cp, "outcome": "desktop_unavailable"}, now=now
+            )
+        elif (action == "share_link" and can_speak and isinstance(decision.get("knowledge_id"), str)
+              and decision["knowledge_id"] in context.get("可分享的公开来源", [])):
+            from ling.kernel.im_share import choose
+
+            intent = await session.get(IntentRow, row.intent_id)
+            window = (await session.get(Window, intent.window_id, populate_existing=True)
+                      if intent is not None and intent.window_id else None)
+            if intent is None or window is None or window.actor_id != row.actor_id or window.subject_id != intent.subject_id:
+                await svc.transition(row.id, "cancelled", checkpoint={**cp, "outcome": "source_unavailable"}, now=now)
+                return
+            state, iid = await choose(session, actor=row.actor_id, target=window,
+                                      ref=f"share_act:{row.id}:{decision['knowledge_id']}",
+                                      key=f"{row.id}:{revision}", may_send=True, origin="model_inference")
+            await svc.transition(row.id, "paused", checkpoint={**cp, "outcome": state, "share_intent_id": iid}, now=now)
+        elif (
+            action == "reach_out"
+            and can_speak
+            and isinstance(decision.get("goal"), str)
+            and decision["goal"].strip()
+        ):
+            intent = await session.get(IntentRow, row.intent_id)
+            window = await session.get(Window, intent.window_id) if intent and intent.window_id else None
+            if (
+                not intent or not window
+                or window.archived
+                or window.actor_id != row.actor_id
+                or window.subject_id != intent.subject_id
+            ):
+                await svc.transition(
+                    row.id, "cancelled", checkpoint={**cp, "outcome": "source_unavailable"}, now=now
+                )
+                return
+            await IntentService(session, actor_id=row.actor_id).propose(
+                kind="reach_out",
+                goal=decision["goal"],
+                source_kind="activity",
+                source_ref=f"activity:{row.id}",
+                subject_id=intent.subject_id,
+                window_id=window.id,
+                visibility=row.visibility,
+                dedupe_key=f"activity_speak:{row.id}:{revision}",
+                not_before=now,
+            )
+            await svc.transition(
+                row.id, "paused", checkpoint={**cp, "outcome": "chose_contact"}, now=now
+            )
+        elif action == "finish" and cp.get("observation"):
+            obs = cp["observation"]
+            if obs.get("tool") == "workshop" and obs.get("syntax_ok") is False:
+                await svc.transition(row.id, "failed", checkpoint={**cp, "outcome": "syntax_check_failed"}, now=now)
+                return
+
+            await svc.transition(
+                row.id,
+                "completed",
+                evidence_kind="observed",
+                completion_evidence=(obs["summary"] if obs.get("tool") == "workshop"
+                                     else f"本地资料检索返回 {len(obs['items'])} 条"),
+                checkpoint={**cp, "outcome": "finished"},
+                now=now,
+            )
+        elif action in {"stop", "finish"}:
+            await svc.transition(
+                row.id, "cancelled", checkpoint={**cp, "outcome": "stopped"}, now=now
+            )
+        else:
+            await svc.transition(
+                row.id, "failed", checkpoint={**cp, "outcome": "decision_unavailable"}, now=now
+            )
+
+
+async def reconcile_desktop(session: AsyncSession, *, actor: str, now: datetime) -> None:
+    """An expired lease is an unknown/failed attempt, not a successful activity."""
+    pending = await session.scalar(
+        select(ActivityRow.id)
+        .join(
+            DesktopTaskRow,
+            or_(DesktopTaskRow.intent_id == ActivityRow.intent_id, DesktopTaskRow.activity_id == ActivityRow.id),
+        )
+        .where(ActivityRow.actor_id == actor, ActivityRow.state == "running")
+        .limit(1)
+    )
+    if not pending:
+        return
+    device = await desktop.lock_device(session, actor)
+    if device:
+        await desktop.active_task(session, device, now)
+        await session.flush()
+    pairs = await session.execute(
+        select(ActivityRow, DesktopTaskRow)
+        .join(
+            DesktopTaskRow,
+            or_(DesktopTaskRow.intent_id == ActivityRow.intent_id, DesktopTaskRow.activity_id == ActivityRow.id),
+        )
+        .where(
+            ActivityRow.actor_id == actor,
+            DesktopTaskRow.actor_id == actor,
+            ActivityRow.state == "running",
+            DesktopTaskRow.state.in_(("failed", "interrupted", "cancelled")),
+        )
+        .with_for_update()
+    )
+    service = ActivityService(session, actor_id=actor)
+    for activity, task in pairs:
+        await service.transition(
+            activity.id,
+            "cancelled" if task.state == "cancelled" else "failed",
+            checkpoint={**activity.checkpoint, "outcome": task.reason or task.state},
+            now=now,
+        )

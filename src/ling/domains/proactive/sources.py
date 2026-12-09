@@ -93,44 +93,6 @@ class CausalSource:
         now = now or datetime.now(UTC)
         out: list[Candidate] = []
         out.extend(await self._commitments_due(now))
-        out.extend(await self._intents_due(now))
-        return out
-
-    async def _intents_due(self, now: datetime) -> list[Candidate]:
-        """她自己产生的「过会儿要做的事」到点了。
-
-        这是**最不该被忽略**的一类：念头是她自己提出来的（带 rationale、
-        带来源），如果到点没人管，就变成"她说了要做、然后永远没做"——
-        正是路线图里要排除的假自主。
-
-        之前 `REASON_INTENT_DUE` 这个常量已经声明，但**没有任何来源产出它**，
-        于是 `intents` 表里攒着到点的念头却永远变不成主动联系。
-
-        只取带 subject 的：没有对象的念头无法推送，跳过比硬发一条广播好。
-        """
-        from ling.domains.intent.service import IntentService
-
-        intents = await IntentService(
-            self._session, actor_id=self._actor_id
-        ).due(now=now)
-        out: list[Candidate] = []
-        for intent in intents:
-            if not intent.subject_id:
-                continue
-            out.append(
-                Candidate(
-                    subject_id=intent.subject_id,
-                    reason_code=REASON_INTENT_DUE,
-                    source_event_id=f"intent:{intent.intent_id}",
-                    # 用她自己写下的理由：那是"她为什么想做这件事"的原始记录，
-                    # 换成模板句子就把来源抹掉了。
-                    reason=intent.goal,
-                    not_before=intent.not_before or now,
-                    best_until=(intent.expires_at or now + timedelta(hours=6)),
-                    visibility=intent.visibility,
-                    reply_expected=REPLY_EXPECTED_BY_REASON[REASON_INTENT_DUE],
-                )
-            )
         return out
 
     async def _commitments_due(self, now: datetime) -> list[Candidate]:

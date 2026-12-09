@@ -342,6 +342,13 @@ async def test_main_turn_scrolls_jumps_back_and_goes_latest_in_one_open_window(
     assert "22502" in consecutive[1][0]
     assert consecutive[2][0] == consecutive[0][0] and consecutive[2][1]
     assert consecutive[3][0][-1] == "22514"
+    # Only an explicit successful viewport action leaves this observation.
+    from ling.domains.phone import PhoneService
+    async with session_scope() as session:
+        phone = await PhoneService(session, actor_id=logged_in.settings.actor_id).current()
+        assert phone.last_result == f"QQ 会话视窗返回 {len(consecutive[3][0])} 条消息"
+        assert not phone.is_watching  # no physical phone / unlock receipt
+
 
 
 async def test_qq_view_and_main_turn_hide_signed_urls_from_model_and_snapshot(logged_in, endpoint):

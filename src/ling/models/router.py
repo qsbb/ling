@@ -422,9 +422,15 @@ class ModelRouter:
                 # 用户主动停止：不算 provider 故障
                 raise
             except ModelError as exc:
-                health.consecutive_failures += 1
+                # A model rejecting media is not an outage: ordinary text may still work.
+                media_rejection = request.has_media and (
+                    exc.kind is ModelErrorKind.unsupported
+                    or (exc.kind is ModelErrorKind.error and exc.http_status in {400, 413, 415, 422})
+                )
+                if not media_rejection:
+                    health.consecutive_failures += 1
                 health.last_error = exc.message
-                if health.consecutive_failures >= self.BREAKER_THRESHOLD:
+                if not media_rejection and health.consecutive_failures >= self.BREAKER_THRESHOLD:
                     health.opened_until = time.monotonic() + self.BREAKER_COOLDOWN_SECONDS
                     logger.warning(
                         "%s 连续失败 %d 次，熔断 %s 秒：这期间不再尝试它",

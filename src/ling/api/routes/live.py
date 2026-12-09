@@ -13,6 +13,7 @@ from sqlalchemy import select
 from ling.api.deps import DbSession, SettingsDep
 from ling.api.errors import LingError, not_found
 from ling.api.guards import OwnerAuth, OwnerWrite, OwnerWriteAction
+from ling.api.routes.embodiment import router as device_router
 from ling.api.routes.live_connector import (
     CustomConfig,
     configure_custom,
@@ -46,6 +47,7 @@ from ling.kernel.live.room import (
 )
 
 router = APIRouter(tags=["livestream"])
+router.include_router(device_router)
 
 
 def _config_key(value: str, *, field: str) -> str:

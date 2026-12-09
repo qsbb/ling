@@ -952,6 +952,8 @@ class ConversationService:
             channel=channel,
             peer_id=peer_id,
             avatar_url=avatar_url,
+            actor_avatar_url=_qq_avatar_url("private", window.platform_account_ref)
+            if channel == "onebot" else None,
             group_reply_max_parts=window.group_reply_max_parts,
             pinned=getattr(window, "pinned_at", None) is not None,
             familiarity=familiarity,
@@ -1420,6 +1422,7 @@ class ConversationService:
         *,
         limit: int = 100,
         before_sequence: int | None = None,
+        after_sequence: int | None = None,
         viewer_subject_id: str | None = None,
     ) -> list[MessageView]:
         """界面用的历史消息：**包含**被撤回的那些。
@@ -1431,9 +1434,14 @@ class ConversationService:
         stmt = select(Message).where(Message.window_id == window_id)
         if before_sequence is not None:
             stmt = stmt.where(Message.sequence < before_sequence)
-        stmt = stmt.order_by(Message.sequence.desc()).limit(max(1, min(limit, 500)))
+        if after_sequence is not None:
+            stmt = stmt.where(Message.sequence > after_sequence)
+        # Catch up from the cursor in order; taking the newest page would skip bursts.
+        ordering = Message.sequence.desc() if after_sequence is None else Message.sequence.asc()
+        stmt = stmt.order_by(ordering).limit(max(1, min(limit, 500)))
         rows = list((await self._session.execute(stmt)).scalars())
-        rows.reverse()
+        if after_sequence is None:
+            rows.reverse()
         return await self._hydrate_message_views(
             window_id, rows, viewer_subject_id=viewer_subject_id
         )
@@ -2158,11 +2166,15 @@ class ConversationService:
         turn = await self._session.get(Turn, turn_id, populate_existing=True)
         if turn is None or turn.window_id != window_id or turn.state != TurnState.completed.value:
             return
-        await self._session.execute(update(Message).where(
+        confirmed = await self._session.scalars(update(Message).where(
             Message.window_id == window_id, Message.turn_id == turn_id,
             Message.role == "actor", Message.attempt == turn.attempt,
             Message.state == TurnState.completed.value, Message.delivery_confirmed_at.is_(None),
-        ).values(delivery_confirmed_at=utcnow()))
+        ).values(delivery_confirmed_at=utcnow()).returning(Message.id))
+        from ling.domains.activity_promises import offer
+
+        for message_id in confirmed:
+            await offer(self._session, actor=self._actor_id, message_id=message_id)
 
     async def append_confirmed_focus_part(
         self,

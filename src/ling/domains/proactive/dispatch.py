@@ -398,6 +398,8 @@ async def _claim_opportunity(
     ).with_for_update().execution_options(populate_existing=True))
     if current is None or current.state not in {"candidate", "bound_candidate", "dispatching"}:
         return "skipped"
+    if current.state != "dispatching" and current.not_before and current.not_before > now:
+        return "skipped"
     opportunity = current
     claim = await session.scalar(
         select(IdempotencyKey).where(
@@ -687,9 +689,11 @@ class _SendProbe:
 
     def __init__(
         self, inner: object, *, before_send: Callable[[], Awaitable[None]] | None = None,
+        require_message_id: bool = False,
     ) -> None:
         self._inner = inner
         self._before_send = before_send
+        self._require_message_id = require_message_id
         # 平台是否真的被调用过。进了 send 就算：它可能已经在平台侧生效。
         self.send_attempted = False
         # 平台回执。None = 没拿到回执（不是"拿到了空回执"）。
@@ -708,6 +712,11 @@ class _SendProbe:
         self.send_attempted = True
         self.operation_id = getattr(message, "operation_id", None)
         receipt = await self._inner.send(message)  # type: ignore[attr-defined]
+        if (self._require_message_id and receipt.state in {"sent", "delivered"}
+                and not receipt.platform_message_id):
+            from ling.contracts.v1 import DeliveryState
+
+            receipt = receipt.model_copy(update={"state": DeliveryState.uncertain})
         self.receipt = receipt
         return receipt
 
@@ -849,6 +858,7 @@ async def dispatch_pending(
                     ProactiveOpportunity.actor_id == actor_id,
                     ProactiveOpportunity.state.in_(("candidate", "bound_candidate")),
                     ProactiveOpportunity.draft_text.is_not(None),
+                    (ProactiveOpportunity.not_before.is_(None) | (ProactiveOpportunity.not_before <= moment)),
                     ProactiveOpportunity.expires_at > moment,  # type: ignore[arg-type]
                 )
                 .order_by(ProactiveOpportunity.created_at)
@@ -864,6 +874,8 @@ async def dispatch_pending(
 
     async def continuity_gate(row: ProactiveOpportunity, target: Window | None) -> None:
         checked = now or utcnow()
+        if row.not_before and row.not_before > checked:
+            raise _ShareBlocked(reason="通知已改期")
         if row.target_window_id is not None:
             from ling.settings.user_preferences import load_user_timezone
 
@@ -993,10 +1005,18 @@ async def dispatch_pending(
         selected_window: Window | None = None
         if row.target_window_id is not None:
             target = await session.get(Window, row.target_window_id, populate_existing=True)
-            if target is None or target.archived or target.visibility != "subject_private":
+            group_link = bool(target and row.kind == "public_link" and target.visibility == "group_scope"
+                              and target.platform_reference.split(":")[1:2] == ["group"])
+            if target is None or target.archived or (target.visibility != "subject_private" and not group_link):
                 if await reserve(row):
                     await settle_blocked(row, _ShareBlocked(reason="原会话目标已不可用", terminal=True))
                 continue
+            if binding is not None:
+                if binding.target_window_id != target.id:
+                    continue
+                from ling.domains.proactive.binding import target_fingerprint
+
+                selected_target_fingerprint = target_fingerprint(target)
             if target.channel == "web":
                 bound_web_window, selected = target, None
             else:
@@ -1011,6 +1031,12 @@ async def dispatch_pending(
                     selected is None or selected.instance_id != window_ref.split(":", 1)[0]
                     or selected.connector_id != instance[0] or getattr(selected, "_ling_instance_key", instance) != instance
                     or not selected.capabilities().supports_proactive
+                    or (row.kind == "public_link" and (
+                        (target.platform_account_ref and target.platform_account_ref != getattr(selected, "configured_account_id", None))
+                        or not selected.capabilities().enabled
+                        or "text" not in selected.capabilities().modalities
+                        or not (selected.capabilities().supports_group if group_link else selected.capabilities().supports_private)
+                    ))
                 ):
                     row.last_gate_allowed = False
                     row.last_gate_reasons = ["原会话渠道暂不支持主动投递"]
@@ -1286,7 +1312,7 @@ async def dispatch_pending(
         ) -> None:
             await continuity_gate(selected_row, target)
 
-        probe = _SendProbe(selected, before_send=before_send)
+        probe = _SendProbe(selected, before_send=before_send, require_message_id=row.kind == "public_link")
         try:
             # 每次投递各自一个 SAVEPOINT。
             #
@@ -1301,7 +1327,7 @@ async def dispatch_pending(
                         operation_id=f"proactive:{row.id}",
                         window_ref=window_ref,
                         text=str(row.draft_text),
-                        is_group=False,
+                        is_group=bool(selected_window and selected_window.visibility == "group_scope"),
                     ),
                     actor_id=actor_id,
                     subject_id=row.subject_id,
@@ -1387,7 +1413,7 @@ async def dispatch_pending(
         )
 
         if outcome.delivered:
-            if row.related_memory_id is not None and selected_window is not None:
+            if (row.related_memory_id is not None or row.kind == "public_link") and selected_window is not None:
                 await _append_conversation_message(
                     session, window_id=selected_window.id, text=str(row.draft_text), opportunity_id=row.id,
                 )

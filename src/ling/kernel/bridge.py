@@ -727,15 +727,28 @@ class InboundBridge:
         observe = self._observe_only and not (
             self._reply_when_addressed and envelope.mentions_actor
         )
+        from ling.domains.media.routing import VISUAL_KINDS
+
+        incoming_visual = any(a.kind in VISUAL_KINDS for a in envelope.attachments)
+        quoted_visual = bool(reply_reference and any(a.kind in VISUAL_KINDS for a in reply_reference.attachments))
         browse = QQBrowse.create(
             window, envelope.receiver_account_ref, self._connector,
             cast("ModelRouter | None", self._router), runtime_snapshot.config,
             secret_box=cast("SecretBox | None", self._secret_box),
             timezone=self._settings.user_timezone if self._settings else None,
+            group_media_turn=is_group and (incoming_visual or quoted_visual),
         ) if command is None and not observe else None
-        if browse is not None and envelope.attachments and not readable:
+        if (browse is not None and not is_group and not (incoming_visual or quoted_visual)
+                and not await browse.viewport.has_recent_visual(self._session)):
+            browse = None
+        if browse is not None:
+            browse.question = text
+            browse.current_mid = self._platform_message_id(envelope)
+            browse.quoted_mid = envelope.reply_to
+        group_browse = browse is not None and is_group and browse.native_tools
+        if browse is not None and (envelope.attachments if is_group else incoming_visual) and not readable:
             # Pure media is visible, not a mandate to generate or fetch.
-            readable = "群友分享了一项内容"
+            readable = "群友分享了一项内容" if is_group else "对方发来了图片或视频"
 
         from ling.domains.speech.transcription import (
             TranscriptionError,
@@ -798,7 +811,7 @@ class InboundBridge:
                 evidence = await svc.get(eid, window_id=window.id)
                 if evidence is not None and evidence.kind == "audio":
                     audio_ids.append({"evidence_id": eid, "ref": evidence.media_ref})
-        if browse is None and audio_ids and can_auto_transcribe(
+        if not group_browse and audio_ids and can_auto_transcribe(
             is_group=is_group,
             mentions_actor=envelope.mentions_actor,
             may_reply=not self._observe_only,
@@ -1173,7 +1186,7 @@ class InboundBridge:
             debug_target_is_other=debug_target_is_other,
             **({"interest_reply": True} if interest and interest.reason == "topic_interest" else {}),
             attention_note=ticket.note if ticket is not None else "",
-        ) if browse is None else None
+        ) if not group_browse else None
         if decision is not None and not decision.respond and (command is None or is_group):
             # **沉默不等于没看见。** 消息必须落库，否则她不会记得有人
             # 跟她说过话，而"她选择不回"和"她根本没收到"也再也分不开。
@@ -1253,7 +1266,7 @@ class InboundBridge:
             logger,
             logging.INFO,
             event_name="reply_decision_made",
-            message="打开 QQ 窗口，由本轮选择是否参与" if browse else "决定回应",
+            message="打开 QQ 窗口，由本轮选择是否参与" if group_browse else "决定回应",
             attributes={
                 "decision": decision.decision.value if decision else "browse",
                 "skip_code": decision.skip_code if decision else "",
@@ -1379,7 +1392,10 @@ class InboundBridge:
         await self._session.commit()
 
         if (
-            reply_reference and control_reply is None and browse is None
+            reply_reference and control_reply is None and not group_browse
+            and not (browse is not None and quoted_visual and all(
+                a.kind in VISUAL_KINDS for a in reply_reference.attachments
+            ))
             and not observe and (not is_group or addressed or (
                 not debug_target_is_other and await self._names_actor(window, readable)
             ))
@@ -1419,7 +1435,7 @@ class InboundBridge:
 
         # 4.5) 对方分享了 B 站视频：回复前先"看"一遍（限时、限量；看不成就如实
         # 告诉她没打开，不让她凭标题编内容）。控制命令不看。
-        shared_watch = None if control_reply or browse else await self._watch_shared_video(text)
+        shared_watch = None if control_reply or group_browse else await self._watch_shared_video(text)
 
         # 5) 跑轮次，收集最终文本
         self.diagnostic_stage = "generation"
@@ -1621,8 +1637,9 @@ class InboundBridge:
         if reply_text and delivery.parts_sent > 0:
             # 对方真的看见了，这一句才算进客套闭环的判据（看的是双方）。
             record_actor_utterance(window.id, reply_text, actor_id=self._actor_id)
-            if shared_watch is not None and shared_watch.watched and self._settings is not None:
-                # 真的看成、也聊过了，才记进自述台账：之后被问起能前后一致。
+            if (shared_watch is not None and shared_watch.page_opened and not is_group
+                    and self._settings is not None):
+                # 资料页只证明打开。群内行为不能被公开自述带到其他群。
                 self._record_watch_note(
                     shared_watch.title,
                     is_group=is_group,
@@ -2466,9 +2483,11 @@ class InboundBridge:
             emit_event(
                 logger,
                 logging.INFO,
-                event_name="shared_video_watched",
-                message="看了对方分享的B站视频" if watch.watched else "对方分享的B站视频没能打开",
-                attributes={"watched": watch.watched},
+                event_name="shared_video_observation",
+                message=("使用已有视频资料" if watch.cached else
+                         "打开了视频资料页" if watch.page_opened else "没有读到视频资料"),
+                attributes={"page_opened": watch.page_opened, "watched": watch.watched, "cached": watch.cached,
+                            "subtitle_starts": list(watch.subtitle_starts)},
             )
         return watch
 
@@ -2479,22 +2498,22 @@ class InboundBridge:
         is_group: bool = False,
         subject_id: str | None = None,
     ) -> bool:
-        """把「我看了B站视频《…》」写进自述台账。失败只记日志，返回是否写入。"""
+        """仅私聊内记下打开资料页，不记作观看视频。"""
         from ling.domains.persona.self_canon import SELF_CANON_FILENAME, SelfCanonStore
         from ling.domains.world.bili_watch import CANON_TTL_HOURS
         from ling.domains.world.danmaku_digest import build_bili_watch_canon_entry
 
-        if self._settings is None or not (title or "").strip():
+        if self._settings is None or is_group or not subject_id or not (title or "").strip():
             return False
-        scoped_subject_id = subject_id if not is_group else None
         try:
             entry = build_bili_watch_canon_entry(
                 actor_id=self._actor_id,
                 video_title=title,
+                page_only=True,
                 impression="",
                 ttl_hours=CANON_TTL_HOURS,
-                visibility="actor_public" if is_group else "subject_private",
-                subject_id=scoped_subject_id,
+                visibility="subject_private",
+                subject_id=subject_id,
             )
             SelfCanonStore(self._settings.data_dir / SELF_CANON_FILENAME).add_entry(entry)
         except (OSError, ValueError) as exc:
@@ -2888,6 +2907,7 @@ class InboundBridge:
             # 而那批消息可能来自陌生人——把"对主人的熟悉度"当成"对说话人
             # 的熟悉度"是错误归属。
             subject_id=None if is_group else subject_id,
+            include_activity=True,
         )
         if attention_note:
             base_reader = situation_reader

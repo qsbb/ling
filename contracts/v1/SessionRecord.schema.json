@@ -15,6 +15,18 @@
   "additionalProperties": false,
   "description": "会话窗口的权威记录（不是浏览器缓存）。",
   "properties": {
+    "actor_avatar_url": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Actor Avatar Url"
+    },
     "actor_id": {
       "maxLength": 128,
       "minLength": 1,

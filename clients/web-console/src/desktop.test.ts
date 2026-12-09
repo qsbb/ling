@@ -275,8 +275,8 @@ describe('授权', () => {
     expect(grantView(grant({ decision: 'rest' })).detail).not.toBe(grantView(grant({ decision: 'unavailable' })).detail);
   });
 
-  it('只有 pending/deciding/queued 算"还活着"', () => {
-    for (const decision of ['pending', 'deciding', 'queued'] as const) {
+  it('待决定、仍可用和等待回执的授权会继续更新', () => {
+    for (const decision of ['pending', 'deciding', 'available', 'queued'] as const) {
       expect(grantIsLive(grant({ decision }))).toBe(true);
     }
     for (const decision of ['rest', 'expired', 'revoked', 'unavailable'] as const) {

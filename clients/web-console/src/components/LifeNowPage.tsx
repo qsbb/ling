@@ -28,6 +28,7 @@ import {
   proactiveSourceLabel,
 } from './ProactiveHistory';
 import { ContinuityControls } from './ContinuityControls';
+import { ActivitySchedule } from './ActivitySchedule';
 import '../life-day.css';
 
 export const WORLD_TABS: readonly PageTabSpec<WorldTab>[] = [
@@ -159,6 +160,9 @@ function LifeRecords({
                 {item.origin === 'simulated' ? ' · 模拟' : ''}
                 {item.started_at ? ` · ${formatSessionTime(item.started_at)}` : ''}
               </span>
+              {activity?.can_manage && item.kind === 'independent' ? (
+                <ActivitySchedule item={item} refresh={handleChanged} />
+              ) : null}
             </li>
           ))}
         </ul>
@@ -467,7 +471,7 @@ export function LifeNowPage({ onBack, liveActivity, practiceOwner = false }: {
               activity={activity}
               proactive={proactiveSummary}
               syncVersion={syncVersion}
-              onSyncProactive={loadProactiveSummary}
+              onSyncProactive={load}
             />
           ) : null}
         </details>

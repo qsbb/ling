@@ -971,9 +971,11 @@ export const api = {
     sessionId: string,
     limit = 200,
     beforeSequence?: number | null,
+    afterSequence?: number,
   ): Promise<MessagesResponse> {
     const query = new URLSearchParams({ limit: String(limit) });
     if (beforeSequence != null) query.set('before_sequence', String(beforeSequence));
+    if (afterSequence != null) query.set('after_sequence', String(afterSequence));
     return request<MessagesResponse>(
       `/v1/sessions/${encodeURIComponent(sessionId)}/messages?${query.toString()}`,
     );
@@ -1034,6 +1036,15 @@ export const api = {
 
   getSession(sessionId: string): Promise<SessionRecord> {
     return request<SessionRecord>(`/v1/sessions/${encodeURIComponent(sessionId)}`);
+  },
+
+  shareMessage(target: string, selection: {
+    client_message_id: string; source_window_id: string; source_message_id: string;
+    format: 'original' | 'public_link'; attachment_evidence_id?: string; public_url?: string;
+  }) {
+    return request<{ state: 'sent' | 'draft' | 'queued' | 'uncertain' | 'failed' }>(
+      `/v1/sessions/${encodeURIComponent(target)}/share`, jsonInit('POST', selection),
+    );
   },
 
   sendPlatformMessage(sessionId: string, clientMessageId: string, text: string, options?: SendTurnOptions) {
@@ -1404,6 +1415,15 @@ export const api = {
   /* ------------------------------------------------------------ 生活 */
   activity(): Promise<ActivityResponse> {
     return request<ActivityResponse>('/v1/activity');
+  },
+  activityNotices(id: string): Promise<{ notices: import('./types').ActivityNotice[] }> {
+    return request(`/v1/activity/${encodeURIComponent(id)}/notices`);
+  },
+  amendActivity(id: string, notice: string | null, change: {not_before: string} | {cancel: true} | {reassess: true}): Promise<unknown> {
+    const path = notice === null ? 'schedule' : `notices/${encodeURIComponent(notice)}`;
+    return request(`/v1/activity/${encodeURIComponent(id)}/${path}`, {
+      method: 'PATCH', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(change),
+    });
   },
   goals(): Promise<GoalsResponse> {
     return request<GoalsResponse>('/v1/goals');

@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import httpx
+import pytest
 from sqlalchemy import func, select
 
 from ling import worker
@@ -167,7 +168,8 @@ async def test_broadcast_waits_for_observed_platform_and_owned_obs(logged_in):
         assert await public_state() == "ended"
 
 
-async def test_only_played_viewers_belong_to_room_memory(logged_in, monkeypatch):
+@pytest.mark.parametrize("choose_older", [False, True], ids=["current", "earlier_in_batch"])
+async def test_only_played_viewers_belong_to_room_memory(logged_in, monkeypatch, choose_older):
     env = logged_in
     buffer = io.BytesIO()
     with wave.open(buffer, "wb") as stream:
@@ -196,7 +198,13 @@ async def test_only_played_viewers_belong_to_room_memory(logged_in, monkeypatch)
         async def stream(self, _effective, *, profile, messages):
             assert profile == "dialogue.fast"
             prompts.append(messages[-1].content)
-            yield ModelChunk(delta="谢谢你问起今天的配乐。", done=True), SimpleNamespace(error=None)
+            text = "谢谢你问起今天的配乐。"
+            visible = json.loads(prompts[-1]).get("可看的弹幕", [])
+            if choose_older and visible:
+                # Two real account IDs post identical text, with the same displayed
+                # name. Choosing position 2 must not save the newer participant.
+                text = json.dumps({"reply_to": 2, "text": text}, ensure_ascii=False)
+            yield ModelChunk(delta=text, done=True), SimpleNamespace(error=None)
 
     async def no_router_refresh():
         pass
@@ -235,6 +243,9 @@ async def test_only_played_viewers_belong_to_room_memory(logged_in, monkeypatch)
         async def reply(run_id: str, event: dict):
             received = await source.post(f"{SOURCE}/events", json=event)
             assert received.json()["status"] == "accepted"
+            if choose_older and event["event_id"] == "test-dm":
+                twin = {**event, "event_id": "later-twin", "sender": {"id": "other-id", "name": "同名观众"}}
+                assert (await source.post(f"{SOURCE}/events", json=twin)).json()["status"] == "accepted"
             assert (await tick(run_id))["action"] == "ready"
             assert await worker.drain_outbox(only_topic="livestream.speech") == 1
             order = await tick(run_id)
