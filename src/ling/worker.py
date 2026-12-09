@@ -7304,6 +7304,8 @@ MEDIA_EXCLUDED_FROM_MAIN_WORKER: frozenset[str] = frozenset({MEDIA_READ_TOPIC, S
 OUTBOX_TOPICS: frozenset[str] = frozenset({
     PLUGIN_COMPLETED_TOPIC,
     "commitment.dispatch",
+    # 已确认送达后由 activity_promises.offer 入队，无定时扫描。
+    "activity.notice.recognize",
     "activity.intent.consider",
     "activity.intent.step",
     "desktop.activity.decide",

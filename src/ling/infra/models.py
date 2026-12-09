@@ -933,6 +933,8 @@ class DesktopTaskRow(Base):
 
     __tablename__ = "desktop_tasks"
     __table_args__ = (
+        UniqueConstraint("activity_id", name="uq_desktop_tasks_activity_id"),
+        UniqueConstraint("intent_id", name="uq_desktop_tasks_intent_id"),
         Index("ix_desktop_tasks_history", "actor_id", "created_at"),
         Index(
             "uq_desktop_tasks_active_actor", "actor_id", unique=True,
@@ -954,8 +956,8 @@ class DesktopTaskRow(Base):
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     source: Mapped[str] = mapped_column(String(16), server_default="manual")
-    activity_id: Mapped[str | None] = mapped_column(String(64), unique=True)
-    intent_id: Mapped[str | None] = mapped_column(String(64), unique=True)
+    activity_id: Mapped[str | None] = mapped_column(String(64))
+    intent_id: Mapped[str | None] = mapped_column(String(64))
     source_segment_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     authorized_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
@@ -2281,6 +2283,9 @@ class ActivityRow(Base, TimestampMixin):
     """活动进程状态机：proposed → running → paused/completed/failed/cancelled。"""
 
     __tablename__ = "activities"
+    __table_args__ = (
+        UniqueConstraint("intent_id", name="uq_activities_intent_id"),
+    )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     actor_id: Mapped[str] = mapped_column(String(64), index=True)
@@ -2294,7 +2299,7 @@ class ActivityRow(Base, TimestampMixin):
     completion_evidence: Mapped[str | None] = mapped_column(Text, nullable=True)
     simulation_observed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     simulation_action: Mapped[str | None] = mapped_column(String(120))
-    intent_id: Mapped[str | None] = mapped_column(String(64), unique=True)
+    intent_id: Mapped[str | None] = mapped_column(String(64))
     # 来源计划（可空：临时起意没有计划）
     plan_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     # simulated（模拟生活）/ tool_receipt（真实回执）/ user_stated
@@ -3972,6 +3977,7 @@ class DeferredReply(Base):
 
     __tablename__ = "deferred_replies"
     __table_args__ = (
+        UniqueConstraint("intent_id", name="uq_deferred_replies_intent_id"),
         CheckConstraint(
             "state IN ('pending', 'claimed', 'delivered', 'cancelled', 'failed')",
             name="ck_deferred_replies_state",
@@ -3997,7 +4003,7 @@ class DeferredReply(Base):
     subject_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
     # --- 因果 ---
-    intent_id: Mapped[str | None] = mapped_column(String(64), unique=True)
+    intent_id: Mapped[str | None] = mapped_column(String(64))
     source_turn_id: Mapped[str] = mapped_column(String(64))
     source_message_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     delivery_target: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)
