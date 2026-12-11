@@ -55,6 +55,7 @@ async def test_actual_sources_collection_and_web_delivery(logged_in: TestEnv):
     from ling.domains.intent.service import IntentService
     from ling.domains.proactive.service import ProactivityService
     from ling.infra.models import Message
+    from ling.kernel.continuity_sharing import share_decision
     from ling.kernel.intent_handoff import handoff_due
 
     now = datetime.now(UTC)
@@ -116,9 +117,19 @@ async def test_actual_sources_collection_and_web_delivery(logged_in: TestEnv):
             ))
 
     async with session_scope() as session:
+        unreviewed = await dispatch_pending(
+            session, actor_id="actor_ling", connector=None, config_reader=NoQuietConfig(),
+            subject_timezone="Asia/Shanghai", now=now, deliver_to_web=True,
+        )
+    assert unreviewed["sent"] == 0
+    async with session_scope() as session:
+        assert await session.scalar(
+            select(Message.id).where(Message.window_id == "accept_source_window")
+        ) is None
         result = await dispatch_pending(
             session, actor_id="actor_ling", connector=None, config_reader=NoQuietConfig(),
             subject_timezone="Asia/Shanghai", now=now, deliver_to_web=True,
+            review_share=lambda row, moment: share_decision(session, row, now=moment),
         )
     assert result["sent"] == 1
     delivered = await rows(logged_in.client)
