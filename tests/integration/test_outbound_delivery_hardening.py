@@ -33,6 +33,7 @@ from sqlalchemy import select
 from ling.capabilities.chunking import plan_parts
 from ling.capabilities.delivery import DeliveryService
 from ling.contracts.v1 import DeliveryState, OperationState
+from ling.domains.conversation.service import PLATFORM_MESSAGE_ID_SCOPE
 from ling.domains.identity.service import IdentityService
 from ling.infra.db import session_scope
 from ling.infra.models import DeliveryReceiptRow, IdempotencyKey, Message, Operation, Window
@@ -793,7 +794,10 @@ async def test_platform_message_id_is_recorded_for_context(logged_in: TestEnv) -
         ).scalars().first()
         mapping = (
             await session.execute(
-                select(IdempotencyKey).where(IdempotencyKey.key == user_row.id)
+                select(IdempotencyKey).where(
+                    IdempotencyKey.scope == PLATFORM_MESSAGE_ID_SCOPE,
+                    IdempotencyKey.key == user_row.id,
+                )
             )
         ).scalar_one_or_none()
     assert mapping is not None and mapping.result_ref == "779", mapping

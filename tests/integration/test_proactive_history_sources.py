@@ -55,6 +55,7 @@ async def test_actual_sources_collection_and_web_delivery(logged_in: TestEnv):
     from ling.domains.intent.service import IntentService
     from ling.domains.proactive.service import ProactivityService
     from ling.infra.models import Message
+    from ling.kernel.intent_handoff import handoff_due
 
     now = datetime.now(UTC)
     subject = logged_in.subject_id
@@ -73,8 +74,14 @@ async def test_actual_sources_collection_and_web_delivery(logged_in: TestEnv):
         first = await ProactivityService(session, actor_id="actor_ling").collect_candidates(now=now)
     async with session_scope() as session:
         second = await ProactivityService(session, actor_id="actor_ling").collect_candidates(now=now)
-    assert first["created"] == 2
-    assert second["created"] == 0 and second["skipped_duplicate"] == 2
+    assert first["created"] == 1
+    assert second["created"] == 0 and second["skipped_duplicate"] == 1
+    # Reach-out intents have one owner: handoff, never the general collector.
+    async with session_scope() as session:
+        assert len(list(await session.scalars(select(ProactiveOpportunity)))) == 1
+        await handoff_due(session, actor_id="actor_ling", now=now)
+    async with session_scope() as session:
+        await handoff_due(session, actor_id="actor_ling", now=now)
     async with session_scope() as session:
         stored = list((await session.scalars(select(ProactiveOpportunity))).all())
         by_source = {row.source_event_id: row for row in stored}

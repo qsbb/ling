@@ -198,6 +198,16 @@
       ],
       "url": "https://github.com/qsbb/ling/releases/tag/v0.1.7"
     },
+    "0.1.14": {
+      "summary": "补齐自主行为续接、QQ 卡片阅读与记忆",
+      "items": [
+        "自主行为和言语分开：到期意向分别交给回复、主动联系、笔记或活动；续接先核对状态，避免重复投递。",
+        "修复 QQ 私聊引用合并转发；可以完整打开转发和链接卡片，后续追问复用带来源的短期摘要。",
+        "明确要求记住的已读内容进入原有事件记忆。没配专用媒体模型时，将对话中的媒体交给当前模型，实际能力取决于接口。",
+        "PostgreSQL 迁移至 0125_window_read_observations。升级前请备份。"
+      ],
+      "url": "https://github.com/qsbb/ling/releases/tag/v0.1.14"
+    },
     "0.1.13": {
       "summary": "分开 Ling 的平台会话与 Agent 聊天，补齐 QQ 表情和头像，减少重复窗口",
       "items": [

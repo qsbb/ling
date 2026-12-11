@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -15,7 +16,14 @@ from ling.domains.goals.service import GoalsService
 from ling.domains.speech.asr_runtime import process_job
 from ling.infra.asr_jobs import AsrJob
 from ling.infra.db import session_scope
-from ling.infra.models import MemoryRow, Operation, RelationshipEvent, Turn, Window
+from ling.infra.models import (
+    ActivityForeground,
+    MemoryRow,
+    Operation,
+    RelationshipEvent,
+    Turn,
+    Window,
+)
 from ling.kernel.turn import RECALL_PROPOSAL_KIND
 from ling.logging_setup import emit_event
 from tests.integration.conftest import TestEnv, read_sse
@@ -325,7 +333,14 @@ async def test_api_persona_and_life(capture: Capture) -> None:
         json={"plan_day": timeline["plan_day"], "force": False, "request_id": "wp00-outline"},
     )
     await capture.raw("outlineJob", path_args={"job_id": job["job_id"]})
-    await _seed_day()
+    seeded = await _seed_day()
+    async with session_scope() as session:
+        session.add(ActivityForeground(
+            actor_id=capture.env.settings.actor_id,
+            target_ref=f"activity:{seeded['activity']}",
+            receipt_ref="test:client-api-foreground",
+            observed_at=datetime.now(UTC),
+        ))
     timeline = await capture.json(
         "lifeTimeline", variant="planned", params={"date": DAY.isoformat()}
     )

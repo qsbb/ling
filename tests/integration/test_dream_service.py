@@ -216,7 +216,7 @@ async def _seed_experiences(
                     summary=f"读完了第{index}章，屋子里很安静",
                     source_event_ids=[f"activity:{activity_id}", f"evidence:{kind}"],
                     dedupe_key=f"dream-seed-{kind}-{index}",
-                    origin="simulated",
+                    origin="tool_receipt",
                     visibility="actor_private",
                     occurred_at=occurred,
                 )
