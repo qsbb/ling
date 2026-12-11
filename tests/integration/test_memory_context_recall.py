@@ -209,10 +209,13 @@ async def test_prompt_keeps_three_distinct_memories_and_counts_only_injection(
         ))
 
     async with session_scope() as session:
-        result = await ContextCompiler(session).compile(
+        # This checks deduplication and access counts, not the production latency breaker.
+        result = await ContextCompiler(session, recall_timeout_seconds=30).compile(
             subject_id=logged_in.subject_id, window_id=window_id, user_text="面试",
         )
-        evidence = next(c.text for c in result.contributions if c.lane == "evidence")
+        assert not result.meta.get("recall_budget_tripped"), "fixture recall timed out"
+        evidence = next((c.text for c in result.contributions if c.lane == "evidence"), None)
+        assert evidence is not None, result.meta
         assert any(evidence in message.content for message in result.messages)
         assert sum(evidence.count(text) for text in texts) == 3
         assert "ep_duplicate" not in result.memory_ids

@@ -13,7 +13,7 @@ import pytest_asyncio
 from ling.api.routes import version as version_routes
 from ling.domains.conversation.service import ConversationService
 from ling.domains.goals.service import GoalsService
-from ling.domains.speech.asr_runtime import process_job
+from ling.domains.speech import asr_runtime
 from ling.infra.asr_jobs import AsrJob
 from ling.infra.db import session_scope
 from ling.infra.models import (
@@ -27,7 +27,7 @@ from ling.infra.models import (
 from ling.kernel.turn import RECALL_PROPOSAL_KIND
 from ling.logging_setup import emit_event
 from tests.integration.conftest import TestEnv, read_sse
-from tests.integration.test_asr_input import audio
+from tests.integration.test_asr_input import _wait_for_recognized_draft, audio
 from tests.integration.test_asr_input import setup as setup_asr
 from tests.integration.test_connector_instances_api import FakeRuntime
 from tests.integration.test_life_timeline import DAY, _seed_day
@@ -489,6 +489,15 @@ async def test_api_media_and_transcription(
 ) -> None:
     env = capture.env
     session_id, _ = await setup_asr(env, monkeypatch)
+    process = asr_runtime.process_job
+    allow_claim = False
+
+    async def controlled_claim(app, job_id: str | None = None) -> bool:
+        # Keep the queued/failed/cancel snapshots deterministic, then let the
+        # real lifespan worker claim the job for the successful retry.
+        return await process(app, job_id) if allow_claim else False
+
+    monkeypatch.setattr(asr_runtime, "process_job", controlled_claim)
     params = {"session_id": session_id}
     await capture.raw(
         "uploadMedia", path_args=params, files={"upload": ("sample.png", _tiny_png(), "image/png")}
@@ -520,7 +529,9 @@ async def test_api_media_and_transcription(
         row.error_message = "synthetic upstream failure"
     await capture.raw("transcription", path_args=params, variant="failed")
     await capture.raw("retryTranscription", status=202, path_args=params)
-    assert await process_job(env.app, job_id)
+    allow_claim = True
+    await _wait_for_recognized_draft(env, session_id, job_id)
+    allow_claim = False
     finished = await capture.json("transcription", path_args=params, variant="finished")
     assert finished["state"] == "succeeded"
     await capture.raw(
