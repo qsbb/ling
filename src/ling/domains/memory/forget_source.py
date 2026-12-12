@@ -21,6 +21,7 @@ from ling.infra.models import (
     CommitmentRow,
     EntityRow,
     HandoffCapsuleRow,
+    IntentRow,
     MemoryEmbeddingRow,
     MemoryEntityRow,
     MemoryEpisode,
@@ -284,6 +285,21 @@ async def apply_source_forget(
     await session.execute(delete(RelationshipPreference).where(
         RelationshipPreference.subject_id == subject_id, RelationshipPreference.source_message_id == message_id,
     ))
+    # A conversational follow-up refers to the message directly, without a memory id.
+    linked = (
+        IntentRow.subject_id == subject_id, IntentRow.window_id == window_id,
+        IntentRow.kind == "reach_out", IntentRow.source_kind == "message",
+        IntentRow.source_ref.in_((f"msg:{message_id}", f"message:{message_id}")),
+    )
+    await session.execute(update(IntentRow).where(*linked).values(
+        goal="来源已遗忘", rationale=None,
+        state=case((IntentRow.state == "open", "dropped"), else_=IntentRow.state),
+    ))
+    await session.execute(update(ProactiveOpportunity).where(
+        ProactiveOpportunity.subject_id == subject_id,
+        ProactiveOpportunity.source_event_id.in_(select("intent:" + IntentRow.id).where(*linked)),
+        ProactiveOpportunity.state.in_(("candidate", "drafting", "bound_candidate")),
+    ).values(state="rejected", reason="来源已遗忘", rejected_reason="来源已遗忘", draft_text=None))
     await session.execute(update(ProactiveOpportunity).where(
         ProactiveOpportunity.subject_id == subject_id,
         or_(

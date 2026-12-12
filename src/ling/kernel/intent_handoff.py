@@ -8,20 +8,26 @@ from sqlalchemy import case, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.activity.service import ActivityService
+from ling.domains.consent.service import ConsentService
 from ling.domains.deferred import service as deferred
+from ling.domains.identity.service import IdentityService
 from ling.domains.intent.self_source import source_visibility
 from ling.domains.intent.service import IntentService, IntentView
+from ling.domains.proactive.binding import target_fingerprint
 from ling.domains.proactive.service import ProactivityService
 from ling.domains.proactive.sources import REASON_INTENT_DUE
+from ling.infra.memory_privacy import active_message, open_purge_exists
 from ling.infra.models import (
     ActivityRow,
     ActorIntentNote,
+    ConsentRule,
     DeferredReply,
     IntentRow,
     Message,
     OutboxEvent,
     ProactiveOpportunity,
     Window,
+    utcnow,
 )
 from ling.kernel.onebot_deferred import current_onebot_target
 
@@ -108,7 +114,24 @@ async def handoff_due(
                     link = await share_text(session, actor=actor_id, item=item)
                     if not link:
                         reason = reason or "source_unavailable"
+                revision = None
+                fingerprint = None
+                if item.source_kind == "message" and item.window_id:
+                    # Regranting consent must not resurrect an earlier conversation.
+                    revision = await session.scalar(select(ConsentRule.revision).join(
+                        IntentRow, IntentRow.subject_id == ConsentRule.subject_id,
+                    ).where(
+                        IntentRow.id == item.intent_id, ConsentRule.scope == "proactive_contact",
+                        ConsentRule.granted.is_(True), ConsentRule.updated_at <= IntentRow.created_at,
+                        or_(ConsentRule.valid_until.is_(None), ConsentRule.valid_until > now),
+                    ))
+                    window = await session.get(Window, item.window_id)
+                    if window is not None:
+                        fingerprint = target_fingerprint(window)
+                    if revision is None or fingerprint is None:
+                        reason = reason or "主动联系授权或原会话已失效"
                 opp = await svc.propose(
+                    source_consent_revision=revision, source_target_fingerprint=fingerprint,
                     subject_id=item.subject_id,
                     kind="public_link" if is_link else "reach_out",
                     reason=item.goal,
@@ -206,13 +229,35 @@ async def _reply(session: AsyncSession, actor: str, item: IntentView, now: datet
     return f"deferred_reply:{row.id}"
 
 
-async def speech_source_available(session: AsyncSession, row: ProactiveOpportunity) -> bool:
+async def speech_source_available(
+    session: AsyncSession, row: ProactiveOpportunity, *, now: datetime | None = None,
+) -> bool:
     event_id = row.source_event_id or ""
     if row.reason_code != REASON_INTENT_DUE or not event_id.startswith("intent:"):
         return True
-    intent = await session.get(IntentRow, event_id.removeprefix("intent:"))
+    intent = await session.get(IntentRow, event_id.removeprefix("intent:"), populate_existing=True)
     if not intent or intent.actor_id != row.actor_id:
         return False
+    if intent.source_kind == "message":
+        prefix, _, mid = (intent.source_ref or "").partition(":")
+        if (prefix not in {"msg", "message"} or not mid or not row.target_window_id
+                or intent.window_id != row.target_window_id or intent.subject_id != row.subject_id
+                or intent.state != "handed_off" or intent.handoff_ref != f"opportunity:{row.id}"):
+            return False
+        grant = await ConsentService(session).get(row.subject_id, "proactive_contact")
+        if (not grant.granted or grant.revision != row.source_consent_revision
+                or (grant.valid_until is not None and grant.valid_until <= (now or utcnow()))):
+            return False
+        target = await session.scalar(select(Window).join(Message, Message.window_id == Window.id).where(
+            Window.id == row.target_window_id, Window.actor_id == row.actor_id,
+            Window.subject_id == row.subject_id, Window.visibility == "subject_private",
+            Window.archived.is_(False), Message.id == mid, Message.role == "user",
+            Message.sender_subject_id == row.subject_id, Message.recovery_record_only.is_(False),
+            active_message(), ~open_purge_exists(row.subject_id),
+        ).execution_options(populate_existing=True))
+        if target is None or target_fingerprint(target) != row.source_target_fingerprint:
+            return False
+        return target.channel == "web" or await IdentityService(session).owns_private_window(target, row.subject_id)
     if row.kind == "public_link":
         from ling.kernel.im_share import share_text
 

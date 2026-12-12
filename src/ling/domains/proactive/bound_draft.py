@@ -105,10 +105,6 @@ async def draft_bound_pending(
             async with session_scope() as session:
                 row = await session.get(ProactiveOpportunity, opportunity_id)
                 pinned = row.target_window_id if row and row.reason_code == "intent_due" else None
-                if row and intent_source_ok is not None and not await intent_source_ok(session, row):
-                    await release_preparing(session, claim=claim)
-                    row.state = "rejected"
-                    continue
             target = await _target(actor_id=actor_id, subject_id=claim.subject_id, pinned=pinned,
                                    connector_for_window=connector_for_window)
             if target is None:
@@ -120,6 +116,13 @@ async def draft_bound_pending(
             snapshot = await runtime_window_snapshot(config, window.id)
             voice_hint, voice_allowed = await voice_help_for(window, snapshot, audio_supported)
             async with session_scope() as session:
+                row = await session.get(ProactiveOpportunity, opportunity_id)
+                if row and intent_source_ok is not None and not await intent_source_ok(session, row):
+                    await release_preparing(session, claim=claim)
+                    if row.state == "candidate":
+                        row.state = "rejected"
+                        row.rejected_reason = "原来想提起这件事的来源现在不可用"
+                    continue
                 started = await begin_generation(
                     session, claim=claim, snapshot=snapshot, actor_id=actor_id,
                     target_window_id=window.id, expected_target=selected_target,

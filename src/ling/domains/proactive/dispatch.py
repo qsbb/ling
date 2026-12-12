@@ -911,7 +911,7 @@ async def dispatch_pending(
         row.last_gate_allowed = False
         row.last_gate_reasons = [str(block)]
         row.last_gate_at = now or utcnow()
-        if row.related_memory_id:
+        if row.related_memory_id or row.reason_code == "intent_due":
             row.draft_text = None
         await settle(
             row, state="expired" if row.expires_at <= (now or utcnow()) else "rejected", reason=str(block),
@@ -974,7 +974,9 @@ async def dispatch_pending(
         if not getattr(gate, "allowed", False):
             # 门控没过就留着，不标 rejected——它只是"现在还不是时候"
             # 若已起草私聊消息，以 fail-safe 方式记录一条未发草稿（purge_open 判定失败按 True fail-closed）。
-            if row.draft_text and str(row.visibility or "subject_private") == "subject_private":
+            # Source-bound material must not outlive its original authorization in a local file.
+            if (not row.target_window_id and row.draft_text
+                    and str(row.visibility or "subject_private") == "subject_private"):
                 try:
                     from ling.config import get_settings
                     from ling.domains.proactive.service import record_hesitated_unsent_draft
