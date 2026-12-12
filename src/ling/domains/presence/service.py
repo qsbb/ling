@@ -367,7 +367,14 @@ class PresenceService:
         )
         if row is None:
             return self._view(70, 20, 70)
-        values = self._project(row, now=now or utcnow())
+        return self._projected_view(row, now=now or utcnow())
+
+    async def conversation_snapshot(self) -> PresenceView:
+        """首次生成时并发安全地建立状态，此后只投影，保留上次结算的时钟。"""
+        return self._projected_view(await self._row(), now=utcnow())
+
+    def _projected_view(self, row: PresenceState, *, now: datetime) -> PresenceView:
+        values = self._project(row, now=now)
         return self._view(*(values or (row.energy, row.social_load, row.satiety)))
 
     @staticmethod
