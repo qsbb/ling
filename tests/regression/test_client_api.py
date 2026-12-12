@@ -331,11 +331,22 @@ async def test_api_persona_and_life(capture: Capture) -> None:
     )
     assert timeline["segments"] and timeline["facts"] and timeline["intents"] and timeline["dream"]
 
+    from datetime import UTC, datetime
+
+    from ling.domains.activity.service import ActivityService
+
+    env = capture.env
+    assert (await env.client.get("/v1/activity")).json()["current"] is None
+    async with session_scope() as session:
+        service = ActivityService(session, actor_id=env.settings.actor_id)
+        item = await service.propose(kind="reading", origin="tool_receipt")
+        await service.transition(item.activity_id, "running")
+        await service.observe(item.activity_id, receipt_ref="sample:read", at=datetime.now(UTC), foreground=True)
     activity = await capture.json(
         "activity", opaque_maps=frozenset({".current.checkpoint", ".history[].checkpoint"})
     )
-    assert activity["current"] and activity["history"]
-    env = capture.env
+    assert activity["current"]["activity_id"] == item.activity_id and activity["history"]
+    assert activity["can_manage"]
     async with session_scope() as session:
         await GoalsService(session, actor_id=env.settings.actor_id).create_goal(title="Sample goal")
         session.add(proactive_candidate("opp_wp00", env.subject_id, reason="Sample reason"))

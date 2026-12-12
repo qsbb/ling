@@ -51,21 +51,33 @@ async def rows(client):
 
 
 async def test_actual_sources_collection_and_web_delivery(logged_in: TestEnv):
+    from ling.domains.consent.service import ConsentService
     from ling.domains.goals.service import GoalsService
     from ling.domains.intent.service import IntentService
     from ling.domains.proactive.service import ProactivityService
     from ling.infra.models import Message
+    from ling.kernel.continuity_sharing import share_decision
+    from ling.kernel.intent_handoff import handoff_due
 
     now = datetime.now(UTC)
     subject = logged_in.subject_id
     async with session_scope() as session:
+        session.add(Window(
+            id="accept_source_window", actor_id="actor_ling", persona_id="persona_ling",
+            subject_id=subject, title="验收 Web 会话", channel="web",
+            visibility="subject_private", archived=False, last_message_at=now,
+        ))
+        await session.flush()
+        session.add(Message(id="sample_message", window_id="accept_source_window",
+                            sender_subject_id=subject, role="user", text="刚看完一本书", sequence=1))
+        await ConsentService(session).grant(subject_id=subject, scope="proactive_contact")
         commitment = await GoalsService(session, actor_id="actor_ling").create_commitment(
             subject_id=subject, text="验收到期承诺", due_at=now - timedelta(minutes=1),
             timezone="Asia/Shanghai",
         )
         intent = await IntentService(session, actor_id="actor_ling").propose(
             goal="验收到期意图", kind="reach_out", source_kind="message",
-            source_ref="acceptance_turn", subject_id=subject,
+            source_ref="msg:sample_message", subject_id=subject,
             window_id="accept_source_window", not_before=now - timedelta(minutes=5),
             expires_at=now + timedelta(hours=3),
         )
@@ -73,8 +85,10 @@ async def test_actual_sources_collection_and_web_delivery(logged_in: TestEnv):
         first = await ProactivityService(session, actor_id="actor_ling").collect_candidates(now=now)
     async with session_scope() as session:
         second = await ProactivityService(session, actor_id="actor_ling").collect_candidates(now=now)
-    assert first["created"] == 2
-    assert second["created"] == 0 and second["skipped_duplicate"] == 2
+        await handoff_due(session, actor_id="actor_ling", now=now)
+        await handoff_due(session, actor_id="actor_ling", now=now)
+    assert first["created"] == 1
+    assert second["created"] == 0 and second["skipped_duplicate"] == 1
     async with session_scope() as session:
         stored = list((await session.scalars(select(ProactiveOpportunity))).all())
         by_source = {row.source_event_id: row for row in stored}
@@ -88,11 +102,7 @@ async def test_actual_sources_collection_and_web_delivery(logged_in: TestEnv):
         await ProactivityService(session, actor_id="actor_ling").set_draft(
             intent_id, text="验收 Web 消息正文"
         )
-        session.add(Window(
-            id="accept_source_window", actor_id="actor_ling", persona_id="persona_ling",
-            subject_id=subject, title="验收 Web 会话", channel="web",
-            visibility="subject_private", archived=False, last_message_at=now,
-        ))
+
     initial = await rows(logged_in.client)
     assert initial[commitment_id]["reason_code"] == "commitment_due"
     assert initial[intent_id]["reason_code"] == "intent_due"
@@ -112,6 +122,7 @@ async def test_actual_sources_collection_and_web_delivery(logged_in: TestEnv):
         result = await dispatch_pending(
             session, actor_id="actor_ling", connector=None, config_reader=NoQuietConfig(),
             subject_timezone="Asia/Shanghai", now=now, deliver_to_web=True,
+            review_share=lambda row, moment: share_decision(session, row, now=moment),
         )
     assert result["sent"] == 1
     delivered = await rows(logged_in.client)
@@ -120,7 +131,7 @@ async def test_actual_sources_collection_and_web_delivery(logged_in: TestEnv):
     assert delivered[intent_id]["receipt"] is None
     async with session_scope() as session:
         messages = list((await session.scalars(select(Message).where(
-            Message.window_id == "accept_source_window"
+            Message.window_id == "accept_source_window", Message.role == "actor",
         ))).all())
         assert len(messages) == 1 and messages[0].text == "验收 Web 消息正文"
         message_id = messages[0].id
@@ -128,7 +139,7 @@ async def test_actual_sources_collection_and_web_delivery(logged_in: TestEnv):
         await rows(logged_in.client)
     async with session_scope() as session:
         messages = list((await session.scalars(select(Message).where(
-            Message.window_id == "accept_source_window"
+            Message.window_id == "accept_source_window", Message.role == "actor",
         ))).all())
         assert [message.id for message in messages] == [message_id]
     print("REAL_SOURCE_COLLECTION", first, second, "web_message", message_id)

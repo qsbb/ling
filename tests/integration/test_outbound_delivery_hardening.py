@@ -785,18 +785,19 @@ async def test_platform_message_id_is_recorded_for_context(logged_in: TestEnv) -
     fake = _FakeOneBot()
     _install(logged_in, fake)
     await _bind(logged_in)
+    from ling.infra.platform_messages import ONEBOT_VIEW_SOURCE_SCOPE, PLATFORM_MESSAGE_ID_SCOPE
+
     await _post_with_text(logged_in, "嗯。", "在吗", message_id=779)
 
     async with session_scope() as session:
         user_row = (
             await session.execute(select(Message).where(Message.text == "在吗"))
         ).scalars().first()
-        mapping = (
-            await session.execute(
-                select(IdempotencyKey).where(IdempotencyKey.key == user_row.id)
-            )
-        ).scalar_one_or_none()
-    assert mapping is not None and mapping.result_ref == "779", mapping
+        mappings = dict((await session.execute(
+            select(IdempotencyKey.scope, IdempotencyKey.result_ref).where(IdempotencyKey.key == user_row.id)
+        )).all())
+    assert mappings[PLATFORM_MESSAGE_ID_SCOPE] == "779"
+    assert mappings[ONEBOT_VIEW_SOURCE_SCOPE]
 
 
 # ---------------------------------------------------------------- 回执与操作记录
