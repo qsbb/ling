@@ -481,6 +481,7 @@ async def _ordinary_inbound(app: Any, connector: Any, payload: dict, envelope: A
                 # 与 Web 路径同源：本进程预热过的密钥缓存。入站轮次同样会
                 # 走记忆检索，没有它就只能用环境变量那条腿。
                 secret_reader=getattr(state, "secret_cache", {}).get,
+                private_ticket=_ticket_resume[3] if _ticket_resume else None,
             )
         bridge = InboundBridge(
             session,

@@ -516,6 +516,12 @@ async def handle_memory_extract(payload: dict) -> None:
     turn_id = payload.get("turn_id")
     user_text = str(payload.get("user_text") or "")
     actor_text = str(payload.get("actor_text") or "")
+    needs_receipt = bool(payload.get("read_confirmed_reply"))
+
+    def usable_reply():
+        completed = completed_actor_message()
+        return completed & Message.delivery_confirmed_at.is_not(None) if needs_receipt else completed
+
     # 来源作用域必须跟随产生它的窗口，不能固定写 subject_private：
     # 群里说的话固定写成私聊事实，就是跨受众泄漏（此前实现的问题）。
     source_visibility = str(payload.get("source_visibility") or "subject_private")
@@ -582,6 +588,11 @@ async def handle_memory_extract(payload: dict) -> None:
                 return
             source = matches[0]
             source_ids.append(f"message:{source.id}")
+            if needs_receipt:
+                actor_text = await session.scalar(select(Message.text).where(
+                    Message.turn_id == turn_id, Message.window_id == window_id,
+                    usable_reply(),
+                ).order_by(Message.sequence.desc()).limit(1)) or ""
             from ling.domains.memory.experience import has_forward_preview
 
             # The inbound display preview contains other people's words, not
@@ -614,7 +625,7 @@ async def handle_memory_extract(payload: dict) -> None:
 
         dossier = (
             await organizer.prepare(
-                session, window.actor_id, subject_id, source, completed_reply=completed_actor_message,
+                session, window.actor_id, subject_id, source, completed_reply=usable_reply,
             )
             if source is not None and window is not None and not is_group else None
         )
@@ -645,7 +656,7 @@ async def handle_memory_extract(payload: dict) -> None:
             await organizer.record(
                 session, window.actor_id, subject_id, source, dossier,
                 [c for c in candidates if isinstance(c, DossierPick)], dossier_digest,
-                completed_reply=completed_actor_message,
+                completed_reply=usable_reply,
             )
 
         # The long-term index keeps the user's account of the conversation.
@@ -683,7 +694,7 @@ async def handle_memory_extract(payload: dict) -> None:
 
         if source is not None and not is_group and source_visibility in {"subject_private", "window_private"}:
             replies = list(await session.scalars(select(Message).where(
-                Message.turn_id == turn_id, Message.window_id == window_id, completed_actor_message(),
+                Message.turn_id == turn_id, Message.window_id == window_id, usable_reply(),
             ).limit(2).with_for_update()))
             if len(replies) == 1 and (impression := expressed_impression(replies[0].text)) is not None:
                 reply = replies[0]

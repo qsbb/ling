@@ -63,6 +63,7 @@ from ling.kernel.autonomy import (
 )
 from ling.kernel.decision import DecisionContext, classify_text
 from ling.kernel.onebot_group_pilot import dispatch as pilot_dispatch
+from ling.kernel.private_reply import TicketResume
 from ling.kernel.qq_browse import QQBrowse, mentioned_card_kinds
 from ling.kernel.turn import describe_turn_failure
 from ling.kernel.visibility import group_id_from_window_ref, is_group_window_ref
@@ -274,20 +275,6 @@ class BridgeResult:
 
 
 @dataclass(frozen=True)
-class TicketResume:
-    """私聊待看票据到期后的续跑参数（见 `AttentionTicketRow`）。
-
-    ``message_ids`` 是这一段一起看的消息（按到达顺序，均仍可见、未读），
-    最后一个就是 ``handle(resume_message_id=...)`` 的那条。``note`` 是她看到
-    这些消息时的处境（"刚有空看手机，最早一条是 25 分钟前发的"），只陈述
-    事实、不规定语气——怎么回由人设决定。
-    """
-
-    message_ids: tuple[str, ...]
-    note: str = ""
-
-
-@dataclass(frozen=True)
 class ReplyDelivery:
     parts_sent: int
     parts_total: int
@@ -468,6 +455,7 @@ class InboundBridge:
     ) -> None:
         self._settings = settings
         self._attention_tickets = attention_tickets
+        self._ticket: TicketResume | None = None
         # 票据续跑时这一段一起看的消息（最后一条之外的那些）。投递前的撤回
         # 检查要覆盖它们：对方撤回了其中一条，基于它写的回复也不该再发。
         self._merged_message_ids: tuple[str, ...] = ()
@@ -505,6 +493,7 @@ class InboundBridge:
         # 私聊待看票据到期后的续跑（与语音转写续跑共用 resume_* 两个参数）。
         ticket: TicketResume | None = None,
     ) -> BridgeResult:
+        self._ticket = ticket
         if ticket is not None:
             self._merged_message_ids = tuple(
                 mid for mid in ticket.message_ids if mid != resume_message_id
@@ -1480,6 +1469,8 @@ class InboundBridge:
             qq_browse=browse,
         )
         reply_text = turn_result.text
+        if ticket and ticket.followup_id:
+            return self._interrupted_reply(turn, subject_id)
         if turn_result.silent and not turn_result.timed_out:
             return BridgeResult(
                 accepted=True, reason="她选择不回复", subject_id=subject_id,
@@ -1640,6 +1631,8 @@ class InboundBridge:
             turn_id=turn.id,
             group_max_parts=window.group_reply_max_parts,
         )
+        if ticket and ticket.followup_id:
+            return self._interrupted_reply(turn, subject_id, delivery)
         if reply_text and delivery.parts_sent > 0:
             # 对方真的看见了，这一句才算进客套闭环的判据（看的是双方）。
             record_actor_utterance(window.id, reply_text, actor_id=self._actor_id)
@@ -1724,6 +1717,29 @@ class InboundBridge:
         )
 
     # ------------------------------------------------------------ 内部
+
+    def _interrupted_reply(
+        self, turn: Turn, subject_id: str, delivery: ReplyDelivery | None = None,
+    ) -> BridgeResult:
+        ticket = self._ticket
+        assert ticket is not None and ticket.followup_id
+        sent = delivery.parts_sent if delivery else 0
+        if ticket.confirmed:
+            record_actor_utterance(turn.window_id, ticket.confirmed, actor_id=self._actor_id)
+        emit_event(
+            logger, logging.INFO, event_name="private_reply_interrupted",
+            message="私聊收到补充，停止旧稿", attributes={"turn_id": turn.id, "parts_sent": sent},
+        )
+        return BridgeResult(
+            accepted=True, subject_id=subject_id, window_id=turn.window_id, turn_id=turn.id,
+            reason="已发部分保留，接着看新消息" if sent else "收到补充，和下一条一起看",
+            decision="deferred_attention", handled_as="replied" if sent else "deferred",
+            parts_sent=sent, parts_total=delivery.parts_total if delivery else 0,
+            processing_status="replied" if sent else "waiting",
+            processing_reason="delivery_interrupted" if sent else "ticket_followup",
+            processing_stage="send" if sent else "generation",
+            processing_ticket_id=ticket.followup_id, processing_next_check_at=ticket.followup_due_at,
+        )
 
     async def _note_continuity_input(
         self, window: Window, view: MessageView, envelope: InteractionEnvelope, subject_id: str, text: str,
@@ -2008,6 +2024,8 @@ class InboundBridge:
             turn_id=turn.id,
             group_max_parts=window.group_reply_max_parts,
         )
+        if self._ticket and self._ticket.followup_id:
+            return self._interrupted_reply(turn, subject_id, delivery)
         delivered = delivery.delivered
         reason = describe_delivery(delivery)
         emit_event(
@@ -2706,7 +2724,7 @@ class InboundBridge:
             .where(
                 Message.id.in_(list(self._merged_message_ids)),
                 Message.role == "user",
-                Message.attention_state == "unseen",
+                or_(Message.attention_state == "unseen", Message.handled_as == "deferred"),
             )
             .values(
                 attention_state="seen",
@@ -3231,7 +3249,7 @@ class InboundBridge:
         from ling.ports.channel import OutboundMessage
 
         is_group = is_group_window_ref(envelope.window_ref)
-        async def delivery_allowed() -> bool:
+        async def delivery_allowed(confirmed: str = "") -> bool:
             pilot = pilot_dispatch.get()
             if pilot is not None and not await pilot.valid():
                 return False
@@ -3246,6 +3264,11 @@ class InboundBridge:
                         and current.platform_reference == (pilot.target if pilot else envelope.window_ref)
                     )
                     # 票据续跑：一起看的其余几条也算这一轮的输入，撤回任何一条都中止。
+                    if self._ticket and not is_group and await self._ticket.interrupted(
+                        self._session, window_id=delivery_turn.window_id,
+                        subject_id=subject_id, turn_id=turn_id, confirmed=confirmed,
+                    ):
+                        return False
                     source_match = Message.turn_id == turn_id
                     if self._merged_message_ids:
                         source_match = or_(
@@ -3365,7 +3388,7 @@ class InboundBridge:
             async with gate.lock:
                 # 节奏与令牌桶都在锁内：同一窗口的两个轮次不会交错发送。
                 await gate.pace(first=self.direct_inbound_debug or attempted == 0)
-                if not await delivery_allowed():
+                if not await delivery_allowed("\n".join(parts[:sent]) if self._ticket else ""):
                     break
                 outcome = await service.deliver(
                     connector=self._connector,  # type: ignore[arg-type]
@@ -3498,7 +3521,7 @@ class InboundBridge:
                 gate=gate,
                 plan_id=plan_id if use_plan else None,
                 part_ordinal=len(sendable) + 1 if use_plan else None,
-                delivery_allowed=delivery_allowed,
+                delivery_allowed=lambda: delivery_allowed(text if sent else ""),
                 first=not parts,
                 context=text,
             )

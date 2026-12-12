@@ -88,6 +88,8 @@ REASONS = {
     "delivery_uncertain": "投递结果不确定，未得到完整回执",
     "delivery_not_confirmed": "未能确认投递成功",
     "ticket_burst": "正在等待你说完",
+    "ticket_followup": "收到补充，正在一起看",
+    "delivery_interrupted": "已发部分获确认，收到补充后停止发送剩余内容",
     "ticket_urgent": "已排入立即查看",
     "ticket_busy": "暂时不便查看",
     "ticket_sleeping": "她在睡觉，消息仍在等待",

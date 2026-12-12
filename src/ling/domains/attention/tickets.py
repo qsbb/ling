@@ -22,9 +22,10 @@ from datetime import datetime, timedelta
 
 from sqlalchemy import or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from ling.domains.attention.availability import Availability, glance_delay
-from ling.infra.models import AttentionTicketRow, utcnow
+from ling.infra.models import AttentionTicketRow, Message, utcnow
 
 __all__ = [
     "BURST_QUIET_MS",
@@ -38,6 +39,7 @@ __all__ = [
     "burst_quiet",
     "claim_due",
     "finish",
+    "followup_for",
     "note_inbound",
     "postpone",
     "retry_later",
@@ -260,13 +262,20 @@ async def claim_due(
 ) -> list[ClaimedTicket]:
     """认领到期的票据（含租约已过期的 ``claimed``：处理者崩溃后的恢复）。"""
     moment = now or utcnow()
+    # 同窗下一批可以继续收，但要等在途的生成或分段投递让出窗口。
+    # 过租约先恢复原票据，不能和新消息同时开两轮。
+    running = aliased(AttentionTicketRow)
+    in_flight = select(running.id).where(
+        running.window_id == AttentionTicketRow.window_id,
+        running.state == "claimed",
+    ).exists()
     rows = (
         await session.scalars(
             select(AttentionTicketRow)
             .where(
                 or_(
                     (AttentionTicketRow.state == "pending")
-                    & (AttentionTicketRow.due_at <= moment),
+                    & (AttentionTicketRow.due_at <= moment) & ~in_flight,
                     (AttentionTicketRow.state == "claimed")
                     & (AttentionTicketRow.lease_until <= moment),
                 )
@@ -371,6 +380,35 @@ async def _return_to_pending(
     row.updated_at = now
     await session.flush()
     return other
+
+
+async def followup_for(
+    session: AsyncSession, claim: ClaimedTicket, *, window_id: str, subject_id: str, merge: bool,
+) -> AttentionTicketRow | None:
+    """查看同窗本人仍可见的补充。未外发时将原批一起交给下一轮。"""
+    from ling.domains.conversation.service import visible_to_model
+
+    pending = await session.scalar(select(AttentionTicketRow).where(
+        AttentionTicketRow.window_id == window_id,
+        AttentionTicketRow.subject_id == subject_id,
+        AttentionTicketRow.state == "pending",
+    ).execution_options(populate_existing=True))
+    if pending is None:
+        return None
+    usable = await session.scalar(select(Message.id).where(
+        Message.id.in_(pending.message_ids), Message.window_id == window_id,
+        Message.sender_subject_id == subject_id, Message.role == "user",
+        Message.attention_state == "unseen", Message.retracted_at.is_(None), visible_to_model(),
+    ).limit(1))
+    if not usable:
+        return None
+    if not merge:
+        return pending
+    row = await _owned(session, claim.ticket_id, claim.generation)
+    if row is None or row.window_id != window_id or row.subject_id != subject_id:
+        return None
+    # 沿用下一批的到期时间，连发期间不额外重置等待或失败次数。
+    return await _return_to_pending(session, row, due_at=pending.due_at, now=utcnow())
 
 
 async def postpone_ticket(

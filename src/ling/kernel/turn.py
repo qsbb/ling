@@ -167,6 +167,7 @@ if TYPE_CHECKING:
     from ling.domains.memory.service import MemoryHit
     from ling.infra.coordination import LeaseResult, SpeakLeaseStore
     from ling.kernel.context import CompiledContext
+    from ling.kernel.private_reply import TicketResume
     from ling.kernel.qq_browse import QQBrowse
     from ling.ports.channel import GroupJargonAudience
 
@@ -836,6 +837,7 @@ class TurnCoordinator:
         deliver_gate: Callable[[], Awaitable[bool]] | None = None,
         # Focused QQ uses a private worker queue, then promotes only confirmed parts.
         stage_reply_for_delivery: bool = False,
+        private_ticket: TicketResume | None = None,
         # 默认读取本轮生效配置。显式传值的调用方仍需提供自己的注册表。
         tool_calls_enabled: bool | None = None,
         tool_registry: ToolRegistry | None = None,
@@ -877,6 +879,7 @@ class TurnCoordinator:
         self._speak_lease = speak_lease
         self._secret_reader = secret_reader
         self._deliver_gate = deliver_gate
+        self._private_ticket = private_ticket
         if stage_reply_for_delivery and stream_log is not None:
             raise ValueError("staged replies require a private, non-replayable queue")
         self._stage_reply_for_delivery = stage_reply_for_delivery
@@ -2049,6 +2052,15 @@ class TurnCoordinator:
                             turn_id=turn_id, attempt=attempt, results=tool_ledger.forwarded
                         )
 
+                # 新输入在生成期间到达，先让下一批重新决定。旧草稿不触发延后、语音或记忆提炼。
+                if (self._private_ticket and not (stopped or token.stopped or error)
+                        and await self._private_ticket.interrupted(
+                            session, window_id=window_id, subject_id=subject_id, turn_id=turn_id,
+                        )):
+                    await queue.put(TurnStreamEvent(
+                        event="turn.stopped", data={"turn_id": turn_id, "state": TurnState.stopped.value},
+                    ))
+                    return
                 if worldbook_private and (token.stopped or await worldbook_lore() != lore):
                     delivered = ""
                     stopped = True
@@ -3618,7 +3630,9 @@ class TurnCoordinator:
                         "subject_id": subject_id,
                         "window_id": window_id,
                         "turn_id": turn_id,
-                        "actor_text": delivered,
+                        # 私聊可能在分段投递中被打断，提炼时只读平台确认过的原文。
+                        "actor_text": "" if self._private_ticket else delivered,
+                        **({"read_confirmed_reply": True} if self._private_ticket else {}),
                         "user_text": user_text,
                         "source_visibility": window_row.visibility,
                         "attempt": attempt,
