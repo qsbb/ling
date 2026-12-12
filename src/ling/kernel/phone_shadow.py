@@ -25,7 +25,7 @@ from ling.kernel.autonomy import GROUP_PROFILE, PRIVATE_PROFILE
 from ling.kernel.calendar_lineage import CalendarLineage
 from ling.kernel.visibility import GROUP_VISIBILITY
 from ling.ports.model import ChatMessageIn
-from ling.settings.service import ConfigService
+from ling.settings.service import ConfigService, published_life_policy
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -176,8 +176,8 @@ async def _opportunity(session: AsyncSession, settings: Settings, moment: dateti
     from ling.domains.presence.service import PresenceService
 
     actor = settings.actor_id
-    presence = PresenceService(session, actor_id=actor)
-    live = await presence.view()
+    presence = PresenceService(session, actor_id=actor, policy=await published_life_policy(session))
+    live = await presence.snapshot(now=moment)
     scene = await presence.scene(now=moment)
     phone = await PhoneService(session, actor_id=actor).current()
     if phone.is_watching:

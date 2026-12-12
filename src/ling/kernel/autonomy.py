@@ -56,6 +56,7 @@ from ling.kernel.inbound_aggregator import (  # 零 LLM 社交微守卫：此处
     is_explicit_silence,
     strip_silence_marker,
 )
+from ling.ports.config import LifePolicy
 from ling.ports.model import ChatMessageIn, ModelError
 
 logger = logging.getLogger("ling.kernel.autonomy")
@@ -861,6 +862,7 @@ def make_situation_reader(
     window_id: str,
     subject_id: str | None = None,
     include_activity: bool = False,
+    life_policy: LifePolicy | None = None,
 ):
     """构造处境读取器：精力/倦怠 + 这个窗口的交互负担。
 
@@ -878,7 +880,7 @@ def make_situation_reader(
         load_text = ""
         band = "low"
         try:
-            view = await PresenceService(session, actor_id=actor_id).snapshot()  # type: ignore[arg-type]
+            view = await PresenceService(session, actor_id=actor_id, policy=life_policy).snapshot()  # type: ignore[arg-type]
             availability = view.availability
         except Exception as exc:  # noqa: BLE001 - 状态读不到按未知处理
             logger.info("presence 读取失败: %s", type(exc).__name__)

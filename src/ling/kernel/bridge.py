@@ -3010,6 +3010,7 @@ class InboundBridge:
             # 的熟悉度"是错误归属。
             subject_id=None if is_group else subject_id,
             include_activity=True,
+            life_policy=self._runtime_snapshot.config.life if self._runtime_snapshot else None,
         )
         if attention_note:
             base_reader = situation_reader

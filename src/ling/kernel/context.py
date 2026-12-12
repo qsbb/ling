@@ -1492,6 +1492,7 @@ class ContextCompiler:
                     window_id=window_id,
                     sealed=snapshot.mode.value == "sealed",
                     is_group=bool(getattr(snapshot, "is_group", False)),
+                    life_policy=self._model_config.life if self._model_config else None,
                 ).build()
                 self_view = self_view.for_ordinary_turn()
                 rendered = self_view.render(budget_chars=DEFAULT_BUDGETS["self_state"])

@@ -25,6 +25,7 @@ from ling.domains.conversation.service import ConversationService, MessageView, 
 from ling.infra.models import Message, Window, utcnow
 from ling.kernel.calendar_lineage import CalendarLineage
 from ling.kernel.visibility import is_group_visibility
+from ling.ports.config import LifePolicy
 from ling.ports.model import ChatMessageIn, ModelError
 
 FocusedMode = Literal["off", "shadow", "on"]
@@ -72,6 +73,7 @@ def parse_focused_choice(output: str, candidates: Sequence[MessageView]) -> Focu
 
 def make_focused_readiness(
     *, session: AsyncSession, window: Window, policy, timezone: str | None,
+    life_policy: LifePolicy | None = None,
 ) -> ReadinessCheck:
     from zoneinfo import ZoneInfo
 
@@ -84,8 +86,8 @@ def make_focused_readiness(
             zone = await effective_user_timezone(session, subject_id=window.subject_id, env=timezone)
             if _in_quiet_hours(moment.astimezone(ZoneInfo(zone)).time(), time(*policy.quiet_start), time(*policy.quiet_end)):
                 return FocusedReadiness(False, "quiet_hours", "unknown", "unknown")
-        presence = PresenceService(session, actor_id=window.actor_id)
-        live = await presence.view()
+        presence = PresenceService(session, actor_id=window.actor_id, policy=life_policy)
+        live = await presence.snapshot(now=moment)
         scene = await presence.scene(now=moment)
         if policy.rest_may_skip and (live.availability == "resting" or scene.state in {"focus", "rest"}):
             return FocusedReadiness(False, "actor_unavailable", "unknown", "unknown")

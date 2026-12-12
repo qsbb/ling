@@ -27,6 +27,7 @@ from ling.kernel.calendar_lineage import CalendarLineage
 
 if TYPE_CHECKING:
     from ling.kernel.disclosure import Projection
+    from ling.ports.config import LifePolicy
 
 
 @dataclass(frozen=True)
@@ -87,6 +88,7 @@ class SelfViewBuilder:
         window_id: str,
         sealed: bool = False,
         is_group: bool = False,
+        life_policy: LifePolicy | None = None,
     ) -> None:
         self._session = session
         self._calendar = CalendarLineage(session, actor_id)
@@ -96,6 +98,7 @@ class SelfViewBuilder:
         # sealed 时不注入任何跨窗口自我状态（见 ADR-0004）
         self._sealed = sealed
         self._is_group = is_group
+        self._life_policy = life_policy
 
     async def build(self) -> SelfView:
         view = SelfView()
@@ -118,8 +121,8 @@ class SelfViewBuilder:
             from ling.domains.presence.service import PresenceService
 
             presence = await PresenceService(
-                self._session, actor_id=self._actor_id
-            ).view()
+                self._session, actor_id=self._actor_id, policy=self._life_policy
+            ).snapshot()
         except Exception:  # noqa: BLE001 - 状态读不到不影响对话
             view.dropped.append(("presence", "读取失败"))
             return

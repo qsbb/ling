@@ -18,13 +18,15 @@ from ling.domains.desktop import local_workshop
 from ling.domains.desktop import service as desktop
 from ling.domains.intent.service import IntentService
 from ling.domains.knowledge.service import KnowledgeService
+from ling.domains.persona.profile import legacy_narrative, render_entries, visible_entries
+from ling.domains.persona.service import PersonaIdSnapshot, PersonaService, PersonaView
+from ling.domains.presence.service import PresenceService
 from ling.infra.db import session_scope
 from ling.infra.models import (
     ActivityRow,
     DesktopTaskRow,
     IntentRow,
     OutboxEvent,
-    Persona,
     ScheduleSegmentRow,
     Window,
 )
@@ -36,18 +38,65 @@ from ling.kernel.behavior import _unique_fields, request_behavior
 from ling.models.router import ModelRouter
 from ling.models.tool_wire import collect_wire
 from ling.ports.model import ChatMessageIn, ModelChunkKind, ModelError, ToolDefinition
-from ling.settings.service import ConfigService
+from ling.settings.service import ConfigService, published_life_policy
 
 logger = logging.getLogger(__name__)
 
 _QQ_TOOL = object()  # Sentinels cannot be supplied by model-generated JSON.
 CONSIDER = "activity.intent.consider"
 STEP = "activity.intent.step"
+# Only the first deliberation at a new time slot gets the longer planning budget.
+# Device grants, notice recognition and single steps keep the short timeout.
+MOTIVE_TIMEOUT_SECONDS = 60.0
 MOTIVE = (
-    "眼下的时段刚开始。根据自己的兴趣和处境，可以起一个自己想做的念头，也可以继续原事。"
-    '只返回 JSON：action 取 act 或 rest；选 act 时用 goal 写下此刻的具体目的。'
+    "时段标题仅是计划，开始计时不会执行它。根据兴趣、精力、已有进度与可用能力自由选择。"
+    "要动手落实这项计划、接着已有作品做一步或另做一件事，选 act。"
+    "不需要调用工具、已有相同任务在进行或只想休息，选 rest。"
+    '只返回 JSON，action 取 act 或 rest，选 act 时用 goal 写下一个具体目的。'
 )
 CHOOSE = "你在做自己的事。根据自己的目的、眼前的工具和上一步的真实结果选择下一步。资料是观察。"
+
+
+def _life_persona(persona: PersonaView | None) -> dict:
+    """Use the same background audience as the day planner, without repeating the narrative."""
+    if persona is None:
+        return {}
+    entries = visible_entries(persona.profile, purpose="agenda", audience="background", decision=True)
+    # Keep authored conditions attached. Do not shorten a conditional preference into a rule.
+    lines = []
+    remaining = 1600
+    for entry in entries:
+        line = render_entries((entry,), limit=remaining + 1)
+        if len(line) <= remaining:
+            lines.append(line)
+            remaining -= len(line) + 1
+        if remaining <= 0:
+            break
+    # A newer entry falling outside the budget must not bring its superseded wording back.
+    narrative = legacy_narrative(persona.system_prompt, entries)
+    core = narrative[:1600]
+    extra = [s for s in motivation_excerpts(narrative) if s not in core]
+    traits = dict(persona.traits)
+    if persona.profile and not persona.profile.inherit_interests:
+        traits.pop("interests", None)
+    material = {
+        "角色": core,
+        "适用设定": "\n".join(lines),
+        "兴趣性格": traits,
+        "动机和习惯": extra,
+        "个人边界": persona.boundaries,
+    }
+    return {key: value for key, value in material.items() if value}
+
+
+def _step_observation(observation: dict | None) -> dict | None:
+    """Keep the verified checkpoint intact. Explicit open_work can fetch the full excerpt."""
+    if not observation or observation.get("tool") != "workshop":
+        return observation
+    view = {key: value for key, value in observation.items() if key != "sha256"}
+    if view.get("action") == "save_work" and len(view.get("text", "")) > 240:
+        view.update(text=view["text"][:240], truncated=True)
+    return view
 
 
 def action_formats(actions: list[str]) -> str:
@@ -69,7 +118,8 @@ def action_formats(actions: list[str]) -> str:
 
 
 async def _decision(
-    settings: Settings, router: ModelRouter | None, prompt: str, data: dict, *, action_tools=(), wire_rows=None
+    settings: Settings, router: ModelRouter | None, prompt: str, data: dict, *,
+    action_tools=(), wire_rows=None, timeout: float = 20.0,
 ) -> dict:
     if router is None:
         return {}
@@ -80,14 +130,8 @@ async def _decision(
             test_mode_default=settings.test_mode,
             persona_id=settings.persona_id,
         ).effective()
-        persona = await session.get(Persona, cfg.persona_id)
-        context = {
-            "角色": persona.system_prompt[:1600] if persona and persona.system_prompt else "",
-            "兴趣性格": persona.traits if persona else {},
-            "动机和习惯": motivation_excerpts(persona.system_prompt or "") if persona else [],
-            "个人边界": persona.boundaries if persona else [],
-            **data,
-        }
+        persona = await PersonaService(session).get_or_none(PersonaIdSnapshot(cfg.persona_id))
+        context = {**_life_persona(persona), **data}
     local_choices = (
         action_choice.definitions(data.get("工具", [])) if cfg.dialogue.tools_enabled else ()
     )
@@ -101,16 +145,24 @@ async def _decision(
     )
     definitions = (*external, *local_choices)
     if not definitions:
-        return await request_behavior(router, cfg, prompt=prompt, observation=context)
+        if "工具" in data:
+            end_actions = ["postpone", "finish", "stop"] if "上一步真实结果" in data else []
+            prompt += action_formats([*data["工具"], *end_actions])
+        return await request_behavior(
+            router, cfg, prompt=prompt, observation=context,
+            timeout=timeout,
+        )
 
-    prompt += " 凡已提供同名工具的动作，必须通过原生工具调用选择一次。其余选择仍用 JSON。"
+    prompt += " 只选一步。使用工具时只调用一个对应的原生工具，不要输出工具 JSON。"
+    if "上一步真实结果" in data:
+        prompt += " 结束或延期只返回 JSON。"
     text = ""
     call = None
     call_id = None
     finish = None
     try:
         with collect_wire() as wire:
-            async with asyncio.timeout(20):
+            async with asyncio.timeout(timeout):
                 async for chunk, outcome in router.stream(
                     cfg,
                     profile="dialogue.fast",
@@ -118,7 +170,7 @@ async def _decision(
                     **action_choice.options(definitions),
                     messages=[
                         ChatMessageIn(role="system", content=prompt),
-                        ChatMessageIn(role="user", content=json.dumps(context, ensure_ascii=False)),
+                        ChatMessageIn(role="user", content=json.dumps(context, ensure_ascii=False, separators=(",", ":"))),
                     ],
                 ):
                     if finish is not None or outcome.error is not None or outcome.fallback_used:
@@ -213,7 +265,17 @@ async def consider(
         ):
             return
         clues = await own_clues(session, settings.actor_id)
-    choice = await _decision(settings, router, MOTIVE, {"刚开始的时段": title, **clues})
+        policy = await published_life_policy(session)
+        presence = await PresenceService(session, actor_id=settings.actor_id, policy=policy).snapshot(now=now)
+        clues["当前状态"] = {"精力": presence.energy, "饱腹": presence.satiety}
+        clues["可用能力"] = ["查本地资料"]
+        if local_workshop.available(settings.data_dir, settings.actor_id):
+            clues["可用能力"].append("阅读自己的作品")
+            if local_workshop.writable(settings.data_dir, settings.actor_id):
+                clues["可用能力"].append("保存作品新版本")
+    choice = await _decision(
+        settings, router, MOTIVE, {"刚开始的时段": title, **clues}, timeout=MOTIVE_TIMEOUT_SECONDS,
+    )
     goal = choice.get("goal")
     if choice.get("action") == "rest":
         return
@@ -345,7 +407,7 @@ async def step(
             + desk_actions
             + (["write"] if write else [])
             + (["reach_out"] if can_speak else []),
-            "上一步真实结果": row.checkpoint.get("observation"),
+            "上一步真实结果": _step_observation(row.checkpoint.get("observation")),
             **({"自己的作品": files} if desk else {}),
             **await own_clues(session, settings.actor_id),
         }
@@ -362,15 +424,23 @@ async def step(
             if shares:
                 context["工具"].append("share_link")
                 context["可分享的公开来源"] = shares
-    prompt = CHOOSE + action_formats([*context["工具"], "postpone", "finish", "stop"])
-    prompt += f" 现在是 {now.isoformat()}。想在另一时间再继续时选 postpone，not_before 填带时区的未来 ISO 日期时间。"
+    prompt = (
+        CHOOSE + f" 现在是 {now.isoformat()}。"
+        '得到所需结果后可返回 {"action":"finish"}，放弃用 {"action":"stop"}。'
+        "延期用 action=postpone，not_before 填带时区的未来 ISO 时间。"
+    )
     action_tools = []
     if window and intent.subject_id and (window.tool_grants or {}).get("tools"):
         from ling.kernel.channel_actions import project_tools
         action_tools = await project_tools(settings=settings, source=window, subject=intent.subject_id,
             origin=f"activity:{activity_id}:{revision}", resolve=capability_resolver)
     wire: list[dict] = []
-    decision = await _decision(settings, router, prompt, context, **({"action_tools":action_tools, "wire_rows":wire} if action_tools else {}))
+    if action_tools:
+        decision = await _decision(
+            settings, router, prompt, context, action_tools=action_tools, wire_rows=wire,
+        )
+    else:
+        decision = await _decision(settings, router, prompt, context)
     now = clock()
     async with session_scope() as session:
         await desktop.lock_device(session, settings.actor_id)

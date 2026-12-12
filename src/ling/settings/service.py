@@ -1664,6 +1664,17 @@ async def published_group_reply_delivery_enabled(session: AsyncSession) -> bool:
     return _dialogue_policy(dialogue).group_reply_delivery_enabled
 
 
+async def published_life_policy(session: AsyncSession) -> LifePolicy:
+    """Read the published life settings when no full turn snapshot is available."""
+    payload = await session.scalar(
+        select(ConfigRevision.payload["life"])
+        .where(ConfigRevision.state == "published")
+        .order_by(ConfigRevision.revision.desc())
+        .limit(1)
+    )
+    return _life_policy(payload)
+
+
 async def published_memory_policy(session: AsyncSession) -> MemoryPolicy:
     """已发布修订里的 ``memory`` 段（没有已发布修订 → 代码默认值）。
 

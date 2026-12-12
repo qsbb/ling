@@ -2868,7 +2868,7 @@ def build_outline_prompt(
             not_before_local=local_hhmm(not_before, timezone),
             kinds=", ".join(sorted(MODEL_KINDS)),
             places=[item["id"] for item in places] or "[]",
-            snapshot=json.dumps(snapshot, ensure_ascii=False, indent=2),
+            snapshot=json.dumps(snapshot, ensure_ascii=False),
         )
 
     prompt = render(intent_zone, zone)

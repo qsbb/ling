@@ -184,6 +184,7 @@ async def _choose_by_autonomy(
         make_situation_reader,
         scenario_key_for,
     )
+    from ling.settings.window_policy import FixedConfigReader
 
     return await AutonomyTurnService(
         router=getattr(request.app.state, "router", None),
@@ -194,6 +195,7 @@ async def _choose_by_autonomy(
             window_id=window_id,
             subject_id=subject_id,
             include_activity=True,
+            life_policy=config.config.life if isinstance(config, FixedConfigReader) else None,
         ),
         persona_reader=make_persona_reader(
             config_session,

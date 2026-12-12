@@ -4141,7 +4141,7 @@ async def handle_attention_tick(payload: dict) -> None:
             if mode != "off" and snapshot is not None and window is not None:
                 readiness = make_focused_readiness(
                     session=session, window=window, policy=snapshot.config.dialogue,
-                    timezone=settings.user_timezone,
+                    timezone=settings.user_timezone, life_policy=snapshot.config.life,
                 )
                 selection = make_focused_chooser(
                     session=session, window_id=window_id, router=router, config=snapshot.config,
@@ -4745,9 +4745,10 @@ async def _advance_timeline_boundaries(
         PresenceService,
     )
     from ling.kernel.desktop_activity import offer_activity
+    from ling.settings.service import published_life_policy
 
     activity = ActivityService(session, actor_id=actor_id)
-    presence = PresenceService(session, actor_id=actor_id)
+    presence = PresenceService(session, actor_id=actor_id, policy=await published_life_policy(session))
     view = await boundary_view(session, actor_id=actor_id, now=now)
     await offer_activity(session, actor_id=actor_id, view=view, now=now)
     actions: list[str] = []
@@ -4804,6 +4805,10 @@ async def _advance_timeline_boundaries(
         if started.created:
             from ling.kernel.independent_activity import offer
 
+            # Only reading snapshots during a quiet week keeps projecting from the
+            # same high-energy row, so a later recovery never has a low starting point.
+            # Settle once on the actual transition, not on every read or repeated tick.
+            await presence.settle(now=now)
             await offer(session, actor=actor_id, activity_id=started.activity.activity_id, now=now)
         if started.action == "existing":
             progressed = await activity.advance_simulation(segment.segment_id, now=now, active=True)

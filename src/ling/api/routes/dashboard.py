@@ -84,6 +84,7 @@ from ling.domains.phone.service import PhoneService, schedule_dependency
 from ling.domains.presence.service import PresenceService
 from ling.domains.proactive.service import ProactivityService
 from ling.domains.relationship.service import RelationshipService
+from ling.settings.service import published_life_policy
 from ling.settings.user_preferences import owner_subject_id
 
 logger = logging.getLogger("ling.api.dashboard")
@@ -364,8 +365,8 @@ async def get_dashboard(
 
         不暴露原始数值的判断方式给前端各自解读——那会出现每处一套阈值。
         """
-        service = PresenceService(session, actor_id=actor_id)
-        view = await service.view()
+        service = PresenceService(session, actor_id=actor_id, policy=await published_life_policy(session))
+        view = await service.snapshot()
         # 场景（她此刻在做什么）是有有效期的：过期就是**不知道**，不是"还在做"。
         # 这里用 presence 域的默认回退（`unknown`），并把"这次是不是回退"标出来，
         # 免得前端把 unknown 读成"她闲着"。见 `domains/fallback.py`。

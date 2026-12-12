@@ -298,7 +298,7 @@ async def _policy(db: AsyncSession, app: Any, live: Fresh):
         persona = await make_persona_reader(
             db, persona_id=persona_id, scenario="group_mentioned", decision=False, limit=2400,
         )()
-    presence = await PresenceService(db, actor_id=live.receiver.actor_id).view()
+    presence = await PresenceService(db, actor_id=live.receiver.actor_id, policy=cfg.life).snapshot()
     return resolved.apply_dialogue(cfg), persona, decision_persona, Situation(availability=presence.availability)
 
 

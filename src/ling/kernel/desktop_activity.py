@@ -14,7 +14,7 @@ from ling.domains.intent.service import IntentService
 from ling.infra.db import session_scope
 from ling.infra.models import OutboxEvent
 from ling.kernel.activity_focus import own_clues
-from ling.kernel.independent_activity import CONSIDER, _decision, action_formats, search_observation
+from ling.kernel.independent_activity import CONSIDER, _decision, search_observation
 from ling.models.router import ModelRouter
 
 AUTONOMY_TOPIC = CONSIDER
@@ -74,7 +74,7 @@ async def decide_activity(
                         "write": "在这台电脑写入已授权的笔记"}
         data = {"当前时段": leaf.title if leaf else "无当前时段", "工具": operations,
                 "能力说明": {key: descriptions[key] for key in operations}, **await own_clues(session, actor)}
-    decision = await _decision(settings, router, _PROMPT + action_formats(operations), data)
+    decision = await _decision(settings, router, _PROMPT, data)
     async with session_scope() as session:
         fetched = await snapshot(session)
         if fetched is None:
