@@ -342,7 +342,11 @@ class PresenceService:
 
     async def snapshot(self, *, now: datetime | None = None) -> PresenceView:
         """按当前时间读取，不初始化、不结算写库。收消息时不能再等生成方的状态锁。"""
-        row = await self._session.get(PresenceState, self._actor_id)
+        # 同一个会话可能已缓存旧状态。重新读已提交的值，避免误用上一次决定时的精力。
+        row = await self._session.scalar(
+            select(PresenceState).where(PresenceState.actor_id == self._actor_id)
+            .execution_options(populate_existing=True)
+        )
         if row is None:
             return self._view(70, 20, 70)
         values = self._project(row, now=now or utcnow())

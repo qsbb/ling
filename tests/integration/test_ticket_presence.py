@@ -39,3 +39,20 @@ async def test_snapshot_projects_the_same_decay_without_writing(logged_in: TestE
         assert view.energy > before[0] and view.social_load < before[1] and view.satiety < before[2]
         assert view == await presence.view(now=now)
         assert row.revision == before[-1] + 1
+
+
+async def test_snapshot_sees_committed_changes_without_initializing_an_actor(logged_in: TestEnv) -> None:
+    actor = "new-presence"
+    async with session_scope() as session:
+        view = await PresenceService(session, actor_id=actor).snapshot()
+        assert view.energy == 70
+        assert await session.get(PresenceState, actor) is None
+    async with session_scope() as seed:
+        await PresenceService(seed, actor_id=actor).settle()
+    async with session_scope() as reader:
+        cached = await reader.get(PresenceState, actor)
+        assert cached.energy == 70
+        async with session_scope() as writer:
+            row = await writer.get(PresenceState, actor)
+            row.energy = 10
+        assert (await PresenceService(reader, actor_id=actor).snapshot()).energy == 10
