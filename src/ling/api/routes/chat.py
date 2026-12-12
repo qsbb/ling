@@ -84,6 +84,24 @@ class SendTurnBody(BaseModel):
         return self
 
 
+async def _replay_recall(
+    conversation: ConversationDep, *, window_id: str, turn_id: str, attempt: int,
+) -> dict:
+    """只读该窗口、该次生成已经记录的回执，不重新解释任何消息文本。"""
+    from sqlalchemy import select
+
+    from ling.infra.models import ActorEvent
+
+    payload = await conversation.session.scalar(
+        select(ActorEvent.payload).where(
+            ActorEvent.type == "turn.completed", ActorEvent.window_id == window_id,
+            ActorEvent.causation_id == turn_id, ActorEvent.payload["attempt"].as_integer() == attempt,
+        ).order_by(ActorEvent.occurred_at.desc()).limit(1)
+    )
+    result = (payload or {}).get("recall_result")
+    return {"decision": "recall", "recall_result": result} if isinstance(result, dict) else {}
+
+
 def _sse(event: str, data: dict) -> bytes:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n".encode()
 
@@ -944,6 +962,9 @@ async def send_transcribed_turn(
         if actor_message is None and actor_msg is not None:
             actor_message = conversation._to_view(actor_msg)
         replay_test_mode = None if snapshot_record is None else snapshot_record.test_mode
+        recall_info = await _replay_recall(
+            conversation, window_id=window.id, turn_id=existing.id, attempt=attempt,
+        ) if actor_msg is None and view.state is TurnState.completed else {}
 
         async def replay() -> AsyncIterator[bytes]:
             yield _sse(
@@ -967,6 +988,7 @@ async def send_transcribed_turn(
                             if actor_message is not None else None
                         ),
                         "replayed": True,
+                        **recall_info,
                     },
                 )
             elif view.state in {TurnState.pending, TurnState.streaming, TurnState.stopping}:
@@ -1365,6 +1387,9 @@ async def resume_turn(
         .order_by(Message.sequence.desc())
         .limit(1)
     )
+    recall_info = await _replay_recall(
+        conversation, window_id=turn.window_id, turn_id=turn_id, attempt=effective_attempt,
+    ) if actor_message is None and turn.state == "completed" else {}
     voice_reply = actor_message is not None and actor_message.output_modality == "voice"
 
     stream_log = getattr(request.app.state, "stream_log", None)
@@ -1412,7 +1437,7 @@ async def resume_turn(
         if turn.state in {"failed", "stopped", "completed"}:
             yield _sse(
                 "turn.finished",
-                {"turn_id": turn_id, "state": turn.state, "attempt": effective_attempt},
+                {"turn_id": turn_id, "state": turn.state, "attempt": effective_attempt, **recall_info},
             )
 
     return StreamingResponse(replay(), media_type="text/event-stream", headers=SSE_HEADERS)

@@ -530,6 +530,30 @@ async def test_open_a_second_authorized_result_from_the_web_turn(logged_in, endp
         assert not last.get("data")
 
 
+async def test_required_search_precedes_optional_behavior_with_recallable_history(logged_in, endpoint):
+    logged_in.app.state.settings = replace(
+        logged_in.app.state.settings, brave_search_api_key="fixture-search-key",
+    )
+    await _bind_model(logged_in, enabled=True)
+    session = await logged_in.client.post("/v1/sessions", json={"title": "搜索与行为"})
+    wid = session.json()["session_id"]
+    endpoint.script = [
+        ({"content": "十点见。"}, "stop"), ({"content": "未调用搜索。"}, "stop"),
+        ({"content": '{"action":"continue"}'}, "stop"), ({"content": "九点见。"}, "stop"),
+    ]
+    for key, text in (("seed", "什么时候见面？"), ("explicit", "/search 公开资料"), ("talk", "我记得是九点吧？")):
+        response = await logged_in.client.post(
+            f"/v1/sessions/{wid}/turns", json={"client_turn_id": key, "text": text},
+        )
+        events = await read_sse(response)
+        assert events[-1][0] == "turn.completed"
+    seed, required, behavior, reply = endpoint.requests
+    assert [req["tool_choice"] for req in (seed, required, reply)] == ["auto", "required", "auto"]
+    assert [tool["function"]["name"] for tool in required["tools"]] == ["web_search"]
+    assert "tools" not in behavior
+    assert "十点见。" in json.loads(behavior["messages"][-1]["content"])["candidates"].values()
+
+
 @pytest.mark.parametrize("text", ["/search 公开资料", "请帮我搜一下「公开资料」"])
 @pytest.mark.parametrize("enabled", [False, True], ids=["switch-off", "provider-ignored-tools"])
 async def test_explicit_search_never_claims_it_ran_without_a_call(

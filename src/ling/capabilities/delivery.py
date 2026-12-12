@@ -135,7 +135,7 @@ class DeliveryService:
         await self._session.flush()
         return row
 
-    async def _instance_available(self, connector: ChannelConnector) -> bool:
+    async def instance_available(self, connector: ChannelConnector) -> bool:
         """把实例停用提交与在途投递按同一个事务锁排序。"""
         if getattr(connector, "_ling_runtime_active", True) is False:
             return False
@@ -186,7 +186,7 @@ class DeliveryService:
         plan_id: str | None = None,
         part_ordinal: int | None = None,
     ) -> DeliveryOutcome:
-        if not await self._instance_available(connector):
+        if not await self.instance_available(connector):
             return await self._unsupported(message, actor_id, subject_id, "这个连接器实例已停止或配置已更新")
         caps = connector.capabilities()
         if not caps.enabled:

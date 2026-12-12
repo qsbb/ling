@@ -682,6 +682,21 @@ class GroupAttentionScheduler:
         await self._session.flush()
         return replace(result, decision=confirmed)
 
+    async def mark_self_recall(self, result: PollResult, *, reason: str) -> PollResult:
+        """她选择撤回，未另发文字。不要记成已回复或触发投递失败处理。"""
+        if result.target_message_id:
+            await ConversationService(self._session, actor_id=self._actor_id).mark_handled(
+                result.target_message_id, handled_as="recall", handled_reason=reason,
+            )
+        if result.poll_log_id:
+            from ling.infra.models import AttentionPollLogRow
+
+            row = await self._session.get(AttentionPollLogRow, result.poll_log_id)
+            if row is not None:
+                row.decision, row.reason = "recall", reason
+        await self._session.flush()
+        return replace(result, decision="recall", reason=reason)
+
     async def mark_reply_failed(self, result: PollResult, *, reason: str) -> PollResult:
         """决定回应、但**没发出去**：把记录改成如实的结果。
 

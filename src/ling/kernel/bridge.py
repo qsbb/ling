@@ -349,6 +349,7 @@ class TurnResult:
     deferred_due_at: datetime | None = None
     deferred_id: str | None = None
     silent: bool = False
+    recall_result: dict[str, str | None] | None = None
     actions: list[LightInteractionAction] = field(default_factory=list)
     reply_target: ReplyTarget | None = None
 
@@ -1505,6 +1506,15 @@ class InboundBridge:
         reply_text = turn_result.text
         if ticket and ticket.followup_id:
             return self._interrupted_reply(turn, subject_id)
+        if turn_result.recall_result and not turn_result.timed_out:
+            recall = turn_result.recall_result
+            return BridgeResult(
+                accepted=True, reason=recall.get("note") or "本轮选择撤回",
+                subject_id=subject_id, window_id=window.id, turn_id=turn.id, decision="recall",
+                media_evidence_ids=media_ids, media_note=media_note, handled_as="recall",
+                processing_status="ignored", processing_reason=f"self_recall_{recall['state']}",
+                processing_hard_rule=False,
+            )
         if turn_result.silent and not turn_result.timed_out:
             return BridgeResult(
                 accepted=True, reason="她选择不回复", subject_id=subject_id,
@@ -3141,6 +3151,9 @@ class InboundBridge:
             # 这一轮所在渠道的能力声明，决定提示词能列哪些动作
             # （`[poke:…]` 只有真的能拍的渠道才该出现）。
             channel_capabilities=self._current_capabilities(),
+            **({"recall_connector": self._connector} if (
+                pilot_dispatch.get() is None and callable(getattr(self._connector, "recall", None))
+            ) else {}),
             # 记忆要记下"是哪个号说的"，合并后才能无损拆分
             source_account=source_account,
             # 「当前这句是谁说的」——群里用它给最后一行署名（群名片优先）
@@ -3171,6 +3184,7 @@ class InboundBridge:
         deferred_due_at: datetime | None = None
         deferred_id: str | None = None
         silent = False
+        recall_result = None
         while True:
             try:
                 event = await asyncio.wait_for(
@@ -3208,6 +3222,8 @@ class InboundBridge:
                 continue
             if name in {"turn.completed", "turn.stopped", "turn.failed"}:
                 silent = data.get("decision") == "silence"
+                if name == "turn.completed" and data.get("decision") == "recall":
+                    recall_result = data.get("recall_result")
                 state = str(data.get("state") or name)
                 message = data.get("message") or {}
                 reply_text = str(message.get("text") or "")
@@ -3255,6 +3271,7 @@ class InboundBridge:
         return TurnResult(
             text=cleaned,
             silent=silent,
+            recall_result=recall_result,
             state="timeout" if timed_out else state,
             expression=expression,
             error=error,

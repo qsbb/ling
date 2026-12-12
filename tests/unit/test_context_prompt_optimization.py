@@ -15,11 +15,16 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from ling.contracts.v1 import CapabilityDescriptor, ContextContribution, Origin, Visibility
+from ling.contracts.v1 import (
+    CapabilityDescriptor,
+    ContextContribution,
+    Origin,
+    TurnState,
+    Visibility,
+)
 from ling.domains.affect.service import AffectService
 from ling.domains.awareness.service import IsolationMode
-from ling.domains.conversation import recall as conversation_recall
-from ling.domains.conversation.service import ConversationService, ReplyReference
+from ling.domains.conversation.service import ConversationService, MessageView, ReplyReference
 from ling.domains.knowledge.service import KnowledgeService, KnowledgeView
 from ling.domains.memory import purge
 from ling.domains.memory.core import CoreMemoryService
@@ -39,6 +44,7 @@ from ling.kernel import turn as turn_module
 from ling.kernel.audience import AudienceSnapshot
 from ling.kernel.context import CompiledContext, ContextCompiler
 from ling.kernel.handoff import HandoffService
+from ling.kernel.self_recall import RecallOffer, SelfMessage
 from ling.kernel.self_view import SelfFragment, SelfView, SelfViewBuilder
 from ling.models.router import ModelRouter
 from ling.ops.turn_telemetry import TURN_TELEMETRY_FILENAME, TurnTelemetryStore
@@ -67,7 +73,7 @@ class ContextInputs:
     clock: datetime = NOW
     evidence: str = "上周参观了航海展"
     core: str = CORE_MEMORY
-    recall_refs: tuple[tuple[str, str], ...] = ()
+    recall: bool = False
 
     async def compile(
         self, text=QUERY, *, reply_reference=None, **compiler_options
@@ -77,7 +83,8 @@ class ContextInputs:
             data_dir=self.data_dir,
             **compiler_options,
         ).compile(
-            subject_id=SUBJECT, window_id=WINDOW, user_text=text, reply_reference=reply_reference
+            subject_id=SUBJECT, window_id=WINDOW, user_text=text, reply_reference=reply_reference,
+            allow_self_recall=self.recall,
         )
 
     def save_living_state(self, *, battery: float, phrases: list[str] | None = None) -> None:
@@ -135,8 +142,20 @@ def inputs(tmp_path, monkeypatch):
     async def read_core(*args, **kwargs):
         return data.core
 
-    async def read_recall_refs(*args, **kwargs):
-        return data.recall_refs
+    async def offer(session, *, ids, **kwargs):
+        assert ids == ["actor-message"]
+        return RecallOffer(
+            "7K4P", WINDOW, ACTOR, "web", None, None,
+            {"r1": SelfMessage("actor-message", "turn-a", NOW, None, "我在这里。")}, None,
+        )
+
+    async def read_history(*args, **kwargs):
+        if not data.recall:
+            return []
+        return [MessageView(
+            "actor-message", "turn-a", "actor", "我在这里。", TurnState.completed,
+            datetime.now(UTC), 1, Origin.model_inference, None, None,
+        )]
 
     async def read_evidence(*args, **kwargs):
         return RecallResult(
@@ -159,10 +178,10 @@ def inputs(tmp_path, monkeypatch):
     monkeypatch.setattr(AudienceSnapshot, "freeze", staticmethod(freeze))
     monkeypatch.setattr(env_facts, "collect", collect)
     monkeypatch.setattr(CoreMemoryService, "render", read_core)
-    monkeypatch.setattr(conversation_recall, "recallable_refs", read_recall_refs)
+    monkeypatch.setattr(context_module, "offer_recall", offer)
     monkeypatch.setattr(ConversationService, "get_window_for_turn", AsyncMock(return_value=window))
     monkeypatch.setattr(ConversationService, "read_window_context", AsyncMock(return_value=None))
-    monkeypatch.setattr(ConversationService, "messages_for_prompt", AsyncMock(return_value=[]))
+    monkeypatch.setattr(ConversationService, "messages_for_prompt", read_history)
     monkeypatch.setattr(MemoryService, "recall", read_evidence)
     monkeypatch.setattr(MemoryService, "recall_plans", AsyncMock(return_value=[]))
     monkeypatch.setattr(MemoryService, "mark_recalled", AsyncMock())
@@ -236,7 +255,7 @@ async def test_ph_c1_static_prefix_survives_changing_world_state_evidence_and_re
     first = await inputs.compile(channel_capabilities=caps)
     inputs.clock += timedelta(minutes=1)
     inputs.evidence = "上周参观了印刷展"
-    inputs.recall_refs = (("actor-message", "recall-fixture"),)
+    inputs.recall = True
     inputs.session.scalar.return_value = "quote-fixture"
     inputs.save_living_state(battery=0.8, phrases=["顺路看一眼窗外"])
     second = await inputs.compile(channel_capabilities=caps)
@@ -256,7 +275,12 @@ async def test_ph_c1_static_prefix_survives_changing_world_state_evidence_and_re
     for phrase in ("10:00", "先看一眼远处", "航海展"):
         assert phrase in first_dynamic
         assert phrase not in second_dynamic
-    for phrase in ("10:01", "顺路看一眼窗外", "印刷展", "recall-fixture", "[quote:"):
+    assert "<<动作 " not in first_dynamic
+    assert first.recall_offer is None and second.recall_offer.code == "7K4P"
+    assert second.recall_offer.targets["r1"].text == "我在这里。"
+    assert "我在这里。" in [m.content for m in second.messages if m.role == "assistant"]
+    assert all("7K4P" not in m.content and "[recall:" not in m.content for m in second.messages)
+    for phrase in ("10:01", "顺路看一眼窗外", "印刷展", "本轮没有执行撤回", "[quote:"):
         assert phrase in second_dynamic
         assert phrase not in second_static
 

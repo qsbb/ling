@@ -70,7 +70,7 @@ class ToolSpec:
     # - ``shell.readonly`` 是 read_only 且 idempotent，但它能读整机状态
     #   （``whoami`` / ``uptime`` / ``date``），把它交给模型等于开一条
     #   "模型可以问宿主环境"的路，必须单独评审；
-    # - ``message.recall`` 是不可逆动作，模型只能**提议**，执行要用户确认，
+    # - 手动工具 ``message.recall`` 的执行需要用户确认，
     #   它走的是另一条（确认）回路，不是这个开关。
     #
     # 默认 ``False`` = 失败关闭：新加的工具不会因为"忘了声明"而自动对模型开放。
@@ -360,18 +360,10 @@ async def _recall_tool(args: dict[str, Any]) -> str:
     它**不自己判**归属/已送达/时间窗/频次/对象，而是直接调
     :func:`ling.domains.conversation.recall.resolve_recall_target` +
     :func:`perform_recall` —— 也就是 ``POST /v1/sessions/{id}/messages/{mid}/recall``
-    背后那套五道闸。判据只有一份，手端点与模型提议点走同一条。抄一份过来
-    迟早会走散（而"模型那条路判松了"正是最难发现的那种错）。
+    背后的同一套检查。注册表仅在用户确认手动操作或旧提议时允许调用。
+    自主撤回在对话内核处理，不传 ``confirmed=True`` 给工具。
 
-    ## 为什么它默认根本不会被调用
-
-    ``ToolSpec.requires_confirmation=True``：``ToolRegistry.call(confirmed=False)``
-    在**进这个函数之前**就返回 ``needs_confirmation`` 了。模型只能提议，
-    执行要用户确认。这条防线在注册表里，不靠 handler 自觉。
-
-    ## 参数
-
-    ``message_id``（必需）：本地消息 id，由调用方把标记短号解析好再传进来。
+    ``message_id``（必需）：服务端解析并绑定到会话的本地消息 id。
     ``window_id``（必需）：会话 id —— 撤回必须限定在某个窗口内，
     不接受"随便哪条她说的"（那会跨会话撤）。
     ``connector``（必需，非 JSON）：连接器实例。由调用方注入，**不从参数里读**：
@@ -544,17 +536,8 @@ def build_default_registry(
 ) -> ToolRegistry:
     """默认工具集：只读/诊断 + 撤回（不可逆，需确认）。
 
-    ## 撤回为什么要进默认集
-
-    用户拍板「撤回消息只做注册工具开放给 llm」。它**必须**进默认集，否则
-    ``/v1/tools`` 里看不到它、模型侧也就没有可提议的动作。
-
-    但它和只读工具不是一类东西，所以：
-    - ``risk=irreversible``：撤回在平台上不可撤销（撤了就是撤了）；
-    - ``requires_confirmation=True``：**这是模型不能直接执行的唯一原因**，
-      见 `ToolRegistry.call` —— ``confirmed=False`` 时它连 handler 都不进；
-    - ``reversible=False`` / ``idempotent=True``：重复撤同一条是幂等的
-      （第二次会因为 ``recalled_at`` 非空被拒），但撤了不能反悔。
+    ``message.recall`` 用于手动操作和历史提议，要求用户确认，不开放原生模型调用。
+    对话中的自主撤回只接受本轮绑定的短号，不能用模型提供的本地消息 ID 调用这里。
 
     ``include_recall=False`` 是给"明确不要这个能力"的部署留的开关；默认开。
     """
@@ -783,7 +766,7 @@ def build_default_registry(
                 tool_id=RECALL_TOOL_ID,
                 version="1.0.0",
                 description=(
-                    "撤回她自己发出去的一条消息。不可逆，必须由用户确认后才执行；"
+                    "手动撤回她自己发出去的一条消息。此工具由用户确认后执行。"
                     "只在她自己的发言、有真实送达回执、且在平台撤回时间窗内时可用"
                 ),
                 risk=ToolRisk.irreversible,
@@ -797,7 +780,7 @@ def build_default_registry(
                     "properties": {
                         "message_id": {
                             "type": "string",
-                            "description": "要撤回的那条消息的 id（上下文里 [recall:…] 标记给的那个）",
+                            "description": "当前窗口中待撤回的本地消息 ID，不能传模型使用的临时短号",
                         },
                         "reason": {
                             "type": "string",

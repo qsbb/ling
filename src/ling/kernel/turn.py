@@ -74,12 +74,7 @@ from ling.contracts.v1 import (
     new_id,
 )
 from ling.domains.awareness.service import AwarenessService, IsolationMode
-from ling.domains.conversation.recall import (
-    finalize_recall_text,
-    parse_recall_markers,
-    recallable_refs,
-    resolve_recall_ref,
-)
+from ling.domains.conversation.recall import finalize_recall_text
 from ling.domains.conversation.service import ConversationService, MessageView, ReplyReference
 from ling.domains.deferred.markers import (
     DeferIntent,
@@ -140,13 +135,14 @@ from ling.kernel.memory_tools import (
     recall_shared_arrangement,
 )
 from ling.kernel.outbound_hygiene import repair_orphan_tool_calls
+from ling.kernel.self_recall import choose_recall, execute_recall, rejected
 from ling.kernel.stream_log import StreamLog
 from ling.kernel.tool_view import EMERGENCY_STOP_FILENAME, EmergencyStopRegistry, compile_tool_view
 from ling.kernel.visibility import is_group_visibility
 from ling.logging_setup import emit_event
 from ling.models.router import ModelRouter, StreamOutcome
 from ling.ops.turn_telemetry import TURN_TELEMETRY_FILENAME, TurnTelemetryStore
-from ling.ports.channel import GroupHistoryAccess
+from ling.ports.channel import ChannelConnector, GroupHistoryAccess
 from ling.ports.config import EffectiveConfig
 from ling.ports.model import (
     ChatMessageIn,
@@ -833,15 +829,16 @@ class TurnCoordinator:
         # `turn.completed` 已经带上它了。所以判据要能在**落库之前**被问到。
         #
         # 只有延后回复那条路径会传它（见 `worker.py` 的 `_run_deferred_turn`）；
-        # 普通对话不传 = 不设闸，行为完全不变。
+        # 普通对话无需额外的投递检查时不传。
         deliver_gate: Callable[[], Awaitable[bool]] | None = None,
         # Focused QQ uses a private worker queue, then promotes only confirmed parts.
         stage_reply_for_delivery: bool = False,
+        allow_self_recall: bool = True,
         private_ticket: TicketResume | None = None,
         # 默认读取本轮生效配置。显式传值的调用方仍需提供自己的注册表。
         tool_calls_enabled: bool | None = None,
         tool_registry: ToolRegistry | None = None,
-        # 知识查询还需按本轮受众注册。撤回走用户确认回路。
+        # 知识查询还需按本轮受众注册。自主撤回在独立的行为请求中选择。
         tool_allowlist: frozenset[str] = frozenset(
             {
                 CLOCK_NOW_TOOL_ID, KNOWLEDGE_SEARCH_TOOL_ID, MEDIA_WATCH_VIDEO_TOOL_ID,
@@ -883,6 +880,7 @@ class TurnCoordinator:
         if stage_reply_for_delivery and stream_log is not None:
             raise ValueError("staged replies require a private, non-replayable queue")
         self._stage_reply_for_delivery = stage_reply_for_delivery
+        self._allow_self_recall = allow_self_recall
 
     async def _resolve_persona_id(self, session: object) -> str:
         """这一轮用哪套人格：显式传入的优先，否则读**当前激活**的那一套。
@@ -958,6 +956,7 @@ class TurnCoordinator:
         # 但语义不同：前者根本没有渠道，后者有渠道但没这个能力。将来加别的
         # 表达能力（@/引用）时这条区分会变得重要，别把它们混成一个分支。
         channel_capabilities: CapabilityDescriptor | None = None,
+        recall_connector: ChannelConnector | None = None,
         # 「这条消息是谁说的」——本次称呼（群里 = 群名片优先）。
         # 只用于给当轮上下文里**最后那句**署名，不落库：库里的
         # `subjects.display_name` 是人级旁路（见 identity.observe_display_name）。
@@ -998,6 +997,7 @@ class TurnCoordinator:
                 attempt=attempt,
                 source_account=source_account,
                 channel_capabilities=channel_capabilities,
+                recall_connector=recall_connector,
                 sender_name=sender_name,
                 sender_role=sender_role,
                 current_message_platform_id=current_message_platform_id,
@@ -1051,6 +1051,7 @@ class TurnCoordinator:
         source_account: str | None = None,
         # 渠道能力声明，透传给 `ContextCompiler`（见 `run_turn` 的说明）。
         channel_capabilities: CapabilityDescriptor | None = None,
+        recall_connector: ChannelConnector | None = None,
         sender_name: str | None = None,
         sender_role: str | None = None,
         current_message_platform_id: str | None = None,
@@ -1070,6 +1071,7 @@ class TurnCoordinator:
         compiled: CompiledContext | None = None
         channel = ""
         stream_state = _StreamState()
+        behavior_state = _StreamState()
         delivered = ""
         target_label: str | None = None
         stopped = False
@@ -1316,6 +1318,15 @@ class TurnCoordinator:
                     current_message_platform_id=current_message_platform_id,
                     reply_reference=reply_reference,
                     jargon_audience=jargon_audience,
+                    allow_self_recall=(
+                        self._allow_self_recall and attempt == 1 and not focus_only and not self._stage_reply_for_delivery
+                        and not self._emergency_stops.is_stopped(window_id)
+                        and (window.channel == "web" or bool(
+                            recall_connector and channel_capabilities and channel_capabilities.enabled
+                            and channel_capabilities.supports_recall
+                        ))
+                    ),
+                    recall_connector=recall_connector,
                 )
                 messages = list(compiled.messages)
                 # 上下文里每条入站消息都带了 `[msg_id:…]`（见
@@ -1647,16 +1658,6 @@ class TurnCoordinator:
                 tool_ledger.turn_id = turn_id
                 if qq_browse is not None:
                     tool_ledger.take_media = qq_browse.take_originals
-                if not tool_ledger.explicit_guidance:
-                    await self._capture_prompt_snapshot(
-                        window_id=window_id,
-                        turn_id=turn_id,
-                        compiled=compiled,
-                        messages=messages,
-                        config=config,
-                        profile=profile,
-                        attempt=attempt,
-                    )
 
                 async def worldbook_lore():
                     from ling.domains.role_inheritance.worldbook_chat import for_turn
@@ -1680,6 +1681,76 @@ class TurnCoordinator:
                     and voice_state is None and not tool_ledger.enabled and not tool_ledger.explicit_guidance
                 ):
                     lore = await worldbook_lore()
+
+                # 先决定会改变本轮输出的动作。继续时才生成、记录和流式发送语言。
+                offer = compiled.recall_offer
+                if (offer and not lore and not tool_ledger.explicit_guidance
+                        and not tool_ledger.explicit_tool_id):
+                    def cancelled() -> bool:
+                        return token.stopped or self._emergency_stops.is_stopped(window_id)
+
+                    choice = await choose_recall(
+                        offer, router=self._router, config=config,
+                        persona="\n".join(c.text for c in compiled.contributions
+                                          if c.lane in {"persona", "constraints", "scenario"}
+                                          and c.origin == Origin.user_statement),
+                        current=user_text, group=is_group_window, hide_links=qq_browse is not None,
+                        cancelled=cancelled, observe=behavior_state.observe,
+                    )
+                    if choice and self._private_ticket and await self._private_ticket.interrupted(
+                        session, window_id=window_id, subject_id=subject_id, turn_id=turn_id,
+                    ):
+                        await queue.put(TurnStreamEvent(
+                            event="turn.stopped", data={"turn_id": turn_id, "state": TurnState.stopped.value},
+                        ))
+                        return
+                    if choice or token.stopped:
+                        result = None
+                        if choice and not cancelled():
+                            if not held_by_me:
+                                held_by_me = floor.held = await self._wait_for_floor(
+                                    window_id=window_id, turn_id=turn_id, token=token,
+                                )
+                            may_recall = held_by_me and not cancelled()
+                            if may_recall and self._speak_lease is not None:
+                                may_recall = await self._speak_lease.extend(  # type: ignore[attr-defined]
+                                    actor_id=self._actor_id, window_id=window_id, turn_id=turn_id,
+                                )
+                            elif may_recall and self._arbiter is not None:
+                                may_recall = self._arbiter.extend(window_id=window_id, turn_id=turn_id)
+                            if may_recall and self._deliver_gate is not None:
+                                try:
+                                    may_recall = await self._deliver_gate()
+                                except Exception:  # noqa: BLE001 - 外发闸不可用时不能操作平台
+                                    may_recall = False
+                            if may_recall:
+                                result = await execute_recall(
+                                    offer, choice, connector=recall_connector, cancelled=cancelled,
+                                )
+                        # 已经取得的执行回执不能被晚到的停止信号覆盖。
+                        stopped = token.stopped and (result is None or result["state"] == "rejected")
+                        await self._finalize(
+                            derive_input_facts=not quoted_external_content and qq_browse is None,
+                            conversation=conversation, persona_id=persona_id, window_id=window_id,
+                            subject_id=subject_id, turn_id=turn_id, delivered="", target_label=None,
+                            stopped=stopped, error=None, queue=queue, attempt=attempt, user_text=user_text,
+                            floor_held=held_by_me, source_account=source_account,
+                            recall_result=None if stopped else result or rejected("本轮未能执行撤回"),
+                            source_generation=source_generation,
+                        )
+                        return
+
+                if not tool_ledger.explicit_guidance:
+                    await self._capture_prompt_snapshot(
+                        window_id=window_id,
+                        turn_id=turn_id,
+                        compiled=compiled,
+                        messages=messages,
+                        config=config,
+                        profile=profile,
+                        attempt=attempt,
+                    )
+
                 if lore:
                     worldbook_private = guarded_stream = True
                     # Added *after* the ordinary debugging snapshot. Do not retain the
@@ -1841,7 +1912,7 @@ class TurnCoordinator:
                     #
                     # **不要**改成"把 `ready` 累积进去"：`ready` 是剥过标记的
                     # 成品，收尾要解析的标记必须先见过原文（`parse_defer_marker`
-                    # / `parse_watch_markers` / `_collect_recall_proposals` 都按
+                    # / `parse_watch_markers` 都按
                     # 原文工作）。正文 = 模型说过的话，不是用户看见的话。
                     delivered += delta
                     stream_hold = hold
@@ -2101,7 +2172,7 @@ class TurnCoordinator:
                 # 整轮正文消失，而所有"不许出现某个词"的断言在空串上全绿。
                 #
                 # 收尾这一整段（`parse_watch_markers` / `parse_defer_marker` /
-                # 撤回提议）都按**原文**工作，所以累积点必须在过滤器之前。
+                # 旧标记清理）都按**原文**工作，所以累积点必须在过滤器之前。
                 #
                 # 清洗前先记下**原始字数**：清洗之后正文可能是空的，而"模型
                 # 一个字都没说"与"说了 37 个字、全是标记被洗空了"是两种完全
@@ -2117,7 +2188,6 @@ class TurnCoordinator:
                 # **不插进**下面那几对"顺序不能反"的中间：
                 #
                 #   - `parse_watch_markers` 之后（先读视频，再决定收尾）；
-                #   - `_collect_recall_proposals` 之前（撤回要先落提议再剥正文）。
                 #
                 # 延后判定只关心"标记之外还有没有正文"，与视频、引用、撤回互不
                 # 影响，所以放在"视频已处理完、正文即将定稿"这个位置是安全的。
@@ -2414,7 +2484,8 @@ class TurnCoordinator:
                 from ling.config import get_settings
 
                 meta = compiled.meta if compiled is not None else {}
-                outcomes = stream_state.outcomes
+                # 分开统计两次调用。行为决策的首帧不代表对方看到了回复。
+                outcomes = behavior_state.outcomes + stream_state.outcomes
                 usage = [item.usage for item in outcomes if item.usage is not None]
                 target = outcomes[-1].target if outcomes else None
                 TurnTelemetryStore((settings or get_settings()).data_dir / TURN_TELEMETRY_FILENAME).record(
@@ -2423,7 +2494,7 @@ class TurnCoordinator:
                     model_id=target.model_id if target is not None else "",
                     total_ms=(time.monotonic() - started_at) * 1000,
                     llm_ms=sum(item.latency_ms for item in outcomes),
-                    ttft_ms=next((item.ttft_ms for item in outcomes if item.ttft_ms), 0.0),
+                    ttft_ms=next((item.ttft_ms for item in stream_state.outcomes if item.ttft_ms), 0.0),
                     prompt_tokens=sum(item.prompt_tokens or 0 for item in usage),
                     completion_tokens=sum(item.completion_tokens or 0 for item in usage),
                     cached_tokens=sum(item.cached_tokens or 0 for item in usage),
@@ -3008,68 +3079,6 @@ class TurnCoordinator:
             "不要提到这条提示。）"
         )
 
-    async def _collect_recall_proposals(
-        self,
-        *,
-        conversation: ConversationService,
-        window_id: str,
-        turn_id: str,
-        text: str,
-    ) -> list[dict]:
-        """把她写的 ``<<撤回 rXXXX>>`` 变成**待确认项**，返回给事件的载荷。
-
-        ## 为什么是"待确认"而不是直接撤
-
-        撤回不可逆。让模型自己判断"这句说错了"意味着它要评估自己刚才的输出，
-        而它对自己的错误没有可靠判据——错判一次就是替用户删掉一条正常回复。
-        所以这里只**记录提议**，等用户在网页上点确认。
-
-        这与 ``ToolSpec.requires_confirmation=True`` 是同一件事的两面：
-        工具注册表那一侧保证 ``confirmed=False`` 时 handler 根本不进；这一侧
-        保证提议被记下来、能被展示、能被拒绝。
-
-        ## 一次回复里写多个标记
-
-        只认**第一个**。撤回是有频次上限的破坏性动作，一句回复里连撤三条
-        更像是模型跑偏了，而不是用户真的一次想撤三条。多出来的标记仍然会被
-        剥掉（不发给用户），但不落提议——并且记一条日志。
-        """
-        cleaned, refs = parse_recall_markers(text)
-        if not refs:
-            return []
-        if len(refs) > 1:
-            logger.info(
-                "一轮里有 %d 个撤回标记，只处理第一个：window=%s", len(refs), window_id
-            )
-        proposals: list[dict] = []
-        try:
-            async with session_scope() as session:
-                candidates = await recallable_refs(session, window_id=window_id)
-                message_id = resolve_recall_ref(refs[0], candidates)
-                if message_id is None:
-                    # 短号对不上（模型编的 / 那条已经出窗了）：**什么都不撤**，
-                    # 也不报错给用户——她已经把"想收回"这件事说出口了，
-                    # 但平台上什么都没发生，那就不该让用户看到一条失败提示。
-                    logger.info(
-                        "撤回标记对不上任何可撤回的消息：window=%s ref=%s",
-                        window_id,
-                        refs[0] or "(最近一条)",
-                    )
-                    return []
-                proposal = await _record_recall_proposal(
-                    session,
-                    window_id=window_id,
-                    message_id=message_id,
-                    turn_id=turn_id,
-                    actor_id=self._actor_id,
-                )
-                if proposal is not None:
-                    proposals.append(proposal)
-        except Exception:  # noqa: BLE001 - 记录提议失败不该毁掉这一轮回复
-            logger.exception("记录撤回提议失败：window=%s", window_id)
-            return []
-        return proposals
-
     async def _finalize(
         self,
         *,
@@ -3123,6 +3132,7 @@ class TurnCoordinator:
         voice_state: _VoiceTurn | None = None,
         context_sources: Sequence[str] = (),
         recalled_keys: Sequence[str] = (),
+        recall_result: dict[str, str | None] | None = None,
         literal_reply: bool = False,
         speech_text: str | None = None,
         source_generation: int | None = None,
@@ -3140,7 +3150,7 @@ class TurnCoordinator:
 
         # 外发前的最后一道闸：**在消息落库与事件发出之前**问一次。
         #
-        # 目前只有延后回复那条路径会装它（`worker._run_deferred_turn`）：生成
+        # 延后回复与群聊任务可能在生成期间失去投递资格。生成
         # 要几十秒，这期间用户完全可能又说话了，那一轮的内容不该插进新话题。
         #
         # 闸不通过时的处置：正文**不落库、不外发**，但轮次状态照常终结为
@@ -3150,7 +3160,7 @@ class TurnCoordinator:
         # 放在这里而不是更早，是因为"早"意味着在流式阶段就判；那时正文还没
         # 生成完，判了也只能停掉一半。放在落库前是**唯一**能同时保证
         # "不落库 + 不外发 + 状态如实"的位置。
-        if self._deliver_gate is not None and state is TurnState.completed:
+        if self._deliver_gate is not None and state is TurnState.completed and recall_result is None:
             try:
                 may_deliver = await self._deliver_gate()
             except Exception as exc:  # noqa: BLE001 - 闸自己坏了按不许外发处理
@@ -3194,20 +3204,8 @@ class TurnCoordinator:
                 )
             delivered = finalize_reply_text(delivered)
 
-        # 「撤回」标记：**先落提议，再剥正文**。
-        #
-        # 顺序不能反。剥掉标记之后正文里就没有"她想撤哪一条"的信息了，
-        # 那之后再想落提议只能靠猜。所以先解析、先把待确认项写下来，
-        # 再把标记从要发出去的正文里去掉（用户不该看到这行说明书）。
-        recall_proposals = []
+        # 旧标记只清理，不再落提议，也不推断最近一条。
         if not literal_reply:
-            if not self._stage_reply_for_delivery and not worldbook_private:
-                recall_proposals = await self._collect_recall_proposals(
-                    conversation=conversation,
-                    window_id=window_id,
-                    turn_id=turn_id,
-                    text=delivered,
-                )
             delivered = finalize_recall_text(delivered)
             without_context_tags = strip_context_bracket_tags(delivered)
             if without_context_tags != delivered:
@@ -3483,7 +3481,11 @@ class TurnCoordinator:
         # 「完成」也有两种：真的把她的话交出去了，以及**生成了却没交出去**
         # （发言权被另一个窗口占着 / 正文被标记洗空）。后者以前会落进第一个
         # 分支，于是库里写着 `replied`、对方一个字都没收到——最难查的组合。
-        if handled_as == "silence":
+        if recall_result and state is TurnState.completed:
+            await conversation.correct_handled_for_turn(
+                turn_id, outcome="recall", reason=recall_result["note"],
+            )
+        elif handled_as == "silence":
             await conversation.correct_handled_for_turn(
                 turn_id, outcome="ignored", reason="她选择不回复",
             )
@@ -3749,6 +3751,7 @@ class TurnCoordinator:
                 "model": target_label,
                 "error": code.value if code else None,
                 **interaction_output,
+                **({"recall_result": recall_result, "attempt": attempt} if recall_result else {}),
                 **({"recalled_keys": list(recalled_keys)} if state is TurnState.completed and delivered and recalled_keys and (
                     forget_generation == source_generation or source_generation is None
                 ) else {}),
@@ -3812,7 +3815,7 @@ class TurnCoordinator:
                     "model_label": target_label,
                     # 每一轮都要能回答"为什么说/没说"（可审计）
                     "decision": "deferred_by_floor" if suppressed else (
-                        "silence" if handled_as == "silence" else "reply"
+                        "recall" if recall_result else "silence" if handled_as == "silence" else "reply"
                     ),
                     "chunks": planned_chunks,
                     # 清洗前的原始字数：调用方据此区分「模型没说话」与
@@ -3836,12 +3839,8 @@ class TurnCoordinator:
                     # 她想引用但 id 对不上（不是真消息）——留痕，别让它静默消失。
                     # 引用是**装饰**：去掉它正文照发，不能让整条消息失败。
                     "quote_dropped": dropped_quote,
-                    # 她提议撤回的**待确认项**（见 `_collect_recall_proposals`）。
-                    # 每项 `{proposal_id, message_id, note}`：前端据此画
-                    # 「她要撤回这条，确认吗？」。**不在这里执行**——
-                    # 不可逆动作要用户点确认（工具注册表那边同样要求
-                    # `requires_confirmation=True`）。
-                    "recall_proposals": recall_proposals,
+                    "recall_proposals": [],
+                    **({"recall_result": recall_result} if recall_result else {}),
                     "suppressed_reason": (
                         (
                             "本轮中途失去发言权（租约被另一个窗口接管），"
@@ -4562,8 +4561,7 @@ class TurnCoordinator:
         ]
 
 
-#: ``operations.kind``：她提议撤回、等用户确认。与 ``delivery`` 分开：
-#: 那是"我们发出去的动作"，这是"她想做但还没被批准的動作"。
+# 兼容旧版已经持久化的提议，仍走原有确认接口。
 RECALL_PROPOSAL_KIND = "message_recall_proposal"
 
 #: 提议状态。``proposed`` = 等确认；``confirmed`` / ``declined`` / ``expired``
@@ -4996,72 +4994,6 @@ class _ToolLedger:
                 "code": code,
             }
         )
-
-
-async def _record_recall_proposal(
-    session: AsyncSession,
-    *,
-    window_id: str,
-    message_id: str,
-    turn_id: str,
-    actor_id: str,
-) -> dict | None:
-    """把她提议撤回这件事落成一条 ``operations`` 行（待确认）。
-
-    为什么复用 ``operations`` 而不是新开一张表：
-    - 它本来就是"受控外部动作"的表，撤回正是这一类；
-    - 已经带 ``state`` 状态机与 ``payload``（可以放 window/message/turn）；
-    - 建新表要迁移，而这件事的数据形状与现有行完全一致。
-
-    ``payload`` 里只放 id，**不放正文**：撤回往往正是因为那条内容不该再被
-    引用，把正文抄进提议行等于给它开了第二份长期副本。
-    """
-    from ling.infra.models import Operation
-
-    existing = (
-        await session.execute(
-            select(Operation).where(
-                Operation.kind == RECALL_PROPOSAL_KIND,
-                Operation.state == "proposed",
-                Operation.actor_id == actor_id,
-            )
-        )
-    ).scalars().all()
-    for row in existing:
-        payload = dict(row.payload or {})
-        # 同一条消息已经有一条待确认提议：不重复落（她连说两次"撤回这条"
-        # 不该在界面上出现两个确认框）。幂等键 = (窗口, 目标消息)。
-        if payload.get("window_id") == window_id and payload.get("message_id") == message_id:
-            return {
-                "proposal_id": str(row.id),
-                "message_id": message_id,
-                "note": "她要撤回这条，确认吗？",
-            }
-
-    proposal = Operation(
-        id=new_id("recall"),
-        kind=RECALL_PROPOSAL_KIND,
-        actor_id=actor_id,
-        state="proposed",
-        payload={
-            "window_id": window_id,
-            "message_id": message_id,
-            "turn_id": turn_id,
-        },
-    )
-    session.add(proposal)
-    await session.flush()
-    logger.info(
-        "她提议撤回一条消息（等确认）：window=%s message=%s proposal=%s",
-        window_id,
-        message_id,
-        proposal.id,
-    )
-    return {
-        "proposal_id": str(proposal.id),
-        "message_id": message_id,
-        "note": "她要撤回这条，确认吗？",
-    }
 
 
 def _light_user_ref(source_account: str | None) -> str | None:

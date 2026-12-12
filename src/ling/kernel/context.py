@@ -97,7 +97,8 @@ from ling.kernel.prompt_zones import (
 from ling.kernel.prompt_zones import (
     SACRIFICE_ORDER as _SACRIFICE_ORDER,
 )
-from ling.ports.channel import GroupHistoryAccess
+from ling.kernel.self_recall import RecallOffer, offer_recall
+from ling.ports.channel import ChannelConnector, GroupHistoryAccess
 from ling.ports.config import EffectiveConfig, MemoryPolicy
 from ling.ports.model import ChatMessageIn
 
@@ -536,13 +537,6 @@ KEY_ORDER: tuple[str, ...] = (
 # 短 id）原样显示；长 id（qqbot 的 ``ROBOT1.0_…``）缩成 ``m`` + 6 位 base32，
 # 发送前再按 `reply_ids` 映射回原始 id。
 MESSAGE_ID_MARKER = "[msg_id:{token}]"
-#: **她自己的**发言前面的撤回短号标记。
-#:
-#: 为什么用自己的标记而不是复用 `[msg_id:…]`：那个是**平台消息 id**（用来
-#: `[quote:…]` 引用别人的话），而撤回要的是**本地消息 id**——两套 id 语义不同，
-#: 混用会让模型把平台 id 写进 `<<撤回 …>>`，然后必然对不上、静默失效。
-#: 前缀 `r` 也把两条标记在正则层面分开（`<<看视频 m…>>` vs `<<撤回 r…>>`）。
-RECALL_REF_MARKER = "[recall:{ref}]"
 MAX_INLINE_MESSAGE_ID_CHARS = 20
 # 只给**最近**这么多条入站消息标 id。NapCat 的短 id 表是 5000 条 FIFO
 # （§4.2），上下文里放太旧的 id 只会在发送时已经被淘汰——那时引用仍会
@@ -605,6 +599,7 @@ class CompiledContext:
     annotated: list[CompiledMessage] = field(default_factory=list)
     experience: OriginalSearch | None = None
     read_quote: ReplyReference | None = field(default=None, repr=False)
+    recall_offer: RecallOffer | None = field(default=None, repr=False)
 
     def summary(self) -> dict[str, object]:
         return {
@@ -920,6 +915,8 @@ class ContextCompiler:
         current_message_platform_id: str | None = None,
         reply_reference: ReplyReference | None = None,
         jargon_audience: GroupJargonAudience | None = None,
+        allow_self_recall: bool = False,
+        recall_connector: ChannelConnector | None = None,
     ) -> CompiledContext:
         # ``get_or_none`` 而不是 ``get``：新装（或删除后）**一行人格都没有**
         # 是正常状态，此时 `empty_persona_view()` 让下面 `view_is_empty()`
@@ -968,26 +965,6 @@ class ContextCompiler:
             compiled_meta["reply_attachments"] = [
                 {"kind": a.kind, "read_state": a.read_state} for a in reply_reference.attachments
             ]
-
-        # 她**现在还真撤得动**的那几条：本地消息 id → 撤回短号。
-        #
-        # 为什么在**装配最前面**算一次：这一份要供两处用——历史里给她自己的
-        # 发言打 `[recall:…]` 标记，以及 `capabilities` 车道里那句"你能撤回
-        # 哪几条"。两处各查一次就是两次 IO，而且可能给出不一致的答案
-        # （中间有别的轮次撤了一条）。
-        #
-        # 查不到（纯 Web 会话没有连接器/没有回执）就是空表，不标——宁可不提，
-        # 也不要给她一个写了也撤不成的短号。
-        recall_refs: dict[str, str] = {}
-        try:
-            from ling.domains.conversation.recall import recallable_refs
-
-            for local_id, ref in await recallable_refs(
-                self._session, window_id=window_id
-            ):
-                recall_refs[local_id] = ref
-        except Exception:  # noqa: BLE001 - 标注失败不该影响整轮
-            logger.info("撤回短号标注失败（本轮不提供撤回选项）")
 
         # system_prompt + traits。**traits 原本完全没进提示词**——
         # 人设页有专门的 JSON 编辑器编辑它，而模型从来没看见过。
@@ -1950,21 +1927,6 @@ class ContextCompiler:
                     token_budget=DEFAULT_BUDGETS["capabilities"],
                 )
             )
-        # 「你能撤回哪几条」：**只在她真的有可撤回的消息时出现**。
-        # 没有可撤回的东西还提这件事，只会让她想着去撤一条撤不了的。
-        from ling.capabilities.expression_choice import render_recall_help
-
-        recall_help = render_recall_help(sorted(recall_refs.values()))
-        if recall_help:
-            contributions.append(
-                ContextContribution(
-                    lane="capabilities",
-                    text=recall_help,
-                    origin=Origin.verified_source,
-                    visibility=Visibility.subject_private,
-                    token_budget=DEFAULT_BUDGETS["capabilities"],
-                )
-            )
         # 旧的"第二段 `[quote:…]` 说明"已**删除**：引用怎么写、id 从哪来，
         # 现在只由 `tag_specs` 里 `message.quote` 的 `model_help` 说一次。
         # 保留它就是在两处各说一套，而两处的条件（群/私聊、有没有 id）
@@ -2630,6 +2592,45 @@ class ContextCompiler:
                         MessageAttachment.platform_ref["receiver"].as_string() == window_row.platform_account_ref,
                     )
                 ))
+        # 等历史裁剪、引用去重之后再分配短号。用户原文和外部材料不能注册目标。
+        recall_offer = None
+        if allow_self_recall:
+            previews = {
+                m.message_id: m.attachment_display or m.text for m in prompt_history
+                if m.role == "actor" and (quoted is None or m.message_id != quoted.message_id)
+            }
+            if (quoted and quoted.role == "actor" and reply_reference
+                    and not reply_reference.voice_text and not reply_reference.attachments):
+                previews[quoted.message_id] = _fit_message_text(quoted.text, QUOTE_TOKEN_BUDGET)
+                original_text[quoted.message_id] = quoted.text
+            if previews:
+                try:
+                    recall_offer = await offer_recall(
+                        self._session, window=window_row, actor_id=self._actor_id, ids=list(previews),
+                        connector=recall_connector, source_turn_id=current_turn_id,
+                        prompt="\n".join([user_text, *previews.values(), *(c.text for c in contributions)]),
+                    )
+                except Exception as exc:  # noqa: BLE001 - 无法核实时不提供撤回选项
+                    logger.info("本轮没有可核实的撤回目标 type=%s", type(exc).__name__)
+                if recall_offer and any(
+                    original_text.get(item.message_id) != item.text for item in recall_offer.targets.values()
+                ):
+                    recall_offer = None
+                if recall_offer:
+                    # 原文只做执行前比对。行为侧看同一份已裁剪的文字，引用按消息 ID 对齐。
+                    keys = {item.message_id: key for key, item in recall_offer.targets.items()}
+                    recall_offer = replace(
+                        recall_offer, previews={key: previews[mid] for mid, key in keys.items()},
+                        reply_to=(keys.get(quoted.message_id if quoted else "", "outside_candidates")
+                                  if reply_reference is not None else None),
+                    )
+                    # 只有继续分支才使用这份语言上下文。独占撤回时直接以回执结束。
+                    contributions.append(ContextContribution(
+                        lane="capabilities",
+                        text="本轮没有执行撤回。只依据已有记录描述动作结果，正文不能发起撤回。",
+                        origin=Origin.verified_source, visibility=Visibility.actor_private,
+                        token_budget=DEFAULT_BUDGETS["capabilities"],
+                    ))
         for msg in prompt_history:
             if quoted is not None and msg.message_id == quoted.message_id:
                 continue
@@ -2658,6 +2659,10 @@ class ContextCompiler:
             # 自己上一条回复在说什么（和入站"已看过"那条同理）。
             if getattr(msg, "recalled_at", None) is not None:
                 content = f"{content}{SELF_RECALLED_NOTE}"
+            elif msg.role == "actor" and getattr(msg, "recall_state", None) == "uncertain":
+                content += "（我尝试过撤回，结果还没有确认。）"
+            elif msg.role == "actor" and getattr(msg, "recall_state", None):
+                content += "（我尝试过撤回，没有成功。）"
             if msg.origin in {Origin.external_observation, Origin.verified_source} or msg.attachment_display:
                 content = _wrap_external_data(content, kind="history")
                 external_data_present = True
@@ -2672,13 +2677,6 @@ class ContextCompiler:
             mark = history_marks.get(msg.message_id) if role == "user" else None
             if mark:
                 content = f"{MESSAGE_ID_MARKER.format(token=mark)} {content}"
-            # 她自己说的、**现在还真撤得动**的那几条：前面标注撤回短号。
-            #
-            # 只标"查过确实能撤"的（见 `recallable_refs`），否则她照着写
-            # `<<撤回 rXXXX>>` 会被五道闸拒——那正是"列了做不到的动作"。
-            recall_ref = recall_refs.get(msg.message_id) if role != "user" else None
-            if recall_ref:
-                content = f"{RECALL_REF_MARKER.format(ref=recall_ref)} {content}"
             annotated.append(
                 CompiledMessage(
                     role=role,
@@ -2902,6 +2900,7 @@ class ContextCompiler:
             reply_ids=dict(reply_ids),
             experience=experience,
             read_quote=read_quote,
+            recall_offer=recall_offer,
         )
 
     async def _has_replyable_ids(self, window_id: str) -> bool:

@@ -1382,8 +1382,9 @@ class ConversationService:
         - `stopped`：她要回，但被中断，没有内容
         - `failed`：她要回，但生成失败
         - `ignored`：她自己决定不回（保持）
+        - `recall`：她选择了撤回，结果见 handled_reason
         """
-        if outcome not in {"replied", "stopped", "failed", "ignored"}:
+        if outcome not in {"replied", "stopped", "failed", "ignored", "recall"}:
             return
         rows = (
             (

@@ -11,7 +11,7 @@ r"""能力标签目录：**四组动作的语法、参数校验、可用性与�
 |---|---|
 | 语法正则 | `expression_choice._MARKER` |
 | 参数合法形状 | 同上（其实没有——任何 1-40 个非空白字符都算） |
-| 给模型的说明 | `expression_choice.render_expression_help`、`render_recall_help` |
+| 给模型的说明 | `expression_choice.render_expression_help` |
 | 引用说明（第二份） | `context.py` 里另一段无条件的 `[quote:…]` 话术 |
 | 延后说明 | `context.py` 里 `if not is_group` 那一段 |
 | 什么时候可用 | 各处隐式假设（群/私聊、渠道、`supports_poke`） |
@@ -294,8 +294,8 @@ class TagSpec:
 
     字段比设计文档第 2a 节的示意少——只保留当前四组动作真的会读的那些。
     缺的是 `model_help` 的模板化、`user_result` 文案表、`requires_confirmation`、
-    `tool_id`：撤回与工具映射是后续工作（撤回现在走 `ToolRegistry`
-    的确认门，见设计文档 2e）。提前加没人读的字段就是假防线。
+    `tool_id`：自主撤回由行为模型独立选择，不注册为语言标签。
+    提前加没人读的字段就是假防线。
     """
 
     #: 稳定标识。**不会**被当作日志里的自由文本：按它聚合计数。

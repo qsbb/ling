@@ -209,7 +209,6 @@ async def test_final_im_text_is_clean_before_storage_and_event(
         router=Mock(), actor_id="actor", persona_id="persona", cancels=turn.CancelRegistry(),
         display_name="Actor",
     )
-    monkeypatch.setattr(coordinator, "_collect_recall_proposals", AsyncMock(return_value=[]))
     monkeypatch.setattr(coordinator, "_bind_snapshot_message", AsyncMock())
     monkeypatch.setattr(continuity, "reply_boundaries", AsyncMock(return_value=[]))
     monkeypatch.setattr(turn, "ActorSequencer", Mock(return_value=SimpleNamespace(commit_event=AsyncMock())))

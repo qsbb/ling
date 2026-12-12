@@ -1890,6 +1890,7 @@ async def _run_deferred_turn(
         secret_reader=_SECRET_CACHE.get,
         speak_lease=SpeakLeaseStore(),
         deliver_gate=_still_allowed,
+        allow_self_recall=False,  # 续发任务没有新的入站，不能再选择一次动作。
     )
     queue = await coordinator.run_turn(
         window_id=window_id,
@@ -3077,6 +3078,7 @@ async def _reply_in_group_window(  # noqa: ANN001
         persona_id=snapshot.persona,
         cancels=CancelRegistry(),
         stage_reply_for_delivery=is_focused or not allow_delivery,
+        deliver_gate=lambda: current_worker_source(session, window, getattr(result, "target_message_id", None)),
         # 群聊自动回复同样走记忆检索：没有这个读取器就只能用环境变量那套。
         secret_reader=_SECRET_CACHE.get,
     )
@@ -3088,6 +3090,7 @@ async def _reply_in_group_window(  # noqa: ANN001
         # 这里把批次文本作为"她正在回什么"的输入。
         user_text=result.batch_text,
         focus_only=is_focused,
+        recall_connector=await _connector_for_window(window) if allow_delivery and not is_focused else None,
         current_message_platform_id=focus_platform_id,
         **({"qq_browse": qq_browse} if qq_browse is not None else {}),
         **({"jargon_audience": result.jargon_audience} if getattr(result, "jargon_audience", None) else {}),
@@ -3130,6 +3133,11 @@ async def _reply_in_group_window(  # noqa: ANN001
                 reply_text = draft.text
             expression = data.get("expression") or expression
             actions, reply_target = read_light_interactions(data)
+            if name == "turn.completed" and data.get("decision") == "recall" and data.get("recall_result"):
+                recall = data["recall_result"]
+                if evidence is not None:
+                    evidence.status, evidence.reason = "model_silence", f"self_recall_{recall['state']}"
+                return False, recall["note"]
             if evidence is not None and data.get("decision") == "silence":
                 evidence.status, evidence.reason = "model_silence", "model_chose_silence"
             if name == "turn.failed":
@@ -3302,7 +3310,7 @@ async def _reply_in_group_window(  # noqa: ANN001
         return False, "回复文本为空"
 
     service = DeliveryService(session)
-    plan_id = f"focus_{result.target_message_id}" if is_focused else f"plan_{new_id('attn')}"
+    plan_id = f"focus_{result.target_message_id}" if is_focused else f"plan_{turn.id}"
     sent = 0
     confirmed = 0
     uncertain_voice = False
@@ -4180,6 +4188,8 @@ async def handle_attention_tick(payload: dict) -> None:
                         if result.focused:
                             result = await scheduler.confirm_focused_action(result)
                         replied += 1
+                    elif delivery_evidence.reason.startswith("self_recall_"):
+                        result = await scheduler.mark_self_recall(result, reason=failure)
                     else:
                         reply_failed += 1
                         # **如实反映"决定回但没发出去"**：消息的 handled_as

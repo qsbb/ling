@@ -13,6 +13,7 @@ from ling.infra.models import (
     Window,
 )
 from ling.kernel.outbound_hygiene import FollowupGuard, run_outbound_hygiene
+from ling.kernel.self_recall import RECALL_PROMPT
 from ling.models.router import StreamOutcome
 from ling.ports.model import ModelChunk
 from tests.integration.test_independent_activity import _accepted_share, _base
@@ -131,20 +132,26 @@ def test_style():
 def model_outputs(monkeypatch, env, outputs):
     live = env.app.state.router
     original = live.stream
+    order = []
 
     async def model(config, *, profile, messages, **kw):
         if profile == "dialogue.fast":
-            if _is_choice_call(messages):
+            if messages[0].content == RECALL_PROMPT:
+                order.append("behavior")
+                x = '{"action":"continue"}'
+            elif _is_choice_call(messages):
                 x = '{"respond":true,"reason":"想接话","length":"normal"}'
             else:
+                order.append("language")
                 x = outputs.pop(0)
             yield ModelChunk(delta=x), StreamOutcome()
-            yield ModelChunk(done=True), StreamOutcome(text=x)
+            yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome(text=x, finish_reason="stop")
         else:
             async for event in original(config, profile=profile, messages=messages, **kw):
                 yield event
 
     monkeypatch.setattr(live, "stream", model)
+    return order
 
 
 @pytest.mark.parametrize(
@@ -161,7 +168,7 @@ async def test_web_boundary(logged_in, monkeypatch, text, block):
     client = logged_in.client
     wid = await _new_session(client)
     outputs = [text] * 2
-    model_outputs(monkeypatch, logged_in, outputs)
+    order = model_outputs(monkeypatch, logged_in, outputs)
     before = await _send(client, wid, "今天有什么想说的吗？")
     assert before[-1][1]["message"]["text"] == text
     r = await client.post("/v1/relationship/preferences/boundary", json={"text": "催促"})
@@ -169,6 +176,7 @@ async def test_web_boundary(logged_in, monkeypatch, text, block):
     after = await _send(client, wid, "还有什么想说的吗？")
     answer = after[-1][1]["message"]["text"]
     saved = (await client.get(f"/v1/sessions/{wid}/messages")).json()["messages"][-1]["text"]
+    assert order == ["language", "behavior", "language"]
     assert not outputs and saved == answer
     assert (answer != text) == block
 
@@ -178,7 +186,7 @@ async def test_qq_style(logged_in, monkeypatch):
     first = "今天玩得开心。祝你周末愉快！"
     second = "到了车站别慌。要是错过末班车，随时来找我，我去接你。"
     outputs = [first, second]
-    model_outputs(monkeypatch, logged_in, outputs)
+    order = model_outputs(monkeypatch, logged_in, outputs)
     for i, x in enumerate(["准备去坐车啦。", "万一没车怎么办？"]):
         previous = len(transport.sent)
         result = await _qq(logged_in, 688515 + i, x)
@@ -193,6 +201,7 @@ async def test_qq_style(logged_in, monkeypatch):
         assert saved == [first, second][i]
         if i == 0:
             assert "祝你周末愉快" in calls
+    assert order == ["language", "behavior", "language"]
     assert not outputs and "我去接你" in calls
 
 

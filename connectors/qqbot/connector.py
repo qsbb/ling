@@ -681,6 +681,14 @@ class QQBotConnector(ChannelConnector):
             ),
         )
 
+    def can_recall_group_send(self, window_ref: str, platform_message_id: str) -> bool:
+        """供生成前查询，不占用回执。执行时仍须重新检查并认领。"""
+        sent = self._own_group_sends.get((window_ref, platform_message_id))
+        return (
+            self._config.own_group_recall and self._config.supports_group
+            and sent is not None and 0 <= self._now() - sent < _RECALL_SECONDS
+        )
+
     async def recall(self, request: RecallRequest) -> RecallReceipt:
         """Only withdraw a recent confirmed send of this process to the exact group.
 

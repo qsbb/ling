@@ -160,7 +160,8 @@ def _connector_event_scope(
 def _processing_status(result: BridgeResult) -> tuple[str, str]:
     reason = result.processing_reason or "unknown"
     if result.processing_status == "ignored":
-        return ("model_silence" if reason == "model_chose_silence" else "rule_skip"), reason
+        opted_out = reason == "model_chose_silence" or reason.startswith("self_recall_")
+        return ("model_silence" if opted_out else "rule_skip"), reason
     if result.processing_status == "failed":
         if result.processing_stage == "provider":
             return "provider_failed", reason
