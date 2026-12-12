@@ -182,6 +182,8 @@ class TurnChoice:
     load_band: str = ""
     # 「为什么」的受控枚举（见 decision.SKIP_CODES）。空字符串表示没有结论。
     skip_code: str = ""
+    # 入站守卫已放行，是否开口留给主对话同一次决定。尚未生成或外发。
+    choose_in_reply: bool = False
 
     @property
     def decision(self) -> TurnDecision:
@@ -246,6 +248,7 @@ class AutonomyTurnService:
         air_guard: AirGuard | None = None,
         group_target_signals: GroupTargetSignals | None = None,
         direct_inbound_debug: bool = False,
+        combine_private: bool = False,
     ) -> TurnChoice:
         baseline = DecisionEngine().decide(ctx)
         situation = Situation() if direct_inbound_debug else await self._situation()
@@ -306,6 +309,18 @@ class AutonomyTurnService:
                 availability=situation.availability,
                 load_band=situation.load_band,
                 skip_code="resting",
+            )
+
+        # 仅限调用方确认两次请求可用同一份材料的新私聊。守卫、明确必回、
+        # 忙碌及软提示等上游判断都先执行，异步/独立使用的选择器继续独立工作。
+        if (combine_private and not ctx.is_group and not assessment.note
+                and situation.availability == "available" and situation.load_band == "low"
+                and not situation.attention_text and not _looks_urgent(text)):
+            return TurnChoice(
+                respond=True, reason="本轮由主对话同时决定是否开口和内容",
+                baseline=baseline.decision.value, baseline_hard=False,
+                availability=situation.availability, load_band=situation.load_band,
+                choose_in_reply=True,
             )
 
         # ---- 模型参与 ----

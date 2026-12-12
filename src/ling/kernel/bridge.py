@@ -1179,8 +1179,16 @@ class InboundBridge:
 
         # When attention has admitted this window, looking is not a decision to speak.
         # Keep the legacy path for channels/models without the read-only QQ view.
+        from ling.kernel.private_interaction import can_share_dialogue
+
         decision = await self._decide(
             window, text, subject_id, is_group,
+            combine_private=(
+                not is_group and window.channel in {"qqbot", "onebot"}
+                and ticket is None and resume_message_id is None and command is None
+                and not (has_new_audio or media_ids or media_note or share_hint or poke_banter)
+                and reply_reference is None and can_share_dialogue(runtime_snapshot, text)
+            ),
             observed_input=share_hint,
             channel_mentioned=envelope.mentions_actor,
             replied_to_actor=replied_to_actor or (addressed and not envelope.mentions_actor),
@@ -1263,13 +1271,14 @@ class InboundBridge:
                 processing_message_id=msg.message_id,
             )
 
+        pending_choice = bool(decision and decision.choose_in_reply)
         emit_event(
             logger,
             logging.INFO,
-            event_name="reply_decision_made",
-            message="打开 QQ 窗口，由本轮选择是否参与" if group_browse else "决定回应",
+            event_name="reply_decision_pending" if pending_choice else "reply_decision_made",
+            message="本轮选择是否参与" if pending_choice or group_browse else "决定回应",
             attributes={
-                "decision": decision.decision.value if decision else "browse",
+                "decision": "pending" if pending_choice else decision.decision.value if decision else "browse",
                 "skip_code": decision.skip_code if decision else "",
                 "hard_rule": decision.hard if decision else False,
                 "is_group": is_group,
@@ -1361,7 +1370,7 @@ class InboundBridge:
             role="user",
             text=display_text,
             turn_id=turn.id,
-            handled_as="replied" if decision else None,
+            handled_as="replied" if decision and not pending_choice else None,
             handled_reason=decision.reason if decision else None,
             attention_state="seen" if decision else "unseen",
             sender_subject_id=subject_id,
@@ -1481,6 +1490,7 @@ class InboundBridge:
             text=text,
             effective=effective,
             persona_id=runtime_snapshot.persona,
+            choose_in_reply=pending_choice,
             # "instance:external_id" —— 记忆按它记录来源账号
             source_account=f"{envelope.connector_instance}:{envelope.account_ref or ''}",
             # **这一条消息**里的称呼（群名片优先）。必须透传到
@@ -2967,6 +2977,7 @@ class InboundBridge:
         interest_reply: bool = False,
         debug_target_is_other: bool = False,
         observed_input: str = "",
+        combine_private: bool = False,
         # 票据续跑时她看到这些消息的处境（见 `TicketResume.note`）。
         attention_note: str = "",
     ):  # noqa: ANN202
@@ -3031,6 +3042,7 @@ class InboundBridge:
         ).choose(
             ctx,
             text=observed_input or text,
+            combine_private=combine_private,
             # 零 LLM 客套闭环熔断：同一窗口的连续几句由进程级守卫记着，
             # 她自己发出去的话在投递确认后由 `record_actor_utterance` 补进来。
             air_guard=shared_air_guard(),
@@ -3124,6 +3136,7 @@ class InboundBridge:
         # 对方分享的 B 站视频她看到了什么（带来源标注的外部观察），进 media 车道。
         shared_media_note: str = "",
         qq_browse: QQBrowse | None = None,
+        choose_in_reply: bool = False,
     ) -> TurnResult:
         """跑一轮，返回 ``TurnResult``（正文/状态/表达方式/失败原因/为什么没交付）。
 
@@ -3168,6 +3181,7 @@ class InboundBridge:
             **({"attention_note": attention_note} if attention_note else {}),
             **({"shared_media_note": shared_media_note} if shared_media_note else {}),
             **({"direct_inbound_debug": True} if self.direct_inbound_debug else {}),
+            **({"choose_in_reply": True} if choose_in_reply else {}),
             **({"qq_browse": qq_browse} if qq_browse is not None else {}),
         )
         reply_text = ""

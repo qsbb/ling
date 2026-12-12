@@ -172,6 +172,7 @@ async def _choose_by_autonomy(
     subject_id: str,
     persona_id: str | None = None,
     direct_inbound_debug: bool = False,
+    combine_private: bool = False,
 ) -> TurnChoice:
     """Web 路径的「回不回」——与 QQ 用**同一个**选择器。
 
@@ -202,7 +203,10 @@ async def _choose_by_autonomy(
             persona_id=persona_id,
             scenario=scenario_key_for(ctx),  # type: ignore[arg-type]
         ),
-    ).choose(ctx, text=text, direct_inbound_debug=direct_inbound_debug)  # type: ignore[arg-type]
+    ).choose(
+        ctx, text=text, direct_inbound_debug=direct_inbound_debug,  # type: ignore[arg-type]
+        combine_private=combine_private,
+    )
 
 
 async def _evaluate_turn_decision(
@@ -216,6 +220,7 @@ async def _evaluate_turn_decision(
     actor_id: str,
     persona_id: str | None = None,
     direct_inbound_debug: bool = False,
+    combine_private: bool = False,
 ) -> TurnChoice:
     """计算本轮接话决策。
 
@@ -257,6 +262,7 @@ async def _evaluate_turn_decision(
         subject_id=subject_id,
         persona_id=persona_id,
         direct_inbound_debug=direct_inbound_debug,
+        combine_private=combine_private,
     )
 
 
@@ -1126,6 +1132,8 @@ async def send_transcribed_turn(
     # 设计文档 §6.1 候选：回答/澄清/沉默/延后；§1 第 7 条：确定性代码最终裁决。
     forget = parse_forget_request(text) if window.visibility in {"subject_private", "window_private"} else None
     if forget is None:
+        from ling.kernel.private_interaction import can_share_dialogue
+
         decision = await _evaluate_turn_decision(
             request,
             window,
@@ -1136,6 +1144,10 @@ async def send_transcribed_turn(
             actor_id=settings.actor_id,
             persona_id=persona_id,
             direct_inbound_debug=effective.dialogue.direct_inbound_debug,
+            combine_private=(
+                window.channel == "web" and window.visibility in {"subject_private", "window_private"}
+                and not attachments_json and reply_reference is None and can_share_dialogue(snapshot, text)
+            ),
         )
     else:
         decision = TurnChoice(respond=True, reason="处理定向遗忘请求")
@@ -1150,7 +1162,7 @@ async def send_transcribed_turn(
         turn_id=turn.id,
         # 处置结果与"回了什么"分开记：沉默时这条消息仍然在库里，
         # 她仍然算"看见过"。没有这个字段，两种情况在外面完全一样。
-        handled_as="replied" if decision.respond else "ignored",
+        handled_as=None if decision.choose_in_reply else "replied" if decision.respond else "ignored",
         handled_reason=decision.reason,
         sender_subject_id=auth.user.subject_id,
         reply_to_message_id=body.reply_to_message_id,
@@ -1225,10 +1237,10 @@ async def send_transcribed_turn(
     emit_event(
         logger,
         logging.INFO,
-        event_name="reply_decision_made",
-        message="决定回应" if decision.respond else "决定不回应",
+        event_name="reply_decision_pending" if decision.choose_in_reply else "reply_decision_made",
+        message=decision.reason if decision.choose_in_reply else "决定回应" if decision.respond else "决定不回应",
         attributes={
-            "decision": "reply" if decision.respond else "silence",
+            "decision": "pending" if decision.choose_in_reply else "reply" if decision.respond else "silence",
             # 机器可读的「为什么」，与日志里的同一套枚举
             "skip_code": decision.skip_code,
             "hard_rule": decision.hard,
@@ -1311,6 +1323,7 @@ async def send_transcribed_turn(
         channel_capabilities=None,
         reply_reference=reply_reference,
         direct_inbound_debug=effective.dialogue.direct_inbound_debug,
+        choose_in_reply=decision.choose_in_reply,
     )
     started = _sse(
         "turn.started",
@@ -1320,7 +1333,7 @@ async def send_transcribed_turn(
             "user_message": user_msg.to_contract().model_dump(mode="json"),
             "test_mode": effective.test_mode,
             "config_revision": effective.revision,
-            "decision": "reply" if decision.respond else "silence",
+            "decision": "pending" if decision.choose_in_reply else "reply" if decision.respond else "silence",
             "decision_reason": decision.reason,
             # 机器可读的「为什么」，与日志里同一套受控枚举
             "skip_code": decision.skip_code,

@@ -925,6 +925,7 @@ class ContextCompiler:
         jargon_audience: GroupJargonAudience | None = None,
         allow_self_recall: bool = False,
         recall_connector: ChannelConnector | None = None,
+        choose_in_reply: bool = False,
     ) -> CompiledContext:
         # ``get_or_none`` 而不是 ``get``：新装（或删除后）**一行人格都没有**
         # 是正常状态，此时 `empty_persona_view()` 让下面 `view_is_empty()`
@@ -1180,6 +1181,7 @@ class ContextCompiler:
         # 一处永远不写入，群聊闸门全线失效。
         #
         # 取数失败**不阻断对话**：环境事实是旁白，不是这一轮的前提条件。
+        history_local_now = None
         try:
             from ling.kernel.env_facts import collect as _collect_env_facts
             from ling.kernel.env_facts import render as _render_env_facts
@@ -1187,6 +1189,7 @@ class ContextCompiler:
             env_facts = await _collect_env_facts(
                 self._session, window=window_row, subject_id=subject_id
             )
+            history_local_now = env_facts.local_now
             env_text = _render_env_facts(env_facts).strip()
             if env_text:
                 contributions.append(
@@ -1974,6 +1977,15 @@ class ContextCompiler:
             onebot_target = await current_onebot_target(
                 self._session, window_id=window_id, subject_id=subject_id,
             )
+        if choose_in_reply and not is_group and not self._direct_inbound_debug:
+            from ling.kernel.private_interaction import PRIVATE_CHOICE_PROMPT
+
+            contributions.append(ContextContribution(
+                lane="constraints", text=PRIVATE_CHOICE_PROMPT,
+                origin=Origin.verified_source, visibility=Visibility.subject_private,
+                token_budget=DEFAULT_BUDGETS["constraints"],
+            ))
+            compiled_meta["choose_in_reply"] = True
         if self._direct_inbound_debug:
             contributions.append(ContextContribution(
                 lane="capabilities",
@@ -2669,6 +2681,14 @@ class ContextCompiler:
             # 由她自己决定（人设自由度），代码只负责把事实摆出来。
             if getattr(msg, "retracted_at", None) is not None:
                 content = f"{content}{RETRACTED_NOTE}"
+            elif not is_group and role == "user" and msg.handled_as == "ignored":
+                # An unanswered request is not evidence that the character acted on it.
+                # Keep the annotation scoped to the original private history entry.
+                when = ""
+                if history_local_now and msg.created_at and msg.created_at.tzinfo:
+                    local = msg.created_at.astimezone(history_local_now.tzinfo)
+                    when = f"{local:%Y-%m-%d %H:%M}，"
+                content += f"（会话记录：{when}当时这条没有回复，不能据此认定你做过对方请求的事。）"
             # 她自己撤回的那条：措辞换成第一人称（谁撤回的不能混）。
             #
             # 为什么**不**剔除：撤回发生在她说出口之后，平台的对话里已经没有

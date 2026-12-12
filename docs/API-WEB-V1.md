@@ -76,17 +76,25 @@ OneBot 会话的 `avatar_url` 是已知对端的腾讯头像地址：私聊对�
 
 ```
 event: turn.started
-data: {"turn_id":"turn_...","user_message":{ChatMessage},"state":"streaming"}
+data: {"turn_id":"turn_...","user_message":{ChatMessage},"state":"streaming","decision":"pending"}
 
 event: delta
 data: {"text":"嗯"}
 
 event: turn.completed
-data: {"turn_id":"turn_...","message":{ChatMessage},"state":"completed","model_label":"fake/deterministic"}
+data: {"turn_id":"turn_...","message":{ChatMessage},"state":"completed","decision":"reply","model_label":"..."}
 
 event: turn.failed
 data: {"turn_id":"turn_...","error":{"code":"provider_timeout","message":"...","retriable":true}}
 ```
+
+从 0.3.0 起，`turn.started` 的 `decision` 除了 `reply` 和 `silence`，还可能为 `pending`。
+这表示本次私聊由主对话模型同时决定是否开口和回复内容，轮次的 `state` 仍是 `streaming`。
+客户端可以显示等待状态，收到 `delta` 后再逐段显示文字。
+
+- `turn.completed` 的 `decision="silence"` 表示选择沉默，无需创建空回复气泡。
+- 若先收到 `turn.deferred`，请用其中的 `due_at` 显示延后安排。随后到达的 `turn.completed`
+  即使带有 `decision="reply"`，也不代表已发出回复。
 
 失败时**已产出的文本仍保留**（`message.state = "failed"`，`text` 为已交付部分），
 前端不得把它当作完整回复。`turn.stopped` 同形状，`state = "stopped"`。

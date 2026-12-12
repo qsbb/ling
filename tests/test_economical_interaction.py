@@ -1,0 +1,162 @@
+"""Drive the real private entries and inspect the adapter's outgoing HTTP bodies."""
+
+import pytest
+from sqlalchemy import select
+from sqlalchemy import text as sql
+
+from ling.infra.db import session_scope
+from ling.infra.models import IntentRow, Message
+from ling.kernel.autonomy import CHOICE_PROMPT, SILENCE_MARKER, Situation
+from ling.kernel.private_interaction import PRIVATE_CHOICE_PROMPT, FollowupStream
+from tests.integration.conftest import logged_in as logged_in
+from tests.integration.conftest import web_env as web_env
+from tests.integration.test_onebot_loop import FakeOneBot, _bind, _event_body, _install, _post
+from tests.integration.test_tools_turn_wiring import _bind_model, _draft, _publish, _web_turn
+from tests.integration.test_tools_turn_wiring import endpoint as endpoint
+from tests.integration.test_w0_web import _new_session, _send
+
+pytestmark = pytest.mark.w0_web
+
+
+async def _configure(env, monkeypatch, *, tools=False, availability="available"):
+    async def read():
+        return Situation(availability=availability)
+
+    monkeypatch.setattr("ling.kernel.autonomy.make_situation_reader", lambda *args, **kwargs: read)
+    await _bind_model(env, enabled=tools)
+    await _publish(env, await _draft(env, {"dialogue": {"private_may_stay_silent": True}}))
+
+
+def _prompt(body):
+    return "\n".join(m["content"] for m in body["messages"])
+
+
+@pytest.mark.parametrize("reply", ["那我听着。", SILENCE_MARKER])
+@pytest.mark.parametrize("tools", [False, True])
+async def test_same_private_request_makes_choice_and_speaks(logged_in, monkeypatch, endpoint, tools, reply):
+    await _configure(logged_in, monkeypatch, tools=tools)
+    text = "我想聊聊答辩的事。"
+    raw = "<<再提 30 答辩>>" + reply
+    endpoint.script = [([{"content": c} for c in raw], "stop")]
+    events = await _web_turn(logged_in, text=text)
+    assert len(endpoint.requests) == 1
+    prompt = _prompt(endpoint.requests[0])
+    assert PRIVATE_CHOICE_PROMPT in prompt and text in prompt and CHOICE_PROMPT not in prompt
+    assert ("tools" in endpoint.requests[0]) is tools
+    assert events[0][1]["decision"] == "pending"
+    final = next(data for name, data in events if name == "turn.completed")
+    silent = reply == SILENCE_MARKER
+    assert final["decision"] == ("silence" if silent else "reply")
+    assert "".join(data["text"] for name, data in events if name == "delta") == ("" if silent else reply)
+    async with session_scope() as session:
+        source = await session.scalar(select(Message).where(Message.role == "user"))
+        assert source.handled_as == ("ignored" if silent else "replied")
+        output = await session.scalar(select(Message.text).where(Message.role == "actor"))
+        assert (output or "") == ("" if silent else reply)
+        intent = await session.scalar(select(IntentRow).where(IntentRow.source_ref == f"msg:{source.id}"))
+        assert intent and "答辩" in intent.goal and intent.window_id == source.window_id
+
+
+@pytest.mark.parametrize("availability, count", [("available", 1), ("low", 2), ("resting", 0)])
+async def test_keep_rest_and_separate_choice_when_needed(logged_in, monkeypatch, endpoint, availability, count):
+    await _configure(logged_in, monkeypatch, availability=availability)
+    if count == 2:
+        endpoint.script = [({"content": '{"respond":true}'}, "stop")]
+    events = await _web_turn(logged_in, text="今天的书真好看。")
+    assert len(endpoint.requests) == count
+    assert events[-1][1]["decision"] == ("reply" if count else "silence")
+    if count:
+        assert (CHOICE_PROMPT in _prompt(endpoint.requests[0])) is (count == 2)
+        assert (PRIVATE_CHOICE_PROMPT in _prompt(endpoint.requests[-1])) is (count == 1)
+
+
+async def test_qq_private_silence_is_not_delivered(logged_in, monkeypatch, endpoint):
+    await _configure(logged_in, monkeypatch)
+    fake = FakeOneBot()
+    _install(logged_in, fake)
+    await _bind(logged_in)
+    endpoint.script = [({"content": SILENCE_MARKER}, "stop")]
+    data = (await _post(logged_in, _event_body())).json()
+    assert data["decision"] == "silence" and not fake.sent
+    assert len(endpoint.requests) == 1
+    assert PRIVATE_CHOICE_PROMPT in _prompt(endpoint.requests[0])
+
+
+async def test_joined_choice_keeps_deferred_receipt(logged_in, monkeypatch, endpoint):
+    await _configure(logged_in, monkeypatch)
+    endpoint.script = [([{"content": c} for c in "<<等会回 90>>"], "stop")]
+    events = await _web_turn(logged_in, text="你写完我们再聊。")
+    assert len(endpoint.requests) == 1 and PRIVATE_CHOICE_PROMPT in _prompt(endpoint.requests[0])
+    assert any(name == "turn.deferred" for name, _ in events)
+    assert not any(name == "delta" for name, _ in events)
+    async with session_scope() as session:
+        source = await session.scalar(select(Message).where(Message.role == "user"))
+        assert source.handled_as == "deferred"
+
+
+@pytest.mark.parametrize("reply", [SILENCE_MARKER, "在呢。"])
+async def test_history_shows_whether_the_request_got_a_reply(logged_in, monkeypatch, endpoint, reply):
+    await _configure(logged_in, monkeypatch)
+    window = await _new_session(logged_in.client)
+    endpoint.script = [({"content": reply}, "stop"), ({"content": "我记得。"}, "stop")]
+    await _send(logged_in.client, window, "先陪我坐一会儿吧。")
+    await _send(logged_in.client, window, "上次我说希望你怎么陪我来着？")
+    # A prior assistant message may also make recall available before the reply.
+    history = [m["content"] for m in endpoint.requests[-1]["messages"]
+               if m["role"] == "user" and "先陪我坐一会儿吧" in m["content"]]
+    assert len(history) == 1
+    assert ("当时这条没有回复" in history[0]) == (reply == SILENCE_MARKER)
+
+
+async def test_tool_turn_decides_only_after_observation(logged_in, monkeypatch, endpoint):
+    await _configure(logged_in, monkeypatch, tools=True)
+    endpoint.script = [
+        ([{"content": "<<再提 30 手表>>不能发"}, {"tool_calls": [{
+            "index": 0, "id": "clock", "type": "function",
+            "function": {"name": "clock_now", "arguments": '{"tz":"Asia/Shanghai"}'},
+        }]}], "tool_calls"),
+        ({"content": "这次我核对过了。"}, "stop"),
+    ]
+    events = await _web_turn(logged_in, text="手表好像慢了。")
+    assert len(endpoint.requests) == 2 and PRIVATE_CHOICE_PROMPT in _prompt(endpoint.requests[0])
+    assert endpoint.requests[1]["messages"][-1]["role"] == "tool"
+    assert "".join(data["text"] for name, data in events if name == "delta") == "这次我核对过了。"
+    async with session_scope() as session:
+        assert not await session.scalar(select(IntentRow))
+
+
+@pytest.mark.parametrize("reply", ["我在。", SILENCE_MARKER])
+async def test_followup_database_failure_does_not_lose_private_choice(logged_in, monkeypatch, endpoint, reply):
+    await _configure(logged_in, monkeypatch)
+    invoked = []
+
+    async def broken(session, **kwargs):
+        invoked.append(kwargs["source_ref"])
+        await session.execute(sql("SELECT 1 / 0"))
+
+    monkeypatch.setattr("ling.domains.intent.service.record_followup", broken)
+    endpoint.script = [({"content": "<<再提 30 手表>>" + reply}, "stop")]
+    events = await _web_turn(logged_in, text="手表好像慢了。")
+    assert events[-1][0] == "turn.completed"
+    async with session_scope() as session:
+        source = await session.scalar(select(Message).where(Message.role == "user"))
+        assert invoked == [f"msg:{source.id}"]
+        assert source.handled_as == ("ignored" if reply == SILENCE_MARKER else "replied")
+        output = await session.scalar(select(Message.text).where(Message.role == "actor"))
+        assert (output or "") == ("" if reply == SILENCE_MARKER else reply)
+
+
+@pytest.mark.parametrize("text", ["1 < 2", "1<<2", "尾巴 <", "尾巴 <<", "abc <<等会回 90>>"])
+def test_private_stream_preserves_text_and_other_markers(text):
+    stream = FollowupStream()
+    assert "".join(stream.feed(c) for c in text) + stream.finish() == text
+
+
+@pytest.mark.parametrize("raw", [
+    "<<再提 30 不在这条消息里的事>>", "<<再提 30 答辩", "<<再提 30 答辩>><<再提 30 答辩>>",
+    "<<再提 0 答辩>>", "<<再提 10000 答辩>>",
+])
+def test_incomplete_or_unattributable_intent_never_leaks_or_schedules(raw):
+    stream = FollowupStream()
+    assert "".join(stream.feed(c) for c in raw) == ""
+    assert stream.followup("答辩") is None

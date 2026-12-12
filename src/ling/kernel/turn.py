@@ -135,6 +135,7 @@ from ling.kernel.memory_tools import (
     recall_shared_arrangement,
 )
 from ling.kernel.outbound_hygiene import repair_orphan_tool_calls
+from ling.kernel.private_interaction import FollowupStream
 from ling.kernel.self_recall import choose_recall, execute_recall, rejected
 from ling.kernel.stream_log import StreamLog
 from ling.kernel.tool_view import EMERGENCY_STOP_FILENAME, EmergencyStopRegistry, compile_tool_view
@@ -981,6 +982,7 @@ class TurnCoordinator:
         jargon_audience: GroupJargonAudience | None = None,
         focus_only: bool = False,
         direct_inbound_debug: bool = False,
+        choose_in_reply: bool = False,
         qq_browse: QQBrowse | None = None,
         dialogue_media: Callable[[], Awaitable[list[ChatMessageIn]]] | None = None,
     ) -> asyncio.Queue[TurnStreamEvent | None]:
@@ -1012,6 +1014,7 @@ class TurnCoordinator:
                 jargon_audience=jargon_audience,
                 focus_only=focus_only,
                 direct_inbound_debug=direct_inbound_debug,
+                choose_in_reply=choose_in_reply,
                 qq_browse=qq_browse, dialogue_media=dialogue_media,
             ),
             name=f"turn:{turn_id}",
@@ -1066,6 +1069,7 @@ class TurnCoordinator:
         jargon_audience: GroupJargonAudience | None = None,
         focus_only: bool = False,
         direct_inbound_debug: bool = False,
+        choose_in_reply: bool = False,
         qq_browse: QQBrowse | None = None,
         dialogue_media: Callable[[], Awaitable[list[ChatMessageIn]]] | None = None,
     ) -> None:
@@ -1190,6 +1194,12 @@ class TurnCoordinator:
                 # 省略"（或反过来）的可能，而那种不一致不会报错，只会让输出
                 # 看起来莫名其妙。
                 is_group_window = is_group_visibility(window.visibility)
+                choose_in_reply = (
+                    choose_in_reply and not is_group_window and not direct_inbound_debug
+                    and config.dialogue.private_may_stay_silent and attempt == 1 and not focus_only
+                )
+                if choose_in_reply:
+                    stream_state.followup = FollowupStream()
                 source_generation = await session.scalar(
                     select(Subject.forget_generation).where(Subject.id == subject_id)
                 )
@@ -1306,6 +1316,7 @@ class TurnCoordinator:
                     is_group=is_group_window,
                     # 请求路径已把本轮用户消息落库，这里必须排除以免重复输入
                     current_turn_id=turn_id,
+                    choose_in_reply=choose_in_reply,
                     # **当前这句**用本次称呼（群里 = 群名片优先）署名，而不是
                     # 库里那一列：`compile` 会优先用它，改名下一句就生效，
                     # 不必等 `identity.observe_display_name` 的旁路落库。
@@ -2355,6 +2366,7 @@ class TurnCoordinator:
                         # 话一定拿得到观察"。
                         delivered = await self._stream_follow_up(
                             messages=messages,
+                            choose_in_reply=choose_in_reply,
                             instruction=self._watch_follow_up_fact(
                                 observation=observation, skipped=None,
                                 denied_kind=str(denied_kind) if denied_kind else None,
@@ -2370,6 +2382,7 @@ class TurnCoordinator:
                     elif skipped and (not delivered.strip() or withheld or must_rewrite):
                         delivered = await self._stream_follow_up(
                             messages=messages,
+                            choose_in_reply=choose_in_reply,
                             instruction=self._watch_follow_up_fact(
                                 observation=observation, skipped=str(skipped),
                                 denied_kind=str(denied_kind) if denied_kind else None,
@@ -2406,6 +2419,7 @@ class TurnCoordinator:
                 await self._finalize(
                     derive_input_facts=not quoted_external_content and not focus_only and not worldbook_private
                     and (qq_browse is None or (qq_browse.private_chat and not qq_browse.opened)),
+                    private_choice=stream_state.followup,
                     worldbook_private=worldbook_private,
                     conversation=conversation,
                     persona_id=persona_id,
@@ -3030,9 +3044,11 @@ class TurnCoordinator:
         token: object,
         queue: asyncio.Queue[TurnStreamEvent | None],
         held_by_me: bool,
+        choose_in_reply: bool = False,
     ) -> str:
         """Generate a replacement reply within the existing turn."""
         follow_up = ChatMessageIn(role="user", content=instruction)
+        control = FollowupStream() if choose_in_reply else None
         text = ""
         hold = ""
         speech_hold = ""
@@ -3046,8 +3062,9 @@ class TurnCoordinator:
                     break
                 if not chunk.delta:
                     continue
-                text += chunk.delta
-                visible_delta, speech_hold = stream_safe_voice_and_silence(speech_hold + chunk.delta)
+                piece = control.feed(chunk.delta) if control else chunk.delta
+                text += piece
+                visible_delta, speech_hold = stream_safe_voice_and_silence(speech_hold + piece)
                 hold += visible_delta
                 # 同一个过滤器：这条补生成的正文里也可能出现撤回标记。
                 ready_bracket, hold_bracket = stream_safe_brackets(hold)
@@ -3069,6 +3086,8 @@ class TurnCoordinator:
             # 补一次生成失败：正文仍然是空的 → 什么都不发（不是伪装成功）
             logger.info("同轮跟进生成失败：%s", exc.kind.value)
             return ""
+        if control:
+            text += control.finish()
         cleaned, _refs = parse_watch_markers(stream_safe_speech(text)[0])
         return cleaned
 
@@ -3172,6 +3191,7 @@ class TurnCoordinator:
         # （选择晚点回），只是这一轮没有话要说。塞进任何一条现有分支都会让
         # 库里写着 `failed`，而用户看到的是一条"她说等会儿"的正常轮次。
         handled_as: str | None = None,
+        private_choice: FollowupStream | None = None,
         voice_state: _VoiceTurn | None = None,
         context_sources: Sequence[str] = (),
         recalled_keys: Sequence[str] = (),
@@ -3585,6 +3605,37 @@ class TurnCoordinator:
             await conversation.correct_handled_for_turn(
                 turn_id, outcome="failed", reason="生成失败，没有内容"
             )
+        if (private_choice is not None and state is TurnState.completed
+                and (handled_as == "silence" or has_output)):
+            silent = handled_as == "silence"
+            emit_event(
+                logger, logging.INFO, event_name="reply_decision_made",
+                message="本轮选择沉默" if silent else "本轮选择回应",
+                attributes={
+                    "turn_id": turn_id, "model_status": "ok", "is_group": False, "hard_rule": False,
+                    "decision": "silence" if silent else "reply",
+                    "skip_code": "model_chose_silence" if silent else "model_replied",
+                    "reason": "主对话选择沉默" if silent else "主对话选择回应",
+                },
+            )
+            if derive_input_facts and not worldbook_private and (intent := private_choice.followup(user_text)):
+                from ling.domains.intent.service import record_followup
+
+                # A failed optional intent (including a concurrent duplicate) must not
+                # roll back a streamed reply or a completed decision to stay silent.
+                try:
+                    async with conversation.session.begin_nested():
+                        message_id = await conversation.session.scalar(select(Message.id).where(
+                            Message.window_id == window_id, Message.turn_id == turn_id, Message.role == "user",
+                            Message.sender_subject_id == subject_id, Message.text == user_text, active_message(),
+                        ).limit(1))
+                        if message_id:
+                            await record_followup(
+                                conversation.session, actor_id=self._actor_id, followup=intent, subject_id=subject_id,
+                                window_id=window_id, source_ref=f"msg:{message_id}",
+                            )
+                except Exception as exc:
+                    logger.warning("本轮跟进意图未保存 type=%s", type(exc).__name__)
         # A poll prompt can include other visible speakers. Never attribute that
         # synthetic batch to the selected participant for memory or relationship writes.
         if derive_input_facts:
@@ -4260,11 +4311,15 @@ class TurnCoordinator:
                     # 同一位置），闭包里的 `nonlocal delivered` 只是把同一份
                     # 原文再记一次（幂等：`delivered` 不以它为准）。
                     if chunk.delta:
-                        delivered += chunk.delta
-                        streamed += chunk.delta
-                        visible = await on_visible(chunk.delta)
+                        piece = state.followup.feed(chunk.delta) if state.followup else chunk.delta
+                        delivered += piece
+                        streamed += piece
+                        visible = await on_visible(piece)
                         if not visible:
                             withheld_any = True
+                if state.followup and not state.stopped and (suffix := state.followup.finish()):
+                    delivered += suffix
+                    await on_visible(suffix)
             except ModelError as exc:
                 state.delivered = delivered
                 state.target_label = target_label
@@ -4393,8 +4448,13 @@ class TurnCoordinator:
                         if getattr(token, "stopped", False):
                             state.stopped = True
                             break
+                        if state.followup:
+                            piece = state.followup.feed(piece)
                         delivered += piece
                         await on_visible(piece)
+                    if state.followup and not state.stopped and (suffix := state.followup.finish()):
+                        delivered += suffix
+                        await on_visible(suffix)
                     state.delivered = delivered
                     state.target_label = target_label
                     return
@@ -4954,6 +5014,7 @@ class _StreamState:
     target_label: str | None = None
     error: ModelError | None = None
     outcomes: list[StreamOutcome] = field(default_factory=list)
+    followup: FollowupStream | None = None
     # 「这一轮被用户按了停止」必须跟着正文一起传出来。
     #
     # 它是**状态**而不是局部变量：生成循环在 `_stream_main_text` 里，而
