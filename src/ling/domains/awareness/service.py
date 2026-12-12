@@ -341,7 +341,7 @@ class AwarenessService:
         from ling.domains.personal_facts import clause_level_personal_fact_gate
 
         # 只把完整陈述提升为跨窗口事实。疑问、假设和引语仍留在当轮对话。
-        clauses = []
+        clauses: list[str] = []
         for sentence in re.findall(r"[^。！!？?\n]+[。！!？?]?", user_text):
             if re.search(r'[？?“”「」"『』]|如果|假如|假设|要是|的话|比如|例如|[：:]', sentence):
                 continue
