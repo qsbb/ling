@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.config import Settings
 from ling.domains.activity.service import ActivityService, InvalidTransition
+from ling.domains.agenda.timeline import motivation_excerpts
 from ling.domains.desktop import local_workshop
 from ling.domains.desktop import service as desktop
 from ling.domains.intent.service import IntentService
@@ -79,6 +80,8 @@ async def _decision(
         context = {
             "角色": persona.system_prompt[:1600] if persona and persona.system_prompt else "",
             "兴趣性格": persona.traits if persona else {},
+            "动机和习惯": motivation_excerpts(persona.system_prompt or "") if persona else [],
+            "个人边界": persona.boundaries if persona else [],
             **data,
         }
     try:

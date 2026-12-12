@@ -235,6 +235,8 @@ async def test_generated_draft_stays_with_its_target_or_equivalent_fallback(logg
     await _write_persona(logged_in, system_prompt=global_prompt, traits={}, boundaries=[])
     one = await logged_in.client.post('/v1/personas', json={
         'display_name': 'one', 'system_prompt': 'SYNTHETIC_TARGET_PERSONA_ONE',
+        'traits': {'兴趣': '一起画水彩'}, 'boundaries': ['私人约定不外传'],
+        'scenario_prompts': {'private': '熟人间简短招呼', 'live': '只在直播里唱歌'},
     })
     two = await logged_in.client.post('/v1/personas', json={
         'display_name': 'two', 'system_prompt': 'SYNTHETIC_TARGET_PERSONA_TWO',
@@ -272,6 +274,8 @@ async def test_generated_draft_stays_with_its_target_or_equivalent_fallback(logg
     await worker.handle_proactive_draft({})
     assert len(router.prompts) == 1
     assert 'SYNTHETIC_TARGET_PERSONA_ONE' in router.prompts[0]
+    assert all(item in router.prompts[0] for item in ('一起画水彩', '私人约定不外传', '熟人间简短招呼'))
+    assert '只在直播里唱歌' not in router.prompts[0]
     assert global_prompt not in router.prompts[0] and 'SYNTHETIC_TARGET_PERSONA_TWO' not in router.prompts[0]
     async with session_scope() as session:
         row = await session.get(ProactiveOpportunity, 'opp-target-test')

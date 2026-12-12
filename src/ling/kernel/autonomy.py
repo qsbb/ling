@@ -834,7 +834,6 @@ def make_persona_reader(
     """
 
     async def _read() -> str:
-        from ling.domains.persona.scenarios import render
         from ling.domains.persona.service import PersonaService
 
         # ``persona_id=None`` 时由服务解析**当前激活**的人格（`persona_id` 参数
@@ -846,25 +845,7 @@ def make_persona_reader(
             from ling.domains.persona.service import empty_persona_view
 
             view = empty_persona_view(str(persona_id or ""))
-        from ling.domains.persona.service import format_traits
-
-        parts: list[str] = []
-        if view.system_prompt:
-            parts.append(str(view.system_prompt))
-        # traits 也要进"要不要开口"的判断——不然"她在群里话多"这种设定
-        # 影响不到她插不插话。
-        rendered = format_traits(getattr(view, "traits", None))
-        if rendered:
-            parts.append(rendered)
-        # 边界是操作者自己定的，属于"她是谁"的一部分，要一起给
-        for item in view.boundaries or []:
-            parts.append(f"- {item}")
-        # 场景提示放在最后：它是对"这一场"的补丁，读起来应该紧贴判断。
-        if scenario:
-            hint = render(getattr(view, "scenario_prompts", None), scenario)
-            if hint:
-                parts.append(f"这一场的处理方式：{hint}")
-        return "\n".join(parts).strip()
+        return view.decision_context(scenario)
 
     return _read
 

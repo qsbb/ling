@@ -1890,6 +1890,21 @@ async def _persona_situation(
     return lines
 
 
+def motivation_excerpts(narrative: str) -> list[str]:
+    """从人设正文保留简短、自述的动机或习惯，包括同句中的例外。"""
+    items: list[str] = []
+    for sentence in re.split(r"[。！？!?\n]", narrative):
+        text = sentence.strip()
+        if not re.match(r"^(?:我|她|他)(?:平时|通常|一直|其实|总是|更|最|很|不太|不)?"
+                        r"(?:喜欢|偏爱|重视|在意|习惯|希望|想要|宁愿|享受|热爱|讨厌|倾向)", text):
+            continue
+        if len(text) <= PERSONA_MAX_ITEM_CHARS and text not in items:
+            items.append(text)
+            if len(items) == PERSONA_MAX_ITEMS:
+                break
+    return items
+
+
 async def build_persona_projection(
     session: AsyncSession,
     persona_id: str,
@@ -1902,7 +1917,7 @@ async def build_persona_projection(
     几点是**硬约束**，不是风格选择：
 
     - **不塞完整 ``system_prompt``**：正文可能几千字，每晚全文截断喂进去既超预算、
-      又把安全边界和写作风格混在一起。关键设定应由人设编辑/迁移提取成可审计的
+      又把安全边界和写作风格混在一起。保留作者的简短动机自述和
       结构化短项（``traits`` / ``boundaries`` / ``scenario_prompts``）。
     - **缺字段写"未知"**：空白处不编人格。
     - **先限条数、单条长度，再压到 ≤400 输入 token**：超预算时按固定优先级
@@ -1956,8 +1971,9 @@ async def build_persona_projection(
             continue
         buckets[bucket].append(f"{_short(key, 16)}：{text}")
 
+    motives = motivation_excerpts(persona.system_prompt or "") if persona else []
     sections: dict[str, list[str]] = {
-        "personality": buckets["personality"],
+        "personality": (motives + buckets["personality"])[:PERSONA_MAX_ITEMS],
         "values": buckets["values"],
         "habits": buckets["habits"],
         "interests": buckets["interests"],

@@ -142,7 +142,7 @@ async def draft_bound_pending(
             text = await draft_for(
                 None, opportunity=opportunity, router=router,
                 config_reader=FixedConfigReader(snapshot.config),
-                persona=str(persona.system_prompt or "") if persona is not None else "",
+                persona=persona.decision_context("private") if persona is not None else "",
                 voice_help_for=hint,
             )
             content, modality, rejected = interpret_draft(text) if text is not None else (None, "text", False)

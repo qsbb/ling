@@ -890,6 +890,16 @@ async def test_persona_projection_marks_unknowns_and_never_leaks_system_prompt(
     assert projection.truncated is False
 
 
+async def test_persona_projection_keeps_motives_and_exceptions(web_env: TestEnv) -> None:
+    for motive in ("我最喜欢清晨独自看书，不过周末想和朋友去散步", "我最喜欢晚上结伴跳舞"):
+        await _seed_persona(system_prompt="私下的身份说明。" * 250 + motive + "。")
+        async with session_scope() as db:
+            projection = await build_persona_projection(db, web_env.settings.persona_id)
+        assert motive in projection.as_dict()["personality"]
+        assert "私下的身份说明" not in str(projection.as_dict())
+        assert projection.token_estimate <= projection.token_limit
+
+
 async def test_persona_projection_without_persona_row_is_unknown(web_env: TestEnv) -> None:  # noqa: ARG001
     """没有人设行也不能崩：写"未知"，不从空白处编人格。"""
     async with session_scope() as session:

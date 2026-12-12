@@ -27,6 +27,7 @@ def test_catalog_keys_are_stable() -> None:
         "group",
         "group_mentioned",
         "group_unaddressed",
+        "live",
     }
 
 
@@ -87,6 +88,6 @@ def test_clean_overrides_truncates_long_text() -> None:
 
 @pytest.mark.parametrize("key", sorted(known_keys()))
 def test_each_key_resolves_to_its_own_default(key: str) -> None:
-    """四个键不能共用一条默认——那等于没有分场景。"""
+    """各个键不能共用一条默认——那等于没有分场景。"""
     others = [s.default for s in SCENARIOS if s.key != key]
     assert SCENARIO_BY_KEY[key].default not in others

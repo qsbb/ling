@@ -213,6 +213,11 @@ async def test_only_played_viewers_belong_to_room_memory(logged_in, monkeypatch,
     monkeypatch.setattr(worker, "get_settings", lambda: env.settings)
     monkeypatch.setattr(worker, "_MEMORY_ROUTER", Router())
     monkeypatch.setattr(worker, "refresh_memory_router_if_stale", no_router_refresh)
+    persona = await env.client.put("/v1/persona", json={
+        "system_prompt": "私密人设正文", "traits": {"兴趣": "私密收藏"},
+        "scenario_prompts": {"private": "私聊语气", "live": "喜欢分享电影配乐，语言简练"},
+    })
+    assert persona.status_code == 200
     async with session_scope() as db:
         db.add(MemoryRow(
             id="private-sentinel", kind="episode", text="不得进直播模型的私聊哨兵",
@@ -287,7 +292,9 @@ async def test_only_played_viewers_belong_to_room_memory(logged_in, monkeypatch,
         assert "改名后的观众" in prompts[-1]
         assert "近期公开弹幕摘要" not in json.loads(prompts[-1])
         assert "常问电影配乐" in prompts[-1]
-        assert "不得进直播模型的私聊哨兵" not in prompts[-1]
+        assert "喜欢分享电影配乐，语言简练" in prompts[-1]
+        for private in ("不得进直播模型的私聊哨兵", "私密人设正文", "私密收藏", "私聊语气"):
+            assert all(private not in prompt for prompt in prompts)
         async with session_scope() as db:
             account = await db.scalar(select(ActorAccount).where(
                 ActorAccount.connector_instance == "custom-http.bili-live",

@@ -75,6 +75,16 @@ class PersonaView:
     anti_prompt_leak: bool = False
     deny_ai_assistant: bool = False
 
+    def decision_context(self, scenario: str | None = None) -> str:
+        """让接话选择和私聊起草使用同一份生效人设。"""
+        from ling.domains.persona.scenarios import render
+
+        parts = [self.system_prompt, format_traits(self.traits)]
+        parts.extend(f"- {item}" for item in self.boundaries or [])
+        if scenario and (hint := render(self.scenario_prompts, scenario)):
+            parts.append(f"这一场的处理方式：{hint}")
+        return "\n".join(part for part in parts if part).strip()
+
 
 # --------------------------------------------------------------------------- #
 # 「人设是否为空」——**唯一的判据**，注入侧与 API 都问这一个函数

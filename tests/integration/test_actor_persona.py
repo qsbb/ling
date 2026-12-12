@@ -32,7 +32,7 @@ async def test_renaming_persona_invalidates_name_cache(logged_in) -> None:
 
 
 async def test_persona_exposes_scenario_catalog(logged_in: TestEnv) -> None:
-    """默认情况下四个场景都在，且都标着"用的是默认"。"""
+    """默认情况下全部场景都在，且都标着"用的是默认"。"""
     response = await logged_in.client.get("/v1/persona")
     assert response.status_code == 200, response.text
     body = response.json()
@@ -43,6 +43,7 @@ async def test_persona_exposes_scenario_catalog(logged_in: TestEnv) -> None:
         "group",
         "group_mentioned",
         "group_unaddressed",
+        "live",
     }
     for scenario in scenarios.values():
         assert scenario["text"] == scenario["default_text"]
