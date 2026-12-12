@@ -1,61 +1,81 @@
-# ling
+# Ling
 
-**一个可自托管的 AI 角色系统。** 角色有持续的人格、记忆、情绪、关系和日程，会根据当下的情境决定是否回复，也能在策略允许时主动联系你。
+**一个可以自托管的 AI 角色系统。** 你可以为角色写下性格和兴趣，安排作息，决定她能记住什么、在哪些渠道联系你。除了和你聊天，她也能在日程允许时自己选择活动。
 
-角色独立于聊天平台运行，不依赖第三方机器人框架。你可以直接在 Web 控制台里跟她聊天，也可以接入 QQ 官方机器人或 OneBot（如 NapCat）。
+比如，给她一个喜欢写短篇小说的人设。下午她可能在作品区存下一段草稿，晚上你聊起答辩，她可以先听你说。下次继续写时，她能读取上次保存的内容。你可以从活动记录核对她做了什么，从记忆库查看她记住了什么。
+
+[快速开始](#快速开始) · [升级与运维](#升级与运维) · [功能说明](docs/FEATURES.md) · [部署手册](docs/DEPLOYMENT.md) · [更新记录](CHANGELOG.md)
 
 ## 快速开始
 
-在 Linux 宿主机准备 Git、Bash、Python 3、curl、Docker Engine 和 Docker Compose v2。以下命令会在当前目录新建 `ling`，生成配置、构建前端和 API 镜像，并启动服务。没有 pnpm 时，前端在 Docker 中构建。
+Web 控制台可以独立使用，无需接入聊天平台或安装机器人框架。准备一台 Linux 主机，安装 Git、Bash、Python 3、curl、Docker Engine 和 Docker Compose v2。要和真实模型对话，还需准备可用的模型服务。
+
+### 一行安装
+
+在准备存放源码的目录运行以下命令。它会新建 `ling` 目录，生成配置，构建并启动 Web 控制台、API、后台任务和 PostgreSQL。宿主机没有 pnpm 时，安装器会在 Docker 中构建前端。
 
 ```bash
 git clone --depth 1 https://github.com/qsbb/ling.git ling && cd ling && bash deploy/install.sh
 ```
 
-1. 打开安装结束时显示的控制台地址。全新源码安装的宿主端口默认是 `18080`。
-2. 用默认账号 `ling` 登录。通过 `bash deploy/install.sh --logs api` 查看随机初始密码；首次登录后须改密。不要分享启动日志里的口令。
-3. 在「设置 → 供应商」添加模型服务并保存密钥，为 `dialogue.fast` 绑定模型，最后发布设置。在 Web 聊天页发一条消息确认配置，之后再按需[接入 QQ](docs/DEPLOYMENT.md#6-接入-qqonebot-v11)。
+已有预构建镜像的用户请按[镜像模式部署](docs/DEPLOYMENT.md#11-镜像模式部署推荐)。同一实例只能选择一种部署方式。
 
-想部署已经构建的镜像、不在宿主构建源码？走[镜像模式](docs/DEPLOYMENT.md#11-镜像模式部署推荐)。两种模式的命令不能混用。
+### 第一次对话
+
+1. 打开安装结束时显示的控制台地址。全新源码安装默认使用宿主端口 `18080`。服务默认提供 HTTP，面向公网访问前请先配置 [HTTPS 反向代理](docs/DEPLOYMENT.md#91-启用-tls自己前置反代)。
+2. 在安装目录执行 `bash deploy/install.sh --logs api`，用默认账号 `ling` 和日志中的随机初始密码登录，按提示改密。请勿分享含口令的日志。
+3. 在「设置 → 供应商」添加[模型服务](docs/DEPLOYMENT.md#3-设置模型唯一入口)，保存密钥并为主对话 `dialogue.fast` 绑定模型。保存草稿后点击发布，下一轮开始使用新配置。
+4. 在 Web 新建会话，发一条消息确认模型可以回复。再按需配置[人设、记忆与工具](docs/FEATURES.md)，或接入 [QQ 官方机器人](docs/DEPLOYMENT.md#64-qq-官方机器人qq-开放平台--qq-bot) 和 [OneBot V11](docs/DEPLOYMENT.md#6-接入-qqonebot-v11)。OneBot 需要另行运行 NapCat 等兼容端。
+
+## 日常使用
+
+| 场景 | Ling 怎样处理 |
+| --- | --- |
+| 设定角色 | 可以直接写人设，也可以从文档提取草稿，核对原文后按用途和可见范围发布。 |
+| 安排生活 | 在作息和已确认约定之间安排活动。到了活动节点，角色可以选择行动、休息或继续上次的事。工具执行结果会影响下一步选择。 |
+| 收到消息 | 符合条件的普通私聊可以在一次模型请求中决定是否开口并写出回复。引用、工具调用和需要单独判断的场景可能增加请求。 |
+| 回顾经历 | 后台从对话中提炼记忆，区分本人陈述、外部观察和模型推断。你可以核对来源、更正或撤回自己的记忆。 |
+| 跨渠道相处 | 先确认账号归属和可见范围。私聊内容不会自动带进群聊。主动联系还要经过授权、勿扰时段、频率和渠道能力检查。 |
+
+图片、视频、语音和工具需要相应的服务与授权。各渠道支持的收发方式见[功能与使用边界](docs/FEATURES.md#渠道多模态与工具)。
 
 ## 升级与运维
 
-**源码模式**：先[备份数据与配置](docs/UPDATES.md#7-源码模式怎么升级人工路径)，再从原安装目录执行：
+### 一行升级
+
+源码安装请先[备份数据和配置](docs/DEPLOYMENT.md#4-备份与恢复)，再从原安装目录执行。
 
 ```bash
 bash deploy/upgrade.sh
 ```
 
-升级脚本只接受干净工作区和 Git 快进更新。沿用原 Compose 项目名和部署参数时，它会继续使用已有的 `deploy/.env` 与数据卷。仅重建当前源码用 `bash deploy/install.sh`，它不拉取代码。旧版 `v0.0.8` 没有 `upgrade.sh`，请按[旧检出升级步骤](docs/UPDATES.md#从-v008-源码检出升级)操作。
+脚本要求 Git 工作区干净，当前分支能快进到上游版本。沿用原 Compose 项目名、部署参数和挂载路径，安装器会保留已有的 `deploy/.env` 和数据卷。请妥善保管根密钥，否则可能无法解密已保存的供应商凭据。旧版 `v0.0.8` 缺少升级脚本，见[旧检出升级步骤](docs/UPDATES.md#从-v008-源码检出升级)。
 
-| 要做什么 | 源码模式命令 |
+| 源码模式常用操作 | 命令 |
 | --- | --- |
 | 查看状态和实际端口 | `bash deploy/install.sh --status` |
 | 查看 API 日志 | `bash deploy/install.sh --logs api` |
+| 按当前源码重新构建，不拉取更新 | `bash deploy/install.sh` |
 | 停止服务并保留数据 | `bash deploy/install.sh --down` |
 
-**镜像模式**：使用[按摘要发布流程](docs/DEPLOYMENT.md#113-镜像模式的升级)。网页自动更新默认关闭；隔离环境已记录部分成功路径，但中断恢复、下载线路和故障场景尚未完成整体验收。见[更新指南](docs/UPDATES.md)及[发布验收记录](docs/evidence/release-0.0.9-acceptance.md)。
+镜像安装请[按镜像摘要升级](docs/DEPLOYMENT.md#113-镜像模式的升级)。网页自动更新默认关闭，启用前需另行部署执行器。中断恢复、加速线路和故障场景的验证范围见[更新指南](docs/UPDATES.md)和[历史发布验收记录](docs/evidence/release-0.0.9-acceptance.md)。
 
-## 能做什么
+## 开发与验证
 
-- **对话**：独立会话、流式回复、停止与重试；管理员可在 Web 控制台查看运行状态。
-- **记忆**：区分用户陈述、外部观察与模型推断；支持更正和撤回，私聊记忆不会自动进入群聊。
-- **角色状态**：人格、关系和日程会影响回复意愿；主动联系受勿扰时段、频率及渠道能力限制。
-- **渠道**：QQ 官方机器人使用开放平台；OneBot 需要单独运行兼容端。账号标识与权限配置见[部署手册](docs/DEPLOYMENT.md#6-接入-qqonebot-v11)。
+后端代码位于 [src/ling](src/ling)，其中 `kernel/` 编排对话，`domains/` 管理角色状态，`api/` 提供 HTTP 接口。[connectors](connectors) 负责渠道接入，[clients](clients) 包含 React Web 控制台与 Flutter 客户端。
 
-## 开发与文档
+按[贡献指南](CONTRIBUTING.md#本地检查)准备隔离的 PostgreSQL 测试库后，可以用受控模型回放一天，检查日程、保存草稿、插入私聊、重新读取草稿和后台提炼。以下用例只使用本地测试数据，不调用付费模型。
 
-| 想了解什么 | 从这里开始 |
-| --- | --- |
-| 本地开发、测试和贡献 | [贡献指南](CONTRIBUTING.md) |
-| 功能与使用边界 | [功能说明](docs/FEATURES.md) |
-| 部署、备份、恢复和排障 | [部署手册](docs/DEPLOYMENT.md) |
-| 配置、API、架构和验收记录 | [文档索引](docs/README.md) |
+```bash
+python -m pytest tests/integration/test_live_life_week.py::test_replay_actual_boundaries_and_workshop
+```
 
-后端位于 `src/ling/`：`kernel/` 编排对话，`domains/` 管理业务状态，`api/` 提供 HTTP 接口；`connectors/` 负责渠道接入，`clients/` 包含 React Web 控制台与 Flutter 客户端。
+[一周模拟](tests/integration/test_live_life_week.py)需要显式启用并配置兼容模型、凭据和报告路径，会产生真实模型请求和费用。测试按天抽取活动节点，使用虚构消息，不向 QQ 发信。具体事件和记录字段见[模拟脚本](tests/simulation/week.py)。
+
+更多资料见[文档索引](docs/README.md)、[安装与升级验证记录](docs/evidence/single-command-install-upgrade.md)和[贡献指南](CONTRIBUTING.md)。
 
 ## 隐私与许可
 
-业务数据存放在自管部署中，但使用外部模型、语音服务或聊天渠道时，相应请求内容仍会发给所配置的服务。不要把初始口令、`.env`、根密钥或原始备份公开。安全问题请按 [SECURITY.md](SECURITY.md) 私下报告。
+业务数据保存在自管部署中。使用外部模型、语音服务或聊天渠道时，相应的请求内容会发给你配置的服务。请勿公开初始口令、`.env`、根密钥或原始备份。安全问题请按 [SECURITY.md](SECURITY.md) 私下报告。
 
-项目使用 [AGPL-3.0-or-later](LICENSE)。其他授权选项见[许可说明](docs/LICENSING.md)。
+项目采用 [AGPL-3.0-or-later](LICENSE)。其他授权选项见[许可说明](docs/LICENSING.md)。
