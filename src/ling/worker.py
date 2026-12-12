@@ -2441,10 +2441,12 @@ async def handle_proactive_dispatch(payload: dict) -> None:
             effective = await config.effective()
             voice = VoiceReplyService(session, settings=settings)
             conversation = ConversationService(session, actor_id=settings.actor_id)
+            script = str(opportunity.draft_text or "")
+            source_bound = opportunity.target_window_id is not None
             view = await conversation.add_message(
                 window.id,
                 role="actor",
-                text=str(opportunity.draft_text or ""),
+                text="" if source_bound else script,
                 turn_id=f"proactive_{opportunity.id}",
                 origin=Origin.simulated,
             )
@@ -2471,6 +2473,15 @@ async def handle_proactive_dispatch(payload: dict) -> None:
                     subject_id=opportunity.subject_id,
                     config_reader=config,
                 )
+                if valid and source_bound:
+                    block = await share_decision(session, opportunity, now=utcnow())
+                    if block is not None:
+                        if block.terminal:
+                            opportunity.draft_text = None
+                        opportunity.last_gate_allowed = False
+                        opportunity.last_gate_reasons = [block.reason]
+                        opportunity.last_gate_at = utcnow()
+                        return False
                 if valid and binding is not None:
                     return await bound_delivery_target_allowed(
                         session, opportunity_id=opportunity.id, window_id=window.id, config_reader=config,
@@ -2484,20 +2495,25 @@ async def handle_proactive_dispatch(payload: dict) -> None:
                     prepared=prepared,
                     subject_id=opportunity.subject_id,
                     allowed=allowed,
+                    speech_text=script,
                 ):
                     await record_voice_reply(session, message)
                     await session.commit()
                     return "failed"
+                if not await allowed():
+                    message.speech_delivery_state = "cancelled"
+                    if message.audio_asset_id:
+                        await voice.media.soft_delete(message.audio_asset_id, reason="reply_cancelled")
+                        message.audio_asset_id = None
+                    await record_voice_reply(session, message)
+                    await session.commit()
+                    return "failed"
+                message.text = script
                 if connector is None:
                     message.speech_delivery_state = "delivered"
                     await record_voice_reply(session, message)
                     await session.commit()
                     return "delivered"
-                if not await allowed():
-                    message.speech_delivery_state = "cancelled"
-                    await record_voice_reply(session, message)
-                    await session.commit()
-                    return "failed"
                 delivered = await voice.deliver(
                     message,
                     connector=connector,
