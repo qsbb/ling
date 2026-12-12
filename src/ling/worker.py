@@ -778,13 +778,18 @@ async def handle_relationship_update(payload: dict) -> None:
         "你错了，别这样" 同时含"别"和"你错了"，若先判 boundary，
         就丢掉了"信任下降"这个更重要的信号（实测暴露）。
         """
-        if re.search(r"(烦|讨厌|生气|失望|你错了|受够了|不高兴)", text):
+        # 只从明确指向角色的陈述推断冲突。工作烦恼和礼貌用语不扣信任。
+        if re.search(
+            r"(?:^|[，,。！!\n])\s*(?:你错了|你让我(?:很|太)?(?:失望|生气|不高兴)"
+            r"|我(?:真的|很)?(?:讨厌你|受够你了|生你的气|对你(?:很|太)?失望))"
+            r"(?=$|[，,。！!\n])", text,
+        ):
             return "conflict"
         if re.search(r"(谢谢|辛苦|感谢|有你真好|抱抱)", text):
             return "warmth"
-        if re.search(r"(不要|别|不准|我不喜欢这样|别这样)", text):
+        if re.search(r"^(?:请|以后|麻烦)?(?:不要|别(?!人|的)|不准|我不喜欢这样)", text.strip()):
             return "boundary"
-        if re.search(r"(我叫|我喜欢|我住|我在做|我的)", text):
+        if re.match(r"我(?:叫|喜欢|住在|在做)", text.strip()) and not re.search(r"[?？]", text):
             return "disclosure"
         return None
 
@@ -807,9 +812,10 @@ async def handle_relationship_update(payload: dict) -> None:
             Message.retracted_at.is_(None), Message.memory_hidden_at.is_(None),
         ).order_by(Message.sequence.desc()).limit(1))
         special = interaction_kind(source.text) if source is not None else None
-        kind = special or _classify(user_text)
+        kind = special or _classify(source.text if source is not None else user_text)
         if kind is not None:
-            await RelationshipService(session).record_event(
+            actor_id = get_settings().actor_id
+            await RelationshipService(session, actor_id=actor_id).record_event(
                 subject_id=subject_id,
                 kind=kind,
                 origin=Origin.user_statement,
@@ -822,7 +828,7 @@ async def handle_relationship_update(payload: dict) -> None:
             # 窗口局部情绪：带具体原因，绝不跨窗口（ADR-0004 修正）。
             # 另给一条强度很低的全局趋势，让"一个人有连续心情"成立，
             # 但不携带原因与对象。
-            affect = AffectService(session)
+            affect = AffectService(session, actor_id=actor_id)
             window_id = payload.get("window_id")
 
             async def _bump(

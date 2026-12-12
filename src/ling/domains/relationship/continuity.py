@@ -17,7 +17,10 @@ _CLARIFICATION = re.compile(r"^(?:其实)?我(?:刚才|当时)?(?:不是|没有|
 _APOLOGY = re.compile(r"^(?:刚才|上次|真的|是我.{0,8}[，, ])?对不起|^我(?:向你)?道歉")
 _FULFILLMENT = re.compile(r"^(?:我|你)(?:已经)?(?:按约定|照说好的).{1,55}(?:了|完成)")
 _BREACH = re.compile(r"^你(?:又|还是).{1,35}(?:答应|说好|越界|说过|不遵守)")
-_PRESSURE = re.compile(r"赶紧|快点|怎么还不|现在就去|还没做完吗")
+_PRESSURE = re.compile(
+    r"(?:^|[，,。！!？?；;\n])\s*(?:请|麻烦)?(?:你们?)?(?:给我)?"
+    r"(?:赶紧|快点|怎么还不|现在就去|还没做完吗)"
+)
 
 
 def interaction_kind(text: str) -> str | None:
@@ -85,6 +88,15 @@ async def reply_boundaries(
 
 
 def respect_boundaries(text: str, boundaries: list[str]) -> str:
-    if blocks_topic(text, boundaries) or ("催促" in boundaries and _PRESSURE.search(text)):
-        return "我们可以聊聊别的。"
-    return text
+    if not boundaries:
+        return text
+    topics = [topic for topic in boundaries if topic != "催促"]
+
+    def blocked(sentence: str) -> bool:
+        return blocks_topic(sentence, topics) or ("催促" in boundaries and bool(_PRESSURE.search(sentence)))
+
+    if not blocked(text):
+        return text
+    sentences = re.split(r"(?<=[。！？!?\n])", text)
+    kept = "".join(sentence for sentence in sentences if not blocked(sentence)).strip()
+    return kept if kept and not blocked(kept) else "我们可以聊聊别的。"

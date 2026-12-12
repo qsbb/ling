@@ -309,6 +309,7 @@ async def share_context(
                 ))
             status = {
                 "received": "对方说已收到",
+                "understood": "对方表示理解，是否认可仍未知",
                 "misunderstood": "对方描述了与分享理由不同的理解",
                 "agreed": "对方明确认可了本次分享",
             }.get(row.acknowledgement or "", "对方是否阅读、理解或认可仍未知") if acknowledgement else (
@@ -330,11 +331,15 @@ async def acknowledge_share(
     session: AsyncSession, *, window: Window, subject_id: str, source: Message, quoted_platform_id: str | None,
 ) -> None:
     raw = source.text.strip()
+    if re.search(r"[？?「“\"]|(?:如果|假如|要是)|(?:没(?:有)?|不)(?:收|看|认同|同意|明白|懂)", raw):
+        return
     if re.search(r"我(?:之前|刚才)?(?:理解错了|误会了|以为)", raw):
         level = "misunderstood"
-    elif re.search(r"我认同|我同意|我明白你的意思|我懂你为什么", raw):
+    elif re.search(r"我(?:认同|同意)(?:了)?(?=$|[，,。！!\s]|你(?:的|说))", raw):
         level = "agreed"
-    elif re.search(r"(?:收|看)到(?:了|你发)|我看过了", raw):
+    elif re.search(r"我明白你的意思|我懂你为什么", raw):
+        level = "understood"
+    elif re.search(r"我(?:已经|刚才|刚)?(?:(?:收|看)到(?:了|你发)|看过了)", raw):
         level = "received"
     else:
         return

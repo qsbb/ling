@@ -3303,9 +3303,7 @@ class TurnCoordinator:
 
                     channel = reply_window.channel
                     if is_im_channel(channel):
-                        delivered = run_outbound_hygiene(
-                            delivered, channel=channel, subject_id=subject_id
-                        ).text
+                        delivered = run_outbound_hygiene(delivered, channel=channel).text
                 except Exception as exc:
                     logger.debug("出站卫生处理失败 turn=%s type=%s", turn_id, type(exc).__name__)
             # 用与渠道投递**同一套**分段规则：模型的换行就是她决定"分几条发"，

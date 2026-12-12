@@ -453,7 +453,8 @@ async def _accepted_share(logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch) -
     "text,level,summary",
     [
         ("青桐街我看到了。", "received", "对方说已收到"),
-        ("青桐街我明白你的意思。", "agreed", "对方明确认可"),
+        ("青桐街我明白你的意思。", "understood", "对方表示理解"),
+        ("青桐街，我同意。", "agreed", "对方明确认可"),
         ("关于青桐街，我之前理解错了。", "misunderstood", "不同的理解"),
     ],
 )
