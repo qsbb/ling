@@ -148,10 +148,12 @@ async def test_model_selects_a_fact_from_beyond_the_recent_candidate_budget(
         )))
         assert len(direct_lookups) == 2
         window_id = await _window(logged_in)
-        compiled = await ContextCompiler(session).compile(
+        # This tests retrieval quality, not the separately tested latency breaker.
+        compiled = await ContextCompiler(session, recall_timeout_seconds=30).compile(
             subject_id=logged_in.subject_id, window_id=window_id, user_text="我最喜欢什么颜色",
         )
-        assert compiled.memory_ids == ["color"]
+        assert not compiled.meta.get("recall_budget_tripped"), "fixture recall timed out"
+        assert compiled.memory_ids == ["color"], compiled.meta
 
 
 async def test_current_fact_tool_respects_the_published_memory_budget(
