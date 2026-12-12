@@ -85,10 +85,14 @@ async def test_actual_sources_collection_and_web_delivery(logged_in: TestEnv):
         first = await ProactivityService(session, actor_id="actor_ling").collect_candidates(now=now)
     async with session_scope() as session:
         second = await ProactivityService(session, actor_id="actor_ling").collect_candidates(now=now)
-        await handoff_due(session, actor_id="actor_ling", now=now)
-        await handoff_due(session, actor_id="actor_ling", now=now)
     assert first["created"] == 1
     assert second["created"] == 0 and second["skipped_duplicate"] == 1
+    # Reach-out intents have one owner: handoff, never the general collector.
+    async with session_scope() as session:
+        assert len(list(await session.scalars(select(ProactiveOpportunity)))) == 1
+        await handoff_due(session, actor_id="actor_ling", now=now)
+    async with session_scope() as session:
+        await handoff_due(session, actor_id="actor_ling", now=now)
     async with session_scope() as session:
         stored = list((await session.scalars(select(ProactiveOpportunity))).all())
         by_source = {row.source_event_id: row for row in stored}
@@ -119,6 +123,17 @@ async def test_actual_sources_collection_and_web_delivery(logged_in: TestEnv):
             ))
 
     async with session_scope() as session:
+        unreviewed = await dispatch_pending(
+            session, actor_id="actor_ling", connector=None, config_reader=NoQuietConfig(),
+            subject_timezone="Asia/Shanghai", now=now, deliver_to_web=True,
+        )
+    assert unreviewed["sent"] == 0
+    async with session_scope() as session:
+        assert await session.scalar(
+            select(Message.id).where(
+                Message.window_id == "accept_source_window", Message.role == "actor",
+            )
+        ) is None
         result = await dispatch_pending(
             session, actor_id="actor_ling", connector=None, config_reader=NoQuietConfig(),
             subject_timezone="Asia/Shanghai", now=now, deliver_to_web=True,

@@ -91,11 +91,16 @@ async def test_connectivity_separates_configured_from_proactive(
     "未配置"——用户会去翻凭据，而真正的问题是平台权限。
     """
 
+    from ling.api.routes import dashboard
+
     monkeypatch.setenv("LING_QQBOT_APP_ID", "fake-dashboard-app")
     monkeypatch.setenv("LING_QQBOT_CLIENT_SECRET", "fake-dashboard-secret")
+    # Exercise the actual probe and model binding, not the latency fallback.
+    monkeypatch.setattr(dashboard, "CONNECTIVITY_PROBE_TIMEOUT_SECONDS", 30.0)
 
     body = (await logged_in.client.get("/v1/dashboard")).json()
     data = body["sections"]["connectivity"]["data"]
+    assert not data.get("degraded"), data
     qq = next(c for c in data["channels"] if c["channel"] == "qqbot")
     assert qq["configured"] is True, qq
     assert qq["proactive_ready"] is False, qq

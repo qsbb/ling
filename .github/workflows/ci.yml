@@ -139,6 +139,24 @@ jobs:
         run: pytest -q tests/integration/test_connector_runtime_multi_acceptance.py
         env:
           LING_TEST_MODE: "1"
+      - name: 仪表盘首屏延迟验收
+        # 这两条用真实请求且断言固定的 2 秒首屏上限。
+        # 在独立时段执行，不放宽阈值或改生产配置。
+        run: >-
+          pytest -q -n 0
+          tests/integration/test_dashboard_first_paint.py::test_dashboard_core_returns_while_diagnostics_are_still_waiting
+          tests/integration/test_dashboard_first_paint.py::test_one_timed_out_day_read_does_not_hold_the_phone_or_other_cards
+        env:
+          LING_TEST_MODE: "1"
+      - name: 对话记忆与主动投递时序验收
+        # 这两条走真实 HTTP/数据库，依赖生产召回期限与投递前后状态。
+        # 与全量并行任务错开，但不放宽生产期限、不跳过原断言。
+        run: >-
+          pytest -q -n 0
+          tests/integration/test_memory_policy.py::test_bad_published_payload_falls_back_to_defaults
+          tests/integration/test_independent_activity.py::test_delivery_completion_keeps_actual_result_and_uses_default_bot_route
+        env:
+          LING_TEST_MODE: "1"
       - name: 测试
         # `-n auto` 用满 runner 的核；涉及同名数据库级锁和时间门槛的组已独立执行。
         #
@@ -150,6 +168,10 @@ jobs:
           --ignore=tests/integration/test_connector_runtime_multi_acceptance.py
           --deselect=tests/integration/test_media_read_execution.py::test_conversation_is_not_slowed_by_a_queued_job
           --deselect=tests/integration/test_media_read_execution.py::test_registration_returns_fast_while_video_is_held
+          --deselect=tests/integration/test_dashboard_first_paint.py::test_dashboard_core_returns_while_diagnostics_are_still_waiting
+          --deselect=tests/integration/test_dashboard_first_paint.py::test_one_timed_out_day_read_does_not_hold_the_phone_or_other_cards
+          --deselect=tests/integration/test_memory_policy.py::test_bad_published_payload_falls_back_to_defaults
+          --deselect=tests/integration/test_independent_activity.py::test_delivery_completion_keeps_actual_result_and_uses_default_bot_route
         env:
           LING_TEST_MODE: "1"
 

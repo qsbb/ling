@@ -299,10 +299,10 @@ LOCK_ACQUIRED=0
 lock_pid() {
   local pid=""
   if [[ -f "${LOCK_DIR}/pid" ]]; then
-    pid="$(<"${LOCK_DIR}/pid")"
+    pid="$(cat "${LOCK_DIR}/pid" 2>/dev/null)" || pid=""
   fi
   case "$pid" in
-    ''|*[!0-9]*) printf '%s' "" ; return 0 ;;
+    ''|0*|*[!0-9]*) printf '%s' "" ; return 0 ;;
   esac
   printf '%s' "$pid"
 }
@@ -310,19 +310,26 @@ lock_pid() {
 lock_started() {
   local started=""
   if [[ -f "${LOCK_DIR}/started_at" ]]; then
-    started="$(<"${LOCK_DIR}/started_at")"
+    started="$(cat "${LOCK_DIR}/started_at" 2>/dev/null)" || started=""
     started="${started//$'\n'/ }"
   fi
   printf '%s' "${started:-未知}"
 }
 
 lock_write_holder() {
-  printf '%s\n' "$$" > "${LOCK_DIR}/pid"
+  printf '%s\n' "$$" > "${LOCK_DIR}/pid.new"
   printf '%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" > "${LOCK_DIR}/started_at"
+  # Publish the complete PID in one rename, never a visible truncated file.
+  mv -f "${LOCK_DIR}/pid.new" "${LOCK_DIR}/pid"
 }
 
 # 拿不到锁就 exit 6（**专用退出码**）：调用方（cron / 更新执行器）据此区分
 # "另一个实例正在跑"和"备份本身失败"——前者重跑即可，后者需要人看。
+lock_pid_is_alive() {
+  # kill -0 can fail for another user's live process; do not reclaim it.
+  kill -0 "$1" 2>/dev/null || ps -p "$1" -o pid= 2>/dev/null | grep -q '[0-9]'
+}
+
 acquire_lock() {
   local pid
   if [[ "${FORCE_UNLOCK}" == "1" && -d "${LOCK_DIR}" ]]; then
@@ -331,20 +338,34 @@ acquire_lock() {
     rm -rf "${LOCK_DIR}" 2>/dev/null || true
   fi
   if mkdir "${LOCK_DIR}" 2>/dev/null; then
-    lock_write_holder
     LOCK_ACQUIRED=1
+    lock_write_holder
     return 0
   fi
   pid="$(lock_pid)"
-  if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+  # mkdir has already locked this output directory. A missing or invalid PID
+  # cannot distinguish an initializing owner from a crashed one.
+  if [[ -z "$pid" ]]; then
+    echo "[backup] 备份锁 PID 尚未发布或无效：${LOCK_DIR}；请稍后重试。确认无备份运行后才使用 --force-unlock" >&2
+    exit 6
+  fi
+  if lock_pid_is_alive "$pid"; then
     echo "[backup] 同目录已有备份实例在运行：pid=${pid}，启动时间=$(lock_started)" >&2
     echo "[backup] 备份锁：${LOCK_DIR}" >&2
     echo "[backup] 确认那个进程已经死掉/是残留锁时，用 --force-unlock 重跑" >&2
     exit 6
   fi
-  # 残留锁（PID 不存在或没写进来）：告警后接管。`kill -0` 对"别人的进程"也会
-  # 因 EPERM 返回非零，那种情况会被当成残留而接管——所以 pid/启动时间都留在
-  # 锁目录里，接管时打印出来，出问题能对得上。
+  # Only one contender may reclaim the same confirmed dead owner.
+  # Recheck after marking: the path might have been replaced while we waited.
+  if ! mkdir "${LOCK_DIR}/.reclaim" 2>/dev/null; then
+    echo "[backup] 另一个实例正在检查备份锁，稍后重试" >&2
+    exit 6
+  fi
+  if [[ "$(lock_pid)" != "$pid" ]] || lock_pid_is_alive "$pid"; then
+    rmdir "${LOCK_DIR}/.reclaim" 2>/dev/null || true
+    echo "[backup] 备份锁持有者已变化，稍后重试" >&2
+    exit 6
+  fi
   echo "[backup] 警告：发现残留备份锁 ${LOCK_DIR}" \
     "（pid=${pid:-未知} 启动时间=$(lock_started) 已不存在），接管并继续" >&2
   rm -rf "${LOCK_DIR}" 2>/dev/null || true
@@ -352,8 +373,8 @@ acquire_lock() {
     echo "[backup] 接管残留锁失败（${LOCK_DIR} 仍被占用），请人工检查后重跑" >&2
     exit 6
   fi
-  lock_write_holder
   LOCK_ACQUIRED=1
+  lock_write_holder
 }
 
 # 清理里**每条命令都带 `|| true`**：EXIT trap 里任何一条失败（磁盘只读、文件被别人
