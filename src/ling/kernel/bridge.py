@@ -281,6 +281,7 @@ class ReplyDelivery:
     uncertain: bool = False
     has_operation: bool = False
     group_muted: bool = False
+    confirmed_text: str = ""
 
     @property
     def delivered(self) -> bool:
@@ -1666,6 +1667,8 @@ class InboundBridge:
         )
         if ticket and ticket.followup_id:
             return self._interrupted_reply(turn, subject_id, delivery)
+        if delivery.group_muted:
+            return await self._muted_reply(turn, subject_id, delivery, media_ids, media_note)
         if reply_text and delivery.parts_sent > 0:
             # 对方真的看见了，这一句才算进客套闭环的判据（看的是双方）。
             record_actor_utterance(window.id, reply_text, actor_id=self._actor_id)
@@ -1737,7 +1740,7 @@ class InboundBridge:
             window_id=window.id,
             turn_id=turn.id,
             decision="reply",
-            reply_text=None if delivery.group_muted else reply_text,
+            reply_text=reply_text,
             delivered=delivered,
             media_evidence_ids=media_ids,
             media_note=media_note,
@@ -1750,6 +1753,30 @@ class InboundBridge:
         )
 
     # ------------------------------------------------------------ 内部
+
+    async def _muted_reply(
+        self, turn: Turn, subject_id: str, delivery: ReplyDelivery,
+        media_ids: list[str], media_note: str | None,
+    ) -> BridgeResult:
+        conversation = ConversationService(self._session, actor_id=self._actor_id, persona_id=self._persona_id)
+        await conversation.retain_confirmed_reply(
+            turn.id, window_id=turn.window_id, confirmed=delivery.confirmed_text,
+        )
+        if delivery.confirmed_text:
+            record_actor_utterance(turn.window_id, delivery.confirmed_text, actor_id=self._actor_id)
+        reason = describe_delivery(delivery)
+        handled = "replied" if delivery.parts_sent else "ignored"
+        await conversation.correct_handled_for_turn(turn.id, outcome=handled, reason=reason)
+        return BridgeResult(
+            accepted=True, reason=reason, decision="reply", handled_as=handled,
+            subject_id=subject_id, window_id=turn.window_id, turn_id=turn.id,
+            parts_sent=delivery.parts_sent, parts_total=delivery.parts_total,
+            media_evidence_ids=media_ids, media_note=media_note, processing_hard_rule=True,
+            processing_setting={
+                "key": "dialogue.group_reply_delivery_enabled", "source": "global", "value": False,
+            },
+            **_delivery_diagnostic(delivery),
+        )
 
     def _interrupted_reply(
         self, turn: Turn, subject_id: str, delivery: ReplyDelivery | None = None,
@@ -2059,6 +2086,8 @@ class InboundBridge:
         )
         if self._ticket and self._ticket.followup_id:
             return self._interrupted_reply(turn, subject_id, delivery)
+        if delivery.group_muted:
+            return await self._muted_reply(turn, subject_id, delivery, media_ids, media_note)
         delivered = delivery.delivered
         reason = describe_delivery(delivery)
         emit_event(
@@ -2093,7 +2122,7 @@ class InboundBridge:
             window_id=window.id,
             turn_id=turn.id,
             decision="reply",
-            reply_text=None if delivery.group_muted else text,
+            reply_text=text,
             delivered=delivered,
             media_evidence_ids=media_ids,
             media_note=media_note,
@@ -3456,7 +3485,7 @@ class InboundBridge:
                 await self._session.commit()
 
             if outcome.state is OperationState.cancelled:
-                return ReplyDelivery(sent, len(parts), group_muted=True)
+                return ReplyDelivery(sent, len(parts), group_muted=True, confirmed_text="\n".join(parts[:sent]))
             if outcome.skipped:
                 if outcome.state is OperationState.succeeded:
                     # 这一段上一次真的发出去过 → 跳过，但算进"已送达段数"：

@@ -9,7 +9,7 @@ from ling.capabilities.delivery import DeliveryService
 from ling.contracts.v1 import EmojiLikeAction, OperationState, PokeAction
 from ling.domains.goals.delivery_reconcile import reconcile_deliveries
 from ling.infra.db import session_scope
-from ling.infra.models import Message, Operation
+from ling.infra.models import Message, Operation, OutboxEvent
 from ling.ports.channel import OutboundMessage
 from tests.integration.conftest import TestEnv, publish_group_reply_delivery
 from tests.integration.test_onebot_loop import (
@@ -90,6 +90,14 @@ async def test_publish_mute_between_decision_and_sends(
     assert not result["delivered"] and result["parts_sent"] == after_parts
     assert len(peer.sent) == after_parts
     assert "群聊回复投递已关闭" in result["reason"]
+    async with session_scope() as session:
+        actor = await session.scalar(select(Message).where(Message.role == "actor"))
+        if after_parts:
+            assert actor is not None and actor.text == "我听到了。" and actor.delivery_confirmed_at
+        else:
+            assert actor is None or (not actor.text and not actor.delivery_confirmed_at and actor.state == "stopped")
+        extract = await session.scalar(select(OutboxEvent).where(OutboxEvent.topic == "memory.extract"))
+        assert extract is not None and "等我一下" not in str(extract.payload)
     await publish_group_reply_delivery(logged_in, enabled=True)
     assert (await _post(logged_in, event)).json()["duplicate"]
     assert len(peer.sent) == after_parts

@@ -2212,6 +2212,24 @@ class ConversationService:
         )).all()
         return self._to_view(rows[0]) if len(rows) == 1 else None
 
+    async def retain_confirmed_reply(self, turn_id: str, *, window_id: str, confirmed: str) -> None:
+        """本轮已终止且不会续发。只把有回执的段留作角色说过的话。"""
+        from sqlalchemy import update
+
+        turn = await self._session.get(Turn, turn_id)
+        if turn is None or turn.window_id != window_id:
+            return
+        draft = update(Message).where(
+            Message.turn_id == turn_id, Message.window_id == window_id, Message.role == "actor",
+            Message.attempt == turn.attempt, Message.delivery_confirmed_at.is_(None),
+        )
+        if confirmed:
+            await self._session.execute(draft.values(text=confirmed))
+            await self.confirm_reply_delivery(turn_id, window_id=window_id)
+        else:
+            await self._session.execute(draft.values(text="", state=TurnState.stopped.value))
+            await self.set_turn_state(turn_id, TurnState.stopped)
+
     async def confirm_reply_delivery(self, turn_id: str, *, window_id: str) -> None:
         """Stamp the completed reply only after its full platform delivery is confirmed."""
         from sqlalchemy import update

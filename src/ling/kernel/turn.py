@@ -3620,6 +3620,10 @@ class TurnCoordinator:
                     },
                 )
             )
+            # 分段发送时可能中途收到补充或撤销群授权。让提炼任务在读取时核对实发结果。
+            needs_receipt = self._private_ticket is not None or (
+                is_group_visibility(window_row.visibility) and window_row.channel in {"onebot", "qqbot"}
+            )
             conversation.session.add(
                 OutboxEvent(
                     id=new_id("obx"),
@@ -3630,9 +3634,8 @@ class TurnCoordinator:
                         "subject_id": subject_id,
                         "window_id": window_id,
                         "turn_id": turn_id,
-                        # 私聊可能在分段投递中被打断，提炼时只读平台确认过的原文。
-                        "actor_text": "" if self._private_ticket else delivered,
-                        **({"read_confirmed_reply": True} if self._private_ticket else {}),
+                        "actor_text": "" if needs_receipt else delivered,
+                        **({"read_confirmed_reply": True} if needs_receipt else {}),
                         "user_text": user_text,
                         "source_visibility": window_row.visibility,
                         "attempt": attempt,
