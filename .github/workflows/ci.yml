@@ -161,12 +161,13 @@ jobs:
           LING_TEST_MODE: "1"
       - name: 对话记忆与主动投递时序验收
         if: matrix.shard == 1
-        # 这两条走真实 HTTP/数据库，依赖生产召回期限与投递前后状态。
+        # 这些用例依赖生产召回期限和默认实例投递，分段发送期间需避开其他测试重配同一实例。
         # 与全量并行任务错开，但不放宽生产期限、不跳过原断言。
         run: >-
           pytest --durations=10 -n 0
           tests/integration/test_memory_policy.py::test_bad_published_payload_falls_back_to_defaults
           tests/integration/test_independent_activity.py::test_delivery_completion_keeps_actual_result_and_uses_default_bot_route
+          tests/integration/test_independent_onebot.py::test_group_handoff_checks_bot_and_expiration_but_accepts_namespace
         env:
           LING_TEST_MODE: "1"
       - name: 测试
@@ -186,6 +187,7 @@ jobs:
           --deselect=tests/integration/test_dashboard_first_paint.py::test_one_timed_out_day_read_does_not_hold_the_phone_or_other_cards
           --deselect=tests/integration/test_memory_policy.py::test_bad_published_payload_falls_back_to_defaults
           --deselect=tests/integration/test_independent_activity.py::test_delivery_completion_keeps_actual_result_and_uses_default_bot_route
+          --deselect=tests/integration/test_independent_onebot.py::test_group_handoff_checks_bot_and_expiration_but_accepts_namespace
         env:
           LING_TEST_MODE: "1"
 
