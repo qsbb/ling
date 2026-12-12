@@ -20,23 +20,24 @@ from tests.integration.test_w0_web import _new_session, _send
 
 
 @pytest.mark.parametrize(
-    "mode,text,expected",
+    "mode,text,line,expected",
     [
-        ("per_window", "我住在杭州。", False),
-        ("continuous", "我住在杭州。", True),
-        ("continuous", "他说，我住在火星。", False),
-        ("continuous", "我住在火星这句话是假的。", False),
-        ("continuous", "有人说“我住在火星”。", False),
-        ("continuous", "我住在火星吗？", False),
-        ("continuous", "如果我住在火星，能看见地球吗？", False),
+        ("per_window", "我住在杭州。", "这个人住在 杭州", False),
+        ("continuous", "我住在杭州。", "这个人住在 杭州", True),
+        ("continuous", "他说，我住在火星。", "这个人住在 火星", False),
+        ("continuous", "我住在火星这句话是假的。", "这个人住在 火星", False),
+        ("continuous", "有人说“我住在火星”。", "这个人住在 火星", False),
+        ("continuous", "我住在火星吗？", "这个人住在 火星", False),
+        ("continuous", "如果我住在火星，能看见地球吗？", "这个人住在 火星", False),
+        ("continuous", "我住在火星吧。", "这个人住在 火星", False),
+        ("continuous", "我喜欢酒吧。", "这个人喜欢 酒吧", True),
     ],
 )
-async def test_awareness(logged_in, monkeypatch, mode, text, expected):
+async def test_awareness(logged_in, monkeypatch, mode, text, line, expected):
     env = logged_in
     await _base(env, monkeypatch)
     await _set_mode(env, mode)
     await _completed_prompt(await _qq(env, 688411, text))
-    line = "这个人住在 " + ("火星" if "火星" in text else "杭州")
 
     async def inspect(visibility):
         wid = await _window(env, visibility=visibility, title="新窗口")
