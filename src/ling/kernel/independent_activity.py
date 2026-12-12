@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
-import json
 import logging
 from collections.abc import Callable
 from datetime import datetime, timedelta
@@ -31,8 +29,8 @@ from ling.infra.models import (
 from ling.infra.security import SecretBox
 from ling.kernel import activity_continuity as continuity
 from ling.kernel.activity_focus import own_clues
+from ling.kernel.behavior import request_behavior
 from ling.models.router import ModelRouter
-from ling.ports.model import ChatMessageIn, ModelError
 from ling.settings.service import ConfigService
 
 logger = logging.getLogger(__name__)
@@ -84,25 +82,7 @@ async def _decision(
             "个人边界": persona.boundaries if persona else [],
             **data,
         }
-    try:
-        text = ""
-        async with asyncio.timeout(20):
-            async for chunk, outcome in router.stream(
-                cfg,
-                profile="dialogue.fast",
-                allow_fallback=False,
-                messages=[
-                    ChatMessageIn(role="system", content=prompt),
-                    ChatMessageIn(role="user", content=json.dumps(context, ensure_ascii=False)),
-                ],
-            ):
-                if outcome.error is not None or chunk.is_tool_event() or len(text) > 4096:
-                    return {}
-                text += chunk.delta or ""
-        parsed = json.loads(text)
-        return parsed if isinstance(parsed, dict) else {}
-    except (ValueError, TimeoutError, ModelError):
-        return {}
+    return await request_behavior(router, cfg, prompt=prompt, observation=context)
 
 
 async def offer(session: AsyncSession, *, actor: str, activity_id: str, now: datetime) -> None:
