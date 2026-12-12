@@ -2733,6 +2733,10 @@ class InboundBridge:
             return bool(effective.dialogue.group_attention_deferred)
         return True
 
+    def _classify_text(self, text: str) -> tuple[bool, bool, bool]:
+        persona = self._runtime_snapshot.persona.view if self._runtime_snapshot else None
+        return classify_text(text, display_name=persona.display_name if persona else None)
+
     def _is_addressed(
         self,
         envelope: InteractionEnvelope,
@@ -2746,7 +2750,7 @@ class InboundBridge:
         抽出来是因为**两条路径都要用**：决策路径要判断"该不该接话"，
         注意力路径要判断"要不要立刻看"。两处各写一遍必然漂。
         """
-        _is_question, text_mentioned, _asked = classify_text(text)
+        _is_question, text_mentioned, _asked = self._classify_text(text)
         # 渠道提供的点名信息优先：正文里的 @ 已被剥离，
         # 只靠文本反推会永远认为"没点名"，群聊就永远不接话。
         # 「引用机器人上一条消息」同样是明确指向，必须算作被点名——
@@ -2757,12 +2761,7 @@ class InboundBridge:
         from ling.infra.models import Persona
 
         name = await self._session.scalar(select(Persona.display_name).where(Persona.id == window.persona_id))
-        names = [name] if name else []
-        names.extend(("ling", "小ling", "阿岚", "灵"))
-        return any(re.search(
-            r"(?:^|[\s，。！、,:：])" + re.escape(name) + r"(?=$|[\s，。！、,:：?？]|你)",
-            text, re.IGNORECASE,
-        ) for name in names)
+        return classify_text(text, display_name=name)[1]
 
     async def _handle_group_interest(
         self, interest: GroupInterestPlan, *, window: Window, envelope: InteractionEnvelope,
@@ -2874,7 +2873,7 @@ class InboundBridge:
         # 票据续跑时她看到这些消息的处境（见 `TicketResume.note`）。
         attention_note: str = "",
     ):  # noqa: ANN202
-        is_question, text_mentioned, explicitly_asked = classify_text(text)
+        is_question, text_mentioned, explicitly_asked = self._classify_text(text)
         if debug_target_is_other:
             text_mentioned = explicitly_asked = False
         mentioned = channel_mentioned or text_mentioned or replied_to_actor

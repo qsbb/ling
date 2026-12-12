@@ -341,7 +341,7 @@ class AutonomyTurnService:
         """
         return (
             result.decision is TurnDecision.silence
-            and "上限" in result.reason
+            and result.skip_code == "group_budget_exceeded"
         )
 
     @staticmethod

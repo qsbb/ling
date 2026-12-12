@@ -98,23 +98,24 @@ class DecisionResult:
 
 
 # 明确的点名模式：@ 已在平台层剥离，这里处理文字点名
-_NAME_PATTERNS = re.compile(r"(ling|小?ling|阿岚|灵|你(?:说|觉得|来))", re.IGNORECASE)
+_NAMES = ("ling", "小ling", "阿岚", "灵")
 _QUESTION_PATTERNS = re.compile(r"[?？]|(?:吗|呢|怎么|为什么|如何|多少|哪[个里]|是不是|能不能|可不可以)")
 _EXPLICIT_ASK = re.compile(r"(ling|你)(?:来|说|回答|讲|看看)")
 # 纯表情/无实质内容
 _EMOJI_ONLY = re.compile(r"^[\s\U0001F300-\U0001FAFF\u2600-\u27BF~`!@#$%^&*()_\-+=<>?,./;:'\"\[\]{}|\\]+$")
 
 
-def classify_text(text: str) -> tuple[bool, bool, bool]:
+def classify_text(text: str, *, display_name: str | None = None) -> tuple[bool, bool, bool]:
     """返回 (是否问句, 是否文字点名, 是否明确要求)。"""
     stripped = (text or "").strip()
     if not stripped:
         return False, False, False
-    return (
-        bool(_QUESTION_PATTERNS.search(stripped)),
-        bool(_NAME_PATTERNS.search(stripped)),
-        bool(_EXPLICIT_ASK.search(stripped)),
-    )
+    names = (*_NAMES, display_name) if display_name else _NAMES
+    named = any(re.search(
+        r"(?:^|[\s，。！、,:：?？!])" + re.escape(name) + r"(?=$|[\s，。！、,:：?？!]|你)",
+        stripped, re.IGNORECASE,
+    ) for name in names)
+    return bool(_QUESTION_PATTERNS.search(stripped)), named, named and bool(_EXPLICIT_ASK.search(stripped))
 
 
 class DecisionEngine:

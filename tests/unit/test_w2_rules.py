@@ -2325,3 +2325,34 @@ def test_irreversible_tool_without_confirmation_is_rejected() -> None:
             handler,
             allow_irreversible=True,
         )
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("你说的我听到了", False),
+        ("阿澄，你怎么看？", True),
+        ("灵，你看过这本书吗？", True),
+        ("我今天终于有灵感了", False),
+        ("我喜欢这个设计", False),
+        ("今天 feeling 很棒", False),
+    ],
+)
+async def test_group_mention(text, expected):
+    from ling.kernel.autonomy import AutonomyTurnService
+    from ling.kernel.decision import DecisionContext, classify_text
+
+    question, matched, asked = classify_text(text, display_name="阿澄")
+    choice = await AutonomyTurnService().choose(
+        DecisionContext(
+            is_group=True,
+            mentioned=matched,
+            is_question=question,
+            explicitly_asked=asked,
+            addressed_to_actor=matched,
+            recent_actor_turns=3,
+            group_turn_budget=3,
+        ),
+        text=text,
+    )
+    assert choice.respond == expected
