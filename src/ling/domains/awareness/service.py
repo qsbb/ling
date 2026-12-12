@@ -338,9 +338,19 @@ class AwarenessService:
             (r"我住在\s*([^\s，。,.！!？?]{1,20})", "这个人住在 {0}"),
             (r"我养了\s*([^\s，。,.！!？?]{1,20})", "这个人养了 {0}"),
         )
+        from ling.domains.memory.mention_policy import clause_level_personal_fact_gate
+
+        # 只把完整陈述提升为跨窗口事实。疑问、假设和引语仍留在当轮对话。
+        clauses = []
+        for sentence in re.findall(r"[^。！!？?\n]+[。！!？?]?", user_text):
+            if re.search(r'[？?“”「」"『』]|如果|假如|假设|要是|的话|比如|例如|[：:]', sentence):
+                continue
+            if not clause_level_personal_fact_gate(sentence)[0]:
+                continue
+            clauses.extend(part.strip(" 。！!") for part in re.split(r"[，,]", sentence))
         for pattern, template in patterns:
-            match = re.search(pattern, user_text)
-            if not match:
+            match = next((m for clause in clauses if (m := re.fullmatch(pattern, clause))), None)
+            if not match or match.group(1).endswith(("吗", "么", "呢")):
                 continue
             item_id = await self.record(
                 subject_id=subject_id,

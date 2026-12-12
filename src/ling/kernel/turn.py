@@ -3652,7 +3652,8 @@ class TurnCoordinator:
             try:
                 from ling.config import get_settings
                 from ling.kernel.living_hooks import (
-                    is_negative_mention_reaction,
+                    is_mention_feedback,
+                    mentioned_memories,
                     run_post_turn_metabolism,
                 )
 
@@ -3665,7 +3666,7 @@ class TurnCoordinator:
                 except Exception:  # noqa: BLE001 - 无法确认遗忘状态时 fail-closed
                     purge_open = True
                 previous_keys: tuple[str, ...] = ()
-                if not purge_open and is_negative_mention_reaction(user_text):
+                if not purge_open and is_mention_feedback(user_text):
                     try:
                         async with conversation.session.begin_nested():
                             previous = await conversation.session.scalar(
@@ -3677,11 +3678,16 @@ class TurnCoordinator:
                             )
                         if (
                             previous is not None and previous.subject_id == subject_id
-                            and previous.causation_id != turn_id
+                            and previous.causation_id and previous.causation_id != turn_id
                         ):
                             keys = previous.payload.get("recalled_keys")
                             if isinstance(keys, list):
-                                previous_keys = tuple(key for key in keys if isinstance(key, str))
+                                async with conversation.session.begin_nested():
+                                    previous_keys = await mentioned_memories(
+                                        conversation.session, subject_id=subject_id, window_id=window_id,
+                                        turn_id=previous.causation_id, feedback=user_text,
+                                        recalled=[key for key in keys if isinstance(key, str)],
+                                    )
                     except Exception as exc:  # noqa: BLE001 - 留痕读取失败不影响其余代谢
                         logger.debug("上一轮召回记录不可用 type=%s", type(exc).__name__)
                 await run_post_turn_metabolism(

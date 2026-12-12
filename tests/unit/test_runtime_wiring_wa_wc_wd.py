@@ -302,11 +302,22 @@ async def test_turn_records_recall_for_the_next_reaction(inputs, monkeypatch):
             user_text=user_text, literal_reply=True, recalled_keys=recalled_keys,
         )
 
-    await finish("first", "说说近况吧", "我比较喜欢喝拿铁。", first.memory_ids)
+    reply = "还记得那次航海展吗？我比较喜欢喝拿铁。"
+    await finish("first", "说说近况吧", reply, first.memory_ids)
     assert "我比较喜欢喝拿铁" in _prompt(await inputs.compile())
     assert events[-1].payload["recalled_keys"] == ["memory-test"]
-    session.scalar.return_value = events[-1]
+    def read_previous(statement):
+        col = statement.column_descriptions[0]
+        if col["entity"] is turn.ActorEvent:
+            return events[-1]
+        if col["entity"] is turn.Message and col["name"] == "text":
+            return reply
+        return None
+
+    session.scalar.side_effect = read_previous
+    session.execute = AsyncMock(return_value=[("memory-test", "上周参观了航海展")])
     await finish("reaction", "别提这件事了", "好，我们聊点别的。")
+    session.scalar.side_effect = None
     session.scalar.return_value = None
     after = await inputs.compile()
     assert "我比较喜欢喝拿铁" in _prompt(after)

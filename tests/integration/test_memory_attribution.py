@@ -1,0 +1,124 @@
+
+from unittest.mock import AsyncMock
+
+import pytest
+from sqlalchemy import select
+
+from ling.contracts.v1 import Origin, Visibility
+from ling.domains.memory.service import MemoryHit, MemoryService, RecallResult
+from ling.infra.db import session_scope
+from ling.infra.models import (
+    ActorEvent,
+    MemoryRow,
+)
+from ling.kernel.context import ContextCompiler
+from ling.kernel.living_hooks import MENTION_POLICIES_FILENAME, read_mention_policies
+from tests.integration.test_awareness_isolation import _set_mode, _window
+from tests.integration.test_conversation_choices import model_outputs
+from tests.integration.test_independent_activity import _base
+from tests.integration.test_independent_onebot import _completed_prompt, _qq
+from tests.integration.test_w0_web import _new_session, _send
+
+
+@pytest.mark.parametrize(
+    "mode,text,expected",
+    [
+        ("per_window", "我住在杭州。", False),
+        ("continuous", "我住在杭州。", True),
+        ("continuous", "有人说“我住在火星”。", False),
+        ("continuous", "我住在火星吗？", False),
+        ("continuous", "如果我住在火星，能看见地球吗？", False),
+    ],
+)
+async def test_awareness(logged_in, monkeypatch, mode, text, expected):
+    env = logged_in
+    await _base(env, monkeypatch)
+    await _set_mode(env, mode)
+    await _completed_prompt(await _qq(env, 688411, text))
+    line = "这个人住在 " + ("火星" if "火星" in text else "杭州")
+
+    async def inspect(visibility):
+        wid = await _window(env, visibility=visibility, title="新窗口")
+        async with session_scope() as s:
+            result = await ContextCompiler(s).compile(
+                subject_id=env.subject_id, window_id=wid, user_text="今天怎么样"
+            )
+            return [m.content for m in result.messages if line in m.content]
+
+    visible = await inspect("subject_private")
+    group = await inspect("group_scope")
+    assert bool(visible) == expected and not group
+
+
+@pytest.mark.parametrize(
+    "feedback",
+    [
+        "我记错了车次。",
+        "咱们先别提胶片摄影了，聊点别的。",
+        "我最近胃不舒服。",
+        "咱们先别提航海展了，聊点别的。",
+        "今天天气很好。",
+    ],
+)
+async def test_mentions(logged_in, monkeypatch, feedback):
+    env = logged_in
+    wid = await _new_session(env.client)
+    hits = [
+        MemoryHit(
+            key,
+            "assertion",
+            text,
+            Origin.user_statement,
+            Visibility.subject_private,
+            0.95,
+            [f"message:{key}"],
+            1.0,
+            None,
+        )
+        for key, text in (("exhibit", "上周参观了航海展"), ("photo", "最近在练习胶片摄影"))
+    ]
+    async with session_scope() as db:
+        for hit in hits:
+            db.add(
+                MemoryRow(
+                    id=hit.memory_id,
+                    subject_id=env.subject_id,
+                    kind="assertion",
+                    source_window_id=wid,
+                    text=hit.text,
+                    origin=hit.origin.value,
+                    visibility=hit.visibility.value,
+                )
+            )
+    monkeypatch.setattr(
+        MemoryService, "recall", AsyncMock(side_effect=lambda **kw: RecallResult(hits[:]))
+    )
+    outputs = ["你上次去的航海展，最喜欢哪个展品？", "好，慢慢说。", "好啊。"]
+    model_outputs(monkeypatch, env, outputs)
+    trace = []
+    for msg in ["周末可以安排些什么？", feedback, "周末可以怎么安排呢？"]:
+        events = await _send(env.client, wid, msg)
+        assert events[-1][0] == "turn.completed"
+        turn = events[-1][1]["turn_id"]
+        async with session_scope() as s:
+            event = await s.scalar(
+                select(ActorEvent).where(
+                    ActorEvent.causation_id == turn, ActorEvent.type == "turn.completed"
+                )
+            )
+            trace.append(
+                {
+                    "reply": events[-1][1]["message"]["text"],
+                    "recalled": event.payload.get("recalled_keys", []),
+                }
+            )
+    policy = read_mention_policies(env.settings.data_dir / MENTION_POLICIES_FILENAME).get(
+        env.subject_id, {}
+    )
+    assert not outputs and set(trace[0]["recalled"]) == {"exhibit", "photo"}
+    assert "photo" not in policy and "photo" in trace[-1]["recalled"]
+
+    if "航海展" in feedback:
+        assert policy["exhibit"] == "avoid_unless_asked" and "exhibit" not in trace[-1]["recalled"]
+    else:
+        assert not policy

@@ -1122,11 +1122,13 @@ class ContextCompiler:
         window_row = await self._conversation.get_window_for_turn(
             window_id, subject_id=subject_id
         )
+        from ling.kernel.visibility import group_id_from_window_ref, is_group_visibility
+
+        group_window = is_group_visibility(window_row.visibility)
+        is_group = is_group or group_window
         if getattr(window_row, "channel", None) == "onebot" and (is_group or jargon_audience is not None):
             from ling.domains.memory.group_jargon import recall_group_jargon
-            from ling.kernel.visibility import group_id_from_window_ref, is_group_visibility
 
-            group_window = is_group_visibility(window_row.visibility)
             group_id = group_id_from_window_ref(window_row.connector_window_ref) if group_window else None
             # A group turn without a valid window cannot fall through to private soft recall.
             if (is_group and group_id is not None) or (not is_group and not group_window):
