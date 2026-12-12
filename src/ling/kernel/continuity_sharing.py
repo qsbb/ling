@@ -39,7 +39,7 @@ from ling.kernel.audience import AudienceSnapshot
 from ling.kernel.autonomy import make_situation_reader
 from ling.kernel.intent_handoff import contact_grant_current, speech_source_available
 from ling.ports.config import DialoguePolicy
-from ling.settings.service import published_memory_policy
+from ling.settings.service import published_life_policy, published_memory_policy
 from ling.settings.user_preferences import load_user_timezone
 
 SHARE_LIFETIME = timedelta(hours=16)
@@ -248,6 +248,7 @@ async def activity_draft_context(
     # 每次想起这件事都重新看一眼自己的状态。感受只供这次选择，不作为发送许可或草稿失效条件。
     situation = await make_situation_reader(
         session, actor_id=row.actor_id, window_id=item.window.id, subject_id=row.subject_id,
+        life_policy=await published_life_policy(session),
     )()
     inputs.context.update({
         "当前时间": now.isoformat(),

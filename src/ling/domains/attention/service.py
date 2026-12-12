@@ -935,6 +935,7 @@ def make_group_chooser(
                 # 是主人（这个群属于谁），不能拿来当"对谁"。
                 subject_id=speaker_subject_id,
                 include_activity=True,
+                life_policy=effective.life,
             ),
             persona_reader=make_persona_reader(
                 session, persona_id=persona_id, scenario=scenario_key_for(ctx)
