@@ -247,6 +247,7 @@ async def _link_entity_for(
 
 async def _extract_candidates(
     *, user_text: str, actor_text: str, is_group: bool, dossier_labels: list[dict] | None = None,
+    impression_choices: tuple[str, ...] = (),
 ) -> list:
     """用模型提炼候选断言；模型不可用时退回正则。
 
@@ -280,7 +281,7 @@ async def _extract_candidates(
                     role="user",
                     content=build_prompt(
                         user_text=user_text, actor_text=actor_text, is_group=is_group,
-                        dossier_labels=dossier_labels,
+                        dossier_labels=dossier_labels, impression_choices=impression_choices,
                     ),
                 )
             ]
@@ -307,7 +308,11 @@ async def _extract_candidates(
                 if chunk.delta:
                     chunks.append(chunk.delta)
         # 模型明确给出空结果，说明"确实没有可记的"，不用正则硬凑
-        return parse_candidates("".join(chunks), dossier_count=len(dossier_labels or []) if terminal == "stop" else 0)
+        return parse_candidates(
+            "".join(chunks),
+            dossier_count=len(dossier_labels or []) if terminal == "stop" else 0,
+            impression_count=len(impression_choices) if terminal == "stop" and not is_group else 0,
+        )
     except Exception as exc:  # noqa: BLE001 - 提炼失败不能影响主流程
         # **只记异常类型是不够的**：`ModelError` 有十几种原因（超时、限流、
         # 密钥无效、职责没绑…），类型名一律是 "ModelError"，光看它没法排查。
@@ -498,11 +503,8 @@ async def handle_memory_extract(payload: dict) -> None:
     - worker 异步提取，主回复不被阻塞
     - 提取失败只是"暂缓写长期记忆"，原始事件不丢，可重放
 
-    这里用**确定性规则**提取，不调用模型：
-    - 用户明确陈述的偏好/事实 → Assertion 候选（带来源事件）
-    - 每轮对话 → Episode（情节）
-    需要更强的语义提取时，把本函数换成调用 memory.extract 模型即可，
-    接口与准入规则不变。
+    一次提炼可同时选择有依据的用户陈述与角色表达过的相处感受。
+    后者作为窗口私有的原句保存，不更新关系分数。
     """
     from sqlalchemy import and_, or_, select
 
@@ -571,6 +573,8 @@ async def handle_memory_extract(payload: dict) -> None:
             window = await session.get(Window, window_id)
             if window is None or window.visibility != source_visibility:
                 return
+            if not is_group and window.channel != "web":
+                needs_receipt = True
             sender_match = Message.sender_subject_id == subject_id
             if not is_group and window.subject_id == subject_id:
                 sender_match = or_(
@@ -579,6 +583,7 @@ async def handle_memory_extract(payload: dict) -> None:
             sources = select(Message).where(
                 Message.turn_id == turn_id, Message.window_id == window_id, Message.role == "user",
                 sender_match, Message.retracted_at.is_(None), Message.memory_hidden_at.is_(None),
+                Message.recalled_at.is_(None),
             )
             matches = list(await session.scalars(sources.limit(2)))
             if len(matches) > 1:
@@ -588,7 +593,7 @@ async def handle_memory_extract(payload: dict) -> None:
                 return
             source = matches[0]
             source_ids.append(f"message:{source.id}")
-            if needs_receipt:
+            if needs_receipt and is_group:
                 actor_text = await session.scalar(select(Message.text).where(
                     Message.turn_id == turn_id, Message.window_id == window_id,
                     usable_reply(),
@@ -615,8 +620,9 @@ async def handle_memory_extract(payload: dict) -> None:
         from ling.domains.memory.extract import (
             MAX_CANDIDATES,
             Candidate,
+            ImpressionPick,
             ObjectMention,
-            expressed_impression,
+            expressed_impressions,
             fact_operation,
             gate,
         )
@@ -629,14 +635,33 @@ async def handle_memory_extract(payload: dict) -> None:
             )
             if source is not None and window is not None and not is_group else None
         )
-        usable = dossier is not None and bool(dossier.choices)
-        dossier_digest = dossier.digest() if dossier and usable else ""
+        source_text = source.text if source is not None else user_text
+        reply_id = None
+        choices: tuple[str, ...] = ()
+        if source is not None and window is not None and not is_group:
+            # IM 只能读取确认送达的原话。Web 直接使用完成轮的最终回复。
+            replies = list(await session.scalars(select(Message).where(
+                Message.turn_id == turn_id, Message.window_id == window_id, usable_reply(),
+            ).limit(2)))
+            reply = replies[0] if len(replies) == 1 else None
+            actor_text = ""
+            if reply is not None:
+                actor_text = reply.text
+                if (
+                    source_visibility in {"subject_private", "window_private"} and window.subject_id == subject_id
+                    and not source.context_sources and not reply.context_sources
+                ):
+                    reply_id = reply.id
+                    choices = expressed_impressions(actor_text)
+        options: dict[str, Any] = {}
+        dossier_digest = ""
+        if dossier and dossier.choices and dossier.reply.text == actor_text:
+            options["dossier_labels"] = [{"field": c.field, "value": c.value} for c in dossier.choices]
+            dossier_digest = dossier.digest()
+        if len(choices) > 1:
+            options["impression_choices"] = choices
         candidates = await _extract_candidates(
-            user_text=source.text if source is not None else user_text,
-            actor_text=dossier.reply.text if dossier and usable else actor_text,
-            is_group=is_group,
-            **({"dossier_labels": [{"field": c.field, "value": c.value} for c in dossier.choices]}
-               if dossier and usable else {}),
+            user_text=source_text, actor_text=actor_text, is_group=is_group, **options,
         )
         # **第二次栅栏**：模型提炼是慢操作（可能几十秒）。前面那次检查之后
         # 用户完全可能已经点了删除——不在这里再确认一次，提炼结果就会在
@@ -644,7 +669,10 @@ async def handle_memory_extract(payload: dict) -> None:
         await session.execute(select(Subject.id).where(Subject.id == subject_id).with_for_update())
         if source is not None:
             source = await session.get(Message, source.id, populate_existing=True, with_for_update=True)
-            if source is None or source.retracted_at is not None or source.memory_hidden_at is not None:
+            if (
+                source is None or source.text != source_text or source.retracted_at is not None
+                or source.memory_hidden_at is not None or source.recalled_at is not None
+            ):
                 return
         if not await claim_still_valid(session):
             logger.info(
@@ -669,7 +697,6 @@ async def handle_memory_extract(payload: dict) -> None:
             previous = await preceding_message(
                 session, window=window, subject_id=subject_id, source=source,
             )
-        source_text = source.text if source is not None else user_text
         if source_text.strip():
             episode_id = await service.record_episode(
                 subject_id=subject_id,
@@ -692,12 +719,17 @@ async def handle_memory_extract(payload: dict) -> None:
                         episode, source_text=source_text, window=window, mentions=mentions[:MAX_CANDIDATES],
                     )
 
-        if source is not None and not is_group and source_visibility in {"subject_private", "window_private"}:
-            replies = list(await session.scalars(select(Message).where(
-                Message.turn_id == turn_id, Message.window_id == window_id, usable_reply(),
-            ).limit(2).with_for_update()))
-            if len(replies) == 1 and (impression := expressed_impression(replies[0].text)) is not None:
-                reply = replies[0]
+        picks = [c.index for c in candidates if isinstance(c, ImpressionPick)]
+        # 单句保持既有原文留存。多句只有明确选中一条才留存，不能用首条代替未选择。
+        impression = choices[0] if len(choices) == 1 else None
+        if len(choices) > 1 and len(picks) == 1:
+            impression = choices[picks[0]]
+        if source is not None and reply_id and impression:
+            reply = await session.scalar(select(Message).where(
+                Message.id == reply_id, Message.turn_id == turn_id, Message.window_id == window_id,
+                Message.text == actor_text, usable_reply(),
+            ).execution_options(populate_existing=True).with_for_update())
+            if reply is not None and not reply.context_sources:
                 await service.propose(
                     MemoryProposal(
                         proposal_id=f"auto:{turn_id}:{ACTOR_IMPRESSION_SLOT}",
@@ -5012,6 +5044,32 @@ async def handle_memory_archive(payload: dict) -> None:
         )
 
 
+_SUMMARY_SCOPE = "window.summary.rewrite"
+
+
+def _summary_revision():
+    """同一窗口只记最近一次成功结果的指纹。正文、来源或覆盖范围变化都需要重算。"""
+    from sqlalchemy import Text, func
+
+    from ling.infra.models import WindowContext
+
+    material = func.json_build_array(
+        WindowContext.id, WindowContext.summary_through_sequence, WindowContext.summary_message_count,
+        WindowContext.context_sources, WindowContext.summary,
+    ).cast(Text)
+    return func.encode(func.sha256(func.convert_to(material, "UTF8")), "hex")
+
+
+def _summary_pending():
+    from ling.infra.models import IdempotencyKey, WindowContext
+
+    return ~select(IdempotencyKey.id).where(
+        IdempotencyKey.scope == _SUMMARY_SCOPE,
+        IdempotencyKey.key == WindowContext.window_id,
+        IdempotencyKey.result_ref == _summary_revision(),
+    ).correlate(WindowContext).exists()
+
+
 @handler("window.summary")
 async def handle_window_summary(payload: dict) -> None:
     """用模型把确定性摘要在后台换成更连贯的版本（可选，失败不影响主链）。
@@ -5029,11 +5087,12 @@ async def handle_window_summary(payload: dict) -> None:
     3. **重写后长度不能明显缩水**。模型很容易把十条压成一句"聊了聊近况"，
        那等于悄悄丢信息；缩到 40% 以下就不采纳。
     """
-    from sqlalchemy import select, update
+    from sqlalchemy import func, select, update
+    from sqlalchemy.dialects.postgresql import insert
 
     from ling.domains.conversation.context_sources import context_sources_available
-    from ling.infra.models import WindowContext, utcnow
-    from ling.infra.security import SecretBox
+    from ling.infra.models import IdempotencyKey, WindowContext, utcnow
+    from ling.infra.security import SecretBox, new_id
     from ling.settings.service import ConfigService
 
     window_id = str(payload.get("window_id") or "")
@@ -5047,15 +5106,24 @@ async def handle_window_summary(payload: dict) -> None:
 
     settings = get_settings()
     async with session_scope() as session:
-        ctx = (
+        # 两天的任务、重放和过期租约可能撞在一起。只互斥同窗口的改写，
+        # 不拿窗口行锁等待模型，保留聊天、撤回与更正的写入机会。
+        key = f"{_SUMMARY_SCOPE}:{window_id}"
+        if not await session.scalar(select(func.pg_try_advisory_xact_lock(func.hashtextextended(key, 0)))):
+            return
+        current = (
             await session.execute(
-                select(WindowContext).where(
-                    WindowContext.window_id == window_id, context_sources_available(WindowContext),
+                select(WindowContext, _summary_revision()).where(
+                    WindowContext.window_id == window_id, _summary_pending(),
+                    context_sources_available(WindowContext),
                 )
             )
-        ).scalar_one_or_none()
-        original = (ctx.summary or "") if ctx is not None else ""
-        if ctx is None or not original.strip():
+        ).one_or_none()
+        if current is None:
+            return
+        ctx, revision = current
+        original = ctx.summary or ""
+        if not original.strip():
             return
 
         config = ConfigService(
@@ -5086,11 +5154,20 @@ async def handle_window_summary(payload: dict) -> None:
             update(WindowContext).where(
                 WindowContext.id == ctx.id,
                 WindowContext.updated_at == ctx.updated_at,
+                _summary_revision() == revision,
                 context_sources_available(WindowContext),
-            ).values(summary=rewritten[:8000], updated_at=utcnow()).returning(WindowContext.id)
+            ).values(summary=rewritten[:8000], updated_at=utcnow()).returning(_summary_revision())
         )
         if saved is None:
             return
+        # 同事务记录改写后的版本。模型失败或来源已变化时不消费这次机会。
+        await session.execute(
+            insert(IdempotencyKey).values(
+                id=new_id("idem"), scope=_SUMMARY_SCOPE, key=window_id, result_ref=saved,
+            ).on_conflict_do_update(
+                index_elements=["scope", "key"], set_={"result_ref": saved, "created_at": utcnow()},
+            )
+        )
         logger.info("window.summary 已重写 window=%s（%d -> %d 字）", window_id, len(original), len(rewritten))
 
 
@@ -5270,49 +5347,45 @@ async def enqueue_window_summaries(limit: int = 20) -> int:
     - 每次最多 ``limit`` 个，避免一次投递把 outbox 刷满。
     - 用日期桶做幂等键：同一天同一个窗口只投一次。
 
-    **重复投递是安全的**：处理器只换措辞、不推进覆盖范围，
-    最坏情况是多花一次模型调用，不会让数据错。
+    已成功改写的同一份材料跨日跳过。重放旧任务时，处理器会再核对一次。
     """
-    from datetime import UTC, datetime, timedelta
+    from sqlalchemy import case, func, select
+    from sqlalchemy.dialects.postgresql import insert
 
-    from sqlalchemy import select
-
+    from ling.domains.conversation.context_sources import context_sources_available
     from ling.infra.models import WindowContext
 
-    bucket = datetime.now(UTC).strftime("%Y-%m-%d")
-    since = datetime.now(UTC) - timedelta(hours=24)
-    created = 0
+    now = utcnow()
+    bucket = now.date().isoformat()
+    # 保留已有日桶键。超长窗口 ID 另用短键，以免单个窗口阻断整批投递。
+    prefix = f"maint_summary_{bucket}_"
+    task_id = case(
+        (func.length(WindowContext.window_id) <= 64 - len(prefix), prefix + WindowContext.window_id),
+        else_=f"sum_{bucket}_" + func.md5(WindowContext.window_id),
+    )
     async with session_scope() as session:
         rows = (
-            (
-                await session.execute(
-                    select(WindowContext.window_id, WindowContext.summary)
-                    .where(
-                        WindowContext.summary.is_not(None),
-                        WindowContext.updated_at >= since,
-                    )
-                    .order_by(WindowContext.updated_at.desc())
-                    .limit(limit)
+            await session.execute(
+                select(task_id, WindowContext.window_id)
+                .where(
+                    WindowContext.updated_at >= now - timedelta(hours=24),
+                    func.btrim(WindowContext.summary, " \t\r\n") != "",
+                    _summary_pending(), context_sources_available(WindowContext),
+                    ~select(OutboxEvent.id).where(OutboxEvent.id == task_id).correlate(WindowContext).exists(),
                 )
+                .order_by(WindowContext.updated_at.desc(), WindowContext.window_id)
+                .limit(limit)
             )
-            .all()
+        ).all()
+        if not rows:
+            return 0
+        created_ids = await session.scalars(
+            insert(OutboxEvent).values([
+                {"id": event_id, "topic": "window.summary", "payload": {"window_id": window_id, "bucket": bucket}}
+                for event_id, window_id in rows
+            ]).on_conflict_do_nothing(index_elements=["id"]).returning(OutboxEvent.id)
         )
-        for window_id, summary in rows:
-            # 只有空白的摘要没必要重写——那不是"能改善的措辞"，
-            # 是"还没有摘要"。投进去只会让 handler 空跑一次。
-            if not (summary or "").strip():
-                continue
-            task_id = f"maint_summary_{bucket}_{window_id}"
-            if await session.get(OutboxEvent, task_id) is not None:
-                continue
-            session.add(
-                OutboxEvent(
-                    id=task_id,
-                    topic="window.summary",
-                    payload={"window_id": window_id, "bucket": bucket},
-                )
-            )
-            created += 1
+        created = len(created_ids.all())
     if created:
         logger.info("已投递窗口摘要重写 %d 条", created)
     return created
