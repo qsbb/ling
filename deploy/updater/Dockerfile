@@ -77,20 +77,6 @@ FROM docker:29.9.3-cli AS dockercli
 # `.github/workflows/ci.yml` 的 matrix——下面的构建期断言会拦住没被 CI 覆盖过的运行时。
 FROM python:3.13-alpine3.24
 
-# 构建身份：CI 从同一次运行的 commit / version / server_url 传入，写进 OCI 标注。
-# `updater-image` job 会拉回镜像、读标注并与 `github.sha` 核对（与 api 镜像同一套
-# 做法）；默认值只是让本机 `docker build` 不传参也能构建，不代表一次真实发布。
-ARG LING_COMMIT=unknown
-ARG LING_VERSION=unknown
-ARG LING_SOURCE=https://github.com/qsbb/ling
-
-LABEL org.opencontainers.image.title="ling-updater" \
-      org.opencontainers.image.description="ling 独立更新器：docker CLI + compose 插件 + python3，非 root" \
-      org.opencontainers.image.source="${LING_SOURCE}" \
-      org.opencontainers.image.version="${LING_VERSION}" \
-      org.opencontainers.image.revision="${LING_COMMIT}" \
-      org.opencontainers.image.licenses="AGPL-3.0-or-later"
-
 # docker CLI 与 compose 插件：从阶段 1 取**同一份**上游精确版本的二进制
 # （Go 静态链接，alpine/musl 之间可以直接搬）。落点必须是 docker CLI 的默认
 # 插件搜索路径 `/usr/local/libexec/docker/cli-plugins`——只有这样
@@ -163,6 +149,20 @@ COPY --chown=10002:10002 deploy/releases.json /srv/ling-code/releases.json
 RUN chmod 0755 /srv/ling-code/backup/backup.sh /srv/ling-code/backup/restore_drill.sh \
  && chmod 0644 /app/updater.py /app/registry.py /app/pull_progress.py /srv/ling-code/release/publish.py \
               /srv/ling-code/release/catalog.py /srv/ling-code/releases.json
+
+# 构建身份：CI 从同一次运行的 commit / version / server_url 传入，写进 OCI 标注。
+# `updater-image` job 会拉回镜像、读标注并与 `github.sha` 核对（与 api 镜像同一套
+# 做法）；默认值只是让本机 `docker build` 不传参也能构建，不代表一次真实发布。
+ARG LING_COMMIT=unknown
+ARG LING_VERSION=unknown
+ARG LING_SOURCE=https://github.com/qsbb/ling
+
+LABEL org.opencontainers.image.title="ling-updater" \
+      org.opencontainers.image.description="ling 独立更新器：docker CLI + compose 插件 + python3，非 root" \
+      org.opencontainers.image.source="${LING_SOURCE}" \
+      org.opencontainers.image.version="${LING_VERSION}" \
+      org.opencontainers.image.revision="${LING_COMMIT}" \
+      org.opencontainers.image.licenses="AGPL-3.0-or-later"
 
 # 只读根文件系统下必须成立的两件事：
 #   1) 不写 .pyc：importlib 从 /srv/ling-code 加载 publish.py / catalog.py 时会尝试
