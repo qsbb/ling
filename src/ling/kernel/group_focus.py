@@ -19,9 +19,8 @@ from ling.domains.attention.focused import (
     FocusedChoice,
     FocusedReadiness,
     ReadinessCheck,
-    focused_messages,
 )
-from ling.domains.attention.service import FocusedChooser
+from ling.domains.attention.service import FocusedChooser, focused_messages
 from ling.domains.conversation.service import ConversationService, MessageView, visible_to_model
 from ling.infra.models import Message, Window, utcnow
 from ling.kernel.calendar_lineage import CalendarLineage

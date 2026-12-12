@@ -8,7 +8,7 @@ from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.attention.tickets import ClaimedTicket, followup_for
-from ling.domains.conversation.service import ConversationService
+from ling.domains.conversation.service import ConversationService, visible_to_model
 from ling.infra.models import Message
 
 
@@ -29,6 +29,7 @@ class TicketResume:
     ) -> bool:
         next_batch = await followup_for(
             session, self.claim, window_id=window_id, subject_id=subject_id, merge=not confirmed,
+            visible=visible_to_model(),
         )
         if next_batch is None:
             return False

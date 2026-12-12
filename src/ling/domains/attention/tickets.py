@@ -20,7 +20,7 @@ import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from sqlalchemy import or_, select, text, update
+from sqlalchemy import ColumnElement, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
@@ -384,10 +384,9 @@ async def _return_to_pending(
 
 async def followup_for(
     session: AsyncSession, claim: ClaimedTicket, *, window_id: str, subject_id: str, merge: bool,
+    visible: ColumnElement[bool],
 ) -> AttentionTicketRow | None:
     """查看同窗本人仍可见的补充。未外发时将原批一起交给下一轮。"""
-    from ling.domains.conversation.service import visible_to_model
-
     pending = await session.scalar(select(AttentionTicketRow).where(
         AttentionTicketRow.window_id == window_id,
         AttentionTicketRow.subject_id == subject_id,
@@ -398,7 +397,7 @@ async def followup_for(
     usable = await session.scalar(select(Message.id).where(
         Message.id.in_(pending.message_ids), Message.window_id == window_id,
         Message.sender_subject_id == subject_id, Message.role == "user",
-        Message.attention_state == "unseen", Message.retracted_at.is_(None), visible_to_model(),
+        Message.attention_state == "unseen", Message.retracted_at.is_(None), visible,
     ).limit(1))
     if not usable:
         return None
