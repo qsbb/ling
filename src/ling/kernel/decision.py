@@ -19,6 +19,8 @@ import re
 from dataclasses import dataclass, field
 from enum import StrEnum
 
+from ling.domains.personal_facts import reported_speech
+
 
 class TurnDecision(StrEnum):
     """这一轮她怎么处置。
@@ -111,10 +113,19 @@ def classify_text(text: str, *, display_name: str | None = None) -> tuple[bool, 
     if not stripped:
         return False, False, False
     names = (*_NAMES, display_name) if display_name else _NAMES
-    named = any(re.search(
-        r"(?:^|[\s，。！、,:：?？!])" + re.escape(name) + r"(?=$|[\s，。！、,:：?？!]|你)",
+    aliases = "|".join(re.escape(name) for name in names)
+    calls = re.finditer(
+        rf"(?:^|[\s，。！、,:：?？!])(?:{aliases})(?=$|[\s，。！、,:：?？!]|你)",
         stripped, re.IGNORECASE,
-    ) for name in names)
+    )
+    named = False
+    for call in calls:
+        # “他说，灵，你看看”中的称呼属于转述。后一句仍然可以直接叫她。
+        prefix = stripped[:call.start()].rstrip(" \t，,：:")
+        if prefix.endswith("说") and reported_speech(re.split(r"[，。！？,!?：:\n]", prefix)[-1]):
+            continue
+        named = True
+        break
     return bool(_QUESTION_PATTERNS.search(stripped)), named, named and bool(_EXPLICIT_ASK.search(stripped))
 
 
