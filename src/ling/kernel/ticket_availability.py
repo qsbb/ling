@@ -13,7 +13,7 @@ logger = logging.getLogger(__name__)
 async def current_ticket_availability(session: AsyncSession, actor_id: str) -> Availability:
     try:
         presence = PresenceService(session, actor_id=actor_id)
-        view = await presence.view()
+        view = await presence.snapshot()
         scene = await presence.scene()
     except Exception as exc:  # noqa: BLE001 - no observed state; do not invent a delay
         logger.info("有空度读取失败，按有空处理: %s", type(exc).__name__)
