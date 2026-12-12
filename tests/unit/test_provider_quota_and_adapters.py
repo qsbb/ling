@@ -281,13 +281,13 @@ async def test_chat_responses_parses_output_text_delta() -> None:
 
 @pytest.mark.asyncio
 async def test_chat_responses_surfaces_failed_event() -> None:
-    """``response.failed`` 必须变成错误，而不是安静地结束。"""
+    """供应商失败须可识别且不可重试，错误正文可能包含请求中的私有内容。"""
 
     async def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             200,
             content=(
-                'data: {"type":"response.failed","response":{"error":{"message":"模型不可用"}}}\n\n'
+                'data: {"type":"response.failed","response":{"error":{"message":"模型不可用，原始输入 private-fixture-phrase"}}}\n\n'
             ).encode(),
             headers={"content-type": "text/event-stream"},
         )
@@ -308,7 +308,10 @@ async def test_chat_responses_surfaces_failed_event() -> None:
                 pass
     finally:
         httpx.AsyncClient = original  # type: ignore[misc]
-    assert "模型不可用" in exc.value.message
+    assert exc.value.kind is ModelErrorKind.error
+    assert exc.value.retriable is False
+    assert exc.value.message == "供应商在响应流中返回错误"
+    assert "private-fixture-phrase" not in str(exc.value)
 
 
 # ---------------------------------------------------------------- 额度拦截
