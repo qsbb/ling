@@ -1,10 +1,12 @@
 {
   "ToolStatus.load": {
     "body": {
+      "evidence": {},
       "external_capabilities": [
         "string"
       ],
       "external_plugins": [],
+      "manifest_revision": "string",
       "manifest_valid": "boolean",
       "plugins": [],
       "profiles": {
