@@ -263,8 +263,9 @@ async def test_emoji_like_resolves_semantic_ids_and_limits_each_group_for_thirty
 )
 @pytest.mark.asyncio
 async def test_turn_delivery_sends_light_actions_even_without_text(
-    text: str, include_actions: bool, expected_paths: list[str],
+    text: str, include_actions: bool, expected_paths: list[str], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr("ling.settings.service.published_group_reply_delivery_enabled", AsyncMock(return_value=True))
     bodies: dict[str, dict] = {
         "/send_group_msg": {"group_id": GROUP_ID, "message": [{"type": "text", "data": {"text": text}}]},
         "/set_msg_emoji_like": {"message_id": 701, "emoji_id": "76", "set": True},
