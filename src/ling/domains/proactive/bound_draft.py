@@ -86,7 +86,12 @@ async def draft_bound_pending(
                 ProactiveOpportunity.actor_id == actor_id,
                 ProactiveOpportunity.state.in_(("candidate", "drafting")),
                 ProactiveOpportunity.draft_text.is_(None),
-                or_(ProactiveOpportunity.not_before.is_(None), ProactiveOpportunity.not_before <= now),
+                # 生活分享的“稍后再想”约束下一次决策。预约提醒可以预先起草，发送仍须等到期。
+                or_(
+                    ProactiveOpportunity.reason_code.is_distinct_from(REASON_ACTIVITY_DONE),
+                    ProactiveOpportunity.not_before.is_(None),
+                    ProactiveOpportunity.not_before <= now,
+                ),
                 ProactiveOpportunity.expires_at > now,
                 or_(
                     ProactiveDraftBinding.opportunity_id.is_(None),
