@@ -10,15 +10,20 @@ import logging
 import re
 import secrets
 from dataclasses import dataclass, field
+from dataclasses import replace as replace_view
 
+from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ling.domains.persona.profile import PersonaProfile
 from ling.domains.persona.scenarios import clean_overrides
 from ling.domains.persona.self_canon import SelfCanonEntry as SelfCanonEntry
 from ling.infra.models import (
     InstanceDialogueOverride,
     Persona,
+    PersonaProfileDraft,
+    Subject,
     Window,
     WindowDialogueOverride,
     utcnow,
@@ -74,6 +79,7 @@ class PersonaView:
     anti_prompt_injection: bool = False
     anti_prompt_leak: bool = False
     deny_ai_assistant: bool = False
+    profile: PersonaProfile | None = None
 
 
 # --------------------------------------------------------------------------- #
@@ -158,9 +164,9 @@ def empty_persona_view(persona_id: str = "") -> PersonaView:
     )
 
 
-def view_is_empty(view: PersonaView) -> bool:
+def view_is_empty(view: PersonaView, *, profile_text: str = "") -> bool:
     """`PersonaView` 版本：注入侧与 API 都用它，不各自拆字段。"""
-    return persona_is_empty(
+    return not profile_text and persona_is_empty(
         system_prompt=view.system_prompt,
         traits=view.traits,
         boundaries=view.boundaries,
@@ -325,6 +331,29 @@ class PersonaSnapshot(PersonaIdSnapshot):
         return snapshot
 
 
+async def current_profile_sources(
+    session: AsyncSession, profile: PersonaProfile, *, persona_id: str,
+) -> PersonaProfile:
+    """Keep imported material within its active source and persona."""
+    references = {entry.source_id for entry in profile.entries if entry.source_id}
+    if not references:
+        return profile
+    current = set(await session.scalars(
+        select(PersonaProfileDraft.id)
+        .join(Subject, Subject.id == PersonaProfileDraft.author_subject_id)
+        .where(
+            PersonaProfileDraft.id.in_(references),
+            PersonaProfileDraft.persona_id == persona_id,
+            PersonaProfileDraft.published_revision.is_not(None),
+            PersonaProfileDraft.withdrawn_at.is_(None),
+            PersonaProfileDraft.forget_generation == Subject.forget_generation,
+        )
+    ))
+    return profile.model_copy(update={
+        "entries": tuple(entry for entry in profile.entries if not entry.source_id or entry.source_id in current),
+    })
+
+
 class PersonaService:
     """人格（persona）的**唯一写入方**，多套并存、同一时间只有一套生效。
 
@@ -390,6 +419,13 @@ class PersonaService:
             raise PersonaNotFoundError(persona_id)
         return persona
 
+    async def _read_view(self, row: Persona) -> PersonaView:
+        view = self._to_view(row)
+        if view.profile is not None:
+            profile = await current_profile_sources(self._session, view.profile, persona_id=view.persona_id)
+            return replace_view(view, profile=profile)
+        return view
+
     async def get(self, persona_id: str | None = None) -> PersonaView:
         """读一个人格。``persona_id`` 为空时读**当前激活**的那一套。
 
@@ -407,7 +443,7 @@ class PersonaService:
             if view is None:
                 raise PersonaNotFoundError(pid)
             return view
-        return self._to_view(await self._row(pid))
+        return await self._read_view(await self._row(pid))
 
     async def get_or_none(self, persona_id: str | None = None) -> PersonaView | None:
         """同 :meth:`get`，但"没有"是一个正常结果（``None``）。
@@ -425,7 +461,7 @@ class PersonaService:
                 return pid.view
             try:
                 row = await self._row_or_none(pid)
-                pid.view = None if row is None else self._to_view(row)
+                pid.view = None if row is None else await self._read_view(row)
             except Exception:
                 # 决策读失败时，它与回复都沿用无人格结果；下一条消息重试。
                 pid.view_loaded = True
@@ -433,7 +469,7 @@ class PersonaService:
             pid.view_loaded = True
             return pid.view
         row = await self._row_or_none(pid)
-        return None if row is None else self._to_view(row)
+        return None if row is None else await self._read_view(row)
 
     async def create(
         self,
@@ -449,6 +485,7 @@ class PersonaService:
         anti_prompt_injection: bool | None = None,
         anti_prompt_leak: bool | None = None,
         deny_ai_assistant: bool | None = None,
+        profile: PersonaProfile | None = None,
     ) -> PersonaView:
         """新建一套人格。**id 自动生成**（见 :func:`new_persona_id`）。
 
@@ -466,6 +503,10 @@ class PersonaService:
         # 留空时不要写 "ling"：那会让"未命名"和"叫 ling"在库里长成一样
         # （旧版建行就是这么做的），而列表页要靠它区分"没起名"。
         label = (display_name or "").strip()
+        if replace:
+            from ling.settings.window_policy import lock_dialogue_config
+
+            await lock_dialogue_config(self._session)
         if persona_id and await self._session.get(Persona, persona_id) is not None:
             # 显式给了 id 又已存在：两种都会错。默认报冲突（列表页「复制/新建」
             # 撞名时该让用户看到原因，而不是静默覆盖）；覆盖需要调用方**明确**
@@ -484,6 +525,8 @@ class PersonaService:
             row.anti_prompt_injection = anti_prompt_injection is True
             row.anti_prompt_leak = anti_prompt_leak is True
             row.deny_ai_assistant = deny_ai_assistant is True
+            if profile is not None:
+                row.profile = profile.model_dump(mode="json")
             row.revision = int(row.revision or 0) + 1
             row.updated_at = utcnow()
             await self._session.flush()
@@ -505,6 +548,7 @@ class PersonaService:
             anti_prompt_injection=anti_prompt_injection is True,
             anti_prompt_leak=anti_prompt_leak is True,
             deny_ai_assistant=deny_ai_assistant is True,
+            profile=profile.model_dump(mode="json") if profile is not None else None,
         )
         self._session.add(row)
         await self._session.flush()
@@ -523,6 +567,8 @@ class PersonaService:
         anti_prompt_injection: bool | None = None,
         anti_prompt_leak: bool | None = None,
         deny_ai_assistant: bool | None = None,
+        profile: PersonaProfile | None = None,
+        expected_revision: int | None = None,
     ) -> PersonaView:
         """改一套已存在的人格。``persona_id`` 为空时改**当前激活**的那一套。
 
@@ -530,8 +576,15 @@ class PersonaService:
         "在设置页改人设"和"系统偷偷新建了一个人格"是同一个分支——改了不生效
         时，看日志只能看到一行空人格。
         """
+        from ling.settings.window_policy import lock_dialogue_config
+
+        await lock_dialogue_config(self._session)
         pid = persona_id or await self._resolved_id()
-        persona = await self._row(pid)
+        persona = await self._session.get(Persona, pid, populate_existing=True)
+        if persona is None:
+            raise PersonaNotFoundError(pid)
+        if expected_revision is not None and persona.revision != expected_revision:
+            raise PersonaConflictError("人设已有新修订")
         if display_name is not None:
             persona.display_name = display_name
         if system_prompt is not None:
@@ -551,6 +604,8 @@ class PersonaService:
             persona.anti_prompt_leak = bool(anti_prompt_leak)
         if deny_ai_assistant is not None:
             persona.deny_ai_assistant = bool(deny_ai_assistant)
+        if profile is not None:
+            persona.profile = profile.model_dump(mode="json")
         persona.revision = int(persona.revision or 0) + 1
         persona.updated_at = utcnow()
         await self._session.flush()
@@ -561,7 +616,7 @@ class PersonaService:
         rows = (
             await self._session.execute(select(Persona).order_by(Persona.created_at, Persona.id))
         ).scalars().all()
-        return [self._to_view(r) for r in rows]
+        return [await self._read_view(row) for row in rows]
 
     # ---------------------------------------------------------- 删除
     #
@@ -678,6 +733,12 @@ class PersonaService:
         提前替用户做决定。想确认"生效值"，去看那一轮实际发出去的提示词
        （`persona_empty` / 快照），而不是看这里。
         """
+        profile = None
+        if p.profile is not None:
+            try:
+                profile = PersonaProfile.model_validate(p.profile)
+            except ValidationError:
+                logger.info("跳过格式无效的人设档案 persona_id=%s", p.id)
         return PersonaView(
             persona_id=p.id,
             revision=p.revision,
@@ -692,6 +753,7 @@ class PersonaService:
             anti_prompt_injection=bool(getattr(p, "anti_prompt_injection", False)),
             anti_prompt_leak=bool(getattr(p, "anti_prompt_leak", False)),
             deny_ai_assistant=bool(getattr(p, "deny_ai_assistant", False)),
+            profile=profile,
         )
 
 

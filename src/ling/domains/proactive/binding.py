@@ -70,6 +70,8 @@ def snapshot_metadata(snapshot: RuntimeWindowSnapshot) -> dict[str, Any]:
         "instance_id": snapshot.instance_id,
         "persona_id": selected,
         "persona_revision": snapshot.persona_revision,
+        "profile_digest": hashlib.sha256(persona.profile.model_dump_json().encode()).hexdigest()
+        if persona is not None and persona.profile is not None else None,
         "persona_status": status,
         "voice_willingness": snapshot.config.dialogue.voice_willingness,
         "fields": fields,
@@ -81,7 +83,7 @@ def equivalent_settings(recorded: dict[str, Any], current: dict[str, Any]) -> bo
     if recorded.get("persona_status") not in {"none", "resolved"}:
         return False
     if any(recorded.get(key) != current.get(key) for key in (
-        "persona_status", "persona_id", "persona_revision", "voice_willingness",
+        "persona_status", "persona_id", "persona_revision", "profile_digest", "voice_willingness",
     )):
         return False
     old_fields, new_fields = recorded.get("fields"), current.get("fields")
@@ -107,6 +109,7 @@ async def claim_draft(
     if (
         opportunity is None or opportunity.actor_id != actor_id or opportunity.state not in {"candidate", "drafting"}
         or opportunity.draft_text is not None or _aware(opportunity.expires_at) <= _aware(moment)
+        or (opportunity.not_before is not None and _aware(opportunity.not_before) > _aware(moment))
     ):
         return None
     binding = await session.get(ProactiveDraftBinding, opportunity_id, populate_existing=True)
@@ -189,7 +192,7 @@ async def release_preparing(session: AsyncSession, *, claim: DraftClaim) -> None
 
 async def finish_generation(
     session: AsyncSession, *, claim: DraftClaim, text: str | None, modality: str = "text",
-    rejected: bool = False, now: datetime | None = None,
+    rejected: bool = False, wait: bool = False, skip: bool = False, now: datetime | None = None,
 ) -> str:
     """Commit text and binding together, or retain an uncertain model result."""
     moment = now or utcnow()
@@ -202,6 +205,17 @@ async def finish_generation(
     if (opportunity is None or opportunity.state != "drafting" or opportunity.draft_text is not None
             or _aware(opportunity.expires_at) <= _aware(moment)):
         binding.state = "cancelled"
+    elif wait:
+        opportunity.state = "candidate"
+        opportunity.not_before = _aware(moment) + timedelta(seconds=CLAIM_STALE_SECONDS)
+        await session.delete(binding)
+        await session.flush()
+        return "waiting"
+    elif skip:
+        binding.state = "cancelled"
+        opportunity.state = "rejected"
+        opportunity.rejected_reason = "角色选择这次不联系"
+        return "skipped"
     elif rejected:
         binding.state = "cancelled"
         opportunity.state = "failed"

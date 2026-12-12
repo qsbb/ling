@@ -70,6 +70,7 @@ from ling.domains.memory.service import (
     render_evidence,
     wants_history,
 )
+from ling.domains.persona.profile import legacy_narrative, render_entries, visible_entries
 from ling.domains.persona.service import PersonaService, format_traits, view_is_empty
 from ling.infra.json_store import as_utc
 from ling.infra.models import MemoryEpisode, MemoryRow, MessageAttachment
@@ -992,9 +993,17 @@ class ContextCompiler:
         # system_prompt + traits。**traits 原本完全没进提示词**——
         # 人设页有专门的 JSON 编辑器编辑它，而模型从来没看见过。
         # 想让她在群里话多、语气更冷，写在那儿就该生效。
-        persona_text = "\n\n".join(
-            part for part in (persona.system_prompt, format_traits(persona.traits)) if part
+        entries = visible_entries(
+            persona.profile, purpose="dialogue", audience="group" if is_group else "private",
         )
+        profile_text = render_entries(entries)
+        persona_text = "\n\n".join(
+            part for part in (
+                legacy_narrative(persona.system_prompt, entries), format_traits(persona.traits), profile_text,
+            ) if part
+        )
+        if entries:
+            compiled_meta["persona_profile_revision"] = persona.revision
 
         # ## 人设为空：人设侧的**三段一起跳过**
         #
@@ -1019,7 +1028,7 @@ class ContextCompiler:
         # 空人设**不自动补默认值**：清空是用户的明确动作，替他塞回默认等于把
         # 他的删除操作悄悄撤销。改为记进 meta + 日志，让"人设为空"这件事可被
         # 看见、可被查（`persona_empty`）。
-        persona_empty = view_is_empty(persona)
+        persona_empty = view_is_empty(persona, profile_text=profile_text)
         compiled_meta["persona_empty"] = persona_empty
         compiled_meta["persona_chars"] = len(persona_text)
 

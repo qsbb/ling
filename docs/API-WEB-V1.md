@@ -541,10 +541,8 @@ activated_at, error_code, error_safe, ack_count, expected_count}`：
 
 ## 5. 角色与时间线
 
-**多套人格并存，同一时间只有一套生效**（切换时整套换：`system_prompt` /
-`traits` / `boundaries` / 场景覆盖一起换）。「当前激活的是哪一套」的唯一来源是
-**已发布配置修订里的 `persona_id`**（所以切换能跨副本/worker 生效，也能随
-`/v1/settings/rollback` 回滚）。
+多套人格可同时保存。已发布配置的 `persona_id` 选择全局默认人设。接入实例和会话可以覆盖这个选择。
+对话、主动联系和角色活动从实际生效的人设读取已发布修订。
 
 ### 5.1 人格列表与增删改
 
@@ -579,8 +577,7 @@ is_active, has_content, system_prompt_chars, trait_count, boundary_count,
 scenario_count, published}`。
 
 - `is_active`：就是当前激活的那一套（判据只能有一份，所以由服务端算）；
-- `has_content`：用的和注入侧**同一条判据**（`persona_is_empty`：三列全空才算没人设），
-  直接决定卡片显示"暂未填写"还是"已写 N 字"；
+- `has_content` 用于卡片展示，检查原有人设内容及群聊可用的已发布档案条目。
 - 列表**不带**正文（`system_prompt` 上限 20 万字符，带上会让列表变成几百 KB），
   要正文点开详情。
 
@@ -623,6 +620,21 @@ boundaries?, scenario_prompts?}`。`persona_id` **由服务端生成**：
 `scenarios[]` 每项：`{key, label, when, text, default_text, custom}`。`scenario_prompts`
 只存**覆盖**（键：`private` / `group` / `group_mentioned` / `group_unaddressed`）；
 某个键给空串或整组不带该键 = 使用内置默认。未知键返回 400，不会静默丢弃。
+
+### 5.3 人设档案草稿、发布与视频选择
+
+这些接口供 owner 使用。草稿与导入证据由创建者读取，运行时按设定的用途和受众裁剪发布内容。
+
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| GET / POST | `/v1/persona-profiles/drafts` | 列出未发布的草稿或创建草稿，传 `persona_id` 可基于现有档案继续编辑 |
+| GET / PUT / DELETE | `/v1/persona-profiles/drafts/{id}` | 读取、保存或撤回草稿及来源 |
+| POST | `/v1/persona-profiles/drafts/{id}/import` | 用 `multipart/form-data` 提交 `text` 或 `file`，并提供 `model_ref` 和 `expected_revision` |
+| POST | `/v1/persona-profiles/drafts/{id}/preview` | 按 `purpose`、`audience` 查看可用设定，可在原模型确认流程下隔离试用 |
+| POST | `/v1/persona-profiles/drafts/{id}/publish` | 提交 `expected_revision` 并发布修订。新建的人设可通过既有 activate 接口启用 |
+| GET | `/v1/persona-profiles/{id}/versions` | 列出历史修订及作者可撤回的来源 |
+| POST | `/v1/persona-profiles/{id}/versions/{revision}/restore` | 带当前 `expected_revision` 将历史档案恢复为一个新修订 |
+| POST | `/v1/media/feed/select` | 为最多八个 B 站候选按兴趣排序。传 `preview: true` 可只看排序。读取成功时回执带被选中的视频 ID |
 
 ### 5.3 时间线
 

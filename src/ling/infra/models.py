@@ -177,6 +177,7 @@ class Persona(Base, TimestampMixin):
     system_prompt: Mapped[str] = mapped_column(Text, default="")
     traits: Mapped[dict] = mapped_column(JSON, default=dict)
     boundaries: Mapped[list] = mapped_column(JSON, default=list)
+    profile: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     # 场景覆盖：只存**写过的那些场景**，没写的不落库，读时回落到
     # `domains/persona/scenarios.py` 的内置默认。存"生效文本"会把默认值
     # 复制进每一行——以后想改默认，已有的人设永远收不到。
@@ -195,6 +196,38 @@ class Persona(Base, TimestampMixin):
     deny_ai_assistant: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=sa.false()
     )
+
+
+class PersonaProfileDraft(Base, TimestampMixin):
+    """Owner-scoped editing state and source provenance for a persona profile."""
+
+    __tablename__ = "persona_profile_drafts"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    actor_id: Mapped[str] = mapped_column(String(64))
+    author_user_id: Mapped[str] = mapped_column(String(64), index=True)
+    author_subject_id: Mapped[str] = mapped_column(String(64))
+    forget_generation: Mapped[int] = mapped_column(Integer)
+    persona_id: Mapped[str | None] = mapped_column(
+        ForeignKey("personas.id", ondelete="CASCADE"), index=True, nullable=True,
+    )
+    base_revision: Mapped[int | None] = mapped_column(Integer)
+    revision: Mapped[int] = mapped_column(Integer)
+    published_revision: Mapped[int | None] = mapped_column(Integer)
+    display_name: Mapped[str] = mapped_column(String(64))
+    profile: Mapped[dict] = mapped_column(JSON)
+    import_state: Mapped[dict] = mapped_column(JSON, default=dict)
+    withdrawn_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class PersonaProfileVersion(Base):
+    __tablename__ = "persona_profile_versions"
+
+    persona_id: Mapped[str] = mapped_column(ForeignKey("personas.id", ondelete="CASCADE"), primary_key=True)
+    revision: Mapped[int] = mapped_column(Integer, primary_key=True)
+    display_name: Mapped[str] = mapped_column(String(64))
+    profile: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
 class ActorEvent(Base):

@@ -533,8 +533,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     from ling.api.routes import living_soul as living_soul_routes
     from ling.api.routes import logs as logs_routes
     from ling.api.routes import mcp as mcp_routes
+    from ling.api.routes import media_feed as media_feed_routes
     from ling.api.routes import onebot_forward as onebot_forward_routes
     from ling.api.routes import persona as persona_routes
+    from ling.api.routes import persona_profiles as persona_profile_routes
     from ling.api.routes import recall as recall_routes
     from ling.api.routes import role_inheritance as role_inheritance_routes
     from ling.api.routes import settings as settings_routes
@@ -611,6 +613,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # 多套人格（`/v1/personas`）：列表/新建/详情/编辑/删除/切换。
     # 与 `actor.py` 里的单例 `/v1/persona`（= 当前激活人格的快捷方式）并存。
     app.include_router(persona_routes.router, prefix="/v1")
+    app.include_router(persona_profile_routes.router, prefix="/v1")
+    app.include_router(media_feed_routes.router, prefix="/v1")
     app.include_router(role_inheritance_routes.router, prefix="/v1")
     app.include_router(version_routes.router, prefix="/v1")
     app.include_router(sync_routes.router, prefix="/v1")

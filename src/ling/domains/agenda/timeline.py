@@ -102,7 +102,6 @@ from ling.infra.models import (
     CoreMemoryRow,
     DayPlanRow,
     MemoryRow,
-    Persona,
     PresenceState,
     RelationshipState,
     SceneCommitRow,
@@ -1912,9 +1911,12 @@ async def build_persona_projection(
     - 关系只做定性摘要：不带他人标识、私聊细节或信任数值（设计 §3 关系上限）。
     - token 数是**粗略估算**并如实标注（:data:`PERSONA_ESTIMATE_METHOD`）。
     """
+    from ling.domains.persona.profile import render_entries, topic_preferences, visible_entries
+    from ling.domains.persona.service import PersonaIdSnapshot, PersonaService
+
     moment = _aware(now or utcnow())
     actor = actor_id or _settings_actor_id()
-    persona = await session.get(Persona, persona_id)
+    persona = await PersonaService(session).get_or_none(PersonaIdSnapshot(persona_id))
 
     name = ""
     traits: dict[str, object] = {}
@@ -1955,6 +1957,26 @@ async def build_persona_projection(
         if len(buckets[bucket]) >= PERSONA_MAX_ITEMS:
             continue
         buckets[bucket].append(f"{_short(key, 16)}：{text}")
+
+    if persona is not None and persona.profile is not None:
+        profile = persona.profile
+        preferences = topic_preferences(
+            profile, traits.get("interests"), audience="background", purpose="agenda",
+        )
+        if preferences or not profile.inherit_interests:
+            labels = {"like": "喜欢", "neutral": "一般", "avoid": "倾向避开"}
+            buckets["interests"] = [
+                _short(f"{labels[topic.preference]}：{topic.name}", PERSONA_MAX_ITEM_CHARS)
+                for topic in preferences[:PERSONA_MAX_ITEMS]
+            ]
+        for entry in visible_entries(profile, purpose="agenda", audience="background", decision=True):
+            if entry.topic and not entry.condition:
+                continue
+            bucket = {"values": "values", "interests": "interests", "action": "habits"}.get(
+                entry.section or "", "personality",
+            )
+            if len(buckets[bucket]) < PERSONA_MAX_ITEMS:
+                buckets[bucket].append(render_entries((entry,), limit=PERSONA_MAX_ITEM_CHARS))
 
     sections: dict[str, list[str]] = {
         "personality": buckets["personality"],

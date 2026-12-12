@@ -821,7 +821,8 @@ def scenario_key_for(ctx: DecisionContext) -> str:
 
 
 def make_persona_reader(
-    session: object, *, persona_id: str | None, scenario: str | None = None
+    session: object, *, persona_id: str | None, scenario: str | None = None, decision: bool = True,
+    limit: int | None = None,
 ):
     """构造人设读取器。把人设带进"要不要开口"的决策里。
 
@@ -834,6 +835,7 @@ def make_persona_reader(
     """
 
     async def _read() -> str:
+        from ling.domains.persona.profile import legacy_narrative, render_entries, visible_entries
         from ling.domains.persona.scenarios import render
         from ling.domains.persona.service import PersonaService
 
@@ -848,14 +850,22 @@ def make_persona_reader(
             view = empty_persona_view(str(persona_id or ""))
         from ling.domains.persona.service import format_traits
 
+        entries = visible_entries(
+            view.profile, purpose="dialogue", audience="private" if scenario == "private" else "group",
+            decision=decision,
+        )
         parts: list[str] = []
-        if view.system_prompt:
-            parts.append(str(view.system_prompt))
+        legacy = legacy_narrative(view.system_prompt, entries)
+        if legacy:
+            parts.append(legacy)
         # traits 也要进"要不要开口"的判断——不然"她在群里话多"这种设定
         # 影响不到她插不插话。
         rendered = format_traits(getattr(view, "traits", None))
         if rendered:
             parts.append(rendered)
+        profile = render_entries(entries, limit=limit // 2 if limit else 12_000)
+        if profile and not limit:
+            parts.append(profile)
         # 边界是操作者自己定的，属于"她是谁"的一部分，要一起给
         for item in view.boundaries or []:
             parts.append(f"- {item}")
@@ -864,7 +874,10 @@ def make_persona_reader(
             hint = render(getattr(view, "scenario_prompts", None), scenario)
             if hint:
                 parts.append(f"这一场的处理方式：{hint}")
-        return "\n".join(parts).strip()
+        text = "\n".join(parts).strip()
+        if limit and profile:
+            return "\n".join(part for part in (text[:limit - len(profile) - 1], profile) if part)
+        return text[:limit]
 
     return _read
 

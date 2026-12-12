@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 from sqlalchemy import and_, or_, select, true
 
 from ling.contracts.v1 import Modality
+from ling.domains.persona.profile import legacy_narrative, render_entries, visible_entries
 from ling.domains.proactive.binding import (
     CLAIM_STALE_SECONDS,
     begin_generation,
@@ -19,7 +20,7 @@ from ling.domains.proactive.binding import (
     release_preparing,
     target_fingerprint,
 )
-from ling.domains.proactive.draft import draft_for
+from ling.domains.proactive.draft import choose_contact, draft_for
 from ling.infra.db import session_scope
 from ling.infra.models import ProactiveDraftBinding, ProactiveOpportunity, Window, utcnow
 from ling.settings.window_policy import FixedConfigReader, runtime_window_snapshot
@@ -83,6 +84,7 @@ async def draft_bound_pending(
                 ProactiveOpportunity.state.in_(("candidate", "drafting")),
                 ProactiveOpportunity.draft_text.is_(None),
                 ProactiveOpportunity.expires_at > now,
+                or_(ProactiveOpportunity.not_before.is_(None), ProactiveOpportunity.not_before <= now),
                 or_(
                     ProactiveDraftBinding.opportunity_id.is_(None),
                     and_(
@@ -136,20 +138,36 @@ async def draft_bound_pending(
                 return text
 
             persona = snapshot.persona.view
-            text = await draft_for(
-                None, opportunity=opportunity, router=router,
-                config_reader=FixedConfigReader(snapshot.config),
-                persona=str(persona.system_prompt or "") if persona is not None else "",
-                voice_help_for=hint,
+            entries = persona.profile if persona is not None else None
+            legacy = persona.system_prompt if persona is not None else ""
+            decision_entries = visible_entries(
+                entries, purpose="proactive", audience="private", decision=True,
             )
+            decision = render_entries(decision_entries)
+            choice = await choose_contact(
+                opportunity=opportunity,
+                persona="\n".join(part for part in (legacy_narrative(legacy, decision_entries), decision) if part),
+                router=router, config=snapshot.config,
+            ) if decision else "draft"
+            text = None
+            if choice == "draft":
+                expression_entries = visible_entries(entries, purpose="proactive", audience="private")
+                profile = render_entries(expression_entries)
+                text = await draft_for(
+                    None, opportunity=opportunity, router=router,
+                    config_reader=FixedConfigReader(snapshot.config),
+                    persona="\n".join(part for part in (legacy_narrative(legacy, expression_entries), profile) if part),
+                    voice_help_for=hint,
+                )
             content, modality, rejected = interpret_draft(text) if text is not None else (None, "text", False)
             rejected = rejected or (modality == "voice" and not voice_allowed)
             async with session_scope() as session:
                 result = await finish_generation(
                     session, claim=claim, text=content, modality=modality, rejected=rejected,
+                    wait=choice == "wait", skip=choice == "skip",
                 )
             drafted += result == "ready"
-            failed += result != "ready"
+            failed += result not in {"ready", "waiting", "skipped"}
         except asyncio.CancelledError:
             async with session_scope() as session:
                 if started:

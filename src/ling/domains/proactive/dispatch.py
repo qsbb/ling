@@ -601,7 +601,7 @@ async def _bound_delivery_target_allowed_in_session(
         target_fingerprint,
     )
     from ling.settings.service import ConfigService
-    from ling.settings.window_policy import lock_dialogue_config, runtime_window_snapshot
+    from ling.settings.window_policy import lock_dialogue_config, runtime_window_snapshot_in_session
 
     await lock_dialogue_config(session)
     opportunity = await session.scalar(
@@ -629,20 +629,29 @@ async def _bound_delivery_target_allowed_in_session(
     if expires_at <= utcnow() or not opportunity.draft_text:
         return False
     try:
-        config = cast(ConfigService, config_reader)
-        effective = await config.with_session(session).effective()
+        config = cast(ConfigService, config_reader).with_session(session)
+        effective = await config.effective()
         if not effective.dialogue.proactive_delivery_enabled:
             return False
-        if window.id == binding.target_window_id:
-            return target_fingerprint(window) == binding.snapshot["target_fingerprint"]
-        if window.id != binding.target_window_id:
-            current = await runtime_window_snapshot(config, window.id)
-            if not equivalent_settings(binding.snapshot, snapshot_metadata(current)):
+        original = window.id == binding.target_window_id
+        if original and target_fingerprint(window) != binding.snapshot["target_fingerprint"]:
+            return False
+        current = snapshot_metadata(await runtime_window_snapshot_in_session(session, config, window.id))
+        if original:
+            # The original route historically allows a draft generated without a
+            # resolvable persona. Preserve that case and guard any persona change.
+            if current["persona_status"] == "unavailable" and binding.snapshot.get("persona_status") == "resolved":
                 return False
+            if any(binding.snapshot.get(key) != current[key] for key in (
+                "persona_status", "persona_id", "persona_revision", "profile_digest",
+            )):
+                binding.state = "cancelled"
+                return False
+            return True
+        return equivalent_settings(binding.snapshot, current)
     except Exception:  # noqa: BLE001 - an unverified target must not be used
         logger.info("无法再次核实主动草稿的目标，暂不投递")
         return False
-    return True
 
 
 async def _release_pre_send_claim(
@@ -661,8 +670,15 @@ async def _release_pre_send_claim(
             and claim.result_ref == _DISPATCH_IN_PROGRESS):
         await session.delete(claim)
         await _release_daily_quota(session, opportunity_id=opportunity_id)
-        is_bound = await session.get(ProactiveDraftBinding, opportunity_id) is not None
-        opportunity.state = "bound_candidate" if is_bound else "candidate"
+        binding = await session.get(ProactiveDraftBinding, opportunity_id, populate_existing=True)
+        if binding is not None and binding.state == "cancelled":
+            opportunity.state = "candidate"
+            opportunity.draft_text = None
+            opportunity.output_modality = "text"
+            reason = "草稿对应的人设已经变化，等待重新评估"
+            await session.delete(binding)
+        else:
+            opportunity.state = "bound_candidate" if binding is not None else "candidate"
         opportunity.last_gate_allowed = False
         opportunity.last_gate_reasons = [reason]
         opportunity.last_gate_at = utcnow()

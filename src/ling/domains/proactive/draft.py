@@ -43,11 +43,13 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable, Callable
+from typing import Literal
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.infra.models import ProactiveOpportunity, utcnow
+from ling.ports.model import ChatMessageIn
 
 logger = logging.getLogger("ling.domains.proactive.draft")
 
@@ -65,6 +67,46 @@ DRAFT_PROMPT = """你要主动找对方说一句话。
 - 不要复述"原因"这句话，那是你的念头不是台词
 - 不要提"我注意到""系统提示"这类暴露机制的词
 """
+
+ContactChoice = Literal["draft", "wait", "skip"]
+
+
+async def choose_contact(
+    *, opportunity: ProactiveOpportunity, persona: str, router, config,
+) -> ContactChoice | None:
+    """Ask about this opportunity before spending a call on its wording."""
+    system = (
+        "根据设定和这次的联系理由作决定。设定描述习惯与取舍，允许因处境变化。"
+        "愿意考虑主动开口输出 draft，想等一等输出 wait，这次放弃输出 skip。"
+        "只输出这三个词中的一个。\n\n角色设定\n" + persona
+    )
+    parts: list[str] = []
+    try:
+        async for chunk, outcome in router.stream(
+            config, profile=PROFILE, allow_fallback=False, tools=(),
+            messages=[
+                ChatMessageIn(role="system", content=system),
+                ChatMessageIn(role="user", content=f"本次联系的缘由\n{opportunity.reason}"),
+            ],
+        ):
+            if outcome.error is not None or chunk.is_tool_event() or chunk.finish_reason == "length":
+                return None
+            if chunk.delta:
+                parts.append(chunk.delta)
+                if sum(map(len, parts)) > 64:
+                    return None
+    except Exception as exc:  # noqa: BLE001 - the opportunity stays unsent on a model error
+        logger.info("主动联系意愿读取失败 type=%s", type(exc).__name__)
+        return None
+    match "".join(parts).strip().lower():
+        case "draft":
+            return "draft"
+        case "wait":
+            return "wait"
+        case "skip":
+            return "skip"
+        case _:
+            return None
 
 
 # 句末标点：截断时要落到这里，不要切在半句话上
