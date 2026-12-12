@@ -12,15 +12,22 @@ from typing import TYPE_CHECKING
 from sqlalchemy import and_, or_, select, true
 
 from ling.contracts.v1 import Modality
+from ling.domains.persona.service import visible_entries
 from ling.domains.proactive.binding import (
     CLAIM_STALE_SECONDS,
     begin_generation,
     claim_draft,
+    draft_time_allowed,
     finish_generation,
     release_preparing,
     target_fingerprint,
 )
-from ling.domains.proactive.draft import ActivityDraftInput, draft_for, trim_to_sentence
+from ling.domains.proactive.draft import (
+    ActivityDraftInput,
+    choose_contact,
+    draft_for,
+    trim_to_sentence,
+)
 from ling.domains.proactive.service import ShareDecision
 from ling.domains.proactive.sources import REASON_ACTIVITY_DONE
 from ling.infra.db import session_scope
@@ -28,11 +35,13 @@ from ling.infra.models import ProactiveDraftBinding, ProactiveOpportunity, Windo
 from ling.settings.window_policy import FixedConfigReader, runtime_window_snapshot
 
 if TYPE_CHECKING:
+    from ling.domains.proactive.draft import ContactChoice
     from ling.ports.channel import ChannelConnector
     from ling.settings.service import ConfigService
     from ling.settings.window_policy import RuntimeWindowSnapshot
 
 logger = logging.getLogger(__name__)
+_CONTACT_RECONSIDER_DELAY = timedelta(minutes=10)
 
 
 async def _target(
@@ -86,12 +95,7 @@ async def draft_bound_pending(
                 ProactiveOpportunity.actor_id == actor_id,
                 ProactiveOpportunity.state.in_(("candidate", "drafting")),
                 ProactiveOpportunity.draft_text.is_(None),
-                # 生活分享的“稍后再想”约束下一次决策。预约提醒可以预先起草，发送仍须等到期。
-                or_(
-                    ProactiveOpportunity.reason_code.is_distinct_from(REASON_ACTIVITY_DONE),
-                    ProactiveOpportunity.not_before.is_(None),
-                    ProactiveOpportunity.not_before <= now,
-                ),
+                draft_time_allowed(now),
                 ProactiveOpportunity.expires_at > now,
                 or_(
                     ProactiveDraftBinding.opportunity_id.is_(None),
@@ -167,15 +171,28 @@ async def draft_bound_pending(
                 return text
 
             persona = snapshot.persona.view
-            text = await draft_for(
-                None, opportunity=opportunity, router=router,
-                config_reader=FixedConfigReader(snapshot.config),
-                persona=persona.decision_context("private") if persona is not None else "",
-                voice_help_for=hint, activity=activity,
-            )
-            reconsider_at = None
-            decline_reason = None
-            chose_privacy = False
+            # 生活分享本身已有留给自己、稍后再想等选项，只作一次决定。
+            contact: ContactChoice | None = "draft"
+            if activity is None and persona is not None and visible_entries(
+                persona.profile, purpose="proactive", audience="private", decision=True,
+            ):
+                contact = await choose_contact(
+                    opportunity=opportunity, router=router, config=snapshot.config,
+                    persona=persona.decision_context("private", purpose="proactive"),
+                )
+            text = None
+            if contact == "draft":
+                text = await draft_for(
+                    None, opportunity=opportunity, router=router,
+                    config_reader=FixedConfigReader(snapshot.config),
+                    persona=persona.decision_context(
+                        "private", purpose="proactive", decision=activity is not None,
+                    ) if persona is not None else "",
+                    voice_help_for=hint, activity=activity,
+                )
+            reconsider_at = utcnow() + _CONTACT_RECONSIDER_DELAY if contact == "wait" else None
+            chose_privacy = contact == "skip"
+            decline_reason = "角色选择这次不联系" if chose_privacy else None
             if activity and text:
                 try:
                     choice = json.loads(text)

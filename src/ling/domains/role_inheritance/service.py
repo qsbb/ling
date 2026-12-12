@@ -11,6 +11,8 @@ from typing import Literal
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ling.domains.role_inheritance.extraction import MAX_MIXED_SOURCE as MAX_MIXED_SOURCE
+from ling.domains.role_inheritance.extraction import MAX_PARTS as MAX_PARTS
 from ling.domains.role_inheritance.extraction import (
     Claim,
     ClaimKind,
@@ -18,12 +20,23 @@ from ling.domains.role_inheritance.extraction import (
     InheritanceError,
     Person,
     SourceKind,
+    _chunks,
+    _verify,
     eligible_text,
 )
+from ling.domains.role_inheritance.extraction import RawEvidence as RawEvidence
+from ling.domains.role_inheritance.extraction import Span as Span
+from ling.domains.role_inheritance.extraction import StrictModel as StrictModel
+from ling.domains.role_inheritance.extraction import Text as Text
+from ling.domains.role_inheritance.extraction import parse_source as parse_source
 from ling.infra.role_inheritance import RoleInheritanceBatch
 from ling.infra.security import new_id
 
 DRAFT_TTL = timedelta(hours=24)
+
+# 文档导入沿用同一套来源分段和逐条证据核对规则，不读取继承批次。
+document_chunks = _chunks
+verify_evidence = _verify
 
 
 @dataclass(frozen=True)

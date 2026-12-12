@@ -100,7 +100,7 @@ async def choose_recall(
 
     candidates = {key: visible(text) for key, text in offer.previews.items()}
     observation = {
-        "persona": persona, "audience": "group" if group else "private",
+        "persona": visible(persona), "audience": "group" if group else "private",
         "current": visible(current), "candidates": candidates, "code": offer.code,
     }
     if offer.reply_to is not None:

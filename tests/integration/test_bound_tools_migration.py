@@ -25,7 +25,11 @@ async def test_legacy_unknown_not_granted_or_replayed_across_upgrade_downgrade()
 
             def migrate(connection):
                 scripts = _scripts()
-                assert scripts.get_current_head() == "0127_qq_bound_references"
+                head = scripts.get_current_head()
+                assert head == "0128_merge_qq_persona"
+                assert set(scripts.get_revision(head).down_revision) == {
+                    "0127_qq_bound_references", "0126_persona_profile",
+                }
 
                 def query(sql):
                     return connection.execute(sa.text(sql)).scalar()

@@ -824,7 +824,8 @@ def scenario_key_for(ctx: DecisionContext) -> str:
 
 
 def make_persona_reader(
-    session: object, *, persona_id: str | None, scenario: str | None = None
+    session: object, *, persona_id: str | None, scenario: str | None = None, decision: bool = True,
+    limit: int | None = None,
 ):
     """构造人设读取器。把人设带进"要不要开口"的决策里。
 
@@ -848,7 +849,7 @@ def make_persona_reader(
             from ling.domains.persona.service import empty_persona_view
 
             view = empty_persona_view(str(persona_id or ""))
-        return view.decision_context(scenario)
+        return view.decision_context(scenario, decision=decision, limit=limit)
 
     return _read
 

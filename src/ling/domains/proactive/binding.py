@@ -9,11 +9,13 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import delete, select
+from sqlalchemy import and_, delete, or_, select
 
+from ling.domains.proactive.sources import REASON_ACTIVITY_DONE
 from ling.infra.models import ProactiveDraftBinding, ProactiveOpportunity, Window, utcnow
 
 if TYPE_CHECKING:
+    from sqlalchemy import ColumnElement
     from sqlalchemy.ext.asyncio import AsyncSession
 
     from ling.settings.window_policy import RuntimeWindowSnapshot
@@ -70,6 +72,8 @@ def snapshot_metadata(snapshot: RuntimeWindowSnapshot) -> dict[str, Any]:
         "instance_id": snapshot.instance_id,
         "persona_id": selected,
         "persona_revision": snapshot.persona_revision,
+        "profile_digest": hashlib.sha256(persona.profile.model_dump_json().encode()).hexdigest()
+        if persona is not None and persona.profile is not None else None,
         "persona_status": status,
         "voice_willingness": snapshot.config.dialogue.voice_willingness,
         "fields": fields,
@@ -81,7 +85,7 @@ def equivalent_settings(recorded: dict[str, Any], current: dict[str, Any]) -> bo
     if recorded.get("persona_status") not in {"none", "resolved"}:
         return False
     if any(recorded.get(key) != current.get(key) for key in (
-        "persona_status", "persona_id", "persona_revision", "voice_willingness",
+        "persona_status", "persona_id", "persona_revision", "profile_digest", "voice_willingness",
     )):
         return False
     old_fields, new_fields = recorded.get("fields"), current.get("fields")
@@ -96,13 +100,27 @@ def equivalent_settings(recorded: dict[str, Any], current: dict[str, Any]) -> bo
     return True
 
 
+def draft_time_allowed(now: datetime) -> ColumnElement[bool]:
+    """预约可提前起草。生活分享或已决定等待的机会，到点再做下一次决定。"""
+    return or_(
+        ProactiveOpportunity.not_before.is_(None),
+        ProactiveOpportunity.not_before <= now,
+        and_(
+            ProactiveOpportunity.reason_code.is_distinct_from(REASON_ACTIVITY_DONE),
+            ProactiveOpportunity.last_gate_allowed.is_not(False),
+        ),
+    )
+
+
 async def claim_draft(
     session: AsyncSession, *, opportunity_id: str, actor_id: str, now: datetime | None = None,
 ) -> DraftClaim | None:
     """Claim before any model call; caller commits this short transaction."""
     moment = now or utcnow()
     opportunity = await session.scalar(
-        select(ProactiveOpportunity).where(ProactiveOpportunity.id == opportunity_id).with_for_update()
+        select(ProactiveOpportunity).where(
+            ProactiveOpportunity.id == opportunity_id, draft_time_allowed(moment),
+        ).with_for_update().execution_options(populate_existing=True)
     )
     if (
         opportunity is None or opportunity.actor_id != actor_id or opportunity.state not in {"candidate", "drafting"}
@@ -208,6 +226,11 @@ async def finish_generation(
         binding.state = "cancelled"
     elif reconsider_at is not None:
         opportunity.state = "candidate"
+        if opportunity.reason_code != REASON_ACTIVITY_DONE:
+            opportunity.last_gate_at, opportunity.last_gate_allowed = moment, False
+            opportunity.last_gate_reasons = ["角色选择稍后再考虑联系"]
+            if opportunity.not_before is not None:
+                reconsider_at = max(reconsider_at, opportunity.not_before)
         opportunity.not_before = min(reconsider_at, opportunity.expires_at)
         await session.delete(binding)
         await session.flush()

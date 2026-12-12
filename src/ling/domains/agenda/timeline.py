@@ -102,7 +102,6 @@ from ling.infra.models import (
     CoreMemoryRow,
     DayPlanRow,
     MemoryRow,
-    Persona,
     PresenceState,
     RelationshipState,
     SceneCommitRow,
@@ -1927,9 +1926,18 @@ async def build_persona_projection(
     - 关系只做定性摘要：不带他人标识、私聊细节或信任数值（设计 §3 关系上限）。
     - token 数是**粗略估算**并如实标注（:data:`PERSONA_ESTIMATE_METHOD`）。
     """
+    from ling.domains.persona.service import (
+        PersonaIdSnapshot,
+        PersonaService,
+        legacy_narrative,
+        render_entries,
+        topic_preferences,
+        visible_entries,
+    )
+
     moment = _aware(now or utcnow())
     actor = actor_id or _settings_actor_id()
-    persona = await session.get(Persona, persona_id)
+    persona = await PersonaService(session).get_or_none(PersonaIdSnapshot(persona_id))
 
     name = ""
     traits: dict[str, object] = {}
@@ -1971,7 +1979,30 @@ async def build_persona_projection(
             continue
         buckets[bucket].append(f"{_short(key, 16)}：{text}")
 
-    motives = motivation_excerpts(persona.system_prompt or "") if persona else []
+    entries = visible_entries(
+        persona.profile if persona else None, purpose="agenda", audience="background", decision=True,
+    )
+    motives = motivation_excerpts(legacy_narrative(persona.system_prompt or "", entries)) if persona else []
+    if persona is not None and persona.profile is not None:
+        profile = persona.profile
+        preferences = topic_preferences(
+            profile, traits.get("interests"), audience="background", purpose="agenda",
+        )
+        if preferences or not profile.inherit_interests:
+            labels = {"like": "喜欢", "neutral": "一般", "avoid": "倾向避开"}
+            buckets["interests"] = [
+                _short(f"{labels[topic.preference]}：{topic.name}", PERSONA_MAX_ITEM_CHARS)
+                for topic in preferences[:PERSONA_MAX_ITEMS]
+            ]
+        for entry in entries:
+            if entry.topic and not entry.condition:
+                continue
+            bucket = {"values": "values", "interests": "interests", "action": "habits"}.get(
+                entry.section or "", "personality",
+            )
+            if len(buckets[bucket]) < PERSONA_MAX_ITEMS:
+                buckets[bucket].append(render_entries((entry,), limit=PERSONA_MAX_ITEM_CHARS))
+
     sections: dict[str, list[str]] = {
         "personality": (motives + buckets["personality"])[:PERSONA_MAX_ITEMS],
         "values": buckets["values"],

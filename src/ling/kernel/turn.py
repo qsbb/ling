@@ -1703,9 +1703,7 @@ class TurnCoordinator:
 
                     choice = await choose_recall(
                         offer, router=self._router, config=config,
-                        persona="\n".join(c.text for c in compiled.contributions
-                                          if c.lane in {"persona", "constraints", "scenario"}
-                                          and c.origin == Origin.user_statement),
+                        persona=compiled.recall_persona,
                         current=user_text, group=is_group_window, hide_links=qq_browse is not None,
                         cancelled=cancelled, observe=behavior_state.observe,
                     )

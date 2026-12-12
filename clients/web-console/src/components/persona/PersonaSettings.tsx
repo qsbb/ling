@@ -7,6 +7,8 @@ import { AlertIcon, PlusIcon, RefreshIcon } from '../Icons';
 import { RoleInheritancePanel } from '../RoleInheritancePanel';
 import { DeleteConfirm, PersonaCard, PersonaEmptyState } from './PersonaCard';
 import { PersonaForm } from './PersonaForm';
+import { PersonaProfileEditor } from './PersonaProfileEditor';
+import { PersonaFeed } from './PersonaFeed';
 import { activePersonaId, personaErrorMessage, personaTitle } from './helpers';
 
 type PersonaView = { kind: 'list' } | { kind: 'detail'; personaId: string };
@@ -16,6 +18,7 @@ export function PersonaSettings() {
   const [total, setTotal] = useState<number | null>(null);
   const [turnActiveId, setTurnActiveId] = useState<string | null>(null);
   const [current, setCurrent] = useState<Persona | null>(null);
+  const [profileEditor, setProfileEditor] = useState<{ id: string | null; label: string; revision: number | null } | null>(null);
   const [view, setView] = useState<PersonaView>({ kind: 'list' });
   const [creating, setCreating] = useState(false);
   const [menuFor, setMenuFor] = useState<string | null>(null);
@@ -164,6 +167,22 @@ export function PersonaSettings() {
     );
   }
 
+  if (profileEditor) {
+    return <PersonaProfileEditor
+      personaId={profileEditor.id}
+      label={profileEditor.label}
+      revision={profileEditor.revision}
+      onBack={() => setProfileEditor(null)}
+      onChanged={async (notice) => {
+        setProfileEditor(null);
+        setView({ kind: 'list' });
+        invalidatePersonaName();
+        await load();
+        if (alive.current) setMessage(notice);
+      }}
+    />;
+  }
+
   if (creating) {
     return (
       <PersonaForm
@@ -213,6 +232,12 @@ export function PersonaSettings() {
       );
     }
     return (
+      <>
+      <div className="panel__actions">
+        <button className="button button--small" type="button" onClick={() => setProfileEditor({
+          id: view.personaId, label: personaTitle(target), revision: target.revision ?? null,
+        })}>编辑人设档案</button>
+      </div>
       <PersonaForm
         key={personaId(target) || 'detail'}
         persona={target}
@@ -233,6 +258,7 @@ export function PersonaSettings() {
           }
         }}
       />
+      </>
     );
   }
 
@@ -243,6 +269,8 @@ export function PersonaSettings() {
           多套人格可并存，同一时间只有一套生效；切换时整套替换。
         </p>
         <div className="persona-list__actions">
+          <button className="button button--small" type="button"
+            onClick={() => setProfileEditor({ id: null, label: '', revision: null })}>新建档案或从文档填写</button>
           <button
             type="button"
             className="button button--small"
@@ -284,6 +312,7 @@ export function PersonaSettings() {
         defaultBase={activeId}
         onCommitted={() => { void load(); }}
       />
+      <PersonaFeed />
 
       {!hasAny || personas.length === 0 ? (
         <PersonaEmptyState onCreate={openCreate} />

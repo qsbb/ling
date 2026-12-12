@@ -70,7 +70,14 @@ from ling.domains.memory.service import (
     render_evidence,
     wants_history,
 )
-from ling.domains.persona.service import PersonaService, format_traits, view_is_empty
+from ling.domains.persona.service import (
+    PersonaService,
+    format_traits,
+    legacy_narrative,
+    render_entries,
+    view_is_empty,
+    visible_entries,
+)
 from ling.infra.json_store import as_utc
 from ling.infra.models import MemoryEpisode, MemoryRow, MessageAttachment
 from ling.infra.platform_window import split_window_ref
@@ -600,6 +607,7 @@ class CompiledContext:
     experience: OriginalSearch | None = None
     read_quote: ReplyReference | None = field(default=None, repr=False)
     recall_offer: RecallOffer | None = field(default=None, repr=False)
+    recall_persona: str = field(default="", repr=False)
 
     def summary(self) -> dict[str, object]:
         return {
@@ -969,9 +977,26 @@ class ContextCompiler:
         # system_prompt + traits。**traits 原本完全没进提示词**——
         # 人设页有专门的 JSON 编辑器编辑它，而模型从来没看见过。
         # 想让她在群里话多、语气更冷，写在那儿就该生效。
-        persona_text = "\n\n".join(
-            part for part in (persona.system_prompt, format_traits(persona.traits)) if part
+        # 群窗口对所有成员开放：窗口归属主人，但轮次是用发言人的 subject 跑的。
+        # 用严格版会误伤——群里非主人一开口，整轮 not_found。
+        window_row = await self._conversation.get_window_for_turn(
+            window_id, subject_id=subject_id
         )
+        from ling.kernel.visibility import group_id_from_window_ref, is_group_visibility
+
+        group_window = is_group_visibility(window_row.visibility)
+        is_group = is_group or group_window
+        dialogue_entries = visible_entries(
+            persona.profile, purpose="dialogue", audience="group" if is_group else "private",
+        )
+        profile_text = render_entries(dialogue_entries)
+        persona_text = "\n\n".join(
+            part for part in (
+                legacy_narrative(persona.system_prompt, dialogue_entries), format_traits(persona.traits), profile_text,
+            ) if part
+        )
+        if dialogue_entries:
+            compiled_meta["persona_profile_revision"] = persona.revision
 
         # ## 人设为空：人设侧的**三段一起跳过**
         #
@@ -996,7 +1021,7 @@ class ContextCompiler:
         # 空人设**不自动补默认值**：清空是用户的明确动作，替他塞回默认等于把
         # 他的删除操作悄悄撤销。改为记进 meta + 日志，让"人设为空"这件事可被
         # 看见、可被查（`persona_empty`）。
-        persona_empty = view_is_empty(persona)
+        persona_empty = view_is_empty(persona, profile_text=profile_text)
         compiled_meta["persona_empty"] = persona_empty
         compiled_meta["persona_chars"] = len(persona_text)
 
@@ -1094,15 +1119,6 @@ class ContextCompiler:
         # 模式 ∩ 授权 ∩ 受众 ∩ **来源**。无权内容根本不进候选集。
         from ling.kernel.audience import AudienceSnapshot, visibility_set
 
-        # 群窗口对所有成员开放：窗口归属主人，但轮次是用发言人的 subject 跑的。
-        # 用严格版会误伤——群里非主人一开口，整轮 not_found。
-        window_row = await self._conversation.get_window_for_turn(
-            window_id, subject_id=subject_id
-        )
-        from ling.kernel.visibility import group_id_from_window_ref, is_group_visibility
-
-        group_window = is_group_visibility(window_row.visibility)
-        is_group = is_group or group_window
         if getattr(window_row, "channel", None) == "onebot" and (is_group or jargon_audience is not None):
             from ling.domains.memory.group_jargon import recall_group_jargon
 
@@ -2887,6 +2903,22 @@ class ContextCompiler:
             ]
         compiled_meta["system_message_count"] = len(system_messages)
         annotated = system_messages + annotated
+        # Use the same frozen profile as generation, without expression-only material.
+        recall_persona = ""
+        if recall_offer:
+            behavior_entries = visible_entries(
+                persona.profile, purpose="dialogue", audience="group" if is_group else "private",
+                decision=True,
+            )
+            behavior_text = "\n\n".join(part for part in (
+                legacy_narrative(persona.system_prompt, dialogue_entries),
+                format_traits(persona.traits), render_entries(behavior_entries),
+            ) if part)
+            recall_persona = "\n".join(
+                behavior_text if c.lane == "persona" else c.text
+                for c in contributions
+                if c.lane in {"persona", "constraints", "scenario"} and c.origin == Origin.user_statement
+            )
         return CompiledContext(
             messages=[ChatMessageIn(role=m.role, content=m.content) for m in annotated],
             contributions=contributions,
@@ -2901,6 +2933,7 @@ class ContextCompiler:
             experience=experience,
             read_quote=read_quote,
             recall_offer=recall_offer,
+            recall_persona=recall_persona,
         )
 
     async def _has_replyable_ids(self, window_id: str) -> bool:

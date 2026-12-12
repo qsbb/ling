@@ -122,6 +122,30 @@ async def _web(env, window_id, key, *, text=QUESTION, **extra):
     return events
 
 
+async def test_recall_uses_published_behavior_but_not_expression_or_author_notes(logged_in, dialogue):
+    from tests.integration.test_persona_profiles import _activate, _draft, _publish, _save
+
+    client = logged_in.client
+    path, draft = await _draft(client, display_name="记录者")
+    draft = await _save(client, path, draft, [
+        {"id": "action", "section": "action", "text": "决定前重新核对星历。"},
+        {"id": "tone", "section": "expression", "text": "用海棠花打比方。"},
+        {"id": "hidden", "audience": "owner", "text": "作者私藏的月相表。"},
+    ])
+    await _activate(client, await _publish(client, path, draft))
+    dialogue.replies.extend(["金黄色。", "浅绿色。"])
+    dialogue.decisions.append((CONTINUE, "stop"))
+    wid = await new_window(logged_in)
+    await _web(logged_in, wid, "first")
+    await _web(logged_in, wid, "second")
+    dialogue.check_behavior()
+    decision = dialogue.behavior_inputs[-1]["persona"]
+    language = dialogue.language_inputs[-1]
+    assert "核对星历" in decision and "核对星历" in language
+    assert "海棠花" in language and "海棠花" not in decision
+    assert "私藏的月相表" not in decision + language
+
+
 async def test_autonomous_web_recall_freezes_visible_target_and_replays_receipt(logged_in, dialogue):
     d = dialogue
     d.replies.extend(["金黄色。", "浅绿色。", "我再想想。"])

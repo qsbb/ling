@@ -105,6 +105,18 @@ class Violation:
 
 
 ALLOWED: dict[tuple[str, str], str] = {
+    ("proactive/bound_draft.py", "ling.domains.persona.service"): (
+        "主动联络从公开接口获取当次用途与受众可见的档案，选择联系时排除仅供表达的条目。"
+    ),
+    ("media/feed.py", "ling.domains.persona.service"): (
+        "视频选择只消费已按用途和受众过滤的兴趣值对象，由人设服务统一提供话题规范化。"
+    ),
+    ("media/feed.py", "ling.domains.world.service"): (
+        "媒体候选使用世界服务提供的视频只读信息和客户端，不直接导入视频适配器内部实现。"
+    ),
+    ("persona/profile_import.py", "ling.domains.role_inheritance.service"): (
+        "人设导入复用角色继承服务公开的文档分段及证据锚点校验，避免重复解析不可信文档。"
+    ),
     ("intent/self_source.py", "ling.domains.memory.service"): (
         "Self-motivated intents verify a memory through its public active-source and retention rules; "
         "the intent domain never writes another domain’s memory."

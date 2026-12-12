@@ -276,6 +276,7 @@ class _TextOnly:
 
 
 async def _policy(db: AsyncSession, app: Any, live: Fresh):
+    from ling.domains.persona.service import PersonaSnapshot
     from ling.domains.presence.service import PresenceService
     from ling.kernel.autonomy import Situation, make_persona_reader
     from ling.settings.conversation_inheritance import resolve_conversation_settings
@@ -288,21 +289,28 @@ async def _policy(db: AsyncSession, app: Any, live: Fresh):
     # This source has no ordinary window. Inherit the verified instance, never
     # adopt the old window by title/group and never consult its overrides/history.
     resolved = resolve_conversation_settings(cfg, instance_overrides=row.overrides if row else {})
-    persona_id = resolved.persona_id.value
-    persona = await make_persona_reader(db, persona_id=persona_id, scenario="group_mentioned")() if persona_id else ""
+    persona_id = PersonaSnapshot(resolved.persona_id.value or "")
+    decision_persona = persona = ""
+    if persona_id:
+        decision_persona = await make_persona_reader(
+            db, persona_id=persona_id, scenario="group_mentioned", limit=2400,
+        )()
+        persona = await make_persona_reader(
+            db, persona_id=persona_id, scenario="group_mentioned", decision=False, limit=2400,
+        )()
     presence = await PresenceService(db, actor_id=live.receiver.actor_id).view()
-    return resolved.apply_dialogue(cfg), persona[:2400], Situation(availability=presence.availability)
+    return resolved.apply_dialogue(cfg), persona, decision_persona, Situation(availability=presence.availability)
 
 
 async def _draft(app: Any, live: Fresh, cfg: Any, persona: str, situation: Any,
-                 still_allowed: Callable[[], Awaitable[bool]]) -> tuple[str, str | None]:
+                 still_allowed: Callable[[], Awaitable[bool]], *, decision_persona: str) -> tuple[str, str | None]:
     from ling.kernel.autonomy import AutonomyTurnService, ModelStatus
     from ling.kernel.decision import DecisionContext, classify_text
     from ling.ports.model import ChatMessageIn
     from ling.settings.window_policy import FixedConfigReader
 
     async def read_persona() -> str:
-        return persona
+        return decision_persona
 
     async def read_situation():
         return situation
@@ -353,14 +361,16 @@ async def _run(app: Any, connector: Any, live: Fresh) -> None:
             admitted = await _authorize(db, app, connector, live)
             if admitted is None:
                 return
-            cfg, persona, situation = await _policy(db, app, live)
+            cfg, persona, decision_persona, situation = await _policy(db, app, live)
         async def still_allowed() -> bool:
             async with session_scope() as db:
                 return await _authorize(db, app, connector, live) == admitted
 
         try:
             async with asyncio.timeout(_DRAFT_SECONDS):
-                status, reply = await _draft(app, live, cfg, persona, situation, still_allowed)
+                status, reply = await _draft(
+                    app, live, cfg, persona, situation, still_allowed, decision_persona=decision_persona,
+                )
         except Exception as exc:
             logger.info("OneBot isolated fresh model stopped type=%s", type(exc).__name__)
             status, reply = "model_inconclusive", None
