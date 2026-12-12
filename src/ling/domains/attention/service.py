@@ -46,6 +46,7 @@ from ling.domains.attention.focused import (
     FOCUSED_WATCH,
     FocusedChoice,
     ReadinessCheck,
+    focused_reply_text,
 )
 from ling.domains.conversation.service import ConversationService, MessageView
 from ling.infra.models import AttentionCursorRow, Message, utcnow
@@ -504,12 +505,11 @@ class GroupAttentionScheduler:
         # 不按发言人取关系，就只能用窗口的 subject（那是主人，不是"对谁"）。
         senders = [m.sender_subject_id for m in unseen]
         names = await _sender_names(self._session, senders)
-        batch_text = (
-            build_batch_text(
-                [m.attention_text[:600] if focused else m.attention_text for m in unseen], names=names, senders=senders
-            )
-            or MENTION_ONLY_HINT
-        )
+        batch_text = ""
+        if not focused:
+            batch_text = build_batch_text(
+                [m.attention_text for m in unseen], names=names, senders=senders,
+            ) or MENTION_ONLY_HINT
         speaker = next(
             (s for s in reversed(senders) if s), None
         )
@@ -601,10 +601,8 @@ class GroupAttentionScheduler:
                 return replace(result, poll_log_id=await self._log(result, moment))
             if (respond or reacts) and selected is not None:
                 target = selected
-                selected_text = build_batch_text(
-                    [selected.attention_text[:600]], names=names, senders=[speaker],
-                )
-                batch_text = f"你选中接的话：{selected_text}\n\n这次扫到的其他消息（不需要逐条回复）：\n{batch_text}"
+                if respond:
+                    batch_text = focused_reply_text(unseen, names, selected)
 
         # 决策成功之后才标已看
         await conversation.mark_seen(window_id, message_ids=ids)

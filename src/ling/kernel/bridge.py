@@ -1111,6 +1111,7 @@ class InboundBridge:
                     FOCUSED_OBSERVE_ONLY if observe and focused_mode(self._settings, window) != "off" else None
                 ),
                 sender_subject_id=subject_id,
+                **({"reply_to_message_id": quoted_id} if focused_group and quoted_id else {}),
             )
             # 同上：这条也可能被撤回。映射不属于"回复"，属于"消息存在过"。
             await self._remember_platform_message_id(observed_row.message_id, envelope)
