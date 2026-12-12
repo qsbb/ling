@@ -25,6 +25,9 @@ from tests.integration.test_reply_failure_diagnosis import _is_choice_call
     [
         ("我看到你发的青桐街消息。", "received"),
         ("我没看到你发的青桐街消息。", None),
+        ("青桐街，我没有说我同意。", None),
+        ("关于青桐街，朋友说我同意。", None),
+        ("青桐街，不是我同意，是别人同意。", None),
         ("青桐街我明白你的意思，但我不同意。", None),
         ("青桐街，我同意。", "agreed"),
         ("青桐街后来怎么样了？", None),
@@ -58,6 +61,9 @@ async def test_share_feedback(logged_in, monkeypatch, text, expected):
         ("麻烦你了，谢谢！", "warmth"),
         ("上班好烦，谢谢你听我说。", "warmth"),
         ("你错了，我很失望。", "conflict"),
+        ("朋友说，你错了。", None),
+        ("前台对我说，你错了，我很失望。", None),
+        ("对方说“谢谢你”。", None),
     ],
 )
 async def test_relationship(logged_in, monkeypatch, text, expected):
@@ -74,8 +80,10 @@ async def test_relationship(logged_in, monkeypatch, text, expected):
         event = await s.scalar(
             select(RelationshipEvent).where(RelationshipEvent.turn_id == result["turn_id"])
         )
-        assert event
-        assert (event.kind == "conflict") == (expected == "conflict")
+        if expected is None:
+            assert event is None and after == before
+            return
+        assert event and event.kind == expected
         if expected == "warmth":
             assert after >= before
 
@@ -189,6 +197,11 @@ async def test_qq_style(logged_in, monkeypatch):
 
 
 def test_pressure_leaves_independent_content_alone():
+    from ling.domains.relationship.preferences import boundary_from_message
+
+    assert boundary_from_message("别再提醒我。") is None
+    assert boundary_from_message("别再提考试了。") == "考试"
+    assert respect_boundaries("快点好起来呀。", ["催促"]) == "快点好起来呀。"
     assert respect_boundaries("快点交作业！我把书带来了。", ["催促"]) == "我把书带来了。"
     assert respect_boundaries("我不会催促你。", ["催促"]) == "我不会催促你。"
     assert respect_boundaries("你还记得月考吗？今天有雨。", ["月考"]) == "今天有雨。"

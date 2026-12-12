@@ -45,6 +45,7 @@ from ling.domains.persona.self_canon import (
     SelfCanonStore,
     extract_self_statements,
 )
+from ling.domains.personal_facts import reported_speech
 from ling.domains.relationship.strata import STRATA_FILENAME, StrataStore
 from ling.domains.world.open_loops import (
     OPEN_LOOPS_FILENAME,
@@ -56,11 +57,15 @@ from ling.infra.json_store import as_utc, atomic_write_json, lock_json
 
 logger = logging.getLogger("ling.kernel.living_hooks")
 MENTION_POLICIES_FILENAME = "mention_policies.json"
-_DO_NOT_MENTION = re.compile(r"别(?:再)?提|不要再?提|不想(?:再)?提")
+_DO_NOT_MENTION = re.compile(
+    r"(?:^|[，,。！!\n])\s*(?:咱们|我们|请|我|以后|你)?(?:先)?(?:别|不要|不想)再?提(?!醒)"
+)
 
 
 def is_mention_feedback(user_text: str) -> bool:
     # 评价上次的提及才影响下次表达。身体不适、记错车次等有各自的对象。
+    if reported_speech(user_text) or re.search(r'[“「"？?]', user_text):
+        return False
     return bool(_DO_NOT_MENTION.search(user_text) or re.fullmatch(
         r"(?:你(?:刚才)?|这件事)?(?:搞错了|记错了|没有这回事|不是那样|好尴尬|别揭短|不想聊这个"
         r"|谢谢你还记得|亏你还记得|你还记得呀)[啊呀啦。！!\s]*", user_text.strip(),
@@ -76,6 +81,8 @@ async def mentioned_memories(
     from ling.infra.memory_privacy import active_message
     from ling.infra.models import MemoryRow, Message
 
+    if not is_mention_feedback(feedback):
+        return ()
     reply = await session.scalar(select(Message.text).where(
         Message.turn_id == turn_id, Message.window_id == window_id,
         Message.role == "actor", active_message(),
@@ -86,17 +93,16 @@ async def mentioned_memories(
     topic = re.split(r"[，,。！!\n]", feedback[refusal.end():], maxsplit=1)[0].strip().removesuffix("了") if refusal else ""
     if topic in {"这件事", "这个", "这事", "那个", "那件事"}:
         topic = ""
-    rows = await session.execute(select(MemoryRow.id, MemoryRow.text).where(
+    rows = await session.execute(select(MemoryRow.id, MemoryRow.text, MemoryRow.value).where(
         MemoryRow.subject_id == subject_id, MemoryRow.id.in_(recalled),
         MemoryRow.retracted.is_(False), MemoryRow.archived_at.is_(None), active_source(MemoryRow),
     ))
-    if topic:
-        matches = [key for key, text in rows if len(topic) >= 2 and topic in text and topic in reply]
-    else:
-        # 无明示对象时，只接受回复中能直接找到的具体词组。
-        words = {word[i:i+3] for word in re.findall(r"\w+", reply) for i in range(len(word)-2)}
-        words -= {"我喜欢", "你喜欢", "你上次", "我记得", "你之前", "你说过", "上次你"}
-        matches = [key for key, text in rows if any(word in text for word in words)]
+    matches = []
+    for key, text, value in rows:
+        # 指代不明时，要求上轮说出了完整的结构化值或原句。共享几个字不能证明提及。
+        reference = topic or value or text
+        if len(reference) >= 2 and reference in reply and (not topic or topic in text):
+            matches.append(key)
     return tuple(matches) if len(matches) == 1 else ()
 
 

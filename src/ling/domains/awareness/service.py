@@ -343,7 +343,7 @@ class AwarenessService:
         # 只把完整陈述提升为跨窗口事实。疑问、假设和引语仍留在当轮对话。
         clauses: list[str] = []
         for sentence in re.findall(r"[^。！!？?\n]+[。！!？?]?", user_text):
-            if re.search(r'[？?“”「」"『』]|如果|假如|假设|要是|的话|比如|例如|[：:]', sentence):
+            if re.search(r'[？?“”「」"『』]|如果|假如|假设|要是|的话|比如|例如|这句话|这种说法|[：:]', sentence):
                 continue
             if not clause_level_personal_fact_gate(sentence)[0]:
                 continue

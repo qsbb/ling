@@ -8,7 +8,8 @@ _ROLE_PLAY_RE = re.compile(
     re.IGNORECASE,
 )
 _REPORTED_SPEECH_RE = re.compile(
-    r"(?:我?(?:朋友|同事|同学|室友|闺蜜|家人|妈妈|爸爸|我妈|我爸|老板|老师|别人|网友|有人)说|听说|听人说|据说)"
+    r"(?:朋友|同事|同学|室友|闺蜜|家人|妈妈|爸爸|我妈|我爸|老板|老师|别人|网友|有人|对方|[他她]们?)说"
+    r"|(?:对|跟|向)[我你他她]说|(?:说|写道)[：:「“\"]|听说|听人说|据说"
 )
 _TEMPORARY_STATE_RE = re.compile(
     r"(?:今天有点|此刻|刚才|刚刚|这会儿|今天好|现在好|有点累|好饿|好困|好渴|发烧了|头疼|今天心情)"
@@ -16,6 +17,10 @@ _TEMPORARY_STATE_RE = re.compile(
 _UNFULFILLED_INTENT_RE = re.compile(
     r"(?:打算以后|想改天|准备试试|打算去|准备去|计划以后|计划明年|以后想|改天(?:去|再|试试)|准备学|有空(?:去|再|试试))"
 )
+
+
+def reported_speech(text: str) -> bool:
+    return bool(_REPORTED_SPEECH_RE.search(text))
 
 
 def clause_level_personal_fact_gate(source_clause: str) -> tuple[bool, str]:
@@ -33,7 +38,7 @@ def clause_level_personal_fact_gate(source_clause: str) -> tuple[bool, str]:
 
     if _ROLE_PLAY_RE.search(clause):
         return False, "role_play"
-    if _REPORTED_SPEECH_RE.search(clause):
+    if reported_speech(clause):
         return False, "reported_speech"
     if _TEMPORARY_STATE_RE.search(clause):
         return False, "temporary_state"

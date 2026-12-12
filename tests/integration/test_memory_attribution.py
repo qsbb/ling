@@ -1,4 +1,3 @@
-
 from unittest.mock import AsyncMock
 
 import pytest
@@ -25,6 +24,8 @@ from tests.integration.test_w0_web import _new_session, _send
     [
         ("per_window", "我住在杭州。", False),
         ("continuous", "我住在杭州。", True),
+        ("continuous", "他说，我住在火星。", False),
+        ("continuous", "我住在火星这句话是假的。", False),
         ("continuous", "有人说“我住在火星”。", False),
         ("continuous", "我住在火星吗？", False),
         ("continuous", "如果我住在火星，能看见地球吗？", False),

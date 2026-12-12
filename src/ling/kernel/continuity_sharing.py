@@ -378,21 +378,27 @@ async def share_context(
     return ""
 
 
+def _share_feedback(raw: str, place: str) -> str | None:
+    """只记本人对这次分享的直接表态，话题前缀可省略。"""
+    if re.search(r'[？?「“"]|(?:如果|假如|要是)|(?:没(?:有)?|不)(?:收|看|认同|同意|明白|懂)', raw):
+        return None
+    statement = re.sub(rf"^(?:关于)?{re.escape(place)}[，,：:\s]*", "", raw)
+    if re.match(r"我(?:之前|刚才)?(?:理解错了|误会了|以为)", statement):
+        return "misunderstood"
+    if re.match(r"我(?:认同|同意)(?:了)?(?=$|[，,。！!\s]|你(?:的|说))", statement):
+        return "agreed"
+    if re.match(r"我明白你的意思|我懂你为什么", statement):
+        return "understood"
+    if re.match(r"我(?:已经|刚才|刚)?(?:(?:收|看)到(?:了|你发)|看过了)", statement):
+        return "received"
+    return None
+
+
 async def acknowledge_share(
     session: AsyncSession, *, window: Window, subject_id: str, source: Message, quoted_platform_id: str | None,
 ) -> None:
     raw = source.text.strip()
-    if re.search(r"[？?「“\"]|(?:如果|假如|要是)|(?:没(?:有)?|不)(?:收|看|认同|同意|明白|懂)", raw):
-        return
-    if re.search(r"我(?:之前|刚才)?(?:理解错了|误会了|以为)", raw):
-        level = "misunderstood"
-    elif re.search(r"我(?:认同|同意)(?:了)?(?=$|[，,。！!\s]|你(?:的|说))", raw):
-        level = "agreed"
-    elif re.search(r"我明白你的意思|我懂你为什么", raw):
-        level = "understood"
-    elif re.search(r"我(?:已经|刚才|刚)?(?:(?:收|看)到(?:了|你发)|看过了)", raw):
-        level = "received"
-    else:
+    if "我" not in raw:
         return
     now = utcnow()
     matches = await _matching_shares(
@@ -400,7 +406,7 @@ async def acknowledge_share(
         allow_quote=quoted_platform_id is not None,
     )
     confirmed = []
-    for row, _item in matches:
+    for row, item in matches:
         if row.state != "sent" or not row.sent_at or source.created_at < row.sent_at:
             continue
         receipt = await _receipt(session, row, window=window)
@@ -409,10 +415,14 @@ async def acknowledge_share(
                 continue
         elif receipt is None and not (window.channel == "web" and row.rejected_reason == "web"):
             continue
-        confirmed.append(row.id)
+        confirmed.append((row.id, item.place.name))
     if len(confirmed) == 1:
+        share_id, place = confirmed[0]
+        level = _share_feedback(raw, place)
+        if level is None:
+            return
         await session.execute(update(ProactiveOpportunity).where(
-            ProactiveOpportunity.id == confirmed[0], ProactiveOpportunity.state == "sent",
+            ProactiveOpportunity.id == share_id, ProactiveOpportunity.state == "sent",
         ).values(acknowledged_message_id=source.id, acknowledgement=level))
 
 

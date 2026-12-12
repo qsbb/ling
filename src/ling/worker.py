@@ -778,6 +778,10 @@ async def handle_relationship_update(payload: dict) -> None:
         "你错了，别这样" 同时含"别"和"你错了"，若先判 boundary，
         就丢掉了"信任下降"这个更重要的信号（实测暴露）。
         """
+        from ling.domains.personal_facts import reported_speech
+
+        if reported_speech(text):
+            return None
         # 只从明确指向角色的陈述推断冲突。工作烦恼和礼貌用语不扣信任。
         if re.search(
             r"(?:^|[，,。！!\n])\s*(?:你错了|你让我(?:很|太)?(?:失望|生气|不高兴)"
@@ -803,7 +807,8 @@ async def handle_relationship_update(payload: dict) -> None:
         if not await claim_still_valid(session) or await session.scalar(
             select(Message.id).where(
                 Message.turn_id == turn_id, Message.role == "user",
-                Message.memory_hidden_at.is_not(None),
+                (Message.memory_hidden_at.is_not(None) | Message.retracted_at.is_not(None)
+                 | Message.recalled_at.is_not(None)),
             ).limit(1)
         ):
             return
