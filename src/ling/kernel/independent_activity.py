@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -32,6 +33,8 @@ from ling.kernel.activity_focus import own_clues
 from ling.models.router import ModelRouter
 from ling.ports.model import ChatMessageIn, ModelError
 from ling.settings.service import ConfigService
+
+logger = logging.getLogger(__name__)
 
 CONSIDER = "activity.intent.consider"
 STEP = "activity.intent.step"
@@ -146,7 +149,10 @@ async def consider(
         clues = await own_clues(session, settings.actor_id)
     choice = await _decision(settings, router, MOTIVE, {"刚开始的时段": title, **clues})
     goal = choice.get("goal")
+    if choice.get("action") == "rest":
+        return
     if choice.get("action") != "act" or not isinstance(goal, str) or not goal.strip():
+        logger.info("活动时段未取得有效决定 activity=%s", source_activity_id)
         return
     async with session_scope() as session:
         from ling.domains.intent.self_source import source_visibility
@@ -308,6 +314,26 @@ async def step(
             await svc.transition(row.id, "cancelled", checkpoint={**row.checkpoint, "outcome": reason}, now=now)
             return
         action = decision.get("action")
+        if not isinstance(action, str):
+            action = ""
+        if action not in (*context["工具"], "postpone", "finish", "stop"):
+            # Only reconsider the choice. An outstanding device operation owns its own receipt.
+            retry = cp.get("outcome") != "decision_unavailable" and not cp.get("device_readback")
+            cp.pop("resume_scheduled", None)
+            await svc.transition(
+                row.id, "paused", checkpoint={**cp, "outcome": "decision_unavailable"}, now=now
+            )
+            if retry:
+                try:
+                    await continuity.move_work(session, row, now=now, due=now + timedelta(minutes=5))
+                except InvalidTransition:
+                    # There is no time for another decision before the original deadline.
+                    return
+            return
+        if cp.get("outcome") == "decision_unavailable":
+            cp.pop("outcome")
+            cp.pop("resume_scheduled", None)
+            row.checkpoint = cp
         if action == "postpone":
             try:
                 due = datetime.fromisoformat(decision.get("not_before", ""))
@@ -452,7 +478,7 @@ async def step(
             )
         else:
             await svc.transition(
-                row.id, "failed", checkpoint={**cp, "outcome": "decision_unavailable"}, now=now
+                row.id, "paused", checkpoint={**cp, "outcome": "invalid_action_arguments"}, now=now
             )
 
 
