@@ -601,3 +601,50 @@ async def test_stale_choice_requires_another_decision_before_contact(logged_in, 
     await worker.handle_proactive_draft({})
     await worker.handle_proactive_dispatch({})
     assert model.prompts and len(transport.sent) == before
+
+
+async def test_share_reconsideration_reads_current_state_only_for_its_audience(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ling.domains.affect.service import AffectService
+    from ling.domains.presence.service import PresenceService
+
+    transport, window_id = await _base(logged_in, monkeypatch)
+    await _activity(logged_in, place_id="qa-qingtong", state="completed", evidence_kind="simulated_outcome")
+    await worker.handle_proactive_collect({})
+    before = len(transport.sent)
+    actor = logged_in.settings.actor_id
+    async with session_scope() as session:
+        affect = AffectService(session, actor_id=actor)
+        await affect.nudge("warm", 0.85, cause="全局私有起因")
+        await affect.nudge("curious", 0.9, scope="window", window_id=window_id, cause="不复制私聊原因")
+        await affect.nudge("uneasy", 1, scope="window", window_id="other-window", cause="别处的私事")
+        presence = await PresenceService(session, actor_id=actor).settle()
+        presence.energy = 10
+    model = _SharingModel("later")
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", model)
+    await worker.handle_proactive_draft({})
+    row, = await _candidates()
+    assert row.state == "candidate" and not row.draft_text and row.not_before > datetime.now(UTC)
+    await worker.handle_proactive_draft({})
+    assert len(model.prompts) == 1
+
+    async with session_scope() as session:
+        current = await session.get(ProactiveOpportunity, row.id)
+        current.not_before = datetime.now(UTC) - timedelta(seconds=1)
+        affect = AffectService(session, actor_id=actor)
+        await affect.nudge("content", 1, scope="window", window_id=window_id, cause="新的私人起因")
+        presence = await PresenceService(session, actor_id=actor).settle()
+        presence.energy, presence.social_load = 90, 10
+    model.action = "keep"
+    await worker.handle_proactive_draft({})
+    await worker.handle_proactive_dispatch({})
+    earlier, later = [json.loads(prompt) for prompt in model.prompts]
+    assert earlier["当前精力"] == "在休息" and later["当前精力"] == "状态还行"
+    assert "好奇" in earlier["当前心情"] and "心情不错" in later["当前心情"]
+    assert "好奇" not in later["当前心情"]
+    for prompt in model.prompts:
+        assert "语气偏暖" in prompt and "青桐街" in prompt
+        assert not any(s in prompt for s in ("有点不安", "别处的私事", "起因", "不复制私聊原因"))
+    final, = await _candidates()
+    assert final.state == "rejected" and not final.draft_text and len(transport.sent) == before

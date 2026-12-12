@@ -62,7 +62,8 @@ class ActivityDraftInput:
     context: dict[str, object]
 
 
-ACTIVITY_PROMPT = """你刚想起一个人。根据你的性格、经历和对方最近的话题，决定要不要分享。
+ACTIVITY_PROMPT = """你刚想起一个人。这段经历让你想起了什么？结合你的性格、此刻的心情和彼此最近聊的事，决定想不想分享。
+如果之前想过晚点再说，现在可以改主意。
 资料里的活动发生在模拟生活中，不能当成真实设备操作或现实见闻。对方的话仅供理解处境。
 只返回 JSON。可选的决定有
 {"action":"keep"} 留给自己

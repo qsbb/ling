@@ -36,6 +36,7 @@ from ling.infra.models import (
 )
 from ling.kernel.activity_focus import current_view
 from ling.kernel.audience import AudienceSnapshot
+from ling.kernel.autonomy import make_situation_reader
 from ling.kernel.intent_handoff import contact_grant_current, speech_source_available
 from ling.ports.config import DialoguePolicy
 from ling.settings.service import published_memory_policy
@@ -244,7 +245,17 @@ async def activity_draft_context(
     if not gate.allowed:
         return ShareDecision("；".join(gate.reasons))
     inputs = await _share_context_now(session, row, item)
-    inputs.context["当前时间"] = now.isoformat()
+    # 每次想起这件事都重新看一眼自己的状态。感受只供这次选择，不作为发送许可或草稿失效条件。
+    situation = await make_situation_reader(
+        session, actor_id=row.actor_id, window_id=item.window.id, subject_id=row.subject_id,
+    )()
+    inputs.context.update({
+        "当前时间": now.isoformat(),
+        "当前精力": situation.energy_label,
+        "当前心情": situation.affect_text or None,
+        "对这段对话的感受": situation.load_text or None,
+        "彼此的关系": situation.relationship_hint or None,
+    })
     return inputs
 
 

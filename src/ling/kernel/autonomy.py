@@ -136,6 +136,12 @@ class Situation:
     activity_text: str = ""
 
     @property
+    def energy_label(self) -> str:
+        return {"resting": "在休息", "low": "有点累", "available": "状态还行"}.get(
+            self.availability, "状态未知"
+        )
+
+    @property
     def resting(self) -> bool:
         return self.availability == "resting"
 
@@ -488,10 +494,7 @@ def _describe(
     parts.append(f"是否问句：{'是' if ctx.is_question else '否'}")
     if situation is not None:
         # 只陈述状态，不规定语气——怎么表达由人设和模型决定
-        state = {"resting": "在休息", "low": "有点累", "available": "状态还行"}.get(
-            situation.availability, "状态未知"
-        )
-        parts.append(f"我此刻：{state}")
+        parts.append(f"我此刻：{situation.energy_label}")
         if situation.load_text:
             parts.append(f"对这个对话的感觉：{situation.load_text}")
         if situation.affect_text:
@@ -874,7 +877,7 @@ def make_situation_reader(
         load_text = ""
         band = "low"
         try:
-            view = await PresenceService(session, actor_id=actor_id).view()  # type: ignore[arg-type]
+            view = await PresenceService(session, actor_id=actor_id).snapshot()  # type: ignore[arg-type]
             availability = view.availability
         except Exception as exc:  # noqa: BLE001 - 状态读不到按未知处理
             logger.info("presence 读取失败: %s", type(exc).__name__)
