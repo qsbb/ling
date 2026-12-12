@@ -44,10 +44,10 @@
 | DELETE | `/v1/sessions/{id}` | 归档（软删除） |
 | GET | `/v1/sessions/{id}/messages?limit=50&before_sequence=N` | `{messages: ChatMessage[], active_turn: TurnView \| null}` |
 | GET | `/v1/messages/{message_id}/prompt` | 「查看本次提示词」：这条回复当时真正发给模型的上下文（只读、owner 限定，见 §12） |
-| POST | `/v1/sessions/{conversation_id}/messages/{message_id}/recall` | **撤回她自己发出去的那条**（owner only，见 §3A） |
-| GET | `/v1/sessions/{id}/recall-proposals` | 她提议撤回、**等用户确认**的那些（见 §3B） |
-| POST | `/v1/sessions/{id}/recall-proposals/{pid}/confirm` | 确认 → 真的撤回（走同一条工具 handler） |
-| POST | `/v1/sessions/{id}/recall-proposals/{pid}/decline` | 不要撤 → `204`，**平台零调用** |
+| POST | `/v1/sessions/{conversation_id}/messages/{message_id}/recall` | Owner 手动撤回她的发言（见 §3A.2） |
+| GET | `/v1/sessions/{id}/recall-proposals` | 查询历史待确认提议（见 §3A.3） |
+| POST | `/v1/sessions/{id}/recall-proposals/{pid}/confirm` | Owner 确认历史提议并尝试撤回 |
+| POST | `/v1/sessions/{id}/recall-proposals/{pid}/decline` | 拒绝历史提议，返回 `204`，不请求平台 |
 | GET / PUT | `/v1/sessions/{id}/onebot-deferred` | 所有者读取或更新 OneBot 私聊的晚回设置。请求和响应使用 `{"enabled": true}` 或 `{"enabled": false}`。默认关闭。开启时须有已确认的接入实例，否则返回 409。 |
 
 OneBot 会话的 `avatar_url` 是已知对端的腾讯头像地址：私聊对应 QQ 号，群聊对应群号。
@@ -72,7 +72,7 @@ OneBot 会话的 `avatar_url` 是已知对端的腾讯头像地址：私聊对�
 请求：`{ "client_turn_id": "uuid", "text": "在吗" }`（`client_turn_id` 是幂等键；
 相同 id 重复提交返回同一轮次，不重复扣费）
 
-响应：`text/event-stream`，事件按顺序：
+响应为 `text/event-stream`。以下列出常见事件，完成和失败为不同终态。自主撤回的无正文终态见 §3A.1。
 
 ```
 event: turn.started
@@ -102,27 +102,52 @@ data: {"turn_id":"turn_...","error":{"code":"provider_timeout","message":"...","
 且必须仍属于调用者窗口；成功轮次重试返回 409。若协调器仍在收尾，服务端会有界等待
 （最多约 3 秒）后继续，而不是立即拒绝。
 
-## 3A. 撤回她自己发出去的消息（2026-11 新增）
+## 3A. 撤回她自己的发言
+
+### 3A.1 对话中的自主撤回
+
+普通对话首次生成时，有合格候选才为撤回发起独立的行为模型请求。决策预算为
+2 秒，不含平台执行和语言生成。选择继续、超时或输出无效时走正常回复流程。
+有效的撤回选择独占本轮，不再生成正文。回复中的旧撤回标记只做清理，不执行也不产生提议。
+
+自主撤回的 SSE 终态示例（节选）如下。
+
+```
+event: turn.completed
+data: {"turn_id":"turn_...","state":"completed","decision":"recall","message":null,"recall_proposals":[],"recall_result":{"state":"recalled","message_id":"msg_...","recalled_at":"2026-12-12T07:40:00Z","note":"已在本窗口撤回"}}
+```
+
+- `decision="recall"` 表示选择了动作。用 `recall_result.state` 判断执行结果。
+  除下表的五种结果外，执行前复核不通过可返回 `rejected`，此时 `message_id`
+  和 `recalled_at` 均为 `null`。即使没有撤成也不追加回复气泡。
+- `message_id` 指本窗口的原消息。只有 `recalled` 可显示已撤回。
+  纯 Web 只更新本地记录。外部渠道须核对原窗口、账号、接入实例和平台回执。
+- 同一 `client_turn_id` 重放已完成轮次时，`turn.completed` 可带回原结果。
+  `GET /v1/turns/{turn_id}/resume` 在 `turn.finished` 中返回对应尝试的结果。
+  两者都不重新发起撤回。客户端不要再调用手动接口补做动作。
+
+### 3A.2 Owner 手动撤回
 
 `POST /v1/sessions/{conversation_id}/messages/{message_id}/recall`
 
-用户拍板「说错了想收回」可以用。**只允许撤回她自己发出去的消息**，边界由
-服务端事实决定，客户端不能指定平台 id、不能跳过时间窗。
+仅限 Owner 操作本人窗口内 Ling 发出的消息。客户端传本地消息 ID。服务端从
+发送回执定位平台目标，不接受客户端指定平台 ID 或跳过时间窗的参数。
+此接口需要平台发送回执，纯 Web 的自主撤回另按 §3A.1 处理。
 
-| 状态码 | 什么时候 | 平台有没有收到 action |
-| --- | --- | --- |
-| 200 `state=recalled` | 平台确认撤回 | 收到 1 次 `delete_msg` |
-| 200 `state=uncertain` | 没拿到回执（超时/断连） | 收到（结果未知） |
-| 200 `state=not_found` | 平台说这条已经不在 | 收到 |
-| 200 `state=expired` | **平台**说超时/没权限 | 收到 |
-| 200 `state=unsupported` | 这个接入方式不支持（QQ 官方机器人） | **没收到** |
-| 403 `not_owner` / `not_actor_message` | 不是主人 / 不是她的发言 | **没收到** |
-| 404 `not_found` | 这条不在这个会话里 | **没收到** |
-| 409 `no_receipt` / `not_delivered` / `already_recalled` | 没有平台回执 / 当时没确认送达 / 已经撤过 | **没收到** |
-| 422 `expired` | 超过本地预检的 2 分钟窗 | **没收到** |
-| 429 `rate_limited` | 同一会话一分钟内超过 3 次 | **没收到** |
+| 状态码 | 含义 |
+| --- | --- |
+| 200 `state=recalled` | 平台确认撤回 |
+| 200 `state=uncertain` | 未取得可核实的结果，请求可能已生效 |
+| 200 `state=not_found` | 找不到目标，不能证明已撤回 |
+| 200 `state=expired` | 平台返回过期等拒绝结果 |
+| 200 `state=unsupported` | 接入方式或目标不支持，可能未发请求 |
+| 403 `not_owner` / `not_actor_message` | 非 Owner 或目标并非她的发言 |
+| 404 `not_found` | 目标不在该会话中，或窗口不可见 |
+| 409 `no_receipt` / `not_delivered` / `already_recalled` / `not_recallable_origin` | 缺少有效发送回执、已撤回或消息不可撤 |
+| 422 `expired` | 超过本地预检的 120 秒时间窗 |
+| 429 `rate_limited` | 同一进程内该窗口 60 秒内已放行 3 次 |
 
-响应体：
+上述前置检查返回 4xx 时不请求平台。成功响应的 `RecallMessageOut` 示例如下。
 
 ```json
 { "schema_version": "v1", "message_id": "msg_...", "state": "recalled",
@@ -130,37 +155,30 @@ data: {"turn_id":"turn_...","error":{"code":"provider_timeout","message":"...","
   "receipt_id": "rcpt_...", "attempts": 1, "reason_code": null }
 ```
 
-**界面只显示 `note`，不显示 `reason_code`**（`reason_code` 是稳定码，只给日志
-与测试；拒绝时它在错误体的 `detail` 里）。
+界面显示 `note`，稳定码 `reason_code` 用于诊断，拒绝原因码可出现在错误体
+`detail` 中。`receipt_id` 可为空，不能根据 HTTP 200 或 `attempts` 推断平台已收到请求。
+遇到 `uncertain` 不自动重试。Owner 仍可显式重试，可能再次请求撤回同一目标。
 
-**`uncertain` 不是成功**：文案是「没拿到回执，不确定是否撤回成功」，前端不能
-显示成"已撤回"，也不能自动重试——重试由用户再点一次。
+`ChatMessage.retracted_at` 表示对方撤回，`recalled_at` 表示她已撤回，
+`recall_state` 记录撤回状态。两个时间戳同时存在时，徽标以 `recalled_at` 为准。
 
-**ChatMessage 新增三个字段**：`retracted_at`（**对方**撤回，2026-11 已有）、
-`recalled_at`（**她**撤回，本次新增）、`recall_state`（最后一次尝试的结果）。
-前端画"已撤回"徽标用这两个时间戳；两者都非空时以 `recalled_at` 为准。
+### 3A.3 历史提议和手动工具
 
-**模型侧只能提议，不能执行**：撤回是对已发生交互的补救，让模型判断"这句说错了"
-意味着它要评估自己的输出，而它对自己的错误没有可靠判据——错判一次就是替用户
-删掉一条正常回复。所以 `message.recall` 虽然**注册成了工具**（见 §3B），但
-`requires_confirmation=True`：`ToolRegistry.call(confirmed=False)` 在进 handler
-**之前**就返回 `needs_confirmation`，模型连执行的机会都没有。
-
-完整口径（五道闸、回执五态、上下文注记、审计字段）见
-`docs/BEHAVIOR-LOG-CONTRACT.md` §4A；标记语法与确认流程见 `docs/RECALL-TOOL.md`。
-
-### 3B. 撤回工具与待确认提议
-
-`GET /v1/tools` 里能看到 `message.recall`：
+`GET /v1/tools` 中的 `message.recall` 仍需确认。工具条目示例如下。
 
 ```json
 { "tool_id": "message.recall", "version": "1.0.0",
   "risk": "irreversible", "requires_confirmation": true, "reversible": false,
-  "description": "撤回她自己发出去的一条消息。不可逆，必须由用户确认后才执行；…" }
+  "timeout_seconds": 20.0,
+  "description": "手动撤回她自己发出去的一条消息。此工具由用户确认后执行。只在她自己的发言、有真实送达回执、且在平台撤回时间窗内时可用" }
 ```
 
-她在回复里写 `<<撤回 rXXXX>>`（或 `<<撤回>>` = 最近一条）→ 代码把标记**从正文里
-剥掉**，并落一条待确认项。网页据此画「她要撤回这条，确认吗？」：
+工具超时与自主撤回的决策预算相互独立。通用端点
+`POST /v1/tools/message.recall/call` 按未确认调用，不能执行撤回。
+顶层 `confirmed` 字段会被拒绝（422）。
+
+旧版本已保存的提议仍可按窗口查询。新对话不再推送待确认项。
+实时事件中的兼容字段 `recall_proposals` 为空数组，重放时可能省略。
 
 ```
 GET /v1/sessions/{id}/recall-proposals
@@ -171,18 +189,12 @@ GET /v1/sessions/{id}/recall-proposals
 
 | 方法 | 路径 | 结果 |
 | --- | --- | --- |
-| POST | `.../recall-proposals/{pid}/confirm` | 200 `RecallMessageOut`（与手端点同形）；`409` 已处理过；`403` 非 owner；`404` 不在这窗口 |
-| POST | `.../recall-proposals/{pid}/decline` | `204`；提议标 `declined`，**平台零调用** |
+| POST | `.../recall-proposals/{pid}/confirm` | Owner 确认后尝试执行，返回 200 `RecallMessageOut`。已处理返回 409，非 Owner 返回 403，跨窗口返回 404 |
+| POST | `.../recall-proposals/{pid}/decline` | 204，待确认项标为 `declined`，不请求平台 |
 
-**确认后跑的是同一个工具 handler**（`confirmed=True`），也就是与
-`POST .../messages/{mid}/recall` **同一套五道闸**——不是第二个执行入口。
-
-**为什么确认不走 `POST /v1/tools/message.recall/call`**：那条通用端点是给
-运维/调试用的，它需要调用方自己带 `args` 与 `window_id`；而这里要的是
-"从一条具体提议出发、只撤那一条"。两者共用 handler，但入口不同。
-
-`recall_proposals` 也会出现在 SSE 的 `turn.completed` 事件里（`{proposal_id,
-message_id, note}`），网页可以在回复到达的同一条事件里直接画确认框。
+确认只作用于提议原先绑定的消息。工具拒绝时可能返回
+`state="not_found"` 和 `reason_code="tool_refused"`，不能据此推断平台删除了消息。
+详见[消息撤回](RECALL-TOOL.md)和[行为日志 §4A](BEHAVIOR-LOG-CONTRACT.md)。
 
 ## 3B. 视频后台取证作业（2026-11 新增，裁决 §3 第 1、2 步）
 
