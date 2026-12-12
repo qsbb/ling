@@ -360,3 +360,28 @@ describe('buildRecoveredFinal', () => {
     expect(recovered.data.text).toBe('说到一半');
   });
 });
+
+describe('续传撤回结果的归属', () => {
+  const receipt = { state: 'recalled', message_id: 'previous', recalled_at: '2026-12-12T10:00:00Z', note: '撤回了' };
+
+  it.each([
+    { turn_id: 'another' }, { attempt: 2 }, { decision: 'silence' }, { state: 'stopped' },
+  ])('不能拿错轮、错尝试或非撤回终态的回执 %#', change => {
+    const final = finished('completed');
+    const data = { ...final.data, decision: 'recall', recall_result: receipt, ...change };
+    const progress = fold(initialResumeProgress(''), [resumed({}), { ...final, data }]);
+    const recovered = buildRecoveredFinal(TURN_ID, progress, []);
+    expect(recovered.data.decision).not.toBe('recall');
+    expect(recovered.data.recall_result).toBeUndefined();
+  });
+
+  it('再次续传新尝试时不沿用前次撤回记录', () => {
+    const final = finished('completed');
+    const data = { ...final.data, decision: 'recall', recall_result: receipt };
+    const progress = fold(initialResumeProgress(''), [resumed({}), { ...final, data }]);
+    expect(buildRecoveredFinal(TURN_ID, progress, []).data.recall_result).toEqual(receipt);
+    const next = applyResumeEvent(progress, resumed({ attempt: 2, state: 'streaming' }));
+    expect(next.finished).toBe(false);
+    expect(buildRecoveredFinal(TURN_ID, next, []).data.recall_result).toBeUndefined();
+  });
+});

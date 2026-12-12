@@ -9,14 +9,8 @@
  * `from=0` 时，用重放出来的片段**重建**全文，而不是接在已有文字后面——
  * 接在后面就是同一段话显示两遍。之后的轮询才按续传帧里的序号 `since=n`。
  *
- * ## 续传帧里没有什么
- *
- * `turn.finished` 只带 `state`，**没有** `decision` 和 `message`：沉默轮次在
- * 续传里没有任何标记。所以终态之后必须拿一次权威消息页，再由
- * `buildRecoveredFinal` 拼出与实时 `turn.completed` 同形的终态——"她没回"的
- * 理由来自用户消息上的 `handled_as=ignored` / `handled_reason`，回复正文来自
- * 落库的 actor 消息（它带 `message_id`，本地气泡据此被服务端那条替换，
- * 不会出现两条）。
+ * 自主撤回以 `turn.finished` 的决定与执行结果为准，不能把没有回复的动作
+ * 误判为沉默。其他轮次仍从权威消息页恢复正文、消息编号和沉默或延后原因。
  *
  * ## 续传接口是一次性的
  *
@@ -37,6 +31,8 @@ export interface ResumeProgress {
   state: string | null;
   /** 收到了 `turn.finished`。 */
   finished: boolean;
+  /** 明确选择撤回时保留结果，即使结果本身缺失，也不能当作沉默。 */
+  recall?: { turnId: string; result: TurnFinalData['recall_result'] };
 }
 
 export function initialResumeProgress(text: string): ResumeProgress {
@@ -72,7 +68,7 @@ export function applyResumeEvent(progress: ResumeProgress, event: SseEvent): Res
         text = '';
         cursor = 0;
       }
-      return { ...progress, attempt, state, text, cursor };
+      return { attempt, state, text, cursor, finished: false };
     }
     case 'turn.snapshot': {
       // 片段已清理，服务端给的是权威快照：整段替换，不是追加。
@@ -87,8 +83,16 @@ export function applyResumeEvent(progress: ResumeProgress, event: SseEvent): Res
       if (sequence <= progress.cursor) return progress;
       return { ...progress, text: progress.text + chunk, cursor: sequence };
     }
-    case 'turn.finished':
-      return { ...progress, state: stringField(data, 'state') ?? progress.state, finished: true };
+    case 'turn.finished': {
+      const state = stringField(data, 'state') ?? progress.state;
+      const turnId = stringField(data, 'turn_id');
+      const attempt = numberField(data, 'attempt');
+      const recall = state === 'completed' && data.decision === 'recall' && turnId
+        && attempt !== null && attempt === progress.attempt
+        ? { turnId, result: data.recall_result as TurnFinalData['recall_result'] }
+        : undefined;
+      return { ...progress, state, finished: true, recall };
+    }
     default:
       return progress;
   }
@@ -306,6 +310,12 @@ export function buildRecoveredFinal(
   const state = (progress.state ?? 'failed') as TurnState;
   const eventName: RecoveredFinal['eventName'] =
     state === 'completed' ? 'turn.completed' : state === 'stopped' ? 'turn.stopped' : 'turn.failed';
+  if (eventName === 'turn.completed' && progress.recall?.turnId === turnId) {
+    return {
+      eventName,
+      data: { turn_id: turnId, state, decision: 'recall', message: null, recall_result: progress.recall.result },
+    };
+  }
   let actor: ChatMessage | null = null;
   let user: ChatMessage | null = null;
   for (const message of page) {

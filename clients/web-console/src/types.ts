@@ -1481,14 +1481,14 @@ export interface TurnFinalData {
   decision_hard?: boolean;
   model_status?: string;
   silent_ack?: boolean;
-  /**
-   * 她这一轮**提议撤回**的待确认项（后端 `kernel/turn.py` 的
-   * `_collect_recall_proposals`）。
-   *
-   * 只带 id 与人话说明，**不带被撤那条的正文**——撤回往往正是因为那段内容
-   * 不该再被复制一份（见 `_record_recall_proposal` 的 payload 注释）。
-   * 字段可选：旧服务端不会下发，前端按"这一轮没有提议"处理。
-   */
+  /** 自主撤回的执行结果。仅凭 decision 不能推断成功。 */
+  recall_result?: {
+    state: string;
+    message_id: string | null;
+    recalled_at: string | null;
+    note: string;
+  } | null;
+  /** 兼容旧版服务端下发的待确认项。 */
   recall_proposals?: RecallProposalRef[];
 }
 

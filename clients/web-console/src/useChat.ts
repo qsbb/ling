@@ -1275,6 +1275,28 @@ export function useChat(
             retriable: explained.retriable || finalState === 'failed',
             local: false,
           });
+        } else if (eventName === 'turn.completed' && data.decision === 'recall' && !serverMessage) {
+          // 独占撤回没有新回复。只用本次执行结果更新原消息，不能再走旧提议流程。
+          removeActor();
+          updateUser({ state: 'completed', local: false });
+          setActiveTurn(null);
+          const result = data.recall_result;
+          const recalledAt = result?.recalled_at;
+          if (
+            result?.state === 'recalled' && result.message_id
+            && typeof recalledAt === 'string' && Number.isFinite(Date.parse(recalledAt))
+          ) {
+            setMessages((prev) => prev.map((message) =>
+              message.messageId === result.message_id && message.role === 'actor' && !message.system
+                ? { ...message, recalledAt, recalledByActor: true }
+                : message,
+            ));
+          } else {
+            const note = result?.state !== 'recalled' && typeof result?.note === 'string'
+              ? result.note.trim() : '';
+            setNotice({ kind: 'error', text: note || '无法确认这条消息是否已撤回。' });
+          }
+          return;
         } else if (deferredInfo && !serverMessage && !accumulated) {
           /*
            * 她**选择**过一会儿再回：这一轮确实没有正文，但**不是**空回复。
@@ -1385,7 +1407,7 @@ export function useChat(
          * 终态之后再对齐一次权威历史。**这是重连回放的必需动作，不是保险**：
          *
          * `GET /turns/{id}/resume` 的补发帧里只有 `turn.resumed`、缺失的
-         * `delta` 和一条不带 `decision`/`message` 的 `turn.finished`——
+         * `delta` 和一条 `turn.finished`。自主撤回已按终态回执处理。
          * 沉默轮次（`decision === 'silence'`，以及 `deferred_by_floor`）
          * 在续传里**没有任何标记**，前端只能看到"回放结束、没有正文"。
          * 那一轮的真相应由 `GET /sessions/{id}/messages` 给出：
@@ -1521,7 +1543,10 @@ export function useChat(
         if (outcome.progress.text) accumulated = outcome.progress.text;
         let page: ChatMessage[] | null = null;
         try {
-          page = (await api.messages(sessionId, PAGE_SIZE)).messages;
+          // 本轮自主撤回已有执行结果，历史页暂不可用也能按实时流的规则收尾。
+          page = outcome.progress.recall?.turnId === resumeTurnId
+            ? []
+            : (await api.messages(sessionId, PAGE_SIZE)).messages;
         } catch {
           page = null;
         }
