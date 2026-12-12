@@ -1,0 +1,82 @@
+"""Native choices for authoritatively scoped activity, desktop and live decision points.
+
+These are proposals. Existing domain services recheck the real grant, claim execution and
+record platform evidence. Chat text, model JSON and public stage speech do not authorize QQ.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import Any, TypedDict
+
+from jsonschema import Draft202012Validator
+
+from ling.ports.model import ToolCall, ToolDefinition
+
+
+def field(kind="string", **kwargs):
+    return {"type": kind, **kwargs}
+
+
+_ACTION_FIELDS = {
+    "search": {"query": field(minLength=1, maxLength=200)},
+    "write": {},
+    "rest": {},
+    "act": {"goal": field(minLength=1, maxLength=512)},
+    "reach_out": {"goal": field(minLength=1, maxLength=512)},
+    "open_work": {"file": field(minLength=1, maxLength=100)},
+    "check_python": {"file": field(minLength=1, maxLength=100)},
+    "save_work": {"text": field(minLength=1, maxLength=12000), "format": field(enum=["md", "py"])},
+    "share_link": {"knowledge_id": field(minLength=1, maxLength=128)},
+    "start_live": {},
+}
+_LABELS = {
+    "search": "检索获准的本地资料",
+    "write": "提交当前已授权的桌面写作任务",
+    "rest": "维持原状",
+    "act": "提出自己的新活动意向",
+    "reach_out": "提交联系原受众的意向，不等于已发送",
+    "open_work": "读自己的作品",
+    "check_python": "静态检查自己的作品，不执行",
+    "save_work": "保存自己的作品",
+    "share_link": "经既有投递层分享已核准的来源",
+    "start_live": "在本次已授权的时段与舞台申请开播；平台回执另行验证",
+}
+
+
+def definitions(offered: Sequence[str]) -> tuple[ToolDefinition, ...]:
+    return tuple(
+        ToolDefinition(
+            name="activity_" + name,
+            description=_LABELS[name],
+            parameters={
+                "type": "object",
+                "properties": _ACTION_FIELDS[name],
+                "required": list(_ACTION_FIELDS[name]),
+                "additionalProperties": False,
+            },
+        )
+        for name in dict.fromkeys(offered)
+        if name in _ACTION_FIELDS
+    )
+
+
+def resolve(call: ToolCall, offered: Sequence[ToolDefinition]) -> dict[str, Any] | None:
+    spec = next((x for x in offered if x.name == call.name), None)
+    if not spec or not call.provider_call_id.strip():
+        return None
+    try:
+        args = call.parsed_arguments()
+    except ValueError:
+        return None
+    if not Draft202012Validator(spec.parameters).is_valid(args):
+        return None
+    return {"action": spec.name.removeprefix("activity_"), **args}
+
+class RequestOptions(TypedDict, total=False):
+    tools: Sequence[ToolDefinition]
+    tool_choice: str
+
+
+def options(view: Sequence[ToolDefinition]) -> RequestOptions:
+    return {"tools":view,"tool_choice":"auto"} if view else {}

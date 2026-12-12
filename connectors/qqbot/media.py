@@ -19,7 +19,7 @@ FORMATS = {
 }
 
 
-def upload_body(message: OutboundMessage) -> dict | None:
+def upload_body(message: OutboundMessage, scopes: frozenset[str] = frozenset()) -> dict | None:
     count = len(message.media_refs) + len(message.attachments)
     if not count:
         return None
@@ -34,9 +34,14 @@ def upload_body(message: OutboundMessage) -> dict | None:
             raise ChannelError(ChannelErrorKind.unsupported, "QQ 富媒体附件说明须由正文明确承载")
     else:
         kind, ref, mime = AttachmentKind.image, message.media_refs[0], ""
-    if kind not in FORMATS:
+    formats = dict(FORMATS)
+    if "rich_video" in scopes:
+        formats[AttachmentKind.video] = (2, ("video/mp4",))
+    if "rich_file" in scopes:
+        formats[AttachmentKind.file] = (4, ("application/pdf",))
+    if kind not in formats:
         raise ChannelError(ChannelErrorKind.unsupported, "此 QQ 富媒体类型暂未适配")
-    file_type, mime_types = FORMATS[kind]
+    file_type, mime_types = formats[kind]
     if ref.startswith("base64://"):
         encoded = ref[9:]
     elif ref.startswith("data:"):
@@ -67,6 +72,12 @@ def upload_body(message: OutboundMessage) -> dict | None:
         detected = "image/jpeg"
     elif blob.startswith(b"\x02#!SILK_V3") and len(blob) > 10:
         detected = "audio/silk"
+    elif len(blob) >= 12 and blob[4:8] == b"ftyp":
+        detected = "video/mp4"
+    elif blob.startswith(b"%PDF-"):
+        detected = "application/pdf"
     if detected not in mime_types or (mime and detected != mime):
         raise ChannelError(ChannelErrorKind.rejected, "QQ 富媒体内容与声明的图片/语音格式不匹配")
-    return {"file_type": file_type, "file_data": encoded, "srv_send_msg": False}
+    safe_name = {"image/png": "image.png", "image/jpeg": "image.jpg", "audio/silk": "audio.silk",
+                 "video/mp4": "video.mp4", "application/pdf": "document.pdf"}[detected]
+    return {"file_type": file_type, "file_data": encoded, "srv_send_msg": False, "file_name": safe_name}

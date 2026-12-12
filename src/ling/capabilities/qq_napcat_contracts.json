@@ -1,0 +1,6506 @@
+{
+ "actions": {
+  ".handle_quick_operation": {
+   "criterion": "原事件与作用类型",
+   "kind": "I",
+   "label": "内部.事件快捷响应",
+   "versions": {
+    "4.18.28": [
+     "cb6ec20ad97b",
+     "74234e98af"
+    ],
+    "4.18.41-local": [
+     "cb6ec20ad97b",
+     "74234e98af"
+    ],
+    "4.18.9": [
+     "cb6ec20ad97b",
+     "74234e98af"
+    ]
+   }
+  },
+  ".ocr_image": {
+   "criterion": "只由眼前图片的语义读图调用，勿再暴露一个后台入口",
+   "kind": "I",
+   "label": "内部.OCR 实现别名",
+   "versions": {
+    "4.18.28": [
+     "8763ec850373",
+     "f416648f80"
+    ],
+    "4.18.41-local": [
+     "8763ec850373",
+     "f416648f80"
+    ],
+    "4.18.9": [
+     "8763ec850373",
+     "f416648f80"
+    ]
+   }
+  },
+  "ArkShareGroup": {
+   "criterion": "已核群的可分享卡片",
+   "kind": "R",
+   "label": "分享.制作群名片",
+   "versions": {
+    "4.18.28": [
+     "baa75451fe56",
+     "473287f829"
+    ],
+    "4.18.41-local": [
+     "baa75451fe56",
+     "473287f829"
+    ],
+    "4.18.9": [
+     "baa75451fe56",
+     "473287f829"
+    ]
+   }
+  },
+  "ArkSharePeer": {
+   "criterion": "已核联系人的可分享卡片",
+   "kind": "R",
+   "label": "分享.制作联系人名片",
+   "versions": {
+    "4.18.28": [
+     "48e9332d9af8",
+     "f416648f80"
+    ],
+    "4.18.41-local": [
+     "48e9332d9af8",
+     "f416648f80"
+    ],
+    "4.18.9": [
+     "48e9332d9af8",
+     "f416648f80"
+    ]
+   }
+  },
+  "_del_group_notice": {
+   "criterion": "指定公告不再存在",
+   "kind": "D",
+   "label": "群公告.删除",
+   "versions": {
+    "4.18.28": [
+     "bc41ce4beab4",
+     "f416648f80"
+    ],
+    "4.18.41-local": [
+     "bc41ce4beab4",
+     "f416648f80"
+    ],
+    "4.18.9": [
+     "bc41ce4beab4",
+     "f416648f80"
+    ]
+   }
+  },
+  "_get_group_notice": {
+   "criterion": "本群公告及游标",
+   "kind": "R",
+   "label": "群公告.查看",
+   "versions": {
+    "4.18.28": [
+     "baa75451fe56",
+     "dbe42cc09c"
+    ],
+    "4.18.41-local": [
+     "baa75451fe56",
+     "dbe42cc09c"
+    ],
+    "4.18.9": [
+     "baa75451fe56",
+     "dbe42cc09c"
+    ]
+   }
+  },
+  "_get_model_show": {
+   "criterion": "本账号展示项",
+   "kind": "R",
+   "label": "资料.读取展示机型",
+   "versions": {
+    "4.18.28": [
+     "a1b1458bc537",
+     "dbe42cc09c"
+    ],
+    "4.18.41-local": [
+     "a1b1458bc537",
+     "dbe42cc09c"
+    ],
+    "4.18.9": [
+     "a1b1458bc537",
+     "dbe42cc09c"
+    ]
+   }
+  },
+  "_mark_all_as_read": {
+   "criterion": "明确账号和会话集合",
+   "kind": "B",
+   "label": "已读.全账号标读",
+   "versions": {
+    "4.18.28": [
+     "df61ad9f4ec6",
+     "f416648f80"
+    ],
+    "4.18.41-local": [
+     "df61ad9f4ec6",
+     "f416648f80"
+    ],
+    "4.18.9": [
+     "df61ad9f4ec6",
+     "f416648f80"
+    ]
+   }
+  },
+  "_send_group_notice": {
+   "criterion": "本群新公告引用",
+   "kind": "P",
+   "label": "群公告.发布",
+   "versions": {
+    "4.18.28": [
+     "7341d180f8e7",
+     "74234e98af"
+    ],
+    "4.18.41-local": [
+     "7341d180f8e7",
+     "74234e98af"
+    ],
+    "4.18.9": [
+     "7341d180f8e7",
+     "74234e98af"
+    ]
+   }
+  },
+  "_set_model_show": {
+   "criterion": "本账号新展示值",
+   "kind": "W",
+   "label": "资料.设置展示机型",
+   "upstream_stub": [
+    "4.18.9",
+    "4.18.28",
+    "4.18.41-local"
+   ],
+   "versions": {
+    "4.18.28": [
+     "df61ad9f4ec6",
+     "74234e98af"
+    ],
+    "4.18.41-local": [
+     "df61ad9f4ec6",
+     "74234e98af"
+    ],
+    "4.18.9": [
+     "df61ad9f4ec6",
+     "74234e98af"
+    ]
+   }
+  },
+  "add_custom_face": {
+   "criterion": "已选原件的表情库条目",
+   "kind": "W",
+   "label": "表情.收藏自定义表情",
+   "versions": {
+    "4.18.28": [
+     "d136ec362928",
+     "f416648f80"
+    ],
+    "4.18.41-local": [
+     "d136ec362928",
+     "f416648f80"
+    ],
+    "4.18.9": [
+     "d136ec362928",
+     "f416648f80"
+    ]
+   }
+  },
+  "bot_exit": {
+   "criterion": "管理端会话与人工确认",
+   "kind": "O",
+   "label": "系统.退出登录",
+   "versions": {
+    "4.18.28": [
+     "df61ad9f4ec6",
+     "2958d416d0"
+    ],
+    "4.18.41-local": [
+     "df61ad9f4ec6",
+     "2958d416d0"
+    ],
+    "4.18.9": [
+     "df61ad9f4ec6",
+     "2958d416d0"
+    ]
+   }
+  },
+  "can_send_image": {
+   "criterion": "当前连接能力提示",
+   "kind": "I",
+   "label": "内部.图片发送条件",
+   "versions": {
+    "4.18.28": [
+     "df61ad9f4ec6",
+     "c266b09fff"
+    ],
+    "4.18.41-local": [
+     "df61ad9f4ec6",
+     "c266b09fff"
+    ],
+    "4.18.9": [
+     "df61ad9f4ec6",
+     "c266b09fff"
+    ]
+   }
+  },
+  "can_send_record": {
+   "criterion": "当前连接能力提示",
+   "kind": "I",
+   "label": "内部.语音发送条件",
+   "versions": {
+    "4.18.28": [
+     "df61ad9f4ec6",
+     "c266b09fff"
+    ],
+    "4.18.41-local": [
+     "df61ad9f4ec6",
+     "c266b09fff"
+    ],
+    "4.18.9": [
+     "df61ad9f4ec6",
+     "c266b09fff"
+    ]
+   }
+  },
+  "cancel_group_album_media_like": {
+   "criterion": "目标相册项及自己的表态",
+   "kind": "W",
+   "label": "相册.取消点赞",
+   "versions": {
+    "4.18.28": [
+     "b82b15ac6e5e",
+     "f416648f80"
+    ],
+    "4.18.41-local": [
+     "b82b15ac6e5e",
+     "f416648f80"
+    ],
+    "4.18.9": [
+     "b82b15ac6e5e",
+     "f416648f80"
+    ]
+   }
+  },
+  "cancel_group_todo": {
+   "criterion": "指定待办取消状态",
+   "kind": "W",
+   "label": "群待办.取消",
+   "versions": {
+    "4.18.28": [
+     "2a071956cdc6",
+     "74234e98af"
+    ],
+    "4.18.41-local": [
+     "2a071956cdc6",
+     "74234e98af"
+    ],
+    "4.18.9": [
+     "2a071956cdc6",
+     "74234e98af"
+    ]
+   }
+  },
+  "cancel_online_file": {
+   "criterion": "指定传输任务取消状态",
+   "kind": "W",
+   "label": "在线文件.取消传输",
+   "versions": {
+    "4.18.28": [
+     "153af2c12774",
+     "f416648f80"
+    ],
+    "4.18.41-local": [
+     "153af2c12774",
+     "f416648f80"
+    ],
+    "4.18.9": [
+     "153af2c12774",
+     "f416648f80"
+    ]
+   }
+  },
+  "check_url_safely": {
+   "criterion": "该链接的风险结果非安全保证",
+   "kind": "R",
+   "label": "链接.查询安全提示",
+   "versions": {
+    "4.18.28": [
+     "51bc0a82a353",
+     "3d7914458e"
+    ],
+    "4.18.41-local": [
+     "51bc0a82a353",
+     "3d7914458e"
+    ],
+    "4.18.9": [
+     "51bc0a82a353",
+     "3d7914458e"
+    ]
+   }
+  },
+  "clean_cache": {
+   "criterion": "管理范围与清理结果",
+   "kind": "O",
+   "label": "系统.清理缓存",
+   "versions": {
+    "4.18.28": [
+     "df61ad9f4ec6",
+     "74234e98af"
+    ],
+    "4.18.41-local": [
+     "df61ad9f4ec6",
+     "74234e98af"
+    ],
+    "4.18.9": [
+     "df61ad9f4ec6",
+     "74234e98af"
+    ]
+   }
+  },
+  "clean_stream_temp_file": {
+   "criterion": "隔离缓存范围与清理结果",
+   "kind": "O",
+   "label": "系统.清理流式临时文件",
+   "versions": {
+    "4.18.28": [
+     "df61ad9f4ec6",
+     "74234e98af"
+    ],
+    "4.18.41-local": [
+     "df61ad9f4ec6",
+     "74234e98af"
+    ],
+    "4.18.9": [
+     "df61ad9f4ec6",
+     "74234e98af"
+    ]
+   }
+  },
+  "click_inline_keyboard_button": {
+   "criterion": "按钮真实身份和动作类型",
+   "kind": "A",
+   "label": "卡片.点击指定按钮",
+   "versions": {
+    "4.18.28": [
+     "cd62b1e64a5f",
+     "f416648f80"
+    ],
+    "4.18.41-local": [
+     "cd62b1e64a5f",
+     "f416648f80"
+    ],
+    "4.18.9": [
+     "cd62b1e64a5f",
+     "f416648f80"
+    ]
+   }
+  },
+  "complete_group_todo": {
+   "criterion": "指定待办完成状态",
+   "kind": "W",
+   "label": "群待办.完成",
+   "versions": {
+    "4.18.28": [
+     "2a071956cdc6",
+     "74234e98af"
+    ],
+    "4.18.41-local": [
+     "2a071956cdc6",
+     "74234e98af"
+    ],
+    "4.18.9": [
+     "2a071956cdc6",
+     "74234e98af"
+    ]
+   }
+  },
+  "create_collection": {
+   "criterion": "当前账号收藏条目",
+   "kind": "W",
+   "label": "收藏.添加",
+   "versions": {
+    "4.18.28": [
+     "95502b2abd19",
+     "f416648f80"
+    ],
+    "4.18.41-local": [
+     "95502b2abd19",
+     "f416648f80"
+    ],
+    "4.18.9": [
+     "95502b2abd19",
+     "f416648f80"
+    ]
+   }
+  },
+  "create_flash_task": {
+   "criterion": "账号与传输任务引用",
+   "kind": "W",
+   "label": "闪传.建立任务",
+   "versions": {
+    "4.18.28": [
+     "d82486fe2d98",
+     "f416648f80"
+    ],
+    "4.18.41-local": [
+     "f4d89fbe989f",
+     "f416648f80"
+    ],
+    "4.18.9": [
+     "d82486fe2d98",
+     "f416648f80"
+    ]
+   }
+  },
+  "create_group_file_folder": {
+   "criterion": "目标群及父文件夹的新子项",
+   "kind": "W",
+   "label": "群文件.新建文件夹",
+   "versions": {
+    "4.18.28": [
+     "5eae80d86e7e",
+     "7cd2e4e345"
+    ],
+    "4.18.41-local": [
+     "5eae80d86e7e",
+     "7cd2e4e345"
+    ],
+    "4.18.9": [
+     "5eae80d86e7e",
+     "7cd2e4e345"
+    ]
+   }
+  },
+  "del_group_album_media": {
+   "criterion": "精确媒体从指定相册消失",
+   "kind": "D",
+   "label": "相册.删除媒体",
+   "versions": {
+    "4.18.28": [
+     "348e94f49f92",
+     "f416648f80"
+    ],
+    "4.18.41-local": [
+     "348e94f49f92",
+     "f416648f80"
+    ],
+    "4.18.9": [
+     "348e94f49f92",
+     "f416648f80"
+    ]
+   }
+  },
+  "delete_custom_face": {
+   "criterion": "精确表情从本人收藏消失",
+   "kind": "D",
+   "label": "表情.删除自定义表情",
+   "versions": {
+    "4.18.28": [
+     "f3c0d3e449db",
+     "f416648f80"
+    ],
+    "4.18.41-local": [
+     "f3c0d3e449db",
+     "f416648f80"
+    ],
+    "4.18.9": [
+     "f3c0d3e449db",
+     "f416648f80"
+    ]
+   }
+  },
+  "delete_essence_msg": {
+   "criterion": "指定消息的精华状态",
+   "kind": "W",
+   "label": "群精华.取消",
+   "versions": {
+    "4.18.28": [
+     "5f11c34a4625",
+     "f416648f80"
+    ],
+    "4.18.41-local": [
+     "5f11c34a4625",
+     "f416648f80"
+    ],
+    "4.18.9": [
+     "5f11c34a4625",
+     "f416648f80"
+    ]
+   }
+  },
+  "delete_friend": {
+   "criterion": "当前账号与目标关系变更",
+   "kind": "D",
+   "label": "联系人.删除好友",
+   "versions": {
+    "4.18.28": [
+     "a96290f56c78",
+     "f416648f80"
+    ],
+    "4.18.41-local": [
+     "a96290f56c78",
+     "f416648f80"
+    ],
+    "4.18.9": [
+     "a96290f56c78",
+     "f416648f80"
+    ]
+   }
+  },
+  "delete_group_file": {
+   "criterion": "群内指定文件不再存在",
+   "kind": "D",
+   "label": "群文件.删除文件",
+   "versions": {
+    "4.18.28": [
+     "be3fd6bfd14a",
+     "f416648f80"
+    ],
+    "4.18.41-local": [
+     "150d20d65adb",
+     "f416648f80"
+    ],
+    "4.18.9": [
+     "be3fd6bfd14a",
+     "f416648f80"
+    ]
+   }
+  },
+  "delete_group_folder": {
+   "criterion": "精确目录及其影响范围",
+   "kind": "D",
+   "label": "群文件.删除目录",
+   "versions": {
+    "4.18.28": [
+     "cdd2b7df8719",
+     "f416648f80"
+    ],
+    "4.18.41-local": [
+     "cdd2b7df8719",
+     "f416648f80"
+    ],
+    "4.18.9": [
+     "cdd2b7df8719",
+     "f416648f80"
+    ]
+   }
+  },
+  "delete_msg": {
+   "criterion": "原发送者与真实撤回回执",
+   "kind": "D",
+   "label": "消息.撤回",
+   "versions": {
+    "4.18.28": [
+     "b721fec409d5",
+     "74234e98af"
+    ],
+    "4.18.41-local": [
+     "b721fec409d5",
+     "74234e98af"
+    ],
+    "4.18.9": [
+     "b721fec409d5",
+     "74234e98af"
+    ]
+   }
+  },
+  "delete_qzone_msg": {
+   "criterion": "本人可管理的原动态",
+   "kind": "D",
+   "label": "空间.删除动态",
+   "versions": {
+    "4.18.28": [
+     "67fb6c4b8bc4",
+     "74234e98af"
+    ],
+    "4.18.41-local": [
+     "67fb6c4b8bc4",
+     "74234e98af"
+    ]
+   }
+  },
+  "do_group_album_comment": {
+   "criterion": "目标媒体和评论回执",
+   "kind": "P",
+   "label": "相册.评论",
+   "versions": {
+    "4.18.28": [
+     "8ac722a3e22b",
+     "f416648f80"
+    ],
+    "4.18.41-local": [
+     "95fe10a2b813",
+     "f416648f80"
+    ],
+    "4.18.9": [
+     "8ac722a3e22b",
+     "f416648f80"
+    ]
+   }
+  },
+  "download_file": {
+   "criterion": "源绑定的受控资源句柄",
+   "kind": "F",
+   "label": "文件.下载所选资源",
+   "versions": {
+    "4.18.28": [
+     "9ea0821a847d",
+     "f6832c9ddd"
+    ],
+    "4.18.41-local": [
+     "9ea0821a847d",
+     "f6832c9ddd"
+    ],
+    "4.18.9": [
+     "9ea0821a847d",
+     "f6832c9ddd"
+    ]
+   }
+  },
+  "download_file_image_stream": {
+   "criterion": "完整图像和字节范围",
+   "kind": "F",
+   "label": "图像.流式读取",
+   "versions": {
+    "4.18.28": [
+     "f935e0a70bf2",
+     "f416648f80"
+    ],
+    "4.18.41-local": [
+     "f935e0a70bf2",
+     "f416648f80"
+    ],
+    "4.18.9": [
+     "f935e0a70bf2",
+     "f416648f80"
+    ]
+   }
+  },
+  "download_file_record_stream": {
+   "criterion": "完整音频和字节范围",
+   "kind": "F",
+   "label": "语音.流式读取",
+   "versions": {
+    "4.18.28": [
+     "d10aded72e34",
+     "f416648f80"
+    ],
+    "4.18.41-local": [
+     "d10aded72e34",
+     "f416648f80"
+    ],
+    "4.18.9": [
+     "d10aded72e34",
+     "f416648f80"
+    ]
+   }
+  },
+  "download_file_stream": {
+   "criterion": "完整文件和字节范围",
+   "kind": "F",
+   "label": "文件.流式读取",
+   "versions": {
+    "4.18.28": [
+     "f935e0a70bf2",
+     "f416648f80"
+    ],
+    "4.18.41-local": [
+     "f935e0a70bf2",
+     "f416648f80"
+    ],
+    "4.18.9": [
+     "f935e0a70bf2",
+     "f416648f80"
+    ]
+   }
+  },
+  "download_fileset": {
+   "criterion": "选中集合的分项结果",
+   "kind": "F",
+   "label": "文件集.下载",
+   "versions": {
+    "4.18.28": [
+     "0c533568caec",
+     "f416648f80"
+    ],
+    "4.18.41-local": [
+     "0c533568caec",
+     "f416648f80"
+    ],
+    "4.18.9": [
+     "0c533568caec",
+     "f416648f80"
+    ]
+   }
+  },
+  "fetch_custom_face": {
+   "criterion": "本账号表情及游标",
+   "kind": "R",
+   "label": "表情.浏览收藏",
+   "versions": {
+    "4.18.28": [
+     "3d7ec3222569",
+     "dbe42cc09c"
+    ],
+    "4.18.41-local": [
+     "3d7ec3222569",
+     "dbe42cc09c"
+    ],
+    "4.18.9": [
+     "3d7ec3222569",
+     "dbe42cc09c"
+    ]
+   }
+  },
+  "fetch_custom_face_detail": {
+   "criterion": "精确表情及其元数据",
+   "kind": "R",
+   "label": "表情.查看详情",
+   "versions": {
+    "4.18.28": [
+     "3d7ec3222569",
+     "f416648f80"
+    ],
+    "4.18.41-local": [
+     "3d7ec3222569",
+     "f416648f80"
+    ],
+    "4.18.9": [
+     "3d7ec3222569",
+     "f416648f80"
+    ]
+   }
+  },
+  "fetch_emoji_like": {
+   "criterion": "指定消息已获准可见的表态",
+   "kind": "R",
+   "label": "表态.查询详情",
+   "versions": {
+    "4.18.28": [
+     "10b005156180",
+     "8b260fb820"
+    ],
+    "4.18.41-local": [
+     "10b005156180",
+     "8b260fb820"
+    ],
+    "4.18.9": [
+     "10b005156180",
+     "8b260fb820"
+    ]
+   }
+  },
+  "fetch_ptt_text": {
+   "criterion": "原语音对应文字且标明转写",
+   "kind": "R",
+   "label": "语音.查看转写",
+   "versions": {
+    "4.18.28": [
+     "b721fec409d5",
+     "6ac3077f74"
+    ],
+    "4.18.41-local": [
+     "b721fec409d5",
+     "6ac3077f74"
+    ],
+    "4.18.9": [
+     "b721fec409d5",
+     "6ac3077f74"
+    ]
+   }
+  },
+  "forward_friend_single_msg": {
+   "criterion": "指定源与目标私窗的投递回执",
+   "kind": "P",
+   "label": "转发.单条至好友",
+   "versions": {
+    "4.18.28": [
+     "084999a2c67a",
+     "74234e98af"
+    ],
+    "4.18.41-local": [
+     "084999a2c67a",
+     "74234e98af"
+    ],
+    "4.18.9": [
+     "084999a2c67a",
+     "74234e98af"
+    ]
+   }
+  },
+  "forward_group_single_msg": {
+   "criterion": "指定源与目标群的投递回执",
+   "kind": "P",
+   "label": "转发.单条至群",
+   "versions": {
+    "4.18.28": [
+     "084999a2c67a",
+     "74234e98af"
+    ],
+    "4.18.41-local": [
+     "084999a2c67a",
+     "74234e98af"
+    ],
+    "4.18.9": [
+     "084999a2c67a",
+     "74234e98af"
+    ]
+   }
+  },
+  "friend_poke": {
+   "criterion": "对应好友及一次互动回执",
+   "kind": "P",
+   "label": "互动.戳好友",
+   "versions": {
+    "4.18.28": [
+     "1075d553602b",
+     "74234e98af"
+    ],
+    "4.18.41-local": [
+     "1075d553602b",
+     "74234e98af"
+    ],
+    "4.18.9": [
+     "1075d553602b",
+     "74234e98af"
+    ]
+   }
+  },
+  "get_ai_characters": {
+   "criterion": "端声明的可用音色",
+   "kind": "R",
+   "label": "语音.浏览可选合成音色",
+   "versions": {
+    "4.18.28": [
+     "8956fbb85183",
+     "dbe42cc09c"
+    ],
+    "4.18.41-local": [
+     "8956fbb85183",
+     "dbe42cc09c"
+    ],
+    "4.18.9": [
+     "8956fbb85183",
+     "dbe42cc09c"
+    ]
+   }
+  },
+  "get_ai_record": {
+   "criterion": "真实音频不等于已发送",
+   "kind": "F",
+   "label": "语音.生成指定朗读",
+   "versions": {
+    "4.18.28": [
+     "199ae53fd4f7",
+     "473287f829"
+    ],
+    "4.18.41-local": [
+     "199ae53fd4f7",
+     "473287f829"
+    ],
+    "4.18.9": [
+     "199ae53fd4f7",
+     "473287f829"
+    ]
+   }
+  },
+  "get_clientkey": {
+   "criterion": "禁止模型读取或持有",
+   "kind": "S",
+   "label": "内部.客户端凭据",
+   "versions": {
+    "4.18.28": [
+     "df61ad9f4ec6",
+     "943abfc30f"
+    ],
+    "4.18.41-local": [
+     "df61ad9f4ec6",
+     "943abfc30f"
+    ],
+    "4.18.9": [
+     "df61ad9f4ec6",
+     "943abfc30f"
+    ]
+   }
+  },
+  "get_collection_list": {
+   "criterion": "当前账号的收藏清单",
+   "kind": "R",
+   "label": "收藏.列出",
+   "versions": {
+    "4.18.28": [
+     "15b2ac888b09",
+     "f416648f80"
+    ],
+    "4.18.41-local": [
+     "15b2ac888b09",
+     "f416648f80"
+    ],
+    "4.18.9": [
+     "15b2ac888b09",
+     "f416648f80"
+    ]
+   }
+  },
+  "get_cookies": {
+   "criterion": "禁止模型读取或持有",
+   "kind": "S",
+   "label": "内部.会话凭据",
+   "versions": {
+    "4.18.28": [
+     "29aa6bc1443b",
+     "9cc1e5e5d7"
+    ],
+    "4.18.41-local": [
+     "29aa6bc1443b",
+     "9cc1e5e5d7"
+    ],
+    "4.18.9": [
+     "29aa6bc1443b",
+     "9cc1e5e5d7"
+    ]
+   }
+  },
+  "get_credentials": {
+   "criterion": "禁止模型读取或持有",
+   "kind": "S",
+   "label": "内部.账户凭据",
+   "versions": {
+    "4.18.28": [
+     "29aa6bc1443b",
+     "c1c97705ed"
+    ],
+    "4.18.41-local": [
+     "29aa6bc1443b",
+     "c1c97705ed"
+    ],
+    "4.18.9": [
+     "29aa6bc1443b",
+     "c1c97705ed"
+    ]
+   }
+  },
+  "get_csrf_token": {
+   "criterion": "禁止模型读取或持有",
+   "kind": "S",
+   "label": "内部.请求凭据",
+   "versions": {
+    "4.18.28": [
+     "df61ad9f4ec6",
+     "090874ba35"
+    ],
+    "4.18.41-local": [
+     "df61ad9f4ec6",
+     "090874ba35"
+    ],
+    "4.18.9": [
+     "df61ad9f4ec6",
+     "090874ba35"
+    ]
+   }
+  },
+  "get_doubt_friends_add_request": {
+   "criterion": "当前账号的原请求引用",
+   "kind": "R",
+   "label": "联系人请求.查看可疑申请",
+   "versions": {
+    "4.18.28": [
+     "1a29de27492d",
+     "f416648f80"
+    ],
+    "4.18.41-local": [
+     "1a29de27492d",
+     "f416648f80"
+    ],
+    "4.18.9": [
+     "1a29de27492d",
+     "f416648f80"
+    ]
+   }
+  },
+  "get_emoji_likes": {
+   "criterion": "已选消息的表态列表",
+   "kind": "R",
+   "label": "表态.列出",
+   "versions": {
+    "4.18.28": [
+     "733903d9dc39",
+     "e0f3bd5bff"
+    ],
+    "4.18.41-local": [
+     "733903d9dc39",
+     "e0f3bd5bff"
+    ],
+    "4.18.9": [
+     "733903d9dc39",
+     "e0f3bd5bff"
+    ]
+   }
+  },
+  "get_essence_msg_list": {
+   "criterion": "当前群精华消息引用",
+   "kind": "R",
+   "label": "群精华.列出",
+   "versions": {
+    "4.18.28": [
+     "baa75451fe56",
+     "dbe42cc09c"
+    ],
+    "4.18.41-local": [
+     "baa75451fe56",
+     "dbe42cc09c"
+    ],
+    "4.18.9": [
+     "baa75451fe56",
+     "dbe42cc09c"
+    ]
+   }
+  },
+  "get_file": {
+   "criterion": "可访问的对象与内容",
+   "kind": "F",
+   "label": "文件.查看原件",
+   "versions": {
+    "4.18.28": [
+     "c8f39de3ea12",
+     "772801d66a"
+    ],
+    "4.18.41-local": [
+     "c8f39de3ea12",
+     "772801d66a"
+    ],
+    "4.18.9": [
+     "c8f39de3ea12",
+     "772801d66a"
+    ]
+   }
+  },
+  "get_fileset_id": {
+   "criterion": "已见引用得到不透明句柄",
+   "kind": "I",
+   "label": "文件集.解析标识",
+   "versions": {
+    "4.18.28": [
+     "14d3b1b38ebc",
+     "d491e4efec"
+    ],
+    "4.18.41-local": [
+     "14d3b1b38ebc",
+     "d491e4efec"
+    ],
+    "4.18.9": [
+     "14d3b1b38ebc",
+     "d491e4efec"
+    ]
+   }
+  },
+  "get_fileset_info": {
+   "criterion": "指定集合与可见成员",
+   "kind": "R",
+   "label": "文件集.查看详情",
+   "versions": {
+    "4.18.28": [
+     "0c533568caec",
+     "f416648f80"
+    ],
+    "4.18.41-local": [
+     "0c533568caec",
+     "f416648f80"
+    ],
+    "4.18.9": [
+     "0c533568caec",
+     "f416648f80"
+    ]
+   }
+  },
+  "get_flash_file_list": {
+   "criterion": "本账号可见的传输清单",
+   "kind": "R",
+   "label": "闪传.列出文件",
+   "versions": {
+    "4.18.28": [
+     "0c533568caec",
+     "f416648f80"
+    ],
+    "4.18.41-local": [
+     "0c533568caec",
+     "f416648f80"
+    ],
+    "4.18.9": [
+     "0c533568caec",
+     "f416648f80"
+    ]
+   }
+  },
+  "get_flash_file_url": {
+   "criterion": "限权资源而非明文下载凭据",
+   "kind": "F",
+   "label": "闪传.访问文件",
+   "versions": {
+    "4.18.28": [
+     "2a0d5dc9313b",
+     "f416648f80"
+    ],
+    "4.18.41-local": [
+     "2a0d5dc9313b",
+     "f416648f80"
+    ],
+    "4.18.9": [
+     "2a0d5dc9313b",
+     "f416648f80"
+    ]
+   }
+  },
+  "get_forward_msg": {
+   "criterion": "真实节点覆盖与续页",
+   "kind": "R",
+   "label": "转发.打开聊天记录",
+   "versions": {
+    "4.18.28": [
+     "c441d33b5b21",
+     "d6a68814a1"
+    ],
+    "4.18.41-local": [
+     "c441d33b5b21",
+     "d6a68814a1"
+    ],
+    "4.18.9": [
+     "c441d33b5b21",
+     "d6a68814a1"
+    ]
+   }
+  },
+  "get_friend_list": {
+   "criterion": "当前账号好友和分页",
+   "kind": "R",
+   "label": "联系人.浏览好友",
+   "versions": {
+    "4.18.28": [
+     "ed40af1675d2",
+     "dbe42cc09c"
+    ],
+    "4.18.41-local": [
+     "ed40af1675d2",
+     "dbe42cc09c"
+    ],
+    "4.18.9": [
+     "ed40af1675d2",
+     "dbe42cc09c"
+    ]
+   }
+  },
+  "get_friend_msg_history": {
+   "criterion": "精确私聊与游标",
+   "kind": "R",
+   "label": "会话.翻好友历史",
+   "versions": {
+    "4.18.28": [
+     "14cdcd225ea6",
+     "d6a68814a1"
+    ],
+    "4.18.41-local": [
+     "14cdcd225ea6",
+     "d6a68814a1"
+    ],
+    "4.18.9": [
+     "14cdcd225ea6",
+     "d6a68814a1"
+    ]
+   }
+  },
+  "get_friends_with_category": {
+   "criterion": "当前账号的分组好友",
+   "kind": "R",
+   "label": "联系人.按分组浏览",
+   "versions": {
+    "4.18.28": [
+     "df61ad9f4ec6",
+     "dbe42cc09c"
+    ],
+    "4.18.41-local": [
+     "df61ad9f4ec6",
+     "dbe42cc09c"
+    ],
+    "4.18.9": [
+     "df61ad9f4ec6",
+     "dbe42cc09c"
+    ]
+   }
+  },
+  "get_group_album_media_list": {
+   "criterion": "目标群和相册可见项",
+   "kind": "R",
+   "label": "相册.列出群相册媒体",
+   "versions": {
+    "4.18.28": [
+     "1b32eae43ad4",
+     "f416648f80"
+    ],
+    "4.18.41-local": [
+     "1b32eae43ad4",
+     "f416648f80"
+    ],
+    "4.18.9": [
+     "1b32eae43ad4",
+     "f416648f80"
+    ]
+   }
+  },
+  "get_group_at_all_remain": {
+   "criterion": "该群当前余量非授权",
+   "kind": "R",
+   "label": "群.查询全体提醒额度",
+   "versions": {
+    "4.18.28": [
+     "baa75451fe56",
+     "2fc9092ea6"
+    ],
+    "4.18.41-local": [
+     "baa75451fe56",
+     "2fc9092ea6"
+    ],
+    "4.18.9": [
+     "baa75451fe56",
+     "2fc9092ea6"
+    ]
+   }
+  },
+  "get_group_detail_info": {
+   "criterion": "精确群当前可见字段",
+   "kind": "R",
+   "label": "群.查群详细资料",
+   "versions": {
+    "4.18.28": [
+     "baa75451fe56",
+     "3da755beaa"
+    ],
+    "4.18.41-local": [
+     "baa75451fe56",
+     "3da755beaa"
+    ],
+    "4.18.9": [
+     "baa75451fe56",
+     "3da755beaa"
+    ]
+   }
+  },
+  "get_group_file_system_info": {
+   "criterion": "选中群文件系统信息",
+   "kind": "R",
+   "label": "群文件.查容量",
+   "versions": {
+    "4.18.28": [
+     "baa75451fe56",
+     "cb1ba40731"
+    ],
+    "4.18.41-local": [
+     "baa75451fe56",
+     "cb1ba40731"
+    ],
+    "4.18.9": [
+     "baa75451fe56",
+     "cb1ba40731"
+    ]
+   }
+  },
+  "get_group_file_url": {
+   "criterion": "已定位对象的有界资源",
+   "kind": "F",
+   "label": "群文件.打开文件",
+   "versions": {
+    "4.18.28": [
+     "be3fd6bfd14a",
+     "edff8ad81a"
+    ],
+    "4.18.41-local": [
+     "be3fd6bfd14a",
+     "edff8ad81a"
+    ],
+    "4.18.9": [
+     "be3fd6bfd14a",
+     "edff8ad81a"
+    ]
+   }
+  },
+  "get_group_files_by_folder": {
+   "criterion": "精确父目录与子项",
+   "kind": "R",
+   "label": "群文件.浏览文件夹",
+   "versions": {
+    "4.18.28": [
+     "9fe3076cc4aa",
+     "5abb43d989"
+    ],
+    "4.18.41-local": [
+     "9fe3076cc4aa",
+     "5abb43d989"
+    ],
+    "4.18.9": [
+     "9fe3076cc4aa",
+     "5abb43d989"
+    ]
+   }
+  },
+  "get_group_honor_info": {
+   "criterion": "目标群荣誉的可见范围",
+   "kind": "R",
+   "label": "群.查看荣誉",
+   "versions": {
+    "4.18.28": [
+     "a5b8c6670286",
+     "8d84df60a0"
+    ],
+    "4.18.41-local": [
+     "a5b8c6670286",
+     "8d84df60a0"
+    ],
+    "4.18.9": [
+     "a5b8c6670286",
+     "8d84df60a0"
+    ]
+   }
+  },
+  "get_group_ignore_add_request": {
+   "criterion": "当前账号可见原请求",
+   "kind": "R",
+   "label": "群请求.查看被忽略的申请",
+   "versions": {
+    "4.18.28": [
+     "df61ad9f4ec6",
+     "dbe42cc09c"
+    ],
+    "4.18.41-local": [
+     "df61ad9f4ec6",
+     "dbe42cc09c"
+    ],
+    "4.18.9": [
+     "df61ad9f4ec6",
+     "dbe42cc09c"
+    ]
+   }
+  },
+  "get_group_ignored_notifies": {
+   "criterion": "精确通知而非审批凭证泄露",
+   "kind": "R",
+   "label": "群请求.查看被忽略的通知",
+   "versions": {
+    "4.18.28": [
+     "df61ad9f4ec6",
+     "b0470bfb50"
+    ],
+    "4.18.41-local": [
+     "df61ad9f4ec6",
+     "b0470bfb50"
+    ],
+    "4.18.9": [
+     "df61ad9f4ec6",
+     "b0470bfb50"
+    ]
+   }
+  },
+  "get_group_info": {
+   "criterion": "精确群资料而非申请",
+   "kind": "R",
+   "label": "群.查基本资料",
+   "versions": {
+    "4.18.28": [
+     "baa75451fe56",
+     "3da755beaa"
+    ],
+    "4.18.41-local": [
+     "baa75451fe56",
+     "3da755beaa"
+    ],
+    "4.18.9": [
+     "baa75451fe56",
+     "3da755beaa"
+    ]
+   }
+  },
+  "get_group_info_ex": {
+   "criterion": "该版可见扩展字段",
+   "kind": "R",
+   "label": "群.查扩展资料",
+   "versions": {
+    "4.18.28": [
+     "baa75451fe56",
+     "f416648f80"
+    ],
+    "4.18.41-local": [
+     "baa75451fe56",
+     "f416648f80"
+    ],
+    "4.18.9": [
+     "baa75451fe56",
+     "f416648f80"
+    ]
+   }
+  },
+  "get_group_list": {
+   "criterion": "当前账号关系非全网搜索",
+   "kind": "R",
+   "label": "群.浏览已加入列表",
+   "versions": {
+    "4.18.28": [
+     "ed40af1675d2",
+     "dbe42cc09c"
+    ],
+    "4.18.41-local": [
+     "ed40af1675d2",
+     "dbe42cc09c"
+    ],
+    "4.18.9": [
+     "ed40af1675d2",
+     "dbe42cc09c"
+    ]
+   }
+  },
+  "get_group_member_info": {
+   "criterion": "群与成员共同定位",
+   "kind": "R",
+   "label": "群成员.查看资料",
+   "versions": {
+    "4.18.28": [
+     "72cf76e3430f",
+     "6b1ae176a4"
+    ],
+    "4.18.41-local": [
+     "72cf76e3430f",
+     "6b1ae176a4"
+    ],
+    "4.18.9": [
+     "72cf76e3430f",
+     "6b1ae176a4"
+    ]
+   }
+  },
+  "get_group_member_list": {
+   "criterion": "该群有权可见的分页列表",
+   "kind": "R",
+   "label": "群成员.浏览",
+   "versions": {
+    "4.18.28": [
+     "6046b9bb514d",
+     "dbe42cc09c"
+    ],
+    "4.18.41-local": [
+     "6046b9bb514d",
+     "dbe42cc09c"
+    ],
+    "4.18.9": [
+     "6046b9bb514d",
+     "dbe42cc09c"
+    ]
+   }
+  },
+  "get_group_msg_history": {
+   "criterion": "精确群与游标",
+   "kind": "R",
+   "label": "会话.翻群消息历史",
+   "versions": {
+    "4.18.28": [
+     "d2283f3b699e",
+     "d6a68814a1"
+    ],
+    "4.18.41-local": [
+     "d2283f3b699e",
+     "d6a68814a1"
+    ],
+    "4.18.9": [
+     "d2283f3b699e",
+     "d6a68814a1"
+    ]
+   }
+  },
+  "get_group_root_files": {
+   "criterion": "该群根目录条目",
+   "kind": "R",
+   "label": "群文件.浏览根目录",
+   "versions": {
+    "4.18.28": [
+     "55852b600eec",
+     "5abb43d989"
+    ],
+    "4.18.41-local": [
+     "55852b600eec",
+     "5abb43d989"
+    ],
+    "4.18.9": [
+     "55852b600eec",
+     "5abb43d989"
+    ]
+   }
+  },
+  "get_group_share_link": {
+   "criterion": "已核群的可用入口非入群",
+   "kind": "R",
+   "label": "分享.获取群分享入口",
+   "versions": {
+    "4.18.28": [
+     "c8a46e92b1d7",
+     "edff8ad81a"
+    ],
+    "4.18.41-local": [
+     "c8a46e92b1d7",
+     "edff8ad81a"
+    ]
+   }
+  },
+  "get_group_shut_list": {
+   "criterion": "管理权限中的选中群",
+   "kind": "R",
+   "label": "群管理.查看禁言列表",
+   "versions": {
+    "4.18.28": [
+     "baa75451fe56",
+     "dbe42cc09c"
+    ],
+    "4.18.41-local": [
+     "baa75451fe56",
+     "dbe42cc09c"
+    ],
+    "4.18.9": [
+     "baa75451fe56",
+     "dbe42cc09c"
+    ]
+   }
+  },
+  "get_group_signed_list": {
+   "criterion": "该群可见的签到记录",
+   "kind": "R",
+   "label": "群签到.查看记录",
+   "versions": {
+    "4.18.28": [
+     "ae7c72712329",
+     "dbe42cc09c"
+    ],
+    "4.18.41-local": [
+     "ae7c72712329",
+     "dbe42cc09c"
+    ],
+    "4.18.9": [
+     "ae7c72712329",
+     "dbe42cc09c"
+    ]
+   }
+  },
+  "get_group_system_msg": {
+   "criterion": "当前账号原请求与子类型",
+   "kind": "R",
+   "label": "群请求.浏览系统消息",
+   "versions": {
+    "4.18.28": [
+     "3d7ec3222569",
+     "b0470bfb50"
+    ],
+    "4.18.41-local": [
+     "3d7ec3222569",
+     "b0470bfb50"
+    ],
+    "4.18.9": [
+     "3d7ec3222569",
+     "b0470bfb50"
+    ]
+   }
+  },
+  "get_guild_list": {
+   "criterion": "本账号已见频道非普通群",
+   "kind": "R",
+   "label": "频道.浏览频道",
+   "upstream_stub": [
+    "4.18.9",
+    "4.18.28",
+    "4.18.41-local"
+   ],
+   "versions": {
+    "4.18.28": [
+     "df61ad9f4ec6",
+     "74234e98af"
+    ],
+    "4.18.41-local": [
+     "df61ad9f4ec6",
+     "74234e98af"
+    ],
+    "4.18.9": [
+     "df61ad9f4ec6",
+     "74234e98af"
+    ]
+   }
+  },
+  "get_guild_service_profile": {
+   "criterion": "原频道身份与可见字段",
+   "kind": "R",
+   "label": "频道.查本人频道资料",
+   "upstream_stub": [
+    "4.18.9",
+    "4.18.28",
+    "4.18.41-local"
+   ],
+   "versions": {
+    "4.18.28": [
+     "df61ad9f4ec6",
+     "74234e98af"
+    ],
+    "4.18.41-local": [
+     "df61ad9f4ec6",
+     "74234e98af"
+    ],
+    "4.18.9": [
+     "df61ad9f4ec6",
+     "74234e98af"
+    ]
+   }
+  },
+  "get_image": {
+   "criterion": "眼前图片资源非整盘路径",
+   "kind": "F",
+   "label": "图像.打开原件",
+   "versions": {
+    "4.18.28": [
+     "c8f39de3ea12",
+     "772801d66a"
+    ],
+    "4.18.41-local": [
+     "c8f39de3ea12",
+     "772801d66a"
+    ],
+    "4.18.9": [
+     "c8f39de3ea12",
+     "772801d66a"
+    ]
+   }
+  },
+  "get_login_info": {
+   "criterion": "绑定账号与实时 self 一致",
+   "kind": "I",
+   "label": "内部.核身份",
+   "versions": {
+    "4.18.28": [
+     "df61ad9f4ec6",
+     "0a373accc3"
+    ],
+    "4.18.41-local": [
+     "df61ad9f4ec6",
+     "0a373accc3"
+    ],
+    "4.18.9": [
+     "df61ad9f4ec6",
+     "0a373accc3"
+    ]
+   }
+  },
+  "get_mini_app_ark": {
+   "criterion": "已定位应用的安全展示",
+   "kind": "R",
+   "label": "卡片.获取小程序卡片",
+   "versions": {
+    "4.18.28": [
+     "2af7fb73d61e",
+     "d2f5131276"
+    ],
+    "4.18.41-local": [
+     "2af7fb73d61e",
+     "d2f5131276"
+    ],
+    "4.18.9": [
+     "2af7fb73d61e",
+     "d2f5131276"
+    ]
+   }
+  },
+  "get_msg": {
+   "criterion": "已授权会话对应原消息",
+   "kind": "R",
+   "label": "会话.跳到消息或引用",
+   "versions": {
+    "4.18.28": [
+     "b721fec409d5",
+     "ee943b1a0d"
+    ],
+    "4.18.41-local": [
+     "b721fec409d5",
+     "ee943b1a0d"
+    ],
+    "4.18.9": [
+     "b721fec409d5",
+     "ee943b1a0d"
+    ]
+   }
+  },
+  "get_online_clients": {
+   "criterion": "本账号授权会话不泄设备标识",
+   "kind": "R",
+   "label": "账号.查看在线客户端",
+   "versions": {
+    "4.18.28": [
+     "df61ad9f4ec6",
+     "dbe42cc09c"
+    ],
+    "4.18.41-local": [
+     "df61ad9f4ec6",
+     "dbe42cc09c"
+    ],
+    "4.18.9": [
+     "df61ad9f4ec6",
+     "dbe42cc09c"
+    ]
+   }
+  },
+  "get_online_file_msg": {
+   "criterion": "当前账号的传输对象",
+   "kind": "R",
+   "label": "在线文件.查看消息",
+   "versions": {
+    "4.18.28": [
+     "2bd51f93694c",
+     "f416648f80"
+    ],
+    "4.18.41-local": [
+     "2bd51f93694c",
+     "f416648f80"
+    ],
+    "4.18.9": [
+     "2bd51f93694c",
+     "f416648f80"
+    ]
+   }
+  },
+  "get_private_file_url": {
+   "criterion": "原私窗已见受控文件",
+   "kind": "F",
+   "label": "私聊文件.打开文件",
+   "versions": {
+    "4.18.28": [
+     "1c217a3d7d37",
+     "edff8ad81a"
+    ],
+    "4.18.41-local": [
+     "1c217a3d7d37",
+     "edff8ad81a"
+    ],
+    "4.18.9": [
+     "1c217a3d7d37",
+     "edff8ad81a"
+    ]
+   }
+  },
+  "get_profile_like": {
+   "criterion": "资料主人可见的点赞信息",
+   "kind": "R",
+   "label": "互动.查看资料点赞",
+   "versions": {
+    "4.18.28": [
+     "23b840989b19",
+     "ecbd8b94de"
+    ],
+    "4.18.41-local": [
+     "23b840989b19",
+     "ecbd8b94de"
+    ],
+    "4.18.9": [
+     "23b840989b19",
+     "ecbd8b94de"
+    ]
+   }
+  },
+  "get_qun_album_list": {
+   "criterion": "选中群可见相册",
+   "kind": "R",
+   "label": "相册.浏览群相册",
+   "versions": {
+    "4.18.28": [
+     "c02fbd14058a",
+     "24056974a6"
+    ],
+    "4.18.41-local": [
+     "c02fbd14058a",
+     "24056974a6"
+    ],
+    "4.18.9": [
+     "c02fbd14058a",
+     "24056974a6"
+    ]
+   }
+  },
+  "get_recent_contact": {
+   "criterion": "本账号可见的会话范围",
+   "kind": "R",
+   "label": "会话.浏览最近联系",
+   "versions": {
+    "4.18.28": [
+     "3d7ec3222569",
+     "dbe42cc09c"
+    ],
+    "4.18.41-local": [
+     "3d7ec3222569",
+     "dbe42cc09c"
+    ],
+    "4.18.9": [
+     "3d7ec3222569",
+     "dbe42cc09c"
+    ]
+   }
+  },
+  "get_record": {
+   "criterion": "原会话语音资源",
+   "kind": "F",
+   "label": "语音.打开原件",
+   "versions": {
+    "4.18.28": [
+     "23b0c873c198",
+     "772801d66a"
+    ],
+    "4.18.41-local": [
+     "23b0c873c198",
+     "772801d66a"
+    ],
+    "4.18.9": [
+     "23b0c873c198",
+     "772801d66a"
+    ]
+   }
+  },
+  "get_rkey": {
+   "criterion": "仅适配器短暂持有",
+   "kind": "S",
+   "label": "内部.媒体资源凭据",
+   "versions": {
+    "4.18.28": [
+     "df61ad9f4ec6",
+     "dbe42cc09c"
+    ],
+    "4.18.41-local": [
+     "df61ad9f4ec6",
+     "dbe42cc09c"
+    ],
+    "4.18.9": [
+     "df61ad9f4ec6",
+     "dbe42cc09c"
+    ]
+   }
+  },
+  "get_rkey_server": {
+   "criterion": "仅适配器短暂持有",
+   "kind": "S",
+   "label": "内部.媒体资源服务凭据",
+   "versions": {
+    "4.18.28": [
+     "df61ad9f4ec6",
+     "a33c3a83b6"
+    ],
+    "4.18.41-local": [
+     "df61ad9f4ec6",
+     "a33c3a83b6"
+    ],
+    "4.18.9": [
+     "df61ad9f4ec6",
+     "a33c3a83b6"
+    ]
+   }
+  },
+  "get_robot_uin_range": {
+   "criterion": "内部路由校验非联系人搜索",
+   "kind": "I",
+   "label": "内部.识别机器人号段",
+   "versions": {
+    "4.18.28": [
+     "df61ad9f4ec6",
+     "dbe42cc09c"
+    ],
+    "4.18.41-local": [
+     "df61ad9f4ec6",
+     "dbe42cc09c"
+    ],
+    "4.18.9": [
+     "df61ad9f4ec6",
+     "dbe42cc09c"
+    ]
+   }
+  },
+  "get_share_link": {
+   "criterion": "源文件集及分享授权；取得链接不等于已投递",
+   "kind": "F",
+   "label": "闪传.取文件集分享链接",
+   "versions": {
+    "4.18.28": [
+     "0c533568caec",
+     "f416648f80"
+    ],
+    "4.18.41-local": [
+     "0c533568caec",
+     "f416648f80"
+    ],
+    "4.18.9": [
+     "0c533568caec",
+     "f416648f80"
+    ]
+   }
+  },
+  "get_status": {
+   "criterion": "连接状态不等于用户已读",
+   "kind": "I",
+   "label": "内部.核连接状态",
+   "versions": {
+    "4.18.28": [
+     "df61ad9f4ec6",
+     "a191f28bc1"
+    ],
+    "4.18.41-local": [
+     "df61ad9f4ec6",
+     "a191f28bc1"
+    ],
+    "4.18.9": [
+     "df61ad9f4ec6",
+     "a191f28bc1"
+    ]
+   }
+  },
+  "get_stranger_info": {
+   "criterion": "精确目标与可见字段",
+   "kind": "R",
+   "label": "联系人.查看指定对象资料",
+   "versions": {
+    "4.18.28": [
+     "a68a2342d265",
+     "4bdb66e65b"
+    ],
+    "4.18.41-local": [
+     "a68a2342d265",
+     "4bdb66e65b"
+    ],
+    "4.18.9": [
+     "a68a2342d265",
+     "4bdb66e65b"
+    ]
+   }
+  },
+  "get_unidirectional_friend_list": {
+   "criterion": "当前账号关系清单",
+   "kind": "R",
+   "label": "联系人.看单向好友",
+   "versions": {
+    "4.18.28": [
+     "df61ad9f4ec6",
+     "dbe42cc09c"
+    ],
+    "4.18.41-local": [
+     "df61ad9f4ec6",
+     "dbe42cc09c"
+    ],
+    "4.18.9": [
+     "df61ad9f4ec6",
+     "dbe42cc09c"
+    ]
+   }
+  },
+  "get_version_info": {
+   "criterion": "实例级版本不代表有权限",
+   "kind": "I",
+   "label": "内部.核实现和版本",
+   "versions": {
+    "4.18.28": [
+     "df61ad9f4ec6",
+     "5effb00a8c"
+    ],
+    "4.18.41-local": [
+     "df61ad9f4ec6",
+     "5effb00a8c"
+    ],
+    "4.18.9": [
+     "df61ad9f4ec6",
+     "5effb00a8c"
+    ]
+   }
+  },
+  "group_poke": {
+   "criterion": "精确群和成员的互动回执",
+   "kind": "P",
+   "label": "互动.群内戳成员",
+   "versions": {
+    "4.18.28": [
+     "1075d553602b",
+     "74234e98af"
+    ],
+    "4.18.41-local": [
+     "1075d553602b",
+     "74234e98af"
+    ],
+    "4.18.9": [
+     "1075d553602b",
+     "74234e98af"
+    ]
+   }
+  },
+  "mark_group_msg_as_read": {
+   "criterion": "目标群与已读边界",
+   "kind": "W",
+   "label": "已读.标群消息",
+   "versions": {
+    "4.18.28": [
+     "58df030513bb",
+     "74234e98af"
+    ],
+    "4.18.41-local": [
+     "58df030513bb",
+     "74234e98af"
+    ],
+    "4.18.9": [
+     "58df030513bb",
+     "74234e98af"
+    ]
+   }
+  },
+  "mark_msg_as_read": {
+   "criterion": "原对象和准确读边界",
+   "kind": "W",
+   "label": "已读.标指定消息",
+   "versions": {
+    "4.18.28": [
+     "58df030513bb",
+     "74234e98af"
+    ],
+    "4.18.41-local": [
+     "58df030513bb",
+     "74234e98af"
+    ],
+    "4.18.9": [
+     "58df030513bb",
+     "74234e98af"
+    ]
+   }
+  },
+  "mark_private_msg_as_read": {
+   "criterion": "目标私窗与读边界",
+   "kind": "W",
+   "label": "已读.标私聊消息",
+   "versions": {
+    "4.18.28": [
+     "58df030513bb",
+     "74234e98af"
+    ],
+    "4.18.41-local": [
+     "58df030513bb",
+     "74234e98af"
+    ],
+    "4.18.9": [
+     "58df030513bb",
+     "74234e98af"
+    ]
+   }
+  },
+  "move_group_file": {
+   "criterion": "同群原对象到指定目录",
+   "kind": "W",
+   "label": "群文件.移动",
+   "versions": {
+    "4.18.28": [
+     "5296923bbc6f",
+     "c9df2c6fb1"
+    ],
+    "4.18.41-local": [
+     "5296923bbc6f",
+     "c9df2c6fb1"
+    ],
+    "4.18.9": [
+     "5296923bbc6f",
+     "c9df2c6fb1"
+    ]
+   }
+  },
+  "nc_get_packet_status": {
+   "criterion": "管理端本机状态非模型能力",
+   "kind": "O",
+   "label": "系统.诊断底层连接",
+   "upstream_stub": [
+    "4.18.9",
+    "4.18.28",
+    "4.18.41-local"
+   ],
+   "versions": {
+    "4.18.28": [
+     "df61ad9f4ec6",
+     "74234e98af"
+    ],
+    "4.18.41-local": [
+     "df61ad9f4ec6",
+     "74234e98af"
+    ],
+    "4.18.9": [
+     "df61ad9f4ec6",
+     "74234e98af"
+    ]
+   }
+  },
+  "nc_get_rkey": {
+   "criterion": "仅适配器短暂持有",
+   "kind": "S",
+   "label": "内部.媒体资源凭据别名",
+   "versions": {
+    "4.18.28": [
+     "df61ad9f4ec6",
+     "dbe42cc09c"
+    ],
+    "4.18.41-local": [
+     "df61ad9f4ec6",
+     "dbe42cc09c"
+    ],
+    "4.18.9": [
+     "df61ad9f4ec6",
+     "dbe42cc09c"
+    ]
+   }
+  },
+  "nc_get_user_status": {
+   "criterion": "指定对象可见状态",
+   "kind": "R",
+   "label": "资料.查用户状态",
+   "versions": {
+    "4.18.28": [
+     "2bd51f93694c",
+     "adcbe80151"
+    ],
+    "4.18.41-local": [
+     "2bd51f93694c",
+     "adcbe80151"
+    ],
+    "4.18.9": [
+     "2bd51f93694c",
+     "adcbe80151"
+    ]
+   }
+  },
+  "ocr_image": {
+   "criterion": "眼前图的 OCR 观察",
+   "kind": "R",
+   "label": "媒体.读图中文字",
+   "versions": {
+    "4.18.28": [
+     "8763ec850373",
+     "f416648f80"
+    ],
+    "4.18.41-local": [
+     "8763ec850373",
+     "f416648f80"
+    ],
+    "4.18.9": [
+     "8763ec850373",
+     "f416648f80"
+    ]
+   }
+  },
+  "receive_online_file": {
+   "criterion": "接收状态和受控落点",
+   "kind": "W",
+   "label": "在线文件.接收",
+   "versions": {
+    "4.18.28": [
+     "4af4aee278a4",
+     "f416648f80"
+    ],
+    "4.18.41-local": [
+     "4af4aee278a4",
+     "f416648f80"
+    ],
+    "4.18.9": [
+     "4af4aee278a4",
+     "f416648f80"
+    ]
+   }
+  },
+  "refuse_online_file": {
+   "criterion": "拒收状态核对",
+   "kind": "W",
+   "label": "在线文件.拒收",
+   "versions": {
+    "4.18.28": [
+     "4af4aee278a4",
+     "f416648f80"
+    ],
+    "4.18.41-local": [
+     "4af4aee278a4",
+     "f416648f80"
+    ],
+    "4.18.9": [
+     "4af4aee278a4",
+     "f416648f80"
+    ]
+   }
+  },
+  "rename_group_file": {
+   "criterion": "原对象与新名",
+   "kind": "W",
+   "label": "群文件.重命名",
+   "versions": {
+    "4.18.28": [
+     "58fa334ce9ba",
+     "c9df2c6fb1"
+    ],
+    "4.18.41-local": [
+     "58fa334ce9ba",
+     "c9df2c6fb1"
+    ],
+    "4.18.9": [
+     "58fa334ce9ba",
+     "c9df2c6fb1"
+    ]
+   }
+  },
+  "send_ark_share": {
+   "criterion": "仅获得 Ark 内容；尚未发给任何人",
+   "kind": "R",
+   "label": "分享.生成联系人分享卡片",
+   "versions": {
+    "4.18.28": [
+     "48e9332d9af8",
+     "f416648f80"
+    ],
+    "4.18.41-local": [
+     "48e9332d9af8",
+     "f416648f80"
+    ],
+    "4.18.9": [
+     "48e9332d9af8",
+     "f416648f80"
+    ]
+   }
+  },
+  "send_flash_msg": {
+   "criterion": "指定文件集、接收会话与原生消息回执",
+   "kind": "P",
+   "label": "闪传.发送文件集消息",
+   "versions": {
+    "4.18.28": [
+     "4064fa13cb82",
+     "f416648f80"
+    ],
+    "4.18.41-local": [
+     "4064fa13cb82",
+     "f416648f80"
+    ],
+    "4.18.9": [
+     "4064fa13cb82",
+     "f416648f80"
+    ]
+   }
+  },
+  "send_forward_msg": {
+   "criterion": "内容来源及实际目标回执",
+   "kind": "P",
+   "label": "转发.发送合并转发",
+   "versions": {
+    "4.18.28": [
+     "8e3df0bb64f5",
+     "9bc2c46d63"
+    ],
+    "4.18.41-local": [
+     "8e3df0bb64f5",
+     "9bc2c46d63"
+    ],
+    "4.18.9": [
+     "8e3df0bb64f5",
+     "9bc2c46d63"
+    ]
+   }
+  },
+  "send_group_ai_record": {
+   "criterion": "目标群真实语音回执",
+   "kind": "P",
+   "label": "语音.发送群合成语音",
+   "versions": {
+    "4.18.28": [
+     "199ae53fd4f7",
+     "f1dd142a81"
+    ],
+    "4.18.41-local": [
+     "199ae53fd4f7",
+     "f1dd142a81"
+    ],
+    "4.18.9": [
+     "199ae53fd4f7",
+     "f1dd142a81"
+    ]
+   }
+  },
+  "send_group_ark_share": {
+   "criterion": "仅获得群 Ark 内容；实际分享另走投递",
+   "kind": "R",
+   "label": "分享.生成群分享卡片",
+   "versions": {
+    "4.18.28": [
+     "baa75451fe56",
+     "473287f829"
+    ],
+    "4.18.41-local": [
+     "baa75451fe56",
+     "473287f829"
+    ],
+    "4.18.9": [
+     "baa75451fe56",
+     "473287f829"
+    ]
+   }
+  },
+  "send_group_forward_msg": {
+   "criterion": "指定群收到一份原始语义",
+   "kind": "P",
+   "label": "转发.发送群合并转发",
+   "versions": {
+    "4.18.28": [
+     "8e3df0bb64f5",
+     "9bc2c46d63"
+    ],
+    "4.18.41-local": [
+     "8e3df0bb64f5",
+     "9bc2c46d63"
+    ],
+    "4.18.9": [
+     "8e3df0bb64f5",
+     "9bc2c46d63"
+    ]
+   }
+  },
+  "send_group_msg": {
+   "criterion": "精确群及平台消息号",
+   "kind": "P",
+   "label": "消息.发至群",
+   "versions": {
+    "4.18.28": [
+     "8e3df0bb64f5",
+     "9bc2c46d63"
+    ],
+    "4.18.41-local": [
+     "8e3df0bb64f5",
+     "9bc2c46d63"
+    ],
+    "4.18.9": [
+     "8e3df0bb64f5",
+     "9bc2c46d63"
+    ]
+   }
+  },
+  "send_group_sign": {
+   "criterion": "该账号该群的签到结果",
+   "kind": "W",
+   "label": "群签到.执行签到",
+   "versions": {
+    "4.18.28": [
+     "baa75451fe56",
+     "445be54d48"
+    ],
+    "4.18.41-local": [
+     "baa75451fe56",
+     "445be54d48"
+    ],
+    "4.18.9": [
+     "baa75451fe56",
+     "445be54d48"
+    ]
+   }
+  },
+  "send_like": {
+   "criterion": "真实目标及一次表态",
+   "kind": "P",
+   "label": "互动.赞资料",
+   "versions": {
+    "4.18.28": [
+     "5d2481ea79df",
+     "74234e98af"
+    ],
+    "4.18.41-local": [
+     "5d2481ea79df",
+     "74234e98af"
+    ],
+    "4.18.9": [
+     "5d2481ea79df",
+     "74234e98af"
+    ]
+   }
+  },
+  "send_msg": {
+   "criterion": "绑定类型与投递回执",
+   "kind": "P",
+   "label": "消息.按目标类型发送",
+   "versions": {
+    "4.18.28": [
+     "8e3df0bb64f5",
+     "9bc2c46d63"
+    ],
+    "4.18.41-local": [
+     "8e3df0bb64f5",
+     "9bc2c46d63"
+    ],
+    "4.18.9": [
+     "8e3df0bb64f5",
+     "9bc2c46d63"
+    ]
+   }
+  },
+  "send_online_file": {
+   "criterion": "真实收件人和传输进度",
+   "kind": "P",
+   "label": "在线文件.发送",
+   "versions": {
+    "4.18.28": [
+     "c8aaad2b5bae",
+     "f416648f80"
+    ],
+    "4.18.41-local": [
+     "c8aaad2b5bae",
+     "f416648f80"
+    ],
+    "4.18.9": [
+     "c8aaad2b5bae",
+     "f416648f80"
+    ]
+   }
+  },
+  "send_online_folder": {
+   "criterion": "获准目录的精确清单与分项状态",
+   "kind": "P",
+   "label": "在线文件.发送文件夹",
+   "versions": {
+    "4.18.28": [
+     "260219eb35d5",
+     "f416648f80"
+    ],
+    "4.18.41-local": [
+     "260219eb35d5",
+     "f416648f80"
+    ],
+    "4.18.9": [
+     "260219eb35d5",
+     "f416648f80"
+    ]
+   }
+  },
+  "send_packet": {
+   "criterion": "原始能力不进入模型或插件通道",
+   "kind": "Z",
+   "label": "系统.未封装的底层数据发送",
+   "versions": {
+    "4.18.28": [
+     "51af424c0fcb",
+     "cb7bf56242"
+    ],
+    "4.18.41-local": [
+     "51af424c0fcb",
+     "cb7bf56242"
+    ],
+    "4.18.9": [
+     "51af424c0fcb",
+     "cb7bf56242"
+    ]
+   }
+  },
+  "send_poke": {
+   "criterion": "当前实例精确对象及回执",
+   "kind": "P",
+   "label": "互动.戳一戳",
+   "versions": {
+    "4.18.28": [
+     "1075d553602b",
+     "74234e98af"
+    ],
+    "4.18.41-local": [
+     "1075d553602b",
+     "74234e98af"
+    ],
+    "4.18.9": [
+     "1075d553602b",
+     "74234e98af"
+    ]
+   }
+  },
+  "send_private_forward_msg": {
+   "criterion": "精确私窗收到一份",
+   "kind": "P",
+   "label": "转发.发送私聊合并转发",
+   "versions": {
+    "4.18.28": [
+     "8e3df0bb64f5",
+     "9bc2c46d63"
+    ],
+    "4.18.41-local": [
+     "8e3df0bb64f5",
+     "9bc2c46d63"
+    ],
+    "4.18.9": [
+     "8e3df0bb64f5",
+     "9bc2c46d63"
+    ]
+   }
+  },
+  "send_private_msg": {
+   "criterion": "精确私窗及平台消息号",
+   "kind": "P",
+   "label": "消息.发送私聊",
+   "versions": {
+    "4.18.28": [
+     "8e3df0bb64f5",
+     "9bc2c46d63"
+    ],
+    "4.18.41-local": [
+     "8e3df0bb64f5",
+     "9bc2c46d63"
+    ],
+    "4.18.9": [
+     "8e3df0bb64f5",
+     "9bc2c46d63"
+    ]
+   }
+  },
+  "send_qzone_msg": {
+   "criterion": "验证可见性与新动态引用",
+   "kind": "P",
+   "label": "空间.发布动态",
+   "versions": {
+    "4.18.28": [
+     "6cb3ff3ea3b6",
+     "e852879f7a"
+    ],
+    "4.18.41-local": [
+     "6cb3ff3ea3b6",
+     "e852879f7a"
+    ]
+   }
+  },
+  "set_custom_face_desc": {
+   "criterion": "本人选中条目读回",
+   "kind": "W",
+   "label": "表情.设收藏描述",
+   "versions": {
+    "4.18.28": [
+     "99749caaa2c9",
+     "f416648f80"
+    ],
+    "4.18.41-local": [
+     "99749caaa2c9",
+     "f416648f80"
+    ],
+    "4.18.9": [
+     "99749caaa2c9",
+     "f416648f80"
+    ]
+   }
+  },
+  "set_diy_online_status": {
+   "criterion": "本人展示状态读回",
+   "kind": "W",
+   "label": "资料.设自定义在线状态",
+   "versions": {
+    "4.18.28": [
+     "32cf934e07b9",
+     "473287f829"
+    ],
+    "4.18.41-local": [
+     "32cf934e07b9",
+     "473287f829"
+    ],
+    "4.18.9": [
+     "32cf934e07b9",
+     "473287f829"
+    ]
+   }
+  },
+  "set_doubt_friends_add_request": {
+   "criterion": "原请求与发起人及其结果",
+   "kind": "A",
+   "label": "联系人请求.处理可疑申请",
+   "versions": {
+    "4.18.28": [
+     "5019806843a3",
+     "f416648f80"
+    ],
+    "4.18.41-local": [
+     "5019806843a3",
+     "f416648f80"
+    ],
+    "4.18.9": [
+     "5019806843a3",
+     "f416648f80"
+    ]
+   }
+  },
+  "set_essence_msg": {
+   "criterion": "选中群消息的精华状态",
+   "kind": "W",
+   "label": "群精华.设为精华",
+   "versions": {
+    "4.18.28": [
+     "b721fec409d5",
+     "f416648f80"
+    ],
+    "4.18.41-local": [
+     "b721fec409d5",
+     "f416648f80"
+    ],
+    "4.18.9": [
+     "b721fec409d5",
+     "f416648f80"
+    ]
+   }
+  },
+  "set_friend_add_request": {
+   "criterion": "原请求与授权账号",
+   "kind": "A",
+   "label": "联系人请求.审批好友申请",
+   "versions": {
+    "4.18.28": [
+     "438594a01990",
+     "74234e98af"
+    ],
+    "4.18.41-local": [
+     "438594a01990",
+     "74234e98af"
+    ],
+    "4.18.9": [
+     "438594a01990",
+     "74234e98af"
+    ]
+   }
+  },
+  "set_friend_remark": {
+   "criterion": "本人联系人与新备注",
+   "kind": "W",
+   "label": "联系人.改好友备注",
+   "versions": {
+    "4.18.28": [
+     "c8310359b9a6",
+     "74234e98af"
+    ],
+    "4.18.41-local": [
+     "c8310359b9a6",
+     "74234e98af"
+    ],
+    "4.18.9": [
+     "c8310359b9a6",
+     "74234e98af"
+    ]
+   }
+  },
+  "set_group_add_option": {
+   "criterion": "群管理权限与生效规则非主动申请",
+   "kind": "A",
+   "label": "群设置.入群方式",
+   "versions": {
+    "4.18.28": [
+     "29f1f4d39729",
+     "74234e98af"
+    ],
+    "4.18.41-local": [
+     "29f1f4d39729",
+     "74234e98af"
+    ],
+    "4.18.9": [
+     "29f1f4d39729",
+     "74234e98af"
+    ]
+   }
+  },
+  "set_group_add_request": {
+   "criterion": "原请求子类型与处理回执非主动申请",
+   "kind": "A",
+   "label": "群请求.审批或回应邀请",
+   "versions": {
+    "4.18.28": [
+     "9f77664ba81c",
+     "74234e98af"
+    ],
+    "4.18.41-local": [
+     "9f77664ba81c",
+     "74234e98af"
+    ],
+    "4.18.9": [
+     "9f77664ba81c",
+     "74234e98af"
+    ]
+   }
+  },
+  "set_group_admin": {
+   "criterion": "精确群及成员的权限读回",
+   "kind": "A",
+   "label": "群管理.任免管理员",
+   "versions": {
+    "4.18.28": [
+     "87462b96db28",
+     "74234e98af"
+    ],
+    "4.18.41-local": [
+     "87462b96db28",
+     "74234e98af"
+    ],
+    "4.18.9": [
+     "87462b96db28",
+     "74234e98af"
+    ]
+   }
+  },
+  "set_group_album_media_like": {
+   "criterion": "选中相册媒体的本人表态",
+   "kind": "W",
+   "label": "相册.点赞",
+   "versions": {
+    "4.18.28": [
+     "b82b15ac6e5e",
+     "f416648f80"
+    ],
+    "4.18.41-local": [
+     "b82b15ac6e5e",
+     "f416648f80"
+    ],
+    "4.18.9": [
+     "b82b15ac6e5e",
+     "f416648f80"
+    ]
+   }
+  },
+  "set_group_ban": {
+   "criterion": "精确成员与时长",
+   "kind": "A",
+   "label": "群管理.禁言成员",
+   "versions": {
+    "4.18.28": [
+     "6067b0bcf9a9",
+     "74234e98af"
+    ],
+    "4.18.41-local": [
+     "6067b0bcf9a9",
+     "74234e98af"
+    ],
+    "4.18.9": [
+     "6067b0bcf9a9",
+     "74234e98af"
+    ]
+   }
+  },
+  "set_group_card": {
+   "criterion": "自改或管理他人按群角色分别验权",
+   "kind": "W",
+   "label": "群成员.改群名片",
+   "versions": {
+    "4.18.28": [
+     "7221bb5e5faa",
+     "74234e98af"
+    ],
+    "4.18.41-local": [
+     "7221bb5e5faa",
+     "74234e98af"
+    ],
+    "4.18.9": [
+     "7221bb5e5faa",
+     "74234e98af"
+    ]
+   }
+  },
+  "set_group_kick": {
+   "criterion": "群内指定成员关系变化",
+   "kind": "D",
+   "label": "群管理.移除成员",
+   "versions": {
+    "4.18.28": [
+     "5422ad6a7fc1",
+     "74234e98af"
+    ],
+    "4.18.41-local": [
+     "5422ad6a7fc1",
+     "74234e98af"
+    ],
+    "4.18.9": [
+     "5422ad6a7fc1",
+     "74234e98af"
+    ]
+   }
+  },
+  "set_group_kick_members": {
+   "criterion": "目标名单及逐人回执",
+   "kind": "B",
+   "label": "群管理.批量移除",
+   "versions": {
+    "4.18.28": [
+     "8b75352ee329",
+     "74234e98af"
+    ],
+    "4.18.41-local": [
+     "8b75352ee329",
+     "74234e98af"
+    ],
+    "4.18.9": [
+     "8b75352ee329",
+     "74234e98af"
+    ]
+   }
+  },
+  "set_group_leave": {
+   "criterion": "本人退出与群主解散须分属不同效果",
+   "kind": "D",
+   "label": "群.退出或解散",
+   "versions": {
+    "4.18.28": [
+     "eea2484da5d9",
+     "74234e98af"
+    ],
+    "4.18.41-local": [
+     "eea2484da5d9",
+     "74234e98af"
+    ],
+    "4.18.9": [
+     "eea2484da5d9",
+     "74234e98af"
+    ]
+   }
+  },
+  "set_group_member_invite_policy": {
+   "criterion": "管理权限与原群生效策略",
+   "kind": "A",
+   "label": "群设置.成员邀请策略",
+   "versions": {
+    "4.18.28": [
+     "3d9f7bcf867e",
+     "74234e98af"
+    ],
+    "4.18.41-local": [
+     "3d9f7bcf867e",
+     "74234e98af"
+    ]
+   }
+  },
+  "set_group_member_permissions": {
+   "criterion": "精确成员权限前后差异",
+   "kind": "A",
+   "label": "群管理.成员权限",
+   "versions": {
+    "4.18.28": [
+     "de7d583e91af",
+     "74234e98af"
+    ],
+    "4.18.41-local": [
+     "de7d583e91af",
+     "74234e98af"
+    ]
+   }
+  },
+  "set_group_name": {
+   "criterion": "指定群新名称",
+   "kind": "A",
+   "label": "群设置.改群名称",
+   "versions": {
+    "4.18.28": [
+     "0196b1c410aa",
+     "74234e98af"
+    ],
+    "4.18.41-local": [
+     "0196b1c410aa",
+     "74234e98af"
+    ],
+    "4.18.9": [
+     "0196b1c410aa",
+     "74234e98af"
+    ]
+   }
+  },
+  "set_group_new_member_history_visibility": {
+   "criterion": "指定群历史披露范围变化",
+   "kind": "A",
+   "label": "群设置.新人历史可见性",
+   "versions": {
+    "4.18.28": [
+     "502318c79898",
+     "74234e98af"
+    ],
+    "4.18.41-local": [
+     "502318c79898",
+     "74234e98af"
+    ]
+   }
+  },
+  "set_group_portrait": {
+   "criterion": "已授权原图与目标群资料",
+   "kind": "A",
+   "label": "群设置.换群头像",
+   "versions": {
+    "4.18.28": [
+     "280ace9465bb",
+     "fb177ace0f"
+    ],
+    "4.18.41-local": [
+     "280ace9465bb",
+     "fb177ace0f"
+    ],
+    "4.18.9": [
+     "280ace9465bb",
+     "fb177ace0f"
+    ]
+   }
+  },
+  "set_group_remark": {
+   "criterion": "本人账号中显示的群备注",
+   "kind": "W",
+   "label": "群.改本人群备注",
+   "versions": {
+    "4.18.28": [
+     "6fec8027e890",
+     "74234e98af"
+    ],
+    "4.18.41-local": [
+     "6fec8027e890",
+     "74234e98af"
+    ],
+    "4.18.9": [
+     "6fec8027e890",
+     "74234e98af"
+    ]
+   }
+  },
+  "set_group_robot_add_option": {
+   "criterion": "管理权限与生效规则非主动申请",
+   "kind": "A",
+   "label": "群设置.机器人加入规则",
+   "versions": {
+    "4.18.28": [
+     "ff348db1fda5",
+     "74234e98af"
+    ],
+    "4.18.41-local": [
+     "ff348db1fda5",
+     "74234e98af"
+    ],
+    "4.18.9": [
+     "ff348db1fda5",
+     "74234e98af"
+    ]
+   }
+  },
+  "set_group_search": {
+   "criterion": "本群管理员配置非搜索其他群",
+   "kind": "A",
+   "label": "群设置.可搜索规则",
+   "versions": {
+    "4.18.28": [
+     "1c09f87401a0",
+     "74234e98af"
+    ],
+    "4.18.41-local": [
+     "1c09f87401a0",
+     "74234e98af"
+    ],
+    "4.18.9": [
+     "1c09f87401a0",
+     "74234e98af"
+    ]
+   }
+  },
+  "set_group_sign": {
+   "criterion": "同版与 send_group_sign 共用打卡实现；不得重复签到",
+   "kind": "W",
+   "label": "群签到.执行签到",
+   "versions": {
+    "4.18.28": [
+     "baa75451fe56",
+     "445be54d48"
+    ],
+    "4.18.41-local": [
+     "baa75451fe56",
+     "445be54d48"
+    ],
+    "4.18.9": [
+     "baa75451fe56",
+     "445be54d48"
+    ]
+   }
+  },
+  "set_group_special_title": {
+   "criterion": "指定成员和群的新头衔",
+   "kind": "A",
+   "label": "群管理.修改专属头衔",
+   "versions": {
+    "4.18.28": [
+     "37d7807c7f1d",
+     "445be54d48"
+    ],
+    "4.18.41-local": [
+     "37d7807c7f1d",
+     "445be54d48"
+    ],
+    "4.18.9": [
+     "37d7807c7f1d",
+     "445be54d48"
+    ]
+   }
+  },
+  "set_group_todo": {
+   "criterion": "原消息关联确切待办",
+   "kind": "W",
+   "label": "群待办.设为待办",
+   "versions": {
+    "4.18.28": [
+     "2a071956cdc6",
+     "74234e98af"
+    ],
+    "4.18.41-local": [
+     "2a071956cdc6",
+     "74234e98af"
+    ],
+    "4.18.9": [
+     "2a071956cdc6",
+     "74234e98af"
+    ]
+   }
+  },
+  "set_group_whole_ban": {
+   "criterion": "全群范围和开关生效状态",
+   "kind": "B",
+   "label": "群管理.全体禁言",
+   "versions": {
+    "4.18.28": [
+     "c004f2f343f4",
+     "74234e98af"
+    ],
+    "4.18.41-local": [
+     "c004f2f343f4",
+     "74234e98af"
+    ],
+    "4.18.9": [
+     "c004f2f343f4",
+     "74234e98af"
+    ]
+   }
+  },
+  "set_input_status": {
+   "criterion": "当前私窗有界的临时信号非正文",
+   "kind": "P",
+   "label": "互动.输入中状态",
+   "versions": {
+    "4.18.28": [
+     "498aeb7ce5bd",
+     "f416648f80"
+    ],
+    "4.18.41-local": [
+     "498aeb7ce5bd",
+     "f416648f80"
+    ],
+    "4.18.9": [
+     "498aeb7ce5bd",
+     "f416648f80"
+    ]
+   }
+  },
+  "set_msg_emoji_like": {
+   "criterion": "原消息及本人表情变更",
+   "kind": "W",
+   "label": "互动.给消息表态",
+   "versions": {
+    "4.18.28": [
+     "cf8b70029147",
+     "f416648f80"
+    ],
+    "4.18.41-local": [
+     "cf8b70029147",
+     "f416648f80"
+    ],
+    "4.18.9": [
+     "cf8b70029147",
+     "f416648f80"
+    ]
+   }
+  },
+  "set_online_status": {
+   "criterion": "本人账号当前状态",
+   "kind": "W",
+   "label": "资料.设置在线状态",
+   "versions": {
+    "4.18.28": [
+     "bfabb08ff4e4",
+     "74234e98af"
+    ],
+    "4.18.41-local": [
+     "bfabb08ff4e4",
+     "74234e98af"
+    ],
+    "4.18.9": [
+     "bfabb08ff4e4",
+     "74234e98af"
+    ]
+   }
+  },
+  "set_qq_avatar": {
+   "criterion": "原图授权与自己资料读回",
+   "kind": "W",
+   "label": "资料.更换本人头像",
+   "versions": {
+    "4.18.28": [
+     "f25c98178fb2",
+     "74234e98af"
+    ],
+    "4.18.41-local": [
+     "f25c98178fb2",
+     "74234e98af"
+    ],
+    "4.18.9": [
+     "f25c98178fb2",
+     "74234e98af"
+    ]
+   }
+  },
+  "set_qq_profile": {
+   "criterion": "改动字段逐项读回",
+   "kind": "W",
+   "label": "资料.变更本人资料",
+   "versions": {
+    "4.18.28": [
+     "a83d13866c23",
+     "f416648f80"
+    ],
+    "4.18.41-local": [
+     "a83d13866c23",
+     "f416648f80"
+    ],
+    "4.18.9": [
+     "a83d13866c23",
+     "f416648f80"
+    ]
+   }
+  },
+  "set_restart": {
+   "criterion": "管理员限定实例与服务恢复",
+   "kind": "O",
+   "label": "系统.重启实例",
+   "versions": {
+    "4.18.28": [
+     "df61ad9f4ec6",
+     "74234e98af"
+    ],
+    "4.18.41-local": [
+     "df61ad9f4ec6",
+     "74234e98af"
+    ],
+    "4.18.9": [
+     "df61ad9f4ec6",
+     "74234e98af"
+    ]
+   }
+  },
+  "set_self_longnick": {
+   "criterion": "本人资料签名读回",
+   "kind": "W",
+   "label": "资料.修改个性签名",
+   "versions": {
+    "4.18.28": [
+     "744022aa1de7",
+     "f416648f80"
+    ],
+    "4.18.41-local": [
+     "744022aa1de7",
+     "f416648f80"
+    ],
+    "4.18.9": [
+     "744022aa1de7",
+     "f416648f80"
+    ]
+   }
+  },
+  "test_auto_register_01": {
+   "criterion": "隔离夹具不入生产视图",
+   "kind": "T",
+   "label": "测试.注册夹具一",
+   "versions": {
+    "4.18.28": [
+     "df61ad9f4ec6",
+     "473287f829"
+    ],
+    "4.18.41-local": [
+     "df61ad9f4ec6",
+     "473287f829"
+    ],
+    "4.18.9": [
+     "df61ad9f4ec6",
+     "473287f829"
+    ]
+   }
+  },
+  "test_auto_register_02": {
+   "criterion": "隔离夹具不入生产视图",
+   "kind": "T",
+   "label": "测试.注册夹具二",
+   "versions": {
+    "4.18.28": [
+     "df61ad9f4ec6",
+     "473287f829"
+    ],
+    "4.18.41-local": [
+     "df61ad9f4ec6",
+     "473287f829"
+    ],
+    "4.18.9": [
+     "df61ad9f4ec6",
+     "473287f829"
+    ]
+   }
+  },
+  "test_download_stream": {
+   "criterion": "隔离夹具不入生产视图",
+   "kind": "T",
+   "label": "测试.下载流夹具",
+   "versions": {
+    "4.18.28": [
+     "c63f1f968123",
+     "f416648f80"
+    ],
+    "4.18.41-local": [
+     "c63f1f968123",
+     "f416648f80"
+    ],
+    "4.18.9": [
+     "c63f1f968123",
+     "f416648f80"
+    ]
+   }
+  },
+  "trans_group_file": {
+   "criterion": "核对 group_id/file_id 和传输实际状态，不猜成转发到别群",
+   "kind": "W",
+   "label": "群文件.传输指定文件",
+   "versions": {
+    "4.18.28": [
+     "be3fd6bfd14a",
+     "c9df2c6fb1"
+    ],
+    "4.18.41-local": [
+     "be3fd6bfd14a",
+     "c9df2c6fb1"
+    ],
+    "4.18.9": [
+     "be3fd6bfd14a",
+     "c9df2c6fb1"
+    ]
+   }
+  },
+  "translate_en2zh": {
+   "criterion": "仅所选可披露英文词语的转换结果",
+   "kind": "R",
+   "label": "文本.英译中",
+   "versions": {
+    "4.18.28": [
+     "2c09f81297a1",
+     "29631b1024"
+    ],
+    "4.18.41-local": [
+     "2c09f81297a1",
+     "29631b1024"
+    ],
+    "4.18.9": [
+     "2c09f81297a1",
+     "29631b1024"
+    ]
+   }
+  },
+  "upload_file_stream": {
+   "criterion": "受控上传完成非对外分享成功",
+   "kind": "F",
+   "label": "文件.流式上传",
+   "versions": {
+    "4.18.28": [
+     "1d169b8ededf",
+     "f416648f80"
+    ],
+    "4.18.41-local": [
+     "1d169b8ededf",
+     "f416648f80"
+    ],
+    "4.18.9": [
+     "1d169b8ededf",
+     "f416648f80"
+    ]
+   }
+  },
+  "upload_group_file": {
+   "criterion": "精确群目录与文件落点",
+   "kind": "P",
+   "label": "群文件.上传至群",
+   "versions": {
+    "4.18.28": [
+     "6ab09e0bed88",
+     "6db851b02c"
+    ],
+    "4.18.41-local": [
+     "6ab09e0bed88",
+     "6db851b02c"
+    ],
+    "4.18.9": [
+     "6ab09e0bed88",
+     "6db851b02c"
+    ]
+   }
+  },
+  "upload_image_to_qun_album": {
+   "criterion": "目标相册的新增媒体",
+   "kind": "P",
+   "label": "相册.上传群图片",
+   "versions": {
+    "4.18.28": [
+     "717528055692",
+     "f416648f80"
+    ],
+    "4.18.41-local": [
+     "717528055692",
+     "f416648f80"
+    ],
+    "4.18.9": [
+     "717528055692",
+     "f416648f80"
+    ]
+   }
+  },
+  "upload_images_to_qun_album": {
+   "criterion": "每项独立结果与目标相册",
+   "kind": "P",
+   "label": "相册.批量上传群图片",
+   "versions": {
+    "4.18.41-local": [
+     "34bad9a4dc47",
+     "f416648f80"
+    ]
+   }
+  },
+  "upload_private_file": {
+   "criterion": "精确收件人与文件回执",
+   "kind": "P",
+   "label": "私聊文件.上传并发送",
+   "versions": {
+    "4.18.28": [
+     "ac504c2456a0",
+     "6db851b02c"
+    ],
+    "4.18.41-local": [
+     "ac504c2456a0",
+     "6db851b02c"
+    ],
+    "4.18.9": [
+     "ac504c2456a0",
+     "6db851b02c"
+    ]
+   }
+  },
+  "upload_video_to_qun_album": {
+   "criterion": "目标相册的新增视频",
+   "kind": "P",
+   "label": "相册.上传群视频",
+   "versions": {
+    "4.18.41-local": [
+     "717528055692",
+     "f416648f80"
+    ]
+   }
+  }
+ },
+ "lock": {
+  "4.18.28": "b161061c32acc7724381fbabd2a6ef022892cdb6038aa86c28de552c74c5dde0",
+  "4.18.41-local": "7c66d0239d7effe73ab6e4920eddef732a8066fb47cd19539541c72055c5f0aa",
+  "4.18.9": "845e15be97ecd0f2b3f353c6a235e1f5c111cd53fee6f1952a3a68a01daa9cd9"
+ },
+ "returns": {
+  "090874ba35": [
+   "object",
+   [
+    "token"
+   ]
+  ],
+  "0a373accc3": [
+   "object",
+   [
+    "age",
+    "birthday_day",
+    "birthday_month",
+    "birthday_year",
+    "categoryId",
+    "categoryName",
+    "category_id",
+    "email",
+    "level",
+    "login_days",
+    "nickname",
+    "phone_num",
+    "qid",
+    "remark",
+    "sex",
+    "user_id"
+   ]
+  ],
+  "24056974a6": [
+   "object",
+   [
+    "album_list",
+    "attach_info",
+    "has_more"
+   ]
+  ],
+  "2958d416d0": [
+   "object",
+   []
+  ],
+  "29631b1024": [
+   "object",
+   [
+    "words"
+   ]
+  ],
+  "2fc9092ea6": [
+   "object",
+   [
+    "can_at_all",
+    "remain_at_all_count_for_group",
+    "remain_at_all_count_for_uin"
+   ]
+  ],
+  "3d7914458e": [
+   "object",
+   [
+    "level"
+   ]
+  ],
+  "3da755beaa": [
+   "object",
+   [
+    "group_all_shut",
+    "group_id",
+    "group_name",
+    "group_remark",
+    "max_member_count",
+    "member_count"
+   ]
+  ],
+  "445be54d48": [
+   "void",
+   []
+  ],
+  "473287f829": [
+   "string",
+   []
+  ],
+  "4bdb66e65b": [
+   "object",
+   [
+    "age",
+    "is_vip",
+    "is_years_vip",
+    "login_days",
+    "long_nick",
+    "nickname",
+    "qid",
+    "qqLevel",
+    "reg_time",
+    "remark",
+    "sex",
+    "status",
+    "uid",
+    "user_id",
+    "vip_level"
+   ]
+  ],
+  "5abb43d989": [
+   "object",
+   [
+    "files",
+    "folders"
+   ]
+  ],
+  "5effb00a8c": [
+   "object",
+   [
+    "app_name",
+    "app_version",
+    "protocol_version"
+   ]
+  ],
+  "6ac3077f74": [
+   "object",
+   [
+    "text"
+   ]
+  ],
+  "6b1ae176a4": [
+   "object",
+   [
+    "age",
+    "area",
+    "card",
+    "card_changeable",
+    "group_id",
+    "is_robot",
+    "join_time",
+    "last_sent_time",
+    "level",
+    "nickname",
+    "qage",
+    "qq_level",
+    "role",
+    "sex",
+    "shut_up_timestamp",
+    "title",
+    "title_expire_time",
+    "unfriendly",
+    "user_id"
+   ]
+  ],
+  "6db851b02c": [
+   "object",
+   [
+    "file_id"
+   ]
+  ],
+  "74234e98af": [
+   "null",
+   []
+  ],
+  "772801d66a": [
+   "object",
+   [
+    "base64",
+    "file",
+    "file_name",
+    "file_size",
+    "url"
+   ]
+  ],
+  "7cd2e4e345": [
+   "object",
+   [
+    "groupItem",
+    "result"
+   ]
+  ],
+  "8b260fb820": [
+   "object",
+   [
+    "cookie",
+    "emojiLikesList",
+    "errMsg",
+    "isFirstPage",
+    "isLastPage",
+    "result"
+   ]
+  ],
+  "8d84df60a0": [
+   "object",
+   [
+    "current_talkative",
+    "emotion_list",
+    "group_id",
+    "legend_list",
+    "performer_list",
+    "strong_newbie_list",
+    "talkative_list"
+   ]
+  ],
+  "943abfc30f": [
+   "object",
+   [
+    "clientkey"
+   ]
+  ],
+  "9bc2c46d63": [
+   "object",
+   [
+    "forward_id",
+    "message_id",
+    "res_id"
+   ]
+  ],
+  "9cc1e5e5d7": [
+   "object",
+   [
+    "bkn",
+    "cookies"
+   ]
+  ],
+  "a191f28bc1": [
+   "object",
+   [
+    "good",
+    "online",
+    "stat"
+   ]
+  ],
+  "a33c3a83b6": [
+   "object",
+   [
+    "expired_time",
+    "group_rkey",
+    "name",
+    "private_rkey"
+   ]
+  ],
+  "adcbe80151": [
+   "object",
+   [
+    "ext_status",
+    "status"
+   ]
+  ],
+  "b0470bfb50": [
+   "object",
+   [
+    "InvitedRequest",
+    "invited_requests",
+    "join_requests"
+   ]
+  ],
+  "c1c97705ed": [
+   "object",
+   [
+    "cookies",
+    "token"
+   ]
+  ],
+  "c266b09fff": [
+   "object",
+   [
+    "yes"
+   ]
+  ],
+  "c9df2c6fb1": [
+   "object",
+   [
+    "ok"
+   ]
+  ],
+  "cb1ba40731": [
+   "object",
+   [
+    "file_count",
+    "limit_count",
+    "total_space",
+    "used_space"
+   ]
+  ],
+  "cb7bf56242": [
+   "variant",
+   []
+  ],
+  "d2f5131276": [
+   "object",
+   [
+    "data"
+   ]
+  ],
+  "d491e4efec": [
+   "object",
+   [
+    "fileset_id"
+   ]
+  ],
+  "d6a68814a1": [
+   "object",
+   [
+    "messages"
+   ]
+  ],
+  "dbe42cc09c": [
+   "array",
+   []
+  ],
+  "e0f3bd5bff": [
+   "object",
+   [
+    "emoji_like_list"
+   ]
+  ],
+  "e852879f7a": [
+   "object",
+   [
+    "tid"
+   ]
+  ],
+  "ecbd8b94de": [
+   "object",
+   [
+    "favoriteInfo",
+    "time",
+    "uid",
+    "voteInfo"
+   ]
+  ],
+  "edff8ad81a": [
+   "object",
+   [
+    "url"
+   ]
+  ],
+  "ee943b1a0d": [
+   "object",
+   [
+    "emoji_likes_list",
+    "font",
+    "group_id",
+    "message",
+    "message_id",
+    "message_seq",
+    "message_type",
+    "raw_message",
+    "real_id",
+    "sender",
+    "time",
+    "user_id"
+   ]
+  ],
+  "f1dd142a81": [
+   "object",
+   [
+    "message_id"
+   ]
+  ],
+  "f416648f80": [
+   "unspecified",
+   []
+  ],
+  "f6832c9ddd": [
+   "object",
+   [
+    "file"
+   ]
+  ],
+  "fb177ace0f": [
+   "object",
+   [
+    "errMsg",
+    "result"
+   ]
+  ]
+ },
+ "schemas": {
+  "0196b1c410aa": {
+   "fields": {
+    "group_id": "string",
+    "group_name": "string"
+   }
+  },
+  "084999a2c67a": {
+   "fields": {
+    "group_id?": "string",
+    "message_id": {
+     "one": [
+      "number",
+      "string"
+     ]
+    },
+    "user_id?": "string"
+   }
+  },
+  "0c533568caec": {
+   "fields": {
+    "fileset_id": "string"
+   }
+  },
+  "1075d553602b": {
+   "fields": {
+    "group_id?": "string",
+    "target_id?": "string",
+    "user_id": "string"
+   }
+  },
+  "10b005156180": {
+   "fields": {
+    "cookie?": "string",
+    "count": {
+     "one": [
+      "number",
+      "string"
+     ]
+    },
+    "emojiId": {
+     "one": [
+      "number",
+      "string"
+     ]
+    },
+    "emojiType": {
+     "one": [
+      "number",
+      "string"
+     ]
+    },
+    "message_id": {
+     "one": [
+      "number",
+      "string"
+     ]
+    }
+   }
+  },
+  "14cdcd225ea6": {
+   "fields": {
+    "count?": "number",
+    "disable_get_url?": "boolean",
+    "message_seq?": "string",
+    "parse_mult_msg?": "boolean",
+    "quick_reply?": "boolean",
+    "reverseOrder?": "boolean",
+    "reverse_order?": "boolean",
+    "user_id": "string"
+   }
+  },
+  "14d3b1b38ebc": {
+   "fields": {
+    "share_code": "string"
+   }
+  },
+  "150d20d65adb": {
+   "fields": {
+    "bus_id?": "number",
+    "busid?": "number",
+    "file_id": "string",
+    "group_id": "string"
+   }
+  },
+  "153af2c12774": {
+   "fields": {
+    "msg_id": "string",
+    "user_id": "string"
+   }
+  },
+  "15b2ac888b09": {
+   "fields": {
+    "category": "string",
+    "count?": "string"
+   }
+  },
+  "199ae53fd4f7": {
+   "fields": {
+    "character": "string",
+    "group_id": "string",
+    "text": "string"
+   }
+  },
+  "1a29de27492d": {
+   "fields": {
+    "count?": "number"
+   }
+  },
+  "1b32eae43ad4": {
+   "fields": {
+    "album_id": "string",
+    "attach_info?": "string",
+    "group_id": "string"
+   }
+  },
+  "1c09f87401a0": {
+   "fields": {
+    "group_id": "string",
+    "no_code_finger_open?": "number",
+    "no_finger_open?": "number"
+   }
+  },
+  "1c217a3d7d37": {
+   "fields": {
+    "file_id": "string"
+   }
+  },
+  "1d169b8ededf": {
+   "fields": {
+    "chunk_data?": "string",
+    "chunk_index?": "number",
+    "expected_sha256?": "string",
+    "file_retention?": "number",
+    "file_size?": "number",
+    "filename?": "string",
+    "is_complete?": "boolean",
+    "reset?": "boolean",
+    "stream_id": "string",
+    "total_chunks?": "number",
+    "verify_only?": "boolean"
+   }
+  },
+  "23b0c873c198": {
+   "fields": {
+    "file?": "string",
+    "file_id?": "string",
+    "out_format": "string"
+   }
+  },
+  "23b840989b19": {
+   "fields": {
+    "count": {
+     "one": [
+      "number",
+      "string"
+     ]
+    },
+    "start": {
+     "one": [
+      "number",
+      "string"
+     ]
+    },
+    "user_id?": "string"
+   }
+  },
+  "260219eb35d5": {
+   "fields": {
+    "folder_name?": "string",
+    "folder_path": "string",
+    "user_id": "string"
+   }
+  },
+  "280ace9465bb": {
+   "fields": {
+    "file": "string",
+    "group_id": "string"
+   }
+  },
+  "29aa6bc1443b": {
+   "fields": {
+    "domain": "string"
+   }
+  },
+  "29f1f4d39729": {
+   "fields": {
+    "add_type": "number",
+    "group_answer?": "string",
+    "group_id": "string",
+    "group_question?": "string"
+   }
+  },
+  "2a071956cdc6": {
+   "fields": {
+    "group_id": {
+     "one": [
+      "string",
+      "number"
+     ]
+    },
+    "message_id?": "string",
+    "message_seq?": "string"
+   }
+  },
+  "2a0d5dc9313b": {
+   "fields": {
+    "file_index?": "number",
+    "file_name?": "string",
+    "fileset_id": "string"
+   }
+  },
+  "2af7fb73d61e": {
+   "one": [
+    {
+     "fields": {
+      "desc": "string",
+      "jumpUrl": "string",
+      "picUrl": "string",
+      "rawArkData?": {
+       "one": [
+        "string"
+       ]
+      },
+      "title": "string",
+      "type": {
+       "one": [
+        "=\"bili\"",
+        "=\"weibo\""
+       ]
+      },
+      "webUrl?": "string"
+     }
+    },
+    {
+     "fields": {
+      "appId": "string",
+      "businessType": "string",
+      "desc": "string",
+      "iconUrl": "string",
+      "jumpUrl": "string",
+      "picUrl": "string",
+      "rawArkData?": "string",
+      "scene": "string",
+      "sdkId": "string",
+      "shareType": "string",
+      "templateType": "string",
+      "title": "string",
+      "verType": "string",
+      "versionId": "string",
+      "webUrl?": "string",
+      "withShareTicket": "string"
+     }
+    }
+   ]
+  },
+  "2bd51f93694c": {
+   "fields": {
+    "user_id": "string"
+   }
+  },
+  "2c09f81297a1": {
+   "fields": {
+    "words": [
+     "string"
+    ]
+   }
+  },
+  "32cf934e07b9": {
+   "fields": {
+    "face_id": {
+     "one": [
+      "number",
+      "string"
+     ]
+    },
+    "face_type": {
+     "one": [
+      "number",
+      "string"
+     ]
+    },
+    "wording?": "string"
+   }
+  },
+  "348e94f49f92": {
+   "fields": {
+    "album_id": "string",
+    "group_id": "string",
+    "lloc": "string"
+   }
+  },
+  "34bad9a4dc47": {
+   "fields": {
+    "album_id": "string",
+    "album_name": "string",
+    "files": [
+     "string"
+    ],
+    "group_id": "string"
+   }
+  },
+  "37d7807c7f1d": {
+   "fields": {
+    "group_id": "string",
+    "special_title?": "string",
+    "user_id": "string"
+   }
+  },
+  "3d7ec3222569": {
+   "fields": {
+    "count": {
+     "one": [
+      "number",
+      "string"
+     ]
+    }
+   }
+  },
+  "3d9f7bcf867e": {
+   "fields": {
+    "group_id": "string",
+    "policy": {
+     "one": [
+      "=\"disabled\"",
+      "=\"require_approval\"",
+      "=\"no_approval\"",
+      "=\"no_approval_under_100\""
+     ]
+    }
+   }
+  },
+  "4064fa13cb82": {
+   "fields": {
+    "fileset_id": "string",
+    "group_id?": "string",
+    "user_id?": "string"
+   }
+  },
+  "438594a01990": {
+   "fields": {
+    "approve?": {
+     "one": [
+      "string",
+      "boolean"
+     ]
+    },
+    "flag": "string",
+    "remark?": "string"
+   }
+  },
+  "48e9332d9af8": {
+   "fields": {
+    "group_id?": "string",
+    "phone_number?": "string",
+    "user_id?": "string"
+   }
+  },
+  "498aeb7ce5bd": {
+   "fields": {
+    "event_type": "number",
+    "user_id": "string"
+   }
+  },
+  "4af4aee278a4": {
+   "fields": {
+    "element_id": "string",
+    "msg_id": "string",
+    "user_id": "string"
+   }
+  },
+  "5019806843a3": {
+   "fields": {
+    "approve?": "boolean",
+    "flag": "string"
+   }
+  },
+  "502318c79898": {
+   "fields": {
+    "group_id": "string",
+    "visible": "boolean"
+   }
+  },
+  "51af424c0fcb": {
+   "fields": {
+    "cmd": "string",
+    "data": "string",
+    "rsp": {
+     "one": [
+      "string",
+      "boolean"
+     ]
+    }
+   }
+  },
+  "51bc0a82a353": {
+   "fields": {
+    "url": "string"
+   }
+  },
+  "5296923bbc6f": {
+   "fields": {
+    "current_parent_directory": "string",
+    "file_id": "string",
+    "group_id": "string",
+    "target_parent_directory": "string"
+   }
+  },
+  "5422ad6a7fc1": {
+   "fields": {
+    "group_id": "string",
+    "reject_add_request?": {
+     "one": [
+      "boolean",
+      "string"
+     ]
+    },
+    "user_id": "string"
+   }
+  },
+  "55852b600eec": {
+   "fields": {
+    "file_count": {
+     "one": [
+      "number",
+      "string"
+     ]
+    },
+    "group_id": "string"
+   }
+  },
+  "58df030513bb": {
+   "fields": {
+    "group_id?": "string",
+    "message_id?": "string",
+    "user_id?": {
+     "one": [
+      "string",
+      "number"
+     ]
+    }
+   }
+  },
+  "58fa334ce9ba": {
+   "fields": {
+    "current_parent_directory": "string",
+    "file_id": "string",
+    "group_id": "string",
+    "new_name": "string"
+   }
+  },
+  "5d2481ea79df": {
+   "fields": {
+    "times": {
+     "one": [
+      "number",
+      "string"
+     ]
+    },
+    "user_id": "string"
+   }
+  },
+  "5eae80d86e7e": {
+   "fields": {
+    "folder_name?": "string",
+    "group_id": "string",
+    "name?": "string"
+   }
+  },
+  "5f11c34a4625": {
+   "fields": {
+    "group_id?": "string",
+    "message_id?": {
+     "one": [
+      "number",
+      "string"
+     ]
+    },
+    "msg_random?": "string",
+    "msg_seq?": "string"
+   }
+  },
+  "6046b9bb514d": {
+   "fields": {
+    "group_id": "string",
+    "no_cache?": {
+     "one": [
+      "boolean",
+      "string"
+     ]
+    }
+   }
+  },
+  "6067b0bcf9a9": {
+   "fields": {
+    "duration": {
+     "one": [
+      "number",
+      "string"
+     ]
+    },
+    "group_id": "string",
+    "user_id": "string"
+   }
+  },
+  "67fb6c4b8bc4": {
+   "fields": {
+    "tid": "string"
+   }
+  },
+  "6ab09e0bed88": {
+   "fields": {
+    "file": "string",
+    "folder?": "string",
+    "folder_id?": "string",
+    "group_id": "string",
+    "name": "string",
+    "upload_file?": "boolean"
+   }
+  },
+  "6cb3ff3ea3b6": {
+   "fields": {
+    "content": "string",
+    "images?": [
+     "string"
+    ],
+    "target_uins?": [
+     {
+      "one": [
+       "number",
+       "string"
+      ]
+     }
+    ],
+    "ugc_right?": {
+     "one": [
+      "number",
+      "string"
+     ]
+    }
+   }
+  },
+  "6fec8027e890": {
+   "fields": {
+    "group_id": "string",
+    "remark": "string"
+   }
+  },
+  "717528055692": {
+   "fields": {
+    "album_id": "string",
+    "album_name": "string",
+    "file": "string",
+    "group_id": "string"
+   }
+  },
+  "7221bb5e5faa": {
+   "fields": {
+    "card?": "string",
+    "group_id": "string",
+    "user_id": "string"
+   }
+  },
+  "72cf76e3430f": {
+   "fields": {
+    "group_id": "string",
+    "no_cache?": {
+     "one": [
+      "boolean",
+      "string"
+     ]
+    },
+    "user_id": "string"
+   }
+  },
+  "733903d9dc39": {
+   "fields": {
+    "count?": "number",
+    "emoji_id": "string",
+    "emoji_type?": "string",
+    "group_id?": "string",
+    "message_id": "string"
+   }
+  },
+  "7341d180f8e7": {
+   "fields": {
+    "confirm_required": {
+     "one": [
+      "number",
+      "string"
+     ]
+    },
+    "content": "string",
+    "group_id": "string",
+    "image?": "string",
+    "is_show_edit_card": {
+     "one": [
+      "number",
+      "string"
+     ]
+    },
+    "pinned": {
+     "one": [
+      "number",
+      "string"
+     ]
+    },
+    "tip_window_type": {
+     "one": [
+      "number",
+      "string"
+     ]
+    },
+    "type": {
+     "one": [
+      "number",
+      "string"
+     ]
+    }
+   }
+  },
+  "744022aa1de7": {
+   "fields": {
+    "longNick": "string"
+   }
+  },
+  "87462b96db28": {
+   "fields": {
+    "enable?": {
+     "one": [
+      "boolean",
+      "string"
+     ]
+    },
+    "group_id": "string",
+    "user_id": "string"
+   }
+  },
+  "8763ec850373": {
+   "fields": {
+    "image": "string"
+   }
+  },
+  "8956fbb85183": {
+   "fields": {
+    "chat_type": {
+     "one": [
+      "number",
+      "string"
+     ]
+    },
+    "group_id": "string"
+   }
+  },
+  "8ac722a3e22b": {
+   "fields": {
+    "album_id": "string",
+    "content": "string",
+    "group_id": "string",
+    "lloc": "string"
+   }
+  },
+  "8b75352ee329": {
+   "fields": {
+    "group_id": "string",
+    "reject_add_request?": {
+     "one": [
+      "boolean",
+      "string"
+     ]
+    },
+    "user_id": [
+     "string"
+    ]
+   }
+  },
+  "8e3df0bb64f5": {
+   "fields": {
+    "auto_escape?": {
+     "one": [
+      "boolean",
+      "string"
+     ]
+    },
+    "group_id?": "string",
+    "message": {
+     "one": [
+      [
+       {
+        "one": [
+         {
+          "fields": {
+           "data": {
+            "fields": {
+             "text": "string"
+            }
+           },
+           "type": "=\"text\""
+          }
+         },
+         {
+          "fields": {
+           "data": {
+            "fields": {
+             "chainCount?": "number",
+             "id": "string",
+             "resultId?": "string"
+            }
+           },
+           "type": "=\"face\""
+          }
+         },
+         {
+          "fields": {
+           "data": {
+            "fields": {
+             "emoji_id": "string",
+             "emoji_package_id": "number",
+             "key": "string",
+             "summary": "string"
+            }
+           },
+           "type": "=\"mface\""
+          }
+         },
+         {
+          "fields": {
+           "data": {
+            "fields": {
+             "name?": "string",
+             "qq": "string"
+            }
+           },
+           "type": "=\"at\""
+          }
+         },
+         {
+          "fields": {
+           "data": {
+            "fields": {
+             "id?": "string",
+             "seq?": "number"
+            }
+           },
+           "type": "=\"reply\""
+          }
+         },
+         {
+          "fields": {
+           "data": {
+            "fields": {
+             "file": "string",
+             "name?": "string",
+             "path?": "string",
+             "sub_type?": "number",
+             "summary?": "string",
+             "thumb?": "string",
+             "url?": "string"
+            }
+           },
+           "type": "=\"image\""
+          }
+         },
+         {
+          "fields": {
+           "data": {
+            "fields": {
+             "file": "string",
+             "name?": "string",
+             "path?": "string",
+             "thumb?": "string",
+             "url?": "string"
+            }
+           },
+           "type": "=\"record\""
+          }
+         },
+         {
+          "fields": {
+           "data": {
+            "fields": {
+             "file": "string",
+             "name?": "string",
+             "path?": "string",
+             "thumb?": "string",
+             "url?": "string"
+            }
+           },
+           "type": "=\"video\""
+          }
+         },
+         {
+          "fields": {
+           "data": {
+            "fields": {
+             "file": "string",
+             "name?": "string",
+             "path?": "string",
+             "thumb?": "string",
+             "url?": "string"
+            }
+           },
+           "type": "=\"file\""
+          }
+         },
+         {
+          "fields": {
+           "data": {
+            "fields": {
+             "id": {
+              "one": [
+               "string",
+               "number"
+              ]
+             },
+             "type": {
+              "one": [
+               "=\"qq\"",
+               "=\"163\"",
+               "=\"kugou\"",
+               "=\"migu\"",
+               "=\"kuwo\""
+              ]
+             }
+            }
+           },
+           "type": "=\"music\""
+          }
+         },
+         {
+          "fields": {
+           "data": {
+            "fields": {
+             "audio?": "string",
+             "content?": "string",
+             "id": "null",
+             "image": "string",
+             "title?": "string",
+             "type": {
+              "one": [
+               "=\"qq\"",
+               "=\"163\"",
+               "=\"kugou\"",
+               "=\"migu\"",
+               "=\"kuwo\"",
+               "=\"custom\""
+              ]
+             },
+             "url": "string"
+            }
+           },
+           "type": "=\"music\""
+          }
+         },
+         {
+          "fields": {
+           "data": {
+            "fields": {
+             "id": "string",
+             "type": "string"
+            }
+           },
+           "type": "=\"poke\""
+          }
+         },
+         {
+          "fields": {
+           "data": {
+            "fields": {
+             "result": {
+              "one": [
+               "number",
+               "string"
+              ]
+             }
+            }
+           },
+           "type": "=\"dice\""
+          }
+         },
+         {
+          "fields": {
+           "data": {
+            "fields": {
+             "result": {
+              "one": [
+               "number",
+               "string"
+              ]
+             }
+            }
+           },
+           "type": "=\"rps\""
+          }
+         },
+         {
+          "fields": {
+           "data": {
+            "fields": {
+             "id": "string",
+             "type": {
+              "one": [
+               "=\"qq\"",
+               "=\"group\""
+              ]
+             }
+            }
+           },
+           "type": "=\"contact\""
+          }
+         },
+         {
+          "fields": {
+           "data": {
+            "fields": {
+             "content?": "string",
+             "lat": {
+              "one": [
+               "string",
+               "number"
+              ]
+             },
+             "lon": {
+              "one": [
+               "string",
+               "number"
+              ]
+             },
+             "title?": "string"
+            }
+           },
+           "type": "=\"location\""
+          }
+         },
+         {
+          "fields": {
+           "data": {
+            "fields": {
+             "config?": {
+              "fields": {
+               "token": "string"
+              }
+             },
+             "data": {
+              "one": [
+               "string",
+               {
+                "fields": {}
+               }
+              ]
+             }
+            }
+           },
+           "type": "=\"json\""
+          }
+         },
+         {
+          "fields": {
+           "data": {
+            "fields": {
+             "data": "string"
+            }
+           },
+           "type": "=\"xml\""
+          }
+         },
+         {
+          "fields": {
+           "data": {
+            "fields": {
+             "content": "string"
+            }
+           },
+           "type": "=\"markdown\""
+          }
+         },
+         {
+          "fields": {
+           "data": {
+            "fields": {
+             "data": "string"
+            }
+           },
+           "type": "=\"miniapp\""
+          }
+         },
+         {
+          "fields": {
+           "data": {
+            "fields": {
+             "content": "*",
+             "id?": "string",
+             "name?": "string",
+             "news?": [
+              {
+               "fields": {
+                "text": "string"
+               }
+              }
+             ],
+             "nickname": "string",
+             "prompt?": "string",
+             "source?": "string",
+             "summary?": "string",
+             "time?": "string",
+             "uin?": {
+              "one": [
+               "number",
+               "string"
+              ]
+             },
+             "user_id?": {
+              "one": [
+               "number",
+               "string"
+              ]
+             }
+            }
+           },
+           "type": "=\"node\""
+          }
+         },
+         {
+          "fields": {
+           "data": {
+            "fields": {
+             "content?": "*",
+             "id": "string"
+            }
+           },
+           "type": "=\"forward\""
+          }
+         },
+         {
+          "fields": {
+           "data": {
+            "fields": {
+             "elementId": "string",
+             "fileName": "string",
+             "fileSize": "string",
+             "isDir": "boolean",
+             "msgId": "string"
+            }
+           },
+           "type": "=\"onlinefile\""
+          }
+         },
+         {
+          "fields": {
+           "data": {
+            "fields": {
+             "fileSetId": "string"
+            }
+           },
+           "type": "=\"flashtransfer\""
+          }
+         }
+        ]
+       }
+      ],
+      "string",
+      {
+       "one": [
+        {
+         "fields": {
+          "data": {
+           "fields": {
+            "text": "string"
+           }
+          },
+          "type": "=\"text\""
+         }
+        },
+        {
+         "fields": {
+          "data": {
+           "fields": {
+            "chainCount?": "number",
+            "id": "string",
+            "resultId?": "string"
+           }
+          },
+          "type": "=\"face\""
+         }
+        },
+        {
+         "fields": {
+          "data": {
+           "fields": {
+            "emoji_id": "string",
+            "emoji_package_id": "number",
+            "key": "string",
+            "summary": "string"
+           }
+          },
+          "type": "=\"mface\""
+         }
+        },
+        {
+         "fields": {
+          "data": {
+           "fields": {
+            "name?": "string",
+            "qq": "string"
+           }
+          },
+          "type": "=\"at\""
+         }
+        },
+        {
+         "fields": {
+          "data": {
+           "fields": {
+            "id?": "string",
+            "seq?": "number"
+           }
+          },
+          "type": "=\"reply\""
+         }
+        },
+        {
+         "fields": {
+          "data": {
+           "fields": {
+            "file": "string",
+            "name?": "string",
+            "path?": "string",
+            "sub_type?": "number",
+            "summary?": "string",
+            "thumb?": "string",
+            "url?": "string"
+           }
+          },
+          "type": "=\"image\""
+         }
+        },
+        {
+         "fields": {
+          "data": {
+           "fields": {
+            "file": "string",
+            "name?": "string",
+            "path?": "string",
+            "thumb?": "string",
+            "url?": "string"
+           }
+          },
+          "type": "=\"record\""
+         }
+        },
+        {
+         "fields": {
+          "data": {
+           "fields": {
+            "file": "string",
+            "name?": "string",
+            "path?": "string",
+            "thumb?": "string",
+            "url?": "string"
+           }
+          },
+          "type": "=\"video\""
+         }
+        },
+        {
+         "fields": {
+          "data": {
+           "fields": {
+            "file": "string",
+            "name?": "string",
+            "path?": "string",
+            "thumb?": "string",
+            "url?": "string"
+           }
+          },
+          "type": "=\"file\""
+         }
+        },
+        {
+         "fields": {
+          "data": {
+           "fields": {
+            "id": {
+             "one": [
+              "string",
+              "number"
+             ]
+            },
+            "type": {
+             "one": [
+              "=\"qq\"",
+              "=\"163\"",
+              "=\"kugou\"",
+              "=\"migu\"",
+              "=\"kuwo\""
+             ]
+            }
+           }
+          },
+          "type": "=\"music\""
+         }
+        },
+        {
+         "fields": {
+          "data": {
+           "fields": {
+            "audio?": "string",
+            "content?": "string",
+            "id": "null",
+            "image": "string",
+            "title?": "string",
+            "type": {
+             "one": [
+              "=\"qq\"",
+              "=\"163\"",
+              "=\"kugou\"",
+              "=\"migu\"",
+              "=\"kuwo\"",
+              "=\"custom\""
+             ]
+            },
+            "url": "string"
+           }
+          },
+          "type": "=\"music\""
+         }
+        },
+        {
+         "fields": {
+          "data": {
+           "fields": {
+            "id": "string",
+            "type": "string"
+           }
+          },
+          "type": "=\"poke\""
+         }
+        },
+        {
+         "fields": {
+          "data": {
+           "fields": {
+            "result": {
+             "one": [
+              "number",
+              "string"
+             ]
+            }
+           }
+          },
+          "type": "=\"dice\""
+         }
+        },
+        {
+         "fields": {
+          "data": {
+           "fields": {
+            "result": {
+             "one": [
+              "number",
+              "string"
+             ]
+            }
+           }
+          },
+          "type": "=\"rps\""
+         }
+        },
+        {
+         "fields": {
+          "data": {
+           "fields": {
+            "id": "string",
+            "type": {
+             "one": [
+              "=\"qq\"",
+              "=\"group\""
+             ]
+            }
+           }
+          },
+          "type": "=\"contact\""
+         }
+        },
+        {
+         "fields": {
+          "data": {
+           "fields": {
+            "content?": "string",
+            "lat": {
+             "one": [
+              "string",
+              "number"
+             ]
+            },
+            "lon": {
+             "one": [
+              "string",
+              "number"
+             ]
+            },
+            "title?": "string"
+           }
+          },
+          "type": "=\"location\""
+         }
+        },
+        {
+         "fields": {
+          "data": {
+           "fields": {
+            "config?": {
+             "fields": {
+              "token": "string"
+             }
+            },
+            "data": {
+             "one": [
+              "string",
+              {
+               "fields": {}
+              }
+             ]
+            }
+           }
+          },
+          "type": "=\"json\""
+         }
+        },
+        {
+         "fields": {
+          "data": {
+           "fields": {
+            "data": "string"
+           }
+          },
+          "type": "=\"xml\""
+         }
+        },
+        {
+         "fields": {
+          "data": {
+           "fields": {
+            "content": "string"
+           }
+          },
+          "type": "=\"markdown\""
+         }
+        },
+        {
+         "fields": {
+          "data": {
+           "fields": {
+            "data": "string"
+           }
+          },
+          "type": "=\"miniapp\""
+         }
+        },
+        {
+         "fields": {
+          "data": {
+           "fields": {
+            "content": "*",
+            "id?": "string",
+            "name?": "string",
+            "news?": [
+             {
+              "fields": {
+               "text": "string"
+              }
+             }
+            ],
+            "nickname": "string",
+            "prompt?": "string",
+            "source?": "string",
+            "summary?": "string",
+            "time?": "string",
+            "uin?": {
+             "one": [
+              "number",
+              "string"
+             ]
+            },
+            "user_id?": {
+             "one": [
+              "number",
+              "string"
+             ]
+            }
+           }
+          },
+          "type": "=\"node\""
+         }
+        },
+        {
+         "fields": {
+          "data": {
+           "fields": {
+            "content?": "*",
+            "id": "string"
+           }
+          },
+          "type": "=\"forward\""
+         }
+        },
+        {
+         "fields": {
+          "data": {
+           "fields": {
+            "elementId": "string",
+            "fileName": "string",
+            "fileSize": "string",
+            "isDir": "boolean",
+            "msgId": "string"
+           }
+          },
+          "type": "=\"onlinefile\""
+         }
+        },
+        {
+         "fields": {
+          "data": {
+           "fields": {
+            "fileSetId": "string"
+           }
+          },
+          "type": "=\"flashtransfer\""
+         }
+        }
+       ]
+      }
+     ]
+    },
+    "message_type?": {
+     "one": [
+      "=\"private\"",
+      "=\"group\""
+     ]
+    },
+    "news?": [
+     {
+      "fields": {
+       "text": "string"
+      }
+     }
+    ],
+    "prompt?": "string",
+    "source?": "string",
+    "summary?": "string",
+    "timeout?": "number",
+    "user_id?": "string"
+   }
+  },
+  "95502b2abd19": {
+   "fields": {
+    "brief": "string",
+    "rawData": "string"
+   }
+  },
+  "95fe10a2b813": {
+   "fields": {
+    "album_id": "string",
+    "batch_id?": "string",
+    "content": "string",
+    "group_id": "string",
+    "lloc?": "string"
+   }
+  },
+  "99749caaa2c9": {
+   "fields": {
+    "desc": "string",
+    "emoji_id": {
+     "one": [
+      "number",
+      "string"
+     ]
+    },
+    "md5": "string",
+    "res_id": "string"
+   }
+  },
+  "9ea0821a847d": {
+   "fields": {
+    "base64?": "string",
+    "headers?": {
+     "one": [
+      "string",
+      [
+       "string"
+      ]
+     ]
+    },
+    "name?": "string",
+    "url?": "string"
+   }
+  },
+  "9f77664ba81c": {
+   "fields": {
+    "approve?": {
+     "one": [
+      "boolean",
+      "string"
+     ]
+    },
+    "count?": "number",
+    "flag": "string",
+    "reason?": {
+     "one": [
+      "string",
+      "null"
+     ]
+    }
+   }
+  },
+  "9fe3076cc4aa": {
+   "fields": {
+    "file_count": {
+     "one": [
+      "number",
+      "string"
+     ]
+    },
+    "folder?": "string",
+    "folder_id?": "string",
+    "group_id": "string"
+   }
+  },
+  "a1b1458bc537": {
+   "fields": {
+    "model?": "string"
+   }
+  },
+  "a5b8c6670286": {
+   "fields": {
+    "group_id": "string",
+    "type?": {
+     "enum": [
+      "all",
+      "talkative",
+      "performer",
+      "legend",
+      "strong_newbie",
+      "emotion"
+     ]
+    }
+   }
+  },
+  "a68a2342d265": {
+   "fields": {
+    "no_cache": {
+     "one": [
+      "boolean",
+      "string"
+     ]
+    },
+    "user_id": "string"
+   }
+  },
+  "a83d13866c23": {
+   "fields": {
+    "nickname": "string",
+    "personal_note?": "string",
+    "sex?": {
+     "one": [
+      "number",
+      "string"
+     ]
+    }
+   }
+  },
+  "a96290f56c78": {
+   "fields": {
+    "friend_id?": {
+     "one": [
+      "string",
+      "number"
+     ]
+    },
+    "temp_block?": "boolean",
+    "temp_both_del?": "boolean",
+    "user_id?": {
+     "one": [
+      "string",
+      "number"
+     ]
+    }
+   }
+  },
+  "ac504c2456a0": {
+   "fields": {
+    "file": "string",
+    "name": "string",
+    "upload_file?": "boolean",
+    "user_id": "string"
+   }
+  },
+  "ae7c72712329": {
+   "fields": {
+    "group_id": {
+     "one": [
+      "string",
+      "number"
+     ]
+    }
+   }
+  },
+  "b721fec409d5": {
+   "fields": {
+    "message_id": {
+     "one": [
+      "number",
+      "string"
+     ]
+    }
+   }
+  },
+  "b82b15ac6e5e": {
+   "fields": {
+    "album_id": "string",
+    "batch_id": "string",
+    "group_id": "string",
+    "lloc?": "string"
+   }
+  },
+  "baa75451fe56": {
+   "fields": {
+    "group_id": "string"
+   }
+  },
+  "bc41ce4beab4": {
+   "fields": {
+    "group_id": "string",
+    "notice_id": "string"
+   }
+  },
+  "be3fd6bfd14a": {
+   "fields": {
+    "file_id": "string",
+    "group_id": "string"
+   }
+  },
+  "bfabb08ff4e4": {
+   "fields": {
+    "battery_status": {
+     "one": [
+      "number",
+      "string"
+     ]
+    },
+    "ext_status": {
+     "one": [
+      "number",
+      "string"
+     ]
+    },
+    "status": {
+     "one": [
+      "number",
+      "string"
+     ]
+    }
+   }
+  },
+  "c004f2f343f4": {
+   "fields": {
+    "enable?": {
+     "one": [
+      "boolean",
+      "string"
+     ]
+    },
+    "group_id": "string"
+   }
+  },
+  "c02fbd14058a": {
+   "fields": {
+    "attach_info?": "string",
+    "group_id": "string"
+   }
+  },
+  "c441d33b5b21": {
+   "fields": {
+    "id?": "string",
+    "message_id?": "string"
+   }
+  },
+  "c63f1f968123": {
+   "fields": {
+    "error?": "boolean"
+   }
+  },
+  "c8310359b9a6": {
+   "fields": {
+    "remark": "string",
+    "user_id": "string"
+   }
+  },
+  "c8a46e92b1d7": {
+   "fields": {
+    "additional_param?": "string",
+    "group_id": {
+     "one": [
+      "number",
+      "string"
+     ]
+    },
+    "need_short_url?": {
+     "one": [
+      "boolean",
+      "string"
+     ]
+    },
+    "src_id?": {
+     "one": [
+      "number",
+      "string"
+     ]
+    }
+   }
+  },
+  "c8aaad2b5bae": {
+   "fields": {
+    "file_name?": "string",
+    "file_path": "string",
+    "user_id": "string"
+   }
+  },
+  "c8f39de3ea12": {
+   "fields": {
+    "file?": "string",
+    "file_id?": "string"
+   }
+  },
+  "cb6ec20ad97b": {
+   "fields": {
+    "context": {
+     "fields": {
+      "font?": "number",
+      "group_id?": "string",
+      "message?": "*",
+      "message_format?": "string",
+      "message_id?": "number",
+      "message_seq?": "number",
+      "message_type?": "string",
+      "meta_event_type?": "string",
+      "notice_type?": "string",
+      "post_type": "string",
+      "raw_message?": "string",
+      "real_id?": "number",
+      "self_id": "number",
+      "sender?": {
+       "fields": {
+        "age?": "number",
+        "card?": "string",
+        "level?": "string",
+        "nickname": "string",
+        "role?": "string",
+        "sex?": "string",
+        "user_id": "string"
+       }
+      },
+      "sub_type?": "string",
+      "time": "number",
+      "user_id": "string"
+     }
+    },
+    "operation": {
+     "fields": {
+      "approve?": "boolean",
+      "at_sender?": "boolean",
+      "auto_escape?": "boolean",
+      "ban?": "boolean",
+      "ban_duration?": "number",
+      "delete?": "boolean",
+      "kick?": "boolean",
+      "reason?": "string",
+      "remark?": "string",
+      "reply?": {
+       "one": [
+        [
+         {
+          "one": [
+           {
+            "fields": {
+             "data": {
+              "fields": {
+               "text": "string"
+              }
+             },
+             "type": "=\"text\""
+            }
+           },
+           {
+            "fields": {
+             "data": {
+              "fields": {
+               "chainCount?": "number",
+               "id": "string",
+               "resultId?": "string"
+              }
+             },
+             "type": "=\"face\""
+            }
+           },
+           {
+            "fields": {
+             "data": {
+              "fields": {
+               "emoji_id": "string",
+               "emoji_package_id": "number",
+               "key": "string",
+               "summary": "string"
+              }
+             },
+             "type": "=\"mface\""
+            }
+           },
+           {
+            "fields": {
+             "data": {
+              "fields": {
+               "name?": "string",
+               "qq": "string"
+              }
+             },
+             "type": "=\"at\""
+            }
+           },
+           {
+            "fields": {
+             "data": {
+              "fields": {
+               "id?": "string",
+               "seq?": "number"
+              }
+             },
+             "type": "=\"reply\""
+            }
+           },
+           {
+            "fields": {
+             "data": {
+              "fields": {
+               "file": "string",
+               "name?": "string",
+               "path?": "string",
+               "sub_type?": "number",
+               "summary?": "string",
+               "thumb?": "string",
+               "url?": "string"
+              }
+             },
+             "type": "=\"image\""
+            }
+           },
+           {
+            "fields": {
+             "data": {
+              "fields": {
+               "file": "string",
+               "name?": "string",
+               "path?": "string",
+               "thumb?": "string",
+               "url?": "string"
+              }
+             },
+             "type": "=\"record\""
+            }
+           },
+           {
+            "fields": {
+             "data": {
+              "fields": {
+               "file": "string",
+               "name?": "string",
+               "path?": "string",
+               "thumb?": "string",
+               "url?": "string"
+              }
+             },
+             "type": "=\"video\""
+            }
+           },
+           {
+            "fields": {
+             "data": {
+              "fields": {
+               "file": "string",
+               "name?": "string",
+               "path?": "string",
+               "thumb?": "string",
+               "url?": "string"
+              }
+             },
+             "type": "=\"file\""
+            }
+           },
+           {
+            "fields": {
+             "data": {
+              "fields": {
+               "id": {
+                "one": [
+                 "string",
+                 "number"
+                ]
+               },
+               "type": {
+                "one": [
+                 "=\"qq\"",
+                 "=\"163\"",
+                 "=\"kugou\"",
+                 "=\"migu\"",
+                 "=\"kuwo\""
+                ]
+               }
+              }
+             },
+             "type": "=\"music\""
+            }
+           },
+           {
+            "fields": {
+             "data": {
+              "fields": {
+               "audio?": "string",
+               "content?": "string",
+               "id": "null",
+               "image": "string",
+               "title?": "string",
+               "type": {
+                "one": [
+                 "=\"qq\"",
+                 "=\"163\"",
+                 "=\"kugou\"",
+                 "=\"migu\"",
+                 "=\"kuwo\"",
+                 "=\"custom\""
+                ]
+               },
+               "url": "string"
+              }
+             },
+             "type": "=\"music\""
+            }
+           },
+           {
+            "fields": {
+             "data": {
+              "fields": {
+               "id": "string",
+               "type": "string"
+              }
+             },
+             "type": "=\"poke\""
+            }
+           },
+           {
+            "fields": {
+             "data": {
+              "fields": {
+               "result": {
+                "one": [
+                 "number",
+                 "string"
+                ]
+               }
+              }
+             },
+             "type": "=\"dice\""
+            }
+           },
+           {
+            "fields": {
+             "data": {
+              "fields": {
+               "result": {
+                "one": [
+                 "number",
+                 "string"
+                ]
+               }
+              }
+             },
+             "type": "=\"rps\""
+            }
+           },
+           {
+            "fields": {
+             "data": {
+              "fields": {
+               "id": "string",
+               "type": {
+                "one": [
+                 "=\"qq\"",
+                 "=\"group\""
+                ]
+               }
+              }
+             },
+             "type": "=\"contact\""
+            }
+           },
+           {
+            "fields": {
+             "data": {
+              "fields": {
+               "content?": "string",
+               "lat": {
+                "one": [
+                 "string",
+                 "number"
+                ]
+               },
+               "lon": {
+                "one": [
+                 "string",
+                 "number"
+                ]
+               },
+               "title?": "string"
+              }
+             },
+             "type": "=\"location\""
+            }
+           },
+           {
+            "fields": {
+             "data": {
+              "fields": {
+               "config?": {
+                "fields": {
+                 "token": "string"
+                }
+               },
+               "data": {
+                "one": [
+                 "string",
+                 {
+                  "fields": {}
+                 }
+                ]
+               }
+              }
+             },
+             "type": "=\"json\""
+            }
+           },
+           {
+            "fields": {
+             "data": {
+              "fields": {
+               "data": "string"
+              }
+             },
+             "type": "=\"xml\""
+            }
+           },
+           {
+            "fields": {
+             "data": {
+              "fields": {
+               "content": "string"
+              }
+             },
+             "type": "=\"markdown\""
+            }
+           },
+           {
+            "fields": {
+             "data": {
+              "fields": {
+               "data": "string"
+              }
+             },
+             "type": "=\"miniapp\""
+            }
+           },
+           {
+            "fields": {
+             "data": {
+              "fields": {
+               "content": "*",
+               "id?": "string",
+               "name?": "string",
+               "news?": [
+                {
+                 "fields": {
+                  "text": "string"
+                 }
+                }
+               ],
+               "nickname": "string",
+               "prompt?": "string",
+               "source?": "string",
+               "summary?": "string",
+               "time?": "string",
+               "uin?": {
+                "one": [
+                 "number",
+                 "string"
+                ]
+               },
+               "user_id?": {
+                "one": [
+                 "number",
+                 "string"
+                ]
+               }
+              }
+             },
+             "type": "=\"node\""
+            }
+           },
+           {
+            "fields": {
+             "data": {
+              "fields": {
+               "content?": "*",
+               "id": "string"
+              }
+             },
+             "type": "=\"forward\""
+            }
+           },
+           {
+            "fields": {
+             "data": {
+              "fields": {
+               "elementId": "string",
+               "fileName": "string",
+               "fileSize": "string",
+               "isDir": "boolean",
+               "msgId": "string"
+              }
+             },
+             "type": "=\"onlinefile\""
+            }
+           },
+           {
+            "fields": {
+             "data": {
+              "fields": {
+               "fileSetId": "string"
+              }
+             },
+             "type": "=\"flashtransfer\""
+            }
+           }
+          ]
+         }
+        ],
+        "string",
+        {
+         "one": [
+          {
+           "fields": {
+            "data": {
+             "fields": {
+              "text": "string"
+             }
+            },
+            "type": "=\"text\""
+           }
+          },
+          {
+           "fields": {
+            "data": {
+             "fields": {
+              "chainCount?": "number",
+              "id": "string",
+              "resultId?": "string"
+             }
+            },
+            "type": "=\"face\""
+           }
+          },
+          {
+           "fields": {
+            "data": {
+             "fields": {
+              "emoji_id": "string",
+              "emoji_package_id": "number",
+              "key": "string",
+              "summary": "string"
+             }
+            },
+            "type": "=\"mface\""
+           }
+          },
+          {
+           "fields": {
+            "data": {
+             "fields": {
+              "name?": "string",
+              "qq": "string"
+             }
+            },
+            "type": "=\"at\""
+           }
+          },
+          {
+           "fields": {
+            "data": {
+             "fields": {
+              "id?": "string",
+              "seq?": "number"
+             }
+            },
+            "type": "=\"reply\""
+           }
+          },
+          {
+           "fields": {
+            "data": {
+             "fields": {
+              "file": "string",
+              "name?": "string",
+              "path?": "string",
+              "sub_type?": "number",
+              "summary?": "string",
+              "thumb?": "string",
+              "url?": "string"
+             }
+            },
+            "type": "=\"image\""
+           }
+          },
+          {
+           "fields": {
+            "data": {
+             "fields": {
+              "file": "string",
+              "name?": "string",
+              "path?": "string",
+              "thumb?": "string",
+              "url?": "string"
+             }
+            },
+            "type": "=\"record\""
+           }
+          },
+          {
+           "fields": {
+            "data": {
+             "fields": {
+              "file": "string",
+              "name?": "string",
+              "path?": "string",
+              "thumb?": "string",
+              "url?": "string"
+             }
+            },
+            "type": "=\"video\""
+           }
+          },
+          {
+           "fields": {
+            "data": {
+             "fields": {
+              "file": "string",
+              "name?": "string",
+              "path?": "string",
+              "thumb?": "string",
+              "url?": "string"
+             }
+            },
+            "type": "=\"file\""
+           }
+          },
+          {
+           "fields": {
+            "data": {
+             "fields": {
+              "id": {
+               "one": [
+                "string",
+                "number"
+               ]
+              },
+              "type": {
+               "one": [
+                "=\"qq\"",
+                "=\"163\"",
+                "=\"kugou\"",
+                "=\"migu\"",
+                "=\"kuwo\""
+               ]
+              }
+             }
+            },
+            "type": "=\"music\""
+           }
+          },
+          {
+           "fields": {
+            "data": {
+             "fields": {
+              "audio?": "string",
+              "content?": "string",
+              "id": "null",
+              "image": "string",
+              "title?": "string",
+              "type": {
+               "one": [
+                "=\"qq\"",
+                "=\"163\"",
+                "=\"kugou\"",
+                "=\"migu\"",
+                "=\"kuwo\"",
+                "=\"custom\""
+               ]
+              },
+              "url": "string"
+             }
+            },
+            "type": "=\"music\""
+           }
+          },
+          {
+           "fields": {
+            "data": {
+             "fields": {
+              "id": "string",
+              "type": "string"
+             }
+            },
+            "type": "=\"poke\""
+           }
+          },
+          {
+           "fields": {
+            "data": {
+             "fields": {
+              "result": {
+               "one": [
+                "number",
+                "string"
+               ]
+              }
+             }
+            },
+            "type": "=\"dice\""
+           }
+          },
+          {
+           "fields": {
+            "data": {
+             "fields": {
+              "result": {
+               "one": [
+                "number",
+                "string"
+               ]
+              }
+             }
+            },
+            "type": "=\"rps\""
+           }
+          },
+          {
+           "fields": {
+            "data": {
+             "fields": {
+              "id": "string",
+              "type": {
+               "one": [
+                "=\"qq\"",
+                "=\"group\""
+               ]
+              }
+             }
+            },
+            "type": "=\"contact\""
+           }
+          },
+          {
+           "fields": {
+            "data": {
+             "fields": {
+              "content?": "string",
+              "lat": {
+               "one": [
+                "string",
+                "number"
+               ]
+              },
+              "lon": {
+               "one": [
+                "string",
+                "number"
+               ]
+              },
+              "title?": "string"
+             }
+            },
+            "type": "=\"location\""
+           }
+          },
+          {
+           "fields": {
+            "data": {
+             "fields": {
+              "config?": {
+               "fields": {
+                "token": "string"
+               }
+              },
+              "data": {
+               "one": [
+                "string",
+                {
+                 "fields": {}
+                }
+               ]
+              }
+             }
+            },
+            "type": "=\"json\""
+           }
+          },
+          {
+           "fields": {
+            "data": {
+             "fields": {
+              "data": "string"
+             }
+            },
+            "type": "=\"xml\""
+           }
+          },
+          {
+           "fields": {
+            "data": {
+             "fields": {
+              "content": "string"
+             }
+            },
+            "type": "=\"markdown\""
+           }
+          },
+          {
+           "fields": {
+            "data": {
+             "fields": {
+              "data": "string"
+             }
+            },
+            "type": "=\"miniapp\""
+           }
+          },
+          {
+           "fields": {
+            "data": {
+             "fields": {
+              "content": "*",
+              "id?": "string",
+              "name?": "string",
+              "news?": [
+               {
+                "fields": {
+                 "text": "string"
+                }
+               }
+              ],
+              "nickname": "string",
+              "prompt?": "string",
+              "source?": "string",
+              "summary?": "string",
+              "time?": "string",
+              "uin?": {
+               "one": [
+                "number",
+                "string"
+               ]
+              },
+              "user_id?": {
+               "one": [
+                "number",
+                "string"
+               ]
+              }
+             }
+            },
+            "type": "=\"node\""
+           }
+          },
+          {
+           "fields": {
+            "data": {
+             "fields": {
+              "content?": "*",
+              "id": "string"
+             }
+            },
+            "type": "=\"forward\""
+           }
+          },
+          {
+           "fields": {
+            "data": {
+             "fields": {
+              "elementId": "string",
+              "fileName": "string",
+              "fileSize": "string",
+              "isDir": "boolean",
+              "msgId": "string"
+             }
+            },
+            "type": "=\"onlinefile\""
+           }
+          },
+          {
+           "fields": {
+            "data": {
+             "fields": {
+              "fileSetId": "string"
+             }
+            },
+            "type": "=\"flashtransfer\""
+           }
+          }
+         ]
+        }
+       ]
+      }
+     }
+    }
+   }
+  },
+  "cd62b1e64a5f": {
+   "fields": {
+    "bot_appid": "string",
+    "button_id?": "string",
+    "callback_data?": "string",
+    "group_id": "string",
+    "msg_seq?": "string"
+   }
+  },
+  "cdd2b7df8719": {
+   "fields": {
+    "folder?": "string",
+    "folder_id?": "string",
+    "group_id": "string"
+   }
+  },
+  "cf8b70029147": {
+   "fields": {
+    "emoji_id": {
+     "one": [
+      "number",
+      "string"
+     ]
+    },
+    "message_id": {
+     "one": [
+      "number",
+      "string"
+     ]
+    },
+    "set?": {
+     "one": [
+      "boolean",
+      "string"
+     ]
+    }
+   }
+  },
+  "d10aded72e34": {
+   "fields": {
+    "chunk_size?": "number",
+    "file?": "string",
+    "file_id?": "string",
+    "out_format?": "string"
+   }
+  },
+  "d136ec362928": {
+   "fields": {
+    "emoji_id?": {
+     "one": [
+      "string",
+      "number"
+     ]
+    },
+    "file": "string",
+    "file_name?": "string",
+    "file_size?": {
+     "one": [
+      "string",
+      "number"
+     ]
+    },
+    "is_mark_face?": "boolean",
+    "is_origin?": "boolean",
+    "md5?": "string",
+    "package_id?": {
+     "one": [
+      "string",
+      "number"
+     ]
+    }
+   }
+  },
+  "d2283f3b699e": {
+   "fields": {
+    "count?": "number",
+    "disable_get_url?": "boolean",
+    "group_id": "string",
+    "message_seq?": "string",
+    "parse_mult_msg?": "boolean",
+    "quick_reply?": "boolean",
+    "reverseOrder?": "boolean",
+    "reverse_order?": "boolean"
+   }
+  },
+  "d82486fe2d98": {
+   "fields": {
+    "files": {
+     "one": [
+      [
+       "string"
+      ],
+      "string"
+     ]
+    },
+    "name?": "string",
+    "thumb_path?": "string"
+   }
+  },
+  "de7d583e91af": {
+   "fields": {
+    "allow_member_create_group?": "boolean",
+    "allow_member_temporary_session?": "boolean",
+    "allow_member_upload_album?": "boolean",
+    "group_id": "string"
+   }
+  },
+  "df61ad9f4ec6": {
+   "fields": {}
+  },
+  "ed40af1675d2": {
+   "fields": {
+    "no_cache?": {
+     "one": [
+      "boolean",
+      "string"
+     ]
+    }
+   }
+  },
+  "eea2484da5d9": {
+   "fields": {
+    "group_id": "string",
+    "is_dismiss?": {
+     "one": [
+      "boolean",
+      "string"
+     ]
+    }
+   }
+  },
+  "f25c98178fb2": {
+   "fields": {
+    "file": "string"
+   }
+  },
+  "f3c0d3e449db": {
+   "fields": {
+    "id?": {
+     "one": [
+      "string",
+      [
+       "string"
+      ]
+     ]
+    },
+    "ids?": [
+     "string"
+    ],
+    "md5?": {
+     "one": [
+      "string",
+      [
+       "string"
+      ]
+     ]
+    },
+    "res_id?": {
+     "one": [
+      "string",
+      [
+       "string"
+      ]
+     ]
+    }
+   }
+  },
+  "f4d89fbe989f": {
+   "fields": {
+    "files": {
+     "one": [
+      [
+       "string"
+      ],
+      "string"
+     ]
+    },
+    "name?": "string",
+    "thumb_path?": "string",
+    "validitySeconds?": "number"
+   }
+  },
+  "f935e0a70bf2": {
+   "fields": {
+    "chunk_size?": "number",
+    "file?": "string",
+    "file_id?": "string"
+   }
+  },
+  "ff348db1fda5": {
+   "fields": {
+    "group_id": "string",
+    "robot_member_examine?": "number",
+    "robot_member_switch?": "number"
+   }
+  }
+ }
+}

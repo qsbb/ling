@@ -149,6 +149,7 @@ from ling.ports.model import (
     ModelChunk,
     ModelError,
     ModelErrorKind,
+    ModelTarget,
     ToolCall,
     ToolDefinition,
     kind_may_have_native_tools,
@@ -846,6 +847,7 @@ class TurnCoordinator:
             }
         ),
         settings: Settings | None = None,
+        capability_resolver: Callable | None = None,
         emergency_stop_registry: EmergencyStopRegistry | None = None,
     ) -> None:
         self._router = router
@@ -856,6 +858,7 @@ class TurnCoordinator:
         else:
             self._emergency_stops = emergency_stops
         self._settings = settings
+        self._capability_resolver = capability_resolver
         self._tool_calls_enabled = tool_calls_enabled
         self._tool_registry = tool_registry
         self._tool_allowlist = frozenset(tool_allowlist)
@@ -1610,7 +1613,16 @@ class TurnCoordinator:
                         external_tool_defs = await load_external_tools()
                     except Exception:  # noqa: BLE001 - plugin registration must not break a turn
                         logger.info("外部插件工具本轮不可用")
+                if qq_browse is not None:
+                    qq_browse.bind_profile(profile)
                 turn_tools = qq_browse.specs() if qq_browse is not None else ()
+                if ((window.tool_grants or {}).get("tools") and self._settings and config.dialogue.tools_enabled
+                        and self._tool_calls_enabled is not False and not self._emergency_stops.is_stopped(window_id)
+                        and audience is not None and audience.mode is not IsolationMode.sealed):
+                    from ling.kernel.channel_actions import project_tools
+
+                    turn_tools = (*turn_tools, *await project_tools(settings=self._settings, source=window,
+                        subject=subject_id, origin="turn:" + turn_id, resolve=self._capability_resolver))
                 if foreground_id := compiled.meta.get("foreground_activity_id"):
                     from ling.kernel.activity_focus import conversation_focus_tool
 
@@ -2079,6 +2091,7 @@ class TurnCoordinator:
                     )
                     return visible
 
+                wire_rows: list[dict[str, Any]] = []
                 try:
                     # 普通轮次与工具轮次走**同一段循环**（`_stream_main_text`）。
                     # 原来那 120 行直接内联在这里；抽出去是为了让"能不能外发"
@@ -2092,20 +2105,23 @@ class TurnCoordinator:
 
                     stream_state.delivered = delivered
                     stream_state.target_label = target_label
-                    await self._stream_main_text(
-                        messages=messages,
-                        window_id=window_id,
-                        config=config,
-                        profile=profile,
-                        token=token,
-                        queue=queue,
-                        floor=floor,
-                        ledger=tool_ledger,
-                        rounds=tool_rounds,
-                        on_visible=_push_visible,
-                        state=stream_state,
-                        allow_fallback=not worldbook_private,
-                    )
+                    from ling.models.tool_wire import collect_wire
+
+                    with collect_wire() as wire_rows:
+                        await self._stream_main_text(
+                            messages=messages,
+                            window_id=window_id,
+                            config=config,
+                            profile=profile,
+                            token=token,
+                            queue=queue,
+                            floor=floor,
+                            ledger=tool_ledger,
+                            rounds=tool_rounds,
+                            on_visible=_push_visible,
+                            state=stream_state,
+                            allow_fallback=not worldbook_private,
+                        )
                     # 原地写回的三个值：`delivered` 是下一段"出口清洗"的输入，
                     # `target_label` 进落库与日志，`error` 进 `_finalize`。
                     delivered = stream_state.delivered
@@ -2118,9 +2134,16 @@ class TurnCoordinator:
                 except ModelError as exc:
                     error = exc
                 finally:
-                    if tool_ledger.forwarded:
+                    if wire_rows or tool_ledger.forwarded or tool_ledger.enabled:
                         await self._attach_tool_transcript(
-                            turn_id=turn_id, attempt=attempt, results=tool_ledger.forwarded
+                            turn_id=turn_id, attempt=attempt, results=tool_ledger.forwarded,
+                            evidence={
+                                "gate": tool_ledger.availability.reason if tool_ledger.availability else "unavailable",
+                                "eligible": [t.name for t in tool_ledger.availability.tools] if tool_ledger.availability else [],
+                                "requests": wire_rows,
+                                "executed": [dict(tool_id=e["tool_id"], outcome=e["outcome"]) for e in tool_ledger.executed],
+                                "rejected": [dict(tool_id=(e.get("tool_id","") if e.get("tool_id") in {d.name for d in (tool_ledger.availability.tools if tool_ledger.availability else ())} else "unoffered"), code=e.get("code","")) for e in tool_ledger.rejected],
+                            },
                         )
 
                 # 新输入在生成期间到达，先让下一批重新决定。旧草稿不触发延后、语音或记忆提炼。
@@ -2665,7 +2688,7 @@ class TurnCoordinator:
             )
 
     async def _attach_tool_transcript(
-        self, *, turn_id: str, attempt: int, results: Sequence[PromptToolResult]
+        self, *, turn_id: str, attempt: int, results: Sequence[PromptToolResult], evidence: dict | None = None
     ) -> None:
         """保留模型收到的结果，复用该次提示词快照的授权、期限与容量。"""
         try:
@@ -2680,6 +2703,12 @@ class TurnCoordinator:
                 payload = dict(row.payload)
                 if payload.get("scrubbed") or payload.get("attempt") != attempt:
                     return
+                if evidence is not None:
+                    payload["tool_evidence"] = evidence
+                    if _snapshot_size(payload) > PROMPT_SNAPSHOT_MAX_BYTES:
+                        # Preserve wire counts/fingerprints even when prompt/history consumes its budget.
+                        payload["tool_evidence"] = {"gate": evidence.get("gate"), "truncated": True,
+                            "requests": [{k:v for k,v in r.items() if k != "names"} for r in evidence["requests"]]}
                 entries: list[dict[str, object]] = []
                 payload["tool_transcript"] = entries
                 payload["tool_transcript_truncated"] = False
@@ -2690,6 +2719,22 @@ class TurnCoordinator:
                         payload["tool_transcript_truncated"] = True
                         break
                 size = _snapshot_size(payload)
+                if size > PROMPT_SNAPSHOT_MAX_BYTES:
+                    # Make room for *actual* egress evidence. Explicit truncation is
+                    # preferable to retaining a complete prompt but silently losing all receipts.
+                    payload["truncated"] = True
+                    payload["tool_transcript_truncated"] = bool(results)
+                    for key in ("context",):
+                        if size > PROMPT_SNAPSHOT_MAX_BYTES:
+                            payload.pop(key, None)
+                            size = _snapshot_size(payload)
+                    retained = list(payload.get("messages") or [])
+                    while size > PROMPT_SNAPSHOT_MAX_BYTES and retained:
+                        retained.pop(0)
+                        payload["messages"] = retained
+                        payload["dropped_items"] = int(payload.get("dropped_items", 0)) + 1
+                        size = _snapshot_size(payload)
+                    row.truncated = True
                 if size <= PROMPT_SNAPSHOT_MAX_BYTES:
                     row.payload = payload
                     row.size_bytes = size
@@ -3894,21 +3939,8 @@ class TurnCoordinator:
 
         开关与模型绑定使用同一份配置快照。生产入口默认采用只读工具清单。
 
-        ## 能力闸是**两道**，缺一不可
-
-        1. ``kind_may_have_native_tools``：协议 + 本仓库适配器有没有工具编解码。
-           不支持当前工具回路的适配器在这里出局。
-        2. ``router.native_tools_support``：**这一轮的这个实例**有没有声明支持。
-           同一个 ``openai_compatible`` 下，有的端点认 ``tools``，有的把字段
-           丢掉还返回 200——后者只有实例自己能说清楚。
-
-        两道的失败原因分开写（``kind_has_no_native_tools`` /
-        ``instance_has_no_native_tools``）：前者要换供应商类型，后者要换/升级
-        具体端点，修法完全不同。
-
-        **不允许**退化成"让模型把查询写成文本标签"：那种退化没有回灌，
-        模型会编结果，而且用户看不出区别——比"这一轮没有工具"糟得多。
-
+        可编码的适配器默认真实带工具尝试。角色授权属于产品，协议拒绝属于
+        实际上游响应；旧供应商的 native_tools 元数据不能充当拒绝事实。
         """
         model_id, kind = self._resolved_tool_target(config, profile)
         explicit_search = explicit_search_query(user_text)
@@ -3945,14 +3977,15 @@ class TurnCoordinator:
             return unavailable("no_registry", "当前没有可用的工具注册表，操作未执行。")
         if not profile_supports_native_tools(profile):
             return unavailable("profile_not_wired", "当前对话职责不支持工具调用，操作未执行。")
-        if not kind_may_have_native_tools(kind):
+        fallback_codec = isinstance(self._router,ModelRouter) and self._router.fallback_encodes_tools(config,profile)
+        if not kind_may_have_native_tools(kind) and not fallback_codec:
             return unavailable(
                 "kind_has_no_native_tools", "当前对话模型的接入协议不支持工具调用，操作未执行。"
             )
-        if not self._router.native_tools_support(config, profile):
+        if not self._router.native_tools_support(config, profile) and not fallback_codec:
             return unavailable(
-                "instance_has_no_native_tools",
-                "当前对话模型没启用原生工具。请确认模型支持工具后，在供应商设置中启用并发布。",
+                "adapter_not_implemented",
+                "当前适配器未实现工具协议，没有向模型提交动作。",
             )
         explicit_tool_id = ""
         external_tool_ids: set[str] = set()
@@ -4011,7 +4044,7 @@ class TurnCoordinator:
                 plugin = next((p for p in plugins if p.enabled and p.id == plugin_id), None)
                 if plugin is None:
                     return unavailable("plugin_not_enabled", "找不到这个已启用的插件，操作未执行。")
-                register_tool_plugin(registry, plugin, text=text)
+                register_tool_plugin(registry, plugin, text=text, data_dir=self._settings.data_dir if self._settings else None)
                 explicit_tool_id = plugin.tool_id
             elif (
                 audience is not None and not audience.is_group and audience.mode is not IsolationMode.sealed
@@ -4020,6 +4053,16 @@ class TurnCoordinator:
             ):
                 register_web_search(registry, key=self._settings.brave_search_api_key, user_text=user_text)
                 external_tool_ids.add(WEB_SEARCH_TOOL_ID)
+            if (not explicit_request and audience is not None and not audience.is_group
+                    and audience.mode is not IsolationMode.sealed and attempt == 1 and self._settings):
+                try:
+                    local_plugins = load_tool_plugins(self._settings.data_dir)
+                except PluginManifestError:
+                    local_plugins = ()
+                for installed in local_plugins:
+                    if installed.enabled and installed.model_callable:
+                        register_tool_plugin(registry, installed, text=user_text, natural=True, data_dir=self._settings.data_dir)
+                        external_tool_ids.add(installed.tool_id)
         elif explicit_request:
             return unavailable("no_explicit_tool", "当前没有开放此工具，操作未执行。")
         # external_tool_defs 由 async 调用方预先收集（spec + handler），
@@ -4027,16 +4070,18 @@ class TurnCoordinator:
         if registry is not None and not explicit_tool_id:
             name_counts = Counter(spec.tool_id for spec, _ in external_tool_defs)
             for spec, handler in external_tool_defs:
-                if name_counts[spec.tool_id] == 1 and registry.spec(spec.tool_id) is None:
-                    registry.register(spec, handler)
-                    external_tool_ids.add(spec.tool_id)
+                if name_counts[spec.tool_id] != 1 or registry.spec(spec.tool_id) is not None:
+                    raise ModelError(ModelErrorKind.error, "tool_name_conflict：已授权工具重名，未发送歧义目录")
+                registry.register(spec, handler)
+                external_tool_ids.add(spec.tool_id)
         if not explicit_request and audience is not None and turn_tool_defs:
             assert registry is not None
             registry = registry.fork()
             for spec, handler in turn_tool_defs:
-                if registry.spec(spec.tool_id) is None:
-                    registry.register(spec, handler)
-                    turn_tool_ids.add(spec.tool_id)
+                if registry.spec(spec.tool_id) is not None:
+                    raise ModelError(ModelErrorKind.error, "tool_name_conflict：当前窗口动作与已有工具冲突")
+                registry.register(spec, handler)
+                turn_tool_ids.add(spec.tool_id)
         definitions = tuple(
             _definition_from_spec(spec)
             for spec in registry.list_model_tools()
@@ -4046,6 +4091,13 @@ class TurnCoordinator:
                 or spec.tool_id in turn_tool_ids
             )
         )
+        if definitions:
+            import re
+
+            from ling.models.native_tools import wire_tool_name
+            names=[wire_tool_name(d.name) for d in definitions]
+            if len(set(names)) != len(names) or not all(re.fullmatch(r"[A-Za-z0-9_-]{1,64}", n) for n in names):
+                raise ModelError(ModelErrorKind.error, "tool_name_conflict：工具名冲突或无法按协议编码")
         if not definitions:
             return _ToolLedger(
                 availability=ToolAvailability(
@@ -4259,6 +4311,7 @@ class TurnCoordinator:
             batch_limit = MAX_TOOL_CALLS_PER_TURN if ledger.turn_tool_ids else MAX_TOOL_BATCHES
         request_messages: list[ChatMessageIn] = list(messages)
         pending_results: list[ChatMessageIn] = []
+        pinned_target = None
         try:
             while True:
                 calls = _ToolCallStream()
@@ -4274,8 +4327,10 @@ class TurnCoordinator:
                     )
                 )
                 tool_stream_scope: _StreamPrivacyOptions = (
-                    {"allow_fallback": False} if any(m.images or m.videos for m in request_messages) else {}
+                    {"allow_fallback": False} if not allow_fallback or any(m.images or m.videos for m in request_messages) else {}
                 )
+                if pinned_target is not None:
+                    tool_stream_scope["pinned_target"] = pinned_target
                 async for chunk, outcome in self._router.stream(
                     config,
                     profile=profile,
@@ -4301,6 +4356,8 @@ class TurnCoordinator:
                         target_label = outcome.target.label
                     if getattr(token, "stopped", False):
                         break
+                    if chunk.is_tool_event() and getattr(outcome, "target", None) is not None and isinstance(self._router, ModelRouter):
+                        pinned_target = outcome.target
                     if chunk.tool_call_complete:
                         calls.complete(chunk)
                     elif chunk.tool_call is not None or chunk.tool_arguments_delta is not None:
@@ -4314,6 +4371,8 @@ class TurnCoordinator:
                     state.delivered = delivered
                     state.target_label = target_label
                     return
+                if calls.calls and not tool_finish:
+                    raise ModelError(ModelErrorKind.error, "模型没有完成工具步骤，未执行", retriable=False)
                 proposals = calls.proposed()
                 if (proposals or ledger.explicit_tool_id) and (
                     stop_active or self._emergency_stops.is_stopped(window_id)
@@ -4527,7 +4586,7 @@ class TurnCoordinator:
             ledger.note(
                 provider_call_id=provider_call_id,
                 tool_id=call.name,
-                outcome=str(result.outcome),
+                outcome=_result_state(spec, result),
             )
             results.append(
                 _tool_result_message(
@@ -4691,6 +4750,15 @@ def _tool_result_message(*, provider_call_id: str, content: str) -> ChatMessageI
     )
 
 
+def _result_state(spec: ToolSpec, result: ToolResult) -> str:
+    if spec.action_receipt and str(result.outcome) == "succeeded":
+        try:
+            return str(json.loads(result.output)["status"])
+        except (TypeError,ValueError,KeyError):
+            return "unknown"
+    return str(result.outcome)
+
+
 def _tool_result_payload(
     tool_id: str, spec: ToolSpec, call: ToolCall, result: ToolResult
 ) -> str:
@@ -4716,7 +4784,7 @@ def _tool_result_payload(
         provider_call_id=call.provider_call_id,
         internal_call_id=result.call_id,
         tool_id=tool_id,
-        outcome="succeeded" if success else str(result.outcome),
+        outcome=_result_state(spec,result),
         data=data,
         error=error,
         truncated=truncated,
@@ -4877,6 +4945,7 @@ class _FloorState:
 
 class _StreamPrivacyOptions(TypedDict, total=False):
     allow_fallback: bool
+    pinned_target: ModelTarget
 
 
 @dataclass

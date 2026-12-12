@@ -1,5 +1,6 @@
 import { useCallback, useState } from 'react';
 import { api } from '../api';
+import { QQCapabilityPanel } from './QQCapabilityPanel';
 
 type ConfiguredToolStatus = Awaited<ReturnType<typeof api.toolStatus>>;
 
@@ -10,7 +11,11 @@ const PROFILES: Record<string, string> = {
 };
 
 const STATES: Record<string, string> = {
-  ready: '已声明支持',
+  ready: '旧版能力声明',
+  unverified: '有协议编码，尚无工具请求证据', attempted: '已尝试，结果未确认',
+  response: '已带工具收到响应（不等于已执行）', upstream_rejected: '上游明确拒绝本次工具能力',
+  http_error: '收到 HTTP 错误（不等于不支持工具）', stream_error: '响应流返回错误',
+  option_rejected:'端点不接受本次可选参数', invalid_tool_schema:'本次工具参数结构被拒', tool_catalog_limit:'超出端点目录容量，未裁剪工具',
   unbound: '未绑定模型',
   unsupported_protocol: '此协议未接入工具',
   instance_not_enabled: '未启用原生工具',
@@ -20,6 +25,7 @@ export function ToolStatus() {
   const [status, setStatus] = useState<ConfiguredToolStatus | null>(null);
   const [loading, setLoading] = useState(false);
   const [failed, setFailed] = useState(false);
+  const [grantError,setGrantError]=useState('');
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -34,7 +40,7 @@ export function ToolStatus() {
   }, []);
 
   return (
-    <details onToggle={(event) => { if (event.currentTarget.open) void load(); }}>
+    <><details onToggle={(event) => { if (event.currentTarget.open) void load(); }}>
       <summary>工具状态与自定义插件</summary>
       <div className="page__hint">
         {loading ? <p role="status">正在读取生效配置…</p> : null}
@@ -48,12 +54,20 @@ export function ToolStatus() {
               ))}
             </ul>
             <p>公开网页搜索：{status.search_configured ? '已配置密钥' : '未配置 Brave Search 密钥'}</p>
+            {grantError&&<p role="status">{grantError}</p>}
             {status.manifest_valid ? (
               status.plugins.length ? (
                 <ul>
                   {status.plugins.map((plugin) => (
                     <li key={plugin.id}>
-                      {plugin.name}：{plugin.enabled ? <code>/plugin {plugin.id} 输入</code> : '已停用'}
+                      {plugin.name}：{plugin.enabled ? <span>{plugin.model_callable ? '普通私聊可选；' : '仅手动：'}<code>/plugin {plugin.id} 输入</code></span> : '已停用'}
+                      {plugin.enabled&&status.manifest_revision&&<button type="button" disabled={loading} onClick={async()=>{
+                        const version=status.manifest_revision;
+                        if(!version)return;
+                        setLoading(true);setGrantError('');
+                        try{await api.setNaturalGrant(plugin.id,version,!plugin.model_callable);await load();}
+                        catch{setGrantError('没有更改：请以所有者身份核对清单并刷新。');setLoading(false);}
+                      }}>{plugin.model_callable?'撤销普通私聊授权':'授权普通私聊发送本轮原文片段给此插件'}</button>}
                     </li>
                   ))}
                 </ul>
@@ -65,6 +79,6 @@ export function ToolStatus() {
           刷新工具状态
         </button>
       </div>
-    </details>
+    </details><QQCapabilityPanel /></>
   );
 }

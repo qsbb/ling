@@ -399,6 +399,12 @@ export function PromptSnapshotBody({
           );
         })
       )}
+      {snapshot.tool_evidence ? <section aria-label="工具请求证据">
+        <h3>工具请求证据</h3>
+        <p>本轮候选：{snapshot.tool_evidence.eligible?.join('、') || snapshot.tool_evidence.gate || '无记录'}</p>
+        {snapshot.tool_evidence.requests?.map((r, i) => <p key={i}>{r.provider}/{r.model}：请求含 {r.tool_count} 项工具 · {r.state} · {r.model_selection==='selected'?'模型提出调用':r.model_selection==='not_selected'?'模型未选择工具':'尚无选择证据'} {r.names?.join('、')}</p>)}
+        <p>执行：{snapshot.tool_evidence.executed?.map(x => x.tool_id + '：' + x.outcome).join('；') || '未记录到执行'}</p>
+      </section> : null}
       {snapshot.tool_transcript?.length || snapshot.tool_transcript_truncated ? (
         <section className="prompt-drawer__section" aria-label="工具回灌">
           <header className="prompt-drawer__section-head">

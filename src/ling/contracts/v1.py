@@ -1672,6 +1672,7 @@ class PromptSnapshotOut(StrictModel):
     sections: list[PromptSnapshotSection] = Field(default_factory=list)
     tool_transcript: list[PromptToolResult] = Field(default_factory=list)
     tool_transcript_truncated: bool = False
+    tool_evidence: dict[str, Any] | None = None
     memory_recall: MemoryRecallDiagnostic | None = None
     # 给人看的一句状态说明（expired / unavailable 时解释原因，纯文本）
     note: str | None = None

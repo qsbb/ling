@@ -164,6 +164,7 @@ async def pair_desktop(
         tasks.finish(task, "interrupted", "pairing_changed", now)
         await _record_activity_step(session, task, now)
     token = new_token()
+    device.qq_grant = None
     device.name, device.token_hash = body.name, hash_token(token)
     device.paused, device.ready, device.last_seen_at = True, False, None
     device.activity_grant = None
@@ -183,6 +184,7 @@ async def unpair_desktop(
         if task is not None:
             tasks.finish(task, "interrupted", "pairing_changed", now)
             await _record_activity_step(session, task, now)
+        device.qq_grant = None
         device.name, device.token_hash = None, None
         device.paused, device.ready, device.last_seen_at = True, False, None
         device.activity_grant = None
@@ -304,13 +306,15 @@ async def poll_desktop(
     now = utcnow()
     task = await tasks.active_task(session, device, now, on_terminal=_record_activity_step)
     device.ready, device.last_seen_at = body.ready, now
+    from connectors.desktop.qq_actions import busy as qq_input_busy
+
     assignment = None
     if task is not None and not body.ready:
         tasks.finish(task, "interrupted", "desktop_unavailable", now)
         await _record_activity_step(session, task, now)
         device.paused = True
     elif (task is not None and task.state == "queued" and not device.paused
-          and await may_claim_desktop(session, task, now)):
+          and not qq_input_busy(device) and await may_claim_desktop(session, task, now)):
         token = new_token()
         task.state = "running"
         task.started_at = now

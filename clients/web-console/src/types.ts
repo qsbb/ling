@@ -234,6 +234,10 @@ export interface PromptSnapshotOut {
     tokens: number;
   }>;
   tool_transcript_truncated?: boolean;
+  tool_evidence?: { gate?: string; eligible?: string[]; truncated?: boolean;
+    requests?: Array<{provider: string; model: string; tool_count: number; state: string; model_selection?: string; names?: string[]; schema_sha256: string}>;
+    executed?: Array<{tool_id: string; outcome: string}>; rejected?: Array<{tool_id: string; code: string}>;
+  } | null;
   note?: string | null;
   memory_recall?: {
     state: 'not_extracted' | 'not_visible' | 'no_match' | 'not_injected' | 'injected' | 'used_source';

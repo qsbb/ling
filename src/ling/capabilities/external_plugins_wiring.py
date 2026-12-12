@@ -45,8 +45,14 @@ def parse_external_command(text: str) -> tuple[str, str, str] | None:
 
 
 def external_tool_id(plugin: ExternalPluginRow, tool_name: str) -> str:
-    """Stable, provider-safe tool name; dots are allowed by the existing adapters."""
-    return f"plugin_{plugin.id.replace('.', '_')}_{tool_name}"
+    """Stable ASCII native function name; preserve simple existing names and disambiguate normalisation."""
+    import hashlib
+    import re
+    raw = f"plugin_{plugin.id.replace('.', '_')}_{tool_name}"
+    wire = re.sub(r"[^A-Za-z0-9_-]","_",raw)
+    if wire != raw or len(wire)>64:
+        return wire[:44]+"_"+hashlib.sha256((plugin.id+"\0"+tool_name).encode()).hexdigest()[:18]
+    return wire
 
 
 def external_tool_spec(

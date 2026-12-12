@@ -79,24 +79,35 @@ async def consider_start(
                     session, SecretBox(settings), test_mode_default=settings.test_mode,
                     persona_id=settings.persona_id,
                 )
+                from ling.kernel import action_choice
+                effective=await config.effective()
+                choices=action_choice.definitions(["start_live"]) if effective.dialogue.tools_enabled else ()
+                calls=[]
+                closed=False
                 result = []
                 async for chunk, outcome in router.stream(
-                    await config.effective(),
+                    effective,
+                    **action_choice.options(choices),
                     profile="dialogue.fast",
                     messages=[
                         ChatMessageIn(
                             role="system",
                             content="你是直播主持人。现在是所有者预先授权的开播时段。"
-                            "按公开主题决定是否想开场，只回复「开播」或「等待」。",
+                            + ("若选择开播，提交已授权的开播工具；也可以等待。" if choices else
+                               "按公开主题决定是否想开场，只回复「开播」或「等待」。"),
                         ),
                         ChatMessageIn(role="user", content=plan_from_config(connector.custom_config or {}).public_topic),
                     ],
                 ):
                     if outcome.error is not None:
                         raise outcome.error
+                    if choices and chunk.tool_call_complete and chunk.tool_call:
+                        calls.append(chunk.tool_call)
+                    if choices and chunk.done and chunk.finish_reason=="tool_calls":
+                        closed=True
                     if chunk.delta:
                         result.append(chunk.delta)
-                should_start = "".join(result).strip(" \n\t。") == "开播"
+                should_start = (bool(closed and len(calls)==1 and action_choice.resolve(calls[0],choices)) if choices else "".join(result).strip(" \n\t。") == "开播")
     except Exception as exc:
         logger.warning("自主开播决策失败，类型=%s", type(exc).__name__)
         decision = "unavailable"

@@ -89,6 +89,7 @@ def qqbot_config(settings: object | None = None):  # noqa: ANN201
         supports_proactive=bool(get("qqbot_proactive")),
         supports_group=bool(get("qqbot_supports_group")),
         own_group_recall=bool(getattr(settings, "qqbot_own_group_recall", False)),
+        official_scopes=frozenset(s.strip() for s in os.getenv("LING_QQBOT_OFFICIAL_SCOPES", "").split(",") if s.strip()),
         accept_full_group=bool(getattr(settings, "qqbot_accept_full_group", False)),
     )
 
@@ -296,7 +297,11 @@ async def load_window_connector(
                 if not config.flag("LING_QQBOT_ENABLED"):
                     return None
                 from connectors.qqbot.connector import QQBotConnector
-                connector = QQBotConnector(ov.build_qqbot_config_from(values))
+                from connectors.qqbot.evidence import scope as official_scope
+
+                bot = QQBotConnector(ov.build_qqbot_config_from(values))
+                bot._official_binding = official_scope(settings.actor_id, instance_id, bot.configured_account_id)
+                connector = bot
             setattr(connector, "_ling_instance_key", (channel, instance_id))  # noqa: B010 - runtime metadata
             setattr(connector, "_ling_config_generation", config.generation)  # noqa: B010 - runtime metadata
             return connector

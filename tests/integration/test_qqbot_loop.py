@@ -555,16 +555,22 @@ async def test_proactive_push_is_refused_by_default() -> None:
     assert fake.sends == []
 
 
-async def test_proactive_push_works_only_when_declared() -> None:
-    cfg = QQBotConfig(
-        app_id=APP_ID,
-        client_secret=CLIENT_SECRET,
-        instance_id="qqbot-proactive",
-        sandbox=False,
-        supports_proactive=True,
-    )
-    connector, fake = _bare_connector(cfg=cfg)
+async def test_proactive_push_works_only_when_declared(logged_in: TestEnv) -> None:
+    from dataclasses import replace
+
+    cfg = replace(CFG, instance_id="qqbot-proactive", supports_proactive=True)
+    connector, fake = _install(logged_in, cfg=cfg)
     assert connector.capabilities().supports_proactive is True
+    with pytest.raises(ChannelError):
+        await connector.send(OutboundMessage("missing", f"{cfg.instance_id}:private:{OPENID}", "未获准"))
+    assert not fake.sends
+    signed = json.dumps({"op": 0, "t": "C2C_MSG_RECEIVE", "id": "received-switch",
+                         "d": {"openid": OPENID, "timestamp": int(datetime.now(UTC).timestamp())}}).encode()
+    response = await _post(logged_in, signed)
+    assert response.json()["status"] == "official_event_observed"
+    with pytest.raises(ChannelError):
+        await connector.send(OutboundMessage("cross", f"{cfg.instance_id}:private:{OTHER_OPENID}", "错人"))
+    assert not fake.sends
 
     receipt = await connector.send(
         OutboundMessage(

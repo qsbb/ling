@@ -163,6 +163,7 @@ class OneBotWsServer:
 
     async def handle_raw(self, raw: str | bytes, *, recovery_transport_verified: bool = False,
                          recovery_connection_epoch: int | None = None,
+                         qq_event_verified: bool = False,
                          _pilot: Pilot | None = None,
                          _observation: _InboundObservation | None = None) -> dict | None:
         """解析一条原始帧并处理。坏帧只丢一条，不断连接。"""
@@ -204,7 +205,8 @@ class OneBotWsServer:
                 self._connector,
                 payload,
                 trusted_instance_key=self._trusted_instance_key,
-                recovery_transport_verified=recovery_transport_verified,
+                recovery_transport_verified=(recovery_transport_verified or (qq_event_verified and (post_type == "request" or
+                    post_type == "notice" and payload.get("notice_type") == "group_increase"))),
                 recovery_connection_epoch=recovery_connection_epoch,
                 group_pilot=replace(_pilot, group=str(payload.get("group_id", ""))) if _pilot is not None else None,
             )
@@ -356,6 +358,7 @@ class OneBotWsServer:
             async for raw in ws:
                 await self.handle_raw(
                     raw, recovery_transport_verified=recovery_verified and recovery_epoch is not None,
+                    qq_event_verified=recovery_verified,
                     recovery_connection_epoch=recovery_epoch,
                     _pilot=pilot,
                     _observation=(recovery_peer.observation

@@ -41,6 +41,15 @@ from ling.capabilities.tools import (
     MEDIA_WATCH_VIDEO_TOOL_ID,
 )
 from ling.capabilities.web_search import WEB_SEARCH_TOOL_ID
+from ling.models.tool_wire import (
+    ToolEndpointRejected,
+    check_tools_error,
+    explicit_tool_error,
+    safe_error_object,
+    wire_attempt,
+    wire_finished,
+    wire_state,
+)
 from ling.ports.model import (
     ModelChunk,
     ModelChunkKind,
@@ -91,18 +100,12 @@ class OpenAICompatibleProvider(ModelUsageTracker):
         kind: ProviderKind = ProviderKind.openai_compatible,
         timeout_seconds: float = 60.0,
         secret_hint: Callable[[str], str] | None = None,
-        # 本适配器**做到**了什么。由装配方（`ProviderRegistry`）显式声明，
-        # 而不是由 kind 推断：`openai_compatible` 只说明端点说
-        # ``/chat/completions``，不说明它认 ``tools``。
-        #
-        # 编排层用 HTTP 打实时端点前也读它（`NativeToolsSupport`）：
-        # 声明为假时，这一轮的工具就该标成"不可用"，而不是发出 ``tools``
-        # 然后让模型从来不调（那是最难查的那种静默降级）。
+        # Legacy constructor argument for embedders; adapter codec support is independent of upstream acceptance.
         native_tools: bool = False,
     ) -> None:
         self.provider_id = provider_id
         self.kind = kind
-        self.supports_native_tools = bool(native_tools)
+        self.supports_native_tools = True  # legacy setting described the endpoint, not user authorization
         self._base_url = base_url.rstrip("/")
         self._api_key = api_key
         self._timeout = timeout_seconds
@@ -166,11 +169,13 @@ class OpenAICompatibleProvider(ModelUsageTracker):
         # 参数到 ``finish_reason`` 才拼完。放在 try 里、每行过一遍，
         # 是因为同一个响应可能先给几个 index 的开头再交错给参数。
         assembler = _ToolCallAssembler()
+        wire = wire_attempt(self.provider_id, request, payload, endpoint=url)
         try:
             async with (
                 httpx.AsyncClient(timeout=self._timeout) as client,
                 client.stream("POST", url, headers=self._headers(), json=payload) as response,
             ):
+                    wire_state(wire, "response" if response.status_code < 400 else "http_error", response.status_code)
                     if response.status_code in {401, 403}:
                         raise ModelError(
                             ModelErrorKind.auth,
@@ -188,16 +193,9 @@ class OpenAICompatibleProvider(ModelUsageTracker):
                         if response.status_code < 500 and response.status_code != 408:
                             # Read at most a bounded error prefix for known codes. Arbitrary error
                             # bodies can contain credentials and must not be repeated in exceptions.
-                            raw = b""
-                            async for prefix in response.aiter_bytes(chunk_size=16_384):
-                                raw = prefix
-                                break
-                            try:
-                                parsed_error = json.loads(raw)
-                            except (ValueError, UnicodeError):
-                                parsed_error = None
-                            if isinstance(parsed_error, dict):
-                                _raise_known_api_error(parsed_error.get("error"))
+                            error_data = await safe_error_object(response)
+                            _raise_known_api_error(error_data)
+                            check_tools_error(wire,request,error_data,response.status_code)
                         if request.has_media:
                             raise media_request_error(response.status_code)
                         raise ModelError(
@@ -218,7 +216,11 @@ class OpenAICompatibleProvider(ModelUsageTracker):
                         except json.JSONDecodeError:
                             continue
                         if parsed.get("error") is not None:
+                            wire_state(wire, "stream_error")
                             _raise_known_api_error(parsed["error"])
+                            if request.tools and explicit_tool_error(parsed["error"]):
+                                wire_state(wire, "upstream_rejected")
+                                raise ToolEndpointRejected()
                             if request.has_media:
                                 raise media_request_error()
                             raise ModelError(ModelErrorKind.error, "供应商在响应流中返回错误")
@@ -245,20 +247,25 @@ class OpenAICompatibleProvider(ModelUsageTracker):
                                 yield ModelChunk(delta=content)
                             finish = choice.get("finish_reason")
                             if finish:
+                                if assembler.has_open and finish != "tool_calls":
+                                    raise ModelError(ModelErrorKind.error, "工具调用未正常闭合", retriable=False)
                                 # 收尾：把每个 index 的完整调用一次性交出去
                                 # （OpenAI 在 ``finish_reason`` 之后不会再发
                                 # 这个 index 的分片）。``tool_calls`` 这个结束
                                 # 原因本身不携带结果，所以不在这里变成文本。
+                                wire_finished(wire,assembler.has_open)
                                 for event in assembler.finalize():
                                     yield event
                                 yield ModelChunk(done=True, finish_reason=str(finish))
+                    if assembler.has_open:
+                        raise ModelError(ModelErrorKind.error, "工具流在调用完成前断开", retriable=False)
         except httpx.TimeoutException as exc:
             raise ModelError(
                 ModelErrorKind.timeout, f"供应商 {self.provider_id} 响应超时", retriable=True
             ) from exc
         except httpx.HTTPError as exc:
             raise ModelError(
-                ModelErrorKind.unavailable, f"无法连接供应商 {self.provider_id}: {exc}", retriable=True
+                ModelErrorKind.unavailable, f"无法连接供应商 {self.provider_id}（{type(exc).__name__}）", retriable=True
             ) from exc
 
     async def probe(self) -> ProbeResult:
@@ -385,6 +392,10 @@ class _ToolCallAssembler:
                         )
                     )
         return out
+
+    @property
+    def has_open(self) -> bool:
+        return bool(self._entries)
 
     def finalize(self) -> list[ModelChunk]:
         """流结束时为每个 index 产出一次"参数已齐全"（幂等，可重复调用）。"""

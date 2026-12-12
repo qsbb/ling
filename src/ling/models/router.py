@@ -13,16 +13,16 @@ import contextlib
 import logging
 import time
 from collections.abc import AsyncIterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 from ling.models.quota import TokenQuotaStore, estimate_tokens_for
 from ling.models.registry import ProviderRegistry, UnknownProviderError
+from ling.models.tool_wire import ToolEndpointRejected, ToolOptionRejected
 from ling.ports.config import EffectiveConfig, ProfileBinding, ProviderConfig
 from ling.ports.model import (
     ChatMessageIn,
     ModelChunk,
-    ModelChunkKind,
     ModelError,
     ModelErrorKind,
     ModelNotFoundError,
@@ -158,19 +158,7 @@ class ModelRouter:
         return binding, resolved.reason
 
     def native_tools_support(self, config: EffectiveConfig, profile: str) -> bool:
-        """这一轮**这个具体适配器**声明支持工具吗？
-
-        编排层用它做能力闸的最后一步（前一步是 kind 的协议能力）。
-
-        为什么必须问到**实例**：`openai_compatible` 是"说 /chat/completions
-        的端点"的集合，里面有真支持工具的，也有把 ``tools`` 字段丢掉、仍返回
-        200 的。只按 kind 判，失败方式是"模型从来不调工具"——不报错、不降级、
-        只是永远不用，而日志里一句相关的都没有。
-
-        解析不到（没有可用模型 / provider 配置缺失）时返回 ``False``：
-        这一轮本来就会在 ``stream()`` 上以明确的 ``ModelError`` 失败，
-        这里没必要再造一个不同的错误。
-        """
+        """Can the selected Ling adapter encode this protocol? Not an assertion about the server."""
         try:
             binding, _reason = self._resolved_binding(config, profile)
         except ModelError:
@@ -183,6 +171,18 @@ class ModelRouter:
         except (UnknownProviderError, ModelError):
             return False
         return provider_native_tools_support(provider)
+
+    def fallback_encodes_tools(self, config: EffectiveConfig, profile: str) -> bool:
+        try:
+            binding,_ = self._resolved_binding(config,profile)
+            fallback=self._binding_for(config,binding,fallback=True)
+            if not fallback:
+                return False
+            pcfg=config.providers.get(fallback.provider_id)
+            return bool(pcfg and pcfg.enabled and (config.test_mode or pcfg.kind!=ProviderKind.fake.value)
+                        and provider_native_tools_support(self._provider(config,fallback)))
+        except (UnknownProviderError,ModelError):
+            return False
 
     def resolve(self, config: EffectiveConfig, profile: str) -> tuple[ModelTarget, ProfileBinding]:
         binding, _reason = self._resolved_binding(config, profile)
@@ -303,6 +303,7 @@ class ModelRouter:
         tools: Sequence[ToolDefinition] = (),
         tool_choice: str | None = None,
         parallel_tool_calls: bool | None = None,
+        pinned_target: ModelTarget | None = None,
     ) -> AsyncIterator[tuple[ModelChunk, StreamOutcome]]:
         """产出 ``(chunk, outcome)``；outcome 在最后一帧包含完整文本与目标。
 
@@ -319,7 +320,13 @@ class ModelRouter:
         binding, _reason = self._resolved_binding(config, profile)
 
         candidates = [binding]
-        if allow_fallback:
+        if pinned_target is not None:
+            fallback = self._binding_for(config,binding,fallback=True)
+            matches = [b for b in (binding,fallback) if b and b.provider_id==pinned_target.provider_id and b.model_id==pinned_target.model_id]
+            if not matches or pinned_target.config_revision!=config.revision or pinned_target.profile!=profile:
+                raise ModelError(ModelErrorKind.unsupported,"模型回执不属于原调用目标")
+            candidates=matches[:1]
+        elif allow_fallback and not any(m.is_tool_result() or m.tool_calls for m in messages):
             fb = self._binding_for(config, binding, fallback=True)
             if fb is not None:
                 # 回退候选同样要过"不得用 fake 冒充真实模型"的硬门
@@ -343,7 +350,7 @@ class ModelRouter:
                 model_id=candidate.model_id,
                 profile=profile,
                 config_revision=config.revision,
-                fallback_used=index > 0,
+                fallback_used=index > 0 or bool(pinned_target and pinned_target.fallback_used),
             )
             health_key = f"{candidate.provider_id}/{candidate.model_id}"
             health = self._health.setdefault(health_key, HealthRecord())
@@ -355,7 +362,11 @@ class ModelRouter:
                 )
                 continue
 
-            provider = self._provider(config, candidate)
+            try:
+                provider=self._provider(config,candidate)
+            except ModelError as exc:
+                last_error=exc
+                continue
             # 超时与输出上限属于**供应商**（"这家怎么连"），不属于职责。
             # 拿不到供应商配置时退回 ModelRequest 的默认值：那种情况本身
             # 会在 `_provider` 里报错，不该在这里再造一个静默分支。
@@ -367,9 +378,9 @@ class ModelRouter:
                 # 用户以为"她今天不想说话"。
                 last_error = quota_block
                 continue
-            # 回退供应商也要过能力门。已有工具回灌时，普通文本端点无法消费它。
-            candidate_supports_tools = not tools or provider_native_tools_support(provider)
-            if not candidate_supports_tools and any(message.is_tool_result() for message in messages):
+            if tools and not provider_native_tools_support(provider):
+                # Never let a plain-text fallback masquerade as a tool-capable generation.
+                last_error = ModelError(ModelErrorKind.unsupported, "该候选适配器没有工具协议编码", retriable=False)
                 continue
             request = ModelRequest(
                 model_id=candidate.model_id,
@@ -381,16 +392,14 @@ class ModelRouter:
                 config_revision=config.revision,
                 trace_id=trace_id,
                 timeout_seconds=pcfg.timeout_seconds if pcfg is not None else 60.0,
-                tools=tuple(tools) if candidate_supports_tools else (),
-                tool_choice=tool_choice if candidate_supports_tools else None,
-                parallel_tool_calls=parallel_tool_calls if candidate_supports_tools else None,
+                tools=tuple(tools),
+                tool_choice=tool_choice,
+                parallel_tool_calls=parallel_tool_calls,
             )
             outcome = StreamOutcome(target=target, fallback_used=index > 0)
             started = time.monotonic()
             try:
-                async for chunk in self._timed_stream(provider, request):
-                    if not candidate_supports_tools and chunk.kind is ModelChunkKind.tool_call:
-                        continue
+                async for chunk in self._compatible_stream(provider, request):
                     if chunk.delta:
                         if not outcome.delivered_any:
                             outcome.ttft_ms = (time.monotonic() - started) * 1000
@@ -427,10 +436,10 @@ class ModelRouter:
                     exc.kind is ModelErrorKind.unsupported
                     or (exc.kind is ModelErrorKind.error and exc.http_status in {400, 413, 415, 422})
                 )
-                if not media_rejection:
+                if not media_rejection and not isinstance(exc, ToolEndpointRejected):
                     health.consecutive_failures += 1
                 health.last_error = exc.message
-                if not media_rejection and health.consecutive_failures >= self.BREAKER_THRESHOLD:
+                if not media_rejection and not isinstance(exc, ToolEndpointRejected) and health.consecutive_failures >= self.BREAKER_THRESHOLD:
                     health.opened_until = time.monotonic() + self.BREAKER_COOLDOWN_SECONDS
                     logger.warning(
                         "%s 连续失败 %d 次，熔断 %s 秒：这期间不再尝试它",
@@ -470,7 +479,7 @@ class ModelRouter:
                     raise
                 continue
             except Exception as exc:  # noqa: BLE001 - provider 边界统一归类
-                wrapped = ModelError(ModelErrorKind.error, f"provider 异常: {exc}", retriable=True)
+                wrapped = ModelError(ModelErrorKind.error, f"provider 异常: {type(exc).__name__}", retriable=True)
                 health.consecutive_failures += 1
                 health.last_error = wrapped.message
                 if health.consecutive_failures >= self.BREAKER_THRESHOLD:
@@ -486,7 +495,7 @@ class ModelRouter:
                     target.provider_id,
                     target.model_id,
                     profile,
-                    str(exc)[:200],
+                    type(exc).__name__,
                 )
                 last_error = wrapped
                 outcome.error = wrapped
@@ -503,6 +512,25 @@ class ModelRouter:
         raise last_error or ModelError(
             ModelErrorKind.unavailable, "没有可用的模型候选", retriable=True
         )
+
+    async def _compatible_stream(self, provider: ModelProvider, request: ModelRequest) -> AsyncIterator[ModelChunk]:
+        """One narrowly attributed optional-field retry, same endpoint/authorized tool contract."""
+        exposed = False
+        try:
+            async for chunk in self._timed_stream(provider,request):
+                exposed |= bool(chunk.delta or chunk.is_tool_event() or chunk.done)
+                yield chunk
+        except ToolOptionRejected as exc:
+            if exposed or any(m.tool_calls or m.is_tool_result() for m in request.messages):
+                raise
+            if exc.parameter == "tool_choice" and request.tool_choice == "auto":
+                retry = replace(request,tool_choice=None)
+            elif exc.parameter == "parallel_tool_calls" and request.parallel_tool_calls is not None:
+                retry = replace(request,parallel_tool_calls=None)
+            else:
+                raise
+            async for chunk in self._timed_stream(provider,retry):
+                yield chunk
 
     @staticmethod
     async def _timed_stream(

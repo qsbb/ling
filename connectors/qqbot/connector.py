@@ -75,6 +75,7 @@ from .message import (
     window_ref_for,
 )
 from .settings import QQBotConfig
+from .surfaces import NATIVE, guild_message, target
 
 logger = logging.getLogger("ling.connectors.qqbot")
 
@@ -129,6 +130,8 @@ class QQBotConnector(ChannelConnector):
         # 窗口 → 被动回复窗口。**只在进程内存里**：多副本部署时，
         # 若回复由另一个副本发出，本副本没有窗口，会退化成"需要主动推送权限"
         # 并如实拒绝（见 settings 与 docs 的限制说明）。
+        self._official_binding: Any = None
+        self._event_native: OrderedDict[str, str] = OrderedDict()
         self._passive: dict[str, _PassiveWindow] = {}
         self._recent_windows: OrderedDict[tuple[str, str], None] = OrderedDict()
         self._own_group_sends: OrderedDict[tuple[str, str], float] = OrderedDict()
@@ -222,6 +225,26 @@ class QQBotConnector(ChannelConnector):
 
     async def send(self, message: OutboundMessage) -> DeliveryReceipt:
         """发送一条消息。**没有窗口又没主动权限时必须失败，不能假装送达。**"""
+        authority = target(message.window_ref, self.instance_id)
+        if authority.surface.startswith("guild_"):
+            if authority.surface not in self.config.official_scopes:
+                raise ChannelError(ChannelErrorKind.unsupported, "本实例未开通对应频道产品")
+            if message.media_refs or message.attachments or not 0 < len(message.text.strip()) <= self.config.max_text_length:
+                raise ChannelError(ChannelErrorKind.unsupported, "频道回复仅支持有效纯文本")
+            passive = self._take_passive(message.window_ref, message.reply_to)
+            if not passive:
+                raise ChannelError(ChannelErrorKind.rejected, "缺少本频道或频道私信的有效原消息")
+            result = await self._post(authority.path + "/messages", {"content": message.text, "msg_id": passive[0]})
+            mid = result.get("id") if isinstance(result, dict) else None
+            if not isinstance(mid, str) or not NATIVE.fullmatch(mid):
+                raise ChannelError(ChannelErrorKind.uncertain, "频道消息缺少原生回执")
+            if authority.surface == "guild_dm" and "guild_recall" in self.config.official_scopes:
+                self._own_group_sends[(message.window_ref,mid)] = time.monotonic()
+                while len(self._own_group_sends) > _RECALL_HISTORY:
+                    self._own_group_sends.popitem(last=False)
+            return DeliveryReceipt(receipt_id=new_id("rcpt"), operation_id=message.operation_id, channel=self.connector_id,
+                                   state=DeliveryState.delivered, platform_message_id=mid, observed_at=datetime.now(UTC),
+                                   detail="QQ 频道消息已受理")
         is_group, target_id = target_from_window(message.window_ref)
         if not message.window_ref.startswith(self.instance_id + ":") or not re.fullmatch(
             r"[A-Za-z0-9_-]{1,128}", target_id
@@ -232,7 +255,7 @@ class QQBotConnector(ChannelConnector):
         has_media = bool(message.media_refs or message.attachments)
         if has_media and not self._config.supports_media:
             raise ChannelError(ChannelErrorKind.unsupported, "此 QQ 实例未启用富媒体")
-        upload = upload_body(message) if has_media else None
+        upload = upload_body(message, self.config.official_scopes) if has_media else None
         if not upload and not message.text.strip():
             raise ChannelError(ChannelErrorKind.rejected, "消息正文为空，未发送")
 
@@ -251,6 +274,11 @@ class QQBotConnector(ChannelConnector):
         if upload is not None and message.reply_to and (not known or known.msg_id != message.reply_to):
             raise ChannelError(ChannelErrorKind.rejected, "富媒体被动回复凭据不属于此目标的当前窗口")
         passive = self._take_passive(message.window_ref, message.reply_to)
+        if passive is None and self._config.supports_proactive:
+            from .evidence import push_allowed
+
+            if message.reply_to or not await push_allowed(self, message.window_ref):
+                raise ChannelError(ChannelErrorKind.unauthorized, "没有本受众有效的主动推送许可，或被动锚已过期")
         if passive is None and not self._config.supports_proactive:
             raise ChannelError(
                 ChannelErrorKind.unsupported,
@@ -283,16 +311,16 @@ class QQBotConnector(ChannelConnector):
         platform_message_id = None
         if isinstance(data, dict):
             mid = data.get("id")
-            if mid is not None:
+            if isinstance(mid, (str, int)) and not isinstance(mid, bool) and NATIVE.fullmatch(str(mid)):
                 platform_message_id = str(mid)
         if not platform_message_id:
             # 200 但没有消息 id：平台说受理了但我们拿不到可对账的凭据。
             # 不能记成 delivered——这正是"假装送达"的入口。
             raise ChannelError(
                 ChannelErrorKind.uncertain,
-                f"平台返回 200 但缺少消息 id，投递结果未知: {data!r}"[:300],
+                "平台返回 200 但缺少有效消息 id，投递结果未知",
             )
-        if is_group and self._config.own_group_recall and _QQ_SEGMENT.fullmatch(platform_message_id):
+        if ((is_group and self._config.own_group_recall) or (not is_group and "c2c_recall" in self.config.official_scopes)) and NATIVE.fullmatch(platform_message_id):
             key = (message.window_ref, platform_message_id)
             # Never renew or reopen eligibility if a platform id is ever repeated.
             self._own_group_sends.setdefault(key, sent_after)
@@ -328,7 +356,7 @@ class QQBotConnector(ChannelConnector):
         return await self._request_with_retry("GET", path, None, allow_retry=True)
 
     async def _request_with_retry(
-        self, method: str, path: str, body: dict | None, *, allow_retry: bool
+        self, method: str, path: str, body: dict | None, *, allow_retry: bool, with_status: bool = False
     ) -> object:
         token = await self.access_token()
         url = f"{self._config.base_url}{path}"
@@ -340,7 +368,7 @@ class QQBotConnector(ChannelConnector):
             }
             if body is not None:
                 headers["Content-Type"] = "application/json"
-            response = await client.request(method, url, json=body, headers=headers)
+            response = await client.request(method, url, json=body, headers=headers, follow_redirects=False)
         except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
             # 连接都没建立 → 确定没送到，可以重试
             raise ChannelError(
@@ -364,7 +392,7 @@ class QQBotConnector(ChannelConnector):
             logger.warning("QQ API 返回 401，强制刷新 token 后重试一次: %s", path)
             self._token = None
             self._token_expires_at = 0.0
-            return await self._request_with_retry(method, path, body, allow_retry=False)
+            return await self._request_with_retry(method, path, body, allow_retry=False, with_status=with_status)
         if response.status_code == 401:
             self.last_error = "unauthorized"
             raise ChannelError(
@@ -388,13 +416,17 @@ class QQBotConnector(ChannelConnector):
                 ChannelErrorKind.uncertain,
                 f"QQ 服务端 {response.status_code}，投递结果未知: {_body_snippet(response)}",
             )
+        if 300 <= response.status_code < 400:
+            raise ChannelError(ChannelErrorKind.uncertain, "QQ 接口重定向，未取得目标回执")
         if response.status_code >= 400:
             raise ChannelError(
                 ChannelErrorKind.rejected,
                 f"QQ 拒绝发送 HTTP {response.status_code}: {_body_snippet(response)}",
             )
+        if response.status_code not in (200, 201, 204):
+            raise ChannelError(ChannelErrorKind.uncertain, "QQ 尚未给出该操作的确定回执")
         if not response.content:
-            return {}
+            return (response.status_code,{}) if with_status else {}
         try:
             data = response.json()
         except ValueError as exc:
@@ -410,10 +442,9 @@ class QQBotConnector(ChannelConnector):
             if err_code not in (None, 0, "0"):
                 raise ChannelError(
                     ChannelErrorKind.rejected,
-                    f"QQ 接口返回错误 err_code={err_code}: "
-                    f"{str(data.get('message') or '')[:200]}",
+                    f"QQ 接口返回业务错误: {_body_snippet(response)}",
                 )
-        return data
+        return (response.status_code,data) if with_status else data
 
     # ---------------------------------------------------- 被动回复窗口
 
@@ -470,9 +501,7 @@ class QQBotConnector(ChannelConnector):
                 is_group=window.is_group,
             )
             return msg_id, seq
-        # 窗口不是这条消息开的（显式 reply_to 指到别处）：仍然允许一次回复，
-        # seq=1；平台才是最终裁判，我们不替它编造配额。
-        return msg_id, 1
+        raise ChannelError(ChannelErrorKind.rejected, "回复锚不属于本目标的当前窗口")
 
     def _remember_passive(
         self, window_ref: str, msg_id: str, *, is_group: bool
@@ -540,6 +569,16 @@ class QQBotConnector(ChannelConnector):
         **身份不在这里解析**：``account_ref`` 只是渠道侧 openid，
         服务器再按 (instance, openid) 查绑定表。
         """
+        guild = guild_message(payload, self.config.official_scopes, self.instance_id)
+        if guild:
+            guild_ref, author, mid = guild
+            data = payload["d"]
+            self._remember_passive(guild_ref, mid, is_group=payload["t"] != "DIRECT_MESSAGE_CREATE")
+            return InteractionEnvelope(connector_instance=self.instance_id, external_event_id=self._event_key(mid, guild_ref),
+                receiver_account_ref=self.configured_account_id, account_ref=author, window_ref=guild_ref,
+                received_at=datetime.now(UTC), modality=Modality.text,
+                parts=[InputPart(modality=Modality.text, text=str(data.get("content") or ""))],
+                mentions_actor=payload["t"] == "AT_MESSAGE_CREATE")
         parsed = parse_inbound_event(
             payload, accept_full_group=self._config.accept_full_group and self._config.supports_group
         )
@@ -588,7 +627,7 @@ class QQBotConnector(ChannelConnector):
             connector_instance=self.instance_id,
             # 去重键：消息 id 在同一机器人下唯一；带上 app_id 让多机器人共库时
             # 也不会互相覆盖。
-            external_event_id=f"{self._config.app_id}:{parsed.message_id}",
+            external_event_id=self._event_key(parsed.message_id),
             receiver_account_ref=self.configured_account_id or None,
             account_ref=parsed.account_ref,
             sender_name=parsed.display_name,
@@ -600,6 +639,24 @@ class QQBotConnector(ChannelConnector):
             media_refs=media_refs,
             mentions_actor=parsed.mentions_actor,
         )
+
+    def _event_key(self, mid: str, guild_ref: str | None = None) -> str:
+        key = f"{self.configured_account_id}:{guild_ref}:{mid}" if guild_ref else f"{self.configured_account_id}:{mid}"
+        if len(key)>128:
+            key="qoe_" + hashlib.sha256(key.encode()).hexdigest()
+            self._event_native[key]=mid
+            if len(self._event_native)>8192:
+                self._event_native.popitem(last=False)
+        return key
+
+    def platform_message_id_for_event(self, event_id: str) -> str | None:
+        if event_id.startswith("qoe_"):
+            return self._event_native.get(event_id)
+        prefix = self.configured_account_id + ":"
+        if not event_id.startswith(prefix):
+            return None
+        mid = event_id.rsplit(":", 1)[-1]
+        return mid if NATIVE.fullmatch(mid) else None
 
     @property
     def configured_account_id(self) -> str:
@@ -701,16 +758,17 @@ class QQBotConnector(ChannelConnector):
         def result(state: OutboundRecallState, detail: str) -> RecallReceipt:
             return RecallReceipt(
                 receipt_id=new_id("rcpt"), channel=self.connector_id, state=state,
-                platform_message_id=mid if _QQ_SEGMENT.fullmatch(mid) else None,
+                platform_message_id=mid if NATIVE.fullmatch(mid) else None,
                 observed_at=datetime.now(UTC), detail=detail,
             )
 
-        if not (self._config.own_group_recall and self._config.supports_group and request.is_group):
+        if not ((self._config.own_group_recall and self._config.supports_group and request.is_group) or
+                (not request.is_group and "c2c_recall" in self.config.official_scopes)):
             return result(OutboundRecallState.unsupported, "未启用官方 QQ 群聊自发消息撤回，不支持撤回其他消息")
         schedule = request.window_ref.split(":")
         if (
-            len(schedule) != 3 or schedule[0] != self.instance_id or schedule[1] != "group"
-            or not _QQ_SEGMENT.fullmatch(schedule[2]) or not _QQ_SEGMENT.fullmatch(mid)
+            len(schedule) != 3 or schedule[0] != self.instance_id or schedule[1] != ("group" if request.is_group else "private")
+            or not _QQ_SEGMENT.fullmatch(schedule[2]) or not NATIVE.fullmatch(mid)
         ):
             return result(OutboundRecallState.unsupported, "撤回必须使用本实例有效的群会话和平台消息 ID")
         key = (request.window_ref, mid)
@@ -733,7 +791,7 @@ class QQBotConnector(ChannelConnector):
             return result(OutboundRecallState.uncertain, "该回执已有撤回请求，不会重发")
         # Mark as consumed before the first network await. Unknown results must never be retried blindly.
         self._own_group_sends[key] = float("-inf")
-        path = send_path(is_group=True, target_id=schedule[2]) + "/" + mid
+        path = send_path(is_group=request.is_group, target_id=schedule[2]) + "/" + mid
         client, owns = self._client()
         try:
             response = await client.delete(
@@ -784,7 +842,7 @@ class QQBotConnector(ChannelConnector):
             supports_poke=False,
             supports_media=self._config.supports_media and self._config.configured,
             supported_media=(
-                [Modality.image, Modality.audio] if self._config.supports_media and self._config.configured else []
+                [Modality.image, Modality.audio] + ([Modality.video] if "rich_video" in self.config.official_scopes else []) if self._config.supports_media and self._config.configured else []
             ),
             max_text_length=self._config.max_text_length,
             receipt_reliability="best_effort",
@@ -905,7 +963,9 @@ def _as_int(value: object, *, default: int) -> int:
 def _body_snippet(response: httpx.Response, limit: int = 200) -> str:
     """错误体摘要。用摘要而不是全量：错误体可能很长，也可能含不该进日志的字段。"""
     try:
-        return response.text[:limit]
+        data = response.json()
+        code = (data.get("err_code") or data.get("code")) if isinstance(data, dict) else None
+        return ("code="+str(code)) if code is not None and str(code).isdigit() and len(str(code))<=12 else f"<{response.status_code}>"
     except Exception:  # noqa: BLE001 - 读不到正文不该掩盖原始错误
         return f"<{response.status_code}>"
 

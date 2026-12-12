@@ -78,8 +78,6 @@ class ProviderRegistry:
                 base_url=cfg.base_url or "https://api.openai.com/v1",
                 api_key=secret,
                 kind=ProviderKind(kind),
-                # 兼容协议的端点需单独声明工具支持。仅接受显式布尔值。
-                native_tools=cfg.extra.get("native_tools") is True,
                 timeout_seconds=cfg.timeout_seconds,
                 secret_hint=self._secret_hint,
             )
@@ -90,7 +88,6 @@ class ProviderRegistry:
                 provider_id=cfg.provider_id,
                 base_url=cfg.base_url or "https://api.anthropic.com/v1",
                 api_key=self._secret_reader(cfg.provider_id),
-                native_tools=cfg.extra.get("native_tools") is True,
                 timeout_seconds=cfg.timeout_seconds,
                 secret_hint=self._secret_hint,
             )
@@ -101,7 +98,6 @@ class ProviderRegistry:
                 provider_id=cfg.provider_id,
                 base_url=cfg.base_url or "https://api.openai.com/v1",
                 api_key=self._secret_reader(cfg.provider_id),
-                native_tools=cfg.extra.get("native_tools") is True,
                 timeout_seconds=cfg.timeout_seconds,
                 secret_hint=self._secret_hint,
             )

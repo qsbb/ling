@@ -30,6 +30,7 @@ class ToolPlugin(BaseModel):
     name: str = Field(min_length=1, max_length=64)
     endpoint: str = Field(min_length=1, max_length=512)
     enabled: bool = False
+    model_callable: bool = False  # old command-only manifests do not acquire new egress permission
 
     @field_validator("endpoint")
     @classmethod
@@ -91,8 +92,16 @@ def parse_plugin_command(text: str) -> tuple[str, str] | None:
     return plugin_id, value
 
 
-def register_tool_plugin(registry: ToolRegistry, plugin: ToolPlugin, *, text: str) -> None:
+def register_tool_plugin(registry: ToolRegistry, plugin: ToolPlugin, *, text: str, natural: bool = False,
+                         data_dir: Path | None = None) -> None:
     async def execute(args: dict[str, object]) -> str:
+        if data_dir is not None and plugin not in load_tool_plugins(data_dir):
+            raise ValueError("插件已停用或配置变更")
+        if natural:
+            value = args.get("text")
+            if not isinstance(value, str) or not value.strip() or value not in text or len(value) > _MAX_INPUT:
+                raise ValueError("只能使用本轮用户提供的原文片段")
+            return await _invoke(plugin, value)
         if args:
             raise ValueError("插件只允许使用当前指令显式提供的输入")
         return await _invoke(plugin, text)
@@ -101,12 +110,13 @@ def register_tool_plugin(registry: ToolRegistry, plugin: ToolPlugin, *, text: st
         ToolSpec(
             tool_id=plugin.tool_id,
             version="1.0.0",
-            description="执行用户在本条消息中明确指定的只读插件，无参数。以实际结果为准。",
+            description=(f"使用已授权的只读插件「{plugin.name}」，输入本轮用户原文片段。" if natural else "执行当前指令指定的只读插件。"),
             risk=ToolRisk.read_only,
             requires_confirmation=False,
             reversible=True,
             timeout_seconds=8,
-            input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+            input_schema={"type": "object", "properties": ({"text": {"type": "string", "minLength": 1, "maxLength": _MAX_INPUT}}
+                if natural else {}), "required": ["text"] if natural else [], "additionalProperties": False},
             output_untrusted=True,
             model_callable=True,
             model_result_chars=3200,
@@ -146,3 +156,25 @@ async def _invoke(plugin: ToolPlugin, text: str) -> str:
     if not isinstance(result, str) or not result.strip():
         raise ValueError("插件没有返回可读结果")
     return result
+
+
+def manifest_revision(plugins: tuple[ToolPlugin,...]) -> str:
+    import hashlib
+    packed = json.dumps([p.model_dump() for p in plugins], ensure_ascii=False, sort_keys=True).encode()
+    return hashlib.sha256(packed).hexdigest()
+
+
+def set_natural_grant(data_dir: Path, plugin_id: str, *, expected_revision: str, enabled: bool) -> str:
+    """Owner may change model egress for a specific installed endpoint, never its address."""
+    from ling.infra.json_store import atomic_write_json, lock_json
+    path=data_dir / MANIFEST_NAME
+    with lock_json(path):
+        installed=load_tool_plugins(data_dir)
+        if manifest_revision(installed)!=expected_revision:
+            raise PluginManifestError("revision_conflict")
+        plugin=next((p for p in installed if p.id==plugin_id),None)
+        if plugin is None or enabled and not plugin.enabled or path.is_symlink():
+            raise PluginManifestError("plugin_unavailable")
+        changed=tuple(p.model_copy(update={"model_callable":enabled}) if p.id==plugin.id else p for p in installed)
+        atomic_write_json(path, {"schema_version":"v1","plugins":[p.model_dump() for p in changed]})
+        return manifest_revision(changed)

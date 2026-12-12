@@ -12,6 +12,7 @@ def import_all_models() -> None:
         models,
         private_practice,
         proactive_quota,
+        qq_references,
         role_inheritance,
         sticker_candidates,
         worldbook_scope,

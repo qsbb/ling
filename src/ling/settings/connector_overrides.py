@@ -278,6 +278,7 @@ _QQBOT_ATTRS: dict[str, str] = {
     "LING_QQBOT_SUPPORTS_GROUP": "supports_group",
     "LING_QQBOT_ACCEPT_FULL_GROUP": "accept_full_group",
     "LING_QQBOT_OWN_GROUP_RECALL": "own_group_recall",
+    "LING_QQBOT_OFFICIAL_SCOPES": "official_scopes",
 }
 
 
@@ -597,6 +598,7 @@ def build_qqbot_config_from(values: dict[str, Any]):  # noqa: ANN201
         supports_group=flag("LING_QQBOT_SUPPORTS_GROUP"),
         accept_full_group=flag("LING_QQBOT_ACCEPT_FULL_GROUP"),
         own_group_recall=flag("LING_QQBOT_OWN_GROUP_RECALL"),
+        official_scopes=frozenset(cf.normalize_list(values.get("LING_QQBOT_OFFICIAL_SCOPES"))),
     )
 
 

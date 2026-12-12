@@ -347,12 +347,12 @@ async def test_anthropic_roundtrip_groups_results_in_adjacent_user_message(monke
 @pytest.mark.parametrize(
     "opt_in,with_tools", [(None, True), (False, True), ("true", True), (1, True), (True, False)]
 )
-async def test_native_tools_require_opt_in_and_definitions(
+async def test_authorized_definitions_ignore_legacy_supplier_flag(
     monkeypatch, kind, opt_in, with_tools
 ) -> None:
     requests = _stub(monkeypatch, _final_text(kind))
     provider = _provider(kind, {} if opt_in is None else {"native_tools": opt_in})
-    assert provider_native_tools_support(provider) is (opt_in is True)
+    assert provider_native_tools_support(provider) is True
     chunks = [
         c
         async for c in provider.stream(
@@ -366,9 +366,11 @@ async def test_native_tools_require_opt_in_and_definitions(
     ]
     assert "".join(c.delta for c in chunks) == "Done"
     assert not any(c.is_tool_event() for c in chunks)
-    assert not (
-        {"tools", "tool_choice", "parallel_tool_calls", "include", "store"} & requests[0][1].keys()
-    )
+    if with_tools:
+        assert requests[0][1]["tools"]
+        assert len(requests[0][1]["tools"]) == len(TOOLS)
+    else:
+        assert "tools" not in requests[0][1] and "tool_choice" not in requests[0][1]
 
 
 @pytest.mark.asyncio
@@ -439,9 +441,8 @@ async def test_replay_cannot_cross_model_targets_or_pair_with_wrong_result(
         ChatMessageIn("tool", RESULT_A, provider_call_id=calls[0].provider_call_id),
         ChatMessageIn("tool", RESULT_B, provider_call_id=calls[1].provider_call_id),
     ]
-    disabled = _provider(kind, {"native_tools": False})
-    with pytest.raises(ModelError, match="未启用"):
-        _ = [c async for c in disabled.stream(replace(REQUEST, messages=turns))]
+    # Legacy false is not evidence of a protocol rejection; malformed/cross-target history still fails closed.
+    provider = _provider(kind, {"native_tools": False})
     with pytest.raises(ModelError, match="不能跨模型目标"):
         _ = [c async for c in provider.stream(replace(REQUEST, messages=turns, model_id="another"))]
     turns[-1] = replace(turns[-1], provider_call_id="wrong_id")

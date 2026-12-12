@@ -109,7 +109,10 @@ def _sse(event: str, data: dict) -> bytes:
 def _coordinator(
     request: Request, settings: SettingsDep, router_: RouterDep, *, persona_id: str | None = None
 ) -> TurnCoordinator:
+    from ling.kernel.channel_actions import app_resolver
+
     return TurnCoordinator(
+        capability_resolver=app_resolver(request.app),
         router=router_,
         settings=settings,
         actor_id=settings.actor_id,

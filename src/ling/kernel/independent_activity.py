@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 from collections.abc import Callable
 from datetime import datetime, timedelta
@@ -27,14 +29,18 @@ from ling.infra.models import (
     Window,
 )
 from ling.infra.security import SecretBox
+from ling.kernel import action_choice
 from ling.kernel import activity_continuity as continuity
 from ling.kernel.activity_focus import own_clues
-from ling.kernel.behavior import request_behavior
+from ling.kernel.behavior import _unique_fields, request_behavior
 from ling.models.router import ModelRouter
+from ling.models.tool_wire import collect_wire
+from ling.ports.model import ChatMessageIn, ModelChunkKind, ModelError, ToolDefinition
 from ling.settings.service import ConfigService
 
 logger = logging.getLogger(__name__)
 
+_QQ_TOOL = object()  # Sentinels cannot be supplied by model-generated JSON.
 CONSIDER = "activity.intent.consider"
 STEP = "activity.intent.step"
 MOTIVE = (
@@ -63,7 +69,7 @@ def action_formats(actions: list[str]) -> str:
 
 
 async def _decision(
-    settings: Settings, router: ModelRouter | None, prompt: str, data: dict
+    settings: Settings, router: ModelRouter | None, prompt: str, data: dict, *, action_tools=(), wire_rows=None
 ) -> dict:
     if router is None:
         return {}
@@ -82,7 +88,84 @@ async def _decision(
             "个人边界": persona.boundaries if persona else [],
             **data,
         }
-    return await request_behavior(router, cfg, prompt=prompt, observation=context)
+    local_choices = (
+        action_choice.definitions(data.get("工具", [])) if cfg.dialogue.tools_enabled else ()
+    )
+    external = (
+        tuple(
+            ToolDefinition(name=x.tool_id, description=x.description, parameters=x.input_schema)
+            for x, _ in action_tools
+        )
+        if cfg.dialogue.tools_enabled
+        else ()
+    )
+    definitions = (*external, *local_choices)
+    if not definitions:
+        return await request_behavior(router, cfg, prompt=prompt, observation=context)
+
+    prompt += " 凡已提供同名工具的动作，必须通过原生工具调用选择一次。其余选择仍用 JSON。"
+    text = ""
+    call = None
+    call_id = None
+    finish = None
+    try:
+        with collect_wire() as wire:
+            async with asyncio.timeout(20):
+                async for chunk, outcome in router.stream(
+                    cfg,
+                    profile="dialogue.fast",
+                    allow_fallback=False,
+                    **action_choice.options(definitions),
+                    messages=[
+                        ChatMessageIn(role="system", content=prompt),
+                        ChatMessageIn(role="user", content=json.dumps(context, ensure_ascii=False)),
+                    ],
+                ):
+                    if finish is not None or outcome.error is not None or outcome.fallback_used:
+                        return {}
+                    if (
+                        chunk.is_tool_event()
+                        or chunk.kind == ModelChunkKind.tool_call
+                        or chunk.provider_call_id is not None
+                    ):
+                        event = chunk.tool_call
+                        key = chunk.provider_call_id or (event.provider_call_id if event else "")
+                        if call is not None or not key.strip() or (call_id and call_id != key):
+                            return {}
+                        call_id = key
+                        if event and event.provider_call_id != key:
+                            return {}
+                        if chunk.tool_call_complete:
+                            if not event or event.name not in {spec.name for spec in definitions}:
+                                return {}
+                            call = event
+                    if chunk.done:
+                        if chunk.finish_reason not in {"stop", "end_turn", "tool_calls"}:
+                            return {}
+                        finish = chunk.finish_reason
+                    elif chunk.finish_reason is not None:
+                        return {}
+                    text += chunk.delta or ""
+                    if len(text) > 4096:
+                        return {}
+        if wire_rows is not None:
+            wire_rows.extend(wire)
+        if finish == "tool_calls":
+            if call is None:
+                return {}
+            if call.name.startswith("activity_"):
+                return action_choice.resolve(call, local_choices) or {}
+            return {"action": _QQ_TOOL, "name": call.name, "args": call.parsed_arguments()}
+        if call_id or not finish:
+            return {}
+        parsed = json.loads(text, object_pairs_hook=_unique_fields)
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("action"), str):
+            return {}
+        if parsed["action"] not in {"finish", "stop", "postpone"}:
+            return {}
+        return parsed
+    except (ValueError, RecursionError, TimeoutError, ModelError):
+        return {}
 
 
 async def offer(session: AsyncSession, *, actor: str, activity_id: str, now: datetime) -> None:
@@ -181,6 +264,7 @@ async def step(
     activity_id: str,
     revision: int,
     clock: Callable[[], datetime],
+    capability_resolver=None,
 ) -> None:
     now = clock()
 
@@ -280,7 +364,13 @@ async def step(
                 context["可分享的公开来源"] = shares
     prompt = CHOOSE + action_formats([*context["工具"], "postpone", "finish", "stop"])
     prompt += f" 现在是 {now.isoformat()}。想在另一时间再继续时选 postpone，not_before 填带时区的未来 ISO 日期时间。"
-    decision = await _decision(settings, router, prompt, context)
+    action_tools = []
+    if window and intent.subject_id and (window.tool_grants or {}).get("tools"):
+        from ling.kernel.channel_actions import project_tools
+        action_tools = await project_tools(settings=settings, source=window, subject=intent.subject_id,
+            origin=f"activity:{activity_id}:{revision}", resolve=capability_resolver)
+    wire: list[dict] = []
+    decision = await _decision(settings, router, prompt, context, **({"action_tools":action_tools, "wire_rows":wire} if action_tools else {}))
     now = clock()
     async with session_scope() as session:
         await desktop.lock_device(session, settings.actor_id)
@@ -294,9 +384,77 @@ async def step(
             await svc.transition(row.id, "running", now=now)
         cp = dict(row.checkpoint)
         if reason := await usable_source(session, row, now):
-            await svc.transition(row.id, "cancelled", checkpoint={**row.checkpoint, "outcome": reason}, now=now)
+            await svc.transition(
+                row.id, "cancelled", checkpoint={**row.checkpoint, "outcome": reason}, now=now
+            )
             return
         action = decision.get("action")
+        if action is _QQ_TOOL and action_tools:
+            chosen = next(
+                (handler for spec, handler in action_tools if spec.tool_id == decision.get("name")),
+                None,
+            )
+            if chosen is None or not isinstance(decision.get("args"), dict):
+                return
+            if cp.get("outcome") == "decision_unavailable":
+                cp.pop("outcome")
+                cp.pop("resume_scheduled", None)
+            result = json.loads(await chosen(decision["args"]))
+            # Checkpoints carry provenance, not private platform data/arguments; speech is a separate intent.
+            observation = {
+                k: result[k]
+                for k in (
+                    "operation_id",
+                    "status",
+                    "summary",
+                    "evidence_type",
+                    "evidence_ref",
+                    "reason",
+                )
+                if k in result
+            }
+            if not observation.get("operation_id"):
+                await svc.transition(row.id, "failed", checkpoint={**cp, "outcome": "tool_denied"}, now=now)
+                return
+            observation["tool"] = result.get("tool_id") or decision["name"]
+            observation["operation_step"] = revision
+            cp.update(
+                step=revision + 1,
+                observation=observation,
+                tool_wire=[{k: v for k, v in r.items() if k != "names"} for r in wire],
+            )
+            await svc.save_checkpoint(row.id, cp)
+            waiting = result.get("status") in {
+                "reserved",
+                "awaiting_confirmation",
+                "unknown",
+                "dispatching",
+                "waiting_human",
+                "submitted",
+            }
+            await svc.observe(
+                row.id,
+                receipt_ref=observation["operation_id"],
+                at=now,
+                focus="QQ 操作",
+                step=str(result.get("status")),
+                last_operation=str(result.get("summary") or result.get("reason") or "尚无回执"),
+                stopping_place="核对原操作的回执",
+                waiting_environment=waiting,
+                resume_point="从原操作编号核对，不重复派发",
+            )
+            if waiting:
+                await svc.transition(row.id, "paused", checkpoint=cp, now=now)
+            else:
+                session.add(
+                    OutboxEvent(
+                        id=f"step_{row.id}_{revision + 1}",
+                        topic=STEP,
+                        available_at=now,
+                        payload={"activity_id": row.id, "step": revision + 1},
+                    )
+                )
+            return
         if not isinstance(action, str):
             action = ""
         if action not in (*context["工具"], "postpone", "finish", "stop"):
@@ -446,12 +604,20 @@ async def step(
                 await svc.transition(row.id, "failed", checkpoint={**cp, "outcome": "syntax_check_failed"}, now=now)
                 return
 
+            if "operation_id" in obs:
+                if obs["status"] not in {"observed", "succeeded"}:
+                    await svc.transition(row.id, "failed", checkpoint={**cp, "outcome": "tool_failed"}, now=now)
+                    return
+                evidence = obs["summary"] or f"QQ 操作回执 {obs['operation_id']}"
+            elif obs.get("tool") == "workshop":
+                evidence = obs["summary"]
+            else:
+                evidence = f"本地资料检索返回 {len(obs['items'])} 条"
             await svc.transition(
                 row.id,
                 "completed",
                 evidence_kind="observed",
-                completion_evidence=(obs["summary"] if obs.get("tool") == "workshop"
-                                     else f"本地资料检索返回 {len(obs['items'])} 条"),
+                completion_evidence=evidence,
                 checkpoint={**cp, "outcome": "finished"},
                 now=now,
             )

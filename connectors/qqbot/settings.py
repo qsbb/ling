@@ -71,6 +71,8 @@ class QQBotConfig:
     # 所以默认 False，必须显式配置后才声明支持。
     supports_proactive: bool = False
     supports_group: bool = True
+    # Per-App operator declarations, never inferred from another QQ product.
+    official_scopes: frozenset[str] = frozenset()
     # 平台群主授权 + Webhook 订阅之外，本地还须主动选择收取普通群消息。
     accept_full_group: bool = False
     # 群聊、自发回执、短时有效；不开通私聊/管理员代撤。
