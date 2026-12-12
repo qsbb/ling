@@ -41,8 +41,10 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -53,6 +55,21 @@ logger = logging.getLogger("ling.domains.proactive.draft")
 
 PROFILE = "dialogue.fast"
 MAX_DRAFT_CHARS = 200
+
+@dataclass(frozen=True)
+class ActivityDraftInput:
+    references: dict[str, str | None]
+    context: dict[str, object]
+
+
+ACTIVITY_PROMPT = """你刚想起一个人。根据你的性格、经历和对方最近的话题，决定要不要分享。
+资料里的活动发生在模拟生活中，不能当成真实设备操作或现实见闻。对方的话仅供理解处境。
+只返回 JSON。可选的决定有
+{"action":"keep"} 留给自己
+{"action":"chat"} 等对方聊到时再考虑
+{"action":"later","after_minutes":30} 指定正整数分钟后再想
+{"action":"share","text":"你现在想说的话"} 主动分享
+"""
 
 DRAFT_PROMPT = """你要主动找对方说一句话。
 
@@ -96,6 +113,7 @@ async def draft_for(
     config_reader: object,
     persona: str = "",
     now: object | None = None,
+    activity: ActivityDraftInput | None = None,
     voice_help_for: Callable[[ProactiveOpportunity, object], Awaitable[str]] | None = None,
 ) -> str | None:
     """为一条机会生成开场白。失败返回 None，不写占位符。"""
@@ -117,7 +135,10 @@ async def draft_for(
         logger.info("草稿生成跳过：配置不可用（%s）", type(exc).__name__)
         return None
 
-    system = DRAFT_PROMPT if not persona else f"{DRAFT_PROMPT}\n\n你是谁：\n{persona}"
+    system = ACTIVITY_PROMPT if activity else DRAFT_PROMPT
+    if persona:
+        system += f"\n\n你是谁：\n{persona}"
+    context = json.dumps(activity.context, ensure_ascii=False) if activity else f"我想找对方的原因：{opportunity.reason}"
     if voice_help_for is not None:
         system += "\n\n" + await voice_help_for(opportunity, effective)
     chunks: list[str] = []
@@ -127,9 +148,7 @@ async def draft_for(
             profile=PROFILE,
             messages=[
                 ChatMessageIn(role="system", content=system),
-                ChatMessageIn(
-                    role="user", content=f"我想找对方的原因：{opportunity.reason}"
-                ),
+                ChatMessageIn(role="user", content=context),
             ],
             allow_fallback=False,
         ):
@@ -142,6 +161,8 @@ async def draft_for(
         logger.info("草稿生成异常：%s", type(exc).__name__)
         return None
 
+    if activity:
+        return "".join(chunks).strip() or None
     text = "".join(chunks).strip().strip('"“”')
     if not text:
         return None

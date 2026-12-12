@@ -80,6 +80,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from ling.domains.proactive.service import ShareDecision
+from ling.domains.proactive.sources import REASON_ACTIVITY_DONE
 from ling.infra.delivery_ledger import (
     DeliveryLedgerStore,
     PreSendAuthSnapshot,
@@ -398,6 +399,8 @@ async def _claim_opportunity(
     ).with_for_update().execution_options(populate_existing=True))
     if current is None or current.state not in {"candidate", "bound_candidate", "dispatching"}:
         return "skipped"
+    if current.state != "dispatching" and current.draft_text is None and current.reason_code == REASON_ACTIVITY_DONE:
+        return "skipped"
     if current.state != "dispatching" and current.not_before and current.not_before > now:
         return "skipped"
     opportunity = current
@@ -645,6 +648,19 @@ async def _bound_delivery_target_allowed_in_session(
     return True
 
 
+async def _reconsider_activity(session: AsyncSession, row: ProactiveOpportunity) -> None:
+    """Caller holds the opportunity lock. No delivery has begun."""
+    if row.reason_code != REASON_ACTIVITY_DONE or row.state not in {"candidate", "bound_candidate"}:
+        return
+    binding = await session.get(ProactiveDraftBinding, row.id, populate_existing=True)
+    if binding is not None:
+        if binding.state != "ready":
+            return
+        await session.delete(binding)
+    row.state = "candidate"
+    row.draft_text = None
+
+
 async def _release_pre_send_claim(
     session: AsyncSession, *, opportunity_id: str, reason: str = "草稿对应的目标暂不可用",
 ) -> None:
@@ -666,6 +682,7 @@ async def _release_pre_send_claim(
         opportunity.last_gate_allowed = False
         opportunity.last_gate_reasons = [reason]
         opportunity.last_gate_at = utcnow()
+        await _reconsider_activity(session, opportunity)
     await session.commit()
 
 
@@ -972,6 +989,12 @@ async def dispatch_pending(
         row.last_gate_reasons = list(getattr(gate, "reasons", []))
         row.last_gate_at = checked_at
         if not getattr(gate, "allowed", False):
+            if row.reason_code == REASON_ACTIVITY_DONE:
+                await session.flush([row])
+                await session.refresh(row, with_for_update=True)
+                await _reconsider_activity(session, row)
+                await session.commit()
+                continue
             # 门控没过就留着，不标 rejected——它只是"现在还不是时候"
             # 若已起草私聊消息，以 fail-safe 方式记录一条未发草稿（purge_open 判定失败按 True fail-closed）。
             # Source-bound material must not outlive its original authorization in a local file.

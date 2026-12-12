@@ -2614,10 +2614,14 @@ async def handle_proactive_draft(payload: dict) -> None:
                 bool(choice.explicit and choice.rejected),
             )
 
+        from functools import partial
+
+        from ling.kernel.continuity_sharing import activity_draft_context
         from ling.kernel.intent_handoff import speech_source_available
 
         stats = await draft_bound_pending(
             intent_source_ok=speech_source_available,
+            activity_input=partial(activity_draft_context, timezone=settings.user_timezone),
             actor_id=settings.actor_id,
             router=router,
             config=config,

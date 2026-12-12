@@ -142,6 +142,7 @@ async def claim_draft(
 async def begin_generation(
     session: AsyncSession, *, claim: DraftClaim, snapshot: RuntimeWindowSnapshot,
     actor_id: str, target_window_id: str, expected_target: str, now: datetime | None = None,
+    activity_context: dict[str, str | None] | None = None,
 ) -> bool:
     """Persist the target and uncertainty boundary before invoking the model."""
     moment = now or utcnow()
@@ -169,6 +170,8 @@ async def begin_generation(
     binding.state = "generating"
     binding.target_window_id = target.id
     binding.snapshot = {**snapshot_metadata(snapshot), "target_fingerprint": expected_target}
+    if activity_context is not None:
+        binding.snapshot["activity_context"] = activity_context
     binding.updated_at = moment
     await session.flush()
     return True
@@ -190,6 +193,7 @@ async def release_preparing(session: AsyncSession, *, claim: DraftClaim) -> None
 async def finish_generation(
     session: AsyncSession, *, claim: DraftClaim, text: str | None, modality: str = "text",
     rejected: bool = False, now: datetime | None = None,
+    reconsider_at: datetime | None = None, decline_reason: str | None = None,
 ) -> str:
     """Commit text and binding together, or retain an uncertain model result."""
     moment = now or utcnow()
@@ -202,6 +206,16 @@ async def finish_generation(
     if (opportunity is None or opportunity.state != "drafting" or opportunity.draft_text is not None
             or _aware(opportunity.expires_at) <= _aware(moment)):
         binding.state = "cancelled"
+    elif reconsider_at is not None:
+        opportunity.state = "candidate"
+        opportunity.not_before = min(reconsider_at, opportunity.expires_at)
+        await session.delete(binding)
+        await session.flush()
+        return "deferred"
+    elif decline_reason:
+        binding.state = "cancelled"
+        opportunity.state = "rejected"
+        opportunity.rejected_reason = decline_reason
     elif rejected:
         binding.state = "cancelled"
         opportunity.state = "failed"

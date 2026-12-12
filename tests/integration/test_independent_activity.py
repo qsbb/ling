@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -27,6 +28,22 @@ from .test_independent_onebot import _completed_prompt, _consent, _install, _qq,
 
 pytestmark = pytest.mark.w0_web
 FACT = "我喜欢青桐街。"
+
+
+class _SharingModel:
+    def __init__(self, action: str = "share") -> None:
+        self.action = action
+        self.prompts: list[str] = []
+
+    async def stream(self, *_args, messages, **_kwargs):
+        from ling.models.router import StreamOutcome
+        from ling.ports.model import ModelChunk
+
+        self.prompts.append(messages[-1].content)
+        result = {"action": self.action, "after_minutes": 15}
+        if self.action == "share":
+            result["text"] = ("青桐街让我想起了你。" if len(self.prompts) == 1 else "又想起了青桐街的梧桐。")
+        yield ModelChunk(delta=json.dumps(result, ensure_ascii=False)), StreamOutcome()
 
 
 class _Platform(FakeOneBot):
@@ -192,6 +209,7 @@ async def test_delivery_completion_keeps_actual_result_and_uses_default_bot_rout
     transport, window_id = await _base(logged_in, monkeypatch, route_id="default")
     await _activity(logged_in, place_id="qa-qingtong", state="completed", evidence_kind="simulated_outcome")
     await worker.handle_proactive_collect({})
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", _SharingModel())
     await worker.handle_proactive_draft({})
     candidate, = await _candidates()
     initial_calls = len(transport.sent)
@@ -298,17 +316,14 @@ async def test_same_activity_candidate_reaches_only_allowed_qq_delivery(
     )
     await worker.handle_proactive_collect({})
     candidate, = await _candidates()
-    class _UnexpectedModel:
-        calls = 0
-
-        async def stream(self, *_args, **_kwargs):
-            self.calls += 1
-            raise AssertionError("具备确定性来源的生活分享应直接生成，不能调用模型")
-
-    model = _UnexpectedModel()
+    assert not candidate.draft_text
+    model = _SharingModel()
     monkeypatch.setattr(worker, "_MEMORY_ROUTER", model)
     await worker.handle_proactive_draft({})
-    assert model.calls == 0
+    assert len(model.prompts) == 1
+    context = json.loads(model.prompts[0])
+    assert context["地点"] == "青桐街" and context["模拟活动"] == "walking"
+    assert context["最近的话题"] == FACT and "青桐街" in context["当时聊过"]
     async with session_scope() as session:
         before = await session.get(ProactiveOpportunity, candidate.id)
         assert before is not None and before.draft_text, before
@@ -335,6 +350,10 @@ async def test_same_activity_candidate_reaches_only_allowed_qq_delivery(
             assert deferred.last_gate_allowed is False and deferred.sent_at is None
         awake_at = quiet_at + timedelta(minutes=3)
         await _dispatch_at(logged_in, awake_at)
+        assert not deferred.draft_text and len(transport.sent) == baseline_platform_calls
+        await worker.handle_proactive_draft({})
+        assert len(model.prompts) == 2
+        share_text = "又想起了青桐街的梧桐。"
         await _dispatch_at(logged_in, awake_at)
     platform_calls = len(transport.sent) - baseline_platform_calls
     blocked = mode in {"topic", "paused"}
@@ -445,7 +464,10 @@ async def _accepted_share(logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch) -
         logged_in, place_id="qa-qingtong", state="completed", evidence_kind="simulated_outcome",
     )
     await worker.handle_proactive_collect({})
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", _SharingModel())
+    await worker.handle_proactive_draft({})
     candidate, = await _candidates()
+    assert candidate.state == "bound_candidate" and candidate.draft_text
     return transport, candidate.id
 
 
@@ -535,3 +557,47 @@ async def test_related_chat_can_share_then_consume_candidate_without_duplicate(
     after = len(transport.sent)
     await worker.handle_proactive_dispatch({})
     assert len(transport.sent) == after
+
+
+@pytest.mark.parametrize("action", ["keep", "later", "chat", "invalid", "no_model", "revoke"])
+async def test_activity_can_remain_private_or_wait_for_conversation(logged_in, monkeypatch, action):
+    transport, _ = await _base(logged_in, monkeypatch)
+    await _activity(logged_in, place_id="qa-qingtong", state="completed", evidence_kind="simulated_outcome")
+    await worker.handle_proactive_collect({})
+    model = _SharingModel(action)
+    if action != "no_model":
+        monkeypatch.setattr(worker, "_MEMORY_ROUTER", model)
+    if action == "revoke":
+        await _consent(logged_in, "proactive_contact", granted=False)
+    before = len(transport.sent)
+    for _ in range(2):
+        await worker.handle_proactive_draft({})
+        await worker.handle_proactive_dispatch({})
+    row, = await _candidates()
+    assert not row.draft_text and not row.sent_at and len(transport.sent) == before
+    assert len(model.prompts) == (0 if action in {"no_model", "revoke"} else 1)
+    if action == "chat":
+        assert row.state == "candidate" and row.not_before == row.expires_at
+        prompt = await _completed_prompt(await _qq(logged_in, 687099, "聊聊青桐街吧。"))
+        assert "刚在模拟活动中经过青桐街" in str(prompt["messages"])
+    elif action == "later":
+        assert row.state == "candidate" and datetime.now(UTC) < row.not_before < row.expires_at
+    elif action == "no_model":
+        assert row.state == "candidate"
+    else:
+        assert row.state == "rejected"
+
+
+async def test_stale_choice_requires_another_decision_before_contact(logged_in, monkeypatch):
+    transport, oid = await _accepted_share(logged_in, monkeypatch)
+    before = len(transport.sent)
+    await _dispatch_at(logged_in, datetime.now(UTC) + timedelta(hours=1))
+    assert len(transport.sent) == before
+    async with session_scope() as db:
+        row = await db.get(ProactiveOpportunity, oid)
+        assert row.state == "candidate" and not row.draft_text
+    model = _SharingModel("keep")
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", model)
+    await worker.handle_proactive_draft({})
+    await worker.handle_proactive_dispatch({})
+    assert model.prompts and len(transport.sent) == before
