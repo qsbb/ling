@@ -72,3 +72,19 @@ async def test_prompt_and_dashboard_read_the_same_policy_without_settling(logged
     async with session_scope() as session:
         row = await session.get(PresenceState, actor)
         assert (row.energy, row.settled_at, row.revision) == (54, last, 0)
+
+
+async def test_rest_recovers_even_without_another_day_plan(web_env, monkeypatch):
+    from ling.domains.presence.service import PresenceService
+
+    await _seed_routine()
+    async with session_scope() as session:
+        session.add(PresenceState(actor_id=ACTOR, energy=30, social_load=20, satiety=70,
+                                  settled_at=_at(540) - timedelta(hours=4), revision=0))
+    for minute in (540, 540, 545, 840):
+        await _tick(monkeypatch, minute)
+    async with session_scope() as session:
+        presence = PresenceService(session, actor_id=ACTOR)
+        assert (await presence.snapshot(now=_at(840))).availability != "resting"
+        row = await session.get(PresenceState, ACTOR)
+        assert row.revision == 1 and row.settled_at == _at(540)

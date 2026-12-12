@@ -4749,6 +4749,7 @@ async def _advance_timeline_boundaries(
 
     activity = ActivityService(session, actor_id=actor_id)
     presence = PresenceService(session, actor_id=actor_id, policy=await published_life_policy(session))
+    await presence.settle_rest_boundary(now=now)
     view = await boundary_view(session, actor_id=actor_id, now=now)
     await offer_activity(session, actor_id=actor_id, view=view, now=now)
     actions: list[str] = []
@@ -4945,7 +4946,6 @@ async def handle_life_tick(payload: dict) -> None:
     async with session_scope() as session:
         agenda = AgendaService(session, actor_id=actor_id)
         routine = await agenda.routine()
-        presence = PresenceService(session, actor_id=actor_id)
         activity = ActivityService(session, actor_id=actor_id)
 
         if await _new_timeline_owns(session, actor_id=actor_id):
@@ -4956,6 +4956,10 @@ async def handle_life_tick(payload: dict) -> None:
                 logger.info("时间轴边界推进: %s", ", ".join(actions))
             return
 
+        from ling.settings.service import published_life_policy
+
+        presence = PresenceService(session, actor_id=actor_id, policy=await published_life_policy(session))
+        await presence.settle_rest_boundary(now=now)
         awake = routine.is_awake(now)
         # Legacy plans advance independently of both attention and the newer segment timeline.
         scheduled = [a for a in await activity.scheduled() if a.plan_id and not a.schedule_segment_id]

@@ -263,6 +263,24 @@ class PresenceService:
             select(PresenceState).where(PresenceState.actor_id == self._actor_id)
         )).scalar_one()
 
+    async def settle_rest_boundary(self, *, now: datetime) -> None:
+        """没有下一段活动时，也要保留开始休息和恢复完毕的时间点。"""
+        def crossed(row: PresenceState) -> bool:
+            values = self._project(row, now=now)
+            if values is None:
+                return False
+            if row.energy <= REST_RECOVER_THRESHOLD:
+                return values[0] == MAX_ENERGY
+            return values[0] <= REST_RECOVER_THRESHOLD
+
+        row = await self._session.get(PresenceState, self._actor_id)
+        if row is None or not crossed(row):
+            return
+        # Do not lock on ordinary ticks or reset the clock for fractional changes.
+        await self._session.refresh(row, with_for_update=True)
+        if crossed(row):
+            await self.settle(now=now)
+
     async def settle(
         self, *, now: datetime | None = None, asleep: bool = False
     ) -> PresenceState:
