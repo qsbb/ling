@@ -280,6 +280,7 @@ class ReplyDelivery:
     parts_total: int
     uncertain: bool = False
     has_operation: bool = False
+    group_muted: bool = False
 
     @property
     def delivered(self) -> bool:
@@ -304,6 +305,8 @@ class _DeliveryDiagnostic(TypedDict):
 def _delivery_diagnostic(delivery: ReplyDelivery) -> _DeliveryDiagnostic:
     if delivery.delivered:
         return {"processing_status": "replied", "processing_reason": "delivery_confirmed", "processing_stage": "send"}
+    if delivery.group_muted:
+        return {"processing_status": "ignored", "processing_reason": "group_reply_delivery_disabled", "processing_stage": "send"}
     if 0 < delivery.parts_sent < delivery.parts_total:
         reason = "delivery_partial"
     elif delivery.uncertain:
@@ -387,6 +390,8 @@ def describe_delivery(delivery: ReplyDelivery) -> str:
     """投递结果按收到的回执统计。缺少回执时保留送达结果的不确定性。"""
     if delivery.delivered:
         return "已回复"
+    if delivery.group_muted:
+        return f"群聊回复投递已关闭（已确认 {delivery.parts_sent}/{delivery.parts_total} 段）"
     if delivery.parts_total == 0:
         return "未规划出可发送的段"
     if delivery.parts_sent > 0:
@@ -1274,6 +1279,33 @@ class InboundBridge:
             self._session, actor_id=self._actor_id, persona_id=self._persona_id
         )
         effective = runtime_snapshot.config
+        if is_group and not effective.dialogue.group_reply_delivery_enabled:
+            # 角色愿意回应与用户允许发送是两件事。收下并标记已读，避免
+            # 开启发送后再处理旧消息，也不把从未发出的正文写进对话。
+            reason = "群聊回复投递已关闭"
+            msg = await conversation.adopt_input(
+                resume_message_id, window.id, role="user", text=display_text,
+                handled_as="ignored", handled_reason=reason,
+                sender_subject_id=subject_id, attention_state="seen",
+            )
+            if wake_source is None:
+                await self._remember_platform_message_id(msg.message_id, envelope)
+            if interest is not None:
+                record_group_interest(interest, window_id=window.id)
+            if command is None:
+                await self._note_continuity_input(window, msg, envelope, subject_id, readable)
+            await self._enqueue_shared_arrangement(msg, envelope, subject_id, text, quoted_id)
+            await self._session.commit()
+            return BridgeResult(
+                accepted=True, reason=reason, decision="reply" if decision else "browse",
+                subject_id=subject_id, window_id=window.id, handled_as="ignored",
+                media_evidence_ids=media_ids, media_note=media_note,
+                processing_status="ignored", processing_reason="group_reply_delivery_disabled",
+                processing_hard_rule=True, processing_message_id=msg.message_id,
+                processing_setting={
+                    "key": "dialogue.group_reply_delivery_enabled", "source": "global", "value": False,
+                },
+            )
         turn = await self._ensure_turn(
             conversation,
             window_id=window.id,
@@ -1704,7 +1736,7 @@ class InboundBridge:
             window_id=window.id,
             turn_id=turn.id,
             decision="reply",
-            reply_text=reply_text,
+            reply_text=None if delivery.group_muted else reply_text,
             delivered=delivered,
             media_evidence_ids=media_ids,
             media_note=media_note,
@@ -2060,7 +2092,7 @@ class InboundBridge:
             window_id=window.id,
             turn_id=turn.id,
             decision="reply",
-            reply_text=text,
+            reply_text=None if delivery.group_muted else text,
             delivered=delivered,
             media_evidence_ids=media_ids,
             media_note=media_note,
@@ -2825,7 +2857,12 @@ class InboundBridge:
         await self._session.commit()
 
         delivery = ReplyDelivery(0, 0)
-        if interest.action == "light_react":
+        if (
+            interest.action == "light_react" and self._runtime_snapshot is not None
+            and not self._runtime_snapshot.config.dialogue.group_reply_delivery_enabled
+        ):
+            delivery = ReplyDelivery(0, 0, group_muted=True)
+        elif interest.action == "light_react":
             platform_id = self._platform_message_id(envelope)
             actions: list[LightInteractionAction] = []
             if poke is not None:
@@ -2844,7 +2881,8 @@ class InboundBridge:
         record_group_interest(interest, window_id=window.id)
         delivery_state = _delivery_diagnostic(delivery) if interest.action == "light_react" else None
         return BridgeResult(
-            accepted=True, reason=interest.reason, decision=interest.action,
+            accepted=True, reason="群聊回复投递已关闭" if delivery.group_muted else interest.reason,
+            decision=interest.action,
             subject_id=subject_id, window_id=window.id, delivered=delivery.delivered,
             parts_sent=delivery.parts_sent, parts_total=delivery.parts_total,
             media_evidence_ids=media_ids, media_note=media_note,
@@ -2860,12 +2898,13 @@ class InboundBridge:
             ),
             processing_stage="send" if interest.action == "light_react" else None,
             processing_next_check_at=next_check_at,
-            processing_hard_rule=True if interest.reason in {
+            processing_hard_rule=True if delivery.group_muted or interest.reason in {
                 "quiet_hours", "group_budget_exceeded", "repeat_already_claimed", "poke_ignored",
                 "poke_unavailable",
             } else None,
             processing_setting=(
-                self._resolved_processing_setting("group_turn_budget")
+                {"key": "dialogue.group_reply_delivery_enabled", "source": "global", "value": False}
+                if delivery.group_muted else self._resolved_processing_setting("group_turn_budget")
                 if interest.reason == "group_budget_exceeded" else None
             ),
         )
@@ -3415,6 +3454,8 @@ class InboundBridge:
                 # 看不到它们，等于幂等键不存在。
                 await self._session.commit()
 
+            if outcome.state is OperationState.cancelled:
+                return ReplyDelivery(sent, len(parts), group_muted=True)
             if outcome.skipped:
                 if outcome.state is OperationState.succeeded:
                     # 这一段上一次真的发出去过 → 跳过，但算进"已送达段数"：
@@ -3680,7 +3721,8 @@ class InboundBridge:
         )
         return ReplyDelivery(
             parts_sent=0, parts_total=1, uncertain=outcome.state is OperationState.uncertain,
-            has_operation=bool(first and outcome.operation_id),
+            has_operation=bool(first and outcome.operation_id and outcome.state is not OperationState.cancelled),
+            group_muted=outcome.state is OperationState.cancelled,
         )
 
 

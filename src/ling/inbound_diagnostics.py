@@ -54,7 +54,7 @@ REASONS = {
     "group_poll_retry": "群消息处理等待复查",
     "group_poll_not_selected": "本轮选的是批次里的另一条消息",
     "group_poll_pass": "本轮未选择回应",
-    "group_reply_delivery_disabled": "群轮询回复投递已关闭，未发送",
+    "group_reply_delivery_disabled": "群聊回复投递已关闭",
     "group_reply_config_unavailable": "未能读取群投递配置，未发送",
     "group_focus_shadow": "群聊试运行只记录选择，未发送",
     "group_reply_source_unavailable": "原群消息已不可用",

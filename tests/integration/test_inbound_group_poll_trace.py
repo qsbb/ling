@@ -58,8 +58,9 @@ async def test_group_poll_publishes_only_selected_delivery(
     monkeypatch.setattr(logged_in.app.state, "settings", settings)
     monkeypatch.setattr(worker, "get_settings", lambda: settings)
 
-    async def enabled(config):
-        return delivery
+    from tests.integration.conftest import publish_group_reply_delivery
+
+    await publish_group_reply_delivery(logged_in, enabled=delivery)
 
     async def connector_for(window):
         assert window.id == window_id
@@ -74,7 +75,6 @@ async def test_group_poll_publishes_only_selected_delivery(
             yield ModelChunk(delta=text), StreamOutcome()
             yield ModelChunk(done=True), StreamOutcome(text=text)
 
-    monkeypatch.setattr(worker, "_group_reply_delivery_enabled", enabled)
     monkeypatch.setattr(worker, "_connector_for_window", connector_for)
     monkeypatch.setattr(worker, "_MEMORY_ROUTER", Router())
 

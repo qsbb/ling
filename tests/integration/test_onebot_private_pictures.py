@@ -131,6 +131,7 @@ async def test_later_unquoted_or_quoted_question_reads_own_description_not_anoth
     assert not any(k in ("vision", "fetch") for k, _ in calls)
 
 
+@pytest.mark.usefixtures("enabled_group_replies")
 @pytest.mark.parametrize("kind,native,group", [
     ("image", False, False), ("video", False, False), ("image", True, False),
     ("video", True, True), ("image", False, True),

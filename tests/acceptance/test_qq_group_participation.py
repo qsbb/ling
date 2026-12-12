@@ -7,7 +7,7 @@ import httpx
 import pytest
 from sqlalchemy import func, select
 from tests.integration import test_qqbot_loop as official
-from tests.integration.conftest import TestEnv, logged_in, web_env  # noqa: F401
+from tests.integration.conftest import TestEnv, enabled_group_replies, logged_in, web_env  # noqa: F401
 from tests.integration.test_attention_tickets import _rows, _say, _sends, _set_scene, _setup
 from tests.integration.test_onebot_loop import QQ_USER, FakeOneBot, _install
 
@@ -19,6 +19,7 @@ from ling.models.router import StreamOutcome
 from ling.ports.model import ModelChunk
 
 
+@pytest.mark.usefixtures("enabled_group_replies")
 async def test_official_at_round_trip_does_not_enable_plain_group_ingress(logged_in: TestEnv) -> None:  # noqa: F811
     """The same route and group reject an unsupported event with a fresh ID."""
     _, fake = official._install(logged_in)

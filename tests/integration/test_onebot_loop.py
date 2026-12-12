@@ -409,6 +409,7 @@ async def test_group_window_shared_by_members(logged_in: TestEnv) -> None:
     assert windows[0].title == f"onebot-loop:group:{GROUP}"
 
 
+@pytest.mark.usefixtures("enabled_group_replies")
 async def test_group_reply_uses_group_action(logged_in: TestEnv) -> None:
     fake = FakeOneBot()
     _install(logged_in, fake)
@@ -420,6 +421,7 @@ async def test_group_reply_uses_group_action(logged_in: TestEnv) -> None:
     assert str(group_calls[0]["body"]["group_id"]) == GROUP
 
 
+@pytest.mark.usefixtures("enabled_group_replies")
 async def test_group_mention_uses_event_self_id_and_stores_card(logged_in: TestEnv) -> None:
     fake = FakeOneBot()
     lookups: list[dict] = []
@@ -458,6 +460,7 @@ async def test_group_mention_uses_event_self_id_and_stores_card(logged_in: TestE
     assert {"@小溪你好", "@小溪", "@10001你好"} <= texts
 
 
+@pytest.mark.usefixtures("enabled_group_replies")
 async def test_group_mention_keeps_rendered_name_when_member_lookup_has_no_name(
     logged_in: TestEnv, caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -544,6 +547,7 @@ async def test_duplicate_still_blocked_after_success(logged_in: TestEnv) -> None
     assert second.json().get("duplicate") is True
 
 
+@pytest.mark.usefixtures("enabled_group_replies")
 async def test_group_reply_to_bot_counts_as_addressed(logged_in: TestEnv) -> None:
     """群里"引用机器人上一条消息"也是明确指向，不能因为没 @ 就沉默。
 
@@ -578,6 +582,7 @@ async def test_group_reply_to_bot_counts_as_addressed(logged_in: TestEnv) -> Non
     assert sent_after - sent_before == result["parts_sent"] > 0
 
 
+@pytest.mark.usefixtures("enabled_group_replies")
 async def test_group_reply_tracks_quoted_speaker_and_stays_in_its_window(
     logged_in: TestEnv,
 ) -> None:
@@ -994,6 +999,7 @@ async def test_qq_group_plain_message_defers_attention(logged_in: TestEnv) -> No
     assert row.handled_as is None
 
 
+@pytest.mark.usefixtures("enabled_group_replies")
 @pytest.mark.parametrize("recall_before_send", [False, True])
 async def test_bare_mention_wakes_recent_group_text_for_the_same_sender(
     logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch, recall_before_send: bool,
@@ -1042,6 +1048,7 @@ async def test_bare_mention_wakes_recent_group_text_for_the_same_sender(
         assert not fake.sent
 
 
+@pytest.mark.usefixtures("enabled_group_replies")
 async def test_qq_group_mention_still_decides_immediately(logged_in: TestEnv) -> None:
     """被 @ 仍然立刻进入决策——"有人 @ 就看一下"。"""
     fake = FakeOneBot()
@@ -1537,6 +1544,7 @@ async def test_private_quote_and_sentence_end_stay_in_the_same_message(
     ] == parts
 
 
+@pytest.mark.usefixtures("enabled_group_replies")
 @pytest.mark.parametrize("separator", ["\n\n", "/n/n", r"\n\n"])
 async def test_group_paragraphs_are_sent_as_separate_messages(
     logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch, separator: str,
@@ -1562,6 +1570,7 @@ async def test_group_paragraphs_are_sent_as_separate_messages(
     ] == parts
 
 
+@pytest.mark.usefixtures("enabled_group_replies")
 async def test_group_reply_limit_is_saved_applied_per_group_and_can_be_reset(
     logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2738,6 +2747,7 @@ async def test_private_window_still_owner_only(logged_in: TestEnv) -> None:
 # ---------------------------------------------------------------- 群里 @ 回应
 
 
+@pytest.mark.usefixtures("enabled_group_replies")
 async def test_group_reply_does_not_mention_unless_she_chooses(logged_in: TestEnv) -> None:
     """群里**不再默认 @ 发言人**——那是代码在替人设做决定。
 
@@ -2767,6 +2777,7 @@ async def test_group_reply_does_not_mention_unless_she_chooses(logged_in: TestEn
     )
 
 
+@pytest.mark.usefixtures("enabled_group_replies")
 async def test_she_can_choose_to_mention_and_it_happens(logged_in: TestEnv) -> None:
     """她写 `[at:QQ]` 就真的要 @ 出去，而且标记不能残留在正文里。
 

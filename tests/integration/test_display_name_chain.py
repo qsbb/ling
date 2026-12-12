@@ -228,6 +228,7 @@ async def test_empty_nickname_keeps_the_old_name(
 # --------------------------------- ② 同一轮生成时，上下文用的是**本次**名片
 
 
+@pytest.mark.usefixtures("enabled_group_replies")
 async def test_this_turn_context_uses_the_live_card(
     logged_in: TestEnv,  # noqa: F811
     monkeypatch: pytest.MonkeyPatch,

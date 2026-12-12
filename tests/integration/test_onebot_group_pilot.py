@@ -49,6 +49,7 @@ async def test_archive_reconnect_and_multiple_groups_use_stock_dispatch(logged_i
 
     async def debug(enabled):
         draft = await env.client.put("/v1/settings/draft", json={"dialogue": {
+            "group_reply_delivery_enabled": True,
             "direct_inbound_debug": enabled, "group_mention_requires_reply": False,
             "group_attention_deferred": not enabled}})
         assert draft.status_code == 200

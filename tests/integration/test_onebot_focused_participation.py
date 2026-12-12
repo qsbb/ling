@@ -24,6 +24,7 @@ from tests.integration.test_onebot_loop import (
 )
 
 
+@pytest.mark.usefixtures("enabled_group_replies")
 @pytest.mark.parametrize(("mode", "choice", "sent_action"), [
     ("shadow", '{"action":"speak","focus":1}', None),
     ("on", '{"action":"speak","focus":1}', "send_group_msg"),
@@ -57,9 +58,6 @@ async def test_focused_participation_real_entrypoint(logged_in, monkeypatch, mod
     monkeypatch.setattr(logged_in.app.state, "settings", settings)
     monkeypatch.setattr(worker, "get_settings", lambda: settings)
 
-    async def config_enabled(config):
-        return True
-
     async def connector_for(window):
         assert window.id == window_id and window.trusted_instance_key is not None
         return connector
@@ -73,7 +71,6 @@ async def test_focused_participation_real_entrypoint(logged_in, monkeypatch, mod
             yield ModelChunk(delta=text), StreamOutcome()
             yield ModelChunk(done=True), StreamOutcome(text=text)
 
-    monkeypatch.setattr(worker, "_group_reply_delivery_enabled", config_enabled)
     monkeypatch.setattr(worker, "_connector_for_window", connector_for)
     monkeypatch.setattr(worker, "_MEMORY_ROUTER", Router())
 

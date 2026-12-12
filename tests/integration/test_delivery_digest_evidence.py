@@ -167,7 +167,7 @@ def _voice_message(*, audio_digest: str) -> OutboundMessage:
 
 
 @pytest.fixture()
-async def actor_ids(logged_in):  # noqa: ANN001,ANN201
+async def actor_ids(logged_in, enabled_group_replies):  # noqa: ANN001,ANN201
     """一个 actor/subject 身份：``deliver`` 要求它们非空。"""
     return {"actor_id": "actor_digest", "subject_id": logged_in.subject_id}
 

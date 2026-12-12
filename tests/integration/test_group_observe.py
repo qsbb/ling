@@ -125,6 +125,7 @@ async def test_owner_in_group_can_still_be_answered(logged_in: TestEnv) -> None:
     assert response.json()["accepted"] is True, response.text
 
 
+@pytest.mark.usefixtures("enabled_group_replies")
 async def test_group_allowlist_toggle_applies_to_explicit_mentions_only(logged_in: TestEnv) -> None:  # noqa: F811
     from tests.integration.test_settings_connector_config import _put
 

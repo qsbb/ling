@@ -98,6 +98,7 @@ async def test_invalid_or_impossible_birthdays_are_rejected(logged_in, birthday)
                          facts={"birthday": birthday})).status_code == 422
 
 
+@pytest.mark.usefixtures("enabled_group_replies")
 async def test_authorized_profile_only_reaches_same_private_chat_when_relevant(logged_in, monkeypatch):
     env = logged_in
     client, sid = env.client, env.subject_id

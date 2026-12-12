@@ -31,7 +31,7 @@ from ling.infra.models import AttentionCursorRow, Message, OutboxEvent, Turn, Wi
 from ling.kernel.cadence import evaluate_group_interest
 from ling.kernel.inbound_intake import _repeat_chain
 from ling.settings.service import ConfigService
-from tests.integration.conftest import logged_in, web_env  # noqa: F401
+from tests.integration.conftest import enabled_group_replies, logged_in, web_env  # noqa: F401
 from tests.integration.test_onebot_loop import (
     GROUP,
     QQ_USER,
@@ -83,6 +83,7 @@ async def _put(group_id, term, meaning, *, visibility="group_only", weight=1, en
         })
 
 
+@pytest.mark.usefixtures("enabled_group_replies")
 async def test_live_prompt_uses_the_exact_common_group_and_export_policy(logged_in):  # noqa: F811
     fake = CultureOneBot()
     _install(logged_in, fake)
@@ -169,6 +170,7 @@ def test_repeat_requires_separate_speakers_and_stops_after_actor():
     assert _repeat_chain("摸鱼冠军 @某人", [("user", "摸鱼冠军 @某人", "other")], "speaker") == 0
 
 
+@pytest.mark.usefixtures("enabled_group_replies")
 async def test_normal_ingress_plans_ignore_reaction_watch_and_reply(logged_in, monkeypatch, caplog):  # noqa: F811
     fake = CultureOneBot()
     _install(logged_in, fake)

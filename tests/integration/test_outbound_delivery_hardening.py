@@ -237,6 +237,7 @@ async def test_redelivery_does_not_resend_first_part(logged_in: TestEnv) -> None
     assert again["delivered"] is True, again
 
 
+@pytest.mark.usefixtures("enabled_group_replies")
 @pytest.mark.parametrize("legacy", [True, False])
 async def test_group_redelivery_uses_the_original_plan(
     logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch, legacy: bool,
@@ -655,6 +656,7 @@ async def test_pending_delivery_is_resumed_once(
     assert len(fake.texts()) == 1, f"续发重复了：{fake.texts()}"
 
 
+@pytest.mark.usefixtures("enabled_group_replies")
 @pytest.mark.parametrize("start", ["legacy", "current", "pending_only", "unconfirmed"])
 async def test_pending_group_delivery_retains_the_first_parts_plan(
     logged_in: TestEnv, start: str,

@@ -17,6 +17,7 @@ from tests.integration.test_onebot_loop import (
 pytestmark = pytest.mark.w0_web
 
 
+@pytest.mark.usefixtures("enabled_group_replies")
 async def test_only_files_stickers_and_media_have_real_quote_target_not_a_turn(logged_in, monkeypatch):
     from ling.kernel import bridge
 

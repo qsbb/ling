@@ -186,6 +186,7 @@ async def test_quoted_pin_round_trips_through_qq_and_web(logged_in: TestEnv) -> 
     assert not any(row["memory_id"] in {memory["memory_id"], new["memory_id"]} for row in remaining), remaining
 
 
+@pytest.mark.usefixtures("enabled_group_replies")
 async def test_cross_day_recall_uses_visible_original_and_group_has_own_topic(
     logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -359,6 +360,7 @@ async def test_historical_fact_distinguishes_correction_from_real_change(
     assert old_fact is changed_in_reality, [(hit.kind, hit.text) for hit in historical.hits]
 
 
+@pytest.mark.usefixtures("enabled_group_replies")
 @pytest.mark.parametrize("cross_device", [True, False], ids=["granted", "revoked"])
 async def test_group_public_clue_continues_in_same_persons_private_qq(
     logged_in: TestEnv, cross_device: bool,
@@ -394,6 +396,7 @@ async def test_group_public_clue_continues_in_same_persons_private_qq(
     assert ("葵影牌楼" in str(private["messages"])) is cross_device, private
 
 
+@pytest.mark.usefixtures("enabled_group_replies")
 @pytest.mark.parametrize("still_allowed", [True, False], ids=["allowed", "revoked"])
 async def test_private_to_group_requires_a_live_explicit_grant_and_source(
     logged_in: TestEnv, still_allowed: bool,
@@ -438,6 +441,7 @@ class _HistoryVerifiedConnector(OneBotV11Connector):
         return None
 
 
+@pytest.mark.usefixtures("enabled_group_replies")
 @pytest.mark.parametrize("audience", ["private", "group"])
 async def test_original_lookup_uses_separate_private_and_verified_group_sources(
     logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch, audience: str,
@@ -479,6 +483,7 @@ async def test_original_lookup_uses_separate_private_and_verified_group_sources(
     assert own in evidence and foreign not in evidence, evidence
 
 
+@pytest.mark.usefixtures("enabled_group_replies")
 @pytest.mark.parametrize("mode", ["default_with_namespace", "different_bot", "expired"])
 async def test_group_handoff_checks_bot_and_expiration_but_accepts_namespace(
     logged_in: TestEnv, mode: str,

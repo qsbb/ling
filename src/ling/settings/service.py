@@ -1653,6 +1653,17 @@ def _merge_memory(current: object, patch: dict) -> dict:
     return _merge_fields(current, patch, _MEMORY_BOUNDS, frozenset({"shared_events"}))
 
 
+async def published_group_reply_delivery_enabled(session: AsyncSession) -> bool:
+    """每段群回复交给平台前重读。生成时的快照不能代表现在仍获准发送。"""
+    dialogue = await session.scalar(
+        select(ConfigRevision.payload["dialogue"])
+        .where(ConfigRevision.state == "published")
+        .order_by(ConfigRevision.revision.desc())
+        .limit(1)
+    )
+    return _dialogue_policy(dialogue).group_reply_delivery_enabled
+
+
 async def published_memory_policy(session: AsyncSession) -> MemoryPolicy:
     """已发布修订里的 ``memory`` 段（没有已发布修订 → 代码默认值）。
 

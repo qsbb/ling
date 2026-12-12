@@ -317,6 +317,7 @@ async def test_private_message_gets_a_passive_reply(logged_in: TestEnv) -> None:
     assert call["authorization"] == "QQBot tok-1"
 
 
+@pytest.mark.usefixtures("enabled_group_replies")
 async def test_group_reply_uses_group_endpoint(logged_in: TestEnv) -> None:
     _connector, fake = _install(logged_in)
     await _bind(logged_in)
@@ -896,6 +897,7 @@ async def test_error_body_with_http_200_is_rejected_not_success() -> None:
     assert "304003" in excinfo.value.message
 
 
+@pytest.mark.usefixtures("enabled_group_replies")
 async def test_signed_full_group_opt_in_is_observation_not_automatic_mention(logged_in: TestEnv) -> None:
     from dataclasses import replace
 
@@ -940,6 +942,7 @@ def test_webhook_full_group_does_not_turn_other_bots_or_everyone_into_self() -> 
         bot.normalize_inbound(payload)
 
 
+@pytest.mark.usefixtures("enabled_group_replies")
 async def test_owner_group_recall_needs_durable_send_and_platform_confirmation(logged_in: TestEnv) -> None:
     from dataclasses import replace
 

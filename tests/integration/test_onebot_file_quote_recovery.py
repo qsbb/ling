@@ -237,6 +237,7 @@ async def test_backfill_only_legacy_gap_and_refresh_same_attachment(logged_in, m
         assert not await db.scalar(select(func.count()).select_from(Turn))
 
 
+@pytest.mark.usefixtures("enabled_group_replies")
 async def test_production_ingress_reply_reads_legacy_group_file_without_linking_wrong_receipt(
     logged_in,
     monkeypatch,

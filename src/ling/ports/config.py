@@ -339,12 +339,8 @@ class DialoguePolicy:
     group_reply_delivery_enabled: bool = False
     """群聊里「决定回了」之后是否**真的生成并发送**。
 
-    默认 False：只做决策与记录（`decision=replied` 表示"她决定回"，
-    不等于"已经发出去了"），不花生成调用、不在群里开口。
-    打开后才走「生成 → 投递」，投递失败会如实记成 `reply_failed`。
-
-    与 ``proactive_delivery_enabled`` 同一条理由：一旦真的发出去，
-    群里的人就看见了——所以默认关，由用户自己打开。
+    默认关闭。即使被点名或引用也只记录回应意愿。轮询、轻互动和等待续发的
+    回复同样受它约束。开启后仍须遵守群和成员权限。
     """
 
     rest_may_skip: bool = True

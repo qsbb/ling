@@ -42,6 +42,7 @@ def captured(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
     return recorded
 
 
+@pytest.mark.usefixtures("enabled_group_replies")
 @pytest.mark.parametrize(
     ("message", "self_id", "expect"),
     [
@@ -120,6 +121,7 @@ async def test_model_silence_is_not_hard_group_rule(
     assert captured[-1]["reason"] == "model_chose_silence"
 
 
+@pytest.mark.usefixtures("enabled_group_replies")
 async def test_provider_error_classified_without_freeform_explanation(
     logged_in: TestEnv, captured: list[dict[str, Any]],
 ) -> None:
@@ -138,6 +140,7 @@ async def test_provider_error_classified_without_freeform_explanation(
     assert "PRIVATE-PROVIDER-DATA" not in json.dumps(captured, default=str)
 
 
+@pytest.mark.usefixtures("enabled_group_replies")
 async def test_send_rejection_is_not_a_reply_or_model_failure(
     logged_in: TestEnv, captured: list[dict[str, Any]],
 ) -> None:
@@ -155,6 +158,7 @@ async def test_send_rejection_is_not_a_reply_or_model_failure(
     assert "PRIVATE-ERROR" not in json.dumps(captured, default=str)
 
 
+@pytest.mark.usefixtures("enabled_group_replies")
 async def test_group_budget_is_a_rule_skip_with_config_source(
     logged_in: TestEnv, captured: list[dict[str, Any]],
 ) -> None:
@@ -181,6 +185,7 @@ async def test_group_budget_is_a_rule_skip_with_config_source(
     assert captured[-1]["settings"] == [{"key": "dialogue.group_turn_budget", "source": "global", "value": 1}]
 
 
+@pytest.mark.usefixtures("enabled_group_replies")
 async def test_bare_at_reverse_wake_finalizes_both_events_without_copying_mention(
     logged_in: TestEnv,
 ) -> None:
@@ -268,6 +273,7 @@ async def test_group_interest_watch_reports_shared_cursor_due(
     assert [phase["next_check_at"] for phase in results] == [actual_due, actual_due]
 
 
+@pytest.mark.usefixtures("enabled_group_replies")
 async def test_generation_timeout_remains_waiting_with_exact_reconciliation_operation(
     logged_in: TestEnv, captured: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -295,6 +301,7 @@ async def test_generation_timeout_remains_waiting_with_exact_reconciliation_oper
         assert operation.payload["turn_id"] == result["turn_id"]
 
 
+@pytest.mark.usefixtures("enabled_group_replies")
 @pytest.mark.parametrize(("target", "should_reply"), [("10001", True), ("10002", False)])
 async def test_direct_inbound_debug_respects_protocol_mention(
     logged_in: TestEnv, captured: list[dict[str, Any]], target: str, should_reply: bool,

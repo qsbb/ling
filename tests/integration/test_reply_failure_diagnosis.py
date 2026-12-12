@@ -226,6 +226,7 @@ def _bridge_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
 # ---------------------------------------------------------------- 1. 链路本身是通的
 
 
+@pytest.mark.usefixtures("enabled_group_replies")
 async def test_group_message_full_chain_delivers_text(logged_in: TestEnv) -> None:
     """群消息走完 bridge 全链路（决策→生成→分段→投递）必须拿到可交付文本。
 

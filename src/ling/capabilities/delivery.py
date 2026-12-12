@@ -86,10 +86,7 @@ class DeliveryOutcome:
 
         集中成一个属性之后，改规则只有一处。
 
-        这条判据同时是「**没有回执不声称已发送**」的落地：`receipt is not None`
-        在当前代码里不可达（`deliver()` 的每条返回路径都写了回执，能力不通过时
-        是 `state=failed` / `receipt.state=unsupported`），保留它是为了让
-        将来某次重构漏写回执时**默认为未送达**，而不是默认为送达。
+        未获投递授权时，操作会被取消，没有平台回执。缺少回执一律视为未送达。
 
         方向很重要：宁可把"其实发了"记成没发（用户会看到重试或对账），
         也不要把"没发出去"记成送达（用户什么都看不到，而本地记录说成功了）。
@@ -181,6 +178,7 @@ class DeliveryService:
         actor_id: str,
         subject_id: str | None,
         require_proactive: bool = False,
+        manual_send: bool = False,
         payload_extra: dict | None = None,
         # 段级幂等：`(plan_id, part_ordinal)` 唯一确定"这一条逻辑回复的第几段"。
         # 两个都给了才启用；只给一个（或都不给）等于"这一次没有计划身份"，
@@ -382,6 +380,21 @@ class DeliveryService:
         # 放进出站 payload（qq 只拿它拼本地 ``receipt_id``），平台看不到它，
         # 也就不能按它去重或对账。真正的平台凭据是回执里的
         # ``platform_message_id``；这里的 replace 只解决本地关联。
+        # 手动发送和主动提醒分别有自己的授权。自动回复（含轻互动、语音、
+        # 表情和对账续发）统一在完成排队、生成和段认领后核对当前授权。
+        if message.is_group and not manual_send and not require_proactive:
+            from ling.settings.service import published_group_reply_delivery_enabled
+
+            if not await published_group_reply_delivery_enabled(self._session):
+                operation.state = OperationState.cancelled.value
+                operation.error_code = ErrorCode.forbidden.value
+                operation.detail = "群聊回复投递已关闭"
+                await self._session.flush()
+                return DeliveryOutcome(
+                    operation_id=operation.id, state=OperationState.cancelled,
+                    receipt=None, detail=operation.detail,
+                )
+
         outbound = replace(message, operation_id=operation.id)
 
         try:
@@ -506,6 +519,11 @@ class DeliveryService:
             # 允许再发；抢占行会改成指向新的 operation。
             return None
         last = await self._latest_receipt(operation.id)
+        if state is OperationState.cancelled:
+            return DeliveryOutcome(
+                operation_id=operation.id, state=state, receipt=None,
+                detail=operation.detail or "投递已取消", skipped=True,
+            )
         if state is OperationState.succeeded:
             return DeliveryOutcome(
                 operation_id=operation.id,

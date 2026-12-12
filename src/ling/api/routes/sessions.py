@@ -397,7 +397,7 @@ async def _deliver_manual(conversation, connector, window, *, subject, text, out
             is_group=window_target(window)[1] == "group", attachments=outgoing,
         ),
         actor_id=window.actor_id, subject_id=subject,
-        payload_extra={"manual_window_id": window.id},
+        manual_send=True, payload_extra={"manual_window_id": window.id},
         plan_id=plan, part_ordinal=0,
     )
     if not outcome.delivered:

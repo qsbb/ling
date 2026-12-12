@@ -40,7 +40,7 @@ const settingLabels: Record<string, string> = {
   'dialogue.reply_when_available': 'QQ 私聊有空才回',
   'dialogue.inbound_merge_enabled': '连发合并',
   'dialogue.group_attention_deferred': '普通群消息稍后查看',
-  'dialogue.group_reply_delivery_enabled': '群轮询回复投递',
+  'dialogue.group_reply_delivery_enabled': '群聊回复投递',
   'dialogue.group_turn_budget': '群聊发言预算',
 };
 
