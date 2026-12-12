@@ -648,3 +648,22 @@ async def test_share_reconsideration_reads_current_state_only_for_its_audience(
         assert not any(s in prompt for s in ("有点不安", "别处的私事", "起因", "不复制私聊原因"))
     final, = await _candidates()
     assert final.state == "rejected" and not final.draft_text and len(transport.sent) == before
+
+
+async def test_unknown_energy_still_allows_a_share_decision(logged_in, monkeypatch):
+    from ling.domains.presence.service import PresenceService
+
+    await _base(logged_in, monkeypatch)
+    await _activity(logged_in, place_id="qa-qingtong", state="completed", evidence_kind="simulated_outcome")
+    await worker.handle_proactive_collect({})
+
+    async def unavailable(self, **kwargs):
+        raise RuntimeError("状态读取失败")
+
+    monkeypatch.setattr(PresenceService, "snapshot", unavailable)
+    model = _SharingModel("share")
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", model)
+    await worker.handle_proactive_draft({})
+    assert json.loads(model.prompts[0])["当前精力"] == "状态未知"
+    row, = await _candidates()
+    assert row.draft_text

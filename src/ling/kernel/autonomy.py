@@ -873,7 +873,7 @@ def make_situation_reader(
         from ling.domains.presence.load import InteractionLoadService
         from ling.domains.presence.service import PresenceService
 
-        availability = "available"
+        availability = "unknown"
         load_text = ""
         band = "low"
         try:
