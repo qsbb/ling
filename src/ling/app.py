@@ -307,6 +307,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         if not should_start_external_connectors(app.state.settings):
             return {}
         from connectors.qqbot.connector import QQBotConnector
+        from connectors.qqbot.evidence import scope as official_scope
         from connectors.qqbot.ws_gateway import QQBotGateway
 
         runtime_settings = _ov.ConnectorRuntimeSettings().with_values(_cf.SCOPE_QQBOT, values)
@@ -314,6 +315,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         if not runtime_settings.qqbot_enabled or not config.configured:
             return {}
         connector = QQBotConnector(config)
+        connector._official_binding = official_scope(settings.actor_id, instance_id, connector.configured_account_id)
+        connector._qq_ref_box = box
         gateway = QQBotGateway(
             connector=connector,
             app=app,

@@ -131,6 +131,7 @@ class QQBotConnector(ChannelConnector):
         # 若回复由另一个副本发出，本副本没有窗口，会退化成"需要主动推送权限"
         # 并如实拒绝（见 settings 与 docs 的限制说明）。
         self._official_binding: Any = None
+        self._qq_ref_box: Any = None
         self._event_native: OrderedDict[str, str] = OrderedDict()
         self._passive: dict[str, _PassiveWindow] = {}
         self._recent_windows: OrderedDict[tuple[str, str], None] = OrderedDict()

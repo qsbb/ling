@@ -282,10 +282,11 @@ async def load_window_connector(
         if instance_key is not None:
             ids = [key for key in ids if key == instance_key]
         connector: ChannelConnector
+        box = SecretBox(settings)
         for channel, instance_id in ids:
             config = await ov.resolve_field_values(
                 session, scope=channel, instance_id=instance_id, settings=settings,
-                box=SecretBox(settings), include_secrets=True,
+                box=box, include_secrets=True,
             )
             values = config.fields_by_key()
             if str(values.get(f"LING_{channel.upper()}_INSTANCE_ID") or "") != namespace:
@@ -301,6 +302,7 @@ async def load_window_connector(
 
                 bot = QQBotConnector(ov.build_qqbot_config_from(values))
                 bot._official_binding = official_scope(settings.actor_id, instance_id, bot.configured_account_id)
+                bot._qq_ref_box = box
                 connector = bot
             setattr(connector, "_ling_instance_key", (channel, instance_id))  # noqa: B010 - runtime metadata
             setattr(connector, "_ling_config_generation", config.generation)  # noqa: B010 - runtime metadata

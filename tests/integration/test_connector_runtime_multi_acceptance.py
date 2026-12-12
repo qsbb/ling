@@ -992,6 +992,51 @@ async def test_asr_download_and_completion_use_audio_origin_instance(
         assert phrases[instance_id] in users[0].text
 
 
+async def _push_event(env: TestEnv, instance_id: str, *, allowed: bool) -> None:
+    event = "C2C_MSG_RECEIVE" if allowed else "C2C_MSG_REJECT"
+    body = json.dumps({
+        "op": 0, "t": event, "id": f"push-{instance_id}-{event}",
+        "app_id": _values("qqbot", instance_id)["LING_QQBOT_APP_ID"],
+        "d": {"openid": OPENID, "timestamp": int(time.time()) - int(allowed)},
+    }).encode()
+    response = await _post(env, "qqbot", instance_id, body)
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "official_event_observed", response.text
+
+
+async def _pair_for_delivery(env: TestEnv, scope: str) -> Any:
+    runtime = await _pair(env, scope)
+    if scope == "qqbot":
+        # 冷启动续发和直接投递均无被动回复锚点，各实例须独立获得当前受众的许可。
+        for instance_id in ("alpha", "bravo"):
+            await _push_event(env, instance_id, allowed=True)
+    return runtime
+
+
+async def test_qqbot_push_evidence_survives_reload_but_not_revocation(
+    logged_in: TestEnv, protocol_wire: ProtocolWire,
+) -> None:
+    runtime = await _pair(logged_in, "qqbot")
+    original = runtime.connector("qqbot", "alpha")
+    await _push_event(logged_in, "alpha", allowed=True)
+    changed = {**_values("qqbot", "alpha"), "LING_QQBOT_SUPPORTS_GROUP": True}
+    response = await _save(logged_in, "qqbot", "alpha", changed, generation=1)
+    assert response.status_code == 202, response.text
+    alpha = runtime.connector("qqbot", "alpha")
+    assert alpha and alpha is not original
+    bravo = runtime.connector("qqbot", "bravo")
+    protocol_wire.calls.clear()
+    async with session_scope() as session:
+        assert not (await _deliver_direct(session, logged_in, bravo, "未授权的实例")).delivered
+    async with session_scope() as session:
+        result = await _deliver_direct(session, logged_in, alpha, "重载后恢复授权")
+        assert result.delivered, result.detail
+    await _push_event(logged_in, "alpha", allowed=False)
+    async with session_scope() as session:
+        assert not (await _deliver_direct(session, logged_in, alpha, "已撤销")).delivered
+    assert [call["host"] for call in protocol_wire.sends()] == ["alpha.qqbot.example.test"]
+
+
 async def _pending_delivery(env: TestEnv, window_id: str, text: str) -> tuple[str, str]:
     """Persist a finished turn and its interrupted delivery for the real worker."""
     turn_id = f"turn_accept_{uuid.uuid4().hex}"
@@ -1052,7 +1097,7 @@ async def test_worker_resumes_delivery_using_each_persisted_window_instance(
     from ling.worker import handle_delivery_reconcile
 
     env = logged_in
-    await _pair(env, scope)
+    await _pair_for_delivery(env, scope)
     await _chat(env, monkeypatch)
     await _bind(env, scope)
     # A worker process resolves its settings from get_settings rather than the
@@ -1331,7 +1376,7 @@ async def test_acquired_worker_connector_rechecks_committed_instance_change(
     from ling.domains.goals import delivery_reconcile
 
     env = logged_in
-    await _pair(env, scope)
+    await _pair_for_delivery(env, scope)
     await _chat(env, monkeypatch)
     await _bind(env, scope)
     monkeypatch.setattr("ling.config.get_settings", lambda: env.settings)
@@ -1604,7 +1649,7 @@ async def test_lifecycle_lock_refuses_target_without_blocking_other_instance(
     scope: str,
 ) -> None:
     env = logged_in
-    runtime = await _pair(env, scope)
+    runtime = await _pair_for_delivery(env, scope)
     alpha = runtime.connector(scope, "alpha")
     bravo = runtime.connector(scope, "bravo")
     assert alpha is not None and bravo is not None
@@ -1648,7 +1693,7 @@ async def test_candidate_configuration_pauses_target_and_refreshes_cached_head(
     preload_head: bool,
 ) -> None:
     env = logged_in
-    runtime = await _pair(env, scope)
+    runtime = await _pair_for_delivery(env, scope)
     alpha = runtime.connector(scope, "alpha")
     bravo = runtime.connector(scope, "bravo")
     assert alpha is not None and bravo is not None
