@@ -338,7 +338,7 @@ class AwarenessService:
             (r"我住在\s*([^\s，。,.！!？?]{1,20})", "这个人住在 {0}"),
             (r"我养了\s*([^\s，。,.！!？?]{1,20})", "这个人养了 {0}"),
         )
-        from ling.domains.memory.mention_policy import clause_level_personal_fact_gate
+        from ling.domains.personal_facts import clause_level_personal_fact_gate
 
         # 只把完整陈述提升为跨窗口事实。疑问、假设和引语仍留在当轮对话。
         clauses = []
