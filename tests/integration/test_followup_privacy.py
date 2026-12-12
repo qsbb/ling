@@ -41,6 +41,8 @@ class Router:
         "forget_before_draft",
         "revoke_before_draft",
         "forget_after_sent",
+        "silent_revoke",
+        "silent_send",
     ],
 )
 async def test_contact(logged_in, monkeypatch, change):
@@ -52,7 +54,7 @@ async def test_contact(logged_in, monkeypatch, change):
         if _is_choice_call(messages):
             output = json.dumps(
                 {
-                    "respond": True,
+                    "respond": not change.startswith("silent"),
                     "reason": "想接话",
                     "length": "normal",
                     "followup": {"after_minutes": 2, "goal": "想和对方再聊聊青桐街"},
@@ -65,10 +67,19 @@ async def test_contact(logged_in, monkeypatch, change):
             async for event in original(config, profile=profile, messages=messages, **kw):
                 yield event
 
-    monkeypatch.setattr(live, "stream", think)
-    transport, wid = await _base(env, monkeypatch)
+    if change.startswith("silent"):
+        transport, wid = await _base(env, monkeypatch)
+        before = len(transport.sent)
+        monkeypatch.setattr(live, "stream", think)
+        text = "青桐街的梧桐又开花了。"
+        response = await _qq(env, 689751, text)
+        assert response["decision"] == "silence" and len(transport.sent) == before
+        m = await _row(text)
+    else:
+        monkeypatch.setattr(live, "stream", think)
+        transport, wid = await _base(env, monkeypatch)
+        m = await _row(FACT)
     monkeypatch.setattr(live, "stream", original)
-    m = await _row(FACT)
     async with session_scope() as s:
         i = await s.scalar(
             select(IntentRow).where(
@@ -81,7 +92,8 @@ async def test_contact(logged_in, monkeypatch, change):
     await worker.handle_intent_tick({})
     async with session_scope() as s:
         oid = (await s.get(IntentRow, iid)).handoff_ref.removeprefix("opportunity:")
-    m = await _row(FACT)
+    if change.startswith("silent"):
+        change = "revoke" if change == "silent_revoke" else "none"
 
     async def forget():
         async with session_scope() as s:
@@ -130,3 +142,45 @@ async def test_contact(logged_in, monkeypatch, change):
                 assert not router.calls
             elif change != "pause":
                 assert draft and not opp.draft_text
+
+
+@pytest.mark.parametrize("change", ["none", "revoke", "forget"])
+async def test_activity_followup_keeps_original_source(logged_in, monkeypatch, change):
+    from ling.domains.intent.service import IntentService
+    from ling.infra.models import ActivityRow
+
+    env = logged_in
+    transport, wid = await _base(env, monkeypatch)
+    source = await _row(FACT)
+    async with session_scope() as db:
+        original = await IntentService(db, actor_id=env.settings.actor_id).propose(
+            kind="act", goal="了解青桐街", source_kind="message", source_ref=f"msg:{source.id}",
+            subject_id=env.subject_id, window_id=wid,
+        )
+    await worker.handle_intent_tick({})
+    async with session_scope() as db:
+        aid = await db.scalar(select(ActivityRow.id).where(ActivityRow.intent_id == original.intent_id))
+
+    async def choose(*args, **kwargs):
+        yield ModelChunk(delta='{"action":"reach_out","goal":"想再聊一聊青桐街"}'), StreamOutcome()
+
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", SimpleNamespace(stream=choose))
+    await worker.handle_activity_intent_step({"activity_id": aid, "step": 0})
+    await worker.handle_intent_tick({})
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", Router())
+    await worker.handle_proactive_draft({})
+    async with session_scope() as db:
+        followup = await db.scalar(select(IntentRow).where(IntentRow.source_ref == f"activity:{aid}"))
+        assert followup and followup.state == "handed_off"
+        oid = followup.handoff_ref.removeprefix("opportunity:")
+        assert (await db.get(ProactiveOpportunity, oid)).draft_text
+        memory_id = await db.scalar(select(MemoryRow.id).where(MemoryRow.source_message_id == source.id))
+    if change == "revoke":
+        await _consent(env, "proactive_contact", granted=False)
+    elif change == "forget":
+        assert (await env.client.post(f"/v1/memory/{memory_id}/forget")).json()["forgotten"]
+        async with session_scope() as db:
+            assert not (await db.get(ProactiveOpportunity, oid)).draft_text
+    before = len(transport.sent)
+    await worker.handle_proactive_dispatch({})
+    assert len(transport.sent) - before == int(change == "none")

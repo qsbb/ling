@@ -36,6 +36,7 @@ from ling.infra.models import (
 )
 from ling.kernel.activity_focus import current_view
 from ling.kernel.audience import AudienceSnapshot
+from ling.kernel.intent_handoff import contact_grant_current, speech_source_available
 from ling.ports.config import DialoguePolicy
 from ling.settings.service import published_memory_policy
 from ling.settings.user_preferences import load_user_timezone
@@ -177,9 +178,7 @@ async def share_evidence(
         return None
     if await has_open_purge(session, subject_id=row.subject_id):
         return None
-    grant = await ConsentService(session).get(row.subject_id, "proactive_contact")
-    if (not grant.granted or grant.revision != row.source_consent_revision
-            or (grant.valid_until is not None and grant.valid_until <= now)):
+    if not await contact_grant_current(session, row, now):
         return None
     policy = await published_memory_policy(session)
     if policy.max_injected_memories <= 0:
@@ -253,8 +252,6 @@ async def share_decision(
     session: AsyncSession, row: ProactiveOpportunity, *, now: datetime, in_conversation: bool = False,
     evidence: ShareEvidence | None = None,
 ) -> ShareDecision | None:
-    from ling.kernel.intent_handoff import speech_source_available
-
     if not await speech_source_available(session, row, now=now):
         return ShareDecision("原来想提起这件事的来源现在不可用", True)
     if row.reason_code == REASON_COMMITMENT_DUE or row.kind in {"commitment_due", "user_asked_later"}:
@@ -274,9 +271,7 @@ async def share_decision(
         return ShareDecision("用户已设定话题边界", True) if blocks_topic(topic, boundaries) else None
     item = evidence or await share_evidence(session, row, now=now)
     if item is None:
-        grant = await ConsentService(session).get(row.subject_id, "proactive_contact")
-        if (not grant.granted or grant.revision != row.source_consent_revision
-                or (grant.valid_until is not None and grant.valid_until <= now)):
+        if not await contact_grant_current(session, row, now):
             return ShareDecision("主动联系授权已失效", True)
         return ShareDecision("共同经历已不可用", True)
     if blocks_topic(f"{topic} {item.place.name} {item.source.text}", boundaries):

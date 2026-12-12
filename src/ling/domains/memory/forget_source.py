@@ -7,6 +7,7 @@ from datetime import datetime
 from sqlalchemy import and_, case, cast, delete, or_, select, update
 from sqlalchemy.dialects.postgresql import JSONB, array, insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from ling.domains.goals.service import (
     commitment_source_available,
@@ -17,6 +18,7 @@ from ling.domains.memory.astrbot_import import lock_archive_account
 from ling.domains.memory.purge import PURGEABLE_TOPICS
 from ling.domains.memory.service import active_source
 from ling.infra.models import (
+    ActivityRow,
     AwarenessItemRow,
     CommitmentRow,
     EntityRow,
@@ -285,11 +287,19 @@ async def apply_source_forget(
     await session.execute(delete(RelationshipPreference).where(
         RelationshipPreference.subject_id == subject_id, RelationshipPreference.source_message_id == message_id,
     ))
-    # A conversational follow-up refers to the message directly, without a memory id.
+    # 跟进可能直接引用原消息，也可能引用由消息发起的活动。
+    refs_for_message = (f"msg:{message_id}", f"message:{message_id}")
+    parent = aliased(IntentRow)
+    activities = select("activity:" + ActivityRow.id).join(parent, ActivityRow.intent_id == parent.id).where(
+        parent.subject_id == subject_id, parent.window_id == window_id, parent.source_kind == "message",
+        parent.source_ref.in_(refs_for_message),
+    )
     linked = (
         IntentRow.subject_id == subject_id, IntentRow.window_id == window_id,
-        IntentRow.kind == "reach_out", IntentRow.source_kind == "message",
-        IntentRow.source_ref.in_((f"msg:{message_id}", f"message:{message_id}")),
+        IntentRow.kind == "reach_out", or_(
+            and_(IntentRow.source_kind == "message", IntentRow.source_ref.in_(refs_for_message)),
+            and_(IntentRow.source_kind == "activity", IntentRow.source_ref.in_(activities)),
+        ),
     )
     await session.execute(update(IntentRow).where(*linked).values(
         goal="来源已遗忘", rationale=None,
