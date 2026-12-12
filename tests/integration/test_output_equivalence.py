@@ -19,13 +19,16 @@
 from __future__ import annotations
 
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 from sqlalchemy import update
 
 from ling.contracts.v1 import Origin, Visibility
 from ling.domains.awareness.service import AwarenessService
+from ling.domains.persona.living_state import LIVING_STATE_FILENAME, LivingStateStore
 from ling.infra.db import session_scope
 from ling.infra.models import MemoryRow, Window
 from ling.kernel.context import ContextCompiler
@@ -56,7 +59,7 @@ async def _window(env: TestEnv, *, visibility: str = "subject_private", title: s
 async def _compile(env: TestEnv, window_id: str, text: str, *, is_group: bool) -> list[tuple[str, str]]:
     """编译并返回 (role, content) 序列——这就是"模型实际看到的东西"。"""
     async with session_scope() as session:
-        compiled = await ContextCompiler(session).compile(
+        compiled = await ContextCompiler(session, data_dir=env.settings.data_dir).compile(
             subject_id=env.subject_id,
             window_id=window_id,
             user_text=text,
@@ -284,3 +287,22 @@ async def test_compilation_is_deterministic(logged_in: TestEnv) -> None:
     first = await _compile(logged_in, window_id, "你好", is_group=False)
     second = await _compile(logged_in, window_id, "你好", is_group=False)
     assert first == second
+
+
+async def test_comparison_reads_only_its_own_living_state(
+    logged_in: TestEnv, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """另一个环境的状态变化不能干扰对照，本环境的变化仍应可见。"""
+    settings = logged_in.settings
+    fallback = replace(settings, data_dir=tmp_path)
+    monkeypatch.setattr("ling.kernel.context.get_settings", lambda: fallback)
+    window_id = await _window(logged_in)
+    baseline = await _compile(logged_in, window_id, "你好", is_group=False)
+
+    outside = LivingStateStore(tmp_path / LIVING_STATE_FILENAME)
+    outside.update(settings.actor_id, social_battery=0.1)
+    assert await _compile(logged_in, window_id, "你好", is_group=False) == baseline
+
+    local = LivingStateStore(settings.data_dir / LIVING_STATE_FILENAME)
+    local.update(settings.actor_id, social_battery=0.1)
+    assert await _compile(logged_in, window_id, "你好", is_group=False) != baseline

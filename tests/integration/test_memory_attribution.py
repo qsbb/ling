@@ -41,7 +41,7 @@ async def test_awareness(logged_in, monkeypatch, mode, text, expected):
     async def inspect(visibility):
         wid = await _window(env, visibility=visibility, title="新窗口")
         async with session_scope() as s:
-            result = await ContextCompiler(s).compile(
+            result = await ContextCompiler(s, data_dir=env.settings.data_dir).compile(
                 subject_id=env.subject_id, window_id=wid, user_text="今天怎么样"
             )
             return [m.content for m in result.messages if line in m.content]
