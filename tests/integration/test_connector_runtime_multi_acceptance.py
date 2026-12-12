@@ -824,6 +824,9 @@ async def test_onebot_group_audio_requires_mention_and_rechecks_access(
 ) -> None:
     env = logged_in
     await _pair(env, "onebot")
+    # Text-only adapters use automatic transcription for explicit mentions.
+    # Native readers independently choose qq_open in test_qq_dynamic_turn.
+    monkeypatch.setattr("ling.models.router.provider_native_tools_support", lambda _provider: False)
     await _chat(env, monkeypatch, asr=True)
     granted = await env.client.put("/v1/consents", json={"scope": "media.inbound", "granted": True})
     assert granted.status_code == 200, granted.text
