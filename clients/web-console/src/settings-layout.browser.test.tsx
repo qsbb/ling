@@ -20,7 +20,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { chromium, type Browser, type BrowserContext, type Page } from 'playwright';
 import { createServer, type ViteDevServer } from 'vite';
 import react from '@vitejs/plugin-react';
-import type { ProfileDraftInput, ProfileResolution } from './types';
+import type { ProfileDraftInput, ProfileResolution, QuickConfigRow } from './types';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const { version }: { version: string } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
@@ -1098,6 +1098,29 @@ describe('模型设置 · 职责分工', () => {
       expect(writes).toEqual([]);
     }, TIMEOUT);
   }
+
+  it('快速配置按服务端结果区分群聊跟随行动、停用和日常槽位', async (ctx) => {
+    if (skip(ctx)) return;
+    const page = await openModelSettings();
+    const writes = recordWrites(page);
+    const preview = '**/v1/settings/quick-config/preview';
+    const row = { profile: 'dialogue.group', ...everyday, change: '保持', change_kind: 'same' } as const;
+    const cases: QuickConfigRow[] = [
+      { ...row, slot: null, follows: 'life.action', slot_label: '跟随 · 行动判断' },
+      { ...row, slot: null, slot_label: '已停用', provider_id: null, model_id: null },
+      { ...row, slot: 'daily', slot_label: '日常' },
+    ];
+    for (const item of cases) {
+      await page.route(preview, (route) => route.fulfill(json({
+        rows: [item], profiles: [], summary: { total: 1, overrides: 0, still_unavailable: 0 },
+      })), { times: 1 });
+      await page.getByRole('button', { name: '快速配置' }).click();
+      const dialog = page.getByRole('dialog', { name: '快速配置' });
+      expect(await dialog.locator('td[data-label="配置为"]').textContent()).toBe(item.slot_label);
+      await dialog.getByRole('button', { name: '取消' }).click();
+    }
+    expect(writes).toEqual([]);
+  }, TIMEOUT);
 
   it('快速配置说明上游影响，只合并确认过的范围，保存时保留未发布和隐藏职责', async (ctx) => {
     if (skip(ctx)) return;

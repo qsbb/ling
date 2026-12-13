@@ -395,7 +395,8 @@ export interface SlotDraftInput {
 /** 快速配置二次确认里的一行。 */
 export interface QuickConfigRow {
   profile: string;
-  slot: string;
+  slot: string | null;
+  follows?: string;
   slot_label: string;
   provider_id: string | null;
   model_id: string | null;
