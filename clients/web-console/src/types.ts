@@ -1764,6 +1764,9 @@ export interface ReflectionScope {
 export interface ReflectionNode {
   name: string;
   text: string;
+  meaning?: string;
+  view?: string;
+  uncertainty?: string;
   children: ReflectionNode[];
 }
 
@@ -1771,6 +1774,7 @@ export interface ReflectionRevision {
   revision: string;
   created_at: string;
   reason: 'exchange' | 'reread' | 'clear';
+  change?: string;
   nodes: ReflectionNode[];
   evidence: Array<{
     message_id: string;
