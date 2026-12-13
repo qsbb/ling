@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryConflictInbox } from './components/MemoryConflictInbox';
 import { memoryTabFromHref, memoryTabHref } from './components/MemoryPage';
 import type { MemoryConflictsResponse } from './types';
@@ -47,28 +47,30 @@ describe('MemoryConflictInbox', () => {
     expect(memoryTabHref('conflicts')).toBe('/memory?tab=conflicts');
   });
 
-  it('renders conflict clusters and resolves via mark_historical', async () => {
-    const onLoad = vi.fn(async () => sampleConflicts());
+  it.each([
+    ['mark_historical', 'conflict-history-mem_b', '另外 1 条将标为历史', 'mem_b'],
+    ['keep_one', 'conflict-keep-mem_b', '另外 1 条将被撤回', 'mem_b'],
+    ['retract_all', 'conflict-retract-all-single_value:lives_in:subject_private', '这组 2 条记忆将全部撤回', null],
+  ] as const)('先核对作用范围，取消无写入，确认后只提交所选操作 %s', async (action, button, effect, keep) => {
     const onResolve = vi.fn(async (_request: import('./types').MemoryConflictResolveRequest) => ({
-      action: 'mark_historical' as const,
-      updated_count: 1,
-      kept_memory_id: 'mem_b',
+      action, updated_count: keep ? 1 : 2, kept_memory_id: keep,
     }));
+    render(<MemoryConflictInbox onLoad={async () => sampleConflicts()} onResolve={onResolve} />);
+    const open = await screen.findByTestId(button);
+    fireEvent.click(open);
+    expect(onResolve).not.toHaveBeenCalled();
+    const dialog = screen.getByRole('dialog');
+    expect(dialog.textContent).toContain(effect);
+    if (keep) expect(dialog.textContent).toContain('用户住在 上海');
+    fireEvent.click(within(dialog).getByText('取消'));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(onResolve).not.toHaveBeenCalled();
 
-    render(<MemoryConflictInbox onLoad={onLoad} onResolve={onResolve} />);
-
-    expect(await screen.findByText('用户住在 北京')).toBeTruthy();
-    expect(screen.getByText('用户住在 上海')).toBeTruthy();
-
-    fireEvent.click(screen.getByTestId('conflict-history-mem_b'));
-
-    await waitFor(() => {
-      expect(onResolve).toHaveBeenCalledTimes(1);
-    });
+    fireEvent.click(open);
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: /^确认/ }));
+    await waitFor(() => expect(onResolve).toHaveBeenCalledOnce());
     expect(onResolve.mock.calls[0]?.[0]).toMatchObject({
-      action: 'mark_historical',
-      keep_memory_id: 'mem_b',
-      target_memory_ids: ['mem_a', 'mem_b'],
+      action, keep_memory_id: keep, target_memory_ids: ['mem_a', 'mem_b'],
     });
     expect(await screen.findByTestId('conflicts-notice')).toBeTruthy();
   });

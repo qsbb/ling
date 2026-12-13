@@ -93,7 +93,7 @@
 
 .mem-conflicts__grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr));
   gap: 10px;
 }
 
@@ -130,3 +130,17 @@
   gap: 8px;
   margin-top: auto;
 }
+
+.mem-conflicts__confirm {
+  width: min(26rem, 92vw);
+  padding: 20px;
+  color: var(--ink);
+  background: var(--paper-raised);
+  border: 1px solid var(--line-strong);
+  border-radius: 14px;
+  overflow-wrap: anywhere;
+}
+
+.mem-conflicts__confirm::backdrop { background: rgb(0 0 0 / 38%); }
+.mem-conflicts__confirm h3 { margin: 0 0 12px; }
+.mem-conflicts__confirm .mem-conflicts__actions { justify-content: flex-end; }

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api';
 import { explainError, type ExplainedError } from '../errors';
 import { formatDateTime } from '../format';
@@ -34,13 +34,58 @@ export interface MemoryConflictInboxProps {
   onResolve?: (body: MemoryConflictResolveRequest) => Promise<MemoryConflictResolveResponse>;
 }
 
+type Resolution = {
+  cluster: MemoryConflictCluster;
+  action: MemoryConflictResolveAction;
+  keepMemoryId?: string;
+};
+
+function ConfirmResolution({ value, cancel, confirm }: {
+  value: Resolution;
+  cancel: () => void;
+  confirm: () => void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const { cluster, action, keepMemoryId } = value;
+  const keep = cluster.items.find(item => item.memory_id === keepMemoryId);
+  const total = cluster.items.length;
+  const historical = action === 'mark_historical';
+  const effect = historical
+    ? `另外 ${total - 1} 条将标为历史，不再作为现行记忆。`
+    : action === 'keep_one'
+      ? `另外 ${total - 1} 条将被撤回，不再参与召回。`
+      : `这组 ${total} 条记忆将全部撤回，不再参与召回。`;
+  useEffect(() => {
+    const node = dialog.current!;
+    if (node.showModal) node.showModal();
+    else node.open = true;
+    return () => node.close?.();
+  }, []);
+
+  return (
+    <dialog ref={dialog} className="mem-conflicts__confirm" aria-labelledby="conflict-confirm-title"
+      onCancel={cancel}>
+      <h3 id="conflict-confirm-title">{keep ? '保留此条' : '全部撤回'} · {SLOT_LABELS[cluster.slot] ?? cluster.slot}</h3>
+      {keep && <p className="mem-conflicts__text">{keep.text}</p>}
+      <p>{effect}</p>
+      <div className="mem-conflicts__actions">
+        <button type="button" className="btn mem-action" onClick={cancel}>取消</button>
+        <button type="button" className={`btn mem-action ${historical ? 'btn--primary' : 'mem-action--danger'}`}
+          onClick={confirm}>{historical ? '确认标为历史' : '确认撤回'}</button>
+      </div>
+    </dialog>
+  );
+}
+
 export function MemoryConflictInbox({
   onLoad = api.listMemoryConflicts,
   onResolve = api.resolveMemoryConflict,
 }: MemoryConflictInboxProps = {}): React.ReactElement {
   const [clusters, setClusters] = useState<MemoryConflictCluster[]>([]);
   const [loading, setLoading] = useState(true);
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [pending, setPending] = useState<Resolution | null>(null);
+  const [saving, setSaving] = useState(false);
+  const busy = loading || saving || pending !== null;
   const [error, setError] = useState<ExplainedError | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -69,12 +114,9 @@ export function MemoryConflictInbox({
     return () => controller.abort();
   }, [load]);
 
-  async function handleResolve(
-    cluster: MemoryConflictCluster,
-    action: MemoryConflictResolveAction,
-    keepMemoryId?: string,
-  ): Promise<void> {
-    setBusyId(cluster.conflict_id);
+  async function handleResolve({ cluster, action, keepMemoryId }: Resolution): Promise<void> {
+    setPending(null);
+    setSaving(true);
     setError(null);
     setNotice(null);
     try {
@@ -100,7 +142,7 @@ export function MemoryConflictInbox({
     } catch (err) {
       setError(explainError(err));
     } finally {
-      setBusyId(null);
+      setSaving(false);
     }
   }
 
@@ -112,7 +154,7 @@ export function MemoryConflictInbox({
           <button
             type="button"
             className="btn mem-action"
-            disabled={loading}
+            disabled={busy}
             data-testid="conflicts-refresh"
             onClick={() => void load()}
           >
@@ -141,7 +183,6 @@ export function MemoryConflictInbox({
 
         <div className="mem-conflicts__list">
           {clusters.map((cluster) => {
-            const busy = busyId === cluster.conflict_id;
             return (
               <article
                 key={cluster.conflict_id}
@@ -163,7 +204,7 @@ export function MemoryConflictInbox({
                     className="btn mem-action mem-action--danger"
                     disabled={busy}
                     data-testid={`conflict-retract-all-${cluster.conflict_id}`}
-                    onClick={() => void handleResolve(cluster, 'retract_all')}
+                    onClick={() => setPending({ cluster, action: 'retract_all' })}
                   >
                     全部撤回
                   </button>
@@ -184,9 +225,9 @@ export function MemoryConflictInbox({
                           className="btn btn--primary mem-action"
                           disabled={busy}
                           data-testid={`conflict-keep-${item.memory_id}`}
-                          onClick={() => void handleResolve(cluster, 'keep_one', item.memory_id)}
+                          onClick={() => setPending({ cluster, action: 'keep_one', keepMemoryId: item.memory_id })}
                         >
-                          保留此条
+                          保留此条，撤回其余
                         </button>
                         {cluster.kind === 'single_value_slot' ? (
                           <button
@@ -194,7 +235,7 @@ export function MemoryConflictInbox({
                             className="btn mem-action"
                             disabled={busy}
                             data-testid={`conflict-history-${item.memory_id}`}
-                            onClick={() => void handleResolve(cluster, 'mark_historical', item.memory_id)}
+                            onClick={() => setPending({ cluster, action: 'mark_historical', keepMemoryId: item.memory_id })}
                           >
                             保留此条，其余标为历史
                           </button>
@@ -208,6 +249,8 @@ export function MemoryConflictInbox({
           })}
         </div>
       </section>
+      {pending && <ConfirmResolution value={pending} cancel={() => setPending(null)}
+        confirm={() => void handleResolve(pending)} />}
     </div>
   );
 }
