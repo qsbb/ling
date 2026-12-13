@@ -28,7 +28,7 @@ import {
   parseChannelRef,
   SessionSidebar,
 } from './components/SessionSidebar';
-import type { SessionRecord, UserInfo } from './types';
+import type { SessionRecord, TurnView, UserInfo } from './types';
 import type { UiMessage } from './useChat';
 
 // `usePersonaName` 会请求 /v1/persona；渲染断言里不需要网络，固定成「灵」。
@@ -127,11 +127,13 @@ function liChunks(html: string): string[] {
     .map((chunk) => chunk);
 }
 
-function renderMessages(messages: UiMessage[], variant: 'web' | 'group' | 'private'): string {
+function renderMessages(
+  messages: UiMessage[], variant: 'web' | 'group' | 'private', activeTurn: TurnView | null = null,
+): string {
   return renderToStaticMarkup(
     <MessageList
       messages={messages}
-      activeTurn={null}
+      activeTurn={activeTurn}
       live={null}
       loading={false}
       variant={variant}
@@ -378,27 +380,25 @@ describe('发言人分层', () => {
     expect(rows.map((row) => row.showSpeaker)).toEqual([true, true]);
   });
 
-  it('左右只按"谁说的"分：她自己（actor）在右，别人（user）在左——网页会话', () => {
+  it('网页会话中我在右侧，Ling 在左侧', () => {
     const rows = buildDialogueRows(
       [messageFixture({ key: 'u1', text: '在吗' }), messageFixture({ key: 'a1', role: 'actor' })],
       'web',
     );
-    // 用户原话：左边是其他人，右边是 bot 自己。这一条以前是反的。
-    expect(rows[0]?.own).toBe(false);
+    expect(rows[0]?.own).toBe(true);
     expect(rows[0]?.inbound).toBe(false);
-    expect(rows[1]?.own).toBe(true);
+    expect(rows[1]?.own).toBe(false);
     expect(rows[0]?.speaker).toBeNull();
   });
 
-  it('渠道会话同一套规则：她的回复在右，群成员的发言在左', () => {
+  it.each(['private', 'group'] as const)('平台会话 %s 保持她的回复在右，对方在左', (variant) => {
     const rows = buildDialogueRows(
       [
         messageFixture({ key: 'm1', senderName: '阿懒', senderId: '100200300' }),
         messageFixture({ key: 'a1', role: 'actor', text: '嗯' }),
       ],
-      'group',
+      variant,
     );
-    // 以前群会话里 user 与 actor 全都靠左（row.own 恒 false），分不出谁是谁
     expect(rows.map((row) => row.own)).toEqual([false, true]);
     expect(rows[0]?.inbound).toBe(true);
     expect(rows[1]?.speaker).toBeNull();
@@ -525,7 +525,7 @@ describe('消息列表渲染', () => {
     expect(html).not.toContain('已送达');
   });
 
-  it('网页会话：她的回复在右（message--own / row-reverse），我的话在左', () => {
+  it('和 Ling 聊天时发言人、头像和状态跟随各自的气泡', () => {
     const html = renderMessages(
       [
         messageFixture({ key: 'u1', text: '在吗', senderName: '主人', senderId: 'web' }),
@@ -534,24 +534,35 @@ describe('消息列表渲染', () => {
       'web',
     );
     expect(html).not.toContain('message__sender');
-    // 她的行：靠右那一套；我的行：靠左那一套
     const rows = liChunks(html);
     const actorRow = rows.find((row) => row.includes('data-role="actor"')) ?? '';
     const userRow = rows.find((row) => row.includes('data-role="user"')) ?? '';
-    expect(actorRow).toContain('message--own');
-    expect(userRow).toContain('message--inbound');
-    expect(userRow).not.toContain('message--own');
+    expect(actorRow).toContain('message--actor message--inbound');
+    expect(actorRow).toContain('message__avatar--self');
+    expect(actorRow).toContain('aria-label="灵"');
+    expect(actorRow).not.toContain('message__meta--own');
+    expect(userRow).toContain('message--user message--own');
+    expect(userRow).toContain('message__avatar--member');
+    expect(userRow).toContain('message__meta--own');
+    expect(userRow).not.toContain('aria-label="灵"');
     // `data-role` 不变（选择器契约）
     expect(html).toContain('data-role="actor"');
     expect(html).toContain('data-role="user"');
   });
 
-  it('她的消息在右时头像仍在行内（与气泡同侧）且 aria-label 是她', () => {
-    const html = renderMessages(
-      [messageFixture({ key: 'a1', role: 'actor', text: '在', state: 'completed' })],
-      'web',
-    );
-    expect(html).toContain('aria-label="灵"');
+  it.each(['web', 'private', 'group'] as const)('%s 的生成占位与流式消息和最终回复同侧', (variant) => {
+    const turn: TurnView = {
+      turn_id: 't', state: 'streaming', attempt: 1, model_label: null, error_code: null, retriable: false,
+    };
+    const side = variant === 'web' ? 'message--inbound' : 'message--own';
+    const user = messageFixture({ key: 'u', text: '在吗' });
+    const pending = renderMessages([user], variant, turn);
+    expect(pending).toContain('message--actor ' + side + ' message--generating');
+    const live = renderMessages([user, messageFixture({
+      key: 'a', role: 'actor', state: 'streaming', turnId: 't', text: '在',
+    })], variant, turn);
+    expect(live).toContain('message--actor ' + side);
+    expect(live).not.toContain('message--generating');
   });
 
   it('群会话左右：她的话在右，群成员在左（同一份 DOM 两种方向）', () => {

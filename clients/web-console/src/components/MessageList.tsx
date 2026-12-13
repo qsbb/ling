@@ -71,15 +71,9 @@ export interface SpeakerLabel {
 
 export interface DialogueRow {
   message: UiMessage;
-  /**
-   * **她自己说的话**（`role=actor`）：靠右、用她那一侧的泡泡。
-   *
-   * 这里是"谁在说话"，不是"谁发起的这次请求"——原来按
-   * `variant === 'web' && role === 'user'` 算，于是渠道会话里她和群成员
-   * 全挤在左边，群里根本看不出哪句是她的。
-   */
+  /** 从当前会话视角靠右的气泡。发言人、头像与操作权限始终按 message.role 判断。 */
   own: boolean;
-  /** 别人说的话（`role=user`）：靠左；渠道会话里还要署名。 */
+  /** 渠道会话中需要标明发言人的来信。 */
   inbound: boolean;
   speaker: SpeakerLabel | null;
   /** 同一个人连续多条只署一次；换人必须重新署名。 */
@@ -276,6 +270,10 @@ export function normalizeSilenceReason(value: string | null | undefined): string
   return text ? text.replace(/\s+/g, ' ') : null;
 }
 
+function rightSideRole(variant: DialogueVariant): UiMessage['role'] {
+  return variant === 'web' ? 'user' : 'actor';
+}
+
 /**
  * 把消息列表编组成渲染行。
  *
@@ -305,14 +303,7 @@ export function buildDialogueRows(
       previousSpeaker = null;
       continue;
     }
-    /*
-     * 左右统一成「她 → 右，别人 → 左」，两种会话都一视同仁。
-     *
-     * 判据只看 `role`：`actor` 永远是她；`user` 在网页会话里是浏览器前面
-     * 这位、在渠道会话里是群里/对面的某个人——**都不会是"她自己"**。
-     * 所以不再需要 `variant`，但保留参数签名（调用方与测试都在用）。
-     */
-    const own = message.role === 'actor';
+    const own = message.role === rightSideRole(variant);
     const speaker = speakerLabel(message, variant);
     const speakerKey = speaker ? `${speaker.name}|${speaker.id ?? ''}|${message.senderAvatarUrl ?? ''}` : null;
     const showSpeaker = speaker !== null && speakerKey !== previousSpeaker;
@@ -1072,7 +1063,7 @@ export function MessageList({
   };
 
   const resolveSenderName = (row: DialogueRow): string => {
-    if (row.own) return actorName;
+    if (row.message.role === 'actor') return actorName;
     if (row.speaker?.name) return row.speaker.name;
     return cleanText(row.message.senderName) ?? (variant === 'web' ? '我' : '对方');
   };
@@ -1300,6 +1291,7 @@ export function MessageList({
       </div>
     );
   };
+  const actorOnRight = rightSideRole(variant) === 'actor';
   const showGeneratingRow =
     activeTurn !== null &&
     (live === null || live.turnId !== activeTurn.turn_id) &&
@@ -1388,21 +1380,14 @@ export function MessageList({
             !quote &&
             !message.recalledAt;
 
-          /*
-           * 行的左右只由"是谁说的"决定（与 `role` 一一对应）：
-           * - 她：`message--actor`（右对齐）+ `message--own`（她的气泡色）；
-           * - 别人：`message--user`（左对齐）+ `message--inbound`（对方的泡泡）。
-           *
-           * `message--actor` / `message--user` 这两个类以前就存在（选择器和测试
-           * 都在用），只是含义从"谁发起的请求"变成"谁说的话"——`data-role`
-           * 仍是权威且不变。
-           */
+          const isActor = message.role === 'actor';
           const isHighlighted = Boolean(
             highlightMessageId && message.messageId === highlightMessageId,
           );
           const rowClass = [
             'message',
-            row.own ? 'message--actor message--own' : 'message--user message--inbound',
+            isActor ? 'message--actor' : 'message--user',
+            row.own ? 'message--own' : 'message--inbound',
             row.speaker && !row.showSpeaker ? 'message--continued' : '',
             grouped ? 'message--grouped' : '',
             isHighlighted ? 'message--highlighted' : '',
@@ -1476,23 +1461,18 @@ export function MessageList({
                     </span>
                   </label>
                 ) : null}
-                {/*
-                  头像与气泡**同侧**：她的话语在右，头像也在右（CSS 的
-                  `row-reverse` 把它甩到气泡右边）；别人的头像在左。
-                  DOM 顺序始终"头像 → 正文"，视觉左右只由 CSS 决定——
-                  这样键盘/读屏的阅读顺序不因左右对调而颠倒。
-                */}
-                {row.own ? (
+                {/* 头像始终属于发言人，左右由行样式处理。 */}
+                {isActor ? (
                   actorAvatar
                 ) : (
                   <span
                     className="message__avatar message__avatar--member"
-                    data-tone={avatarTone(message.senderId ?? row.speaker?.name ?? message.key)}
+                    data-tone={avatarTone(variant === 'web' ? 'web' : message.senderId ?? row.speaker?.name ?? message.key)}
                     aria-hidden="true"
                   >
                     <PlatformAvatar
                       url={message.senderAvatarUrl}
-                      fallback={avatarInitial(row.speaker?.name ?? message.senderName)}
+                      fallback={avatarInitial(resolveSenderName(row))}
                     />
                   </span>
                 )}
@@ -1753,16 +1733,16 @@ export function MessageList({
                     塞进 `message__text` 会让正文与播放器互相挤。所以挂在气泡**下面**，
                     与撤回卡片同一位置约定（"紧贴这条消息"）。
 
-                    只画她自己说的（`row.own`）：用户的语音属于入站媒体，另一套授权。
+                    只画她自己说的（`role=actor`）：用户的语音属于入站媒体，另一套授权。
                   */}
-                  {row.own && voiceFor(message.messageId) ? (
+                  {isActor && voiceFor(message.messageId) ? (
                     <VoicePlayer
                       voice={voiceFor(message.messageId)!}
                       onPlayed={onVoicePlayed}
                       refreshUrl={onRefreshVoiceUrl}
                     />
                   ) : null}
-                  {row.own && canViewVoiceTranscript && message.outputModality === 'voice' ? (
+                  {isActor && canViewVoiceTranscript && message.outputModality === 'voice' ? (
                     <OperatorSpeechText messageId={message.messageId ?? message.key} />
                   ) : null}
                   {message.state === 'failed' ? (
@@ -1874,7 +1854,7 @@ export function MessageList({
         ) : null}
 
         {showGeneratingRow && activeTurn ? (
-          <li className="message message--actor message--own message--generating" data-role="actor">
+          <li className={`message message--actor ${actorOnRight ? 'message--own' : 'message--inbound'} message--generating`} data-role="actor">
             {actorAvatar}
             <div className="message__body">
               <div className="message__bubble message__bubble--streaming">
@@ -1884,7 +1864,7 @@ export function MessageList({
                   <i />
                 </span>
               </div>
-              <div className="message__meta message__meta--own">
+              <div className={`message__meta${actorOnRight ? ' message__meta--own' : ''}`}>
                 <span className="state state--streaming">
                   <span className="state__pulse" aria-hidden="true" />
                   服务端仍在生成

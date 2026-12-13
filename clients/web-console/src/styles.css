@@ -1025,17 +1025,7 @@ button {
   }
 }
 
-/*
- * 左右只表示"谁说的话"，两种会话一致：
- *
- * - `role=actor`（她自己）→ `.message--own`：贴右，头像排到气泡右侧；
- * - `role=user`（别人）→ `.message--inbound`：贴左，头像在左。
- *
- * 之前是"网页会话里我发的靠右、群里全靠左"，于是群里她和群成员挤在同一边，
- * 看不出哪句是她的（用户原话：左右区分没做好，左边应该是其他人）。
- * 行方向用 `row-reverse` 而不是把头像挪到 DOM 后面：键盘/读屏顺序仍是
- * "头像 → 正文"，只有视觉左右翻转。
- */
+/* 右侧是当前发送方，网页中是用户，平台会话中是 Ling。DOM 保持头像在正文前。 */
 .message--own {
   flex-direction: row-reverse;
   justify-content: flex-start;
