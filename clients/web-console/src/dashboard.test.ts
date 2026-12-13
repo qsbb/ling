@@ -169,7 +169,7 @@ function shellChrome(html: string): string {
  */
 const PRIMARY_NAV = [
   { testid: 'nav-agent-chat', label: '和 Ling 聊天' },
-  { testid: 'nav-chat', label: '平台对话' },
+  { testid: 'nav-chat', label: '平台会话' },
   { testid: 'nav-dashboard', label: '总览' },
   { testid: 'nav-memory', label: '记忆' },
   { testid: 'nav-world', label: '世界' },

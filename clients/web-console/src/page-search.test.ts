@@ -4,6 +4,13 @@ import { activeNavId, allowedPages } from './components/Navigation';
 import { parseRoute, routePath } from './route';
 
 describe('正式系统目录和搜索', () => {
+  it('新旧名称都能打开平台会话，和 Ling 聊天仍使用独立入口', () => {
+    for (const term of ['平台会话', '平台对话', '会话管理']) {
+      expect(searchPages(false, false, term)[0]).toMatchObject({ label: '平台会话', path: '/' });
+    }
+    expect(searchPages(false, false, '和 Ling 聊天')[0]?.path).toBe('/chat');
+  });
+
   it('十二项全部可以由地址回到原分类', () => {
     const owner = allowedPages(true, false).slice(9);
     expect(owner.map(p => p.label)).toEqual([

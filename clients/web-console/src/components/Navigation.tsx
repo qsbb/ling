@@ -54,7 +54,7 @@ export interface NavItemSpec {
 export const NAV_REGISTRY: readonly NavItemSpec[] = [
   { id: 'dashboard', testid: 'nav-dashboard', label: '总览', path: '/dashboard', group: 'interaction' },
   { id: 'agentChat', testid: 'nav-agent-chat', label: '和 Ling 聊天', path: '/chat', group: 'interaction' },
-  { id: 'chat', testid: 'nav-chat', label: '平台对话', path: '/', group: 'interaction' },
+  { id: 'chat', testid: 'nav-chat', label: '平台会话', path: '/', group: 'interaction' },
   { id: 'memory', testid: 'nav-memory', label: '记忆', path: '/memory', group: 'character' },
   { id: 'persona', testid: 'nav-persona', label: '人设', path: '/persona', group: 'character' },
   { id: 'relationships', testid: 'nav-relationships', label: '关系', path: '/relationships', group: 'character' },

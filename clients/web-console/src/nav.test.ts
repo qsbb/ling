@@ -51,7 +51,7 @@ const EXPECTED_ORDER = [
   'nav-dashboard', 'nav-agent-chat', 'nav-chat', 'nav-memory', 'nav-persona',
   'nav-relationships', 'nav-world', 'nav-live', 'nav-desktop', 'nav-version',
 ];
-const EXPECTED_LABELS = ['总览', '和 Ling 聊天', '平台对话', '记忆', '人设', '关系', '世界', '直播', '桌面'];
+const EXPECTED_LABELS = ['总览', '和 Ling 聊天', '平台会话', '记忆', '人设', '关系', '世界', '直播', '桌面'];
 const EXPECTED_ORDER_MEMBER = EXPECTED_ORDER.filter((id) => id !== 'nav-live' && id !== 'nav-desktop');
 const EXPECTED_LABELS_MEMBER = EXPECTED_LABELS.filter((label) => label !== '直播' && label !== '桌面');
 
@@ -205,7 +205,7 @@ function activeTestId(html: string): string | null {
 /* ------------------------------------------------------------------ 顺序 */
 
 describe('日常和系统各自的导航顺序与权限', () => {
-  it('日常区分 Web 聊天与平台对话，直播和桌面归入活动组', () => {
+  it('日常区分 Web 聊天与平台会话，直播和桌面归入活动组', () => {
     expect(testidsIn(navigationRegion(renderShell({ name: 'dashboard' })))).toEqual(EXPECTED_ORDER);
   });
 

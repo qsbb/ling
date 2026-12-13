@@ -11,6 +11,7 @@ interface Page {
 }
 
 const aliases: Partial<Record<NavSectionId, string>> = {
+  chat: '平台对话 会话管理',
   logs: '管理 系统 维护 待处理 异常 问题',
   messages: '入站 没回复 回复慢 第二条才回 发送不确定 回执',
   performance: '耗时 延迟 阶段 首字 趋势',
