@@ -805,7 +805,7 @@ async def handle_relationship_update(payload: dict) -> None:
 
     from ling.contracts.v1 import Origin
     from ling.domains.affect.service import AffectService
-    from ling.domains.relationship.continuity import interaction_kind
+    from ling.domains.relationship.continuity import interaction_kind, poll_source
     from ling.domains.relationship.service import RelationshipService
 
     subject_id = payload.get("subject_id")
@@ -844,7 +844,8 @@ async def handle_relationship_update(payload: dict) -> None:
         from sqlalchemy import select
 
         from ling.domains.memory.purge import claim_still_valid
-        from ling.infra.models import Message, Subject
+        from ling.infra.memory_privacy import active_message
+        from ling.infra.models import Message, Subject, Window
 
         await session.execute(select(Subject.id).where(Subject.id == subject_id).with_for_update())
         if not await claim_still_valid(session) or await session.scalar(
@@ -855,12 +856,36 @@ async def handle_relationship_update(payload: dict) -> None:
             ).limit(1)
         ):
             return
-        source = await session.scalar(select(Message).where(
-            Message.turn_id == turn_id, Message.role == "user", Message.sender_subject_id == subject_id,
-            Message.retracted_at.is_(None), Message.memory_hidden_at.is_(None),
-        ).order_by(Message.sequence.desc()).limit(1))
-        special = interaction_kind(source.text) if source is not None else None
-        kind = special or _classify(source.text if source is not None else user_text)
+        window_id = payload.get("window_id")
+        poll_id = payload.get("poll_target_message_id")
+        if poll_id is not None:
+            turn = await session.get(Turn, turn_id)
+            if turn is None or turn.window_id != window_id or not isinstance(poll_id, str):
+                return
+            source = await poll_source(
+                session, window_id=window_id, subject_id=subject_id, message_id=poll_id,
+            )
+            if source is None or source.text != user_text:
+                return
+        else:
+            sources = select(Message).where(
+                Message.turn_id == turn_id, Message.role == "user",
+                Message.sender_subject_id == subject_id, active_message(),
+            )
+            if window_id:
+                sources = sources.where(Message.window_id == window_id)
+            source = await session.scalar(sources.order_by(Message.sequence.desc()).limit(1))
+            if source is None:
+                # Old group jobs contain a synthetic multi-speaker prompt. Only
+                # legacy offline events without a stored turn can use their text.
+                if await session.get(Turn, turn_id) is not None:
+                    return
+                window = await session.get(Window, window_id) if window_id else None
+                if window is not None and is_group_visibility(window.visibility):
+                    return
+        if source is not None:
+            user_text = source.text
+        kind = (interaction_kind(user_text) if source is not None else None) or _classify(user_text)
         if kind is not None:
             actor_id = get_settings().actor_id
             await RelationshipService(session, actor_id=actor_id).record_event(
@@ -877,7 +902,6 @@ async def handle_relationship_update(payload: dict) -> None:
             # 另给一条强度很低的全局趋势，让"一个人有连续心情"成立，
             # 但不携带原因与对象。
             affect = AffectService(session, actor_id=actor_id)
-            window_id = payload.get("window_id")
 
             async def _bump(
                 emotion: str, strong: float, global_delta: float, cause: str
@@ -3112,6 +3136,7 @@ async def _reply_in_group_window(  # noqa: ANN001
         persona_id=snapshot.persona,
         cancels=CancelRegistry(),
         stage_reply_for_delivery=is_focused or not allow_delivery,
+        poll_target_message_id=result.target_message_id,
         deliver_gate=lambda: current_worker_source(session, window, getattr(result, "target_message_id", None)),
         # 群聊自动回复同样走记忆检索：没有这个读取器就只能用环境变量那套。
         secret_reader=_SECRET_CACHE.get,

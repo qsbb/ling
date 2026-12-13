@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ling.contracts.v1 import Origin
 from ling.domains.relationship.preferences import blocks_topic, preference_scope, preferences
 from ling.domains.relationship.service import RelationshipService
+from ling.infra.memory_privacy import active_message
 from ling.infra.models import Message, RelationshipEvent, RelationshipState, Window
 
 _IMPRESSION = re.compile(r"我(?:刚才)?(?:以为|还以为|感觉|觉得)你(?:可能|有点|好像|是)?(?:难过|失落|不高兴|生气|很累|在忙)")
@@ -32,6 +33,26 @@ def interaction_kind(text: str) -> str | None:
         if pattern.search(plain):
             return kind
     return None
+
+
+async def poll_source(
+    session: AsyncSession, *, window_id: str, subject_id: str, message_id: str,
+) -> Message | None:
+    """Resolve the same live speaker before queuing and before recording a poll event."""
+    from ling.domains.memory.experience import has_forward_preview
+    from ling.kernel.visibility import is_group_visibility
+
+    window = await session.get(Window, window_id)
+    if window is None or not is_group_visibility(window.visibility):
+        return None
+    source = await session.scalar(select(Message).where(
+        Message.id == message_id, Message.window_id == window_id, Message.role == "user",
+        Message.sender_subject_id == subject_id, Message.recovery_record_only.is_(False),
+        active_message(),
+    ).execution_options(populate_existing=True))
+    if source is None or await has_forward_preview(session, window, source):
+        return None
+    return source
 
 
 async def note_impression(

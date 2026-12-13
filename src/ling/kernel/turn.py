@@ -835,6 +835,9 @@ class TurnCoordinator:
         deliver_gate: Callable[[], Awaitable[bool]] | None = None,
         # Focused QQ uses a private worker queue, then promotes only confirmed parts.
         stage_reply_for_delivery: bool = False,
+        # Group workers create one coordinator per batch. Only the selected
+        # speaker's message can supply personal facts, never the batch prompt.
+        poll_target_message_id: str | None = None,
         allow_self_recall: bool = True,
         private_ticket: TicketResume | None = None,
         # 默认读取本轮生效配置。显式传值的调用方仍需提供自己的注册表。
@@ -883,6 +886,7 @@ class TurnCoordinator:
         self._private_ticket = private_ticket
         if stage_reply_for_delivery and stream_log is not None:
             raise ValueError("staged replies require a private, non-replayable queue")
+        self._poll_target_message_id = poll_target_message_id
         self._stage_reply_for_delivery = stage_reply_for_delivery
         self._allow_self_recall = allow_self_recall
 
@@ -3637,8 +3641,15 @@ class TurnCoordinator:
                             )
                 except Exception as exc:
                     logger.warning("本轮跟进意图未保存 type=%s", type(exc).__name__)
-        # A poll prompt can include other visible speakers. Never attribute that
-        # synthetic batch to the selected participant for memory or relationship writes.
+        if derive_input_facts and self._poll_target_message_id is not None:
+            from ling.domains.relationship.continuity import poll_source
+
+            original = await poll_source(
+                conversation.session, window_id=window_id, subject_id=subject_id,
+                message_id=self._poll_target_message_id,
+            )
+            derive_input_facts = original is not None
+            user_text = original.text if original is not None else ""
         if derive_input_facts:
             # 跨会话意识：从本轮用户输入派生"事实"条目（ADR-0004）。
             # 只在 continuous 模式生效；sealed/per_window 时 service 内部直接返回空。
@@ -3712,6 +3723,8 @@ class TurnCoordinator:
                         "window_id": window_id,
                         "turn_id": turn_id,
                         "user_text": user_text,
+                        **({"poll_target_message_id": self._poll_target_message_id}
+                           if self._poll_target_message_id is not None else {}),
                         "attempt": attempt,
                         "source_account": source_account,
                     },
