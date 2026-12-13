@@ -322,6 +322,8 @@ describe('对话工具设置', () => {
     expect(await page.getByText('已发布的对话工具开关：关闭', { exact: true }).isVisible()).toBe(true);
     expect(await page.getByText('快速对话：已带工具收到响应（不等于已执行）', { exact: true }).isVisible()).toBe(true);
     expect(await page.getByText('深入对话：有协议编码，尚无工具请求证据', { exact: true }).isVisible()).toBe(true);
+    expect(await page.getByText('LING_BRAVE_SEARCH_API_KEY', { exact: true }).isVisible()).toBe(true);
+    expect(await page.getByText(/本地知识库/).first().isVisible()).toBe(true);
     expect(await page.getByText('旧插件：已停用', { exact: true }).isVisible()).toBe(true);
   }, TIMEOUT);
 

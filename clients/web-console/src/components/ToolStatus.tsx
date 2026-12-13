@@ -53,7 +53,12 @@ export function ToolStatus() {
                 <li key={profile}>{PROFILES[profile] ?? profile}：{STATES[state] ?? '未知'}</li>
               ))}
             </ul>
-            <p>公开网页搜索：{status.search_configured ? '已配置密钥' : '未配置 Brave Search 密钥'}</p>
+            {status.search_configured ? <p>公开网页搜索已配置 Brave Search 密钥。</p> : (
+              <p className="connector-card__guidance">
+                内置网页搜索未配置。查询本地知识库不会访问互联网。如需联网搜索，请向 API 和 Worker
+                传入 <code>LING_BRAVE_SEARCH_API_KEY</code> 并重建容器。
+              </p>
+            )}
             {grantError&&<p role="status">{grantError}</p>}
             {status.manifest_valid ? (
               status.plugins.length ? (
