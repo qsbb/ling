@@ -1199,6 +1199,30 @@
   color: var(--ink-soft);
 }
 
+.reflection-body .reflection-note {
+  margin: 4px 0;
+  font-size: 13px;
+  color: var(--ink-soft);
+}
+
+.reflection-note span {
+  margin-right: 8px;
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.reflection-compare section {
+  margin-top: 8px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--paper);
+}
+
+.reflection-compare time {
+  display: block;
+  margin-bottom: 6px;
+}
+
 .reflection-evidence {
   border-block: 1px solid var(--line-hairline);
 }

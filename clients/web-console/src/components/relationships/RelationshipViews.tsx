@@ -31,7 +31,10 @@ function ViewNodes({ nodes }: { nodes: ReflectionNode[] }) {
       {nodes.map((node, index) => (
         <li key={index}>
           {node.name && <strong>{node.name}</strong>}
-          {node.text && <p>{node.text}</p>}
+          {node.meaning && <p className="reflection-note"><span>她的定义</span>{node.meaning}</p>}
+          {node.view && <p>{node.view}</p>}
+          {node.uncertainty && <p className="reflection-note"><span>还不确定</span>{node.uncertainty}</p>}
+          {!node.view && !node.meaning && !node.uncertainty && node.text && <p>{node.text}</p>}
           {node.children.length > 0 && <ViewNodes nodes={node.children} />}
         </li>
       ))}
@@ -58,12 +61,14 @@ function problem(cause: unknown) {
 
 type Action = { kind: 'forget'; messageId: string } | { kind: 'clear' };
 
-function RevisionContent({ scope, version, canClear, onDelete }: {
+function RevisionContent({ scope, version, earlier, canClear, onDelete }: {
   scope: ReflectionScope;
   version: ReflectionRevision;
+  earlier?: ReflectionRevision;
   canClear: boolean;
   onDelete: (action: Action) => void;
 }) {
+  const [comparing, setComparing] = useState(false);
   const [action, setAction] = useState<Action | null>(null);
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => { if (action) dialog.current?.showModal(); }, [action]);
@@ -72,6 +77,21 @@ function RevisionContent({ scope, version, canClear, onDelete }: {
     <>
       {version.nodes.length > 0 ? <ViewNodes nodes={version.nodes} /> : (
         <p className="page__hint">{version.reason === 'clear' ? '这个会话里的看法已清空。' : '暂无可读的看法。'}</p>
+      )}
+      {version.change && <p className="reflection-note"><span>改观的缘由</span>{version.change}</p>}
+      {earlier && earlier.nodes.length > 0 && (
+        <div className="reflection-compare">
+          <button type="button" className="btn btn--ghost" aria-expanded={comparing}
+            onClick={() => setComparing(!comparing)}>{comparing ? '收起对照' : '对照较早版本'}</button>
+          {comparing && (
+            <section aria-label="较早版本">
+              <time className="reflection-meta" dateTime={earlier.created_at}>
+                {formatSessionTime(earlier.created_at)} · {REASONS[earlier.reason]}
+              </time>
+              <ViewNodes nodes={earlier.nodes} />
+            </section>
+          )}
+        </div>
       )}
       {evidence.length > 0 ? (
         <details className="reflection-evidence">
@@ -162,8 +182,9 @@ function ScopeDetail({ scope, reload }: { scope: ReflectionScope; reload: (notic
 
   if (error) return <ReadError message={error} onRetry={() => reload()} />;
   if (!data || saving) return <p role="status">{saving ? '正在处理…' : '正在读取看法…'}</p>;
-  const version = revision ? data.history.find((item) => item.revision === revision) : data.current;
   const current = data.current;
+  const index = revision ? data.history.findIndex((item) => item.revision === revision) : -1;
+  const version = revision ? data.history[index] : current;
   return (
     <>
       <div className="reflection-versions">
@@ -181,7 +202,7 @@ function ScopeDetail({ scope, reload }: { scope: ReflectionScope; reload: (notic
         ) : current && <time dateTime={current.created_at}>{formatSessionTime(current.created_at)} · {REASONS[current.reason]}</time>}
       </div>
       {version ? (
-        <RevisionContent key={version.revision} scope={scope} version={version}
+        <RevisionContent key={version.revision} scope={scope} version={version} earlier={data.history[index + 1]}
           canClear={!revision && data.can_clear === true} onDelete={(action) => void remove(action, version)} />
       ) : <p className="page__hint">这个会话目前没有可读的看法。</p>}
     </>

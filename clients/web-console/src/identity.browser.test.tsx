@@ -1207,8 +1207,11 @@ function viewData(): RelationshipReflection {
     scope_id: 'web', can_clear: true,
     current: {
       revision: 'r2', created_at: '2026-12-12T10:12:00Z', reason: 'exchange',
-      nodes: [{ name: '分享的方式', text: '他喜欢留下一段喜欢的文字。', children: [
-        { name: '读书时', text: '碰到有趣的句子，他会先抄下来，慢慢再和我聊。', children: [] },
+      change: '这次他把摘录拿给我看，我才注意到他是在等合适的时候。',
+      nodes: [{ name: '分享的方式', text: '我愿意和他聊些什么。\n我想和他交换最近喜欢的句子。',
+        meaning: '我愿意和他聊些什么。', view: '我想和他交换最近喜欢的句子。', children: [
+        { name: '读书时', text: '我很熟悉他摘录的习惯。\n还不知道他是否喜欢一起写。',
+          view: '我很熟悉他摘录的习惯。', uncertainty: '还不知道他是否喜欢一起写。', children: [] },
       ] }],
       evidence: [
         quote,
@@ -1265,7 +1268,7 @@ function pendingView() {
 describe('关系页 · Ling 的看法', () => {
   beforeEach(() => resetStore(SUBJECTS.slice(0, 1)));
 
-  for (const width of [1440, 375]) {
+  for (const width of [1440, 375, 320]) {
     it(`${width} 同名人群分开、按会话和修订查看层级与原话`, async (ctx) => {
       if (skip(ctx)) return;
       const { page } = await openRelations({ width, height: width === 375 ? 812 : 900 });
@@ -1276,10 +1279,26 @@ describe('关系页 · Ling 的看法', () => {
       expect(new URL(page.url()).searchParams.get('tab')).toBe('views');
       expect([...new Set(state.reads)]).toEqual([REFLECTIONS, REFLECTIONS + '/web']);
       expect(await panel.locator('li li').innerText()).toContain('读书时');
+      expect(await panel.getByText('我想和他交换最近喜欢的句子。', { exact: true }).count()).toBe(1);
+      expect(await panel.getByText('我愿意和他聊些什么。').count()).toBe(1);
+      expect(await panel.getByText('还不知道他是否喜欢一起写。').count()).toBe(1);
+      expect(await panel.getByText('这次他把摘录拿给我看', { exact: false }).count()).toBe(1);
+      expect(await panel.getByText('初印象').count()).toBe(0);
       expect(await panel.locator('article input, article textarea, [contenteditable=true]').count()).toBe(0);
       if (process.env.LING_RELATIONSHIP_SHOT_DIR) {
         await page.screenshot({ path: `${process.env.LING_RELATIONSHIP_SHOT_DIR}/p2-views-summary-${width}.png` });
       }
+      const compare = panel.getByRole('button', { name: '对照较早版本' });
+      await compare.click();
+      await panel.getByText('初印象').waitFor();
+      expect(await panel.getByText('分享的方式').count()).toBe(1);
+      expect(await panel.getByText('我的摘录本快写完了。').count()).toBe(0);
+      await assertNoHorizontalOverflow(page, `${width} 看法版本对照`);
+      if (process.env.LING_RELATIONSHIP_SHOT_DIR) {
+        await page.screenshot({ path: `${process.env.LING_RELATIONSHIP_SHOT_DIR}/p2-views-compare-${width}.png`, fullPage: true });
+      }
+      await panel.getByRole('button', { name: '收起对照' }).click();
+      expect(await panel.getByText('初印象').count()).toBe(0);
       await panel.getByText('查看依据 · 2 条').click();
       await panel.getByText('读到好玩的段落，我就会抄到本子上。').waitFor();
       expect(await panel.getByText('另一个窗口的内容').count()).toBe(0);
@@ -1295,6 +1314,9 @@ describe('关系页 · Ling 的看法', () => {
       expect(await panel.getByText('清空当前看法').count()).toBe(0);
       await panel.getByLabel('选择来源会话').selectOption('bot');
       await panel.getByText('他很少边走边看书。').waitFor();
+      expect(await panel.getByText('还不知道他是否喜欢一起写。').count()).toBe(0);
+      expect(await panel.getByText('这次他把摘录拿给我看', { exact: false }).count()).toBe(0);
+      expect(await compare.count()).toBe(0);
       await panel.getByText('目前没有可查看的依据。').waitFor();
       expect(await panel.getByText('初印象').count()).toBe(0);
       await panel.getByRole('button', { name: /小麦.*群聊/ }).click();

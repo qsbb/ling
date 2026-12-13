@@ -127,8 +127,8 @@ export function PersonProfile({ subjectId, own, owner }: {
           </div>}
         </fieldset> : <p>本人管理这份私密资料。你可以编辑 Ling 的关系备注，不会看到本人的资料或更改授权。</p>}
         {owner && <fieldset className="person-profile-fields" disabled={saving}>
-          <legend>Ling 对这个人的看法</legend>
-          <p>这些是私有设定，单向表示 Ling 的看法，不是对方的事实，也不参与权限或外发。</p>
+          <legend>Ling 对这个人的看法 · 手填设定</legend>
+          <p>手填内容仅作私有设定，不参与授权或外发。相处中形成的感受和历次修订可在「Ling 的看法」查看。</p>
           <label>关系 <input value={relationship} maxLength={48} placeholder="例如熟人、一起玩游戏的朋友"
             onChange={(e) => { setRelationship(e.target.value); setViewDirty(true); }} /></label>
           <label>印象 <textarea value={impression} maxLength={280} rows={3}
