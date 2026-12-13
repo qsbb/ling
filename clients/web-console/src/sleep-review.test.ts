@@ -23,6 +23,7 @@ import {
   errorReason,
   reviewStatusCopy,
   reasonDetail,
+  reviewDigest,
   sleepDateLabel,
   sourceSessionHref,
   speakerLabel,
@@ -115,6 +116,51 @@ describe('夜间回顾分区', () => {
 });
 
 /* ==================================================================== 两条轴 */
+
+describe('每晚的证据摘要', () => {
+  it('按每条记忆关联的不同轮次归并，多条来自同一轮只能算一次', () => {
+    const source = night().items[0]!;
+    const sample = night({ items: [
+      { ...source, memory_id: 'new', text: '去过石桥' },
+      source,
+      { ...source, memory_id: 'duplicate' },
+      { ...source, memory_id: 'again', turn_id: 'turn_b', window_id: 'win_b' },
+    ] });
+    const digest = reviewDigest(sample);
+    expect(digest).toEqual([
+      { excerpt: source.text, indexes: [1, 2, 3], turns: 2 },
+      { excerpt: '去过石桥', indexes: [0], turns: 1 },
+    ]);
+    expect(reviewDigest(sample)).toEqual(digest);
+    expect(render(h(SleepReviewNightCard, { night: sample })).split('data-testid="sleep-digest"')).toHaveLength(2);
+  });
+
+  it('有界摘录保留完整记录，不用无原话、空原文、仅角色回答或缺失来源的条目补位', () => {
+    const source = night().items[0]!;
+    const sample = night({ items: [
+      { ...source, memory_id: 'none', text: '无原话', original: [] },
+      { ...source, memory_id: 'blank', text: '空原文', original: [{ speaker: 'user', text: ' ', truncated: false }] },
+      { ...source, memory_id: 'reply', text: '只有角色回复', original: [{ speaker: 'Ling', text: '是吗', truncated: false }] },
+      { ...source, memory_id: 'missing', text: '缺来源', window_id: '' },
+      { ...source, original: [{ speaker: '用户', text: '我想养花', truncated: false }] },
+    ] });
+    expect(reviewDigest(sample)).toEqual([{ excerpt: source.text, indexes: [4], turns: 1 }]);
+    const long = night({ items: ['🍃'.repeat(30), '山茶', '白茶', '咖啡'].map((text, i) =>
+      ({ ...source, memory_id: String(i), text })) });
+    const parts = reviewDigest(long);
+    expect(parts).toHaveLength(3);
+    expect(parts[0]!.excerpt).toBe('🍃'.repeat(24) + '…');
+    expect(render(h(SleepReviewNightCard, { night: long }))).toContain('🍃'.repeat(30));
+    expect(render(h(SleepReviewNightCard, { night: long }))).toContain('咖啡');
+  });
+
+  it('状态变化时不从残留的条目拼出摘要', () => {
+    expect(reviewDigest(night())).toHaveLength(1);
+    expect(reviewDigest(night({ review_status: 'empty' }))).toEqual([]);
+    expect(reviewDigest(night({ review_status: 'unavailable' }))).toEqual([]);
+    expect(reviewDigest(night({ consolidation_state: 'failed' }))).toEqual([]);
+  });
+});
 
 describe('整理维度与回顾维度分开', () => {
   it('skipped + ready：正常结果，有可读条目且不带警示', () => {

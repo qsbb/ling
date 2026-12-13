@@ -22,7 +22,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import react from '@vitejs/plugin-react';
-import { chromium, type Browser, type BrowserContext, type Locator, type Page } from 'playwright';
+import { chromium, type Browser, type BrowserContext, type Locator, type Page, type Route } from 'playwright';
 import { createServer, type ViteDevServer } from 'vite';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 
@@ -235,6 +235,7 @@ describe('夜间回顾（真浏览器）', () => {
     expect(whole).toContain('整理完成');
     expect(whole).toContain('合并 2 组、归档 3 条');
     // 原话默认折叠，展开后能读到原句。
+    await review.getByTestId('sleep-evidence').first().locator('summary').first().click();
     const summary = review.getByText(/^原话 \d+ 条$/).first();
     await summary.click();
     await review.getByText('我每周给阳台的山茶浇水').first().waitFor({ state: 'visible' });
@@ -300,6 +301,7 @@ describe('夜间回顾（真浏览器）', () => {
     const { page } = await openReview({ review: [SKIPPED_READY] });
 
     // 先展开第一条的原话，点它的入口。
+    await page.getByTestId('sleep-evidence').locator('summary').first().click();
     const gardenRow = page.getByTestId('sleep-item-0');
     await gardenRow.getByText(/^原话 \d+ 条$/).click();
     const gardenOpen = gardenRow.getByTestId('sleep-open-source');
@@ -314,6 +316,7 @@ describe('夜间回顾（真浏览器）', () => {
     // 回看另一条的平台来源：应打开真正的会话页，而不是停在 Agent 聊天。
     await page.goBack();
     await page.waitForURL(/\?tab=review$/);
+    await page.getByTestId('sleep-evidence').locator('summary').first().click();
     const bridgeRow = page.getByTestId('sleep-item-1');
     await bridgeRow.getByText(/^原话 \d+ 条$/).click();
     const bridgeOpen = bridgeRow.getByTestId('sleep-open-source');
@@ -341,6 +344,84 @@ describe('夜间回顾（真浏览器）', () => {
     await shot(page, 'I-no-original-no-entry.png');
   }, CASE_TIMEOUT);
 
+  it('摘要汇总重复轮次，点选可直接核对每条来源，不混入梦境或其他日期', async () => {
+    const garden = SKIPPED_READY.items[0]!;
+    const items = [
+      SKIPPED_READY.items[1]!,
+      garden,
+      item('mem_again', garden.text, [{ speaker: '用户', text: '我还是每周给山茶浇水。' }]),
+    ];
+    const life = [{ kind: 'dream', text: '梦见去海边', status: '', source_id: 'dream', window_id: null, at: null }];
+    const { page } = await openReview({ review: [{ ...SKIPPED_READY, items, life }, OK_READY] });
+    const night = page.getByTestId('sleep-night').first();
+    const digest = night.getByTestId('sleep-digest');
+    expect(await textOf(digest)).toContain('2 轮对话');
+    expect(await digest.getByRole('button').allTextContents()).toEqual([garden.text, items[0]!.text]);
+    expect(await textOf(night.getByTestId('sleep-life-items'))).toContain('梦见去海边');
+    expect(await textOf(page.getByTestId('sleep-night').nth(1).getByTestId('sleep-digest'))).toContain('白茶');
+    expect(await night.getByTestId('sleep-open-source').first().isVisible()).toBe(false);
+    await shot(page, 'J-summary.png');
+    await digest.getByRole('button', { name: garden.text }).click();
+    for (const index of [1, 2]) {
+      const source = night.getByTestId(`sleep-item-${index}`);
+      expect(await textOf(source.locator('.sleep-originals'))).toContain(items[index]!.original[0]!.text);
+      expect(await source.getByTestId('sleep-open-source').getAttribute('data-window-id')).toBe(items[index]!.window_id);
+    }
+    expect(await night.getByTestId('sleep-item-0').locator('.sleep-originals').isVisible()).toBe(false);
+    await page.setViewportSize({ width: 375, height: 812 });
+    await digest.getByRole('button', { name: items[0]!.text }).click();
+    expect(await textOf(night.getByTestId('sleep-item-0').locator('.sleep-originals'))).toContain('城西那座石桥');
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    await shot(page, 'J-evidence-mobile.png');
+  }, CASE_TIMEOUT);
+
+  it('摘要刷新前清走旧证据，出错不回显，重试只显示已更正的内容', async () => {
+    const options: Options = { review: [SKIPPED_READY] };
+    const { page } = await openReview(options);
+    const nav = page.getByRole('navigation', { name: '记忆分区' });
+    const review = page.getByTestId('sleep-review');
+    await review.getByText('每周给阳台的山茶浇水').first().waitFor();
+    await nav.getByRole('link', { name: '记忆库', exact: true }).click();
+    await expect.poll(() => review.textContent()).not.toContain('山茶');
+    options.review = 'fail';
+    await nav.getByRole('link', { name: '夜间回顾', exact: true }).click();
+    await page.getByTestId('sleep-retry').waitFor();
+    expect(await textOf(review)).not.toContain('山茶');
+    options.review = [{ ...OK_READY, sleep_date: STAMP }];
+    await page.getByTestId('sleep-retry').click();
+    expect(await textOf(page.getByTestId('sleep-digest'))).toContain('白茶');
+    expect(await textOf(review)).not.toContain('山茶');
+    options.review = [{ ...EMPTY_SCOPE, sleep_date: STAMP }];
+    await nav.getByRole('link', { name: '记忆库', exact: true }).click();
+    await nav.getByRole('link', { name: '夜间回顾', exact: true }).click();
+    await page.getByTestId('sleep-review-note').waitFor();
+    expect(await textOf(review)).not.toContain('白茶');
+    expect(await page.getByTestId('sleep-digest').count()).toBe(0);
+  }, CASE_TIMEOUT);
+
+  it('过期响应在二次读取之后返回，不能复活已撤回的摘要', async () => {
+    const { page } = await openReview({ review: [OK_READY] });
+    await page.getByText('更喜欢喝白茶').first().waitFor();
+    const nav = page.getByRole('navigation', { name: '记忆分区' });
+    const library = nav.getByRole('link', { name: '记忆库', exact: true });
+    const review = nav.getByRole('link', { name: '夜间回顾', exact: true });
+    await library.click();
+    let hold!: (route: Route) => void;
+    const held = new Promise<Route>(resolve => { hold = resolve; });
+    await page.route(`**${REVIEW}`, route => hold(route), { times: 1 });
+    await review.click();
+    const late = await held;
+    await page.getByTestId('sleep-review').getByRole('status').waitFor();
+    await library.click();
+    await review.click();
+    expect(await textOf(page.getByTestId('sleep-digest'))).toContain('白茶');
+    await late.fulfill(json({ schema_version: 'v1', nights: [SKIPPED_READY] }));
+    await (await late.request().response())!.finished();
+    await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    expect(await textOf(page.getByTestId('sleep-digest'))).toContain('白茶');
+    expect(await textOf(page.getByTestId('sleep-review'))).not.toContain('山茶');
+  }, CASE_TIMEOUT);
+
   it('G 入口：夜间回顾是独立分区，切走再回来仍有内容', async () => {
     const { page } = await openReview({ review: [SKIPPED_READY] });
     const nav = page.getByRole('navigation', { name: '记忆分区', exact: true });
@@ -350,7 +431,7 @@ describe('夜间回顾（真浏览器）', () => {
     await page.waitForURL(/\/memory$/);
     await nav.getByRole('link', { name: '夜间回顾', exact: true }).click();
     await page.waitForURL(/\?tab=review$/);
-    expect(await textOf(page.getByTestId('sleep-review'))).toContain('每周给阳台的山茶浇水');
+    expect(await textOf(page.getByTestId('sleep-digest'))).toContain('每周给阳台的山茶浇水');
     await shot(page, 'G-navigation.png');
   }, CASE_TIMEOUT);
 });

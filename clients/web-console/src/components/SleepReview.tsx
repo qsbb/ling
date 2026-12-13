@@ -280,6 +280,74 @@ export function reasonDetail(night: SleepReviewNight): string | null {
   return null;
 }
 
+// 只归并完全相同的记忆，同一轮整理出多条也只计一次。不要把梦境、角色回答或
+// 其它晚上的内容补进来。索引只在本次响应内有效，避免撤回、更正后另有一份副本。
+export function reviewDigest(night: SleepReviewNight) {
+  if (night.review_status !== 'ready' || night.consolidation_state === 'failed') return [];
+  const groups = new Map<string, number[]>();
+  night.items.forEach((item, index) => {
+    const text = item.text.trim();
+    if (!text || !item.memory_id || !item.window_id || !item.turn_id) return;
+    if (!item.original.some(line => (line.speaker === '用户' || line.speaker === 'user') && line.text.trim())) return;
+    const indexes = groups.get(text) ?? [];
+    indexes.push(index);
+    groups.set(text, indexes);
+  });
+  // 先按全文归并再缩短，避免把开头相同但结论相反的两条记忆混成一条。
+  return Array.from(groups, ([text, indexes]) => {
+    const chars = Array.from(text);
+    const excerpt = chars.length > 24 ? chars.slice(0, 24).join('') + '…' : text;
+    const turns = new Set(indexes.map(index => night.items[index]!.turn_id)).size;
+    return { excerpt, indexes, turns };
+  }).sort((a, b) => b.turns - a.turns).slice(0, 3);
+}
+
+function ReviewMemories({ night, onOpenSource }: {
+  night: SleepReviewNight;
+  onOpenSource: (windowId: string) => void;
+}): React.ReactElement {
+  const digest = reviewDigest(night);
+  const evidence = React.useRef<HTMLDetailsElement>(null);
+  const rows = (
+    <ol className="sleep-rows" data-testid="sleep-items">
+      {night.items.map((item, index) => (
+        <SleepReviewRow key={item.memory_id} item={item} index={index} onOpenSource={onOpenSource} />
+      ))}
+    </ol>
+  );
+  if (!digest.length) return rows;
+
+  function reveal(indexes: number[]) {
+    const list = evidence.current;
+    if (!list) return;
+    list.open = true;
+    const entries = list.querySelectorAll('.sleep-row');
+    for (const index of indexes) {
+      const originals = entries[index]?.querySelector('details');
+      if (originals) originals.open = true;
+    }
+    entries[indexes[0]!]?.querySelector('summary')?.focus();
+  }
+
+  return (
+    <>
+      <p className="sleep-digest" data-testid="sleep-digest" aria-label="当晚摘要">
+        {digest.map(({ excerpt, turns, indexes }, index) => (
+          <React.Fragment key={indexes[0]}>
+            {index > 0 && '，'}
+            {turns > 1 ? `${turns} 轮对话都提到` : index === 0 ? '聊到了' : '还谈到'}
+            <button type="button" title="展开原话" onClick={() => reveal(indexes)}>{excerpt}</button>
+          </React.Fragment>
+        ))}。
+      </p>
+      <details ref={evidence} className="sleep-evidence" data-testid="sleep-evidence">
+        <summary className="sleep-row__summary">查看全部 {night.items.length} 条记忆</summary>
+        {rows}
+      </details>
+    </>
+  );
+}
+
 export function SleepReviewNightCard({
   night,
   onOpenSource = openSourceSession,
@@ -317,16 +385,7 @@ export function SleepReviewNightCard({
       {night.items.length > 0 ? (
         <div className="sleep-group">
           {night.life?.length ? <h3 className="sleep-section-title">整理后的记忆</h3> : null}
-          <ol className="sleep-rows" data-testid="sleep-items">
-            {night.items.map((item, index) => (
-              <SleepReviewRow
-                key={item.memory_id}
-                item={item}
-                index={index}
-                onOpenSource={onOpenSource}
-              />
-            ))}
-          </ol>
+          <ReviewMemories night={night} onOpenSource={onOpenSource} />
         </div>
       ) : null}
       {night.life?.length ? (

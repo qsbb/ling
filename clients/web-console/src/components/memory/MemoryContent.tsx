@@ -378,7 +378,7 @@ export function MemoryContent({ tab = 'content' }: { tab?: MemoryTab }): React.R
 
   const loadReview = useCallback(async () => {
     const requestId = ++reviewRequest.current;
-    setReview((current) => (current.data ? current : loadingSection<SleepReviewsResponse>()));
+    setReview(loadingSection<SleepReviewsResponse>());
     try {
       const data = await api.sleepReviews();
       if (requestId !== reviewRequest.current) return;
@@ -390,7 +390,13 @@ export function MemoryContent({ tab = 'content' }: { tab?: MemoryTab }): React.R
   }, []);
 
   useEffect(() => {
-    if (tab === 'review') void loadReview();
+    if (tab !== 'review') return;
+    void loadReview();
+    // 回顾的可读范围以最新一次读取为准。离开时移除原话并使在途请求失效。
+    return () => {
+      reviewRequest.current++;
+      setReview(loadingSection<SleepReviewsResponse>());
+    };
   }, [loadReview, tab]);
 
   const reviewReload = useCallback(() => {
