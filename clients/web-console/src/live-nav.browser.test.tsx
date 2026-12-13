@@ -182,7 +182,7 @@ interface Harness {
 async function open(
   path: string,
   options: {
-    user?: typeof OWNER | typeof MEMBER;
+    user?: typeof OWNER | typeof MEMBER | (Omit<typeof MEMBER, 'role'> & { role: 'admin' });
     /** `null` 表示「状态接口失效」（500）。 */
     current?: unknown | null;
     connectors?: unknown[];
@@ -284,6 +284,14 @@ async function open(
      */
     if (pathname === '/v1/settings/connectors') {
       await route.fulfill(json(CONNECTORS_VIEW()));
+      return;
+    }
+    if (pathname === '/v1/plugins') {
+      await route.fulfill(json({ plugins: [], legacy: [] }));
+      return;
+    }
+    if (pathname === '/v1/mcp/servers') {
+      await route.fulfill(json({ servers: [] }));
       return;
     }
     /*
@@ -490,6 +498,29 @@ describe('直播入口与工作台（真浏览器）', () => {
     await page.goto(`${baseUrl}/live`, { waitUntil: 'networkidle' });
     await visible(page.locator('.page__hint'));
     expect(await page.locator('.page__hint').textContent()).toContain('所有者');
+  }, TIMEOUT);
+});
+
+describe('系统管理入口', () => {
+  it('折叠侧栏下管理员可进入插件，返回时重新定位日常', async (ctx) => {
+    if (skip(ctx)) return;
+    const { page } = await open('/dashboard', { user: { ...MEMBER, role: 'admin' } });
+    const rail = page.getByTestId('sidenav');
+    await rail.getByTestId('nav-toggle').click();
+    expect(await rail.getAttribute('data-expanded')).toBe('false');
+    await rail.getByTestId('nav-system').click();
+    await url(page, /^\/dashboard$/);
+    await visible(rail.getByTestId('nav-plugins'));
+    expect(await rail.getByTestId('nav-backup').count()).toBe(0);
+    expect(await rail.getByTestId('nav-extensions').count()).toBe(0);
+    await rail.getByTestId('nav-plugins').click();
+    await url(page, /^\/settings\/plugins$/);
+    await visible(page.getByTestId('external-plugins-page'));
+    expect(await rail.getByTestId('nav-plugins').getAttribute('aria-current')).toBe('page');
+    await page.goBack();
+    await visible(rail.getByTestId('nav-dashboard'));
+    expect(await rail.getByTestId('nav-dashboard').getAttribute('aria-current')).toBe('page');
+    expect(await rail.getByTestId('nav-daily').getAttribute('aria-pressed')).toBe('true');
   }, TIMEOUT);
 });
 

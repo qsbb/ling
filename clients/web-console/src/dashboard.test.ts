@@ -168,12 +168,20 @@ function shellChrome(html: string): string {
  * 改名为 `nav-life`（路由仍是 `/life`，改名的是导航项）。
  */
 const PRIMARY_NAV = [
-  { testid: 'nav-chat', label: '对话' },
+  { testid: 'nav-agent-chat', label: '和 Ling 聊天' },
+  { testid: 'nav-chat', label: '平台对话' },
   { testid: 'nav-dashboard', label: '总览' },
   { testid: 'nav-memory', label: '记忆' },
   { testid: 'nav-world', label: '世界' },
   { testid: 'nav-persona', label: '人设' },
+  { testid: 'nav-relationships', label: '关系' },
+] as const;
+
+const SYSTEM_NAV = [
   { testid: 'nav-settings', label: '设置' },
+  { testid: 'nav-model', label: '模型与生成' },
+  { testid: 'nav-about', label: '版本与更新' },
+  { testid: 'nav-logs', label: '日志' },
 ] as const;
 
 /**
@@ -409,7 +417,7 @@ describe('路由表与页面表一一对应', () => {
 });
 
 describe('一级导航存在性契约', () => {
-  it('每个路由下，所有一级导航项都出现在外壳导航区里', () => {
+  it('每个路由下都有对应分区的一级导航入口', () => {
     // 导航不随页面消失：在每一条路由上都查一遍；而且必须真的在导航区，
     // 不是页面正文里某个同名的 testid。
     for (const name of ROUTE_NAMES) {
@@ -417,7 +425,9 @@ describe('一级导航存在性契约', () => {
       const chrome = shellChrome(html);
       // 导航区必须存在，且不能混进页面主区。
       expect(navRegion(html)).toContain('aria-label="主导航"');
-      for (const item of PRIMARY_NAV) {
+      const system = ['extensions', 'logs', 'settings', 'model', 'account', 'privacy', 'about',
+        'backup', 'connectors', 'plugins'].includes(name);
+      for (const item of system ? SYSTEM_NAV : PRIMARY_NAV) {
         const button = buttonWithTestId(chrome, item.testid);
         expect(button, `${name} 路由缺少一级导航项 ${item.testid}`).not.toBeNull();
         expect(button, `${name} 路由的 ${item.testid} 不是按钮`).toContain('<button');
@@ -453,7 +463,7 @@ describe('一级导航存在性契约', () => {
     // 回归锁：这些 testid 是 E2E 的公开选择器，改名必须同步改 E2E。
     expect(chrome).toContain('data-testid="nav-chat"');
     expect(chrome).toContain('data-testid="nav-dashboard"');
-    expect(chrome).toContain('data-testid="nav-settings"');
+    expect(shellChrome(renderShell({ name: 'settings' }))).toContain('data-testid="nav-settings"');
     expect(chrome).toContain('data-testid="nav-world"');
     expect(chrome).toContain('data-testid="nav-persona"');
     // 退出不是一级导航目的地，但它是外壳里的可点入口（桌面页头 / 窄屏抽屉）

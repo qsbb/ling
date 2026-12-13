@@ -1,13 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../../api';
 import { explainError } from '../../errors';
-import type { ProbeResult, ProfileResolution, ProviderDraftInput, ProviderView, SecretStatus } from '../../types';
+import type { ProbeResult, ProfileDraftInput, ProfileResolution, ProviderDraftInput, ProviderView, SecretStatus } from '../../types';
 import { PlusIcon, RefreshIcon } from '../Icons';
 import {
   LimitField,
   MsSwitch,
   PROVIDER_KIND_OPTIONS,
   baseUrlPlaceholder,
+  configuredFallback,
   describeModelProbe,
   kindLabel,
   modelProbeBlocker,
@@ -21,6 +22,8 @@ import {
 } from './shared';
 
 interface Props {
+  readOnly?: boolean;
+  profiles?: ProfileDraftInput[];
   knownKinds: readonly string[] | undefined;
   providers: ProviderDraftInput[];
   provider: ProviderDraftInput | undefined;
@@ -225,6 +228,8 @@ function EditProviderForm({
   supportsCatalog,
   probe,
   resolutions,
+  readOnly,
+  profiles = [],
   saving,
   dirtyCount,
   onPatch,
@@ -312,7 +317,7 @@ function EditProviderForm({
   return (
     <div className="ms-drawer__surface-content">
       <div className="ms-drawer__body">
-        <fieldset className="ms-drawer__editor" disabled={saving}>
+        <fieldset className="ms-drawer__editor" disabled={readOnly || saving}>
           <ProviderFields provider={provider} kindOptions={kindOptions} editing onPatch={patch} />
           <ShapeHint provider={provider} />
 
@@ -380,6 +385,10 @@ function EditProviderForm({
               {models.map((model) => {
                 const modelId = model.model_id;
                 const bound = rolesForModel(resolutions, id, modelId);
+                const fallbacks = resolutions.filter((item) => {
+                  const fallback = configuredFallback(profiles, item.profile, item);
+                  return fallback?.provider_id === id && fallback.model_id === modelId;
+                });
                 const tested = modelProbes.get(modelId);
                 const result = tested ? describeModelProbe(tested) : null;
                 const blocker = modelProbeBlocker({ published: savedModelIds.has(modelId), dirty, probing: tested === null });
@@ -387,9 +396,10 @@ function EditProviderForm({
                   <li className="ms-drawer-model" key={modelId}>
                     <div className="ms-drawer-model__identity">
                       <code>{modelId}</code>
-                      {bound.length > 0 ? (
+                      {bound.length + fallbacks.length > 0 ? (
                         <div className="ms-drawer-model__roles">
                           {bound.map((binding) => <span className="ms-rolechip" key={binding.profile}>{roleShort(binding.profile)}</span>)}
+                          {fallbacks.map(({ profile }) => <span className="ms-rolechip" key={`fallback-${profile}`}>{roleShort(profile)}回退</span>)}
                         </div>
                       ) : null}
                     </div>
@@ -413,7 +423,11 @@ function EditProviderForm({
                         className="ms-btn ms-btn--sm"
                         aria-label={`移除模型 ${modelId}`}
                         onClick={() => {
-                          if (bound.length > 0 && !window.confirm(`「${modelId}」正在服务${bound.map((binding) => roleShort(binding.profile)).join('、')}。仍要移除？`)) return;
+                          const bindings = [
+                            ...bound.map((item) => roleShort(item.profile)),
+                            ...fallbacks.map((item) => roleShort(item.profile) + '回退'),
+                          ];
+                          if (bindings.length && !window.confirm(`「${modelId}」关联${bindings.join('、')}。仅移出清单，已有绑定仍保留。继续？`)) return;
                           patch({ models: models.filter((item) => item.model_id !== modelId) });
                         }}
                       >
@@ -465,7 +479,7 @@ function EditProviderForm({
       </div>
       <footer className="ms-drawer__foot">
         <button type="button" className="ms-btn" disabled={saving} onClick={onClose}>关闭</button>
-        {onAssign && provider.enabled && provider.capabilities?.length && models.some((item) => item.enabled) ? (
+        {!readOnly && onAssign && provider.enabled && provider.capabilities?.length && models.some((item) => item.enabled) ? (
           <button type="button" className="ms-btn" disabled={saving || secretBusy} onClick={onAssign}>
             分配职责
           </button>
@@ -473,7 +487,7 @@ function EditProviderForm({
         <button
           type="button"
           className="ms-btn ms-btn--primary"
-          disabled={saving || secretBusy || dirtyCount === 0}
+          disabled={readOnly || saving || secretBusy || dirtyCount === 0}
           onClick={onReview}
         >
           核对改动
@@ -528,7 +542,7 @@ export function ProviderDrawer({ knownKinds, providers, provider, onCreate, ...p
           <div>
             <h2 id="ms-drawer-title">{provider ? `配置供应商 · ${provider.provider_id}` : '新增供应商'}</h2>
             <p id="ms-drawer-desc">
-              {provider ? '密钥单独保存，立即生效。连接和模型清单随草稿发布。' : '选择接口协议并填写供应商的连接信息。'}
+              {props.readOnly ? '仅所有者可修改和测试供应商。' : provider ? '密钥单独保存，立即生效。连接和模型清单随草稿发布。' : '选择接口协议并填写供应商的连接信息。'}
             </p>
           </div>
           <button ref={closeRef} type="button" className="ms-icon-btn ms-drawer__close" aria-label="关闭供应商配置" disabled={props.saving} onClick={close}>×</button>

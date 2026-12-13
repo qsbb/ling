@@ -2141,3 +2141,30 @@
 :root[data-theme="dark"] .ms-savebar {
   border-color: rgba(224, 168, 92, 0.36);
 }
+
+.ms-fields {
+  display: contents;
+}
+
+.ms-role-row__pick--paired {
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 5px 7px;
+}
+
+.ms-role-row__pick--paired .ms-role-row__tools {
+  grid-column: 1 / -1;
+  max-width: none;
+}
+
+.ms-field-caption,
+.ms-review__backup {
+  color: var(--ms-muted);
+  font-size: 12px;
+}
+
+.ms-review__backup {
+  display: block;
+  margin-top: 4px;
+  overflow-wrap: anywhere;
+}

@@ -1100,7 +1100,9 @@ async function runAccountPage(browser) {
   const page = await context.newPage();
   await login(page);
 
-  const settingsBtn = page.locator('[data-testid="nav-settings"]').first();
+  const rail = page.getByTestId('sidenav');
+  await rail.getByTestId('nav-system').click();
+  const settingsBtn = rail.getByTestId('nav-settings');
   await settingsBtn.click();
   await page.waitForTimeout(1000);
 
@@ -1548,7 +1550,8 @@ async function runLifeTimelineAcceptance(browser) {
     await context.close();
     return;
   }
-  await page.locator('[data-testid="nav-life"]').click();
+  await page.getByTestId('sidenav').getByTestId('nav-world').click();
+  await page.waitForURL('**/world');
   await page.locator('[data-testid="life-timeline"]').waitFor({ timeout: 20000 });
   const timeline = await page.evaluate(async () => {
     const response = await fetch('/v1/life/timeline', { credentials: 'same-origin' });
@@ -1701,7 +1704,9 @@ async function runSettingsPage(browser) {
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   const page = await context.newPage();
   await login(page);
-  const settingsBtn = page.locator('[data-testid="nav-settings"]').first();
+  const rail = page.getByTestId('sidenav');
+  await rail.getByTestId('nav-system').click();
+  const settingsBtn = rail.getByTestId('nav-settings');
   if (await settingsBtn.count()) {
     await settingsBtn.click();
     await page.waitForTimeout(1200);

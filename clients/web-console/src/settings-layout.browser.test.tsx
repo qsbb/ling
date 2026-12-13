@@ -678,7 +678,7 @@ describe('模型设置 · 职责分工', () => {
     await parent.selectOption('orchard::swift');
     const plan = page.locator('[data-profile="life.plan"]');
     await plan.locator('.ms-role-row__effective-model').filter({ hasText: 'orchard / swift' }).waitFor({ timeout: 5000 });
-    expect(await plan.locator('select').inputValue()).toBe('__follow_slot__');
+    expect(await plan.locator('select[aria-label$="用哪个模型"]').inputValue()).toBe('__follow_slot__');
     await selectModelTab(page, 'providers');
     await page.locator('.ms-prov-card').filter({ hasText: 'studio' }).click();
     const drawer = page.getByRole('dialog');
@@ -792,7 +792,7 @@ describe('模型设置 · 职责分工', () => {
       });
       expect(clipped, `宽度 ${width}`).toEqual([]);
       const first = row('life.plan');
-      const select = await first.locator('select').boundingBox();
+      const select = await first.locator('select[aria-label$="用哪个模型"]').boundingBox();
       const title = await first.locator('.ms-role-row__title').boundingBox();
       if (!select || !title) throw new Error('日程安排选择器未显示');
       if (width === 1440) expect(select.x).toBeGreaterThan(title.x + title.width);
@@ -837,7 +837,7 @@ describe('模型设置 · 职责分工', () => {
           : { ...item, source: 'inherited', effective: { provider_id: 'override', model_id: 'server-only' } });
       return route.fulfill(json({ profile_resolutions, slots: config.slots }));
     });
-    await row.locator('select').selectOption('studio::composer');
+    await row.locator('select[aria-label$="用哪个模型"]').selectOption('studio::composer');
     await page.getByRole('button', { name: '重新预览' }).click();
     await effective.getByText('指定的模型暂不可用').waitFor({ timeout: 5000 });
     expect(await effective.textContent()).toContain('已发布 · studio / swift');
@@ -851,7 +851,7 @@ describe('模型设置 · 职责分工', () => {
     });
     await page.screenshot({ path: '/tmp/ling-chain-web-preview.png' });
     await page.getByRole('button', { name: '撤销改动' }).click();
-    expect(await row.locator('select').inputValue()).toBe('studio::swift');
+    expect(await row.locator('select[aria-label$="用哪个模型"]').inputValue()).toBe('studio::swift');
     expect(await effective.textContent()).not.toContain('server-only');
   }, TIMEOUT);
 
@@ -871,7 +871,7 @@ describe('模型设置 · 职责分工', () => {
     await plan.getByText('草稿预览', { exact: true }).waitFor({ timeout: 5000 });
     expect(await plan.locator('.ms-role-row__effective-model').textContent()).toContain('studio / swift');
     expect(await plan.locator('.ms-role-row__published').textContent()).toContain('studio / composer');
-    expect(await plan.locator('select').inputValue()).toBe('__follow_slot__');
+    expect(await plan.locator('select[aria-label$="用哪个模型"]').inputValue()).toBe('__follow_slot__');
     await plan.scrollIntoViewIfNeeded();
     expect(await page.locator('.ms-head__draft').evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0);
     await page.screenshot({ path: '/tmp/ling-chain-web-mobile-preview.png' });
@@ -1005,7 +1005,7 @@ describe('模型设置 · 职责分工', () => {
     });
     const plan = page.locator('[data-profile="life.plan"]');
     const candidates = plan.getByRole('button', { name: /^选择 /, disabled: false });
-    const values = () => page.locator('.ms-role-row select').evaluateAll((elements) =>
+    const values = () => page.locator('.ms-role-row select[aria-label$="用哪个模型"]').evaluateAll((elements) =>
       Object.fromEntries(elements.map((el) => [el.closest<HTMLElement>('[data-profile]')!.dataset.profile, (el as HTMLSelectElement).value])));
     const before = await values();
     expect(before['life.plan']).toBe('__follow_slot__');
@@ -1128,5 +1128,337 @@ describe('模型设置 · 职责分工', () => {
     await reviewChanges(page);
     expect((await publishAndReturn(page)).profiles).toEqual([switched, hidden, reset]);
     expect(await page.locator('[data-profile="life.action"] .ms-role-row__effective-model').textContent()).toContain('studio / composer');
+  }, TIMEOUT);
+});
+
+describe('日常与系统导航', () => {
+  for (const width of [1440, 375]) {
+    it(`${width}：直达五条链路，切换菜单不重置或提交职责草稿`, async (ctx) => {
+      if (skip(ctx)) return;
+      const config = modelSettings();
+      const page = await openModelSettings(config, width, 'profiles');
+      const mobile = width === 375;
+      const menu = mobile ? page.getByRole('dialog', { name: '导航' }) : page.getByTestId('sidenav');
+      const openMenu = async () => {
+        if (mobile) await page.getByTestId('nav-open').click();
+        await menu.waitFor({ timeout: 5000 });
+      };
+      const daily = menu.getByRole('button', { name: '日常', exact: true });
+      const system = menu.getByRole('button', { name: '系统', exact: true });
+      const model = menu.getByTestId('nav-model');
+      const dashboard = menu.getByTestId('nav-dashboard');
+      const writes = recordWrites(page);
+
+      // 直接打开子页也应按真实路由定位，不能只记住最后点过的分类。
+      await openMenu();
+      expect(await system.count()).toBe(1);
+      expect(await system.getAttribute('aria-pressed')).toBe('true');
+      expect(await model.getAttribute('aria-current')).toBe('page');
+      expect(await dashboard.count()).toBe(0);
+      expect(await menu.getByTestId('nav-extensions').isVisible()).toBe(true);
+      expect(await menu.getByTestId('nav-backup').isVisible()).toBe(true);
+      expect(await menu.getByTestId('nav-live').count()).toBe(0);
+      expect(await menu.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+      await page.screenshot({ path: `/tmp/ling-dev-nav-system-${width}.png` });
+
+      await daily.click();
+      expect(await daily.getAttribute('aria-pressed')).toBe('true');
+      expect(await model.count()).toBe(0);
+      expect(await menu.getByTestId('nav-live').isVisible()).toBe(true);
+      expect(await menu.getByTestId('nav-desktop').isVisible()).toBe(true);
+      expect(await menu.getByTestId('nav-extensions').count()).toBe(0);
+      await dashboard.click();
+      await page.waitForURL('**/dashboard');
+      await openMenu();
+      expect(await dashboard.getAttribute('aria-current')).toBe('page');
+      expect(await daily.getAttribute('aria-pressed')).toBe('true');
+      await system.click();
+      await model.click();
+      await page.waitForURL('**/settings/model');
+      await page.locator('[data-profile="life.action"]').waitFor();
+      expect(await page.locator('.ms-role-group h3').allTextContents()).toEqual([
+        '生活规划', '自主行为', '语言与互动', '反思记忆', '感知与语音',
+      ]);
+
+      const row = page.locator('[data-profile="life.action"]');
+      const select = row.locator('select[aria-label$="用哪个模型"]');
+      await page.route('**/v1/settings/resolve', (route) => route.fulfill(json({
+        slots: config.slots,
+        profile_resolutions: config.profile_resolutions.map((item) =>
+          item.profile === 'life.action' ? { ...item, effective: studio } : item),
+      })));
+      expect(await select.inputValue()).toBe('studio::swift');
+      await select.selectOption('studio::composer');
+      await row.getByText('草稿预览').waitFor({ timeout: 5000 });
+      const url = page.url();
+      await openMenu();
+      await daily.click();
+      expect(page.url()).toBe(url);
+      expect(await dashboard.isVisible()).toBe(true);
+      expect(await model.count()).toBe(0);
+      await page.screenshot({ path: `/tmp/ling-dev-nav-daily-${width}.png` });
+      await system.click();
+      expect(await model.getAttribute('aria-current')).toBe('page');
+      if (mobile) await page.getByTestId('nav-close').click();
+      expect(page.url()).toBe(url);
+      expect(await select.inputValue()).toBe('studio::composer');
+      expect(await page.locator('.ms-head__draft').textContent()).toContain('1 处未保存');
+      expect(await row.getByText('草稿预览').isVisible()).toBe(true);
+      expect(writes).toEqual([]);
+      expect(await overflowX(page)).toBeLessThanOrEqual(1);
+    }, TIMEOUT);
+  }
+
+  it('普通成员仍有日志和设置入口，两个分区均不展示所有者专用功能', async (ctx) => {
+    if (skip(ctx)) return;
+    const page = await openSettings('/settings', { width: 1280, height: 900 }, '[data-testid="sidenav"]',
+      (path) => path === '/v1/auth/me' ? {
+        user: { id: 'member', username: 'reader', role: 'member', subject_id: 's2', must_change_password: false },
+        config_revision: 1, test_mode: false, csrf_token: 'csrf',
+      } : undefined);
+    const menu = page.getByTestId('sidenav');
+    expect(await menu.getByTestId('nav-settings').getAttribute('aria-current')).toBe('page');
+    expect(await menu.getByTestId('nav-logs').isVisible()).toBe(true);
+    expect(await menu.getByTestId('nav-model').isVisible()).toBe(true);
+    expect(await menu.getByTestId('nav-backup').count()).toBe(0);
+    expect(await menu.getByTestId('nav-extensions').count()).toBe(0);
+    await menu.getByRole('button', { name: '日常', exact: true }).click();
+    expect(await menu.getByTestId('nav-dashboard').isVisible()).toBe(true);
+    expect(await menu.getByTestId('nav-live').count()).toBe(0);
+    expect(await menu.getByTestId('nav-desktop').count()).toBe(0);
+    expect(await menu.getByTestId('nav-logs').count()).toBe(0);
+  }, TIMEOUT);
+});
+
+describe('模型设置 · 首选与回退', () => {
+  const mainRoles = ['life.plan', 'life.action', 'dialogue.fast', 'memory.extract', 'perception.vision'];
+  const media = ['perception.vision', 'perception.video'];
+  const primary = (page: Page, role: string) => page.locator(`[data-profile="${role}"] select[aria-label$="用哪个模型"]`);
+  const fallback = (page: Page, role: string) => page.locator(`[data-profile="${role}"] select[aria-label$="回退模型"]`);
+
+  function withAlternatives() {
+    const config = modelSettings();
+    const provider = config.providers[0]!;
+    config.providers.push(
+      { ...provider, provider_id: 'second' },
+      { ...provider, provider_id: 'offline', enabled: false },
+      { ...provider, provider_id: 'mock', kind: 'fake' },
+      { ...provider, provider_id: 'vectors', capabilities: ['embed'], kind: 'openai_embedding' },
+    );
+    return config;
+  }
+
+  it('五条链路首选与回退分别核对、发布、重新读取，独立职责不串改', async (ctx) => {
+    if (skip(ctx)) return;
+    const config = withAlternatives();
+    const page = await openModelSettings(config);
+    let draft: ProfileDraftInput[] = [];
+    const preview = (profiles: ProfileDraftInput[]) => config.profile_resolutions.map((item): ProfileResolution => {
+      const profile = profiles.find((p) => p.profile === item.profile);
+      return !profile || profile.mode !== 'explicit' ? item : {
+        ...item, source: 'explicit', effective: { provider_id: profile.provider_id, model_id: profile.model_id },
+      };
+    });
+    await page.route('**/v1/settings/resolve', (route) =>
+      route.fulfill(json({ slots: config.slots, profile_resolutions: preview(route.request().postDataJSON().profiles) })));
+    await page.route('**/v1/settings/draft', (route) => {
+      draft = route.request().postDataJSON().profiles;
+      return route.fulfill(json({ revision: 8, validation_errors: [] }));
+    });
+    await page.route('**/v1/settings/publish', (route) => {
+      config.revision = 8;
+      config.profiles = draft;
+      config.profile_resolutions = preview(draft);
+      return route.fulfill(json({ published_revision: 8 }));
+    });
+    expect(await page.locator('select[aria-label$="回退模型"]').count()).toBe(mainRoles.length + 2);
+    expect(await fallback(page, 'life.plan').isDisabled()).toBe(true);
+    for (const role of ['memory.embed', 'memory.rerank', 'speech.asr', 'speech.tts']) {
+      expect(await fallback(page, role).count()).toBe(0);
+    }
+    for (const role of mainRoles) {
+      const pick = primary(page, role);
+      const backup = fallback(page, role);
+      await pick.selectOption('studio::swift');
+      expect(await backup.isEnabled()).toBe(true);
+      const options = await backup.locator('option:enabled').evaluateAll((items) =>
+        items.map((item) => (item as HTMLOptionElement).value));
+      expect(options).toEqual(media.includes(role)
+        ? ['', 'studio::composer']
+        : ['', 'studio::composer', 'second::swift', 'second::composer']);
+      await backup.selectOption(media.includes(role) ? 'studio::composer' : 'second::swift');
+    }
+    await page.locator('[data-profile="life.action"]').getByText('草稿预览').waitFor({ timeout: 5000 });
+    for (const width of [1440, 375]) {
+      await page.setViewportSize({ width, height: 900 });
+      expect(await overflowX(page)).toBeLessThanOrEqual(1);
+      expect(await page.locator('.ms-role-row').evaluateAll((rows) =>
+        rows.every((row) => row.scrollWidth <= row.clientWidth + 1))).toBe(true);
+      await page.locator('.model-page').evaluate((el) => { el.scrollTop = 0; });
+      await page.screenshot({ path: `/tmp/ling-dev-fallback-${width}.png` });
+    }
+    await reviewChanges(page);
+    for (const role of mainRoles) {
+      const change = page.locator(`[data-impact="${role}"]`);
+      await change.waitFor({ timeout: 5000 });
+      expect(await change.textContent()).toContain(media.includes(role) ? '回退 · studio / composer' : '回退 · second / swift');
+    }
+    // 行动判断的首选没变。只核对首选模型会漏掉这次修改。
+    expect(await page.locator('[data-impact="life.action"]').textContent()).toContain('回退 · old / backup');
+    await publishAndReturn(page);
+    expect(draft.find((item) => item.profile === hidden.profile)).toEqual(hidden);
+    expect(draft).toHaveLength(mainRoles.length + 1);
+    for (const role of mainRoles) {
+      const [provider, model] = media.includes(role) ? ['studio', 'composer'] : ['second', 'swift'];
+      expect(draft.find((p) => p.profile === role)).toMatchObject({
+        ...everyday, mode: 'explicit', fallback_provider_id: provider, fallback_model_id: model,
+      });
+      expect(await fallback(page, role).inputValue()).toBe(`${provider}::${model}`);
+    }
+  }, TIMEOUT);
+
+  it('已存回退可移除，停用保留，主备相同或恢复跟随时清除，媒体不能跨供应商', async (ctx) => {
+    if (skip(ctx)) return;
+    const config = withAlternatives();
+    const page = await openModelSettings(config, 375);
+    const writes = recordWrites(page);
+    const requests: ProfileDraftInput[][] = [];
+    await page.route('**/v1/settings/resolve', (route) => {
+      requests.push(route.request().postDataJSON().profiles);
+      return route.fulfill(json(config));
+    });
+    const role = 'life.action';
+    const backup = fallback(page, role);
+    expect(await backup.inputValue()).toBe('old::backup');
+    await backup.selectOption('');
+    await reviewChanges(page);
+    const change = page.locator('[data-impact="life.action"]');
+    await change.waitFor({ timeout: 5000 });
+    expect(await change.textContent()).toMatch(/回退 · old \/ backup.*回退 · 未设置/s);
+    expect(requests.at(-1)?.find((p) => p.profile === role)).toMatchObject({
+      ...everyday, fallback_provider_id: null, fallback_model_id: null,
+    });
+    await selectModelTab(page, 'profiles');
+    await backup.selectOption('second::swift');
+    await page.getByRole('button', { name: '停用行动判断' }).click();
+    expect(await backup.inputValue()).toBe('second::swift');
+    expect(await backup.isDisabled()).toBe(true);
+    await page.getByRole('button', { name: '重新启用行动判断' }).click();
+    await primary(page, role).selectOption('second::swift');
+    expect(await backup.inputValue()).toBe('');
+    await backup.selectOption('studio::swift');
+    await page.getByRole('button', { name: '行动判断 恢复跟随' }).click();
+    expect(await backup.inputValue()).toBe('');
+    expect(await backup.isDisabled()).toBe(true);
+    for (const key of media) {
+      await primary(page, key).selectOption('studio::composer');
+      await fallback(page, key).selectOption('studio::swift');
+      await primary(page, key).selectOption('second::composer');
+      expect(await fallback(page, key).inputValue()).toBe('');
+      expect(await fallback(page, key).locator('option[value="studio::swift"]').count()).toBe(0);
+      await fallback(page, key).selectOption('second::swift');
+    }
+    expect(writes).toEqual([]);
+  }, TIMEOUT);
+
+  it('跟随上游的回退在核对页联动，单独指定后不沿用上游，供应商停用有提示', async (ctx) => {
+    if (skip(ctx)) return;
+    const config = withAlternatives();
+    const parent = 'memory.extract';
+    const child = 'life.plan';
+    const page = await openModelSettings(config);
+    await page.route('**/v1/settings/resolve', (route) => {
+      const profiles: ProfileDraftInput[] = route.request().postDataJSON().profiles;
+      const profile_resolutions = config.profile_resolutions.map((item) => {
+        const explicit = profiles.find((p) => p.profile === item.profile && p.mode === 'explicit');
+        return explicit ? { ...item, source: 'explicit', effective: { provider_id: explicit.provider_id, model_id: explicit.model_id } } : item;
+      });
+      return route.fulfill(json({ slots: config.slots, profile_resolutions }));
+    });
+    await primary(page, parent).selectOption('studio::composer');
+    await fallback(page, parent).selectOption('second::swift');
+    await reviewChanges(page);
+    const impact = page.locator('[data-impact="life.plan"]');
+    await impact.waitFor({ timeout: 5000 });
+    expect(await impact.textContent()).toContain('联动变化');
+    expect(await impact.textContent()).toContain('回退 · second / swift');
+    await selectModelTab(page, 'profiles');
+    expect(await fallback(page, child).locator('option:checked').textContent()).toContain('跟随 · second / swift');
+    await primary(page, child).selectOption('studio::swift');
+    expect(await fallback(page, child).inputValue()).toBe('');
+    await selectModelTab(page, 'providers');
+    await page.locator('.ms-prov-card').filter({ hasText: 'second' }).click();
+    const drawer = page.getByRole('dialog');
+    expect(await drawer.getByText('记忆回退').isVisible()).toBe(true);
+    await drawer.getByRole('switch', { name: 'second 启用' }).click();
+    await drawer.getByRole('button', { name: '核对改动', exact: true }).click();
+    const change = page.locator('[data-impact="memory.extract"]');
+    await change.waitFor({ timeout: 5000 });
+    expect(await change.textContent()).toContain('回退 · second / swift（供应商不可用）');
+    expect(await impact.textContent()).not.toContain('second / swift');
+  }, TIMEOUT);
+
+  it('未指定群聊时按服务端配置跟随行动主备，单独选话可覆盖且能恢复', async (ctx) => {
+    if (skip(ctx)) return;
+    const config = withAlternatives();
+    const action = 'life.action';
+    const group = 'dialogue.group';
+    config.profiles = [hidden];
+    config.profile_resolutions = config.profile_resolutions.map((item) =>
+      item.profile === action ? { ...item, source: 'inherited' } : item);
+    const page = await openModelSettings(config);
+    await page.route('**/v1/settings/resolve', (route) => {
+      const profiles: ProfileDraftInput[] = route.request().postDataJSON().profiles;
+      const profile_resolutions = config.profile_resolutions.map((item) => {
+        const own = profiles.find((p) => p.profile === item.profile && p.mode === 'explicit');
+        if (item.profile === group) return {
+          ...item, follows: action, source: own ? 'explicit' : 'inherited', effective: own ? everyday : studio,
+        };
+        return item.profile === action ? { ...item, source: 'explicit', effective: studio } : item;
+      });
+      return route.fulfill(json({ slots: config.slots, profile_resolutions }));
+    });
+    const groupRow = page.locator('[data-profile="dialogue.group"]');
+    expect(await primary(page, group).locator('option:checked').textContent()).toBe('跟随默认 · 日常');
+    await primary(page, action).selectOption('studio::composer');
+    await fallback(page, action).selectOption('second::swift');
+    await groupRow.getByText('草稿预览').waitFor({ timeout: 5000 });
+    expect(await primary(page, group).locator('option:checked').textContent()).toBe('跟随 · 行动判断');
+    expect(await fallback(page, group).locator('option:checked').textContent()).toBe('跟随 · second / swift');
+    expect(await fallback(page, group).isDisabled()).toBe(true);
+    await reviewChanges(page);
+    const change = page.locator('[data-impact="dialogue.group"]');
+    expect(await change.textContent()).toContain('联动变化');
+    expect(await change.textContent()).toContain('回退 · second / swift');
+    await selectModelTab(page, 'profiles');
+    await primary(page, group).selectOption('studio::swift');
+    expect(await fallback(page, group).inputValue()).toBe('');
+    await fallback(page, group).selectOption('studio::composer');
+    await reviewChanges(page);
+    await change.waitFor({ timeout: 5000 });
+    expect(await change.textContent()).toContain('直接修改');
+    expect(await change.textContent()).toContain('回退 · studio / composer');
+    await selectModelTab(page, 'profiles');
+    await groupRow.getByRole('button', { name: '群聊 恢复跟随' }).click();
+    await groupRow.getByText('草稿预览').waitFor({ timeout: 5000 });
+    expect(await fallback(page, group).locator('option:checked').textContent()).toBe('跟随 · second / swift');
+  }, TIMEOUT);
+
+  it('普通用户可查看已发布的首选和回退，保留个人视频偏好，不能改实例配置', async (ctx) => {
+    if (skip(ctx)) return;
+    const config = modelSettings();
+    const page = await openSettings('/settings/model?tab=profiles', { width: 1240, height: 860 }, '.ms-role-row',
+      (path) => path === '/v1/auth/me' ? {
+        user: { id: 'u2', username: 'reader', role: 'member', subject_id: 's2', must_change_password: false },
+        config_revision: 1, test_mode: false, csrf_token: 'csrf',
+      } : path === '/v1/settings/config' ? config : undefined);
+    expect(await primary(page, 'life.action').isDisabled()).toBe(true);
+    expect(await fallback(page, 'life.action').inputValue()).toBe('old::backup');
+    expect(await fallback(page, 'life.action').isDisabled()).toBe(true);
+    expect(await page.getByRole('button', { name: '快速配置' }).count()).toBe(0);
+    expect(await page.getByTestId('settings-card-video').isVisible()).toBe(true);
+    await selectModelTab(page, 'providers');
+    expect(await page.getByRole('button', { name: '全部探测' }).count()).toBe(0);
+    expect(await page.getByRole('button', { name: '新增', exact: true }).count()).toBe(0);
   }, TIMEOUT);
 });

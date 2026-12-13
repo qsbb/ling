@@ -26,6 +26,7 @@ export interface RoleMeta {
   /** 模型行里的职责小标签，最多两个字。 */
   short: string;
   hint: string;
+  fallback?: 'chat' | 'same-provider';
 }
 
 /**
@@ -39,30 +40,35 @@ export interface RoleMeta {
 export const PRIMARY_ROLES: RoleMeta[] = [
   {
     key: 'life.plan',
+    fallback: 'chat',
     label: '日程安排',
     short: '规划',
     hint: '安排日程，遇到变化时调整计划',
   },
   {
     key: 'life.action',
+    fallback: 'chat',
     label: '行动判断',
     short: '行为',
-    hint: '决定下一步行动，可能读取作品、工具结果或已授权的桌面信息',
+    hint: '判断私聊回复意愿、自主撤回与下一步行动，可读取已授权的桌面信息',
   },
   {
     key: 'dialogue.fast',
+    fallback: 'chat',
     label: '日常对话',
     short: '日常',
-    hint: '普通私聊一次决定要不要回、怎么回',
+    hint: '生成私聊与群聊正文，部分私聊合并判断与回复',
   },
   {
     key: 'dialogue.group',
+    fallback: 'chat',
     label: '群聊',
     short: '群聊',
-    hint: '只判断接哪句话，群聊正文由日常对话生成',
+    hint: '只选要接的群消息。单独指定可覆盖行动判断，正文由日常对话生成',
   },
   {
     key: 'perception.vision',
+    fallback: 'same-provider',
     label: '看图片',
     short: '图片',
     hint: '识别图片内容并生成描述',
@@ -71,6 +77,7 @@ export const PRIMARY_ROLES: RoleMeta[] = [
     // 与「看图片」分开列：能看图片的模型大多看不了视频。合成一条，
     // 用户就只能二选一——为了图片配便宜的、视频跟着废，或者为了视频配贵的。
     key: 'perception.video',
+    fallback: 'same-provider',
     label: '看视频',
     short: '视频',
     // 文案要短：行内这一列只有 ~340px，长句会折出「图共用」3 字孤行（验收 G1）。
@@ -78,6 +85,7 @@ export const PRIMARY_ROLES: RoleMeta[] = [
   },
   {
     key: 'memory.extract',
+    fallback: 'chat',
     label: '记忆提炼',
     short: '记忆',
     hint: '回顾经历，提炼值得长期保留的记忆',
@@ -125,6 +133,44 @@ export function roleMeta(key: string): RoleMeta | undefined {
 
 export function roleLabel(key: string): string {
   return roleMeta(key)?.label ?? key;
+}
+
+// 只读职责上已配置的回退。follows 表示默认来源，只有解析为 inherited 才实际沿用上游。
+export function configuredFallback(
+  profiles: ProfileDraftInput[],
+  key: string,
+  route?: ProfileResolution,
+) {
+  if (!roleMeta(key)?.fallback) return null;
+  const own = profiles.find((item) => item.profile === key);
+  const profile = own?.mode !== 'explicit' && route?.source === 'inherited' && route.follows
+    ? profiles.find((item) => item.profile === route.follows)
+    : own;
+  if (profile?.mode !== 'explicit' || !profile.fallback_provider_id || !profile.fallback_model_id) return null;
+  return { provider_id: profile.fallback_provider_id, model_id: profile.fallback_model_id };
+}
+
+// 清单外的旧模型仍能参与路由。这里只标记明确不可用的情况，不把候选当成已调用。
+export function fallbackWarning(
+  key: string,
+  fallback: ProfileResolution['effective'],
+  primary: ProfileResolution['effective'],
+  providers: ProviderDraftInput[],
+  testMode: boolean,
+): string | null {
+  if (!fallback) return null;
+  if (primary?.provider_id === fallback.provider_id && primary.model_id === fallback.model_id) {
+    return '与首选相同';
+  }
+  if (primary && roleMeta(key)?.fallback === 'same-provider' && fallback.provider_id !== primary.provider_id) {
+    return '媒体不可跨供应商回退';
+  }
+  const provider = providers.find((item) => item.provider_id === fallback.provider_id);
+  if (!provider?.enabled || (!testMode && provider.kind === 'fake') || bindingCapabilityMismatch(provider, 'chat')) {
+    return '供应商不可用';
+  }
+  const model = provider.models?.find((item) => item.model_id === fallback.model_id);
+  return model?.enabled === false ? '模型已停用' : null;
 }
 
 export function roleShort(key: string): string {

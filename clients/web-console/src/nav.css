@@ -85,9 +85,44 @@
   transform: rotate(180deg);
 }
 
+.sidenav__areas {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  flex: none;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 13px;
+  background: var(--paper-sunken);
+  border: 1px solid var(--line);
+}
+
+.sidenav__areas button {
+  min-height: 34px;
+  padding: 0;
+  border: none;
+  border-radius: 10px;
+  background: transparent;
+  font-size: 13px;
+  color: var(--ink-soft);
+}
+
+.sidenav__areas button:hover {
+  color: var(--accent);
+}
+
+.sidenav__areas button[aria-pressed='true'] {
+  font-weight: 600;
+  color: var(--accent);
+  background: var(--paper-elevated);
+  box-shadow: var(--shadow-card);
+}
+
+.sidenav[data-expanded='false'] .sidenav__areas {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 .sidenav__nav {
-  flex: 1;
-  min-height: 0;
+  flex: 1 0 auto;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -408,6 +443,13 @@
   .app-header .brand,
   .app-header .icon-button,
   .app-header .header-link {
+    min-width: var(--tap-min);
+    min-height: var(--tap-min);
+  }
+
+  .nav-drawer__panel .sidenav__areas button,
+  .nav-drawer__panel .sidenav__theme-btn,
+  .app-header .app-header__chat {
     min-width: var(--tap-min);
     min-height: var(--tap-min);
   }

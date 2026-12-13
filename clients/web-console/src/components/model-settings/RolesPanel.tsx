@@ -1,7 +1,5 @@
 /**
- * 「模型与生成」：五个默认槽位 + 每个职责一行。
- *
- * ## 为什么是「一行一个下拉」（A 方案）
+ * 「模型与生成」：五条链路按职责选首选与回退模型。
  *
  * 用户的原话是"方便选模型"。所以主操作就是**挑一个模型**：点开下拉，
  * 看到的就是模型清单，没有中间概念（不用先把职责指到槽位）。
@@ -32,7 +30,9 @@ import {
   RoleIcon,
   bindingCapabilityMismatch,
   capabilityLabel,
+  configuredFallback,
   effectiveNote,
+  fallbackWarning,
   groupSlotOptions,
   kindLabel,
   parseSlotSelectValue,
@@ -52,6 +52,8 @@ import {
 
 interface Props {
   cockpit?: boolean;
+  readOnly?: boolean;
+  testMode?: boolean;
   config: SettingsConfig;
   providers: ProviderDraftInput[];
   profiles: ProfileDraftInput[];
@@ -342,6 +344,10 @@ function CandidateSearch({ label, candidates, choose }: {
 
 function RoleRow({
   meta,
+  testMode,
+  readOnly,
+  fallback,
+  publishedFallback,
   profile,
   resolution,
   published,
@@ -357,6 +363,10 @@ function RoleRow({
   onPatch,
 }: {
   meta: RoleMeta;
+  testMode: boolean;
+  readOnly: boolean;
+  fallback: ProfileResolution['effective'];
+  publishedFallback: ProfileResolution['effective'];
   profile: ProfileDraftInput | undefined;
   resolution: ProfileResolution | undefined;
   published: ProfileResolution | undefined;
@@ -379,8 +389,11 @@ function RoleRow({
   //
   // 判定与摘要计数共用 `roleBadgeState`：两边各算一次就会漂（验收抓到过
   // "摘要说 4 个继承、徽标里却有 1 个旧版兼容"）。
+  const fallbackChanged = fallback?.provider_id !== publishedFallback?.provider_id
+    || fallback?.model_id !== publishedFallback?.model_id;
   const isPreview = previewStatus === 'ready' && (
-    resolutionChanged(resolution, published) || memorySource !== publishedMemorySource || profile?.mode === 'unbound'
+    resolutionChanged(resolution, published) || fallbackChanged
+    || memorySource !== publishedMemorySource || profile?.mode === 'unbound'
   );
   const waiting = previewStatus === 'pending' || previewStatus === 'failed';
   const state = roleBadgeState(resolution, waiting ? undefined : profile, memorySource);
@@ -410,8 +423,10 @@ function RoleRow({
     requiredCapability,
     profile?.provider_id,
   );
+  const canChoose = (provider: ProviderDraftInput) =>
+    provider.enabled && (testMode || provider.kind !== 'fake') && providerHasCapability(provider, requiredCapability);
   const candidates = providerOptions.flatMap((provider) =>
-    provider.enabled && providerHasCapability(provider, requiredCapability)
+    canChoose(provider)
       ? (provider.models ?? []).filter((m) => m.enabled).map((m) => ({
           provider_id: provider.provider_id, model_id: m.model_id, note: m.note,
         }))
@@ -423,9 +438,26 @@ function RoleRow({
     }
   }
   const choose = ({ provider_id, model_id }: Pick<Candidate, 'provider_id' | 'model_id'>) => {
-    onPatch({ mode: 'explicit', provider_id, model_id });
+    const conflicts = profile?.fallback_provider_id === provider_id
+      ? profile?.fallback_model_id === model_id
+      : meta.fallback === 'same-provider';
+    onPatch({
+      mode: 'explicit', provider_id, model_id,
+      ...(meta.fallback && conflicts && { fallback_provider_id: null, fallback_model_id: null }),
+    });
   };
   const boundProvider = providers.find((item) => item.provider_id === profile?.provider_id);
+  const paired = meta.fallback && requiredCapability === 'chat';
+  const sameProvider = meta.fallback === 'same-provider';
+  const eligible = paired && draftExplicit && profile.enabled && boundProvider && canChoose(boundProvider)
+    && modelEnabled(boundProvider, profile.model_id);
+  const alternatives = eligible ? candidates.filter((item) =>
+    item.provider_id === profile.provider_id ? item.model_id !== profile.model_id : !sameProvider,
+  ) : [];
+  const selectedBackup = draftExplicit && fallback ? `${fallback.provider_id}::${fallback.model_id}` : '';
+  const keepOld = selectedBackup && !alternatives.some((item) =>
+    item.provider_id === fallback?.provider_id && item.model_id === fallback.model_id);
+  const warning = fallbackWarning(meta.key, fallback, draftExplicit ? profile : resolution?.effective ?? null, providers, testMode);
   const missingBinding = draftExplicit && !boundProvider?.models?.some((model) => model.model_id === profile?.model_id);
   const providerMismatch =
     Boolean(profile?.mode === 'explicit' && profile.provider_id) &&
@@ -455,9 +487,11 @@ function RoleRow({
         ) : null}
       </span>
 
-      <span className="ms-role-row__pick">
+      <span className={`ms-role-row__pick${paired ? ' ms-role-row__pick--paired' : ''}`}>
+        {paired ? <span className="ms-field-caption">首选</span> : null}
         <select
           className={`ms-input ms-select ms-select--${state}`}
+          disabled={readOnly}
           aria-label={`${meta.label} 用哪个模型`}
           title={draftExplicit ? modelName(profile) : followAllowed ? followLabel : unboundLabel}
           value={roleSelectValue(profile, followAllowed)}
@@ -489,7 +523,7 @@ function RoleRow({
                 <option
                   key={`${provider.provider_id}::${model.model_id}`}
                   value={`${provider.provider_id}::${model.model_id}`}
-                  disabled={!provider.enabled || !model.enabled || !providerHasCapability(provider, requiredCapability)}
+                  disabled={!model.enabled || !canChoose(provider)}
                 >
                   {(occurrences.get(model.model_id) ?? 0) > 1 ? `${provider.provider_id} / ` : ''}
                   {model.model_id}
@@ -499,7 +533,33 @@ function RoleRow({
             </optgroup>
           ))}
         </select>
-        {draftExplicit || followAllowed || candidates.length > 1 ? (
+        {paired ? (
+          <>
+            <span className="ms-field-caption">回退</span>
+            <select
+              className="ms-input ms-select"
+              aria-label={`${meta.label} 回退模型`}
+              value={selectedBackup}
+              disabled={readOnly || profile?.enabled === false || (!selectedBackup && alternatives.length === 0)}
+              onChange={(event) => {
+                const picked = parseRoleSelectValue(event.target.value);
+                onPatch({ fallback_provider_id: picked?.providerId ?? null, fallback_model_id: picked?.modelId ?? null });
+              }}
+            >
+              <option value="">
+                {!draftExplicit ? (fallback ? `跟随 · ${modelName(fallback)}` : '先单独指定首选')
+                  : selectedBackup || alternatives.length ? '不设置回退'
+                    : sameProvider ? '暂无同供应商模型' : '暂无其他模型'}
+              </option>
+              {keepOld ? <option value={selectedBackup} disabled>{modelName(fallback)}（原配置）</option> : null}
+              {alternatives.map((item) => {
+                const value = `${item.provider_id}::${item.model_id}`;
+                return <option key={value} value={value}>{modelName(item)}</option>;
+              })}
+            </select>
+          </>
+        ) : null}
+        {!readOnly && (draftExplicit || followAllowed || candidates.length > 1) ? (
           <span className="ms-role-row__tools">
             {candidates.length > 1 ? (
               <CandidateSearch label={meta.label} candidates={candidates} choose={choose} />
@@ -562,6 +622,14 @@ function RoleRow({
           <span className="ms-role-row__published">
             已发布 · {publishedMemorySource === 'env' ? '环境变量' : published ? modelName(published.effective) : '暂无解析结果'}
           </span>
+        ) : null}
+        {isPreview && fallbackChanged ? (
+          <span className="ms-role-row__published">已发布回退 · {publishedFallback ? modelName(publishedFallback) : '未设置'}</span>
+        ) : null}
+        {paired && warning ? (
+          <span className="ms-role-row__effective-note ms-role-row__effective-note--bad">回退 · {warning}</span>
+        ) : paired && sameProvider ? (
+          <span className="ms-role-row__effective-note">媒体只在同一供应商内回退。</span>
         ) : null}
         {record?.open ? (
           <span className="ms-role-row__effective-note ms-role-row__effective-note--bad">
@@ -663,7 +731,7 @@ function QuickConfigDialog({
           <div>
             <h2>快速配置</h2>
             <p className="ms-muted">
-              将下表中的职责恢复为跟随默认槽位，覆盖其中单独指定的模型。
+              将下表中的职责恢复为跟随默认，清除其中单独指定的首选和回退模型。
               其他职责保留现有选择。
             </p>
           </div>
@@ -763,7 +831,9 @@ function QuickConfigDialog({
 
 export function RolesPanel({
   cockpit = false,
+  readOnly = false,
   config,
+  testMode = config.test_mode,
   providers,
   profiles,
   slots,
@@ -841,6 +911,7 @@ export function RolesPanel({
         const saved = published.get(key);
         return [
           key, group.title, meta?.label, meta?.hint, draft?.provider_id, draft?.model_id,
+          draft?.fallback_provider_id, draft?.fallback_model_id,
           current?.follows && roleLabel(current.follows), current?.effective?.provider_id,
           current?.effective?.model_id, saved?.effective?.provider_id, saved?.effective?.model_id,
         ].join(' ').toLowerCase().includes(query);
@@ -886,7 +957,7 @@ export function RolesPanel({
           providers={providers}
           slotDraft={slotDrafts.get(view.slot)}
           previewStatus={previewStatus}
-          saving={saving}
+          saving={readOnly || saving}
           onPatch={(patch) => onPatchSlot(view.slot, patch)}
         />
       ))}
@@ -939,7 +1010,7 @@ export function RolesPanel({
             ) : null}
           </p>
         </div>
-        <div className="ms-roles__actions">
+        {!readOnly ? <div className="ms-roles__actions">
           <button
             type="button"
             className="ms-btn ms-btn--sm ms-btn--primary"
@@ -949,7 +1020,7 @@ export function RolesPanel({
           >
             快速配置
           </button>
-        </div>
+        </div> : null}
       </header>
 
       {cockpit ? (
@@ -992,6 +1063,10 @@ export function RolesPanel({
                   <RoleRow
                     key={key}
                     meta={meta}
+                    readOnly={readOnly}
+                    testMode={testMode}
+                    fallback={configuredFallback(profiles, key, byResolution.get(key))}
+                    publishedFallback={configuredFallback(config.profiles, key, published.get(key))}
                     profile={byProfile.get(key)}
                     resolution={byResolution.get(key)}
                     published={published.get(key)}

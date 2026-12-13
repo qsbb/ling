@@ -4,7 +4,7 @@ import type {
   ResolveResponse, SettingsConfig, SlotDraftInput,
 } from '../../types';
 import {
-  extraEquals, modelsEqual, profileEquals, providerEquals, resolutionChanged,
+  configuredFallback, extraEquals, fallbackWarning, modelsEqual, profileEquals, providerEquals, resolutionChanged,
   roleLabel, slotLabel, visibleRoleKeys,
 } from './shared';
 
@@ -60,7 +60,7 @@ export function modelChanges(base: ModelDraft, draft: ModelDraft) {
   if (base.logDenials !== draft.logDenials) {
     details.push({ label: '入站拒绝日志', value: draft.logDenials ? '开启' : '关闭' });
   }
-  return { profiles, connections, details, routeDirty, count: details.length + profiles.size };
+  return { profiles, connections, details, routeDirty, count: details.length + profiles.size, base, draft };
 }
 
 function describe(res: ProfileResolution | undefined, source: MemorySource | undefined) {
@@ -89,16 +89,29 @@ export function ModelReview({ config, changes, preview, children }: {
     const next = changes.routeDirty ? after.get(key) : old;
     const source = config.memory_sources?.[key];
     const nextSource = preview?.memory_sources ? preview.memory_sources[key] : source;
-    const connection = changes.connections.has(next?.effective?.provider_id ?? '');
+    const previousFallback = configuredFallback(config.profiles, key, old);
+    const fallback = configuredFallback(changes.draft.profiles, key, next);
+    const previousWarning = fallbackWarning(key, previousFallback, old?.effective ?? null, changes.base.providers, changes.base.testMode);
+    const warning = fallbackWarning(key, fallback, next?.effective ?? null, changes.draft.providers, changes.draft.testMode);
+    const fallbackChanged = previousWarning !== warning || previousFallback?.provider_id !== fallback?.provider_id
+      || previousFallback?.model_id !== fallback?.model_id;
+    const connection = changes.connections.has(next?.effective?.provider_id ?? '')
+      || changes.connections.has(fallback?.provider_id ?? '');
     const direct = changes.profiles.has(key);
-    if (!direct && !connection && !resolutionChanged(next, old) && source === nextSource) return [];
+    if (!direct && !connection && !fallbackChanged && !resolutionChanged(next, old) && source === nextSource) return [];
     const kind = connection ? '连接变更' : direct ? '直接修改' : '联动变化';
     return [(
       <li key={key} data-impact={key}>
         <strong>{roleLabel(key)} <small>{kind}</small></strong>
-        <span>{describe(old, source)}</span>
+        <span>
+          {describe(old, source)}
+          {previousFallback || fallbackChanged ? <span className="ms-review__backup">回退 · {modelLabel(previousFallback)}{previousWarning ? `（${previousWarning}）` : ''}</span> : null}
+        </span>
         <span aria-hidden="true">→</span>
-        <span>{describe(next, nextSource)}</span>
+        <span>
+          {describe(next, nextSource)}
+          {fallback || fallbackChanged ? <span className="ms-review__backup">回退 · {modelLabel(fallback)}{warning ? `（${warning}）` : ''}</span> : null}
+        </span>
       </li>
     )];
   }) : [];

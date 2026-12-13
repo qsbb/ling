@@ -5,12 +5,12 @@
  *
  * 桌面 1440×900
  *  1. 登录后落在 `/dashboard`，`/` 仍直达聊天；
- *  2. 九项导航都可达（总览/对话/记忆/人设/关系/生活/日志/直播 + 设置），每一项都真的换页，
+ *  2. 日常与系统的入口都可达，每一项都真的换页，
  *     且**同一时刻只有一个** `aria-current="page"`；
- *  3. `/settings/*` 高亮「设置」，`/s/:id` 高亮「对话」；
+ *  3. 模型、备份和关于页高亮各自的入口，平台与 Web 会话分开定位；
  *  4. 56px 图标 rail ↔ 200px 展开，`localStorage` 持久化，刷新后仍是上次那档；
  *  5. 侧栏与内容区不重叠、无横向滚动；
- *  6. 顶栏只剩 brand + 账号区（`quick-*` 已删、旧入口全在左导航）；
+ *  6. 顶栏保留 brand、聊天与账号区（`quick-*` 已删、旧入口全在左导航）；
  *     1440 不显示聊天页那个死 `≡`，brand 也不再被挤右 46px。
  *
  * 窄屏 375×667
@@ -358,8 +358,55 @@ async function pathOf(page) {
   return page.evaluate(() => `${window.location.pathname}${window.location.search}`);
 }
 
+// 列出真实目的地，独立于前端注册表。版本徽标在两个分区都可见。
+const dailyRoutes = [
+  ['nav-dashboard', '/dashboard'],
+  ['nav-agent-chat', '/chat'],
+  ['nav-chat', '/'],
+  ['nav-memory', '/memory'],
+  ['nav-persona', '/persona'],
+  ['nav-relationships', '/relationships'],
+  ['nav-world', '/world'],
+  ['nav-live', '/live'],
+  ['nav-desktop', '/desktop'],
+];
+const systemRoutes = [
+  ['nav-logs', '/logs'],
+  ['nav-backup', '/settings/backup-restore'],
+  ['nav-about', '/settings/about'],
+  ['nav-model', '/settings/model'],
+  ['nav-extensions', '/extensions'],
+  ['nav-settings', '/settings'],
+];
+
+async function checkSection(root, section) {
+  const routes = section === 'daily' ? dailyRoutes : systemRoutes;
+  for (const id of ['daily', 'system']) {
+    const toggle = root.getByTestId(`nav-${id}`);
+    assert(await toggle.isVisible(), `缺少分区按钮 ${id}`);
+    assert(await toggle.getAttribute('aria-pressed') === String(section === id), `分区 ${id} 选中态不对`);
+  }
+  const expected = [...routes.map(([id]) => id), 'nav-version'];
+  const actual = await root.locator('nav[aria-label="主导航"] [data-testid^="nav-"]')
+    .evaluateAll((items) => items.map((item) => item.dataset.testid));
+  assert(JSON.stringify(actual) === JSON.stringify(expected), `${section} 导航顺序不对 ${actual.join(' → ')}`);
+}
+
+async function switchSection(page, root, section) {
+  const before = await pathOf(page);
+  await root.getByTestId(`nav-${section}`).click();
+  await checkSection(root, section);
+  assert(await pathOf(page) === before, `切换到 ${section} 时离开了 ${before}`);
+}
+
 async function waitPath(page, expected, timeout = 10_000) {
-  return waitUntil(async () => (await pathOf(page)) === expected, `地址变成 ${expected}`, timeout).then(
+  // 聊天入口自动选中会话，最终地址必须仍属于对应的渠道。
+  return waitUntil(async () => {
+    const actual = await pathOf(page);
+    return actual === expected
+      || (expected === '/chat' && /^\/chat\/[^/?]+$/.test(actual))
+      || (expected === '/' && /^\/s\/[^/?]+$/.test(actual));
+  }, `地址变成 ${expected}`, timeout).then(
     () => true,
     () => false,
   );
@@ -486,46 +533,11 @@ async function runDesktop(browser) {
   assert(layout.side.right <= layout.main.x + 0.5, `侧栏与主区重叠：侧栏右缘 ${layout.side.right} > 主区左缘 ${layout.main.x}`);
   ok('桌面：侧栏与内容区不重叠、无横向滚动', `侧栏右缘 ${Math.round(layout.side.right)} / 主区左缘 ${Math.round(layout.main.x)} / scrollWidth=${layout.scrollWidth}`);
 
-  // 顺序（浏览器里再断一次，和单测互为独立实现）
-  const railOrder = await page.evaluate(() =>
-    // 只在「主导航」landmark 里数：折叠按钮自己也是 nav-*，但它在导航区之外
-    [...document.querySelectorAll('.sidenav [aria-label="主导航"] [data-testid^="nav-"]')].map((el) =>
-      el.getAttribute('data-testid'),
-    ),
-  );
-  /*
-   * `nav-live` 现在对所有者**恒在**（不再按 `navigation_visible` 显隐），
-   * 并且是第二个导航组的首项：排在主组（总览…日志）之后、底部设置之前。
-   * 这条在浏览器里再断一次，与 `nav.test.ts` 是两个独立实现。
-   */
-  assert(
-    JSON.stringify(railOrder) ===
-      JSON.stringify([
-        'nav-dashboard', 'nav-chat', 'nav-memory', 'nav-persona', 'nav-relationships',
-        'nav-life', 'nav-logs', 'nav-live', 'nav-settings', 'nav-version',
-      ]),
-    `左导航顺序不对：${railOrder.join(' → ')}`,
-  );
-  ok(
-    '桌面：导航顺序 总览→对话→记忆→人设→关系→生活→日志→直播→设置→版本',
-    railOrder.join(' → '),
-  );
-
+  const rail = page.getByTestId('sidenav');
+  await checkSection(rail, 'daily');
   await shot(page, 'desktop-01-dashboard');
-
-  // 九项可达（关系是从设置里搬出来的一级页；直播是第二个组的首项，新实例也在）
-  const routes = [
-    ['nav-dashboard', '/dashboard'],
-    ['nav-chat', '/'],
-    ['nav-memory', '/memory'],
-    ['nav-persona', '/persona'],
-    ['nav-relationships', '/relationships'],
-    ['nav-life', '/life'],
-    ['nav-logs', '/logs'],
-    ['nav-live', '/live'],
-    ['nav-settings', '/settings'],
-  ];
-  for (const [testid, href] of routes) {
+  for (const [testid, href] of [...dailyRoutes, ...systemRoutes]) {
+    if (testid === systemRoutes[0][0]) await switchSection(page, rail, 'system');
     await railItem(page, testid).click();
     const arrived = await waitPath(page, href);
     assert(arrived, `点 ${testid} 后应到 ${href}，实际 ${await pathOf(page)}`);
@@ -536,57 +548,53 @@ async function runDesktop(browser) {
     assert(dims.scrollWidth <= dims.innerWidth, `${href} 出现横向滚动：${dims.scrollWidth}/${dims.innerWidth}`);
     await shot(page, `desktop-page-${testid.replace('nav-', '')}`);
   }
-  ok('桌面：九项导航都可达、URL 正确、当前项唯一');
+  ok('桌面：日常和系统导航都可达、URL 正确、当前项唯一');
 
   // /settings/* 与 /s/:id 的高亮
   await gotoPage(page, '/settings/model');
   let current = await currentNav(page);
-  assert(current.count === 1 && current.testid === 'nav-settings', `/settings/model 应高亮设置，实际 ${JSON.stringify(current)}`);
+  assert(current.count === 1 && current.testid === 'nav-model', `/settings/model 应高亮模型与生成，实际 ${JSON.stringify(current)}`);
   await gotoPage(page, '/settings/account');
   current = await currentNav(page);
   assert(current.count === 1 && current.testid === 'nav-settings', `/settings/account 应高亮设置，实际 ${JSON.stringify(current)}`);
-  ok('桌面：/settings/* 让「设置」高亮（子页不再无归属）');
+  ok('桌面：模型与生成、账号页分别高亮模型与设置');
   await shot(page, 'desktop-02-settings-highlight');
 
-  // 模型设置页的两个**位置性**约定。这两条都曾经是"改完就退回旧样子"
-  // 的地方，用浏览器实测钉住：
-  //   1. 「高级配置」必须在模型清单**下方**（先答"有哪些模型"，
-  //      再答"怎么连、能用多少"）；
-  //   2. 「单次输出上限 / 日限额」清空后显示灰色 -1（不限制），
-  //      而不是留一个空框让人猜。
-  await gotoPage(page, '/settings/model');
-  await page.waitForSelector('.ms-card', { timeout: 20_000 });
-  const advLayout = await page.evaluate(() => {
-    const adv = document.querySelector('.ms-adv');
-    const models = document.querySelector('.ms-models');
-    if (!adv || !models) return { present: false };
-    return {
-      present: true,
-      advTop: adv.getBoundingClientRect().top,
-      modelsTop: models.getBoundingClientRect().top,
-    };
-  });
-  assert(advLayout.present, '模型设置页没有渲染「高级配置」或模型清单');
-  assert(
-    advLayout.advTop > advLayout.modelsTop,
-    `「高级配置」应排在模型清单下方：advanced.top=${Math.round(advLayout.advTop)} models.top=${Math.round(advLayout.modelsTop)}`,
-  );
-  ok('桌面：高级配置排在模型清单下方');
+  // 未配置供应商的安装也走同一个编辑抽屉。在草稿里加一项以实际测量清单尾部。
+  await gotoPage(page, '/settings/model?tab=providers');
+  await page.getByRole('button', { name: '新增', exact: true }).click();
+  const drawer = page.getByRole('dialog');
+  await drawer.getByLabel('显示名称 / ID').fill('nav-fixture');
+  await drawer.getByLabel('接口协议').selectOption('openai_compatible');
+  await drawer.getByLabel('API Base URL').fill('https://example.invalid/v1');
+  await drawer.getByRole('button', { name: '新增供应商', exact: true }).click();
+  await drawer.getByLabel('手动输入模型 ID').fill('nav-model');
+  await drawer.getByRole('button', { name: '添加模型', exact: true }).click();
+  const models = drawer.getByRole('region', { name: '模型清单' });
+  await models.getByText('nav-model', { exact: true }).waitFor();
+  const advanced = drawer.locator('details').filter({ hasText: '高级参数' });
+  await advanced.locator('summary').click();
+  const listBox = await models.boundingBox();
+  const advancedBox = await advanced.boundingBox();
+  assert(listBox && advancedBox && advancedBox.y >= listBox.y + listBox.height - 1,
+    `高级参数应在整个模型清单下方，实测 ${JSON.stringify({ listBox, advancedBox })}`);
+  ok('桌面：高级参数排在模型清单下方');
 
-  const limits = await page.evaluate(() =>
-    [...document.querySelectorAll('.ms-adv input')].map((input) => ({
-      value: input.value,
-      placeholder: input.placeholder,
-    })),
-  );
-  assert(limits.length === 3, `高级配置应有 3 个输入，实际 ${limits.length}`);
-  for (const limit of limits.slice(1)) {
-    assert(
-      limit.placeholder === '-1',
-      `额度输入框的虚字应为 -1（不限制），实际「${limit.placeholder}」`,
-    );
+  assert(await advanced.getByRole('spinbutton').count() === 3, '高级参数应有超时、单次输出上限和日限额三个数字框');
+  const timeout = advanced.getByLabel('超时（秒）');
+  const originalTimeout = await timeout.inputValue();
+  for (const label of ['单次输出上限（tokens）', '日限额（tokens）']) {
+    const input = advanced.getByLabel(label);
+    await input.fill('128');
+    assert(await input.inputValue() === '128', `${label} 应可编辑`);
+    await input.clear();
+    assert(await input.inputValue() === '' && await input.getAttribute('placeholder') === '-1',
+      `${label} 清空后应以 -1 提示不限制`);
   }
-  ok('桌面：输出上限与日限额的虚字是 -1', limits.map((l) => `${l.value || '∅'}(${l.placeholder})`).join(' / '));
+  assert(await timeout.inputValue() === originalTimeout, '清空额度不能改动超时');
+  ok('桌面：两项额度清空后均提示 -1，超时不变');
+  await drawer.getByRole('button', { name: '关闭供应商配置' }).click();
+  await page.getByRole('button', { name: '撤销改动' }).click();
 
   // 旧路径 /settings/memory 的例外：URL 前缀是 /settings，显示的是记忆页内容，
   // 所以高亮「记忆」——按内容归类，而不是按地址栏前缀归类。
@@ -610,27 +618,28 @@ async function runDesktop(browser) {
   ok('桌面：旧路径 /settings/identity 重定向到 /relationships 并高亮「关系」', await pathOf(page));
   await shot(page, 'desktop-04b-relationships-legacy');
 
-  // 进一次聊天页：`GET /v1/sessions` 会给该主体确保一个默认会话窗口，
-  // 之后才有真实的 `/s/:id` 可以验证高亮（不是编一个不存在的 id）。
-  await gotoPage(page, '/');
-  const sessionId = await waitUntil(
+  // 旧 /s/:id 书签按实际渠道定位，Web 会话会被替换为 /chat/:id。
+  await gotoPage(page, '/chat');
+  const session = await waitUntil(
     async () =>
       page.evaluate(async () => {
         const response = await fetch('/v1/sessions', { credentials: 'same-origin' });
         const data = await response.json();
-        return data.sessions?.[0]?.session_id ?? null;
+        return data.sessions?.[0] ?? null;
       }),
     '存在至少一个会话',
     15_000,
   );
-  if (sessionId) {
-    await gotoPage(page, `/s/${sessionId}`);
-    current = await currentNav(page);
-    assert(current.count === 1 && current.testid === 'nav-chat', `/s/${sessionId} 应高亮对话，实际 ${JSON.stringify(current)}`);
-    ok('桌面：/s/:id 让「对话」高亮', `/s/${sessionId}`);
-  } else {
-    assert(false, '没有会话可用于 /s/:id 高亮验证');
-  }
+  assert(session?.session_id, '没有会话可用于旧书签高亮验证');
+  const id = encodeURIComponent(session.session_id);
+  const web = (session.channel ?? 'web') === 'web';
+  const sessionPath = web ? `/chat/${id}` : `/s/${id}`;
+  await gotoPage(page, `/s/${id}`);
+  assert(await waitPath(page, sessionPath), `会话书签未定位到 ${sessionPath}`);
+  current = await currentNav(page);
+  assert(current.count === 1 && current.testid === (web ? 'nav-agent-chat' : 'nav-chat'),
+    `${sessionPath} 的高亮项不对，实际 ${JSON.stringify(current)}`);
+  ok('桌面：旧会话书签按渠道定位并高亮', sessionPath);
 
   /*
    * L1：1440 不许再出现聊天页那个「死 ≡」。
@@ -686,6 +695,8 @@ async function runDesktop(browser) {
   assert(afterReload.expanded === 'false' && Math.abs(afterReload.width - 56) <= 1, `刷新后应仍是折叠，实际 ${JSON.stringify(afterReload)}`);
   ok('桌面：刷新后折叠状态保持（localStorage 持久化）', `${afterReload.width}px`);
   await shot(page, 'desktop-03-rail-collapsed');
+  await switchSection(page, rail, 'system');
+  await switchSection(page, rail, 'daily');
 
   await page.locator('[data-testid="nav-toggle"]').click();
   await waitUntil(async () => (await readWidth()).width >= 199, '侧栏展开到 200px', 5_000);
@@ -703,6 +714,7 @@ async function runDesktop(browser) {
     return el
       ? {
           brand: !!el.querySelector('[data-testid="brand-home"]'),
+          agentChat: !!el.querySelector('[data-testid="agent-chat-entry"]'),
           logout: !!el.querySelector('[data-testid="nav-logout"]'),
           user: (el.querySelector('.app-header__user')?.textContent || '').trim(),
           quickTestids: document.querySelectorAll('[data-testid^="quick-"]').length,
@@ -714,7 +726,7 @@ async function runDesktop(browser) {
       : null;
   });
   assert(chrome, '找不到页头');
-  assert(chrome.brand && chrome.logout && chrome.user.length > 0, `页头账号区缺失：${JSON.stringify(chrome)}`);
+  assert(chrome.brand && chrome.agentChat && chrome.logout && chrome.user.length > 0, `页头账号区缺失：${JSON.stringify(chrome)}`);
   assert(
     chrome.quickTestids === 0 && chrome.quickNav === 0,
     `顶栏过渡入口没删干净：quick-*=${chrome.quickTestids} 快捷导航=${chrome.quickNav}`,
@@ -725,7 +737,7 @@ async function runDesktop(browser) {
     `nav-chat 应只剩左导航里那一个，实际 ${chrome.navChatCount}（inRail=${chrome.navChatInRail}）`,
   );
   ok(
-    '桌面：顶栏只剩 brand + 账号区（quick-* 已删、旧入口全在左导航、brand testid 唯一）',
+    '桌面：顶栏保留 brand、聊天与账号区（quick-* 已删、旧入口全在左导航、brand testid 唯一）',
     `user=${chrome.user}`,
   );
 
@@ -869,21 +881,14 @@ async function runMobile(browser) {
   ok('窄屏：点 scrim 关闭抽屉');
 
   /*
-   * 抽屉里的八项都可达（含对所有者恒在的「直播」）+ 路由切换自动关闭 + 当前项高亮。
+   * 抽屉里的两个分区都可达（含对所有者恒在的「直播」）+ 路由切换自动关闭 + 当前项高亮。
    *
    * 窄屏没有常驻导航，当前项只能在抽屉里看——所以每一步都「开抽屉 → 断言当前项
    * 唯一且对得上 → 点目标 → 断言地址与自动关闭 → 再开一次确认高亮已经跟过来」。
    */
-  const drawerRoutes = [
-    ['nav-chat', '/'],
-    ['nav-memory', '/memory'],
-    ['nav-persona', '/persona'],
-    ['nav-life', '/life'],
-    ['nav-logs', '/logs'],
-    ['nav-live', '/live'],
-    ['nav-settings', '/settings'],
-    ['nav-dashboard', '/dashboard'],
-  ];
+  const drawerRoot = page.getByTestId('nav-drawer');
+  const drawerRoutes = [...dailyRoutes.slice(1), ...systemRoutes, dailyRoutes[0]];
+  let section = 'daily';
   let expectedCurrent = 'nav-dashboard';
   for (const [testid, href] of drawerRoutes) {
     await navOpen.click();
@@ -893,6 +898,13 @@ async function runMobile(browser) {
       current.count === 1 && current.testid === expectedCurrent,
       `开抽屉时（当前在 ${await pathOf(page)}）应高亮 ${expectedCurrent}，实际 ${JSON.stringify(current)}`,
     );
+    await checkSection(drawerRoot, section);
+    const targetSection = systemRoutes.some(([id]) => id === testid) ? 'system' : 'daily';
+    if (section !== targetSection) {
+      section = targetSection;
+      await switchSection(page, drawerRoot, section);
+      await auditShellTouchTargets(page, `窄屏 375（${section}）`);
+    }
     await drawerItem(page, testid).click();
     const arrived = await waitPath(page, href);
     assert(arrived, `抽屉里点 ${testid} 后应到 ${href}，实际 ${await pathOf(page)}`);
@@ -918,7 +930,7 @@ async function runMobile(browser) {
     const dims = await overflow(page);
     assert(dims.scrollWidth <= dims.innerWidth + 1, `${href} 出现横向滚动：${dims.scrollWidth}/${dims.innerWidth}`);
   }
-  ok('窄屏：抽屉八项都可达、当前项唯一且跟随路由、切换后自动关闭、每页无横向滚动');
+  ok('窄屏：抽屉两个分区都可达、当前项唯一且跟随路由、切换后自动关闭、每页无横向滚动');
   await shot(page, 'mobile-03-memory');
 
   assert(pageErrors.length === 0, `窄屏出现未捕获异常：${pageErrors.join(' | ')}`);
@@ -934,7 +946,7 @@ async function runMobile(browser) {
   ok('窄屏：非聊天页（设置子页）同样有「打开导航」');
 
   // 聊天页：原「打开会话列表」按钮与 aria-label 未变、仍可用；与导航抽屉互斥
-  await gotoPage(page, '/');
+  await gotoPage(page, '/chat');
   const sessionButton = page.locator('button[aria-label="打开会话列表"]').first();
   assert((await sessionButton.count()) > 0, '聊天页丢了「打开会话列表」按钮（w0_browser.mjs 会红）');
   assert(await sessionButton.isVisible(), '聊天页「打开会话列表」按钮不可见');

@@ -94,7 +94,7 @@ export function mainPage(props: MainPageProps): ReactElement {
     case 'settings':
       return <SettingsHub onBack={goChat} onOpen={onGo} />;
     case 'model':
-      return <SettingsPage onBack={goSettings} onTestMode={onTestMode} />;
+      return <SettingsPage owner={user.role === 'owner'} onBack={goSettings} onTestMode={onTestMode} />;
     case 'memory':
       return <MemoryPage user={user} />;
     case 'memoryGraph':
@@ -339,7 +339,7 @@ export function AppShell({
   const overlay = useOverlay();
   const nav = useNavExpanded();
   const version = useAppVersion();
-  const active = activeNavId(route);
+  const active = activeNavId(route, user.role === 'admin');
   const live = useCurrentLive(user.role === 'owner', route.name === 'live');
   const owner = user.role === 'owner';
   const liveRun = live.data?.session;
@@ -461,7 +461,7 @@ export function AppShell({
           <span className="brand__text">ling</span>
         </button>
         <button type="button" className="ghost-button app-header__chat"
-          data-testid="agent-chat-entry" aria-current={route.name === 'agentChat' ? 'page' : undefined}
+          data-testid="agent-chat-entry"
           onClick={() => onGo(routePath({ name: 'agentChat', sessionId: null }))}>
           聊天
         </button>
@@ -496,6 +496,7 @@ export function AppShell({
             expanded={nav.expanded}
             version={version}
             owner={showLiveEntry}
+            admin={user.role === 'admin'}
             liveTone={livePresentation?.tone}
             onToggle={nav.toggle}
             onGo={onGo}
@@ -528,6 +529,7 @@ export function AppShell({
           active={active}
           version={version}
           owner={showLiveEntry}
+          admin={user.role === 'admin'}
           liveTone={livePresentation?.tone}
           accountName={user.display_name || user.username}
           onClose={overlay.close}

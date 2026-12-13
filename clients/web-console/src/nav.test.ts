@@ -46,36 +46,14 @@ const USER: UserInfo = {
 
 const NOOP = () => undefined;
 
-/**
- * 用户拍板的顺序：总览（落地）→ 对话 → 记忆 → 人设 → 生活 → 日志，
- * 底部设置 + 版本号。
- *
- * **七项内容导航是硬契约**：`nav-relationships`（关系）插在「人设」与「生活」
- * 之间——它和人设是同一个问题的两半（她是谁 / 你是谁、谁和谁是一个人），
- * 落位理由写在 `Navigation.tsx` 的 `PRIMARY_NAV` 上。
- * `nav-logs` 仍排在「生活」与「设置」之间（常驻运维入口，排在领域页之后）。
- * 所有者在主组之后看到独立的直播组和桌面入口。
- * 这里手写而不是从 `PRIMARY_NAV` 派生——派生出来的期望会跟着实现一起变，
- * 删掉一项也测不出来。
- */
+// 独立于产品注册表。版本徽标在两个分区都可用。
 const EXPECTED_ORDER = [
-  'nav-dashboard',
-  'nav-chat',
-  'nav-memory',
-  'nav-persona',
-  'nav-relationships',
-  'nav-world',
-  'nav-extensions',
-  'nav-live',
-  'nav-desktop',
-  'nav-logs',
-  'nav-settings',
-  'nav-version',
+  'nav-dashboard', 'nav-agent-chat', 'nav-chat', 'nav-memory', 'nav-persona',
+  'nav-relationships', 'nav-world', 'nav-live', 'nav-desktop', 'nav-version',
 ];
-
-const EXPECTED_LABELS = ['总览', '对话', '记忆', '人设', '关系', '世界', '扩展', '直播', '桌面', '日志', '设置'];
-const EXPECTED_ORDER_MEMBER = EXPECTED_ORDER.filter((id) => id !== 'nav-extensions' && id !== 'nav-live' && id !== 'nav-desktop');
-const EXPECTED_LABELS_MEMBER = EXPECTED_LABELS.filter((label) => label !== '扩展' && label !== '直播' && label !== '桌面');
+const EXPECTED_LABELS = ['总览', '和 Ling 聊天', '平台对话', '记忆', '人设', '关系', '世界', '直播', '桌面'];
+const EXPECTED_ORDER_MEMBER = EXPECTED_ORDER.filter((id) => id !== 'nav-live' && id !== 'nav-desktop');
+const EXPECTED_LABELS_MEMBER = EXPECTED_LABELS.filter((label) => label !== '直播' && label !== '桌面');
 
 function renderShell(route: Route): string {
   return renderToStaticMarkup(
@@ -143,7 +121,7 @@ it('keeps the live entry for the owner even without a show (not gated by navigat
   }
 });
 
-it('places the live entry in its own group after the content chain and before settings', () => {
+it('places live and desktop together after the daily content group', () => {
   const active = activeNavId(parseRoute('/live'));
   const surfaces = [
     renderToStaticMarkup(h(Sidenav, {
@@ -157,10 +135,10 @@ it('places the live entry in its own group after the content chain and before se
     // 本身也含有 `nav-live` 字样，直接 `indexOf('nav-live')` 会命中那个属性，
     // 于是位置比较变成「组容器 vs 生活项」，看起来像顺序错了。
     const at = (testid: string) => nav.indexOf(`data-testid="${testid}"`);
-    // 内容链整体在直播组之前；直播组在底部设置之前。
+    // 内容链整体在直播组之前；直播组在版本号之前。
     expect(at('nav-relationships')).toBeLessThan(at('nav-live'));
     expect(at('nav-world')).toBeLessThan(at('nav-live'));
-    expect(at('nav-live')).toBeLessThan(at('nav-settings'));
+    expect(at('nav-live')).toBeLessThan(at('nav-version'));
     expect(nav).toMatch(/data-testid="nav-live"[^>]*aria-current="page"/);
     // 组结构：直播单独一个 `<ul data-nav-group="reach">`，不是平铺进主组。
     // 先定位到那个 `<ul>` 的真实起点（`data-nav-group` 出现在标签属性里，
@@ -174,8 +152,8 @@ it('places the live entry in its own group after the content chain and before se
     expect(nav.slice(primaryListAt, nav.indexOf('>', primaryListAt))).not.toContain('data-group-first');
     // 直播项在它自己的组里、而且是那一组的第一项：切到本组 `</ul>` 为止。
     const liveList = nav.slice(liveListAt, nav.indexOf('</ul>', liveListAt));
-    expect(testidsIn(liveList)).toEqual(['nav-extensions', 'nav-live', 'nav-desktop']);
-    expect(labelsIn(liveList)).toEqual(['扩展', '直播', '桌面']);
+    expect(testidsIn(liveList)).toEqual(['nav-live', 'nav-desktop']);
+    expect(labelsIn(liveList)).toEqual(['直播', '桌面']);
     // 主组里没有直播：分组是真的分组，不是「主组多一项、外面再套个壳」。
     const primaryList = nav.slice(primaryListAt, nav.indexOf('</ul>', primaryListAt));
     expect(primaryList).not.toContain('nav-live');
@@ -226,22 +204,39 @@ function activeTestId(html: string): string | null {
 
 /* ------------------------------------------------------------------ 顺序 */
 
-describe('一级导航的顺序（用户拍板的 A 方案）', () => {
-  it('左导航按「总览 → 对话 → 记忆 → 人设 → 关系 → 生活 → 日志 → 直播 → 桌面 → 设置 → 版本」排列', () => {
-    // **断顺序**，不是「都在」：`toEqual` 对数组元素与位置同时生效，
-    // 把「记忆」挪到「人设」后面、把「日志」塞到「生活」之前、把「关系」
-    // 挤到「人设」前面、或把「设置」提到列表里，这条都会红。
-    //
-    // 两条落位契约：`nav-logs` 必须**在生活之后、设置之前**；
-    // `nav-relationships` 必须**在人设之后、生活之前**。
-    // 只断言「某项存在」的话，把它放到最前面也能全绿——那是另一种导航。
+describe('日常和系统各自的导航顺序与权限', () => {
+  it('日常区分 Web 聊天与平台对话，直播和桌面归入活动组', () => {
     expect(testidsIn(navigationRegion(renderShell({ name: 'dashboard' })))).toEqual(EXPECTED_ORDER);
-    // 显式再断一次相邻关系，失败信息能直接指出是哪一项挤错了位置
-    const order = testidsIn(navigationRegion(renderShell({ name: 'dashboard' })));
-    expect(order.indexOf('nav-logs')).toBeLessThan(order.indexOf('nav-settings'));
-    expect(order.indexOf('nav-relationships')).toBe(order.indexOf('nav-persona') + 1);
-    expect(order.indexOf('nav-live')).toBe(order.indexOf('nav-extensions') + 1);
-    expect(order.indexOf('nav-desktop')).toBe(order.indexOf('nav-logs') - 1);
+  });
+
+  it.each([
+    ['owner', ['nav-logs', 'nav-backup', 'nav-about', 'nav-model', 'nav-extensions', 'nav-settings', 'nav-version']],
+    ['admin', ['nav-logs', 'nav-about', 'nav-model', 'nav-plugins', 'nav-settings', 'nav-version']],
+    ['member', ['nav-logs', 'nav-about', 'nav-model', 'nav-settings', 'nav-version']],
+  ] as const)('%s 的系统分区按权限直达现有页面', (role, expected) => {
+    const shell = renderToStaticMarkup(h(AppShell, {
+      route: { name: 'model' }, user: { ...USER, role }, testMode: false,
+      onLogout: NOOP, onTestMode: NOOP, onUserChange: NOOP,
+    }));
+    const drawer = renderToStaticMarkup(h(NavDrawerPanel, {
+      ...DRAWER_PROPS, active: 'model', owner: role === 'owner', admin: role === 'admin',
+    }));
+    for (const html of [shell, drawer]) {
+      expect(testidsIn(navigationRegion(html))).toEqual(expected);
+      expect(activeTestId(html)).toBe('nav-model');
+      expect(html).toContain('data-testid="nav-system" aria-pressed="true"');
+    }
+  });
+
+  it('所有者使用扩展中的插件，管理员可点独立页，两者都定位到系统', () => {
+    for (const role of ['owner', 'admin']) {
+      const shell = renderToStaticMarkup(h(AppShell, {
+        route: { name: 'plugins' }, user: { ...USER, role }, testMode: false,
+        onLogout: NOOP, onTestMode: NOOP, onUserChange: NOOP,
+      }));
+      expect(shell).toContain('data-testid="external-plugins-page"');
+      expect(activeTestId(shell)).toBe(role === 'owner' ? 'nav-extensions' : 'nav-plugins');
+    }
   });
 
   it('普通用户看到的序列里没有直播，其余项与位置完全不变', () => {
@@ -254,7 +249,7 @@ describe('一级导航的顺序（用户拍板的 A 方案）', () => {
     // 抽掉直播之后，相邻关系仍然是它原来的样子（不是把生活顶上来的另一种顺序）。
     const order = testidsIn(region);
     expect(order.indexOf('nav-relationships')).toBe(order.indexOf('nav-persona') + 1);
-    expect(order.indexOf('nav-logs')).toBeLessThan(order.indexOf('nav-settings'));
+    expect(order).not.toContain('nav-settings');
   });
 
   it('导航文字的顺序同样是契约（testid 对但文字错也算错）', () => {
@@ -277,16 +272,18 @@ describe('一级导航的顺序（用户拍板的 A 方案）', () => {
     expect(activeTestId(navigationRegion(renderShell({ name: 'desktop' })))).toBe('nav-desktop');
   });
 
-  it('设置与版本号固定在底部（不在七项内容导航里面）', () => {
-    const region = navigationRegion(renderShell({ name: 'dashboard' }));
-    const listEnd = region.indexOf('sidenav__foot');
-    expect(listEnd, '找不到底部区域').toBeGreaterThanOrEqual(0);
-    // 七项内容项都在底部区域之前，设置与版本在之后
-    for (const item of PRIMARY_NAV) {
-      expect(region.indexOf(`data-testid="${item.testid}"`)).toBeLessThan(listEnd);
+  it('设置在系统，版本号固定在两个分区底部', () => {
+    for (const name of ['dashboard', 'settings'] as const) {
+      const region = navigationRegion(renderShell({ name }));
+      const footer = region.indexOf('sidenav__foot');
+      expect(footer).toBeGreaterThanOrEqual(0);
+      expect(region.indexOf('data-testid="nav-version"')).toBeGreaterThan(footer);
+      for (const item of name === 'dashboard' ? PRIMARY_NAV : [SETTINGS_NAV]) {
+        const position = region.indexOf(`data-testid="${item.testid}"`);
+        expect(position).toBeGreaterThanOrEqual(0);
+        expect(position).toBeLessThan(footer);
+      }
     }
-    expect(region.indexOf(`data-testid="${SETTINGS_NAV.testid}"`)).toBeGreaterThan(listEnd);
-    expect(region.indexOf('data-testid="nav-version"')).toBeGreaterThan(listEnd);
   });
 
   it('只有一份主导航 landmark，且顶栏不再有「快捷导航」', () => {
@@ -328,10 +325,13 @@ const ALL_ROUTES: Array<{ route: Route; label: string; highlight: string | null 
   // 打开日志页时左导航会指向一个不是当前页的地方。
   { route: { name: 'logs' }, label: '/logs', highlight: 'nav-logs' },
   { route: { name: 'settings' }, label: '/settings', highlight: 'nav-settings' },
-  { route: { name: 'model' }, label: '/settings/model', highlight: 'nav-settings' },
+  { route: { name: 'model' }, label: '/settings/model', highlight: 'nav-model' },
   { route: { name: 'privacy' }, label: '/settings/privacy', highlight: 'nav-settings' },
   { route: { name: 'account' }, label: '/settings/account', highlight: 'nav-settings' },
-  { route: { name: 'about' }, label: '/settings/about', highlight: 'nav-settings' },
+  { route: { name: 'about' }, label: '/settings/about', highlight: 'nav-about' },
+  { route: { name: 'backup' }, label: '/settings/backup-restore', highlight: 'nav-backup' },
+  { route: { name: 'agentChat', sessionId: 'w' }, label: '/chat/w', highlight: 'nav-agent-chat' },
+  { route: { name: 'extensions' }, label: '/extensions', highlight: 'nav-extensions' },
   // 「关系」是一级页：高亮它自己，不是「设置」。留在 settings 分组里的话，
   // 打开关系页时左导航会指向一个不是当前页的地方。
   {
@@ -376,7 +376,7 @@ describe('当前项：aria-current="page" 唯一且指对地方', () => {
   });
 
   it('brand testid 唯一：brand-home 与左导航的 nav-chat 不再重名，也不冒充当前页', () => {
-    const html = renderShell({ name: 'account' });
+    const html = renderShell({ name: 'dashboard' });
     // 页头 logo：唯一一个 brand-home
     expect(html.match(/data-testid="brand-home"/g) ?? []).toHaveLength(1);
     // nav-chat 只属于左导航「对话」这一项（QA-TASK102 L2：原先 brand 与它重名）
@@ -385,12 +385,12 @@ describe('当前项：aria-current="page" 唯一且指对地方', () => {
     const headerStart = html.indexOf('<header');
     const header = html.slice(headerStart, html.indexOf('</header>', headerStart));
     expect(header).not.toContain('data-testid="nav-chat"');
-    // brand 仍然没有 aria-current：当前页在左导航的「设置」上
+    // brand 仍然没有 aria-current：当前页在左导航的「总览」上
     const brandAt = html.indexOf('data-testid="brand-home"');
     expect(brandAt, '顶栏 brand 丢了（E2E 依赖它回聊天）').toBeGreaterThanOrEqual(0);
     const brand = html.slice(brandAt, html.indexOf('</button>', brandAt));
     expect(brand).not.toContain('aria-current');
-    expect(activeTestId(html)).toBe('nav-settings');
+    expect(activeTestId(html)).toBe('nav-dashboard');
   });
 
   it('/s/:id 高亮「对话」，而不是把会话当成新的一页', () => {
@@ -399,22 +399,14 @@ describe('当前项：aria-current="page" 唯一且指对地方', () => {
     expect(activeTestId(renderShell(parseRoute('/s/abc123')))).toBe('nav-chat');
   });
 
-  it('/settings/* 全部高亮「设置」（子页不再是无归属页，SHOTS_REPORT §5.7）', () => {
-    // Step 4 之后 /settings 下只剩这些**留在设置里**的子页：
-    // 记忆/对话/生活三条旧地址已迁出，它们是重定向，不再属于这个前缀；
-    // 「多用户与账号」也搬成了一级导航「关系」，`/settings/identity` 现在
-    // 同样只是一个重定向，所以**不在这张表里**——它落到的页高亮「关系」。
-    const settingsPaths = [
-      '/settings',
-      '/settings/model',
-      '/settings/privacy',
-      '/settings/account',
-      '/settings/about',
-    ];
-    for (const path of settingsPaths) {
+  it('系统子页有独立入口时高亮相应项，账号和隐私仍归设置', () => {
+    for (const [path, id] of Object.entries({
+      '/settings': 'settings', '/settings/privacy': 'settings', '/settings/account': 'settings',
+      '/settings/model': 'model', '/settings/about': 'about', '/settings/backup-restore': 'backup',
+    })) {
       const route = parseRoute(path);
-      expect(activeNavId(route), `${path} 的高亮项不对`).toBe('settings');
-      expect(activeTestId(renderShell(route)), `${path} 的 aria-current 不对`).toBe('nav-settings');
+      expect(activeNavId(route), path).toBe(id);
+      expect(activeTestId(renderShell(route)), path).toBe(`nav-${id}`);
     }
   });
 
@@ -527,8 +519,8 @@ describe('设置中心不再提供「关系」入口', () => {
       expect(LEGACY_REDIRECTS[entry.path], `${entry.key} 指向了旧地址 ${entry.path}`).toBeUndefined();
       expect(parseRoute(entry.path).name, `${entry.path} 不是真实路由`).not.toBe('notFound');
       expect(parseRoute(entry.path).name, `${entry.path} 会立刻重定向`).not.toBe('legacyRedirect');
-      // 入口必须是留在设置里的页（高亮「设置」），否则设置页会把人送到别的导航项下
-      expect(activeNavId(parseRoute(entry.path)), `${entry.path} 不属于设置`).toBe('settings');
+      const id = ['model', 'about', 'backup'].includes(entry.key) ? entry.key : 'settings';
+      expect(activeNavId(parseRoute(entry.path)), entry.path).toBe(id);
     }
   });
 
@@ -705,7 +697,7 @@ describe('外壳结构不变式', () => {
     expect(html).not.toContain('nav-drawer');
   });
 
-  it('顶栏只剩 brand + 账号区：没有 quick-*，旧入口在左导航里一个不少', () => {
+  it('顶栏保留 brand、聊天与账号区：没有 quick-*，旧入口在左导航里一个不少', () => {
     const html = renderShell({ name: 'dashboard' });
     const headerStart = html.indexOf('<header');
     const header = html.slice(headerStart, html.indexOf('</header>', headerStart));
@@ -718,7 +710,8 @@ describe('外壳结构不变式', () => {
     expect(header).not.toContain('data-testid="quick-');
     expect(header).not.toContain('aria-label="快捷导航"');
     // 「没有任何入口丢失」：原顶栏入口的目的地都由左导航覆盖
-    const nav = navigationRegion(html);
+    expect(header).toContain('data-testid="agent-chat-entry"');
+    const nav = navigationRegion(html) + navigationRegion(renderShell({ name: 'settings' }));
     for (const testid of ['nav-dashboard', 'nav-settings', 'nav-world', 'nav-persona']) {
       expect(nav, `左导航没有覆盖 ${testid}`).toContain(`data-testid="${testid}"`);
     }

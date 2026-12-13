@@ -412,6 +412,7 @@ async function loginUi(page) {
 async function openFromNav(page, mobile = false) {
   if (mobile) await page.getByTestId('nav-open').click();
   const nav = page.getByTestId(mobile ? 'nav-drawer' : 'sidenav');
+  await nav.getByTestId('nav-daily').click();
   await nav.getByTestId('nav-memory').click();
   await page.waitForURL(`${webBase}/memory`);
   await tabLinks(page).getByRole('link', exact('记忆库')).waitFor({ state: 'visible' });
@@ -690,8 +691,10 @@ async function exerciseMobile(errors) {
 }
 
 async function exerciseContinuityControls(page) {
-  await page.getByTestId('sidenav').getByTestId('nav-life').click();
-  await page.waitForURL(`${webBase}/life`);
+  const rail = page.getByTestId('sidenav');
+  await rail.getByTestId('nav-daily').click();
+  await rail.getByTestId('nav-world').click();
+  await page.waitForURL(`${webBase}/world`);
   await page.getByText('更多生活记录', { exact: true }).click();
   const controls = page.getByRole('region', { name: '联系与表达设置' });
   const resource = '/v1/relationship/preferences';

@@ -39,6 +39,7 @@ import {
 import '../model-settings.css';
 
 interface SettingsPageProps {
+  owner: boolean;
   onBack: () => void;
   onTestMode: (value: boolean) => void;
 }
@@ -77,7 +78,7 @@ function blockingErrors(issues: ValidationIssue[]): ValidationIssue[] {
   return issues.filter((issue) => (issue.severity ?? 'error') === 'error');
 }
 
-export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
+export function SettingsPage({ owner, onBack, onTestMode }: SettingsPageProps) {
   const [config, setConfig] = useState<SettingsConfig | null>(null);
   const [health, setHealth] = useState<ModelHealthResponse | null>(null);
   // 今日 token 用量。取不到就是空对象：额度显示是锦上添花，
@@ -351,7 +352,7 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
   };
 
   const dirtyCount = changes?.count ?? 0;
-  const canPublish = dirtyCount > 0 && (!routeDirty || Boolean(result));
+  const canPublish = owner && dirtyCount > 0 && (!routeDirty || Boolean(result));
   const controlsBusy = saving || refreshing || revisionBusy !== null;
 
   const refresh = async () => {
@@ -542,6 +543,7 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
         </div>
       </header>
 
+      {!owner ? <p className="ms-muted">仅所有者可修改模型配置。视频读取方式属于个人偏好。</p> : null}
       <PageTabs label="模型设置" tabs={MODEL_TABS} current={activeTab} onSelect={showTab} />
       {dirtyCount > 0 ? (
         <div className="ms-head__draft">
@@ -604,9 +606,9 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
           <header className="ms-library__head">
             <div>
               <h2 id="ms-library-title">供应商与模型库</h2>
-              <p>选择供应商编辑连接和模型清单</p>
+              <p>{owner ? '选择供应商编辑连接和模型清单' : '选择供应商查看连接和模型清单'}</p>
             </div>
-            <div className="ms-library__actions">
+            {owner ? <div className="ms-library__actions">
               <button
                 type="button"
                 className="ms-btn ms-btn--sm"
@@ -626,7 +628,7 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
               >
                 <PlusIcon size={14} /> 新增
               </button>
-            </div>
+            </div> : null}
           </header>
 
           <div className="ms-capability-filters" role="group" aria-label="按能力筛选供应商">
@@ -674,14 +676,16 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
 
           <details className="ms-library__run">
             <summary>运行选项</summary>
-            <div className="ms-run__row">
-              <div><strong>测试模式</strong><p>用本地测试供应商生成对话。</p></div>
-              <MsSwitch checked={testMode} label="测试模式" onChange={setTestMode} />
-            </div>
-            <div className="ms-run__row">
-              <div><strong>入站拒绝日志</strong><p>逐条记录白名单拒绝。</p></div>
-              <MsSwitch checked={logDenials} label="入站拒绝日志" onChange={setLogDenials} />
-            </div>
+            <fieldset className="ms-fields" disabled={!owner}>
+              <div className="ms-run__row">
+                <div><strong>测试模式</strong><p>用本地测试供应商生成对话。</p></div>
+                <MsSwitch checked={testMode} label="测试模式" onChange={setTestMode} />
+              </div>
+              <div className="ms-run__row">
+                <div><strong>入站拒绝日志</strong><p>逐条记录白名单拒绝。</p></div>
+                <MsSwitch checked={logDenials} label="入站拒绝日志" onChange={setLogDenials} />
+              </div>
+            </fieldset>
           </details>
         </section>
 
@@ -690,6 +694,8 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
         <div className="ms-routes" inert={controlsBusy}>
           <RolesPanel
             cockpit
+            readOnly={!owner}
+            testMode={testMode}
             config={config}
             providers={providers}
             profiles={profiles}
@@ -737,6 +743,8 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
 
       {activeTab === 'providers' && drawer && (drawer.mode === 'create' || selectedProvider) ? (
         <ProviderDrawer
+          readOnly={!owner}
+          profiles={profiles}
           knownKinds={config.known_kinds}
           providers={providers}
           provider={selectedProvider}
@@ -797,7 +805,7 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
                     {revision.validation_errors.length > 0 ? (
                       <span className="ms-muted">{revision.validation_errors.length} 个问题</span>
                     ) : null}
-                    {!isCurrent ? (
+                    {owner && !isCurrent ? (
                       <>
                         <button
                           type="button"

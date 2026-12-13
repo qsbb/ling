@@ -22,90 +22,64 @@ import {
   PersonaIcon,
   RelationshipsIcon,
   SettingsIcon,
+  SlidersIcon,
+  RefreshIcon,
+  SendIcon,
+  AttachIcon,
   ThemeIcon,
 } from './Icons';
 
-/** 一级导航项的身份（与路由名分开：`now` 路由对应的是「生活」这一项）。 */
-export type NavSectionId =
-  | 'dashboard'
-  | 'chat'
-  | 'memory'
-  | 'persona'
-  | 'relationships'
-  | 'world'
-  | 'extensions'
-  | 'live'
-  | 'logs'
-  /** Windows 桌面任务：**只对所有者**出现的入口。 */
-  | 'desktop'
-  | 'settings';
+type Area = 'daily' | 'system';
 
-export type NavGroupId = 'interaction' | 'character' | 'reach' | 'system';
+export type NavSectionId =
+  | 'dashboard' | 'agentChat' | 'chat' | 'memory' | 'persona' | 'relationships'
+  | 'world' | 'live' | 'desktop' | 'logs' | 'backup' | 'about' | 'model'
+  | 'extensions' | 'plugins' | 'settings';
+
+type NavGroupId = 'interaction' | 'character' | 'reach' | 'diagnostics' | 'maintenance' | 'settings';
 
 export interface NavItemSpec {
   id: NavSectionId;
   testid: string;
   label: string;
   path: string;
-  group?: NavGroupId;
-  ownerOnly?: boolean;
+  group: NavGroupId;
+  access?: 'owner' | 'admin';
 }
 
 export const NAV_REGISTRY: readonly NavItemSpec[] = [
   { id: 'dashboard', testid: 'nav-dashboard', label: '总览', path: '/dashboard', group: 'interaction' },
-  { id: 'chat', testid: 'nav-chat', label: '对话', path: '/', group: 'interaction' },
+  { id: 'agentChat', testid: 'nav-agent-chat', label: '和 Ling 聊天', path: '/chat', group: 'interaction' },
+  { id: 'chat', testid: 'nav-chat', label: '平台对话', path: '/', group: 'interaction' },
   { id: 'memory', testid: 'nav-memory', label: '记忆', path: '/memory', group: 'character' },
   { id: 'persona', testid: 'nav-persona', label: '人设', path: '/persona', group: 'character' },
   { id: 'relationships', testid: 'nav-relationships', label: '关系', path: '/relationships', group: 'character' },
   { id: 'world', testid: 'nav-world', label: '世界', path: '/world', group: 'character' },
-  { id: 'extensions', testid: 'nav-extensions', label: '扩展', path: '/extensions', group: 'reach', ownerOnly: true },
-  { id: 'live', testid: 'nav-live', label: '直播', path: '/live', group: 'reach', ownerOnly: true },
-  { id: 'desktop', testid: 'nav-desktop', label: '桌面', path: '/desktop', group: 'reach', ownerOnly: true },
-  { id: 'logs', testid: 'nav-logs', label: '日志', path: '/logs', group: 'system' },
+  { id: 'live', testid: 'nav-live', label: '直播', path: '/live', group: 'reach', access: 'owner' },
+  { id: 'desktop', testid: 'nav-desktop', label: '桌面', path: '/desktop', group: 'reach', access: 'owner' },
+  { id: 'logs', testid: 'nav-logs', label: '日志', path: '/logs', group: 'diagnostics' },
+  { id: 'backup', testid: 'nav-backup', label: '备份与恢复', path: '/settings/backup-restore', group: 'maintenance', access: 'owner' },
+  { id: 'about', testid: 'nav-about', label: '版本与更新', path: '/settings/about', group: 'maintenance' },
+  { id: 'model', testid: 'nav-model', label: '模型与生成', path: '/settings/model', group: 'settings' },
+  { id: 'extensions', testid: 'nav-extensions', label: '扩展', path: '/extensions', group: 'settings', access: 'owner' },
+  // 所有者从「扩展」进入插件。管理员只能进独立页，不能获得渠道、MCP 的所有者权限。
+  { id: 'plugins', testid: 'nav-plugins', label: '外部插件', path: '/settings/plugins', group: 'settings', access: 'admin' },
+  { id: 'settings', testid: 'nav-settings', label: '设置', path: '/settings', group: 'settings' },
 ];
 
-export const INTERACTION_NAV: readonly NavItemSpec[] = NAV_REGISTRY.filter((i) => i.group === 'interaction');
-export const CHARACTER_NAV: readonly NavItemSpec[] = NAV_REGISTRY.filter((i) => i.group === 'character');
-export const REACH_NAV: readonly NavItemSpec[] = NAV_REGISTRY.filter((i) => i.group === 'reach');
-export const LOGS_NAV: NavItemSpec = NAV_REGISTRY.find((i) => i.id === 'logs')!;
-
-/** 向后兼容导出：主导航项集合（交互空间 + 角色与认知）。 */
-export const PRIMARY_NAV: readonly NavItemSpec[] = [...INTERACTION_NAV, ...CHARACTER_NAV];
-export const LIVE_GROUP: readonly NavItemSpec[] = REACH_NAV;
-
-/**
- * 桌面侧栏与窄屏抽屉共用分组顺序（不含底部固定系统区）。
- * 「日志」已归入底部系统与运维区，与「设置」相邻。
- */
-export function navGroups(forOwner: boolean): readonly (readonly NavItemSpec[])[] {
-  return forOwner
-    ? [INTERACTION_NAV, CHARACTER_NAV, REACH_NAV]
-    : [INTERACTION_NAV, CHARACTER_NAV];
-}
-
-export function visibleNav(forOwner: boolean): readonly NavItemSpec[] {
-  return [...navGroups(forOwner).flat(), LOGS_NAV];
-}
-
-/** 底部固定项：设置（程序与运维）。版本号 badge 单独渲染。 */
-export const SETTINGS_NAV: NavItemSpec = {
-  id: 'settings',
-  testid: 'nav-settings',
-  label: '设置',
-  path: '/settings',
+const AREAS: Record<Area, NavGroupId[]> = {
+  daily: ['interaction', 'character', 'reach'],
+  system: ['diagnostics', 'maintenance', 'settings'],
 };
 
-/** 版本号 badge 的落点：`/settings/about`（「关于与维护」留在这里，用户已拍板）。 */
-export const VERSION_NAV: NavItemSpec = {
-  id: 'settings',
-  testid: 'nav-version',
-  label: '版本',
-  path: '/settings/about',
-};
+export const PRIMARY_NAV = NAV_REGISTRY.filter((item) => item.group === 'interaction' || item.group === 'character');
+export const SETTINGS_NAV = NAV_REGISTRY.find((item) => item.id === 'settings')!;
+const VERSION_NAV = NAV_REGISTRY.find((item) => item.id === 'about')!;
 
 const ICONS: Record<NavSectionId, ReactElement> = {
   dashboard: <DashboardIcon />,
   chat: <ChatIcon />,
+  agentChat: <SendIcon size={17} />,
   memory: <MemoryIcon />,
   persona: <PersonaIcon />,
   relationships: <RelationshipsIcon />,
@@ -115,68 +89,30 @@ const ICONS: Record<NavSectionId, ReactElement> = {
   live: <LiveIcon />,
   logs: <LogsIcon />,
   settings: <SettingsIcon />,
+  backup: <AttachIcon size={17} />,
+  about: <RefreshIcon size={17} />,
+  model: <SlidersIcon />,
+  plugins: <ExtensionsIcon />,
 };
 
-/**
- * 路由 → 高亮哪一项。
- *
- * - `/` 与 `/s/:id` 都算「对话」（`/s/:id` 只是当前会话的指针，不是新的一页）；
- * - `/settings` 与它下面**仍留在设置里**的子页都高亮「设置」——这是 SHOTS_REPORT
- *   §5.7 里「打开设置子页时顶栏没有任何一项是当前页」的直接修复；
- * - `/life` 对应「生活」（路由名仍叫 `now`，重命名是后面步骤的事）；
- * - `/relationships` 是**自己的一项**，不再算「设置」：把它留在 settings 分组里，
- *   打开关系页时左导航会指向一个不是当前页的地方。
- *
- * **旧路径按目标页的高亮算**，不按地址栏前缀：`/settings/memory` 现在只是一个
- * `replace` 前的中间态，它真正会停在 `/memory?tab=settings`——高亮「设置」再
- * 闪成「记忆」等于把中间态画给用户看。同理 `/settings/identity` 的高亮必须是
- * 「关系」而不是「设置」，否则从旧书签进来会先亮一下设置再跳走。
- * 目标页的高亮由 `legacyRedirectTarget` 给出，与 `replace` 之后完全一致。
- */
-export function activeNavId(route: Route): NavSectionId | null {
+// 旧书签按跳转目标归类，避免 /settings/memory 等路径先闪到「系统」。
+export function activeNavId(route: Route, admin = false): NavSectionId | null {
   switch (route.name) {
-    case 'dashboard':
-      return 'dashboard';
-    case 'chat':
-      return 'chat';
-    case 'agentChat':
-      return null;
-    case 'memory':
     case 'memoryGraph':
       return 'memory';
-    case 'persona':
-      return 'persona';
-    case 'relationships':
-      return 'relationships';
-    case 'world':
-      return 'world';
-    case 'extensions':
     case 'connectors':
-    case 'plugins':
       return 'extensions';
-    case 'live':
-      return 'live';
-    case 'logs':
-      return 'logs';
-    case 'desktop':
-      return 'desktop';
-    case 'settings':
-    case 'model':
+    case 'plugins':
+      return admin ? 'plugins' : 'extensions';
     case 'privacy':
     case 'account':
-    case 'about':
-    case 'backup':
       return 'settings';
     case 'legacyRedirect':
-      // 递归只有一层：`legacyRedirectTarget` 对"目标又是旧地址"返回 `notFound`。
-      return activeNavId(legacyRedirectTarget(route.to));
+      return activeNavId(legacyRedirectTarget(route.to), admin);
     case 'notFound':
-      // 404 页不属于任何一项：宁可不标，也不要把人指到一个不对的地方。
       return null;
-    default: {
-      const exhaustive: never = route;
-      return exhaustive;
-    }
+    default:
+      return route.name;
   }
 }
 
@@ -212,46 +148,40 @@ function NavItem({ item, active, expanded, liveTone, onGo }: NavItemProps): Reac
   );
 }
 
-/**
- * 导航组列表：组与组之间**只靠间距 + 一条分隔线**表达，不加标题、不加说明。
- *
- * 组只有一项时（直播组当前就是），分隔线是唯一的组信号——这正是要的：
- * 它表达「从这里开始是另一类东西」，而不必先给这一类起好名字。
- * 后续同类功能直接往 `LIVE_GROUP` 里加，分隔线之后的整段就是它们的位置。
- *
- * 为什么分组渲染只出现在这里：桌面 rail、展开态、窄屏抽屉**共用这一个循环**，
- * 抽屉不会漏掉分组、也不会多写一份顺序。
- */
-function NavGroups({
-  owner,
-  active,
-  expanded,
-  liveTone,
-  onGo,
-}: {
-  owner: boolean;
-  active: NavSectionId | null;
-  expanded: boolean;
-  liveTone?: 'live' | 'attention' | 'neutral';
-  onGo: (path: string) => void;
-}): ReactElement {
-  const groups = navGroups(owner);
+type MenuProps = Omit<SidenavProps, 'onToggle'>;
+
+// 只切换可见目录。用当前导航项作 key，真正离开页面后才按新路由重新定位分区。
+function NavigationMenu({ owner, admin, active, expanded, liveTone, version, onGo }: MenuProps): ReactElement {
+  const current = NAV_REGISTRY.find((item) => item.id === active);
+  const [area, setArea] = useState<Area>(current && AREAS.system.includes(current.group) ? 'system' : 'daily');
+  const access = owner ? 'owner' : admin ? 'admin' : undefined;
+  const groups = AREAS[area].map((key) =>
+    NAV_REGISTRY.filter((item) => item.group === key && (!item.access || item.access === access)),
+  ).filter((group) => group.length > 0);
+
   return (
     <>
-      {groups.map((group, index) => (
-        <ul
-          key={group[0]?.group ?? group[0]?.testid ?? `group-${index}`}
-          className="sidenav__list"
-          data-nav-group={group[0]?.group ?? `group-${index}`}
-          data-group-first={index > 0 ? 'true' : undefined}
-        >
-          {group.map((item) => (
-            <li key={item.testid} className="sidenav__list-item">
-              <NavItem item={item} active={active === item.id} expanded={expanded} liveTone={liveTone} onGo={onGo} />
-            </li>
-          ))}
-        </ul>
-      ))}
+      <div className="sidenav__areas" role="group" aria-label="导航分区">
+        <button type="button" data-testid="nav-daily" aria-pressed={area === 'daily'}
+          onClick={() => setArea('daily')}>日常</button>
+        <button type="button" data-testid="nav-system" aria-pressed={area === 'system'}
+          onClick={() => setArea('system')}>系统</button>
+      </div>
+      <nav className="sidenav__nav" aria-label="主导航">
+        {groups.map((group, index) => (
+          <ul key={group[0]!.group} className="sidenav__list" data-nav-group={group[0]!.group}
+            data-group-first={index > 0 ? 'true' : undefined}>
+            {group.map((item) => (
+              <li key={item.testid} className="sidenav__list-item">
+                <NavItem item={item} active={active === item.id} expanded={expanded} liveTone={liveTone} onGo={onGo} />
+              </li>
+            ))}
+          </ul>
+        ))}
+        <div className="sidenav__foot">
+          <VersionBadge version={version} onGo={onGo} />
+        </div>
+      </nav>
     </>
   );
 }
@@ -327,13 +257,14 @@ export interface SidenavProps {
   version: string | null;
   /** 是否展示所有者可用的直播与桌面入口。 */
   owner?: boolean;
+  admin?: boolean;
   liveTone?: 'live' | 'attention' | 'neutral';
   onToggle: () => void;
   onGo: (path: string) => void;
 }
 
 /** 桌面左导航：56px 图标 rail ↔ 200px 展开。 */
-export function Sidenav({ active, expanded, version, owner = false, liveTone, onToggle, onGo }: SidenavProps): ReactElement {
+export function Sidenav({ active, expanded, version, owner = false, admin, liveTone, onToggle, onGo }: SidenavProps): ReactElement {
   return (
     <aside
       className="sidenav"
@@ -352,24 +283,8 @@ export function Sidenav({ active, expanded, version, owner = false, liveTone, on
       >
         <ChevronIcon className={expanded ? 'sidenav__chevron' : 'sidenav__chevron sidenav__chevron--rail'} />
       </button>
-      <nav className="sidenav__nav" aria-label="主导航">
-        <NavGroups owner={owner} active={active} expanded={expanded} liveTone={liveTone} onGo={onGo} />
-        <div className="sidenav__foot" data-nav-group="system">
-          <NavItem
-            item={LOGS_NAV}
-            active={active === LOGS_NAV.id}
-            expanded={expanded}
-            onGo={onGo}
-          />
-          <NavItem
-            item={SETTINGS_NAV}
-            active={active === SETTINGS_NAV.id}
-            expanded={expanded}
-            onGo={onGo}
-          />
-          <VersionBadge version={version} onGo={onGo} />
-        </div>
-      </nav>
+      <NavigationMenu key={active} active={active} owner={owner} admin={admin}
+        expanded={expanded} version={version} liveTone={liveTone} onGo={onGo} />
       <div className="sidenav__theme">
         <ThemeToggleButton expanded={expanded} />
       </div>
@@ -383,6 +298,7 @@ export interface NavDrawerProps {
   version: string | null;
   /** 同 `SidenavProps.owner`：所有者可访问性，不是场次状态。 */
   owner?: boolean;
+  admin?: boolean;
   liveTone?: 'live' | 'attention' | 'neutral';
   /** 抽屉底部账号区显示的名字（`display_name || username`）。 */
   accountName: string;
@@ -402,6 +318,7 @@ export function NavDrawerPanel({
   active,
   version,
   owner = false,
+  admin,
   liveTone,
   accountName,
   onClose,
@@ -426,14 +343,8 @@ export function NavDrawerPanel({
         </button>
       </div>
 
-      <nav className="sidenav__nav" aria-label="主导航">
-        <NavGroups owner={owner} active={active} expanded liveTone={liveTone} onGo={onGo} />
-        <div className="sidenav__foot" data-nav-group="system">
-          <NavItem item={LOGS_NAV} active={active === LOGS_NAV.id} expanded onGo={onGo} />
-          <NavItem item={SETTINGS_NAV} active={active === SETTINGS_NAV.id} expanded onGo={onGo} />
-          <VersionBadge version={version} onGo={onGo} />
-        </div>
-      </nav>
+      <NavigationMenu key={active} active={active} owner={owner} admin={admin}
+        expanded version={version} liveTone={liveTone} onGo={onGo} />
 
       <div className="sidenav__theme">
         <ThemeToggleButton expanded />
@@ -477,6 +388,7 @@ export function NavDrawer({
   active,
   version,
   owner,
+  admin,
   liveTone,
   accountName,
   onClose,
@@ -503,6 +415,7 @@ export function NavDrawer({
         active={active}
         version={version}
         owner={owner}
+        admin={admin}
         liveTone={liveTone}
         accountName={accountName}
         onClose={onClose}
