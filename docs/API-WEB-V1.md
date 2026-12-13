@@ -339,7 +339,7 @@ cancelled/expired`。所以前端可以放心轮询 GET。
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/v1/settings/config` | `{revision, state, test_mode, log_access_denials, providers[], profiles[], revisions[]}` |
+| GET | `/v1/settings/config` | `{revision, state, test_mode, log_access_denials, providers[], profiles[], slots[], profile_resolutions[], revisions[]}` |
 | PUT | `/v1/settings/draft` | `{providers?, profiles?, slots?, test_mode?, log_access_denials?}` → 新草稿修订 `{revision, validation_errors}` |
 | POST | `/v1/settings/publish` | `{revision}` → `{published_revision}`（校验失败 422 + 错误列表） |
 | POST | `/v1/settings/rollback` | `{to_revision}` → `{published_revision}` |
@@ -347,13 +347,13 @@ cancelled/expired`。所以前端可以放心轮询 GET。
 | PUT | `/v1/settings/providers/{provider_id}/secret` | `{secret}` → `{last4, fingerprint}`（永不回显原文） |
 | DELETE | `/v1/settings/providers/{provider_id}/secret` | 删除凭据 |
 | POST | `/v1/settings/providers/{provider_id}/probe` | `{ok, detail, latency_ms, models[], checked_at}`（只读，不写修订） |
-| GET | `/v1/settings/usage` | `{day, usage: {provider_id: {used_tokens, estimated}}, limits: {provider_id: n \| null}}`；`estimated=true` 表示当日账里含本地估算（部分调用没拿到供应商 usage 回执） |
+| GET | `/v1/settings/usage` | `{day, usage: {provider_id: {used_tokens, estimated}}, limits: {provider_id: n \| null}, profile_usage: array \| null}`；`estimated=true` 表示当日账里含本地估算（部分调用没拿到供应商 usage 回执） |
 | GET | `/v1/settings/connectors` | `{schema_version: "v2", as_of, can_edit, connectors: [{id, label, configured, enabled, status, status_reason, status_message, guidance, editable, storage, generation, activation, fields[], runtime}], access: {id, generation, activation, editable, fields[]}}`；接入器诊断 **+ 可配置字段**；`fields[].kind=secret` 只回 `configured`/`preview`，`value` 恒 null（必鉴权） |
 | PUT | `/v1/settings/connectors/{scope}` | `{set: {KEY: value}, clear: [KEY]}` → `{operation_id, generation, state, changed, timings, error_code}`；scope 为 `onebot`/`qqbot`/`access`。`If-Match: <generation>` 必带（并发保存只有一个赢家）。202 = 已受理并尝试过，**终态看 `state`**（`active`/`unchanged`/`rolled_back`/`degraded`）。要求 `owner`，Cookie 登录时必须同源 |
 | GET | `/v1/settings/connectors/operations/{operation_id}` | `{operation_id, scope, state, generation, active_generation, started_at, activated_at, error_code, error_safe}`；202 之后用它确认**真的**生效了（必鉴权，owner） |
 | POST | `/v1/settings/connectors/reset` | 清空三个 scope 的覆盖（回退 env/默认）→ `{ok, results: [{scope, state, cleared[], operation_id?, error_code?}]}`；任一 scope 失败则 `ok=false` 并保留原 active（**不出现"部分恢复默认却报成功"**）（必鉴权，owner） |
-| POST | `/v1/settings/resolve` | `{providers?, profiles?, slots?, test_mode?}` → `{slots[], profile_resolutions[]}`；按**草稿**算每个职责的生效模型，**只算不写** |
-| POST | `/v1/settings/quick-config/preview` | 同上的 body → `{rows[], profiles[], summary}`；快速配置的二次确认（全量覆盖，`profiles` 就是确认后要写入的那份） |
+| POST | `/v1/settings/resolve` | `{providers?, profiles?, slots?, test_mode?}` → `{slots[], profile_resolutions[], memory_sources}`；按**草稿**算每个职责的生效模型，**只算不写** |
+| POST | `/v1/settings/quick-config/preview` | 同上的 body → `{rows[], profiles[], inherited_changes[], summary}`。确认后按职责合并返回的 `profiles` |
 | GET | `/v1/settings/preferences` | `{schema_version, timezone, source, stored, env, default, common[], video_mode, video_modes[], video_mode_default}`；`source` 为 `preference` / `env` / `default`（必鉴权） |
 | PUT | `/v1/settings/preferences` | `{timezone?, video_mode?}` → 同上；**缺字段 / `null` = 这次不改，显式空串 `""` = 清掉**；非法值 `400 invalid_request`。**不进配置修订**：保存即生效，不跟发布/回滚走（详见 §4.3） |
 
@@ -361,7 +361,7 @@ cancelled/expired`。所以前端可以放心轮询 GET。
 timeout_seconds, max_output_tokens, daily_token_limit, ...}`。
 `kind` 取值：`fake | openai_compatible | anthropic | chat_responses | local`。
 `models[]` 每项：`{model_id, note, enabled}`——它是**给人看的目录**，不是路由白名单：
-停用的模型不会出现在新的职责绑定下拉里，但已绑定的职责仍会按原样调用。
+明确停用的模型不能用于新选择，原绑定按下文的生效规则处理。
 
 **传输与额度属于供应商，不属于职责**：`timeout_seconds`（秒，1~600）、
 `max_output_tokens`、`daily_token_limit` 三项对这家供应商下的所有模型生效。
@@ -382,44 +382,38 @@ usable, roles[]}`，键固定为 `fast / creation / vision / video / daily`，�
 合成一个用户就只能二选一。`perception.video` 的能力仍按 `chat` 判——不新增 `video`
 能力，否则所有现有供应商都会被判不匹配。
 
-角色 → 槽位的映射固定在服务端（`ling/ports/model.py::PROFILE_SLOTS`）：
+服务端用 `PROFILE_SLOTS` 和 `PROFILE_FOLLOWS` 指定默认来源。
 
-| 职责 | 槽位 |
+| 职责 | 默认来源 |
 | --- | --- |
 | `dialogue.fast` | 快速 |
 | `dialogue.group` | 日常 |
 | `perception.vision` | 识图 |
 | `perception.video` | 视频 |
 | `memory.extract` | 创作 |
-| `memory.embed` / `memory.rerank` | **没有槽位**（另一套协议，只能单独指定） |
+| `life.plan` | 跟随 `memory.extract` 的最终选择 |
+| `life.action` | 跟随 `dialogue.fast` 的最终选择 |
+| `memory.embed` / `memory.rerank` / `speech.asr` / `speech.tts` | 无槽位，单独绑定。检索另有环境变量来源 |
 
-职责怎么拿到模型：`profiles[].mode` 只有两个值。`explicit`（**缺省值**）表示
-"用 `provider_id/model_id`"，`slot` 表示"跟随我所属的槽位"（此时那两项会被清成空串）。
-旧修订没有这个键，一律按 `explicit` 读——按 slot 读会把所有存量绑定一次性作废。
+`profiles[].mode` 缺省为 `explicit`，沿用旧修订的显式绑定。选择 `slot` 时清空主备模型字段，恢复该项默认来源。未写入的生活职责也按默认来源解析。下面的补丁只恢复日程安排的跟随关系并启用它。
 
-**生效解析只回退一层，不允许套娃**（`EffectiveConfig.resolve_profile`，全系统唯一实现）：
+```json
+{"profiles": [{"profile": "life.plan", "mode": "slot", "enabled": true}]}
+```
 
-1. 单独指定了、且 `(provider, model)` 可用 → `source=explicit`；
-2. 否则用**该职责所属槽位**的模型 → `source=slot`（单独指定的坏了也走这里）；
-3. 槽位没配 / 不可用 → `source=unavailable`，`reason` 说清断在哪；
-4. 到此为止。不试别的槽位，也不借别的角色的模型。
+仅在草稿和预览请求中，`mode=unbound` 表示移除 `memory.embed`、`memory.rerank`、`speech.asr` 或 `speech.tts` 的指定绑定。省略某一项会保留它。其他职责使用 `unbound` 返回 422。解除检索绑定后，部署环境中已有的检索配置可能接管。草稿和发布配置中的 `memory_sources` 使用 `binding`、`env` 或 `null` 区分来源。
 
-「可用」= 供应商 `enabled` **且** 模型 `enabled`。模型 ID 不在该供应商的目录里时
-按可用处理（目录是给人看的清单，不是路由白名单）。
+`GET /v1/settings/config` 返回已发布配置，`POST /v1/settings/resolve` 返回草稿预览。二者都用 `EffectiveConfig.resolve_profile` 计算 `profile_resolutions[]`。每项含 `{profile, slot, follows?, source, effective, requested, fell_back, enabled, reason}`。生活职责的 `slot` 为 `null`，`follows` 指定可跟随的目标。实际是否跟随由 `source` 判断。`effective` 为 `{provider_id, model_id}` 或 `null`。
 
-`profile_resolutions[]` 每项 `{profile, slot, source, effective, requested, fell_back,
-enabled, reason}`，随 `GET /settings/config` 一起返回；`effective` 为
-`{provider_id, model_id}` 或 `null`。界面上的「实际生效」列直接用它，**前端不重算**
-——改草稿时调 `POST /settings/resolve`，它用与保存完全相同的合并 + 解析。
+- `explicit` 表示使用单独指定的可用模型。供应商须启用，模型在目录中明确停用时不可用。未登记的模型 ID 仍兼容。
+- `slot` 表示使用所属槽位。显式模型失效后改用槽位时，`fell_back=true`，`requested` 保留原选择。
+- `legacy_fallback` 仅用于记忆提炼、群聊在自身模型和槽位均不可用时借日常对话。
+- `inherited` 表示沿用指定职责的生效模型，包括其单独指定或旧版兼容的选择。
+- `unavailable` 的原因见 `reason`。主动停用的职责不会回退。生活职责单独指定的模型不可用时，也不会擅自改回跟随。上游停用只影响跟随项。
 
-`requested` 只在"单独指定过但没用上"时非空，配合 `fell_back` 让界面把
-「继承」（从来没单独选过）和「已回退」（选了但坏了）分开。
+`POST /v1/settings/quick-config/preview` 返回五个槽位职责的绑定补丁，保留各自启用状态。`rows[].change_kind` 为 `override / same / repair / unavailable / legacy`。间接受影响的生活职责列在 `inherited_changes[]`，每项为 `{profile, follows, before, after}`，前后模型沿用 `effective` 的格式。客户端按 `profile` 合并补丁，保留其余草稿，再保存并发布。
 
-`POST /settings/quick-config/preview` 的语义是**全量覆盖**：把所有有槽位的职责
-改回「跟随默认」，用户单独指定的也一并清掉。`rows[]` 每项
-`{profile, slot, slot_label, provider_id, model_id, change, change_kind}`，
-`change_kind` 取 `override / same / repair / unavailable`——弹窗必须把
-"将要覆盖哪几条"摆在明面上，确认后仍需保存才生效。
+`GET /v1/settings/usage` 的 `profile_usage` 按本地日汇总正常结束的 ModelRouter 流式请求。每项为 `{profile, calls, tokens, estimated}`。跟随项的请求只归调用职责。切换供应商后仍保留当天原有的计数。任一次采用估算即标记 `estimated=true`。`[]` 表示当日没有记录，`null` 表示无法读取。独立语音、检索接口与升级前的历史总量不补入明细，供应商额度继续按原来的 `usage` 计算。
 
 ### 4.2 接入器（渠道，可配置）
 
@@ -1333,7 +1327,7 @@ messages** + 每一段属于哪个语义块。用来回答"她为什么这么说
 | `state` | `available` / `expired` / `unavailable`，见 §12.2。**三态不可合并** |
 | `message_id` / `turn_id` | 这条消息与它所属的轮次（快照一轮一份，`turn_id` 唯一） |
 | `created_at` / `expires_at` | 快照写入时刻 / 保留期截止（写入 + **7 天**） |
-| `model` | 这一轮**实际解析到**的模型（与设置页"实际生效"同一份结论）。`source` 为 `explicit` / `slot` / `legacy_fallback` / `unavailable` |
+| `model` | 这一轮**实际解析到**的模型（与设置页"实际生效"同一份结论）。`source` 为 `explicit` / `slot` / `inherited` / `legacy_fallback` / `unavailable` |
 | `token_total` | 这一轮**实际发出去**的 token 估算总量。**截断时它仍包含没存进 `sections` 的部分**，所以不必等于 `sum(sections[].tokens)` |
 | `truncated` | 快照超过 256KB 被截断（见 §12.4） |
 | `dropped_items` | 因超限没存进快照的条目数（`truncated=true` 时 > 0） |

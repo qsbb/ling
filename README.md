@@ -24,8 +24,10 @@ git clone --depth 1 https://github.com/qsbb/ling.git ling && cd ling && bash dep
 
 1. 打开安装结束时显示的控制台地址。全新源码安装默认使用宿主端口 `18080`。服务默认提供 HTTP，面向公网访问前请先配置 [HTTPS 反向代理](docs/DEPLOYMENT.md#91-启用-tls自己前置反代)。
 2. 在安装目录执行 `bash deploy/install.sh --logs api`，用默认账号 `ling` 和日志中的随机初始密码登录，按提示改密。请勿分享含口令的日志。
-3. 在「设置 → 供应商」添加[模型服务](docs/DEPLOYMENT.md#3-设置模型唯一入口)，保存密钥并为主对话 `dialogue.fast` 绑定模型。保存草稿后点击发布，下一轮开始使用新配置。
+3. 在「设置 → 模型与生成」添加[供应商和模型](docs/DEPLOYMENT.md#3-设置模型唯一入口)，保存密钥，在「职责分工」为「日常对话」选择模型。点击「保存并生效」，下一轮开始使用新配置。
 4. 在 Web 新建会话，发一条消息确认模型可以回复。再按需配置[人设、记忆与工具](docs/FEATURES.md)，或接入 [QQ 官方机器人](docs/DEPLOYMENT.md#64-qq-官方机器人qq-开放平台--qq-bot) 和 [OneBot V11](docs/DEPLOYMENT.md#6-接入-qqonebot-v11)。OneBot 需要另行运行 NapCat 等兼容端。
+
+先用一个对话模型就可以体验日程、行动和记忆。需要分开时，在「职责分工」为日程安排、行动判断或记忆提炼单独选模型。发布前可以核对草稿和当前生效的选择，发布后可查看[各职责的今日用量](docs/DEPLOYMENT.md#3-设置模型唯一入口)。
 
 ## 日常使用
 
