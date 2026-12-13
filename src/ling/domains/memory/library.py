@@ -244,7 +244,12 @@ async def read_library(
             ],
         }
 
-    memory_query = select(MemoryRow).where(MemoryRow.subject_id == subject_id, active_source(MemoryRow))
+    # Check imported owner/account pairs once per statement in this subject's
+    # scope, including the matches used for the exact count.
+    memory_query = select(MemoryRow).where(
+        MemoryRow.subject_id == subject_id,
+        active_source(MemoryRow, scoped_subject_id=subject_id),
+    )
     episode_query = select(MemoryEpisode).where(MemoryEpisode.subject_id == subject_id, active_source(MemoryEpisode))
     if source is not None:
         memory_query = memory_query.where(MemoryRow.import_source["source"].as_string() == source)
