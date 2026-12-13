@@ -308,10 +308,11 @@ class MediaEvidenceService:
 
     async def ensure_description_authorized(
         self, evidence_id: str, *, window_id: str
-    ) -> None:
-        """确认素材当前仍有入站授权。"""
+    ) -> tuple[str, int]:
+        """确认当前入站授权，返回本次实际使用的授权主体和修订号。"""
         row = await self._require(evidence_id, window_id)
-        await self._description_consent(row, window_id)
+        subject, consent = await self._description_consent(row, window_id)
+        return subject, consent.revision
 
     async def _description_consent(
         self, row: MediaEvidenceRow, window_id: str,

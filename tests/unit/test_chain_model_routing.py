@@ -7,7 +7,11 @@ from unittest.mock import AsyncMock
 import pytest
 
 from ling.domains.agenda.timeline import _call_outline_model
+from ling.domains.consent.service import ConsentService
 from ling.domains.media.describe import MediaDescribeError, MediaDescriber
+from ling.domains.media.errors import SOURCE_BUSINESS
+from ling.domains.media.service import MediaEvidenceService
+from ling.domains.media.video import FrameSample
 from ling.domains.memory.extract import stream_memory_extract
 from ling.kernel.autonomy import AutonomyTurnService, ModelStatus
 from ling.kernel.decision import DecisionContext
@@ -53,12 +57,14 @@ def _config(*bindings):
     )
 
 
-def _router(calls, *, partial=None, primary_ok=False):
+def _router(calls, *, partial=None, primary_ok=False, on_request=None):
     class Adapter:
         kind = "openai_compatible"
 
         async def stream(self, request):
             calls.append((request.profile, request.model_id, request.has_media))
+            if on_request:
+                on_request(request)
             if not primary_ok and not request.model_id.endswith("-backup"):
                 if partial is not None:
                     yield partial
@@ -152,6 +158,64 @@ async def test_media_backup_keeps_original_provider(role, provider):
         with pytest.raises(MediaDescribeError):
             await request
         assert calls == [(role, role, True)]
+
+
+@pytest.mark.parametrize("mode", ["image", "native", "frames"])
+@pytest.mark.parametrize("legacy,change", [
+    (False, "unchanged"), (False, "revoked"), (False, "renewed"),
+    (True, "unchanged"), (True, "switch"), (True, "renewed"),
+])
+async def test_media_backup_rechecks_evidence_before_sending(monkeypatch, mode, legacy, change):
+    role = "perception.vision" if mode == "image" else "perception.video"
+    reader = SimpleNamespace(effective=AsyncMock(return_value=_config(_primary(role))))
+    evidence = SimpleNamespace(evidence_id="ev", window_id="win", media_ref="ref", description=None)
+    row = SimpleNamespace(
+        id="ev", subject_id="sender", description=None,
+        consent_subject_id=None if legacy else "sender", consent_revision=0 if legacy else 1,
+    )
+    grants = {
+        "sender": SimpleNamespace(granted=True, revision=1, valid_until=None),
+        "owner": SimpleNamespace(granted=False, revision=1, valid_until=None),
+    }
+    monkeypatch.setattr(ConsentService, "get", AsyncMock(side_effect=lambda subject, scope: grants[subject]))
+    service = MediaEvidenceService(SimpleNamespace(scalar=AsyncMock(return_value=None)), actor_id="actor")
+    service._require = AsyncMock(return_value=row)
+    service._window_owner = AsyncMock(return_value="owner")
+    service.describe = AsyncMock(return_value=SimpleNamespace(description="ok"))
+    monkeypatch.setattr("ling.domains.media.describe.extract_frames",
+                        AsyncMock(return_value=FrameSample([b"frame"], 1.0, False)))
+    calls, sent = [], []
+
+    def receive(request):
+        message = request.messages[0]
+        sent.append(message.videos or message.images)
+        if request.model_id == role:
+            # The primary has received the media, but has not reported its failure yet.
+            grants["sender"].granted = change not in {"revoked", "switch"}
+            grants["sender"].revision = 2 if change == "renewed" else 1
+            grants["owner"].granted = change == "switch"
+
+    mime = "image/jpeg" if mode == "image" else "video/mp4"
+    describer = MediaDescriber(
+        service=service, fetch_media=AsyncMock(return_value=(b"original", mime)),
+        router=_router(calls, on_request=receive), config_reader=reader,
+    )
+    request = (describer.describe_one(evidence) if mode == "image"
+               else describer.describe_video(evidence, mode=mode))
+    expected = (VideoPart.from_bytes(b"original") if mode == "native" else
+                ImagePart.from_bytes(b"frame" if mode == "frames" else b"original"))
+    if change == "unchanged":
+        assert await request
+        assert sent == [(expected,), (expected,)]
+        assert calls == [(role, role, True), (role, role + "-backup", True)]
+        service.describe.assert_awaited_once()
+    else:
+        with pytest.raises(MediaDescribeError) as denied:
+            await request
+        assert sent == [(expected,)]
+        assert calls == [(role, role, True)]
+        assert denied.value.source == SOURCE_BUSINESS and not denied.value.retriable
+        service.describe.assert_not_awaited()
 
 
 @pytest.mark.parametrize("partial", [

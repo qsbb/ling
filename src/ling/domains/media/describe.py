@@ -23,6 +23,7 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING
 
 from ling.domains.media.errors import (
@@ -35,6 +36,7 @@ from ling.domains.media.errors import (
 )
 from ling.domains.media.gif_collage import GIF_MAGIC_HEADERS, build_gif_3x3_collage
 from ling.domains.media.service import (
+    DESCRIPTION_DENIED,
     ORIGIN_MODEL,
     EvidenceView,
     MediaEvidenceError,
@@ -152,6 +154,7 @@ def expand_animation(data: bytes, mime: str) -> list[tuple[bytes, str]]:
 
 # fetch_media(media_ref) -> (bytes, mime_type)
 MediaFetcher = Callable[[str], Awaitable[tuple[bytes, str]]]
+AuthorizationCheck = Callable[[], Awaitable[None]]
 
 
 @dataclass(frozen=True)
@@ -210,6 +213,19 @@ class MediaDescriber:
         self._config_reader = config_reader
         self._profile = profile
 
+    async def _authorize(self, evidence: EvidenceView) -> AuthorizationCheck:
+        # 旧证据可能尚未绑定授权。一次读取中，换授权人或重新授权都不能沿用已取出的内容。
+        current_grant = partial(
+            self._service.ensure_description_authorized, evidence.evidence_id, window_id=evidence.window_id,
+        )
+        original = await current_grant()
+
+        async def recheck() -> None:
+            if await current_grant() != original:
+                raise MediaEvidenceError(DESCRIPTION_DENIED)
+
+        return recheck
+
     async def describe_one(self, evidence: EvidenceView) -> str:
         """描述一条证据并写回。返回描述文本。
 
@@ -228,7 +244,7 @@ class MediaDescriber:
         否则修好密钥后它们已不在 ``pending()`` 里，再也不会重试。
         """
         try:
-            await self._service.ensure_description_authorized(evidence.evidence_id, window_id=evidence.window_id)
+            recheck = await self._authorize(evidence)
         except MediaEvidenceError as exc:
             raise MediaDescribeError(str(exc), retriable=False, terminal=True, source=SOURCE_BUSINESS) from exc
         if evidence.description is not None:
@@ -256,10 +272,10 @@ class MediaDescriber:
         # 职责**不按 kind 自动切换**：视频要由调用方显式指定 VIDEO_PROFILE
         # （见该常量的注释——"她想看才看"，逐条自动描述会白烧 token）。
         try:
-            await self._service.ensure_description_authorized(evidence.evidence_id, window_id=evidence.window_id)
+            await recheck()
         except MediaEvidenceError as exc:
             raise MediaDescribeError(str(exc), retriable=False, terminal=True, source=SOURCE_BUSINESS) from exc
-        text = await self._ask_vision(data, mime)
+        text = await self._ask_vision(data, mime, before_fallback=recheck)
         if not text.strip():
             # 空回复等于没看到。留空，不写占位符，下一轮再试。
             # 这是**模型**的临时状态（限流、截断、空 delta），不是引用坏了。
@@ -295,17 +311,11 @@ class MediaDescriber:
 
         **同一条证据只读一次**：已经有描述就直接用缓存，不再调模型。
         """
+        recheck = await self._authorize(evidence)
         if evidence.description:
-            await self._service.ensure_description_authorized(
-                evidence.evidence_id, window_id=evidence.window_id
-            )
             return VideoRead(
                 text=evidence.description, mode="cached", cached=True
             )
-
-        await self._service.ensure_description_authorized(
-            evidence.evidence_id, window_id=evidence.window_id
-        )
 
         try:
             data, mime = await self._fetch(evidence.media_ref)
@@ -330,13 +340,12 @@ class MediaDescriber:
             fallback_reason = f"媒体类型不是视频（{mime or '未知'}），改走抽帧"
         if mode == "native" and fallback_reason is None:
             try:
-                await self._service.ensure_description_authorized(
-                    evidence.evidence_id, window_id=evidence.window_id
-                )
+                await recheck()
                 text = await self._ask(
                     prompt=VIDEO_DESCRIBE_PROMPT,
                     videos=(VideoPart.from_bytes(data, mime),),
                     profile=VIDEO_PROFILE,
+                    before_fallback=recheck,
                 )
                 read = VideoRead(text=text, mode="native")
             except MediaDescribeError as exc:
@@ -358,15 +367,14 @@ class MediaDescriber:
                     f"（这段视频较长，你只看到全片等间隔取样的 {sample.count} 帧，"
                     "请在描述里说明这只是其中一部分。）"
                 )
-            await self._service.ensure_description_authorized(
-                evidence.evidence_id, window_id=evidence.window_id
-            )
+            await recheck()
             text = await self._ask(
                 prompt=prompt,
                 images=tuple(
                     ImagePart.from_bytes(frame, "image/jpeg") for frame in sample.frames
                 ),
                 profile=VIDEO_PROFILE,
+                before_fallback=recheck,
             )
             read = VideoRead(
                 text=text,
@@ -501,7 +509,10 @@ class MediaDescriber:
         except ValidationError:
             raise ValueError("视觉模型返回的表情包标签格式无效") from None
 
-    async def _ask_vision(self, data: bytes, mime: str, *, prompt: str | None = None) -> str:
+    async def _ask_vision(
+        self, data: bytes, mime: str, *, prompt: str | None = None,
+        before_fallback: AuthorizationCheck | None = None,
+    ) -> str:
         if data.startswith(GIF_MAGIC_HEADERS):
             collage = await asyncio.to_thread(build_gif_3x3_collage, data)
             if collage.reason == "frame_too_large":
@@ -514,6 +525,7 @@ class MediaDescriber:
                         + (prompt or "请用一两句中文描述可见动作，看不清就说不确定。")
                     ),
                     images=(ImagePart.from_bytes(collage.png_bytes, "image/png"),),
+                    before_fallback=before_fallback,
                 )
         frames = expand_animation(data, mime)
         # 多帧时明确告诉模型这是同一段动图的先后帧。不说的话它会把四张图
@@ -526,6 +538,7 @@ class MediaDescriber:
             )
         return await self._ask(
             prompt=prompt or DESCRIBE_PROMPT,
+            before_fallback=before_fallback,
             images=tuple(
                 ImagePart.from_bytes(payload, m or "image/jpeg") for payload, m in frames
             ),
@@ -538,24 +551,34 @@ class MediaDescriber:
         images: tuple[ImagePart, ...] = (),
         videos: tuple[VideoPart, ...] = (),
         profile: str | None = None,
+        before_fallback: AuthorizationCheck | None = None,
     ) -> str:
         """一次视觉/视频调用。``profile`` 不给就用构造时绑定的职责。"""
         config = await self._config_reader.effective()  # type: ignore[attr-defined]
         messages = [
             ChatMessageIn(role="user", content=prompt, images=images, videos=videos)
         ]
+        allow_fallback = allows_model_fallback(config, profile or self._profile)
+        checks = {}
+        if before_fallback is not None and allow_fallback:
+            checks["before_fallback"] = before_fallback
         chunks: list[str] = []
         try:
             async for chunk, outcome in self._router.stream(  # type: ignore[attr-defined]
                 config,
                 profile=profile or self._profile,
                 messages=messages,
-                allow_fallback=allows_model_fallback(config, profile or self._profile),
+                allow_fallback=allow_fallback,
+                **checks,
             ):
                 if chunk.delta:
                     chunks.append(chunk.delta)
                 if outcome.error is not None:
                     raise _model_failure(outcome.error)
+        except MediaEvidenceError as exc:
+            raise MediaDescribeError(
+                str(exc), retriable=False, terminal=True, source=SOURCE_BUSINESS
+            ) from exc
         except ModelError as exc:
             # 没绑定 perception.vision 时走这里。**不要**退回 fake 去编一段。
             raise _model_failure(exc) from exc

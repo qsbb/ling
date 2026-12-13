@@ -12,7 +12,7 @@ import asyncio
 import contextlib
 import logging
 import time
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Literal
 
@@ -313,6 +313,7 @@ class ModelRouter:
         messages: list[ChatMessageIn],
         trace_id: str | None = None,
         allow_fallback: bool = True,
+        before_fallback: Callable[[], Awaitable[None]] | None = None,
         tools: Sequence[ToolDefinition] = (),
         tool_choice: str | None = None,
         parallel_tool_calls: bool | None = None,
@@ -383,6 +384,9 @@ class ModelRouter:
                 # Never let a plain-text fallback masquerade as a tool-capable generation.
                 last_error = ModelError(ModelErrorKind.unsupported, "该候选适配器没有工具协议编码", retriable=False)
                 continue
+            # Recheck the caller's grant after any waits, outside provider error handling.
+            if index > 0 and before_fallback is not None:
+                await before_fallback()
             request = ModelRequest(
                 model_id=candidate.model_id,
                 messages=messages,
