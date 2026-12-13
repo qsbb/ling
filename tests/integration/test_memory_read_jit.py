@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import pytest
+from fastapi import FastAPI
 from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
+from ling.api import deps
 from ling.infra import db
 from ling.infra.models import MemoryRow, utcnow
 from tests.integration.conftest import TestEnv
@@ -25,13 +27,21 @@ async def test_memory_reads_disable_jit_only_for_their_own_transaction(
                 origin="user_statement", visibility="subject_private", valid_from=at,
             ))
 
-    # Pin one physical test connection. The regular request dependency still
-    # creates its own session and owns commit/rollback for each HTTP request.
+    # Pin only this app's HTTP dependency. Background jobs (including ASR)
+    # must keep taking independent connections from the regular session pool.
     async with engine.connect() as connection:
         factory = async_sessionmaker(connection, expire_on_commit=False)
-        monkeypatch.setattr(db, "get_session_factory", lambda: factory)
+
+        async def request_session():
+            async with factory.begin() as session:
+                yield session
+
+        assert isinstance(logged_in.app, FastAPI)
+        monkeypatch.setitem(logged_in.app.dependency_overrides, deps.get_session, request_session)
         probe = "SELECT pg_backend_pid(), current_setting('jit')"
         pid, initial = (await connection.exec_driver_sql(probe)).one()
+        async with db.session_scope() as worker:
+            assert await worker.scalar(text("SELECT pg_backend_pid()")) != pid
         # Provide a positive control even if the test server defaults to off.
         await connection.exec_driver_sql("SET jit = on")
         await connection.commit()
