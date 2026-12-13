@@ -5,6 +5,7 @@
  * - 事件与来源详情：消费 `GET /v1/memory/graph/events/{event_id}`，展示事件字段与
  *   实时复核后的来源列表，并按 `can_open_original` 处理原对话定位。
  */
+import { useRef, useState } from 'react';
 import type { ExplainedError } from '../errors';
 import {
   formatConfidencePct,
@@ -223,6 +224,50 @@ function SourceCard({
   );
 }
 
+// Only the header and summary own the gesture. A vertical scroll in a long
+// source or theme member list must always reach the end of that content.
+function useInspectorSheet() {
+  const [expanded, setExpanded] = useState(false);
+  const start = useRef<{ id: number; x: number; y: number } | null>(null);
+  const swiped = useRef(false);
+  const gesture = {
+    onPointerDown(event: React.PointerEvent<HTMLElement>) {
+      swiped.current = false;
+      if (event.pointerType === 'mouse') return;
+      const target = event.target as HTMLElement;
+      target.setPointerCapture?.(event.pointerId);
+      start.current = { id: event.pointerId, x: event.clientX, y: event.clientY };
+    },
+    onClickCapture(event: React.MouseEvent<HTMLElement>) {
+      if (swiped.current && event.detail > 0) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+      swiped.current = false;
+    },
+    onPointerCancel() { start.current = null; },
+    onPointerUp(event: React.PointerEvent<HTMLElement>) {
+      const previous = start.current;
+      if (!previous || previous.id !== event.pointerId) return;
+      start.current = null;
+      const dy = event.clientY - previous.y;
+      if (Math.abs(dy) < 30 || Math.abs(dy) <= Math.abs(event.clientX - previous.x)) return;
+      swiped.current = true;
+      setExpanded(dy < 0);
+    },
+  };
+  const toggle = (label: string) => (
+    <button type="button" className="mg-sheet-toggle" data-testid="mg-sheet-toggle"
+      aria-expanded={expanded} onClick={() => setExpanded(value => !value)}>
+      {expanded ? '收起为摘要' : label}
+      <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" aria-hidden="true">
+        <path d={expanded ? 'M3 6l5 5 5-5' : 'M3 10l5-5 5 5'} />
+      </svg>
+    </button>
+  );
+  return { expanded, gesture, toggle };
+}
+
 export function MemoryGraphInspector({
   selection,
   summaryTheme,
@@ -239,6 +284,7 @@ export function MemoryGraphInspector({
   onFindRecord,
   onOpenOriginal,
 }: MemoryGraphInspectorProps): React.ReactElement | null {
+  const sheet = useInspectorSheet();
   if (!selection) return null;
 
   if (selection.kind === 'theme') {
@@ -249,12 +295,12 @@ export function MemoryGraphInspector({
 
     return (
       <aside
-        className="mg-inspector"
+        className="mg-inspector" data-expanded={sheet.expanded}
         aria-label="主题详情"
         data-testid="mg-theme-inspector"
         data-theme-id={selection.themeId}
       >
-        <header className="mg-inspector__head">
+        <header className="mg-inspector__head" {...sheet.gesture}>
           <div className="mg-inspector__eyebrow">
             <span className="mg-pill mg-pill--theme">时期主题</span>
             {theme ? (
@@ -263,6 +309,7 @@ export function MemoryGraphInspector({
               </span>
             ) : null}
           </div>
+          {sheet.toggle('查看成员')}
           <button
             type="button"
             className="icon-button"
@@ -274,7 +321,7 @@ export function MemoryGraphInspector({
         </header>
 
         {theme ? (
-          <div className="mg-inspector__hero">
+          <div className="mg-inspector__hero" {...sheet.gesture}>
             <h3 className="mg-inspector__title">{theme.summary}</h3>
             <div className="mg-inspector__meta">
               <span>{graphOriginLabel(theme.summary_origin)}</span>
@@ -412,12 +459,12 @@ export function MemoryGraphInspector({
 
   return (
     <aside
-      className="mg-inspector"
+      className="mg-inspector" data-expanded={sheet.expanded}
       aria-label="事件与来源详情"
       data-testid="mg-event-inspector"
       data-event-id={selection.eventId}
     >
-      <header className="mg-inspector__head">
+      <header className="mg-inspector__head" {...sheet.gesture}>
         <div className="mg-inspector__eyebrow">
           {selection.fromThemeId ? (
             <button
@@ -432,6 +479,7 @@ export function MemoryGraphInspector({
             <span className="mg-pill mg-pill--event">事件</span>
           )}
         </div>
+        {sheet.toggle('展开来源')}
         <button
           type="button"
           className="icon-button"
@@ -443,7 +491,7 @@ export function MemoryGraphInspector({
       </header>
 
       {ev ? (
-        <div className="mg-inspector__hero">
+        <div className="mg-inspector__hero" {...sheet.gesture}>
           <h3 className="mg-inspector__title">{ev.summary}</h3>
           <div className="mg-inspector__meta">
             <time dateTime={ev.occurred_start}>

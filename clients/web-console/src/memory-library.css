@@ -180,3 +180,53 @@
   .page.mem .mg-tools__controls { gap: 4px; }
   .page.mem .mg-read-mode, .mg-date-select { font-size: 12px; padding-inline: 7px; }
 }
+
+.mg-sheet-toggle { display: none; }
+@media (max-width: 760px) {
+  .page.mem .mg-inspector,
+  .page.mem .mg-body:has(.mg-stage--expanded) .mg-inspector {
+    width: 100%;
+    max-height: 76dvh;
+  }
+  .page.mem .mg-inspector__head, .page.mem .mg-inspector__hero {
+    touch-action: pan-x pinch-zoom;
+    flex-shrink: 0;
+  }
+  .page.mem .mg-inspector__head { padding: 9px 12px 3px 16px; }
+  .page.mem .mg-inspector__head::before {
+    content: '';
+    position: absolute;
+    width: 36px;
+    height: 4px;
+    background: var(--line-strong);
+    border-radius: 8px;
+    top: 6px;
+    left: calc(50% - 18px);
+  }
+  .page.mem .mg-inspector__period { display: none; }
+  .page.mem .mg-sheet-toggle {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    min-height: 44px;
+    margin-left: auto;
+    padding: 0 6px;
+    border: 0;
+    background: none;
+    color: var(--accent);
+    font: inherit;
+    font-size: 13px;
+    cursor: pointer;
+  }
+  .page.mem .mg-inspector[data-expanded="false"] :is(.mg-inspector__body, .mg-term-list) {
+    display: none;
+  }
+  .page.mem .mg-inspector[data-expanded="false"] .mg-inspector__title {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
+    font-size: 17px;
+  }
+}

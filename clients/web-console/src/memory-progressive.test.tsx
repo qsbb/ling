@@ -272,3 +272,33 @@ it.each(['page', 'theme', 'cross-page', 'removed'])('切换视图后只恢复复
   expect(world()).toBe(moved);
   if (outside) expect(themeRead).toHaveBeenCalledTimes(2);
 });
+
+it('详情摘要支持按钮与竖直手势，横滑和正文滚动不折叠', async () => {
+  vi.spyOn(api, 'memoryGraphEvents').mockResolvedValue(events);
+  vi.spyOn(api, 'memoryGraphThemes').mockResolvedValue(themes);
+  vi.spyOn(api, 'memoryGraphEvent').mockResolvedValue({ ...events.events[0]!, sources: [] });
+  const { container } = render(<MemoryGraphWorkspace />);
+  await screen.findByTestId('mg-theme-node');
+  fireEvent.click(container.querySelector('button[data-event-id="e1"]')!);
+  const panel = await screen.findByTestId('mg-event-inspector');
+  const handle = screen.getByTestId('mg-sheet-toggle');
+  const swipe = (target: Element, dx: number, dy: number) => {
+    fireEvent.pointerDown(target, { pointerId: 5, pointerType: 'touch', clientX: 100, clientY: 300 });
+    fireEvent.pointerUp(target, { pointerId: 5, pointerType: 'touch', clientX: 100 + dx, clientY: 300 + dy });
+  };
+  const expanded = () => handle.getAttribute('aria-expanded');
+  const head = panel.querySelector('.mg-inspector__head')!;
+  expect(expanded()).toBe('false');
+  swipe(head, 0, -80);
+  expect(expanded()).toBe('true');
+  swipe(panel.querySelector('.mg-inspector__body')!, 0, 80);
+  swipe(head, 100, 40);
+  expect(expanded()).toBe('true');
+  swipe(head, 0, 80);
+  expect(expanded()).toBe('false');
+  fireEvent.click(handle);
+  expect(expanded()).toBe('true');
+  fireEvent.click(handle);
+  expect(expanded()).toBe('false');
+  expect(container.querySelector('button[data-event-id="e1"]')?.getAttribute('aria-pressed')).toBe('true');
+});

@@ -934,6 +934,7 @@ export function MemoryGraphView({
 
           {selection ? (
             <MemoryGraphInspector
+              key={selection.kind === 'theme' ? 't:' + selection.themeId : 'e:' + selection.eventId}
               selection={selection.kind === 'event' && !selection.fromThemeId
                 ? { ...selection, fromThemeId: layout?.eventMap[selection.eventId]?.themeId ?? null }
                 : selection}
