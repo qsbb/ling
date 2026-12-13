@@ -1587,7 +1587,10 @@ class MemoryService:
         """
         if include not in {"active", "retracted", "archived", "all"}:
             raise ValueError(f"未知 include: {include}")
-        conditions: list = [MemoryRow.subject_id == subject_id, active_source(MemoryRow)]
+        conditions: list = [
+            MemoryRow.subject_id == subject_id,
+            active_source(MemoryRow, scoped_subject_id=subject_id),
+        ]
         if include in {"active", "archived"}:
             conditions.append(MemoryRow.retracted.is_(False))
         if include in {"active", "retracted"}:

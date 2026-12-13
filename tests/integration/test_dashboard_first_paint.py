@@ -132,3 +132,41 @@ async def test_timeline_limits_after_evidence_review_and_keeps_stable_order(logg
     assert [experience.id for experience, _ in unbounded] == [
         f"dash-experience-{i:02}" for i in range(5, -1, -1)
     ]
+
+
+
+async def test_dashboard_scopes_recent_memories_and_times_only_requested_sections(logged_in, monkeypatch):
+    from ling.domains.memory import service
+    from ling.infra.db import session_scope
+    from ling.infra.models import MemoryRow
+
+    async with session_scope() as session:
+        for owner in (logged_in.subject_id, "unrelated"):
+            session.add(MemoryRow(
+                id=owner, subject_id=owner, kind="assertion", text="orchard",
+                origin="user_statement", visibility="subject_private",
+            ))
+    scopes, events = [], []
+    original = service.active_source
+
+    def observe(model, **kwargs):
+        if model is MemoryRow:
+            scopes.append(kwargs.get("scoped_subject_id"))
+        return original(model, **kwargs)
+
+    monkeypatch.setattr(service, "active_source", observe)
+    monkeypatch.setattr(dashboard, "emit_event", lambda *a, **kw: events.append(kw["attributes"]))
+    for scope, sections in (("core", CORE), ("details", DETAILS)):
+        response = await logged_in.client.get("/v1/dashboard", params={"scope": scope})
+        assert response.status_code == 200
+        metrics = events[-1]
+        assert metrics["scope"] == scope
+        assert set(metrics["section_ms"]) == sections
+        assert all(value >= 0 for value in metrics["section_ms"].values())
+        assert "orchard" not in repr(metrics) and logged_in.subject_id not in repr(metrics)
+        if scope == "core":
+            assert not scopes
+        else:
+            assert scopes == [logged_in.subject_id]
+            items = response.json()["sections"]["memories"]["data"]["items"]
+            assert [item["memory_id"] for item in items] == [logged_in.subject_id]

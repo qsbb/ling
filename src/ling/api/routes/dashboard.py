@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
@@ -58,6 +59,7 @@ from ling.api.routes.life_timeline import (
     viewer_is_owner,
     visible_to,
 )
+from ling.api.routes.memory_graph import disable_memory_read_jit
 from ling.contracts.v1 import (
     FallbackNotice,
     IntentTeaserOut,
@@ -84,6 +86,7 @@ from ling.domains.phone.service import PhoneService, schedule_dependency
 from ling.domains.presence.service import PresenceService
 from ling.domains.proactive.service import ProactivityService
 from ling.domains.relationship.service import RelationshipService
+from ling.logging_setup import emit_event
 from ling.settings.service import published_life_policy
 from ling.settings.user_preferences import owner_subject_id
 
@@ -322,6 +325,7 @@ async def get_dashboard(
         )
 
     async def memories() -> dict:
+        await disable_memory_read_jit(session)
         rows = await MemoryService(session).list_memories(
             subject_id, limit=MEMORY_LIMIT
         )
@@ -747,11 +751,20 @@ async def get_dashboard(
         ("phone", phone, "core"),
         ("media", media, "core"),
     )
-    sections = {
-        name: await _guard(name, read(), session)
-        for name, read, group in readers
-        if scope == "all" or scope == group
-    }
+    sections = {}
+    timings = {}
+    for name, read, group in readers:
+        if scope != "all" and scope != group:
+            continue
+        started = time.perf_counter()
+        sections[name] = await _guard(name, read(), session)
+        timings[name] = round((time.perf_counter() - started) * 1000, 2)
+    # The access log intentionally omits query strings. Only report this
+    # validated scope and fixed section names, never the underlying records.
+    emit_event(
+        logger, logging.INFO, event_name="dashboard_sections_read",
+        message="总览分区读取完成", attributes={"scope": scope, "section_ms": timings},
+    )
 
     return {
         "schema_version": "v1",

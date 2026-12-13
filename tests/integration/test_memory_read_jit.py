@@ -79,6 +79,7 @@ async def test_memory_reads_disable_jit_only_for_their_own_transaction(
             await request(graph + "/events/missing", "FROM memory_graph_events", status=404)
             await request("/v1/memory", "FROM memories")
             await request("/v1/memory?view=library", "WITH library_matches")
+            await request("/v1/dashboard?scope=details", "FROM memories")
             await request("/v1/core-memory", "FROM core_memories", "on")
         finally:
             event.remove(connection.sync_connection, "before_cursor_execute", capture)

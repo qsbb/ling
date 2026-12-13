@@ -29,6 +29,9 @@ class _FakeSession:
     def __init__(self) -> None:
         self.rollbacks = 0
 
+    async def execute(self, stmt: Any) -> None:
+        assert str(stmt) == "SET LOCAL jit = off"
+
     async def rollback(self) -> None:
         self.rollbacks += 1
 
