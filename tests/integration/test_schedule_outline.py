@@ -169,7 +169,7 @@ def _config(*, with_extract: bool = True) -> EffectiveConfig:
         if with_extract
         else {}
     )
-    return EffectiveConfig(revision=1, providers=providers, profiles=profiles)
+    return EffectiveConfig(revision=1, providers=providers, profiles=profiles, test_mode=True)
 
 
 async def _seed() -> None:
@@ -574,8 +574,8 @@ async def test_model_unavailable_uses_rule_outline(web_env: TestEnv) -> None:  #
     assert outcome.segments == 2
 
 
-async def test_extract_profile_unbound_does_not_borrow_dialogue(web_env: TestEnv) -> None:  # noqa: ARG001
-    """`memory.extract` 没绑就不调模型：不借 `dialogue.fast`（设计 §0）。"""
+async def test_no_plan_or_donor_model_uses_rule_outline(web_env: TestEnv) -> None:  # noqa: ARG001
+    """规划、提炼和日常对话均无可用模型时，直接使用规则大纲。"""
     await _seed()
     router = _StubRouter([_valid_outline()])
     async with session_scope() as session:

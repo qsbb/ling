@@ -169,7 +169,7 @@ def _config(*, with_outline_model: bool) -> EffectiveConfig:
         if with_outline_model
         else {}
     )
-    return EffectiveConfig(revision=1, providers=providers, profiles=profiles)
+    return EffectiveConfig(revision=1, providers=providers, profiles=profiles, test_mode=True)
 
 
 class _StubConfigReader:

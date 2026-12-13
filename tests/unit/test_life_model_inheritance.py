@@ -85,3 +85,26 @@ def test_plan_keeps_legacy_borrow_without_activating_a_reserved_binding():
     assert cfg.resolve_profile("life.plan").source is ResolutionSource.inherited
     assert cfg.resolve_profile("life.plan").model_id == "old"
     assert not replace(cfg, slots={}).resolve_profile("life.plan").usable
+
+
+@pytest.mark.parametrize(("role", "parent"), ROLES)
+@pytest.mark.parametrize("direct", [True, False])
+def test_fake_life_model_requires_test_mode_even_when_inherited(role, parent, direct):
+    binding = ProfileBinding(role if direct else parent, "mock", "fixture")
+    cfg = replace(config(binding), providers={"mock": ProviderConfig("mock", "fake")})
+    assert not cfg.resolve_profile(role).usable
+    assert replace(cfg, test_mode=True).resolve_profile(role).model_id == "fixture"
+    stopped = replace(
+        cfg, test_mode=True, profiles={role: replace(binding, profile=role, enabled=False)}
+    )
+    assert not stopped.resolve_profile(role).usable
+
+
+def test_compatible_borrow_does_not_bypass_production_mode():
+    cfg = EffectiveConfig(
+        revision=1,
+        providers={"mock": ProviderConfig("mock", "fake")},
+        profiles={"dialogue.fast": ProfileBinding("dialogue.fast", "mock", "fixture")},
+    )
+    assert not cfg.resolve_profile("life.plan").usable
+    assert replace(cfg, test_mode=True).resolve_profile("life.plan").model_id == "fixture"
