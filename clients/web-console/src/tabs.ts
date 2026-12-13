@@ -1,6 +1,6 @@
 export type PersonaTab = 'persona' | 'dialogue' | 'expressions';
 export type WorldTab = 'now' | 'lorebook' | 'diary' | 'rhythm';
-export type ExtensionsTab = 'connectors' | 'mcp' | 'plugins';
+export type ExtensionsTab = 'connectors' | 'rooms' | 'devices' | 'mcp' | 'plugins';
 
 function splitHref(href: string): { path: string; params: URLSearchParams } {
   const [rawPath = '', rawQuery = ''] = href.split('?');
@@ -41,7 +41,7 @@ export function worldTabHref(tab: WorldTab, href = '/world'): string {
 export function extensionsTabFromHref(href: string): ExtensionsTab {
   const { params } = splitHref(href);
   const tab = params.get('tab');
-  if (tab === 'mcp' || tab === 'plugins') return tab;
+  if (tab === 'mcp' || tab === 'plugins' || tab === 'rooms' || tab === 'devices') return tab;
   return 'connectors';
 }
 

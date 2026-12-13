@@ -45,34 +45,29 @@ function renderCard(spec: SettingsCardSpec, tile?: ReactNode): string {
 }
 
 describe('设置页：分组与顺序', () => {
-  it('三组存在，顺序是「基础运行 → 模型与能力 → 安全与维护」', () => {
+  it('个人设置按偏好和安全分组', () => {
     const sections = settingsSections();
-    expect(sections.map((section) => section.key)).toEqual(['about-her', 'model', 'security-ops']);
-    expect(sections.map((section) => section.title)).toEqual(['基础运行', '模型与能力', '安全与维护']);
+    expect(sections.map((section) => section.key)).toEqual(['about-her', 'security']);
+    expect(sections.map((section) => section.title)).toEqual(['时间偏好', '账号与隐私']);
     // 每组都有一句说明（不做成没有注解的裸标题）
     for (const section of sections) {
       expect(section.note.length, `${section.title} 缺说明`).toBeGreaterThan(4);
     }
   });
 
-  it('低频的「维护与关于」压在最下面，常用的时区在最上面', () => {
+  it('个人设置不再混入模型、版本和备份', () => {
     const cards = settingsSections().flatMap((section) => section.cards.map((card) => card.key));
-    expect(cards[0]).toBe('timezone');
-    expect(cards).not.toContain('video');
-    expect(cards[cards.length - 1]).toBe('about');
-    // 模型与生成排在维护之前
-    expect(cards.indexOf('model')).toBeGreaterThan(-1);
-    expect(cards.indexOf('model')).toBeLessThan(cards.indexOf('about'));
+    expect(cards).toEqual(['timezone', 'privacy', 'account']);
   });
 
-  it('页面渲染出三组标题与说明（不是只有一个组）', () => {
+  it('个人设置显示两组标题和说明', () => {
     const html = renderHub();
-    for (const title of ['基础运行', '模型与能力', '安全与维护']) {
+    for (const title of ['时间偏好', '账号与隐私']) {
       expect(html, `缺少分组标题 ${title}`).toContain(title);
     }
     expect(html).toContain('data-settings-group="about-her"');
-    expect(html).toContain('data-settings-group="model"');
-    expect(html).toContain('data-settings-group="security-ops"');
+    expect(html).not.toContain('data-settings-group="model"');
+    expect(html).toContain('data-settings-group="security"');
   });
 
   it('入口一个都没少：SETTINGS_GROUPS 里的每个 testid 都出现在页面上', () => {
@@ -125,7 +120,7 @@ describe('设置页：卡片是等宽网格里的一格', () => {
     expect(html).toContain('data-settings-card="timezone"');
     expect(html).not.toContain('data-settings-card="video"');
     expect(html).toContain('data-settings-card="privacy"');
-    expect(html).toContain('data-settings-card="model"');
+    expect(html).not.toContain('data-settings-card="model"');
     const modelPageSource = readFileSync(new URL('./components/SettingsPage.tsx', import.meta.url), 'utf8');
     expect(modelPageSource).toContain('data-settings-card="video"');
     expect(modelPageSource).toContain('<VideoModeSection />');

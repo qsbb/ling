@@ -1,0 +1,123 @@
+import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { useFocusTrap } from '../shell';
+import { allowedPages, type NavSectionId } from './Navigation';
+import './page-search.css';
+
+interface Page {
+  label: string;
+  path: string;
+  aliases: string;
+}
+
+const aliases: Partial<Record<NavSectionId, string>> = {
+  logs: '管理 系统 维护 待处理 异常 问题',
+  messages: '入站 没回复 回复慢 第二条才回 发送不确定 回执',
+  performance: '耗时 延迟 阶段 首字 趋势',
+  events: '运行日志 处理日志 行为 审计 安全 日志与维护',
+  maintenance: '运维 健康 补建 调度',
+  tasks: '任务历史 预检 核验',
+  backup: '恢复 还原 归档',
+  about: '关于与维护 更新器 升级 回滚 镜像 版本',
+  settings: '时区 偏好 账号',
+  extensions: '扩展与接入 消息渠道 连接器 QQ OneBot',
+  model: '供应商 密钥 生成 主备 角色职责 视频',
+  tools: '扩展 MCP 工具',
+  world: '生活节奏 作息',
+  persona: '对话与主动性',
+  relationships: '人物 群聊 好感',
+};
+
+export function searchPages(owner: boolean, admin: boolean, term: string): Page[] {
+  const query = term.trim().toLowerCase();
+  const pages: Page[] = allowedPages(owner, admin).map(({label, path, id}) =>
+    ({label, path, aliases: aliases[id] ?? ''}));
+  pages.push(
+    {label: '权限与隐私', path: '/settings/privacy', aliases: '同意 撤回'},
+    {label: '登录名与密码', path: '/settings/account', aliases: '账号 凭据'},
+    {label: '记忆星图', path: '/memory/graph', aliases: '图谱'},
+    {label: '记忆与学习', path: '/memory?tab=settings', aliases: '记忆设置'},
+    {label: '对话与主动性', path: '/persona?tab=dialogue', aliases: '对话设置'},
+    {label: '生活节奏', path: '/world?tab=rhythm', aliases: '生活设置'},
+  );
+  if (owner) pages.push(
+    {label: '直播间设置', path: '/extensions?tab=rooms', aliases: '房间 接入 舞台'},
+    {label: '电脑配对', path: '/extensions?tab=devices', aliases: '设备 桌面 伴生'},
+    {label: '外部插件', path: '/extensions?tab=plugins', aliases: '扩展 HTTP'},
+  );
+  if ((owner || admin) && /^in_[a-f0-9]{40}$/.test(query)) {
+    return [{label: '排查这条消息', path: '/logs?view=messages&entry=' + query, aliases: query}];
+  }
+  if ((owner || admin) && /^(trace|turn|session)_[\w-]{2,80}$/.test(query)) {
+    const key = query.split('_')[0] + '_id';
+    return [{label: '查关联事件', path: '/logs?view=events&' + key + '=' + encodeURIComponent(term.trim()), aliases: query}];
+  }
+  if (!query) return pages;
+  return pages.filter(p => [p.label, p.aliases, p.path].some(v => v.toLowerCase().includes(query)))
+    .sort((a,b) => Number(b.label.includes(query)) - Number(a.label.includes(query)));
+}
+
+export function PageSearch({owner, admin, onGo}: {
+  owner: boolean; admin: boolean; onGo: (path: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState('');
+  const [index, setIndex] = useState(0);
+  const ref = useRef<HTMLDivElement>(null);
+  useFocusTrap(ref, open);
+  const pages = searchPages(owner, admin, query);
+  const show = () => { setQuery(''); setIndex(0); setOpen(true); };
+  useEffect(() => {
+    const key = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k' && !event.isComposing) {
+        if (!open && document.querySelector('[aria-modal="true"], dialog[open]')) return;
+        event.preventDefault();
+        if (open) setOpen(false); else show();
+      }
+    };
+    const close = () => setOpen(false);
+    window.addEventListener('keydown', key);
+    window.addEventListener('popstate', close);
+    return () => {
+      window.removeEventListener('keydown', key);
+      window.removeEventListener('popstate', close);
+    };
+  }, [open]);
+  useEffect(() => {
+    ref.current?.querySelector('[aria-selected=true]')?.scrollIntoView?.({block: 'nearest'});
+  }, [index, open]);
+  const go = (page?: Page) => { if (page) { setOpen(false); onGo(page.path); } };
+  return <>
+    <button className="page-find" type="button" onClick={show} title="搜索功能 · ⌘ K / Ctrl K" aria-label="搜索功能">
+      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
+        <circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/>
+      </svg><span>搜索功能</span><kbd>⌘ K</kbd>
+    </button>
+    {open && createPortal(
+      <div className="page-find-mask" onMouseDown={e => { if (e.target === e.currentTarget) setOpen(false); }}>
+        <div className="page-find-dialog" ref={ref} role="dialog" aria-modal="true" aria-label="功能搜索"
+          onKeyDown={e => {
+            if (e.nativeEvent.isComposing) return;
+            if (e.key === 'Escape') { e.preventDefault(); setOpen(false); }
+            if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && pages.length) {
+              e.preventDefault();
+              setIndex((index + (e.key === 'ArrowDown' ? 1 : -1) + pages.length) % pages.length);
+            }
+          }}>
+          <div className="page-find-line">
+            <input type="text" value={query} aria-label="搜索内容" role="combobox" aria-expanded="true"
+              aria-controls="page-find-list" aria-activedescendant={pages[index] ? 'pf-' + index : undefined}
+              placeholder={owner || admin ? '输入功能、旧名称或消息编号' : '输入功能或旧名称'}
+              onChange={e => { setQuery(e.target.value); setIndex(0); }}
+              onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) go(pages[index]); }} />
+            <button type="button" className="ghost-button" onClick={() => setOpen(false)}>关闭</button>
+          </div>
+          <div id="page-find-list" role="listbox" aria-label="匹配的功能">
+            {pages.map((page, i) => <button type="button" key={page.path} role="option" tabIndex={-1}
+              id={'pf-' + i} aria-selected={index === i} onClick={() => go(page)}>{page.label}</button>)}
+            {!pages.length && <p role="status">找不到匹配的功能</p>}
+          </div>
+        </div>
+      </div>, document.body)}
+  </>;
+}

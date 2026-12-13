@@ -15,6 +15,8 @@ import { ExternalPluginsPage } from './components/ExternalPluginsPage';
 import { LifeNowPage } from './components/LifeNowPage';
 import { LiveHeader, LiveStopDialog, useCurrentLive } from './components/LiveControls';
 import { LivePage } from './components/LivePage';
+import { SystemWorkspace } from './components/SystemWorkspace';
+import { PageSearch } from './components/PageSearch';
 import { LogsPage } from './components/LogsPage';
 import { MemoryPage } from './components/MemoryPage';
 import { PersonaPage } from './components/PersonaPage';
@@ -84,7 +86,7 @@ export function mainPage(props: MainPageProps): ReactElement {
       return <LifeNowPage onBack={goChat} liveActivity={props.liveActivity} practiceOwner={user.role === 'owner'} />;
     case 'extensions':
       return user.role === 'owner'
-        ? <ExtensionsPage onBack={goChat} />
+        ? <ExtensionsPage onBack={goChat} siteUrl={props.siteUrl} />
         : <ForbiddenPage title="扩展与渠道" detail="扩展与渠道由所有者管理。" onGo={onGo} />;
     case 'live':
       return user.role === 'owner' && props.live ? (
@@ -99,8 +101,19 @@ export function mainPage(props: MainPageProps): ReactElement {
       return <MemoryPage user={user} />;
     case 'memoryGraph':
       return <MemoryPage user={user} forcedTab="graph" />;
-    case 'logs':
-      return <LogsPage />;
+    case 'maintenance':
+    case 'logs': {
+      const owner = user.role === 'owner';
+      if (!owner && (route.name === 'maintenance' || user.role !== 'admin')) {
+        return <ForbiddenPage title="系统诊断与维护" detail={route.name === 'maintenance' ? '维护操作仅对所有者开放。' : '查看诊断需要管理员或所有者权限。'} onGo={onGo} />;
+      }
+      const search = typeof window === 'undefined' ? '' : window.location.search;
+      const active = activeNavId(route, !owner, search);
+      if (route.name === 'logs' && new URLSearchParams(search).get('view') === 'legacy') return <LogsPage />;
+      const view = active === 'tasks' || active === 'events' || active === 'messages' || active === 'performance'
+        ? active : active === 'maintenance' ? 'checks' : 'overview';
+      return <SystemWorkspace key={user.id + ':' + user.role + ':' + view} user={user} view={view} />;
+    }
     case 'desktop':
       return user.role === 'owner' ? (
         <DesktopPage siteUrl={props.siteUrl} />
@@ -127,9 +140,11 @@ export function mainPage(props: MainPageProps): ReactElement {
         ? <BackupRestorePage onBack={goSettings} />
         : <ForbiddenPage title="备份与恢复" detail="备份与恢复由所有者管理。" onGo={onGo} />;
     case 'connectors':
-      return <ConnectorsPage onBack={goSettings} />;
+      return user.role === 'owner' ? <ConnectorsPage onBack={goSettings} />
+        : <ForbiddenPage title="渠道与设备" detail="渠道与设备由所有者管理。" onGo={onGo} />;
     case 'plugins':
-      return <ExternalPluginsPage onBack={goSettings} />;
+      return user.role === 'owner' || user.role === 'admin' ? <ExternalPluginsPage onBack={goSettings} />
+        : <ForbiddenPage title="外部插件" detail="外部插件由管理员或所有者管理。" onGo={onGo} />;
     case 'persona':
       return <PersonaPage onBack={goChat} />;
     case 'legacyRedirect':
@@ -339,7 +354,7 @@ export function AppShell({
   const overlay = useOverlay();
   const nav = useNavExpanded();
   const version = useAppVersion();
-  const active = activeNavId(route, user.role === 'admin');
+  const active = activeNavId(route, user.role === 'admin', typeof window === 'undefined' ? '' : window.location.search);
   const live = useCurrentLive(user.role === 'owner', route.name === 'live');
   const owner = user.role === 'owner';
   const liveRun = live.data?.session;
@@ -466,6 +481,7 @@ export function AppShell({
           聊天
         </button>
         <div className="app-header__spacer" />
+        <PageSearch owner={owner} admin={user.role === 'admin'} onGo={onGo} />
         {running ? <LiveHeader run={running} reachable={!live.error} onGo={() => onGo('/live')}
           onStop={() => setConfirmLiveStop(running.id)} /> : null}
         {/*

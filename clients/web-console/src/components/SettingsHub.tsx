@@ -1,5 +1,5 @@
 /**
- * 设置中心：程序运维、安全与隐私、模型与密钥、备份与版本。
+ * 个人偏好、隐私许可与账户。
  */
 import { useCallback, useEffect, useState } from 'react';
 import { api } from '../api';
@@ -10,7 +10,6 @@ import type {
   UserPreferencesResponse,
 } from '../types';
 import { AlertIcon, ArrowLeftIcon, RefreshIcon } from './Icons';
-import { EmergencyStopBar } from './EmergencyStopBar';
 import '../settings.css';
 
 interface SettingsHubProps {
@@ -55,11 +54,8 @@ export interface SettingsSection {
 }
 
 const CARD_BADGES: Partial<Record<string, string>> = {
-  model: '草稿 / 发布',
   privacy: '权限清单',
   account: '登录凭据',
-  backup: '归档 / 恢复',
-  about: '版本门禁',
 };
 
 export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
@@ -85,42 +81,6 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
       },
     ],
   },
-  {
-    key: 'model',
-    title: '模型与密钥',
-    note: '实例能力与凭据：provider、密钥、职责绑定、发布与回滚。',
-    entries: [
-      {
-        key: 'model',
-        taxonomyKey: 'model',
-        label: '模型与生成',
-        verb: '配置供应商、密钥、职责绑定与视频读取方式；改动走草稿再发布，可回滚。',
-        path: '/settings/model',
-        testid: 'open-model',
-      },
-    ],
-  },
-  {
-    key: 'maintenance',
-    title: '维护与关于',
-    note: '备份、恢复和版本更新。',
-    entries: [
-      {
-        key: 'backup',
-        label: '备份与恢复',
-        verb: '创建或导入完整备份。',
-        path: '/settings/backup-restore',
-        testid: 'open-backup',
-      },
-      {
-        key: 'about',
-        label: '关于与版本',
-        verb: '查看当前版本与构建提交；手动检查 GitHub 上有没有新 Release，并按门禁安装。',
-        path: '/settings/about',
-        testid: 'open-about',
-      },
-    ],
-  },
 ];
 
 function buildSettingsSections(): readonly SettingsSection[] {
@@ -139,8 +99,8 @@ function buildSettingsSections(): readonly SettingsSection[] {
   return [
     {
       key: 'about-her',
-      title: '基础运行',
-      note: '你的本地时区；改完即刻生效，不走草稿与发布流程。',
+      title: '时间偏好',
+      note: '按你的当地时间显示，保存后生效。',
       cards: [
         {
           key: 'timezone',
@@ -154,16 +114,10 @@ function buildSettingsSections(): readonly SettingsSection[] {
       ],
     },
     {
-      key: 'model',
-      title: '模型与能力',
-      note: '供应商、密钥、职责绑定与视频读取方式（抽帧 / 原生）。',
-      cards: cardsOf('model'),
-    },
-    {
-      key: 'security-ops',
-      title: '安全与维护',
-      note: '权限、账号凭据、数据备份与版本更新。',
-      cards: [...cardsOf('security'), ...cardsOf('maintenance')],
+      key: 'security',
+      title: '账号与隐私',
+      note: '管理登录凭据和已授权的数据范围。',
+      cards: cardsOf('security'),
     },
   ];
 }
@@ -443,19 +397,13 @@ export function SettingsCard({
 }
 
 interface SettingsPulseState {
-  enabledProviders: number | null;
   grantedConsents: number | null;
   totalConsents: number | null;
-  backupCount: number | null;
-  version: string | null;
 }
 
 const INITIAL_PULSE: SettingsPulseState = {
-  enabledProviders: null,
   grantedConsents: null,
   totalConsents: null,
-  backupCount: null,
-  version: null,
 };
 
 export function SettingsHub({ onBack, onOpen }: SettingsHubProps) {
@@ -478,42 +426,20 @@ export function SettingsHub({ onBack, onOpen }: SettingsHubProps) {
 
   useEffect(() => {
     let active = true;
-    void Promise.allSettled([
-      api.settingsConfig(),
-      api.consents(),
-      api.backupStatus(),
-      api.version(),
-    ]).then(([configRes, consentsRes, backupRes, versionRes]) => {
-      if (!active) return;
-      const cfg = configRes.status === 'fulfilled' ? configRes.value : null;
-      const cons = consentsRes.status === 'fulfilled' ? consentsRes.value : null;
-      const bkp = backupRes.status === 'fulfilled' ? backupRes.value : null;
-      const ver = versionRes.status === 'fulfilled' ? versionRes.value : null;
-      setPulse({
-        enabledProviders: cfg ? cfg.providers.filter((p) => p.enabled).length : null,
-        grantedConsents: cons ? cons.consents.filter((c) => c.granted).length : null,
-        totalConsents: cons ? cons.known_scopes.length : null,
-        backupCount: bkp ? bkp.archives.length : null,
-        version: ver?.current ?? null,
+    void api.consents().then((cons) => {
+      if (active) setPulse({
+        grantedConsents: cons.consents.filter((c) => c.granted).length,
+        totalConsents: cons.known_scopes.length,
       });
-    });
+    }).catch(() => { /* No count is shown when consent metadata is unavailable. */ });
     return () => {
       active = false;
     };
   }, []);
 
   const liveBadgeFor = (key: string, fallback?: string): string | undefined => {
-    if (key === 'model' && pulse.enabledProviders !== null) {
-      return pulse.enabledProviders > 0 ? `${pulse.enabledProviders} 家已启用` : '待配置';
-    }
     if (key === 'privacy' && pulse.grantedConsents !== null && pulse.totalConsents !== null) {
       return `${pulse.grantedConsents} / ${pulse.totalConsents} 已授权`;
-    }
-    if (key === 'backup' && pulse.backupCount !== null) {
-      return pulse.backupCount > 0 ? `${pulse.backupCount} 份归档` : '暂无归档';
-    }
-    if (key === 'about' && pulse.version) {
-      return pulse.version.startsWith('v') ? pulse.version : `v${pulse.version}`;
     }
     return fallback;
   };
@@ -534,18 +460,18 @@ export function SettingsHub({ onBack, onOpen }: SettingsHubProps) {
       <header className="settings-page__head">
         <div className="settings-page__head-top">
           <div className="settings-page__title-row">
-            <h1 className="page__title">设置</h1>
+            <h1 className="page__title">个人设置</h1>
             <button type="button" className="back-link settings-hub__back" onClick={onBack}>
               <ArrowLeftIcon /> 返回聊天
             </button>
           </div>
         </div>
         <p className="page__hint settings-page__subtitle">
-          实例运维控制室：急停开关、本地时区、模型（含视频读取方式）、安全与维护。
+          管理你的时区、权限与登录方式。
         </p>
       </header>
 
-      <EmergencyStopBar compact />
+
 
       {error ? (
         <div className="banner banner--error" role="status">

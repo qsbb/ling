@@ -192,7 +192,7 @@ describe('设置页布局', () => {
     });
 
     // 每个网格都是两列（等宽，来自 repeat(2, minmax(0,1fr))）
-    expect(report.grids.length).toBeGreaterThanOrEqual(3);
+    expect(report.grids.length).toBe(2);
     for (const template of report.grids) {
       const widths = template.trim().split(/\s+/).map((v) => Number.parseFloat(v));
       expect(widths.length, `网格不是两列：${template}`).toBe(2);
@@ -1156,6 +1156,24 @@ describe('模型设置 · 职责分工', () => {
 
 describe('日常与系统导航', () => {
   for (const width of [1440, 375]) {
+    it(`${width}：按旧名搜索、键盘直达和权限内排查`, async (ctx) => {
+      if (skip(ctx)) return;
+      const page = await openSettings('/settings', { width, height: 760 }, '[data-testid="settings-card-timezone"]');
+      await page.getByRole('button', {name: '搜索功能', exact: true}).click();
+      const query = page.getByRole('combobox', {name: '搜索内容'});
+      await query.fill('扩展与接入');
+      await page.getByRole('option', {name: '渠道与设备'}).waitFor();
+      await query.press('Escape');
+      await page.keyboard.press('Control+k');
+      await query.fill('第二条才回');
+      await query.press('Enter');
+      await page.waitForURL('**/logs?view=messages');
+      await page.getByRole('heading', {name: '消息排查'}).first().waitFor();
+      expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1);
+    }, TIMEOUT);
+  }
+
+  for (const width of [1440, 375]) {
     it(`${width}：直达五条链路，切换菜单不重置或提交职责草稿`, async (ctx) => {
       if (skip(ctx)) return;
       const config = modelSettings();
@@ -1196,6 +1214,8 @@ describe('日常与系统导航', () => {
       expect(await dashboard.getAttribute('aria-current')).toBe('page');
       expect(await daily.getAttribute('aria-pressed')).toBe('true');
       await system.click();
+      await page.waitForURL('**/logs');
+      if (mobile) await openMenu();
       await model.click();
       await page.waitForURL('**/settings/model');
       await page.locator('[data-profile="life.action"]').waitFor();
@@ -1241,7 +1261,7 @@ describe('日常与系统导航', () => {
       } : undefined);
     const menu = page.getByTestId('sidenav');
     expect(await menu.getByTestId('nav-settings').getAttribute('aria-current')).toBe('page');
-    expect(await menu.getByTestId('nav-logs').isVisible()).toBe(true);
+    expect(await menu.getByTestId('nav-logs').count()).toBe(0);
     expect(await menu.getByTestId('nav-model').isVisible()).toBe(true);
     expect(await menu.getByTestId('nav-backup').count()).toBe(0);
     expect(await menu.getByTestId('nav-extensions').count()).toBe(0);

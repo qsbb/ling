@@ -83,7 +83,7 @@ async function openLogs(state: {
     }
     return route.fulfill({ json: {} });
   });
-  await page.goto(`${address}/logs`);
+  await page.goto(`${address}/logs?view=legacy`);
   if (selectView) await page.getByRole('button', { name: '消息处理状态' }).click();
   return page;
 }
@@ -213,8 +213,10 @@ describe('入站消息状态 /logs Chromium', () => {
     await page.getByRole('button', { name: '继续' }).click();
     await expect.poll(() => state.reads).toBeGreaterThan(before);
 
-    const deniedPage = await openLogs({ reads: 0, items: [], denied: true });
-    await deniedPage.getByRole('alert').getByText('只有所有者或管理员可以查看消息处理状态。').waitFor();
+    const denied = { reads: 0, items: [], denied: true };
+    const deniedPage = await openLogs(denied, { selectView: false });
+    await deniedPage.getByText('查看诊断需要管理员或所有者权限。').waitFor();
+    expect(denied.reads).toBe(0);
     expect(await deniedPage.getByText('do not display server details').count()).toBe(0);
   });
 });

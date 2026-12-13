@@ -1,0 +1,13 @@
+.sidenav__heading {padding: 3px 12px 4px; font-size: 12px; color: var(--ink-soft); font-weight: 600}
+.page-find, .page-find-line {display: flex; align-items: center; gap: 9px}
+.page-find {color: var(--ink-soft); border: 1px solid var(--line); border-radius: 9px; padding: 7px 10px; background: transparent; cursor:pointer; font: inherit; font-size: 13px}
+.page-find kbd {font: inherit; font-size: 11px; margin-left: 20px}
+.page-find-mask {position: fixed; inset: 0; background: #0d18194f; z-index: 1100; padding: min(12vh,100px) 14px 12px}
+.page-find-dialog {margin: auto; width: min(100%, 500px); border: 1px solid var(--line); border-radius: 18px; background: var(--paper-elevated, Canvas); color: var(--ink, CanvasText); box-shadow: 0 18px 80px #1723232b; padding: 10px}
+.page-find-line {padding: 4px 4px 10px 12px; border-bottom:1px solid var(--line)}
+.page-find-line input {flex: 1; min-width: 0; font: inherit; border: 0; outline: 0; background: transparent; color:inherit}
+#page-find-list {display:grid; margin-top:8px; max-height:min(55dvh,430px); overflow:auto; overscroll-behavior:contain}
+#page-find-list button {font:inherit; padding:11px 14px; border:0; background:none; text-align:left; border-radius:10px; color:inherit; cursor:pointer}
+#page-find-list button:is([aria-selected=true],:hover),.page-find:hover {background: color-mix(in srgb,currentColor 8%,transparent)}
+#page-find-list p {padding: 12px; text-align:center}
+@media(max-width: 920px){.page-find :is(span,kbd){display:none}.page-find{border:none;padding:6px}}

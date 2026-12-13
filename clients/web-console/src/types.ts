@@ -2327,6 +2327,8 @@ export interface InboundTracePhase {
 }
 
 export interface InboundTraceEntry {
+  previous_id?: string | null;
+  next_id?: string | null;
   id: string;
   channel: string;
   is_group: boolean | null;
@@ -3272,8 +3274,8 @@ export interface WardrobeItemInput {
 export interface TurnTelemetrySummary {
   total_turns: number;
   avg_total_ms: number;
-  avg_recall_ms: number;
-  avg_llm_ms: number;
+  avg_recall_ms: number | null;
+  avg_llm_ms: number | null;
   total_prompt_tokens: number;
   total_completion_tokens: number;
   total_cached_tokens: number;
@@ -3284,10 +3286,10 @@ export interface TurnTelemetryItem {
   turn_id: string;
   channel: string;
   model_id: string;
-  recall_ms: number;
-  compile_ms: number;
-  llm_ms: number;
-  delivery_ms: number;
+  recall_ms: number | null;
+  compile_ms: number | null;
+  llm_ms: number | null;
+  delivery_ms: number | null;
   total_ms: number;
   prompt_tokens: number;
   completion_tokens: number;

@@ -509,7 +509,7 @@ describe('系统管理入口', () => {
     await rail.getByTestId('nav-toggle').click();
     expect(await rail.getAttribute('data-expanded')).toBe('false');
     await rail.getByTestId('nav-system').click();
-    await url(page, /^\/dashboard$/);
+    await url(page, /^\/logs$/);
     await visible(rail.getByTestId('nav-plugins'));
     expect(await rail.getByTestId('nav-backup').count()).toBe(0);
     expect(await rail.getByTestId('nav-extensions').count()).toBe(0);
@@ -517,6 +517,8 @@ describe('系统管理入口', () => {
     await url(page, /^\/settings\/plugins$/);
     await visible(page.getByTestId('external-plugins-page'));
     expect(await rail.getByTestId('nav-plugins').getAttribute('aria-current')).toBe('page');
+    await page.goBack();
+    await url(page, /^\/logs$/);
     await page.goBack();
     await visible(rail.getByTestId('nav-dashboard'));
     expect(await rail.getByTestId('nav-dashboard').getAttribute('aria-current')).toBe('page');

@@ -900,11 +900,12 @@ function sameTaskIds(a: readonly DesktopTask[], b: readonly DesktopTask[]): bool
 }
 
 export interface DesktopPageProps {
+  pairingOnly?: boolean;
   /** 应用壳层给出的站点根地址，用于拼启动命令里的 `--url`。 */
   siteUrl: string;
 }
 
-export function DesktopPage({ siteUrl }: DesktopPageProps): React.ReactElement {
+export function DesktopPage({ siteUrl, pairingOnly }: DesktopPageProps): React.ReactElement {
   const [status, setStatus] = useState<DesktopStatus | null>(null);
   const [grant, setGrant] = useState<DesktopActivityGrant | null>(null);
   const [forbidden, setForbidden] = useState(false);
@@ -1249,6 +1250,7 @@ export function DesktopPage({ siteUrl }: DesktopPageProps): React.ReactElement {
         之前在途任务藏在输入框下面，进页面先看到一个大输入框，得往下滚才知道
         上一条是成功了还是卡住了——那正是这一页最该先回答的问题。
       */}
+      {!pairingOnly && <>
       <CurrentPanel status={status} onCancel={(task) => void cancel(task)} cancelBusy={cancelBusy} />
 
       <HistoryPanel tasks={status.tasks} onCancel={(task) => void cancel(task)} cancelBusy={cancelBusy} />
@@ -1268,6 +1270,7 @@ export function DesktopPage({ siteUrl }: DesktopPageProps): React.ReactElement {
         onSave={saveGrant}
         onRevoke={revokeGrant}
       />
+      </>}
     </section>
   );
 }

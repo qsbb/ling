@@ -8,6 +8,7 @@ import { legacyRedirectTarget, type Route } from '../route';
 import { useFocusTrap } from '../shell';
 import { applyTheme, getStoredTheme, type ThemeMode } from '../theme';
 import {
+  NavIcon as NavListIcon,
   ChatIcon,
   ChevronIcon,
   CloseIcon,
@@ -26,6 +27,8 @@ import {
   RefreshIcon,
   SendIcon,
   AttachIcon,
+  CheckIcon,
+  AlertIcon,
   ThemeIcon,
 } from './Icons';
 
@@ -34,9 +37,10 @@ type Area = 'daily' | 'system';
 export type NavSectionId =
   | 'dashboard' | 'agentChat' | 'chat' | 'memory' | 'persona' | 'relationships'
   | 'world' | 'live' | 'desktop' | 'logs' | 'backup' | 'about' | 'model'
-  | 'extensions' | 'plugins' | 'settings';
+  | 'extensions' | 'plugins' | 'settings' | 'messages' | 'performance'
+  | 'events' | 'maintenance' | 'tasks' | 'tools';
 
-type NavGroupId = 'interaction' | 'character' | 'reach' | 'diagnostics' | 'maintenance' | 'settings';
+type NavGroupId = 'inbox' | 'interaction' | 'character' | 'reach' | 'diagnostics' | 'maintenance' | 'settings';
 
 export interface NavItemSpec {
   id: NavSectionId;
@@ -44,7 +48,7 @@ export interface NavItemSpec {
   label: string;
   path: string;
   group: NavGroupId;
-  access?: 'owner' | 'admin';
+  access?: 'owner' | 'admin' | 'operator';
 }
 
 export const NAV_REGISTRY: readonly NavItemSpec[] = [
@@ -57,19 +61,24 @@ export const NAV_REGISTRY: readonly NavItemSpec[] = [
   { id: 'world', testid: 'nav-world', label: '世界', path: '/world', group: 'character' },
   { id: 'live', testid: 'nav-live', label: '直播', path: '/live', group: 'reach', access: 'owner' },
   { id: 'desktop', testid: 'nav-desktop', label: '桌面', path: '/desktop', group: 'reach', access: 'owner' },
-  { id: 'logs', testid: 'nav-logs', label: '日志', path: '/logs', group: 'diagnostics' },
+  { id: 'logs', testid: 'nav-logs', label: '待处理', path: '/logs', group: 'inbox', access: 'operator' },
+  { id: 'messages', testid: 'nav-messages', label: '消息排查', path: '/logs?view=messages', group: 'diagnostics', access: 'operator' },
+  { id: 'performance', testid: 'nav-performance', label: '回复性能', path: '/logs?view=performance', group: 'diagnostics', access: 'operator' },
+  { id: 'events', testid: 'nav-events', label: '事件日志', path: '/logs?view=events', group: 'diagnostics', access: 'operator' },
+  { id: 'maintenance', testid: 'nav-checks', label: '系统检查', path: '/settings/maintenance', group: 'maintenance', access: 'owner' },
+  { id: 'tasks', testid: 'nav-tasks', label: '维护任务', path: '/settings/maintenance?view=tasks', group: 'maintenance', access: 'owner' },
   { id: 'backup', testid: 'nav-backup', label: '备份与恢复', path: '/settings/backup-restore', group: 'maintenance', access: 'owner' },
   { id: 'about', testid: 'nav-about', label: '版本与更新', path: '/settings/about', group: 'maintenance' },
   { id: 'model', testid: 'nav-model', label: '模型与生成', path: '/settings/model', group: 'settings' },
-  { id: 'extensions', testid: 'nav-extensions', label: '扩展', path: '/extensions', group: 'settings', access: 'owner' },
-  // 所有者从「扩展」进入插件。管理员只能进独立页，不能获得渠道、MCP 的所有者权限。
+  { id: 'extensions', testid: 'nav-extensions', label: '渠道与设备', path: '/extensions', group: 'settings', access: 'owner' },
+  { id: 'tools', testid: 'nav-tools', label: '工具与插件', path: '/extensions?tab=mcp', group: 'settings', access: 'owner' },
   { id: 'plugins', testid: 'nav-plugins', label: '外部插件', path: '/settings/plugins', group: 'settings', access: 'admin' },
-  { id: 'settings', testid: 'nav-settings', label: '设置', path: '/settings', group: 'settings' },
+  { id: 'settings', testid: 'nav-settings', label: '个人设置', path: '/settings', group: 'settings' },
 ];
 
 const AREAS: Record<Area, NavGroupId[]> = {
   daily: ['interaction', 'character', 'reach'],
-  system: ['diagnostics', 'maintenance', 'settings'],
+  system: ['inbox', 'diagnostics', 'maintenance', 'settings'],
 };
 
 export const PRIMARY_NAV = NAV_REGISTRY.filter((item) => item.group === 'interaction' || item.group === 'character');
@@ -87,7 +96,13 @@ const ICONS: Record<NavSectionId, ReactElement> = {
   extensions: <ExtensionsIcon />,
   desktop: <DesktopIcon />,
   live: <LiveIcon />,
-  logs: <LogsIcon />,
+  logs: <AlertIcon />,
+  messages: <ChatIcon />,
+  performance: <LogsIcon />,
+  events: <NavListIcon />,
+  maintenance: <CheckIcon />,
+  tasks: <LifeIcon />,
+  tools: <ExtensionsIcon />,
   settings: <SettingsIcon />,
   backup: <AttachIcon size={17} />,
   about: <RefreshIcon size={17} />,
@@ -96,14 +111,24 @@ const ICONS: Record<NavSectionId, ReactElement> = {
 };
 
 // 旧书签按跳转目标归类，避免 /settings/memory 等路径先闪到「系统」。
-export function activeNavId(route: Route, admin = false): NavSectionId | null {
+export function activeNavId(route: Route, admin = false, href = ''): NavSectionId | null {
+  const params = new URLSearchParams(href.split('?')[1]);
+  const view = params.get('view');
   switch (route.name) {
+    case 'logs':
+      if (view === 'messages' || view === 'performance' || view === 'events') return view;
+      if (view === 'legacy') return 'events';
+      return params.has('entry') ? 'messages' : 'logs';
+    case 'maintenance':
+      return view === 'tasks' ? 'tasks' : 'maintenance';
+    case 'extensions':
+      return ['mcp', 'plugins'].includes(params.get('tab') ?? '') ? 'tools' : 'extensions';
     case 'memoryGraph':
       return 'memory';
     case 'connectors':
       return 'extensions';
     case 'plugins':
-      return admin ? 'plugins' : 'extensions';
+      return admin ? 'plugins' : 'tools';
     case 'privacy':
     case 'account':
       return 'settings';
@@ -150,13 +175,20 @@ function NavItem({ item, active, expanded, liveTone, onGo }: NavItemProps): Reac
 
 type MenuProps = Omit<SidenavProps, 'onToggle'>;
 
-// 只切换可见目录。用当前导航项作 key，真正离开页面后才按新路由重新定位分区。
+export function allowedPages(owner: boolean, admin = false): readonly NavItemSpec[] {
+  return NAV_REGISTRY.filter(({ access }) => !access ||
+    (access === 'operator' ? owner || admin : access === 'owner' ? owner : admin && !owner));
+}
+
+const GROUP_LABELS: Partial<Record<NavGroupId, string>> = {
+  diagnostics: '诊断', maintenance: '维护', settings: '设置',
+};
 function NavigationMenu({ owner, admin, active, expanded, liveTone, version, onGo }: MenuProps): ReactElement {
   const current = NAV_REGISTRY.find((item) => item.id === active);
   const [area, setArea] = useState<Area>(current && AREAS.system.includes(current.group) ? 'system' : 'daily');
-  const access = owner ? 'owner' : admin ? 'admin' : undefined;
+  const available = allowedPages(Boolean(owner), admin);
   const groups = AREAS[area].map((key) =>
-    NAV_REGISTRY.filter((item) => item.group === key && (!item.access || item.access === access)),
+    available.filter((item) => item.group === key),
   ).filter((group) => group.length > 0);
 
   return (
@@ -165,12 +197,19 @@ function NavigationMenu({ owner, admin, active, expanded, liveTone, version, onG
         <button type="button" data-testid="nav-daily" aria-pressed={area === 'daily'}
           onClick={() => setArea('daily')}>日常</button>
         <button type="button" data-testid="nav-system" aria-pressed={area === 'system'}
-          onClick={() => setArea('system')}>系统</button>
+          onClick={() => {
+            setArea('system');
+            // Returning from a catalogue preview must preserve the active editor and draft.
+            if (!current || !AREAS.system.includes(current.group)) onGo(owner || admin ? '/logs' : '/settings');
+          }}>系统</button>
       </div>
       <nav className="sidenav__nav" aria-label="主导航">
         {groups.map((group, index) => (
           <ul key={group[0]!.group} className="sidenav__list" data-nav-group={group[0]!.group}
             data-group-first={index > 0 ? 'true' : undefined}>
+            {expanded && GROUP_LABELS[group[0]!.group] && (
+              <li className="sidenav__heading">{GROUP_LABELS[group[0]!.group]}</li>
+            )}
             {group.map((item) => (
               <li key={item.testid} className="sidenav__list-item">
                 <NavItem item={item} active={active === item.id} expanded={expanded} liveTone={liveTone} onGo={onGo} />

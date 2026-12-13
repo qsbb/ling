@@ -25,8 +25,8 @@ export function TurnTelemetryPanel(): React.ReactElement | null {
           <div className="mem-debug__metric-title">平均阶段耗时</div>
           <div className="mem-debug__metric-row">
             <span>总计 <strong>{s.avg_total_ms.toFixed(0)}ms</strong></span>
-            <span>召回 <strong>{s.avg_recall_ms.toFixed(0)}ms</strong></span>
-            <span>LLM <strong>{s.avg_llm_ms.toFixed(0)}ms</strong></span>
+            <span>召回 <strong>{s.avg_recall_ms == null ? '未测' : s.avg_recall_ms.toFixed(0) + 'ms'}</strong></span>
+            <span>LLM <strong>{s.avg_llm_ms == null ? '未测' : s.avg_llm_ms.toFixed(0) + 'ms'}</strong></span>
           </div>
         </div>
         <div className="mem-debug__metric-group">

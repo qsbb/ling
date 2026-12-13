@@ -20,6 +20,7 @@ export type Route =
   | { name: 'connectors' }
   | { name: 'plugins' }
   | { name: 'logs' }
+  | { name: 'maintenance' }
   | { name: 'desktop' }
   | { name: 'legacyRedirect'; to: string }
   | { name: 'notFound' };
@@ -52,6 +53,7 @@ export function parseRoute(pathname: string): Route {
   if (path === '/settings') return { name: 'settings' };
   if (path === '/persona') return { name: 'persona' };
   if (path === '/relationships') return { name: 'relationships' };
+  if (path === '/settings/maintenance') return { name: 'maintenance' };
   if (path === '/logs') return { name: 'logs' };
   if (path === '/desktop') return { name: 'desktop' };
   if (path === '/settings/account') return { name: 'account' };
@@ -107,6 +109,8 @@ export function routePath(route: Route): string {
       return '/settings/connectors';
     case 'plugins':
       return '/settings/plugins';
+    case 'maintenance':
+      return '/settings/maintenance';
     case 'logs':
       return '/logs';
     case 'desktop':
