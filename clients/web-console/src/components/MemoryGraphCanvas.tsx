@@ -14,7 +14,17 @@ import '../memory-sky.css';
 
 export type StarMapPlate = 'sky' | 'paper';
 
+// Only numeric geometry and identifiers may survive a trip out of the canvas.
+export interface GraphViewport {
+  page: string;
+  camera: GraphCamera;
+  w: number;
+  h: number;
+  anchor?: { x: number; y: number; event: string | null; theme: string | null };
+}
+
 export interface MemoryGraphCanvasProps {
+  viewport?: React.RefObject<GraphViewport | null>;
   layout: MemoryGraphLayout;
   plate: StarMapPlate;
   onPlateChange: (plate: StarMapPlate) => void;
@@ -96,6 +106,7 @@ function StarDust({ stars }: { stars: MemoryGraphLayout['ambientStars'] }) {
 }
 
 export function MemoryGraphCanvas({
+  viewport,
   layout,
   plate,
   onPlateChange,
@@ -109,6 +120,7 @@ export function MemoryGraphCanvas({
   onClearSelection,
 }: MemoryGraphCanvasProps): React.ReactElement {
   const viewportRef = useRef<HTMLDivElement | null>(null);
+  const saved = useRef(viewport?.current);
   const [transform, setTransform] = useState<GraphCamera>({ x: 0, y: 0, scale: 1 });
   const [viewportSize, setViewportSize] = useState(() =>
     layout.themes.length <= 4 && layout.events.length <= 12
@@ -190,8 +202,10 @@ export function MemoryGraphCanvas({
   }, []);
 
   // 只以当页事件标识页面。主题补齐、跨页展开、来源刷新都不应重置用户镜头。
+  const key = useMemo(() => JSON.stringify(
+    layout.events.filter((e) => !e.fromThemeDetail).map((e) => e.event.id).sort(),
+  ), [layout]);
   useLayoutEffect(() => {
-    const key = JSON.stringify(layout.events.filter((e) => !e.fromThemeDetail).map((e) => e.event.id).sort());
     const last = previous.current;
     if (last?.layout === layout) return;
     previous.current = { layout, key };
@@ -211,7 +225,37 @@ export function MemoryGraphCanvas({
         preserveGraphAnchor(last.layout, layout, old, viewportSize, anchorId, selectedThemeId),
       );
     }
-  }, [layout, selectionPoint, selectedEventId, selectedThemeId, frameGraph, viewportSize, hovered]);
+  }, [key, layout, selectionPoint, selectedEventId, selectedThemeId, frameGraph, viewportSize, hovered]);
+
+  useLayoutEffect(() => {
+    const old = saved.current;
+    if (!old || interacted.current) return;
+    const anchor = old.anchor;
+    // Wait for the authorized page, including lazy theme members. A new
+    // pointer/keyboard movement wins over a late restoration.
+    if (anchor && (!selectionPoint || anchor.event !== selectedEventId || anchor.theme !== selectedThemeId)) return;
+    if (!anchor && (old.page !== key || themesPending)) return;
+    saved.current = null;
+    interacted.current = true;
+    const w = viewportRef.current?.clientWidth || old.w;
+    const h = viewportRef.current?.clientHeight || old.h;
+    const { x, y, scale } = old.camera;
+    setViewportSize({ w, h });
+    setTransform({
+      scale,
+      x: x + (w - old.w) / 2 + (anchor && selectionPoint ? (anchor.x - selectionPoint.x) * scale : 0),
+      y: y + (h - old.h) / 2 + (anchor && selectionPoint ? (anchor.y - selectionPoint.y) * scale : 0),
+    });
+  }, [key, selectionPoint, selectedEventId, selectedThemeId, themesPending]);
+
+  useLayoutEffect(() => {
+    if (viewport) viewport.current = {
+      page: key, camera: transform, ...viewportSize,
+      anchor: selectionPoint && {
+        x: selectionPoint.x, y: selectionPoint.y, event: selectedEventId, theme: selectedThemeId,
+      },
+    };
+  }, [viewport, key, transform, viewportSize, selectedEventId, selectedThemeId, selectionPoint]);
 
   const lastFocusNonce = useRef<number | null>(null);
   useEffect(() => {

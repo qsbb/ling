@@ -26,7 +26,7 @@ import type {
   UserInfo,
 } from '../types';
 import { AlertIcon, RefreshIcon } from './Icons';
-import { MemoryGraphCanvas, type StarMapPlate } from './MemoryGraphCanvas';
+import { MemoryGraphCanvas, type GraphViewport, type StarMapPlate } from './MemoryGraphCanvas';
 import { MemoryGraphInspector, type DetailSectionState } from './MemoryGraphInspector';
 import { OriginalDialogueModal } from './OriginalDialogueModal';
 import {
@@ -60,6 +60,7 @@ export {
 };
 
 export interface MemoryGraphViewProps {
+  active?: boolean;
   graphState: GraphLoadState;
   switcher?: React.ReactNode;
   onFindRecord?: (memoryId: string) => void;
@@ -111,6 +112,7 @@ export interface MemoryGraphViewProps {
 type MemoryGraphEventDetail = import('../types').MemoryGraphEventDetail;
 
 export function MemoryGraphView({
+  active = true,
   graphState,
   switcher,
   onFindRecord,
@@ -191,34 +193,59 @@ export function MemoryGraphView({
   } | null>(null);
   const focusNonce = useRef(0);
   const workspace = useRef<HTMLElement>(null);
-  const returnEvent = useRef<string | null>(null);
+  const viewport = useRef<GraphViewport | null>(null);
+  const returning = useRef<GraphSelection>(null);
+  const waitingForTheme = useRef(false);
 
-  // Only carry the ID across the source reader. Selection must be authorized
-  // again by the new page before we focus the node or ask for its details.
+  // Keep only identifiers. Never use stale text to restore a record, even if
+  // the user merely switched tabs. A cross-page event must be a current
+  // member of its freshly fetched theme before asking for any source.
   useLayoutEffect(() => {
-    if (!data) setFocusRequest(null);
-    if (!returnEvent.current || graphState.status === 'loading') return;
-    const id = returnEvent.current;
-    if (!layout || !pageEventIds.has(id)) {
-      returnEvent.current = null;
+    if (!data || viewMode !== 'star') setFocusRequest(null);
+    if (!active) {
+      if (selection) returning.current = selection;
+      waitingForTheme.current = false;
       return;
     }
-    const point = layout.eventMap[id];
-    if (!point) return;
-    if (!selection) {
-      onSelectEvent(id, point.themeId);
-      if (viewMode === 'star') {
-        setFocusRequest({ x: point.x, y: point.y, nonce: ++focusNonce.current });
-      }
+    if (graphState.status === 'loading') return;
+    if (!layout || !data) {
+      returning.current = null;
+      viewport.current = null;
       return;
     }
-    returnEvent.current = null;
-    if (selection.kind === 'event' && selection.eventId === id) {
-      workspace.current?.querySelector<HTMLButtonElement>(
-        'button[data-event-id][aria-pressed="true"]',
-      )?.focus({ preventScroll: true });
+    const target = returning.current;
+    if (!target) return;
+    if (selection) {
+      returning.current = null;
+      const selector = selection.kind === 'event'
+        ? 'button[data-event-id][aria-pressed="true"]'
+        : 'button[data-theme-id][aria-pressed="true"], .mg-atlas-theme__trigger[aria-expanded="true"]';
+      const button = workspace.current?.querySelector<HTMLButtonElement>(selector)
+        ?? workspace.current?.querySelector<HTMLButtonElement>('.mg-inspector__back');
+      button?.focus({ preventScroll: true });
+      return;
     }
-  }, [data, graphState.status, layout, pageEventIds, selection, onSelectEvent, viewMode]);
+    if (target.kind === 'event' && pageEventIds.has(target.eventId)) {
+      onSelectEvent(target.eventId, layout.eventMap[target.eventId]?.themeId ?? null);
+      return;
+    }
+    if (themePhase === 'loading') return;
+    if (target.kind === 'theme') {
+      if (layout.themeMap[target.themeId]) onSelectTheme(target.themeId);
+      else returning.current = null;
+      return;
+    }
+    const parent = data.themes.find(item => item.event_ids.includes(target.eventId));
+    if (!parent || themeDetail.status === 'error') {
+      returning.current = null;
+    } else if (hydratedThemes[parent.id]?.events.some(item => item.id === target.eventId)) {
+      onSelectEvent(target.eventId, parent.id);
+    } else if (!waitingForTheme.current) {
+      waitingForTheme.current = true;
+      onRetryTheme(parent.id);
+    }
+  }, [active, data, graphState.status, layout, pageEventIds, selection, onSelectEvent, onSelectTheme,
+    themePhase, themeDetail.status, hydratedThemes, onRetryTheme, viewMode]);
 
   useEffect(() => {
     if (activePeriodKey && !periods.some((p) => p.key === activePeriodKey)) {
@@ -284,7 +311,9 @@ export function MemoryGraphView({
   const rebuildErr = rebuildError ? rebuildErrorCopy(rebuildError) : null;
 
   return (
-    <section ref={workspace} className="mg-workspace" aria-label="记忆星图" data-testid="mg-workspace">
+    <section ref={workspace} className="mg-workspace" aria-label="记忆星图" data-testid="mg-workspace"
+      onPointerDownCapture={() => { returning.current = null; }}
+      onKeyDownCapture={() => { returning.current = null; }}>
       <header className="mg-tools">
         {switcher}
         <div className="mg-tools__controls">
@@ -672,6 +701,7 @@ export function MemoryGraphView({
 
             {viewMode === 'star' ? (
               <MemoryGraphCanvas
+                viewport={viewport}
                 layout={layout}
                 themesPending={themesPending}
                 onClearSelection={onCloseInspector}
@@ -918,10 +948,7 @@ export function MemoryGraphView({
               onRetryTheme={onRetryTheme}
               onRetryEvent={onRetryEvent}
               onReloadGraph={onReload}
-              onFindRecord={onFindRecord && ((memoryId) => {
-                returnEvent.current = selection.kind === 'event' ? selection.eventId : null;
-                onFindRecord(memoryId);
-              })}
+              onFindRecord={onFindRecord}
               onOpenOriginal={onOpenOriginal}
             />
           ) : null}
@@ -1179,6 +1206,7 @@ export function MemoryGraphWorkspace({
   return (
     <>
       <MemoryGraphView
+        active={active}
         graphState={graphState}
         switcher={switcher}
         onFindRecord={onFindRecord}

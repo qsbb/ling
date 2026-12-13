@@ -224,3 +224,51 @@ it.each(['member', 'source', 'title', 'event', 'unchanged'])('展开详情时核
     expect(screen.queryAllByTestId('mg-event-node')).toHaveLength(0);
   }
 });
+
+it.each(['page', 'theme', 'cross-page', 'removed'])('切换视图后只恢复复核过的选中项和镜头 %s', async mode => {
+  const outside = mode === 'cross-page' || mode === 'removed';
+  const page = outside ? { ...events, events: events.events.slice(0, 2), has_more: true } : events;
+  vi.spyOn(api, 'memoryGraphEvents').mockResolvedValue(page);
+  vi.spyOn(api, 'memoryGraphThemes').mockResolvedValueOnce(themes)
+    .mockResolvedValue(mode === 'removed' ? { ...themes, themes: [], total_themes: 0 } : themes);
+  const members = events.events.slice(1).map(item => ({ ...item, sources: [] }));
+  const themeRead = vi.spyOn(api, 'memoryGraphTheme').mockResolvedValue({ ...themes.themes[0]!, events: members });
+  const eventRead = vi.spyOn(api, 'memoryGraphEvent').mockResolvedValue(members[1]!);
+  const view = (active: boolean) => <MemoryGraphWorkspace active={active} />;
+  const { rerender, container } = render(view(true));
+  const node = () => container.querySelector<HTMLButtonElement>('button[data-event-id="e3"][data-testid="mg-event-node"]');
+  const theme = await screen.findByTestId('mg-theme-node');
+  if (mode !== 'page') {
+    fireEvent.click(theme);
+    await screen.findByTestId('mg-theme-events');
+  }
+  if (mode !== 'theme') {
+    await waitFor(() => expect(node()).toBeTruthy());
+    fireEvent.click(node()!);
+    await screen.findByTestId('mg-event-inspector');
+  }
+  const world = () => screen.getByTestId('mg-star-world').style.transform;
+  const viewport = container.querySelector<HTMLElement>('.mg-viewport')!;
+  const initial = world();
+  fireEvent.keyDown(viewport, { key: 'ArrowLeft' });
+  const moved = world();
+  expect(moved).not.toBe(initial);
+  rerender(view(false));
+  expect(screen.queryByTestId('mg-star-stage')).toBeNull();
+  expect(screen.queryByTestId('mg-event-inspector')).toBeNull();
+  rerender(view(true));
+  await screen.findByTestId('mg-star-stage');
+  if (mode === 'removed') {
+    expect(eventRead).toHaveBeenCalledOnce();
+    expect(themeRead).toHaveBeenCalledOnce();
+    expect(screen.queryByTestId('mg-event-inspector')).toBeNull();
+    expect(node()).toBeNull();
+    return;
+  }
+  await waitFor(() => expect(mode === 'theme' ? themeRead : eventRead).toHaveBeenCalledTimes(2));
+  const picked = mode === 'theme' ? screen.getByTestId('mg-theme-node') : node();
+  expect(picked?.getAttribute('aria-pressed')).toBe('true');
+  expect(document.activeElement).toBe(picked);
+  expect(world()).toBe(moved);
+  if (outside) expect(themeRead).toHaveBeenCalledTimes(2);
+});
