@@ -558,7 +558,10 @@ async def test_read_graph_hydrates_only_page_events_and_keeps_off_page_themes(
     assert len(session.statements) == 5
     page_sql = str(session.statements[0])
     assert "COUNT(" in page_sql.upper() and "LIMIT " in page_sql and "OFFSET " in page_sql
-    assert "UNION ALL" in page_sql
+    # Both source types must be checked in the paged query. PostgreSQL
+    # coverage checks that shared sources count only once before pagination.
+    assert "memories.id" in page_sql and "memory_episodes.id" in page_sql
+    assert list(session.statements[0].selected_columns.keys()) == ["total", "id"]
 
 
 async def test_active_source_map_deduplicates_and_uses_load_only() -> None:
