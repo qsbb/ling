@@ -1,0 +1,176 @@
+// @vitest-environment jsdom
+import { StrictMode } from 'react';
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
+import { afterEach, expect, it, vi } from 'vitest';
+import { api, ApiError } from './api';
+import { MemoryGraphWorkspace } from './components/MemoryGraphWorkspace';
+import { useGraphPage } from './components/memory/useGraphPage';
+import { listConnections } from './components/MemoryStarMap';
+import type { MemoryGraphEvents, MemoryGraphThemes, MemoryRecord } from './types';
+
+const at = '2026-12-10T08:00:00Z';
+const base = {
+  summary_origin: 'source_compilation', source_visibility: 'subject_private',
+  source_window_id: null, confidence: null,
+};
+const events: MemoryGraphEvents = {
+  part: 'events', graph_version: '1', state: 'ready', generated_at: null,
+  limit: 100, offset: 0, total_events: 3, has_more: false,
+  events: ['e1','e2','e3'].map(id => ({
+    ...base, id, summary: '合成事件' + id, occurred_start: at, occurred_end: at,
+    source_event_ids: [], source_count: 1, source_ids: ['m' + id],
+  })),
+};
+const themes: MemoryGraphThemes = {
+  part: 'themes', state: 'ready', total_themes: 1,
+  themes: [{
+    ...base, id: 't1', period_start: at, period_end: at, summary: '散步',
+    event_ids: ['e2', 'e3'], topic_terms: ['公园'],
+  }],
+};
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+function start() {
+  return renderHook(
+    ({ active, offset }) => useGraphPage(active, { limit: 100, offset, from_at: at }, 0),
+    { initialProps: { active: true, offset: 0 }, wrapper: StrictMode },
+  );
+}
+
+it('先读事件，主题失败只重试一次主题，同时点击不会重复提交', async () => {
+  const first = vi.spyOn(api, 'memoryGraphEvents').mockResolvedValue(events);
+  let fail!: (reason: Error) => void;
+  const rest = vi.spyOn(api, 'memoryGraphThemes')
+    .mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }))
+    .mockResolvedValue(themes);
+  const { result } = start();
+  await waitFor(() => expect(result.current.phase).toBe('loading'));
+  expect(result.current.graph.data?.events).toEqual(events.events);
+  expect(result.current.graph.data?.unclustered_event_ids).toEqual([]);
+  await act(async () => fail(new ApiError(503, 'internal', '模拟故障')));
+  expect(result.current.phase).toBe('failed');
+  expect(result.current.graph.data?.events).toHaveLength(3);
+  await act(async () => { result.current.retryThemes(); result.current.retryThemes(); });
+  expect(first).toHaveBeenCalledTimes(1);
+  expect(rest).toHaveBeenCalledTimes(2);
+  expect(result.current.graph.data?.unclustered_event_ids).toEqual(['e1']);
+  expect(result.current.graph.data?.themes).toEqual(themes.themes);
+});
+
+it.each(['purge', 'forbidden'])('读取主题时发生 %s，清除事件与计数', async scenario => {
+  vi.spyOn(api, 'memoryGraphEvents').mockResolvedValue(events);
+  const rest = vi.spyOn(api, 'memoryGraphThemes');
+  if (scenario === 'purge') rest.mockResolvedValue({ ...themes, state: 'purging', total_themes: 0, themes: [] });
+  else rest.mockRejectedValue(new ApiError(403, 'forbidden', '无权限'));
+  const { result } = start();
+  await waitFor(() => expect(rest).toHaveBeenCalledOnce());
+  if (scenario === 'purge') expect(result.current.graph.data).toMatchObject({ state: 'purging', events: [], total_events: 0 });
+  else expect(result.current.graph).toMatchObject({ status: 'error', data: null });
+  expect(result.current.phase).toBe('ready');
+});
+
+it('退到另一分区时清空已取得的正文，迟到的主题不能在重新进入时覆盖新数据', async () => {
+  const first = vi.spyOn(api, 'memoryGraphEvents').mockResolvedValueOnce(events)
+    .mockResolvedValue({ ...events, events: [], total_events: 0 });
+  let release!: (response: MemoryGraphThemes) => void;
+  const rest = vi.spyOn(api, 'memoryGraphThemes')
+    .mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+  const { result, rerender } = start();
+  await waitFor(() => expect(result.current.graph.data?.events).toHaveLength(3));
+  rerender({ active: false, offset: 0 });
+  expect(result.current.graph.data).toBeNull();
+  expect(rest.mock.calls[0]![1].aborted).toBe(true);
+  rerender({ active: true, offset: 0 });
+  await waitFor(() => expect(first).toHaveBeenCalledTimes(2));
+  await act(async () => release(themes));
+  expect(rest).toHaveBeenCalledOnce();
+  expect(result.current.graph.data).toMatchObject({ total_events: 0, events: [], themes: [] });
+});
+
+it('旧接口已返回完整星图时不再请求主题', async () => {
+  const { part: _events, ...page } = events;
+  const { part: _themes, ...groups } = themes;
+  const full = { ...page, ...groups, unclustered_event_ids: ['e1'] };
+  vi.spyOn(api, 'memoryGraphEvents').mockResolvedValue(full);
+  const rest = vi.spyOn(api, 'memoryGraphThemes');
+  const { result } = start();
+  await waitFor(() => expect(result.current.graph.data).toEqual(full));
+  expect(rest).not.toHaveBeenCalled();
+});
+
+it('请求的分段、日期、记录编号互不混用', async () => {
+  const fetcher = vi.fn(async (_path: string, _init: RequestInit) => Response.json({}));
+  vi.stubGlobal('fetch', fetcher);
+  const { signal } = new AbortController();
+  await api.memoryGraphEvents({ from_at: at, offset: 100 }, signal);
+  await api.memoryGraphThemes({ from_at: at }, signal);
+  await api.memoryGraphTheme('t1', signal, { from_at: at });
+  await api.listMemories({ memoryId: 'm1', signal });
+  const urls = fetcher.mock.calls.map(([path]) => new URL(path, 'http://testserver'));
+  expect(urls.map(u => u.searchParams.get('part'))).toEqual(['events', 'themes', null, null]);
+  expect(urls.map(u => u.searchParams.get('from_at'))).toEqual([at, at, at, null]);
+  expect(urls.map(u => u.searchParams.get('offset'))).toEqual(['100', null, null, null]);
+  expect(urls[3]!.searchParams.get('memory_id')).toBe('m1');
+});
+
+it('普通列表只展示选中记录的同源与纠正关系，同月相邻条目仅标为时间关系', () => {
+  const make = (id: string, sources: string[], day: string): MemoryRecord => ({
+    memory_id: id, source_event_ids: sources, text: id, kind: 'assertion', created_at: day,
+    visibility: 'subject_private', origin: 'user_statement', confidence: 1,
+    supersedes: null, superseded_by: null, valid_until: null, archived_at: null,
+    retracted: false, retract_reason: null,
+  });
+  const row = make('m1', ['s1'], at);
+  const next = { ...make('m2', ['s1'], '2026-12-12'), supersedes: 'm1' };
+  const connections = listConnections([
+    row, next, make('m3', ['s1'], '2026-09-03'), make('m4', ['s2'], '2026-12-09'),
+    make('m5', ['s2'], '2026-09-04'),
+  ], row);
+  expect(connections.map(c => [c.row.memory_id, c.kind])).toEqual([
+    ['m2', 'correction'], ['m3', 'source'], ['m4', 'same-year'], ['m2', 'same-year'],
+  ]);
+});
+
+it.each([true, false])('从来源返回时重新核验事件，仍可见时才恢复焦点并读取新正文（可见 %s）', async visible => {
+  const current = visible ? events : { ...events, events: [events.events[0]!], total_events: 1 };
+  vi.spyOn(api, 'memoryGraphEvents').mockResolvedValueOnce(events).mockResolvedValue(current);
+  vi.spyOn(api, 'memoryGraphThemes').mockResolvedValueOnce(themes)
+    .mockResolvedValue(visible ? themes : { ...themes, themes: [], total_themes: 0 });
+  const detail = (text: string) => ({
+    ...events.events[1]!,
+    sources: [{
+      source_id: 'm2', source_kind: 'memory', text, occurred_at: at, origin: 'user_statement',
+      visibility: 'subject_private', source_visibility: 'subject_private', source_window_id: null,
+      source_message_id: null, source_event_ids: [], can_open_original: false,
+    }],
+  });
+  const read = vi.spyOn(api, 'memoryGraphEvent')
+    .mockResolvedValueOnce(detail('返回前的内容')).mockResolvedValue(detail('重新核验的内容'));
+  const open = vi.fn();
+  const view = (active: boolean) => <MemoryGraphWorkspace active={active} onFindRecord={open} />;
+  const { rerender, container } = render(view(true));
+  const node = () => container.querySelector<HTMLButtonElement>('button[data-event-id="e2"]');
+  await waitFor(() => expect(node()).toBeTruthy());
+  fireEvent.click(node()!);
+  fireEvent.click(await screen.findByText(/在列表中查看记忆/));
+  expect(open).toHaveBeenCalledWith('m2');
+  rerender(view(false));
+  expect(screen.queryByText('返回前的内容')).toBeNull();
+  rerender(view(true));
+  await waitFor(() => expect(container.querySelector('button[data-event-id="e1"]')).toBeTruthy());
+  if (visible) {
+    expect(document.activeElement).toBe(node());
+    expect(node()?.getAttribute('aria-pressed')).toBe('true');
+    expect(await screen.findByText('重新核验的内容')).toBeTruthy();
+    expect(read).toHaveBeenCalledTimes(2);
+  } else {
+    expect(node()).toBeNull();
+    expect(read).toHaveBeenCalledOnce();
+  }
+  expect(screen.queryByText('返回前的内容')).toBeNull();
+});

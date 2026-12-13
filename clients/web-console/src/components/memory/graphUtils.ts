@@ -135,53 +135,6 @@ export function rebuildErrorCopy(
   };
 }
 
-const MEMORY_GRAPH_CACHE_TTL_MS = 60_000;
-const MEMORY_GRAPH_CACHE_MAX_ENTRIES = 16;
-
-interface MemoryGraphCacheEntry {
-  data: MemoryGraphResponse;
-  cachedAt: number;
-}
-
-const memoryGraphCache = new Map<string, MemoryGraphCacheEntry>();
-
-export function memoryGraphCacheKey(params: {
-  from_at: string | null;
-  to_at: string | null;
-  limit: number;
-  offset: number;
-}): string {
-  return JSON.stringify([params.from_at ?? '', params.to_at ?? '', params.limit, params.offset]);
-}
-
-export function readFreshMemoryGraphCache(key: string): MemoryGraphResponse | null {
-  const entry = memoryGraphCache.get(key);
-  if (!entry) return null;
-  if (Date.now() - entry.cachedAt > MEMORY_GRAPH_CACHE_TTL_MS) {
-    memoryGraphCache.delete(key);
-    return null;
-  }
-  return entry.data;
-}
-
-export function writeMemoryGraphCache(key: string, data: MemoryGraphResponse): void {
-  if (data.state === 'purging') {
-    memoryGraphCache.delete(key);
-    return;
-  }
-  memoryGraphCache.delete(key);
-  memoryGraphCache.set(key, { data, cachedAt: Date.now() });
-  while (memoryGraphCache.size > MEMORY_GRAPH_CACHE_MAX_ENTRIES) {
-    const oldestKey = memoryGraphCache.keys().next().value;
-    if (oldestKey === undefined) break;
-    memoryGraphCache.delete(oldestKey);
-  }
-}
-
-export function clearMemoryGraphCache(): void {
-  memoryGraphCache.clear();
-}
-
 export function filterMatchedThemes(
   layout: MemoryGraphLayout | null,
   themeQuery: string,

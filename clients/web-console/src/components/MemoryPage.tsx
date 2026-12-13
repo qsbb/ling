@@ -18,6 +18,7 @@ import { SubjectDetail } from './SubjectDetail';
 import { MemoryContent } from './memory/MemoryContent';
 import { MemorySettingsTab } from './memory/MemorySettingsTab';
 import '../memory.css';
+import '../memory-library.css';
 
 export {
   canRetryForget,
@@ -95,7 +96,14 @@ export {
   type MemorySettingsTabProps,
 } from './memory/MemorySettingsTab';
 
-export function MemoryPage({
+export function MemoryPage(props: { user?: UserInfo | null; forcedTab?: MemoryTab } = {}): React.ReactElement {
+  const { user } = props;
+  // Drop every pending request, selection, import and preview on an identity change.
+  const identity = JSON.stringify([user?.id, user?.subject_id, user?.role, user?.must_change_password]);
+  return <MemoryWorkspace key={identity} {...props} />;
+}
+
+function MemoryWorkspace({
   user = null,
   forcedTab,
 }: {
@@ -106,9 +114,12 @@ export function MemoryPage({
   // Presence (including an invalid/empty ID) must never fall back to the full library.
   const subjects = new URLSearchParams(href.split('?')[1] ?? '').getAll('subject');
   const scoped = subjects.length > 0;
+  const records = new URLSearchParams(href.split('?')[1] ?? '').getAll('memory_id');
+  const sourceId = records.length === 1 && /^[a-zA-Z0-9_-]{1,64}$/.test(records[0] ?? '') ? records[0] : null;
   const subjectId =
     subjects.length === 1 && /^[a-zA-Z0-9_-]{1,64}$/.test(subjects[0] ?? '') ? subjects[0] : null;
-  const tab = scoped ? 'content' : (forcedTab ?? memoryTabFromHref(href));
+  const tab = scoped || records.length ? 'content' : (forcedTab ?? memoryTabFromHref(href));
+  const [importOpen, setImportOpen] = useState(false);
   const [graphVisited, setGraphVisited] = useState(tab === 'graph');
 
   useEffect(() => {
@@ -123,11 +134,53 @@ export function MemoryPage({
         ? MANAGE_SUBVIEWS
         : null;
 
+  const switcher = subviews ? (
+    <div className="mem-subswitch" role="tablist" aria-label="子视图切换">
+      {subviews.map(({ id, label }) => {
+        const active = tab === id;
+        return (
+          <a
+            key={id}
+            href={memoryTabHref(id)}
+            role="tab"
+            aria-selected={active}
+            className={`mem-subswitch__item${active ? ' mem-subswitch__item--active' : ''}`}
+            data-testid={`mem-subtab-${id}`}
+            onClick={(event) => {
+              if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+              event.preventDefault();
+              if (!active) navigate(memoryTabHref(id));
+            }}
+          >
+            {label}
+          </a>
+        );
+      })}
+    </div>
+  ) : null;
+
   return (
     <section className="page mem">
       <header className="mem__head">
         <h1 className="page__title">记忆</h1>
-        <p className="page__subtitle">查看她记下的事，并纠正不准确的内容。</p>
+        {primarySection === 'library' && !scoped && !records.length && (
+          <button
+            type="button"
+            className="button mem-import-action"
+            data-testid="mem-import-entry"
+            aria-expanded={tab === 'content' && importOpen}
+            onClick={() => {
+              setImportOpen(tab !== 'content' || !importOpen);
+              if (tab !== 'content') navigate(memoryTabHref('content'));
+            }}
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+              strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M12 16V3M7 8l5-5 5 5M4 14v6h16v-6" />
+            </svg>
+            导入旧记忆
+          </button>
+        )}
       </header>
       <div className="mem-nav-bar">
         <nav className="mem-tabs" aria-label="记忆分区">
@@ -152,30 +205,7 @@ export function MemoryPage({
             );
           })}
         </nav>
-        {subviews ? (
-          <div className="mem-subswitch" role="tablist" aria-label="子视图切换">
-            {subviews.map(({ id, label }) => {
-              const active = tab === id;
-              return (
-                <a
-                  key={id}
-                  href={memoryTabHref(id)}
-                  role="tab"
-                  aria-selected={active}
-                  className={`mem-subswitch__item${active ? ' mem-subswitch__item--active' : ''}`}
-                  data-testid={`mem-subtab-${id}`}
-                  onClick={(event) => {
-                    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-                    event.preventDefault();
-                    if (!active) navigate(memoryTabHref(id));
-                  }}
-                >
-                  {label}
-                </a>
-              );
-            })}
-          </div>
-        ) : null}
+        {tab !== 'graph' && switcher}
       </div>
 
       <div hidden={tab === 'settings' || tab === 'graph' || tab === 'debug' || tab === 'conflicts'}>
@@ -198,13 +228,33 @@ export function MemoryPage({
             </div>
           )
         ) : (
-          <MemoryContent tab={tab} />
+          records.length && !sourceId ? (
+            <div role="alert" className="panel">
+              无效的记忆编号。
+              <button type="button" className="btn" onClick={() => navigate(memoryTabHref('content'))}>返回列表</button>
+            </div>
+          ) : (
+            <MemoryContent
+              key={sourceId ? 'source' : 'library'}
+              sourceId={sourceId}
+              tab={tab}
+              importControl={{ open: !sourceId && importOpen, setOpen: setImportOpen }}
+            />
+          )
         )}
       </div>
 
       {!scoped && graphVisited ? (
         <div hidden={tab !== 'graph'}>
-          <MemoryGraphWorkspace user={user} active={tab === 'graph'} />
+          <MemoryGraphWorkspace
+            user={user}
+            active={tab === 'graph'}
+            switcher={tab === 'graph' ? switcher : null}
+            onFindRecord={id => {
+              setImportOpen(false);
+              navigate(`/memory?tab=content&memory_id=${encodeURIComponent(id)}`);
+            }}
+          />
         </div>
       ) : null}
 

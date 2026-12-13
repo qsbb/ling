@@ -673,6 +673,14 @@ export interface MemoryGraphResponse {
   has_more: boolean;
 }
 
+export type MemoryGraphEvents = Omit<MemoryGraphResponse, 'themes' | 'total_themes' | 'unclustered_event_ids'> & {
+  part: 'events';
+};
+
+export type MemoryGraphThemes = Pick<MemoryGraphResponse, 'state' | 'themes' | 'total_themes'> & {
+  part: 'themes';
+};
+
 export interface MemoryGraphSource {
   source_id: string;
   source_kind: 'memory' | 'episode' | (string & {});

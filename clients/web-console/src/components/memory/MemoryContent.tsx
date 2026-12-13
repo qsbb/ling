@@ -24,7 +24,7 @@ import {
   type SectionState,
   type TombstoneFlags,
 } from '../../memory/memoryHelpers';
-import { useLocationHref } from '../../route';
+import { navigate, useLocationHref } from '../../route';
 import type {
   CoreMemoryListResponse,
   MemoryImportSourceFilter,
@@ -37,6 +37,8 @@ import { SleepReviewSection } from '../SleepReview';
 import { CoreMemorySection } from './CoreMemorySection';
 import { MemoryDangerZone } from './MemoryDangerZone';
 import { MemoryListSection } from './MemoryListSection';
+import { MemoryInspector } from './MemoryInspector';
+import { SectionError, LoadingLines } from './MemoryFeedback';
 
 export interface MemoryContentBodyProps {
   tab?: MemoryTab;
@@ -105,7 +107,7 @@ export function MemoryContentBody({
   onLoadMore = () => {},
   loadingMore = false,
   importPanelOpen = false,
-  onToggleImport = () => {},
+  onToggleImport,
   onCloseImport = () => {},
   defaultView,
 }: MemoryContentBodyProps): React.ReactElement {
@@ -180,9 +182,16 @@ export function MemoryContentBody({
   );
 }
 
-export function MemoryContent({ tab = 'content' }: { tab?: MemoryTab }): React.ReactElement {
+export function MemoryContent({ tab = 'content', importControl, sourceId }: {
+  sourceId?: string | null;
+  tab?: MemoryTab;
+  importControl?: { open: boolean; setOpen: (open: boolean) => void };
+}): React.ReactElement {
   const href = useLocationHref();
-  const urlQuery = memoryQueryFromHref(href);
+  const urlQuery = sourceId ? '' : memoryQueryFromHref(href);
+  const sourceHeading = useRef<HTMLHeadingElement>(null);
+  const urlParams = new URLSearchParams(href.split('?')[1] ?? '');
+  const history = sourceId && urlParams.get('history') === '1';
   const urlRawTab = new URLSearchParams(href.split('?')[1] ?? '').get('tab');
   const [core, setCore] = useState<SectionState<CoreMemoryListResponse>>(
     loadingSection<CoreMemoryListResponse>(),
@@ -195,7 +204,7 @@ export function MemoryContent({ tab = 'content' }: { tab?: MemoryTab }): React.R
   const [limit, setLimit] = useState<number>(50);
   const [filters, setFilters] = useState<MemoryFilters>(DEFAULT_FILTERS);
   const [source, setSource] = useState<MemoryImportSourceFilter | null>(null);
-  const [objectId, setObjectId] = useState<string | null>(null);
+  const [objectId, setObjectId] = useState<string | null>(() => sourceId ? null : urlParams.get('object_id'));
   const [objects, setObjects] = useState<MemoryObject[]>([]);
   const [objectDirectoryStatus, setObjectDirectoryStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>(
     'idle',
@@ -215,20 +224,25 @@ export function MemoryContent({ tab = 'content' }: { tab?: MemoryTab }): React.R
     }
   }, [urlQuery]);
 
-  const [importOpen, setImportOpen] = useState(false);
+  const [localImportOpen, setLocalImportOpen] = useState(false);
+  const importOpen = importControl?.open ?? localImportOpen;
+  const setImportOpen = importControl?.setOpen ?? setLocalImportOpen;
   const [listBusy, setListBusy] = useState(false);
   const [notice, setNotice] = useState<Notice | null>(null);
   const [forget, dispatchForget] = useReducer(forgetReducer, INITIAL_FORGET);
 
-  const include = includeMode(flags);
+  const include = history ? 'all' : includeMode(flags);
   const query = search.trim();
   const conversationScope =
     filters.originScope === 'group' || filters.originScope === 'private' ? filters.originScope : null;
   const kind = filters.kind === 'all' ? null : filters.kind;
-  const latestQuery = useRef({ limit, include, source, objectId, conversationScope, kind, q: query });
-  latestQuery.current = { limit, include, source, objectId, conversationScope, kind, q: query };
+  const searchParams = { limit, include, source, objectId, conversationScope, kind, q: query,
+    memoryId: sourceId ?? undefined };
+  const latestQuery = useRef(searchParams);
+  latestQuery.current = searchParams;
   const coreRequest = useRef(0);
   const listRequest = useRef(0);
+  const listController = useRef<AbortController | null>(null);
   const reviewRequest = useRef(0);
   const listRef = useRef(list);
   listRef.current = list;
@@ -250,6 +264,9 @@ export function MemoryContent({ tab = 'content' }: { tab?: MemoryTab }): React.R
 
   const loadList = useCallback(async () => {
     const requestId = ++listRequest.current;
+    listController.current?.abort();
+    const controller = new AbortController();
+    listController.current = controller;
     const nextQuery = latestQuery.current;
     listBusyRef.current = true;
     setListBusy(true);
@@ -257,6 +274,7 @@ export function MemoryContent({ tab = 'content' }: { tab?: MemoryTab }): React.R
     setList((current) =>
       current.data &&
       loaded &&
+      loaded.memoryId === nextQuery.memoryId &&
       loaded.limit === nextQuery.limit &&
       loaded.include === nextQuery.include &&
       loaded.source === nextQuery.source &&
@@ -268,7 +286,7 @@ export function MemoryContent({ tab = 'content' }: { tab?: MemoryTab }): React.R
         : loadingSection<MemoryListResponse>(),
     );
     try {
-      const data = await api.listMemories(nextQuery);
+      const data = await api.listMemories({ ...nextQuery, signal: controller.signal });
       if (requestId !== listRequest.current) return;
       listQueryRef.current = nextQuery;
       setList({ status: 'ok', data, error: null });
@@ -308,10 +326,13 @@ export function MemoryContent({ tab = 'content' }: { tab?: MemoryTab }): React.R
     }
     const offset = current.memories.length;
     const requestId = ++listRequest.current;
+    listController.current?.abort();
+    const controller = new AbortController();
+    listController.current = controller;
     listBusyRef.current = true;
     setListBusy(true);
     try {
-      const next = await api.listMemories({ ...nextQuery, offset });
+      const next = await api.listMemories({ ...nextQuery, offset, signal: controller.signal });
       if (requestId !== listRequest.current) return;
       listQueryRef.current = nextQuery;
       setList((state) =>
@@ -340,20 +361,32 @@ export function MemoryContent({ tab = 'content' }: { tab?: MemoryTab }): React.R
 
   useEffect(() => {
     if (tab === 'core') void loadCore();
+    else setCore(loadingSection<CoreMemoryListResponse>());
+    return () => { ++coreRequest.current; };
   }, [loadCore, tab]);
 
   useEffect(() => {
-    if (tab !== 'content') return undefined;
-    if (!query) {
-      void loadList();
-      return undefined;
+    if (tab !== 'content') {
+      setList(loadingSection<MemoryListResponse>());
+      setObjects([]);
+      return;
     }
-    const timer = setTimeout(() => void loadList(), SEARCH_DEBOUNCE_MS);
-    return () => clearTimeout(timer);
-  }, [loadList, query, limit, include, source, objectId, conversationScope, kind, tab]);
+    let cancelled = false;
+    const start = () => { if (!cancelled) void loadList(); };
+    const timer = query ? setTimeout(start, SEARCH_DEBOUNCE_MS) : undefined;
+    if (!query) queueMicrotask(start);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+      ++listRequest.current;
+      listController.current?.abort();
+      listBusyRef.current = false;
+      setListBusy(false);
+    };
+  }, [loadList, query, limit, include, source, objectId, conversationScope, kind, tab, sourceId]);
 
   useEffect(() => {
-    if (tab !== 'content' || !objectsRequested) return undefined;
+    if (tab !== 'content' || (!objectsRequested && !sourceId)) return undefined;
     const controller = new AbortController();
     setObjectDirectoryStatus('loading');
     api
@@ -369,7 +402,7 @@ export function MemoryContent({ tab = 'content' }: { tab?: MemoryTab }): React.R
         setObjectDirectoryStatus('error');
       });
     return () => controller.abort();
-  }, [tab, objectsRequested, objectsRevision]);
+  }, [tab, objectsRequested, objectsRevision, sourceId]);
 
   useEffect(() => {
     listBusyRef.current = false;
@@ -410,7 +443,7 @@ export function MemoryContent({ tab = 'content' }: { tab?: MemoryTab }): React.R
       async setPin(memoryId, pinned) {
         await api.setMemoryPin(memoryId, pinned);
         setNotice({ tone: 'ok', text: pinned ? '已固定为核心记忆。' : '已取消固定。' });
-        await Promise.all([loadList(), loadCore()]);
+        await loadList();
       },
       async annotateObject(memoryId, input) {
         await api.annotateMemoryObject(memoryId, input);
@@ -435,12 +468,16 @@ export function MemoryContent({ tab = 'content' }: { tab?: MemoryTab }): React.R
       },
       async supersede(memoryId, text, reason) {
         const result = await api.supersedeMemory(memoryId, text, reason);
-        refreshObjects();
         setNotice({
           tone: 'ok',
           text: '纠正已保存。旧条目退出召回，可在历史记录中查看。',
         });
-        await loadList();
+        // A source correction opens the replacement by its ID, which already
+        // reloads both the record and the object catalogue for the new route.
+        if (sourceId !== memoryId || !result?.memory_id || result.memory_id === memoryId) {
+          refreshObjects();
+          await loadList();
+        }
         return result?.memory_id;
       },
       async saveCore(input, meta) {
@@ -471,7 +508,8 @@ export function MemoryContent({ tab = 'content' }: { tab?: MemoryTab }): React.R
             ? '删除请求已受理：正在后台清理，完成后会显示真实删除条数。清理期间已不再召回这些记忆。'
             : '删除请求已被受理，但服务端仅返回了旧版软清除计数：原文可能仍在库中，详见下方说明。',
         });
-        await Promise.all([loadCore(), loadList()]);
+        setCore(loadingSection<CoreMemoryListResponse>());
+        setList(loadingSection<MemoryListResponse>());
         return result;
       },
       purgeStatus(signal) {
@@ -485,7 +523,7 @@ export function MemoryContent({ tab = 'content' }: { tab?: MemoryTab }): React.R
         refreshObjects();
       },
     }),
-    [loadCore, loadList, refreshObjects],
+    [loadCore, loadList, refreshObjects, sourceId],
   );
 
   const tombstoneId = forget.step === 'purging' ? forget.tombstoneId : null;
@@ -516,6 +554,40 @@ export function MemoryContent({ tab = 'content' }: { tab?: MemoryTab }): React.R
       clearTimeout(timer);
     };
   }, [tombstoneId]);
+
+  if (sourceId) {
+    // An older server might ignore memory_id. Never present the first unrelated row.
+    const data = listQueryRef.current?.memoryId === sourceId ? list.data : null;
+    const row = data?.memories.find(item => item.memory_id === sourceId &&
+      (!item.record_type || item.record_type === 'memory'));
+    const open = (id: string, withHistory = false) => {
+      navigate(`/memory?tab=content&memory_id=${encodeURIComponent(id)}${withHistory ? '&history=1' : ''}`);
+    };
+    return (
+      <div className="mem-content mem-source-reader">
+        <div className="mem-source-reader__nav">
+          <button type="button" className="ghost-button" onClick={() => navigate('/memory')}>← 返回星图</button>
+          <button type="button" className="button button--small" onClick={() => navigate('/memory?tab=content')}>
+            查看全部记忆
+          </button>
+        </div>
+        {notice && <div className={`banner banner--${notice.tone}`} role="status">{notice.text}</div>}
+        {list.status === 'error' ? (
+          <SectionError title="记忆来源" resource="list" error={list.error} onRetry={loadList} />
+        ) : !data ? <LoadingLines label="正在读取记忆" /> : row ? (
+          <MemoryInspector
+            key={sourceId} row={row} loaded={[row]} chartModel={null}
+            backLabel="返回星图" headingRef={sourceHeading} handlers={handlers} objects={objects}
+            onBack={() => navigate('/memory')}
+            onSelect={open}
+            onLoadHistoryAndSelect={id => open(id, true)}
+            onSelectObject={id => navigate(`/memory?tab=content&object_id=${encodeURIComponent(id)}`)}
+            onChanged={id => { if (id) open(id); }}
+          />
+        ) : <p role="status" className="panel">这条记忆已不可用。</p>}
+      </div>
+    );
+  }
 
   return (
     <MemoryContentBody
@@ -549,7 +621,7 @@ export function MemoryContent({ tab = 'content' }: { tab?: MemoryTab }): React.R
       onLoadMore={() => void loadMore()}
       loadingMore={listBusy}
       importPanelOpen={importOpen}
-      onToggleImport={() => setImportOpen((open) => !open)}
+      onToggleImport={importControl ? undefined : () => setImportOpen(!importOpen)}
       onCloseImport={() => setImportOpen(false)}
       defaultView={urlRawTab === 'list' ? 'list' : undefined}
     />

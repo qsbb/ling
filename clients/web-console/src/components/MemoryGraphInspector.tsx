@@ -51,6 +51,7 @@ export interface MemoryGraphInspectorProps {
   onRetryTheme: (themeId: string) => void;
   onRetryEvent: (eventId: string) => void;
   onReloadGraph: () => void;
+  onFindRecord?: (memoryId: string) => void;
   onOpenOriginal: (source: MemoryGraphSource, sessionId: string, messageId: string) => void;
 }
 
@@ -90,9 +91,11 @@ function detailErrorInfo(
 
 function SourceCard({
   source,
+  onFindRecord,
   onOpenOriginal,
 }: {
   source: MemoryGraphSource;
+  onFindRecord?: (memoryId: string) => void;
   onOpenOriginal: (source: MemoryGraphSource, sessionId: string, messageId: string) => void;
 }): React.ReactElement {
   const original = resolveOriginalDialogue(source);
@@ -182,6 +185,13 @@ function SourceCard({
         )}
       </div>
 
+      {source.source_kind === 'memory' && onFindRecord && (
+        <button className="mg-text-link mg-find-record" type="button"
+          onClick={() => onFindRecord(source.source_id)}>
+          在列表中查看记忆 →
+        </button>
+      )}
+
       <details className="mg-tech-details">
         <summary>来源技术标识</summary>
         <dl className="mg-tech-list">
@@ -226,6 +236,7 @@ export function MemoryGraphInspector({
   onRetryTheme,
   onRetryEvent,
   onReloadGraph,
+  onFindRecord,
   onOpenOriginal,
 }: MemoryGraphInspectorProps): React.ReactElement | null {
   if (!selection) return null;
@@ -418,7 +429,7 @@ export function MemoryGraphInspector({
               <ArrowLeftIcon size={14} /> 返回主题
             </button>
           ) : (
-            <span className="mg-pill mg-pill--event">独立事件</span>
+            <span className="mg-pill mg-pill--event">事件</span>
           )}
         </div>
         <button
@@ -499,6 +510,7 @@ export function MemoryGraphInspector({
                 <SourceCard
                   key={`${src.source_kind}:${src.source_id}`}
                   source={src}
+                  onFindRecord={onFindRecord}
                   onOpenOriginal={onOpenOriginal}
                 />
               ))}

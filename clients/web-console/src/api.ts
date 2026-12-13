@@ -88,6 +88,8 @@ import type {
   MemoryObjectList,
   MemoryObjectAnnotation,
   MemoryGraphEventDetail,
+  MemoryGraphEvents,
+  MemoryGraphThemes,
   MemoryGraphQuery,
   MemoryGraphRebuildRequest,
   MemoryGraphRebuildResponse,
@@ -732,6 +734,20 @@ export interface BackupStatus {
 
 export function backupDownloadPath(name: string): string {
   return '/v1/backup-restore/archives/' + encodeURIComponent(name);
+}
+
+function readGraph<T>(query: MemoryGraphQuery, signal?: AbortSignal, part?: 'events' | 'themes'): Promise<T> {
+  const params = new URLSearchParams();
+  if (query.from_at) params.set('from_at', query.from_at);
+  if (query.to_at) params.set('to_at', query.to_at);
+  if (query.limit !== undefined) params.set('limit', String(query.limit));
+  if (query.offset !== undefined) params.set('offset', String(query.offset));
+  if (part) params.set('part', part);
+  const suffix = params.toString();
+  return request<T>(`/v1/memory/graph${suffix ? `?${suffix}` : ''}`, {
+    cache: 'no-store',
+    ...(signal ? { signal } : {}),
+  });
 }
 
 export const api = {
@@ -1727,6 +1743,7 @@ export const api = {
       limit?: number;
       include?: MemoryInclude | null;
       source?: MemoryImportSourceFilter | null;
+      memoryId?: string;
       /** 按对象看：self 或实体 id；不传 = 全部对象。 */
       objectId?: string | null;
       conversationScope?: 'private' | 'group' | null;
@@ -1739,6 +1756,7 @@ export const api = {
   ): Promise<MemoryListResponse> {
     const query = new URLSearchParams({ limit: String(options.limit ?? 50) });
     query.set('view', 'library');
+    if (options.memoryId !== undefined) query.set('memory_id', options.memoryId);
     if (options.include) query.set('include', options.include);
     if (options.source) query.set('source', options.source);
     if (options.objectId) query.set('object_id', options.objectId);
@@ -1917,16 +1935,16 @@ export const api = {
    * 避免命中缓存而继续呈现已撤回或清理中的节点。
    */
   memoryGraph(query: MemoryGraphQuery = {}, signal?: AbortSignal): Promise<MemoryGraphResponse> {
-    const params = new URLSearchParams();
-    if (query.from_at) params.set('from_at', query.from_at);
-    if (query.to_at) params.set('to_at', query.to_at);
-    if (query.limit !== undefined) params.set('limit', String(query.limit));
-    if (query.offset !== undefined) params.set('offset', String(query.offset));
-    const suffix = params.toString();
-    return request<MemoryGraphResponse>(`/v1/memory/graph${suffix ? `?${suffix}` : ''}`, {
-      cache: 'no-store',
-      ...(signal ? { signal } : {}),
-    });
+    return readGraph<MemoryGraphResponse>(query, signal);
+  },
+
+  // Older servers ignore part and return the complete graph in the first response.
+  memoryGraphEvents(query: MemoryGraphQuery, signal: AbortSignal) {
+    return readGraph<MemoryGraphEvents | MemoryGraphResponse>(query, signal, 'events');
+  },
+
+  memoryGraphThemes(query: MemoryGraphQuery, signal: AbortSignal) {
+    return readGraph<MemoryGraphThemes>(query, signal, 'themes');
   },
 
   /** 读取单个事件详情及来源列表（`GET /v1/memory/graph/events/{event_id}`）。 */
@@ -1944,9 +1962,14 @@ export const api = {
    * 读取单个主题详情、关联事件及来源（`GET /v1/memory/graph/themes/{theme_id}`）。
    * 主题的 `event_ids` 可能跨出当前分页，展开主题时应调用此接口取得完整内容。
    */
-  memoryGraphTheme(themeId: string, signal?: AbortSignal): Promise<MemoryGraphThemeDetail> {
+  memoryGraphTheme(
+    themeId: string, signal?: AbortSignal, range: Pick<MemoryGraphQuery, 'from_at' | 'to_at'> = {},
+  ): Promise<MemoryGraphThemeDetail> {
+    const params = new URLSearchParams();
+    if (range.from_at) params.set('from_at', range.from_at);
+    if (range.to_at) params.set('to_at', range.to_at);
     return request<MemoryGraphThemeDetail>(
-      `/v1/memory/graph/themes/${encodeURIComponent(themeId)}`,
+      `/v1/memory/graph/themes/${encodeURIComponent(themeId)}${params.size ? `?${params}` : ''}`,
       {
         cache: 'no-store',
         ...(signal ? { signal } : {}),

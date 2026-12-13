@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api';
 import { explainError, type ExplainedError } from '../errors';
 import {
@@ -29,7 +29,6 @@ import { MemoryGraphCanvas, type StarMapPlate } from './MemoryGraphCanvas';
 import { MemoryGraphInspector, type DetailSectionState } from './MemoryGraphInspector';
 import { OriginalDialogueModal } from './OriginalDialogueModal';
 import {
-  clearMemoryGraphCache,
   collectUnclusteredEvents,
   computeGraphPagination,
   filterMatchedThemes,
@@ -38,19 +37,16 @@ import {
   graphErrorCopy,
   IDLE_EVENT_DETAIL,
   IDLE_THEME_DETAIL,
-  memoryGraphCacheKey,
   PRESET_OPTIONS,
-  readFreshMemoryGraphCache,
   rebuildErrorCopy,
-  writeMemoryGraphCache,
   type GraphErrorCopy,
   type GraphLoadState,
   type GraphSelection,
 } from './memory/graphUtils';
+import { accessLost, useGraphPage, type ThemePhase } from './memory/useGraphPage';
 import '../memory-graph.css';
 
 export {
-  clearMemoryGraphCache,
   graphErrorCopy,
   rebuildErrorCopy,
   type GraphErrorCopy,
@@ -60,6 +56,10 @@ export {
 
 export interface MemoryGraphViewProps {
   graphState: GraphLoadState;
+  switcher?: React.ReactNode;
+  onFindRecord?: (memoryId: string) => void;
+  themePhase?: ThemePhase;
+  onRetryThemes?: () => void;
   viewMode: 'star' | 'list';
   onViewModeChange: (mode: 'star' | 'list') => void;
   plate: StarMapPlate;
@@ -106,6 +106,10 @@ type MemoryGraphEventDetail = import('../types').MemoryGraphEventDetail;
 
 export function MemoryGraphView({
   graphState,
+  switcher,
+  onFindRecord,
+  themePhase = 'ready',
+  onRetryThemes,
   viewMode,
   onViewModeChange,
   plate,
@@ -147,14 +151,15 @@ export function MemoryGraphView({
   onRetryEvent,
   onOpenOriginal,
 }: MemoryGraphViewProps): React.ReactElement {
+  const [customRange, setCustomRange] = useState(false);
   const data = graphState.data;
+  const themesPending = themePhase !== 'ready';
   const isPurging = data?.state === 'purging';
   const isEmpty =
     graphState.status === 'ok' &&
     data !== null &&
     !isPurging &&
-    data.events.length === 0 &&
-    data.themes.length === 0;
+    data.total_events === 0 && data.events.length === 0 && data.themes.length === 0;
 
   const pageEventIds = useMemo(
     () => new Set((data?.events ?? []).map((item) => item.id)),
@@ -162,11 +167,11 @@ export function MemoryGraphView({
   );
 
   const layout = useMemo(() => {
-    if (!data || isPurging || (data.events.length === 0 && data.themes.length === 0)) {
+    if (!data || isPurging || isEmpty) {
       return null;
     }
     return buildMemoryGraphLayout(data, hydratedThemes);
-  }, [data, hydratedThemes, isPurging]);
+  }, [data, hydratedThemes, isPurging, isEmpty]);
 
   const periods = layout?.periods ?? [];
   const [activePeriodKey, setActivePeriodKey] = useState<string | null>(null);
@@ -178,6 +183,35 @@ export function MemoryGraphView({
     minScale?: number;
   } | null>(null);
   const focusNonce = useRef(0);
+  const workspace = useRef<HTMLElement>(null);
+  const returnEvent = useRef<string | null>(null);
+
+  // Only carry the ID across the source reader. Selection must be authorized
+  // again by the new page before we focus the node or ask for its details.
+  useLayoutEffect(() => {
+    if (!data) setFocusRequest(null);
+    if (!returnEvent.current || graphState.status === 'loading') return;
+    const id = returnEvent.current;
+    if (!layout || !pageEventIds.has(id)) {
+      returnEvent.current = null;
+      return;
+    }
+    const point = layout.eventMap[id];
+    if (!point) return;
+    if (!selection) {
+      onSelectEvent(id, point.themeId);
+      if (viewMode === 'star') {
+        setFocusRequest({ x: point.x, y: point.y, nonce: ++focusNonce.current });
+      }
+      return;
+    }
+    returnEvent.current = null;
+    if (selection.kind === 'event' && selection.eventId === id) {
+      workspace.current?.querySelector<HTMLButtonElement>(
+        'button[data-event-id][aria-pressed="true"]',
+      )?.focus({ preventScroll: true });
+    }
+  }, [data, graphState.status, layout, pageEventIds, selection, onSelectEvent, viewMode]);
 
   useEffect(() => {
     if (activePeriodKey && !periods.some((p) => p.key === activePeriodKey)) {
@@ -243,89 +277,79 @@ export function MemoryGraphView({
   const rebuildErr = rebuildError ? rebuildErrorCopy(rebuildError) : null;
 
   return (
-    <section className="mg-workspace" aria-label="记忆星图" data-testid="mg-workspace">
-      <header className="mg-topbar">
-        <div className="mg-topbar__row">
-          <div className="mg-topbar__title-block">
-            <div className="mg-topbar__heading">
-              <h2>记忆星图</h2>
-            </div>
-            {data && !isPurging ? (
-              <p className="mg-topbar__stats" data-testid="mg-stats" role="status">
-                <span>{totalThemes} 个时期主题</span>
-                <span>共 {totalEvents} 件事件</span>
-                <span>
-                  当前页 {data.events.length} 件（独立 {data.unclustered_event_ids.length} 件）
-                </span>
-                {data.generated_at ? <span>更新于 {formatGraphDateTime(data.generated_at)}</span> : null}
-              </p>
-            ) : (
-              <p className="mg-topbar__stats">按时间与主题梳理过往记忆，并关联原始对话依据。</p>
-            )}
-          </div>
-
-          <div className="mg-topbar__actions">
-            <div className="mg-segmented" role="group" aria-label="展示模式">
+    <section ref={workspace} className="mg-workspace" aria-label="记忆星图" data-testid="mg-workspace">
+      <header className="mg-tools">
+        {switcher}
+        <div className="mg-tools__controls">
+          <form
+            className="mg-library-search"
+            data-testid="mg-theme-search-box"
+            role="search"
+            onSubmit={event => {
+              event.preventDefault();
+              const term = themeQuery.trim();
+              if (term) navigate(`/memory?tab=content&q=${encodeURIComponent(term)}`);
+            }}
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+              strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
+              <circle cx="10" cy="10" r="7" /><path d="m15 15 6 6" />
+            </svg>
+            <input
+              type="search" data-testid="mg-theme-search" value={themeQuery}
+              placeholder="找主题或搜索记忆" maxLength={200} aria-label="找主题或搜索记忆"
+              onChange={event => setThemeQuery(event.target.value)}
+            />
+            {themeQuery.trim() && <button type="submit" className="mg-text-link">搜全部记忆</button>}
+          </form>
+          <select
+            className="mg-date-select"
+            aria-label="时间范围"
+            value={customRange ? 'custom' : preset}
+            onChange={event => {
+              const next = event.target.value as TimeRangePreset;
+              setCustomRange(next === 'custom');
+              if (next !== 'custom') onSelectPreset(next);
+            }}
+          >
+            {PRESET_OPTIONS.map(opt => <option key={opt.id} value={opt.id}>{opt.label}</option>)}
+            <option value="custom">自定义时间</option>
+          </select>
+          <button
+            type="button" className="button button--small mg-read-mode"
+            data-testid={viewMode === 'star' ? 'mg-view-list' : 'mg-view-star'}
+            onClick={() => onViewModeChange(viewMode === 'star' ? 'list' : 'star')}
+          >
+            {viewMode === 'star' ? '脉络清单' : '返回星图'}
+          </button>
+          <button
+            type="button" className="icon-button mg-refresh" data-testid="mg-reload"
+            aria-label="刷新星图" title="刷新星图"
+            disabled={graphState.status === 'loading'} onClick={onReload}
+          >
+            <RefreshIcon size={16} />
+          </button>
+          {canRebuild && (
+            <details className="mg-more" onBlur={e => {
+              if (!e.currentTarget.contains(e.relatedTarget)) e.currentTarget.open = false;
+            }} onKeyDown={e => {
+              if (e.key === 'Escape') e.currentTarget.open = false;
+            }}>
+              <summary aria-label="更多星图操作" title="更多星图操作">•••</summary>
               <button
-                type="button"
-                aria-pressed={viewMode === 'star'}
-                data-testid="mg-view-star"
-                onClick={() => onViewModeChange('star')}
+                type="button" className="button" data-testid="mg-rebuild-toggle"
+                aria-expanded={rebuildOpen} disabled={rebuilding}
+                onClick={event => {
+                  event.currentTarget.closest('details')?.removeAttribute('open');
+                  onToggleRebuild();
+                }}
               >
-                星图
+                {rebuilding ? '重建中…' : rebuildOpen ? '收起重建' : '重建星图'}
               </button>
-              <button
-                type="button"
-                aria-pressed={viewMode === 'list'}
-                data-testid="mg-view-list"
-                onClick={() => onViewModeChange('list')}
-              >
-                脉络清单
-              </button>
-            </div>
-
-            {canRebuild ? (
-              <button
-                type="button"
-                className="button button--small"
-                data-testid="mg-rebuild-toggle"
-                aria-expanded={rebuildOpen}
-                disabled={rebuilding}
-                onClick={onToggleRebuild}
-              >
-                {rebuilding ? '重建中…' : '重建星图'}
-              </button>
-            ) : null}
-
-            <button
-              type="button"
-              className="ghost-button"
-              data-testid="mg-reload"
-              aria-label="刷新星图"
-              disabled={graphState.status === 'loading'}
-              onClick={onReload}
-            >
-              <RefreshIcon size={15} /> 刷新
-            </button>
-          </div>
+            </details>
+          )}
         </div>
-
-        <div className="mg-filterbar" aria-label="时间范围筛选">
-          <div className="mg-presets" role="group" aria-label="快捷时间范围">
-            {PRESET_OPTIONS.map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                className={`mg-chip-btn${preset === opt.id ? ' is-active' : ''}`}
-                aria-pressed={preset === opt.id}
-                data-testid={`mg-preset-${opt.id}`}
-                onClick={() => onSelectPreset(opt.id)}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
-
+        {(customRange || preset === 'custom') && (
           <form
             className="mg-range-form"
             aria-label="自定义时间范围"
@@ -365,14 +389,33 @@ export function MemoryGraphView({
                 type="button"
                 className="ghost-button"
                 data-testid="mg-clear-range"
-                onClick={onClearRange}
+                onClick={() => { setCustomRange(false); onClearRange(); }}
               >
                 清除
               </button>
             ) : null}
           </form>
-        </div>
+        )}
       </header>
+
+      {data && !isPurging && (
+        <div className="mg-summary" role="status" data-testid="mg-stats">
+          <span>共 {totalEvents} 件事件</span>
+          {themePhase === 'loading' && <span data-testid="mg-themes-loading">正在加载主题…</span>}
+          {!themesPending && <span>{totalThemes} 个时期主题</span>}
+          {!themesPending && themeQuery.trim() && (
+            <span data-testid="mg-theme-search-count">匹配 {matchedThemes.length} 个主题</span>
+          )}
+          {data.generated_at && <time dateTime={data.generated_at}>更新于 {formatGraphDateTime(data.generated_at)}</time>}
+        </div>
+      )}
+
+      {themePhase === 'failed' && (
+        <div role="status" className="mg-partial" data-testid="mg-themes-failed">
+          暂时无法加载主题，仍可查看已读取的事件。
+          <button type="button" className="ghost-button" onClick={onRetryThemes}>重试主题</button>
+        </div>
+      )}
 
       {canRebuild && rebuildOpen ? (
         <form
@@ -497,7 +540,7 @@ export function MemoryGraphView({
             <span />
           </div>
           <strong>正在读取记忆星图…</strong>
-          <p>正在从服务端获取时期主题与事件星体。</p>
+          <p>正在读取可见事件。</p>
         </div>
       ) : null}
 
@@ -576,7 +619,7 @@ export function MemoryGraphView({
             </p>
             <div className="mg-state-card__actions">
               {hasActiveRangeFilter ? (
-                <button type="button" className="button button--small" onClick={onClearRange}>
+                <button type="button" className="button button--small" onClick={() => { setCustomRange(false); onClearRange(); }}>
                   清除时间筛选
                 </button>
               ) : canRebuild ? (
@@ -601,7 +644,7 @@ export function MemoryGraphView({
           }`}
         >
           <div className="mg-stage-col">
-            {viewMode === 'star' && (periods.length >= 2 || layout.themes.length >= 4) ? (
+            {viewMode === 'star' && periods.length >= 2 ? (
               <div className="mg-nav-strip">
                 {periods.length >= 2 ? (
                   <nav className="mg-period-index" aria-label="时期索引" data-testid="mg-period-index">
@@ -623,24 +666,6 @@ export function MemoryGraphView({
                   </nav>
                 ) : null}
 
-                {layout.themes.length >= 4 ? (
-                  <div className="mg-theme-search" data-testid="mg-theme-search-box">
-                    <input
-                      type="search"
-                      className="mg-theme-search__input"
-                      data-testid="mg-theme-search"
-                      value={themeQuery}
-                      placeholder={`速查 ${layout.themes.length} 个主题…`}
-                      aria-label="速查星图主题"
-                      onChange={(event) => setThemeQuery(event.target.value)}
-                    />
-                    {themeQuery.trim() ? (
-                      <span className="mg-theme-search__meta" data-testid="mg-theme-search-count">
-                        命中 {matchedThemes.length}
-                      </span>
-                    ) : null}
-                  </div>
-                ) : null}
               </div>
             ) : null}
 
@@ -666,6 +691,8 @@ export function MemoryGraphView({
             {viewMode === 'star' ? (
               <MemoryGraphCanvas
                 layout={layout}
+                themesPending={themesPending}
+                onClearSelection={onCloseInspector}
                 plate={plate}
                 onPlateChange={onPlateChange}
                 selectedThemeId={selection?.kind === 'theme' ? selection.themeId : null}
@@ -727,9 +754,9 @@ export function MemoryGraphView({
                 ) : null}
 
                 {unclusteredEvents.length > 0 ? (
-                  <section className="mg-atlas-section" aria-label="独立事件">
+                  <section className="mg-atlas-section" aria-label={themesPending ? '当前事件' : '独立事件'}>
                     <header className="mg-atlas-section__head">
-                      <h3>独立事件</h3>
+                      <h3>{themesPending ? '当前事件' : '独立事件'}</h3>
                       <span>本页 {unclusteredEvents.length} 件</span>
                     </header>
                     <ul className="mg-atlas-cards mg-atlas-cards--events">
@@ -872,7 +899,9 @@ export function MemoryGraphView({
 
           {selection ? (
             <MemoryGraphInspector
-              selection={selection}
+              selection={selection.kind === 'event' && !selection.fromThemeId
+                ? { ...selection, fromThemeId: layout?.eventMap[selection.eventId]?.themeId ?? null }
+                : selection}
               summaryTheme={summaryTheme}
               summaryEvent={summaryEvent}
               pageEventIds={pageEventIds}
@@ -884,6 +913,10 @@ export function MemoryGraphView({
               onRetryTheme={onRetryTheme}
               onRetryEvent={onRetryEvent}
               onReloadGraph={onReload}
+              onFindRecord={onFindRecord && ((memoryId) => {
+                returnEvent.current = selection.kind === 'event' ? selection.eventId : null;
+                onFindRecord(memoryId);
+              })}
               onOpenOriginal={onOpenOriginal}
             />
           ) : null}
@@ -894,28 +927,18 @@ export function MemoryGraphView({
 }
 
 export interface MemoryGraphWorkspaceProps {
+  switcher?: React.ReactNode;
+  onFindRecord?: (memoryId: string) => void;
   user?: UserInfo | null;
   active?: boolean;
 }
 
 export function MemoryGraphWorkspace({
+  switcher,
+  onFindRecord,
   user = null,
   active = true,
 }: MemoryGraphWorkspaceProps): React.ReactElement {
-  const [graphState, setGraphState] = useState<GraphLoadState>(() => {
-    const cached = readFreshMemoryGraphCache(
-      memoryGraphCacheKey({
-        from_at: null,
-        to_at: null,
-        limit: MEMORY_GRAPH_DEFAULT_LIMIT,
-        offset: 0,
-      }),
-    );
-    if (cached) {
-      return { status: 'ok', data: cached, error: null };
-    }
-    return { status: 'loading', data: null, error: null };
-  });
   const [viewMode, setViewMode] = useState<'star' | 'list'>('star');
   const [plate, setPlate] = useState<StarMapPlate>('sky');
 
@@ -948,68 +971,42 @@ export function MemoryGraphWorkspace({
     messageId: string;
   } | null>(null);
 
-  const graphReqSeq = useRef(0);
+  const { graph: graphState, phase, retryThemes, invalidate } = useGraphPage(
+    active, { from_at: appliedFrom, to_at: appliedTo, limit, offset }, reloadNonce,
+  );
   const themeReqSeq = useRef(0);
   const eventReqSeq = useRef(0);
   const themeAbortRef = useRef<AbortController | null>(null);
   const eventAbortRef = useRef<AbortController | null>(null);
 
-  const canRebuild = !user || user.role === 'owner';
+  const canRebuild = user?.role === 'owner';
   const maxSourcesValidation = validateMaxSources(maxSourcesInput);
   const maxSourcesError = maxSourcesValidation.ok ? null : maxSourcesValidation.message;
 
+  const clearDetails = useCallback(() => {
+    ++themeReqSeq.current;
+    ++eventReqSeq.current;
+    themeAbortRef.current?.abort();
+    eventAbortRef.current?.abort();
+    setOriginalTarget(null);
+    setThemeDetail(IDLE_THEME_DETAIL);
+    setEventDetail(IDLE_EVENT_DETAIL);
+    setSelection(null);
+  }, []);
+
   useEffect(() => {
-    if (!active) return undefined;
-    const seq = ++graphReqSeq.current;
-    const controller = new AbortController();
-    const cacheKey = memoryGraphCacheKey({
-      from_at: appliedFrom,
-      to_at: appliedTo,
-      limit,
-      offset,
-    });
-    const cached = readFreshMemoryGraphCache(cacheKey);
-    if (cached) {
-      // Keep status 'ok' during silent SWR revalidation to avoid dimming/disabling flicker.
-      setGraphState({ status: 'ok', data: cached, error: null });
-    } else {
-      // Keep prior data visible while fetching uncached filter/page changes.
-      setGraphState((prev) => ({ status: 'loading', data: prev.data, error: null }));
+    if (!graphState.data || graphState.data.state === 'purging') {
+      clearDetails();
+      setHydratedThemes({});
     }
+  }, [graphState.data?.events, clearDetails]);
 
-    api
-      .memoryGraph(
-        {
-          from_at: appliedFrom,
-          to_at: appliedTo,
-          limit,
-          offset,
-        },
-        controller.signal,
-      )
-      .then((response) => {
-        if (seq !== graphReqSeq.current) return;
-        writeMemoryGraphCache(cacheKey, response);
-        setGraphState({ status: 'ok', data: response, error: null });
-      })
-      .catch((cause) => {
-        if (cause instanceof DOMException && cause.name === 'AbortError') return;
-        if (seq !== graphReqSeq.current) return;
-        setGraphState((prev) => ({ status: 'error', data: prev.data, error: explainError(cause) }));
-      });
-
-    return () => {
-      controller.abort();
-    };
-  }, [active, appliedFrom, appliedTo, limit, offset, reloadNonce]);
-
-  useEffect(
-    () => () => {
-      themeAbortRef.current?.abort();
-      eventAbortRef.current?.abort();
-    },
-    [],
-  );
+  // New page nodes can request fresh detail during layout. Cleanup tied to
+  // the previous page's events would cancel that new request after paint.
+  useEffect(() => () => {
+    themeAbortRef.current?.abort();
+    eventAbortRef.current?.abort();
+  }, []);
 
   const fetchThemeDetail = useCallback((themeId: string) => {
     themeAbortRef.current?.abort();
@@ -1019,18 +1016,22 @@ export function MemoryGraphWorkspace({
     setThemeDetail({ status: 'loading', data: null, error: null });
 
     api
-      .memoryGraphTheme(themeId, controller.signal)
+      .memoryGraphTheme(themeId, controller.signal, { from_at: appliedFrom, to_at: appliedTo })
       .then((detail) => {
-        if (seq !== themeReqSeq.current) return;
+        if (controller.signal.aborted || seq !== themeReqSeq.current) return;
         setThemeDetail({ status: 'ok', data: detail, error: null });
         setHydratedThemes((prev) => ({ ...prev, [detail.id]: detail }));
       })
       .catch((cause) => {
         if (cause instanceof DOMException && cause.name === 'AbortError') return;
-        if (seq !== themeReqSeq.current) return;
+        if (controller.signal.aborted || seq !== themeReqSeq.current) return;
+        if (accessLost(cause)) {
+          invalidate(cause);
+          return;
+        }
         setThemeDetail({ status: 'error', data: null, error: explainError(cause) });
       });
-  }, []);
+  }, [invalidate, appliedFrom, appliedTo]);
 
   const fetchEventDetail = useCallback((eventId: string) => {
     eventAbortRef.current?.abort();
@@ -1042,18 +1043,23 @@ export function MemoryGraphWorkspace({
     api
       .memoryGraphEvent(eventId, controller.signal)
       .then((detail) => {
-        if (seq !== eventReqSeq.current) return;
+        if (controller.signal.aborted || seq !== eventReqSeq.current) return;
         setEventDetail({ status: 'ok', data: detail, error: null });
       })
       .catch((cause) => {
         if (cause instanceof DOMException && cause.name === 'AbortError') return;
-        if (seq !== eventReqSeq.current) return;
+        if (controller.signal.aborted || seq !== eventReqSeq.current) return;
+        if (accessLost(cause)) {
+          invalidate(cause);
+          return;
+        }
         setEventDetail({ status: 'error', data: null, error: explainError(cause) });
       });
-  }, []);
+  }, [invalidate]);
 
   const handleSelectTheme = useCallback(
     (themeId: string) => {
+      eventAbortRef.current?.abort();
       setSelection({ kind: 'theme', themeId });
       fetchThemeDetail(themeId);
     },
@@ -1062,30 +1068,16 @@ export function MemoryGraphWorkspace({
 
   const handleSelectEvent = useCallback(
     (eventId: string, fromThemeId: string | null) => {
+      themeAbortRef.current?.abort();
       setSelection({ kind: 'event', eventId, fromThemeId });
       fetchEventDetail(eventId);
     },
     [fetchEventDetail],
   );
 
-  const handleCloseInspector = useCallback(() => {
-    themeAbortRef.current?.abort();
-    eventAbortRef.current?.abort();
-    setSelection(null);
-    setThemeDetail(IDLE_THEME_DETAIL);
-    setEventDetail(IDLE_EVENT_DETAIL);
-  }, []);
-
   const handleReload = useCallback(() => {
-    clearMemoryGraphCache();
-    setHydratedThemes({});
     setReloadNonce((n) => n + 1);
-    if (selection?.kind === 'theme') {
-      fetchThemeDetail(selection.themeId);
-    } else if (selection?.kind === 'event') {
-      fetchEventDetail(selection.eventId);
-    }
-  }, [fetchEventDetail, fetchThemeDetail, selection]);
+  }, []);
 
   const handleSelectPreset = useCallback((next: Exclude<TimeRangePreset, 'custom'>) => {
     setPreset(next);
@@ -1143,7 +1135,6 @@ export function MemoryGraphWorkspace({
     setRebuildError(null);
     try {
       const result = await api.rebuildMemoryGraph({ max_sources: validated.value });
-      clearMemoryGraphCache();
       setRebuildResult(result);
       setRebuildOpen(false);
       setOffset(0);
@@ -1163,6 +1154,10 @@ export function MemoryGraphWorkspace({
     <>
       <MemoryGraphView
         graphState={graphState}
+        switcher={switcher}
+        onFindRecord={onFindRecord}
+        themePhase={phase}
+        onRetryThemes={retryThemes}
         viewMode={viewMode}
         onViewModeChange={setViewMode}
         plate={plate}
@@ -1210,7 +1205,7 @@ export function MemoryGraphWorkspace({
         eventDetail={eventDetail}
         onSelectTheme={handleSelectTheme}
         onSelectEvent={handleSelectEvent}
-        onCloseInspector={handleCloseInspector}
+        onCloseInspector={clearDetails}
         onRetryTheme={fetchThemeDetail}
         onRetryEvent={fetchEventDetail}
         onOpenOriginal={(source, sessionId, messageId) =>
@@ -1218,7 +1213,7 @@ export function MemoryGraphWorkspace({
         }
       />
 
-      {originalTarget ? (
+      {active && originalTarget && graphState.data?.state === 'ready' ? (
         <OriginalDialogueModal
           source={originalTarget.source}
           sessionId={originalTarget.sessionId}
