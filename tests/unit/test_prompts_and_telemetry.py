@@ -281,3 +281,30 @@ def test_telemetry_route_returns_summary_and_recent_with_limit(tmp_path: Path) -
     # limit 边界校验
     assert client.get("/v1/telemetry/turns?limit=0").status_code == 422
     assert client.get("/v1/telemetry/turns?limit=201").status_code == 422
+
+
+def test_turn_metrics_keep_unknowns_out_of_means_and_attach_only_matching_receipts(tmp_path):
+    import json
+
+    path = tmp_path / TURN_TELEMETRY_FILENAME
+    store = TurnTelemetryStore(path)
+    path.write_text(json.dumps({"records": [{"turn_id": "legacy", "recall_ms": 0, "delivery_ms": 0}]}))
+    store.record(turn_id="a", recall_ms=0, compile_ms=10, total_ms=11, attempt=1)
+    store.record(turn_id="a", recall_ms=6, compile_ms=9, total_ms=12, attempt=2)
+    store.record(turn_id="skipped", recall_status="skipped")
+    assert store.get("legacy")["recall_ms"] is None
+    assert store.get("a", attempt=1)["recall_ms"] == 0
+    assert store.get("skipped")["recall_ms"] is None
+    assert store.summarize()["avg_recall_ms"] == 3
+    assert store.summarize()["avg_llm_ms"] is None
+    values = dict(
+        turn_id="a", delivery_status="partial", delivery_ms=7,
+        first_delivery_ms=13, last_delivery_ms=13, total_ms=18, parts_sent=1, parts_total=2,
+    )
+    assert not store.record_delivery(**values, attempt=3)
+    assert store.record_delivery(**values, attempt=1)
+    assert store.get("a")["delivery_ms"] is None
+    assert store.get("a", attempt=1)["delivery_ms"] == 7
+    assert store.get("a", attempt=1)["total_ms"] == 18
+    assert store.get("legacy")["delivery_ms"] is None
+    assert len(store.list_recent()) == 4

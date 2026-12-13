@@ -1078,6 +1078,18 @@ class TurnCoordinator:
         dialogue_media: Callable[[], Awaitable[list[ChatMessageIn]]] | None = None,
     ) -> None:
         started_at = time.monotonic()
+        compile_ms: float | None = None
+        first_delta_ms: float | None = None
+        floor_wait_ms: float | None = None
+
+        async def wait_for_floor() -> bool:
+            nonlocal floor_wait_ms
+            before = time.monotonic()
+            try:
+                return await self._wait_for_floor(window_id=window_id, turn_id=turn_id, token=token)
+            finally:
+                floor_wait_ms = (floor_wait_ms or 0.0) + (time.monotonic() - before) * 1000
+
         settings = self._settings
         compiled: CompiledContext | None = None
         channel = ""
@@ -1114,6 +1126,7 @@ class TurnCoordinator:
             # 发言权：只在真正要产出文本时占用。
             # 被别的窗口占着时不阻塞——继续生成候选，只是不对外"说"。
             if self._speak_lease is not None or self._arbiter is not None:
+                floor_started = time.monotonic()
                 if self._speak_lease is not None:
                     acquired: LeaseResult | AcquireResult = await self._speak_lease.acquire(  # type: ignore[attr-defined]
                         actor_id=self._actor_id, window_id=window_id, turn_id=turn_id
@@ -1122,6 +1135,7 @@ class TurnCoordinator:
                     acquired = self._arbiter.acquire(  # type: ignore[union-attr]
                         window_id=window_id, turn_id=turn_id
                     )
+                floor_wait_ms = (time.monotonic() - floor_started) * 1000
                 held_by_me = acquired.acquired
                 floor.held = held_by_me
                 if not acquired.acquired:
@@ -1295,6 +1309,7 @@ class TurnCoordinator:
                             voice_prompt += "当前语境适合考虑一句简短语音，仍请按对方意愿和回复内容自行选择。"
                     except (OSError, ValueError, KeyError) as exc:
                         logger.debug("语音情境不可用 type=%s", type(exc).__name__)
+                compile_started = time.monotonic()
                 compiled = await ContextCompiler(
                     session,
                     actor_id=self._actor_id,
@@ -1346,6 +1361,7 @@ class TurnCoordinator:
                     ),
                     recall_connector=recall_connector,
                 )
+                compile_ms = (time.monotonic() - compile_started) * 1000
                 messages = list(compiled.messages)
                 # 上下文里每条入站消息都带了 `[msg_id:…]`（见
                 # `ContextCompiler`）。这里取出"她这轮真的看见过哪些 id"，
@@ -1542,7 +1558,7 @@ class TurnCoordinator:
                     or (preference and single_preference_answer(lookup, user_text))
                 ):
                     if not held_by_me:
-                        held_by_me = await self._wait_for_floor(window_id=window_id, turn_id=turn_id, token=token)
+                        held_by_me = await wait_for_floor()
                         floor.held = held_by_me
                     if held_by_me and not token.stopped:
                         current = await AudienceSnapshot.freeze(
@@ -1733,9 +1749,7 @@ class TurnCoordinator:
                         result = None
                         if choice and not cancelled():
                             if not held_by_me:
-                                held_by_me = floor.held = await self._wait_for_floor(
-                                    window_id=window_id, turn_id=turn_id, token=token,
-                                )
+                                held_by_me = floor.held = await wait_for_floor()
                             may_recall = held_by_me and not cancelled()
                             if may_recall and self._speak_lease is not None:
                                 may_recall = await self._speak_lease.extend(  # type: ignore[attr-defined]
@@ -1998,9 +2012,7 @@ class TurnCoordinator:
                         if self._arbiter is None and self._speak_lease is None:
                             held_by_me = True
                             floor.held = True
-                        elif await self._wait_for_floor(
-                            window_id=window_id, turn_id=turn_id, token=token
-                        ):
+                        elif await wait_for_floor():
                             held_by_me = True
                             floor.held = True
                             await queue.put(
@@ -2049,6 +2061,7 @@ class TurnCoordinator:
                     return visible
 
                 async def _emit_batch(visible: str) -> None:
+                    nonlocal first_delta_ms
                     nonlocal held_by_me, floor_settled, lease_lost
                     if not held_by_me or token.stopped:
                         return
@@ -2105,6 +2118,8 @@ class TurnCoordinator:
                     if not visible:
                         # 这一段全是标记（或半个标记）：不要往前端推空片段
                         return
+                    if first_delta_ms is None:
+                        first_delta_ms = (time.monotonic() - started_at) * 1000
                     await queue.put(
                         TurnStreamEvent(
                             event="delta",
@@ -2529,31 +2544,7 @@ class TurnCoordinator:
                 )
             )
         finally:
-            try:
-                from ling.config import get_settings
-
-                meta = compiled.meta if compiled is not None else {}
-                # 分开统计两次调用。行为决策的首帧不代表对方看到了回复。
-                outcomes = behavior_state.outcomes + stream_state.outcomes
-                usage = [item.usage for item in outcomes if item.usage is not None]
-                target = outcomes[-1].target if outcomes else None
-                TurnTelemetryStore((settings or get_settings()).data_dir / TURN_TELEMETRY_FILENAME).record(
-                    turn_id=turn_id,
-                    channel=channel,
-                    model_id=target.model_id if target is not None else "",
-                    total_ms=(time.monotonic() - started_at) * 1000,
-                    llm_ms=sum(item.latency_ms for item in outcomes),
-                    ttft_ms=next((item.ttft_ms for item in stream_state.outcomes if item.ttft_ms), 0.0),
-                    prompt_tokens=sum(item.prompt_tokens or 0 for item in usage),
-                    completion_tokens=sum(item.completion_tokens or 0 for item in usage),
-                    cached_tokens=sum(item.cached_tokens or 0 for item in usage),
-                    memory_hits=len(compiled.memory_ids) if compiled is not None else 0,
-                    static_prefix_hash=str(meta.get("static_prefix_hash") or ""),
-                    light_turn=meta.get("light_turn") is True,
-                    budget_overruns=bool(meta.get("budget_overruns")),
-                )
-            except Exception as exc:  # noqa: BLE001 - 遥测写入失败不影响对话收尾
-                logger.debug("轮次遥测写入失败 turn=%s type=%s", turn_id, type(exc).__name__)
+            total_ms = (time.monotonic() - started_at) * 1000
             # 收尾：**持有与否都要回收**。
             #
             # - 持有 → `release()`：它释放租约并提升队首。返回 False 说明
@@ -2610,6 +2601,54 @@ class TurnCoordinator:
             # 新旧两个 attempt 同时在跑，清掉旧 attempt 的行会让旧轮次
             # 永远停不下来（那正是方案 3 的坑）。
             await self._clear_stop_marker(turn_id, attempt)
+            try:
+                from ling.config import get_settings
+
+                meta = compiled.meta if compiled is not None else {}
+                # 分开统计两次调用。行为决策的首帧不代表对方看到了回复。
+                outcomes = behavior_state.outcomes + stream_state.outcomes
+                usage = [item.usage for item in outcomes if item.usage is not None]
+                target = outcomes[-1].target if outcomes else None
+                store = TurnTelemetryStore((settings or get_settings()).data_dir / TURN_TELEMETRY_FILENAME)
+                recall_ms = meta.get("recall_ms")
+                recall_status = (
+                    "skipped" if meta.get("memory_recall_skipped") else
+                    "timeout" if meta.get("recall_budget_tripped") else
+                    "failed" if meta.get("recall_error") else
+                    "ok" if recall_ms is not None else "unknown"
+                )
+                measured = [item for item in outcomes if item.provider_wait_ms is not None]
+                accounting = [item.accounting_ms for item in measured if item.accounting_ms is not None]
+                await asyncio.to_thread(
+                    store.record,
+                    turn_id=turn_id,
+                    channel=channel,
+                    model_id=target.model_id if target is not None else "",
+                    attempt=attempt,
+                    total_ms=total_ms,
+                    compile_ms=compile_ms,
+                    recall_ms=float(recall_ms) if isinstance(recall_ms, (int, float)) else None,
+                    recall_status=recall_status,
+                    floor_wait_ms=floor_wait_ms,
+                    first_delta_ms=first_delta_ms,
+                    llm_ms=sum(item.provider_wait_ms or 0 for item in measured) if measured else None,
+                    consumer_ms=sum(item.consumer_ms for item in measured) if measured else None,
+                    accounting_ms=sum(accounting) if accounting else None,
+                    ttft_ms=next((
+                        item.ttft_ms for item in stream_state.outcomes
+                        if item.delivered_any and item.provider_wait_ms is not None
+                    ), None),
+                    delivery_status="not_applicable" if channel == "web" else "unknown",
+                    prompt_tokens=sum(item.prompt_tokens or 0 for item in usage),
+                    completion_tokens=sum(item.completion_tokens or 0 for item in usage),
+                    cached_tokens=sum(item.cached_tokens or 0 for item in usage),
+                    memory_hits=len(compiled.memory_ids) if compiled is not None else 0,
+                    static_prefix_hash=str(meta.get("static_prefix_hash") or ""),
+                    light_turn=meta.get("light_turn") is True,
+                    budget_overruns=bool(meta.get("budget_overruns")),
+                )
+            except Exception as exc:  # noqa: BLE001 - 遥测写入失败不影响对话收尾
+                logger.debug("轮次遥测写入失败 turn=%s type=%s", turn_id, type(exc).__name__)
             await queue.put(None)
 
     async def _capture_prompt_snapshot(

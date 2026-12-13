@@ -7,8 +7,9 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -27,6 +28,17 @@ def compute_cache_hit_ratio(*, prompt_tokens: int, cached_tokens: int) -> float:
     return round(safe_cached / prompt_tokens, 4)
 
 
+def _ms(value: float | None) -> float | None:
+    if value is None or not math.isfinite(float(value)):
+        return None
+    return round(max(0.0, float(value)), 2)
+
+
+def _mean(values: list[float | None]) -> float | None:
+    measured = [v for v in values if v is not None]
+    return round(sum(measured) / len(measured), 2) if measured else None
+
+
 @dataclass(frozen=True)
 class TurnTelemetryRecord:
     """单轮对话的全链路耗时与 Token/缓存观测记录。"""
@@ -34,11 +46,11 @@ class TurnTelemetryRecord:
     turn_id: str
     channel: str
     model_id: str
-    recall_ms: float
-    compile_ms: float
-    llm_ms: float
-    delivery_ms: float
-    total_ms: float
+    recall_ms: float | None
+    compile_ms: float | None
+    llm_ms: float | None
+    delivery_ms: float | None
+    total_ms: float | None
     prompt_tokens: int
     completion_tokens: int
     cached_tokens: int
@@ -47,12 +59,25 @@ class TurnTelemetryRecord:
     proactive_blocked_reason: str | None = None
     created_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
     static_prefix_hash: str = ""
-    ttft_ms: float = 0.0
+    ttft_ms: float | None = None
     light_turn: bool = False
     budget_overruns: bool = False
 
+    timing_version: int = 2
+    attempt: int = 1
+    floor_wait_ms: float | None = None
+    first_delivery_ms: float | None = None
+    last_delivery_ms: float | None = None
+    first_delta_ms: float | None = None
+    consumer_ms: float | None = None
+    accounting_ms: float | None = None
+    recall_status: str = "unknown"
+    delivery_status: str = "unknown"
+    parts_sent: int | None = None
+    parts_total: int | None = None
+
     @property
-    def total_latency_ms(self) -> float:
+    def total_latency_ms(self) -> float | None:
         return self.total_ms
 
     def to_dict(self) -> dict[str, Any]:
@@ -72,15 +97,35 @@ class TurnTelemetryRecord:
         else:
             cache_hit_ratio = round(max(0.0, min(1.0, float(raw_ratio))), 4)
         blocked = data.get("proactive_blocked_reason")
+        version = int(data.get("timing_version", 1))
+
+        def timing(name: str) -> float | None:
+            value = _ms(data.get(name))
+            # Legacy records filled missing measurements with zero. A zero
+            # from the versioned writer, by contrast, is a real measurement.
+            return None if version < 2 and value == 0 else value
+
         return cls(
             turn_id=str(data.get("turn_id", "")),
             channel=str(data.get("channel", "")),
             model_id=str(data.get("model_id", "")),
-            recall_ms=round(max(0.0, float(data.get("recall_ms", 0.0) or 0.0)), 2),
-            compile_ms=round(max(0.0, float(data.get("compile_ms", 0.0) or 0.0)), 2),
-            llm_ms=round(max(0.0, float(data.get("llm_ms", 0.0) or 0.0)), 2),
-            delivery_ms=round(max(0.0, float(data.get("delivery_ms", 0.0) or 0.0)), 2),
-            total_ms=round(max(0.0, float(data.get("total_ms", data.get("total_latency_ms", 0.0)) or 0.0)), 2),
+            recall_ms=timing("recall_ms"),
+            compile_ms=timing("compile_ms"),
+            llm_ms=timing("llm_ms"),
+            delivery_ms=timing("delivery_ms"),
+            total_ms=_ms(data.get("total_ms", data.get("total_latency_ms"))),
+            timing_version=version,
+            attempt=int(data.get("attempt", 1)),
+            floor_wait_ms=timing("floor_wait_ms"),
+            first_delivery_ms=timing("first_delivery_ms"),
+            last_delivery_ms=timing("last_delivery_ms"),
+            first_delta_ms=timing("first_delta_ms"),
+            consumer_ms=timing("consumer_ms"),
+            accounting_ms=timing("accounting_ms"),
+            recall_status=str(data.get("recall_status", "unknown")),
+            delivery_status=str(data.get("delivery_status", "unknown")),
+            parts_sent=data.get("parts_sent"),
+            parts_total=data.get("parts_total"),
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             cached_tokens=cached_tokens,
@@ -89,7 +134,7 @@ class TurnTelemetryRecord:
             proactive_blocked_reason=str(blocked) if blocked is not None else None,
             created_at=str(data.get("created_at") or datetime.now(UTC).isoformat()),
             static_prefix_hash=str(data.get("static_prefix_hash") or ""),
-            ttft_ms=round(max(0.0, float(data.get("ttft_ms", 0.0) or 0.0)), 2),
+            ttft_ms=timing("ttft_ms"),
             light_turn=data.get("light_turn") is True,
             budget_overruns=data.get("budget_overruns") is True,
         )
@@ -141,10 +186,10 @@ class TurnTelemetryStore:
         turn_id: str,
         channel: str = "",
         model_id: str = "",
-        recall_ms: float = 0.0,
-        compile_ms: float = 0.0,
-        llm_ms: float = 0.0,
-        delivery_ms: float = 0.0,
+        recall_ms: float | None = None,
+        compile_ms: float | None = None,
+        llm_ms: float | None = None,
+        delivery_ms: float | None = None,
         total_ms: float | None = None,
         prompt_tokens: int = 0,
         completion_tokens: int = 0,
@@ -153,19 +198,23 @@ class TurnTelemetryStore:
         proactive_blocked_reason: str | None = None,
         created_at: str | None = None,
         static_prefix_hash: str = "",
-        ttft_ms: float = 0.0,
+        ttft_ms: float | None = None,
         light_turn: bool = False,
         budget_overruns: bool = False,
+        attempt: int = 1,
+        floor_wait_ms: float | None = None,
+        first_delta_ms: float | None = None,
+        consumer_ms: float | None = None,
+        accounting_ms: float | None = None,
+        recall_status: str = "unknown",
+        delivery_status: str = "unknown",
     ) -> TurnTelemetryRecord:
-        safe_recall = round(max(0.0, float(recall_ms)), 2)
-        safe_compile = round(max(0.0, float(compile_ms)), 2)
-        safe_llm = round(max(0.0, float(llm_ms)), 2)
-        safe_delivery = round(max(0.0, float(delivery_ms)), 2)
-        safe_total = (
-            round(safe_recall + safe_compile + safe_llm + safe_delivery, 2)
-            if total_ms is None
-            else round(max(0.0, float(total_ms)), 2)
-        )
+        # Direct callers historically passed four non-overlapping durations.
+        # The coordinator always supplies the measured, inclusive wall time.
+        if total_ms is None and all(
+            value is not None for value in (recall_ms, compile_ms, llm_ms, delivery_ms)
+        ):
+            total_ms = sum(v or 0 for v in (recall_ms, compile_ms, llm_ms, delivery_ms))
         safe_prompt = max(0, int(prompt_tokens))
         safe_completion = max(0, int(completion_tokens))
         safe_cached = max(0, int(cached_tokens))
@@ -179,11 +228,11 @@ class TurnTelemetryStore:
             turn_id=str(turn_id),
             channel=str(channel),
             model_id=str(model_id),
-            recall_ms=safe_recall,
-            compile_ms=safe_compile,
-            llm_ms=safe_llm,
-            delivery_ms=safe_delivery,
-            total_ms=safe_total,
+            recall_ms=_ms(recall_ms),
+            compile_ms=_ms(compile_ms),
+            llm_ms=_ms(llm_ms),
+            delivery_ms=_ms(delivery_ms),
+            total_ms=_ms(total_ms),
             prompt_tokens=safe_prompt,
             completion_tokens=safe_completion,
             cached_tokens=safe_cached,
@@ -192,7 +241,14 @@ class TurnTelemetryStore:
             proactive_blocked_reason=proactive_blocked_reason,
             created_at=created_at or datetime.now(UTC).isoformat(),
             static_prefix_hash=static_prefix_hash,
-            ttft_ms=round(max(0.0, float(ttft_ms)), 2),
+            ttft_ms=_ms(ttft_ms),
+            attempt=attempt,
+            floor_wait_ms=_ms(floor_wait_ms),
+            first_delta_ms=_ms(first_delta_ms),
+            consumer_ms=_ms(consumer_ms),
+            accounting_ms=_ms(accounting_ms),
+            recall_status=recall_status,
+            delivery_status=delivery_status,
             light_turn=light_turn,
             budget_overruns=budget_overruns,
         )
@@ -202,6 +258,33 @@ class TurnTelemetryStore:
             records.append(entry)
             self._write_atomic(records[-self.max_entries :])
         return entry
+
+    def get(self, turn_id: str, *, attempt: int | None = None) -> dict[str, Any] | None:
+        for record in reversed(self._read_records()):
+            if record.turn_id == turn_id and (attempt is None or record.attempt == attempt):
+                return record.to_dict()
+        return None
+
+    def record_delivery(
+        self, *, turn_id: str, attempt: int, delivery_status: str, delivery_ms: float,
+        first_delivery_ms: float | None, last_delivery_ms: float | None, total_ms: float,
+        parts_sent: int, parts_total: int,
+    ) -> bool:
+        """Attach channel acknowledgements only to this generation attempt."""
+        with lock_json(self.path):
+            records = self._read_records()
+            for index in reversed(range(len(records))):
+                record = records[index]
+                if (record.turn_id, record.attempt) != (turn_id, attempt):
+                    continue
+                records[index] = replace(
+                    record, delivery_status=delivery_status, delivery_ms=_ms(delivery_ms),
+                    first_delivery_ms=_ms(first_delivery_ms), last_delivery_ms=_ms(last_delivery_ms),
+                    total_ms=_ms(total_ms), parts_sent=parts_sent, parts_total=parts_total,
+                )
+                self._write_atomic(records)
+                return True
+        return False
 
     def list_recent(self, limit: int = 30) -> list[dict[str, Any]]:
         if limit <= 0:
@@ -234,9 +317,9 @@ class TurnTelemetryStore:
         )
         return {
             "total_turns": total_turns,
-            "avg_total_ms": round(sum(r.total_ms for r in records) / total_turns, 2),
-            "avg_recall_ms": round(sum(r.recall_ms for r in records) / total_turns, 2),
-            "avg_llm_ms": round(sum(r.llm_ms for r in records) / total_turns, 2),
+            "avg_total_ms": _mean([r.total_ms for r in records]),
+            "avg_recall_ms": _mean([r.recall_ms for r in records]),
+            "avg_llm_ms": _mean([r.llm_ms for r in records]),
             "total_prompt_tokens": total_prompt,
             "total_completion_tokens": total_completion,
             "total_cached_tokens": total_cached,

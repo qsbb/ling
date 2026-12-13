@@ -622,7 +622,7 @@ async def test_p4_failed_model_turn_still_records_exactly_once_with_zero_usage(t
     assert record["turn_id"] == "turn-error"
     assert record["light_turn"] is True
     assert record["static_prefix_hash"] == _prefix_hash(provider.requests[0].messages[0].content)
-    assert (record["prompt_tokens"], record["cached_tokens"], record["ttft_ms"]) == (0, 0, 0)
+    assert (record["prompt_tokens"], record["cached_tokens"], record["ttft_ms"]) == (0, 0, None)
 
 
 async def test_p4_telemetry_disk_error_cannot_break_turn_reply(tmp_path, run_turn, monkeypatch):
@@ -700,3 +700,61 @@ async def test_pending_delta_renews_before_next_model_frame_and_loss_suppresses_
     assert [event.data["text"] for event in events if event.event == "delta"] == ["已确认"]
     assert not finalized.await_args.kwargs["floor_held"]
     assert lease.extend.await_count == 2
+
+
+async def test_stream_wait_excludes_lease_consumer_and_quota_time(tmp_path, run_turn, monkeypatch):
+    from ling.models import router as router_module
+
+    tick = 0.0
+
+    class MeteredStream(StreamFixture):
+        async def stream(self, request):
+            nonlocal tick
+            tick += 0.010
+            yield ModelChunk(delta="正文")
+            tick += 0.015
+            yield ModelChunk(done=True, finish_reason="stop")
+
+    async def renew(**kwargs):
+        nonlocal tick
+        tick += 0.300
+        return True
+
+    async def account(*args):
+        nonlocal tick
+        tick += 0.400
+
+    monkeypatch.setattr(router_module, "time", SimpleNamespace(monotonic=lambda: tick))
+    monkeypatch.setattr(ModelRouter, "_record_usage", account)
+    lease = SimpleNamespace(
+        acquire=AsyncMock(return_value=SimpleNamespace(acquired=True)),
+        extend=renew, release=AsyncMock(return_value=True),
+    )
+    await run_turn(MeteredStream(), turn_id="metered", lease=lease)
+    assert tick == pytest.approx(0.725)
+    (record,) = TurnTelemetryStore(tmp_path / TURN_TELEMETRY_FILENAME).list_recent()
+    assert record["llm_ms"] == 25
+    assert record["consumer_ms"] == 300
+    assert record["accounting_ms"] == 400
+    assert record["ttft_ms"] == 10
+    assert record["first_delta_ms"] is not None
+    assert record["floor_wait_ms"] is not None
+    assert record["compile_ms"] is not None
+
+
+@pytest.mark.parametrize("state", ["ok", "timeout", "skipped"])
+async def test_turn_measures_recall_inside_compile(tmp_path, run_turn, monkeypatch, state):
+    if state == "timeout":
+        async def trip(coro, *, timeout_seconds):
+            coro.close()
+            return None, True
+
+        monkeypatch.setattr(context_module, "with_recall_budget_breaker", trip)
+    await run_turn(StreamFixture(), turn_id=state, user_text="嗯" if state == "skipped" else QUERY)
+    (record,) = TurnTelemetryStore(tmp_path / TURN_TELEMETRY_FILENAME).list_recent()
+    assert record["recall_status"] == state
+    assert record["delivery_ms"] is None
+    if state == "skipped":
+        assert record["recall_ms"] is None
+    else:
+        assert 0 <= record["recall_ms"] <= record["compile_ms"] <= record["total_ms"]

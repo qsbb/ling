@@ -17,6 +17,7 @@ import logging
 import math
 import os
 import re
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -2227,6 +2228,7 @@ class ContextCompiler:
                         return await retrieve(recall_session, memory)
                 return await retrieve(self._session, self._memory)
 
+            recall_started = time.monotonic()
             recall_task = asyncio.create_task(automatic_recall())
 
             async def wait_for_recall() -> tuple[RecallResult, dict[str, datetime], dict[str, list[str]]]:
@@ -2245,6 +2247,7 @@ class ContextCompiler:
                 compiled_meta["recall_error"] = type(exc).__name__
                 retrieved, tripped = None, False
             finally:
+                compiled_meta["recall_ms"] = (time.monotonic() - recall_started) * 1000
                 if not recall_task.done():
                     recall_task.cancel()
             recall = RecallResult()

@@ -93,6 +93,11 @@ class StreamOutcome:
     usage: Usage | None = None
     ttft_ms: float = 0.0
     latency_ms: float = 0.0
+    # Provider iteration includes network/buffering, not downstream lease
+    # checks, processing of the current chunk or accounting on stream exhaustion.
+    provider_wait_ms: float | None = None
+    consumer_ms: float = 0.0
+    accounting_ms: float | None = None
 
     @property
     def no_output_reason(self) -> Literal["output_limit", "empty", "missing_finish"] | None:
@@ -405,10 +410,13 @@ class ModelRouter:
             tool_tokens = 0
             started = time.monotonic()
             try:
+                waiting_since = started
                 async for chunk in self._compatible_stream(provider, request):
+                    received = time.monotonic()
+                    outcome.provider_wait_ms = (outcome.provider_wait_ms or 0.0) + (received - waiting_since) * 1000
                     if chunk.delta:
                         if not outcome.delivered_any:
-                            outcome.ttft_ms = (time.monotonic() - started) * 1000
+                            outcome.ttft_ms = outcome.provider_wait_ms
                         outcome.text += chunk.delta
                         outcome.delivered_any = True
                     if _has_tool_payload(chunk):
@@ -419,7 +427,12 @@ class ModelRouter:
                         tool_tokens += estimate_tokens_for((), call.name + call.arguments)
                     if chunk.done:
                         outcome.finish_reason = chunk.finish_reason
-                    yield chunk, outcome
+                    try:
+                        yield chunk, outcome
+                    finally:
+                        waiting_since = time.monotonic()
+                        outcome.consumer_ms += (waiting_since - received) * 1000
+                outcome.provider_wait_ms = (outcome.provider_wait_ms or 0.0) + (time.monotonic() - waiting_since) * 1000
                 no_output = outcome.no_output_reason
                 if no_output is not None:
                     # Only the code and configured limit: do not log prompts,
@@ -433,9 +446,11 @@ class ModelRouter:
                         request.max_tokens,
                     )
                 health.consecutive_failures = 0
-                health.last_latency_ms = int((time.monotonic() - started) * 1000)
+                health.last_latency_ms = int(outcome.provider_wait_ms)
                 health.last_error = None
+                accounting_started = time.monotonic()
                 await self._record_usage(target, provider, messages, outcome, tool_tokens)
+                outcome.accounting_ms = (time.monotonic() - accounting_started) * 1000
                 return
             except asyncio.CancelledError:
                 # 用户主动停止：不算 provider 故障
