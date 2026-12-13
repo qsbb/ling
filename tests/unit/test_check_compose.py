@@ -1325,3 +1325,13 @@ def test_main_does_not_consume_sys_argv(
     monkeypatch.setattr(sys, "argv", ["check_compose.py", "--check-override-pair", "nope.yaml"])
 
     assert module.main() == 0
+
+
+@pytest.mark.parametrize("template", ["compose.yaml", "compose.image.yaml"])
+def test_bound_group_intake_and_search_settings_reach_api_and_worker(template: str) -> None:
+    """Both deployments must forward explicit choices without enabling a bound account by default."""
+    services = yaml.safe_load((REPO_ROOT / "deploy" / template).read_text())["services"]
+    for service in ("api", "worker"):
+        env = services[service]["environment"]
+        for key in ("LING_ONEBOT_RECOVERY_INSTANCES", "LING_BRAVE_SEARCH_API_KEY"):
+            assert env.get(key) == "${" + key + ":-}", (service, key)
