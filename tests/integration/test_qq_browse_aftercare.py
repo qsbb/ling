@@ -10,7 +10,9 @@ from ling.infra.models import MemoryEpisode, Message, MessageAttachment, Window,
 from ling.kernel.audience import AudienceSnapshot
 from ling.kernel.qq_browse_aftercare import OBSERVATION_PROMPT, after_browse
 from ling.kernel.qq_open_content import open_content
-from ling.models.router import StreamOutcome
+from ling.models.registry import ProviderRegistry
+from ling.models.router import ModelRouter, StreamOutcome
+from ling.ports.config import EffectiveConfig, ProfileBinding, ProviderConfig, allows_model_fallback
 from ling.ports.model import ModelChunk, ModelError, ModelErrorKind
 from tests.integration.test_onebot_loop import (
     CFG,
@@ -82,6 +84,56 @@ async def _original(env, monkeypatch, *, open_item=True):
         )
     assert len(got) == int(open_item)
     return params
+
+
+@pytest.mark.parametrize(("failure", "attempts"), [
+    ("transient", 2), ("persistent", 2), ("partial", 1), ("tool_fragment", 1), ("withdrawn", 1),
+])
+async def test_excerpt_only_retries_unanswered_authorized_reads_on_primary(
+    logged_in, monkeypatch, failure, attempts,
+):
+    params = await _original(logged_in, monkeypatch)
+    config = EffectiveConfig(
+        revision=1,
+        providers={key: ProviderConfig(key, "openai_compatible") for key in ("primary", "backup")},
+        profiles={
+            "memory.extract": ProfileBinding("memory.extract", "primary", "first", "backup", "second"),
+        },
+    )
+    assert allows_model_fallback(config, "memory.extract")
+    params["config"] = config
+    requests = []
+
+    class Adapter:
+        kind = "openai_compatible"
+
+        async def stream(self, request):
+            requests.append((request.profile, request.model_id, json.loads(request.messages[1].content)))
+            if len(requests) == 1 or failure == "persistent":
+                if failure == "partial":
+                    yield ModelChunk(delta='{"fact":')
+                elif failure == "tool_fragment":
+                    yield ModelChunk(tool_arguments_delta="{")
+                elif failure == "withdrawn":
+                    async with session_scope() as other:
+                        msg = await other.get_one(Message, params["message_id"])
+                        msg.retracted_at = utcnow()
+                raise ModelError(ModelErrorKind.timeout, "fixture timeout", retriable=True)
+            yield ModelChunk(delta=ANSWER, done=True, finish_reason="stop")
+
+    class Registry(ProviderRegistry):
+        def get(self, cfg):
+            return Adapter()
+
+    router = ModelRouter(Registry(lambda _: None))
+    async with session_scope() as db:
+        episode_id = await after_browse(db, router=router, **params)
+        assert requests == [("memory.extract", "first", {"source": OBSERVED})] * attempts
+        if failure == "transient":
+            assert episode_id and (await db.get_one(MemoryEpisode, episode_id)).summary == FACT
+        else:
+            assert episode_id is None
+            assert not await db.scalar(select(MemoryEpisode.id).limit(1))
 
 
 async def test_scoped_facts_deduplicate_repeated_silent_observations(logged_in, monkeypatch):

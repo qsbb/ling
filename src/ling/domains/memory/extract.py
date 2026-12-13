@@ -40,7 +40,7 @@ from ling.domains.memory.entities import OBJECT_KINDS
 from ling.domains.memory.mention_policy import clause_level_personal_fact_gate
 from ling.ports.config import allows_model_fallback
 from ling.ports.memory_extract import DossierPick
-from ling.ports.model import ChatMessageIn
+from ling.ports.model import ChatMessageIn, ModelChunk, ModelChunkKind, ModelError
 
 # 允许的槽位。与契约 Skill/Assertion 的稳定标识对应，**不含文本**，
 # 这样换措辞、换模型都不影响去重（文本作键的老问题已修过一次）。
@@ -535,23 +535,40 @@ def expressed_impression(text: str) -> str | None:
     return next(iter(expressed_impressions(text)), None)
 
 
-async def stream_memory_extract(router: object, effective: object, prompt: str, source: str) -> str:
-    """Run the configured extraction profile without dialogue fallback."""
+class InterruptedExtraction(RuntimeError):
+    """The model started a response. Resending the source is no longer safe."""
 
-    chunks: list[str] = []
-    async for chunk, outcome in router.stream(  # type: ignore[attr-defined]
+
+async def stream_memory_extract(
+    router: object, effective: object, prompt: str, source: str, *, allow_fallback: bool = True,
+) -> str:
+    """Use the extraction role. Callers with a restricted source may pin its primary."""
+
+    stream = router.stream(  # type: ignore[attr-defined]
         effective,
         profile="memory.extract",
         messages=[
             ChatMessageIn(role="system", content=prompt),
             ChatMessageIn(role="user", content=source),
         ],
-        allow_fallback=allows_model_fallback(effective, "memory.extract"),
-    ):
-        if chunk.delta:
-            chunks.append(chunk.delta)
-        if outcome.error is not None:
-            raise RuntimeError(outcome.error.message) from outcome.error
+        allow_fallback=allow_fallback and allows_model_fallback(effective, "memory.extract"),
+    )
+    chunks: list[str] = []
+    try:
+        async for chunk, outcome in stream:
+            if isinstance(chunk, ModelChunk) and (
+                chunk.is_tool_event() or chunk.kind == ModelChunkKind.tool_call
+                or chunk.provider_call_id is not None
+            ):
+                raise InterruptedExtraction("记忆提炼不接受工具调用")
+            if chunk.delta:
+                chunks.append(chunk.delta)
+            if outcome.error is not None:
+                raise RuntimeError(outcome.error.message) from outcome.error
+    except (TimeoutError, ConnectionError, ModelError, RuntimeError) as exc:
+        if chunks:
+            raise InterruptedExtraction("记忆提炼已收到部分输出，不能重放") from exc
+        raise
     return "".join(chunks).strip()
 
 
@@ -559,6 +576,7 @@ __all__ = [
     "ALLOWED_SLOTS",
     "Candidate",
     "GateResult",
+    "InterruptedExtraction",
     "build_prompt",
     "fallback_candidates",
     "gate",

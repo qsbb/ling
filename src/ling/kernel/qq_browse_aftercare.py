@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ling.contracts.v1 import Origin, Visibility, new_id
 from ling.domains.media.service import MediaEvidenceService
 from ling.domains.media.text_reader import MAX_CHARS
-from ling.domains.memory.extract import stream_memory_extract
+from ling.domains.memory.extract import InterruptedExtraction, stream_memory_extract
 from ling.domains.memory.purge import current_generation, has_open_purge
 from ling.domains.memory.service import MemoryService
 from ling.infra.models import IdempotencyKey, Message, MessageAttachment, Subject, Window
@@ -118,15 +118,27 @@ async def after_browse(
     if not receipt:
         return None
     observed = _ADDRESS.sub("[链接]", observed_text[:MAX_CHARS]).strip()
-    # Use the existing memory.extract profile, without chat-generation or a new provider.
+    # The excerpt stays on the original primary. Only an unanswered, still-authorized
+    # read can be retried, and only once.
     for attempt in range(2):
+        if attempt:
+            current = await source()
+            if (
+                current is None or current.sender_subject_id != author
+                or await has_open_purge(session, subject_id=author)
+                or await current_generation(session, author) != generation
+            ):
+                return None
         try:
             raw = await stream_memory_extract(
                 router, config, OBSERVATION_PROMPT, json.dumps({"source": observed}, ensure_ascii=False),
+                allow_fallback=False,
             )
             break
+        except InterruptedExtraction:
+            return None
         except (TimeoutError, ConnectionError, ModelError, RuntimeError) as exc:
-            reason = exc.__cause__ or exc
+            reason = exc if isinstance(exc, ModelError) else exc.__cause__ or exc
             retriable = isinstance(reason, (TimeoutError, ConnectionError)) or (
                 isinstance(reason, ModelError) and reason.retriable
             )
