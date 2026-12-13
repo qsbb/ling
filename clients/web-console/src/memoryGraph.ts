@@ -32,6 +32,12 @@ export type TimeRangePreset = 'all' | '7d' | '30d' | '90d' | 'year' | 'custom';
 
 /* ==================================================================== 文案映射 */
 
+// 后端主题摘要有固定引导语。短标签只显示主题本身，详情保留全文。
+export function graphThemeCaption(theme: MemoryGraphTheme): string {
+  const title = theme.summary.trim().replace(/^这段时间有几件事都提到[：:]\s*/, '');
+  return title || theme.topic_terms.join('、');
+}
+
 const GRAPH_ORIGIN_LABELS: Record<string, string> = {
   user_statement: '你说的',
   external_observation: '观察到的',
@@ -868,7 +874,7 @@ export function buildMemoryGraphLayout(
 }
 
 /**
- * 按主题 `period_start` 的自然年月归并出时期索引条目，供画布顶部跳转栏使用。
+ * 按主题 `period_start` 的自然年月归并出时期索引条目，供画布下方的跳转栏使用。
  *
  * 只做「同一年月分组 + 组内星团重心」，不改变任何主题归属关系；组内坐标取
  * 各主题星团坐标的算术平均，点击后由画布把镜头移到该重心。

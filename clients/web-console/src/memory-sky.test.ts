@@ -71,6 +71,43 @@ afterEach(() => {
 });
 
 describe('记忆星图', () => {
+  it('主题补齐后忽略旧布局排队的指针点击，允许键盘和新点击', async () => {
+    const pending = props(graph(0, 3));
+    const ready = props(graph(1, 3, 3));
+    const view = render(createElement(MemoryGraphCanvas, { ...pending, themesPending: true }));
+    const oldClick = new MouseEvent('click', { bubbles: true, detail: 1 });
+    Object.defineProperty(oldClick, 'timeStamp', { value: performance.now() - 1 });
+    view.rerender(createElement(MemoryGraphCanvas, ready));
+    const node = view.getAllByTestId('mg-event-node')[0]!;
+    fireEvent.click(node, { detail: 1 });
+    expect(ready.onSelectEvent).not.toHaveBeenCalled();
+    fireEvent.click(node, { detail: 0 });
+    expect(ready.onSelectEvent).toHaveBeenCalledOnce();
+    await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+    fireEvent(node, oldClick);
+    expect(ready.onSelectEvent).toHaveBeenCalledOnce();
+    fireEvent.pointerDown(node);
+    fireEvent.click(node, { detail: 1 });
+    expect(ready.onSelectEvent).toHaveBeenCalledTimes(2);
+  });
+
+  it('星团标签能区分同一固定开头的主题，保留短标题和无障碍全文', () => {
+    const data = graph(3, 6, 2);
+    const names = ['旧书店、河岸', '新唱片、窗边', '冬夜手记'];
+    data.themes.forEach((theme, index) => {
+      const name = names[index]!;
+      theme.topic_terms = index === 2 ? ['咖啡'] : name.split('、');
+      theme.summary_origin = 'topic_compilation';
+      theme.summary = index === 2 ? name : '这段时间有几件事都提到：' + name;
+    });
+    const screen = render(createElement(MemoryGraphCanvas, props(data)));
+    for (const [i, theme] of data.themes.entries()) {
+      const button = screen.container.querySelector(`[data-theme-id="${theme.id}"].mg-theme-node`)!;
+      expect(button.getAttribute('aria-label')).toContain(theme.summary);
+      expect(button.querySelector('.mg-theme-node__terms')?.textContent).toBe(names[i]);
+    }
+  });
+
   it('页外主题变多时只渲染附近节点，平移后能访问最远处的主题与占位点', () => {
     const layout = buildMemoryGraphLayout(graph(400, 100));
     const first = visibleGraph(layout, camera, view);

@@ -7,6 +7,7 @@ import {
   formatGraphDateTime,
   formatThemePeriod,
   graphVisibilityLabel,
+  graphThemeCaption,
   MEMORY_GRAPH_DEFAULT_LIMIT,
   MEMORY_GRAPH_DEFAULT_MAX_SOURCES,
   MEMORY_GRAPH_LIMIT_OPTIONS,
@@ -644,31 +645,6 @@ export function MemoryGraphView({
           }`}
         >
           <div className="mg-stage-col">
-            {viewMode === 'star' && periods.length >= 2 ? (
-              <div className="mg-nav-strip">
-                {periods.length >= 2 ? (
-                  <nav className="mg-period-index" aria-label="时期索引" data-testid="mg-period-index">
-                    {periods.map((entry) => (
-                      <button
-                        key={entry.key}
-                        type="button"
-                        className={`mg-period-index__item${activePeriodKey === entry.key ? ' is-active' : ''}`}
-                        aria-pressed={activePeriodKey === entry.key}
-                        data-testid="mg-period-jump"
-                        data-period-key={entry.key}
-                        title={`定位到 ${entry.label} 的主题星域`}
-                        onClick={() => jumpToPeriod(entry)}
-                      >
-                        {entry.label}
-                        <span className="mg-period-index__count">{entry.themeCount}</span>
-                      </button>
-                    ))}
-                  </nav>
-                ) : null}
-
-              </div>
-            ) : null}
-
             {viewMode === 'star' && themeQuery.trim() && matchedThemes.length > 0 ? (
               <div className="mg-theme-hits" data-testid="mg-theme-hits" role="group" aria-label="匹配的主题星团">
                 {matchedThemes.slice(0, 8).map((cluster) => (
@@ -679,9 +655,7 @@ export function MemoryGraphView({
                     data-testid="mg-theme-hit"
                     onClick={() => flyToTheme(cluster)}
                   >
-                    {cluster.theme.summary.length > 20
-                      ? `${cluster.theme.summary.slice(0, 20)}…`
-                      : cluster.theme.summary}
+                    {graphThemeCaption(cluster.theme).slice(0, 20)}
                     <span className="mg-period-index__count">{cluster.totalEventCount}</span>
                   </button>
                 ))}
@@ -795,6 +769,29 @@ export function MemoryGraphView({
                 ) : null}
               </div>
             )}
+
+            {/* 主题补齐时，时期按钮不能出现在用户刚要点击的星点位置。 */}
+            {viewMode === 'star' && periods.length >= 2 ? (
+              <div className="mg-nav-strip">
+                <nav className="mg-period-index" aria-label="时期索引" data-testid="mg-period-index">
+                  {periods.map((entry) => (
+                    <button
+                      key={entry.key}
+                      type="button"
+                      className={`mg-period-index__item${activePeriodKey === entry.key ? ' is-active' : ''}`}
+                      aria-pressed={activePeriodKey === entry.key}
+                      data-testid="mg-period-jump"
+                      data-period-key={entry.key}
+                      title={`定位到 ${entry.label} 的主题星域`}
+                      onClick={() => jumpToPeriod(entry)}
+                    >
+                      {entry.label}
+                      <span className="mg-period-index__count">{entry.themeCount}</span>
+                    </button>
+                  ))}
+                </nav>
+              </div>
+            ) : null}
 
             <nav className="mg-pagination" aria-label="事件分页" data-testid="mg-pagination">
               <div className="mg-pagination__info">

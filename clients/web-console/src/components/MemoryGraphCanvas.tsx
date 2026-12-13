@@ -4,6 +4,7 @@ import {
   formatGraphDateRange,
   formatThemePeriod,
   graphVisibilityLabel,
+  graphThemeCaption,
   preserveGraphAnchor,
   visibleGraph,
   type GraphCamera,
@@ -127,6 +128,22 @@ export function MemoryGraphCanvas({
     originY: number;
   } | null>(null);
   const interacted = useRef(false);
+  const wasPending = useRef(themesPending);
+  const placedAt = useRef(0);
+  const pointerDownAt = useRef<number | null>(null);
+  // A queued input can be dispatched against a different star after React
+  // commits the theme layout. Keep keyboard activation independent of it.
+  useLayoutEffect(() => {
+    const completed = wasPending.current && !themesPending;
+    wasPending.current = themesPending;
+    if (!completed) return;
+    placedAt.current = Number.POSITIVE_INFINITY;
+    const frame = requestAnimationFrame(() => { placedAt.current = performance.now(); });
+    return () => {
+      cancelAnimationFrame(frame);
+      placedAt.current = 0;
+    };
+  }, [themesPending]);
   const previous = useRef<{ layout: MemoryGraphLayout; key: string } | null>(null);
   const selectionPoint = selectedEventId ? layout.eventMap[selectedEventId]
     : selectedThemeId ? layout.themeMap[selectedThemeId] : undefined;
@@ -178,20 +195,23 @@ export function MemoryGraphCanvas({
     const last = previous.current;
     if (last?.layout === layout) return;
     previous.current = { layout, key };
+    const hoverId = hovered?.kind === 'event' ? hovered.id : null;
+    const focusedId = viewportRef.current?.querySelector<HTMLElement>('button[data-event-id]:focus')?.dataset.eventId;
+    const anchorId = selectedEventId ?? focusedId ?? hoverId;
     setHovered(null);
     setAnimateGlide(false);
     if (!last || last.key !== key) {
       interacted.current = false;
       setOnlyRelated(false);
       frameGraph(false);
-    } else if (!interacted.current && !selectionPoint) {
+    } else if (!interacted.current && !selectionPoint && !anchorId) {
       frameGraph(false);
     } else {
       setTransform((old) =>
-        preserveGraphAnchor(last.layout, layout, old, viewportSize, selectedEventId, selectedThemeId),
+        preserveGraphAnchor(last.layout, layout, old, viewportSize, anchorId, selectedThemeId),
       );
     }
-  }, [layout, selectionPoint, selectedEventId, selectedThemeId, frameGraph, viewportSize]);
+  }, [layout, selectionPoint, selectedEventId, selectedThemeId, frameGraph, viewportSize, hovered]);
 
   const lastFocusNonce = useRef<number | null>(null);
   useEffect(() => {
@@ -482,6 +502,21 @@ export function MemoryGraphCanvas({
         aria-description="方向键移动，正负号缩放，0 适配全图，Home 聚焦最新，回车打开详情。"
         tabIndex={0}
         onKeyDown={handleKey}
+        onPointerDownCapture={event => {
+          pointerDownAt.current = event.timeStamp;
+          if (event.timeStamp < placedAt.current) {
+            event.preventDefault();
+            event.stopPropagation();
+          }
+        }}
+        onClickCapture={event => {
+          const started = pointerDownAt.current ?? event.timeStamp;
+          pointerDownAt.current = null;
+          if (event.detail > 0 && started < placedAt.current) {
+            event.preventDefault();
+            event.stopPropagation();
+          }
+        }}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={endDrag}
@@ -522,7 +557,7 @@ export function MemoryGraphCanvas({
             const { theme, totalEventCount } = cluster;
             const selected = theme.id === selectedThemeId;
             const dim = focus.active && !focus.themes.has(theme.id);
-            const name = theme.summary.trim() || theme.topic_terms.slice(0, 2).join(' · ');
+            const name = graphThemeCaption(theme);
             return (
               <button
                 key={`theme-${theme.id}`}
