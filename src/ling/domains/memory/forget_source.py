@@ -326,7 +326,7 @@ async def apply_source_forget(
         RelationshipEvent.subject_id == subject_id,
         or_(
             RelationshipEvent.turn_id == turn_id,
-            and_(RelationshipEvent.kind == "reflection", cast(RelationshipEvent.source_event_ids, JSONB).has_any(refs)),
+            and_(RelationshipEvent.kind == "subjective_view", cast(RelationshipEvent.source_event_ids, JSONB).has_any(refs)),
         ),
     ).values(note=None))
     await session.execute(delete(AwarenessItemRow).where(

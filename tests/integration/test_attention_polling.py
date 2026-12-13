@@ -792,6 +792,8 @@ async def test_group_relationship_reaches_the_prompt(logged_in: TestEnv) -> None
 
     prompt = captured.get("prompt", "")
     assert "我和这个人的关系" in prompt, f"关系没进群聊决策：{prompt[:400]}"
+    assert "我和这个人的关系：对这个人比较熟悉" in prompt.splitlines()
+    assert "我上次的主观看法" not in prompt
 
 
 @pytest.mark.parametrize("selected_index", [0, None])

@@ -43,9 +43,9 @@ from ling.domains.media.errors import MediaRefError
 from ling.domains.media.jobs import MEDIA_READ_TOPIC, STICKER_TAG_TOPIC
 from ling.domains.memory.extract import stream_memory_extract
 from ling.domains.memory.group_jargon import GROUP_JARGON_TOPIC
-from ling.domains.relationship import reflection
 from ling.infra.db import dispose_engine, init_engine, session_scope
 from ling.infra.models import OutboxEvent, Turn, utcnow
+from ling.kernel import relationship_review as reflection
 from ling.kernel.visibility import (
     GROUP_VISIBILITY,
     is_group_visibility,
@@ -875,8 +875,9 @@ async def handle_relationship_update(payload: dict) -> None:
 
     from ling.contracts.v1 import Origin
     from ling.domains.affect.service import AffectService
-    from ling.domains.relationship.continuity import interaction_kind, poll_source
+    from ling.domains.relationship.continuity import interaction_kind
     from ling.domains.relationship.service import RelationshipService
+    from ling.kernel.relationship_review import poll_source
 
     subject_id = payload.get("subject_id")
     turn_id = payload.get("turn_id")

@@ -3642,7 +3642,7 @@ class TurnCoordinator:
                 except Exception as exc:
                     logger.warning("本轮跟进意图未保存 type=%s", type(exc).__name__)
         if derive_input_facts and self._poll_target_message_id is not None:
-            from ling.domains.relationship.continuity import poll_source
+            from ling.kernel.relationship_review import poll_source
 
             original = await poll_source(
                 conversation.session, window_id=window_id, subject_id=subject_id,

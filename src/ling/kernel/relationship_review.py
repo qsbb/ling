@@ -81,6 +81,26 @@ def _message_ref(ref: str, window: Window, group_sources: frozenset[str]) -> str
     return None
 
 
+async def poll_source(
+    session: AsyncSession, *, window_id: str, subject_id: str, message_id: str,
+) -> Message | None:
+    """Resolve the same live speaker before queuing and before recording a poll event."""
+    from ling.domains.memory.experience import has_forward_preview
+    from ling.kernel.visibility import is_group_visibility
+
+    window = await session.get(Window, window_id)
+    if window is None or not is_group_visibility(window.visibility):
+        return None
+    source = await session.scalar(select(Message).where(
+        Message.id == message_id, Message.window_id == window_id, Message.role == "user",
+        Message.sender_subject_id == subject_id, Message.recovery_record_only.is_(False),
+        active_message(),
+    ).execution_options(populate_existing=True))
+    if source is None or await has_forward_preview(session, window, source):
+        return None
+    return source
+
+
 async def _available(
     db: AsyncSession,
     *,
@@ -171,7 +191,7 @@ async def current(
         .where(
             RelationshipEvent.subject_id == subject_id,
             RelationshipEvent.actor_id == window.actor_id,
-            RelationshipEvent.kind == "reflection",
+            RelationshipEvent.kind == "subjective_view",
             RelationshipEvent.origin == Origin.model_inference.value,
             Turn.window_id == window.id,
         )
@@ -215,7 +235,7 @@ async def revise(
     if await db.scalar(
         select(RelationshipEvent.id).where(
             RelationshipEvent.turn_id == source.turn_id,
-            RelationshipEvent.kind == "reflection",
+            RelationshipEvent.kind == "subjective_view",
         )
     ):
         return
@@ -260,7 +280,7 @@ async def revise(
         refs = (*previous.refs[:3], f"message:{source.id}", f"message:{reply.id}")
     await RelationshipService(db, actor_id=window.actor_id).record_event(
         subject_id=subject_id,
-        kind="reflection",
+        kind="subjective_view",
         origin=Origin.model_inference,
         weight=0.0,
         source_event_ids=list(refs),

@@ -10,7 +10,6 @@ from sqlalchemy import select
 
 from ling import worker
 from ling.domains.awareness.service import AwarenessService, IsolationMode
-from ling.domains.relationship.reflection import current, parse_reflection
 from ling.infra.db import session_scope
 from ling.infra.models import (
     MemoryRow,
@@ -21,6 +20,7 @@ from ling.infra.models import (
     Window,
     utcnow,
 )
+from ling.kernel.relationship_review import current, parse_reflection
 from ling.ports.config import MemoryPolicy
 from tests.integration.conftest import TestEnv
 from tests.integration.test_economical_reflection import Router
@@ -138,7 +138,7 @@ async def test_revision_reuses_extraction_without_changing_trust_or_crossing_win
         assert f"message:{original_ref}" in view.refs
         rows = list(
             await db.scalars(
-                select(RelationshipEvent).where(RelationshipEvent.kind == "reflection")
+                select(RelationshipEvent).where(RelationshipEvent.kind == "subjective_view")
             )
         )
         assert len(rows) == 2 and all(e.origin == "model_inference" and e.weight == 0 for e in rows)
@@ -183,7 +183,7 @@ async def test_recalled_reply_during_extraction_cannot_become_a_relationship(
     assert '"relationship"' in extractor.seen[0]
     async with session_scope() as db:
         assert not await db.scalar(
-            select(RelationshipEvent.id).where(RelationshipEvent.kind == "reflection")
+            select(RelationshipEvent.id).where(RelationshipEvent.kind == "subjective_view")
         )
 
 
@@ -312,7 +312,7 @@ async def test_review_bound_and_explicit_clear_do_not_resurrect_a_stale_edit(
     logged_in: TestEnv,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from ling.domains.relationship import reflection
+    from ling.kernel import relationship_review as reflection
 
     wid = (await logged_in.client.post("/v1/sessions", json={"title": "读稿"})).json()["session_id"]
     async with session_scope() as db:
@@ -340,8 +340,8 @@ async def test_forget_removes_dependent_revisions_and_behavior_respects_active_p
     logged_in: TestEnv,
 ) -> None:
     from ling.domains.memory.forget_source import apply_source_forget
-    from ling.domains.relationship.reflection import revise
     from ling.kernel.autonomy import make_situation_reader
+    from ling.kernel.relationship_review import revise
 
     wid = (await logged_in.client.post("/v1/sessions", json={"title": "校对"})).json()["session_id"]
     async with session_scope() as db:
@@ -386,6 +386,6 @@ async def test_forget_removes_dependent_revisions_and_behavior_respects_active_p
         )
         assert "共同读到" not in await hint("reader")
         notes = await db.scalars(
-            select(RelationshipEvent.note).where(RelationshipEvent.kind == "reflection")
+            select(RelationshipEvent.note).where(RelationshipEvent.kind == "subjective_view")
         )
         assert list(notes) == [None, None]

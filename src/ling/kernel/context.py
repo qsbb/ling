@@ -1614,7 +1614,7 @@ class ContextCompiler:
                 )
             )
             if snapshot.allows_long_term_memory() and not low_information and history_scope != "opening":
-                from ling.domains.relationship.reflection import current as current_reflection
+                from ling.kernel.relationship_review import current as current_reflection
 
                 reflection = await current_reflection(
                     self._session, window=window_row, subject_id=subject_id, policy=self._memory_policy,
