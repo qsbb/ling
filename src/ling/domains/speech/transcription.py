@@ -38,6 +38,7 @@ async def quote_was_retracted(
     return await platform_message_retracted(
         session, window_id=window_id, platform_id=source["platform_id"],
         recall_key=source["recall_key"], recall_scopes=source["recall_scopes"],
+        receiver=source["event_id"].partition(":")[0],
     )
 
 

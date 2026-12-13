@@ -93,9 +93,9 @@ _WINDOWS_TABLE = cast(Table, Window.__table__)
 PLATFORM_MESSAGE_ORIGIN_SCOPE = "platform_message_origin"
 
 
-def platform_message_origin_key(instance_key: tuple[str, str], window_ref: str) -> str:
+def platform_message_origin_key(instance_key: tuple[str, str], window_ref: str, receiver: str | None = None) -> str:
     """固定长度的入站来源标记，不把历史窗口绑定到当前实例。"""
-    value = json.dumps([*instance_key, window_ref.strip()], ensure_ascii=False, separators=(",", ":"))
+    value = json.dumps([*instance_key, window_ref.strip(), *([receiver] if receiver else [])], ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(value.encode()).hexdigest()
 
 
@@ -669,6 +669,7 @@ class ConversationService:
         *,
         window_ref: str,
         reason: ContactAvailability | None,
+        receiver: str | None = None,
         trusted_instance_key: tuple[str, str] | None = None,
         occurred_at: datetime | None = None,
     ) -> bool:
@@ -680,6 +681,8 @@ class ConversationService:
         stmt = select(Window).where(
             Window.actor_id == self._actor_id, Window.channel == "onebot", reference_match,
         )
+        if receiver is not None:
+            stmt = stmt.where(or_(Window.platform_account_ref == receiver, Window.platform_account_ref.is_(None)))
         matches = stmt
         if trusted_instance_key is not None:
             matches = stmt.where(
@@ -1949,6 +1952,7 @@ class ConversationService:
         *,
         window_ref: str,
         platform_message_id: str,
+        receiver: str | None = None,
         trusted_instance_key: tuple[str, str] | None = None,
         now: datetime | None = None,
     ) -> RetractOutcome:
@@ -1995,6 +1999,10 @@ class ConversationService:
             Window.channel.in_(("onebot", "qqbot")),
             reference_match,
         )
+        if receiver is not None:
+            candidates = candidates.where(or_(
+                Window.platform_account_ref == receiver, Window.platform_account_ref.is_(None),
+            ))
         window_ids: list[str] = []
         if trusted_instance_key is not None:
             scope, instance_id = trusted_instance_key
@@ -2045,7 +2053,7 @@ class ConversationService:
                 return RetractOutcome(status="unmatched", reason="撤回通知缺少消息所属实例")
             local_ids = [key for key, _ in mappings]
         else:
-            expected = platform_message_origin_key(trusted_instance_key, ref)
+            expected = platform_message_origin_key(trusted_instance_key, ref, receiver)
             local_ids = [
                 key for key, source in mappings
                 if source == expected or (source is None and exact_origin)

@@ -466,15 +466,26 @@ async def _ordinary_inbound(app: Any, connector: Any, payload: dict, envelope: A
     # 早退会把"重复撤回只记一条日志"这件事交给调用方，那是错的。
     from ling.contracts.v1 import ContactStatusEvent, RecallEvent
 
+    receiver = None
+    if isinstance(envelope, (RecallEvent, ContactStatusEvent)) and trusted_instance_key:
+        # Only a locally configured receiver can narrow a notification to an account.
+        # A platform field alone is never sufficient to select another account.
+        # An unconfigured trusted receiver ("") can only target unbound windows.
+        receiver = getattr(connector, "configured_account_id", None) or ""
+        if trusted_instance_key[0] == "onebot" and receiver:
+            claimed_receiver = str(payload.get("self_id") or "").strip()
+            if (claimed_receiver and claimed_receiver != receiver) or getattr(connector, "login_account_mismatch", False):
+                return {"accepted": False, "reason": "通知与当前接收账号不一致"}
     if isinstance(envelope, RecallEvent):
         return await _process_recall(
-            app, envelope, trusted_instance_key=trusted_instance_key
+            app, envelope, trusted_instance_key=trusted_instance_key, receiver=receiver,
         )
     state = app.state  # type: ignore[attr-defined]
     settings = state.settings
     if isinstance(envelope, ContactStatusEvent):
         return await _process_contact_status(
             envelope, actor_id=settings.actor_id, trusted_instance_key=trusted_instance_key,
+            receiver=receiver,
         )
 
     # 群 id 从窗口引用里取（`window:group:<id>`），没有就是私聊。
@@ -790,6 +801,7 @@ async def _process_recall(
     app: object,
     event: object,
     *,
+    receiver: str | None = None,
     trusted_instance_key: tuple[str, str] | None = None,
 ) -> dict:
     """处理一条撤回通知：**不产生消息、不触发回复、不调用模型**。
@@ -818,6 +830,9 @@ async def _process_recall(
     event_scope = _connector_event_scope(
         connector_instance, trusted_instance_key, recall=True
     )
+    from ling.infra.platform_messages import notification_key
+
+    event_key = notification_key(event.external_event_id, receiver, str(event.window_ref or ""))
     async with session_scope() as session:
         conversation = ConversationService(session)
         # 事件级幂等：同一撤回被平台重投时，第二次直接返回 duplicate。
@@ -825,7 +840,7 @@ async def _process_recall(
         # "数据只变一次"，这里保证"日志也只记一次"。
         claimed = await conversation.claim_event(
             scope=event_scope,
-            key=event.external_event_id,
+            key=event_key,
         )
         if claimed is not None:
             return {"accepted": True, "duplicate": True, "reason": "重复的撤回通知"}
@@ -834,14 +849,14 @@ async def _process_recall(
         try:
             outcome = await conversation.retract_message(
                 window_ref=str(event.window_ref or ""),
-                platform_message_id=str(event.platform_message_id),
+                platform_message_id=str(event.platform_message_id), receiver=receiver,
                 trusted_instance_key=trusted_instance_key,
             )
         except Exception as exc:  # noqa: BLE001 - 失败要能被平台重投
             logger.exception("撤回处理失败，撤回认领以便重投")
             await conversation.release_event(
                 scope=event_scope,
-                key=event.external_event_id,
+                key=event_key,
             )
             await session.commit()
             return {
@@ -907,25 +922,28 @@ async def _process_recall(
 async def _process_contact_status(
     event: ContactStatusEvent,
     *,
+    receiver: str | None = None,
     actor_id: str = "actor_ling",
     trusted_instance_key: tuple[str, str] | None = None,
 ) -> dict:
     """记录机器人自己的群成员变动。认领与状态更新共用一个事务。"""
     from ling.audit import behavior_event
     from ling.domains.conversation.service import ConversationService
+    from ling.infra.platform_messages import notification_key
 
+    event_key = notification_key(event.external_event_id, receiver, event.window_ref)
     connector_instance = event.connector_instance
     event_scope = _connector_event_scope(connector_instance, trusted_instance_key)
 
     try:
         async with session_scope() as session:
             conversation = ConversationService(session, actor_id=actor_id)
-            claimed = await conversation.claim_event(scope=event_scope, key=event.external_event_id)
+            claimed = await conversation.claim_event(scope=event_scope, key=event_key)
             if claimed is not None:
                 return {"accepted": True, "duplicate": True, "reason": "重复的联系状态通知"}
             updated = await conversation.set_contact_availability(
                 window_ref=event.window_ref,
-                reason=event.availability,
+                reason=event.availability, receiver=receiver,
                 trusted_instance_key=trusted_instance_key,
                 occurred_at=event.occurred_at,
             )

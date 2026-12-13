@@ -638,7 +638,10 @@ class InboundBridge:
         if window.origin_status == "unknown" and self._trusted_instance_key is not None:
             # 同一历史窗口内，两个实例的外部事件号可能完全相同。轮次和媒体
             # 证据使用同一个有来源的键，渠道协议仍使用原始事件号。
-            origin = platform_message_origin_key(self._trusted_instance_key, envelope.window_ref)
+            origin = platform_message_origin_key(
+                self._trusted_instance_key, envelope.window_ref,
+                getattr(self._connector, "configured_account_id", None),
+            )
             client_turn_id = "legacy_" + hashlib.sha256((origin + client_turn_id).encode()).hexdigest()
             if resume_message_id is None:
                 # 续跑不能替来源不明的历史消息补认当前实例。

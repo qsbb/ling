@@ -114,7 +114,7 @@ async def reserve(db: Any, route: Any, envelope: Any, pilot: Pilot, mid: str) ->
     from ling.contracts.v1 import new_id
     from ling.domains.conversation.service import ConversationService
     from ling.infra.models import IdempotencyKey, utcnow
-    from ling.infra.platform_messages import PLATFORM_MESSAGE_ID_SCOPE
+    from ling.infra.platform_messages import PLATFORM_MESSAGE_ID_SCOPE, recall_keys
 
     canonical = str(int(mid))
     scope = f"connector:onebot:{pilot.instance}"
@@ -125,7 +125,11 @@ async def reserve(db: Any, route: Any, envelope: Any, pilot: Pilot, mid: str) ->
         and_(IdempotencyKey.scope.in_(scopes),
              IdempotencyKey.key.in_([f"{pilot.account}:{alias}" for alias in aliases])),
         and_(IdempotencyKey.scope.in_([f"{s}:recall" for s in scopes]),
-             IdempotencyKey.key.in_([f"{namespace}:recall:{alias}" for alias in aliases])),
+             IdempotencyKey.key.in_([
+                 key for alias in aliases for key in recall_keys(
+                     f"{namespace}:recall:{alias}", pilot.account, str(envelope.window_ref or ""),
+                 )
+             ])),
     )).limit(1))
     # A failed ordinary send may have released its event key, but the actual
     # message/withdrawal mapping still proves this is not a new notification.

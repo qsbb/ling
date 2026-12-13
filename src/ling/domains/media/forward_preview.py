@@ -150,7 +150,7 @@ async def validate_owner_image(
         raise ForwardPreviewRefused
     event_id = f"{self_id}:{platform_id}"
     if await platform_message_retracted(
-        session, window_id=windows.source.id, platform_id=platform_id,
+        session, window_id=windows.source.id, platform_id=platform_id, receiver=self_id,
         recall_key=f"{windows.namespace}:recall:{platform_id}", recall_scopes=recall_scopes,
     ):
         raise ForwardPreviewRefused

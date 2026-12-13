@@ -28,7 +28,7 @@ from ling.infra.models import (
     OneBotRecoveryRoute,
     Window,
 )
-from ling.infra.platform_messages import PLATFORM_MESSAGE_ID_SCOPE
+from ling.infra.platform_messages import PLATFORM_MESSAGE_ID_SCOPE, recall_keys
 from ling.infra.security import new_id
 from ling.kernel.onebot_group_pilot import Pilot, dispatch, spellings
 from ling.kernel.onebot_recovery import _lock_receiver, _observable, _stable_id
@@ -108,7 +108,11 @@ async def _admitted(
         select(IdempotencyKey.id)
         .where(
             IdempotencyKey.scope.in_(scopes),
-            IdempotencyKey.key.in_([f"{ns}:recall:{alias}" for alias in aliases]),
+            IdempotencyKey.key.in_([
+                key for alias in aliases for key in recall_keys(
+                    f"{ns}:recall:{alias}", pilot.account, window.platform_reference,
+                )
+            ]),
         )
         .limit(1)
     ):
