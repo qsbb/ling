@@ -15,6 +15,7 @@ import {
   DEFAULT_FILTERS,
   includeMode,
   loadingSection,
+  memoryParams,
   memoryQueryFromHref,
   SEARCH_DEBOUNCE_MS,
   type MemoryFilters,
@@ -190,9 +191,9 @@ export function MemoryContent({ tab = 'content', importControl, sourceId }: {
   const href = useLocationHref();
   const urlQuery = sourceId ? '' : memoryQueryFromHref(href);
   const sourceHeading = useRef<HTMLHeadingElement>(null);
-  const urlParams = new URLSearchParams(href.split('?')[1] ?? '');
+  const urlParams = memoryParams(href);
   const history = sourceId && urlParams.get('history') === '1';
-  const urlRawTab = new URLSearchParams(href.split('?')[1] ?? '').get('tab');
+  const urlRawTab = urlParams.get('tab');
   const [core, setCore] = useState<SectionState<CoreMemoryListResponse>>(
     loadingSection<CoreMemoryListResponse>(),
   );

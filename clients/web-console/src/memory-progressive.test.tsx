@@ -5,6 +5,8 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { api, ApiError } from './api';
 import { MemoryGraphWorkspace } from './components/MemoryGraphWorkspace';
 import { useGraphPage } from './components/memory/useGraphPage';
+import { memoryQueryFromHref, memoryTabFromHref } from './memory/memoryHelpers';
+import { MemoryPage } from './components/MemoryPage';
 import { listConnections } from './components/MemoryStarMap';
 import type { MemoryGraphEvents, MemoryGraphThemes, MemoryRecord } from './types';
 
@@ -173,4 +175,24 @@ it.each([true, false])('从来源返回时重新核验事件，仍可见时才�
     expect(read).toHaveBeenCalledOnce();
   }
   expect(screen.queryByText('返回前的内容')).toBeNull();
+});
+
+it.each(['abc?def', 'abc%3Fdef', 'abc?x&memory_id=m2'])('来源编号带问号 %s 时不得读取缩短后的记录或整个记忆库', async id => {
+  const list = vi.spyOn(api, 'listMemories');
+  const graph = vi.spyOn(api, 'memoryGraphEvents');
+  window.history.replaceState(null, '', '/memory?memory_id=' + id);
+  try {
+    render(<MemoryPage />);
+    expect(await screen.findByText(/无效的记忆编号/)).toBeTruthy();
+    expect(list).not.toHaveBeenCalled();
+    expect(graph).not.toHaveBeenCalled();
+  } finally {
+    window.history.replaceState(null, '', '/');
+  }
+});
+
+it('搜索里的问号属于内容，后面的参数仍然参与路由', () => {
+  expect(memoryTabFromHref('/memory?q=x?y&tab=content')).toBe('content');
+  expect(memoryQueryFromHref('/memory?q=x?y&tab=content')).toBe('x?y');
+  expect(memoryQueryFromHref('/memory?q=x%3Fy&tab=content')).toBe('x?y');
 });

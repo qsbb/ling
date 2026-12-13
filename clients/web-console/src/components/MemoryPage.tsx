@@ -3,6 +3,7 @@ import {
   LIBRARY_SUBVIEWS,
   MANAGE_SUBVIEWS,
   MEMORY_PRIMARY_TABS,
+  memoryParams,
   memoryPrimarySectionOf,
   memoryTabFromHref,
   memoryTabHref,
@@ -112,9 +113,10 @@ function MemoryWorkspace({
 } = {}): React.ReactElement {
   const href = useLocationHref();
   // Presence (including an invalid/empty ID) must never fall back to the full library.
-  const subjects = new URLSearchParams(href.split('?')[1] ?? '').getAll('subject');
+  const params = memoryParams(href);
+  const subjects = params.getAll('subject');
   const scoped = subjects.length > 0;
-  const records = new URLSearchParams(href.split('?')[1] ?? '').getAll('memory_id');
+  const records = params.getAll('memory_id');
   const sourceId = records.length === 1 && /^[a-zA-Z0-9_-]{1,64}$/.test(records[0] ?? '') ? records[0] : null;
   const subjectId =
     subjects.length === 1 && /^[a-zA-Z0-9_-]{1,64}$/.test(subjects[0] ?? '') ? subjects[0] : null;

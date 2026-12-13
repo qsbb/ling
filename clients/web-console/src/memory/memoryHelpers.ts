@@ -349,11 +349,16 @@ export function memoryPrimarySectionOf(tab: MemoryTab): MemoryPrimarySection {
   return tab;
 }
 
+export function memoryParams(href: string): URLSearchParams {
+  const start = href.indexOf('?');
+  return new URLSearchParams(start < 0 ? '' : href.slice(start + 1));
+}
+
 export function memoryTabFromHref(href: string): MemoryTab {
-  const [rawPath = '', rawQuery = ''] = href.split('?');
+  const [rawPath = ''] = href.split('?', 1);
   const path = rawPath.replace(/\/+$/, '') || '/';
   if (path === '/memory/graph') return 'graph';
-  const params = new URLSearchParams(rawQuery);
+  const params = memoryParams(href);
   const tab = params.get('tab');
   if (tab === 'list') return 'content';
   if (
@@ -373,8 +378,7 @@ export function memoryTabFromHref(href: string): MemoryTab {
 }
 
 export function memoryQueryFromHref(href: string): string {
-  const [, rawQuery = ''] = href.split('?');
-  return (new URLSearchParams(rawQuery).get('q') ?? '').trim().slice(0, SEARCH_MAX_LENGTH);
+  return (memoryParams(href).get('q') ?? '').trim().slice(0, SEARCH_MAX_LENGTH);
 }
 
 export function memoryTabHref(tab: MemoryTab): string {
