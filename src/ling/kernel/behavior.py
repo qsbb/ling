@@ -26,7 +26,7 @@ def _unique_fields(pairs: list[tuple[str, object]]) -> dict:
 
 async def request_behavior(
     router: ModelRouter, config: EffectiveConfig, *, prompt: str, observation: dict,
-    timeout: float = 20, limit: int = 4096, require_stop: bool = False,
+    profile: str = "dialogue.fast", timeout: float = 20, limit: int = 4096, require_stop: bool = False,
     cancelled: Callable[[], bool] | None = None, observe: Callable[[StreamOutcome], None] | None = None,
 ) -> dict:
     """只收一个 JSON 对象。即时外部动作还必须有唯一的正常结束帧。"""
@@ -37,7 +37,7 @@ async def request_behavior(
         done = False
         async with asyncio.timeout(timeout):
             async for chunk, outcome in router.stream(
-                config, profile="dialogue.fast", allow_fallback=False,
+                config, profile=profile, allow_fallback=False,
                 messages=[
                     ChatMessageIn(role="system", content=prompt),
                     ChatMessageIn(role="user", content=json.dumps(observation, ensure_ascii=False)),

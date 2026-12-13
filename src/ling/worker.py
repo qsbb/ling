@@ -4610,19 +4610,10 @@ async def handle_life_plan(payload: dict) -> None:
             test_mode_default=settings.test_mode,
         )
         effective = await config.effective()
-        # 排日程**没有自己的职责**（`planning` 至今没有实现，见
-        # RESERVED_PROFILES），只能借一个。借的顺序写在这里，判据用同一份
-        # `resolve_profile`：优先 `memory.extract`（"想清楚再写"那条路），
-        # 它不可用再借主对话。
-        #
-        # 这是**应用层给自己找模型的降级**，不是职责回退：它不会出现在设置页
-        # 的「实际生效」里——那一列只报职责自己的解析结果，否则又变成
-        # "界面一个说法、运行另一个说法"。
-        profile = (
-            "memory.extract"
-            if effective.resolve_profile("memory.extract").usable
-            else "dialogue.fast"
-        )
+        # 旧版日程任务与时间线共用同一选择，停用后也不能另找对话模型。
+        profile = "life.plan"
+        if not effective.resolve_profile(profile).usable:
+            return
         # **必须告诉它现在几点**。不说的话模型会顺着"今天"排上午的时间，
         # 而此刻已经是下午/晚上——那些时段全被"过去不排"的规则丢掉，
         # 结果是"parsed=3 但 created=0"（实测在部署实例上就是这样）。

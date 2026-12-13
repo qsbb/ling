@@ -132,8 +132,8 @@ PLAN_DAY_START_MINUTE = PLAN_DAY_START_HOUR * 60
 OUTLINE_DUE_HOUR = 21
 OUTLINE_DUE_MINUTE = OUTLINE_DUE_HOUR * 60
 
-# 大纲只用 `memory.extract` 一个职责（设计 §0：不借 `dialogue.fast`）。
-OUTLINE_PROFILE = "memory.extract"
+# 大纲、细化、局部重排共用生活规划模型。
+OUTLINE_PROFILE = "life.plan"
 OUTLINE_KIND = "outline"
 
 # 预算：设计 §0 的表。上界 2 次调用 / 7,000 token per actor per 计划日。
@@ -2698,7 +2698,7 @@ async def _call_outline_model(
     config_reader: object,
     prompt: str,
 ) -> str:
-    """调一次 ``memory.extract`` 职责，返回完整文本（严格一次调用）。"""
+    """调一次 ``life.plan`` 职责，返回完整文本（严格一次调用）。"""
     effective = await config_reader.effective()  # type: ignore[attr-defined]
     # 再问一次「这个职责有没有可用模型」：配置可能在预检之后被换掉。
     # 没有就抛专用异常，让上层走规则大纲 + ``model_unavailable``，
@@ -2745,7 +2745,7 @@ async def _outline_model_ready(
     return bool(resolved.usable and resolved.provider_id and resolved.model_id)
 
 
-# 阶段 3 的局部重排与大纲/细化**共用**同一个职责（``memory.extract``）、同一次
+# 阶段 3 的局部重排与大纲/细化**共用**同一个职责（``life.plan``）、同一次
 # 超时、同一套"有没有可用模型"的预检。下面三个是给
 # :mod:`ling.domains.agenda.replan` 的**公开入口**：让它不必 import 私有函数，
 # 否则"能不能调模型"的判据会分叉成两份，哪天改了一边就会出现
@@ -2760,7 +2760,7 @@ async def behavior_model_ready(
 async def call_behavior_model(
     *, router: object, config_reader: object, prompt: str
 ) -> str:
-    """调一次 ``memory.extract``（严格一次，不换模型偷偷重试）。"""
+    """调一次 ``life.plan``（严格一次，不换模型偷偷重试）。"""
     return await _call_outline_model(
         router=router, config_reader=config_reader, prompt=prompt
     )
@@ -2792,7 +2792,7 @@ async def finish_behavior_call(session: AsyncSession, **kwargs: object) -> None:
 
 
 class OutlineModelUnavailable(RuntimeError):
-    """``memory.extract`` 职责没有可用模型。
+    """``life.plan`` 职责没有可用模型。
 
     与 provider 报错分开：这是**配置结论**，不是那家模型不肯干活，
     所以对外一律记 ``model_unavailable``（不把内部 error kind 泄成原因码）。
@@ -4455,7 +4455,7 @@ async def run_due_outline(
 # 上限在代码里判，不交给模型自律。
 
 REFINE_KIND = "refine"
-# 与大纲共用 `memory.extract` 职责：不新开 `planning` 槽位（设计 §0）。
+# 与大纲共用 `life.plan` 职责：不新开 `planning` 槽位（设计 §0）。
 REFINE_PROFILE = OUTLINE_PROFILE
 
 # 触发与窗口：距最早未细化段开始 ≤ 60 分钟才值得跑；只看未来 3 小时。

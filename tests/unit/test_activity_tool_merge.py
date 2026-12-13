@@ -27,6 +27,7 @@ async def test_activity_requires_a_single_complete_native_proposal(monkeypatch):
 
     async def choose(*frames):
         async def stream(*args, **kwargs):
+            assert kwargs["profile"] == "life.action" and not kwargs["allow_fallback"]
             assert [tool.name for tool in kwargs.get("tools", ())] == (
                 ["qq_read", "activity_search"] if cfg.dialogue.tools_enabled else []
             )
@@ -38,6 +39,7 @@ async def test_activity_requires_a_single_complete_native_proposal(monkeypatch):
             SimpleNamespace(stream=stream),
             "选择动作",
             {"工具": ["search"]},
+            profile="life.action",
             action_tools=[(spec, None)],
         )
 

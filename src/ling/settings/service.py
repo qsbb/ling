@@ -24,6 +24,7 @@ from ling.infra.security import SecretBox, new_id
 from ling.models.registry import bootstrap_config
 from ling.ports.config import (
     MAX_INJECTED_MEMORIES,
+    PROFILE_FOLLOWS,
     VOICE_KINDS,
     BindingMode,
     DialoguePolicy,
@@ -87,18 +88,10 @@ KNOWN_PROFILES = {role.value for role in ModelRole}
 # - 质量降级（还能工作，但退回一条更笨的路）：memory.extract（退回正则）、
 #   dialogue.group（群里干脆不回）。
 #
-# 这两类从前是"退回另一个角色的模型"（extract/group 都借 dialogue.fast），
-# 现在**没有那条路了**：`EffectiveConfig.resolve_profile` 只回退一层，
-# 借别人的模型就是套娃——界面会显示"不可用"，实际却在跑另一个角色的模型。
-#
-# 只列**有明确降级后果**的职责；没有列的角色缺绑定不会静默降级。
-#
-# 文件 ASR 与 TTS 有独立职责绑定；实时双工语音见 RESERVED_PROFILES。
+# 下列提示用于最终没有可用模型的情况，含旧版兼容借用也不可用。
 PROFILE_DEGRADATIONS: dict[str, str] = {
-    # 记忆提炼**不再借主对话模型代跑**。从前未绑定时它偷偷用 `dialogue.fast`，
-    # 而设置页把这条说成"改用主对话模型代跑"——那正是这次要消灭的东西：
-    # 那是一层跨角色回退，用户看到的"生效模型"会依赖一条他看不见的链条。
-    # 现在没配就真的没有，退回正则，并在这里说清丢掉的是什么。
+    "life.plan": "无法用模型生成、细化或临时调整日程",
+    "life.action": "无法由模型发起自主活动或为进行中的活动选择下一步",
     "memory.extract": (
         "提炼退回正则：只认「我叫/我喜欢/我住在」几种句式，"
         "「下周三去成都」这种自由文本的事实会整条丢掉"
@@ -109,7 +102,7 @@ PROFILE_DEGRADATIONS: dict[str, str] = {
     # 听起来像"配了就能看到"——那是一句现在不成立的话。
     # 等"她主动想看"的入口接线时，再连同那条降级说明一起加。
     "dialogue.fast": "无法对话：这是主回复走的路由",
-    "dialogue.group": "群里不会回复：它只跟随自己的「日常」槽位，不再借主对话的模型",
+    "dialogue.group": "无法用模型判断是否参与群聊",
     # 嵌入/重排的降级是**静默**的：检索照常返回结果，只是只剩字面匹配。
     # 用户感知是"换个说法就想不起来"，而这恰恰是语义检索要解决的问题。
     # 注意：只有环境变量也没配时才报降级（见 `/settings/config` 的
@@ -697,14 +690,15 @@ class ConfigService:
                             )
                         )
 
-        # 同一时刻只启用一家：这是设置页的默认心智模型（另一家留着备用，
-        # 而不是同时分流）。做成 warning 而不是 error，是因为跨供应商回退
-        # 需要两家都启用；直接阻断会让已有配置无法再保存。
-        #
-        # **按能力分组**，不能把所有启用的供应商混在一起数：嵌入与重排是
-        # 另一套接口（cloudflare_embedding / siliconflow_rerank），同时启用
-        # 「一家对话 + 一家嵌入」是**正常配置**，混着数会把它报成"同时启用
-        # 2 家"，用户照着提示去停用，语义检索就没了。
+        # 多家供应商可以分别承担不同职责。只提示同类中尚未分配的实例，
+        # 避免引导用户停掉已经在用的规划、行动或备用供应商。
+        assigned = {
+            entry.get("provider_id") for entry in payload.get("slots") or []
+            if isinstance(entry, dict)
+        }
+        for binding in payload.get("profiles") or []:
+            if _binding_mode(binding) is BindingMode.explicit and binding.get("enabled", True):
+                assigned.update([binding.get("provider_id"), binding.get("fallback_provider_id")])
         enabled_by_capability: dict[ModelCapability, list[str]] = {}
         for pid, cfg in providers.items():
             if not cfg.get("enabled", True):
@@ -712,15 +706,15 @@ class ConfigService:
             for capability in sorted(provider_capabilities(str(cfg.get("kind") or ""))):
                 enabled_by_capability.setdefault(capability, []).append(pid)
         for capability, pids in enabled_by_capability.items():
-            if len(pids) < 2:
+            unused = [pid for pid in pids if pid not in assigned]
+            if len(pids) < 2 or not unused:
                 continue
             label = "" if capability is ModelCapability.chat else f"{capability.value} 能力的"
             issues.append(
                 ValidationIssue(
                     "providers",
                     f"同时启用了 {len(pids)} 家{label}供应商"
-                    f"（{'、'.join(pids)}）。同一时刻只建议启用一家；"
-                    "只有在配置跨供应商回退时才需要多家同时启用。",
+                    f"，{'、'.join(unused)} 尚未分配给职责、默认槽位或备用模型",
                     severity="warning",
                 )
             )
@@ -740,7 +734,7 @@ class ConfigService:
                 # （而且会误导：填着旧值却根本不生效）。只需要确认这个职责
                 # **有槽位可跟**——`memory.embed` 之类没有默认值的角色，
                 # 选"跟随"就等于把自己关掉。
-                if slot_for_profile(prof) is None:
+                if slot_for_profile(prof) is None and prof not in PROFILE_FOLLOWS:
                     issues.append(
                         ValidationIssue(
                             f"profiles.{prof}.mode",
@@ -1323,10 +1317,10 @@ def _apply_patch(
                     if mode == BindingMode.slot.value
                     else raw.get("model_id", existing.get("model_id", ""))
                 ),
-                "fallback_provider_id": raw.get(
+                "fallback_provider_id": None if mode == BindingMode.slot.value else raw.get(
                     "fallback_provider_id", existing.get("fallback_provider_id")
                 ),
-                "fallback_model_id": raw.get(
+                "fallback_model_id": None if mode == BindingMode.slot.value else raw.get(
                     "fallback_model_id", existing.get("fallback_model_id")
                 ),
                 "enabled": bool(raw.get("enabled", existing.get("enabled", True))),
@@ -1439,8 +1433,8 @@ def effective_from_payload(
             profile=prof,
             provider_id="" if mode is BindingMode.slot else raw.get("provider_id", ""),
             model_id="" if mode is BindingMode.slot else raw.get("model_id", ""),
-            fallback_provider_id=raw.get("fallback_provider_id"),
-            fallback_model_id=raw.get("fallback_model_id"),
+            fallback_provider_id=None if mode is BindingMode.slot else raw.get("fallback_provider_id"),
+            fallback_model_id=None if mode is BindingMode.slot else raw.get("fallback_model_id"),
             enabled=bool(raw.get("enabled", True)),
             mode=mode,
         )

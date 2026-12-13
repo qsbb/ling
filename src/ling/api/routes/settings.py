@@ -30,6 +30,7 @@ from ling.contracts.v1 import (
 from ling.infra.models import DEFAULT_INSTANCE_ID, utcnow
 from ling.ports.config import (
     MAX_INJECTED_MEMORIES,
+    PROFILE_FOLLOWS,
     BindingMode,
     EffectiveConfig,
     ProfileBinding,
@@ -71,6 +72,8 @@ router = APIRouter(tags=["settings"])
 _OFFERABLE_PROFILES: tuple[str, ...] = (
     "dialogue.fast",
     "dialogue.group",
+    "life.plan",
+    "life.action",
     "perception.vision",
     # 看视频：职责名与「视频」槽位先落地，用户要求能在设置页挑"看视频的模型"。
     # **注意：媒体描述链路目前没有给它自动路由**（用户要求"她想主动想看才读"，
@@ -304,6 +307,7 @@ def _resolution_view(resolved: ResolvedProfile) -> dict[str, object]:
     return {
         "profile": resolved.profile,
         "slot": resolved.slot,
+        **({"follows": PROFILE_FOLLOWS[resolved.profile]} if resolved.profile in PROFILE_FOLLOWS else {}),
         "source": resolved.source.value,
         "effective": _effective_view(resolved),
         "requested": requested,
@@ -314,7 +318,7 @@ def _resolution_view(resolved: ResolvedProfile) -> dict[str, object]:
 
 
 def _slot_views(config: EffectiveConfig) -> list[dict[str, object]]:
-    """四个默认槽位 + 各自「谁在跟着我」。
+    """默认槽位 + 各自「谁在跟着我」。
 
     ``roles`` 让界面能直接写出"3 个职责跟着它"，不必再去翻映射表——
     映射表在服务端（`ports/model.py::PROFILE_SLOTS`），前端拿一份手抄的
@@ -495,7 +499,7 @@ async def get_config(auth: CurrentAuth, config: ConfigDep) -> dict:
             }
             for b in effective.profiles.values()
         ],
-        # 四个默认槽位（快速 / 创作 / 识图 / 日常）。
+        # 默认槽位（快速 / 创作 / 识图 / 视频 / 日常）。
         "slots": _slot_views(effective),
         # **每个职责最后会跑哪个模型**——服务端算，前端只显示。
         # 这一份同时是 `POST /settings/resolve` 的返回形状，两边共用一个拼装函数。
@@ -1724,8 +1728,8 @@ async def quick_config_preview(
     ``memory.embed`` / ``memory.rerank`` 不参与：它们没有槽位（嵌入与重排
     是另一套协议），指过去只会把它们指成不可用。
 
-    返回的 ``profiles`` 是**点确认后应当写入的那份草稿**，前端照发即可，
-    不要在浏览器里再拼一次。
+    返回的 ``profiles`` 是按职责合并的增量。生活职责仅预览上游变化，
+    各自的跟随、单独指定和停用状态都保留。
     """
     before = await config.resolve_preview(
         providers=[p.model_dump(exclude_unset=True) for p in body.providers]
@@ -1754,19 +1758,29 @@ async def quick_config_preview(
                 "mode": BindingMode.slot.value,
             }
         )
-    after = await config.resolve_preview(
-        providers=[p.model_dump(exclude_unset=True) for p in body.providers]
-        if body.providers
-        else None,
-        profiles=next_profiles,
-        slots=[s.model_dump() for s in body.slots] if body.slots else None,
-        test_mode=body.test_mode,
-    )
+    # 同一份草稿上模拟合并，保留尚未保存的非槽位绑定。
+    bindings = before.profiles.copy()
+    for item in next_profiles:
+        name = str(item["profile"])
+        bindings[name] = ProfileBinding(
+            profile=name, provider_id="", model_id="", enabled=bool(item["enabled"]),
+            mode=BindingMode.slot,
+        )
+    after = replace(before, profiles=bindings)
+    inherited_changes = []
+    for name, parent in PROFILE_FOLLOWS.items():
+        old = _effective_view(before.resolve_profile(name))
+        new = _effective_view(after.resolve_profile(name))
+        if old != new:
+            inherited_changes.append(
+                {"profile": name, "follows": parent, "before": old, "after": new}
+            )
     rows = _quick_config_rows(before, after)
     return {
         "schema_version": "v1",
         "rows": rows,
         "profiles": next_profiles,
+        "inherited_changes": inherited_changes,
         "summary": {
             "total": len(rows),
             "overrides": sum(1 for row in rows if row["change_kind"] == "override"),

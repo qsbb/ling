@@ -35,7 +35,8 @@ async def test_save_check_revise_from_private_intent(logged_in, monkeypatch, tmp
         aid = row.id
     inputs = []
 
-    async def choose(_settings, _router, _prompt, data):
+    async def choose(_settings, _router, _prompt, data, *, profile):
+        assert profile == "life.action"
         inputs.append(data)
         if len(inputs) == 1:
             assert "save_work" in data["工具"] and "open_work" not in data["工具"]

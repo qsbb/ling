@@ -63,6 +63,17 @@
   },
   "quickConfigPreview": {
     "body": {
+      "inherited_changes": [
+        {
+          "after": "null",
+          "before": {
+            "model_id": "string",
+            "provider_id": "string"
+          },
+          "follows": "string",
+          "profile": "string"
+        }
+      ],
       "profiles": [
         {
           "enabled": "boolean",
@@ -192,6 +203,8 @@
       "profile_capabilities": {
         "dialogue.fast": "string",
         "dialogue.group": "string",
+        "life.action": "string",
+        "life.plan": "string",
         "memory.embed": "string",
         "memory.extract": "string",
         "memory.rerank": "string",
@@ -219,6 +232,20 @@
           "reason": "string",
           "requested": "null",
           "slot": "string",
+          "source": "string"
+        },
+        {
+          "effective": {
+            "model_id": "string",
+            "provider_id": "string"
+          },
+          "enabled": "boolean",
+          "fell_back": "boolean",
+          "follows": "string",
+          "profile": "string",
+          "reason": "string",
+          "requested": "null",
+          "slot": "null",
           "source": "string"
         },
         {
@@ -371,6 +398,20 @@
           "reason": "string",
           "requested": "null",
           "slot": "string",
+          "source": "string"
+        },
+        {
+          "effective": {
+            "model_id": "string",
+            "provider_id": "string"
+          },
+          "enabled": "boolean",
+          "fell_back": "boolean",
+          "follows": "string",
+          "profile": "string",
+          "reason": "string",
+          "requested": "null",
+          "slot": "null",
           "source": "string"
         },
         {

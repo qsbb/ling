@@ -181,6 +181,8 @@ PROFILE_CAPABILITIES: dict[str, ModelCapability] = {
     "dialogue.fast": ModelCapability.chat,
     "dialogue.deep": ModelCapability.chat,
     "dialogue.group": ModelCapability.chat,
+    "life.plan": ModelCapability.chat,
+    "life.action": ModelCapability.chat,
     "perception.vision": ModelCapability.chat,
     # 看视频要的也是 ``chat``，**故意不新增 ``video`` 能力**。
     #
@@ -335,17 +337,16 @@ SLOT_LABELS: dict[ProviderSlot, str] = {
 # 槽位名旁边的半句话。**要说清"它能干什么"而不是"它是什么"**：
 # 「快速」与「日常」只差两个字，不解释的话用户分不出主对话该放哪个。
 SLOT_HINTS: dict[ProviderSlot, str] = {
-    ProviderSlot.fast: "回消息最常走的一条路，要快",
-    ProviderSlot.creation: "想清楚再写：提炼、创作、要质量的活",
+    ProviderSlot.fast: "用于日常对话。行动判断默认跟随日常对话",
+    ProviderSlot.creation: "用于记忆提炼。日程安排默认跟随记忆提炼",
     ProviderSlot.vision: "可选。不配时，原图直接交给当前对话模型；单独配置则用它读图。",
     ProviderSlot.video: "可选。不配时，原视频直接交给当前对话模型；需要能看懂视频的模型和接口。",
-    ProviderSlot.daily: "群里闲聊，可以慢一点、便宜一点",
+    ProviderSlot.daily: "判断要不要参与群聊、接哪句话。群聊正文由日常对话生成",
 }
 
 
 # 角色 → 它跟随哪个默认槽位。**没有默认值的角色不要出现在这张表里**：
-# 缺席就是"这个角色只能显式绑定"（`memory.embed` / `memory.rerank` 就是
-# 这种：嵌入与重排是另一套协议，混进 chat 槽位只会选出调不通的组合）。
+# 生活职责跟随另一个职责。嵌入、重排等需要单独指定。
 #
 # 键必须与 `contracts/v1.ModelRole` 的取值一致
 # （`tests/unit/test_default_slots.py` 盯着这一点）。
@@ -363,8 +364,7 @@ PROFILE_SLOTS: dict[str, ProviderSlot] = {
     #   慢一点没关系，但质量直接决定"她记不记得住"。
     # - `dialogue.deep` 被移出可绑清单之后，「创作」会一个成员都没有，
     #   等于留一个永远空着的槽位给用户看。
-    # 代价见 `ports/config.py::EffectiveConfig.resolve_profile`：未绑定时
-    # 提炼不再"借主对话模型代跑"，而是直接报不可用并退回正则。
+    # 没有可用的创作模型时保留借主对话的兼容行为。
     "memory.extract": ProviderSlot.creation,
 }
 

@@ -58,7 +58,7 @@ async def test_life_worker_spends_one_grant_and_records_only_verified_activity(
     paused_choice = outcome in {"revoked_during_choice", "changed_during_choice"}
 
     async def stream(config, *, profile, messages, **kwargs):
-        assert profile == "dialogue.fast" and kwargs["allow_fallback"] is False
+        assert profile == "life.action" and kwargs["allow_fallback"] is False
         assert note not in str(messages)
         assert persona_text in messages[1].content
         calls.append(messages)

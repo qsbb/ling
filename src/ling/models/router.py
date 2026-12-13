@@ -144,14 +144,12 @@ class ModelRouter:
                 f"职责 {profile} 没有可用模型：{resolved.reason}。请在设置里配置后再试",
                 retriable=False,
             )
-        stored = config.profiles.get(profile)
+        stored = config.routing_binding(profile)
         binding = ProfileBinding(
             profile=profile,
             provider_id=resolved.provider_id,
             model_id=resolved.model_id,
-            # 调用时回退（这一家挂了换下一家）仍然只看显式配置那条。
-            # 「跟随槽位」的绑定在保存时就把这两项清空了，所以它不会
-            # 凭空多出一层回退——"只回退一层"对两条路都成立。
+            # 跟随其他职责时沿用它的显式备用模型，实际调用仍归原职责。
             fallback_provider_id=stored.fallback_provider_id if stored else None,
             fallback_model_id=stored.fallback_model_id if stored else None,
         )

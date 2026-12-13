@@ -99,7 +99,8 @@ async def test_repair_must_reread_selected_copy_before_continuing(
     aid = await new_activity(logged_in)
     calls = []
 
-    async def choose(_s, _r, _p, context):
+    async def choose(_s, _r, _p, context, *, profile):
+        assert profile == "life.action"
         calls.append(context)
         if context["上一步真实结果"] and "write" in context["工具"]:
             return {"action": "write"}
@@ -218,7 +219,8 @@ async def test_derived_memory_only_in_originating_dm_and_revocation_wins(logged_
             select(ActivityRow.id).where(ActivityRow.intent_id == intent.intent_id)
         )
 
-    async def choose(_s, _r, _p, ctx):
+    async def choose(_s, _r, _p, ctx, *, profile):
+        assert profile == "life.action"
         return (
             {"action": "finish"} if ctx["上一步真实结果"] else {"action": "search", "query": "水彩"}
         )
@@ -265,7 +267,8 @@ async def test_changed_source_requires_explicit_fresh_observation(logged_in, mon
         key = source.item_id
     seen = []
 
-    async def choose(_s, _r, _p, ctx):
+    async def choose(_s, _r, _p, ctx, *, profile):
+        assert profile == "life.action"
         seen.append(ctx["上一步真实结果"])
         return {"action": "finish"} if seen[-1] else {"action": "search", "query": "作品编号"}
 

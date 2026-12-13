@@ -119,7 +119,7 @@ def action_formats(actions: list[str]) -> str:
 
 async def _decision(
     settings: Settings, router: ModelRouter | None, prompt: str, data: dict, *,
-    action_tools=(), wire_rows=None, timeout: float = 20.0,
+    profile: str, action_tools=(), wire_rows=None, timeout: float = 20.0,
 ) -> dict:
     if router is None:
         return {}
@@ -149,7 +149,7 @@ async def _decision(
             end_actions = ["postpone", "finish", "stop"] if "上一步真实结果" in data else []
             prompt += action_formats([*data["工具"], *end_actions])
         return await request_behavior(
-            router, cfg, prompt=prompt, observation=context,
+            router, cfg, profile=profile, prompt=prompt, observation=context,
             timeout=timeout,
         )
 
@@ -165,7 +165,7 @@ async def _decision(
             async with asyncio.timeout(timeout):
                 async for chunk, outcome in router.stream(
                     cfg,
-                    profile="dialogue.fast",
+                    profile=profile,
                     allow_fallback=False,
                     **action_choice.options(definitions),
                     messages=[
@@ -274,7 +274,8 @@ async def consider(
             if local_workshop.writable(settings.data_dir, settings.actor_id):
                 clues["可用能力"].append("保存作品新版本")
     choice = await _decision(
-        settings, router, MOTIVE, {"刚开始的时段": title, **clues}, timeout=MOTIVE_TIMEOUT_SECONDS,
+        settings, router, MOTIVE, {"刚开始的时段": title, **clues},
+        profile="life.action", timeout=MOTIVE_TIMEOUT_SECONDS,
     )
     goal = choice.get("goal")
     if choice.get("action") == "rest":
@@ -437,10 +438,11 @@ async def step(
     wire: list[dict] = []
     if action_tools:
         decision = await _decision(
-            settings, router, prompt, context, action_tools=action_tools, wire_rows=wire,
+            settings, router, prompt, context, profile="life.action",
+            action_tools=action_tools, wire_rows=wire,
         )
     else:
-        decision = await _decision(settings, router, prompt, context)
+        decision = await _decision(settings, router, prompt, context, profile="life.action")
     now = clock()
     async with session_scope() as session:
         await desktop.lock_device(session, settings.actor_id)

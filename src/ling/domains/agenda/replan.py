@@ -68,6 +68,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.agenda.timeline import (
     MODEL_KINDS,
+    OUTLINE_PROFILE,
     Anchor,
     OutlineValidationError,
     ScopedDraft,
@@ -115,9 +116,7 @@ logger = logging.getLogger("ling.domains.agenda.replan")
 # per actor per 计划日。与大纲（2 次 / 7,000）、细化（4 次 / 7,200）各算各的账，
 # 共用 `behavior_model_calls` 但按 `kind` 分开计。
 REPLAN_KIND = "replan"
-# 与大纲同一个职责：设计 §0 只有 `memory.extract` 一个行为模型职责，
-# 不为重排另开槽位（那会让"配好模型却配漏一个职责"变成静默失败）。
-REPLAN_PROFILE = "memory.extract"
+REPLAN_PROFILE = OUTLINE_PROFILE
 REPLAN_MAX_CALLS_PER_DAY = 2
 REPLAN_RESERVED_INPUT_TOKENS = 1500
 REPLAN_RESERVED_OUTPUT_TOKENS = 800
