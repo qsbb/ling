@@ -14,7 +14,7 @@ const issuePath = (id: string) => '/logs?issue=' + encodeURIComponent(id);
 const taskPath = (id: string) => tasksPath + '&task=' + encodeURIComponent(id);
 
 function section(id: string) {
-  if (id === 'stuck_turns' || id === 'cursor' || id.startsWith('cursor_')) return groups[0];
+  if (id === 'stuck_turns' || id === 'cursor' || id.startsWith('cursor_') || id.startsWith('onebot_paused_')) return groups[0];
   if (id === 'backup_age_hours') return groups[2];
   return groups[1];
 }
@@ -108,6 +108,7 @@ function Issue({ item, disabled }: { item: Check; disabled: boolean }) {
     '/settings/about': '版本与更新', '/settings/backup-restore': '备份与恢复',
     '/logs?view=events': '事件日志', '/logs?view=messages': '消息排查',
     '/settings/maintenance?view=tasks': '维护任务',
+    '/extensions': '渠道与设备',
   };
   return <>
     <h2>{item.title}</h2>

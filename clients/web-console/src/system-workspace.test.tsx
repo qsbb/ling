@@ -198,3 +198,15 @@ it('维护任务只读取对应更新号，不能拿另一任务冒充成功', a
   expect(fetch.mock.calls.map(([url]) => url).sort()).toEqual(['/v1/maintenance/tasks', '/v1/version/image-update']);
   expect(fetch.mock.calls.some(([, init]) => init.method === 'POST')).toBe(false);
 });
+
+it('群接收暂停时只引导到渠道核对，不显示补建或执行按钮', async () => {
+  mount('overview', '/logs', () => json({ checks: [{
+    id: 'onebot_paused_default', title: 'OneBot 群消息接收已暂停', status: 'warning',
+    detail: '实例 default 未启用群消息接收', advice: '检查部署配置',
+    action: null, target: null, href: '/extensions',
+  }] }));
+  const link = await screen.findByRole('link', { name: /渠道与设备/ });
+  expect(link.getAttribute('href')).toBe('/extensions');
+  expect(screen.queryByText('预检影响')).toBeNull();
+  expect(screen.queryByText('确认执行')).toBeNull();
+});

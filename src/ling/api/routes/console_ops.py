@@ -23,9 +23,11 @@ from ling.contracts.v1 import ErrorCode, StrictModel
 from ling.domains.conversation.service import visible_to_model
 from ling.infra.models import (
     AttentionCursorRow,
+    ConnectorInstance,
     ConsoleEvent,
     ConsoleMaintenance,
     Message,
+    OneBotRecoveryReceiver,
     Window,
     utcnow,
 )
@@ -221,6 +223,38 @@ async def overview(session: DbSession, auth: OwnerAuth, settings: SettingsDep) -
                 href="/settings/backup-restore"
                 if name == "backup_age_hours"
                 else "/logs?view=events",
+            )
+        )
+    # A paused receiver leaves no unread messages and consequently cannot be
+    # detected by a cursor check. Never suggest enabling an unbound account.
+    paused = await session.scalars(
+        select(OneBotRecoveryReceiver.instance_id)
+        # A legacy default receiver can predate the connector instance row.
+        .outerjoin(
+            ConnectorInstance,
+            (ConnectorInstance.scope == "onebot")
+            & (ConnectorInstance.instance_id == OneBotRecoveryReceiver.instance_id),
+        )
+        .where(
+            OneBotRecoveryReceiver.actor_id == settings.actor_id,
+            OneBotRecoveryReceiver.instance_id.not_in(settings.onebot_recovery_instances),
+            ConnectorInstance.enabled.is_not(False),
+            ConnectorInstance.deleted_at.is_(None),
+        )
+        .order_by(OneBotRecoveryReceiver.instance_id)
+    )
+    for instance in paused:
+        checks.append(
+            dict(
+                id=f"onebot_paused_{instance}",
+                title="OneBot 群消息接收已暂停",
+                status="warning",
+                detail=f"实例 {instance} 已绑定接收账号，但未启用群消息接收。私聊不受影响。",
+                advice="如需恢复，请在部署配置 LING_ONEBOT_RECOVERY_INSTANCES 中加入该实例，"
+                "重建 API 和 Worker，并核对反向连接。暂停期间的消息不会自动补收。",
+                action=None,
+                target=None,
+                href="/extensions",
             )
         )
     targets = list(

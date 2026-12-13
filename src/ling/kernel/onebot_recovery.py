@@ -130,6 +130,13 @@ async def bound_group_guard(app: Any, connector: Any, trusted: tuple[str, str] |
         return {"accepted": False, "recovery": "unknown", "status": "not_saved",
                 "reason": "storage_unavailable"}
     if bound:
+        # Paused traffic never reaches normal message diagnostics. Do not log
+        # sender, group, message contents or platform identifiers here.
+        if kind == "message":
+            logger.warning(
+                "OneBot 群消息接收已暂停，未入库。请核对已绑定实例的群消息恢复配置。",
+                extra={"event_name": "bound_group_intake_paused"},
+            )
         return {"accepted": False, "recovery": "paused_bound", "status": "rejected",
                 "reason": "bound_group_intake_paused"}
     return None

@@ -153,3 +153,81 @@ async def test_same_bound_instance_private_reply_still_delivers_to_private_fake(
     assert fake.sent and all(call["action"] == "send_private_msg"
                              and str(call["body"]["user_id"]) == ordinary.QQ_USER for call in fake.sent)
     assert (await _state(env))["events"] == []
+
+
+async def test_reverse_ws_paused_group_explains_missing_messages_without_archiving_them(
+    logged_in: TestEnv, caplog: pytest.LogCaptureFixture,
+) -> None:
+    import json
+
+    from connectors.onebot.ws_server import OneBotWsServer
+
+    from ling.infra.models import ConsoleEvent
+    from ling.ops.event_archive import archive_events
+
+    env = logged_in
+    async with httpx.AsyncClient(transport=httpx.MockTransport(Probe().handler)) as adapter:
+        connector = _connector(env, adapter)
+        assert await _bind(env, 0) == 1
+        server = OneBotWsServer(
+            host="127.0.0.1", port=0, app=env.app, connector=connector,
+            token="test-ws", trusted_instance_key=("onebot", "default"),
+        )
+        payload = json.dumps(_message(123, "private_text_not_for_logs"))
+        async with archive_events("api"):
+            # Same connection and payload, distinct causes. Only a paused binding produces this alert.
+            assert (await server.handle_raw(payload))["reason"] == "transport_unverified"
+            env.app.state.settings = replace(env.app.state.settings, onebot_recovery_instances=frozenset())
+            result = await server.handle_raw(payload, recovery_transport_verified=True)
+            assert result["reason"] == "bound_group_intake_paused" and not result["accepted"]
+        async with session_scope() as db:
+            assert not await db.scalar(select(OneBotRecoveryInput.id))
+            assert not await db.scalar(select(Message.id))
+            assert not await db.scalar(select(Turn.id))
+            events = [event for event in await db.scalars(select(ConsoleEvent.payload))
+                      if event.get("event_name") == "bound_group_intake_paused"]
+        assert len(events) == 1
+        assert server.status()["listener_history"]["last_recovery_reason"] == "bound_group_intake_paused"
+        assert events[0]["level"] == "warning" and "群消息接收已暂停" in events[0]["message"]
+        warnings = [r.getMessage() for r in caplog.records
+                    if getattr(r, "event_name", None) == "bound_group_intake_paused"]
+        assert len(warnings) == 1 and "群消息接收已暂停" in warnings[0]
+        for value in ("private_text_not_for_logs", str(GROUP), str(SENDER), RECEIVER):
+            assert value not in str(events) and value not in warnings[0]
+
+
+async def test_overview_distinguishes_bound_pause_from_enabled_or_ordinary(logged_in: TestEnv) -> None:
+    from ling.infra.models import ConnectorInstance
+
+    env = logged_in
+
+    async def paused() -> list[dict]:
+        response = await env.client.get("/v1/maintenance/overview")
+        assert response.status_code == 200
+        return [item for item in response.json()["checks"] if item["id"] == "onebot_paused_default"]
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(Probe().handler)) as adapter:
+        _connector(env, adapter)
+        env.app.state.settings = replace(env.app.state.settings, onebot_recovery_instances=frozenset())
+        assert await paused() == []
+        env.app.state.settings = replace(env.app.state.settings, onebot_recovery_instances=frozenset({"default"}))
+        assert await _bind(env, 0) == 1
+        assert await paused() == []
+        env.app.state.settings = replace(env.app.state.settings, onebot_recovery_instances=frozenset({"other"}))
+        (check,) = await paused()
+        assert check["status"] == "warning" and check["action"] is None
+        assert check["href"] == "/extensions" and "default" in check["detail"]
+        assert "LING_ONEBOT_RECOVERY_INSTANCES" in check["advice"]
+        async with session_scope() as db:
+            await db.merge(ConnectorInstance(
+                scope="onebot", instance_id="default", display_name="已停用", enabled=False,
+            ))
+        assert await paused() == []
+        async with session_scope() as db:
+            await db.merge(ConnectorInstance(
+                scope="onebot", instance_id="default", display_name="已启用", enabled=True,
+            ))
+        env.app.state.settings = replace(env.app.state.settings, onebot_recovery_instances=frozenset())
+        assert await paused() == [check]
+        env.app.state.settings = replace(env.app.state.settings, onebot_recovery_instances=frozenset({"default"}))
+        assert await paused() == []

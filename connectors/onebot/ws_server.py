@@ -54,7 +54,7 @@ _GENERATION_CLOSE_REASON = "onebot receiver generation changed"
 _RECOVERY_REASONS = frozenset({
     "access_denied", "invalid_event", "message_id_invalid", "message_too_large",
     "receiver_mismatch", "receiver_not_bound", "receiver_unverified", "recall_invalid",
-    "source_invalid", "storage_unavailable", "transport_unverified",
+    "source_invalid", "storage_unavailable", "transport_unverified", "bound_group_intake_paused",
 })
 
 

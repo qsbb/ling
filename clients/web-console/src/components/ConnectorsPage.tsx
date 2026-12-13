@@ -686,8 +686,9 @@ function OneBotRecoveryBinding({ instanceId }: { instanceId: string }) {
     }
   }
 
+  const paused = status?.mode === 'paused_bound' && !status.enabled;
   return (
-    <section className="connector-card" aria-label="群消息恢复">
+    <section className={paused ? 'connector-card connector-card--warn' : 'connector-card'} aria-label="群消息恢复">
       <h2 className="connector-card__title">群消息恢复</h2>
       {status?.enabled ? (
         <>
@@ -713,10 +714,16 @@ function OneBotRecoveryBinding({ instanceId }: { instanceId: string }) {
             <button type="button" onClick={() => setConfirming(true)}>重新核对当前账号</button>
           )}
         </>
+      ) : paused ? (
+        <>
+          <p role="status"><strong>群消息接收已暂停</strong>。新群消息不会归档或回复，私聊不受影响。已有档案保持只读。</p>
+          <p className="connector-card__guidance">
+            如需恢复，请在 API 和 Worker 的部署配置 <code>LING_ONEBOT_RECOVERY_INSTANCES</code> 中加入
+            实例 <code>{instanceId}</code>，重建两个容器并核对 NapCat 反向连接。暂停期间的消息不会自动补收。
+          </p>
+        </>
       ) : status ? (
-        <p>{status.mode === 'paused_bound'
-          ? '恢复接收已暂停。已绑定来源的新群消息不会归档或回复，已有档案保持只读；不会自动切回历史会话。私聊不受影响。'
-          : status.mode === 'ordinary'
+        <p>{status.mode === 'ordinary'
             ? '群消息按常规接话规则处理；是否回复取决于访问权限、注意力和角色判断。'
             : '恢复接收开关已关闭；当前后端未报告关闭后的实际路由，不能据此判定群回复已恢复。'}</p>
       ) : null}

@@ -772,6 +772,13 @@ it('群接收按真实模式解释；核对已有绑定需二次点击，旧后�
     backend = { enabled: false, mode, epoch };
     await page.reload({ waitUntil: 'domcontentloaded' });
     await expect.poll(() => panel.textContent()).toContain(text);
+    if (mode === 'paused_bound') {
+      expect(await panel.getByRole('status').textContent()).toContain('群消息接收已暂停');
+      expect(await panel.textContent()).toContain('LING_ONEBOT_RECOVERY_INSTANCES');
+      expect(await panel.textContent()).toContain('default');
+    } else {
+      expect(await panel.textContent()).not.toContain('LING_ONEBOT_RECOVERY_INSTANCES');
+    }
     expect(await panel.getByRole('button').count()).toBe(0);
   }
 }, TIMEOUT);
