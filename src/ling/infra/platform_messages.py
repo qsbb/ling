@@ -4,10 +4,12 @@ import hashlib
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from ling.infra.models import IdempotencyKey, Message, Window
 
 PLATFORM_MESSAGE_ID_SCOPE = "platform_msgid"
+PLATFORM_MESSAGE_ORIGIN_SCOPE = "platform_message_origin"
 ONEBOT_VIEW_SOURCE_SCOPE = "onebot_view_source"
 ONEBOT_ANONYMOUS_SENDER = "-"
 # Older OneBot implementations used this number as the group-anonymous placeholder.
@@ -26,9 +28,22 @@ def recall_keys(legacy: str, receiver: str, window_ref: str) -> tuple[str, str]:
     return notification_key(legacy, receiver, window_ref), legacy
 
 
+def media_event_key(event_id: str, origin: str | None) -> str:
+    if origin is None:
+        return event_id
+    return "legacy_" + hashlib.sha256((origin + event_id).encode()).hexdigest()
+
+
+async def has_recall_marker(session: AsyncSession, *, scopes: list[str], keys: set[str]) -> bool:
+    return await session.scalar(select(IdempotencyKey.id).where(
+        IdempotencyKey.scope.in_(scopes),
+        IdempotencyKey.key.in_(keys),
+    ).limit(1)) is not None
+
+
 async def platform_message_retracted(
     session: AsyncSession, *, window_id: str, platform_id: str, recall_key: str, recall_scopes: list[str],
-    receiver: str | None = None,
+    receiver: str | None = None, message_origin: str | None = None,
 ) -> bool:
     # A recall event also exists when the original event had no text message.
     window = await session.get(Window, window_id)
@@ -37,12 +52,9 @@ async def platform_message_retracted(
         keys.add(notification_key(recall_key, window.platform_account_ref or "", window.platform_reference))
         if not window.platform_account_ref and receiver:
             keys.add(notification_key(recall_key, receiver, window.platform_reference))
-    if await session.scalar(select(IdempotencyKey.id).where(
-        IdempotencyKey.scope.in_(recall_scopes),
-        IdempotencyKey.key.in_(keys),
-    ).limit(1)) is not None:
+    if await has_recall_marker(session, scopes=recall_scopes, keys=keys):
         return True
-    return await session.scalar(
+    query = (
         select(Message.id)
         .join(IdempotencyKey, IdempotencyKey.key == Message.id)
         .where(
@@ -50,5 +62,14 @@ async def platform_message_retracted(
             Message.retracted_at.is_not(None),
             IdempotencyKey.scope == PLATFORM_MESSAGE_ID_SCOPE,
             IdempotencyKey.result_ref == platform_id,
-        ).limit(1)
-    ) is not None
+        )
+    )
+    if message_origin:
+        # A row proven to belong to another receiver cannot withdraw this audio.
+        # Rows predating origin stamps still block an ambiguous read.
+        stamp = aliased(IdempotencyKey)
+        query = query.where(~select(stamp.id).where(
+            stamp.scope == PLATFORM_MESSAGE_ORIGIN_SCOPE, stamp.key == Message.id,
+            stamp.result_ref != message_origin,
+        ).exists())
+    return await session.scalar(query.limit(1)) is not None

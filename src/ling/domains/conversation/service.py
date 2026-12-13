@@ -76,6 +76,9 @@ from ling.infra.platform_messages import (
     ONEBOT_VIEW_SOURCE_SCOPE,
 )
 from ling.infra.platform_messages import PLATFORM_MESSAGE_ID_SCOPE as PLATFORM_MESSAGE_ID_SCOPE
+from ling.infra.platform_messages import (
+    PLATFORM_MESSAGE_ORIGIN_SCOPE as PLATFORM_MESSAGE_ORIGIN_SCOPE,
+)
 from ling.infra.platform_window import split_window_ref as split_window_ref
 from ling.infra.security import new_id
 
@@ -90,7 +93,6 @@ RECALLED_REPLY_EXCERPT = "原消息已撤回"
 _ATTACHMENT_KINDS = frozenset({"image", "sticker", "voice", "video", "file", "face"})
 _MESSAGE_ROLES = frozenset({"user", "actor", "system"})
 _WINDOWS_TABLE = cast(Table, Window.__table__)
-PLATFORM_MESSAGE_ORIGIN_SCOPE = "platform_message_origin"
 
 
 def platform_message_origin_key(instance_key: tuple[str, str], window_ref: str, receiver: str | None = None) -> str:

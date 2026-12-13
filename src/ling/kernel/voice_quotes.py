@@ -23,6 +23,7 @@ from ling.domains.media.text_reader import MAX_FILES
 from ling.domains.speech.transcription import QuotedVoiceSource, quote_was_retracted
 from ling.infra.asr_jobs import AsrJob
 from ling.infra.models import MediaEvidenceRow
+from ling.infra.platform_messages import media_event_key
 from ling.ports.config import allows_model_fallback
 from ling.ports.model import ChatMessageIn, ModelError
 
@@ -154,16 +155,17 @@ async def inspect_quoted_voice(
     actor_id: str, window_id: str, subject_id: str, namespace: str,
 ) -> QuotedVoice | None:
     """Read an existing transcript, or return the exact audio eligible for ASR."""
+    origin = source.get("message_origin")
     evidence_ids = (await session.scalars(
         select(MediaEvidenceRow.id).where(
             MediaEvidenceRow.actor_id == actor_id, MediaEvidenceRow.window_id == window_id,
             MediaEvidenceRow.subject_id == subject_id, MediaEvidenceRow.kind == "audio",
-            MediaEvidenceRow.source_event_id == source["event_id"],
+            MediaEvidenceRow.source_event_id == media_event_key(source["event_id"], origin),
         ).order_by(MediaEvidenceRow.created_at, MediaEvidenceRow.id)
     )).all()
     # Match either the original transcription or a previous explicit listen.
     quote_event_id = AsrJob.payload["quoted_voice"]["event_id"].as_string()
-    jobs = (await session.execute(
+    jobs_query = (
         select(AsrJob.state, AsrJob.text)
         .where(
             AsrJob.actor_id == actor_id, AsrJob.window_id == window_id,
@@ -178,7 +180,10 @@ async def inspect_quoted_voice(
             ),
             AsrJob.state.in_(("succeeded", "queued", "running")),
         ).order_by(AsrJob.queued_at.desc(), AsrJob.id.desc())
-    )).all()
+    )
+    if origin:
+        jobs_query = jobs_query.where(AsrJob.payload["message_origin"].as_string() == origin)
+    jobs = (await session.execute(jobs_query)).all()
     if not evidence_ids and not jobs:
         return None
     if await quote_was_retracted(session, source, window_id=window_id):

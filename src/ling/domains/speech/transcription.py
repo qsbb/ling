@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -30,6 +30,7 @@ class QuotedVoiceSource(TypedDict):
     platform_id: str
     recall_key: str
     recall_scopes: list[str]
+    message_origin: NotRequired[str]
 
 
 async def quote_was_retracted(
@@ -38,7 +39,7 @@ async def quote_was_retracted(
     return await platform_message_retracted(
         session, window_id=window_id, platform_id=source["platform_id"],
         recall_key=source["recall_key"], recall_scopes=source["recall_scopes"],
-        receiver=source["event_id"].partition(":")[0],
+        receiver=source["event_id"].partition(":")[0], message_origin=source.get("message_origin"),
     )
 
 

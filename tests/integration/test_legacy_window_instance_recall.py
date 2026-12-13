@@ -163,3 +163,63 @@ async def test_foreign_instance_cannot_recall_even_a_unique_new_group_message(
     assert (await _users())["alpha"].retracted_at is None
     assert (await _recall(logged_in, "alpha"))["reason"] == "retracted"
     assert (await _users())["alpha"].retracted_at is not None
+
+
+async def test_late_original_does_not_enter_another_turn_or_hide_peer(
+    logged_in, protocol_wire, monkeypatch,
+):
+    chat = await _ready(logged_in, monkeypatch)
+    assert (await _recall(logged_in, "alpha"))["reason"] == "unmatched"
+    await _send(logged_in, "alpha", _message("alpha", mention=True))
+    assert set(await _users()) == {"旧记录"}
+    assert not chat.requests
+    await _send(logged_in, "bravo", _message("bravo", mention=False))
+    assert set(await _users()) == {"旧记录", "bravo"}
+
+
+async def test_shared_window_quoted_audio_checks_the_recorded_origin(logged_in):
+    import hashlib
+
+    from ling.domains.consent.service import ConsentService
+    from ling.domains.conversation.service import (
+        PLATFORM_MESSAGE_ORIGIN_SCOPE,
+        platform_message_origin_key,
+    )
+    from ling.domains.media.service import MediaEvidenceService
+    from ling.infra.models import utcnow
+    from ling.kernel.voice_quotes import inspect_quoted_voice, make_quote_source
+
+    actor = logged_in.settings.actor_id
+    subject = logged_in.subject_id
+    ref = f"shared:private:{USER_ID}"
+    origins = {key: platform_message_origin_key(("onebot", key), ref, SELF_ID) for key in ("alpha", "bravo")}
+    async with session_scope() as db:
+        db.add(Window(
+            id=WINDOW, actor_id=actor, persona_id="persona_ling", subject_id=subject, channel="onebot",
+            title=ref, visibility="window_private", origin_status="unknown", origin_manually_bound=True,
+        ))
+        await db.flush()
+        await ConsentService(db).grant(subject_id=subject, scope="media.inbound")
+        db.add(Message(id="old", window_id=WINDOW, role="user", text="", sequence=1, retracted_at=utcnow()))
+        db.add(IdempotencyKey(id="mid", scope=PLATFORM_MESSAGE_ID_SCOPE, key="old", result_ref=str(MID)))
+        db.add(IdempotencyKey(id="origin", scope=PLATFORM_MESSAGE_ORIGIN_SCOPE, key="old", result_ref=origins["alpha"]))
+        media = MediaEvidenceService(db, actor_id=actor)
+        for name, origin in origins.items():
+            event = "legacy_" + hashlib.sha256(f"{origin}{SELF_ID}:{MID}".encode()).hexdigest()
+            await media.record(
+                subject_id=subject, window_id=WINDOW, media_ref=f"{name}.wav",
+                kind="audio", source_event_id=event,
+            )
+        await db.flush()
+        for name, origin in origins.items():
+            source = make_quote_source(f"{SELF_ID}:991", str(MID), "shared", recall_scopes=[])
+            assert source is not None
+            source["message_origin"] = origin
+            voice = await inspect_quoted_voice(
+                db, source, actor_id=actor, window_id=WINDOW, subject_id=subject, namespace="shared",
+            )
+            assert voice is not None
+            if name == "alpha":
+                assert not voice.items and "已被撤回" in voice.note
+            else:
+                assert [item["ref"] for item in voice.items] == ["bravo.wav"]

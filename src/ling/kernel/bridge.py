@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import hashlib
 import logging
 import random
 import re
@@ -53,6 +52,7 @@ from ling.domains.conversation.service import (
 from ling.domains.identity.service import IdentityService
 from ling.domains.media.service import MediaEvidenceError, MediaEvidenceService
 from ling.infra.models import IdempotencyKey, Message, Operation, Turn, Window
+from ling.infra.platform_messages import media_event_key
 from ling.infra.security import new_id
 from ling.kernel.autonomy import (
     AutonomyTurnService,
@@ -634,18 +634,19 @@ class InboundBridge:
                 await self._session.flush()
 
         client_turn_id = envelope.external_event_id
+        legacy_origin = None
         self._legacy_message_origin = None
         if window.origin_status == "unknown" and self._trusted_instance_key is not None:
             # 同一历史窗口内，两个实例的外部事件号可能完全相同。轮次和媒体
             # 证据使用同一个有来源的键，渠道协议仍使用原始事件号。
-            origin = platform_message_origin_key(
+            legacy_origin = platform_message_origin_key(
                 self._trusted_instance_key, envelope.window_ref,
                 getattr(self._connector, "configured_account_id", None),
             )
-            client_turn_id = "legacy_" + hashlib.sha256((origin + client_turn_id).encode()).hexdigest()
+            client_turn_id = media_event_key(client_turn_id, legacy_origin)
             if resume_message_id is None:
                 # 续跑不能替来源不明的历史消息补认当前实例。
-                self._legacy_message_origin = origin
+                self._legacy_message_origin = legacy_origin
         if not is_group and window.platform_identity is not None:
             # Equivalent OneBot transports may provision a different namespace
             # binding for the same verified native peer. The existing private
@@ -801,6 +802,8 @@ class InboundBridge:
                 }),
             )
             if source is not None:
+                if legacy_origin:
+                    source["message_origin"] = legacy_origin
                 voice = await inspect_quoted_voice(
                     self._session, source, actor_id=self._actor_id, window_id=window.id,
                     subject_id=subject_id, namespace=envelope.connector_instance,
@@ -849,13 +852,15 @@ class InboundBridge:
                     if self._trusted_instance_key is not None else None
                 ),
             }
+            if legacy_origin:
+                payload["message_origin"] = legacy_origin
             if quoted_source is not None:
                 payload["quoted_voice"] = quoted_source
             try:
                 job = await create_job(
                     self._session, window_id=window.id, subject_id=subject_id,
                     actor_id=self._actor_id,
-                    request_key=f"{envelope.connector_instance}:{envelope.external_event_id}",
+                    request_key=f"{envelope.connector_instance}:{client_turn_id}",
                     mode="send", config=runtime_snapshot.config, payload=payload,
                 )
                 if job.source_message_id:

@@ -557,6 +557,19 @@ async def _ordinary_inbound(app: Any, connector: Any, payload: dict, envelope: A
                 return {"accepted": False, "state": "uncertain", "reason": "上次处理结果未确认，已停止重复处理"}
             if not audio or not claimed.startswith(MixedAudioClaim.PENDING):
                 return {"accepted": True, "duplicate": True}
+        if not _resume and getattr(connector, "connector_id", None) == "onebot":
+            # Recall may have committed before the original event reached this process.
+            from ling.infra.platform_messages import has_recall_marker, recall_keys
+
+            _, _, mid = envelope.external_event_id.partition(":")
+            if mid and ":" not in mid:
+                legacy = f"{connector_instance}:recall:{mid}"
+                receiver = getattr(connector, "configured_account_id", None) or ""
+                if await has_recall_marker(
+                    session, scopes=[f"{event_scope}:recall"],
+                    keys=set(recall_keys(legacy, receiver, scene)) if trusted_instance_key else {legacy},
+                ):
+                    return {"accepted": True, "reason": "retracted"}
         if not has_audio or _resume:
             await session.commit()
 
