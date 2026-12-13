@@ -686,18 +686,22 @@ async def _read_graph_page(
     event_scope: list[Any], limit: int, offset: int,
 ) -> tuple[int, list[str]]:
     link = MemoryGraphEventSourceRow
-    memory_event_ids = select(link.event_id).join(MemoryRow, link.source_id == MemoryRow.id).where(
-        link.source_kind == "memory", _live_memory(subject_id, moment),
-    )
-    episode_event_ids = select(link.event_id).join(MemoryEpisode, link.source_id == MemoryEpisode.id).where(
-        link.source_kind == "episode", _live_episode(subject_id),
-    )
-    # IN is a semi-join: multiple qualifying sources are still one event.
-    # The count and page share one scoped result and one statement snapshot.
     event = MemoryGraphEventRow
-    visible = select(event.id, event.occurred_start).where(
-        *event_scope, event.id.in_(memory_event_ids.union_all(episode_event_ids)),
-    ).cte("visible_events")
+    # Restrict the links first. Joining the union of all eligible sources back
+    # to events can make PostgreSQL rescan that union for every event.
+    scoped = select(event.id, event.occurred_start, link.source_id, link.source_kind).join_from(
+        event, link, link.event_id == event.id,
+    ).where(*event_scope).cte("scoped_event_links")
+    cols = (scoped.c.id, scoped.c.occurred_start)
+    memory_events = select(*cols).join_from(scoped, MemoryRow, scoped.c.source_id == MemoryRow.id).where(
+        scoped.c.source_kind == "memory", _live_memory(subject_id, moment),
+    )
+    episode_events = select(*cols).join_from(scoped, MemoryEpisode, scoped.c.source_id == MemoryEpisode.id).where(
+        scoped.c.source_kind == "episode", _live_episode(subject_id),
+    )
+    # UNION deduplicates both within and across source types before counting
+    # and paging. Both branches project the event's own timestamp.
+    visible = memory_events.union(episode_events).cte("visible_events")
     count = select(func.count().label("total")).select_from(visible).subquery()
     page = select(visible).order_by(
         visible.c.occurred_start.desc(), visible.c.id.desc(),

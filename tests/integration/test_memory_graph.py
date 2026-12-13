@@ -359,6 +359,55 @@ async def test_split_graph_purge_between_reads_clears_both_parts_and_details(log
     assert blocked["events"] == blocked["themes"] == blocked["unclustered_event_ids"] == []
 
 
+async def test_graph_counts_each_visible_event_once_before_paging(logged_in: TestEnv) -> None:
+    owner = logged_in.subject_id
+    at = datetime(2026, 11, 12, 12, tzinfo=UTC)
+    async with session_scope() as session:
+        for key, ref in (("copy1", "shared"), ("copy2", "shared"), ("solo", "single"), ("moved", "lost")):
+            session.add(MemoryRow(
+                id=key, subject_id=owner, kind="assertion", text=key, origin="user_statement",
+                visibility="subject_private", source_window_id="window", source_event_ids=[ref],
+                valid_from=at,
+            ))
+        for key, ref in (("story", "shared"), ("archived", "lost")):
+            session.add(MemoryEpisode(
+                id=key, subject_id=owner, window_id="window", summary=key, origin="user_statement",
+                visibility="subject_private", source_event_ids=[ref], occurred_at=at + timedelta(minutes=1),
+            ))
+    async with session_scope() as session:
+        result = await build_memory_graph(session, subject_id=owner)
+        assert result.events == 3 and result.sources == 6
+        await session.execute(update(MemoryRow).where(MemoryRow.id == "moved").values(subject_id="other"))
+        await session.execute(update(MemoryEpisode).where(MemoryEpisode.id == "archived").values(archived_at=at))
+
+    async def page(offset: int = 0) -> dict:
+        response = await logged_in.client.get("/v1/memory/graph", params={
+            "part": "events", "limit": 1, "offset": offset, "from_at": at.isoformat(),
+        })
+        assert response.status_code == 200
+        return response.json()
+
+    first, second, beyond = await page(), await page(1), await page(2)
+    assert [p["total_events"] for p in (first, second, beyond)] == [2, 2, 2]
+    assert [p["has_more"] for p in (first, second, beyond)] == [True, False, False]
+    assert beyond["events"] == []
+    rows = [first["events"][0], second["events"][0]]
+    assert rows[0]["id"] > rows[1]["id"]  # Both events start at the same time.
+    assert sorted(sorted(e["source_ids"]) for e in rows) == [["copy1", "copy2", "story"], ["solo"]]
+
+    # The episode alone keeps the shared event visible, but moving its last
+    # source to a different subject must remove it from the exact count too.
+    async with session_scope() as session:
+        await session.execute(update(MemoryRow).where(MemoryRow.id.in_(["copy1", "copy2"])).values(retracted=True))
+    first, second = await page(), await page(1)
+    assert first["total_events"] == second["total_events"] == 2
+    assert sorted(p["events"][0]["source_ids"] for p in (first, second)) == [["solo"], ["story"]]
+    async with session_scope() as session:
+        await session.execute(update(MemoryEpisode).where(MemoryEpisode.id == "story").values(subject_id="other"))
+    last = await page()
+    assert last["total_events"] == 1 and not last["has_more"] and last["events"][0]["source_ids"] == ["solo"]
+
+
 async def test_graph_import_pairs_revalidated_for_page_count_and_off_page_themes(logged_in: TestEnv) -> None:
     from ling.infra.models import ActorAccount, MemoryImportForgetMarker, Subject, User
 
