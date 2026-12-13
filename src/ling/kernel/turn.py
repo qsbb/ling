@@ -18,7 +18,7 @@ import logging
 import re
 import time
 from collections import Counter
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta
 from functools import partial
@@ -1954,7 +1954,7 @@ class TurnCoordinator:
                     返回值是这个增量是否真的外发了（空串 = 没外发），
                     与原来那句 ``if not visible: continue`` 等价。
                     """
-                    nonlocal held_by_me, withheld, floor_settled, lease_lost
+                    nonlocal held_by_me, withheld, floor_settled
                     nonlocal voice_probe_text, voice_probe_done, voice_probe_selected
                     if not delta:
                         return ""
@@ -2045,10 +2045,13 @@ class TurnCoordinator:
                     visible = _visible(delta)
                     if voice_state or voice_probe_selected or guarded_stream:
                         visible = ""
-                    if self._stream_log is not None:
-                        self._stream_log.append(
-                            turn_id=turn_id, attempt=attempt, text=visible
-                        )
+                    await batches.push(visible)
+                    return visible
+
+                async def _emit_batch(visible: str) -> None:
+                    nonlocal held_by_me, floor_settled, lease_lost
+                    if not held_by_me or token.stopped:
+                        return
                     if self._speak_lease is not None:
                         renewed = await self._speak_lease.extend(  # type: ignore[attr-defined]
                             actor_id=self._actor_id,
@@ -2076,7 +2079,7 @@ class TurnCoordinator:
                             floor.held = False
                             floor_settled = True
                             lease_lost = True
-                            return ""
+                            return
                     elif self._arbiter is not None and not self._arbiter.extend(
                         window_id=window_id, turn_id=turn_id
                     ):
@@ -2092,18 +2095,24 @@ class TurnCoordinator:
                         floor.held = False
                         floor_settled = True
                         lease_lost = True
-                        return ""
+                        return
+                    # Never put a batch into the reconnect log before
+                    # rechecking the lease. A stop can arrive during the lock wait.
+                    if token.stopped:
+                        return
+                    if self._stream_log is not None:
+                        self._stream_log.append(turn_id=turn_id, attempt=attempt, text=visible)
                     if not visible:
                         # 这一段全是标记（或半个标记）：不要往前端推空片段
-                        return ""
+                        return
                     await queue.put(
                         TurnStreamEvent(
                             event="delta",
                             data={"text": visible, "turn_id": turn_id},
                         )
                     )
-                    return visible
 
+                batches = _VisibleBatches(_emit_batch, replay=tool_ledger.enabled)
                 wire_rows: list[dict[str, Any]] = []
                 try:
                     # 普通轮次与工具轮次走**同一段循环**（`_stream_main_text`）。
@@ -2121,20 +2130,21 @@ class TurnCoordinator:
                     from ling.models.tool_wire import collect_wire
 
                     with collect_wire() as wire_rows:
-                        await self._stream_main_text(
-                            messages=messages,
-                            window_id=window_id,
-                            config=config,
-                            profile=profile,
-                            token=token,
-                            queue=queue,
-                            floor=floor,
-                            ledger=tool_ledger,
-                            rounds=tool_rounds,
-                            on_visible=_push_visible,
-                            state=stream_state,
-                            allow_fallback=not worldbook_private,
-                        )
+                        async with batches:
+                            await self._stream_main_text(
+                                messages=messages,
+                                window_id=window_id,
+                                config=config,
+                                profile=profile,
+                                token=token,
+                                queue=queue,
+                                floor=floor,
+                                ledger=tool_ledger,
+                                rounds=tool_rounds,
+                                on_visible=_push_visible,
+                                state=stream_state,
+                                allow_fallback=not worldbook_private,
+                            )
                     # 原地写回的三个值：`delivered` 是下一段"出口清洗"的输入，
                     # `target_label` 进落库与日志，`error` 进 `_finalize`。
                     delivered = stream_state.delivered
@@ -4258,11 +4268,8 @@ class TurnCoordinator:
         所以这里只有一段循环，两种模式的区别只有**喂给 ``on_visible``
         的时机**：
 
-        - **普通轮次**（``ledger.enabled`` 为假）：与改动前逐字节相同——
-          每个文本增量立刻交给调用方的外发闭包。
-        - **工具轮次**：模型在**提出调用之前**说的话立刻外发（那时它还没
-          依赖任何结果）；一旦本步骤出现了工具调用，**后面的增量全部扣住**
-          直到本步骤结束。若最终这一步就是答案，调用方再把整段补发一次。
+        - 普通轮次逐片过滤，首段立即发出，后续可见文字合批核验发言权。
+        - 工具轮次先完整接收一步。只有最终没有提案的正文才进入同一出口。
 
         扣住了什么、为什么：中间步骤的文本可能依赖还没执行的结果
         （"现在是凌晨三点"）。先外发再执行，用户会看到一句可能不成立的断言；
@@ -5025,6 +5032,60 @@ def _stream_privacy(
     if not allow_fallback or any(message.images or message.videos for message in messages):
         return {"allow_fallback": False}
     return {}
+
+
+class _VisibleBatches:
+    """Batch only filtered output. There is at most one lease check in flight.
+
+    Time bounds a short burst even when the next model frame never arrives.
+    A tool step already buffered its entire answer, so drain it once on exit.
+    """
+
+    def __init__(self, emit: Callable[[str], Coroutine[Any, Any, None]], *, replay: bool) -> None:
+        self.emit = emit
+        self.replay = replay
+        self.first = True
+        self.pending: list[str] = []
+        self.size = 0
+        self.timer: asyncio.TimerHandle | None = None
+        self.sending: asyncio.Task[None] | None = None
+
+    def _take(self) -> str:
+        if self.timer is not None:
+            self.timer.cancel()
+            self.timer = None
+        text = "".join(self.pending)
+        self.pending.clear()
+        self.size = 0
+        return text
+
+    def _on_deadline(self) -> None:
+        self.sending = asyncio.create_task(self.emit(self._take()))
+
+    async def push(self, text: str) -> None:
+        if self.sending is not None:
+            await self.sending
+            self.sending = None
+        self.pending.append(text)
+        self.size += len(text)
+        if self.replay:
+            return
+        if (self.first and text) or self.size >= 64:
+            self.first = False
+            await self.emit(self._take())
+        elif self.timer is None:
+            self.timer = asyncio.get_running_loop().call_later(0.04, self._on_deadline)
+
+    async def __aenter__(self) -> None:
+        pass
+
+    async def __aexit__(self, exc_type, exc, tb) -> None:  # noqa: ANN001
+        if self.timer is not None:
+            self.timer.cancel()
+        if self.sending is not None:
+            await self.sending
+        if self.pending and exc_type is None:
+            await self.emit(self._take())
 
 
 @dataclass

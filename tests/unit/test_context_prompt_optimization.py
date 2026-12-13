@@ -545,7 +545,7 @@ def run_turn(inputs, monkeypatch):
     monkeypatch.setattr(ConversationService, "set_turn_state", AsyncMock())
     monkeypatch.setattr(turn_module.TurnCoordinator, "_finalize", finalized)
 
-    async def run(provider, *, turn_id):
+    async def run(provider, *, turn_id, lease=None, user_text="嗯"):
         config = EffectiveConfig(
             revision=3,
             providers={"fixture": ProviderConfig(provider_id="fixture", kind="fake", enabled=True)},
@@ -561,10 +561,11 @@ def run_turn(inputs, monkeypatch):
             actor_id=ACTOR,
             persona_id="persona-test",
             cancels=turn_module.CancelRegistry(),
+            speak_lease=lease,
             settings=SimpleNamespace(data_dir=inputs.data_dir),
         )
         queue = await coordinator.run_turn(
-            window_id=WINDOW, subject_id=SUBJECT, turn_id=turn_id, user_text="嗯", config=config
+            window_id=WINDOW, subject_id=SUBJECT, turn_id=turn_id, user_text=user_text, config=config
         )
         events = []
         while (event := await asyncio.wait_for(queue.get(), timeout=3)) is not None:
@@ -640,3 +641,62 @@ async def test_p4_telemetry_disk_error_cannot_break_turn_reply(tmp_path, run_tur
     assert not any(event.event == "turn.failed" for event in events)
     finalized.assert_awaited_once()
     assert finalized.await_args.kwargs["error"] is None
+
+
+@pytest.mark.parametrize("tools", [False, True])
+async def test_bursty_text_renews_per_visible_batch_and_preserves_the_first_delta(run_turn, monkeypatch, tools):
+    monkeypatch.setattr(turn_module._ToolLedger, "enabled", property(lambda self: tools))
+    monkeypatch.setattr(turn_module.TurnCoordinator, "_attach_tool_transcript", AsyncMock())
+    lease = SimpleNamespace(
+        acquire=AsyncMock(return_value=SimpleNamespace(acquired=True)),
+        extend=AsyncMock(return_value=True), release=AsyncMock(return_value=True),
+    )
+    answer = "好" * 64
+
+    class Burst(StreamFixture):
+        async def stream(self, request):
+            for char in answer:
+                yield ModelChunk(delta=char)
+                if not self.requests:
+                    self.requests.append(request)
+                    # Only the ordinary stream can safely speak before
+                    # knowing whether the model will request a tool.
+                    assert lease.extend.await_count == (0 if tools else 1)
+            yield ModelChunk(done=True, finish_reason="stop")
+
+    events, finalized, _ = await run_turn(Burst(), turn_id="burst", lease=lease)
+    text = [event.data["text"] for event in events if event.event == "delta"]
+    assert "".join(text) == answer == finalized.await_args.kwargs["delivered"]
+    assert len(text) == lease.extend.await_count < len(answer)
+    if not tools:
+        assert text[0] == answer[0]
+    assert lease.release.await_count == 1
+
+
+async def test_pending_delta_renews_before_next_model_frame_and_loss_suppresses_rest(run_turn):
+    second_check = asyncio.Event()
+
+    async def renew(**kwargs):
+        if lease.extend.await_count == 1:
+            return True
+        second_check.set()
+        return False
+
+    lease = SimpleNamespace(
+        acquire=AsyncMock(return_value=SimpleNamespace(acquired=True)),
+        extend=AsyncMock(side_effect=renew), release=AsyncMock(), leave=AsyncMock(return_value=True),
+    )
+
+    class Pause(StreamFixture):
+        async def stream(self, request):
+            yield ModelChunk(delta="已确认")
+            yield ModelChunk(delta="下一段")
+            await asyncio.wait_for(second_check.wait(), 1)
+            yield ModelChunk(delta="后续")
+            yield ModelChunk(done=True, finish_reason="stop")
+
+    events, finalized, _ = await run_turn(Pause(), turn_id="lost", lease=lease)
+    assert second_check.is_set()
+    assert [event.data["text"] for event in events if event.event == "delta"] == ["已确认"]
+    assert not finalized.await_args.kwargs["floor_held"]
+    assert lease.extend.await_count == 2
