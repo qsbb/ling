@@ -481,6 +481,32 @@ async def test_date_window_filters_members_before_recomputing_theme(logged_in: T
         assert response.json()[part] == body[part]
 
 
+async def test_theme_detail_keeps_only_the_requested_period_and_recomputes_terms(logged_in: TestEnv) -> None:
+    start = datetime(2026, 11, 12, 12, tzinfo=UTC)
+    async with session_scope() as session:
+        for index, summary in enumerate(("orchard before", "orchard pear before", "orchard pear after", "orchard after")):
+            session.add(MemoryRow(
+                id=f"fruit_{index}", subject_id=logged_in.subject_id, kind="assertion", text=summary,
+                origin="user_statement", visibility="subject_private", valid_from=start + timedelta(hours=index),
+            ))
+    async with session_scope() as session:
+        await build_memory_graph(session, subject_id=logged_in.subject_id)
+    graph = "/v1/memory/graph"
+    original = (await logged_in.client.get(graph + "?part=themes")).json()["themes"][0]
+    detail = f"{graph}/themes/{original['id']}"
+    complete = (await logged_in.client.get(detail)).json()
+    assert len(complete["events"]) == 4
+    assert {"before", "after"} <= set(complete["topic_terms"])
+    window = {"from_at": "2026-11-12T13:00:00Z", "to_at": "2026-11-12T15:00:00Z"}
+    preview = (await logged_in.client.get(graph, params={"part": "themes", **window})).json()["themes"][0]
+    subset = (await logged_in.client.get(detail, params=window)).json()
+    assert subset == {**preview, "events": complete["events"][1:3]}
+    assert "before" not in subset["topic_terms"] and "after" not in subset["topic_terms"]
+    assert (await logged_in.client.get(detail, params={"from_at": window["to_at"]})).status_code == 404
+    assert (await logged_in.client.get(detail, params={"to_at": window["from_at"]})).status_code == 404
+    assert (await logged_in.client.get(detail, params={**window, "to_at": window["from_at"]})).status_code == 422
+
+
 async def test_mixed_event_omits_blank_or_foreign_sources_after_build(logged_in: TestEnv) -> None:
     async with session_scope() as session:
         for key in ("kept", "blank", "foreign"):

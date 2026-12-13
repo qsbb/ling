@@ -83,8 +83,17 @@ async def event(event_id: str, auth: CurrentAuth, session: DbSession) -> dict:
 
 
 @router.get("/themes/{theme_id}")
-async def theme(theme_id: str, auth: CurrentAuth, session: DbSession) -> dict:
-    result = await read_theme(session, subject_id=auth.user.subject_id, theme_id=theme_id)
+async def theme(
+    theme_id: str,
+    auth: CurrentAuth,
+    session: DbSession,
+    from_at: datetime | None = Query(default=None),
+    to_at: datetime | None = Query(default=None),
+) -> dict:
+    _validate_range(from_at, to_at)
+    result = await read_theme(
+        session, subject_id=auth.user.subject_id, theme_id=theme_id, from_at=from_at, to_at=to_at,
+    )
     if result is None:
         raise LingError(ErrorCode.not_found, "这段时期概括暂时不可用", status_code=404)
     return result

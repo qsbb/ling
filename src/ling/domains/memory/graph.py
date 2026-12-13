@@ -620,17 +620,41 @@ def _event_payload(
     }
 
 
+def _event_scope(
+    subject_id: str, from_at: datetime | None, to_at: datetime | None,
+) -> list[Any]:
+    event = MemoryGraphEventRow
+    scope = [event.subject_id == subject_id, event.state == "active"]
+    if from_at is not None:
+        scope.append(event.occurred_end >= _aware(from_at))
+    if to_at is not None:
+        scope.append(event.occurred_start < _aware(to_at))
+    return scope
+
+
+def _theme_scope(
+    subject_id: str, from_at: datetime | None, to_at: datetime | None,
+) -> list[Any]:
+    theme = MemoryGraphThemeRow
+    scope = [theme.subject_id == subject_id, theme.state == "active"]
+    if from_at is not None:
+        scope.append(theme.period_end >= _aware(from_at))
+    if to_at is not None:
+        scope.append(theme.period_start < _aware(to_at))
+    return scope
+
+
 async def _load_events(
     session: AsyncSession, *, subject_id: str, event_ids: Sequence[str],
     moment: datetime, with_sources: bool = False,
+    from_at: datetime | None = None, to_at: datetime | None = None,
 ) -> tuple[list[dict[str, Any]], datetime | None]:
     """Batch live sources, preserving page or theme member order. Caller checks purge."""
     if not event_ids:
         return [], None
     rows = await session.scalars(select(MemoryGraphEventRow).where(
         MemoryGraphEventRow.id.in_(event_ids),
-        MemoryGraphEventRow.subject_id == subject_id,
-        MemoryGraphEventRow.state == "active",
+        *_event_scope(subject_id, from_at, to_at),
     ))
     by_id = {row.id: row for row in rows}
     if not by_id:
@@ -754,17 +778,9 @@ async def read_graph(
 ) -> dict[str, Any]:
     purging = await has_open_purge(session, subject_id=subject_id)
     state = "purging" if purging else "ready"
-    from_at = _aware(from_at) if from_at else None
-    to_at = _aware(to_at) if to_at else None
     moment = utcnow()
-    event_scope = [MemoryGraphEventRow.subject_id == subject_id, MemoryGraphEventRow.state == "active"]
-    theme_scope = [MemoryGraphThemeRow.subject_id == subject_id, MemoryGraphThemeRow.state == "active"]
-    if from_at is not None:
-        event_scope.append(MemoryGraphEventRow.occurred_end >= from_at)
-        theme_scope.append(MemoryGraphThemeRow.period_end >= from_at)
-    if to_at is not None:
-        event_scope.append(MemoryGraphEventRow.occurred_start < to_at)
-        theme_scope.append(MemoryGraphThemeRow.period_start < to_at)
+    event_scope = _event_scope(subject_id, from_at, to_at)
+    theme_scope = _theme_scope(subject_id, from_at, to_at)
 
     total = 0
     events: list[dict[str, Any]] = []
@@ -775,6 +791,7 @@ async def read_graph(
         )
         events, generated = await _load_events(
             session, subject_id=subject_id, event_ids=page_ids, moment=moment,
+            from_at=from_at, to_at=to_at,
         )
 
     # A theme-only request has no page. Its members must be re-authorized for
@@ -815,13 +832,14 @@ async def read_theme(
     *,
     subject_id: str,
     theme_id: str,
+    from_at: datetime | None = None,
+    to_at: datetime | None = None,
 ) -> dict[str, Any] | None:
     if await has_open_purge(session, subject_id=subject_id):
         return None
     theme = await session.scalar(select(MemoryGraphThemeRow).where(
         MemoryGraphThemeRow.id == theme_id,
-        MemoryGraphThemeRow.subject_id == subject_id,
-        MemoryGraphThemeRow.state == "active",
+        *_theme_scope(subject_id, from_at, to_at),
     ))
     if theme is None:
         return None
@@ -830,6 +848,7 @@ async def read_theme(
     ).order_by(MemoryGraphThemeMemberRow.position, MemoryGraphThemeMemberRow.event_id)))
     events, _ = await _load_events(
         session, subject_id=subject_id, event_ids=member_ids, moment=utcnow(), with_sources=True,
+        from_at=from_at, to_at=to_at,
     )
     if len(events) < 2:
         return None
