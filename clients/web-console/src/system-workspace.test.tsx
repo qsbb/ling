@@ -1,0 +1,169 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, expect, it, vi } from 'vitest';
+import { SystemWorkspace, type SystemView } from './components/SystemWorkspace';
+import { formatLogTime } from './logs/model';
+
+const owner = { id: 'demo', username: 'demo', role: 'owner', subject_id: 'demo', display_name: '测试' };
+const at = '2026-12-12T06:20:10.124Z';
+const issue = {
+  id: 'cursor_abc', title: '缺少查看计划', status: 'warning', detail: '1 个窗口', advice: '预检后补建',
+  action: 'schedule', target: 'window-1', href: null,
+};
+const task = {
+  id: 'task-1', title: '补建计划', operator: 'demo', action: issue.action, target: issue.target,
+  status: 'pending', created_at: at, detail: '尚需核验',
+};
+
+function json(data: unknown, status = 200) {
+  return new Response(JSON.stringify(data), { status, headers: { 'Content-Type': 'application/json' } });
+}
+
+function mount(view: SystemView, path: string, fetcher: (url: string, init: RequestInit) => Response, role = 'owner') {
+  window.history.replaceState(null, '', path);
+  const fetch = vi.fn(async (url: string, init: RequestInit) => fetcher(url, init));
+  vi.stubGlobal('fetch', fetch);
+  return { ...render(<SystemWorkspace user={{ ...owner, role }} view={view} />), fetch };
+}
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  window.history.replaceState(null, '', '/');
+});
+
+it('选择问题后只预检目标，确认只发送原令牌，重复查看不执行', async () => {
+  const { fetch } = mount('overview', '/logs', (url) => {
+    if (url.endsWith('overview')) return json({ checks: [issue] });
+    if (url.endsWith('preview')) return json({
+      token: 'plan', title: '补建计划', impact: '仅修改一个窗口', expires_at: new Date(Date.now() + 60000).toISOString(),
+    });
+    return json(task);
+  });
+  fireEvent.click(await screen.findByText('预检影响'));
+  expect(await screen.findByText('仅修改一个窗口')).toBeTruthy();
+  expect(fetch.mock.calls.map(([url]) => url)).toEqual(['/v1/maintenance/overview', '/v1/maintenance/preview']);
+  expect(JSON.parse(String(fetch.mock.calls[1]?.[1].body))).toEqual({ action: issue.action, target: issue.target });
+  fireEvent.click(screen.getByText('取消'));
+  expect(fetch).toHaveBeenCalledTimes(2);
+  fireEvent.click(screen.getByText('预检影响'));
+  const button = await screen.findByText('确认执行');
+  fireEvent.click(button);
+  fireEvent.click(button);
+  expect((await screen.findByText('查看任务与核验 →')).getAttribute('href')).toBe('/settings/maintenance?view=tasks&task=task-1');
+  expect(fetch).toHaveBeenCalledTimes(4);
+  expect(JSON.parse(String(fetch.mock.calls[3]?.[1].body))).toEqual({ token: 'plan' });
+  expect(screen.getByText('待核验')).toBeTruthy();
+});
+
+it('任务只读加载，明确核验后才显示已核验', async () => {
+  let verified = false;
+  const { fetch } = mount('tasks', '/settings/maintenance?view=tasks&task=task-1', (url) => {
+    if (url.endsWith('/verify')) verified = true;
+    const state = verified ? { ...task, status: 'verified', detail: '已读取计划' } : task;
+    return json(url.endsWith('/verify') ? state : { items: [state] });
+  });
+  const button = await screen.findByText('核验结果');
+  expect(fetch.mock.calls.map(([url]) => url)).toEqual(['/v1/maintenance/tasks']);
+  fireEvent.click(button);
+  expect(await screen.findByText('已读取计划')).toBeTruthy();
+  expect(fetch.mock.calls.filter(([, init]) => init.method === 'POST').map(([url]) => url))
+    .toEqual(['/v1/maintenance/tasks/task-1/verify']);
+  expect(screen.queryByText('核验结果')).toBeNull();
+});
+
+it('检查按分区显示，失联保留过期数据，权限撤销清空快照', async () => {
+  let status = 200;
+  mount('checks', '/settings/maintenance', () => json({ checks: [issue] }, status));
+  expect(await screen.findByText('消息与记忆')).toBeTruthy();
+  status = 503;
+  fireEvent.click(screen.getByText('刷新'));
+  expect(await screen.findByText(/数据已过期/)).toBeTruthy();
+  expect(screen.getByText('缺少查看计划')).toBeTruthy();
+  status = 403;
+  fireEvent.click(screen.getByText('刷新'));
+  expect(await screen.findByText(/权限不足/)).toBeTruthy();
+  expect(screen.queryByText('缺少查看计划')).toBeNull();
+});
+
+it('管理员与普通账号都不能发起仅所有者可见的请求', async () => {
+  const { fetch, rerender } = mount('overview', '/logs', () => json({}), 'admin');
+  expect(screen.getByText('消息排查 →')).toBeTruthy();
+  rerender(<SystemWorkspace user={{ ...owner, role: 'admin' }} view="tasks" />);
+  expect(screen.getByText(/只有所有者可以/)).toBeTruthy();
+  rerender(<SystemWorkspace user={{ ...owner, role: 'member' }} view="events" />);
+  expect(screen.getByText(/只有所有者或管理员/)).toBeTruthy();
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it('第二条才回只查服务端已关联的邻居，投递未知单独筛选', async () => {
+  const phase = { at, reason: '', reason_label: '等待证据', status: 'waiting' };
+  const item = { channel: 'onebot', is_group: false, current: phase, history: [] };
+  const items = [
+    { ...item, id: 'unrelated' },
+    { ...item, id: 'before', next_id: 'after' },
+    { ...item, id: 'after', current: { ...phase, status: 'delivered' } },
+    { ...item, id: 'uncertain', current: { ...phase, status: 'delivery_unknown', turn_id: 't' } },
+  ];
+  mount('messages', '/logs?view=messages', () => json({ items, history_limit: 8 }));
+  await screen.findByText('before');
+  fireEvent.click(screen.getByText('第二条才回'));
+  expect(screen.getByTestId('inbound-trace-row').dataset.messageId).toBe('before');
+  expect(screen.queryByText('unrelated')).toBeNull();
+  expect(screen.getByText('同人下一条 →').getAttribute('href')).toBe('/logs?view=messages&entry=after');
+  fireEvent.click(screen.getByText('发送不确定'));
+  expect(screen.getByTestId('inbound-trace-row').dataset.messageId).toBe('uncertain');
+  expect(screen.getByText('关联日志 →').getAttribute('href')).toBe('/logs?view=events&turn_id=t');
+  expect(screen.getAllByText(formatLogTime(at))).toHaveLength(1);
+});
+
+it('耗时空值不参加统计，0 毫秒保留，同轮两次尝试可以单独查看', async () => {
+  const base = { turn_id: 't', created_at: at, channel: 'onebot', total_ms: null, first_delivery_ms: null };
+  mount('performance', '/logs?view=performance', () => json({ items: [
+    { ...base, attempt: 1, model_id: 'first' },
+    { ...base, attempt: 2, model_id: 'second', total_ms: 0 },
+  ] }));
+  expect(await screen.findByText(/有效样本 1 \/ 2/)).toBeTruthy();
+  expect(screen.getByText('first')).toBeTruthy();
+  fireEvent.click(screen.getByText('t · #2'));
+  expect(screen.getByText('second')).toBeTruthy();
+  expect(screen.getAllByText('0 ms').length).toBeGreaterThan(1);
+});
+
+it('暂停冻结已读行，断线后按原游标补读并显示缺口', async () => {
+  let count = 0;
+  const { fetch } = mount('events', '/logs?view=events&trace_id=test-id', () => {
+    count++;
+    if (count === 2) return json({}, 503);
+    return json({ cursor: count, gap: count === 3, has_more: false, items: [
+      { cursor: count, timestamp: at, logger: 'ling.demo', process: 'worker', level: 'info', message: '消息' + count },
+    ] });
+  });
+  expect(await screen.findByText('消息1')).toBeTruthy();
+  fireEvent.click(screen.getByTestId('logs-pause'));
+  fireEvent.click(screen.getByTestId('logs-refresh'));
+  expect(await screen.findByText(/数据已过期/)).toBeTruthy();
+  expect(screen.getByText('消息1')).toBeTruthy();
+  fireEvent.click(screen.getByTestId('logs-refresh'));
+  expect(await screen.findByText(/部分记录缺失/)).toBeTruthy();
+  expect(screen.getByText('1 条新事件')).toBeTruthy();
+  expect(screen.queryByText('消息3')).toBeNull();
+  fireEvent.click(screen.getByTestId('logs-pause'));
+  expect(await screen.findByText('消息3')).toBeTruthy();
+  expect(fetch.mock.calls.slice(0, 3).map(([url]) => url)).toEqual([
+    '/v1/logs/events?trace_id=test-id&limit=100',
+    '/v1/logs/events?trace_id=test-id&limit=100&after=1',
+    '/v1/logs/events?trace_id=test-id&limit=100&after=1',
+  ]);
+  fireEvent.change(screen.getByLabelText('日志来源'), { target: { value: 'ling.demo' } });
+  await waitFor(() => expect(fetch.mock.calls.at(-1)?.[0]).toContain('logger=ling.demo'));
+  expect(fetch.mock.calls.at(-1)?.[0]).not.toContain('after=');
+});
+
+it('维护任务只读取对应更新号，不能拿另一任务冒充成功', async () => {
+  const { fetch } = mount('tasks', '/settings/maintenance?view=tasks&update=old', (url) =>
+    url.endsWith('image-update') ? json({ task: { request_id: 'other', state: 'succeeded' } }) : json({ items: [] }));
+  expect(await screen.findByText(/没有返回这个编号的任务/)).toBeTruthy();
+  expect(fetch.mock.calls.map(([url]) => url).sort()).toEqual(['/v1/maintenance/tasks', '/v1/version/image-update']);
+  expect(fetch.mock.calls.some(([, init]) => init.method === 'POST')).toBe(false);
+});

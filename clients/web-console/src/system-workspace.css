@@ -1,0 +1,166 @@
+.page.system-workspace {
+  container: system / inline-size;
+  gap: 16px;
+  font-size: 14px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.system-workspace > * { flex: none; min-width: 0; }
+.system-workspace :is(h2, h3, p, dl, dd) { margin: 0; }
+.system-workspace h2 { font-size: 17px; line-height: 1.5; }
+.system-workspace h3 { font-size: 14px; }
+.system-workspace p { color: var(--ink-soft); }
+.system-workspace small, .system-workspace time, .system-workspace code {
+  font-size: 12px;
+  color: var(--ink-soft);
+  font-variant-numeric: tabular-nums;
+}
+.system-workspace .panel { min-width: 0; padding: 20px; }
+.sys-header, .sys-actions, .sys-controls, .sys-filters, .sys-pair {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.sys-header, .sys-controls { justify-content: space-between; }
+.sys-link { text-decoration: none; color: var(--accent); font-weight: 600; font-size: 13px; }
+.sys-link:hover { text-decoration: underline; }
+.sys-filters { gap: 4px; }
+.sys-filters button {
+  background: none;
+  padding: 7px 12px;
+  border: 1px solid transparent;
+  color: var(--ink-soft);
+  border-radius: 8px;
+  font-size: 13px;
+}
+.sys-filters button:hover { background: var(--paper-hover); }
+.sys-filters button[aria-pressed=true] {
+  color: var(--accent);
+  font-weight: 600;
+  border-color: var(--line);
+  background: var(--accent-soft);
+}
+.sys-controls :is(input, select) {
+  background: var(--paper-raised);
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  padding: 8px 12px;
+  color: var(--ink);
+  min-width: 0;
+  max-width: 100%;
+  font-size: 13px;
+}
+.sys-controls input { width: 210px; }
+.sys-pair { flex-wrap: nowrap; gap: 6px; }
+.sys-split {
+  display: grid;
+  grid-template-columns: minmax(310px, 2fr) minmax(0, 3fr);
+  align-items: start;
+  gap: 16px;
+}
+.system-workspace .sys-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: max(40vh, calc(100dvh - 300px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 10px;
+}
+.system-workspace .sys-list:only-child { grid-column: 1 / -1; }
+.sys-list > :is(p, small, a) { padding: 6px 10px; }
+.sys-group, .sys-detail, .sys-plan, .sys-trend {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  align-items: stretch;
+}
+.sys-detail > :is(button, a) { align-self: flex-start; }
+.sys-row {
+  display: grid;
+  gap: 6px;
+  width: 100%;
+  background: none;
+  padding: 13px 12px;
+  text-align: left;
+  border: 1px solid transparent;
+  color: var(--ink);
+  border-radius: 10px;
+  min-width: 0;
+  flex-shrink: 0;
+}
+.sys-row > span { display: flex; justify-content: space-between; gap: 10px; align-items: center; }
+.sys-row > span:last-child { color: var(--ink-soft); font-size: 13px; }
+.sys-row > span > :is(time, .sys-tag) { flex-shrink: 0; }
+button.sys-row:hover { background: var(--paper-hover); }
+.sys-row[aria-pressed=true] { background: var(--accent-soft); border-color: var(--line); }
+.sys-row[aria-pressed=true] strong { color: var(--accent); }
+.sys-tag {
+  color: var(--ink-soft);
+  background: var(--paper-sunken);
+  border-radius: 6px;
+  padding: 3px 9px;
+  font-size: 12px;
+  font-weight: 500;
+}
+.sys-tag:is([data-state=critical], [data-state=failed]) { color: var(--danger); background: var(--danger-soft); }
+.sys-tag:is([data-state=warning], [data-state=pending]) { color: var(--warn); background: var(--warn-soft); }
+.sys-tag:is([data-state=ok], [data-state=verified]) { color: var(--ok); background: var(--ok-soft); }
+.sys-group .sys-row { border-top: 1px solid var(--line); border-radius: 0; }
+.sys-group { gap: 0; }
+.sys-group h2 { margin-bottom: 12px; }
+.sys-plan { background: var(--paper-sunken); padding: 16px; border-radius: 10px; }
+.sys-divider { border-top: 1px solid var(--line); padding-top: 14px; }
+.system-workspace .sys-alert { color: var(--warn); background: var(--warn-soft); padding: 12px; border-radius: 8px; }
+.sys-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 8px 18px; font-size: 13px; }
+.sys-facts dt { color: var(--ink-soft); }
+.system-workspace .sys-back { display: none; }
+.sys-measures { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; color: var(--ink-soft); font-size: 12px; }
+.sys-measures strong { display: block; font-size: 17px; color: var(--ink); font-variant-numeric: tabular-nums; }
+.sys-bars { display: grid; gap: 10px; font-size: 13px; }
+.sys-bars > div { display: grid; align-items: center; gap: 8px; grid-template-columns: 8em 1fr 6em; }
+.sys-bars dd:last-child { text-align: end; font-variant-numeric: tabular-nums; }
+.sys-bars dd:first-of-type { height: 7px; border-radius: 4px; background: var(--paper-sunken); }
+.sys-bars i { display: block; height: 100%; border-radius: inherit; background: var(--accent); }
+.sys-chart {
+  display: flex;
+  height: 88px;
+  gap: 2px;
+  overflow-x: auto;
+  border-bottom: 1px solid var(--line);
+  background: repeating-linear-gradient(transparent 0 24%, var(--line-hairline) 24% 25%);
+}
+.sys-chart button {
+  display: flex;
+  flex: 1 0 4px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  align-items: flex-end;
+  justify-content: center;
+  max-width: 44px;
+}
+.sys-chart button i { background: var(--accent); opacity: .42; width: 96%; border-radius: 4px 4px 0 0; }
+.sys-chart button:is(:hover, [aria-pressed=true]) i { opacity: 1; }
+.system-workspace .logs__viewport { flex: 1 0 260px; }
+.system-workspace .logs__settings { position: relative; }
+.system-workspace .logs__trace-row summary { padding-left: 0; }
+.system-workspace .logs__trace-facts { margin: 0; padding-left: 0; }
+@container system (max-width: 730px) {
+  .sys-split { display: block; }
+  .sys-split[data-focus=false] .sys-detail, .sys-split[data-focus=true] .sys-list { display: none; }
+  .system-workspace .sys-back { display: inline-flex; }
+  .system-workspace .sys-list { max-height: none; }
+  .system-workspace .panel { padding: 14px; }
+  .system-workspace .sys-list { padding: 6px; }
+  .sys-actions { gap: 8px 12px; }
+  .sys-controls { gap: 10px; }
+  .sys-controls input, .sys-pair { width: 100%; }
+  .sys-pair select { flex-shrink: 0; }
+  .sys-filters button { min-height: 40px; padding: 6px 9px; }
+  .sys-bars > div { grid-template-columns: 6em 1fr 5em; }
+  .sys-row { padding: 12px 9px; }
+  .sys-chart button { flex-basis: 12px; }
+}

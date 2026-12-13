@@ -356,7 +356,7 @@ export function LogsList({
         const identity = JSON.stringify([entry.timestamp, entry.logger, entry.event_name, entry.message, entry.trace_id, entry.attributes]);
         const occurrence = (occurrences.get(identity) ?? 0) + 1;
         occurrences.set(identity, occurrence);
-        const rowKey = `${identity}:${occurrence}`;
+        const rowKey = 'cursor' in entry && typeof entry.cursor === 'number' ? `cursor:${entry.cursor}` : `${identity}:${occurrence}`;
         const attrs = entry.attributes;
         const inbound = entry.event_name === 'inbound_received' ? attrs?.attributes as Record<string, unknown> | undefined : undefined;
         const inboundId = inbound?.inbound_diagnostic_id;
@@ -438,6 +438,7 @@ export function LogsList({
                 <dl>
                   <dt>时间</dt><dd>{formatLogTimestampFull(entry.timestamp)}</dd>
                   <dt>来源</dt><dd>{entry.logger}</dd>
+                  {'process' in entry && typeof entry.process === 'string' && <><dt>进程</dt><dd>{entry.process}</dd></>}
                   {entry.event_name ? <><dt>事件</dt><dd>{entry.event_name}</dd></> : null}
                   {typeof inbound?.reason === 'string' && inbound.reason ? <><dt>原因</dt><dd>{inbound.reason}</dd></> : null}
                   {lightText ? <><dt>轻互动</dt><dd>{light.map((tag) => tag.text).join(' · ')}</dd></> : null}

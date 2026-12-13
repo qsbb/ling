@@ -19,7 +19,7 @@ function showBoolean(value: boolean | null | undefined): string {
   return value == null ? '未记录' : value ? '是' : '否';
 }
 
-const statuses: Record<InboundTracePhase['status'], string> = {
+export const statuses: Record<InboundTracePhase['status'], string> = {
   waiting: '等待处理',
   processing: '正在处理',
   model_silence: '未回复 · 模型选择',
@@ -97,12 +97,12 @@ function PhaseFacts({ phase, groupEvidence = false, historical = false }: { phas
   );
 }
 
-function TraceRow({ entry }: { entry: InboundTraceEntry }) {
+export function TraceRow({ entry, expanded }: { entry: InboundTraceEntry; expanded?: boolean }) {
   const { current, id, history, channel, is_group: isGroup } = entry;
   const groupEvidence = channel === 'onebot' && isGroup === true;
   return (
     <li className="logs__trace-row" data-testid="inbound-trace-row" data-message-id={id}>
-      <details>
+      <details open={expanded}>
         <summary>
           <span className="logs__trace-status" data-status={current.status}>{statuses[current.status] ?? '处理状态未记录'}</span>
           <span className="logs__trace-time">

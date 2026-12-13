@@ -1,0 +1,121 @@
+import { useEffect, useReducer, useState, type ReactNode } from 'react';
+import { ApiError } from '../../api';
+import { navigate } from '../../route';
+
+export const tasksPath = '/settings/maintenance?view=tasks';
+export const messagesPath = '/logs?view=messages';
+export const performancePath = '/logs?view=performance';
+export const eventsPath = '/logs?view=events';
+
+export function Link({ to, children }: { to: string; children: ReactNode }) {
+  return <a className="sys-link" href={to} onClick={(e) => {
+    if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || e.button !== 0) return;
+    e.preventDefault();
+    navigate(to);
+  }}>{children}</a>;
+}
+
+export function shortId(id: string) {
+  return id.length > 14 ? id.slice(0, 7) + '…' + id.slice(-5) : id;
+}
+
+export function dateText(value: string | number) {
+  const date = new Date(value);
+  return isNaN(date.getTime()) ? '时间未记录' : date.toLocaleString('zh-CN', { hour12: false });
+}
+
+export function channelText(channel: string) {
+  const channels: Record<string, string> = { onebot: 'QQ · OneBot', qqbot: 'QQ 官方机器人', web: 'Web 对话' };
+  return channels[channel] ?? (channel || '渠道未记录');
+}
+
+export function denied(error: unknown) {
+  return error instanceof ApiError && [401, 403].includes(error.status);
+}
+
+export function failure(error: unknown) {
+  if (denied(error)) return '登录已失效或权限不足。';
+  if (error instanceof ApiError) {
+    if (error.status === 404) return '当前服务没有提供这项记录或接口。';
+    if (error.status === 409 || error.status === 410) return '状态已变化或预检已过期，请刷新后重新检查。';
+    if (error.status === 422 || error.status === 400) return '请求条件无效，请检查编号或筛选条件。';
+  }
+  return '未能连接到服务或获取有效结果，请稍后重试。';
+}
+
+interface Snapshot<T> {
+  value?: T;
+  error?: unknown;
+  time?: number;
+  loading: boolean;
+}
+
+/** Mount per identity and resource. Keep the last known snapshot on transport failure only. */
+export function useRead<T>(read: (signal: AbortSignal) => Promise<T>, interval = 0, paused = false) {
+  const [result, setResult] = useState<Snapshot<T>>({ loading: true });
+  const [revision, refresh] = useReducer((n: number) => n + 1, 0);
+  useEffect(() => {
+    if (paused) return;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const poll = async () => {
+      try {
+        const value = await read(controller.signal);
+        if (!controller.signal.aborted) setResult({ value, time: Date.now(), loading: false });
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        setResult((prev) => ({ ...(denied(error) ? {} : prev), error, loading: false }));
+        if (denied(error)) return;
+      }
+      if (interval && !controller.signal.aborted) timer = setTimeout(poll, interval);
+    };
+    setResult((prev) => ({ ...prev, loading: true }));
+    void poll();
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [read, revision, interval, paused]);
+  return { ...result, refresh };
+}
+
+export function Notice({ error, time, loading }: { error?: unknown; time?: number; loading?: boolean }) {
+  if (error) return (
+    <p role="alert" className="sys-alert">
+      {failure(error)}{time != null && ' 上次读取于 ' + dateText(time) + '，下方数据已过期。'}
+    </p>
+  );
+  return !time && loading ? <p role="status">正在读取…</p> : null;
+}
+
+export function Header({ title, source, children }: {
+  title: string; source?: { loading: boolean; refresh: () => void }; children?: ReactNode;
+}) {
+  return <header className="sys-header">
+    <h1 className="page__title">{title}</h1>
+    <div className="sys-actions">
+      {children}
+      {source && <button className="button button--small" disabled={source.loading} onClick={source.refresh}>
+        {source.loading ? '读取中…' : '刷新'}
+      </button>}
+    </div>
+  </header>;
+}
+
+export function Filters<T extends string>({ choices, value, set, label }: {
+  label: string; choices: Record<T, string>; value: T; set: (choice: T) => void;
+}) {
+  return <div className="sys-filters" role="group" aria-label={label}>
+    {(Object.keys(choices) as T[]).map((key) => <button key={key} aria-pressed={value === key}
+      onClick={() => set(key)}>{choices[key]}</button>)}
+  </div>;
+}
+
+export function Split({ list, detail, focused, back }: {
+  list: ReactNode; detail: ReactNode; focused: boolean; back: () => void;
+}) {
+  return <div className="sys-split" data-focus={focused && !!detail}>
+    <section className="panel sys-list">{list}</section>
+    {detail && <section className="panel sys-detail">
+      <button className="ghost-button sys-back" onClick={back}>← 返回列表</button>
+      {detail}
+    </section>}
+  </div>;
+}
