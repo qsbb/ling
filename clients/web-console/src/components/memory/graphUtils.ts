@@ -183,6 +183,35 @@ export function findSummaryEvent(
   return null;
 }
 
+function sameIds(before: string[], after: string[]): boolean {
+  return before.length === after.length && before.every((id, i) => id === after[i]);
+}
+
+export function sameGraphEvent(before: MemoryGraphEvent, after: MemoryGraphEvent): boolean {
+  return before.id === after.id && before.summary === after.summary &&
+    before.visibility === after.visibility && before.source_visibility === after.source_visibility &&
+    before.source_window_id === after.source_window_id && before.source_count === after.source_count &&
+    before.occurred_start === after.occurred_start && before.occurred_end === after.occurred_end &&
+    sameIds(before.source_ids, after.source_ids) && sameIds(before.source_event_ids, after.source_event_ids);
+}
+
+// A member removed by a later authorization check must not reappear as an
+// independent event. Compare the overlapping page, not just the theme count.
+export function sameGraphTheme(
+  before: MemoryGraphTheme, after: MemoryGraphThemeDetail, page: MemoryGraphEvent[],
+): boolean {
+  if (before.id !== after.id || before.summary !== after.summary ||
+      before.visibility !== after.visibility || before.source_visibility !== after.source_visibility ||
+      before.source_window_id !== after.source_window_id ||
+      !sameIds(before.topic_terms, after.topic_terms) || !sameIds(before.event_ids, after.event_ids) ||
+      !sameIds(after.event_ids, after.events.map(event => event.id))) return false;
+  const current = new Map(page.map(event => [event.id, event]));
+  return after.events.every(event => {
+    const original = current.get(event.id);
+    return !original || sameGraphEvent(original, event);
+  });
+}
+
 export function computeGraphPagination(
   data: MemoryGraphResponse | null,
   limit: number,

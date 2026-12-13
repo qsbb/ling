@@ -196,3 +196,31 @@ it('搜索里的问号属于内容，后面的参数仍然参与路由', () => {
   expect(memoryQueryFromHref('/memory?q=x?y&tab=content')).toBe('x?y');
   expect(memoryQueryFromHref('/memory?q=x%3Fy&tab=content')).toBe('x?y');
 });
+
+it.each(['member', 'source', 'title', 'event', 'unchanged'])('展开详情时核对已显示的记忆及其来源 %s', async change => {
+  const page = vi.spyOn(api, 'memoryGraphEvents').mockResolvedValueOnce(events)
+    .mockResolvedValue({ ...events, total_events: 0, events: [] });
+  vi.spyOn(api, 'memoryGraphThemes').mockResolvedValue(themes);
+  const members = events.events.slice(1).map(item => ({ ...item, sources: [] }));
+  if (change === 'member') members.shift();
+  if (change === 'source') members[0]!.source_ids = ['replacement'];
+  if (change === 'event') members[0]!.summary = '已经更改';
+  const theme = themes.themes[0]!;
+  vi.spyOn(api, 'memoryGraphTheme').mockResolvedValue({
+    ...theme, summary: change === 'title' ? '更新的主题' : theme.summary,
+    events: members, event_ids: members.map(item => item.id),
+  });
+  vi.spyOn(api, 'memoryGraphEvent').mockResolvedValue(members[0]!);
+  const { container } = render(<MemoryGraphWorkspace />);
+  const button = await screen.findByTestId('mg-theme-node');
+  fireEvent.click(change === 'event' ? container.querySelector('button[data-event-id="e2"]')! : button);
+  if (change === 'unchanged') {
+    await screen.findByTestId('mg-theme-inspector');
+    await waitFor(() => expect(screen.getByText('合成事件e2', { selector: '.mg-event-star__label' })).toBeTruthy());
+    expect(page).toHaveBeenCalledOnce();
+  } else {
+    await waitFor(() => expect(page).toHaveBeenCalledTimes(2));
+    expect(screen.queryByTestId('mg-theme-inspector')).toBeNull();
+    expect(screen.queryAllByTestId('mg-event-node')).toHaveLength(0);
+  }
+});

@@ -40,6 +40,8 @@ import {
   IDLE_THEME_DETAIL,
   PRESET_OPTIONS,
   rebuildErrorCopy,
+  sameGraphEvent,
+  sameGraphTheme,
   type GraphErrorCopy,
   type GraphLoadState,
   type GraphSelection,
@@ -50,6 +52,8 @@ import '../memory-graph.css';
 export {
   graphErrorCopy,
   rebuildErrorCopy,
+  sameGraphEvent,
+  sameGraphTheme,
   type GraphErrorCopy,
   type GraphLoadState,
   type GraphSelection,
@@ -1005,6 +1009,12 @@ export function MemoryGraphWorkspace({
     eventAbortRef.current?.abort();
   }, []);
 
+  const refreshChangedPage = useCallback(() => {
+    clearDetails();
+    setHydratedThemes({});
+    setReloadNonce(n => n + 1);
+  }, [clearDetails]);
+
   const fetchThemeDetail = useCallback((themeId: string) => {
     themeAbortRef.current?.abort();
     const controller = new AbortController();
@@ -1016,6 +1026,12 @@ export function MemoryGraphWorkspace({
       .memoryGraphTheme(themeId, controller.signal, { from_at: appliedFrom, to_at: appliedTo })
       .then((detail) => {
         if (controller.signal.aborted || seq !== themeReqSeq.current) return;
+        const data = graphState.data;
+        const summary = data?.themes.find(theme => theme.id === themeId);
+        if (!data || !summary || !sameGraphTheme(summary, detail, data.events)) {
+          refreshChangedPage();
+          return;
+        }
         setThemeDetail({ status: 'ok', data: detail, error: null });
         setHydratedThemes((prev) => ({ ...prev, [detail.id]: detail }));
       })
@@ -1028,7 +1044,7 @@ export function MemoryGraphWorkspace({
         }
         setThemeDetail({ status: 'error', data: null, error: explainError(cause) });
       });
-  }, [invalidate, appliedFrom, appliedTo]);
+  }, [invalidate, appliedFrom, appliedTo, graphState.data, refreshChangedPage]);
 
   const fetchEventDetail = useCallback((eventId: string) => {
     eventAbortRef.current?.abort();
@@ -1041,6 +1057,13 @@ export function MemoryGraphWorkspace({
       .memoryGraphEvent(eventId, controller.signal)
       .then((detail) => {
         if (controller.signal.aborted || seq !== eventReqSeq.current) return;
+        const summary = findSummaryEvent(graphState.data, hydratedThemes, {
+          kind: 'event', eventId, fromThemeId: null,
+        });
+        if (!summary || !sameGraphEvent(summary, detail)) {
+          refreshChangedPage();
+          return;
+        }
         setEventDetail({ status: 'ok', data: detail, error: null });
       })
       .catch((cause) => {
@@ -1052,7 +1075,7 @@ export function MemoryGraphWorkspace({
         }
         setEventDetail({ status: 'error', data: null, error: explainError(cause) });
       });
-  }, [invalidate]);
+  }, [invalidate, graphState.data, hydratedThemes, refreshChangedPage]);
 
   const handleSelectTheme = useCallback(
     (themeId: string) => {
