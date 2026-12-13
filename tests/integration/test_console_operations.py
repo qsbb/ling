@@ -16,7 +16,7 @@ from ling.infra.models import (
     utcnow,
 )
 from ling.kernel.visibility import GROUP_VISIBILITY
-from ling.ops.event_archive import ArchiveHandler
+from ling.ops.event_archive import ArchiveHandler, archive_events
 from tests.integration.conftest import TestEnv
 from tests.integration.test_logs_api import _login_as_member
 
@@ -82,10 +82,10 @@ async def test_same_sender_only_even_on_entry_deep_link(logged_in: TestEnv) -> N
 async def test_exact_archive_cursor_redaction_and_roles(logged_in: TestEnv) -> None:
     client = logged_in.client
     handler = ArchiveHandler("worker")
-    for trace in ("trace_123", "trace_1234", "trace_123", "excluded"):
+    for trace in ("ab012345", "ab0123456", "ab012345", "excluded"):
         record = logging.makeLogRecord(
             dict(
-                name="ling.test",
+                name="ling.worker",
                 levelno=30,
                 levelname="WARNING",
                 msg="诊断 api_key=confidential",
@@ -96,14 +96,14 @@ async def test_exact_archive_cursor_redaction_and_roles(logged_in: TestEnv) -> N
         )
         handler.handle(record)
     await handler.flush_batch()
-    response = await client.get(EVENTS + "?logger=ling.test&trace_id=trace_123&after=0&limit=1")
+    response = await client.get(EVENTS + "?logger=ling.worker&trace_id=ab012345&after=0&limit=1")
     assert response.status_code == 200, response.text
     first = response.json()
     assert first["has_more"] and len(first["items"]) == 1
     assert first["items"][0]["process"] == "worker"
     assert "hidden" not in response.text and "confidential" not in response.text
-    result = await client.get(EVENTS + "?trace_id=trace_123&after=" + str(first["cursor"]))
-    assert [r["trace_id"] for r in result.json()["items"]] == ["trace_123"]
+    result = await client.get(EVENTS + "?trace_id=ab012345&after=" + str(first["cursor"]))
+    assert [r["trace_id"] for r in result.json()["items"]] == ["ab012345"]
     assert not result.json()["has_more"]
     assert not (await client.get(EVENTS + "?trace_id=excluded")).json()["items"]
     async with session_scope() as session:
@@ -177,3 +177,104 @@ async def test_cursor_rechecks_visible_unread_sources(logged_in: TestEnv) -> Non
     assert (await client.post(OPS + "/tasks", json=request)).status_code == 409
     async with session_scope() as session:
         assert await session.get(AttentionCursorRow, "window_one") is None
+
+
+async def test_persisted_events_use_controlled_labels_only(logged_in: TestEnv) -> None:
+    from ling.audit import behavior_event
+    from ling.logging_setup import logging_context
+    from ling.worker import _guarded
+
+    turn_id, window_id = "turn_" + "1" * 24, "win_" + "2" * 24
+
+    async def fail(_payload: dict) -> None:
+        raise RuntimeError('response_body="private words_38" plain_fault_37')
+
+    async with archive_events("worker"):
+        with logging_context(trace_id="ba123456"):
+            behavior_event(
+                "inbound_received",
+                "private_nickname private_paragraph",
+                outcome="partial_delivery",
+                attributes={"nested": {"password": "nested_credential"}},
+            )
+            await _guarded("attention.poll", fail, {})
+            logging.getLogger("ling.kernel.bridge").info(
+                "private_text",
+                extra=dict(
+                    event_name="turn_started",
+                    attributes={
+                        "window_id": window_id,
+                        "turn_id": turn_id,
+                        "count": 1,
+                        "duration_ms": 0.5,
+                        "client_secret": "custom_token",
+                    },
+                ),
+            )
+        logging.getLogger("ling.worker.dynamic_id").warning(
+            "dynamic_text",
+            extra=dict(
+                event_name="dynamic_event",
+                turn_id="dynamic_turn",
+                session_id="dynamic_session",
+                trace_id="dynamic_trace",
+            ),
+        )
+
+    async with session_scope() as session:
+        records = [
+            row
+            for row in await session.scalars(select(ConsoleEvent.payload))
+            if row["process"] == "worker"
+        ]
+    assert any(
+        r.get("event_name") == "inbound_received"
+        and r["kind"] == "behavior"
+        and "部分送达" in r["message"]
+        for r in records
+    )
+    assert any(r["logger"] == "ling.worker" and r["level"] == "warning" for r in records)
+    for secret in (
+        "private_",
+        "words_38",
+        "plain_fault_",
+        "nested_credential",
+        "custom_token",
+        "dynamic_",
+    ):
+        assert secret not in str(records)
+    url = EVENTS + f"?turn_id={turn_id}&session_id={window_id}&trace_id=ba123456"
+    records = (await logged_in.client.get(url)).json()["items"]
+    row = next(r for r in records if r["process"] == "worker")
+    assert row["message"] == "轮次开始"
+    assert row["attributes"] == {"count": 1, "duration_ms": 0.5}
+
+
+async def test_event_poll_does_not_feed_itself(logged_in: TestEnv) -> None:
+    client = logged_in.client
+    handler = next(
+        h
+        for h in logging.getLogger().handlers
+        if isinstance(h, ArchiveHandler) and h.process == "api"
+    )
+    await handler.flush_batch()
+    query = EVENTS + "?logger=ling.api.access"
+    cursor = (await client.get(query)).json()["cursor"]
+    await handler.flush_batch()
+    assert not (await client.get(query + f"&after={cursor}")).json()["items"]
+    assert (await client.get(EVENTS + "?limit=0")).status_code == 422
+    await handler.flush_batch()
+    failures = (await client.get(query + f"&after={cursor}")).json()["items"]
+    assert any(row["attributes"]["status_code"] == 422 for row in failures)
+
+
+async def test_filtered_cursor_reports_gap_once(logged_in: TestEnv) -> None:
+    client = logged_in.client
+    cursor = (await client.get(EVENTS)).json()["cursor"]
+    handler = ArchiveHandler("worker")
+    handler.lost = 3
+    await handler.flush_batch()
+    query = EVENTS + "?trace_id=cf123456&after="
+    page = (await client.get(query + str(cursor))).json()
+    assert page["gap"] and not page["items"]
+    assert not (await client.get(query + str(page["cursor"]))).json()["gap"]

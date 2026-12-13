@@ -91,11 +91,32 @@ async def events(
     rows = rows[:limit]
     if after is None:
         rows.reverse()
+    cursor = rows[-1].cursor if more else latest
+    gap = gap or any(r.payload.get("event_name") == "archive_gap" for r in rows)
+    # A lost batch has no trace or logger to match a filter. Signal the gap
+    # when the client's cursor crosses it, even on an empty filtered page.
+    if (
+        not gap
+        and after is not None
+        and cursor > after
+        and any((trace_id, turn_id, session_id, logger, kind, level, q))
+    ):
+        gap = bool(
+            await session.scalar(
+                select(ConsoleEvent.cursor)
+                .where(
+                    ConsoleEvent.cursor > after,
+                    ConsoleEvent.cursor <= cursor,
+                    value["event_name"].as_string() == "archive_gap",
+                )
+                .limit(1)
+            )
+        )
     return dict(
         items=[dict(r.payload, cursor=r.cursor) for r in rows],
-        cursor=rows[-1].cursor if more else latest,
+        cursor=cursor,
         has_more=more,
-        gap=gap or any(r.payload.get("event_name") == "archive_gap" for r in rows),
+        gap=gap,
     )
 
 

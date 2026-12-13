@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from collections import deque
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
@@ -12,18 +13,205 @@ from typing import Any
 
 from sqlalchemy import delete, insert, select, text
 
+from ling.api.observability import _ROUTE_ACTIONS
+from ling.audit import _AUDIT_MESSAGES, _SECURITY_MESSAGES
 from ling.infra.db import independent_session_scope
 from ling.infra.models import ConsoleEvent
-from ling.logging_setup import ContextFilter, _entry_from_record
+from ling.logging_setup import ContextFilter
 
 RETENTION = 20000
 BATCH = 256
 
 
+# A persistent record is built entirely from controlled labels and typed fields.
+# Never call getMessage() here. Even correctly redacted in-memory behavior entries
+# may include nicknames, conversations, or exception details.
+_LABELS = {
+    **{f"audit_{key}": value for key, value in _AUDIT_MESSAGES.items()},
+    **{f"security_{key}": value for key, value in _SECURITY_MESSAGES.items()},
+    "http_request_completed": "请求已处理",
+    "http_request_failed": "请求处理异常",
+    "attention_watch": "群聊查看记录",
+    "attention_tick_completed": "群聊轮询已完成",
+    "attention_tick_skipped": "群聊轮询已跳过",
+    "attention_window_polled": "已检查群聊窗口",
+    "inbound_received": "已接收消息",
+    "inbound_ticketed": "消息进入待看队列",
+    "group_interest_decided": "已判断群聊参与意愿",
+    "turn_started": "轮次开始",
+    "context_compiled": "上下文已装配",
+    "turn_completed": "轮次结束",
+    "reply_decision_made": "已决定如何回复",
+    "reply_decision_pending": "待决定如何回复",
+    "reply_deferred": "已延后回复",
+    "reply_defer_rejected": "延后回复未获准",
+    "private_reply_interrupted": "私聊回复被打断",
+    "delivery_aborted": "投递中止",
+    "delivery_failed": "投递未确认",
+    "delivery_reconciled": "已对账",
+    "delivery_uncertain_skipped": "前次投递结果未知，已跳过",
+    "direct_inbound_first_part_confirmed": "首段获渠道确认",
+    "direct_inbound_generation_started": "开始生成",
+    "platform_message_id_record_failed": "平台消息编号记录失败",
+    "worker_provider_unreachable": "模型服务不可达",
+    "memory_extract_degraded": "记忆提炼已降级",
+    "memory_archive_import_timing": "记忆导入耗时",
+    "dashboard_sections_read": "总览分区读取完成",
+    "upstream_fallback": "已切换备用服务",
+    "sticker_not_delivered": "表情未确认送达",
+    "sticker_skipped": "表情发送已跳过",
+    "speech_reply": "语音回复记录",
+    "proactive_dispatched": "主动联系投递",
+    "proactive_dispatch_skipped": "主动联系已跳过",
+    "message_retracted_after_seen": "消息在已读后撤回",
+    "message_retracted_unseen": "未读消息已撤回",
+}
+_KINDS = {
+    "behavior": "行为记录",
+    "security": "安全记录",
+    "audit": "审计记录",
+    "runtime": "运行记录",
+}
+_OUTCOMES = {
+    "delivered": "已送达",
+    "silence": "未接话",
+    "partial_delivery": "部分送达",
+    "reply_not_delivered": "未送达",
+    "reply_delivery_uncertain": "未确认送达",
+    "deferred_attention": "待查看",
+    "defer_and_watch": "稍后合并查看",
+    "rejected": "未受理",
+    "media_recorded": "已记录媒体",
+    "light_react": "轻互动",
+    "failed": "失败",
+    "denied": "被拒绝",
+}
+_SOURCES = frozenset(
+    [
+        "api.access",
+        "api.chat",
+        "api.dashboard",
+        "api.health",
+        "api.media",
+        "api.onebot",
+        "api.qqbot",
+        "api.version",
+        "app",
+        "audit",
+        "behavior",
+        "capabilities.speech_delivery",
+        "capabilities.voice_reply",
+        "conversation",
+        "domains.agenda",
+        "domains.attention",
+        "domains.conversation",
+        "domains.fallback",
+        "domains.identity",
+        "domains.media",
+        "domains.memory",
+        "domains.persona",
+        "domains.proactive",
+        "domains.speech",
+        "domains.world",
+        "kernel.access",
+        "kernel.attention_tickets",
+        "kernel.autonomy",
+        "kernel.bridge",
+        "kernel.connector_runtime",
+        "kernel.context",
+        "kernel.inbound",
+        "kernel.living_hooks",
+        "kernel.outbox",
+        "kernel.quotes",
+        "kernel.turn",
+        "logging",
+        "models.quota",
+        "models.router",
+        "security",
+        "settings",
+        "worker",
+    ]
+)
+_IDS = {
+    "trace_id": re.compile(r"[0-9a-fA-F]{8,64}"),
+    "turn_id": re.compile(r"turn_[0-9a-f]{24}"),
+    "session_id": re.compile(r"(?:win|sess)_[0-9a-f]{24}"),
+}
+_METRICS = ("duration_ms", "elapsed_ms", "status_code", "count", "parts_total", "parts_sent")
+
+
+def _source(name: str) -> str:
+    # Keep a known namespace even when its suffix is a dynamically chosen identifier.
+    source = name.removeprefix("ling.")
+    while source:
+        if source in _SOURCES:
+            return f"ling.{source}"
+        source = source.rpartition(".")[0]
+    return "ling"
+
+
+def _project(record: logging.LogRecord, process: str) -> dict[str, Any]:
+    raw = getattr(record, "attributes", None)
+    attrs = raw if isinstance(raw, dict) else {}
+    kind = attrs.get("log_kind")
+    if not isinstance(kind, str) or kind not in _KINDS:
+        kind = "runtime"
+    event = getattr(record, "event_name", None)
+    if not isinstance(event, str):
+        event = ""
+    level = (
+        "error"
+        if record.levelno >= logging.ERROR
+        else ("warning" if record.levelno >= logging.WARNING else "info")
+    )
+    message = _LABELS.get(event, _KINDS[kind])
+    if event in ("http_request_completed", "http_request_failed"):
+        action = _ROUTE_ACTIONS.get(
+            (attrs.get("http.request.method", ""), attrs.get("http.route", ""))
+        )
+        if action:
+            message = action
+        code = attrs.get("http.response.status_code")
+        if type(code) is int and 100 <= code <= 599:
+            message += f" · {code}"
+    elif event in ("turn_completed", "inbound_received"):
+        outcome = _OUTCOMES.get(attrs.get("outcome", ""))
+        if outcome:
+            message += f" · {outcome}"
+    elif record.name == "ling.worker" and record.msg == "%s异常: %s":
+        message = "后台任务执行异常"
+    data: dict[str, Any] = {
+        "timestamp": datetime.fromtimestamp(record.created, UTC).isoformat(),
+        "level": level,
+        "logger": _source(record.name),
+        "kind": kind,
+        "message": message,
+        "process": process,
+    }
+    if event in _LABELS:
+        data["event_name"] = event
+    for key, pattern in _IDS.items():
+        value = getattr(record, key, None) or attrs.get(key)
+        if key == "session_id" and not value:
+            value = attrs.get("window_id")
+        if isinstance(value, str) and pattern.fullmatch(value):
+            data[key] = value
+    metrics = {}
+    for key in _METRICS:
+        value = attrs.get(key)
+        if key == "status_code" and value is None:
+            value = attrs.get("http.response.status_code")
+        if (type(value) is int or type(value) is float) and 0 <= value <= 2**53 - 1:
+            metrics[key] = value
+    if metrics:
+        data["attributes"] = metrics
+    return data
+
+
 class ArchiveHandler(logging.Handler):
     def __init__(self, process: str) -> None:
         super().__init__(logging.INFO)
-        self.process = process
+        self.process = process if process in ("api", "worker") else "unknown"
         self.queue: deque[dict[str, Any]] = deque(maxlen=2048)
         self.lost = 0
         self.addFilter(ContextFilter())
@@ -32,23 +220,10 @@ class ArchiveHandler(logging.Handler):
         if getattr(record, "buffer_exclude", False) or not record.name.startswith("ling."):
             return
         try:
-            entry = _entry_from_record(record)
-            data = entry.to_dict()
-            # Free-form attributes may contain prompt fragments, credentials or objects.
-            # Persist only the diagnostic envelope and a small set of numeric measurements.
-            data.pop("attributes", None)
-            data["message"] = entry.message[:1024].replace("\x00", "")
-            data["process"] = self.process
-            metrics = {
-                k: v
-                for k, v in entry.attributes.items()
-                if k in {"duration_ms", "elapsed_ms", "status_code", "count"} and type(v) is int
-            }
-            if metrics:
-                data["attributes"] = metrics
+            data = _project(record, self.process)
             if len(self.queue) == self.queue.maxlen:
                 self.lost += 1
-            self.queue.append({"levelno": entry.levelno, "payload": data})
+            self.queue.append({"levelno": record.levelno, "payload": data})
         except Exception:
             self.lost += 1
 
