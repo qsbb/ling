@@ -1,0 +1,391 @@
+"""One extraction may revise the role's view, never the participant's facts or identity."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+
+import pytest
+from sqlalchemy import select
+
+from ling import worker
+from ling.domains.awareness.service import AwarenessService, IsolationMode
+from ling.domains.relationship.reflection import current, parse_reflection
+from ling.infra.db import session_scope
+from ling.infra.models import (
+    MemoryRow,
+    Message,
+    OutboxEvent,
+    RelationshipEvent,
+    RelationshipState,
+    Window,
+    utcnow,
+)
+from ling.ports.config import MemoryPolicy
+from tests.integration.conftest import TestEnv
+from tests.integration.test_economical_reflection import Router
+from tests.integration.test_memory_pipeline import _send
+
+pytestmark = pytest.mark.w0_web
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "[]",
+        "null",
+        '[{"relationship":42}]',
+        '[{"relationship":{"信任":100}}]',
+        '[{"relationship":{"":"空白"}}]',
+        '[{"relationship":{"a":"b"},"subject_id":"other"}]',
+        '[{"relationship":{}},{"relationship":{}}]',
+        '注释 [{"relationship":{"a":"b"}}]',
+        '[{"relationship":{"x":"\\n"}}]',
+        json.dumps([{"relationship": {"很长": "文" * 350}}]),
+    ],
+)
+def test_reject_non_subjective_or_ambiguous_proposals(raw: str) -> None:
+    assert parse_reflection(raw) is None
+    clear = parse_reflection('[{"relationship":{}}]')
+    assert clear is not None and clear.note == "{}"
+
+
+@pytest.fixture
+def extractor(logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch) -> Router:
+    router = Router()
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", router)
+    monkeypatch.setattr(worker, "get_settings", lambda: logged_in.settings)
+    return router
+
+
+async def _packet(env: TestEnv, window: str, text: str) -> dict:
+    await _send(env.client, window, text)
+    async with session_scope() as db:
+        return (
+            await db.scalars(
+                select(OutboxEvent.payload).where(
+                    OutboxEvent.topic == "memory.extract",
+                    OutboxEvent.payload["user_text"].as_string() == text,
+                )
+            )
+        ).one()
+
+
+async def test_revision_reuses_extraction_without_changing_trust_or_crossing_windows(
+    logged_in: TestEnv,
+    extractor: Router,
+) -> None:
+    env = logged_in
+    window, other = [
+        (await env.client.post("/v1/sessions", json={"title": title})).json()["session_id"]
+        for title in ("校稿", "散步")
+    ]
+    first = await _packet(env, window, "我帮你核对了第三段的时间。")
+    initial = {"读稿的默契": "我乐意请他校对细节"}
+    extractor.answer = json.dumps([{"relationship": initial}], ensure_ascii=False)
+    await worker.handle_memory_extract(first)
+    assert len(extractor.seen) == 1 and '"relationship"' in extractor.seen[0]
+    async with session_scope() as db:
+        start = await current(
+            db,
+            window=await db.get_one(Window, window),
+            subject_id=env.subject_id,
+            policy=MemoryPolicy(),
+        )
+        assert start and json.loads(start.note) == initial
+        outside = await current(
+            db,
+            window=await db.get_one(Window, other),
+            subject_id=env.subject_id,
+            policy=MemoryPolicy(),
+        )
+        assert outside is not None and not outside.note
+        assert (
+            await current(
+                db,
+                window=await db.get_one(Window, window),
+                subject_id=env.subject_id,
+                policy=MemoryPolicy(max_injected_memories=0),
+            )
+            is None
+        )
+        original_ref = (
+            await db.scalars(
+                select(Message.id).where(
+                    Message.turn_id == first["turn_id"],
+                    Message.role == "user",
+                )
+            )
+        ).one()
+    second = await _packet(env, window, "我看时间比较仔细，结局还是由你来决定。")
+    from ling.infra.models import PromptSnapshot
+    from tests.integration.test_independent_onebot import _prompt_lines
+
+    async with session_scope() as db:
+        prompt = await db.scalar(
+            select(PromptSnapshot).where(PromptSnapshot.turn_id == second["turn_id"])
+        )
+        assert prompt and "读稿的默契" in _prompt_lines(prompt.payload, lanes={"relationship"})
+    changed = {"校对": "日期可以请他核对", "选结局": "我自己拿主意"}
+    extractor.answer = json.dumps([{"relationship": changed}], ensure_ascii=False)
+    await worker.handle_memory_extract(second)
+    assert len(extractor.seen) == 2 and "读稿的默契" in extractor.seen[-1]
+    await worker.handle_memory_extract(second)
+    async with session_scope() as db:
+        target = await db.get_one(Window, window)
+        view = await current(db, window=target, subject_id=env.subject_id, policy=MemoryPolicy())
+        assert view and json.loads(view.note) == changed and view.event_id != start.event_id
+        assert f"message:{original_ref}" in view.refs
+        rows = list(
+            await db.scalars(
+                select(RelationshipEvent).where(RelationshipEvent.kind == "reflection")
+            )
+        )
+        assert len(rows) == 2 and all(e.origin == "model_inference" and e.weight == 0 for e in rows)
+        scores = await db.scalar(
+            select(RelationshipState).where(RelationshipState.subject_id == env.subject_id)
+        )
+        assert scores is None or (scores.trust, scores.familiarity) == (0.0, 0.0)
+        assert not await db.scalar(
+            select(MemoryRow.id).where(MemoryRow.text.contains("我自己拿主意"))
+        )
+        (await db.get_one(Message, original_ref)).memory_hidden_at = utcnow()
+    async with session_scope() as db:
+        target = await db.get_one(Window, window)
+        view = await current(db, window=target, subject_id=env.subject_id, policy=MemoryPolicy())
+        assert view is not None and not view.note
+        await AwarenessService(db).set_mode(env.subject_id, IsolationMode.sealed)
+        assert (
+            await current(db, window=target, subject_id=env.subject_id, policy=MemoryPolicy())
+            is None
+        )
+
+
+async def test_recalled_reply_during_extraction_cannot_become_a_relationship(
+    logged_in: TestEnv,
+    extractor: Router,
+) -> None:
+    window = (await logged_in.client.post("/v1/sessions", json={"title": "作者"})).json()[
+        "session_id"
+    ]
+    packet = await _packet(logged_in, window, "我帮你检查了书里的引文。")
+    extractor.answer = '[{"relationship":{"查证":"我可以找他核实引文"}}]'
+    extractor.resume.clear()
+    task = asyncio.create_task(worker.handle_memory_extract(packet))
+    try:
+        await asyncio.wait_for(extractor.started.wait(), timeout=5)
+        async with session_scope() as db:
+            reply = (await db.scalars(select(Message).where(Message.role == "actor"))).one()
+            reply.recalled_at = utcnow()
+    finally:
+        extractor.resume.set()
+        await task
+    assert '"relationship"' in extractor.seen[0]
+    async with session_scope() as db:
+        assert not await db.scalar(
+            select(RelationshipEvent.id).where(RelationshipEvent.kind == "reflection")
+        )
+
+
+async def _seed_exchange(db, window_id, subject_id, index):
+    from ling.domains.conversation.service import PLATFORM_MESSAGE_ID_SCOPE
+    from ling.infra.models import IdempotencyKey, Turn
+
+    key = f"event-{index}"
+    db.add(Turn(id=key, window_id=window_id, client_turn_id=key, state="completed"))
+    source = Message(
+        id=f"in-{index}",
+        window_id=window_id,
+        role="user",
+        turn_id=key,
+        sequence=2 * index,
+        text=f"一起校稿第{index}段",
+        sender_subject_id=subject_id,
+    )
+    reply = Message(
+        id=f"out-{index}",
+        window_id=window_id,
+        role="actor",
+        turn_id=key,
+        sequence=2 * index + 1,
+        text=f"我正好读到第{index}段",
+        delivery_confirmed_at=utcnow(),
+        context_sources=[],
+    )
+    db.add_all(
+        [
+            source,
+            reply,
+            IdempotencyKey(
+                id=f"key-{index}",
+                scope=PLATFORM_MESSAGE_ID_SCOPE,
+                key=source.id,
+                result_ref=f"platform-{index}",
+            ),
+        ]
+    )
+    await db.flush()
+    return source, reply
+
+
+async def test_group_review_rechecks_history_for_read_and_write(
+    logged_in: TestEnv,
+    extractor: Router,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from tests.integration.test_attention_reply_delivery import _group_window
+    from tests.integration.test_independent_relationship import _allow_group_history
+
+    await _allow_group_history(logged_in)
+    wid = await _group_window(logged_in)
+    subject = logged_in.subject_id
+    visible = {"platform-1", "platform-2", "platform-3"}
+
+    class Connector:
+        async def whole_group_history(self, ref):
+            return frozenset(visible)
+
+    monkeypatch.setattr(worker, "_connector_for_window", AsyncMock(return_value=Connector()))
+
+    async def extract(index, text):
+        async with session_scope() as db:
+            from ling.kernel.context import ContextCompiler
+            from ling.ports.channel import GroupHistoryAccess
+
+            sources = []
+            if index > 1:
+                compiled = await ContextCompiler(
+                    db,
+                    memory_policy=MemoryPolicy(shared_events="enabled"),
+                    group_history=GroupHistoryAccess(
+                        wid, frozenset(f"in-{j}" for j in range(1, index))
+                    ),
+                ).compile(
+                    subject_id=subject,
+                    window_id=wid,
+                    user_text="我们之前一起读到哪一段了？",
+                    is_group=True,
+                )
+                sources = sorted(compiled.context_sources)
+                assert "shared:in-1" in sources
+                assert "message:out-1" in sources and "shared:out-1" not in sources
+            original, reply = await _seed_exchange(db, wid, subject, index)
+            reply.context_sources = sources
+            payload = dict(
+                window_id=wid,
+                turn_id=original.turn_id,
+                subject_id=subject,
+                source_visibility="group_scope",
+                user_text=original.text,
+                actor_text=reply.text,
+                read_confirmed_reply=True,
+            )
+        extractor.answer = json.dumps([{"relationship": {"合拍": text}}], ensure_ascii=False)
+        await worker.handle_memory_extract(payload)
+
+    await extract(1, "先看看")
+    await extract(2, "愿意一起读稿")
+    assert "先看看" in extractor.seen[1]
+    extractor.started.clear()
+    extractor.resume.clear()
+    task = asyncio.create_task(extract(3, "不能发布"))
+    try:
+        await asyncio.wait_for(extractor.started.wait(), 5)
+        assert "愿意一起读稿" in extractor.seen[2]
+        visible.remove("platform-1")
+    finally:
+        extractor.resume.set()
+        await task
+    async with session_scope() as db:
+        window = await db.get_one(Window, wid)
+        opts = dict(window=window, subject_id=subject, policy=MemoryPolicy(shared_events="enabled"))
+        view = await current(db, group_sources=frozenset({"in-1", "in-2", "in-3"}), **opts)
+        assert view and "愿意一起读稿" in view.note
+        partial = await current(db, group_sources=frozenset({"in-2", "in-3"}), **opts)
+        assert partial is not None and not partial.note
+        assert await current(db, **opts) is None
+
+
+async def test_review_bound_and_explicit_clear_do_not_resurrect_a_stale_edit(
+    logged_in: TestEnv,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ling.domains.relationship import reflection
+
+    wid = (await logged_in.client.post("/v1/sessions", json={"title": "读稿"})).json()["session_id"]
+    async with session_scope() as db:
+        window = await db.get_one(Window, wid)
+        opts = dict(window=window, subject_id=logged_in.subject_id, policy=MemoryPolicy())
+        original = await current(db, **opts)
+
+        async def edit(index, previous, note):
+            source, reply = await _seed_exchange(db, wid, logged_in.subject_id, index)
+            await reflection.revise(
+                db, source=source, reply=reply, previous=previous, note=note, **opts
+            )
+            return await current(db, **opts)
+
+        monkeypatch.setattr(reflection, "MAX_SOURCES", 2)
+        first = await edit(1, original, '{"审稿":"愿意"}')
+        assert first and "愿意" in first.note
+        assert await edit(2, first, '{"审稿":"不愿意"}') == first
+        cleared = await edit(3, first, "{}")
+        assert cleared and not cleared.note and cleared.event_id != first.event_id
+        assert await edit(4, original, '{"过期":"迟到"}') == cleared
+
+
+async def test_forget_removes_dependent_revisions_and_behavior_respects_active_persona(
+    logged_in: TestEnv,
+) -> None:
+    from ling.domains.memory.forget_source import apply_source_forget
+    from ling.domains.relationship.reflection import revise
+    from ling.kernel.autonomy import make_situation_reader
+
+    wid = (await logged_in.client.post("/v1/sessions", json={"title": "校对"})).json()["session_id"]
+    async with session_scope() as db:
+        window = await db.get_one(Window, wid)
+        args = dict(
+            window=window,
+            subject_id=logged_in.subject_id,
+            policy=MemoryPolicy(),
+            persona_id="reader",
+        )
+        for index in (1, 2):
+            source, reply = await _seed_exchange(db, wid, logged_in.subject_id, index)
+            before = await current(db, **args)
+            await revise(
+                db,
+                source=source,
+                reply=reply,
+                previous=before,
+                note=json.dumps({"合作": f"共同读到{index}段"}, ensure_ascii=False),
+                **args,
+            )
+
+        async def hint(persona):
+            reader = make_situation_reader(
+                db,
+                actor_id=window.actor_id,
+                window_id=wid,
+                subject_id=logged_in.subject_id,
+                persona_id=persona,
+            )
+            return (await reader()).relationship_hint
+
+        assert "共同读到2段" in await hint("reader")
+        assert "共同读到" not in await hint("another")
+        await apply_source_forget(
+            db,
+            subject_id=logged_in.subject_id,
+            message_id="in-1",
+            window_id=wid,
+            turn_id="event-1",
+            forgotten_at=utcnow(),
+        )
+        assert "共同读到" not in await hint("reader")
+        notes = await db.scalars(
+            select(RelationshipEvent.note).where(RelationshipEvent.kind == "reflection")
+        )
+        assert list(notes) == [None, None]

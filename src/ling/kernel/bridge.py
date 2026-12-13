@@ -68,7 +68,7 @@ from ling.kernel.qq_browse import QQBrowse, mentioned_card_kinds
 from ling.kernel.turn import describe_turn_failure
 from ling.kernel.visibility import group_id_from_window_ref, is_group_window_ref
 from ling.logging_setup import emit_event
-from ling.ports.channel import GroupHistoryAccess, GroupHistoryProvider
+from ling.ports.channel import GroupHistoryAccess
 
 if TYPE_CHECKING:
     from ling.config import Settings
@@ -1870,30 +1870,14 @@ class InboundBridge:
         return _event_message_id_hint(envelope.external_event_id)
 
     async def _group_history_access(self, window: Window, window_ref: str) -> GroupHistoryAccess | None:
-        if (
-            window.visibility != "group_scope"
-            or self._runtime_snapshot is None
-            or self._runtime_snapshot.config.memory.shared_events != "enabled"
-            or not isinstance(self._connector, GroupHistoryProvider)
-        ):
-            return None
-        try:
-            async with asyncio.timeout(0.5):
-                platform_ids = await self._connector.whole_group_history(window_ref)
-            if not platform_ids or len(platform_ids) > 2000:
-                return None
-            async with self._session.begin_nested():
-                source_ids = await self._session.scalars(
-                    select(Message.id).join(IdempotencyKey, IdempotencyKey.key == Message.id).where(
-                        Message.window_id == window.id, IdempotencyKey.scope == PLATFORM_MESSAGE_ID_SCOPE,
-                        IdempotencyKey.result_ref.in_(platform_ids),
-                    )
-                )
-                return GroupHistoryAccess(window.id, frozenset(source_ids))
-        except Exception as exc:  # noqa: BLE001 - unavailable proof suppresses shared recall
-            logger.info("群历史可见性核验未完成 error=%s", type(exc).__name__)
-            return None
+        from ling.kernel.group_history import verified_history
 
+        if self._runtime_snapshot is None:
+            return None
+        return await verified_history(
+            self._session, window=window, window_ref=window_ref, connector=self._connector,
+            policy=self._runtime_snapshot.config.memory,
+        )
 
     async def _enqueue_shared_arrangement(
         self, message: MessageView, envelope: InteractionEnvelope, subject_id: str,
@@ -3020,6 +3004,7 @@ class InboundBridge:
             # 而那批消息可能来自陌生人——把"对主人的熟悉度"当成"对说话人
             # 的熟悉度"是错误归属。
             subject_id=None if is_group else subject_id,
+            persona_id=persona_id,
             include_activity=True,
             life_policy=self._runtime_snapshot.config.life if self._runtime_snapshot else None,
         )

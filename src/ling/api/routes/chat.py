@@ -195,6 +195,7 @@ async def _choose_by_autonomy(
             actor_id=actor_id,
             window_id=window_id,
             subject_id=subject_id,
+            persona_id=persona_id,
             include_activity=True,
             life_policy=config.config.life if isinstance(config, FixedConfigReader) else None,
         ),

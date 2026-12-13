@@ -43,6 +43,7 @@ from ling.domains.media.errors import MediaRefError
 from ling.domains.media.jobs import MEDIA_READ_TOPIC, STICKER_TAG_TOPIC
 from ling.domains.memory.extract import stream_memory_extract
 from ling.domains.memory.group_jargon import GROUP_JARGON_TOPIC
+from ling.domains.relationship import reflection
 from ling.infra.db import dispose_engine, init_engine, session_scope
 from ling.infra.models import OutboxEvent, Turn, utcnow
 from ling.kernel.visibility import (
@@ -249,6 +250,7 @@ async def _link_entity_for(
 async def _extract_candidates(
     *, user_text: str, actor_text: str, is_group: bool, dossier_labels: list[dict] | None = None,
     impression_choices: tuple[str, ...] = (),
+    relationship: reflection.Reflection | None = None,
 ) -> list:
     """用模型提炼候选断言；模型不可用时退回正则。
 
@@ -283,6 +285,7 @@ async def _extract_candidates(
                     content=build_prompt(
                         user_text=user_text, actor_text=actor_text, is_group=is_group,
                         dossier_labels=dossier_labels, impression_choices=impression_choices,
+                        relationship_instruction=relationship.instruction() if relationship else "",
                     ),
                 )
             ]
@@ -308,11 +311,15 @@ async def _extract_candidates(
                 if chunk.delta:
                     chunks.append(chunk.delta)
         # 模型明确给出空结果，说明"确实没有可记的"，不用正则硬凑
-        return parse_candidates(
-            "".join(chunks),
+        raw = "".join(chunks)
+        picks: list = parse_candidates(
+            raw,
             dossier_count=len(dossier_labels or []) if terminal == "stop" else 0,
             impression_count=len(impression_choices) if terminal == "stop" and not is_group else 0,
         )
+        if relationship and terminal == "stop" and (revision := reflection.parse_reflection(raw)):
+            picks.append(revision)
+        return picks
     except Exception as exc:  # noqa: BLE001 - 提炼失败不能影响主流程
         # **只记异常类型是不够的**：`ModelError` 有十几种原因（超时、限流、
         # 密钥无效、职责没绑…），类型名一律是 "ModelError"，光看它没法排查。
@@ -520,8 +527,10 @@ async def handle_memory_extract(payload: dict) -> None:
     actor_text = str(payload.get("actor_text") or "")
     needs_receipt = bool(payload.get("read_confirmed_reply"))
 
+    group_sources: frozenset[str] = frozenset()
+
     def usable_reply():
-        completed = completed_actor_message()
+        completed = completed_actor_message(group_sources=group_sources)
         return completed & Message.delivery_confirmed_at.is_not(None) if needs_receipt else completed
 
     # 来源作用域必须跟随产生它的窗口，不能固定写 subject_private：
@@ -569,7 +578,21 @@ async def handle_memory_extract(payload: dict) -> None:
         source_ids = [f"turn:{turn_id}"]
         source = None
         window = None
-        if await session.get(Turn, turn_id) is not None:
+
+        async def review_sources() -> frozenset[str]:
+            if not is_group or window is None or service.policy.shared_events != "enabled":
+                return frozenset()
+            from ling.kernel.group_history import verified_history
+
+            connector = await _connector_for_window(window)
+            access = await verified_history(
+                session, window=window, window_ref=window.platform_reference,
+                connector=connector, policy=service.policy,
+            )
+            return access.source_ids if access else frozenset()
+
+        source_turn = await session.get(Turn, turn_id)
+        if source_turn is not None:
             window = await session.get(Window, window_id)
             if window is None or window.visibility != source_visibility:
                 return
@@ -593,6 +616,7 @@ async def handle_memory_extract(payload: dict) -> None:
                 return
             source = matches[0]
             source_ids.append(f"message:{source.id}")
+            group_sources = await review_sources()
             if needs_receipt and is_group:
                 actor_text = await session.scalar(select(Message.text).where(
                     Message.turn_id == turn_id, Message.window_id == window_id,
@@ -637,6 +661,7 @@ async def handle_memory_extract(payload: dict) -> None:
         )
         source_text = source.text if source is not None else user_text
         reply_id = None
+        reply = None
         choices: tuple[str, ...] = ()
         if source is not None and window is not None and not is_group:
             # IM 只能读取确认送达的原话。Web 直接使用完成轮的最终回复。
@@ -658,11 +683,44 @@ async def handle_memory_extract(payload: dict) -> None:
         if dossier and dossier.choices and dossier.reply.text == actor_text:
             options["dossier_labels"] = [{"field": c.field, "value": c.value} for c in dossier.choices]
             dossier_digest = dossier.digest()
+        previous_view = None
+        review_persona = None
+        review_reply_id = None
+        if (
+            source is not None and window is not None and actor_text and not source.context_sources
+            and is_group == is_group_visibility(window.visibility) and not source.recovery_record_only
+        ):
+            # Only an observed reply to this speaker is evidence.
+            if is_group:
+                exchange = list(await session.scalars(select(Message).where(
+                    Message.turn_id == turn_id, Message.window_id == window_id,
+                    Message.text == actor_text, usable_reply(),
+                ).limit(2)))
+                if len(exchange) == 1:
+                    review_reply_id = exchange[0].id
+            elif reply is not None:
+                review_reply_id = reply.id
+            if review_reply_id and source_turn is not None and (not is_group or source.id in group_sources):
+                from ling.infra.models import ConversationAttemptSnapshot
+
+                # Use the persona that actually participated, including per-session overrides.
+                attempt = await session.get(ConversationAttemptSnapshot, (turn_id, source_turn.attempt))
+                if attempt is not None:
+                    review_persona = attempt.persona_id or ""
+                previous_view = await reflection.current(
+                    session, window=window, subject_id=subject_id, policy=service.policy,
+                    group_sources=group_sources, persona_id=review_persona,
+                )
+                if previous_view:
+                    options["relationship"] = previous_view
         if len(choices) > 1:
             options["impression_choices"] = choices
         candidates = await _extract_candidates(
             user_text=source_text, actor_text=actor_text, is_group=is_group, **options,
         )
+        revision = next((c for c in candidates if isinstance(c, reflection.Revision)), None)
+        if revision and previous_view and is_group:
+            group_sources = await review_sources()
         # **第二次栅栏**：模型提炼是慢操作（可能几十秒）。前面那次检查之后
         # 用户完全可能已经点了删除——不在这里再确认一次，提炼结果就会在
         # 删除之后写回去，等于删除失败。这是"边删边写"最真实的窗口。
@@ -679,6 +737,18 @@ async def handle_memory_extract(payload: dict) -> None:
                 "memory.extract 作废：模型提炼期间发生过遗忘请求 turn=%s", turn_id
             )
             return
+
+        if revision and previous_view and source is not None and window is not None and review_reply_id:
+            observed = await session.scalar(select(Message).where(
+                Message.id == review_reply_id, Message.turn_id == turn_id,
+                Message.window_id == window_id, Message.text == actor_text, usable_reply(),
+            ).execution_options(populate_existing=True).with_for_update())
+            if observed is not None:
+                await reflection.revise(
+                    session, subject_id=subject_id, window=window, source=source, reply=observed,
+                    previous=previous_view, note=revision.note, persona_id=review_persona,
+                    policy=await published_memory_policy(session), group_sources=group_sources,
+                )
 
         if dossier and dossier_digest and source is not None and window is not None:
             await organizer.record(

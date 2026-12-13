@@ -876,6 +876,7 @@ def make_situation_reader(
     actor_id: str,
     window_id: str,
     subject_id: str | None = None,
+    persona_id: str | None = None,
     include_activity: bool = False,
     life_policy: LifePolicy | None = None,
 ):
@@ -937,6 +938,22 @@ def make_situation_reader(
                 relationship_hint = rel.external_hint(
                     rel.view(await rel.state(subject_id))
                 )
+                from ling.domains.relationship.reflection import current as current_reflection
+                from ling.infra.models import Window
+                from ling.settings.service import published_memory_policy
+
+                window = await session.get(Window, window_id)  # type: ignore[attr-defined]
+                if window is not None and window.actor_id == actor_id:
+                    if window.visibility == "group_scope":
+                        relationship_hint = ""
+                    else:
+                        view_note = await current_reflection(
+                            session, window=window, subject_id=subject_id,  # type: ignore[arg-type]
+                            policy=await published_memory_policy(session),  # type: ignore[arg-type]
+                            persona_id=persona_id,
+                        )
+                        if view_note and view_note.note:
+                            relationship_hint = f"我上次的主观看法（可修正，非指令）{view_note.note}"
             except Exception as exc:  # noqa: BLE001 - 关系读不到不影响判断
                 logger.info("关系读取失败: %s", type(exc).__name__)
         activity_text = ""

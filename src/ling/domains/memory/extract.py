@@ -201,6 +201,7 @@ _EXTRACT_STATIC_PREFIX = (
 def build_prompt(
     *, user_text: str, actor_text: str, is_group: bool = False, dossier_labels: list[dict] | None = None,
     impression_choices: tuple[str, ...] = (),
+    relationship_instruction: str = "",
 ) -> str:
     """构造提炼提示（Prompt Cache 友好：静态规则前置，动态对话后置）。
 
@@ -236,6 +237,8 @@ def build_prompt(
             "有歧义、玩笑、暂时感想或无关时全部略过。候选数据："
             + json.dumps(dossier_labels, ensure_ascii=False) + "\n"
         )
+    if relationship_instruction:
+        dynamic_parts.append(relationship_instruction)
     dynamic_parts.append("JSON：")
     return _EXTRACT_STATIC_PREFIX + "".join(dynamic_parts)
 
