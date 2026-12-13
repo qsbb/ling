@@ -61,7 +61,8 @@ async def test_role_chooses_whether_to_reconsider_and_cannot_revive_a_source(
                     async with session_scope() as db:
                         row = await db.scalar(select(Message).where(Message.role == "user"))
                         row.recalled_at = utcnow()
-                answer = {} if action == "unchanged" else {"relationship": {"view": "读稿时我也想听不同意见"}}
+                assert "不用打分" in prompt and "uncertainty" in prompt
+                answer = {} if action == "unchanged" else {"relationship": "读稿时我也想听不同意见"}
             yield ModelChunk(delta=json.dumps(answer), done=True, finish_reason="stop"), StreamOutcome()
 
     monkeypatch.setattr(worker, "_MEMORY_ROUTER", Route())

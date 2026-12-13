@@ -10,7 +10,7 @@ from ling.api.errors import LingError, not_found
 from ling.api.guards import OwnerAuth, OwnerWriteAction
 from ling.contracts.v1 import ErrorCode
 from ling.domains.memory.forget_source import apply_source_forget
-from ling.domains.relationship.concepts import display_nodes
+from ling.domains.relationship.concepts import display_revision
 from ling.infra.models import Message, RelationshipEvent, Subject, Turn, Window, utcnow
 from ling.infra.security import new_id
 from ling.kernel import relationship_review as review
@@ -73,7 +73,7 @@ async def _load(
         versions.append({
             "revision": row.id, "created_at": row.occurred_at.isoformat(),
             "reason": "reread" if "reason:reread" in refs else "exchange",
-            "nodes": display_nodes(row.note),
+            **display_revision(row.note),
             "evidence": [{
                 "message_id": msg.id, "window_id": window.id,
                 "speaker": "Ling" if msg.role == "actor" else ("群成员" if group else "我"),

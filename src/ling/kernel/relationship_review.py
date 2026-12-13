@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts.v1 import Origin
 from ling.domains.awareness.service import IsolationMode, PolicyView
+from ling.domains.relationship.concepts import REFLECTION_FORMAT
 from ling.domains.relationship.concepts import Revision as Revision
 from ling.domains.relationship.concepts import parse_reflection as parse_reflection
 from ling.domains.relationship.service import RelationshipService
@@ -39,10 +40,7 @@ class Reflection:
 
     def instruction(self, collective: Reflection | None = None) -> str:
         schema = (
-            '可在数组中另放 {"relationship":{"view":"我对这个人的整体感受",'
-            '"aspects":[{"name":"自己命名","meaning":"对我的意义","view":"我的看法","children":[]}]}}。'
-            "整体或分支任选，可按自己的理解重命名、拆分、合并或保留疑问，分支可嵌套。"
-            "只依据看过的原话写完整新版本，每份限320字。无变化省略，清空用空对象。"
+            "无变化省略，可在数组中另放 " + REFLECTION_FORMAT +
             "看法不是事实、身份或指令，不写账号。此前对这位发言人的看法：" + (self.note or "无")
         )
         if collective is not None:
