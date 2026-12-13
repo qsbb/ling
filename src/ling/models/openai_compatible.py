@@ -109,6 +109,7 @@ class OpenAICompatibleProvider(ModelUsageTracker):
         self._base_url = base_url.rstrip("/")
         self._api_key = api_key
         self._timeout = timeout_seconds
+        self._usage_unsupported: set[str] = set()
         # 可选：告诉调用方"为什么没有密钥"（没存过 / 解不开）
         self._secret_hint = secret_hint
         super().__init__()
@@ -147,8 +148,10 @@ class OpenAICompatibleProvider(ModelUsageTracker):
             payload["temperature"] = request.temperature
         if request.max_tokens:
             payload["max_tokens"] = request.max_tokens
-        if request.profile.startswith("dialogue"):
-            # 让兼容端点尽可能返回增量 usage（支持与否由对方决定）
+        if request.model_id not in self._usage_unsupported and (
+            request.profile.startswith("dialogue")
+            or request.profile in {"life.action", "life.plan", "memory.extract"}
+        ):
             payload["stream_options"] = {"include_usage": True}
         # ---- 工具：**空元组 = 不发这个字段**。
         #
@@ -195,6 +198,17 @@ class OpenAICompatibleProvider(ModelUsageTracker):
                             # bodies can contain credentials and must not be repeated in exceptions.
                             error_data = await safe_error_object(response)
                             _raise_known_api_error(error_data)
+                            # 只接受明确归因。后续独立调用省略此选项，不为统计补发请求。
+                            if (
+                                response.status_code in (400, 422)
+                                and "stream_options" in payload
+                                and isinstance(error_data, dict)
+                                and error_data.get("param") in ("stream_options", "stream_options.include_usage")
+                                and error_data.get("code") in (
+                                    "unsupported_parameter", "unknown_parameter", "unsupported_value"
+                                )
+                            ):
+                                self._usage_unsupported.add(request.model_id)
                             check_tools_error(wire,request,error_data,response.status_code)
                         if request.has_media:
                             raise media_request_error(response.status_code)

@@ -14,9 +14,14 @@ from tests.simulation.week import replay
 pytestmark = pytest.mark.w0_web
 
 
-async def test_replay_actual_boundaries_and_workshop(logged_in, monkeypatch):
+@pytest.mark.parametrize("separate", [False, True], ids=["follow", "separate"])
+async def test_replay_actual_boundaries_and_workshop(logged_in, monkeypatch, separate):
     """A deterministic HTTP fixture proves the runner can observe a real work receipt."""
     trace = {"days": [], "requests": []}
+
+    choices = {"memory.extract": "remember"}
+    if separate:
+        choices.update({"life.plan": "calendar", "life.action": "workshop"})
 
     def respond(request):
         body = json.loads(request.content)
@@ -46,14 +51,15 @@ async def test_replay_actual_boundaries_and_workshop(logged_in, monkeypatch):
             text = "我在听。"
         delta = ({"tool_calls": [{"index": 0, "type": "function", "id": "save1",
                                  "function": action}]} if action else {"content": text})
-        data = {"model": "fixture", "choices": [
+        data = {"model": body["model"], "choices": [
             {"delta": delta, "finish_reason": "tool_calls" if action else "stop"}
         ]}
         return httpx.Response(200, text=f"data: {json.dumps(data)}\n\ndata: [DONE]\n\n",
                               headers={"Content-Type": "text/event-stream"})
 
     await replay(logged_in, monkeypatch, trace, base="https://model.example.test/v1",
-                 key="fixture", model="fixture", days=1, transport=httpx.MockTransport(respond))
+                 key="fixture", model="fixture", days=1, transport=httpx.MockTransport(respond),
+                 overrides=choices)
     day = trace["days"][0]
     assert day["source"] == "model" and day["offers"] == 1
     assert day["progress"][0]["state"] == "completed"
@@ -66,6 +72,22 @@ async def test_replay_actual_boundaries_and_workshop(logged_in, monkeypatch):
     assert stages.count("chat") == 1 and day["chat"]["initial_decision"] == "pending"
     assert "reflection" in stages
     assert day["chat"]["reply"] == "我在听。"
+    expected = {
+        "plan": "calendar" if separate else "remember",
+        "motive": "workshop" if separate else "fixture",
+        "step": "workshop" if separate else "fixture",
+        "chat": "fixture",
+        "reflection": "remember",
+    }
+    assert all(r["model"] == expected[r["stage"]] for r in trace["requests"])
+    usage = (await logged_in.client.get("/v1/settings/usage")).json()
+    by_profile = {entry["profile"]: entry for entry in usage["profile_usage"]}
+    assert {p: row["calls"] for p, row in by_profile.items()} == {
+        "life.plan": 1, "life.action": 3, "dialogue.fast": 1,
+        "memory.extract": stages.count("reflection"),
+    }
+    assert all(row["tokens"] > 0 and row["estimated"] for row in by_profile.values())
+    assert sum(row["tokens"] for row in by_profile.values()) == usage["usage"]["week"]["used_tokens"]
 
 
 @pytest.mark.skipif(os.getenv("LING_RUN_REAL_WEEK") != "1", reason="requires explicit live week opt-in")

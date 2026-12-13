@@ -1221,6 +1221,10 @@ class ProviderTokenUsage(Base):
     day: Mapped[date] = mapped_column(sa.Date, index=True)
     tokens: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     estimated: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+    # Per-profile counters within this provider's total. No message, model or credential data.
+    profile_usage: Mapped[dict[str, dict[str, int | bool]]] = mapped_column(
+        JSONB, default=dict, server_default=sa.text("'{}'::jsonb")
+    )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow, server_default=sa.text("now()")
     )

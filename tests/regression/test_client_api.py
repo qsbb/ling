@@ -472,10 +472,13 @@ async def test_api_model_settings(capture: Capture) -> None:
     config = await capture.raw("settingsConfig", opaque_maps=frozenset({".providers[].extra"}))
     assert probe not in config.text
     assert any(p["models"] for p in config.json()["providers"])
-    await capture.env.app.state.quota.record("fake", 17)
+    await capture.env.app.state.quota.record("fake", 17, profile="life.plan")
     await capture.raw("settingsHealth", maps=frozenset({".health", ".profiles"}))
     usage = await capture.json("settingsUsage", maps=frozenset({".usage", ".limits"}))
     assert "fake" in usage["usage"]
+    assert usage["profile_usage"] == [
+        {"profile": "life.plan", "calls": 1, "tokens": 17, "estimated": False}
+    ]
     await capture.raw("deleteSecret", path_args=provider)
     capture.check("settings")
 

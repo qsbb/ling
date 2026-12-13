@@ -456,6 +456,14 @@
           "null"
         ]
       },
+      "profile_usage": [
+        {
+          "calls": "integer",
+          "estimated": "boolean",
+          "profile": "string",
+          "tokens": "integer"
+        }
+      ],
       "usage": {
         "$map": [
           {

@@ -49,14 +49,14 @@ PRIVATE = {
 }
 
 
-def observe_provider(monkeypatch, trace, base, model, *, transport=None):
+def observe_provider(monkeypatch, trace, base, models, *, transport=None):
     """Count wire requests including failures. Never collect headers, credentials or prompts."""
     class ObservedClient(httpx.AsyncClient):
         @asynccontextmanager
         async def stream(self, method, url, **kwargs):
             assert method == "POST" and url == base + "/chat/completions"
             body = kwargs["json"]
-            assert body["model"] == model
+            assert body["model"] in models
             if trace["stage"] == "group":
                 assert "答辩" not in json.dumps(body, ensure_ascii=False)
             # Request usage for the non-dialogue roles too, for this measurement only.
@@ -114,7 +114,7 @@ def observe_provider(monkeypatch, trace, base, model, *, transport=None):
     monkeypatch.setattr(openai_compatible, "httpx", SimpleNamespace(**(vars(httpx) | {"AsyncClient": client})))
 
 
-async def configure(env, monkeypatch, base, model, key):
+async def configure(env, monkeypatch, base, bindings, key):
     settings = env.settings
     async with session_scope() as session:
         await PersonaService(session).create(
@@ -123,9 +123,9 @@ async def configure(env, monkeypatch, base, model, key):
     draft = await env.client.put("/v1/settings/draft", json={
         "providers": [{"provider_id": "week", "kind": "openai_compatible", "base_url": base,
                        "timeout_seconds": 60, "enabled": True, "extra": {"native_tools": True},
-                       "models": [{"model_id": model}]}],
+                       "models": [{"model_id": mid} for mid in sorted(set(bindings.values()))]}],
         "profiles": [{"provider_id": "week", "model_id": model, "profile": profile}
-                     for profile in ("dialogue.fast", "dialogue.group", "memory.extract")],
+                     for profile, model in bindings.items()],
         "dialogue": {"tools_enabled": True, "private_may_stay_silent": True},
         "test_mode": False,
     })
@@ -135,7 +135,9 @@ async def configure(env, monkeypatch, base, model, key):
     assert saved.status_code == 200
     published = await env.client.post("/v1/settings/publish", json={"revision": draft.json()["revision"]})
     assert published.status_code == 200, published.text
-    router = ModelRouter(ProviderRegistry(lambda provider: key if provider == "week" else None))
+    router = ModelRouter(
+        ProviderRegistry(lambda provider: key if provider == "week" else None), env.app.state.quota,
+    )
     env.app.state.router = router
     monkeypatch.setattr(worker, "get_settings", lambda: settings)
     monkeypatch.setattr(worker, "_MEMORY_ROUTER", router)
@@ -167,11 +169,13 @@ async def group_choice(settings, router, now):
         return {"action": choice.action, "target": choice.message_id, "reason": choice.reason}
 
 
-async def replay(env, monkeypatch, trace, *, base, key, model, days=7, transport=None):
-    observe_provider(monkeypatch, trace, base, model, transport=transport)
+async def replay(env, monkeypatch, trace, *, base, key, model, days=7, transport=None, overrides=None):
+    bindings = dict.fromkeys(("dialogue.fast", "dialogue.group", "memory.extract"), model)
+    bindings.update(overrides or {})
+    observe_provider(monkeypatch, trace, base, set(bindings.values()), transport=transport)
     settings = env.settings
     actor = settings.actor_id
-    router = await configure(env, monkeypatch, base, model, key)
+    router = await configure(env, monkeypatch, base, bindings, key)
     window = await _new_session(env.client, "虚构一周")
     today = datetime.now(ZONE).date()
     monday = today + timedelta(days=7 - today.weekday())

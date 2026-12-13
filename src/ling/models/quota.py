@@ -31,14 +31,20 @@ token 是更直接、更不容易算错的那个量。
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
 from collections.abc import Sequence
+from dataclasses import dataclass, field
 from datetime import date, datetime
+from typing import Any, TypedDict
 
-from sqlalchemy import select
+from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ling.infra.models import ProviderTokenUsage, utcnow
+from ling.infra.security import new_id
 
 logger = logging.getLogger("ling.models.quota")
 
@@ -60,6 +66,75 @@ def local_day(now: datetime | None = None, timezone: str | None = None) -> date:
     return moment.astimezone().date()
 
 
+class _Counts(TypedDict):
+    calls: int
+    tokens: int
+    estimated: bool
+
+
+def _add(
+    rows: dict[str, _Counts],
+    profile: str,
+    *,
+    calls: int,
+    tokens: int,
+    estimated: bool,
+) -> None:
+    item = rows.setdefault(profile, {"calls": 0, "tokens": 0, "estimated": False})
+    item["calls"] += calls
+    item["tokens"] += tokens
+    item["estimated"] |= estimated
+
+
+@dataclass
+class _Pending:
+    tokens: int = 0
+    estimated: bool = False
+    profiles: dict[str, _Counts] = field(default_factory=dict)
+
+
+def _increment(provider_id: str, day: date, delta: _Pending):
+    """One atomic write, including concurrent updates by API and worker processes."""
+    table = ProviderTokenUsage
+    stmt = insert(table).values(
+        id=new_id("tok"),
+        provider_id=provider_id,
+        day=day,
+        tokens=delta.tokens,
+        estimated=delta.estimated,
+        profile_usage=delta.profiles,
+    )
+    changes = {
+        "tokens": table.tokens + stmt.excluded.tokens,
+        "estimated": table.estimated | stmt.excluded.estimated,
+        "updated_at": utcnow(),
+    }
+    if delta.profiles:
+        # Replace only the affected keys. All additions read the locked, current row,
+        # so a concurrent process cannot overwrite another role's increments.
+        pairs: list[Any] = []
+        for profile, item in delta.profiles.items():
+            old = table.profile_usage[profile]
+            pairs.extend(
+                (
+                    profile,
+                    func.jsonb_build_object(
+                        "calls",
+                        func.coalesce(old["calls"].as_integer(), 0) + item["calls"],
+                        "tokens",
+                        func.coalesce(old["tokens"].as_integer(), 0) + item["tokens"],
+                        "estimated",
+                        func.coalesce(old["estimated"].as_boolean(), False) | item["estimated"],
+                    ),
+                )
+            )
+        changes["profile_usage"] = table.profile_usage.concat(func.jsonb_build_object(*pairs))
+    return stmt.on_conflict_do_update(
+        index_elements=[table.provider_id, table.day],
+        set_=changes,
+    ).returning(table.tokens)
+
+
 class TokenQuotaStore:
     """按 (供应商, 本地日) 累计已用 token。
 
@@ -79,65 +154,62 @@ class TokenQuotaStore:
         # 还没成功写进库的增量，按 (供应商, 日) 累计。
         #
         # 保留未落库增量，使额度判断立即包含本轮用量，并允许后续调用重试写入。
-        self._pending: dict[tuple[str, date], int] = {}
-        self._pending_estimated: set[tuple[str, date]] = set()
-        # 一个常驻的后台落库任务（不是每次记账起一个）。见 `_ensure_flusher`。
-        self._flusher: object | None = None
+        self._pending: dict[tuple[str, date], _Pending] = {}
+        self._locks: dict[str, asyncio.Lock] = {}
+        self._flusher: asyncio.Task[None] | None = None
 
     def today(self) -> date:
         return local_day(timezone=self._timezone)
 
     async def used(self, provider_id: str) -> int:
         day = self.today()
-        # 读之前先把暂存的增量落库：调用发生在**上一轮提交之后、这一轮开始之前**，
-        # 是稳定安全的落库时机（不像 `record()` 那样正卡在事务中间）。
-        await self._flush(provider_id, day)
-        return await self._stored(provider_id, day) + self._pending.get(
-            (provider_id, day), 0
-        )
+        async with self._locks.setdefault(provider_id, asyncio.Lock()):
+            return await self._total_locked(provider_id, day)
 
-    async def _stored(self, provider_id: str, day: date) -> int:
-        """库里已落盘的当日用量。读不到就当 0——额度判断照内存里的账走。"""
+    async def _total_locked(self, provider_id: str, day: date) -> int:
+        """Use RETURNING on success, fall back to stored + pending after a failed write."""
+        key = (provider_id, day)
+        if key in self._pending:
+            total = await self._flush_locked(provider_id, day)
+            if total is not None:
+                return total
+            self._ensure_flusher()
+        pending = self._pending[key].tokens if key in self._pending else 0
         try:
             async with self._session_factory() as session:
-                row = await self._row(session, provider_id, day)
-                return int(row.tokens) if row is not None else 0
+                tokens = await session.scalar(
+                    select(ProviderTokenUsage.tokens).where(
+                        ProviderTokenUsage.provider_id == provider_id,
+                        ProviderTokenUsage.day == day,
+                    )
+                )
+                return int(tokens or 0) + pending
         except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "读取 token 用量失败（%s）：%s；本次按进程内记账判断", provider_id, exc
-            )
-            return 0
+            logger.warning("读取 token 用量失败（%s）：%s；本次按进程内记账判断", provider_id, exc)
+            return pending
 
     async def record(
-        self, provider_id: str, tokens: int, *, estimated: bool = False
+        self,
+        provider_id: str,
+        tokens: int,
+        *,
+        estimated: bool = False,
+        profile: str | None = None,
     ) -> int:
         """累加一次调用的 token，返回当天累计值。
 
-        增量先进内存（**额度判断立刻生效**），落库留给 `used()` / `aclose()`。
-        落库失败不回滚内存里的账——宁可库里的数偏小，也不要这一轮悄悄
-        用了额度却不计数。
+        调用方未给职责时只更新供应商额度。一个成功请求即使估算为零也可计次。
         """
-        if tokens <= 0 and not estimated:
+        if tokens < 0 or (not tokens and not profile):
             return await self.used(provider_id)
         day = self.today()
-        key = (provider_id, day)
-        self._pending[key] = self._pending.get(key, 0) + max(0, tokens)
-        if estimated:
-            self._pending_estimated.add(key)
-        # 立刻试写一次，**失败不算错**，然后交给后台重试。
-        #
-        # 请求事务还未结束时先尝试落库。失败时增量保留在内存，后台任务、
-        # 后续 `used()` 和关闭时的 `aclose()` 都会再次尝试。
-        await self._flush(provider_id, day)
-        self._ensure_flusher()
-        # 用 `get` 而不是 `[key]`：**记账成功时** `_flush` 会把这一笔从内存里
-        # 扣掉并在扣到 0 时删键，紧接着 `self._pending[key]` 就是 KeyError。
-        #
-        # 这个缺陷的后果不是"记账不准"（库已经写进去了），而是**每一次成功的
-        # 生成都往日志里扔一条** `token 用量记账失败（…）：('fake', date(…))`：
-        # 一条假警报，把真正要看的失败盖掉；`record()` 的返回值也永远拿不到。
-        # 读不懂这句 warning 的人会去查数据库，而那里一切正常。
-        return self._pending.get(key, 0) + await self._stored(provider_id, day)
+        async with self._locks.setdefault(provider_id, asyncio.Lock()):
+            delta = self._pending.setdefault((provider_id, day), _Pending())
+            delta.tokens += tokens
+            delta.estimated |= estimated
+            if profile:
+                _add(delta.profiles, profile, calls=1, tokens=tokens, estimated=estimated)
+            return await self._total_locked(provider_id, day)
 
     def _ensure_flusher(self) -> None:
         """确保有一个后台任务在补写。
@@ -146,10 +218,8 @@ class TokenQuotaStore:
         一次长对话会攒下几十个几乎同时在重试的任务，它们互相抢写锁，
         反而让每一次都失败。
         """
-        import asyncio
-
         task = self._flusher
-        if task is not None and not task.done():  # type: ignore[attr-defined]
+        if task is not None and not task.done():
             return
         try:
             loop = asyncio.get_running_loop()
@@ -159,15 +229,14 @@ class TokenQuotaStore:
 
     async def _flush_loop(self) -> None:
         """等本轮事务提交后把内存里的账写进库，直到内存清空。"""
-        import asyncio
-
         try:
             for _ in range(24):
                 await asyncio.sleep(0.5)
                 if not self._pending:
                     return
                 for provider_id, day in list(self._pending):
-                    await self._flush(provider_id, day)
+                    async with self._locks[provider_id]:
+                        await self._flush_locked(provider_id, day)
                 if not self._pending:
                     return
         except asyncio.CancelledError:
@@ -175,51 +244,31 @@ class TokenQuotaStore:
         except Exception as exc:  # noqa: BLE001 - 后台任务不能把异常抛给事件循环
             logger.warning("额度后台落库任务异常退出：%s", exc)
 
-    async def _flush(self, provider_id: str, day: date) -> None:
+    async def _flush_locked(self, provider_id: str, day: date) -> int | None:
         """把内存里的增量写进库；失败就留着，下次再来。
 
         不在这里重试等待：记账发生在流式回复的末尾，阻塞会让用户多等；
         下一次调用（读或写）自然会再试一次。
         """
         key = (provider_id, day)
-        delta = self._pending.get(key, 0)
-        if delta <= 0:
-            return
-        estimated = key in self._pending_estimated
+        delta = self._pending.get(key)
+        if delta is None:
+            return None
         try:
             async with self._session_factory() as session:
-                row = await self._row(session, provider_id, day)
-                if row is None:
-                    from ling.infra.security import new_id
-
-                    row = ProviderTokenUsage(
-                        id=new_id("tok"),
-                        provider_id=provider_id,
-                        day=day,
-                        tokens=0,
-                        estimated=estimated,
-                    )
-                    session.add(row)
-                row.tokens = int(row.tokens) + delta
-                # 只要这一天的账里有一条是估算的，整格就标成估算：
-                # 精确数与估算数混在一起时，显示"精确"是在撒谎。
-                row.estimated = bool(row.estimated) or estimated
-                row.updated_at = utcnow()
+                total = (await session.execute(_increment(provider_id, day, delta))).scalar_one()
                 await session.commit()
+                del self._pending[key]
+                return int(total)
         except Exception as exc:  # noqa: BLE001 - 落库失败不影响本次判断
             logger.warning(
                 "token 用量落库失败（%s, %s，%d tokens 暂存在内存）：%s",
                 provider_id,
                 day.isoformat(),
-                delta,
-                exc,
+                delta.tokens,
+                type(exc).__name__,
             )
-            return
-        # 只有真的写成功了才清掉内存里的增量；否则下次会重复写。
-        self._pending[key] = max(0, self._pending.get(key, 0) - delta)
-        if self._pending[key] == 0:
-            self._pending.pop(key, None)
-        self._pending_estimated.discard(key)
+            return None
 
     async def aclose(self) -> None:
         """停掉后台任务并尽力把暂存的账写进去。
@@ -227,68 +276,89 @@ class TokenQuotaStore:
         进程退出前调用：否则"最后一轮的用量"只留在内存里，下次启动就没了。
         写不进去也无所谓——那时已经没有额度判断要做了。
         """
-        import asyncio
-        import contextlib
-
         task = self._flusher
         self._flusher = None
         if task is not None:
-            task.cancel()  # type: ignore[attr-defined]
+            task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
-                await task  # type: ignore[misc]
-        for (provider_id, day), delta in list(self._pending.items()):
-            if delta > 0:
-                await self._flush(provider_id, day)
+                await task
+        for provider_id, day in list(self._pending):
+            async with self._locks[provider_id]:
+                await self._flush_locked(provider_id, day)
 
     async def snapshot(
         self, provider_ids: Sequence[str] | None = None
     ) -> dict[str, dict[str, object]]:
-        """今天的用量快照，给设置页显示「今日已用 x / y」。"""
-        day = self.today()
-        try:
-            async with self._session_factory() as session:
-                stmt = select(ProviderTokenUsage).where(ProviderTokenUsage.day == day)
-                if provider_ids:
-                    stmt = stmt.where(ProviderTokenUsage.provider_id.in_(list(provider_ids)))
-                rows = (await session.execute(stmt)).scalars().all()
-        except Exception as exc:  # noqa: BLE001 - 读不到库就只报内存里的账
-            logger.warning("读取 token 用量快照失败：%s；只显示进程内记账", exc)
-            rows = []
-        result: dict[str, dict[str, object]] = {
-            row.provider_id: {
-                "day": day.isoformat(),
-                "used_tokens": int(row.tokens),
-                "estimated": bool(row.estimated),
-            }
-            for row in rows
-        }
-        # 还没落库的增量也要算进去：否则刚聊完一轮，界面上显示的还是旧数字，
-        # 用户会以为"额度根本没在记"。
-        for (pid, pending_day), delta in self._pending.items():
-            if pending_day != day:
-                continue
-            if provider_ids and pid not in provider_ids:
-                continue
-            entry = result.setdefault(
-                pid,
-                {"day": day.isoformat(), "used_tokens": 0, "estimated": False},
-            )
-            entry["used_tokens"] = int(str(entry["used_tokens"])) + delta
-            entry["estimated"] = bool(entry["estimated"]) or ((pid, day) in self._pending_estimated)
-        return result
+        providers, _ = await self.usage_today(provider_ids)
+        return providers
 
-    @staticmethod
-    async def _row(
-        session: AsyncSession, provider_id: str, day: date
-    ) -> ProviderTokenUsage | None:
-        return (
-            await session.execute(
-                select(ProviderTokenUsage).where(
-                    ProviderTokenUsage.provider_id == provider_id,
-                    ProviderTokenUsage.day == day,
+    async def profile_usage_today(self) -> list[dict]:
+        """Completed ModelRouter streams by requested role, across all providers.
+
+        No probes, failed/cancelled attempts, manual provider adjustments or historical
+        backfill. A failed read must be distinguishable from an empty day.
+        """
+        _, profiles = await self.usage_today()
+        if profiles is None:
+            raise RuntimeError("读取今日职责用量失败")
+        return profiles
+
+    async def usage_today(
+        self, provider_ids: Sequence[str] | None = None
+    ) -> tuple[dict[str, dict[str, object]], list[dict] | None]:
+        """一次查询得到同一时刻的两种统计。下线供应商的用量仍计入职责。"""
+        day = self.today()
+        totals: dict[str, _Counts] = {}
+        providers: dict[str, dict[str, object]] = {}
+        # 只等已有待写增量的供应商。若提交发生在读库与合并内存之间，同一笔会重复。
+        pending = sorted(pid for pid, d in self._pending if d == day)
+        async with contextlib.AsyncExitStack() as stack:
+            for pid in pending:
+                await stack.enter_async_context(self._locks[pid])
+            try:
+                async with self._session_factory() as session:
+                    table = ProviderTokenUsage
+                    rows = (
+                        await session.execute(
+                            select(
+                                table.provider_id,
+                                table.tokens,
+                                table.estimated,
+                                table.profile_usage,
+                            ).where(table.day == day)
+                        )
+                    ).all()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "无法读取每日用量，仅显示本进程暂存的供应商用量：%s", type(exc).__name__
                 )
-            )
-        ).scalar_one_or_none()
+                rows = None
+
+            def merge(pid: str, tokens: int, estimated: bool, profiles: dict) -> None:
+                if not provider_ids or pid in provider_ids:
+                    entry = providers.setdefault(
+                        pid, {"day": day.isoformat(), "used_tokens": 0, "estimated": False}
+                    )
+                    entry["used_tokens"] = int(str(entry["used_tokens"])) + tokens
+                    entry["estimated"] = bool(entry["estimated"]) or estimated
+                for profile, counts in profiles.items():
+                    _add(
+                        totals,
+                        profile,
+                        calls=counts["calls"],
+                        tokens=counts["tokens"],
+                        estimated=counts["estimated"],
+                    )
+
+            for row in rows or ():
+                merge(row.provider_id, row.tokens, row.estimated, row.profile_usage)
+            for pid in pending:
+                delta = self._pending.get((pid, day))
+                if delta is not None:
+                    merge(pid, delta.tokens, delta.estimated, delta.profiles)
+        if rows is None:
+            return providers, None
+        return providers, [{"profile": profile, **item} for profile, item in sorted(totals.items())]
 
 
 def estimate_tokens_for(messages: Sequence[object], reply: str) -> int:

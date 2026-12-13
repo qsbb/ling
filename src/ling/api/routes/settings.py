@@ -2197,12 +2197,13 @@ async def provider_usage(
     """
     store = getattr(request.app.state, "quota", None)
     if store is None:
-        return {"day": None, "usage": {}}
+        return {"day": None, "usage": {}, "profile_usage": None}
     effective = await config.effective()
-    snapshot = await store.snapshot(list(effective.providers))
+    snapshot, profile_usage = await store.usage_today(list(effective.providers))
     return {
         "day": store.today().isoformat(),
         "usage": snapshot,
+        "profile_usage": profile_usage,
         "limits": {
             pid: cfg.daily_limit_effective() for pid, cfg in effective.providers.items()
         },
