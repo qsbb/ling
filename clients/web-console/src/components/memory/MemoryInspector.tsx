@@ -25,7 +25,9 @@ import type {
 } from '../../types';
 import { AlertIcon, ArrowLeftIcon, PencilIcon } from '../Icons';
 import {
+  buildMemoryMicroBeats,
   connectedStarEntries,
+  listConnections,
   memoryOccurredAt,
   MemoryMicroscopeBeats,
   type StarChartModel,
@@ -164,7 +166,15 @@ function ObjectAnnotationForm({
   );
 }
 
+export interface CorrectionDraft {
+  id: string;
+  text: string;
+  reason: string;
+}
+
 export interface MemoryInspectorProps {
+  correctionDraft?: React.RefObject<CorrectionDraft | null>;
+  relatedRows?: MemoryRecord[];
   row: MemoryRecord;
   loaded: MemoryRecord[];
   chartModel: StarChartModel | null;
@@ -180,6 +190,8 @@ export interface MemoryInspectorProps {
 }
 
 export function MemoryInspector({
+  correctionDraft,
+  relatedRows,
   row,
   loaded,
   chartModel,
@@ -193,9 +205,17 @@ export function MemoryInspector({
   handlers,
   objects,
 }: MemoryInspectorProps): React.ReactElement {
-  const [mode, setMode] = useState<'retract' | 'supersede' | 'forget' | null>(null);
-  const [reason, setReason] = useState('');
-  const [newText, setNewText] = useState(row.text);
+  // A draft can be resumed only if the refreshed row still allows correction.
+  const draft = correctionDraft?.current?.id === row.memory_id && row.can_edit !== false && !historyStatus(row)
+    ? correctionDraft.current : null;
+  const [mode, setMode] = useState<'retract' | 'supersede' | 'forget' | null>(draft ? 'supersede' : null);
+  const [reason, setReason] = useState(draft?.reason ?? '');
+  const [newText, setNewText] = useState(draft?.text ?? row.text);
+  useEffect(() => {
+    if (correctionDraft) {
+      correctionDraft.current = mode === 'supersede' ? { id: row.memory_id, text: newText, reason } : null;
+    }
+  }, [correctionDraft, mode, row.memory_id, newText, reason]);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<ExplainedError | null>(null);
   const [source, setSource] = useState<ConversationMemorySource | null>(null);
@@ -227,6 +247,14 @@ export function MemoryInspector({
   const status = historyStatus(row);
   const relative = formatRelativeTime(row.created_at);
   const star = chartModel?.nodeMap[row.memory_id];
+  const related = useMemo(() => {
+    if (chartModel && star) return { beats: star.beats, entries: connectedStarEntries(chartModel, row.memory_id) };
+    if (!relatedRows) return null;
+    return {
+      beats: buildMemoryMicroBeats(row, kindLabel, originLabel, visibilityLabel),
+      entries: listConnections(relatedRows, row),
+    };
+  }, [chartModel, star, row, relatedRows]);
   const occurredAt = memoryOccurredAt(row);
   const formRef = useRef<HTMLTextAreaElement>(null);
 
@@ -769,11 +797,11 @@ export function MemoryInspector({
         </section>
       ) : null}
 
-      {chartModel && star ? (
+      {related ? (
         <MemoryMicroscopeBeats
           row={row}
-          beats={star.beats}
-          connectedEntries={connectedStarEntries(chartModel, row.memory_id)}
+          beats={related.beats}
+          connectedEntries={related.entries}
           onSelectMemory={onSelect}
         />
       ) : null}

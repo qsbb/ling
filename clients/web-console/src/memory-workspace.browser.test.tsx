@@ -266,7 +266,7 @@ async function openWorkspace(options: MockOptions = {}) {
   await page.goto(`${baseUrl}${TABS[options.start ?? '记忆库']}`, { waitUntil: 'domcontentloaded' });
   const view = options.view ?? 'list';
   if ((options.start ?? '记忆库') === '记忆库' && (view === 'list' || view === 'stars')) {
-    const label = view === 'stars' ? '星图' : '列表';
+    const label = view === 'stars' ? '按月查看' : '列表';
     const viewButton = page.getByRole('button', { name: label, exact: true });
     await viewButton.waitFor({ state: 'visible' });
     await viewButton.click();
@@ -448,7 +448,7 @@ const STAR_ROWS: MemoryRecord[] = [
   STAR_UNKNOWN, STAR_REGULAR, STAR_OLD, STAR_NEW, ...STAR_DENSE,
 ];
 
-const SHOTS = fileURLToPath(new URL('../../../docs/evidence/memory-star-map/', import.meta.url));
+const SHOTS = process.env.LING_MEMORY_SHOTS_DIR ?? fileURLToPath(new URL('../../../docs/evidence/memory-star-map/', import.meta.url));
 
 describe('记忆工作区：独立浏览器验收', () => {
   it('从记忆详情标记物件后按对象浏览，独立保留其余记录', async () => {
@@ -1012,7 +1012,7 @@ describe('记忆工作区：独立浏览器验收', () => {
     await page.getByRole('button', { name: '列表', exact: true }).click();
     await visible(row(page, STAR_UNKNOWN));
     await hidden(row(page, STAR_DRAWING));
-    await page.getByRole('button', { name: '星图', exact: true }).click();
+    await page.getByRole('button', { name: '按月查看', exact: true }).click();
     await visible(card('star_unknown'));
 
     // ⑨ 本地筛选只收窄视图，不重发搜索；清除后回到全量星图。
@@ -1046,7 +1046,7 @@ describe('记忆工作区：独立浏览器验收', () => {
       expect(railBox!.y + railBox!.height).toBeLessThanOrEqual(mainBox!.y + 1);
       expect(await rail.getByText('十二月令环', { exact: true }).count()).toBeLessThanOrEqual(1);
       await expectReadableWheelCaption(page.getByTestId('mem-month-wheel'));
-      const viewport = page.getByRole('region', { name: '记忆星图' });
+      const viewport = page.getByRole('region', { name: '按月查看记忆' });
       const scroll = await viewport.evaluate((element) => ({
         client: element.clientWidth,
         content: element.scrollWidth,
@@ -1062,7 +1062,7 @@ describe('记忆工作区：独立浏览器验收', () => {
       await notWiderThanViewport(page, width);
       await paint(page);
       await page.screenshot({ path: join(SHOTS, `${width}-detail.png`), fullPage: true });
-      const back = page.getByRole('button', { name: '回到星图', exact: true });
+      const back = page.getByRole('button', { name: '回到按月查看', exact: true });
       await back.tap();
       await hidden(back);
       await visible(canvas);

@@ -1079,6 +1079,54 @@ export function starAffinity(model: StarChartModel, selectedId: string | null): 
   return { selectedId, links, counts };
 }
 
+// The ordinary list needs only the selected row's neighbors. Do not lay out
+// every card or generate all pairs for a large shared source just to read one.
+export function listConnections(rows: MemoryRecord[], selected: MemoryRecord): MemoryMicroscopeBeatsProps['connectedEntries'] {
+  const result: MemoryMicroscopeBeatsProps['connectedEntries'] = [];
+  const sources = new Set(selected.source_event_ids);
+  const stamp = dateStamp(selected);
+  const time = stamp.timestamp;
+  const month = time !== null && stamp.recorded ? new Date(time).getMonth() + 1 : null;
+  let previous: MemoryRecord | undefined;
+  let following: MemoryRecord | undefined;
+  let before = -Infinity;
+  let after = Infinity;
+  let passed = false;
+  const id = selected.memory_id;
+  for (const row of rows) {
+    if (row.memory_id === id) {
+      passed = true;
+      continue;
+    }
+    if (row.supersedes === id || selected.superseded_by === row.memory_id) {
+      result.push({ row, reason: '纠正后的条目', kind: 'correction' });
+    } else if (row.superseded_by === id || selected.supersedes === row.memory_id) {
+      result.push({ row, reason: '纠正前的条目', kind: 'correction' });
+    } else {
+      const shared = row.source_event_ids.find(value => sources.has(value));
+      if (shared) result.push({ row, reason: `同源事件 · ${shared}`, kind: 'source' });
+    }
+    if (month === null || time === null) continue;
+    const other = dateStamp(row);
+    const at = other.timestamp;
+    if (at === null || !other.recorded || new Date(at).getMonth() + 1 !== month) continue;
+    if (at < time || (at === time && !passed)) {
+      if (at >= before) { previous = row; before = at; }
+    } else if (at < after) { following = row; after = at; }
+  }
+  if (time !== null) {
+    const year = new Date(time).getFullYear();
+    for (const [row, at] of [[previous, before], [following, after]] as const) {
+      if (!row) continue;
+      const otherYear = new Date(at).getFullYear();
+      result.push(otherYear === year
+        ? { row, kind: 'same-year', reason: `${year}·${month}月同月` }
+        : { row, kind: 'cross-year', reason: `${month}月跨年 ${Math.min(year, otherYear)}→${Math.max(year, otherYear)}` });
+    }
+  }
+  return result;
+}
+
 export function connectedStarEntries(model: StarChartModel, selectedId: string): MemoryMicroscopeBeatsProps['connectedEntries'] {
   const connected: MemoryMicroscopeBeatsProps['connectedEntries'] = [];
   const seen = new Set<string>();

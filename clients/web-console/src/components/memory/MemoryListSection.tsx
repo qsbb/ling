@@ -42,7 +42,7 @@ import {
   type StarNode,
 } from '../MemoryStarMap';
 import { LoadingLines, SectionError } from './MemoryFeedback';
-import { historyStatus, MemoryInspector } from './MemoryInspector';
+import { historyStatus, MemoryInspector, type CorrectionDraft } from './MemoryInspector';
 
 export interface MemoryListSectionProps {
   state: SectionState<MemoryListResponse>;
@@ -123,7 +123,7 @@ export function MemoryListSection({
   onLoadMore = () => {},
   loadingMore = false,
   importPanelOpen = false,
-  onToggleImport = () => {},
+  onToggleImport,
   onCloseImport = () => {},
   defaultView = 'list',
 }: MemoryListSectionProps): React.ReactElement {
@@ -143,6 +143,7 @@ export function MemoryListSection({
   }, [defaultView]);
 
   const [month, setMonth] = useState<number | null>(null);
+  const correctionDraft = useRef<CorrectionDraft | null>(null);
   const sectionRef = useRef<HTMLElement>(null);
   const headingRef = useRef<HTMLHeadingElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -186,8 +187,10 @@ export function MemoryListSection({
   );
 
   const chartModel = useMemo(
-    () => (filtered.length ? buildStarChartModel(filtered, kindLabel, originLabel, visibilityLabel) : null),
-    [filtered],
+    () => (view === 'stars' && filtered.length
+      ? buildStarChartModel(filtered, kindLabel, originLabel, visibilityLabel)
+      : null),
+    [view, filtered],
   );
   const activeMonth = month !== null && chartModel?.monthCounts[month] ? month : null;
   const defaultRow = view === 'stars' ? (chartModel?.nodes[0]?.row ?? filtered[0]) : filtered[0];
@@ -286,6 +289,7 @@ export function MemoryListSection({
   };
 
   const afterMutation = (nextId?: string | null) => {
+    correctionDraft.current = null;
     if (nextId) {
       setSelectedId(nextId);
       setPendingTargetId(nextId);
@@ -325,8 +329,8 @@ export function MemoryListSection({
   };
 
   useEffect(() => {
-    if (view !== 'stars' || selectedId) return undefined;
-    const node = chartModel?.nodes[0];
+    if (view !== 'stars') return undefined;
+    const node = selectedId ? chartModel?.nodeMap[selectedId] : chartModel?.nodes[0];
     if (!node) return undefined;
     const frame = requestAnimationFrame(() => revealStar(node));
     return () => cancelAnimationFrame(frame);
@@ -335,10 +339,6 @@ export function MemoryListSection({
   const switchView = (next: 'stars' | 'list') => {
     setView(next);
     setSurface('browse');
-    if (next !== 'stars' || !selectedId) return;
-    const node = chartModel?.nodeMap[selectedId];
-    if (!node) return;
-    requestAnimationFrame(() => revealStar(node));
   };
 
   const clearDiscovery = () => {
@@ -389,13 +389,13 @@ export function MemoryListSection({
           <div className="mem-index__head-actions">
             <div className="mem-view-switch" role="group" aria-label="记忆视图">
               <button type="button" aria-pressed={view === 'stars'} onClick={() => switchView('stars')}>
-                星图
+                按月查看
               </button>
               <button type="button" aria-pressed={view === 'list'} onClick={() => switchView('list')}>
                 列表
               </button>
             </div>
-            <button
+            {onToggleImport && <button
               type="button"
               className="button button--small"
               data-testid="mem-import-entry"
@@ -403,7 +403,7 @@ export function MemoryListSection({
               onClick={onToggleImport}
             >
               导入旧记忆
-            </button>
+            </button>}
             {data ? (
               <button
                 type="button"
@@ -769,7 +769,7 @@ export function MemoryListSection({
                       <span className="mem-star-legend__same">同年同月</span>
                     </div>
                   </div>
-                  <div className="mem-star-viewport" role="region" aria-label="记忆星图" tabIndex={0} ref={starViewport}>
+                  <div className="mem-star-viewport" role="region" aria-label="按月查看记忆" tabIndex={0} ref={starViewport}>
                     <MemoryStarMapCanvas
                       model={chartModel}
                       selectedId={selected?.memory_id ?? null}
@@ -853,7 +853,9 @@ export function MemoryListSection({
             row={selected}
             loaded={fetched}
             chartModel={chartModel}
-            backLabel={view === 'stars' ? '回到星图' : '回到列表'}
+            relatedRows={filtered}
+            correctionDraft={correctionDraft}
+            backLabel={view === 'stars' ? '回到按月查看' : '回到列表'}
             headingRef={headingRef}
             handlers={handlers}
             objects={objects}
