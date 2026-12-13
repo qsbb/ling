@@ -38,22 +38,34 @@ export interface RoleMeta {
  */
 export const PRIMARY_ROLES: RoleMeta[] = [
   {
+    key: 'life.plan',
+    label: '日程安排',
+    short: '规划',
+    hint: '安排日程，遇到变化时调整计划',
+  },
+  {
+    key: 'life.action',
+    label: '行动判断',
+    short: '行为',
+    hint: '决定下一步行动，可能读取作品、工具结果或已授权的桌面信息',
+  },
+  {
     key: 'dialogue.fast',
     label: '日常对话',
     short: '日常',
-    hint: '她平时回消息用的模型，最常走的一条路',
+    hint: '普通私聊一次决定要不要回、怎么回',
   },
   {
     key: 'dialogue.group',
     label: '群聊',
     short: '群聊',
-    hint: '群里的回复单独走一条路由',
+    hint: '只判断接哪句话，群聊正文由日常对话生成',
   },
   {
     key: 'perception.vision',
     label: '看图片',
     short: '图片',
-    hint: '把图片转成描述，她才能"看见"你发的东西',
+    hint: '识别图片内容并生成描述',
   },
   {
     // 与「看图片」分开列：能看图片的模型大多看不了视频。合成一条，
@@ -62,13 +74,13 @@ export const PRIMARY_ROLES: RoleMeta[] = [
     label: '看视频',
     short: '视频',
     // 文案要短：行内这一列只有 ~340px，长句会折出「图共用」3 字孤行（验收 G1）。
-    hint: '把视频转成描述；她主动想看时才读，不和看图共用',
+    hint: '需要看视频时，理解画面并生成描述',
   },
   {
     key: 'memory.extract',
     label: '记忆提炼',
     short: '记忆',
-    hint: '从对话里抽长期记忆，决定她记不记得住',
+    hint: '回顾经历，提炼值得长期保留的记忆',
   },
   {
     key: 'speech.asr',
@@ -95,13 +107,13 @@ export const EXTRA_ROLES: RoleMeta[] = [
     key: 'memory.embed',
     label: '嵌入',
     short: '嵌入',
-    hint: '把文字存成向量；换个说法也能想起来，靠的是它',
+    hint: '将文字转成向量，按含义检索记忆',
   },
   {
     key: 'memory.rerank',
     label: '重排',
     short: '重排',
-    hint: '先粗筛再精排，让真正相关的那条排在前面',
+    hint: '把检索到的记忆按相关度排序',
   },
 ];
 
@@ -558,7 +570,8 @@ export function roleBadgeState(
   profile: ProfileDraftInput | undefined,
   memorySource: MemorySource | undefined,
 ): RoleBadgeState {
-  const draftExplicit = profile?.mode === 'explicit' && Boolean(profile.provider_id);
+  // 停用的网页绑定不会阻止环境变量接管。以服务端 memory_sources 为准。
+  const draftExplicit = profile?.mode === 'explicit' && profile.enabled && Boolean(profile.provider_id);
   // 环境变量提供的记忆能力没有绑定，`profile_resolutions` 会说「不可用」。
   // 那是真的（网页绑定确实没有），但能力本身是开着的——不能把这两件事
   // 混成一个红字，否则用户会去"修"一个正在工作的配置。
@@ -569,25 +582,18 @@ export function roleBadgeState(
 /** 职责行的分组。摘要/计数/渲染都按它，**不要**在组件里再抄一份顺序。 */
 export interface RoleGroup {
   title: string;
-  note: string;
   keys: string[];
 }
 
 export const ROLE_GROUPS: readonly RoleGroup[] = [
-  { title: '对话', note: '2 个 · 主回复链', keys: ['dialogue.fast', 'dialogue.group'] },
+  { title: '生活规划', keys: ['life.plan'] },
+  { title: '自主行为', keys: ['life.action'] },
+  { title: '语言与互动', keys: ['dialogue.fast', 'dialogue.group'] },
+  { title: '反思记忆', keys: ['memory.extract', 'memory.embed', 'memory.rerank'] },
   {
-    title: '感知',
-    note: '2 个 · 发图或发视频时触发',
-    keys: ['perception.vision', 'perception.video'],
+    title: '感知与语音',
+    keys: ['perception.vision', 'perception.video', 'speech.asr', 'speech.tts'],
   },
-  // 嵌入/重排不是对话协议，也没有默认槽位：它们只在这里显式绑定，
-  // 或者由环境变量提供（来源写在每一行下方）。
-  {
-    title: '记忆',
-    note: '3 个 · 提炼与检索',
-    keys: ['memory.extract', 'memory.embed', 'memory.rerank'],
-  },
-  { title: '语音', note: '语音输入与回复', keys: ['speech.asr', 'speech.tts'] },
 ];
 
 /**
@@ -621,6 +627,9 @@ export function effectiveNote(
   if (!resolution) return '正在计算…';
   if (resolution.source === 'unavailable') return resolution.reason;
   if (resolution.source === 'explicit') return '你单独选的';
+  if (resolution.source === 'inherited') {
+    return resolution.follows ? `跟随「${roleLabel(resolution.follows)}」` : '跟随上游职责';
+  }
   if (resolution.source === 'legacy_fallback') {
     // 文案要短：这一列在 1440 下只有 ~220px，长句会折出 2 字孤行。
     // 「旧版」这件事由徽标（旧版兼容）说，行尾不重复一遍。
@@ -776,6 +785,22 @@ export function RoleIcon({ role, size = 16 }: { role: string; size?: number }) {
     strokeLinejoin: 'round' as const,
     'aria-hidden': true,
   };
+  if (role === 'life.plan') {
+    return (
+      <svg {...common}>
+        <rect x="2.5" y="4" width="15" height="13" rx="2" />
+        <path d="M6 2v4M14 2v4M3 8h14M6 12h3" />
+      </svg>
+    );
+  }
+  if (role === 'life.action') {
+    return (
+      <svg {...common}>
+        <circle cx="10" cy="10" r="7.5" />
+        <path d="M13.5 6.5l-2 5-5 2 2-5z" />
+      </svg>
+    );
+  }
   if (role === 'perception.vision') {
     return (
       <svg {...common}>

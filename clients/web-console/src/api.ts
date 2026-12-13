@@ -33,6 +33,7 @@ import type {
   ProfileDraftInput,
   ProviderDraftInput,
   QuickConfigPreview,
+  ProfileUsage,
   ResolveResponse,
   SlotDraftInput,
   SecretStatus,
@@ -1427,6 +1428,7 @@ export const api = {
   settingsUsage(): Promise<{
     day: string | null;
     usage: Record<string, { day: string; used_tokens: number; estimated: boolean }>;
+    profile_usage?: ProfileUsage[] | null;
     limits: Record<string, number | null>;
   }> {
     return request('/v1/settings/usage');

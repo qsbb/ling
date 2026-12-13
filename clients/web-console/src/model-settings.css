@@ -1,6 +1,6 @@
 /* 模型设置页（供应商抽屉、职责路由与视频输入偏好）。 */
 
-.model-page {
+.page.model-page {
   --ms-card: var(--paper-elevated);
   --ms-card-strong: var(--paper-raised);
   --ms-line: var(--line);
@@ -17,6 +17,7 @@
   --ms-danger-soft: var(--danger-soft);
   gap: 14px;
   padding-top: 18px;
+  padding-inline: max(24px, calc((100% - 1280px) / 2));
 }
 
 .model-page .ms-muted {
@@ -60,7 +61,7 @@
   gap: 8px;
   flex-wrap: wrap;
   justify-content: flex-end;
-  flex-shrink: 0;
+  min-width: 0;
 }
 
 .ms-revision {
@@ -493,7 +494,7 @@
 .ms-roles {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 10px;
 }
 
 .ms-roles__head {
@@ -526,10 +527,11 @@
 }
 
 .ms-role-groups {
+  container-type: inline-size;
   display: flex;
   flex-direction: column;
-  gap: 14px;
-  margin-top: 14px;
+  overflow-wrap: anywhere;
+  gap: 12px;
 }
 
 .ms-role-group {
@@ -540,24 +542,33 @@
 }
 
 .ms-role-group__head {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  padding: 9px 16px;
+  margin: 0;
+  padding: 7px 14px;
   background: var(--paper-sunken);
   border-bottom: 1px solid var(--ms-line);
-}
-
-.ms-role-group__title {
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 650;
   color: var(--ms-ink);
 }
 
-.ms-role-group__note {
-  font-size: 11px;
-  color: var(--ms-faint);
+.ms-role-filters {
+  display: grid;
+  gap: 8px;
+  grid-template-columns: minmax(106px, 25%) minmax(0, 1fr);
 }
+
+.ms-quick__inherited {
+  margin: 0;
+  border-left: 3px solid var(--ms-accent);
+  background: var(--ms-accent-soft);
+  padding: 8px 12px;
+  font-size: 12px;
+  color: var(--ms-ink);
+  overflow-wrap: anywhere;
+}
+
+.ms-quick__inherited { margin-top: 10px; }
+.ms-quick__inherited p { margin: 4px 0 0; }
 
 /* ------------------------------------------------------ 默认模型（槽位） */
 
@@ -689,10 +700,10 @@
 
 .ms-role-row {
   display: grid;
-  grid-template-columns: auto minmax(140px, 1fr) minmax(180px, 280px) minmax(160px, 264px);
+  grid-template-columns: auto minmax(0, 1.1fr) minmax(162px, 1fr) minmax(0, 1fr);
   align-items: center;
-  gap: 12px;
-  padding: 11px 16px;
+  gap: 10px;
+  padding: 12px 14px;
   border-bottom: 1px solid var(--ms-line);
 }
 
@@ -734,22 +745,30 @@
 }
 
 .ms-role-row__hint {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--ms-muted);
   overflow-wrap: anywhere;
 }
 
+.ms-role-row__usage {
+  margin-top: 2px;
+  color: var(--ms-accent);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
 .ms-role-row__pick {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
+  display: grid;
+  gap: 3px;
   min-width: 0;
 }
 
-.ms-role-row__pick .ms-select {
-  flex: 1;
-  min-width: 0;
+.ms-role-row__tools {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
 }
 
 .ms-role-row__warn {
@@ -856,11 +875,21 @@
 
 .ms-role-row__effective-model {
   display: inline-flex;
+  flex-basis: 100%;
+  min-width: 0;
   align-items: center;
   gap: 4px;
   font-size: 12.5px;
   font-weight: 600;
   color: var(--ms-ink);
+  overflow-wrap: anywhere;
+}
+
+.ms-role-row__effective-model svg { flex-shrink: 0; }
+
+.ms-role-row__published {
+  color: var(--ms-muted);
+  font-size: 11.5px;
   overflow-wrap: anywhere;
 }
 
@@ -878,13 +907,6 @@
 
 .ms-role-row__effective-note--bad {
   color: var(--ms-danger);
-}
-
-.ms-role-row__effective .ms-link {
-  flex-basis: 100%;
-  justify-self: start;
-  text-align: left;
-  font-size: 11px;
 }
 
 .ms-role-row__source {
@@ -1085,25 +1107,16 @@
 /* ------------------------------------------------------------------ 响应式 */
 
 @media (max-width: 900px) {
-  .ms-roles__head {
-    flex-direction: column;
-    gap: 10px;
-  }
-
-  .ms-roles__actions {
-    align-self: stretch;
-    justify-content: flex-end;
-  }
-
   .ms-slots {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
 @media (max-width: 620px) {
-  .model-page {
-    padding-left: 14px;
-    padding-right: 14px;
+  .page.model-page {
+    padding-inline: 14px;
+    padding-top: 10px;
+    gap: 10px;
   }
 
   .ms-head {
@@ -1174,7 +1187,9 @@
   .ms-slots {
     grid-template-columns: minmax(0, 1fr);
   }
+}
 
+@container (max-width: 609px) {
   .ms-role-row {
     grid-template-columns: auto minmax(0, 1fr);
     align-items: start;
@@ -1185,6 +1200,26 @@
   .ms-role-row__effective {
     grid-column: 1 / -1;
   }
+
+  .ms-role-row__pick {
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+  }
+
+  .ms-role-row__tools {
+    max-width: 80px;
+    justify-content: flex-end;
+    gap: 0;
+  }
+
+  .ms-role-row__tools:has(button + button) {
+    max-width: none;
+    grid-column: 1 / -1;
+    justify-content: flex-start;
+    gap: 10px;
+  }
+
+  .ms-role-row__effective-model { flex-basis: auto; }
 }
 
 @media (max-width: 700px) {
@@ -1321,16 +1356,22 @@
 /* ------------------------------------------------------------------ 驾驶舱布局 + 供应商抽屉 */
 
 .ms-head__draft {
-  display: inline-flex;
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
-  padding: 4px 6px 4px 12px;
-  border-radius: 999px;
-  background: var(--ms-warn-soft);
+  padding: 6px 10px;
+  border-radius: 12px;
+  background: var(--ms-card-strong);
+  box-shadow: var(--shadow-card);
   border: 1px solid rgba(125, 95, 34, 0.28);
 }
 
 .ms-draft-count {
+  margin-right: auto;
   font-size: 12px;
   font-weight: 600;
   color: var(--ms-warn);
@@ -1341,7 +1382,7 @@
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 12px;
-  margin: 0 0 18px;
+  margin: 0;
 }
 
 .ms-kpi {
@@ -1398,7 +1439,7 @@
 
 .ms-cockpit {
   display: grid;
-  grid-template-columns: minmax(320px, 390px) minmax(0, 1fr);
+  grid-template-columns: minmax(280px, 31%) minmax(0, 1fr);
   gap: 18px;
   align-items: start;
 }
@@ -1411,6 +1452,7 @@
 }
 
 .ms-library {
+  min-width: 0;
   background: var(--ms-card);
   border: 1px solid var(--ms-line);
   border-radius: 16px;
@@ -1423,6 +1465,7 @@
 
 .ms-library__head {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-start;
   justify-content: space-between;
   gap: 10px;
@@ -1934,7 +1977,40 @@
   margin: 0 0 4px;
 }
 
+.ms-mobile-panel { display: none; }
+
 @media (max-width: 1080px) {
+  .ms-mobile-panel {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px;
+    padding: 4px;
+    background: var(--paper-sunken);
+    border-radius: 12px;
+  }
+
+  .ms-mobile-panel button {
+    min-height: 44px;
+    border: 1px solid transparent;
+    border-radius: 9px;
+    color: var(--ms-muted);
+    background: transparent;
+    font-size: 13px;
+    cursor: pointer;
+  }
+
+  .ms-mobile-panel button[aria-pressed="true"] {
+    color: var(--ms-ink);
+    background: var(--ms-card);
+    border-color: var(--ms-line);
+    font-weight: 600;
+  }
+
+  .ms-cockpit[data-panel="library"] .ms-cockpit__routes,
+  .ms-cockpit[data-panel="roles"] .ms-library {
+    display: none;
+  }
+
   .ms-cockpit {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -1942,8 +2018,33 @@
 
 @media (max-width: 720px) {
   .ms-kpi-grid {
-    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+    margin: 0;
+    border: 1px solid var(--ms-line);
+    border-radius: 12px;
+    background: var(--ms-card);
+    overflow: hidden;
+    flex-shrink: 0;
   }
+
+  .ms-kpi {
+    padding: 8px;
+    border: none;
+    border-radius: 0;
+    box-shadow: none;
+    overflow-wrap: anywhere;
+  }
+
+  .ms-kpi dt, .ms-kpi dd { font-size: 11px; }
+  .ms-kpi dd strong { font-size: 15px; }
+  .ms-head__sub { display: none; }
+  .ms-head__meta, .ms-head__draft { gap: 5px; flex-wrap: wrap; }
+  .ms-head__draft { justify-content: flex-end; }
+  .ms-head__draft .ms-btn { padding-inline: 7px; }
+  .ms-roles__head { gap: 6px; }
+  .ms-roles__head h2 { display: none; }
+  .ms-slots-disclosure > summary { min-height: 26px; }
+  .ms-role-filters .ms-input { font-size: 12px; padding-inline: 6px; }
 
   .ms-drawer__fields,
   .ms-drawer__connection {
