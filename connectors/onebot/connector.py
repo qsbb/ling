@@ -181,6 +181,7 @@ class OneBotV11Connector(ChannelConnector):
         self.instance_id = config.instance_id
         # HTTP 上报按当前实例的运行周期计数，与 WebSocket 帧计数独立。
         self.http_received = 0
+        self._login_account_mismatch = False
         # 探活结果的短缓存。``health()`` 会**外呼** NapCat（``get_login_info``），
         # 之前端点没有鉴权也没缓存：任何能访问 6520 的人都能用它当放大器，
         # 一秒几十次地打 NapCat。缓存只是限流，不是能力——鉴权在路由层。
@@ -1038,6 +1039,11 @@ class OneBotV11Connector(ChannelConnector):
         """The locally configured identity, not a claim that current login was verified."""
         return self._config.self_id
 
+    @property
+    def login_account_mismatch(self) -> bool:
+        """A confirmed different login stays different until the API confirms a match."""
+        return self._login_account_mismatch
+
     def platform_message_id_for_event(self, external_event_id: str) -> str | None:
         """外部事件 id → 平台 message_id（给上下文注入 `[msg_id:…]` 用）。
 
@@ -1310,6 +1316,8 @@ class OneBotV11Connector(ChannelConnector):
             data = body.get("data")
             if action == "get_login_info" and isinstance(data, dict):
                 actual = str(data.get("user_id") or "")
+                if self._config.self_id and actual.isascii() and actual.isdecimal():
+                    self._login_account_mismatch = actual != self._config.self_id
                 if actual and self._config.self_id and actual != self._config.self_id:
                     self._pilot_identity_revision = getattr(self, "_pilot_identity_revision", 0) + 1
             return data

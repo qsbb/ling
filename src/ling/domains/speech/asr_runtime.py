@@ -46,8 +46,8 @@ def media_service(session, app) -> GeneratedMediaService:
                                  actor_id=app.state.settings.actor_id)
 
 
-async def check_access(app, session, job: AsrJob) -> None:
-    await require_authorized(session, job)
+async def check_access(app, session, job: AsrJob) -> str | None:
+    window = await require_authorized(session, job)
     if job.payload.get("envelope"):
         from ling.kernel.access import check_access as check_channel
         from ling.kernel.visibility import group_id_from_window_ref
@@ -65,10 +65,16 @@ async def check_access(app, session, job: AsrJob) -> None:
             reply_when_addressed=access.reply_when_addressed,
         ):
             raise TranscriptionError("forbidden", "当前账号已失去渠道访问资格", 403)
-        _source_connector(app, job.payload)
+        # Only a persisted, account-bound window can identify the receiver. An old
+        # envelope may contain the platform's own unverified claim.
+        _source_connector(app, job.payload, window.platform_account_ref)
+        return window.platform_account_ref
+    return None
 
 
-def _source_connector(app, payload: dict) -> tuple[ChannelConnector, tuple[str, str] | None]:
+def _source_connector(
+    app, payload: dict, receiver: str | None,
+) -> tuple[ChannelConnector, tuple[str, str] | None]:
     """按作业入队时的可信身份选择连接器，旧作业沿用命名空间。"""
     from ling.capabilities.channels import connector_for_instance, connector_for_namespace
 
@@ -91,6 +97,27 @@ def _source_connector(app, payload: dict) -> tuple[ChannelConnector, tuple[str, 
         connector = connector_for_namespace(app, channel, namespace)
     if connector is None or connector.instance_id != namespace:
         raise TranscriptionError("unavailable", "收到语音的连接器实例当前不可用")
+    if receiver and getattr(connector, "configured_account_id", None) != receiver:
+        raise TranscriptionError("unavailable", "接收语音的账号已更换")
+    return connector, trusted_key
+
+
+async def _source_for_io(
+    app, payload: dict, receiver: str | None,
+) -> tuple[ChannelConnector, tuple[str, str] | None]:
+    """Recheck outside the database transaction, just before download or dispatch."""
+    connector, trusted_key = _source_connector(app, payload, receiver)
+    if receiver and payload.get("channel", "onebot") == "onebot":
+        verify = getattr(connector, "verified_recovery_receiver", None)
+        if callable(verify):
+            # The login endpoint is optional. A timeout cannot erase an observed switch.
+            with contextlib.suppress(TimeoutError, ChannelError):
+                async with asyncio.timeout(2):
+                    await verify(refresh=True)
+            if getattr(connector, "login_account_mismatch", False):
+                raise TranscriptionError("unavailable", "语音来源与当前登录账号不一致")
+            if _source_connector(app, payload, receiver)[0] is not connector:
+                raise TranscriptionError("unavailable", "语音来源实例已切换")
     return connector, trusted_key
 
 
@@ -134,7 +161,7 @@ async def _load_provider_config(app, job_id: str, attempt: int):
         job = await session.get(AsrJob, job_id)
         if job is None or job.state != "running" or job.attempt != attempt:
             return None
-        await check_access(app, session, job)
+        receiver = await check_access(app, session, job)
         payload = dict(job.payload)
         config = effective_from_payload(
             job.config_payload,
@@ -143,19 +170,23 @@ async def _load_provider_config(app, job_id: str, attempt: int):
             log_denials_default=True,
         )
         call = SpeechCall(job.id, f"{job.id}:{attempt}", job.window_id, None, job.config_revision)
-        return job, payload, config, call
+        return job, payload, config, call, receiver
 
 
 async def _process_audio(
     app, *, job_id: str, attempt: int, audio_index: int, item: dict, payload: dict,
     config, binding, call: SpeechCall, settings,
-    leases: list[tuple[str, str]],
+    leases: list[tuple[str, str]], receiver: str | None,
 ) -> dict[str, Any]:
+    # A login probe can wait on the network. Recheck consent and the original
+    # evidence after it returns, with no extra network wait before the download.
+    checked = await _source_for_io(app, payload, receiver) if receiver and "asset_id" not in item else None
     async with session_scope() as session:
         job = await session.get(AsrJob, job_id, populate_existing=True)
         if job is None or job.state != "running" or job.attempt != attempt:
             raise TranscriptionError("cancelled", "语音识别已取消")
-        await check_access(app, session, job)
+        if await check_access(app, session, job) != receiver:
+            raise TranscriptionError("unavailable", "接收语音的账号已更换")
         if "asset_id" in item:
             media = media_service(session, app)
             lease = await media.acquire_lease(
@@ -181,7 +212,9 @@ async def _process_audio(
 
     if raw is None:
         from ling.worker import make_media_fetcher
-        connector, _ = _source_connector(app, payload)
+        connector, _ = _source_connector(app, payload, receiver)
+        if checked and connector is not checked[0]:
+            raise TranscriptionError("unavailable", "语音来源实例已切换")
         fetch = make_media_fetcher(
             connector, media_root=settings.data_dir / "media", max_bytes=10 * 1024 * 1024
         )
@@ -241,7 +274,7 @@ async def process_job(app, job_id: str | None = None) -> bool:
         initial = await _load_provider_config(app, job_id, attempt)
         if initial is None:
             return True
-        job, payload, config, call = initial
+        job, payload, config, call, receiver = initial
         from ling.domains.speech.asr_providers import build_asr_provider
 
         async def secret_reader(provider_id: str) -> str | None:
@@ -257,6 +290,7 @@ async def process_job(app, job_id: str | None = None) -> bool:
             results.append(await _process_audio(
                 app, job_id=job_id, attempt=attempt, audio_index=audio_index, item=item, payload=payload,
                 config=config, binding=binding, call=call, settings=settings, leases=leases,
+                receiver=receiver,
             ))
 
         async with session_scope() as session:
@@ -334,7 +368,7 @@ async def submit_job(app, job_id: str, *, automatic: bool = False,
             return
         if revision is not None and job.revision != revision:
             raise TranscriptionError("stale_revision", "转写结果已更新，请刷新后再发送")
-        await check_access(app, session, job)
+        receiver = await check_access(app, session, job)
         if edited_text is not None:
             if not edited_text.strip() or len(edited_text) > 8000:
                 raise TranscriptionError("invalid_request", "发送文字长度应为 1 到 8000 字符", 422)
@@ -355,9 +389,10 @@ async def submit_job(app, job_id: str, *, automatic: bool = False,
         source = await session.get(Message, job.source_message_id)
         if source is None or source.window_id != job.window_id or source.retracted_at is not None:
             raise TranscriptionError("cancelled", "原消息已删除或撤回")
-        source.text = text
         later = await session.scalar(select(Message.id).where(
             Message.window_id == job.window_id, Message.sequence > source.sequence).limit(1))
+        if later or not receiver:
+            source.text = text
         if later:
             source.handled_as = "ignored"
             source.handled_reason = "语音识别稍后完成，已附回原消息"
@@ -369,12 +404,24 @@ async def submit_job(app, job_id: str, *, automatic: bool = False,
         job.lease_until = datetime.now(UTC) + timedelta(seconds=450)
         payload = dict(job.payload)
         source_id, subject_id, window_id = source.id, job.subject_id, job.window_id
-    # Recheck cancellation and access immediately before the normal chat entry.
-    async with session_scope() as session:
-        job = await session.get(AsrJob, job_id, populate_existing=True)
-        if job is None or not _can_submit(job) or job.submission != "dispatching":
-            return
-        await check_access(app, session, job)
+    # Do not publish the transcript to the original message while its receiving
+    # account is still being checked. No platform request holds a database lock.
+    try:
+        checked = await _source_for_io(app, payload, receiver) if receiver else None
+        async with session_scope() as session:
+            job = await session.get(AsrJob, job_id, populate_existing=True)
+            if job is None or not _can_submit(job) or job.submission != "dispatching":
+                return
+            if await check_access(app, session, job) != receiver:
+                raise TranscriptionError("unavailable", "接收语音的账号已更换")
+            if checked:
+                source = await session.get(Message, source_id)
+                if source is None or source.window_id != window_id or source.retracted_at is not None:
+                    raise TranscriptionError("cancelled", "原消息已删除或撤回")
+                source.text = text
+    except TranscriptionError as exc:
+        await _suppress_submission(job_id, exc)
+        raise
     # Reuse normal dialogue entry points after committing the source message.
     if payload.get("envelope"):
         from ling.contracts.v1 import InputPart, InteractionEnvelope, Modality
@@ -384,7 +431,9 @@ async def submit_job(app, job_id: str, *, automatic: bool = False,
             "parts": [InputPart(modality=Modality.text, text=text)],
             "display_text": None,
         })
-        connector, trusted_key = _source_connector(app, payload)
+        connector, trusted_key = _source_connector(app, payload, receiver)
+        if checked and connector is not checked[0]:
+            raise TranscriptionError("unavailable", "语音来源实例已切换")
         outcome = await process_inbound_payload(
             app,
             connector,
@@ -423,6 +472,21 @@ def _can_submit(job: AsrJob) -> bool:
     return has_input_text and job.state in _TEXT_FALLBACK_STATES
 
 
+async def _suppress_submission(job_id: str, exc: TranscriptionError) -> None:
+    async with session_scope() as session:
+        job = await session.get(AsrJob, job_id, populate_existing=True, with_for_update=True)
+        if job is not None and job.submission not in {"committed", "suppressed"}:
+            job.submission = "suppressed"
+            job.error_code = exc.code
+            job.error_message = str(exc)[:300]
+            if exc.code in _ACCESS_DENIED_CODES:
+                await cancel_job(session, job)
+            else:
+                job.text = ""
+                job.edited_text = None
+                job.result = {}
+
+
 async def worker_loop(app) -> None:
     while True:
         try:
@@ -439,17 +503,7 @@ async def worker_loop(app) -> None:
                 try:
                     await submit_job(app, job_id, automatic=True)
                 except TranscriptionError as exc:
-                    async with session_scope() as session:
-                        job = await session.get(AsrJob, job_id, populate_existing=True)
-                        if job is not None and job.submission != "committed":
-                            job.submission = "suppressed"
-                            if exc.code in _ACCESS_DENIED_CODES:
-                                job.state = "cancelled"
-                            job.error_code = exc.code
-                            job.error_message = str(exc)[:300]
-                            job.text = ""
-                            job.edited_text = None
-                            job.result = {}
+                    await _suppress_submission(job_id, exc)
             if not await process_job(app):
                 await asyncio.sleep(1)
         except asyncio.CancelledError:
