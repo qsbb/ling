@@ -13,7 +13,7 @@ import pytest
 from sqlalchemy import func, select, text
 
 from ling.infra.db import session_scope
-from ling.infra.models import EntityRow, MemoryEntityRow, MemoryRow
+from ling.infra.models import EntityRow, MemoryEntityRow, MemoryRow, Window
 from tests.integration.conftest import TestEnv
 from tests.integration.test_astrbot_memory_import import (
     BOT_QQ,
@@ -101,7 +101,18 @@ async def test_group_archive_cold_replay_and_analyzed_library(logged_in: TestEnv
     async with session_scope() as session:
         rows = [await session.scalar(select(func.count()).select_from(t)) for t in (MemoryRow, MemoryEntityRow, EntityRow)]
         assert rows == [count, 2 * count + extra, 668]
-        # Sign stable evidence only, not generated entity IDs or timestamps.
+        # The original fixture predates account-scoped windows with random row IDs.
+        # Verify every memory's actual destination before normalizing that one ID.
+        ref = f"onebot-default:group:{GROUP_ID}"
+        window_id = (await session.scalars(select(MemoryRow.source_window_id).distinct())).one()
+        assert window_id is not None
+        window = await session.get(Window, window_id)
+        assert window is not None
+        assert window.actor_id == logged_in.settings.actor_id and window.subject_id == logged_in.subject_id
+        assert window.channel == "onebot" and window.visibility == "group_scope"
+        assert window.connector_window_ref == ref and window.platform_account_ref == BOT_QQ
+        assert window.origin_status == "unknown" and window.historical_parent_id is None
+        legacy_id = "win_as_" + hashlib.sha256(f"{window.actor_id}:{ref}".encode()).hexdigest()[:24]
         facts = select(
             MemoryRow.import_key, MemoryRow.text, MemoryRow.visibility, MemoryRow.source_visibility,
             MemoryRow.source_window_id, MemoryEntityRow.role, MemoryEntityRow.source_reference,
@@ -111,7 +122,13 @@ async def test_group_archive_cold_replay_and_analyzed_library(logged_in: TestEnv
         ).order_by(MemoryRow.import_key, EntityRow.source_key)
         digest = hashlib.sha256()
         async for row in (await session.stream(facts)):
-            digest.update((json.dumps(list(row), ensure_ascii=False) + "\n").encode())
+            assert row.source_window_id == window_id
+            values = row._asdict()
+            values["source_window_id"] = legacy_id
+            if row.role == "with":
+                assert row.source_key == f"group:{window_id}"
+                values["source_key"] = f"group:{legacy_id}"
+            digest.update((json.dumps(list(values.values()), ensure_ascii=False) + "\n").encode())
         # From the pre-optimization implementation with this synthetic corpus.
         assert digest.hexdigest() == "81c6a41d7c829cafe4fee94c4b8524fee85f10c74775d029e9081cf538e6be93"
         for table in ("memories", "memory_entities", "entities"):
