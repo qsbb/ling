@@ -24,6 +24,7 @@ from ling.api.error_handlers import PublicValidationError
 from ling.api.errors import LingError
 from ling.api.guards import OwnerWrite, OwnerWriteAction, SameOriginWrite
 from ling.api.routes import activity_continuity, relationship_views
+from ling.api.routes.memory_graph import disable_memory_read_jit
 from ling.audit import audit_event
 from ling.config import Settings
 from ling.contracts.v1 import (
@@ -275,6 +276,7 @@ async def list_memory(
         raise LingError(
             ErrorCode.invalid_request, "请在记忆库视图中按搜索内容、来源或对象翻页", status_code=422,
         )
+    await disable_memory_read_jit(session)
     if view == "library":
         return await read_library(
             session, auth.user.subject_id, limit=limit, include=include, source=source,
