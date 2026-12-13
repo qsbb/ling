@@ -359,9 +359,9 @@ cancelled/expired`。所以前端可以放心轮询 GET。
 
 `providers[]` 每项：`{provider_id, kind, base_url, enabled, models[], secret_last4,
 timeout_seconds, max_output_tokens, daily_token_limit, ...}`。
-`kind` 取值：`fake | openai_compatible | anthropic | chat_responses | local`。
-`models[]` 每项：`{model_id, note, enabled}`——它是**给人看的目录**，不是路由白名单：
-明确停用的模型不能用于新选择，原绑定按下文的生效规则处理。
+`GET /v1/settings/config` 的 `known_kinds` 列出协议，`kind_capabilities` 将协议映射到能力列表。
+新建供应商或修改协议时，客户端按这张表和 `profile_capabilities` 筛选候选。旧服务端未返回映射时，等发布后使用 `providers[].capabilities`。最终校验以服务端为准。
+`models[]` 每项包含 `{model_id, note, enabled}`。明确停用的模型不能用于新选择、备用调用或检索装配，旧绑定中未登记的模型 ID 仍可用。
 
 **传输与额度属于供应商，不属于职责**：`timeout_seconds`（秒，1~600）、
 `max_output_tokens`、`daily_token_limit` 三项对这家供应商下的所有模型生效。
