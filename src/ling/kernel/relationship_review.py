@@ -210,6 +210,40 @@ async def current(
     return Reflection(last.note, refs, last.id, group)
 
 
+async def choice_notes(
+    db: AsyncSession, *, actor_id: str, window_id: str, subject_id: str,
+    persona_id: str | None, group_policy: MemoryPolicy | None,
+) -> tuple[str, str]:
+    """Return separate, bounded inputs for a local choice, never a public reply."""
+    window = await db.get(Window, window_id, populate_existing=True)
+    if not window or window.actor_id != actor_id:
+        return "", ""
+    group = window.visibility == "group_scope"
+    # Only the ordinary group chooser supplies the pinned group policy. A stale
+    # callback must never switch audiences if the window changed underneath it.
+    if group_policy is not None:
+        if not group or group_policy.shared_events != "enabled" or persona_id is None:
+            return "", ""
+        policy = group_policy
+    elif group:
+        return "", ""
+    else:
+        from ling.settings.service import published_memory_policy
+
+        policy = await published_memory_policy(db)
+    personal = await current(
+        db, window=window, subject_id=subject_id, policy=policy, persona_id=persona_id, local=group,
+    )
+    if not personal:
+        return "", ""
+    if not group:
+        return personal.note, ""
+    collective = await current(
+        db, window=window, subject_id=subject_id, policy=policy, persona_id=persona_id, local=True, group=True,
+    )
+    return personal.note, collective.note if collective else ""
+
+
 async def record(
     db: AsyncSession, *, window: Window, subject_id: str, group: bool, task_id: str,
     note: str, refs: tuple[str, ...],
@@ -271,10 +305,16 @@ async def revise(
     ]
     base = (*previous.refs[:3], f"window:{window.id}", *proof)
     refs = tuple(dict.fromkeys((*base, *inherited, *sources, *context)))
-    if not await evidence(
+    material = await evidence(
         db, window=window, subject_id=subject_id, refs=refs, policy=policy,
         group_sources=group_sources, local=poll, clearing=note == "{}",
-    ):
+    )
+    # Inheriting a group's proofs can include many people. Require the specific
+    # original, not merely any one of those members, to have spoken this time.
+    original_source = next((msg for msg in material if msg.id == source.id and msg.role == "user"), None)
+    if not original_source or not any(msg.id == reply.id and msg.role == "actor" for msg in material):
+        return
+    if window.visibility == "group_scope" and original_source.sender_subject_id != subject_id:
         return
     if note == "{}":
         refs = (*base, *sources)

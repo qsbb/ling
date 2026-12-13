@@ -50,6 +50,55 @@ def test_model_owns_the_concepts_and_cannot_choose_authority():
         assert review.parse_reflection('[{"relationship":{"aspects":[' + bad + ']}}]') is None
 
 
+@pytest.mark.parametrize("latest", ["two", None])
+async def test_missing_tail_identity_does_not_borrow_another_speakers_view(logged_in, latest):
+    from ling.domains.attention.service import GroupAttentionScheduler
+    from tests.integration.test_attention_polling import _Chooser
+
+    wid = await _group_window(logged_in)
+    async with session_scope() as db:
+        db.add_all([Subject(id=s, display_name="同名", trust_level="known") for s in ("one", "two")])
+    ids = await _seed_unseen(wid, ["我先说", "我后说"], senders=["one", latest])
+    chooser = _Chooser(respond=True)
+    async with session_scope() as db:
+        actor = (await db.get_one(Window, wid)).actor_id
+        result = await GroupAttentionScheduler(db, actor_id=actor).poll_window(wid, chooser=chooser)
+    assert chooser.speakers == [latest]
+    assert result.speaker_subject_id == latest
+    assert result.target_message_id == ids[-1]
+
+
+async def _choice_prompt(env, wid, subject):
+    from ling.domains.attention.service import make_group_chooser
+    from ling.infra.security import SecretBox
+    from ling.models.router import StreamOutcome
+    from ling.ports.model import ModelChunk
+    from ling.settings.service import ConfigService
+    from ling.settings.window_policy import FixedConfigReader, runtime_window_snapshot
+
+    prompts = []
+
+    class Choice:
+        async def stream(self, config, *, profile, messages, **kwargs):
+            prompts.append("\n".join(m.content for m in messages))
+            payload = json.dumps({"respond": False, "reason": "先看"})
+            yield ModelChunk(delta=payload, done=True, finish_reason="stop"), StreamOutcome(text=payload)
+
+    settings = env.settings
+    async with session_scope() as db:
+        config = ConfigService(
+            db, SecretBox(settings), test_mode_default=settings.test_mode, persona_id=settings.persona_id,
+        )
+        snapshot = await runtime_window_snapshot(config, wid)
+        choose = make_group_chooser(
+            session=db, actor_id=(await db.get_one(Window, wid)).actor_id, window_id=wid,
+            router=Choice(), config_reader=FixedConfigReader(snapshot.config), persona_id=snapshot.persona,
+        )
+        await choose("刚翻到第三页", speaker_subject_id=subject)
+    [prompt] = prompts
+    return prompt
+
+
 async def test_ordinary_poll_uses_delivered_source_for_separate_group_and_person(
     logged_in, monkeypatch,
 ):
@@ -92,6 +141,11 @@ async def test_ordinary_poll_uses_delivered_source_for_separate_group_and_person
         assert await review.current(db, **opts) is None
         shared = await review.current(db, **opts, group_sources=frozenset(ids))
         assert shared and json.loads(shared.note) == GROUP
+    speaker = await _choice_prompt(logged_in, wid, "reader")
+    other = await _choice_prompt(logged_in, wid, logged_in.subject_id)
+    assert TREE["view"] in speaker and GROUP["view"] in speaker
+    assert TREE["view"] not in other and GROUP["view"] in other
+    assert GROUP["view"] not in await _choice_prompt(logged_in, wid, None)
     scopes = (await logged_in.client.get(API)).json()["scopes"]
     assert len(scopes) == 1 and scopes[0]["kind"] == "group" and not scopes[0]["subject_id"]
     detail = (await logged_in.client.get(f"{API}/{scopes[0]['scope_id']}")).json()
@@ -103,6 +157,9 @@ async def test_ordinary_poll_uses_delivered_source_for_separate_group_and_person
     async with session_scope() as db:
         (await db.get_one(Message, ids[0])).recalled_at = utcnow()
     assert (await logged_in.client.get(API)).json()["scopes"] == []
+    recalled = await _choice_prompt(logged_in, wid, "reader")
+    assert TREE["view"] not in recalled and GROUP["view"] not in recalled
+
 
 async def test_owner_can_inspect_revision_history_and_forget_the_original(logged_in, extractor):
     client = logged_in.client
@@ -119,6 +176,9 @@ async def test_owner_can_inspect_revision_history_and_forget_the_original(logged
     [before] = detail["history"]
     assert detail["current"]["nodes"][0]["text"] == "还需要再想一想"
     assert before["nodes"][1]["children"][0]["text"] == "她对用词很细心"
+    # A stale group callback pointing at a private window is not a private read.
+    stale = await _choice_prompt(logged_in, wid, logged_in.subject_id)
+    assert "还需要再想一想" not in stale
     assert (await client.delete(url, params={"revision": before["revision"]})).status_code == 409
     own = next(e for e in before["evidence"] if e["can_forget"])
     assert own["text"] == "看了你第一段"
@@ -266,6 +326,15 @@ async def test_group_revision_depends_on_every_contributor_and_does_not_follow_a
         assert {"member:one", "member:two", "message:in-1", "message:in-2"} <= set(collective.refs)
         individual = await review.current(db, **opts)
         assert individual and "发言者2" in individual.note
+        # Both people are now in the proofs. That alone cannot attribute a fresh
+        # exchange from "one" to "two", even with identical display names.
+        source, reply = await _seed_exchange(db, wid, "one", 3)
+        opts["group_sources"] = frozenset({"in-1", "in-2", "in-3"})
+        await review.revise(
+            db, **opts, source=source, reply=reply, previous=individual, other=collective,
+            note='{"view":"错认旁人"}',
+        )
+        assert await review.current(db, **opts) == individual
         await AwarenessService(db).set_mode("one", IsolationMode.sealed)
         assert not (await review.current(db, **opts, group=True)).note
         assert not (await review.current(db, **opts)).note

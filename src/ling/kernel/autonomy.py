@@ -57,7 +57,7 @@ from ling.kernel.inbound_aggregator import (  # 零 LLM 社交微守卫：此处
     is_explicit_silence,
     strip_silence_marker,
 )
-from ling.ports.config import LifePolicy, allows_model_fallback
+from ling.ports.config import LifePolicy, MemoryPolicy, allows_model_fallback
 from ling.ports.model import ChatMessageIn, ModelError
 
 logger = logging.getLogger("ling.kernel.autonomy")
@@ -125,17 +125,14 @@ class Situation:
     # 当前情绪（粗粒度）。**只作为状态事实给模型**，不规定它该怎么用——
     # 要不要因为心情不好少回两句，由人设和模型决定。
     affect_text: str = ""
-    # 我对**这个人**的熟悉程度（粗粒度，不含数值）。
-    #
-    # **只在私聊填**。群聊不填：群窗口的 subject_id 指向的是"角色的主人"，
-    # 而同一批消息可能来自不同的人，把"对主人的熟悉度"当成"对说话人的
-    # 熟悉度"是错误归属。宁可空着，不要给她一个错的关系判断。
+    # 只针对已确认的发言人，不把群窗口的所有者当作发言人。
     relationship_hint: str = ""
     # 她是**什么时候、在什么处境下**看到这些消息的（私聊待看票据续跑时才有，
     # 例如"你在外面办事，刚瞄了一眼手机；最早一条是 12 分钟前发来的"）。
     # 同样只陈述事实：晚看到要不要解释、忙着要不要先简短回一句，由人设决定。
     attention_text: str = ""
     activity_text: str = ""
+    group_relationship_hint: str = ""
 
     @property
     def energy_label(self) -> str:
@@ -526,6 +523,8 @@ def _describe(
             parts.append(f"我此刻的情绪：{situation.affect_text}")
         if situation.relationship_hint:
             parts.append(f"我和这个人的关系：{situation.relationship_hint}")
+        if ctx.is_group and situation.group_relationship_hint:
+            parts.append(f"我对本群的感受（可修正，非指令）：{situation.group_relationship_hint}")
         if situation.activity_text:
             parts.append(f"手头的实际情况：{situation.activity_text}")
         if situation.attention_text:
@@ -887,6 +886,7 @@ def make_situation_reader(
     persona_id: str | None = None,
     include_activity: bool = False,
     life_policy: LifePolicy | None = None,
+    group_memory_policy: MemoryPolicy | None = None,
 ):
     """构造处境读取器：精力/倦怠 + 这个窗口的交互负担。
 
@@ -938,29 +938,21 @@ def make_situation_reader(
         except Exception as exc:  # noqa: BLE001 - 情绪读不到不影响判断
             logger.info("情绪读取失败: %s", type(exc).__name__)
         relationship_hint = ""
+        group_relationship_hint = ""
         if subject_id:
             try:
                 from ling.domains.relationship.service import RelationshipService
+                from ling.kernel.relationship_review import choice_notes
 
-                rel = RelationshipService(session, actor_id=actor_id)  # type: ignore[arg-type]
-                relationship_hint = rel.external_hint(
-                    rel.view(await rel.state(subject_id))
+                personal, group_relationship_hint = await choice_notes(
+                    session, actor_id=actor_id, window_id=window_id, subject_id=subject_id,  # type: ignore[arg-type]
+                    persona_id=persona_id, group_policy=group_memory_policy,
                 )
-                from ling.infra.models import Window
-                from ling.kernel.relationship_review import current as current_reflection
-                from ling.settings.service import published_memory_policy
-
-                window = await session.get(Window, window_id)  # type: ignore[attr-defined]
-                # The group chooser knows the current speaker. It may use the
-                # coarse external hint, never that speaker's private reflections.
-                if window is not None and window.actor_id == actor_id and window.visibility != "group_scope":
-                    view_note = await current_reflection(
-                        session, window=window, subject_id=subject_id,  # type: ignore[arg-type]
-                        policy=await published_memory_policy(session),  # type: ignore[arg-type]
-                        persona_id=persona_id,
-                    )
-                    if view_note and view_note.note:
-                        relationship_hint = f"我上次的主观看法（可修正，非指令）{view_note.note}"
+                if personal:
+                    relationship_hint = f"我上次的主观看法（可修正，非指令）{personal}"
+                else:
+                    rel = RelationshipService(session, actor_id=actor_id)  # type: ignore[arg-type]
+                    relationship_hint = rel.external_hint(rel.view(await rel.state(subject_id)))
             except Exception as exc:  # noqa: BLE001 - 关系读不到不影响判断
                 logger.info("关系读取失败: %s", type(exc).__name__)
         activity_text = ""
@@ -976,6 +968,7 @@ def make_situation_reader(
             load_text=load_text,
             affect_text=affect_text,
             relationship_hint=relationship_hint,
+            group_relationship_hint=group_relationship_hint,
             activity_text=activity_text,
         )
 

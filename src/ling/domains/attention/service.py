@@ -544,9 +544,8 @@ class GroupAttentionScheduler:
             batch_text = build_batch_text(
                 [m.attention_text for m in unseen], names=names, senders=senders,
             ) or MENTION_ONLY_HINT
-        speaker = next(
-            (s for s in reversed(senders) if s), None
-        )
+        # 末条可能没有可核实的来源，不能沿用前一条的发言人。
+        speaker = target.sender_subject_id
 
         if browse_current and not focused and not interest_watch:
             # Reserve one real look at this window. The main turn marks only
@@ -1053,6 +1052,8 @@ def make_group_chooser(
                 # 取决于"刚开口的这个人"熟不熟。群窗口本身的 subject
                 # 是主人（这个群属于谁），不能拿来当"对谁"。
                 subject_id=speaker_subject_id,
+                persona_id=persona_id,
+                group_memory_policy=effective.memory if speaker_subject_id else None,
                 include_activity=True,
                 life_policy=effective.life,
             ),
