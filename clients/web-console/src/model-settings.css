@@ -2011,7 +2011,14 @@
   overflow-wrap: anywhere;
 }
 
-.ms-review__actions { display: flex; justify-content: flex-end; margin-top: 14px; }
+.ms-review__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+  margin-top: 14px;
+}
 .ms-review + .ms-review { margin-top: 16px; }
 .ms-review h2 { margin: 0; font-size: 15px; }
 .ms-review .ms-muted { margin: 10px 0 0; }

@@ -488,6 +488,64 @@ async function captureModelTab(page: Page, tab: ModelTab, width: number) {
 }
 
 describe('模型设置 · 职责分工', () => {
+  it('首次保存密钥按真实回包更新，清除和失败不能误报成功', async (ctx) => {
+    if (skip(ctx)) return;
+    const config = modelSettings();
+    config.providers[0]!.has_secret = false;
+    const page = await openModelSettings(config, 1280, 'providers');
+    const writes = recordWrites(page);
+    const calls: string[] = [];
+    await page.route('**/v1/settings/providers/studio/secret', (route) => {
+      calls.push(route.request().method());
+      if (calls.length === 1) return route.fulfill({ status: 503, body: '{}' });
+      return route.fulfill(json(calls.length === 2
+        ? { provider_id: 'studio', last4: '1234', fingerprint: 'sample' }
+        : { provider_id: 'studio', has_secret: false }));
+    });
+    await page.locator('.ms-prov-card').click();
+    const drawer = page.getByRole('dialog');
+    const field = drawer.getByLabel('新 API Key');
+    const save = drawer.getByRole('button', { name: '保存密钥', exact: true });
+    const clear = drawer.getByRole('button', { name: '清除密钥' });
+    await field.fill('example-value-1234');
+    await save.click();
+    await drawer.getByText('密钥保存失败，请重试。').waitFor({ timeout: 3000 });
+    expect(await clear.isEnabled()).toBe(false);
+    await save.click();
+    await drawer.getByText('••••1234').waitFor({ timeout: 3000 });
+    expect(await field.inputValue()).toBe('');
+    expect(await clear.isEnabled()).toBe(true);
+    page.once('dialog', (dialog) => void dialog.accept());
+    await clear.click();
+    await drawer.getByText('未保存密钥').waitFor({ timeout: 3000 });
+    expect(await clear.isEnabled()).toBe(false);
+    expect(calls).toEqual(['PUT', 'PUT', 'DELETE']);
+    expect(writes).toEqual([]);
+  }, TIMEOUT);
+
+  it('已发布的供应商改地址后，不能向旧连接写新密钥，核对时提示密钥沿用', async (ctx) => {
+    if (skip(ctx)) return;
+    const config = modelSettings();
+    const page = await openModelSettings(config, 1280, 'providers');
+    const writes = recordWrites(page);
+    await page.route('**/v1/settings/resolve', (route) => route.fulfill(json(config)));
+    await page.locator('.ms-prov-card').click();
+    const drawer = page.getByRole('dialog');
+    const url = drawer.getByLabel('API Base URL');
+    const secret = drawer.getByLabel('新 API Key');
+    await secret.fill('example-value');
+    await url.fill('https://next.invalid/v1');
+    expect(await drawer.getByRole('button', { name: '保存密钥', exact: true }).isEnabled()).toBe(false);
+    expect(await secret.isEnabled()).toBe(false);
+    await url.fill(config.providers[0]!.base_url);
+    expect(await secret.isEnabled()).toBe(true);
+    expect(await secret.inputValue()).toBe('');
+    await url.fill('https://next.invalid/v1');
+    await drawer.getByRole('button', { name: '核对改动', exact: true }).click();
+    await page.getByText(/studio.*沿用现有密钥/).first().waitFor({ timeout: 3000 });
+    expect(writes).toEqual([]);
+  }, TIMEOUT);
+
   it('有供应商和职责时默认进入职责与生成，页签和浏览器历史同步', async (ctx) => {
     if (skip(ctx)) return;
     const page = await openModelSettings();

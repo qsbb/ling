@@ -697,6 +697,12 @@ export function extraEquals(
   return stableJson(left ?? {}) === stableJson(right ?? {});
 }
 
+/** 独立保存的密钥会立即用于已发布的连接。 */
+export function targetChanged(a: ProviderDraftInput, b: ProviderDraftInput): boolean {
+  return a.kind !== b.kind || (a.base_url ?? '') !== (b.base_url ?? '')
+    || (a.extra?.account_id ?? '') !== (b.extra?.account_id ?? '');
+}
+
 export function providerEquals(a: ProviderDraftInput, b: ProviderDraftInput): boolean {
   return (
     a.provider_id === b.provider_id &&

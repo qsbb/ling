@@ -16,6 +16,7 @@ import {
   providerShapeIssues,
   roleShort,
   rolesForModel,
+  targetChanged,
   toProviderDraft,
 } from './shared';
 
@@ -251,10 +252,14 @@ function EditProviderForm({
   const discovered = currentProbe?.ok ? [...new Set(currentProbe.models)].filter((modelId) => !modelIds.has(modelId)) : [];
   const hasSecret = secretStatus?.has_secret ?? saved?.has_secret;
   const secretLast4 = secretStatus ? secretStatus.last4 : saved?.secret_last4;
+  const pendingTarget = Boolean(saved && targetChanged(provider, saved));
+  useEffect(() => {
+    if (pendingTarget) setSecretInput('');
+  }, [pendingTarget]);
 
   const changeSecret = async (mode: 'save' | 'delete') => {
     const secret = secretInput.trim();
-    if (mode === 'save' && !secret) return;
+    if (mode === 'save' && (pendingTarget || !secret)) return;
     if (mode === 'delete' && !window.confirm(`清除「${id}」的密钥？`)) return;
     setSecretError('');
     setSecretBusy(true);
@@ -316,6 +321,9 @@ function EditProviderForm({
                 {hasSecret ? <>已保存 · <code>••••{secretLast4}</code></> : '未保存密钥'}
               </span>
             </div>
+            {pendingTarget ? (
+              <p className="ms-hint ms-hint--warn">连接改动尚未发布。若新地址使用不同密钥，请新增供应商，避免替换当前连接的密钥。</p>
+            ) : null}
             <div className="ms-drawer__inline">
               <input
                 className="ms-input"
@@ -324,10 +332,10 @@ function EditProviderForm({
                 aria-label="新 API Key"
                 placeholder="输入新密钥"
                 value={secretInput}
-                disabled={secretBusy}
+                disabled={secretBusy || pendingTarget}
                 onChange={(event) => setSecretInput(event.target.value)}
               />
-              <button type="button" className="ms-btn ms-btn--sm" disabled={secretBusy || !secretInput.trim()} onClick={() => void changeSecret('save')}>
+              <button type="button" className="ms-btn ms-btn--sm" disabled={secretBusy || pendingTarget || !secretInput.trim()} onClick={() => void changeSecret('save')}>
                 保存密钥
               </button>
               <button type="button" className="ms-btn ms-btn--sm" disabled={secretBusy || !hasSecret} onClick={() => void changeSecret('delete')}>

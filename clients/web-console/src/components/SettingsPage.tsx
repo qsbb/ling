@@ -31,6 +31,7 @@ import {
   providerGlyph,
   roleBadgeState,
   toProfileDraft,
+  targetChanged,
   toProviderDraft,
   visibleRoleKeys,
   type PanelMessage,
@@ -508,6 +509,12 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
     return filter.capabilities.some((capability) => capabilities.includes(capability));
   });
   const savedProviders = new Map(config.providers.map((provider) => [provider.provider_id, provider]));
+  const retainedSecrets = providers.flatMap((provider) => {
+    const id = provider.provider_id;
+    const saved = savedProviders.get(id);
+    if (!saved || !targetChanged(provider, saved)) return [];
+    return (secretStatuses.get(id)?.has_secret ?? saved.has_secret) ? [id] : [];
+  });
   const selectedProvider = drawer?.mode === 'edit'
     ? providers.find((provider) => provider.provider_id === drawer.providerId)
     : undefined;
@@ -760,6 +767,11 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
       <PageTabPanel tab="history" current={activeTab}>
         {changes && dirtyCount > 0 ? (
           <ModelReview config={config} changes={changes} preview={result}>
+            {retainedSecrets.length > 0 ? (
+              <span className="ms-hint ms-hint--warn" role="alert">
+                {retainedSecrets.join('、')} 的连接将变更，发布后会沿用现有密钥。请确认新地址可信。
+              </span>
+            ) : null}
             <button type="button" className="ms-btn ms-btn--primary"
               disabled={controlsBusy || !canPublish} onClick={() => void save()}>
               {saving ? '保存中…' : '保存并生效'}

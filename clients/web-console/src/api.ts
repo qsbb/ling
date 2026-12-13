@@ -1400,17 +1400,19 @@ export const api = {
       jsonInit('POST', { to_revision: toRevision }),
     );
   },
-  setSecret(providerId: string, secret: string): Promise<SecretStatus> {
-    return request<SecretStatus>(
+  async setSecret(providerId: string, secret: string): Promise<SecretStatus> {
+    const status = await request<Omit<SecretStatus, 'has_secret'>>(
       `/v1/settings/providers/${encodeURIComponent(providerId)}/secret`,
       jsonInit('PUT', { secret }),
     );
+    return { ...status, has_secret: true };
   },
-  deleteSecret(providerId: string): Promise<SecretStatus> {
-    return request<SecretStatus>(
+  async deleteSecret(providerId: string): Promise<SecretStatus> {
+    const status = await request<Pick<SecretStatus, 'provider_id' | 'has_secret'>>(
       `/v1/settings/providers/${encodeURIComponent(providerId)}/secret`,
       { method: 'DELETE' },
     );
+    return { ...status, last4: '', fingerprint: '' };
   },
   probeProvider(providerId: string): Promise<ProbeResult> {
     return request<ProbeResult>(
