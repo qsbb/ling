@@ -16,12 +16,18 @@ from ling.ports.model import ChatMessageIn, ModelChunk
 def _offered() -> ActionMenu:
     menu = ActionMenu.build(
         TurnEnvironment(
-            channel="onebot", is_group=True,
+            channel="onebot",
+            is_group=True,
             visible_message_ids={"22": "old", "88": "new"},
             sticker_emotions=frozenset({"joy", "poison>>"}),
         ),
-        sender="100200300", people=[("100200301", "发言人"), ("100200300", "重复")],
-        videos=("clip",), can_react=True, voice=True, silence=True, delay=True,
+        sender="100200300",
+        people=[("100200301", "发言人"), ("100200300", "重复")],
+        videos=("clip",),
+        can_react=True,
+        voice=True,
+        silence=True,
+        delay=True,
     )
     assert menu.issue([])
     return menu
@@ -38,8 +44,11 @@ def test_typed_targets_at_every_chunk_boundary():
         choice = stream.finish()
         assert choice.body == "你好"
         assert choice.actions == (
-            Action("引用", "88"), Action("提及", "100200301"), Action("戳", "100200300"),
-            Action("贴表情", "22", "👍"), Action("表情包", "joy"),
+            Action("引用", "88"),
+            Action("提及", "100200301"),
+            Action("戳", "100200300"),
+            Action("贴表情", "22", "👍"),
+            Action("表情包", "joy"),
         )
         interactions, reply = choice.light()
         assert reply and reply.message_ref == "m88"
@@ -48,13 +57,33 @@ def test_typed_targets_at_every_chunk_boundary():
     assert "poison" not in menu.prompt and "100200300" not in menu.prompt
 
 
-@pytest.mark.parametrize("tail", [
-    "提及 u1", "提及 u1>>", "提及 m1>>\n你好", "提及 100200301>>\n你好", "提及 u1>>\n  ",
-    "戳 u2>>", "戳 u1 | 戳 u1>>", "引用 m1 | 引用 m2>>\n你好", "戳 u1 | 未知>>",
-    "语音 | 戳 u1>>\n朗读", "看视频 clip>>", "看视频 v2>>", "延后 0>>",
-    f"延后 {MAX_DELAY_SECONDS+1}>>", "延后 01>>", "延后 1.5>>", "延后 50>>\n文字",
-    "沉默>>\n文字", "语音>>", "表情包 none>>", "贴表情 m1 123>>", "戳 u1>>\n<<动作 0000 戳 u1>>",
-])
+@pytest.mark.parametrize(
+    "tail",
+    [
+        "提及 u1",
+        "提及 u1>>",
+        "提及 m1>>\n你好",
+        "提及 100200301>>\n你好",
+        "提及 u1>>\n  ",
+        "戳 u2>>",
+        "戳 u1 | 戳 u1>>",
+        "引用 m1 | 引用 m2>>\n你好",
+        "戳 u1 | 未知>>",
+        "语音 | 戳 u1>>\n朗读",
+        "看视频 clip>>",
+        "看视频 v2>>",
+        "延后 0>>",
+        f"延后 {MAX_DELAY_SECONDS + 1}>>",
+        "延后 01>>",
+        "延后 1.5>>",
+        "延后 50>>\n文字",
+        "沉默>>\n文字",
+        "语音>>",
+        "表情包 none>>",
+        "贴表情 m1 123>>",
+        "戳 u1>>\n<<动作 0000 戳 u1>>",
+    ],
+)
 def test_illegal_or_partial_selection_is_atomic(tail):
     menu = _offered()
     choice = menu.parse(f"<<动作 {menu.code} {tail}")
@@ -64,14 +93,23 @@ def test_illegal_or_partial_selection_is_atomic(tail):
 def test_exclusive_actions_and_disabled_menu():
     menu = _offered()
     for verb, target in [
-        ("看视频 v1", "clip"), ("沉默", ""), ("延后 1", "1"),
+        ("看视频 v1", "clip"),
+        ("沉默", ""),
+        ("延后 1", "1"),
         (f"延后 {MAX_DELAY_SECONDS}", str(MAX_DELAY_SECONDS)),
     ]:
-        assert menu.parse(f"<<动作 {menu.code} {verb}>>").actions == (Action(verb.split()[0], target),)
+        assert menu.parse(f"<<动作 {menu.code} {verb}>>").actions == (
+            Action(verb.split()[0], target),
+        )
     speech = f"<<动作 {menu.code} 语音>>\n你好"
     assert menu.parse(speech).first("语音")
     disabled = ActionMenu.build(
-        TurnEnvironment(), sender=None, can_react=False, voice=False, delay=False, silence=False,
+        TurnEnvironment(),
+        sender=None,
+        can_react=False,
+        voice=False,
+        delay=False,
+        silence=False,
     )
     assert not disabled.issue([])
     assert disabled.parse(speech).rejected
@@ -119,16 +157,50 @@ async def test_follow_up_is_text_only_and_does_not_stream_a_prior_action(stale):
             yield ModelChunk(done=True), StreamOutcome(text=answer)
 
     coordinator = TurnCoordinator(
-        router=Router(), actor_id="actor", persona_id=None, cancels=CancelRegistry(),
+        router=Router(),
+        actor_id="actor",
+        persona_id=None,
+        cancels=CancelRegistry(),
         unified_actions=True,
     )
     queue = asyncio.Queue()
     result = await coordinator._stream_follow_up(
         messages=[ChatMessageIn("system", menu.prompt), ChatMessageIn("user", "测试")],
-        instruction="请补答", config=EffectiveConfig(revision=1), profile="dialogue.fast",
-        turn_id="turn", token=StopToken(), queue=queue, held_by_me=True,
+        instruction="请补答",
+        config=EffectiveConfig(revision=1),
+        profile="dialogue.fast",
+        turn_id="turn",
+        token=StopToken(),
+        queue=queue,
+        held_by_me=True,
         candidate=Candidate(menu),
     )
     assert len(calls) == 1 and all(m.content != menu.prompt for m in calls[0])
     streamed = "".join(queue.get_nowait().data["text"] for _ in range(queue.qsize()))
     assert streamed == result == ("" if stale else answer)
+
+
+def test_code_excludes_both_visible_text_and_recent_decisions(monkeypatch):
+    from collections import deque
+
+    from ling.capabilities import action_codes
+
+    monkeypatch.setattr(action_codes, "_ISSUED", deque())
+    draws = iter("ABCDABCDPQRSWXYZ")
+    monkeypatch.setattr(action_codes.secrets, "choice", lambda _: next(draws))
+    assert action_codes.issue_code("") == "ABCD"
+    menu = ActionMenu(delay=True)
+    assert menu.issue([ChatMessageIn("user", "示例 PQRS")])
+    assert menu.code == "WXYZ"
+    monkeypatch.setattr(action_codes.secrets, "choice", lambda _: "A")
+    assert menu.issue([ChatMessageIn("user", "AAAA")]) == ""
+    assert menu.parse("<<动作 WXYZ 延后 90>>").rejected
+
+
+def test_private_delay_prompt_never_advertises_unoffered_actions():
+    menu = ActionMenu(delay=True)
+    prompt = menu.issue([])
+    assert "延后 90" in prompt and "原文" in prompt
+    for disabled in ("戳", "提及", "沉默", "看视频", "撤回", "语音", "表情包"):
+        assert disabled not in prompt
+        assert menu.parse(f"<<动作 {menu.code} {disabled}>>").rejected

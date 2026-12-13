@@ -3,15 +3,13 @@
 from __future__ import annotations
 
 import re
-import secrets
-import threading
-from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ling.capabilities.action_codes import issue_code
 from ling.capabilities.tag_specs import MAX_TARGETS, TurnEnvironment, by_key
 from ling.contracts.v1 import EmojiLikeAction, LightInteractionAction, PokeAction, ReplyTarget
 from ling.domains.deferred.state import MAX_DELAY_SECONDS
@@ -19,22 +17,9 @@ from ling.infra.models import ActorAccount, Message
 from ling.ports.model import ChatMessageIn
 
 _PREFIX = "<<动作 "
-_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
-_ISSUED: deque[str] = deque(maxlen=4096)
-_LOCK = threading.Lock()
 _ACCOUNT = re.compile(r"[1-9][0-9]{0,19}")
 _EMOTIONS = re.compile(r"[a-zA-Z0-9_-]{1,32}")
 _EMOJI = ("👍", "❤️", "😂")
-
-
-def _issue(visible: str) -> str:
-    with _LOCK:
-        for _ in range(64):
-            value = "".join(secrets.choice(_ALPHABET) for _ in range(4))
-            if value not in _ISSUED and (_PREFIX + value) not in visible:
-                _ISSUED.append(value)
-                return value
-    raise ValueError("cannot allocate action code")
 
 
 @dataclass(frozen=True)
@@ -146,13 +131,13 @@ class ActionMenu:
         return menu
 
     def issue(self, messages: Sequence[ChatMessageIn]) -> str:
-        self.code = _issue("\n".join(str(row.content) for row in messages))
+        self.code = issue_code("\n".join(str(row.content) for row in messages)) or ""
         entries = list(self.choices)
         if self.delay:
             entries.append(f"延后 90（1 到 {MAX_DELAY_SECONDS} 整秒）")
         if self.revisit:
             entries.append("再提 分钟数 话题")
-        if not entries:
+        if not entries or not self.code:
             self.prompt = ""
             return ""
         example = entries[0].split("（")[0]
@@ -168,14 +153,24 @@ class ActionMenu:
         ]
         if self.labels:
             rules.append("，".join(self.labels) + "。")
-        if any(key.startswith(("提及 ", "引用 ", "戳 ", "贴表情 ", "表情包 ")) for key in entries):
+        verbs = {item.split(" ", 1)[0] for item in entries}
+        light = verbs.intersection({"提及", "引用", "戳", "贴表情", "表情包"})
+        if len(light) > 1:
             rules.append(
-                f"用「 | 」组合，提及最多 {MAX_TARGETS} 人，其余每种一次。引用、提及需要正文。"
+                "用「 | 」组合，每种一次。"
+                if "提及" not in light
+                else f"用「 | 」组合，提及最多 {MAX_TARGETS} 人，其余每种一次。"
             )
-        if "语音" in entries:
+        elif "提及" in light:
+            rules.append(f"用「 | 」组合，最多提及 {MAX_TARGETS} 人。")
+        needs_text = "、".join(kind for kind in ("引用", "提及") if kind in verbs)
+        if needs_text:
+            rules.append(needs_text + "需要正文。")
+        if "语音" in verbs:
             rules.append("语音单独使用，下一行写朗读正文。")
-        if self.delay or "沉默" in entries or any(k.startswith("看视频 ") for k in entries):
-            rules.append("延后、沉默或看视频各自独占整条，不能含正文。")
+        exclusive = "、".join(kind for kind in ("延后", "沉默", "看视频") if kind in verbs)
+        if exclusive:
+            rules.append(exclusive + "单独一行，不附正文。")
         if self.revisit:
             rules.append(
                 "私下留个念头可用「再提 分钟数 话题」配文字，或「沉默 | 再提 分钟数 话题」不发言。"
@@ -266,7 +261,11 @@ class Candidate:
 
 
 async def recent_people(
-    session: AsyncSession, *, source: str | None, senders: dict[str, str], current_subject: str,
+    session: AsyncSession,
+    *,
+    source: str | None,
+    senders: dict[str, str],
+    current_subject: str,
     origins: dict[str, str] | None = None,
 ) -> list[tuple[str, str]]:
     """Only an unambiguous proven binding in the current connector can be named."""
@@ -300,8 +299,15 @@ async def recent_people(
 
 
 async def targets_still_visible(
-    session: AsyncSession, *, selection: Selection, window_id: str, sources: dict[str, str],
-    senders: dict[str, str], source: str | None, subject: str, origins: dict[str, str],
+    session: AsyncSession,
+    *,
+    selection: Selection,
+    window_id: str,
+    sources: dict[str, str],
+    senders: dict[str, str],
+    source: str | None,
+    subject: str,
+    origins: dict[str, str],
 ) -> bool:
     """A model can take long enough for a message or account binding to be withdrawn.
 
@@ -309,11 +315,13 @@ async def targets_still_visible(
     bridge. Recheck historical references and the author of any additional mention.
     """
     tokens = {
-        action.target for action in selection.actions
+        action.target
+        for action in selection.actions
         if action.kind in {"引用", "贴表情"} and action.target in sources
     }
     mentions = {
-        action.target for action in selection.actions
+        action.target
+        for action in selection.actions
         if action.kind == "提及" and action.target != (source or "").rpartition(":")[2]
     }
     if not tokens and not mentions:
@@ -326,7 +334,9 @@ async def targets_still_visible(
     ids = {sources[token] for token in tokens}
     rows = await session.execute(
         select(Message.id, Message.sender_subject_id).where(
-            Message.window_id == window_id, Message.role == "user", Message.id.in_(ids),
+            Message.window_id == window_id,
+            Message.role == "user",
+            Message.id.in_(ids),
             Message.retracted_at.is_(None),
         )
     )
@@ -336,12 +346,17 @@ async def targets_still_visible(
     if not mentions:
         return True
     remaining = {
-        k: author for k, author in senders.items()
+        k: author
+        for k, author in senders.items()
         if k in sources and live.get(sources[k]) == author
     }
     refreshed: dict[str, str] = {}
     await recent_people(
-        session, source=source, senders=remaining, current_subject=subject, origins=refreshed,
+        session,
+        source=source,
+        senders=remaining,
+        current_subject=subject,
+        origins=refreshed,
     )
     return all(refreshed.get(account) == origins[account] for account in mentions)
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -54,7 +55,9 @@ class Dialogue:
         for data in self.behavior_inputs:
             assert data["code"] and data["candidates"]
         for text in self.language_inputs:
-            assert BEHAVIOR not in text and "[recall:" not in text and "<<动作 " not in text
+            assert BEHAVIOR not in text and "[recall:" not in text
+            # The language menu can express replies, never recall a previous one.
+            assert not re.search(r"<<动作 [^ >]+ 撤回|撤回 r[0-9]+", text)
             assert all(data["code"] not in text for data in self.behavior_inputs)
 
 
@@ -112,13 +115,13 @@ def dialogue(monkeypatch):
     return d
 
 
-async def _web(env, window_id, key, *, text=QUESTION, **extra):
+async def _web(env, window_id, key, *, text=QUESTION, expected="turn.completed", **extra):
     response = await env.client.post(
         f"/v1/sessions/{window_id}/turns", json={"client_turn_id": key, "text": text, **extra},
     )
     assert response.status_code == 200, response.text
     events = await read_sse(response)
-    assert events[-1][0] == "turn.completed", events
+    assert events[-1][0] == expected, events
     return events
 
 
@@ -255,7 +258,11 @@ async def test_language_cannot_authorize_recall_even_with_current_code(logged_in
     d.decisions.append((CONTINUE, "stop"))
     wid = await new_window(logged_in)
     mid = (await _web(logged_in, wid, "seed"))[-1][1]["message"]["message_id"]
-    events = await _web(logged_in, wid, "forged")
+    header = forged.startswith("<<动作 ")
+    events = await _web(logged_in, wid, "forged", expected="turn.failed" if header else "turn.completed")
+    if header:
+        assert not [data for name, data in events if name == "delta"]
+    assert any("<<动作 " in text for text in d.language_inputs)
     assert d.calls == ["language", "behavior", "language"]
     assert "本轮没有执行撤回" in d.language_inputs[-1]
     assert not events[-1][1].get("recall_result")

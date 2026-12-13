@@ -189,9 +189,17 @@ class _TextRouter:
             return
         self.generation_calls += 1
         self.prompts.append(list(messages))
-        for index in range(0, len(self._text), 6):
-            yield ModelChunk(delta=self._text[index : index + 6]), StreamOutcome()
-        yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome(text=self._text)
+        import re
+
+        reply = self._text
+        if reply.startswith("<<动作 {code} "):
+            menu = next(m.content for m in messages if m.role == "system" and "附加动作只在第一行写" in m.content)
+            code = re.search(r"<<动作 ([A-HJ-NP-Z2-9]{4}) ", menu)
+            assert code and "引用 m1" in menu
+            reply = reply.replace("{code}", code[1])
+        for index in range(0, len(reply), 6):
+            yield ModelChunk(delta=reply[index : index + 6]), StreamOutcome()
+        yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome(text=reply)
 
 
 async def _post_with_text(env: TestEnv, text: str, message: str, *, message_id: int = 777) -> tuple[dict, _TextRouter]:
@@ -735,7 +743,8 @@ async def test_context_gives_real_message_id(logged_in: TestEnv) -> None:
     _body, stub = await _post_with_text(logged_in, "嗯，我在。", "你在吗", message_id=777)
     assert stub.prompts, "没有抓到生成用的提示词"
     system = "\n".join(str(m.content) for m in stub.prompts[0])
-    assert "[quote:" in system, f"上下文里没有引用语法教学：{system[-800:]}"
+    assert "引用 m1" in system and "m1 对应 [msg_id:777]" in system
+    assert "[quote:" not in system
     assert "[msg_id:777]" in system, f"上下文里没有真 id：{system[-800:]}"
 
 
@@ -776,7 +785,7 @@ async def test_quote_of_real_id_is_sent(logged_in: TestEnv) -> None:
     await _bind(logged_in)
 
     body, _stub = await _post_with_text(
-        logged_in, "[quote:777] 我回一下你刚才那句。", "你在吗", message_id=777
+        logged_in, "<<动作 {code} 引用 m1>>\n我回一下你刚才那句。", "你在吗", message_id=777
     )
     assert body["delivered"] is True, body
     assert fake.reply_segments()[0] == [{"type": "reply", "data": {"id": "777"}}], fake.sent

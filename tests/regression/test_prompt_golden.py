@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, tzinfo
 from typing import NotRequired, TypedDict
@@ -279,6 +280,13 @@ async def test_prompt_native_tool_round(
     (result,) = [msg for msg in followup.messages if msg.role == "tool"]
     assert result.provider_call_id == "sample-call"
     assert json.loads(result.content)["outcome"] == "succeeded"
-    snapshot(
-        "prompt-native-tool", [project_messages(request.messages) for request in (first, followup)]
-    )
+    transcripts = [project_messages(request.messages) for request in (first, followup)]
+    codes = []
+    for transcript in transcripts:
+        menu, = [row for row in transcript if row["role"] == "system" and "附加动作只在第一行写" in row["content"]]
+        issued = re.findall(r"<<动作 ([A-HJ-NP-Z2-9]{4}) ", menu["content"])
+        assert len(issued) >= 2 and len(set(issued)) == 1
+        codes.append(issued[0])
+        menu["content"] = menu["content"].replace(f"<<动作 {issued[0]} ", "<<动作 {code} ")
+    assert codes[0] != codes[1]
+    snapshot("prompt-native-tool", transcripts)

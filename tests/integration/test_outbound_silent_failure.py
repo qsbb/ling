@@ -214,14 +214,9 @@ async def test_washed_empty_body_is_reported_not_delivered(logged_in: TestEnv) -
     _install(logged_in, fake)
     await _bind(logged_in)
 
-    # 用网页没开视频的标记形式：这一轮她只写了一个标记，剥完正文就成了空串，
-    # 正是"被出口清洗洗空"的场景。
-    #
-    # 注意标记本身会触发**第二次**生成（`turn.py` 的
-    # `_follow_up_after_watch`：看不到视频时也要按人设自然回一句），所以这里
-    # 不能用 `_post_with_text` 的"生成恰好一次"断言——那是媒体链路出现之前
-    # 的旧前提。改为直接投递、只断言**出口**的行为。
-    stub = _TextRouter(logged_in.app.state.router, "<<看视频 m3>>")
+    # A copied context-only message token is still stripped from ordinary replies.
+    # A legacy video example, in contrast, now belongs to the literal text.
+    stub = _TextRouter(logged_in.app.state.router, "[msg_id:801]")
     logged_in.app.state.router = stub
     try:
         body = await _post(logged_in, _event_body("那个视频呢", message_id=801))

@@ -31,11 +31,14 @@ def _script(env, monkeypatch, template, *, finish="stop"):
     class Router:
         async def stream(self, config, *, profile, messages, **options):
             if messages and "只输出一个 JSON 对象" in (messages[0].content or ""):
-                async for item in inner.stream(config, profile=profile, messages=messages, **options):
+                async for item in inner.stream(
+                    config, profile=profile, messages=messages, **options
+                ):
                     yield item
                 return
-            menu, = [
-                m.content for m in messages
+            (menu,) = [
+                m.content
+                for m in messages
                 if m.role == "system" and "附加动作只在第一行写" in m.content
             ]
             match = re.search(r"<<动作 ([A-HJ-NP-Z2-9]{4}) ", menu)
@@ -50,21 +53,26 @@ def _script(env, monkeypatch, template, *, finish="stop"):
     return output
 
 
-@pytest.mark.parametrize(("template", "finish", "expected"), [
-    ("<<动作 {code} 延后 90>>", "stop", "defer"),
-    ("<<动作 {code} 延后 90>>", "length", "reject"),
-    ("<<动作 0000 延后 90>>", "stop", "reject"),
-    ("<<动作 {code} 延后 90", "stop", "reject"),
-    ("<<动作 {code} 原文>>\n示例<<动作 {code} 延后 90>>", "stop", "literal"),
-    ("[at:100200300]示范<<戳 u100200300>>文字", "stop", "text"),
-    ("正文\n<<动作 {code} 延后 90>>", "stop", "text"),
-    ("今天天气真好", "stop", "text"),
-])
-async def test_web_delivery_matches_persisted_reply(logged_in, monkeypatch, template, finish, expected):
+@pytest.mark.parametrize(
+    ("template", "finish", "expected"),
+    [
+        ("<<动作 {code} 延后 90>>", "stop", "defer"),
+        ("<<动作 {code} 延后 90>>", "length", "reject"),
+        ("<<动作 0000 延后 90>>", "stop", "reject"),
+        ("<<动作 {code} 延后 90", "stop", "reject"),
+        ("<<动作 {code} 原文>>\n示例<<动作 {code} 延后 90>>", "stop", "literal"),
+        ("[at:100200300]示范<<戳 u100200300>>文字", "stop", "text"),
+        ("正文\n<<动作 {code} 延后 90>>", "stop", "text"),
+        ("今天天气真好", "stop", "text"),
+    ],
+)
+async def test_web_delivery_matches_persisted_reply(
+    logged_in, monkeypatch, template, finish, expected
+):
     sid = await _new_window(logged_in.client)
     output = _script(logged_in, monkeypatch, template, finish=finish)
     events = await _send(logged_in.client, sid, "在吗")
-    (generated, menu), = output
+    ((generated, menu),) = output
     assert "延后 90" in menu and "提及 u1" not in menu
     texts = await _actor_texts(sid)
     pending = await _deferred_rows(sid)
@@ -79,38 +87,60 @@ async def test_web_delivery_matches_persisted_reply(logged_in, monkeypatch, temp
         assert stream == final == generated and texts == [generated]
 
 
-@pytest.mark.parametrize(("template", "expected"), [
-    ("<<动作 {code} 引用 m1 | 提及 u1>>\n回复", "both"),
-    ("<<动作 {code} 提及 u2>>\n回复", "reject"),
-    ("<<动作 0000 提及 u1>>\n回复", "reject"),
-    ("<<动作 {code} 提及 u1>>\n[msg_id:1]", "reject"),
-    ("<<动作 {code} 原文>>\n字面<<戳 u100200300>>示例", "literal"),
-    ("[at:100200305]旧例", "text"),
-])
+@pytest.mark.parametrize(
+    ("template", "expected"),
+    [
+        ("<<动作 {code} 引用 m1 | 提及 u1>>\n回复", "both"),
+        ("<<动作 {code} 提及 u2>>\n回复", "reject"),
+        ("<<动作 0000 提及 u1>>\n回复", "reject"),
+        ("<<动作 {code} 提及 u1>>\n[msg_id:1]", "reject"),
+        ("<<动作 {code} 原文>>\n字面<<戳 u100200300>>示例", "literal"),
+        ("[at:100200305]旧例", "text"),
+    ],
+)
 async def test_group_actual_segments_and_history(
-    logged_in, enabled_group_replies, monkeypatch, template, expected,
+    logged_in,
+    enabled_group_replies,
+    monkeypatch,
+    template,
+    expected,
 ):
     fake = FakeOneBot()
     _install(logged_in, fake)
     await _bind(logged_in)
     output = _script(logged_in, monkeypatch, template)
     msg = "[CQ:at,qq=10001] 在吗"
-    response = await _post(logged_in, _event_body(
-        message_type="group", group_id=881011, user_id=100200300, message=msg, raw_message=msg,
-        sender={"nickname": "演示", "sex": "unknown", "age": 0},
-    ))
-    (generated, menu), = output
+    response = await _post(
+        logged_in,
+        _event_body(
+            message_type="group",
+            group_id=881011,
+            user_id=100200300,
+            message=msg,
+            raw_message=msg,
+            sender={"nickname": "演示", "sex": "unknown", "age": 0},
+        ),
+    )
+    ((generated, menu),) = output
     assert "提及 u1" in menu and "提及 u2" not in menu and "引用 m1" in menu
     segments = [
-        seg for call in fake.sent if call["action"] == "send_group_msg" for seg in call["body"]["message"]
+        seg
+        for call in fake.sent
+        if call["action"] == "send_group_msg"
+        for seg in call["body"]["message"]
     ]
     mentions = [seg["data"]["qq"] for seg in segments if seg["type"] == "at"]
     quotes = [seg["data"]["id"] for seg in segments if seg["type"] == "reply"]
     text = "".join(seg["data"]["text"] for seg in segments if seg["type"] == "text").strip()
     async with session_scope() as session:
-        stored = list(await session.scalars(select(Message.text).where(
-            Message.turn_id == response.json()["turn_id"], Message.role == "actor",
-        )))
+        stored = list(
+            await session.scalars(
+                select(Message.text).where(
+                    Message.turn_id == response.json()["turn_id"],
+                    Message.role == "actor",
+                )
+            )
+        )
     assert mentions == (["100200300"] if expected == "both" else [])
     assert quotes == (["777"] if expected == "both" else [])
     if expected == "reject":
@@ -121,20 +151,32 @@ async def test_group_actual_segments_and_history(
 
 async def test_only_an_unambiguous_live_binding_from_the_same_connector_can_be_mentioned(logged_in):
     rows = [
-        ("ok", "a", "admin"), ("pending", "a", "pending"), ("other", "b", "proven"),
-        ("two", "a", "proven"), ("two", "a", "admin"), ("revoked", "a", "proven"),
-        ("current", "a", "proven"), ("absent", "a", "proven"),
+        ("ok", "a", "admin"),
+        ("pending", "a", "pending"),
+        ("other", "b", "proven"),
+        ("two", "a", "proven"),
+        ("two", "a", "admin"),
+        ("revoked", "a", "proven"),
+        ("current", "a", "proven"),
+        ("absent", "a", "proven"),
     ]
     async with session_scope() as session:
         for i, (subject, instance, proof) in enumerate(rows):
-            session.add(ActorAccount(
-                id=f"example{i}", subject_id=subject, external_account_id=str(100200300 + i),
-                connector_instance=instance, proof=proof,
-                revoked_at=datetime.now(UTC) if subject == "revoked" else None,
-            ))
+            session.add(
+                ActorAccount(
+                    id=f"example{i}",
+                    subject_id=subject,
+                    external_account_id=str(100200300 + i),
+                    connector_instance=instance,
+                    proof=proof,
+                    revoked_at=datetime.now(UTC) if subject == "revoked" else None,
+                )
+            )
         await session.flush()
         targets = await recent_people(
-            session, source="a:100200306", current_subject="current",
+            session,
+            source="a:100200306",
+            current_subject="current",
             senders={str(i): row[0] for i, row in enumerate(rows[:-1])},
         )
         assert targets == [("100200300", "[msg_id:0] 的发送者")]
@@ -147,24 +189,35 @@ async def test_historical_target_rechecked_after_menu_issue(logged_in):
         message = (await session.scalars(select(Message).where(Message.turn_id == turn))).one()
         message.sender_subject_id = "sender"
         binding = ActorAccount(
-            id="historical", subject_id="sender", external_account_id="100200300",
-            connector_instance="a", proof="proven",
+            id="historical",
+            subject_id="sender",
+            external_account_id="100200300",
+            connector_instance="a",
+            proof="proven",
         )
         session.add(binding)
         await session.flush()
         origins = {}
         await recent_people(
-            session, source="a:100200301", current_subject="current",
-            senders={"22": "sender"}, origins=origins,
+            session,
+            source="a:100200301",
+            current_subject="current",
+            senders={"22": "sender"},
+            origins=origins,
         )
         assert origins == {"100200300": "22"}
 
         async def live(action, where=window):
             await session.flush()
             return await targets_still_visible(
-                session, selection=Selection(actions=(action,)), window_id=where,
-                sources={"22": message.id}, senders={"22": "sender"},
-                source="a:100200301", subject="current", origins=origins,
+                session,
+                selection=Selection(actions=(action,)),
+                window_id=where,
+                sources={"22": message.id},
+                senders={"22": "sender"},
+                source="a:100200301",
+                subject="current",
+                origins=origins,
             )
 
         mention = Action("提及", "100200300")
