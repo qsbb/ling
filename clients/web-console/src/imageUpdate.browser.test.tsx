@@ -130,6 +130,12 @@ it('没有历史备份时，确认一次即可更新；执行进度在刷新后�
     await page.getByText('更新说明', { exact: true }).click();
     expect(await page.getByTestId('image-update-notes-empty').isVisible()).toBe(true);
     await primary.click();
+    const plan = page.getByRole('dialog', { name: '安装计划' });
+    await plan.waitFor();
+    await page.keyboard.press('Escape');
+    await plan.waitFor({ state: 'hidden' });
+    expect(submissions).toEqual([]);
+    await primary.click();
     const confirm = page.getByTestId('image-update-confirm');
     await expect.poll(() => confirm.innerText()).toContain('更新前会自动备份');
     expect(submissions).toHaveLength(0);
@@ -172,13 +178,13 @@ it('确认打开后，如果轮询发现同版本的摘要已变，不能静默�
       },
     });
     const primary = page.getByTestId('image-update-primary');
+    await page.getByTestId('image-update-details-toggle').click();
     await primary.click();
     await page.getByTestId('image-update-confirm').waitFor();
     targetDigest = digest('d');
     await page.clock.fastForward(16_000);
     await expect.poll(() => latestRead).toBe(digest('d'));
     // 诊断读取的是轮询后的目标；确认仍绑定打开时的旧摘要。
-    await page.getByTestId('image-update-details-toggle').click();
     await page.locator(`[title="${digest('d')}"]`).waitFor();
     await page.getByTestId('image-update-submit').click();
     await expect.poll(() => page.getByTestId('image-update-submit-error').innerText())

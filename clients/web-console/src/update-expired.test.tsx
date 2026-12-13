@@ -122,7 +122,7 @@ describe('主按钮', () => {
     expect(action.kind).toBe('details');
   });
 
-  it('没有过期任务时行为不变（available → 更新到 vX）', () => {
+  it('没有过期任务时，先查看安装计划', () => {
     const action = imageUpdatePrimaryAction(
       view({
         task: task({ state: 'succeeded', failed_code: null, failure: null }),
@@ -130,7 +130,7 @@ describe('主按钮', () => {
       { canWrite: true },
     );
     expect(action.kind).toBe('update');
-    expect(action.label).toBe('更新到 v0.1.3');
+    expect(action.label).toBe('查看安装计划');
   });
 
   it('expiredRequestAction 只对过期返回一句话', () => {

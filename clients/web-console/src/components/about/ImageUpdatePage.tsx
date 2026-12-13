@@ -21,7 +21,7 @@ import {
   type ImageUpdateSubmitError,
 } from '../../about/image';
 import { isAbortError } from '../../about/source';
-import { ArrowLeftIcon } from '../Icons';
+import { ReleaseHeader } from './ReleaseSurface';
 import { ImageUpdatePanel } from './ImageUpdatePanel';
 
 export interface ImageUpdatePageProps {
@@ -194,6 +194,7 @@ export function ImageUpdatePage({
     try {
       requestId = newImageUpdateRequestId();
     } catch {
+      setConfirmation(null);
       setSubmitError({
         reason: '无法生成安全的请求编号',
         hint: '当前浏览器不支持安全随机数；换用受支持的浏览器后重试。',
@@ -236,12 +237,8 @@ export function ImageUpdatePage({
   }, [canWrite, confirmation, downloadSource]);
 
   return (
-    <section className="page">
-      <button type="button" className="back-link" onClick={onBack}>
-        <ArrowLeftIcon /> 返回设置
-      </button>
-
-      <h1 className="page__title">关于与版本</h1>
+    <section className="page release-page">
+      <ReleaseHeader onBack={onBack} version={state.view?.current?.version} commit={state.view?.current?.commit} />
 
       <ImageUpdatePanel
         state={state}

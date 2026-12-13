@@ -1,14 +1,4 @@
-/* =========================================================================
-   「关于与版本 → 更新」卡片（docs/UPDATE-UX-DESIGN.md 四态）
-
-   首屏只有：当前版本 / 一句话结论 / 检查时间 / 一个主按钮。
-   这里只补卡片自己的排版；`.panel` / `.button` / `.about-facts` / `.update-confirm`
-   等通用样式仍在 styles.css，不重复定义。
-
-   窄屏纪律：所有容器 `min-width: 0` + `overflow-wrap: anywhere`，长 digest、
-   commit、URL 和发布方写的长句子都只能在卡片内部换行，不允许把页面撑出横向滚动。
-   刻意禁止不换行：这一块的内容长度全由后端决定。
-   ========================================================================= */
+/* Shared by the image and source update workspaces. */
 
 .update-card {
   display: flex;
@@ -337,4 +327,129 @@
 
 .update-card__expired-action {
   margin-inline-start: 0.75rem;
+}
+
+.release-page {
+  --release-wash: color-mix(in srgb, var(--accent) 9%, var(--paper-elevated));
+  gap: 16px;
+  overflow-wrap: anywhere;
+  container: release / inline-size;
+}
+
+.release-page > * { flex: none; min-width: 0; }
+.release-head, .release-record > header, .release-source-stage {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.release-head .back-link { margin: 0; }
+.release-page .panel { border: 1px solid var(--line); border-radius: 16px; box-shadow: none; }
+.release-id { text-align: center; align-items: center; padding: 17px 22px; gap: 6px; }
+.release-id > div { display: flex; align-items: center; justify-content: center; gap: 12px; flex-wrap: wrap; }
+.release-id b { display: inline-flex; align-items: center; gap: 8px; font: 31px/1.1 Georgia, serif; color: var(--accent); }
+.release-id b::before { content: ''; width: 10px; height: 10px; background: currentColor; border-radius: 50%; }
+.release-id span {
+  background: var(--paper-sunken); font-size: 12px; color: var(--ink-soft); padding: 4px 9px; border-radius: 7px;
+}
+.release-id small, .release-record code, .release-record p { color: var(--ink-soft); font-size: 13px; }
+.release-id small, .release-id strong { max-width: 100%; }
+.release-page .release-main {
+  gap: 0;
+  padding: 0;
+  display: flex;
+}
+.release-main > :not(.release-hero, .release-impact, .release-more, dialog) { margin: 0 22px 16px; }
+.release-hero {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 22px;
+  align-items: center;
+  padding: 32px 26px;
+  background: linear-gradient(105deg, var(--release-wash), var(--paper-elevated));
+  border-radius: 16px 16px 0 0;
+}
+.release-icon {
+  width: 64px;
+  height: 64px;
+  display: grid;
+  place-items: center;
+  background: var(--accent);
+  border-radius: 19px;
+  color: var(--accent-ink);
+  box-shadow: 0 6px 16px color-mix(in srgb, var(--accent) 20%, transparent);
+}
+.release-hero[data-warning="true"] .release-icon { color: var(--warn); background: var(--paper-elevated); }
+.release-message { display: grid; gap: 8px; }
+.release-message h2 { margin: 0; color: var(--ink); font-size: 20px; line-height: 1.5; }
+.release-message p { color: var(--ink-soft); margin: 0; line-height: 1.6; }
+.release-message .update-card__checked { color: var(--ink-faint); font-size: 12px; }
+.release-hero .update-card__actions { display: flex; flex-direction: column; align-items: stretch; gap: 8px; }
+.release-impact {
+  margin: 0;
+  padding: 19px 0;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border-block: 1px solid var(--line-hairline);
+}
+.release-impact > div { padding: 0 24px; }
+.release-impact > div + div { border-left: 1px solid var(--line); }
+.release-impact dt, .release-verification { color: var(--ink-soft); font-size: 13px; }
+.release-impact dd { margin: 6px 0 0; font-size: 14px; font-weight: 600; }
+.release-more { display: flex; align-items: center; padding: 12px 18px; gap: 8px; }
+.release-more:empty { padding: 0; }
+.release-more .ghost-button { color: var(--accent); }
+.release-record { padding: 22px; }
+.release-record > header h2, .release-plan h2 { font-size: 16px; margin: 0; }
+.release-record > header a { color: var(--accent); text-decoration: none; font-size: 13px; }
+.release-record > header a:hover { text-decoration: underline; }
+.release-record p { margin: 0; }
+.release-record > button { align-self: start; }
+.release-verification { list-style: none; margin: 0; padding: 0; }
+.release-verification li { padding-block: 12px; display: flex; justify-content: space-between; border-top: 1px solid var(--line-hairline); }
+.release-verification strong { color: var(--warn); }
+.release-verification strong[data-ok="true"] { color: var(--ok); }
+.release-plan {
+  padding: 22px;
+  background: var(--paper-elevated);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  box-shadow: var(--shadow-card);
+  width: min(520px, calc(100vw - 28px));
+  max-height: calc(100dvh - 40px);
+  overflow: auto;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+}
+.release-plan::backdrop { background: #0c1c1861; }
+.release-plan .update-confirm { background: none; border: 0; padding: 0; margin-top: 16px; }
+.release-plan p { font-size: 14px; line-height: 1.7; }
+.release-plan .panel__actions { justify-content: flex-end; }
+.release-plan [data-testid="image-update-submit"] { background: var(--accent); color: var(--accent-ink); }
+.release-plan summary, .release-source summary { cursor: pointer; color: var(--accent); }
+.release-source .release-source-facts { order: 3; }
+.release-source .release-source-check {
+  background: linear-gradient(105deg, var(--release-wash), var(--paper-elevated)); display: grid;
+  grid-template-columns: minmax(0, 1fr) auto; align-items: center;
+}
+.release-source-check > .banner, .release-source-check > .release-impact { grid-column: 1 / -1; min-width: 0; }
+.release-source-stage { font-size: 14px; padding: 12px; background: var(--accent-soft); border-radius: 10px; }
+.release-source-check .release-impact { border-bottom: 0; padding-bottom: 0; }
+
+@container release (max-width: 580px) {
+  .release-hero { grid-template-columns: auto minmax(0, 1fr); padding: 18px; gap: 14px; }
+  .release-message h2 { font-size: 17px; }
+  .release-icon { width: 42px; height: 42px; border-radius: 12px; align-self: start; }
+  .release-icon svg { width: 21px; }
+  .release-hero .update-card__actions { grid-column: 1 / -1; }
+  .release-impact > div { padding-inline: 10px; }
+  .release-impact dt { font-size: 12px; }
+  .release-impact dd { font-size: 13px; }
+  .release-more { padding-inline: 8px; }
+  .release-main > :not(.release-hero, .release-impact, .release-more, dialog) { margin-inline: 12px; }
+  .release-plan { padding: 16px; }
+  .release-source .release-source-check { grid-template-columns: minmax(0, 1fr); }
 }

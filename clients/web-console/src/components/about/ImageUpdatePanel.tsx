@@ -36,7 +36,8 @@ import {
   type ImageUpdateSubmitError,
 } from '../../about/image';
 import { shortSha } from '../../about/source';
-import { AlertIcon } from '../Icons';
+import { InstallPlan, ReleaseImpact, ReleaseRecord } from './ReleaseSurface';
+import { AlertIcon, RefreshIcon } from '../Icons';
 import { ImageTaskProgress } from './ImageTaskProgress';
 
 export interface ImageUpdatePanelProps {
@@ -110,6 +111,11 @@ export function ImageUpdatePanel(props: ImageUpdatePanelProps) {
   const conclusion =
     taskLine ?? (view === null ? '正在读取更新状态…' : message || '服务端没有给出结论');
 
+  const requestId = state.submittedRequestId ?? view?.request?.request_id ?? task?.request_id;
+  const pending = Boolean(state.submittedRequestId);
+  const active = activity !== 'none';
+  const verify = !pending && task && (task.state === 'succeeded' || task.stage === 'verify' || task.state === 'needs_manual')
+    ? imageUpdateVerification(task, current) : [];
   const onPrimary = () => {
     switch (action.kind) {
       case 'progress':
@@ -127,27 +133,61 @@ export function ImageUpdatePanel(props: ImageUpdatePanelProps) {
   };
 
   return (
-    <section className="panel update-card" aria-label="更新" data-testid="image-update-panel">
-      <p className="update-card__version" data-testid="image-update-current">
-        {versionPath ?? (versionLabel === null ? '当前版本未知' : `当前 ${versionLabel}`)}
-      </p>
-      {versionPath === null ? (
-        <p className="update-card__conclusion" role="status" data-testid="image-update-conclusion">
-          {conclusion}
-        </p>
-      ) : null}
-      {activity === 'none' && versionPath === null ? (
-        <p className="update-card__checked" data-testid="image-update-checked">
-          {describeImageCheckedAt(view?.checked_at ?? null, nowMs)}
-        </p>
-      ) : null}
-
-      {lastTaskLine !== null ? (
-        <p className="update-card__last-task" data-testid="image-update-last-task">
-          {lastTaskLine}
-        </p>
-      ) : null}
-
+    <>
+    <section className="panel update-card release-main" aria-label="更新" data-testid="image-update-panel">
+      <div className="release-hero" data-warning={connection !== null || view?.state === 'unknown' || view?.state === 'newer_unavailable'}>
+        <span className="release-icon"><RefreshIcon size={28} /></span>
+        <div className="release-message">
+          <h2 className="update-card__conclusion" role="status" data-testid="image-update-conclusion">
+            {connection ? '等待重新连接' : versionPath ? '可更新至 ' + newVersion : conclusion}
+          </h2>
+          {connection && active ? <p>上次记录 · {conclusion}</p> : null}
+          {versionPath && notes?.summary ? <p>{notes.summary}</p> : null}
+          <p className="update-card__checked">
+            <span data-testid="image-update-current">
+              {versionPath ?? (versionLabel === null ? '当前版本未知' : `当前 ${versionLabel}`)}
+            </span>
+            {!active && <> · <span data-testid="image-update-checked">{describeImageCheckedAt(view?.checked_at ?? null, nowMs)}</span></>}
+          </p>
+        </div>
+        <div className="update-card__actions">
+          <button
+            type="button"
+            className="button button--primary update-card__primary"
+            data-testid="image-update-primary"
+            data-action={action.kind}
+            aria-expanded={
+              action.kind === 'progress'
+                ? taskOpen
+                : action.kind === 'details'
+                  ? detailsOpen
+                  : undefined
+            }
+            onClick={onPrimary}
+            disabled={action.disabled || submitting || (action.kind === 'update' && (pending || connection !== null))}
+          >
+            {action.kind === 'progress' && taskOpen ? '收起进度详情' : action.label}
+          </button>
+          {action.kind === 'update' && (
+            <button type="button" className="ghost-button" data-testid="image-update-recheck"
+              onClick={props.onCheck} disabled={checking || submitting}>检查更新</button>
+          )}
+        </div>
+      </div>
+      {canWrite && view && <ReleaseImpact online={updater.online} />}
+      <div className="release-more">
+        {canWrite || activity !== 'none' ? (
+          <button
+            type="button"
+            className="ghost-button"
+            data-testid="image-update-details-toggle"
+            aria-expanded={detailsOpen}
+            onClick={() => setDetailsOpen((open) => !open)}
+          >
+            更新详情与诊断 {detailsOpen ? '▴' : '▾'}
+          </button>
+        ) : null}
+      </div>
       {connection !== null ? (
         <div
           className="update-card__notice update-card__notice--warn"
@@ -166,48 +206,6 @@ export function ImageUpdatePanel(props: ImageUpdatePanelProps) {
           {checkNotice}
         </p>
       ) : null}
-
-      <div className="update-card__actions">
-        <button
-          type="button"
-          className="button button--primary update-card__primary"
-          data-testid="image-update-primary"
-          data-action={action.kind}
-          aria-expanded={
-            action.kind === 'progress'
-              ? taskOpen
-              : action.kind === 'details'
-                ? detailsOpen
-                : undefined
-          }
-          onClick={onPrimary}
-          disabled={action.disabled || submitting}
-        >
-          {action.kind === 'progress' && taskOpen ? '收起进度详情' : action.label}
-        </button>
-        {task !== null && activity === 'none' ? (
-          <button
-            type="button"
-            className="ghost-button"
-            data-testid="image-update-last-progress"
-            aria-expanded={taskOpen}
-            onClick={() => setTaskOpen((open) => !open)}
-          >
-            {taskOpen ? '收起上次进度' : '查看上次进度'}
-          </button>
-        ) : null}
-        {canWrite || activity !== 'none' ? (
-          <button
-            type="button"
-            className="ghost-button"
-            data-testid="image-update-details-toggle"
-            aria-expanded={detailsOpen}
-            onClick={() => setDetailsOpen((open) => !open)}
-          >
-            详情/诊断 {detailsOpen ? '▴' : '▾'}
-          </button>
-        ) : null}
-      </div>
 
       {notes !== null && activity === 'none' ? (
         <details className="update-notes" data-testid="image-update-notes">
@@ -250,6 +248,22 @@ export function ImageUpdatePanel(props: ImageUpdatePanelProps) {
             </a>
           )}
         </details>
+      ) : null}
+
+      {task !== null && (activity === 'running' || (taskOpen && !active)) ? (
+        <>
+          {task.progress && IMAGE_SUBSTEP_LABELS[task.progress.step] ? (
+            <ImageTaskProgress
+              progress={task.progress}
+              updater={updater}
+              task={task}
+              nowMs={nowMs}
+              reconnecting={connection !== null}
+            />
+          ) : activity === 'running' && task.stage === 'prepare' ? (
+            <p className="update-progress__note">镜像下载阶段暂不提供百分比。</p>
+          ) : null}
+        </>
       ) : null}
 
       {taskOpen && activity === 'queued' ? (
@@ -304,17 +318,6 @@ export function ImageUpdatePanel(props: ImageUpdatePanelProps) {
           ) : (
             <p className="update-progress__note">阶段信息未知，无法显示具体进度。</p>
           )}
-          {task.progress && IMAGE_SUBSTEP_LABELS[task.progress.step] ? (
-            <ImageTaskProgress
-              progress={task.progress}
-              updater={updater}
-              task={task}
-              nowMs={nowMs}
-              reconnecting={connection !== null}
-            />
-          ) : activity === 'running' && task.stage === 'prepare' ? (
-            <p className="update-progress__note">镜像下载阶段暂不提供百分比。</p>
-          ) : null}
           <dl className="about-facts about-facts--tight">
             <dt>任务状态</dt>
             <dd>
@@ -552,12 +555,14 @@ export function ImageUpdatePanel(props: ImageUpdatePanelProps) {
       ) : null}
 
       {confirming && activity === 'none' ? (
+        <InstallPlan submitting={submitting} onClose={props.onCancelConfirm}>
         <div className="update-confirm" data-testid="image-update-confirm">
           <p className="update-confirm__lead">
             确认更新到{' '}
             {imageVersionLabel((props.confirmationTarget ?? target)?.version ?? null) ?? '目标版本'}
           </p>
           <p>更新前会自动备份，服务将短暂停用。更新失败时，满足安全条件才会自动恢复旧版本，否则需要人工处理。</p>
+          <p>如需迁移，将在切换服务前更新数据库结构。恢复旧程序不会回滚数据库。</p>
           <details className="update-download-options">
             <summary>下载方式：{imageDownloadSourceLabel(props.downloadSource ?? 'direct')}</summary>
             <fieldset className="update-download-source" aria-label="下载方式">
@@ -603,7 +608,7 @@ export function ImageUpdatePanel(props: ImageUpdatePanelProps) {
               data-testid="image-update-submit"
               onClick={props.onConfirm}
               disabled={
-                submitting ||
+                submitting || connection !== null ||
                 !canWrite ||
                 view?.state !== 'available' ||
                 target === null ||
@@ -614,7 +619,46 @@ export function ImageUpdatePanel(props: ImageUpdatePanelProps) {
             </button>
           </div>
         </div>
+        </InstallPlan>
       ) : null}
     </section>
+    {view && (
+      <ReleaseRecord id={requestId} owner={canWrite}>
+        {pending ? <p role="status">已提交，正在等待更新器报告此任务。</p> : active ? <p>{taskLine}</p> : (
+          <>
+      {lastTaskLine !== null ? (
+        <p className="update-card__last-task" data-testid="image-update-last-task">
+          {lastTaskLine}
+        </p>
+      ) : null}
+        {task !== null && activity === 'none' ? (
+          <button
+            type="button"
+            className="ghost-button"
+            data-testid="image-update-last-progress"
+            aria-expanded={taskOpen}
+            onClick={() => setTaskOpen((open) => !open)}
+          >
+            {taskOpen ? '收起上次进度' : '查看上次进度'}
+          </button>
+        ) : null}
+            {task === null && !requestId && <p>当前没有可显示的更新记录。</p>}
+          </>
+        )}
+        {activity !== 'queued' && verify.length > 0 && (
+          <ul aria-label="版本核验" className="release-verification">
+            {verify.map((check, index) => (
+              <li key={check.id}>
+                {['容器镜像摘要', '应用构建提交', '数据库迁移版本'][index]}
+                <strong data-ok={check.ok === true}>
+                  {check.ok === true ? '已核对' : check.ok === false ? '与目标不符' : '待核验'}
+                </strong>
+              </li>
+            ))}
+          </ul>
+        )}
+      </ReleaseRecord>
+    )}
+    </>
   );
 }

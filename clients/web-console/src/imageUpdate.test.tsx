@@ -1,10 +1,10 @@
 /**
- * 「关于与版本 → 更新」卡片（docs/UPDATE-UX-DESIGN.md 四态）。
+ * 「版本与更新 → 更新」卡片（docs/UPDATE-UX-DESIGN.md 四态）。
  *
  * 这里保护的是设计原文的硬约束，不是样式细节：
  *
  * - 首屏只有当前版本、一句话结论（后端给的 `message`）、检查时间和**一个**主按钮；
- * - 四态各一个按钮：检查更新 / 更新到 vX / 重新检查 / 重试检查；非 owner 是查看详情；
+ * - 四态各一个按钮：检查更新 / 查看安装计划 / 重新检查 / 重试检查；非 owner 是查看详情；
  *   活动任务覆盖为「查看进度」，且不许再发检查或安装；
  * - 「检查更新」是真检查：POST 检查请求 → 重读 GET 直到 `checked_at` 变新；
  *   10 秒去抖、20 秒超时、失败不清上次结论；
@@ -290,11 +290,11 @@ describe('四态：一句话结论 + 一个主按钮', () => {
     expect(markup).toContain('检查于');
   });
 
-  it('可更新：结论 +「更新到 v0.0.4」，并出现更新内容区', () => {
+  it('可更新：结论 +「查看安装计划」，并出现更新内容区', () => {
     const view = availableView();
     const markup = renderPanel({ state: { ...initialImageUpdateState(), view } });
     expect(markup).toContain('v0.0.3 → v0.0.4');
-    expect(primaryButton(markup)).toBe('更新到 v0.0.4');
+    expect(primaryButton(markup)).toBe('查看安装计划');
     expect(actionKind(markup)).toBe('update');
     expect(markup).toContain('data-testid="image-update-notes"');
   });
@@ -305,7 +305,7 @@ describe('四态：一句话结论 + 一个主按钮', () => {
     expect(markup).toContain('但暂时不能更新');
     expect(primaryButton(markup)).toBe('重新检查');
     expect(actionKind(markup)).toBe('recheck');
-    expect(markup).not.toContain('更新到 v0.0.4');
+    expect(markup).not.toContain('查看安装计划');
   });
 
   it('没有历史备份也显示更新，备份事实留在诊断区', () => {
@@ -315,7 +315,7 @@ describe('四态：一句话结论 + 一个主按钮', () => {
     });
     const options = { state: { ...initialImageUpdateState(), view } };
     const markup = renderPanel(options);
-    expect(primaryButton(markup)).toBe('更新到 v0.0.4');
+    expect(primaryButton(markup)).toBe('查看安装计划');
     expect(markup).not.toContain('ling backup');
     expect(markup).not.toContain('no_manifest');
     expect(renderPanel({ ...options, defaultDetailsOpen: true })).toContain('no_manifest');
@@ -330,7 +330,7 @@ describe('四态：一句话结论 + 一个主按钮', () => {
     expect(markup).not.toContain('已是最新');
   });
 
-  it('唯一主按钮：data-testid 只有一个，其他按钮都不是更新动作', () => {
+  it('各状态只有一个主要操作，可用时另有重新检查入口', () => {
     for (const view of [makeView(), availableView(), blockedView(), unknownView()]) {
       const markup = renderPanel({ state: { ...initialImageUpdateState(), view } });
       expect(markup.match(/data-testid="image-update-primary"/g)).toHaveLength(1);
@@ -342,6 +342,7 @@ describe('四态：一句话结论 + 一个主按钮', () => {
           text.includes('重试检查'),
       );
       expect(updates).toHaveLength(1);
+      expect(buttonTexts(markup).includes('查看安装计划')).toBe(view.state === 'available');
     }
   });
 
@@ -433,7 +434,7 @@ describe('非 owner：同一套四态，但主按钮是「查看详情」', () =
 
   it('owner 在可更新态能拿到安装主按钮与详情开关', () => {
     const markup = renderPanel({ state: { ...initialImageUpdateState(), view: availableView() } });
-    expect(primaryButton(markup)).toBe('更新到 v0.0.4');
+    expect(primaryButton(markup)).toBe('查看安装计划');
     expect(markup).toContain('data-testid="image-update-details-toggle"');
   });
 });
@@ -1369,7 +1370,7 @@ describe('主按钮判定矩阵', () => {
       disabled: false,
     });
     expect(imageUpdatePrimaryAction(availableView(), { canWrite: true }).label).toBe(
-      '更新到 v0.0.4',
+      '查看安装计划',
     );
     expect(imageUpdatePrimaryAction(blockedView(), { canWrite: true }).label).toBe('重新检查');
     expect(imageUpdatePrimaryAction(unknownView(), { canWrite: true }).label).toBe('重试检查');
@@ -1713,9 +1714,9 @@ describe('页面装配', () => {
       <ImageUpdatePage onBack={() => undefined} initialView={availableView()} initialCanWrite />,
     );
     expect(markup).toContain('data-testid="image-update-panel"');
-    expect(markup).toContain('关于与版本');
+    expect(markup).toContain('版本与更新');
     expect(markup).toContain('返回设置');
-    expect(markup).toContain('更新到 v0.0.4');
+    expect(markup).toContain('查看安装计划');
     expectNoFakeProgress(markup);
     expectNoRollbackButton(markup);
   });

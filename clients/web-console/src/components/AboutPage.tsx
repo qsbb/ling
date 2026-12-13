@@ -43,6 +43,7 @@ import { AlertIcon, ArrowLeftIcon, CheckIcon, RefreshIcon } from './Icons';
 import { ImageUpdatePage } from './about/ImageUpdatePage';
 import { SourceJobCard } from './about/SourceJobCard';
 import { SourceResubmitPanel } from './about/SourceResubmitPanel';
+import { ReleaseHeader, ReleaseImpact, ReleaseRecord } from './about/ReleaseSurface';
 import '../update-card.css';
 
 export * from '../about/source';
@@ -55,7 +56,7 @@ export interface AboutPageProps {
   user?: UserInfo;
 }
 
-function SourceAboutPage({ onBack }: AboutPageProps) {
+function SourceAboutPage({ onBack, user }: AboutPageProps) {
   const [info, setInfo] = useState<VersionInfo | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<ExplainedError | null>(null);
@@ -468,11 +469,12 @@ function SourceAboutPage({ onBack }: AboutPageProps) {
   const resubmitTagMatches =
     resubmit.status === 'confirm' ? resubmitTag.trim() === resubmit.target.tag : false;
   const installVisible =
-    !pendingSubmit &&
+    user?.role === 'owner' && !pendingSubmit &&
     (!job || job.state === 'succeeded' || job.state === 'failed' || job.state === 'needs_manual');
   const statusNote = describeStatusNote(status, job);
 
   const openConfirm = () => {
+    if (user?.role !== 'owner') return;
     if (!target || blocker || submittingRef.current) return;
     setConfirmTag('');
     setSubmitError(null);
@@ -758,16 +760,12 @@ function SourceAboutPage({ onBack }: AboutPageProps) {
   const checkDone = check.status === 'done';
 
   return (
-    <section className="page">
-      <button type="button" className="back-link" onClick={onBack}>
-        <ArrowLeftIcon /> 返回设置
-      </button>
+    <section className="page release-page release-source">
+      <ReleaseHeader onBack={onBack} source version={info?.current} commit={info?.commit} />
 
-      <h1 className="page__title">关于与版本</h1>
-
-      <section className="panel">
+      <section className="panel release-source-facts">
         <div className="panel__head">
-          <h2>当前运行</h2>
+          <h2>运行详情</h2>
           <button
             type="button"
             className="button button--small"
@@ -791,6 +789,7 @@ function SourceAboutPage({ onBack }: AboutPageProps) {
         ) : null}
 
         {info ? (
+          <details><summary>构建提交与前端清单</summary>
           <dl className="about-facts" data-testid="about-version-facts">
             <dt>版本</dt>
             <dd>
@@ -815,12 +814,13 @@ function SourceAboutPage({ onBack }: AboutPageProps) {
               )}
             </dd>
           </dl>
+          </details>
         ) : null}
       </section>
 
-      <section className="panel">
+      <section className="panel release-source-check">
         <div className="panel__head">
-          <h2>GitHub Release</h2>
+          <h2>源码版本</h2>
         </div>
         <div className="panel__actions">
           <button
@@ -881,6 +881,7 @@ function SourceAboutPage({ onBack }: AboutPageProps) {
             </div>
           </div>
         ) : null}
+        {user?.role === 'owner' && <ReleaseImpact online={status?.executor?.online} />}
       </section>
 
       <section className="panel">
@@ -1103,7 +1104,7 @@ function SourceAboutPage({ onBack }: AboutPageProps) {
                   onClick={openConfirm}
                   disabled={blocker !== null || submitting}
                 >
-                  安装 {target.tag}
+                  查看安装计划 · {target.tag}
                 </button>
                 {blocker ? (
                   <span className="panel__hint" data-testid="update-blocked">
@@ -1126,7 +1127,7 @@ function SourceAboutPage({ onBack }: AboutPageProps) {
 
             {target && confirming ? (
               <div className="update-confirm" data-testid="update-confirm" ref={confirmBoxRef}>
-                <p className="update-confirm__lead">确认安装 {target.tag}</p>
+                <p className="update-confirm__lead">安装计划 · {target.tag}</p>
                 <dl className="about-facts">
                   <dt>当前</dt>
                   <dd>
@@ -1140,7 +1141,7 @@ function SourceAboutPage({ onBack }: AboutPageProps) {
                   </dd>
                 </dl>
                 <ul className="update-risk">
-                  <li>安装会拉取并构建新版本，期间服务短暂停机，正在生成的回复会中断。</li>
+                  <li>更新前将创建备份。拉取并构建新版本后，服务短暂停机，正在生成的回复会中断。</li>
                   <li>如果包含数据库迁移，迁移之后失败需要人工处理；系统不会自动回滚。</li>
                   <li>数据库不会被自动恢复或回滚到安装前的状态。</li>
                 </ul>
@@ -1200,11 +1201,16 @@ function SourceAboutPage({ onBack }: AboutPageProps) {
           </>
         ) : null}
       </section>
+      {job && !pendingSubmit && jobView && (
+        <ReleaseRecord id={job.request_id} owner={user?.role === 'owner'}>
+          <p>{job.target_tag} · {jobView.title}</p>
+        </ReleaseRecord>
+      )}
     </section>
   );
 }
 
-type ImageModeProbe = { status: 'probing' } | { status: 'done'; imageView: ImageUpdateV2 | null };
+type ImageModeProbe = { status: 'probing' } | { status: 'failed' } | { status: 'done'; imageView: ImageUpdateV2 | null };
 
 function AboutProbe({ onBack }: AboutPageProps) {
   return (
@@ -1212,7 +1218,7 @@ function AboutProbe({ onBack }: AboutPageProps) {
       <button type="button" className="back-link" onClick={onBack}>
         <ArrowLeftIcon /> 返回设置
       </button>
-      <h1 className="page__title">关于与版本</h1>
+      <h1 className="page__title">版本与更新</h1>
       <p className="panel__note" data-testid="about-probe">
         读取更新通道…
       </p>
@@ -1222,6 +1228,7 @@ function AboutProbe({ onBack }: AboutPageProps) {
 
 export function AboutPage({ onBack, user }: AboutPageProps) {
   const [probe, setProbe] = useState<ImageModeProbe>({ status: 'probing' });
+  const [retry, setRetry] = useState(0);
 
   useEffect(() => {
     let alive = true;
@@ -1232,7 +1239,11 @@ export function AboutPage({ onBack, user }: AboutPageProps) {
         const view = await api.imageUpdate(controller.signal);
         imageView = view.image_mode === false ? null : view;
       } catch (error) {
-        if (isAbortError(error)) return;
+        if (isAbortError(error) || !alive) return;
+        if (!(error instanceof ApiError && error.status === 404)) {
+          setProbe({ status: 'failed' });
+          return;
+        }
         imageView = null;
       }
       if (!alive) return;
@@ -1242,11 +1253,26 @@ export function AboutPage({ onBack, user }: AboutPageProps) {
       alive = false;
       controller.abort();
     };
-  }, []);
+  }, [retry]);
 
+  if (probe.status === 'failed') {
+    return (
+      <section className="page release-page">
+        <h1 className="page__title">版本与更新</h1>
+        <div className="panel" role="alert">
+          <strong>暂时无法确认更新通道</strong>
+          <span>请确认服务可用或重新登录。重新读取状态不会提交安装请求。</span>
+          <button type="button" className="button" onClick={() => {
+            setProbe({ status: 'probing' });
+            setRetry((n) => n + 1);
+          }}>重新连接</button>
+        </div>
+      </section>
+    );
+  }
   if (probe.status === 'probing') return <AboutProbe onBack={onBack} />;
   if (probe.imageView !== null) {
     return <ImageUpdatePage onBack={onBack} initialView={probe.imageView} user={user} />;
   }
-  return <SourceAboutPage onBack={onBack} />;
+  return <SourceAboutPage onBack={onBack} user={user} />;
 }

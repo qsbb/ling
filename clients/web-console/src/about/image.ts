@@ -662,7 +662,7 @@ export function imageUpdatePrimaryAction(
       }
       return {
         kind: 'update',
-        label: checkingLabel ?? `更新到 ${version}`,
+        label: checkingLabel ?? '查看安装计划',
         disabled: busy,
       };
     }
@@ -793,8 +793,9 @@ export function applyImageUpdatePoll(
   return {
     view: incoming,
     connection: 'ok',
-    taskRequestId: incoming.task?.request_id ?? null,
-    submittedRequestId: current.submittedRequestId,
+    taskRequestId: incoming.request?.request_id ?? incoming.task?.request_id ?? null,
+    submittedRequestId: current.submittedRequestId === incoming.request?.request_id ||
+      current.submittedRequestId === incoming.task?.request_id ? null : current.submittedRequestId,
     failures: 0,
   };
 }
@@ -813,7 +814,7 @@ export interface ImageConnectionNotice {
 
 export function describeImageConnection(state: ImageUpdatePanelState): ImageConnectionNotice | null {
   if (state.connection === 'ok') return null;
-  const requestId = state.taskRequestId ?? state.submittedRequestId;
+  const requestId = state.submittedRequestId ?? state.taskRequestId;
   const base =
     requestId === null
       ? '暂时读不到更新状态；重连后会继续读取同一个任务。断线不算失败，也不会新建任务。'

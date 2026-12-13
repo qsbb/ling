@@ -1,7 +1,7 @@
 import type { UpdateJob } from '../../types';
 import {
   describeBackupWarnings,
-  stageProgress,
+  describeStage,
   type JobView,
 } from '../../about/source';
 import { AlertIcon, RefreshIcon } from '../Icons';
@@ -48,14 +48,9 @@ export function SourceJobCard({
         </div>
       ) : null}
       {job.state === 'queued' || job.state === 'running' ? (
-        <div
-          className="update-progress--bar"
-          role="progressbar"
-          aria-valuemin={0}
-          aria-valuemax={100}
-          aria-valuenow={stageProgress(job.stage)}
-        >
-          <span style={{ width: `${stageProgress(job.stage)}%` }} />
+        <div className="release-source-stage" role="status">
+          <strong>{describeStage(job.stage)}</strong>
+          {job.stage === 'build' ? '正在构建应用，暂时没有总进度。' : job.target_tag}
         </div>
       ) : null}
       <p className="update-job__detail">{jobView.detail}</p>
