@@ -153,3 +153,27 @@ async def test_cursor_recheck_concurrent_confirm_and_verify(logged_in: TestEnv) 
         await session.execute(delete(AttentionCursorRow))
     verify = await client.post(OPS + f"/tasks/{body['token']}/verify", json={})
     assert verify.json()["status"] == "failed"
+
+
+async def test_cursor_rechecks_visible_unread_sources(logged_in: TestEnv) -> None:
+    from ling.domains.conversation.service import ConversationService
+
+    await _group(logged_in)
+    client = logged_in.client
+    plan = {"action": "ensure_cursor", "target": "window_one"}
+    async with session_scope() as session:
+        (await session.get(Message, "msg_1")).memory_hidden_at = utcnow()
+        (await session.get(Message, "msg_2")).recovery_record_only = True
+    preview = (await client.post(OPS + "/preview", json=plan)).json()
+    assert "1 条" in preview["impact"]
+    async with session_scope() as session:
+        (await session.get(Message, "msg_3")).handled_reason = "media_only_no_turn"
+    async with session_scope() as session:
+        assert await ConversationService(session).unseen_messages("window_one") == []
+    checks = (await client.get(OPS + "/overview")).json()["checks"]
+    assert not any(check["action"] for check in checks)
+    assert (await client.post(OPS + "/preview", json=plan)).status_code == 409
+    request = dict(token=preview["token"])
+    assert (await client.post(OPS + "/tasks", json=request)).status_code == 409
+    async with session_scope() as session:
+        assert await session.get(AttentionCursorRow, "window_one") is None

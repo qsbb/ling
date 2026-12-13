@@ -20,6 +20,7 @@ from ling.api.guards import OwnerAuth, OwnerWriteAction
 from ling.api.routes.logs import LOG_VIEWER_ROLES, LogKind, LogLevel
 from ling.api.routes.ops import collect_status
 from ling.contracts.v1 import ErrorCode, StrictModel
+from ling.domains.conversation.service import visible_to_model
 from ling.infra.models import (
     AttentionCursorRow,
     ConsoleEvent,
@@ -161,15 +162,19 @@ def _eligible(actor: str) -> Any:
         ~select(AttentionCursorRow.window_id)
         .where(AttentionCursorRow.window_id == Window.id)
         .exists(),
-        select(Message.id).where(Message.window_id == Window.id, *_UNREAD).exists(),
+        select(Message.id).where(Message.window_id == Window.id, *_unread()).exists(),
     )
 
 
-_UNREAD = (
-    Message.role == "user",
-    Message.attention_state == "unseen",
-    Message.retracted_at.is_(None),
-)
+def _unread() -> tuple[Any, ...]:
+    # Rebuild time-sensitive source permissions on every check, including confirmation.
+    return (
+        Message.role == "user",
+        Message.attention_state == "unseen",
+        Message.handled_reason.is_distinct_from("media_only_no_turn"),
+        Message.retracted_at.is_(None),
+        visible_to_model(),
+    )
 
 
 @router.get("/maintenance/overview")
@@ -252,7 +257,7 @@ async def _snapshot(
     query = _eligible(actor).where(Window.id == target)
     if not await session.scalar(query.with_for_update() if lock else query):
         raise _stale()
-    unread = select(Message.id).where(Message.window_id == target, *_UNREAD).order_by(Message.id)
+    unread = select(Message.id).where(Message.window_id == target, *_unread()).order_by(Message.id)
     ids = list(await session.scalars(unread.with_for_update() if lock else unread))
     if not ids:
         raise _stale()
