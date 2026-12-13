@@ -14,6 +14,7 @@
  * `life-timeline.browser.test.tsx` 同一套做法；没有浏览器时标 skipped，
  * 不静默 passed。
  */
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { chromium, type Browser, type BrowserContext, type Page } from 'playwright';
@@ -22,6 +23,7 @@ import react from '@vitejs/plugin-react';
 import type { ProfileDraftInput, ProfileResolution } from './types';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
+const { version }: { version: string } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 const TIMEOUT = 60_000;
 
 let browser: Browser | null = null;
@@ -136,7 +138,7 @@ async function openSettings(
         }),
       );
     }
-    if (p === '/v1/version') return route.fulfill(json({ current: '0.0.5' }));
+    if (p === '/v1/version') return route.fulfill(json({ current: version }));
     if (p === '/v1/sessions') return route.fulfill(json({ sessions: [] }));
     if (p === '/v1/settings/preferences') return route.fulfill(json(PREFS));
     if (p === '/v1/settings/taxonomy') {
@@ -331,7 +333,7 @@ describe('模型设置 · 单模型测试', () => {
       base_url: 'https://stub.invalid/v1', enabled: true, has_secret: true, secret_last4: 'test',
       secret_fingerprint: '', extra: {}, models: [{ model_id: model, enabled: true, note: '' }],
       timeout_seconds: 30, max_output_tokens: null, daily_token_limit: null };
-    const page = await openSettings('/settings/model', { width: 1280, height: 900 }, '.ms-prov-card', (p) => {
+    const page = await openSettings('/settings/model?tab=providers', { width: 1280, height: 900 }, '.ms-prov-card', (p) => {
       if (p === '/v1/settings/config') return { revision: 1, providers: [provider], profiles: [],
         revisions: [], known_kinds: [provider.kind], known_profiles: [], test_mode: true, log_access_denials: true };
       if (p === '/v1/settings/resolve') return { profile_resolutions: [], slots: [] };
@@ -413,8 +415,12 @@ function modelSettings() {
   };
 }
 
-async function openModelSettings(config = modelSettings(), width = 1440) {
-  return openSettings('/settings/model', { width, height: 920 }, '.ms-role-row', (path) => {
+const modelTabs = { providers: '供应商与模型', profiles: '职责与生成', history: '发布与回滚' } as const;
+type ModelTab = keyof typeof modelTabs;
+
+async function openModelSettings(config = modelSettings(), width = 1440, tab?: ModelTab) {
+  const url = tab ? `/settings/model?tab=${tab}` : '/settings/model';
+  return openSettings(url, { width, height: 920 }, tab ? '.ms-head' : '.ms-role-row', (path) => {
     if (path === '/v1/settings/config') return config;
     if (path === '/v1/settings/usage') return {
       usage: { studio: { used_tokens: 1725, estimated: true } },
@@ -427,7 +433,198 @@ async function openModelSettings(config = modelSettings(), width = 1440) {
   });
 }
 
+async function checkModelTab(page: Page, tab: ModelTab) {
+  await page.getByRole('tab', { name: modelTabs[tab], selected: true }).waitFor({ timeout: 5000 });
+  expect(await page.getByRole('tab', { selected: true }).count()).toBe(1);
+  expect(new URL(page.url()).searchParams.get('tab')).toBe(tab);
+}
+
+async function selectModelTab(page: Page, tab: ModelTab) {
+  await page.getByRole('tab', { name: modelTabs[tab] }).click();
+  await checkModelTab(page, tab);
+}
+
+function recordWrites(page: Page) {
+  const writes: string[] = [];
+  page.on('request', (request) => {
+    const path = new URL(request.url()).pathname;
+    if (['/v1/settings/draft', '/v1/settings/publish', '/v1/settings/rollback'].includes(path)) {
+      writes.push(`${request.method()} ${path}`);
+    }
+  });
+  return writes;
+}
+
+async function reviewChanges(page: Page) {
+  expect(await page.getByRole('button', { name: '保存并生效', exact: true }).count()).toBe(0);
+  await page.getByRole('button', { name: '核对改动', exact: true }).click();
+  await checkModelTab(page, 'history');
+}
+
+async function publishAndReturn(page: Page) {
+  const draft = page.waitForRequest('**/v1/settings/draft');
+  await page.getByRole('button', { name: '保存并生效', exact: true }).click();
+  await page.getByText('当前修订 #8').waitFor({ timeout: 5000 });
+  await checkModelTab(page, 'history');
+  expect(await page.locator('.ms-head__draft').count()).toBe(0);
+  await selectModelTab(page, 'profiles');
+  return (await draft).postDataJSON();
+}
+
+async function captureModelTab(page: Page, tab: ModelTab, width: number) {
+  await page.setViewportSize({ width, height: width > 900 ? 920 : 810 });
+  await checkModelTab(page, tab);
+  await page.locator('.model-page').evaluate((element) => { element.scrollTop = 0; });
+  const overflow = await page.evaluate(() => Array.from(document.querySelectorAll<HTMLElement>(
+    '.model-page, .ms-head, .ms-head__draft, [role="tablist"], [role="tabpanel"], .ms-library, .ms-prov-card, [data-impact]',
+  )).filter((el) => el.clientWidth && (el.scrollWidth > el.clientWidth + 1
+    || el.getBoundingClientRect().left < -1 || el.getBoundingClientRect().right > window.innerWidth + 1))
+    .map((el) => el.className));
+  expect(overflow, `${tab} @ ${width}`).toEqual([]);
+  expect(await overflowX(page)).toBeLessThanOrEqual(1);
+  if (width === 1440 || width === 375) {
+    await page.screenshot({ path: `/tmp/ling-dev-${tab}-${width}.png` });
+  }
+}
+
 describe('模型设置 · 职责分工', () => {
+  it('有供应商和职责时默认进入职责与生成，页签和浏览器历史同步', async (ctx) => {
+    if (skip(ctx)) return;
+    const page = await openModelSettings();
+    expect(await page.getByRole('tab').allTextContents()).toEqual(['供应商与模型', '职责与生成', '发布与回滚']);
+    expect(await page.getByRole('tab', { selected: true }).textContent()).toBe('职责与生成');
+    expect(await page.locator('.ms-prov-card:visible').count()).toBe(0);
+    await selectModelTab(page, 'providers');
+    expect(await page.locator('.ms-prov-card').isVisible()).toBe(true);
+    expect(await page.locator('.ms-role-row:visible').count()).toBe(0);
+    await selectModelTab(page, 'history');
+    await page.goBack();
+    await checkModelTab(page, 'providers');
+    await page.goForward();
+    await checkModelTab(page, 'history');
+    await page.reload();
+    await checkModelTab(page, 'history');
+    await selectModelTab(page, 'profiles');
+    await page.reload();
+    await checkModelTab(page, 'profiles');
+    expect(await page.locator('.ms-role-row:visible').count()).toBe(11);
+  }, TIMEOUT);
+
+  it('修改上游后核对跟随者，供应商抽屉只带草稿进入核对页，最终只发布一次', async (ctx) => {
+    if (skip(ctx)) return;
+    const config = modelSettings();
+    const orchard = { provider_id: 'orchard', model_id: 'swift' };
+    config.providers.push({ ...config.providers[0]!, provider_id: orchard.provider_id });
+    const next = config.profile_resolutions.map((res): ProfileResolution => {
+      if (res.profile === 'life.plan') return { ...res, effective: orchard };
+      if (res.profile === 'memory.extract') return { ...res, source: 'explicit', effective: orchard };
+      return res;
+    });
+    const page = await openModelSettings(config, 1440, 'providers');
+    const writes = recordWrites(page);
+    await page.route('**/v1/settings/resolve', (route) =>
+      route.fulfill(json({ ...config, profile_resolutions: next })));
+    await page.route('**/v1/settings/draft', (route) =>
+      route.fulfill(json({ revision: 8, validation_errors: [] })));
+    await page.route('**/v1/settings/publish', (route) => {
+      config.revision = 8;
+      config.profile_resolutions = next;
+      config.profiles.push({ ...originalAction, profile: 'memory.extract', ...orchard,
+        fallback_provider_id: null, fallback_model_id: null });
+      config.providers[0]!.models.push({ model_id: 'longform', enabled: true, note: '' });
+      return route.fulfill(json({ published_revision: 8 }));
+    });
+    expect(await page.locator('.ms-prov-card:visible').count()).toBe(2);
+    for (const width of [1440, 320, 375]) await captureModelTab(page, 'providers', width);
+
+    await selectModelTab(page, 'profiles');
+    const parent = page.getByLabel('记忆提炼 用哪个模型');
+    await parent.selectOption('orchard::swift');
+    const plan = page.locator('[data-profile="life.plan"]');
+    await plan.locator('.ms-role-row__effective-model').filter({ hasText: 'orchard / swift' }).waitFor({ timeout: 5000 });
+    expect(await plan.locator('select').inputValue()).toBe('__follow_slot__');
+    await selectModelTab(page, 'providers');
+    await page.locator('.ms-prov-card').filter({ hasText: 'studio' }).click();
+    const drawer = page.getByRole('dialog');
+    await drawer.getByLabel('手动输入模型 ID').fill('longform');
+    await drawer.getByRole('button', { name: '添加模型', exact: true }).click();
+    expect(await drawer.getByRole('button', { name: '保存并生效' }).count()).toBe(0);
+    await drawer.getByRole('button', { name: '核对改动', exact: true }).click();
+    await checkModelTab(page, 'history');
+    expect(await drawer.isVisible()).toBe(false);
+    const impact = page.locator('[data-impact="life.plan"]');
+    await impact.waitFor({ timeout: 5000 });
+    expect(await impact.textContent()).toMatch(/studio\s*\/\s*composer.*orchard\s*\/\s*swift/s);
+    expect(await page.locator('[data-impact="memory.extract"]').textContent()).toContain('orchard / swift');
+    expect(await page.locator('[data-impact="life.action"]').count()).toBe(0);
+    expect(await page.getByRole('region', { name: '本次改动' }).textContent()).toContain('模型清单');
+    expect(writes).toEqual([]);
+    for (const width of [375, 320, 1440]) await captureModelTab(page, 'history', width);
+
+    await selectModelTab(page, 'profiles');
+    expect(await parent.inputValue()).toBe('orchard::swift');
+    expect(await plan.locator('.ms-role-row__published').textContent()).toContain('studio / composer');
+    await reviewChanges(page);
+    expect(writes).toEqual([]);
+    const submitted = await publishAndReturn(page);
+    expect(writes).toEqual(['PUT /v1/settings/draft', 'POST /v1/settings/publish']);
+    expect(submitted.providers).toContainEqual(expect.objectContaining({
+      provider_id: 'studio', models: expect.arrayContaining([expect.objectContaining({ model_id: 'longform' })]),
+    }));
+    expect(submitted.profiles).toContainEqual(expect.objectContaining({ profile: 'memory.extract', mode: 'explicit', ...orchard }));
+    expect(submitted.profiles).not.toContainEqual(expect.objectContaining({ profile: 'life.plan' }));
+    expect(await plan.locator('.ms-role-row__effective-model').textContent()).toContain('orchard / swift');
+    expect(await plan.locator('.ms-role-row__published').count()).toBe(0);
+  }, TIMEOUT);
+
+  it('预览待定和失败时不能发布，重试按当前草稿核对停用，撤销后清空影响', async (ctx) => {
+    if (skip(ctx)) return;
+    const config = modelSettings();
+    const page = await openModelSettings(config);
+    const writes = recordWrites(page);
+    const seen: ProfileDraftInput[][] = [];
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    await page.route('**/v1/settings/resolve', async (route) => {
+      seen.push(route.request().postDataJSON().profiles);
+      if (seen.length === 1) {
+        await pending;
+        return route.fulfill({ status: 503, body: '{}' });
+      }
+      const profile_resolutions = config.profile_resolutions.map((res) => res.profile === 'life.action'
+        ? { ...res, enabled: false, effective: null, source: 'unavailable', reason: '该职责已停用' }
+        : res);
+      return route.fulfill(json({ ...config, profile_resolutions }));
+    });
+    const publish = page.getByRole('button', { name: '保存并生效', exact: true });
+    const canPublish = async () => (await publish.isVisible()) && (await publish.isEnabled());
+    try {
+      await page.getByRole('button', { name: '停用行动判断' }).click();
+      await selectModelTab(page, 'history');
+      await expect.poll(() => seen.length, { timeout: 5000 }).toBe(1);
+      expect(await canPublish()).toBe(false);
+      expect(await page.locator('[data-impact]').count()).toBe(0);
+    } finally {
+      release();
+    }
+    const retry = page.getByRole('button', { name: '重新预览', exact: true });
+    await retry.waitFor({ timeout: 5000 });
+    expect(await canPublish()).toBe(false);
+    expect(writes).toEqual([]);
+    await retry.click();
+    await expect.poll(canPublish, { timeout: 5000 }).toBe(true);
+    expect(seen).toHaveLength(2);
+    expect(seen[1]).toEqual(seen[0]);
+    expect(seen[1]).toContainEqual({ ...originalAction, enabled: false });
+    expect(await page.locator('[data-impact="life.action"]').textContent()).toMatch(/studio\s*\/\s*swift.*已停用/s);
+    await page.getByRole('button', { name: '撤销改动' }).click();
+    expect(await page.locator('[data-impact]').count()).toBe(0);
+    expect(await canPublish()).toBe(false);
+    await selectModelTab(page, 'profiles');
+    expect(await page.getByRole('button', { name: '停用行动判断' }).isVisible()).toBe(true);
+    expect(writes).toEqual([]);
+  }, TIMEOUT);
+
   it('五组来自服务端清单，按分组和实际模型查找，窄屏可切换到模型库', async (ctx) => {
     if (skip(ctx)) return;
     const page = await openModelSettings();
@@ -469,11 +666,12 @@ describe('模型设置 · 职责分工', () => {
       }
       if (width === 1440 || width === 375) {
         await page.screenshot({ path: `/tmp/ling-chain-web-${width}.png` });
+        await page.screenshot({ path: `/tmp/ling-dev-profiles-${width}.png` });
       }
     }
-    await page.getByRole('button', { name: '供应商与模型库' }).click();
+    await selectModelTab(page, 'providers');
     expect(await page.locator('.ms-prov-card').isVisible()).toBe(true);
-    await page.getByRole('button', { name: '职责分工' }).click();
+    await selectModelTab(page, 'profiles');
     await page.getByLabel('筛选职责分组').selectOption('反思记忆');
     expect(await page.locator('.ms-role-row').count()).toBe(3);
     const search = page.getByRole('searchbox');
@@ -632,19 +830,138 @@ describe('模型设置 · 职责分工', () => {
     await clear();
     await page.getByRole('button', { name: '快速配置' }).click();
     await page.getByRole('button', { name: '覆盖 1 个职责' }).click();
-    const draft = page.waitForRequest('**/v1/settings/draft');
-    await page.getByRole('button', { name: '保存并生效' }).click();
-    const submitted: ProfileDraftInput[] = (await draft).postDataJSON().profiles;
+    await reviewChanges(page);
+    const impact = page.locator('[data-impact="memory.embed"]');
+    await impact.waitFor({ timeout: 5000 });
+    expect(await impact.textContent()).toMatch(/svc-embed\s*\/\s*swift.*环境变量/s);
+    const submitted: ProfileDraftInput[] = (await publishAndReturn(page)).profiles;
     expect(submitted.filter((profile) => profile.mode === 'unbound')).toEqual(bindings.map((binding) => ({
       ...binding, mode: 'unbound', model_id: '', provider_id: '', fallback_model_id: null, fallback_provider_id: null,
     })));
     expect(submitted).toContainEqual(reset);
-    await page.getByText('当前修订 #8').waitFor({ timeout: 5000 });
     expect(await embed.locator('.ms-role-row__source').textContent()).toContain('来自环境变量');
     expect(await embed.locator('.ms-role-row__published').count()).toBe(0);
     expect(await rerank.locator('.ms-role-row__source').textContent()).toContain('没有配置');
     expect(await embed.getByRole('button', { name: /停用/ }).count()).toBe(0);
   }, TIMEOUT);
+
+  it('按供应商、模型和备注搜索可用候选，只改当前职责，筛选中也能跳到跟随的上游', async (ctx) => {
+    if (skip(ctx)) return;
+    const config = modelSettings();
+    const studioProvider = config.providers[0]!;
+    const orchard = { provider_id: 'orchard', model_id: 'swift' };
+    config.providers.push(
+      { ...studioProvider, provider_id: 'orchard', models: [
+        { model_id: 'swift', note: '清晨用的轻量模型', enabled: true },
+        { model_id: 'swift-archive', note: '清晨旧版', enabled: false },
+      ] },
+      { ...studioProvider, provider_id: 'closed', enabled: false },
+      { ...studioProvider, provider_id: 'vectors', kind: 'openai_embedding', capabilities: ['embed'] },
+    );
+    const page = await openModelSettings(config, 375);
+    const writes = recordWrites(page);
+    await page.route('**/v1/settings/resolve', (route) => {
+      const profiles: ProfileDraftInput[] = route.request().postDataJSON().profiles;
+      const explicit = profiles.find((item) => item.profile === 'life.plan' && item.mode === 'explicit');
+      const profile_resolutions = config.profile_resolutions.map((res) =>
+        res.profile === 'life.plan' && explicit ? { ...res, effective: orchard, source: 'explicit' } : res);
+      return route.fulfill(json({ ...config, profile_resolutions }));
+    });
+    const plan = page.locator('[data-profile="life.plan"]');
+    const candidates = plan.getByRole('button', { name: /^选择 /, disabled: false });
+    const values = () => page.locator('.ms-role-row select').evaluateAll((elements) =>
+      Object.fromEntries(elements.map((el) => [el.closest<HTMLElement>('[data-profile]')!.dataset.profile, (el as HTMLSelectElement).value])));
+    const before = await values();
+    expect(before['life.plan']).toBe('__follow_slot__');
+    await plan.getByRole('button', { name: '日程安排 搜索候选模型' }).click({ timeout: 3000 });
+    const search = plan.getByRole('searchbox', { name: '日程安排 筛选候选模型' });
+    await search.fill('swift');
+    const target = plan.getByRole('button', { name: '选择 orchard / swift', exact: true, disabled: false });
+    expect(await target.isVisible()).toBe(true);
+    expect(await plan.getByRole('button', { name: '选择 studio / swift', exact: true, disabled: false }).isVisible()).toBe(true);
+    expect(await candidates.count()).toBe(2);
+    expect(await overflowX(page)).toBeLessThanOrEqual(1);
+    await page.screenshot({ path: '/tmp/ling-dev-search-375.png' });
+    for (const query of ['orchard', '清晨']) {
+      await search.fill(query);
+      expect(await candidates.count()).toBe(1);
+      expect(await target.isVisible()).toBe(true);
+    }
+    await target.click();
+    expect(await values()).toEqual({ ...before, 'life.plan': 'orchard::swift' });
+    await plan.getByRole('button', { name: '日程安排 恢复跟随' }).click();
+    expect(await values()).toEqual(before);
+
+    const parent = page.getByLabel('记忆提炼 用哪个模型');
+    await page.getByLabel('筛选职责分组').selectOption('生活规划');
+    await page.getByRole('searchbox', { name: '查找职责、供应商或模型' }).fill('日程安排');
+    expect(await parent.isVisible()).toBe(false);
+    await plan.getByRole('button', { name: '调整记忆提炼' }).click({ timeout: 3000 });
+    await parent.waitFor({ timeout: 3000 });
+    await expect.poll(() => parent.evaluate((el) => document.activeElement === el), { timeout: 3000 }).toBe(true);
+    expect(await parent.inputValue()).toBe(before['memory.extract']);
+    expect(writes).toEqual([]);
+  }, TIMEOUT);
+
+  for (const change of ['停用记忆提炼', '切换页签再返回']) {
+    it(`快速配置请求途中${change}，旧响应不得弹窗或覆盖草稿，新请求仍可预览`, async (ctx) => {
+      if (skip(ctx)) return;
+      const config = modelSettings();
+      const page = await openModelSettings(config);
+      const writes = recordWrites(page);
+      const endpoint = '**/v1/settings/quick-config/preview';
+      const calls: ProfileDraftInput[][] = [];
+      const reset = { ...hidden, profile: 'memory.extract', mode: 'slot', enabled: true,
+        provider_id: '', model_id: '', fallback_provider_id: null, fallback_model_id: null };
+      let release!: () => void;
+      const pending = new Promise<void>((resolve) => { release = resolve; });
+      await page.route('**/v1/settings/resolve', (route) => route.fulfill(json(config)));
+      await page.route(endpoint, async (route) => {
+        calls.push(route.request().postDataJSON().profiles);
+        if (calls.length === 1) await pending;
+        return route.fulfill(json({
+          rows: [{ profile: 'memory.extract', slot_label: '创作', ...studio, change: '跟随默认', change_kind: 'same' }],
+          profiles: [reset], summary: { total: 1, overrides: 0, still_unavailable: 0 },
+        }));
+      });
+      const quick = page.getByRole('button', { name: '快速配置', exact: true });
+      const modal = page.getByRole('dialog', { name: '快速配置' });
+      const action = page.getByLabel('行动判断 用哪个模型');
+      await action.selectOption('studio::composer');
+      const started = page.waitForRequest(endpoint, { timeout: 3000 });
+      await quick.click();
+      const request = await started;
+      try {
+        if (change === '停用记忆提炼') {
+          await page.getByRole('button', { name: change }).click();
+        } else {
+          await selectModelTab(page, 'providers');
+        }
+      } finally {
+        release();
+      }
+      // 等旧请求完结及客户端渲染。取消旧请求也允许，检查的是最终可见状态。
+      await (await request.response())?.finished();
+      if (change !== '停用记忆提炼') await selectModelTab(page, 'profiles');
+      await expect.poll(() => quick.isEnabled(), { timeout: 3000 }).toBe(true);
+      await page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+      expect(await modal.count()).toBe(0);
+      expect(await action.inputValue()).toBe('studio::composer');
+      const toggle = change === '停用记忆提炼' ? '重新启用记忆提炼' : '停用记忆提炼';
+      expect(await page.getByRole('button', { name: toggle }).isVisible()).toBe(true);
+      await quick.click();
+      await modal.waitFor({ timeout: 3000 });
+      expect(calls).toHaveLength(2);
+      expect(calls[1]).toContainEqual({ ...originalAction, ...studio });
+      if (change === '停用记忆提炼') {
+        expect(calls[1]).toContainEqual(expect.objectContaining({ profile: 'memory.extract', enabled: false }));
+      } else {
+        expect(calls[1]).toEqual(calls[0]);
+      }
+      await modal.getByRole('button', { name: '关闭' }).click();
+      expect(writes).toEqual([]);
+    }, TIMEOUT);
+  }
 
   it('快速配置说明上游影响，只合并确认过的范围，保存时保留未发布和隐藏职责', async (ctx) => {
     if (skip(ctx)) return;
@@ -672,11 +989,8 @@ describe('模型设置 · 职责分工', () => {
     await page.getByText('日程安排 跟随 记忆提炼 · studio / composer → studio / swift').waitFor({ timeout: 5000 });
     await page.getByRole('button', { name: '覆盖 1 个职责' }).click();
     expect(await page.getByLabel('行动判断 用哪个模型').inputValue()).toBe('studio::composer');
-    const draft = page.waitForRequest('**/v1/settings/draft');
-    await page.getByRole('button', { name: '保存并生效' }).click();
-    expect((await draft).postDataJSON().profiles).toEqual([switched, hidden, reset]);
-    await page.getByText('当前修订 #8').waitFor({ timeout: 5000 });
-    expect(await page.locator('.ms-head__draft').count()).toBe(0);
+    await reviewChanges(page);
+    expect((await publishAndReturn(page)).profiles).toEqual([switched, hidden, reset]);
     expect(await page.locator('[data-profile="life.action"] .ms-role-row__effective-model').textContent()).toContain('studio / composer');
   }, TIMEOUT);
 });

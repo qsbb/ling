@@ -11,7 +11,7 @@
  * 默认既可能跟随槽位，也可能跟随另一项职责，浏览器只展示服务端解析结果。
  */
 
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type {
   MemorySource,
   ModelHealthResponse,
@@ -36,7 +36,9 @@ import {
   groupSlotOptions,
   kindLabel,
   parseSlotSelectValue,
+  providerHasCapability,
   providersForProfile,
+  resolutionChanged,
   roleBadgeState,
   roleLabel,
   slotDraftDirty,
@@ -287,16 +289,55 @@ function modelName(model: ProfileResolution['effective']): string {
   return model ? `${model.provider_id} / ${model.model_id}` : '不可用';
 }
 
-// 上游换模型也会改变跟随者，即使这行的选择器完全没动。
-function resolutionChanged(current: ProfileResolution | undefined, saved: ProfileResolution | undefined) {
-  return current?.source !== saved?.source
-    || current?.enabled !== saved?.enabled
-    || current?.fell_back !== saved?.fell_back
-    || current?.reason !== saved?.reason
-    || current?.effective?.provider_id !== saved?.effective?.provider_id
-    || current?.effective?.model_id !== saved?.effective?.model_id
-    || current?.requested?.provider_id !== saved?.requested?.provider_id
-    || current?.requested?.model_id !== saved?.requested?.model_id;
+interface Candidate {
+  provider_id: string;
+  model_id: string;
+  note: string;
+}
+
+/** 保留原生选择器，长清单还可以按供应商、模型名称或备注查找。 */
+function CandidateSearch({ label, candidates, choose }: {
+  label: string;
+  candidates: Candidate[];
+  choose: (item: Candidate) => void;
+}) {
+  const [query, setQuery] = useState('');
+  const [open, setOpen] = useState(false);
+  const dialog = useRef<HTMLDialogElement>(null);
+  const normalized = query.trim().toLowerCase();
+  const matches = !open ? [] : candidates.filter(({ provider_id, model_id, note }) =>
+    [provider_id, model_id, note].join(' ').toLowerCase().includes(normalized));
+  return (
+    <>
+      <button type="button" className="ms-link" aria-label={`${label} 搜索候选模型`}
+        aria-haspopup="dialog" onClick={() => {
+          setOpen(true);
+          dialog.current?.showModal();
+          dialog.current?.querySelector('input')?.focus();
+        }}>搜索模型</button>
+      <dialog className="ms-candidates" ref={dialog} aria-label={`${label} 选模型`}
+        onClose={() => { setOpen(false); setQuery(''); }}>
+        <span className="ms-candidates__head">
+          <strong>给{label}选模型</strong>
+          <button type="button" className="ms-icon-btn" aria-label="关闭" onClick={() => dialog.current?.close()}>×</button>
+        </span>
+        <input className="ms-input" type="search" aria-label={`${label} 筛选候选模型`}
+          value={query} placeholder="供应商、模型 ID 或备注"
+          onChange={(event) => setQuery(event.target.value)} />
+        <span className="ms-candidates__list">
+          {matches.length === 0 ? <span className="ms-muted" role="status">没有匹配的可用模型</span> : null}
+          {matches.map((item) => (
+            <button key={JSON.stringify([item.provider_id, item.model_id])} type="button"
+              aria-label={`选择 ${modelName(item)}`}
+              onClick={() => { choose(item); dialog.current?.close(); }}>
+              <strong>{item.model_id}</strong>
+              <span>{item.provider_id}{item.note ? ` · ${item.note}` : ''}</span>
+            </button>
+          ))}
+        </span>
+      </dialog>
+    </>
+  );
 }
 
 function RoleRow({
@@ -312,6 +353,7 @@ function RoleRow({
   requiredCapability,
   memorySource,
   publishedMemorySource,
+  onFollow,
   onPatch,
 }: {
   meta: RoleMeta;
@@ -328,6 +370,7 @@ function RoleRow({
   /** 服务端 `memory_sources[role]`；undefined = 这个角色不报来源。 */
   memorySource: MemorySource | undefined;
   publishedMemorySource: MemorySource | undefined;
+  onFollow?: () => void;
   onPatch: (patch: Partial<ProfileDraftInput>) => void;
 }) {
   // 环境变量提供的记忆能力没有绑定，`profile_resolutions` 会说「不可用」。
@@ -367,6 +410,21 @@ function RoleRow({
     requiredCapability,
     profile?.provider_id,
   );
+  const candidates = providerOptions.flatMap((provider) =>
+    provider.enabled && providerHasCapability(provider, requiredCapability)
+      ? (provider.models ?? []).filter((m) => m.enabled).map((m) => ({
+          provider_id: provider.provider_id, model_id: m.model_id, note: m.note,
+        }))
+      : []);
+  const occurrences = new Map<string, number>();
+  for (const provider of providerOptions) {
+    for (const { model_id } of provider.models ?? []) {
+      occurrences.set(model_id, (occurrences.get(model_id) ?? 0) + 1);
+    }
+  }
+  const choose = ({ provider_id, model_id }: Pick<Candidate, 'provider_id' | 'model_id'>) => {
+    onPatch({ mode: 'explicit', provider_id, model_id });
+  };
   const boundProvider = providers.find((item) => item.provider_id === profile?.provider_id);
   const missingBinding = draftExplicit && !boundProvider?.models?.some((model) => model.model_id === profile?.model_id);
   const providerMismatch =
@@ -411,11 +469,7 @@ function RoleRow({
               clearBinding();
               return;
             }
-            onPatch({
-              mode: 'explicit',
-              provider_id: picked.providerId,
-              model_id: picked.modelId,
-            });
+            choose({ provider_id: picked.providerId, model_id: picked.modelId });
           }}
         >
           <option value={followAllowed ? FOLLOW_SLOT : UNBOUND}>{followAllowed ? followLabel : unboundLabel}</option>
@@ -435,8 +489,9 @@ function RoleRow({
                 <option
                   key={`${provider.provider_id}::${model.model_id}`}
                   value={`${provider.provider_id}::${model.model_id}`}
-                  disabled={!provider.enabled || !model.enabled || bindingCapabilityMismatch(provider, requiredCapability)}
+                  disabled={!provider.enabled || !model.enabled || !providerHasCapability(provider, requiredCapability)}
                 >
+                  {(occurrences.get(model.model_id) ?? 0) > 1 ? `${provider.provider_id} / ` : ''}
                   {model.model_id}
                   {model.enabled ? '' : '（已停用）'}
                 </option>
@@ -444,21 +499,29 @@ function RoleRow({
             </optgroup>
           ))}
         </select>
-        {draftExplicit || followAllowed ? (
+        {draftExplicit || followAllowed || candidates.length > 1 ? (
           <span className="ms-role-row__tools">
+            {candidates.length > 1 ? (
+              <CandidateSearch label={meta.label} candidates={candidates} choose={choose} />
+            ) : null}
+            {onFollow && follows && !draftExplicit && profile?.enabled !== false ? (
+              <button type="button" className="ms-link" onClick={onFollow}>调整{roleLabel(follows)}</button>
+            ) : null}
             {draftExplicit && followAllowed ? (
               <button type="button" className="ms-link" aria-label={`${meta.label} 恢复跟随`} onClick={clearBinding}>
                 恢复跟随
               </button>
             ) : null}
-            <button
-              type="button"
-              className={`ms-link${profile?.enabled === false ? '' : ' ms-link--faint'}`}
-              aria-label={`${profile?.enabled === false ? '重新启用' : '停用'}${meta.label}`}
-              onClick={() => onPatch({ enabled: profile?.enabled === false })}
-            >
-              {profile?.enabled === false ? '已停用 · 重新启用' : '停用'}
-            </button>
+            {draftExplicit || followAllowed ? (
+              <button
+                type="button"
+                className={`ms-link${profile?.enabled === false ? '' : ' ms-link--faint'}`}
+                aria-label={`${profile?.enabled === false ? '重新启用' : '停用'}${meta.label}`}
+                onClick={() => onPatch({ enabled: profile?.enabled === false })}
+              >
+                {profile?.enabled === false ? '已停用 · 重新启用' : '停用'}
+              </button>
+            ) : null}
           </span>
         ) : null}
       </span>
@@ -673,7 +736,7 @@ function QuickConfigDialog({
                 : ''}
             </p>
             <p className="ms-muted ms-quick__note">
-              {cockpit ? '写入后按页面顶部的「保存并生效」。' : '写入后还要按页面底部的「保存」才生效。'}
+              {cockpit ? '写入草稿后，前往「发布与回滚」核对改动。' : '写入后还要按页面底部的「保存」才生效。'}
             </p>
 
             <div className="ms-modal__foot">
@@ -752,6 +815,17 @@ export function RolesPanel({
   const visible = useMemo(() => new Set(visibleKeys), [visibleKeys]);
   const [search, setSearch] = useState('');
   const [scope, setScope] = useState('');
+  const rows = useRef<HTMLDivElement>(null);
+  const [focusKey, setFocusKey] = useState('');
+  useEffect(() => {
+    if (!focusKey) return;
+    const select = rows.current?.querySelector<HTMLSelectElement>(
+      `[data-profile="${CSS.escape(focusKey)}"] select`,
+    );
+    select?.scrollIntoView({ block: 'center' });
+    select?.focus({ preventScroll: true });
+    setFocusKey('');
+  }, [focusKey]);
   const groups = ROLE_GROUPS.filter((group) => group.keys.some((key) => visible.has(key)));
   const query = search.trim().toLowerCase();
   const matches = groups
@@ -899,7 +973,7 @@ export function RolesPanel({
         </div>
       ) : null}
 
-      <div className="ms-role-groups">
+      <div className="ms-role-groups" ref={rows}>
         {matches.length === 0 ? (
           <p className="ms-hint" role="status">
             {visibleKeys.length === 0 ? '当前服务端没有可配置的职责。' : (
@@ -913,6 +987,7 @@ export function RolesPanel({
               <h3 className="ms-role-group__head">{group.title}</h3>
               {group.keys.map((key) => {
                 const meta = metaByKey.get(key)!;
+                const parent = byResolution.get(key)?.follows;
                 return (
                   <RoleRow
                     key={key}
@@ -934,6 +1009,11 @@ export function RolesPanel({
                         ? memorySources[key]
                         : undefined
                     }
+                    onFollow={parent && visible.has(parent) ? () => {
+                      setSearch('');
+                      setScope('');
+                      setFocusKey(parent);
+                    } : undefined}
                     onPatch={(patch) => onPatchProfile(key, patch)}
                   />
                 );

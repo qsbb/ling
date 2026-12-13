@@ -321,12 +321,11 @@ function renderProvider(provider: ProviderDraftInput, knownKinds: string[] = [])
       resolutions={[]}
       saving={false}
       dirtyCount={1}
-      saveMessage={null}
       onCreate={NOOP}
       onPatch={NOOP}
       onSecretsChanged={NOOP}
       onProbe={NOOP}
-      onSave={NOOP}
+      onReview={NOOP}
       onClose={NOOP}
     />,
   );

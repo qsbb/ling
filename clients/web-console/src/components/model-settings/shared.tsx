@@ -610,6 +610,20 @@ export function visibleRoleKeys(knownProfiles: readonly string[] | undefined): s
   );
 }
 
+// 上游换模型也会改变跟随者，即使这行的选择器完全没动。
+export function resolutionChanged(current: ProfileResolution | undefined, saved: ProfileResolution | undefined) {
+  return current?.source !== saved?.source
+    || current?.follows !== saved?.follows
+    || current?.slot !== saved?.slot
+    || current?.enabled !== saved?.enabled
+    || current?.fell_back !== saved?.fell_back
+    || current?.reason !== saved?.reason
+    || current?.effective?.provider_id !== saved?.effective?.provider_id
+    || current?.effective?.model_id !== saved?.effective?.model_id
+    || current?.requested?.provider_id !== saved?.requested?.provider_id
+    || current?.requested?.model_id !== saved?.requested?.model_id;
+}
+
 export function rowStateOf(resolution: ProfileResolution | undefined): RoleRowState {
   if (!resolution || resolution.source === 'unavailable') return 'unavailable';
   // 旧版兼容要**单独一档**：它既不是用户选的，也不是槽位来的，而是"没配时

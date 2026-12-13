@@ -5,7 +5,6 @@ import type { ProbeResult, ProfileResolution, ProviderDraftInput, ProviderView, 
 import { PlusIcon, RefreshIcon } from '../Icons';
 import {
   LimitField,
-  MessageBanner,
   MsSwitch,
   PROVIDER_KIND_OPTIONS,
   baseUrlPlaceholder,
@@ -18,7 +17,6 @@ import {
   roleShort,
   rolesForModel,
   toProviderDraft,
-  type PanelMessage,
 } from './shared';
 
 interface Props {
@@ -32,12 +30,11 @@ interface Props {
   resolutions: ProfileResolution[];
   saving: boolean;
   dirtyCount: number;
-  saveMessage: PanelMessage | null;
   onCreate: (provider: ProviderDraftInput) => void;
   onPatch: (providerId: string, patch: Partial<ProviderDraftInput>) => void;
   onSecretsChanged: (status: SecretStatus) => void;
   onProbe: (providerId: string) => void;
-  onSave: () => void;
+  onReview: () => void;
   onClose: () => void;
 }
 
@@ -228,11 +225,10 @@ function EditProviderForm({
   resolutions,
   saving,
   dirtyCount,
-  saveMessage,
   onPatch,
   onSecretsChanged,
   onProbe,
-  onSave,
+  onReview,
   onClose,
 }: Omit<Props, 'provider' | 'knownKinds' | 'providers' | 'onCreate'> & {
   provider: ProviderDraftInput;
@@ -245,7 +241,6 @@ function EditProviderForm({
   const [modelError, setModelError] = useState('');
   const [modelProbes, setModelProbes] = useState(new Map<string, ProbeResult | null>());
   const probeGeneration = useRef(0);
-  const [saveAttempted, setSaveAttempted] = useState(false);
   const id = provider.provider_id;
   const patch = (change: Partial<ProviderDraftInput>) => onPatch(id, change);
   const dirty = !saved || !providerEquals(provider, toProviderDraft(saved));
@@ -354,7 +349,7 @@ function EditProviderForm({
               </button>
               <span role="status"><ProviderProbePill probe={currentProbe} /></span>
             </div>
-            {dirty ? <p className="ms-hint">保存供应商配置后即可探测已生效的端点。</p> : null}
+            {dirty ? <p className="ms-hint">发布供应商配置后即可探测新端点。</p> : null}
             {!dirty && !supportsCatalog ? <p className="ms-hint">此协议的模型请手动添加，可逐个测试已保存的模型。</p> : null}
             {currentProbe && !currentProbe.ok && currentProbe.detail ? <p className="ms-error-text">{currentProbe.detail}</p> : null}
             {discovered.length > 0 ? (
@@ -459,15 +454,14 @@ function EditProviderForm({
         </fieldset>
       </div>
       <footer className="ms-drawer__foot">
-        {saveAttempted && saveMessage ? <MessageBanner message={saveMessage} /> : null}
         <button type="button" className="ms-btn" disabled={saving} onClick={onClose}>关闭</button>
         <button
           type="button"
           className="ms-btn ms-btn--primary"
           disabled={saving || secretBusy || dirtyCount === 0}
-          onClick={() => { setSaveAttempted(true); onSave(); }}
+          onClick={onReview}
         >
-          {saving ? '保存中…' : '保存供应商配置'}
+          核对改动
         </button>
       </footer>
     </div>
@@ -519,7 +513,7 @@ export function ProviderDrawer({ knownKinds, providers, provider, onCreate, ...p
           <div>
             <h2 id="ms-drawer-title">{provider ? `配置供应商 · ${provider.provider_id}` : '新增供应商'}</h2>
             <p id="ms-drawer-desc">
-              {provider ? '修改地址、密钥与模型清单；密钥仅按服务端约定单向写入，不回传原文。' : '选择接口协议并填写供应商的连接信息。'}
+              {provider ? '密钥单独保存，立即生效。连接和模型清单随草稿发布。' : '选择接口协议并填写供应商的连接信息。'}
             </p>
           </div>
           <button ref={closeRef} type="button" className="ms-icon-btn ms-drawer__close" aria-label="关闭供应商配置" disabled={props.saving} onClick={close}>×</button>

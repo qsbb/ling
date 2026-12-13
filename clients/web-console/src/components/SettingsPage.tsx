@@ -1,4 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { navigate, useLocationHref } from '../route';
+import { PageTabs, PageTabPanel } from './PageTabs';
+import { modelChanges, ModelReview } from './model-settings/ModelReview';
 import { api } from '../api';
 import { explainError, type ExplainedError } from '../errors';
 import { formatSessionTime } from '../format';
@@ -25,8 +28,6 @@ import {
   kindLabel,
   knownCapabilities,
   missingProfile,
-  profileEquals,
-  providerEquals,
   providerGlyph,
   roleBadgeState,
   toProfileDraft,
@@ -42,6 +43,13 @@ interface SettingsPageProps {
 }
 
 type DrawerTarget = { mode: 'create' } | { mode: 'edit'; providerId: string };
+
+const MODEL_TABS = [
+  { key: 'providers', label: '供应商与模型', testid: 'model-providers' },
+  { key: 'profiles', label: '职责与生成', testid: 'model-profiles' },
+  { key: 'history', label: '发布与回滚', testid: 'model-history' },
+] as const;
+type ModelTab = (typeof MODEL_TABS)[number]['key'];
 
 const PROVIDER_FILTERS = [
   { label: '全部', capabilities: [] },
@@ -82,7 +90,8 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
   const [slots, setSlots] = useState<SlotDraftInput[]>([]);
   const [quickConfig, setQuickConfig] = useState<QuickConfigPreview | null>(null);
   const [quickConfigBusy, setQuickConfigBusy] = useState(false);
-  const [mobilePanel, setMobilePanel] = useState<'roles' | 'library'>();
+  const href = useLocationHref();
+  const requestedTab = new URLSearchParams(href.split('?')[1]).get('tab');
   const [testMode, setTestMode] = useState(false);
   const [logDenials, setLogDenials] = useState(true);
   const [filter, setFilter] = useState<(typeof PROVIDER_FILTERS)[number]>(PROVIDER_FILTERS[0]);
@@ -102,7 +111,6 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
   const savingRef = useRef(false);
   const [message, setMessage] = useState<PanelMessage | null>(null);
   const [issues, setIssues] = useState<ValidationIssue[]>([]);
-  const [historyOpen, setHistoryOpen] = useState(false);
   const [revisionBusy, setRevisionBusy] = useState<number | null>(null);
 
   const loadConfig = useCallback(
@@ -159,12 +167,23 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
     test_mode: testMode,
   }), [providers, profiles, slots, testMode]);
 
+  // 快速配置是基于当时草稿的整组补丁。换页或继续编辑后，旧响应不能再写回。
+  const quickRequest = useRef<symbol | null>(null);
+  useLayoutEffect(() => {
+    quickRequest.current = null;
+    setQuickConfig(null);
+    setQuickConfigBusy(false);
+  }, [routeDraft, href]);
+
   const requestQuickConfig = async () => {
+    const request = Symbol();
+    quickRequest.current = request;
     setQuickConfigBusy(true);
     try {
       const preview = await api.quickConfigPreview(routeDraft);
-      setQuickConfig(preview);
+      if (quickRequest.current === request) setQuickConfig(preview);
     } catch (error) {
+      if (quickRequest.current !== request) return;
       const explained = explainError(error);
       setMessage({
         kind: 'error',
@@ -172,14 +191,15 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
         detail: explained.detail ?? explained.hint,
       });
     } finally {
-      setQuickConfigBusy(false);
+      if (quickRequest.current === request) setQuickConfigBusy(false);
     }
   };
 
   // 服务端只重置确认框内有槽位的职责。旧版只返回这几条，用补丁合并，
   // 保留预览外的隐藏绑定和未保存的非槽位选择。
   const applyQuickConfig = (next: ProfileDraftInput[]) => {
-    const targets = new Set(quickConfig?.rows.map((item) => item.profile));
+    if (!quickConfig || !quickRequest.current) return;
+    const targets = new Set(quickConfig.rows.map((item) => item.profile));
     setProfiles((current) => {
       const merged = new Map(current.map((item) => [item.profile, item]));
       for (const item of next) {
@@ -189,15 +209,6 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
     });
     setQuickConfig(null);
   };
-
-  useEffect(() => {
-    if (!historyOpen) return;
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setHistoryOpen(false);
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [historyOpen]);
 
   const baseline = useMemo(() => {
     if (!config) return null;
@@ -214,44 +225,13 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
     };
   }, [config]);
 
-  const rolesDirty = useMemo(() => {
-    if (!baseline) return 0;
-    let count = 0;
-    for (const profile of profiles) {
-      const base = baseline.profiles.find((item) => item.profile === profile.profile);
-      if (!base || !profileEquals(profile, base)) count += 1;
-    }
-    for (const base of baseline.profiles) {
-      if (!profiles.some((profile) => profile.profile === base.profile)) count += 1;
-    }
-    // 默认槽位和职责在同一个「保存」下生效，所以算在同一笔改动里：
-    // 分成两笔会让用户改了槽位、按钮却显示"没有未保存的改动"。
-    for (const slot of slots) {
-      const base = baseline.slots.find((item) => item.slot === slot.slot);
-      if ((base?.provider_id ?? '') !== slot.provider_id || (base?.model_id ?? '') !== slot.model_id) {
-        count += 1;
-      }
-    }
-    return count;
-  }, [baseline, profiles, slots]);
-
-  const providersDirty = useMemo(() => {
-    if (!baseline) return 0;
-    let count = 0;
-    for (const provider of providers) {
-      const base = baseline.providers.find((item) => item.provider_id === provider.provider_id);
-      if (!base || !providerEquals(provider, base)) count += 1;
-    }
-    for (const base of baseline.providers) {
-      if (!providers.some((provider) => provider.provider_id === base.provider_id)) count += 1;
-    }
-    if (baseline.testMode !== testMode) count += 1;
-    return count;
-  }, [baseline, providers, testMode]);
+  const changes = useMemo(() => baseline && modelChanges(baseline, {
+    providers, profiles, slots, testMode, logDenials,
+  }), [baseline, providers, profiles, slots, testMode, logDenials]);
 
   // 把结果绑定到请求时那份草稿。连续选择、预览失败或撤销时立即回到已发布值，
   // 不让上一份预览冒充新草稿。初次加载直接复用 /config，无需额外请求。
-  const routeDirty = rolesDirty + providersDirty > 0;
+  const routeDirty = changes?.routeDirty ?? false;
   const [preview, setPreview] = useState<{ draft: typeof routeDraft; result: ResolveResponse | null }>();
   const [retry, setRetry] = useState(0);
   useEffect(() => {
@@ -259,6 +239,11 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
     let cancelled = false;
     const timer = window.setTimeout(() => {
       void api.settingsResolve(routeDraft)
+        .then((preview) => {
+          // 不完整的响应也不能用已发布的值冒充新草稿。
+          const keys = new Set(preview.profile_resolutions.map((item) => item.profile));
+          return visibleRoleKeys(config?.known_profiles).every((key) => keys.has(key)) ? preview : null;
+        })
         .catch(() => null)
         .then((result) => {
           if (!cancelled) setPreview({ draft: routeDraft, result });
@@ -268,7 +253,7 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [routeDirty, routeDraft, retry]);
+  }, [routeDirty, routeDraft, retry, config]);
   const result = routeDirty && preview?.draft === routeDraft ? preview.result : undefined;
   const resolutions = result?.profile_resolutions ?? config?.profile_resolutions ?? [];
   const slotViews = result?.slots ?? config?.slots ?? [];
@@ -370,7 +355,8 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
     setMessage(null);
   };
 
-  const dirtyCount = providersDirty + rolesDirty + Number(Boolean(baseline && baseline.logDenials !== logDenials));
+  const dirtyCount = changes?.count ?? 0;
+  const canPublish = dirtyCount > 0 && (!routeDirty || Boolean(result));
   const controlsBusy = saving || refreshing || revisionBusy !== null;
 
   const refresh = async () => {
@@ -385,7 +371,7 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
   };
 
   const save = async () => {
-    if (!config) return false;
+    if (!config || !canPublish) return false;
     // 同一个 tick 内的重复点击也挡住（见 `savingRef` 的注释）。
     if (savingRef.current) return false;
     savingRef.current = true;
@@ -433,8 +419,9 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
     }
   };
 
-  const saveFromDrawer = async () => {
-    if (await save()) setDrawer(null);
+  const showTab = (tab: ModelTab) => {
+    setDrawer(null);
+    navigate(`/settings/model?tab=${tab}`);
   };
 
   const republish = async (revision: number, mode: 'publish' | 'rollback') => {
@@ -450,7 +437,6 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
         kind: 'ok',
         text: mode === 'publish' ? `已发布修订 #${result.published_revision}` : `已回滚并发布修订 #${result.published_revision}`,
       });
-      setHistoryOpen(false);
       await loadConfig();
     } catch (error) {
       const explained = explainError(error);
@@ -514,7 +500,8 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
     return state === 'fell_back' || state === 'unavailable';
   }).length;
   const usedTokens = Object.values(usage).reduce((total, record) => total + record.used_tokens, 0);
-  const activePanel = mobilePanel ?? (providers.length ? 'roles' : 'library');
+  const activeTab = MODEL_TABS.find((t) => t.key === requestedTab)?.key
+    ?? (config.providers.length && visibleRoleKeys(config.known_profiles).length ? 'profiles' : 'providers');
   const visibleProviders = providers.filter((provider) => {
     if (filter.capabilities.length === 0) return true;
     const capabilities = catalogCapabilities(provider);
@@ -535,7 +522,6 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
             <ArrowLeftIcon /> 返回设置
           </button>
           <h1 className="ms-head__title">模型与生成</h1>
-          <p className="ms-head__sub">添加供应商，再为各项职责分配模型。</p>
         </div>
         <div className="ms-head__meta">
           <span className="ms-revision">
@@ -552,12 +538,10 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
           >
             <RefreshIcon size={14} /> {refreshing ? '刷新中…' : '刷新'}
           </button>
-          <button type="button" className="ms-btn ms-btn--sm" disabled={controlsBusy} onClick={() => setHistoryOpen(true)}>
-            修订历史
-          </button>
         </div>
       </header>
 
+      <PageTabs label="模型设置" tabs={MODEL_TABS} current={activeTab} onSelect={showTab} />
       {dirtyCount > 0 ? (
         <div className="ms-head__draft">
           <span className="ms-draft-count" role="status">
@@ -572,14 +556,10 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
           <button type="button" className="ms-btn ms-btn--sm" disabled={controlsBusy} onClick={discard}>
             撤销改动
           </button>
-          <button
-            type="button"
-            className="ms-btn ms-btn--sm ms-btn--primary"
-            disabled={controlsBusy}
-            onClick={() => void save()}
-          >
-            {saving ? '保存中…' : '保存并生效'}
-          </button>
+          {activeTab !== 'history' ? (
+            <button type="button" className="ms-btn ms-btn--sm ms-btn--primary"
+              disabled={controlsBusy} onClick={() => showTab('history')}>核对改动</button>
+          ) : null}
         </div>
       ) : null}
 
@@ -618,16 +598,8 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
         </div>
       ) : null}
 
-      <div className="ms-mobile-panel" role="group" aria-label="模型设置区域">
-        <button type="button" aria-pressed={activePanel === 'roles'} onClick={() => setMobilePanel('roles')}>
-          职责分工
-        </button>
-        <button type="button" aria-pressed={activePanel === 'library'} onClick={() => setMobilePanel('library')}>
-          供应商与模型库
-        </button>
-      </div>
-      <div className="ms-cockpit" data-panel={activePanel} inert={controlsBusy}>
-        <section className="ms-library" aria-labelledby="ms-library-title">
+      <PageTabPanel tab="providers" current={activeTab}>
+        <section className="ms-library" inert={controlsBusy} aria-labelledby="ms-library-title">
           <header className="ms-library__head">
             <div>
               <h2 id="ms-library-title">供应商与模型库</h2>
@@ -712,55 +684,57 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
           </details>
         </section>
 
-        <div className="ms-cockpit__routes">
-        <RolesPanel
-          cockpit
-          config={config}
-          providers={providers}
-          profiles={profiles}
-          slots={slots}
-          resolutions={resolutions}
-          slotViews={slotViews}
-          memorySources={memorySources}
-          profileUsage={profileUsage}
-          previewStatus={!routeDirty ? 'published' : result === undefined ? 'pending' : result ? 'ready' : 'failed'}
-          quickConfig={quickConfig}
-          quickConfigBusy={quickConfigBusy}
-          health={health}
-          dirtyCount={rolesDirty}
-          saving={saving}
-          onPatchProfile={patchProfile}
-          onPatchSlot={patchSlot}
-          onDiscard={discard}
-          onSave={() => void save()}
-          onRequestQuickConfig={() => void requestQuickConfig()}
-          onCloseQuickConfig={() => setQuickConfig(null)}
-          onApplyQuickConfig={applyQuickConfig}
-        />
+      </PageTabPanel>
+      <PageTabPanel tab="profiles" current={activeTab}>
+        <div className="ms-routes" inert={controlsBusy}>
+          <RolesPanel
+            cockpit
+            config={config}
+            providers={providers}
+            profiles={profiles}
+            slots={slots}
+            resolutions={resolutions}
+            slotViews={slotViews}
+            memorySources={memorySources}
+            profileUsage={profileUsage}
+            previewStatus={!routeDirty ? 'published' : result === undefined ? 'pending' : result ? 'ready' : 'failed'}
+            quickConfig={quickConfig}
+            quickConfigBusy={quickConfigBusy}
+            health={health}
+            dirtyCount={dirtyCount}
+            saving={saving}
+            onPatchProfile={patchProfile}
+            onPatchSlot={patchSlot}
+            onDiscard={discard}
+            onSave={() => showTab('history')}
+            onRequestQuickConfig={() => void requestQuickConfig()}
+            onCloseQuickConfig={() => setQuickConfig(null)}
+            onApplyQuickConfig={applyQuickConfig}
+          />
 
-        <section
-          className="ms-video-card"
-          data-settings-card="video"
-          data-testid="settings-card-video"
-          aria-labelledby="ms-video-card-title"
-        >
-          <div className="ms-video-card__head">
-            <div>
-              <h2 className="ms-video-card__title" id="ms-video-card-title">
-                她怎么看视频
-              </h2>
-              <p className="ms-video-card__desc">
-                抽帧还是原生视频输入；跟着当前视觉/多模态模型能力走，改完立即生效，无需发布草稿。
-              </p>
+          <section
+            className="ms-video-card"
+            data-settings-card="video"
+            data-testid="settings-card-video"
+            aria-labelledby="ms-video-card-title"
+          >
+            <div className="ms-video-card__head">
+              <div>
+                <h2 className="ms-video-card__title" id="ms-video-card-title">
+                  她怎么看视频
+                </h2>
+                <p className="ms-video-card__desc">
+                  抽帧还是原生视频输入；跟着当前视觉/多模态模型能力走，改完立即生效，无需发布草稿。
+                </p>
+              </div>
+              <span className="ms-chip ms-chip--on">即时生效</span>
             </div>
-            <span className="ms-chip ms-chip--on">即时生效</span>
-          </div>
-          <VideoModeSection />
-        </section>
+            <VideoModeSection />
+          </section>
         </div>
-      </div>
+      </PageTabPanel>
 
-      {drawer && (drawer.mode === 'create' || selectedProvider) ? (
+      {activeTab === 'providers' && drawer && (drawer.mode === 'create' || selectedProvider) ? (
         <ProviderDrawer
           knownKinds={config.known_kinds}
           providers={providers}
@@ -774,88 +748,75 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
           resolutions={resolutions}
           saving={saving}
           dirtyCount={dirtyCount}
-          saveMessage={message?.kind === 'error' ? message : null}
           onCreate={addProvider}
           onPatch={patchProvider}
           onSecretsChanged={updateSecretStatus}
           onProbe={(providerId) => void runCatalogProbe(providerId)}
-          onSave={() => void saveFromDrawer()}
+          onReview={() => showTab('history')}
           onClose={() => setDrawer(null)}
         />
       ) : null}
 
-      {historyOpen ? (
-        <div className="ms-modal" role="presentation">
-          <div className="ms-modal__backdrop" onClick={() => setHistoryOpen(false)} />
-          <div
-            className="ms-modal__card"
-            role="dialog"
-            aria-modal="true"
-            aria-label="修订历史"
-          >
-            <header className="ms-modal__head">
-              <div>
-                <h2>修订历史</h2>
-                <p className="ms-muted">
-                  最近 {config.revisions.length} 条。发布一个旧修订 = 回滚，会新建一次发布记录。
-                </p>
-              </div>
-              <button
-                type="button"
-                className="ms-icon-btn"
-                aria-label="关闭"
-                onClick={() => setHistoryOpen(false)}
-              >
-                ×
-              </button>
-            </header>
-            <ul className="ms-revisions">
-              {config.revisions.map((revision) => {
-                const isCurrent = revision.state === 'published';
-                return (
-                  <li className="ms-revision-row" key={revision.revision}>
-                    <div className="ms-revision-row__main">
-                      <strong>#{revision.revision}</strong>
-                      <span className={`ms-chip${isCurrent ? ' ms-chip--on' : ''}`}>
-                        {isCurrent ? '当前生效' : revision.state}
-                      </span>
-                      <span className="ms-muted">
-                        {formatSessionTime(revision.published_at ?? revision.created_at) || '—'}
-                      </span>
-                    </div>
-                    <div className="ms-revision-row__side">
-                      {revision.note ? <span className="ms-revision-row__note">{revision.note}</span> : null}
-                      {revision.validation_errors.length > 0 ? (
-                        <span className="ms-muted">{revision.validation_errors.length} 个问题</span>
-                      ) : null}
-                      {!isCurrent ? (
-                        <>
-                          <button
-                            type="button"
-                            className="ms-btn ms-btn--sm"
-                            disabled={revisionBusy !== null}
-                            onClick={() => void republish(revision.revision, 'publish')}
-                          >
-                            发布
-                          </button>
-                          <button
-                            type="button"
-                            className="ms-btn ms-btn--sm"
-                            disabled={revisionBusy !== null}
-                            onClick={() => void republish(revision.revision, 'rollback')}
-                          >
-                            回滚到此
-                          </button>
-                        </>
-                      ) : null}
-                    </div>
-                  </li>
-                );
-              })}
-            </ul>
-          </div>
-        </div>
-      ) : null}
+      <PageTabPanel tab="history" current={activeTab}>
+        {changes && dirtyCount > 0 ? (
+          <ModelReview config={config} changes={changes} preview={result}>
+            <button type="button" className="ms-btn ms-btn--primary"
+              disabled={controlsBusy || !canPublish} onClick={() => void save()}>
+              {saving ? '保存中…' : '保存并生效'}
+            </button>
+          </ModelReview>
+        ) : null}
+        <section className="ms-review" aria-label="修订历史">
+          <h2>修订历史</h2>
+          <p className="ms-muted">
+            {config.revisions.length ? '回滚会生成一条新的发布记录。' : '暂无修订记录。'}
+          </p>
+          <ul className="ms-revisions">
+            {config.revisions.map((revision) => {
+              const isCurrent = revision.state === 'published';
+              return (
+                <li className="ms-revision-row" key={revision.revision}>
+                  <div className="ms-revision-row__main">
+                    <strong>#{revision.revision}</strong>
+                    <span className={`ms-chip${isCurrent ? ' ms-chip--on' : ''}`}>
+                      {isCurrent ? '当前生效' : revision.state}
+                    </span>
+                    <span className="ms-muted">
+                      {formatSessionTime(revision.published_at ?? revision.created_at) || '—'}
+                    </span>
+                  </div>
+                  <div className="ms-revision-row__side">
+                    {revision.note ? <span className="ms-revision-row__note">{revision.note}</span> : null}
+                    {revision.validation_errors.length > 0 ? (
+                      <span className="ms-muted">{revision.validation_errors.length} 个问题</span>
+                    ) : null}
+                    {!isCurrent ? (
+                      <>
+                        <button
+                          type="button"
+                          className="ms-btn ms-btn--sm"
+                          disabled={controlsBusy}
+                          onClick={() => void republish(revision.revision, 'publish')}
+                        >
+                          发布
+                        </button>
+                        <button
+                          type="button"
+                          className="ms-btn ms-btn--sm"
+                          disabled={controlsBusy}
+                          onClick={() => void republish(revision.revision, 'rollback')}
+                        >
+                          回滚到此
+                        </button>
+                      </>
+                    ) : null}
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      </PageTabPanel>
     </div>
   );
 }

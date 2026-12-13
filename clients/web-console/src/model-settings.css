@@ -771,6 +771,36 @@
   justify-content: flex-end;
 }
 
+.ms-candidates {
+  width: min(440px, calc(100vw - 32px));
+  padding: 16px;
+  border: 1px solid var(--ms-line);
+  background: var(--ms-card-strong);
+  color: var(--ms-ink);
+  border-radius: 16px;
+  box-shadow: var(--shadow-card);
+  font-size: 14px;
+}
+
+.ms-candidates::backdrop { background: rgb(22 20 16 / 35%); }
+.ms-candidates__head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+.ms-candidates__list { display: grid; max-height: 48dvh; overflow-y: auto; margin-top: 10px; }
+.ms-candidates__list button {
+  display: grid;
+  min-height: 44px;
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--ms-line);
+  text-align: left;
+  overflow-wrap: anywhere;
+  padding: 9px;
+  gap: 4px;
+  cursor: pointer;
+  color: var(--ms-ink);
+}
+.ms-candidates__list button span { color: var(--ms-muted); font-size: 12px; }
+.ms-candidates__list button:is(:hover, :focus-visible) { background: var(--ms-accent-soft); }
+
 .ms-role-row__warn {
   grid-column: 1 / -1;
   display: flex;
@@ -1437,14 +1467,7 @@
   color: var(--ms-accent);
 }
 
-.ms-cockpit {
-  display: grid;
-  grid-template-columns: minmax(280px, 31%) minmax(0, 1fr);
-  gap: 18px;
-  align-items: start;
-}
-
-.ms-cockpit__routes {
+.ms-routes {
   min-width: 0;
   display: flex;
   flex-direction: column;
@@ -1535,13 +1558,14 @@
   list-style: none;
   margin: 0;
   padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr));
+  gap: 10px;
 }
 
 .ms-prov-card {
   width: 100%;
+  height: 100%;
   text-align: left;
   appearance: none;
   background: var(--paper);
@@ -1972,48 +1996,63 @@
   flex-shrink: 0;
 }
 
-.ms-drawer__foot .ms-banner {
-  width: 100%;
-  margin: 0 0 4px;
+.model-page .domain-tabpanel {
+  min-width: 0;
 }
 
-.ms-mobile-panel { display: none; }
+.ms-review {
+  min-width: 0;
+  padding: 16px;
+  border-radius: 16px;
+  border: 1px solid var(--ms-line);
+  background: var(--ms-card);
+  box-shadow: var(--shadow-card);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
 
-@media (max-width: 1080px) {
-  .ms-mobile-panel {
+.ms-review__actions { display: flex; justify-content: flex-end; margin-top: 14px; }
+.ms-review + .ms-review { margin-top: 16px; }
+.ms-review h2 { margin: 0; font-size: 15px; }
+.ms-review .ms-muted { margin: 10px 0 0; }
+.ms-review small { display: block; color: var(--ms-muted); font-weight: 400; }
+.ms-review__impacts, .ms-review__details {
+  list-style: none;
+  padding: 0;
+  margin: 10px 0 0;
+}
+
+.ms-review__impacts li, .ms-review__details li {
+  display: grid;
+  grid-template-columns: minmax(112px, 0.6fr) minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: 6px 14px;
+  padding-block: 11px;
+  border-top: 1px solid var(--ms-line);
+}
+
+.ms-review__details li { grid-template-columns: minmax(112px, 0.6fr) minmax(0, 2fr); }
+.ms-review__impacts li > span:last-child { font-weight: 600; color: var(--ms-accent); }
+
+@media (max-width: 720px) {
+  .model-page .domain-tabs {
     display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 4px;
-    padding: 4px;
-    background: var(--paper-sunken);
-    border-radius: 12px;
+    width: 100%;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 2px;
   }
-
-  .ms-mobile-panel button {
+  .model-page .domain-tab {
+    min-width: 0;
+    padding-inline: 2px;
+    font-size: 12px;
+    white-space: normal;
     min-height: 44px;
-    border: 1px solid transparent;
-    border-radius: 9px;
-    color: var(--ms-muted);
-    background: transparent;
-    font-size: 13px;
-    cursor: pointer;
   }
-
-  .ms-mobile-panel button[aria-pressed="true"] {
-    color: var(--ms-ink);
-    background: var(--ms-card);
-    border-color: var(--ms-line);
-    font-weight: 600;
-  }
-
-  .ms-cockpit[data-panel="library"] .ms-cockpit__routes,
-  .ms-cockpit[data-panel="roles"] .ms-library {
-    display: none;
-  }
-
-  .ms-cockpit {
-    grid-template-columns: minmax(0, 1fr);
-  }
+  .ms-review { padding: 12px; }
+  .ms-review__impacts li { grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); gap: 7px; }
+  .ms-review__impacts strong { grid-column: 1 / -1; }
+  .ms-review__impacts small { display: inline; margin-left: 4px; }
+  .ms-review__details li { grid-template-columns: minmax(0, 1fr); }
 }
 
 @media (max-width: 720px) {
