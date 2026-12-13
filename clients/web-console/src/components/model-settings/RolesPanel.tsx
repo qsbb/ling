@@ -7,27 +7,17 @@
  * 看到的就是模型清单，没有中间概念（不用先把职责指到槽位）。
  * 「跟随默认」只是下拉里的**第一项**，不是另一套页面。
  *
- * ## 界面上的三种来源，必须分得开
- *
- * - 实线 + 橄榄绿「单独指定」= 你亲手选的
- * - 虚线 + 灰「继承」= 没单独选，跟着默认槽位走
- * - 红底「已回退」= 原来选的模型不可用了，暂时由槽位顶着
- *
- * 三者都来自**服务端**的 `profile_resolutions`，前端一个字节都不推。
- * 自己推一份的话，界面说 A、实际跑 B 这类问题永远查不出来。
- *
- * ## 行尾为什么固定留一列「实际生效」
- *
- * 不管配置怎么来的，用户永远能在同一列看到真正会跑的模型。只写"跟随默认"
- * 是不够的——他要的是"到底是谁"。
+ * 选择器编辑草稿。生效值取自 /config，预览取自 /resolve。
+ * 默认既可能跟随槽位，也可能跟随另一项职责，浏览器只展示服务端解析结果。
  */
 
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import type {
   MemorySource,
   ModelHealthResponse,
   ProfileDraftInput,
   ProfileResolution,
+  ProfileUsage,
   ProviderDraftInput,
   QuickConfigPreview,
   SettingsConfig,
@@ -67,6 +57,9 @@ interface Props {
   /** 服务端算好的「实际生效」。改草稿时会重新请求，见 SettingsPage。 */
   resolutions: ProfileResolution[];
   slotViews: SlotView[];
+  memorySources?: SettingsConfig['memory_sources'];
+  profileUsage?: ProfileUsage[] | null;
+  previewStatus?: 'published' | 'pending' | 'ready' | 'failed';
   quickConfig: QuickConfigPreview | null;
   quickConfigBusy: boolean;
   /** 熔断/延迟来自 `/settings/health`：一个指到坏供应商的职责要看得见。 */
@@ -89,9 +82,11 @@ interface Props {
  * 天然表示"没选"，把它当成一个**有意义的选项**会让"没选"和"跟随"混在一起。
  */
 export const FOLLOW_SLOT = '__follow_slot__';
+const UNBOUND = '__unbound__';
 
 /** 草稿 → 下拉的选中值。 */
-export function roleSelectValue(profile: ProfileDraftInput | undefined): string {
+export function roleSelectValue(profile: ProfileDraftInput | undefined, followAllowed = true): string {
+  if (profile?.mode === 'unbound' || (!followAllowed && profile?.mode !== 'explicit')) return UNBOUND;
   if (!profile || profile.mode === 'slot') return FOLLOW_SLOT;
   return `${profile.provider_id}::${profile.model_id}`;
 }
@@ -99,13 +94,13 @@ export function roleSelectValue(profile: ProfileDraftInput | undefined): string 
 /**
  * 下拉的选中值 → 草稿补丁。
  *
- * `null` = 选了「跟随默认」（要把单独指定清掉）。模型 ID 里本身可能含
+ * `null` = 清除单独指定，由职责的默认来源决定恢复跟随或解除绑定。模型 ID 里本身可能含
  * `::`，所以只按**第一个**分隔符切，而不是 `split('::')`。
  */
 export function parseRoleSelectValue(
   value: string,
 ): { providerId: string; modelId: string } | null {
-  if (value === FOLLOW_SLOT) return null;
+  if (value === FOLLOW_SLOT || value === UNBOUND) return null;
   const index = value.indexOf('::');
   if (index < 0) return null;
   return { providerId: value.slice(0, index), modelId: value.slice(index + 2) };
@@ -147,6 +142,7 @@ function SlotCard({
   saved,
   providers,
   slotDraft,
+  previewStatus,
   saving,
   onPatch,
 }: {
@@ -155,6 +151,7 @@ function SlotCard({
   saved: SlotView | undefined;
   providers: ProviderDraftInput[];
   slotDraft: SlotDraftInput | undefined;
+  previewStatus: Props['previewStatus'];
   saving: boolean;
   onPatch: (patch: Partial<SlotDraftInput>) => void;
 }) {
@@ -228,9 +225,11 @@ function SlotCard({
       {emptyHint ? <span className="ms-slot__empty-hint">{emptyHint}</span> : null}
 
       <div className="ms-slot__effective">
-        <span className="ms-slot__effective-head">实际生效</span>
+        <span className="ms-slot__effective-head">{previewStatus === 'ready' ? '草稿预览' : '实际生效'}</span>
         {awaitingServer ? (
-          <span className="ms-slot__effective-note">等待服务端确认…</span>
+          <span className="ms-slot__effective-note">
+            {previewStatus === 'failed' ? '暂时无法预览' : '等待服务端确认…'}
+          </span>
         ) : view.usable ? (
           <>
             <span className="ms-slot__effective-model">
@@ -284,20 +283,43 @@ function modelEnabled(provider: ProviderDraftInput, modelId: string): boolean {
 
 /* ---------------------------------------------------------------- 职责行 */
 
+function modelName(model: ProfileResolution['effective']): string {
+  return model ? `${model.provider_id} / ${model.model_id}` : '不可用';
+}
+
+// 上游换模型也会改变跟随者，即使这行的选择器完全没动。
+function resolutionChanged(current: ProfileResolution | undefined, saved: ProfileResolution | undefined) {
+  return current?.source !== saved?.source
+    || current?.enabled !== saved?.enabled
+    || current?.fell_back !== saved?.fell_back
+    || current?.reason !== saved?.reason
+    || current?.effective?.provider_id !== saved?.effective?.provider_id
+    || current?.effective?.model_id !== saved?.effective?.model_id
+    || current?.requested?.provider_id !== saved?.requested?.provider_id
+    || current?.requested?.model_id !== saved?.requested?.model_id;
+}
+
 function RoleRow({
   meta,
   profile,
   resolution,
+  published,
+  previewStatus,
+  usage,
   providers,
   slots,
   health,
   requiredCapability,
   memorySource,
+  publishedMemorySource,
   onPatch,
 }: {
   meta: RoleMeta;
   profile: ProfileDraftInput | undefined;
   resolution: ProfileResolution | undefined;
+  published: ProfileResolution | undefined;
+  previewStatus: Props['previewStatus'];
+  usage: ProfileUsage | undefined;
   providers: ProviderDraftInput[];
   slots: SlotView[];
   health: ModelHealthResponse | null;
@@ -305,6 +327,7 @@ function RoleRow({
   requiredCapability: string | null;
   /** 服务端 `memory_sources[role]`；undefined = 这个角色不报来源。 */
   memorySource: MemorySource | undefined;
+  publishedMemorySource: MemorySource | undefined;
   onPatch: (patch: Partial<ProfileDraftInput>) => void;
 }) {
   // 环境变量提供的记忆能力没有绑定，`profile_resolutions` 会说「不可用」。
@@ -313,19 +336,24 @@ function RoleRow({
   //
   // 判定与摘要计数共用 `roleBadgeState`：两边各算一次就会漂（验收抓到过
   // "摘要说 4 个继承、徽标里却有 1 个旧版兼容"）。
-  const state = roleBadgeState(resolution, profile, memorySource);
+  const isPreview = previewStatus === 'ready' && (
+    resolutionChanged(resolution, published) || memorySource !== publishedMemorySource || profile?.mode === 'unbound'
+  );
+  const waiting = previewStatus === 'pending' || previewStatus === 'failed';
+  const state = roleBadgeState(resolution, waiting ? undefined : profile, memorySource);
   const envSourced = state === 'env';
-  // 「配置来源」那行只在"网页没单独指定"时才需要说明（binding 的由徽标表达）。
   const draftExplicit =
     profile?.mode === 'explicit' && Boolean(profile.provider_id);
-  // 嵌入/重排没有默认槽位，下拉里不该出现「跟随默认」：选了它也解析不出
-  // 模型。服务端的 `slot: null` 是唯一判据（不要在前端按角色名硬编码）。
-  const followAllowed = resolution === undefined || resolution.slot !== null;
-  // 还没拿到服务端结论时不要编一个槽位名出来：`跟随默认 · 默认` 读起来像
-  // 真有这么个槽位。宁可只写「跟随默认」。
-  const followLabel = resolution?.slot
-    ? `跟随默认 · ${slotLabel(slots, resolution.slot)}`
-    : '跟随默认';
+  // 无槽位仍可按职责跟随。嵌入、重排等两者皆无时才是解除绑定。
+  const route = resolution ?? published;
+  const follows = route?.follows;
+  const followAllowed = Boolean(follows) || route === undefined || route.slot !== null;
+  const followLabel = follows ? `跟随 · ${roleLabel(follows)}` : route?.slot
+    ? `跟随默认 · ${slotLabel(slots, route.slot)}` : '跟随默认';
+  const clearBinding = () => onPatch({
+    mode: followAllowed ? 'slot' : 'unbound', provider_id: '', model_id: '',
+    fallback_provider_id: null, fallback_model_id: null,
+  });
   const unboundLabel = memorySource === 'env' ? '未绑定 · 使用环境变量' : '未绑定';
   // 停用的供应商/模型也要留在下拉里：旧绑定可能正指着它们，藏起来会让
   // 用户以为"没选"，然后重选一个自己其实想留着的东西。
@@ -340,10 +368,12 @@ function RoleRow({
     profile?.provider_id,
   );
   const boundProvider = providers.find((item) => item.provider_id === profile?.provider_id);
+  const missingBinding = draftExplicit && !boundProvider?.models?.some((model) => model.model_id === profile?.model_id);
   const providerMismatch =
     Boolean(profile?.mode === 'explicit' && profile.provider_id) &&
     bindingCapabilityMismatch(boundProvider, requiredCapability);
   const effective = resolution?.effective ?? null;
+  const badEffective = state === 'unavailable' || (!waiting && providerMismatch);
   // 熔断/延迟按 `provider/model` 记在服务端。**只显示，不推断**：它是"上次
   // 真的调了"的证据，不是配置判断——所以不参与「可用/不可用」的结论。
   const record = effective
@@ -351,7 +381,7 @@ function RoleRow({
     : undefined;
 
   return (
-    <div className={`ms-role-row ms-role-row--${state}`}>
+    <div className={`ms-role-row ms-role-row--${state}`} data-profile={meta.key}>
       <span className="ms-role-row__icon" aria-hidden="true">
         <RoleIcon role={meta.key} size={15} />
       </span>
@@ -360,19 +390,25 @@ function RoleRow({
           {meta.label} <code>{meta.key}</code>
         </span>
         <span className="ms-role-row__hint">{meta.hint}</span>
+        {usage && usage.calls > 0 ? (
+          <span className="ms-role-row__usage">
+            今日 {usage.calls.toLocaleString()} 次 · {usage.estimated ? '约 ' : ''}{usage.tokens.toLocaleString()} tokens
+          </span>
+        ) : null}
       </span>
 
       <span className="ms-role-row__pick">
         <select
           className={`ms-input ms-select ms-select--${state}`}
           aria-label={`${meta.label} 用哪个模型`}
-          value={roleSelectValue(profile)}
+          title={draftExplicit ? modelName(profile) : followAllowed ? followLabel : unboundLabel}
+          value={roleSelectValue(profile, followAllowed)}
           onChange={(event) => {
             const picked = parseRoleSelectValue(event.target.value);
             if (!picked) {
               // 「跟随默认 / 未绑定」：把单独指定清掉。留着旧值会让"跟随"
               // 看起来还在用那个模型（服务端也会清，这里同步是为了草稿诚实）。
-              onPatch({ mode: 'slot', provider_id: '', model_id: '' });
+              clearBinding();
               return;
             }
             onPatch({
@@ -382,7 +418,12 @@ function RoleRow({
             });
           }}
         >
-          <option value={FOLLOW_SLOT}>{followAllowed ? followLabel : unboundLabel}</option>
+          <option value={followAllowed ? FOLLOW_SLOT : UNBOUND}>{followAllowed ? followLabel : unboundLabel}</option>
+          {missingBinding ? (
+            <option disabled value={roleSelectValue(profile)}>
+              {profile.provider_id} / {profile.model_id}（已移出清单）
+            </option>
+          ) : null}
           {providerOptions.map((provider) => (
             <optgroup
               key={provider.provider_id}
@@ -394,6 +435,7 @@ function RoleRow({
                 <option
                   key={`${provider.provider_id}::${model.model_id}`}
                   value={`${provider.provider_id}::${model.model_id}`}
+                  disabled={!provider.enabled || !model.enabled || bindingCapabilityMismatch(provider, requiredCapability)}
                 >
                   {model.model_id}
                   {model.enabled ? '' : '（已停用）'}
@@ -402,11 +444,28 @@ function RoleRow({
             </optgroup>
           ))}
         </select>
-        <span className={`ms-badge ms-badge--${state}`}>{STATE_LABEL[state]}</span>
+        {draftExplicit || followAllowed ? (
+          <span className="ms-role-row__tools">
+            {draftExplicit && followAllowed ? (
+              <button type="button" className="ms-link" aria-label={`${meta.label} 恢复跟随`} onClick={clearBinding}>
+                恢复跟随
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className={`ms-link${profile?.enabled === false ? '' : ' ms-link--faint'}`}
+              aria-label={`${profile?.enabled === false ? '重新启用' : '停用'}${meta.label}`}
+              onClick={() => onPatch({ enabled: profile?.enabled === false })}
+            >
+              {profile?.enabled === false ? '已停用 · 重新启用' : '停用'}
+            </button>
+          </span>
+        ) : null}
       </span>
 
       <span className="ms-role-row__effective">
-        <span className="ms-role-row__effective-head">实际生效</span>
+        <span className="ms-role-row__effective-head">{isPreview ? '草稿预览' : '实际生效'}</span>
+        <span className={`ms-badge ms-badge--${state}`}>{STATE_LABEL[state]}</span>
         {envSourced ? (
           <span className="ms-role-row__effective-model">
             <CheckIcon size={12} />
@@ -415,17 +474,17 @@ function RoleRow({
         ) : effective ? (
           <span
             className={`ms-role-row__effective-model${
-              state === 'unavailable' || providerMismatch
+              badEffective
                 ? ' ms-role-row__effective-model--bad'
                 : ''
             }`}
           >
-            {state === 'unavailable' || providerMismatch ? (
+            {badEffective ? (
               <AlertIcon size={12} />
             ) : (
               <CheckIcon size={12} />
             )}
-            {effective.model_id}
+            {modelName(effective)}
           </span>
         ) : (
           <span className="ms-role-row__effective-model ms-role-row__effective-model--bad">
@@ -433,17 +492,14 @@ function RoleRow({
             不可用
           </span>
         )}
-        {envSourced ? (
-          <span className="ms-role-row__effective-note">
-            正在用环境变量里配的模型；具体模型名不在网页配置里
-          </span>
-        ) : providerMismatch ? (
-          <span className="ms-role-row__effective-note ms-role-row__effective-note--bad">
-            你单独选的，但这家不具备这个职责需要的能力
-          </span>
-        ) : (
+        {!envSourced && (waiting || isPreview || (state !== 'explicit' && state !== 'inherit')) ? (
           <span className="ms-role-row__effective-note">{effectiveNote(resolution, slots)}</span>
-        )}
+        ) : null}
+        {isPreview ? (
+          <span className="ms-role-row__published">
+            已发布 · {publishedMemorySource === 'env' ? '环境变量' : published ? modelName(published.effective) : '暂无解析结果'}
+          </span>
+        ) : null}
         {record?.open ? (
           <span className="ms-role-row__effective-note ms-role-row__effective-note--bad">
             连续失败，已暂时熔断
@@ -457,25 +513,6 @@ function RoleRow({
             上次调用 {record.last_latency_ms} 毫秒
           </span>
         ) : null}
-        {profile?.enabled === false ? (
-          <button
-            type="button"
-            className="ms-link"
-            aria-label={`重新启用${meta.label}`}
-            onClick={() => onPatch({ enabled: true })}
-          >
-            已停用 · 重新启用
-          </button>
-        ) : (
-          <button
-            type="button"
-            className="ms-link ms-link--faint"
-            aria-label={`停用${meta.label}`}
-            onClick={() => onPatch({ enabled: false })}
-          >
-            停用
-          </button>
-        )}
       </span>
 
       {providerMismatch ? (
@@ -490,17 +527,17 @@ function RoleRow({
         </span>
       ) : null}
 
-      {memorySource !== undefined && (memorySource === 'binding' || !draftExplicit) ? (
+      {publishedMemorySource !== undefined ? (
         <span
           className={`ms-role-row__source ms-role-row__source--${
-            memorySource === 'binding' ? 'binding' : memorySource === 'env' ? 'env' : 'none'
+            publishedMemorySource === 'binding' ? 'binding' : publishedMemorySource === 'env' ? 'env' : 'none'
           }`}
           role="status"
         >
-          <span className="ms-role-row__source-label">配置来源</span>
-          {memorySource === 'binding' ? (
+          <span className="ms-role-row__source-label">已发布配置来源</span>
+          {publishedMemorySource === 'binding' ? (
             <span>来自网页绑定</span>
-          ) : memorySource === 'env' ? (
+          ) : publishedMemorySource === 'env' ? (
             <span>来自环境变量，改成网页绑定后环境变量不再生效。</span>
           ) : (
             <span>没有配置：这项能力现在是关的。</span>
@@ -563,8 +600,8 @@ function QuickConfigDialog({
           <div>
             <h2>快速配置</h2>
             <p className="ms-muted">
-              把每个职责指回它自己的默认模型。你单独指定的
-              <strong>也会被覆盖</strong>——下面逐条列出会发生什么。
+              将下表中的职责恢复为跟随默认槽位，覆盖其中单独指定的模型。
+              其他职责保留现有选择。
             </p>
           </div>
           <button type="button" className="ms-icon-btn" aria-label="关闭" onClick={onCancel}>
@@ -601,13 +638,26 @@ function QuickConfigDialog({
                         {roleLabel(row.profile)} <code>{row.profile}</code>
                       </td>
                       <td data-label="配置为">{row.slot_label}</td>
-                      <td data-label="具体模型">{row.model_id ?? '—'}</td>
+                      <td data-label="具体模型">
+                        {row.provider_id && row.model_id ? `${row.provider_id} / ${row.model_id}` : row.model_id ?? '—'}
+                      </td>
                       <td data-label="变化">{row.change}</td>
                     </tr>
                   ))}
                 </tbody>
               </table>
             </div>
+
+            {preview.inherited_changes?.length ? (
+              <div className="ms-quick__inherited">
+                <strong>以下职责会随上游更换模型</strong>
+                {preview.inherited_changes.map((change) => (
+                  <p key={change.profile}>
+                    {roleLabel(change.profile)} 跟随 {roleLabel(change.follows)} · {modelName(change.before)} → {modelName(change.after)}
+                  </p>
+                ))}
+              </div>
+            ) : null}
 
             {/*
               两段式而不是一段长句：375 下这一段只有 ~322px，合成一段时
@@ -656,6 +706,9 @@ export function RolesPanel({
   slots,
   resolutions,
   slotViews,
+  memorySources = config.memory_sources ?? {},
+  profileUsage,
+  previewStatus = 'published',
   quickConfig,
   quickConfigBusy,
   health,
@@ -674,6 +727,8 @@ export function RolesPanel({
     () => new Map(resolutions.map((item) => [item.profile, item])),
     [resolutions],
   );
+  const published = new Map((config.profile_resolutions ?? []).map((item) => [item.profile, item]));
+  const usage = new Map((profileUsage ?? []).map((item) => [item.profile, item]));
   const slotDrafts = useMemo(
     () => new Map(slots.map((item) => [item.slot, item])),
     [slots],
@@ -695,11 +750,29 @@ export function RolesPanel({
     [config.known_profiles],
   );
   const visible = useMemo(() => new Set(visibleKeys), [visibleKeys]);
+  const [search, setSearch] = useState('');
+  const [scope, setScope] = useState('');
+  const groups = ROLE_GROUPS.filter((group) => group.keys.some((key) => visible.has(key)));
+  const query = search.trim().toLowerCase();
+  const matches = groups
+    .filter((group) => !scope || group.title === scope)
+    .map((group) => ({
+      ...group,
+      keys: group.keys.filter((key) => {
+        if (!visible.has(key)) return false;
+        if (!query) return true;
+        const meta = metaByKey.get(key);
+        const draft = byProfile.get(key);
+        const current = byResolution.get(key);
+        const saved = published.get(key);
+        return [
+          key, group.title, meta?.label, meta?.hint, draft?.provider_id, draft?.model_id,
+          current?.follows && roleLabel(current.follows), current?.effective?.provider_id,
+          current?.effective?.model_id, saved?.effective?.provider_id, saved?.effective?.model_id,
+        ].join(' ').toLowerCase().includes(query);
+      }),
+    })).filter((group) => group.keys.length > 0);
   const profileCapabilities = config.profile_capabilities ?? {};
-  const memorySources = useMemo(
-    () => config.memory_sources ?? {},
-    [config.memory_sources],
-  );
 
   /**
    * 摘要计数 = 列表徽标计数。
@@ -721,13 +794,13 @@ export function RolesPanel({
     for (const key of visibleKeys) {
       const state = roleBadgeState(
         byResolution.get(key),
-        byProfile.get(key),
+        previewStatus === 'pending' || previewStatus === 'failed' ? undefined : byProfile.get(key),
         memorySources[key],
       );
       result[state] += 1;
     }
     return result;
-  }, [visibleKeys, byResolution, byProfile, memorySources]);
+  }, [visibleKeys, byResolution, byProfile, memorySources, previewStatus]);
 
   const defaultSlots = (
     <div className="ms-slots" aria-label="默认模型">
@@ -738,6 +811,7 @@ export function RolesPanel({
           saved={savedSlots.get(view.slot)}
           providers={providers}
           slotDraft={slotDrafts.get(view.slot)}
+          previewStatus={previewStatus}
           saving={saving}
           onPatch={(patch) => onPatchSlot(view.slot, patch)}
         />
@@ -749,7 +823,7 @@ export function RolesPanel({
     <section className="ms-roles" aria-label="模型与生成">
       <header className="ms-roles__head">
         <div>
-          <h2>{cockpit ? '职能路由表（服务端实时解析）' : '每个职责，各指一个模型'}</h2>
+          <h2>{cockpit ? '职责分工' : '每个职责，各指一个模型'}</h2>
           {!cockpit ? (
             <p className="ms-muted">
               给每项职责选择合适的模型——点开下拉就能换；
@@ -811,17 +885,33 @@ export function RolesPanel({
         </details>
       ) : defaultSlots}
 
+      {visibleKeys.length > 0 ? (
+        <div className="ms-role-filters">
+          <select className="ms-input ms-select" aria-label="筛选职责分组" value={scope}
+            onChange={(event) => setScope(event.target.value)}>
+            <option value="">全部分组</option>
+            {groups.map((group) => <option key={group.title} value={group.title}>{group.title}</option>)}
+          </select>
+          <input type="search" className="ms-input" aria-label="查找职责、供应商或模型"
+            placeholder="查找职责、供应商或模型" value={search}
+            onChange={(event) => setSearch(event.target.value)}
+            onKeyDown={(event) => { if (event.key === 'Escape') setSearch(''); }} />
+        </div>
+      ) : null}
+
       <div className="ms-role-groups">
-        {ROLE_GROUPS.map((group) => {
-          const keys = group.keys.filter((key) => visible.has(key) && metaByKey.has(key));
-          if (keys.length === 0) return null;
+        {matches.length === 0 ? (
+          <p className="ms-hint" role="status">
+            {visibleKeys.length === 0 ? '当前服务端没有可配置的职责。' : (
+              <>没有匹配的职责。 <button type="button" className="ms-link" onClick={() => { setSearch(''); setScope(''); }}>清除筛选</button></>
+            )}
+          </p>
+        ) : null}
+        {matches.map((group) => {
           return (
             <div className="ms-role-group" key={group.title}>
-              <div className="ms-role-group__head">
-                <span className="ms-role-group__title">{group.title}</span>
-                <span className="ms-role-group__note">{group.note}</span>
-              </div>
-              {keys.map((key) => {
+              <h3 className="ms-role-group__head">{group.title}</h3>
+              {group.keys.map((key) => {
                 const meta = metaByKey.get(key)!;
                 return (
                   <RoleRow
@@ -829,10 +919,14 @@ export function RolesPanel({
                     meta={meta}
                     profile={byProfile.get(key)}
                     resolution={byResolution.get(key)}
+                    published={published.get(key)}
+                    previewStatus={previewStatus}
+                    usage={usage.get(key)}
                     providers={providers}
                     slots={slotViews}
                     health={health}
                     requiredCapability={profileCapabilities[key] ?? null}
+                    publishedMemorySource={config.memory_sources?.[key]}
                     memorySource={
                       // `hasOwnProperty` 而不是 `?? null`：键存在且值为 null
                       // 表示"两处都没配"，与"服务端没报这个角色"是两回事。
@@ -849,10 +943,9 @@ export function RolesPanel({
         })}
       </div>
 
-      <p className="ms-hint">
-        没有模型可用的职责不会自己找替补：状态就是「不可用」，原因写在行尾。
-        回退只有一层——先看你单独指定的，再它所属的默认模型，到此为止。
-      </p>
+      {profileUsage != null ? (
+        <p className="ms-hint">职责用量只计今日成功完成的流式调用，含估算时标「约」。图片、语音和检索等未统计的调用不会显示为零。</p>
+      ) : null}
 
       {!cockpit ? <footer className="ms-savebar" role="status">
         {dirtyCount > 0 ? <span className="ms-savebar__dot" aria-hidden="true" /> : null}

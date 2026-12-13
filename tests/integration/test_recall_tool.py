@@ -1,12 +1,4 @@
-"""撤回注册成工具：模型只能**提议**，用户确认才执行。
-
-用户拍板「撤回消息只做注册工具开放给 llm」。这里的"开放"有明确边界：
-
-1. `message.recall` 出现在 `GET /v1/tools`，`requires_confirmation=True`；
-2. 模型在回复里写 ``<<撤回 rXXXX>>`` → 代码落一条**待确认提议**，不执行；
-3. 用户在网页点确认 → 走**同一个工具 handler**（`confirmed=True`）→ 五道闸；
-4. 不确认 → **平台零调用**；
-5. 标记永远从正文里剥掉（用户看不到说明书）。
+"""手动撤回工具与历史提议仍要求 Owner 确认。旧版行内标记只能被清理。
 
 ## 为什么这些断言长这样
 
@@ -602,14 +594,9 @@ async def test_tool_attempt_is_audited_without_body(logged_in: TestEnv) -> None:
 # ---------------------------------------------------------------- 7. 真轮次：标记 → 提议
 
 
-async def test_marker_in_real_turn_becomes_a_pending_proposal(
+async def test_legacy_marker_in_real_turn_cannot_create_or_execute_a_proposal(
     logged_in: TestEnv,
 ) -> None:
-    """模型在真轮次里写标记 → 落提议 + 标记被剥掉 + 提示词里有撤回选项。
-
-    这一条是**端到端**的：从"上下文告诉她能撤哪几条"，到"她写标记"，到
-    "代码落提议并把标记剥掉"。中间任何一环断了，用户在网页上就看不到确认框。
-    """
     import asyncio
     import uuid
 
@@ -688,12 +675,10 @@ async def test_marker_in_real_turn_becomes_a_pending_proposal(
     payload = completed[-1]
 
     # (a) 提议被记下来
-    proposals = payload.get("recall_proposals") or []
-    assert proposals, "标记没有变成待确认提议"
-    assert proposals[0]["message_id"] == prev_message
-    assert "确认" in proposals[0]["note"]
+    assert payload["recall_proposals"] == []
+    assert "recall_result" not in payload
+    assert (await _message(prev_message)).recall_attempted_at is None
 
-    # (b) 标记**从正文里剥掉**（用户不该看到说明书）
     message = payload.get("message") or {}
     assert "<<" not in str(message.get("text") or ""), message.get("text")
     assert "撤回" not in str(message.get("text") or "")
@@ -722,14 +707,10 @@ async def test_marker_in_real_turn_becomes_a_pending_proposal(
                 )
             ).scalars()
         )
-    assert len(stored) == 1
-    assert stored[0].state == "proposed"
-    assert dict(stored[0].payload or {})["message_id"] == prev_message
+    assert not stored
 
-    # (e) 提示词里既告诉她"能撤哪几条"，也标了她自己那条的短号
     prompt = "\n".join(str(getattr(m, "content", "")) for m in registry.provider.requests[0])
-    assert "<<撤回" in prompt, "提示词里没有撤回标记的用法"
-    assert f"[recall:{ref}]" in prompt, "她自己的发言没有撤回短号标记"
-
-    # (f) **平台一次都没被碰**（提议 ≠ 执行）
+    assert "<<撤回" not in prompt
+    assert f"[recall:{ref}]" not in prompt
+    assert "<<动作 " not in prompt
     assert fake.delete_calls() == 0, "提议阶段就碰了平台"

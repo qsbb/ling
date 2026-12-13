@@ -80,6 +80,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from ling.domains.proactive.service import ShareDecision
+from ling.domains.proactive.sources import REASON_ACTIVITY_DONE
 from ling.infra.delivery_ledger import (
     DeliveryLedgerStore,
     PreSendAuthSnapshot,
@@ -398,6 +399,8 @@ async def _claim_opportunity(
     ).with_for_update().execution_options(populate_existing=True))
     if current is None or current.state not in {"candidate", "bound_candidate", "dispatching"}:
         return "skipped"
+    if current.state != "dispatching" and current.draft_text is None and current.reason_code == REASON_ACTIVITY_DONE:
+        return "skipped"
     if current.state != "dispatching" and current.not_before and current.not_before > now:
         return "skipped"
     opportunity = current
@@ -601,7 +604,7 @@ async def _bound_delivery_target_allowed_in_session(
         target_fingerprint,
     )
     from ling.settings.service import ConfigService
-    from ling.settings.window_policy import lock_dialogue_config, runtime_window_snapshot
+    from ling.settings.window_policy import lock_dialogue_config, runtime_window_snapshot_in_session
 
     await lock_dialogue_config(session)
     opportunity = await session.scalar(
@@ -629,20 +632,42 @@ async def _bound_delivery_target_allowed_in_session(
     if expires_at <= utcnow() or not opportunity.draft_text:
         return False
     try:
-        config = cast(ConfigService, config_reader)
-        effective = await config.with_session(session).effective()
+        config = cast(ConfigService, config_reader).with_session(session)
+        effective = await config.effective()
         if not effective.dialogue.proactive_delivery_enabled:
             return False
-        if window.id == binding.target_window_id:
-            return target_fingerprint(window) == binding.snapshot["target_fingerprint"]
-        if window.id != binding.target_window_id:
-            current = await runtime_window_snapshot(config, window.id)
-            if not equivalent_settings(binding.snapshot, snapshot_metadata(current)):
+        original = window.id == binding.target_window_id
+        if original and target_fingerprint(window) != binding.snapshot["target_fingerprint"]:
+            return False
+        current = snapshot_metadata(await runtime_window_snapshot_in_session(session, config, window.id))
+        if original:
+            # The original route historically allows a draft generated without a
+            # resolvable persona. Preserve that case and guard any persona change.
+            if current["persona_status"] == "unavailable" and binding.snapshot.get("persona_status") == "resolved":
                 return False
+            if any(binding.snapshot.get(key) != current[key] for key in (
+                "persona_status", "persona_id", "persona_revision", "profile_digest",
+            )):
+                binding.state = "cancelled"
+                return False
+            return True
+        return equivalent_settings(binding.snapshot, current)
     except Exception:  # noqa: BLE001 - an unverified target must not be used
         logger.info("无法再次核实主动草稿的目标，暂不投递")
         return False
-    return True
+
+
+async def _reconsider_activity(session: AsyncSession, row: ProactiveOpportunity) -> None:
+    """Caller holds the opportunity lock. No delivery has begun."""
+    if row.reason_code != REASON_ACTIVITY_DONE or row.state not in {"candidate", "bound_candidate"}:
+        return
+    binding = await session.get(ProactiveDraftBinding, row.id, populate_existing=True)
+    if binding is not None:
+        if binding.state != "ready":
+            return
+        await session.delete(binding)
+    row.state = "candidate"
+    row.draft_text = None
 
 
 async def _release_pre_send_claim(
@@ -661,11 +686,19 @@ async def _release_pre_send_claim(
             and claim.result_ref == _DISPATCH_IN_PROGRESS):
         await session.delete(claim)
         await _release_daily_quota(session, opportunity_id=opportunity_id)
-        is_bound = await session.get(ProactiveDraftBinding, opportunity_id) is not None
-        opportunity.state = "bound_candidate" if is_bound else "candidate"
+        binding = await session.get(ProactiveDraftBinding, opportunity_id, populate_existing=True)
+        if binding is not None and binding.state == "cancelled":
+            opportunity.state = "candidate"
+            opportunity.draft_text = None
+            opportunity.output_modality = "text"
+            reason = "草稿对应的人设已经变化，等待重新评估"
+            await session.delete(binding)
+        else:
+            opportunity.state = "bound_candidate" if binding is not None else "candidate"
         opportunity.last_gate_allowed = False
         opportunity.last_gate_reasons = [reason]
         opportunity.last_gate_at = utcnow()
+        await _reconsider_activity(session, opportunity)
     await session.commit()
 
 
@@ -911,7 +944,7 @@ async def dispatch_pending(
         row.last_gate_allowed = False
         row.last_gate_reasons = [str(block)]
         row.last_gate_at = now or utcnow()
-        if row.related_memory_id:
+        if row.related_memory_id or row.reason_code == "intent_due":
             row.draft_text = None
         await settle(
             row, state="expired" if row.expires_at <= (now or utcnow()) else "rejected", reason=str(block),
@@ -972,9 +1005,17 @@ async def dispatch_pending(
         row.last_gate_reasons = list(getattr(gate, "reasons", []))
         row.last_gate_at = checked_at
         if not getattr(gate, "allowed", False):
+            if row.reason_code == REASON_ACTIVITY_DONE:
+                await session.flush([row])
+                await session.refresh(row, with_for_update=True)
+                await _reconsider_activity(session, row)
+                await session.commit()
+                continue
             # 门控没过就留着，不标 rejected——它只是"现在还不是时候"
             # 若已起草私聊消息，以 fail-safe 方式记录一条未发草稿（purge_open 判定失败按 True fail-closed）。
-            if row.draft_text and str(row.visibility or "subject_private") == "subject_private":
+            # Source-bound material must not outlive its original authorization in a local file.
+            if (not row.target_window_id and row.draft_text
+                    and str(row.visibility or "subject_private") == "subject_private"):
                 try:
                     from ling.config import get_settings
                     from ling.domains.proactive.service import record_hesitated_unsent_draft

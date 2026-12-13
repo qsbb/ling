@@ -99,7 +99,8 @@ async def test_repair_must_reread_selected_copy_before_continuing(
     aid = await new_activity(logged_in)
     calls = []
 
-    async def choose(_s, _r, _p, context):
+    async def choose(_s, _r, _p, context, *, profile):
+        assert profile == "life.action"
         calls.append(context)
         if context["上一步真实结果"] and "write" in context["工具"]:
             return {"action": "write"}
@@ -218,7 +219,8 @@ async def test_derived_memory_only_in_originating_dm_and_revocation_wins(logged_
             select(ActivityRow.id).where(ActivityRow.intent_id == intent.intent_id)
         )
 
-    async def choose(_s, _r, _p, ctx):
+    async def choose(_s, _r, _p, ctx, *, profile):
+        assert profile == "life.action"
         return (
             {"action": "finish"} if ctx["上一步真实结果"] else {"action": "search", "query": "水彩"}
         )
@@ -265,7 +267,8 @@ async def test_changed_source_requires_explicit_fresh_observation(logged_in, mon
         key = source.item_id
     seen = []
 
-    async def choose(_s, _r, _p, ctx):
+    async def choose(_s, _r, _p, ctx, *, profile):
+        assert profile == "life.action"
         seen.append(ctx["上一步真实结果"])
         return {"action": "finish"} if seen[-1] else {"action": "search", "query": "作品编号"}
 
@@ -291,3 +294,53 @@ async def test_changed_source_requires_explicit_fresh_observation(logged_in, mon
     assert "新版本1925" in str(seen[-1]) and "旧版本3817" not in str(seen)
     async with session_scope() as db:
         assert (await db.get(ActivityRow, aid)).state == "completed"
+
+
+@pytest.mark.parametrize("action", ["stop", "unavailable", "invalid", "malformed"])
+async def test_choice_unavailable_preserves_progress_for_one_review(logged_in, monkeypatch, action):
+    import json
+
+    from ling.infra.models import OutboxEvent
+    from ling.models.router import StreamOutcome
+    from ling.ports.model import ModelChunk
+
+    monkeypatch.setattr(worker, "get_settings", lambda: logged_in.settings)
+    aid = await new_activity(logged_in)
+
+    class Router:
+        calls = 0
+
+        async def stream(self, *args, **kwargs):
+            self.calls += 1
+            answer = json.dumps({"action": action}) if action != "malformed" else "..."
+            yield ModelChunk(delta=answer), StreamOutcome()
+
+    router = Router()
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", None if action == "unavailable" else router)
+    await worker.handle_activity_intent_step({"activity_id": aid, "step": 0})
+    async with session_scope() as s:
+        row = await s.get(ActivityRow, aid)
+        assert not row.completion_evidence
+        if action == "stop":
+            assert row.state == "cancelled"
+            assert not await s.get(OutboxEvent, f"step_{aid}_1")
+            return
+        assert row.state == "paused" and row.checkpoint["outcome"] == "decision_unavailable"
+        assert row.checkpoint["goal"] == "明天继续查资料"
+        job = await s.get(OutboxEvent, f"step_{aid}_1")
+        due = datetime.fromisoformat(row.checkpoint["not_before"])
+        assert job and job.available_at == due
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", router)
+    before = router.calls
+    await worker.handle_activity_intent_step({"activity_id": aid, "step": 1})
+    assert router.calls == before
+    monkeypatch.setattr(worker, "utcnow", lambda: due)
+    if action == "unavailable":
+        action = "stop"
+    for step in (0, 1, 1):
+        await worker.handle_activity_intent_step({"activity_id": aid, "step": step})
+    assert router.calls == before + 1
+    async with session_scope() as s:
+        row = await s.get(ActivityRow, aid)
+        assert row.state == ("cancelled" if action == "stop" else "paused")
+        assert not row.completion_evidence and not await s.get(OutboxEvent, f"step_{aid}_2")

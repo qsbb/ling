@@ -99,7 +99,10 @@ async def test_official_recall_stays_scoped(
         if case == "restart":
             bot = QQBotConnector(cfg, http=http, now=lambda: moment)
         request = RecallRequest(msg, target, is_group=case != "private")
+        can_offer = case not in {"other_group", "other_instance", "private", "not_own", "injection", "expired", "restart", "off"}
+        assert bot.can_recall_group_send(target, msg) is can_offer
         assert (await bot.recall(request)).state == expected
+        assert not bot.can_recall_group_send(target, msg)
         await bot.recall(request)
         assert deletes == delete_count
 

@@ -6,13 +6,13 @@ import type {
   ModelHealthResponse,
   ProbeResult,
   ProfileDraftInput,
-  ProfileResolution,
+  ProfileUsage,
   ProviderDraftInput,
   QuickConfigPreview,
+  ResolveResponse,
   SecretStatus,
   SettingsConfig,
   SlotDraftInput,
-  SlotView,
   ValidationIssue,
 } from '../types';
 import { AlertIcon, ArrowLeftIcon, PlusIcon, RefreshIcon } from './Icons';
@@ -76,15 +76,13 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
   const [usage, setUsage] = useState<
     Record<string, { day: string; used_tokens: number; estimated: boolean }>
   >({});
+  const [profileUsage, setProfileUsage] = useState<ProfileUsage[] | null>(null);
   const [providers, setProviders] = useState<ProviderDraftInput[]>([]);
   const [profiles, setProfiles] = useState<ProfileDraftInput[]>([]);
   const [slots, setSlots] = useState<SlotDraftInput[]>([]);
-  // 「实际生效」由**服务端**算。这里存的是最近一次 `/settings/resolve` 的结果；
-  // 前端不根据 profiles/slots 自己推一份，两份算法迟早不一致。
-  const [resolutions, setResolutions] = useState<ProfileResolution[]>([]);
-  const [slotViews, setSlotViews] = useState<SlotView[]>([]);
   const [quickConfig, setQuickConfig] = useState<QuickConfigPreview | null>(null);
   const [quickConfigBusy, setQuickConfigBusy] = useState(false);
+  const [mobilePanel, setMobilePanel] = useState<'roles' | 'library'>();
   const [testMode, setTestMode] = useState(false);
   const [logDenials, setLogDenials] = useState(true);
   const [filter, setFilter] = useState<(typeof PROVIDER_FILTERS)[number]>(PROVIDER_FILTERS[0]);
@@ -120,8 +118,7 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
         setConfig(nextConfig);
         setHealth(nextHealth);
         setUsage(nextUsage?.usage ?? {});
-        setResolutions(nextConfig.profile_resolutions ?? []);
-        setSlotViews(nextConfig.slots ?? []);
+        setProfileUsage(nextUsage?.profile_usage ?? null);
         setProviders(nextConfig.providers.map(toProviderDraft));
         setProfiles(nextConfig.profiles.map(toProfileDraft));
         setSlots(
@@ -155,51 +152,17 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
     void loadConfig();
   }, [loadConfig]);
 
-  // 草稿一变就问一次服务端「那现在每个职责会跑哪个模型」。
-  //
-  // 为什么要问、而不是在本文件里按 profiles/slots 推一遍：回退规则（显式 →
-  // 所属槽位 → 不可用，只走一层）只能有一份实现。前端再写一遍，迟早会出现
-  // "界面写 A、实际跑 B"，而那种不一致没有任何报错可查。
-  //
-  // 250ms 防抖：改一个下拉不该立刻打一发请求，但也不能慢到用户以为界面卡住。
-  useEffect(() => {
-    if (loading) return;
-    let cancelled = false;
-    const timer = window.setTimeout(() => {
-      void api
-        .settingsResolve({
-          providers: providers.map((provider) => ({
-            ...provider,
-            models: provider.models ?? [],
-          })),
-          profiles,
-          slots,
-        })
-        .then((preview) => {
-          if (cancelled) return;
-          setResolutions(preview.profile_resolutions);
-          setSlotViews(preview.slots);
-        })
-        // 预览失败不用弹窗：已生效的那份仍在，用户按保存时服务端还会再判一次。
-        .catch(() => undefined);
-    }, 250);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [loading, providers, profiles, slots]);
+  const routeDraft = useMemo(() => ({
+    providers: providers.map((provider) => ({ ...provider, models: provider.models ?? [] })),
+    profiles,
+    slots,
+    test_mode: testMode,
+  }), [providers, profiles, slots, testMode]);
 
   const requestQuickConfig = async () => {
     setQuickConfigBusy(true);
     try {
-      const preview = await api.quickConfigPreview({
-        providers: providers.map((provider) => ({
-          ...provider,
-          models: provider.models ?? [],
-        })),
-        profiles,
-        slots,
-      });
+      const preview = await api.quickConfigPreview(routeDraft);
       setQuickConfig(preview);
     } catch (error) {
       const explained = explainError(error);
@@ -213,14 +176,17 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
     }
   };
 
-  /**
-   * 应用快速配置：把服务端返回的那份 profiles 原样写进草稿。
-   *
-   * 不在前端拼"每条都改成跟随槽位"——那样又是两处算法。服务端已经算好
-   * 该写什么，照抄即可。写入后仍需按「保存」才生效（弹窗里也写了这句）。
-   */
+  // 服务端只重置确认框内有槽位的职责。旧版只返回这几条，用补丁合并，
+  // 保留预览外的隐藏绑定和未保存的非槽位选择。
   const applyQuickConfig = (next: ProfileDraftInput[]) => {
-    setProfiles(next.map((item) => ({ ...item })));
+    const targets = new Set(quickConfig?.rows.map((item) => item.profile));
+    setProfiles((current) => {
+      const merged = new Map(current.map((item) => [item.profile, item]));
+      for (const item of next) {
+        if (targets.has(item.profile)) merged.set(item.profile, item);
+      }
+      return [...merged.values()];
+    });
     setQuickConfig(null);
   };
 
@@ -280,9 +246,32 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
       if (!providers.some((provider) => provider.provider_id === base.provider_id)) count += 1;
     }
     if (baseline.testMode !== testMode) count += 1;
-    if (baseline.logDenials !== logDenials) count += 1;
     return count;
-  }, [baseline, providers, testMode, logDenials]);
+  }, [baseline, providers, testMode]);
+
+  // 把结果绑定到请求时那份草稿。连续选择、预览失败或撤销时立即回到已发布值，
+  // 不让上一份预览冒充新草稿。初次加载直接复用 /config，无需额外请求。
+  const routeDirty = rolesDirty + providersDirty > 0;
+  const [preview, setPreview] = useState<{ draft: typeof routeDraft; result: ResolveResponse | null }>();
+  const [retry, setRetry] = useState(0);
+  useEffect(() => {
+    if (!routeDirty) return;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void api.settingsResolve(routeDraft)
+        .catch(() => null)
+        .then((result) => {
+          if (!cancelled) setPreview({ draft: routeDraft, result });
+        });
+    }, 250);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [routeDirty, routeDraft, retry]);
+  const result = routeDirty && preview?.draft === routeDraft ? preview.result : undefined;
+  const resolutions = result?.profile_resolutions ?? config?.profile_resolutions ?? [];
+  const slotViews = result?.slots ?? config?.slots ?? [];
 
   const patchProvider = (providerId: string, patch: Partial<ProviderDraftInput>) => {
     setProviders((current) =>
@@ -381,7 +370,7 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
     setMessage(null);
   };
 
-  const dirtyCount = providersDirty + rolesDirty;
+  const dirtyCount = providersDirty + rolesDirty + Number(Boolean(baseline && baseline.logDenials !== logDenials));
   const controlsBusy = saving || refreshing || revisionBusy !== null;
 
   const refresh = async () => {
@@ -518,12 +507,14 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
   const failedProbes = probes.filter((probe) => !probe.ok).length;
   const probingAll = persistedProbeTargets.some((provider) => catalogProbes.get(provider.provider_id) === null);
   const byResolution = new Map(resolutions.map((resolution) => [resolution.profile, resolution]));
-  const byProfile = new Map(profiles.map((profile) => [profile.profile, profile]));
+  const byProfile = new Map((result ? profiles : config.profiles).map((profile) => [profile.profile, profile]));
+  const memorySources = result?.memory_sources ?? config.memory_sources;
   const problemRoles = visibleRoleKeys(config.known_profiles).filter((key) => {
-    const state = roleBadgeState(byResolution.get(key), byProfile.get(key), config.memory_sources?.[key]);
+    const state = roleBadgeState(byResolution.get(key), byProfile.get(key), memorySources?.[key]);
     return state === 'fell_back' || state === 'unavailable';
   }).length;
   const usedTokens = Object.values(usage).reduce((total, record) => total + record.used_tokens, 0);
+  const activePanel = mobilePanel ?? (providers.length ? 'roles' : 'library');
   const visibleProviders = providers.filter((provider) => {
     if (filter.capabilities.length === 0) return true;
     const capabilities = catalogCapabilities(provider);
@@ -544,7 +535,7 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
             <ArrowLeftIcon /> 返回设置
           </button>
           <h1 className="ms-head__title">模型与生成</h1>
-          <p className="ms-head__sub">管理供应商、模型清单与职责路由。</p>
+          <p className="ms-head__sub">添加供应商，再为各项职责分配模型。</p>
         </div>
         <div className="ms-head__meta">
           <span className="ms-revision">
@@ -564,40 +555,49 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
           <button type="button" className="ms-btn ms-btn--sm" disabled={controlsBusy} onClick={() => setHistoryOpen(true)}>
             修订历史
           </button>
-          {dirtyCount > 0 ? (
-            <div className="ms-head__draft">
-              <span className="ms-draft-count" role="status">{dirtyCount} 处未保存</span>
-              <button type="button" className="ms-btn ms-btn--sm" disabled={controlsBusy} onClick={discard}>
-                撤销改动
-              </button>
-              <button
-                type="button"
-                className="ms-btn ms-btn--sm ms-btn--primary"
-                disabled={controlsBusy}
-                onClick={() => void save()}
-              >
-                {saving ? '保存中…' : '保存并生效'}
-              </button>
-            </div>
-          ) : null}
         </div>
       </header>
 
+      {dirtyCount > 0 ? (
+        <div className="ms-head__draft">
+          <span className="ms-draft-count" role="status">
+            {dirtyCount} 处未保存
+            {routeDirty && (result === undefined ? ' · 正在预览…' : result
+              ? ' · 草稿预览' : ' · 预览失败，仍显示已发布值')}
+          </span>
+          {result === null ? (
+            <button type="button" className="ms-link" disabled={controlsBusy}
+              onClick={() => { setPreview(undefined); setRetry((n) => n + 1); }}>重新预览</button>
+          ) : null}
+          <button type="button" className="ms-btn ms-btn--sm" disabled={controlsBusy} onClick={discard}>
+            撤销改动
+          </button>
+          <button
+            type="button"
+            className="ms-btn ms-btn--sm ms-btn--primary"
+            disabled={controlsBusy}
+            onClick={() => void save()}
+          >
+            {saving ? '保存中…' : '保存并生效'}
+          </button>
+        </div>
+      ) : null}
+
       <dl className="ms-kpi-grid" aria-label="模型设置概览">
         <div className="ms-kpi">
-          <dt>在线供应商</dt>
+          <dt>供应商</dt>
           <dd><strong>{enabledCount} / {providers.length}</strong> 启用</dd>
           {probes.length > 0 ? (
             <dd className="ms-kpi__note">已探测 {probes.length} 家 · {failedProbes > 0 ? `${failedProbes} 家失败` : '连接正常'}</dd>
           ) : null}
         </div>
         <div className="ms-kpi" data-tone={problemRoles > 0 ? 'warn' : 'ok'}>
-          <dt>异常 / 回退职责</dt>
+          <dt>{result ? '预览' : '已发布'} · 异常或回退</dt>
           <dd><strong>{problemRoles}</strong> {problemRoles === 0 ? '全部正常' : '项待检查'}</dd>
         </div>
         <div className="ms-kpi">
           <dt>今日 Token 消耗</dt>
-          <dd>{usedTokens > 0 ? <><strong>{usedTokens.toLocaleString()}</strong> tokens</> : '暂无统计'}</dd>
+          <dd>{usedTokens > 0 ? <strong>{Object.values(usage).some((row) => row.estimated) ? '约 ' : ''}{usedTokens.toLocaleString()}</strong> : '暂无统计'}</dd>
         </div>
       </dl>
 
@@ -618,12 +618,20 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
         </div>
       ) : null}
 
-      <div className="ms-cockpit" inert={controlsBusy}>
+      <div className="ms-mobile-panel" role="group" aria-label="模型设置区域">
+        <button type="button" aria-pressed={activePanel === 'roles'} onClick={() => setMobilePanel('roles')}>
+          职责分工
+        </button>
+        <button type="button" aria-pressed={activePanel === 'library'} onClick={() => setMobilePanel('library')}>
+          供应商与模型库
+        </button>
+      </div>
+      <div className="ms-cockpit" data-panel={activePanel} inert={controlsBusy}>
         <section className="ms-library" aria-labelledby="ms-library-title">
           <header className="ms-library__head">
             <div>
-              <h2 id="ms-library-title">供应商链路与模型库</h2>
-              <p>点击配置 URL / Key / 模型</p>
+              <h2 id="ms-library-title">供应商与模型库</h2>
+              <p>选择供应商编辑连接和模型清单</p>
             </div>
             <div className="ms-library__actions">
               <button
@@ -713,6 +721,9 @@ export function SettingsPage({ onBack, onTestMode }: SettingsPageProps) {
           slots={slots}
           resolutions={resolutions}
           slotViews={slotViews}
+          memorySources={memorySources}
+          profileUsage={profileUsage}
+          previewStatus={!routeDirty ? 'published' : result === undefined ? 'pending' : result ? 'ready' : 'failed'}
           quickConfig={quickConfig}
           quickConfigBusy={quickConfigBusy}
           health={health}

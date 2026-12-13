@@ -182,6 +182,7 @@ class _StubConfig:
 def _usable_config() -> EffectiveConfig:
     return EffectiveConfig(
         revision=1,
+        test_mode=True,
         providers={
             "fake-main": ProviderConfig(
                 provider_id="fake-main",

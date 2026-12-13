@@ -235,6 +235,8 @@ async def test_generated_draft_stays_with_its_target_or_equivalent_fallback(logg
     await _write_persona(logged_in, system_prompt=global_prompt, traits={}, boundaries=[])
     one = await logged_in.client.post('/v1/personas', json={
         'display_name': 'one', 'system_prompt': 'SYNTHETIC_TARGET_PERSONA_ONE',
+        'traits': {'兴趣': '一起画水彩'}, 'boundaries': ['私人约定不外传'],
+        'scenario_prompts': {'private': '熟人间简短招呼', 'live': '只在直播里唱歌'},
     })
     two = await logged_in.client.post('/v1/personas', json={
         'display_name': 'two', 'system_prompt': 'SYNTHETIC_TARGET_PERSONA_TWO',
@@ -272,6 +274,8 @@ async def test_generated_draft_stays_with_its_target_or_equivalent_fallback(logg
     await worker.handle_proactive_draft({})
     assert len(router.prompts) == 1
     assert 'SYNTHETIC_TARGET_PERSONA_ONE' in router.prompts[0]
+    assert all(item in router.prompts[0] for item in ('一起画水彩', '私人约定不外传', '熟人间简短招呼'))
+    assert '只在直播里唱歌' not in router.prompts[0]
     assert global_prompt not in router.prompts[0] and 'SYNTHETIC_TARGET_PERSONA_TWO' not in router.prompts[0]
     async with session_scope() as session:
         row = await session.get(ProactiveOpportunity, 'opp-target-test')
@@ -695,3 +699,74 @@ async def test_bound_web_voice_rechecks_archive_after_tts(logged_in, monkeypatch
     assert opportunity.state == 'failed' and opportunity.sent_at is None
     assert len(tts.calls) == len(messages) == len(jobs) == 1
     assert messages[0].speech_state == 'cancelled' and messages[0].audio_asset_id is None
+
+
+@pytest.mark.parametrize("change", ["none", "revoke", "forget"])
+async def test_source_bound_voice_requires_permission_through_synthesis(logged_in, monkeypatch, change):
+    from ling import worker
+    from ling.domains.consent.service import ConsentService
+    from ling.domains.intent.service import IntentService
+    from ling.infra.models import Message
+    from tests.integration.test_proactive_voice_worker_acceptance import (
+        _prepare_candidate,
+        _wait_for_tts,
+    )
+    from tests.integration.test_proactive_voice_worker_acceptance import (
+        _snapshot as voice_snapshot,
+    )
+    from tests.integration.test_voice_reply_acceptance import _VoiceModelEndpoint, _VoiceTtsEndpoint
+
+    tts = _VoiceTtsEndpoint(pause=True)
+    candidate = await _prepare_candidate(
+        logged_in, monkeypatch, channel="web", model=_VoiceModelEndpoint("unused"), tts=tts,
+    )
+    subject = logged_in.subject_id
+    snapshot = await _snapshot(logged_in, candidate.window_id)
+    target = await _fingerprint(candidate.window_id)
+    async with session_scope() as session:
+        session.add(Message(
+            id="voice-source", window_id=candidate.window_id, role="user",
+            text="周末去看了航海展。", sender_subject_id=subject, sequence=1,
+        ))
+        grant = await ConsentService(session).grant(subject_id=subject, scope="proactive_contact")
+        intents = IntentService(session, actor_id=logged_in.settings.actor_id)
+        intent = await intents.propose(
+            goal="想接着聊航海展", source_kind="message", source_ref="msg:voice-source",
+            subject_id=subject, window_id=candidate.window_id,
+        )
+        await intents.handed_off(intent.intent_id, f"opportunity:{candidate.opportunity_id}")
+        row = await session.get(ProactiveOpportunity, candidate.opportunity_id)
+        row.reason_code, row.kind = "intent_due", "reach_out"
+        row.state = "bound_candidate"
+        row.source_event_id = f"intent:{intent.intent_id}"
+        row.target_window_id = candidate.window_id
+        row.source_consent_revision = grant.revision
+        row.source_target_fingerprint = target
+        session.add(ProactiveDraftBinding(
+            opportunity_id=candidate.opportunity_id, claim_token="voice-test", state="ready",
+            target_window_id=candidate.window_id,
+            snapshot={**snapshot_metadata(snapshot), "target_fingerprint": target},
+        ))
+    task = asyncio.create_task(worker.handle_proactive_dispatch({}))
+    try:
+        await _wait_for_tts(task, tts)
+        async with session_scope() as session:
+            if change == "revoke":
+                await ConsentService(session).revoke(subject_id=subject, scope="proactive_contact")
+            if change == "forget":
+                (await session.get(Message, "voice-source")).memory_hidden_at = datetime.now(UTC)
+        tts.release.set()
+        await asyncio.wait_for(task, 20)
+    finally:
+        tts.release.set()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    opportunity, _claim, messages, jobs = await voice_snapshot(candidate)
+    assert len(tts.calls) == len(messages) == len(jobs) == 1
+    if change == "none":
+        assert opportunity.state == "sent" and messages[0].audio_asset_id
+        assert messages[0].speech_delivery_state == "delivered" and messages[0].text == candidate.canonical
+    else:
+        assert opportunity.sent_at is None and jobs[0].state == "cancelled"
+        assert messages[0].speech_state == "cancelled" and messages[0].audio_asset_id is None
+        assert not messages[0].text and not opportunity.draft_text

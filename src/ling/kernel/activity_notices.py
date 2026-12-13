@@ -53,7 +53,7 @@ async def recognize(settings, router, *, message_id, activity_ids, recipient):
             prompt += ('仅当这条已送达发言本身明确取消或改期已有通知时，另填 changes 数组：'
                        '每项用 notice_id 和 cancel:true 或 not_before（带时区的 ISO 时间）；'
                        '没有明确变更就留空。改变通知不改变工作。')
-    verdict = await _decision(settings, router, prompt, data)
+    verdict = await _decision(settings, router, prompt, data, profile="dialogue.fast")
     if not isinstance(verdict.get("activity_ids"), list):
         raise RuntimeError("活动承诺识别未返回选择")
     selected = sorted(

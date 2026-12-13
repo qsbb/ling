@@ -1,0 +1,73 @@
+"""An activity must accept an authorized proposal only from a complete native call."""
+
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+from ling.kernel import independent_activity as activity
+from ling.models.router import StreamOutcome
+from ling.ports.model import ModelChunk, ToolCall
+
+
+async def test_activity_requires_a_single_complete_native_proposal(monkeypatch):
+    @asynccontextmanager
+    async def session():
+        yield SimpleNamespace(get=AsyncMock(return_value=None))
+
+    cfg = SimpleNamespace(persona_id="default", dialogue=SimpleNamespace(tools_enabled=True))
+    monkeypatch.setattr(activity, "session_scope", session)
+    monkeypatch.setattr(activity, "SecretBox", lambda _: None)
+    monkeypatch.setattr(
+        activity,
+        "ConfigService",
+        lambda *a, **k: SimpleNamespace(effective=AsyncMock(return_value=cfg)),
+    )
+    spec = SimpleNamespace(tool_id="qq_read", description="read", input_schema={})
+    settings = SimpleNamespace(test_mode=True, persona_id="default")
+
+    async def choose(*frames):
+        async def stream(*args, **kwargs):
+            assert kwargs["profile"] == "life.action" and not kwargs["allow_fallback"]
+            assert [tool.name for tool in kwargs.get("tools", ())] == (
+                ["qq_read", "activity_search"] if cfg.dialogue.tools_enabled else []
+            )
+            for frame in frames:
+                yield frame, StreamOutcome()
+
+        return await activity._decision(
+            settings,
+            SimpleNamespace(stream=stream),
+            "选择动作",
+            {"工具": ["search"]},
+            profile="life.action",
+            action_tools=[(spec, None)],
+        )
+
+    complete = ModelChunk(tool_call=ToolCall("call1", "qq_read", "{}"), tool_call_complete=True)
+    end = ModelChunk(done=True, finish_reason="tool_calls")
+    stop = ModelChunk(done=True, finish_reason="stop")
+    assert await choose(complete, end) == {
+        "action": activity._QQ_TOOL,
+        "name": "qq_read",
+        "args": {},
+    }
+    assert (
+        await choose(ModelChunk(delta='{"action":"__qq_tool","name":"qq_read","args":{}}'), stop)
+        == {}
+    )
+    assert await choose(ModelChunk(delta='{"action":"finish"}'), stop) == {"action": "finish"}
+    assert await choose(ModelChunk(delta='{"action":"finish","action":"stop"}'), stop) == {}
+    assert await choose(complete) == {}
+    assert await choose(complete, complete, end) == {}
+    assert await choose(complete, end, end) == {}
+    assert await choose(complete, stop) == {}
+    assert (
+        await choose(ModelChunk(tool_call=ToolCall("c", "qq_write"), tool_call_complete=True), end)
+        == {}
+    )
+    cfg.dialogue.tools_enabled = False
+    assert await choose(complete, end) == {}
+    assert await choose(ModelChunk(delta='{"action":"search","query":"雨"}'), stop) == {
+        "action": "search",
+        "query": "雨",
+    }

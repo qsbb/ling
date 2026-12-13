@@ -2,6 +2,10 @@ import type { NaturalPersonProfile, NaturalPersonUpdate } from "./person-profile
 import type { PracticeProposal, PracticeRecord } from "./privatePractice";
 import type { OrdinaryWorldbook, WorldbookChange } from "./worldbook-chat";
 import type { CalendarEntry, CalendarWrite, LifeCalendar } from "./life-calendar-types";
+import type {
+  FeedSelection, RoleDraft, RoleDraftSummary, RolePreview, RoleProfile, RolePublication, RoleVersion,
+  RoleAudience, RolePurpose,
+} from './personaProfiles';
 /**
  * ling API v1 客户端。
  *
@@ -29,6 +33,7 @@ import type {
   ProfileDraftInput,
   ProviderDraftInput,
   QuickConfigPreview,
+  ProfileUsage,
   ResolveResponse,
   SlotDraftInput,
   SecretStatus,
@@ -344,6 +349,39 @@ function jsonInit(method: string, body: unknown): RequestInit {
     body: JSON.stringify(body),
   };
 }
+
+const profileRoot = '/v1/persona-profiles';
+const roleDraftUrl = (id: string) => profileRoot + '/drafts/' + encodeURIComponent(id);
+const roleVersionsUrl = (id: string) => profileRoot + '/' + encodeURIComponent(id) + '/versions';
+
+export const personaProfilesApi = {
+  drafts: () => request<RoleDraftSummary[]>(profileRoot + '/drafts'),
+  draft: (id: string) => request<RoleDraft>(roleDraftUrl(id)),
+  create: (personaId: string | null, displayName: string) => request<RoleDraft>(
+    profileRoot + '/drafts', jsonInit('POST', { persona_id: personaId, display_name: displayName }),
+  ),
+  save: (id: string, revision: number, displayName: string, profile: RoleProfile) => request<RoleDraft>(
+    roleDraftUrl(id), jsonInit('PUT', { expected_revision: revision, display_name: displayName, profile }),
+  ),
+  import: (id: string, form: FormData) =>
+    request<RoleDraft>(roleDraftUrl(id) + '/import', { method: 'POST', body: form }),
+  preview: (id: string, body: {
+    expected_revision: number; purpose: RolePurpose; audience: RoleAudience;
+    message?: string; model_ref?: string; allow_model_transfer?: boolean;
+    candidate_topics?: string[];
+  }) => request<RolePreview>(roleDraftUrl(id) + '/preview', jsonInit('POST', body)),
+  publish: (id: string, revision: number) => request<RolePublication>(
+    roleDraftUrl(id) + '/publish', jsonInit('POST', { expected_revision: revision }),
+  ),
+  withdraw: (id: string) => request<void>(roleDraftUrl(id), { method: 'DELETE' }),
+  versions: (id: string) => request<RoleVersion[]>(roleVersionsUrl(id)),
+  restore: (id: string, version: number, expectedRevision: number) => request<RolePublication>(
+    roleVersionsUrl(id) + '/' + version + '/restore', jsonInit('POST', { expected_revision: expectedRevision }),
+  ),
+  feed: (videos: string[], blockedTopics: string[], preview: boolean) => request<FeedSelection>(
+    '/v1/media/feed/select', jsonInit('POST', { videos, blocked_topics: blockedTopics, preview }),
+  ),
+};
 
 /**
  * 读响应体里**未被 schema 声明**的 `error.field`（哪个键错了）。
@@ -1390,6 +1428,7 @@ export const api = {
   settingsUsage(): Promise<{
     day: string | null;
     usage: Record<string, { day: string; used_tokens: number; estimated: boolean }>;
+    profile_usage?: ProfileUsage[] | null;
     limits: Record<string, number | null>;
   }> {
     return request('/v1/settings/usage');

@@ -246,6 +246,7 @@ async def test_worldbook_disclosure_trigger_is_explicit_and_normal_web_stays_clo
     assert KNOWN not in await preview(trigger)
 
 
+@pytest.mark.usefixtures("enabled_group_replies")
 async def test_current_onebot_private_and_group_model_boundaries(logged_in, monkeypatch):
     client = logged_in.client
     seen = await _model(logged_in, monkeypatch)

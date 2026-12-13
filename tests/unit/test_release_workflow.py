@@ -310,36 +310,69 @@ def test_release_workflow_verifies_then_reuses_ci_then_publishes() -> None:
         return
     assert data["permissions"] == {"contents": "read"}
     jobs = data["jobs"]
-    # 五个门禁 + 发布本身（`verify` / `ci` / `mobile` / `image` / `updater-image`）。
-    # `mobile` 是后加的：移动端编译不过时不该发版（lib/api/ling_api.dart 曾经有
-    # 类型错误让整个 App 编译不了，而那时没有任何门禁会红）。`image` 与
-    # `updater-image` 也是门禁：镜像没推送成功就不能宣称"可镜像部署"，也更不能
-    # 让更新器拿不到一个可按 digest 固定部署的镜像，两者都必须在 release 的
-    # 依赖闭包里（见下面的闭包断言）。
-    assert set(jobs) == {"verify", "ci", "mobile", "image", "updater-image", "release"}
-    assert jobs["verify"].get("permissions") is None
-    assert jobs["ci"].get("permissions") is None
-    assert jobs["mobile"].get("permissions") is None
-    # 推镜像的 job 权限必须**恰为**"读源码 + 推 GHCR"：多一个 contents: write
-    # 就等于让一个会执行仓库代码（Dockerfile）的 job 也能改 Release。
-    assert jobs["image"]["permissions"] == {"contents": "read", "packages": "write"}
-    assert jobs["updater-image"]["permissions"] == {"contents": "read", "packages": "write"}
-    # PR/fork 不得持有推镜像的 token（release.yml 本身也没有 pull_request 触发，
-    # 这里再加事件/仓库门禁是纵深防御）。
-    assert "github.event_name != 'pull_request'" in text
+    assert set(jobs) == {
+        "verify",
+        "ci",
+        "mobile",
+        "image",
+        "updater-image",
+        "candidate",
+        "promote",
+        "release",
+    }
+    assert jobs["verify"]["permissions"] == {"contents": "read", "actions": "read"}
+    assert "scripts/release_candidate.py plan" in jobs["verify"]["steps"][-1]["run"]
+    assert jobs["verify"]["outputs"]["mode"] == "${{ steps.plan.outputs.mode }}"
+    for name in ("ci", "mobile", "image", "updater-image"):
+        job = jobs[name]
+        assert _needs(job) == ["verify"]
+        assert "needs.verify.outputs.mode == 'build'" in job["if"]
+    for name in ("ci", "mobile", "candidate"):
+        assert "permissions" not in jobs[name]
+    for name in ("image", "updater-image", "promote"):
+        job = jobs[name]
+        assert job["permissions"] == {"contents": "read", "packages": "write"}
+        assert "github.repository == 'qsbb/ling'" in job["if"]
+    for name in ("image", "updater-image"):
+        job = jobs[name]
+        assert "github.event_name != 'pull_request'" in job["if"]
+        builds = [s for s in job["steps"] if s.get("id") == "build"]
+        assert len(builds) == 1
+        assert builds[0]["with"]["tags"] == "${{ env.IMAGE }}:sha-${{ github.sha }}"
+        assert job["outputs"]["digest"] == "${{ steps.build.outputs.digest }}"
+        runs = "\n".join(step.get("run", "") for step in job["steps"])
+        assert "imagetools create" not in runs and "docker push" not in runs
+        assert 'imagetools inspect --raw "$IMAGE@$DIGEST"' in runs
+        assert 'docker pull "$ref"' in runs
+    collect = jobs["candidate"]
+    assert set(_needs(collect)) == {"verify", "ci", "mobile", "image", "updater-image"}
+    assert "!cancelled()" in collect["if"] and "needs.verify.result == 'success'" in collect["if"]
+    gate = next(s for s in collect["steps"] if s.get("id") == "collect")
+    assert gate["env"]["NEEDS"] == "${{ toJSON(needs) }}"
+    assert gate["run"] == "python3 scripts/release_candidate.py collect"
+    artifact = collect["steps"][-1]
+    assert artifact["if"] == "github.event_name == 'workflow_dispatch'"
+    assert artifact["with"]["path"] == "candidate.json"
+    assert artifact["with"]["if-no-files-found"] == "error"
+    assert (
+        artifact["with"]["name"] == "ling-candidate-${{ github.run_id }}-${{ github.run_attempt }}"
+    )
+    for name, predecessor in (("promote", "candidate"), ("release", "promote")):
+        job = jobs[name]
+        assert _needs(job) == [predecessor]
+        assert (
+            "github.event_name == 'push'" in job["if"] and "github.ref_type == 'tag'" in job["if"]
+        )
+        assert f"needs.{predecessor}.result == 'success'" in job["if"]
+        assert "!cancelled()" in job["if"]
+    assert jobs["promote"]["concurrency"]["group"] == "ling-stable-images"
+    publish = next(s for s in jobs["promote"]["steps"] if "API_DIGEST" in s.get("env", {}))
+    assert publish["run"] == "python3 -m scripts.promote_images"
+    for key in ("api", "updater"):
+        assert collect["outputs"][key] == "${{ steps.collect.outputs." + key + " }}"
+        assert jobs["promote"]["outputs"][key] == "${{ needs.candidate.outputs." + key + " }}"
+        assert publish["env"][key.upper() + "_DIGEST"] == jobs["promote"]["outputs"][key]
     assert jobs["release"]["permissions"] == {"contents": "write"}
-    assert jobs["ci"]["needs"] == "verify"
-    assert jobs["mobile"]["needs"] == "verify"
-    # 镜像失败不能让 Release 先成功：release 必须直接依赖两个镜像 job。
-    release_needs = _needs(jobs["release"])
-    assert "image" in release_needs
-    assert "updater-image" in release_needs
-    # 手动触发只验证流水线，不建 Release。
-    assert "github.event_name == 'push'" in text
-    # 发布要等**所有**门禁。用传递闭包而不是逐项列举：`release` 直接依赖
-    # `[ci, mobile, image, updater-image]`，而它们各自 `needs: verify`，所以
-    # verify 虽不在 release.needs 里也已被覆盖。这条断言的作用是让"以后再加一个
-    # 门禁却忘了接进发布链"必然变红——漏接一个就等于那个门禁形同虚设。
     gates = set(jobs) - {"release"}
     assert _needs_closure(jobs, "release") == gates, (
         f"release 的依赖闭包 {_needs_closure(jobs, 'release')} 没有覆盖全部门禁 {gates}"
@@ -353,6 +386,7 @@ def test_release_workflow_verifies_then_reuses_ci_then_publishes() -> None:
         step.get("run", "") for step in jobs["verify"]["steps"] if isinstance(step, dict)
     )
     assert "--tag" in run and '"$RELEASE_TAG"' in run
+    assert "refs/tags/$RELEASE_TAG^{commit}" in run and '= "$GITHUB_SHA"' in run
 
 
 # ---------------------------------------------------------------------------
@@ -361,7 +395,7 @@ def test_release_workflow_verifies_then_reuses_ci_then_publishes() -> None:
 
 
 def test_updater_image_job_is_a_gate_with_exact_permissions() -> None:
-    """更新器镜像是一个**门禁**：排在 image 之后、权限恰好两项、按 digest 记录。"""
+    """更新器镜像是一个**门禁**：与 API 并行、权限恰好两项、按 digest 记录。"""
     text = RELEASE_WORKFLOW.read_text(encoding="utf-8")
     data = _load_yaml(RELEASE_WORKFLOW)
     if data is None:
@@ -370,8 +404,7 @@ def test_updater_image_job_is_a_gate_with_exact_permissions() -> None:
     jobs = data["jobs"]
     assert "updater-image" in jobs
     job = jobs["updater-image"]
-    # 门禁顺序：verify → ci + mobile → image → updater-image。
-    assert sorted(_needs(job)) == ["ci", "image", "mobile", "verify"]
+    assert _needs(job) == ["verify"]
     # 权限**恰好**"读源码 + 推 GHCR"：没有 contents: write（不建 Release），
     # 也没有 id-token（不用原生构建证明）。
     assert job["permissions"] == {"contents": "read", "packages": "write"}
@@ -391,9 +424,6 @@ def test_updater_image_job_is_a_gate_with_exact_permissions() -> None:
     run = "\n".join(step.get("run", "") for step in job["steps"] if isinstance(step, dict))
     assert "$GITHUB_STEP_SUMMARY" in run
     assert "index digest" in run
-    # tag 规则：sha-<commit> 必推、vX.Y.Z 只在 tag 事件，**不**推 latest。
-    assert "$IMAGE:sha-$GITHUB_SHA" in run
-    assert "$IMAGE:$release_tag" in run
     assert ":latest" not in run
 
 
@@ -402,17 +432,17 @@ def test_release_body_carries_both_digests_and_says_they_are_not_trusted() -> No
     text = RELEASE_WORKFLOW.read_text(encoding="utf-8")
     data = _load_yaml(RELEASE_WORKFLOW)
     if data is None:
-        assert "needs.updater-image.outputs.digest" in text
-        assert "needs.image.outputs.digest" in text
+        assert "needs.promote.outputs.updater" in text
+        assert "needs.promote.outputs.api" in text
         return
     jobs = data["jobs"]
     release = jobs["release"]
-    assert "updater-image" in _needs(release)
+    assert _needs(release) == ["promote"]
     steps = release["steps"]
     assert len(steps) == 1
     env = steps[0]["env"]
-    assert env["API_DIGEST"] == "${{ needs.image.outputs.digest }}"
-    assert env["UPDATER_DIGEST"] == "${{ needs.updater-image.outputs.digest }}"
+    assert env["API_DIGEST"] == "${{ needs.promote.outputs.api }}"
+    assert env["UPDATER_DIGEST"] == "${{ needs.promote.outputs.updater }}"
     run = steps[0]["run"]
     assert "$API_DIGEST" in run
     assert "$UPDATER_DIGEST" in run
@@ -534,9 +564,9 @@ def test_updater_image_python_is_the_ci_covered_version() -> None:
         "先用 CI 覆盖这个版本，再改基镜像"
     )
     # 构建期版本闸门（不是"能 import"的烟测）：越界就让构建失败。
-    assert re.search(
-        r"\(3, ?12\) ?<= ?sys\.version_info\[:2\] ?<= ?\(3, ?13\)", code
-    ), "Dockerfile 缺少构建期 Python 版本区间断言 (3,12) <= sys.version_info[:2] <= (3,13)"
+    assert re.search(r"\(3, ?12\) ?<= ?sys\.version_info\[:2\] ?<= ?\(3, ?13\)", code), (
+        "Dockerfile 缺少构建期 Python 版本区间断言 (3,12) <= sys.version_info[:2] <= (3,13)"
+    )
     # 镜像里只能有一个解释器：alpine 的 `apk add python3`（3.14）会落在 /usr/bin，
     # 而 PATH 里 /usr/local 优先——只看版本号仍会绿，所以显式禁止它。
     assert "test ! -e /usr/bin/python3" in code, "没有禁止第二个（未被 CI 覆盖的）Python"
@@ -661,3 +691,40 @@ def test_find_stale_version_literals_contract_on_repository() -> None:
     hits, skipped = check_release.find_stale_version_literals(REPO_ROOT, version)
     assert hits == []
     assert skipped == []
+
+
+@pytest.mark.parametrize("moved", [False, True])
+def test_remote_tag_checked_immediately_before_creating_release(tmp_path, moved):
+    workflow = _load_yaml(RELEASE_WORKFLOW)
+    if workflow is None:
+        pytest.skip("工作流测试需要 PyYAML")
+    run = workflow["jobs"]["release"]["steps"][0]["run"]
+    sha = "a" * 40
+    # 用 shell 函数代替 gh，整个步骤只能写临时目录。
+    stub = r"""
+gh() {
+  case "$1 $2" in
+    "api --method") echo "release notes";;
+    "api repos/qsbb/ling/commits/refs/tags/v1.2.3") echo "$REMOTE";;
+    "release create") touch invoked;;
+    *) return 2;;
+  esac
+}
+"""
+    result = subprocess.run(
+        ["bash", "-c", stub + run],
+        cwd=tmp_path,
+        env={
+            "PATH": "/usr/bin:/bin",
+            "TMPDIR": str(tmp_path),
+            "GH_REPO": "qsbb/ling",
+            "RELEASE_TAG": "v1.2.3",
+            "API_DIGEST": "sha256:" + "a" * 64,
+            "UPDATER_DIGEST": "sha256:" + "b" * 64,
+            "GITHUB_SHA": sha,
+            "REMOTE": "b" * 40 if moved else sha,
+        },
+        capture_output=True,
+    )
+    assert (result.returncode == 0) is not moved, result.stderr
+    assert (tmp_path / "invoked").exists() is not moved

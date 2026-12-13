@@ -197,7 +197,7 @@ def ready(row, now):
 
 
 async def reread(session, settings, row, search):
-    """Only present a saved search or file as current after checking its real owner again."""
+    """Only present saved observations after checking their original authority again."""
     proof = row.checkpoint.get("device_readback")
     if proof:
         from ling.infra.models import DesktopDeviceRow
@@ -211,6 +211,11 @@ async def reread(session, settings, row, search):
         return True
     if not isinstance(obs, dict):
         return False
+    if "operation_id" in obs:
+        from ling.kernel.channel_actions import activity_receipt
+
+        current = await activity_receipt(session, settings, row, obs)
+        return current is not None and current == obs
     if obs.get("tool") == "search" and isinstance(obs.get("query"), str):
         return await search(session, obs["query"]) == obs
     if obs.get("tool") == "workshop" and row.visibility == "actor_private":

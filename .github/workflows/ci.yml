@@ -9,7 +9,7 @@ on:
 
 jobs:
   test:
-    name: test (py${{ matrix.python-version }})
+    name: test (py${{ matrix.python-version }}, ${{ matrix.shard }})
     runs-on: ubuntu-latest
     # pyproject 的 `requires-python = ">=3.12"` 是**下限**，所以下限本身必须真跑一次：
     # 只在 3.13 上绿，等于没验证 3.12 用户装得上、跑得动。
@@ -18,6 +18,9 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ["3.12", "3.13"]
+        # 每组独立 runner 和 PostgreSQL。串行门禁分摊到三台机器，
+        # 同机完成门禁后再启动 xdist，失败时可只重跑对应的矩阵任务。
+        shard: [1, 2, 3]
     # 集成测试要真实 PostgreSQL（测试不拿 sqlite 冒充），所以起一个服务容器。
     # 少了这段，CI 一推就红，比没有 CI 更糟。
     services:
@@ -50,10 +53,12 @@ jobs:
           # scripts/dev_env.sh is sourced by zsh in a regression test.
           sudo apt-get install -y --no-install-recommends ffmpeg zsh
           python -m pip install -U pip build
-          pip install -e ".[dev,speech-codecs]"
+          # 工作流测试要能解析 YAML，不能因缺少可选依赖而跳过。
+          pip install -e ".[dev,speech-codecs]" "PyYAML>=6,<7"
           ffmpeg -version
           python -c "import pysilk"
       - name: 静态检查
+        if: matrix.shard == 1
         run: |
           # 用 `ruff check .` 而不是列目录：原来列的是 `src tests connectors deploy/update`，
           # 已经漏掉 migrations/（46 个迁移脚本 + env.py，只在部署时跑）和 scripts/
@@ -104,6 +109,7 @@ jobs:
           PY
 
       - name: 校验可信发布目录（catalog.py validate）
+        if: matrix.shard == 1
         # 独立具名 step，不埋进 `静态检查` 的多行 run 里：发布目录是"网页更新
         # 按钮能指向哪个目标"的唯一信任锚（deploy/releases.json），它坏掉时
         # 必须在 job 列表上一眼看到是哪条门禁红，而不是从一堆 ruff/mypy 输出里找。
@@ -111,6 +117,7 @@ jobs:
         # 通过 `uses: ./.github/workflows/ci.yml` 复用本 job，打 tag 发版时同样会跑。
         run: python deploy/release/catalog.py validate
       - name: 迁移链 + alembic check
+        if: matrix.shard == 2
         # 迁移需要 PostgreSQL，结构漂移不再允许 xfail。单独运行此门禁，
         # 让迁移失败与业务测试失败在 job 列表里可区分。
         run: |
@@ -119,24 +126,48 @@ jobs:
           socket.create_connection(("127.0.0.1", 55432), timeout=5).close()
           print("postgres 55432 可连")
           PY
-          pytest tests/integration/test_migrations.py -q
+          pytest tests/integration/test_migrations.py --durations=10
       - name: 登录与事件循环测试
+        if: matrix.shard == 2
         # 计时断言单独运行，避免并行进程争用 CPU 干扰事件循环测量。
-        run: pytest tests/integration/test_login_hardening.py -q
+        run: pytest tests/integration/test_login_hardening.py --durations=10
         env:
           LING_TEST_MODE: "1"
       - name: 媒体排队延迟测试
+        if: matrix.shard == 2
         # 200ms 墙钟门槛需要独占测试机的执行时段，避免并行回归抢占 CPU。
         run: >-
-          pytest -q
+          pytest --durations=10
           tests/integration/test_media_read_execution.py::test_conversation_is_not_slowed_by_a_queued_job
           tests/integration/test_media_read_execution.py::test_registration_returns_fast_while_video_is_held
         env:
           LING_TEST_MODE: "1"
       - name: 多实例真实投递与来源验收
+        if: matrix.shard == 3
         # PostgreSQL advisory lock 按数据库隔离，不随 schema 隔离。
         # 这组夹具重复使用 alpha/bravo 的真实锁键；在全量并行之外完整执行。
-        run: pytest -q tests/integration/test_connector_runtime_multi_acceptance.py
+        run: pytest --durations=10 tests/integration/test_connector_runtime_multi_acceptance.py
+        env:
+          LING_TEST_MODE: "1"
+      - name: 仪表盘首屏延迟验收
+        if: matrix.shard == 1
+        # 这两条用真实请求且断言固定的 2 秒首屏上限。
+        # 在独立时段执行，不放宽阈值或改生产配置。
+        run: >-
+          pytest --durations=10 -n 0
+          tests/integration/test_dashboard_first_paint.py::test_dashboard_core_returns_while_diagnostics_are_still_waiting
+          tests/integration/test_dashboard_first_paint.py::test_one_timed_out_day_read_does_not_hold_the_phone_or_other_cards
+        env:
+          LING_TEST_MODE: "1"
+      - name: 对话记忆与主动投递时序验收
+        if: matrix.shard == 1
+        # 这些用例依赖生产召回期限和默认实例投递，分段发送期间需避开其他测试重配同一实例。
+        # 与全量并行任务错开，但不放宽生产期限、不跳过原断言。
+        run: >-
+          pytest --durations=10 -n 0
+          tests/integration/test_memory_policy.py::test_bad_published_payload_falls_back_to_defaults
+          tests/integration/test_independent_activity.py::test_delivery_completion_keeps_actual_result_and_uses_default_bot_route
+          tests/integration/test_independent_onebot.py::test_group_handoff_checks_bot_and_expiration_but_accepts_namespace
         env:
           LING_TEST_MODE: "1"
       - name: 测试
@@ -145,11 +176,18 @@ jobs:
         # 不用 `-n logical`：那个按超线程数开，对 I/O 密集的用例收益不大，
         # 反而更容易把 PostgreSQL 连接数顶上去。
         run: >-
-          pytest tests -q -n auto
+          python -m pytest tests -n auto --durations=30
+          -p scripts.ci_shards --ci-shard=${{ matrix.shard }}
+          --ignore=tests/integration/test_migrations.py
           --ignore=tests/integration/test_login_hardening.py
           --ignore=tests/integration/test_connector_runtime_multi_acceptance.py
           --deselect=tests/integration/test_media_read_execution.py::test_conversation_is_not_slowed_by_a_queued_job
           --deselect=tests/integration/test_media_read_execution.py::test_registration_returns_fast_while_video_is_held
+          --deselect=tests/integration/test_dashboard_first_paint.py::test_dashboard_core_returns_while_diagnostics_are_still_waiting
+          --deselect=tests/integration/test_dashboard_first_paint.py::test_one_timed_out_day_read_does_not_hold_the_phone_or_other_cards
+          --deselect=tests/integration/test_memory_policy.py::test_bad_published_payload_falls_back_to_defaults
+          --deselect=tests/integration/test_independent_activity.py::test_delivery_completion_keeps_actual_result_and_uses_default_bot_route
+          --deselect=tests/integration/test_independent_onebot.py::test_group_handoff_checks_bot_and_expiration_but_accepts_namespace
         env:
           LING_TEST_MODE: "1"
 
@@ -169,7 +207,7 @@ jobs:
           cache: pnpm
           cache-dependency-path: clients/web-console/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
-      - run: pnpm typecheck
       - run: pnpm exec playwright install --with-deps chromium
       - run: pnpm test
+      # build 已依次执行 tsc --noEmit 和 vite build。
       - run: pnpm build

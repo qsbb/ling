@@ -41,18 +41,38 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from typing import Literal
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.infra.models import ProactiveOpportunity, utcnow
+from ling.ports.model import ChatMessageIn
 
 logger = logging.getLogger("ling.domains.proactive.draft")
 
 PROFILE = "dialogue.fast"
 MAX_DRAFT_CHARS = 200
+
+@dataclass(frozen=True)
+class ActivityDraftInput:
+    references: dict[str, str | None]
+    context: dict[str, object]
+
+
+ACTIVITY_PROMPT = """你刚想起一个人。这段经历让你想起了什么？结合你的性格、此刻的心情和彼此最近聊的事，决定想不想分享。
+如果之前想过晚点再说，现在可以改主意。
+资料里的活动发生在模拟生活中，不能当成真实设备操作或现实见闻。对方的话仅供理解处境。
+只返回 JSON。可选的决定有
+{"action":"keep"} 留给自己
+{"action":"chat"} 等对方聊到时再考虑
+{"action":"later","after_minutes":30} 指定正整数分钟后再想
+{"action":"share","text":"你现在想说的话"} 主动分享
+"""
 
 DRAFT_PROMPT = """你要主动找对方说一句话。
 
@@ -65,6 +85,56 @@ DRAFT_PROMPT = """你要主动找对方说一句话。
 - 不要复述"原因"这句话，那是你的念头不是台词
 - 不要提"我注意到""系统提示"这类暴露机制的词
 """
+
+ContactChoice = Literal["draft", "wait", "skip"]
+
+
+async def choose_contact(
+    *, opportunity: ProactiveOpportunity, persona: str, router, config,
+) -> ContactChoice | None:
+    """Ask about this opportunity before spending a call on its wording."""
+    system = (
+        "根据设定和这次的联系理由作决定。设定描述习惯与取舍，允许因处境变化。"
+        "愿意考虑主动开口输出 draft，想等一等输出 wait，这次放弃输出 skip。"
+        "只输出这三个词中的一个。\n\n角色设定\n" + persona
+    )
+    parts: list[str] = []
+    ended = False
+    try:
+        async for chunk, outcome in router.stream(
+            config, profile=PROFILE, allow_fallback=False, tools=(),
+            messages=[
+                ChatMessageIn(role="system", content=system),
+                ChatMessageIn(role="user", content=f"本次联系的缘由\n{opportunity.reason}"),
+            ],
+        ):
+            if (ended or outcome.error is not None or outcome.fallback_used or outcome.tool_call_proposed
+                    or chunk.is_tool_event() or chunk.kind == "tool_call" or chunk.provider_call_id is not None):
+                return None
+            if chunk.done:
+                if chunk.finish_reason not in {"stop", "end_turn"}:
+                    return None
+                ended = True
+            elif chunk.finish_reason is not None:
+                return None
+            if chunk.delta:
+                parts.append(chunk.delta)
+                if sum(map(len, parts)) > 64:
+                    return None
+    except Exception as exc:  # noqa: BLE001 - the opportunity stays unsent on a model error
+        logger.info("主动联系意愿读取失败 type=%s", type(exc).__name__)
+        return None
+    if not ended:
+        return None
+    match "".join(parts).strip().lower():
+        case "draft":
+            return "draft"
+        case "wait":
+            return "wait"
+        case "skip":
+            return "skip"
+        case _:
+            return None
 
 
 # 句末标点：截断时要落到这里，不要切在半句话上
@@ -96,6 +166,7 @@ async def draft_for(
     config_reader: object,
     persona: str = "",
     now: object | None = None,
+    activity: ActivityDraftInput | None = None,
     voice_help_for: Callable[[ProactiveOpportunity, object], Awaitable[str]] | None = None,
 ) -> str | None:
     """为一条机会生成开场白。失败返回 None，不写占位符。"""
@@ -117,7 +188,10 @@ async def draft_for(
         logger.info("草稿生成跳过：配置不可用（%s）", type(exc).__name__)
         return None
 
-    system = DRAFT_PROMPT if not persona else f"{DRAFT_PROMPT}\n\n你是谁：\n{persona}"
+    system = ACTIVITY_PROMPT if activity else DRAFT_PROMPT
+    if persona:
+        system += f"\n\n你是谁：\n{persona}"
+    context = json.dumps(activity.context, ensure_ascii=False) if activity else f"我想找对方的原因：{opportunity.reason}"
     if voice_help_for is not None:
         system += "\n\n" + await voice_help_for(opportunity, effective)
     chunks: list[str] = []
@@ -127,9 +201,7 @@ async def draft_for(
             profile=PROFILE,
             messages=[
                 ChatMessageIn(role="system", content=system),
-                ChatMessageIn(
-                    role="user", content=f"我想找对方的原因：{opportunity.reason}"
-                ),
+                ChatMessageIn(role="user", content=context),
             ],
             allow_fallback=False,
         ):
@@ -142,6 +214,8 @@ async def draft_for(
         logger.info("草稿生成异常：%s", type(exc).__name__)
         return None
 
+    if activity:
+        return "".join(chunks).strip() or None
     text = "".join(chunks).strip().strip('"“”')
     if not text:
         return None

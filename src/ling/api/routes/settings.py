@@ -30,6 +30,7 @@ from ling.contracts.v1 import (
 from ling.infra.models import DEFAULT_INSTANCE_ID, utcnow
 from ling.ports.config import (
     MAX_INJECTED_MEMORIES,
+    PROFILE_FOLLOWS,
     BindingMode,
     EffectiveConfig,
     ProfileBinding,
@@ -71,6 +72,8 @@ router = APIRouter(tags=["settings"])
 _OFFERABLE_PROFILES: tuple[str, ...] = (
     "dialogue.fast",
     "dialogue.group",
+    "life.plan",
+    "life.action",
     "perception.vision",
     # 看视频：职责名与「视频」槽位先落地，用户要求能在设置页挑"看视频的模型"。
     # **注意：媒体描述链路目前没有给它自动路由**（用户要求"她想主动想看才读"，
@@ -127,7 +130,7 @@ class ProfileIn(BaseModel):
     fallback_provider_id: str | None = None
     fallback_model_id: str | None = None
     enabled: bool = True
-    # ``explicit``（默认）/ ``slot``。**默认必须是 explicit**：旧客户端不带
+    # ``unbound`` 只在请求中表示清除可选绑定。**默认必须是 explicit**：旧客户端不带
     # 这个键，而它们的每一条都是显式选择，按 slot 读会把现有部署全作废。
     mode: str = BindingMode.explicit.value
 
@@ -304,6 +307,7 @@ def _resolution_view(resolved: ResolvedProfile) -> dict[str, object]:
     return {
         "profile": resolved.profile,
         "slot": resolved.slot,
+        **({"follows": PROFILE_FOLLOWS[resolved.profile]} if resolved.profile in PROFILE_FOLLOWS else {}),
         "source": resolved.source.value,
         "effective": _effective_view(resolved),
         "requested": requested,
@@ -314,7 +318,7 @@ def _resolution_view(resolved: ResolvedProfile) -> dict[str, object]:
 
 
 def _slot_views(config: EffectiveConfig) -> list[dict[str, object]]:
-    """四个默认槽位 + 各自「谁在跟着我」。
+    """默认槽位 + 各自「谁在跟着我」。
 
     ``roles`` 让界面能直接写出"3 个职责跟着它"，不必再去翻映射表——
     映射表在服务端（`ports/model.py::PROFILE_SLOTS`），前端拿一份手抄的
@@ -388,18 +392,21 @@ async def get_taxonomy(auth: CurrentAuth) -> dict:
     }
 
 
+def _memory_sources(config: EffectiveConfig) -> dict[str, str | None]:
+    """解除绑定后可能改走环境变量，草稿和发布态都展示实际来源。"""
+    from ling.domains.memory.providers import embedding_source, rerank_source
+
+    return {
+        "memory.embed": embedding_source(config),
+        "memory.rerank": rerank_source(config),
+    }
+
+
 @router.get("/settings/config")
 async def get_config(auth: CurrentAuth, config: ConfigDep) -> dict:
     effective = await config.effective()
     revisions = await config.list_revisions(limit=30)
-    # 嵌入/重排的能力现在有两种来源：网页绑定或环境变量。**前端必须能区分**——
-    # 只看"有没有绑定"会把 env 部署报成"语义检索不可用"，用户会去乱配一通。
-    from ling.domains.memory.providers import embedding_source, rerank_source
-
-    memory_sources = {
-        "memory.embed": embedding_source(effective),
-        "memory.rerank": rerank_source(effective),
-    }
+    memory_sources = _memory_sources(effective)
     providers = []
     for p in effective.providers.values():
         status = await config.secret_status(p.provider_id)
@@ -495,7 +502,7 @@ async def get_config(auth: CurrentAuth, config: ConfigDep) -> dict:
             }
             for b in effective.profiles.values()
         ],
-        # 四个默认槽位（快速 / 创作 / 识图 / 日常）。
+        # 默认槽位（快速 / 创作 / 识图 / 视频 / 日常）。
         "slots": _slot_views(effective),
         # **每个职责最后会跑哪个模型**——服务端算，前端只显示。
         # 这一份同时是 `POST /settings/resolve` 的返回形状，两边共用一个拼装函数。
@@ -1707,6 +1714,7 @@ async def resolve_draft(
         "schema_version": "v1",
         "slots": _slot_views(view),
         "profile_resolutions": _resolution_views(view),
+        "memory_sources": _memory_sources(view),
     }
 
 
@@ -1724,8 +1732,8 @@ async def quick_config_preview(
     ``memory.embed`` / ``memory.rerank`` 不参与：它们没有槽位（嵌入与重排
     是另一套协议），指过去只会把它们指成不可用。
 
-    返回的 ``profiles`` 是**点确认后应当写入的那份草稿**，前端照发即可，
-    不要在浏览器里再拼一次。
+    返回的 ``profiles`` 是按职责合并的增量。生活职责仅预览上游变化，
+    各自的跟随、单独指定和停用状态都保留。
     """
     before = await config.resolve_preview(
         providers=[p.model_dump(exclude_unset=True) for p in body.providers]
@@ -1754,19 +1762,29 @@ async def quick_config_preview(
                 "mode": BindingMode.slot.value,
             }
         )
-    after = await config.resolve_preview(
-        providers=[p.model_dump(exclude_unset=True) for p in body.providers]
-        if body.providers
-        else None,
-        profiles=next_profiles,
-        slots=[s.model_dump() for s in body.slots] if body.slots else None,
-        test_mode=body.test_mode,
-    )
+    # 同一份草稿上模拟合并，保留尚未保存的非槽位绑定。
+    bindings = before.profiles.copy()
+    for item in next_profiles:
+        name = str(item["profile"])
+        bindings[name] = ProfileBinding(
+            profile=name, provider_id="", model_id="", enabled=bool(item["enabled"]),
+            mode=BindingMode.slot,
+        )
+    after = replace(before, profiles=bindings)
+    inherited_changes = []
+    for name, parent in PROFILE_FOLLOWS.items():
+        old = _effective_view(before.resolve_profile(name))
+        new = _effective_view(after.resolve_profile(name))
+        if old != new:
+            inherited_changes.append(
+                {"profile": name, "follows": parent, "before": old, "after": new}
+            )
     rows = _quick_config_rows(before, after)
     return {
         "schema_version": "v1",
         "rows": rows,
         "profiles": next_profiles,
+        "inherited_changes": inherited_changes,
         "summary": {
             "total": len(rows),
             "overrides": sum(1 for row in rows if row["change_kind"] == "override"),
@@ -2183,12 +2201,13 @@ async def provider_usage(
     """
     store = getattr(request.app.state, "quota", None)
     if store is None:
-        return {"day": None, "usage": {}}
+        return {"day": None, "usage": {}, "profile_usage": None}
     effective = await config.effective()
-    snapshot = await store.snapshot(list(effective.providers))
+    snapshot, profile_usage = await store.usage_today(list(effective.providers))
     return {
         "day": store.today().isoformat(),
         "usage": snapshot,
+        "profile_usage": profile_usage,
         "limits": {
             pid: cfg.daily_limit_effective() for pid, cfg in effective.providers.items()
         },

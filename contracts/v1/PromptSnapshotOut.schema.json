@@ -423,6 +423,19 @@
       "title": "Token Total",
       "type": "integer"
     },
+    "tool_evidence": {
+      "anyOf": [
+        {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Tool Evidence"
+    },
     "tool_transcript": {
       "items": {
         "$ref": "#/$defs/PromptToolResult"

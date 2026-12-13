@@ -1,39 +1,30 @@
 name: release
 
-# 两个入口：
-#   1) 稳定版 tag 推送 vX.Y.Z（预发布/构建后缀一律不触发）；
-#   2) 手动 workflow_dispatch（正式发版前验证流水线：**只**推 sha-<commit> 镜像，
-#      不打 vX.Y.Z / latest，也不创建 Release）。
-#
-# 门禁顺序（后一个必须等前一个，任一门禁失败都不会走到后面的发布动作）：
-#   verify → ci + mobile → image → updater-image → release
-#
-# 发布前必须同时满足：
-#   1) tag == pyproject.toml version == src/ling/__init__.py __version__
-#      == clients/web-console/package.json version；
-#   2) tag 指向的提交是 main 的祖先（fetch-depth: 0）；
-#   3) 复用 ci.yml / mobile.yml 的全部检查并且全部通过；
-#   4) api 镜像（ling-api）与更新器镜像（ling-updater）都构建并推送成功，
-#      两个 index digest 都已写进各自 job 的 summary。
-# 之后才 gh release create。源码 tag/commit 就是更新源：这里不上传任何可执行
-# 资产，也没有 descriptor/HMAC。可编辑的 Release 正文**不是**摘要的可信来源：
-# 宿主部署只认 image / updater-image job summary 里的 index digest
-# （ghcr.io/qsbb/ling-api@sha256:... 与 ghcr.io/qsbb/ling-updater@sha256:...）。
-# Release 正文里附的两个 digest 只方便复制；正文可编辑，不作数。
+# 手动预演和正式 tag 都先校验版本，正式 tag 还须指向 main 历史中的同一提交。
+# 没有可信预演时，CI、移动端和两个双架构候选镜像并行。只有通过全部检查后，
+# promote 才能按已验证的 index digest 发布稳定标签。手动预演只产出候选和凭据。
+
 on:
   push:
     tags:
       - "v[0-9]+.[0-9]+.[0-9]+"
   workflow_dispatch:
 
-# 默认最小权限；只有 release job 需要写 contents，image job 单独持 packages: write。
+# 默认最小权限；只有 release job 需要写 contents，镜像构建和晋级任务持有 packages: write。
 permissions:
   contents: read
 
 jobs:
   verify:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     outputs:
+      mode: ${{ steps.plan.outputs.mode }}
+      source: ${{ steps.plan.outputs.source }}
+      api: ${{ steps.plan.outputs.api }}
+      updater: ${{ steps.plan.outputs.updater }}
       # 版本号在这里解析一次，image job 用它写 OCI 标注（不在两处各算一遍，
       # 免得标注和 Release tag 对不上）。
       version: ${{ steps.version.outputs.value }}
@@ -68,26 +59,37 @@ jobs:
             python scripts/check_release.py --tag "v$VERSION"
           else
             python scripts/check_release.py --tag "$RELEASE_TAG" --check-ancestor --main-ref origin/main
+            test "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" = "$GITHUB_SHA"
+            test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           fi
+      - name: 查找同一提交的已验证预演
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.value }}
+        run: python scripts/release_candidate.py plan
 
   ci:
     needs: verify
+    if: needs.verify.outputs.mode == 'build'
     # 直接复用日常 CI（push/pull_request 也还照旧触发）。
     uses: ./.github/workflows/ci.yml
 
   mobile:
     needs: verify
+    if: needs.verify.outputs.mode == 'build'
     # 移动端有自己的一套工具链（Flutter），日常按 paths 触发；发版时显式跑一次，
     # 免得"release 只保证 Python/Web 能跑，App 编译不过也照样发"。
     uses: ./.github/workflows/mobile.yml
 
   image:
-    needs: [verify, ci, mobile]
+    needs: verify
     # PR/fork 不构建、不推送镜像：本 job 持有 packages: write，而来自 fork 的
     # 代码不得接触这个 token。release.yml 本身没有 pull_request 触发，这里再
     # 显式挡一次（也挡住 fork 上的 tag 推送 / 手动触发）。
     if: >-
-      github.event_name != 'pull_request' && github.repository == 'qsbb/ling'
+      github.event_name != 'pull_request' && github.repository == 'qsbb/ling' &&
+      needs.verify.outputs.mode == 'build'
     runs-on: ubuntu-latest
     # **恰好**这两项：读源码 + 推 GHCR。没有 contents: write（本 job 不建
     # Release），也没有 id-token / attestations（本次不用 GitHub 原生构建证明；
@@ -108,35 +110,6 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
         with:
           fetch-depth: 1
-      - name: 计算镜像 tag
-        id: meta
-        run: |
-          set -euo pipefail
-          if ! printf '%s' "$GITHUB_SHA" | grep -Eq '^[0-9a-f]{40}$'; then
-            echo "::error::GITHUB_SHA 不是完整 40 位提交号：'$GITHUB_SHA'"
-            exit 1
-          fi
-          release_tag=""
-          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
-            # 发布 tag 推送才额外推 vX.Y.Z 与 latest。tag 名已在 verify job 里
-            # 校验过（稳定版且等于三处版本号）；这里只再挡一次格式，防止把
-            # 分支名之类的东西当 tag 推上去。
-            case "$GITHUB_REF_NAME" in
-              v[0-9]*.[0-9]*.[0-9]*) release_tag="$GITHUB_REF_NAME" ;;
-              *) echo "::error::不是稳定版 tag：'$GITHUB_REF_NAME'"; exit 1 ;;
-            esac
-          fi
-          {
-            echo 'tags<<TAGS'
-            # sha-<完整提交> 永远推：它是可追溯的不可变标签。
-            echo "$IMAGE:sha-$GITHUB_SHA"
-            if [ -n "$release_tag" ]; then
-              echo "$IMAGE:$release_tag"
-              # latest 只是方便人看；宿主部署必须用 index digest（设计 §3/§4）。
-              echo "$IMAGE:latest"
-            fi
-            echo 'TAGS'
-          } >> "$GITHUB_OUTPUT"
       - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130  # v3
         with:
           # runtime 阶段要在 arm64 上 pip install（asyncpg 等是二进制 wheel），
@@ -156,7 +129,7 @@ jobs:
           file: deploy/Dockerfile.api
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          tags: ${{ env.IMAGE }}:sha-${{ github.sha }}
           # 构建身份：三处标注与镜像内 LING_COMMIT 都从同一组 ARG 取值，
           # 见 deploy/Dockerfile.api 的 runtime 阶段。
           build-args: |
@@ -172,7 +145,7 @@ jobs:
       - name: 记录 index digest 并交叉校验
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
-          TAGS: ${{ steps.meta.outputs.tags }}
+          TAGS: ${{ env.IMAGE }}:sha-${{ github.sha }}
           VERSION: ${{ needs.verify.outputs.version }}
         run: |
           set -euo pipefail
@@ -180,31 +153,13 @@ jobs:
             echo "::error::buildx 没有返回合法的 index digest：'$DIGEST'"
             exit 1
           fi
-          # 独立核算：registry 里 index 的**原始字节** sha256 必须等于 buildx
-          # 报告的 digest。两者不一致说明我们记录错了摘要（或推的不是这个 ref）。
-          # imagetools 自身不可用时不阻断（那是工具问题），但不静默当成通过。
-          cross='（imagetools 交叉校验不可用，仅记录 buildx 报告的 digest）'
-          platforms='（未校验）'
-          if docker buildx imagetools inspect --raw "$IMAGE:sha-$GITHUB_SHA" > /tmp/index.json 2>/tmp/imagetools.err; then
-            computed="sha256:$(sha256sum /tmp/index.json | cut -d' ' -f1)"
-            if [ "$computed" != "$DIGEST" ]; then
-              echo "::error::index digest 不一致：buildx=$DIGEST 原始字节=$computed"
-              exit 1
-            fi
-            cross="原始 index 字节 sha256 = \`$computed\`（与 buildx 报告一致）"
-            # index 必须是 amd64 + arm64 两平台：少了哪个，多架构 tag 就名不副实，
-            # 那种机器拉下来会直接失败（或悄悄跑到别的架构层）。
-            platforms="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(",".join(sorted(str((m.get("platform") or {}).get("architecture", "?")) for m in (d.get("manifests") or []))))' /tmp/index.json)"
-            case "$platforms" in
-              amd64,arm64) ;;
-              *)
-                echo "::error::index 的平台不是 amd64 + arm64：'$platforms'"
-                exit 1
-                ;;
-            esac
-          else
-            echo "::warning::imagetools 交叉校验不可用：$(head -n 2 /tmp/imagetools.err | tr '\n' ' ')"
-          fi
+          # 并行运行可能重写 sha- 标签。始终按本次返回的摘要读取原始清单。
+          docker buildx imagetools inspect --raw "$IMAGE@$DIGEST" > /tmp/index.json
+          computed="sha256:$(sha256sum /tmp/index.json | cut -d' ' -f1)"
+          test "$computed" = "$DIGEST"
+          platforms="$(python3 -c 'import json; print(",".join(sorted(m["platform"]["os"]+"/"+m["platform"]["architecture"] for m in json.load(open("/tmp/index.json"))["manifests"])))')"
+          test "$platforms" = "linux/amd64,linux/arm64"
+          cross="清单已按摘要核对"
           {
             echo "## 镜像 ${IMAGE}"
             echo ""
@@ -289,12 +244,12 @@ jobs:
         run: docker logout ghcr.io || true
 
   updater-image:
-    needs: [verify, ci, mobile, image]
+    needs: verify
     # 与 image job 同一条理由：本 job 也持有 packages: write，来自 fork 的代码
     # 不得接触这个 token（release.yml 没有 pull_request 触发，这里再挡一次）。
-    # 排在 image 之后是门禁顺序：api 镜像都发不出去时没必要再花 arm64 的构建时间。
     if: >-
-      github.event_name != 'pull_request' && github.repository == 'qsbb/ling'
+      github.event_name != 'pull_request' && github.repository == 'qsbb/ling' &&
+      needs.verify.outputs.mode == 'build'
     runs-on: ubuntu-latest
     # 与 image job **完全一致**：恰好读源码 + 推 GHCR。没有 contents: write
     # （不建 Release），也没有 id-token / attestations。
@@ -312,35 +267,6 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
         with:
           fetch-depth: 1
-      - name: 计算更新器镜像 tag
-        id: meta
-        run: |
-          set -euo pipefail
-          if ! printf '%s' "$GITHUB_SHA" | grep -Eq '^[0-9a-f]{40}$'; then
-            echo "::error::GITHUB_SHA 不是完整 40 位提交号：'$GITHUB_SHA'"
-            exit 1
-          fi
-          release_tag=""
-          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
-            # tag 名已在 verify job 校验过（稳定版且等于三处版本号）；这里只再挡
-            # 一次格式，防止把分支名之类的东西当 tag 推上去。
-            case "$GITHUB_REF_NAME" in
-              v[0-9]*.[0-9]*.[0-9]*) release_tag="$GITHUB_REF_NAME" ;;
-              *) echo "::error::不是稳定版 tag：'$GITHUB_REF_NAME'"; exit 1 ;;
-            esac
-          fi
-          {
-            echo 'tags<<TAGS'
-            # sha-<完整提交> 永远推：可追溯的不可变标签。
-            echo "$IMAGE:sha-$GITHUB_SHA"
-            if [ -n "$release_tag" ]; then
-              echo "$IMAGE:$release_tag"
-            fi
-            # **刻意不推 latest**：更新器按 index digest 固定部署（compose.yaml 里
-            # 的 LING_UPDATER_IMAGE 就是 digest 插值），一个会动的 latest 只会
-            # 增加"被误用成部署目标"的面。api 镜像的 latest 是给人看的，这里不需要。
-            echo 'TAGS'
-          } >> "$GITHUB_OUTPUT"
       - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130  # v3
         with:
           # arm64 上要跑 `apk add`（python3/bash/coreutils），必须 QEMU 模拟。
@@ -359,7 +285,7 @@ jobs:
           file: deploy/updater/Dockerfile
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          tags: ${{ env.IMAGE }}:sha-${{ github.sha }}
           # 构建身份写进 OCI 标注；下面的"内容冒烟检查"会拉回来逐项核对。
           build-args: |
             LING_COMMIT=${{ github.sha }}
@@ -376,7 +302,7 @@ jobs:
       - name: 记录 index digest 并交叉校验
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
-          TAGS: ${{ steps.meta.outputs.tags }}
+          TAGS: ${{ env.IMAGE }}:sha-${{ github.sha }}
           VERSION: ${{ needs.verify.outputs.version }}
         run: |
           set -euo pipefail
@@ -384,28 +310,13 @@ jobs:
             echo "::error::buildx 没有返回合法的 index digest：'$DIGEST'"
             exit 1
           fi
-          # 与 image job 同一套独立核算：registry 里 index 的**原始字节** sha256
-          # 必须等于 buildx 报告的 digest；平台必须恰为 amd64 + arm64。
-          cross='（imagetools 交叉校验不可用，仅记录 buildx 报告的 digest）'
-          platforms='（未校验）'
-          if docker buildx imagetools inspect --raw "$IMAGE:sha-$GITHUB_SHA" > /tmp/index.json 2>/tmp/imagetools.err; then
-            computed="sha256:$(sha256sum /tmp/index.json | cut -d' ' -f1)"
-            if [ "$computed" != "$DIGEST" ]; then
-              echo "::error::index digest 不一致：buildx=$DIGEST 原始字节=$computed"
-              exit 1
-            fi
-            cross="原始 index 字节 sha256 = \`$computed\`（与 buildx 报告一致）"
-            platforms="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(",".join(sorted(str((m.get("platform") or {}).get("architecture", "?")) for m in (d.get("manifests") or []))))' /tmp/index.json)"
-            case "$platforms" in
-              amd64,arm64) ;;
-              *)
-                echo "::error::index 的平台不是 amd64 + arm64：'$platforms'"
-                exit 1
-                ;;
-            esac
-          else
-            echo "::warning::imagetools 交叉校验不可用：$(head -n 2 /tmp/imagetools.err | tr '\n' ' ')"
-          fi
+          # 并行运行可能重写 sha- 标签。始终按本次返回的摘要读取原始清单。
+          docker buildx imagetools inspect --raw "$IMAGE@$DIGEST" > /tmp/index.json
+          computed="sha256:$(sha256sum /tmp/index.json | cut -d' ' -f1)"
+          test "$computed" = "$DIGEST"
+          platforms="$(python3 -c 'import json; print(",".join(sorted(m["platform"]["os"]+"/"+m["platform"]["architecture"] for m in json.load(open("/tmp/index.json"))["manifests"])))')"
+          test "$platforms" = "linux/amd64,linux/arm64"
+          cross="清单已按摘要核对"
           {
             echo "## 更新器镜像 ${IMAGE}"
             echo ""
@@ -539,10 +450,73 @@ jobs:
         if: always()
         run: docker logout ghcr.io || true
 
+  candidate:
+    # 命中预演时上游四项应全部跳过，普通路径则必须全部成功。collect 分别验证。
+    needs: [verify, ci, mobile, image, updater-image]
+    if: >-
+      !cancelled() && needs.verify.result == 'success' && github.repository == 'qsbb/ling'
+    runs-on: ubuntu-latest
+    outputs:
+      api: ${{ steps.collect.outputs.api }}
+      updater: ${{ steps.collect.outputs.updater }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: 核对门禁与成对的镜像摘要
+        id: collect
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 scripts/release_candidate.py collect
+      - name: 保存预演凭据
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ling-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: candidate.json
+          if-no-files-found: error
+          retention-days: 1
+
+  promote:
+    needs: candidate
+    if: >-
+      !cancelled() && needs.candidate.result == 'success' &&
+      github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'qsbb/ling'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ling-stable-images
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      api: ${{ needs.candidate.outputs.api }}
+      updater: ${{ needs.candidate.outputs.updater }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: 核对双架构身份并发布稳定标签
+        env:
+          GH_TOKEN: ${{ github.token }}
+          API_DIGEST: ${{ needs.candidate.outputs.api }}
+          UPDATER_DIGEST: ${{ needs.candidate.outputs.updater }}
+        run: python3 -m scripts.promote_images
+      - name: 删除本次运行用的 registry 凭据
+        if: always()
+        run: docker logout ghcr.io || true
+
   release:
-    needs: [ci, mobile, image, updater-image]
-    # 手动触发只验证流水线，不建 Release。tag 推送才发布。
-    if: github.event_name == 'push'
+    needs: promote
+    if: >-
+      !cancelled() && needs.promote.result == 'success' &&
+      github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'qsbb/ling'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -552,8 +526,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
           GH_REPO: ${{ github.repository }}
-          API_DIGEST: ${{ needs.image.outputs.digest }}
-          UPDATER_DIGEST: ${{ needs.updater-image.outputs.digest }}
+          API_DIGEST: ${{ needs.promote.outputs.api }}
+          UPDATER_DIGEST: ${{ needs.promote.outputs.updater }}
         run: |
           set -euo pipefail
           # digest 缺一个就不发：它是 job outputs（不是正文），到这里还没值，
@@ -593,6 +567,7 @@ jobs:
             echo "> 的 job summary 核对 index digest；网页更新由更新器直接查询 GHCR。"
             echo "> 仓库内 \`deploy/releases.json\` 不参与网页更新目标选择。"
           } > "$body.final"
+          test "$(gh api "repos/$GH_REPO/commits/refs/tags/$RELEASE_TAG" --jq .sha)" = "$GITHUB_SHA"
           gh release create "$RELEASE_TAG" \
             --verify-tag \
             --title "$RELEASE_TAG" \
@@ -606,7 +581,7 @@ jobs:
 #   gh api repos/<owner>/<repo>/git/refs/tags/<tag> --jq .object.sha
 # 若 .object.type == "tag"（annotated tag），再取一层：
 #   gh api repos/<owner>/<repo>/git/tags/<上面那个 sha> --jq .object.sha
-# 本次六个 tag 都是 lightweight tag（type=commit），所以第一条命令给出的就是
+# 此处 tag 都是 lightweight tag（type=commit），所以第一条命令给出的就是
 # 提交 SHA；每条都在注释里记了对应 tag。updater-image 没有引入新 action：
 # checkout / setup-qemu / setup-buildx / login / build-push 全部复用下表同一个
 # SHA（同一个 action 在同一份文件里出现两种版本只会让缓存与排查更难）。
@@ -614,6 +589,7 @@ jobs:
 #   action                          tag  完整 SHA
 #   actions/checkout                v4   11d5960a326750d5838078e36cf38b85af677262
 #   actions/setup-python            v5   a26af69be951a213d495a4c3e4e4022e16d87065
+#   actions/upload-artifact         v7.0.2 cf430e030ddbb5b0abf93d22962f4752f3646cd9
 #   docker/setup-qemu-action        v3   c7c53464625b32c7a7e944ae62b3e17d2b600130
 #   docker/setup-buildx-action      v3   8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
 #   docker/login-action             v3   c94ce9fb468520275223c153574b00df6fe4bcc9

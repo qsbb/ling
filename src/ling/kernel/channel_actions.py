@@ -50,6 +50,7 @@ STATES = frozenset(
     }
 )
 ACTIVE_APPLY = {WAIT, "dispatching", "unknown", "submitted", "waiting_human"}
+ACTIVITY_TERMINAL = {"observed", "succeeded", "denied", "unsupported", "failed", "cancelled"}
 SENSITIVE = {
     "token",
     "access_token",
@@ -472,8 +473,13 @@ async def propose(settings: Settings, scope: Scope, resolve, name: str, args: di
             )
             if not any(answer in text for text in supplied):
                 raise ScopeError("verification_answer_requires_user_input")
+        activity = scope.origin.startswith("activity:")
+        # Retrying a decision after a crash must recover the first operation for this step,
+        # even when the next model response changes the selected tool or its arguments.
         scope_key = digest(
-            [scope.actor, scope.subject, scope.source, scope.origin, binding(target), name, args]
+            [scope.actor, scope.source, scope.origin]
+            if activity
+            else [scope.actor, scope.subject, scope.source, scope.origin, binding(target), name, args]
         )
         # The semantic identity of a pending application ignores narrative text & callback IDs.
         group = args.get("group_id") or args.get("group_number") or args.get("group")
@@ -482,7 +488,11 @@ async def propose(settings: Settings, scope: Scope, resolve, name: str, args: di
             if name == "qq_membership_apply" and group
             else ""
         )
-        await db.execute(select(func.pg_advisory_xact_lock(int((apply_key or scope_key)[:15], 16))))
+        keys = {apply_key or scope_key}
+        if activity:
+            keys.add(scope_key)
+        for key in sorted(keys):
+            await db.execute(select(func.pg_advisory_xact_lock(int(key[:15], 16))))
         prior = await db.scalar(
             select(IdempotencyKey.result_ref).where(
                 IdempotencyKey.scope == KIND, IdempotencyKey.key == scope_key
@@ -491,6 +501,13 @@ async def propose(settings: Settings, scope: Scope, resolve, name: str, args: di
         if prior:
             existing = await db.get(Operation, prior)
             if existing:
+                if activity and (
+                    existing.subject_id != scope.subject
+                    or existing.payload.get("revision") != scope.revision
+                    or existing.payload.get("binding") != binding(target)
+                    or existing.payload.get("tool") not in specs
+                ):
+                    raise ScopeError("grant_revoked")
                 return public_operation(existing)
         if apply_key:
             active = await db.scalar(
@@ -504,7 +521,9 @@ async def propose(settings: Settings, scope: Scope, resolve, name: str, args: di
                 .limit(1)
             )
             if active and (
-                active.payload.get("source") != scope.source or active.subject_id != scope.subject
+                active.payload.get("source") != scope.source
+                or active.subject_id != scope.subject
+                or (activity and active.payload.get("origin") != scope.origin)
             ):
                 return {"status": "denied", "reason": "already_pending"}
             if (
@@ -552,7 +571,7 @@ async def propose(settings: Settings, scope: Scope, resolve, name: str, args: di
         op_id = op.id
         # A crash prior to the dispatch claim is recoverable. After the claim, a
         # duplicate worker only reads the existing state and can never repeat a write.
-        if spec.risk != ToolRisk.read_only:
+        if activity or spec.risk != ToolRisk.read_only:
             db.add(
                 OutboxEvent(
                     id="qqact_" + op_id,
@@ -560,6 +579,10 @@ async def propose(settings: Settings, scope: Scope, resolve, name: str, args: di
                     payload={"operation_id": op_id, "contract": 1},
                 )
             )
+        if activity:
+            # The activity writer still owns its checkpoint lock. Even reads are
+            # dispatched by the worker, after returning the durable operation ID.
+            return public_operation(op)
     return await dispatch(settings, op_id, resolve, decision="execute")
 
 
@@ -788,6 +811,15 @@ async def valid_device_operation(
         or op.payload.get("tool") != tool_id
     ):
         return False
+    return await _current_grant(db, settings, op)
+
+
+async def _current_grant(db, settings, op):
+    subject_id = op.subject_id
+    window_id = op.payload.get("target")
+    tool_id = op.payload.get("tool")
+    if not subject_id or not window_id or not tool_id or not op.payload.get("source"):
+        return False
     source = await db.get(Window, op.payload.get("source"), populate_existing=True)
     target = await db.get(Window, window_id, populate_existing=True)
     if (
@@ -811,7 +843,7 @@ async def valid_device_operation(
     grant = grant_data(source)
     if (
         not await _effective(db, settings)
-        or grant["revision"] != op.payload["revision"]
+        or grant["revision"] != op.payload.get("revision")
         or tool_id not in grant["tools"]
         or grant.get("target_window_id") != window_id
         or grant.get("binding") != binding(target)
@@ -828,14 +860,7 @@ async def valid_device_operation(
 
 def _activity_receipt_statement(op: Operation):
     """Receipt consumer rechecks the intent before a paused activity becomes eligible again."""
-    if str(op.payload.get("origin", "")).startswith("activity:") and op.state in {
-        "succeeded",
-        "denied",
-        "cancelled",
-        "failed",
-        "observed",
-        "unsupported",
-    }:
+    if str(op.payload.get("origin", "")).startswith("activity:") and op.state in ACTIVITY_TERMINAL:
         from sqlalchemy.dialects.postgresql import insert
 
         return (
@@ -856,11 +881,60 @@ async def enqueue_activity_receipt(db, op) -> None:
         await db.execute(statement)
 
 
+async def activity_receipt(db, settings, row, obs):
+    """Reconstruct a terminal observation without calling a connector or replaying a tool."""
+    step = row.checkpoint.get("step")
+    if type(step) is not int or not isinstance(obs.get("operation_id"), str):
+        return None
+    offered = obs.get("operation_step", step - 1)
+    if type(offered) is not int or not 0 <= offered < step:
+        return None
+    op = await db.get(Operation, obs["operation_id"], populate_existing=True)
+    if (
+        not op
+        or op.kind != KIND
+        or op.actor_id != row.actor_id
+        or row.actor_id != settings.actor_id
+        or op.state not in ACTIVITY_TERMINAL
+        or op.payload.get("origin") != f"activity:{row.id}:{offered}"
+        or op.payload.get("tool") != obs.get("tool")
+        or not await _current_grant(db, settings, op)
+    ):
+        return None
+    target = await db.get(Window, op.payload["target"])
+    channels = [target.channel]
+    if op.state in {"cancelled", "denied"}:
+        channels.append("qq")  # cancelled before dispatch, no live connector
+    receipts = await db.scalars(
+        select(DeliveryReceiptRow.action_evidence).where(
+            DeliveryReceiptRow.operation_id == op.id,
+            DeliveryReceiptRow.state == op.state,
+            DeliveryReceiptRow.channel.in_(channels),
+        )
+    )
+    if op.state in {"succeeded", "observed"} and not op.payload.get("evidence_type"):
+        return None
+    if not any(
+        isinstance(proof, dict)
+        and all(proof.get(k) == op.payload[k] for k in ("evidence_type", "evidence_ref") if k in op.payload)
+        for proof in receipts
+    ):
+        return None
+    return {
+        "operation_id": op.id,
+        "operation_step": offered,
+        "tool": op.payload["tool"],
+        "status": op.state,
+        "summary": op.detail,
+        "evidence_type": op.payload.get("evidence_type"),
+        "evidence_ref": op.payload.get("evidence_ref"),
+    }
+
+
 async def resume_observed_activity(settings: Settings, op_id: str) -> None:
     from sqlalchemy.dialects.postgresql import insert
 
     from ling.domains.activity.service import ActivityService
-    from ling.domains.activity_sources import source_current
     from ling.infra.models import ActivityRow, utcnow
 
     async with independent_session_scope() as db:
@@ -872,28 +946,34 @@ async def resume_observed_activity(settings: Settings, op_id: str) -> None:
             or not str(op.payload.get("origin", "")).startswith("activity:")
         ):
             return
-        _, activity_id, offered = op.payload["origin"].split(":")
+        activity_id, _, _ = op.payload["origin"].removeprefix("activity:").rpartition(":")
         row = await db.get(ActivityRow, activity_id, with_for_update=True)
         if (
             not row
             or row.actor_id != op.actor_id
             or row.state != "paused"
-            or not await source_current(db, row)
         ):
             return
         cp = dict(row.checkpoint or {})
         observation = cp.get("observation") or {}
-        if observation.get("operation_id") != op_id or cp.get("step") != int(offered) + 1:
+        if (
+            not isinstance(observation, dict)
+            or observation.get("operation_id") != op_id
+            or observation.get("status") not in ACTIVE_APPLY | {"reserved"}
+        ):
             return
-        observation = {
-            **observation,
-            "status": op.state,
-            "summary": op.detail,
-            "evidence_type": op.payload.get("evidence_type"),
-        }
+        observation = await activity_receipt(db, settings, row, observation)
+        if not observation:
+            return
         cp.update(observation=observation)
         svc = ActivityService(db, actor_id=op.actor_id)
-        await svc.transition(row.id, "running", checkpoint=cp, now=utcnow())
+        now = utcnow()
+        await svc.transition(row.id, "running", checkpoint=cp, now=now)
+        await svc.observe(
+            row.id, receipt_ref=f"receipt:{op_id}:{op.state}", at=now, focus="QQ 操作",
+            step=op.state, last_operation=op.detail or op.state, waiting_environment=False,
+            stopping_place="已核对操作回执", resume_point="根据实际结果决定下一步",
+        )
         await db.execute(
             insert(OutboxEvent)
             .values(

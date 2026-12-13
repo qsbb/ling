@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { chromium, type Browser, type BrowserContext, type Page } from 'playwright';
 import { createServer, type ViteDevServer } from 'vite';
 import react from '@vitejs/plugin-react';
+import type { RoleDraft, RoleEntry } from './personaProfiles';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const CREATED = '2026-10-22T04:23:11+08:00';
@@ -307,6 +308,74 @@ async function openPersona(
   await page.getByTestId('persona-tab-profile').waitFor();
   return { page, backend, createBodies };
 }
+
+it('窄屏一键从粘贴资料填写，并在确认可见范围后发布', async (ctx) => {
+  if (skip(ctx)) return;
+  const { page } = await openPersona([]);
+  await page.setViewportSize({ width: 375, height: 812 });
+  const entry: RoleEntry = {
+    id: 'old-maps', text: '岚喜欢研究被遗忘的地图。', section: 'interests', kind: 'preference',
+    condition: '', purposes: [], audience: 'owner', topic: null,
+  };
+  let draft: RoleDraft = {
+    id: 'd-lan', display_name: '', persona_id: null, base_revision: null, revision: 1,
+    updated_at: CREATED, published_revision: null, import_state: {},
+    profile: { schema_version: 1, entries: [], inherit_interests: true },
+  };
+  const changes: string[] = [];
+  await page.route('**/v1/role-inheritance/model?purpose=extract', (route) => route.fulfill(json({
+    model_id: 'local-test', model_ref: 'extract-fixture', destination: 'local',
+    transfer_requires_confirmation: false,
+  })));
+  await page.route('**/v1/persona-profiles/**', async (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    const method = request.method();
+    if (method === 'GET') return route.fulfill(json([]));
+    changes.push(`${method} ${path}`);
+    if (path.endsWith('/drafts')) return route.fulfill(json(draft, 201));
+    if (path.endsWith('/import')) {
+      expect(request.headers()['content-type']).toMatch(/^multipart\/form-data; boundary=/);
+      expect(request.postData()).toContain(entry.text);
+      expect(request.postData()).toContain('extract-fixture');
+      draft = {
+        ...draft, revision: 2, profile: { ...draft.profile, entries: [entry] },
+        import_state: { focus: '岚', candidates: { [entry.id]: {
+          entry, support: 'explicit', prefill: true, evidence: [{ line: 1, quote: entry.text }],
+        } } },
+      };
+      return route.fulfill(json(draft));
+    }
+    if (method === 'PUT') {
+      const saved = request.postDataJSON() as { expected_revision: number; display_name: string; profile: RoleDraft['profile'] };
+      expect(saved.expected_revision).toBe(2);
+      expect(saved.display_name).toBe('岚');
+      expect(saved.profile.entries[0]?.audience).toBe('shared');
+      draft = { ...draft, display_name: saved.display_name, profile: saved.profile, revision: 3 };
+      return route.fulfill(json(draft));
+    }
+    expect(path).toMatch(/\/publish$/);
+    expect(request.postDataJSON()).toEqual({ expected_revision: 3 });
+    return route.fulfill(json({ persona_id: 'p-lan', revision: 1 }));
+  });
+
+  await page.getByRole('button', { name: '新建档案或从文档填写' }).click();
+  await page.getByRole('button', { name: '新建档案草稿' }).click();
+  await page.getByText('从文档一键填写', { exact: true }).click();
+  await page.getByLabel('粘贴资料').fill(entry.text);
+  await page.getByRole('button', { name: '填写草稿', exact: true }).click();
+  await waitUntil(async () => (await page.getByLabel('设定内容').inputValue()) === entry.text, '已填写的叙事');
+  expect(await page.getByLabel('可见范围').inputValue()).toBe('owner');
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(375);
+  await page.getByLabel('显示名').fill('岚');
+  await page.getByLabel('可见范围').selectOption('shared');
+  await page.getByRole('button', { name: '发布修订', exact: true }).click();
+  await page.getByText('已发布「岚」修订 1', { exact: true }).waitFor();
+  expect(changes).toEqual([
+    'POST /v1/persona-profiles/drafts', 'POST /v1/persona-profiles/drafts/d-lan/import',
+    'PUT /v1/persona-profiles/drafts/d-lan', 'POST /v1/persona-profiles/drafts/d-lan/publish',
+  ]);
+}, 20_000);
 
 /* ------------------------------------------------------------ 空状态 */
 

@@ -143,6 +143,7 @@ async def test_mode_model_decline_and_in_flight_revocation(logged_in, monkeypatc
     assert "dossier_index" in model.prompts[-1] and await view() == {}
 
 
+@pytest.mark.usefixtures("enabled_group_replies")
 async def test_onebot_actual_signed_inbound_not_group(logged_in, monkeypatch):
     env = logged_in
     model = setup(env, monkeypatch)

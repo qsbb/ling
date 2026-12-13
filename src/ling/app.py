@@ -307,6 +307,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         if not should_start_external_connectors(app.state.settings):
             return {}
         from connectors.qqbot.connector import QQBotConnector
+        from connectors.qqbot.evidence import scope as official_scope
         from connectors.qqbot.ws_gateway import QQBotGateway
 
         runtime_settings = _ov.ConnectorRuntimeSettings().with_values(_cf.SCOPE_QQBOT, values)
@@ -314,6 +315,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         if not runtime_settings.qqbot_enabled or not config.configured:
             return {}
         connector = QQBotConnector(config)
+        connector._official_binding = official_scope(settings.actor_id, instance_id, connector.configured_account_id)
+        connector._qq_ref_box = box
         gateway = QQBotGateway(
             connector=connector,
             app=app,
@@ -533,8 +536,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     from ling.api.routes import living_soul as living_soul_routes
     from ling.api.routes import logs as logs_routes
     from ling.api.routes import mcp as mcp_routes
+    from ling.api.routes import media_feed as media_feed_routes
     from ling.api.routes import onebot_forward as onebot_forward_routes
     from ling.api.routes import persona as persona_routes
+    from ling.api.routes import persona_profiles as persona_profile_routes
     from ling.api.routes import recall as recall_routes
     from ling.api.routes import role_inheritance as role_inheritance_routes
     from ling.api.routes import settings as settings_routes
@@ -614,6 +619,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # 多套人格（`/v1/personas`）：列表/新建/详情/编辑/删除/切换。
     # 与 `actor.py` 里的单例 `/v1/persona`（= 当前激活人格的快捷方式）并存。
     app.include_router(persona_routes.router, prefix="/v1")
+    app.include_router(persona_profile_routes.router, prefix="/v1")
+    app.include_router(media_feed_routes.router, prefix="/v1")
     app.include_router(role_inheritance_routes.router, prefix="/v1")
     app.include_router(version_routes.router, prefix="/v1")
     app.include_router(sync_routes.router, prefix="/v1")

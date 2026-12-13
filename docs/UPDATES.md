@@ -463,11 +463,31 @@ LING_UPDATE_STATUS_DIR: /run/ling-update/status
   `__version__` == `clients/web-console/package.json` version，且 tag 指向的提交
   是 `main` 的祖先（`scripts/check_release.py`，解析 tomllib/ast/json，不执行
   仓库代码，tag 只作为 argv 传给 git）。
-- 门禁顺序（`.github/workflows/release.yml`）：`verify`（三处版本 + tag 祖先）→
-  `ci`（复用 `ci.yml`）+ `mobile`（复用 `mobile.yml`）→ `image`
-  （构建/推送 `ghcr.io/qsbb/ling-api`）→ `updater-image`
-  （`ghcr.io/qsbb/ling-updater`）→ `release`。后一个用 `needs` 挡住前一个：
-  镜像没发出去就不会建 Release，避免“Release 有了、镜像缺席”。
+- `.github/workflows/release.yml` 的 `verify` 还会确认本次提交与解引用后的
+  tag 一致。普通发版无需先点手动预演。
+- 完整验证同时运行后端、Web、移动端以及 API 和更新器镜像构建。两个 Python
+  版本各分三台独立的运行机，各自使用 PostgreSQL。按文件分配回归用例，
+  先均衡每条都需建表的用例，再均衡总数。迁移、时序、数据库锁等检查在所属组
+  启动并行回归前单独运行。每组打印耗时最长的用例。失败时可选择只重跑失败任务。
+- 构建只推送 `sha-<提交>` 候选标签。标签可以移动，冒烟检查和发布均使用
+  构建返回的多架构 index digest。任一检查未通过，不能发布稳定标签。
+- 如需提前验证，请在本仓 `main`、`dev`、`release/vX.Y.Z` 或
+  `release/vX.Y.Z-candidate` 分支手动运行 release。成功预演生成一份保留
+  一天的 `candidate.json`，记录提交、版本、运行编号和两份镜像摘要。
+  手动运行不会创建稳定镜像标签或 GitHub Release。
+- 正式 tag 指向同一提交时，首次运行会查询本仓最近一次同提交的 release 运行。
+  只有在预演创建后 24 小时内、首次尝试全部检查成功、同提交已有的主线检查
+  均通过且凭据来源及摘要核对无误时才复用。检查记录缺失、API 不可用、
+  预演经过重跑或凭据不一致时自动完整验证。此步骤只影响发版流程，主线和
+  PR 的检查仍独立触发。
+- `candidate` 汇总结果。普通路径必须四个任务全部成功，复用路径必须四个任务
+  都按计划跳过，不能拼接两次的镜像。正式 tag 才进入串行的 `promote`，
+  再次核对远端 tag、两个 index 的原始摘要和 Linux amd64、arm64 上的版本、
+  提交及仓库标注。依次发布更新器版本、API 版本及 API 的 `latest`，逐个回读；
+  最后由 `release` 创建 GitHub Release。更新器从 API 稳定标签发现更新。
+- 若发布中断，优先重跑原工作流的**失败任务**以继续使用原摘要。
+  已经存在的版本只接受相同摘要，缺失镜像、摘要冲突或 tag 移动会停止发布。
+  不要靠重新构建覆盖已发布的版本。旧版本重跑不会把 API 的 `latest` 回退。
 - **Release 正文是三步拼出来的**（早先文档写的
   `gh release create --generate-notes` 已经不对）：
   1. `gh api --method POST "repos/$GH_REPO/releases/generate-notes" -f
@@ -487,11 +507,9 @@ LING_UPDATE_STATUS_DIR: /run/ling-update/status
 > `publish.py --digest` 应核对同一 release workflow 的 job summary，再使用其中的
 > **index digest**。`deploy/releases.json` 仍由 CI 校验并随代码保留，但不参与更新目标
 > 选择；更新说明使用独立的 `update-notes.json` / 对应 tag 的 GitHub Release。
-- 权限最小化：仓库默认 `contents: read`；`image` / `updater-image` 恰好
-  `contents: read` + `packages: write`（没有 `contents: write`，也没有
-  `id-token` / `attestations`——本次不用 GitHub 原生构建证明）；只有 `release`
-  job 持有 `contents: write`。actions 固定到审核过的完整 commit SHA（文件末尾有
-  tag → SHA 对照表），不退回 `@vN`。
+- 仓库默认只有 `contents: read`。预演凭据查询另需 `actions: read`，
+  `image`、`updater-image` 与 `promote` 另需 `packages: write`，
+  仅 `release` 持有 `contents: write`。发版工作流中的外部 action 固定到完整提交 SHA。
 - 不构建/上传可执行资产（**因此目前也没有可下载的安装包**），不生成
   descriptor/HMAC。源码模式的更新源就是 GitHub 源码 tag/commit；镜像模式的目标
   摘要由更新器在刷新目录时从 registry 解析（`v<version>` tag → 本机平台的 manifest

@@ -21,6 +21,7 @@ from tests.integration.test_onebot_loop import (
 pytestmark = pytest.mark.w0_web
 
 
+@pytest.mark.usefixtures("enabled_group_replies")
 @pytest.mark.parametrize("speak", [False, True])
 async def test_unaddressed_file_uses_same_group_chooser_in_both_directions(
     logged_in, monkeypatch, speak

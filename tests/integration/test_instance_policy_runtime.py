@@ -182,6 +182,7 @@ async def test_onebot_http_uses_instance_then_session_dialogue_policy(
     await _publish_global_policy(
         logged_in,
         {
+            "group_reply_delivery_enabled": True,
             "private_may_stay_silent": False,
             "group_mention_requires_reply": True,
             "group_attention_deferred": True,
@@ -383,6 +384,7 @@ async def test_onebot_event_does_not_bind_legacy_unknown_window_to_current_insta
     assert activated.status_code == 200, activated.text
 
     global_values = {
+        "group_reply_delivery_enabled": True,
         "private_may_stay_silent": False,
         "group_mention_requires_reply": True,
         "group_attention_deferred": False,

@@ -10,9 +10,8 @@
 
 ## 谁能触发
 
-**owner only**。本轮**不**开放给模型自主调用（理由见
-`domains/conversation/recall.py` 的模块注释：撤回是对已发生交互的补救，
-不能让模型揣测自己的输出后替用户删掉一条正常回复）。
+这些手动接口只允许 Owner 操作。对话里的自主撤回通过本轮短号选择，
+由内核复核服务端目标并核对平台回执，不直接调用这些接口。
 
 ## 拒绝时**不发任何平台 action**
 
@@ -194,29 +193,20 @@ async def recall_message(
 
 def _unsupported_outcome(message_id: str):  # noqa: ANN202
     """没有连接器时的"结果"：不发 action，状态 unsupported。"""
-    from ling.contracts.v1 import OutboundRecallState, RecallReceipt
+    from ling.contracts.v1 import OutboundRecallState
     from ling.domains.conversation.recall import RecallOutcome
-    from ling.infra.models import utcnow
 
     return RecallOutcome(
         message_id=message_id,
         state=OutboundRecallState.unsupported,
         note="这个接入方式不支持撤回",
-        receipt=RecallReceipt(
-            receipt_id="",
-            channel="",
-            state=OutboundRecallState.unsupported,
-            observed_at=utcnow(),
-            detail="没有可用的连接器",
-        ),
+        attempts=0,
     )
 
 
 # ---------------------------------------------------------------- 模型提议的确认
 #
-# 模型不能直接撤（见 `domains/conversation/recall.py` 模块注释）。她能做的只有
-# 在回复里写 `<<撤回 rXXXX>>`，代码把它落成一条**待确认提议**；下面两个端点
-# 是"列出待确认的"与"用户点确认 / 拒绝"。
+# 以下端点只处理旧版本留下的待确认项。当前对话的自主撤回不使用通用工具授权。
 #
 # 为什么确认走 `POST /v1/tools/message.recall/call`（`manage.py` 那个通用工具端点）
 # 而不在这里再开一个 `/confirm`：
@@ -294,7 +284,7 @@ async def confirm_recall_proposal(
 
     ## 为什么走 `ToolRegistry.call(confirmed=True)`
 
-    撤回是注册给模型的**工具**（`message.recall`，`requires_confirmation=True`）。
+    手动撤回使用管理工具（`message.recall`，`requires_confirmation=True`）。
     用户点确认正是那个 `confirmed` 的来源。所以这里不另写一套执行逻辑，而是
     用 `confirmed=True` 调同一个工具——**同一条 handler、同一套五道闸**。
 

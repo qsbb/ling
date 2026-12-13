@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 from ling.capabilities.voice_reply import VoiceReplyService
 from ling.config import Settings
 from ling.domains.deferred.markers import strip_defer_markers
+from ling.domains.persona.scenarios import effective_text
 from ling.infra.db import session_scope
 from ling.infra.models import LiveSessionRow, LiveViewerRow, Message, Persona, Window, utcnow
 from ling.infra.security import SecretBox
@@ -96,8 +97,9 @@ async def build_speech(
             window = await session.get(Window, run.window_id)
             persona = await session.get(Persona, window.persona_id) if window else None
             public = {
-                # Only the public persona name goes on air, not private character notes.
+                # 只有明确供公开直播使用的作者设定可以随称呼上场。
                 "我的名字": persona.display_name if persona else "Ling",
+                "公开表达": effective_text(persona.scenario_prompts if persona else None, "live"),
                 "公开主题": run.runtime["topic"],
                 "称呼": comment["display_name"] or "一位观众",
                 "前文": history,

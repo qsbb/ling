@@ -67,6 +67,12 @@ SCENARIOS: tuple[Scenario, ...] = (
         ),
     ),
     Scenario(
+        key="live",
+        label="公开直播",
+        when="直播时使用。只填写愿意公开的兴趣、语气和表达习惯。",
+        default="围绕本场公开主题和弹幕表达自己的想法。",
+    ),
+    Scenario(
         key="group_unaddressed",
         label="群里没被点名",
         when="群里没人点你时，判断要不要插话按这条来",

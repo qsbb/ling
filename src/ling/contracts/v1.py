@@ -214,6 +214,8 @@ class ModelRole(StrEnum):
     dialogue_fast = "dialogue.fast"
     dialogue_deep = "dialogue.deep"
     dialogue_group = "dialogue.group"
+    life_plan = "life.plan"
+    life_action = "life.action"
     perception_vision = "perception.vision"
     # 看视频（媒体证据 kind=video）。与 perception.vision 分开：同一个供应商
     # kind 下既有只认图片的模型，也有能读多帧/视频的模型，合成一个职责就没法

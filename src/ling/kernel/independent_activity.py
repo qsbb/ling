@@ -4,42 +4,99 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.config import Settings
 from ling.domains.activity.service import ActivityService, InvalidTransition
+from ling.domains.agenda.timeline import motivation_excerpts
 from ling.domains.desktop import local_workshop
 from ling.domains.desktop import service as desktop
 from ling.domains.intent.service import IntentService
 from ling.domains.knowledge.service import KnowledgeService
+from ling.domains.persona.profile import legacy_narrative, render_entries, visible_entries
+from ling.domains.persona.service import PersonaIdSnapshot, PersonaService, PersonaView
+from ling.domains.presence.service import PresenceService
 from ling.infra.db import session_scope
 from ling.infra.models import (
     ActivityRow,
     DesktopTaskRow,
     IntentRow,
     OutboxEvent,
-    Persona,
     ScheduleSegmentRow,
     Window,
 )
 from ling.infra.security import SecretBox
+from ling.kernel import action_choice
 from ling.kernel import activity_continuity as continuity
 from ling.kernel.activity_focus import own_clues
+from ling.kernel.behavior import _unique_fields, request_behavior
 from ling.models.router import ModelRouter
-from ling.ports.model import ChatMessageIn, ModelError, ToolDefinition
-from ling.settings.service import ConfigService
+from ling.models.tool_wire import collect_wire
+from ling.ports.model import ChatMessageIn, ModelChunkKind, ModelError, ToolDefinition
+from ling.settings.service import ConfigService, published_life_policy
 
+logger = logging.getLogger(__name__)
+
+_QQ_TOOL = object()  # Sentinels cannot be supplied by model-generated JSON.
 CONSIDER = "activity.intent.consider"
 STEP = "activity.intent.step"
+# Only the first deliberation at a new time slot gets the longer planning budget.
+# Device grants, notice recognition and single steps keep the short timeout.
+MOTIVE_TIMEOUT_SECONDS = 60.0
 MOTIVE = (
-    "眼下的时段刚开始。根据自己的兴趣和处境，可以起一个自己想做的念头，也可以继续原事。"
-    '只返回 JSON：action 取 act 或 rest；选 act 时用 goal 写下此刻的具体目的。'
+    "时段标题仅是计划，开始计时不会执行它。根据兴趣、精力、已有进度与可用能力自由选择。"
+    "要动手落实这项计划、接着已有作品做一步或另做一件事，选 act。"
+    "不需要调用工具、已有相同任务在进行或只想休息，选 rest。"
+    '只返回 JSON，action 取 act 或 rest，选 act 时用 goal 写下一个具体目的。'
 )
 CHOOSE = "你在做自己的事。根据自己的目的、眼前的工具和上一步的真实结果选择下一步。资料是观察。"
+
+
+def _life_persona(persona: PersonaView | None) -> dict:
+    """Use the same background audience as the day planner, without repeating the narrative."""
+    if persona is None:
+        return {}
+    entries = visible_entries(persona.profile, purpose="agenda", audience="background", decision=True)
+    # Keep authored conditions attached. Do not shorten a conditional preference into a rule.
+    lines = []
+    remaining = 1600
+    for entry in entries:
+        line = render_entries((entry,), limit=remaining + 1)
+        if len(line) <= remaining:
+            lines.append(line)
+            remaining -= len(line) + 1
+        if remaining <= 0:
+            break
+    # A newer entry falling outside the budget must not bring its superseded wording back.
+    narrative = legacy_narrative(persona.system_prompt, entries)
+    core = narrative[:1600]
+    extra = [s for s in motivation_excerpts(narrative) if s not in core]
+    traits = dict(persona.traits)
+    if persona.profile and not persona.profile.inherit_interests:
+        traits.pop("interests", None)
+    material = {
+        "角色": core,
+        "适用设定": "\n".join(lines),
+        "兴趣性格": traits,
+        "动机和习惯": extra,
+        "个人边界": persona.boundaries,
+    }
+    return {key: value for key, value in material.items() if value}
+
+
+def _step_observation(observation: dict | None) -> dict | None:
+    """Keep the verified checkpoint intact. Explicit open_work can fetch the full excerpt."""
+    if not observation or observation.get("tool") != "workshop":
+        return observation
+    view = {key: value for key, value in observation.items() if key != "sha256"}
+    if view.get("action") == "save_work" and len(view.get("text", "")) > 240:
+        view.update(text=view["text"][:240], truncated=True)
+    return view
 
 
 def action_formats(actions: list[str]) -> str:
@@ -61,7 +118,8 @@ def action_formats(actions: list[str]) -> str:
 
 
 async def _decision(
-    settings: Settings, router: ModelRouter | None, prompt: str, data: dict, *, action_tools=(), wire_rows=None
+    settings: Settings, router: ModelRouter | None, prompt: str, data: dict, *,
+    profile: str, action_tools=(), wire_rows=None, timeout: float = 20.0,
 ) -> dict:
     if router is None:
         return {}
@@ -72,56 +130,93 @@ async def _decision(
             test_mode_default=settings.test_mode,
             persona_id=settings.persona_id,
         ).effective()
-        persona = await session.get(Persona, cfg.persona_id)
-        context = {
-            "角色": persona.system_prompt[:1600] if persona and persona.system_prompt else "",
-            "兴趣性格": persona.traits if persona else {},
-            **data,
-        }
+        persona = await PersonaService(session).get_or_none(PersonaIdSnapshot(cfg.persona_id))
+        context = {**_life_persona(persona), **data}
+    local_choices = (
+        action_choice.definitions(data.get("工具", [])) if cfg.dialogue.tools_enabled else ()
+    )
+    external = (
+        tuple(
+            ToolDefinition(name=x.tool_id, description=x.description, parameters=x.input_schema)
+            for x, _ in action_tools
+        )
+        if cfg.dialogue.tools_enabled
+        else ()
+    )
+    definitions = (*external, *local_choices)
+    if not definitions:
+        if "工具" in data:
+            end_actions = ["postpone", "finish", "stop"] if "上一步真实结果" in data else []
+            prompt += action_formats([*data["工具"], *end_actions])
+        return await request_behavior(
+            router, cfg, profile=profile, prompt=prompt, observation=context,
+            timeout=timeout,
+        )
+
+    prompt += " 只选一步。使用工具时只调用一个对应的原生工具，不要输出工具 JSON。"
+    if "上一步真实结果" in data:
+        prompt += " 结束或延期只返回 JSON。"
+    text = ""
+    call = None
+    call_id = None
+    finish = None
     try:
-        from ling.models.tool_wire import collect_wire
-        text = ""
-        calls = []
-        finished = False
-        from ling.kernel import action_choice
-        local_choices = action_choice.definitions(data.get("工具",[])) if cfg.dialogue.tools_enabled else ()
-        definitions = tuple(ToolDefinition(name=x.tool_id, description=x.description, parameters=x.input_schema) for x,_ in action_tools) if cfg.dialogue.tools_enabled else ()
-        definitions = (*definitions,*local_choices)
         with collect_wire() as wire:
-          async with asyncio.timeout(20):
-            async for chunk, outcome in router.stream(
-                cfg,
-                profile="dialogue.fast",
-                allow_fallback=False,
-                **action_choice.options(definitions),
-                messages=[
-                    ChatMessageIn(role="system", content=prompt),
-                    ChatMessageIn(role="user", content=json.dumps(context, ensure_ascii=False)),
-                ],
-            ):
-                if outcome.error is not None or len(text) > 4096:
-                    return {}
-                if chunk.tool_call_complete and chunk.tool_call is not None:
-                    calls.append(chunk.tool_call)
-                if chunk.done and chunk.finish_reason == "tool_calls":
-                    finished = True
-                text += chunk.delta or ""
+            async with asyncio.timeout(timeout):
+                async for chunk, outcome in router.stream(
+                    cfg,
+                    profile=profile,
+                    allow_fallback=False,
+                    **action_choice.options(definitions),
+                    messages=[
+                        ChatMessageIn(role="system", content=prompt),
+                        ChatMessageIn(role="user", content=json.dumps(context, ensure_ascii=False, separators=(",", ":"))),
+                    ],
+                ):
+                    if finish is not None or outcome.error is not None or outcome.fallback_used:
+                        return {}
+                    if (
+                        chunk.is_tool_event()
+                        or chunk.kind == ModelChunkKind.tool_call
+                        or chunk.provider_call_id is not None
+                    ):
+                        event = chunk.tool_call
+                        key = chunk.provider_call_id or (event.provider_call_id if event else "")
+                        if call is not None or not key.strip() or (call_id and call_id != key):
+                            return {}
+                        call_id = key
+                        if event and event.provider_call_id != key:
+                            return {}
+                        if chunk.tool_call_complete:
+                            if not event or event.name not in {spec.name for spec in definitions}:
+                                return {}
+                            call = event
+                    if chunk.done:
+                        if chunk.finish_reason not in {"stop", "end_turn", "tool_calls"}:
+                            return {}
+                        finish = chunk.finish_reason
+                    elif chunk.finish_reason is not None:
+                        return {}
+                    text += chunk.delta or ""
+                    if len(text) > 4096:
+                        return {}
         if wire_rows is not None:
             wire_rows.extend(wire)
-        if calls or finished:
-            if not finished or len(calls) != 1 or not calls[0].provider_call_id or calls[0].name not in {t.name for t in definitions}:
+        if finish == "tool_calls":
+            if call is None:
                 return {}
-            # Do not dispatch while the model stream is open. Revalidate the activity/permission below.
-            if calls[0].name.startswith("activity_"):
-                return action_choice.resolve(calls[0],local_choices) or {}
-            return {"action":"__qq_tool", "name":calls[0].name, "args":calls[0].parsed_arguments()}
-        parsed = json.loads(text)
-        if not isinstance(parsed,dict):
+            if call.name.startswith("activity_"):
+                return action_choice.resolve(call, local_choices) or {}
+            return {"action": _QQ_TOOL, "name": call.name, "args": call.parsed_arguments()}
+        if call_id or not finish:
             return {}
-        if "activity_"+str(parsed.get("action","")) in {t.name for t in local_choices} and parsed.get("action") not in {"rest","act"}:
-            return {}  # text is not an external action request once actual tools were offered
+        parsed = json.loads(text, object_pairs_hook=_unique_fields)
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("action"), str):
+            return {}
+        if parsed["action"] not in {"finish", "stop", "postpone"}:
+            return {}
         return parsed
-    except (ValueError, TimeoutError, ModelError):
+    except (ValueError, RecursionError, TimeoutError, ModelError):
         return {}
 
 
@@ -170,9 +265,23 @@ async def consider(
         ):
             return
         clues = await own_clues(session, settings.actor_id)
-    choice = await _decision(settings, router, MOTIVE, {"刚开始的时段": title, **clues})
+        policy = await published_life_policy(session)
+        presence = await PresenceService(session, actor_id=settings.actor_id, policy=policy).snapshot(now=now)
+        clues["当前状态"] = {"精力": presence.energy, "饱腹": presence.satiety}
+        clues["可用能力"] = ["查本地资料"]
+        if local_workshop.available(settings.data_dir, settings.actor_id):
+            clues["可用能力"].append("阅读自己的作品")
+            if local_workshop.writable(settings.data_dir, settings.actor_id):
+                clues["可用能力"].append("保存作品新版本")
+    choice = await _decision(
+        settings, router, MOTIVE, {"刚开始的时段": title, **clues},
+        profile="life.action", timeout=MOTIVE_TIMEOUT_SECONDS,
+    )
     goal = choice.get("goal")
+    if choice.get("action") == "rest":
+        return
     if choice.get("action") != "act" or not isinstance(goal, str) or not goal.strip():
+        logger.info("活动时段未取得有效决定 activity=%s", source_activity_id)
         return
     async with session_scope() as session:
         from ling.domains.intent.self_source import source_visibility
@@ -299,7 +408,7 @@ async def step(
             + desk_actions
             + (["write"] if write else [])
             + (["reach_out"] if can_speak else []),
-            "上一步真实结果": row.checkpoint.get("observation"),
+            "上一步真实结果": _step_observation(row.checkpoint.get("observation")),
             **({"自己的作品": files} if desk else {}),
             **await own_clues(session, settings.actor_id),
         }
@@ -316,15 +425,24 @@ async def step(
             if shares:
                 context["工具"].append("share_link")
                 context["可分享的公开来源"] = shares
-    prompt = CHOOSE + action_formats([*context["工具"], "postpone", "finish", "stop"])
-    prompt += f" 现在是 {now.isoformat()}。想在另一时间再继续时选 postpone，not_before 填带时区的未来 ISO 日期时间。"
+    prompt = (
+        CHOOSE + f" 现在是 {now.isoformat()}。"
+        '得到所需结果后可返回 {"action":"finish"}，放弃用 {"action":"stop"}。'
+        "延期用 action=postpone，not_before 填带时区的未来 ISO 时间。"
+    )
     action_tools = []
     if window and intent.subject_id and (window.tool_grants or {}).get("tools"):
         from ling.kernel.channel_actions import project_tools
         action_tools = await project_tools(settings=settings, source=window, subject=intent.subject_id,
             origin=f"activity:{activity_id}:{revision}", resolve=capability_resolver)
     wire: list[dict] = []
-    decision = await _decision(settings, router, prompt, context, **({"action_tools":action_tools, "wire_rows":wire} if action_tools else {}))
+    if action_tools:
+        decision = await _decision(
+            settings, router, prompt, context, profile="life.action",
+            action_tools=action_tools, wire_rows=wire,
+        )
+    else:
+        decision = await _decision(settings, router, prompt, context, profile="life.action")
     now = clock()
     async with session_scope() as session:
         await desktop.lock_device(session, settings.actor_id)
@@ -338,29 +456,97 @@ async def step(
             await svc.transition(row.id, "running", now=now)
         cp = dict(row.checkpoint)
         if reason := await usable_source(session, row, now):
-            await svc.transition(row.id, "cancelled", checkpoint={**row.checkpoint, "outcome": reason}, now=now)
+            await svc.transition(
+                row.id, "cancelled", checkpoint={**row.checkpoint, "outcome": reason}, now=now
+            )
             return
         action = decision.get("action")
-        if action == "__qq_tool" and action_tools:
-            chosen = next((handler for spec,handler in action_tools if spec.tool_id == decision.get("name")),None)
-            if chosen is None or not isinstance(decision.get("args"),dict):
+        if action is _QQ_TOOL and action_tools:
+            chosen = next(
+                (handler for spec, handler in action_tools if spec.tool_id == decision.get("name")),
+                None,
+            )
+            if chosen is None or not isinstance(decision.get("args"), dict):
                 return
+            if cp.get("outcome") == "decision_unavailable":
+                cp.pop("outcome")
+                cp.pop("resume_scheduled", None)
             result = json.loads(await chosen(decision["args"]))
             # Checkpoints carry provenance, not private platform data/arguments; speech is a separate intent.
-            observation = {k:result[k] for k in ("operation_id","status","summary","evidence_type","evidence_ref","reason") if k in result}
-            observation["tool"] = decision["name"]
-            cp.update(step=revision+1, observation=observation, tool_wire=[{k:v for k,v in r.items() if k!="names"} for r in wire])
-            await svc.save_checkpoint(row.id,cp)
-            waiting = result.get("status") in {"awaiting_confirmation","unknown","dispatching","waiting_human","submitted"}
-            await svc.observe(row.id,receipt_ref=result.get("operation_id") or f"scope:{row.id}:{revision}",at=now,
-                focus="QQ 操作", step=str(result.get("status")), last_operation=str(result.get("summary") or result.get("reason") or "尚无回执"),
-                stopping_place="核对原操作的回执",waiting_environment=waiting,resume_point="从原操作编号核对，不重复派发")
+            observation = {
+                k: result[k]
+                for k in (
+                    "operation_id",
+                    "status",
+                    "summary",
+                    "evidence_type",
+                    "evidence_ref",
+                    "reason",
+                )
+                if k in result
+            }
+            if not observation.get("operation_id"):
+                await svc.transition(row.id, "failed", checkpoint={**cp, "outcome": "tool_denied"}, now=now)
+                return
+            observation["tool"] = result.get("tool_id") or decision["name"]
+            observation["operation_step"] = revision
+            cp.update(
+                step=revision + 1,
+                observation=observation,
+                tool_wire=[{k: v for k, v in r.items() if k != "names"} for r in wire],
+            )
+            await svc.save_checkpoint(row.id, cp)
+            waiting = result.get("status") in {
+                "reserved",
+                "awaiting_confirmation",
+                "unknown",
+                "dispatching",
+                "waiting_human",
+                "submitted",
+            }
+            await svc.observe(
+                row.id,
+                receipt_ref=observation["operation_id"],
+                at=now,
+                focus="QQ 操作",
+                step=str(result.get("status")),
+                last_operation=str(result.get("summary") or result.get("reason") or "尚无回执"),
+                stopping_place="核对原操作的回执",
+                waiting_environment=waiting,
+                resume_point="从原操作编号核对，不重复派发",
+            )
             if waiting:
-                await svc.transition(row.id,"paused",checkpoint=cp,now=now)
+                await svc.transition(row.id, "paused", checkpoint=cp, now=now)
             else:
-                session.add(OutboxEvent(id=f"step_{row.id}_{revision+1}",topic=STEP,available_at=now,
-                                        payload={"activity_id":row.id,"step":revision+1}))
+                session.add(
+                    OutboxEvent(
+                        id=f"step_{row.id}_{revision + 1}",
+                        topic=STEP,
+                        available_at=now,
+                        payload={"activity_id": row.id, "step": revision + 1},
+                    )
+                )
             return
+        if not isinstance(action, str):
+            action = ""
+        if action not in (*context["工具"], "postpone", "finish", "stop"):
+            # Only reconsider the choice. An outstanding device operation owns its own receipt.
+            retry = cp.get("outcome") != "decision_unavailable" and not cp.get("device_readback")
+            cp.pop("resume_scheduled", None)
+            await svc.transition(
+                row.id, "paused", checkpoint={**cp, "outcome": "decision_unavailable"}, now=now
+            )
+            if retry:
+                try:
+                    await continuity.move_work(session, row, now=now, due=now + timedelta(minutes=5))
+                except InvalidTransition:
+                    # There is no time for another decision before the original deadline.
+                    return
+            return
+        if cp.get("outcome") == "decision_unavailable":
+            cp.pop("outcome")
+            cp.pop("resume_scheduled", None)
+            row.checkpoint = cp
         if action == "postpone":
             try:
                 due = datetime.fromisoformat(decision.get("not_before", ""))
@@ -490,12 +676,20 @@ async def step(
                 await svc.transition(row.id, "failed", checkpoint={**cp, "outcome": "syntax_check_failed"}, now=now)
                 return
 
+            if "operation_id" in obs:
+                if obs["status"] not in {"observed", "succeeded"}:
+                    await svc.transition(row.id, "failed", checkpoint={**cp, "outcome": "tool_failed"}, now=now)
+                    return
+                evidence = obs["summary"] or f"QQ 操作回执 {obs['operation_id']}"
+            elif obs.get("tool") == "workshop":
+                evidence = obs["summary"]
+            else:
+                evidence = f"本地资料检索返回 {len(obs['items'])} 条"
             await svc.transition(
                 row.id,
                 "completed",
                 evidence_kind="observed",
-                completion_evidence=(obs["summary"] if obs.get("tool") == "workshop"
-                                     else f"本地资料检索返回 {len(obs['items'])} 条"),
+                completion_evidence=evidence,
                 checkpoint={**cp, "outcome": "finished"},
                 now=now,
             )
@@ -505,7 +699,7 @@ async def step(
             )
         else:
             await svc.transition(
-                row.id, "failed", checkpoint={**cp, "outcome": "decision_unavailable"}, now=now
+                row.id, "paused", checkpoint={**cp, "outcome": "invalid_action_arguments"}, now=now
             )
 
 

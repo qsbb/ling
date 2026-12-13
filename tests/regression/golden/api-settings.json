@@ -1,10 +1,12 @@
 {
   "ToolStatus.load": {
     "body": {
+      "evidence": {},
       "external_capabilities": [
         "string"
       ],
       "external_plugins": [],
+      "manifest_revision": "string",
       "manifest_valid": "boolean",
       "plugins": [],
       "profiles": {
@@ -61,6 +63,17 @@
   },
   "quickConfigPreview": {
     "body": {
+      "inherited_changes": [
+        {
+          "after": "null",
+          "before": {
+            "model_id": "string",
+            "provider_id": "string"
+          },
+          "follows": "string",
+          "profile": "string"
+        }
+      ],
       "profiles": [
         {
           "enabled": "boolean",
@@ -190,6 +203,8 @@
       "profile_capabilities": {
         "dialogue.fast": "string",
         "dialogue.group": "string",
+        "life.action": "string",
+        "life.plan": "string",
         "memory.embed": "string",
         "memory.extract": "string",
         "memory.rerank": "string",
@@ -217,6 +232,20 @@
           "reason": "string",
           "requested": "null",
           "slot": "string",
+          "source": "string"
+        },
+        {
+          "effective": {
+            "model_id": "string",
+            "provider_id": "string"
+          },
+          "enabled": "boolean",
+          "fell_back": "boolean",
+          "follows": "string",
+          "profile": "string",
+          "reason": "string",
+          "requested": "null",
+          "slot": "null",
           "source": "string"
         },
         {
@@ -350,6 +379,10 @@
   },
   "settingsResolve": {
     "body": {
+      "memory_sources": {
+        "memory.embed": "null",
+        "memory.rerank": "null"
+      },
       "profile_resolutions": [
         {
           "effective": "null",
@@ -369,6 +402,20 @@
           "reason": "string",
           "requested": "null",
           "slot": "string",
+          "source": "string"
+        },
+        {
+          "effective": {
+            "model_id": "string",
+            "provider_id": "string"
+          },
+          "enabled": "boolean",
+          "fell_back": "boolean",
+          "follows": "string",
+          "profile": "string",
+          "reason": "string",
+          "requested": "null",
+          "slot": "null",
           "source": "string"
         },
         {
@@ -413,6 +460,14 @@
           "null"
         ]
       },
+      "profile_usage": [
+        {
+          "calls": "integer",
+          "estimated": "boolean",
+          "profile": "string",
+          "tokens": "integer"
+        }
+      ],
       "usage": {
         "$map": [
           {

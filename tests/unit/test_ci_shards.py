@@ -1,0 +1,109 @@
+"""CI 并行组必须恰好覆盖默认回归集，独占用例另跑一次。"""
+
+import json
+import shlex
+from collections import Counter
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+from scripts import ci_shards
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.mark.parametrize("fixture", ["web_env", "postgres_session_factory"])
+def test_shards_balance_schema_setup_and_keep_files_together(fixture):
+    # 普通文件比数据库文件大，单按总数均衡会把三个建表文件全放到同一组。
+    items = [
+        SimpleNamespace(nodeid=f"tests/test_{i}.py::test_case[{n}]", fixturenames=fixtures)
+        for i, (size, fixtures) in enumerate(
+            [(9, []), (9, []), (3, [fixture]), (3, [fixture]), (3, [fixture])]
+        )
+        for n in range(size)
+    ]
+    assert ci_shards.assign_files(items) == ci_shards.assign_files(items[::-1])
+    covered = []
+    for shard in ci_shards.SHARDS:
+        selected = items.copy()
+        config = SimpleNamespace(getoption={"ci_shard": shard}.__getitem__, hook=Mock())
+        ci_shards.pytest_collection_modifyitems(config, selected)
+        config.hook.pytest_deselected.assert_called_once_with(
+            items=[item for item in items if item not in selected]
+        )
+        db_files = [item.nodeid.split("::")[0] for item in selected if item.fixturenames]
+        assert len(db_files) == 3 and len(set(db_files)) == 1
+        covered.extend(item.nodeid for item in selected)
+    assert Counter(covered) == Counter(item.nodeid for item in items)
+
+
+@pytest.fixture
+def jobs():
+    yaml = pytest.importorskip("yaml")
+    return yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
+
+
+def test_each_python_has_all_shards_and_one_copy_of_serial_gates(jobs):
+    job = jobs["test"]
+    assert job["strategy"]["fail-fast"] is False
+    assert job["strategy"]["matrix"] == {
+        "python-version": ["3.12", "3.13"],
+        "shard": list(ci_shards.SHARDS),
+    }
+    assert job["services"]["postgres"]["env"]["POSTGRES_DB"] == "ling_test"
+    assert job["env"]["LING_DATABASE_URL"] == job["env"]["LING_TEST_DATABASE_URL"]
+    guards = {f"matrix.shard == {n}" for n in ci_shards.SHARDS}
+    serial, excluded = [], []
+    parallel = []
+    for step in job["steps"]:
+        if (
+            step.get("name") == "静态检查"
+            or step.get("run") == "python deploy/release/catalog.py validate"
+        ):
+            assert step["if"] in guards
+        for line in step.get("run", "").splitlines():
+            if not line.startswith(("pytest ", "python -m pytest ")):
+                continue
+            args = shlex.split(line.replace("${{ matrix.shard }}", "SHARD"))
+            if "tests/integration/test_migrations.py" not in args:
+                assert step["env"]["LING_TEST_MODE"] == "1"
+            if "tests" in args:
+                assert "if" not in step
+                assert args[args.index("-n") + 1] == "auto"
+                assert args[args.index("-p") + 1] == "scripts.ci_shards"
+                assert "--ci-shard=SHARD" in args
+                parallel.append(step)
+                for arg in args:
+                    if arg.startswith(("--ignore=", "--deselect=")):
+                        flag, target = arg.split("=", 1)
+                        assert flag == ("--deselect" if "::" in target else "--ignore")
+                        excluded.append(target)
+            else:
+                assert step["if"] in guards
+                assert "-n" not in args or args[args.index("-n") + 1] == "0"
+                serial.extend(arg for arg in args if arg.startswith("tests/"))
+
+    assert len(parallel) == 1
+    assert Counter(serial) == Counter(excluded)
+    assert {x.split("::")[-1].rsplit("/", 1)[-1] for x in serial} == {
+        "test_migrations.py",
+        "test_login_hardening.py",
+        "test_connector_runtime_multi_acceptance.py",
+        "test_conversation_is_not_slowed_by_a_queued_job",
+        "test_registration_returns_fast_while_video_is_held",
+        "test_dashboard_core_returns_while_diagnostics_are_still_waiting",
+        "test_one_timed_out_day_read_does_not_hold_the_phone_or_other_cards",
+        "test_bad_published_payload_falls_back_to_defaults",
+        "test_delivery_completion_keeps_actual_result_and_uses_default_bot_route",
+        "test_group_handoff_checks_bot_and_expiration_but_accepts_namespace",
+    }
+    assert len(serial) == len(set(serial))
+
+
+def test_web_build_still_runs_the_type_checker_once(jobs):
+    commands = [step.get("run") for step in jobs["web"]["steps"]]
+    assert commands.count("pnpm build") == 1
+    assert "pnpm typecheck" not in commands
+    scripts = json.loads((ROOT / "clients/web-console/package.json").read_text())["scripts"]
+    assert scripts["build"].split(" && ") == ["tsc --noEmit -p tsconfig.json", "vite build"]

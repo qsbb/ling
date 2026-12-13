@@ -70,7 +70,14 @@ from ling.domains.memory.service import (
     render_evidence,
     wants_history,
 )
-from ling.domains.persona.service import PersonaService, format_traits, view_is_empty
+from ling.domains.persona.service import (
+    PersonaService,
+    format_traits,
+    legacy_narrative,
+    render_entries,
+    view_is_empty,
+    visible_entries,
+)
 from ling.infra.json_store import as_utc
 from ling.infra.models import MemoryEpisode, MemoryRow, MessageAttachment
 from ling.infra.platform_window import split_window_ref
@@ -97,7 +104,8 @@ from ling.kernel.prompt_zones import (
 from ling.kernel.prompt_zones import (
     SACRIFICE_ORDER as _SACRIFICE_ORDER,
 )
-from ling.ports.channel import GroupHistoryAccess
+from ling.kernel.self_recall import RecallOffer, offer_recall
+from ling.ports.channel import ChannelConnector, GroupHistoryAccess
 from ling.ports.config import EffectiveConfig, MemoryPolicy
 from ling.ports.model import ChatMessageIn
 
@@ -536,13 +544,6 @@ KEY_ORDER: tuple[str, ...] = (
 # 短 id）原样显示；长 id（qqbot 的 ``ROBOT1.0_…``）缩成 ``m`` + 6 位 base32，
 # 发送前再按 `reply_ids` 映射回原始 id。
 MESSAGE_ID_MARKER = "[msg_id:{token}]"
-#: **她自己的**发言前面的撤回短号标记。
-#:
-#: 为什么用自己的标记而不是复用 `[msg_id:…]`：那个是**平台消息 id**（用来
-#: `[quote:…]` 引用别人的话），而撤回要的是**本地消息 id**——两套 id 语义不同，
-#: 混用会让模型把平台 id 写进 `<<撤回 …>>`，然后必然对不上、静默失效。
-#: 前缀 `r` 也把两条标记在正则层面分开（`<<看视频 m…>>` vs `<<撤回 r…>>`）。
-RECALL_REF_MARKER = "[recall:{ref}]"
 MAX_INLINE_MESSAGE_ID_CHARS = 20
 # 只给**最近**这么多条入站消息标 id。NapCat 的短 id 表是 5000 条 FIFO
 # （§4.2），上下文里放太旧的 id 只会在发送时已经被淘汰——那时引用仍会
@@ -605,6 +606,8 @@ class CompiledContext:
     annotated: list[CompiledMessage] = field(default_factory=list)
     experience: OriginalSearch | None = None
     read_quote: ReplyReference | None = field(default=None, repr=False)
+    recall_offer: RecallOffer | None = field(default=None, repr=False)
+    recall_persona: str = field(default="", repr=False)
 
     def summary(self) -> dict[str, object]:
         return {
@@ -920,6 +923,9 @@ class ContextCompiler:
         current_message_platform_id: str | None = None,
         reply_reference: ReplyReference | None = None,
         jargon_audience: GroupJargonAudience | None = None,
+        allow_self_recall: bool = False,
+        recall_connector: ChannelConnector | None = None,
+        choose_in_reply: bool = False,
     ) -> CompiledContext:
         # ``get_or_none`` 而不是 ``get``：新装（或删除后）**一行人格都没有**
         # 是正常状态，此时 `empty_persona_view()` 让下面 `view_is_empty()`
@@ -969,32 +975,29 @@ class ContextCompiler:
                 {"kind": a.kind, "read_state": a.read_state} for a in reply_reference.attachments
             ]
 
-        # 她**现在还真撤得动**的那几条：本地消息 id → 撤回短号。
-        #
-        # 为什么在**装配最前面**算一次：这一份要供两处用——历史里给她自己的
-        # 发言打 `[recall:…]` 标记，以及 `capabilities` 车道里那句"你能撤回
-        # 哪几条"。两处各查一次就是两次 IO，而且可能给出不一致的答案
-        # （中间有别的轮次撤了一条）。
-        #
-        # 查不到（纯 Web 会话没有连接器/没有回执）就是空表，不标——宁可不提，
-        # 也不要给她一个写了也撤不成的短号。
-        recall_refs: dict[str, str] = {}
-        try:
-            from ling.domains.conversation.recall import recallable_refs
-
-            for local_id, ref in await recallable_refs(
-                self._session, window_id=window_id
-            ):
-                recall_refs[local_id] = ref
-        except Exception:  # noqa: BLE001 - 标注失败不该影响整轮
-            logger.info("撤回短号标注失败（本轮不提供撤回选项）")
-
         # system_prompt + traits。**traits 原本完全没进提示词**——
         # 人设页有专门的 JSON 编辑器编辑它，而模型从来没看见过。
         # 想让她在群里话多、语气更冷，写在那儿就该生效。
-        persona_text = "\n\n".join(
-            part for part in (persona.system_prompt, format_traits(persona.traits)) if part
+        # 群窗口对所有成员开放：窗口归属主人，但轮次是用发言人的 subject 跑的。
+        # 用严格版会误伤——群里非主人一开口，整轮 not_found。
+        window_row = await self._conversation.get_window_for_turn(
+            window_id, subject_id=subject_id
         )
+        from ling.kernel.visibility import group_id_from_window_ref, is_group_visibility
+
+        group_window = is_group_visibility(window_row.visibility)
+        is_group = is_group or group_window
+        dialogue_entries = visible_entries(
+            persona.profile, purpose="dialogue", audience="group" if is_group else "private",
+        )
+        profile_text = render_entries(dialogue_entries)
+        persona_text = "\n\n".join(
+            part for part in (
+                legacy_narrative(persona.system_prompt, dialogue_entries), format_traits(persona.traits), profile_text,
+            ) if part
+        )
+        if dialogue_entries:
+            compiled_meta["persona_profile_revision"] = persona.revision
 
         # ## 人设为空：人设侧的**三段一起跳过**
         #
@@ -1019,7 +1022,7 @@ class ContextCompiler:
         # 空人设**不自动补默认值**：清空是用户的明确动作，替他塞回默认等于把
         # 他的删除操作悄悄撤销。改为记进 meta + 日志，让"人设为空"这件事可被
         # 看见、可被查（`persona_empty`）。
-        persona_empty = view_is_empty(persona)
+        persona_empty = view_is_empty(persona, profile_text=profile_text)
         compiled_meta["persona_empty"] = persona_empty
         compiled_meta["persona_chars"] = len(persona_text)
 
@@ -1117,16 +1120,9 @@ class ContextCompiler:
         # 模式 ∩ 授权 ∩ 受众 ∩ **来源**。无权内容根本不进候选集。
         from ling.kernel.audience import AudienceSnapshot, visibility_set
 
-        # 群窗口对所有成员开放：窗口归属主人，但轮次是用发言人的 subject 跑的。
-        # 用严格版会误伤——群里非主人一开口，整轮 not_found。
-        window_row = await self._conversation.get_window_for_turn(
-            window_id, subject_id=subject_id
-        )
         if getattr(window_row, "channel", None) == "onebot" and (is_group or jargon_audience is not None):
             from ling.domains.memory.group_jargon import recall_group_jargon
-            from ling.kernel.visibility import group_id_from_window_ref, is_group_visibility
 
-            group_window = is_group_visibility(window_row.visibility)
             group_id = group_id_from_window_ref(window_row.connector_window_ref) if group_window else None
             # A group turn without a valid window cannot fall through to private soft recall.
             if (is_group and group_id is not None) or (not is_group and not group_window):
@@ -1185,6 +1181,7 @@ class ContextCompiler:
         # 一处永远不写入，群聊闸门全线失效。
         #
         # 取数失败**不阻断对话**：环境事实是旁白，不是这一轮的前提条件。
+        history_local_now = None
         try:
             from ling.kernel.env_facts import collect as _collect_env_facts
             from ling.kernel.env_facts import render as _render_env_facts
@@ -1192,6 +1189,7 @@ class ContextCompiler:
             env_facts = await _collect_env_facts(
                 self._session, window=window_row, subject_id=subject_id
             )
+            history_local_now = env_facts.local_now
             env_text = _render_env_facts(env_facts).strip()
             if env_text:
                 contributions.append(
@@ -1497,6 +1495,7 @@ class ContextCompiler:
                     window_id=window_id,
                     sealed=snapshot.mode.value == "sealed",
                     is_group=bool(getattr(snapshot, "is_group", False)),
+                    life_policy=self._model_config.life if self._model_config else None,
                 ).build()
                 self_view = self_view.for_ordinary_turn()
                 rendered = self_view.render(budget_chars=DEFAULT_BUDGETS["self_state"])
@@ -1948,21 +1947,6 @@ class ContextCompiler:
                     token_budget=DEFAULT_BUDGETS["capabilities"],
                 )
             )
-        # 「你能撤回哪几条」：**只在她真的有可撤回的消息时出现**。
-        # 没有可撤回的东西还提这件事，只会让她想着去撤一条撤不了的。
-        from ling.capabilities.expression_choice import render_recall_help
-
-        recall_help = render_recall_help(sorted(recall_refs.values()))
-        if recall_help:
-            contributions.append(
-                ContextContribution(
-                    lane="capabilities",
-                    text=recall_help,
-                    origin=Origin.verified_source,
-                    visibility=Visibility.subject_private,
-                    token_budget=DEFAULT_BUDGETS["capabilities"],
-                )
-            )
         # 旧的"第二段 `[quote:…]` 说明"已**删除**：引用怎么写、id 从哪来，
         # 现在只由 `tag_specs` 里 `message.quote` 的 `model_help` 说一次。
         # 保留它就是在两处各说一套，而两处的条件（群/私聊、有没有 id）
@@ -1993,6 +1977,15 @@ class ContextCompiler:
             onebot_target = await current_onebot_target(
                 self._session, window_id=window_id, subject_id=subject_id,
             )
+        if choose_in_reply and not is_group and not self._direct_inbound_debug:
+            from ling.kernel.private_interaction import PRIVATE_CHOICE_PROMPT
+
+            contributions.append(ContextContribution(
+                lane="constraints", text=PRIVATE_CHOICE_PROMPT,
+                origin=Origin.verified_source, visibility=Visibility.subject_private,
+                token_budget=DEFAULT_BUDGETS["constraints"],
+            ))
+            compiled_meta["choose_in_reply"] = True
         if self._direct_inbound_debug:
             contributions.append(ContextContribution(
                 lane="capabilities",
@@ -2628,6 +2621,45 @@ class ContextCompiler:
                         MessageAttachment.platform_ref["receiver"].as_string() == window_row.platform_account_ref,
                     )
                 ))
+        # 等历史裁剪、引用去重之后再分配短号。用户原文和外部材料不能注册目标。
+        recall_offer = None
+        if allow_self_recall:
+            previews = {
+                m.message_id: m.attachment_display or m.text for m in prompt_history
+                if m.role == "actor" and (quoted is None or m.message_id != quoted.message_id)
+            }
+            if (quoted and quoted.role == "actor" and reply_reference
+                    and not reply_reference.voice_text and not reply_reference.attachments):
+                previews[quoted.message_id] = _fit_message_text(quoted.text, QUOTE_TOKEN_BUDGET)
+                original_text[quoted.message_id] = quoted.text
+            if previews:
+                try:
+                    recall_offer = await offer_recall(
+                        self._session, window=window_row, actor_id=self._actor_id, ids=list(previews),
+                        connector=recall_connector, source_turn_id=current_turn_id,
+                        prompt="\n".join([user_text, *previews.values(), *(c.text for c in contributions)]),
+                    )
+                except Exception as exc:  # noqa: BLE001 - 无法核实时不提供撤回选项
+                    logger.info("本轮没有可核实的撤回目标 type=%s", type(exc).__name__)
+                if recall_offer and any(
+                    original_text.get(item.message_id) != item.text for item in recall_offer.targets.values()
+                ):
+                    recall_offer = None
+                if recall_offer:
+                    # 原文只做执行前比对。行为侧看同一份已裁剪的文字，引用按消息 ID 对齐。
+                    keys = {item.message_id: key for key, item in recall_offer.targets.items()}
+                    recall_offer = replace(
+                        recall_offer, previews={key: previews[mid] for mid, key in keys.items()},
+                        reply_to=(keys.get(quoted.message_id if quoted else "", "outside_candidates")
+                                  if reply_reference is not None else None),
+                    )
+                    # 只有继续分支才使用这份语言上下文。独占撤回时直接以回执结束。
+                    contributions.append(ContextContribution(
+                        lane="capabilities",
+                        text="本轮没有执行撤回。只依据已有记录描述动作结果，正文不能发起撤回。",
+                        origin=Origin.verified_source, visibility=Visibility.actor_private,
+                        token_budget=DEFAULT_BUDGETS["capabilities"],
+                    ))
         for msg in prompt_history:
             if quoted is not None and msg.message_id == quoted.message_id:
                 continue
@@ -2649,6 +2681,14 @@ class ContextCompiler:
             # 由她自己决定（人设自由度），代码只负责把事实摆出来。
             if getattr(msg, "retracted_at", None) is not None:
                 content = f"{content}{RETRACTED_NOTE}"
+            elif not is_group and role == "user" and msg.handled_as == "ignored":
+                # An unanswered request is not evidence that the character acted on it.
+                # Keep the annotation scoped to the original private history entry.
+                when = ""
+                if history_local_now and msg.created_at and msg.created_at.tzinfo:
+                    local = msg.created_at.astimezone(history_local_now.tzinfo)
+                    when = f"{local:%Y-%m-%d %H:%M}，"
+                content += f"（会话记录：{when}当时这条没有回复，不能据此认定你做过对方请求的事。）"
             # 她自己撤回的那条：措辞换成第一人称（谁撤回的不能混）。
             #
             # 为什么**不**剔除：撤回发生在她说出口之后，平台的对话里已经没有
@@ -2656,6 +2696,10 @@ class ContextCompiler:
             # 自己上一条回复在说什么（和入站"已看过"那条同理）。
             if getattr(msg, "recalled_at", None) is not None:
                 content = f"{content}{SELF_RECALLED_NOTE}"
+            elif msg.role == "actor" and getattr(msg, "recall_state", None) == "uncertain":
+                content += "（我尝试过撤回，结果还没有确认。）"
+            elif msg.role == "actor" and getattr(msg, "recall_state", None):
+                content += "（我尝试过撤回，没有成功。）"
             if msg.origin in {Origin.external_observation, Origin.verified_source} or msg.attachment_display:
                 content = _wrap_external_data(content, kind="history")
                 external_data_present = True
@@ -2670,13 +2714,6 @@ class ContextCompiler:
             mark = history_marks.get(msg.message_id) if role == "user" else None
             if mark:
                 content = f"{MESSAGE_ID_MARKER.format(token=mark)} {content}"
-            # 她自己说的、**现在还真撤得动**的那几条：前面标注撤回短号。
-            #
-            # 只标"查过确实能撤"的（见 `recallable_refs`），否则她照着写
-            # `<<撤回 rXXXX>>` 会被五道闸拒——那正是"列了做不到的动作"。
-            recall_ref = recall_refs.get(msg.message_id) if role != "user" else None
-            if recall_ref:
-                content = f"{RECALL_REF_MARKER.format(ref=recall_ref)} {content}"
             annotated.append(
                 CompiledMessage(
                     role=role,
@@ -2887,6 +2924,22 @@ class ContextCompiler:
             ]
         compiled_meta["system_message_count"] = len(system_messages)
         annotated = system_messages + annotated
+        # Use the same frozen profile as generation, without expression-only material.
+        recall_persona = ""
+        if recall_offer:
+            behavior_entries = visible_entries(
+                persona.profile, purpose="dialogue", audience="group" if is_group else "private",
+                decision=True,
+            )
+            behavior_text = "\n\n".join(part for part in (
+                legacy_narrative(persona.system_prompt, dialogue_entries),
+                format_traits(persona.traits), render_entries(behavior_entries),
+            ) if part)
+            recall_persona = "\n".join(
+                behavior_text if c.lane == "persona" else c.text
+                for c in contributions
+                if c.lane in {"persona", "constraints", "scenario"} and c.origin == Origin.user_statement
+            )
         return CompiledContext(
             messages=[ChatMessageIn(role=m.role, content=m.content) for m in annotated],
             contributions=contributions,
@@ -2900,6 +2953,8 @@ class ContextCompiler:
             reply_ids=dict(reply_ids),
             experience=experience,
             read_quote=read_quote,
+            recall_offer=recall_offer,
+            recall_persona=recall_persona,
         )
 
     async def _has_replyable_ids(self, window_id: str) -> bool:

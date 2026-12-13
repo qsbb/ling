@@ -93,10 +93,10 @@ ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PIP_NO_CACHE_DIR=1
 
 WORKDIR /build
-COPY pyproject.toml README.md ./
 ARG PIP_INDEX_URL=""
 RUN pip install --no-cache-dir --retries 5 --timeout 60 \
       ${PIP_INDEX_URL:+--index-url ${PIP_INDEX_URL}} build hatchling
+COPY pyproject.toml README.md ./
 COPY src ./src
 # pyproject 的 wheel 包含渠道连接器，镜像中必须保留它。
 COPY connectors ./connectors

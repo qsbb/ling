@@ -3682,20 +3682,88 @@ def test_stale_lock_with_dead_pid_is_taken_over(
     assert not (out / ".backup.lock").exists()
 
 
-def test_lock_without_pid_file_is_taken_over(
-    tmp_path: Path, backup_env: dict[str, object]
+@pytest.mark.parametrize("pid_text", [None, "", "invalid", "0"])
+def test_lock_without_published_pid_is_not_taken_over(
+    tmp_path: Path, backup_env: dict[str, object], pid_text: str | None
 ) -> None:
-    """锁目录存在但没写 PID（崩溃在写 PID 之前）：同样接管。"""
+    """A contender must not remove a lock whose owner might still be initializing."""
     env = backup_env["env"]
     assert isinstance(env, dict)
     out = tmp_path / "backup-out"
     out.mkdir()
-    _seed_lock(out, None)
+    lock = _seed_lock(out, None)
+    if pid_text is not None:
+        (lock / "pid").write_text(pid_text, encoding="utf-8")
 
     run = _run_backup_in(out, env)
-    assert run.proc.returncode == 0, run.outputs()
-    assert "接管" in run.proc.stderr
+    assert run.proc.returncode == 6, run.outputs()
+    assert "尚未发布" in run.proc.stderr
+    assert run.calls("DOCKER_CALLS") == []
+    assert not list(out.glob("manifest-*.txt"))
+    assert lock.is_dir()
+    if pid_text is None:
+        assert not (lock / "pid").exists()
+    else:
+        assert (lock / "pid").read_text(encoding="utf-8") == pid_text
+    recovered = _run_backup_with(out, env, "--force-unlock")
+    assert recovered.proc.returncode == 0, recovered.outputs()
+    assert not lock.exists()
+
+
+def test_second_backup_cannot_take_over_between_mkdir_and_pid(
+    tmp_path: Path, backup_env: dict[str, object]
+) -> None:
+    env, bin_dir = backup_env["env"], backup_env["bin"]
+    assert isinstance(env, dict) and isinstance(bin_dir, Path)
+    out = tmp_path / "backup-out"
+    out.mkdir()
+    held, resume = tmp_path / "holder-created-lock", tmp_path / "resume-holder"
+    _write_executable(bin_dir / "mkdir", """#!/bin/bash
+/bin/mkdir "$@" || exit "$?"
+if [[ "$1" == */.backup.lock && -n "${BACKUP_TEST_HELD:-}" ]]; then
+  : > "$BACKUP_TEST_HELD"
+  while [[ ! -e "$BACKUP_TEST_RESUME" ]]; do sleep 0.01; done
+fi
+""")
+    first = subprocess.Popen(
+        _backup_argv(out, None), cwd=out.parent,
+        env=dict(env, BACKUP_TEST_HELD=os.fspath(held), BACKUP_TEST_RESUME=os.fspath(resume)),
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        until = time.monotonic() + 10
+        while not held.is_file() and first.poll() is None and time.monotonic() < until:
+            time.sleep(0.01)
+        assert held.is_file(), "first backup never reached the lock initialization window"
+        assert not (out / ".backup.lock" / "pid").exists()
+        contender = _run_backup_in(out, env)
+        assert contender.proc.returncode == 6, contender.outputs()
+        assert contender.calls("DOCKER_CALLS") == []
+        assert (out / ".backup.lock").is_dir()
+    finally:
+        resume.touch()
+        _, stderr = first.communicate(timeout=30)
+    assert first.returncode == 0, stderr
+    assert len(list(out.glob("manifest-*.txt"))) == 1
     assert not (out / ".backup.lock").exists()
+
+
+def test_stale_lock_is_not_reclaimed_while_another_contender_is_checking(
+    tmp_path: Path, backup_env: dict[str, object]
+) -> None:
+    env = backup_env["env"]
+    assert isinstance(env, dict)
+    out = tmp_path / "backup-out"
+    out.mkdir()
+    lock = _seed_lock(out, _dead_pid())
+    mark = lock / ".reclaim"
+    mark.mkdir()
+
+    run = _run_backup_in(out, env)
+    assert run.proc.returncode == 6, run.outputs()
+    assert "正在检查备份锁" in run.proc.stderr
+    assert run.calls("DOCKER_CALLS") == []
+    assert mark.is_dir()
 
 
 def test_force_unlock_clears_a_live_lock(

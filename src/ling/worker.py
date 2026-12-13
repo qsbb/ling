@@ -247,6 +247,7 @@ async def _link_entity_for(
 
 async def _extract_candidates(
     *, user_text: str, actor_text: str, is_group: bool, dossier_labels: list[dict] | None = None,
+    impression_choices: tuple[str, ...] = (),
 ) -> list:
     """用模型提炼候选断言；模型不可用时退回正则。
 
@@ -280,7 +281,7 @@ async def _extract_candidates(
                     role="user",
                     content=build_prompt(
                         user_text=user_text, actor_text=actor_text, is_group=is_group,
-                        dossier_labels=dossier_labels,
+                        dossier_labels=dossier_labels, impression_choices=impression_choices,
                     ),
                 )
             ]
@@ -307,7 +308,11 @@ async def _extract_candidates(
                 if chunk.delta:
                     chunks.append(chunk.delta)
         # 模型明确给出空结果，说明"确实没有可记的"，不用正则硬凑
-        return parse_candidates("".join(chunks), dossier_count=len(dossier_labels or []) if terminal == "stop" else 0)
+        return parse_candidates(
+            "".join(chunks),
+            dossier_count=len(dossier_labels or []) if terminal == "stop" else 0,
+            impression_count=len(impression_choices) if terminal == "stop" and not is_group else 0,
+        )
     except Exception as exc:  # noqa: BLE001 - 提炼失败不能影响主流程
         # **只记异常类型是不够的**：`ModelError` 有十几种原因（超时、限流、
         # 密钥无效、职责没绑…），类型名一律是 "ModelError"，光看它没法排查。
@@ -498,11 +503,8 @@ async def handle_memory_extract(payload: dict) -> None:
     - worker 异步提取，主回复不被阻塞
     - 提取失败只是"暂缓写长期记忆"，原始事件不丢，可重放
 
-    这里用**确定性规则**提取，不调用模型：
-    - 用户明确陈述的偏好/事实 → Assertion 候选（带来源事件）
-    - 每轮对话 → Episode（情节）
-    需要更强的语义提取时，把本函数换成调用 memory.extract 模型即可，
-    接口与准入规则不变。
+    一次提炼可同时选择有依据的用户陈述与角色表达过的相处感受。
+    后者作为窗口私有的原句保存，不更新关系分数。
     """
     from sqlalchemy import and_, or_, select
 
@@ -516,6 +518,12 @@ async def handle_memory_extract(payload: dict) -> None:
     turn_id = payload.get("turn_id")
     user_text = str(payload.get("user_text") or "")
     actor_text = str(payload.get("actor_text") or "")
+    needs_receipt = bool(payload.get("read_confirmed_reply"))
+
+    def usable_reply():
+        completed = completed_actor_message()
+        return completed & Message.delivery_confirmed_at.is_not(None) if needs_receipt else completed
+
     # 来源作用域必须跟随产生它的窗口，不能固定写 subject_private：
     # 群里说的话固定写成私聊事实，就是跨受众泄漏（此前实现的问题）。
     source_visibility = str(payload.get("source_visibility") or "subject_private")
@@ -565,6 +573,8 @@ async def handle_memory_extract(payload: dict) -> None:
             window = await session.get(Window, window_id)
             if window is None or window.visibility != source_visibility:
                 return
+            if not is_group and window.channel != "web":
+                needs_receipt = True
             sender_match = Message.sender_subject_id == subject_id
             if not is_group and window.subject_id == subject_id:
                 sender_match = or_(
@@ -573,6 +583,7 @@ async def handle_memory_extract(payload: dict) -> None:
             sources = select(Message).where(
                 Message.turn_id == turn_id, Message.window_id == window_id, Message.role == "user",
                 sender_match, Message.retracted_at.is_(None), Message.memory_hidden_at.is_(None),
+                Message.recalled_at.is_(None),
             )
             matches = list(await session.scalars(sources.limit(2)))
             if len(matches) > 1:
@@ -582,6 +593,11 @@ async def handle_memory_extract(payload: dict) -> None:
                 return
             source = matches[0]
             source_ids.append(f"message:{source.id}")
+            if needs_receipt and is_group:
+                actor_text = await session.scalar(select(Message.text).where(
+                    Message.turn_id == turn_id, Message.window_id == window_id,
+                    usable_reply(),
+                ).order_by(Message.sequence.desc()).limit(1)) or ""
             from ling.domains.memory.experience import has_forward_preview
 
             # The inbound display preview contains other people's words, not
@@ -604,8 +620,9 @@ async def handle_memory_extract(payload: dict) -> None:
         from ling.domains.memory.extract import (
             MAX_CANDIDATES,
             Candidate,
+            ImpressionPick,
             ObjectMention,
-            expressed_impression,
+            expressed_impressions,
             fact_operation,
             gate,
         )
@@ -614,18 +631,37 @@ async def handle_memory_extract(payload: dict) -> None:
 
         dossier = (
             await organizer.prepare(
-                session, window.actor_id, subject_id, source, completed_reply=completed_actor_message,
+                session, window.actor_id, subject_id, source, completed_reply=usable_reply,
             )
             if source is not None and window is not None and not is_group else None
         )
-        usable = dossier is not None and bool(dossier.choices)
-        dossier_digest = dossier.digest() if dossier and usable else ""
+        source_text = source.text if source is not None else user_text
+        reply_id = None
+        choices: tuple[str, ...] = ()
+        if source is not None and window is not None and not is_group:
+            # IM 只能读取确认送达的原话。Web 直接使用完成轮的最终回复。
+            replies = list(await session.scalars(select(Message).where(
+                Message.turn_id == turn_id, Message.window_id == window_id, usable_reply(),
+            ).limit(2)))
+            reply = replies[0] if len(replies) == 1 else None
+            actor_text = ""
+            if reply is not None:
+                actor_text = reply.text
+                if (
+                    source_visibility in {"subject_private", "window_private"} and window.subject_id == subject_id
+                    and not source.context_sources and not reply.context_sources
+                ):
+                    reply_id = reply.id
+                    choices = expressed_impressions(actor_text)
+        options: dict[str, Any] = {}
+        dossier_digest = ""
+        if dossier and dossier.choices and dossier.reply.text == actor_text:
+            options["dossier_labels"] = [{"field": c.field, "value": c.value} for c in dossier.choices]
+            dossier_digest = dossier.digest()
+        if len(choices) > 1:
+            options["impression_choices"] = choices
         candidates = await _extract_candidates(
-            user_text=source.text if source is not None else user_text,
-            actor_text=dossier.reply.text if dossier and usable else actor_text,
-            is_group=is_group,
-            **({"dossier_labels": [{"field": c.field, "value": c.value} for c in dossier.choices]}
-               if dossier and usable else {}),
+            user_text=source_text, actor_text=actor_text, is_group=is_group, **options,
         )
         # **第二次栅栏**：模型提炼是慢操作（可能几十秒）。前面那次检查之后
         # 用户完全可能已经点了删除——不在这里再确认一次，提炼结果就会在
@@ -633,7 +669,10 @@ async def handle_memory_extract(payload: dict) -> None:
         await session.execute(select(Subject.id).where(Subject.id == subject_id).with_for_update())
         if source is not None:
             source = await session.get(Message, source.id, populate_existing=True, with_for_update=True)
-            if source is None or source.retracted_at is not None or source.memory_hidden_at is not None:
+            if (
+                source is None or source.text != source_text or source.retracted_at is not None
+                or source.memory_hidden_at is not None or source.recalled_at is not None
+            ):
                 return
         if not await claim_still_valid(session):
             logger.info(
@@ -645,7 +684,7 @@ async def handle_memory_extract(payload: dict) -> None:
             await organizer.record(
                 session, window.actor_id, subject_id, source, dossier,
                 [c for c in candidates if isinstance(c, DossierPick)], dossier_digest,
-                completed_reply=completed_actor_message,
+                completed_reply=usable_reply,
             )
 
         # The long-term index keeps the user's account of the conversation.
@@ -658,7 +697,6 @@ async def handle_memory_extract(payload: dict) -> None:
             previous = await preceding_message(
                 session, window=window, subject_id=subject_id, source=source,
             )
-        source_text = source.text if source is not None else user_text
         if source_text.strip():
             episode_id = await service.record_episode(
                 subject_id=subject_id,
@@ -681,12 +719,17 @@ async def handle_memory_extract(payload: dict) -> None:
                         episode, source_text=source_text, window=window, mentions=mentions[:MAX_CANDIDATES],
                     )
 
-        if source is not None and not is_group and source_visibility in {"subject_private", "window_private"}:
-            replies = list(await session.scalars(select(Message).where(
-                Message.turn_id == turn_id, Message.window_id == window_id, completed_actor_message(),
-            ).limit(2).with_for_update()))
-            if len(replies) == 1 and (impression := expressed_impression(replies[0].text)) is not None:
-                reply = replies[0]
+        picks = [c.index for c in candidates if isinstance(c, ImpressionPick)]
+        # 单句保持既有原文留存。多句只有明确选中一条才留存，不能用首条代替未选择。
+        impression = choices[0] if len(choices) == 1 else None
+        if len(choices) > 1 and len(picks) == 1:
+            impression = choices[picks[0]]
+        if source is not None and reply_id and impression:
+            reply = await session.scalar(select(Message).where(
+                Message.id == reply_id, Message.turn_id == turn_id, Message.window_id == window_id,
+                Message.text == actor_text, usable_reply(),
+            ).execution_options(populate_existing=True).with_for_update())
+            if reply is not None and not reply.context_sources:
                 await service.propose(
                     MemoryProposal(
                         proposal_id=f"auto:{turn_id}:{ACTOR_IMPRESSION_SLOT}",
@@ -778,13 +821,22 @@ async def handle_relationship_update(payload: dict) -> None:
         "你错了，别这样" 同时含"别"和"你错了"，若先判 boundary，
         就丢掉了"信任下降"这个更重要的信号（实测暴露）。
         """
-        if re.search(r"(烦|讨厌|生气|失望|你错了|受够了|不高兴)", text):
+        from ling.domains.personal_facts import reported_speech
+
+        if reported_speech(text):
+            return None
+        # 只从明确指向角色的陈述推断冲突。工作烦恼和礼貌用语不扣信任。
+        if re.search(
+            r"(?:^|[，,。！!\n])\s*(?:你错了|你让我(?:很|太)?(?:失望|生气|不高兴)"
+            r"|我(?:真的|很)?(?:讨厌你|受够你了|生你的气|对你(?:很|太)?失望))"
+            r"(?=$|[，,。！!\n])", text,
+        ):
             return "conflict"
         if re.search(r"(谢谢|辛苦|感谢|有你真好|抱抱)", text):
             return "warmth"
-        if re.search(r"(不要|别|不准|我不喜欢这样|别这样)", text):
+        if re.search(r"^(?:请|以后|麻烦)?(?:不要|别(?!人|的)|不准|我不喜欢这样)", text.strip()):
             return "boundary"
-        if re.search(r"(我叫|我喜欢|我住|我在做|我的)", text):
+        if re.match(r"我(?:叫|喜欢|住在|在做)", text.strip()) and not re.search(r"[?？]", text):
             return "disclosure"
         return None
 
@@ -798,7 +850,8 @@ async def handle_relationship_update(payload: dict) -> None:
         if not await claim_still_valid(session) or await session.scalar(
             select(Message.id).where(
                 Message.turn_id == turn_id, Message.role == "user",
-                Message.memory_hidden_at.is_not(None),
+                (Message.memory_hidden_at.is_not(None) | Message.retracted_at.is_not(None)
+                 | Message.recalled_at.is_not(None)),
             ).limit(1)
         ):
             return
@@ -807,9 +860,10 @@ async def handle_relationship_update(payload: dict) -> None:
             Message.retracted_at.is_(None), Message.memory_hidden_at.is_(None),
         ).order_by(Message.sequence.desc()).limit(1))
         special = interaction_kind(source.text) if source is not None else None
-        kind = special or _classify(user_text)
+        kind = special or _classify(source.text if source is not None else user_text)
         if kind is not None:
-            await RelationshipService(session).record_event(
+            actor_id = get_settings().actor_id
+            await RelationshipService(session, actor_id=actor_id).record_event(
                 subject_id=subject_id,
                 kind=kind,
                 origin=Origin.user_statement,
@@ -822,7 +876,7 @@ async def handle_relationship_update(payload: dict) -> None:
             # 窗口局部情绪：带具体原因，绝不跨窗口（ADR-0004 修正）。
             # 另给一条强度很低的全局趋势，让"一个人有连续心情"成立，
             # 但不携带原因与对象。
-            affect = AffectService(session)
+            affect = AffectService(session, actor_id=actor_id)
             window_id = payload.get("window_id")
 
             async def _bump(
@@ -1869,6 +1923,7 @@ async def _run_deferred_turn(
         secret_reader=_SECRET_CACHE.get,
         speak_lease=SpeakLeaseStore(),
         deliver_gate=_still_allowed,
+        allow_self_recall=False,  # 续发任务没有新的入站，不能再选择一次动作。
     )
     queue = await coordinator.run_turn(
         window_id=window_id,
@@ -2431,10 +2486,12 @@ async def handle_proactive_dispatch(payload: dict) -> None:
             effective = await config.effective()
             voice = VoiceReplyService(session, settings=settings)
             conversation = ConversationService(session, actor_id=settings.actor_id)
+            script = str(opportunity.draft_text or "")
+            source_bound = opportunity.target_window_id is not None
             view = await conversation.add_message(
                 window.id,
                 role="actor",
-                text=str(opportunity.draft_text or ""),
+                text="" if source_bound else script,
                 turn_id=f"proactive_{opportunity.id}",
                 origin=Origin.simulated,
             )
@@ -2461,6 +2518,15 @@ async def handle_proactive_dispatch(payload: dict) -> None:
                     subject_id=opportunity.subject_id,
                     config_reader=config,
                 )
+                if valid and source_bound:
+                    block = await share_decision(session, opportunity, now=utcnow())
+                    if block is not None:
+                        if block.terminal:
+                            opportunity.draft_text = None
+                        opportunity.last_gate_allowed = False
+                        opportunity.last_gate_reasons = [block.reason]
+                        opportunity.last_gate_at = utcnow()
+                        return False
                 if valid and binding is not None:
                     return await bound_delivery_target_allowed(
                         session, opportunity_id=opportunity.id, window_id=window.id, config_reader=config,
@@ -2474,20 +2540,25 @@ async def handle_proactive_dispatch(payload: dict) -> None:
                     prepared=prepared,
                     subject_id=opportunity.subject_id,
                     allowed=allowed,
+                    speech_text=script,
                 ):
                     await record_voice_reply(session, message)
                     await session.commit()
                     return "failed"
+                if not await allowed():
+                    message.speech_delivery_state = "cancelled"
+                    if message.audio_asset_id:
+                        await voice.media.soft_delete(message.audio_asset_id, reason="reply_cancelled")
+                        message.audio_asset_id = None
+                    await record_voice_reply(session, message)
+                    await session.commit()
+                    return "failed"
+                message.text = script
                 if connector is None:
                     message.speech_delivery_state = "delivered"
                     await record_voice_reply(session, message)
                     await session.commit()
                     return "delivered"
-                if not await allowed():
-                    message.speech_delivery_state = "cancelled"
-                    await record_voice_reply(session, message)
-                    await session.commit()
-                    return "failed"
                 delivered = await voice.deliver(
                     message,
                     connector=connector,
@@ -2609,10 +2680,14 @@ async def handle_proactive_draft(payload: dict) -> None:
                 bool(choice.explicit and choice.rejected),
             )
 
+        from functools import partial
+
+        from ling.kernel.continuity_sharing import activity_draft_context
         from ling.kernel.intent_handoff import speech_source_available
 
         stats = await draft_bound_pending(
             intent_source_ok=speech_source_available,
+            activity_input=partial(activity_draft_context, timezone=settings.user_timezone),
             actor_id=settings.actor_id,
             router=router,
             config=config,
@@ -3037,6 +3112,7 @@ async def _reply_in_group_window(  # noqa: ANN001
         persona_id=snapshot.persona,
         cancels=CancelRegistry(),
         stage_reply_for_delivery=is_focused or not allow_delivery,
+        deliver_gate=lambda: current_worker_source(session, window, getattr(result, "target_message_id", None)),
         # 群聊自动回复同样走记忆检索：没有这个读取器就只能用环境变量那套。
         secret_reader=_SECRET_CACHE.get,
     )
@@ -3048,6 +3124,7 @@ async def _reply_in_group_window(  # noqa: ANN001
         # 这里把批次文本作为"她正在回什么"的输入。
         user_text=result.batch_text,
         focus_only=is_focused,
+        recall_connector=await _connector_for_window(window) if allow_delivery and not is_focused else None,
         current_message_platform_id=focus_platform_id,
         **({"qq_browse": qq_browse} if qq_browse is not None else {}),
         **({"jargon_audience": result.jargon_audience} if getattr(result, "jargon_audience", None) else {}),
@@ -3090,6 +3167,11 @@ async def _reply_in_group_window(  # noqa: ANN001
                 reply_text = draft.text
             expression = data.get("expression") or expression
             actions, reply_target = read_light_interactions(data)
+            if name == "turn.completed" and data.get("decision") == "recall" and data.get("recall_result"):
+                recall = data["recall_result"]
+                if evidence is not None:
+                    evidence.status, evidence.reason = "model_silence", f"self_recall_{recall['state']}"
+                return False, recall["note"]
             if evidence is not None and data.get("decision") == "silence":
                 evidence.status, evidence.reason = "model_silence", "model_chose_silence"
             if name == "turn.failed":
@@ -3262,7 +3344,7 @@ async def _reply_in_group_window(  # noqa: ANN001
         return False, "回复文本为空"
 
     service = DeliveryService(session)
-    plan_id = f"focus_{result.target_message_id}" if is_focused else f"plan_{new_id('attn')}"
+    plan_id = f"focus_{result.target_message_id}" if is_focused else f"plan_{turn.id}"
     sent = 0
     confirmed = 0
     uncertain_voice = False
@@ -4059,7 +4141,7 @@ async def handle_attention_tick(payload: dict) -> None:
             if mode != "off" and snapshot is not None and window is not None:
                 readiness = make_focused_readiness(
                     session=session, window=window, policy=snapshot.config.dialogue,
-                    timezone=settings.user_timezone,
+                    timezone=settings.user_timezone, life_policy=snapshot.config.life,
                 )
                 selection = make_focused_chooser(
                     session=session, window_id=window_id, router=router, config=snapshot.config,
@@ -4139,6 +4221,8 @@ async def handle_attention_tick(payload: dict) -> None:
                         if result.focused:
                             result = await scheduler.confirm_focused_action(result)
                         replied += 1
+                    elif delivery_evidence.reason.startswith("self_recall_"):
+                        result = await scheduler.mark_self_recall(result, reason=failure)
                     else:
                         reply_failed += 1
                         # **如实反映"决定回但没发出去"**：消息的 handled_as
@@ -4526,19 +4610,10 @@ async def handle_life_plan(payload: dict) -> None:
             test_mode_default=settings.test_mode,
         )
         effective = await config.effective()
-        # 排日程**没有自己的职责**（`planning` 至今没有实现，见
-        # RESERVED_PROFILES），只能借一个。借的顺序写在这里，判据用同一份
-        # `resolve_profile`：优先 `memory.extract`（"想清楚再写"那条路），
-        # 它不可用再借主对话。
-        #
-        # 这是**应用层给自己找模型的降级**，不是职责回退：它不会出现在设置页
-        # 的「实际生效」里——那一列只报职责自己的解析结果，否则又变成
-        # "界面一个说法、运行另一个说法"。
-        profile = (
-            "memory.extract"
-            if effective.resolve_profile("memory.extract").usable
-            else "dialogue.fast"
-        )
+        # 旧版日程任务与时间线共用同一选择，停用后也不能另找对话模型。
+        profile = "life.plan"
+        if not effective.resolve_profile(profile).usable:
+            return
         # **必须告诉它现在几点**。不说的话模型会顺着"今天"排上午的时间，
         # 而此刻已经是下午/晚上——那些时段全被"过去不排"的规则丢掉，
         # 结果是"parsed=3 但 created=0"（实测在部署实例上就是这样）。
@@ -4661,9 +4736,11 @@ async def _advance_timeline_boundaries(
         PresenceService,
     )
     from ling.kernel.desktop_activity import offer_activity
+    from ling.settings.service import published_life_policy
 
     activity = ActivityService(session, actor_id=actor_id)
-    presence = PresenceService(session, actor_id=actor_id)
+    presence = PresenceService(session, actor_id=actor_id, policy=await published_life_policy(session))
+    await presence.settle_rest_boundary(now=now)
     view = await boundary_view(session, actor_id=actor_id, now=now)
     await offer_activity(session, actor_id=actor_id, view=view, now=now)
     actions: list[str] = []
@@ -4720,6 +4797,10 @@ async def _advance_timeline_boundaries(
         if started.created:
             from ling.kernel.independent_activity import offer
 
+            # Only reading snapshots during a quiet week keeps projecting from the
+            # same high-energy row, so a later recovery never has a low starting point.
+            # Settle once on the actual transition, not on every read or repeated tick.
+            await presence.settle(now=now)
             await offer(session, actor=actor_id, activity_id=started.activity.activity_id, now=now)
         if started.action == "existing":
             progressed = await activity.advance_simulation(segment.segment_id, now=now, active=True)
@@ -4856,7 +4937,6 @@ async def handle_life_tick(payload: dict) -> None:
     async with session_scope() as session:
         agenda = AgendaService(session, actor_id=actor_id)
         routine = await agenda.routine()
-        presence = PresenceService(session, actor_id=actor_id)
         activity = ActivityService(session, actor_id=actor_id)
 
         if await _new_timeline_owns(session, actor_id=actor_id):
@@ -4867,6 +4947,10 @@ async def handle_life_tick(payload: dict) -> None:
                 logger.info("时间轴边界推进: %s", ", ".join(actions))
             return
 
+        from ling.settings.service import published_life_policy
+
+        presence = PresenceService(session, actor_id=actor_id, policy=await published_life_policy(session))
+        await presence.settle_rest_boundary(now=now)
         awake = routine.is_awake(now)
         # Legacy plans advance independently of both attention and the newer segment timeline.
         scheduled = [a for a in await activity.scheduled() if a.plan_id and not a.schedule_segment_id]
@@ -4960,6 +5044,32 @@ async def handle_memory_archive(payload: dict) -> None:
         )
 
 
+_SUMMARY_SCOPE = "window.summary.rewrite"
+
+
+def _summary_revision():
+    """同一窗口只记最近一次成功结果的指纹。正文、来源或覆盖范围变化都需要重算。"""
+    from sqlalchemy import Text, func
+
+    from ling.infra.models import WindowContext
+
+    material = func.json_build_array(
+        WindowContext.id, WindowContext.summary_through_sequence, WindowContext.summary_message_count,
+        WindowContext.context_sources, WindowContext.summary,
+    ).cast(Text)
+    return func.encode(func.sha256(func.convert_to(material, "UTF8")), "hex")
+
+
+def _summary_pending():
+    from ling.infra.models import IdempotencyKey, WindowContext
+
+    return ~select(IdempotencyKey.id).where(
+        IdempotencyKey.scope == _SUMMARY_SCOPE,
+        IdempotencyKey.key == WindowContext.window_id,
+        IdempotencyKey.result_ref == _summary_revision(),
+    ).correlate(WindowContext).exists()
+
+
 @handler("window.summary")
 async def handle_window_summary(payload: dict) -> None:
     """用模型把确定性摘要在后台换成更连贯的版本（可选，失败不影响主链）。
@@ -4977,11 +5087,12 @@ async def handle_window_summary(payload: dict) -> None:
     3. **重写后长度不能明显缩水**。模型很容易把十条压成一句"聊了聊近况"，
        那等于悄悄丢信息；缩到 40% 以下就不采纳。
     """
-    from sqlalchemy import select, update
+    from sqlalchemy import func, select, update
+    from sqlalchemy.dialects.postgresql import insert
 
     from ling.domains.conversation.context_sources import context_sources_available
-    from ling.infra.models import WindowContext, utcnow
-    from ling.infra.security import SecretBox
+    from ling.infra.models import IdempotencyKey, WindowContext, utcnow
+    from ling.infra.security import SecretBox, new_id
     from ling.settings.service import ConfigService
 
     window_id = str(payload.get("window_id") or "")
@@ -4995,15 +5106,24 @@ async def handle_window_summary(payload: dict) -> None:
 
     settings = get_settings()
     async with session_scope() as session:
-        ctx = (
+        # 两天的任务、重放和过期租约可能撞在一起。只互斥同窗口的改写，
+        # 不拿窗口行锁等待模型，保留聊天、撤回与更正的写入机会。
+        key = f"{_SUMMARY_SCOPE}:{window_id}"
+        if not await session.scalar(select(func.pg_try_advisory_xact_lock(func.hashtextextended(key, 0)))):
+            return
+        current = (
             await session.execute(
-                select(WindowContext).where(
-                    WindowContext.window_id == window_id, context_sources_available(WindowContext),
+                select(WindowContext, _summary_revision()).where(
+                    WindowContext.window_id == window_id, _summary_pending(),
+                    context_sources_available(WindowContext),
                 )
             )
-        ).scalar_one_or_none()
-        original = (ctx.summary or "") if ctx is not None else ""
-        if ctx is None or not original.strip():
+        ).one_or_none()
+        if current is None:
+            return
+        ctx, revision = current
+        original = ctx.summary or ""
+        if not original.strip():
             return
 
         config = ConfigService(
@@ -5034,11 +5154,20 @@ async def handle_window_summary(payload: dict) -> None:
             update(WindowContext).where(
                 WindowContext.id == ctx.id,
                 WindowContext.updated_at == ctx.updated_at,
+                _summary_revision() == revision,
                 context_sources_available(WindowContext),
-            ).values(summary=rewritten[:8000], updated_at=utcnow()).returning(WindowContext.id)
+            ).values(summary=rewritten[:8000], updated_at=utcnow()).returning(_summary_revision())
         )
         if saved is None:
             return
+        # 同事务记录改写后的版本。模型失败或来源已变化时不消费这次机会。
+        await session.execute(
+            insert(IdempotencyKey).values(
+                id=new_id("idem"), scope=_SUMMARY_SCOPE, key=window_id, result_ref=saved,
+            ).on_conflict_do_update(
+                index_elements=["scope", "key"], set_={"result_ref": saved, "created_at": utcnow()},
+            )
+        )
         logger.info("window.summary 已重写 window=%s（%d -> %d 字）", window_id, len(original), len(rewritten))
 
 
@@ -5218,49 +5347,45 @@ async def enqueue_window_summaries(limit: int = 20) -> int:
     - 每次最多 ``limit`` 个，避免一次投递把 outbox 刷满。
     - 用日期桶做幂等键：同一天同一个窗口只投一次。
 
-    **重复投递是安全的**：处理器只换措辞、不推进覆盖范围，
-    最坏情况是多花一次模型调用，不会让数据错。
+    已成功改写的同一份材料跨日跳过。重放旧任务时，处理器会再核对一次。
     """
-    from datetime import UTC, datetime, timedelta
+    from sqlalchemy import case, func, select
+    from sqlalchemy.dialects.postgresql import insert
 
-    from sqlalchemy import select
-
+    from ling.domains.conversation.context_sources import context_sources_available
     from ling.infra.models import WindowContext
 
-    bucket = datetime.now(UTC).strftime("%Y-%m-%d")
-    since = datetime.now(UTC) - timedelta(hours=24)
-    created = 0
+    now = utcnow()
+    bucket = now.date().isoformat()
+    # 保留已有日桶键。超长窗口 ID 另用短键，以免单个窗口阻断整批投递。
+    prefix = f"maint_summary_{bucket}_"
+    task_id = case(
+        (func.length(WindowContext.window_id) <= 64 - len(prefix), prefix + WindowContext.window_id),
+        else_=f"sum_{bucket}_" + func.md5(WindowContext.window_id),
+    )
     async with session_scope() as session:
         rows = (
-            (
-                await session.execute(
-                    select(WindowContext.window_id, WindowContext.summary)
-                    .where(
-                        WindowContext.summary.is_not(None),
-                        WindowContext.updated_at >= since,
-                    )
-                    .order_by(WindowContext.updated_at.desc())
-                    .limit(limit)
+            await session.execute(
+                select(task_id, WindowContext.window_id)
+                .where(
+                    WindowContext.updated_at >= now - timedelta(hours=24),
+                    func.btrim(WindowContext.summary, " \t\r\n") != "",
+                    _summary_pending(), context_sources_available(WindowContext),
+                    ~select(OutboxEvent.id).where(OutboxEvent.id == task_id).correlate(WindowContext).exists(),
                 )
+                .order_by(WindowContext.updated_at.desc(), WindowContext.window_id)
+                .limit(limit)
             )
-            .all()
+        ).all()
+        if not rows:
+            return 0
+        created_ids = await session.scalars(
+            insert(OutboxEvent).values([
+                {"id": event_id, "topic": "window.summary", "payload": {"window_id": window_id, "bucket": bucket}}
+                for event_id, window_id in rows
+            ]).on_conflict_do_nothing(index_elements=["id"]).returning(OutboxEvent.id)
         )
-        for window_id, summary in rows:
-            # 只有空白的摘要没必要重写——那不是"能改善的措辞"，
-            # 是"还没有摘要"。投进去只会让 handler 空跑一次。
-            if not (summary or "").strip():
-                continue
-            task_id = f"maint_summary_{bucket}_{window_id}"
-            if await session.get(OutboxEvent, task_id) is not None:
-                continue
-            session.add(
-                OutboxEvent(
-                    id=task_id,
-                    topic="window.summary",
-                    payload={"window_id": window_id, "bucket": bucket},
-                )
-            )
-            created += 1
+        created = len(created_ids.all())
     if created:
         logger.info("已投递窗口摘要重写 %d 条", created)
     return created

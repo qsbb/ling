@@ -426,6 +426,7 @@ async def test_candidate_api_auth_filters_overrides_and_permanent_block(settings
 async def test_bridge_delivers_pure_sticker_and_text_plus_sticker(
     tmp_path: Path, monkeypatch, model_text: str, expected_segments: list[list[str]], projection_fails: bool,
 ):
+    monkeypatch.setattr("ling.settings.service.published_group_reply_delivery_enabled", AsyncMock(return_value=True))
     settings = SimpleNamespace(data_dir=tmp_path)
     store = StickerStore(tmp_path / "stickers.json")
     store.add_sticker("赛后庆祝", "happy", _url("winner"))

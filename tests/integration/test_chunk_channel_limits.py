@@ -227,6 +227,7 @@ async def test_onebot_long_reply_every_part_fits_and_all_are_sent(web_env: TestE
     assert _squash("".join(handler.texts)) == _squash(text), "分段丢字了"
 
 
+@pytest.mark.usefixtures("enabled_group_replies")
 async def test_qqbot_group_long_reply_fits_the_current_passive_quota(web_env: TestEnv) -> None:
     handler = _RecordingHandler()
     connector = _qqbot_connector(handler)

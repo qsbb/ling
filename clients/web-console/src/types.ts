@@ -332,7 +332,7 @@ export interface ProfileView {
   fallback_model_id: string | null;
   enabled: boolean;
   /**
-   * `explicit` = 用户单独指定了这个模型；`slot` = 跟随默认槽位
+   * `explicit` = 用户单独指定了这个模型；`slot` = 跟随默认槽位或上游职责
    * （此时 provider_id / model_id 一定是空的）。
    */
   mode: BindingMode;
@@ -340,8 +340,15 @@ export interface ProfileView {
 
 export type BindingMode = 'explicit' | 'slot';
 
-/** 生效模型是怎么来的。**只有这三种**，界面按它分三种样式。 */
-export type ResolutionSource = 'explicit' | 'slot' | 'legacy_fallback' | 'unavailable';
+export type ResolutionSource = 'explicit' | 'slot' | 'inherited' | 'legacy_fallback' | 'unavailable';
+
+/** 今日有成功调用记录的模型路由。未覆盖的协议不能按零用量处理。 */
+export interface ProfileUsage {
+  profile: string;
+  calls: number;
+  tokens: number;
+  estimated: boolean;
+}
 
 /**
  * 一个职责**最后会跑哪个模型**——由服务端算好，前端只显示。
@@ -353,6 +360,8 @@ export interface ProfileResolution {
   profile: string;
   /** 该职责所属的槽位（嵌入/重排没有槽位 → null）。 */
   slot: string | null;
+  /** 该职责默认跟随的上游职责。旧版服务端不返回此字段。 */
+  follows?: string | null;
   source: ResolutionSource;
   effective: { provider_id: string; model_id: string } | null;
   /** 用户单独指定过什么。只有"指定了但没用上"时才非空（界面标「已回退」）。 */
@@ -397,6 +406,13 @@ export interface QuickConfigRow {
 export interface QuickConfigPreview {
   schema_version: string;
   rows: QuickConfigRow[];
+  /** 本身不被重置、但会随上游改变的职责。 */
+  inherited_changes?: Array<{
+    profile: string;
+    follows: string;
+    before: ProfileResolution['effective'];
+    after: ProfileResolution['effective'];
+  }>;
   /** 点确认后应当写入的那份草稿，原样发回 `saveDraft` 即可。 */
   profiles: ProfileDraftInput[];
   summary: {
@@ -412,6 +428,8 @@ export interface ResolveResponse {
   schema_version: string;
   slots: SlotView[];
   profile_resolutions: ProfileResolution[];
+  /** 草稿生效后实际提供检索能力的来源。旧服务端可能不返回。 */
+  memory_sources?: Record<string, MemorySource>;
 }
 
 export interface RevisionView {
@@ -1289,8 +1307,8 @@ export interface ProfileDraftInput {
   fallback_provider_id: string | null;
   fallback_model_id: string | null;
   enabled: boolean;
-  /** `slot` = 跟随该职责的默认槽位；此时上面两项会被服务端清成空串。 */
-  mode: BindingMode;
+  /** unbound 仅用于请求删除无默认来源的绑定，服务端不持久化该模式。 */
+  mode: BindingMode | 'unbound';
 }
 
 /* ---------------------------------------------------------------- 角色 */
@@ -1485,14 +1503,14 @@ export interface TurnFinalData {
   decision_hard?: boolean;
   model_status?: string;
   silent_ack?: boolean;
-  /**
-   * 她这一轮**提议撤回**的待确认项（后端 `kernel/turn.py` 的
-   * `_collect_recall_proposals`）。
-   *
-   * 只带 id 与人话说明，**不带被撤那条的正文**——撤回往往正是因为那段内容
-   * 不该再被复制一份（见 `_record_recall_proposal` 的 payload 注释）。
-   * 字段可选：旧服务端不会下发，前端按"这一轮没有提议"处理。
-   */
+  /** 自主撤回的执行结果。仅凭 decision 不能推断成功。 */
+  recall_result?: {
+    state: string;
+    message_id: string | null;
+    recalled_at: string | null;
+    note: string;
+  } | null;
+  /** 兼容旧版服务端下发的待确认项。 */
   recall_proposals?: RecallProposalRef[];
 }
 

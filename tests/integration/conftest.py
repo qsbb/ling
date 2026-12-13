@@ -153,6 +153,29 @@ async def logged_in(web_env: TestEnv) -> TestEnv:
     return web_env
 
 
+async def publish_group_reply_delivery(env: TestEnv, *, enabled: bool) -> None:
+    """发布配置：群聊回复是否真的发出去。
+
+    走的是和设置页同一条路（草稿 → 发布）。直接在库里改修订行会让本用例
+    绕开校验与 `_dialogue_to_dict`，测不到用户真正能改到的那个开关。
+    """
+    draft = await env.client.put(
+        "/v1/settings/draft",
+        json={"dialogue": {"group_reply_delivery_enabled": enabled}},
+    )
+    assert draft.status_code == 200, draft.text
+    published = await env.client.post(
+        "/v1/settings/publish", json={"revision": draft.json()["revision"]}
+    )
+    assert published.status_code == 200, published.text
+
+
+@pytest_asyncio.fixture
+async def enabled_group_replies(logged_in: TestEnv) -> None:
+    """只有验证自动群回复的用例显式开启。其他用例沿用真实默认配置。"""
+    await publish_group_reply_delivery(logged_in, enabled=True)
+
+
 async def read_sse(response) -> list[tuple[str, dict]]:
     """把 SSE 响应解析成 (event, data) 列表。"""
     import json

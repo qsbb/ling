@@ -42,6 +42,7 @@ from ling.infra.models import (
     WindowDialogueOverride,
 )
 from tests.integration.conftest import TestEnv
+from tests.integration.conftest import publish_group_reply_delivery as _set_group_reply_delivery
 from tests.integration.test_attention_polling import _seed_unseen
 
 pytestmark = pytest.mark.w0_web
@@ -176,23 +177,6 @@ def _install(
         AsyncMock(side_effect=lambda channel, window_ref: connector if channel == "onebot" else None),
     )
     return router, connector
-
-
-async def _set_group_reply_delivery(env: TestEnv, *, enabled: bool) -> None:
-    """发布配置：群聊回复是否真的发出去。
-
-    走的是和设置页同一条路（草稿 → 发布）。直接在库里改修订行会让本用例
-    绕开校验与 `_dialogue_to_dict`，测不到用户真正能改到的那个开关。
-    """
-    draft = await env.client.put(
-        "/v1/settings/draft",
-        json={"dialogue": {"group_reply_delivery_enabled": enabled}},
-    )
-    assert draft.status_code == 200, draft.text
-    published = await env.client.post(
-        "/v1/settings/publish", json={"revision": draft.json()["revision"]}
-    )
-    assert published.status_code == 200, published.text
 
 
 async def _set_window_persona(

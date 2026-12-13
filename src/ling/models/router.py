@@ -144,14 +144,12 @@ class ModelRouter:
                 f"职责 {profile} 没有可用模型：{resolved.reason}。请在设置里配置后再试",
                 retriable=False,
             )
-        stored = config.profiles.get(profile)
+        stored = config.routing_binding(profile)
         binding = ProfileBinding(
             profile=profile,
             provider_id=resolved.provider_id,
             model_id=resolved.model_id,
-            # 调用时回退（这一家挂了换下一家）仍然只看显式配置那条。
-            # 「跟随槽位」的绑定在保存时就把这两项清空了，所以它不会
-            # 凭空多出一层回退——"只回退一层"对两条路都成立。
+            # 跟随其他职责时沿用它的显式备用模型，实际调用仍归原职责。
             fallback_provider_id=stored.fallback_provider_id if stored else None,
             fallback_model_id=stored.fallback_model_id if stored else None,
         )
@@ -265,10 +263,11 @@ class ModelRouter:
 
     async def _record_usage(
         self,
-        provider_id: str,
+        target: ModelTarget,
         provider: ModelProvider,
         messages: list[ChatMessageIn],
         outcome: StreamOutcome,
+        tool_tokens: int,
     ) -> None:
         """把这次调用的 token 记进当日额度。
 
@@ -281,14 +280,17 @@ class ModelRouter:
             return
         try:
             usage = getattr(provider, "last_usage", None)
-            if usage is not None and usage.total_tokens > 0:
-                await self._quota.record(provider_id, int(usage.total_tokens))
-                return
-            if outcome.text:
-                tokens = estimate_tokens_for(messages, outcome.text)
-                await self._quota.record(provider_id, tokens, estimated=True)
+            tokens = 0
+            if usage is not None:
+                tokens = usage.total_tokens or (usage.prompt_tokens + usage.completion_tokens)
+            estimated = tokens <= 0
+            if estimated:
+                tokens = estimate_tokens_for(messages, outcome.text) + tool_tokens
+            await self._quota.record(
+                target.provider_id, tokens, estimated=estimated, profile=target.profile
+            )
         except Exception as exc:  # noqa: BLE001 - 记账失败不影响回复
-            logger.warning("token 用量记账失败（%s）：%s", provider_id, exc)
+            logger.warning("token 用量记账失败（%s）：%s", target.provider_id, exc)
 
     # ---------------------------------------------------------- 调用
 
@@ -397,6 +399,7 @@ class ModelRouter:
                 parallel_tool_calls=parallel_tool_calls,
             )
             outcome = StreamOutcome(target=target, fallback_used=index > 0)
+            tool_tokens = 0
             started = time.monotonic()
             try:
                 async for chunk in self._compatible_stream(provider, request):
@@ -407,6 +410,10 @@ class ModelRouter:
                         outcome.delivered_any = True
                     if chunk.tool_call is not None or chunk.tool_call_complete:
                         outcome.tool_call_proposed = True
+                    if self._quota and chunk.tool_call_complete and chunk.tool_call:
+                        # 只对组装完成的工具调用估一次，不重复计算分片，也不保存参数。
+                        call = chunk.tool_call
+                        tool_tokens += estimate_tokens_for((), call.name + call.arguments)
                     if chunk.done:
                         outcome.finish_reason = chunk.finish_reason
                     yield chunk, outcome
@@ -425,7 +432,7 @@ class ModelRouter:
                 health.consecutive_failures = 0
                 health.last_latency_ms = int((time.monotonic() - started) * 1000)
                 health.last_error = None
-                await self._record_usage(candidate.provider_id, provider, messages, outcome)
+                await self._record_usage(target, provider, messages, outcome, tool_tokens)
                 return
             except asyncio.CancelledError:
                 # 用户主动停止：不算 provider 故障

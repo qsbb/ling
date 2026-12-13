@@ -89,6 +89,7 @@ async def _lib(env, query):
     return response.json()["memories"]
 
 
+@pytest.mark.usefixtures("enabled_group_replies")
 async def test_private_learning_recall_and_cross_audience_negatives(
     logged_in: TestEnv,
     monkeypatch: pytest.MonkeyPatch,

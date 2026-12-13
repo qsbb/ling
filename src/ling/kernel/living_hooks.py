@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Literal
 from uuid import uuid4
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.memory.conflicts import scan_subject_conflicts
@@ -44,6 +45,7 @@ from ling.domains.persona.self_canon import (
     SelfCanonStore,
     extract_self_statements,
 )
+from ling.domains.personal_facts import reported_speech
 from ling.domains.relationship.strata import STRATA_FILENAME, StrataStore
 from ling.domains.world.open_loops import (
     OPEN_LOOPS_FILENAME,
@@ -55,13 +57,53 @@ from ling.infra.json_store import as_utc, atomic_write_json, lock_json
 
 logger = logging.getLogger("ling.kernel.living_hooks")
 MENTION_POLICIES_FILENAME = "mention_policies.json"
-_DO_NOT_MENTION = re.compile(r"别(?:再)?提|不要再?提|不想(?:再)?提")
+_DO_NOT_MENTION = re.compile(
+    r"(?:^|[，,。！!\n])\s*(?:咱们|我们|请|我|以后|你)?(?:先)?(?:别|不要|不想)再?提(?!醒)"
+)
 
 
-def is_negative_mention_reaction(user_text: str) -> bool:
-    return bool(_DO_NOT_MENTION.search(user_text)) or (
-        adjust_mention_policy_from_reaction("direct", user_text)[0] != "direct"
-    )
+def is_mention_feedback(user_text: str) -> bool:
+    # 评价上次的提及才影响下次表达。身体不适、记错车次等有各自的对象。
+    if reported_speech(user_text) or re.search(r'[“「"？?]', user_text):
+        return False
+    return bool(_DO_NOT_MENTION.search(user_text) or re.fullmatch(
+        r"(?:你(?:刚才)?|这件事)?(?:搞错了|记错了|没有这回事|不是那样|好尴尬|别揭短|不想聊这个"
+        r"|谢谢你还记得|亏你还记得|你还记得呀)[啊呀啦。！!\s]*", user_text.strip(),
+    ))
+
+
+async def mentioned_memories(
+    session: AsyncSession, *, subject_id: str, window_id: str, turn_id: str,
+    recalled: Sequence[str], feedback: str,
+) -> tuple[str, ...]:
+    """Only update an unambiguous reference in the preceding delivered reply."""
+    from ling.domains.memory.service import active_source
+    from ling.infra.memory_privacy import active_message
+    from ling.infra.models import MemoryRow, Message
+
+    if not is_mention_feedback(feedback):
+        return ()
+    reply = await session.scalar(select(Message.text).where(
+        Message.turn_id == turn_id, Message.window_id == window_id,
+        Message.role == "actor", active_message(),
+    ).order_by(Message.sequence.desc()).limit(1))
+    if not reply:
+        return ()
+    refusal = _DO_NOT_MENTION.search(feedback)
+    topic = re.split(r"[，,。！!\n]", feedback[refusal.end():], maxsplit=1)[0].strip().removesuffix("了") if refusal else ""
+    if topic in {"这件事", "这个", "这事", "那个", "那件事"}:
+        topic = ""
+    rows = await session.execute(select(MemoryRow.id, MemoryRow.text, MemoryRow.value).where(
+        MemoryRow.subject_id == subject_id, MemoryRow.id.in_(recalled),
+        MemoryRow.retracted.is_(False), MemoryRow.archived_at.is_(None), active_source(MemoryRow),
+    ))
+    matches = []
+    for key, text, value in rows:
+        # 指代不明时，要求上轮说出了完整的结构化值或原句。共享几个字不能证明提及。
+        reference = topic or value or text
+        if len(reference) >= 2 and reference in reply and (not topic or topic in text):
+            matches.append(key)
+    return tuple(matches) if len(matches) == 1 else ()
 
 
 def read_mention_policies(path: Path) -> dict[str, dict[str, MentionPolicy]]:
@@ -78,12 +120,12 @@ def read_mention_policies(path: Path) -> dict[str, dict[str, MentionPolicy]]:
     }
 
 
-def _demote_recalled_memories(
+def _update_mentioned_memories(
     path: Path, subject_id: str, recalled_keys: Sequence[str], user_text: str,
 ) -> None:
     explicit_refusal = _DO_NOT_MENTION.search(user_text)
     reaction = "别提这个" if explicit_refusal else user_text
-    if not is_negative_mention_reaction(user_text):
+    if not is_mention_feedback(user_text):
         return
     with lock_json(path):
         policies = read_mention_policies(path)
@@ -437,7 +479,7 @@ async def run_post_turn_metabolism(
 
     if not purge_open and subject_id and recalled_keys:
         try:
-            _demote_recalled_memories(base_dir / MENTION_POLICIES_FILENAME, subject_id, recalled_keys, user_text)
+            _update_mentioned_memories(base_dir / MENTION_POLICIES_FILENAME, subject_id, recalled_keys, user_text)
         except Exception as exc:  # noqa: BLE001 - 单步隔离，绝不阻断主回复
             result.errors.append(f"mention_policy:{type(exc).__name__}")
             logger.debug("对话后记忆提及策略更新失败 type=%s", type(exc).__name__)

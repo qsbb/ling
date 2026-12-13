@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import select
@@ -11,6 +10,7 @@ from sqlalchemy import select
 from ling.domains.conversation.service import ConversationService
 from ling.infra.db import session_scope
 from ling.infra.models import ConversationAttemptSnapshot, Turn
+from ling.kernel.autonomy import TurnChoice
 from tests.integration.conftest import TestEnv
 from tests.integration.test_window_dialogue_policy import create_window
 
@@ -24,15 +24,7 @@ async def test_completed_turn_replays_without_reading_current_window_config(
     from ling.api.routes import chat
 
     window = await create_window(logged_in)
-    decision = SimpleNamespace(
-        respond=True,
-        reason="直接回复",
-        followup=None,
-        skip_code="private_direct",
-        hard=True,
-        model_status=SimpleNamespace(value="not_asked"),
-        silent_ack=None,
-    )
+    decision = TurnChoice(respond=True, reason="直接回复", skip_code="private_direct")
     generation_calls = []
 
     async def choose(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202

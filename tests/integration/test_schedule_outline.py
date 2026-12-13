@@ -169,7 +169,7 @@ def _config(*, with_extract: bool = True) -> EffectiveConfig:
         if with_extract
         else {}
     )
-    return EffectiveConfig(revision=1, providers=providers, profiles=profiles)
+    return EffectiveConfig(revision=1, providers=providers, profiles=profiles, test_mode=True)
 
 
 async def _seed() -> None:
@@ -574,8 +574,8 @@ async def test_model_unavailable_uses_rule_outline(web_env: TestEnv) -> None:  #
     assert outcome.segments == 2
 
 
-async def test_extract_profile_unbound_does_not_borrow_dialogue(web_env: TestEnv) -> None:  # noqa: ARG001
-    """`memory.extract` 没绑就不调模型：不借 `dialogue.fast`（设计 §0）。"""
+async def test_no_plan_or_donor_model_uses_rule_outline(web_env: TestEnv) -> None:  # noqa: ARG001
+    """规划、提炼和日常对话均无可用模型时，直接使用规则大纲。"""
     await _seed()
     router = _StubRouter([_valid_outline()])
     async with session_scope() as session:
@@ -888,6 +888,16 @@ async def test_persona_projection_marks_unknowns_and_never_leaks_system_prompt(
     )
     assert projection.token_estimate <= projection.token_limit == 400
     assert projection.truncated is False
+
+
+async def test_persona_projection_keeps_motives_and_exceptions(web_env: TestEnv) -> None:
+    for motive in ("我最喜欢清晨独自看书，不过周末想和朋友去散步", "我最喜欢晚上结伴跳舞"):
+        await _seed_persona(system_prompt="私下的身份说明。" * 250 + motive + "。")
+        async with session_scope() as db:
+            projection = await build_persona_projection(db, web_env.settings.persona_id)
+        assert motive in projection.as_dict()["personality"]
+        assert "私下的身份说明" not in str(projection.as_dict())
+        assert projection.token_estimate <= projection.token_limit
 
 
 async def test_persona_projection_without_persona_row_is_unknown(web_env: TestEnv) -> None:  # noqa: ARG001

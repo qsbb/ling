@@ -44,10 +44,10 @@
 | DELETE | `/v1/sessions/{id}` | 归档（软删除） |
 | GET | `/v1/sessions/{id}/messages?limit=50&before_sequence=N` | `{messages: ChatMessage[], active_turn: TurnView \| null}` |
 | GET | `/v1/messages/{message_id}/prompt` | 「查看本次提示词」：这条回复当时真正发给模型的上下文（只读、owner 限定，见 §12） |
-| POST | `/v1/sessions/{conversation_id}/messages/{message_id}/recall` | **撤回她自己发出去的那条**（owner only，见 §3A） |
-| GET | `/v1/sessions/{id}/recall-proposals` | 她提议撤回、**等用户确认**的那些（见 §3B） |
-| POST | `/v1/sessions/{id}/recall-proposals/{pid}/confirm` | 确认 → 真的撤回（走同一条工具 handler） |
-| POST | `/v1/sessions/{id}/recall-proposals/{pid}/decline` | 不要撤 → `204`，**平台零调用** |
+| POST | `/v1/sessions/{conversation_id}/messages/{message_id}/recall` | Owner 手动撤回她的发言（见 §3A.2） |
+| GET | `/v1/sessions/{id}/recall-proposals` | 查询历史待确认提议（见 §3A.3） |
+| POST | `/v1/sessions/{id}/recall-proposals/{pid}/confirm` | Owner 确认历史提议并尝试撤回 |
+| POST | `/v1/sessions/{id}/recall-proposals/{pid}/decline` | 拒绝历史提议，返回 `204`，不请求平台 |
 | GET / PUT | `/v1/sessions/{id}/onebot-deferred` | 所有者读取或更新 OneBot 私聊的晚回设置。请求和响应使用 `{"enabled": true}` 或 `{"enabled": false}`。默认关闭。开启时须有已确认的接入实例，否则返回 409。 |
 
 OneBot 会话的 `avatar_url` 是已知对端的腾讯头像地址：私聊对应 QQ 号，群聊对应群号。
@@ -72,21 +72,29 @@ OneBot 会话的 `avatar_url` 是已知对端的腾讯头像地址：私聊对�
 请求：`{ "client_turn_id": "uuid", "text": "在吗" }`（`client_turn_id` 是幂等键；
 相同 id 重复提交返回同一轮次，不重复扣费）
 
-响应：`text/event-stream`，事件按顺序：
+响应为 `text/event-stream`。以下列出常见事件，完成和失败为不同终态。自主撤回的无正文终态见 §3A.1。
 
 ```
 event: turn.started
-data: {"turn_id":"turn_...","user_message":{ChatMessage},"state":"streaming"}
+data: {"turn_id":"turn_...","user_message":{ChatMessage},"state":"streaming","decision":"pending"}
 
 event: delta
 data: {"text":"嗯"}
 
 event: turn.completed
-data: {"turn_id":"turn_...","message":{ChatMessage},"state":"completed","model_label":"fake/deterministic"}
+data: {"turn_id":"turn_...","message":{ChatMessage},"state":"completed","decision":"reply","model_label":"..."}
 
 event: turn.failed
 data: {"turn_id":"turn_...","error":{"code":"provider_timeout","message":"...","retriable":true}}
 ```
+
+从 0.3.0 起，`turn.started` 的 `decision` 除了 `reply` 和 `silence`，还可能为 `pending`。
+这表示本次私聊由主对话模型同时决定是否开口和回复内容，轮次的 `state` 仍是 `streaming`。
+客户端可以显示等待状态，收到 `delta` 后再逐段显示文字。
+
+- `turn.completed` 的 `decision="silence"` 表示选择沉默，无需创建空回复气泡。
+- 若先收到 `turn.deferred`，请用其中的 `due_at` 显示延后安排。随后到达的 `turn.completed`
+  即使带有 `decision="reply"`，也不代表已发出回复。
 
 失败时**已产出的文本仍保留**（`message.state = "failed"`，`text` 为已交付部分），
 前端不得把它当作完整回复。`turn.stopped` 同形状，`state = "stopped"`。
@@ -102,27 +110,52 @@ data: {"turn_id":"turn_...","error":{"code":"provider_timeout","message":"...","
 且必须仍属于调用者窗口；成功轮次重试返回 409。若协调器仍在收尾，服务端会有界等待
 （最多约 3 秒）后继续，而不是立即拒绝。
 
-## 3A. 撤回她自己发出去的消息（2026-11 新增）
+## 3A. 撤回她自己的发言
+
+### 3A.1 对话中的自主撤回
+
+普通对话首次生成时，有合格候选才为撤回发起独立的行为模型请求。决策预算为
+2 秒，不含平台执行和语言生成。选择继续、超时或输出无效时走正常回复流程。
+有效的撤回选择独占本轮，不再生成正文。回复中的旧撤回标记只做清理，不执行也不产生提议。
+
+自主撤回的 SSE 终态示例（节选）如下。
+
+```
+event: turn.completed
+data: {"turn_id":"turn_...","state":"completed","decision":"recall","message":null,"recall_proposals":[],"recall_result":{"state":"recalled","message_id":"msg_...","recalled_at":"2026-12-12T07:40:00Z","note":"已在本窗口撤回"}}
+```
+
+- `decision="recall"` 表示选择了动作。用 `recall_result.state` 判断执行结果。
+  除下表的五种结果外，执行前复核不通过可返回 `rejected`，此时 `message_id`
+  和 `recalled_at` 均为 `null`。即使没有撤成也不追加回复气泡。
+- `message_id` 指本窗口的原消息。只有 `recalled` 可显示已撤回。
+  纯 Web 只更新本地记录。外部渠道须核对原窗口、账号、接入实例和平台回执。
+- 同一 `client_turn_id` 重放已完成轮次时，`turn.completed` 可带回原结果。
+  `GET /v1/turns/{turn_id}/resume` 在 `turn.finished` 中返回对应尝试的结果。
+  两者都不重新发起撤回。客户端不要再调用手动接口补做动作。
+
+### 3A.2 Owner 手动撤回
 
 `POST /v1/sessions/{conversation_id}/messages/{message_id}/recall`
 
-用户拍板「说错了想收回」可以用。**只允许撤回她自己发出去的消息**，边界由
-服务端事实决定，客户端不能指定平台 id、不能跳过时间窗。
+仅限 Owner 操作本人窗口内 Ling 发出的消息。客户端传本地消息 ID。服务端从
+发送回执定位平台目标，不接受客户端指定平台 ID 或跳过时间窗的参数。
+此接口需要平台发送回执，纯 Web 的自主撤回另按 §3A.1 处理。
 
-| 状态码 | 什么时候 | 平台有没有收到 action |
-| --- | --- | --- |
-| 200 `state=recalled` | 平台确认撤回 | 收到 1 次 `delete_msg` |
-| 200 `state=uncertain` | 没拿到回执（超时/断连） | 收到（结果未知） |
-| 200 `state=not_found` | 平台说这条已经不在 | 收到 |
-| 200 `state=expired` | **平台**说超时/没权限 | 收到 |
-| 200 `state=unsupported` | 这个接入方式不支持（QQ 官方机器人） | **没收到** |
-| 403 `not_owner` / `not_actor_message` | 不是主人 / 不是她的发言 | **没收到** |
-| 404 `not_found` | 这条不在这个会话里 | **没收到** |
-| 409 `no_receipt` / `not_delivered` / `already_recalled` | 没有平台回执 / 当时没确认送达 / 已经撤过 | **没收到** |
-| 422 `expired` | 超过本地预检的 2 分钟窗 | **没收到** |
-| 429 `rate_limited` | 同一会话一分钟内超过 3 次 | **没收到** |
+| 状态码 | 含义 |
+| --- | --- |
+| 200 `state=recalled` | 平台确认撤回 |
+| 200 `state=uncertain` | 未取得可核实的结果，请求可能已生效 |
+| 200 `state=not_found` | 找不到目标，不能证明已撤回 |
+| 200 `state=expired` | 平台返回过期等拒绝结果 |
+| 200 `state=unsupported` | 接入方式或目标不支持，可能未发请求 |
+| 403 `not_owner` / `not_actor_message` | 非 Owner 或目标并非她的发言 |
+| 404 `not_found` | 目标不在该会话中，或窗口不可见 |
+| 409 `no_receipt` / `not_delivered` / `already_recalled` / `not_recallable_origin` | 缺少有效发送回执、已撤回或消息不可撤 |
+| 422 `expired` | 超过本地预检的 120 秒时间窗 |
+| 429 `rate_limited` | 同一进程内该窗口 60 秒内已放行 3 次 |
 
-响应体：
+上述前置检查返回 4xx 时不请求平台。成功响应的 `RecallMessageOut` 示例如下。
 
 ```json
 { "schema_version": "v1", "message_id": "msg_...", "state": "recalled",
@@ -130,37 +163,30 @@ data: {"turn_id":"turn_...","error":{"code":"provider_timeout","message":"...","
   "receipt_id": "rcpt_...", "attempts": 1, "reason_code": null }
 ```
 
-**界面只显示 `note`，不显示 `reason_code`**（`reason_code` 是稳定码，只给日志
-与测试；拒绝时它在错误体的 `detail` 里）。
+界面显示 `note`，稳定码 `reason_code` 用于诊断，拒绝原因码可出现在错误体
+`detail` 中。`receipt_id` 可为空，不能根据 HTTP 200 或 `attempts` 推断平台已收到请求。
+遇到 `uncertain` 不自动重试。Owner 仍可显式重试，可能再次请求撤回同一目标。
 
-**`uncertain` 不是成功**：文案是「没拿到回执，不确定是否撤回成功」，前端不能
-显示成"已撤回"，也不能自动重试——重试由用户再点一次。
+`ChatMessage.retracted_at` 表示对方撤回，`recalled_at` 表示她已撤回，
+`recall_state` 记录撤回状态。两个时间戳同时存在时，徽标以 `recalled_at` 为准。
 
-**ChatMessage 新增三个字段**：`retracted_at`（**对方**撤回，2026-11 已有）、
-`recalled_at`（**她**撤回，本次新增）、`recall_state`（最后一次尝试的结果）。
-前端画"已撤回"徽标用这两个时间戳；两者都非空时以 `recalled_at` 为准。
+### 3A.3 历史提议和手动工具
 
-**模型侧只能提议，不能执行**：撤回是对已发生交互的补救，让模型判断"这句说错了"
-意味着它要评估自己的输出，而它对自己的错误没有可靠判据——错判一次就是替用户
-删掉一条正常回复。所以 `message.recall` 虽然**注册成了工具**（见 §3B），但
-`requires_confirmation=True`：`ToolRegistry.call(confirmed=False)` 在进 handler
-**之前**就返回 `needs_confirmation`，模型连执行的机会都没有。
-
-完整口径（五道闸、回执五态、上下文注记、审计字段）见
-`docs/BEHAVIOR-LOG-CONTRACT.md` §4A；标记语法与确认流程见 `docs/RECALL-TOOL.md`。
-
-### 3B. 撤回工具与待确认提议
-
-`GET /v1/tools` 里能看到 `message.recall`：
+`GET /v1/tools` 中的 `message.recall` 仍需确认。工具条目示例如下。
 
 ```json
 { "tool_id": "message.recall", "version": "1.0.0",
   "risk": "irreversible", "requires_confirmation": true, "reversible": false,
-  "description": "撤回她自己发出去的一条消息。不可逆，必须由用户确认后才执行；…" }
+  "timeout_seconds": 20.0,
+  "description": "手动撤回她自己发出去的一条消息。此工具由用户确认后执行。只在她自己的发言、有真实送达回执、且在平台撤回时间窗内时可用" }
 ```
 
-她在回复里写 `<<撤回 rXXXX>>`（或 `<<撤回>>` = 最近一条）→ 代码把标记**从正文里
-剥掉**，并落一条待确认项。网页据此画「她要撤回这条，确认吗？」：
+工具超时与自主撤回的决策预算相互独立。通用端点
+`POST /v1/tools/message.recall/call` 按未确认调用，不能执行撤回。
+顶层 `confirmed` 字段会被拒绝（422）。
+
+旧版本已保存的提议仍可按窗口查询。新对话不再推送待确认项。
+实时事件中的兼容字段 `recall_proposals` 为空数组，重放时可能省略。
 
 ```
 GET /v1/sessions/{id}/recall-proposals
@@ -171,18 +197,12 @@ GET /v1/sessions/{id}/recall-proposals
 
 | 方法 | 路径 | 结果 |
 | --- | --- | --- |
-| POST | `.../recall-proposals/{pid}/confirm` | 200 `RecallMessageOut`（与手端点同形）；`409` 已处理过；`403` 非 owner；`404` 不在这窗口 |
-| POST | `.../recall-proposals/{pid}/decline` | `204`；提议标 `declined`，**平台零调用** |
+| POST | `.../recall-proposals/{pid}/confirm` | Owner 确认后尝试执行，返回 200 `RecallMessageOut`。已处理返回 409，非 Owner 返回 403，跨窗口返回 404 |
+| POST | `.../recall-proposals/{pid}/decline` | 204，待确认项标为 `declined`，不请求平台 |
 
-**确认后跑的是同一个工具 handler**（`confirmed=True`），也就是与
-`POST .../messages/{mid}/recall` **同一套五道闸**——不是第二个执行入口。
-
-**为什么确认不走 `POST /v1/tools/message.recall/call`**：那条通用端点是给
-运维/调试用的，它需要调用方自己带 `args` 与 `window_id`；而这里要的是
-"从一条具体提议出发、只撤那一条"。两者共用 handler，但入口不同。
-
-`recall_proposals` 也会出现在 SSE 的 `turn.completed` 事件里（`{proposal_id,
-message_id, note}`），网页可以在回复到达的同一条事件里直接画确认框。
+确认只作用于提议原先绑定的消息。工具拒绝时可能返回
+`state="not_found"` 和 `reason_code="tool_refused"`，不能据此推断平台删除了消息。
+详见[消息撤回](RECALL-TOOL.md)和[行为日志 §4A](BEHAVIOR-LOG-CONTRACT.md)。
 
 ## 3B. 视频后台取证作业（2026-11 新增，裁决 §3 第 1、2 步）
 
@@ -319,7 +339,7 @@ cancelled/expired`。所以前端可以放心轮询 GET。
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/v1/settings/config` | `{revision, state, test_mode, log_access_denials, providers[], profiles[], revisions[]}` |
+| GET | `/v1/settings/config` | `{revision, state, test_mode, log_access_denials, providers[], profiles[], slots[], profile_resolutions[], revisions[]}` |
 | PUT | `/v1/settings/draft` | `{providers?, profiles?, slots?, test_mode?, log_access_denials?}` → 新草稿修订 `{revision, validation_errors}` |
 | POST | `/v1/settings/publish` | `{revision}` → `{published_revision}`（校验失败 422 + 错误列表） |
 | POST | `/v1/settings/rollback` | `{to_revision}` → `{published_revision}` |
@@ -327,13 +347,13 @@ cancelled/expired`。所以前端可以放心轮询 GET。
 | PUT | `/v1/settings/providers/{provider_id}/secret` | `{secret}` → `{last4, fingerprint}`（永不回显原文） |
 | DELETE | `/v1/settings/providers/{provider_id}/secret` | 删除凭据 |
 | POST | `/v1/settings/providers/{provider_id}/probe` | `{ok, detail, latency_ms, models[], checked_at}`（只读，不写修订） |
-| GET | `/v1/settings/usage` | `{day, usage: {provider_id: {used_tokens, estimated}}, limits: {provider_id: n \| null}}`；`estimated=true` 表示当日账里含本地估算（部分调用没拿到供应商 usage 回执） |
+| GET | `/v1/settings/usage` | `{day, usage: {provider_id: {used_tokens, estimated}}, limits: {provider_id: n \| null}, profile_usage: array \| null}`；`estimated=true` 表示当日账里含本地估算（部分调用没拿到供应商 usage 回执） |
 | GET | `/v1/settings/connectors` | `{schema_version: "v2", as_of, can_edit, connectors: [{id, label, configured, enabled, status, status_reason, status_message, guidance, editable, storage, generation, activation, fields[], runtime}], access: {id, generation, activation, editable, fields[]}}`；接入器诊断 **+ 可配置字段**；`fields[].kind=secret` 只回 `configured`/`preview`，`value` 恒 null（必鉴权） |
 | PUT | `/v1/settings/connectors/{scope}` | `{set: {KEY: value}, clear: [KEY]}` → `{operation_id, generation, state, changed, timings, error_code}`；scope 为 `onebot`/`qqbot`/`access`。`If-Match: <generation>` 必带（并发保存只有一个赢家）。202 = 已受理并尝试过，**终态看 `state`**（`active`/`unchanged`/`rolled_back`/`degraded`）。要求 `owner`，Cookie 登录时必须同源 |
 | GET | `/v1/settings/connectors/operations/{operation_id}` | `{operation_id, scope, state, generation, active_generation, started_at, activated_at, error_code, error_safe}`；202 之后用它确认**真的**生效了（必鉴权，owner） |
 | POST | `/v1/settings/connectors/reset` | 清空三个 scope 的覆盖（回退 env/默认）→ `{ok, results: [{scope, state, cleared[], operation_id?, error_code?}]}`；任一 scope 失败则 `ok=false` 并保留原 active（**不出现"部分恢复默认却报成功"**）（必鉴权，owner） |
-| POST | `/v1/settings/resolve` | `{providers?, profiles?, slots?, test_mode?}` → `{slots[], profile_resolutions[]}`；按**草稿**算每个职责的生效模型，**只算不写** |
-| POST | `/v1/settings/quick-config/preview` | 同上的 body → `{rows[], profiles[], summary}`；快速配置的二次确认（全量覆盖，`profiles` 就是确认后要写入的那份） |
+| POST | `/v1/settings/resolve` | `{providers?, profiles?, slots?, test_mode?}` → `{slots[], profile_resolutions[], memory_sources}`；按**草稿**算每个职责的生效模型，**只算不写** |
+| POST | `/v1/settings/quick-config/preview` | 同上的 body → `{rows[], profiles[], inherited_changes[], summary}`。确认后按职责合并返回的 `profiles` |
 | GET | `/v1/settings/preferences` | `{schema_version, timezone, source, stored, env, default, common[], video_mode, video_modes[], video_mode_default}`；`source` 为 `preference` / `env` / `default`（必鉴权） |
 | PUT | `/v1/settings/preferences` | `{timezone?, video_mode?}` → 同上；**缺字段 / `null` = 这次不改，显式空串 `""` = 清掉**；非法值 `400 invalid_request`。**不进配置修订**：保存即生效，不跟发布/回滚走（详见 §4.3） |
 
@@ -341,7 +361,7 @@ cancelled/expired`。所以前端可以放心轮询 GET。
 timeout_seconds, max_output_tokens, daily_token_limit, ...}`。
 `kind` 取值：`fake | openai_compatible | anthropic | chat_responses | local`。
 `models[]` 每项：`{model_id, note, enabled}`——它是**给人看的目录**，不是路由白名单：
-停用的模型不会出现在新的职责绑定下拉里，但已绑定的职责仍会按原样调用。
+明确停用的模型不能用于新选择，原绑定按下文的生效规则处理。
 
 **传输与额度属于供应商，不属于职责**：`timeout_seconds`（秒，1~600）、
 `max_output_tokens`、`daily_token_limit` 三项对这家供应商下的所有模型生效。
@@ -362,44 +382,38 @@ usable, roles[]}`，键固定为 `fast / creation / vision / video / daily`，�
 合成一个用户就只能二选一。`perception.video` 的能力仍按 `chat` 判——不新增 `video`
 能力，否则所有现有供应商都会被判不匹配。
 
-角色 → 槽位的映射固定在服务端（`ling/ports/model.py::PROFILE_SLOTS`）：
+服务端用 `PROFILE_SLOTS` 和 `PROFILE_FOLLOWS` 指定默认来源。
 
-| 职责 | 槽位 |
+| 职责 | 默认来源 |
 | --- | --- |
 | `dialogue.fast` | 快速 |
 | `dialogue.group` | 日常 |
 | `perception.vision` | 识图 |
 | `perception.video` | 视频 |
 | `memory.extract` | 创作 |
-| `memory.embed` / `memory.rerank` | **没有槽位**（另一套协议，只能单独指定） |
+| `life.plan` | 跟随 `memory.extract` 的最终选择 |
+| `life.action` | 跟随 `dialogue.fast` 的最终选择 |
+| `memory.embed` / `memory.rerank` / `speech.asr` / `speech.tts` | 无槽位，单独绑定。检索另有环境变量来源 |
 
-职责怎么拿到模型：`profiles[].mode` 只有两个值。`explicit`（**缺省值**）表示
-"用 `provider_id/model_id`"，`slot` 表示"跟随我所属的槽位"（此时那两项会被清成空串）。
-旧修订没有这个键，一律按 `explicit` 读——按 slot 读会把所有存量绑定一次性作废。
+`profiles[].mode` 缺省为 `explicit`，沿用旧修订的显式绑定。选择 `slot` 时清空主备模型字段，恢复该项默认来源。未写入的生活职责也按默认来源解析。下面的补丁只恢复日程安排的跟随关系并启用它。
 
-**生效解析只回退一层，不允许套娃**（`EffectiveConfig.resolve_profile`，全系统唯一实现）：
+```json
+{"profiles": [{"profile": "life.plan", "mode": "slot", "enabled": true}]}
+```
 
-1. 单独指定了、且 `(provider, model)` 可用 → `source=explicit`；
-2. 否则用**该职责所属槽位**的模型 → `source=slot`（单独指定的坏了也走这里）；
-3. 槽位没配 / 不可用 → `source=unavailable`，`reason` 说清断在哪；
-4. 到此为止。不试别的槽位，也不借别的角色的模型。
+仅在草稿和预览请求中，`mode=unbound` 表示移除 `memory.embed`、`memory.rerank`、`speech.asr` 或 `speech.tts` 的指定绑定。省略某一项会保留它。其他职责使用 `unbound` 返回 422。解除检索绑定后，部署环境中已有的检索配置可能接管。草稿和发布配置中的 `memory_sources` 使用 `binding`、`env` 或 `null` 区分来源。
 
-「可用」= 供应商 `enabled` **且** 模型 `enabled`。模型 ID 不在该供应商的目录里时
-按可用处理（目录是给人看的清单，不是路由白名单）。
+`GET /v1/settings/config` 返回已发布配置，`POST /v1/settings/resolve` 返回草稿预览。二者都用 `EffectiveConfig.resolve_profile` 计算 `profile_resolutions[]`。每项含 `{profile, slot, follows?, source, effective, requested, fell_back, enabled, reason}`。生活职责的 `slot` 为 `null`，`follows` 指定可跟随的目标。实际是否跟随由 `source` 判断。`effective` 为 `{provider_id, model_id}` 或 `null`。
 
-`profile_resolutions[]` 每项 `{profile, slot, source, effective, requested, fell_back,
-enabled, reason}`，随 `GET /settings/config` 一起返回；`effective` 为
-`{provider_id, model_id}` 或 `null`。界面上的「实际生效」列直接用它，**前端不重算**
-——改草稿时调 `POST /settings/resolve`，它用与保存完全相同的合并 + 解析。
+- `explicit` 表示使用单独指定的可用模型。供应商须启用，模型在目录中明确停用时不可用。未登记的模型 ID 仍兼容。
+- `slot` 表示使用所属槽位。显式模型失效后改用槽位时，`fell_back=true`，`requested` 保留原选择。
+- `legacy_fallback` 仅用于记忆提炼、群聊在自身模型和槽位均不可用时借日常对话。
+- `inherited` 表示沿用指定职责的生效模型，包括其单独指定或旧版兼容的选择。
+- `unavailable` 的原因见 `reason`。主动停用的职责不会回退。生活职责单独指定的模型不可用时，也不会擅自改回跟随。上游停用只影响跟随项。
 
-`requested` 只在"单独指定过但没用上"时非空，配合 `fell_back` 让界面把
-「继承」（从来没单独选过）和「已回退」（选了但坏了）分开。
+`POST /v1/settings/quick-config/preview` 返回五个槽位职责的绑定补丁，保留各自启用状态。`rows[].change_kind` 为 `override / same / repair / unavailable / legacy`。间接受影响的生活职责列在 `inherited_changes[]`，每项为 `{profile, follows, before, after}`，前后模型沿用 `effective` 的格式。客户端按 `profile` 合并补丁，保留其余草稿，再保存并发布。
 
-`POST /settings/quick-config/preview` 的语义是**全量覆盖**：把所有有槽位的职责
-改回「跟随默认」，用户单独指定的也一并清掉。`rows[]` 每项
-`{profile, slot, slot_label, provider_id, model_id, change, change_kind}`，
-`change_kind` 取 `override / same / repair / unavailable`——弹窗必须把
-"将要覆盖哪几条"摆在明面上，确认后仍需保存才生效。
+`GET /v1/settings/usage` 的 `profile_usage` 按本地日汇总正常结束的 ModelRouter 流式请求。每项为 `{profile, calls, tokens, estimated}`。跟随项的请求只归调用职责。切换供应商后仍保留当天原有的计数。任一次采用估算即标记 `estimated=true`。`[]` 表示当日没有记录，`null` 表示无法读取。独立语音、检索接口与升级前的历史总量不补入明细，供应商额度继续按原来的 `usage` 计算。
 
 ### 4.2 接入器（渠道，可配置）
 
@@ -541,10 +555,8 @@ activated_at, error_code, error_safe, ack_count, expected_count}`：
 
 ## 5. 角色与时间线
 
-**多套人格并存，同一时间只有一套生效**（切换时整套换：`system_prompt` /
-`traits` / `boundaries` / 场景覆盖一起换）。「当前激活的是哪一套」的唯一来源是
-**已发布配置修订里的 `persona_id`**（所以切换能跨副本/worker 生效，也能随
-`/v1/settings/rollback` 回滚）。
+多套人格可同时保存。已发布配置的 `persona_id` 选择全局默认人设。接入实例和会话可以覆盖这个选择。
+对话、主动联系和角色活动从实际生效的人设读取已发布修订。
 
 ### 5.1 人格列表与增删改
 
@@ -579,8 +591,7 @@ is_active, has_content, system_prompt_chars, trait_count, boundary_count,
 scenario_count, published}`。
 
 - `is_active`：就是当前激活的那一套（判据只能有一份，所以由服务端算）；
-- `has_content`：用的和注入侧**同一条判据**（`persona_is_empty`：三列全空才算没人设），
-  直接决定卡片显示"暂未填写"还是"已写 N 字"；
+- `has_content` 用于卡片展示，检查原有人设内容及群聊可用的已发布档案条目。
 - 列表**不带**正文（`system_prompt` 上限 20 万字符，带上会让列表变成几百 KB），
   要正文点开详情。
 
@@ -624,7 +635,22 @@ boundaries?, scenario_prompts?}`。`persona_id` **由服务端生成**：
 只存**覆盖**（键：`private` / `group` / `group_mentioned` / `group_unaddressed`）；
 某个键给空串或整组不带该键 = 使用内置默认。未知键返回 400，不会静默丢弃。
 
-### 5.3 时间线
+### 5.3 人设档案草稿、发布与视频选择
+
+这些接口供 owner 使用。草稿与导入证据由创建者读取，运行时按设定的用途和受众裁剪发布内容。
+
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| GET / POST | `/v1/persona-profiles/drafts` | 列出未发布的草稿或创建草稿，传 `persona_id` 可基于现有档案继续编辑 |
+| GET / PUT / DELETE | `/v1/persona-profiles/drafts/{id}` | 读取、保存或撤回草稿及来源 |
+| POST | `/v1/persona-profiles/drafts/{id}/import` | 用 `multipart/form-data` 提交 `text` 或 `file`，并提供 `model_ref` 和 `expected_revision` |
+| POST | `/v1/persona-profiles/drafts/{id}/preview` | 按 `purpose`、`audience` 查看可用设定，可在原模型确认流程下隔离试用 |
+| POST | `/v1/persona-profiles/drafts/{id}/publish` | 提交 `expected_revision` 并发布修订。新建的人设可通过既有 activate 接口启用 |
+| GET | `/v1/persona-profiles/{id}/versions` | 列出历史修订及作者可撤回的来源 |
+| POST | `/v1/persona-profiles/{id}/versions/{revision}/restore` | 带当前 `expected_revision` 将历史档案恢复为一个新修订 |
+| POST | `/v1/media/feed/select` | 为最多八个 B 站候选按兴趣排序。传 `preview: true` 可只看排序。读取成功时回执带被选中的视频 ID |
+
+### 5.4 时间线
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
@@ -1301,7 +1327,7 @@ messages** + 每一段属于哪个语义块。用来回答"她为什么这么说
 | `state` | `available` / `expired` / `unavailable`，见 §12.2。**三态不可合并** |
 | `message_id` / `turn_id` | 这条消息与它所属的轮次（快照一轮一份，`turn_id` 唯一） |
 | `created_at` / `expires_at` | 快照写入时刻 / 保留期截止（写入 + **7 天**） |
-| `model` | 这一轮**实际解析到**的模型（与设置页"实际生效"同一份结论）。`source` 为 `explicit` / `slot` / `legacy_fallback` / `unavailable` |
+| `model` | 这一轮**实际解析到**的模型（与设置页"实际生效"同一份结论）。`source` 为 `explicit` / `slot` / `inherited` / `legacy_fallback` / `unavailable` |
 | `token_total` | 这一轮**实际发出去**的 token 估算总量。**截断时它仍包含没存进 `sections` 的部分**，所以不必等于 `sum(sections[].tokens)` |
 | `truncated` | 快照超过 256KB 被截断（见 §12.4） |
 | `dropped_items` | 因超限没存进快照的条目数（`truncated=true` 时 > 0） |

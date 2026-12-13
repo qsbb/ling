@@ -28,6 +28,7 @@ from ling.domains.attention.service import (
 from ling.domains.conversation.service import ConversationService
 from ling.infra.db import session_scope
 from ling.infra.models import AttentionCursorRow, Message, Window
+from ling.ports.config import LifePolicy
 from tests.integration.conftest import TestEnv
 
 pytestmark = pytest.mark.w0_web
@@ -450,6 +451,7 @@ async def test_polling_respects_group_budget(logged_in: TestEnv) -> None:  # noq
     class _Cfg:
         async def effective(self):  # noqa: ANN202
             return SimpleNamespace(
+                life=LifePolicy(),
                 dialogue=SimpleNamespace(
                     group_turn_budget=3,
                     private_may_stay_silent=True,

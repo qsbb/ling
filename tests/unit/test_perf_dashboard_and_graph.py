@@ -129,11 +129,18 @@ def _patch_dashboard_services(
                 last_interaction_at=None,
             )
 
+    async def fake_life_policy(session):
+        from ling.ports.config import LifePolicy
+
+        return LifePolicy()
+
+    monkeypatch.setattr(dashboard_module, "published_life_policy", fake_life_policy)
+
     class _StubPresenceService:
-        def __init__(self, session, *, actor_id):  # noqa: ANN001
+        def __init__(self, session, *, actor_id, policy):  # noqa: ANN001
             pass
 
-        async def view(self):  # noqa: ANN202
+        async def snapshot(self):  # noqa: ANN202
             return SimpleNamespace(
                 availability="available",
                 energy=0.8,

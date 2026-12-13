@@ -100,6 +100,7 @@ async def test_web_boundary_applies_to_stream_and_stored_reply(
 
 
 @pytest.mark.parametrize("group_access", ["verified_history", "explicit_publish"])
+@pytest.mark.usefixtures("enabled_group_replies")
 async def test_qq_expression_approval_edit_and_disable_stays_in_its_window_scope(
     logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch, group_access: str,
 ) -> None:

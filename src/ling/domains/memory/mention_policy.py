@@ -11,6 +11,10 @@ import re
 from collections.abc import Coroutine
 from typing import Any, Literal, TypeVar
 
+from ling.domains.personal_facts import (
+    clause_level_personal_fact_gate as clause_level_personal_fact_gate,
+)
+
 MentionPolicy = Literal["direct", "soft_echo", "tone_only", "avoid_unless_asked"]
 DecayTier = Literal["standard", "promise_slow", "scar_slow"]
 RecallPhrasingTier = Literal["assertive", "tentative", "tone_only", "withhold"]
@@ -45,22 +49,6 @@ _WARM_CONFIRMATION_RE = re.compile(
     r"对呀|对对|没错|是的呢|亏你还记得|居然还记得|你还记得呀|记性真好|谢谢你还记得"
     r")"
 )
-
-# 从句级个人事实门控规则（按优先级依次校验）
-_ROLE_PLAY_RE = re.compile(
-    r"(?:假设我是|如果我是|假如我是|扮演|角色扮演|cosplay|\bcos\b|当我是|演一个|人设是)",
-    re.IGNORECASE,
-)
-_REPORTED_SPEECH_RE = re.compile(
-    r"(?:我?(?:朋友|同事|同学|室友|闺蜜|家人|妈妈|爸爸|我妈|我爸|老板|老师|别人|网友|有人)说|听说|听人说|据说)"
-)
-_TEMPORARY_STATE_RE = re.compile(
-    r"(?:今天有点|此刻|刚才|刚刚|这会儿|今天好|现在好|有点累|好饿|好困|好渴|发烧了|头疼|今天心情)"
-)
-_UNFULFILLED_INTENT_RE = re.compile(
-    r"(?:打算以后|想改天|准备试试|打算去|准备去|计划以后|计划明年|以后想|改天(?:去|再|试试)|准备学|有空(?:去|再|试试))"
-)
-
 
 def effective_decay_half_life_days(tier: DecayTier) -> float:
     """返回指定衰减档位对应的有效半衰期（天）。"""
@@ -129,31 +117,6 @@ def select_recall_phrasing_tier(
         return "assertive"
 
     return "tentative"
-
-
-def clause_level_personal_fact_gate(source_clause: str) -> tuple[bool, str]:
-    """针对引用的原始从句做个人事实准入校验。
-
-    确定性拦截四类非稳定个人事实：
-    - ``role_play``：角色扮演 / 假设情境
-    - ``reported_speech``：转述他人说法
-    - ``temporary_state``：瞬时 / 当日临时状态
-    - ``unfulfilled_intent``：尚未履行的打算或意愿
-    """
-    clause = (source_clause or "").strip()
-    if not clause:
-        return False, "empty_clause"
-
-    if _ROLE_PLAY_RE.search(clause):
-        return False, "role_play"
-    if _REPORTED_SPEECH_RE.search(clause):
-        return False, "reported_speech"
-    if _TEMPORARY_STATE_RE.search(clause):
-        return False, "temporary_state"
-    if _UNFULFILLED_INTENT_RE.search(clause):
-        return False, "unfulfilled_intent"
-
-    return True, "accepted"
 
 
 async def with_recall_budget_breaker[T](

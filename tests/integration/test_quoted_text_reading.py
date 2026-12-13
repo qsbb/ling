@@ -21,7 +21,7 @@ from tests.integration.test_onebot_loop import (
     _prompt_for,
 )
 
-pytestmark = pytest.mark.w0_web
+pytestmark = [pytest.mark.w0_web, pytest.mark.usefixtures("enabled_group_replies")]
 
 
 def _model_choice(env, monkeypatch, *, action="read", payload=None, metadata=None):

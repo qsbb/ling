@@ -84,6 +84,24 @@ class SendTurnBody(BaseModel):
         return self
 
 
+async def _replay_recall(
+    conversation: ConversationDep, *, window_id: str, turn_id: str, attempt: int,
+) -> dict:
+    """只读该窗口、该次生成已经记录的回执，不重新解释任何消息文本。"""
+    from sqlalchemy import select
+
+    from ling.infra.models import ActorEvent
+
+    payload = await conversation.session.scalar(
+        select(ActorEvent.payload).where(
+            ActorEvent.type == "turn.completed", ActorEvent.window_id == window_id,
+            ActorEvent.causation_id == turn_id, ActorEvent.payload["attempt"].as_integer() == attempt,
+        ).order_by(ActorEvent.occurred_at.desc()).limit(1)
+    )
+    result = (payload or {}).get("recall_result")
+    return {"decision": "recall", "recall_result": result} if isinstance(result, dict) else {}
+
+
 def _sse(event: str, data: dict) -> bytes:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n".encode()
 
@@ -154,6 +172,7 @@ async def _choose_by_autonomy(
     subject_id: str,
     persona_id: str | None = None,
     direct_inbound_debug: bool = False,
+    combine_private: bool = False,
 ) -> TurnChoice:
     """Web 路径的「回不回」——与 QQ 用**同一个**选择器。
 
@@ -166,6 +185,7 @@ async def _choose_by_autonomy(
         make_situation_reader,
         scenario_key_for,
     )
+    from ling.settings.window_policy import FixedConfigReader
 
     return await AutonomyTurnService(
         router=getattr(request.app.state, "router", None),
@@ -176,13 +196,17 @@ async def _choose_by_autonomy(
             window_id=window_id,
             subject_id=subject_id,
             include_activity=True,
+            life_policy=config.config.life if isinstance(config, FixedConfigReader) else None,
         ),
         persona_reader=make_persona_reader(
             config_session,
             persona_id=persona_id,
             scenario=scenario_key_for(ctx),  # type: ignore[arg-type]
         ),
-    ).choose(ctx, text=text, direct_inbound_debug=direct_inbound_debug)  # type: ignore[arg-type]
+    ).choose(
+        ctx, text=text, direct_inbound_debug=direct_inbound_debug,  # type: ignore[arg-type]
+        combine_private=combine_private,
+    )
 
 
 async def _evaluate_turn_decision(
@@ -196,6 +220,7 @@ async def _evaluate_turn_decision(
     actor_id: str,
     persona_id: str | None = None,
     direct_inbound_debug: bool = False,
+    combine_private: bool = False,
 ) -> TurnChoice:
     """计算本轮接话决策。
 
@@ -237,6 +262,7 @@ async def _evaluate_turn_decision(
         subject_id=subject_id,
         persona_id=persona_id,
         direct_inbound_debug=direct_inbound_debug,
+        combine_private=combine_private,
     )
 
 
@@ -947,6 +973,9 @@ async def send_transcribed_turn(
         if actor_message is None and actor_msg is not None:
             actor_message = conversation._to_view(actor_msg)
         replay_test_mode = None if snapshot_record is None else snapshot_record.test_mode
+        recall_info = await _replay_recall(
+            conversation, window_id=window.id, turn_id=existing.id, attempt=attempt,
+        ) if actor_msg is None and view.state is TurnState.completed else {}
 
         async def replay() -> AsyncIterator[bytes]:
             yield _sse(
@@ -970,6 +999,7 @@ async def send_transcribed_turn(
                             if actor_message is not None else None
                         ),
                         "replayed": True,
+                        **recall_info,
                     },
                 )
             elif view.state in {TurnState.pending, TurnState.streaming, TurnState.stopping}:
@@ -1102,6 +1132,8 @@ async def send_transcribed_turn(
     # 设计文档 §6.1 候选：回答/澄清/沉默/延后；§1 第 7 条：确定性代码最终裁决。
     forget = parse_forget_request(text) if window.visibility in {"subject_private", "window_private"} else None
     if forget is None:
+        from ling.kernel.private_interaction import can_share_dialogue
+
         decision = await _evaluate_turn_decision(
             request,
             window,
@@ -1112,6 +1144,10 @@ async def send_transcribed_turn(
             actor_id=settings.actor_id,
             persona_id=persona_id,
             direct_inbound_debug=effective.dialogue.direct_inbound_debug,
+            combine_private=(
+                window.channel == "web" and window.visibility in {"subject_private", "window_private"}
+                and not attachments_json and reply_reference is None and can_share_dialogue(snapshot, text)
+            ),
         )
     else:
         decision = TurnChoice(respond=True, reason="处理定向遗忘请求")
@@ -1126,7 +1162,7 @@ async def send_transcribed_turn(
         turn_id=turn.id,
         # 处置结果与"回了什么"分开记：沉默时这条消息仍然在库里，
         # 她仍然算"看见过"。没有这个字段，两种情况在外面完全一样。
-        handled_as="replied" if decision.respond else "ignored",
+        handled_as=None if decision.choose_in_reply else "replied" if decision.respond else "ignored",
         handled_reason=decision.reason,
         sender_subject_id=auth.user.subject_id,
         reply_to_message_id=body.reply_to_message_id,
@@ -1201,10 +1237,10 @@ async def send_transcribed_turn(
     emit_event(
         logger,
         logging.INFO,
-        event_name="reply_decision_made",
-        message="决定回应" if decision.respond else "决定不回应",
+        event_name="reply_decision_pending" if decision.choose_in_reply else "reply_decision_made",
+        message=decision.reason if decision.choose_in_reply else "决定回应" if decision.respond else "决定不回应",
         attributes={
-            "decision": "reply" if decision.respond else "silence",
+            "decision": "pending" if decision.choose_in_reply else "reply" if decision.respond else "silence",
             # 机器可读的「为什么」，与日志里的同一套枚举
             "skip_code": decision.skip_code,
             "hard_rule": decision.hard,
@@ -1287,6 +1323,7 @@ async def send_transcribed_turn(
         channel_capabilities=None,
         reply_reference=reply_reference,
         direct_inbound_debug=effective.dialogue.direct_inbound_debug,
+        choose_in_reply=decision.choose_in_reply,
     )
     started = _sse(
         "turn.started",
@@ -1296,7 +1333,7 @@ async def send_transcribed_turn(
             "user_message": user_msg.to_contract().model_dump(mode="json"),
             "test_mode": effective.test_mode,
             "config_revision": effective.revision,
-            "decision": "reply" if decision.respond else "silence",
+            "decision": "pending" if decision.choose_in_reply else "reply" if decision.respond else "silence",
             "decision_reason": decision.reason,
             # 机器可读的「为什么」，与日志里同一套受控枚举
             "skip_code": decision.skip_code,
@@ -1368,6 +1405,9 @@ async def resume_turn(
         .order_by(Message.sequence.desc())
         .limit(1)
     )
+    recall_info = await _replay_recall(
+        conversation, window_id=turn.window_id, turn_id=turn_id, attempt=effective_attempt,
+    ) if actor_message is None and turn.state == "completed" else {}
     voice_reply = actor_message is not None and actor_message.output_modality == "voice"
 
     stream_log = getattr(request.app.state, "stream_log", None)
@@ -1415,7 +1455,7 @@ async def resume_turn(
         if turn.state in {"failed", "stopped", "completed"}:
             yield _sse(
                 "turn.finished",
-                {"turn_id": turn_id, "state": turn.state, "attempt": effective_attempt},
+                {"turn_id": turn_id, "state": turn.state, "attempt": effective_attempt, **recall_info},
             )
 
     return StreamingResponse(replay(), media_type="text/event-stream", headers=SSE_HEADERS)

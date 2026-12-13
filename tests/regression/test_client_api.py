@@ -12,14 +12,14 @@ import pytest_asyncio
 from ling.api.routes import version as version_routes
 from ling.domains.conversation.service import ConversationService
 from ling.domains.goals.service import GoalsService
-from ling.domains.speech.asr_runtime import process_job
+from ling.domains.speech import asr_runtime
 from ling.infra.asr_jobs import AsrJob
 from ling.infra.db import session_scope
 from ling.infra.models import MemoryRow, Operation, RelationshipEvent, Turn, Window
 from ling.kernel.turn import RECALL_PROPOSAL_KIND
 from ling.logging_setup import emit_event
 from tests.integration.conftest import TestEnv, read_sse
-from tests.integration.test_asr_input import audio
+from tests.integration.test_asr_input import _wait_for_recognized_draft, audio
 from tests.integration.test_asr_input import setup as setup_asr
 from tests.integration.test_connector_instances_api import FakeRuntime
 from tests.integration.test_life_timeline import DAY, _seed_day
@@ -331,11 +331,22 @@ async def test_api_persona_and_life(capture: Capture) -> None:
     )
     assert timeline["segments"] and timeline["facts"] and timeline["intents"] and timeline["dream"]
 
+    from datetime import UTC, datetime
+
+    from ling.domains.activity.service import ActivityService
+
+    env = capture.env
+    assert (await env.client.get("/v1/activity")).json()["current"] is None
+    async with session_scope() as session:
+        service = ActivityService(session, actor_id=env.settings.actor_id)
+        item = await service.propose(kind="reading", origin="tool_receipt")
+        await service.transition(item.activity_id, "running")
+        await service.observe(item.activity_id, receipt_ref="sample:read", at=datetime.now(UTC), foreground=True)
     activity = await capture.json(
         "activity", opaque_maps=frozenset({".current.checkpoint", ".history[].checkpoint"})
     )
-    assert activity["current"] and activity["history"]
-    env = capture.env
+    assert activity["current"]["activity_id"] == item.activity_id and activity["history"]
+    assert activity["can_manage"]
     async with session_scope() as session:
         await GoalsService(session, actor_id=env.settings.actor_id).create_goal(title="Sample goal")
         session.add(proactive_candidate("opp_wp00", env.subject_id, reason="Sample reason"))
@@ -461,10 +472,13 @@ async def test_api_model_settings(capture: Capture) -> None:
     config = await capture.raw("settingsConfig", opaque_maps=frozenset({".providers[].extra"}))
     assert probe not in config.text
     assert any(p["models"] for p in config.json()["providers"])
-    await capture.env.app.state.quota.record("fake", 17)
+    await capture.env.app.state.quota.record("fake", 17, profile="life.plan")
     await capture.raw("settingsHealth", maps=frozenset({".health", ".profiles"}))
     usage = await capture.json("settingsUsage", maps=frozenset({".usage", ".limits"}))
     assert "fake" in usage["usage"]
+    assert usage["profile_usage"] == [
+        {"profile": "life.plan", "calls": 1, "tokens": 17, "estimated": False}
+    ]
     await capture.raw("deleteSecret", path_args=provider)
     capture.check("settings")
 
@@ -474,6 +488,15 @@ async def test_api_media_and_transcription(
 ) -> None:
     env = capture.env
     session_id, _ = await setup_asr(env, monkeypatch)
+    process = asr_runtime.process_job
+    allow_claim = False
+
+    async def controlled_claim(app, job_id: str | None = None) -> bool:
+        # Keep the queued/failed/cancel snapshots deterministic, then let the
+        # real lifespan worker claim the job for the successful retry.
+        return await process(app, job_id) if allow_claim else False
+
+    monkeypatch.setattr(asr_runtime, "process_job", controlled_claim)
     params = {"session_id": session_id}
     await capture.raw(
         "uploadMedia", path_args=params, files={"upload": ("sample.png", _tiny_png(), "image/png")}
@@ -505,7 +528,9 @@ async def test_api_media_and_transcription(
         row.error_message = "synthetic upstream failure"
     await capture.raw("transcription", path_args=params, variant="failed")
     await capture.raw("retryTranscription", status=202, path_args=params)
-    assert await process_job(env.app, job_id)
+    allow_claim = True
+    await _wait_for_recognized_draft(env, session_id, job_id)
+    allow_claim = False
     finished = await capture.json("transcription", path_args=params, variant="finished")
     assert finished["state"] == "succeeded"
     await capture.raw(

@@ -308,7 +308,7 @@ def _last_sentence_start(text: str) -> int:
 
 
 def _is_closing_sentence(sentence: str) -> bool:
-    return any(p.search(sentence) for p in _CLOSING_PATTERNS)
+    return any(p.match(sentence.strip()) for p in _CLOSING_PATTERNS)
 
 
 def trailing_closing_start(text: str) -> int | None:
@@ -369,9 +369,6 @@ class FollowupGuard:
         if not body:
             return text, 0
         return body, 1
-
-
-_DEFAULT_FOLLOWUP_GUARD = FollowupGuard()
 
 
 # ---------------------------------------------------------------------------
@@ -446,8 +443,7 @@ def run_outbound_hygiene(
 ) -> HygieneReport:
     """按固定顺序执行出站卫生管线。
 
-    ``subject_id`` 为空时跳过反客服尾句守卫（没有主体就无法记连击，也不能把不同用户
-    混成一个连击）；``guard`` 缺省使用进程级默认实例。``tool_names`` 与
+    仅在调用方显式提供 guard 与 subject_id 时处理重复套话。tool_names 与
     ``allowed_tools`` 用于未声明工具守卫，命中的工具名记在 ``undeclared_tools``。
     ``machine_tells`` 是**清理后**仍残留的标志。
     """
@@ -460,9 +456,8 @@ def run_outbound_hygiene(
     )
     if is_im_channel(channel):
         current, hits["im_markdown"] = strip_im_markdown(current)
-    if subject_id:
-        active_guard = guard if guard is not None else _DEFAULT_FOLLOWUP_GUARD
-        current, hits["followup_closing"] = active_guard.process(subject_id, current)
+    if subject_id and guard is not None:
+        current, hits["followup_closing"] = guard.process(subject_id, current)
 
     empty = not current.strip()
     if empty and not audio_delivered:

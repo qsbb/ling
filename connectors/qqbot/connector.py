@@ -131,6 +131,7 @@ class QQBotConnector(ChannelConnector):
         # 若回复由另一个副本发出，本副本没有窗口，会退化成"需要主动推送权限"
         # 并如实拒绝（见 settings 与 docs 的限制说明）。
         self._official_binding: Any = None
+        self._qq_ref_box: Any = None
         self._event_native: OrderedDict[str, str] = OrderedDict()
         self._passive: dict[str, _PassiveWindow] = {}
         self._recent_windows: OrderedDict[tuple[str, str], None] = OrderedDict()
@@ -736,6 +737,14 @@ class QQBotConnector(ChannelConnector):
                 "QQ 官方不提供逐条投递状态查询；只能确认平台已受理（未核实是否存在"
                 "其它查询途径），需人工核对"
             ),
+        )
+
+    def can_recall_group_send(self, window_ref: str, platform_message_id: str) -> bool:
+        """供生成前查询，不占用回执。执行时仍须重新检查并认领。"""
+        sent = self._own_group_sends.get((window_ref, platform_message_id))
+        return (
+            self._config.own_group_recall and self._config.supports_group
+            and sent is not None and 0 <= self._now() - sent < _RECALL_SECONDS
         )
 
     async def recall(self, request: RecallRequest) -> RecallReceipt:

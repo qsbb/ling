@@ -30,7 +30,7 @@ import logging
 import time
 from datetime import datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 
 from ling.domains.attention.availability import FREE, SLEEP_RECHECK, Availability
 from ling.domains.attention.tickets import (
@@ -158,7 +158,7 @@ def _connector_for(app, row: AttentionTicketRow):  # noqa: ANN001, ANN202
 
 
 async def _flush(app, claim: ClaimedTicket, *, now: datetime | None = None) -> str:  # noqa: ANN001
-    """处理一张已认领的票据，返回结局（done / postponed / retry / cancelled / lost）。"""
+    """处理一张已认领的票据，返回结局（done / merged / postponed / retry / cancelled / lost）。"""
     from ling.contracts.v1 import InteractionEnvelope
     from ling.domains.conversation.service import visible_to_model
     from ling.kernel.bridge import TicketResume
@@ -181,7 +181,10 @@ async def _flush(app, claim: ClaimedTicket, *, now: datetime | None = None) -> s
             (
                 await session.scalars(
                     select(Message.id)
-                    .where(*base_filter, Message.attention_state == "unseen")
+                    .where(*base_filter, or_(
+                        Message.attention_state == "unseen",
+                        (Message.attention_state == "seen") & (Message.handled_as == "deferred"),
+                    ))
                     .order_by(Message.sequence)
                 )
             ).all()
@@ -263,7 +266,8 @@ async def _flush(app, claim: ClaimedTicket, *, now: datetime | None = None) -> s
     envelope = InteractionEnvelope.model_validate(envelope_data)
     if latest_message_id and visible[-1] != latest_message_id:
         envelope = envelope.model_copy(update={"reply_to": None})
-    resume = TicketResume(message_ids=tuple(visible), note=note)
+    resume = TicketResume(message_ids=tuple(visible), note=note, claim=claim)
+    started = time.monotonic()
     outcome = await process_inbound_payload(
         app,
         connector,
@@ -271,6 +275,17 @@ async def _flush(app, claim: ClaimedTicket, *, now: datetime | None = None) -> s
         trusted_instance_key=trusted_key,
         _ticket_resume=(envelope, visible[-1], window_id, resume),
     )
+    logger.info(
+        "私聊处理 ticket=%s turn=%s count=%d wait_ms=%d overdue_ms=%d processing_ms=%d "
+        "decision=%s followup=%s parts=%d/%d",
+        claim.ticket_id, outcome.get("turn_id"), len(visible),
+        max(0, int((moment - first_at).total_seconds() * 1000)),
+        max(0, int((moment - _utc(row.due_at)).total_seconds() * 1000)),
+        int((time.monotonic() - started) * 1000), outcome.get("decision"), resume.followup_id,
+        outcome.get("parts_sent", 0), outcome.get("parts_total", 0),
+    )
+    if resume.followup_id and not outcome.get("parts_sent") and outcome.get("accepted"):
+        return "merged"
     async with session_scope() as session:
         if outcome.get("retry"):
             await retry_later(session, claim.ticket_id, claim.generation,

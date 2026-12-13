@@ -12,6 +12,10 @@ from dataclasses import dataclass, field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ling.domains.world.bili_video import BiliVideoClient as BiliVideoClient
+from ling.domains.world.bili_video import BiliVideoError as BiliVideoError
+from ling.domains.world.bili_video import VideoInfo as VideoInfo
+from ling.domains.world.bili_video import parse_video_url as parse_video_url
 from ling.domains.world.diary import DIARY_FILENAME as DIARY_FILENAME
 from ling.domains.world.diary import DiaryStore as DiaryStore
 from ling.domains.world.open_loops import OPEN_LOOPS_FILENAME as OPEN_LOOPS_FILENAME

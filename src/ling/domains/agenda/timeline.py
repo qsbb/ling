@@ -102,7 +102,6 @@ from ling.infra.models import (
     CoreMemoryRow,
     DayPlanRow,
     MemoryRow,
-    Persona,
     PresenceState,
     RelationshipState,
     SceneCommitRow,
@@ -133,8 +132,8 @@ PLAN_DAY_START_MINUTE = PLAN_DAY_START_HOUR * 60
 OUTLINE_DUE_HOUR = 21
 OUTLINE_DUE_MINUTE = OUTLINE_DUE_HOUR * 60
 
-# 大纲只用 `memory.extract` 一个职责（设计 §0：不借 `dialogue.fast`）。
-OUTLINE_PROFILE = "memory.extract"
+# 大纲、细化、局部重排共用生活规划模型。
+OUTLINE_PROFILE = "life.plan"
 OUTLINE_KIND = "outline"
 
 # 预算：设计 §0 的表。上界 2 次调用 / 7,000 token per actor per 计划日。
@@ -1890,6 +1889,21 @@ async def _persona_situation(
     return lines
 
 
+def motivation_excerpts(narrative: str) -> list[str]:
+    """从人设正文保留简短、自述的动机或习惯，包括同句中的例外。"""
+    items: list[str] = []
+    for sentence in re.split(r"[。！？!?\n]", narrative):
+        text = sentence.strip()
+        if not re.match(r"^(?:我|她|他)(?:平时|通常|一直|其实|总是|更|最|很|不太|不)?"
+                        r"(?:喜欢|偏爱|重视|在意|习惯|希望|想要|宁愿|享受|热爱|讨厌|倾向)", text):
+            continue
+        if len(text) <= PERSONA_MAX_ITEM_CHARS and text not in items:
+            items.append(text)
+            if len(items) == PERSONA_MAX_ITEMS:
+                break
+    return items
+
+
 async def build_persona_projection(
     session: AsyncSession,
     persona_id: str,
@@ -1902,7 +1916,7 @@ async def build_persona_projection(
     几点是**硬约束**，不是风格选择：
 
     - **不塞完整 ``system_prompt``**：正文可能几千字，每晚全文截断喂进去既超预算、
-      又把安全边界和写作风格混在一起。关键设定应由人设编辑/迁移提取成可审计的
+      又把安全边界和写作风格混在一起。保留作者的简短动机自述和
       结构化短项（``traits`` / ``boundaries`` / ``scenario_prompts``）。
     - **缺字段写"未知"**：空白处不编人格。
     - **先限条数、单条长度，再压到 ≤400 输入 token**：超预算时按固定优先级
@@ -1912,9 +1926,18 @@ async def build_persona_projection(
     - 关系只做定性摘要：不带他人标识、私聊细节或信任数值（设计 §3 关系上限）。
     - token 数是**粗略估算**并如实标注（:data:`PERSONA_ESTIMATE_METHOD`）。
     """
+    from ling.domains.persona.service import (
+        PersonaIdSnapshot,
+        PersonaService,
+        legacy_narrative,
+        render_entries,
+        topic_preferences,
+        visible_entries,
+    )
+
     moment = _aware(now or utcnow())
     actor = actor_id or _settings_actor_id()
-    persona = await session.get(Persona, persona_id)
+    persona = await PersonaService(session).get_or_none(PersonaIdSnapshot(persona_id))
 
     name = ""
     traits: dict[str, object] = {}
@@ -1956,8 +1979,32 @@ async def build_persona_projection(
             continue
         buckets[bucket].append(f"{_short(key, 16)}：{text}")
 
+    entries = visible_entries(
+        persona.profile if persona else None, purpose="agenda", audience="background", decision=True,
+    )
+    motives = motivation_excerpts(legacy_narrative(persona.system_prompt or "", entries)) if persona else []
+    if persona is not None and persona.profile is not None:
+        profile = persona.profile
+        preferences = topic_preferences(
+            profile, traits.get("interests"), audience="background", purpose="agenda",
+        )
+        if preferences or not profile.inherit_interests:
+            labels = {"like": "喜欢", "neutral": "一般", "avoid": "倾向避开"}
+            buckets["interests"] = [
+                _short(f"{labels[topic.preference]}：{topic.name}", PERSONA_MAX_ITEM_CHARS)
+                for topic in preferences[:PERSONA_MAX_ITEMS]
+            ]
+        for entry in entries:
+            if entry.topic and not entry.condition:
+                continue
+            bucket = {"values": "values", "interests": "interests", "action": "habits"}.get(
+                entry.section or "", "personality",
+            )
+            if len(buckets[bucket]) < PERSONA_MAX_ITEMS:
+                buckets[bucket].append(render_entries((entry,), limit=PERSONA_MAX_ITEM_CHARS))
+
     sections: dict[str, list[str]] = {
-        "personality": buckets["personality"],
+        "personality": (motives + buckets["personality"])[:PERSONA_MAX_ITEMS],
         "values": buckets["values"],
         "habits": buckets["habits"],
         "interests": buckets["interests"],
@@ -2651,7 +2698,7 @@ async def _call_outline_model(
     config_reader: object,
     prompt: str,
 ) -> str:
-    """调一次 ``memory.extract`` 职责，返回完整文本（严格一次调用）。"""
+    """调一次 ``life.plan`` 职责，返回完整文本（严格一次调用）。"""
     effective = await config_reader.effective()  # type: ignore[attr-defined]
     # 再问一次「这个职责有没有可用模型」：配置可能在预检之后被换掉。
     # 没有就抛专用异常，让上层走规则大纲 + ``model_unavailable``，
@@ -2698,7 +2745,7 @@ async def _outline_model_ready(
     return bool(resolved.usable and resolved.provider_id and resolved.model_id)
 
 
-# 阶段 3 的局部重排与大纲/细化**共用**同一个职责（``memory.extract``）、同一次
+# 阶段 3 的局部重排与大纲/细化**共用**同一个职责（``life.plan``）、同一次
 # 超时、同一套"有没有可用模型"的预检。下面三个是给
 # :mod:`ling.domains.agenda.replan` 的**公开入口**：让它不必 import 私有函数，
 # 否则"能不能调模型"的判据会分叉成两份，哪天改了一边就会出现
@@ -2713,7 +2760,7 @@ async def behavior_model_ready(
 async def call_behavior_model(
     *, router: object, config_reader: object, prompt: str
 ) -> str:
-    """调一次 ``memory.extract``（严格一次，不换模型偷偷重试）。"""
+    """调一次 ``life.plan``（严格一次，不换模型偷偷重试）。"""
     return await _call_outline_model(
         router=router, config_reader=config_reader, prompt=prompt
     )
@@ -2745,7 +2792,7 @@ async def finish_behavior_call(session: AsyncSession, **kwargs: object) -> None:
 
 
 class OutlineModelUnavailable(RuntimeError):
-    """``memory.extract`` 职责没有可用模型。
+    """``life.plan`` 职责没有可用模型。
 
     与 provider 报错分开：这是**配置结论**，不是那家模型不肯干活，
     所以对外一律记 ``model_unavailable``（不把内部 error kind 泄成原因码）。
@@ -2821,7 +2868,7 @@ def build_outline_prompt(
             not_before_local=local_hhmm(not_before, timezone),
             kinds=", ".join(sorted(MODEL_KINDS)),
             places=[item["id"] for item in places] or "[]",
-            snapshot=json.dumps(snapshot, ensure_ascii=False, indent=2),
+            snapshot=json.dumps(snapshot, ensure_ascii=False),
         )
 
     prompt = render(intent_zone, zone)
@@ -4408,7 +4455,7 @@ async def run_due_outline(
 # 上限在代码里判，不交给模型自律。
 
 REFINE_KIND = "refine"
-# 与大纲共用 `memory.extract` 职责：不新开 `planning` 槽位（设计 §0）。
+# 与大纲共用 `life.plan` 职责：不新开 `planning` 槽位（设计 §0）。
 REFINE_PROFILE = OUTLINE_PROFILE
 
 # 触发与窗口：距最早未细化段开始 ≤ 60 分钟才值得跑；只看未来 3 小时。

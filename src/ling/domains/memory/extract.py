@@ -141,6 +141,13 @@ class ObjectMention:
     kind: str
 
 
+@dataclass(frozen=True)
+class ImpressionPick:
+    """仅引用已表达的原句。不能用模型生成的新说法代替证据。"""
+
+    index: int
+
+
 SLOT_TEMPLATES = {
     "name": "用户的名字是 {0}",
     "likes": "用户喜欢 {0}",
@@ -192,16 +199,32 @@ _EXTRACT_STATIC_PREFIX = (
 
 def build_prompt(
     *, user_text: str, actor_text: str, is_group: bool = False, dossier_labels: list[dict] | None = None,
+    impression_choices: tuple[str, ...] = (),
 ) -> str:
     """构造提炼提示（Prompt Cache 友好：静态规则前置，动态对话后置）。
 
     只让模型看**用户说的话**为主：角色自己生成的句子不能反过来变成用户的档案
     （参照稿的"不允许的写入"第 2 条）。
     """
+    reply = actor_text[:600]
+    choose = not is_group and len(impression_choices) > 1
+    if choose:
+        # 在既有回复里标号，不重复传原文。
+        offset = 0
+        for index, sentence in enumerate(impression_choices):
+            position = reply.index(sentence, offset)
+            marker = f"〔{index}〕"
+            reply = reply[:position] + marker + reply[position:]
+            offset = position + len(marker) + len(sentence)
     dynamic_parts = [
         f"用户说：{user_text[:1200]}\n",
-        f"你说：{actor_text[:600]}\n",
+        f"你说：{reply}\n",
     ]
+    if choose:
+        dynamic_parts.append(
+            '〔编号〕是你表达过的主观感受。若有值得保留的相处印象，'
+            '可在数组另加一项 {"impression_index":编号}，至多一条。无则略过，不能当成用户事实。\n'
+        )
     if is_group:
         dynamic_parts.append("（这是群聊，只提炼其中明确属于用户本人的内容）\n")
     if dossier_labels and not is_group:
@@ -216,7 +239,9 @@ def build_prompt(
     return _EXTRACT_STATIC_PREFIX + "".join(dynamic_parts)
 
 
-def parse_candidates(raw: str, *, dossier_count: int = 0) -> list[Candidate | ObjectMention | DossierPick]:
+def parse_candidates(
+    raw: str, *, dossier_count: int = 0, impression_count: int = 0,
+) -> list[Candidate | ObjectMention | DossierPick | ImpressionPick]:
     """解析模型输出。容错：截取第一个 JSON 数组，忽略多余文字。"""
     if not raw:
         return []
@@ -225,16 +250,22 @@ def parse_candidates(raw: str, *, dossier_count: int = 0) -> list[Candidate | Ob
     end = text.rfind("]")
     if start < 0 or end <= start:
         return []
-    dossier_count = dossier_count if start == 0 and end == len(text) - 1 else 0
+    if start != 0 or end != len(text) - 1:
+        dossier_count = impression_count = 0
     try:
         data = json.loads(text[start : end + 1])
     except (ValueError, TypeError):
         return []
     if not isinstance(data, list):
         return []
-    out: list[Candidate | ObjectMention | DossierPick] = []
+    out: list[Candidate | ObjectMention | DossierPick | ImpressionPick] = []
     for item in data[: MAX_CANDIDATES * 2]:
         if not isinstance(item, dict):
+            continue
+        if "impression_index" in item:
+            idx = item["impression_index"]
+            if type(idx) is int and 0 <= idx < impression_count and set(item) == {"impression_index"}:
+                out.append(ImpressionPick(idx))
             continue
         if "dossier_index" in item:
             idx = item["dossier_index"]
@@ -475,15 +506,29 @@ _ACTOR_IMPRESSION = re.compile(
 )
 
 
-def expressed_impression(text: str) -> str | None:
-    # Keep one literal first-person reflection from the delivered reply.
+def expressed_impressions(text: str) -> tuple[str, ...]:
+    """只允许选择本次提炼能看到的完整原句。"""
     if any(char in text for char in '「」『』“”"'):
-        return None
+        return ()
+    choices: list[str] = []
+    offset = 0
     for part in re.split(r"(?<=[。！？!?])|\n+", text):
         sentence = part.strip()
+        if not sentence:
+            continue
+        offset = text.index(sentence, offset) + len(sentence)
+        if offset > 600:
+            break
         if 4 <= len(sentence) <= 240 and not sentence.endswith(("?", "？")) and _ACTOR_IMPRESSION.search(sentence):
-            return sentence
-    return None
+            choices.append(sentence)
+            if len(choices) == MAX_CANDIDATES:
+                break
+    return tuple(choices)
+
+
+def expressed_impression(text: str) -> str | None:
+    """兼容只读取第一条原句的调用方。"""
+    return next(iter(expressed_impressions(text)), None)
 
 
 async def stream_memory_extract(router: object, effective: object, prompt: str, source: str) -> str:

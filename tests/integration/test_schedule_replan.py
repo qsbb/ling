@@ -515,7 +515,7 @@ def _config(*, with_extract: bool = True) -> EffectiveConfig:
         if with_extract
         else {}
     )
-    return EffectiveConfig(revision=1, providers=providers, profiles=profiles)
+    return EffectiveConfig(revision=1, providers=providers, profiles=profiles, test_mode=True)
 
 
 def _reply(

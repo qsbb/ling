@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from collections.abc import Awaitable, Callable
 from datetime import timedelta
@@ -11,25 +12,36 @@ from typing import TYPE_CHECKING
 from sqlalchemy import and_, or_, select, true
 
 from ling.contracts.v1 import Modality
+from ling.domains.persona.service import visible_entries
 from ling.domains.proactive.binding import (
     CLAIM_STALE_SECONDS,
     begin_generation,
     claim_draft,
+    draft_time_allowed,
     finish_generation,
     release_preparing,
     target_fingerprint,
 )
-from ling.domains.proactive.draft import draft_for
+from ling.domains.proactive.draft import (
+    ActivityDraftInput,
+    choose_contact,
+    draft_for,
+    trim_to_sentence,
+)
+from ling.domains.proactive.service import ShareDecision
+from ling.domains.proactive.sources import REASON_ACTIVITY_DONE
 from ling.infra.db import session_scope
 from ling.infra.models import ProactiveDraftBinding, ProactiveOpportunity, Window, utcnow
 from ling.settings.window_policy import FixedConfigReader, runtime_window_snapshot
 
 if TYPE_CHECKING:
+    from ling.domains.proactive.draft import ContactChoice
     from ling.ports.channel import ChannelConnector
     from ling.settings.service import ConfigService
     from ling.settings.window_policy import RuntimeWindowSnapshot
 
 logger = logging.getLogger(__name__)
+_CONTACT_RECONSIDER_DELAY = timedelta(minutes=10)
 
 
 async def _target(
@@ -71,6 +83,7 @@ async def draft_bound_pending(
     interpret_draft: Callable[[str], tuple[str, str, bool]],
     limit: int = 5,
     intent_source_ok=None,
+    activity_input=None,
 ) -> dict[str, int]:
     """Use short claims; never hold a database transaction during model generation."""
     now = utcnow()
@@ -82,6 +95,7 @@ async def draft_bound_pending(
                 ProactiveOpportunity.actor_id == actor_id,
                 ProactiveOpportunity.state.in_(("candidate", "drafting")),
                 ProactiveOpportunity.draft_text.is_(None),
+                draft_time_allowed(now),
                 ProactiveOpportunity.expires_at > now,
                 or_(
                     ProactiveDraftBinding.opportunity_id.is_(None),
@@ -104,11 +118,7 @@ async def draft_bound_pending(
         try:
             async with session_scope() as session:
                 row = await session.get(ProactiveOpportunity, opportunity_id)
-                pinned = row.target_window_id if row and row.reason_code == "intent_due" else None
-                if row and intent_source_ok is not None and not await intent_source_ok(session, row):
-                    await release_preparing(session, claim=claim)
-                    row.state = "rejected"
-                    continue
+                pinned = row.target_window_id if row else None
             target = await _target(actor_id=actor_id, subject_id=claim.subject_id, pinned=pinned,
                                    connector_for_window=connector_for_window)
             if target is None:
@@ -119,10 +129,35 @@ async def draft_bound_pending(
             selected_target = target_fingerprint(window)
             snapshot = await runtime_window_snapshot(config, window.id)
             voice_hint, voice_allowed = await voice_help_for(window, snapshot, audio_supported)
+            activity: ActivityDraftInput | None = None
             async with session_scope() as session:
+                row = await session.get(ProactiveOpportunity, opportunity_id)
+                if row and row.reason_code == REASON_ACTIVITY_DONE:
+                    if not activity_input:
+                        await release_preparing(session, claim=claim)
+                        continue
+                    decision = await activity_input(session, row, now=utcnow(), policy=snapshot.config.dialogue)
+                    if isinstance(decision, ShareDecision):
+                        await release_preparing(session, claim=claim)
+                        if row.state == "candidate":
+                            row.last_gate_at, row.last_gate_allowed = utcnow(), False
+                            row.last_gate_reasons = [decision.reason]
+                            if decision.terminal:
+                                row.state, row.rejected_reason = "rejected", decision.reason
+                            else:
+                                row.not_before = utcnow() + timedelta(minutes=1)
+                        continue
+                    activity = decision
+                elif row and intent_source_ok is not None and not await intent_source_ok(session, row):
+                    await release_preparing(session, claim=claim)
+                    if row.state == "candidate":
+                        row.state = "rejected"
+                        row.rejected_reason = "原来想提起这件事的来源现在不可用"
+                    continue
                 started = await begin_generation(
                     session, claim=claim, snapshot=snapshot, actor_id=actor_id,
                     target_window_id=window.id, expected_target=selected_target,
+                    activity_context=activity.references if activity else None,
                 )
                 opportunity = await session.get(ProactiveOpportunity, opportunity_id)
             if not started or opportunity is None:
@@ -136,20 +171,57 @@ async def draft_bound_pending(
                 return text
 
             persona = snapshot.persona.view
-            text = await draft_for(
-                None, opportunity=opportunity, router=router,
-                config_reader=FixedConfigReader(snapshot.config),
-                persona=str(persona.system_prompt or "") if persona is not None else "",
-                voice_help_for=hint,
-            )
+            # 生活分享本身已有留给自己、稍后再想等选项，只作一次决定。
+            contact: ContactChoice | None = "draft"
+            if activity is None and persona is not None and visible_entries(
+                persona.profile, purpose="proactive", audience="private", decision=True,
+            ):
+                contact = await choose_contact(
+                    opportunity=opportunity, router=router, config=snapshot.config,
+                    persona=persona.decision_context("private", purpose="proactive"),
+                )
+            text = None
+            if contact == "draft":
+                text = await draft_for(
+                    None, opportunity=opportunity, router=router,
+                    config_reader=FixedConfigReader(snapshot.config),
+                    persona=persona.decision_context(
+                        "private", purpose="proactive", decision=activity is not None,
+                    ) if persona is not None else "",
+                    voice_help_for=hint, activity=activity,
+                )
+            reconsider_at = utcnow() + _CONTACT_RECONSIDER_DELAY if contact == "wait" else None
+            chose_privacy = contact == "skip"
+            decline_reason = "角色选择这次不联系" if chose_privacy else None
+            if activity and text:
+                try:
+                    choice = json.loads(text)
+                except ValueError:
+                    choice = None
+                action = choice.get("action") if isinstance(choice, dict) else None
+                text = None
+                if action == "share" and isinstance(choice.get("text"), str) and choice["text"].strip():
+                    text = trim_to_sentence(choice["text"].strip())
+                elif action == "keep":
+                    chose_privacy = True
+                    decline_reason = "决定留给自己"
+                elif action == "chat":
+                    reconsider_at = opportunity.expires_at
+                elif action == "later" and type(choice.get("after_minutes")) is int and choice["after_minutes"] > 0:
+                    delay = choice["after_minutes"]
+                    remaining = (opportunity.expires_at - now).total_seconds() / 60
+                    reconsider_at = opportunity.expires_at if delay >= remaining else now + timedelta(minutes=delay)
+                else:
+                    decline_reason = "未取得有效分享决定"
             content, modality, rejected = interpret_draft(text) if text is not None else (None, "text", False)
             rejected = rejected or (modality == "voice" and not voice_allowed)
             async with session_scope() as session:
                 result = await finish_generation(
                     session, claim=claim, text=content, modality=modality, rejected=rejected,
+                    reconsider_at=reconsider_at, decline_reason=decline_reason,
                 )
             drafted += result == "ready"
-            failed += result != "ready"
+            failed += result not in {"ready", "deferred"} and not chose_privacy
         except asyncio.CancelledError:
             async with session_scope() as session:
                 if started:

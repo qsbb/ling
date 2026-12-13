@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Literal, Protocol, runtime_checkable
 
-from ling.ports.model import SLOT_LABELS, ModelTarget, slot_for_profile
+from ling.ports.model import SLOT_LABELS, ModelTarget, kind_supports_profile, slot_for_profile
 
 
 class ResolutionSource(StrEnum):
@@ -21,12 +21,13 @@ class ResolutionSource(StrEnum):
     显示"不可用"，用户不知道曾经能用。
 
     它**不是槽位链的一环**：槽位之间仍然只回退一层（见
-    :meth:`EffectiveConfig.resolve_profile` 的规则 4），这一档是另一条轴，
+    :meth:`EffectiveConfig._resolve_base` 的规则 4），这一档是另一条轴，
     单独列出来正是为了让界面能说出"这个模型不是你要的，是旧版行为在兜"。
     """
 
     explicit = "explicit"
     slot = "slot"
+    inherited = "inherited"
     legacy_fallback = "legacy_fallback"
     unavailable = "unavailable"
 
@@ -44,8 +45,13 @@ LEGACY_BORROW_FROM: dict[str, str] = {
 }
 
 
+# 固定跟随升级前调用的职责，保留用户对原职责的单独选择、停用和兼容行为。
+# 不允许用户自定义多级依赖，也不额外建默认槽位。
+PROFILE_FOLLOWS = {"life.plan": "memory.extract", "life.action": "dialogue.fast"}
+
+
 class BindingMode(StrEnum):
-    """职责怎么拿到模型：自己指定，或跟随默认槽位。
+    """职责怎么拿到模型：自己指定，或跟随默认槽位或职责。
 
     两种状态**只能用一个显式字段表达**，不能靠"`provider_id` 是不是空的"
     来猜：空字符串在这个 schema 里已经有别的含义（"没绑过"），
@@ -73,8 +79,8 @@ class ProfileBinding:
     fallback_provider_id: str | None = None
     fallback_model_id: str | None = None
     enabled: bool = True
-    # ``slot`` = 跟随该职责所属的默认槽位（见 `ports.model.PROFILE_SLOTS`），
-    # 此时 ``provider_id`` / ``model_id`` 不参与解析。
+    # ``slot`` = 跟随所属默认槽位或 PROFILE_FOLLOWS 指定的职责。
+    # 此时主、备模型的残留字段均不参与解析。
     #
     # 默认 ``explicit``：旧修订里没有这个键，而它们全都是显式绑定，
     # 所以"缺键 = 显式"让旧配置一字不改地继续生效。
@@ -339,12 +345,8 @@ class DialoguePolicy:
     group_reply_delivery_enabled: bool = False
     """群聊里「决定回了」之后是否**真的生成并发送**。
 
-    默认 False：只做决策与记录（`decision=replied` 表示"她决定回"，
-    不等于"已经发出去了"），不花生成调用、不在群里开口。
-    打开后才走「生成 → 投递」，投递失败会如实记成 `reply_failed`。
-
-    与 ``proactive_delivery_enabled`` 同一条理由：一旦真的发出去，
-    群里的人就看见了——所以默认关，由用户自己打开。
+    默认关闭。即使被点名或引用也只记录回应意愿。轮询、轻互动和等待续发的
+    回复同样受它约束。开启后仍须遵守群和成员权限。
     """
 
     rest_may_skip: bool = True
@@ -489,9 +491,10 @@ class ResolvedProfile:
     "能不能提炼"也看它。任何地方再算一遍"那它到底用哪个"，
     迟早会和这里不一致——界面上写着 A、实际跑着 B，是这个仓库反复踩过的坑。
 
-    ``source`` 四种取值：
+    ``source`` 五种取值：
 
     - ``explicit``：用用户单独指定的那个 `(provider, model)`；
+    - ``inherited``：跟随另一个职责当前实际生效的模型；
     - ``slot``：跟随时用它所属槽位的模型（也包括"单独指定的那个坏了，
       于是落回槽位"——同一条路，只是 `requested` 有值、界面标成「已回退」）；
     - ``legacy_fallback``：旧版兼容，借主对话模型代跑（只有 ``memory.extract``
@@ -532,7 +535,7 @@ class EffectiveConfig:
     revision: int
     providers: dict[str, ProviderConfig] = field(default_factory=dict)
     profiles: dict[str, ProfileBinding] = field(default_factory=dict)
-    # 四个默认槽位，键是 `ProviderSlot` 的值。缺键 = 那个槽位没配。
+    # 默认槽位，键是 `ProviderSlot` 的值。缺键 = 那个槽位没配。
     slots: dict[str, ModelSlot] = field(default_factory=dict)
     test_mode: bool = False
     # 入站白名单拒绝是否逐条写日志。**只影响日志量，不影响拒绝本身**：
@@ -565,6 +568,19 @@ class EffectiveConfig:
     def binding(self, profile: str) -> ProfileBinding | None:
         return self.profiles.get(profile)
 
+    def _followed_profile(self, profile: str) -> str | None:
+        own = self.binding(profile)
+        if own is None or (own.enabled and own.follows_slot):
+            return PROFILE_FOLLOWS.get(profile)
+        return None
+
+    def routing_binding(self, profile: str) -> ProfileBinding | None:
+        """运行时备用模型只取自当前负责选型的显式绑定。"""
+        binding = self.binding(self._followed_profile(profile) or profile)
+        if binding and binding.enabled and not binding.follows_slot:
+            return binding
+        return None
+
     # ------------------------------------------------------------ 可用性
 
     def is_usable(self, provider_id: str | None, model_id: str | None) -> bool:
@@ -596,7 +612,35 @@ class EffectiveConfig:
         return key.value if key is not None else None
 
     def resolve_profile(self, profile: str) -> ResolvedProfile:
-        """职责 → 最终生效的模型。**槽位之间只回退一层，不允许套娃。**
+        """生活职责沿用原调用路径。单独指定或停用后不再借用原模型。"""
+        parent = self._followed_profile(profile)
+        resolved = self._resolve_base(parent or profile)
+        if profile not in PROFILE_FOLLOWS:
+            return resolved
+        if resolved.usable and resolved.provider_id:
+            provider = self.providers[resolved.provider_id]
+            if provider.kind == "fake" and not self.test_mode:
+                return ResolvedProfile(
+                    profile=profile, source=ResolutionSource.unavailable,
+                    reason="测试供应商只能在测试模式中使用",
+                )
+            if not kind_supports_profile(provider.kind, profile):
+                return ResolvedProfile(
+                    profile=profile, source=ResolutionSource.unavailable,
+                    reason="该供应商不支持文本生成，请选择对话模型",
+                )
+        if parent is None:
+            return resolved
+        return ResolvedProfile(
+            profile=profile,
+            source=ResolutionSource.inherited if resolved.usable else ResolutionSource.unavailable,
+            provider_id=resolved.provider_id,
+            model_id=resolved.model_id,
+            reason=resolved.reason if resolved.usable else "跟随的职责不可用，请检查其配置或单独指定模型",
+        )
+
+    def _resolve_base(self, profile: str) -> ResolvedProfile:
+        """解析原有职责以及单独指定的生活职责。**槽位之间只回退一层，不允许套娃。**
 
         判定顺序（每一步都写在这里，没有别处再判一遍）：
 
@@ -715,7 +759,9 @@ class EffectiveConfig:
 
         # 3. 到这里就没有了。
         label = SLOT_LABELS[slot_key] if slot_key is not None else ""
-        if slot_name is None:
+        if profile in PROFILE_FOLLOWS:
+            reason = "单独指定的模型不可用，请更换模型或恢复跟随"
+        elif slot_name is None:
             reason = "这个职责只能单独指定模型：它没有默认槽位"
         elif slot is None or not slot.configured:
             reason = f"「{label}」槽位还没有配模型"
@@ -724,7 +770,7 @@ class EffectiveConfig:
                 f"「{label}」槽位配的 {slot.provider_id} · {slot.model_id} 不可用"
                 "（供应商或模型被停用了）"
             )
-        if explicit is not None and explicit.provider_id:
+        if explicit is not None and explicit.provider_id and profile not in PROFILE_FOLLOWS:
             reason += "，你单独指定的模型也不可用"
         return ResolvedProfile(
             profile=profile,

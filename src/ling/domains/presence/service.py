@@ -263,6 +263,24 @@ class PresenceService:
             select(PresenceState).where(PresenceState.actor_id == self._actor_id)
         )).scalar_one()
 
+    async def settle_rest_boundary(self, *, now: datetime) -> None:
+        """没有下一段活动时，也要保留开始休息和恢复完毕的时间点。"""
+        def crossed(row: PresenceState) -> bool:
+            values = self._project(row, now=now)
+            if values is None:
+                return False
+            if row.energy <= REST_RECOVER_THRESHOLD:
+                return values[0] == MAX_ENERGY
+            return values[0] <= REST_RECOVER_THRESHOLD
+
+        row = await self._session.get(PresenceState, self._actor_id)
+        if row is None or not crossed(row):
+            return
+        # Do not lock on ordinary ticks or reset the clock for fractional changes.
+        await self._session.refresh(row, with_for_update=True)
+        if crossed(row):
+            await self.settle(now=now)
+
     async def settle(
         self, *, now: datetime | None = None, asleep: bool = False
     ) -> PresenceState:
@@ -279,6 +297,17 @@ class PresenceService:
         """
         now = now or utcnow()
         row = await self._row()
+        projected = self._project(row, now=now, asleep=asleep)
+        if projected is not None:
+            row.energy, row.social_load, row.satiety = projected
+            row.settled_at = now
+            row.revision = int(row.revision or 0) + 1
+            await self._session.flush()
+        return row
+
+    def _project(
+        self, row: PresenceState, *, now: datetime, asleep: bool = False,
+    ) -> tuple[int, int, int] | None:
         last = row.settled_at
         if last is not None and last.tzinfo is None:
             last = last.replace(tzinfo=UTC)
@@ -291,12 +320,12 @@ class PresenceService:
                 if float(row.energy) <= REST_RECOVER_THRESHOLD
                 else -self._policy.energy_decay_per_hour
             )
-            row.energy = _clamp(
+            energy = _clamp(
                 float(row.energy) + rate * elapsed_hours,
                 MIN_ENERGY,
                 MAX_ENERGY,
             )
-            row.social_load = _clamp(
+            load = _clamp(
                 float(row.social_load) - self._policy.social_load_decay_per_hour * elapsed_hours,
                 MIN_LOAD,
                 MAX_LOAD,
@@ -307,15 +336,13 @@ class PresenceService:
                 else SATIETY_DECAY_PER_HOUR_AWAKE
             )
             satiety_hours = min(elapsed_hours, SATIETY_MAX_SETTLE_HOURS)
-            row.satiety = _clamp(
+            satiety = _clamp(
                 float(row.satiety) - satiety_rate * satiety_hours,
                 SATIETY_MIN,
                 SATIETY_MAX,
             )
-            row.settled_at = now
-            row.revision = int(row.revision or 0) + 1
-            await self._session.flush()
-        return row
+            return energy, load, satiety
+        return None
 
     async def on_turn(self, *, now: datetime | None = None) -> PresenceState:
         """一轮对话对状态的影响：社交负担上升。"""
@@ -329,8 +356,29 @@ class PresenceService:
 
     async def view(self, *, now: datetime | None = None) -> PresenceView:
         row = await self.settle(now=now)
-        energy = int(row.energy)
-        load = int(row.social_load)
+        return self._view(row.energy, row.social_load, row.satiety)
+
+    async def snapshot(self, *, now: datetime | None = None) -> PresenceView:
+        """按当前时间读取，不初始化、不结算写库。收消息时不能再等生成方的状态锁。"""
+        # 同一个会话可能已缓存旧状态。重新读已提交的值，避免误用上一次决定时的精力。
+        row = await self._session.scalar(
+            select(PresenceState).where(PresenceState.actor_id == self._actor_id)
+            .execution_options(populate_existing=True)
+        )
+        if row is None:
+            return self._view(70, 20, 70)
+        return self._projected_view(row, now=now or utcnow())
+
+    async def conversation_snapshot(self) -> PresenceView:
+        """首次生成时并发安全地建立状态，此后只投影，保留上次结算的时钟。"""
+        return self._projected_view(await self._row(), now=utcnow())
+
+    def _projected_view(self, row: PresenceState, *, now: datetime) -> PresenceView:
+        values = self._project(row, now=now)
+        return self._view(*(values or (row.energy, row.social_load, row.satiety)))
+
+    @staticmethod
+    def _view(energy: int, load: int, satiety: int) -> PresenceView:
         if energy <= REST_RECOVER_THRESHOLD:
             availability = "resting"
         elif energy <= 50 or load >= 75:
@@ -341,7 +389,7 @@ class PresenceService:
             energy=energy,
             social_load=load,
             availability=availability,
-            satiety=int(row.satiety),
+            satiety=satiety,
         )
 
     async def record_meal(

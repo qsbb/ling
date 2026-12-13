@@ -433,37 +433,66 @@ async def test_slow_media_does_not_block_ordinary_events(
     断言普通事件仍被主循环消费。
     """
     gate = asyncio.Event()
+    media_started = asyncio.Event()
+    media_calls: list[tuple[str, str]] = []
     ordinary_handled: list[str] = []
 
     async def _slow_media(payload: dict) -> None:
+        task = asyncio.current_task()
+        assert task is not None
+        media_calls.append((payload["call_id"], task.get_name()))
+        media_started.set()
         await gate.wait()
 
     async def _ordinary(payload: dict) -> None:
-        ordinary_handled.append(str(payload.get("window_id") or ""))
+        ordinary_handled.append(payload["window_id"])
 
     monkeypatch.setitem(worker_module.HANDLERS, MEDIA_READ_TOPIC, _slow_media)
     monkeypatch.setitem(worker_module.HANDLERS, "window.summary", _ordinary)
 
     window_id, evidence_id = await _window_and_video(logged_in)
-    await _pending_job_with_event(window_id, evidence_id)
-    # 一条普通事件
-    async with session_scope() as session:
-        session.add(
-            OutboxEvent(
-                id=new_id("outbox"),
+    first = await _pending_job_with_event(window_id, evidence_id)
+    second_window, second_evidence = await _window_and_video(logged_in)
+    ordinary_id = new_id("outbox")
+    worker = asyncio.create_task(worker_module.run_forever(poll_seconds=0.05))
+    try:
+        # Wait for actual events, not a fixed amount of worker runtime.
+        await asyncio.wait_for(media_started.wait(), timeout=10)
+        assert media_calls == [(first, "media-worker")]
+
+        # Queue another media event before the ordinary one. If the main loop
+        # stops excluding media, it takes the older event and cannot get through.
+        second = await _pending_job_with_event(second_window, second_evidence)
+        async with session_scope() as session:
+            session.add(OutboxEvent(
+                id=ordinary_id,
                 topic="window.summary",
                 payload={"window_id": window_id},
                 available_at=datetime.now(UTC),
-            )
-        )
-        await session.commit()
+            ))
 
-    try:
-        await _run_worker_briefly(seconds=1.5)
+        async def _wait_for_ordinary_ack() -> None:
+            while True:
+                async with session_scope() as session:
+                    row = await session.get(OutboxEvent, ordinary_id)
+                    if row is not None and row.state == "done":
+                        return
+                await asyncio.sleep(0.01)
+
+        try:
+            await asyncio.wait_for(_wait_for_ordinary_ack(), timeout=10)
+        except TimeoutError:
+            pytest.fail("普通事件未能在媒体仍阻塞时完成")
+        active = await _event(first)
+        queued = await _event(second)
+        assert active is not None and active.state == "in_flight"
+        assert queued is not None and queued.state == "pending"
+        assert ordinary_handled == [window_id]
+        assert media_calls == [(first, "media-worker")]
     finally:
-        gate.set()
-
-    assert ordinary_handled, "慢媒体把普通事件也堵住了"
+        worker.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await worker
 
 
 # ================================================================ 4. 不重复 init

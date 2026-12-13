@@ -1,48 +1,11 @@
-"""**主动撤回**她自己发出去的消息：授权边界、时间窗、频次、审计。
+"""撤回角色自己发出的消息。
 
-用户拍板的原话是「说错了想收回」可以用。这条需求的风险不在"能不能撤"，
-而在**撤错了**——撤回不可逆，撤掉别人的话等于替别人改写群聊记录。所以本模块
-的主语只有一个：**她自己发的、有真实回执的、还在平台时间窗内的那一条**。
+Ling 可以在当前授权内自行决定撤回。外部渠道依据原发送记录、投递回执、
+窗口、时效和频率核验目标。只有与请求一致的成功回执才能标记平台已撤回。
+撤回保留本地消息行及其状态，便于核对历史。
 
-## 五道闸，缺一不可（全部在发 action **之前**）
-
-1. **归属**：这条本地消息必须是 `role="actor"`（她自己说的），并且能通过
-   ``operations`` + ``delivery_receipts`` 找到"我们当初真的发出去了，平台给了
-   这个 message id"。**不按内容匹配、不按时间猜**——正文相同不等于同一条。
-2. **已送达**：回执状态必须是 ``sent``/``delivered`` 且带 ``platform_message_id``。
-   `uncertain`（不知道发没发出去）与 `failed` 一律拒绝：没有 id 就没有撤回对象。
-3. **时间窗**：平台限制（QQ 群/私聊通常 2 分钟内）。**窗口外直接拒绝、不发
-   action**，因为平台必然拒绝，发出去只是白挨一次风控。
-4. **频次**：同一会话每分钟上限（默认 3）。防手滑连撤把对话抹空——这也是
-   用户"说错了想收回"的正常用量上限。
-5. **不可撤回的对象**：系统/占位消息（`origin` 是外部观测或正文为空）、
-   别人的消息、已经撤过一次的（幂等，不重复发 action）。
-
-## 模型侧怎么参与：**只能提议，不能执行**
-
-用户拍板「撤回消息只做注册工具开放给 llm」。但"开放给模型"不等于"模型能直接
-撤"——撤回不可逆，而模型对自己刚才的输出没有可靠判据，错判一次就是替用户
-删掉一条正常回复。所以这里的分工是：
-
-1. 模型在回复里写标记 ``<<撤回 r3f2a1>>``（或 ``<<撤回>>`` = 上一条）；
-2. 代码把标记**从正文里剥掉**（用户永远看不到这行说明书），并落一条
-   ``operations(kind="message_recall", state="proposed")`` = **待确认项**；
-3. 网页把它显示成「她要撤回这条，确认吗？」；
-4. **用户点确认**才走下面那五道闸并真的发 ``delete_msg``。
-
-也就是说 ``ToolSpec.requires_confirmation=True`` 不是装饰：``ToolRegistry.call``
-在 ``confirmed=False`` 时**根本不会执行 handler**，只回 ``needs_confirmation``。
-模型能做的只有"提议"，执行权始终在用户手上。
-
-标记语法、确认流程、以及"为什么不用 function-calling"见
-``docs/RECALL-TOOL.md``。
-
-## 本地只标记、不删行
-
-`recalled_at` 与回执字段写在消息行上，**行不删**：她当时说了什么、后来为什么
-撤回，都要能追溯。上下文侧按既有 `retracted_at` 规则处理（已看过 → 保留并加
-注记），事实表（activities / self_experiences）**不动**——撤回是"以后别再引用"，
-不是"过去没发生"。
+旧式正文标记仅用于兼容解析和清理，不创建新提议，也不授予执行权。
+既有待确认提议仍需 Owner 确认，手动撤回沿用原来的权限检查。
 """
 
 from __future__ import annotations
@@ -434,144 +397,91 @@ async def perform_recall(
     target: RecallTarget,
     now: datetime | None = None,
 ) -> RecallOutcome:
-    """真正发 action 并落本地标记。
+    """锁定待撤消息，核验平台回执后记录结果。调用方负责授权和提交事务。
 
-    ## 三件事的顺序
-
-    1. **先看能力**：``capabilities().supports_recall`` 为假就直接 ``unsupported``，
-       **不发 action**（QQ 官方机器人走这条）；
-    2. **发 action**：拿回执，按回执状态决定本地标记；
-    3. **落标记**：只有 ``recalled`` 才写 ``recalled_at``。``uncertain`` 写
-       ``recall_attempted_at``（新列）——"我们试过但没确认"与"撤回了"必须
-       在库里也能分开，否则下次重试会看到"已撤回"而跳过。
-
-    ## ``uncertain`` 的重试语义（**不幂等，别当成幂等**）
-
-    ``uncertain`` 是"我们发了 delete_msg 但没拿到回答"（超时/断连/非 JSON）。
-    这时允许用户再点一次——**但那会真的再发一次 delete_msg**，对着一条
-    平台上可能已经不存在的消息。我们**没有**可靠的核对办法：
-
-    - OneBot 没有"这条被撤回过吗"的查询 API（``get_msg`` 查已删除的消息会
-      直接"消息不存在"，而"没被撤过但 id 过期"的返回**一模一样**——两个
-      签名分不开，拿它当判据等于猜）；
-    - ``get_group_msg_history`` 只能比对"历史里还在不在"，同样分不开
-      "撤掉了"与"id 过期/被刷出 FIFO"。
-
-    所以如实写清楚：**重试可能对一条已删除的消息再撤一次**，NapCat 会回
-    "消息不存在" → 我们据此写 ``not_found``（这时**不**写 ``recalled_at``）。
-    这是可接受的：最坏结果是用户看到"这条已经不在平台上了"，而平台侧没有
-    任何副作用（重复 delete 一条已删消息是空操作）。
-
-    **绝不能**把它做成"写了 recalled_at 就算成功"来假装幂等——那会把一次
-    超时永久记成"撤回了"，而它可能根本没撤掉。
+    既有手动入口可以显式重试 uncertain，重试不幂等，可能会再发一次撤回请求。
+    此时平台可能返回 not_found，这也不能确认第一次已经成功。
+    自动入口在调用前持久化执行权，不能把结果未知的请求自动重发。
     """
     from ling.infra.models import Message
 
-    moment = now or datetime.now(UTC)
-    caps = getattr(connector, "capabilities", None)
-    supported = False
-    if callable(caps):
-        try:
-            supported = bool(caps().supports_recall)
-        except Exception:  # noqa: BLE001 - 能力自检失败按"不支持"处理
-            supported = False
+    try:
+        supported = connector.capabilities().supports_recall is True
+    except Exception:  # noqa: BLE001 - 接入能力不可用时不发请求
+        supported = False
+    channel = getattr(connector, "connector_id", None)
     recall_fn = getattr(connector, "recall", None)
-    if not supported or not callable(recall_fn):
-        receipt = RecallReceipt(
-            receipt_id="",
-            channel=str(getattr(connector, "connector_id", "") or ""),
-            state=OutboundRecallState.unsupported,
-            platform_message_id=target.platform_message_id,
-            observed_at=moment,
-            detail="这个接入方式不支持撤回",
-        )
+    if not supported or not callable(recall_fn) or not isinstance(channel, str) or not channel.strip():
         return RecallOutcome(
-            message_id=target.message_id,
-            state=OutboundRecallState.unsupported,
-            note=result_note(OutboundRecallState.unsupported.value),
-            receipt=receipt,
+            message_id=target.message_id, state=OutboundRecallState.unsupported,
+            note=result_note(OutboundRecallState.unsupported.value), attempts=0,
         )
 
+    if not target.platform_message_id or target.platform_message_id != target.platform_message_id.strip():
+        return RecallOutcome(
+            message_id=target.message_id, state=OutboundRecallState.unsupported,
+            note=refusal_note("no_receipt"), attempts=0,
+        )
+
+    # 手动撤回和自动撤回可能都已通过前置校验。等待锁后必须读数据库的新值。
+    row = await session.get(Message, target.message_id, with_for_update=True, populate_existing=True)
+    if row is None or row.window_id != target.window_id:
+        return RecallOutcome(
+            message_id=target.message_id, state=OutboundRecallState.not_found,
+            note=refusal_note("not_found"), attempts=0,
+        )
     try:
-        receipt = await recall_fn(
+        check_recallable_message(row)
+    except RecallRejected as exc:
+        return RecallOutcome(
+            message_id=target.message_id, state=OutboundRecallState.unsupported,
+            note=exc.note, attempts=0,
+        )
+
+    moment = now or datetime.now(UTC)
+    receipt: RecallReceipt | None = None
+    try:
+        response = await recall_fn(
             RecallRequest(
                 platform_message_id=target.platform_message_id,
                 window_ref=target.window_ref,
                 is_group=target.is_group,
             )
         )
+        if isinstance(response, RecallReceipt):
+            # model_copy(update=...) 可以绕过契约校验，不能仅检查 Python 类型。
+            checked = RecallReceipt.model_validate(vars(response), strict=True)
+            if (
+                checked.channel == channel
+                and checked.platform_message_id == target.platform_message_id
+                and checked.receipt_id.strip()
+                and len(checked.receipt_id) <= 64  # messages.recall_receipt_id 列宽
+            ):
+                receipt = checked
     except ChannelError as exc:
-        # 连接器**不该**抛（它自己会把错误映射成状态）。真抛了也如实记"未知"，
-        # 不把异常当失败：可能已经撤了。
-        receipt = RecallReceipt(
-            receipt_id="",
-            channel=str(getattr(connector, "connector_id", "") or ""),
-            state=OutboundRecallState.uncertain,
-            platform_message_id=target.platform_message_id,
-            observed_at=moment,
-            detail=f"撤回时发生异常：{exc.message[:120]}",
-        )
-    except Exception as exc:  # noqa: BLE001 - 任何异常都不能变成"成功"
-        logger.warning("撤回调用抛异常（按未知处理）：%s", type(exc).__name__)
-        receipt = RecallReceipt(
-            receipt_id="",
-            channel=str(getattr(connector, "connector_id", "") or ""),
-            state=OutboundRecallState.uncertain,
-            platform_message_id=target.platform_message_id,
-            observed_at=moment,
-            detail=f"撤回时发生异常：{type(exc).__name__}",
-        )
+        logger.warning("撤回未取得可靠回执：%s", exc.kind.value)
+    except Exception as exc:  # noqa: BLE001 - 请求可能已生效，不能假定成功或失败
+        logger.warning("撤回未取得可靠回执：%s", type(exc).__name__)
 
-    row = await session.get(Message, target.message_id)
-    recalled_at: datetime | None = None
-    if row is not None:
-        if receipt.state is OutboundRecallState.recalled:
-            # 上下文侧复用入站撤回的既有判据：她自己的消息一定"已经说过"，
-            # 所以按"撤回前已看过"处理（保留原文并加注记）。见
-            # `docs/BEHAVIOR-LOG-CONTRACT.md` 的撤回口径。
-            row.recalled_at = moment
-            row.recall_receipt_id = receipt.receipt_id or None
-            row.recall_state = receipt.state.value
-            recalled_at = moment
-        elif receipt.state is OutboundRecallState.uncertain:
-            # **不写 recalled_at**：没确认就是没确认。写一个"试过了"的时间戳
-            # 单独一列，让下一次尝试能区分"上次没成"与"上次成了"。
-            row.recall_attempted_at = moment
-            row.recall_state = receipt.state.value
-            row.recall_receipt_id = receipt.receipt_id or None
-        else:
-            row.recall_state = receipt.state.value
-            row.recall_receipt_id = receipt.receipt_id or None
-        await session.flush()
-
+    state = receipt.state if receipt is not None else OutboundRecallState.uncertain
+    if state is OutboundRecallState.recalled:
+        row.recalled_at = moment
+    elif state is OutboundRecallState.uncertain:
+        row.recall_attempted_at = moment
+    row.recall_state = state.value
+    row.recall_receipt_id = receipt.receipt_id if receipt is not None else None
+    await session.flush()
     return RecallOutcome(
         message_id=target.message_id,
-        state=receipt.state,
-        note=result_note(receipt.state.value)
-        + (f"（{receipt.detail}）" if receipt.detail else ""),
+        state=state,
+        note=result_note(state.value) + (f"（{receipt.detail}）" if receipt and receipt.detail else ""),
         receipt=receipt,
-        recalled_at=recalled_at,
+        recalled_at=row.recalled_at,
     )
 
 
-# ---------------------------------------------------------------- 标记解析
-#
-# 模型侧唯一的入口：在回复正文里写标记。**为什么是标记而不是 function-calling**：
-# `ModelRequest`（`ports/model.py`）没有 tools 字段，各 provider 适配器也没有
-# 实现工具调用；而仓库里"她决定做某事"的既有范式就是标记（`<<看视频 mXXXX>>`，
-# 见 `domains/media/video.py`）。沿用同一种形状，解析、剥离、流式暂扣那套
-# 代码路径都能复用，不需要为撤回单独造一条通道。
-#
-# 语法（刻意与看视频那条**互不重叠**）：
-#
-#     <<撤回 r3f2a1>>     撤上面标着 [msg_id:r3f2a1] 的那条
-#     <<撤回>>            撤她自己**最近一条**发出去的消息
-#
-# 短号用 `r` 前缀（`r` = recall），和看视频的 `m` 前缀分开：两条标记如果长得
-# 像，模型会写错、正则也会互相吞。短号本身由 `msg_id` token 决定（同一 token
-# 永远同一个短号），不需要额外存表。
-
-#: 撤回标记。``[A-Za-z0-9_-]{1,16}`` 覆盖 `r3f2a1` 与模型可能写的数字 id。
+# ---------------------------------------------------------------- 旧标记兼容
+# 历史正文可带短号或省略目标。清理这些标记时不触发撤回，也不产生提议。
 RECALL_MARKER_RE = re.compile(r"<<\s*撤回(?:\s+([A-Za-z0-9_-]{1,32}))?\s*>>")
 
 #: 流式过滤：以 ``<<`` 开头、还没等到 ``>>`` 的尾巴（可能是半个撤回标记）。
@@ -720,19 +630,10 @@ def audit_recall_refused(
 async def recallable_refs(
     session: AsyncSession, *, window_id: str, limit: int = 3
 ) -> list[tuple[str, str]]:
-    """这个窗口里**她最近说得出来、还撤得动**的几条：``[(本地消息 id, 短号)]``。
+    """为旧格式构造带投递记录的消息短号，供已有调用方读取。
 
-    给上下文用：只有这些才在她的历史里带 ``[recall:rXXXX]`` 标记。**先查真能
-    撤的、再标**，而不是"标了再说"——后者正是"列了做不到的动作"那种坑：
-    她照着标记写 ``<<撤回 rXXXX>>``，结果五道闸拒掉，用户看到的是"她要撤，
-    但撤不了"。
-
-    与 :func:`recallable_message_ids` 的区别：那个给前端画按钮（整个窗口），
-    这个给提示词（只取最近 ``limit`` 条，且**带短号**）。两处判据共用
-    `_plan_id_for_message` / `_receipts_for_plan`，不各写一套。
-
-    故意**不判时间窗与频次**（同 `recallable_message_ids`）：那两项每秒都在变，
-    算进来会让"标记了但点不动"。真正执行时由 `resolve_recall_target` 判。
+    这里只检查回复计划是否有投递回执，不保证消息仍在撤回时限内。
+    自主执行时必须使用本轮核验过的目标，不能从这个列表推断授权。
     """
     from ling.infra.models import DeliveryReceiptRow, Message, Operation
 
@@ -761,7 +662,6 @@ async def recallable_refs(
         return []
 
     # **一条 SQL 拿到"哪些 reply_plan 真有回执"**，而不是每条消息查两遍。
-    # 这个函数每轮都会跑（上下文要给她标记），N+1 会把它变成每轮十几次查询。
     plans = {f"plan_{row.turn_id}" for row in candidates}
     delivered = set(
         (

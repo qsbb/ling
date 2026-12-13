@@ -185,6 +185,7 @@ async def _uncertain_then_reconcile(
     return spy.queried[-1]
 
 
+@pytest.mark.usefixtures("enabled_group_replies")
 async def test_reconcile_passes_the_stored_is_group_not_an_inference(
     logged_in: TestEnv,
 ) -> None:

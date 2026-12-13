@@ -24,6 +24,7 @@ from tests.integration.test_tools_turn_wiring import endpoint as endpoint  # noq
 pytestmark = pytest.mark.w0_web
 
 
+@pytest.mark.usefixtures("enabled_group_replies")
 @pytest.mark.parametrize("opens", [False, True])
 async def test_unaddressed_file_visible_to_main_model_without_forcing_download_or_reply(
     logged_in, monkeypatch, endpoint, opens,
@@ -90,6 +91,7 @@ async def test_unaddressed_file_visible_to_main_model_without_forcing_download_o
             assert records[0].source_event_ids == [f"message:{row.id}", f"attachment:{item.id}"]
 
 
+@pytest.mark.usefixtures("enabled_group_replies")
 async def test_dynamic_context_never_uses_message_supplied_url_as_napcat(
     logged_in, monkeypatch, endpoint,
 ):
@@ -178,6 +180,7 @@ async def test_default_attention_opens_unaddressed_file_with_delivery_left_off(
         assert await db.scalar(select(Message).where(Message.role == "actor")) is None
 
 
+@pytest.mark.usefixtures("enabled_group_replies")
 async def test_bound_reverse_socket_opens_without_at_or_reply_and_keeps_silence(
     logged_in, monkeypatch, endpoint,
 ):
@@ -268,6 +271,7 @@ async def test_bound_reverse_socket_opens_without_at_or_reply_and_keeps_silence(
         assert receipt and receipt.status == "ordinary_claimed" and receipt.message_id
 
 
+@pytest.mark.usefixtures("enabled_group_replies")
 async def test_main_turn_scrolls_jumps_back_and_goes_latest_in_one_open_window(
     logged_in, monkeypatch, endpoint,
 ):
@@ -351,6 +355,7 @@ async def test_main_turn_scrolls_jumps_back_and_goes_latest_in_one_open_window(
 
 
 
+@pytest.mark.usefixtures("enabled_group_replies")
 async def test_qq_view_and_main_turn_hide_signed_urls_from_model_and_snapshot(logged_in, endpoint):
     _install(logged_in, FakeOneBot())
     await _bind(logged_in)
@@ -384,6 +389,7 @@ async def test_qq_view_and_main_turn_hide_signed_urls_from_model_and_snapshot(lo
         assert memory and memory.summary == "本群取消原定的排练。"
 
 
+@pytest.mark.usefixtures("enabled_group_replies")
 async def test_new_group_voice_reads_the_actual_app_secret_and_uses_asr_protocol(
     logged_in, monkeypatch, endpoint,
 ):

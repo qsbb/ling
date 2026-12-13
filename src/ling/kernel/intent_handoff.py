@@ -8,22 +8,41 @@ from sqlalchemy import case, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.activity.service import ActivityService
+from ling.domains.consent.service import ConsentService
 from ling.domains.deferred import service as deferred
+from ling.domains.identity.service import IdentityService
 from ling.domains.intent.self_source import source_visibility
 from ling.domains.intent.service import IntentService, IntentView
+from ling.domains.proactive.binding import target_fingerprint
 from ling.domains.proactive.service import ProactivityService
 from ling.domains.proactive.sources import REASON_INTENT_DUE
+from ling.infra.memory_privacy import active_message, open_purge_exists
 from ling.infra.models import (
     ActivityRow,
     ActorIntentNote,
+    ConsentRule,
     DeferredReply,
     IntentRow,
     Message,
     OutboxEvent,
     ProactiveOpportunity,
     Window,
+    utcnow,
 )
 from ling.kernel.onebot_deferred import current_onebot_target
+
+
+def _personal_contact(item: IntentRow | IntentView) -> bool:
+    # 用户约定的完成通知走 notice 自己的约定，活动中临时想起的联系走个人授权。
+    return item.source_kind == "message" or (
+        item.source_kind == "activity" and (item.source_ref or "").startswith("activity:")
+    )
+
+
+async def contact_grant_current(session: AsyncSession, row: ProactiveOpportunity, now: datetime) -> bool:
+    grant = await ConsentService(session).get(row.subject_id, "proactive_contact")
+    return (grant.granted and grant.revision == row.source_consent_revision
+            and (grant.valid_until is None or grant.valid_until > now))
 
 
 async def handoff_due(
@@ -108,7 +127,24 @@ async def handoff_due(
                     link = await share_text(session, actor=actor_id, item=item)
                     if not link:
                         reason = reason or "source_unavailable"
+                revision = None
+                fingerprint = None
+                if _personal_contact(item) and item.window_id:
+                    # Regranting consent must not resurrect an earlier conversation.
+                    revision = await session.scalar(select(ConsentRule.revision).join(
+                        IntentRow, IntentRow.subject_id == ConsentRule.subject_id,
+                    ).where(
+                        IntentRow.id == item.intent_id, ConsentRule.scope == "proactive_contact",
+                        ConsentRule.granted.is_(True), ConsentRule.updated_at <= IntentRow.created_at,
+                        or_(ConsentRule.valid_until.is_(None), ConsentRule.valid_until > now),
+                    ))
+                    window = await session.get(Window, item.window_id)
+                    if window is not None:
+                        fingerprint = target_fingerprint(window)
+                    if revision is None or fingerprint is None:
+                        reason = reason or "主动联系授权或原会话已失效"
                 opp = await svc.propose(
+                    source_consent_revision=revision, source_target_fingerprint=fingerprint,
                     subject_id=item.subject_id,
                     kind="public_link" if is_link else "reach_out",
                     reason=item.goal,
@@ -206,13 +242,48 @@ async def _reply(session: AsyncSession, actor: str, item: IntentView, now: datet
     return f"deferred_reply:{row.id}"
 
 
-async def speech_source_available(session: AsyncSession, row: ProactiveOpportunity) -> bool:
+async def speech_source_available(
+    session: AsyncSession, row: ProactiveOpportunity, *, now: datetime | None = None,
+) -> bool:
     event_id = row.source_event_id or ""
     if row.reason_code != REASON_INTENT_DUE or not event_id.startswith("intent:"):
         return True
-    intent = await session.get(IntentRow, event_id.removeprefix("intent:"))
+    intent = await session.get(IntentRow, event_id.removeprefix("intent:"), populate_existing=True)
     if not intent or intent.actor_id != row.actor_id:
         return False
+    if _personal_contact(intent):
+        if (not row.target_window_id or intent.window_id != row.target_window_id
+                or intent.subject_id != row.subject_id or intent.state != "handed_off"
+                or intent.handoff_ref != f"opportunity:{row.id}"):
+            return False
+        if not await contact_grant_current(session, row, now or utcnow()):
+            return False
+        target = await session.scalar(select(Window).where(
+            Window.id == row.target_window_id, Window.actor_id == row.actor_id,
+            Window.subject_id == row.subject_id, Window.visibility == "subject_private",
+            Window.archived.is_(False), ~open_purge_exists(row.subject_id),
+        ).execution_options(populate_existing=True))
+        if target is None or target_fingerprint(target) != row.source_target_fingerprint:
+            return False
+        if target.channel != "web" and not await IdentityService(session).owns_private_window(target, row.subject_id):
+            return False
+        if intent.source_kind == "activity":
+            from ling.domains.activity_sources import source_current
+
+            activity = await session.get(ActivityRow, (intent.source_ref or "").removeprefix("activity:"))
+            if (not activity or activity.actor_id != row.actor_id or not activity.intent_id
+                    or not await source_current(session, activity)):
+                return False
+            intent = await session.get(IntentRow, activity.intent_id, populate_existing=True)
+            if not intent or intent.window_id != target.id or intent.subject_id != row.subject_id:
+                return False
+        if intent.source_kind == "message":
+            prefix, _, mid = (intent.source_ref or "").partition(":")
+            return bool(prefix in {"msg", "message"} and mid and await session.scalar(select(Message.id).where(
+                Message.id == mid, Message.window_id == target.id, Message.role == "user",
+                Message.sender_subject_id == row.subject_id, Message.recovery_record_only.is_(False),
+                active_message(),
+            )))
     if row.kind == "public_link":
         from ling.kernel.im_share import share_text
 
@@ -227,13 +298,6 @@ async def speech_source_available(session: AsyncSession, row: ProactiveOpportuni
         notice = await session.get(ActivityCompletionNotice, source_ref.removeprefix("notice:"))
         return await available(session, notice=notice, actor=row.actor_id,
                                window_id=row.target_window_id, subject_id=row.subject_id)
-    if intent.source_kind == "activity" and source_ref.startswith("activity:"):
-        activity = await session.get(ActivityRow, source_ref.removeprefix("activity:"))
-        if not activity or activity.actor_id != row.actor_id or not activity.intent_id:
-            return False
-        intent = await session.get(IntentRow, activity.intent_id)
-        if not intent or intent.actor_id != row.actor_id:
-            return False
     return intent.source_kind != "self" or bool(
         await source_visibility(
             session,

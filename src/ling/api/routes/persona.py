@@ -149,19 +149,17 @@ def _validate_body(body: PersonaCreate) -> None:
 
 
 def _item(view: PersonaView, *, active_id: str) -> PersonaListItem:
-    from ling.domains.persona.service import persona_is_empty
+    from ling.domains.persona.profile import render_entries, visible_entries
+    from ling.domains.persona.service import view_is_empty
 
+    shared_profile = render_entries(visible_entries(view.profile, purpose="dialogue", audience="group"))
     return PersonaListItem(
         persona_id=view.persona_id,
         revision=view.revision,
         name=view.name,
         display_name=view.display_name,
         is_active=view.persona_id == active_id,
-        has_content=not persona_is_empty(
-            system_prompt=view.system_prompt,
-            traits=view.traits,
-            boundaries=view.boundaries,
-        ),
+        has_content=not view_is_empty(view, profile_text=shared_profile),
         system_prompt_chars=len(view.system_prompt or ""),
         trait_count=len(view.traits or {}),
         boundary_count=len(view.boundaries or []),

@@ -123,7 +123,10 @@ async def _due_pending() -> list[tuple[str, str, str, str, str, str | None]]:
 
     每项是 `(op_id, turn_id, window_ref, channel, actor_id, subject_id)`。
     """
+    from ling.settings.service import published_group_reply_delivery_enabled
+
     rows: list[tuple[str, str, str, str, str, str | None]] = []
+    group_enabled = None
     async with session_scope() as session:
         result = await session.execute(
             select(Operation)
@@ -145,6 +148,14 @@ async def _due_pending() -> list[tuple[str, str, str, str, str, str | None]]:
                 operation.state = OperationState.failed.value
                 operation.detail = "pending 投递缺少 turn_id/window_ref，无法续发"
                 continue
+            if is_group_window_ref(window_ref):
+                if group_enabled is None:
+                    group_enabled = await published_group_reply_delivery_enabled(session)
+                if not group_enabled:
+                    # 关闭期间就结束这笔计划，不等连接器恢复或正文落库后再补发。
+                    operation.state = OperationState.cancelled.value
+                    operation.detail = "群聊回复投递已关闭，取消续发"
+                    continue
             rows.append(
                 (
                     operation.id,
@@ -326,6 +337,7 @@ async def reconcile_deliveries(
         )
         sent = 0
         ok = bool(parts)
+        cancelled = False
         sendable = parts[:budget] if is_group and not legacy_group_plan else parts
         for index, part in enumerate(sendable, 1):
             try:
@@ -365,8 +377,13 @@ async def reconcile_deliveries(
                 await sleeper(RECONCILE_PAUSE_SECONDS)
                 continue
             ok = False
+            cancelled = outcome.state is OperationState.cancelled
             break
-        if ok and sent == len(parts):
+        if cancelled:
+            await _settle_pending(
+                operation_id, ok=False, detail=f"已取消续发，已确认 {sent}/{len(parts)} 段",
+            )
+        elif ok and sent == len(parts):
             report.resumed += 1
             await _settle_pending(
                 operation_id,

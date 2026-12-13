@@ -243,7 +243,10 @@ async def _make_window(env, *, channel: str = "onebot") -> Window:  # noqa: ANN0
     """一个群窗口（`channel="onebot"` 才走投递；`web` 会被短路）。"""
     from ling.domains.conversation.service import ConversationService
     from ling.kernel.visibility import GROUP_VISIBILITY
+    from tests.integration.conftest import publish_group_reply_delivery
 
+    if channel != "web":
+        await publish_group_reply_delivery(env, enabled=True)
     async with session_scope() as session:
         conv = ConversationService(session, actor_id=ACTOR)
         window = await conv.create_window(

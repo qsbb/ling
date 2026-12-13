@@ -171,7 +171,7 @@ useEffect(() => {
 │   ├─ 说话方式 ····· 正式度·分句长度·口语化·颜文字
 │   └─ 声音呈现 ····· 语速·音色·何时发语音而非文字
 ├─③ 模型与生成 ────────────── 改「谁来算」
-│   ├─ 职责绑定 ····· ModelRole 全集（见 §6）；可跟随五个默认槽位（见 §7）
+│   ├─ 职责绑定 ····· ModelRole 全集（见 §7），可跟随默认槽位或指定职责（见 §7.1）
 │   ├─ 供应商与凭证 · provider(fake/openai_compatible/anthropic/chat_responses/local) + 密钥
 │   └─ 推理与回退 ··· 超时·单次输出上限·日额度（均按供应商，-1=不限制）·fallback 顺序
 │                      （温度不再是配置项：请求不发该字段，用上游默认值）
@@ -423,17 +423,18 @@ useEffect(() => {
 
 ## 7. ModelRole 全集（③ 职责绑定的实际内容）
 
-来源 `src/ling/contracts/v1.py`，共 14 个：
+`src/ling/contracts/v1.py` 声明了 16 个职责，其中 11 个可在「模型与生成」配置。
 
 ```
 dialogue.fast        dialogue.deep        dialogue.group
+life.plan            life.action
 memory.extract       memory.embed         memory.rerank
 perception.vision    perception.video     speech.asr
 speech.tts           realtime.voice       moderation.advisory
 reflection           planning
 ```
 
-**注意**：`reflection` / `planning` 暂无独立配置入口，是否有真实调用点待验证。
+`reflection`、`planning`、`dialogue.deep`、`moderation.advisory` 与 `realtime.voice` 保留兼容，不在设置页提供选择。日程使用 `life.plan`，旧的 `planning` 绑定不会自动启用。
 
 `perception.video`（看视频）是后加的：职责名与「视频」槽位先落地，
 **但媒体描述链路没有给它自动路由**——用户的要求是「不是每个视频都去读，只有
@@ -447,26 +448,27 @@ reflection           planning
 
 ### 7.1 五个默认槽位
 
-用户先给五件常做的事各挑一个模型（`快速 / 创作 / 识图 / 视频 / 日常`），再决定某条职责
-要不要单独指定。没单独指定的职责就跟着**自己那个**槽位走：
+五个默认槽位可按需设置。生活职责默认沿用原有选择，单独指定后独立生效。
 
-| 职责 | 槽位 |
+| 职责 | 默认来源 |
 | --- | --- |
 | `dialogue.fast` | 快速 |
 | `dialogue.group` | 日常 |
 | `perception.vision` | 识图 |
 | `perception.video` | 视频 |
 | `memory.extract` | 创作 |
-| `memory.embed` / `memory.rerank` | 没有槽位（嵌入/重排是另一套协议，只能单独指定） |
+| `life.plan` | 跟随 `memory.extract`，负责日程大纲、细化和临时重排 |
+| `life.action` | 跟随 `dialogue.fast`，负责自主活动的动机和下一步选择 |
+| `memory.embed` / `memory.rerank` | 可单独绑定。未绑定时检查环境配置 |
+| `speech.asr` / `speech.tts` | 可单独绑定语音识别和合成服务 |
 
-槽位和职责绑定一样存在配置修订里（`payload.slots`），跟着发布/回滚走；
-`profiles[].mode` 只有 `explicit`（缺省）与 `slot` 两个值。
+槽位和职责随配置修订发布、回滚。`explicit` 表示单独指定，`slot` 表示跟随默认来源。
+`unbound` 仅用于请求删除检索或语音的绑定，不写入修订。
 
-**生效解析只回退一层**：显式绑定（可用）→ 该职责所属槽位 → 不可用。
-不试别的槽位、不借别的角色的模型。实现只有一份
-（`ling/ports/config.py::EffectiveConfig.resolve_profile`），运行期路由、
-设置页的「实际生效」列、`unbound_degradations` 全都读它。
-所以这条解析属于 ③ 组：改它就会改"谁来算"。
+`EffectiveConfig.resolve_profile` 同时供路由、草稿预览和生效配置使用。
+有槽位的职责在单独指定失效时可改用本槽位。群聊、记忆提炼仍兼容旧版借用日常对话的规则。
+生活职责默认跟随原职责的实际结果。单独指定后模型不可用，或主动停用时，不会自动换回上游。
+详见[生效规则和用量范围](API-WEB-V1.md#41-默认槽位与实际生效)。
 
 ---
 
@@ -477,9 +479,8 @@ reflection           planning
 | ②语言与声音、⑥渠道与连接、⑨系统与部署 | `editable_route` 为 `None`，**没有前端设置面**，刻意留空（不建空壳）。② 的语音呈现整组是设计不是现状 |
 | ①④⑤⑧ 的编辑面 | **有，但不在 `/settings`**：①在 `/persona`、④在 `/memory?tab=settings`、⑤在 `/persona?tab=dialogue`、⑧在 `/life?tab=rhythm`（见 §3.1） |
 | 9 类是否最优、两级导航是否有依据 | **未验证**。现有事实只证明「13 个绑定一页放得下」和「748 扁平键会烂」，两者都不能推出 9 或 2。验证方法见下 |
-| 出站 TTS | 完全未实现。`domains/speech` 只有入站。② 声音呈现整组是设计，不是现状 |
+| 实时语音 | 文件语音识别和合成可单独绑定，实时双工仍是保留职责 |
 | 隔离模式能否运行中切换 | 未验证。`awareness/service.py` 有连续↔按窗口迁移的约束注释 |
-| `reflection` / `planning` | 是否有真实调用点待验证 |
 | `moderation` 未来策略 | 若出现独立内容裁决设置，需确认它改的是准许裁决/对话决策/表达决策，**不能因同属一个代码域就预先归类** |
 
 > 与旧版的差别：旧版这里写「3 类尚无设置面」并把 ⑤⑧ 也列进去，与 §0 自相矛盾。

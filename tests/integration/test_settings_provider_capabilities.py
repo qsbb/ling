@@ -456,3 +456,57 @@ async def test_published_memory_binding_reports_binding_source(
     config = (await logged_in.client.get("/v1/settings/config")).json()
     assert config["memory_sources"]["memory.embed"] == "binding"
     assert "memory.embed" not in config["unbound_degradations"]
+
+
+async def test_unbind_optional_roles_in_draft_then_publish(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LING_EMBEDDING_API_KEY", "fixture")
+    monkeypatch.setenv("LING_EMBEDDING_ACCOUNT_ID", "sample-account")
+    monkeypatch.delenv("LING_RERANK_API_KEY", raising=False)
+    providers = [
+        dict(CLOUDFLARE, extra={"account_id": "sample-account"}),
+        SILICONFLOW,
+        {"provider_id": "asr", "kind": "siliconflow_asr", "base_url": "https://asr.example.test/v1"},
+        {"provider_id": "tts", "kind": "minimax_tts", "base_url": "https://tts.example.test/v1"},
+    ]
+    members = {"memory.embed": "cf", "memory.rerank": "sf", "speech.asr": "asr", "speech.tts": "tts"}
+    draft = await _draft(logged_in, {
+        "providers": providers,
+        "profiles": [
+            {"profile": name, "provider_id": pid, "model_id": "fixture"}
+            for name, pid in members.items()
+        ],
+    })
+    assert not _errors(draft)
+    await _publish(logged_in, draft["revision"])
+    client = logged_in.client
+    for pid in ("cf", "sf"):
+        saved = await client.put(f"/v1/settings/providers/{pid}/secret", json={"secret": "fixture"})
+        assert saved.status_code == 200
+    url = "/v1/settings/config"
+    before = (await client.get(url)).json()
+    assert before["memory_sources"] == {"memory.embed": "binding", "memory.rerank": "binding"}
+    assert members.keys() <= {item["profile"] for item in before["profiles"]}
+
+    patch = {"profiles": [{"profile": name, "mode": "unbound"} for name in members]}
+    preview = (await client.post("/v1/settings/resolve", json=patch)).json()
+    assert preview["memory_sources"] == {"memory.embed": "env", "memory.rerank": None}
+    assert (await client.get(url)).json()["profiles"] == before["profiles"]
+    draft = await _draft(logged_in, patch)
+    assert not _errors(draft)
+    await _publish(logged_in, draft["revision"])
+    after = (await client.get(url)).json()
+    assert after["memory_sources"] == preview["memory_sources"]
+    assert after["profiles"] == [b for b in before["profiles"] if b["profile"] not in members]
+    assert after["profile_resolutions"] == preview["profile_resolutions"]
+    assert "memory.embed" not in after["unbound_degradations"]
+    assert "memory.rerank" in after["unbound_degradations"]
+
+
+async def test_unbind_cannot_remove_a_role_that_has_a_default(logged_in: TestEnv) -> None:
+    for name in ("life.plan", "life.action", "dialogue.fast"):
+        result = await logged_in.client.put(
+            "/v1/settings/draft", json={"profiles": [{"profile": name, "mode": "unbound"}]}
+        )
+        assert result.status_code == 422, name

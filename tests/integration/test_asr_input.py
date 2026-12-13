@@ -12,7 +12,7 @@ import pytest
 from sqlalchemy import select, text
 
 import ling.app as app_module
-from ling.domains.speech.asr_runtime import process_job, submit_job
+from ling.domains.speech.asr_runtime import submit_job
 from ling.infra.asr_jobs import AsrJob
 from ling.infra.db import session_scope
 from ling.infra.models import Message
@@ -34,7 +34,7 @@ def audio() -> bytes:
 
 
 async def setup(env: TestEnv, monkeypatch) -> tuple[str, str]:
-    # Keep the test worker deterministic, then invoke the production job handler explicitly.
+    # Replace the provider, not the lifespan worker or its queue claim.
     response = await env.client.put("/v1/consents", json={"scope": "media.inbound", "granted": True})
     assert response.status_code == 200, response.text
     draft = await env.client.put("/v1/settings/draft", json={
@@ -59,14 +59,31 @@ async def setup(env: TestEnv, monkeypatch) -> tuple[str, str]:
     return window, uploaded.json()["asset_id"]
 
 
+async def _wait_for_recognized_draft(env: TestEnv, window: str, job_id: str) -> dict:
+    """Observe the lifespan worker's durable result, not who claimed the job."""
+    path = f"/v1/sessions/{window}/transcriptions/{job_id}"
+    last: dict = {}
+    try:
+        async with asyncio.timeout(15):
+            while True:
+                response = await env.client.get(path)
+                assert response.status_code == 200, response.text
+                last = response.json()
+                assert last["state"] in {"queued", "running", "succeeded"}, last
+                if last["state"] == "succeeded":
+                    return last
+                await asyncio.sleep(0.05)
+    except TimeoutError:
+        pytest.fail(f"draft recognition did not complete: {last}")
+
+
 async def test_draft_then_commit_is_one_real_input(logged_in: TestEnv, monkeypatch) -> None:
     window, asset = await setup(logged_in, monkeypatch)
     created = await logged_in.client.post(f"/v1/sessions/{window}/transcriptions", json={
         "asset_id": asset, "client_request_id": "draft-1", "mode": "draft"})
     assert created.status_code == 202, created.text
     job_id = created.json()["job_id"]
-    await process_job(logged_in.app, job_id)
-    state = (await logged_in.client.get(f"/v1/sessions/{window}/transcriptions/{job_id}")).json()
+    state = await _wait_for_recognized_draft(logged_in, window, job_id)
     assert state["state"] == "succeeded", state
     assert state["text"] == "蓝色风筝序号七十三"
     async with session_scope() as session:
@@ -121,8 +138,7 @@ async def test_shutdown_waits_for_voice_turn_database_cleanup(
     })
     assert created.status_code == 202, created.text
     job_id = created.json()["job_id"]
-    assert await process_job(logged_in.app, job_id)
-    state = (await logged_in.client.get(f"/v1/sessions/{window}/transcriptions/{job_id}")).json()
+    state = await _wait_for_recognized_draft(logged_in, window, job_id)
     commit = await logged_in.client.post(
         f"/v1/sessions/{window}/transcriptions/{job_id}/commit",
         json={"result_revision": state["revision"]},

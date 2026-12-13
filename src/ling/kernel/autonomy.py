@@ -56,6 +56,7 @@ from ling.kernel.inbound_aggregator import (  # 零 LLM 社交微守卫：此处
     is_explicit_silence,
     strip_silence_marker,
 )
+from ling.ports.config import LifePolicy
 from ling.ports.model import ChatMessageIn, ModelError
 
 logger = logging.getLogger("ling.kernel.autonomy")
@@ -136,6 +137,12 @@ class Situation:
     activity_text: str = ""
 
     @property
+    def energy_label(self) -> str:
+        return {"resting": "在休息", "low": "有点累", "available": "状态还行"}.get(
+            self.availability, "状态未知"
+        )
+
+    @property
     def resting(self) -> bool:
         return self.availability == "resting"
 
@@ -175,6 +182,8 @@ class TurnChoice:
     load_band: str = ""
     # 「为什么」的受控枚举（见 decision.SKIP_CODES）。空字符串表示没有结论。
     skip_code: str = ""
+    # 入站守卫已放行，是否开口留给主对话同一次决定。尚未生成或外发。
+    choose_in_reply: bool = False
 
     @property
     def decision(self) -> TurnDecision:
@@ -239,6 +248,7 @@ class AutonomyTurnService:
         air_guard: AirGuard | None = None,
         group_target_signals: GroupTargetSignals | None = None,
         direct_inbound_debug: bool = False,
+        combine_private: bool = False,
     ) -> TurnChoice:
         baseline = DecisionEngine().decide(ctx)
         situation = Situation() if direct_inbound_debug else await self._situation()
@@ -301,6 +311,18 @@ class AutonomyTurnService:
                 skip_code="resting",
             )
 
+        # 仅限调用方确认两次请求可用同一份材料的新私聊。守卫、明确必回、
+        # 忙碌及软提示等上游判断都先执行，异步/独立使用的选择器继续独立工作。
+        if (combine_private and not ctx.is_group and not assessment.note
+                and situation.availability == "available" and situation.load_band == "low"
+                and not situation.attention_text and not _looks_urgent(text)):
+            return TurnChoice(
+                respond=True, reason="本轮由主对话同时决定是否开口和内容",
+                baseline=baseline.decision.value, baseline_hard=False,
+                availability=situation.availability, load_band=situation.load_band,
+                choose_in_reply=True,
+            )
+
         # ---- 模型参与 ----
         verdict = await self._ask(ctx, text, situation=situation, social_note=assessment.note)
         if verdict is None:
@@ -341,7 +363,7 @@ class AutonomyTurnService:
         """
         return (
             result.decision is TurnDecision.silence
-            and "上限" in result.reason
+            and result.skip_code == "group_budget_exceeded"
         )
 
     @staticmethod
@@ -488,10 +510,7 @@ def _describe(
     parts.append(f"是否问句：{'是' if ctx.is_question else '否'}")
     if situation is not None:
         # 只陈述状态，不规定语气——怎么表达由人设和模型决定
-        state = {"resting": "在休息", "low": "有点累", "available": "状态还行"}.get(
-            situation.availability, "状态未知"
-        )
-        parts.append(f"我此刻：{state}")
+        parts.append(f"我此刻：{situation.energy_label}")
         if situation.load_text:
             parts.append(f"对这个对话的感觉：{situation.load_text}")
         if situation.affect_text:
@@ -821,7 +840,8 @@ def scenario_key_for(ctx: DecisionContext) -> str:
 
 
 def make_persona_reader(
-    session: object, *, persona_id: str | None, scenario: str | None = None
+    session: object, *, persona_id: str | None, scenario: str | None = None, decision: bool = True,
+    limit: int | None = None,
 ):
     """构造人设读取器。把人设带进"要不要开口"的决策里。
 
@@ -834,7 +854,6 @@ def make_persona_reader(
     """
 
     async def _read() -> str:
-        from ling.domains.persona.scenarios import render
         from ling.domains.persona.service import PersonaService
 
         # ``persona_id=None`` 时由服务解析**当前激活**的人格（`persona_id` 参数
@@ -846,25 +865,7 @@ def make_persona_reader(
             from ling.domains.persona.service import empty_persona_view
 
             view = empty_persona_view(str(persona_id or ""))
-        from ling.domains.persona.service import format_traits
-
-        parts: list[str] = []
-        if view.system_prompt:
-            parts.append(str(view.system_prompt))
-        # traits 也要进"要不要开口"的判断——不然"她在群里话多"这种设定
-        # 影响不到她插不插话。
-        rendered = format_traits(getattr(view, "traits", None))
-        if rendered:
-            parts.append(rendered)
-        # 边界是操作者自己定的，属于"她是谁"的一部分，要一起给
-        for item in view.boundaries or []:
-            parts.append(f"- {item}")
-        # 场景提示放在最后：它是对"这一场"的补丁，读起来应该紧贴判断。
-        if scenario:
-            hint = render(getattr(view, "scenario_prompts", None), scenario)
-            if hint:
-                parts.append(f"这一场的处理方式：{hint}")
-        return "\n".join(parts).strip()
+        return view.decision_context(scenario, decision=decision, limit=limit)
 
     return _read
 
@@ -876,6 +877,7 @@ def make_situation_reader(
     window_id: str,
     subject_id: str | None = None,
     include_activity: bool = False,
+    life_policy: LifePolicy | None = None,
 ):
     """构造处境读取器：精力/倦怠 + 这个窗口的交互负担。
 
@@ -889,11 +891,11 @@ def make_situation_reader(
         from ling.domains.presence.load import InteractionLoadService
         from ling.domains.presence.service import PresenceService
 
-        availability = "available"
+        availability = "unknown"
         load_text = ""
         band = "low"
         try:
-            view = await PresenceService(session, actor_id=actor_id).view()  # type: ignore[arg-type]
+            view = await PresenceService(session, actor_id=actor_id, policy=life_policy).snapshot()  # type: ignore[arg-type]
             availability = view.availability
         except Exception as exc:  # noqa: BLE001 - 状态读不到按未知处理
             logger.info("presence 读取失败: %s", type(exc).__name__)

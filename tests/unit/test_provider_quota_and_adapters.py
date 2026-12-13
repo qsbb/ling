@@ -281,13 +281,13 @@ async def test_chat_responses_parses_output_text_delta() -> None:
 
 @pytest.mark.asyncio
 async def test_chat_responses_surfaces_failed_event() -> None:
-    """``response.failed`` 必须变成错误，而不是安静地结束。"""
+    """供应商失败须可识别且不可重试，错误正文可能包含请求中的私有内容。"""
 
     async def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             200,
             content=(
-                'data: {"type":"response.failed","response":{"error":{"message":"模型不可用"}}}\n\n'
+                'data: {"type":"response.failed","response":{"error":{"message":"模型不可用，原始输入 private-fixture-phrase"}}}\n\n'
             ).encode(),
             headers={"content-type": "text/event-stream"},
         )
@@ -308,7 +308,10 @@ async def test_chat_responses_surfaces_failed_event() -> None:
                 pass
     finally:
         httpx.AsyncClient = original  # type: ignore[misc]
-    assert "模型不可用" in exc.value.message
+    assert exc.value.kind is ModelErrorKind.error
+    assert exc.value.retriable is False
+    assert exc.value.message == "供应商在响应流中返回错误"
+    assert "private-fixture-phrase" not in str(exc.value)
 
 
 # ---------------------------------------------------------------- 额度拦截
@@ -319,7 +322,7 @@ class _MemoryQuota:
 
     def __init__(self, used: dict[str, int]) -> None:
         self._used = used
-        self.recorded: list[tuple[str, int, bool]] = []
+        self.recorded: list[tuple[str, int, bool, str | None]] = []
 
     def today(self):  # noqa: ANN201
         return local_day()
@@ -327,8 +330,10 @@ class _MemoryQuota:
     async def used(self, provider_id: str) -> int:
         return self._used.get(provider_id, 0)
 
-    async def record(self, provider_id: str, tokens: int, *, estimated: bool = False) -> int:
-        self.recorded.append((provider_id, tokens, estimated))
+    async def record(
+        self, provider_id: str, tokens: int, *, estimated: bool = False, profile: str | None = None
+    ) -> int:
+        self.recorded.append((provider_id, tokens, estimated, profile))
         self._used[provider_id] = self._used.get(provider_id, 0) + tokens
         return self._used[provider_id]
 
@@ -401,7 +406,9 @@ async def test_usage_is_recorded_after_a_successful_call() -> None:
     ):
         pass
     assert quota.recorded, "成功调用之后应该有记账"
-    provider_id, tokens, estimated = quota.recorded[0]
+    assert len(quota.recorded) == 1
+    provider_id, tokens, estimated, profile = quota.recorded[0]
+    assert profile == "dialogue.fast"
     assert provider_id == "fake"
     assert tokens > 0
     # fake provider 不返回 usage，所以这条账是估算的——界面要能说清这点。
@@ -462,56 +469,8 @@ def test_token_quota_store_accepts_factory() -> None:
 # ---------------------------------------------------------------- 记账返回值
 
 
-class _QuotaRow:
-    """一张 `provider_token_usage` 行（够用就好）。"""
-
-    def __init__(self) -> None:
-        self.tokens = 0
-        self.estimated = False
-        self.updated_at = None
-
-
-class _QuotaResult:
-    def __init__(self, row: _QuotaRow | None) -> None:
-        self._row = row
-
-    def scalar_one_or_none(self) -> _QuotaRow | None:
-        return self._row
-
-
-class _QuotaSession:
-    def __init__(self, db: dict) -> None:
-        self._db = db
-        self._pending_row: _QuotaRow | None = None
-
-    async def __aenter__(self):  # noqa: ANN204
-        return self
-
-    async def __aexit__(self, *args):  # noqa: ANN002, ANN003
-        return False
-
-    async def execute(self, stmt):  # noqa: ANN001, ANN201
-        return _QuotaResult(self._db["row"])
-
-    def add(self, row):  # noqa: ANN001
-        self._pending_row = row
-
-    async def commit(self) -> None:
-        if self._pending_row is not None:
-            self._db["row"] = self._pending_row
-            self._pending_row = None
-
-
-class _QuotaFactory:
-    def __init__(self, db: dict) -> None:
-        self._db = db
-
-    def __call__(self):  # noqa: ANN204
-        return _QuotaSession(self._db)
-
-
 @pytest.mark.asyncio
-async def test_record_returns_running_total_after_a_successful_write() -> None:
+async def test_record_returns_running_total_after_a_successful_write(postgres_session_factory) -> None:
     """``record()`` 成功落库后必须返回**当天累计**，且不能抛异常。
 
     实测缺陷（2026-11-07）：``_flush`` 成功时会把这一笔从内存里扣掉、扣到 0
@@ -520,8 +479,7 @@ async def test_record_returns_running_total_after_a_successful_write() -> None:
     ``token 用量记账失败（x）：('x', date(...))``——一条假警报。运维看到它
     会去查数据库，而那里一切正常；真正的失败反而被这句噪声盖住。
     """
-    db: dict = {"row": None}
-    store = TokenQuotaStore(_QuotaFactory(db))  # type: ignore[arg-type]
+    store = TokenQuotaStore(postgres_session_factory)
 
     assert await store.record("p1", 300) == 300
     assert await store.record("p1", 200) == 500

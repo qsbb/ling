@@ -302,11 +302,22 @@ async def test_turn_records_recall_for_the_next_reaction(inputs, monkeypatch):
             user_text=user_text, literal_reply=True, recalled_keys=recalled_keys,
         )
 
-    await finish("first", "说说近况吧", "我比较喜欢喝拿铁。", first.memory_ids)
+    reply = "还记得那次航海展吗？我比较喜欢喝拿铁。"
+    await finish("first", "说说近况吧", reply, first.memory_ids)
     assert "我比较喜欢喝拿铁" in _prompt(await inputs.compile())
     assert events[-1].payload["recalled_keys"] == ["memory-test"]
-    session.scalar.return_value = events[-1]
+    def read_previous(statement):
+        col = statement.column_descriptions[0]
+        if col["entity"] is turn.ActorEvent:
+            return events[-1]
+        if col["entity"] is turn.Message and col["name"] == "text":
+            return reply
+        return None
+
+    session.scalar.side_effect = read_previous
+    session.execute = AsyncMock(return_value=[("memory-test", "上周参观了航海展", "航海展")])
     await finish("reaction", "别提这件事了", "好，我们聊点别的。")
+    session.scalar.side_effect = None
     session.scalar.return_value = None
     after = await inputs.compile()
     assert "我比较喜欢喝拿铁" in _prompt(after)
@@ -401,3 +412,21 @@ async def test_turn_repairs_tool_history_and_honors_emergency_stop(inputs, monke
         assistant, result = provider.requests[1].messages[-2:]
         assert assistant.tool_calls[0].provider_call_id == result.provider_call_id == "fresh"
         assert json.loads(result.content)["outcome"] == "succeeded"
+
+
+@pytest.mark.parametrize(("reply", "feedback", "expected"), [
+    ("你最近在忙什么？", "别提这个。", ()),
+    ("你喜欢航海展吗？", "我不是说别提航海展了。", ()),
+    ("你喜欢航海展吗？", "别提这个。", ("exhibit",)),
+    ("航海展和胶片摄影怎么样？", "别提这个。", ()),
+    ("航海展和胶片摄影怎么样？", "咱们先别提航海展了。", ("exhibit",)),
+])
+async def test_reaction_requires_a_specific_reference(reply, feedback, expected):
+    session = SimpleNamespace(scalar=AsyncMock(return_value=reply), execute=AsyncMock(return_value=[
+        ("exhibit", "上周参观了航海展", "航海展"),
+        ("photo", "最近在练习胶片摄影", "胶片摄影"),
+    ]))
+    assert await living_hooks.mentioned_memories(
+        session, subject_id=SUBJECT, window_id=WINDOW, turn_id="previous",
+        recalled=("exhibit", "photo"), feedback=feedback,
+    ) == expected
