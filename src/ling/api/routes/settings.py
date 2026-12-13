@@ -130,7 +130,7 @@ class ProfileIn(BaseModel):
     fallback_provider_id: str | None = None
     fallback_model_id: str | None = None
     enabled: bool = True
-    # ``explicit``（默认）/ ``slot``。**默认必须是 explicit**：旧客户端不带
+    # ``unbound`` 只在请求中表示清除可选绑定。**默认必须是 explicit**：旧客户端不带
     # 这个键，而它们的每一条都是显式选择，按 slot 读会把现有部署全作废。
     mode: str = BindingMode.explicit.value
 
@@ -392,18 +392,21 @@ async def get_taxonomy(auth: CurrentAuth) -> dict:
     }
 
 
+def _memory_sources(config: EffectiveConfig) -> dict[str, str | None]:
+    """解除绑定后可能改走环境变量，草稿和发布态都展示实际来源。"""
+    from ling.domains.memory.providers import embedding_source, rerank_source
+
+    return {
+        "memory.embed": embedding_source(config),
+        "memory.rerank": rerank_source(config),
+    }
+
+
 @router.get("/settings/config")
 async def get_config(auth: CurrentAuth, config: ConfigDep) -> dict:
     effective = await config.effective()
     revisions = await config.list_revisions(limit=30)
-    # 嵌入/重排的能力现在有两种来源：网页绑定或环境变量。**前端必须能区分**——
-    # 只看"有没有绑定"会把 env 部署报成"语义检索不可用"，用户会去乱配一通。
-    from ling.domains.memory.providers import embedding_source, rerank_source
-
-    memory_sources = {
-        "memory.embed": embedding_source(effective),
-        "memory.rerank": rerank_source(effective),
-    }
+    memory_sources = _memory_sources(effective)
     providers = []
     for p in effective.providers.values():
         status = await config.secret_status(p.provider_id)
@@ -1711,6 +1714,7 @@ async def resolve_draft(
         "schema_version": "v1",
         "slots": _slot_views(view),
         "profile_resolutions": _resolution_views(view),
+        "memory_sources": _memory_sources(view),
     }
 
 

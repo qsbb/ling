@@ -379,6 +379,10 @@
   },
   "settingsResolve": {
     "body": {
+      "memory_sources": {
+        "memory.embed": "null",
+        "memory.rerank": "null"
+      },
       "profile_resolutions": [
         {
           "effective": "null",

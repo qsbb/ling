@@ -1303,6 +1303,16 @@ def _apply_patch(
                 continue
             existing = merged_profiles.get(prof, {"profile": prof})
             mode = raw.get("mode", existing.get("mode", BindingMode.explicit.value))
+            if mode == "unbound":
+                # 请求级删除操作。省略某行表示保留，所以不能靠空列表解除绑定。
+                if prof not in {"memory.embed", "memory.rerank", "speech.asr", "speech.tts"}:
+                    raise LingError(
+                        ErrorCode.invalid_request,
+                        "仅检索和语音职责支持解除绑定。其他职责可恢复跟随或停用。",
+                        status_code=422,
+                    )
+                merged_profiles.pop(prof, None)
+                continue
             merged_profiles[prof] = {
                 "profile": prof,
                 # `mode=slot` 时这两项**没有意义**，一律清成空串：留着旧值
