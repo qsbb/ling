@@ -28,4 +28,21 @@ describe('正式系统目录和搜索', () => {
     expect(searchPages(true, false, '电脑配对')[0]?.path).toBe('/extensions?tab=devices');
     expect(searchPages(true, false, '扩展与接入')[0]?.path).toBe('/extensions');
   });
+  it('按 API 返回的追踪号、会话号和轮次号精确排查，普通成员不显示', () => {
+    const hex = 'a4'.repeat(12);
+    for (const [id, key] of [
+      ['f2ac'.repeat(8), 'trace_id'], ['A4'.repeat(4), 'trace_id'], ['b'.repeat(64), 'trace_id'],
+      ['win_' + hex, 'session_id'], ['sess_' + hex, 'session_id'], ['turn_' + hex, 'turn_id'],
+    ] as const) {
+      const route = '/logs?view=events&' + key + '=' + id.toLowerCase();
+      expect(searchPages(true, false, ' ' + id + ' ')[0]?.path).toBe(route);
+      expect(searchPages(false, true, id)[0]?.path).toBe(route);
+      expect(searchPages(false, false, id)).toEqual([]);
+    }
+    expect(searchPages(true, false, 'trace_Test-12')[0]?.path)
+      .toBe('/logs?view=events&trace_id=trace_Test-12');
+    for (const wrong of ['win_' + hex + '0', 'f'.repeat(65), 'f'.repeat(7), 'win_' + hex + '&extra=1']) {
+      expect(searchPages(true, false, wrong)).toEqual([]);
+    }
+  });
 });

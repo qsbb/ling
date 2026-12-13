@@ -48,9 +48,18 @@ export function searchPages(owner: boolean, admin: boolean, term: string): Page[
   if ((owner || admin) && /^in_[a-f0-9]{40}$/.test(query)) {
     return [{label: '排查这条消息', path: '/logs?view=messages&entry=' + query, aliases: query}];
   }
-  if ((owner || admin) && /^(trace|turn|session)_[\w-]{2,80}$/.test(query)) {
-    const key = query.split('_')[0] + '_id';
-    return [{label: '查关联事件', path: '/logs?view=events&' + key + '=' + encodeURIComponent(term.trim()), aliases: query}];
+  if (owner || admin) {
+    // Accept identifiers copied from the API as well as older, prefixed links.
+    const field = /^[0-9a-f]{8,64}$/.test(query) ? 'trace_id'
+      : /^(win|sess)_[0-9a-f]{24}$/.test(query) ? 'session_id'
+      : /^turn_[0-9a-f]{24}$/.test(query) ? 'turn_id'
+      : null;
+    const legacy = /^(trace|turn|session)_[\w-]{2,80}$/.exec(query);
+    const key = field ?? (legacy && legacy[1] + '_id');
+    if (key) {
+      const id = field ? query : term.trim();
+      return [{label: '查关联事件', path: '/logs?view=events&' + key + '=' + encodeURIComponent(id), aliases: query}];
+    }
   }
   if (!query) return pages;
   return pages.filter(p => [p.label, p.aliases, p.path].some(v => v.toLowerCase().includes(query)))
