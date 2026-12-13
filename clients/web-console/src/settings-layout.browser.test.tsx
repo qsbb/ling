@@ -546,6 +546,84 @@ describe('模型设置 · 职责分工', () => {
     expect(writes).toEqual([]);
   }, TIMEOUT);
 
+  it('新增供应商当场按服务端能力选模型，改协议同步刷新，旧服务端不猜能力', async (ctx) => {
+    if (skip(ctx)) return;
+    const createDraft = async (advertised: boolean) => {
+      const config = {
+        ...modelSettings(), known_kinds: ['openai_compatible', 'openai_embedding'],
+        ...(advertised ? { kind_capabilities: { openai_compatible: ['chat'], openai_embedding: ['embed'] } } : {}),
+      };
+      const page = await openModelSettings(config, 1280, 'providers');
+      const writes = recordWrites(page);
+      const previews: ProfileDraftInput[][] = [];
+      await page.route('**/v1/settings/resolve', (route) => {
+        previews.push(route.request().postDataJSON().profiles);
+        return route.fulfill(json({ profile_resolutions: config.profile_resolutions, slots: config.slots }));
+      });
+      await page.getByRole('button', { name: '新增', exact: true }).click();
+      const drawer = page.getByRole('dialog');
+      await drawer.getByLabel('显示名称 / ID').fill('orchard');
+      await drawer.getByLabel('接口协议').selectOption('openai_compatible');
+      await drawer.getByLabel('API Base URL').fill('https://orchard.invalid/v1');
+      await drawer.getByRole('button', { name: '新增供应商', exact: true }).click();
+      const enabled = drawer.getByRole('switch', { name: 'orchard 启用' });
+      if (await enabled.getAttribute('aria-checked') === 'false') await enabled.click();
+      await drawer.getByLabel('手动输入模型 ID').fill('swift');
+      await drawer.getByRole('button', { name: '添加模型', exact: true }).click();
+      const review = async () => {
+        await drawer.getByRole('button', { name: '核对改动', exact: true }).click();
+        await checkModelTab(page, 'history');
+        await selectModelTab(page, 'profiles');
+        expect(writes).toEqual([]);
+      };
+      const assign = drawer.getByRole('button', { name: '分配职责', exact: true });
+      if (advertised) {
+        await assign.click({ timeout: 3000 });
+        await checkModelTab(page, 'profiles');
+        expect(writes).toEqual([]);
+      } else {
+        expect(await assign.count()).toBe(0);
+        await review();
+      }
+      const picker = (role: string) => page.getByLabel(`${role} 用哪个模型`, { exact: true });
+      const candidate = (role: string) => picker(role).locator('option[value="orchard::swift"]:enabled');
+      return { page, drawer, picker, candidate, review, previews, writes };
+    };
+    const { page, drawer, picker, candidate, review, previews, writes } = await createDraft(true);
+    const chatRoles = ['日程安排', '行动判断'];
+    expect(await candidate('嵌入').count()).toBe(0);
+    for (const role of chatRoles) {
+      expect(await candidate(role).count()).toBe(1);
+      await picker(role).selectOption('orchard::swift');
+      expect(await picker(role).inputValue()).toBe('orchard::swift');
+    }
+    await expect.poll(() => previews.at(-1), { timeout: 3000 }).toEqual(expect.arrayContaining(
+      ['life.plan', 'life.action'].map((profile) => expect.objectContaining({
+        profile, mode: 'explicit', provider_id: 'orchard', model_id: 'swift',
+      })),
+    ));
+    await selectModelTab(page, 'providers');
+    await page.locator('.ms-prov-card').filter({ hasText: 'orchard' }).click();
+    await drawer.getByLabel('接口协议').selectOption('openai_embedding');
+    await review();
+    for (const role of chatRoles) {
+      // 已选项允许保留供修正，但不再是可选的聊天模型。
+      expect(await picker(role).inputValue()).toBe('orchard::swift');
+      expect(await candidate(role).count()).toBe(0);
+    }
+    expect(await candidate('记忆提炼').count()).toBe(0);
+    expect(await candidate('嵌入').count()).toBe(1);
+    await picker('嵌入').selectOption('orchard::swift');
+    expect(await picker('嵌入').inputValue()).toBe('orchard::swift');
+    expect(writes).toEqual([]);
+
+    const legacy = await createDraft(false);
+    for (const role of [...chatRoles, '嵌入']) expect(await legacy.candidate(role).count()).toBe(0);
+    expect(await legacy.picker('日程安排').locator('option[value="studio::swift"]:enabled').count()).toBe(1);
+    expect(await legacy.page.locator('.ms-head__draft').isVisible()).toBe(true);
+    expect(legacy.writes).toEqual([]);
+  }, TIMEOUT);
+
   it('有供应商和职责时默认进入职责与生成，页签和浏览器历史同步', async (ctx) => {
     if (skip(ctx)) return;
     const page = await openModelSettings();

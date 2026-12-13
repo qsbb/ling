@@ -343,8 +343,7 @@ export function knownCapabilities(provider: ProviderDraftInput): string[] | null
  * 这家能不能服务需要 `capability` 的角色。
  *
  * - 角色没有能力要求（`null`/`undefined`）→ 一律放行（服务端不对它做约束）；
- * - 能力未知 → **不放行**（失败关闭）：新供应商要保存一次、改了 kind 的要
- *   保存后重新读，界面宁可不列，也不列一个可能调不通的组合。
+ * - 能力未知时不放行。旧服务端未提供 kind_capabilities 时，等发布后读回。
  */
 export function providerHasCapability(
   provider: ProviderDraftInput,

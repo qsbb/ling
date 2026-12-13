@@ -175,6 +175,53 @@
         },
         "voice_willingness": "string"
       },
+      "kind_capabilities": {
+        "anthropic": [
+          "string"
+        ],
+        "chat_responses": [
+          "string"
+        ],
+        "cloudflare_embedding": [
+          "string"
+        ],
+        "dashscope_asr": [
+          "string"
+        ],
+        "fake": [
+          "string"
+        ],
+        "fishaudio_tts": [
+          "string"
+        ],
+        "local": [
+          "string"
+        ],
+        "mimo_chat": [
+          "string"
+        ],
+        "mimo_tts": [
+          "string"
+        ],
+        "minimax_tts": [
+          "string"
+        ],
+        "openai_compatible": [
+          "string"
+        ],
+        "openai_embedding": [
+          "string"
+        ],
+        "openai_rerank": [
+          "string"
+        ],
+        "siliconflow_asr": [
+          "string"
+        ],
+        "siliconflow_rerank": [
+          "string"
+        ]
+      },
       "known_kinds": [
         "string"
       ],

@@ -519,6 +519,11 @@ async def get_config(auth: CurrentAuth, config: ConfigDep) -> dict:
             for r in revisions
         ],
         "known_kinds": sorted(KNOWN_PROVIDER_KINDS),
+        # 草稿里的新供应商也能直接参与选型，保存和路由仍按服务端协议校验。
+        "kind_capabilities": {
+            kind: sorted(cap.value for cap in provider_capabilities(kind))
+            for kind in sorted(KNOWN_PROVIDER_KINDS)
+        },
         # 只列出**绑定后真的会生效**的角色。
         # 保留角色见 settings/service.py::RESERVED_PROFILES，
         # 它们绑定了没有任何效果，展示出来等于承诺不存在的能力。

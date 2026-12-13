@@ -948,6 +948,8 @@ export interface SettingsConfig {
   profiles: ProfileView[];
   revisions: RevisionView[];
   known_kinds: string[];
+  /** 服务端按协议声明的能力。用于尚未发布的新供应商或协议改动。 */
+  kind_capabilities?: Record<string, string[]>;
   known_profiles: string[];
   /** 默认槽位（快速 / 创作 / 识图 / 视频 / 日常）。 */
   slots: SlotView[];
@@ -1286,9 +1288,7 @@ export interface ProviderDraftInput {
   /**
    * 这家**能服务哪些能力**。只读，来自 `/settings/config`。
    *
-   * 草稿里改了 kind 时会丢掉（服务端上次说的能力对新类型不成立），
-   * 保存后重新读回。`undefined` = 还不确定，界面按"失败关闭"处理：
-   * 新供应商要保存一次才会出现在职责/槽位的下拉里。
+   * 新供应商或改协议时取 kind_capabilities，旧服务端未声明时保持未知。
    */
   capabilities?: string[];
   /** 不传 = 不改动服务端已有清单；新建供应商时传 []。 */

@@ -86,6 +86,16 @@ async def test_config_advertises_capabilities_and_profile_requirements(
     kinds = set(body["known_kinds"])
     assert {"cloudflare_embedding", "siliconflow_rerank"} <= kinds, kinds
 
+    # 包括尚未创建任何供应商的协议。不能拿现有 fake 的能力填满所有协议。
+    by_kind = body["kind_capabilities"]
+    assert set(by_kind) == kinds
+    assert by_kind["fake"] == fake["capabilities"]
+    assert by_kind["openai_compatible"] == ["chat"]
+    assert by_kind["openai_embedding"] == ["embed"]
+    assert by_kind["siliconflow_rerank"] == ["rerank"]
+    assert by_kind["siliconflow_asr"] == ["asr"]
+    assert by_kind["minimax_tts"] == ["tts"]
+
 
 async def test_memory_roles_are_offerable_and_dialogue_deep_is_not(
     logged_in: TestEnv,

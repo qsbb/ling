@@ -35,6 +35,7 @@ interface Props {
   onPatch: (providerId: string, patch: Partial<ProviderDraftInput>) => void;
   onSecretsChanged: (status: SecretStatus) => void;
   onProbe: (providerId: string) => void;
+  onAssign?: () => void;
   onReview: () => void;
   onClose: () => void;
 }
@@ -229,6 +230,7 @@ function EditProviderForm({
   onPatch,
   onSecretsChanged,
   onProbe,
+  onAssign,
   onReview,
   onClose,
 }: Omit<Props, 'provider' | 'knownKinds' | 'providers' | 'onCreate'> & {
@@ -463,6 +465,11 @@ function EditProviderForm({
       </div>
       <footer className="ms-drawer__foot">
         <button type="button" className="ms-btn" disabled={saving} onClick={onClose}>关闭</button>
+        {onAssign && provider.enabled && provider.capabilities?.length && models.some((item) => item.enabled) ? (
+          <button type="button" className="ms-btn" disabled={saving || secretBusy} onClick={onAssign}>
+            分配职责
+          </button>
+        ) : null}
         <button
           type="button"
           className="ms-btn ms-btn--primary"
