@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import socket
 from collections.abc import AsyncIterator
 from datetime import timedelta
@@ -180,7 +181,13 @@ async def test_deferred_sse_then_worker_delivery(
     provider: ScriptedProvider
 
     async def stream(_request: ModelRequest) -> AsyncIterator[ModelChunk]:
-        yield ModelChunk(delta="<<等会回 999>>" if len(provider.requests) == 1 else answer)
+        if len(provider.requests) == 1:
+            menu = next(m.content for m in _request.messages if m.role == "system" and "<<动作 " in m.content)
+            match = re.search(r"<<动作 ([A-HJ-NP-Z2-9]{4}) ", menu)
+            assert match and "延后 90" in menu
+            yield ModelChunk(delta=f"<<动作 {match[1]} 延后 300>>")
+        else:
+            yield ModelChunk(delta=answer)
         yield ModelChunk(done=True, finish_reason="stop")
 
     provider = ScriptedProvider(stream)
@@ -189,8 +196,8 @@ async def test_deferred_sse_then_worker_delivery(
     events = [event async for event in sse_events(response)]
     assert [event for event, _ in events] == ["turn.started", "turn.deferred", "turn.completed"]
     assert events[-1][1]["message"] is None
-    assert events[1][1]["clamped"] is True
-    assert events[1][1]["requested_seconds"] == 999
+    assert events[1][1]["clamped"] is False
+    assert events[1][1]["requested_seconds"] == events[1][1]["applied_seconds"] == 300
     assert_stream_snapshot("defer", events)
 
     async with session_scope() as session:

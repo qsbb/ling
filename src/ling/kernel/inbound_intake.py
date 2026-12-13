@@ -607,6 +607,7 @@ async def _ordinary_inbound(app: Any, connector: Any, payload: dict, envelope: A
             from ling.kernel.channel_actions import app_resolver
 
             coordinator = TurnCoordinator(
+                unified_actions=True,
                 capability_resolver=app_resolver(app),
                 settings=settings,
                 router=state.router,

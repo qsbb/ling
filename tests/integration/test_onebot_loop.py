@@ -2779,7 +2779,7 @@ async def test_group_reply_does_not_mention_unless_she_chooses(logged_in: TestEn
 
 @pytest.mark.usefixtures("enabled_group_replies")
 async def test_she_can_choose_to_mention_and_it_happens(logged_in: TestEnv) -> None:
-    """她写 `[at:QQ]` 就真的要 @ 出去，而且标记不能残留在正文里。
+    """她选择本轮短码里的提及目标就真的要 @ 出去，而且标记不能残留在正文里。
 
     这是「告诉她能怎么做、她自己选」的另一半：选了就要真做到。
     """
@@ -2805,7 +2805,12 @@ async def test_she_can_choose_to_mention_and_it_happens(logged_in: TestEnv) -> N
                 ):
                     yield item
                 return
-            payload = "[at:770140] 我在，你说"
+            import re
+
+            menu = next(m.content for m in messages if m.role == "system" and "<<动作 " in m.content)
+            code = re.search(r"<<动作 ([A-Z2-9]{4}) ", menu)
+            assert code and "提及 u1" in menu and "u1 是当前说话人" in menu
+            payload = f"<<动作 {code[1]} 提及 u1>>\n我在，你说"
             yield ModelChunk(delta=payload), StreamOutcome()
             yield ModelChunk(done=True), StreamOutcome(text=payload)
 
@@ -2830,11 +2835,11 @@ async def test_she_can_choose_to_mention_and_it_happens(logged_in: TestEnv) -> N
     assert sends, "没有发群消息"
     segments = sends[0]["body"]["message"]
     ats = [seg for seg in segments if seg.get("type") == "at"]
-    assert ats and ats[0]["data"]["qq"] == "770140", f"她选了 @ 却没做到：{segments}"
+    assert ats and ats[0]["data"]["qq"] == "770141", f"她选了 @ 却没做到：{segments}"
     texts = "".join(
         seg["data"].get("text", "") for seg in segments if seg.get("type") == "text"
     )
-    assert "[at:" not in texts, f"标记残留在正文里：{texts!r}"
+    assert texts.strip() == "我在，你说", f"标记残留在正文里：{texts!r}"
 
 
 async def test_private_reply_has_no_mention(logged_in: TestEnv) -> None:

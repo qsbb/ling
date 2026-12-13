@@ -3302,6 +3302,7 @@ class InboundBridge:
         partial_text = ""
         state = "unknown"
         expression: dict | None = None
+        verbatim = False
         actions: list[LightInteractionAction] = []
         reply_target: ReplyTarget | None = None
         error: dict | None = None
@@ -3366,6 +3367,7 @@ class InboundBridge:
                     )
                     if voice_message is not None:
                         reply_text = voice_message.text
+                verbatim = name == "turn.completed" and data.get("verbatim") is True
                 expression = data.get("expression") or expression
                 actions, reply_target = read_light_interactions(data)
                 # 事件里已经有这两个事实，就必须接住（见 docstring）。
@@ -3392,7 +3394,7 @@ class InboundBridge:
         # 是从这里发出去的——半截标记（模型被打断时的残片）必须在这一步也挡住。
         from ling.domains.media.watch import clean_reply_text
 
-        cleaned = strip_all_markers(clean_reply_text(reply_text)).strip()
+        cleaned = reply_text if verbatim else strip_all_markers(clean_reply_text(reply_text)).strip()
         if not cleaned and reply_text:
             # 事件里带来的正文非空，在**这一层**被洗空了：这不是"模型没说话"。
             # 原始字数取两者之间较大的那个，`describe_no_text` 才说得清。

@@ -91,7 +91,10 @@ class _ToolEndpoint:
         if len(self.requests) == 2 and self.pause_continuation is not None:
             return httpx.Response(200, stream=_PausedModelStream(self.pause_continuation))
         if len(self.requests) <= len(self.script):
-            return _model_response(*self.script[len(self.requests) - 1])
+            from tests.integration.model_actions import with_action_code
+
+            deltas, finish = self.script[len(self.requests) - 1]
+            return _model_response(with_action_code(deltas, body), finish)
         if "tools" not in body:
             return _model_response({"content": PLAIN_REPLY}, "stop")
 
@@ -1417,7 +1420,7 @@ async def test_tool_step_does_not_publish_candidate_text(
     ]
 
 
-async def test_enabled_plain_text_step_keeps_all_deltas(
+async def test_enabled_plain_text_step_replays_buffered_deltas_in_one_batch(
     logged_in: TestEnv, endpoint: _ToolEndpoint
 ) -> None:
     await _bind_model(logged_in, enabled=True)
@@ -1427,8 +1430,7 @@ async def test_enabled_plain_text_step_keeps_all_deltas(
 
     assert _reply_text(events) == "第一句。第二句。"
     assert [payload["text"] for name, payload in events if name == "delta"] == [
-        "第一句。",
-        "第二句。",
+        "第一句。第二句。",
     ]
     assert len(endpoint.requests) == 1
     assert "tools" in endpoint.requests[0]

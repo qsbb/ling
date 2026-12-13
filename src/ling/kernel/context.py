@@ -609,6 +609,10 @@ class CompiledContext:
     read_quote: ReplyReference | None = field(default=None, repr=False)
     recall_offer: RecallOffer | None = field(default=None, repr=False)
     recall_persona: str = field(default="", repr=False)
+    action_senders: dict[str, str] = field(default_factory=dict, repr=False)
+    action_sources: dict[str, str] = field(default_factory=dict, repr=False)
+    action_videos: tuple[str, ...] = ()
+    action_delay: bool = False
 
     def summary(self) -> dict[str, object]:
         return {
@@ -648,6 +652,7 @@ class ContextCompiler:
         channel_capabilities: CapabilityDescriptor | None = None,
         group_history: GroupHistoryAccess | None = None,
         voice_help: str = "",
+        unified_actions: bool = False,
         coalesce_system: bool = True,
         recall_timeout_seconds: float | None = None,
         # 私聊待看票据续跑：她看到这些消息时的处境（只陈述事实，不规定语气）。
@@ -663,6 +668,7 @@ class ContextCompiler:
         self._channel_capabilities = channel_capabilities
         self._group_history = group_history
         self._voice_help = voice_help
+        self._unified_actions = unified_actions
         self._attention_note = (attention_note or "").strip()
         self._shared_media_note = (shared_media_note or "").strip()
         self._coalesce_system = coalesce_system
@@ -939,6 +945,10 @@ class ContextCompiler:
             persona = empty_persona_view(self._persona_id or "")
         contributions: list[ContextContribution] = []
         compiled_meta: dict[str, object] = {}
+        action_videos: list[str] = []
+        action_senders: dict[str, str] = {}
+        action_sources: dict[str, str] = {}
+        action_delay = False
         if reply_reference is not None and any(a.excerpt for a in reply_reference.attachments):
             from ling.kernel.quote_resolver import recheck_quote_content
 
@@ -1450,6 +1460,10 @@ class ContextCompiler:
                     # 时，她会以为说的是两件事。
                     when = _as_local_hint_seconds(video.created_at)
                 ref = short_ref_for(video.evidence_id)
+                if self._unified_actions:
+                    action_videos.append(ref)
+                    lines.append(f"- {sender}{when}发了视频 {ref}，尚未观看。")
+                    continue
                 lines.append(
                     f"- {sender}{when}发了个视频，你还没看。想看时优先使用本轮可用的"
                     f"媒体读取工具（引用 {ref}）；若没有原生工具，再写 <<看视频 {ref}>>。"
@@ -1457,7 +1471,7 @@ class ContextCompiler:
             contributions.append(
                 ContextContribution(
                     lane="media",
-                    text=(
+                    text=("实际读取前不能声称看过。\n" + "\n".join(lines)) if self._unified_actions else (
                         "这个窗口里有你**还没看过**的视频——这些是新的，"
                         "不是上面那些已经知道内容的。旧式视频标记不会发出去：\n"
                         + "\n".join(lines)
@@ -1925,7 +1939,7 @@ class ContextCompiler:
                 supports_mention=is_group, supports_poke=self.supports_poke,
                 supports_quote=False, has_message_ids=False,
             )
-            if static_help:
+            if static_help and not self._unified_actions:
                 contributions.append(ContextContribution(
                     lane="capabilities", text=static_help, origin=Origin.verified_source,
                     visibility=Visibility.subject_private,
@@ -1956,6 +1970,8 @@ class ContextCompiler:
             if light_help:
                 light_help.append("只想戳一戳或贴表情时，可以只输出动作标记。")
         expression_help = "\n".join(filter(None, (expression_help, self._voice_help, sticker_help, *light_help)))
+        if self._unified_actions:
+            expression_help = self._voice_help
         if expression_help:
             contributions.append(
                 ContextContribution(
@@ -1997,10 +2013,16 @@ class ContextCompiler:
                 self._session, window_id=window_id, subject_id=subject_id,
             )
         if choose_in_reply and not is_group and not self._direct_inbound_debug:
+            from ling.kernel.autonomy import SILENCE_MARKER
             from ling.kernel.private_interaction import PRIVATE_CHOICE_PROMPT
 
             contributions.append(ContextContribution(
-                lane="constraints", text=PRIVATE_CHOICE_PROMPT,
+                lane="constraints", text=PRIVATE_CHOICE_PROMPT + (
+                    "" if self._unified_actions else (
+                        f"若想保持沉默，只输出 {SILENCE_MARKER}。"
+                        "想日后再考虑时可在开头加 <<再提 分钟数 话题>>，话题须摘自本条原文。"
+                    )
+                ),
                 origin=Origin.verified_source, visibility=Visibility.subject_private,
                 token_budget=DEFAULT_BUDGETS["constraints"],
             ))
@@ -2013,6 +2035,8 @@ class ContextCompiler:
                 visibility=Visibility.subject_private,
                 token_budget=DEFAULT_BUDGETS["capabilities"],
             ))
+        elif self._unified_actions:
+            action_delay = defer_available(turn_env) or onebot_target is not None
         elif defer_available(turn_env) or onebot_target is not None:
             contributions.append(
                 ContextContribution(
@@ -2733,6 +2757,14 @@ class ContextCompiler:
             # 约定：**新引入的变量让路**。媒体块的 `media_mark` 是后加的，所以
             # 由它带前缀；历史块这个先存在，保持 `mark`。
             mark = history_marks.get(msg.message_id) if role == "user" else None
+            if mark and self._unified_actions:
+                if getattr(msg, "retracted_at", None) is not None:
+                    reply_ids.pop(mark, None)
+                    mark = None
+                else:
+                    action_sources[mark] = msg.message_id
+                    if msg.sender_subject_id:
+                        action_senders[mark] = msg.sender_subject_id
             if mark:
                 content = f"{MESSAGE_ID_MARKER.format(token=mark)} {content}"
             annotated.append(
@@ -2868,6 +2900,11 @@ class ContextCompiler:
                     _wrap_external_data("\n".join(attachment_lines), kind="attachment_metadata"), *bodies,
                 ])
                 external_data_present = True
+            if self._unified_actions and quote_mark:
+                if quoted.retracted_at is not None:
+                    quote_mark = None
+                else:
+                    action_sources[quote_mark] = quoted.message_id
             if quote_mark:
                 quote_prefix = f"{MESSAGE_ID_MARKER.format(token=quote_mark)} {quote_prefix}"
             annotated.append(
@@ -2888,6 +2925,12 @@ class ContextCompiler:
                 current = f"（{reply_reference.voice_note}。）\n{current}"
             elif quoted is None and not reply_reference.voice_text:
                 current = f"（这条消息带有引用，被引用的发言暂不可读。）\n{current}"
+        if self._unified_actions:
+            # History can be dropped or replaced by a quote. Only expose rendered targets.
+            reply_ids = {
+                mark: platform_id for mark, platform_id in reply_ids.items()
+                if mark == current_mark or mark in action_sources
+            }
         if current_mark:
             current = f"{MESSAGE_ID_MARKER.format(token=current_mark)} {current}"
         annotated.append(
@@ -2981,6 +3024,9 @@ class ContextCompiler:
             snapshot=snapshot,
             annotated=annotated,
             reply_ids=dict(reply_ids),
+            action_senders=action_senders, action_sources=action_sources,
+            action_videos=tuple(action_videos),
+            action_delay=action_delay,
             experience=experience,
             read_quote=read_quote,
             recall_offer=recall_offer,

@@ -439,6 +439,8 @@ class _VoiceModelEndpoint:
     async def handle(self, request) -> object:  # noqa: ANN001,ANN201
         import httpx
 
+        from tests.integration.model_actions import with_action_code
+
         body = json.loads(request.content)
         self.requests.append(body)
         if self.script:
@@ -447,7 +449,7 @@ class _VoiceModelEndpoint:
             deltas, finish = {"content": self.reply}, "stop"
         return httpx.Response(
             200,
-            text=_model_sse(deltas, finish),
+            text=_model_sse(with_action_code(deltas,body), finish),
             headers={"Content-Type": "text/event-stream"},
         )
 
@@ -616,7 +618,7 @@ async def test_web_final_speak_is_one_hidden_voice_message_with_playback(
 ) -> None:
     env = logged_in
     canonical = "这是最终语音正文 web-final-voice。"
-    model = _VoiceModelEndpoint(f"[speak] {canonical}")
+    model = _VoiceModelEndpoint(f"<<动作 {{code}} 语音>>\n{canonical}")
     tts = _VoiceTtsEndpoint()
     _install_voice_runtime(env, monkeypatch, model, tts)
     await _publish_voice_settings(env)
@@ -659,7 +661,7 @@ async def test_dual_voice_script_reaches_tts_and_not_participant_or_stored_text(
     canonical = "我在这里。"
     model = _VoiceModelEndpoint("")
     model.script.append(([
-        {"content": f"[speak] {canonical}<sp"},
+        {"content": f"<<动作 {{code}} 语音>>\n{canonical}<sp"},
         {"content": "eech>**慢慢说**"},
         {"content": " （喘息）</spe"},
         {"content": "ech>"},
@@ -781,7 +783,7 @@ async def test_tool_candidate_speak_is_not_synthesized_or_exposed(
             ],
             "tool_calls",
         ),
-        ({"content": f"[speak] {canonical}"}, "stop"),
+        ({"content": f"<<动作 {{code}} 语音>>\n{canonical}"}, "stop"),
     ]
     tts = _VoiceTtsEndpoint()
     _install_voice_runtime(env, monkeypatch, model, tts)
@@ -826,7 +828,7 @@ async def test_tts_failure_keeps_voice_state_and_does_not_restore_canonical_text
 ) -> None:
     env = logged_in
     canonical = "供应商失败时只显示语音失败状态。"
-    model = _VoiceModelEndpoint(f"[speak] {canonical}")
+    model = _VoiceModelEndpoint(f"<<动作 {{code}} 语音>>\n{canonical}")
     tts = _VoiceTtsEndpoint(fail=True)
     _install_voice_runtime(env, monkeypatch, model, tts)
     await _publish_voice_settings(env)
@@ -857,7 +859,7 @@ async def test_web_voice_reply_behavior_log_matches_state_and_is_restricted(
 
     env = logged_in
     canonical = f"行为日志保留原话-{speech_state}-{uuid.uuid4().hex[:8]}"
-    model = _VoiceModelEndpoint(f"[speak] {canonical}")
+    model = _VoiceModelEndpoint(f"<<动作 {{code}} 语音>>\n{canonical}")
     tts = _VoiceTtsEndpoint(
         fail=speech_state == "failed",
         cancel_after_start=speech_state == "cancelled",
@@ -963,7 +965,7 @@ async def test_same_web_client_turn_retry_reuses_message_and_tts_result(
 ) -> None:
     env = logged_in
     canonical = "幂等重试不能重复合成。"
-    model = _VoiceModelEndpoint(f"[speak] {canonical}")
+    model = _VoiceModelEndpoint(f"<<动作 {{code}} 语音>>\n{canonical}")
     tts = _VoiceTtsEndpoint()
     _install_voice_runtime(env, monkeypatch, model, tts)
     await _publish_voice_settings(env)
@@ -990,7 +992,7 @@ async def test_voice_text_budget_is_checked_before_calling_tts(
     env = logged_in
     canonical = "预算边界" * 251
     assert len(canonical) > 1000
-    model = _VoiceModelEndpoint(f"[speak] {canonical}")
+    model = _VoiceModelEndpoint(f"<<动作 {{code}} 语音>>\n{canonical}")
     tts = _VoiceTtsEndpoint()
     _install_voice_runtime(env, monkeypatch, model, tts)
     await _publish_voice_settings(env)
@@ -1012,7 +1014,7 @@ async def test_stop_during_tts_discards_late_audio_without_text_fallback(
 ) -> None:
     env = logged_in
     canonical = "停止期间返回的迟到音频不能发布。"
-    model = _VoiceModelEndpoint(f"[speak] {canonical}")
+    model = _VoiceModelEndpoint(f"<<动作 {{code}} 语音>>\n{canonical}")
     tts = _VoiceTtsEndpoint(pause=True)
     _install_voice_runtime(env, monkeypatch, model, tts)
     await _publish_voice_settings(env)
@@ -1054,7 +1056,7 @@ async def test_cancelled_persisted_synthesis_is_uncertain_and_not_retried(
 ) -> None:
     env = logged_in
     canonical = "供应商调用中断后的同一消息不能重复计费。"
-    model = _VoiceModelEndpoint(f"[speak] {canonical}")
+    model = _VoiceModelEndpoint(f"<<动作 {{code}} 语音>>\n{canonical}")
     tts = _VoiceTtsEndpoint(cancel_after_start=True)
     _install_voice_runtime(env, monkeypatch, model, tts)
     await _publish_voice_settings(env)
@@ -1173,7 +1175,7 @@ async def test_onebot_http_reply_sends_one_record_and_reports_platform_result(
 ) -> None:
     env = logged_in
     canonical = "OneBot 直回只发送一条语音。"
-    model = _VoiceModelEndpoint(f"[speak] {canonical}")
+    model = _VoiceModelEndpoint(f"<<动作 {{code}} 语音>>\n{canonical}")
     tts = _VoiceTtsEndpoint()
     _install_voice_runtime(env, monkeypatch, model, tts)
     await _publish_voice_settings(env)
@@ -1268,7 +1270,7 @@ async def test_onebot_replay_does_not_repeat_uncertain_tts(
     from tests.integration.test_onebot_loop import FakeOneBot, _bind, _event_body, _install, _post
 
     tts = _VoiceTtsEndpoint(fail=True)
-    model = _VoiceModelEndpoint("[speak] 测试合成结果不确定。")
+    model = _VoiceModelEndpoint("<<动作 {code} 语音>>\n测试合成结果不确定。")
     _install_voice_runtime(logged_in, monkeypatch, model, tts)
     await _publish_voice_settings(logged_in)
     platform = FakeOneBot()
@@ -1300,7 +1302,11 @@ async def test_deferred_web_voice_failure_does_not_send_text_fallback(
 ) -> None:
     env = logged_in
     canonical = "延后回复的语音合成失败后也不补发正文。"
-    model = _VoiceModelEndpoint(f"[speak] {canonical}")
+    # A provider without a binding never receives the voice offer. Check that
+    # even a leaked legacy directive cannot escape as a text fallback.
+    model = _VoiceModelEndpoint(
+        f"<<动作 {{code}} 语音>>\n{canonical}" if tts_configured else f"[speak] {canonical}"
+    )
     tts = _VoiceTtsEndpoint(fail=True)
     _install_voice_runtime(env, monkeypatch, model, tts)
     await _publish_voice_settings(env, with_tts=tts_configured)

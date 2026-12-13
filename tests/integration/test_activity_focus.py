@@ -82,7 +82,7 @@ async def test_own_private_clues_stay_on_personal_lane(logged_in):
 @pytest.mark.parametrize("low_energy", [False, True])
 async def test_web_decides_whether_to_reply_with_visible_focus(logged_in, endpoint, visibility, low_energy):
     from ling.domains.presence.service import PresenceService
-    from ling.kernel.autonomy import CHOICE_PROMPT, SILENCE_MARKER
+    from ling.kernel.autonomy import CHOICE_PROMPT
     from ling.kernel.private_interaction import PRIVATE_CHOICE_PROMPT
     from tests.integration.test_tools_turn_wiring import _bind_model, _draft, _publish
     from tests.integration.test_w0_web import _new_session, _send
@@ -99,7 +99,7 @@ async def test_web_decides_whether_to_reply_with_visible_focus(logged_in, endpoi
         await svc.transition(item.activity_id, "running", now=NOW)
         await svc.observe(item.activity_id, receipt_ref="editor:cursor", at=NOW, foreground=True,
                           step="写到红砖窗台", resume_point="继续画第八块砖")
-    answer = json.dumps({"respond": False, "reason": "先忙", "length": "brief"}) if low_energy else SILENCE_MARKER
+    answer = json.dumps({"respond": False, "reason": "先忙", "length": "brief"}) if low_energy else "<<动作 {code} 沉默>>"
     endpoint.script.append(({"content": answer}, "stop"))
     events = await _send(logged_in.client, window, "有空聊两句吗？")
     assert events[0][1]["decision"] == ("silence" if low_energy else "pending")

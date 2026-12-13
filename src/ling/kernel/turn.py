@@ -28,6 +28,14 @@ from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ling.capabilities.action_menu import (
+    ActionMenu,
+    Candidate,
+    Selection,
+    prepare_request,
+    recent_people,
+    targets_still_visible,
+)
 from ling.capabilities.external_plugins_service import (
     ExternalPluginService,
     PluginServiceError,
@@ -786,6 +794,17 @@ class StagedReply:
     chose_voice: bool
 
 
+def _visible_prose(pending: str) -> tuple[str, str]:
+    """Keep protocol examples in prose, but never stream private or context-only data."""
+    from ling.domains.conversation.recall import stream_safe_recall, strip_recall_markers
+
+    ready, held = stream_safe_recall(pending)
+    prefix, suffix = stream_safe_brackets(pending)
+    if len(suffix) > len(held):
+        ready, held = prefix, suffix
+    return strip_context_bracket_tags(strip_recall_markers(ready)), held
+
+
 class TurnCoordinator:
     """一轮对话的执行器。每次运行开自己的数据库会话。"""
 
@@ -807,6 +826,7 @@ class TurnCoordinator:
         stream_log: StreamLog | None = None,
         turn_control: object | None = None,
         speak_lease: SpeakLeaseStore | None = None,
+        unified_actions: bool = False,
         # 已解密供应商密钥的同步读取器（provider_id → secret）。嵌入/重排
         # 的 provider 要在构造时同步拿密钥，而数据库是异步的，所以两条路径
         # 都是"进程内预热一份缓存、构造时同步读"（API 用 app.state.secret_cache，
@@ -862,6 +882,7 @@ class TurnCoordinator:
         else:
             self._emergency_stops = emergency_stops
         self._settings = settings
+        self._unified_actions = unified_actions
         self._capability_resolver = capability_resolver
         self._tool_calls_enabled = tool_calls_enabled
         self._tool_registry = tool_registry
@@ -1281,7 +1302,7 @@ class TurnCoordinator:
                         logger.info("语音能力本轮不可用 type=%s", type(exc).__name__)
                 if prepared is not None:
                     voice_state = _VoiceTurn(cast(VoiceReplyService, voice_service), prepared, token)
-                voice_prompt = voice_help(config.dialogue.voice_willingness) if prepared else ""
+                voice_prompt = voice_help(config.dialogue.voice_willingness, unified=self._unified_actions) if prepared else ""
                 if prepared is not None:
                     from zoneinfo import ZoneInfo
 
@@ -1324,7 +1345,8 @@ class TurnCoordinator:
                     channel_capabilities=channel_capabilities,
                     group_history=group_history,
                     focus_only=focus_only,
-                    voice_help=voice_prompt,
+                    voice_help=voice_prompt if not (quoted_external_content or focus_only) else "",
+                    unified_actions=self._unified_actions,
                     attention_note=attention_note,
                     shared_media_note=shared_media_note,
                     direct_inbound_debug=direct_inbound_debug,
@@ -1779,6 +1801,46 @@ class TurnCoordinator:
                         )
                         return
 
+                mention_origins: dict[str, str] = {}
+                if self._unified_actions and not tool_ledger.explicit_guidance:
+                    # Only trusted source metadata may create aliases. Do not extract IDs
+                    # from user prose, tool output or retrieved text.
+                    caps_ready = bool(channel_capabilities and channel_capabilities.enabled)
+                    sender_ref = _light_user_ref(source_account) if caps_ready else None
+                    people = await recent_people(
+                        session, source=source_account, senders=compiled.action_senders,
+                        current_subject=subject_id, origins=mention_origins,
+                    ) if caps_ready and is_group_window else []
+                    native_read = bool(tool_ledger.enabled and tool_ledger.availability and any(
+                        definition.name == MEDIA_WATCH_VIDEO_TOOL_ID
+                        for definition in tool_ledger.availability.tools
+                    ))
+                    videos = compiled.action_videos
+                    if videos and not native_read and self._watch_video is None:
+                        binding = config.resolve_profile(VIDEO_PROFILE)
+                        if not (binding.usable and binding.enabled):
+                            videos = ()
+                    menu = ActionMenu.build(
+                        replace(expression_env, visible_message_ids=replyable_ids if caps_ready else {}),
+                        sender=sender_ref[1:] if sender_ref else None, people=people,
+                        can_react=bool(caps_ready and channel_capabilities and channel_capabilities.supports_emoji_like),
+                        voice=voice_state is not None,
+                        silence=choose_in_reply or (qq_browse is not None and not qq_browse.private_chat),
+                        revisit=choose_in_reply,
+                        delay=compiled.action_delay and not direct_inbound_debug,
+                        videos=() if native_read else videos,
+                        enabled=not (quoted_external_content or focus_only or lore),
+                    )
+                    prompt = menu.issue(messages)
+                    if prompt:
+                        insert_at = next((i for i,m in enumerate(messages) if m.role != "system"),len(messages))
+                        messages.insert(insert_at, ChatMessageIn(role="system", content=prompt))
+                        compiled.annotated.insert(insert_at,CompiledMessage(
+                            role="system",content=prompt,key=lane_key("capabilities"),lane="capabilities",
+                        ))
+                        compiled.meta["system_message_count"] = insert_at+1
+                    stream_state.candidate = Candidate(menu)
+
                 if not tool_ledger.explicit_guidance:
                     await self._capture_prompt_snapshot(
                         window_id=window_id,
@@ -1932,6 +1994,10 @@ class TurnCoordinator:
                     nonlocal stream_hold, delivered, speech_hold
                     visible_delta, speech_hold = stream_safe_voice_and_silence(speech_hold + delta)
                     stream_hold += visible_delta
+                    if self._unified_actions:
+                        delivered += delta
+                        safe, stream_hold = _visible_prose(stream_hold)
+                        return safe
                     ready, hold = stream_safe_all(stream_hold)
                     ready_defer, hold_defer = stream_safe_deferred(stream_hold)
                     if len(hold_defer) > len(hold):
@@ -1957,7 +2023,7 @@ class TurnCoordinator:
                     stream_hold = hold
                     return strip_bracket_tags(strip_all_markers(strip_defer_markers(ready)))
 
-                async def _push_visible(delta: str) -> str:
+                async def _push_visible(delta: str, *, reserve_only: bool = False) -> str:
                     """一个文本增量 → 用户真的看得见的东西（外发出口）。
 
                     从原来内联在主循环里的那段搬出来，**判据逐条不变**：
@@ -1970,11 +2036,11 @@ class TurnCoordinator:
                     """
                     nonlocal held_by_me, withheld, floor_settled
                     nonlocal voice_probe_text, voice_probe_done, voice_probe_selected
-                    if not delta:
+                    if not delta and not reserve_only:
                         return ""
                     if voice_probe_selected:
                         return ""
-                    if voice_state is None and not voice_probe_done:
+                    if not reserve_only and voice_state is None and not voice_probe_done:
                         voice_probe_text += delta
                         candidate = voice_probe_text.lstrip()
                         speak_tag = "[speak]"
@@ -2047,7 +2113,7 @@ class TurnCoordinator:
                     # 代价与理由见 `_watch_claim_held` 的 docstring：
                     # 写了标记的那一轮不再逐字流式，但不含标记的普通轮次
                     # 一个字节都不扣。
-                    if _watch_claim_held(delivered) and _watch_capable():
+                    if not self._unified_actions and _watch_claim_held(delivered) and _watch_capable():
                         withheld = True
                         # 她要看视频：正文先扣住，等读到结果再统一收尾。
                         # 扣住的前提是"随后真的会去读"——`_watch_capable`
@@ -2160,6 +2226,27 @@ class TurnCoordinator:
                                 state=stream_state,
                                 allow_fallback=not worldbook_private,
                             )
+                            candidate = stream_state.candidate
+                            if candidate and not (stream_state.error or stream_state.stopped or token.stopped):
+                                selection = stream_state.selection = candidate.finish()
+                                if selection.rejected or not await targets_still_visible(
+                                    session, selection=selection, window_id=window_id,
+                                    sources=compiled.action_sources, senders=compiled.action_senders,
+                                    source=source_account, subject=subject_id, origins=mention_origins,
+                                ):
+                                    raise ModelError(ModelErrorKind.error, "本轮动作声明无效，已阻止发送", retriable=False)
+                                if not candidate.plain and candidate.held:
+                                    # The action line itself never reaches partials or the stream.
+                                    stream_state.delivered = selection.body
+                                    if selection.body and not selection.literal:
+                                        await _push_visible(selection.body)
+                                    elif selection.literal or any(
+                                        action.kind in {"戳", "贴表情", "表情包"}
+                                        for action in selection.actions
+                                    ):
+                                        await _push_visible("", reserve_only=True)
+                                        await _emit_batch("")
+
                     # 原地写回的三个值：`delivered` 是下一段"出口清洗"的输入，
                     # `target_label` 进落库与日志，`error` 进 `_finalize`。
                     delivered = stream_state.delivered
@@ -2240,7 +2327,17 @@ class TurnCoordinator:
                 # 不同的故障（前者查模型/上下文，后者查标记与出口清洗）。
                 # 只报"没有可交付文本"会把两者混成一种，运维无从下手。
                 raw_chars = len(delivered)
-                delivered, speech_text = extract_dual_reply_and_speech(delivered)
+                # Cancellation or an interrupted stream must never reactivate legacy actions.
+                selected = stream_state.selection
+                if self._unified_actions and (stopped or token.stopped or error or lease_lost or not selected):
+                    selected = Selection()
+                if selected is not None and stream_state.followup:
+                    stream_state.followup.select(selected.revisit)
+                if selected is not None and selected.literal:
+                    speech_text = None
+                else:
+                    delivered, speech_text = extract_dual_reply_and_speech(delivered)
+
 
                 # ---- 延后意图：与 `parse_watch_markers` **同一层** ----
                 #
@@ -2266,7 +2363,13 @@ class TurnCoordinator:
                 # 注意 `parse_defer_marker` **不做钳制**：钳制是策略、解析是
                 # 事实。混在一起会让"她要求过 16 分钟"这个事实在解析阶段就
                 # 消失，而它恰恰是要如实上报给用户的东西。
-                delivered, defer_intent, defer_bad = parse_defer_marker(delivered)
+                if selected:
+                    delay = selected.first("延后")
+                    defer_intent = (DeferIntent(float(delay.target), int(delay.target), False)
+                                    if delay else None)
+                    defer_bad = None
+                else:
+                    delivered, defer_intent, defer_bad = parse_defer_marker(delivered)
                 if defer_bad:
                     emit_event(
                         logger,
@@ -2340,7 +2443,11 @@ class TurnCoordinator:
                 # 用同一份过滤器补做一次：判据只有一份，不在这里另写第二套剥离
                 # 规则。补不回来（过滤器把整段都吃掉了）就退回直接剥标记，
                 # 宁可少几个字，也不让整轮正文消失。
-                delivered, watch_refs = parse_watch_markers(delivered)
+                if selected:
+                    watch = selected.first("看视频")
+                    watch_refs = [watch.target] if watch else []
+                else:
+                    delivered, watch_refs = parse_watch_markers(delivered)
                 if watch_refs and not worldbook_private:
                     # 她这一轮想看一眼视频。**先读，再决定怎么收尾**：
                     # 读到后如果正文是空的，就让她接着说一句（见下面），
@@ -2394,7 +2501,7 @@ class TurnCoordinator:
                         # 时发生，普通轮次一次都不多）。换来的是"描述视频的那句
                         # 话一定拿得到观察"。
                         delivered = await self._stream_follow_up(
-                            messages=messages,
+                            messages=messages, candidate=stream_state.candidate,
                             choose_in_reply=choose_in_reply,
                             instruction=self._watch_follow_up_fact(
                                 observation=observation, skipped=None,
@@ -2410,7 +2517,7 @@ class TurnCoordinator:
                         speech_text = None
                     elif skipped and (not delivered.strip() or withheld or must_rewrite):
                         delivered = await self._stream_follow_up(
-                            messages=messages,
+                            messages=messages, candidate=stream_state.candidate,
                             choose_in_reply=choose_in_reply,
                             instruction=self._watch_follow_up_fact(
                                 observation=observation, skipped=str(skipped),
@@ -2433,7 +2540,7 @@ class TurnCoordinator:
                     requested_delay = defer_intent is not None and not delivered.strip()
                     if not speech_text and (requested_delay or is_explicit_silence(delivered)):
                         delivered = await self._stream_follow_up(
-                            messages=messages,
+                            messages=messages, candidate=stream_state.candidate,
                             instruction="请现在直接回答前一条消息，只输出要发给对方的回复。",
                             config=config, profile=profile, turn_id=turn_id, token=token, queue=queue,
                             held_by_me=held_by_me and voice_state is None and not guarded_stream,
@@ -2449,6 +2556,7 @@ class TurnCoordinator:
                     derive_input_facts=not quoted_external_content and not focus_only and not worldbook_private
                     and (qq_browse is None or (qq_browse.private_chat and not qq_browse.opened)),
                     private_choice=stream_state.followup,
+                    expression_selection=selected,
                     worldbook_private=worldbook_private,
                     conversation=conversation,
                     persona_id=persona_id,
@@ -3098,8 +3206,20 @@ class TurnCoordinator:
         queue: asyncio.Queue[TurnStreamEvent | None],
         held_by_me: bool,
         choose_in_reply: bool = False,
+        candidate: Candidate | None = None,
     ) -> str:
         """Generate a replacement reply within the existing turn."""
+        probe = Candidate(ActionMenu()) if self._unified_actions else None
+        if probe:
+            # A replacement is text only. Reusing the first request's authority here
+            # would let a quoted observation turn into a second command.
+            if candidate:
+                messages = [
+                    m for m in messages if not (
+                        m.role == "system" and m.content in (candidate.menu.prompt, candidate.initial)
+                    )
+                ]
+            instruction += "本次只写回复正文，不使用动作声明。"
         follow_up = ChatMessageIn(role="user", content=instruction)
         control = FollowupStream() if choose_in_reply else None
         text = ""
@@ -3116,19 +3236,26 @@ class TurnCoordinator:
                     break
                 if not chunk.delta:
                     continue
-                piece = control.feed(chunk.delta) if control else chunk.delta
+                piece = probe.feed(chunk.delta) if probe else chunk.delta
+                if not piece:
+                    continue
+                if control:
+                    piece = control.feed(piece)
                 text += piece
                 visible_delta, speech_hold = stream_safe_voice_and_silence(speech_hold + piece)
                 hold += visible_delta
-                # 同一个过滤器：这条补生成的正文里也可能出现撤回标记。
-                ready_bracket, hold_bracket = stream_safe_brackets(hold)
-                ready, hold = stream_safe_all(hold)
-                ready_defer, hold_defer = stream_safe_deferred(ready + hold)
-                if len(hold_bracket) > len(hold):
-                    ready, hold = ready_bracket, hold_bracket
-                if len(hold_defer) > len(hold):
-                    ready, hold = ready_defer, hold_defer
-                visible = strip_bracket_tags(strip_all_markers(strip_defer_markers(ready)))
+                if probe:
+                    visible, hold = _visible_prose(hold)
+                else:
+                    # 同一个过滤器：这条补生成的正文里也可能出现撤回标记。
+                    ready_bracket, hold_bracket = stream_safe_brackets(hold)
+                    ready, hold = stream_safe_all(hold)
+                    ready_defer, hold_defer = stream_safe_deferred(ready + hold)
+                    if len(hold_bracket) > len(hold):
+                        ready, hold = ready_bracket, hold_bracket
+                    if len(hold_defer) > len(hold):
+                        ready, hold = ready_defer, hold_defer
+                    visible = strip_bracket_tags(strip_all_markers(strip_defer_markers(ready)))
                 if visible and held_by_me:
                     await queue.put(
                         TurnStreamEvent(
@@ -3140,8 +3267,14 @@ class TurnCoordinator:
             # 补一次生成失败：正文仍然是空的 → 什么都不发（不是伪装成功）
             logger.info("同轮跟进生成失败：%s", exc.kind.value)
             return ""
+        if probe and probe.held:
+            if probe.finish().rejected:
+                return ""
+            text += probe.held
         if control:
             text += control.finish()
+        if probe:
+            return stream_safe_speech(text)[0]
         cleaned, _refs = parse_watch_markers(stream_safe_speech(text)[0])
         return cleaned
 
@@ -3251,6 +3384,7 @@ class TurnCoordinator:
         recalled_keys: Sequence[str] = (),
         recall_result: dict[str, str | None] | None = None,
         literal_reply: bool = False,
+        expression_selection: Selection | None = None,
         speech_text: str | None = None,
         source_generation: int | None = None,
         derive_input_facts: bool = True,
@@ -3277,6 +3411,7 @@ class TurnCoordinator:
         # 放在这里而不是更早，是因为"早"意味着在流式阶段就判；那时正文还没
         # 生成完，判了也只能停掉一半。放在落库前是**唯一**能同时保证
         # "不落库 + 不外发 + 状态如实"的位置。
+        may_deliver = True
         if self._deliver_gate is not None and state is TurnState.completed and recall_result is None:
             try:
                 may_deliver = await self._deliver_gate()
@@ -3299,17 +3434,31 @@ class TurnCoordinator:
         # `finalize_reply_text` = 剥完整标记 + 去半截尾巴，幂等，重复调用无害。
         actions: list[LightInteractionAction] = []
         reply_target: ReplyTarget | None = None
-        if not literal_reply:
+        # Parse control tokens generated by the trusted menu separately from prose.
+        # Never rescan examples, even when they contain valid legacy wire encodings.
+        chosen = expression_selection if may_deliver and state is TurnState.completed else None
+        if self._unified_actions and chosen is None:
+            chosen = Selection()
+        verbatim = literal_reply or bool(chosen and chosen.literal)
+        if not verbatim:
             delivered, inline_speech = extract_dual_reply_and_speech(delivered)
             speech_text = speech_text or inline_speech
             from ling.kernel.autonomy import resolve_reply_silence
 
-            silence = resolve_reply_silence(delivered)
-            if silence.cleaned_text != delivered.strip():
-                delivered = silence.cleaned_text
-            if silence.should_suppress and state is TurnState.completed:
-                handled_as = "silence"
-            delivered, proposed_actions, proposed_target = extract_light_interactions(delivered)
+            if chosen is not None:
+                from ling.kernel.autonomy import strip_silence_marker
+
+                delivered = strip_silence_marker(delivered)
+                if chosen.first("沉默"):
+                    handled_as = "silence"
+                proposed_actions, proposed_target = chosen.light()
+            else:
+                silence = resolve_reply_silence(delivered)
+                if silence.cleaned_text != delivered.strip():
+                    delivered = silence.cleaned_text
+                if silence.should_suppress and state is TurnState.completed:
+                    handled_as = "silence"
+                delivered, proposed_actions, proposed_target = extract_light_interactions(delivered)
             if speech_text:
                 speech_text = strip_all_markers(speech_text)
             if state is TurnState.completed and channel_capabilities and channel_capabilities.enabled:
@@ -3319,10 +3468,10 @@ class TurnCoordinator:
                     user_ref=_light_user_ref(source_account),
                     capabilities=channel_capabilities,
                 )
-            delivered = finalize_reply_text(delivered)
+            delivered = finalize_reply_text(delivered) if not chosen else strip_context_bracket_tags(delivered)
 
         # 旧标记只清理，不再落提议，也不推断最近一条。
-        if not literal_reply:
+        if not verbatim:
             delivered = finalize_recall_text(delivered)
             without_context_tags = strip_context_bracket_tags(delivered)
             if without_context_tags != delivered:
@@ -3337,9 +3486,15 @@ class TurnCoordinator:
                 speech_text = None
 
         actor_message: MessageView | None = None
-        from ling.capabilities.expression_choice import parse_speak_choice
+        from ling.capabilities.expression_choice import Directive, SpeakChoice, parse_speak_choice
 
-        choice = parse_speak_choice("" if literal_reply else delivered)
+        if chosen is not None and chosen.first("语音"):
+            choice = SpeakChoice(speak=True, explicit=True, text=delivered.strip())
+        else:
+            choice = parse_speak_choice("" if verbatim else delivered)
+            if chosen and choice.explicit:
+                # Protect old private drafts, but a body tag can never authorize synthesis.
+                voice_state = None
         chose_voice = choice.explicit and choice.speak
         if choice.explicit:
             delivered = "" if choice.rejected else choice.text
@@ -3350,7 +3505,9 @@ class TurnCoordinator:
         expression = None
         sticker_choice: str | None = None
         dropped_quote: str | None = None
-        if delivered and not literal_reply:
+        if chosen and (sticker := chosen.first("表情包")):
+            sticker_choice = sticker.target
+        if delivered and not verbatim:
             from ling.capabilities.chunking import plan_parts
             from ling.capabilities.followup import strip_service_tail
 
@@ -3380,32 +3537,16 @@ class TurnCoordinator:
             # 解析顺序在分段之前：标记不该参与分段边界判断。
             from ling.capabilities.expression_choice import parse_expression
 
-            # ## 解析必须拿到**真实环境**，不然它只能按形状放行
-            #
-            # 目录的 `available()` / `validate_target()` 决定"这个动作这一轮
-            # 到底能不能做"。不传环境就会走"最宽松"的过渡默认值，于是
-            # 私聊里写的 `[at:…]`、没有 id 时编的 `[quote:…]` 都会以
-            # `applied` 出现——看起来执行了，实际投递层会静默吞掉。
-            #
-            # `expression_env` 由 `_execute` 在编译之后立刻算好并透传：
-            # 它读的是**与提示词同一份**渠道能力与 id 表，不在收尾时重查。
-            # 重查会有漂移——几秒之内连接器可能已断开、消息可能已撤回。
-            #
-            # ## 为什么默认是 `None` 而不是"现造一个最宽松的"
-            #
-            # 收尾会从 6 个地方被调用（编译前停止、权限硬门、流中停止、正常
-            # 完成……）。只给其中几个传环境的话，其余几个会拿到一个**看起来
-            # 能跑**的默认值——而这正是"漏传变成静默退化"的同一个形状。
-            # 这里用默认 `None` 并让 `parse_expression` 显式处理"没环境"=
-            # 只做形状校验，语义是一句话说得清的。
-            delivered, expression = parse_expression(delivered, env=expression_env)
-            # 表情包标记同样要剥掉；只认本轮宣告过的情绪（同一份快照）。
-            from ling.capabilities.sticker_choice import parse_sticker_choice
+            if chosen is not None:
+                if delivered:
+                    expression = Directive(at=[a.target for a in chosen.actions if a.kind == "提及"])
+            else:
+                from ling.capabilities.sticker_choice import parse_sticker_choice
 
-            delivered, sticker_choice = parse_sticker_choice(
-                delivered,
-                allowed=expression_env.sticker_emotions if expression_env is not None else (),
-            )
+                delivered, expression = parse_expression(delivered, env=expression_env)
+                delivered, sticker_choice = parse_sticker_choice(
+                    delivered, allowed=expression_env.sticker_emotions if expression_env is not None else (),
+                )
             # **引用必须指向真实存在、且她这轮真的看到过的消息 id。**
             #
             # 原来提示词写的是 `[quote:消息序号]`，而上下文里从来没有给过任何
@@ -3982,6 +4123,7 @@ class TurnCoordinator:
                     # 标记残片，而且日志只需要一个数字。
                     "raw_chars": raw_chars,
                     **(interaction_output if not suppressed else {}),
+                    **({"verbatim": True} if chosen and channel_capabilities and not suppressed else {}),
                     # 她选了什么表达方式（@ / 引用 / 拍一拍）。
                     # 投递层据此真的做出来；正文里已经剥掉了标记。
                     "expression": (
@@ -4325,6 +4467,21 @@ class TurnCoordinator:
             await on_visible(state.delivered)
             return
 
+        def filter_piece(piece: str) -> str:
+            if state.candidate:
+                piece = state.candidate.feed(piece)
+            return state.followup.feed(piece) if state.followup and piece else piece
+
+        def wire(source: Sequence[ChatMessageIn], scope: _StreamPrivacyOptions, *, renew: bool) -> list[ChatMessageIn]:
+            prepared = cast(list[ChatMessageIn], _repair_model_messages(source))
+            candidate = state.candidate
+            if candidate and candidate.menu.prompt:
+                prepare_request(prepared, candidate, renew=renew)
+                async def rotate() -> None:
+                    prepare_request(prepared, candidate, renew=True)
+                scope["before_fallback"] = rotate
+            return prepared
+
         if not ledger.enabled:
             # 普通轮次：一次调用，逐帧外发。**不**经过工具装配器，
             # 也**不**发 ``tools`` 字段（默认关闭时连请求形状都不变）。
@@ -4334,10 +4491,12 @@ class TurnCoordinator:
                 stream_scope = _stream_privacy(messages, allow_fallback=allow_fallback)
                 async for chunk, outcome in self._router.stream(
                     config, profile=profile,
-                    messages=cast(list[ChatMessageIn], _repair_model_messages(messages)),
+                    messages=wire(messages, stream_scope, renew=False),
                     **stream_scope,
                 ):
                     state.observe(outcome)
+                    if state.candidate and chunk.finish_reason in ("length", "content_filter"):
+                        state.candidate.truncated = True
                     if outcome.target is not None and target_label is None:
                         target_label = outcome.target.label
                     # 用户按了停止：本帧起不再消费。
@@ -4371,7 +4530,7 @@ class TurnCoordinator:
                     # 同一位置），闭包里的 `nonlocal delivered` 只是把同一份
                     # 原文再记一次（幂等：`delivered` 不以它为准）。
                     if chunk.delta:
-                        piece = state.followup.feed(chunk.delta) if state.followup else chunk.delta
+                        piece = filter_piece(chunk.delta)
                         delivered += piece
                         streamed += piece
                         visible = await on_visible(piece)
@@ -4445,7 +4604,7 @@ class TurnCoordinator:
                 async for chunk, outcome in self._router.stream(
                     config,
                     profile=profile,
-                    messages=cast(list[ChatMessageIn], _repair_model_messages(request_messages)),
+                    messages=wire(request_messages, tool_stream_scope, renew=rounds.batches > 0),
                     tools=request_tools,
                     # 批次用满后必须**不再提调用**：预算没了就该说实话，
                     # 而不是再提出一批永远得不到执行的调用。
@@ -4460,6 +4619,8 @@ class TurnCoordinator:
                     **tool_stream_scope,
                 ):
                     state.observe(outcome)
+                    if state.candidate and chunk.finish_reason in ("length", "content_filter"):
+                        state.candidate.truncated = True
                     if pending_results:
                         ledger.record_forwarded(step=rounds.batches + 1, messages=pending_results)
                         pending_results = []
@@ -4506,8 +4667,7 @@ class TurnCoordinator:
                         if getattr(token, "stopped", False):
                             state.stopped = True
                             break
-                        if state.followup:
-                            piece = state.followup.feed(piece)
+                        piece = filter_piece(piece)
                         delivered += piece
                         await on_visible(piece)
                     if state.followup and not state.stopped and (suffix := state.followup.finish()):
@@ -5062,6 +5222,7 @@ class _FloorState:
 class _StreamPrivacyOptions(TypedDict, total=False):
     allow_fallback: bool
     pinned_target: ModelTarget
+    before_fallback: Callable[[], Awaitable[None]]
 
 
 def _stream_privacy(
@@ -5136,6 +5297,8 @@ class _StreamState:
     error: ModelError | None = None
     outcomes: list[StreamOutcome] = field(default_factory=list)
     followup: FollowupStream | None = None
+    candidate: Candidate | None = None
+    selection: Selection | None = None
     # 「这一轮被用户按了停止」必须跟着正文一起传出来。
     #
     # 它是**状态**而不是局部变量：生成循环在 `_stream_main_text` 里，而

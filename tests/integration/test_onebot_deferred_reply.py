@@ -74,6 +74,13 @@ async def test_onebot_deferred_reply_rechecks_current_input_and_real_receipt(
                 generating.set()
                 await release.wait()
             answer = output
+            if output == "延后 1":
+                import re
+
+                menu = next(m.content for m in messages if m.role == "system" and "附加动作只在第一行写" in m.content)
+                code = re.search(r"<<动作 ([A-Z2-9]{4}) ", menu)
+                assert code and "延后 90" in menu
+                answer = f"<<动作 {code[1]} 延后 1>>"
         yield ModelChunk(delta=answer), StreamOutcome()
         yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome(text=answer, finish_reason="stop")
 
@@ -103,7 +110,7 @@ async def test_onebot_deferred_reply_rechecks_current_input_and_real_receipt(
     assert immediate["delivered"], immediate
     async with session_scope() as session:
         assert await session.scalar(select(DeferredReply)) is None
-    output = "<<等会回 1>>"
+    output = "延后 1"
     before = len(fake.sent)
     queued = (await _post(logged_in, _event_body(message_id=902, message=text))).json()
     assert queued["accepted"] and queued["handled_as"] == "deferred" and not queued["delivered"], queued

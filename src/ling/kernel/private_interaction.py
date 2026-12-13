@@ -6,7 +6,7 @@ import re
 from typing import TYPE_CHECKING
 
 from ling.domains.persona.profile import visible_entries
-from ling.kernel.autonomy import SILENCE_MARKER, Followup
+from ling.kernel.autonomy import Followup
 from ling.ports.model import ProviderKind, kind_supports_profile
 
 if TYPE_CHECKING:
@@ -44,9 +44,6 @@ def can_share_dialogue(snapshot: RuntimeWindowSnapshot, text: str) -> bool:
 
 PRIVATE_CHOICE_PROMPT = (
     "结合人设和处境决定这轮是否开口。回复时直接写给对方，不必解释选择。"
-    f"若想保持沉默，只输出 {SILENCE_MARKER}。"
-    "若想日后重新考虑本条消息中的某个话题，可在回复或沉默标记前加"
-    " <<再提 分钟数 话题>>，话题须摘自本条原文。这个念头不代表已经约定或联系。"
 )
 
 
@@ -99,6 +96,10 @@ class FollowupStream:
             tail, self._pending = self._pending, ""
             return tail
         return ""
+
+    def select(self, candidate: tuple[int, str] | None) -> None:
+        """A typed choice overrides any legacy text collected while filtering."""
+        self._candidate = candidate
 
     def followup(self, source: str) -> Followup | None:
         if not self._candidate or self._pending:

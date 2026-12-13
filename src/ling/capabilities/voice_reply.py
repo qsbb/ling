@@ -108,10 +108,15 @@ async def record_voice_reply(session: AsyncSession, message: Message) -> None:
     )
 
 
-def voice_help(willingness: VoiceWillingness) -> str:
+def voice_help(willingness: VoiceWillingness, *, unified: bool = False) -> str:
     from ling.ports.config import VOICE_WILLINGNESS_PROMPTS
 
     preference = VOICE_WILLINGNESS_PROMPTS.get(willingness, VOICE_WILLINGNESS_PROMPTS["natural"])
+    if unified:
+        return (
+            preference + "对方明确请求语音时，优先考虑语音。选语音时保持简短，"
+            "可在正文之后加 <speech>口语朗读稿</speech>，其内容只供朗读。"
+        )
     return (
         preference + "对方明确请求语音时，优先用语音回复。决定用语音时，在最终回复最前"
         "写一个 [speak]，后面只写真正要说的话。否则直接写文字，不解释标签。"

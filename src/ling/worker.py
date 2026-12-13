@@ -2062,6 +2062,7 @@ async def _run_deferred_turn(
 
     cancels = CancelRegistry()
     coordinator = TurnCoordinator(
+        unified_actions=True,
         capability_resolver=_connector_for_window,
         settings=settings,
         router=router,  # type: ignore[arg-type]
@@ -3239,6 +3240,7 @@ async def _reply_in_group_window(  # noqa: ANN001
     await session.commit()
 
     coordinator = TurnCoordinator(
+        unified_actions=True,
         capability_resolver=_connector_for_window,
         settings=settings,
         router=router,

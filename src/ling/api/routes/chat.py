@@ -112,6 +112,7 @@ def _coordinator(
     from ling.kernel.channel_actions import app_resolver
 
     return TurnCoordinator(
+        unified_actions=True,
         capability_resolver=app_resolver(request.app),
         router=router_,
         settings=settings,
