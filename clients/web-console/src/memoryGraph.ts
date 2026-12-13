@@ -471,14 +471,11 @@ export interface MemoryGraphLayout {
   eventMap: Record<string, GraphStarEventNode>;
 }
 
-/** 单个主题最多单独渲染的未载入虚星点数量，超出部分聚合成弧段与计数。 */
+/** 单个主题最多单独渲染的未载入虚星点数量，超出部分仍计入主题详情。 */
 export const MAX_UNLOADED_PIPS_PER_THEME = 12;
 
-/** 主题星域单行最多容纳的星团数，超出后换行形成「横卷」而非竖向长柱。 */
-const MAX_THEMES_PER_ROW = 7;
-
-/** 主题星团排布时彼此之间额外的呼吸间距。 */
-const THEME_GAP_MARGIN = 56;
+/** 两个星团光环之间的最小间距。 */
+const THEME_GAP_MARGIN = 22;
 
 /** 主题核心卡片与已载入成员星之间的基准环距。 */
 const THEME_ORBIT_BASE = 108;
@@ -588,14 +585,15 @@ function buildAmbientStars(width: number, height: number, count: number): GraphA
   return stars;
 }
 
+const SKY_DUST = buildAmbientStars(577, 391, 446);
+
 /**
  * 构建确定性星图排布。
  *
- * - 主题星团按 `period_start` 沿横轴排布，并通过圆形防碰撞自动分轨道，彼此绝不重叠。
+ * - 主题按时期排序、按行展开，每行宽度预先算好，无需反复尝试坐标。
  * - 主题内已载入事件（含展开主题详情补载的事件）围绕主题核心成星座环列，
  *   以星线连向主题核心；未在当前分页载入的 `event_ids` 以空心虚星点标注。
- * - 独立事件（`unclustered_event_ids`）排在下方独立星带，同用一条时间横轴，
- *   不与任何主题误连。
+ * - 未归入主题的当页事件在星团下方按发生时间排列，不生成连线。
  */
 export function buildMemoryGraphLayout(
   graph: MemoryGraphResponse,
@@ -633,289 +631,66 @@ export function buildMemoryGraphLayout(
   const span = Math.max(1, maxTs - minTs);
   const spanDays = span / 86_400_000;
 
-  const unclusteredSet = new Set(graph.unclustered_event_ids);
+  // 主题详情可以补齐跨页成员，归属与连线必须用同一批有效成员。
+  const memberIdsOf = (theme: MemoryGraphTheme) => hydratedThemes[theme.id]?.event_ids ?? theme.event_ids;
   const themedEventIds = new Set<string>();
   for (const theme of graph.themes) {
-    for (const id of theme.event_ids) themedEventIds.add(id);
+    for (const id of memberIdsOf(theme)) themedEventIds.add(id);
   }
-  const unclusteredEvents: MemoryGraphEvent[] = [];
-  for (const ev of graph.events) {
-    if (unclusteredSet.has(ev.id) || !themedEventIds.has(ev.id)) {
-      unclusteredEvents.push(ev);
-    }
-  }
-  unclusteredEvents.sort(
-    (a, b) => (parseIsoMs(a.occurred_start) ?? 0) - (parseIsoMs(b.occurred_start) ?? 0),
-  );
+  const unclusteredEvents = graph.events
+    .filter((event) => !themedEventIds.has(event.id))
+    .sort((a, b) => (parseIsoMs(a.occurred_start) ?? 0) - (parseIsoMs(b.occurred_start) ?? 0));
 
-  const padX = 210;
-  const maxLoneRows = unclusteredEvents.length <= 4 ? 1 : unclusteredEvents.length <= 10 ? 2 : 3;
-  const lonePerRow = Math.ceil(unclusteredEvents.length / Math.max(1, maxLoneRows));
-
-  /* ------------------------------------------------ 0. 主题分组与画布尺度 */
-
-  const sortedThemes = [...graph.themes].sort((a, b) => {
-    const am = parseIsoMs(a.period_start) ?? 0;
-    const bm = parseIsoMs(b.period_start) ?? 0;
-    return am - bm || a.id.localeCompare(b.id);
-  });
-
-  /** 主题当前生效的成员 id 列表（展开详情后以详情为准）。 */
-  const memberIdsOf = (theme: MemoryGraphTheme): string[] => {
-    const detail = hydratedThemes[theme.id];
-    return detail ? detail.event_ids : theme.event_ids;
-  };
-
-  const themeOrbitRadius = (theme: MemoryGraphTheme): number => {
-    const count = Math.max(1, memberIdsOf(theme).length);
-    // 成员越多环绕半径越大；上限同时约束虚星点所在圈的绝对半径
-    return Math.round(clamp(124, THEME_ORBIT_BASE + count * 10, THEME_ORBIT_MAX));
-  };
-  /**
-   * 主题光环半径 = 成员轨道实际外径 + 标签余量 + 呼吸量。
-   *
-   * 关键不变量：所有事件星与虚星点都落在光环内（`半径 ≤ haloRadius`），
-   * 因此「圆心距 ≥ 两光环半径之和」的碰撞约束才真的等价于「节点之间不重叠」，
-   * 也保证大主题不会被顶部经线标签区裁切。
-   */
-  const themeHaloRadius = (theme: MemoryGraphTheme): number => {
-    const memberIds = memberIdsOf(theme);
-    const loaded = memberIds.filter((id) => allEventMap.has(id)).length;
-    // 未载入侧只按「实际会渲染的抽样数量」参与圈数推导，与成员节点排布口径一致
-    const unloaded = Math.min(Math.max(0, memberIds.length - loaded), MAX_UNLOADED_PIPS_PER_THEME);
-    const orbit = themeOrbitRadius(theme);
-    const { loadedRingCount, pipRingCount } = memberRings(loaded, unloaded);
-    const ringCount = Math.max(1, loadedRingCount, pipRingCount);
-    // 按「实际渲染的最外圈」推导：成员星与虚星点都不会超出这个半径
-    const extent = memberRingRadius(orbit, ringCount - 1, ringCount);
-    return Math.round(extent + MEMBER_RING_LABEL_MARGIN + THEME_HALO_PADDING);
-  };
-
-  // 同一 `period_start` 的主题会被后端按可见性/窗口分桶拆开，它们必须在横向星域里
-  // 错列展开；这里先按「同一时期组」聚合，组宽决定画布需要多少横向空间。
-  const periodGroups = new Map<number, MemoryGraphTheme[]>();
-  for (const theme of sortedThemes) {
-    const ms = parseIsoMs(theme.period_start);
-    const key = ms ?? Number.MIN_SAFE_INTEGER;
-    const bucket = periodGroups.get(key);
-    if (bucket) bucket.push(theme);
-    else periodGroups.set(key, [theme]);
-  }
-  const periodGroupList = [...periodGroups.entries()]
-    .sort((a, b) => a[0] - b[0])
-    .map(([, themes]) => themes);
-
-  const themeSpanWidth = (themes: MemoryGraphTheme[]): number => {
-    const perRow = Math.min(themes.length, MAX_THEMES_PER_ROW);
-    let widest = 0;
-    for (let i = 0; i < themes.length; i += perRow) {
-      const row = themes.slice(i, i + perRow);
-      widest = Math.max(
-        widest,
-        row.reduce((sum, theme, idx) => {
-          const halo = themeHaloRadius(theme);
-          return idx === 0 ? halo * 2 : sum + halo + halo * 2;
-        }, 0),
-      );
-    }
-    return widest;
-  };
-
-  // 画布宽度：既保证同一时期组有横向错列空间，也跟随主题总量与时间跨度增长，
-  // 上限只用来防止单页几百个主题时无限拉宽，而不是把 30+ 主题塞进 2100px 的窄条。
-  const groupWidths = periodGroupList.reduce((sum, themes) => sum + themeSpanWidth(themes), 0);
-  const loneWidth = lonePerRow * 185 + 320;
-  const width = Math.round(
-    clamp(
-      1180,
-      Math.max(groupWidths + padX * 2 + periodGroupList.length * THEME_GAP_MARGIN, loneWidth, 1180),
-      6000,
-    ),
-  );
-  const xRange = Math.max(360, width - padX * 2);
-
-  const timeToX = (ms: number | null, fallbackIndex: number, fallbackTotal: number): number => {
-    if (ms === null || timestamps.length === 0) {
-      const ratio = fallbackTotal <= 1 ? 0.5 : fallbackIndex / (fallbackTotal - 1);
-      return Math.round(padX + ratio * xRange);
-    }
-    if (minTs === maxTs) {
-      const ratio = fallbackTotal <= 1 ? 0.5 : fallbackIndex / (fallbackTotal - 1);
-      return Math.round(padX + (0.2 + ratio * 0.6) * xRange);
-    }
-    return Math.round(padX + ((ms - minTs) / span) * xRange);
-  };
-
-  /* ------------------------------------------------ 1. 排布主题星团（上半空域） */
-
-  // 顶部要同时容纳经线标签（y=24）与最大光环：圆心至少下移到 光环半径 + 留白，
-  // 否则大主题的第一行会顶穿画布上沿，事件星出现 y < 40 的越界坐标。
-  const largestHalo = sortedThemes.reduce((max, t) => Math.max(max, themeHaloRadius(t)), 0);
-  const themeTopStart = Math.max(188, largestHalo + 72);
-  const placedThemes: GraphThemeCluster[] = [];
-
-  const collides = (x: number, y: number, r: number): boolean =>
-    placedThemes.some((other) => {
-      const dx = x - other.x;
-      const dy = y - other.y;
-      const minDist = r + other.haloRadius + THEME_GAP_MARGIN;
-      return dx * dx + dy * dy < minDist * minDist;
-    });
-
-  /** 在给定行带宽内，以 `centerX` 为中心左右交替展开候选横向偏移。 */
-  const lateralCandidates = (centerX: number, left: number, right: number, step: number): number[] => {
-    const xs: number[] = [centerX];
-    const span = Math.max(right - left, step);
-    const maxSteps = Math.ceil(span / step) + 1;
-    for (let k = 1; k <= maxSteps; k += 1) {
-      xs.push(centerX + k * step, centerX - k * step);
-    }
-    return xs.map((x) => Math.round(clamp(left, x, right)));
-  };
-
-  /**
-   * 换行时的竖向步长。
-   *
-   * 旧实现用固定的 `168px` 逐档探测（`tier = 1..3` 对这些光环半径本就必定碰撞，
-   * 白白空转）。这里改成按「当前行最大光环 + 新星团光环 + 环形间距」现算，
-   * 一次即到达可行位置；`rowPitch` 作为最小步长兜底，避免小星团时行距过密。
-   */
-  const rowPitchOf = (haloRadius: number): number => {
-    const rowHaloBottom = placedThemes.reduce(
-      (max, t) => Math.max(max, t.haloRadius),
-      haloRadius,
-    );
-    return Math.max(168, Math.round(rowHaloBottom + haloRadius + THEME_GAP_MARGIN));
-  };
-  let activeRowY = themeTopStart;
-  let rowCursorX = padX;
-
-  for (let groupIdx = 0; groupIdx < periodGroupList.length; groupIdx += 1) {
-    const themes = periodGroupList[groupIdx]!;
-    const groupSpan = themeSpanWidth(themes);
-    // 组的时间锚点用组内首个主题时期，保持「时间大致从左到右」
-    const anchorMs = parseIsoMs(themes[0]?.period_start ?? null);
-    const timeCenterX = timeToX(anchorMs, groupIdx, periodGroupList.length);
-
-    let rowThemesInGroup = 0;
-    // 组内首星的锚点：让整组以时间位置为中心铺开，而不是从时间点向右单边生长
-    const groupAnchorX = clamp(
-      themes.reduce((max, theme) => Math.max(max, themeHaloRadius(theme)), 0) + 48,
-      timeCenterX - groupSpan / 2,
-      width - (themes.reduce((max, theme) => Math.max(max, themeHaloRadius(theme)), 0) + 48),
-    );
-    for (const theme of themes) {
-      const orbitRadius = themeOrbitRadius(theme);
-      const haloRadius = themeHaloRadius(theme);
-      const left = haloRadius + 48;
-      const right = width - haloRadius - 48;
-      // 首颗星落在组左沿，后续依次向右排；超出画布右界时换行
-      const desiredX = clamp(
-        left,
-        rowThemesInGroup === 0
-          ? groupAnchorX
-          : rowCursorX + haloRadius + THEME_GAP_MARGIN,
-        right,
-      );
-
-      let cx = desiredX;
-      let cy = activeRowY;
-      let resolved = false;
-
-      // 先在本组的时间带内横向错列，避免打乱「时间从左到右」的观感
-      const lateralStep = Math.max(96, Math.round(haloRadius * 0.9));
-      const groupLeft = clamp(left, timeCenterX - groupSpan / 2, right);
-      const groupRight = clamp(left, timeCenterX + groupSpan / 2, right);
-      for (const candidateX of lateralCandidates(desiredX, groupLeft, groupRight, lateralStep)) {
-        if (!collides(candidateX, cy, haloRadius)) {
-          cx = candidateX;
-          resolved = true;
-          break;
-        }
-      }
-
-      // 组带内放不下时，在当前行整幅画布宽度内左右交替搜索，把横向空间用满
-      if (!resolved) {
-        for (const candidateX of lateralCandidates(desiredX, left, right, lateralStep)) {
-          if (!collides(candidateX, cy, haloRadius)) {
-            cx = candidateX;
-            resolved = true;
-            break;
-          }
-        }
-      }
-
-      // 整行都放不下才另起一行；步长按实际光环直径现算，一次到位再微调
-      if (!resolved) {
-        const rowHaloBottom = placedThemes.reduce(
-          (max, t) => Math.max(max, t.y + t.haloRadius + THEME_GAP_MARGIN),
-          activeRowY,
-        );
-        const rowPitch = rowPitchOf(haloRadius);
-        let rowwBottom = activeRowY;
-        for (let tier = 0; tier <= 4 && !resolved; tier += 1) {
-          cy = Math.round(rowHaloBottom - haloRadius - THEME_GAP_MARGIN + tier * Math.min(rowPitch, 64));
-          if (cy <= activeRowY) cy = Math.round(activeRowY + rowPitch * Math.min(1, tier + 1));
-          for (const candidateX of lateralCandidates(desiredX, left, right, lateralStep)) {
-            if (!collides(candidateX, cy, haloRadius)) {
-              cx = candidateX;
-              resolved = true;
-              rowwBottom = Math.max(rowwBottom, cy);
-              break;
-            }
-          }
-        }
-        if (resolved) {
-          activeRowY = Math.max(activeRowY, rowwBottom);
-        } else {
-          const maxBottom = Math.max(
-            activeRowY,
-            ...placedThemes.map((t) => t.y + t.haloRadius + THEME_GAP_MARGIN),
-          );
-          cy = Math.round(maxBottom + haloRadius + THEME_GAP_MARGIN);
-          activeRowY = cy;
-          cx = clamp(left, desiredX, right);
-          for (const candidateX of lateralCandidates(desiredX, left, right, lateralStep)) {
-            if (!collides(candidateX, cy, haloRadius)) {
-              cx = candidateX;
-              break;
-            }
-          }
-        }
-      }
-
-      if (cy > activeRowY) activeRowY = cy;
-      rowCursorX = Math.round(cx + haloRadius);
-      rowThemesInGroup += 1;
-
-      const detail = hydratedThemes[theme.id];
-      const effectiveEventIds = memberIdsOf(theme);
-      const unloadedEventIds = effectiveEventIds.filter((id) => !allEventMap.has(id));
-
-      placedThemes.push({
+  /* ------------------------------------------------ 1. 按时期排布主题星团 */
+  const placedThemes = [...graph.themes]
+    .sort((a, b) => {
+      const am = parseIsoMs(a.period_start) ?? 0;
+      const bm = parseIsoMs(b.period_start) ?? 0;
+      return am - bm || a.id.localeCompare(b.id);
+    })
+    .map((theme): GraphThemeCluster => {
+      const ids = memberIdsOf(theme);
+      const unloadedEventIds = ids.filter((id) => !allEventMap.has(id));
+      const orbitRadius = clamp(124, THEME_ORBIT_BASE + ids.length * 10, THEME_ORBIT_MAX);
+      return {
         theme,
-        x: Math.round(cx),
-        y: Math.round(cy),
+        x: 0,
+        y: 0,
         orbitRadius,
-        haloRadius,
-        totalEventCount: effectiveEventIds.length,
-        loadedEventCount: effectiveEventIds.length - unloadedEventIds.length,
+        haloRadius: orbitRadius + MEMBER_RING_LABEL_MARGIN + THEME_HALO_PADDING,
+        totalEventCount: ids.length,
+        loadedEventCount: ids.length - unloadedEventIds.length,
         unloadedEventIds,
         unloadedPipCount: Math.min(unloadedEventIds.length, MAX_UNLOADED_PIPS_PER_THEME),
         unloadedCollapsedCount: Math.max(0, unloadedEventIds.length - MAX_UNLOADED_PIPS_PER_THEME),
         unloadedSampled: unloadedEventIds.length > MAX_UNLOADED_PIPS_PER_THEME,
-        hydrated: Boolean(detail),
-      });
-    }
+        hydrated: Boolean(hydratedThemes[theme.id]),
+      };
+    });
 
-    // 组结束：下一组回到左侧重新铺排的时间锚点行
-    rowThemesInGroup = 0;
-    rowCursorX = padX;
-    if (groupIdx + 1 < periodGroupList.length) {
-      const nextThemes = periodGroupList[groupIdx + 1]!;
-      const maxHalo = Math.max(...nextThemes.map(themeHaloRadius), 0);
-      activeRowY = themeTopStart + Math.round(maxHalo * 0.2);
+  // 同一时期可以有几百个主题。使用各行最大半径保证行间距，同一行按实际直径推进。
+  // 两三个星团可组成一个横向场景。中央星团上移，底部留给独立事件。
+  const smallGroups = placedThemes.length <= 3;
+  const columns = smallGroups ? Math.max(1, placedThemes.length) : Math.round(Math.sqrt(placedThemes.length * 1.6));
+  const rows = [];
+  for (let start = 0; start < placedThemes.length; start += columns) {
+    const row = placedThemes.slice(start, start + columns);
+    const span = row.reduce((sum, item) => sum + item.haloRadius * 2 + THEME_GAP_MARGIN, 0);
+    rows.push({ row, span: span - THEME_GAP_MARGIN });
+  }
+  const loneColumns = Math.max(1, Math.ceil(Math.sqrt(unclusteredEvents.length * 0.98)));
+  const width = Math.max(500, ...rows.map(({ span }) => span + 38), loneColumns * 156 + 60);
+  let top = 30;
+  for (const { row, span } of rows) {
+    const tallest = Math.max(...row.map((item) => item.haloRadius));
+    let left = Math.round((width - span) / 2);
+    const stagger = row.length > 1 && smallGroups ? Math.round(tallest * 0.65) : 0;
+    for (const [index, cluster] of row.entries()) {
+      cluster.x = left + cluster.haloRadius;
+      cluster.y = top + tallest + (index % 2 === 0 ? stagger : 0);
+      left += cluster.haloRadius * 2 + THEME_GAP_MARGIN;
     }
+    top += tallest * 2 + THEME_GAP_MARGIN + stagger;
   }
 
   /* ------------------------------------------------ 2. 排布主题内事件与虚星点 */
@@ -924,68 +699,45 @@ export function buildMemoryGraphLayout(
   const unloadedPips: GraphUnloadedPip[] = [];
   const links: GraphConstellationLink[] = [];
 
-  for (const cluster of placedThemes) {
+  for (const [clusterIndex, cluster] of placedThemes.entries()) {
     const memberIds = memberIdsOf(cluster.theme);
     const loadableIds = memberIds.filter((id) => allEventMap.has(id));
     const unloadedIds = memberIds.filter((id) => !allEventMap.has(id));
 
-    /**
-     * 两类成员的半径分工（这是本次修复的核心不变量）：
-     * - 已载入真实星：可占多圈，最外圈 = `cluster.orbitRadius`，圈数受光环容量约束；
-     * - 未载入抽样点：**恒在 `cluster.orbitRadius` 这一圈**，数量上限
-     *   `MAX_UNLOADED_PIPS_PER_THEME`，半径不随成员总数外扩。
-     * 两者切向错位半个角，保证虚星点不会压在真实节点上。
-     */
-    // 圈数按「已载入 + 已抽样虚星点」共同渲染的数量计算，两端共用同一套圈位半径
     const sampledPipCount = Math.min(unloadedIds.length, MAX_UNLOADED_PIPS_PER_THEME);
     const { loadedRingCount, pipRingCount } = memberRings(loadableIds.length, sampledPipCount);
     const ringCount = Math.max(1, loadedRingCount, pipRingCount);
     const ringRadius = (ringIdx: number) => memberRingRadius(cluster.orbitRadius, ringIdx, ringCount);
 
-    /**
-     * 把成员星放到指定圈的切向位置上。
-     *
-     * 「节点落在光环内」主要由环形几何本身保证（最外圈 = `orbitRadius`，
-     * 光环 = 最外圈 + 标签余量 + 呼吸量）；这里的二次裁剪只是兜底保险，
-     * 防止后续调整半径常量时把节点的 1.1 / 0.88 椭圆拉伸推出光环。
-     */
-    const place = (ringIdx: number, localIdx: number, ringCount: number, phase: number) => {
-      const ring = ringRadius(ringIdx);
-      const angle = phase + (localIdx / Math.max(1, ringCount)) * Math.PI * 2;
-      const rawX = Math.cos(angle) * ring * 1.1;
+    const place = (ringIdx: number, localIdx: number, ringSize: number, phase: number) => {
+      // 小星团适度错开径向距离，让相邻标签有空间。密集多圈时恢复等距。
+      const ring = ringRadius(ringIdx) * (ringCount > 2 ? 1 : 1 + Math.sin(localIdx * 2.15) * 0.1);
+      const angle = phase + (localIdx / Math.max(1, ringSize)) * Math.PI * 2;
+      const rawX = Math.cos(angle) * ring * 1.15;
       const rawY = Math.sin(angle) * ring * 0.88;
       const rawDist = Math.hypot(rawX, rawY) || 1;
       const limit = Math.max(0, cluster.haloRadius - MEMBER_RING_LABEL_MARGIN);
       const k = rawDist > limit ? limit / rawDist : 1;
       return {
-        x: Math.round(clamp(96, cluster.x + rawX * k, width - 96)),
+        x: Math.round(clamp(64, cluster.x + rawX * k, width - 64)),
         y: Math.round(cluster.y + rawY * k),
       };
     };
 
-    // 已载入成员：从内圈起逐圈铺开，每圈容量随圈数递减，几十个节点不会压在同一圈上
-    const capacityOf = (ringIdx: number) => Math.max(4, MEMBER_RING_CAPACITY - ringIdx);
-    const ringStarts: number[] = [];
-    {
-      let cursor = 0;
-      for (let ringIdx = 0; ringIdx < ringCount; ringIdx += 1) {
-        ringStarts.push(cursor);
-        cursor += capacityOf(ringIdx);
-      }
-    }
+    // 旧的固定圈容量会让第 31 个成员重新落到已有位置。将所有可见节点分摊到各圈，
+    // 空心点同实心点共用外圈的槽位，确保它们不占用相同坐标。
+    const perRing = Math.floor(loadableIds.length / ringCount);
+    const slotPosition = (index: number) => {
+      const ring = Math.min(ringCount - 1, Math.floor(index / Math.max(1, perRing)));
+      const start = ring * perRing;
+      const count = ring === ringCount - 1 ? loadableIds.length + sampledPipCount - start : perRing;
+      return place(ring, index - start, count, -Math.PI * 0.71 + ring * 0.48 + clusterIndex * 1.4);
+    };
+
     loadableIds.forEach((eventId, slotIdx) => {
       const entry = allEventMap.get(eventId);
       if (!entry) return;
-      let ringIdx = 0;
-      while (ringIdx < ringCount - 1 && slotIdx >= ringStarts[ringIdx]! + capacityOf(ringIdx)) {
-        ringIdx += 1;
-      }
-      const localIdx = Math.max(0, slotIdx - ringStarts[ringIdx]!);
-      const ringCountHere = Math.max(1, capacityOf(ringIdx));
-      // 奇数圈错位半个角，避免径向相邻的两颗星贴在一起
-      const phase =
-        -Math.PI * 0.65 + (ringIdx % 2 === 0 ? 0 : Math.PI / Math.max(1, ringCountHere));
-      const pos = place(ringIdx, localIdx, ringCountHere, phase);
+      const pos = slotPosition(slotIdx);
       const existing = placedEventMap.get(eventId);
       if (existing) {
         links.push({
@@ -1020,19 +772,12 @@ export function buildMemoryGraphLayout(
       });
     });
 
-    /**
-     * 未载入成员：超过上限时只抽样上限个，均匀铺在 `cluster.orbitRadius` 这一圈上。
-     * 有已载入邻居时整体错开半个角，避免与真实星重叠；未超上限时按原顺序逐条铺开。
-     */
-    // 虚星点恒在最外圈（`orbitRadius`）上，数量上限由常量封顶，半径不随总数外扩
     const pipCount = sampledPipCount;
-    const pipPhase =
-      -Math.PI * 0.65 + (loadableIds.length > 0 ? Math.PI / Math.max(1, pipCount) : 0);
     for (let i = 0; i < pipCount; i += 1) {
       const at = unloadedIds.length > pipCount ? Math.floor((i * unloadedIds.length) / pipCount) : i;
       const eventId = unloadedIds[at];
       if (!eventId) continue;
-      const pos = place(ringCount - 1, i, pipCount, pipPhase);
+      const pos = slotPosition(loadableIds.length + i);
       unloadedPips.push({
         eventId,
         themeId: cluster.theme.id,
@@ -1053,61 +798,24 @@ export function buildMemoryGraphLayout(
   }
 
   /* ------------------------------------------------ 3. 排布独立事件星带（下半空域） */
-  const themeBottomY =
-    placedThemes.length > 0
-      ? Math.max(...placedThemes.map((t) => t.y + t.haloRadius)) + 28
-      : 100;
-  const equatorY = placedThemes.length > 0 && unclusteredEvents.length > 0 ? themeBottomY : null;
-  const loneTopY = equatorY !== null ? equatorY + 58 : themeBottomY + 24;
+  const themeBottomY = placedThemes.length ? top : 0;
+  const equatorY = themeBottomY && unclusteredEvents.length ? themeBottomY : null;
+  const loneRows = Math.ceil(unclusteredEvents.length / loneColumns);
+  const lonePitch = 97;
+  const height = unclusteredEvents.length
+    ? Math.max(360, themeBottomY + loneRows * lonePitch + (themeBottomY ? 12 : 80))
+    : themeBottomY + 20;
 
-  // 独立星带结合时间比例与时间序位平滑铺开，避免密集时段堆叠成过高窄塔
-  const loneRowEnds: number[] = [];
-  const minLoneGapX = 176;
-  const loneRowPitch = 78;
-  const loneMinX = 110;
-  const loneMaxX = width - 110;
-  const loneSpanX = Math.max(240, loneMaxX - loneMinX);
-
+  // 事件先于主题到达时也要能直接浏览。疏密可控的交错行避免大批同一时间的事件重合。
   unclusteredEvents.forEach((event, idx) => {
-    const ms = parseIsoMs(event.occurred_start);
-    const rawTimeX = timeToX(ms, idx, unclusteredEvents.length);
-    const rankRatio =
-      unclusteredEvents.length <= 1 ? 0.5 : idx / (unclusteredEvents.length - 1);
-    const rankX = loneMinX + rankRatio * loneSpanX;
-    const desiredX = clamp(loneMinX, Math.round(rawTimeX * 0.48 + rankX * 0.52), loneMaxX);
-
-    // 优先放入最左侧有空位的行；若所有既有行都拥挤且已达理想行数上限，则向右顺延
-    let row = loneRowEnds.findIndex((lastX) => desiredX - lastX >= minLoneGapX);
-    if (row === -1 && loneRowEnds.length < maxLoneRows) {
-      row = loneRowEnds.length;
-    }
-    if (row === -1) {
-      let bestRow = 0;
-      let smallestEnd = Infinity;
-      for (let r = 0; r < loneRowEnds.length; r += 1) {
-        if (loneRowEnds[r]! < smallestEnd) {
-          smallestEnd = loneRowEnds[r]!;
-          bestRow = r;
-        }
-      }
-      if (smallestEnd + minLoneGapX <= loneMaxX) {
-        row = bestRow;
-      } else {
-        row = loneRowEnds.length;
-      }
-    }
-    const prevX = loneRowEnds[row];
-    const x =
-      prevX !== undefined && desiredX - prevX < minLoneGapX
-        ? Math.min(loneMaxX, prevX + minLoneGapX)
-        : desiredX;
-    loneRowEnds[row] = x;
-    const y = Math.round(loneTopY + row * loneRowPitch + (idx % 2 === 0 ? 0 : 12));
-
+    const row = Math.floor(idx / loneColumns);
+    const columnsHere = Math.min(loneColumns, unclusteredEvents.length - row * loneColumns);
+    const dx = idx % loneColumns - (columnsHere - 1) / 2;
+    const dy = row - (loneRows - 1) / 2;
     const node: GraphStarEventNode = {
       event,
-      x: Math.round(clamp(loneMinX, x, loneMaxX)),
-      y,
+      x: Math.round(width / 2 + dx * 156 + (loneRows > 1 ? Math.sin(row * 2.5) * 28 + Math.cos(idx * 3.4) * 15 : 0)),
+      y: Math.round((height + themeBottomY) / 2 + dy * lonePitch + Math.sin(idx * 4.8) * 18),
       themeId: null,
       fromThemeDetail: false,
       magnitude: starMagnitude(event.source_count),
@@ -1116,19 +824,9 @@ export function buildMemoryGraphLayout(
     placedEventMap.set(event.id, node);
   });
 
-  const loneBottomY =
-    unclusteredEvents.length > 0
-      ? loneTopY + Math.max(1, loneRowEnds.length) * loneRowPitch + 48
-      : themeBottomY + 28;
-
-  // 没有独立事件时，不额外预留底部空白高度（仅保留星团光环自身的外缘）。
-  const height = Math.round(
-    unclusteredEvents.length > 0
-      ? Math.max(520, loneBottomY)
-      : Math.max(420, themeBottomY + 20),
-  );
-
   /* ------------------------------------------------ 4. 时间经线刻度 */
+  const padX = 80;
+  const xRange = width - padX * 2;
   const meridians: GraphTimeMeridian[] = [];
   if (timestamps.length > 0) {
     const tickCount = minTs === maxTs ? 1 : Math.min(6, Math.max(3, Math.floor(xRange / 220)));
@@ -1144,10 +842,10 @@ export function buildMemoryGraphLayout(
     }
   }
 
-  const themeMap: Record<string, GraphThemeCluster> = {};
+  const themeMap: Record<string, GraphThemeCluster> = Object.create(null);
   for (const t of placedThemes) themeMap[t.theme.id] = t;
 
-  const eventMap: Record<string, GraphStarEventNode> = {};
+  const eventMap: Record<string, GraphStarEventNode> = Object.create(null);
   for (const e of placedEventNodes) eventMap[e.event.id] = e;
 
   /* ------------------------------------------------ 5. 画布内时期索引条 */
@@ -1163,7 +861,7 @@ export function buildMemoryGraphLayout(
     meridians,
     periods,
     equatorY,
-    ambientStars: buildAmbientStars(width, height, 96),
+    ambientStars: SKY_DUST,
     themeMap,
     eventMap,
   };
@@ -1204,4 +902,78 @@ function buildPeriodIndex(themes: GraphThemeCluster[]): GraphPeriodIndexEntry[] 
       .sort((a, b) => (parseIsoMs(a.theme.period_start) ?? 0) - (parseIsoMs(b.theme.period_start) ?? 0))
       .map((c) => c.theme.id),
   }));
+}
+
+export interface GraphCamera {
+  x: number;
+  y: number;
+  scale: number;
+}
+
+interface ViewSize {
+  w: number;
+  h: number;
+}
+
+/** 缩放和平移后仅挂载视口附近的交互元素；两端在视口外的跨区连线也可能经过视口。 */
+export function visibleGraph(
+  layout: MemoryGraphLayout,
+  camera: GraphCamera,
+  size: ViewSize,
+  focus?: { themes: ReadonlySet<string>; events: ReadonlySet<string> },
+  selected?: GraphThemeCluster | GraphStarEventNode,
+) {
+  const margin = 80;
+  const left = (-camera.x - margin) / camera.scale;
+  const top = (-camera.y - margin) / camera.scale;
+  const right = (size.w - camera.x + margin) / camera.scale;
+  const bottom = (size.h - camera.y + margin) / camera.scale;
+  const inside = ({ x, y }: { x: number; y: number }) => x >= left && x <= right && y >= top && y <= bottom;
+  const themes = layout.themes.filter((item) => item === selected || (inside(item) && (!focus || focus.themes.has(item.theme.id))));
+  const events = layout.events.filter((item) => item === selected || (inside(item) && (!focus || focus.events.has(item.event.id))));
+  // 极远处仅显示主题，避免全览时实例化每个未载入的成员点。
+  const showPips = camera.scale >= 0.4;
+  const unloadedPips = showPips
+    ? layout.unloadedPips.filter((item) => inside(item) && (!focus || focus.events.has(item.eventId)))
+    : [];
+  const links = layout.links.filter(({ x1, y1, x2, y2, unloaded, themeId, eventId }) =>
+    (showPips || !unloaded) &&
+    (!focus || (focus.themes.has(themeId) && focus.events.has(eventId))) &&
+    Math.min(x1, x2) <= right && Math.max(x1, x2) >= left &&
+    Math.min(y1, y2) <= bottom && Math.max(y1, y2) >= top,
+  );
+  return { themes, events, unloadedPips, links };
+}
+
+/** 后到的主题会改变事件坐标。让选中事件（没有选中时取最近的在屏事件）停在原屏幕位置。 */
+export function preserveGraphAnchor(
+  before: MemoryGraphLayout,
+  after: MemoryGraphLayout,
+  camera: GraphCamera,
+  size: ViewSize,
+  eventId: string | null,
+  themeId: string | null,
+): GraphCamera {
+  let anchor = eventId ? before.eventMap[eventId] : themeId ? before.themeMap[themeId] : undefined;
+  if (!anchor) {
+    let nearest = Infinity;
+    for (const node of before.events) {
+      const x = node.x * camera.scale + camera.x;
+      const y = node.y * camera.scale + camera.y;
+      if (x < 0 || x > size.w || y < 0 || y > size.h || !after.eventMap[node.event.id]) continue;
+      const distance = Math.hypot(x - size.w / 2, y - size.h / 2);
+      if (distance < nearest) {
+        nearest = distance;
+        anchor = node;
+      }
+    }
+  }
+  if (!anchor) return camera;
+  const target = 'event' in anchor ? after.eventMap[anchor.event.id] : after.themeMap[anchor.theme.id];
+  if (!target) return camera;
+  return {
+    scale: camera.scale,
+    x: camera.x + (anchor.x - target.x) * camera.scale,
+    y: camera.y + (anchor.y - target.y) * camera.scale,
+  };
 }

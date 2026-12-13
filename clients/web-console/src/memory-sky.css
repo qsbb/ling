@@ -1,0 +1,407 @@
+/* 星图自身的两种底图不随控制台主题反转。 */
+.mg-stage.mg-sky {
+  container: sky / inline-size;
+  isolation: isolate;
+  border-radius: 17px;
+  border-width: 0;
+}
+
+.mg-sky.mg-stage--sky {
+  color-scheme: dark;
+  --mg-sky-bg:
+    radial-gradient(ellipse at 36% 62%, #1b625d73, transparent 56%),
+    radial-gradient(ellipse at 90% 46%, #45456565, transparent 54%),
+    linear-gradient(119deg, #0c212e 0%, #13283c 57%, #171e34);
+  --mg-theme-glow: #a7eddb;
+  --mg-theme-ink: #e4fcf5;
+  --mg-theme-fill: #0d3338;
+  --mg-event-core: #b7d8ff;
+  --mg-lone-core: #ffcd94;
+  --mg-event-label-bg: #0a1d2dba;
+  --mg-event-label-ink: #e5edf5;
+  --mg-link: #b4d1ef5e;
+  --mg-link-active: #9af1e3dd;
+  --mg-chrome-bg: #11263db8;
+  --mg-chrome-border: #b7e1ff40;
+  --mg-chrome-ink: #e3eff7;
+  --mg-star-center: white;
+  --mg-dust: #c3e4ff;
+}
+
+.mg-sky.mg-stage--paper {
+  color-scheme: light;
+  --mg-sky-bg:
+    radial-gradient(ellipse at 27% 54%, #e4ede2, transparent 58%),
+    radial-gradient(ellipse at 80% 64%, #e9e6db, transparent 55%),
+    linear-gradient(120deg, #fcfaf2, #f2ecdd);
+  --mg-theme-glow: #226558;
+  --mg-theme-ink: #17463e;
+  --mg-theme-fill: #ecf7f0;
+  --mg-event-core: #366395;
+  --mg-lone-core: #945120;
+  --mg-event-label-bg: #fffdf4e6;
+  --mg-event-label-ink: #182d39;
+  --mg-link: #48688675;
+  --mg-link-active: #1f7464;
+  --mg-chrome-bg: #fffdf7de;
+  --mg-chrome-border: #6858393b;
+  --mg-chrome-ink: #323e3f;
+  --mg-star-center: #fff8df;
+  --mg-dust: #87765c;
+  border: 1px solid var(--mg-chrome-border);
+}
+
+.mg-sky .mg-viewport {
+  height: var(--mg-sky-height, clamp(435px, calc(100dvh - 340px), 780px));
+  background: var(--mg-sky-bg);
+}
+
+.mg-sky .mg-dust {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  color: var(--mg-dust);
+  pointer-events: none;
+}
+
+.mg-sky .mg-world {
+  will-change: auto;
+}
+
+.mg-sky .mg-world--animated {
+  transition: transform 180ms ease-out;
+}
+
+.mg-sky .mg-link {
+  vector-effect: non-scaling-stroke;
+  stroke-width: 1;
+}
+
+.mg-sky .mg-link--active {
+  stroke-width: 1.25;
+}
+
+.mg-sky :is(.mg-event-star, .mg-theme-node) {
+  --glow: var(--mg-event-core);
+  width: 32px;
+  height: 32px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  background: none;
+  border: 0;
+  border-radius: 50%;
+  box-shadow: none;
+  backdrop-filter: none;
+  transition: opacity 120ms ease;
+  cursor: pointer;
+}
+
+.mg-sky .mg-event-star--lone {
+  --glow: var(--mg-lone-core);
+}
+
+.mg-sky .mg-theme-node {
+  --glow: var(--mg-theme-glow);
+  width: 42px;
+  height: 42px;
+  z-index: 2;
+}
+
+.mg-sky .mg-theme-node__star,
+.mg-sky .mg-event-star__core {
+  display: grid;
+  place-items: center;
+  color: var(--glow);
+  margin: 0;
+  background: var(--glow);
+  border-radius: 50%;
+  box-shadow:
+    0 0 0 4px color-mix(in srgb, var(--glow) 13%, transparent),
+    0 0 14px color-mix(in srgb, var(--glow) 74%, transparent),
+    0 0 32px color-mix(in srgb, var(--glow) 36%, transparent);
+}
+
+.mg-sky .mg-event-star__core::after {
+  content: '';
+  background: var(--mg-star-center);
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+}
+
+.mg-sky .mg-theme-node__star {
+  color: var(--mg-theme-fill);
+  width: 30px;
+  height: 30px;
+}
+
+.mg-sky .mg-theme-node__star svg {
+  fill: currentColor;
+}
+
+.mg-sky .mg-event-star--lone .mg-event-star__core {
+  border-radius: 36%;
+}
+
+.mg-sky :is(.mg-event-star, .mg-theme-node):is(:hover, .is-selected, :focus-visible) {
+  z-index: 5;
+  opacity: 1;
+  border: 0;
+  box-shadow: none;
+  transform: translate(-50%, -50%);
+}
+
+.mg-sky :is(.mg-event-star, .mg-theme-node).is-selected > :first-child {
+  outline: 1.5px solid var(--mg-theme-glow);
+  outline-offset: 5px;
+  box-shadow:
+    0 0 0 6px color-mix(in srgb, var(--mg-theme-glow) 22%, transparent),
+    0 0 27px var(--mg-theme-glow);
+}
+
+.mg-sky .mg-theme-node__terms,
+.mg-sky .mg-event-star__label {
+  position: absolute;
+  top: calc(50% + 13px);
+  left: 50%;
+  transform: translateX(-50%) scale(var(--mg-caption-scale));
+  transform-origin: top center;
+  width: max-content;
+  max-width: 126px;
+  padding: 2px 5px;
+  border-radius: 5px;
+  background: var(--mg-event-label-bg);
+  color: var(--mg-event-label-ink);
+  font: 400 12px/1.45 var(--font-sans, sans-serif);
+  border: 0;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.mg-sky .mg-theme-node__terms {
+  top: calc(50% + 23px);
+  max-width: 158px;
+  padding: 4px 8px;
+  color: var(--mg-theme-ink);
+  font-size: 13px;
+  font-weight: 600;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--mg-theme-glow) 34%, transparent);
+}
+
+.mg-sky .mg-event-star:not(.has-caption, :hover, :focus-visible, .is-selected) .mg-event-star__label {
+  display: none;
+}
+
+.mg-sky .mg-event-star:is(:hover, :focus-visible, .is-selected) .mg-event-star__label {
+  top: calc(50% + 17px);
+  visibility: visible;
+  opacity: 1;
+  border: 1px solid var(--mg-theme-glow);
+}
+
+.mg-sky .mg-tooltip {
+  top: 58px;
+  max-width: min(256px, calc(100% - 24px));
+  background: var(--mg-chrome-bg);
+}
+
+.mg-sky .mg-tooltip__title {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.mg-sky-tools {
+  position: absolute;
+  inset: 15px 18px auto;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--mg-chrome-ink);
+  pointer-events: none;
+}
+
+.mg-sky-title,
+.mg-sky-tools button,
+.mg-sky .mg-controls__btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.mg-sky .mg-controls__btn {
+  padding: 0 6px;
+}
+
+.mg-sky-title {
+  margin-right: auto;
+  font-weight: 600;
+  font-size: 14px;
+}
+
+.mg-sky-title svg {
+  color: var(--mg-theme-glow);
+}
+
+.mg-sky-tools button {
+  border: 1px solid var(--mg-chrome-border);
+  border-radius: 8px;
+  background: var(--mg-chrome-bg);
+  pointer-events: auto;
+  color: inherit;
+  height: 34px;
+  min-width: 34px;
+  padding: 0 9px;
+}
+
+.mg-sky-tools button:disabled {
+  opacity: 0.6;
+}
+
+.mg-sky-tools button:is([aria-pressed="true"], :hover:enabled) {
+  border-color: var(--mg-theme-glow);
+  color: var(--mg-theme-glow);
+  background: var(--mg-theme-fill);
+}
+
+.mg-sky :is(.mg-viewport, button):focus-visible {
+  outline: 2px solid var(--mg-theme-glow);
+  outline-offset: 2px;
+}
+
+.mg-sky .mg-viewport:focus-visible {
+  outline-offset: -4px;
+}
+
+.mg-sky .mg-stage-footer {
+  inset: auto 17px 15px;
+  align-items: center;
+}
+
+.mg-sky .mg-legend {
+  padding: 0;
+  border: 0;
+  background: none;
+  backdrop-filter: none;
+  color: var(--mg-chrome-ink);
+  opacity: 0.93;
+  pointer-events: none;
+}
+
+.mg-sky .mg-minimap {
+  width: 108px;
+  height: 64px;
+  top: 58px;
+  right: 18px;
+  color: var(--mg-chrome-ink);
+  background: var(--mg-chrome-bg);
+  border: 1px solid var(--mg-chrome-border);
+  box-shadow: none;
+  opacity: 0.78;
+}
+
+.mg-sky .mg-minimap:hover {
+  opacity: 1;
+}
+
+.mg-sky .mg-minimap .mg-minimap__viewport {
+  stroke-width: 1;
+  stroke: var(--mg-theme-glow);
+  fill: color-mix(in srgb, var(--mg-theme-glow) 15%, transparent);
+}
+
+.mg-body:has(.mg-stage--expanded) {
+  position: fixed;
+  inset: 0;
+  z-index: 110;
+  background: var(--bg, #f5f5f1);
+  overflow-y: auto;
+  padding: 12px;
+  overscroll-behavior: contain;
+}
+
+.mg-sky.mg-stage--expanded .mg-viewport {
+  height: calc(100dvh - 25px);
+}
+
+@container sky (max-width: 510px) {
+  .mg-sky .mg-viewport {
+    height: var(--mg-sky-height, clamp(350px, 57dvh, 510px));
+  }
+  .mg-sky-tools {
+    inset: 11px 11px auto;
+    gap: 5px;
+  }
+  .mg-sky-tools button {
+    padding: 0 7px;
+  }
+  .mg-sky .mg-stage-footer {
+    inset: auto 11px 11px;
+    justify-content: flex-end;
+  }
+  .mg-sky .mg-legend {
+    display: none;
+  }
+  .mg-sky .mg-minimap {
+    width: 78px;
+    height: 48px;
+    top: 53px;
+    right: 11px;
+  }
+}
+
+@container sky (max-width: 355px) {
+  .mg-sky-tools button span {
+    display: none;
+  }
+  .mg-sky-title {
+    font-size: 12px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mg-sky .mg-world--animated,
+  .mg-sky .mg-world * {
+    transition: none;
+  }
+}
+
+@media (hover: none) {
+  .mg-sky .mg-tooltip {
+    display: none;
+  }
+}
+
+.mg-sky[data-atlas] .mg-viewport {
+  cursor: zoom-in;
+}
+
+.mg-sky .mg-atlas-hint {
+  color: var(--mg-chrome-ink);
+  font-size: 12px;
+}
+
+.mg-sky :is(.mg-event-star__core, .mg-theme-node__star, .mg-unloaded-pip__dot) {
+  scale: var(--mg-star-scale);
+}
+
+.mg-sky[data-zoom-tier="overview"] .mg-event-star.has-caption .mg-event-star__label {
+  opacity: 1;
+  visibility: visible;
+  top: calc(50% + 22px);
+  max-width: 83px;
+  font-size: 11px;
+}
+
+.mg-sky[data-zoom-tier="overview"] .mg-theme-node__terms {
+  top: calc(50% + 35px);
+}
