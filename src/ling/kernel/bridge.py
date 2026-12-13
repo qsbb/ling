@@ -72,6 +72,7 @@ from ling.kernel.qq_browse import QQBrowse, mentioned_card_kinds
 from ling.kernel.turn import describe_turn_failure
 from ling.kernel.visibility import group_id_from_window_ref, is_group_window_ref
 from ling.logging_setup import emit_event
+from ling.ops.turn_telemetry import TURN_TELEMETRY_FILENAME, TurnTelemetryStore
 from ling.ports.channel import GroupHistoryAccess
 
 if TYPE_CHECKING:
@@ -277,6 +278,20 @@ class BridgeResult:
     processing_message_id: str | None = None
     processing_message_ids: tuple[str, ...] = ()
     processing_observed_at: datetime | None = None
+
+
+@dataclass
+class _ReceiptTimes:
+    """Capture fresh acknowledgements only, never an idempotent skip."""
+
+    started: float
+    first_ms: float | None = None
+    last_ms: float | None = None
+
+    def confirm(self) -> None:
+        self.last_ms = (time.monotonic() - self.started) * 1000
+        if self.first_ms is None:
+            self.first_ms = self.last_ms
 
 
 @dataclass(frozen=True)
@@ -1557,6 +1572,7 @@ class InboundBridge:
                 logger, logging.INFO, event_name="direct_inbound_generation_started",
                 message="调试模式开始生成", attributes={"turn_id": turn.id},
             )
+        receipts = _ReceiptTimes(time.monotonic())
         turn_result = TurnResult(text=control_reply, state="completed") if control_reply else await self._run_turn(
             window_id=window.id,
             subject_id=subject_id,
@@ -1748,8 +1764,10 @@ class InboundBridge:
 
         # 6) 投递（分段顺序发，每段独立 Operation 与回执，可对账）
         self.diagnostic_stage = "send"
+        delivery_started = time.monotonic()
         delivery = await self._deliver(
             envelope=envelope,
+            receipts=receipts,
             text=reply_text,
             subject_id=subject_id,
             expression=turn_result.expression or {},
@@ -1759,6 +1777,29 @@ class InboundBridge:
             turn_id=turn.id,
             group_max_parts=window.group_reply_max_parts,
         )
+        if not control_reply and self._settings is not None:
+            ended = time.monotonic()
+            try:
+                store = TurnTelemetryStore(self._settings.data_dir / TURN_TELEMETRY_FILENAME)
+                await asyncio.to_thread(
+                    store.record_delivery,
+                    turn_id=turn.id,
+                    attempt=int(turn.attempt or 1),
+                    delivery_status=(
+                        "confirmed" if delivery.delivered else
+                        "uncertain" if delivery.uncertain else
+                        "partial" if delivery.parts_sent else
+                        "cancelled" if delivery.group_muted else "failed"
+                    ),
+                    delivery_ms=(ended - delivery_started) * 1000,
+                    first_delivery_ms=receipts.first_ms,
+                    last_delivery_ms=receipts.last_ms,
+                    total_ms=(ended - receipts.started) * 1000,
+                    parts_sent=delivery.parts_sent,
+                    parts_total=delivery.parts_total,
+                )
+            except Exception as exc:  # noqa: BLE001 - 遥测失败不能改变投递结果
+                logger.debug("投递遥测写入失败 turn=%s type=%s", turn.id, type(exc).__name__)
         if ticket and ticket.followup_id:
             return self._interrupted_reply(turn, subject_id, delivery)
         if delivery.group_muted:
@@ -3391,6 +3432,7 @@ class InboundBridge:
         turn_id: str | None = None,
         group_max_parts: int | None = None,
         legacy_group_plan: bool = False,
+        receipts: _ReceiptTimes | None = None,
     ) -> ReplyDelivery:
         """按顺序投递回复，返回确认的段数及是否仍有待确认的投递。
 
@@ -3489,6 +3531,7 @@ class InboundBridge:
                     await record_voice_reply(self._session, voice_message)
                     await self._session.commit()
                     return ReplyDelivery(parts_sent=0, parts_total=1)
+                already_delivered = voice_message.speech_delivery_state == "delivered"
                 delivered = await VoiceReplyService(
                     self._session,
                     settings=self._settings or get_settings(),
@@ -3501,6 +3544,8 @@ class InboundBridge:
                     **cast(Any, {"actions": actions} if actions else {}),
                     **cast(Any, {"reply_target": reply_target} if reply_target else {}),
                 )
+                if delivered and not already_delivered and receipts is not None:
+                    receipts.confirm()
                 await self._session.commit()
                 if delivered and self.direct_inbound_debug:
                     self._log_first_debug_delivery(turn_id)
@@ -3585,6 +3630,8 @@ class InboundBridge:
                     plan_id=plan_id if use_plan else None,
                     part_ordinal=index if use_plan else None,
                 )
+                if receipts is not None and not outcome.skipped and outcome.delivered:
+                    receipts.confirm()
                 # 每段结束就提交：已发的段与段键必须**先落库**，否则重投时
                 # 看不到它们，等于幂等键不存在。
                 await self._session.commit()
@@ -3624,6 +3671,8 @@ class InboundBridge:
                     outcome = await service.reconcile(
                         self._connector, outcome.operation_id  # type: ignore[arg-type]
                     )
+                    if receipts is not None and outcome.state is OperationState.succeeded:
+                        receipts.confirm()
                     await self._session.commit()
                     if outcome.state is OperationState.succeeded:
                         if sent == 0 and self.direct_inbound_debug:
@@ -3700,6 +3749,7 @@ class InboundBridge:
                 delivery_allowed=lambda: delivery_allowed(text if sent else ""),
                 first=not parts,
                 context=text,
+                receipts=receipts if not parts else None,
             )
             if not parts:
                 return sticker_delivery
@@ -3728,6 +3778,7 @@ class InboundBridge:
         delivery_allowed: object,
         first: bool = False,
         context: str = "",
+        receipts: _ReceiptTimes | None = None,
     ) -> ReplyDelivery:
         """发送纯图或给已送达的正文补图。投递前核对库存和窗口冷却。"""
         from ling.capabilities.sticker_choice import pick_sticker_ref, record_sticker_sent
@@ -3830,6 +3881,8 @@ class InboundBridge:
                     plan_id=plan_id,
                     part_ordinal=part_ordinal,
                 )
+                if receipts is not None and not outcome.skipped and outcome.delivered:
+                    receipts.confirm()
                 await self._session.commit()
                 delivered = bool(
                     outcome.delivered
