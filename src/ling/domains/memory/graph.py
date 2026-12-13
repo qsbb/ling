@@ -681,6 +681,75 @@ async def _load_events(
     return events, max(row.updated_at for row in by_id.values())
 
 
+async def project_correction(
+    session: AsyncSession, *, subject_id: str, old_id: str, new_id: str,
+) -> None:
+    """Refresh only the linked event, under the subject lock held by supersede.
+
+    The nightly job still discovers new topic groups. Reading a theme already
+    compiles its text from live sources; drop obsolete membership immediately.
+    """
+    now = utcnow()
+    replacement = await session.scalar(select(MemoryRow).where(
+        MemoryRow.id == new_id, MemoryRow.supersedes == old_id, _live_memory(subject_id, now),
+    ))
+    if replacement is None:
+        return
+    source = _load_source(replacement)
+    edge = MemoryGraphEventSourceRow
+    event = await session.scalar(select(MemoryGraphEventRow).join(
+        edge, edge.event_id == MemoryGraphEventRow.id,
+    ).where(
+        MemoryGraphEventRow.subject_id == subject_id, edge.source_kind == "memory", edge.source_id == old_id,
+    ))
+    if event is None:
+        # A new library item may not have been seen by any rebuild yet.
+        key = min(_source_keys(source))
+        event = await session.get(MemoryGraphEventRow, _event_id(key))
+        if event is None:
+            event = MemoryGraphEventRow(
+                id=_event_id(key), dedupe_key=_key_digest(key), subject_id=subject_id,
+                summary=source.text[:600], visibility=source.visibility, source_visibility=source.source_visibility,
+                source_window_id=source.source_window_id, source_event_ids=list(source.source_event_ids),
+                occurred_start=source.occurred_at, occurred_end=source.occurred_at, confidence=source.confidence,
+            )
+            session.add(event)
+            await session.flush()
+    if (
+        event.subject_id != subject_id or event.state != "active" or event.visibility != source.visibility
+        or event.source_visibility != source.source_visibility or event.source_window_id != source.source_window_id
+    ):
+        return
+
+    links = list(await session.scalars(select(edge).where(edge.event_id == event.id)))
+    old = next((link for link in links if link.source_kind == "memory" and link.source_id == old_id), None)
+    if old:
+        old.source_id = new_id
+    else:
+        link = edge(event_id=event.id, source_kind="memory", source_id=new_id, position=len(links))
+        session.add(link)
+        links.append(link)
+    records = await _active_source_map(
+        session, subject_id=subject_id, links=links, now=now, existing={("memory", new_id): replacement},
+    )
+    sources = sorted((_load_source(row) for row in records.values()), key=lambda item: (item.occurred_at, item.id))
+    event.summary = _event_summary(sources)
+    event.occurred_start, event.occurred_end = sources[0].occurred_at, sources[-1].occurred_at
+    event.source_event_ids = list(dict.fromkeys(key for item in sources for key in item.source_event_ids))
+    event.confidence = min((item.confidence for item in sources if item.confidence is not None), default=None)
+    event.updated_at = now
+    member = MemoryGraphThemeMemberRow
+    theme = MemoryGraphThemeRow
+    terms = set(_topic_tokens(event.summary))
+    for membership, period, topics in await session.execute(
+        select(member, theme.period_start, theme.topic_terms).join(theme, theme.id == member.theme_id)
+        .where(member.event_id == event.id, theme.subject_id == subject_id)
+    ):
+        if _period_start(event.occurred_start) != period or not terms.intersection(topics):
+            await session.delete(membership)
+    await session.flush()
+
+
 async def _read_graph_page(
     session: AsyncSession, *, subject_id: str, moment: datetime,
     event_scope: list[Any], limit: int, offset: int,

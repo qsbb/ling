@@ -42,14 +42,16 @@ class CoreMemoryView:
     source_memory_id: str | None = None
 
 
-def _pin_source(now: datetime):
+def _pin_source(now: datetime, *, corrected_by: str | None = None):
     return and_(
         MemoryRow.kind == "assertion",
         MemoryRow.origin == "user_statement",
         MemoryRow.visibility == "subject_private",
         MemoryRow.source_visibility == "subject_private",
         MemoryRow.fact_phase == "current",
-        MemoryRow.retracted.is_(False),
+        MemoryRow.retracted.is_(False) if corrected_by is None else and_(
+            MemoryRow.retracted.is_(True), MemoryRow.superseded_by == corrected_by,
+        ),
         MemoryRow.archived_at.is_(None),
         or_(MemoryRow.valid_from.is_(None), MemoryRow.valid_from <= now),
         or_(MemoryRow.valid_until.is_(None), MemoryRow.valid_until > now),
@@ -157,6 +159,36 @@ class CoreMemoryService:
             pin.active = True
         await self._session.flush()
         return True
+
+    async def follow_correction(self, subject_id: str, old_id: str, new_id: str) -> None:
+        """Move an existing, usable private pin under the correction's subject lock.
+
+        The old row was retracted in this transaction. Accept only that exact
+        replacement and check the other source and lifetime gates on both rows.
+        Never create or reactivate a pin just because somebody edited a memory.
+        """
+        pin = await self._session.scalar(select(CoreMemoryRow).where(
+            CoreMemoryRow.subject_id == subject_id, CoreMemoryRow.source_memory_id == old_id,
+            CoreMemoryRow.active.is_(True), CoreMemoryRow.scope == "private",
+            CoreMemoryRow.origin_kind == "derived",
+        ).with_for_update())
+        if pin is None:
+            return
+        now = utcnow()
+        eligible = set(await self._session.scalars(select(MemoryRow.id).where(
+            MemoryRow.subject_id == subject_id, MemoryRow.id.in_((old_id, new_id)),
+            self._retention._retained_memory(now),
+            or_(
+                and_(MemoryRow.id == old_id, _pin_source(now, corrected_by=new_id)),
+                and_(MemoryRow.id == new_id, MemoryRow.supersedes == old_id, _pin_source(now)),
+            ),
+        )))
+        if eligible == {old_id, new_id}:
+            pin.source_memory_id = new_id
+        else:
+            pin.active = False
+        pin.updated_at = now
+        await self._session.flush()
 
     async def list_active(
         self, subject_id: str, *, limit: int | None = None

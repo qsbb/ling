@@ -519,13 +519,23 @@ async def supersede_memory(
     session: DbSession,
     config: ConfigDep,
 ) -> dict:
-    await _own_memory_or_404(session, memory_id, auth.user.subject_id)
+    from ling.domains.memory.core import CoreMemoryService
+    from ling.domains.memory.graph import project_correction
+    from ling.domains.memory.purge import has_open_purge
+
+    subject_id = auth.user.subject_id
+    await _own_memory_or_404(session, memory_id, subject_id)
+    policy = (await config.effective()).memory
     # 纠正出来的新行沿用旧行的保留期，再被当前策略上限压一次（见 service.supersede）。
-    new_id_value = await MemoryService(session, policy=(await config.effective()).memory).supersede(
+    new_id_value = await MemoryService(session, policy=policy).supersede(
         memory_id, body.text, reason=body.reason, subject_id=auth.user.subject_id,
     )
     if new_id_value is None:
         raise LingError(ErrorCode.not_found, "记忆不存在", status_code=404)
+    if await has_open_purge(session, subject_id=subject_id):
+        raise LingError(ErrorCode.not_found, "记忆不存在", status_code=404)
+    await project_correction(session, subject_id=subject_id, old_id=memory_id, new_id=new_id_value)
+    await CoreMemoryService(session, policy=policy).follow_correction(subject_id, memory_id, new_id_value)
     audit_event(
         "memory_superseded",
         actor=auth.user.id,
