@@ -148,3 +148,55 @@ async def test_multiple_providers_are_a_valid_split_and_incompatible_choices_are
         e["field"] == "profiles.life.action.provider_id" and e["severity"] == "error"
         for e in invalid["validation_errors"]
     )
+
+
+async def test_chain_backup_pairs_and_group_inheritance_round_trip(logged_in):
+    client = logged_in.client
+    roles = ("life.plan", "life.action", "dialogue.fast", "memory.extract", "perception.vision")
+    patch = {
+        "profiles": [
+            {
+                "profile": role, **target(role), "fallback_provider_id": "fake",
+                "fallback_model_id": f"{role}-backup",
+            }
+            for role in roles
+        ] + [{"profile": "dialogue.group", "mode": "slot"}]
+    }
+    preview = (await client.post("/v1/settings/resolve", json=patch)).json()
+    saved = await publish(client, patch)
+    for payload in (preview, saved):
+        group = resolution(payload, "dialogue.group")
+        assert group["follows"] == "life.action" and group["effective"] == target("life.action")
+        assert group["source"] == "inherited"
+    stored = {item["profile"]: item for item in saved["profiles"]}
+    for role in roles:
+        assert stored[role]["model_id"] == role
+        assert stored[role]["fallback_provider_id"] == "fake"
+        assert stored[role]["fallback_model_id"] == f"{role}-backup"
+
+
+async def test_invalid_backup_pairs_cannot_be_published(logged_in):
+    client = logged_in.client
+    payload = {
+        "providers": [{"provider_id": "other", "kind": "fake", "enabled": True}],
+        "profiles": [
+            {
+                "profile": "life.plan", **target("same"), "fallback_provider_id": "fake",
+                "fallback_model_id": "same",
+            },
+            {"profile": "life.action", **target("act"), "fallback_model_id": "without-provider"},
+            {
+                "profile": "perception.vision", **target("image"), "fallback_provider_id": "other",
+                "fallback_model_id": "other-image",
+            },
+        ],
+    }
+    draft = (await client.put("/v1/settings/draft", json=payload)).json()
+    fields = {e["field"] for e in draft["validation_errors"] if e["severity"] == "error"}
+    assert {
+        "profiles.life.plan.fallback_model_id", "profiles.life.action.fallback_provider_id",
+        "profiles.perception.vision.fallback_provider_id",
+    } <= fields
+    assert (await client.post(
+        "/v1/settings/publish", json={"revision": draft["revision"]}
+    )).is_error

@@ -56,14 +56,14 @@ from ling.kernel.inbound_aggregator import (  # 零 LLM 社交微守卫：此处
     is_explicit_silence,
     strip_silence_marker,
 )
-from ling.ports.config import LifePolicy
+from ling.ports.config import LifePolicy, allows_model_fallback
 from ling.ports.model import ChatMessageIn, ModelError
 
 logger = logging.getLogger("ling.kernel.autonomy")
 
-# 选择用的职责：群聊有专门的 dialogue.group，私聊用最快的那个。
+# 群聊可单独指定选话职责。私聊意愿由行为模型决定，正文由语言模型生成。
 GROUP_PROFILE = "dialogue.group"
-PRIVATE_PROFILE = "dialogue.fast"
+PRIVATE_PROFILE = "life.action"
 
 # 允许的长度档位。**不给自由文本**：否则模型会返回"中等偏长"这种没法用的值。
 LENGTHS = ("brief", "normal", "extended")
@@ -450,7 +450,7 @@ class AutonomyTurnService:
                     ChatMessageIn(role="system", content=_system_prompt(persona)),
                     ChatMessageIn(role="user", content=text_block),
                 ],
-                allow_fallback=False,
+                allow_fallback=allows_model_fallback(effective, profile),
             ):
                 if chunk.delta:
                     chunks.append(chunk.delta)

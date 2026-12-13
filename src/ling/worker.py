@@ -51,6 +51,7 @@ from ling.kernel.visibility import (
     is_group_window_ref,
 )
 from ling.ports.channel import ChannelConnector
+from ling.ports.config import allows_model_fallback
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -300,8 +301,7 @@ async def _extract_candidates(
                 effective,
                 profile="memory.extract",
                 messages=messages,
-                # 提炼失败就用降级路径，不要让路由再换模型重试
-                allow_fallback=False,
+                allow_fallback=allows_model_fallback(effective, "memory.extract"),
             ):
                 if reason := getattr(chunk, "finish_reason", None):
                     terminal = reason
@@ -4662,7 +4662,7 @@ async def handle_life_plan(payload: dict) -> None:
                 effective,
                 profile=profile,
                 messages=[ChatMessageIn(role="user", content=prompt)],
-                allow_fallback=False,
+                allow_fallback=allows_model_fallback(effective, profile),
             ):
                 if chunk.delta:
                     chunks.append(chunk.delta)

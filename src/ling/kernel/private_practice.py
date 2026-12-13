@@ -104,7 +104,7 @@ async def _choose(router: ModelRouter | None, cfg: EffectiveConfig, prompt: str,
     try:
         async with asyncio.timeout(min(15, seconds)):
             async for chunk, outcome in router.stream(
-                cfg, profile="dialogue.fast", allow_fallback=False,
+                cfg, profile="life.action", allow_fallback=False,
                 messages=[ChatMessageIn(role="system", content=prompt),
                           ChatMessageIn(role="user", content=canonical(intake))],
             ):

@@ -23,6 +23,7 @@ from ling.domains.media.text_reader import MAX_FILES
 from ling.domains.speech.transcription import QuotedVoiceSource, quote_was_retracted
 from ling.infra.asr_jobs import AsrJob
 from ling.infra.models import MediaEvidenceRow
+from ling.ports.config import allows_model_fallback
 from ling.ports.model import ChatMessageIn, ModelError
 
 if TYPE_CHECKING:
@@ -116,7 +117,7 @@ async def _quoted_choice_response(
     try:
         async with asyncio.timeout(8):
             async for chunk, outcome in router.stream(
-                config, profile="dialogue.fast", allow_fallback=False,
+                config, profile="life.action", allow_fallback=allows_model_fallback(config, "life.action"),
                 messages=[
                     ChatMessageIn(role="system", content=prompt),
                     ChatMessageIn(role="user", content=text),

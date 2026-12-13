@@ -41,7 +41,7 @@ class Model:
         self.release.set()
 
     async def stream(self, config, **kwargs):
-        assert kwargs["profile"] == "dialogue.fast" and kwargs["allow_fallback"] is False
+        assert kwargs["profile"] == "life.action" and kwargs["allow_fallback"] is False
         assert not kwargs.get("tools")
         self.calls.append(kwargs["messages"])
         prompt, user = kwargs["messages"]

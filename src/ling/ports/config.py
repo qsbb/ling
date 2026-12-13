@@ -567,10 +567,18 @@ class EffectiveConfig:
     def binding(self, profile: str) -> ProfileBinding | None:
         return self.profiles.get(profile)
 
+    def default_parent(self, profile: str) -> str | None:
+        """旧群聊配置仍用日常槽位，独立配置行为后才跟随行为。"""
+        if profile == "dialogue.group":
+            action = self.binding("life.action")
+            if action is not None and (not action.follows_slot or not action.enabled):
+                return "life.action"
+        return PROFILE_FOLLOWS.get(profile)
+
     def _followed_profile(self, profile: str) -> str | None:
         own = self.binding(profile)
         if own is None or (own.enabled and own.follows_slot):
-            return PROFILE_FOLLOWS.get(profile)
+            return self.default_parent(profile)
         return None
 
     def routing_binding(self, profile: str) -> ProfileBinding | None:
@@ -606,6 +614,19 @@ class EffectiveConfig:
                 return model.enabled
         return True
 
+    def can_fallback(self, binding: ProfileBinding) -> bool:
+        provider_id, model_id = binding.fallback_provider_id, binding.fallback_model_id
+        if not provider_id or not model_id or not self.is_usable(provider_id, model_id):
+            return False
+        if (provider_id, model_id) == (binding.provider_id, binding.model_id):
+            return False
+        if binding.profile in {"perception.vision", "perception.video"} and provider_id != binding.provider_id:
+            return False
+        provider = self.providers[provider_id]
+        return (self.test_mode or provider.kind != "fake") and kind_supports_profile(
+            provider.kind, binding.profile
+        )
+
     def slot_of(self, profile: str) -> str | None:
         key = slot_for_profile(profile)
         return key.value if key is not None else None
@@ -614,7 +635,7 @@ class EffectiveConfig:
         """生活职责沿用原调用路径。单独指定或停用后不再借用原模型。"""
         parent = self._followed_profile(profile)
         resolved = self._resolve_base(parent or profile)
-        if profile not in PROFILE_FOLLOWS:
+        if parent is None and profile not in PROFILE_FOLLOWS:
             return resolved
         if resolved.usable and resolved.provider_id:
             provider = self.providers[resolved.provider_id]
@@ -779,6 +800,20 @@ class EffectiveConfig:
             requested_model_id=requested_model_id,
             reason=reason,
         )
+
+
+def allows_model_fallback(config: object, profile: str) -> bool:
+    """仅允许显式选择的备用，避免把语言或记忆的授权扩展到生活职责。"""
+    if not isinstance(config, EffectiveConfig):
+        return False
+    binding = config.routing_binding(profile)
+    if not binding:
+        return False
+    if binding.profile != profile and not (
+        profile == "dialogue.group" and binding.profile == "life.action"
+    ):
+        return False
+    return config.can_fallback(binding)
 
 
 @runtime_checkable

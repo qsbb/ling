@@ -88,7 +88,8 @@ async def consider_start(
                 async for chunk, outcome in router.stream(
                     effective,
                     **action_choice.options(choices),
-                    profile="dialogue.fast",
+                    profile="life.action",
+                    allow_fallback=False,
                     messages=[
                         ChatMessageIn(
                             role="system",

@@ -316,7 +316,8 @@ async def test_autonomous_start_respects_decision_and_authorization(logged_in):
     class Router:
         answer = "等待"
 
-        async def stream(self, _effective, *, profile, messages):
+        async def stream(self, _effective, *, profile, messages, allow_fallback):
+            assert profile == "life.action" and not allow_fallback
             assert messages[-1].content == "今晚聊配乐"
             yield ModelChunk(delta=self.answer, done=True), SimpleNamespace(error=None)
 

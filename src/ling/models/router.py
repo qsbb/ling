@@ -23,6 +23,7 @@ from ling.ports.config import EffectiveConfig, ProfileBinding, ProviderConfig
 from ling.ports.model import (
     ChatMessageIn,
     ModelChunk,
+    ModelChunkKind,
     ModelError,
     ModelErrorKind,
     ModelNotFoundError,
@@ -101,6 +102,14 @@ class StreamOutcome:
         if self.finish_reason in {"length", "max_tokens", "max_output_tokens"}:
             return "output_limit"
         return "empty" if self.finish_reason else "missing_finish"
+
+
+def _has_tool_payload(chunk: ModelChunk) -> bool:
+    # 首个参数分片或调用 ID 出现后就不能重放，哪怕后续没有形成完整调用。
+    return (
+        chunk.is_tool_event() or chunk.kind == ModelChunkKind.tool_call
+        or chunk.provider_call_id is not None
+    )
 
 
 class ModelRouter:
@@ -197,7 +206,7 @@ class ModelRouter:
             return binding
         if not binding.fallback_provider_id or not binding.fallback_model_id:
             return None
-        if not config.is_usable(binding.fallback_provider_id, binding.fallback_model_id):
+        if not config.can_fallback(binding):
             return None
         # 回退候选只换"谁"，不换超时/额度：那些跟着 provider 走，
         # 由 `_request_for` 从 ProviderConfig 里取。
@@ -333,19 +342,7 @@ class ModelRouter:
         elif allow_fallback and not any(m.is_tool_result() or m.tool_calls for m in messages):
             fb = self._binding_for(config, binding, fallback=True)
             if fb is not None:
-                # 回退候选同样要过"不得用 fake 冒充真实模型"的硬门
-                fb_provider = config.providers.get(fb.provider_id)
-                if (
-                    not config.test_mode
-                    and fb_provider is not None
-                    and fb_provider.kind == ProviderKind.fake.value
-                ):
-                    logger.warning(
-                        "忽略回退候选 %s：非测试模式下不能回退到 fake provider",
-                        fb.provider_id,
-                    )
-                else:
-                    candidates.append(fb)
+                candidates.append(fb)
 
         last_error: ModelError | None = None
         for index, candidate in enumerate(candidates):
@@ -410,7 +407,7 @@ class ModelRouter:
                             outcome.ttft_ms = (time.monotonic() - started) * 1000
                         outcome.text += chunk.delta
                         outcome.delivered_any = True
-                    if chunk.tool_call is not None or chunk.tool_call_complete:
+                    if _has_tool_payload(chunk):
                         outcome.tool_call_proposed = True
                     if self._quota and chunk.tool_call_complete and chunk.tool_call:
                         # 只对组装完成的工具调用估一次，不重复计算分片，也不保存参数。
@@ -527,7 +524,7 @@ class ModelRouter:
         exposed = False
         try:
             async for chunk in self._timed_stream(provider,request):
-                exposed |= bool(chunk.delta or chunk.is_tool_event() or chunk.done)
+                exposed |= bool(chunk.delta or _has_tool_payload(chunk) or chunk.done)
                 yield chunk
         except ToolOptionRejected as exc:
             if exposed or any(m.tool_calls or m.is_tool_result() for m in request.messages):

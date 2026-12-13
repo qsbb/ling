@@ -297,7 +297,7 @@ def _effective_view(resolved: ResolvedProfile) -> dict[str, str] | None:
     return {"provider_id": resolved.provider_id, "model_id": resolved.model_id}
 
 
-def _resolution_view(resolved: ResolvedProfile) -> dict[str, object]:
+def _resolution_view(resolved: ResolvedProfile, *, follows: str | None) -> dict[str, object]:
     requested = None
     if resolved.requested_provider_id:
         requested = {
@@ -307,7 +307,7 @@ def _resolution_view(resolved: ResolvedProfile) -> dict[str, object]:
     return {
         "profile": resolved.profile,
         "slot": resolved.slot,
-        **({"follows": PROFILE_FOLLOWS[resolved.profile]} if resolved.profile in PROFILE_FOLLOWS else {}),
+        **({"follows": follows} if follows else {}),
         "source": resolved.source.value,
         "effective": _effective_view(resolved),
         "requested": requested,
@@ -327,7 +327,7 @@ def _slot_views(config: EffectiveConfig) -> list[dict[str, object]]:
     roles_by_slot: dict[str, list[str]] = {}
     for profile in _OFFERABLE_PROFILES:
         key = slot_for_profile(profile)
-        if key is not None:
+        if key is not None and config.default_parent(profile) is None:
             roles_by_slot.setdefault(key.value, []).append(profile)
     views: list[dict[str, object]] = []
     for key in SLOT_ORDER:
@@ -354,7 +354,10 @@ def _slot_views(config: EffectiveConfig) -> list[dict[str, object]]:
 
 
 def _resolution_views(config: EffectiveConfig) -> list[dict[str, object]]:
-    return [_resolution_view(config.resolve_profile(profile)) for profile in _OFFERABLE_PROFILES]
+    return [
+        _resolution_view(config.resolve_profile(profile), follows=config.default_parent(profile))
+        for profile in _OFFERABLE_PROFILES
+    ]
 
 
 @router.get("/settings/taxonomy")

@@ -25,7 +25,7 @@ from ling.domains.conversation.service import ConversationService, MessageView, 
 from ling.infra.models import Message, Window, utcnow
 from ling.kernel.calendar_lineage import CalendarLineage
 from ling.kernel.visibility import is_group_visibility
-from ling.ports.config import LifePolicy
+from ling.ports.config import LifePolicy, allows_model_fallback
 from ling.ports.model import ChatMessageIn, ModelError
 
 FocusedMode = Literal["off", "shadow", "on"]
@@ -179,7 +179,7 @@ def make_focused_chooser(
                         "messages": items,
                     }, ensure_ascii=False)),
                 ],
-                allow_fallback=False,
+                allow_fallback=allows_model_fallback(config, GROUP_PROFILE),
             ):
                 if outcome.error is not None:
                     raise ModelError(outcome.error.kind, outcome.error.message)

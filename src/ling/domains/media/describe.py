@@ -45,6 +45,7 @@ from ling.domains.media.video import (
     extract_frames,
     guess_video_suffix,
 )
+from ling.ports.config import allows_model_fallback
 from ling.ports.model import ChatMessageIn, ImagePart, ModelError, ModelErrorKind, VideoPart
 
 if TYPE_CHECKING:
@@ -549,7 +550,7 @@ class MediaDescriber:
                 config,
                 profile=profile or self._profile,
                 messages=messages,
-                allow_fallback=False,
+                allow_fallback=allows_model_fallback(config, profile or self._profile),
             ):
                 if chunk.delta:
                     chunks.append(chunk.delta)

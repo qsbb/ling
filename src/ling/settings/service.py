@@ -807,7 +807,20 @@ class ConfigService:
             # （见下面 providers 那一轮）。旧修订里可能还留着这几个键，
             # 读的时候被忽略即可——不必因为一份旧 payload 就报错。
             fb_pid = raw.get("fallback_provider_id")
+            fb_model = (raw.get("fallback_model_id") or "").strip()
+            if fb_model and not fb_pid:
+                issues.append(ValidationIssue(
+                    f"profiles.{prof}.fallback_provider_id", "请选择回退模型所属的供应商"
+                ))
             if fb_pid:
+                if fb_model and (fb_pid, fb_model) == (pid, bound_model):
+                    issues.append(ValidationIssue(
+                        f"profiles.{prof}.fallback_model_id", "回退模型不能与首选模型相同"
+                    ))
+                if prof in {"perception.vision", "perception.video"} and fb_pid != pid:
+                    issues.append(ValidationIssue(
+                        f"profiles.{prof}.fallback_provider_id", "图片和视频原件只能交给同一供应商的备用模型"
+                    ))
                 if fb_pid not in providers:
                     issues.append(
                         ValidationIssue(
@@ -845,12 +858,22 @@ class ConfigService:
                             f"回退供应商 {fb_pid} 不具备「{need.value}」能力",
                         )
                     )
-                if not (raw.get("fallback_model_id") or "").strip():
+                if not fb_model:
                     issues.append(
                         ValidationIssue(
                             f"profiles.{prof}.fallback_model_id", "配置了回退 provider 就必须给回退模型"
                         )
                     )
+                elif any(
+                    isinstance(model, dict) and model.get("model_id") == fb_model
+                    and not model.get("enabled", True)
+                    for model in providers.get(fb_pid, {}).get("models") or []
+                ):
+                    issues.append(ValidationIssue(
+                        f"profiles.{prof}.fallback_model_id",
+                        f"模型 {fb_model} 已在 {fb_pid} 的清单里停用，回退不会生效",
+                        severity="warning",
+                    ))
 
         if not payload.get("test_mode") and not _resolves(payload, "dialogue.fast"):
             issues.append(

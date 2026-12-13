@@ -8,6 +8,7 @@ from typing import Literal
 
 from ling.domains.persona.service import TopicPreference, normalize_topic
 from ling.domains.world.service import BiliVideoClient, VideoInfo
+from ling.ports.config import allows_model_fallback
 from ling.ports.model import ChatMessageIn
 
 
@@ -59,7 +60,7 @@ async def choose_video(*, ranked: list[RankedCandidate], persona: str, router, c
         return None
     text = []
     async for chunk, outcome in router.stream(
-        config, profile="dialogue.fast", allow_fallback=False, tools=(),
+        config, profile="life.action", allow_fallback=allows_model_fallback(config, "life.action"), tools=(),
         messages=[
             ChatMessageIn(
                 role="system",

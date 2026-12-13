@@ -50,7 +50,7 @@ class Dialogue:
     def check_behavior(self):
         # 断言放在模型调用外，避免被行为模型失败时的正常降级吞掉。
         assert self.behavior_inputs
-        assert self.routes == [("dialogue.fast", False, (), False)] * len(self.behavior_inputs)
+        assert self.routes == [("life.action", False, (), False)] * len(self.behavior_inputs)
         for data in self.behavior_inputs:
             assert data["code"] and data["candidates"]
         for text in self.language_inputs:

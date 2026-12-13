@@ -112,6 +112,7 @@ from ling.infra.models import (
     utcnow,
 )
 from ling.infra.security import new_id
+from ling.ports.config import allows_model_fallback
 from ling.ports.model import ChatMessageIn, ModelError
 
 if TYPE_CHECKING:
@@ -2698,7 +2699,7 @@ async def _call_outline_model(
     config_reader: object,
     prompt: str,
 ) -> str:
-    """调一次 ``life.plan`` 职责，返回完整文本（严格一次调用）。"""
+    """由 ``life.plan`` 在同一超时预算内返回完整文本。"""
     effective = await config_reader.effective()  # type: ignore[attr-defined]
     # 再问一次「这个职责有没有可用模型」：配置可能在预检之后被换掉。
     # 没有就抛专用异常，让上层走规则大纲 + ``model_unavailable``，
@@ -2716,8 +2717,8 @@ async def _call_outline_model(
             effective,
             profile=OUTLINE_PROFILE,
             messages=messages,
-            # 失败就走规则兜底；不要换一家模型悄悄重试（预算与可解释性都要留痕）。
-            allow_fallback=False,
+            # 仅在没有输出时尝试用户明确指定的备用，失败后仍走原规则。
+            allow_fallback=allows_model_fallback(effective, OUTLINE_PROFILE),
         ):
             if chunk.delta:
                 chunks.append(chunk.delta)
@@ -2760,7 +2761,7 @@ async def behavior_model_ready(
 async def call_behavior_model(
     *, router: object, config_reader: object, prompt: str
 ) -> str:
-    """调一次 ``life.plan``（严格一次，不换模型偷偷重试）。"""
+    """请求 ``life.plan``，只允许该职责明确配置的回退。"""
     return await _call_outline_model(
         router=router, config_reader=config_reader, prompt=prompt
     )

@@ -37,6 +37,7 @@ from ling.kernel.activity_focus import own_clues
 from ling.kernel.behavior import _unique_fields, request_behavior
 from ling.models.router import ModelRouter
 from ling.models.tool_wire import collect_wire
+from ling.ports.config import allows_model_fallback
 from ling.ports.model import ChatMessageIn, ModelChunkKind, ModelError, ToolDefinition
 from ling.settings.service import ConfigService, published_life_policy
 
@@ -144,13 +145,18 @@ async def _decision(
         else ()
     )
     definitions = (*external, *local_choices)
+    # 只重试没有外部操作或工具结果的首次本地选择。
+    can_retry = (
+        profile == "life.action" and not external and "上一步真实结果" not in data
+        and allows_model_fallback(cfg, profile)
+    )
     if not definitions:
         if "工具" in data:
             end_actions = ["postpone", "finish", "stop"] if "上一步真实结果" in data else []
             prompt += action_formats([*data["工具"], *end_actions])
         return await request_behavior(
             router, cfg, profile=profile, prompt=prompt, observation=context,
-            timeout=timeout,
+            timeout=timeout, allow_fallback=can_retry,
         )
 
     prompt += " 只选一步。使用工具时只调用一个对应的原生工具，不要输出工具 JSON。"
@@ -166,14 +172,16 @@ async def _decision(
                 async for chunk, outcome in router.stream(
                     cfg,
                     profile=profile,
-                    allow_fallback=False,
+                    allow_fallback=can_retry,
                     **action_choice.options(definitions),
                     messages=[
                         ChatMessageIn(role="system", content=prompt),
                         ChatMessageIn(role="user", content=json.dumps(context, ensure_ascii=False, separators=(",", ":"))),
                     ],
                 ):
-                    if finish is not None or outcome.error is not None or outcome.fallback_used:
+                    if finish is not None or outcome.error is not None or (
+                        outcome.fallback_used and not can_retry
+                    ):
                         return {}
                     if (
                         chunk.is_tool_event()

@@ -19,6 +19,10 @@ def can_share_dialogue(snapshot: RuntimeWindowSnapshot, text: str) -> bool:
     if (not config.dialogue.private_may_stay_silent or config.dialogue.direct_inbound_debug
             or text.lstrip().startswith("/") or "://" in text):
         return False
+    action = config.profiles.get("life.action")
+    if action is not None and (not action.enabled or not action.follows_slot):
+        # A dedicated or disabled decision role must not be bypassed by the reply model.
+        return False
     binding = config.profiles.get("dialogue.fast")
     if binding and binding.fallback_provider_id:
         # The separate choice explicitly disallows sending its material to a fallback.

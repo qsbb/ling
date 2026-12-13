@@ -38,6 +38,7 @@ from typing import Literal
 
 from ling.domains.memory.entities import OBJECT_KINDS
 from ling.domains.memory.mention_policy import clause_level_personal_fact_gate
+from ling.ports.config import allows_model_fallback
 from ling.ports.memory_extract import DossierPick
 from ling.ports.model import ChatMessageIn
 
@@ -542,7 +543,7 @@ async def stream_memory_extract(router: object, effective: object, prompt: str, 
             ChatMessageIn(role="system", content=prompt),
             ChatMessageIn(role="user", content=source),
         ],
-        allow_fallback=False,
+        allow_fallback=allows_model_fallback(effective, "memory.extract"),
     ):
         if chunk.delta:
             chunks.append(chunk.delta)
