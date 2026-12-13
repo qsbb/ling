@@ -135,7 +135,7 @@ export function roleLabel(key: string): string {
   return roleMeta(key)?.label ?? key;
 }
 
-// 只读职责上已配置的回退。follows 表示默认来源，只有解析为 inherited 才实际沿用上游。
+// 与 allows_model_fallback 一致。规划和行动只跟随首选，只有群聊选话可沿用行动的回退授权。
 export function configuredFallback(
   profiles: ProfileDraftInput[],
   key: string,
@@ -143,9 +143,9 @@ export function configuredFallback(
 ) {
   if (!roleMeta(key)?.fallback) return null;
   const own = profiles.find((item) => item.profile === key);
-  const profile = own?.mode !== 'explicit' && route?.source === 'inherited' && route.follows
-    ? profiles.find((item) => item.profile === route.follows)
-    : own;
+  const followsAction = key === 'dialogue.group' && own?.mode !== 'explicit'
+    && route?.source === 'inherited' && route.follows === 'life.action';
+  const profile = followsAction ? profiles.find((item) => item.profile === 'life.action') : own;
   if (profile?.mode !== 'explicit' || !profile.fallback_provider_id || !profile.fallback_model_id) return null;
   return { provider_id: profile.fallback_provider_id, model_id: profile.fallback_model_id };
 }

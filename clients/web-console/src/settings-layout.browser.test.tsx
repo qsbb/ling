@@ -1361,42 +1361,69 @@ describe('模型设置 · 首选与回退', () => {
     expect(writes).toEqual([]);
   }, TIMEOUT);
 
-  it('跟随上游的回退在核对页联动，单独指定后不沿用上游，供应商停用有提示', async (ctx) => {
-    if (skip(ctx)) return;
-    const config = withAlternatives();
-    const parent = 'memory.extract';
-    const child = 'life.plan';
-    const page = await openModelSettings(config);
-    await page.route('**/v1/settings/resolve', (route) => {
-      const profiles: ProfileDraftInput[] = route.request().postDataJSON().profiles;
-      const profile_resolutions = config.profile_resolutions.map((item) => {
-        const explicit = profiles.find((p) => p.profile === item.profile && p.mode === 'explicit');
-        return explicit ? { ...item, source: 'explicit', effective: { provider_id: explicit.provider_id, model_id: explicit.model_id } } : item;
+  for (const [child, parent, childLabel, parentLabel, initial, changed] of [
+    ['life.plan', 'memory.extract', '规划', '记忆', studio, everyday],
+    ['life.action', 'dialogue.fast', '行为', '日常', everyday, studio],
+  ] as const) {
+    it(`${childLabel}只跟随${parentLabel}的首选，授权独立回退后可核对，停用有提示`, async (ctx) => {
+      if (skip(ctx)) return;
+      const config = withAlternatives();
+      config.profiles = [hidden, {
+        ...originalAction, ...initial, profile: parent, fallback_provider_id: 'second', fallback_model_id: 'composer',
+      }];
+      config.profile_resolutions = config.profile_resolutions.map((item) =>
+        item.profile === child ? { ...item, source: 'inherited', follows: parent, effective: initial }
+          : item.profile === parent ? { ...item, source: 'explicit', effective: initial } : item);
+      const page = await openModelSettings(config);
+      await page.route('**/v1/settings/resolve', (route) => {
+        const profiles: ProfileDraftInput[] = route.request().postDataJSON().profiles;
+        const profile_resolutions = config.profile_resolutions.map((item) => {
+          const own = profiles.find((p) => p.profile === item.profile && p.mode === 'explicit');
+          const selected = own ?? (item.profile === child ? profiles.find((p) => p.profile === parent) : undefined);
+          if (!selected) return item;
+          return { ...item, source: own ? 'explicit' : 'inherited',
+            effective: { provider_id: selected.provider_id, model_id: selected.model_id } };
+        });
+        return route.fulfill(json({ slots: config.slots, profile_resolutions }));
       });
-      return route.fulfill(json({ slots: config.slots, profile_resolutions }));
-    });
-    await primary(page, parent).selectOption('studio::composer');
-    await fallback(page, parent).selectOption('second::swift');
-    await reviewChanges(page);
-    const impact = page.locator('[data-impact="life.plan"]');
-    await impact.waitFor({ timeout: 5000 });
-    expect(await impact.textContent()).toContain('联动变化');
-    expect(await impact.textContent()).toContain('回退 · second / swift');
-    await selectModelTab(page, 'profiles');
-    expect(await fallback(page, child).locator('option:checked').textContent()).toContain('跟随 · second / swift');
-    await primary(page, child).selectOption('studio::swift');
-    expect(await fallback(page, child).inputValue()).toBe('');
-    await selectModelTab(page, 'providers');
-    await page.locator('.ms-prov-card').filter({ hasText: 'second' }).click();
-    const drawer = page.getByRole('dialog');
-    expect(await drawer.getByText('记忆回退').isVisible()).toBe(true);
-    await drawer.getByRole('switch', { name: 'second 启用' }).click();
-    await drawer.getByRole('button', { name: '核对改动', exact: true }).click();
-    const change = page.locator('[data-impact="memory.extract"]');
-    await change.waitFor({ timeout: 5000 });
-    expect(await change.textContent()).toContain('回退 · second / swift（供应商不可用）');
-    expect(await impact.textContent()).not.toContain('second / swift');
-  }, TIMEOUT);
+      const impact = page.locator(`[data-impact="${child}"]`);
+      const upstream = page.locator(`[data-impact="${parent}"]`);
+      const backup = fallback(page, child);
+      expect(await fallback(page, parent).inputValue()).toBe('second::composer');
+      expect(await backup.isDisabled()).toBe(true);
+      expect(await backup.locator('option:checked').textContent()).toBe('先单独指定首选');
+
+      // 只换上游的备用没有联动。换首选才改变下游的主模型，且不连带备用。
+      await fallback(page, parent).selectOption('second::swift');
+      await reviewChanges(page);
+      await upstream.waitFor({ timeout: 5000 });
+      expect(await upstream.textContent()).toContain('回退 · second / swift');
+      expect(await impact.count()).toBe(0);
+      await selectModelTab(page, 'profiles');
+      await primary(page, parent).selectOption(`studio::${changed.model_id}`);
+      await reviewChanges(page);
+      await impact.waitFor({ timeout: 5000 });
+      expect(await impact.textContent()).toContain('联动变化');
+      expect(await impact.textContent()).toContain(`studio / ${changed.model_id}`);
+      expect(await impact.textContent()).not.toContain('回退');
+      await selectModelTab(page, 'profiles');
+      expect(await backup.locator('option:checked').textContent()).toBe('先单独指定首选');
+      await primary(page, child).selectOption('studio::swift');
+      expect(await backup.inputValue()).toBe('');
+      await backup.selectOption('studio::composer');
+      await selectModelTab(page, 'providers');
+      await page.locator('.ms-prov-card').filter({ hasText: 'second' }).click();
+      const drawer = page.getByRole('dialog');
+      expect(await drawer.getByText(`${parentLabel}回退`).isVisible()).toBe(true);
+      expect(await drawer.getByText(`${childLabel}回退`).count()).toBe(0);
+      await drawer.getByRole('switch', { name: 'second 启用' }).click();
+      await drawer.getByRole('button', { name: '核对改动', exact: true }).click();
+      await upstream.waitFor({ timeout: 5000 });
+      expect(await upstream.textContent()).toContain('回退 · second / swift（供应商不可用）');
+      expect(await impact.textContent()).toContain('回退 · studio / composer');
+      expect(await impact.textContent()).not.toContain('second / swift');
+    }, TIMEOUT);
+  }
 
   it('未指定群聊时按服务端配置跟随行动主备，单独选话可覆盖且能恢复', async (ctx) => {
     if (skip(ctx)) return;
