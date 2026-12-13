@@ -406,7 +406,12 @@ it('日志详情支持键盘展开，缓冲淘汰旧行后仍展开原消息', a
   const current = makeLog(2, 'QQ 群里夜落星河说：「[image]」 · 暂缓处理');
   let items = [makeLog(1, '旧记录'), current];
   await page.route('**/v1/logs*', (route) => route.fulfill(json({ items, buffered: 2, capacity: 2 })));
-  await page.goto(`${address}/logs`);
+  await page.route('**/v1/logs/events*', (route) => route.fulfill(json({
+    items: [], cursor: 0, has_more: false, gap: false,
+  })));
+  await page.goto(address + '/logs?view=events');
+  await page.getByRole('link', { name: '本进程日志', exact: true }).click();
+  expect(new URL(page.url()).search).toBe('?view=legacy');
   const row = page.getByTestId('logs-row').filter({ hasText: current.message });
   const summary = row.locator('summary');
   await summary.waitFor();

@@ -467,7 +467,7 @@ export function SettingsHub({ onBack, onOpen }: SettingsHubProps) {
           </div>
         </div>
         <p className="page__hint settings-page__subtitle">
-          管理你的时区、权限与登录方式。
+          管理你的本地时区、权限与登录方式。
         </p>
       </header>
 
