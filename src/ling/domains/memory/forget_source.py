@@ -323,10 +323,12 @@ async def apply_source_forget(
         ProactiveOpportunity.state.in_(("candidate", "drafting", "bound_candidate")),
     ).values(state="rejected", rejected_reason="共同经历已不可用", draft_text=None))
     await session.execute(update(RelationshipEvent).where(
-        RelationshipEvent.subject_id == subject_id,
         or_(
-            RelationshipEvent.turn_id == turn_id,
-            and_(RelationshipEvent.kind == "subjective_view", cast(RelationshipEvent.source_event_ids, JSONB).has_any(refs)),
+            and_(RelationshipEvent.subject_id == subject_id, RelationshipEvent.turn_id == turn_id),
+            and_(
+                RelationshipEvent.kind.in_(("subjective_view", "group_view")),
+                cast(RelationshipEvent.source_event_ids, JSONB).has_any(refs),
+            ),
         ),
     ).values(note=None))
     await session.execute(delete(AwarenessItemRow).where(

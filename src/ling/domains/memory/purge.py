@@ -113,7 +113,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
-from sqlalchemy import delete, or_, select, text, update
+from sqlalchemy import cast, delete, or_, select, text, update
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
 
 from ling.domains.memory.local_purge import purge_local_subject_state
@@ -552,7 +553,10 @@ async def purge_subject(
         notes = await session.execute(
             update(RelationshipEvent)
             .where(
-                RelationshipEvent.subject_id == subject_id,
+                or_(
+                    RelationshipEvent.subject_id == subject_id,
+                    cast(RelationshipEvent.source_event_ids, JSONB).contains([f"member:{subject_id}"]),
+                ),
                 RelationshipEvent.note.is_not(None),
             )
             .values(note=None)

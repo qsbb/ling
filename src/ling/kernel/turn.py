@@ -3734,25 +3734,27 @@ class TurnCoordinator:
             needs_receipt = self._private_ticket is not None or (
                 is_group_visibility(window_row.visibility) and window_row.channel in {"onebot", "qqbot"}
             )
-            conversation.session.add(
-                OutboxEvent(
-                    id=new_id("obx"),
-                    topic="memory.extract",
-                    subject_id=subject_id,
-                    forget_generation=forget_generation or 0,
-                    payload={
-                        "subject_id": subject_id,
-                        "window_id": window_id,
-                        "turn_id": turn_id,
-                        "actor_text": "" if needs_receipt else delivered,
-                        **({"read_confirmed_reply": True} if needs_receipt else {}),
-                        "user_text": user_text,
-                        "source_visibility": window_row.visibility,
-                        "attempt": attempt,
-                        "source_account": source_account,
-                    },
+            # 普通轮询的回复还未送达。确认目标和回执后再登记，避免提炼抢在回执前消费。
+            if self._poll_target_message_id is None:
+                conversation.session.add(
+                    OutboxEvent(
+                        id=new_id("obx"),
+                        topic="memory.extract",
+                        subject_id=subject_id,
+                        forget_generation=forget_generation or 0,
+                        payload={
+                            "subject_id": subject_id,
+                            "window_id": window_id,
+                            "turn_id": turn_id,
+                            "actor_text": "" if needs_receipt else delivered,
+                            **({"read_confirmed_reply": True} if needs_receipt else {}),
+                            "user_text": user_text,
+                            "source_visibility": window_row.visibility,
+                            "attempt": attempt,
+                            "source_account": source_account,
+                        },
+                    )
                 )
-            )
             # 聊天里的**临时提议**（设计 §4）：同样只登记一条 outbox 事件。
             #
             # 这里只做"值不值得继续判"的候选判定（关键词/结构化信号），

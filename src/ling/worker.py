@@ -252,6 +252,7 @@ async def _extract_candidates(
     *, user_text: str, actor_text: str, is_group: bool, dossier_labels: list[dict] | None = None,
     impression_choices: tuple[str, ...] = (),
     relationship: reflection.Reflection | None = None,
+    collective: reflection.Reflection | None = None,
 ) -> list:
     """用模型提炼候选断言；模型不可用时退回正则。
 
@@ -286,7 +287,7 @@ async def _extract_candidates(
                     content=build_prompt(
                         user_text=user_text, actor_text=actor_text, is_group=is_group,
                         dossier_labels=dossier_labels, impression_choices=impression_choices,
-                        relationship_instruction=relationship.instruction() if relationship else "",
+                        relationship_instruction=relationship.instruction(collective) if relationship else "",
                     ),
                 )
             ]
@@ -319,6 +320,8 @@ async def _extract_candidates(
             impression_count=len(impression_choices) if terminal == "stop" and not is_group else 0,
         )
         if relationship and terminal == "stop" and (revision := reflection.parse_reflection(raw)):
+            picks.append(revision)
+        if collective and terminal == "stop" and (revision := reflection.parse_reflection(raw, group=True)):
             picks.append(revision)
         return picks
     except Exception as exc:  # noqa: BLE001 - 提炼失败不能影响主流程
@@ -527,6 +530,7 @@ async def handle_memory_extract(payload: dict) -> None:
     user_text = str(payload.get("user_text") or "")
     actor_text = str(payload.get("actor_text") or "")
     needs_receipt = bool(payload.get("read_confirmed_reply"))
+    poll_id = payload.get("poll_target_message_id")
 
     group_sources: frozenset[str] = frozenset()
 
@@ -593,7 +597,11 @@ async def handle_memory_extract(payload: dict) -> None:
             return access.source_ids if access else frozenset()
 
         source_turn = await session.get(Turn, turn_id)
+        if poll_id and (not is_group or not needs_receipt or source_turn is None):
+            return
         if source_turn is not None:
+            if source_turn.window_id != window_id:
+                return
             window = await session.get(Window, window_id)
             if window is None or window.visibility != source_visibility:
                 return
@@ -609,13 +617,25 @@ async def handle_memory_extract(payload: dict) -> None:
                 sender_match, Message.retracted_at.is_(None), Message.memory_hidden_at.is_(None),
                 Message.recalled_at.is_(None),
             )
-            matches = list(await session.scalars(sources.limit(2)))
-            if len(matches) > 1:
-                matches = list(await session.scalars(sources.where(Message.text == user_text).limit(2)))
-            if len(matches) != 1:
-                logger.info("memory.extract 需要唯一有效的原始用户消息 turn=%s", turn_id)
-                return
-            source = matches[0]
+            if poll_id:
+                from ling.domains.attention.exchange import poll_reply_source
+                from ling.kernel.onebot_group_pilot import current_worker_source
+
+                if await poll_reply_source(session, turn_id=turn_id) != poll_id:
+                    return
+                source = await reflection.poll_source(
+                    session, window_id=window_id, subject_id=subject_id, message_id=poll_id,
+                )
+                if source is None or not await current_worker_source(session, window, poll_id):
+                    return
+            else:
+                matches = list(await session.scalars(sources.limit(2)))
+                if len(matches) > 1:
+                    matches = list(await session.scalars(sources.where(Message.text == user_text).limit(2)))
+                if len(matches) != 1:
+                    logger.info("memory.extract 需要唯一有效的原始用户消息 turn=%s", turn_id)
+                    return
+                source = matches[0]
             source_ids.append(f"message:{source.id}")
             group_sources = await review_sources()
             if needs_receipt and is_group:
@@ -623,6 +643,8 @@ async def handle_memory_extract(payload: dict) -> None:
                     Message.turn_id == turn_id, Message.window_id == window_id,
                     usable_reply(),
                 ).order_by(Message.sequence.desc()).limit(1)) or ""
+            if poll_id and not actor_text:
+                return
             from ling.domains.memory.experience import has_forward_preview
 
             # The inbound display preview contains other people's words, not
@@ -685,6 +707,7 @@ async def handle_memory_extract(payload: dict) -> None:
             options["dossier_labels"] = [{"field": c.field, "value": c.value} for c in dossier.choices]
             dossier_digest = dossier.digest()
         previous_view = None
+        group_view = None
         review_persona = None
         review_reply_id = None
         if (
@@ -701,7 +724,7 @@ async def handle_memory_extract(payload: dict) -> None:
                     review_reply_id = exchange[0].id
             elif reply is not None:
                 review_reply_id = reply.id
-            if review_reply_id and source_turn is not None and (not is_group or source.id in group_sources):
+            if review_reply_id and source_turn is not None and (not is_group or poll_id or source.id in group_sources):
                 from ling.infra.models import ConversationAttemptSnapshot
 
                 # Use the persona that actually participated, including per-session overrides.
@@ -710,18 +733,29 @@ async def handle_memory_extract(payload: dict) -> None:
                     review_persona = attempt.persona_id or ""
                 previous_view = await reflection.current(
                     session, window=window, subject_id=subject_id, policy=service.policy,
-                    group_sources=group_sources, persona_id=review_persona,
+                    group_sources=group_sources, persona_id=review_persona, local=bool(poll_id),
                 )
                 if previous_view:
                     options["relationship"] = previous_view
+                    if is_group:
+                        group_view = await reflection.current(
+                            session, window=window, subject_id=subject_id, policy=service.policy,
+                            group_sources=group_sources, persona_id=review_persona,
+                            group=True, local=bool(poll_id),
+                        )
+                        if group_view:
+                            options["collective"] = group_view
         if len(choices) > 1:
             options["impression_choices"] = choices
         candidates = await _extract_candidates(
             user_text=source_text, actor_text=actor_text, is_group=is_group, **options,
         )
-        revision = next((c for c in candidates if isinstance(c, reflection.Revision)), None)
-        if revision and previous_view and is_group:
+        revisions = [c for c in candidates if isinstance(c, reflection.Revision)]
+        if revisions and previous_view and is_group:
+            initial_sources = group_sources
             group_sources = await review_sources()
+            if source and source.id in initial_sources and source.id not in group_sources:
+                revisions = []
         # **第二次栅栏**：模型提炼是慢操作（可能几十秒）。前面那次检查之后
         # 用户完全可能已经点了删除——不在这里再确认一次，提炼结果就会在
         # 删除之后写回去，等于删除失败。这是"边删边写"最真实的窗口。
@@ -739,17 +773,32 @@ async def handle_memory_extract(payload: dict) -> None:
             )
             return
 
-        if revision and previous_view and source is not None and window is not None and review_reply_id:
+        if revisions and previous_view and source is not None and window is not None and review_reply_id:
             observed = await session.scalar(select(Message).where(
                 Message.id == review_reply_id, Message.turn_id == turn_id,
                 Message.window_id == window_id, Message.text == actor_text, usable_reply(),
             ).execution_options(populate_existing=True).with_for_update())
             if observed is not None:
-                await reflection.revise(
-                    session, subject_id=subject_id, window=window, source=source, reply=observed,
-                    previous=previous_view, note=revision.note, persona_id=review_persona,
-                    policy=await published_memory_policy(session), group_sources=group_sources,
-                )
+                await session.refresh(window, with_for_update=True)
+                policy = await published_memory_policy(session)
+                # Both proposals share a prompt. Check both parents before publishing either.
+                valid = True
+                for parent in (previous_view, group_view):
+                    if parent and parent != await reflection.current(
+                        session, window=window, subject_id=subject_id, policy=policy,
+                        group_sources=group_sources, persona_id=review_persona,
+                        group=parent.group, local=bool(poll_id),
+                    ):
+                        valid = False
+                for revision in revisions:
+                    before = group_view if revision.group else previous_view
+                    if valid and before:
+                        await reflection.revise(
+                            session, subject_id=subject_id, window=window, source=source, reply=observed,
+                            previous=before, note=revision.note, persona_id=review_persona,
+                            policy=policy, group_sources=group_sources, poll=bool(poll_id),
+                            other=previous_view if revision.group else group_view,
+                        )
 
         if dossier and dossier_digest and source is not None and window is not None:
             await organizer.record(
@@ -3546,6 +3595,20 @@ async def _reply_in_group_window(  # noqa: ANN001
             from ling.domains.attention.exchange import remember_poll_reply
 
             await remember_poll_reply(session, turn_id=turn.id, source_id=result.target_message_id)
+            # The turn already fenced the speaker's deletion generation. Do not mint a
+            # new generation for a reply delivered after that speaker requested erasure.
+            original = await session.scalar(select(OutboxEvent).where(
+                OutboxEvent.topic == "relationship.update", OutboxEvent.subject_id == subject_id,
+                OutboxEvent.payload["turn_id"].as_string() == turn.id,
+                OutboxEvent.payload["poll_target_message_id"].as_string() == result.target_message_id,
+            ))
+            if original:
+                session.add(OutboxEvent(
+                    id=new_id("obx"), topic="memory.extract", subject_id=subject_id,
+                    forget_generation=original.forget_generation,
+                    payload={**original.payload, "source_visibility": window.visibility,
+                             "read_confirmed_reply": True, "actor_text": ""},
+                ))
     return True, ""
 
 

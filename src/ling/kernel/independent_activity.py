@@ -282,10 +282,21 @@ async def consider(
             clues["可用能力"].append("阅读自己的作品")
             if local_workshop.writable(settings.data_dir, settings.actor_id):
                 clues["可用能力"].append("保存作品新版本")
+        from ling.kernel.relationship_reread import may_offer
+
+        can_read = router is not None and await may_offer(session, settings, now)
+    motive = MOTIVE
+    if can_read:
+        motive += "也可以选择 reread，独自重读一段相处，重新考虑自己的看法，不联系任何人。"
     choice = await _decision(
-        settings, router, MOTIVE, {"刚开始的时段": title, **clues},
+        settings, router, motive, {"刚开始的时段": title, **clues},
         profile="life.action", timeout=MOTIVE_TIMEOUT_SECONDS,
     )
+    if choice.get("action") == "reread" and can_read and router is not None:
+        from ling.kernel.relationship_reread import reconsider
+
+        await reconsider(settings, router, now=now)
+        return
     goal = choice.get("goal")
     if choice.get("action") == "rest":
         return

@@ -30,6 +30,8 @@ _JSON_WRITES = {
 }
 
 _BODYLESS_WRITES = {
+    ("DELETE", "/v1/relationship/reflections/{scope_id}"),
+    ("DELETE", "/v1/relationship/reflections/{scope_id}/sources/{message_id}"),
     ("DELETE", "/v1/settings/providers/{provider_id}/secret"),
     ("POST", "/v1/settings/providers/{provider_id}/probe"),
     ("DELETE", "/v1/settings/connectors/{scope}/instances/{instance_id}"),
@@ -49,6 +51,8 @@ _UPDATE_WRITES = {
 }
 
 _OWNER_READS = {
+    "/v1/relationship/reflections",
+    "/v1/relationship/reflections/{scope_id}",
     "/v1/health/model",
     "/v1/health/ops",
     "/v1/health/stats",
