@@ -202,3 +202,79 @@ async def test_recall_only_embeds_up_to_cap(logged_in: TestEnv, monkeypatch) -> 
     assert stub.batches, "没有触发补向量"
     embedded = sum(len(b) for b in stub.batches)
     assert embedded <= MAX_LAZY_EMBEDS, f"同步补了 {embedded} 条，超过上限"
+
+
+async def _both_pools(size: int, *, complete_prefix: int = 0):
+    from ling.infra.models import MemoryEpisode
+
+    async with session_scope() as session:
+        for i in range(size):
+            fields = dict(
+                subject_id="subj_embed_test", origin="user_statement", visibility="subject_private",
+            )
+            session.add(MemoryRow(id=f"mem_bf_{i}", text=f"苹果 {i}", kind="assertion", **fields))
+            session.add(MemoryEpisode(id=f"ep_bf_{i}", summary=f"梨 {i}", window_id="window", **fields))
+            if i < complete_prefix:
+                for mid in (f"mem_bf_{i}", f"ep_bf_{i}"):
+                    session.add(MemoryEmbeddingRow(memory_id=mid, model_id=MODEL_ID, vector=[1.0], dim=1))
+
+
+async def test_backfill_advances_beyond_both_windows_and_restarts_for_new_model(monkeypatch):
+    stub = _install_stub(monkeypatch)
+    await _both_pools(130, complete_prefix=128)
+    await handle_embedding_backfill({"batch": 2})
+    assert set(stub.batches[0]) == {"苹果 128", "梨 128"}
+    await handle_embedding_backfill({})
+    assert set(stub.batches[1]) == {"苹果 129", "梨 129"}
+    await handle_embedding_backfill({})
+    assert len(stub.batches) == 2
+    stub.model_id = "new-embedding"
+    await handle_embedding_backfill({"batch": 2})
+    assert set(stub.batches[-1]) == {"苹果 0", "梨 0"}
+
+
+async def test_backfill_filters_blank_text_before_limit_and_rechecks_after_embed(monkeypatch):
+    from sqlalchemy import update
+
+    stub = _install_stub(monkeypatch)
+    ids = await _seed_memories(12)
+    async with session_scope() as session:
+        await session.execute(update(MemoryRow).where(MemoryRow.id.in_(ids[:-2])).values(text=" \n\t"))
+    original = stub.embed
+
+    async def retract(texts):
+        async with session_scope() as session:
+            await session.execute(update(MemoryRow).where(MemoryRow.id == ids[-1]).values(retracted=True))
+        return await original(texts)
+
+    monkeypatch.setattr(stub, "embed", retract)
+    await handle_embedding_backfill({"batch": 2})
+    assert len(stub.batches) == 1 and len(stub.batches[0]) == 2
+    assert all(text.strip() for text in stub.batches[0])
+    async with session_scope() as session:
+        assert list(await session.scalars(select(MemoryEmbeddingRow.memory_id))) == [ids[-2]]
+
+
+async def test_online_recall_shares_one_budget_and_query_with_episodes(monkeypatch):
+    from ling.contracts.v1 import Visibility
+    from ling.domains.memory.service import MemoryService
+
+    await _both_pools(MAX_LAZY_EMBEDS + 2)
+    stub = _install_stub(monkeypatch)
+    query = "苹果和梨"
+    async with session_scope() as session:
+        service = MemoryService(session, embedder=stub)
+        result = await service.recall(
+            subject_id="subj_embed_test", query=query, visibility_allow={Visibility.subject_private},
+        )
+        assert result.hits
+        assert stub.batches.count([query]) == 1
+        filled = [text for batch in stub.batches if batch != [query] for text in batch]
+        assert len(filled) == MAX_LAZY_EMBEDS
+        assert {text.split()[0] for text in filled} == {"苹果", "梨"}
+        stub.batches.clear()
+        await service.recall(
+            subject_id="subj_embed_test", query=query, visibility_allow={Visibility.subject_private},
+            record_log=False,
+        )
+        assert stub.batches == [[query]]

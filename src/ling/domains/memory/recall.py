@@ -7,6 +7,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from itertools import zip_longest
 from typing import TYPE_CHECKING
 
 from sqlalchemy import ColumnElement, case, literal, or_, select
@@ -588,16 +589,19 @@ async def recall(
     procedures = await _procedure_matches(session, query, candidates, subjects)
     admitted: set[str] = set()
     scored: list[MemoryHit] = []
+    # Both pools already passed the audience and retention checks. This
+    # request has one query, one embedder and one shared lazy-fill allowance.
+    vectors = {}
+    if service._embedder and (candidates or episodes):
+        combined = [
+            row for pair in zip_longest(candidates, episodes) for row in pair if row is not None
+        ]
+        vectors = await service._vector_scores_for(
+            query, combined, cache_only=not record_log,
+            text_of=lambda row: row.text if isinstance(row, MemoryRow) else row.summary,
+        )
     for pool, is_episode, record_type in ((candidates, False, "memory"), (episodes, True, "experience")):
         linked = await _linked_ids(session, entity_ids, record_type, pool)
-        vectors = {}
-        if service._embedder and pool:
-            if not record_log:
-                vectors = await service._vector_scores_for(query, pool, cache_only=True)
-            elif is_episode:
-                vectors = await service._vector_scores_for(query, pool, text_of=lambda ep: ep.summary)
-            else:
-                vectors = await service._vector_scores(query, pool)
         scored.extend(_ranked_hits(
             pool, episodes=is_episode, query=query, topics=topics, explicit=explicit, entity_hits=linked,
             procedures=procedures, vectors=vectors, now=now, half_life=service.policy.recency_half_life_days,

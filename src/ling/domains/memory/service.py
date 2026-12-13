@@ -1371,33 +1371,6 @@ class MemoryService:
             if row.id in vectors
         }
 
-    async def _vector_scores(self, query: str, rows: list) -> dict[str, float]:
-        """候选集上的余弦相似度。
-
-        没有 pgvector，所以在候选集上现算。个人规模（千级）可接受；
-        上万条时应换 pgvector 或外部向量库——这是有意的降级。
-        失败一律返回空字典（检索退回字面路径），不让语义能力故障拖垮召回。
-        """
-        from ling.ports.embedding import EmbeddingError
-
-        if not rows:
-            return {}
-        try:
-            vectors = await self._ensure_embeddings(rows)
-            if not vectors:
-                return {}
-            query_vec = (await self._embedder.embed([query]))[0]  # type: ignore[union-attr]
-        except EmbeddingError:
-            return {}
-        except Exception:  # noqa: BLE001 - 语义路故障不能影响召回
-            return {}
-        scores: dict[str, float] = {}
-        for row in rows:
-            vec = vectors.get(row.id)
-            if vec:
-                scores[row.id] = _cosine(query_vec, vec)
-        return scores
-
     async def _ensure_embeddings_for(self, rows: list, *, text_of=None) -> None:  # noqa: ANN001
         """补齐缺失向量（不返回，便于行/情节共用）。"""
         from sqlalchemy import select as sa_select
@@ -1418,7 +1391,7 @@ class MemoryService:
                 )
             ).scalars()
         )
-        missing = [r for r in rows if r.id not in existing]
+        missing = [r for r in rows if r.id not in existing and get_text(r).strip()]
         if not missing:
             return
         # **必须有上限**：这里的每次调用都是一次外部 HTTP，
@@ -1454,42 +1427,6 @@ class MemoryService:
                 )
             ).scalars()
         }
-
-    async def _ensure_embeddings(self, rows: list) -> dict[str, list[float]]:
-        """补齐缺失的向量并返回本批全部向量。
-
-        懒补齐而不是写入时同步向量化：写入路径（worker）不该被外部 API
-        的可用性拖住。代价是首次检索多一次往返。
-        """
-        from sqlalchemy import select as sa_select
-
-        from ling.infra.models import MemoryEmbeddingRow
-        from ling.ports.embedding import EmbeddingError
-
-        model_id = getattr(self._embedder, "model_id", "")
-        ids = [r.id for r in rows]
-        existing = {
-            row.memory_id: list(row.vector)
-            for row in (
-                await self._session.execute(
-                    sa_select(MemoryEmbeddingRow).where(
-                        MemoryEmbeddingRow.memory_id.in_(ids),
-                        MemoryEmbeddingRow.model_id == model_id,
-                    )
-                )
-            ).scalars()
-        }
-        missing = [r for r in rows if r.id not in existing]
-        if missing:
-            try:
-                embedded = await self._embedder.embed([r.text for r in missing])  # type: ignore[union-attr]
-            except EmbeddingError:
-                # 补不齐就用已有的：部分语义路也好过完全没有
-                return existing
-            existing.update(await store_embeddings(
-                self._session, model_id=model_id, rows=missing, vectors=embedded,
-            ))
-        return existing
 
     async def _rerank_hits(self, query: str, hits: list) -> list:
         """对**最终候选（含情节）**统一精排，并用精排分数替换 RRF 分。

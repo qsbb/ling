@@ -2855,19 +2855,14 @@ async def handle_proactive_draft(payload: dict) -> None:
 
 @handler("embedding.backfill")
 async def handle_embedding_backfill(payload: dict) -> None:
-    """后台预计算向量，把「检索时同步补」的积压挪到看不见的地方。
+    """Pick a bounded batch of still-missing, readable vectors across both pools."""
+    from itertools import zip_longest
 
-    为什么需要：召回路径上的补向量是**一次外部 HTTP 调用一条**，
-    而它发生在用户等回复的时候。积压一多，一次召回就是几百次串行请求。
-    `_ensure_embeddings_for` 现在有 8 条上限兜底，但那是止血，不是治本——
-    治本是让积压根本不存在。
-
-    幂等：已存在的 `(memory_id, model_id)` 跳过；重复跑没有副作用。
-    """
-    from sqlalchemy import select
+    from sqlalchemy import func
 
     from ling.domains.memory.providers import build_embedding
     from ling.domains.memory.service import active_source, store_embeddings
+    from ling.infra.memory_privacy import open_purge_exists
     from ling.infra.models import MemoryEmbeddingRow, MemoryEpisode, MemoryRow
     from ling.ports.embedding import EmbeddingError
 
@@ -2881,53 +2876,44 @@ async def handle_embedding_backfill(payload: dict) -> None:
         logger.info("向量补算跳过：未配置 embedding 提供方（网页绑定或 LING_EMBEDDING_*）")
         return
     model_id = str(getattr(embedder, "model_id", "") or "")
-    batch = int(payload.get("batch") or 32)
+    batch = max(1, int(payload.get("batch") or 32))
 
-    done = 0
-    async with session_scope() as session:
-        existing_ids = set(
-            (await session.execute(
-                select(MemoryEmbeddingRow.memory_id).where(
-                    MemoryEmbeddingRow.model_id == model_id
-                )
-            )).scalars()
+    def missing(model, content):  # noqa: ANN001, ANN202
+        existing = select(MemoryEmbeddingRow.memory_id).where(
+            MemoryEmbeddingRow.memory_id == model.id, MemoryEmbeddingRow.model_id == model_id,
+        ).exists()
+        query = select(model).where(
+            ~existing, model.archived_at.is_(None), ~open_purge_exists(model.subject_id),
+            func.btrim(content, " \t\r\n\f\v\u3000") != "", active_source(model),
         )
-        # 断言用 text，情节用 summary——与召回侧保持一致，
-        # 否则补出来的向量和查询向量的语义空间对不上。
-        targets: list[tuple[MemoryRow | MemoryEpisode, str]] = [
-            (row, row.text or "")
-            for row in (
-                await session.execute(
-                    select(MemoryRow).where(
-                        MemoryRow.retracted.is_(False), MemoryRow.archived_at.is_(None),
-                        active_source(MemoryRow),
-                    ).order_by(MemoryRow.created_at).limit(batch * 4)
-                )
-            ).scalars()
-            if row.id not in existing_ids
-        ]
-        if len(targets) < batch:
-            targets += [
-                (row, row.summary or "")
-                for row in (
-                    await session.execute(
-                        select(MemoryEpisode).where(
-                            MemoryEpisode.archived_at.is_(None), active_source(MemoryEpisode),
-                        ).order_by(MemoryEpisode.created_at).limit(batch * 4)
-                    )
-                ).scalars()
-                if row.id not in existing_ids
-            ]
-        targets = [t for t in targets if t[1].strip()][:batch]
-        if not targets:
-            return
-        try:
-            vectors = await embedder.embed([text for _row, text in targets])
-        except EmbeddingError as exc:
-            logger.info("向量补算失败（可重试）: %s", exc)
-            return
+        if model is MemoryRow:
+            query = query.where(MemoryRow.retracted.is_(False))
+        return query.order_by(model.created_at, model.id).limit(batch)
+
+    async with session_scope() as session:
+        assertions = list(await session.scalars(missing(MemoryRow, MemoryRow.text)))
+        episodes = list(await session.scalars(missing(MemoryEpisode, MemoryEpisode.summary)))
+
+    # Keep the database connection available while waiting on the provider.
+    pools = [assertions, episodes]
+    if assertions and episodes and episodes[0].created_at < assertions[0].created_at:
+        pools.reverse()
+    targets = [
+        row for pair in zip_longest(*pools) for row in pair if row is not None
+    ][:batch]
+    if not targets:
+        return
+    try:
+        vectors = await embedder.embed([
+            row.text if isinstance(row, MemoryRow) else row.summary for row in targets
+        ])
+    except EmbeddingError:
+        logger.info("向量补算失败（可重试）")
+        return
+    # Recheck the original text, source, retention and purge state before writing.
+    async with session_scope() as session:
         done = len(await store_embeddings(
-            session, model_id=model_id, rows=[row for row, _text in targets], vectors=vectors,
+            session, model_id=model_id, rows=targets, vectors=vectors,
         ))
     if done:
         logger.info("向量补算：写入 %d 条", done)
