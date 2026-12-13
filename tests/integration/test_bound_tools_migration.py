@@ -26,8 +26,9 @@ async def test_legacy_unknown_not_granted_or_replayed_across_upgrade_downgrade()
             def migrate(connection):
                 scripts = _scripts()
                 head = scripts.get_current_head()
-                assert head == "0129_profile_usage"
-                assert scripts.get_revision(head).down_revision == "0128_merge_qq_persona"
+                assert head == "0130_console_operations"
+                assert scripts.get_revision(head).down_revision == "0129_profile_usage"
+                assert scripts.get_revision("0129_profile_usage").down_revision == "0128_merge_qq_persona"
                 assert set(scripts.get_revision("0128_merge_qq_persona").down_revision) == {
                     "0127_qq_bound_references", "0126_persona_profile",
                 }

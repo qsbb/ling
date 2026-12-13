@@ -9,7 +9,7 @@ import re
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import delete, or_, select, text
+from sqlalchemy import delete, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.infra.asr_jobs import AsrJob
@@ -20,6 +20,7 @@ from ling.infra.models import (
     DeliveryReceiptRow,
     IdempotencyKey,
     InboundDiagnostic,
+    Message,
     Operation,
     utcnow,
 )
@@ -438,6 +439,22 @@ async def recent_inbound(
     )
     if not rows:
         return dict(items=[], capacity=log_buffer_stats().capacity, history_limit=HISTORY_LIMIT)
+    # Only actual stored sources have identity. Never infer it from time or channel.
+    # Window over the bounded projection before applying the page/entry filter.
+    grouping = [Message.window_id, Message.sender_subject_id]
+    order = [Message.sequence, Message.id]
+    neighbours = select(
+        InboundDiagnostic.id,
+        func.lag(InboundDiagnostic.id).over(partition_by=grouping, order_by=order).label("prev"),
+        func.lead(InboundDiagnostic.id).over(partition_by=grouping, order_by=order).label("nxt"),
+    ).join(Message, Message.id == InboundDiagnostic.message_id).where(
+        Message.role == "user", Message.sender_subject_id.is_not(None),
+        Message.sender_subject_id != "", Message.retracted_at.is_(None),
+        Message.recovery_record_only.is_(False),
+    ).subquery()
+    pairs = {n.id: (n.prev, n.nxt) for n in await session.execute(
+        select(neighbours).where(neighbours.c.id.in_([r.id for r in rows]))
+    )}
     tickets = {
         t.id: t
         for t in (
@@ -617,6 +634,8 @@ async def recent_inbound(
                 id=row.id,
                 channel=row.channel,
                 is_group=row.is_group,
+                **(dict(previous_id=pairs[row.id][0], next_id=pairs[row.id][1])
+                   if row.id in pairs else {}),
                 current=_label(current),
                 history=[_label(p) for p in history],
             )

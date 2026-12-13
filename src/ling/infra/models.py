@@ -4225,3 +4225,23 @@ class OneBotRecoveryInput(Base):
     )
     mentions_actor: Mapped[bool | None] = mapped_column(Boolean)
     reason: Mapped[str | None] = mapped_column(String(40))
+
+
+class ConsoleEvent(Base):
+    __tablename__ = "console_events"
+
+    cursor: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    levelno: Mapped[int] = mapped_column(Integer)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSON)
+
+
+class ConsoleMaintenance(Base):
+    __tablename__ = "console_maintenance"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner: Mapped[str] = mapped_column(String(64))
+    target: Mapped[str] = mapped_column(String(64))
+    snapshot: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    status: Mapped[str] = mapped_column(String(16))
+    detail: Mapped[str] = mapped_column(Text)

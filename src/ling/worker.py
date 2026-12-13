@@ -7465,7 +7465,13 @@ async def run_forever(poll_seconds: float = 2.0) -> None:
 
         shadow_task = asyncio.create_task(run_phone_shadow(stop, settings, _MEMORY_ROUTER), name="phone-shadow")
 
+    from contextlib import AsyncExitStack
+
+    from ling.ops.event_archive import archive_events
+
+    archive = AsyncExitStack()
     try:
+        await archive.enter_async_context(archive_events("worker"))
         # 周期任务统一走注册表：加了一个 handler 就必须在 PERIODIC_JOBS
         # 里登记，否则 test_worker_dispatch 会红。这样"注册了但没人派发"
         # 在结构上就不可能——media.describe 和 self.timeline 就是这么白躺的。
@@ -7527,7 +7533,10 @@ async def run_forever(poll_seconds: float = 2.0) -> None:
             released = await release_outbox_leases()
             if released:
                 logger.info("已释放 outbox 租约 %d 条", released)
-        await dispose_engine()
+        try:
+            await archive.aclose()
+        finally:
+            await dispose_engine()
         logger.info("worker 已停止")
 
 
