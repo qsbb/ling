@@ -13,6 +13,8 @@ from ling.domains.conversation.service import ConversationService
 from ling.domains.identity.service import IdentityService
 from ling.infra.db import session_scope
 from ling.infra.models import DeferredReply, Message, Operation, Window
+from ling.kernel.autonomy import CHOICE_PROMPT
+from ling.kernel.self_recall import RECALL_PROMPT
 from ling.models.router import StreamOutcome
 from ling.ports.model import ModelChunk
 from tests.integration.conftest import TestEnv
@@ -52,16 +54,28 @@ async def test_onebot_deferred_reply_rechecks_current_input_and_real_receipt(
     generating = asyncio.Event()
     release = asyncio.Event()
 
-    async def stream(config, *, profile, **kwargs):
-        if profile != "dialogue.fast":
-            async for event in original_stream(config, profile=profile, **kwargs):
+    calls: list[tuple[str, str]] = []
+
+    async def stream(config, *, profile, messages, **kwargs):
+        if profile not in {"life.action", "dialogue.fast"}:
+            async for event in original_stream(config, profile=profile, messages=messages, **kwargs):
                 yield event
             return
-        if outcome == "preempted" and output == "当时的原问题已经想清楚了。":
-            generating.set()
-            await release.wait()
-        yield ModelChunk(delta=output), StreamOutcome()
-        yield ModelChunk(done=True), StreamOutcome(text=output)
+        system = messages[0].content or ""
+        if system == RECALL_PROMPT:
+            calls.append(("recall", profile))
+            answer = '{"action":"continue"}'
+        elif CHOICE_PROMPT in system:
+            calls.append(("choice", profile))
+            answer = '{"respond":true,"reason":"想接话","length":"normal"}'
+        else:
+            calls.append(("reply", profile))
+            if outcome == "preempted" and output == "当时的原问题已经想清楚了。":
+                generating.set()
+                await release.wait()
+            answer = output
+        yield ModelChunk(delta=answer), StreamOutcome()
+        yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome(text=answer, finish_reason="stop")
 
     resolved: list[tuple[str, str]] = []
 
@@ -94,6 +108,10 @@ async def test_onebot_deferred_reply_rechecks_current_input_and_real_receipt(
     queued = (await _post(logged_in, _event_body(message_id=902, message=text))).json()
     assert queued["accepted"] and queued["handled_as"] == "deferred" and not queued["delivered"], queued
     assert len(fake.sent) == before
+    assert calls == [
+        ("choice", "life.action"), ("reply", "dialogue.fast"),
+    ] * 3
+    calls.clear()
     async with session_scope() as session:
         job = await session.scalar(select(DeferredReply))
         assert job is not None and job.window_id == session_id
@@ -135,6 +153,8 @@ async def test_onebot_deferred_reply_rechecks_current_input_and_real_receipt(
         await worker.handle_deferred_reply_sweep({})
     await worker.handle_deferred_reply_sweep({})
 
+    # 续发没有新入站，只能生成正文，不能重做接话或自主撤回决策。
+    assert calls == ([("reply", "dialogue.fast")] if outcome in {"sent", "preempted", "ack_lost"} else [])
     external_calls = fake.sent[before:]
     expected = {
         "sent": ("delivered", None),

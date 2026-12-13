@@ -203,6 +203,7 @@ class _Result:
     decision = "replied"
     reason = ""
     batch_text = "在吗"
+    target_message_id: str | None = None
     speaker_subject_id = None
 
 

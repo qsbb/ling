@@ -9,6 +9,8 @@ from pathlib import Path
 import httpx
 import pytest
 
+from ling.kernel.autonomy import CHOICE_PROMPT
+from ling.kernel.private_interaction import PRIVATE_CHOICE_PROMPT
 from tests.simulation.week import replay
 
 pytestmark = pytest.mark.w0_web
@@ -19,6 +21,7 @@ async def test_replay_actual_boundaries_and_workshop(logged_in, monkeypatch, sep
     """A deterministic HTTP fixture proves the runner can observe a real work receipt."""
     trace = {"days": [], "requests": []}
 
+    chats = []
     choices = {"memory.extract": "remember"}
     if separate:
         choices.update({"life.plan": "calendar", "life.action": "workshop"})
@@ -48,7 +51,11 @@ async def test_replay_actual_boundaries_and_workshop(logged_in, monkeypatch, sep
         elif trace["stage"] == "reflection":
             text = "[]"
         else:
-            text = "我在听。"
+            assert trace["stage"] == "chat"
+            prompt = "\n".join(message["content"] for message in body["messages"])
+            choose = CHOICE_PROMPT in prompt
+            chats.append((body["model"], choose, PRIVATE_CHOICE_PROMPT in prompt))
+            text = '{"respond":true,"reason":"想接着聊","length":"normal"}' if choose else "我在听。"
         delta = ({"tool_calls": [{"index": 0, "type": "function", "id": "save1",
                                  "function": action}]} if action else {"content": text})
         data = {"model": body["model"], "choices": [
@@ -68,22 +75,31 @@ async def test_replay_actual_boundaries_and_workshop(logged_in, monkeypatch, sep
     stages = [req["stage"] for req in trace["requests"]]
     assert stages.count("plan") == stages.count("motive") == 1
     first, second = [i for i, stage in enumerate(stages) if stage == "step"]
-    assert first < stages.index("chat") < second
-    assert stages.count("chat") == 1 and day["chat"]["initial_decision"] == "pending"
+    chat_indexes = [i for i, stage in enumerate(stages) if stage == "chat"]
+    assert all(first < index < second for index in chat_indexes)
+    assert [trace["requests"][i]["model"] for i in chat_indexes] == (
+        ["workshop", "fixture"] if separate else ["fixture"]
+    )
+    if separate:
+        assert chats == [("workshop", True, False), ("fixture", False, False)]
+        assert day["chat"]["initial_decision"] == "reply"
+        assert day["chat"]["skip_code"] == "model_replied" and day["chat"]["reason"] == "想接着聊"
+    else:
+        assert chats == [("fixture", False, True)]
+        assert day["chat"]["initial_decision"] == "pending"
     assert "reflection" in stages
     assert day["chat"]["reply"] == "我在听。"
     expected = {
         "plan": "calendar" if separate else "remember",
         "motive": "workshop" if separate else "fixture",
         "step": "workshop" if separate else "fixture",
-        "chat": "fixture",
         "reflection": "remember",
     }
-    assert all(r["model"] == expected[r["stage"]] for r in trace["requests"])
+    assert all(r["model"] == expected[r["stage"]] for r in trace["requests"] if r["stage"] != "chat")
     usage = (await logged_in.client.get("/v1/settings/usage")).json()
     by_profile = {entry["profile"]: entry for entry in usage["profile_usage"]}
     assert {p: row["calls"] for p, row in by_profile.items()} == {
-        "life.plan": 1, "life.action": 3, "dialogue.fast": 1,
+        "life.plan": 1, "life.action": 4 if separate else 3, "dialogue.fast": 1,
         "memory.extract": stages.count("reflection"),
     }
     assert all(row["tokens"] > 0 and row["estimated"] for row in by_profile.values())

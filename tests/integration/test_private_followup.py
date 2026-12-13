@@ -11,12 +11,13 @@ from ling.domains.attention.tickets import claim_due
 from ling.infra.db import session_scope
 from ling.infra.models import AttentionTicketRow, Message, OutboxEvent, utcnow
 from ling.kernel.attention_tickets_runtime import process_due_tickets
+from ling.kernel.autonomy import CHOICE_PROMPT
 from ling.kernel.bridge import WindowSendGate
+from ling.kernel.self_recall import RECALL_PROMPT
 from ling.models.router import StreamOutcome
 from ling.ports.model import ModelChunk
 from tests.integration.conftest import TestEnv
 from tests.integration.test_attention_tickets import _rows, _say, _sends, _setup
-from tests.integration.test_reply_failure_diagnosis import _is_choice_call
 
 
 @pytest.mark.parametrize("when", ["generating", "after_receipt", "withdrawn"])
@@ -30,16 +31,23 @@ async def test_followup_during_private_reply(
     waiting, proceed = asyncio.Event(), asyncio.Event()
     after_receipt = when == "after_receipt"
     prompts: list[str] = []
+    calls: list[tuple[str, str]] = []
     original = env.app.state.router.stream
 
     async def stream(config, *, profile, messages, **kwargs):
-        if profile != "dialogue.fast":
+        if profile not in {"life.action", "dialogue.fast"}:
             async for chunk in original(config, profile=profile, messages=messages, **kwargs):
                 yield chunk
             return
-        if _is_choice_call(messages):
-            answer = json.dumps({"respond": True, "reason": "接着聊", "length": "short"})
+        system = messages[0].content or ""
+        if system == RECALL_PROMPT:
+            calls.append(("recall", profile))
+            answer = '{"action":"continue"}'
+        elif CHOICE_PROMPT in system:
+            calls.append(("choice", profile))
+            answer = json.dumps({"respond": True, "reason": "接着聊", "length": "brief"})
         else:
+            calls.append(("reply", profile))
             prompt = str([m.content for m in messages])
             prompts.append(prompt)
             if len(prompts) == 1 and not after_receipt:
@@ -47,7 +55,7 @@ async def test_followup_during_private_reply(
                 await asyncio.wait_for(proceed.wait(), 20)
             answer = fresh if second in prompt else (acknowledged + "\n" if after_receipt else "") + stale
         yield ModelChunk(delta=answer), StreamOutcome()
-        yield ModelChunk(done=True), StreamOutcome(text=answer)
+        yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome(text=answer, finish_reason="stop")
 
     async def pace(self, *, first: bool) -> float:
         if not first and after_receipt:
@@ -85,6 +93,11 @@ async def test_followup_during_private_reply(
 
     await flush()
     assert await flush() == []
+    # 决策异常会退回规则，故在模型调用之外核对实际职责。
+    assert [(step, profile) for step, profile in calls if step != "recall"] == [
+        ("choice", "life.action"), ("reply", "dialogue.fast"),
+    ] * len(prompts)
+    assert all(profile == "life.action" for step, profile in calls if step == "recall")
     sent = [str(call["body"]["message"]) for call in _sends(fake)]
     if when == "withdrawn":
         assert len(prompts) == 1 and len(sent) == 1 and stale in sent[0]
