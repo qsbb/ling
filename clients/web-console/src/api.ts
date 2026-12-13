@@ -142,6 +142,8 @@ import type {
   InboundTraceResponse,
   RecallProposal,
   RecallResult,
+  ReflectionScope,
+  RelationshipReflection,
   RelationshipPreference,
   RelationshipPreferences,
   SharePause,
@@ -1814,6 +1816,21 @@ export const api = {
 
   setMemoryPin(memoryId: string, pinned: boolean): Promise<{ memory_id: string; pinned: boolean }> {
     return request(`/v1/memory/${encodeURIComponent(memoryId)}/pin`, jsonInit('PUT', { pinned }));
+  },
+
+  reflectionScopes(signal: AbortSignal): Promise<{ scopes: ReflectionScope[] }> {
+    return request('/v1/relationship/reflections', { signal, cache: 'no-store' });
+  },
+  reflection(scopeId: string, signal: AbortSignal): Promise<RelationshipReflection> {
+    return request(`/v1/relationship/reflections/${encodeURIComponent(scopeId)}`, { signal, cache: 'no-store' });
+  },
+  clearReflection(scopeId: string, revision: string): Promise<{ ok: boolean }> {
+    return request(`/v1/relationship/reflections/${encodeURIComponent(scopeId)}?${new URLSearchParams({ revision })}`,
+      { method: 'DELETE' });
+  },
+  forgetReflectionSource(scopeId: string, messageId: string, revision: string): Promise<{ ok: boolean }> {
+    const path = `/v1/relationship/reflections/${encodeURIComponent(scopeId)}/sources/${encodeURIComponent(messageId)}`;
+    return request(`${path}?${new URLSearchParams({ revision })}`, { method: 'DELETE' });
   },
 
   relationshipPreferences(): Promise<RelationshipPreferences> {

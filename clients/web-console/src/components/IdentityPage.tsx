@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import { api } from '../api';
 import { explainError, type ExplainedError } from '../errors';
-import { navigate } from '../route';
+import { navigate, useLocationHref } from '../route';
 import type { SubjectRow, UserInfo } from '../types';
 import { AlertIcon, ArrowLeftIcon, RefreshIcon } from './Icons';
 import {
@@ -9,6 +9,8 @@ import {
   MergeConfirmDialog,
   type MergeParty,
 } from './relationships/MergeConfirmDialog';
+import { PageTabs, PageTabPanel } from './PageTabs';
+import { RelationshipViews } from './relationships/RelationshipViews';
 import { RenameDialog } from './relationships/RenameDialog';
 import { RosterPersonRow } from './relationships/RosterPersonRow';
 import { SubjectDossier } from './relationships/SubjectDossier';
@@ -23,9 +25,15 @@ import {
   type DossierTab,
   type RosterFilter,
 } from './relationships/helpers';
+import '../settings.css';
 import '../identity.css';
 
 export { SUBJECTS_PAGE_SIZE, mergeCandidates };
+
+const SECTIONS = [
+  { key: 'people', label: '人物名册', testid: 'relationships-people' },
+  { key: 'views', label: 'Ling 的看法', testid: 'relationships-views' },
+] as const;
 
 interface IdentityPageProps {
   onBack: () => void;
@@ -39,6 +47,9 @@ interface IdentityNotice {
 }
 
 export function IdentityPage({ onBack, viewer }: IdentityPageProps) {
+  const params = new URLSearchParams(useLocationHref().split('?')[1]);
+  const tab = viewer?.role === 'owner' && params.get('tab') === 'views' ? 'views' : 'people';
+  const [rosterVisited, setRosterVisited] = useState(tab === 'people');
   const initialDeepLink = useMemo(() => readInitialDeepLink(), []);
   const [subjects, setSubjects] = useState<SubjectRow[]>([]);
   const [loading, setLoading] = useState(true);
@@ -99,11 +110,16 @@ export function IdentityPage({ onBack, viewer }: IdentityPageProps) {
   }, []);
 
   useEffect(() => {
+    if (tab === 'people') setRosterVisited(true);
+  }, [tab]);
+
+  useEffect(() => {
+    if (!rosterVisited) return;
     void load(initialDeepLink.query, {
       preferredSubjectId: initialDeepLink.subjectId,
       fallbackSearchSubject: Boolean(initialDeepLink.subjectId),
     });
-  }, [initialDeepLink.query, initialDeepLink.subjectId, load]);
+  }, [initialDeepLink.query, initialDeepLink.subjectId, load, rosterVisited]);
 
   useEffect(() => {
     if (!returnTo) return;
@@ -290,24 +306,8 @@ export function IdentityPage({ onBack, viewer }: IdentityPageProps) {
   const nothingMatched = noneAtAll && appliedSearch !== '';
   const filteredOut = !loading && !error && subjects.length > 0 && visibleCount === 0;
 
-  return (
-    <section className="page identity-page">
-      <button type="button" className="back-link" onClick={onBack}>
-        <ArrowLeftIcon /> 返回聊天
-      </button>
-
-      <header className="identity-heading">
-        <div>
-          <h1 className="page__title">关系</h1>
-        </div>
-        {total > 0 ? (
-          <p className="identity-heading__count" data-testid="subjects-count">
-            {appliedSearch ? `匹配 ${total} 人` : `${total} 人`}
-            {subjects.length < total ? ` · 已加载 ${subjects.length}` : ''}
-          </p>
-        ) : null}
-      </header>
-
+  const roster = (
+    <>
       {error ? (
         <div className="banner banner--error" role="alert">
           <AlertIcon />
@@ -561,6 +561,47 @@ export function IdentityPage({ onBack, viewer }: IdentityPageProps) {
           />
         </MergeConfirmDialog>
       ) : null}
+    </>
+  );
+
+  return (
+    <section className="page identity-page">
+      <button type="button" className="back-link" onClick={onBack}>
+        <ArrowLeftIcon /> 返回聊天
+      </button>
+
+      <header className="identity-heading">
+        <div>
+          <h1 className="page__title">关系</h1>
+        </div>
+        {tab === 'people' && total > 0 ? (
+          <p className="identity-heading__count" data-testid="subjects-count">
+            {appliedSearch ? `匹配 ${total} 人` : `${total} 人`}
+            {subjects.length < total ? ` · 已加载 ${subjects.length}` : ''}
+          </p>
+        ) : null}
+      </header>
+
+      {viewer?.role === 'owner' && (
+        <PageTabs label="关系分区" tabs={SECTIONS} current={tab} onSelect={(next) => {
+          if (next === tab) return;
+          if (next === 'views') params.set('tab', 'views');
+          else params.delete('tab');
+          navigate(`/relationships${params.size ? `?${params}` : ''}`);
+        }} />
+      )}
+      {viewer?.role === 'owner' && (
+        <PageTabPanel tab="views" current={tab}>
+          <RelationshipViews key={viewer.subject_id} />
+        </PageTabPanel>
+      )}
+
+      {/* 保留名册里尚未保存的本人档案，离开看法页则卸载私密证据。 */}
+      <div className="identity-people" hidden={tab !== 'people'} id="domain-panel-people"
+        role={viewer?.role === 'owner' ? 'tabpanel' : undefined}
+        aria-labelledby={viewer?.role === 'owner' ? 'domain-tab-people' : undefined}>
+        {roster}
+      </div>
     </section>
   );
 }

@@ -1743,6 +1743,43 @@ export interface SharePause {
   until: string | null;
 }
 
+export interface ReflectionScope {
+  scope_id: string;
+  subject_id: string | null;
+  subject_name: string;
+  kind: 'person' | 'group';
+  window_id: string;
+  window_title: string;
+  channel: string;
+}
+
+export interface ReflectionNode {
+  name: string;
+  text: string;
+  children: ReflectionNode[];
+}
+
+export interface ReflectionRevision {
+  revision: string;
+  created_at: string;
+  reason: 'exchange' | 'reread' | 'clear';
+  nodes: ReflectionNode[];
+  evidence: Array<{
+    message_id: string;
+    window_id: string;
+    speaker: string;
+    text: string;
+    can_forget: boolean;
+  }>;
+}
+
+export interface RelationshipReflection {
+  scope_id: string;
+  current: ReflectionRevision | null;
+  history: ReflectionRevision[];
+  can_clear: boolean;
+}
+
 export interface RelationshipPreference {
   id: string;
   kind: 'boundary' | 'expression';

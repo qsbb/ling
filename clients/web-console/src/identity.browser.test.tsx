@@ -24,12 +24,15 @@
  * `life-timeline.browser.test.tsx` 同一套做法。没有 playwright 浏览器时这一组
  * 标成 skipped 而不是静默 passed。
  */
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { chromium, type Browser, type BrowserContext, type Page } from 'playwright';
 import { createServer, type ViteDevServer } from 'vite';
 import react from '@vitejs/plugin-react';
+import type { ReflectionScope, RelationshipReflection } from './types';
 
+const { version }: { version: string } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 /** 与后端 `SUBJECTS_LIMIT_DEFAULT` 一致。 */
 const PAGE_SIZE = 50;
@@ -226,7 +229,7 @@ async function openRelations(
         }),
       );
     }
-    if (pathname === '/v1/version') return route.fulfill(json({ current: '0.0.3' }));
+    if (pathname === '/v1/version') return route.fulfill(json({ current: version }));
     if (pathname === '/v1/persona') return route.fulfill(json({ name: '灵', display_name: '灵' }));
     if (pathname === '/v1/sessions') return route.fulfill(json({ sessions: [] }));
 
@@ -1185,3 +1188,233 @@ it('opts in separately, shows Ling’s organized fields, and clears them after r
   ]);
   expect(await page.getByLabel('生日', { exact: true }).inputValue()).toBe('02-29');
 }, TEST_TIMEOUT);
+
+/* ------------------------------------------------------------ 主观看法 */
+const REFLECTIONS = '/v1/relationship/reflections';
+const viewScopes: ReflectionScope[] = [
+  { scope_id: 'web', subject_id: USER.subject_id, subject_name: '小麦', kind: 'person',
+    window_id: 'desk', window_title: '在书房聊天', channel: 'web' },
+  { scope_id: 'bot', subject_id: USER.subject_id, subject_name: '小麦', kind: 'person',
+    window_id: 'mobile', window_title: '外出时', channel: 'onebot' },
+  { scope_id: 'club', subject_id: null, subject_name: '小麦', kind: 'group',
+    window_id: 'reading', window_title: '读书会', channel: 'onebot' },
+];
+
+function viewData(): RelationshipReflection {
+  const quote = { message_id: 'day1', window_id: 'desk', speaker: '小麦',
+    text: '读到好玩的段落，我就会抄到本子上。', can_forget: true };
+  return {
+    scope_id: 'web', can_clear: true,
+    current: {
+      revision: 'r2', created_at: '2026-12-12T10:12:00Z', reason: 'exchange',
+      nodes: [{ name: '分享的方式', text: '他喜欢留下一段喜欢的文字。', children: [
+        { name: '读书时', text: '碰到有趣的句子，他会先抄下来，慢慢再和我聊。', children: [] },
+      ] }],
+      evidence: [
+        quote,
+        { ...quote, message_id: 'reply', speaker: 'Ling', text: '等你下次翻到那一页。', can_forget: false },
+        { ...quote, message_id: 'other', window_id: 'mobile', text: '另一个窗口的内容' },
+      ],
+    },
+    history: [{ revision: 'r1', created_at: '2026-12-10T12:30:00Z', reason: 'reread',
+      nodes: [{ name: '初印象', text: '他可能只是随手记两句。', children: [] }],
+      evidence: [{ ...quote, message_id: 'earlier', text: '我的摘录本快写完了。' }] }],
+  };
+}
+
+async function mockViews(page: Page) {
+  const state = {
+    web: viewData(), scopes: viewScopes,
+    writes: [] as string[], reads: [] as string[], writeStatus: 200, readStatus: 200,
+  };
+  await page.route('**/v1/relationship/reflections**', async (route) => {
+    const url = new URL(route.request().url());
+    if (route.request().method() !== 'GET') {
+      state.writes.push(`${route.request().method()} ${url.pathname}${url.search}`);
+      if (state.writeStatus !== 200) return route.fulfill(json({ error: { code: 'conflict' } }, state.writeStatus));
+      if (url.pathname.endsWith('/sources/earlier')) state.web.history = [];
+      if (url.pathname.endsWith('/web')) state.scopes = state.scopes.filter((item) => item.scope_id !== 'web');
+      return route.fulfill(json({ ok: true }));
+    }
+    state.reads.push(url.pathname);
+    if (url.pathname === REFLECTIONS) return route.fulfill(json({ scopes: state.scopes }));
+    if (state.readStatus !== 200) return route.fulfill(json({ error: { code: 'forbidden' } }, state.readStatus));
+    if (url.pathname === REFLECTIONS + '/web') return route.fulfill(json(state.web));
+    const scope = viewScopes.find((item) => url.pathname === REFLECTIONS + '/' + item.scope_id);
+    if (!scope) return route.fulfill(json({}, 404));
+    const club = scope.kind === 'group';
+    return route.fulfill(json({
+      scope_id: scope.scope_id, can_clear: false, history: [],
+      current: {
+        revision: 'r2', created_at: '2026-12-12T09:40:00Z', reason: 'exchange',
+        nodes: [{ name: club ? '讨论习惯' : '散步时', text: club ? '大家先聊喜欢的句子。' : '他很少边走边看书。', children: [] }],
+        evidence: club ? [{ message_id: 'notice', window_id: scope.window_id, speaker: '主持人',
+          text: '我们先分享摘录吧。', can_forget: false }] : [],
+      },
+    }));
+  });
+  return state;
+}
+
+function pendingView() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+describe('关系页 · Ling 的看法', () => {
+  beforeEach(() => resetStore(SUBJECTS.slice(0, 1)));
+
+  for (const width of [1440, 375]) {
+    it(`${width} 同名人群分开、按会话和修订查看层级与原话`, async (ctx) => {
+      if (skip(ctx)) return;
+      const { page } = await openRelations({ width, height: width === 375 ? 812 : 900 });
+      const state = await mockViews(page);
+      await page.getByRole('tab', { name: 'Ling 的看法' }).click();
+      const panel = page.getByRole('tabpanel', { name: 'Ling 的看法' });
+      await panel.getByText('分享的方式').waitFor();
+      expect(new URL(page.url()).searchParams.get('tab')).toBe('views');
+      expect([...new Set(state.reads)]).toEqual([REFLECTIONS, REFLECTIONS + '/web']);
+      expect(await panel.locator('li li').innerText()).toContain('读书时');
+      expect(await panel.locator('article input, article textarea, [contenteditable=true]').count()).toBe(0);
+      if (process.env.LING_RELATIONSHIP_SHOT_DIR) {
+        await page.screenshot({ path: `${process.env.LING_RELATIONSHIP_SHOT_DIR}/p2-views-summary-${width}.png` });
+      }
+      await panel.getByText('查看依据 · 2 条').click();
+      await panel.getByText('读到好玩的段落，我就会抄到本子上。').waitFor();
+      expect(await panel.getByText('另一个窗口的内容').count()).toBe(0);
+      expect(await panel.getByRole('link', { name: '前往原话' }).first().getAttribute('href')).toBe('/chat/desk?message=day1');
+      expect(await panel.getByRole('button', { name: '遗忘这轮对话' }).count()).toBe(1);
+      await assertNoHorizontalOverflow(page, `${width} 看法与原话`);
+      if (process.env.LING_RELATIONSHIP_SHOT_DIR) {
+        await page.screenshot({ path: `${process.env.LING_RELATIONSHIP_SHOT_DIR}/p2-views-${width}.png`, fullPage: true });
+      }
+      await panel.getByLabel('切换修订版本').selectOption('r1');
+      await panel.getByText('初印象').waitFor();
+      expect(await panel.getByText('分享的方式').count()).toBe(0);
+      expect(await panel.getByText('清空当前看法').count()).toBe(0);
+      await panel.getByLabel('选择来源会话').selectOption('bot');
+      await panel.getByText('他很少边走边看书。').waitFor();
+      await panel.getByText('目前没有可查看的依据。').waitFor();
+      expect(await panel.getByText('初印象').count()).toBe(0);
+      await panel.getByRole('button', { name: /小麦.*群聊/ }).click();
+      await panel.getByText('大家先聊喜欢的句子。').waitFor();
+      await panel.getByText('查看依据 · 1 条').click();
+      expect(await panel.getByRole('link', { name: '前往原话' }).getAttribute('href')).toBe('/s/reading?message=notice');
+      expect(await panel.getByText(/遗忘这轮对话|清空当前看法/).count()).toBe(0);
+      await panel.getByRole('searchbox').fill('外出时');
+      await panel.getByText('散步时').waitFor();
+      await page.getByRole('tab', { name: '人物名册' }).click();
+      expect(await page.getByText('散步时').count()).toBe(0);
+      await page.getByTestId('subject-card').first().waitFor();
+    }, TEST_TIMEOUT);
+  }
+
+  it('先确认，再按来源所属修订遗忘或清空当前看法，重新读取结果', async (ctx) => {
+    if (skip(ctx)) return;
+    const { page } = await openRelations({ width: 375, height: 812 });
+    const state = await mockViews(page);
+    await page.getByTestId('relationships-views').click();
+    await page.getByLabel('切换修订版本').selectOption('r1');
+    await page.getByText('查看依据 · 1 条').click();
+    await page.getByText('遗忘这轮对话').click();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByText('遗忘这轮对话及其衍生记忆？').waitFor();
+    expect(await dialog.innerText()).toContain('我的摘录本快写完了。');
+    await dialog.getByText('取消').click();
+    expect(state.writes).toEqual([]);
+    await page.getByText('遗忘这轮对话').click();
+    await dialog.getByText('确认遗忘').click();
+    await page.getByText('已遗忘这轮对话及其衍生记忆。').waitFor();
+    await page.getByText('分享的方式').waitFor();
+    expect(state.writes).toEqual([`DELETE ${REFLECTIONS}/web/sources/earlier?revision=r1`]);
+    expect(await page.getByLabel('切换修订版本').count()).toBe(0);
+    expect(await page.getByText('我的摘录本快写完了。').count()).toBe(0);
+    await page.getByText('清空当前看法').click();
+    expect(await dialog.innerText()).toContain('聊天记录会保留');
+    await assertNoHorizontalOverflow(page, '375 清空确认');
+    await dialog.getByText('确认清空').click();
+    await page.getByText('已清空所选会话的看法。').waitFor();
+    await page.getByText('请选择要查看的人物或群聊。').waitFor();
+    expect(state.writes[1]).toBe(`DELETE ${REFLECTIONS}/web?revision=r2`);
+    expect(state.reads.filter((path, i) => path !== state.reads[i - 1])).toEqual(
+      [REFLECTIONS, REFLECTIONS + '/web', REFLECTIONS, REFLECTIONS + '/web', REFLECTIONS],
+    );
+    expect(await page.getByText('分享的方式').count()).toBe(0);
+  }, TEST_TIMEOUT);
+
+  it('写入冲突和重新读取失败均不回显旧证据，范围不符时拒绝显示', async (ctx) => {
+    if (skip(ctx)) return;
+    const { page } = await openRelations({ width: 1000, height: 800 });
+    const state = await mockViews(page);
+    state.writeStatus = 409;
+    await page.getByTestId('relationships-views').click();
+    await page.getByText('查看依据 · 2 条').click();
+    await page.getByText('清空当前看法').click();
+    await page.getByRole('dialog').getByText('确认清空').click();
+    await page.getByText('看法已更新，请重新读取后再操作。').waitFor();
+    expect(await page.getByText(/读到好玩的段落|已清空所选会话/).count()).toBe(0);
+    state.readStatus = 403;
+    await page.getByRole('button', { name: '重新读取' }).click();
+    await page.getByText('这份看法已不可用，或当前账号无权查看。').waitFor();
+    state.readStatus = 200;
+    state.web.scope_id = 'mismatch';
+    await page.getByRole('button', { name: '重新读取' }).click();
+    await page.getByText('未能确认最新状态，请重新读取。').waitFor();
+    expect(await page.getByText('分享的方式').count()).toBe(0);
+    state.web.scope_id = 'web';
+    await page.getByRole('button', { name: '重新读取' }).click();
+    await page.getByText('分享的方式').waitFor();
+    expect(state.writes).toEqual([`DELETE ${REFLECTIONS}/web?revision=r2`]);
+  }, TEST_TIMEOUT);
+
+  it('切换后迟到的请求不覆盖新窗口', async (ctx) => {
+    if (skip(ctx)) return;
+    const { page } = await openRelations({ width: 1000, height: 800 });
+    const state = await mockViews(page);
+    const late = pendingView();
+    const started = pendingView();
+    const released = pendingView();
+    await page.route('**/v1/relationship/reflections/web', async (route) => {
+      started.resolve();
+      await late.promise;
+      await route.fulfill(json(state.web));
+      released.resolve();
+    });
+    await page.getByTestId('relationships-views').click();
+    await started.promise;
+    await page.getByRole('button', { name: /小麦.*群聊/ }).click();
+    await page.getByText('讨论习惯').waitFor();
+    late.resolve();
+    await released.promise;
+    await page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+    expect(await page.getByText('讨论习惯').isVisible()).toBe(true);
+    expect(await page.getByText('分享的方式').count()).toBe(0);
+  }, TEST_TIMEOUT);
+
+  it('普通成员深链没有查看入口也不拉取目录，主人同址可见空态并刷新', async (ctx) => {
+    if (skip(ctx)) return;
+    const { page } = await openRelations({ width: 1000, height: 800 });
+    const state = await mockViews(page);
+    const auth = '**/v1/auth/me';
+    await page.route(auth, (route) => route.fulfill(json({
+      user: { ...USER, role: 'member' }, schema_version: 'v1', config_revision: 1, test_mode: false, csrf_token: 'csrf',
+    })));
+    await page.goto(`${baseUrl}/relationships?tab=views`);
+    await page.getByTestId('subject-card').first().waitFor();
+    expect(await page.getByTestId('relationships-views').count()).toBe(0);
+    expect(state.reads).toEqual([]);
+    await page.unroute(auth);
+    state.scopes = [];
+    await page.reload();
+    await page.getByText('暂无可查看的对象。').waitFor();
+    expect(state.reads).toContain(REFLECTIONS);
+    state.scopes = viewScopes;
+    state.web.current = null;
+    await page.getByRole('complementary', { name: '看法对象' }).getByText('刷新').click();
+    await page.getByText('这个会话目前没有可读的看法。').waitFor();
+    expect(await page.getByText('初印象').count()).toBe(0);
+    await page.getByLabel('切换修订版本').selectOption('r1');
+    await page.getByText('初印象').waitFor();
+  }, TEST_TIMEOUT);
+});
