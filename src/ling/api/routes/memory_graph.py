@@ -12,6 +12,7 @@ from ling.api.errors import LingError
 from ling.api.guards import OwnerWrite
 from ling.contracts.v1 import ErrorCode
 from ling.domains.memory.graph import (
+    GraphPart,
     build_memory_graph,
     read_event,
     read_graph,
@@ -49,8 +50,13 @@ async def graph(
     to_at: datetime | None = Query(default=None),
     limit: int = Query(default=100, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
+    part: GraphPart | None = Query(default=None),
 ) -> dict:
     """Return period themes and independent event nodes for the star map.
+
+    Omit part for the full response. With part=events, page and exact total
+    omit all clustering fields. With part=themes, return the complete set
+    for the requested date range independently of event pagination.
 
     The response intentionally keeps sources one level deeper. The event and
     theme detail routes re-check the source visibility at read time, so a source
@@ -64,6 +70,7 @@ async def graph(
         to_at=to_at,
         limit=limit,
         offset=offset,
+        part=part,
     )
 
 

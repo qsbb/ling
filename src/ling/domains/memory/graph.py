@@ -16,7 +16,7 @@ from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 from sqlalchemy import and_, delete, func, or_, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -36,6 +36,7 @@ from ling.infra.models import (
     utcnow,
 )
 
+GraphPart = Literal["events", "themes"]
 GRAPH_VERSION = "memory-graph-v1"
 MAX_BUILD_SOURCES = 10_000
 MAX_TOPIC_EVENTS = 500
@@ -587,29 +588,10 @@ async def read_event(
 ) -> dict[str, Any] | None:
     if await has_open_purge(session, subject_id=subject_id):
         return None
-    event = await session.scalar(select(MemoryGraphEventRow).where(
-        MemoryGraphEventRow.id == event_id,
-        MemoryGraphEventRow.subject_id == subject_id,
-        MemoryGraphEventRow.state == "active",
-    ))
-    if event is None:
-        return None
-    links = list(await session.scalars(select(MemoryGraphEventSourceRow).where(
-        MemoryGraphEventSourceRow.event_id == event.id,
-    ).order_by(MemoryGraphEventSourceRow.position, MemoryGraphEventSourceRow.source_id)))
-    records = await _active_source_map(
-        session, subject_id=subject_id, links=links, now=utcnow()
+    events, _ = await _load_events(
+        session, subject_id=subject_id, event_ids=[event_id], moment=utcnow(), with_sources=True,
     )
-    active_sources = [
-        records[(link.source_kind, link.source_id)]
-        for link in links if (link.source_kind, link.source_id) in records
-    ]
-    if not active_sources:
-        return None
-    sources = [_source_payload(row) for row in active_sources]
-    return _event_payload(event, source_records=active_sources) | {
-        "sources": sources,
-    }
+    return events[0] if events else None
 
 
 def _event_payload(
@@ -636,6 +618,43 @@ def _event_payload(
         "source_count": len(source_records),
         "source_ids": [source.id for source in sources],
     }
+
+
+async def _load_events(
+    session: AsyncSession, *, subject_id: str, event_ids: Sequence[str],
+    moment: datetime, with_sources: bool = False,
+) -> tuple[list[dict[str, Any]], datetime | None]:
+    """Batch live sources, preserving page or theme member order. Caller checks purge."""
+    if not event_ids:
+        return [], None
+    rows = await session.scalars(select(MemoryGraphEventRow).where(
+        MemoryGraphEventRow.id.in_(event_ids),
+        MemoryGraphEventRow.subject_id == subject_id,
+        MemoryGraphEventRow.state == "active",
+    ))
+    by_id = {row.id: row for row in rows}
+    if not by_id:
+        return [], None
+    link = MemoryGraphEventSourceRow
+    links = list(await session.scalars(select(link).where(
+        link.event_id.in_(by_id.keys()),
+    ).order_by(link.position, link.source_id)))
+    records = await _active_source_map(session, subject_id=subject_id, links=links, now=moment)
+    by_event: dict[str, list[MemoryRow | MemoryEpisode]] = defaultdict(list)
+    for source in links:
+        record = records.get((source.source_kind, source.source_id))
+        if record is not None:
+            by_event[source.event_id].append(record)
+
+    events = []
+    for event_id in event_ids:
+        sources = by_event.get(event_id)
+        if sources:
+            payload = _event_payload(by_id[event_id], source_records=sources)
+            if with_sources:
+                payload["sources"] = [_source_payload(row) for row in sources]
+            events.append(payload)
+    return events, max(row.updated_at for row in by_id.values())
 
 
 async def _read_graph_page(
@@ -731,13 +750,10 @@ async def read_graph(
     to_at: datetime | None = None,
     limit: int = 100,
     offset: int = 0,
+    part: GraphPart | None = None,
 ) -> dict[str, Any]:
-    if await has_open_purge(session, subject_id=subject_id):
-        return {
-            "graph_version": GRAPH_VERSION, "generated_at": None, "events": [], "themes": [],
-            "unclustered_event_ids": [], "total_events": 0, "total_themes": 0,
-            "limit": limit, "offset": offset, "has_more": False, "state": "purging",
-        }
+    purging = await has_open_purge(session, subject_id=subject_id)
+    state = "purging" if purging else "ready"
     from_at = _aware(from_at) if from_at else None
     to_at = _aware(to_at) if to_at else None
     moment = utcnow()
@@ -749,71 +765,48 @@ async def read_graph(
     if to_at is not None:
         event_scope.append(MemoryGraphEventRow.occurred_start < to_at)
         theme_scope.append(MemoryGraphThemeRow.period_start < to_at)
-    total, page_ids = await _read_graph_page(
-        session, subject_id=subject_id, moment=moment, event_scope=event_scope, limit=limit, offset=offset,
-    )
-    if not total:
-        return {
-            "graph_version": GRAPH_VERSION,
-            "generated_at": None,
-            "events": [],
-            "themes": [],
-            "unclustered_event_ids": [],
-            "total_events": 0,
-            "total_themes": 0,
-            "limit": limit,
-            "offset": offset,
-            "has_more": False,
-            "state": "ready",
-        }
 
-    rows_by_id: dict[str, MemoryGraphEventRow] = {}
-    all_source_links: list[MemoryGraphEventSourceRow] = []
-    if page_ids:
-        fetched_rows = list(await session.scalars(select(MemoryGraphEventRow).where(
-            MemoryGraphEventRow.id.in_(page_ids),
-            MemoryGraphEventRow.subject_id == subject_id,
-            MemoryGraphEventRow.state == "active",
-        )))
-        rows_by_id = {row.id: row for row in fetched_rows}
-        all_source_links = list(await session.scalars(select(MemoryGraphEventSourceRow).where(
-            MemoryGraphEventSourceRow.event_id.in_(page_ids),
-        ).order_by(MemoryGraphEventSourceRow.position, MemoryGraphEventSourceRow.source_id)))
-
-    records = await _active_source_map(
-        session, subject_id=subject_id, links=all_source_links, now=moment
-    )
-    by_event: dict[str, list[MemoryGraphEventSourceRow]] = defaultdict(list)
-    for link in all_source_links:
-        if (link.source_kind, link.source_id) in records:
-            by_event[link.event_id].append(link)
-
-    rows = [rows_by_id[event_id] for event_id in page_ids if event_id in rows_by_id]
+    total = 0
     events: list[dict[str, Any]] = []
-    for row in rows:
-        event_links = by_event.get(row.id, [])
-        if not event_links:
-            continue
-        current_sources = [records[(link.source_kind, link.source_id)] for link in event_links]
-        events.append(_event_payload(row, source_records=current_sources))
+    generated = None
+    if not purging and part != "themes":
+        total, page_ids = await _read_graph_page(
+            session, subject_id=subject_id, moment=moment, event_scope=event_scope, limit=limit, offset=offset,
+        )
+        events, generated = await _load_events(
+            session, subject_id=subject_id, event_ids=page_ids, moment=moment,
+        )
 
-    theme_payload = await _graph_themes(
-        session, subject_id=subject_id, moment=moment, event_scope=event_scope, theme_scope=theme_scope,
-    )
-    themed_ids = {event_id for theme in theme_payload for event_id in theme["event_ids"]}
-    generated = max((row.updated_at for row in rows), default=None)
-    return {
+    # A theme-only request has no page. Its members must be re-authorized for
+    # this request, even if a previous event page is already on screen.
+    themes: list[dict[str, Any]] = []
+    if not purging and (part == "themes" or (part is None and total > 0)):
+        themes = await _graph_themes(
+            session, subject_id=subject_id, moment=moment, event_scope=event_scope, theme_scope=theme_scope,
+        )
+    if part == "themes":
+        return {"part": part, "state": state, "themes": themes, "total_themes": len(themes)}
+
+    page: dict[str, Any] = {
         "graph_version": GRAPH_VERSION,
         "generated_at": _aware(generated).isoformat() if generated else None,
         "events": events,
-        "themes": theme_payload,
-        "unclustered_event_ids": [event["id"] for event in events if event["id"] not in themed_ids],
         "total_events": total,
-        "total_themes": len(theme_payload),
         "limit": limit,
         "offset": offset,
         "has_more": total > offset + limit,
-        "state": "ready",
+        "state": state,
+    }
+    if part == "events":
+        # Unknown clustering is distinct from a page with no theme members.
+        return {"part": part, **page}
+
+    themed_ids = {event_id for theme in themes for event_id in theme["event_ids"]}
+    return {
+        **page,
+        "themes": themes,
+        "total_themes": len(themes),
+        "unclustered_event_ids": [event["id"] for event in events if event["id"] not in themed_ids],
     }
 
 
@@ -832,14 +825,12 @@ async def read_theme(
     ))
     if theme is None:
         return None
-    members = list(await session.scalars(select(MemoryGraphThemeMemberRow).where(
+    member_ids = list(await session.scalars(select(MemoryGraphThemeMemberRow.event_id).where(
         MemoryGraphThemeMemberRow.theme_id == theme.id,
     ).order_by(MemoryGraphThemeMemberRow.position, MemoryGraphThemeMemberRow.event_id)))
-    events: list[dict[str, Any]] = []
-    for member in members:
-        event = await read_event(session, subject_id=subject_id, event_id=member.event_id)
-        if event is not None:
-            events.append(event)
+    events, _ = await _load_events(
+        session, subject_id=subject_id, event_ids=member_ids, moment=utcnow(), with_sources=True,
+    )
     if len(events) < 2:
         return None
     terms = _topic_terms([event["summary"] for event in events])

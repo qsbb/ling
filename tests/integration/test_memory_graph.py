@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from sqlalchemy import event as sql_event
 from sqlalchemy import select, update
 
 from ling.domains.conversation.service import ConversationService
@@ -262,6 +263,102 @@ async def test_graph_api_rebuild_and_read(logged_in: TestEnv) -> None:
     assert detail.json()["sources"]
 
 
+async def test_split_graph_skips_unrequested_work_and_preserves_global_themes(logged_in: TestEnv) -> None:
+    await _seed_sources(logged_in.subject_id)
+    async with session_scope() as session:
+        await build_memory_graph(session, subject_id=logged_in.subject_id)
+        engine = (await session.connection()).engine.sync_engine
+
+    queries: list[str] = []
+
+    def capture(conn, cursor, statement, parameters, context, many):
+        if "memory_graph_" in statement:
+            queries.append(statement)
+
+    async def fetch(**params):
+        response = await logged_in.client.get("/v1/memory/graph", params=params)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    sql_event.listen(engine, "before_cursor_execute", capture)
+    try:
+        full = await fetch(limit=1)
+        assert "part" not in full and full["total_events"] == 3 and full["has_more"]
+        assert full["total_themes"] == 1
+        assert full["events"][0]["id"] not in full["themes"][0]["event_ids"]
+        # The two sets together must account for all the original graph reads.
+        all_reads = list(queries)
+        queries.clear()
+        page = await fetch(limit=1, part="events")
+        page_reads = list(queries)
+        queries.clear()
+        themes = await fetch(part="themes", limit=1, offset=99)
+        theme_reads = list(queries)
+        assert page_reads and theme_reads and page_reads + theme_reads == all_reads
+        assert all("memory_graph_theme" not in q for q in page_reads)
+        assert all("memory_graph_theme" in q for q in theme_reads)
+        assert page == {
+            "part": "events",
+            **{k: v for k, v in full.items() if k not in {"themes", "total_themes", "unclustered_event_ids"}},
+        }
+        assert themes == {"part": "themes", "state": "ready", "themes": full["themes"], "total_themes": 1}
+
+        # No query per member. Both independent members and the shared event's
+        # two live sources must still arrive in the same order as individual reads.
+        theme = themes["themes"][0]
+        single = [
+            (await logged_in.client.get(f"/v1/memory/graph/events/{event_id}")).json()
+            for event_id in theme["event_ids"]
+        ]
+        assert sorted(len(item["sources"]) for item in single) == [1, 2]
+        queries.clear()
+        detail = await logged_in.client.get("/v1/memory/graph/themes/" + theme["id"])
+        assert detail.json() == {**theme, "events": single}
+        assert sum("memory_graph_event_sources" in q for q in queries) == 1
+        assert sum("memory_graph_events" in q for q in queries) == 1
+    finally:
+        sql_event.remove(engine, "before_cursor_execute", capture)
+
+    for offset in (1, 2, 3, 4):
+        complete = await fetch(limit=1, offset=offset)
+        page = await fetch(limit=1, offset=offset, part="events")
+        assert page["total_events"] == 3
+        assert page["events"] == complete["events"]
+        assert page["has_more"] == (offset + 1 < 3)
+    for part in ("events", "themes"):
+        empty = await fetch(part=part, to_at="2026-11-12T12:00:00Z")
+        assert empty["part"] == part and empty["state"] == "ready"
+        assert empty[part] == [] and empty[f"total_{part}"] == 0
+        assert (await logged_in.client.get("/v1/memory/graph", params={
+            "part": part, "from_at": "2026-11-12T12:00:00Z", "to_at": "2026-11-11T12:00:00Z",
+        })).status_code == 422
+    assert (await logged_in.client.get("/v1/memory/graph?part=unknown")).status_code == 422
+
+
+async def test_split_graph_purge_between_reads_clears_both_parts_and_details(logged_in: TestEnv) -> None:
+    from ling.domains.memory.purge import request_purge
+
+    await _seed_sources(logged_in.subject_id)
+    async with session_scope() as session:
+        await build_memory_graph(session, subject_id=logged_in.subject_id)
+    graph = "/v1/memory/graph"
+    full = (await logged_in.client.get(graph)).json()
+    assert (await logged_in.client.get(graph + "?part=events")).json()["events"] == full["events"]
+    async with session_scope() as session:
+        await request_purge(session, subject_id=logged_in.subject_id)
+    for part in ("themes", "events"):
+        body = (await logged_in.client.get(graph, params={"part": part})).json()
+        assert body["part"] == part and body["state"] == "purging"
+        assert body[part] == [] and body[f"total_{part}"] == 0
+        assert ("themes" if part == "events" else "events") not in body
+        assert "unclustered_event_ids" not in body
+        detail = await logged_in.client.get(f"{graph}/{part}/{full[part][0]['id']}")
+        assert detail.status_code == 404
+    blocked = (await logged_in.client.get(graph)).json()
+    assert "part" not in blocked and blocked["state"] == "purging"
+    assert blocked["events"] == blocked["themes"] == blocked["unclustered_event_ids"] == []
+
+
 async def test_graph_import_pairs_revalidated_for_page_count_and_off_page_themes(logged_in: TestEnv) -> None:
     from ling.infra.models import ActorAccount, MemoryImportForgetMarker, Subject, User
 
@@ -288,6 +385,7 @@ async def test_graph_import_pairs_revalidated_for_page_count_and_off_page_themes
         return response.json()
 
     assert (await page(0))["total_events"] == len(names)
+    assert (await page(0, part="events"))["total_events"] == len(names)
     async with session_scope() as session:
         await session.execute(update(ActorAccount).where(ActorAccount.id == "revoked").values(revoked_at=at))
         await session.execute(update(ActorAccount).where(ActorAccount.id == "unproven").values(proof="pending"))
@@ -307,6 +405,10 @@ async def test_graph_import_pairs_revalidated_for_page_count_and_off_page_themes
     assert beyond["events"] == [] and beyond["generated_at"] is None
     assert first["themes"] == second["themes"] == beyond["themes"]
     assert beyond["themes"][0]["event_ids"] == [events[1]["id"], events[0]["id"]]
+    assert (await page(0, part="themes"))["themes"] == first["themes"]
+    assert (await page(1, part="events"))["events"] == second["events"]
+    detail = await logged_in.client.get("/v1/memory/graph/themes/" + first["themes"][0]["id"])
+    assert {e["sources"][0]["source_id"] for e in detail.json()["events"]} == {"own", "alias"}
     assert (await page(0, from_at=at.isoformat()))["total_events"] == 2
     before = await page(0, to_at=at.isoformat())
     assert before["total_events"] == 0 and not before["themes"]
@@ -353,23 +455,30 @@ async def test_graph_hidden_or_expired_source_cannot_survive_in_global_topic(log
     top = (await logged_in.client.get("/v1/memory/graph")).json()
     assert {tuple(e["source_ids"]) for e in top["events"]} == {("kept",), ("control",)}
     assert top["themes"] == body["themes"]
+    detail_path = "/v1/memory/graph/themes/" + top["themes"][0]["id"]
+    detail = await logged_in.client.get(detail_path)
+    assert detail.status_code == 200 and "secretorchid" not in detail.text
+    assert {s["source_id"] for e in detail.json()["events"] for s in e["sources"]} == {"kept", "control"}
     async with session_scope() as session:
         await session.execute(update(MemoryRow).where(MemoryRow.id == "kept").values(retracted=True))
     last = (await logged_in.client.get("/v1/memory/graph")).json()
     assert last["total_events"] == 1 and last["themes"] == []
     assert last["unclustered_event_ids"] == [last["events"][0]["id"]]
+    assert (await logged_in.client.get(detail_path)).status_code == 404
 
 
 async def test_date_window_filters_members_before_recomputing_theme(logged_in: TestEnv) -> None:
     await _seed_sources(logged_in.subject_id)
     async with session_scope() as session:
         await build_memory_graph(session, subject_id=logged_in.subject_id)
-    body = (await logged_in.client.get("/v1/memory/graph", params={
-        "from_at": "2026-11-14T12:00:00Z", "to_at": "2026-11-16T12:00:00Z",
-    })).json()
+    params = {"from_at": "2026-11-14T12:00:00Z", "to_at": "2026-11-16T12:00:00Z"}
+    body = (await logged_in.client.get("/v1/memory/graph", params=params)).json()
     assert body["total_events"] == 2
     assert body["themes"] == []
     assert body["unclustered_event_ids"] == [e["id"] for e in body["events"]]
+    for part in ("themes", "events"):
+        response = await logged_in.client.get("/v1/memory/graph", params={**params, "part": part})
+        assert response.json()[part] == body[part]
 
 
 async def test_mixed_event_omits_blank_or_foreign_sources_after_build(logged_in: TestEnv) -> None:
