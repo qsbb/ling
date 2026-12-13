@@ -907,3 +907,54 @@ async def test_focused_react_owns_exactly_the_chosen_source(logged_in):
         assert result.observation()["action"] == "react"
         assert result.observation()["delivery"] == "not_attempted"
         assert (await session.get(Message, ids[0])).handled_reason == FOCUSED_PICKED
+
+
+@pytest.mark.parametrize("cooldown", [False, True])
+async def test_completed_poll_uses_its_next_due_not_the_old_lease(logged_in, cooldown):
+    window_id = await _group_window(logged_in)
+    now = datetime.now(UTC)
+    chooser = _Chooser()
+    if cooldown:
+        await _seed_unseen(window_id, ["还没读的消息"])
+    async with session_scope() as session:
+        scheduler = GroupAttentionScheduler(session, actor_id=ACTOR)
+        cursor = await scheduler.ensure_cursor(window_id, now=now)
+        cursor.focused_until = now + timedelta(minutes=5)
+        if cooldown:
+            cursor.last_call_at = now - timedelta(seconds=5)
+        await session.flush()
+        assert await scheduler.due_windows(now=now) == [window_id]
+        assert cursor.lease_until is not None
+        result = await scheduler.poll_window(window_id, chooser=chooser, now=now)
+        assert result.decision == ("skipped" if cooldown else "empty")
+        assert not chooser.calls
+        due = cursor.next_due_at
+        assert now < due < now + timedelta(seconds=60)
+    if not cooldown:
+        await _seed_unseen(window_id, ["后来才到的消息"])
+    async with session_scope() as session:
+        scheduler = GroupAttentionScheduler(session, actor_id=ACTOR)
+        assert not await scheduler.due_windows(now=due - timedelta(microseconds=1))
+        assert await scheduler.due_windows(now=due) == [window_id]
+        await scheduler.poll_window(window_id, chooser=chooser, now=due)
+        assert len(chooser.calls) == 1
+
+
+async def test_stale_claim_cannot_release_a_new_claim(logged_in):
+    window_id = await _group_window(logged_in)
+    now = datetime.now(UTC)
+    async with session_scope() as first:
+        old = GroupAttentionScheduler(first, actor_id=ACTOR)
+        await old.ensure_cursor(window_id, now=now)
+        assert await old.due_windows(now=now) == [window_id]
+        await first.commit()
+        later = now + timedelta(seconds=61)
+        async with session_scope() as second:
+            new = GroupAttentionScheduler(second, actor_id=ACTOR)
+            assert await new.due_windows(now=later) == [window_id]
+        await _seed_unseen(window_id, ["新的认领者才能处理"])
+        chooser = _Chooser()
+        result = await old.poll_window(window_id, chooser=chooser, now=later)
+        assert result.decision == "skipped"
+        assert not chooser.calls
+        assert (await first.get(AttentionCursorRow, window_id)).lease_until > later

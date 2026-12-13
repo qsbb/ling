@@ -233,6 +233,7 @@ class GroupAttentionScheduler:
         self._base = timedelta(seconds=base_interval)
         self._focus = timedelta(seconds=focus_interval)
         self._min_llm = timedelta(seconds=min_llm_interval)
+        self._claims: dict[str, datetime] = {}
 
     # ---------------------------------------------------------------- 调度
 
@@ -252,7 +253,7 @@ class GroupAttentionScheduler:
         return row
 
     async def due_windows(
-        self, *, now: datetime | None = None, limit: int | None = None
+        self, *, now: datetime | None = None, limit: int | None = None, unread_only: bool = False,
     ) -> list[str]:
         """到期待处理的窗口 id，**按该先看谁排好序**。
 
@@ -267,11 +268,20 @@ class GroupAttentionScheduler:
         """
         moment = now or utcnow()
         effective_limit = min(limit or MAX_WINDOWS_PER_TICK, MAX_WINDOWS_PER_TICK)
+        # Idle windows retain their schedule but need no connector or model snapshot.
+        unread = select(Message.id).where(
+            Message.window_id == AttentionCursorRow.window_id,
+            Message.role == "user",
+            Message.attention_state == "unseen",
+            Message.handled_reason.is_distinct_from("media_only_no_turn"),
+            visible_to_model(),
+        ).exists()
         rows = (
             (
                 await self._session.execute(
                     select(AttentionCursorRow)
                     .where(
+                        *([unread] if unread_only else []),
                         AttentionCursorRow.next_due_at <= moment,
                         (AttentionCursorRow.lease_until.is_(None))
                         | (AttentionCursorRow.lease_until <= moment),
@@ -293,6 +303,7 @@ class GroupAttentionScheduler:
         lease_until = moment + timedelta(seconds=LEASE_SECONDS)
         ids: list[str] = []
         for row in rows:
+            self._claims[row.window_id] = lease_until
             row.lease_until = lease_until
             row.updated_at = moment
             ids.append(row.window_id)
@@ -391,6 +402,19 @@ class GroupAttentionScheduler:
         任何一步失败都不写"看过"。
         """
         moment = now or utcnow()
+        # A previous window's delivery can commit the batch and release its
+        # row locks. Re-lock this cursor and reject a stale claim before deciding.
+        claim = self._claims.pop(window_id, None)
+        cursor = await self._session.get(
+            AttentionCursorRow, window_id, with_for_update=True, populate_existing=True,
+        )
+        if claim is not None and (cursor is None or cursor.lease_until != claim):
+            return PollResult(window_id=window_id, decision="skipped")
+        if cursor is None:
+            cursor = await self.ensure_cursor(window_id, now=moment)
+        elif claim is None and cursor.lease_until is not None and cursor.lease_until > moment:
+            return PollResult(window_id=window_id, decision="skipped")
+
         conversation = ConversationService(
             self._session, actor_id=self._actor_id
         )
@@ -408,9 +432,8 @@ class GroupAttentionScheduler:
                 since=moment - timedelta(seconds=30) if watch_pending else None,
                 exclude_reasons=(*FOCUSED_REASONS, FOCUSED_OBSERVE_ONLY),
             )
-        cursor = await self.ensure_cursor(window_id, now=moment)
-
         if not unseen:
+            cursor.lease_until = None
             cursor.next_due_at = moment + self._interval(cursor, moment)
             cursor.updated_at = moment
             await self._session.flush()
@@ -428,6 +451,7 @@ class GroupAttentionScheduler:
 
                 last = last.replace(tzinfo=UTC)
             if moment - last < self._min_llm:
+                cursor.lease_until = None
                 cursor.next_due_at = last + self._min_llm
                 await self._session.flush()
                 return PollResult(
@@ -571,6 +595,7 @@ class GroupAttentionScheduler:
                 )
         except Exception:  # noqa: BLE001 - 任何失败都不能写"看过"
             # 不推进游标、不标 seen：未读留在队列里下次再试
+            cursor.lease_until = None
             cursor.next_due_at = moment + self._base
             await self._session.flush()
             failed = PollResult(

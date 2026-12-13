@@ -4235,28 +4235,26 @@ async def handle_attention_tick(payload: dict) -> None:
     diagnostic_updates: list[dict[str, Any]] = []
     async with session_scope() as session:
         scheduler = GroupAttentionScheduler(session, actor_id=actor_id)
-        # 有未读的群窗口才需要游标
-        from sqlalchemy import func, select
+        from sqlalchemy import literal
+        from sqlalchemy.dialects.postgresql import insert
 
-        from ling.infra.models import Message, Window
+        from ling.infra.models import AttentionCursorRow, Message, Window
 
-        rows = (
-            await session.execute(
-                select(Message.window_id, func.count(Message.id))
-                .join(Window, Window.id == Message.window_id)
-                .where(
-                    # SQL 端判据：与该列存的值同源（`group_scope`）。
-                    # 这里不能调 Python 函数，但字面量取自唯一权威枚举，
-                    # 不是第二份判断——改取值只改 `GROUP_VISIBILITY`。
-                    Window.visibility == GROUP_VISIBILITY,
-                    Message.role == "user",
-                    Message.attention_state == "unseen",
-                )
-                .group_by(Message.window_id)
-            )
-        ).all()
-        for window_id, _count in rows:
-            await scheduler.ensure_cursor(window_id)
+        # Seed only missing group cursors, without touching focus, due times
+        # or leases of existing windows. Concurrent inbound inserts are fine.
+        missing = select(Message.window_id, literal(utcnow())).join(
+            Window, Window.id == Message.window_id,
+        ).where(
+            Window.visibility == GROUP_VISIBILITY,
+            Message.role == "user",
+            Message.attention_state == "unseen",
+            ~select(AttentionCursorRow.window_id).where(
+                AttentionCursorRow.window_id == Message.window_id,
+            ).exists(),
+        ).distinct()
+        await session.execute(insert(AttentionCursorRow).from_select(
+            ["window_id", "next_due_at"], missing,
+        ).on_conflict_do_nothing(index_elements=[AttentionCursorRow.window_id]))
 
         config = ConfigService(
             session,
@@ -4266,7 +4264,7 @@ async def handle_attention_tick(payload: dict) -> None:
         )
         # 上限由 attention 域统一管（MAX_WINDOWS_PER_TICK）：
         # 单次 tick 里串行打太多次模型调用会拖慢整个循环。
-        due_windows = await scheduler.due_windows()
+        due_windows = await scheduler.due_windows(unread_only=True)
         # 是否真的发出去看**已发布配置**（默认关），不看 payload。
         # 只在真有窗口到期时读一次：tick 每 5 秒一次，空轮询不该多一次查询。
         reply_delivery_enabled: bool | None = False
