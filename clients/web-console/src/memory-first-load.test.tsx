@@ -2,7 +2,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { api } from './api';
-import { MemoryContent } from './components/MemoryPage';
+import { MemoryContent, MemoryPage } from './components/MemoryPage';
 import type { MemoryListResponse } from './types';
 
 afterEach(() => {
@@ -56,4 +56,39 @@ it('loads the object directory only on demand and does not reload it after searc
   fireEvent.change(screen.getByRole('searchbox'), { target: { value: '桂花茶' } });
   await waitFor(() => expect(list).toHaveBeenLastCalledWith(expect.objectContaining({ q: '桂花茶' })));
   expect(objects).toHaveBeenCalledTimes(1);
+});
+
+it('普通切换保留筛选，星图搜全部重置来源、会话和本地时间条件', async () => {
+  window.history.replaceState(null, '', '/memory?tab=content');
+  vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
+  vi.spyOn(api, 'listMemoryObjects').mockResolvedValue({ objects: [] });
+  vi.spyOn(api, 'memoryGraphEvents').mockResolvedValue({
+    part: 'events', graph_version: '1', state: 'ready', generated_at: null,
+    limit: 100, offset: 0, total_events: 0, has_more: false, events: [],
+  });
+  const list = vi.spyOn(api, 'listMemories').mockImplementation(async params =>
+    params?.source || params?.conversationScope ? { ...response, memories: [], total: 0 } : response,
+  );
+  render(<MemoryPage />);
+  await waitFor(() => expect(list).toHaveBeenCalledOnce());
+  fireEvent.click(screen.getByRole('button', { name: /^筛选$/ }));
+  fireEvent.change(screen.getByTestId('mem-source'), { target: { value: 'astrbot_memory_companion' } });
+  fireEvent.change(screen.getByLabelText(/^会话/), { target: { value: 'group' } });
+  fireEvent.change(screen.getByLabelText(/^记下时间/), { target: { value: '7d' } });
+  const limited = expect.objectContaining({ source: 'astrbot_memory_companion', conversationScope: 'group' });
+  await waitFor(() => expect(list).toHaveBeenLastCalledWith(limited));
+  fireEvent.click(screen.getByTestId('mem-subtab-graph'));
+  list.mockClear();
+  fireEvent.click(screen.getByTestId('mem-subtab-content'));
+  await waitFor(() => expect(list).toHaveBeenLastCalledWith(limited));
+  fireEvent.click(screen.getByTestId('mem-subtab-graph'));
+  list.mockClear();
+  fireEvent.change(screen.getByTestId('mg-theme-search'), { target: { value: '桂花茶' } });
+  fireEvent.click(screen.getByRole('button', { name: '搜全部记忆' }));
+  await waitFor(() => expect(list).toHaveBeenCalledWith(expect.objectContaining({
+    q: '桂花茶', source: null, conversationScope: null, kind: null, objectId: null,
+  })));
+  expect(list).toHaveBeenCalledOnce();
+  expect((await screen.findAllByText('朋友推荐桂花茶')).length).toBeGreaterThan(0);
+  expect((screen.getByLabelText(/^记下时间/) as HTMLSelectElement).value).toBe('all');
 });

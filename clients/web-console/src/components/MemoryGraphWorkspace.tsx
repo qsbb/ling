@@ -63,6 +63,7 @@ export interface MemoryGraphViewProps {
   graphState: GraphLoadState;
   switcher?: React.ReactNode;
   onFindRecord?: (memoryId: string) => void;
+  onSearchAll?: () => void;
   themePhase?: ThemePhase;
   onRetryThemes?: () => void;
   viewMode: 'star' | 'list';
@@ -113,6 +114,7 @@ export function MemoryGraphView({
   graphState,
   switcher,
   onFindRecord,
+  onSearchAll,
   themePhase = 'ready',
   onRetryThemes,
   viewMode,
@@ -293,7 +295,9 @@ export function MemoryGraphView({
             onSubmit={event => {
               event.preventDefault();
               const term = themeQuery.trim();
-              if (term) navigate(`/memory?tab=content&q=${encodeURIComponent(term)}`);
+              if (!term) return;
+              onSearchAll?.();
+              navigate(`/memory?tab=content&q=${encodeURIComponent(term)}`);
             }}
           >
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
@@ -930,6 +934,7 @@ export function MemoryGraphView({
 export interface MemoryGraphWorkspaceProps {
   switcher?: React.ReactNode;
   onFindRecord?: (memoryId: string) => void;
+  onSearchAll?: () => void;
   user?: UserInfo | null;
   active?: boolean;
 }
@@ -937,6 +942,7 @@ export interface MemoryGraphWorkspaceProps {
 export function MemoryGraphWorkspace({
   switcher,
   onFindRecord,
+  onSearchAll,
   user = null,
   active = true,
 }: MemoryGraphWorkspaceProps): React.ReactElement {
@@ -1176,6 +1182,7 @@ export function MemoryGraphWorkspace({
         graphState={graphState}
         switcher={switcher}
         onFindRecord={onFindRecord}
+        onSearchAll={onSearchAll}
         themePhase={phase}
         onRetryThemes={retryThemes}
         viewMode={viewMode}

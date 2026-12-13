@@ -121,6 +121,8 @@ function MemoryWorkspace({
   const subjectId =
     subjects.length === 1 && /^[a-zA-Z0-9_-]{1,64}$/.test(subjects[0] ?? '') ? subjects[0] : null;
   const tab = scoped || records.length ? 'content' : (forcedTab ?? memoryTabFromHref(href));
+  // Only an explicit full-library search starts a fresh list, including its local filters.
+  const [searchSession, setSearchSession] = useState(0);
   const [importOpen, setImportOpen] = useState(false);
   const [graphVisited, setGraphVisited] = useState(tab === 'graph');
 
@@ -237,7 +239,7 @@ function MemoryWorkspace({
             </div>
           ) : (
             <MemoryContent
-              key={sourceId ? 'source' : 'library'}
+              key={sourceId ? 'source' : searchSession}
               sourceId={sourceId}
               tab={tab}
               importControl={{ open: !sourceId && importOpen, setOpen: setImportOpen }}
@@ -252,6 +254,10 @@ function MemoryWorkspace({
             user={user}
             active={tab === 'graph'}
             switcher={tab === 'graph' ? switcher : null}
+            onSearchAll={() => {
+              setImportOpen(false);
+              setSearchSession(n => n + 1);
+            }}
             onFindRecord={id => {
               setImportOpen(false);
               navigate(`/memory?tab=content&memory_id=${encodeURIComponent(id)}`);

@@ -540,7 +540,7 @@ export function MemoryListSection({
               ) : null}
             </label>
             <label className="mem-field">
-              <span>记下时间</span>
+              <span>记下时间（本批）</span>
               <select
                 value={filters.range}
                 onChange={(event) => {
@@ -573,7 +573,7 @@ export function MemoryListSection({
               </select>
             </label>
             <label className="mem-field">
-              <span>可见范围</span>
+              <span>可见范围（本批）</span>
               <select
                 value={scope}
                 onChange={(event) => {
