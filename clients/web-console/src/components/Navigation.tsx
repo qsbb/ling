@@ -176,8 +176,10 @@ function NavItem({ item, active, expanded, liveTone, onGo }: NavItemProps): Reac
 type MenuProps = Omit<SidenavProps, 'onToggle'>;
 
 export function allowedPages(owner: boolean, admin = false): readonly NavItemSpec[] {
-  return NAV_REGISTRY.filter(({ access }) => !access ||
+  const pages = NAV_REGISTRY.filter(({ access }) => !access ||
     (access === 'operator' ? owner || admin : access === 'owner' ? owner : admin && !owner));
+  if (owner || !admin) return pages;
+  return pages.map(item => item.id === 'logs' ? { ...item, label: '诊断总览' } : item);
 }
 
 const GROUP_LABELS: Partial<Record<NavGroupId, string>> = {
@@ -243,7 +245,7 @@ export function VersionBadge({ version, onGo }: VersionBadgeProps): ReactElement
       type="button"
       data-testid="nav-version"
       className="sidenav__version"
-      title={version ? `当前版本 ${version}，打开「关于与维护」` : '版本号未读到，打开「关于与维护」'}
+      title={version ? `当前版本 ${version}，打开「版本与更新」` : '版本号未读到，打开「版本与更新」'}
       aria-label={version ? `版本 ${version}` : '版本号未读到'}
       onClick={() => onGo(VERSION_NAV.path)}
     >

@@ -21,7 +21,7 @@ export function SystemWorkspace({ user, view }: { user: UserInfo; view: SystemVi
     }
     switch (view) {
       case 'overview': return owner ? <Overview issue={params.get('issue') ?? ''} /> : <>
-        <Header title="诊断" />
+        <Header title="诊断总览" />
         <section className="panel sys-detail">
           <div className="sys-actions">
             <Link to={messagesPath}>消息排查 →</Link>

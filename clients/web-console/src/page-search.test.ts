@@ -21,6 +21,8 @@ describe('正式系统目录和搜索', () => {
     expect(searchPages(false, false, entry)).toEqual([]);
     expect(searchPages(false, false, '日志')).toEqual([]);
     expect(searchPages(false, true, '系统检查')).toEqual([]);
+    expect(searchPages(false, true, '诊断总览')[0]?.path).toBe('/logs');
+    expect(searchPages(true, false, '待处理')[0]?.label).toBe('待处理');
     expect(searchPages(false, true, entry)[0]?.path).toBe('/logs?view=messages&entry=' + entry);
     expect(searchPages(true, false, '关于与维护')[0]?.path).toBe('/settings/about');
     expect(searchPages(true, false, '电脑配对')[0]?.path).toBe('/extensions?tab=devices');

@@ -295,9 +295,10 @@ describe('日常和系统各自的导航顺序与权限', () => {
     expect(html).not.toContain('data-testid="quick-');
   });
 
-  it('版本号 badge 指向「关于与维护」，读不到版本时不编数字', () => {
+  it('版本号 badge 指向「版本与更新」，读不到版本时不编数字', () => {
     const withVersion = renderToStaticMarkup(h(VersionBadge, { version: '0.1.0', onGo: NOOP }));
     expect(withVersion).toContain('v0.1.0');
+    expect(withVersion).toContain('打开「版本与更新」');
     const withoutVersion = renderToStaticMarkup(h(VersionBadge, { version: null, onGo: NOOP }));
     expect(withoutVersion).toContain('v—');
     expect(withoutVersion).not.toContain('v0.');
