@@ -1637,6 +1637,12 @@ def _quick_config_rows(
             continue
         old = before.resolve_profile(profile)
         new = after.resolve_profile(profile)
+        parent = after.default_parent(profile) if new.enabled else None
+        label = SLOT_LABELS[key]
+        if not new.enabled:
+            label = "已停用"
+        elif parent == "life.action":
+            label = "跟随 · 行动判断"
         old_model = _effective_view(old)
         new_model = _effective_view(new)
         # 光比"生效模型"不够：**绑定方式本身也会被快速配置改掉**。
@@ -1662,7 +1668,7 @@ def _quick_config_rows(
                 f"（{SLOT_LABELS[key]}槽位没配）"
             )
         elif new_model is None:
-            change = f"仍然不可用：{new.reason}"
+            change = f"改为不可用：{new.reason}" if old_model else f"仍然不可用：{new.reason}"
             kind = "unavailable"
         elif old_model is None:
             change = "修复不可用"
@@ -1673,10 +1679,8 @@ def _quick_config_rows(
         elif old_model == new_model and mode_changed:
             # 模型一样但绑定方式变了：说清"你的单独指定会被改成跟随默认"，
             # 而不是含糊地说"会变"。
-            change = (
-                f"模型仍是 {new_model['model_id']}，但你的单独指定会被改成"
-                f"「跟随默认 · {SLOT_LABELS[key]}」"
-            )
+            destination = label if parent else f"跟随默认 · {label}"
+            change = f"模型仍是 {new_model['model_id']}，但你的单独指定会被改成「{destination}」"
             kind = "override"
         elif old.source is ResolutionSource.legacy_fallback:
             change = f"原来借的是 {old_model['model_id']}，之后改用 {new_model['model_id']}"
@@ -1689,8 +1693,9 @@ def _quick_config_rows(
         rows.append(
             {
                 "profile": profile,
-                "slot": key.value,
-                "slot_label": SLOT_LABELS[key],
+                "slot": new.slot if new.enabled else None,
+                "slot_label": label,
+                **({"follows": parent} if parent else {}),
                 "model_id": new_model["model_id"] if new_model else None,
                 "provider_id": new_model["provider_id"] if new_model else None,
                 "change": change,

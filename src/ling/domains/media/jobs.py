@@ -143,9 +143,13 @@ async def collect_sticker_sightings(
         ))
 
 
+class _TaggingCancelled(Exception):
+    """This candidate is no longer pending. Retrying the job would disclose it again."""
+
+
 async def run_sticker_tag_job(
     data_dir: Path, candidate_id: str, *, mode: str,
-    classify: Callable[[bytes, str], Awaitable[StickerTags]],
+    classify: Callable[[bytes, str, Callable[[], Awaitable[None]]], Awaitable[StickerTags]],
 ) -> None:
     from ling.infra.db import session_scope
 
@@ -156,7 +160,25 @@ async def run_sticker_tag_job(
             return
         image = await asyncio.to_thread(candidates.read_image, candidate)
         mime_type = candidate.mime_type
-    tags = await classify(image, mime_type)
+        digest = candidate.sha256
+
+    async def recheck() -> None:
+        # A rejection or block may have committed while the primary model was running.
+        # Read the same candidate under the moderation lock, then release it before I/O.
+        async with session_scope() as db:
+            candidates = StickerCandidates(db, data_dir)
+            await candidates.lock()
+            try:
+                current = await candidates.get(candidate_id)
+            except KeyError as exc:
+                raise _TaggingCancelled from exc
+            if current.status != CandidateStatus.pending_tag or current.sha256 != digest:
+                raise _TaggingCancelled
+
+    try:
+        tags = await classify(image, mime_type, recheck)
+    except _TaggingCancelled:
+        return
     async with session_scope() as session:
         await StickerCandidates(session, data_dir).finish_tagging(candidate_id, tags, mode=mode)
 

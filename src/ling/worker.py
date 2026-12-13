@@ -1579,7 +1579,7 @@ async def handle_media_video_read(payload: dict) -> None:
 
 @handler(STICKER_TAG_TOPIC)
 async def handle_sticker_tag(payload: dict) -> None:
-    from ling.domains.media.describe import MediaDescriber
+    from ling.domains.media.describe import AuthorizationCheck, MediaDescriber
     from ling.domains.media.jobs import run_sticker_tag_job
     from ling.domains.media.service import MediaEvidenceService
     from ling.domains.media.stickers import StickerTags
@@ -1594,7 +1594,7 @@ async def handle_sticker_tag(payload: dict) -> None:
     async def unused_fetch(_: str) -> tuple[bytes, str]:
         raise ValueError("群表情打标只读取已保存的图片")
 
-    async def classify(data: bytes, mime: str) -> StickerTags:
+    async def classify(data: bytes, mime: str, before_fallback: AuthorizationCheck) -> StickerTags:
         async with session_scope() as session:
             describer = MediaDescriber(
                 service=MediaEvidenceService(session, actor_id=settings.actor_id),
@@ -1607,7 +1607,7 @@ async def handle_sticker_tag(payload: dict) -> None:
             )
             # 短于 outbox 租约，避免模型调用仍在进行时被另一 worker 认领。
             async with asyncio.timeout(90):
-                return await describer.classify_sticker_tags(data, mime)
+                return await describer.classify_sticker_tags(data, mime, before_fallback=before_fallback)
 
     await run_sticker_tag_job(
         settings.data_dir, payload["candidate_id"], mode=payload["mode"], classify=classify,

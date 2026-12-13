@@ -147,8 +147,9 @@ async def _decision(
     definitions = (*external, *local_choices)
     # 只重试没有外部操作或工具结果的首次本地选择。
     can_retry = (
-        profile == "life.action" and not external and "上一步真实结果" not in data
-        and allows_model_fallback(cfg, profile)
+        profile == "life.action" and not action_tools
+        and data.get("上一步真实结果") is None and "已核对的设备副本" not in data
+        and not data.get("续接活动") and allows_model_fallback(cfg, profile)
     )
     if not definitions:
         if "工具" in data:
@@ -420,6 +421,9 @@ async def step(
             **({"自己的作品": files} if desk else {}),
             **await own_clues(session, settings.actor_id),
         }
+        # A rescheduled activity can have no observation yet. It is still a continuation.
+        if revision and context["上一步真实结果"] is None:
+            context["续接活动"] = True
         if proof := row.checkpoint.get("device_readback"):
             context["已核对的设备副本"] = {k: proof[k] for k in ("device", "file", "at")}
         if can_speak and window is not None:
