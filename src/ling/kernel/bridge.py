@@ -57,6 +57,7 @@ from ling.infra.security import new_id
 from ling.kernel.autonomy import (
     AutonomyTurnService,
     GroupTargetSignals,
+    TurnChoice,
     _looks_urgent,
     make_persona_reader,
     make_situation_reader,
@@ -78,6 +79,7 @@ if TYPE_CHECKING:
     from ling.infra.models import Turn
     from ling.infra.security import SecretBox
     from ling.kernel.cadence import GroupInterestPlan
+    from ling.kernel.inbound_intake import MixedAudioClaim
     from ling.models.router import ModelRouter
     from ling.ports.channel import ChannelConnector, GroupJargonAudience
     from ling.settings.window_policy import RuntimeWindowSnapshot
@@ -462,7 +464,9 @@ class InboundBridge:
         # 本进程有没有在跑私聊待看票据循环（`kernel/attention_tickets_runtime`）。
         # **没有循环就绝不把消息放进票据**——收下了却没人去看，等于丢消息。
         attention_tickets: bool = False,
+        audio_claim: MixedAudioClaim | None = None,
     ) -> None:
+        self._audio_claim = audio_claim
         self._settings = settings
         self._attention_tickets = attention_tickets
         self._ticket: TicketResume | None = None
@@ -827,7 +831,8 @@ class InboundBridge:
                 evidence = await svc.get(eid, window_id=window.id)
                 if evidence is not None and evidence.kind == "audio":
                     audio_ids.append({"evidence_id": eid, "ref": evidence.media_ref})
-        if not group_browse and audio_ids and can_auto_transcribe(
+        audio = self._audio_claim
+        if not (audio and audio.reference) and not group_browse and audio_ids and can_auto_transcribe(
             is_group=is_group,
             mentions_actor=envelope.mentions_actor,
             may_reply=not self._observe_only,
@@ -866,6 +871,12 @@ class InboundBridge:
                 media_note = media_note or str(exc)
 
         if has_new_audio:
+            if audio and command is None and _MEDIA_MARKERS.sub("", text).strip():
+                resume_message_id = await audio.begin(envelope, window, subject_id)
+            elif audio and audio.reference:
+                from ling.kernel.inbound_intake import AudioClaimLost
+
+                raise AudioClaimLost
             await self._session.commit()
 
         earlier: Message | None = None
@@ -1163,6 +1174,8 @@ class InboundBridge:
             if command is None:
                 await self._note_continuity_input(window, observed_row, envelope, subject_id, readable)
             await self._enqueue_shared_arrangement(observed_row, envelope, subject_id, text, quoted_id)
+            if audio:
+                await audio.finish()
             await self._session.commit()
             # ``reason`` 只写**理由**，不写动作。
             #
@@ -1219,22 +1232,25 @@ class InboundBridge:
         # Keep the legacy path for channels/models without the read-only QQ view.
         from ling.kernel.private_interaction import can_share_dialogue
 
-        decision = await self._decide(
-            window, text, subject_id, is_group,
-            combine_private=(
-                not is_group and window.channel in {"qqbot", "onebot"}
-                and ticket is None and resume_message_id is None and command is None
-                and not (has_new_audio or media_ids or media_note or share_hint or poke_banter)
-                and reply_reference is None and can_share_dialogue(runtime_snapshot, text)
-            ),
-            observed_input=share_hint,
-            channel_mentioned=envelope.mentions_actor,
-            replied_to_actor=replied_to_actor or (addressed and not envelope.mentions_actor),
-            debug_target_is_other=debug_target_is_other,
-            recent_exchange=exchange.note if exchange else "",
-            interest_reply=interest is not None and interest.reason == "topic_interest",
-            attention_note=ticket.note if ticket is not None else "",
-        ) if not group_browse else None
+        if audio and audio.restored:
+            decision = TurnChoice(respond=True, reason=audio.restored.handled_reason or "") if not group_browse else None
+        else:
+            decision = await self._decide(
+                window, text, subject_id, is_group,
+                combine_private=(
+                    not is_group and window.channel in {"qqbot", "onebot"}
+                    and ticket is None and resume_message_id is None and command is None
+                    and not (has_new_audio or media_ids or media_note or share_hint or poke_banter)
+                    and reply_reference is None and can_share_dialogue(runtime_snapshot, text)
+                ),
+                observed_input=share_hint,
+                channel_mentioned=envelope.mentions_actor,
+                replied_to_actor=replied_to_actor or (addressed and not envelope.mentions_actor),
+                debug_target_is_other=debug_target_is_other,
+                recent_exchange=exchange.note if exchange else "",
+                interest_reply=interest is not None and interest.reason == "topic_interest",
+                attention_note=ticket.note if ticket is not None else "",
+            ) if not group_browse else None
         if decision is not None and not decision.respond and (command is None or is_group):
             # **沉默不等于没看见。** 消息必须落库，否则她不会记得有人
             # 跟她说过话，而"她选择不回"和"她根本没收到"也再也分不开。
@@ -1280,6 +1296,8 @@ class InboundBridge:
                     "reason": decision.reason,
                 },
             )
+            if audio:
+                await audio.finish()
             await self._session.commit()
             return BridgeResult(
                 accepted=True,
@@ -1346,6 +1364,8 @@ class InboundBridge:
             if command is None:
                 await self._note_continuity_input(window, msg, envelope, subject_id, readable)
             await self._enqueue_shared_arrangement(msg, envelope, subject_id, text, quoted_id)
+            if audio:
+                await audio.finish()
             await self._session.commit()
             return BridgeResult(
                 accepted=True, reason=reason, decision="reply" if decision else "browse",
@@ -1392,6 +1412,8 @@ class InboundBridge:
             if previous is not None:
                 resume_sticker = previous.payload["sticker_emotion"]
         if resumed_text or resume_sticker:
+            if audio:
+                await audio.before_effect()
             return await self._resume_delivery(
                 envelope=envelope,
                 turn=turn,
@@ -1431,9 +1453,10 @@ class InboundBridge:
             ))
         if decision is not None:
             await self._settle_merged_inputs(handled_as="replied", handled_reason=decision.reason)
-        if command is None:
-            await self._note_continuity_input(window, user_row, envelope, subject_id, readable)
-        await self._enqueue_shared_arrangement(user_row, envelope, subject_id, text, quoted_id)
+        if not (audio and audio.restored):
+            if command is None:
+                await self._note_continuity_input(window, user_row, envelope, subject_id, readable)
+            await self._enqueue_shared_arrangement(user_row, envelope, subject_id, text, quoted_id)
         if decision is not None:
             await self._record_followup(
                 decision, subject_id=subject_id, window_id=window.id, message_id=user_row.message_id,
@@ -1465,7 +1488,11 @@ class InboundBridge:
                 )
                 await conversation.set_turn_state(turn.id, TurnState.completed)
         # 轮次任务用自己的会话，必须先提交，否则后台看不到 turn 行
+        if audio:
+            await audio.checkpoint(user_row.message_id)
         await self._session.commit()
+        if audio:
+            await audio.before_effect()
 
         if (
             reply_reference and control_reply is None and not group_browse
@@ -2933,6 +2960,11 @@ class InboundBridge:
                 from ling.kernel.cadence import GroupInterestPlan
 
                 interest = GroupInterestPlan("ignore", interest.score, "repeat_already_claimed")
+        if self._audio_claim:
+            if interest.action == "light_react":
+                await self._audio_claim.before_effect()
+            else:
+                await self._audio_claim.finish()
         await self._session.commit()
 
         delivery = ReplyDelivery(0, 0)
@@ -3066,6 +3098,7 @@ class InboundBridge:
         # 参与、为什么这样决定，现在都可查。
         return await AutonomyTurnService(
             router=self._router,
+            before_model_call=self._audio_claim.before_effect if self._audio_claim else None,
             config_reader=config_reader,
             situation_reader=situation_reader,
             persona_reader=make_persona_reader(

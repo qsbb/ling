@@ -53,7 +53,7 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
     from ling.contracts.v1 import ContactStatusEvent, InteractionEnvelope
-    from ling.infra.models import Window
+    from ling.infra.models import Message, Window
     from ling.kernel.bridge import BridgeResult, InboundBridge
     from ling.kernel.cadence import GroupInterestPlan
     from ling.kernel.onebot_fresh_reply import BoundPeer
@@ -368,6 +368,93 @@ async def process_inbound_payload(app: object, connector: ChannelConnector, payl
                                    _asr_resume=_asr_resume, _ticket_resume=_ticket_resume)
 
 
+class AudioClaimLost(Exception):
+    """Another attempt owns the input, or the input no longer matches its original scope."""
+
+
+@dataclass
+class MixedAudioClaim:
+    """The normal event key doubles as a checkpoint for text that bypassed ASR.
+
+    Only a pending checkpoint can change hands. Compare the complete reference,
+    including its fresh owner token, before writing or crossing an external boundary.
+    A final NULL is the normal duplicate marker. Never infer pending from old rows.
+    """
+
+    session: AsyncSession
+    scope: str
+    key: str
+    reference: str | None
+    started: bool = False
+    restored: Message | None = None
+    PENDING = "mix1:p:"
+    UNCERTAIN = "mix1:u:"
+
+    async def _replace(self, value: str | None) -> None:
+        from sqlalchemy import update
+
+        from ling.infra.models import IdempotencyKey
+
+        found = await self.session.scalar(update(IdempotencyKey).where(
+            IdempotencyKey.scope == self.scope, IdempotencyKey.key == self.key,
+            IdempotencyKey.result_ref == self.reference,
+        ).values(result_ref=value).returning(IdempotencyKey.id))
+        if not found:
+            raise AudioClaimLost
+        self.reference = value
+
+    async def begin(self, envelope: InteractionEnvelope, window: Window, subject_id: str) -> str | None:
+        from secrets import token_hex
+
+        from sqlalchemy import select
+
+        from ling.infra.memory_privacy import active_message
+        from ling.infra.models import Message, Turn
+
+        # Retry only the same sender, receiver, window and content. Timestamps and
+        # enriched display names can change on a redelivery and are not identities.
+        content = envelope.model_dump_json(include={
+            "connector_instance", "window_ref", "account_ref", "receiver_account_ref",
+            "reply_to", "parts", "mentions_actor", "attachments",
+        })
+        identity = f"{window.actor_id}:{window.id}:{subject_id}:{content}"
+        digest = hashlib.sha256(identity.encode()).hexdigest()[:24]
+        prefix = self.PENDING + digest + ":"
+        message_id = ""
+        if self.reference:
+            if not self.reference.startswith(prefix):
+                raise AudioClaimLost
+            _, separator, message_id = self.reference.removeprefix(prefix).partition(":")
+            if not separator:
+                raise AudioClaimLost
+            if message_id:
+                self.restored = await self.session.scalar(select(Message).join(Turn, Turn.id == Message.turn_id).where(
+                    Message.id == message_id, Message.window_id == window.id, Message.role == "user",
+                    Message.sender_subject_id == subject_id, active_message(),
+                    Turn.window_id == window.id, Turn.state == "pending",
+                ))
+                if self.restored is None:
+                    raise AudioClaimLost
+        await self._replace(f"{prefix}{token_hex(10)}:{message_id}")
+        self.started = True
+        return message_id or None
+
+    async def checkpoint(self, message_id: str) -> None:
+        # The decision is now stored with the user row. Never ask for it again.
+        if self.reference:
+            pending = self.reference.replace(self.UNCERTAIN, self.PENDING, 1)
+            await self._replace(pending.rsplit(":", 1)[0] + ":" + message_id)
+
+    async def before_effect(self) -> None:
+        if self.reference and self.reference.startswith(self.PENDING):
+            await self._replace(self.UNCERTAIN + self.reference.removeprefix(self.PENDING))
+            await self.session.commit()
+
+    async def finish(self) -> None:
+        if self.started and self.reference:
+            await self._replace(None)
+
+
 async def _ordinary_inbound(app: Any, connector: Any, payload: dict, envelope: Any,
                             trusted_instance_key: tuple[str, str] | None, *, preclaimed: bool = False,
                             _asr_resume: tuple | None = None, _ticket_resume: tuple | None = None) -> dict:
@@ -450,9 +537,15 @@ async def _ordinary_inbound(app: Any, connector: Any, payload: dict, envelope: A
             scope=event_scope,
             key=envelope.external_event_id,
         )
-        if claimed is not None:
-            return {"accepted": True, "duplicate": True}
         has_audio = any(part.modality.value == "audio" for part in envelope.parts)
+        audio = None
+        if has_audio and not _resume and not preclaimed:
+            audio = MixedAudioClaim(session, event_scope, envelope.external_event_id, claimed)
+        if claimed is not None:
+            if claimed.startswith(MixedAudioClaim.UNCERTAIN):
+                return {"accepted": False, "state": "uncertain", "reason": "上次处理结果未确认，已停止重复处理"}
+            if not audio or not claimed.startswith(MixedAudioClaim.PENDING):
+                return {"accepted": True, "duplicate": True}
         if not has_audio or _resume:
             await session.commit()
 
@@ -519,6 +612,7 @@ async def _ordinary_inbound(app: Any, connector: Any, payload: dict, envelope: A
             reply_when_addressed=decision.reply_when_addressed,
             persona_id=persona_id,
             trusted_instance_key=trusted_instance_key,
+            audio_claim=audio,
             # 有没有票据循环在跑：没有就绝不把私聊消息放进票据（收下了没人看）。
             attention_tickets=bool(getattr(state, "attention_tickets_active", False)),
         )
@@ -573,15 +667,22 @@ async def _ordinary_inbound(app: Any, connector: Any, payload: dict, envelope: A
                 )
             else:
                 result = await bridge.handle(envelope)
-            if not _resume and not preclaimed and result.accepted and (result.reply_text or result.retry_sticker) and not result.delivered:
+            uncertain = bool(audio and audio.started and result.delivery_uncertain)
+            if audio and result.accepted and not uncertain:
+                await audio.finish()
+            if (not _resume and not preclaimed and result.accepted and (result.reply_text or result.retry_sticker)
+                    and not result.delivered and not uncertain):
                 await conversation.release_event(scope=event_scope, key=envelope.external_event_id)
             # Pure media leaves the write pending in this session. Commit before reporting
             # success, inside the same retry boundary as the rest of inbound processing.
             await session.commit()
+        except AudioClaimLost:
+            await session.rollback()
+            return {"accepted": False, "reason": "这次重投已失效或原消息已不可用"}
         except WindowOriginConflictError as exc:
             logger.warning("平台会话归属冲突，事件暂不处理: %s", exc)
             await session.rollback()
-            if not _resume and not preclaimed:
+            if not _resume and not preclaimed and not (audio and (audio.reference or audio.started)):
                 await conversation.release_event(
                     scope=event_scope,
                     key=envelope.external_event_id,
@@ -595,10 +696,12 @@ async def _ordinary_inbound(app: Any, connector: Any, payload: dict, envelope: A
                 "accepted": False,
                 "reason": str(exc),
             }
-        except Exception as exc:  # noqa: BLE001 - 任何失败都要能重投
-            logger.exception("事件处理失败，撤回认领以便重投")
+        except Exception as exc:  # noqa: BLE001 - a pending audio checkpoint survives rollback
+            logger.exception("事件处理失败")
             await session.rollback()
-            if not _resume and not preclaimed:
+            if audio and (audio.reference or "").startswith(audio.UNCERTAIN):
+                return {"accepted": False, "state": "uncertain", "reason": "处理结果未确认，已停止重复处理"}
+            if not _resume and not preclaimed and not (audio and (audio.reference or audio.started)):
                 await conversation.release_event(
                     scope=event_scope,
                     key=envelope.external_event_id,

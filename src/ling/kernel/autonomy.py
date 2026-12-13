@@ -39,6 +39,7 @@ import json
 import logging
 import re
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -223,7 +224,9 @@ class AutonomyTurnService:
         situation_reader: object | None = None,
         persona_reader: object | None = None,
         air_guard: AirGuard | None = None,
+        before_model_call: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
+        self._before_model_call = before_model_call
         self._router = router
         self._config_reader = config_reader
         # 异步无参可调用：返回 Situation。没有就当作"状态未知"，
@@ -442,6 +445,9 @@ class AutonomyTurnService:
         persona = await self._persona_text()
         text_block = _describe(ctx, text, situation, social_note=social_note)
         chunks: list[str] = []
+        # Ownership loss is not a model failure. Do not swallow it in the fallback below.
+        if self._before_model_call is not None:
+            await self._before_model_call()
         try:
             async for chunk, outcome in self._router.stream(  # type: ignore[attr-defined]
                 effective,
