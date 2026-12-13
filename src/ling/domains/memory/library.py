@@ -207,7 +207,7 @@ async def read_library(
     session: AsyncSession, subject_id: str, *,
     actor_id: str, allow_actor_private: bool,
     limit: int, include: str | None, source: str | None = None, offset: int = 0,
-    query: str = "", object_id: str | None = None,
+    query: str = "", object_id: str | None = None, memory_id: str | None = None,
     conversation_scope: Literal["private", "group"] | None = None,
     kind: LibraryKind | None = None,
 ) -> dict[str, Any]:
@@ -217,14 +217,15 @@ async def read_library(
     }
     if source is not None:
         result.update(source=source)
-    if source is not None or query or object_id or conversation_scope or kind:
+    if source is not None or query or object_id or conversation_scope or kind or memory_id is not None:
         result.update(offset=offset)
     if await has_open_purge(session, subject_id=subject_id):
         result["extraction"] = {"state": "purging", "at": None}
         return result
 
+    include_other_types = source is None and memory_id is None
     if object_id == "self":
-        if source is not None or conversation_scope is not None or kind not in {None, "episode"}:
+        if not include_other_types or conversation_scope is not None or kind not in {None, "episode"}:
             return result
         records = await SelfTimelineService(session, actor_id=actor_id).library_records(
             allow_actor_private=allow_actor_private,
@@ -284,6 +285,13 @@ async def read_library(
         )
 
     now = utcnow()
+    # The exact link targets a MemoryRow. As on the graph, a source may
+    # have expired since the link was shown. Ordinary browsing keeps history.
+    if memory_id is not None:
+        memory_query = memory_query.where(
+            MemoryRow.id == memory_id,
+            or_(MemoryRow.valid_until.is_(None), MemoryRow.valid_until > now),
+        )
     queries = []
     if kind in {None, "episode", "assertion", "procedure", "impression"}:
         if kind == "impression":
@@ -295,11 +303,11 @@ async def read_library(
         queries.append(memory_query.with_only_columns(
             MemoryRow.id, MemoryRow.created_at, literal("memory").label("record_type"),
         ))
-    if source is None and kind in {None, "episode"}:
+    if include_other_types and kind in {None, "episode"}:
         queries.append(episode_query.with_only_columns(
             MemoryEpisode.id, MemoryEpisode.created_at, literal("experience").label("record_type"),
         ))
-    if source is None and not object_id and conversation_scope is None and kind in {None, "knowledge"}:
+    if include_other_types and not object_id and conversation_scope is None and kind in {None, "knowledge"}:
         topic = func.normalize(KnowledgeItem.topic, literal_column("NFKC"))
         claim = func.normalize(KnowledgeItem.claim, literal_column("NFKC"))
         queries.append(select(
@@ -308,7 +316,7 @@ async def read_library(
             knowledge_visible_to(subject_id), current_knowledge(now),
             *(or_(topic.icontains(term, autoescape=True), claim.icontains(term, autoescape=True)) for term in terms),
         ))
-    if source is None and not object_id and conversation_scope != "group" and kind in {None, "plan"}:
+    if include_other_types and not object_id and conversation_scope != "group" and kind in {None, "plan"}:
         commitment_text = func.normalize(CommitmentRow.text, literal_column("NFKC"))
         queries.append(select(
             CommitmentRow.id, CommitmentRow.created_at, literal("commitment").label("record_type"),
@@ -316,7 +324,7 @@ async def read_library(
             CommitmentRow.actor_id == actor_id, CommitmentRow.subject_id == subject_id, commitment_source_available(),
             *(commitment_text.icontains(term, autoescape=True) for term in terms),
         ))
-    if source is None and not object_id and conversation_scope != "group" and kind in {None, "material"}:
+    if include_other_types and not object_id and conversation_scope != "group" and kind in {None, "material"}:
         description = func.normalize(MediaEvidenceRow.description, literal_column("NFKC"))
         queries.append(select(
             MediaEvidenceRow.id, MediaEvidenceRow.created_at, literal("material").label("record_type"),

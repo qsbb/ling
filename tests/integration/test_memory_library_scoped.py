@@ -9,6 +9,7 @@ from ling.domains.memory import library
 from ling.infra.db import session_scope
 from ling.infra.models import (
     ActorAccount,
+    MemoryEpisode,
     MemoryImportForgetMarker,
     MemoryRow,
     Subject,
@@ -76,6 +77,9 @@ async def test_library_uses_authenticated_account_pairs_for_count_and_page(
         assert page["total"] == len(expected) and not page["has_more"]
 
     await check({"regular", "other_valid", "alias", "local"})
+    assert (await fetch(memory_id="regular"))["total"] == 1
+    for denied in ("bad_pair", "bad_owner", "unverified", "wrong_binding", "other_subject", "forgotten"):
+        assert (await fetch(memory_id=denied, include="all"))["memories"] == []
     first = await fetch(q="orchard", limit=2)
     last = await fetch(q="orchard", limit=2, offset=2)
     assert first["total"] == last["total"] == 4 and first["has_more"] and not last["has_more"]
@@ -86,6 +90,60 @@ async def test_library_uses_authenticated_account_pairs_for_count_and_page(
         await session.execute(update(ActorAccount).where(ActorAccount.id == "first").values(revoked_at=utcnow()))
         session.add(User(id="alias-login", username="alias-login", password_hash="unused", subject_id="alias"))
     await check({"other_valid", "local"})
+    assert (await fetch(memory_id="regular"))["total"] == 0
+    assert (await fetch(memory_id="alias"))["total"] == 0
     async with session_scope() as session:
         await session.execute(update(ActorAccount).where(ActorAccount.id == "first").values(revoked_at=None))
     await check({"regular", "other_valid", "local"})
+    assert (await fetch(memory_id="regular"))["total"] == 1
+
+
+async def test_library_exact_id_cannot_fall_back_to_other_records(logged_in: TestEnv) -> None:
+    from ling.domains.memory.purge import request_purge
+
+    owner = logged_in.subject_id
+    async with session_scope() as session:
+        for key in ("first", "second", "expired", "archived", "withdrawn"):
+            session.add(MemoryRow(
+                id=key, subject_id=owner, kind="assertion", text=f"orchard {key}",
+                origin="user_statement", visibility="subject_private",
+                valid_until=utcnow() if key == "expired" else None,
+                archived_at=utcnow() if key == "archived" else None,
+                retracted=key == "withdrawn",
+            ))
+        # Identifiers are only unique inside a table.
+        for key in ("first", "episode_only"):
+            session.add(MemoryEpisode(
+                id=key, subject_id=owner, window_id="window", summary=f"other {key}",
+                origin="user_statement", visibility="subject_private",
+            ))
+
+    async def locate(key: str, **filters):
+        response = await logged_in.client.get("/v1/memory", params={
+            "view": "library", "memory_id": key, **filters,
+        })
+        assert response.status_code == 200, response.text
+        page = response.json()
+        assert page["total"] == len(page["memories"]) and not page["has_more"]
+        return [(m["record_type"], m["memory_id"]) for m in page["memories"]]
+
+    assert await locate("first") == [("memory", "first")]
+    assert await locate("second", q="orchard") == [("memory", "second")]
+    for key in ("missing", "episode_only", "expired", "archived", "withdrawn"):
+        assert await locate(key) == []
+    assert await locate("first", q="second") == []
+    assert await locate("first", kind="episode") == []
+    assert await locate("first", object_id="self") == []
+    assert await locate("first", kind="knowledge") == []
+    assert await locate("expired", include="all") == []
+    assert await locate("archived", include="archived") == [("memory", "archived")]
+    assert await locate("withdrawn", include="retracted") == [("memory", "withdrawn")]
+    assert (await logged_in.client.get("/v1/memory?memory_id=first")).status_code == 422
+    for invalid in ("", " ", "first/second", "a" * 65, "first\x00"):
+        response = await logged_in.client.get("/v1/memory", params={"view": "library", "memory_id": invalid})
+        assert response.status_code == 422
+    duplicate = await logged_in.client.get("/v1/memory?view=library&memory_id=second&memory_id=first")
+    assert duplicate.status_code == 422
+    async with session_scope() as session:
+        await request_purge(session, subject_id=owner)
+    assert await locate("first") == []

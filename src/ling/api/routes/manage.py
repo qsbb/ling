@@ -210,6 +210,7 @@ async def pin_conversation_message(
 
 @router.get("/memory")
 async def list_memory(
+    request: Request,
     auth: CurrentAuth,
     session: DbSession,
     settings: SettingsDep,
@@ -231,6 +232,10 @@ async def list_memory(
     ] = None,
     view: Literal["library"] | None = None,
     source: Literal["astrbot_memory_companion"] | None = None,
+    memory_id: Annotated[
+        str | None,
+        Query(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$", description="仅在记忆库中定位单条记忆。"),
+    ] = None,
     object_id: Annotated[str | None, Query(max_length=64)] = None,
     conversation_scope: Literal["private", "group"] | None = None,
     kind: LibraryKind | None = None,
@@ -261,7 +266,11 @@ async def list_memory(
             ErrorCode.invalid_request, "请在记忆库视图中输入有效的搜索内容",
             status_code=422, field="q",
         )
-    paged = bool(source or query or object_id or conversation_scope or kind)
+    if memory_id is not None and (view != "library" or len(request.query_params.getlist("memory_id")) != 1):
+        raise LingError(
+            ErrorCode.invalid_request, "请在记忆库中指定一条记忆", status_code=422, field="memory_id",
+        )
+    paged = bool(source or query or object_id or conversation_scope or kind or memory_id)
     if (paged and view != "library") or (offset and not paged):
         raise LingError(
             ErrorCode.invalid_request, "请在记忆库视图中按搜索内容、来源或对象翻页", status_code=422,
@@ -269,6 +278,7 @@ async def list_memory(
     if view == "library":
         return await read_library(
             session, auth.user.subject_id, limit=limit, include=include, source=source,
+            memory_id=memory_id,
             offset=offset, query=query, object_id=object_id, conversation_scope=conversation_scope, kind=kind,
             actor_id=settings.actor_id, allow_actor_private=auth.user.role == "owner",
         )
