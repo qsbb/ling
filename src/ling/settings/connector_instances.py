@@ -36,6 +36,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -241,25 +242,30 @@ class ConnectorInstanceService:
         row = await self.get(scope=scope, instance_id=DEFAULT_INSTANCE_ID)
         if row is not None:
             return row
-        created = ConnectorInstance(
-            scope=scope,
-            instance_id=DEFAULT_INSTANCE_ID,
-            display_name=DEFAULT_INSTANCE_ID,
-            enabled=True,
-            created_at=self._clock(),  # type: ignore[operator]
-            created_by=None,
+        # 首次入站与配置保存可能并发补建。由数据库等待冲突事务结束，
+        # 不让唯一键冲突破坏调用者的事务，也不覆盖对方已保存的名称或启停状态。
+        await self._session.execute(
+            insert(ConnectorInstance)
+            .values(
+                scope=scope,
+                instance_id=DEFAULT_INSTANCE_ID,
+                display_name=DEFAULT_INSTANCE_ID,
+                enabled=True,
+                created_at=self._clock(),  # type: ignore[operator]
+                created_by=None,
+            )
+            .on_conflict_do_nothing()
         )
-        self._session.add(created)
-        try:
-            await self._session.flush()
-        except IntegrityError:
-            # 并发：两个请求同时补建，只有一个能过主键。撞了就重读。
-            self._session.expunge(created)
-            existing = await self.get(scope=scope, instance_id=DEFAULT_INSTANCE_ID)
-            if existing is not None:
-                return existing
-            raise
-        return created
+        row = await self.get(scope=scope, instance_id=DEFAULT_INSTANCE_ID)
+        if row is None:
+            # 只有显示名相同的其他实例无法充当默认实例。
+            raise ConnectorInstanceError(
+                "duplicate_display_name",
+                "默认实例的显示名已被占用",
+                status_code=409,
+                name="display_name",
+            )
+        return row
 
     # ------------------------------------------------------------ 写
 

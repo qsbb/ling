@@ -199,11 +199,20 @@ async def _require_live_connector_instance(
 ) -> ConnectorInstance | None:
     _require_instance_scope(scope)
     if instance_id == DEFAULT_INSTANCE_ID and create_default:
-        from ling.settings.connector_instances import ConnectorInstanceService
-
-        row: ConnectorInstance | None = await ConnectorInstanceService(session).ensure_default(
-            scope=scope
+        from ling.settings.connector_instances import (
+            ConnectorInstanceError,
+            ConnectorInstanceService,
         )
+
+        try:
+            row: ConnectorInstance | None = await ConnectorInstanceService(session).ensure_default(
+                scope=scope
+            )
+        except ConnectorInstanceError as exc:
+            raise LingError(
+                ErrorCode.conflict, exc.message, status_code=exc.status_code,
+                detail=exc.code, field=exc.name,
+            ) from exc
     else:
         row = await session.get(ConnectorInstance, (scope, instance_id))
     if row is None and instance_id == DEFAULT_INSTANCE_ID and not create_default:
