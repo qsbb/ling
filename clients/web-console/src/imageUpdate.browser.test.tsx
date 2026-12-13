@@ -346,7 +346,7 @@ describe('更新任务进度入口', () => {
     }, 30_000);
   }
 
-  it('成功后把旧 API 的进行中文案显示为已完成验证', async () => {
+  it('执行结束但缺少三项核验依据时显示待核验', async () => {
     if (!browser) throw new Error(`浏览器不可用：${launchError}`);
     const page = await browser.newPage({ viewport: { width: 375, height: 800 } });
     try {
@@ -360,7 +360,8 @@ describe('更新任务进度入口', () => {
       });
       await page.getByTestId('image-update-last-progress').click();
       const detail = page.getByTestId('image-update-task-detail');
-      await expect.poll(() => detail.innerText()).toContain('已验证新版本');
+      await expect.poll(() => detail.innerText()).toContain('更新已执行，版本待核验');
+      expect(await detail.innerText()).not.toContain('已验证新版本');
       expect(await detail.innerText()).not.toContain('正在验证新版本');
       expect(await detail.innerText()).not.toContain('镜像下载阶段');
     } finally {

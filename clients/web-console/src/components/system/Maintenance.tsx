@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, ApiError } from '../../api';
-import { imageUpdateStageLabel, imageUpdateTaskStateText, imageUpdateVerification } from '../../about/image';
+import { imageUpdateStageLabel, imageUpdateTaskStateText, imageUpdateVerification, imageVerificationResult } from '../../about/image';
 import { describeJob, describeStage } from '../../about/source';
 import { navigate } from '../../route';
 import { system, type Check, type Preview, type Task } from './client';
@@ -250,16 +250,19 @@ function UpdateRecord({ id }: { id: string }) {
       if (image.task?.request_id === id) {
         const task = image.task;
         return {
-          title: imageUpdateTaskStateText(task.state),
+          title: task.state === 'succeeded'
+            ? imageVerificationResult(task, image.current) : imageUpdateTaskStateText(task.state),
           description: imageUpdateStageLabel(task.stage),
-          checks: imageUpdateVerification(task, image.current),
+          checks: task.state === 'succeeded' || task.stage === 'verify' || task.state === 'needs_manual'
+            ? imageUpdateVerification(task, image.current) : [],
         };
       }
       return image.request?.request_id === id ? { title: '等待更新器接收', description: '已提交', checks: [] } : null;
     }
     const job = (await api.updateStatus(signal)).current_job;
     if (!job || job.request_id !== id) return null;
-    const view = describeJob(job, null, 'ok');
+    const commit = job.state === 'succeeded' ? (await api.version()).commit : null;
+    const view = describeJob(job, commit, 'ok');
     return { title: view.title, description: describeStage(job.stage) + ' · ' + view.detail, checks: [] };
   }, [id]);
   const source = useRead(read, 10000);

@@ -590,7 +590,7 @@ function verificationValue(
     label,
     expected,
     actual,
-    ok: expected === null || actual === null ? null : expected === actual,
+    ok: !expected?.trim() || !actual?.trim() ? null : expected === actual,
   };
 }
 
@@ -618,6 +618,13 @@ export function imageUpdateVerification(
       task?.migration?.current_after ?? null,
     ),
   ];
+}
+
+export function imageVerificationResult(task: ImageUpdateTaskV2, current: ImageUpdateCurrentV2 | null): string {
+  const values = imageUpdateVerification(task, current);
+  if (values.some((check) => check.ok === false)) return '更新已执行，核验结果与目标不符';
+  if (values.some((check) => check.ok === null)) return '更新已执行，版本待核验';
+  return '已验证新版本';
 }
 
 export type ImageUpdateActionKind =

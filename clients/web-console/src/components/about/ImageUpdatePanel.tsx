@@ -28,6 +28,7 @@ import {
   imageUpdateStageLabel,
   imageUpdateTaskStateText,
   imageUpdateVerification,
+  imageVerificationResult,
   imageUpdaterStateLabel,
   imageVersionLabel,
   shortDigestRef,
@@ -71,7 +72,7 @@ export function ImageUpdatePanel(props: ImageUpdatePanelProps) {
   const task = view?.task ?? null;
   let taskStage = imageUpdateStageLabel(task?.stage);
   if (task?.state === 'running' && task.stage_message) taskStage = task.stage_message;
-  if (task?.state === 'succeeded' && task.stage === 'verify') taskStage = '已验证新版本';
+  if (task?.state === 'succeeded' && task.stage === 'verify') taskStage = imageVerificationResult(task, current);
   const progressKnown =
     task !== null &&
     (['succeeded', 'queued', 'pending'].includes(task.state) ||

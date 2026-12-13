@@ -160,6 +160,37 @@ it('暂停冻结已读行，断线后按原游标补读并显示缺口', async (
   expect(fetch.mock.calls.at(-1)?.[0]).not.toContain('after=');
 });
 
+it.each([
+  ['a', '已验证新版本'],
+  ['b', '更新已执行，核验结果与目标不符'],
+  [null, '更新已执行，版本待核验'],
+  ['', '更新已执行，版本待核验'],
+])('镜像任务区分三项齐全、冲突、证据不足（%s）', async (commit, title) => {
+  mount('tasks', '/settings/maintenance?view=tasks&update=current', (url) =>
+    url.endsWith('image-update') ? json({
+      current: { digest: 'digest', commit },
+      task: {
+        request_id: 'current', state: 'succeeded', stage: 'verify',
+        target: { digest: 'digest', commit: 'a' }, migration: { current_after: 'head', target_head: 'head' },
+      },
+    }) : json({ items: [] }));
+  expect(await screen.findByText(title as string)).toBeTruthy();
+});
+
+it('源码任务与当前进程提交一致才显示已完成，读取任务不提交更新', async () => {
+  const commit = 'a'.repeat(40);
+  const { fetch } = mount('tasks', '/settings/maintenance?view=tasks&update=current', (url) => {
+    if (url.endsWith('image-update')) return json({ image_mode: false });
+    if (url.endsWith('/version/update')) return json({ current_job: {
+      request_id: 'current', state: 'succeeded', stage: 'verify', target_commit: commit,
+    } });
+    if (url.endsWith('/version')) return json({ commit });
+    return json({ items: [] });
+  });
+  expect(await screen.findByText('更新完成')).toBeTruthy();
+  expect(fetch.mock.calls.some(([, init]) => init.method === 'POST')).toBe(false);
+});
+
 it('维护任务只读取对应更新号，不能拿另一任务冒充成功', async () => {
   const { fetch } = mount('tasks', '/settings/maintenance?view=tasks&update=old', (url) =>
     url.endsWith('image-update') ? json({ task: { request_id: 'other', state: 'succeeded' } }) : json({ items: [] }));
