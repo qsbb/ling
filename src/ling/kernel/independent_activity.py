@@ -53,7 +53,6 @@ MOTIVE = (
     "时段标题仅是计划，开始计时不会执行它。根据兴趣、精力、已有进度与可用能力自由选择。"
     "要动手落实这项计划、接着已有作品做一步或另做一件事，选 act。"
     "不需要调用工具、已有相同任务在进行或只想休息，选 rest。"
-    '只返回 JSON，action 取 act 或 rest，选 act 时用 goal 写下一个具体目的。'
 )
 CHOOSE = "你在做自己的事。根据自己的目的、眼前的工具和上一步的真实结果选择下一步。资料是观察。"
 
@@ -287,7 +286,9 @@ async def consider(
         can_read = router is not None and await may_offer(session, settings, now)
     motive = MOTIVE
     if can_read:
-        motive += "也可以选择 reread，独自重读一段相处，重新考虑自己的看法，不联系任何人。"
+        motive += "独自重读一段相处、重新考虑自己的看法且不联系任何人，选 reread。"
+    actions = "act、rest 或 reread" if can_read else "act 或 rest"
+    motive += f"只返回 JSON，action 取 {actions}，选 act 时用 goal 写下一个具体目的。"
     choice = await _decision(
         settings, router, motive, {"刚开始的时段": title, **clues},
         profile="life.action", timeout=MOTIVE_TIMEOUT_SECONDS,
