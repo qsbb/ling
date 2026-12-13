@@ -66,15 +66,23 @@ def _provider(
     config: EffectiveConfig | None,
     binding: ProfileBinding,
     kinds: ProviderKind | tuple[ProviderKind, ...],
-) -> ProviderConfig | None:
-    """绑定指向的供应商；不存在/已停用/kind 不对都返回 None。"""
+) -> tuple[ProviderConfig, str] | None:
+    """按适配器实际发送的模型 ID 检查目录，装配与设置页共用这个结果。"""
     if config is None:
         return None
     cfg = config.providers.get(binding.provider_id)
     allowed = {kinds.value} if isinstance(kinds, ProviderKind) else {k.value for k in kinds}
-    if cfg is None or not cfg.enabled or cfg.kind not in allowed:
+    if cfg is None or cfg.kind not in allowed:
         return None
-    return cfg
+    model = (binding.model_id or "").strip()
+    if not model:
+        if cfg.kind == ProviderKind.cloudflare_embedding.value:
+            model = _DEFAULT_EMBED_MODEL
+        elif cfg.kind == ProviderKind.siliconflow_rerank.value:
+            model = _DEFAULT_RERANK_MODEL
+    if not config.is_usable(binding.provider_id, model):
+        return None
+    return cfg, model
 
 
 def _unusable(profile: str, binding: ProfileBinding, reason: str) -> None:
@@ -123,26 +131,23 @@ def build_embedding(
     """
     binding = _binding(config, EMBED_PROFILE)
     if binding is not None:
-        provider = _provider(config, binding, _EMBED_KINDS)
-        if provider is None:
+        resolved = _provider(config, binding, _EMBED_KINDS)
+        if resolved is None:
             _unusable(
                 EMBED_PROFILE,
                 binding,
-                "供应商不存在、已停用或不是支持的嵌入供应商类型",
+                "嵌入供应商或模型不可用，请检查类型、模型 ID 和启用状态",
             )
             return None
+        provider, model = resolved
         secret = secret_reader(provider.provider_id) if secret_reader else None
         if not secret:
             _unusable(EMBED_PROFILE, binding, "还没有保存密钥")
             return None
         if provider.kind == ProviderKind.openai_embedding.value:
             base_url = (provider.base_url or "").strip()
-            model = (binding.model_id or "").strip()
             if not base_url:
                 _unusable(EMBED_PROFILE, binding, "缺少 base_url")
-                return None
-            if not model:
-                _unusable(EMBED_PROFILE, binding, "缺少 model_id")
                 return None
             try:
                 from ling.models.openai_embedding import OpenAICompatibleEmbedding
@@ -171,7 +176,7 @@ def build_embedding(
             return CloudflareEmbedding(
                 account_id=account_id,
                 api_key=secret,
-                model=(binding.model_id or "").strip() or _DEFAULT_EMBED_MODEL,
+                model=model,
                 base_url=provider.base_url,
                 timeout_seconds=provider.timeout_seconds,
             )
@@ -191,8 +196,11 @@ def embedding_source(config: EffectiveConfig | None = None) -> str | None:
     """
     binding = _binding(config, EMBED_PROFILE)
     if binding is not None:
-        provider = _provider(config, binding, _EMBED_KINDS)
-        if provider is not None and provider.has_secret:
+        resolved = _provider(config, binding, _EMBED_KINDS)
+        if resolved is not None:
+            provider, _ = resolved
+            if not provider.has_secret:
+                return None
             if provider.kind == ProviderKind.openai_embedding.value and not (
                 provider.base_url or ""
             ).strip():
@@ -237,26 +245,23 @@ def build_reranker(
     """构造重排提供方。优先级与 ``build_embedding`` 相同。"""
     binding = _binding(config, RERANK_PROFILE)
     if binding is not None:
-        provider = _provider(config, binding, _RERANK_KINDS)
-        if provider is None:
+        resolved = _provider(config, binding, _RERANK_KINDS)
+        if resolved is None:
             _unusable(
                 RERANK_PROFILE,
                 binding,
-                "供应商不存在、已停用或不是支持的重排供应商类型",
+                "重排供应商或模型不可用，请检查类型、模型 ID 和启用状态",
             )
             return None
+        provider, model = resolved
         secret = secret_reader(provider.provider_id) if secret_reader else None
         if not secret:
             _unusable(RERANK_PROFILE, binding, "还没有保存密钥")
             return None
         if provider.kind == ProviderKind.openai_rerank.value:
             base_url = (provider.base_url or "").strip()
-            model = (binding.model_id or "").strip()
             if not base_url:
                 _unusable(RERANK_PROFILE, binding, "缺少 base_url")
-                return None
-            if not model:
-                _unusable(RERANK_PROFILE, binding, "缺少 model_id")
                 return None
             try:
                 from ling.models.openai_embedding import OpenAICompatibleRerank
@@ -275,7 +280,7 @@ def build_reranker(
 
             return SiliconFlowRerank(
                 api_key=secret,
-                model=(binding.model_id or "").strip() or _DEFAULT_RERANK_MODEL,
+                model=model,
                 base_url=provider.base_url or _DEFAULT_RERANK_BASE,
                 timeout_seconds=provider.timeout_seconds,
             )
@@ -289,8 +294,11 @@ def rerank_source(config: EffectiveConfig | None = None) -> str | None:
     """这份重排能力从哪来：``binding`` / ``env`` / None。"""
     binding = _binding(config, RERANK_PROFILE)
     if binding is not None:
-        provider = _provider(config, binding, _RERANK_KINDS)
-        if provider is not None and provider.has_secret:
+        resolved = _provider(config, binding, _RERANK_KINDS)
+        if resolved is not None:
+            provider, _ = resolved
+            if not provider.has_secret:
+                return None
             if provider.kind == ProviderKind.openai_rerank.value and not (
                 provider.base_url or ""
             ).strip():

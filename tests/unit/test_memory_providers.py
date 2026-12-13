@@ -21,6 +21,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from ling.domains.memory.providers import (
@@ -33,7 +35,7 @@ from ling.domains.memory.providers import (
 )
 from ling.models.cloudflare_embedding import CloudflareEmbedding
 from ling.models.siliconflow_rerank import SiliconFlowRerank
-from ling.ports.config import EffectiveConfig, ProfileBinding, ProviderConfig
+from ling.ports.config import EffectiveConfig, ProfileBinding, ProviderConfig, ProviderModel
 
 # 环境变量的完整组合：只留测试关心的几项，避免开发机 shell 漏进来。
 EMBED_ENV = {
@@ -133,6 +135,71 @@ def _rerank_config(
             )
         },
     )
+
+
+@pytest.mark.parametrize(
+    ("kind", "binding_id", "model_id"),
+    [
+        ("cloudflare_embedding", " custom ", "custom"),
+        ("cloudflare_embedding", "", "@cf/baai/bge-m3"),
+        ("openai_embedding", "custom", "custom"),
+        ("siliconflow_rerank", "custom", "custom"),
+        ("siliconflow_rerank", " ", "BAAI/bge-reranker-v2-m3"),
+        ("openai_rerank", " custom ", "custom"),
+    ],
+)
+@pytest.mark.parametrize("enabled", [True, False, None], ids=["enabled", "disabled", "unlisted"])
+def test_retrieval_checks_the_model_actually_sent(
+    monkeypatch: pytest.MonkeyPatch, kind: str, binding_id: str, model_id: str, enabled: bool | None
+) -> None:
+    _set_env(monkeypatch, {**EMBED_ENV, **RERANK_ENV})
+    base_url = "https://fixture.invalid/v1"
+    if kind.endswith("embedding"):
+        config = _embed_config(provider_kind=kind, model=binding_id, base_url=base_url)
+        build, source = build_embedding, embedding_source
+    else:
+        config = _rerank_config(provider_kind=kind, model=binding_id, base_url=base_url)
+        build, source = build_reranker, rerank_source
+    assert source() == SOURCE_ENV and build() is not None
+    (provider,) = config.providers.values()
+    models: tuple[ProviderModel, ...] = (ProviderModel("other", enabled=False),)
+    if enabled is not None:
+        models += (ProviderModel(model_id, enabled=enabled),)
+    config = replace(config, providers={provider.provider_id: replace(provider, models=models)})
+    reads = []
+
+    def read_secret(pid: str) -> str:
+        reads.append(pid)
+        return "fixture"
+
+    service = build(config, secret_reader=read_secret)
+    if enabled is False:
+        assert service is None
+        assert source(config) is None
+        assert reads == []
+    else:
+        assert service is not None and service.model_id == model_id
+        assert source(config) == SOURCE_BINDING
+        assert reads == [provider.provider_id]
+
+
+@pytest.mark.parametrize(
+    ("config", "build", "source"),
+    [
+        (
+            _embed_config(
+                provider_kind="openai_embedding", model="", base_url="https://fixture.invalid/v1"
+            ),
+            build_embedding,
+            embedding_source,
+        ),
+        (_rerank_config(provider_kind="openai_rerank", model=" "), build_reranker, rerank_source),
+    ],
+)
+def test_compatible_retrieval_needs_an_explicit_model(monkeypatch, config, build, source):
+    _set_env(monkeypatch, {**EMBED_ENV, **RERANK_ENV})
+    assert build(config, secret_reader=lambda _: "fixture") is None
+    assert source(config) is None
 
 
 # ---------------------------------------------------------------- 嵌入：三种情况

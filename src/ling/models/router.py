@@ -197,6 +197,8 @@ class ModelRouter:
             return binding
         if not binding.fallback_provider_id or not binding.fallback_model_id:
             return None
+        if not config.is_usable(binding.fallback_provider_id, binding.fallback_model_id):
+            return None
         # 回退候选只换"谁"，不换超时/额度：那些跟着 provider 走，
         # 由 `_request_for` 从 ProviderConfig 里取。
         return ProfileBinding(
