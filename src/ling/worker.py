@@ -759,7 +759,10 @@ async def handle_memory_extract(payload: dict) -> None:
         # **第二次栅栏**：模型提炼是慢操作（可能几十秒）。前面那次检查之后
         # 用户完全可能已经点了删除——不在这里再确认一次，提炼结果就会在
         # 删除之后写回去，等于删除失败。这是"边删边写"最真实的窗口。
-        await session.execute(select(Subject.id).where(Subject.id == subject_id).with_for_update())
+        subjects = reflection.contributors(subject_id, previous_view, group_view) if revisions else [subject_id]
+        await session.execute(
+            select(Subject.id).where(Subject.id.in_(subjects)).order_by(Subject.id).with_for_update()
+        )
         if source is not None:
             source = await session.get(Message, source.id, populate_existing=True, with_for_update=True)
             if (

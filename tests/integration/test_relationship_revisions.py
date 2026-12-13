@@ -224,3 +224,50 @@ async def test_private_views_are_owner_self_only_and_never_handwritten(logged_in
         assert (await owner.post("/v1/relationship/events", json={
             "kind": kind, "origin": "model_inference", "source_event_ids": [source], "note": "伪造",
         })).status_code == 422
+
+
+async def test_group_revision_depends_on_every_contributor_and_does_not_follow_a_speaker(
+    logged_in, extractor, monkeypatch,
+):
+    from unittest.mock import AsyncMock
+
+    from ling.domains.awareness.service import AwarenessService, IsolationMode
+    from tests.integration.test_relationship_reflection import _seed_exchange
+
+    class Connector:
+        async def whole_group_history(self, ref):
+            return frozenset({"platform-1", "platform-2"})
+
+    monkeypatch.setattr(worker, "_connector_for_window", AsyncMock(return_value=Connector()))
+    await _allow_group_history(logged_in)
+    wid = await _group_window(logged_in)
+    async with session_scope() as db:
+        db.add_all([Subject(id=s, display_name="同名", trust_level="known") for s in ("one", "two")])
+    for index, author in enumerate(("one", "two"), 1):
+        async with session_scope() as db:
+            source, reply = await _seed_exchange(db, wid, author, index)
+            payload = dict(
+                window_id=wid, turn_id=source.turn_id, subject_id=author,
+                source_visibility="group_scope", user_text=source.text, actor_text=reply.text,
+                read_confirmed_reply=True,
+            )
+        extractor.answer = json.dumps([{"relationship": {"view": f"发言者{index}"}},
+                                       {"group_relationship": {"view": f"读书群{index}"}}])
+        await worker.handle_memory_extract(payload)
+    assert "读书群1" in extractor.seen[-1] and "发言者1" not in extractor.seen[-1]
+    async with session_scope() as db:
+        window = await db.get_one(Window, wid)
+        opts = dict(
+            window=window, policy=MemoryPolicy(shared_events="enabled"),
+            group_sources=frozenset({"in-1", "in-2"}), subject_id="two",
+        )
+        collective = await review.current(db, **opts, group=True)
+        assert collective and "读书群2" in collective.note
+        assert {"member:one", "member:two", "message:in-1", "message:in-2"} <= set(collective.refs)
+        individual = await review.current(db, **opts)
+        assert individual and "发言者2" in individual.note
+        await AwarenessService(db).set_mode("one", IsolationMode.sealed)
+        assert not (await review.current(db, **opts, group=True)).note
+        assert not (await review.current(db, **opts)).note
+        await AwarenessService(db).set_mode("one", IsolationMode.per_window)
+        assert not (await review.current(db, **opts, group=True)).note

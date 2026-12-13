@@ -9,7 +9,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts.v1 import Origin
-from ling.domains.awareness.service import AwarenessService
+from ling.domains.awareness.service import IsolationMode, PolicyView
 from ling.domains.relationship.concepts import Revision as Revision
 from ling.domains.relationship.concepts import parse_reflection as parse_reflection
 from ling.domains.relationship.service import RelationshipService
@@ -83,19 +83,31 @@ async def poll_source(
     return source
 
 
-async def _proof(db: AsyncSession, subject: str) -> tuple[str, ...] | None:
-    """Recheck identity, isolation epoch and deletion generation even after a slow model."""
-    person = await db.scalar(select(Subject).where(
-        Subject.id == subject, Subject.merged_into.is_(None), Subject.trust_level != "stranger",
-        ~open_purge_exists(subject),
-    ).execution_options(populate_existing=True))
-    if not person:
-        return None
-    await db.get(SessionPolicyRow, subject, populate_existing=True)
-    mode = await AwarenessService(db).policy(subject)
-    if not mode.allows_long_term_memory:
-        return None
-    return f"member:{subject}", f"epoch:{subject}:{mode.revision}:{person.forget_generation}"
+async def _proofs(db: AsyncSession, subjects: set[str]) -> dict[str, tuple[int, tuple[str, str]]]:
+    """Check all contributors in one snapshot, including deletion requests in flight."""
+    if not subjects:
+        return {}
+    rows = await db.execute(
+        select(Subject.id, Subject.forget_generation, SessionPolicyRow.mode, SessionPolicyRow.revision)
+        .outerjoin(SessionPolicyRow, SessionPolicyRow.subject_id == Subject.id)
+        .where(Subject.id.in_(subjects), Subject.merged_into.is_(None),
+               Subject.trust_level != "stranger", ~open_purge_exists(Subject.id))
+    )
+    result = {}
+    for sid, generation, mode, revision in rows:
+        # As in AwarenessService.policy, no row means per-window revision zero.
+        access = PolicyView(sid, IsolationMode(mode or "per_window"), int(revision or 0))
+        if access.allows_long_term_memory:
+            result[sid] = (access.revision, (f"member:{sid}", f"epoch:{sid}:{access.revision}:{generation}"))
+    return result
+
+
+def contributors(subject_id: str, *views: Reflection | None) -> list[str]:
+    people = {subject_id}
+    for view in views:
+        if view:
+            people.update(ref.removeprefix("member:") for ref in view.refs if ref.startswith("member:"))
+    return sorted(people)
 
 
 def events(window: Window, subject_id: str, *, group: bool):
@@ -139,10 +151,9 @@ async def evidence(
         return []
     group = window.visibility == "group_scope"
     members = {r.removeprefix("member:") for r in refs if r.startswith("member:")}
-    for sid in members:
-        proof = await _proof(db, sid)
-        if not proof or not set(proof).issubset(refs):
-            return []
+    verified = await _proofs(db, members)
+    if verified.keys() != members or any(not set(proof).issubset(refs) for _, proof in verified.values()):
+        return []
     for msg in messages:
         if any(_message_ref(ref, window, group_sources) not in refs for ref in msg.context_sources or []):
             return []
@@ -176,14 +187,14 @@ async def current(
             return None
     elif group or window.visibility not in {"subject_private", "window_private"} or window.subject_id != subject_id:
         return None
-    proof = await _proof(db, subject_id)
-    if not proof:
+    access = (await _proofs(db, {subject_id})).get(subject_id)
+    if not access:
         return None
-    mode = await AwarenessService(db).policy(subject_id)
+    revision, proof = access
     scope: tuple[str, ...] = (
         f"audience:{window.visibility}",
         f"persona:{window.persona_id if persona_id is None else persona_id}",
-        "revision:group" if group else f"revision:{mode.revision}",
+        "revision:group" if group else f"revision:{revision}",
         f"window:{window.id}",
     )
     if not group:
@@ -248,9 +259,10 @@ async def revise(
         if original is None:
             return
         context.append(original)
-    proof = await _proof(db, subject_id)
-    if not proof:
+    access = (await _proofs(db, {subject_id})).get(subject_id)
+    if not access:
         return
+    _, proof = access
     # Both optional outputs from one prompt inherit all of that prompt's evidence.
     sources = [f"message:{source.id}", f"message:{reply.id}"]
     if poll and source.id not in group_sources:

@@ -116,7 +116,9 @@ async def reconsider(settings: Settings, router: ModelRouter, *, now: datetime) 
     if not edit or edit.note == view.note:
         return
     async with session_scope() as db:
-        await db.execute(select(Subject.id).where(Subject.id == subject).with_for_update())
+        await db.execute(select(Subject.id).where(
+            Subject.id.in_(review.contributors(subject, view)),
+        ).order_by(Subject.id).with_for_update())
         live_window = await db.get(Window, window_id, with_for_update=True)
         if not live_window or live_window.actor_id != settings.actor_id:
             return
