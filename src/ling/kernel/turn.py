@@ -3057,6 +3057,7 @@ class TurnCoordinator:
                 config,
                 profile=profile,
                 messages=cast(list[ChatMessageIn], _repair_model_messages([*messages, follow_up])),
+                **_stream_privacy(messages),
             ):
                 if getattr(token, "stopped", False):
                     break
@@ -4269,9 +4270,7 @@ class TurnCoordinator:
             streamed = ""
             withheld_any = False
             try:
-                stream_scope: _StreamPrivacyOptions = ({} if allow_fallback and not any(
-                    m.images or m.videos for m in messages
-                ) else {"allow_fallback": False})
+                stream_scope = _stream_privacy(messages, allow_fallback=allow_fallback)
                 async for chunk, outcome in self._router.stream(
                     config, profile=profile,
                     messages=cast(list[ChatMessageIn], _repair_model_messages(messages)),
@@ -4379,9 +4378,7 @@ class TurnCoordinator:
                         definitions, role="assistant", allowed_tools=step_tools, stop_active=stop_active,
                     )
                 )
-                tool_stream_scope: _StreamPrivacyOptions = (
-                    {"allow_fallback": False} if not allow_fallback or any(m.images or m.videos for m in request_messages) else {}
-                )
+                tool_stream_scope = _stream_privacy(request_messages, allow_fallback=allow_fallback)
                 if pinned_target is not None:
                     tool_stream_scope["pinned_target"] = pinned_target
                 async for chunk, outcome in self._router.stream(
@@ -5004,6 +5001,15 @@ class _FloorState:
 class _StreamPrivacyOptions(TypedDict, total=False):
     allow_fallback: bool
     pinned_target: ModelTarget
+
+
+def _stream_privacy(
+    messages: Sequence[ChatMessageIn], *, allow_fallback: bool = True,
+) -> _StreamPrivacyOptions:
+    """正文、工具续轮和补写共享原件授权范围，任何一条历史消息都可能携带原件。"""
+    if not allow_fallback or any(message.images or message.videos for message in messages):
+        return {"allow_fallback": False}
+    return {}
 
 
 @dataclass
