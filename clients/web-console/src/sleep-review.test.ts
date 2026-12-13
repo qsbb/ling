@@ -149,9 +149,20 @@ describe('每晚的证据摘要', () => {
       ({ ...source, memory_id: String(i), text })) });
     const parts = reviewDigest(long);
     expect(parts).toHaveLength(3);
-    expect(parts[0]!.excerpt).toBe('🍃'.repeat(24) + '…');
+    expect(parts[0]!.excerpt).toBe('🍃'.repeat(30));
     expect(render(h(SleepReviewNightCard, { night: long }))).toContain('🍃'.repeat(30));
     expect(render(h(SleepReviewNightCard, { night: long }))).toContain('咖啡');
+  });
+
+  it('不把长句截成相反结论，索引按原位置打开完整证据', () => {
+    const source = night().items[0]!;
+    const premise = '明年我打算搬到南方工作，已经找好房子了。';
+    const text = premise + '这是之前说过的旧计划，最近情况有了变化，已经决定留在原地，不搬家。';
+    const sample = night({ items: [source, { ...source, memory_id: 'revised', text }] });
+    expect(reviewDigest(sample)[1]).toEqual({ excerpt: '第 2 条长记忆', indexes: [1], turns: 1 });
+    const html = render(h(SleepReviewNightCard, { night: sample }));
+    expect(html.split('data-testid="sleep-evidence"')[0]).not.toContain(premise);
+    expect(html).toContain(text);
   });
 
   it('状态变化时不从残留的条目拼出摘要', () => {

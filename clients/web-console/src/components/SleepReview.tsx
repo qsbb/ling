@@ -293,10 +293,9 @@ export function reviewDigest(night: SleepReviewNight) {
     indexes.push(index);
     groups.set(text, indexes);
   });
-  // 先按全文归并再缩短，避免把开头相同但结论相反的两条记忆混成一条。
+  // 不截断陈述，否定或更正可能出现在句末。过长时只给出能直达证据的索引。
   return Array.from(groups, ([text, indexes]) => {
-    const chars = Array.from(text);
-    const excerpt = chars.length > 24 ? chars.slice(0, 24).join('') + '…' : text;
+    const excerpt = Array.from(text).length > 48 ? `第 ${indexes[0]! + 1} 条长记忆` : text;
     const turns = new Set(indexes.map(index => night.items[index]!.turn_id)).size;
     return { excerpt, indexes, turns };
   }).sort((a, b) => b.turns - a.turns).slice(0, 3);
@@ -334,11 +333,11 @@ function ReviewMemories({ night, onOpenSource }: {
       <p className="sleep-digest" data-testid="sleep-digest" aria-label="当晚摘要">
         {digest.map(({ excerpt, turns, indexes }, index) => (
           <React.Fragment key={indexes[0]}>
-            {index > 0 && '，'}
-            {turns > 1 ? `${turns} 轮对话都提到` : index === 0 ? '聊到了' : '还谈到'}
+            {index > 0 && ' · '}
+            {turns > 1 && `${turns} 轮对话都提到`}
             <button type="button" title="展开原话" onClick={() => reveal(indexes)}>{excerpt}</button>
           </React.Fragment>
-        ))}。
+        ))}
       </p>
       <details ref={evidence} className="sleep-evidence" data-testid="sleep-evidence">
         <summary className="sleep-row__summary">查看全部 {night.items.length} 条记忆</summary>
