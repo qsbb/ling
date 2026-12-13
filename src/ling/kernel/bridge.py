@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import logging
 import random
 import re
@@ -43,9 +44,11 @@ from ling.contracts.v1 import (
 )
 from ling.domains.conversation.service import (
     PLATFORM_MESSAGE_ID_SCOPE,
+    PLATFORM_MESSAGE_ORIGIN_SCOPE,
     ConversationService,
     MessageView,
     ReplyReference,
+    platform_message_origin_key,
 )
 from ling.domains.identity.service import IdentityService
 from ling.domains.media.service import MediaEvidenceError, MediaEvidenceService
@@ -482,6 +485,7 @@ class InboundBridge:
         self._observe_only = observe_only
         self._reply_when_addressed = reply_when_addressed
         self._trusted_instance_key = trusted_instance_key
+        self._legacy_message_origin: str | None = None
         self._persona_id = persona_id
         self._actor_id = actor_id
         self._runtime_snapshot: RuntimeWindowSnapshot | None = None
@@ -625,6 +629,16 @@ class InboundBridge:
                 window.persona_id = str(runtime_snapshot.resolved.persona_id.value or "")
                 await self._session.flush()
 
+        client_turn_id = envelope.external_event_id
+        self._legacy_message_origin = None
+        if window.origin_status == "unknown" and self._trusted_instance_key is not None:
+            # 同一历史窗口内，两个实例的外部事件号可能完全相同。轮次和媒体
+            # 证据使用同一个有来源的键，渠道协议仍使用原始事件号。
+            origin = platform_message_origin_key(self._trusted_instance_key, envelope.window_ref)
+            client_turn_id = "legacy_" + hashlib.sha256((origin + client_turn_id).encode()).hexdigest()
+            if resume_message_id is None:
+                # 续跑不能替来源不明的历史消息补认当前实例。
+                self._legacy_message_origin = origin
         if not is_group and window.platform_identity is not None:
             # Equivalent OneBot transports may provision a different namespace
             # binding for the same verified native peer. The existing private
@@ -674,6 +688,7 @@ class InboundBridge:
             envelope,
             subject_id=subject_id,
             window_id=window.id,
+            source_event_id=client_turn_id,
             # 群窗口的 subject_id 是**主人**（见上面 window_subject 的取值）：
             # 主人授权一次 media.inbound，群里谁发的图都能被描述。
             # 私聊窗口下两者本来就是同一个人。
@@ -871,7 +886,7 @@ class InboundBridge:
             # A retry of the same @ must retain the original input even after it was seen.
             prior_turn = await self._session.scalar(select(Turn.id).where(
                 Turn.window_id == window.id,
-                Turn.client_turn_id == envelope.external_event_id[:128],
+                Turn.client_turn_id == client_turn_id[:128],
             ))
             wake_candidate = select(Message).where(
                 Message.window_id == window.id,
@@ -1216,8 +1231,8 @@ class InboundBridge:
             channel_mentioned=envelope.mentions_actor,
             replied_to_actor=replied_to_actor or (addressed and not envelope.mentions_actor),
             debug_target_is_other=debug_target_is_other,
-            **({"recent_exchange": exchange.note} if exchange else {}),
-            **({"interest_reply": True} if interest and interest.reason == "topic_interest" else {}),
+            recent_exchange=exchange.note if exchange else "",
+            interest_reply=interest is not None and interest.reason == "topic_interest",
             attention_note=ticket.note if ticket is not None else "",
         ) if not group_browse else None
         if decision is not None and not decision.respond and (command is None or is_group):
@@ -1345,7 +1360,7 @@ class InboundBridge:
         turn = await self._ensure_turn(
             conversation,
             window_id=window.id,
-            client_turn_id=envelope.external_event_id,
+            client_turn_id=client_turn_id,
             config_revision=effective.revision,
         )
         if interest is not None:
@@ -2008,6 +2023,11 @@ class InboundBridge:
                     from ling.kernel.qq_viewport import record_view_source
 
                     await record_view_source(self._session, message_id, envelope)
+                if self._legacy_message_origin is not None:
+                    await self._session.execute(pg_insert(IdempotencyKey).values(
+                        id=new_id("idem"), scope=PLATFORM_MESSAGE_ORIGIN_SCOPE,
+                        key=message_id, result_ref=self._legacy_message_origin,
+                    ).on_conflict_do_nothing(index_elements=[IdempotencyKey.scope, IdempotencyKey.key]))
                 await self._session.execute(
                     pg_insert(IdempotencyKey)
                     .values(
@@ -2262,6 +2282,7 @@ class InboundBridge:
         *,
         subject_id: str,
         window_id: str,
+        source_event_id: str | None = None,
         owner_subject_id: str | None = None,
     ) -> tuple[list[str], str | None]:
         """登记这条消息里的媒体证据，返回 (证据 id 列表, 失败原因)。
@@ -2309,7 +2330,7 @@ class InboundBridge:
                         window_id=window_id,
                         media_ref=ref,
                         kind=kind,
-                        source_event_id=envelope.external_event_id,
+                        source_event_id=source_event_id or envelope.external_event_id,
                         dedupe_by_ref=True,
                         consent_subjects=(owner_subject_id,) if owner_subject_id else (),
                     )

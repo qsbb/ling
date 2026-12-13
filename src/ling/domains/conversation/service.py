@@ -9,6 +9,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import re
 from collections.abc import Collection, Sequence
@@ -88,6 +90,13 @@ RECALLED_REPLY_EXCERPT = "原消息已撤回"
 _ATTACHMENT_KINDS = frozenset({"image", "sticker", "voice", "video", "file", "face"})
 _MESSAGE_ROLES = frozenset({"user", "actor", "system"})
 _WINDOWS_TABLE = cast(Table, Window.__table__)
+PLATFORM_MESSAGE_ORIGIN_SCOPE = "platform_message_origin"
+
+
+def platform_message_origin_key(instance_key: tuple[str, str], window_ref: str) -> str:
+    """固定长度的入站来源标记，不把历史窗口绑定到当前实例。"""
+    value = json.dumps([*instance_key, window_ref.strip()], ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(value.encode()).hexdigest()
 
 
 _WINDOW_CONTEXT_TTL_MINUTES = 120
@@ -1999,6 +2008,7 @@ class ConversationService:
             if len(exact) > 1:
                 return RetractOutcome(status="unmatched", reason="平台实例下存在多个匹配会话")
             window_ids = exact
+        exact_origin = bool(window_ids)
         if not window_ids:
             unknown = list((await self._session.scalars(
                 candidates.where(Window.origin_status == "unknown").limit(2)
@@ -2020,18 +2030,26 @@ class ConversationService:
             )
         # 本地 message_id ↔ 平台 message_id 的映射在 `idempotency_keys`
         # （`bridge._remember_platform_message_id` 写的那条），不新增表。
-        local_ids = (
-            (
-                await self._session.execute(
-                    select(IdempotencyKey.key).where(
-                        IdempotencyKey.scope == PLATFORM_MESSAGE_ID_SCOPE,
-                        IdempotencyKey.result_ref == mid,
-                    )
-                )
-            )
-            .scalars()
-            .all()
-        )
+        # 一个历史窗口可能由多个实例共用。查询时先限定窗口，再逐条核对来源，
+        # 包括已撤回记录，避免把其他实例的撤回误报成自己的重试。
+        origin = aliased(IdempotencyKey)
+        mappings = (await self._session.execute(
+            select(Message.id, origin.result_ref)
+            .join(IdempotencyKey, IdempotencyKey.key == Message.id)
+            .outerjoin(origin, and_(origin.scope == PLATFORM_MESSAGE_ORIGIN_SCOPE, origin.key == Message.id))
+            .where(Message.window_id == window_id, IdempotencyKey.scope == PLATFORM_MESSAGE_ID_SCOPE,
+                   IdempotencyKey.result_ref == mid)
+        )).all()
+        if trusted_instance_key is None:
+            if any(source is not None for _, source in mappings):
+                return RetractOutcome(status="unmatched", reason="撤回通知缺少消息所属实例")
+            local_ids = [key for key, _ in mappings]
+        else:
+            expected = platform_message_origin_key(trusted_instance_key, ref)
+            local_ids = [
+                key for key, source in mappings
+                if source == expected or (source is None and exact_origin)
+            ]
         if not local_ids:
             return RetractOutcome(
                 status="unmatched", reason="库里没有这条平台消息的映射"

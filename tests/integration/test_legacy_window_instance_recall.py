@@ -1,0 +1,165 @@
+"""同一历史群窗口不授予实例处理另一实例同号消息的权限。"""
+from __future__ import annotations
+
+import json
+import time
+
+import pytest
+from sqlalchemy import select
+
+from ling.domains.conversation.service import PLATFORM_MESSAGE_ID_SCOPE, ConversationService
+from ling.infra.db import session_scope
+from ling.infra.models import IdempotencyKey, Message, Window
+from tests.integration.test_connector_runtime_multi_acceptance import (
+    SELF_ID,
+    USER_ID,
+    _bind,
+    _chat,
+    _event,
+    _pair,
+    _post,
+    _save,
+)
+from tests.integration.test_connector_runtime_multi_acceptance import (
+    protocol_wire as protocol_wire,
+)
+from tests.integration.test_instance_policy_runtime import _publish_global_policy
+
+pytestmark = [pytest.mark.w0_web, pytest.mark.usefixtures("enabled_group_replies")]
+GROUP = 100200330
+REFERENCE = f"shared:group:{GROUP}"
+WINDOW = "shared_legacy_group"
+MID = 71801
+
+
+async def _ready(env, monkeypatch):
+    runtime = await _pair(env, "onebot")
+    enabled = await _save(env, "onebot", "alpha", {"LING_ONEBOT_SUPPORTS_GROUP": True}, generation=1)
+    assert enabled.status_code == 202, enabled.text
+    await _bind(env, "onebot")
+    chat = await _chat(env, monkeypatch)
+    # 两个已认证入口报告同一窗口，保留协议自身生成的账号、事件号与消息号。
+    for instance_id in ("alpha", "bravo"):
+        connector = runtime.connector("onebot", instance_id)
+        original = connector.normalize_inbound
+
+        def normalize(payload, _original=original):
+            return _original(payload).model_copy(update={"window_ref": REFERENCE})
+
+        monkeypatch.setattr(connector, "normalize_inbound", normalize)
+
+    async with session_scope() as session:
+        session.add(Window(
+            id=WINDOW, actor_id=env.settings.actor_id, persona_id="persona_ling",
+            subject_id=env.subject_id, channel="onebot", title=REFERENCE,
+            visibility="group_scope", origin_status="unknown", origin_manually_bound=True,
+            message_count=1,
+        ))
+        await session.flush()
+        session.add(Message(id="old", window_id=WINDOW, role="user", text="旧记录", sequence=1))
+        session.add(IdempotencyKey(
+            id="old_mapping", scope=PLATFORM_MESSAGE_ID_SCOPE, key="old", result_ref=str(MID),
+        ))
+    return chat
+
+
+def _message(name, *, mention):
+    body = json.loads(_event("onebot", name, message_id=MID))
+    body.update(message_type="group", group_id=GROUP, sub_type="normal")
+    if mention:
+        body["message"] = [
+            {"type": "at", "data": {"qq": SELF_ID}},
+            {"type": "text", "data": {"text": name}},
+        ]
+    return json.dumps(body).encode()
+
+
+async def _send(env, name, body):
+    response = await _post(env, "onebot", name, body)
+    assert response.status_code == 200 and response.json()["accepted"] is True, response.text
+    return response.json()
+
+
+async def _recall(env, name):
+    return await _send(env, name, json.dumps({
+        "time": int(time.time()), "self_id": int(SELF_ID), "post_type": "notice",
+        "notice_type": "group_recall", "message_id": MID,
+        "user_id": int(USER_ID), "group_id": GROUP,
+    }).encode())
+
+
+async def _users():
+    async with session_scope() as session:
+        window = await session.get(Window, WINDOW)
+        assert window.origin_status == "unknown" and window.trusted_instance_key is None
+        rows = await session.scalars(select(Message).where(Message.window_id == WINDOW, Message.role == "user"))
+        return {row.text: row for row in rows}
+
+
+async def test_identical_event_in_shared_group_has_two_independent_turns(
+    logged_in, protocol_wire, monkeypatch,
+):
+    chat = await _ready(logged_in, monkeypatch)
+    await _publish_global_policy(logged_in, {
+        "group_reply_delivery_enabled": True, "group_attention_deferred": False,
+        "group_mention_requires_reply": True, "rest_may_skip": False,
+    })
+    bodies = {name: _message(name, mention=True) for name in ("alpha", "bravo")}
+    result = {name: await _send(logged_in, name, body) for name, body in bodies.items()}
+    turns = {name: data.get("turn_id") for name, data in result.items()}
+    assert all(turns.values()) and turns["alpha"] != turns["bravo"], result
+    assert all(data["delivered"] for data in result.values()), result
+    users = await _users()
+    assert len(users) == 3
+    for name, body in bodies.items():
+        # 入站正文保留了协议 @ 标记。
+        assert [row.turn_id for text, row in users.items() if text.endswith(name)] == [turns[name]], users
+        assert (await _send(logged_in, name, body)).get("duplicate") is True
+    assert len(chat.requests) == 2
+    assert sorted(call["host"] for call in protocol_wire.calls if call["path"] == "/send_group_msg") == [
+        "alpha.onebot.example.test", "bravo.onebot.example.test",
+    ]
+    assert (await _recall(logged_in, "alpha"))["reason"] == "retracted"
+    users = await _users()
+    assert {row.turn_id for row in users.values() if row.retracted_at} == {turns["alpha"]}
+
+
+async def test_same_number_unseen_recall_only_retracts_the_reporting_instance(
+    logged_in, protocol_wire, monkeypatch,
+):
+    await _ready(logged_in, monkeypatch)
+    for name in ("alpha", "bravo"):
+        await _send(logged_in, name, _message(name, mention=False))
+    users = await _users()
+    assert set(users) == {"旧记录", "alpha", "bravo"}
+    assert users["alpha"].attention_state == users["bravo"].attention_state == "unseen"
+    async with session_scope() as session:
+        unauthenticated = await ConversationService(session).retract_message(
+            window_ref=REFERENCE, platform_message_id=str(MID),
+        )
+        assert unauthenticated.status == "unmatched"
+    result = await _recall(logged_in, "bravo")
+    assert result["reason"] == "retracted" and result["after_seen"] is False
+    users = await _users()
+    assert users["bravo"].retracted_at is not None
+    assert users["alpha"].retracted_at is None and users["旧记录"].retracted_at is None
+    assert (await _recall(logged_in, "bravo")).get("duplicate") is True
+    async with session_scope() as session:
+        unread = await ConversationService(session).unseen_messages(WINDOW)
+        assert users["alpha"].id in {row.message_id for row in unread}
+        assert users["bravo"].id not in {row.message_id for row in unread}
+    assert (await _recall(logged_in, "alpha"))["reason"] == "retracted"
+    after = await _users()
+    assert after["alpha"].retracted_at is not None and after["旧记录"].retracted_at is None
+    assert after["bravo"].retracted_at == users["bravo"].retracted_at
+
+
+async def test_foreign_instance_cannot_recall_even_a_unique_new_group_message(
+    logged_in, protocol_wire, monkeypatch,
+):
+    await _ready(logged_in, monkeypatch)
+    await _send(logged_in, "alpha", _message("alpha", mention=False))
+    assert (await _recall(logged_in, "bravo"))["reason"] == "unmatched"
+    assert (await _users())["alpha"].retracted_at is None
+    assert (await _recall(logged_in, "alpha"))["reason"] == "retracted"
+    assert (await _users())["alpha"].retracted_at is not None
