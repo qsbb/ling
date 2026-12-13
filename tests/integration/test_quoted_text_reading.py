@@ -32,7 +32,7 @@ def _model_choice(env, monkeypatch, *, action="read", payload=None, metadata=Non
 
     async def stream(config, *, messages, **kwargs):
         if messages[0].content == FILE_DECISION_PROMPT:
-            assert kwargs["profile"] == "dialogue.fast" and not kwargs["allow_fallback"]
+            assert kwargs["profile"] == "life.action" and not kwargs["allow_fallback"]
             request = json.loads(messages[1].content)
             seen.append(request["request"])
             if metadata is not None:

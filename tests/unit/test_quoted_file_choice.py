@@ -38,7 +38,7 @@ B = QuotedFileCandidate(5, "file", "B.md", None)
 async def test_choice_reads_only_on_small_explicit_action(chunks, candidates, implicit, expected):
     async def stream(config, *, messages, **kwargs):
         assert messages[0].content == FILE_DECISION_PROMPT
-        assert kwargs["profile"] == "dialogue.fast" and not kwargs["allow_fallback"]
+        assert kwargs["profile"] == "life.action" and not kwargs["allow_fallback"]
         user = json.loads(messages[1].content)
         assert user["request"] == "看你有没有空过一眼"
         assert user["quoted_attachment_metadata"][0] == {

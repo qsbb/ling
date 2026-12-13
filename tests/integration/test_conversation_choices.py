@@ -135,13 +135,16 @@ def model_outputs(monkeypatch, env, outputs):
     order = []
 
     async def model(config, *, profile, messages, **kw):
-        if profile == "dialogue.fast":
+        if profile in {"dialogue.fast", "life.action"}:
             if messages[0].content == RECALL_PROMPT:
+                assert profile == "life.action"
                 order.append("behavior")
                 x = '{"action":"continue"}'
             elif _is_choice_call(messages):
+                assert profile == "life.action"
                 x = '{"respond":true,"reason":"想接话","length":"normal"}'
             else:
+                assert profile == "dialogue.fast"
                 order.append("language")
                 x = outputs.pop(0)
             yield ModelChunk(delta=x), StreamOutcome()
