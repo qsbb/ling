@@ -58,6 +58,8 @@ class DecisionContext:
     explicitly_asked: bool = False
     # 消息是否只是表情/图片等无文本内容
     has_meaningful_text: bool = True
+    # A prior exchange informs the model. It grants no mention or quota exemption.
+    recent_exchange: str = ""
 
 
 # 「为什么没回」的**受控枚举**。

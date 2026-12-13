@@ -285,7 +285,7 @@ class AutonomyTurnService:
             return assessment.hard
 
         policy = _PolicyView() if direct_inbound_debug else await self._policy()
-        if direct_inbound_debug or not self._model_may_decide(ctx, policy, baseline):
+        if (direct_inbound_debug and not ctx.recent_exchange) or not self._model_may_decide(ctx, policy, baseline):
             return TurnChoice(
                 respond=baseline.decision is not TurnDecision.silence,
                 reason=baseline.reason,
@@ -498,14 +498,16 @@ def _describe(
 ) -> str:
     """把处境写成模型能用的判断依据。
 
-    刻意**不给**原始聊天记录——那会让模型倾向于"接上话题"，
-    而这里要它判断的是"该不该开口"。
+    群聊只附最近一次已送达、可核实的同人问答，由角色判断是否仍在对她说。
     """
     where = "群聊" if ctx.is_group else "私聊"
     parts = [f"场景：{where}"]
     if ctx.is_group:
         parts.append(f"是否被点名：{'是' if ctx.mentioned else '否'}")
-        parts.append(f"是否接着角色的话：{'是' if ctx.addressed_to_actor else '否'}")
+        if ctx.recent_exchange:
+            parts.append(f"可能在接上一轮，也可能已经换了话题。本群对话记录（仅作参考）：{ctx.recent_exchange}")
+        else:
+            parts.append(f"是否接着角色的话：{'是' if ctx.addressed_to_actor else '否'}")
         parts.append(f"近期角色已发言 {ctx.recent_actor_turns} 次")
     parts.append(f"是否问句：{'是' if ctx.is_question else '否'}")
     if situation is not None:

@@ -706,12 +706,13 @@ class InboundBridge:
         # 只有 @ 没有正文是真实场景，先按"没文本"拒掉就永远等不到补充。
         # OneBot only sets display_text when a protocol @ names an individual.
         # Keep that evidence on resumed voice messages, where the raw event is gone.
-        debug_target_is_other = (
-            self.direct_inbound_debug and is_group and window.channel == "onebot"
+        targets_other = (
+            is_group and window.channel in {"onebot", "qqbot"}
             and (envelope.platform_mentions_people if envelope.platform_mentions_people is not None
                  else envelope.display_text is not None)
             and not (envelope.mentions_actor or replied_to_actor)
         )
+        debug_target_is_other = self.direct_inbound_debug and targets_other
         addressed = not debug_target_is_other and self._is_addressed(
             envelope,
             text,
@@ -1015,6 +1016,23 @@ class InboundBridge:
 
             if focused_mode(self._settings, window) != "off" and await self._defer_group_attention():
                 focused_group = not await self._names_actor(window, text)
+        from ling.domains.attention.exchange import FOLLOWING
+
+        exchange = None
+        if (is_group and window.channel in {"onebot", "qqbot"} and not (
+            observe or focused_group or group_browse or command or addressed or envelope.reply_to
+            or targets_other or _looks_urgent(text)
+        )):
+            from functools import partial
+
+            from ling.domains.attention.service import previous_group_exchange
+            from ling.infra.models import utcnow
+            from ling.kernel.onebot_group_pilot import current_worker_source
+
+            exchange = await previous_group_exchange(
+                self._session, window, subject_id, envelope.received_at or utcnow(),
+                authorized=partial(current_worker_source, self._session, window),
+            )
         if onebot and not observe and command is None and not (focused_group or debug_target_is_other):
             # Bridge only from the actual speaker's latest message. Reversed-wake and
             # attention merges may include text from earlier messages.
@@ -1064,7 +1082,11 @@ class InboundBridge:
 
                     if await GroupAttentionScheduler(self._session, actor_id=self._actor_id).has_interest_watch(window.id):
                         interest = GroupInterestPlan("defer_and_watch", interest.score, "join_watch", defer_seconds=5)
-                if interest.reason == "low_interest":
+                if exchange and interest.reason in {"low_interest", "light_interest", "watch_topic", "topic_interest"}:
+                    # This may be a continuation. Keep the normal attention schedule and
+                    # let her choose. Existing watches, quiet hours and budgets still apply.
+                    interest = None
+                elif interest.reason == "low_interest":
                     from ling.infra.group_jargon import GroupCultureSettings
 
                     if await self._session.get(GroupCultureSettings, group_id) is None:
@@ -1110,7 +1132,8 @@ class InboundBridge:
                 attention_state="unseen",
                 handled_reason=(
                     FOCUSED_PENDING if focused_group else
-                    FOCUSED_OBSERVE_ONLY if observe and focused_mode(self._settings, window) != "off" else None
+                    FOCUSED_OBSERVE_ONLY if observe and focused_mode(self._settings, window) != "off" else
+                    FOLLOWING + exchange.reply_id if exchange else None
                 ),
                 sender_subject_id=subject_id,
                 **({"reply_to_message_id": quoted_id} if focused_group and quoted_id else {}),
@@ -1193,6 +1216,7 @@ class InboundBridge:
             channel_mentioned=envelope.mentions_actor,
             replied_to_actor=replied_to_actor or (addressed and not envelope.mentions_actor),
             debug_target_is_other=debug_target_is_other,
+            **({"recent_exchange": exchange.note} if exchange else {}),
             **({"interest_reply": True} if interest and interest.reason == "topic_interest" else {}),
             attention_note=ticket.note if ticket is not None else "",
         ) if not group_browse else None
@@ -2960,6 +2984,7 @@ class InboundBridge:
         replied_to_actor: bool = False,
         interest_reply: bool = False,
         debug_target_is_other: bool = False,
+        recent_exchange: str = "",
         observed_input: str = "",
         combine_private: bool = False,
         # 票据续跑时她看到这些消息的处境（见 `TicketResume.note`）。
@@ -2988,6 +3013,7 @@ class InboundBridge:
             mentioned=mentioned,
             # 私聊恒为"对我说"；群聊看是否点名/引用机器人
             addressed_to_actor=(not is_group) or mentioned or interest_reply,
+            recent_exchange=recent_exchange,
             is_question=is_question,
             recent_actor_turns=recent,
             explicitly_asked=explicitly_asked,

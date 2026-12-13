@@ -39,6 +39,8 @@ from typing import Protocol
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ling.contracts.v1 import Visibility
+from ling.domains.attention.exchange import FOLLOWING, GroupExchange, SourceCheck, poll_reply_source
 from ling.domains.attention.focused import (
     FOCUSED_OBSERVE_ONLY,
     FOCUSED_PICKED,
@@ -48,8 +50,13 @@ from ling.domains.attention.focused import (
     FocusedChoice,
     ReadinessCheck,
 )
-from ling.domains.conversation.service import ConversationService, MessageView
-from ling.infra.models import AttentionCursorRow, Message, utcnow
+from ling.domains.conversation.service import (
+    ConversationService,
+    MessageView,
+    completed_actor_message,
+    visible_to_model,
+)
+from ling.infra.models import AttentionCursorRow, Message, Window, utcnow
 from ling.ports.channel import GroupJargonAudience
 
 # ---------------------------------------------------------------- 参数
@@ -178,6 +185,7 @@ class PollResult:
     speaker_subject_id: str | None = None
     # 这次轮询写下的日志行 id（投递失败时同步改它的 decision）。
     poll_log_id: str | None = None
+    single_reply_source: bool = False
     group_interest: dict | None = None
     jargon_audience: GroupJargonAudience | None = None
 
@@ -373,6 +381,7 @@ class GroupAttentionScheduler:
         recheck_interest: InterestRecheck | None = None,
         focused_chooser: FocusedChooser | None = None,
         focused_readiness: ReadinessCheck | None = None,
+        exchange_authorized: SourceCheck | None = None,
         browse_current: bool = False,
         now: datetime | None = None,
     ) -> PollResult:
@@ -499,6 +508,7 @@ class GroupAttentionScheduler:
         audience = None
         interest_plan: _InterestPlan | None = None
         choice: object
+        exchange = None
 
         # 标上「谁说的」，并按**最近说话的人**取关系。
         # 群窗口是多个人的：不标发言人，她只能看到一堆没主的话；
@@ -536,7 +546,29 @@ class GroupAttentionScheduler:
                 interest_plan, audience = await interest_recheck(unseen, target=target)
                 choice = interest_plan
             else:
-                choice = await chooser(batch_text, speaker_subject_id=speaker)
+                # A pending follow-up remains tied to its actual speaker even when
+                # another person has spoken since. Never replace a focused choice or watch.
+                if exchange_authorized:
+                    candidate = next((m for m in reversed(unseen) if (m.handled_reason or "").startswith(FOLLOWING)), None)
+                    if (candidate and candidate.sender_subject_id
+                            and moment - candidate.created_at <= timedelta(minutes=FOCUS_TTL_MINUTES)
+                            and not any(m.sequence > candidate.sequence and m.sender_subject_id == candidate.sender_subject_id
+                                        for m in unseen)
+                            and await exchange_authorized(candidate.message_id)):
+                        window = await self._session.get(Window, window_id)
+                        if window and window.actor_id == self._actor_id:
+                            exchange = await previous_group_exchange(
+                                self._session, window, candidate.sender_subject_id, candidate.created_at,
+                                authorized=exchange_authorized, before_sequence=candidate.sequence,
+                                expected_reply=(candidate.handled_reason or "").removeprefix(FOLLOWING),
+                            )
+                        if exchange:
+                            target = candidate
+                            speaker = candidate.sender_subject_id
+                            batch_text = f"本次看的这句：{candidate.attention_text[:240]}\n群里最近的发言：\n{batch_text}"
+                choice = await chooser(
+                    batch_text, speaker_subject_id=speaker, **({"recent_exchange": exchange.note} if exchange else {}),
+                )
         except Exception:  # noqa: BLE001 - 任何失败都不能写"看过"
             # 不推进游标、不标 seen：未读留在队列里下次再试
             cursor.next_due_at = moment + self._base
@@ -657,6 +689,7 @@ class GroupAttentionScheduler:
             batch_text=batch_text if respond else "",
             target_message_id=target_id if respond or reacts else None,
             speaker_subject_id=speaker,
+            single_reply_source=bool(exchange) or len(unseen) == 1,
             group_interest=interest_plan.telemetry() if interest_plan is not None else None,
             jargon_audience=audience,
         )
@@ -852,6 +885,64 @@ def _jitter_seconds(window_id: str) -> int:
     return zlib.crc32(window_id.encode("utf-8")) % (JITTER_SPAN_SECONDS + 1)
 
 
+async def previous_group_exchange(
+    session: AsyncSession, window: Window, sender: str, arrived: datetime, *,
+    authorized: SourceCheck,
+    before_sequence: int | None = None, expected_reply: str | None = None,
+) -> GroupExchange | None:
+    if (not sender or window.archived or window.channel not in {"onebot", "qqbot"}
+            or window.visibility != Visibility.group_scope.value):
+        return None
+    # Bound the search by the existing group reading window. Do not skip a retracted
+    # or undelivered answer to claim that a different, older conversation continued.
+    tail = select(Message.id, Message.role, Message.sender_subject_id, Message.attention_state).where(
+        Message.window_id == window.id, Message.created_at <= arrived,
+        Message.role.in_(("user", "actor")), Message.recovery_record_only.is_(False),
+    )
+    if before_sequence is not None:
+        tail = tail.where(Message.sequence < before_sequence)
+    recent = (await session.execute(tail.order_by(Message.sequence.desc()).limit(MAX_BATCH))).all()
+    gap = 0
+    for row in recent:
+        if row.role == "actor":
+            break
+        gap += 1
+        if row.sender_subject_id == sender and row.attention_state == "seen":
+            return None
+    else:
+        return None
+    if expected_reply is not None and row.id != expected_reply:
+        return None
+    reply = await session.scalar(select(Message).where(
+        Message.id == row.id, Message.window_id == window.id, completed_actor_message(),
+        Message.delivery_confirmed_at.between(arrived - timedelta(minutes=FOCUS_TTL_MINUTES), arrived),
+    ).execution_options(populate_existing=True))
+    if not reply or not reply.turn_id or not reply.delivery_confirmed_at:
+        return None
+
+    # Direct intake and a confirmed poll use different source links. Never infer
+    # the other person from a nearby nickname, the group owner or a mixed prompt.
+    linked = await poll_reply_source(session, turn_id=reply.turn_id)
+    inputs = list(await session.scalars(select(Message).where(
+        Message.id == linked if linked else Message.turn_id == reply.turn_id,
+        Message.window_id == window.id, Message.role == "user", Message.sequence < reply.sequence,
+    ).limit(2).execution_options(populate_existing=True)))
+    if len(inputs) != 1 or inputs[0].sender_subject_id != sender:
+        return None
+    source = inputs[0]
+    if not await session.scalar(select(Message.id).where(
+        Message.id == source.id, Message.retracted_at.is_(None), Message.recalled_at.is_(None),
+        visible_to_model(),
+    )) or not await authorized(source.id):
+        return None
+    note = json.dumps({
+        "此人上次说": source.text[:240], "你已发出": reply.text[:240],
+        "距发出秒数": int((arrived - reply.delivery_confirmed_at).total_seconds()),
+        "其间群消息数": gap,
+    }, ensure_ascii=False)
+    return GroupExchange(reply.id, note)
+
+
 async def recent_actor_turns(
     session: AsyncSession, window_id: str, *, minutes: int = 5
 ) -> int:
@@ -900,7 +991,9 @@ def make_group_chooser(
     结果防刷屏上限在轮询路径上永远不生效。收进来就不会再漏。
     """
 
-    async def _choose(batch_text: str, speaker_subject_id: str | None = None):  # noqa: ANN202
+    async def _choose(
+        batch_text: str, speaker_subject_id: str | None = None, *, recent_exchange: str = "",
+    ):  # noqa: ANN202
         from ling.kernel.autonomy import (
             AutonomyTurnService,
             make_persona_reader,
@@ -919,6 +1012,7 @@ def make_group_chooser(
             mentioned=False,
             addressed_to_actor=False,
             is_question=False,
+            recent_exchange=recent_exchange,
             recent_actor_turns=recent,
             has_meaningful_text=True,
             group_turn_budget=budget,

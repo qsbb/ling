@@ -31,6 +31,7 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -3537,6 +3538,14 @@ async def _reply_in_group_window(  # noqa: ANN001
         return False, f"达到群聊回复条数上限，已发 {sent}/{len(parts)} 段"
     if not is_focused:
         await conversation.confirm_reply_delivery(turn.id, window_id=window.id)
+        if (
+            getattr(result, "single_reply_source", False) and result.target_message_id
+            and not reply_target and not (expression or {}).get("at")
+            and not (expression or {}).get("quote")
+        ):
+            from ling.domains.attention.exchange import remember_poll_reply
+
+            await remember_poll_reply(session, turn_id=turn.id, source_id=result.target_message_id)
     return True, ""
 
 
@@ -4258,10 +4267,13 @@ async def handle_attention_tick(payload: dict) -> None:
                         )
                     except Exception as exc:  # noqa: BLE001 - another live window must still be polled
                         logger.info("QQ window view unavailable type=%s", type(exc).__name__)
+            from ling.kernel.onebot_group_pilot import current_worker_source
+
             result = await scheduler.poll_window(
                 window_id, chooser=_chooser, recheck_interest=_recheck,
                 focused_chooser=selection, focused_readiness=readiness,
                 browse_current=browse is not None,
+                exchange_authorized=partial(current_worker_source, session, window) if window else None,
             )
             can_send = bool(reply_delivery_enabled) and (not result.focused or mode == "on")
             delivery_evidence = _GroupReplyEvidence()

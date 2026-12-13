@@ -66,11 +66,13 @@ from ling.ports.channel import (
 
 from .media import upload_body
 from .message import (
+    EVENT_GROUP_MESSAGE_CREATE,
     build_message_body,
     media_marker,
     parse_inbound_event,
     send_path,
     split_text,
+    strip_mentions,
     target_from_window,
     window_ref_for,
 )
@@ -624,6 +626,23 @@ class QQBotConnector(ChannelConnector):
                     parts.append(InputPart(modality=modality, media_ref=ref, mime_type=mime if "/" in mime else None))
             parts[0] = InputPart(modality=Modality.text, text=f"{parsed.text}{''.join(markers)}")
 
+        # In full-group events the parser removes all inline mentions. Keep the
+        # targeting evidence separate from the platform's explicit is_you flag.
+        mentions_people = None
+        reply_to = None
+        if parsed.event_type == EVENT_GROUP_MESSAGE_CREATE:
+            data = payload["d"]
+            mentions = data.get("mentions")
+            content = data.get("content")
+            mentions_people = bool(isinstance(mentions, list) and mentions) or (
+                isinstance(content, str) and strip_mentions(content)[1]
+            )
+            reference = data.get("message_reference")
+            if isinstance(reference, dict):
+                target = reference.get("message_id")
+                if isinstance(target, str) and 0 < len(target) <= 128:
+                    reply_to = target
+
         return InteractionEnvelope(
             connector_instance=self.instance_id,
             # 去重键：消息 id 在同一机器人下唯一；带上 app_id 让多机器人共库时
@@ -639,6 +658,8 @@ class QQBotConnector(ChannelConnector):
             parts=parts,
             media_refs=media_refs,
             mentions_actor=parsed.mentions_actor,
+            platform_mentions_people=mentions_people,
+            reply_to=reply_to,
         )
 
     def _event_key(self, mid: str, guild_ref: str | None = None) -> str:
