@@ -1762,3 +1762,86 @@ async def test_browser_search_scope(logged_in, endpoint, monkeypatch, case):
     names = {t["function"]["name"] for t in endpoint.requests[0].get("tools", [])}
     assert ("web_search" in names) == (case not in {"disabled", "sealed"})
     search.assert_not_awaited()
+
+
+async def test_private_onebot_grant_reaches_model_and_send_recall_receipts(logged_in, endpoint, monkeypatch):
+    """Actual intake, compiled provider requests and OneBot actions share the same turn."""
+    from ling.infra.models import Window
+    from tests.integration.test_message_recall import (
+        QQ_USER,
+        SELF_ID,
+        _bind,
+        _FakeOneBot,
+        _install,
+        _message_body,
+        _post,
+    )
+
+    actions = []
+
+    class Peer(_FakeOneBot):
+        async def handler(self, request):
+            name = request.url.path.rsplit("/", 1)[-1]
+            args = json.loads(request.content or b"{}")
+            actions.append((name, args))
+            if name == "get_login_info":
+                data = {"user_id": SELF_ID}
+            elif name == "get_version_info":
+                data = {"app_name": "NapCat.Onebot", "protocol_version": "v11", "app_version": "4.18.28"}
+            else:
+                data = {"message_id": 9000 + len(actions)}
+            return httpx.Response(200, json={"retcode": 0, "status": "ok", "data": data})
+
+    async def search(query):
+        assert query == "测试资料"
+        return [{"url": "https://example.org/doc", "title": "合成资料", "snippet": "公开摘要"}]
+
+    monkeypatch.setattr(web_search, "search_browser", search)
+    env = logged_in
+    connector = _install(env, Peer())
+    env.app.state.connector_runtime._publish("onebot", "default", {"onebot_connector": connector})
+    await _bind(env)
+    await _bind_model(env, enabled=True, search_sources=("browser",))
+    await _publish(env, await _draft(env, {"dialogue": {"direct_inbound_debug": True}}))
+
+    def call(name, args):
+        return ({"tool_calls": [{"index": 0, "id": "call_" + name, "type": "function",
+                "function": {"name": name, "arguments": json.dumps(args)}}]}, "tool_calls")
+
+    endpoint.script = [call("web_search", {"source": "browser", "query": "测试资料"}),
+                       ({"content": "查到了。"}, "stop")]
+    first = await _post(env, _message_body(message_id=2201, text="查一下测试资料"))
+    assert first.json().get("delivered"), first.text
+    assert len(endpoint.requests) == 2
+    assert "合成资料" in str(endpoint.requests[1]["messages"])
+    assert "qq_send_msg" not in {t["function"]["name"] for t in endpoint.requests[0]["tools"]}
+    async with session_scope() as db:
+        window = (await db.scalars(select(Window).where(Window.channel == "onebot"))).one()
+        wid = window.id
+    tools = ["qq_send_msg", "qq_delete_msg"]
+    saved = await env.client.put(f"/v1/settings/qq-capabilities/windows/{wid}",
+                                 json={"revision": 0, "tools": tools, "automatic": tools},
+                                 headers={"Origin": str(env.client.base_url).rstrip("/")})
+    assert saved.is_success, saved.text
+    actions.clear()
+    endpoint.requests.clear()
+    # The previous ordinary QQ reply is still retractable. The behavior pass leaves it intact.
+    endpoint.script = [({"content": '{"action":"continue"}'}, "stop"),
+                       call("qq_send_msg", {"text": "合成测试", "recall_after_send": True}),
+                       ({"content": "试好了。"}, "stop")]
+    received = await _post(env, _message_body(message_id=2202, text="试试发一条再撤回"))
+    assert received.json().get("delivered"), received.text
+    assert "tools" not in endpoint.requests[0]
+    offered = {t["function"]["name"] for t in endpoint.requests[1]["tools"]}
+    assert set(tools) <= offered
+    writes = [(i, name, args) for i, (name, args) in enumerate(actions, 1) if name.startswith(("send", "delete"))]
+    assert len(writes) == 3, writes
+    ordinal, _, sent = writes[0]
+    assert str(sent["user_id"]) == QQ_USER
+    assert "合成测试" in str(sent)
+    assert writes[1][1] == "delete_msg" and str(writes[1][2]["message_id"]) == str(9000 + ordinal)
+    assert "试好了" in str(writes[2][2])
+    rows = (await env.client.get("/v1/logs/inbound")).json()["items"]
+    assert rows[0]["tools"]["executed"] == [
+        {"tool_id": "qq_send_msg", "outcome": "succeeded", "send": "succeeded", "recall": "succeeded"}]
+    assert rows[1]["tools"]["executed"] == [{"tool_id": "web.search", "outcome": "succeeded", "source": "browser"}]

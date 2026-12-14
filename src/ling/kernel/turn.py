@@ -4352,13 +4352,22 @@ class TurnCoordinator:
                     raise ModelError(ModelErrorKind.error, "tool_name_conflict：已授权工具重名，未发送歧义目录")
                 registry.register(spec, handler)
                 external_tool_ids.add(spec.tool_id)
+        approved_private: set[str] = set()
         if not explicit_request and audience is not None and turn_tool_defs:
+            from ling.kernel.channel_actions import ApprovedPrivateAction
+
             assert registry is not None
             registry = registry.fork()
             for spec, handler in turn_tool_defs:
                 if registry.spec(spec.tool_id) is not None:
                     raise ModelError(ModelErrorKind.error, "tool_name_conflict：当前窗口动作与已有工具冲突")
-                registry.register(spec, handler)
+                if isinstance(handler, ApprovedPrivateAction):
+                    if not enabled or not handler.matches(spec.tool_id, window_id, turn_id, audience.subject_id):
+                        continue
+                    registry.register(spec, handler, allow_irreversible=True)
+                    approved_private.add(spec.tool_id)
+                else:
+                    registry.register(spec, handler)
                 turn_tool_ids.add(spec.tool_id)
         definitions = tuple(
             _definition_from_spec(spec)
@@ -4392,6 +4401,7 @@ class TurnCoordinator:
             external_subject_id=audience.subject_id if audience else "",
             external_tool_ids=frozenset(external_tool_ids),
             turn_tool_ids=frozenset(turn_tool_ids),
+            approved_private=frozenset(approved_private),
             availability=ToolAvailability(
                 enabled=True,
                 tools=definitions,
@@ -4881,7 +4891,8 @@ class TurnCoordinator:
             rounds.executed += 1
             try:
                 result = await asyncio.wait_for(
-                    registry.call_untruncated(call.name, args, internal_call_id=internal_call_id),
+                    registry.call_untruncated(call.name, args, internal_call_id=internal_call_id,
+                                              confirmed=call.name in ledger.approved_private),
                     timeout=rounds.remaining(),
                 )
             except TimeoutError:
@@ -5417,6 +5428,7 @@ class _ToolLedger:
     external_subject_id: str = ""
     external_tool_ids: frozenset[str] = frozenset()
     turn_tool_ids: frozenset[str] = frozenset()
+    approved_private: frozenset[str] = frozenset()
     executed: list[dict[str, str]] = field(default_factory=list)
     rejected: list[dict[str, str]] = field(default_factory=list)
     forwarded: list[PromptToolResult] = field(default_factory=list)

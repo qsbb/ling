@@ -204,7 +204,7 @@ async def test_same_window_send_then_recall_uses_only_verified_receipt(logged_in
             platform_account_ref="800001", connector_window_ref="qa:private:200001",
         ))
         await db.flush()
-        db.add(Turn(id="qa_tid", window_id="qa_pair", client_turn_id="test", state="generating"))
+        db.add(Turn(id="qa_tid", window_id="qa_pair", client_turn_id="test", state="streaming"))
     tools = ["qq_send_msg", "qq_delete_msg"]
     mode = {"automatic": tools} if case != "review" else {}
     if case == "forbidden":
@@ -246,6 +246,12 @@ async def test_same_window_send_then_recall_uses_only_verified_receipt(logged_in
             assert not calls
             return
         assert "destination_ref" not in spec.input_schema["properties"]
+        assert spec.requires_confirmation and isinstance(send, actions.ApprovedPrivateAction)
+        assert send.matches("qq_send_msg", "qa_pair", "qa_tid", "qa_s")
+        assert not send.matches("qq_send_msg", "qa_pair", "another", "qa_s")
+        assert not send.matches("qq_send_msg", "elsewhere", "qa_tid", "qa_s")
+        assert not send.matches("qq_delete_msg", "qa_pair", "qa_tid", "qa_s")
+        assert not send.matches("qq_send_msg", "qa_pair", "qa_tid", "another")
         assert "recall_after_send" in spec.input_schema["properties"]
         assert json.loads(await send({"text": "示例", "destination_ref": "qr_" + "1"*40}))["status"] == "denied"
         assert json.loads(await specs["qq_delete_msg"][1]({"message_ref": "qr_" + "2"*40}))["status"] == "denied"
@@ -258,6 +264,10 @@ async def test_same_window_send_then_recall_uses_only_verified_receipt(logged_in
             assert outcome["recall"]["evidence_type"] == "native_recall_receipt"
             assert calls[1][0] == "delete_msg" and str(calls[1][1]["message_id"]) == "27548"
             await send(args)
+            assert len(calls) == 2
+            async with session_scope() as db:
+                (await db.get(Turn, "qa_tid")).state = "completed"
+            assert json.loads(await send({"text": "结束后不能发送"}))["status"] == "denied"
             assert len(calls) == 2
         else:
             assert len(calls) == 1 and outcome["status"] != "succeeded"

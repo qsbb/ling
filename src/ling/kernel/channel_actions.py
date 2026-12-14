@@ -320,7 +320,10 @@ async def _bound(
         from ling.infra.models import Turn
 
         turn = await db.get(Turn, scope.origin[5:])
-        if turn and turn.window_id == source.id and turn.state not in {"failed", "stopped", "stopping", "cancelled"}:
+        if turn is None or turn.window_id != source.id or turn.state != "streaming":
+            for tool in direct:
+                projected.pop(tool, None)
+        else:
             for tool in direct.intersection(projected):
                 spec = projected[tool]
                 field = "text" if tool == "qq_send_msg" else "message_ref"
@@ -447,6 +450,23 @@ async def inspect_operation(db: AsyncSession, settings: Settings, op_id: str) ->
     return out
 
 
+@dataclass(frozen=True)
+class ApprovedPrivateAction:
+    """Proof of the owner selection at projection. The handler rechecks it on dispatch."""
+
+    scope: Scope
+    name: str
+    handler: ToolHandler
+
+    def matches(self, name: str, window_id: str | None, turn_id: str | None, subject: str) -> bool:
+        return bool(name == self.name and name in PRIVATE_WRITES and turn_id
+                    and self.scope.origin == "turn:" + turn_id and window_id == self.scope.source
+                    and subject == self.scope.subject)
+
+    async def __call__(self, args: dict[str, Any]) -> str:
+        return await self.handler(args)
+
+
 async def project_tools(
     *, settings: Settings, source: Window, subject: str, origin: str, resolve
 ) -> list[tuple[ToolSpec, ToolHandler]]:
@@ -486,7 +506,14 @@ async def project_tools(
                 result = {"status": recall["status"], "send": result, "recall": recall}
             return json.dumps(result, ensure_ascii=False)
 
-        # The model can propose a private review, never approve or run the protected action.
+        if (name in PRIVATE_WRITES and name in (grant_data(source).get("automatic") or ())
+                and not spec.requires_confirmation and scope.origin.startswith("turn:")):
+            # Keep the original publishing/deletion risk and the registry confirmation gate.
+            # Only a matching live turn may consume the owner's standing approval.
+            result.append((replace(spec, action_receipt=True, requires_confirmation=True),
+                           ApprovedPrivateAction(scope, name, handle)))
+            continue
+        # Other protected actions only propose a review.
         advertised = (
             replace(
                 spec,
