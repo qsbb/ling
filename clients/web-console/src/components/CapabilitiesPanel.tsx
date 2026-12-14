@@ -11,6 +11,7 @@ const limits: Record<LegacyLimit, string> = {
 };
 const labels: Record<string, string> = {
   'clock.now': '查看时间', 'web.search': '查找公开资料', 'knowledge.search': '查阅本地资料',
+  'web.read': '阅读网页正文', 'media.sample_frames': '理解视频采样帧',
   'memory.experience': '核对原话', 'memory.shared_arrangement': '查看本群约定',
   memory_current_fact: '核对近况', memory_source: '查阅记忆来源', 'media.watch_video': '观看视频',
   qq_send_msg: '发送消息', qqbot_c2c_reply: '发送消息', qq_delete_msg: '撤回消息', qqbot_recall_own: '撤回消息',
@@ -39,7 +40,8 @@ function result(step: ToolStep) {
 }
 
 function description(step: ToolStep) {
-  const action = sources[step.source ?? ''] ?? labels[step.tool] ?? '调用工具';
+  const source = step.tool === 'web.search' ? sources[step.source ?? ''] : undefined;
+  const action = source ?? labels[step.tool] ?? '调用工具';
   if (step.send && step.recall) return `发送消息 · ${states[step.send] ?? '待核实'}　${result(step)}`;
   return `${action} · ${result(step)}`;
 }

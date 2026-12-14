@@ -631,3 +631,8 @@
   border-color: rgba(224, 123, 114, 0.34);
   color: var(--danger);
 }
+
+.life-reading { flex: 1 0 100%; min-width: 0; overflow-wrap: anywhere; color: var(--ink-soft); font-size: 13px; }
+.life-reading summary { cursor: pointer; padding-block: 4px; }
+.life-reading > div { display: grid; gap: 4px; border-top: 1px solid var(--line); padding: 8px 0; }
+.life-reading q { padding-inline-start: 8px; border-inline-start: 2px solid var(--line); }

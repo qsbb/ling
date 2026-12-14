@@ -1725,8 +1725,20 @@ export interface ConsentUpdate {
 
 /* ---------------------------------------------------------------- 生活 */
 
+export interface PublicActivityReceipt {
+  source: 'browser' | 'brave' | 'bilibili';
+  status: string;
+  receipt_ref: string;
+  count?: number;
+  reading?: {
+    kind: 'text' | 'frames'; hit: string; url?: string; reason?: string;
+    start?: number; end?: number; seen_ms?: number[];
+    note?: string; quote?: string; truncated?: boolean; more?: boolean;
+  };
+}
+
 export interface ActivityRecord {
-  checkpoint?: { goal?: string; outcome?: string; not_before?: string };
+  checkpoint?: { goal?: string; outcome?: string; not_before?: string; public_searches?: PublicActivityReceipt[] };
   activity_id: string;
   kind: string;
   state: string;

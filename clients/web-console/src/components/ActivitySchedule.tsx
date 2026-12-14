@@ -2,7 +2,39 @@ import { useState } from 'react';
 import { api } from '../api';
 import { explainError } from '../errors';
 import { formatSessionTime } from '../format';
-import type { ActivityNotice, ActivityRecord } from '../types';
+import type { ActivityNotice, ActivityRecord, PublicActivityReceipt } from '../types';
+
+function progress(receipt: PublicActivityReceipt) {
+  const r = receipt.reading;
+  if (receipt.status !== 'succeeded') {
+    return r?.reason ?? ({empty: '没有结果', timeout: '超时', blocked: '已受限'}[receipt.status] || '未成功');
+  }
+  if (!r) return `返回 ${receipt.count ?? 0} 条摘要`;
+  if (r.note && r.kind === 'text' && r.start != null && r.end != null && r.end > r.start) {
+    return `已读正文第 ${r.start + 1}–${r.end} 字${r.truncated ? '（正文有截断）' : ''}`;
+  }
+  if (r.note && r.kind === 'frames' && r.seen_ms?.length) {
+    return `理解了 ${r.seen_ms.map(ms => ms / 1000).join('、')} 秒的采样帧，未连续播放`;
+  }
+  return '无有效理解回执';
+}
+
+function PublicReading({ receipts }: { receipts?: PublicActivityReceipt[] }) {
+  const latest = receipts?.at(-1);
+  if (!receipts || !latest) return null;
+  return <details className="life-reading">
+    <summary>浏览记录 · {progress(latest)}</summary>
+    {receipts.map(receipt => {
+      const reading = receipt.reading;
+      return <div key={receipt.receipt_ref}>
+        <strong>{{ browser: '网页', brave: 'Brave', bilibili: 'B 站' }[receipt.source]} · {progress(receipt)}</strong>
+        {reading && <span className="life-list__note">{reading.url || reading.hit}</span>}
+        {reading?.quote && <q>{reading.quote}</q>}
+        {reading?.note && <span>理解笔记 · {reading.note}</span>}
+      </div>;
+    })}
+  </details>;
+}
 
 /** Owner-only inline actions on an existing record; editing a notice never edits the work. */
 export function ActivitySchedule({ item, refresh }: { item: ActivityRecord; refresh: () => Promise<void> }) {
@@ -30,19 +62,22 @@ export function ActivitySchedule({ item, refresh }: { item: ActivityRecord; refr
     <button type="button" disabled={busy || !date} onClick={() => void amend(id, 'move')}>改期{label}</button>
     <button type="button" disabled={busy} onClick={() => void amend(id, 'cancel')}>取消{label}</button>
   </>;
-  return <span>
-    <button type="button" className="button button--small" aria-expanded={open} onClick={() => void toggle()}>工作与通知</button>
-    {open && <span>
-      <span>{item.checkpoint?.goal} {item.checkpoint?.not_before && `工作时间：${formatSessionTime(item.checkpoint.not_before)}`}</span>
-      <label>新时间（本机时区）<input type="datetime-local" value={date} onChange={e => setDate(e.target.value)} /></label>
-      {active && buttons(null, '工作')}
-      {item.state === 'paused' && item.checkpoint?.outcome === 'source_changed' &&
-        <button type="button" disabled={busy} onClick={() => void amend(null, 'reassess')}>按当前资料重新看</button>}
-      {notices.map(n => <span key={n.notice_id}>
-        通知 · {n.window_id} · {n.cancelled_at ? '已取消' : n.not_before ? formatSessionTime(n.not_before) : '完成后'}
-        {!n.cancelled_at && buttons(n.notice_id, '通知')}
-      </span>)}
-      {error && <span role="alert">{error}</span>}
-    </span>}
-  </span>;
+  return <>
+    <span>
+      <button type="button" className="button button--small" aria-expanded={open} onClick={() => void toggle()}>工作与通知</button>
+      {open && <span>
+        <span>{item.checkpoint?.goal} {item.checkpoint?.not_before && `工作时间：${formatSessionTime(item.checkpoint.not_before)}`}</span>
+        <label>新时间（本机时区）<input type="datetime-local" value={date} onChange={e => setDate(e.target.value)} /></label>
+        {active && buttons(null, '工作')}
+        {item.state === 'paused' && item.checkpoint?.outcome === 'source_changed' &&
+          <button type="button" disabled={busy} onClick={() => void amend(null, 'reassess')}>按当前资料重新看</button>}
+        {notices.map(n => <span key={n.notice_id}>
+          通知 · {n.window_id} · {n.cancelled_at ? '已取消' : n.not_before ? formatSessionTime(n.not_before) : '完成后'}
+          {!n.cancelled_at && buttons(n.notice_id, '通知')}
+        </span>)}
+        {error && <span role="alert">{error}</span>}
+      </span>}
+    </span>
+    <PublicReading receipts={item.checkpoint?.public_searches} />
+  </>;
 }
