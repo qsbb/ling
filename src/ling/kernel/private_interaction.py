@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 from ling.domains.persona.profile import visible_entries
 from ling.kernel.autonomy import Followup
+from ling.ports.config import BindingMode
 from ling.ports.model import ProviderKind, kind_supports_profile
 
 if TYPE_CHECKING:
@@ -25,10 +26,14 @@ def can_share_dialogue(
             or text.lstrip().startswith("/") or "://" in text):
         return False
     action = config.profiles.get("life.action")
-    if action is not None and (not action.enabled or not action.follows_slot):
-        # A dedicated or disabled decision role must not be bypassed by the reply model.
-        return False
     binding = config.profiles.get("dialogue.fast")
+    # Only a shared source permits combining. Equal model IDs on separate bindings
+    # must not silently change which prompt the decision receives.
+    both_default = bool(
+        action and binding and action.mode is BindingMode.default and binding.mode is BindingMode.default
+    )
+    if action is not None and (not action.enabled or not (action.follows_slot or both_default)):
+        return False
     if binding and binding.fallback_provider_id:
         # The separate choice explicitly disallows sending its material to a fallback.
         return False

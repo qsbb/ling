@@ -243,3 +243,22 @@ async def test_incompatible_backup_is_rejected_even_for_an_old_revision(provider
         ):
             pass
     assert calls == [("life.action", "life.action", False)]
+
+
+def test_shared_default_keeps_one_call_without_merging_separate_permissions():
+    from ling.ports.model_routing import ModelRef, ModelRouting, SpeechChoice
+
+    cfg = _config(
+        ProfileBinding("life.action", "", "", mode=BindingMode.default),
+        ProfileBinding("dialogue.fast", "", "", mode=BindingMode.default),
+    )
+    routing = ModelRouting(default_model=ModelRef(provider_id="p", model_id="shared"), scenes={
+        "realtime": SpeechChoice(provider_id="p", model_id="shared"),
+    })
+    cfg = replace(cfg, model_routing=routing)
+    snapshot = SimpleNamespace(config=cfg, persona=SimpleNamespace(view=None))
+    assert can_share_dialogue(snapshot, "你好", cfg.for_speech("message:web"))
+    assert not can_share_dialogue(snapshot, "你好", cfg.for_speech("realtime:web"))
+    pinned = ProfileBinding("life.action", "p", "shared", mode=BindingMode.fixed)
+    snapshot.config = replace(cfg, profiles={**cfg.profiles, "life.action": pinned})
+    assert not can_share_dialogue(snapshot, "你好", snapshot.config.for_speech("message:web"))
