@@ -49,7 +49,7 @@ from ling.ports.model import (
     required_capability,
     slot_for_profile,
 )
-from ling.ports.model_routing import ModelRouting, SpeechChoice, message_endpoint
+from ling.ports.model_routing import ModelRouting, SpeechChoice, live_endpoint, message_endpoint
 from ling.settings.connector_service import ConnectorServiceError
 from ling.settings.service import (
     KNOWN_PROVIDER_KINDS,
@@ -364,7 +364,7 @@ def _slot_views(config: EffectiveConfig) -> list[dict[str, object]]:
 
 def _resolution_views(config: EffectiveConfig) -> list[dict[str, object]]:
     return [
-        _resolution_view(config.resolve_profile(profile), follows=config.default_parent(profile))
+        _resolution_view(config.resolve_profile(profile), follows=config.followed_profile(profile))
         for profile in _OFFERABLE_PROFILES
     ]
 
@@ -414,20 +414,23 @@ def _memory_sources(config: EffectiveConfig) -> dict[str, str | None]:
     }
 
 
-async def _speech_catalog(session: DbSession) -> dict[str, str]:
+async def _speech_catalog(session: DbSession) -> dict[str, tuple[str, bool]]:
     from ling.settings.connector_instances import ConnectorInstanceService
 
     catalog = {
-        "message:web": "网页聊天", "message:wechat": "微信消息",
-        "realtime:web": "网页语音通话", "realtime:embodiment": "具身交谈",
-        "live:bilibili": "哔哩哔哩直播",
+        "message:web": ("网页聊天", True), "message:wechat": ("微信消息", True),
+        "realtime:web": ("网页语音通话", True), "realtime:embodiment": ("具身交谈", True),
     }
     service = ConnectorInstanceService(session)
     for scope, label in (("onebot", "QQ · OneBot"), ("qqbot", "QQ · 官方机器人")):
-        catalog[message_endpoint(scope)] = label
+        catalog[message_endpoint(scope)] = (label, True)
         for row in await service.list_instances(scope=scope):
             key = message_endpoint(scope, row.instance_id)
-            catalog[key] = label if row.display_name == "default" else f"{label} · {row.display_name}"
+            name = label if row.display_name == "default" else f"{label} · {row.display_name}"
+            catalog[key] = (name, row.enabled)
+    for row in await service.list_instances(scope="custom_http"):
+        service_name = "哔哩哔哩" if (row.custom_config or {}).get("feature") == "bilibili" else "直播"
+        catalog[live_endpoint(row.instance_id)] = (f"{service_name} · {row.display_name}", row.enabled)
     return catalog
 
 
@@ -436,13 +439,15 @@ async def _routing_views(config: EffectiveConfig, session: DbSession) -> dict:
     endpoints = []
     missing = sorted({e for g in config.model_routing.groups for e in g.endpoints} - catalog.keys())
     for key in [*catalog, *missing]:
+        label, available = catalog.get(key, ("已移除的连接", False))
+        unavailable = "连接已停用" if key in catalog else "请从分组中移除这个入口"
         source, _ = config.model_routing.choice(key)
         resolved = config.for_speech(key).resolve_profile("dialogue.fast")
         endpoints.append({
-            "key": key, "label": catalog.get(key, "已移除的连接"), "available": key in catalog,
+            "key": key, "label": label, "available": available,
             "scene": key.split(":")[0], "source": source,
-            "effective": _effective_view(resolved) if key in catalog else None,
-            "reason": resolved.reason if key in catalog else "请从分组中移除这个入口",
+            "effective": _effective_view(resolved) if available else None,
+            "reason": resolved.reason if available else unavailable,
         })
     return {"model_routing": config.model_routing.model_dump(mode="json"), "speech_endpoints": endpoints}
 
@@ -1879,8 +1884,11 @@ async def save_models(
     if body.model_routing:
         known = await _speech_catalog(session)
         old = {key for g in current.model_routing.groups for key in g.endpoints}
-        if any(e not in known and e not in old for g in body.model_routing.groups for e in g.endpoints):
-            raise LingError(ErrorCode.invalid_request, "渠道已移除，请重新选择", status_code=422)
+        if any(
+            e not in old and (e not in known or not known[e][1])
+            for g in body.model_routing.groups for e in g.endpoints
+        ):
+            raise LingError(ErrorCode.invalid_request, "渠道已停用或移除，请重新选择", status_code=422)
         before, after = current.model_routing, view.model_routing
         for ref in (after.default_model, *after.scenes.values(), *after.groups):
             if not ref or ref in (before.default_model, *before.scenes.values(), *before.groups):

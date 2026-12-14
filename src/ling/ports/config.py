@@ -583,15 +583,20 @@ class EffectiveConfig:
             return self
         return replace(self, speech_endpoint=endpoint)
 
-    def for_window(self, window: object) -> EffectiveConfig:
+    def for_window(
+        self, window: object, trusted_instance: tuple[str, str] | None = None,
+    ) -> EffectiveConfig:
         channel = getattr(window, "channel", "") or ""
-        instance = getattr(window, "origin_instance_id", None)
-        if instance and (getattr(window, "origin_status", None) != "known"
-                         or getattr(window, "origin_scope", None) != channel):
-            instance = None
-            if channel in {"qqbot", "onebot"}:
-                return self.for_speech("")
-        return self.for_speech(message_endpoint(channel, instance))
+        if channel not in {"qqbot", "onebot"}:
+            return self.for_speech(message_endpoint(channel))
+        if trusted_instance and trusted_instance[0] == channel:
+            return self.for_speech(message_endpoint(*trusted_instance))
+        if (getattr(window, "origin_status", None) == "known"
+                and getattr(window, "origin_scope", None) == channel
+                and (instance := getattr(window, "origin_instance_id", None))):
+            return self.for_speech(message_endpoint(channel, instance))
+        # 历史窗口缺来源时，不猜它是默认账号，更不能使用默认账号的独立供应商。
+        return self.for_speech("")
 
     def _speech_binding(self, profile: str) -> ProfileBinding | None:
         if profile != "dialogue.fast" or self.speech_endpoint is None:
@@ -618,7 +623,7 @@ class EffectiveConfig:
                 return "life.action"
         return PROFILE_FOLLOWS.get(profile)
 
-    def _followed_profile(self, profile: str) -> str | None:
+    def followed_profile(self, profile: str) -> str | None:
         own = self.binding(profile)
         if own and own.enabled and own.mode is BindingMode.action and profile == "dialogue.group":
             return "life.action"
@@ -631,7 +636,7 @@ class EffectiveConfig:
         override = self._speech_binding(profile)
         if override:
             return override if override.enabled else None
-        binding = self.binding(self._followed_profile(profile) or profile)
+        binding = self.binding(self.followed_profile(profile) or profile)
         if binding and binding.enabled and not binding.mode.indirect:
             return binding
         return None
@@ -684,7 +689,7 @@ class EffectiveConfig:
         override = self._speech_binding(profile)
         if override:
             return self._strict_choice(profile, override)
-        parent = self._followed_profile(profile)
+        parent = self.followed_profile(profile)
         resolved = self.resolve_profile(parent) if parent else self._resolve_base(profile)
         if parent is None and profile not in PROFILE_FOLLOWS:
             return resolved

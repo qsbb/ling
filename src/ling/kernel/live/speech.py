@@ -16,6 +16,7 @@ from ling.kernel.activity_focus import current_view
 from ling.kernel.marker_stream import strip_all_markers, strip_bracket_tags
 from ling.models.router import ModelRouter
 from ling.ports.model import ChatMessageIn
+from ling.ports.model_routing import live_endpoint
 from ling.settings.service import ConfigService
 
 logger = logging.getLogger(__name__)
@@ -131,7 +132,7 @@ async def build_speech(
                 detail = "直播语音未就绪，请检查模型、TTS 和角色音色"
             else:
                 parts = []
-                speech = effective.for_speech("live:bilibili")
+                speech = effective.for_speech(live_endpoint(run.connector_id))
                 async for chunk, outcome in router.stream(speech, profile="dialogue.fast", messages=[
                     ChatMessageIn(
                         role="system",

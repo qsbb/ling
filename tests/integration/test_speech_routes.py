@@ -100,3 +100,44 @@ async def test_ordinary_and_call_separate_private_decision(logged_in, monkeypatc
     })
     assert response.status_code == 200, response.text
     assert [r["model"] for r in endpoint.requests] == ["fixture-chat", model]
+
+
+async def test_instance_routes_and_disabled_connection(logged_in):
+    from ling.infra.db import session_scope
+    from ling.settings.connector_instances import ConnectorInstanceService
+
+    c = logged_in.client
+    for kind, name in (("live-features/bilibili", "video"), ("custom-connectors", "radio")):
+        response = await c.put(f"/v1/settings/{kind}/{name}", json={"display_name": name, "room_id": name})
+        assert response.status_code == 200
+    async with session_scope() as db:
+        await ConnectorInstanceService(db).create(scope="onebot", instance_id="desk", display_name="工作")
+    current = await save(c, await read(c), model_routing={
+        "default_model": target("shared"),
+        "scenes": {"live": target("stage")},
+        "groups": [{"endpoints": ["live:custom_http:video", "message:onebot:desk"], **target("custom")}],
+    }, profiles=[
+        {"profile": "life.plan", "mode": "default"},
+        {"profile": "life.action", "mode": "fixed", **target("decision")},
+    ])
+    assert "follows" not in resolution(current, "life.plan")
+    assert "follows" not in resolution(current, "life.action")
+    assert route(current, "live:custom_http:video")["effective"] == target("custom")
+    assert route(current, "live:custom_http:radio")["effective"] == target("stage")
+    assert route(current, "message:onebot:desk")["available"]
+    async with session_scope() as db:
+        await ConnectorInstanceService(db).set_enabled(scope="onebot", instance_id="desk", enabled=False)
+    item = route(await read(c), "message:onebot:desk")
+    assert not item["available"] and item["reason"] and not item["effective"]
+
+
+def test_unknown_qq_does_not_borrow_default_connection():
+    from types import SimpleNamespace
+
+    from ling.ports.config import EffectiveConfig
+
+    cfg = EffectiveConfig(1)
+    legacy = SimpleNamespace(channel="onebot", origin_status="unknown", origin_instance_id=None)
+    assert cfg.for_window(legacy).speech_endpoint == ""
+    assert cfg.for_window(legacy, ("onebot", "desk")).speech_endpoint == "message:onebot:desk"
+    assert cfg.for_window(legacy, ("qqbot", "desk")).speech_endpoint == ""

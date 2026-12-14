@@ -64,3 +64,7 @@ def message_endpoint(channel: str, instance: str | None = None) -> str:
     if channel in {"web", "wechat"}:
         return "message:" + channel
     return ""
+
+
+def live_endpoint(connector_id: str) -> str:
+    return f"live:custom_http:{connector_id}"
