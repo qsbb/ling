@@ -218,7 +218,13 @@
       ],
       "state": "string",
       "token_total": "integer",
-      "tool_evidence": "null",
+      "tool_evidence": {
+        "eligible": [],
+        "executed": [],
+        "gate": "string",
+        "rejected": [],
+        "requests": []
+      },
       "tool_transcript": [],
       "tool_transcript_truncated": "boolean",
       "truncated": "boolean",
