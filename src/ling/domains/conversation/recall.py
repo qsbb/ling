@@ -162,6 +162,8 @@ class RecallTarget:
     #: 当初那一段的 operation id（审计与对账用）
     operation_id: str
     receipt_id: str
+    # The OneBot dialogue stores a single message across multiple platform segments.
+    onebot_segment: bool = False
 
     @property
     def age_seconds(self, now: datetime | None = None) -> float:  # type: ignore[valid-type]
@@ -305,7 +307,16 @@ async def resolve_recall_target(
             "rate_limited", refusal_note("rate_limited"), status_code=429, http_code=ErrorCode.rate_limited
         )
 
+    onebot_segment = False
+    if window.channel == "onebot":
+        from ling.infra.models import Operation
+
+        delivery = await session.get(Operation, operation_id)
+        total = (delivery.payload or {}).get("parts_total") if delivery else None
+        onebot_segment = len(receipts) > 1 or (type(total) is int and total > 1)
+
     return RecallTarget(
+        onebot_segment=onebot_segment,
         message_id=str(row.id),
         window_id=str(window_id),
         window_ref=window.platform_reference,
@@ -474,12 +485,13 @@ async def perform_recall(
     if state is OutboundRecallState.recalled:
         from ling.infra.models import Operation
 
-        operation = await session.get(Operation, target.operation_id)
-        if operation and (operation.payload or {}).get("parts_total", 1) != 1:
+        if target.onebot_segment:
             # The legacy management action targets the last segment only.
-            operation.payload = {**operation.payload, "self_recall": {
-                "state": state.value, "receipt_id": receipt.receipt_id if receipt else None,
-            }}
+            operation = await session.get(Operation, target.operation_id)
+            if operation is not None:
+                operation.payload = {**operation.payload, "self_recall": {
+                    "state": state.value, "receipt_id": receipt.receipt_id if receipt else None,
+                }}
             row.recall_attempted_at = moment
             row.recall_state = "partial"
             await session.flush()

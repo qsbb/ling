@@ -829,6 +829,15 @@ async def test_resolve_target_prefers_the_last_segment(
         )
 
     assert target.platform_message_id == "seg2"
+    assert target.onebot_segment
+    fake = _FakeOneBot()
+    _install(web_env, fake)
+    response = await _post(web_env, window_id, message_id)
+    assert response.json()["state"] == "uncertain" and "最后一段" in response.json()["note"]
+    row = await _message(message_id)
+    assert row.recall_state == "partial" and row.recalled_at is None
+    await _post(web_env, window_id, message_id)
+    assert [str(c["body"]["message_id"]) for c in fake.calls if c["action"] == "delete_msg"] == ["seg2"]
 
 
 async def test_resolve_target_rejects_expired_without_action(
