@@ -127,6 +127,7 @@ async def test_open_before_binding_must_reconnect_not_stay_online_unread(
             await _ping(new)
             evidence = (await _state(logged_in))["reverse_ws"]
             assert evidence["generation_reconnects"] == 1
+            assert evidence["normal_group_verified"] is False  # archive-only socket
             current = evidence["current_binding"]
             assert current["last_recovery_accepted_at"] > history["last_recovery_rejection_at"]
             assert current["last_recovery_rejection_at"] is None

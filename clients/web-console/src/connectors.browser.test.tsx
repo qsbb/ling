@@ -795,3 +795,24 @@ it('新群消息走正常处理，不要求指定群，也不声称已送达', a
   expect(await panel.textContent()).toContain('旧档案不补回');
   expect(await panel.textContent()).not.toContain('即使 @ 她也不会触发回复');
 }, TIMEOUT);
+
+it('区分接收开关、已核对连接和实际群消息帧，并可就地刷新', async (ctx) => {
+  if (skip(ctx)) return;
+  const { page } = await openConnectors({ width: 390, height: 844 }, [], { compact: true });
+  let ready = false;
+  await page.route('**/v1/onebot/instances/default/recovery**', route => route.fulfill(json({
+    enabled: true, epoch: 1, normal_live_group_ingress: true,
+    reverse_ws: { clients: 1, normal_group_verified: ready, current_binding: {
+      clients: 1, last_group_frame_at: ready ? '2026-10-12T03:11:00Z' : null,
+    } },
+  })));
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  const panel = page.getByRole('region', { name: '群消息恢复' });
+  await expect.poll(() => panel.textContent()).toContain('尚未核实常规接话权限');
+  expect(await panel.textContent()).not.toContain('最近收到');
+  ready = true;
+  await panel.getByRole('button', { name: '刷新连接状态' }).click();
+  await expect.poll(() => panel.textContent()).toContain('已核对接收账号');
+  expect(await panel.textContent()).toContain('最近收到群消息帧');
+  expect(await panel.textContent()).not.toContain('已送达');
+}, TIMEOUT);

@@ -687,12 +687,34 @@ function OneBotRecoveryBinding({ instanceId }: { instanceId: string }) {
   }
 
   const paused = status?.mode === 'paused_bound' && !status.enabled;
+  const ws = status?.reverse_ws;
+  const lastGroup = ws?.current_binding.last_group_frame_at;
+  const live = status?.normal_live_group_ingress;
+  const verified = ws?.normal_group_verified;
+  const [refreshing, setRefreshing] = useState(false);
   return (
     <section className={paused ? 'connector-card connector-card--warn' : 'connector-card'} aria-label="群消息恢复">
       <h2 className="connector-card__title">群消息恢复</h2>
       {status?.enabled ? (
         <>
-          <p>{status.normal_live_group_ingress
+          {live && (
+            <div role="status">
+              <p><strong>{verified ? '当前连接已核对接收账号'
+                : !ws ? '未取得反向连接状态'
+                : !ws.clients ? '等待 NapCat 反向连接'
+                : !ws.current_binding.clients ? '当前连接与接收绑定尚未匹配'
+                : '已连接，尚未核实常规接话权限'}</strong></p>
+              <p>{lastGroup ? '当前绑定最近收到群消息帧 · ' + new Date(lastGroup).toLocaleString('zh-CN')
+                : '当前连接暂无群消息记录'}</p>
+              <button type="button" disabled={busy || refreshing} onClick={async () => {
+                setRefreshing(true);
+                try { await reload(); } finally { setRefreshing(false); }
+              }}>{refreshing ? '正在检查…' : '刷新连接状态'}</button>
+            </div>
+          )}
+          <p>{live && verified === false
+            ? '请核对反向连接与发送端是否使用同一个账号。连接核对通过前，不能确认群消息会进入接话流程。'
+            : live
             ? '正常连接收到的新群消息按现有规则处理；直入调试时立即处理，否则由角色决定是否回复。旧档案不补回。'
             : status.epoch > 0
             ? '接收账号已绑定。群消息只存入只读会话，即使 @ 她也不会触发回复。'

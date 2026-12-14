@@ -143,6 +143,15 @@ async def test_archive_reconnect_and_multiple_groups_use_stock_dispatch(logged_i
                 for mid, group in ((442, GROUP), (443, other)):
                     got = await event(socket, mid, group=group)
                     assert got.get("delivered") is True, got
+                    from ling.kernel.onebot_recovery import _account_digest
+
+                    def status(account, epoch=2):
+                        return server.recovery_status(scope=(env.app.state.settings.actor_id, "default"),
+                                                      epoch=epoch, account_digest=_account_digest(account))
+                    assert status(RECEIVER)["normal_group_verified"] is True
+                    assert status(RECEIVER)["current_binding"]["last_group_frame_at"]
+                    assert status("100200300")["normal_group_verified"] is False
+                    assert status(RECEIVER, 3)["normal_group_verified"] is False
                     assert (await event(socket, f"0{mid}", group=group))["duplicate"]
                 assert len(inputs) >= 2 and "old-secret" not in "".join(inputs)
                 assert sum(a == "get_login_info" for a, _ in actions) == logins

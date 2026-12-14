@@ -70,6 +70,7 @@ class _InboundObservation:
     last_heartbeat_at: str | None = None
     last_heartbeat_reported_online: bool | None = None
     last_message_frame_at: str | None = None
+    last_group_frame_at: str | None = None
     last_recovery_accepted_at: str | None = None
     last_recovery_rejection_at: str | None = None
     last_recovery_reason: str | None = None
@@ -87,6 +88,7 @@ class _InboundObservation:
             last_heartbeat_at=heartbeat.last_heartbeat_at,
             last_heartbeat_reported_online=heartbeat.last_heartbeat_reported_online,
             last_message_frame_at=max(p.last_message_frame_at or "" for p in peers) or None,
+            last_group_frame_at=max(p.last_group_frame_at or "" for p in peers) or None,
             last_recovery_accepted_at=max(p.last_recovery_accepted_at or "" for p in peers) or None,
             last_recovery_rejection_at=rejection.last_recovery_rejection_at,
             last_recovery_reason=rejection.last_recovery_reason,
@@ -131,6 +133,7 @@ class OneBotWsServer:
         self._generation_watch: asyncio.Task[None] | None = None
         self._generation_sockets: dict[Any, _RecoveryPeer] = {}
         self._pilot_socket: Any = None
+        self._active_pilot: Pilot | None = None
         self._pilot_handshake = 0
         self._generation_lookup_failed = False
         self._generation_reconnects = 0
@@ -198,6 +201,8 @@ class OneBotWsServer:
                 observed.last_heartbeat_reported_online = online if isinstance(online, bool) else None
             if post_type == "message":
                 observed.last_message_frame_at = now
+                if payload.get('message_type') == 'group':
+                    observed.last_group_frame_at = now
             observed.processing_frames += 1
         try:
             result = await process_inbound_payload(
@@ -354,6 +359,7 @@ class OneBotWsServer:
                             and self._generation_sockets.get(ws) is recovery_peer
                             and getattr(self._connector, "_pilot_identity_revision", 0) == revision,
                         )
+                        self._active_pilot = pilot
                         logger.info("OneBot 当前连接已核对接收账号，新群消息走常规接话")
             async for raw in ws:
                 await self.handle_raw(
@@ -372,6 +378,7 @@ class OneBotWsServer:
         finally:
             if self._pilot_socket is ws:
                 self._pilot_socket = None
+                self._active_pilot = None
             self._generation_sockets.pop(ws, None)
             self.clients = max(0, self.clients - 1)
             logger.info("NapCat 断开 OneBot WS 服务端（剩余 %d 个连接）", self.clients)
@@ -427,8 +434,13 @@ class OneBotWsServer:
         current = [peer.observation for peer in peers if epoch is not None and account_digest is not None
                    and peer.generation == _GenerationLookup(proved=True, epoch=epoch)
                    and peer.account_digest == account_digest]
+        pilot = self._active_pilot
+        peer = self._generation_sockets.get(self._pilot_socket)
+        verified = (pilot is not None and peer is not None
+                    and any(obs is peer.observation for obs in current) and pilot.current())
         return {
             "clients": self.clients,
+            "normal_group_verified": verified,
             "current_binding": {"clients": len(current), **asdict(_InboundObservation.combine(current))},
             "listener_history": asdict(self._listener_history),
             "unproven_clients": sum(not peer.generation.proved for peer in peers),

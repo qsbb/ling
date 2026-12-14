@@ -1226,6 +1226,10 @@ export const api = {
   onebotRecovery(instanceId: string): Promise<{
     enabled: boolean; epoch: number; mode?: 'ordinary' | 'receive_only' | 'paused_bound';
     replies_enabled?: boolean | null; normal_live_group_ingress?: boolean;
+    reverse_ws?: {
+      clients: number; normal_group_verified?: boolean;
+      current_binding: { clients: number; last_group_frame_at?: string | null };
+    } | null;
   }> {
     return request(`/v1/onebot/instances/${encodeURIComponent(instanceId)}/recovery`);
   },
