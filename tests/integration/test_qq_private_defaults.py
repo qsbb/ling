@@ -262,3 +262,18 @@ async def test_unconfigured_official_chat_offers_local_actions_on_signed_inbound
     assert rows[0]["tools"]["executed"] == [{
         "tool_id": "qqbot_c2c_reply", "outcome": "succeeded", "send": "succeeded", "recall": "succeeded",
     }]
+
+
+async def test_official_channel_dm_does_not_inherit_c2c_actions(logged_in):
+    """频道私信和 C2C 共享 private 可见性槽，但不能共享 C2C 的默认权限。"""
+    connector, _ = _bare_connector(replace(CFG, official_scopes=frozenset({"guild_dm"})))
+    project = await private_chat(logged_in, connector)
+    assert set(await project()) == {"qqbot_objects"}
+    async with session_scope() as db:
+        window = await db.get(Window, "qa_local_chat")
+        window.connector_window_ref = f"{CFG.instance_id}:private:guilddm.12"
+        window.platform_identity = platform_window_identity(
+            window.actor_id, window.channel, window.platform_account_ref, window.connector_window_ref,
+        )
+    assert not await project()
+    assert (await logged_in.client.get(URL)).json()["tools"] == []

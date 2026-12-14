@@ -114,6 +114,12 @@ def grant_data(window: Window) -> dict:
 
     actions = PRIVATE_ACTIONS.get(window.channel)
     parts = split_window_ref(window.connector_window_ref or "")
+    if window.channel == "qqbot" and parts:
+        from connectors.qqbot.surfaces import SEGMENT
+
+        # A qualified guild DM also occupies the private slot, but is not a C2C OpenID.
+        if not SEGMENT.fullmatch(parts[2]):
+            actions = None
     if (actions and window.visibility == "subject_private" and window.subject_id
             and parts and parts[1] == "private" and origin_allowed(window, window)
             and window.platform_identity and window.platform_identity == platform_window_identity(
