@@ -31,7 +31,7 @@ from ling.infra.models import (
     Window,
 )
 from ling.infra.security import SecretBox
-from ling.kernel import action_choice
+from ling.kernel import action_choice, activity_search
 from ling.kernel import activity_continuity as continuity
 from ling.kernel.activity_focus import own_clues
 from ling.kernel.behavior import _unique_fields, request_behavior
@@ -279,6 +279,8 @@ async def consider(
         presence = await PresenceService(session, actor_id=settings.actor_id, policy=policy).snapshot(now=now)
         clues["当前状态"] = {"精力": presence.energy, "饱腹": presence.satiety}
         clues["可用能力"] = ["查本地资料"]
+        if hint := await activity_search.motive_hint(session, settings, segment):
+            clues["可用能力"].append(hint)
         if local_workshop.available(settings.data_dir, settings.actor_id):
             clues["可用能力"].append("阅读自己的作品")
             if local_workshop.writable(settings.data_dir, settings.actor_id):
@@ -340,7 +342,10 @@ async def _usable_write(session: AsyncSession, actor: str, now: datetime):
     if (
         not grant
         or grant.decision not in {"pending", "available"}
-        or (grant.decision == "pending" and await session.get(OutboxEvent, desktop_recheck_id(str(grant.request_id))))
+        or (
+            grant.decision == "pending"
+            and await session.get(OutboxEvent, desktop_recheck_id(str(grant.request_id))) is not None
+        )
         or not (grant.start_at <= now < grant.end_at)
         or await desktop.active_task(session, device, now)
     ):
@@ -440,6 +445,15 @@ async def step(
             **({"自己的作品": files} if desk else {}),
             **await own_clues(session, settings.actor_id),
         }
+        public = await activity_search.offer(session, settings, row, intent)
+        if (row.checkpoint.get("observation") or {}).get("tool") == "web.search":
+            # Never couple a prompt containing untrusted third-party text to a
+            # device, writing capability or messaging tool.
+            context["工具"] = []
+            context.pop("自己的作品", None)
+        if public:
+            context["工具"].append(activity_search.ACTION)
+            context["公开搜索"] = public
         # A rescheduled activity can have no observation yet. It is still a continuation.
         if revision and context["上一步真实结果"] is None:
             context["续接活动"] = True
@@ -461,6 +475,8 @@ async def step(
         '得到所需结果后可返回 {"action":"finish"}，放弃用 {"action":"stop"}。'
         "延期用 action=postpone，not_before 填带时区的未来 ISO 时间。"
     )
+    if public or (row.checkpoint.get("observation") or {}).get("tool") == "web.search":
+        prompt += activity_search.INSTRUCTIONS
     action_tools = []
     if window and intent.subject_id and (window.tool_grants or {}).get("tools"):
         from ling.kernel.channel_actions import project_tools
@@ -474,6 +490,11 @@ async def step(
         )
     else:
         decision = await _decision(settings, router, prompt, context, profile="life.action")
+    public_result = None
+    if public and decision.get("action") == activity_search.ACTION:
+        public_result = await activity_search.read(settings, router, row, revision, public, decision, clock)
+        if public_result is activity_search.DUPLICATE:
+            return
     now = clock()
     async with session_scope() as session:
         await desktop.lock_device(session, settings.actor_id)
@@ -587,7 +608,19 @@ async def step(
             except (ValueError, TypeError, InvalidTransition):
                 await svc.transition(row.id, "paused", checkpoint={**cp, "outcome": "invalid_schedule"}, now=now)
             return
-        if (
+        if action == activity_search.ACTION and public_result:
+            obs, receipt = public_result
+            cp.pop("public_search_pending", None)
+            cp.update(step=revision + 1, observation=obs, public_searches=[*cp.get("public_searches", []), receipt])
+            await svc.save_checkpoint(row.id, cp)
+            summary = activity_search.summary(obs)
+            await svc.observe(
+                row.id, receipt_ref=receipt["receipt_ref"], at=now, focus="公开资料检索", step=summary,
+                last_operation=summary, stopping_place=summary, waiting_environment=False,
+                resume_point="按检索结果决定是否换来源或结束",
+            )
+            continuity.enqueue(session, row, now)
+        elif (
             action == "search"
             and isinstance(decision.get("query"), str)
             and (q := decision["query"].strip()[:200])
@@ -714,6 +747,13 @@ async def step(
                 evidence = obs["summary"] or f"QQ 操作回执 {obs['operation_id']}"
             elif obs.get("tool") == "workshop":
                 evidence = obs["summary"]
+            elif obs.get("tool") == "web.search":
+                if obs["status"] != "succeeded":
+                    await svc.transition(
+                        row.id, "failed", checkpoint={**cp, "outcome": "public_search_" + obs["status"]}, now=now,
+                    )
+                    return
+                evidence = activity_search.summary(obs)
             else:
                 evidence = f"本地资料检索返回 {len(obs['items'])} 条"
             await svc.transition(

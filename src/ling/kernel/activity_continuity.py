@@ -218,6 +218,10 @@ async def reread(session, settings, row, search):
         return current is not None and current == obs
     if obs.get("tool") == "search" and isinstance(obs.get("query"), str):
         return await search(session, obs["query"]) == obs
+    if obs.get("tool") == "web.search":
+        from ling.kernel import activity_search
+
+        return await activity_search.reread(session, settings, row, obs)
     if obs.get("tool") == "workshop" and row.visibility == "actor_private":
         from ling.domains.desktop import local_workshop
 
