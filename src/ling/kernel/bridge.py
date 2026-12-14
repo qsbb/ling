@@ -1170,7 +1170,6 @@ class InboundBridge:
                 FOCUSED_OBSERVE_ONLY,
                 FOCUSED_PENDING,
             )
-            from ling.kernel.group_focus import focused_mode
             conversation = ConversationService(
                 self._session, actor_id=self._actor_id, persona_id=self._persona_id
             )
@@ -1181,7 +1180,7 @@ class InboundBridge:
                 attention_state="unseen",
                 handled_reason=(
                     FOCUSED_PENDING if focused_group else
-                    FOCUSED_OBSERVE_ONLY if observe and focused_mode(self._settings, window) != "off" else
+                    FOCUSED_OBSERVE_ONLY if observe else
                     FOLLOWING + exchange.reply_id if exchange else None
                 ),
                 sender_subject_id=subject_id,
@@ -1189,7 +1188,7 @@ class InboundBridge:
             )
             # 同上：这条也可能被撤回。映射不属于"回复"，属于"消息存在过"。
             await self._remember_platform_message_id(observed_row.message_id, envelope)
-            if focused_group and envelope.account_ref:
+            if is_group and envelope.account_ref:
                 await self._session.execute(insert(IdempotencyKey).values(
                     id=new_id("idem"), scope=FOCUSED_ACCOUNT_KEY,
                     key=observed_row.message_id, result_ref=envelope.account_ref,
@@ -1221,7 +1220,7 @@ class InboundBridge:
                 decision="deferred_attention",
                 media_evidence_ids=media_ids,
                 media_note=media_note,
-                processing_status="waiting",
+                processing_status="ignored" if observe else "waiting",
                 processing_reason=(
                     "group_observe_only" if observe else
                     "group_focus_wait" if focused_group else "group_attention_wait"
@@ -3473,6 +3472,17 @@ class InboundBridge:
             pilot = pilot_dispatch.get()
             if pilot is not None and not await pilot.valid():
                 return False
+            if is_group and getattr(self._connector, "connector_id", None) in {"onebot", "qqbot"}:
+                from ling.kernel.access import check_access
+                from ling.settings.connector_overrides import current_access_snapshot
+
+                access = await current_access_snapshot(self._session, settings=self._settings)
+                permission = check_access(
+                    envelope.account_ref, mode=access.mode, allow_list=access.allow_list,
+                    group_id=group_id_from_window_ref(envelope.window_ref), allow_groups=access.allow_groups,
+                )
+                if not (permission.allowed or (permission.reply_when_addressed and envelope.mentions_actor)):
+                    return False
             withdrawn = False
             window_matches = True
             if turn_id:

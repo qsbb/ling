@@ -150,3 +150,34 @@ async def test_group_mute_cancels_pending_even_before_text_is_ready(logged_in: T
     await publish_group_reply_delivery(logged_in, enabled=True)
     report = await reconcile_deliveries(connector_for=lambda _channel: connector)
     assert report.pending_scanned == 0 and not peer.sent
+
+
+@pytest.mark.parametrize("revoke", [True, False])
+async def test_permission_for_group_mention_is_checked_after_pacing(logged_in, monkeypatch, revoke):
+    from ling.kernel.bridge import WindowSendGate
+    from tests.integration.test_settings_connector_config import _put
+
+    fake = FakeOneBot()
+    _install(logged_in, fake)
+    response = await _put(logged_in, "access", {"set": {
+        "LING_ACCESS_MODE": "whitelist", "LING_ACCESS_LIST": [QQ_USER], "LING_ACCESS_GROUPS": [GROUP],
+    }})
+    assert response.status_code == 202
+    router = _LongReplyRouter(logged_in.app.state.router, long_text="听到了。")
+    monkeypatch.setattr(logged_in.app.state, "router", router)
+    paced = []
+
+    async def pace(self, *, first):
+        if revoke and not paced:
+            changed = await _put(logged_in, "access", {"set": {"LING_ACCESS_GROUPS": ["100200300"]}},
+                                 headers={"If-Match": "1"})
+            assert changed.status_code == 202 and changed.json()["state"] == "active"
+        paced.append(True)
+        return 0
+
+    monkeypatch.setattr(WindowSendGate, "pace", pace)
+    text = "[CQ:at,qq=10001] 你好"
+    await _post(logged_in, _event_body(message_type="group", group_id=int(GROUP), user_id=100200301,
+                                      message_id=801, message=text, raw_message=text))
+    assert paced and router.generation_calls == 1
+    assert bool(fake.sent) is not revoke

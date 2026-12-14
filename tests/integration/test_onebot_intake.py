@@ -233,3 +233,44 @@ async def test_ordinary_account_choice_and_deployment_lock_apply_to_api_and_work
             assert await current_worker_source(db, window, None) is (instance == "other")
     assert (await _state(env))["participation"]["mode"] == "locked"
     assert (await _post(env, body)).json()["reason"] == "bound_group_intake_paused"
+
+
+@pytest.mark.parametrize("original,current", [(True, True), (False, True), (True, False), (False, False)])
+async def test_poll_respects_admission_and_latest_group_access(logged_in, monkeypatch, original, current):
+    from ling import config, worker
+    from tests.integration.test_attention_reply_delivery import _TwinProfileRouter
+    from tests.integration.test_onebot_loop import (
+        GROUP,
+        QQ_USER,
+        FakeOneBot,
+        _bind,
+        _event_body,
+        _install,
+        _post,
+    )
+
+    env = logged_in
+    fake = FakeOneBot()
+    connector = _install(env, fake)
+    await _bind(env)
+
+    async def resolve(_window):
+        return connector
+
+    monkeypatch.setattr(worker, "_connector_for_window", resolve)
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", _TwinProfileRouter())
+    monkeypatch.setattr(worker, "get_settings", lambda: env.app.state.settings)
+    monkeypatch.setattr(config, "get_settings", lambda: env.app.state.settings)
+
+    def access(enabled):
+        env.app.state.settings = replace(
+            env.settings, access_mode="whitelist", access_groups=frozenset(),
+            access_list=frozenset([QQ_USER]) if enabled else frozenset(),
+        )
+
+    access(original)
+    event = _event_body(message_type="group", group_id=int(GROUP), message="继续看书吧", raw_message="继续看书吧")
+    assert (await _post(env, event)).json()["decision"] == "deferred_attention"
+    access(current)
+    await worker.handle_attention_tick({})
+    assert bool(fake.sent) == (original and current)

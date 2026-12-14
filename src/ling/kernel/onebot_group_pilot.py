@@ -85,29 +85,41 @@ async def current_worker_source(db: Any, window: Window, message_id: str | None)
     from ling.kernel.visibility import group_id_from_window_ref
 
     instance = window.origin_instance_id
-    if window.channel != "onebot":
+    if window.channel not in {"onebot", "qqbot"}:
         return True
     from ling.config import get_settings
+    from ling.domains.attention.focused import FOCUSED_ACCOUNT_KEY
+    from ling.infra.models import IdempotencyKey
+    from ling.kernel.access import check_access
+    from ling.settings.connector_overrides import current_access_snapshot
 
     settings = get_settings()
-    if settings.onebot_intake_locked and (instance is None or instance in settings.onebot_intake_locked):
+    if window.channel == "onebot" and settings.onebot_intake_locked and (
+        instance is None or instance in settings.onebot_intake_locked
+    ):
         return False
-    if instance is None:
-        return True  # Existing unbound connectors retain their ordinary behavior.
-    bound = await db.get(OneBotRecoveryReceiver, (window.actor_id, instance), populate_existing=True)
+    bound = (await db.get(OneBotRecoveryReceiver, (window.actor_id, instance), populate_existing=True)
+             if window.channel == "onebot" and instance else None)
     if bound is None:
-        return True
+        access = await current_access_snapshot(db, settings=settings)
+        if access.mode == "off":
+            return True
+        sender = await db.scalar(select(IdempotencyKey.result_ref).join(
+            Message, Message.id == IdempotencyKey.key,
+        ).where(Message.id == message_id, Message.window_id == window.id,
+                Message.retracted_at.is_(None), Message.memory_hidden_at.is_(None),
+                IdempotencyKey.scope == FOCUSED_ACCOUNT_KEY))
+        group = group_id_from_window_ref(window.platform_reference)
+        return bool(sender and group and check_access(
+            sender, mode=access.mode, allow_list=access.allow_list,
+            group_id=group, allow_groups=access.allow_groups,
+        ).allowed)
     if bound.intake_enabled is not None and (
         not bound.intake_enabled or not bound.intake_live or not bound.intake_since
     ):
         return False
     if not message_id or window.archived:
         return False
-    from ling.domains.attention.focused import FOCUSED_ACCOUNT_KEY
-    from ling.infra.models import IdempotencyKey
-    from ling.kernel.access import check_access
-    from ling.settings.connector_overrides import current_access_snapshot
-
     since = await worker_cutover(db, bound, settings)
     if since is None:
         return False
