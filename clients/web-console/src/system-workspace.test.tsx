@@ -230,3 +230,29 @@ it('从会话精确定位消息，按调用顺序区分来源、空结果及发�
   expect(evidence.textContent).toContain('发送成功，撤回结果未确认');
   expect(screen.getByText('返回近期消息')).toBeTruthy();
 });
+
+it('从账号排查前后消息、同轮记录和完整编号时始终保留账号', async () => {
+  const current = { at, reason: '', reason_label: '等待证据', status: 'waiting', turn_id: 't' };
+  const item = { channel: 'onebot', is_group: false, current, history: [] };
+  const items = [
+    { ...item, id: 'source', previous_id: 'previous', next_id: 'next' },
+    { ...item, id: 'batch' },
+  ];
+  const path = '/logs?view=messages&onebot=alt';
+  const { fetch } = mount('messages', path, () => json({ items, history_limit: 8, onebot: 'alt' }));
+  await screen.findByText('同人下一条 →');
+  expect(fetch.mock.calls[0]?.[0]).toContain('onebot=alt');
+  const links = () => screen.getAllByRole('link').map(el => el.getAttribute('href'));
+  for (const id of ['previous','next','batch']) expect(links()).toContain(path + '&entry=' + id);
+  const id = 'in_' + 'a'.repeat(40);
+  fireEvent.change(screen.getByLabelText('搜索消息记录'), { target: { value: id } });
+  expect(screen.getByText('按完整编号查找 →').getAttribute('href')).toBe(path + '&entry=' + id);
+});
+
+it('排查指定连接时拒绝缺少账号标记的结果，即使编号一致也不显示详情', async () => {
+  const current = { at, reason: '', reason_label: '其他账号的记录', status: 'waiting' };
+  const item = { channel: 'onebot', id: 'source', is_group: false, current, history: [] };
+  mount('messages', '/logs?view=messages&onebot=alt&entry=source', () => json({ items:[item], history_limit: 8 }));
+  await screen.findByText(/服务未确认这条连接/);
+  expect(screen.queryByTestId('inbound-trace-row')).toBeNull();
+});

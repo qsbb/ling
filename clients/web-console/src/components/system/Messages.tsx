@@ -91,7 +91,7 @@ function ToolDetail({ tools }: { tools: NonNullable<Trace['tools']> }) {
   </section>;
 }
 
-function MessageDetail({ entry, limit, siblings }: { entry: Trace; limit: number; siblings: Trace[] }) {
+function MessageDetail({ entry, limit, siblings, path }: { entry: Trace; limit: number; siblings: Trace[]; path: string }) {
   const { previous_id, next_id, current, history } = entry;
   const ms = elapsed(entry);
   const turn = current.turn_id;
@@ -105,11 +105,11 @@ function MessageDetail({ entry, limit, siblings }: { entry: Trace; limit: number
     {history.length >= limit && <small>仅保留最近 {limit} 个先前阶段。</small>}
     {!current.settings?.length && !history.some((phase) => phase.settings?.length) && <small>生效设置 · 当时未记录</small>}
     {(previous_id || next_id) && <div className="sys-actions">
-      {previous_id && <Link to={messagesPath + '&entry=' + encodeURIComponent(previous_id)}>← 同人上一条</Link>}
-      {next_id && <Link to={messagesPath + '&entry=' + encodeURIComponent(next_id)}>同人下一条 →</Link>}
+      {previous_id && <Link to={path + '&entry=' + encodeURIComponent(previous_id)}>← 同人上一条</Link>}
+      {next_id && <Link to={path + '&entry=' + encodeURIComponent(next_id)}>同人下一条 →</Link>}
     </div>}
     {!!batch.length && <div className="sys-actions">同一轮次
-      {batch.map((sibling) => <Link key={sibling.id} to={messagesPath + '&entry=' + encodeURIComponent(sibling.id)}>
+      {batch.map((sibling) => <Link key={sibling.id} to={path + '&entry=' + encodeURIComponent(sibling.id)}>
         {shortId(sibling.id)}
       </Link>)}
     </div>}
@@ -136,6 +136,7 @@ function ConnectionEvidence({ value, id }: { value: Awaited<ReturnType<typeof sy
 
 export function Messages({ entry, messageId = '', onebot = '' }: { entry: string; messageId?: string; onebot?: string }) {
   const focused = !!(entry || messageId);
+  const path = onebot ? messagesPath + '&onebot=' + encodeURIComponent(onebot) : messagesPath;
   const [mode, setMode] = useState<keyof typeof modes>('all');
   const [query, setQuery] = useState('');
   const [picked, pick] = useState('');
@@ -151,7 +152,8 @@ export function Messages({ entry, messageId = '', onebot = '' }: { entry: string
   const selected = visible.find((item) => item.id === picked) ?? visible[0];
   return <>
     <Header title="消息排查" source={paused ? undefined : source}>
-      {(focused || onebot) && <Link to={messagesPath}>返回近期消息</Link>}
+      {focused ? <Link to={path}>{onebot ? '返回该账号的消息' : '返回近期消息'}</Link>
+        : onebot && <Link to={messagesPath}>查看全部账号</Link>}
       <button className="ghost-button" onClick={() => pause(!paused)}>{paused ? '继续更新' : '暂停更新'}</button>
     </Header>
     {onebot && source.value && <ConnectionEvidence value={source.value} id={onebot}/>}
@@ -162,7 +164,7 @@ export function Messages({ entry, messageId = '', onebot = '' }: { entry: string
     </div>}
     <Notice {...source} />
     {focused && selected && source.value && (entry || items.length === 1) ?
-      <section className="panel sys-detail"><MessageDetail entry={selected} siblings={items} limit={source.value.history_limit} /></section> :
+      <section className="panel sys-detail"><MessageDetail path={path} entry={selected} siblings={items} limit={source.value.history_limit} /></section> :
       source.value && <Split focused={!!picked} back={() => pick('')} list={<>
       <small>{focused ? (items.length > 1 ? '这条回复对应 ' + items.length + ' 条来信' : '按消息编号查询') : '最近 ' + items.length + ' 条中匹配 ' + visible.length + ' 条'}</small>
       {mode === 'next' && <p>同一窗口、同一发送者的相邻记录。下一条已投递，唤醒原因仍需查看证据。</p>}
@@ -172,10 +174,10 @@ export function Messages({ entry, messageId = '', onebot = '' }: { entry: string
         <span><strong>{sourceName(item)}</strong><time>{formatLogTime(item.current.at)}</time></span>
         <span><span>{statuses[item.current.status]}</span><code>{shortId(item.id)}</code></span>
       </button>)}
-      {!visible.length && <p>{items.length ? '没有匹配的记录。' : onebot ? '这条连接还没有可核实的普通对话记录。' : '没有找到入站记录，请核对接入状态与采集范围。'}
-        {!items.length && <Link to="/settings/connectors">查看渠道与设备 →</Link>}</p>}
+      {!visible.length && <p>{items.length ? '没有匹配的记录。' : focused ? '在当前范围内没有找到这条记录。' : onebot ? '这条连接还没有可核实的普通对话记录。' : '没有找到入站记录，请核对接入状态与采集范围。'}
+        {!items.length && !focused && !onebot && <Link to="/settings/connectors">查看渠道与设备 →</Link>}</p>}
       {!entry && /^in_[a-f0-9]{40}$/.test(search) && !lookup.has(search) &&
-        <Link to={messagesPath + '&entry=' + search}>按完整编号查找 →</Link>}
-    </>} detail={selected && <MessageDetail entry={selected} siblings={items} limit={source.value.history_limit} />} />}
+        <Link to={path + '&entry=' + search}>按完整编号查找 →</Link>}
+    </>} detail={selected && <MessageDetail path={path} entry={selected} siblings={items} limit={source.value.history_limit} />} />}
   </>;
 }
