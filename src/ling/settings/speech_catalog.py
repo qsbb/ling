@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.infra.models import DEFAULT_INSTANCE_ID, ConnectorInstance
 from ling.ports.model_routing import SpeechRegistration, speech_registrations
+from ling.settings.connector_fields import SOURCE_DEFAULT
 from ling.settings.connector_instances import ConnectorInstanceService
 from ling.settings.connector_overrides import resolve_field_values
 
@@ -47,7 +48,7 @@ async def _destination(
         if not all(cfg.fields[k].configured for k in entry.required):
             return Destination(name, "unconnected", "未接入，账号凭据不完整")
         if not row and entry.default_evidence and not any(
-            cfg.fields[k].configured for k in entry.default_evidence
+            cfg.fields[k].source != SOURCE_DEFAULT and cfg.fields[k].configured for k in entry.default_evidence
         ):
             return Destination(name, "unconnected", "尚未接入账号")
         if entry.switch and not cfg.flag(entry.switch):

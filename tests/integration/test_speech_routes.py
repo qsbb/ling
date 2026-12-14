@@ -25,6 +25,16 @@ async def save(client, base, **changes):
     return view
 
 
+async def test_default_api_address_does_not_claim_an_installed_account(logged_in, monkeypatch):
+    from ling.ports.model_routing import speech_registrations
+    for field in speech_registrations()["message", "onebot"].default_evidence:
+        monkeypatch.delenv(field, raising=False)
+    endpoint = "message:onebot:default"
+    assert route(await read(logged_in.client), endpoint)["state"] == "unconnected"
+    monkeypatch.setenv("LING_ONEBOT_SELF_ID", "100200300")
+    assert route(await read(logged_in.client), endpoint)["state"] == "available"
+
+
 async def test_route_preview_pin_follow_release_and_concurrent_edit(logged_in):
     c = logged_in.client
     initial = await read(c)
