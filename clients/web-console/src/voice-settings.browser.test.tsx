@@ -333,11 +333,19 @@ describe('对话工具设置', () => {
     const tools = page.getByRole('checkbox', { name: /允许对话调用工具/ });
     expect(await tools.isChecked()).toBe(false);
 
+    const browser = page.getByRole('checkbox', { name: /允许浏览公开网页/ });
+    const bili = page.getByRole('checkbox', { name: /允许搜索 B 站视频/ });
+    expect(await browser.isChecked()).toBe(false);
+    expect(await bili.isChecked()).toBe(false);
+    await browser.check();
+    await bili.check();
     await tools.check();
     await save(page);
     await expect.poll(() => drafts.length).toBe(1);
     const dialogue = drafts[0]?.body.dialogue as Record<string, unknown>;
     expect(dialogue.tools_enabled).toBe(1);
+    expect(dialogue.browser_search_enabled).toBe(1);
+    expect(dialogue.bilibili_search_enabled).toBe(1);
   }, TIMEOUT);
 });
 

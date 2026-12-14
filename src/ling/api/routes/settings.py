@@ -208,6 +208,8 @@ class DialoguePolicyIn(BaseModel):
     # 群聊里「决定回了」之后是否真的生成并发送（默认关）
     group_reply_delivery_enabled: bool | None = None
     tools_enabled: bool | None = None
+    browser_search_enabled: bool | None = None
+    bilibili_search_enabled: bool | None = None
     # 她愿不愿意开口说话的倾向档位（§17.4）。**和 voice 一样必须有这一行**：
     # 读接口（`GET /settings/config`）一直在回这个字段，服务层也认
     # （`service.py::_DIALOGUE_ENUM_KEYS`），但写入入口没声明过它——而
@@ -477,6 +479,8 @@ async def get_config(auth: CurrentAuth, config: ConfigDep) -> dict:
                 effective.dialogue.group_reply_delivery_enabled
             ),
             "tools_enabled": effective.dialogue.tools_enabled,
+            "browser_search_enabled": effective.dialogue.browser_search_enabled,
+            "bilibili_search_enabled": effective.dialogue.bilibili_search_enabled,
             # 这两项原来漏了：数据库里存了、运行时也用了，但**读接口不给**，
             # 于是设置页"保存成功，刷新后回到默认"。`voice` 是同一个坑的
             # 第二批——加字段时必须同时补读接口，否则前端拿不到就显示"未配置"。

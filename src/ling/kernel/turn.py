@@ -65,6 +65,7 @@ from ling.capabilities.web_search import (
     explicit_search_query,
     has_explicit_search_command,
     register_web_search,
+    search_sources,
 )
 from ling.config import get_settings
 from ling.contracts.v1 import (
@@ -4244,6 +4245,7 @@ class TurnCoordinator:
                 "当前适配器未实现工具协议，没有向模型提交动作。",
             )
         explicit_tool_id = ""
+        sources: tuple[str, ...] = ()
         external_tool_ids: set[str] = set()
         turn_tool_ids: set[str] = set()
         if local_only:
@@ -4281,12 +4283,23 @@ class TurnCoordinator:
                 watch_video=media_callback,
                 context_sources=context_sources,
             )
+            search_key = self._settings.brave_search_api_key if self._settings else ""
+            sources = search_sources(config.dialogue, search_key)
+
+            async def search_allowed(source: str) -> bool:
+                from ling.settings.service import published_dialogue_policy
+
+                async with session_scope() as db:
+                    live = await published_dialogue_policy(db)
+                return source in search_sources(live, search_key)
+
             if search_requested:
                 if explicit_search is None:
                     return unavailable("missing_query", "用法：/search 关键词（最多 240 字，单行）。")
-                if self._settings is None or not self._settings.brave_search_api_key:
-                    return unavailable("search_not_configured", "网页搜索未配置 Brave Search 密钥，这次没有联网。")
-                register_web_search(registry, key=self._settings.brave_search_api_key, query=explicit_search)
+                if not sources:
+                    return unavailable("search_not_configured", "未开放搜索来源。可在「对话与主动性」开启网页或 B 站搜索。")
+                register_web_search(registry, key=search_key, sources=sources,
+                                    query=explicit_search, authorized=search_allowed)
                 explicit_tool_id = WEB_SEARCH_TOOL_ID
             elif plugin_requested:
                 command = parse_plugin_command(user_text)
@@ -4304,10 +4317,11 @@ class TurnCoordinator:
                 explicit_tool_id = plugin.tool_id
             elif (
                 audience is not None and not audience.is_group and audience.mode is not IsolationMode.sealed
-                and self._settings is not None and self._settings.brave_search_api_key
+                and sources
                 and attempt == 1 and user_text.strip()
             ):
-                register_web_search(registry, key=self._settings.brave_search_api_key, user_text=user_text)
+                register_web_search(registry, key=search_key, sources=sources,
+                                    user_text=user_text, authorized=search_allowed)
                 external_tool_ids.add(WEB_SEARCH_TOOL_ID)
             if (not explicit_request and audience is not None and not audience.is_group
                     and audience.mode is not IsolationMode.sealed and attempt == 1 and self._settings):
@@ -4366,6 +4380,7 @@ class TurnCoordinator:
         return _ToolLedger(
             registry=registry,
             explicit_tool_id=explicit_tool_id,
+            search_options=len(sources) if explicit_tool_id == WEB_SEARCH_TOOL_ID else 0,
             external_subject_id=audience.subject_id if audience else "",
             external_tool_ids=frozenset(external_tool_ids),
             turn_tool_ids=frozenset(turn_tool_ids),
@@ -4653,6 +4668,11 @@ class TurnCoordinator:
                     await on_visible(state.delivered)
                     return
                 if not proposals:
+                    if (ledger.explicit_tool_id and rounds.batches and
+                            not any(r["outcome"] == "succeeded" for r in ledger.executed)):
+                        state.delivered = "这次没有取得搜索结果，无法核实。"
+                        await on_visible(state.delivered)
+                        return
                     if ledger.explicit_tool_id and not rounds.batches:
                         state.delivered = "对话模型没有执行工具，这次操作未完成。请检查模型的工具调用支持。"
                         await on_visible(state.delivered)
@@ -4706,7 +4726,9 @@ class TurnCoordinator:
                     raise ModelError(
                         ModelErrorKind.error, "模型未提供可配对的工具调用 ID", retriable=False
                     )
-                if ledger.explicit_tool_id and not any(
+                can_change_source = (ledger.explicit_tool_id == WEB_SEARCH_TOOL_ID
+                                     and not ledger.rejected and rounds.batches < ledger.search_options)
+                if ledger.explicit_tool_id and not can_change_source and not any(
                     run["outcome"] == ToolOutcome.succeeded.value for run in ledger.executed
                 ):
                     # 不把模型提供的参数名、外部响应或异常内容变成带动作语义的回复原文。
@@ -4715,7 +4737,7 @@ class TurnCoordinator:
                     elif ledger.rejected:
                         failure = "模型没有提供这一轮开放工具的有效调用。"
                     elif ledger.explicit_tool_id == WEB_SEARCH_TOOL_ID:
-                        failure = "搜索服务调用失败，请检查 Brave Search 密钥、额度或网络。"
+                        failure = "搜索未成功，请核对来源授权、服务状态和网络。"
                     else:
                         failure = "插件调用失败，请检查插件服务是否可用、是否按约定返回结果。"
                     state.delivered = f"这次没有完成工具操作：{failure}"
@@ -5353,6 +5375,7 @@ class _ToolLedger:
     availability: ToolAvailability | None = None
     registry: ToolRegistry | None = None
     explicit_tool_id: str = ""
+    search_options: int = 0
     explicit_guidance: str = ""
     external_subject_id: str = ""
     external_tool_ids: frozenset[str] = frozenset()

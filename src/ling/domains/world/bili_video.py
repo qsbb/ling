@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import html
 import json
 import re
 import time
@@ -349,6 +350,9 @@ class _Cooldown:
     code: int | None = None
 
 
+_SEARCH_COOLDOWNS: dict[str, _Cooldown] = {}
+
+
 def _object(value: object) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
@@ -622,6 +626,39 @@ class BiliVideoClient:
                 return replace(info, tags=tags, tags_missing=None if tags else "tags_empty")
             except BiliVideoError as exc:
                 return replace(info, tags_missing=f"tags_{exc.reason}")
+
+    @classmethod
+    def anonymous_search_client(cls) -> Self:
+        # Share only the public search backoff. Never keep a client or cookies across turns.
+        return cls(total_timeout=7, cooldowns=_SEARCH_COOLDOWNS)
+
+    async def search_videos(self, query: str) -> list[dict[str, str]]:
+        """匿名查找公开视频。只返回标题和简介，不把命中当成看过视频。"""
+        with self._time_budget():
+            data = _object(await self._api(
+                "/x/web-interface/search/type", params={"keyword": query, "search_type": "video"},
+            ))
+        if not isinstance(data.get("result"), list):
+            if data.get("numResults") == 0:
+                return []
+            raise BiliVideoError("invalid_search")
+        results = []
+        for item in _objects(data["result"]):
+            bvid = _string(item.get("bvid"))
+            if not _BVID.fullmatch(bvid):
+                continue
+            title = html.unescape(re.sub("<[^>]*>", "", _string(item.get("title"))))
+            results.append({
+                "url": f"https://www.bilibili.com/video/{bvid}",
+                "title": title[:120], "snippet": _string(item.get("description"))[:240],
+                "author": _string(item.get("author"))[:64],
+                "published_at": str(_int(item.get("pubdate")) or ""),
+            })
+            if len(results) == 3:
+                break
+        if not results and data["result"]:
+            raise BiliVideoError("invalid_search")
+        return results
 
     async def _mixin_key(self) -> str:
         global _wbi_cache

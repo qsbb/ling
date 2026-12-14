@@ -375,6 +375,8 @@ class DialoguePolicy:
     """
 
     tools_enabled: bool = False
+    browser_search_enabled: bool = False
+    bilibili_search_enabled: bool = False
     """允许在同一轮回复中调用模型支持的只读工具，默认关闭。"""
 
     voice_willingness: VoiceWillingness = "natural"

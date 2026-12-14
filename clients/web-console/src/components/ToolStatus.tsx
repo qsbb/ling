@@ -55,10 +55,11 @@ export function ToolStatus() {
             </ul>
             {status.search_configured ? <p>公开网页搜索已配置 Brave Search 密钥。</p> : (
               <p className="connector-card__guidance">
-                内置网页搜索未配置。查询本地知识库不会访问互联网。如需联网搜索，请向 API 和 Worker
+                Brave 未配置。查询本地知识库不会访问互联网。如需启用 Brave，请向 API 和 Worker
                 传入 <code>LING_BRAVE_SEARCH_API_KEY</code> 并重建容器。
               </p>
             )}
+            <p>网页浏览（必应）{status.browser_search_enabled ? '已授权' : '未授权'} · B 站搜索{status.bilibili_search_enabled ? '已授权' : '未授权'}</p>
             {grantError&&<p role="status">{grantError}</p>}
             {status.manifest_valid ? (
               status.plugins.length ? (

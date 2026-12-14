@@ -64,6 +64,8 @@ async def tool_status(
     return {
         "tools_enabled": effective.dialogue.tools_enabled,
         "search_configured": bool(settings.brave_search_api_key),
+        "browser_search_enabled": effective.dialogue.browser_search_enabled,
+        "bilibili_search_enabled": effective.dialogue.bilibili_search_enabled,
         "profiles": profiles,
         "evidence": evidence,
         "manifest_valid": manifest_valid,

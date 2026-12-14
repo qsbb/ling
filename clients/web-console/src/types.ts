@@ -839,6 +839,8 @@ export interface DialoguePolicy {
   reply_when_available?: boolean;
   group_reply_delivery_enabled: number | boolean;
   tools_enabled?: boolean;
+  browser_search_enabled?: boolean;
+  bilibili_search_enabled?: boolean;
   /**
    * 她**愿不愿意开口说话**的倾向档位。设置页「⑤ 对话与主动性」。
    * 对应后端 `ports/config.py::VoiceWillingness`（§17.4）。

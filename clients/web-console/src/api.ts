@@ -2661,6 +2661,8 @@ export const api = {
   toolStatus(): Promise<{
     tools_enabled: boolean;
     search_configured: boolean;
+    browser_search_enabled?: boolean;
+    bilibili_search_enabled?: boolean;
     profiles: Record<string, string>;
     manifest_valid: boolean;
     manifest_revision?: string;

@@ -88,7 +88,19 @@ const FIELDS: PolicyField[] = [
   {
     key: 'tools_enabled',
     label: '允许对话调用工具',
-    hint: '需要支持原生工具的对话模型。配置 Brave Search API 密钥后，非密封私聊中可用「搜索：关键词」查询公开网页。',
+    hint: '需绑定支持工具调用的模型。非密封私聊可使用已开放的来源，搜索词从当前消息摘取。',
+    kind: 'bool',
+  },
+  {
+    key: 'browser_search_enabled',
+    label: '允许浏览公开网页',
+    hint: '可将查询词提交给必应，并按结果序号读取公开网页正文。无需 Brave 密钥。',
+    kind: 'bool',
+  },
+  {
+    key: 'bilibili_search_enabled',
+    label: '允许搜索 B 站视频',
+    hint: '可将查询词提交给 B 站，查看公开视频标题、作者和简介。不会使用你的登录账号。',
     kind: 'bool',
   },
   {

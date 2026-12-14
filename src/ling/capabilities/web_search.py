@@ -1,16 +1,19 @@
-"""Search with the current user's query and read the first public result."""
+"""Turn-scoped search. The model chooses a permitted source and can change it after a miss."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import re
+from collections.abc import Awaitable, Callable
 from urllib.parse import urlsplit
 
 import httpx
 
+from ling.capabilities.search_sources import search_bilibili, search_browser
 from ling.capabilities.tools import ToolRegistry, ToolRisk, ToolSpec
 from ling.capabilities.web_read import PublicWebReadError, read_public_page
+from ling.ports.config import DialoguePolicy
 
 WEB_SEARCH_TOOL_ID = "web.search"
 _ENDPOINT = "https://api.search.brave.com/res/v1/web/search"
@@ -63,73 +66,105 @@ def _query_text(value: object) -> str | None:
     return text
 
 
+def search_sources(policy: DialoguePolicy, key: str) -> tuple[str, ...]:
+    if not policy.tools_enabled:
+        return ()
+    return tuple(name for name, enabled in (
+        ("brave", bool(key)), ("browser", policy.browser_search_enabled),
+        ("bilibili", policy.bilibili_search_enabled),
+    ) if enabled)
+
+
 def register_web_search(
-    registry: ToolRegistry, *, key: str, query: str | None = None, user_text: str = "",
+    registry: ToolRegistry, *, key: str, sources: tuple[str, ...] = ("brave",),
+    query: str | None = None, user_text: str = "",
+    authorized: Callable[[str], Awaitable[bool]] | None = None,
 ) -> None:
-    result: str | None = None
+    results: dict[str, dict] = {}
+    attempted: set[str] = set()
+    current = ""
     sent_query: str | None = None
-    opened: dict[int, str] = {}
+    opened: dict[tuple[str, int], dict] = {}
 
     async def search(args: dict[str, object]) -> str:
-        nonlocal result, sent_query
-        if "open_result" in args:
+        nonlocal current, sent_query
+        opening = "open_result" in args
+        source = args.get("source", current if opening else sources[0])
+        if not isinstance(source, str) or source not in sources:
+            raise ValueError("此来源未开放")
+        if authorized is not None and not await authorized(source):
+            raise ValueError("搜索授权已变更，请重新核对")
+        if opening:
             number = args["open_result"]
-            if type(number) is not int or set(args) != {"open_result"} or result is None:
+            if type(number) is not int or "query" in args or source not in results:
                 raise ValueError("只能按本轮已经返回的结果序号打开正文")
-            rows = json.loads(result)["results"]
+            data = results[source]
+            rows = data["results"]
             if not 1 <= number <= len(rows):
                 raise ValueError("没有这个搜索结果")
-            if number in opened:
-                return json.dumps({**json.loads(opened[number]), "reused": True}, ensure_ascii=False)
-            # Never accept a model-supplied URL; retain the public-reader restrictions.
-            url = rows[number - 1]["url"]
-            first = json.loads(result)
-            details = ({k: first[k] for k in ("page", "page_error") if k in first}
-                       if number == 1 else await _open_page(url))
-            opened[number] = json.dumps(
-                {"result_number": number, "reused": number == 1, **details}, ensure_ascii=False
-            )
-            return opened[number]
-        selected: str | None
-        if query is not None:
-            if args:
-                raise ValueError("本次搜索已指定查询词")
-            selected = query
-        else:
+            if source == "bilibili":
+                raise ValueError("B 站结果是视频简介，如有观看工具可按其权限查看视频")
+            token = (source, number)
+            reused = token in opened
+            if not reused:
+                opened[token] = await _open_page(rows[number - 1]["url"])
+            return json.dumps({"source": source, "result_number": number,
+                               "reused": reused, **opened[token]}, ensure_ascii=False)
+        selected = query
+        if selected is None:
             selected = _query_text(args.get("query"))
             if selected is None or selected not in user_text:
                 raise ValueError("请从用户当前消息中原样摘取查询词")
-        if sent_query is not None:
-            if selected == sent_query and result is not None:
-                return result
-            raise ValueError("这一轮已经查询过一次")
+        elif "query" in args:
+            raise ValueError("本次搜索已指定查询词")
+        if sent_query is not None and sent_query != selected:
+            raise ValueError("切换来源时只能沿用本轮查询词")
+        if source in results:
+            current = source
+            return json.dumps({**results[source], "reused": True}, ensure_ascii=False)
+        if source in attempted:
+            raise ValueError("本轮已尝试该来源，请根据实际结果决定是否换来源")
         sent_query = selected
-        result = await _search(key, selected)
-        return result
+        attempted.add(source)
+        remaining = [name for name in sources if name not in attempted]
+        try:
+            if source == "brave":
+                data = json.loads(await _search(key, selected))
+            elif source == "browser":
+                data = {"results": await search_browser(selected)}
+            else:
+                data = {"results": await search_bilibili(selected), "kind": "video_metadata"}
+        except ValueError as exc:
+            hint = "。可换用 " + "、".join(remaining) if remaining else ""
+            raise ValueError(f"{source} 搜索失败，{exc}{hint}") from None
+        current = source
+        data["source"] = source
+        data["other_sources"] = remaining
+        if source == "brave" and data["results"]:
+            opened[(source, 1)] = {k: data[k] for k in ("page", "page_error") if k in data}
+        results[source] = data
+        return json.dumps(data, ensure_ascii=False)
 
-    parameters: dict[str, object] = {"type": "object", "properties": {}, "additionalProperties": False}
-    properties = {"open_result": {"type": "integer", "minimum": 1, "maximum": _RESULTS,
-        "description": "可选。已有结果后，只填其序号（从 1 起）打开正文。"}}
+    properties: dict[str, object] = {
+        "source": {"type": "string", "enum": list(sources),
+                   "description": f"选择一个已获准的来源。缺省为 {sources[0]}。"},
+        "open_result": {"type": "integer", "minimum": 1, "maximum": _RESULTS,
+                        "description": "按序号读网页正文，省略来源时使用上次结果。不要同时填 query。"},
+    }
     if query is None:
         properties["query"] = {"type": "string", "minLength": 1, "maxLength": _MAX_QUERY}
-    parameters["properties"] = properties
-    query_help = "本次查询词由用户指定，无需参数。" if query else "query 要从当前用户消息中原样摘取。"
+    descriptions = {"browser": "browser 匿名网页检索，可按序号读正文",
+                    "brave": "brave 网页搜索，尝试读首条正文",
+                    "bilibili": "bilibili 搜 B 站视频，仅返回标题和简介，不能据此声称看过"}
+    help_text = "查询词由用户指定，无需传入。" if query else "query 从对方本轮发言中原样摘取，不带无关隐私。"
     registry.register(
         ToolSpec(
-            tool_id=WEB_SEARCH_TOOL_ID,
-            version="1.0.0",
-            description=(
-                "查询需要公网资料才能回答的问题，并尝试读取第一条结果的正文。"
-                f"{query_help}"
-                "可另选已返回结果，只传 open_result 序号。搜索摘要不等于打开正文。"
-            ),
-            risk=ToolRisk.read_only,
-            requires_confirmation=False,
-            reversible=True,
-            timeout_seconds=14,
-            model_callable=True,
-            model_result_chars=7000,
-            input_schema=parameters,
+            tool_id=WEB_SEARCH_TOOL_ID, version="1.1.0",
+            description=("需要实时或公开资料时可选择" + "、".join(descriptions[s] for s in sources)
+                         + "。" + help_text + "无结果、失败或需要核对时可换来源沿用原词。摘要不等于正文。"),
+            risk=ToolRisk.read_only, requires_confirmation=False, reversible=True,
+            timeout_seconds=14, model_callable=True, model_result_chars=7000,
+            input_schema={"type": "object", "properties": properties, "additionalProperties": False},
         ),
         search,
     )

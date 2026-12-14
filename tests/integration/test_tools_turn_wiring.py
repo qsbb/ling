@@ -174,6 +174,7 @@ async def _bind_model(
     native_tools: bool | None = True,
     kind: str = "openai_compatible",
     video_profile: bool = False,
+    search_sources: tuple[str, ...] = (),
 ) -> None:
     body: dict = {
         "providers": [
@@ -203,6 +204,8 @@ async def _bind_model(
             }
         )
     body["dialogue"] = {"private_may_stay_silent": False}
+    for source in search_sources:
+        body["dialogue"][f"{source}_search_enabled"] = True
     if enabled is not None:
         body["dialogue"]["tools_enabled"] = enabled
     await _publish(env, await _draft(env, body))
@@ -1688,3 +1691,61 @@ async def test_tool_snapshot_marks_truncation_even_when_only_base_fits(
     snapshot = (await logged_in.client.get(f"/v1/messages/{message_id}/prompt")).json()
     assert snapshot["tool_transcript_truncated"] is True
     assert snapshot["tool_transcript"] == []
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+@pytest.mark.parametrize("brave", [True, False])
+async def test_choose_authorized_alternative_after_failure(logged_in, endpoint, monkeypatch, explicit, brave):
+    """必须看到一次真实失败之后对另一来源的调用，不能只检查工具名。"""
+    logged_in.app.state.settings = replace(
+        logged_in.app.state.settings, brave_search_api_key="fixture" if brave else "",
+    )
+    await _bind_model(logged_in, enabled=True, search_sources=("browser", "bilibili"))
+    calls = []
+
+    async def unavailable(*args):
+        calls.append(("brave" if brave else "browser", args[-1]))
+        raise ValueError("搜索服务暂时不可用")
+
+    async def videos(query):
+        calls.append(("bilibili", query))
+        return [{"title": "评测", "url": "https://www.bilibili.com/video/BV1aA411T7Qf", "snippet": "公开结果"}]
+
+    monkeypatch.setattr(web_search, "_search" if brave else "search_browser", unavailable, raising=False)
+    monkeypatch.setattr(web_search, "search_bilibili", videos, raising=False)
+
+    def call(name):
+        args = {"source": name}
+        if not explicit:
+            args["query"] = "显示器评测"
+        return ({"tool_calls": [{"index": 0, "id": "call_" + name, "type": "function",
+                "function": {"name": "web_search", "arguments": json.dumps(args)}}]}, "tool_calls")
+
+    first = "brave" if brave else "browser"
+    endpoint.script = [call(first), call("bilibili"), ({"content": "找到了评测。"}, "stop")]
+    await _web_reply(logged_in, text="/search 显示器评测" if explicit else "帮我查一下显示器评测")
+    assert calls == [(first, "显示器评测"), ("bilibili", "显示器评测")]
+    tool = next(t["function"] for t in endpoint.requests[0]["tools"] if t["function"]["name"] == "web_search")
+    assert set(tool["parameters"]["properties"]["source"]["enum"]) == (
+        {"browser", "bilibili"} | ({"brave"} if brave else set()))
+    payloads = [json.loads(m["content"]) for m in endpoint.requests[-1]["messages"] if m["role"] == "tool"]
+    assert [p["outcome"] for p in payloads] == ["failed", "succeeded"]
+    assert payloads[-1]["untrusted"]
+    assert json.loads(payloads[-1]["data"])["source"] == "bilibili"
+
+
+@pytest.mark.parametrize("case", ["disabled", "sealed", "changed_query", "forbidden_source"])
+async def test_browser_search_scope(logged_in, endpoint, monkeypatch, case):
+    await _bind_model(logged_in, enabled=True, search_sources=() if case == "disabled" else ("browser",))
+    query = "公开话题"
+    if case == "sealed":
+        assert (await logged_in.client.put("/v1/isolation", json={"mode": "sealed"})).is_success
+    search = AsyncMock(return_value=[])
+    monkeypatch.setattr(web_search, "search_browser", search, raising=False)
+    endpoint.tool_name = "web_search"
+    endpoint.arguments = {"query": "他窗内容" if case == "changed_query" else query,
+                          "source": "bilibili" if case == "forbidden_source" else "browser"}
+    await _web_reply(logged_in, text=query)
+    names = {t["function"]["name"] for t in endpoint.requests[0].get("tools", [])}
+    assert ("web_search" in names) == (case not in {"disabled", "sealed"})
+    search.assert_not_awaited()

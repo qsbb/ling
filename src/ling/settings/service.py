@@ -1520,6 +1520,8 @@ _DIALOGUE_BOUNDS: dict[str, tuple[float, float]] = {
     "group_reply_delivery_enabled": (0, 1),
     # 同轮原生工具调用的总开关（默认关，见 DialoguePolicy 的 docstring）。
     "tools_enabled": (0, 1),
+    "browser_search_enabled": (0, 1),
+    "bilibili_search_enabled": (0, 1),
 }
 
 # 对话策略里的**非数值**键：枚举/字符串，没有 `(low, high)` 可钳制，
@@ -1682,13 +1684,17 @@ def _merge_memory(current: object, patch: dict) -> dict:
 
 async def published_group_reply_delivery_enabled(session: AsyncSession) -> bool:
     """每段群回复交给平台前重读。生成时的快照不能代表现在仍获准发送。"""
+    return (await published_dialogue_policy(session)).group_reply_delivery_enabled
+
+
+async def published_dialogue_policy(session: AsyncSession) -> DialoguePolicy:
     dialogue = await session.scalar(
         select(ConfigRevision.payload["dialogue"])
         .where(ConfigRevision.state == "published")
         .order_by(ConfigRevision.revision.desc())
         .limit(1)
     )
-    return _dialogue_policy(dialogue).group_reply_delivery_enabled
+    return _dialogue_policy(dialogue)
 
 
 async def published_life_policy(session: AsyncSession) -> LifePolicy:
@@ -1934,6 +1940,8 @@ def _dialogue_policy(raw: object) -> DialoguePolicy:
                 )
             )
         ),
+        browser_search_enabled=data.get("browser_search_enabled") == 1,
+        bilibili_search_enabled=data.get("bilibili_search_enabled") == 1,
         tools_enabled=bool(
             int(
                 _clamp_in(
@@ -2096,6 +2104,8 @@ def _dialogue_to_dict(policy: DialoguePolicy) -> dict[str, object]:
         "proactive_delivery_enabled": policy.proactive_delivery_enabled,
         "group_reply_delivery_enabled": policy.group_reply_delivery_enabled,
         "tools_enabled": policy.tools_enabled,
+        "browser_search_enabled": policy.browser_search_enabled,
+        "bilibili_search_enabled": policy.bilibili_search_enabled,
         "voice_willingness": policy.voice_willingness,
         "voice": _voice_to_dict(policy.voice),
     }
