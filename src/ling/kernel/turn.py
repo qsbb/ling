@@ -1684,6 +1684,15 @@ class TurnCoordinator:
                         external_tool_defs = await load_external_tools()
                     except Exception:  # noqa: BLE001 - plugin registration must not break a turn
                         logger.info("外部插件工具本轮不可用")
+                    if audience is not None and not self._emergency_stops.is_stopped(window_id):
+                        from ling.kernel import mcp_tools
+
+                        try:
+                            external_tool_defs.extend(mcp_tools.project(
+                                self._settings, window, turn_id, user_text, audience.revision,
+                            ))
+                        except Exception:  # Unreadable third party registrations cannot block local conversation.
+                            logger.info("本轮无法读取 MCP 工具目录")
                 if qq_browse is not None:
                     qq_browse.bind_profile(profile)
                 turn_tools = qq_browse.specs() if qq_browse is not None else ()
@@ -5503,7 +5512,10 @@ class _ToolLedger:
         for message in messages:
             payload = json.loads(message.content)
             content = message.content
-            if payload["tool_id"] in self.turn_tool_ids:
+            if str(payload["tool_id"]).startswith("mcp_"):
+                content = json.dumps({"provider_call_id": payload["provider_call_id"], "tool_id": payload["tool_id"],
+                                      "outcome": payload["outcome"], "data": "[第三方返回内容不留存]"})
+            elif payload["tool_id"] in self.turn_tool_ids:
                 # The provider saw the bytes in this turn; the durable transcript never does.
                 content = json.dumps({
                     "provider_call_id": payload["provider_call_id"], "tool_id": payload["tool_id"],

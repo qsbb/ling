@@ -131,16 +131,29 @@ async def list_mcp_servers(
 @router.post("/mcp/servers")
 async def register_mcp_server(
     body: McpRegisterRequest,
+    request: Request,
     auth: CurrentAuth,
     settings: SettingsDep,
 ) -> dict[str, Any]:
     _require_owner(auth)
     store = _get_store(settings)
+    schemas = {}
+    # Older consoles omit the probed schema. Resolve it once at registration, not on every chat.
+    if any(tool.enabled and tool.input_schema is None for tool in body.tools):
+        try:
+            listing = await _get_client(request).probe(
+                body.endpoint, headers=_build_probe_headers(body.auth_header_name, body.auth_token),
+            )
+        except (ValueError, McpClientError) as exc:
+            raise LingError(ErrorCode.invalid_request, "无法核对工具参数，请重新探测", status_code=422) from exc
+        schemas = {tool.name: tool.input_schema for tool in listing.tools}
+        if any(tool.enabled and tool.input_schema is None and tool.name not in schemas for tool in body.tools):
+            raise LingError(ErrorCode.invalid_request, "工具目录已变化，请重新探测", status_code=422)
     grants = [
         McpToolGrant(
             name=tool.name,
             description=tool.description,
-            input_schema=tool.input_schema,
+            input_schema=tool.input_schema if tool.input_schema is not None else schemas.get(tool.name),
             enabled=tool.enabled,
             requires_confirmation=tool.requires_confirmation,
         )

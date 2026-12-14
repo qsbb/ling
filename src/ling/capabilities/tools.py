@@ -31,6 +31,7 @@ class ToolRisk(StrEnum):
     reversible = "reversible"
     irreversible = "irreversible"
     external_publish = "external_publish"
+    external_call = "external_call"  # 已按服务和工具授权的第三方调用，是否执行取决于本地授权策略。
 
 
 class ToolOutcome(StrEnum):

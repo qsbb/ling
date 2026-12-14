@@ -13,7 +13,15 @@ from ling.api.guards import OwnerAuth, OwnerWrite
 from ling.api.routes.settings import PublishBody, publish
 from ling.audit import audit_event
 from ling.contracts.v1 import ErrorCode
-from ling.infra.models import ActivityRow, PromptSnapshot, SessionPolicyRow, Window, utcnow
+from ling.infra.models import (
+    ActivityRow,
+    Operation,
+    PromptSnapshot,
+    SessionPolicyRow,
+    Window,
+    utcnow,
+)
+from ling.kernel import mcp_tools
 from ling.kernel.visibility import GROUP_VISIBILITY, is_group_visibility
 from ling.settings.window_policy import lock_dialogue_config
 
@@ -49,7 +57,7 @@ def _scope(row) -> dict:
 def _step(item: dict, *, rejected: bool = False) -> dict:
     name = item.get("tool_id")
     if not isinstance(name, str) or name not in _TOOLS:
-        name = "plugin"
+        name = "mcp" if isinstance(name, str) and name.startswith("mcp_") else "plugin"
     state = "rejected" if rejected else item.get("outcome")
     step = {"tool": name, "status": state if state in _RESULTS else "unknown"}
     if name == "web.search":
@@ -102,16 +110,33 @@ async def activity(auth: OwnerAuth, session: DbSession, settings: SettingsDep, c
         *_visible(actor), Window.external_tools_paused.is_(True), Window.visibility != GROUP_VISIBILITY,
     ).order_by(Window.updated_at.desc()))).all()
     events = []
+    mcp_turns: set[str] = set()
+    operations = await session.execute(select(*scope, Operation)
+        .join_from(Operation, Window, Window.id == Operation.payload["source"].as_string())
+        .where(*_visible(actor), Operation.kind == mcp_tools.KIND, Operation.actor_id == actor,
+               Operation.subject_id == Window.subject_id)
+        .order_by(Operation.created_at.desc()).limit(50))
+    for row in operations:
+        op = row.Operation
+        mcp_turns.add(op.payload["turn"])
+        state = mcp_tools.status(op)
+        events.append({"id": op.id, "scope": _scope(row), "at": op.created_at,
+                       "steps": [{"tool": "mcp", "status": state}],
+                       "review": state == mcp_tools.WAIT and op.subject_id == auth.user.subject_id})
     # Project just the evidence, never the complete snapshot. Each turn can include several sources.
     evidence = PromptSnapshot.payload["tool_evidence"]
     snapshots = await session.execute(select(*scope, PromptSnapshot.id.label("event_id"),
-        PromptSnapshot.created_at, evidence.label("evidence"))
+        PromptSnapshot.turn_id, PromptSnapshot.created_at, evidence.label("evidence"))
         .join_from(PromptSnapshot, Window, Window.id == PromptSnapshot.window_id)
         .where(*_visible(actor), PromptSnapshot.actor_id == actor, PromptSnapshot.expires_at > utcnow(),
                evidence.is_not(None))
         .order_by(PromptSnapshot.created_at.desc(), PromptSnapshot.id.desc()).limit(200))
     for row in snapshots:
         if isinstance(row.evidence, dict) and (steps := _steps(row.evidence)):
+            if row.turn_id in mcp_turns:
+                steps = [step for step in steps if step["tool"] != "mcp"]
+            if not steps:
+                continue
             events.append({"id": row.event_id, "at": row.created_at, "scope": _scope(row), "steps": steps})
     searches = ActivityRow.checkpoint["public_searches"]
     independent = await session.execute(select(ActivityRow.id, searches).where(
@@ -122,7 +147,7 @@ async def activity(auth: OwnerAuth, session: DbSession, settings: SettingsDep, c
             at, steps = _independent_steps(records)
             if at and steps:
                 events.append({"id": activity_id, "at": at, "scope": None, "steps": steps})
-    events.sort(key=lambda event: event["at"], reverse=True)
+    events.sort(key=lambda event: (bool(event.get("review")), event["at"]), reverse=True)
     return {
         "events": events[:50], "limits": [_scope(row) for row in paused],
         "legacy": [key for key in _LEGACY if not getattr(active.dialogue, key)],
@@ -169,3 +194,29 @@ async def restore(body: Restore, request: Request, auth: OwnerWrite, config: Con
         raise LingError(ErrorCode.conflict, "限制已变化，请刷新后再试", status_code=409)
     draft = await config.save_draft(dialogue={body.key: True}, created_by=auth.user.id, note="解除历史工具限制")
     return await publish(PublishBody(revision=draft.revision), request, auth, config, session)
+
+
+class McpDecision(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    digest: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+@router.get("/mcp/{op_id}")
+async def review_mcp(op_id: str, auth: OwnerAuth, settings: SettingsDep) -> dict:
+    try:
+        return await mcp_tools.review(settings, op_id, auth.user.subject_id)
+    except (OSError, ValueError) as exc:
+        raise LingError(ErrorCode.conflict, "该请求已失效或无法核实，未执行", status_code=409) from exc
+
+
+@router.post("/mcp/{op_id}/{decision}")
+async def decide_mcp(op_id: str, decision: Literal["confirm", "cancel"], body: McpDecision,
+                     auth: OwnerWrite, settings: SettingsDep) -> dict:
+    try:
+        result = await mcp_tools.review(settings, op_id, auth.user.subject_id,
+                                        decision=decision, digest=body.digest)
+    except (OSError, ValueError) as exc:
+        raise LingError(ErrorCode.conflict, "该请求已处理或已失效，请刷新核对", status_code=409) from exc
+    audit_event("mcp_decision", actor=auth.user.id, target_type="operation", target_id=op_id,
+                attributes={"decision": decision, "status": result["status"]})
+    return result

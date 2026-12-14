@@ -67,6 +67,7 @@ ACTION_REQUIREMENTS: dict[str, str | None] = {
     # 公开发布工具等同 publish.public。
     "tool.read_only": None,
     "tool.reversible": None,
+    "tool.external_call": None,  # MCP 按工具核对本地授权与一次性确认记录。
     "tool.irreversible": "device",
     "tool.external_publish": "public_publish",
 }
