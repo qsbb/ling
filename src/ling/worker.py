@@ -2988,6 +2988,14 @@ async def _connector_for_window(window: Window) -> ChannelConnector | None:
     return await _group_reply_connector(channel, window.platform_reference)
 
 
+def _group_account_matches(window: Window, connector: ChannelConnector) -> bool | None:
+    """A legacy namespace alone cannot establish which account received the message."""
+    configured = getattr(connector, "configured_account_id", None)
+    if not window.platform_account_ref or not configured:
+        return None
+    return configured == window.platform_account_ref
+
+
 async def _verified_group_source(session, window: Window, message_id: str | None) -> bool:
     """Check the worker's own sender as well as the API's current inbound connection."""
     from ling.infra.models import OneBotRecoveryReceiver
@@ -3245,8 +3253,7 @@ async def _reply_in_group_window(  # noqa: ANN001
         reply_connector is not None and getattr(result, "decision", None) in {"replied", "speak_selected"}
         and (not window.trusted_instance_key
              or getattr(reply_connector, "_ling_instance_key", None) == window.trusted_instance_key)
-        and (not window.platform_account_ref
-             or getattr(reply_connector, "configured_account_id", None) == window.platform_account_ref)
+        and (not window.platform_account_ref or _group_account_matches(window, reply_connector) is True)
     ):
         from ling.kernel.group_history import verified_history
 
@@ -3416,6 +3423,10 @@ async def _reply_in_group_window(  # noqa: ANN001
             if evidence is not None:
                 evidence.status, evidence.reason = "send_failed", "connector_unavailable"
             return False, "语音来源实例当前不可用"
+        if window.trusted_instance_key is None and _group_account_matches(window, connector) is False:
+            if evidence is not None:
+                evidence.status, evidence.reason = "rule_skip", "group_reply_source_unavailable"
+            return False, "群消息的接收账号与当前发送账号不一致"
         if evidence is not None:
             evidence.status, evidence.reason = "delivery_unknown", "group_voice_unconfirmed"
         delivered = await VoiceReplyService(session, settings=settings).deliver(
@@ -3528,6 +3539,15 @@ async def _reply_in_group_window(  # noqa: ANN001
         if index > 1:
             # 上一段已经拿到回执才走到这里。停顿只是节奏，不是回执。
             await asyncio.sleep(PART_DELAY_SECONDS)
+        # Keep legacy single-account windows usable when either field is missing.
+        # Once a different account is known, it must not deliver this reply.
+        if window.trusted_instance_key is None and _group_account_matches(window, connector) is False:
+            if evidence is not None:
+                if confirmed:
+                    evidence.receipt_progress(confirmed, len(parts))
+                else:
+                    evidence.status, evidence.reason = "rule_skip", "group_reply_source_unavailable"
+            return False, "群消息的接收账号与当前发送账号不一致"
         if is_focused and await _focused_reply_source(session, config, window, result) != focus_platform_id:
             if evidence is not None:
                 if confirmed:

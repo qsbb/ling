@@ -13,6 +13,7 @@ from tests.integration.test_attention_reply_delivery import GROUP_REF, _group_wi
 
 @pytest.mark.parametrize("proof", [
     "current", "known", "unknown", "unsupported", "other_account", "other_instance", "disabled", "stale",
+    "missing_sender", "missing_origin", "switch_after_compile",
 ])
 async def test_poll_reply_compiles_only_current_group_history(logged_in, monkeypatch, proof):
     draft = await logged_in.client.put("/v1/settings/draft", json={
@@ -26,13 +27,15 @@ async def test_poll_reply_compiles_only_current_group_history(logged_in, monkeyp
     router, connector = _install(monkeypatch)
     connector.instance_id = "onebot"
     connector.configured_account_id = "100200301" if proof == "other_account" else "100200300"
+    if proof == "missing_sender":
+        connector.configured_account_id = None
     group = await _group_window(logged_in)
     other = await _group_window(logged_in, title="onebot:group:77777")
     shared, local = await _seed_unseen(group, ["明天继续看书", "几点一起去？"])
     foreign, = await _seed_unseen(other, ["另一群的内容"])
     async with session_scope() as db:
         window = await db.get(Window, group)
-        window.platform_account_ref = "100200300"
+        window.platform_account_ref = None if proof == "missing_origin" else "100200300"
         if proof in {"known", "other_instance"}:
             db.add(ConnectorInstance(scope="onebot", instance_id="test", display_name="群聊实例"))
             await db.flush()
@@ -61,6 +64,8 @@ async def test_poll_reply_compiles_only_current_group_history(logged_in, monkeyp
         result = await original(self, *args, **kwargs)
         if kwargs.get("window_id") == group:
             compiled.append(result.snapshot.whole_group_source_ids)
+            if proof == "switch_after_compile":
+                connector.configured_account_id = "100200301"
         return result
 
     if proof != "unsupported":
@@ -68,9 +73,10 @@ async def test_poll_reply_compiles_only_current_group_history(logged_in, monkeyp
     monkeypatch.setattr(ContextCompiler, "compile", capture)
     await worker.handle_attention_tick({})
     assert router.reply_calls
-    if proof == "other_instance":
-        assert not connector.sent  # Delivery independently rejects the stale connector.
-    elif proof != "other_account":
+    if proof in {"other_instance", "other_account", "switch_after_compile"}:
+        assert not connector.sent and connector.attempted == 0
+    else:
         assert len(connector.sent) == 1 and connector.sent[0].window_ref == GROUP_REF
-    assert compiled == [frozenset({shared}) if proof in {"current", "known"} else frozenset()]
-    assert refs == ([GROUP_REF] if proof in {"current", "known", "unknown", "stale"} else [])
+    readable = proof in {"current", "known", "switch_after_compile", "missing_origin"}
+    assert compiled == [frozenset({shared}) if readable else frozenset()]
+    assert refs == ([GROUP_REF] if readable or proof in {"unknown", "stale"} else [])
