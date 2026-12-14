@@ -270,7 +270,7 @@ class Window(Base, TimestampMixin):
         ),
         CheckConstraint(
             "(origin_status = 'known' AND origin_scope IS NOT NULL "
-            "AND origin_scope IN ('onebot', 'qqbot') "
+            "AND origin_scope NOT IN ('access', 'web') AND origin_scope = channel "
             "AND origin_instance_id IS NOT NULL) OR "
             "(origin_status IN ('unknown', 'not_applicable') "
             "AND origin_scope IS NULL AND origin_instance_id IS NULL)",
@@ -522,7 +522,7 @@ class ConversationAttemptSnapshot(Base):
         ),
         CheckConstraint(
             "(origin_status = 'known' AND instance_scope IS NOT NULL "
-            "AND instance_scope IN ('onebot', 'qqbot') AND instance_id IS NOT NULL) OR "
+            "AND instance_scope NOT IN ('access', 'web') AND instance_id IS NOT NULL) OR "
             "(origin_status IN ('unknown', 'not_applicable') "
             "AND instance_scope IS NULL AND instance_id IS NULL)",
             name="ck_conversation_attempt_instance_identity",
@@ -908,8 +908,9 @@ class ConnectorInstance(Base):
 
     __tablename__ = "connector_instances"
     __table_args__ = (
-        UniqueConstraint(
-            "scope", "display_name", name="uq_connector_instance_display_name"
+        Index(
+            "uq_connector_instance_display_name", "scope", "display_name", unique=True,
+            postgresql_where=text("deleted_at IS NULL"),
         ),
         CheckConstraint(
             "scope ~ '^[a-z][a-z0-9_-]{0,15}$'",

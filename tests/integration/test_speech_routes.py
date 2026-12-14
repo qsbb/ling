@@ -147,9 +147,8 @@ def test_unknown_qq_does_not_borrow_default_connection():
 
 
 async def test_discover_registered_connector_and_do_not_reuse_deleted_group(logged_in, monkeypatch, tmp_path):
-    from types import SimpleNamespace
-
     from ling.infra.db import session_scope
+    from ling.infra.models import Window
     from ling.models.registry import ProviderRegistry, bootstrap_config
     from ling.models.router import ModelRouter
     from ling.ports import model_routing as routing
@@ -183,7 +182,6 @@ async def test_discover_registered_connector_and_do_not_reuse_deleted_group(logg
     assert route(first, "message:third:old")["effective"] == target("exact")
     async with session_scope() as db:
         service = ConnectorInstanceService(db)
-        await service.rename(scope="third", instance_id="old", display_name="旧名")
         await service.soft_delete(scope="third", instance_id="old")
         await service.create(scope="third", instance_id="new", display_name="工作")
     after = await read(c)
@@ -192,7 +190,19 @@ async def test_discover_registered_connector_and_do_not_reuse_deleted_group(logg
     from dataclasses import replace
     config = replace(bootstrap_config(), model_routing=routing.ModelRouting.model_validate(after["model_routing"]))
     router = ModelRouter(ProviderRegistry(lambda _: None))
-    window = SimpleNamespace(channel="third", origin_status="known", origin_scope="third", origin_instance_id="new")
+    from ling.settings.service import ConfigService
+    from ling.settings.window_policy import runtime_window_snapshot_in_session
+    async with session_scope() as db:
+        db.add(Window(id="third-window", actor_id="demo", persona_id="ling", subject_id="user",
+                      channel="third", origin_status="known", origin_scope="third", origin_instance_id="new"))
+    async with session_scope() as db:
+        window = await db.get(Window, "third-window")
+        snapshot = await runtime_window_snapshot_in_session(
+            db, ConfigService(db, logged_in.app.state.secret_box, test_mode_default=True), window.id,
+        )
+        assert (snapshot.instance_scope, snapshot.instance_id) == ("third", "new")
+        assert snapshot.config.model_routing == config.model_routing
+        config = snapshot.config
     view = config.for_window(window)
     assert view.speech_endpoint == "message:third:new"
     observed = [

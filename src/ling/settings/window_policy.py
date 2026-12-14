@@ -121,7 +121,7 @@ async def locked_window_policy(
     )
     if origin_status == "known":
         if (
-            window.origin_scope not in {"onebot", "qqbot"}
+            not window.origin_scope or window.origin_scope != window.channel
             or not window.origin_instance_id
         ):
             raise RuntimeError("会话的平台实例来源不完整")

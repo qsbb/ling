@@ -20,13 +20,7 @@
 真删会让"这个实例过去存过什么配置"变成无主行——修订单上没有 scope 之外的
 线索能找回它属于谁。
 
-## 软删之后 display_name 仍占着唯一键
-
-``uq_connector_instance_display_name`` 是 ``UNIQUE(scope, display_name)``，
-**不带** ``WHERE deleted_at IS NULL`` 这种部分索引条件。于是"删掉「小号」再
-建一个「小号」"会撞唯一键。这里**不靠数据库报错**来表达它，而是先查一次
-并给出明确原因——但最终仍以数据库为准（见 ``_flush_unique_violation``）：
-并发下两次插入都能通过预检查，只有唯一键能拦住。
+软删释放显示名，历史 id 仍占主键，重建实例不会借用旧配置。
 """
 
 from __future__ import annotations
@@ -405,24 +399,19 @@ class ConnectorInstanceService:
         display_name: str,
         exclude_instance_id: str | None = None,
     ) -> None:
-        """同 scope 下显示名唯一（**含已软删的**，与唯一键一致）。"""
+        """同 scope 下尚未删除的实例显示名唯一。"""
         stmt = select(ConnectorInstance.instance_id).where(
             ConnectorInstance.scope == scope,
             ConnectorInstance.display_name == display_name,
+            ConnectorInstance.deleted_at.is_(None),
         )
         if exclude_instance_id is not None:
             stmt = stmt.where(ConnectorInstance.instance_id != exclude_instance_id)
         taken = (await self._session.execute(stmt)).first()
         if taken is not None:
-            deleted = await self.get(scope=scope, instance_id=str(taken[0]))
-            hint = (
-                "（那个名字属于一个已删除的实例，历史配置还要留着查，所以名字没释放）"
-                if deleted is not None and deleted.deleted_at is not None
-                else ""
-            )
             raise ConnectorInstanceError(
                 "duplicate_display_name",
-                f"这个接入器下已经有叫「{display_name}」的实例了{hint}",
+                f"这个接入器下已经有叫「{display_name}」的实例了",
                 status_code=409,
                 name="display_name",
             )
