@@ -91,7 +91,10 @@ async def test_asr_rechecks_window_receiver(logged_in, protocol_wire, monkeypatc
 
         monkeypatch.setattr(connector, "verified_recovery_receiver", revoke)
     elif case == "timeout":
-        async def timed_out(*, refresh):
+        receiver_checks: set[bool] = set()
+
+        async def timed_out(*, refresh=False):
+            receiver_checks.add(refresh)
             raise TimeoutError
 
         monkeypatch.setattr(connector, "verified_recovery_receiver", timed_out)
@@ -129,6 +132,12 @@ async def test_asr_rechecks_window_receiver(logged_in, protocol_wire, monkeypatc
     should_resume = case in {"same", "unconfigured", "unsupported", "timeout", "restored_login"}
     assert bool(chat.inputs()) is should_resume
     assert bool(protocol_wire.sends()) is should_resume
+    if case == "timeout":
+        # ASR checks the live account. Optional actions use the ordinary cached lookup.
+        assert receiver_checks == {True, False}
+        offered = {tool["function"]["name"] for req in chat.requests for tool in req.get("tools", [])}
+        assert "clock_now" in offered
+        assert not {"qq_send_msg", "qq_delete_msg", "qq_messages_current_objects"} & offered
     async with session_scope() as db:
         result = await db.get_one(AsrJob, job.id)
         if should_resume:

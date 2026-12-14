@@ -362,7 +362,7 @@ async def _bound(
         if not callable(current_receiver):
             raise ScopeError("account_unavailable")
         try:
-            receiver = await current_receiver(refresh=False)
+            receiver = await current_receiver()
         except (TimeoutError, ChannelError) as exc:
             # Verification limits the optional actions, not the ordinary text reply.
             raise ScopeError("account_unavailable") from exc
