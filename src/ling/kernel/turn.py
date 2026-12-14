@@ -153,6 +153,7 @@ from ling.kernel.tool_scope import external_allowed
 from ling.kernel.tool_view import EMERGENCY_STOP_FILENAME, EmergencyStopRegistry, compile_tool_view
 from ling.kernel.visibility import is_group_visibility
 from ling.logging_setup import emit_event
+from ling.models.call_evidence import track_calls
 from ling.models.router import ModelRouter, StreamOutcome
 from ling.ops.turn_telemetry import TURN_TELEMETRY_FILENAME, TurnTelemetryStore
 from ling.ports.channel import ChannelConnector, GroupHistoryAccess
@@ -2247,7 +2248,8 @@ class TurnCoordinator:
                     from ling.models.tool_wire import collect_wire
 
                     with collect_wire() as wire_rows:
-                        async with batches:
+                        purpose = "combined" if choose_in_reply else "group_reply" if is_group_window else "reply"
+                        async with track_calls(purpose, turn_id, attempt=attempt), batches:
                             await self._stream_main_text(
                                 messages=messages,
                                 window_id=window_id,
@@ -2859,7 +2861,7 @@ class TurnCoordinator:
                 "automatic_memories": len(compiled.memory_ids) if "evidence" in lanes else 0,
                 "memory_recall_skipped": compiled.meta.get("memory_recall_skipped"),
             }
-            for key in ("experience_recall", "experience_source_ids", "static_prefix_hash", "system_message_count", "light_turn"):
+            for key in ("group_history_status", "experience_recall", "experience_source_ids", "static_prefix_hash", "system_message_count", "light_turn"):
                 if key in compiled.meta:
                     context[key] = compiled.meta[key]
             if direct_recall is not None:

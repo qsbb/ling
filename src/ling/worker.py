@@ -4378,13 +4378,16 @@ async def handle_attention_tick(payload: dict) -> None:
                     except Exception as exc:  # noqa: BLE001 - another live window must still be polled
                         logger.info("QQ window view unavailable type=%s", type(exc).__name__)
             from ling.kernel.onebot_group_pilot import current_worker_source
+            from ling.models.call_evidence import collect_calls, record_delivery
 
-            result = await scheduler.poll_window(
-                window_id, chooser=_chooser, recheck_interest=_recheck,
-                focused_chooser=selection, focused_readiness=readiness,
-                browse_current=browse is not None,
-                exchange_authorized=partial(current_worker_source, session, window) if window else None,
-            )
+            endpoint = snapshot.config.for_window(window).speech_endpoint if snapshot and window else None
+            with collect_calls("group_choice", endpoint) as selection_calls:
+                result = await scheduler.poll_window(
+                    window_id, chooser=_chooser, recheck_interest=_recheck,
+                    focused_chooser=selection, focused_readiness=readiness,
+                    browse_current=browse is not None,
+                    exchange_authorized=partial(current_worker_source, session, window) if window else None,
+                )
             can_send = bool(reply_delivery_enabled) and (not result.focused or mode == "on")
             delivery_evidence = _GroupReplyEvidence()
             watched_reaction = (getattr(result, "group_interest", None) or {}).get("decision") == "light_react"
@@ -4489,6 +4492,11 @@ async def handle_attention_tick(payload: dict) -> None:
                     ))
                 candidates = result.diagnostic_candidates
                 target = result.target_message_id if was_selected else None
+                if selection_calls.rows and candidates:
+                    await selection_calls.save(
+                        delivery_evidence.turn_id or target or candidates[-1],
+                        sources=candidates, attempt=1 if delivery_evidence.turn_id else None,
+                    )
                 if target and target in candidates:
                     setting = ([{"key": "dialogue.group_reply_delivery_enabled", "source": "global",
                                  "value": reply_delivery_enabled}] if reply_delivery_enabled is not None else None)
@@ -4498,6 +4506,8 @@ async def handle_attention_tick(payload: dict) -> None:
                             "group_reply_config_unavailable" if reply_delivery_enabled is None else
                             "group_reply_delivery_disabled" if not reply_delivery_enabled else "group_focus_shadow"
                         )
+                    if delivery_evidence.turn_id:
+                        await record_delivery(delivery_evidence.turn_id, delivery_evidence.status, attempt=1)
                     diagnostic_updates.append(dict(
                         common, message_ids=(target,), status=delivery_evidence.status,
                         reason=delivery_evidence.reason, turn_id=delivery_evidence.turn_id,
@@ -5110,9 +5120,11 @@ async def handle_reserved_qq_action(payload: dict) -> None:
 @handler("activity.intent.step")
 async def handle_activity_intent_step(payload: dict) -> None:
     from ling.kernel.independent_activity import step
+    from ling.models.call_evidence import track_calls
 
-    await step(get_settings(), _MEMORY_ROUTER, activity_id=payload["activity_id"],
-               revision=int(payload["step"]), clock=utcnow, capability_resolver=_connector_for_window)
+    async with track_calls("activity", payload["activity_id"], attempt=int(payload["step"])):
+        await step(get_settings(), _MEMORY_ROUTER, activity_id=payload["activity_id"],
+                   revision=int(payload["step"]), clock=utcnow, capability_resolver=_connector_for_window)
 
 
 @handler("private_practice.run")

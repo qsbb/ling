@@ -429,3 +429,75 @@ async def verify(task_id: str, session: DbSession, auth: OwnerWriteAction) -> di
     if not row or row.status == "preview":
         raise LingError(ErrorCode.not_found, "未找到维护任务", status_code=404)
     return await _verify(session, row)
+
+
+@router.get("/logs/model-calls")
+async def model_calls(
+    auth: CurrentAuth,
+    session: DbSession,
+    entry_id: Filter = None,
+    reference: Filter = None,
+    message_id: Filter = None,
+    attempt: Annotated[int | None, Query(ge=1)] = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 100,
+) -> dict[str, Any]:
+    """Read recorded facts only. Missing evidence must not be rebuilt from today's settings."""
+    from ling.inbound_diagnostics import recent_inbound
+    from ling.infra.models import InboundDiagnostic, ModelCallEvidence, ProactiveOpportunity
+
+    _viewer(auth)
+    call = ModelCallEvidence
+    query = select(call).where(call.created_at >= utcnow() - timedelta(days=14))
+    if entry_id:
+        entry = await session.get(InboundDiagnostic, entry_id)
+        if not entry:
+            return {"items": []}
+        trace = await recent_inbound(session, 1, entry_id=entry_id)
+        links = {phase["turn_id"] for phase in entry.phases if phase.get("turn_id")}
+        links.update(
+            item["current"]["turn_id"] for item in trace["items"] if item["current"].get("turn_id")
+        )
+        if entry.message_id:
+            links.add(entry.message_id)
+        query = query.where(call.reference.in_(links) | call.sources.overlap(list(links)))
+    if message_id:
+        message = await session.get(Message, message_id)
+        if message is None or message.retracted_at or message.recovery_record_only:
+            return {"items": []}
+        keys = [message.id, *([message.turn_id] if message.turn_id else [])]
+        query = query.where(call.reference.in_(keys) | call.sources.overlap([message.id]))
+        if message.role == "actor" and message.turn_id:
+            query = query.where(call.attempt == message.attempt)
+    if reference:
+        query = query.where(call.reference == reference)
+    if attempt:
+        query = query.where(call.attempt == attempt)
+    rows = list(await session.scalars(query.order_by(call.created_at.desc(), call.id.desc()).limit(limit)))
+    if not rows:
+        return {"items": []}
+    refs = {row.reference for row in rows}
+    opportunities = dict((await session.execute(select(
+        ProactiveOpportunity.id, ProactiveOpportunity.delivery_state,
+    ).where(ProactiveOpportunity.id.in_(refs)))).tuples().all())
+    messages = (await session.execute(select(
+        Message.turn_id, Message.attempt, Message.delivery_confirmed_at, Window.channel,
+    ).join(Window, Message.window_id == Window.id).where(
+        Message.turn_id.in_(refs), Message.role == "actor", Message.state == "completed",
+        Message.retracted_at.is_(None), Message.recalled_at.is_(None),
+    ))).all()
+    receipts = {
+        (turn, number): "web_visible" if channel == "web" else "confirmed"
+        for turn, number, confirmed, channel in messages if channel == "web" or confirmed
+    }
+    items = []
+    for row in rows:
+        delivery = row.delivery
+        if row.kind in {"proactive", "contact_choice"}:
+            delivery = opportunities.get(row.reference)
+        elif row.kind in {"decision", "reply", "combined", "group_reply", "group_choice"}:
+            delivery = delivery or receipts.get((row.reference, row.attempt))
+        items.append({
+            "id": row.id, "created_at": row.created_at, "reference": row.reference,
+            "purpose": row.kind, "attempt": row.attempt, "delivery": delivery, **row.data,
+        })
+    return {"items": items}

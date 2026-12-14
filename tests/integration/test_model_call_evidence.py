@@ -1,0 +1,101 @@
+"""Caller identity, the actual request, and delivery each require separate evidence."""
+
+from dataclasses import replace
+
+import pytest
+from sqlalchemy import select
+
+from ling.infra.db import session_scope
+from ling.infra.models import InboundDiagnostic, Message, utcnow
+from ling.models.call_evidence import record_delivery, track_calls
+from ling.ports.model import ChatMessageIn, ModelChunk, ModelError
+from tests.integration.test_logs_api import _login_as_member
+from tests.integration.test_speech_routes import read, save
+from tests.integration.test_tools_turn_wiring import _web_turn
+from tests.integration.test_tools_turn_wiring import endpoint as endpoint
+from tests.test_economical_interaction import _configure
+from tests.unit.test_chain_model_routing import _config, _primary, _router
+
+URL = "/v1/logs/model-calls"
+ROLE = "dialogue.fast"
+
+
+async def test_combined_call_for_real_message_uses_recorded_route_after_reconfiguration(logged_in, endpoint, monkeypatch):
+    await _configure(logged_in, monkeypatch)
+    c = logged_in.client
+    endpoint.script = [({"content": "好呀。"}, "stop")]
+    await _web_turn(logged_in, text="这句私聊不应出现在诊断。")
+    async with session_scope() as db:
+        message = (await db.scalars(select(Message).where(Message.role == "actor"))).one()
+    assert len(endpoint.requests) == 1
+    before = await c.get(URL, params={"message_id": message.id})
+    assert before.status_code == 200 and "私聊" not in before.text and "好呀" not in before.text
+    row, = before.json()["items"]
+    assert row["purpose"] == "combined" and row["reference"] == message.turn_id
+    assert row["endpoint"] == "message:web" and row["source"] == "speech"
+    assert row["primary"]["model_id"] == row["attempts"][0]["model_id"] == endpoint.requests[0]["model"]
+    assert row["attempts"][0]["called"] and row["delivery"] == "web_visible"
+    await save(c, await read(c), model_routing={"scenes": {
+        "message": {"provider_id": "fixture", "model_id": "other"},
+    }})
+    again = await c.get(URL, params={"reference": message.turn_id, "attempt": message.attempt})
+    assert again.json() == before.json()
+    for params in ({"reference": "missing"}, {"entry_id": "expired"}, {"message_id": "deleted"},
+                   {"reference": message.turn_id, "attempt": message.attempt + 1}):
+        assert (await c.get(URL, params=params)).json() == {"items": []}
+    await _login_as_member(logged_in)
+    assert (await c.get(URL)).status_code == 403
+
+
+@pytest.mark.parametrize(("case", "policy"), [
+    ("backup", None), ("restricted", "restricted"), ("partial", "partial_output"), ("breaker", None),
+])
+async def test_fallback_reason_and_no_synthetic_receipt(logged_in, case, policy):
+    cfg = _config(_primary(ROLE)).for_speech("live:custom_http:stage")
+    calls = []
+    router = _router(calls, partial=ModelChunk(delta="partial signal") if case == "partial" else None)
+    if case == "breaker":
+        from ling.models.router import HealthRecord
+        router._health["p/dialogue.fast"] = HealthRecord(opened_until=float("inf"))
+    messages = [ChatMessageIn("user", "private")]
+    async with track_calls("live", "speech_demo"):
+        try:
+            async for _ in router.stream(cfg, profile=ROLE, messages=messages, allow_fallback=case != "restricted"):
+                pass
+        except ModelError:
+            assert case in {"partial", "restricted"}
+    response = await logged_in.client.get(URL)
+    assert "partial signal" not in response.text and "private" not in response.text
+    row, = response.json()["items"]
+    assert row["delivery"] is None and row["policy"] == policy
+    assert row["primary"]["model_id"] == ROLE
+    assert [a["model_id"] for a in row["attempts"] if a["called"]] == [m for _, m, _ in calls]
+    initial = row["attempts"][0]
+    assert initial["result"] == ("circuit_open" if case == "breaker" else "provider_unavailable")
+    assert initial["called"] == (case != "breaker")
+    if policy:
+        assert len(calls) == len(row["attempts"]) == 1
+    else:
+        assert row["attempts"][-1]["fallback"] and row["result"] == "returned"
+    await record_delivery("speech_demo", "failed")
+    assert (await logged_in.client.get(URL)).json()["items"][0]["delivery"] == "failed"
+
+
+async def test_group_batch_selects_only_exact_sources(logged_in):
+    cfg = replace(_config(_primary("dialogue.group")), revision=5)
+    async with session_scope() as db:
+        for key in ("a", "b", "c"):
+            db.add(InboundDiagnostic(
+                id="in_" + key * 40, message_id=None, channel="onebot", is_group=True,
+                phases=[{"status": "rule_skip", "reason": "group_poll_pass",
+                         "at": utcnow().isoformat(), "turn_id": "turn_" + key * 24}],
+                updated_at=utcnow(),
+            ))
+    async with track_calls("group_choice", "batch", sources=["turn_" + k * 24 for k in "ab"]):
+        async for _ in _router([], primary_ok=True).stream(
+            cfg, profile="dialogue.group", messages=[ChatMessageIn("user", "private")],
+        ):
+            pass
+    for key in ("a", "b", "c"):
+        data = (await logged_in.client.get(URL, params={"entry_id": "in_" + key * 40})).json()
+        assert [r["revision"] for r in data["items"]] == ([5] if key in "ab" else [])

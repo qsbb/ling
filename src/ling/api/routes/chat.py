@@ -53,6 +53,7 @@ from ling.kernel.autonomy import TurnChoice
 from ling.kernel.decision import TurnDecision
 from ling.kernel.turn import TurnCoordinator, TurnStreamEvent
 from ling.logging_setup import emit_event
+from ling.models.call_evidence import collect_calls
 from ling.ports.config import ConfigReader
 
 logger = logging.getLogger("ling.api.chat")
@@ -1142,21 +1143,22 @@ async def send_transcribed_turn(
     if forget is None:
         from ling.kernel.private_interaction import can_share_dialogue
 
-        decision = await _evaluate_turn_decision(
-            request,
-            window,
-            text,
-            auth.user.subject_id,
-            decision_config,
-            config_session=conversation.session,
-            actor_id=settings.actor_id,
-            persona_id=persona_id,
-            direct_inbound_debug=effective.dialogue.direct_inbound_debug,
-            combine_private=(
-                window.channel == "web" and window.visibility in {"subject_private", "window_private"}
-                and not attachments_json and reply_reference is None and can_share_dialogue(snapshot, text, effective)
-            ),
-        )
+        with collect_calls("decision", effective.speech_endpoint) as calls:
+            decision = await _evaluate_turn_decision(
+                request,
+                window,
+                text,
+                auth.user.subject_id,
+                decision_config,
+                config_session=conversation.session,
+                actor_id=settings.actor_id,
+                persona_id=persona_id,
+                direct_inbound_debug=effective.dialogue.direct_inbound_debug,
+                combine_private=(
+                    window.channel == "web" and window.visibility in {"subject_private", "window_private"}
+                    and not attachments_json and reply_reference is None and can_share_dialogue(snapshot, text, effective)
+                ),
+            )
     else:
         decision = TurnChoice(respond=True, reason="处理定向遗忘请求")
 
@@ -1164,6 +1166,8 @@ async def send_transcribed_turn(
         window.id, client_turn_id=body.client_turn_id, config_revision=effective.revision
     )
     turn.speech_endpoint = effective.speech_endpoint
+    if forget is None:
+        await calls.save(turn.id, attempt=turn.attempt)
     user_msg = await conversation.adopt_input(
         source_message_id, window.id,
         role="user",

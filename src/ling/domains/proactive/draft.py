@@ -51,6 +51,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.infra.models import ProactiveOpportunity, utcnow
+from ling.models.call_evidence import track_calls
 from ling.ports.model import ChatMessageIn
 
 logger = logging.getLogger("ling.domains.proactive.draft")
@@ -101,26 +102,27 @@ async def choose_contact(
     parts: list[str] = []
     ended = False
     try:
-        async for chunk, outcome in router.stream(
-            config, profile=PROFILE, allow_fallback=False, tools=(),
-            messages=[
-                ChatMessageIn(role="system", content=system),
-                ChatMessageIn(role="user", content=f"本次联系的缘由\n{opportunity.reason}"),
-            ],
-        ):
-            if (ended or outcome.error is not None or outcome.fallback_used or outcome.tool_call_proposed
-                    or chunk.is_tool_event() or chunk.kind == "tool_call" or chunk.provider_call_id is not None):
-                return None
-            if chunk.done:
-                if chunk.finish_reason not in {"stop", "end_turn"}:
+        async with track_calls("contact_choice", getattr(opportunity, "id", "")):
+            async for chunk, outcome in router.stream(
+                config, profile=PROFILE, allow_fallback=False, tools=(),
+                messages=[
+                    ChatMessageIn(role="system", content=system),
+                    ChatMessageIn(role="user", content=f"本次联系的缘由\n{opportunity.reason}"),
+                ],
+            ):
+                if (ended or outcome.error is not None or outcome.fallback_used or outcome.tool_call_proposed
+                        or chunk.is_tool_event() or chunk.kind == "tool_call" or chunk.provider_call_id is not None):
                     return None
-                ended = True
-            elif chunk.finish_reason is not None:
-                return None
-            if chunk.delta:
-                parts.append(chunk.delta)
-                if sum(map(len, parts)) > 64:
+                if chunk.done:
+                    if chunk.finish_reason not in {"stop", "end_turn"}:
+                        return None
+                    ended = True
+                elif chunk.finish_reason is not None:
                     return None
+                if chunk.delta:
+                    parts.append(chunk.delta)
+                    if sum(map(len, parts)) > 64:
+                        return None
     except Exception as exc:  # noqa: BLE001 - the opportunity stays unsent on a model error
         logger.info("主动联系意愿读取失败 type=%s", type(exc).__name__)
         return None
@@ -206,20 +208,21 @@ async def draft_for(
         system += "\n\n" + await voice_help_for(opportunity, effective)
     chunks: list[str] = []
     try:
-        async for chunk, outcome in router.stream(  # type: ignore[attr-defined]
-            effective,
-            profile=PROFILE,
-            messages=[
-                ChatMessageIn(role="system", content=system),
-                ChatMessageIn(role="user", content=context),
-            ],
-            allow_fallback=False,
-        ):
-            if chunk.delta:
-                chunks.append(chunk.delta)
-            if outcome.error is not None:
-                logger.info("草稿生成失败：%s", outcome.error)
-                return None
+        async with track_calls("proactive", getattr(opportunity, "id", "")):
+            async for chunk, outcome in router.stream(  # type: ignore[attr-defined]
+                effective,
+                profile=PROFILE,
+                messages=[
+                    ChatMessageIn(role="system", content=system),
+                    ChatMessageIn(role="user", content=context),
+                ],
+                allow_fallback=False,
+            ):
+                if chunk.delta:
+                    chunks.append(chunk.delta)
+                if outcome.error is not None:
+                    logger.info("草稿生成失败：%s", outcome.error)
+                    return None
     except Exception as exc:  # noqa: BLE001 - 生成失败不该让调度崩
         logger.info("草稿生成异常：%s", type(exc).__name__)
         return None

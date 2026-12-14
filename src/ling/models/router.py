@@ -16,6 +16,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Literal
 
+from ling.models import call_evidence
 from ling.models.quota import TokenQuotaStore, estimate_tokens_for
 from ling.models.registry import ProviderRegistry, UnknownProviderError
 from ling.models.tool_wire import ToolEndpointRejected, ToolOptionRejected
@@ -336,6 +337,12 @@ class ModelRouter:
         路由器若自己填一遍，两处判据迟早走散——而走散的表现是"路由器以为
         能用、编排层以为不能用"，或者反过来。
         """
+        policy = (
+            "pinned" if pinned_target is not None else
+            "tool_continuation" if any(m.is_tool_result() or m.tool_calls for m in messages) else
+            "restricted" if not allow_fallback else None
+        )
+        evidence = call_evidence.begin_call(config, profile, policy=policy)
         binding, _reason = self._resolved_binding(config, profile)
 
         candidates = [binding]
@@ -345,10 +352,12 @@ class ModelRouter:
             if not matches or pinned_target.config_revision!=config.revision or pinned_target.profile!=profile:
                 raise ModelError(ModelErrorKind.unsupported,"模型回执不属于原调用目标")
             candidates=matches[:1]
-        elif allow_fallback and not any(m.is_tool_result() or m.tool_calls for m in messages):
+        elif policy is None:
             fb = self._binding_for(config, binding, fallback=True)
             if fb is not None:
                 candidates.append(fb)
+            else:
+                evidence["policy"] = "unavailable" if binding.fallback_provider_id else "not_configured"
 
         last_error: ModelError | None = None
         for index, candidate in enumerate(candidates):
@@ -359,9 +368,11 @@ class ModelRouter:
                 config_revision=config.revision,
                 fallback_used=index > 0 or bool(pinned_target and pinned_target.fallback_used),
             )
+            step = call_evidence.candidate(evidence, target)
             health_key = f"{candidate.provider_id}/{candidate.model_id}"
             health = self._health.setdefault(health_key, HealthRecord())
             if health.is_open():
+                evidence["result"] = step["result"] = "circuit_open"
                 last_error = ModelError(
                     ModelErrorKind.unavailable,
                     f"{target.label} 连续失败，已暂时熔断",
@@ -372,6 +383,7 @@ class ModelRouter:
             try:
                 provider=self._provider(config,candidate)
             except ModelError as exc:
+                evidence["result"] = step["result"] = exc.kind.value
                 last_error=exc
                 continue
             # 超时与输出上限属于**供应商**（"这家怎么连"），不属于职责。
@@ -383,14 +395,17 @@ class ModelRouter:
                 # 这一家今天的额度用完了：不调用，直接当作这一候选不可用。
                 # 有回退就换下一家，没有就把原因交给上层——静默失败会让
                 # 用户以为"她今天不想说话"。
+                evidence["result"] = step["result"] = quota_block.kind.value
                 last_error = quota_block
                 continue
             if tools and not provider_native_tools_support(provider):
                 # Never let a plain-text fallback masquerade as a tool-capable generation.
+                evidence["result"] = step["result"] = "unsupported_capability"
                 last_error = ModelError(ModelErrorKind.unsupported, "该候选适配器没有工具协议编码", retriable=False)
                 continue
             # Recheck the caller's grant after any waits, outside provider error handling.
             if index > 0 and before_fallback is not None:
+                evidence["result"] = step["result"] = "recheck"
                 await before_fallback()
             request = ModelRequest(
                 model_id=candidate.model_id,
@@ -410,6 +425,8 @@ class ModelRouter:
             tool_tokens = 0
             started = time.monotonic()
             try:
+                step["called"] = True
+                evidence["result"] = step["result"] = "interrupted"
                 waiting_since = started
                 async for chunk in self._compatible_stream(provider, request):
                     received = time.monotonic()
@@ -427,6 +444,7 @@ class ModelRouter:
                         tool_tokens += estimate_tokens_for((), call.name + call.arguments)
                     if chunk.done:
                         outcome.finish_reason = chunk.finish_reason
+                        evidence["result"] = step["result"] = outcome.no_output_reason or "returned"
                     try:
                         yield chunk, outcome
                     finally:
@@ -434,6 +452,7 @@ class ModelRouter:
                         outcome.consumer_ms += (waiting_since - received) * 1000
                 outcome.provider_wait_ms = (outcome.provider_wait_ms or 0.0) + (time.monotonic() - waiting_since) * 1000
                 no_output = outcome.no_output_reason
+                evidence["result"] = step["result"] = no_output or "returned"
                 if no_output is not None:
                     # Only the code and configured limit: do not log prompts,
                     # private reasoning, provider body, or emitted content.
@@ -492,6 +511,7 @@ class ModelRouter:
                     exc.message[:200],
                 )
                 outcome.error = exc
+                evidence["result"] = step["result"] = exc.kind.value
                 last_error = exc
                 if outcome.delivered_any or outcome.tool_call_proposed:
                     # 已经交付过文本、或已经提出过工具调用：不换模型重放。
@@ -522,6 +542,7 @@ class ModelRouter:
                     profile,
                     type(exc).__name__,
                 )
+                evidence["result"] = step["result"] = wrapped.kind.value
                 last_error = wrapped
                 outcome.error = wrapped
                 if outcome.delivered_any or outcome.tool_call_proposed:
@@ -530,6 +551,8 @@ class ModelRouter:
                 continue
             finally:
                 # 部分协议在终止帧之后才送 usage。消费结束后更新同一个结果对象。
+                if outcome.error and (outcome.delivered_any or outcome.tool_call_proposed):
+                    evidence["policy"] = "tool_proposed" if outcome.tool_call_proposed else "partial_output"
                 outcome.latency_ms = (time.monotonic() - started) * 1000
                 with contextlib.suppress(Exception):
                     outcome.usage = getattr(provider, "last_usage", None)

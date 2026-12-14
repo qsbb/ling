@@ -4268,3 +4268,17 @@ class ConsoleMaintenance(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     status: Mapped[str] = mapped_column(String(16))
     detail: Mapped[str] = mapped_column(Text)
+
+
+class ModelCallEvidence(Base):
+    """A bounded snapshot of routing and transport facts without dialogue or model output."""
+
+    __tablename__ = "model_call_evidence"
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(32))
+    reference: Mapped[str] = mapped_column(String(128), index=True)
+    attempt: Mapped[int | None] = mapped_column(Integer)
+    sources: Mapped[list[str]] = mapped_column(ARRAY(String(64)))
+    data: Mapped[dict] = mapped_column(JSON)
+    delivery: Mapped[str | None] = mapped_column(String(32))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)

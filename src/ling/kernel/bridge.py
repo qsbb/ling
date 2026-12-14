@@ -72,6 +72,7 @@ from ling.kernel.qq_browse import QQBrowse, mentioned_card_kinds
 from ling.kernel.turn import describe_turn_failure
 from ling.kernel.visibility import group_id_from_window_ref, is_group_window_ref
 from ling.logging_setup import emit_event
+from ling.models.call_evidence import collect_calls, record_delivery
 from ling.ops.turn_telemetry import TURN_TELEMETRY_FILENAME, TurnTelemetryStore
 from ling.ports.channel import GroupHistoryAccess
 
@@ -1254,27 +1255,29 @@ class InboundBridge:
         # Keep the legacy path for channels/models without the read-only QQ view.
         from ling.kernel.private_interaction import can_share_dialogue
 
-        if audio and audio.restored:
-            decision = TurnChoice(respond=True, reason=audio.restored.handled_reason or "") if not group_browse else None
-        else:
-            decision = await self._decide(
-                window, text, subject_id, is_group,
-                combine_private=(
-                    not is_group and window.channel in {"qqbot", "onebot"}
-                    and ticket is None and resume_message_id is None and command is None
-                    and not (has_new_audio or media_ids or media_note or share_hint or poke_banter)
-                    and reply_reference is None and can_share_dialogue(
-                        runtime_snapshot, text, runtime_snapshot.config.for_window(window, self._trusted_instance_key),
-                    )
-                ),
-                observed_input=share_hint,
-                channel_mentioned=envelope.mentions_actor,
-                replied_to_actor=replied_to_actor or (addressed and not envelope.mentions_actor),
-                debug_target_is_other=debug_target_is_other,
-                recent_exchange=exchange.note if exchange else "",
-                interest_reply=interest is not None and interest.reason == "topic_interest",
-                attention_note=ticket.note if ticket is not None else "",
-            ) if not group_browse else None
+        decision_endpoint = runtime_snapshot.config.for_window(window, self._trusted_instance_key).speech_endpoint
+        with collect_calls("group_choice" if is_group else "decision", decision_endpoint) as decision_calls:
+            if audio and audio.restored:
+                decision = TurnChoice(respond=True, reason=audio.restored.handled_reason or "") if not group_browse else None
+            else:
+                decision = await self._decide(
+                    window, text, subject_id, is_group,
+                    combine_private=(
+                        not is_group and window.channel in {"qqbot", "onebot"}
+                        and ticket is None and resume_message_id is None and command is None
+                        and not (has_new_audio or media_ids or media_note or share_hint or poke_banter)
+                        and reply_reference is None and can_share_dialogue(
+                            runtime_snapshot, text, runtime_snapshot.config.for_window(window, self._trusted_instance_key),
+                        )
+                    ),
+                    observed_input=share_hint,
+                    channel_mentioned=envelope.mentions_actor,
+                    replied_to_actor=replied_to_actor or (addressed and not envelope.mentions_actor),
+                    debug_target_is_other=debug_target_is_other,
+                    recent_exchange=exchange.note if exchange else "",
+                    interest_reply=interest is not None and interest.reason == "topic_interest",
+                    attention_note=ticket.note if ticket is not None else "",
+                ) if not group_browse else None
         if decision is not None and not decision.respond and (command is None or is_group):
             # **沉默不等于没看见。** 消息必须落库，否则她不会记得有人
             # 跟她说过话，而"她选择不回"和"她根本没收到"也再也分不开。
@@ -1294,6 +1297,7 @@ class InboundBridge:
             # 票据里的消息在收下时已经记过平台 id，信封是最后一条的，不能再写。
             if wake_source is None and ticket is None:
                 await self._remember_platform_message_id(msg.message_id, envelope)
+            await decision_calls.save(msg.message_id, sources=self._merged_message_ids)
             await self._settle_merged_inputs(
                 handled_as="ignored", handled_reason=decision.reason
             )
@@ -1381,6 +1385,7 @@ class InboundBridge:
                 handled_as="ignored", handled_reason=reason,
                 sender_subject_id=subject_id, attention_state="seen",
             )
+            await decision_calls.save(msg.message_id, sources=self._merged_message_ids)
             if wake_source is None:
                 await self._remember_platform_message_id(msg.message_id, envelope)
             if interest is not None:
@@ -1407,6 +1412,7 @@ class InboundBridge:
             client_turn_id=client_turn_id,
             config_revision=effective.revision,
         )
+        await decision_calls.save(turn.id, attempt=int(turn.attempt or 1), sources=self._merged_message_ids)
         if interest is not None:
             turn.group_interest = interest.telemetry()
             record_group_interest(interest, window_id=window.id, turn_id=turn.id)
@@ -1778,20 +1784,22 @@ class InboundBridge:
             turn_id=turn.id,
             group_max_parts=window.group_reply_max_parts,
         )
+        ended = time.monotonic()
+        delivery_status = (
+            "confirmed" if delivery.delivered else
+            "uncertain" if delivery.uncertain else
+            "partial" if delivery.parts_sent else
+            "cancelled" if delivery.group_muted else "failed"
+        )
+        await record_delivery(turn.id, delivery_status, attempt=int(turn.attempt or 1))
         if not control_reply and self._settings is not None:
-            ended = time.monotonic()
             try:
                 store = TurnTelemetryStore(self._settings.data_dir / TURN_TELEMETRY_FILENAME)
                 await asyncio.to_thread(
                     store.record_delivery,
                     turn_id=turn.id,
                     attempt=int(turn.attempt or 1),
-                    delivery_status=(
-                        "confirmed" if delivery.delivered else
-                        "uncertain" if delivery.uncertain else
-                        "partial" if delivery.parts_sent else
-                        "cancelled" if delivery.group_muted else "failed"
-                    ),
+                    delivery_status=delivery_status,
                     delivery_ms=(ended - delivery_started) * 1000,
                     first_delivery_ms=receipts.first_ms,
                     last_delivery_ms=receipts.last_ms,

@@ -56,7 +56,7 @@ _QUIET_PATHS = frozenset(
 # 只静默**成功**的请求：失败（4xx/5xx）仍然要留痕。一个一直 500 的日志接口
 # 恰恰是最需要被看见的——把它一起静掉，问题就只剩界面上的一句"读取失败"。
 _POLLING_PATHS = frozenset({
-    "/v1/logs", "/v1/logs/events", "/v1/logs/performance", "/v1/logs/inbound",
+    "/v1/logs", "/v1/logs/events", "/v1/logs/performance", "/v1/logs/inbound", "/v1/logs/model-calls",
     "/v1/version/image-update",
 })
 
@@ -104,6 +104,7 @@ _ROUTE_ACTIONS: dict[tuple[str, str], str] = {
     ("GET", "/v1/logs"): "读取日志",
     ("GET", "/v1/logs/events"): "读取事件日志",
     ("GET", "/v1/logs/inbound"): "读取入站诊断",
+    ("GET", "/v1/logs/model-calls"): "读取模型调用证据",
     ("GET", "/v1/logs/performance"): "读取对话耗时",
     ("GET", "/v1/memory/graph"): "读取记忆星图",
     ("GET", "/v1/maintenance/overview"): "检查系统健康状态",

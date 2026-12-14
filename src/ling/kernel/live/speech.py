@@ -14,6 +14,7 @@ from ling.infra.models import LiveSessionRow, LiveViewerRow, Message, Persona, W
 from ling.infra.security import SecretBox
 from ling.kernel.activity_focus import current_view
 from ling.kernel.marker_stream import strip_all_markers, strip_bracket_tags
+from ling.models.call_evidence import track_calls
 from ling.models.router import ModelRouter
 from ling.ports.model import ChatMessageIn
 from ling.ports.model_routing import live_endpoint
@@ -133,20 +134,21 @@ async def build_speech(
             else:
                 parts = []
                 speech = effective.for_speech(live_endpoint(run.connector_id))
-                async for chunk, outcome in router.stream(speech, profile="dialogue.fast", messages=[
-                    ChatMessageIn(
-                        role="system",
-                        content=PUBLIC_PROMPT + (COMPANION_PROMPT if run.runtime.get("role") == "companion" else "")
-                        + ('如果要回另一条弹幕，返回 {"reply_to":序号,"text":"说的话"}。'
-                           '纯文本只回最近一条（序号1），观众前文与备注仅属于此人。也可以跳过整批。'
-                           if options else ""),
-                    ),
-                    ChatMessageIn(role="user", content=json.dumps(public, ensure_ascii=False)),
-                ]):
-                    if outcome.error is not None:
-                        raise outcome.error
-                    if chunk.delta:
-                        parts.append(chunk.delta)
+                async with track_calls("live", speech_id):
+                    async for chunk, outcome in router.stream(speech, profile="dialogue.fast", messages=[
+                        ChatMessageIn(
+                            role="system",
+                            content=PUBLIC_PROMPT + (COMPANION_PROMPT if run.runtime.get("role") == "companion" else "")
+                            + ('如果要回另一条弹幕，返回 {"reply_to":序号,"text":"说的话"}。'
+                               '纯文本只回最近一条（序号1），观众前文与备注仅属于此人。也可以跳过整批。'
+                               if options else ""),
+                        ),
+                        ChatMessageIn(role="user", content=json.dumps(public, ensure_ascii=False)),
+                    ]):
+                        if outcome.error is not None:
+                            raise outcome.error
+                        if chunk.delta:
+                            parts.append(chunk.delta)
                 output, selected = select_public_reply("".join(parts), pending)
                 if selected.get("at"):
                     selected_expires = datetime.fromisoformat(selected["at"]) + timedelta(seconds=30)

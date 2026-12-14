@@ -29,6 +29,7 @@ from ling.infra.models import (
 from ling.kernel.access import check_access
 from ling.kernel.onebot_intake import admits, enabled_instances
 from ling.kernel.onebot_recovery import _account_digest, _lock_receiver
+from ling.models.call_evidence import record_delivery, track_calls
 from ling.settings.connector_fields import SCOPE_ACCESS
 from ling.settings.connector_overrides import AccessSnapshot, current_access_snapshot
 from ling.settings.connector_service import lock_instance_resources
@@ -371,7 +372,10 @@ async def _run(app: Any, connector: Any, live: Fresh) -> None:
                 return await _authorize(db, app, connector, live) == admitted
 
         try:
-            async with asyncio.timeout(_DRAFT_SECONDS):
+            from ling.ports.model_routing import message_endpoint
+
+            endpoint = message_endpoint("onebot", live.receiver.instance_id)
+            async with track_calls("fresh_group", live.event_id, endpoint=endpoint), asyncio.timeout(_DRAFT_SECONDS):
                 status, reply = await _draft(
                     app, live, cfg, persona, situation, still_allowed, decision_persona=decision_persona,
                 )
@@ -413,5 +417,6 @@ async def _run(app: Any, connector: Any, live: Fresh) -> None:
                     state = "accepted" if receipt is True else "refused" if receipt is False else "delivery_unknown"
             claim.result_ref = state
             await _note(db, live, f"fresh_{state}")
+            await record_delivery(live.event_id, state)
     except Exception as exc:
         logger.warning("OneBot isolated fresh receipt stopped type=%s", type(exc).__name__)

@@ -16,6 +16,7 @@ from ling.kernel.live.room import (
     request_stop,
     settle_speech,
 )
+from ling.models.call_evidence import record_delivery
 
 
 class PlaybackReport(BaseModel):
@@ -97,6 +98,8 @@ async def _playback(session: AsyncSession, run: LiveSessionRow, report: Playback
     state = "failed" if report.state == "completed" and report.played_ms == 0 else report.state
     settle_speech(run, speech_id=report.speech_id, state=state, played_ms=report.played_ms)
     observed = run.runtime.get("last_playback") or {}
+    if observed.get("speech_id") == report.speech_id:
+        await record_delivery(report.speech_id, "played" if state == "completed" else state)
     if observed.get("speech_id") == report.speech_id and (activity := run.runtime.get("activity_id")):
         step = {"completed": "舞台已播出一段语音", "interrupted": "本段语音中断", "failed": "本段语音未能播完"}[state]
         await ActivityService(session, actor_id=run.actor_id).observe(

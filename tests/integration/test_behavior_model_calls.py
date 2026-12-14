@@ -63,6 +63,15 @@ async def test_private_action_and_expression_models(logged_in, monkeypatch, endp
             "silence": ["decision-main"],
         }[mode]
     )
+    rows = (await logged_in.client.get("/v1/logs/model-calls")).json()["items"][::-1]
+    assert [a["model_id"] for row in rows for a in row["attempts"] if a["called"]] == calls
+    assert [row["purpose"] for row in rows] == (
+        ["combined"] if mode == "inherit" else ["decision"] if mode == "silence" else ["decision", "reply"]
+    )
+    assert all(row["endpoint"] == "message:web" for row in rows)
+    if mode == "fallback":
+        assert rows[0]["primary"]["model_id"] == "decision-main"
+        assert rows[0]["attempts"][1]["fallback"] and rows[0]["attempts"][0]["result"] != "returned"
     if mode == "inherit":
         assert PRIVATE_CHOICE_PROMPT in _prompt(endpoint.requests[0])
         assert usage == ["dialogue.fast"]
