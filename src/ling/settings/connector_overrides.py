@@ -553,7 +553,7 @@ def build_onebot_config_from(values: dict[str, Any]):  # noqa: ANN201
         self_id=text("LING_ONEBOT_SELF_ID"),
         instance_id=text("LING_ONEBOT_INSTANCE_ID") or "onebot-default",
         supports_group=flag("LING_ONEBOT_SUPPORTS_GROUP"),
-        supports_proactive=flag("LING_ONEBOT_PROACTIVE"),
+        supports_proactive=flag("LING_ONEBOT_PROACTIVE") if "LING_ONEBOT_PROACTIVE" in values else True,
         media_allowed_hosts=frozenset(hosts) or DEFAULT_MEDIA_HOSTS,
         ws_host=text("LING_ONEBOT_WS_HOST") or "127.0.0.1",
         forward_parse_enabled=flag("LING_ONEBOT_FORWARD_PARSE_ENABLED")

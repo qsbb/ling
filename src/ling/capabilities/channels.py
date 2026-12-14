@@ -39,7 +39,7 @@ def onebot_config():  # noqa: ANN201
         self_id=os.environ.get("LING_ONEBOT_SELF_ID") or None,
         instance_id=os.environ.get("LING_ONEBOT_INSTANCE_ID", "onebot-default"),
         supports_group=os.environ.get("LING_ONEBOT_SUPPORTS_GROUP", "1") == "1",
-        supports_proactive=os.environ.get("LING_ONEBOT_PROACTIVE", "0") == "1",
+        supports_proactive=os.environ.get("LING_ONEBOT_PROACTIVE", "1") == "1",
         media_allowed_hosts=hosts or DEFAULT_MEDIA_HOSTS,
         # WS 默认只监听本机；跨容器连接需显式修改监听地址。
         ws_host=os.environ.get("LING_ONEBOT_WS_HOST", "127.0.0.1"),
@@ -112,9 +112,7 @@ def qqbot_enabled(settings: object | None = None) -> bool:
 def proactive_connector() -> ChannelConnector | None:
     """返回**能主动推送**的连接器；没有就返回 None。
 
-    判定看能力自检而不是"配了没配"：
-    `supports_proactive` 是平台权限探测的结果，配了变量但平台不给权限
-    同样发不出去——那种情况下必须如实标记不可达，不能假装已发送。
+    只筛选已接入且未禁用主动联系的渠道，具体目标和实际回执仍由投递核实。
 
     OneBot 优先（现有部署走它），其次 QQ 官方机器人——后者默认不允许
     主动推送，只有显式配置 ``LING_QQBOT_PROACTIVE=1`` 才会被选中。
@@ -133,15 +131,7 @@ def proactive_connector() -> ChannelConnector | None:
 def proactive_connector_status(app: Any | None = None) -> tuple[ChannelConnector | None, str | None]:
     """返回 (连接器, 不可用的**精确原因**)。
 
-    ## 为什么需要原因
-
-    `proactive_connector()` 只回答"能不能"，门控就只能说一句
-    「需账号权限探测通过」——用户会去找一个**根本不存在的平台权限**。
-    实际原因往往是环境变量没打开（`LING_ONEBOT_PROACTIVE=0`）。
-
-    两种失败必须分开说：
-    - 连接器压根没配好 → 去配 OneBot
-    - 配好了但没声明支持主动推送 → 去打开那个开关
+    区分接入未就绪、已有配置限制主动联系和官方平台授权不足。
     """
     if app is not None:
         runtime = getattr(app.state, "connector_runtime", None)
@@ -168,12 +158,9 @@ def proactive_connector_status(app: Any | None = None) -> tuple[ChannelConnector
         if caps.enabled and caps.supports_proactive:
             return onebot, None
         if not caps.enabled:
-            reasons.append("OneBot 连接器已禁用（LING_QQ_ENABLED=0）")
+            reasons.append("OneBot 连接器未就绪，请检查 LING_QQ_ENABLED 和发送地址")
         else:
-            reasons.append(
-                "OneBot 没有声明支持主动推送（LING_ONEBOT_PROACTIVE=0）："
-                "确认该 QQ 号能主动发消息后设为 1"
-            )
+            reasons.append("OneBot 已限制主动联系（LING_ONEBOT_PROACTIVE=0）")
 
     qqconn, qqreason = qqbot_connector_status()
     if qqconn is not None:

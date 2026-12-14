@@ -13,10 +13,8 @@ export LING_DATA_DIR=${LING_DATA_DIR:-$PWD/.data}
 # 不设的话主动联系会被暂停（而不是按 UTC 硬算——那会让勿扰时段
 # 在错误的时间生效，方向可能正好反了）。
 export LING_USER_TIMEZONE=${LING_USER_TIMEZONE:-Asia/Shanghai}
-# 主动推送能力位。**这是平台权限探测结果，不是偏好开关**：
-# 即使设成 1，平台不给权限照样发不出去，系统会如实标记不可达。
-# 默认 0 = 不主动找你。
-export LING_ONEBOT_PROACTIVE=${LING_ONEBOT_PROACTIVE:-0}
+# 保留已有渠道限制，实际主动联系还需核对收件人及授权。
+export LING_ONEBOT_PROACTIVE=${LING_ONEBOT_PROACTIVE:-1}
 # 出入许可：谁能跟她说话。
 #   off        谁都能说
 #   whitelist  **只有名单里的人**（默认）

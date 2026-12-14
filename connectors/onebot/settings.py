@@ -79,10 +79,9 @@ class OneBotConfig:
     instance_id: str = "onebot-default"
     # 单次 API 调用超时（秒）。QQ 平台偶发慢响应，不宜设太短。
     timeout_seconds: float = 15.0
-    # 渠道能力声明。OneBot V11 的群聊是常态能力；
-    # 主动推送取决于所用实现与账号权限，默认关闭，需探测后打开。
+    # 标准发送接口可用于主动联系。实际收件人、联系授权和可达性由投递时核对。
     supports_group: bool = True
-    supports_proactive: bool = False
+    supports_proactive: bool = True
     supports_media: bool = True
     # QQ 单条消息文本上限（实践中约 4500，留余量）
     max_text_length: int = 4000

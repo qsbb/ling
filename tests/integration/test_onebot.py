@@ -370,8 +370,7 @@ def test_capabilities_reports_group_support() -> None:
     caps = OneBotV11Connector(CONFIG).capabilities()
     assert caps.supports_group is True
     assert caps.supports_private is True
-    # 主动推送取决于实现与账号权限，默认关闭
-    assert caps.supports_proactive is False
+    assert caps.supports_proactive is True
     assert caps.enabled is True
 
 
