@@ -33,6 +33,7 @@ from ling.infra.models import (
 )
 from ling.infra.security import SecretBox, new_id
 from ling.kernel.activity_focus import conversation_surface
+from ling.ports.channel import ChannelError
 from ling.settings.service import ConfigService
 
 KIND = "qq.capability"
@@ -358,9 +359,14 @@ async def _bound(
         from ling.kernel.qq_native_witness import install
 
         current_receiver = getattr(connector, "verified_recovery_receiver", None)
-        if not callable(current_receiver) or await current_receiver() != str(
-            target.platform_account_ref
-        ):
+        if not callable(current_receiver):
+            raise ScopeError("account_unavailable")
+        try:
+            receiver = await current_receiver(refresh=False)
+        except (TimeoutError, ChannelError) as exc:
+            # Verification limits the optional actions, not the ordinary text reply.
+            raise ScopeError("account_unavailable") from exc
+        if receiver != str(target.platform_account_ref):
             raise ScopeError("account_unavailable")
         install(connector, box=SecretBox(settings))
         await observe_version(connector, stable_instance=target.origin_instance_id)

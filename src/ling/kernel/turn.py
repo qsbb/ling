@@ -1699,7 +1699,9 @@ class TurnCoordinator:
                 if ((window.channel in {"onebot", "qqbot"} or (window.tool_grants or {}).get("tools"))
                         and self._settings and config.dialogue.tools_enabled
                         and self._tool_calls_enabled is not False and not self._emergency_stops.is_stopped(window_id)
-                        and audience is not None and audience.mode is not IsolationMode.sealed):
+                        and audience is not None and audience.mode is not IsolationMode.sealed
+                        and self._capability_resolver is not None and attempt == 1 and not focus_only
+                        and not self._tool_protocol_error(config, profile, self._resolved_tool_target(config, profile)[1])):
                     from ling.kernel.channel_actions import project_tools
 
                     turn_tools = (*turn_tools, *await project_tools(settings=self._settings, source=window,
@@ -4218,6 +4220,20 @@ class TurnCoordinator:
 
     # ------------------------------------------------------ 原生工具回路
 
+    def _tool_protocol_error(
+        self, config: EffectiveConfig, profile: str, kind: str,
+    ) -> tuple[str, str] | None:
+        """Decide locally before probing a connected account for its action catalogue."""
+        if not profile_supports_native_tools(profile):
+            return "profile_not_wired", "当前对话职责不支持工具调用，操作未执行。"
+        if isinstance(self._router, ModelRouter) and self._router.fallback_encodes_tools(config, profile):
+            return None
+        if not kind_may_have_native_tools(kind):
+            return "kind_has_no_native_tools", "当前对话模型的接入协议不支持工具调用，操作未执行。"
+        if not self._router.native_tools_support(config, profile):
+            return "adapter_not_implemented", "当前适配器未实现工具协议，没有向模型提交动作。"
+        return None
+
     def _tool_ledger_for_turn(
         self,
         *,
@@ -4278,18 +4294,8 @@ class TurnCoordinator:
             return unavailable("external_tool_retry", "重试不会重复调用外部工具。如需再查，请发送一条新指令。")
         if registry is None and self._tool_calls_enabled is not None and not turn_tool_defs:
             return unavailable("no_registry", "当前没有可用的工具注册表，操作未执行。")
-        if not profile_supports_native_tools(profile):
-            return unavailable("profile_not_wired", "当前对话职责不支持工具调用，操作未执行。")
-        fallback_codec = isinstance(self._router,ModelRouter) and self._router.fallback_encodes_tools(config,profile)
-        if not kind_may_have_native_tools(kind) and not fallback_codec:
-            return unavailable(
-                "kind_has_no_native_tools", "当前对话模型的接入协议不支持工具调用，操作未执行。"
-            )
-        if not self._router.native_tools_support(config, profile) and not fallback_codec:
-            return unavailable(
-                "adapter_not_implemented",
-                "当前适配器未实现工具协议，没有向模型提交动作。",
-            )
+        if error := self._tool_protocol_error(config, profile, kind):
+            return unavailable(*error)
         explicit_tool_id = ""
         sources: tuple[str, ...] = ()
         external_tool_ids: set[str] = set()

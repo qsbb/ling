@@ -2063,7 +2063,7 @@ async def _run_deferred_turn(
     cancels = CancelRegistry()
     coordinator = TurnCoordinator(
         unified_actions=True,
-        capability_resolver=_connector_for_window,
+        # No channel action resolver without a fresh inbound turn. Local tools still apply.
         settings=settings,
         router=router,  # type: ignore[arg-type]
         actor_id=settings.actor_id,
