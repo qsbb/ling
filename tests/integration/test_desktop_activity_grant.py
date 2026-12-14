@@ -12,8 +12,8 @@ from sqlalchemy import select
 from ling import worker
 from ling.api.routes import desktop
 from ling.infra.db import session_scope
-from ling.infra.models import ActivityRow, Persona, ScheduleSegmentRow
-from ling.kernel.desktop_activity import AUTONOMY_TOPIC
+from ling.infra.models import ActivityRow, OutboxEvent, Persona, ScheduleSegmentRow
+from ling.kernel.desktop_activity import AUTONOMY_TOPIC, RECHECK_DELAY
 from ling.models.router import StreamOutcome
 from ling.ports.model import ModelChunk
 from tests.integration.test_activity_boundaries import DAY, _at, _freeze, _seed_day, _seed_routine
@@ -107,7 +107,7 @@ async def test_life_worker_spends_one_grant_and_records_only_verified_activity(
     assert len(calls) == 1
     state = (await owner.get(f"{PATH}/autonomy")).json()["grant"]
     decision = {
-        "rest": "queued", "chose_rest": "rest", "invalid": "unavailable",
+        "rest": "queued", "chose_rest": "rest", "invalid": "pending",
         "revoked_during_choice": "revoked", "changed_during_choice": "queued",
     }.get(outcome, "queued")
     assert state["decision"] == decision
@@ -173,3 +173,79 @@ async def test_life_worker_spends_one_grant_and_records_only_verified_activity(
         assert response.status_code == 200, response.text
         matching = [fact for fact in response.json()["facts"] if fact["activity_id"] == facts[0].id]
         assert len(matching) == 1 and matching[0]["kind"] == "writing"
+
+
+@pytest.mark.parametrize("case", ["ready", "offline", "expired", "paused", "revoked", "unavailable", "stop", "rest"])
+async def test_grant_retries_only_the_decision_with_current_authorization(linked, monkeypatch, case):
+    from ling.kernel.tool_view import EMERGENCY_STOP_FILENAME, EmergencyStopRegistry
+
+    owner, companion = linked
+    now = _at(10 * 60)
+    _freeze(monkeypatch, now)
+    monkeypatch.setattr(worker, "utcnow", lambda: now)
+    monkeypatch.setattr(desktop, "utcnow", lambda: now)
+    monkeypatch.setattr(worker, "refresh_memory_router_if_stale", AsyncMock())
+    stops = EmergencyStopRegistry(worker.get_settings().data_dir / EMERGENCY_STOP_FILENAME)
+    await _seed_day()
+    await _seed_routine()
+    request_id = str(uuid4())
+    body = {
+        "request_id": request_id,
+        "start_at": now.isoformat(),
+        "end_at": (now + timedelta(minutes=2)).isoformat(),
+        "text": "仅允许写入本条笔记一次",
+    }
+    attempts = []
+
+    async def stream(*args, **kwargs):
+        attempts.append(kwargs)
+        if len(attempts) == 1:
+            if case in {"offline", "rest"}:
+                await companion.post(POLL, json={"ready": False})
+            elif case != "rest":
+                raise TimeoutError
+        if case == "unavailable":
+            raise TimeoutError
+        answer = '{"action":"rest"}' if case == "rest" else '{"action":"write"}'
+        yield ModelChunk(delta=answer, done=True, finish_reason="stop"), StreamOutcome()
+
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", SimpleNamespace(stream=stream))
+    assert (await owner.put(f"{PATH}/autonomy", json=body)).is_success
+    await companion.post(POLL, json={"ready": True})
+    await worker.handle_life_tick({})
+    assert await worker.drain_outbox(only_topic=AUTONOMY_TOPIC) == 1
+    assert len(attempts) == 1 and not (await owner.get(PATH)).json()["tasks"]
+    assert (await owner.get(f"{PATH}/autonomy")).json()["grant"]["decision"] == (
+        "rest" if case == "rest" else "pending"
+    )
+
+    if case == "paused":
+        assert (await owner.put(f"{PATH}/control", json={"paused": True})).is_success
+    elif case == "revoked":
+        assert (await owner.delete(f"{PATH}/autonomy")).is_success
+    elif case == "stop":
+        stops.activate()
+    try:
+        now += timedelta(minutes=2) if case == "expired" else RECHECK_DELAY
+        await companion.post(POLL, json={"ready": True})
+        await worker.handle_life_tick({})
+        await worker.drain_outbox(only_topic=AUTONOMY_TOPIC)
+    finally:
+        if case == "stop":
+            stops.clear()
+    state = (await owner.get(f"{PATH}/autonomy")).json()["grant"]["decision"]
+    expected = {
+        "ready": "queued", "offline": "queued", "expired": "expired",
+        "paused": "unavailable", "revoked": "revoked", "unavailable": "unavailable",
+        "stop": "unavailable", "rest": "rest",
+    }
+    assert state == expected[case]
+    assert len(attempts) == (2 if case in {"ready", "offline", "unavailable"} else 1)
+    async with session_scope() as db:
+        events = list(await db.scalars(select(OutboxEvent).where(OutboxEvent.topic == AUTONOMY_TOPIC)))
+        assert len(events) == (1 if case == "rest" else 2)
+    for event in events:
+        await worker.handle_activity_intent_consider(event.payload)
+    tasks = (await owner.get(PATH)).json()["tasks"]
+    assert [x["id"] for x in tasks] == ([request_id] if expected[case] == "queued" else [])
+    assert len(attempts) == (2 if case in {"ready", "offline", "unavailable"} else 1)

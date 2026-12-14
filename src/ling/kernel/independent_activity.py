@@ -35,6 +35,7 @@ from ling.kernel import action_choice
 from ling.kernel import activity_continuity as continuity
 from ling.kernel.activity_focus import own_clues
 from ling.kernel.behavior import _unique_fields, request_behavior
+from ling.kernel.private_practice import emergency_stopped
 from ling.models.router import ModelRouter
 from ling.models.tool_wire import collect_wire
 from ling.ports.config import allows_model_fallback
@@ -134,15 +135,14 @@ async def _decision(
         context = {**_life_persona(persona), **data}
     if speech_endpoint is not None:
         cfg = cfg.for_speech(speech_endpoint)
-    local_choices = (
-        action_choice.definitions(data.get("工具", [])) if cfg.dialogue.tools_enabled else ()
-    )
+    native = action_choice.use_native(router, cfg, profile, external=bool(action_tools))
+    local_choices = action_choice.definitions(data.get("工具", [])) if native else ()
     external = (
         tuple(
             ToolDefinition(name=x.tool_id, description=x.description, parameters=x.input_schema)
             for x, _ in action_tools
         )
-        if cfg.dialogue.tools_enabled
+        if native
         else ()
     )
     definitions = (*external, *local_choices)
@@ -328,6 +328,10 @@ async def search_observation(session, query: str) -> dict:
                       for h in hits if not h.expired]}
 
 
+def desktop_recheck_id(request_id: str) -> str:
+    return f"recheck_desktop_{request_id}"
+
+
 async def _usable_write(session: AsyncSession, actor: str, now: datetime):
     device = await desktop.lock_device(session, actor)
     if not device or not device.token_hash or device.paused or not desktop.ready(device, now):
@@ -336,6 +340,7 @@ async def _usable_write(session: AsyncSession, actor: str, now: datetime):
     if (
         not grant
         or grant.decision not in {"pending", "available"}
+        or (grant.decision == "pending" and await session.get(OutboxEvent, desktop_recheck_id(str(grant.request_id))))
         or not (grant.start_at <= now < grant.end_at)
         or await desktop.active_task(session, device, now)
     ):
@@ -389,7 +394,7 @@ async def step(
             return
         if not await continuity.review(session, settings, row, search_observation, now):
             return
-        write = await _usable_write(session, settings.actor_id, now)
+        write = None if emergency_stopped(settings) else await _usable_write(session, settings.actor_id, now)
         grant_id = str(write[1].request_id) if write else None
         intent = await session.get(IntentRow, row.intent_id)
         if intent is None:
@@ -631,7 +636,7 @@ async def step(
             session.add(OutboxEvent(id=f"step_{row.id}_{revision + 1}", topic=STEP, available_at=now,
                                     payload={"activity_id": row.id, "step": revision + 1}))
         elif action == "write" and grant_id:
-            fresh = await _usable_write(session, settings.actor_id, now)
+            fresh = None if emergency_stopped(settings) else await _usable_write(session, settings.actor_id, now)
             if fresh and str(fresh[1].request_id) == grant_id:
                 device, grant = fresh
                 await desktop.queue_granted_write(

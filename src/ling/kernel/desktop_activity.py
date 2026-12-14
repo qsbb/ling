@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -12,12 +12,19 @@ from ling.domains.agenda.timeline import BoundaryView, boundary_view
 from ling.domains.desktop import service as desktop
 from ling.domains.intent.service import IntentService
 from ling.infra.db import session_scope
-from ling.infra.models import OutboxEvent
+from ling.infra.models import DesktopTaskRow, OutboxEvent
 from ling.kernel.activity_focus import own_clues
-from ling.kernel.independent_activity import CONSIDER, _decision, search_observation
+from ling.kernel.independent_activity import (
+    CONSIDER,
+    _decision,
+    desktop_recheck_id,
+    search_observation,
+)
+from ling.kernel.private_practice import emergency_stopped
 from ling.models.router import ModelRouter
 
 AUTONOMY_TOPIC = CONSIDER
+RECHECK_DELAY = timedelta(seconds=15)
 _PROMPT = "按你的人设、眼下的情况和真实可做的事，选这一步。"
 
 
@@ -45,21 +52,51 @@ async def offer_activity(
 
 async def decide_activity(
     settings: Settings, router: ModelRouter | None, *, request_id: str, segment_id: str | None,
-    clock: Callable[[], datetime],
+    clock: Callable[[], datetime], retry: bool = False,
 ) -> None:
     actor = settings.actor_id
+    retry_id = desktop_recheck_id(request_id)
 
-    async def snapshot(session):
+    def unavailable(session, device, grant, now):
+        # The only event we can recreate is a decision. The original command id
+        # remains single-use, even if a readback fails or the device disappears.
+        due = now + RECHECK_DELAY
+        if not retry and due < grant.end_at:
+            grant.decision = "pending"
+            session.add(OutboxEvent(
+                id=retry_id, topic=AUTONOMY_TOPIC, available_at=due, created_at=now,
+                payload={"request_id": request_id, "segment_id": segment_id, "retry": True},
+            ))
+        else:
+            grant.decision = "unavailable"
+        desktop.store_grant(device, grant)
+
+    async def snapshot(session, *, begin=False, resting=False):
         now = clock()
         device = await desktop.lock_device(session, actor)
         grant = desktop.current_grant(device, now) if device else None
-        if grant is None or str(grant.request_id) != request_id or grant.decision != "deciding":
+        if (grant is None or str(grant.request_id) != request_id or grant.task_id
+                or now < grant.start_at or now >= grant.end_at):
+            return None
+        ticket = await session.get(OutboxEvent, retry_id)
+        # available_at becomes the lease deadline once claimed.
+        if retry != (ticket is not None) or (ticket is not None and now < ticket.created_at + RECHECK_DELAY):
+            return None
+        if begin and retry and grant.decision == "pending":
+            grant.decision = "deciding"
+            desktop.store_grant(device, grant)
+        if grant.decision != "deciding" or await session.get(DesktopTaskRow, (actor, request_id)):
+            return None
+        if not resting and (
+            not device.token_hash or device.paused or emergency_stopped(settings) or not desktop.ready(device, now)
+        ):
+            unavailable(session, device, grant, now)
             return None
         view = await boundary_view(session, actor_id=actor, now=now)
         return device, grant, view
 
     async with session_scope() as session:
-        fetched = await snapshot(session)
+        fetched = await snapshot(session, begin=True)
         if fetched is None:
             return
         device, grant, view = fetched
@@ -74,9 +111,12 @@ async def decide_activity(
                         "write": "在这台电脑写入已授权的笔记"}
         data = {"当前时段": leaf.title if leaf else "无当前时段", "工具": operations,
                 "能力说明": {key: descriptions[key] for key in operations}, **await own_clues(session, actor)}
-    decision = await _decision(settings, router, _PROMPT, data, profile="life.action")
+    try:
+        decision = await _decision(settings, router, _PROMPT, data, profile="life.action")
+    except OSError:
+        decision = {}
     async with session_scope() as session:
-        fetched = await snapshot(session)
+        fetched = await snapshot(session, resting=decision.get("action") == "rest")
         if fetched is None:
             return
         device, grant, view = fetched
@@ -84,7 +124,8 @@ async def decide_activity(
         leaf = view.active_leaf
         action = decision.get("action")
         if action not in operations:
-            grant.decision = "unavailable"
+            unavailable(session, device, grant, now)
+            return
         elif action == "rest":
             grant.decision = "rest"
         elif action == "write":
@@ -92,6 +133,8 @@ async def decide_activity(
                 session, device, grant, now=now, segment_id=leaf.segment_id if leaf else None,
                 segment_end=grant.end_at,
             )
+            if grant.decision == "unavailable":
+                unavailable(session, device, grant, now)
             return
         elif action == "search" and isinstance(decision.get("query"), str) and (q := decision["query"].strip()[:200]):
             obs = await search_observation(session, q)
@@ -114,5 +157,6 @@ async def decide_activity(
             )
             grant.decision = "available"
         else:
-            grant.decision = "unavailable"
+            unavailable(session, device, grant, now)
+            return
         desktop.store_grant(device, grant)
