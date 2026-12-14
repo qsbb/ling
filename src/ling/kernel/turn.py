@@ -4890,11 +4890,13 @@ class TurnCoordinator:
             assert registry is not None
             rounds.executed += 1
             try:
-                result = await asyncio.wait_for(
-                    registry.call_untruncated(call.name, args, internal_call_id=internal_call_id,
-                                              confirmed=call.name in ledger.approved_private),
-                    timeout=rounds.remaining(),
-                )
+                if call.name in ledger.approved_private:
+                    invocation = registry.call_untruncated(
+                        call.name, args, internal_call_id=internal_call_id, confirmed=True,
+                    )
+                else:
+                    invocation = registry.call_untruncated(call.name, args, internal_call_id=internal_call_id)
+                result = await asyncio.wait_for(invocation, timeout=rounds.remaining())
             except TimeoutError:
                 _reject("turn_budget", "工具执行超过本轮剩余时间", outcome="timeout")
                 continue
