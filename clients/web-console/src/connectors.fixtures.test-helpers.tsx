@@ -181,7 +181,7 @@ export function onebotFields(): ConnectorField[] {
       source: 'default',
     }),
     makeField({ key: 'LING_ONEBOT_SUPPORTS_GROUP', value: true, configured: true, source: 'default' }),
-    makeField({ key: 'LING_ONEBOT_PROACTIVE', value: false, configured: true, source: 'default' }),
+    makeField({ key: 'LING_ONEBOT_PROACTIVE', value: true, configured: true, source: 'default' }),
     makeField({ key: 'LING_ONEBOT_MEDIA_HOSTS', value: [], configured: false, set: false }),
     // QQ Phase 1/2：默认值取自 `connector_fields.py`（开关恒有状态，文本默认值也算"已设置"）。
     makeField({ key: 'LING_ONEBOT_FORWARD_PARSE_ENABLED', label: '展开合并转发', value: true, source: 'default' }),

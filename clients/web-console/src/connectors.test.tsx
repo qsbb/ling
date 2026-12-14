@@ -243,7 +243,7 @@ describe('连接表单只展示可配置项，密钥只有密码框', () => {
     expect(FIELD_IDS_FOR_TESTS.onebot).toHaveLength(21);
     for (const key of FIELD_IDS_FOR_TESTS.onebot) {
       const control = `data-testid="connector-input-${key}"`;
-      if (key === 'LING_ONEBOT_SUPPORTS_GROUP') expect(reverse + direct + http).not.toContain(control);
+      if (key === 'LING_ONEBOT_SUPPORTS_GROUP' || key === 'LING_ONEBOT_PROACTIVE') expect(reverse + direct + http).not.toContain(control);
       else expect(reverse + direct + http).toContain(control);
     }
     expect(reverse).not.toContain('data-testid="connector-input-LING_ONEBOT_WS_URL"');
@@ -303,7 +303,7 @@ describe('连接表单只展示可配置项，密钥只有密码框', () => {
     const markup = render(
       makeConnector({
         fields: [
-          makeField({ key: 'LING_ONEBOT_PROACTIVE', kind: 'switch', value: true }),
+          makeField({ key: 'LING_ONEBOT_FORWARD_PARSE_ENABLED', kind: 'switch', value: true }),
           makeField({ key: 'LING_ONEBOT_MEDIA_HOSTS', kind: 'list', value: ['a.example'] }),
         ],
       }),
@@ -372,7 +372,7 @@ describe('变更请求体：只发改过的键，密钥空串=不改', () => {
     makeField({ key: 'LING_ONEBOT_API_BASE', value: 'http://127.0.0.1:5700', source: 'env' }),
     makeField({ key: 'LING_ONEBOT_SELF_ID', value: '100200300', source: 'default' }),
     makeField({ key: 'LING_ONEBOT_WS_TOKEN', kind: 'secret', configured: true }),
-    makeField({ key: 'LING_ONEBOT_PROACTIVE', kind: 'switch', value: true }),
+    makeField({ key: 'LING_ONEBOT_FORWARD_PARSE_ENABLED', kind: 'switch', value: true }),
   ];
 
   it('什么都没改：请求体为空（不发没动过的项）', () => {
@@ -422,9 +422,9 @@ describe('变更请求体：只发改过的键，密钥空串=不改', () => {
 
   it('开关只在真的翻转时才发（布尔，不是 1/0 字符串）', () => {
     const flipped = draftFromFields(fields);
-    flipped['LING_ONEBOT_PROACTIVE'] = { kind: 'switch', value: false };
+    flipped['LING_ONEBOT_FORWARD_PARSE_ENABLED'] = { kind: 'switch', value: false };
     expect(buildConnectorChange(fields, flipped).change.set).toEqual({
-      LING_ONEBOT_PROACTIVE: false,
+      LING_ONEBOT_FORWARD_PARSE_ENABLED: false,
     });
   });
 

@@ -11,7 +11,7 @@ const base = '/v1/settings/connectors';
 const input = (key: string) => 'connector-input-LING_ONEBOT_' + key;
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
-function mount(area: ChannelArea = 'connections', old = false, mismatch = false, restricted?: 'onebot' | 'qqbot') {
+function mount(area: ChannelArea = 'connections', old = false, mismatch = false, restricted?: 'onebot' | 'qqbot' | 'proactive') {
   window.history.replaceState(null,'','/extensions');
   const records: Array<{ url: string; payload: unknown }> = [];
   let stage = 'paused';
@@ -35,8 +35,9 @@ function mount(area: ChannelArea = 'connections', old = false, mismatch = false,
       const body = makeResponse();
       body.instances = {onebot:url === base || mismatch ? 'default' : 'other',qqbot:'default'};
       body.connectors[0]!.fields = onebotFields();
-      if (restricted === 'onebot' && url === base+'?instance_id=other') {
-        const support = body.connectors[0]!.fields.find(f=>f.key==='LING_ONEBOT_SUPPORTS_GROUP')!;
+      if ((restricted === 'onebot' || restricted === 'proactive') && url === base+'?instance_id=other') {
+        const key = restricted === 'onebot' ? 'LING_ONEBOT_SUPPORTS_GROUP' : 'LING_ONEBOT_PROACTIVE';
+        const support = body.connectors[0]!.fields.find(f=>f.key===key)!;
         support.value = false;
         support.source = 'db';
       }
@@ -80,6 +81,7 @@ it('一行一个账号，暂停只显示在主号。编辑连接时不出现其�
   fireEvent.click(screen.getByText('主号'));
   expect(await screen.findByTestId(input('API_BASE'))).toBeTruthy();
   expect(screen.queryByTestId(input('SUPPORTS_GROUP'))).toBeNull();
+  expect(screen.queryByTestId(input('PROACTIVE'))).toBeNull();
   expect(screen.queryByText('恢复群聊支持')).toBeNull();
   for (const key of ONEBOT_FEATURE_KEYS) expect(screen.queryByTestId('connector-input-'+key)).toBeNull();
   expect(screen.queryByText('删除连接')).toBeNull();
@@ -109,6 +111,18 @@ it('显式关闭的账号只能在访问权限里主动恢复，不替其他账�
   fireEvent.click(screen.getByText('保存设置'));
   await waitFor(() => expect(env.records).toHaveLength(1));
   expect(env.records[0]).toEqual({url:base+'/onebot?instance_id=other',payload:{set:{LING_ONEBOT_SUPPORTS_GROUP:true},clear:[]}});
+});
+
+it('仅在曾限制主动联系的账号上提供恢复入口，保存不改变群聊权限', async () => {
+  const env = mount('access', false, false, 'proactive');
+  const chooser = await screen.findByLabelText('选择连接') as HTMLSelectElement;
+  expect(screen.queryByText('恢复主动联系能力')).toBeNull();
+  fireEvent.change(chooser, {target:{value:chooser.options[1]!.value}});
+  fireEvent.click(await screen.findByText('恢复主动联系能力'));
+  expect(screen.queryByText('恢复群聊支持')).toBeNull();
+  fireEvent.click(screen.getByText('保存设置'));
+  await waitFor(() => expect(env.records).toHaveLength(1));
+  expect(env.records[0]).toEqual({url:base+'/onebot?instance_id=other',payload:{set:{LING_ONEBOT_PROACTIVE:true},clear:[]}});
 });
 
 it('恢复 QQ 官方账号群聊时不修改全量群消息订阅', async () => {
@@ -169,6 +183,8 @@ it.each([
 
 it('非默认账号保存失败仍保留输入，明确带上实例且只提交单项', async () => {
   const {records} = mount('tools');
+  await screen.findByLabelText('选择连接');
+  expect(screen.queryByTestId(input('PROACTIVE'))).toBeNull();
   const chooser = await screen.findByLabelText('选择连接') as HTMLSelectElement;
   fireEvent.change(chooser,{target:{value:chooser.options[1]!.value}});
   const field = await screen.findByTestId(input('FORWARD_MAX_NODES')) as HTMLInputElement;

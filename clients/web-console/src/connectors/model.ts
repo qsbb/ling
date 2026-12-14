@@ -123,13 +123,13 @@ export function describeConnectorStatus(status: string, reason?: string): Connec
 }
 
 /** 默认渠道能力由接入器提供，旧版接口仍会随配置返回此字段。 */
-export function isGroupCapability(field: ConnectorField): boolean {
+export function isInheritedCapability(field: ConnectorField): boolean {
   const key = connectorFieldKey(field);
-  return key === 'LING_ONEBOT_SUPPORTS_GROUP' || key === 'LING_QQBOT_SUPPORTS_GROUP';
+  return key === 'LING_ONEBOT_SUPPORTS_GROUP' || key === 'LING_QQBOT_SUPPORTS_GROUP' || key === 'LING_ONEBOT_PROACTIVE';
 }
 
-export function hasGroupRestriction(field: ConnectorField): boolean {
-  return isGroupCapability(field) && field.kind === 'switch' &&
+export function hasCapabilityRestriction(field: ConnectorField): boolean {
+  return isInheritedCapability(field) && field.kind === 'switch' &&
     (field.value === false || field.value === '0' || field.value === 'false');
 }
 
@@ -193,7 +193,7 @@ export function draftFromFields(fields: ConnectorField[]): Record<string, FieldD
   const draft: Record<string, FieldDraft> = {};
   for (const field of fields) {
     // 不把默认能力复制到草稿。即使服务端后来改为关闭，保存其他字段也不会顺带重新打开。
-    if (isGroupCapability(field)) continue;
+    if (isInheritedCapability(field)) continue;
     const key = field.key || field.name;
     switch (field.kind) {
       case 'secret':
@@ -241,8 +241,8 @@ export function buildConnectorChange(
   for (const field of fields) {
     const key = field.key || field.name;
     const current = draft[key];
-    if (isGroupCapability(field)) {
-      if (hasGroupRestriction(field) && field.editable && current?.kind === 'switch' && current.value) {
+    if (isInheritedCapability(field)) {
+      if (hasCapabilityRestriction(field) && field.editable && current?.kind === 'switch' && current.value) {
         change.set[key] = true;
         dirty = true;
       }

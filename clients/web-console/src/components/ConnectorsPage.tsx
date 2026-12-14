@@ -37,10 +37,10 @@ import {
   fieldsForKeys,
   formatAsOf,
   formsOf,
-  hasGroupRestriction,
+  hasCapabilityRestriction,
   inactiveFieldNote,
   isFieldSet,
-  isGroupCapability,
+  isInheritedCapability,
   listValueOf,
   platformBadge,
   sourceLabel,
@@ -883,7 +883,7 @@ function ConnectorFields({ connector, instanceId, form, change, renderField }: {
   renderField: (field: ConnectorField, extras?: FieldRowExtras) => ReactNode;
 }) {
   // 兼容仍在接入表单返回群聊能力的旧服务。
-  const protocolFields = connector.fields.filter(field => !isGroupCapability(field));
+  const protocolFields = connector.fields.filter(field => !isInheritedCapability(field));
   const has = (key: string) => protocolFields.some((field) => connectorFieldKey(field) === key && isFieldSet(field));
   const hasReverse = has('LING_ONEBOT_WS_PORT');
   const reason = connector.status_reason;
@@ -1339,13 +1339,16 @@ function ConnectionFields({ connector, instanceId, form, area }: {
   const editable = connector.editable && !form.saving;
   const renderField = (field: ConnectorField) => {
     const key = connectorFieldKey(field);
-    if (hasGroupRestriction(field)) {
+    if (hasCapabilityRestriction(field)) {
       const restoring = change.set[key] === true;
+      const proactive = key === 'LING_ONEBOT_PROACTIVE';
       return <li key={key} className="ch-note">
-        <div>{restoring ? '保存后恢复群聊支持。接收和发言权限保持原样。' : '旧配置限制了此账号的群聊功能。'}</div>
+        <div>{proactive
+          ? (restoring ? '保存后沿用主动联系与免打扰设置。' : '旧配置限制了此账号的主动联系。')
+          : (restoring ? '保存后恢复群聊支持。接收和发言权限保持原样。' : '旧配置限制了此账号的群聊功能。')}</div>
         {connector.editable && field.editable && !restoring &&
           <button className="ch-plain" type="button" disabled={!editable || form.saveDisabled}
-            onClick={() => form.onEdit(key, { kind: 'switch', value: true })}>恢复群聊支持</button>}
+            onClick={() => form.onEdit(key, { kind: 'switch', value: true })}>{proactive ? '恢复主动联系能力' : '恢复群聊支持'}</button>}
       </li>;
     }
     return <FieldRow key={key} field={field} draft={form.draft[key]} cleared={form.clearKeys.includes(key)}
@@ -1884,9 +1887,9 @@ export function ConnectorsPage({ onBack, embedded = false, area = 'connections' 
       renderFields={(connector, instanceId) => {
         const fields = connector.fields.filter((field) => {
           const key = connectorFieldKey(field);
-          if (isGroupCapability(field)) return area === 'access' && hasGroupRestriction(field);
+          if (isInheritedCapability(field)) return area === 'access' && hasCapabilityRestriction(field);
           if (key === 'LING_QQBOT_ACCEPT_FULL_GROUP') return area === 'access';
-          if (['LING_QQBOT_OWN_GROUP_RECALL', 'LING_QQBOT_PROACTIVE', 'LING_ONEBOT_PROACTIVE'].includes(key)) return area === 'tools';
+          if (key === 'LING_QQBOT_PROACTIVE' || key === 'LING_QQBOT_OWN_GROUP_RECALL') return area === 'access';
           if (area === 'connections') return !ONEBOT_FEATURE_KEYS.includes(key);
           if (area === 'access') return key === 'LING_ONEBOT_POKE_BYSTANDER_ENABLED';
           if (area === 'stickers') return (ONEBOT_STICKER_COLLECT_KEYS as readonly string[]).includes(key);
