@@ -119,7 +119,7 @@ async def activity(auth: OwnerAuth, session: DbSession, settings: SettingsDep, c
     for row in operations:
         op = row.Operation
         mcp_turns.add(op.payload["turn"])
-        state = mcp_tools.status(op)
+        state = await mcp_tools.visible_status(session, settings, op)
         events.append({"id": op.id, "scope": _scope(row), "at": op.created_at,
                        "steps": [{"tool": "mcp", "status": state}],
                        "review": state == mcp_tools.WAIT and op.subject_id == auth.user.subject_id})

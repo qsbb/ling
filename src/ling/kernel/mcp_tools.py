@@ -76,12 +76,21 @@ def _schema(schema: dict) -> dict:
     return result
 
 
-def _from_message(value, text: str) -> bool:
+def _from_message(value: Any, text: str, schema: Any) -> bool:
     """A plugin may receive selected parameters from this message, never inferred history."""
+    rule = schema if isinstance(schema, dict) else {}
     if isinstance(value, dict):
-        return all(_from_message(v, text) for v in value.values())
+        # Schema field names are fixed. A dynamic key (e.g. a tag) is itself user data.
+        fields = rule.get("properties", {})
+        return all(
+            (key in fields or key in text)
+            and _from_message(item, text, fields.get(key, rule.get("additionalProperties")))
+            for key, item in value.items()
+        )
     if isinstance(value, list):
-        return all(_from_message(v, text) for v in value)
+        prefix = rule.get("prefixItems", [])
+        return all(_from_message(item, text, prefix[i] if i < len(prefix) else rule.get("items"))
+                   for i, item in enumerate(value))
     if isinstance(value, bool) or value is None:
         return True
     return str(value) in text
@@ -173,15 +182,19 @@ def project(settings: Settings, window: Window, turn_id: str, text: str,
 
 
 async def _propose(settings: Settings, p: dict, subject: str, args: dict, text: str) -> str:
-    if len(json.dumps(args)) > 4096 or not _from_message(args, text):
+    if len(json.dumps(args)) > 4096:
         return _reply("denied", "参数只能取自当前消息")
     op_id = "mcp_" + _digest([settings.actor_id, p["source"], p["turn"], p["server"], p["name"]])[:48]
     try:
         async with session_scope() as db:
             _, grant, _ = await _check(db, settings, p, subject)
             decision = check_tool_execution_policy(grant, channel=p["channel"], confirmed=False)
-            if grant.input_schema is not None and not Draft202012Validator(_schema(grant.input_schema)).is_valid(args):
-                return _reply("denied", "工具参数无效")
+            if grant.input_schema is not None:
+                schema = _schema(grant.input_schema)
+                if not Draft202012Validator(schema).is_valid(args):
+                    return _reply("denied", "工具参数无效")
+                if not _from_message(args, text, schema):
+                    return _reply("denied", "参数只能取自当前消息")
             if not decision.allowed:
                 if decision.decision not in {"needs_confirmation", "requires_web_confirmation"}:
                     return _reply("denied")
@@ -222,6 +235,12 @@ async def _dispatch(settings, op_id, p, subject, args, *, confirmed: bool) -> st
                 raise Unavailable()
             async with session_scope() as db:
                 _, current, live_headers = await _check(db, settings, p, subject, review=confirmed)
+                # Also covers old grants without a saved schema and confirmations after a delay.
+                inputs = await db.scalars(select(Message.text).where(
+                    Message.turn_id == p["turn"], Message.window_id == p["source"], Message.role == "user",
+                ))
+                if not any(_from_message(args, original, schema) for original in inputs):
+                    raise Unavailable()
                 if live_headers != headers or not check_tool_execution_policy(
                     current, channel=p["channel"], confirmed=confirmed,
                 ).allowed:
@@ -253,6 +272,18 @@ def status(op: Operation) -> str:
     if op.state == "dispatching" and op.updated_at + timedelta(seconds=30) <= utcnow():
         return "unknown"
     return op.state
+
+
+async def visible_status(db, settings: Settings, op: Operation) -> str:
+    state = status(op)
+    if state == WAIT:
+        if not op.subject_id:
+            return "expired"
+        try:
+            await _check(db, settings, op.payload, op.subject_id, review=True)
+        except (ValueError, OSError):
+            return "expired"
+    return state
 
 
 async def review(settings: Settings, op_id: str, subject: str, *, decision: str = "", digest: str = "") -> dict:

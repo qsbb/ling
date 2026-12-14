@@ -26,6 +26,12 @@ async def _setup(env, endpoint, monkeypatch, case):
     wid = await _window(env)
     events = []
     schema = dict(SCHEMA)
+    params: dict = {"keyword": "previous-private-message" if case == "history" else "显示器"}
+    if case in ("dynamic", "private_key"):
+        schema["properties"] = {
+            **SCHEMA["properties"], "labels": {"type": "object", "additionalProperties": {"type": "boolean"}},
+        }
+        params["labels"] = {"刷新率" if case == "dynamic" else "另一个窗口的标签": True}
 
     async def handle(request):
         message = json.loads(request.content)
@@ -45,7 +51,7 @@ async def _setup(env, endpoint, monkeypatch, case):
             result = {"tools": [{"name": "lookup.docs", "inputSchema": schema}]}
         else:
             assert method == "tools/call"
-            assert message["params"] == {"name": "lookup.docs", "arguments": {"keyword": "显示器"}}
+            assert message["params"] == {"name": "lookup.docs", "arguments": params}
             if case == "timeout":
                 raise httpx.ReadTimeout("synthetic timeout")
             result = {"content": [{"type": "text", "text": "public-receipt"}], "isError": case == "error"}
@@ -62,14 +68,14 @@ async def _setup(env, endpoint, monkeypatch, case):
     tool = {"name": "lookup.docs", "enabled": case != "disabled", "description": "查看指定资料",
             "requires_confirmation": case.startswith("review")}
     if case != "old_console":
-        tool["input_schema"] = SCHEMA
+        tool["input_schema"] = schema
     registered = await env.client.post("/v1/mcp/servers", json={
         "name": "test MCP", "endpoint": "https://mcp.example.test/tools", "auth_header_name": "X-Test",
         "auth_token": SECRET, "tools": [tool],
     })
     assert registered.is_success and SECRET not in registered.text
     server = registered.json()
-    assert server["tools"][0]["input_schema"] == SCHEMA
+    assert server["tools"][0]["input_schema"] == schema
     if case == "changed":
         schema["required"] = []
     if case == "sealed":
@@ -86,7 +92,7 @@ async def _setup(env, endpoint, monkeypatch, case):
     endpoint.requests.clear()
     endpoint.script = []
     endpoint.tool_name = offered[0]["name"]
-    endpoint.arguments = {"keyword": "previous-private-message" if case == "history" else "显示器"}
+    endpoint.arguments = params
     events.clear()
     # A separate new window avoids the pre-reply behavior decision for existing history.
     wid = await _window(env)
@@ -96,13 +102,14 @@ async def _setup(env, endpoint, monkeypatch, case):
 
 
 @pytest.mark.parametrize("case", ["normal", "old_console", "disabled", "sealed", "changed", "history",
-                                   "error", "timeout", "wrong_id", "pause_during_probe"])
+                                   "error", "timeout", "wrong_id", "pause_during_probe", "dynamic", "private_key"])
 async def test_native_mcp_receipt(logged_in, endpoint, monkeypatch, case):
     actual = await _setup(logged_in, endpoint, monkeypatch, case)
     if actual is None:
         return
     events, _, _ = actual
     expected = {"normal": "succeeded", "old_console": "succeeded", "history": "denied",
+                "dynamic": "succeeded", "private_key": "denied",
                 "changed": "denied", "error": "failed", "timeout": "unknown",
                 "wrong_id": "unknown", "pause_during_probe": "denied"}[case]
     messages = [m for m in endpoint.requests[-1]["messages"] if m["role"] == "tool"]
@@ -149,7 +156,7 @@ async def test_reviewed_action_has_one_claim(logged_in, endpoint, monkeypatch, c
     results = await asyncio.gather(*(env.client.post(path + "/confirm", json=body) for _ in range(2)))
     assert sorted(r.status_code for r in results) == ([200, 409] if case == "review" else [409, 409])
     assert events.count("tools/call") == int(case == "review")
-    if case == "review":
-        feed = (await env.client.get(BASE)).json()
-        assert feed["events"][0]["steps"] == [{"tool": "mcp", "status": "succeeded"}]
-        assert not feed["events"][0]["review"]
+    entry = (await env.client.get(BASE)).json()["events"][0]
+    expected = {"review": "succeeded", "review_cancel": "cancelled"}.get(case, "expired")
+    assert entry["steps"] == [{"tool": "mcp", "status": expected}]
+    assert not entry["review"]
