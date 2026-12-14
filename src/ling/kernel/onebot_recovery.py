@@ -32,7 +32,7 @@ from ling.infra.models import (
 )
 from ling.kernel import onebot_group_pilot as gp
 from ling.kernel.access import check_access
-from ling.kernel.onebot_intake import admits, enabled_instances
+from ling.kernel.onebot_intake import admits, agreement, enabled_instances, peers
 from ling.kernel.visibility import group_id_from_window_ref
 from ling.settings.connector_overrides import current_access_snapshot
 
@@ -320,7 +320,15 @@ async def receive(app: Any, connector: Any, instance_id: str, payload: dict,
                     or not await _active_owner(db, bound.owner_subject_id)
                     or getattr(connector, "_ling_runtime_active", True) is False):
                 return _result("rejected", reason="receiver_not_bound")
+            if bound.intake_enabled and bound.intake_since and not agreement(
+                await peers(db, bound.actor_id), settings, bound,
+            ).ready:
+                # A heartbeat can expire between API polls. End this interval even
+                # if the worker returns before the next poll, so a retry stays old.
+                bound.intake_since = None
             if not admits(app, bound):
+                bound.paused_count += 1
+                bound.paused_at = utcnow()
                 return _result("rejected", reason="bound_group_intake_paused")
             if sender is not None and not await _observable(db, settings, sender, group):
                 return _result("rejected", reason="access_denied")

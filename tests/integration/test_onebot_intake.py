@@ -5,11 +5,18 @@ from dataclasses import replace
 
 import httpx
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 
 from ling.infra.db import session_scope
-from ling.infra.models import Message, OneBotRecoveryInput, OneBotRecoveryReceiver, Turn, utcnow
-from ling.kernel.onebot_intake import synchronize, worker_cutover
+from ling.infra.models import (
+    Message,
+    OneBotIntakeNode,
+    OneBotRecoveryInput,
+    OneBotRecoveryReceiver,
+    Turn,
+    utcnow,
+)
+from ling.kernel.onebot_intake import LEASE, synchronize, worker_cutover
 from tests.integration.test_onebot_recovery import (
     STATUS,
     Probe,
@@ -129,3 +136,37 @@ async def test_mismatch_offline_or_locked_never_expand_access(logged_in):
         env.app.state.settings = settings
         await _both(env)
         assert (await _state(env))["intake"]["state"] == "waiting"
+
+
+async def test_worker_loss_before_api_poll_fences_signed_archive_and_replay(logged_in):
+    env = logged_in
+    async with httpx.AsyncClient(transport=httpx.MockTransport(Probe().handler)) as adapter:
+        _connector(env, adapter)
+        assert await _bind(env, 0) == 1
+        settings = env.app.state.settings = replace(env.app.state.settings, onebot_recovery_instances=frozenset())
+        await _both(env)
+        assert (await _change(env)).status_code == 200
+        await _both(env)
+        first = int(utcnow().timestamp())
+        await asyncio.sleep(max(0, first + 1 - utcnow().timestamp()))
+        assert (await _send(env.client, _message(8, "before") | {"time": first + 1})).json()["accepted"]
+        async with session_scope() as db:
+            await db.execute(update(OneBotIntakeNode).where(
+                OneBotIntakeNode.actor_id == settings.actor_id, OneBotIntakeNode.role == "worker",
+            ).values(seen_at=utcnow() - LEASE * 2))
+        # No API synchronize call here. The process cache still allows this instance.
+        state = await _state(env)
+        stale = _message(9, "during outage") | {"time": int(utcnow().timestamp())}
+        response = (await _send(env.client, stale)).json()
+        assert (state["intake"]["issue"], state["enabled"], response["accepted"]) == (
+            "service_unavailable", False, False,
+        )
+        assert len((await _state(env))["events"]) == 1
+        await synchronize(settings, "worker")
+        assert not (await _send(env.client, stale)).json()["accepted"]
+        await _both(env)
+        assert (await _send(env.client, stale)).json()["reason"] == "before_intake"
+        second = int(utcnow().timestamp())
+        await asyncio.sleep(max(0, second + 1 - utcnow().timestamp()))
+        assert (await _send(env.client, _message(10, "after") | {"time": second + 1})).json()["accepted"]
+        assert len((await _state(env))["events"]) == 2

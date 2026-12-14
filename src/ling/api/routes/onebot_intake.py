@@ -44,7 +44,7 @@ async def intake_status(app: Any, db: DbSession, row: Receiver, ws: dict | None)
     sync = agreement(await peers(db, row.actor_id), settings, row)
     managed = row.intake_enabled is not None
     requested = row.intake_enabled if managed else row.instance_id in settings.onebot_recovery_instances
-    enabled = admits(app, row)
+    enabled = admits(app, row) and (not managed or sync.ready) and sync.issue != "locked"
     live = row.intake_live if managed else True
     verified = bool(ws and ws["normal_group_verified"])
     query = (
@@ -62,12 +62,12 @@ async def intake_status(app: Any, db: DbSession, row: Receiver, ws: dict | None)
         query = query.where(OneBotRecoveryInput.received_at >= row.intake_since)
     if ws and ws.get("connected_at"):
         query = query.where(OneBotRecoveryInput.received_at >= datetime.fromisoformat(ws["connected_at"]))
-    event = (await db.execute(query)).first() if enabled and (not managed or sync.ready) else None
+    event = (await db.execute(query)).first() if enabled else None
     if sync.issue == "locked":
         state = "locked"
     elif not requested:
         state = "paused"
-    elif managed and (not sync.ready or not enabled):
+    elif managed and not enabled:
         state = "syncing"
     elif ws is not None and not ws["current_binding"]["clients"]:
         state = "reconnect"
@@ -78,7 +78,7 @@ async def intake_status(app: Any, db: DbSession, row: Receiver, ws: dict | None)
     else:
         state = "received" if event.status == "ordinary_claimed" else "archived"
     return {
-        "requested": requested, "managed": managed, "revision": row.intake_revision,
+        "requested": requested, "managed": managed, "revision": row.intake_revision, "enabled": enabled,
         "state": state, "api_applied": sync.api, "worker_applied": sync.worker,
         "issue": sync.issue, "can_change": sync.ready,
         "live": live and (managed or verified), "verified": verified,

@@ -89,7 +89,8 @@ def agreement(nodes: list[Node], settings: Settings, row: Receiver) -> Sync:
 def socket_server(app: Any, instance: str) -> Any:
     state = app.state
     runtime = getattr(state, "connector_runtime", None)
-    server = runtime.components("onebot", instance).get("onebot_ws_server") if runtime else None
+    components = getattr(runtime, "components", None)
+    server = components("onebot", instance).get("onebot_ws_server") if callable(components) else None
     if server is None and instance == "default":
         server = getattr(state, "onebot_ws_server", None)
     return server

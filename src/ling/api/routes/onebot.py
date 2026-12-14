@@ -29,7 +29,7 @@ from ling.infra.models import (
     OneBotRecoveryReceiver,
     OneBotRecoveryRoute,
 )
-from ling.kernel.onebot_intake import admits, enabled_instances
+from ling.kernel.onebot_intake import enabled_instances
 
 logger = logging.getLogger("ling.api.onebot")
 
@@ -156,7 +156,7 @@ async def recovery_status(instance_id: str, request: Request, auth: OwnerAuth,
 
     reverse_ws = reverse_status(request.app, instance_id, binding)
     intake = await intake_status(request.app, session, binding, reverse_ws) if binding else None
-    enabled = (admits(request.app, binding) if binding else instance_id in enabled_instances(request.app))
+    enabled = intake["enabled"] if intake else instance_id in enabled_instances(request.app)
     live = bool(enabled and binding and (binding.intake_enabled is None or binding.intake_live))
     mode = group_mode(enabled=enabled, bound=binding is not None)
     return {
