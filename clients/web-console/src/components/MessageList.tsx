@@ -1636,6 +1636,11 @@ export function MessageList({
                           但整体降权 + 一个「已撤回」徽标。**不能**把正文换成"已撤回"三个字
                           ——那就等于替用户决定了"内容不重要"，而撤回恰恰是因为内容重要。
                         */}
+                        {!message.recalledAt && (message.recallState === 'partial' || message.recallState === 'uncertain') && (
+                          <span className="message__recalled">
+                            {message.recallState === 'partial' ? '已撤回部分消息' : '撤回结果未确认'}
+                          </span>
+                        )}
                         {message.recalledAt ? (
                           <span className="message__recalled" data-testid="message-recalled">
                             {message.recalledByActor ? '她撤回了这条' : '对方撤回了一条消息'}

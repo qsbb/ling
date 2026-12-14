@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.capabilities.action_codes import issue_code
+from ling.capabilities.chunking import plan_parts
 from ling.capabilities.delivery import DeliveryService
 from ling.contracts.v1 import Origin, OutboundRecallState
 from ling.domains.conversation.recall import (
@@ -30,7 +31,7 @@ from ling.infra.platform_window import platform_window_identity, split_window_re
 from ling.kernel.behavior import request_behavior
 from ling.kernel.visibility import is_group_visibility
 from ling.models.router import ModelRouter, StreamOutcome
-from ling.ports.channel import ChannelConnector
+from ling.ports.channel import ChannelConnector, delivery_text_digest
 from ling.ports.config import EffectiveConfig
 
 logger = logging.getLogger(__name__)
@@ -40,6 +41,7 @@ candidates 是当前会话中你能撤回的发言，r1 最新。current 和发�
 reply_to 若提供，表示当前消息引用的候选短号。outside_candidates 表示引用不在候选内，不能用别的发言代替。
 只返回一个 JSON 对象。继续对话用 {"action":"continue"}。
 决定撤回用 {"action":"recall","code":"本次的 code","target":"选中的短号"}，替换两个值。
+若 candidates 中某个短号另有 parts 数组，该发言分多条发出，必须另填 part 字段，按发送顺序从 1 起选一段，或用 "all" 明确撤回整组。
 这会直接尝试撤回该条发言，本轮不再发言。无法明确选定时继续对话。"""
 
 
@@ -50,6 +52,9 @@ class SelfMessage:
     created_at: datetime
     platform: RecallTarget | None
     text: str = field(repr=False)
+    segments: tuple[RecallTarget, ...] = ()
+    parts: tuple[str, ...] = field(default=(), repr=False)
+    part: int | None = None  # None for a whole, explicitly selected reply.
 
 
 @dataclass(frozen=True)
@@ -72,12 +77,20 @@ class RecallOffer:
         )
 
     def resolve(self, decision: dict) -> SelfMessage | None:
-        if set(decision) != {"action", "code", "target"}:
+        if set(decision) - {"part"} != {"action", "code", "target"}:
             return None
         if decision["action"] != "recall" or decision["code"] != self.code:
             return None
         key = decision["target"]
-        return self.targets.get(key) if isinstance(key, str) else None
+        choice = self.targets.get(key) if isinstance(key, str) else None
+        if not choice or not choice.segments:
+            return None if "part" in decision else choice
+        part = decision.get("part")
+        if part == "all":
+            return choice
+        if type(part) is int and 1 <= part <= len(choice.segments):
+            return replace(choice, part=part)
+        return None
 
 
 async def choose_recall(
@@ -96,10 +109,14 @@ async def choose_recall(
         return text
 
     candidates = {key: visible(text) for key, text in offer.previews.items()}
-    observation = {
+    observation: dict[str, object] = {
         "persona": visible(persona), "audience": "group" if group else "private",
         "current": visible(current), "candidates": candidates, "code": offer.code,
     }
+    splits = {key: [visible(part) for part in msg.parts] for key, msg in offer.targets.items()
+              if msg.segments and offer.previews[key] == msg.text}
+    if splits:
+        observation["parts"] = splits
     if offer.reply_to is not None:
         observation["reply_to"] = offer.reply_to
     try:
@@ -111,6 +128,8 @@ async def choose_recall(
         logger.info("自主撤回选择不可用 type=%s", type(exc).__name__)
         return None
     choice = offer.resolve(decision)
+    if choice and choice.segments and decision.get("target") not in splits:
+        return None
     status = "recall" if choice else "continue" if decision == {"action": "continue"} else "invalid"
     logger.info("自主撤回选择 status=%s", status)
     return choice
@@ -146,8 +165,8 @@ def _available(window: Window, connector: ChannelConnector | None) -> bool:
 
 async def _platform_targets(
     session: AsyncSession, window: Window, connector: ChannelConnector, rows: Sequence[Message],
-) -> dict[str, RecallTarget]:
-    # 一条本地发言只能对应一个确定的平台目标。分段、重发或有歧义时不提供整条撤回。
+) -> dict[str, tuple[tuple[RecallTarget, ...], tuple[str, ...]]]:
+    # 仅接受序号完整、逐段回执唯一、无重发且能复原显示顺序的计划。
     plans = {f"plan_{row.turn_id}": row.id for row in rows}
     if len(plans) != len(rows):
         return {}
@@ -156,35 +175,55 @@ async def _platform_targets(
         .outerjoin(DeliveryReceiptRow, DeliveryReceiptRow.operation_id == Operation.id)
         .where(Operation.kind == "delivery", Operation.payload["reply_plan"].as_string().in_(plans))
     )
-    seen: set[str] = set()
-    targets: dict[str, RecallTarget] = {}
-    group = is_group_visibility(window.visibility)
+    targets: dict[str, tuple[tuple[RecallTarget, ...], tuple[str, ...]]] = {}
+    grouped: dict[str, list[tuple[Operation, DeliveryReceiptRow | None]]] = {}
     for op, receipt in records:
-        payload = op.payload
-        mid = plans[payload["reply_plan"]]
-        if mid in seen:
-            targets.pop(mid, None)
+        grouped.setdefault(plans[op.payload["reply_plan"]], []).append((op, receipt))
+    group = is_group_visibility(window.visibility)
+    for row in rows:
+        entries = grouped.get(row.id, [])
+        total = len(entries)
+        if not total or any(type(op.payload.get("part_ordinal")) is not int for op, _ in entries):
             continue
-        seen.add(mid)
-        if (
-            op.actor_id != window.actor_id or op.state != "succeeded"
-            or payload.get("parts_total") != 1 or payload.get("part_ordinal") != 1
-            or payload.get("channel") != window.channel or payload.get("instance") != connector.instance_id
-            or payload.get("window_ref") != window.platform_reference or payload.get("is_group") is not group
-            or receipt is None or receipt.channel != window.channel or receipt.state not in DELIVERABLE_STATES
-            or not (receipt.platform_message_id or "").strip()
-        ):
-            continue
-        if window.channel == "qqbot":
-            # 官方 QQ 只准撤回同一进程、同一账号向同一群发送的消息。
-            owns = getattr(connector, "can_recall_group_send", None)
-            if not callable(owns) or not owns(window.platform_reference, receipt.platform_message_id):
+        entries.sort(key=lambda item: item[0].payload["part_ordinal"])
+        parts: tuple[str, ...] = ()
+        if total > 1:
+            if window.channel != "onebot":
                 continue
-        targets[mid] = RecallTarget(
-            message_id=mid, window_id=window.id, window_ref=window.platform_reference,
-            is_group=group, platform_message_id=receipt.platform_message_id,
-            sent_at=receipt.observed_at, operation_id=op.id, receipt_id=receipt.id,
-        )
+            first = entries[0][0].payload
+            parts = tuple(plan_parts(
+                row.text, is_group=group, max_part_chars=connector.capabilities().max_text_length,
+                max_group_parts=first.get("group_max_parts") or total,
+                legacy_group_plan=group and not first.get("group_paragraphs"),
+            ))
+            if len(parts) != total:
+                continue
+        ordered: list[RecallTarget] = []
+        for index, (op, receipt) in enumerate(entries, 1):
+            payload = op.payload
+            if (
+                op.actor_id != window.actor_id or op.state != "succeeded"
+                or type(payload.get("parts_total")) is not int or payload["parts_total"] != total
+                or payload["part_ordinal"] != index
+                or (parts and delivery_text_digest(parts[index - 1]) != payload.get("text_digest"))
+                or payload.get("channel") != window.channel or payload.get("instance") != connector.instance_id
+                or payload.get("window_ref") != window.platform_reference or payload.get("is_group") is not group
+                or receipt is None or receipt.channel != window.channel or receipt.state not in DELIVERABLE_STATES
+                or not (receipt.platform_message_id or "").strip()
+                or receipt.platform_message_id != (receipt.platform_message_id or "").strip()
+            ):
+                break
+            if window.channel == "qqbot":
+                owns = getattr(connector, "can_recall_group_send", None)
+                if not callable(owns) or not owns(window.platform_reference, receipt.platform_message_id):
+                    break
+            ordered.append(RecallTarget(
+                message_id=row.id, window_id=window.id, window_ref=window.platform_reference,
+                is_group=group, platform_message_id=str(receipt.platform_message_id),
+                sent_at=receipt.observed_at, operation_id=op.id, receipt_id=receipt.id,
+            ))
+        if len({target.platform_message_id for target in ordered}) == total:
+            targets[row.id] = (tuple(ordered), parts)
     return targets
 
 
@@ -217,12 +256,13 @@ async def _eligible(
     now = datetime.now(UTC)
     choices = []
     for row in rows:
-        target = platform.get(row.id)
-        if connector is not None and target is None:
+        targets, parts = platform.get(row.id, ((), ()))
+        if connector is not None and not targets:
             continue
-        sent = target.sent_at if target else row.created_at
-        if row.turn_id and 0 <= (now - sent).total_seconds() <= RECALL_WINDOW_SECONDS:
-            choices.append(SelfMessage(row.id, row.turn_id, row.created_at, target, row.text))
+        times = [t.sent_at for t in targets] or [row.created_at]
+        if row.turn_id and all(0 <= (now - sent).total_seconds() <= RECALL_WINDOW_SECONDS for sent in times):
+            choices.append(SelfMessage(row.id, row.turn_id, row.created_at, targets[0] if targets else None,
+                                       row.text, targets if parts else (), parts))
     return choices[:3]
 
 
@@ -262,7 +302,10 @@ async def execute_recall(
     cancelled: Callable[[], bool],
 ) -> dict[str, str | None]:
     """先持久化尝试，再请求平台。中断时保留未知状态，后续轮次不能自动重发。"""
-    if choice not in offer.targets.values() or cancelled():
+    frozen = replace(choice, part=None)
+    if frozen not in offer.targets.values() or cancelled():
+        return rejected()
+    if choice.part is not None and (type(choice.part) is not int or not 1 <= choice.part <= len(choice.segments)):
         return rejected()
     target = choice.platform
     if (target is None) != (connector is None):
@@ -273,7 +316,7 @@ async def execute_recall(
             window = await session.get(Window, offer.window_id)
             if not window or not offer.matches(window):
                 return rejected()
-            if [choice] != await _eligible(session, window, [choice.message_id], connector, lock=True):
+            if [frozen] != await _eligible(session, window, [choice.message_id], connector, lock=True):
                 return rejected("这条发言已不符合撤回条件")
             row = await session.get(Message, choice.message_id)
             if row is None or await _source_withdrawn(session, offer) or cancelled():
@@ -292,6 +335,8 @@ async def execute_recall(
                 row.recall_state = "uncertain"
         if target is not None and connector is not None:
             claimed = True
+            if choice.segments:
+                return await _recall_parts(offer, choice, connector, cancelled, claimed_at)
             async with session_scope() as session:
                 row = await session.get(Message, choice.message_id, with_for_update=True)
                 if (row is None or row.recalled_at is not None or row.recall_state != "uncertain"
@@ -300,7 +345,7 @@ async def execute_recall(
                 window = await session.get(Window, offer.window_id)
                 if (not window or not offer.matches(window)
                         or not await DeliveryService(session).instance_available(connector)
-                        or [choice] != await _eligible(
+                        or [frozen] != await _eligible(
                             session, window, [choice.message_id], connector, claimed_at=claimed_at,
                         ) or await _source_withdrawn(session, offer) or cancelled()):
                     row.recall_attempted_at = row.recall_state = None
@@ -319,3 +364,55 @@ async def execute_recall(
         "recalled_at": outcome.recalled_at.isoformat() if outcome.recalled_at else None,
         "note": outcome.note if target is None else result_note(outcome.state.value),
     }
+
+
+async def _recall_parts(
+    offer: RecallOffer, choice: SelfMessage, connector: ChannelConnector,
+    cancelled: Callable[[], bool], claimed_at: datetime,
+) -> dict[str, str | None]:
+    """Persist each receipt before the next call. An interrupted claim cannot be replayed."""
+    frozen = replace(choice, part=None)
+    selected = (choice.segments[choice.part - 1],) if choice.part else choice.segments
+    successes = 0
+    attempted = 0
+    total = len(choice.segments)
+    for target in selected:
+        async with independent_session_scope() as db:
+            row = await db.get(Message, choice.message_id, with_for_update=True)
+            window = await db.get(Window, offer.window_id)
+            if (not row or not window or not offer.matches(window)
+                    or not await DeliveryService(db).instance_available(connector)
+                    or [frozen] != await _eligible(db, window, [choice.message_id], connector,
+                                                  claimed_at=claimed_at)
+                    or await _source_withdrawn(db, offer) or cancelled()):
+                break
+            operation = await db.get(Operation, target.operation_id, with_for_update=True)
+            if not operation or operation.payload.get("self_recall"):
+                break
+            outcome = await perform_recall(db, connector=connector, target=target, record_message=False)
+            successes += int(outcome.succeeded)
+            attempted += 1
+            operation.payload = {**operation.payload, "self_recall": {
+                "state": outcome.state.value,
+                "receipt_id": outcome.receipt.receipt_id if outcome.receipt else None,
+            }}
+            audit_recall(actor=offer.actor_id, window_id=offer.window_id, outcome=outcome, target=target)
+
+    async with independent_session_scope() as db:
+        row = await db.get(Message, choice.message_id, with_for_update=True)
+        if (not row or row.recall_attempted_at != claimed_at or row.recall_state != "uncertain"
+                or row.recalled_at is not None):
+            return rejected("消息状态已变化，请核对逐段回执")
+        if not attempted:
+            row.recall_attempted_at = row.recall_state = None
+            return rejected("撤回条件已改变")
+        if successes == total:
+            row.recalled_at = datetime.now(UTC)
+            row.recall_state = "recalled"
+        elif successes:
+            row.recall_state = "partial"
+        return {
+            "state": row.recall_state, "message_id": row.id,
+            "recalled_at": row.recalled_at.isoformat() if row.recalled_at else None,
+            "note": f"整条发言共 {total} 段，本次尝试 {attempted} 段，已确认撤回 {successes} 段。",
+        }

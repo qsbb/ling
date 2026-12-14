@@ -2741,6 +2741,8 @@ class ContextCompiler:
             # 自己上一条回复在说什么（和入站"已看过"那条同理）。
             if getattr(msg, "recalled_at", None) is not None:
                 content = f"{content}{SELF_RECALLED_NOTE}"
+            elif msg.role == "actor" and getattr(msg, "recall_state", None) == "partial":
+                content += "（这次分段发言只确认撤回了部分消息。）"
             elif msg.role == "actor" and getattr(msg, "recall_state", None) == "uncertain":
                 content += "（我尝试过撤回，结果还没有确认。）"
             elif msg.role == "actor" and getattr(msg, "recall_state", None):

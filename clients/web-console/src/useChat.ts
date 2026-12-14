@@ -218,6 +218,7 @@ export interface UiMessage {
   recalledAt: string | null;
   /** 是她自己撤回的（区别于"对方撤回"）。 */
   recalledByActor: boolean;
+  recallState?: string | null;
   /**
    * 服务端单调序号。历史分页的游标就是它——本地未落库的消息没有序号（`null`）。
    *
@@ -295,6 +296,7 @@ function buildServerMessage(message: ChatMessage): UiMessage {
     // 此时 `retracted_at` 不该覆盖它（那是"对方撤回"，语义不同）。
     recalledAt: optionalText(message.recalled_at) ?? optionalText(message.retracted_at),
     recalledByActor: Boolean(optionalText(message.recalled_at)),
+    recallState: optionalText(message.recall_state),
     sequence: typeof message.sequence === 'number' ? message.sequence : null,
     replyToMessageId: message.reply_to_message_id ?? null,
     replyPreview: message.reply_preview ?? null,

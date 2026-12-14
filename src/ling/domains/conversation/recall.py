@@ -351,6 +351,8 @@ def check_recallable_message(row: object) -> None:
     if getattr(row, "recalled_at", None) is not None:
         raise RecallRejected("already_recalled", refusal_note("already_recalled"))
 
+    if getattr(row, "recall_state", None) == "partial":
+        raise RecallRejected("already_recalled", "已部分撤回，请核对各段的回执。")
     role = str(getattr(row, "role", ""))
     if role != "actor":
         raise RecallRejected("not_actor_message", refusal_note("not_actor_message"), status_code=403, http_code=ErrorCode.forbidden)
@@ -396,6 +398,7 @@ async def perform_recall(
     connector: ChannelConnector,
     target: RecallTarget,
     now: datetime | None = None,
+    record_message: bool = True,
 ) -> RecallOutcome:
     """锁定待撤消息，核验平台回执后记录结果。调用方负责授权和提交事务。
 
@@ -464,7 +467,24 @@ async def perform_recall(
         logger.warning("撤回未取得可靠回执：%s", type(exc).__name__)
 
     state = receipt.state if receipt is not None else OutboundRecallState.uncertain
+    if not record_message:
+        # The split-reply coordinator records this receipt on the delivery operation.
+        return RecallOutcome(target.message_id, state, result_note(state.value), receipt,
+                             moment if state is OutboundRecallState.recalled else None)
     if state is OutboundRecallState.recalled:
+        from ling.infra.models import Operation
+
+        operation = await session.get(Operation, target.operation_id)
+        if operation and (operation.payload or {}).get("parts_total", 1) != 1:
+            # The legacy management action targets the last segment only.
+            operation.payload = {**operation.payload, "self_recall": {
+                "state": state.value, "receipt_id": receipt.receipt_id if receipt else None,
+            }}
+            row.recall_attempted_at = moment
+            row.recall_state = "partial"
+            await session.flush()
+            return RecallOutcome(target.message_id, OutboundRecallState.uncertain,
+                                 "已撤回最后一段，整条发言仍有其他段。", receipt)
         row.recalled_at = moment
     elif state is OutboundRecallState.uncertain:
         row.recall_attempted_at = moment

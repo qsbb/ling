@@ -442,3 +442,49 @@ async def test_group_recall_rechecks_delivery_after_generation(logged_in, dialog
     async with session_scope() as session:
         actor = (await session.scalars(select(Message).where(Message.role == "actor"))).one()
         assert actor.recall_attempted_at is None and actor.recalled_at is None
+
+
+@pytest.mark.parametrize("mode", ["all", "second", "lost", "ambiguous", "missing_part"])
+async def test_split_reply_recall_checks_each_platform_receipt(logged_in, dialogue, mode):
+    sent_ids, deleted = [], []
+
+    class Peer(_FakeOneBot):
+        async def handler(self, request):
+            if request.url.path.endswith("/delete_msg"):
+                deleted.append(str(json.loads(request.content)["message_id"]))
+                if mode == "lost" and len(deleted) == 2:
+                    raise httpx.ReadTimeout("模拟丢失", request=request)
+                return await super().handler(request)
+            if request.url.path.endswith(("/send_private_msg", "/send_msg")):
+                mid = 9001 if mode == "ambiguous" else 9001 + len(sent_ids)
+                sent_ids.append(str(mid))
+                return httpx.Response(200, json={"status": "ok", "retcode": 0, "data": {"message_id": mid}})
+            return await super().handler(request)
+
+    connector = _install(logged_in, Peer())
+    logged_in.app.state.connector_runtime._publish("onebot", "default", {"onebot_connector": connector})
+    await _bind(logged_in)
+    dialogue.replies.extend(["第一条。\n\n第二条。\n\n第三条。", "我再看看。"])
+    await _post(logged_in, _message_body(message_id=2001, text=QUESTION))
+    assert len(sent_ids) == 3
+    if mode != "ambiguous":
+        decision = RECALL if mode == "missing_part" else (
+            RECALL[:-1] + (',"part":2}' if mode == "second" else ',"part":"all"}'))
+        dialogue.decisions.append((decision, "stop"))
+    event = _message_body(message_id=2002, text="可以撤回吗？")
+    await _post(logged_in, event)
+    await _post(logged_in, event)
+    if mode in {"ambiguous", "missing_part"}:
+        assert not deleted
+        assert bool(dialogue.behavior_inputs) == (mode == "missing_part")
+        return
+    assert dialogue.behavior_inputs[0]["parts"]["r1"] == ["第一条。", "第二条。", "第三条。"]
+    assert deleted == (["9002"] if mode == "second" else ["9001", "9002", "9003"])
+    async with session_scope() as db:
+        row = (await db.scalars(select(Message).where(Message.role == "actor"))).one()
+        assert (row.recalled_at is not None) == (mode == "all")
+        assert row.recall_state == ("recalled" if mode == "all" else "partial")
+        operations = (await db.scalars(select(Operation).where(Operation.kind == "delivery"))).all()
+        states = {o.payload["part_ordinal"]: o.payload.get("self_recall", {}).get("state") for o in operations}
+        assert states[2] == ("uncertain" if mode == "lost" else "recalled")
+        assert states[1] == states[3] == (None if mode == "second" else "recalled")
