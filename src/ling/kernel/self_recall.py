@@ -375,6 +375,7 @@ async def _recall_parts(
     selected = (choice.segments[choice.part - 1],) if choice.part else choice.segments
     successes = 0
     attempted = 0
+    states: set[str] = set()
     total = len(choice.segments)
     for target in selected:
         async with independent_session_scope() as db:
@@ -390,6 +391,7 @@ async def _recall_parts(
             if not operation or operation.payload.get("self_recall"):
                 break
             outcome = await perform_recall(db, connector=connector, target=target, record_message=False)
+            states.add(outcome.state.value)
             successes += int(outcome.succeeded)
             attempted += 1
             operation.payload = {**operation.payload, "self_recall": {
@@ -411,8 +413,16 @@ async def _recall_parts(
             row.recall_state = "recalled"
         elif successes:
             row.recall_state = "partial"
+        elif attempted == len(selected) and len(states) == 1:
+            row.recall_state = next(iter(states))
+        detail = {
+            "expired": "平台拒绝撤回，可能已超时或缺少权限。",
+            "unsupported": "平台不支持撤回。",
+            "not_found": "平台没有找到目标消息。",
+            "uncertain": "未能确认完整结果。",
+        }.get(row.recall_state, "")
         return {
             "state": row.recall_state, "message_id": row.id,
             "recalled_at": row.recalled_at.isoformat() if row.recalled_at else None,
-            "note": f"整条发言共 {total} 段，本次尝试 {attempted} 段，已确认撤回 {successes} 段。",
+            "note": f"整条发言共 {total} 段，本次尝试 {attempted} 段，已确认撤回 {successes} 段。{detail}",
         }

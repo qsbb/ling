@@ -341,7 +341,7 @@ describe('MessageList 与 QuoteBlock IM 升级', () => {
         key: 'm3',
         messageId: 'm3',
         role: 'actor',
-        text: quotedText,
+        text: quotedText, recallState: 'expired',
         createdAt: '2026-12-06T10:09:00Z',
         sequence: 3,
       }),
@@ -384,6 +384,8 @@ describe('MessageList 与 QuoteBlock IM 升级', () => {
     const m3Node = container.querySelector('[data-message-id="m3"]');
     expect(m2Node?.className).toContain('message--grouped');
     expect(m3Node?.className ?? '').not.toContain('message--grouped');
+    expect(m3Node?.textContent).toContain('平台拒绝撤回');
+    expect(m3Node?.textContent).not.toContain('撤回结果未确认');
 
     // 引用块渲染正常且不泄漏原始标记，点击可跳转
     expect(document.body.textContent).not.toContain('[quote:m1');

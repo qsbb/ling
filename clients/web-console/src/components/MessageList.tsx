@@ -162,6 +162,11 @@ export interface MessageListProps {
 export const QUICK_REACTION_EMOJIS = ['👍', '❤️', '😂', '😮', '🙏'] as const;
 
 const TIME_DIVIDER_GAP_MS = 5 * 60 * 1000;
+const RECALL_STATUS: Record<string, string> = {
+  partial: '已撤回部分消息', uncertain: '撤回结果未确认',
+  expired: '平台拒绝撤回，可能已超时或缺少权限', unsupported: '平台不支持撤回',
+  not_found: '撤回时平台未找到消息',
+};
 
 /**
  * 判断两条消息之间是否需要插入居中时间分割线：
@@ -1643,9 +1648,9 @@ export function MessageList({
                           但整体降权 + 一个「已撤回」徽标。**不能**把正文换成"已撤回"三个字
                           ——那就等于替用户决定了"内容不重要"，而撤回恰恰是因为内容重要。
                         */}
-                        {!message.recalledAt && (message.recallState === 'partial' || message.recallState === 'uncertain') && (
+                        {!message.recalledAt && message.recallState && RECALL_STATUS[message.recallState] && (
                           <span className="message__recalled">
-                            {message.recallState === 'partial' ? '已撤回部分消息' : '撤回结果未确认'}
+                            {RECALL_STATUS[message.recallState]}
                           </span>
                         )}
                         {message.recalledAt ? (

@@ -444,7 +444,7 @@ async def test_group_recall_rechecks_delivery_after_generation(logged_in, dialog
         assert actor.recall_attempted_at is None and actor.recalled_at is None
 
 
-@pytest.mark.parametrize("mode", ["all", "second", "lost", "ambiguous", "missing_part"])
+@pytest.mark.parametrize("mode", ["all", "second", "lost", "expired", "ambiguous", "missing_part"])
 async def test_split_reply_recall_checks_each_platform_receipt(logged_in, dialogue, mode):
     sent_ids, deleted = [], []
 
@@ -452,6 +452,8 @@ async def test_split_reply_recall_checks_each_platform_receipt(logged_in, dialog
         async def handler(self, request):
             if request.url.path.endswith("/delete_msg"):
                 deleted.append(str(json.loads(request.content)["message_id"]))
+                if mode == "expired":
+                    return httpx.Response(200, json={"status": "failed", "retcode": 100, "wording": "超过撤回时间"})
                 if mode == "lost" and len(deleted) == 2:
                     raise httpx.ReadTimeout("模拟丢失", request=request)
                 return await super().handler(request)
@@ -483,8 +485,11 @@ async def test_split_reply_recall_checks_each_platform_receipt(logged_in, dialog
     async with session_scope() as db:
         row = (await db.scalars(select(Message).where(Message.role == "actor"))).one()
         assert (row.recalled_at is not None) == (mode == "all")
-        assert row.recall_state == ("recalled" if mode == "all" else "partial")
+        assert row.recall_state == {"all": "recalled", "expired": "expired"}.get(mode, "partial")
         operations = (await db.scalars(select(Operation).where(Operation.kind == "delivery"))).all()
         states = {o.payload["part_ordinal"]: o.payload.get("self_recall", {}).get("state") for o in operations}
+        if mode == "expired":
+            assert states == {1: "expired", 2: "expired", 3: "expired"}
+            return
         assert states[2] == ("uncertain" if mode == "lost" else "recalled")
         assert states[1] == states[3] == (None if mode == "second" else "recalled")
