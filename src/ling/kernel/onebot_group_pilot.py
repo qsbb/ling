@@ -85,7 +85,14 @@ async def current_worker_source(db: Any, window: Window, message_id: str | None)
     from ling.kernel.visibility import group_id_from_window_ref
 
     instance = window.origin_instance_id
-    if window.channel != "onebot" or instance is None:
+    if window.channel != "onebot":
+        return True
+    from ling.config import get_settings
+
+    settings = get_settings()
+    if settings.onebot_intake_locked and (instance is None or instance in settings.onebot_intake_locked):
+        return False
+    if instance is None:
         return True  # Existing unbound connectors retain their ordinary behavior.
     bound = await db.get(OneBotRecoveryReceiver, (window.actor_id, instance), populate_existing=True)
     if bound is None:
@@ -96,15 +103,11 @@ async def current_worker_source(db: Any, window: Window, message_id: str | None)
         return False
     if not message_id or window.archived:
         return False
-    from ling.config import get_settings
     from ling.domains.attention.focused import FOCUSED_ACCOUNT_KEY
     from ling.infra.models import IdempotencyKey
     from ling.kernel.access import check_access
     from ling.settings.connector_overrides import current_access_snapshot
 
-    settings = get_settings()
-    if instance in settings.onebot_intake_locked:
-        return False
     since = await worker_cutover(db, bound, settings)
     if since is None:
         return False

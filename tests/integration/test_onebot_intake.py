@@ -196,3 +196,40 @@ async def test_background_archive_picks_up_a_receiver_enabled_after_startup(logg
             message = (await db.scalars(select(Message))).one()
             assert message.recovery_record_only and message.text == "new after resume"
             assert await db.scalar(select(func.count()).select_from(Turn)) == 0
+
+
+async def test_ordinary_account_choice_and_deployment_lock_apply_to_api_and_worker(logged_in, monkeypatch):
+    from ling import config
+    from ling.infra.models import Window
+    from ling.kernel.onebot_group_pilot import current_worker_source
+    from tests.integration.conftest import publish_group_reply_delivery
+    from tests.integration.test_onebot_loop import (
+        GROUP,
+        FakeOneBot,
+        _bind,
+        _event_body,
+        _install,
+        _post,
+    )
+
+    env = logged_in
+    _install(env, FakeOneBot())
+    await _bind(env)
+    initial = (await _state(env))["participation"]
+    assert initial == {"mode": "choice", "last": None}
+    body = _event_body(message_type="group", group_id=int(GROUP), message_id=900,
+                       message="今晚聊聊吗", raw_message="今晚聊聊吗")
+    assert (await _post(env, body)).json()["decision"] == "deferred_attention"
+    status = (await _state(env))["participation"]
+    assert status["last"]["status"] == "waiting", status
+    await publish_group_reply_delivery(env, enabled=False)
+    assert (await _state(env))["participation"]["mode"] == "muted"
+    async with session_scope() as db:
+        window = await db.scalar(select(Window).where(Window.channel == "onebot"))
+        assert window.origin_instance_id == "default"
+        for instance in ("other", "default"):
+            env.app.state.settings = replace(env.settings, onebot_intake_locked=frozenset({instance}))
+            monkeypatch.setattr(config, "get_settings", lambda: env.app.state.settings)
+            assert await current_worker_source(db, window, None) is (instance == "other")
+    assert (await _state(env))["participation"]["mode"] == "locked"
+    assert (await _post(env, body)).json()["reason"] == "bound_group_intake_paused"

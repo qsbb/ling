@@ -49,7 +49,7 @@ async def intake_status(app: Any, db: DbSession, row: Receiver, ws: dict | None)
     live = row.intake_live if managed else True
     verified = bool(ws and ws["normal_group_verified"])
     query = (
-        select(OneBotRecoveryInput.received_at, OneBotRecoveryInput.status)
+        select(OneBotRecoveryInput.received_at, OneBotRecoveryInput.status, OneBotRecoveryInput.message_id)
         .join(OneBotRecoveryRoute)
         .where(OneBotRecoveryRoute.actor_id == row.actor_id,
                OneBotRecoveryRoute.instance_id == row.instance_id,
@@ -82,7 +82,8 @@ async def intake_status(app: Any, db: DbSession, row: Receiver, ws: dict | None)
         "requested": requested, "managed": managed, "revision": row.intake_revision, "enabled": enabled,
         "state": state, "api_applied": sync.api, "worker_applied": sync.worker,
         "issue": sync.issue, "can_change": sync.ready,
-        "live": live and (managed or verified), "verified": verified,
+        "wants_live": live, "live": live and (managed or verified),
+        "received_message_id": event.message_id if event and event.status == "ordinary_claimed" else None, "verified": verified,
         "group_reply_enabled": await published_group_reply_delivery_enabled(db),
         "received_at": event.received_at.isoformat() if event and state in {"received", "archived"} else None,
         "paused_count": row.paused_count,
@@ -121,7 +122,7 @@ async def change_intake(instance_id: str, body: IntakeChange, request: Request,
     active = row.intake_enabled if row.intake_enabled is not None else instance_id in enabled_instances(app)
     if (body.action == "resume") == active:
         raise LingError(ErrorCode.conflict, "当前接收状态已变化，请重新检查", status_code=409)
-    live = row.intake_live if row.intake_live is not None else bool(active and verified)
+    live = row.intake_live if row.intake_live is not None else bool(verified or (body.action == "resume" and ws is not None))
     if body.action == "participate":
         if not verified or not admits(app, row):
             raise LingError(ErrorCode.conflict, "请先核对反向连接与接收账号", status_code=409)
@@ -134,3 +135,63 @@ async def change_intake(instance_id: str, body: IntakeChange, request: Request,
     row.intake_since = None
     await session.flush()
     return {"revision": row.intake_revision, "epoch": row.epoch, "requested": row.intake_enabled}
+
+
+async def participation_status(app: Any, db: DbSession, instance: str, intake: dict | None,
+                               *, needs_binding: bool, ws: dict | None) -> dict:
+    """Current authorization and the last observed outcome have independent lifetimes."""
+    from ling.capabilities.channels import connector_for_instance
+    from ling.inbound_diagnostics import recent_inbound
+    from ling.infra.models import Message, Window
+    from ling.settings.connector_overrides import current_access_snapshot
+
+    settings = app.state.settings
+    connector = connector_for_instance(app, "onebot", instance)
+    account = getattr(connector, "configured_account_id", None)
+    caps = connector.capabilities() if connector else None
+    access = await current_access_snapshot(db, settings=settings)
+    delivery = intake["group_reply_enabled"] if intake else await published_group_reply_delivery_enabled(db)
+    state = (intake or {}).get("state")
+    if instance in settings.onebot_intake_locked or state == "locked":
+        mode = "locked"
+    elif state in ("paused", "syncing"):
+        mode = state
+    elif not caps or not caps.enabled:
+        mode = "offline"
+    elif needs_binding:
+        mode = "unbound"
+    elif intake and not intake["wants_live"]:
+        mode = "archive"
+    elif state in ("unverified", "reconnect"):
+        mode = state
+    elif intake and not intake["verified"]:
+        mode = "archive_transport"
+    elif not caps.supports_group:
+        mode = "unsupported"
+    elif not delivery:
+        mode = "muted"
+    elif access.mode == "whitelist" and not (access.allow_groups or access.allow_list):
+        mode = "no_scope"
+    elif not intake and ws and not ws["clients"] and not getattr(connector, "recovery_http_signed", False):
+        mode = "reconnect"
+    else:
+        mode = "choice"
+
+    # Do not borrow evidence from a previous account, epoch, or unrelated private chat.
+    last = None
+    source = (intake or {}).get("received_message_id")
+    if not intake and not needs_binding and account:
+        source = await db.scalar(select(Message.id).join(Window).where(
+            Window.actor_id == settings.actor_id, Window.origin_scope == "onebot",
+            Window.origin_instance_id == instance, Window.platform_account_ref == account,
+            Window.visibility == "group_scope", Window.archived.is_(False),
+            Message.role == "user", Message.retracted_at.is_(None), Message.recovery_record_only.is_(False),
+        ).order_by(Message.created_at.desc()).limit(1))
+    if source:
+        items = (await recent_inbound(db, 1, message_id=source))["items"]
+        if items:
+            current = items[0]["current"]
+            last = {"status": current["status"], "reason": current["reason_label"]}
+        else:
+            last = {"status": "unknown", "reason": "已接收，暂无可核对的处理记录"}
+    return {"mode": mode, "last": last}

@@ -109,3 +109,9 @@ async def test_group_poll_publishes_only_selected_delivery(
     assert "parts_sent" not in other and "turn_id" not in other
     assert len(fake.sent) == (0 if sent is None else 1)
     assert "那家店关了" not in snapshot.text and "今晚去开黑" not in snapshot.text
+    panel = await logged_in.client.get("/v1/onebot/instances/default/recovery")
+    assert panel.is_success
+    participation = panel.json()["participation"]
+    assert participation["mode"] == ("choice" if delivery else "muted")
+    # Most recent message was not selected. Never borrow the first message's delivery.
+    assert participation["last"]["status"] == other["status"]

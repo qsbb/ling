@@ -6,7 +6,7 @@ import { explainError } from '../errors';
 import { navigate, useLocationHref } from '../route';
 import type { ConnectorInstance, ConnectorsResponse, ConnectorView } from '../types';
 import { connectorViewOf, CreateInstanceForm, DEFAULT_INSTANCE_ID, instanceFormKey } from './ConnectorInstances';
-import { GroupIntakePanel, GroupNotice, groupStage, useIntake, useProgressRefresh } from './GroupIntakePanel';
+import { GroupIntakePanel, GroupNotice, groupStage, participationLabel, useIntake, useProgressRefresh } from './GroupIntakePanel';
 import { ArrowLeftIcon, ChatIcon, ChevronIcon, DesktopIcon, LiveIcon, PlusIcon, RefreshIcon, SlidersIcon } from './Icons';
 import { LiveRoomsPanel, type useLiveRooms } from './LiveRooms';
 import { messagesPath } from './system/common';
@@ -91,12 +91,12 @@ function IntakeLink({id, open}: {id:string; open:()=>void}) {
   const {state, error, refresh} = useIntake(id);
   useProgressRefresh(state?.intake?.state, refresh);
   if (error) return <button className="ch-text" onClick={() => void refresh()}>无法核对群消息，重新检查</button>;
-  if (!state || (!state.epoch && !state.enabled)) return null;
+  if (!state || (!state.epoch && !state.enabled && !state.participation)) return null;
   const stage = state.intake?.state;
   const status = stage === 'paused' ? '已暂停' : stage === 'locked' ? '部署方已停用'
     : stage ? groupStage[stage] : state.mode === 'paused_bound' ? '已暂停' : !state.epoch ? '核对接收账号' : '查看状态';
   return <button className="ch-link" onClick={open}><span>群消息接收</span>
-    <small>{status}</small><ChevronIcon size={15}/></button>;
+    <small>{participationLabel(state) || status}</small><ChevronIcon size={15}/></button>;
 }
 
 export function ChannelWorkspace({ body, rooms, area, embedded, onBack, onView, views, renderFields,

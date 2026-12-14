@@ -6,7 +6,23 @@ import type { GroupIntake, IntakeAction } from '../types';
 import { AlertIcon, CheckIcon, RefreshIcon } from './Icons';
 import { messagesPath } from './system/common';
 
-type Snapshot = Awaited<ReturnType<typeof api.onebotRecovery>>;
+const participation = {
+  choice: '授权范围内自主参与', locked: '部署方已停收', offline: '账号未接入', muted: '全局已禁发群回复',
+  no_scope: '尚未指定允许接入的群或成员', archive_transport: '当前连接仅能归档，参与需核对反向连接',
+  archive: '仅归档', unsupported: '账号未开放群发言', unbound: '待绑定接收账号', paused: '已停收',
+  syncing: '等待服务同步', unverified: '待核对账号', reconnect: '等待重新连接',
+};
+const outcomes: Record<string, string> = {
+  delivered: '已送达', waiting: '稍后处理', processing: '处理中', model_silence: '选择不回复',
+  rule_skip: '未参与', generation_failed: '生成失败', provider_failed: '模型调用失败',
+  processing_failed: '处理失败', send_failed: '回复失败', delivery_unknown: '送达未确认',
+};
+type Snapshot = Awaited<ReturnType<typeof api.onebotRecovery>> & {
+  participation?: {mode: keyof typeof participation; last: {status:string;reason:string} | null};
+};
+export function participationLabel(value: Snapshot) {
+  return value.participation && participation[value.participation.mode];
+}
 type Action = IntakeAction | 'bind';
 export const groupStage = {
   paused: '群消息接收已暂停', locked: '部署方已停用群消息接收', syncing: '等待接收服务同步',
@@ -124,6 +140,8 @@ export function GroupIntakePanel({ instance, back }: { instance: string; back: (
   const intake = state?.intake;
   const stage = state && stageOf(state);
   const paused = stage === 'paused';
+  const policy = state?.participation;
+  const last = policy?.last;
   const ws = state?.reverse_ws;
   const listener = ws?.listener_history;
   const evidence = ws?.current_binding;
@@ -174,13 +192,15 @@ export function GroupIntakePanel({ instance, back }: { instance: string; back: (
   const done = stage === 'received' || stage === 'archived';
   return <div className="ch-panel ch-intake">
     <div className="ch-head" aria-live="polite"><span className={`ch-icon ${done ? 'is-green' : 'is-warn'}`}>{done ? <CheckIcon/> : <AlertIcon/>}</span>
-      <div><h3>{stage ? groupStage[stage] : state ? state.epoch ? '检查群消息接收' : '核对群消息接收账号' : '正在读取群消息状态'}</h3>
+      <div><h3>{(state && participationLabel(state)) || (stage ? groupStage[stage] : state ? state.epoch ? '检查群消息接收' : '核对群消息接收账号' : '正在读取群消息状态')}</h3>
+        {last && <p>最近一条 · {outcomes[last.status] ?? '处理结果未知'} · {last.reason}</p>}
+        {policy && !last && !intake && policy.mode === 'choice' && <p>暂无可核对的群消息，请检查平台是否上报群消息。</p>}
         {paused && <p>这个账号已绑定。接收暂停期间，群消息和群撤回不会入档，私聊保持原样。</p>}
         {intake && <Progress value={intake}/>}
-        {intake?.requested && (intake.live || intake.verified) && intake.group_reply_enabled === false &&
+        {(policy?.mode === 'muted' || (!policy && intake?.requested && (intake.live || intake.verified) && intake.group_reply_enabled === false)) &&
           <p>全局已暂停发送群聊回复。<button type="button" className="ch-text"
             onClick={() => navigate('/settings/dialogue?tab=groups')}>查看群聊设置</button></p>}
-        {state && !intake && <p>{canBind ? '绑定前请确认当前账号正确。' : '当前服务未提供网页接收设置。'}</p>}
+        {state && !intake && (!policy || canBind) && <p>{canBind ? '绑定前请确认当前账号正确。' : '当前服务未提供网页接收设置。'}</p>}
       </div>
       <button type="button" className="ch-icon-button" aria-label="重新检查" title="重新检查" disabled={busy}
         onClick={() => void checkAgain()}><RefreshIcon size={16}/></button>
@@ -189,7 +209,7 @@ export function GroupIntakePanel({ instance, back }: { instance: string; back: (
     {paused && <div className="ch-part"><strong>恢复后会发生什么</strong>
       <p>{consequence.resume}{intake?.live ? '沿用已有群访问和发言规则。' : '先仅归档，不启用模型读取和发言。'}</p>
     </div>}
-    {(paused || intake?.issue || (state && !intake)) && <Steps instance={instance} managed={intake?.managed}/>}
+    {(paused || intake?.issue || (state && !intake && !policy)) && <Steps instance={instance} managed={intake?.managed}/>}
     {state && <details className="ch-steps"><summary>查看收发记录</summary>
       <p>最近私聊上报　{clock(listener?.last_private_frame_at)}</p>
       <p>最近群聊上报　{clock(listener?.last_group_frame_at ?? intake?.paused_at)}</p>
@@ -208,7 +228,7 @@ export function GroupIntakePanel({ instance, back }: { instance: string; back: (
       {intake?.requested && intake.can_change && <>
         <button className="ch-text" disabled={!canAct} onClick={() => confirm('pause')}>暂停接收</button>
         {intake.live ? <button className="ch-text" disabled={!canAct} onClick={() => confirm('archive')}>改为仅归档</button>
-          : intake.verified && <button className="ch-button" disabled={!canAct} onClick={() => confirm('participate')}>允许参与群聊</button>}
+          : intake.verified && <button className="ch-button" disabled={!canAct} onClick={() => void change('participate')}>允许参与群聊</button>}
       </>}
       {canBind && <button className="ch-plain" disabled={!canAct}
         onClick={() => confirm('bind')}>核对接收账号</button>}

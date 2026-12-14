@@ -20,7 +20,7 @@ from sqlalchemy import select
 from ling.api.deps import CurrentAuth, DbSession
 from ling.api.errors import LingError
 from ling.api.guards import OwnerAuth, OwnerWrite
-from ling.api.routes.onebot_intake import intake_status, reverse_status
+from ling.api.routes.onebot_intake import intake_status, participation_status, reverse_status
 from ling.api.routes.onebot_intake import router as intake_router
 from ling.contracts.v1 import ErrorCode
 from ling.infra.models import (
@@ -159,7 +159,11 @@ async def recovery_status(instance_id: str, request: Request, auth: OwnerAuth,
     enabled = intake["enabled"] if intake else instance_id in enabled_instances(request.app)
     live = bool(enabled and binding and (binding.intake_enabled is None or binding.intake_live))
     mode = group_mode(enabled=enabled, bound=binding is not None)
+    participation = await participation_status(
+        request.app, session, instance_id, intake, needs_binding=bool(not binding and enabled), ws=reverse_ws,
+    )
     return {
+        "participation": participation,
         "enabled": enabled, "mode": mode,
         # Ordinary admission does not itself promise a reply; access, attention,
         # model choice and channel delivery still apply. Never show a false green.

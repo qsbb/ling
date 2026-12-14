@@ -110,6 +110,10 @@ async def bound_group_guard(app: Any, connector: Any, trusted: tuple[str, str] |
     if key is not None and (key[0] != "onebot" or not key[1]):
         return {"accepted": False, "recovery": "unknown", "status": "rejected",
                 "reason": "source_unverified"}
+    locked = getattr(settings, "onebot_intake_locked", ())
+    if locked and (key is None or key[1] in locked):
+        return {"accepted": False, "recovery": "paused_bound", "status": "rejected",
+                "reason": "bound_group_intake_paused"}
     if key is not None and key[1] in configured:
         if trusted is not None and kind in {"message", "recall"}:
             return None  # signed/epoch-bound durable receive() owns this branch
