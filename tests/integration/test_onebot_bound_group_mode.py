@@ -31,6 +31,7 @@ from tests.integration.test_onebot_recovery import (
 pytestmark = pytest.mark.w0_web
 
 
+@pytest.mark.usefixtures("manual_onebot_projection")
 async def test_bound_flag_off_pauses_before_single_old_window_or_duplicate(logged_in: TestEnv, monkeypatch) -> None:
     env = logged_in
     async with httpx.AsyncClient(transport=httpx.MockTransport(Probe().handler)) as adapter:

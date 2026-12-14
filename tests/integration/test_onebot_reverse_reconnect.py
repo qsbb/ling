@@ -87,6 +87,7 @@ async def _ping(socket) -> None:
     await asyncio.wait_for(await socket.ping(), timeout=1)
 
 
+@pytest.mark.usefixtures("manual_onebot_projection")
 async def test_open_before_binding_must_reconnect_not_stay_online_unread(
     logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -215,6 +216,7 @@ async def test_nonrecovery_reverse_socket_remains_connected(
         await _ping(socket)  # provider reports account offline but its transport is alive
 
 
+@pytest.mark.usefixtures("manual_onebot_projection")
 async def test_pong_does_not_hide_serial_intake_stall_or_force_reconnect(
     logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

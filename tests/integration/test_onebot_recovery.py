@@ -108,6 +108,7 @@ async def _real_http(app):
             await task
 
 
+@pytest.mark.usefixtures("manual_onebot_projection")
 async def test_http_ws_archive_fallback_projects_once_without_importing_history(logged_in: TestEnv, monkeypatch) -> None:
     env = logged_in
     probe = Probe()
@@ -181,6 +182,7 @@ async def test_http_ws_archive_fallback_projects_once_without_importing_history(
         assert probe.actions and set(probe.actions) == {"/get_login_info"}
 
 
+@pytest.mark.usefixtures("manual_onebot_projection")
 async def test_tombstone_before_admission_and_atomic_projection_retry(
     logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -222,6 +224,7 @@ async def test_tombstone_before_admission_and_atomic_projection_retry(
                                         .where(OneBotRecoveryInput.ciphertext.is_not(None))))
 
 
+@pytest.mark.usefixtures("manual_onebot_projection")
 async def test_rebind_owner_gate_transport_claim_and_missing_id(logged_in: TestEnv) -> None:
     env = logged_in
     probe = Probe()
@@ -261,6 +264,7 @@ async def test_rebind_owner_gate_transport_claim_and_missing_id(logged_in: TestE
             ]
 
 
+@pytest.mark.usefixtures("manual_onebot_projection")
 async def test_deny_at_admission_and_recheck_before_projection(logged_in: TestEnv) -> None:
     env = logged_in
     async with httpx.AsyncClient(transport=httpx.MockTransport(Probe().handler)) as adapter:
@@ -280,6 +284,7 @@ async def test_deny_at_admission_and_recheck_before_projection(logged_in: TestEn
                                    .where(OneBotRecoveryInput.ciphertext.is_not(None)))) == 0
 
 
+@pytest.mark.usefixtures("manual_onebot_projection")
 async def test_http_ack_is_not_sent_on_failed_storage(logged_in: TestEnv,
                                                        monkeypatch: pytest.MonkeyPatch) -> None:
     env = logged_in
@@ -302,6 +307,7 @@ async def test_http_ack_is_not_sent_on_failed_storage(logged_in: TestEnv,
         assert await onebot_recovery.drain(env.app) == 1
 
 
+@pytest.mark.usefixtures("manual_onebot_projection")
 async def test_existing_socket_and_owner_guard_cannot_cross_receiver_epoch(logged_in: TestEnv) -> None:
     from ling.domains.identity.service import IdentityService
 
@@ -383,6 +389,7 @@ async def test_existing_socket_and_owner_guard_cannot_cross_receiver_epoch(logge
             assert sessions.status_code == 200 and window_id not in sessions.text
 
 
+@pytest.mark.usefixtures("manual_onebot_projection")
 async def test_archive_and_owner_replay_do_not_merge_or_duplicate(logged_in: TestEnv) -> None:
     env = logged_in
     async with httpx.AsyncClient(transport=httpx.MockTransport(Probe().handler)) as adapter:
@@ -405,17 +412,7 @@ async def test_archive_and_owner_replay_do_not_merge_or_duplicate(logged_in: Tes
             assert await db.scalar(select(func.count(Message.id))) == 2
 
 
-@pytest.fixture
-def archive_in_subprocess_only(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Reserve the saved input for the crashing process. The API now polls even
-    # when it starts with no instances, and can win the race to the only row.
-    async def wait_for_shutdown(app) -> None:
-        await asyncio.Event().wait()
-
-    monkeypatch.setattr(onebot_recovery, "worker_loop", wait_for_shutdown)
-
-
-@pytest.mark.usefixtures("archive_in_subprocess_only")
+@pytest.mark.usefixtures("manual_onebot_projection")
 async def test_sigkill_after_projection_flush_recovers_in_new_process(logged_in: TestEnv) -> None:
     import os
     import signal
@@ -496,6 +493,7 @@ asyncio.run(main())
         assert await db.scalar(select(func.count(Turn.id))) == 0
 
 
+@pytest.mark.usefixtures("manual_onebot_projection")
 async def test_detached_archive_requires_current_actor_and_owner_even_with_switch_off(logged_in: TestEnv) -> None:
     from types import SimpleNamespace
     from typing import cast
@@ -624,6 +622,7 @@ async def test_archive_acl_schema_guard_refuses_unprotected_database(logged_in: 
         await onebot_recovery.require_archive_acl_schema(conn)
 
 
+@pytest.mark.usefixtures("manual_onebot_projection")
 async def test_source_ids_only_describe_the_admitted_sender_group_and_message(logged_in: TestEnv) -> None:
     env = logged_in
     async with httpx.AsyncClient(transport=httpx.MockTransport(Probe().handler)) as adapter:

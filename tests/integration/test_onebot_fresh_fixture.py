@@ -119,6 +119,7 @@ async def _until(predicate) -> None:
             await asyncio.sleep(.01)
 
 
+@pytest.mark.usefixtures("manual_onebot_projection")
 async def test_real_ws_two_clients_one_bound_send_and_no_owner_history(logged_in: TestEnv, monkeypatch) -> None:
     env = logged_in
     model = FixtureModel()
@@ -276,6 +277,7 @@ async def test_fresh_mode_uses_existing_sender_and_group_policy(logged_in: TestE
         assert await _fences() == []
 
 
+@pytest.mark.usefixtures("manual_onebot_projection")
 async def test_rebind_never_makes_old_or_same_second_input_replayable(logged_in: TestEnv, monkeypatch) -> None:
     from ling.infra.models import OneBotRecoveryReceiver
 
@@ -305,6 +307,7 @@ async def test_rebind_never_makes_old_or_same_second_input_replayable(logged_in:
         assert len(provider.accepted) == len(provider.calls) == 1
 
 
+@pytest.mark.usefixtures("manual_onebot_projection")
 async def test_cancel_after_provider_acceptance_leaves_consumed_fence(logged_in: TestEnv, monkeypatch) -> None:
     env = logged_in
     model = FixtureModel()
@@ -369,6 +372,7 @@ async def test_one_numeric_identity_cannot_be_respelled(logged_in: TestEnv, monk
             assert len(provider.accepted) == accepted + 1
 
 
+@pytest.mark.usefixtures("manual_onebot_projection")
 async def test_earlier_padded_archive_recall_and_ordinary_claim_are_ambiguous(logged_in: TestEnv, monkeypatch) -> None:
     env = logged_in
     model = FixtureModel()

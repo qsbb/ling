@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import uuid
 from collections.abc import AsyncIterator
@@ -55,6 +56,17 @@ def _local_test_database_url() -> str:
     ):
         pytest.fail("W0 测试必须使用本机 ling_test PostgreSQL 测试库", pytrace=False)
     return database_url
+
+
+@pytest.fixture
+def manual_onebot_projection(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Leave each saved record for the test's explicit drain or subprocess."""
+    from ling.kernel import onebot_recovery
+
+    async def wait_for_shutdown(app) -> None:
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(onebot_recovery, "worker_loop", wait_for_shutdown)
 
 
 @pytest_asyncio.fixture(scope="function")
