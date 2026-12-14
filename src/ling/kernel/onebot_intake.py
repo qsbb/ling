@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import delete, select, update
@@ -96,6 +96,36 @@ def socket_server(app: Any, instance: str) -> Any:
 
 
 async def synchronize(settings: Settings, node_id: str, app: Any = None) -> None:
+    if app is None:
+        await _snapshot(settings, node_id, app)
+        return
+    if not hasattr(app.state, "onebot_intake_lock"):
+        app.state.onebot_intake_lock = asyncio.Lock()
+    async with app.state.onebot_intake_lock:
+        app.state.onebot_intake_node = node_id
+        await _snapshot(settings, node_id, app)
+
+
+async def connection_changed(app: Any, instance: str) -> None:
+    """Publish verified live socket changes before admitting work from the new socket."""
+    token = getattr(app.state, "onebot_intake_node", None)
+    if token and local_revision(app, instance):
+        await synchronize(app.state.settings, token, app)
+
+
+async def worker_cutover(db: AsyncSession, row: Receiver, settings: Settings) -> datetime | None:
+    nodes = await peers(db, row.actor_id)
+    if not agreement(nodes, settings, row).ready:
+        return None
+    stamps = [n.observed.get("verified", {}).get(row.instance_id) for n in nodes if n.role == "api"]
+    # A single current connection must prove this work. Never guess across replicas.
+    verified = [datetime.fromisoformat(s) for s in stamps if s]
+    if len(verified) != 1 or row.intake_since is None:
+        return None
+    return max(row.intake_since, verified[0])
+
+
+async def _snapshot(settings: Settings, node_id: str, app: Any) -> None:
     """Each process acknowledges only rows it actually loaded. Apply after commit."""
     actor = settings.actor_id
     active: dict[str, tuple[int, bool]] = {}
@@ -104,7 +134,15 @@ async def synchronize(settings: Settings, node_id: str, app: Any = None) -> None
         if not rows:
             return
         now = utcnow()
+        verified: dict[str, str] = {}
+        if app is not None:
+            for candidate in rows:
+                server = socket_server(app, candidate.instance_id)
+                stamp = getattr(server, "verified_since", None)
+                if stamp and admits(app, candidate, live=True):
+                    verified[candidate.instance_id] = stamp
         snapshot = {
+            "verified": verified,
             "legacy": sorted(settings.onebot_recovery_instances),
             "locked": sorted(settings.onebot_intake_locked),
             "version": {r.instance_id: [r.epoch, r.intake_revision] for r in rows},
@@ -123,6 +161,12 @@ async def synchronize(settings: Settings, node_id: str, app: Any = None) -> None
             if row.intake_enabled is None:
                 continue
             enabled = row.intake_enabled and agreement(nodes, settings, row).ready
+            if not enabled and row.intake_since is not None:
+                await db.execute(update(Receiver).where(
+                    Receiver.actor_id == actor, Receiver.instance_id == row.instance_id,
+                    Receiver.epoch == row.epoch, Receiver.intake_revision == row.intake_revision,
+                    Receiver.intake_since == row.intake_since,
+                ).values(intake_since=None))
             if enabled and row.intake_since is None:
                 await db.execute(update(Receiver).where(
                     Receiver.actor_id == actor, Receiver.instance_id == row.instance_id,

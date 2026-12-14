@@ -9,7 +9,7 @@ from sqlalchemy import func, select
 
 from ling.infra.db import session_scope
 from ling.infra.models import Message, OneBotRecoveryInput, OneBotRecoveryReceiver, Turn, utcnow
-from ling.kernel.onebot_intake import synchronize
+from ling.kernel.onebot_intake import synchronize, worker_cutover
 from tests.integration.test_onebot_recovery import (
     STATUS,
     Probe,
@@ -65,6 +65,12 @@ async def test_recovery_requires_both_processes_and_fresh_receipt(logged_in):
         assert not snapshot["intake"]["live"] and snapshot["replies_enabled"] is False
         assert (await _change(env, "participate", 1)).status_code == 409
         assert (await _send(env.client, _message(4, "old replay"))).json()["reason"] == "before_intake"
+        async with session_scope() as db:
+            current = await db.get(OneBotRecoveryReceiver, (settings.actor_id, "default"))
+            boundary = int(current.intake_since.timestamp())
+        ambiguous = _message(2, "paused-private-fixture") | {"time": boundary}
+        assert (await _send(env.client, ambiguous)).json()["reason"] == "before_intake"
+        await asyncio.sleep(max(0, boundary + 1 - utcnow().timestamp()))
         event = _message(5, "new input") | {"time": int(utcnow().timestamp())}
         assert (await _send(env.client, event)).json()["status"] == "saved"
         await _send(env.client, event)
@@ -108,8 +114,18 @@ async def test_mismatch_offline_or_locked_never_expand_access(logged_in):
         assert status["state"] == "syncing" and status["worker_applied"] and not status["api_applied"]
         await _both(env)
         assert (await _state(env))["intake"]["state"] == "waiting"
+        async with session_scope() as db:
+            row = await db.get(OneBotRecoveryReceiver, (settings.actor_id, "default"))
+            assert row.intake_since is not None
+            assert await worker_cutover(db, row, settings) is None
         env.app.state.settings = replace(settings, onebot_intake_locked=frozenset({"default"}))
         await _both(env)
         assert (await _state(env))["intake"]["state"] == "locked"
         assert not (await _send(env.client, _message(10, "locked"))).json()["accepted"]
         assert (await _change(env, "pause", 1)).status_code == 409
+        async with session_scope() as db:
+            row = await db.get(OneBotRecoveryReceiver, (settings.actor_id, "default"))
+            assert row.intake_since is None
+        env.app.state.settings = settings
+        await _both(env)
+        assert (await _state(env))["intake"]["state"] == "waiting"

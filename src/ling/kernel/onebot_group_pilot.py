@@ -18,7 +18,7 @@ from ling.infra.models import (
     OneBotRecoveryRoute,
     Window,
 )
-from ling.kernel.onebot_intake import admits, enabled_instances
+from ling.kernel.onebot_intake import admits, enabled_instances, worker_cutover
 
 # Non-protocol target: the existing background workers cannot turn it back into a QQ group.
 PREFIX = "lqp_"
@@ -99,6 +99,14 @@ async def current_worker_source(db: Any, window: Window, message_id: str | None)
     from ling.kernel.access import check_access
     from ling.settings.connector_overrides import current_access_snapshot
 
+    settings = get_settings()
+    if instance in settings.onebot_intake_locked:
+        return False
+    since = None
+    if bound.intake_enabled is not None:
+        since = await worker_cutover(db, bound, settings)
+        if since is None:
+            return False
     group = group_id_from_window_ref(window.platform_reference)
     sender = await db.scalar(select(IdempotencyKey.result_ref).join(
         OneBotRecoveryInput, OneBotRecoveryInput.message_id == IdempotencyKey.key,
@@ -106,12 +114,12 @@ async def current_worker_source(db: Any, window: Window, message_id: str | None)
         .where(OneBotRecoveryRoute.actor_id == window.actor_id,
                OneBotRecoveryRoute.instance_id == instance, OneBotRecoveryRoute.epoch == bound.epoch,
                OneBotRecoveryRoute.group_id == group, OneBotRecoveryInput.status == "ordinary_claimed",
-               OneBotRecoveryInput.received_at >= bound.intake_since if bound.intake_since else true(),
+               OneBotRecoveryInput.received_at >= since if since else true(),
                Message.id == message_id, Message.window_id == window.id, Message.retracted_at.is_(None),
                Message.memory_hidden_at.is_(None), IdempotencyKey.scope == FOCUSED_ACCOUNT_KEY).limit(1))
     if not sender or not group:
         return False
-    access = await current_access_snapshot(db, settings=get_settings())
+    access = await current_access_snapshot(db, settings=settings)
     return check_access(sender, mode=access.mode, allow_list=access.allow_list,
                         group_id=group, allow_groups=access.allow_groups).allowed
 

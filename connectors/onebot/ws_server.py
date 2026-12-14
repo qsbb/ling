@@ -54,7 +54,7 @@ _GENERATION_CLOSE_REASON = "onebot receiver generation changed"
 _RECOVERY_REASONS = frozenset({
     "access_denied", "invalid_event", "message_id_invalid", "message_too_large",
     "receiver_mismatch", "receiver_not_bound", "receiver_unverified", "recall_invalid",
-    "source_invalid", "storage_unavailable", "transport_unverified", "bound_group_intake_paused",
+    "before_intake", "source_invalid", "storage_unavailable", "transport_unverified", "bound_group_intake_paused",
 })
 
 
@@ -261,6 +261,21 @@ class OneBotWsServer:
 
     # ------------------------------------------------------------ 连接处理
 
+    @property
+    def verified_since(self) -> str | None:
+        peer = self._generation_sockets.get(self._pilot_socket)
+        if peer is not None and self._active_pilot is not None and self._active_pilot.current():
+            return peer.connected_at.isoformat()
+        return None
+
+    async def _publish_connection(self, instance: str) -> None:
+        from ling.kernel.onebot_intake import connection_changed
+
+        try:
+            await connection_changed(self._app, instance)
+        except Exception as exc:
+            logger.warning("群连接状态同步失败 type=%s", type(exc).__name__)
+
     def intake_changed(self) -> None:
         """Only invalidate group capabilities. Private traffic keeps its socket."""
         self._pilot_handshake += 1
@@ -376,6 +391,7 @@ class OneBotWsServer:
                             and getattr(self._connector, "_pilot_identity_revision", 0) == revision,
                         )
                         self._active_pilot = pilot
+                        await self._publish_connection(scope[1])
                         logger.info("OneBot 当前连接已核对接收账号")
             async for raw in ws:
                 await self.handle_raw(
@@ -396,6 +412,8 @@ class OneBotWsServer:
             if self._pilot_socket is ws:
                 self._pilot_socket = None
                 self._active_pilot = None
+                if scope is not None:
+                    await self._publish_connection(scope[1])
             self._generation_sockets.pop(ws, None)
             self.clients = max(0, self.clients - 1)
             logger.info("NapCat 断开 OneBot WS 服务端（剩余 %d 个连接）", self.clients)

@@ -328,7 +328,7 @@ async def receive(app: Any, connector: Any, instance_id: str, payload: dict,
             if not recall and bound.intake_since is not None:
                 # OneBot stamps whole seconds. Never replay an older input as a fresh decision.
                 stamp = payload.get("time")
-                if type(stamp) is not int or stamp < int(bound.intake_since.timestamp()):
+                if type(stamp) is not int or stamp <= int(bound.intake_since.timestamp()):
                     return _result("rejected", reason="before_intake")
             if not live:
                 pilot = None
