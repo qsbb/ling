@@ -91,6 +91,7 @@ export interface SendTurnOptions {
   replyToMessageId?: string | null;
   attachmentEvidenceIds?: string[];
   stickerId?: string | null;
+  voiceCall?: boolean;
 }
 
 export interface SearchMessagesResponse {

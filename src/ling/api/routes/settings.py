@@ -49,6 +49,7 @@ from ling.ports.model import (
     required_capability,
     slot_for_profile,
 )
+from ling.ports.model_routing import ModelRouting, SpeechChoice, message_endpoint
 from ling.settings.connector_service import ConnectorServiceError
 from ling.settings.service import (
     KNOWN_PROVIDER_KINDS,
@@ -252,6 +253,12 @@ class ResolveBody(BaseModel):
     profiles: list[ProfileIn] | None = None
     slots: list[SlotIn] | None = None
     test_mode: bool | None = None
+    model_routing: ModelRouting | None = None
+
+
+class ModelEdit(ResolveBody):
+    expected_revision: int
+    log_access_denials: bool | None = None
 
 
 class PublishBody(BaseModel):
@@ -407,8 +414,41 @@ def _memory_sources(config: EffectiveConfig) -> dict[str, str | None]:
     }
 
 
+async def _speech_catalog(session: DbSession) -> dict[str, str]:
+    from ling.settings.connector_instances import ConnectorInstanceService
+
+    catalog = {
+        "message:web": "网页聊天", "message:wechat": "微信消息",
+        "realtime:web": "网页语音通话", "realtime:embodiment": "具身交谈",
+        "live:bilibili": "哔哩哔哩直播",
+    }
+    service = ConnectorInstanceService(session)
+    for scope, label in (("onebot", "QQ · OneBot"), ("qqbot", "QQ · 官方机器人")):
+        catalog[message_endpoint(scope)] = label
+        for row in await service.list_instances(scope=scope):
+            key = message_endpoint(scope, row.instance_id)
+            catalog[key] = label if row.display_name == "default" else f"{label} · {row.display_name}"
+    return catalog
+
+
+async def _routing_views(config: EffectiveConfig, session: DbSession) -> dict:
+    catalog = await _speech_catalog(session)
+    endpoints = []
+    missing = sorted({e for g in config.model_routing.groups for e in g.endpoints} - catalog.keys())
+    for key in [*catalog, *missing]:
+        source, _ = config.model_routing.choice(key)
+        resolved = config.for_speech(key).resolve_profile("dialogue.fast")
+        endpoints.append({
+            "key": key, "label": catalog.get(key, "已移除的连接"), "available": key in catalog,
+            "scene": key.split(":")[0], "source": source,
+            "effective": _effective_view(resolved) if key in catalog else None,
+            "reason": resolved.reason if key in catalog else "请从分组中移除这个入口",
+        })
+    return {"model_routing": config.model_routing.model_dump(mode="json"), "speech_endpoints": endpoints}
+
+
 @router.get("/settings/config")
-async def get_config(auth: CurrentAuth, config: ConfigDep) -> dict:
+async def get_config(auth: CurrentAuth, config: ConfigDep, session: DbSession) -> dict:
     effective = await config.effective()
     revisions = await config.list_revisions(limit=30)
     memory_sources = _memory_sources(effective)
@@ -510,6 +550,7 @@ async def get_config(auth: CurrentAuth, config: ConfigDep) -> dict:
             for b in effective.profiles.values()
         ],
         # 默认槽位（快速 / 创作 / 识图 / 视频 / 日常）。
+        **await _routing_views(effective, session),
         "slots": _slot_views(effective),
         # **每个职责最后会跑哪个模型**——服务端算，前端只显示。
         # 这一份同时是 `POST /settings/resolve` 的返回形状，两边共用一个拼装函数。
@@ -1711,7 +1752,7 @@ def _quick_config_rows(
 
 @router.post("/settings/resolve")
 async def resolve_draft(
-    body: ResolveBody, auth: CurrentAuth, config: ConfigDep
+    body: ResolveBody, auth: CurrentAuth, config: ConfigDep, session: DbSession
 ) -> dict[str, object]:
     """按**草稿**算每个职责的生效模型。**只算不写。**
 
@@ -1720,6 +1761,7 @@ async def resolve_draft(
     前端把草稿发过来，服务端用与保存完全相同的合并 + 解析跑一遍。
     """
     view = await config.resolve_preview(
+        model_routing=body.model_routing,
         providers=[p.model_dump(exclude_unset=True) for p in body.providers]
         if body.providers
         else None,
@@ -1729,6 +1771,8 @@ async def resolve_draft(
     )
     return {
         "schema_version": "v1",
+        **await _routing_views(view, session),
+        "revision": view.revision,
         "slots": _slot_views(view),
         "profile_resolutions": _resolution_views(view),
         "memory_sources": _memory_sources(view),
@@ -1812,6 +1856,53 @@ async def quick_config_preview(
             ),
         },
     }
+
+
+@router.put("/settings/models")
+async def save_models(
+    body: ModelEdit, request: Request, auth: OwnerWrite, config: ConfigDep, session: DbSession
+) -> dict[str, object]:
+    """在同一事务中检查预览基准与发布，避免并发编辑覆盖别人的分工。"""
+    from ling.settings.window_policy import lock_dialogue_config
+
+    await lock_dialogue_config(session)
+    current = await config.effective()
+    if current.revision != body.expected_revision:
+        raise LingError(ErrorCode.conflict, "设置已更新，请刷新后重新选择", status_code=409)
+    if body.slots is not None:
+        raise LingError(ErrorCode.invalid_request, "请按职责选择模型", status_code=422)
+    patch = body.model_dump(exclude={"expected_revision", "slots", "log_access_denials"}, exclude_unset=True)
+    if body.profiles:
+        patch["profiles"] = [item.model_dump() for item in body.profiles]
+    patch["model_routing"] = body.model_routing
+    view = await config.resolve_preview(**patch)
+    if body.model_routing:
+        known = await _speech_catalog(session)
+        old = {key for g in current.model_routing.groups for key in g.endpoints}
+        if any(e not in known and e not in old for g in body.model_routing.groups for e in g.endpoints):
+            raise LingError(ErrorCode.invalid_request, "渠道已移除，请重新选择", status_code=422)
+        before, after = current.model_routing, view.model_routing
+        for ref in (after.default_model, *after.scenes.values(), *after.groups):
+            if not ref or ref in (before.default_model, *before.scenes.values(), *before.groups):
+                continue
+            if not view.is_usable(ref.provider_id, ref.model_id):
+                raise LingError(ErrorCode.invalid_request, "请选择可用的模型", status_code=422)
+            if isinstance(ref, SpeechChoice) and ref.fallback_provider_id and not view.is_usable(
+                ref.fallback_provider_id, ref.fallback_model_id
+            ):
+                raise LingError(ErrorCode.invalid_request, "请选择可用的备用模型", status_code=422)
+    for item in body.profiles or []:
+        binding = view.binding(item.profile)
+        if not binding or not binding.enabled or binding.mode is not BindingMode.fixed:
+            continue
+        if not view.resolve_profile(item.profile).usable or (
+            binding.fallback_provider_id and not view.can_fallback(binding)
+        ):
+            raise LingError(ErrorCode.invalid_request, "首选或备用模型不可用，请重新选择", status_code=422)
+    result = await config.save_draft(
+        **patch, log_access_denials=body.log_access_denials, created_by=auth.user.id
+    )
+    return await publish(PublishBody(revision=result.revision), request, auth, config, session)
 
 
 @router.post("/settings/publish")

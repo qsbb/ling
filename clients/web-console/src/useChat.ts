@@ -1672,8 +1672,9 @@ export function useChat(
       const hasPayload = Boolean(text) || evidenceIds.length > 0 || Boolean(stickerId);
       if (!hasPayload || !sessionId || liveRef.current || (mode && sessionId !== routeSessionId)) return;
       const normalizedOptions: SendTurnOptions | undefined =
-        replyToMessageId || evidenceIds.length > 0 || stickerId
+        replyToMessageId || evidenceIds.length > 0 || stickerId || options?.voiceCall
           ? {
+              ...(options?.voiceCall ? { voiceCall: true } : {}),
               ...(replyToMessageId ? { replyToMessageId } : {}),
               ...(evidenceIds.length > 0 ? { attachmentEvidenceIds: evidenceIds } : {}),
               ...(stickerId ? { stickerId } : {}),

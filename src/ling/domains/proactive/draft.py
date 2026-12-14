@@ -188,6 +188,16 @@ async def draft_for(
         logger.info("草稿生成跳过：配置不可用（%s）", type(exc).__name__)
         return None
 
+    from ling.infra.models import Window
+    from ling.ports.config import EffectiveConfig
+
+    if isinstance(effective, EffectiveConfig) and effective.speech_endpoint is None:
+        window = None
+        if opportunity.target_window_id and session is not None:
+            window = await session.get(Window, opportunity.target_window_id)
+            if not window or window.actor_id != opportunity.actor_id:
+                return None
+        effective = effective.for_window(window)
     system = ACTIVITY_PROMPT if activity else DRAFT_PROMPT
     if persona:
         system += f"\n\n你是谁：\n{persona}"

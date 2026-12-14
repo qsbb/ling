@@ -5,11 +5,12 @@ ConfigService 实现本协议；Router 只读生效快照，不读草稿。
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import Literal, Protocol, runtime_checkable
 
 from ling.ports.model import SLOT_LABELS, ModelTarget, kind_supports_profile, slot_for_profile
+from ling.ports.model_routing import ModelRef, ModelRouting, message_endpoint
 
 
 class ResolutionSource(StrEnum):
@@ -61,6 +62,13 @@ class BindingMode(StrEnum):
 
     explicit = "explicit"
     slot = "slot"
+    fixed = "fixed"  # 不允许借用旧槽位
+    default = "default"
+    action = "action"  # 群聊选话跟随行动判断
+
+    @property
+    def indirect(self) -> bool:
+        return self in {BindingMode.slot, BindingMode.default, BindingMode.action}
 
 
 @dataclass(frozen=True)
@@ -566,6 +574,39 @@ class EffectiveConfig:
     life: LifePolicy = field(default_factory=LifePolicy)
     dialogue: DialoguePolicy = field(default_factory=DialoguePolicy)
 
+    model_routing: ModelRouting = field(default_factory=ModelRouting)
+    # 仅在准备发言时生成的临时快照。后台任务及旧版借用关系读原始绑定。
+    speech_endpoint: str | None = None
+
+    def for_speech(self, endpoint: str) -> EffectiveConfig:
+        if self.speech_endpoint == endpoint:
+            return self
+        return replace(self, speech_endpoint=endpoint)
+
+    def for_window(self, window: object) -> EffectiveConfig:
+        channel = getattr(window, "channel", "") or ""
+        instance = getattr(window, "origin_instance_id", None)
+        if instance and (getattr(window, "origin_status", None) != "known"
+                         or getattr(window, "origin_scope", None) != channel):
+            instance = None
+            if channel in {"qqbot", "onebot"}:
+                return self.for_speech("")
+        return self.for_speech(message_endpoint(channel, instance))
+
+    def _speech_binding(self, profile: str) -> ProfileBinding | None:
+        if profile != "dialogue.fast" or self.speech_endpoint is None:
+            return None
+        own = self.binding(profile)
+        if self.model_routing.paused or (own and not own.enabled):
+            return ProfileBinding(profile, "", "", enabled=False)
+        _, choice = self.model_routing.choice(self.speech_endpoint)
+        if choice is None:
+            return None
+        return ProfileBinding(
+            profile, choice.provider_id, choice.model_id,
+            choice.fallback_provider_id, choice.fallback_model_id, mode=BindingMode.fixed,
+        )
+
     def binding(self, profile: str) -> ProfileBinding | None:
         return self.profiles.get(profile)
 
@@ -579,14 +620,19 @@ class EffectiveConfig:
 
     def _followed_profile(self, profile: str) -> str | None:
         own = self.binding(profile)
+        if own and own.enabled and own.mode is BindingMode.action and profile == "dialogue.group":
+            return "life.action"
         if own is None or (own.enabled and own.follows_slot):
             return self.default_parent(profile)
         return None
 
     def routing_binding(self, profile: str) -> ProfileBinding | None:
         """运行时备用模型只取自当前负责选型的显式绑定。"""
+        override = self._speech_binding(profile)
+        if override:
+            return override if override.enabled else None
         binding = self.binding(self._followed_profile(profile) or profile)
-        if binding and binding.enabled and not binding.follows_slot:
+        if binding and binding.enabled and not binding.mode.indirect:
             return binding
         return None
 
@@ -635,8 +681,11 @@ class EffectiveConfig:
 
     def resolve_profile(self, profile: str) -> ResolvedProfile:
         """生活职责沿用原调用路径。单独指定或停用后不再借用原模型。"""
+        override = self._speech_binding(profile)
+        if override:
+            return self._strict_choice(profile, override)
         parent = self._followed_profile(profile)
-        resolved = self._resolve_base(parent or profile)
+        resolved = self.resolve_profile(parent) if parent else self._resolve_base(profile)
         if parent is None and profile not in PROFILE_FOLLOWS:
             return resolved
         if resolved.usable and resolved.provider_id:
@@ -659,6 +708,21 @@ class EffectiveConfig:
             provider_id=resolved.provider_id,
             model_id=resolved.model_id,
             reason=resolved.reason if resolved.usable else "跟随的职责不可用，请检查其配置或单独指定模型",
+        )
+
+    def _strict_choice(self, profile: str, ref: ModelRef | ProfileBinding | None) -> ResolvedProfile:
+        if isinstance(ref, ProfileBinding) and not ref.enabled:
+            return ResolvedProfile(profile, ResolutionSource.unavailable, enabled=False, reason="已停用")
+        if ref and self.is_usable(ref.provider_id, ref.model_id):
+            kind = self.providers[ref.provider_id].kind
+            if (self.test_mode or kind != "fake") and kind_supports_profile(kind, profile):
+                source = ResolutionSource.inherited if isinstance(ref, ModelRef) else ResolutionSource.explicit
+                return ResolvedProfile(profile, source, ref.provider_id, ref.model_id)
+        return ResolvedProfile(
+            profile, ResolutionSource.unavailable,
+            requested_provider_id=ref.provider_id if ref else None,
+            requested_model_id=ref.model_id if ref else None,
+            reason="所选模型不可用，请检查连接、型号和能力" if ref else "请先设置默认模型",
         )
 
     def _resolve_base(self, profile: str) -> ResolvedProfile:
@@ -690,6 +754,9 @@ class EffectiveConfig:
         if resolved.source is not ResolutionSource.unavailable or resolved.enabled is False:
             return resolved
 
+        own = self.binding(profile)
+        if own and own.mode in {BindingMode.fixed, BindingMode.default}:
+            return resolved
         donor_profile = LEGACY_BORROW_FROM.get(profile)
         if donor_profile is None:
             return resolved
@@ -744,6 +811,11 @@ class EffectiveConfig:
                 reason="这个职责被停用了：在「职责绑定」里重新打开它",
                 enabled=False,
             )
+
+        if binding and binding.mode is BindingMode.default:
+            return self._strict_choice(profile, self.model_routing.default_model)
+        if binding and binding.mode is BindingMode.fixed:
+            return self._strict_choice(profile, binding)
 
         # 只有 `mode=explicit` 的绑定才参与第 1 步。`mode=slot` 的绑定里
         # 即使残留着 model_id 也不该有任何作用（那是它切过来之前的样子）。

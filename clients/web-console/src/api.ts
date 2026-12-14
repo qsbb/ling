@@ -1130,6 +1130,7 @@ export const api = {
     if (options?.attachmentEvidenceIds && options.attachmentEvidenceIds.length > 0) {
       body.attachment_evidence_ids = options.attachmentEvidenceIds;
     }
+    if (options?.voiceCall) body.voice_call = true;
     if (options?.stickerId) body.sticker_id = options.stickerId;
     return postStream(
       `/v1/sessions/${encodeURIComponent(sessionId)}/turns`,

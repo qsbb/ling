@@ -131,7 +131,8 @@ async def build_speech(
                 detail = "直播语音未就绪，请检查模型、TTS 和角色音色"
             else:
                 parts = []
-                async for chunk, outcome in router.stream(effective, profile="dialogue.fast", messages=[
+                speech = effective.for_speech("live:bilibili")
+                async for chunk, outcome in router.stream(speech, profile="dialogue.fast", messages=[
                     ChatMessageIn(
                         role="system",
                         content=PUBLIC_PROMPT + (COMPANION_PROMPT if run.runtime.get("role") == "companion" else "")

@@ -983,7 +983,7 @@ export function ChatPage({
             open={!platform && voiceCallOpen && !session?.receive_only}
             busy={busy}
             lastReplyText={latestActorMessage?.text || ''}
-            onSendText={(text) => handleSend(text)}
+            onSendText={(text) => handleSend(text, { voiceCall: true })}
             onInterrupt={() => chat.stop()}
             onOpenModelSettings={() => {
               setVoiceCallOpen(false);

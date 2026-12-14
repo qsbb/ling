@@ -119,7 +119,7 @@ def action_formats(actions: list[str]) -> str:
 
 async def _decision(
     settings: Settings, router: ModelRouter | None, prompt: str, data: dict, *,
-    profile: str, action_tools=(), wire_rows=None, timeout: float = 20.0,
+    profile: str, action_tools=(), wire_rows=None, timeout: float = 20.0, speech_endpoint: str | None = None,
 ) -> dict:
     if router is None:
         return {}
@@ -132,6 +132,8 @@ async def _decision(
         ).effective()
         persona = await PersonaService(session).get_or_none(PersonaIdSnapshot(cfg.persona_id))
         context = {**_life_persona(persona), **data}
+    if speech_endpoint is not None:
+        cfg = cfg.for_speech(speech_endpoint)
     local_choices = (
         action_choice.definitions(data.get("工具", [])) if cfg.dialogue.tools_enabled else ()
     )

@@ -67,6 +67,7 @@ SSE_HEADERS = {
 
 
 class SendTurnBody(BaseModel):
+    voice_call: bool = False
     client_turn_id: str = Field(min_length=1, max_length=128)
     text: str = Field(default="", max_length=8000)
     reply_to_message_id: IdStr | None = None
@@ -1126,9 +1127,14 @@ async def send_transcribed_turn(
     )
 
     snapshot = await runtime_window_snapshot(config, window.id)
-    effective = snapshot.config
+    if body.voice_call and (
+        window.visibility not in {"subject_private", "window_private"} or source_message_id
+        or attachments_json or reply_reference is not None
+    ):
+        raise LingError(ErrorCode.invalid_request, "网页通话仅支持私聊中的实时转写", status_code=422)
+    effective = snapshot.config.for_speech("realtime:web" if body.voice_call else "message:web")
     persona_id = snapshot.persona
-    decision_config: ConfigReader = FixedConfigReader(effective)
+    decision_config: ConfigReader = FixedConfigReader(snapshot.config)
 
     # --- 接话决策：确定性硬规则优先，模型只在弹性区间参与 ---
     # 设计文档 §6.1 候选：回答/澄清/沉默/延后；§1 第 7 条：确定性代码最终裁决。
@@ -1148,7 +1154,7 @@ async def send_transcribed_turn(
             direct_inbound_debug=effective.dialogue.direct_inbound_debug,
             combine_private=(
                 window.channel == "web" and window.visibility in {"subject_private", "window_private"}
-                and not attachments_json and reply_reference is None and can_share_dialogue(snapshot, text)
+                and not attachments_json and reply_reference is None and can_share_dialogue(snapshot, text, effective)
             ),
         )
     else:
@@ -1157,6 +1163,7 @@ async def send_transcribed_turn(
     turn = await conversation.create_turn(
         window.id, client_turn_id=body.client_turn_id, config_revision=effective.revision
     )
+    turn.speech_endpoint = effective.speech_endpoint
     user_msg = await conversation.adopt_input(
         source_message_id, window.id,
         role="user",
@@ -1570,7 +1577,8 @@ async def retry_turn(
     )
 
     snapshot = await runtime_window_snapshot(config, window.id)
-    effective = snapshot.config
+    effective = snapshot.config.for_speech("realtime:web" if turn.speech_endpoint == "realtime:web"
+                                           else "message:web")
     persona_id = snapshot.persona
     messages = await conversation.list_messages(window.id, limit=400)
     user_text = ""

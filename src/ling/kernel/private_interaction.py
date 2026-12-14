@@ -10,12 +10,17 @@ from ling.kernel.autonomy import Followup
 from ling.ports.model import ProviderKind, kind_supports_profile
 
 if TYPE_CHECKING:
+    from ling.ports.config import EffectiveConfig
     from ling.settings.window_policy import RuntimeWindowSnapshot
 
 
-def can_share_dialogue(snapshot: RuntimeWindowSnapshot, text: str) -> bool:
+def can_share_dialogue(
+    snapshot: RuntimeWindowSnapshot, text: str, speech: EffectiveConfig | None = None,
+) -> bool:
     """Use a common prompt only when both decisions can see the same material."""
     config = snapshot.config
+    if speech and (speech.model_routing.paused or speech.model_routing.choice(speech.speech_endpoint or "")[1]):
+        return False
     if (not config.dialogue.private_may_stay_silent or config.dialogue.direct_inbound_debug
             or text.lstrip().startswith("/") or "://" in text):
         return False

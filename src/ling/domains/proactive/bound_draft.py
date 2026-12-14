@@ -128,6 +128,7 @@ async def draft_bound_pending(
             window, audio_supported = target
             selected_target = target_fingerprint(window)
             snapshot = await runtime_window_snapshot(config, window.id)
+            speech = snapshot.config.for_window(window)
             voice_hint, voice_allowed = await voice_help_for(window, snapshot, audio_supported)
             activity: ActivityDraftInput | None = None
             async with session_scope() as session:
@@ -184,7 +185,7 @@ async def draft_bound_pending(
             if contact == "draft":
                 text = await draft_for(
                     None, opportunity=opportunity, router=router,
-                    config_reader=FixedConfigReader(snapshot.config),
+                    config_reader=FixedConfigReader(speech),
                     persona=persona.decision_context(
                         "private", purpose="proactive", decision=activity is not None,
                     ) if persona is not None else "",

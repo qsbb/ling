@@ -162,7 +162,7 @@ async def transcript(
             "可用动作": actions,
             "上次设备回执": s.last_result,
         },
-        profile="dialogue.fast",
+        profile="dialogue.fast", speech_endpoint="realtime:embodiment",
     )
     if not s.perception_active("microphone") or s.current_turn_id != tid:
         return {"state": "ignored"}

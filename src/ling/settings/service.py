@@ -51,6 +51,7 @@ from ling.ports.model import (
     required_capability,
     slot_for_profile,
 )
+from ling.ports.model_routing import TEXT_ROLES, ModelRouting, SpeechChoice
 
 # 可用的供应商协议：**从 `ProviderKind` 推导**，不在这里再抄一份。
 #
@@ -540,6 +541,7 @@ class ConfigService:
         providers: list[dict] | None = None,
         profiles: list[dict] | None = None,
         slots: list[dict] | None = None,
+        model_routing: ModelRouting | None = None,
         test_mode: bool | None = None,
         log_access_denials: bool | None = None,
         memory: dict | None = None,
@@ -555,6 +557,7 @@ class ConfigService:
             providers=providers,
             profiles=profiles,
             slots=slots,
+            model_routing=model_routing,
             memory=memory,
             life=life,
             dialogue=dialogue,
@@ -583,6 +586,7 @@ class ConfigService:
         providers: list[dict] | None = None,
         profiles: list[dict] | None = None,
         slots: list[dict] | None = None,
+        model_routing: ModelRouting | None = None,
         test_mode: bool | None = None,
     ) -> EffectiveConfig:
         """按**当前草稿**算每个职责的生效模型。**只算，不写库。**
@@ -606,6 +610,7 @@ class ConfigService:
             providers=providers,
             profiles=profiles,
             slots=slots,
+            model_routing=model_routing,
             test_mode=test_mode,
         )
         return effective_from_payload(
@@ -697,7 +702,7 @@ class ConfigService:
             if isinstance(entry, dict)
         }
         for binding in payload.get("profiles") or []:
-            if _binding_mode(binding) is BindingMode.explicit and binding.get("enabled", True):
+            if not _binding_mode(binding).indirect and binding.get("enabled", True):
                 assigned.update([binding.get("provider_id"), binding.get("fallback_provider_id")])
         enabled_by_capability: dict[ModelCapability, list[str]] = {}
         for pid, cfg in providers.items():
@@ -719,6 +724,18 @@ class ConfigService:
                 )
             )
 
+        routing = ModelRouting.model_validate(payload.get("model_routing", {}))
+        for ref in (routing.default_model, *routing.scenes.values(), *routing.groups):
+            if not ref:
+                continue
+            ids = [ref.provider_id]
+            if isinstance(ref, SpeechChoice) and ref.fallback_provider_id:
+                ids.append(ref.fallback_provider_id)
+            for pid in ids:
+                kind = str(providers.get(pid, {}).get("kind", ""))
+                if (not kind_supports_profile(kind, "dialogue.fast")
+                        or (kind == "fake" and not payload.get("test_mode"))):
+                    issues.append(ValidationIssue("model_routing", f"连接 {pid} 无法用于文本生成"))
         seen_profiles: set[str] = set()
         for raw in payload.get("profiles", []):
             prof = raw.get("profile", "")
@@ -729,6 +746,14 @@ class ConfigService:
                 issues.append(ValidationIssue(f"profiles.{prof}", "同一职责只能绑定一次"))
             seen_profiles.add(prof)
             mode = _binding_mode(raw)
+            if mode is BindingMode.default:
+                if prof not in TEXT_ROLES or not routing.default_model:
+                    issues.append(ValidationIssue(f"profiles.{prof}", "请先配置默认模型，且仅用于文本职责"))
+                continue
+            if mode is BindingMode.action:
+                if prof != "dialogue.group":
+                    issues.append(ValidationIssue(f"profiles.{prof}", "仅群聊选话可跟随行动判断"))
+                continue
             if mode is BindingMode.slot:
                 # 「跟随槽位」时 provider/model 不参与解析，校验它们毫无意义
                 # （而且会误导：填着旧值却根本不生效）。只需要确认这个职责
@@ -808,6 +833,11 @@ class ConfigService:
             # 读的时候被忽略即可——不必因为一份旧 payload 就报错。
             fb_pid = raw.get("fallback_provider_id")
             fb_model = (raw.get("fallback_model_id") or "").strip()
+            if mode is BindingMode.fixed and fb_pid:
+                if prof in {"perception.vision", "perception.video"} and pid != fb_pid:
+                    issues.append(ValidationIssue(f"profiles.{prof}", "原始媒体的备用仅限同一供应商"))
+                if (pid, bound_model) == (fb_pid, fb_model):
+                    issues.append(ValidationIssue(f"profiles.{prof}", "备用模型与首选相同"))
             if fb_model and not fb_pid:
                 issues.append(ValidationIssue(
                     f"profiles.{prof}.fallback_provider_id", "请选择回退模型所属的供应商"
@@ -1246,6 +1276,7 @@ def payload_from_effective(config: EffectiveConfig) -> dict:
             for key in SLOT_ORDER
             if key.value in slots and slots[key.value].configured
         ],
+        "model_routing": config.model_routing.model_dump(mode="json"),
         "test_mode": config.test_mode,
         "log_access_denials": config.log_access_denials,
         "persona_id": config.persona_id,
@@ -1261,6 +1292,7 @@ def _apply_patch(
     providers: list[dict] | None = None,
     profiles: list[dict] | None = None,
     slots: list[dict] | None = None,
+    model_routing: ModelRouting | None = None,
     memory: dict | None = None,
     life: dict | None = None,
     dialogue: dict | None = None,
@@ -1272,6 +1304,8 @@ def _apply_patch(
     ``save_draft`` 与 ``resolve_preview`` 共用它——预览和保存要是各写一份
     合并逻辑，迟早分叉，于是预览说"会生效"、保存后却是另一回事。
     """
+    if model_routing is not None:
+        payload["model_routing"] = model_routing.model_dump(mode="json")
     if memory is not None:
         payload["memory"] = _merge_memory(payload["memory"], memory)
 
@@ -1336,24 +1370,26 @@ def _apply_patch(
                     )
                 merged_profiles.pop(prof, None)
                 continue
+            if mode not in set(BindingMode):
+                raise LingError(ErrorCode.invalid_request, "未知的模型分配方式", status_code=422)
             merged_profiles[prof] = {
                 "profile": prof,
                 # `mode=slot` 时这两项**没有意义**，一律清成空串：留着旧值
                 # 会让"跟随槽位"看起来像是还在用那个模型（修订历史里也是）。
                 "provider_id": (
                     ""
-                    if mode == BindingMode.slot.value
+                    if BindingMode(mode).indirect
                     else raw.get("provider_id", existing.get("provider_id", ""))
                 ),
                 "model_id": (
                     ""
-                    if mode == BindingMode.slot.value
+                    if BindingMode(mode).indirect
                     else raw.get("model_id", existing.get("model_id", ""))
                 ),
-                "fallback_provider_id": None if mode == BindingMode.slot.value else raw.get(
+                "fallback_provider_id": None if BindingMode(mode).indirect else raw.get(
                     "fallback_provider_id", existing.get("fallback_provider_id")
                 ),
-                "fallback_model_id": None if mode == BindingMode.slot.value else raw.get(
+                "fallback_model_id": None if BindingMode(mode).indirect else raw.get(
                     "fallback_model_id", existing.get("fallback_model_id")
                 ),
                 "enabled": bool(raw.get("enabled", existing.get("enabled", True))),
@@ -1464,10 +1500,10 @@ def effective_from_payload(
         mode = _binding_mode(raw)
         profiles[prof] = ProfileBinding(
             profile=prof,
-            provider_id="" if mode is BindingMode.slot else raw.get("provider_id", ""),
-            model_id="" if mode is BindingMode.slot else raw.get("model_id", ""),
-            fallback_provider_id=None if mode is BindingMode.slot else raw.get("fallback_provider_id"),
-            fallback_model_id=None if mode is BindingMode.slot else raw.get("fallback_model_id"),
+            provider_id="" if mode.indirect else raw.get("provider_id", ""),
+            model_id="" if mode.indirect else raw.get("model_id", ""),
+            fallback_provider_id=None if mode.indirect else raw.get("fallback_provider_id"),
+            fallback_model_id=None if mode.indirect else raw.get("fallback_model_id"),
             enabled=bool(raw.get("enabled", True)),
             mode=mode,
         )
@@ -1476,6 +1512,7 @@ def effective_from_payload(
         providers=providers,
         profiles=profiles,
         slots=_slot_entries(payload.get("slots")),
+        model_routing=ModelRouting.model_validate(payload.get("model_routing", {})),
         test_mode=bool(payload.get("test_mode", False)),
         # 旧修订没有这个键：退回环境变量给的默认值（默认 True），
         # 而不是把"没配过"当成"关掉"。

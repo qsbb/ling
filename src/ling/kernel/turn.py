@@ -378,6 +378,9 @@ def _snapshot_model_info(
     info["provider_id"] = getattr(resolved, "provider_id", None)
     info["model_id"] = getattr(resolved, "model_id", None)
     info["source"] = getattr(getattr(resolved, "source", None), "value", None)
+    if profile == "dialogue.fast" and getattr(config, "speech_endpoint", None):
+        info["speech_endpoint"] = config.speech_endpoint
+        info["speech_source"] = config.model_routing.choice(config.speech_endpoint or "")[0]
     return info
 
 
@@ -1233,6 +1236,8 @@ class TurnCoordinator:
                 # 两个判断必须同源——分开写就有"上下文按群聊组装、署名按私聊
                 # 省略"（或反过来）的可能，而那种不一致不会报错，只会让输出
                 # 看起来莫名其妙。
+                if profile == "dialogue.fast" and config.speech_endpoint is None:
+                    config = config.for_window(window)
                 is_group_window = is_group_visibility(window.visibility)
                 choose_in_reply = (
                     choose_in_reply and not is_group_window and not direct_inbound_debug

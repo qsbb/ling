@@ -1264,7 +1264,9 @@ class InboundBridge:
                     not is_group and window.channel in {"qqbot", "onebot"}
                     and ticket is None and resume_message_id is None and command is None
                     and not (has_new_audio or media_ids or media_note or share_hint or poke_banter)
-                    and reply_reference is None and can_share_dialogue(runtime_snapshot, text)
+                    and reply_reference is None and can_share_dialogue(
+                        runtime_snapshot, text, runtime_snapshot.config.for_window(window),
+                    )
                 ),
                 observed_input=share_hint,
                 channel_mentioned=envelope.mentions_actor,
@@ -1370,7 +1372,7 @@ class InboundBridge:
         conversation = ConversationService(
             self._session, actor_id=self._actor_id, persona_id=self._persona_id
         )
-        effective = runtime_snapshot.config
+        effective = runtime_snapshot.config.for_window(window)
         if is_group and not effective.dialogue.group_reply_delivery_enabled:
             # 角色愿意回应与用户允许发送是两件事。收下并标记已读，避免
             # 开启发送后再处理旧消息，也不把从未发出的正文写进对话。

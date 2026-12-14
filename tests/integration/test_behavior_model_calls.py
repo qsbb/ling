@@ -77,7 +77,7 @@ async def test_private_action_and_expression_models(logged_in, monkeypatch, endp
 
 
 @pytest.mark.parametrize(
-    "case", ["success", "blocked", "choice-revoked", "choice-down", "reply-down"]
+    "case", ["success", "routed", "blocked", "choice-revoked", "choice-down", "reply-down"]
 )
 async def test_group_trial_never_replays_an_external_action(case):
     calls = []
@@ -112,6 +112,11 @@ async def test_group_trial_never_replays_an_external_action(case):
         },
     )
     cfg = replace(cfg, dialogue=replace(cfg.dialogue, group_mention_requires_reply=False))
+    if case == "routed":
+        from ling.ports.model_routing import ModelRouting, SpeechGroup
+
+        group = SpeechGroup(endpoints=("message:onebot:desk",), provider_id="p", model_id="qq")
+        cfg = replace(cfg, model_routing=ModelRouting(groups=(group,)))
     if case == "blocked":
         cfg.profiles["dialogue.group"] = ProfileBinding(
             "dialogue.group", "p", "group", enabled=False
@@ -124,7 +129,7 @@ async def test_group_trial_never_replays_an_external_action(case):
     try:
         reply = await fresh_draft(
             app,
-            SimpleNamespace(message="在吗"),
+            SimpleNamespace(message="在吗", receiver=SimpleNamespace(instance_id="desk")),
             cfg,
             "expression-only",
             Situation(availability="available"),
@@ -137,9 +142,11 @@ async def test_group_trial_never_replays_an_external_action(case):
     expected = (
         []
         if case == "blocked"
+        else first + [("dialogue.fast", "qq")]
+        if case == "routed"
         else first + [("dialogue.fast", "talk")]
         if case in {"success", "reply-down"}
         else first
     )
     assert calls == expected
-    assert (bool(reply and reply[1])) == (case == "success")
+    assert (bool(reply and reply[1])) == (case in {"success", "routed"})
