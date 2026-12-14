@@ -2291,6 +2291,7 @@ class TurnCoordinator:
                                 "gate": tool_ledger.availability.reason if tool_ledger.availability else "unavailable",
                                 "eligible": [t.name for t in tool_ledger.availability.tools] if tool_ledger.availability else [],
                                 "requests": wire_rows,
+                                "order": tool_ledger.order,
                                 "executed": [{k: v for k, v in e.items() if k != "provider_call_id"}
                                              for e in tool_ledger.executed],
                                 "rejected": [dict(tool_id=(e.get("tool_id","") if e.get("tool_id") in {d.name for d in (tool_ledger.availability.tools if tool_ledger.availability else ())} else "unoffered"), code=e.get("code","")) for e in tool_ledger.rejected],
@@ -5125,10 +5126,10 @@ def _tool_metadata(name: str, args: dict, spec: ToolSpec, result: ToolResult) ->
             options = spec.input_schema.get("properties", {}).get("source", {}).get("enum", [])
             selected = options[0] if options else None
         info = {"source": str(selected)} if selected in ("brave", "browser", "bilibili") else {}
-        if data.get("results") == []:
+        if str(result.outcome) == "succeeded" and data.get("results") == []:
             info["search_state"] = "empty"
-        elif "open_result" in args:
-            info["search_state"] = "unreadable" if data.get("page_error") else "open"
+        elif "open_result" in args and str(result.outcome) == "succeeded":
+            info["search_state"] = "open" if data.get("page") and not data.get("page_error") else "unreadable"
         elif selected == "bilibili" and result.detail and "B 站当前限流" in result.detail:
             info["search_state"] = "limited"
         return info
@@ -5474,6 +5475,7 @@ class _ToolLedger:
     external_tool_ids: frozenset[str] = frozenset()
     turn_tool_ids: frozenset[str] = frozenset()
     approved_private: frozenset[str] = frozenset()
+    order: list[str] = field(default_factory=list)
     executed: list[dict[str, str]] = field(default_factory=list)
     rejected: list[dict[str, str]] = field(default_factory=list)
     forwarded: list[PromptToolResult] = field(default_factory=list)
@@ -5487,6 +5489,7 @@ class _ToolLedger:
 
     def note(self, *, provider_call_id: str, tool_id: str, outcome: str,
              metadata: dict[str, str] | None = None) -> None:
+        self.order.append("executed")
         self.executed.append(
             {
                 "provider_call_id": provider_call_id,
@@ -5518,6 +5521,7 @@ class _ToolLedger:
             )
 
     def reject(self, *, provider_call_id: str, tool_id: str, code: str) -> None:
+        self.order.append("rejected")
         self.rejected.append(
             {
                 "provider_call_id": provider_call_id,

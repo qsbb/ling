@@ -19,6 +19,7 @@ const labels: Record<string, string> = {
 const states: Record<string, string> = {
   succeeded: '已完成', failed: '未成功', empty: '没有找到结果', unknown: '结果待核实', timeout: '请求超时',
   rejected: '未执行', skipped: '已跳过', cancelled: '已取消', expired: '已过期', blocked: '受限',
+  awaiting_confirmation: '待确认', denied: '已拒绝', submitted: '已提交', observed: '已读取', dispatching: '正在提交',
   needs_confirmation: '待确认', proposed: '待确认', pending: '等待回执', unsupported: '平台不支持',
   limited: '触发限流', unreadable: '页面无法读取', open: '已打开网页',
 };
@@ -33,12 +34,13 @@ function location(scope: ToolScope | null) {
 
 function result(step: ToolStep) {
   if (step.recall) return step.recall === 'succeeded' ? '已撤回' : '撤回' + (states[step.recall] ?? '待核实');
-  return states[step.result ?? step.status] ?? '结果待核实';
+  const detail = step.status === 'succeeded' || step.result === 'limited' ? step.result : undefined;
+  return states[detail ?? step.status] ?? '结果待核实';
 }
 
 function description(step: ToolStep) {
   const action = sources[step.source ?? ''] ?? labels[step.tool] ?? '调用工具';
-  if (step.send) return `发送消息 · ${states[step.send] ?? '待核实'}　${result(step)}`;
+  if (step.send && step.recall) return `发送消息 · ${states[step.send] ?? '待核实'}　${result(step)}`;
   return `${action} · ${result(step)}`;
 }
 
@@ -50,7 +52,7 @@ function Recent({ item, busy, change }: {
   const last = steps.at(-1);
   if (!last || !main) return null;
   const title = main.recall ? '发送并撤回消息' : (labels[main.tool] ?? '调用工具');
-  const mixed = steps.some(step => step.status !== 'succeeded') && last.status === 'succeeded';
+  const mixed = steps.some(step => step.tool !== main.tool || step.status !== last.status);
   return (
     <details className="tool-event">
       <summary>

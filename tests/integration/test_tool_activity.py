@@ -203,3 +203,37 @@ async def test_private_lore_excludes_available_tools_only_in_granted_window(logg
     await wb._send(client, sibling, wb.TRIGGER)
     assert any(tools for _, tools, _ in capture)
     assert all(wb.KNOWN not in text for text, _, _ in capture)
+
+
+@pytest.mark.parametrize("case", ["open", "invalid", "mixed"])
+async def test_order_and_open_result_require_receipts(logged_in, endpoint, monkeypatch, case):
+    import json
+    from unittest.mock import AsyncMock
+
+    await _bind_model(logged_in, search_sources=None)
+    browser = AsyncMock(return_value=[{"title": "public", "url": "https://example.org", "snippet": "synthetic"}])
+    opened = AsyncMock(return_value={"page": {"text": "synthetic private marker"}})
+    monkeypatch.setattr(web_search, "search_browser", browser)
+    monkeypatch.setattr(web_search, "_open_page", opened)
+
+    def call(name, args, tag):
+        return ({"tool_calls": [{"index": 0, "id": tag, "type": "function",
+                "function": {"name": name, "arguments": json.dumps(args)}}]}, "tool_calls")
+
+    search = call("web_search", {"query": "显示器", "source": "browser"}, "look")
+    read = call("web_search", {"open_result": 1, "source": "browser"}, "read")
+    mixed = [call("unknown_fixture", {}, "reject"), call("clock_now", {}, "local")]
+    endpoint.script = {"open": [search, read], "invalid": [read], "mixed": mixed}[case] + [({"content": "收到。"}, "stop")]
+    await _turn(logged_in, await _window(logged_in))
+    response = await logged_in.client.get(BASE)
+    assert response.status_code == 200 and "synthetic" not in response.text
+    records = response.json()["events"][0]["steps"]
+    if case == "open":
+        browser.assert_awaited_once()
+        opened.assert_awaited_once()
+        assert records[-1]["result"] == "open" and records[-1]["status"] == "succeeded"
+    elif case == "invalid":
+        opened.assert_not_awaited()
+        assert records[-1]["status"] != "succeeded" and "result" not in records[-1]
+    else:
+        assert [entry["status"] for entry in records] == ["rejected", "succeeded"]

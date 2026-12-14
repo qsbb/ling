@@ -26,6 +26,7 @@ _TOOLS = (
     "qq_delete_msg", "qqbot_c2c_reply", "qqbot_recall_own", "unoffered",
 )
 _RESULTS = (
+    "awaiting_confirmation", "denied", "submitted", "observed", "dispatching",
     "succeeded", "failed", "blocked", "timeout", "unknown", "pending", "needs_confirmation",
     "proposed", "rejected", "cancelled", "expired", "unsupported", "empty", "skipped",
 )
@@ -54,7 +55,7 @@ def _step(item: dict, *, rejected: bool = False) -> dict:
     if name == "web.search":
         if item.get("source") in _SOURCES:
             step["source"] = item["source"]
-        if item.get("search_state") in ("empty", "limited", "unreadable", "open"):
+        if (state == "succeeded" and item.get("search_state") in ("empty", "unreadable", "open")) or item.get("search_state") == "limited":
             step["result"] = item["search_state"]
     if name in {"qq_send_msg", "qqbot_c2c_reply"}:
         for key in ("send", "recall"):
@@ -64,12 +65,15 @@ def _step(item: dict, *, rejected: bool = False) -> dict:
 
 
 def _steps(evidence: dict) -> list[dict]:
-    steps: list[dict] = []
+    batches = {}
     for key in ("executed", "rejected"):
         rows = evidence.get(key)
-        if isinstance(rows, list):
-            steps.extend(_step(row, rejected=key == "rejected") for row in rows[:24] if isinstance(row, dict))
-    return steps
+        batches[key] = [row for row in rows[:24] if isinstance(row, dict)] if isinstance(rows, list) else []
+    order = evidence.get("order")
+    if not isinstance(order, list) or any(order.count(k) != len(rows) for k, rows in batches.items()):
+        order = [key for key, rows in batches.items() for _ in rows]
+    return [_step(batches[key].pop(0), rejected=key == "rejected") for key in order
+            if isinstance(key, str) and batches.get(key)]
 
 
 def _independent_steps(receipts: list) -> tuple[datetime | None, list[dict]]:
