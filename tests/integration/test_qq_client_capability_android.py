@@ -14,7 +14,7 @@ from sqlalchemy import select
 
 from ling.infra.db import session_scope
 from ling.infra.models import DesktopDeviceRow, Operation, Window
-from ling.kernel.channel_actions import KIND, binding, digest, set_grants
+from ling.kernel.channel_actions import KIND, _permit, binding, digest, set_grants
 from tests.integration.test_desktop_tasks import linked as linked
 from tests.integration.test_qq_client_capability_bridge import (
     ACCOUNT,
@@ -61,6 +61,7 @@ async def test_old_windows_permission_is_not_a_new_phone_permission_and_only_mat
                     "source": win.id,
                     "target": win.id,
                     "binding": binding(win),
+                    "permit": _permit(logged_in.settings, win.id, win.id),
                     "revision": 1,
                     "digest": digest(
                         ["qq_membership_apply", binding(win), {"group_number": GROUP}]

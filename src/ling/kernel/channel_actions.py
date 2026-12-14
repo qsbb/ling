@@ -229,6 +229,7 @@ class Scope:
     origin: str
     revision: int
     source_binding: str | None = None
+    permit: str | None = None
 
 
 async def _source_withdrawn(db, scope: Scope) -> bool:
@@ -315,6 +316,9 @@ async def _bound(
     )
     if audience.mode.value == "sealed":
         raise ScopeError("sealed")
+    permit = _permit(settings, scope.source, target.id)
+    if not permit or (scope.permit is not None and permit != scope.permit):
+        raise ScopeError("emergency_stop_changed")
     connector = resolve(target) if resolve else None
     if inspect.isawaitable(connector):
         connector = await connector
@@ -400,7 +404,9 @@ async def _bound(
                     input_schema={"type": "object", "additionalProperties": False,
                                   "properties": {field: prop}, "required": [field]},
                 )
-    return target, connector, projected
+    if _permit(settings, scope.source, target.id) != permit:
+        raise ScopeError("emergency_stop_changed")
+    return target, connector, projected, permit
 
 
 async def _check_direct_target(db, scope: Scope, spec, args: dict) -> None:
@@ -497,7 +503,8 @@ async def inspect_operation(db: AsyncSession, settings: Settings, op_id: str) ->
             else {}
         )
         out["can_confirm"] = bool(
-            target and not any(str(v).startswith("不可核准") for v in out["objects"].values())
+            target and _permit_matches(settings, op.payload)
+            and not any(str(v).startswith("不可核准") for v in out["objects"].values())
         )
     receipts = (
         await db.scalars(
@@ -539,7 +546,8 @@ async def project_tools(
     scope = Scope(source.actor_id, subject, source.id, origin, grant["revision"], binding(source))
     async with independent_session_scope() as db:
         try:
-            _, _, specs = await _bound(db, scope, resolve, settings=settings)
+            _, _, specs, permit = await _bound(db, scope, resolve, settings=settings)
+            scope = replace(scope, permit=permit)
         except ScopeError:
             return []
     result: list[tuple[ToolSpec, ToolHandler]] = []
@@ -593,10 +601,21 @@ async def project_tools(
     return result
 
 
-def _stopped(settings, window: str) -> bool:
+def _permit(settings: Settings, source: str, target: str) -> str | None:
+    """Tie an action to both windows' stop generations, including the global stop."""
     from ling.kernel.tool_view import EMERGENCY_STOP_FILENAME, EmergencyStopRegistry
 
-    return EmergencyStopRegistry(settings.data_dir / EMERGENCY_STOP_FILENAME).is_stopped(window)
+    registry = EmergencyStopRegistry(settings.data_dir / EMERGENCY_STOP_FILENAME)
+    origin = registry.permit(source)
+    destination = origin if source == target else registry.permit(target)
+    if not origin or not destination:
+        return None
+    return digest([source, origin, target, destination])
+
+
+def _permit_matches(settings: Settings, payload: dict) -> bool:
+    return bool(payload.get("permit") and payload.get("source") and payload.get("target")
+                and payload["permit"] == _permit(settings, payload["source"], payload["target"]))
 
 
 async def _effective(db, settings) -> bool:
@@ -615,9 +634,9 @@ async def propose(settings: Settings, scope: Scope, resolve, name: str, args: di
         raise ScopeError("arguments_too_large")
     _review_args(args)
     async with independent_session_scope() as db:
-        if _stopped(settings, scope.source) or not await _effective(db, settings):
+        if not await _effective(db, settings):
             raise ScopeError("switch_off")
-        target, _, specs = await _bound(db, scope, resolve, settings=settings, lock=True)
+        target, _, specs, permit = await _bound(db, scope, resolve, settings=settings, lock=True)
         spec = specs.get(name)
         if spec is None or not Draft202012Validator(spec.input_schema).is_valid(args):
             raise ScopeError("not_granted_or_invalid_arguments")
@@ -722,6 +741,7 @@ async def propose(settings: Settings, scope: Scope, resolve, name: str, args: di
                 "revision": scope.revision,
                 "target": target.id,
                 "binding": binding(target),
+                "permit": permit,
                 "digest": digest([name, binding(target), args]),
                 "apply_key": apply_key,
                 "sealed": box.encrypt(json.dumps(args, ensure_ascii=False)),
@@ -800,12 +820,16 @@ async def dispatch(
             )
             await enqueue_activity_receipt(db, op)
             return public_operation(op)
-        scope = Scope(op.actor_id, str(op.subject_id), p["source"], p["origin"], p["revision"], p["binding"])
+        scope = Scope(op.actor_id, str(op.subject_id), p["source"], p["origin"], p["revision"],
+                      source_binding=p.get("binding"), permit=p.get("permit"))
         target = None
         try:
-            if _stopped(settings, scope.source) or not await _effective(db, settings):
+            # Legacy proposals carry no evidence that a stop never intervened.
+            if not _permit_matches(settings, p):
+                raise ScopeError("emergency_stop_changed")
+            if not await _effective(db, settings):
                 raise ScopeError("switch_off")
-            target, connector, specs = await _bound(
+            target, connector, specs, _ = await _bound(
                 db, scope, resolve, settings=settings, lock=True
             )
             spec = specs.get(p["tool"])
@@ -863,6 +887,11 @@ async def dispatch(
     try:
         from connectors.desktop.qq_actions import qq_execution_settings
 
+        if not _permit_matches(settings, p):
+            return await _finish(op_id, channel, {
+                "status": "denied", "evidence_type": "emergency_stop_changed",
+                "safe_summary": "急停状态已变化，原操作未派发",
+            })
         with qq_execution_settings(settings):
             result = await execute_capability(
                 connector=connector,
@@ -976,6 +1005,7 @@ async def valid_device_operation(
         )
         or op.payload.get("target") != window_id
         or op.payload.get("tool") != tool_id
+        or (not reconciliation and not _permit_matches(settings, op.payload))
     ):
         return False
     return await _current_grant(db, settings, op)
@@ -993,7 +1023,7 @@ async def _current_grant(db, settings, op):
         not source
         or not target
         or not origin_allowed(source, target)
-        or _stopped(settings, source.id)
+        or not _permit(settings, source.id, target.id)
     ):
         return False
     if await _source_withdrawn(

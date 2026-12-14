@@ -13,7 +13,7 @@ from connectors.sdk.qq_host import Frame, QQCompanion
 
 from ling.infra.db import session_scope
 from ling.infra.models import ConnectorInstance, Operation, Window
-from ling.kernel.channel_actions import KIND, binding, digest, set_grants
+from ling.kernel.channel_actions import KIND, _permit, binding, digest, set_grants
 from tests.integration.test_desktop_tasks import linked as linked
 from tests.integration.test_tools_turn_wiring import _bind_model
 
@@ -71,9 +71,12 @@ async def seed(settings):
     return win
 
 
+@pytest.mark.parametrize("permit", ["current", "missing", "expired"])
 async def test_paired_qq_application_requires_separate_grant_live_account_and_pending_receipt(
-    linked, logged_in, monkeypatch
+    linked, logged_in, monkeypatch, permit
 ):
+    from ling.kernel.tool_view import EMERGENCY_STOP_FILENAME, EmergencyStopRegistry
+
     owner, companion = linked
     monkeypatch.setattr(qq_actions, "get_settings", lambda: logged_in.settings)
     win = await seed(logged_in.settings)
@@ -99,6 +102,7 @@ async def test_paired_qq_application_requires_separate_grant_live_account_and_pe
                     tool="qq_membership_apply",
                     revision=1,
                     binding=binding(win),
+                    permit=None if permit == "missing" else _permit(logged_in.settings, win.id, win.id),
                     digest=digest(["qq_membership_apply", binding(win), {"group_number": GROUP}]),
                     target=win.id,
                     source=win.id,
@@ -122,12 +126,19 @@ async def test_paired_qq_application_requires_separate_grant_live_account_and_pe
     assert not await sdk.tick()
     assert await qq_actions.available_client_actions(**context) == {APPLY}
     assert (await apply("op_elsewhere", "54321"))["status"] == "denied"
+    if permit == "expired":
+        registry = EmergencyStopRegistry(logged_in.settings.data_dir / EMERGENCY_STOP_FILENAME)
+        registry.activate(win.id)
+        registry.clear(win.id)
     run = asyncio.create_task(apply("op_synthetic"))
     for _ in range(30):
         if await sdk.tick():
             break
         await asyncio.sleep(0.05)
     got = await run
+    if permit != "current":
+        assert got["status"] == "denied" and ui.crossed == 0
+        return
     assert got["status"] == "submitted" and got["evidence_type"] == "group_pending"
     assert (await apply("op_synthetic")) == got and ui.crossed == 1
     assert not await sdk.tick()
@@ -318,6 +329,7 @@ async def test_lost_ack_then_human_joins_does_not_complete_or_retry(linked, logg
                     "source": win.id,
                     "target": win.id,
                     "binding": binding(win),
+                    "permit": _permit(logged_in.settings, win.id, win.id),
                     "revision": 1,
                     "apply_key": digest(["onebot", ACCOUNT, GROUP]),
                     "digest": digest(
