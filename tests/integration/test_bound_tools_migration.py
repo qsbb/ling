@@ -26,8 +26,12 @@ async def test_legacy_unknown_not_granted_or_replayed_across_upgrade_downgrade()
             def migrate(connection):
                 scripts = _scripts()
                 head = scripts.get_current_head()
-                assert head == "0133_window_tool_limits"
-                assert scripts.get_revision(head).down_revision == "0132_onebot_intake"
+                assert head == "0137_autonomy_defaults"
+                assert scripts.get_revision(head).down_revision == "0136_model_calls"
+                assert scripts.get_revision("0136_model_calls").down_revision == "0135_speech_window"
+                assert scripts.get_revision("0135_speech_window").down_revision == "0134_speech_scopes"
+                assert scripts.get_revision("0134_speech_scopes").down_revision == "0133_window_tool_limits"
+                assert scripts.get_revision("0133_window_tool_limits").down_revision == "0132_onebot_intake"
                 assert scripts.get_revision("0132_onebot_intake").down_revision == "0131_speech_endpoint"
                 assert scripts.get_revision("0131_speech_endpoint").down_revision == "0130_console_operations"
                 assert scripts.get_revision("0130_console_operations").down_revision == "0129_profile_usage"
@@ -95,7 +99,7 @@ async def test_legacy_unknown_not_granted_or_replayed_across_upgrade_downgrade()
                             (actor_id, instance_id, owner_subject_id, account_digest, epoch, updated_at)
                         VALUES ('fixture', 'default', 'owner', 'digest', 3, now())
                     """))
-                    limits = scripts.get_revision(head).module
+                    limits = scripts.get_revision("0133_window_tool_limits").module
                     limits.upgrade()
                     limits.downgrade()
                     limits.upgrade()
