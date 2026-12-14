@@ -33,6 +33,7 @@ x-app-env: &app-env
   LING_COOKIE_SECURE: ${LING_COOKIE_SECURE:-0}
   LING_WEB_DIST: /app/web
   LING_DATA_DIR: /data
+  LING_GROUP_HISTORY_SOCKET: ${LING_GROUP_HISTORY_SOCKET:-}
   LING_PROJECT_ROOT: /app
   LING_FORWARDED_ALLOW_IPS: ${LING_FORWARDED_ALLOW_IPS:-}
   # 单个请求体上限（字节）。默认 32MiB，等于原 nginx 的 `client_max_body_size 32m`。

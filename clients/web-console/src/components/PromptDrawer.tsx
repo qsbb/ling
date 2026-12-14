@@ -359,6 +359,7 @@ export function PromptSnapshotBody({
   return (
     <div className="prompt-drawer__snapshot" data-testid="prompt-snapshot">
       <PromptSummary snapshot={snapshot} />
+      {snapshot.note && !!snapshot.sections?.length && <p>{snapshot.note}</p>}
       {snapshot.memory_recall ? (
         <details>
           <summary>原话回查</summary>

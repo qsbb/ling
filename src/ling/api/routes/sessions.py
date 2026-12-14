@@ -1020,6 +1020,17 @@ async def get_message_prompt(
             })
         if raw_context.get("experience_direct_reply") is True:
             note = "这条回复来自记忆回查，本轮没有调用生成模型。"
+        status = raw_context.get("group_history_status")
+        reason = {
+            "verified": "仅可补查本群已核验的来源。",
+            "disabled": "本轮未启用共同约定补查。",
+            "unavailable": "平台未证明当前全群可读，已跳过共同约定补查。",
+            "no_sources": "没有匹配的有效原消息，已跳过共同约定补查。",
+            "mismatch": "群或接收账号无法核对，已跳过共同约定补查。",
+            "not_checked": "本轮没有群历史证明，已跳过共同约定补查。",
+        }.get(status) if isinstance(status, str) else None
+        if reason:
+            note = (note or "") + reason
     return PromptSnapshotOut(
         state=PromptSnapshotState.available,
         message_id=message_id,

@@ -295,6 +295,9 @@ async def test_group_revision_depends_on_every_contributor_and_does_not_follow_a
     from tests.integration.test_relationship_reflection import _seed_exchange
 
     class Connector:
+        connector_id = instance_id = "onebot"
+        configured_account_id = "100200300"
+
         async def whole_group_history(self, ref):
             return frozenset({"platform-1", "platform-2"})
 
@@ -302,6 +305,7 @@ async def test_group_revision_depends_on_every_contributor_and_does_not_follow_a
     await _allow_group_history(logged_in)
     wid = await _group_window(logged_in)
     async with session_scope() as db:
+        (await db.get_one(Window, wid)).platform_account_ref = "100200300"
         db.add_all([Subject(id=s, display_name="同名", trust_level="known") for s in ("one", "two")])
     for index, author in enumerate(("one", "two"), 1):
         async with session_scope() as db:

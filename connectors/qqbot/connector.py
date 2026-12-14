@@ -688,6 +688,11 @@ class QQBotConnector(ChannelConnector):
         mid = event_id.rsplit(":", 1)[-1]
         return mid if NATIVE.fullmatch(mid) else None
 
+    async def whole_group_history(self, window_ref: str) -> frozenset[str] | None:
+        from connectors.group_history import whole_group_history
+
+        return await whole_group_history(self, window_ref)
+
     @property
     def configured_account_id(self) -> str:
         return self._config.app_id.strip()

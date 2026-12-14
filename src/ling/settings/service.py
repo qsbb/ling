@@ -1674,7 +1674,8 @@ def _memory_policy(raw: object) -> MemoryPolicy:
     defaults = MemoryPolicy()
     mode = data.get("shared_events")
     return MemoryPolicy(
-        shared_events=mode if mode in ("off", "shadow", "enabled") else defaults.shared_events,        relative_score_floor=_clamp(
+        shared_events=mode if mode in ("off", "shadow", "enabled") else defaults.shared_events,
+        relative_score_floor=_clamp(
             "relative_score_floor",
             data.get("relative_score_floor"),
             defaults.relative_score_floor,
@@ -1711,7 +1712,7 @@ def _policy_to_dict(policy: MemoryPolicy) -> dict[str, float | int | str]:
         "recency_half_life_days": policy.recency_half_life_days,
         "max_retention_days": policy.max_retention_days,
         "max_injected_memories": policy.max_injected_memories,
-        **({"shared_events": policy.shared_events} if policy.shared_events != "off" else {}),
+        "shared_events": policy.shared_events,
     }
 
 

@@ -262,6 +262,7 @@ class GroupHistoryAccess:
 
     window_id: str
     source_ids: frozenset[str]
+    status: str = "verified"
 
 
 @runtime_checkable

@@ -64,6 +64,7 @@ async def test_shared_arrangement_uses_linked_sources_and_whole_group_access(
     hidden = "私人信物北冕钥匙"
     original = f"提议周六在{old_place}见面"
     changed = f"改到周日在{new_place}见面"
+    await _publish(env, "off")
     await _say(env, 800, "提议周五在白石书店见面", user=person_a)
     await _publish(env, "shadow")
     await _say(env, 801, original, user=person_a)

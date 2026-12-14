@@ -77,6 +77,6 @@ async def test_poll_reply_compiles_only_current_group_history(logged_in, monkeyp
         assert not connector.sent and connector.attempted == 0
     else:
         assert len(connector.sent) == 1 and connector.sent[0].window_ref == GROUP_REF
-    readable = proof in {"current", "known", "switch_after_compile", "missing_origin"}
+    readable = proof in {"current", "known", "switch_after_compile"}
     assert compiled == [frozenset({shared}) if readable else frozenset()]
     assert refs == ([GROUP_REF] if readable or proof in {"unknown", "stale"} else [])

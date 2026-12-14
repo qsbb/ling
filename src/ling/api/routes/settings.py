@@ -478,10 +478,7 @@ async def get_config(auth: CurrentAuth, config: ConfigDep, session: DbSession) -
             "recency_half_life_days": effective.memory.recency_half_life_days,
             "max_retention_days": effective.memory.max_retention_days,
             "max_injected_memories": effective.memory.max_injected_memories,
-            **(
-                {"shared_events": effective.memory.shared_events}
-                if effective.memory.shared_events != "off" else {}
-            ),
+            "shared_events": effective.memory.shared_events,
         },
         "life": {
             "scene_ttl_minutes": effective.life.scene_ttl_minutes,

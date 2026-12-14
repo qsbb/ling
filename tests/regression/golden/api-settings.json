@@ -253,7 +253,8 @@
         "max_retention_days": "integer",
         "recency_half_life_days": "number",
         "relative_score_floor": "number",
-        "rerank_top_n": "integer"
+        "rerank_top_n": "integer",
+        "shared_events": "string"
       },
       "memory_sources": {
         "memory.embed": "null",

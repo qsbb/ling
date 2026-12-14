@@ -44,6 +44,7 @@ DEFAULTS = {
     "recency_half_life_days": 120.0,
     "max_retention_days": 3650,
     "max_injected_memories": 3,
+    "shared_events": "enabled",
 }
 
 # 这三条记忆都命中同一个查询；只有 `old` 够老（61 天）。
@@ -159,6 +160,7 @@ async def test_memory_roundtrip(logged_in: TestEnv) -> None:
         "recency_half_life_days": 30.0,
         "max_retention_days": 180,
         "max_injected_memories": 5,
+        "shared_events": "enabled",
     }
 
 

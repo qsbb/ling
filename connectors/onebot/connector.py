@@ -1035,6 +1035,11 @@ class OneBotV11Connector(ChannelConnector):
             detail=detail,
         )
 
+    async def whole_group_history(self, window_ref: str) -> frozenset[str] | None:
+        from connectors.group_history import whole_group_history
+
+        return await whole_group_history(self, window_ref)
+
     @property
     def configured_account_id(self) -> str | None:
         """The locally configured identity, not a claim that current login was verified."""

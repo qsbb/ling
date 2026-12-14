@@ -1241,6 +1241,9 @@ class ContextCompiler:
         )
         if snapshot.is_group and self._group_history and self._group_history.window_id == window_id:
             snapshot = replace(snapshot, whole_group_source_ids=self._group_history.source_ids)
+            compiled_meta["group_history_status"] = self._group_history.status
+        elif snapshot.is_group:
+            compiled_meta["group_history_status"] = "not_checked"
         compiled_meta["audience"] = snapshot.describe()
         evidence_index = len(contributions)
 

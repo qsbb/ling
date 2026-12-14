@@ -241,9 +241,14 @@ async def test_group_review_rechecks_history_for_read_and_write(
     await _allow_group_history(logged_in)
     wid = await _group_window(logged_in)
     subject = logged_in.subject_id
+    async with session_scope() as db:
+        (await db.get_one(Window, wid)).platform_account_ref = "100200300"
     visible = {"platform-1", "platform-2", "platform-3"}
 
     class Connector:
+        connector_id = instance_id = "onebot"
+        configured_account_id = "100200300"
+
         async def whole_group_history(self, ref):
             return frozenset(visible)
 
