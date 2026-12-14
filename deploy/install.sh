@@ -1667,6 +1667,30 @@ EOF
   ok "已生成 deploy/.env（密钥不会显示）"
 }
 
+# 仅识别逐字节未修改的历史 env.example。已编辑的部署和 shell 覆盖保持原样。
+# 与基础镜像变量一致，只影响本次安装进程，不重写用户持有的配置。
+inherit_onebot_template() {
+  [ -z "${LING_ONEBOT_PROACTIVE+x}" ] || return 0
+  if python3 - deploy/.env <<'PYTHON'
+import hashlib
+import pathlib
+import sys
+
+templates = {
+    "c0a2c8e0d4a2c42465567f683b611740e328ab3c6424f2ecd20727f8438b01e5",  # e626ba7f
+    "ee245f6f9359f29ba69483ad679a4af49e23243b86b83b7345a6ce944eda2762",  # a6d0d178
+    "1660d8f0de75211eefd780a052f002d14df3fc4358c84bcf2d082a52a3efdd73",  # c8ffb34e
+    "3cf767444d32205ab70c9b48685a40e7db3e09fc123605586f87cf5787d7ac67",  # 47975aff
+    "a0009fd80f87f9ec716a7e0cb24f8ff1b7ba7140bd1956d698c6363a8aa6e723",  # b1844f94
+}
+sys.exit(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest() not in templates)
+PYTHON
+  then
+    export LING_ONEBOT_PROACTIVE=1
+    ok "原始示例配置中的 OneBot 主动联系能力随接入继承，仍按收件人授权投递"
+  fi
+}
+
 # --- 基础镜像：只导出到本进程环境，绝不写 deploy/.env ---------------------
 # deploy/.env 是宿主持有的 canonical env（允许 symlink 跨 release 共享），安装器
 # 只读它：这里的结果一律通过 export 进入本次进程环境，Compose 的优先级
@@ -1950,6 +1974,7 @@ do_install() {
   ensure_web
   preflight
   gen_env
+  inherit_onebot_template
   export LING_RESTORE_API_IMAGE="" LING_RESTORE_WORKER_IMAGE=""
   export LING_RESTORE_WEB_DIST="" LING_RESTORE_MIGRATIONS=""
   # 先用 compose 自己的解析结果确认 api 实际挂载的就是本次产物，并在有宿主
