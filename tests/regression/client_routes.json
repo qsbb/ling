@@ -79,6 +79,7 @@
     "saveConnectorConfig": "PUT /v1/settings/connectors/{scope}",
     "saveDraft": "PUT /v1/settings/draft",
     "saveInstanceDialoguePolicy": "PUT /v1/settings/connectors/{scope}/instances/{instance_id}/dialogue-policy",
+    "saveModels": "PUT /v1/settings/models",
     "saveWindowOriginBinding": "PUT /v1/sessions/{session_id}/origin-binding",
     "saveWindowPolicy": "PUT /v1/sessions/{session_id}/dialogue-policy",
     "sendTurn": "POST /v1/sessions/{session_id}/turns",

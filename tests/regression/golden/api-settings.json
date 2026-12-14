@@ -139,6 +139,14 @@
     "operation": "PUT /v1/settings/draft",
     "status": 200
   },
+  "saveModels": {
+    "body": {
+      "published_revision": "integer"
+    },
+    "media_type": "application/json",
+    "operation": "PUT /v1/settings/models",
+    "status": 200
+  },
   "setSecret": {
     "body": {
       "fingerprint": "string",
@@ -250,6 +258,12 @@
       "memory_sources": {
         "memory.embed": "null",
         "memory.rerank": "null"
+      },
+      "model_routing": {
+        "default_model": "null",
+        "groups": [],
+        "paused": "boolean",
+        "scenes": {}
       },
       "profile_capabilities": {
         "dialogue.fast": "string",
@@ -394,6 +408,20 @@
           "usable": "boolean"
         }
       ],
+      "speech_endpoints": [
+        {
+          "available": "boolean",
+          "effective": {
+            "model_id": "string",
+            "provider_id": "string"
+          },
+          "key": "string",
+          "label": "string",
+          "reason": "string",
+          "scene": "string",
+          "source": "string"
+        }
+      ],
       "test_mode": "boolean",
       "unbound_degradations": {
         "memory.embed": "string",
@@ -433,6 +461,25 @@
       "memory_sources": {
         "memory.embed": "null",
         "memory.rerank": "null"
+      },
+      "model_routing": {
+        "default_model": {
+          "model_id": "string",
+          "provider_id": "string"
+        },
+        "groups": [
+          {
+            "endpoints": [
+              "string"
+            ],
+            "fallback_model_id": "null",
+            "fallback_provider_id": "null",
+            "model_id": "string",
+            "provider_id": "string"
+          }
+        ],
+        "paused": "boolean",
+        "scenes": {}
       },
       "profile_resolutions": [
         {
@@ -483,6 +530,7 @@
           "source": "string"
         }
       ],
+      "revision": "integer",
       "schema_version": "string",
       "slots": [
         {
@@ -496,6 +544,20 @@
           ],
           "slot": "string",
           "usable": "boolean"
+        }
+      ],
+      "speech_endpoints": [
+        {
+          "available": "boolean",
+          "effective": {
+            "model_id": "string",
+            "provider_id": "string"
+          },
+          "key": "string",
+          "label": "string",
+          "reason": "string",
+          "scene": "string",
+          "source": "string"
         }
       ]
     },

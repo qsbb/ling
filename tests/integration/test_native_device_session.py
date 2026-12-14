@@ -16,8 +16,9 @@ async def test_native_rounds_are_local_interruptible_and_receipted(logged_in, mo
     slow_started, slow_return = asyncio.Event(), asyncio.Event()
     playing, never_end = asyncio.Event(), asyncio.Event()
 
-    async def decide(settings, model, prompt, data, *, profile):
+    async def decide(settings, model, prompt, data, *, profile, speech_endpoint):
         assert profile == "dialogue.fast"
+        assert speech_endpoint == "realtime:embodiment"
         transcript_seen.append(data)
         text = data["本轮最终转写"]
         if text == "old":

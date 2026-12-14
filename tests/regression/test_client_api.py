@@ -460,7 +460,6 @@ async def test_api_model_settings(capture: Capture) -> None:
     )
     await capture.raw("publish", variant="second", json={"revision": second["revision"]})
     await capture.raw("rollback", json={"to_revision": first["revision"]})
-    await capture.raw("settingsResolve", json={})
     await capture.raw("quickConfigPreview", json={})
 
     # A synthetic credential with no recognizable provider prefix. Its raw
@@ -472,6 +471,21 @@ async def test_api_model_settings(capture: Capture) -> None:
     config = await capture.raw("settingsConfig", opaque_maps=frozenset({".providers[].extra"}))
     assert probe not in config.text
     assert any(p["models"] for p in config.json()["providers"])
+    model = {"provider_id": "fake", "model_id": "sample-chat"}
+    saved = await capture.json("saveModels", json={
+        "expected_revision": config.json()["revision"],
+        "model_routing": {
+            "default_model": model,
+            "groups": [{**model, "endpoints": ["message:web"]}],
+        },
+    })
+    resolved = await capture.json("settingsResolve", json={})
+    assert resolved["revision"] == saved["published_revision"] > config.json()["revision"]
+    assert resolved["model_routing"]["default_model"] == model
+    endpoints = {item["key"]: item for item in resolved["speech_endpoints"]}
+    assert endpoints["message:web"]["source"] == "group"
+    assert endpoints["message:web"]["effective"] == model
+    assert endpoints["message:wechat"]["source"] == "speech"
     await capture.env.app.state.quota.record("fake", 17, profile="life.plan")
     await capture.raw("settingsHealth", maps=frozenset({".health", ".profiles"}))
     usage = await capture.json("settingsUsage", maps=frozenset({".usage", ".limits"}))
