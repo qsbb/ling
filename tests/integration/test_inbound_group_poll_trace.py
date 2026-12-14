@@ -10,7 +10,8 @@ from sqlalchemy import select
 from ling import worker
 from ling.infra.db import session_scope
 from ling.infra.models import Message, Window
-from ling.models.router import StreamOutcome
+from ling.models.registry import ProviderRegistry
+from ling.models.router import ModelRouter
 from ling.ports.model import ModelChunk
 from tests.integration.test_onebot_loop import (
     GROUP,
@@ -66,17 +67,21 @@ async def test_group_poll_publishes_only_selected_delivery(
         assert window.id == window_id
         return connector
 
-    class Router:
-        async def stream(self, config, *, profile, messages, **kwargs):
+    class Adapter:
+        async def stream(self, request):
             text = (
                 '{"action":"' + choice + '","focus":1}'
-                if profile == "dialogue.group" else "那家店关了吗？"
+                if request.profile == "dialogue.group" else "那家店关了吗？"
             )
-            yield ModelChunk(delta=text), StreamOutcome()
-            yield ModelChunk(done=True), StreamOutcome(text=text)
+            yield ModelChunk(delta=text)
+            yield ModelChunk(done=True, finish_reason="stop")
+
+    class Registry(ProviderRegistry):
+        def get(self, cfg):
+            return Adapter()
 
     monkeypatch.setattr(worker, "_connector_for_window", connector_for)
-    monkeypatch.setattr(worker, "_MEMORY_ROUTER", Router())
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", ModelRouter(Registry(lambda _: None)))
 
     first = await _post(logged_in, event(811, "那家店关了"))
     assert first.json()["decision"] == "deferred_attention"
@@ -115,3 +120,16 @@ async def test_group_poll_publishes_only_selected_delivery(
     assert participation["mode"] == ("choice" if delivery else "muted")
     # Most recent message was not selected. Never borrow the first message's delivery.
     assert participation["last"]["status"] == other["status"]
+    async def model_calls(entry):
+        response = await logged_in.client.get("/v1/logs/model-calls", params={"entry_id": entry["id"]})
+        return response.json()["items"]
+
+    other_calls = await model_calls(second_trace)
+    assert [call["purpose"] for call in other_calls] == ["group_choice"]
+    assert other_calls[0]["delivery"] is None
+    assert other_calls[0]["endpoint"] == "message:onebot:default"
+    first_calls = await model_calls(first_trace)
+    assert first_calls[-1]["id"] == other_calls[0]["id"]
+    if choice == "speak" and mode == "on" and delivery:
+        assert [call["purpose"] for call in first_calls] == ["group_reply", "group_choice"]
+        assert {call["delivery"] for call in first_calls} == {status}

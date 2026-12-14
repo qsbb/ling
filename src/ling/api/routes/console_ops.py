@@ -448,6 +448,7 @@ async def model_calls(
     _viewer(auth)
     call = ModelCallEvidence
     query = select(call).where(call.created_at >= utcnow() - timedelta(days=14))
+    direct_links: set[str] | None = None
     if entry_id:
         entry = await session.get(InboundDiagnostic, entry_id)
         if not entry:
@@ -460,12 +461,14 @@ async def model_calls(
         if entry.message_id:
             links.add(entry.message_id)
         query = query.where(call.reference.in_(links) | call.sources.overlap(list(links)))
+        direct_links = links
     if message_id:
         message = await session.get(Message, message_id)
         if message is None or message.retracted_at or message.recovery_record_only:
             return {"items": []}
         keys = [message.id, *([message.turn_id] if message.turn_id else [])]
         query = query.where(call.reference.in_(keys) | call.sources.overlap([message.id]))
+        direct_links = set(keys) if direct_links is None else direct_links.intersection(keys)
         if message.role == "actor" and message.turn_id:
             query = query.where(call.attempt == message.attempt)
     if reference:
@@ -496,6 +499,10 @@ async def model_calls(
             delivery = opportunities.get(row.reference)
         elif row.kind in {"decision", "reply", "combined", "group_reply", "group_choice"}:
             delivery = delivery or receipts.get((row.reference, row.attempt))
+        # A shared selection call concerns every candidate, but the resulting
+        # reply belongs only to its selected message and turn.
+        if direct_links is not None and row.kind == "group_choice" and row.reference not in direct_links:
+            delivery = None
         items.append({
             "id": row.id, "created_at": row.created_at, "reference": row.reference,
             "purpose": row.kind, "attempt": row.attempt, "delivery": delivery, **row.data,
