@@ -322,6 +322,8 @@ class Window(Base, TimestampMixin):
     manual_order: Mapped[int | None] = mapped_column(Integer, nullable=True)
     group_reply_max_parts: Mapped[int | None] = mapped_column(Integer, nullable=True)
     tool_grants: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    external_tools_paused: Mapped[bool] = mapped_column(Boolean, default=False, server_default=sa.false())
+    external_tools_revision: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     onebot_defer_enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default=sa.false())
     channel: Mapped[str] = mapped_column(String(32), default="web")
     visibility: Mapped[str] = mapped_column(String(32), default="subject_private")

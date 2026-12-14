@@ -26,8 +26,9 @@ async def test_legacy_unknown_not_granted_or_replayed_across_upgrade_downgrade()
             def migrate(connection):
                 scripts = _scripts()
                 head = scripts.get_current_head()
-                assert head == "0132_onebot_intake"
-                assert scripts.get_revision(head).down_revision == "0131_speech_endpoint"
+                assert head == "0133_window_tool_limits"
+                assert scripts.get_revision(head).down_revision == "0132_onebot_intake"
+                assert scripts.get_revision("0132_onebot_intake").down_revision == "0131_speech_endpoint"
                 assert scripts.get_revision("0131_speech_endpoint").down_revision == "0130_console_operations"
                 assert scripts.get_revision("0130_console_operations").down_revision == "0129_profile_usage"
                 assert scripts.get_revision("0129_profile_usage").down_revision == "0128_merge_qq_persona"
@@ -94,7 +95,22 @@ async def test_legacy_unknown_not_granted_or_replayed_across_upgrade_downgrade()
                             (actor_id, instance_id, owner_subject_id, account_digest, epoch, updated_at)
                         VALUES ('fixture', 'default', 'owner', 'digest', 3, now())
                     """))
-                    intake = scripts.get_revision(head).module
+                    limits = scripts.get_revision(head).module
+                    limits.upgrade()
+                    limits.downgrade()
+                    limits.upgrade()
+                    connection.execute(sa.text("""
+                        INSERT INTO windows (id, actor_id, persona_id, subject_id, title, channel, visibility, archived,
+                            message_count, created_at, updated_at, origin_status)
+                        VALUES ('win','fixture','ling','owner','test','web','subject_private',false,
+                            0,now(),now(),'not_applicable')
+                    """))
+                    assert query("SELECT external_tools_paused FROM windows WHERE id='win'") is False
+                    assert query("SELECT external_tools_revision FROM windows WHERE id='win'") == 0
+                    connection.execute(sa.text("UPDATE windows SET external_tools_revision=2"))
+                    with pytest.raises(RuntimeError, match="会话联网限制"):
+                        limits.downgrade()
+                    intake = scripts.get_revision("0132_onebot_intake").module
                     intake.upgrade()
                     assert query("SELECT intake_enabled FROM onebot_recovery_receivers") is None
                     assert query("SELECT intake_revision FROM onebot_recovery_receivers") == 0

@@ -84,7 +84,7 @@ from ling.contracts.v1 import (
     TurnState,
     new_id,
 )
-from ling.domains.awareness.service import AwarenessService, IsolationMode
+from ling.domains.awareness.service import IsolationMode
 from ling.domains.conversation.recall import finalize_recall_text
 from ling.domains.conversation.service import ConversationService, MessageView, ReplyReference
 from ling.domains.deferred.markers import (
@@ -149,6 +149,7 @@ from ling.kernel.outbound_hygiene import repair_orphan_tool_calls
 from ling.kernel.private_interaction import FollowupStream
 from ling.kernel.self_recall import choose_recall, execute_recall, rejected
 from ling.kernel.stream_log import StreamLog
+from ling.kernel.tool_scope import external_allowed
 from ling.kernel.tool_view import EMERGENCY_STOP_FILENAME, EmergencyStopRegistry, compile_tool_view
 from ling.kernel.visibility import is_group_visibility
 from ling.logging_setup import emit_event
@@ -1509,7 +1510,8 @@ class TurnCoordinator:
                 # 不在模型回路里执行，但仍受同一受众门（非密封私聊、首次尝试）约束。
                 audience = compiled.snapshot if isinstance(compiled.snapshot, AudienceSnapshot) else None
                 external_scope = (
-                    audience is not None
+                    not window.external_tools_paused
+                    and audience is not None
                     and not audience.is_group
                     and audience.mode is not IsolationMode.sealed
                     and attempt == 1
@@ -1521,8 +1523,8 @@ class TurnCoordinator:
                         and config.dialogue.tools_enabled
                         and external_scope
                     )
-                    if not ext_allowed:
-                        delivered = "外部插件命令只在非密封私聊中使用，这次没有发送内容。"
+                    if not ext_allowed or self._emergency_stops.is_stopped(window_id):
+                        delivered = "当前会话未开放外部插件命令，这次没有发送内容。"
                         await self._finalize(
                             derive_input_facts=not quoted_external_content and not focus_only,
                             conversation=conversation,
@@ -1553,6 +1555,12 @@ class TurnCoordinator:
                                 raise PluginServiceError("插件未启用")
                             if find_command(ext_row, ext_cmd) is None:
                                 raise PluginServiceError("插件没有这个命令")
+                            if self._emergency_stops.is_stopped(window_id) or not await external_allowed(
+                                ext_session, actor=self._actor_id, window_id=window_id, subject=subject_id,
+                                revision=window.external_tools_revision,
+                                privacy_revision=audience.revision if audience else None,
+                            ):
+                                raise PluginServiceError("当前会话已暂停使用外部工具")
                             delivered = await ext_service.invoke(
                                 plugin=ext_row,
                                 method="commands.call",
@@ -1724,6 +1732,8 @@ class TurnCoordinator:
                     user_text=user_text,
                     turn_id=turn_id,
                     attempt=attempt,
+                    external_paused=window.external_tools_paused,
+                    external_revision=window.external_tools_revision,
                     external_tool_defs=external_tool_defs,
                     turn_tool_defs=turn_tools,
                     audience=audience,
@@ -4209,6 +4219,8 @@ class TurnCoordinator:
         user_text: str = "",
         turn_id: str | None = None,
         attempt: int = 1,
+        external_paused: bool = False,
+        external_revision: int = 0,
         external_tool_defs: Sequence[tuple[ToolSpec, ToolHandler]] = (),
         turn_tool_defs: Sequence[tuple[ToolSpec, ToolHandler]] = (),
     ) -> _ToolLedger:
@@ -4248,6 +4260,8 @@ class TurnCoordinator:
             audience is None or audience.is_group or audience.mode is IsolationMode.sealed
         ):
             return unavailable("external_tool_scope", "外部工具只在非密封的私聊中使用，这次没有发送内容。")
+        if explicit_request and external_paused:
+            return unavailable("external_paused", "这个会话已暂停联网，可在「工具与插件 → 使用限制」恢复。")
         if explicit_request and attempt > 1:
             return unavailable("external_tool_retry", "重试不会重复调用外部工具。如需再查，请发送一条新指令。")
         if registry is None and self._tool_calls_enabled is not None and not turn_tool_defs:
@@ -4304,14 +4318,19 @@ class TurnCoordinator:
                 context_sources=context_sources,
             )
             search_key = self._settings.brave_search_api_key if self._settings else ""
-            sources = search_sources(config.dialogue, search_key)
+            sources = () if external_paused else search_sources(config.dialogue, search_key)
 
             async def search_allowed(source: str) -> bool:
                 from ling.settings.service import published_dialogue_policy
 
                 async with session_scope() as db:
+                    if (not window_id or audience is None or not await external_allowed(
+                        db, actor=self._actor_id, window_id=window_id, subject=audience.subject_id,
+                        revision=external_revision, privacy_revision=audience.revision,
+                    )):
+                        return False
                     live = await published_dialogue_policy(db)
-                return source in search_sources(live, search_key)
+                return not self._emergency_stops.is_stopped(window_id) and source in search_sources(live, search_key)
 
             if search_requested:
                 if explicit_search is None:
@@ -4343,7 +4362,7 @@ class TurnCoordinator:
                 register_web_search(registry, key=search_key, sources=sources,
                                     user_text=user_text, authorized=search_allowed)
                 external_tool_ids.add(WEB_SEARCH_TOOL_ID)
-            if (not explicit_request and audience is not None and not audience.is_group
+            if (not external_paused and not explicit_request and audience is not None and not audience.is_group
                     and audience.mode is not IsolationMode.sealed and attempt == 1 and self._settings):
                 try:
                     local_plugins = load_tool_plugins(self._settings.data_dir)
@@ -4357,7 +4376,7 @@ class TurnCoordinator:
             return unavailable("no_explicit_tool", "当前没有开放此工具，操作未执行。")
         # external_tool_defs 由 async 调用方预先收集（spec + handler），
         # 在本轮的 registry 上同步注册，避免污染全局默认注册表。
-        if registry is not None and not explicit_tool_id:
+        if registry is not None and not explicit_tool_id and not external_paused:
             name_counts = Counter(spec.tool_id for spec, _ in external_tool_defs)
             for spec, handler in external_tool_defs:
                 if name_counts[spec.tool_id] != 1 or registry.spec(spec.tool_id) is not None:
@@ -4411,6 +4430,8 @@ class TurnCoordinator:
             explicit_tool_id=explicit_tool_id,
             search_options=len(sources) if explicit_tool_id == WEB_SEARCH_TOOL_ID else 0,
             external_subject_id=audience.subject_id if audience else "",
+            external_revision=external_revision,
+            privacy_revision=audience.revision if audience else None,
             external_tool_ids=frozenset(external_tool_ids),
             turn_tool_ids=frozenset(turn_tool_ids),
             approved_private=frozenset(approved_private),
@@ -4886,12 +4907,15 @@ class TurnCoordinator:
             if ledger.explicit_tool_id or call.name in ledger.external_tool_ids:
                 try:
                     async with session_scope() as current:
-                        policy = await AwarenessService(current).policy(ledger.external_subject_id)
-                    allowed = policy.mode is not IsolationMode.sealed
+                        allowed = bool(window_id) and await external_allowed(
+                            current, actor=self._actor_id, window_id=window_id or "",
+                            subject=ledger.external_subject_id, revision=ledger.external_revision,
+                            privacy_revision=ledger.privacy_revision,
+                        )
                 except Exception:  # noqa: BLE001 - cannot verify privacy, do not make the request
                     allowed = False
                 if not allowed:
-                    _reject("external_tool_scope", "无法确认非密封私聊权限，没有发送内容")
+                    _reject("external_tool_scope", "会话联网权限已改变或无法核对，没有发送内容")
                     continue
             if getattr(token, "stopped", False):
                 _reject("stopped", "这一轮被停止了，未执行")
@@ -5084,7 +5108,7 @@ def _tool_result_message(*, provider_call_id: str, content: str) -> ChatMessageI
 
 def _tool_metadata(name: str, args: dict, spec: ToolSpec, result: ToolResult) -> dict[str, str]:
     """Keep source and receipt states only. Never store the query, URL or native ID."""
-    if name not in {WEB_SEARCH_TOOL_ID, "qq_send_msg"}:
+    if name not in {WEB_SEARCH_TOOL_ID, "qq_send_msg", "qqbot_c2c_reply"}:
         return {}
     try:
         raw = json.loads(result.output)
@@ -5440,6 +5464,8 @@ class _ToolLedger:
     search_options: int = 0
     explicit_guidance: str = ""
     external_subject_id: str = ""
+    external_revision: int = 0
+    privacy_revision: int | None = None
     external_tool_ids: frozenset[str] = frozenset()
     turn_tool_ids: frozenset[str] = frozenset()
     approved_private: frozenset[str] = frozenset()

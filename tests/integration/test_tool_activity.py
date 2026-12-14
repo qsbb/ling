@@ -1,0 +1,197 @@
+"""Real web requests and tool proposals with offline providers in isolated PostgreSQL."""
+
+import asyncio
+from datetime import timedelta
+
+import pytest
+
+from ling.capabilities import web_search
+from ling.infra.db import session_scope
+from ling.infra.models import ActivityRow, PromptSnapshot, Window, utcnow
+from tests.integration.conftest import read_sse
+from tests.integration.test_tools_turn_wiring import _bind_model, _reply_text
+from tests.integration.test_tools_turn_wiring import endpoint as endpoint
+
+pytestmark = pytest.mark.asyncio
+BASE = "/v1/settings/tool-activity"
+
+
+async def _window(env):
+    r = await env.client.post("/v1/sessions", json={"title": "private-title"})
+    assert r.status_code == 201
+    return r.json()["session_id"]
+
+
+async def _turn(env, wid, nonce="a", text="查一下显示器刷新率"):
+    r = await env.client.post(f"/v1/sessions/{wid}/turns", json={"client_turn_id": nonce, "text": text})
+    assert r.status_code == 200, r.text
+    return _reply_text(await read_sse(r))
+
+
+async def _change(env, wid, revision, paused):
+    return await env.client.put(f"{BASE}/windows/{wid}", json={"revision": revision, "paused": paused})
+
+
+async def test_paused_window_keeps_local_tools_and_never_replays(logged_in, endpoint):
+    env = logged_in
+    await _bind_model(env, search_sources=None)
+    wid = await _window(env)
+    await _turn(env, wid)
+    path = f"{BASE}/windows/{wid}"
+    feed = await env.client.get(BASE)
+    assert feed.status_code == 200
+    assert feed.json()["legacy"] == [] and feed.json()["limits"] == []
+    assert feed.json()["events"][0]["steps"] == [{"tool": "clock.now", "status": "succeeded"}]
+    assert "刷新率" not in feed.text and "private-title" not in feed.text
+    denied = await env.client.put(path, headers={"Origin": "https://example.org"},
+                                  json={"revision": 0, "paused": True})
+    assert denied.status_code == 403
+    assert (await _change(env, wid, 0, True)).json()["revision"] == 1
+    assert (await _change(env, wid, 0, False)).status_code == 409
+    assert (await env.client.get(BASE)).json()["limits"][0]["window_id"] == wid
+    endpoint.requests.clear()
+    assert "暂停联网" in await _turn(env, wid, "b", "/search 显示器")
+    assert endpoint.requests == []
+    for target, internet in ((wid, False), (await _window(env), True)):
+        endpoint.requests.clear()
+        await _turn(env, target, "c")
+        first = next(request for request in endpoint.requests if request.get("tools"))
+        names = {tool["function"]["name"] for tool in first["tools"]}
+        assert "clock_now" in names and ("web_search" in names) == internet
+    endpoint.requests.clear()
+    assert (await _change(env, wid, 1, False)).json()["revision"] == 2
+    assert not (await env.client.get(BASE)).json()["limits"]
+    assert endpoint.requests == []
+    await _turn(env, wid, "d")
+    first = next(request for request in endpoint.requests if request.get("tools"))
+    assert "web_search" in {t["function"]["name"] for t in first["tools"]}
+
+
+@pytest.mark.parametrize("resume", [False, True])
+async def test_pause_invalidates_already_offered_tool(logged_in, endpoint, monkeypatch, resume):
+    env = logged_in
+    await _bind_model(env, search_sources=None)
+    wid = await _window(env)
+    called = []
+
+    async def search(query):
+        called.append(query)
+        return []
+
+    monkeypatch.setattr(web_search, "search_browser", search)
+    endpoint.tool_name = "web_search"
+    endpoint.arguments = {"query": "显示器", "source": "browser"}
+    ready, release = asyncio.Event(), asyncio.Event()
+    endpoint.pause_proposal = (ready, release)
+    task = asyncio.create_task(_turn(env, wid))
+    try:
+        await asyncio.wait_for(ready.wait(), 10)
+        assert "web_search" in {tool["function"]["name"] for tool in endpoint.requests[0]["tools"]}
+        assert (await _change(env, wid, 0, True)).is_success
+        if resume:
+            assert (await _change(env, wid, 1, False)).is_success
+    finally:
+        release.set()
+        await task
+    assert "external_tool_scope" in str(endpoint.requests[1]["messages"])
+    assert not called
+
+
+async def test_restore_only_one_published_restriction(logged_in, endpoint):
+    env = logged_in
+    await _bind_model(env, enabled=False, search_sources=())
+    state = (await env.client.get(BASE)).json()
+    assert set(state["legacy"]) == {"tools_enabled", "browser_search_enabled", "bilibili_search_enabled"}
+    path = BASE + "/restore"
+    body = {"key": "tools_enabled", "revision": state["revision"]}
+    assert (await env.client.post(path, json={**body, "key": "group_reply_delivery_enabled"})).status_code == 422
+    response = await env.client.post(path, json=body)
+    assert response.is_success, response.text
+    assert (await env.client.post(path, json=body)).status_code == 409
+    assert (await env.client.get(BASE)).json()["legacy"] == ["browser_search_enabled", "bilibili_search_enabled"]
+
+
+async def test_projection_sealed_expired_foreign_and_independent(logged_in):
+    env = logged_in
+    wid = await _window(env)
+    now = utcnow()
+    async with session_scope() as db:
+        window = await db.get(Window, wid)
+        for name in ("fresh", "expired", "foreign"):
+            db.add(PromptSnapshot(
+                id=name, turn_id=name, actor_id="other" if name == "foreign" else window.actor_id,
+                window_id=wid, created_at=now - timedelta(days=2),
+                expires_at=now + timedelta(days=-1 if name == "expired" else 1),
+                payload={"messages": ["private-body"], "tool_evidence": {
+                    "executed": [{"tool_id": "web.search", "source": "browser", "outcome": "failed"},
+                                 {"tool_id": "web.search", "source": "bilibili", "outcome": "succeeded"}],
+                    "rejected": [{"tool_id": "private-name", "code": "private-code"}]}}))
+        db.add(ActivityRow(id="own", actor_id=window.actor_id, kind="independent", checkpoint={
+            "observation": "private-result", "public_searches": [
+                {"at": now.isoformat(), "source": "brave", "status": "failed"},
+                {"at": now.isoformat(), "source": "browser", "status": "empty", "receipt_ref": "private-ref"}]}))
+    response = await env.client.get(BASE)
+    assert "private-" not in response.text
+    own, fresh = response.json()["events"]
+    assert own["scope"] is None and own["steps"] == [{"tool": "web.search", "source": "browser", "status": "empty"}]
+    assert fresh["id"] == "fresh"
+    assert [step["status"] for step in fresh["steps"]] == ["failed", "succeeded", "rejected"]
+    assert (await env.client.put("/v1/isolation", json={"mode": "sealed"})).is_success
+    assert (await env.client.get(BASE)).json()["events"] == [own]
+    assert (await _change(env, wid, 0, True)).status_code == 404
+
+
+async def test_original_text_tool_is_called_over_wire_only_when_needed(logged_in, endpoint, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from ling.kernel import turn
+    from tests.integration.test_tools_turn_wiring import _web_reply
+
+    await _bind_model(logged_in, search_sources=None)
+    handler = AsyncMock(return_value="synthetic-original-receipt")
+    monkeypatch.setattr(turn, "recall_experience", handler)
+    endpoint.tool_name = "memory_experience"
+    endpoint.arguments = {"query": "见面"}
+    question = "帮我查一下第一次说到见面时的原话"
+    await _web_reply(logged_in, text=question)
+    assert not endpoint.requests and not handler.await_count
+    await _web_reply(logged_in, text=question + "，后来怎么了？")
+    names = {tool["function"]["name"] for tool in endpoint.requests[0]["tools"]}
+    assert "memory_experience" in names and "memory_shared_arrangement" not in names
+    handler.assert_awaited_once()
+    assert any(m["role"] == "tool" and "synthetic-original-receipt" in m["content"]
+               for m in endpoint.requests[-1]["messages"])
+
+
+async def test_private_lore_excludes_available_tools_only_in_granted_window(logged_in, endpoint, monkeypatch):
+    from tests.integration import test_worldbook_ordinary_chat as wb
+
+    client = logged_in.client
+    await wb._model(logged_in, monkeypatch)
+    archive = await wb._archive(client)
+    await wb._activate(client, archive)
+    await _bind_model(logged_in, search_sources=None)
+    endpoint.script = [({"content": "收到。"}, "stop")] * 6
+    sid = await wb._new_window(client, archive["persona_id"])
+    sibling = await wb._new_window(client, archive["persona_id"])
+    view = await client.get(wb._path(sid))
+    assert view.status_code == 200 and wb.KNOWN in view.text
+    assert (await client.put(wb._path(sid), json=wb._grant_data(view.json()))).is_success
+    capture = []
+    router = logged_in.app.state.router
+    original = router.stream
+
+    async def probe(config, *, profile, messages, **kwargs):
+        text = "\n".join(m.content for m in messages)
+        capture.append((text, bool(kwargs.get("tools")), kwargs.get("allow_fallback")))
+        async for chunk in original(config, profile=profile, messages=messages, **kwargs):
+            yield chunk
+
+    monkeypatch.setattr(router, "stream", probe)
+    await wb._send(client, sid, wb.TRIGGER)
+    protected = [record for record in capture if wb.KNOWN in record[0]]
+    assert protected and all(not tools and fallback is False for _, tools, fallback in protected)
+    capture.clear()
+    await wb._send(client, sibling, wb.TRIGGER)
+    assert any(tools for _, tools, _ in capture)
+    assert all(wb.KNOWN not in text for text, _, _ in capture)

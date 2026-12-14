@@ -42,7 +42,8 @@ async def tool_status(
         provider = effective.providers.get(resolved.provider_id or "")
         if not resolved.usable or provider is None:
             status = "unbound"
-        elif not kind_may_have_native_tools(provider.kind) or not model_router.native_tools_support(effective, profile):
+        elif not (kind_may_have_native_tools(provider.kind) and model_router.native_tools_support(effective, profile)
+                  or model_router.fallback_encodes_tools(effective, profile)):
             status = "unsupported_protocol"
         else:
             state = latest_wire(provider.provider_id, resolved.model_id or "", effective.revision, profile)

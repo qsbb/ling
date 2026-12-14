@@ -550,6 +550,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     from ling.api.routes import stickers as stickers_routes
     from ling.api.routes import sync as sync_routes
     from ling.api.routes import telemetry as telemetry_routes
+    from ling.api.routes import tool_activity as tool_activity_routes
     from ling.api.routes import tool_plugins as tool_plugins_routes
     from ling.api.routes import version as version_routes
     from ling.api.routes import window_policy as window_policy_routes
@@ -610,6 +611,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # 它只读本项目自己的表与本地媒体目录，没有外部依赖。
     app.include_router(media.router, prefix="/v1")
     app.include_router(settings_routes.router, prefix="/v1")
+    app.include_router(tool_activity_routes.router, prefix="/v1")
     app.include_router(tool_plugins_routes.router, prefix="/v1")
     app.include_router(emergency_stop_routes.router, prefix="/v1")
     app.include_router(external_plugins_routes.router, prefix="/v1")

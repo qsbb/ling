@@ -1,0 +1,167 @@
+"""Owner view of bounded action receipts, never model reasoning or message bodies."""
+
+from datetime import UTC, datetime
+from typing import Literal
+
+from fastapi import APIRouter, Request
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import exists, select
+
+from ling.api.deps import ConfigDep, DbSession, SettingsDep
+from ling.api.errors import LingError
+from ling.api.guards import OwnerAuth, OwnerWrite
+from ling.api.routes.settings import PublishBody, publish
+from ling.audit import audit_event
+from ling.contracts.v1 import ErrorCode
+from ling.infra.models import ActivityRow, PromptSnapshot, SessionPolicyRow, Window, utcnow
+from ling.kernel.visibility import GROUP_VISIBILITY, is_group_visibility
+from ling.settings.window_policy import lock_dialogue_config
+
+router = APIRouter(prefix="/settings/tool-activity", tags=["tools"])
+_LEGACY = ("tools_enabled", "browser_search_enabled", "bilibili_search_enabled")
+_SOURCES = ("browser", "bilibili", "brave")
+_TOOLS = (
+    "clock.now", "web.search", "knowledge.search", "media.watch_video", "memory.experience",
+    "memory.shared_arrangement", "memory_current_fact", "memory_source", "qq_send_msg",
+    "qq_delete_msg", "qqbot_c2c_reply", "qqbot_recall_own", "unoffered",
+)
+_RESULTS = (
+    "succeeded", "failed", "blocked", "timeout", "unknown", "pending", "needs_confirmation",
+    "proposed", "rejected", "cancelled", "expired", "unsupported", "empty", "skipped",
+)
+
+
+def _visible(actor: str):
+    return (
+        Window.actor_id == actor, Window.archived.is_(False), Window.recovery_owner_subject_id.is_(None),
+        ~exists().where(SessionPolicyRow.subject_id == Window.subject_id, SessionPolicyRow.mode == "sealed"),
+    )
+
+
+def _scope(row) -> dict:
+    return {
+        "window_id": row.id, "channel": row.channel, "group": is_group_visibility(row.visibility),
+        "revision": row.external_tools_revision, "paused": row.external_tools_paused,
+    }
+
+
+def _step(item: dict, *, rejected: bool = False) -> dict:
+    name = item.get("tool_id")
+    if not isinstance(name, str) or name not in _TOOLS:
+        name = "plugin"
+    state = "rejected" if rejected else item.get("outcome")
+    step = {"tool": name, "status": state if state in _RESULTS else "unknown"}
+    if name == "web.search":
+        if item.get("source") in _SOURCES:
+            step["source"] = item["source"]
+        if item.get("search_state") in ("empty", "limited", "unreadable", "open"):
+            step["result"] = item["search_state"]
+    if name in {"qq_send_msg", "qqbot_c2c_reply"}:
+        for key in ("send", "recall"):
+            if item.get(key) in _RESULTS:
+                step[key] = item[key]
+    return step
+
+
+def _steps(evidence: dict) -> list[dict]:
+    steps: list[dict] = []
+    for key in ("executed", "rejected"):
+        rows = evidence.get(key)
+        if isinstance(rows, list):
+            steps.extend(_step(row, rejected=key == "rejected") for row in rows[:24] if isinstance(row, dict))
+    return steps
+
+
+def _independent_steps(receipts: list) -> tuple[datetime | None, list[dict]]:
+    steps: list[dict] = []
+    at = None
+    for item in receipts[-8:]:
+        if not isinstance(item, dict) or not item.get("receipt_ref") or item.get("source") not in _SOURCES:
+            continue
+        try:
+            stamp = datetime.fromisoformat(str(item.get("at")))
+        except ValueError:
+            continue
+        if stamp.tzinfo is None:
+            continue
+        at = stamp.astimezone(UTC)
+        steps.append(_step({"tool_id": "web.search", "outcome": item.get("status"), "source": item["source"]}))
+    return at, steps
+
+
+@router.get("")
+async def activity(auth: OwnerAuth, session: DbSession, settings: SettingsDep, config: ConfigDep) -> dict:
+    actor = settings.actor_id
+    active = await config.effective()
+    scope = (Window.id, Window.channel, Window.visibility, Window.external_tools_paused, Window.external_tools_revision)
+    paused = (await session.execute(select(*scope).where(
+        *_visible(actor), Window.external_tools_paused.is_(True), Window.visibility != GROUP_VISIBILITY,
+    ).order_by(Window.updated_at.desc()))).all()
+    events = []
+    # Project just the evidence, never the complete snapshot. Each turn can include several sources.
+    evidence = PromptSnapshot.payload["tool_evidence"]
+    snapshots = await session.execute(select(*scope, PromptSnapshot.id.label("event_id"),
+        PromptSnapshot.created_at, evidence.label("evidence"))
+        .join_from(PromptSnapshot, Window, Window.id == PromptSnapshot.window_id)
+        .where(*_visible(actor), PromptSnapshot.actor_id == actor, PromptSnapshot.expires_at > utcnow(),
+               evidence.is_not(None))
+        .order_by(PromptSnapshot.created_at.desc(), PromptSnapshot.id.desc()).limit(200))
+    for row in snapshots:
+        if isinstance(row.evidence, dict) and (steps := _steps(row.evidence)):
+            events.append({"id": row.event_id, "at": row.created_at, "scope": _scope(row), "steps": steps})
+    searches = ActivityRow.checkpoint["public_searches"]
+    independent = await session.execute(select(ActivityRow.id, searches).where(
+        ActivityRow.actor_id == actor, searches.is_not(None),
+    ).order_by(ActivityRow.updated_at.desc()).limit(48))
+    for activity_id, records in independent:
+        if isinstance(records, list):
+            at, steps = _independent_steps(records)
+            if at and steps:
+                events.append({"id": activity_id, "at": at, "scope": None, "steps": steps})
+    events.sort(key=lambda event: event["at"], reverse=True)
+    return {
+        "events": events[:50], "limits": [_scope(row) for row in paused],
+        "legacy": [key for key in _LEGACY if not getattr(active.dialogue, key)],
+        "revision": active.revision,
+    }
+
+
+class LimitChange(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    revision: int = Field(ge=0)
+    paused: bool
+
+
+@router.put("/windows/{window_id}")
+async def limit_window(window_id: str, body: LimitChange, auth: OwnerWrite,
+                       session: DbSession, settings: SettingsDep) -> dict:
+    row = await session.scalar(select(Window).where(
+        *_visible(settings.actor_id), Window.id == window_id, Window.visibility != GROUP_VISIBILITY,
+    ).with_for_update())
+    if row is None:
+        raise LingError(ErrorCode.not_found, "会话不可用", status_code=404)
+    if row.external_tools_revision != body.revision:
+        raise LingError(ErrorCode.conflict, "会话限制已变化，请刷新后再试", status_code=409)
+    if row.external_tools_paused != body.paused:
+        row.external_tools_paused = body.paused
+        row.external_tools_revision += 1
+        await session.flush()
+        audit_event("window_tool_limit", actor=auth.user.id, target_type="window", target_id=row.id,
+                    attributes={"paused": body.paused, "revision": row.external_tools_revision})
+    return _scope(row)
+
+
+class Restore(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    revision: int = Field(ge=0)
+    key: Literal["tools_enabled", "browser_search_enabled", "bilibili_search_enabled"]
+
+
+@router.post("/restore")
+async def restore(body: Restore, request: Request, auth: OwnerWrite, config: ConfigDep, session: DbSession) -> dict:
+    await lock_dialogue_config(session)
+    current = await config.effective()
+    if current.revision != body.revision or getattr(current.dialogue, body.key):
+        raise LingError(ErrorCode.conflict, "限制已变化，请刷新后再试", status_code=409)
+    draft = await config.save_draft(dialogue={body.key: True}, created_by=auth.user.id, note="解除历史工具限制")
+    return await publish(PublishBody(revision=draft.revision), request, auth, config, session)
