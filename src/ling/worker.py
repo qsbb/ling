@@ -2988,6 +2988,26 @@ async def _connector_for_window(window: Window) -> ChannelConnector | None:
     return await _group_reply_connector(channel, window.platform_reference)
 
 
+async def _verified_group_source(session, window: Window, message_id: str | None) -> bool:
+    """Check the worker's own sender as well as the API's current inbound connection."""
+    from ling.infra.models import OneBotRecoveryReceiver
+    from ling.kernel.onebot_group_pilot import current_worker_source
+    from ling.kernel.onebot_recovery import _account_digest
+
+    if not await current_worker_source(session, window, message_id):
+        return False
+    if window.channel != "onebot" or window.origin_instance_id is None:
+        return True
+    bound = await session.get(OneBotRecoveryReceiver, (window.actor_id, window.origin_instance_id))
+    if bound is None:
+        return True
+    connector = await _connector_for_window(window)
+    verify = getattr(connector, "verified_recovery_receiver", None)
+    account = await verify(refresh=True) if callable(verify) else None
+    return bool(account and _account_digest(account) == bound.account_digest
+                and await current_worker_source(session, window, message_id))
+
+
 async def _proactive_voice_allowed(
     session,
     *,
@@ -3178,14 +3198,13 @@ async def _reply_in_group_window(  # noqa: ANN001
     """
     from ling.domains.conversation.service import ConversationService
     from ling.infra.security import new_id
-    from ling.kernel.onebot_group_pilot import current_worker_source
     from ling.kernel.turn import CancelRegistry, StagedReply, TurnCoordinator
     from ling.settings.window_policy import (
         record_conversation_attempt_snapshot,
         runtime_window_snapshot,
     )
 
-    if not await current_worker_source(session, window, getattr(result, "target_message_id", None)):
+    if not await _verified_group_source(session, window, getattr(result, "target_message_id", None)):
         if evidence is not None:
             evidence.status, evidence.reason = "rule_skip", "group_reply_source_unavailable"
         return False, "群消息来源已变化"
@@ -3249,7 +3268,7 @@ async def _reply_in_group_window(  # noqa: ANN001
         cancels=CancelRegistry(),
         stage_reply_for_delivery=is_focused or not allow_delivery,
         poll_target_message_id=result.target_message_id,
-        deliver_gate=lambda: current_worker_source(session, window, getattr(result, "target_message_id", None)),
+        deliver_gate=lambda: _verified_group_source(session, window, getattr(result, "target_message_id", None)),
         # 群聊自动回复同样走记忆检索：没有这个读取器就只能用环境变量那套。
         secret_reader=_SECRET_CACHE.get,
     )
@@ -3349,7 +3368,7 @@ async def _reply_in_group_window(  # noqa: ANN001
                 return False, "引用与选择对象不一致"
             reply_target = ReplyTarget(message_ref=focus_platform_id)
 
-    if not await current_worker_source(session, window, getattr(result, "target_message_id", None)):
+    if not await _verified_group_source(session, window, getattr(result, "target_message_id", None)):
         if evidence is not None:
             evidence.status, evidence.reason = "rule_skip", "group_reply_source_unavailable"
         return False, "群消息来源已变化"

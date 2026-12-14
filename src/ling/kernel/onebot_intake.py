@@ -106,23 +106,33 @@ async def synchronize(settings: Settings, node_id: str, app: Any = None) -> None
         await _snapshot(settings, node_id, app)
 
 
-async def connection_changed(app: Any, instance: str) -> None:
+async def connection_changed(app: Any, instance: str, server: Any) -> None:
     """Publish verified live socket changes before admitting work from the new socket."""
     token = getattr(app.state, "onebot_intake_node", None)
-    if token and local_revision(app, instance):
-        await synchronize(app.state.settings, token, app)
+    if not hasattr(app.state, "onebot_intake_sockets"):
+        app.state.onebot_intake_sockets = {}
+    sockets = app.state.onebot_intake_sockets
+    if server.verified_since:
+        sockets[instance] = server
+    elif sockets.get(instance) is server:
+        sockets.pop(instance, None)
+    await synchronize(app.state.settings, token or new_id("intake"), app)
 
 
 async def worker_cutover(db: AsyncSession, row: Receiver, settings: Settings) -> datetime | None:
     nodes = await peers(db, row.actor_id)
-    if not agreement(nodes, settings, row).ready:
+    if row.intake_enabled is None:
+        if not nodes or any(row.instance_id in n.observed["locked"] or
+                            row.instance_id not in n.observed["legacy"] for n in nodes):
+            return None
+    elif not agreement(nodes, settings, row).ready:
         return None
     stamps = [n.observed.get("verified", {}).get(row.instance_id) for n in nodes if n.role == "api"]
     # A single current connection must prove this work. Never guess across replicas.
     verified = [datetime.fromisoformat(s) for s in stamps if s]
-    if len(verified) != 1 or row.intake_since is None:
+    if len(verified) != 1:
         return None
-    return max(row.intake_since, verified[0])
+    return max(row.intake_since or row.updated_at, verified[0])
 
 
 async def _snapshot(settings: Settings, node_id: str, app: Any) -> None:
@@ -137,7 +147,7 @@ async def _snapshot(settings: Settings, node_id: str, app: Any) -> None:
         verified: dict[str, str] = {}
         if app is not None:
             for candidate in rows:
-                server = socket_server(app, candidate.instance_id)
+                server = getattr(app.state, "onebot_intake_sockets", {}).get(candidate.instance_id)
                 stamp = getattr(server, "verified_since", None)
                 if stamp and admits(app, candidate, live=True):
                     verified[candidate.instance_id] = stamp
@@ -188,7 +198,7 @@ async def run_sync(settings: Settings, app: Any = None) -> None:
     token = new_id("intake")
     while True:
         try:
-            await synchronize(settings, token, app)
+            await synchronize(app.state.settings if app is not None else settings, token, app)
         except Exception as exc:
             logger.warning("群消息接收设置同步失败 type=%s", type(exc).__name__)
         await asyncio.sleep(POLL)

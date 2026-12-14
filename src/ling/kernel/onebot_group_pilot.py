@@ -7,7 +7,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy import and_, or_, select, true
+from sqlalchemy import and_, or_, select
 
 from ling.capabilities.channels import connector_for_instance
 from ling.infra.db import session_scope
@@ -102,11 +102,9 @@ async def current_worker_source(db: Any, window: Window, message_id: str | None)
     settings = get_settings()
     if instance in settings.onebot_intake_locked:
         return False
-    since = None
-    if bound.intake_enabled is not None:
-        since = await worker_cutover(db, bound, settings)
-        if since is None:
-            return False
+    since = await worker_cutover(db, bound, settings)
+    if since is None:
+        return False
     group = group_id_from_window_ref(window.platform_reference)
     sender = await db.scalar(select(IdempotencyKey.result_ref).join(
         OneBotRecoveryInput, OneBotRecoveryInput.message_id == IdempotencyKey.key,
@@ -114,7 +112,7 @@ async def current_worker_source(db: Any, window: Window, message_id: str | None)
         .where(OneBotRecoveryRoute.actor_id == window.actor_id,
                OneBotRecoveryRoute.instance_id == instance, OneBotRecoveryRoute.epoch == bound.epoch,
                OneBotRecoveryRoute.group_id == group, OneBotRecoveryInput.status == "ordinary_claimed",
-               OneBotRecoveryInput.received_at >= since if since else true(),
+               OneBotRecoveryInput.received_at >= since,
                Message.id == message_id, Message.window_id == window.id, Message.retracted_at.is_(None),
                Message.memory_hidden_at.is_(None), IdempotencyKey.scope == FOCUSED_ACCOUNT_KEY).limit(1))
     if not sender or not group:

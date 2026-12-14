@@ -272,7 +272,7 @@ class OneBotWsServer:
         from ling.kernel.onebot_intake import connection_changed
 
         try:
-            await connection_changed(self._app, instance)
+            await connection_changed(self._app, instance, self)
         except Exception as exc:
             logger.warning("群连接状态同步失败 type=%s", type(exc).__name__)
 
@@ -425,6 +425,10 @@ class OneBotWsServer:
         import websockets
 
         self._server = await websockets.serve(self._handler, self.host, self.port)
+        notify = getattr(self._connector, "on_identity_invalidated", None)
+        if callable(notify) and self._trusted_instance_key:
+            instance = self._trusted_instance_key[1]
+            notify(lambda: self._publish_connection(instance))
         if self._recovery_scope() is not None:
             self._generation_watch = asyncio.create_task(
                 self._watch_recovery_generation(), name="onebot-reverse-generation",
@@ -442,6 +446,9 @@ class OneBotWsServer:
             with contextlib.suppress(Exception):
                 await self._server.wait_closed()
             self._server = None
+            notify = getattr(self._connector, "on_identity_invalidated", None)
+            if callable(notify):
+                notify(None)
             logger.info("OneBot WS 服务端已停止")
 
     def status(self) -> dict:

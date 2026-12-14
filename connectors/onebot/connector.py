@@ -22,6 +22,7 @@ import hmac
 import logging
 import time
 from collections import OrderedDict, deque
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -1320,6 +1321,8 @@ class OneBotV11Connector(ChannelConnector):
                     self._login_account_mismatch = actual != self._config.self_id
                 if actual and self._config.self_id and actual != self._config.self_id:
                     self._pilot_identity_revision = getattr(self, "_pilot_identity_revision", 0) + 1
+                    if self._identity_invalidated is not None:
+                        await self._identity_invalidated()
             return data
         if action == "get_group_file_url":
             from .quoted_file import EXPIRED, NO_PACKET
@@ -1413,6 +1416,11 @@ class OneBotV11Connector(ChannelConnector):
         # This is a transport claim, not authority. Ingress independently requires
         # a signed/token-authenticated transport and a verified configured account.
         return bool(self._config.self_id and asserted_id and asserted_id == self._config.self_id)
+
+    _identity_invalidated: Callable[[], Awaitable[None]] | None = None
+
+    def on_identity_invalidated(self, notify: Callable[[], Awaitable[None]] | None) -> None:
+        self._identity_invalidated = notify
 
     async def verified_recovery_receiver(self, *, refresh: bool = False) -> str | None:
         """Compare the configured identity with the API, never an inbound payload."""
