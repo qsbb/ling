@@ -30,6 +30,7 @@ def field(kind="string", **kwargs):
 _ACTION_FIELDS = {
     "search": {"query": field(minLength=1, maxLength=200)},
     "public_search": {"source": field(minLength=1, maxLength=24), "topic": field("integer", minimum=0)},
+    "public_open": {"result": field("integer", minimum=1)},
     "write": {},
     "rest": {},
     "act": {"goal": field(minLength=1, maxLength=512)},
@@ -43,6 +44,7 @@ _ACTION_FIELDS = {
 _LABELS = {
     "search": "检索获准的本地资料",
     "public_search": "从本次可用来源中选择一项，按公开兴趣编号检索。0 表示独立选题或沿用上次的公开词。",
+    "public_open": "按已返回的结果编号打开或继续，读下一段正文或查看下一组视频采样帧。",
     "write": "提交当前已授权的桌面写作任务",
     "rest": "维持原状",
     "act": "提出自己的新活动意向",

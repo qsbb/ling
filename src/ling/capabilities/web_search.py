@@ -79,6 +79,7 @@ def register_web_search(
     registry: ToolRegistry, *, key: str, sources: tuple[str, ...] = ("brave",),
     query: str | None = None, user_text: str = "",
     authorized: Callable[[str], Awaitable[bool]] | None = None,
+    preview_first: bool = True,
 ) -> None:
     results: dict[str, dict] = {}
     attempted: set[str] = set()
@@ -129,7 +130,8 @@ def register_web_search(
         remaining = [name for name in sources if name not in attempted]
         try:
             if source == "brave":
-                data = json.loads(await _search(key, selected))
+                raw = await _search(key, selected) if preview_first else await _search(key, selected, preview_first=False)
+                data = json.loads(raw)
             elif source == "browser":
                 data = {"results": await search_browser(selected)}
             else:
@@ -140,7 +142,7 @@ def register_web_search(
         current = source
         data["source"] = source
         data["other_sources"] = remaining
-        if source == "brave" and data["results"]:
+        if source == "brave" and preview_first and data["results"]:
             opened[(source, 1)] = {k: data[k] for k in ("page", "page_error") if k in data}
         results[source] = data
         return json.dumps(data, ensure_ascii=False)
@@ -170,7 +172,7 @@ def register_web_search(
     )
 
 
-async def _search(key: str, query: str) -> str:
+async def _search(key: str, query: str, *, preview_first: bool = True) -> str:
     try:
         async with (
             asyncio.timeout(7),
@@ -231,7 +233,7 @@ async def _search(key: str, query: str) -> str:
             "snippet": str(row.get("description") or "")[:240],
         })
     payload: dict[str, object] = {"results": results}
-    if results:
+    if results and preview_first:
         payload.update(await _open_page(results[0]["url"]))
     return json.dumps(payload, ensure_ascii=False)
 

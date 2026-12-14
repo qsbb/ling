@@ -31,7 +31,7 @@ from ling.infra.models import (
     Window,
 )
 from ling.infra.security import SecretBox
-from ling.kernel import action_choice, activity_search
+from ling.kernel import action_choice, activity_reading, activity_search
 from ling.kernel import activity_continuity as continuity
 from ling.kernel.activity_focus import own_clues
 from ling.kernel.behavior import _unique_fields, request_behavior
@@ -452,7 +452,10 @@ async def step(
             context["工具"] = []
             context.pop("自己的作品", None)
         if public:
-            context["工具"].append(activity_search.ACTION)
+            if public["来源"]:
+                context["工具"].append(activity_search.ACTION)
+            if public["可打开的编号及进度"]:
+                context["工具"].append(activity_reading.ACTION)
             context["公开搜索"] = public
         # A rescheduled activity can have no observation yet. It is still a continuation.
         if revision and context["上一步真实结果"] is None:
@@ -491,7 +494,7 @@ async def step(
     else:
         decision = await _decision(settings, router, prompt, context, profile="life.action")
     public_result = None
-    if public and decision.get("action") == activity_search.ACTION:
+    if public and decision.get("action") in (activity_search.ACTION, activity_reading.ACTION):
         public_result = await activity_search.read(settings, router, row, revision, public, decision, clock)
         if public_result is activity_search.DUPLICATE:
             return
@@ -605,19 +608,22 @@ async def step(
                 if due.tzinfo is None or due <= now:
                     raise ValueError
                 await continuity.move_work(session, row, now=now, due=due)
+                if (cp.get("observation") or {}).get("tool") == "web.search":
+                    await svc.transition(row.id, "paused", checkpoint={**row.checkpoint, "resume_scheduled": True}, now=now)
             except (ValueError, TypeError, InvalidTransition):
                 await svc.transition(row.id, "paused", checkpoint={**cp, "outcome": "invalid_schedule"}, now=now)
             return
-        if action == activity_search.ACTION and public_result:
+        if action in (activity_search.ACTION, activity_reading.ACTION) and public_result:
             obs, receipt = public_result
             cp.pop("public_search_pending", None)
             cp.update(step=revision + 1, observation=obs, public_searches=[*cp.get("public_searches", []), receipt])
             await svc.save_checkpoint(row.id, cp)
             summary = activity_search.summary(obs)
             await svc.observe(
-                row.id, receipt_ref=receipt["receipt_ref"], at=now, focus="公开资料检索", step=summary,
+                row.id, receipt_ref=receipt["receipt_ref"], at=now,
+                focus="浏览公开资料" if "reading" in obs else "公开资料检索", step=summary,
                 last_operation=summary, stopping_place=summary, waiting_environment=False,
-                resume_point="按检索结果决定是否换来源或结束",
+                resume_point="按已核实进度决定续读、换来源或结束",
             )
             continuity.enqueue(session, row, now)
         elif (

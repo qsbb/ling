@@ -97,7 +97,12 @@ def _independent_steps(receipts: list) -> tuple[datetime | None, list[dict]]:
         if stamp.tzinfo is None:
             continue
         at = stamp.astimezone(UTC)
-        steps.append(_step({"tool_id": "web.search", "outcome": item.get("status"), "source": item["source"]}))
+        step = _step({"tool_id": "web.search", "outcome": item.get("status"), "source": item["source"]})
+        reading = item.get("reading")
+        if isinstance(reading, dict) and reading.get("kind") in ("text", "frames"):
+            # Keep the detailed, private observation on the activity itself.
+            step["tool"] = "web.read" if reading["kind"] == "text" else "media.sample_frames"
+        steps.append(step)
     return at, steps
 
 
