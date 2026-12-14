@@ -55,19 +55,17 @@ export function ToolStatus({ canGrant = false, revision = 0 }: { canGrant?: bool
         {failed ? <p role="status">暂时读不到工具状态。</p> : null}
         {!loading && !failed && status ? (
           <>
-            <p>已发布的对话工具开关：{status.tools_enabled ? '开启' : '关闭'}</p>
+            {!status.tools_enabled && <p>旧配置限制了对话工具，可在「使用限制」中解除。</p>}
             <ul>
               {Object.entries(status.profiles).map(([profile, state]) => (
                 <li key={profile}>{PROFILES[profile] ?? profile}：{STATES[state] ?? '未知'}</li>
               ))}
             </ul>
-            {status.search_configured ? <p>公开网页搜索已配置 Brave Search 密钥。</p> : (
-              <p className="connector-card__guidance">
-                Brave 未配置。查询本地知识库不会访问互联网。如需启用 Brave，请向 API 和 Worker
-                传入 <code>LING_BRAVE_SEARCH_API_KEY</code> 并重建容器。
-              </p>
-            )}
-            <p>网页浏览（必应）{status.browser_search_enabled ? '已授权' : '未授权'} · B 站搜索{status.bilibili_search_enabled ? '已授权' : '未授权'}</p>
+            {status.tools_enabled && <p>普通私聊可选来源　{[
+              status.browser_search_enabled && '网页浏览',
+              status.bilibili_search_enabled && 'B 站',
+              status.search_configured && 'Brave',
+            ].filter(Boolean).join('、') || '当前没有开放的来源'}</p>}
             {grantError&&<p role="status">{grantError}</p>}
             {status.manifest_valid ? (
               status.plugins.length ? (

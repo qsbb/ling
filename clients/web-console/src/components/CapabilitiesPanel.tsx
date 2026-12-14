@@ -1,46 +1,159 @@
-import { useState } from 'react';
-import { ExtensionsIcon } from './Icons';
-import { PolicyForm, type PolicyField } from './PolicyForm';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { api } from '../api';
+import type { LegacyLimit, ToolActivity, ToolEvent, ToolScope, ToolStep } from '../toolActivity';
+import { ChevronIcon, RefreshIcon } from './Icons';
 import { PersonaFeed } from './persona/PersonaFeed';
 import { ToolStatus } from './ToolStatus';
+import '../tool-activity.css';
 
-const TOOL_FIELDS: PolicyField[] = [
-  {
-    key: 'tools_enabled',
-    label: '允许对话调用工具',
-    hint: '对所有人设生效。需绑定支持工具调用的模型，具体可用范围由会话授权决定。',
-    kind: 'bool',
-  },
-  {
-    key: 'browser_search_enabled',
-    label: '允许浏览公开网页',
-    hint: '非密封私聊中可将当前消息里的搜索词提交给必应并读取公开网页，无需 Brave 密钥。',
-    kind: 'bool',
-  },
-  {
-    key: 'bilibili_search_enabled',
-    label: '允许搜索 B 站视频',
-    hint: '非密封私聊中可用当前消息里的搜索词查找公开视频，不使用你的登录账号。',
-    kind: 'bool',
-  },
-];
+const limits: Record<LegacyLimit, string> = {
+  tools_enabled: '对话工具', browser_search_enabled: '公开网页浏览', bilibili_search_enabled: 'B 站搜索',
+};
+const labels: Record<string, string> = {
+  'clock.now': '查看时间', 'web.search': '查找公开资料', 'knowledge.search': '查阅本地资料',
+  'memory.experience': '核对原话', 'memory.shared_arrangement': '查看本群约定',
+  memory_current_fact: '核对近况', memory_source: '查阅记忆来源', 'media.watch_video': '观看视频',
+  qq_send_msg: '发送消息', qqbot_c2c_reply: '发送消息', qq_delete_msg: '撤回消息', qqbot_recall_own: '撤回消息',
+  unoffered: '请求未开放的工具', plugin: '调用扩展工具',
+};
+const states: Record<string, string> = {
+  succeeded: '已完成', failed: '未成功', empty: '没有找到结果', unknown: '结果待核实', timeout: '请求超时',
+  rejected: '未执行', skipped: '已跳过', cancelled: '已取消', expired: '已过期', blocked: '受限',
+  needs_confirmation: '待确认', proposed: '待确认', pending: '等待回执', unsupported: '平台不支持',
+  limited: '触发限流', unreadable: '页面无法读取', open: '已打开网页',
+};
+const sources: Record<string, string> = { browser: '网页浏览', bilibili: 'B 站搜索', brave: 'Brave 搜索' };
+const channels: Record<string, string> = { onebot: 'QQ', qqbot: 'QQ 官方', web: '网页', wechat: '微信' };
+const time = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 
-export function CapabilitiesPanel({ onBack }: { onBack: () => void }) {
-  const [revision, setRevision] = useState(0);
+function location(scope: ToolScope | null) {
+  if (!scope) return '自主活动';
+  return `${channels[scope.channel] ?? '平台'}${scope.group ? '群聊' : '私聊'}`;
+}
 
+function result(step: ToolStep) {
+  if (step.recall) return step.recall === 'succeeded' ? '已撤回' : '撤回' + (states[step.recall] ?? '待核实');
+  return states[step.result ?? step.status] ?? '结果待核实';
+}
+
+function description(step: ToolStep) {
+  const action = sources[step.source ?? ''] ?? labels[step.tool] ?? '调用工具';
+  if (step.send) return `发送消息 · ${states[step.send] ?? '待核实'}　${result(step)}`;
+  return `${action} · ${result(step)}`;
+}
+
+function Recent({ item, busy, change }: {
+  item: ToolEvent; busy: boolean; change: (scope: ToolScope) => void;
+}) {
+  const { scope, steps } = item;
+  const main = steps.find(step => step.tool === 'web.search') ?? steps[0];
+  const last = steps.at(-1);
+  if (!last || !main) return null;
+  const title = main.recall ? '发送并撤回消息' : (labels[main.tool] ?? '调用工具');
+  const mixed = steps.some(step => step.status !== 'succeeded') && last.status === 'succeeded';
+  return (
+    <details className="tool-event">
+      <summary>
+        <span className="tool-event__stamp" aria-hidden="true">{main.recall ? '撤' : title[0]}</span>
+        <span className="tool-event__text">
+          <strong>{title}</strong>
+          <small><time dateTime={item.at}>{time.format(new Date(item.at))}</time> · {location(scope)}</small>
+        </span>
+        <span className="tool-event__result" data-ok={last.status === 'succeeded' && !last.result && !mixed}>
+          {mixed ? '查看经过' : result(last)}
+        </span>
+        <ChevronIcon size={14}/>
+      </summary>
+      <div className="tool-event__body">
+        <ol>{steps.map((step, i) => <li key={i}>{description(step)}</li>)}</ol>
+        {scope && !scope.group && <footer>
+          <span>会话 {scope.window_id.slice(-6)} · 联网搜索与第三方插件</span>
+          <button type="button" disabled={busy} onClick={() => change(scope)}>
+            {scope.paused ? '恢复此会话联网' : '暂停此会话联网'}
+          </button>
+        </footer>}
+      </div>
+    </details>
+  );
+}
+
+export function CapabilitiesPanel() {
+  const [data, setData] = useState<ToolActivity>();
+  const [limited, setLimited] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState('');
+  const [error, setError] = useState('');
+  const request = useRef(0);
+  const locked = useRef(false);
+
+  const load = useCallback(async (action?: () => Promise<unknown>, message = '') => {
+    if (locked.current) return;
+    locked.current = !!action;
+    const current = ++request.current;
+    setBusy(true);
+    setError('');
+    setNote('');
+    try {
+      if (action) await action();
+      const fresh = await api.toolActivity();
+      if (!Array.isArray(fresh.events) || !Array.isArray(fresh.limits) || !Array.isArray(fresh.legacy)) throw Error();
+      if (current === request.current) {
+        setData(fresh);
+        setNote(message);
+      }
+    } catch {
+      if (current === request.current) {
+        setData(undefined);
+        setError(action ? '未能确认更改结果，请刷新核对。' : '暂时无法读取工具活动，请刷新或核对所有者权限。');
+      }
+    } finally {
+      if (current === request.current) {
+        locked.current = false;
+        setBusy(false);
+      }
+    }
+  }, []);
+  useEffect(() => {
+    void load();
+    return () => { request.current++; };
+  }, [load]);
+
+  const change = (scope: ToolScope) => void load(
+    () => api.setToolLimit(scope.window_id, scope.revision, !scope.paused),
+    scope.paused ? '已恢复此会话联网，之前的请求不会重发。' : '已暂停此会话的联网搜索和第三方插件。',
+  );
+  const total = data ? data.legacy.length + data.limits.length : 0;
   return (
     <div className="tool-capabilities">
-      <PolicyForm
-        title="通用能力"
-        hint=""
-        fields={[{ title: '工具权限', icon: <ExtensionsIcon />, fields: TOOL_FIELDS }]}
-        section="dialogue"
-        embedded
-        onBack={onBack}
-        onPublished={() => setRevision(value => value + 1)}
-      />
+      <section className="tool-activity" aria-label="工具活动" aria-busy={busy}>
+        <div className="tool-activity__nav">
+          <button type="button" aria-pressed={!limited} onClick={() => setLimited(false)}>最近活动</button>
+          <button type="button" aria-pressed={limited} onClick={() => setLimited(true)}>使用限制{total > 0 && <span> {total}</span>}</button>
+          <button type="button" disabled={busy} aria-label="刷新工具活动" title="刷新工具活动"
+            onClick={() => void load()}><RefreshIcon/></button>
+        </div>
+        {error && <p role="alert">{error}</p>}
+        {note && <p role="status">{note}</p>}
+        {!data && busy && <p role="status">正在读取…</p>}
+        {data && !limited && (data.events.length
+          ? data.events.map(item => <Recent key={item.id} item={item} busy={busy} change={change}/>)
+          : <p>还没有工具活动。Ling 使用工具后会在这里留下记录。</p>)}
+        {data && limited && <>
+          {!total && <p>没有额外限制。</p>}
+          {data.legacy.map(key => <div key={key} className="tool-limit">
+            <div><strong>{limits[key]}</strong><small>旧配置已关闭 · 全局</small></div>
+            <button type="button" disabled={busy} onClick={() => void load(
+              () => api.restoreTool(key, data.revision), `已解除「${limits[key]}」的历史限制。`,
+            )}>解除限制</button>
+          </div>)}
+          {data.limits.map(scope => <div className="tool-limit" key={scope.window_id}>
+            <div><strong>{location(scope)} · {scope.window_id.slice(-6)}</strong><small>联网搜索和第三方插件已暂停</small></div>
+            <button type="button" disabled={busy} onClick={() => change(scope)}>恢复联网</button>
+          </div>)}
+        </>}
+      </section>
       <div className="tool-capabilities__extras">
-        <ToolStatus canGrant revision={revision} />
+        <ToolStatus canGrant revision={data?.revision ?? 0} />
         <PersonaFeed />
       </div>
     </div>

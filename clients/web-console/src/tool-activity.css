@@ -1,0 +1,83 @@
+.tool-activity {
+  --wash: color-mix(in srgb, var(--accent) 11%, var(--paper-elevated));
+  min-width: 0;
+  background: var(--paper-elevated);
+  border: 1px solid var(--line);
+  border-radius: 15px;
+  padding-inline: clamp(12px, 2vw, 20px);
+  font-size: 14px;
+}
+.tool-activity button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent);
+  background: none;
+  border: 0;
+  border-radius: 8px;
+  padding: 0 8px;
+  min-height: 36px;
+  font: inherit;
+  cursor: pointer;
+  transition: background-color .16s, color .16s;
+}
+.tool-activity button:hover:not(:disabled), .tool-activity button:focus-visible { background: var(--wash); }
+.tool-activity button:disabled { cursor: progress; opacity: .55; }
+.tool-activity__nav, .tool-event summary, .tool-event footer, .tool-limit { display: flex; align-items: center; gap: 12px; }
+.tool-activity__nav { border-bottom: 1px solid var(--line); min-height: 55px; gap: 18px; }
+.tool-activity__nav button[aria-pressed] {
+  position: relative;
+  color: var(--ink-soft);
+  min-height: 54px;
+  padding: 0;
+  gap: 6px;
+  font-weight: 550;
+}
+.tool-activity__nav button[aria-pressed]:hover:not(:disabled) { background: none; color: var(--accent); }
+.tool-activity__nav button[aria-pressed="true"] { color: var(--accent); }
+.tool-activity__nav button[aria-pressed="true"]::after {
+  content: ''; height: 2px; position: absolute; inset: auto 0 -1px; background: currentColor; border-radius: 3px;
+}
+.tool-activity__nav button:last-child { margin-left: auto; color: var(--ink-soft); min-width: 36px; }
+.tool-activity__nav span { font-variant-numeric: tabular-nums; font-size: 12px; }
+.tool-activity > p { padding: 20px 0; margin: 0; color: var(--ink-soft); line-height: 1.65; }
+.tool-activity > p[role] { font-size: 13px; padding: 12px 0; color: var(--accent); }
+.tool-activity > p[role="alert"] { color: var(--warn); }
+.tool-event + .tool-event, .tool-limit + .tool-limit { border-top: 1px solid var(--line); }
+.tool-event summary, .tool-limit { padding: 16px 0; min-height: 76px; }
+.tool-event summary { cursor: pointer; list-style: none; }
+.tool-event summary::-webkit-details-marker { display: none; }
+.tool-event__stamp {
+  display: grid; place-items: center; flex: none;
+  width: 35px; height: 35px; border-radius: 11px;
+  font: 16px serif; color: var(--accent); background: var(--wash);
+}
+.tool-event__text, .tool-limit > div { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.tool-activity strong { font-weight: 550; }
+.tool-activity small { display: block; color: var(--ink-soft); margin-top: 5px; font-size: 12px; }
+.tool-event summary svg, .tool-event__result { color: var(--ink-soft); font-size: 12px; flex: none; }
+.tool-event__result[data-ok="true"], .tool-event summary:hover strong { color: var(--accent); }
+.tool-event summary svg { transition: transform .16s ease; }
+.tool-event[open] summary svg { transform: rotate(90deg); }
+.tool-event__body { margin-left: 47px; padding-bottom: 12px; font-size: 13px; }
+.tool-event ol { list-style: none; padding-left: 5px; margin: 0 0 10px; }
+.tool-event li { position: relative; padding: 6px 0 6px 16px; line-height: 1.6; }
+.tool-event li:not(:last-child)::before {
+  content: ''; position: absolute; top: 16px; bottom: -16px; left: 0; border-left: 1px solid var(--line);
+}
+.tool-event li::after {
+  content: ''; position: absolute; left: -3px; top: 13px; width: 5px; height: 5px;
+  background: var(--paper-elevated); border-radius: 50%; border: 1px solid var(--ink-soft);
+}
+.tool-event li:last-child::after { background: var(--accent); border-color: var(--accent); }
+.tool-event footer { font-size: 12px; color: var(--ink-soft); flex-wrap: wrap; gap: 4px; }
+.tool-event footer button { margin-left: auto; }
+.tool-limit button { font-size: 13px; }
+@media (max-width: 560px) {
+  .tool-activity__nav { gap: 14px; }
+  .tool-activity button { min-height: 44px; }
+  .tool-event summary { gap: 8px; }
+  .tool-event__body { margin-left: 0; }
+  .tool-event__result { max-width: 76px; text-align: right; }
+  .tool-event__stamp { width: 30px; height: 32px; }
+}

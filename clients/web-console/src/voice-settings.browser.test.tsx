@@ -358,57 +358,77 @@ describe('对话工具设置', () => {
     expect(await page.getByTestId('persona-tab-profile').count()).toBe(0);
   }, TIMEOUT);
 
-  it('展开时读取真实生效状态，并区分模型声明和插件启停', async (ctx) => {
+  it('解除一项历史限制后重新读取工具状态，不要求 Brave 密钥', async (ctx) => {
     if (skip(ctx)) return;
     const { page } = await openDialogue();
     let requests = 0;
+    const writes: unknown[] = [];
+    await page.route('**/v1/settings/tool-activity', route => route.fulfill(json({
+      events: [], limits: [], legacy: writes.length ? [] : ['tools_enabled'], revision: 7 + writes.length,
+    })));
+    await page.route('**/v1/settings/tool-activity/restore', route => {
+      writes.push(route.request().postDataJSON());
+      return route.fulfill(json({ revision: 8 }));
+    });
     await page.route('**/v1/settings/tool-status', (route) => {
       requests += 1;
       return route.fulfill(json({
-        tools_enabled: requests > 1, search_configured: false, manifest_valid: true, manifest_revision: 'rev-1',
+        tools_enabled: !!writes.length, search_configured: false, manifest_valid: true, manifest_revision: 'rev-1',
+        browser_search_enabled: true, bilibili_search_enabled: true,
         profiles: { 'dialogue.fast': 'response', 'dialogue.deep': 'unverified' },
         plugins: [{ id: 'catalog', name: '目录', enabled: true }, { id: 'old', name: '旧插件', enabled: false }],
       }));
     });
     await page.getByTestId('nav-tools').click();
-    await page.getByTestId('ext-tab-capabilities').waitFor();
+    await page.getByRole('button', { name: '使用限制 1' }).waitFor();
     expect(await page.getByText('按当前人设选视频').isVisible()).toBe(true);
     expect(requests).toBe(0);
     await page.getByText('工具状态与自定义插件', { exact: true }).click();
     await page.getByText('/plugin catalog 输入', { exact: true }).waitFor();
     expect(requests).toBe(1);
-    expect(await page.getByText('已发布的对话工具开关：关闭', { exact: true }).isVisible()).toBe(true);
+    expect(await page.getByText(/旧配置限制了对话工具/).isVisible()).toBe(true);
     expect(await page.getByText('快速对话：已带工具收到响应（不等于已执行）', { exact: true }).isVisible()).toBe(true);
     expect(await page.getByText('深入对话：有协议编码，尚无工具请求证据', { exact: true }).isVisible()).toBe(true);
-    expect(await page.getByText('LING_BRAVE_SEARCH_API_KEY', { exact: true }).isVisible()).toBe(true);
-    expect(await page.getByText(/本地知识库/).first().isVisible()).toBe(true);
     expect(await page.getByText('旧插件：已停用', { exact: true }).isVisible()).toBe(true);
-    expect(await page.getByRole('button', { name: /授权普通私聊/ }).isVisible()).toBe(true);
-    await page.getByRole('checkbox', { name: /允许对话调用工具/ }).check();
-    await save(page);
-    await page.getByText('已发布的对话工具开关：开启', { exact: true }).waitFor();
+    await page.getByRole('button', { name: /使用限制/ }).click();
+    await page.getByText('解除限制', { exact: true }).click();
+    await page.getByText('没有额外限制。').waitFor();
+    await page.getByText(/网页浏览、B 站/).waitFor();
+    expect(await page.getByText(/LING_BRAVE_SEARCH_API_KEY/).count()).toBe(0);
     expect(requests).toBe(2);
+    expect(writes).toEqual([{ key: 'tools_enabled', revision: 7 }]);
   }, TIMEOUT);
 
-  it('旧配置默认关闭，开启后随对话策略保存', async (ctx) => {
+  it('查看搜索经过并只暂停当前会话，窄屏恢复时使用新版本号', async (ctx) => {
     if (skip(ctx)) return;
     const { page, drafts } = await openDialogue();
+    const writes: unknown[] = [];
+    await page.route('**/v1/settings/tool-activity', route => {
+      const scope = { window_id: 'win_demo01', channel: 'onebot', group: false, paused: writes.length === 1, revision: writes.length };
+      return route.fulfill(json({
+        events: [{ id: 'record', at: '2026-12-14T11:00:00Z', scope, steps: [
+          {tool: 'web.search', status: 'timeout', source: 'browser'}, {tool: 'web.search', status: 'succeeded', source: 'bilibili'},
+        ]}], limits: scope.paused ? [scope] : [], legacy: [], revision: 2,
+      }));
+    });
+    await page.route('**/v1/settings/tool-activity/windows/win_demo01', route => {
+      expect(route.request().method()).toBe('PUT');
+      writes.push(route.request().postDataJSON());
+      return route.fulfill(json({}));
+    });
     await page.getByTestId('nav-tools').click();
-    expect(await page.getByTestId('voice-settings').count()).toBe(0);
-    const tools = page.getByRole('checkbox', { name: /允许对话调用工具/ });
-    expect(await tools.isChecked()).toBe(false);
-
-    const browser = page.getByRole('checkbox', { name: /允许浏览公开网页/ });
-    const bili = page.getByRole('checkbox', { name: /允许搜索 B 站视频/ });
-    expect(await browser.isChecked()).toBe(false);
-    expect(await bili.isChecked()).toBe(false);
-    await browser.check();
-    await bili.check();
-    await tools.check();
-    await save(page);
-    await expect.poll(() => drafts.length).toBe(1);
-    const dialogue = drafts[0]?.body.dialogue as Record<string, unknown>;
-    expect(dialogue).toEqual({ tools_enabled: 1, browser_search_enabled: 1, bilibili_search_enabled: 1 });
+    await page.getByText('查找公开资料').click();
+    expect(await page.getByText('网页浏览 · 请求超时').isVisible()).toBe(true);
+    expect(await page.getByText('B 站搜索 · 已完成').isVisible()).toBe(true);
+    expect(await page.getByText(/允许对话调用工具|允许浏览公开网页|允许搜索 B 站视频|工具权限/).count()).toBe(0);
+    await page.getByText('暂停此会话联网').click();
+    await page.getByRole('button', { name: '使用限制 1' }).click();
+    await page.setViewportSize({ width: 375, height: 815 });
+    await page.getByText('恢复联网', { exact: true }).click();
+    await page.getByText('没有额外限制。').waitFor();
+    expect(await page.locator('.tool-activity').evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    expect(writes).toEqual([{ revision: 0, paused: true }, { revision: 1, paused: false }]);
+    expect(drafts).toHaveLength(0);
   }, TIMEOUT);
 });
 

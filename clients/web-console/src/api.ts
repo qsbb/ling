@@ -2673,6 +2673,17 @@ export const api = {
   setNaturalGrant(id:string,revision:string,enabled:boolean):Promise<{revision:string;enabled:boolean}> {
     return request('/v1/settings/tool-plugins/'+encodeURIComponent(id)+'/natural',{method:'PUT',body:JSON.stringify({revision,enabled})});
   },
+  toolActivity(): Promise<import('./toolActivity').ToolActivity> {
+    return request('/v1/settings/tool-activity', { cache: 'no-store' });
+  },
+  setToolLimit(id: string, revision: number, paused: boolean): Promise<import('./toolActivity').ToolScope> {
+    return request('/v1/settings/tool-activity/windows/' + encodeURIComponent(id), {
+      method: 'PUT', body: JSON.stringify({ revision, paused }),
+    });
+  },
+  restoreTool(key: import('./toolActivity').LegacyLimit, revision: number): Promise<unknown> {
+    return request('/v1/settings/tool-activity/restore', { method: 'POST', body: JSON.stringify({ key, revision }) });
+  },
   toolStatus(): Promise<{
     tools_enabled: boolean;
     search_configured: boolean;

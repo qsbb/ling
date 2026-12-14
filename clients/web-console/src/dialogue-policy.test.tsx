@@ -64,7 +64,7 @@ describe('dialogue policy & tool status', () => {
     const fetchMock = vi.fn(async () =>
       json({
         tools_enabled: true,
-        search_configured: false,
+        search_configured: false, browser_search_enabled: true, bilibili_search_enabled: true,
         profiles: { 'dialogue.fast': 'ready' },
         manifest_valid: true,
         manifest_revision: 'rev-1',
@@ -78,7 +78,7 @@ describe('dialogue policy & tool status', () => {
     details.open = true;
     fireEvent(details, new Event('toggle'));
 
-    await waitFor(() => expect(screen.getByText(/已发布的对话工具开关：开启/)).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(/网页浏览、B 站/)).toBeTruthy());
     expect(screen.queryByRole('button', { name: /授权普通私聊/ })).toBeNull();
     expect(fetchMock).toHaveBeenCalledWith(
       '/v1/settings/tool-status',

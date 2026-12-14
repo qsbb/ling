@@ -63,7 +63,7 @@ export function ExtensionsPage({ onBack, siteUrl = '' }: ExtensionsPageProps): R
           <DesktopPage siteUrl={siteUrl} pairingOnly />
         </PageTabPanel>
         <PageTabPanel tab="capabilities" current={tab}>
-          <CapabilitiesPanel onBack={onBack} />
+          <CapabilitiesPanel />
         </PageTabPanel>
         <PageTabPanel tab="qq" current={tab}>
           <QQCapabilityPanel />
