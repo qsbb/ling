@@ -18,6 +18,7 @@ function mount(area: ChannelArea = 'connections', old = false, mismatch = false)
   let revision = 2;
   let ambiguous = false;
   let failRead = false;
+  let changeState = '';
   const reply = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status });
   const get = vi.fn(async (url: string, init: RequestInit) => {
     if (init.method === 'PUT') {
@@ -27,6 +28,7 @@ function mount(area: ChannelArea = 'connections', old = false, mismatch = false)
         if (ambiguous) throw new TypeError('response lost');
         return reply({epoch: 9, revision, requested: true});
       }
+      if (changeState) return reply({state:changeState,scope:'onebot'},202);
       return reply({error:{code:'conflict',message:'版本已变化'}},409);
     }
     if (url === base || url.startsWith(base+'?')) {
@@ -52,7 +54,7 @@ function mount(area: ChannelArea = 'connections', old = false, mismatch = false)
   });
   vi.stubGlobal('fetch',get);
   render(<ConnectorsPage area={area} onBack={() => undefined} embedded/>);
-  return {records, get, blockReads:(block:boolean) => {failRead=block;}, setStage:(next:string) => {stage=next;}, loseResponse:() => {ambiguous = true;}};
+  return {records, get, replyWith:(value:string) => {changeState=value;}, blockReads:(block:boolean) => {failRead=block;}, setStage:(next:string) => {stage=next;}, loseResponse:() => {ambiguous = true;}};
 }
 
 it('一行一个账号，暂停只显示在主号。编辑连接时不出现其他分区的开关', async () => {
@@ -164,5 +166,31 @@ it('暂停已提交但回读失败时清除旧成功状态，直到手动核实�
   env.setStage('paused');
   fireEvent.click(screen.getByLabelText('重新检查'));
   expect(await screen.findByText('恢复接收')).toBeTruthy();
+  expect(env.records).toHaveLength(1);
+});
+
+it.each([
+  ['rolled_back', /这次保存没有生效/],
+  ['degraded', /没能完全生效/],
+  ['activating', /正在切换/],
+] as const)('小号提交后状态为 %s 时，刷新不丢两个账号各自的输入', async (result, expected) => {
+  const env = mount('tools');
+  env.replyWith(result);
+  const chooser = await screen.findByLabelText('选择连接') as HTMLSelectElement;
+  const choose = (i: number) => fireEvent.change(chooser, {target:{value:chooser.options[i]!.value}});
+  const field = () => screen.getByTestId(input('FORWARD_MAX_NODES')) as HTMLInputElement;
+  fireEvent.change(field(), {target:{value:'27'}});
+  choose(1);
+  await screen.findByTestId(input('FORWARD_MAX_NODES'));
+  fireEvent.change(field(), {target:{value:'29'}});
+  fireEvent.click(screen.getByText('保存设置'));
+  await screen.findByText(expected);
+  await waitFor(() => expect(env.get.mock.calls.filter(([url]) => url === base+'?instance_id=other').length).toBeGreaterThan(1));
+  expect(field().value).toBe('29');
+  choose(0);
+  expect(field().value).toBe('27');
+  expect(screen.queryByText(expected)).toBeNull();
+  choose(1);
+  expect(field().value).toBe('29');
   expect(env.records).toHaveLength(1);
 });

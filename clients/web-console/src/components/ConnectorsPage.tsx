@@ -1454,9 +1454,8 @@ export function ConnectorsPage({ onBack, embedded = false, area = 'connections' 
           }
           return { ...kept, ...fresh };
         }
-        const merged: Record<string, FormState> = {};
-        for (const [key, form] of Object.entries(fresh)) merged[key] = previous[key] ?? form;
-        return merged;
+        // The page response has no per-account fields for secondary connections.
+        return { ...fresh, ...previous };
       });
     } catch (err) {
       if (resetDrafts) setState({ status: 'error', error: explainError(err) });
