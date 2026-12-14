@@ -912,7 +912,7 @@ class ConnectorInstance(Base):
             "scope", "display_name", name="uq_connector_instance_display_name"
         ),
         CheckConstraint(
-            "scope IN ('onebot', 'qqbot', 'access', 'custom_http')",
+            "scope ~ '^[a-z][a-z0-9_-]{0,15}$'",
             name="ck_connector_instance_scope",
         ),
         Index("ix_connector_instance_scope_deleted", "scope", "deleted_at"),

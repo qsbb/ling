@@ -1,0 +1,4 @@
+[
+  {"scope": "web", "scene": "message", "label": "网页聊天"},
+  {"scope": "web", "scene": "realtime", "label": "网页语音通话"}
+]

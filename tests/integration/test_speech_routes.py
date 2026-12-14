@@ -31,7 +31,7 @@ async def test_route_preview_pin_follow_release_and_concurrent_edit(logged_in):
     routing = {
         "default_model": target("same"),
         "scenes": {"message": target("message"), "realtime": target("call")},
-        "groups": [{"endpoints": ["message:web", "message:wechat"], **target("together")}],
+        "groups": [{"endpoints": ["message:web", "realtime:embodiment"], **target("together")}],
     }
     changes = {
         "model_routing": routing,
@@ -43,7 +43,10 @@ async def test_route_preview_pin_follow_release_and_concurrent_edit(logged_in):
     }
     preview = (await c.post("/v1/settings/resolve", json=changes)).json()
     assert route(preview, "message:web")["source"] == "group"
-    assert route(preview, "message:wechat")["effective"] == target("together")
+    assert route(preview, "realtime:embodiment")["effective"] == target("together")
+    wechat = route(preview, "message:wechat")
+    assert wechat["state"] == "unconnected" and not wechat["available"]
+    assert wechat["effective"] is None and "资质" in wechat["reason"]
     assert route(preview, "realtime:web")["effective"] == target("call")
     assert (await read(c))["revision"] == initial["revision"]
     first = await save(c, initial, **changes)
@@ -69,7 +72,7 @@ async def test_route_preview_pin_follow_release_and_concurrent_edit(logged_in):
 async def test_reject_unknown_invalid_or_duplicate_group_without_partial_write(logged_in):
     c = logged_in.client
     initial = await read(c)
-    for endpoints in ([], ["message:web"] * 2, ["message:invented"]):
+    for endpoints in ([], ["message:web"] * 2, ["message:invented"], ["message:wechat"]):
         data = {"groups": [{**target("bad"), "endpoints": endpoints}]}
         response = await c.put("/v1/settings/models", json={
             "expected_revision": initial["revision"], "model_routing": data, "log_access_denials": False,
@@ -141,3 +144,62 @@ def test_unknown_qq_does_not_borrow_default_connection():
     assert cfg.for_window(legacy).speech_endpoint == ""
     assert cfg.for_window(legacy, ("onebot", "desk")).speech_endpoint == "message:onebot:desk"
     assert cfg.for_window(legacy, ("qqbot", "desk")).speech_endpoint == ""
+
+
+async def test_discover_registered_connector_and_do_not_reuse_deleted_group(logged_in, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from ling.infra.db import session_scope
+    from ling.models.registry import ProviderRegistry, bootstrap_config
+    from ling.models.router import ModelRouter
+    from ling.ports import model_routing as routing
+    from ling.ports.model import ChatMessageIn
+    from ling.settings.connector_instances import ConnectorInstanceService
+
+    manifest = tmp_path / "third" / "speech.json"
+    manifest.parent.mkdir()
+    manifest.write_text(
+        '[{"scope":"third","label":"新平台","scene":"message","instances":true},'
+        '{"scope":"third","label":"新平台通话","scene":"realtime","instances":true}]'
+    )
+    # 只替换发现路径，不直接注入路由表。其余用例继续使用原有安装包。
+    from functools import cache
+    monkeypatch.setattr(routing, "files", lambda _: tmp_path)
+    monkeypatch.setattr(routing, "speech_registrations", cache(routing.speech_registrations.__wrapped__))
+    import ling.settings.speech_catalog as catalog
+    monkeypatch.setattr(catalog, "speech_registrations", routing.speech_registrations)
+    c = logged_in.client
+    async with session_scope() as db:
+        service = ConnectorInstanceService(db)
+        await service.create(scope="third", instance_id="old", display_name="工作")
+    data = {
+        "scenes": {"message": target("typed"), "realtime": target("voice")},
+        "groups": [{"endpoints": ["message:third:old"], **target("exact")}],
+    }
+    preview = (await c.post("/v1/settings/resolve", json={"model_routing": data})).json()
+    first = await save(c, await read(c), model_routing=data)
+    assert first["speech_endpoints"] == preview["speech_endpoints"]
+    assert route(first, "realtime:third:old")["effective"] == target("voice")
+    assert route(first, "message:third:old")["effective"] == target("exact")
+    async with session_scope() as db:
+        service = ConnectorInstanceService(db)
+        await service.rename(scope="third", instance_id="old", display_name="旧名")
+        await service.soft_delete(scope="third", instance_id="old")
+        await service.create(scope="third", instance_id="new", display_name="工作")
+    after = await read(c)
+    assert route(after, "message:third:old")["state"] == "deleted"
+    assert route(after, "message:third:new")["effective"] == target("typed")
+    from dataclasses import replace
+    config = replace(bootstrap_config(), model_routing=routing.ModelRouting.model_validate(after["model_routing"]))
+    router = ModelRouter(ProviderRegistry(lambda _: None))
+    window = SimpleNamespace(channel="third", origin_status="known", origin_scope="third", origin_instance_id="new")
+    view = config.for_window(window)
+    assert view.speech_endpoint == "message:third:new"
+    observed = [
+        outcome.target.model_id async for _, outcome in router.stream(
+            view, profile="dialogue.fast", messages=[ChatMessageIn(role="user", content="hi")],
+        )
+    ]
+    assert set(observed) == {"typed"}
+    window.origin_status = "unknown"
+    assert not config.for_window(window).speech_endpoint

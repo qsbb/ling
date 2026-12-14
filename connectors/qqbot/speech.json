@@ -1,0 +1,4 @@
+[{
+  "scope": "qqbot", "scene": "message", "label": "QQ · 官方机器人", "instances": true,
+  "required": ["LING_QQBOT_APP_ID", "LING_QQBOT_CLIENT_SECRET"], "switch": "LING_QQBOT_ENABLED"
+}]

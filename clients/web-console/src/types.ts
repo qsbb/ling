@@ -355,6 +355,7 @@ export interface ModelRouting {
   groups: SpeechGroup[];
 }
 export interface SpeechEndpoint {
+  state?: 'available' | 'unconnected' | 'disabled' | 'deleted';
   key: string;
   label: string;
   scene: Scene;

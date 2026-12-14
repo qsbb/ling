@@ -1,0 +1,7 @@
+[{
+  "scope": "onebot", "scene": "message", "label": "QQ · OneBot", "instances": true,
+  "default_evidence": [
+    "LING_ONEBOT_WS_URL", "LING_ONEBOT_WS_PORT", "LING_ONEBOT_API_BASE",
+    "LING_ONEBOT_SECRET", "LING_ONEBOT_SOURCE_IPS", "LING_ONEBOT_SELF_ID"
+  ]
+}]

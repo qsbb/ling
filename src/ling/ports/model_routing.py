@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from functools import cache
+from importlib.resources import files
 from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter, model_validator
 
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=512)]
 Scene = Literal["message", "realtime", "live"]
@@ -58,13 +60,54 @@ class ModelRouting(BaseModel):
         return "speech", None
 
 
+class SpeechRegistration(BaseModel):
+    """随接入端发布的用途声明。只读取安装包，不从消息或连接配置加载代码。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    scope: str = Field(pattern=r"^[a-z][a-z0-9_-]{0,15}$")
+    scene: Scene
+    label: Name
+    instances: bool = False
+    pending: Name | None = None
+    required: tuple[str, ...] = ()
+    switch: str | None = None
+    default_evidence: tuple[str, ...] = ()
+    feature_labels: dict[str, Name] = Field(default_factory=dict)
+
+    def key(self, instance: str | None = None) -> str:
+        prefix = f"{self.scene}:{self.scope}"
+        return f"{prefix}:{instance or 'default'}" if self.instances else prefix
+
+
+@cache
+def speech_registrations() -> dict[tuple[Scene, str], SpeechRegistration]:
+    result: dict[tuple[Scene, str], SpeechRegistration] = {}
+    parser = TypeAdapter(list[SpeechRegistration])
+    for package in sorted(files("connectors").iterdir(), key=lambda p: p.name):
+        manifest = package.joinpath("speech.json")
+        if not manifest.is_file():
+            continue
+        for entry in parser.validate_json(manifest.read_bytes()):
+            key = (entry.scene, entry.scope)
+            if key in result:
+                raise ValueError(f"重复登记发言用途 {key}")
+            result[key] = entry
+    return result
+
+
+def instance_scoped(channel: str) -> bool:
+    entry = speech_registrations().get(("message", channel))
+    return bool(entry and entry.instances)
+
+
+def speech_key(scene: Scene, scope: str, instance: str | None = None) -> str:
+    entry = speech_registrations().get((scene, scope))
+    return entry.key(instance) if entry and not entry.pending else ""
+
+
 def message_endpoint(channel: str, instance: str | None = None) -> str:
-    if channel in {"onebot", "qqbot"}:
-        return f"message:{channel}:{instance or 'default'}"
-    if channel in {"web", "wechat"}:
-        return "message:" + channel
-    return ""
+    return speech_key("message", channel, instance)
 
 
 def live_endpoint(connector_id: str) -> str:
-    return f"live:custom_http:{connector_id}"
+    return speech_key("live", "custom_http", connector_id)

@@ -1,0 +1,4 @@
+[{
+  "scope": "custom_http", "scene": "live", "label": "直播", "instances": true,
+  "feature_labels": {"bilibili": "哔哩哔哩"}
+}]

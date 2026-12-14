@@ -10,7 +10,7 @@ from enum import StrEnum
 from typing import Literal, Protocol, runtime_checkable
 
 from ling.ports.model import SLOT_LABELS, ModelTarget, kind_supports_profile, slot_for_profile
-from ling.ports.model_routing import ModelRef, ModelRouting, message_endpoint
+from ling.ports.model_routing import ModelRef, ModelRouting, instance_scoped, message_endpoint
 
 
 class ResolutionSource(StrEnum):
@@ -578,7 +578,7 @@ class EffectiveConfig:
         self, window: object, trusted_instance: tuple[str, str] | None = None,
     ) -> EffectiveConfig:
         channel = getattr(window, "channel", "") or ""
-        if channel not in {"qqbot", "onebot"}:
+        if not instance_scoped(channel):
             return self.for_speech(message_endpoint(channel))
         if trusted_instance and trusted_instance[0] == channel:
             return self.for_speech(message_endpoint(*trusted_instance))

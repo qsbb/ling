@@ -208,13 +208,13 @@ export function DistributionEditor({ edit, config, onDirty, onSecret, ...props }
                 <input type="checkbox" checked={members.includes(e.key)}
                   disabled={locked.has(e.key) || (!e.available && !members.includes(e.key))}
                   onChange={ev => setMembers(ev.target.checked ? [...members, e.key] : members.filter(m => m !== e.key))} />
-                {e.label}<small>{locked.has(e.key) ? '已在其他组' : !e.available ? '已停用' : scenes[e.scene]}</small>
+                {e.label}<small>{locked.has(e.key) ? '已在其他组' : !e.available ? e.reason || '不可分配' : scenes[e.scene]}</small>
               </label>)}
               {!choices.length && <p>没有匹配的渠道</p>}
               <button className="lx-link" onClick={() => setPicking(false)}>完成选择</button>
             </div>}
           </> : <p className="lx-note">
-            {config.speech_endpoints.filter(e => e.scene === scene && !locked.has(e.key)).map(e => e.label).join('、') || '当前入口均已单独分配'}。新接入的同类渠道也会跟随。
+            {config.speech_endpoints.filter(e => e.available && e.scene === scene && !locked.has(e.key)).map(e => e.label).join('、') || '当前入口均已单独分配'}。新接入的同类渠道也会跟随。
           </p>}
           {(scene === 'live' || members.some(k => k.startsWith('live:'))) &&
             <p className="lx-note">直播发言模型同时决定是否跳过本轮弹幕。</p>}

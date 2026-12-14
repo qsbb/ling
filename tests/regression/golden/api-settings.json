@@ -411,6 +411,16 @@
       "speech_endpoints": [
         {
           "available": "boolean",
+          "effective": "null",
+          "key": "string",
+          "label": "string",
+          "reason": "string",
+          "scene": "string",
+          "source": "string",
+          "state": "string"
+        },
+        {
+          "available": "boolean",
           "effective": {
             "model_id": "string",
             "provider_id": "string"
@@ -419,7 +429,8 @@
           "label": "string",
           "reason": "string",
           "scene": "string",
-          "source": "string"
+          "source": "string",
+          "state": "string"
         }
       ],
       "test_mode": "boolean",
@@ -549,6 +560,16 @@
       "speech_endpoints": [
         {
           "available": "boolean",
+          "effective": "null",
+          "key": "string",
+          "label": "string",
+          "reason": "string",
+          "scene": "string",
+          "source": "string",
+          "state": "string"
+        },
+        {
+          "available": "boolean",
           "effective": {
             "model_id": "string",
             "provider_id": "string"
@@ -557,7 +578,8 @@
           "label": "string",
           "reason": "string",
           "scene": "string",
-          "source": "string"
+          "source": "string",
+          "state": "string"
         }
       ]
     },
