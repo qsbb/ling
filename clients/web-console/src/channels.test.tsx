@@ -2,7 +2,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { ConnectorsPage } from './components/ConnectorsPage';
-import { makeResponse, onebotFields } from './connectors.fixtures.test-helpers';
+import { makeField, makeResponse, onebotFields } from './connectors.fixtures.test-helpers';
 import { ONEBOT_FEATURE_KEYS } from './connectors/model';
 import type { ChannelArea } from './components/ChannelWorkspace';
 
@@ -11,7 +11,7 @@ const base = '/v1/settings/connectors';
 const input = (key: string) => 'connector-input-LING_ONEBOT_' + key;
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
-function mount(area: ChannelArea = 'connections', old = false, mismatch = false, restricted = false) {
+function mount(area: ChannelArea = 'connections', old = false, mismatch = false, restricted?: 'onebot' | 'qqbot') {
   window.history.replaceState(null,'','/extensions');
   const records: Array<{ url: string; payload: unknown }> = [];
   let stage = 'paused';
@@ -35,16 +35,25 @@ function mount(area: ChannelArea = 'connections', old = false, mismatch = false,
       const body = makeResponse();
       body.instances = {onebot:url === base || mismatch ? 'default' : 'other',qqbot:'default'};
       body.connectors[0]!.fields = onebotFields();
-      if (restricted && url === base+'?instance_id=other') {
+      if (restricted === 'onebot' && url === base+'?instance_id=other') {
         const support = body.connectors[0]!.fields.find(f=>f.key==='LING_ONEBOT_SUPPORTS_GROUP')!;
         support.value = false;
         support.source = 'db';
+      }
+      if (restricted === 'qqbot') {
+        const fields = body.connectors.find(c => c.id === 'qqbot')!.fields;
+        const support = fields.find(f => f.key === 'LING_QQBOT_SUPPORTS_GROUP')!;
+        support.value = false;
+        support.source = 'db';
+        fields.push(makeField({key: 'LING_QQBOT_ACCEPT_FULL_GROUP', scope: 'qqbot', kind: 'switch', value: false}));
       }
       return reply(body);
     }
     if (url.endsWith('/instances')) {
       const scope = url.endsWith('onebot/instances') ? 'onebot' : 'qqbot';
-      return reply({scope, items:scope === 'qqbot' ? [] : ['default','other'].map(instance_id => ({
+      return reply({scope, items:scope === 'qqbot'
+        ? (restricted === 'qqbot' ? [{scope, instance_id:'default', enabled:true, display_name:'官方号', deletable:false}] : [])
+        : ['default','other'].map(instance_id => ({
         instance_id, scope, enabled:true, display_name:instance_id === 'default' ? '主号' : '小号', deletable:instance_id !== 'default',
       }))});
     }
@@ -77,7 +86,7 @@ it('一行一个账号，暂停只显示在主号。编辑连接时不出现其�
 });
 
 it('旧配置明确关闭时，修改连接地址仍保留该限制', async () => {
-  const env = mount('connections', false, false, true);
+  const env = mount('connections', false, false, 'onebot');
   fireEvent.click(await screen.findByText('小号'));
   await screen.findByTestId(input('API_BASE'));
   expect(screen.queryByText('恢复群聊支持')).toBeNull();
@@ -89,7 +98,7 @@ it('旧配置明确关闭时，修改连接地址仍保留该限制', async () =
 });
 
 it('显式关闭的账号只能在访问权限里主动恢复，不替其他账号设置或解除暂停', async () => {
-  const env = mount('access', false, false, true);
+  const env = mount('access', false, false, 'onebot');
   const chooser = await screen.findByLabelText('选择连接') as HTMLSelectElement;
   expect(screen.queryByText('恢复群聊支持')).toBeNull();
   fireEvent.change(chooser, {target:{value:chooser.options[1]!.value}});
@@ -100,6 +109,22 @@ it('显式关闭的账号只能在访问权限里主动恢复，不替其他账�
   fireEvent.click(screen.getByText('保存设置'));
   await waitFor(() => expect(env.records).toHaveLength(1));
   expect(env.records[0]).toEqual({url:base+'/onebot?instance_id=other',payload:{set:{LING_ONEBOT_SUPPORTS_GROUP:true},clear:[]}});
+});
+
+it('恢复 QQ 官方账号群聊时不修改全量群消息订阅', async () => {
+  const env = mount('access', false, false, 'qqbot');
+  const chooser = await screen.findByLabelText('选择连接');
+  fireEvent.change(chooser, {target: {value: 'qqbot::default'}});
+  const subscription = await screen.findByTestId('connector-input-LING_QQBOT_ACCEPT_FULL_GROUP') as HTMLInputElement;
+  expect(subscription.checked).toBe(false);
+  fireEvent.click(screen.getByText('恢复群聊支持'));
+  expect(subscription.checked).toBe(false);
+  expect(env.records).toHaveLength(0);
+  fireEvent.click(screen.getByText('保存设置'));
+  await waitFor(() => expect(env.records).toHaveLength(1));
+  expect(env.records).toEqual([{
+    url: base + '/qqbot?instance_id=default', payload: {set: {LING_QQBOT_SUPPORTS_GROUP: true}, clear: []},
+  }]);
 });
 
 it('写入回包丢失后按账号回读，不重提、不把单端确认或等待消息当成功', async () => {
