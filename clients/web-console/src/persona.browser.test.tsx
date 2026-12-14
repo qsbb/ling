@@ -359,7 +359,7 @@ it('窄屏一键从粘贴资料填写，并在确认可见范围后发布', asyn
     return route.fulfill(json({ persona_id: 'p-lan', revision: 1 }));
   });
 
-  await page.getByRole('button', { name: '新建档案或从文档填写' }).click();
+  await page.getByRole('button', { name: '新建或导入档案' }).click();
   await page.getByRole('button', { name: '新建档案草稿' }).click();
   await page.getByText('从文档一键填写', { exact: true }).click();
   await page.getByLabel('粘贴资料').fill(entry.text);

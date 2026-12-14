@@ -8,22 +8,20 @@
 .persona-list__bar {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   flex-wrap: wrap;
-  gap: 10px 16px;
+  gap: 10px;
 }
-
-.persona-list__subtitle {
-  margin: 0;
-  flex: 1 1 240px;
-}
-
 .persona-list__actions {
   display: flex;
   align-items: center;
   gap: 8px;
-  flex-shrink: 0;
+  margin-left: auto;
 }
+.persona-list__bar > .inheritance-panel { display: contents; }
+.persona-list__bar .inheritance-body { order: 1; flex-basis: 100%; margin: 0; }
+.persona-list__bar .button { display: inline-flex; align-items: center; gap: 6px; }
+.persona-list__bar .button--primary { background: var(--accent); color: var(--accent-ink); }
+.persona-list__bar .button--primary:hover { background: var(--accent-hover); }
 
 .field.persona-dialogue-option {
   flex-direction: row;
@@ -128,7 +126,7 @@
 
 @media (min-width: 720px) {
   .persona-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 350px), 1fr));
   }
 }
 
@@ -137,11 +135,11 @@
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding: 16px 16px 14px;
+  padding: 20px;
   border: 1px solid var(--line);
   border-radius: var(--radius-lg);
   background: var(--paper-raised);
-  box-shadow: var(--shadow-card);
+  box-shadow: 0 1px 3px var(--line-hairline);
   min-width: 0;
   cursor: pointer;
   transition: border-color 0.15s ease, box-shadow 0.15s ease, transform 0.15s ease;
@@ -156,12 +154,24 @@
   border-color: var(--accent);
 }
 
-/* 当前生效：左侧色条 + 实线边框 + 淡底。只靠"边框颜色"在暖纸底色上
- * 分不出来（--accent 与 --line-strong 的明度太近），所以叠三种信号。 */
 .persona-card--active {
-  border-color: var(--accent);
-  background: linear-gradient(to right, var(--accent-soft), var(--paper-raised) 42%);
-  box-shadow: inset 3px 0 0 var(--accent), var(--shadow-card);
+  border-color: color-mix(in srgb, var(--accent) 60%, var(--line));
+  background: var(--paper-elevated);
+}
+.persona-card__initial {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 12px;
+  font: 600 19px var(--font-serif);
+  background: var(--paper-sunken);
+  color: var(--ink-soft);
+}
+.persona-card--active .persona-card__initial {
+  background: var(--accent-soft);
+  color: var(--accent);
 }
 
 .persona-card__head {
@@ -180,7 +190,7 @@
   padding: 0;
   color: var(--ink);
   font-family: var(--font-serif);
-  font-size: 16.5px;
+  font-size: 18px;
   font-weight: 600;
   letter-spacing: 0.02em;
   line-height: 1.4;
@@ -201,9 +211,9 @@
   flex-shrink: 0;
   padding: 0 8px;
   border-radius: 999px;
-  background: var(--accent);
-  color: var(--paper-raised);
-  font-size: 10.5px;
+  background: var(--ok-soft);
+  color: var(--ok);
+  font-size: 12px;
   line-height: 1.8;
   letter-spacing: 0.04em;
 }
@@ -222,7 +232,7 @@
   -webkit-box-orient: vertical;
   overflow: hidden;
   color: var(--ink-soft);
-  font-size: 12.5px;
+  font-size: 13.5px;
   line-height: 1.7;
   word-break: break-word;
   min-height: calc(1.7em * 2);
@@ -254,7 +264,7 @@
   justify-content: space-between;
   gap: 8px;
   margin-top: auto;
-  padding-top: 6px;
+  padding-top: 12px;
   border-top: 1px solid var(--line);
 }
 
@@ -441,6 +451,14 @@
   background: rgba(0, 0, 0, 0.62);
 }
 
+@media (max-width: 640px) {
+  .persona-card { padding: 14px; }
+  .persona-list__bar { gap: 8px; }
+  .persona-list__actions { width: 100%; order: -1; margin: 0; }
+  .persona-list__actions .button--primary { flex: 1; justify-content: center; }
+  .persona-list__bar > .button,
+  .persona-list__bar .inheritance-panel > .button { flex: 1; justify-content: center; padding-inline: 6px; }
+}
 @media (max-width: 900px) {
   .persona-card__kebab {
     width: 44px;
@@ -450,7 +468,7 @@
   }
 
   .persona-card__menu-item,
-  .persona-list__actions .button,
+  .persona-list__bar .button,
   .persona-dialog__actions .button,
   .persona-empty__action,
   .scenario__reset,

@@ -1,5 +1,5 @@
 import '../persona.css';
-import { ArrowLeftIcon } from './Icons';
+import { SectionHeader } from './PageTabs';
 import { PersonaSettings } from './persona/PersonaSettings';
 
 export { DeleteConfirm, PersonaCard, PersonaEmptyState } from './persona/PersonaCard';
@@ -21,11 +21,8 @@ interface PersonaPageProps {
 
 export function PersonaPage({ onBack }: PersonaPageProps) {
   return (
-    <section className="page" data-testid="persona-tab-profile">
-      <button type="button" className="back-link" onClick={onBack}>
-        <ArrowLeftIcon /> 返回对话
-      </button>
-      <h1 className="page__title">人设</h1>
+    <section className="page settings-view persona-page" data-testid="persona-tab-profile">
+      <SectionHeader title="人设" onBack={onBack} />
       <PersonaSettings />
     </section>
   );

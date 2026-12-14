@@ -70,6 +70,7 @@ export function PersonaCard({
       }}
     >
       <div className="persona-card__head">
+        <span className="persona-card__initial" aria-hidden="true">{Array.from(title)[0]}</span>
         <button
           type="button"
           className="persona-card__title"

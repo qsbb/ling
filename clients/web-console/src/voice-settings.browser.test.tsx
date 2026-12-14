@@ -304,6 +304,33 @@ async function checkedWillingness(page: Page): Promise<string | null> {
 /* ------------------------------------------------------------ 用例 */
 
 describe('对话工具设置', () => {
+  it('手机切换开关可见修改计数，放弃后回到原值且不发布', async (ctx) => {
+    if (skip(ctx)) return;
+    const { page, drafts } = await openDialogue();
+    await page.setViewportSize({ width: 375, height: 812 });
+    await page.getByTestId('dialogue-tab-replies').click();
+    const replies = page.getByRole('region', { name: '私聊回复' });
+    const silence = replies.getByRole('checkbox', { name: /私聊里可以不回/ });
+    await silence.focus();
+    await page.keyboard.press('Space');
+    await page.getByText('1 项修改尚未发布').waitFor();
+    await page.getByLabel(/允许主动联系我/).check();
+    await page.getByText('2 项修改尚未发布').waitFor();
+    const saveButton = page.getByRole('button', { name: '保存并发布' });
+    const box = await saveButton.boundingBox();
+    expect(box).not.toBeNull();
+    expect(box!.y + box!.height).toBeLessThanOrEqual(812);
+    const form = page.locator('.policy-groups');
+    expect(await form.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    expect(await form.locator('.memory-form__actions').evaluate(el =>
+      el.getBoundingClientRect().bottom >= window.innerHeight - 1)).toBe(true);
+    await page.getByRole('button', { name: '放弃修改' }).click();
+    await expect.poll(() => silence.isChecked()).toBe(true);
+    expect(await page.getByText(/项修改尚未发布/).count()).toBe(0);
+    expect(await page.getByLabel(/允许主动联系我/).isChecked()).toBe(false);
+    expect(drafts).toEqual([]);
+  }, TIMEOUT);
+
   it('旧书签进入系统设置，切换分区独立发布，返回时保留正确页签', async (ctx) => {
     if (skip(ctx)) return;
     const { page, drafts } = await openDialogue();
@@ -690,7 +717,10 @@ it('QQ 私窗按次确认和自主发送分开，撤销发送时联动收回自�
   const grant = { revision: 1, tools: ['qq_send_msg'], target_window_id: 'q' };
   let saved: unknown;
   await page.route('**/v1/settings/qq-capabilities', r => r.fulfill({ json: {
-    catalog: [], operations: [], windows: [{id:'q', title:'示例窗口', channel:'onebot', visibility:'subject_private', bound:true}],
+    catalog: [], operations: [{ id: 'last', tool_id: 'qq_send_msg', state: 'succeeded' }], windows: [{id:'q', title:'示例窗口', channel:'onebot', visibility:'subject_private', bound:true}],
+  } }));
+  await page.route('**/v1/settings/qq-capabilities/operations/last', r => r.fulfill({ json: {
+    id: 'last', tool_id: 'qq_send_msg', window_id: 'q', target_window_id: 'q', state: 'succeeded', summary: '已收到平台回执',
   } }));
   await page.route('**/v1/settings/qq-capabilities/windows/q', r => {
     if (r.request().method() === 'PUT') saved = r.request().postDataJSON();
@@ -704,6 +734,13 @@ it('QQ 私窗按次确认和自主发送分开，撤销发送时联动收回自�
   const undo = page.getByLabel('撤回工具刚发的消息');
   expect(await send.inputValue()).toBe('ask');
   expect(await undo.inputValue()).toBe('off');
+  const receipt = page.getByRole('button', { name: /额外发送文字.*操作成功/ });
+  await receipt.click();
+  await page.getByText(/已收到平台回执/).waitFor();
+  await receipt.click();
+  expect(await page.getByText(/已收到平台回执/).count()).toBe(0);
+  expect(await send.inputValue()).toBe('ask');
+  expect(saved).toBeUndefined();
   await send.selectOption('auto');
   await undo.selectOption('auto');
   await page.getByRole('button',{name:'保存 2 项授权'}).click();

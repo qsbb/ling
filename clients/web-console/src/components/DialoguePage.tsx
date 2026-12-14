@@ -11,12 +11,12 @@ import {
   type VoiceField,
 } from '../voiceSettings';
 import type { SettingsConfig, VoiceWillingness } from '../types';
-import { PolicyForm, fieldKeyWithinSection, type PolicyField } from './PolicyForm';
+import { PolicyForm, fieldKeyWithinSection, type PolicyField, type PolicyGroup } from './PolicyForm';
 import { navigate, useLocationHref } from '../route';
 import { dialogueTabFromHref, dialogueTabHref, type DialogueTab } from '../tabs';
-import { ArrowLeftIcon } from './Icons';
+import { ChatIcon, LifeIcon, RelationshipsIcon } from './Icons';
 import { GroupCulturePanel } from './GroupCulturePanel';
-import { PageTabPanel, PageTabs, type PageTabSpec } from './PageTabs';
+import { PageTabPanel, PageTabs, SectionHeader, type PageTabSpec } from './PageTabs';
 import { StickerExpressionPanel } from './StickerExpressionPanel';
 import { VoiceSettings } from './VoiceSettings';
 
@@ -24,7 +24,7 @@ interface DialoguePageProps {
   onBack: () => void;
 }
 
-const REPLY_FIELDS: PolicyField[] = [
+const PRIVATE_FIELDS: PolicyField[] = [
   {
     key: 'private_may_stay_silent',
     label: '私聊里可以不回',
@@ -49,6 +49,9 @@ const REPLY_FIELDS: PolicyField[] = [
     hint: '忙碌或休息时稍后再看消息。需同时开启连发合并，紧急求助不受影响。',
     kind: 'bool',
   },
+];
+
+const PROACTIVE_FIELDS: PolicyField[] = [
   {
     key: 'proactive_delivery_enabled',
     label: '允许主动联系我',
@@ -75,6 +78,11 @@ const REPLY_FIELDS: PolicyField[] = [
     hint: '免打扰期间暂停主动联系，私聊仍按回复规则处理。',
     kind: 'minutes',
   },
+];
+
+const REPLY_FIELDS: (PolicyGroup | PolicyField)[] = [
+  { title: '私聊回复', icon: <ChatIcon />, fields: PRIVATE_FIELDS },
+  { title: '主动联系与免打扰', icon: <LifeIcon />, fields: PROACTIVE_FIELDS },
   {
     key: 'direct_inbound_debug',
     label: '调试模式 · 直入处理',
@@ -116,18 +124,16 @@ const TABS: readonly PageTabSpec<DialogueTab>[] = [
 export function DialoguePage({ onBack }: DialoguePageProps) {
   const tab = dialogueTabFromHref(useLocationHref());
   return (
-    <section className="page dialogue-settings">
-      <button type="button" className="back-link" onClick={onBack}>
-        <ArrowLeftIcon /> 返回对话
-      </button>
-      <h1 className="page__title">对话设置</h1>
-      <PageTabs label="对话设置" tabs={TABS} current={tab} onSelect={next => navigate(dialogueTabHref(next))} />
+    <section className="page settings-view dialogue-settings">
+      <SectionHeader title="对话设置" onBack={onBack}>
+        <PageTabs label="对话设置" tabs={TABS} current={tab} onSelect={next => navigate(dialogueTabHref(next))} />
+      </SectionHeader>
       <PageTabPanel tab="replies" current={tab}>
         <PolicyForm embedded title="回复规则" hint="" section="dialogue" fields={REPLY_FIELDS} onBack={onBack} />
       </PageTabPanel>
       <PageTabPanel tab="groups" current={tab}>
-        <PolicyForm embedded title="群聊" hint="以下规则适用于所有群。各群的性格与黑话可单独设置。"
-          section="dialogue" fields={GROUP_FIELDS} onBack={onBack} />
+        <PolicyForm embedded title="群聊" hint=""
+          section="dialogue" fields={[{ title: '群聊回复', icon: <RelationshipsIcon />, fields: GROUP_FIELDS }]} onBack={onBack} />
         <GroupCulturePanel />
       </PageTabPanel>
       <PageTabPanel tab="voice" current={tab}>

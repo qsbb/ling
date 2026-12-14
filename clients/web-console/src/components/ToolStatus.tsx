@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api';
+import { LogsIcon } from './Icons';
 
 type ConfiguredToolStatus = Awaited<ReturnType<typeof api.toolStatus>>;
 
@@ -47,8 +48,8 @@ export function ToolStatus({ canGrant = false, revision = 0 }: { canGrant?: bool
   }, [opened, revision, load]);
 
   return (
-    <details onToggle={event => setOpened(event.currentTarget.open)}>
-      <summary>工具状态与自定义插件</summary>
+    <details className="tool-disclosure" onToggle={event => setOpened(event.currentTarget.open)}>
+      <summary><LogsIcon /><span>工具状态与自定义插件</span></summary>
       <div className="page__hint">
         {loading ? <p role="status">正在读取生效配置…</p> : null}
         {failed ? <p role="status">暂时读不到工具状态。</p> : null}
@@ -74,7 +75,7 @@ export function ToolStatus({ canGrant = false, revision = 0 }: { canGrant?: bool
                   {status.plugins.map((plugin) => (
                     <li key={plugin.id}>
                       {plugin.name}：{plugin.enabled ? <span>{plugin.model_callable ? '普通私聊可选；' : '仅手动：'}<code>/plugin {plugin.id} 输入</code></span> : '已停用'}
-                      {canGrant && plugin.enabled && status.manifest_revision && <button type="button" disabled={loading} onClick={async()=>{
+                      {canGrant && plugin.enabled && status.manifest_revision && <button type="button" className="button button--small" disabled={loading} onClick={async()=>{
                         const version=status.manifest_revision;
                         if(!version)return;
                         setLoading(true);setGrantError('');

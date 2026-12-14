@@ -8,9 +8,8 @@ import { LiveRoomsPanel, useLiveRooms } from './LiveRooms';
 import { ConnectorsPage } from './ConnectorsPage';
 import { EmergencyStopBar } from './EmergencyStopBar';
 import { ExternalPluginsPage } from './ExternalPluginsPage';
-import { ArrowLeftIcon } from './Icons';
 import { McpServersPanel } from './McpServersPanel';
-import { PageTabPanel, PageTabs, type PageTabSpec } from './PageTabs';
+import { PageTabPanel, PageTabs, SectionHeader, type PageTabSpec } from './PageTabs';
 import '../connectors.css';
 
 export interface ExtensionsPageProps {
@@ -42,19 +41,11 @@ export function ExtensionsPage({ onBack, siteUrl = '' }: ExtensionsPageProps): R
   const openTab = (next: ExtensionsTab) => navigate(extensionsTabHref(next));
 
   return (
-    <section className="page extensions-page" data-testid="extensions-page">
-      <header className="extensions-page__head mem__head">
-        <button type="button" className="back-link" onClick={onBack}>
-          <ArrowLeftIcon /> 返回对话
-        </button>
-        <div className="extensions-page__title-row">
-          <div className="extensions-page__heading">
-            <h1 className="page__title">{tools ? '工具与插件' : '渠道与设备'}</h1>
-          </div>
-          <PageTabs label="扩展分区" tabs={EXT_TABS.filter(({ key }) => isToolsTab(key) === tools)} current={tab} onSelect={openTab} />
-        </div>
-      </header>
-
+    <section className="page settings-view extensions-page" data-testid="extensions-page">
+      <SectionHeader title={tools ? '工具与插件' : '渠道与设备'} onBack={onBack}>
+        <PageTabs label="扩展分区" tabs={EXT_TABS.filter(({ key }) => isToolsTab(key) === tools)}
+          current={tab} onSelect={openTab} />
+      </SectionHeader>
       <EmergencyStopBar compact />
 
       <div className="extensions-page__body">

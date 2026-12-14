@@ -3,7 +3,7 @@ import { api, personaId } from '../../api';
 import { explainError, type ExplainedError } from '../../errors';
 import { invalidatePersonaName } from '../../personaName';
 import type { Persona, PersonaSummary } from '../../types';
-import { AlertIcon, PlusIcon, RefreshIcon } from '../Icons';
+import { AlertIcon, AttachIcon, PlusIcon, RefreshIcon } from '../Icons';
 import { RoleInheritancePanel } from '../RoleInheritancePanel';
 import { DeleteConfirm, PersonaCard, PersonaEmptyState } from './PersonaCard';
 import { PersonaForm } from './PersonaForm';
@@ -264,19 +264,28 @@ export function PersonaSettings() {
   return (
     <div className="domain-body" data-testid="persona-list">
       <div className="persona-list__bar">
-        <p className="page__subtitle persona-list__subtitle">
-          多套人格可并存，同一时间只有一套生效；切换时整套替换。
-        </p>
+        <button className="button button--small" type="button"
+          onClick={() => setProfileEditor({ id: null, label: '', revision: null })}>
+          <AttachIcon /> 新建或导入档案
+        </button>
+        <RoleInheritancePanel
+          bases={personas.flatMap((p) => {
+            const id = personaId(p);
+            return id ? [{ id, label: personaTitle(p) }] : [];
+          })}
+          defaultBase={activeId}
+          onCommitted={() => { void load(); }}
+        />
         <div className="persona-list__actions">
-          <button className="button button--small" type="button"
-            onClick={() => setProfileEditor({ id: null, label: '', revision: null })}>新建档案或从文档填写</button>
           <button
             type="button"
             className="button button--small"
+            aria-label="刷新人设"
+            title="刷新人设"
             onClick={() => void load()}
             disabled={loading}
           >
-            <RefreshIcon /> 刷新
+            <RefreshIcon />
           </button>
           {hasAny ? (
             <button
@@ -285,7 +294,7 @@ export function PersonaSettings() {
               onClick={openCreate}
               data-testid="persona-create"
             >
-              <PlusIcon size={16} /> 创建人格
+              <PlusIcon size={16} /> 新建人设
             </button>
           ) : null}
         </div>
@@ -302,15 +311,6 @@ export function PersonaSettings() {
           {formError}
         </div>
       ) : null}
-
-      <RoleInheritancePanel
-        bases={personas.flatMap((p) => {
-          const id = personaId(p);
-          return id ? [{ id, label: personaTitle(p) }] : [];
-        })}
-        defaultBase={activeId}
-        onCommitted={() => { void load(); }}
-      />
 
       {!hasAny || personas.length === 0 ? (
         <PersonaEmptyState onCreate={openCreate} />

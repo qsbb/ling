@@ -1054,53 +1054,6 @@
   gap: 18px;
 }
 
-.extensions-page__head {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding-bottom: 14px;
-  border-bottom: 1px solid var(--line-hairline);
-}
-
-.extensions-page__head .back-link {
-  align-self: flex-start;
-}
-
-.extensions-page__title-row {
-  display: flex;
-  align-items: flex-end;
-  justify-content: space-between;
-  gap: 16px 24px;
-  flex-wrap: wrap;
-}
-
-.extensions-page__heading {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
-}
-
-.extensions-page__heading .page__title {
-  margin: 0;
-  font-family: var(--font-serif);
-  font-size: 24px;
-  font-weight: 600;
-  letter-spacing: 0.02em;
-  color: var(--ink);
-}
-
-.extensions-page__heading .page__subtitle {
-  margin: 0;
-  font-size: 13.5px;
-  color: var(--ink-soft);
-}
-
-.extensions-page .domain-tabs {
-  background: var(--paper-sunken);
-  border-color: var(--line-hairline);
-}
-
 .extensions-page__body {
   display: flex;
   flex-direction: column;

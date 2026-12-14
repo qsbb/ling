@@ -31,10 +31,16 @@ export interface PolicyField {
   max?: number;
 }
 
+export interface PolicyGroup {
+  title: string;
+  icon: ReactNode;
+  fields: PolicyField[];
+}
+
 interface PolicyFormProps {
   title: string;
   hint: string;
-  fields: PolicyField[];
+  fields: (PolicyField | PolicyGroup)[];
   /** 从 /v1/settings/config 的哪一段读初值。 */
   section: 'memory' | 'life' | 'dialogue';
   onBack: () => void;
@@ -176,7 +182,7 @@ function hhmmToMinutes(value: string): number {
 export function PolicyForm({
   title,
   hint,
-  fields,
+  fields: items,
   section,
   onBack,
   backLabel = '返回设置',
@@ -191,6 +197,9 @@ export function PolicyForm({
   onConfigLoaded,
   onPublished,
 }: PolicyFormProps) {
+  const grouped = items.some(item => 'fields' in item);
+  const fields = items.flatMap(item => 'fields' in item ? item.fields : [item]);
+  const [initial, setInitial] = useState<Values | null>(null);
   const [values, setValues] = useState<Values | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -209,6 +218,7 @@ export function PolicyForm({
       onConfigLoadedRef.current?.(config);
       const raw = config[section] as unknown as Values;
       setValues(raw);
+      setInitial(raw);
     } catch (err) {
       setError(explainError(err));
     } finally {
@@ -228,7 +238,7 @@ export function PolicyForm({
     event.preventDefault();
     // `busy` = 外部占用（上传中）。**必须在这里挡**：按钮禁用只是外观，
     // 回车提交同样会走到这条路径。
-    if (!values || saving || busy) return;
+    if (!values || saving || busy || loading) return;
     // 面板的保存前拦截：缺 `voice_id` 这类"发出去也注定被拒"的不必绕一圈 422。
     const blocked = beforeSave?.() ?? null;
     if (blocked) {
@@ -300,7 +310,64 @@ export function PolicyForm({
     }
   };
 
-  const disabled = saving || busy;
+  const disabled = saving || busy || loading;
+  const changed = grouped && initial && values ? fields.filter(({ key, kind }) =>
+    kind === 'bool' ? Boolean(values[key]) !== Boolean(initial[key]) : values[key] !== initial[key],
+  ).length : 0;
+
+  const renderField = (field: PolicyField) => values && (
+    <label key={field.key} className="memory-form__row">
+      <span className="memory-form__head">
+        <span className="memory-form__label">{field.label}</span>
+        {field.kind === 'bool' ? (
+          <input
+            className="memory-form__check"
+            type="checkbox"
+            disabled={disabled}
+            checked={Boolean(values[field.key])}
+            onChange={(event) =>
+              setValues((current) =>
+                current
+                  ? { ...current, [field.key]: event.target.checked ? 1 : 0 }
+                  : current,
+              )
+            }
+          />
+        ) : field.kind === 'minutes' ? (
+          <input
+            className="memory-form__input"
+            type="time"
+            disabled={disabled}
+            value={minutesToHhmm(values[field.key] ?? 0)}
+            onChange={(event) =>
+              setValues((current) =>
+                current
+                  ? { ...current, [field.key]: hhmmToMinutes(event.target.value) }
+                  : current,
+              )
+            }
+          />
+        ) : (
+          <input
+            className="memory-form__input"
+            type="number"
+            disabled={disabled}
+            value={values[field.key] ?? ''}
+            step={field.step ?? 'any'}
+            min={field.min}
+            max={field.max}
+            onChange={(event) => update(field.key, event.target.value)}
+          />
+        )}
+      </span>
+      <span className="memory-form__hint">{field.hint}</span>
+      {issues.get(field.key) ? (
+        <span className="memory-form__error" role="alert">
+          {issues.get(field.key)}
+        </span>
+      ) : null}
+    </label>
+  );
 
   return (
     <section className={embedded ? 'page page--embedded' : 'page'}>
@@ -330,68 +397,30 @@ export function PolicyForm({
         </div>
       ) : null}
 
-      {message ? <div className="banner banner--ok">{message}</div> : null}
+      {!grouped && message ? <div className="banner banner--ok" role="status">{message}</div> : null}
 
       {values ? (
-        <form className="memory-form" onSubmit={save}>
-          {fields.map((field) => (
-            <label key={field.key} className="memory-form__row">
-              <span className="memory-form__head">
-                <span className="memory-form__label">{field.label}</span>
-                {field.kind === 'bool' ? (
-                  <input
-                    className="memory-form__check"
-                    type="checkbox"
-                    checked={Boolean(values[field.key])}
-                    onChange={(event) =>
-                      setValues((current) =>
-                        current
-                          ? { ...current, [field.key]: event.target.checked ? 1 : 0 }
-                          : current,
-                      )
-                    }
-                  />
-                ) : field.kind === 'minutes' ? (
-                  <input
-                    className="memory-form__input"
-                    type="time"
-                    value={minutesToHhmm(values[field.key] ?? 0)}
-                    onChange={(event) =>
-                      setValues((current) =>
-                        current
-                          ? { ...current, [field.key]: hhmmToMinutes(event.target.value) }
-                          : current,
-                      )
-                    }
-                  />
-                ) : (
-                  <input
-                    className="memory-form__input"
-                    type="number"
-                    value={values[field.key] ?? ''}
-                    step={field.step ?? 'any'}
-                    min={field.min}
-                    max={field.max}
-                    onChange={(event) => update(field.key, event.target.value)}
-                  />
-                )}
-              </span>
-              <span className="memory-form__hint">{field.hint}</span>
-              {issues.get(field.key) ? (
-                <span className="memory-form__error" role="alert">
-                  {issues.get(field.key)}
-                </span>
-              ) : null}
-            </label>
-          ))}
+        <form className={grouped ? 'memory-form policy-groups' : 'memory-form'} onSubmit={save}
+          onChange={() => { if (message) setMessage(null); }}>
+          {items.map(item => 'fields' in item ? (
+            <section key={item.title} className="policy-group" aria-label={item.title}>
+              <h2>{item.icon}{item.title}</h2>
+              {item.fields.map(renderField)}
+            </section>
+          ) : renderField(item))}
 
           {sections ? sections({ saving: disabled, issues }) : null}
 
           <div className="memory-form__actions">
+            {grouped && (
+              <span className="policy-groups__status" role="status">
+                {changed ? changed + ' 项修改尚未发布' : message}
+              </span>
+            )}
             <button type="submit" className="button button--primary" disabled={disabled}>
               {busy ? '上传中…' : saving ? '发布中…' : '保存并发布'}
             </button>
-            <button type="button" className="button" onClick={() => void load()} disabled={disabled}>
+            <button type="button" className="button" onClick={() => { setMessage(null); void load(); }} disabled={disabled}>
               放弃修改
             </button>
           </div>

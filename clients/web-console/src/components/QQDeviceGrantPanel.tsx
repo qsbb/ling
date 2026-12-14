@@ -24,7 +24,7 @@ export function QQDeviceGrantPanel({windows,operation,onRefresh}:{windows:QQWind
   const reconcile=async()=>{if(!operation)return;setBusy(true);try{const v=await api.reconcileQQDevice(operation.id,group);
     setMessage(v.can_submit===false?'已请求只读核对原申请。未重新申请；请稍后刷新原操作回执。':'没有取得只读回执。');}
     catch{setMessage('无法核对。原账号、群号、设备或授权可能不再匹配；未重新申请。');}finally{setBusy(false);}};
-  return <details onToggle={e=>setOpen(e.currentTarget.open)}><summary>授权 QQ 客户端设备或只读核对申请</summary>
+  return <details className="qq-device-grants" onToggle={e=>setOpen(e.currentTarget.open)}><summary>授权 QQ 客户端设备或只读核对申请</summary>
     <p>电脑配对不等于 QQ 授权。仅在有匹配的 QQ 版本界面合同、已登录账号和在线驱动回读时才可操作；不代过登录、验证码或风险提示。</p>
     <p>当前驱动就绪的操作：{available.length?available.map(k=>ACTIONS[k]||k).join('、'):'无（未授权、未连接、暂停或版本未核实）'}</p>
     <label>设备要操作的原账号/窗口 <select value={id} disabled={busy} onChange={e=>{setID(e.target.value);setTargets('');setNames('');setActions([]);}}>

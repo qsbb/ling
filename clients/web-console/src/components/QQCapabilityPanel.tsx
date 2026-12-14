@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { ChatIcon, LogsIcon, RefreshIcon } from './Icons';
 import { QQDeviceGrantPanel } from './QQDeviceGrantPanel';
 import { api, type QQCapabilityOverview, type QQGrant, type QQOperation } from '../api';
 
@@ -52,23 +53,26 @@ export function QQCapabilityPanel() {
   const decide=async(d:'confirm'|'cancel')=>{if(!detail||busy)return;setBusy(true);setNote('');
     try{const value=await api.qqDecision(detail.id,d,detail.digest);setDetail(value);await refresh();await view(value.id);}
     catch{setDetail(null);setNote('结果尚未确认。请刷新操作详情核查原回执，不要重新提交。');}finally{setBusy(false);}};
-  return <section className="panel qq-capabilities" aria-label="QQ 能力、窗口授权与操作回执">
-    <div className="panel__head">
-      <h2>窗口授权与操作回执</h2>
-      <button type="button" className="button button--small" onClick={()=>void refresh()}>刷新目录与回执</button>
-    </div>
-    <p>选择来源窗口，设置她能执行的操作。OneBot 和官方 QQ 机器人分别授权，通过客户端操作还需授权设备。</p>
-    {note&&<p role="status">{note}</p>}
+  return <section className="qq-capabilities" aria-label="QQ 能力、窗口授权与操作回执">
+    <section className="qq-capabilities__grants">
+      <header className="qq-capabilities__head">
+        <h2><ChatIcon /> 窗口授权</h2>
+        <button type="button" className="button button--small" aria-label="刷新目录与回执" title="刷新目录与回执"
+          onClick={()=>void refresh()}><RefreshIcon /> 刷新</button>
+      </header>
+    <p>选择她可以操作的窗口。OneBot、官方 QQ 机器人与客户端设备分别授权。</p>
+    {note&&<p className="qq-capabilities__notice" role="status">{note}</p>}
     {!overview && !note && <p role="status">正在读取窗口和授权目录…</p>}
     {overview&&<>
     <div className="qq-capabilities__windows">
     <label>来源窗口 <select value={source} disabled={busy} onChange={e=>{setSource(e.target.value);setNote('');}}>
-      <option value="">仅浏览目录</option>{overview.windows.map(w=><option key={w.id} value={w.id}>{w.title} · {w.channel} · {w.id}</option>)}</select></label>
-    {source&&grant&&<><label>授权目标 <select value={target} disabled={busy} onChange={e=>{setTarget(e.target.value);setChosen([]);setAutomatic([]);}}>
-      <option value="">未绑定</option>{targets.map(w=><option key={w.id} value={w.id}>{w.title} · {w.channel} · {w.id}</option>)}</select></label>
-    </>}
+      <option value="">选择窗口或仅浏览目录</option>{overview.windows.map(w=><option key={w.id} value={w.id}>{w.title} · {w.channel} · {w.id}</option>)}</select></label>
+    {source&&grant&&<label>授权目标 <select value={target} disabled={busy} onChange={e=>{setTarget(e.target.value);setChosen([]);setAutomatic([]);}}>
+      <option value="">未绑定</option>{targets.map(w=><option key={w.id} value={w.id}>{w.title} · {w.channel} · {w.id}</option>)}</select></label>}
     </div>
-    {source && grant && <p>仅可授权当前窗口，或将网页私聊绑定到同一人的 QQ 私聊。更换目标后需重新勾选。当前授权版本 {grant.revision}。</p>}
+    {source && grant && origin?.channel === 'web' &&
+      <p>网页私聊只能绑定同一人的 QQ 私聊，更换目标后需重新勾选。</p>}
+    {source && !grant && !note && <p role="status">正在读取窗口权限…</p>}
     {daily && grant && <fieldset className="qq-daily-grants">
       <legend>当前私聊的额外操作</legend>
       {dailyTools.map(({id,label}) => <label key={id}>{label}
@@ -79,30 +83,51 @@ export function QQCapabilityPanel() {
           <option value="auto" disabled={id === 'qq_delete_msg' && !automatic.includes('qq_send_msg')}>允许自主使用</option>
         </select>
       </label>)}
-      <small>两项都允许自主使用后，她可以在本轮发出文字并撤回。普通聊天回复不受这里的开关影响。</small>
+      <small>两项都允许自主使用后，她可以在本轮发送并撤回文字。普通回复不受影响。</small>
     </fieldset>}
-    {grant&&<button type="button" className="button button--primary" disabled={busy||(!destination&&chosen.length>0)} onClick={()=>void save()}>保存 {chosen.length} 项授权</button>}
-    <details><summary>完整能力目录</summary>
+    <details className="qq-catalog"><summary>完整能力目录</summary>
     <p>共收录 {overview.catalog.length} 条协议映射，包含别名和管理操作。能否实际执行请查看账号授权和操作回执。</p>
     <label>筛选能力 <input type="search" value={search} onChange={e=>setSearch(e.target.value)} placeholder="域、动作名或协议"/></label>
-    <ul style={{maxHeight:'24rem',overflowY:'auto'}}>{rows.map((c,i)=><li key={c.channel+':'+(c.action??c.capability_id)+':'+i}>
+    <ul className="qq-catalog__list">{rows.map((c,i)=><li key={c.channel+':'+(c.action??c.capability_id)+':'+i}>
       <label><input type="checkbox" aria-label={c.label} checked={chosen.includes(c.grant_key)} disabled={!grant||!destination||!c.model_callable||busy}
         onChange={e=>setChosen(v=>e.target.checked?[...new Set([...v,c.grant_key])]:v.filter(k=>k!==c.grant_key))}/>
         {c.label} · {c.channel} · {c.category}</label><small> {c.model_callable?'可按窗口授权':'不向模型开放'} / {c.route}
           {grant?.last_projection&&c.model_callable&&<> / 上一轮实际请求：{grant.last_projection.forwarded.includes(c.tool_id)?'已列入（不代表调用）':grant.last_projection.has_wire&&grant.last_projection.names_complete?'未列入':'无完整名单证据'}</>}
           {c.requires_confirmation?' / 操作前需确认':''} / {c.live_verified?'已实机核验':'未证实当前账号可用'}。{c.evidence}</small></li>)}</ul>
     </details>
-    <QQDeviceGrantPanel windows={overview.windows} operation={detail} onRefresh={()=>void refresh()} />
-    <h3>最近操作</h3>{!overview.operations.length?<p>暂无操作记录。</p>:<ul>{overview.operations.map(o=><li key={o.id}>
-      <button disabled={busy} type="button" onClick={()=>void view(o.id)}>{o.tool_id} · {label(o.state)}</button></li>)}</ul>}
+    {grant && <div className="qq-capabilities__save">
+      <small>授权版本 {grant.revision}</small>
+      <button type="button" className="button button--primary" disabled={busy||(!destination&&chosen.length>0)}
+        onClick={()=>void save()}>保存 {chosen.length} 项授权</button>
+    </div>}
+    </>}
+    </section>
+    {overview && <div className="qq-capabilities__activity">
+      <section className="qq-receipts">
+        <h2><LogsIcon /> 最近操作</h2>
+        {!overview.operations.length ? <p className="qq-receipts__empty">暂无操作记录</p> :
+          <ul className="qq-receipts__list">{overview.operations.map(o => (
+            <li key={o.id}>
+              <button disabled={busy} type="button" aria-expanded={detail?.id === o.id} onClick={() => {
+                if (detail?.id === o.id) setDetail(null);
+                else void view(o.id);
+              }}>
+                <span>{dailyTools.find(tool => tool.id === o.tool_id)?.label ?? o.tool_id}</span>
+                <small>{label(o.state)}</small>
+              </button>
+            </li>
+          ))}</ul>}
     {detail&&<section aria-label="操作详情"><p>{detail.tool_id} · {label(detail.state)}。{detail.summary}</p>
       <p>来源 {detail.window_id} → 目标 {detail.target_window_id}。回执 {detail.evidence_type||'暂无'} {detail.evidence_ref||''}</p>
       {detail.state==='awaiting_confirmation'&&detail.arguments&&<>
         <p>核对以下目标、内容和动作后才确认。确认可能联系外部人员或改变账号状态。</p>
         <pre style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{JSON.stringify(detail.arguments,null,2)}</pre>
         <ul>{Object.entries(detail.objects||{}).map(([key,text])=><li key={key}>{text}</li>)}</ul>
-        <button type="button" disabled={busy || !detail.can_confirm} onClick={()=>void decide('confirm')}>确认这次操作</button>
-        <button type="button" disabled={busy} onClick={()=>void decide('cancel')}>取消这次操作</button></>}
-      <ol>{detail.receipts?.map((r,i)=><li key={i}>{r.observed_at} {label(r.state)} {r.evidence_type} {r.evidence_ref}</li>)}</ol></section>}</>}
+        <button type="button" className="button" disabled={busy || !detail.can_confirm} onClick={()=>void decide('confirm')}>确认这次操作</button>
+        <button type="button" className="button" disabled={busy} onClick={()=>void decide('cancel')}>取消这次操作</button></>}
+      <ol>{detail.receipts?.map((r,i)=><li key={i}>{r.observed_at} {label(r.state)} {r.evidence_type} {r.evidence_ref}</li>)}</ol></section>}
+      </section>
+      <QQDeviceGrantPanel windows={overview.windows} operation={detail} onRefresh={()=>void refresh()} />
+    </div>}
     </section>;
 }

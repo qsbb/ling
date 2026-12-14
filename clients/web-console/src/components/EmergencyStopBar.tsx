@@ -96,7 +96,7 @@ export function EmergencyStopBar({ compact = false }: EmergencyStopBarProps): Re
         ? '无法读取急停状态'
         : globalActive
           ? '全局工具已急停'
-          : '工具运行正常';
+          : compact ? '全局急停未触发' : '工具运行正常';
 
   const rootClassName = [
     'estop-bar',
@@ -126,7 +126,7 @@ export function EmergencyStopBar({ compact = false }: EmergencyStopBarProps): Re
         <div className="estop-bar__main">
           <div className="estop-bar__head">
             <span className="estop-bar__dot" aria-hidden="true" />
-            <span className="estop-bar__title">工具急停</span>
+            {!compact && <span className="estop-bar__title">工具急停</span>}
             <span
               className={`estop-bar__pill ${globalActive ? 'estop-bar__pill--active' : 'estop-bar__pill--ok'}`}
               role="status"

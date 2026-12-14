@@ -1,5 +1,26 @@
 /** 领域页共用的受控 tab 条（与 URL `?tab=` 同步，panel 保留 DOM + hidden）。 */
 import type { ReactElement, ReactNode } from 'react';
+import { ArrowLeftIcon } from './Icons';
+
+interface SectionHeaderProps {
+  title: string;
+  onBack: () => void;
+  children?: ReactNode;
+}
+
+export function SectionHeader({ title, onBack, children }: SectionHeaderProps) {
+  return (
+    <header className="section-header">
+      <div className="section-header__title">
+        <button type="button" className="section-header__back" title="返回对话" aria-label="返回对话" onClick={onBack}>
+          <ArrowLeftIcon size={18} />
+        </button>
+        <h1 className="page__title">{title}</h1>
+      </div>
+      {children}
+    </header>
+  );
+}
 
 export interface PageTabSpec<T extends string> {
   key: T;
