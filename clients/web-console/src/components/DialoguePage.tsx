@@ -96,13 +96,13 @@ const GROUP_FIELDS: PolicyField[] = [
   {
     key: 'group_reply_delivery_enabled',
     label: '允许发送群聊回复',
-    hint: '关闭后，不自动向群里发消息、贴表情或回戳。接收群消息需在「渠道与设备」中单独开启。',
+    hint: '关闭后，不自动向群里发消息、贴表情或回戳。各账号仍遵守接收范围和平台权限。',
     kind: 'bool',
   },
   {
     key: 'group_mention_requires_reply',
     label: '群里被 @ 必须回',
-    hint: '关掉后由她决定是否回应。实际发送仍需开启群聊回复并满足发言权限。',
+    hint: '关闭时，她也可以稍后再看或保持沉默。',
     kind: 'bool',
   },
   {

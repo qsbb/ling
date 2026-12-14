@@ -19,7 +19,7 @@ if result.decision == "replied":
    **真的调用了投递**（fake connector 收到消息）
 2. 投递失败 → **不标 replied**：消息 `handled_as` 变 `failed`、轮询日志变
    `reply_failed`、tick 汇总里 `replied=0`
-3. 配置项默认关闭 → 只决策、不生成、不发送；**payload 里的 `shadow` 不再
+3. 配置项显式关闭 → 只决策、不生成、不发送；**payload 里的 `shadow` 不再
    能决定发不发**（否则又是一个改不动行为的假开关）
 4. 周期任务的 payload 里不再有 `shadow`：开关只有一个来源——已发布配置
 """
@@ -226,7 +226,7 @@ async def test_replied_decision_really_delivers(
     router, connector = _install(monkeypatch)
     window_id = await _group_window(logged_in)
     ids = await _seed_unseen(window_id, ["今晚有人一起吃饭吗"])
-    await _set_group_reply_delivery(logged_in, enabled=True)
+    # 未设置时，即可向有权限的群投递。
 
     await worker.handle_attention_tick({"shadow": True})
 
@@ -402,14 +402,14 @@ async def test_delivery_failure_is_not_marked_replied(
     assert window_attrs.get("reply_failure"), "失败原因被吞掉了"
 
 
-async def test_default_config_only_counts_reply_without_delivery(
+async def test_disabled_config_only_counts_reply_without_delivery(
     logged_in: TestEnv,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """配置默认关闭 → 只决策、不生成、不发送，只计数。
+    """配置显式关闭 → 只决策、不生成、不发送，只计数。
 
-    默认关闭是安全默认：群里说错话收不回来。`decision=replied` 在这里
+    `decision=replied` 在这里
     只表示"她决定回"，不等于"已经发出去了"。
 
     这里刻意传 `{"shadow": False}`：payload 已经不是开关（旧版本靠它
@@ -420,12 +420,13 @@ async def test_default_config_only_counts_reply_without_delivery(
 
     router, connector = _install(monkeypatch)
     window_id = await _group_window(logged_in)
+    await _set_group_reply_delivery(logged_in, enabled=False)
     ids = await _seed_unseen(window_id, ["随便聊聊"])
 
     with caplog.at_level(logging.INFO):
         await worker.handle_attention_tick({"shadow": False})
 
-    assert connector.attempted == 0, "配置默认关，却擅自投递了"
+    assert connector.attempted == 0, "配置已关，却擅自投递了"
     assert connector.sent == []
     assert router.decision_calls == 1
     assert router.reply_calls == 0, "配置没开就不该花生成调用"

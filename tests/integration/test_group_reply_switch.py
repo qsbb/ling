@@ -42,6 +42,7 @@ async def test_group_mute_keeps_input_and_decision_but_does_not_generate_or_repl
     await _bind(logged_in)
     router = _LongReplyRouter(logged_in.app.state.router, long_text="在呀。")
     monkeypatch.setattr(logged_in.app.state, "router", router)
+    await publish_group_reply_delivery(logged_in, enabled=False)
     mention = _group(401, "[CQ:at,qq=10001] 在吗")
     muted = (await _post(logged_in, mention)).json()
     assert muted["accepted"] and muted["decision"] == "reply"

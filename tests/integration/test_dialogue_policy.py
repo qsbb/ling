@@ -33,7 +33,7 @@ DEFAULTS = {
     # 免打扰默认关闭（起点==终点恒不成立），见 ports/config.py 的说明
     "quiet_start_minute": 0,
     "quiet_end_minute": 0,
-    # 自主度：私聊可沉默（用户明确要求），群里被 @ 仍必须回
+    # 自主度：私聊可沉默（用户明确要求），群里被 @ 可沉默
     "private_may_stay_silent": True,
     "group_mention_requires_reply": False,
     # 休息时可以先不进入决策（"没空回"）
@@ -41,9 +41,9 @@ DEFAULTS = {
     "group_attention_deferred": True,
     "inbound_merge_enabled": True,
     "reply_when_available": True,
-    "proactive_delivery_enabled": False,
-    # 群聊「决定回了」默认只记录、不真的发出去（安全默认）
-    "group_reply_delivery_enabled": False,
+    "proactive_delivery_enabled": True,
+    # 仅向有权限的渠道投递
+    "group_reply_delivery_enabled": True,
     "tools_enabled": True,
     "browser_search_enabled": True,
     "bilibili_search_enabled": True,
@@ -111,8 +111,8 @@ async def test_dialogue_roundtrip(logged_in: TestEnv) -> None:
         "group_attention_deferred": True,
         "inbound_merge_enabled": False,
         "reply_when_available": False,
-        "proactive_delivery_enabled": False,
-        "group_reply_delivery_enabled": False,
+        "proactive_delivery_enabled": True,
+        "group_reply_delivery_enabled": True,
         "tools_enabled": True,
         "browser_search_enabled": True,
         "bilibili_search_enabled": True,

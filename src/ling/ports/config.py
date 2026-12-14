@@ -342,20 +342,11 @@ class DialoguePolicy:
     或者刷到刚好就看一下"。被 @ / 叫名字 / 紧急内容仍然立刻处理。
     """
 
-    proactive_delivery_enabled: bool = False
-    """主动联系是否**真的发出去**。
+    proactive_delivery_enabled: bool = True
+    """允许向已授权且可达的目标投递。关闭后保留草稿、勿扰和暂停设置。"""
 
-    默认 False：前面几步（收集、门控、生成草稿）都能在影子模式下验证，
-    但投递一旦发生就是"她突然找你"。所以默认只生成不发送，
-    用户先看几天草稿、确认语气合适再自己打开。
-    """
-
-    group_reply_delivery_enabled: bool = False
-    """群聊里「决定回了」之后是否**真的生成并发送**。
-
-    默认关闭。即使被点名或引用也只记录回应意愿。轮询、轻互动和等待续发的
-    回复同样受它约束。开启后仍须遵守群和成员权限。
-    """
+    group_reply_delivery_enabled: bool = True
+    """已授权的群允许自主参与。关闭会阻断即时、轮询、轻互动和续发。"""
 
     rest_may_skip: bool = True
     """她在休息时，这条消息是否可以先不进入决策（"没空回"）。
