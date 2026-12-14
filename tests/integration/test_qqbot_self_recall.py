@@ -39,7 +39,7 @@ async def test_official_private_recall_rechecks_own_receipt(logged_in, dialogue,
 
     cfg = replace(
         CFG, own_group_recall=case == "group_only", supports_group=case == "group_only",
-        official_scopes=frozenset() if case == "group_only" else frozenset({"c2c_recall"}),
+        official_scopes=frozenset({"group_admin"}) if case == "group_only" else frozenset(),
     )
     connector, peer = _install(logged_in, cfg=cfg, fake=Peer(), clock=lambda: now)
     logged_in.app.state.connector_runtime._publish("qqbot", "default", {"qqbot_connector": connector})

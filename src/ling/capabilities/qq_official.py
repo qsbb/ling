@@ -465,10 +465,7 @@ def _eligible(r: Contract, t: Target, c: Any) -> bool:
         )
         and (
             r.name != "recall_own"
-            or (
-                (t.surface == "group" and cfg.own_group_recall)
-                or (t.surface == "private" and "c2c_recall" in cfg.official_scopes)
-            )
+            or c.supports_recall_in(is_group=t.surface == "group")
         )
     )
 
@@ -636,8 +633,18 @@ async def _perform(
         )
         rows = await evidence.entries(c, s, ref, kinds, include_values=True)
         clean = []
+        # Changing a private chat's send or recall setting must not grant access
+        # to signed relationship changes and unrelated button callbacks.
+        grants = getattr(w, "tool_grants", {})
+        visible_only = t.surface == "private" and name == "objects" and (
+            grants is None or ("tools" in grants and set(grants["tools"]) <= {
+                "qqbot_objects", "qqbot_c2c_reply", "qqbot_recall_own",
+            })
+        )
         for row in rows:
             v = row["value"]
+            if visible_only and not v.get("mid"):
+                continue
             if v.get("mid") and not await evidence.active_source(c, w.id, v["mid"]):
                 continue
             clean.append(

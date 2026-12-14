@@ -145,7 +145,7 @@ def proactive_connector_status(app: Any | None = None) -> tuple[ChannelConnector
     #
     # 原来只查 OneBot：部署实例上 qqbot 明明配好了（只是平台没给主动权限），
     # 界面却只说「OneBot 连接器已禁用」。用户会去配 OneBot，然后照样发不出去，
-    # 而真正的原因（官方机器人需要单独申请主动推送权限）一个字都没提到。
+    # 而另一个渠道的平台权限和收件人选择也可能阻止投递。
     reasons: list[str] = []
 
     try:
@@ -174,9 +174,7 @@ def proactive_connector_status(app: Any | None = None) -> tuple[ChannelConnector
 def qqbot_connector_status() -> tuple[ChannelConnector | None, str | None]:
     """QQ 官方机器人的 (连接器, 不可用原因)。
 
-    与 OneBot 的分开说，因为失败原因完全不同：官方机器人的主动推送
-    **本来就默认没有**（要单独申请），把它混进 OneBot 的提示里会让人
-    去翻 NapCat 配置。
+    只检查官方 App 的本地配置。执行时还要核对当前目标的许可与平台回执。
     """
     try:
         connector = build_qqbot_connector()
@@ -191,8 +189,7 @@ def qqbot_connector_status() -> tuple[ChannelConnector | None, str | None]:
     if not caps.supports_proactive:
         return (
             None,
-            "QQ 官方机器人默认只支持被动回复：主动推送需在开放平台单独申请，"
-            "获得权限后再设 LING_QQBOT_PROACTIVE=1",
+            "QQ 官方机器人未启用主动推送，请先核对开放平台权限及收件人设置",
         )
     return connector, None
 

@@ -87,7 +87,8 @@ async def test_official_recall_stays_scoped(
                                      "author": {"member_openid": "tester"}, "content": "hello"}})
         receipt = await bot.send(OutboundMessage("op", GROUP_WINDOW, "已发送", is_group=True))
         assert receipt.platform_message_id == OWN
-        assert bot.capabilities().supports_recall is (case != "off")
+        assert bot.capabilities().supports_recall and bot.supports_recall_in(is_group=False)
+        assert bot.supports_recall_in(is_group=True) is (case != "off")
         target = {
             "other_group": "qqbot-test:group:group-2",
             "other_instance": "second:group:group-1",
@@ -151,3 +152,21 @@ async def test_parallel_recall_claims_own_receipt_before_platform_await() -> Non
             allow_response.set()
             assert (await first).state == OutboundRecallState.recalled
         assert call_count == 1
+
+
+def test_official_c2c_defaults_are_not_grants_to_another_app_or_group() -> None:
+    from ling.settings.connector_overrides import build_qqbot_config_from, defaults_only
+
+    implicit = defaults_only("qqbot")
+    for values, allowed in (
+        ({}, True),
+        (implicit, True),
+        ({"LING_QQBOT_OFFICIAL_SCOPES": None}, True),
+        ({"LING_QQBOT_OFFICIAL_SCOPES": []}, False),
+        ({"LING_QQBOT_OFFICIAL_SCOPES": ["group_admin"]}, False),
+        ({"LING_QQBOT_OFFICIAL_SCOPES": ["c2c_recall"]}, True),
+    ):
+        bot = QQBotConnector(build_qqbot_config_from(values))
+        assert bot.supports_recall_in(is_group=False) is allowed
+        assert not bot.supports_recall_in(is_group=True)
+        assert not bot.config.supports_proactive

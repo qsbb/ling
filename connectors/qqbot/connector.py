@@ -18,7 +18,7 @@ QQ 开放平台（QQ Bot）HTTP API v2（**未核实**：本仓库没有真实�
 1. **被动回复有次数与时效**：一条用户消息只允许有限次回复、且只在一段时间内有效。
    超出后平台要么报错要么不投递。所以本连接器按消息记窗口与配额，
    超了就当成主动推送处理。
-2. **主动推送需要单独申请权限**。默认 ``supports_proactive=False``：
+2. **主动消息取决于平台权限和收件人设置**。默认 ``supports_proactive=False``：
    没有窗口时**直接拒绝并说明原因**，绝不敢发出去再"看起来成功了"。
 3. **openid 不是 QQ 号**。它是每个机器人下独立的用户标识，也拿不到 QQ 号。
    身份键用 openid，不去猜、不去反查。
@@ -286,7 +286,7 @@ class QQBotConnector(ChannelConnector):
             raise ChannelError(
                 ChannelErrorKind.unsupported,
                 "没有可用的被动回复窗口（未回复过该消息、窗口已过期或次数已用尽），"
-                "而主动推送需要单独申请权限（LING_QQBOT_PROACTIVE=1 且平台已开通）",
+                "主动推送需要 QQ 平台授权和收件人允许，当前未启用",
             )
 
         msg_id, msg_seq = passive if passive else (None, None)
@@ -450,6 +450,14 @@ class QQBotConnector(ChannelConnector):
         return (response.status_code,data) if with_status else data
 
     # ---------------------------------------------------- 被动回复窗口
+
+    def can_reply_private(self, window_ref: str) -> bool:
+        """只读检查本私聊尚未用完的被动回复凭据，发送时再实际扣减。"""
+        window = self._passive.get(window_ref)
+        if not window or window.is_group or not window_ref.startswith(f"{self.instance_id}:private:"):
+            return False
+        ttl, maximum = self._config.passive_quota(is_group=False)
+        return 0 <= self._now() - window.opened_at <= ttl and window.used < maximum
 
     def remaining_group_replies(self, window_ref: str) -> int | None:
         """Number of replies remaining in the current group window, if known."""
@@ -761,10 +769,11 @@ class QQBotConnector(ChannelConnector):
         )
 
     def supports_recall_in(self, *, is_group: bool) -> bool:
-        """群聊的本进程撤回许可不能替代私聊的官方权限，反之亦然。"""
+        """私聊只允许尝试撤回本人同窗消息，群聊沿用单独的明确授权。"""
         if is_group:
             return self._config.own_group_recall and self._config.supports_group
-        return "c2c_recall" in self._config.official_scopes
+        scopes = self._config.official_scopes
+        return "c2c_recall" in scopes or (not scopes and not self._config.official_scopes_explicit)
 
     def can_recall_send(self, window_ref: str, platform_message_id: str, *, is_group: bool) -> bool:
         """仅查询同一窗口的本人回执。真正撤回时仍须再次核对并认领。"""

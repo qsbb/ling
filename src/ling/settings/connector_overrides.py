@@ -458,6 +458,8 @@ def defaults_only(scope: str) -> dict[str, Any]:
     for spec in cf.fields_for(scope):
         if spec.kind == cf.KIND_SWITCH:
             out[spec.key] = spec.default == "1"
+        elif spec.key == "LING_QQBOT_OFFICIAL_SCOPES":
+            out[spec.key] = spec.default
         elif spec.kind == cf.KIND_LIST:
             out[spec.key] = cf.normalize_list(spec.default)
         else:
@@ -599,6 +601,7 @@ def build_qqbot_config_from(values: dict[str, Any]):  # noqa: ANN201
         accept_full_group=flag("LING_QQBOT_ACCEPT_FULL_GROUP"),
         own_group_recall=flag("LING_QQBOT_OWN_GROUP_RECALL"),
         official_scopes=frozenset(cf.normalize_list(values.get("LING_QQBOT_OFFICIAL_SCOPES"))),
+        official_scopes_explicit=values.get("LING_QQBOT_OFFICIAL_SCOPES") is not None,
     )
 
 

@@ -67,12 +67,13 @@ class QQBotConfig:
     # 发送（可能是用户看得见的丢消息），提前换只是多一次无副作用的请求。
     token_refresh_margin_seconds: float = 300.0
     # 渠道能力声明。QQ 官方默认只允许**被动回复**：
-    # 主动推送需要单独申请权限（群主动消息额度尤甚），拿不到就发不出去，
-    # 所以默认 False，必须显式配置后才声明支持。
+    # 主动消息受平台权限、收件人选择和额度限制，记录权限不能代替实际授权。
     supports_proactive: bool = False
     supports_group: bool = True
     # Per-App operator declarations, never inferred from another QQ product.
     official_scopes: frozenset[str] = frozenset()
+    # 保留旧账号保存空白名单的限制，未设置时可尝试撤回同一私聊的本人消息。
+    official_scopes_explicit: bool = False
     # 平台群主授权 + Webhook 订阅之外，本地还须主动选择收取普通群消息。
     accept_full_group: bool = False
     # 群聊、自发回执、短时有效；不开通私聊/管理员代撤。
