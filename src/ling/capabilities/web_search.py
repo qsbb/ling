@@ -14,8 +14,8 @@ from ling.capabilities.search_sources import search_bilibili, search_browser
 from ling.capabilities.tools import ToolRegistry, ToolRisk, ToolSpec
 from ling.capabilities.web_read import PublicWebReadError, read_public_page
 from ling.ports.config import DialoguePolicy
+from ling.ports.tool_ids import WEB_SEARCH_TOOL_ID as WEB_SEARCH_TOOL_ID
 
-WEB_SEARCH_TOOL_ID = "web.search"
 _ENDPOINT = "https://api.search.brave.com/res/v1/web/search"
 _MAX_QUERY = 240
 _MAX_RESPONSE = 256 * 1024

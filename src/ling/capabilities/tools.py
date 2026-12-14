@@ -20,6 +20,16 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
 from ling.contracts.v1 import new_id
+from ling.ports.tool_ids import (
+    CLOCK_NOW_TOOL_ID,
+    KNOWLEDGE_SEARCH_TOOL_ID,
+    MEDIA_WATCH_VIDEO_TOOL_ID,
+    MEMORY_CURRENT_FACT_TOOL_ID,
+    MEMORY_EXPERIENCE_TOOL_ID,
+    MEMORY_SHARED_ARRANGEMENT_TOOL_ID,
+    MEMORY_SOURCE_TOOL_ID,
+    RECALL_TOOL_ID,
+)
 
 if TYPE_CHECKING:
     from ling.domains.audience import AudienceSnapshot
@@ -408,20 +418,6 @@ async def _recall_tool(args: dict[str, Any]) -> str:
     return outcome.note
 
 
-#: 撤回工具的 id。常量而不是字面量：解析标记那一侧（`kernel/turn.py`）与
-#: 注册这一侧必须写同一个字符串，两处各打一遍字迟早会有一个打错，而"打错了"
-#: 的表现是"模型提议了但什么都没发生"——最难查的那种。
-RECALL_TOOL_ID = "message.recall"
-
-#: 时钟工具的 id。理由与 `RECALL_TOOL_ID` 相同：schema 声明侧、
-#: 可用性判断侧、测试断言侧写的是同一个常量。
-CLOCK_NOW_TOOL_ID = "clock.now"
-KNOWLEDGE_SEARCH_TOOL_ID = "knowledge.search"
-MEMORY_CURRENT_FACT_TOOL_ID = "memory_current_fact"
-MEMORY_EXPERIENCE_TOOL_ID = "memory.experience"
-MEMORY_SHARED_ARRANGEMENT_TOOL_ID = "memory.shared_arrangement"
-MEMORY_SOURCE_TOOL_ID = "memory_source"
-MEDIA_WATCH_VIDEO_TOOL_ID = "media.watch_video"
 _KNOWLEDGE_RESULT_CHARS = 3000
 _KNOWLEDGE_CLAIM_CHARS = 600
 _KNOWLEDGE_QUERY_CHARS = 200

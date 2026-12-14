@@ -1,0 +1,11 @@
+"""Stable tool identifiers shared by registries and model protocol adapters."""
+
+CLOCK_NOW_TOOL_ID = "clock.now"
+KNOWLEDGE_SEARCH_TOOL_ID = "knowledge.search"
+MEDIA_WATCH_VIDEO_TOOL_ID = "media.watch_video"
+MEMORY_CURRENT_FACT_TOOL_ID = "memory_current_fact"
+MEMORY_EXPERIENCE_TOOL_ID = "memory.experience"
+MEMORY_SHARED_ARRANGEMENT_TOOL_ID = "memory.shared_arrangement"
+MEMORY_SOURCE_TOOL_ID = "memory_source"
+RECALL_TOOL_ID = "message.recall"
+WEB_SEARCH_TOOL_ID = "web.search"
