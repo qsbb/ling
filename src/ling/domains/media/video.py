@@ -32,6 +32,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+import math
 import re
 import shutil
 import tempfile
@@ -215,6 +216,7 @@ class FrameSample:
     frames: list[bytes]
     fps: float
     long_video: bool
+    positions_ms: tuple[int, ...] = ()
 
     @property
     def count(self) -> int:
@@ -238,6 +240,17 @@ def plan_sampling(duration: float | None) -> tuple[float, bool]:
     if duration <= LONG_VIDEO_SECONDS:
         return TARGET_FPS, False
     return MAX_FRAMES / duration, True
+
+
+async def _run_decoder(*args: str, **kwargs):
+    proc = await asyncio.create_subprocess_exec(*args, **kwargs)
+    try:
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=FFMPEG_TIMEOUT)
+        return proc.returncode, stdout, stderr
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
 
 
 async def probe_duration(path: Path) -> float | None:
@@ -267,7 +280,7 @@ async def probe_duration(path: Path) -> float | None:
         return None
 
 
-async def extract_frames(data: bytes, *, suffix: str = ".mp4") -> FrameSample:
+async def extract_frames(data: bytes, *, suffix: str = ".mp4", mp4_duration: int | None = None) -> FrameSample:
     """把视频抽成 JPEG 帧。失败一律抛 ``VideoReadError``（调用方转成"没看成"）。
 
     安全：ffmpeg 用**参数数组**调用（``create_subprocess_exec``），不经过
@@ -284,20 +297,30 @@ async def extract_frames(data: bytes, *, suffix: str = ".mp4") -> FrameSample:
     with tempfile.TemporaryDirectory(prefix="ling-video-") as tmp:
         source = Path(tmp) / f"input{suffix}"
         source.write_bytes(data)
-        duration = await probe_duration(source)
+        timed_mp4 = mp4_duration is not None
+        duration = mp4_duration if timed_mp4 else await probe_duration(source)
         fps, long_video = plan_sampling(duration)
-        pattern = str(Path(tmp) / "frame%03d.jpg")
+        sample_filter = f"fps={fps:.6f}"
+        if timed_mp4:
+            if not duration or not math.isfinite(duration) or duration <= 0:
+                raise VideoReadError("无法确认视频时长")
+            # Keep actual frame PTS. The usual fps filter can synthesize duplicate frames.
+            fps = min(TARGET_FPS, MAX_FRAMES / duration)
+            sample_filter = f"select='isnan(prev_selected_t)+gte(t-prev_selected_t,{1/fps:.6f})'"
+        pattern = str(Path(tmp) / "frame%010d.jpg")
         args = [
             ffmpeg,
             "-hide_banner",
             "-loglevel",
             "error",
+            *(["-protocol_whitelist", "file", "-f", "mov"] if timed_mp4 else []),
             "-i",
             str(source),
             # 长边 ≤512：视频模型按帧计费，缩到这个尺寸仍然看得清"在做什么"
             "-vf",
-            f"fps={fps:.6f},scale='min({LONG_SIDE},iw)':'min({LONG_SIDE},ih)'"
+            f"{sample_filter},scale='min({LONG_SIDE},iw)':'min({LONG_SIDE},ih)'"
             ":force_original_aspect_ratio=decrease",
+            *(["-fps_mode", "vfr", "-enc_time_base", "1:1000", "-frame_pts", "1"] if timed_mp4 else []),
             "-frames:v",
             str(MAX_FRAMES),
             "-q:v",
@@ -305,22 +328,23 @@ async def extract_frames(data: bytes, *, suffix: str = ".mp4") -> FrameSample:
             pattern,
         ]
         try:
-            proc = await asyncio.create_subprocess_exec(
+            code, _, stderr = await _run_decoder(
                 *args, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE
-            )
-            _stdout, stderr = await asyncio.wait_for(
-                proc.communicate(), timeout=FFMPEG_TIMEOUT
             )
         except (OSError, TimeoutError) as exc:
             raise VideoReadError(f"抽帧失败: {type(exc).__name__}") from exc
-        if proc.returncode != 0:
+        if code != 0:
             raise VideoReadError(
                 f"抽帧失败: {stderr.decode('utf-8', 'ignore').strip()[:200] or 'ffmpeg 退出异常'}"
             )
-        frames = [path.read_bytes() for path in sorted(Path(tmp).glob("frame*.jpg"))]
+        paths = sorted(Path(tmp).glob("frame*.jpg"))
+        frames = [path.read_bytes() for path in paths]
+        positions = tuple(int(p.stem.removeprefix("frame")) for p in paths) if timed_mp4 else ()
+        if timed_mp4 and any(t < 0 or t >= (duration or 0) * 1000 for t in positions):
+            raise VideoReadError("帧时间戳不在视频范围内")
     if not frames:
         raise VideoReadError("抽不出任何画面")
-    return FrameSample(frames=frames, fps=fps, long_video=long_video)
+    return FrameSample(frames=frames, fps=fps, long_video=long_video, positions_ms=positions)
 
 
 def guess_video_suffix(mime: str | None) -> str:

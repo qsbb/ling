@@ -632,6 +632,36 @@ class BiliVideoClient:
         # Share only the public search backoff. Never keep a client or cookies across turns.
         return cls(total_timeout=7, cooldowns=_SEARCH_COOLDOWNS)
 
+    async def public_mp4(self, ref: VideoRef) -> tuple[VideoPage, bytes]:
+        """Only the selected public part. No authentication, mirrored URLs or redirects."""
+        if not ref.bvid:
+            raise BiliVideoError("invalid_reference")
+        with self._time_budget():
+            info = await self.view(ref.bvid)
+            parts = [part for part in info.pages if part.page == (ref.page or 1)]
+            if info.bvid != ref.bvid or len(parts) != 1 or parts[0].cid <= 0:
+                raise BiliVideoError("missing_part")
+            cid = parts[0].cid
+            if parts[0].duration_sec <= 0:
+                raise BiliVideoError("invalid_duration")
+            params = sign_wbi_params(
+                {"bvid": ref.bvid, "cid": cid, "qn": 16, "fnval": 1}, await self._mixin_key()
+            )
+            playback = _object(await self._api("/x/player/wbi/playurl", params=params))
+            links = playback.get("durl")
+            if not isinstance(links, list) or len(links) != 1:
+                raise BiliVideoError("no_single_mp4")
+            location = _split_url(_string(_object(links[0]).get("url")))
+            if not location or not re.fullmatch(
+                r"(?:[a-z0-9-]+\.)+bilivideo\.com", location.netloc, re.IGNORECASE
+            ):
+                raise BiliVideoError("invalid_video_host")
+            url = urlunsplit(("https", location.netloc, location.path, location.query, ""))
+            data = await self._read("public_mp4", url)
+            if data[4:8] != b"ftyp":
+                raise BiliVideoError("invalid_video")
+            return parts[0], data
+
     async def search_videos(self, query: str) -> list[dict[str, str]]:
         """匿名查找公开视频。只返回标题和简介，不把命中当成看过视频。"""
         with self._time_budget():
