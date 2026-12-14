@@ -163,6 +163,12 @@ class Settings:
         default_factory=lambda: os.environ.get("LING_GROUP_MENTION", "1") != "0"
     )
     # Incidence-tracked OneBot instances use the normal path on a verified live connection.
+    onebot_intake_locked: frozenset[str] = field(
+        default_factory=lambda: frozenset(
+            v.strip() for v in os.environ.get("LING_ONEBOT_INTAKE_LOCKED_INSTANCES", "").split(",")
+            if v.strip()
+        )
+    )
     onebot_recovery_instances: frozenset[str] = field(
         default_factory=lambda: frozenset(
             value.strip() for value in os.environ.get("LING_ONEBOT_RECOVERY_INSTANCES", "").split(",")

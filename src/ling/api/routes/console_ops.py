@@ -8,7 +8,7 @@ import secrets
 from datetime import timedelta
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Query, Request
 from pydantic import Field
 from sqlalchemy import delete, func, select
 from sqlalchemy.dialects.postgresql import insert
@@ -201,7 +201,7 @@ def _unread() -> tuple[Any, ...]:
 
 
 @router.get("/maintenance/overview")
-async def overview(session: DbSession, auth: OwnerAuth, settings: SettingsDep) -> dict[str, Any]:
+async def overview(request: Request, session: DbSession, auth: OwnerAuth, settings: SettingsDep) -> dict[str, Any]:
     status = await collect_status(session)
     checks: list[dict[str, Any]] = []
     for item in status["items"]:
@@ -227,8 +227,10 @@ async def overview(session: DbSession, auth: OwnerAuth, settings: SettingsDep) -
         )
     # A paused receiver leaves no unread messages and consequently cannot be
     # detected by a cursor check. Never suggest enabling an unbound account.
-    paused = await session.scalars(
-        select(OneBotRecoveryReceiver.instance_id)
+    from ling.api.routes.onebot_intake import intake_status, reverse_status
+
+    receivers = await session.scalars(
+        select(OneBotRecoveryReceiver)
         # A legacy default receiver can predate the connector instance row.
         .outerjoin(
             ConnectorInstance,
@@ -237,24 +239,35 @@ async def overview(session: DbSession, auth: OwnerAuth, settings: SettingsDep) -
         )
         .where(
             OneBotRecoveryReceiver.actor_id == settings.actor_id,
-            OneBotRecoveryReceiver.instance_id.not_in(settings.onebot_recovery_instances),
+            OneBotRecoveryReceiver.owner_subject_id == auth.user.subject_id,
             ConnectorInstance.enabled.is_not(False),
             ConnectorInstance.deleted_at.is_(None),
         )
         .order_by(OneBotRecoveryReceiver.instance_id)
     )
-    for instance in paused:
+    for row in receivers:
+        instance = row.instance_id
+        intake = await intake_status(request.app, session, row, reverse_status(request.app, instance, row))
+        stage = intake["state"]
+        if stage not in {"paused", "syncing", "reconnect", "unverified", "locked"}:
+            continue
+        titles = {
+            "paused": "OneBot 群消息接收已暂停", "syncing": "群消息接收等待服务同步",
+            "reconnect": "群消息等待反向连接", "unverified": "群接收账号待核对",
+            "locked": "群消息接收已由部署方停用",
+        }
+        legacy = stage == "paused" and not intake["managed"] and intake["issue"] == "service_unavailable"
         checks.append(
             dict(
-                id=f"onebot_paused_{instance}",
-                title="OneBot 群消息接收已暂停",
+                id=f"onebot_{stage}_{instance}",
+                title=titles[stage],
                 status="warning",
-                detail=f"实例 {instance} 已绑定接收账号，但未启用群消息接收。私聊不受影响。",
-                advice="如需恢复，请在部署配置 LING_ONEBOT_RECOVERY_INSTANCES 中加入该实例，"
-                "重建 API 和 Worker，并核对反向连接。暂停期间的消息不会自动补收。",
+                detail=f"实例 {instance} 的群消息需要检查。私聊不受影响。",
+                advice=("请核对 API 与 Worker 的 LING_ONEBOT_RECOVERY_INSTANCES 和服务状态。"
+                        if legacy else "在渠道与设备中检查当前连接和接收状态。"),
                 action=None,
                 target=None,
-                href="/extensions",
+                href="/extensions" if legacy else f"/settings/connectors?intake={instance}",
             )
         )
     targets = list(

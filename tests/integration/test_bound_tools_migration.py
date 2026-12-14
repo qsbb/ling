@@ -26,8 +26,9 @@ async def test_legacy_unknown_not_granted_or_replayed_across_upgrade_downgrade()
             def migrate(connection):
                 scripts = _scripts()
                 head = scripts.get_current_head()
-                assert head == "0131_speech_endpoint"
-                assert scripts.get_revision(head).down_revision == "0130_console_operations"
+                assert head == "0132_onebot_intake"
+                assert scripts.get_revision(head).down_revision == "0131_speech_endpoint"
+                assert scripts.get_revision("0131_speech_endpoint").down_revision == "0130_console_operations"
                 assert scripts.get_revision("0130_console_operations").down_revision == "0129_profile_usage"
                 assert scripts.get_revision("0129_profile_usage").down_revision == "0128_merge_qq_persona"
                 assert set(scripts.get_revision("0128_merge_qq_persona").down_revision) == {
@@ -83,6 +84,27 @@ async def test_legacy_unknown_not_granted_or_replayed_across_upgrade_downgrade()
                             with pytest.raises(RuntimeError, match="保留新增字段"):
                                 scripts.get_revision("0126_bound_tool_grants").module.downgrade()
                             assert query("SELECT state FROM operations WHERE id='new'") == "unknown"
+
+                    connection.execute(sa.text("""
+                        INSERT INTO subjects (id, display_name, proof_level, created_at, updated_at)
+                        VALUES ('owner', 'demo', 'admin', now(), now())
+                    """))
+                    connection.execute(sa.text("""
+                        INSERT INTO onebot_recovery_receivers
+                            (actor_id, instance_id, owner_subject_id, account_digest, epoch, updated_at)
+                        VALUES ('fixture', 'default', 'owner', 'digest', 3, now())
+                    """))
+                    intake = scripts.get_revision(head).module
+                    intake.upgrade()
+                    assert query("SELECT intake_enabled FROM onebot_recovery_receivers") is None
+                    assert query("SELECT intake_revision FROM onebot_recovery_receivers") == 0
+                    intake.downgrade()
+                    assert query("SELECT epoch FROM onebot_recovery_receivers") == 3
+                    intake.upgrade()
+                    connection.execute(sa.text("UPDATE onebot_recovery_receivers SET intake_enabled=false"))
+                    with pytest.raises(RuntimeError, match="群消息接收权限"):
+                        intake.downgrade()
+                    assert query("SELECT intake_enabled FROM onebot_recovery_receivers") is False
 
             await conn.run_sync(migrate)
     finally:

@@ -7,7 +7,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, or_, select, true
 
 from ling.capabilities.channels import connector_for_instance
 from ling.infra.db import session_scope
@@ -18,6 +18,7 @@ from ling.infra.models import (
     OneBotRecoveryRoute,
     Window,
 )
+from ling.kernel.onebot_intake import admits, enabled_instances
 
 # Non-protocol target: the existing background workers cannot turn it back into a QQ group.
 PREFIX = "lqp_"
@@ -51,7 +52,7 @@ class Pilot:
     def current(self) -> bool:
         matches = getattr(self.connector, "recovery_header_matches", None)
         return (self.open and self.socket_active()
-                and self.instance in self.app.state.settings.onebot_recovery_instances
+                and self.instance in enabled_instances(self.app)
                 and connector_for_instance(self.app, "onebot", self.instance) is self.connector
                 and getattr(self.connector, "_ling_runtime_active", True) is not False
                 and callable(matches) and matches(self.account))
@@ -68,7 +69,8 @@ class Pilot:
             bound = await db.get(OneBotRecoveryReceiver, (self.app.state.settings.actor_id, self.instance))
             matches = (bound is not None and bound.epoch == self.epoch
                        and bound.account_digest == _account_digest(self.account))
-        return status == "ordinary_claimed" and matches and self.current()
+        return (status == "ordinary_claimed" and matches and bound is not None
+                and admits(self.app, bound, live=True) and self.current())
 
 
 # Only the immediate inbound task holds this authority. Inherited tasks see open=False after return.
@@ -85,6 +87,10 @@ async def current_worker_source(db: Any, window: Window, message_id: str | None)
     bound = await db.get(OneBotRecoveryReceiver, (window.actor_id, instance), populate_existing=True)
     if bound is None:
         return True
+    if bound.intake_enabled is not None and (
+        not bound.intake_enabled or not bound.intake_live or not bound.intake_since
+    ):
+        return False
     if not message_id or window.archived:
         return False
     from ling.config import get_settings
@@ -100,6 +106,7 @@ async def current_worker_source(db: Any, window: Window, message_id: str | None)
         .where(OneBotRecoveryRoute.actor_id == window.actor_id,
                OneBotRecoveryRoute.instance_id == instance, OneBotRecoveryRoute.epoch == bound.epoch,
                OneBotRecoveryRoute.group_id == group, OneBotRecoveryInput.status == "ordinary_claimed",
+               OneBotRecoveryInput.received_at >= bound.intake_since if bound.intake_since else true(),
                Message.id == message_id, Message.window_id == window.id, Message.retracted_at.is_(None),
                Message.memory_hidden_at.is_(None), IdempotencyKey.scope == FOCUSED_ACCOUNT_KEY).limit(1))
     if not sender or not group:

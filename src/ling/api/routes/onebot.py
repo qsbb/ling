@@ -20,6 +20,8 @@ from sqlalchemy import select
 from ling.api.deps import CurrentAuth, DbSession
 from ling.api.errors import LingError
 from ling.api.guards import OwnerAuth, OwnerWrite
+from ling.api.routes.onebot_intake import intake_status, reverse_status
+from ling.api.routes.onebot_intake import router as intake_router
 from ling.contracts.v1 import ErrorCode
 from ling.infra.models import (
     Message,
@@ -27,10 +29,12 @@ from ling.infra.models import (
     OneBotRecoveryReceiver,
     OneBotRecoveryRoute,
 )
+from ling.kernel.onebot_intake import admits, enabled_instances
 
 logger = logging.getLogger("ling.api.onebot")
 
 router = APIRouter(prefix="/v1/onebot", tags=["onebot"])
+router.include_router(intake_router)
 
 
 def _connector(request: Request, instance_id: str = "default"):  # noqa: ANN202
@@ -148,30 +152,20 @@ async def recovery_status(instance_id: str, request: Request, auth: OwnerAuth,
              .where(OneBotRecoveryRoute.actor_id == actor_id, OneBotRecoveryRoute.instance_id == instance_id)
              .order_by(OneBotRecoveryInput.ordinal.desc()).limit(limit))
     rows = (await session.execute(query)).all() if binding is not None else []
-    from connectors.onebot.ws_server import OneBotWsServer
-
     from ling.kernel.onebot_recovery import group_mode
 
-    state = request.app.state
-    runtime = getattr(state, "connector_runtime", None)
-    server = runtime.components("onebot", instance_id).get("onebot_ws_server") if runtime else None
-    if server is None and instance_id == "default":
-        server = getattr(state, "onebot_ws_server", None)
-    reverse_ws = None
-    if isinstance(server, OneBotWsServer):
-        reverse_ws = server.recovery_status(
-            scope=(actor_id, instance_id), epoch=binding.epoch if binding else None,
-            account_digest=binding.account_digest if binding else None,
-        )
-
-    enabled = instance_id in state.settings.onebot_recovery_instances
+    reverse_ws = reverse_status(request.app, instance_id, binding)
+    intake = await intake_status(request.app, session, binding, reverse_ws) if binding else None
+    enabled = (admits(request.app, binding) if binding else instance_id in enabled_instances(request.app))
+    live = bool(enabled and binding and (binding.intake_enabled is None or binding.intake_live))
     mode = group_mode(enabled=enabled, bound=binding is not None)
     return {
         "enabled": enabled, "mode": mode,
         # Ordinary admission does not itself promise a reply; access, attention,
         # model choice and channel delivery still apply. Never show a false green.
-        "replies_enabled": None if mode == "ordinary" or (enabled and binding is not None) else False,
-        "normal_live_group_ingress": enabled and binding is not None,
+        "replies_enabled": None if mode == "ordinary" or live else False,
+        "normal_live_group_ingress": live,
+        "intake": intake,
         "epoch": binding.epoch if binding else 0,
         "events": [{
             "event_id": event.id, "epoch": route.epoch, "state": event.status, "reason": event.reason,

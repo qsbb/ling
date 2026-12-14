@@ -4175,6 +4175,25 @@ class OneBotRecoveryReceiver(Base):
     epoch: Mapped[int] = mapped_column(BigInteger)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
+    # NULL preserves pre-upgrade admission. Binding and policy generations are independent.
+    intake_enabled: Mapped[bool | None] = mapped_column(Boolean)
+    intake_live: Mapped[bool | None] = mapped_column(Boolean)
+    intake_revision: Mapped[int] = mapped_column(BigInteger, server_default="0", default=0)
+    intake_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    paused_count: Mapped[int] = mapped_column(BigInteger, server_default="0", default=0)
+    paused_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class OneBotIntakeNode(Base):
+    """Recent observations of a configuration version, never platform identities."""
+
+    __tablename__ = "onebot_intake_nodes"
+    actor_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    node_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    role: Mapped[str] = mapped_column(String(8))
+    observed: Mapped[dict] = mapped_column(JSONB)
+    seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
 
 class OneBotRecoveryRoute(Base):
     """An isolated receive-only window, never inferred from a historic title."""

@@ -70,6 +70,7 @@ class _InboundObservation:
     last_heartbeat_at: str | None = None
     last_heartbeat_reported_online: bool | None = None
     last_message_frame_at: str | None = None
+    last_private_frame_at: str | None = None
     last_group_frame_at: str | None = None
     last_recovery_accepted_at: str | None = None
     last_recovery_rejection_at: str | None = None
@@ -88,6 +89,7 @@ class _InboundObservation:
             last_heartbeat_at=heartbeat.last_heartbeat_at,
             last_heartbeat_reported_online=heartbeat.last_heartbeat_reported_online,
             last_message_frame_at=max(p.last_message_frame_at or "" for p in peers) or None,
+            last_private_frame_at=max(p.last_private_frame_at or "" for p in peers) or None,
             last_group_frame_at=max(p.last_group_frame_at or "" for p in peers) or None,
             last_recovery_accepted_at=max(p.last_recovery_accepted_at or "" for p in peers) or None,
             last_recovery_rejection_at=rejection.last_recovery_rejection_at,
@@ -103,6 +105,7 @@ class _RecoveryPeer:
     generation: _GenerationLookup
     account_digest: str
     observation: _InboundObservation = field(default_factory=_InboundObservation)
+    connected_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
 
 class OneBotWsServer:
@@ -203,6 +206,8 @@ class OneBotWsServer:
                 observed.last_message_frame_at = now
                 if payload.get('message_type') == 'group':
                     observed.last_group_frame_at = now
+                elif payload.get('message_type') == 'private':
+                    observed.last_private_frame_at = now
             observed.processing_frames += 1
         try:
             result = await process_inbound_payload(
@@ -256,11 +261,23 @@ class OneBotWsServer:
 
     # ------------------------------------------------------------ 连接处理
 
+    def intake_changed(self) -> None:
+        """Only invalidate group capabilities. Private traffic keeps its socket."""
+        self._pilot_handshake += 1
+        self._active_pilot = self._pilot_socket = None
+        self._generation_sockets.clear()
+        if self._server is not None and self._generation_watch is None and self._recovery_scope():
+            self._generation_watch = asyncio.create_task(
+                self._watch_recovery_generation(), name="onebot-reverse-generation",
+            )
+
     def _recovery_scope(self) -> tuple[str, str] | None:
+        from ling.kernel.onebot_intake import enabled_instances
+
         settings = getattr(getattr(self._app, "state", None), "settings", None)
         trusted = self._trusted_instance_key
         if (self.token and trusted and trusted[0] == "onebot" and settings is not None
-                and trusted[1] in getattr(settings, "onebot_recovery_instances", ())):
+                and trusted[1] in enabled_instances(self._app)):
             return settings.actor_id, trusted[1]
         return None
 
@@ -342,8 +359,7 @@ class OneBotWsServer:
             if scope and recovery_epoch is not None and asserted_id is not None:
                 from websockets.protocol import State
 
-                settings = self._app.state.settings  # type: ignore[attr-defined]
-                if scope[1] in settings.onebot_recovery_instances:
+                if scope == self._recovery_scope():
                     self._pilot_handshake += 1
                     handshake = self._pilot_handshake
                     # HTTP provides send_group_msg even though ingress uses reverse WS.
@@ -360,10 +376,11 @@ class OneBotWsServer:
                             and getattr(self._connector, "_pilot_identity_revision", 0) == revision,
                         )
                         self._active_pilot = pilot
-                        logger.info("OneBot 当前连接已核对接收账号，新群消息走常规接话")
+                        logger.info("OneBot 当前连接已核对接收账号")
             async for raw in ws:
                 await self.handle_raw(
-                    raw, recovery_transport_verified=recovery_verified and recovery_epoch is not None,
+                    raw, recovery_transport_verified=(recovery_verified and recovery_epoch is not None
+                        and self._generation_sockets.get(ws) is recovery_peer),
                     qq_event_verified=recovery_verified,
                     recovery_connection_epoch=recovery_epoch,
                     _pilot=pilot,
@@ -441,6 +458,8 @@ class OneBotWsServer:
         return {
             "clients": self.clients,
             "normal_group_verified": verified,
+            "connected_at": max((p.connected_at.isoformat() for p in peers
+                                 if any(p.observation is obs for obs in current)), default=None),
             "current_binding": {"clients": len(current), **asdict(_InboundObservation.combine(current))},
             "listener_history": asdict(self._listener_history),
             "unproven_clients": sum(not peer.generation.proved for peer in peers),

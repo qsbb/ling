@@ -456,11 +456,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     if getattr(settings, "attention_tickets_enabled", False):
         ticket_worker = asyncio.create_task(ticket_loop(app), name="attention-tickets")
         app.state.attention_tickets_active = True
-    recovery_worker: asyncio.Task | None = None
-    if settings.onebot_recovery_instances:
-        from ling.kernel.onebot_recovery import worker_loop as recovery_loop
+    from ling.kernel.onebot_intake import run_sync
+    from ling.kernel.onebot_recovery import worker_loop as recovery_loop
 
-        recovery_worker = asyncio.create_task(recovery_loop(app), name="onebot-receive-only")
+    intake_sync = asyncio.create_task(run_sync(settings, app), name="onebot-intake-api")
+    recovery_worker = asyncio.create_task(recovery_loop(app), name="onebot-receive-only")
     from ling.ops.event_archive import archive_events
 
     try:
@@ -468,8 +468,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             yield
     finally:
         await app.state.onebot_fresh_work.stop()
-        if recovery_worker is not None:
-            await stop_loop(recovery_worker)
+        await stop_loop(intake_sync)
+        await stop_loop(recovery_worker)
         app.state.attention_tickets_active = False
         if ticket_worker is not None:
             await stop_loop(ticket_worker)

@@ -1,0 +1,115 @@
+"""Exercise the operator policy, two readers, owner API, and the actual signed event entry."""
+
+import asyncio
+from dataclasses import replace
+
+import httpx
+import pytest
+from sqlalchemy import func, select
+
+from ling.infra.db import session_scope
+from ling.infra.models import Message, OneBotRecoveryInput, OneBotRecoveryReceiver, Turn, utcnow
+from ling.kernel.onebot_intake import synchronize
+from tests.integration.test_onebot_recovery import (
+    STATUS,
+    Probe,
+    _bind,
+    _connector,
+    _message,
+    _recall,
+    _send,
+    _state,
+)
+
+pytestmark = pytest.mark.w0_web
+
+
+async def _change(env, action="resume", revision=0, epoch=1):
+    return await env.client.put(STATUS + "/intake", json={
+        "action": action, "expected_revision": revision, "expected_epoch": epoch,
+    })
+
+
+async def _both(env):
+    settings = env.app.state.settings
+    await synchronize(settings, "worker")
+    await synchronize(settings, "api", env.app)
+
+
+async def test_recovery_requires_both_processes_and_fresh_receipt(logged_in):
+    env = logged_in
+    probe = Probe()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(probe.handler)) as adapter:
+        _connector(env, adapter)
+        assert await _bind(env, 0) == 1
+        assert (await _send(env.client, _message(1, "legacy"))).json()["status"] == "saved"
+        settings = env.app.state.settings = replace(env.app.state.settings, onebot_recovery_instances=frozenset())
+        assert (await _change(env)).status_code == 409
+        for event in [_message(2, "paused-private-fixture"), _recall(2)]:
+            assert (await _send(env.client, event)).json()["reason"] == "bound_group_intake_paused"
+        await _both(env)
+        status = (await _state(env))["intake"]
+        assert status["state"] == "paused" and status["can_change"]
+        assert status["paused_count"] == 2 and status["paused_at"]
+        assert (await _change(env, epoch=2)).status_code == 409
+        duplicates = await asyncio.gather(_change(env), _change(env))
+        assert sorted(r.status_code for r in duplicates) == [200, 409]
+        await synchronize(settings, "api", env.app)
+        status = (await _state(env))["intake"]
+        assert status["state"] == "syncing" and status["api_applied"] and not status["worker_applied"]
+        assert not status["can_change"] and status["received_at"] is None
+        assert not (await _send(env.client, _message(3, "pending"))).json()["accepted"]
+        await _both(env)
+        snapshot = await _state(env)
+        assert snapshot["intake"]["state"] == "waiting" and not snapshot["normal_live_group_ingress"]
+        assert not snapshot["intake"]["live"] and snapshot["replies_enabled"] is False
+        assert (await _change(env, "participate", 1)).status_code == 409
+        assert (await _send(env.client, _message(4, "old replay"))).json()["reason"] == "before_intake"
+        event = _message(5, "new input") | {"time": int(utcnow().timestamp())}
+        assert (await _send(env.client, event)).json()["status"] == "saved"
+        await _send(env.client, event)
+        state = await _state(env)
+        assert state["intake"]["state"] == "archived" and state["intake"]["received_at"]
+        assert len(state["events"]) == 2
+        assert (await _change(env, "pause", 1)).status_code == 200
+        assert not (await _send(env.client, event | {"message_id": 6})).json()["accepted"]
+        await _both(env)
+        assert (await _state(env))["intake"]["state"] == "paused"
+        async with session_scope() as db:
+            row = await db.get(OneBotRecoveryReceiver, (settings.actor_id, "default"))
+            assert row.intake_revision == 2 and row.intake_enabled is False
+            assert await db.scalar(select(func.count()).select_from(OneBotRecoveryInput)) == 2
+            assert await db.scalar(select(func.count()).select_from(Turn)) == 0
+            assert not await db.scalar(select(Message.id).where(Message.text == "paused-private-fixture"))
+        assert set(probe.actions) <= {"/get_login_info"}
+
+
+async def test_mismatch_offline_or_locked_never_expand_access(logged_in):
+    env = logged_in
+    async with httpx.AsyncClient(transport=httpx.MockTransport(Probe().handler)) as adapter:
+        _connector(env, adapter)
+        assert await _bind(env, 0) == 1
+        legacy = env.app.state.settings
+        settings = env.app.state.settings = replace(legacy, onebot_recovery_instances=frozenset())
+        await synchronize(settings, "api", env.app)
+        for issue, worker in [
+            ("service_unavailable", None), ("deployment_mismatch", legacy),
+            ("locked", replace(settings, onebot_intake_locked=frozenset({"default"}))),
+        ]:
+            if worker:
+                await synchronize(worker, "worker")
+            status = (await _state(env))["intake"]
+            assert status["issue"] == issue and not status["can_change"]
+            assert (await _change(env)).status_code == 409
+        await _both(env)
+        assert (await _change(env)).status_code == 200
+        await synchronize(settings, "worker")
+        status = (await _state(env))["intake"]
+        assert status["state"] == "syncing" and status["worker_applied"] and not status["api_applied"]
+        await _both(env)
+        assert (await _state(env))["intake"]["state"] == "waiting"
+        env.app.state.settings = replace(settings, onebot_intake_locked=frozenset({"default"}))
+        await _both(env)
+        assert (await _state(env))["intake"]["state"] == "locked"
+        assert not (await _send(env.client, _message(10, "locked"))).json()["accepted"]
+        assert (await _change(env, "pause", 1)).status_code == 409

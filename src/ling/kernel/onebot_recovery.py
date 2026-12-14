@@ -32,6 +32,7 @@ from ling.infra.models import (
 )
 from ling.kernel import onebot_group_pilot as gp
 from ling.kernel.access import check_access
+from ling.kernel.onebot_intake import admits, enabled_instances
 from ling.kernel.visibility import group_id_from_window_ref
 from ling.settings.connector_overrides import current_access_snapshot
 
@@ -96,7 +97,7 @@ async def bound_group_guard(app: Any, connector: Any, trusted: tuple[str, str] |
     if kind is None or getattr(connector, "connector_id", None) != "onebot":
         return None
     settings = app.state.settings
-    configured = getattr(settings, "onebot_recovery_instances", ())
+    configured = enabled_instances(app)
     # Internal old ASR jobs might lack a stable instance key. A locally published
     # identity may be used to *refuse* a fallback, never to authorize capture.
     published = getattr(connector, "_ling_instance_key", None)
@@ -130,6 +131,15 @@ async def bound_group_guard(app: Any, connector: Any, trusted: tuple[str, str] |
         return {"accepted": False, "recovery": "unknown", "status": "not_saved",
                 "reason": "storage_unavailable"}
     if bound:
+        if key is not None and kind in {"message", "recall"}:
+            try:
+                async with session_scope() as db:
+                    await db.execute(update(OneBotRecoveryReceiver).where(
+                        OneBotRecoveryReceiver.actor_id == settings.actor_id,
+                        OneBotRecoveryReceiver.instance_id == key[1],
+                    ).values(paused_at=utcnow(), paused_count=OneBotRecoveryReceiver.paused_count + 1))
+            except Exception as exc:
+                logger.warning("群接收暂停计数不可用 type=%s", type(exc).__name__)
         # Paused traffic never reaches normal message diagnostics. Do not log
         # sender, group, message contents or platform identifiers here.
         if kind == "message":
@@ -143,10 +153,10 @@ async def bound_group_guard(app: Any, connector: Any, trusted: tuple[str, str] |
 
 
 def applies(settings: Settings, connector: Any, trusted: tuple[str, str] | None,
-            payload: Mapping[str, Any]) -> bool:
+            payload: Mapping[str, Any], *, enabled: frozenset[str] | None = None) -> bool:
     return (getattr(connector, "connector_id", None) == "onebot"
             and trusted is not None and trusted[0] == "onebot"
-            and trusted[1] in getattr(settings, "onebot_recovery_instances", ())
+            and trusted[1] in (enabled if enabled is not None else getattr(settings, "onebot_recovery_instances", ()))
             and group_event_kind(payload) in {"message", "recall"})
 
 
@@ -183,7 +193,7 @@ async def bind_receiver(app: Any, connector: Any, instance_id: str, *,
                         rotate_generation: bool = False) -> tuple[int | None, str]:
     # Do not accept an account identifier supplied by the owner UI or by an event.
     settings = app.state.settings
-    if instance_id not in settings.onebot_recovery_instances:
+    if instance_id not in enabled_instances(app):
         return None, "recovery_not_enabled"
     verify = getattr(connector, "verified_recovery_receiver", None)
     account = _stable_id(await verify(refresh=True)) if callable(verify) else None
@@ -219,6 +229,10 @@ async def bind_receiver(app: Any, connector: Any, instance_id: str, *,
                 OneBotRecoveryInput.route_id.in_(old_route_ids),
                 OneBotRecoveryInput.status == "saved",
             ).values(ciphertext=None, status="discarded", reason="retired_receiver_epoch"))
+            if row.intake_enabled is not None:
+                row.intake_revision += 1
+                row.intake_since = None
+                row.intake_live = False
             row.account_digest = _account_digest(account)
             row.epoch += 1
             row.updated_at = utcnow()
@@ -253,7 +267,7 @@ async def receive(app: Any, connector: Any, instance_id: str, payload: dict,
     if not verified_transport:
         return _result("rejected", reason="transport_unverified")
     settings = app.state.settings
-    if instance_id not in settings.onebot_recovery_instances:
+    if instance_id not in enabled_instances(app):
         return _result("rejected", reason="recovery_not_enabled")
     payload_id = _stable_id(payload.get("self_id"))
     group = _stable_id(payload.get("group_id"))
@@ -306,8 +320,18 @@ async def receive(app: Any, connector: Any, instance_id: str, payload: dict,
                     or not await _active_owner(db, bound.owner_subject_id)
                     or getattr(connector, "_ling_runtime_active", True) is False):
                 return _result("rejected", reason="receiver_not_bound")
+            if not admits(app, bound):
+                return _result("rejected", reason="bound_group_intake_paused")
             if sender is not None and not await _observable(db, settings, sender, group):
                 return _result("rejected", reason="access_denied")
+            live = admits(app, bound, live=True)
+            if not recall and bound.intake_since is not None:
+                # OneBot stamps whole seconds. Never replay an older input as a fresh decision.
+                stamp = payload.get("time")
+                if type(stamp) is not int or stamp < int(bound.intake_since.timestamp()):
+                    return _result("rejected", reason="before_intake")
+            if not live:
+                pilot = None
             route = await db.scalar(select(OneBotRecoveryRoute).where(
                 OneBotRecoveryRoute.actor_id == settings.actor_id,
                 OneBotRecoveryRoute.instance_id == instance_id,
@@ -357,7 +381,7 @@ async def receive(app: Any, connector: Any, instance_id: str, payload: dict,
         return _result("not_saved", reason="storage_unavailable")
     # Receipt already committed. Never reach this fixture from projection/replay
     # or in a production app, even if a test helper is accidentally installed.
-    if (settings.env == "test" and settings.test_mode and connection_epoch is not None
+    if (live and settings.env == "test" and settings.test_mode and connection_epoch is not None
             and isinstance(envelope, InteractionEnvelope)
             and getattr(app.state, "_onebot_fresh_group_fixture", None) is not None):
         from ling.kernel.onebot_fresh_fixture import after_fresh_receipt
@@ -366,7 +390,7 @@ async def receive(app: Any, connector: Any, instance_id: str, payload: dict,
                                   group=group, connection_epoch=connection_epoch, result=result)
     # Recovery ACK and projection are separate from any fresh reply. Only
     # the first live, committed receipt can offer the in-memory fresh text.
-    if (pilot is None and recovery_peer is not None and connection_epoch is not None
+    if (live and pilot is None and recovery_peer is not None and connection_epoch is not None
             and isinstance(envelope, InteractionEnvelope) and sender and settings.onebot_fresh_mention_route):
         from ling.kernel.onebot_fresh_reply import offer
 
@@ -438,7 +462,7 @@ async def _project_one(db: AsyncSession, app: Any, instance_id: str, *,
     settings = app.state.settings
     await _lock_receiver(db, settings.actor_id, instance_id)
     bound = await db.get(OneBotRecoveryReceiver, (settings.actor_id, instance_id))
-    if bound is None or bound.epoch != proved_epoch:
+    if bound is None or bound.epoch != proved_epoch or not admits(app, bound):
         return False
     chosen = (await db.execute(
         select(OneBotRecoveryInput, OneBotRecoveryRoute)
@@ -532,7 +556,7 @@ async def drain(app: Any, *, max_per_instance: int = 16,
     """Atomic bounded projection: no abandoned claim, and no network operation."""
     count = 0
     settings = app.state.settings
-    for instance_id in sorted(settings.onebot_recovery_instances):
+    for instance_id in sorted(enabled_instances(app)):
         if instance_only is not None and instance_id != instance_only:
             continue
         async with session_scope() as db:

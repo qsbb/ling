@@ -27,6 +27,7 @@ from ling.infra.models import (
     utcnow,
 )
 from ling.kernel.access import check_access
+from ling.kernel.onebot_intake import admits, enabled_instances
 from ling.kernel.onebot_recovery import _account_digest, _lock_receiver
 from ling.settings.connector_fields import SCOPE_ACCESS
 from ling.settings.connector_overrides import AccessSnapshot, current_access_snapshot
@@ -155,11 +156,11 @@ async def _authorize(db: AsyncSession, app: Any, connector: Any, live: Fresh) ->
     settings = app.state.settings
     if (settings.onebot_fresh_mention_route != route_key(live.receiver) or actor != settings.actor_id
             or app.state.onebot_fresh_work.stopping or not live.peer.is_current(live.receiver)
-            or instance not in settings.onebot_recovery_instances
+            or instance not in enabled_instances(app)
             or not getattr(connector, "_ling_runtime_active", True)):
         return None
     bound = await db.get(OneBotRecoveryReceiver, (actor, instance))
-    if (bound is None or bound.epoch != epoch or bound.account_digest != account
+    if (bound is None or not admits(app, bound, live=True) or bound.epoch != epoch or bound.account_digest != account
             or not await db.scalar(select(User.id).where(User.subject_id == bound.owner_subject_id,
                 User.role == "owner", User.disabled.is_(False)).limit(1).with_for_update(read=True))):
         return None
@@ -178,7 +179,7 @@ async def _authorize(db: AsyncSession, app: Any, connector: Any, live: Fresh) ->
     if (event.status not in {"saved", "projected"} or not event.mentions_actor or platform_id is None
             or len(platform_id) > _MAX_PLATFORM_ID or not _CANONICAL_ID.fullmatch(platform_id)
             or live.occurred != event.occurred_at
-            or not _fresh(max(app.state.onebot_fresh_work.cutover, bound.updated_at), event.occurred_at, event.received_at)):
+            or not _fresh(max(app.state.onebot_fresh_work.cutover, bound.intake_since or bound.updated_at), event.occurred_at, event.received_at)):
         return None
     # Announce no freshness if a recognized old spelling was already archived,
     # withdrawn or claimed by the legacy parser, including across epochs/groups.
