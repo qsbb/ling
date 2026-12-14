@@ -174,7 +174,7 @@ async def _bind_model(
     native_tools: bool | None = True,
     kind: str = "openai_compatible",
     video_profile: bool = False,
-    search_sources: tuple[str, ...] = (),
+    search_sources: tuple[str, ...] | None = (),
 ) -> None:
     body: dict = {
         "providers": [
@@ -204,8 +204,9 @@ async def _bind_model(
             }
         )
     body["dialogue"] = {"private_may_stay_silent": False}
-    for source in search_sources:
-        body["dialogue"][f"{source}_search_enabled"] = True
+    if search_sources is not None:
+        for source in ("browser", "bilibili"):
+            body["dialogue"][f"{source}_search_enabled"] = source in search_sources
     if enabled is not None:
         body["dialogue"]["tools_enabled"] = enabled
     await _publish(env, await _draft(env, body))
@@ -289,7 +290,7 @@ def _assert_clock_result(endpoint: _ToolEndpoint) -> None:
 async def test_published_switch_controls_web_model_requests(
     logged_in: TestEnv, endpoint: _ToolEndpoint
 ) -> None:
-    await _bind_model(logged_in)
+    await _bind_model(logged_in, enabled=False)
     assert await _enabled(logged_in) is False
     revision = await _draft(logged_in, {"dialogue": {"tools_enabled": True}})
     assert await _enabled(logged_in) is False
@@ -576,8 +577,8 @@ async def test_explicit_search_never_claims_it_ran_without_a_call(
         assert "没有执行工具" in reply
     else:
         assert endpoint.requests == []
-        assert "工具调用没开启" in reply
-        assert "系统 → 工具与插件 → 通用能力" in reply
+        assert "旧配置限制了工具调用" in reply
+        assert "工具与插件 → 使用限制" in reply
     assert "我已经查到了" not in reply
 
 
@@ -1711,7 +1712,7 @@ async def test_choose_authorized_alternative_after_failure(logged_in, endpoint, 
     logged_in.app.state.settings = replace(
         logged_in.app.state.settings, brave_search_api_key="fixture" if brave else "",
     )
-    await _bind_model(logged_in, enabled=True, search_sources=("browser", "bilibili"))
+    await _bind_model(logged_in, search_sources=None)
     calls = []
 
     async def unavailable(*args):
@@ -1815,7 +1816,7 @@ async def test_private_onebot_grant_reaches_model_and_send_recall_receipts(logge
     assert first.json().get("delivered"), first.text
     assert len(endpoint.requests) == 2
     assert "合成资料" in str(endpoint.requests[1]["messages"])
-    assert "qq_send_msg" not in {t["function"]["name"] for t in endpoint.requests[0]["tools"]}
+    assert "qq_send_msg" in {t["function"]["name"] for t in endpoint.requests[0]["tools"]}
     async with session_scope() as db:
         window = (await db.scalars(select(Window).where(Window.channel == "onebot"))).one()
         wid = window.id

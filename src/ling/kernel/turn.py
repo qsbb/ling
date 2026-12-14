@@ -56,6 +56,8 @@ from ling.capabilities.tools import (
     KNOWLEDGE_SEARCH_TOOL_ID,
     MEDIA_WATCH_VIDEO_TOOL_ID,
     MEMORY_CURRENT_FACT_TOOL_ID,
+    MEMORY_EXPERIENCE_TOOL_ID,
+    MEMORY_SHARED_ARRANGEMENT_TOOL_ID,
     MEMORY_SOURCE_TOOL_ID,
     ToolOutcome,
     build_default_registry,
@@ -872,6 +874,7 @@ class TurnCoordinator:
             {
                 CLOCK_NOW_TOOL_ID, KNOWLEDGE_SEARCH_TOOL_ID, MEDIA_WATCH_VIDEO_TOOL_ID,
                 MEMORY_CURRENT_FACT_TOOL_ID, MEMORY_SOURCE_TOOL_ID, WEB_SEARCH_TOOL_ID,
+                MEMORY_EXPERIENCE_TOOL_ID, MEMORY_SHARED_ARRANGEMENT_TOOL_ID,
             }
         ),
         settings: Settings | None = None,
@@ -1675,7 +1678,8 @@ class TurnCoordinator:
                 if qq_browse is not None:
                     qq_browse.bind_profile(profile)
                 turn_tools = qq_browse.specs() if qq_browse is not None else ()
-                if ((window.tool_grants or {}).get("tools") and self._settings and config.dialogue.tools_enabled
+                if ((window.channel in {"onebot", "qqbot"} or (window.tool_grants or {}).get("tools"))
+                        and self._settings and config.dialogue.tools_enabled
                         and self._tool_calls_enabled is not False and not self._emergency_stops.is_stopped(window_id)
                         and audience is not None and audience.mode is not IsolationMode.sealed):
                     from ling.kernel.channel_actions import project_tools
@@ -1749,9 +1753,12 @@ class TurnCoordinator:
                 lore = ()
                 if (
                     window.channel == "web" and not is_group_window and not focus_only
-                    and voice_state is None and not tool_ledger.enabled and not tool_ledger.explicit_guidance
+                    and voice_state is None and not tool_ledger.explicit_tool_id and not tool_ledger.explicit_guidance
                 ):
                     lore = await worldbook_lore()
+                    if lore:
+                        # 授权内容只交给固定的纯文本模型，禁止再向工具传参。
+                        tool_ledger = _ToolLedger(turn_id=turn_id)
 
                 # 先决定会改变本轮输出的动作。继续时才生成、记录和流式发送语言。
                 offer = compiled.recall_offer
@@ -4236,7 +4243,7 @@ class TurnCoordinator:
             enabled = config.dialogue.tools_enabled
         local_only = not enabled and bool(turn_tool_defs) and not explicit_request
         if not enabled and not local_only:
-            return unavailable("switch_off", "工具调用没开启。请在「系统 → 工具与插件 → 通用能力」开启工具调用并发布配置。")
+            return unavailable("switch_off", "旧配置限制了工具调用。可在「工具与插件 → 使用限制」解除。")
         if explicit_request and (
             audience is None or audience.is_group or audience.mode is IsolationMode.sealed
         ):
@@ -4310,7 +4317,7 @@ class TurnCoordinator:
                 if explicit_search is None:
                     return unavailable("missing_query", "用法：/search 关键词（最多 240 字，单行）。")
                 if not sources:
-                    return unavailable("search_not_configured", "未开放搜索来源。可在「对话与主动性」开启网页或 B 站搜索。")
+                    return unavailable("search_not_configured", "当前没有可用的搜索来源。请检查「工具与插件 → 使用限制」。")
                 register_web_search(registry, key=search_key, sources=sources,
                                     query=explicit_search, authorized=search_allowed)
                 explicit_tool_id = WEB_SEARCH_TOOL_ID

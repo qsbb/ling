@@ -39,6 +39,8 @@ from ling.capabilities.tools import (
     CLOCK_NOW_TOOL_ID,
     KNOWLEDGE_SEARCH_TOOL_ID,
     MEDIA_WATCH_VIDEO_TOOL_ID,
+    MEMORY_EXPERIENCE_TOOL_ID,
+    MEMORY_SHARED_ARRANGEMENT_TOOL_ID,
 )
 from ling.capabilities.web_search import WEB_SEARCH_TOOL_ID
 from ling.models.tool_wire import (
@@ -83,6 +85,8 @@ _TOOL_WIRE_NAMES = {
     KNOWLEDGE_SEARCH_TOOL_ID: "knowledge_search",
     MEDIA_WATCH_VIDEO_TOOL_ID: "media_watch_video",
     WEB_SEARCH_TOOL_ID: "web_search",
+    MEMORY_EXPERIENCE_TOOL_ID: "memory_experience",
+    MEMORY_SHARED_ARRANGEMENT_TOOL_ID: "memory_shared_arrangement",
 }
 _TOOL_IDS_BY_WIRE_NAME = {name: tool_id for tool_id, name in _TOOL_WIRE_NAMES.items()}
 

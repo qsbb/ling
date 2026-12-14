@@ -417,6 +417,8 @@ RECALL_TOOL_ID = "message.recall"
 CLOCK_NOW_TOOL_ID = "clock.now"
 KNOWLEDGE_SEARCH_TOOL_ID = "knowledge.search"
 MEMORY_CURRENT_FACT_TOOL_ID = "memory_current_fact"
+MEMORY_EXPERIENCE_TOOL_ID = "memory.experience"
+MEMORY_SHARED_ARRANGEMENT_TOOL_ID = "memory.shared_arrangement"
 MEMORY_SOURCE_TOOL_ID = "memory_source"
 MEDIA_WATCH_VIDEO_TOOL_ID = "media.watch_video"
 _KNOWLEDGE_RESULT_CHARS = 3000
@@ -631,7 +633,7 @@ def build_default_registry(
         if shared_arrangement_lookup is not None:
             registry.register(
                 ToolSpec(
-                    tool_id="memory.shared_arrangement",
+                    tool_id=MEMORY_SHARED_ARRANGEMENT_TOOL_ID,
                     version="1.0.0",
                     description="补查本群有来源的共同约定，可问原始安排、现在的安排或是否完成。",
                     risk=ToolRisk.read_only,
@@ -679,7 +681,7 @@ def build_default_registry(
         if experience_lookup is not None:
             registry.register(
                 ToolSpec(
-                    tool_id="memory.experience",
+                    tool_id=MEMORY_EXPERIENCE_TOOL_ID,
                     version="1.0.0",
                     description="按当前说话人、话题和日期补查原话，或按时间核对有来源的事实。",
                     risk=ToolRisk.read_only,
@@ -803,6 +805,8 @@ __all__ = [
     "CLOCK_NOW_TOOL_ID",
     "KNOWLEDGE_SEARCH_TOOL_ID",
     "MEMORY_CURRENT_FACT_TOOL_ID",
+    "MEMORY_EXPERIENCE_TOOL_ID",
+    "MEMORY_SHARED_ARRANGEMENT_TOOL_ID",
     "MEMORY_SOURCE_TOOL_ID",
     "MEDIA_WATCH_VIDEO_TOOL_ID",
     "RECALL_TOOL_ID",

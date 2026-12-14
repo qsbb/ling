@@ -332,8 +332,8 @@ class DialoguePolicy:
     关闭它会退回"私聊必回"的旧行为。沉默时消息仍然落库、仍然被她"看见"。
     """
 
-    group_mention_requires_reply: bool = True
-    """群里被 @ / 叫名字时是否必须回。默认必须。关掉之后 @ 只是强倾向。"""
+    group_mention_requires_reply: bool = False
+    """被 @ 或叫名字时优先交给模型判断，显式指定必回时才要求回复。"""
 
     group_attention_deferred: bool = True
     """群里的**普通**消息是否先不即时决策（等她自己"刷到"再看）。
@@ -382,10 +382,10 @@ class DialoguePolicy:
     关掉时它也不生效。
     """
 
-    tools_enabled: bool = False
-    browser_search_enabled: bool = False
-    bilibili_search_enabled: bool = False
-    """允许在同一轮回复中调用模型支持的只读工具，默认关闭。"""
+    tools_enabled: bool = True
+    browser_search_enabled: bool = True
+    bilibili_search_enabled: bool = True
+    """默认提供本轮可用的工具，保留旧配置中的显式限制。"""
 
     voice_willingness: VoiceWillingness = "natural"
     """她**愿不愿意开口说话**的倾向档位。设置页「⑤ 对话与主动性」。

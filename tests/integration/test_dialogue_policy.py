@@ -35,7 +35,7 @@ DEFAULTS = {
     "quiet_end_minute": 0,
     # 自主度：私聊可沉默（用户明确要求），群里被 @ 仍必须回
     "private_may_stay_silent": True,
-    "group_mention_requires_reply": True,
+    "group_mention_requires_reply": False,
     # 休息时可以先不进入决策（"没空回"）
     "rest_may_skip": True,
     "group_attention_deferred": True,
@@ -44,9 +44,9 @@ DEFAULTS = {
     "proactive_delivery_enabled": False,
     # 群聊「决定回了」默认只记录、不真的发出去（安全默认）
     "group_reply_delivery_enabled": False,
-    "tools_enabled": False,
-    "browser_search_enabled": False,
-    "bilibili_search_enabled": False,
+    "tools_enabled": True,
+    "browser_search_enabled": True,
+    "bilibili_search_enabled": True,
     # 说话倾向默认 natural（§17.4）：不配置时行为与"她现在这样"最接近，
     # 也不会把她突然变成"每句都发语音"。
     "voice_willingness": "natural",
@@ -106,7 +106,7 @@ async def test_dialogue_roundtrip(logged_in: TestEnv) -> None:
         "quiet_start_minute": 1320,
         "quiet_end_minute": 420,
         "private_may_stay_silent": True,
-        "group_mention_requires_reply": True,
+        "group_mention_requires_reply": False,
         "rest_may_skip": True,
         "group_attention_deferred": True,
         "inbound_merge_enabled": False,

@@ -38,7 +38,7 @@ class _NoopRouter:
         return self._declared
 
 
-def _config(*, kind: str = "openai_compatible", tools_enabled: bool = False) -> EffectiveConfig:
+def _config(*, kind: str = "openai_compatible", tools_enabled: bool = True) -> EffectiveConfig:
     """一份最小但**完整**的生效配置：一个供应商 + 一条 dialogue.fast 绑定。
 
     kind 默认 `openai_compatible`（本仓库唯一实现了工具编解码的适配器），
@@ -75,13 +75,9 @@ def _ledger(*, enabled: bool | None, registry: object, declared: bool = True, co
 # ------------------------------------------------------- 1. 默认（不配置）
 
 
-def test_default_config_is_switch_off() -> None:
-    """不配置 → ``switch_off``。
-
-    这是"默认关"的可执行形式。变异验证：把 `DialoguePolicy.tools_enabled`
-    的默认值改成 ``True``，这条会红（``reason`` 变成别的值）。
-    """
-    assert DialoguePolicy().tools_enabled is False
+def test_default_config_offers_tools_unless_explicitly_disabled() -> None:
+    assert DialoguePolicy().tools_enabled
+    assert _ledger(enabled=None, registry=build_default_registry()).enabled
 
     ledger = _ledger(enabled=False, registry=build_default_registry())
     assert ledger.availability.enabled is False
@@ -235,15 +231,40 @@ def test_tools_enabled_round_trips_through_settings_serde() -> None:
         assert _dialogue_policy(stored).tools_enabled is value
 
 
-def test_tools_enabled_defaults_to_false_when_absent_from_payload() -> None:
-    """payload 里**没有**这个键 → 默认 False（不是"上次的值"、不是 True）。
-
-    旧草稿（本字段落地之前存下来的）会落到这一条：升级之后行为必须不变。
-    """
+@pytest.mark.parametrize("key", ["tools_enabled", "browser_search_enabled", "bilibili_search_enabled"])
+def test_tool_defaults_inherit_unless_restricted(key: str) -> None:
     from ling.settings.service import _dialogue_policy
 
-    assert _dialogue_policy({}).tools_enabled is False
-    assert _dialogue_policy({"group_turn_budget": 5}).tools_enabled is False
+    assert getattr(_dialogue_policy({}), key) is True
+    assert getattr(_dialogue_policy({"group_turn_budget": 5}), key) is True
+    for value in (False, 0, None, "false"):
+        assert getattr(_dialogue_policy({key: value}), key) is False
+
+
+@pytest.mark.parametrize("mode", ["sealed", "per_window"])
+def test_memory_tool_names_and_audience(mode: str) -> None:
+    from dataclasses import replace
+
+    from ling.domains.audience import AudienceSnapshot
+    from ling.domains.awareness.service import IsolationMode
+    from ling.models.native_tools import internal_tool_name, wire_tool_name
+
+    config = _config()
+    config = replace(config, memory=replace(config.memory, shared_events="enabled"))
+    coordinator = TurnCoordinator(
+        router=_NoopRouter(declared=True), actor_id="actor_ling", persona_id="persona_ling",
+        cancels=object(),
+    )
+    audience = AudienceSnapshot("s", "g", "group_scope", IsolationMode(mode), 1, False,
+                                whole_group_source_ids=frozenset({"g"}))
+    ledger = coordinator._tool_ledger_for_turn(
+        config=config, profile=WIRED_PROFILE, audience=audience, user_text="我之前说的原话是什么？"
+    )
+    names = {tool.name for tool in ledger.availability.tools}
+    for name in ("memory.experience", "memory.shared_arrangement"):
+        assert (name in names) == (mode == "per_window")
+        assert wire_tool_name(name) == name.replace(".", "_")
+        assert internal_tool_name(wire_tool_name(name)) == name
 
 
 # ------------------------------------------ 7. 按轮读取已发布配置

@@ -21,7 +21,7 @@ Web 路径想调模型但它读 `app.state.config_service`（**该属性不存�
 | 情形 | 默认 | 打开后 |
 | --- | --- | --- |
 | 私聊 | 必回（基线 `reply`） | `private_may_stay_silent=True` 时可选择不回 |
-| 群聊被 @ | 必回（基线 `reply`） | `group_mention_requires_reply=False` 时可选 |
+| 群聊被 @ | 可选（基线 `reply`） | `group_mention_requires_reply=True` 时必回 |
 | 群聊其他 | 弹性区间（早已设计但从未生效） | 同左 |
 
 **绝对不交给模型的**：防刷屏上限。那是 L0 硬约束——再像人也不能刷屏。
@@ -204,7 +204,7 @@ class TurnChoice:
 @dataclass
 class _PolicyView:
     private_may_stay_silent: bool = False
-    group_mention_requires_reply: bool = True
+    group_mention_requires_reply: bool = False
     # 在歇着时可以不进入决策（"没空回"）。用户要求"忙/休息时没空回消息"。
     # 做成开关是因为个人口味不同：有人希望她休息也回。
     rest_may_skip: bool = True

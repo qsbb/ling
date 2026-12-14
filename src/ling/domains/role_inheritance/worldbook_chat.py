@@ -76,7 +76,7 @@ class WorldbookUnavailable(ValueError):
 
 
 def model_pin(router: ModelRouter, config: EffectiveConfig) -> Pin:
-    if config.dialogue.tools_enabled or config.dialogue.voice.kind is not None:
+    if config.dialogue.voice.kind is not None:
         raise WorldbookUnavailable("text_only")
     try:
         target, _ = router.resolve(config, PROFILE)

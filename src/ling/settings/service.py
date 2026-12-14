@@ -1555,7 +1555,7 @@ _DIALOGUE_BOUNDS: dict[str, tuple[float, float]] = {
     "proactive_delivery_enabled": (0, 1),
     # 群聊「决定回了」是否真的发出去。同样是 0/1 的布尔。
     "group_reply_delivery_enabled": (0, 1),
-    # 同轮原生工具调用的总开关（默认关，见 DialoguePolicy 的 docstring）。
+    # 兼容历史工具限制。缺字段沿用对话策略默认值。
     "tools_enabled": (0, 1),
     "browser_search_enabled": (0, 1),
     "bilibili_search_enabled": (0, 1),
@@ -1977,18 +1977,9 @@ def _dialogue_policy(raw: object) -> DialoguePolicy:
                 )
             )
         ),
-        browser_search_enabled=data.get("browser_search_enabled") == 1,
-        bilibili_search_enabled=data.get("bilibili_search_enabled") == 1,
-        tools_enabled=bool(
-            int(
-                _clamp_in(
-                    _DIALOGUE_BOUNDS,
-                    "tools_enabled",
-                    data.get("tools_enabled"),
-                    int(d.tools_enabled),
-                )
-            )
-        ),
+        browser_search_enabled=data.get("browser_search_enabled", d.browser_search_enabled) == 1,
+        bilibili_search_enabled=data.get("bilibili_search_enabled", d.bilibili_search_enabled) == 1,
+        tools_enabled=data.get("tools_enabled", d.tools_enabled) == 1,
         voice_willingness=_voice_willingness(data.get("voice_willingness"), d.voice_willingness),
         voice=_voice_setting(data.get("voice")),
     )
