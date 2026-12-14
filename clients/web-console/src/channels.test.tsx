@@ -17,6 +17,7 @@ function mount(area: ChannelArea = 'connections', old = false, mismatch = false)
   let stage = 'paused';
   let revision = 2;
   let ambiguous = false;
+  let failRead = false;
   const reply = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status });
   const get = vi.fn(async (url: string, init: RequestInit) => {
     if (init.method === 'PUT') {
@@ -40,6 +41,7 @@ function mount(area: ChannelArea = 'connections', old = false, mismatch = false)
         instance_id, scope, enabled:true, display_name:instance_id === 'default' ? '主号' : '小号', deletable:instance_id !== 'default',
       }))});
     }
+    if (url === recovery && failRead && revision > 2) return reply({ error:{code:'unavailable'} },503);
     if (url === recovery) return reply({epoch:9, enabled:!['paused','syncing'].includes(stage), mode:['paused','syncing'].includes(stage)?'paused_bound':'receive_only',
       intake:old ? undefined : { revision, state: stage, can_change:stage!=='syncing', api_applied:true,
         worker_applied:stage!=='syncing', requested:stage!=='paused', live:false, issue:null, managed:true,
@@ -50,7 +52,7 @@ function mount(area: ChannelArea = 'connections', old = false, mismatch = false)
   });
   vi.stubGlobal('fetch',get);
   render(<ConnectorsPage area={area} onBack={() => undefined} embedded/>);
-  return {records, get, setStage:(next:string) => {stage=next;}, loseResponse:() => {ambiguous = true;}};
+  return {records, get, blockReads:(block:boolean) => {failRead=block;}, setStage:(next:string) => {stage=next;}, loseResponse:() => {ambiguous = true;}};
 }
 
 it('一行一个账号，暂停只显示在主号。编辑连接时不出现其他分区的开关', async () => {
@@ -133,4 +135,34 @@ it('账号详情和列表按同一份进度显示，后台未同步时不写成�
   await screen.findByText('群消息接收');
   expect(screen.getByText('等待接收服务同步')).toBeTruthy();
   expect(screen.queryByText('已暂停')).toBeNull();
+});
+
+it('已绑定的旧服务即使开启接收也只能诊断，不能重新绑定', async () => {
+  const env = mount('connections', true);
+  env.setStage('received');
+  fireEvent.click(await screen.findByText('主号'));
+  fireEvent.click(await screen.findByText('群消息接收'));
+  expect(await screen.findByText('当前服务未提供网页接收设置。')).toBeTruthy();
+  expect(screen.queryByRole('button',{name:'核对接收账号'})).toBeNull();
+  expect(env.records).toHaveLength(0);
+});
+
+it('暂停已提交但回读失败时清除旧成功状态，直到手动核实才能继续', async () => {
+  const env = mount();
+  env.setStage('received');
+  fireEvent.click(await screen.findByText('主号'));
+  fireEvent.click(await screen.findByText('群消息接收'));
+  await screen.findByText('已收到新群消息');
+  env.blockReads(true);
+  fireEvent.click(screen.getByText('暂停接收'));
+  fireEvent.click(screen.getByText('确认暂停接收'));
+  await screen.findByRole('alert');
+  expect(screen.queryByText('已收到新群消息')).toBeNull();
+  expect(screen.queryByText('暂停接收')).toBeNull();
+  expect(screen.getByText(/提交结果未确认/)).toBeTruthy();
+  env.blockReads(false);
+  env.setStage('paused');
+  fireEvent.click(screen.getByLabelText('重新检查'));
+  expect(await screen.findByText('恢复接收')).toBeTruthy();
+  expect(env.records).toHaveLength(1);
 });

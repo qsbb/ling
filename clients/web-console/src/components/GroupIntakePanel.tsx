@@ -130,14 +130,17 @@ export function GroupIntakePanel({ instance, back }: { instance: string; back: (
   const rejection = evidence?.last_recovery_reason;
   const waiting = stage && ['reconnect', 'syncing', 'unverified', 'waiting'].includes(stage);
   useEffect(() => {
-    if (busy || pending || !intake || (!waiting && !intake.issue && intake.can_change && !intake.managed)) return;
+    if (busy || pending || uncertain || error || !intake || (!waiting && !intake.issue && intake.can_change && !intake.managed)) return;
     const timer = setInterval(() => {
       if (!document.hidden) void refresh();
     }, waiting || !intake?.can_change ? 3000 : 12000);
     return () => clearInterval(timer);
-  }, [busy, pending, waiting, intake?.can_change, intake?.issue, intake?.managed, refresh]);
+  }, [busy, pending, waiting, uncertain, error, intake?.can_change, intake?.issue, intake?.managed, refresh]);
+  const canBind = state?.enabled && !paused && (intake
+    ? intake.can_change && !intake.verified
+    : state.epoch === 0 && state.intake === null);
   async function change(action: Action) {
-    if (submitted.current || busy || !state || error || (action !== 'bind' && !intake?.can_change)) return;
+    if (submitted.current || busy || !state || error || uncertain || (action === 'bind' ? !canBind : !intake?.can_change)) return;
     submitted.current = true;
     setBusy(true); inform(''); confirm(null);
     try {
@@ -154,19 +157,31 @@ export function GroupIntakePanel({ instance, back }: { instance: string; back: (
           ? '设置已变化，已重新读取当前状态。' : explainError(e).reason);
     } finally { submitted.current = false; setBusy(false); }
   }
-  const canAct = !busy && !error && !uncertain;
+  const checkAgain = async () => {
+    confirm(null);
+    if (await refresh()) { setUncertain(false); inform(''); }
+  };
+  if (uncertain || error) return <div className="ch-panel ch-intake">
+    <div className="ch-head" role="alert"><span className="ch-icon is-warn"><AlertIcon/></span>
+      <div><h3>{uncertain ? '提交结果未确认' : '无法核对群消息状态'}</h3>
+        {error && <p>{error}</p>}
+        {uncertain && <p>先重新检查，避免重复操作。</p>}
+      </div>
+      <button type="button" aria-label="重新检查" className="ch-plain" onClick={() => void checkAgain()}>重新检查</button>
+    </div>
+  </div>;
+  const canAct = !busy;
   const done = stage === 'received' || stage === 'archived';
   return <div className="ch-panel ch-intake">
     <div className="ch-head" aria-live="polite"><span className={`ch-icon ${done ? 'is-green' : 'is-warn'}`}>{done ? <CheckIcon/> : <AlertIcon/>}</span>
       <div><h3>{stage ? groupStage[stage] : state ? state.epoch ? '检查群消息接收' : '核对群消息接收账号' : '正在读取群消息状态'}</h3>
         {paused && <p>这个账号已绑定。接收暂停期间，群消息和群撤回不会入档，私聊保持原样。</p>}
         {intake && <Progress value={intake}/>}
-        {state && !intake && <p>{state.epoch ? '当前服务未提供网页接收设置。' : '绑定前请确认当前账号正确。'}</p>}
+        {state && !intake && <p>{canBind ? '绑定前请确认当前账号正确。' : '当前服务未提供网页接收设置。'}</p>}
       </div>
       <button type="button" className="ch-icon-button" aria-label="重新检查" title="重新检查" disabled={busy}
-        onClick={async () => {confirm(null); if (await refresh()) { setUncertain(false); inform(''); }}}><RefreshIcon size={16}/></button>
+        onClick={() => void checkAgain()}><RefreshIcon size={16}/></button>
     </div>
-    {error && <p role="alert">状态读取失败，{error}</p>}
     {note && <p role="status">{note}</p>}
     {paused && <div className="ch-part"><strong>恢复后会发生什么</strong>
       <p>{consequence.resume}{intake?.live ? '沿用已有群访问和发言规则。' : '先仅归档，不启用模型读取和发言。'}</p>
@@ -192,7 +207,7 @@ export function GroupIntakePanel({ instance, back }: { instance: string; back: (
         {intake.live ? <button className="ch-text" disabled={!canAct} onClick={() => confirm('archive')}>改为仅归档</button>
           : intake.verified && <button className="ch-button" disabled={!canAct} onClick={() => confirm('participate')}>允许参与群聊</button>}
       </>}
-      {state.enabled && !paused && (!intake || (intake.can_change && !intake.verified)) && <button className="ch-plain" disabled={!canAct}
+      {canBind && <button className="ch-plain" disabled={!canAct}
         onClick={() => confirm('bind')}>核对接收账号</button>}
       {busy && <span role="status">正在确认设置…</span>}
     </div>}
