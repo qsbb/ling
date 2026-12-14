@@ -8,7 +8,7 @@
  * 2. **假装能力存在**。没有分页、没有单条详情端点、没有后端 kind/时间筛选，
  *    所以测试同时断言界面**没有**「下一页」，且截断说明必须出现「没有分页」。
  *
- * 没有 DOM 测试库（仓库的取舍与 `dashboard.test.ts` / `about.test.ts` 一致）：
+ * 组件卸载与轮询清理见 `memory-first-load.test.tsx`。
  * 用 `react-dom/server` 渲染受控组件做结构断言；交互（撤回、include=all、
  * forget 确认、375px）交给 `tests/e2e/memory_browser.mjs` 的真 Chromium。
  * 确认流程本身的状态迁移用纯 reducer 单测覆盖。
@@ -1515,61 +1515,6 @@ describe('删除进度：轮询 purge/status，有上限、可卸载', () => {
     expect(updates.length).toBe(before);
     expect(vi.getTimerCount()).toBe(0);
     vi.useRealTimers();
-  });
-
-  /**
-   * 组件级验证：仓库没有 jsdom（见 `dashboard.test.ts` 的取舍），所以这里
-   * 只有在真有 DOM 时才挂载；没有就直接跳过并说明原因，不假装测过。
-   */
-  const hasDom = typeof document !== 'undefined';
-  it.skipIf(!hasDom)('组件卸载后，容器的轮询 effect 被清掉', async () => {
-    vi.useFakeTimers();
-    vi.resetModules();
-    const React = await import('react');
-    const { createRoot } = await import('react-dom/client');
-    const actual = await vi.importActual<typeof import('./api')>('./api');
-    const purgeStatus = vi.fn(async () => ({ items: [purgeItem({ state: 'running' })] }));
-    vi.doMock('./api', () => ({
-      ...actual,
-      api: {
-        ...actual.api,
-        forgetAllMemories: async () => ACCEPTED,
-        purgeStatus,
-        listMemories: async () => listResponse([]),
-        listCoreMemory: async () => coreResponse([]),
-      },
-    }));
-    try {
-      const { MemoryContent } = await import('./components/MemoryPage');
-      const container = document.createElement('div');
-      const root = createRoot(container);
-      await React.act(async () => {
-        root.render(React.createElement(MemoryContent));
-      });
-      await React.act(async () => {
-        container.querySelector<HTMLButtonElement>('[data-testid="mem-danger"] button.mem-danger__start')?.click();
-      });
-      await React.act(async () => {
-        container.querySelector<HTMLInputElement>('[data-testid="mem-danger"] input[type="checkbox"]')?.click();
-      });
-      await React.act(async () => {
-        container.querySelector<HTMLButtonElement>('[data-testid="mem-danger"] .mem-danger__confirm-button')?.click();
-      });
-      await React.act(async () => {
-        await vi.advanceTimersByTimeAsync(PURGE_POLL_INTERVAL_MS * 3);
-      });
-      const before = purgeStatus.mock.calls.length;
-      await React.act(async () => {
-        root.unmount();
-      });
-      await vi.advanceTimersByTimeAsync(PURGE_POLL_INTERVAL_MS * PURGE_POLL_MAX_ATTEMPTS * 2);
-      expect(purgeStatus.mock.calls.length).toBe(before);
-      expect(vi.getTimerCount()).toBe(0);
-    } finally {
-      vi.doUnmock('./api');
-      vi.resetModules();
-      vi.useRealTimers();
-    }
   });
 });
 

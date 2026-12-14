@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, expect, it, vi } from 'vitest';
 import { api } from './api';
 import { MemoryContent, MemoryPage } from './components/MemoryPage';
+import { PURGE_POLL_INTERVAL_MS, PURGE_POLL_MAX_ATTEMPTS } from './memory/forgetMachine';
 import type { MemoryListResponse } from './types';
 
 afterEach(() => {
@@ -91,4 +92,34 @@ it('普通切换保留筛选，星图搜全部重置来源、会话和本地时�
   expect(list).toHaveBeenCalledOnce();
   expect((await screen.findAllByText('朋友推荐桂花茶')).length).toBeGreaterThan(0);
   expect((screen.getByLabelText(/^记下时间/) as HTMLSelectElement).value).toBe('all');
+});
+
+it('组件卸载后停止已启动的删除进度轮询', async () => {
+  vi.useFakeTimers();
+  try {
+    vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
+    vi.spyOn(api, 'listMemories').mockResolvedValue(response);
+    vi.spyOn(api, 'forgetAllMemories').mockResolvedValue({
+      tombstone_id: 'purge_1', generation: 2, events_cancelled: 3, state: 'pending',
+    });
+    const poll = vi.spyOn(api, 'purgeStatus').mockResolvedValue({ items: [{
+      tombstone_id: 'purge_1', state: 'running', requested_at: '2026-11-09T05:00:00+00:00',
+      completed_at: null, memories_deleted: 0, episodes_deleted: 0, core_deleted: 0,
+      awareness_deleted: 0, embeddings_deleted: 0, entities_deleted: 0, retrieval_logs_deleted: 0,
+      events_cancelled: 3, events_scrubbed: 0, error_code: null,
+    }] });
+    const { unmount } = render(<MemoryContent tab="privacy" />);
+    fireEvent.click(screen.getByRole('button', { name: '遗忘全部记忆…' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: /我明白/ }));
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '确认遗忘全部' })); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(PURGE_POLL_INTERVAL_MS * 3); });
+    const before = poll.mock.calls.length;
+    expect(before).toBeGreaterThan(0);
+    unmount();
+    await vi.advanceTimersByTimeAsync(PURGE_POLL_INTERVAL_MS * PURGE_POLL_MAX_ATTEMPTS * 2);
+    expect(poll).toHaveBeenCalledTimes(before);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
 });
