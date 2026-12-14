@@ -256,3 +256,35 @@ it('排查指定连接时拒绝缺少账号标记的结果，即使编号一致�
   await screen.findByText(/服务未确认这条连接/);
   expect(screen.queryByTestId('inbound-trace-row')).toBeNull();
 });
+
+it('从消息查看当时的首选、备用原因和失败回执，未记录的结果保持未知', async () => {
+  const first = { provider_id: 'demo', model_id: 'primary' };
+  const fallback = { provider_id: 'other', model_id: 'backup' };
+  const base = {
+    id: 'sample', purpose: 'combined', reference: 'turn_example', endpoint: 'message:web', revision: 8,
+    primary: first, profile: 'dialogue.fast', source: 'scene', result: 'returned', created_at: at,
+    attempts: [
+      { ...first, fallback: false, called: false, result: 'quota_exhausted' },
+      { ...fallback, fallback: true, called: true, result: 'returned' },
+    ], delivery: 'failed',
+  };
+  const { fetch } = mount('messages', '/logs?view=messages&models=1&entry=example', () => json({ items: [
+    base, { ...base, id: 'older', purpose: 'live', delivery: null, attempts: [], result: 'unavailable' },
+  ] }));
+  expect(await screen.findByText('首选额度已用完，尝试备用模型。')).toBeTruthy();
+  expect(fetch.mock.calls[0]?.[0]).toBe('/v1/logs/model-calls?entry_id=example');
+  expect(screen.getByText('未请求 · 额度已用完')).toBeTruthy();
+  expect(screen.getByText('backup · other')).toBeTruthy();
+  expect(screen.getByText('执行失败')).toBeTruthy();
+  fireEvent.click(screen.getByText('直播发言'));
+  expect(screen.getByText('未知')).toBeTruthy();
+  fireEvent.click(screen.getByText('尝试备用'));
+  expect(screen.queryByText('直播发言')).toBeNull();
+  expect(screen.getByText('执行失败')).toBeTruthy();
+});
+
+it('历史缺少调用证据时不读取当前设置补推断', async () => {
+  const { fetch } = mount('messages', '/logs?view=messages&models=1&reference=old&attempt=2', () => json({ items: [] }));
+  expect(await screen.findByText(/历史型号和结果未知/)).toBeTruthy();
+  expect(fetch.mock.calls.map(([url]) => url)).toEqual(['/v1/logs/model-calls?reference=old&attempt=2']);
+});

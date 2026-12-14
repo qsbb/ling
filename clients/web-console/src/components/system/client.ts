@@ -2,6 +2,14 @@ import { request } from '../../api';
 import type { InboundTraceEntry, InboundTraceResponse, LogEntry } from '../../types';
 
 export type Trace = InboundTraceEntry & { previous_id?: string | null; next_id?: string | null };
+interface RecordedModel { model_id: string; provider_id: string }
+export interface RecordedCall {
+  id: string; created_at: string; reference: string; attempt: number | null;
+  purpose: string; profile: string; revision: number; endpoint: string | null;
+  source: string | null; resolution: string; follows: string | null; primary: RecordedModel | null;
+  attempts: (RecordedModel & { called: boolean; fallback: boolean; result: string })[];
+  policy: string | null; result: string; delivery: string | null;
+}
 export interface Timing {
   turn_id: string;
   created_at: string;
@@ -68,6 +76,8 @@ function write<T>(path: string, payload: object) {
 }
 
 export const system = {
+  modelCalls: (signal: AbortSignal, params: Record<string, string>) =>
+    read<{ items: RecordedCall[] }>('logs/model-calls', signal, params),
   traces: (signal: AbortSignal, entry_id = '', message_id = '', onebot = '') =>
     read<Omit<InboundTraceResponse, 'items'> & {
       items: Trace[]; onebot?: string; intake?: import('../../types').GroupIntake | null;

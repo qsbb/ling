@@ -1,5 +1,6 @@
 import { useCallback, useState } from 'react';
 import { formatLogTime } from '../../logs/model';
+import { callsPath } from './ModelCalls';
 import { system, type Timing } from './client';
 import { channelText, dateText, eventsPath, Filters, Header, Link, Notice, performancePath, shortId, Split, useRead } from './common';
 
@@ -55,6 +56,8 @@ function Breakdown({ sample }: { sample: Timing }) {
       <dt>召回状态</dt><dd>{sample.recall_status || '未记录'}</dd>
       <dt>投递状态</dt><dd>{sample.delivery_status || '未记录'}</dd>
     </dl>
+    <Link to={callsPath + '&reference=' + encodeURIComponent(sample.turn_id) +
+      (sample.attempt == null ? '' : '&attempt=' + sample.attempt)}>查看本次模型调用 →</Link>
     <Link to={eventsPath + '&turn_id=' + encodeURIComponent(sample.turn_id)}>关联日志 →</Link>
   </>;
 }

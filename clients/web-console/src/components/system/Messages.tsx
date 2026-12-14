@@ -2,6 +2,7 @@ import { useCallback, useState } from 'react';
 import { formatLogTime } from '../../logs/model';
 import { statuses, TraceRow } from '../InboundMessageStatus';
 import { connectionReason, groupStage } from '../GroupIntakePanel';
+import { callsPath } from './ModelCalls';
 import { system, type Trace } from './client';
 import { channelText, eventsPath, Filters, Header, Link, messagesPath, Notice, performancePath, shortId, Split, useRead } from './common';
 
@@ -101,6 +102,7 @@ function MessageDetail({ entry, limit, siblings, path }: { entry: Trace; limit: 
     <p>{advice[current.status]}</p>
     {ms !== null && <p>已记录阶段跨度 <strong>{ms.toLocaleString()} ms</strong></p>}
     <ol className="logs__trace-list"><TraceRow key={entry.id} entry={entry} expanded /></ol>
+    <Link to={callsPath + '&entry=' + encodeURIComponent(entry.id)}>查看本条模型调用 →</Link>
     {entry.tools && <ToolDetail tools={entry.tools} />}
     {history.length >= limit && <small>仅保留最近 {limit} 个先前阶段。</small>}
     {!current.settings?.length && !history.some((phase) => phase.settings?.length) && <small>生效设置 · 当时未记录</small>}
@@ -152,6 +154,7 @@ export function Messages({ entry, messageId = '', onebot = '' }: { entry: string
   const selected = visible.find((item) => item.id === picked) ?? visible[0];
   return <>
     <Header title="消息排查" source={paused ? undefined : source}>
+      {!onebot && <Link to={callsPath + (messageId ? '&message_id=' + encodeURIComponent(messageId) : '')}>模型调用 →</Link>}
       {focused ? <Link to={path}>{onebot ? '返回该账号的消息' : '返回近期消息'}</Link>
         : onebot && <Link to={messagesPath}>查看全部账号</Link>}
       <button className="ghost-button" onClick={() => pause(!paused)}>{paused ? '继续更新' : '暂停更新'}</button>
