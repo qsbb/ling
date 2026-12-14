@@ -3237,6 +3237,24 @@ async def _reply_in_group_window(  # noqa: ANN001
         settings=settings,
     )
 
+    # Only the ordinary reply may use the current group's verified history.
+    # A focused message or a browse-only turn has a narrower audience.
+    reply_connector = await _connector_for_window(window) if allow_delivery and not is_focused else None
+    group_history = None
+    if (
+        reply_connector is not None and getattr(result, "decision", None) in {"replied", "speak_selected"}
+        and (not window.trusted_instance_key
+             or getattr(reply_connector, "_ling_instance_key", None) == window.trusted_instance_key)
+        and (not window.platform_account_ref
+             or getattr(reply_connector, "configured_account_id", None) == window.platform_account_ref)
+    ):
+        from ling.kernel.group_history import verified_history
+
+        group_history = await verified_history(
+            session, window=window, window_ref=window.platform_reference,
+            connector=reply_connector, policy=effective.memory,
+        )
+
     conversation = ConversationService(session, actor_id=settings.actor_id)
     turn = await conversation.create_turn(
         window.id,
@@ -3280,7 +3298,8 @@ async def _reply_in_group_window(  # noqa: ANN001
         # 这里把批次文本作为"她正在回什么"的输入。
         user_text=result.batch_text,
         focus_only=is_focused,
-        recall_connector=await _connector_for_window(window) if allow_delivery and not is_focused else None,
+        recall_connector=reply_connector,
+        group_history=group_history,
         current_message_platform_id=focus_platform_id,
         **({"qq_browse": qq_browse} if qq_browse is not None else {}),
         **({"jargon_audience": result.jargon_audience} if getattr(result, "jargon_audience", None) else {}),
