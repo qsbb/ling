@@ -888,6 +888,8 @@ export function ChatPage({
                     ? (id) => api.pinMemoryMessage(session.session_id, id)
                     : undefined
                 }
+                onInspectMessage={operator && platform && session && !session.receive_only
+                  ? id => navigate('/logs?view=messages&message_id=' + encodeURIComponent(id)) : undefined}
                 onShareMessage={user.role === 'owner' && session && !session.archived && !session.receive_only ? setShareMessage : undefined}
                 onReplyMessage={
                   session && !session.archived && !session.receive_only

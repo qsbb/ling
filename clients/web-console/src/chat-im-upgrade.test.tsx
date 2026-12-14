@@ -310,6 +310,7 @@ describe('MessageList 与 QuoteBlock IM 升级', () => {
     const onJumpToMessage = vi.fn();
     const onReplyMessage = vi.fn();
     const onPinMessage = vi.fn(async () => ({ memory_id: 'mem-1', pinned: true }));
+    const onInspectMessage = vi.fn();
     const onOpenPrompt = vi.fn();
     const onEnterSelectionMode = vi.fn();
     const onToggleSelectMessage = vi.fn();
@@ -361,6 +362,7 @@ describe('MessageList 与 QuoteBlock IM 升级', () => {
         onOpenSettings={() => undefined}
         variant="web"
         promptEnabled={true}
+        onInspectMessage={onInspectMessage}
         onOpenPrompt={onOpenPrompt}
         onPinMessage={onPinMessage}
         onJumpToMessage={onJumpToMessage}
@@ -391,6 +393,9 @@ describe('MessageList 与 QuoteBlock IM 升级', () => {
 
     // 右键 actor 消息：出现引用回复、记住这条、查看这次视野、多选
     const actorBubble = (m3Node as HTMLElement).querySelector('.message__bubble') ?? (m3Node as HTMLElement);
+    fireEvent.contextMenu(actorBubble, { clientX: 200, clientY: 200 });
+    fireEvent.click(screen.getByRole('menuitem', { name: '排查这条消息' }));
+    expect(onInspectMessage).toHaveBeenCalledWith('m3');
     fireEvent.contextMenu(actorBubble, { clientX: 200, clientY: 200 });
     const actorMenu = screen.getByRole('menu');
     expect(within(actorMenu).getByRole('menuitem', { name: /查看.*视野|看到了什么/ })).toBeTruthy();

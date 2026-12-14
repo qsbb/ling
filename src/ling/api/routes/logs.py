@@ -133,6 +133,7 @@ async def list_logs(
 async def list_inbound_status(
     auth: CurrentAuth, session: DbSession, limit: Annotated[int, Query(ge=1, le=200)] = 50,
     entry_id: Annotated[str | None, Query(pattern=r"^in_[a-f0-9]{40}$", max_length=43)] = None,
+    message_id: Annotated[str | None, Query(pattern=r"^msg_[a-f0-9]{24}$", max_length=28)] = None,
 ) -> dict[str, Any]:
     """Latest per-source facts across API/worker processes; no transcript or legacy guessing."""
     from ling.inbound_diagnostics import recent_inbound
@@ -140,7 +141,7 @@ async def list_inbound_status(
     if auth.user.role not in LOG_VIEWER_ROLES:
         raise LingError(ErrorCode.forbidden, "只有所有者或管理员可以查看消息处理状态",
                         status_code=403, detail="not_log_viewer")
-    return await recent_inbound(session, limit, entry_id=entry_id)
+    return await recent_inbound(session, limit, entry_id=entry_id, message_id=message_id)
 
 
 # 允许的级别列表作为模块常量导出：前端下拉框的取值应与后端**同一份**来源，

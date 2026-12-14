@@ -1851,6 +1851,7 @@ class TurnCoordinator:
                         config=config,
                         profile=profile,
                         attempt=attempt,
+                        tools_gate=(tool_ledger.availability.reason if tool_ledger.availability else ""),
                     )
 
                 if lore:
@@ -2267,7 +2268,8 @@ class TurnCoordinator:
                                 "gate": tool_ledger.availability.reason if tool_ledger.availability else "unavailable",
                                 "eligible": [t.name for t in tool_ledger.availability.tools] if tool_ledger.availability else [],
                                 "requests": wire_rows,
-                                "executed": [dict(tool_id=e["tool_id"], outcome=e["outcome"]) for e in tool_ledger.executed],
+                                "executed": [{k: v for k, v in e.items() if k != "provider_call_id"}
+                                             for e in tool_ledger.executed],
                                 "rejected": [dict(tool_id=(e.get("tool_id","") if e.get("tool_id") in {d.name for d in (tool_ledger.availability.tools if tool_ledger.availability else ())} else "unoffered"), code=e.get("code","")) for e in tool_ledger.rejected],
                             },
                         )
@@ -2774,6 +2776,7 @@ class TurnCoordinator:
         profile: str,
         attempt: int,
         direct_recall: dict[str, object] | None = None,
+        tools_gate: str = "",
     ) -> None:
         """存一份"这次回复看到的上下文"（best-effort，**绝不阻塞出话**）。
 
@@ -2828,6 +2831,11 @@ class TurnCoordinator:
                 context = {**direct_recall, "experience_direct_reply": True}
             model = None if direct_recall is not None else _snapshot_model_info(config, profile)
             payload, truncated = build_prompt_snapshot_payload(annotated, model=model, attempt=attempt, context=context)
+            # A closed gate creates no provider tool rounds. Keep its reason in the same write.
+            if tools_gate:
+                disabled = {"gate": tools_gate, "eligible": [], "executed": [], "rejected": [], "requests": []}
+                if _snapshot_size({**payload, "tool_evidence": disabled}) <= PROMPT_SNAPSHOT_MAX_BYTES:
+                    payload["tool_evidence"] = disabled
             if model_system:
                 payload["token_total"] = sum(estimate_tokens(m.content) for m in messages)
                 blocks = [_snapshot_entry(m, index) for index, m in enumerate(model_system)]
@@ -4885,6 +4893,7 @@ class TurnCoordinator:
                 provider_call_id=provider_call_id,
                 tool_id=call.name,
                 outcome=_result_state(spec, result),
+                metadata=_tool_metadata(call.name, args, spec, result),
             )
             results.append(
                 _tool_result_message(
@@ -5046,6 +5055,34 @@ def _tool_result_message(*, provider_call_id: str, content: str) -> ChatMessageI
     return ChatMessageIn(
         role="tool", content=content, provider_call_id=provider_call_id
     )
+
+
+def _tool_metadata(name: str, args: dict, spec: ToolSpec, result: ToolResult) -> dict[str, str]:
+    """Keep source and receipt states only. Never store the query, URL or native ID."""
+    if name not in {WEB_SEARCH_TOOL_ID, "qq_send_msg"}:
+        return {}
+    try:
+        raw = json.loads(result.output)
+    except (ValueError, TypeError):
+        raw = None
+    data = raw if isinstance(raw, dict) else {}
+    if name == WEB_SEARCH_TOOL_ID:
+        selected = data.get("source", args.get("source"))
+        if selected is None and "open_result" not in args:
+            options = spec.input_schema.get("properties", {}).get("source", {}).get("enum", [])
+            selected = options[0] if options else None
+        info = {"source": str(selected)} if selected in ("brave", "browser", "bilibili") else {}
+        if data.get("results") == []:
+            info["search_state"] = "empty"
+        elif "open_result" in args:
+            info["search_state"] = "unreadable" if data.get("page_error") else "open"
+        elif selected == "bilibili" and result.detail and "B 站当前限流" in result.detail:
+            info["search_state"] = "limited"
+        return info
+    if spec.action_receipt and isinstance(data.get("recall"), dict) and isinstance(data.get("send"), dict):
+        return {k: data[k]["status"] for k in ("send", "recall")
+                if data[k].get("status") in ("succeeded", "failed", "unknown", "denied", "submitted", "observed")}
+    return {}
 
 
 def _result_state(spec: ToolSpec, result: ToolResult) -> str:
@@ -5391,12 +5428,14 @@ class _ToolLedger:
     def enabled(self) -> bool:
         return bool(self.availability and self.availability.enabled)
 
-    def note(self, *, provider_call_id: str, tool_id: str, outcome: str) -> None:
+    def note(self, *, provider_call_id: str, tool_id: str, outcome: str,
+             metadata: dict[str, str] | None = None) -> None:
         self.executed.append(
             {
                 "provider_call_id": provider_call_id,
                 "tool_id": tool_id,
                 "outcome": outcome,
+                **(metadata or {}),
             }
         )
 

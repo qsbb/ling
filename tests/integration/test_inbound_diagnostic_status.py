@@ -10,7 +10,7 @@ from sqlalchemy import select
 from ling import inbound_diagnostics as diag
 from ling.domains.identity.service import IdentityService
 from ling.infra.db import session_scope
-from ling.infra.models import AttentionTicketRow, utcnow
+from ling.infra.models import AttentionTicketRow, InboundDiagnostic, Message, PromptSnapshot, utcnow
 from ling.kernel.attention_tickets_runtime import process_due_tickets
 from tests.integration.conftest import TestEnv
 from tests.integration.test_attention_tickets import _say, _sends, _set_scene, _setup
@@ -58,6 +58,41 @@ async def test_sleep_burst_and_resumption_share_receipt(logged_in: TestEnv) -> N
     assert len({r["current"]["turn_id"] for r in final}) == 1
     assert all(any(p["status"] == "waiting" for p in r["history"]) for r in final)
     assert "合成保密正文" not in str(final)
+    turn = final[0]["current"]["turn_id"]
+    async with session_scope() as session:
+        incoming = await session.scalar(select(InboundDiagnostic.message_id).where(
+            InboundDiagnostic.id == final[0]["id"]))
+        reply = await session.scalar(select(Message.id).where(Message.turn_id == turn, Message.role == "actor"))
+        snapshot = await session.scalar(select(PromptSnapshot).where(PromptSnapshot.turn_id == turn))
+        assert incoming and reply and snapshot
+        snapshot.payload = {**snapshot.payload, "tool_evidence": {
+            "eligible": ["web.search", "private-sentinel"],
+            "requests": [{"query": "private-sentinel"}],
+            "executed": [
+                {"tool_id": "web.search", "source": "browser", "outcome": "failed", "args": "private-sentinel"},
+                {"tool_id": "web.search", "source": "bilibili", "outcome": "succeeded"},
+                {"tool_id": "private-sentinel", "outcome": "private-sentinel"},
+            ],
+        }}
+    by_message = await logged_in.client.get(URL, params={"message_id": incoming})
+    assert [r["id"] for r in by_message.json()["items"]] == [final[0]["id"]]
+    assert "private-sentinel" not in by_message.text
+    evidence = by_message.json()["items"][0]["tools"]
+    assert evidence["offered"] == ["web.search"]
+    assert evidence["executed"][:2] == [
+        {"tool_id": "web.search", "source": "browser", "outcome": "failed"},
+        {"tool_id": "web.search", "source": "bilibili", "outcome": "succeeded"},
+    ]
+    by_reply = await logged_in.client.get(URL, params={"message_id": reply})
+    assert {r["id"] for r in by_reply.json()["items"]} == {r["id"] for r in final}
+    missing = await logged_in.client.get(URL, params={"message_id": "msg_" + "f" * 24})
+    assert missing.json()["items"] == []
+    assert (await logged_in.client.get(URL, params={"message_id": "unknown"})).status_code == 422
+    async with session_scope() as session:
+        snapshot = await session.scalar(select(PromptSnapshot).where(PromptSnapshot.turn_id == turn))
+        snapshot.created_at = utcnow() - timedelta(days=8)
+        snapshot.expires_at = utcnow() - timedelta(days=1)
+    assert all("tools" not in row for row in await _items(logged_in))
     focused = await logged_in.client.get(URL, params={"entry_id": final[0]["id"]})
     assert [r["id"] for r in focused.json()["items"]] == [final[0]["id"]]
     assert (await logged_in.client.get(URL, params={"entry_id": "in_" + "f" * 40})).json()[

@@ -140,6 +140,7 @@ export interface MessageListProps {
   /** 消息密度：舒适（默认）或紧凑。 */
   density?: 'comfortable' | 'compact';
   /** 点击「引用回复」时回调。 */
+  onInspectMessage?: (id: string) => void;
   onShareMessage?: (message: UiMessage) => void;
   onReplyMessage?: (quote: QuoteReference) => void;
   /** 点击气泡内引用块跳转原消息。 */
@@ -989,6 +990,7 @@ export function MessageList({
   onRefreshVoiceUrl,
   density = 'comfortable',
   onReplyMessage,
+  onInspectMessage,
   onShareMessage,
   onJumpToMessage,
   onPreviewImage,
@@ -1142,6 +1144,11 @@ export function MessageList({
           void handleCopyMessage(message.key, copyable);
         },
       });
+    }
+
+    const id = message.messageId;
+    if (onInspectMessage && id && !message.recalledAt && message.state === 'completed') {
+      items.push({ id: 'inspect', label: '排查这条消息', onSelect: () => onInspectMessage(id) });
     }
 
     if (onShareMessage && message.messageId && !message.recalledAt && message.state === 'completed') {

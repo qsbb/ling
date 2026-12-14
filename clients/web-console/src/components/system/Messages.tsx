@@ -5,7 +5,7 @@ import { system, type Trace } from './client';
 import { channelText, eventsPath, Filters, Header, Link, messagesPath, Notice, performancePath, shortId, Split, useRead } from './common';
 
 const modes = {
-  all: '全部', missed: '没回复', slow: '回复慢', next: '第二条才回', uncertain: '发送不确定',
+  all: '全部', missed: '没回复', slow: '回复慢', next: '第二条才回', uncertain: '发送不确定', tools: '工具异常',
 };
 
 const advice: Record<Trace['current']['status'], string> = {
@@ -45,8 +45,49 @@ function matched(entry: Trace, mode: keyof typeof modes, records: Map<string, Tr
         (entry.current.status !== 'delivered' || entry.history.some((phase) => phase.status === 'waiting'));
     }
     case 'uncertain': return entry.current.status === 'delivery_unknown';
+    case 'tools': return entry.tools?.rejected || entry.tools?.executed.some(
+      run => run.search_state === 'unreadable' ||
+        ['failed', 'timeout', 'denied', 'unknown', 'unsupported'].includes(run.outcome)) || false;
     case 'all': return true;
   }
+}
+
+const toolNames: Record<string, string> = {
+  'web.search': '联网搜索', 'knowledge.search': '本地知识库', 'clock.now': '查看时间',
+  'qq_send_msg': '额外发送文字', 'qq_delete_msg': '撤回工具消息', 'message.recall': '撤回消息',
+  'media.watch_video': '查看视频', brave: 'Brave 搜索', browser: '公开网页', bilibili: 'B 站视频',
+};
+const outcomes: Record<string, string> = {
+  succeeded: '成功', failed: '失败', timeout: '超时', denied: '未获授权', unsupported: '不支持',
+  unknown: '结果未确认', observed: '已观察到', submitted: '已提交',
+  awaiting_confirmation: '等待确认', needs_confirmation: '需要确认',
+};
+
+const gateNames: Record<string, string> = {
+  switch_off: '当时未开启对话工具', emergency_stop: '当时已暂停工具调用',
+  no_registry: '没有加载工具', no_model_tools: '这轮没有可用工具',
+  profile_not_wired: '当前对话职责不支持工具', kind_has_no_native_tools: '模型接入协议不支持工具',
+  adapter_not_implemented: '当前模型适配器不支持工具',
+};
+
+function ToolDetail({ tools }: { tools: NonNullable<Trace['tools']> }) {
+  return <section className="sys-divider" aria-label="本轮工具">
+    <h3>本轮工具</h3>
+    {tools.gate && <p>{gateNames[tools.gate]}</p>}
+    {!!tools.offered.length && <small>提供给模型 · {tools.offered.map(t => toolNames[t]).filter(Boolean).join('、')}</small>}
+    {!!tools.executed.length && <ol>{tools.executed.map((run, i) => (
+      <li key={i}>
+        {toolNames[run.source ?? run.tool_id] ?? '其他工具'}{run.search_state === 'open' && ' · 读取正文'}
+        {' · '}{run.send && run.recall
+          ? '发送' + outcomes[run.send] + '，撤回' + outcomes[run.recall]
+          : run.search_state === 'limited' ? '来源限流' : run.search_state === 'unreadable' ? '正文未能读取'
+          : run.search_state === 'empty' ? '没有结果' : outcomes[run.outcome] ?? '结果未确认'}
+      </li>
+    ))}</ol>}
+    {tools.rejected && <p>有调用被拦截，未交给工具执行。</p>}
+    {tools.truncated ? <small>记录不完整</small>
+      : !tools.gate && !tools.executed.length && !tools.rejected && <p>本轮没有执行工具。</p>}
+  </section>;
 }
 
 function MessageDetail({ entry, limit, siblings }: { entry: Trace; limit: number; siblings: Trace[] }) {
@@ -59,6 +100,7 @@ function MessageDetail({ entry, limit, siblings }: { entry: Trace; limit: number
     <p>{advice[current.status]}</p>
     {ms !== null && <p>已记录阶段跨度 <strong>{ms.toLocaleString()} ms</strong></p>}
     <ol className="logs__trace-list"><TraceRow key={entry.id} entry={entry} expanded /></ol>
+    {entry.tools && <ToolDetail tools={entry.tools} />}
     {history.length >= limit && <small>仅保留最近 {limit} 个先前阶段。</small>}
     {!current.settings?.length && !history.some((phase) => phase.settings?.length) && <small>生效设置 · 当时未记录</small>}
     {(previous_id || next_id) && <div className="sys-actions">
@@ -77,12 +119,13 @@ function MessageDetail({ entry, limit, siblings }: { entry: Trace; limit: number
   </>;
 }
 
-export function Messages({ entry }: { entry: string }) {
+export function Messages({ entry, messageId = '' }: { entry: string; messageId?: string }) {
+  const focused = !!(entry || messageId);
   const [mode, setMode] = useState<keyof typeof modes>('all');
   const [query, setQuery] = useState('');
   const [picked, pick] = useState('');
   const [paused, pause] = useState(false);
-  const read = useCallback((signal: AbortSignal) => system.traces(signal, entry), [entry]);
+  const read = useCallback((signal: AbortSignal) => system.traces(signal, entry, messageId), [entry, messageId]);
   const source = useRead(read, 10000, paused);
   const items = (source.value?.items ?? []).filter((item) => !entry || item.id === entry);
   const lookup = new Map(items.map((item) => [item.id, item]));
@@ -93,19 +136,19 @@ export function Messages({ entry }: { entry: string }) {
   const selected = visible.find((item) => item.id === picked) ?? visible[0];
   return <>
     <Header title="消息排查" source={paused ? undefined : source}>
-      {entry && <Link to={messagesPath}>返回近期消息</Link>}
+      {focused && <Link to={messagesPath}>返回近期消息</Link>}
       <button className="ghost-button" onClick={() => pause(!paused)}>{paused ? '继续更新' : '暂停更新'}</button>
     </Header>
-    {!entry && <div className="sys-controls">
+    {!focused && <div className="sys-controls">
       <Filters label="按现象" choices={modes} value={mode} set={(choice) => { setMode(choice); pick(''); }} />
       <input type="search" aria-label="搜索消息记录" placeholder="渠道、时间、原因或编号"
         value={query} onChange={(e) => { setQuery(e.target.value); pick(''); }} />
     </div>}
     <Notice {...source} />
-    {entry && selected && source.value ?
+    {focused && selected && source.value && (entry || items.length === 1) ?
       <section className="panel sys-detail"><MessageDetail entry={selected} siblings={items} limit={source.value.history_limit} /></section> :
       source.value && <Split focused={!!picked} back={() => pick('')} list={<>
-      <small>{entry ? '按消息编号查询' : '最近 ' + items.length + ' 条中匹配 ' + visible.length + ' 条'}</small>
+      <small>{focused ? (items.length > 1 ? '这条回复对应 ' + items.length + ' 条来信' : '按消息编号查询') : '最近 ' + items.length + ' 条中匹配 ' + visible.length + ' 条'}</small>
       {mode === 'next' && <p>同一窗口、同一发送者的相邻记录。下一条已投递，唤醒原因仍需查看证据。</p>}
       {mode === 'slow' && <p>从最早保留阶段到投递确认至少 5 秒。记录不全时可能漏计。</p>}
       {visible.map((item) => <button key={item.id} className="sys-row" aria-pressed={selected === item}
@@ -113,7 +156,8 @@ export function Messages({ entry }: { entry: string }) {
         <span><strong>{sourceName(item)}</strong><time>{formatLogTime(item.current.at)}</time></span>
         <span><span>{statuses[item.current.status]}</span><code>{shortId(item.id)}</code></span>
       </button>)}
-      {!visible.length && <p>{items.length ? '没有匹配的记录。' : '没有找到入站记录，请核对接入状态与采集范围。'}</p>}
+      {!visible.length && <p>{items.length ? '没有匹配的记录。' : '没有找到入站记录，请核对接入状态与采集范围。'}
+        {!items.length && <Link to="/settings/connectors">查看渠道与设备 →</Link>}</p>}
       {!entry && /^in_[a-f0-9]{40}$/.test(search) && !lookup.has(search) &&
         <Link to={messagesPath + '&entry=' + search}>按完整编号查找 →</Link>}
     </>} detail={selected && <MessageDetail entry={selected} siblings={items} limit={source.value.history_limit} />} />}

@@ -210,3 +210,23 @@ it('群接收暂停时只引导到渠道核对，不显示补建或执行按钮'
   expect(screen.queryByText('预检影响')).toBeNull();
   expect(screen.queryByText('确认执行')).toBeNull();
 });
+
+it('从会话精确定位消息，按调用顺序区分来源、空结果及发后撤回执', async () => {
+  const message = 'msg_' + 'a'.repeat(24);
+  const { fetch } = mount('messages', '/logs?view=messages&message_id=' + message, () => json({
+    history_limit: 8, items: [{ id: 'focus', channel: 'onebot', is_group: false, history: [],
+      current: { at, status: 'delivered', reason: '', reason_label: '本轮已回复' },
+      tools: { offered: ['web.search'], rejected: false, truncated: false, executed: [
+        { tool_id: 'web.search', source: 'brave', outcome: 'failed' },
+        { tool_id: 'web.search', source: 'browser', outcome: 'succeeded', search_state: 'empty' },
+        { tool_id: 'web.search', source: 'bilibili', outcome: 'succeeded' },
+        { tool_id: 'qq_send_msg', send: 'succeeded', recall: 'unknown', outcome: 'unknown' },
+      ] },
+    }],
+  }));
+  const evidence = await screen.findByRole('region', { name: '本轮工具' });
+  expect(fetch.mock.calls[0]?.[0]).toContain('message_id=' + message);
+  expect(evidence.textContent).toContain('Brave 搜索 · 失败公开网页 · 没有结果B 站视频 · 成功');
+  expect(evidence.textContent).toContain('发送成功，撤回结果未确认');
+  expect(screen.getByText('返回近期消息')).toBeTruthy();
+});

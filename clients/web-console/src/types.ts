@@ -2333,6 +2333,15 @@ export interface InboundTracePhase {
 }
 
 export interface InboundTraceEntry {
+  tools?: {
+    gate?: string | null;
+    offered: string[];
+    executed: Array<{
+      tool_id: string; outcome: string; source?: string; search_state?: string; send?: string; recall?: string;
+    }>;
+    rejected: boolean;
+    truncated: boolean;
+  };
   previous_id?: string | null;
   next_id?: string | null;
   id: string;

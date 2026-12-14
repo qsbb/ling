@@ -1693,6 +1693,16 @@ async def test_tool_snapshot_marks_truncation_even_when_only_base_fits(
     assert snapshot["tool_transcript"] == []
 
 
+async def test_closed_gate_is_recorded_without_tool_calls(logged_in, endpoint):
+    await _bind_model(logged_in, enabled=False)
+    endpoint.script = [({"content": "早。"}, "stop")]
+    await _web_reply(logged_in, text="早")
+    async with session_scope() as session:
+        snapshot = await session.scalar(select(PromptSnapshot))
+        assert snapshot.payload["tool_evidence"]["gate"] == "switch_off"
+        assert snapshot.payload["tool_evidence"]["executed"] == []
+
+
 @pytest.mark.parametrize("explicit", [True, False])
 @pytest.mark.parametrize("brave", [True, False])
 async def test_choose_authorized_alternative_after_failure(logged_in, endpoint, monkeypatch, explicit, brave):
@@ -1725,6 +1735,9 @@ async def test_choose_authorized_alternative_after_failure(logged_in, endpoint, 
     endpoint.script = [call(first), call("bilibili"), ({"content": "找到了评测。"}, "stop")]
     await _web_reply(logged_in, text="/search 显示器评测" if explicit else "帮我查一下显示器评测")
     assert calls == [(first, "显示器评测"), ("bilibili", "显示器评测")]
+    async with session_scope() as session:
+        snapshot = await session.scalar(select(PromptSnapshot))
+        assert [r["source"] for r in snapshot.payload["tool_evidence"]["executed"]] == [first, "bilibili"]
     tool = next(t["function"] for t in endpoint.requests[0]["tools"] if t["function"]["name"] == "web_search")
     assert set(tool["parameters"]["properties"]["source"]["enum"]) == (
         {"browser", "bilibili"} | ({"brave"} if brave else set()))

@@ -22,6 +22,7 @@ from ling.infra.models import (
     InboundDiagnostic,
     Message,
     Operation,
+    PromptSnapshot,
     utcnow,
 )
 from ling.logging_setup import log_buffer_stats
@@ -424,12 +425,65 @@ async def _part_receipts(
     return result
 
 
+_PUBLIC_TOOLS = ("web.search", "qq_send_msg", "qq_delete_msg", "knowledge.search", "clock.now",
+                 "message.recall", "media.watch_video")
+_RECEIPT_STATES = ("succeeded", "failed", "unknown", "denied", "observed", "submitted",
+                   "awaiting_confirmation", "needs_confirmation", "timeout", "unsupported")
+
+
+def _tool_summary(evidence: dict) -> dict:
+    """Strict projection for log readers, independent of the full prompt access policy."""
+    eligible = evidence.get("eligible")
+    offered = [name for name in _PUBLIC_TOOLS if isinstance(eligible, list) and name in eligible]
+    executed = []
+    raw = evidence.get("executed")
+    for run in raw[:32] if isinstance(raw, list) else ():
+        if not isinstance(run, dict):
+            continue
+        name, state = run.get("tool_id"), run.get("outcome")
+        item = {"tool_id": name if name in _PUBLIC_TOOLS else "other",
+                "outcome": state if state in _RECEIPT_STATES else "unknown"}
+        if name == "web.search":
+            if run.get("source") in ("brave", "browser", "bilibili"):
+                item["source"] = run["source"]
+            if run.get("search_state") in ("empty", "open", "unreadable", "limited"):
+                item["search_state"] = run["search_state"]
+        elif name == "qq_send_msg":
+            for part in ("send", "recall"):
+                if run.get(part) in _RECEIPT_STATES:
+                    item[part] = run[part]
+        executed.append(item)
+    gate = evidence.get("gate")
+    if gate not in ("switch_off", "emergency_stop", "no_registry", "profile_not_wired",
+                    "kind_has_no_native_tools", "adapter_not_implemented", "no_model_tools"):
+        gate = None
+    return dict(gate=gate, offered=offered, executed=executed, rejected=bool(evidence.get("rejected")),
+                truncated=bool(evidence.get("truncated")) or (isinstance(raw, list) and len(raw) > 32))
+
+
 async def recent_inbound(
-    session: AsyncSession, limit: int, *, entry_id: str | None = None
+    session: AsyncSession, limit: int, *, entry_id: str | None = None, message_id: str | None = None
 ) -> dict[str, Any]:
     query = select(InboundDiagnostic)
     if entry_id:
         query = query.where(InboundDiagnostic.id == entry_id)
+    if message_id:
+        target = (await session.execute(select(Message.role, Message.window_id, Message.turn_id).where(
+            Message.id == message_id, Message.retracted_at.is_(None), Message.recovery_record_only.is_(False)
+        ))).one_or_none()
+        if target and target.role == "user":
+            query = query.where(InboundDiagnostic.message_id == message_id)
+        elif target and target.role == "actor" and target.turn_id:
+            # A single reply can address several inbound messages. Match actual turn and window only.
+            query = query.join(Message, Message.id == InboundDiagnostic.message_id).where(
+                Message.window_id == target.window_id, Message.role == "user", Message.retracted_at.is_(None),
+                Message.recovery_record_only.is_(False), or_(
+                    InboundDiagnostic.phases[-1]["turn_id"].as_string() == target.turn_id,
+                    InboundDiagnostic.defer_id.in_(select(DeferredReply.id).where(
+                        DeferredReply.state == "delivered", DeferredReply.delivered_turn_id == target.turn_id)),
+                ))
+        else:
+            return dict(items=[], capacity=log_buffer_stats().capacity, history_limit=HISTORY_LIMIT)
     rows = list(
         await session.scalars(
             query.order_by(InboundDiagnostic.updated_at.desc(), InboundDiagnostic.id.desc()).limit(
@@ -640,4 +694,14 @@ async def recent_inbound(
                 history=[_label(p) for p in history],
             )
         )
+    turns = {i["current"]["turn_id"] for i in items if i["current"].get("turn_id")}
+    if turns:
+        reports = {turn: _tool_summary(evidence) for turn, evidence in await session.execute(
+            select(PromptSnapshot.turn_id, PromptSnapshot.payload["tool_evidence"]).where(
+                PromptSnapshot.turn_id.in_(turns), PromptSnapshot.expires_at > utcnow(),
+                PromptSnapshot.size_bytes > 0, PromptSnapshot.payload["scrubbed"].as_boolean().is_not(True),
+            )) if isinstance(evidence, dict)}
+        for item in items:
+            if report := reports.get(item["current"].get("turn_id")):
+                item["tools"] = report
     return dict(items=items, capacity=log_buffer_stats().capacity, history_limit=HISTORY_LIMIT)
