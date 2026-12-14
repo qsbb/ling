@@ -9,6 +9,7 @@ from ling.domains.identity.service import IdentityService
 from ling.infra.db import session_scope
 from ling.infra.models import (
     AttentionCursorRow,
+    ConnectorInstance,
     ConsoleEvent,
     InboundDiagnostic,
     Message,
@@ -77,6 +78,23 @@ async def test_same_sender_only_even_on_entry_deep_link(logged_in: TestEnv) -> N
         first = await session.get(Message, "msg_1")
         first.retracted_at = utcnow()
     assert (await logged_in.client.get(url)).json()["items"][0]["previous_id"] is None
+
+
+async def test_trace_origin_cannot_match_unverified_or_other_account(logged_in: TestEnv) -> None:
+    await _group(logged_in)
+    url = "/v1/logs/inbound?onebot="
+    client = logged_in.client
+    assert (await client.get(url + "default")).json()["items"] == []
+    async with session_scope() as db:
+        await db.merge(ConnectorInstance(scope="onebot", instance_id="east", display_name="A", enabled=True))
+        await db.flush()
+        window = await db.get(Window, "window_one")
+        window.channel, window.origin_status = "onebot", "known"
+        window.origin_scope, window.origin_instance_id = "onebot", "east"
+    assert (await client.get(url + "west")).json()["items"] == []
+    result = (await client.get(url + "east")).json()
+    assert len(result["items"]) == 3 and result["onebot"] == "east" and result["intake"] is None
+    assert (await client.get(url + "west&entry_id=in_" + "1" * 40)).json()["items"] == []
 
 
 async def test_exact_archive_cursor_redaction_and_roles(logged_in: TestEnv) -> None:

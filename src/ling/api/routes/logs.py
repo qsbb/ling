@@ -28,7 +28,7 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Query, Request
 
 from ling.api.deps import CurrentAuth, DbSession
 from ling.api.errors import LingError
@@ -131,9 +131,10 @@ async def list_logs(
 
 @router.get("/logs/inbound")
 async def list_inbound_status(
-    auth: CurrentAuth, session: DbSession, limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    request: Request, auth: CurrentAuth, session: DbSession, limit: Annotated[int, Query(ge=1, le=200)] = 50,
     entry_id: Annotated[str | None, Query(pattern=r"^in_[a-f0-9]{40}$", max_length=43)] = None,
     message_id: Annotated[str | None, Query(pattern=r"^msg_[a-f0-9]{24}$", max_length=28)] = None,
+    onebot: Annotated[str | None, Query(min_length=1, max_length=16)] = None,
 ) -> dict[str, Any]:
     """Latest per-source facts across API/worker processes; no transcript or legacy guessing."""
     from ling.inbound_diagnostics import recent_inbound
@@ -141,7 +142,28 @@ async def list_inbound_status(
     if auth.user.role not in LOG_VIEWER_ROLES:
         raise LingError(ErrorCode.forbidden, "只有所有者或管理员可以查看消息处理状态",
                         status_code=403, detail="not_log_viewer")
-    return await recent_inbound(session, limit, entry_id=entry_id, message_id=message_id)
+    if onebot is None:
+        return await recent_inbound(session, limit, entry_id=entry_id, message_id=message_id)
+    from ling.api.routes.onebot_intake import intake_status, reverse_status
+    from ling.infra.models import OneBotRecoveryReceiver
+
+    if auth.user.role != "owner":
+        raise LingError(ErrorCode.forbidden, "只有所有者可核对连接", status_code=403)
+    actor = request.app.state.settings.actor_id
+    row = await session.get(OneBotRecoveryReceiver, (actor, onebot))
+    if row is not None and row.owner_subject_id != auth.user.subject_id:
+        raise LingError(ErrorCode.not_found, "找不到接收来源", status_code=404)
+    evidence = reverse_status(request.app, onebot, row)
+    intake = await intake_status(request.app, session, row, evidence) if row else None
+    result = await recent_inbound(session, limit, entry_id=entry_id, message_id=message_id,
+                                  onebot_origin=(actor, onebot))
+    # Dropped events have no ordinary message row. Report observations separately.
+    history = evidence["listener_history"] if evidence else {}
+    return {**result, "onebot": onebot, "intake": intake,
+            "last_group_frame_at": history.get("last_group_frame_at"),
+            "last_private_frame_at": history.get("last_private_frame_at"),
+            "last_reason": history.get("last_recovery_reason"),
+            "last_rejection_at": history.get("last_recovery_rejection_at")}
 
 
 # 允许的级别列表作为模块常量导出：前端下拉框的取值应与后端**同一份**来源，

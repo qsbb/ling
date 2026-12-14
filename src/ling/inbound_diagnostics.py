@@ -23,6 +23,7 @@ from ling.infra.models import (
     Message,
     Operation,
     PromptSnapshot,
+    Window,
     utcnow,
 )
 from ling.logging_setup import log_buffer_stats
@@ -462,9 +463,18 @@ def _tool_summary(evidence: dict) -> dict:
 
 
 async def recent_inbound(
-    session: AsyncSession, limit: int, *, entry_id: str | None = None, message_id: str | None = None
+    session: AsyncSession, limit: int, *, entry_id: str | None = None, message_id: str | None = None,
+    onebot_origin: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
     query = select(InboundDiagnostic)
+    if onebot_origin:
+        actor, instance = onebot_origin
+        sources = select(Message.id).join(Window, Message.window_id == Window.id).where(
+            Window.actor_id == actor, Window.channel == "onebot", Window.origin_status == "known",
+            Window.origin_scope == "onebot", Window.origin_instance_id == instance,
+            Message.role == "user", Message.recovery_record_only.is_(False),
+        )
+        query = query.where(InboundDiagnostic.channel == "onebot", InboundDiagnostic.message_id.in_(sources))
     if entry_id:
         query = query.where(InboundDiagnostic.id == entry_id)
     if message_id:
