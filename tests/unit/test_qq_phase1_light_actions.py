@@ -287,10 +287,12 @@ async def test_turn_delivery_sends_light_actions_even_without_text(
         envelope = connector.normalize_inbound(_event("群聊消息"))
         assert isinstance(envelope, InteractionEnvelope)
         session = AsyncMock(spec=AsyncSession)
-        session.get.side_effect = [
-            Turn(window_id="window_phase1"),
-            Window(connector_window_ref=envelope.window_ref, archived=False),
-        ]
+        # 授权和撤回在投递前重新加载，读取次数随动作而变。
+        records = {
+            Turn: Turn(window_id="window_phase1"),
+            Window: Window(connector_window_ref=envelope.window_ref, archived=False),
+        }
+        session.get.side_effect = lambda model, *args, **kwargs: records.get(model)
         session.scalar.return_value = None
         session.execute.return_value = Mock(
             one_or_none=Mock(return_value=None), scalar_one_or_none=Mock(return_value=None),

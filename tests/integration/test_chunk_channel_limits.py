@@ -139,7 +139,7 @@ def _onebot_connector(handler: _RecordingHandler) -> OneBotV11Connector:
     )
 
 
-async def _deliver_via_bridge(env: TestEnv, connector: object, *, text: str, window_ref: str):
+async def _deliver_via_bridge(env: TestEnv, connector: object, *, text: str, window_ref: str, envelope=None):
     """借真实 `InboundBridge._deliver` 走完整分段 → 投递链路。"""
     bridge = InboundBridge(
         None,  # type: ignore[arg-type]
@@ -147,7 +147,8 @@ async def _deliver_via_bridge(env: TestEnv, connector: object, *, text: str, win
         connector=connector,
         secret_box=object(),
     )
-    envelope = type("Env", (), {"window_ref": window_ref, "connector_instance": "x"})()
+    if envelope is None:
+        envelope = type("Env", (), {"window_ref": window_ref, "connector_instance": "x"})()
     import asyncio
 
     from ling.capabilities.chunking import PART_DELAY_SECONDS
@@ -231,7 +232,7 @@ async def test_onebot_long_reply_every_part_fits_and_all_are_sent(web_env: TestE
 async def test_qqbot_group_long_reply_fits_the_current_passive_quota(web_env: TestEnv) -> None:
     handler = _RecordingHandler()
     connector = _qqbot_connector(handler)
-    connector.normalize_inbound({
+    incoming = connector.normalize_inbound({
         "id": "evt-a7-group",
         "op": 0,
         "t": "GROUP_AT_MESSAGE_CREATE",
@@ -248,7 +249,7 @@ async def test_qqbot_group_long_reply_fits_the_current_passive_quota(web_env: Te
     window_ref = f"qqbot-a7:group:{QQBOT_GROUP_OPENID}"
 
     delivered, sent, total = await _deliver_via_bridge(
-        web_env, connector, text=text, window_ref=window_ref,
+        web_env, connector, text=text, window_ref=window_ref, envelope=incoming,
     )
 
     assert delivered is True
