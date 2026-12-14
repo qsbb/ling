@@ -40,6 +40,11 @@ def reverse_status(app: Any, instance: str, row: Receiver | None) -> dict | None
     )
 
 
+def _resume_live(row: Receiver, ws: dict | None) -> bool:
+    """Explicit archive-only survives reconnects. A live preference still requires verification."""
+    return row.intake_live if row.intake_live is not None else ws is not None
+
+
 async def intake_status(app: Any, db: DbSession, row: Receiver, ws: dict | None) -> dict:
     settings = app.state.settings
     sync = agreement(await peers(db, row.actor_id), settings, row)
@@ -82,7 +87,8 @@ async def intake_status(app: Any, db: DbSession, row: Receiver, ws: dict | None)
         "requested": requested, "managed": managed, "revision": row.intake_revision, "enabled": enabled,
         "state": state, "api_applied": sync.api, "worker_applied": sync.worker,
         "issue": sync.issue, "can_change": sync.ready,
-        "wants_live": live, "live": live and (managed or verified),
+        "wants_live": live if requested else _resume_live(row, ws),
+        "live": live and (managed or verified),
         "received_message_id": event.message_id if event and event.status == "ordinary_claimed" else None, "verified": verified,
         "group_reply_enabled": await published_group_reply_delivery_enabled(db),
         "received_at": event.received_at.isoformat() if event and state in {"received", "archived"} else None,
@@ -122,7 +128,7 @@ async def change_intake(instance_id: str, body: IntakeChange, request: Request,
     active = row.intake_enabled if row.intake_enabled is not None else instance_id in enabled_instances(app)
     if (body.action == "resume") == active:
         raise LingError(ErrorCode.conflict, "当前接收状态已变化，请重新检查", status_code=409)
-    live = row.intake_live if row.intake_live is not None else bool(verified or (body.action == "resume" and ws is not None))
+    live = _resume_live(row, ws)
     if body.action == "participate":
         if not verified or not admits(app, row):
             raise LingError(ErrorCode.conflict, "请先核对反向连接与接收账号", status_code=409)

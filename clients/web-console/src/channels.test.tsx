@@ -11,7 +11,7 @@ const base = '/v1/settings/connectors';
 const input = (key: string) => 'connector-input-LING_ONEBOT_' + key;
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
-function mount(area: ChannelArea = 'connections', old = false, mismatch = false, restricted?: 'onebot' | 'qqbot' | 'proactive') {
+function mount(area: ChannelArea = 'connections', old = false, mismatch = false, restricted?: 'onebot' | 'qqbot' | 'proactive', wantsLive?: boolean) {
   window.history.replaceState(null,'','/extensions');
   const records: Array<{ url: string; payload: unknown }> = [];
   let stage = 'paused';
@@ -61,7 +61,7 @@ function mount(area: ChannelArea = 'connections', old = false, mismatch = false,
     if (url === recovery && failRead && revision > 2) return reply({ error:{code:'unavailable'} },503);
     if (url === recovery) return reply({epoch:9, enabled:!['paused','syncing'].includes(stage), mode:['paused','syncing'].includes(stage)?'paused_bound':'receive_only',
       intake:old ? undefined : { revision, state: stage, can_change:stage!=='syncing', api_applied:true,
-        worker_applied:stage!=='syncing', requested:stage!=='paused', live:false, group_reply_enabled:false, issue:null, managed:true,
+        worker_applied:stage!=='syncing', requested:stage!=='paused', live:false, wants_live:wantsLive, group_reply_enabled:false, issue:null, managed:true,
         verified:stage==='archived', received_at:stage==='archived'?'2026-12-14T03:24:54Z':null }});
     if (url.endsWith('/recovery')) return reply({mode:'ordinary',epoch:0,enabled:false});
     if (url.endsWith('/desktop')) return reply({device:null});
@@ -268,4 +268,12 @@ it.each([
   choose(1);
   expect(field().value).toBe('29');
   expect(env.records).toHaveLength(1);
+});
+
+it.each([true, false])('恢复前按账号显示核验后的参与意愿 %s', async wantsLive => {
+  mount('connections', false, false, undefined, wantsLive);
+  fireEvent.click(await screen.findByText('检查并恢复'));
+  await screen.findByText('恢复后会发生什么');
+  expect(screen.queryByText(/核验通过后按群访问和发言规则自主参与/)!==null).toBe(wantsLive);
+  expect(screen.queryByText(/仅归档，不启用模型读取和发言/)!==null).toBe(!wantsLive);
 });

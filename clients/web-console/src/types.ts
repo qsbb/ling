@@ -1164,6 +1164,7 @@ export interface ConnectorAccessGroup {
 export type IntakeAction = 'pause' | 'resume' | 'archive' | 'participate';
 
 export interface GroupIntake {
+  wants_live?: boolean;
   group_reply_enabled?: boolean;
   state: 'paused' | 'locked' | 'syncing' | 'reconnect' | 'unverified' | 'waiting' | 'received' | 'archived';
   requested: boolean;

@@ -274,3 +274,29 @@ async def test_poll_respects_admission_and_latest_group_access(logged_in, monkey
     access(current)
     await worker.handle_attention_tick({})
     assert bool(fake.sent) == (original and current)
+
+
+@pytest.mark.parametrize("reverse,prior,expected", [
+    (True, None, True), (False, None, False), (True, False, False), (True, True, True),
+])
+async def test_paused_account_previews_actual_resume_policy(logged_in, monkeypatch, reverse, prior, expected):
+    env = logged_in
+    async with httpx.AsyncClient(transport=httpx.MockTransport(Probe().handler)) as adapter:
+        _connector(env, adapter)
+        await _bind(env, 0)
+        env.app.state.settings = replace(env.app.state.settings, onebot_recovery_instances=frozenset())
+        if prior is not None:
+            async with session_scope() as db:
+                await db.execute(update(OneBotRecoveryReceiver).values(intake_enabled=False, intake_live=prior))
+        await _both(env)
+        status = {"normal_group_verified": False, "current_binding": {"clients": 0}} if reverse else None
+        for module in ("onebot", "onebot_intake"):
+            monkeypatch.setattr(f"ling.api.routes.{module}.reverse_status", lambda *args: status)
+        snapshot = await _state(env)
+        assert snapshot["participation"]["mode"] == "paused"
+        assert snapshot["intake"]["wants_live"] is expected
+        assert (await _change(env)).status_code == 200
+        await _both(env)
+        current = await _state(env)
+        assert current["intake"]["live"] is expected
+        assert current["participation"]["mode"] in {"reconnect", "archive"}

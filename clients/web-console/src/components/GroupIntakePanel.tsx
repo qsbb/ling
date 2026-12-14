@@ -207,7 +207,7 @@ export function GroupIntakePanel({ instance, back }: { instance: string; back: (
     </div>
     {note && <p role="status">{note}</p>}
     {paused && <div className="ch-part"><strong>恢复后会发生什么</strong>
-      <p>{consequence.resume}{intake?.live ? '沿用已有群访问和发言规则。' : '先仅归档，不启用模型读取和发言。'}</p>
+      <p>{consequence.resume}{(intake?.wants_live ?? intake?.live) ? '核验通过后按群访问和发言规则自主参与。' : '先仅归档，不启用模型读取和发言。'}</p>
     </div>}
     {(paused || intake?.issue || (state && !intake && !policy)) && <Steps instance={instance} managed={intake?.managed}/>}
     {state && <details className="ch-steps"><summary>查看收发记录</summary>
