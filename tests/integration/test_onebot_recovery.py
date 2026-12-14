@@ -405,6 +405,17 @@ async def test_archive_and_owner_replay_do_not_merge_or_duplicate(logged_in: Tes
             assert await db.scalar(select(func.count(Message.id))) == 2
 
 
+@pytest.fixture
+def archive_in_subprocess_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Reserve the saved input for the crashing process. The API now polls even
+    # when it starts with no instances, and can win the race to the only row.
+    async def wait_for_shutdown(app) -> None:
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(onebot_recovery, "worker_loop", wait_for_shutdown)
+
+
+@pytest.mark.usefixtures("archive_in_subprocess_only")
 async def test_sigkill_after_projection_flush_recovers_in_new_process(logged_in: TestEnv) -> None:
     import os
     import signal

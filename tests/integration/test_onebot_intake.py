@@ -170,3 +170,28 @@ async def test_worker_loss_before_api_poll_fences_signed_archive_and_replay(logg
         await asyncio.sleep(max(0, second + 1 - utcnow().timestamp()))
         assert (await _send(env.client, _message(10, "after") | {"time": second + 1})).json()["accepted"]
         assert len((await _state(env))["events"]) == 2
+
+
+async def test_background_archive_picks_up_a_receiver_enabled_after_startup(logged_in):
+    """The live API loop must work without the explicit drain used by crash tests."""
+    env = logged_in
+    assert not env.settings.onebot_recovery_instances
+    async with httpx.AsyncClient(transport=httpx.MockTransport(Probe().handler)) as adapter:
+        _connector(env, adapter)
+        assert await _bind(env, 0) == 1
+        env.app.state.settings = replace(env.app.state.settings, onebot_recovery_instances=frozenset())
+        await _both(env)
+        assert (await _change(env)).status_code == 200
+        await _both(env)
+        start = int(utcnow().timestamp())
+        await asyncio.sleep(max(0, start + 1 - utcnow().timestamp()))
+        new = _message(91, "new after resume") | {"time": int(utcnow().timestamp())}
+        result = (await _send(env.client, new)).json()
+        assert result["status"] == "saved"
+        async with asyncio.timeout(6):
+            while (await _state(env))["events"][0]["state"] != "projected":
+                await asyncio.sleep(0.1)
+        async with session_scope() as db:
+            message = (await db.scalars(select(Message))).one()
+            assert message.recovery_record_only and message.text == "new after resume"
+            assert await db.scalar(select(func.count()).select_from(Turn)) == 0
