@@ -346,6 +346,10 @@ async def execute_onebot(
         (type(data.get("result")) is int and data["result"] != 0) or data.get("ok") is False
     ):
         return result("failed", "negative_native_receipt", "平台明确返回失败。")
+    if action == "delete_msg":
+        # Only a claimed own_message reference can reach this branch. invoke()
+        # already checked the OneBot status and retcode, including null data.
+        return result("succeeded", "native_recall_receipt", "平台确认撤回了这条消息。")
     if row["effect"] == "read_only":
         # Discard data on rotation even if the old account was still valid immediately
         # before the request. A malformed/surprising identity cannot mint model handles.

@@ -37,6 +37,7 @@ from ling.settings.service import ConfigService
 
 KIND = "qq.capability"
 WAIT = "awaiting_confirmation"
+PRIVATE_WRITES = {"qq_send_msg", "qq_delete_msg"}
 STATES = frozenset(
     {
         "observed",
@@ -127,6 +128,7 @@ async def set_grants(
     revision: int,
     tools: list[str],
     target_window_id: str | None,
+    automatic: list[str] | None = None,
 ) -> dict:
     source = await session.scalar(
         select(Window).where(Window.id == window_id, Window.actor_id == actor).with_for_update()
@@ -138,6 +140,14 @@ async def set_grants(
         raise ScopeError("revision_conflict")
     target = await session.get(Window, target_window_id or source.id)
     normalized = sorted(set(tools))
+    direct = set(automatic or ())
+    if direct and (
+        not direct.issubset(PRIVATE_WRITES.intersection(normalized))
+        or target is None or source.id != target.id or target.channel != "onebot"
+        or target.visibility != "subject_private"
+        or ("qq_delete_msg" in direct and "qq_send_msg" not in direct)
+    ):
+        raise ScopeError("automatic_scope_invalid")
     if normalized:
         if not target or not origin_allowed(source, target):
             raise ScopeError("target_not_bound")
@@ -151,6 +161,7 @@ async def set_grants(
     source.tool_grants = {
         "revision": revision + 1,
         "tools": normalized,
+        **({"automatic": sorted(direct)} if direct else {}),
         "target_window_id": target.id if target and normalized else None,
         "binding": binding(target) if target and normalized else None,
     }
@@ -300,7 +311,51 @@ async def _bound(
         client_grants=frozenset(client_grants),
         group_role=group_role,
     )
-    return target, connector, {x.tool_id: x for x in specs}
+    projected = {x.tool_id: x for x in specs}
+    # Only opt in for an actual dialogue turn in the same private chat.
+    # Background activities and Web-to-QQ proposals retain the confirmation path.
+    direct = PRIVATE_WRITES.intersection(grant.get("automatic") or ())
+    if (direct and scope.origin.startswith("turn:") and target.id == source.id
+            and target.channel == "onebot" and target.visibility == "subject_private"):
+        from ling.infra.models import Turn
+
+        turn = await db.get(Turn, scope.origin[5:])
+        if turn and turn.window_id == source.id and turn.state not in {"failed", "stopped", "stopping", "cancelled"}:
+            for tool in direct.intersection(projected):
+                spec = projected[tool]
+                field = "text" if tool == "qq_send_msg" else "message_ref"
+                prop = spec.input_schema["properties"][field]
+                if field == "message_ref":
+                    prop = {**prop, "pattern": "^qr_[a-f0-9]{40}$"}
+                projected[tool] = replace(
+                    spec, requires_confirmation=False,
+                    description=("直接向当前私聊发送一条纯文本，返回本人消息引用。不要重复发送。"
+                                 if field == "text" else
+                                 "只可撤回本轮刚发送的私聊消息，message_ref 取发送回执里的 own_message_ref。"),
+                    input_schema={"type": "object", "additionalProperties": False,
+                                  "properties": {field: prop}, "required": [field]},
+                )
+    return target, connector, projected
+
+
+async def _check_direct_target(db, scope: Scope, spec, args: dict) -> None:
+    if spec.tool_id != "qq_delete_msg" or spec.requires_confirmation:
+        return
+    from ling.domains.conversation.recall import RECALL_WINDOW_SECONDS
+
+    sent = await db.scalar(select(Operation).where(
+        Operation.kind == KIND, Operation.actor_id == scope.actor,
+        Operation.subject_id == scope.subject, Operation.state == "succeeded",
+        Operation.payload["source"].as_string() == scope.source,
+        Operation.payload["target"].as_string() == scope.source,
+        Operation.payload["revision"].as_integer() == scope.revision,
+        Operation.payload["origin"].as_string() == scope.origin,
+        Operation.payload["tool"].as_string() == "qq_send_msg",
+        Operation.payload["evidence_type"].as_string() == "native_message_id",
+        Operation.payload["evidence_ref"].as_string() == args["message_ref"],
+    ))
+    if sent is None or not 0 <= (utcnow() - sent.created_at).total_seconds() <= RECALL_WINDOW_SECONDS:
+        raise ScopeError("own_message_receipt_missing_or_expired")
 
 
 def public_operation(op: Operation) -> dict:
@@ -404,13 +459,31 @@ async def project_tools(
         except ScopeError:
             return []
     result: list[tuple[ToolSpec, ToolHandler]] = []
+    paired = all(k in specs and not specs[k].requires_confirmation for k in PRIVATE_WRITES)
     for name, spec in specs.items():
+        can_pair = paired and name == "qq_send_msg"
+        if can_pair:
+            spec = replace(spec, description=spec.description + "若决定发送后立即撤回，设置 recall_after_send=true。",
+                           input_schema={**spec.input_schema, "properties": {
+                               **spec.input_schema["properties"], "recall_after_send": {"type": "boolean"},
+                           }})
 
-        async def handle(args, name=name):
+        async def handle(args, name=name, can_pair=can_pair):
+            payload = dict(args)
+            follow = payload.pop("recall_after_send", False) if can_pair else False
             try:
-                result = await propose(settings, scope, resolve, name, args)
+                result = await propose(settings, scope, resolve, name, payload)
             except ScopeError as exc:
                 result = {"status": "denied", "reason": str(exc)}
+            if follow is True and result.get("status") == "succeeded":
+                ref = result.get("evidence_ref")
+                recall = {"status": "unknown", "reason": "missing_send_receipt"}
+                if result.get("evidence_type") == "native_message_id" and ref:
+                    try:
+                        recall = await propose(settings, scope, resolve, "qq_delete_msg", {"message_ref": ref})
+                    except ScopeError as exc:
+                        recall = {"status": "denied", "reason": str(exc)}
+                result = {"status": recall["status"], "send": result, "recall": recall}
             return json.dumps(result, ensure_ascii=False)
 
         # The model can propose a private review, never approve or run the protected action.
@@ -456,6 +529,7 @@ async def propose(settings: Settings, scope: Scope, resolve, name: str, args: di
         spec = specs.get(name)
         if spec is None or not Draft202012Validator(spec.input_schema).is_valid(args):
             raise ScopeError("not_granted_or_invalid_arguments")
+        await _check_direct_target(db, scope, spec, args)
         answer = args.get("verification_answer")
         if answer:
             if not isinstance(answer, str) or not scope.origin.startswith("turn:"):
@@ -650,6 +724,7 @@ async def dispatch(
             ):
                 raise ScopeError("permission_changed")
             args = json.loads(SecretBox(settings).decrypt(p["sealed"]))
+            await _check_direct_target(db, scope, spec, args)
             if decision == "confirm":
                 review = await review_objects(
                     db, target, str(op.subject_id), args, settings=settings

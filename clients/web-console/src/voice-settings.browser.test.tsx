@@ -646,3 +646,31 @@ describe('语音设置：保存前拦截与字段级错误', () => {
     expect(page.url()).not.toContain('published');
   }, TIMEOUT);
 });
+
+it('QQ 私窗按次确认和自主发送分开，撤销发送时联动收回自动撤回', async (ctx) => {
+  if (skip(ctx)) return;
+  const { page } = await openDialogue();
+  const grant = { revision: 1, tools: ['qq_send_msg'], target_window_id: 'q' };
+  let saved: unknown;
+  await page.route('**/v1/settings/qq-capabilities', r => r.fulfill({ json: {
+    catalog: [], operations: [], windows: [{id:'q', title:'示例窗口', channel:'onebot', visibility:'subject_private', bound:true}],
+  } }));
+  await page.route('**/v1/settings/qq-capabilities/windows/q', r => {
+    if (r.request().method() === 'PUT') saved = r.request().postDataJSON();
+    return r.fulfill({ json: saved ?? grant });
+  });
+  await page.getByText('QQ 能力、窗口授权与操作回执', {exact:true}).click();
+  await page.getByLabel('来源窗口').selectOption('q');
+  const send = page.getByLabel('额外发送文字');
+  const undo = page.getByLabel('撤回工具刚发的消息');
+  expect(await send.inputValue()).toBe('ask');
+  expect(await undo.inputValue()).toBe('off');
+  await send.selectOption('auto');
+  await undo.selectOption('auto');
+  await page.getByRole('button',{name:'保存 2 项授权'}).click();
+  await expect.poll(() => saved).toMatchObject({
+    automatic:['qq_send_msg','qq_delete_msg'], target_window_id:'q', revision:1,
+  });
+  await send.selectOption('off');
+  expect(await undo.inputValue()).toBe('ask');
+}, TIMEOUT);

@@ -177,3 +177,89 @@ async def test_lost_process_claim_only_observed_and_late_receipt_wins_once(logge
                 select(DeliveryReceiptRow.state).where(DeliveryReceiptRow.operation_id == oid)
             )
         ).all() == ["unknown", "submitted"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["pair", "lost", "revoked", "review", "forbidden"])
+async def test_same_window_send_then_recall_uses_only_verified_receipt(logged_in, monkeypatch, case):
+    import json
+
+    import httpx
+    from connectors.onebot.connector import OneBotConfig, OneBotV11Connector
+
+    from ling.infra.models import Turn
+
+    env = logged_in
+    settings = env.app.state.settings
+    await _bind_model(env, enabled=True)
+    url = "/v1/settings/qq-capabilities/windows/qa_pair"
+    headers = {"Origin": str(env.client.base_url).rstrip("/")}
+    async with session_scope() as db:
+        db.add(ConnectorInstance(scope="onebot", instance_id="pair", display_name="实例"))
+        await db.flush()
+        db.add(Window(
+            id="qa_pair", actor_id=settings.actor_id, persona_id=settings.persona_id,
+            subject_id="qa_s", title="测试", channel="onebot", visibility="subject_private",
+            origin_status="known", origin_scope="onebot", origin_instance_id="pair",
+            platform_account_ref="800001", connector_window_ref="qa:private:200001",
+        ))
+        await db.flush()
+        db.add(Turn(id="qa_tid", window_id="qa_pair", client_turn_id="test", state="generating"))
+    tools = ["qq_send_msg", "qq_delete_msg"]
+    mode = {"automatic": tools} if case != "review" else {}
+    if case == "forbidden":
+        mode = {"automatic": ["qq_membership_apply"]}
+    response = await env.client.put(url, json={"revision": 0, "tools": tools, **mode}, headers=headers)
+    if case == "forbidden":
+        assert response.status_code == 422
+        assert (await env.client.get(url)).json()["revision"] == 0
+        return
+    assert response.status_code == 200, response.text
+    calls = []
+
+    async def handle(request):
+        action = request.url.path[1:]
+        args = json.loads(request.content)
+        if action == "get_login_info":
+            data = {"user_id": "800001"}
+        elif action == "get_version_info":
+            data = {"app_name": "NapCat.Onebot", "protocol_version": "v11", "app_version": "4.18.28"}
+        else:
+            calls.append((action, args))
+            if case == "revoked":
+                r = await env.client.put(url, json={"revision": 1, "tools": []}, headers=headers)
+                assert r.is_success
+            data = {} if case == "lost" or action == "delete_msg" else {"message_id": "27548"}
+        return httpx.Response(200, json={"retcode": 0, "status": "ok", "data": data})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        connector = OneBotV11Connector(OneBotConfig(
+            self_id="800001", instance_id="qa", api_base="https://synthetic.invalid"), http=client)
+        async with session_scope() as db:
+            window = await db.get(Window, "qa_pair")
+        specs = {spec.tool_id: (spec, handler) for spec, handler in await actions.project_tools(
+            settings=settings, source=window, subject="qa_s", origin="turn:qa_tid", resolve=lambda w: connector)}
+        spec, send = specs["qq_send_msg"]
+        if case == "review":
+            assert "recall_after_send" not in spec.input_schema["properties"]
+            assert json.loads(await send({"text": "示例"}))["status"] == "awaiting_confirmation"
+            assert not calls
+            return
+        assert "destination_ref" not in spec.input_schema["properties"]
+        assert "recall_after_send" in spec.input_schema["properties"]
+        assert json.loads(await send({"text": "示例", "destination_ref": "qr_" + "1"*40}))["status"] == "denied"
+        assert json.loads(await specs["qq_delete_msg"][1]({"message_ref": "qr_" + "2"*40}))["status"] == "denied"
+        assert not calls
+        args = {"text": "示例", "recall_after_send": True}
+        outcome = json.loads(await send(args))
+        assert calls[0][0] == "send_msg" and str(calls[0][1]["user_id"]) == "200001"
+        if case == "pair":
+            assert outcome["status"] == "succeeded" and outcome["send"]["state"] == "succeeded"
+            assert outcome["recall"]["evidence_type"] == "native_recall_receipt"
+            assert calls[1][0] == "delete_msg" and str(calls[1][1]["message_id"]) == "27548"
+            await send(args)
+            assert len(calls) == 2
+        else:
+            assert len(calls) == 1 and outcome["status"] != "succeeded"
+            if case == "revoked":
+                assert outcome["send"]["status"] == "succeeded"

@@ -2846,7 +2846,7 @@ export type QQDeviceGrant = {search_names?:string[]; client_kind?:"windows_uia"|
 export type QQWindow = {instance_id?:string; receiver?:string; id:string; title:string; channel:string; visibility:string; subject_id:string; bound:boolean; grant_revision:number};
 export type QQCapability = {tool_id:string; capability_id:string; channel:string; grant_key:string; label:string; category:string;
   action:string|null; versions?:string[]; model_callable:boolean; requires_confirmation:boolean; effect:string; route:string; evidence:string; live_verified?:boolean};
-export type QQGrant = {revision:number; tools:string[]; target_window_id:string|null; last_projection?:{at:string;forwarded:string[];has_wire:boolean;names_complete:boolean;gate?:string}|null};
+export type QQGrant = {revision:number; tools:string[]; automatic?:string[]; target_window_id:string|null; last_projection?:{at:string;forwarded:string[];has_wire:boolean;names_complete:boolean;gate?:string}|null};
 export type QQOperation = {id:string; state:string; digest:string; summary:string; tool_id:string; window_id:string; target_window_id?:string;
   evidence_type?:string; evidence_ref?:string; arguments?:Record<string, unknown>; objects?:Record<string,string>; can_confirm?:boolean; receipts?:Array<{state:string; observed_at:string; evidence_type?:string; evidence_ref?:string}>};
 export type QQCapabilityOverview = {catalog:QQCapability[]; windows:QQWindow[]; operations:QQOperation[]};

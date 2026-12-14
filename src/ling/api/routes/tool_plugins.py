@@ -83,6 +83,7 @@ class QQGrantRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     revision: int = Field(ge=0)
     tools: list[str] = Field(max_length=512)
+    automatic: list[str] = Field(default_factory=list, max_length=2)
     target_window_id: str | None = Field(default=None, max_length=64)
 
 
