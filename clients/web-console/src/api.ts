@@ -35,6 +35,7 @@ import type {
   QuickConfigPreview,
   ProfileUsage,
   ResolveResponse,
+  ModelPatch,
   SlotDraftInput,
   SecretStatus,
   SessionRecord,
@@ -1163,6 +1164,9 @@ export const api = {
   },
 
   /* ------------------------------------------------------------ 设置 */
+  saveModels(payload: ModelPatch & { expected_revision: number }): Promise<{ published_revision: number }> {
+    return request('/v1/settings/models', jsonInit('PUT', payload));
+  },
   settingsConfig(): Promise<SettingsConfig> {
     return request<SettingsConfig>('/v1/settings/config');
   },
@@ -1387,12 +1391,7 @@ export const api = {
    * 但回退规则**不在浏览器里实现**——服务端用与保存完全相同的合并 + 解析
    * 跑一遍，前端只显示结论。各算一次迟早不一致，而那种不一致查不出来。
    */
-  settingsResolve(payload: {
-    providers?: ProviderDraftInput[];
-    profiles?: ProfileDraftInput[];
-    slots?: SlotDraftInput[];
-    test_mode?: boolean;
-  }): Promise<ResolveResponse> {
+  settingsResolve(payload: ModelPatch & { slots?: SlotDraftInput[] }): Promise<ResolveResponse> {
     return request<ResolveResponse>('/v1/settings/resolve', jsonInit('POST', payload));
   },
   /**

@@ -34,6 +34,9 @@ interface Props {
   resolutions: ProfileResolution[];
   saving: boolean;
   dirtyCount: number;
+  reviewLabel?: string;
+  sharedUses?: string[];
+  feedback?: string;
   onCreate: (provider: ProviderDraftInput) => void;
   onPatch: (providerId: string, patch: Partial<ProviderDraftInput>) => void;
   onSecretsChanged: (status: SecretStatus) => void;
@@ -232,6 +235,8 @@ function EditProviderForm({
   profiles = [],
   saving,
   dirtyCount,
+  reviewLabel,
+  sharedUses,
   onPatch,
   onSecretsChanged,
   onProbe,
@@ -318,6 +323,11 @@ function EditProviderForm({
     <div className="ms-drawer__surface-content">
       <div className="ms-drawer__body">
         <fieldset className="ms-drawer__editor" disabled={readOnly || saving}>
+          {sharedUses && sharedUses.length > 0 && <section className="ms-drawer__section">
+            <h3>共用此连接</h3>
+            {sharedUses.map(line => <div key={line} className="ms-hint">{line}</div>)}
+            <p className="ms-hint ms-hint--warn">改地址、换密钥或停用连接会影响以上分配。只想调整一项时可新建连接。</p>
+          </section>}
           <ProviderFields provider={provider} kindOptions={kindOptions} editing onPatch={patch} />
           <ShapeHint provider={provider} />
 
@@ -329,7 +339,7 @@ function EditProviderForm({
               </span>
             </div>
             {pendingTarget ? (
-              <p className="ms-hint ms-hint--warn">连接改动尚未发布。若新地址使用不同密钥，请新增供应商，避免替换当前连接的密钥。</p>
+              <p className="ms-hint ms-hint--warn">{reviewLabel ? '新地址会沿用现有密钥。请确认地址可信，或新增连接。' : '连接改动尚未发布。若新地址使用不同密钥，请新增供应商，避免替换当前连接的密钥。'}</p>
             ) : null}
             <div className="ms-drawer__inline">
               <input
@@ -364,7 +374,7 @@ function EditProviderForm({
               </button>
               <span role="status"><ProviderProbePill probe={currentProbe} /></span>
             </div>
-            {dirty ? <p className="ms-hint">发布供应商配置后即可探测新端点。</p> : null}
+            {dirty ? <p className="ms-hint">{reviewLabel ? '保存连接后可以测试新地址。' : '发布供应商配置后即可探测新端点。'}</p> : null}
             {!dirty && !supportsCatalog ? <p className="ms-hint">此协议的模型请手动添加，可逐个测试已保存的模型。</p> : null}
             {currentProbe && !currentProbe.ok && currentProbe.detail ? <p className="ms-error-text">{currentProbe.detail}</p> : null}
             {discovered.length > 0 ? (
@@ -490,7 +500,7 @@ function EditProviderForm({
           disabled={readOnly || saving || secretBusy || dirtyCount === 0}
           onClick={onReview}
         >
-          核对改动
+          {reviewLabel ?? '核对改动'}
         </button>
       </footer>
     </div>
@@ -540,9 +550,10 @@ export function ProviderDrawer({ knownKinds, providers, provider, onCreate, ...p
       <div className="ms-drawer__surface">
         <header className="ms-drawer__head">
           <div>
+            {props.feedback && <p className="ms-error-text" role="alert">{props.feedback}</p>}
             <h2 id="ms-drawer-title">{provider ? `配置供应商 · ${provider.provider_id}` : '新增供应商'}</h2>
             <p id="ms-drawer-desc">
-              {props.readOnly ? '仅所有者可修改和测试供应商。' : provider ? '密钥单独保存，立即生效。连接和模型清单随草稿发布。' : '选择接口协议并填写供应商的连接信息。'}
+              {props.readOnly ? '仅所有者可修改和测试供应商。' : provider ? props.reviewLabel ? '密钥单独保存，立即生效。' : '密钥单独保存，立即生效。连接和模型清单随草稿发布。' : '选择接口协议并填写供应商的连接信息。'}
             </p>
           </div>
           <button ref={closeRef} type="button" className="ms-icon-btn ms-drawer__close" aria-label="关闭供应商配置" disabled={props.saving} onClick={close}>×</button>

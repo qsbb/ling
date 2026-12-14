@@ -37,6 +37,8 @@ import {
   type PanelMessage,
 } from './model-settings/shared';
 import '../model-settings.css';
+import { ModelDistribution } from './model-settings/ModelDistribution';
+import { isDistribution } from './model-settings/ModelSave';
 
 interface SettingsPageProps {
   owner: boolean;
@@ -233,7 +235,7 @@ export function SettingsPage({ owner, onBack, onTestMode }: SettingsPageProps) {
 
   // 把结果绑定到请求时那份草稿。连续选择、预览失败或撤销时立即回到已发布值，
   // 不让上一份预览冒充新草稿。初次加载直接复用 /config，无需额外请求。
-  const routeDirty = changes?.routeDirty ?? false;
+  const routeDirty = !config?.model_routing && (changes?.routeDirty ?? false);
   const [preview, setPreview] = useState<{ draft: typeof routeDraft; result: ResolveResponse | null }>();
   const [retry, setRetry] = useState(0);
   useEffect(() => {
@@ -474,6 +476,13 @@ export function SettingsPage({ owner, onBack, onTestMode }: SettingsPageProps) {
         </div>
       </div>
     );
+  }
+
+  // 旧服务端不认识固定、默认、场景分配和带修订检查的保存接口。
+  if (isDistribution(config)) {
+    return <ModelDistribution config={config} owner={owner} onBack={onBack}
+      usage={usage} profileUsage={profileUsage} health={health}
+      onConfig={next => { setConfig(next); onTestMode(next.test_mode); }} />;
   }
 
   const warnings = issues.filter((issue) => issue.severity === 'warning');

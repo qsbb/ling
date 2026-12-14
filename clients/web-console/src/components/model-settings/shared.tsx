@@ -146,7 +146,7 @@ export function configuredFallback(
   const followsAction = key === 'dialogue.group' && own?.mode !== 'explicit'
     && route?.source === 'inherited' && route.follows === 'life.action';
   const profile = followsAction ? profiles.find((item) => item.profile === 'life.action') : own;
-  if (profile?.mode !== 'explicit' || !profile.fallback_provider_id || !profile.fallback_model_id) return null;
+  if ((profile?.mode !== 'explicit' && profile?.mode !== 'fixed') || !profile.fallback_provider_id || !profile.fallback_model_id) return null;
   return { provider_id: profile.fallback_provider_id, model_id: profile.fallback_model_id };
 }
 

@@ -153,7 +153,23 @@ export function useLocationHref(): string {
   return useSyncExternalStore(subscribe, getSnapshot, () => '/');
 }
 
+/** 设置编辑器可先在原位提示，确认后才执行同一次导航。 */
+export function onNavigationAttempt(guard: (proceed: () => void) => void) {
+  const intercept = (event: Event) => {
+    event.preventDefault();
+    guard((event as CustomEvent<() => void>).detail);
+  };
+  window.addEventListener('ling:before-navigate', intercept);
+  return () => window.removeEventListener('ling:before-navigate', intercept);
+}
+
 export function navigate(path: string, options: { replace?: boolean } = {}): void {
+  const proceed = () => visit(path, options);
+  const event = new CustomEvent('ling:before-navigate', { cancelable: true, detail: proceed });
+  if (window.dispatchEvent(event)) proceed();
+}
+
+function visit(path: string, options: { replace?: boolean }) {
   if (options.replace) {
     window.history.replaceState(null, '', path);
   } else {

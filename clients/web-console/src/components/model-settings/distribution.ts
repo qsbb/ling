@@ -1,0 +1,160 @@
+import type {
+  ModelPatch, ModelRef, ModelRouting, ProfileDraftInput, ProviderDraftInput,
+  ResolveResponse, Scene, SettingsConfig, SpeechChoice, SpeechEndpoint,
+} from '../../types';
+import { configuredFallback, providerEquals, providerHasCapability, roleMeta, toProviderDraft } from './shared';
+import type { PickerItem } from './ModelPicker';
+
+export type Config = SettingsConfig & { model_routing: ModelRouting; speech_endpoints: SpeechEndpoint[] };
+export const speech = 'dialogue.fast';
+export const chains = [
+  { title: '生活规划', hint: '日程安排与临时调整', roles: ['life.plan'] },
+  { title: '自主行为', hint: '行动判断、群聊选话', roles: ['life.action', 'dialogue.group'] },
+  { title: '语言与互动', hint: '回复与主动发言', roles: [speech] },
+  { title: '反思记忆', hint: '提炼和检索记忆', roles: ['memory.extract', 'memory.embed', 'memory.rerank'] },
+  { title: '感知与语音', hint: '图像与音视频', roles: ['perception.vision', 'perception.video', 'speech.asr', 'speech.tts'] },
+];
+const names: Record<string, string> = {
+  [speech]: '说话模型', 'dialogue.group': '群聊选话', 'memory.embed': '记忆嵌入',
+  'memory.rerank': '结果重排', 'perception.vision': '图片理解', 'perception.video': '视频理解',
+};
+export const roleName = (key: string) => names[key] ?? roleMeta(key)?.label ?? key;
+export const scenes: Record<Scene, string> = { message: '消息对话', realtime: '实时交谈', live: '直播发言' };
+export const sceneKeys = Object.keys(scenes) as Scene[];
+export const textRoles = ['life.plan', 'life.action', 'dialogue.group', speech, 'memory.extract'];
+export const isMedia = (role: string) => role.startsWith('perception.');
+export const routeOf = (cfg: Pick<Config, 'profile_resolutions'>, role: string) =>
+  cfg.profile_resolutions.find(r => r.profile === role);
+export const own = (cfg: Config, role: string) => cfg.profiles.find(p => p.profile === role);
+export const modelKey = (ref?: ModelRef | null) =>
+  ref?.provider_id && ref.model_id ? JSON.stringify([ref.provider_id, ref.model_id]) : '';
+export const describe = (ref?: ModelRef | null) => ref?.model_id ? `${ref.model_id} · ${ref.provider_id}` : '未分配';
+export const backupOf = (ref?: SpeechChoice) =>
+  ref?.fallback_provider_id && ref.fallback_model_id ?
+    { provider_id: ref.fallback_provider_id, model_id: ref.fallback_model_id } : null;
+export const choice = (ref: ModelRef, backup?: ModelRef | null): SpeechChoice => ({
+  provider_id: ref.provider_id, model_id: ref.model_id, fallback_provider_id: backup?.provider_id || null,
+  fallback_model_id: backup?.model_id || null,
+});
+export const profile = (role: string, mode: ProfileDraftInput['mode'], ref?: SpeechChoice): ProfileDraftInput => ({
+  profile: role, mode, enabled: true, ...choice(ref ?? { provider_id: '', model_id: '' }, backupOf(ref)),
+});
+export function groupLabel(config: Config, keys: string[]) {
+  const labels = keys.map(key => config.speech_endpoints.find(e => e.key === key)?.label ?? '已移除');
+  return labels.length > 2 ? `${labels[0]}等 ${labels.length} 个渠道` : labels.join('、');
+}
+export function sourceName(config: Config, ep: SpeechEndpoint) {
+  if (ep.source === 'group') {
+    const group = config.model_routing.groups.find(g => g.endpoints.includes(ep.key));
+    return group ? `自选 · ${groupLabel(config, group.endpoints)}` : '自选分组';
+  }
+  if (ep.source === 'scene') return scenes[ep.scene];
+  return own(config, speech)?.mode === 'default' ? '说话模型 · 跟随默认' : '说话模型';
+}
+export function source(cfg: Config, role: string) {
+  const row = routeOf(cfg, role);
+  const binding = own(cfg, role);
+  if (role === speech && cfg.model_routing.paused) return '已暂停';
+  if (cfg.memory_sources?.[role] === 'env') return '环境变量';
+  if (row?.enabled === false) return '已停用';
+  if (row?.fell_back) return '已回退';
+  if (!row?.effective) return binding || textRoles.includes(role) ? '待配置' : '未启用';
+  if (binding?.mode === 'default') return '跟随默认';
+  if (binding?.mode === 'action') return '跟随行动判断';
+  if (row.source === 'inherited' && row.follows) return '沿用 · ' + roleName(row.follows);
+  if (row.source === 'legacy_fallback') return '沿用 · 说话模型';
+  if (row.source === 'slot') return '沿用 · ' + (cfg.slots.find(s => s.slot === row.slot)?.label ?? '原设置');
+  return '单独指定';
+}
+export function followsDefault(cfg: Config, role: string): boolean {
+  const item = own(cfg, role);
+  if (item?.enabled === false) return false;
+  if (item?.mode === 'default') return true;
+  const row = routeOf(cfg, role);
+  if (row?.source === 'legacy_fallback') return followsDefault(cfg, speech);
+  return !!(row?.source === 'inherited' && row.follows && followsDefault(cfg, row.follows));
+}
+
+export function modelOptions(config: Config, role: string, providers: ProviderDraftInput[], current?: ModelRef | null) {
+  const refs = new Map<string, ModelRef>();
+  const items: PickerItem[] = [];
+  const add = (ref: ModelRef | null | undefined) => {
+    const key = modelKey(ref);
+    if (!key || !ref || refs.has(key)) return;
+    const p = providers.find(p => p.provider_id === ref.provider_id);
+    const capable = p && providerHasCapability(p, config.profile_capabilities?.[role] ?? 'chat');
+    if (!capable && key !== modelKey(current)) return;
+    refs.set(key, { provider_id: ref.provider_id, model_id: ref.model_id });
+    const model = p?.models?.find(m => m.model_id === ref.model_id);
+    items.push({
+      id: key, label: ref.model_id, brand: ref.provider_id,
+      icon: p?.kind === 'local' ? 'local' : p?.kind === 'openai_compatible' ? 'model' : 'cloud',
+      disabled: !capable || !p.enabled || (p.kind === 'fake' && !config.test_mode) || model?.enabled === false,
+    });
+  };
+  for (const p of providers) for (const model of p.models ?? []) add({ provider_id: p.provider_id, model_id: model.model_id });
+  const routing = config.model_routing;
+  for (const ref of [...config.profiles, ...Object.values(routing.scenes), ...routing.groups]) {
+    add(ref);
+    add(backupOf(ref));
+  }
+  for (const row of config.profile_resolutions) add(row.effective);
+  add(routing.default_model);
+  add(current);
+  return { items, refs };
+}
+
+export function connectionUses(cfg: Config, id: string) {
+  const uses = new Map<string, Set<string>>();
+  const add = (ref: ModelRef | null | undefined, label: string) => {
+    if (!ref?.model_id || ref.provider_id !== id) return;
+    const set = uses.get(ref.model_id) ?? new Set<string>();
+    set.add(label);
+    uses.set(ref.model_id, set);
+  };
+  const routing = cfg.model_routing;
+  add(routing.default_model, '默认模型');
+  for (const row of cfg.profile_resolutions) {
+    const label = roleName(row.profile);
+    add(row.effective, label);
+    add(own(cfg, row.profile), label);
+    add(configuredFallback(cfg.profiles, row.profile, row), label + '备用');
+  }
+  const scoped = (value: SpeechChoice | undefined, name: string) => {
+    add(value, name);
+    add(backupOf(value), name + '备用');
+  };
+  for (const key of sceneKeys) scoped(routing.scenes[key], scenes[key]);
+  for (const g of routing.groups) scoped(g, groupLabel(cfg, g.endpoints));
+  return [...uses].map(([model, labels]) => `${model} · ${[...labels].join('、')}`);
+}
+
+export function readMatches(view: Config, patch: ModelPatch, preview?: ResolveResponse) {
+  if (patch.test_mode !== undefined && view.test_mode !== patch.test_mode) return false;
+  if (patch.log_access_denials !== undefined && view.log_access_denials !== patch.log_access_denials) return false;
+  for (const p of patch.providers ?? []) {
+    const read = view.providers.find(v => v.provider_id === p.provider_id);
+    if (!read || !providerEquals(toProviderDraft(read), p)) return false;
+  }
+  for (const p of patch.profiles ?? []) {
+    const read = own(view, p.profile);
+    if (p.mode === 'unbound' ? !!read : !read || p.mode !== read.mode || p.enabled !== read.enabled
+      || modelKey(p) !== modelKey(read) || modelKey(backupOf(p)) !== modelKey(backupOf(read))) return false;
+  }
+  const same = (a?: SpeechChoice, b?: SpeechChoice) =>
+    modelKey(a) === modelKey(b) && modelKey(backupOf(a)) === modelKey(backupOf(b));
+  const want = patch.model_routing;
+  const got = view.model_routing;
+  if (want && (want.paused !== got.paused || modelKey(want.default_model) !== modelKey(got.default_model)
+    || sceneKeys.some(k => !same(want.scenes[k], got.scenes[k]))
+    || want.groups.length !== got.groups.length
+    || want.groups.some((g, i) => !same(g, got.groups[i]) ||
+      JSON.stringify(g.endpoints) !== JSON.stringify(got.groups[i]?.endpoints)))) return false;
+  return !preview || (preview.profile_resolutions.every(r => {
+    const read = routeOf(view, r.profile);
+    return read?.source === r.source && modelKey(read.effective) === modelKey(r.effective);
+  }) && preview.speech_endpoints?.every(e => {
+    const read = view.speech_endpoints.find(x => x.key === e.key);
+    return read?.source === e.source && modelKey(read.effective) === modelKey(e.effective);
+  }));
+}

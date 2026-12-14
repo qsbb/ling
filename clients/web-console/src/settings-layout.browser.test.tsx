@@ -1532,3 +1532,217 @@ describe('模型设置 · 首选与回退', () => {
     expect(await page.getByRole('button', { name: '新增', exact: true }).count()).toBe(0);
   }, TIMEOUT);
 });
+
+function distributionConfig() {
+  const base = modelSettings();
+  const { providers } = base;
+  const standard = { ...everyday, fallback_provider_id: null, fallback_model_id: null };
+  const model_routing: import('./types').ModelRouting = {
+    default_model: everyday, paused: false,
+    scenes: { realtime: { ...standard, model_id: 'composer' } }, groups: [],
+  };
+  const speech_endpoints: import('./types').SpeechEndpoint[] = [
+    { key: 'message:onebot:default', scene: 'message', label: 'QQ · OneBot' },
+    { key: 'message:wechat', scene: 'message', label: '微信消息' },
+    { key: 'message:web', scene: 'message', label: '网页聊天' },
+    { key: 'realtime:web', scene: 'realtime', label: '网页语音通话' },
+    { key: 'realtime:embodiment', scene: 'realtime', label: '具身交谈' },
+    { key: 'live:custom_http:room', scene: 'live', label: '直播间' },
+  ].map(e => ({ ...e, scene: e.scene as import('./types').Scene, available: true, reason: '',
+    source: e.scene === 'realtime' ? 'scene' : 'speech', effective: e.scene === 'realtime' ? studio : everyday }));
+  const roles = ['life.plan', 'life.action', 'dialogue.fast', 'dialogue.group'];
+  return {
+    ...base, model_routing, speech_endpoints,
+    providers: [...providers, { ...providers[0]!, provider_id: 'green', kind: 'local' }],
+    profiles: roles.map(profile => ({ ...standard, profile, enabled: true,
+      mode: profile === 'dialogue.group' ? 'action' : 'default', provider_id: '', model_id: '' })),
+    profile_resolutions: base.profile_resolutions.map(row => roles.includes(row.profile)
+      ? { ...row, effective: everyday, slot: null, source: 'inherited', follows: row.profile === 'dialogue.group' ? 'life.action' : null }
+      : row),
+  };
+}
+
+async function openDistribution(width: number, owner = true) {
+  const config = distributionConfig();
+  const page = await openSettings('/settings/model?tab=profiles', { width, height: 880 }, '.ms-routing', (path) => {
+    if (!owner && path === '/v1/auth/me') return {
+      user: { id: 'u2', role: 'operator', username: 'reader', subject_id: 's2', must_change_password: false },
+      csrf_token: 'reader', config_revision: 7, test_mode: false,
+    };
+    if (path === '/v1/settings/config') return config;
+    if (path === '/v1/settings/usage') return { usage: { studio: { used_tokens: 4212 } } };
+  });
+  page.setDefaultTimeout(4500);
+  return { config, page };
+}
+
+describe('模型分工与场景选择', () => {
+  it('只展示已分配场景，搜索并区分同型号，收到保存响应后还要回读', async ctx => {
+    if (skip(ctx)) return;
+    const { page, config } = await openDistribution(1340);
+    const ui = page.locator('.ms-routing');
+    const writes: unknown[] = [];
+    let release!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    await page.route('**/v1/settings/resolve', route => {
+      const changes = route.request().postDataJSON();
+      const picked = changes.model_routing.groups[0];
+      return route.fulfill(json({ ...config, ...changes, speech_endpoints: config.speech_endpoints.map(e =>
+        picked.endpoints.includes(e.key) ? { ...e, source: 'group', effective: picked } : e) }));
+    });
+    await page.route('**/v1/settings/models', route => {
+      const data = route.request().postDataJSON();
+      writes.push(data);
+      config.model_routing = data.model_routing;
+      config.revision++;
+      const picked = config.model_routing.groups[0]!;
+      for (const e of config.speech_endpoints) {
+        if (picked.endpoints.includes(e.key)) { e.source = 'group'; e.effective = picked; }
+      }
+      return route.fulfill(json({ published_revision: config.revision }));
+    });
+    await page.route('**/v1/settings/config', async route => {
+      await hold;
+      await route.fulfill(json(config));
+    });
+    expect(await ui.locator('.lx-chain').count()).toBe(5);
+    expect(await page.getByRole('tab').count()).toBe(0);
+    expect(await ui.innerText()).not.toMatch(/默认槽位|供应商与模型|发布与回滚/);
+    expect(await ui.locator('.lx-scene').count()).toBe(1);
+    await ui.getByText('添加分组').click();
+    await ui.getByText('选择渠道（可多选）').click();
+    await ui.getByRole('checkbox', { name: /OneBot/ }).check();
+    await ui.getByRole('checkbox', { name: /微信消息/ }).check();
+    await ui.getByText('完成选择').click();
+    const primary = ui.getByRole('button', { name: /^首选模型/ });
+    await primary.click();
+    const search = ui.getByRole('combobox');
+    await search.fill('swift green');
+    expect(await ui.getByRole('option').count()).toBe(1);
+    await search.press('ArrowDown');
+    expect(writes).toHaveLength(0);
+    await search.press('Enter');
+    expect(await primary.innerText()).toContain('green');
+    await primary.click();
+    expect(await ui.getByRole('option', { selected: true }).count()).toBe(1);
+    expect(await ui.getByRole('option', { selected: true }).innerText()).toContain('green');
+    expect(await ui.locator('[role=option]:disabled').count()).toBe(2);
+    await search.fill('missing');
+    expect(await ui.getByText('没有匹配的结果').count()).toBe(1);
+    await ui.getByLabel('清空搜索').click();
+    await search.press('Escape');
+    expect(await primary.innerText()).toContain('green');
+    await ui.getByRole('button', { name: '保存', exact: true }).click();
+    await expect.poll(() => writes.length).toBe(1);
+    expect(writes[0]).toMatchObject({ expected_revision: 7, model_routing: {
+      groups: [{ endpoints: ['message:onebot:default', 'message:wechat'], provider_id: 'green', model_id: 'swift' }],
+    } });
+    expect(await ui.getByText('已保存').count()).toBe(0);
+    release();
+    await ui.getByText('已保存').waitFor();
+    await ui.getByText('查看分配').click();
+    await ui.getByLabel('搜索平台或场景').fill('微信');
+    expect(await ui.locator('.lx-row').innerText()).toContain('green');
+    expect(await ui.locator('.lx-row').innerText()).toContain('自选');
+    expect(writes).toHaveLength(1);
+  }, TIMEOUT);
+
+  it('窄屏深色与减少动态，键盘跳过失效项，点外部或取消不提交', async ctx => {
+    if (skip(ctx)) return;
+    const { page } = await openDistribution(320);
+    await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
+    const writes = recordWrites(page);
+    const ui = page.locator('.ms-routing');
+    await ui.locator('.lx-chain').filter({ hasText: '语言与互动' }).click();
+    await ui.getByText('添加分组').click();
+    await ui.getByRole('button', { name: /^首选模型/ }).click();
+    const search = ui.getByRole('combobox');
+    await search.press('ArrowDown');
+    await search.press('ArrowDown');
+    await search.press('ArrowDown');
+    expect(await ui.locator('[data-cursor]').innerText()).toContain('green');
+    expect(await ui.getByRole('option', { selected: true }).count()).toBe(0);
+    const rect = await ui.locator('.lx-fly').boundingBox();
+    expect(rect!.x).toBeGreaterThanOrEqual(0);
+    expect(rect!.x + rect!.width).toBeLessThanOrEqual(320);
+    expect(await ui.locator('.lx-opt').first().evaluate(e => getComputedStyle(e).transitionDuration)).toBe('0s');
+    await ui.locator('.lx-head h2').click();
+    expect(await search.count()).toBe(0);
+    await ui.getByRole('button', { name: '取消', exact: true }).click();
+    await ui.getByText('全部链路').click();
+    expect(await ui.locator('.lx-chain:visible').count()).toBe(5);
+    expect(writes).toHaveLength(0);
+  }, TIMEOUT);
+
+  it('只读账号可查来源，不能更换或分配', async ctx => {
+    if (skip(ctx)) return;
+    const { page } = await openDistribution(1340, false);
+    const ui = page.locator('.ms-routing');
+    expect(await ui.getByText('添加分组').count()).toBe(0);
+    expect(await ui.getByLabel('更换默认模型').count()).toBe(0);
+    expect(await ui.locator('.lx-pick').isDisabled()).toBe(true);
+    await ui.getByText('查看分配').click();
+    expect(await ui.locator('.lx-row').count()).toBe(6);
+  }, TIMEOUT);
+});
+
+describe('模型分工与场景选择 · 保护未保存的更改', () => {
+  it('在不同连接各接入一次型号，保留两个选择并说明备用影响', async ctx => {
+    if (skip(ctx)) return;
+    const { page, config } = await openDistribution(1340);
+    const ui = page.locator('.ms-routing');
+    let preview: import('./types').ModelPatch = {};
+    await page.route('**/v1/settings/resolve', route => {
+      preview = route.request().postDataJSON();
+      return route.fulfill(json({ ...config, ...preview }));
+    });
+    await ui.locator('.lx-scene').click();
+    await ui.getByRole('button', { name: /^首选模型，/ }).click();
+    await ui.locator('.lx-menu-add button').click();
+    await ui.getByLabel('或填写模型 ID').fill('custom-primary');
+    await ui.getByText('选用此模型').click();
+    await ui.getByText('备用模型', { exact: true }).click();
+    await ui.getByRole('button', { name: /^备用模型，/ }).click();
+    await ui.locator('.lx-menu-add button').click();
+    await ui.getByRole('button', { name: /^连接，/ }).click();
+    await ui.getByRole('option', { name: /green/ }).click();
+    await ui.getByLabel('或填写模型 ID').fill('custom-backup');
+    await ui.getByText('选用此模型').click();
+    await ui.locator('.lx-impact').filter({ hasText: /另一条连接/ }).waitFor();
+    expect(preview.providers?.map(p => p.provider_id)).toEqual(['studio', 'green']);
+    expect(preview.model_routing?.scenes.realtime).toMatchObject({
+      provider_id: 'studio', model_id: 'custom-primary', fallback_provider_id: 'green', fallback_model_id: 'custom-backup',
+    });
+    await page.getByText('对话设置', { exact: true }).first().click();
+    await ui.getByText('继续编辑').click();
+    expect(await ui.getByRole('button', { name: /^首选模型，/ }).innerText()).toContain('custom-primary');
+    await ui.getByRole('button', { name: '取消', exact: true }).click();
+    expect(await ui.locator('.lx-scene').innerText()).toContain('composer');
+  }, TIMEOUT);
+
+  it('超时先回读，回读失败时核对按钮不会重复写入', async ctx => {
+    if (skip(ctx)) return;
+    const { page, config } = await openDistribution(1340);
+    const ui = page.locator('.ms-routing');
+    let reads = 0;
+    let writes = 0;
+    await page.route('**/v1/settings/resolve', route => route.fulfill(json(config)));
+    await page.route('**/v1/settings/models', route => {
+      writes++;
+      config.log_access_denials = route.request().postDataJSON().log_access_denials;
+      config.revision++;
+      return route.abort();
+    });
+    await page.route('**/v1/settings/config', route => ++reads === 1 ? route.abort() : route.fulfill(json(config)));
+    await ui.getByText('其他设置').click();
+    await ui.getByLabel('记录被拒绝的接入请求').uncheck();
+    await ui.getByText('保存', { exact: true }).click();
+    await ui.getByText('核对保存结果').waitFor();
+    expect(await ui.getByText('已保存').count()).toBe(0);
+    await ui.getByText('核对保存结果').click();
+    await ui.getByText('已保存').waitFor();
+    expect(writes).toBe(1);
+    expect(reads).toBe(2);
+    expect(config.log_access_denials).toBe(false);
+  }, TIMEOUT);
+});

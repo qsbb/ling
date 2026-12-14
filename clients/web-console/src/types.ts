@@ -339,7 +339,37 @@ export interface ProfileView {
   mode: BindingMode;
 }
 
-export type BindingMode = 'explicit' | 'slot';
+export type BindingMode = 'explicit' | 'slot' | 'fixed' | 'default' | 'action';
+
+export type ModelRef = { provider_id: string; model_id: string };
+export type Scene = 'message' | 'realtime' | 'live';
+export type SpeechChoice = ModelRef & {
+  fallback_provider_id: string | null;
+  fallback_model_id: string | null;
+};
+export type SpeechGroup = SpeechChoice & { endpoints: string[] };
+export interface ModelRouting {
+  default_model: ModelRef | null;
+  paused: boolean;
+  scenes: Partial<Record<Scene, SpeechChoice>>;
+  groups: SpeechGroup[];
+}
+export interface SpeechEndpoint {
+  key: string;
+  label: string;
+  scene: Scene;
+  available: boolean;
+  source: 'group' | 'scene' | 'speech';
+  effective: ModelRef | null;
+  reason: string;
+}
+export interface ModelPatch {
+  providers?: ProviderDraftInput[];
+  profiles?: ProfileDraftInput[];
+  model_routing?: ModelRouting;
+  test_mode?: boolean;
+  log_access_denials?: boolean;
+}
 
 export type ResolutionSource = 'explicit' | 'slot' | 'inherited' | 'legacy_fallback' | 'unavailable';
 
@@ -427,6 +457,9 @@ export interface QuickConfigPreview {
 }
 
 export interface ResolveResponse {
+  revision?: number;
+  model_routing?: ModelRouting;
+  speech_endpoints?: SpeechEndpoint[];
   schema_version: string;
   slots: SlotView[];
   profile_resolutions: ProfileResolution[];
@@ -945,6 +978,8 @@ export interface OutboundAttachment {
 }
 
 export interface SettingsConfig {
+  model_routing?: ModelRouting;
+  speech_endpoints?: SpeechEndpoint[];
   schema_version: string;
   revision: number;
   test_mode: boolean;
