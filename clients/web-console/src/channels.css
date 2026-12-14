@@ -14,7 +14,7 @@
 .ch-title, .ch-actions, .ch-head, .ch-option-title, .ch-progress { display: flex; align-items: center; gap: 12px; }
 .ch-title h2, .ch-head > div, .ch-option-title h3 { flex: 1; min-width: 0; }
 .ch-panel .ch-option-title { margin-bottom: 16px; justify-content: space-between; }
-.ch-option-title select { width: auto; max-width: 50%; }
+.channels .ch-option-title select.connector-input { width: auto; max-width: min(58%, 24rem); text-overflow: ellipsis; }
 .ch-item { padding: 24px 0; }
 .ch-item + .ch-item, .ch-part { border-top: 1px solid var(--line); }
 .ch-part { margin-top: 22px; padding-top: 22px; }
@@ -125,6 +125,8 @@
 @media (max-width: 720px) {
   .channels h2.page__title { font-size: 18px; }
   .channels .connector-input { min-height: 44px; }
+  .channels .ch-option-title:has(select) { flex-flow: column; align-items: stretch; gap: 12px; }
+  .channels .ch-option-title select.connector-input { width: 100%; max-width: 100%; }
   .channels .connector-field:has(.connector-switch) { grid-template-columns: minmax(0, 1fr) auto; }
   .channels .connector-field__control:has(.connector-switch) { grid-column: 2; grid-row: 1/3; }
 }
