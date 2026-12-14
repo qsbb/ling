@@ -31,6 +31,7 @@ class EmergencyStopRegistry:
         self._path = path
         self._lock = threading.RLock()
         self._stopped_scopes: dict[str, datetime] = {}
+        self._generations: dict[str, str] = {}
 
     @staticmethod
     def _normalize_scope(scope: str) -> str:
@@ -41,11 +42,11 @@ class EmergencyStopRegistry:
         return self._path() if callable(self._path) else self._path
 
     @classmethod
-    def _read_file(cls, path: Path) -> dict[str, datetime]:
+    def _read_state(cls, path: Path) -> tuple[dict[str, datetime], dict[str, str]]:
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
         except FileNotFoundError:
-            return {}
+            return {}, {}
         except RecursionError as exc:
             raise ValueError("急停状态文件嵌套过深") from exc
         if not isinstance(payload, dict) or not isinstance(payload.get("scopes"), dict):
@@ -58,7 +59,25 @@ class EmergencyStopRegistry:
             if activated_at.tzinfo is None:
                 raise ValueError("急停激活时间缺少时区")
             scopes[scope] = activated_at
-        return scopes
+        generations = payload.get("generations", {})
+        if not isinstance(generations, dict) or not all(isinstance(v, str) for v in generations.values()):
+            raise ValueError("急停记录版本无效")
+        return scopes, generations
+
+    def permit(self, scope: str = "global") -> str | None:
+        """停用后再恢复只能取得新凭证，其他会话的局部暂停不影响本会话。"""
+        key = self._normalize_scope(scope)
+        path = self._file_path()
+        with self._lock:
+            try:
+                scopes, generations = (
+                    self._read_state(path) if path is not None else (self._stopped_scopes, self._generations)
+                )
+            except (OSError, ValueError):
+                return None
+            if "global" in scopes or key in scopes:
+                return None
+            return generations.get("global", "") + "/" + generations.get(key, "")
 
     @contextmanager
     def _edit(self) -> Iterator[dict[str, datetime]]:
@@ -68,11 +87,16 @@ class EmergencyStopRegistry:
                 yield self._stopped_scopes
             return
         with lock_json(path):
-            scopes = self._read_file(path)
+            scopes, generations = self._read_state(path)
             previous = scopes.copy()
             yield scopes
             if scopes != previous:
+                for key in scopes.keys() - previous.keys():
+                    generations[key] = scopes[key].isoformat()
+                for key in previous.keys() - scopes.keys():
+                    generations[key] = previous[key].isoformat()
                 atomic_write_json(path, {
+                    "generations": generations,
                     "scopes": {scope: activated_at.isoformat() for scope, activated_at in scopes.items()},
                 })
 
@@ -80,7 +104,9 @@ class EmergencyStopRegistry:
         """激活指定作用域的急停开关。"""
         key = self._normalize_scope(scope)
         with self._edit() as scopes:
-            scopes.setdefault(key, datetime.now(UTC))
+            activated = scopes.setdefault(key, datetime.now(UTC))
+            if self._file_path() is None:
+                self._generations[key] = activated.isoformat()
 
     def clear(self, scope: str = "global") -> None:
         """解除指定作用域的急停开关。"""
@@ -96,7 +122,7 @@ class EmergencyStopRegistry:
                 return self._stopped_scopes.copy()
         try:
             # 读小文件即可，原子替换保证读出的始终是完整的一版。
-            return self._read_file(path)
+            return self._read_state(path)[0]
         except (OSError, ValueError) as exc:
             # 无法确认之前是否已急停时，按全局急停处理，避免故障悄悄恢复工具执行。
             logger.warning("急停状态不可读，按全局急停处理 path=%s type=%s", path, type(exc).__name__)

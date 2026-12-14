@@ -67,8 +67,8 @@ async def test_paused_window_keeps_local_tools_and_never_replays(logged_in, endp
     assert "web_search" in {t["function"]["name"] for t in first["tools"]}
 
 
-@pytest.mark.parametrize("resume", [False, True])
-async def test_pause_invalidates_already_offered_tool(logged_in, endpoint, monkeypatch, resume):
+@pytest.mark.parametrize("case", ["pause", "resume", "emergency_resume"])
+async def test_pause_invalidates_already_offered_tool(logged_in, endpoint, monkeypatch, case):
     env = logged_in
     await _bind_model(env, search_sources=None)
     wid = await _window(env)
@@ -87,13 +87,21 @@ async def test_pause_invalidates_already_offered_tool(logged_in, endpoint, monke
     try:
         await asyncio.wait_for(ready.wait(), 10)
         assert "web_search" in {tool["function"]["name"] for tool in endpoint.requests[0]["tools"]}
-        assert (await _change(env, wid, 0, True)).is_success
-        if resume:
-            assert (await _change(env, wid, 1, False)).is_success
+        if case == "emergency_resume":
+            from ling.kernel.tool_view import EMERGENCY_STOP_FILENAME, EmergencyStopRegistry
+
+            stops = EmergencyStopRegistry(env.settings.data_dir / EMERGENCY_STOP_FILENAME)
+            stops.activate()
+            stops.clear()
+        else:
+            assert (await _change(env, wid, 0, True)).is_success
+            if case == "resume":
+                assert (await _change(env, wid, 1, False)).is_success
     finally:
         release.set()
         await task
-    assert "external_tool_scope" in str(endpoint.requests[1]["messages"])
+    reason = "emergency_stop" if case == "emergency_resume" else "external_tool_scope"
+    assert reason in str(endpoint.requests[1]["messages"])
     assert not called
 
 

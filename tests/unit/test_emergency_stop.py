@@ -25,6 +25,23 @@ OTHER = "win_as_" + "2" * 24
 OWNER = {"Authorization": "Bearer owner"}
 
 
+@pytest.mark.parametrize("persistent", [True, False])
+def test_permit_does_not_revalidate_old_actions_after_stop(tmp_path, persistent):
+    path = tmp_path / EMERGENCY_STOP_FILENAME if persistent else None
+    registry = EmergencyStopRegistry(path)
+    reader = EmergencyStopRegistry(path) if persistent else registry
+    one, two = reader.permit(WINDOW), reader.permit(OTHER)
+    assert one is not None and two is not None
+    registry.activate(WINDOW)
+    assert reader.permit(WINDOW) is None
+    registry.clear(WINDOW)
+    assert reader.permit(WINDOW) not in (None, one) and reader.permit(OTHER) == two
+    registry.activate()
+    assert reader.permit(WINDOW) is None and reader.permit(OTHER) is None
+    registry.clear()
+    assert reader.permit(OTHER) not in (None, two)
+
+
 @pytest.fixture
 def api(tmp_path, monkeypatch):
     settings = Settings(data_dir=tmp_path)
@@ -212,7 +229,9 @@ async def test_intra_batch_emergency_stop_blocks_subsequent_calls(tmp_path, stop
         cancels=turn.CancelRegistry(), settings=settings,
         tool_calls_enabled=True, tool_registry=registry, emergency_stop_registry=stops,
     )
-    ledger = turn._ToolLedger(turn_id="turn-batch-stop", registry=registry)
+    permit = stops.permit(WINDOW)
+    assert permit is not None
+    ledger = turn._ToolLedger(turn_id="turn-batch-stop", registry=registry, permit=permit)
     rounds = turn._ToolRounds()
     rounds.start_batch()
     proposals = [

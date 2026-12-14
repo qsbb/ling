@@ -1523,7 +1523,8 @@ class TurnCoordinator:
                         and config.dialogue.tools_enabled
                         and external_scope
                     )
-                    if not ext_allowed or self._emergency_stops.is_stopped(window_id):
+                    command_permit = self._emergency_stops.permit(window_id)
+                    if not ext_allowed or command_permit is None:
                         delivered = "当前会话未开放外部插件命令，这次没有发送内容。"
                         await self._finalize(
                             derive_input_facts=not quoted_external_content and not focus_only,
@@ -1555,7 +1556,7 @@ class TurnCoordinator:
                                 raise PluginServiceError("插件未启用")
                             if find_command(ext_row, ext_cmd) is None:
                                 raise PluginServiceError("插件没有这个命令")
-                            if self._emergency_stops.is_stopped(window_id) or not await external_allowed(
+                            if self._emergency_stops.permit(window_id) != command_permit or not await external_allowed(
                                 ext_session, actor=self._actor_id, window_id=window_id, subject=subject_id,
                                 revision=window.external_tools_revision,
                                 privacy_revision=audience.revision if audience else None,
@@ -4246,7 +4247,8 @@ class TurnCoordinator:
                 explicit_guidance=guidance if explicit_request else "",
             )
 
-        if self._emergency_stops.is_stopped(window_id or "global"):
+        permit = self._emergency_stops.permit(window_id or "global")
+        if permit is None:
             return unavailable("emergency_stop", "工具调用已暂停，这次没有执行操作。")
 
         enabled = self._tool_calls_enabled
@@ -4330,7 +4332,7 @@ class TurnCoordinator:
                     )):
                         return False
                     live = await published_dialogue_policy(db)
-                return not self._emergency_stops.is_stopped(window_id) and source in search_sources(live, search_key)
+                return self._emergency_stops.permit(window_id) == permit and source in search_sources(live, search_key)
 
             if search_requested:
                 if explicit_search is None:
@@ -4431,6 +4433,7 @@ class TurnCoordinator:
             search_options=len(sources) if explicit_tool_id == WEB_SEARCH_TOOL_ID else 0,
             external_subject_id=audience.subject_id if audience else "",
             external_revision=external_revision,
+            permit=permit,
             privacy_revision=audience.revision if audience else None,
             external_tool_ids=frozenset(external_tool_ids),
             turn_tool_ids=frozenset(turn_tool_ids),
@@ -4655,7 +4658,7 @@ class TurnCoordinator:
                 calls = _ToolCallStream()
                 candidate_text: list[str] = []
                 tool_finish = False
-                stop_active = self._emergency_stops.is_stopped(window_id)
+                stop_active = self._emergency_stops.permit(window_id) != ledger.permit
                 step_tools = allowed_names if rounds.batches < MAX_TOOL_BATCHES else (
                     set(ledger.turn_tool_ids) or allowed_names
                 )
@@ -4920,7 +4923,8 @@ class TurnCoordinator:
             if getattr(token, "stopped", False):
                 _reject("stopped", "这一轮被停止了，未执行")
                 continue
-            if self._emergency_stops.is_stopped(window_id or "global"):
+            current_permit = self._emergency_stops.permit(window_id or "global")
+            if current_permit is None or current_permit != ledger.permit:
                 _reject("emergency_stop", "工具调用已暂停，未执行")
                 continue
             assert registry is not None
@@ -5465,6 +5469,7 @@ class _ToolLedger:
     explicit_guidance: str = ""
     external_subject_id: str = ""
     external_revision: int = 0
+    permit: str = ""
     privacy_revision: int | None = None
     external_tool_ids: frozenset[str] = frozenset()
     turn_tool_ids: frozenset[str] = frozenset()
