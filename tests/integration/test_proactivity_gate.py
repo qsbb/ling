@@ -410,42 +410,27 @@ async def test_proactive_route_reports_missing_channel(
 
 
 async def test_proactive_separates_implemented_from_enabled(logged_in: TestEnv) -> None:
-    """必须分开报「实现了吗」和「开了吗」。
-
-    混成一个布尔会让"能发但没开"和"根本不能发"看起来一样——
-    前者是配置选择，后者是能力缺失，用户该做的事完全不同。
-
-    投递现在已经实现，但**默认关闭**。
-    """
+    """新安装允许投递，已发布的关闭仍须单独显示。"""
     body = (await logged_in.client.get("/v1/proactive")).json()
-    assert body["delivery_implemented"] is True, "投递已实现却报未实现"
-    assert body["delivery_enabled"] is False, "默认必须是关闭"
-    assert "默认关闭" in body["note"], f"note 没说清默认关：{body['note']}"
+    assert body["delivery_implemented"] is True
+    assert body["delivery_enabled"] is True
+    assert "已开启" in body["note"]
 
 
 async def test_gate_passing_does_not_imply_delivery(
     logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """gate 放行 ≠ 会真的发出——两者必须能被分开读。
-
-    这条防的是：修掉硬编码 False 之后 gate 可能变 True，而用户会以为
-    "那她会来找我了"。实际上还要 `proactive_delivery_enabled` 打开。
-    """
+    """渠道可用且门控放行时，显式禁发仍须生效。"""
     from ling.capabilities import channels
 
-    class _Caps:
-        enabled = True
-        supports_proactive = True
-        supports_group = True
-        supports_private = True
-        supports_media = False
-        max_text_length = 4000
-
-    class _Conn:
-        def capabilities(self):  # noqa: ANN202
-            return _Caps()
-
-    monkeypatch.setattr(channels, "proactive_connector", lambda: _Conn())
+    monkeypatch.setattr(channels, "proactive_connector_status", lambda app: (object(), None))
+    draft = await logged_in.client.put("/v1/settings/draft", json={"dialogue": {
+        "proactive_delivery_enabled": False, "quiet_start_minute": 0, "quiet_end_minute": 0,
+    }})
+    result = await logged_in.client.post("/v1/settings/publish", json={"revision": draft.json()["revision"]})
+    assert result.is_success, result.text
     body = (await logged_in.client.get("/v1/proactive")).json()
-    # 不管 gate 是真是假，delivery_enabled 都必须是 False（默认关）
+    assert body["gate"] is True, body["gate_reasons"]
+    assert body["delivery_implemented"] is True
     assert body["delivery_enabled"] is False
+    assert "已关闭" in body["note"]

@@ -1324,26 +1324,16 @@ async def list_proactive(
         "gate": gate.allowed,
         "gate_reasons": gate.reasons,
         "share_pause": {"paused": pause.paused, "until": pause.until},
-        # **诚实标记**：候选会被收集，但目前没有任何代码把它变成消息。
-        # 没有这个字段时，gate 一旦放行（渠道能力探测通过），界面就会
-        # 看起来"允许主动联系"，而实际什么都发不出去——那是假的完整感。
-        # 投递已经实现了，但**默认关闭**（proactive_delivery_enabled）。
-        # 分开报"实现了吗"和"开了吗"：混成一个布尔会让"能发但没开"
-        # 和"根本不能发"看起来一样。
+        # 区分实现、已发布设置与本次门控。任何一项都不能证明已送达。
         "delivery_implemented": True,
         "draft_implemented": True,
-        "delivery_enabled": bool(
-            effective_dialogue.proactive_delivery_enabled
-            if effective_dialogue is not None
-            else False
-        ),
+        "delivery_enabled": bool(effective_dialogue and effective_dialogue.proactive_delivery_enabled),
         "note": (
-            "主动发送已实现，但默认关闭。开启前建议先看几天草稿，"
-            "确认语气合适；未开启时这些话不会真的发出去，到时间会过期。"
-            if not (
-                effective_dialogue is not None and effective_dialogue.proactive_delivery_enabled
-            )
+            "暂时无法读取主动联系设置，已暂停发送。"
+            if effective_dialogue is None
             else "主动发送已开启。受勿扰时段、每日限额与渠道能力约束。"
+            if effective_dialogue.proactive_delivery_enabled
+            else "主动发送已关闭。草稿会保留到过期。"
         ),
     }
 
