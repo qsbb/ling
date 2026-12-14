@@ -150,12 +150,16 @@ def _available(window: Window, connector: ChannelConnector | None) -> bool:
         or not account or getattr(connector, "configured_account_id", None) != account
         or not parts or parts[0] != connector.instance_id
         or (parts[1] == "group") != is_group_visibility(window.visibility)
-        or (window.channel == "qqbot" and parts[1] != "group")
+        or (window.channel == "qqbot" and parts[1] == "private" and window.visibility != "subject_private")
         or window.platform_identity != platform_window_identity(
             window.actor_id, window.channel, account, window.platform_reference,
         )
     ):
         return False
+    if window.channel == "qqbot":
+        supported = getattr(connector, "supports_recall_in", None)
+        if not callable(supported) or not supported(is_group=parts[1] == "group"):
+            return False
     caps = connector.capabilities()
     return bool(
         caps.enabled and caps.supports_recall and callable(getattr(connector, "recall", None))
@@ -214,8 +218,8 @@ async def _platform_targets(
             ):
                 break
             if window.channel == "qqbot":
-                owns = getattr(connector, "can_recall_group_send", None)
-                if not callable(owns) or not owns(window.platform_reference, receipt.platform_message_id):
+                owns = getattr(connector, "can_recall_send", None)
+                if not callable(owns) or not owns(window.platform_reference, receipt.platform_message_id, is_group=group):
                     break
             ordered.append(RecallTarget(
                 message_id=row.id, window_id=window.id, window_ref=window.platform_reference,

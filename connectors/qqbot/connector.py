@@ -323,7 +323,7 @@ class QQBotConnector(ChannelConnector):
                 ChannelErrorKind.uncertain,
                 "平台返回 200 但缺少有效消息 id，投递结果未知",
             )
-        if ((is_group and self._config.own_group_recall) or (not is_group and "c2c_recall" in self.config.official_scopes)) and NATIVE.fullmatch(platform_message_id):
+        if self.supports_recall_in(is_group=is_group):
             key = (message.window_ref, platform_message_id)
             # Never renew or reopen eligibility if a platform id is ever repeated.
             self._own_group_sends.setdefault(key, sent_after)
@@ -760,21 +760,26 @@ class QQBotConnector(ChannelConnector):
             ),
         )
 
-    def can_recall_group_send(self, window_ref: str, platform_message_id: str) -> bool:
-        """供生成前查询，不占用回执。执行时仍须重新检查并认领。"""
+    def supports_recall_in(self, *, is_group: bool) -> bool:
+        """群聊的本进程撤回许可不能替代私聊的官方权限，反之亦然。"""
+        if is_group:
+            return self._config.own_group_recall and self._config.supports_group
+        return "c2c_recall" in self._config.official_scopes
+
+    def can_recall_send(self, window_ref: str, platform_message_id: str, *, is_group: bool) -> bool:
+        """仅查询同一窗口的本人回执。真正撤回时仍须再次核对并认领。"""
+        if not self.supports_recall_in(is_group=is_group):
+            return False
+        if not window_ref.startswith(f"{self.instance_id}:{'group' if is_group else 'private'}:"):
+            return False
         sent = self._own_group_sends.get((window_ref, platform_message_id))
-        return (
-            self._config.own_group_recall and self._config.supports_group
-            and sent is not None and 0 <= self._now() - sent < _RECALL_SECONDS
-        )
+        return sent is not None and 0 <= self._now() - sent < _RECALL_SECONDS
+
+    def can_recall_group_send(self, window_ref: str, platform_message_id: str) -> bool:
+        return self.can_recall_send(window_ref, platform_message_id, is_group=True)
 
     async def recall(self, request: RecallRequest) -> RecallReceipt:
-        """Only withdraw a recent confirmed send of this process to the exact group.
-
-        The owner confirmation route independently checks the persisted delivery receipt.
-        This stricter second check rejects history from other processes or bot accounts.
-        No inbound message ever gains recall authority from a role such as group admin.
-        """
+        """只认本进程、本账号在指定会话近期发出的原生回执。"""
         mid = request.platform_message_id
 
         def result(state: OutboundRecallState, detail: str) -> RecallReceipt:
@@ -784,31 +789,32 @@ class QQBotConnector(ChannelConnector):
                 observed_at=datetime.now(UTC), detail=detail,
             )
 
-        if not ((self._config.own_group_recall and self._config.supports_group and request.is_group) or
-                (not request.is_group and "c2c_recall" in self.config.official_scopes)):
-            return result(OutboundRecallState.unsupported, "未启用官方 QQ 群聊自发消息撤回，不支持撤回其他消息")
+        if not self.supports_recall_in(is_group=request.is_group):
+            return result(OutboundRecallState.unsupported, "当前 QQ 会话未开放本人消息撤回")
         schedule = request.window_ref.split(":")
         if (
             len(schedule) != 3 or schedule[0] != self.instance_id or schedule[1] != ("group" if request.is_group else "private")
             or not _QQ_SEGMENT.fullmatch(schedule[2]) or not NATIVE.fullmatch(mid)
         ):
-            return result(OutboundRecallState.unsupported, "撤回必须使用本实例有效的群会话和平台消息 ID")
+            return result(OutboundRecallState.unsupported, "撤回必须使用本实例有效的会话和平台消息 ID")
         key = (request.window_ref, mid)
         sent_after = self._own_group_sends.get(key)
         if sent_after is None:
-            return result(OutboundRecallState.unsupported, "没有本进程向此群成功发送的记录，未调用撤回")
+            return result(OutboundRecallState.unsupported, "没有本进程向此会话成功发送的记录，未调用撤回")
         if sent_after == float("-inf"):
             return result(OutboundRecallState.uncertain, "该回执已有撤回请求，不会重发")
-        if self._now() - sent_after >= _RECALL_SECONDS:
-            return result(OutboundRecallState.expired, "已超过 QQ 官方群消息撤回的两分钟窗口")
+        if not 0 <= self._now() - sent_after < _RECALL_SECONDS:
+            return result(OutboundRecallState.expired, "已超过 QQ 官方撤回的两分钟窗口")
 
         try:
             token = await self.access_token()
         except ChannelError:
             return result(OutboundRecallState.uncertain, "暂时无法取得 QQ 访问凭据，未调用撤回")
         # Token fetching or another task may have crossed the deadline or consumed this exact receipt.
-        if self._now() - sent_after >= _RECALL_SECONDS:
-            return result(OutboundRecallState.expired, "已超过 QQ 官方群消息撤回的两分钟窗口")
+        if not 0 <= self._now() - sent_after < _RECALL_SECONDS:
+            return result(OutboundRecallState.expired, "已超过 QQ 官方撤回的两分钟窗口")
+        if not getattr(self, "_ling_runtime_active", True) or not self.supports_recall_in(is_group=request.is_group):
+            return result(OutboundRecallState.unsupported, "账号或撤回权限已变更，未调用撤回")
         if self._own_group_sends.get(key) != sent_after:
             return result(OutboundRecallState.uncertain, "该回执已有撤回请求，不会重发")
         # Mark as consumed before the first network await. Unknown results must never be retried blindly.
@@ -857,8 +863,8 @@ class QQBotConnector(ChannelConnector):
             supports_proactive=self._config.supports_proactive,
             # 官方接口不支持编辑已发消息
             supports_edit=False,
-            # 始终不撤私聊/他人的消息；官方群撤回仅 opt-in。
-            supports_recall=self._config.supports_group and self._config.own_group_recall,
+            # 这里只表示至少一个会话类型可用，候选及执行还要按实际会话核对。
+            supports_recall=self.supports_recall_in(is_group=False) or self.supports_recall_in(is_group=True),
             # QQ 官方接口没有拍一拍。显式写 False 而不是靠字段默认值：默认值将来若被
             # 改动，这里不会跟着变——**能力声明要写在知道实情的地方**。
             supports_poke=False,
