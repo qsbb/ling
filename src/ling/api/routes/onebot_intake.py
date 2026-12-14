@@ -23,6 +23,7 @@ from ling.kernel.onebot_intake import (
     socket_server,
 )
 from ling.kernel.onebot_recovery import _active_owner, _lock_receiver
+from ling.settings.service import published_group_reply_delivery_enabled
 
 router = APIRouter()
 
@@ -82,6 +83,7 @@ async def intake_status(app: Any, db: DbSession, row: Receiver, ws: dict | None)
         "state": state, "api_applied": sync.api, "worker_applied": sync.worker,
         "issue": sync.issue, "can_change": sync.ready,
         "live": live and (managed or verified), "verified": verified,
+        "group_reply_enabled": await published_group_reply_delivery_enabled(db),
         "received_at": event.received_at.isoformat() if event and state in {"received", "archived"} else None,
         "paused_count": row.paused_count,
         "paused_at": row.paused_at.isoformat() if row.paused_at else None,

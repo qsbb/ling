@@ -61,7 +61,7 @@ function mount(area: ChannelArea = 'connections', old = false, mismatch = false,
     if (url === recovery && failRead && revision > 2) return reply({ error:{code:'unavailable'} },503);
     if (url === recovery) return reply({epoch:9, enabled:!['paused','syncing'].includes(stage), mode:['paused','syncing'].includes(stage)?'paused_bound':'receive_only',
       intake:old ? undefined : { revision, state: stage, can_change:stage!=='syncing', api_applied:true,
-        worker_applied:stage!=='syncing', requested:stage!=='paused', live:false, issue:null, managed:true,
+        worker_applied:stage!=='syncing', requested:stage!=='paused', live:false, group_reply_enabled:false, issue:null, managed:true,
         verified:stage==='archived', received_at:stage==='archived'?'2026-12-14T03:24:54Z':null }});
     if (url.endsWith('/recovery')) return reply({mode:'ordinary',epoch:0,enabled:false});
     if (url.endsWith('/desktop')) return reply({device:null});
@@ -151,6 +151,7 @@ it('写入回包丢失后按账号回读，不重提、不把单端确认或等�
     pending.setStage(stage); fireEvent.click(screen.getByLabelText('重新检查'));
     expect(await screen.findByText(title)).toBeTruthy();
     expect(Boolean(screen.queryByText('允许参与群聊'))).toBe(stage==='archived');
+    expect(Boolean(screen.queryByText('查看群聊设置'))).toBe(stage==='archived');
   }
   expect(pending.records).toHaveLength(1);
 });

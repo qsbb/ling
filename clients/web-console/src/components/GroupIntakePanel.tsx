@@ -177,6 +177,9 @@ export function GroupIntakePanel({ instance, back }: { instance: string; back: (
       <div><h3>{stage ? groupStage[stage] : state ? state.epoch ? '检查群消息接收' : '核对群消息接收账号' : '正在读取群消息状态'}</h3>
         {paused && <p>这个账号已绑定。接收暂停期间，群消息和群撤回不会入档，私聊保持原样。</p>}
         {intake && <Progress value={intake}/>}
+        {intake?.requested && (intake.live || intake.verified) && intake.group_reply_enabled === false &&
+          <p>全局已暂停发送群聊回复。<button type="button" className="ch-text"
+            onClick={() => navigate('/settings/dialogue?tab=groups')}>查看群聊设置</button></p>}
         {state && !intake && <p>{canBind ? '绑定前请确认当前账号正确。' : '当前服务未提供网页接收设置。'}</p>}
       </div>
       <button type="button" className="ch-icon-button" aria-label="重新检查" title="重新检查" disabled={busy}

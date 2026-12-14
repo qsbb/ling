@@ -57,6 +57,7 @@ async def test_recovery_requires_both_processes_and_fresh_receipt(logged_in):
         await _both(env)
         status = (await _state(env))["intake"]
         assert status["state"] == "paused" and status["can_change"]
+        assert status["group_reply_enabled"] is False
         assert status["paused_count"] == 2 and status["paused_at"]
         assert (await _change(env, epoch=2)).status_code == 409
         duplicates = await asyncio.gather(_change(env), _change(env))
