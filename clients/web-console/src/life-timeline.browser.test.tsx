@@ -915,3 +915,57 @@ describe('真实浏览器：手动生成日程', () => {
     TIMEOUT,
   );
 });
+
+it('自主浏览的来源、实际阅读范围和采样帧在桌面与窄屏均可展开', async (ctx) => {
+  if (skip(ctx)) return;
+  const page = await openRoute('/world', { width: 1440, height: 900 }, 'life-presence');
+  await page.route('**/v1/relationship/preferences', route => route.fulfill(json({
+    share_pause: { paused: false, until: null }, preferences: [],
+  })));
+  await page.route('**/v1/activity', route => route.fulfill(json({
+    can_manage: true, current: null, history: [{
+      activity_id: 'reading-demo', kind: 'independent', state: 'paused', origin: 'model_inference',
+      started_at: '2026-11-08T01:30:00Z', ended_at: null, completion_evidence: null,
+      checkpoint: { goal: '了解纸桥的结构', public_searches: [
+        { receipt_ref: 's', source: 'browser', status: 'succeeded', count: 3 },
+        { receipt_ref: 'r', source: 'browser', status: 'succeeded', reading: {
+          kind: 'text', hit: 'https://example.org/articles/paper-bridge', start: 0, end: 742,
+          note: '折成槽形的纸桥比平纸更能承重。', quote: '让纸沿着桥面两侧向上折起。',
+        } },
+        { receipt_ref: 'v', source: 'bilibili', status: 'succeeded', count: 1 },
+        { receipt_ref: 'f', source: 'bilibili', status: 'succeeded', reading: {
+          kind: 'frames', hit: 'https://www.bilibili.com/video/BV1aB2cD3eF4',
+          seen_ms: [0, 2000, 4000, 6000], note: '纸桥横跨两本书，桥面上放着几枚硬币。',
+        } },
+      ] },
+    }],
+  })));
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await page.getByText('更多生活记录', { exact: true }).click();
+  const panel = page.locator('.life-reading');
+  await page.getByText('自主活动', { exact: true }).waitFor();
+  await panel.getByText('浏览记录 · 已理解 4 帧画面').click();
+  await panel.getByText('网页 · 已读正文第 1–742 字').waitFor();
+  await panel.getByText('B 站 · 理解了 0、2、4、6 秒的采样帧，未连续播放').waitFor();
+  expect(await panel.locator('a').count()).toBe(0);
+  for (const width of [1440, 375]) {
+    await page.setViewportSize({ width, height: 900 });
+    await assertNoHorizontalOverflow(page, '浏览记录 ' + width, ['page']);
+    expect(await panel.evaluate(node => node.clientWidth > 0 && node.scrollWidth <= node.clientWidth)).toBe(true);
+    await panel.evaluate(node => node.scrollIntoView({block: 'center'}));
+    const dir = process.env.LING_MEMORY_SHOTS_DIR;
+    if (dir) {
+      await page.screenshot({ path: `${dir}/public-reading-${width}.png`, fullPage: true });
+      const height = await panel.evaluate(node => {
+        let total = 0;
+        for (let p = node.parentElement; p; p = p.parentElement) {
+          total = Math.max(total, p.scrollHeight);
+          p.scrollTop = 0;
+        }
+        return total + 100;
+      });
+      await page.setViewportSize({ width, height });
+      await page.screenshot({ path: `${dir}/public-reading-full-${width}.png`, fullPage: true });
+    }
+  }
+}, TIMEOUT);

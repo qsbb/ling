@@ -229,6 +229,7 @@ const ACTIVITY_KIND: Record<string, string> = {
   call: '接电话',
   chatting: '聊天',
   browsing: '上网',
+  independent: '自主活动',
   cleaning: '打扫',
   exercising: '运动',
 };

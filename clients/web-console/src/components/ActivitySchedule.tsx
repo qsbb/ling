@@ -4,7 +4,7 @@ import { explainError } from '../errors';
 import { formatSessionTime } from '../format';
 import type { ActivityNotice, ActivityRecord, PublicActivityReceipt } from '../types';
 
-function progress(receipt: PublicActivityReceipt) {
+function progress(receipt: PublicActivityReceipt, compact = false) {
   const r = receipt.reading;
   if (receipt.status !== 'succeeded') {
     return r?.reason ?? ({empty: '没有结果', timeout: '超时', blocked: '已受限'}[receipt.status] || '未成功');
@@ -14,6 +14,7 @@ function progress(receipt: PublicActivityReceipt) {
     return `已读正文第 ${r.start + 1}–${r.end} 字${r.truncated ? '（正文有截断）' : ''}`;
   }
   if (r.note && r.kind === 'frames' && r.seen_ms?.length) {
+    if (compact) return `已理解 ${r.seen_ms.length} 帧画面`;
     return `理解了 ${r.seen_ms.map(ms => ms / 1000).join('、')} 秒的采样帧，未连续播放`;
   }
   return '无有效理解回执';
@@ -23,7 +24,7 @@ function PublicReading({ receipts }: { receipts?: PublicActivityReceipt[] }) {
   const latest = receipts?.at(-1);
   if (!receipts || !latest) return null;
   return <details className="life-reading">
-    <summary>浏览记录 · {progress(latest)}</summary>
+    <summary>浏览记录 · {progress(latest, true)}</summary>
     {receipts.map(receipt => {
       const reading = receipt.reading;
       return <div key={receipt.receipt_ref}>
