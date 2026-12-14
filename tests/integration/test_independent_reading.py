@@ -2,6 +2,7 @@
 
 import json
 from copy import deepcopy
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -9,10 +10,11 @@ from sqlalchemy import select
 
 from ling.capabilities import web_search
 from ling.capabilities.web_read import PublicWebPage, PublicWebReadError
+from ling.domains.media import budget, slot
 from ling.domains.media.video import FrameSample
 from ling.domains.world.bili_video import BiliVideoClient, VideoPage
 from ling.infra.db import session_scope
-from ling.infra.models import ActivityRow, SelfExperienceRow
+from ling.infra.models import ActivityRow, BehaviorModelCallRow, SelfExperienceRow
 from ling.kernel import activity_reading
 from ling.kernel.independent_activity import step
 from ling.kernel.tool_view import EMERGENCY_STOP_FILENAME, EmergencyStopRegistry
@@ -36,7 +38,7 @@ FINISH = {"action": "finish"}
 
 class Loop:
     def __init__(self, env, aid, monkeypatch, *, native=False):
-        self.env, self.aid = env, aid
+        self.settings, self.aid = replace(env.settings, bili_watch_enabled=True), aid
         self.now = datetime.now(UTC)
         self.decisions, self.fetches, self.materials = [], [], []
         self.native = native
@@ -113,7 +115,7 @@ class Loop:
 
     async def run(self, revision, answer):
         self.answer = answer
-        await step(self.env.settings, self, activity_id=self.aid, revision=revision, clock=lambda: self.now)
+        await step(self.settings, self, activity_id=self.aid, revision=revision, clock=lambda: self.now)
         return await snapshot(self.aid)
 
 
@@ -213,7 +215,7 @@ async def test_no_new_url_or_authority_can_be_injected(logged_in, monkeypatch, c
     row = await loop.run(0, PUBLIC)
     decision = OPEN
     revision = 1
-    emergency = EmergencyStopRegistry(loop.env.settings.data_dir / EMERGENCY_STOP_FILENAME)
+    emergency = EmergencyStopRegistry(loop.settings.data_dir / EMERGENCY_STOP_FILENAME)
     if case == "progress":
         row = await loop.run(1, OPEN)
         revision = 2
@@ -241,3 +243,49 @@ async def test_no_new_url_or_authority_can_be_injected(logged_in, monkeypatch, c
             emergency.clear()
     assert len(loop.fetches) == revision and len(loop.materials) == revision - 1
     assert row.state == ("cancelled" if case == "changed_authority" else "paused") and not row.completion_evidence
+
+
+@pytest.mark.parametrize("condition", ["deployment", "busy", "budget", "lost", "allowed"])
+async def test_public_video_respects_deployment_media_slot_and_persistent_budget(logged_in, monkeypatch, condition):
+    loop = Loop(logged_in, await activity(logged_in), monkeypatch)
+    await loop.run(0, {**PUBLIC, "source": "bilibili"})
+    competing = None
+    if condition == "deployment":
+        loop.settings = replace(loop.settings, bili_watch_enabled=False)
+    if condition == "budget":
+        monkeypatch.setattr(budget, "VIDEO_DAILY_TOKEN_BUDGET", 0)
+    if condition == "busy":
+        async with session_scope() as db:
+            competing = (await slot.acquire(db, kind=slot.KIND_LIVESTREAM, window_id="fixture")).handle
+            assert competing
+    if condition == "lost":
+        original = activity_reading.request_behavior
+
+        async def lose_after_model(*args, **kwargs):
+            from sqlalchemy import text
+
+            result = await original(*args, **kwargs)
+            async with session_scope() as db:
+                assert await slot.current_holder(db)
+                await db.execute(text("UPDATE media_slots SET lease_until = clock_timestamp()"))
+            return result
+
+        monkeypatch.setattr(activity_reading, "request_behavior", lose_after_model)
+    try:
+        row = await loop.run(1, OPEN)
+    finally:
+        if competing:
+            async with session_scope() as db:
+                assert await slot.release(db, competing)
+    assert ("public_open" in loop.decisions[-1]["工具"]) == (condition != "deployment")
+    assert len(loop.fetches) == 1 + int(condition in {"allowed", "lost"})
+    if condition == "allowed":
+        assert row.checkpoint["observation"]["reading"]["seen_ms"] == [0, 2000, 4000, 6000]
+    else:
+        assert not row.checkpoint["observation"].get("reading", {}).get("seen_ms")
+    async with session_scope() as db:
+        assert not await slot.current_holder(db)
+        calls = list(await db.scalars(select(BehaviorModelCallRow).where(
+            BehaviorModelCallRow.kind == budget.VIDEO_WATCH_KIND,
+        )))
+        assert [c.state for c in calls] == {"allowed": ["committed"], "lost": ["failed"]}.get(condition, [])

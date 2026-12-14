@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import json
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime, timedelta
 from typing import TypeGuard
 
@@ -96,8 +97,9 @@ async def offer(db, settings, row, intent) -> dict:
     used = {r["source"] for r in row.checkpoint.get("public_searches", [])}
     enabled = search_sources(config.dialogue, settings.brave_search_api_key)
     sources = [s for s in enabled if s not in used]
-    choices = (activity_reading.choices(previous, row.checkpoint.get("public_searches", []))
-               if previous.get("source") in enabled else {})
+    previous_source = previous.get("source")
+    may_open = previous_source in enabled and (previous_source != "bilibili" or settings.bili_watch_enabled)
+    choices = activity_reading.choices(previous, row.checkpoint.get("public_searches", [])) if may_open else {}
     if not sources and not choices:
         return {}
     return {"来源": sources, "公开兴趣": [] if previous.get("query") else await _topics(db, config),
@@ -130,7 +132,17 @@ async def _new_topic(settings, router, clock) -> str:
     return query.strip() if _valid_query(query) else ""
 
 
-async def read(settings, router, row, revision, data, decision, clock):
+@asynccontextmanager
+async def execute(settings, router, row, revision, data, decision, clock):
+    # Keep resource ownership across the outer write transaction even on early exits.
+    async with AsyncExitStack() as stack:
+        result = None
+        if data and decision.get("action") in (ACTION, activity_reading.ACTION):
+            result = await read(settings, router, row, revision, data, decision, clock, stack)
+        yield result
+
+
+async def read(settings, router, row, revision, data, decision, clock, stack):
     """Reserve the source before I/O and release all database locks while reading."""
     source = decision.get("source")
     topic = decision.get("topic", 0)
@@ -191,17 +203,30 @@ async def read(settings, router, row, revision, data, decision, clock):
         if not await authorized(source):
             return DUPLICATE if duplicate else None
 
+        lease = activity_reading.VideoLease()
+        if source == "bilibili":
+            lease = await stack.enter_async_context(activity_reading.acquire_video(row, revision, clock()))
+
         async def recheck():
             if not await authorized(source, checking=True):
                 return None
             async with session_scope() as db:
+                if not await lease.current(db):
+                    return None
                 config = await _config(db, settings)
             if emergency_stopped(settings) or source not in search_sources(config.dialogue, settings.brave_search_api_key):
                 return None
             return config
 
         records = row.checkpoint["public_searches"]
-        status, reading = await activity_reading.open_result(router, previous, records, number, recheck)
+        if lease.reason:
+            status = "blocked"
+            reading = {"kind": "frames", "hit": previous["items"][number - 1]["url"],
+                       "result": number, "reason": lease.reason}
+        else:
+            if not await recheck():
+                return None
+            status, reading = await activity_reading.open_result(router, previous, records, number, recheck)
         if not await recheck():
             return None
         receipt = {
@@ -209,7 +234,7 @@ async def read(settings, router, row, revision, data, decision, clock):
             "at": clock().isoformat(), "receipt_ref": new_id("read"), "reading": reading,
         }
         observation = {**previous, **receipt}
-        return observation, {**receipt, "signature": _signature(settings, row, observation, records)}
+        return observation, {**receipt, "signature": _signature(settings, row, observation, records)}, lease
 
     registry = ToolRegistry()
     register_web_search(
@@ -238,7 +263,7 @@ async def read(settings, router, row, revision, data, decision, clock):
     selected = bool(topic or previous.get("selected_topic"))
     observation = {"tool": WEB_SEARCH_TOOL_ID, "query": query, "selected_topic": selected, "items": items, **receipt}
     signature = _signature(settings, row, observation, row.checkpoint.get("public_searches", []))
-    return observation, {**receipt, "signature": signature}
+    return observation, {**receipt, "signature": signature}, None
 
 
 async def reread(db, settings, row, observation):

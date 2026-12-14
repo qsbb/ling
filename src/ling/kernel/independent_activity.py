@@ -493,13 +493,11 @@ async def step(
         )
     else:
         decision = await _decision(settings, router, prompt, context, profile="life.action")
-    public_result = None
-    if public and decision.get("action") in (activity_search.ACTION, activity_reading.ACTION):
-        public_result = await activity_search.read(settings, router, row, revision, public, decision, clock)
+    execution = activity_search.execute(settings, router, row, revision, public, decision, clock)
+    async with execution as public_result, session_scope() as session:
         if public_result is activity_search.DUPLICATE:
             return
-    now = clock()
-    async with session_scope() as session:
+        now = clock()
         await desktop.lock_device(session, settings.actor_id)
         row = await load(session, lock=True)
         if row is None:
@@ -614,7 +612,10 @@ async def step(
                 await svc.transition(row.id, "paused", checkpoint={**cp, "outcome": "invalid_schedule"}, now=now)
             return
         if action in (activity_search.ACTION, activity_reading.ACTION) and public_result:
-            obs, receipt = public_result
+            obs, receipt, lease = public_result
+            if lease and (not await lease.current(session) or emergency_stopped(settings)):
+                await svc.transition(row.id, "paused", checkpoint={**cp, "outcome": "source_changed"}, now=now)
+                return
             cp.pop("public_search_pending", None)
             cp.update(step=revision + 1, observation=obs, public_searches=[*cp.get("public_searches", []), receipt])
             await svc.save_checkpoint(row.id, cp)
@@ -626,6 +627,8 @@ async def step(
                 resume_point="按已核实进度决定续读、换来源或结束",
             )
             continuity.enqueue(session, row, now)
+            if lease:
+                lease.completed = obs["status"] == "succeeded"
         elif (
             action == "search"
             and isinstance(decision.get("query"), str)

@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from hashlib import sha256
 from urllib.parse import urlsplit
 
 from ling.capabilities.web_read import PublicWebReadError, read_public_page
+from ling.domains.media import slot
+from ling.domains.media.budget import finish_video_call, reserve_video_call
 from ling.domains.media.describe import VIDEO_PROFILE
 from ling.domains.media.video import MAX_VIDEO_BYTES, VideoReadError, extract_frames
 from ling.domains.world.bili_video import BiliVideoClient, BiliVideoError, parse_video_url
+from ling.infra.db import session_scope
 from ling.kernel.behavior import request_behavior
 from ling.ports.model import ImagePart
 
@@ -17,6 +22,48 @@ ACTION = "public_open"
 TEXT_CHARS = 1500
 FRAME_BATCH = 4
 OPEN_TIMEOUT = 45
+
+
+@dataclass
+class VideoLease:
+    handle: slot.SlotHandle | None = None
+    reason: str = ""
+    completed: bool = False
+
+    async def current(self, db):
+        return not self.handle or await slot.fence_ok(db, self.handle)
+
+
+@asynccontextmanager
+async def acquire_video(row, revision, now):
+    """Hold the global media slot through checkpoint commit, never a DB connection."""
+    async with session_scope() as db:
+        lease = await slot.acquire(db, kind=slot.KIND_BILIBILI_FEED, window_id="", actor_id=row.actor_id)
+    handle = lease.handle
+    if not handle:
+        yield VideoLease(reason="媒体正在使用" if lease.busy else "媒体服务不可用")
+        return
+    state = VideoLease(handle=handle)
+    call_id = None
+    committed = False
+    try:
+        async with session_scope() as db:
+            reservation = await reserve_video_call(
+                db, actor_id=row.actor_id, idempotency_key=f"public:{row.id}:{revision}", now=now,
+            )
+            call_id = reservation.call_id
+            if not call_id:
+                state.reason = "后台视频预算未放行"
+            elif not await slot.mark_active(db, handle):
+                state.reason = "媒体占用已失效"
+        yield state
+        committed = state.completed
+    finally:
+        async with session_scope() as db:
+            await slot.release(db, handle)
+        if call_id:
+            async with session_scope() as db:
+                await finish_video_call(db, call_id=call_id, state="committed" if committed else "failed")
 
 
 def _last(records, url):
