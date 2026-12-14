@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import ast
 import re
 
 import pytest
@@ -43,12 +44,38 @@ def test_no_literal_markdown_in_user_facing_text(path: str, marker: str) -> None
     )
 
 
+def _check_proactive_notes(source: str) -> None:
+    # 只检查接口返回字典的 note，避免注释、文档或日志里的旧文案误导守卫。
+    tree = ast.parse(source)
+    route, = [node for node in tree.body if isinstance(node, ast.AsyncFunctionDef)
+              and node.name == "list_proactive"]
+    notes = [
+        value for node in ast.walk(route) if isinstance(node, ast.Return) and isinstance(node.value, ast.Dict)
+        for key, value in zip(node.value.keys, node.value.values, strict=True)
+        if isinstance(key, ast.Constant) and key.value == "note"
+    ]
+    assert notes, "主动联系接口缺少 note"
+    while notes:
+        expression = notes.pop()
+        if isinstance(expression, ast.IfExp):
+            notes.extend([expression.body, expression.orelse])
+            continue
+        assert isinstance(expression, ast.Constant) and isinstance(expression.value, str)
+        assert expression.value.strip() and "**" not in expression.value, expression.value
+
+
 def test_proactive_note_has_no_asterisks() -> None:
-    """生活页的 ``note`` 直接进 JSX，必须干净。"""
-    text = _read("src/ling/api/routes/manage.py")
-    assert "主动发送已实现" in text
-    for literal in re.findall(r'"[^"\n]*主动发送已实现[^"\n]*"', text):
-        assert "**" not in literal, f"生活页 note 含星号：{literal}"
+    _check_proactive_notes(_read("src/ling/api/routes/manage.py"))
+
+
+@pytest.mark.parametrize("mutant", [
+    '{"note": "**开启**" if enabled else "关闭"}',
+    '{"note": "开启" if enabled else "**关闭**"}',
+    '{"other": "note"}',
+])
+def test_proactive_note_guard_rejects_markup_or_missing_note(mutant: str) -> None:
+    with pytest.raises(AssertionError):
+        _check_proactive_notes(f'async def list_proactive():\n    # "note": "无格式"\n    return {mutant}')
 
 
 def test_degradation_text_has_no_asterisks() -> None:
