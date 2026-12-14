@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 from datetime import datetime, timedelta
 from typing import TypeGuard
@@ -13,7 +14,7 @@ from ling.domains.persona.profile import visible_entries
 from ling.domains.persona.service import PersonaIdSnapshot, PersonaService
 from ling.infra.db import session_scope
 from ling.infra.models import ActivityRow, IntentRow
-from ling.infra.security import SecretBox
+from ling.infra.security import SecretBox, load_signing_root_key
 from ling.kernel.behavior import request_behavior
 from ling.kernel.calendar_lineage import CalendarLineage
 from ling.kernel.private_practice import emergency_stopped
@@ -33,6 +34,14 @@ async def _config(db, settings):
     return await ConfigService(
         db, SecretBox(settings), test_mode_default=settings.test_mode, persona_id=settings.persona_id,
     ).effective()
+
+
+def _signature(settings, row, observation, previous) -> str:
+    """Bind the full observation to the issuing activity and its preceding source choices."""
+    key = hmac.digest(load_signing_root_key(settings), b"ling:activity-public-search:v1", "sha256")
+    payload = [row.actor_id, row.id, row.intent_id, previous, observation]
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hmac.digest(key, encoded.encode("ascii"), "sha256").hex()
 
 
 async def _self_initiated(db, row, intent) -> bool:
@@ -162,7 +171,8 @@ async def read(settings, router, row, revision, data, decision, clock):
     register_web_search(
         registry, key=settings.brave_search_api_key, sources=(source,), query=query, authorized=authorized,
     )
-    result = await registry.call(WEB_SEARCH_TOOL_ID, {"source": source})
+    # Decode the complete JSON receipt before projecting its bounded search fields.
+    result = await registry.call_untruncated(WEB_SEARCH_TOOL_ID, {"source": source})
     if duplicate:
         return DUPLICATE
     items = []
@@ -181,16 +191,21 @@ async def read(settings, router, row, revision, data, decision, clock):
         "at": clock().isoformat(), "receipt_ref": result.call_id,
     }
     selected = bool(topic or previous.get("selected_topic"))
-    return {"tool": WEB_SEARCH_TOOL_ID, "query": query, "selected_topic": selected, "items": items, **receipt}, receipt
+    observation = {"tool": WEB_SEARCH_TOOL_ID, "query": query, "selected_topic": selected, "items": items, **receipt}
+    signature = _signature(settings, row, observation, row.checkpoint.get("public_searches", []))
+    return observation, {**receipt, "signature": signature}
 
 
 async def reread(db, settings, row, observation):
     records = row.checkpoint.get("public_searches")
-    if (not records or not records[-1].get("receipt_ref")
-            or not all(observation.get(k) == v for k, v in records[-1].items())
-            or not isinstance(observation.get("items"), list)
-            or len(observation["items"]) != records[-1]["count"]
-            or not _valid_query(observation.get("query"))):
+    if not isinstance(records, list) or not records or not isinstance(records[-1], dict):
+        return False
+    receipt = dict(records[-1])
+    signature = receipt.pop("signature", None)
+    # An unsigned or edited checkpoint is not an authority to send its text elsewhere.
+    if (not isinstance(signature, str) or not signature.isascii()
+            or not hmac.compare_digest(signature, _signature(settings, row, observation, records[:-1]))
+            or receipt != {key: observation[key] for key in ("source", "status", "count", "at", "receipt_ref")}):
         return False
     intent = await db.get(IntentRow, row.intent_id)
     if not await _self_initiated(db, row, intent):

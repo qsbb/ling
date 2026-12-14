@@ -301,3 +301,76 @@ async def test_untrusted_read_releases_locks_and_cannot_be_dispatched_twice(logg
     assert reaches == [TOPIC]
     row = await snapshot(aid)
     assert row.state == "cancelled" and not row.completion_evidence
+
+
+@pytest.mark.parametrize("field", ["query", "selected_topic", "snippet", "activity", "unsigned"])
+async def test_switch_requires_an_intact_observation_for_this_activity(logged_in, monkeypatch, field):
+    from copy import deepcopy
+
+    env = logged_in
+    aid = await activity(env)
+    external, offered = [], []
+
+    async def browser(query):
+        external.append(("browser", query))
+        if field == "query":
+            raise ValueError("fixture unavailable")
+        return [{"title": "曲目", "url": "https://example.org/music", "snippet": "古典音乐"}]
+
+    async def video(query):
+        external.append(("bilibili", query))
+        return []
+
+    async def stream(config, *, messages, **kwargs):
+        context = json.loads(messages[-1].content)
+        if "日期" in context:
+            response = {"query": TOPIC}
+        else:
+            offered.append(context)
+            response = {**PUBLIC, "source": "browser" if len(offered) == 1 else "bilibili"}
+        yield ModelChunk(delta=json.dumps(response), done=True, finish_reason="stop"), StreamOutcome()
+
+    monkeypatch.setattr(web_search, "search_browser", browser)
+    monkeypatch.setattr(web_search, "search_bilibili", video)
+    router = SimpleNamespace(stream=stream)
+    await act(env, aid, router, 0)
+    assert external == [("browser", TOPIC)]
+    original = (await snapshot(aid)).checkpoint
+    changed = deepcopy(original)
+    target = aid
+    if field == "activity":
+        async with session_scope() as db:
+            row = await db.get(ActivityRow, aid)
+            intent = await db.get(IntentRow, row.intent_id)
+            second = await IntentService(db, actor_id=row.actor_id).propose(
+                kind="act", source_kind="self", source_ref=intent.source_ref, goal=PRIVATE,
+                visibility="actor_private", dedupe_key="another-activity",
+            )
+        await worker.handle_intent_tick({})
+        async with session_scope() as db:
+            target = await db.scalar(select(ActivityRow.id).where(ActivityRow.intent_id == second.intent_id))
+        assert target and target != aid
+    elif field == "query":
+        changed["observation"]["query"] = PRIVATE
+    elif field == "selected_topic":
+        # The same text remains a valid interest. Only its provenance has changed.
+        async def still_visible(db, config):
+            return [TOPIC]
+        monkeypatch.setattr(activity_search, "_topics", still_visible)
+        changed["observation"]["selected_topic"] = True
+    elif field == "snippet":
+        changed["observation"]["items"][0]["snippet"] = PRIVATE
+    else:
+        changed["public_searches"][-1].pop("signature", None)
+
+    async with session_scope() as db:
+        row = await db.get(ActivityRow, target)
+        row.state, row.checkpoint = "running", changed
+    await act(env, target, router, 1)
+    assert external == [("browser", TOPIC)] and len(offered) == 1
+    assert (await snapshot(target)).checkpoint["outcome"] == "source_changed"
+    async with session_scope() as db:
+        row = await db.get(ActivityRow, aid)
+        row.state, row.checkpoint = "running", original
+    await act(env, aid, router, 1)
+    assert external == [("browser", TOPIC), ("bilibili", TOPIC)]
