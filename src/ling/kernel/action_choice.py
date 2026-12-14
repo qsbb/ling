@@ -14,6 +14,15 @@ from jsonschema import Draft202012Validator
 from ling.ports.model import ToolCall, ToolDefinition
 
 
+def use_native(router, config, profile: str, *, external: bool = False) -> bool:
+    """The adapter must be able to encode calls. A text-only adapter can still choose local actions."""
+    if not config.dialogue.tools_enabled:
+        return False
+    probe = getattr(router, "native_tools_support", None)
+    # A caller-supplied external tool still requires a native proposal, never model JSON.
+    return bool(probe(config, profile)) if callable(probe) else external
+
+
 def field(kind="string", **kwargs):
     return {"type": kind, **kwargs}
 

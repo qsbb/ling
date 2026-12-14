@@ -454,3 +454,120 @@ async def test_plan_authorization_is_bound_to_the_observed_device_and_scene(logg
             assert await db.scalar(select(func.count()).select_from(OutboxEvent).where(
                 OutboxEvent.topic == "livestream.decide",
             )) == 1
+
+
+@pytest.mark.parametrize("first", ["等待", "故障", "放弃", "取消", "换场", "到期", "持续失败", "急停"])
+async def test_reconsider_start_only_in_current_authorization(logged_in, monkeypatch, first):
+    from ling.kernel.live import autonomy
+    from ling.kernel.tool_view import EMERGENCY_STOP_FILENAME, EmergencyStopRegistry
+
+    env = logged_in
+    clock = datetime.now(UTC)
+    monkeypatch.setattr(autonomy, "utcnow", lambda: clock)
+    plan = "/v1/live/plans/bili-live"
+    ends = clock + timedelta(minutes=10)
+    window = {"starts_at": (clock - timedelta(minutes=1)).isoformat(), "ends_at": ends.isoformat()}
+    assert (await env.client.put(
+        f"{CUSTOM}/bili-live", json={**ROOM_CONFIG, "obs_control": True},
+    )).status_code == 200
+
+    async def offers():
+        async with session_scope() as db:
+            rows = await db.scalars(select(OutboxEvent).where(
+                OutboxEvent.topic == "livestream.decide",
+            ).order_by(OutboxEvent.created_at))
+            return [r.payload for r in rows]
+
+    calls = []
+    stops = EmergencyStopRegistry(env.settings.data_dir / EMERGENCY_STOP_FILENAME)
+    async with peer_client(env, headers={"Authorization": f"Bearer {TOKEN}"}) as stage:
+        async def observe(scene="A"):
+            response = await stage.post(f"{SOURCE}/stage", json=stage_body(None, scene=scene, broadcast_ready=True))
+            assert response.status_code == 200
+            return response.json()
+
+        async def stream(*args, **kwargs):
+            calls.append(1)
+            if first == "持续失败" or (first == "故障" and len(calls) == 1):
+                raise TimeoutError
+            if first == "急停":
+                stops.activate()
+            if first == "换场":
+                await observe("B")
+            if first == "取消":
+                assert (await env.client.delete(plan)).is_success
+            answer = first if len(calls) == 1 and first in {"等待", "放弃"} else "开播"
+            yield ModelChunk(delta=answer, done=True, finish_reason="stop"), SimpleNamespace(error=None)
+
+        async def decide(payload):
+            await consider_start(env.settings, SimpleNamespace(stream=stream), **payload)
+
+        await observe()
+        assert (await env.client.put(plan, json={"autonomous_window": window})).is_success
+        await observe()
+        original, = await offers()
+        if first == "到期":
+            clock = ends
+        try:
+            await decide(original)
+        finally:
+            if first == "急停":
+                stops.clear()
+        assert (await env.client.get(f"{RUNS}/current")).json()["session"] is None
+        if first == "到期":
+            assert not calls
+        elif first == "放弃":
+            assert (await env.client.get(CUSTOM)).json()["connectors"][0]["autonomous_state"] == "declined"
+        elif first in ("等待", "故障"):
+            state = (await env.client.get(CUSTOM)).json()["connectors"][0]["autonomous_state"]
+            assert state == ("wait" if first == "等待" else "unavailable")
+
+        await observe()
+        assert await offers() == [original]
+        clock += autonomy.OFFER_TTL
+        await observe("B")
+        assert await offers() == [original]
+        await observe()
+        if first in ("放弃", "取消", "到期"):
+            assert await offers() == [original]
+            return
+        _, second = await offers()
+        await decide(original)
+        assert len(calls) == 1
+        if first == "持续失败":
+            for _ in range(autonomy.MAX_EVALUATIONS):
+                await decide((await offers())[-1])
+                clock += autonomy.OFFER_TTL
+                await observe()
+            assert len(calls) == len(await offers()) == autonomy.MAX_EVALUATIONS
+            return
+        if first in ("换场", "急停"):
+            return
+        await decide(second)
+        await decide(second)
+        assert len(calls) == 2
+        opened = (await env.client.get(f"{RUNS}/current")).json()["session"]
+        assert opened["state"] == "starting"
+
+
+async def test_native_broadcast_requires_a_single_closed_tool():
+    from ling.kernel.live.autonomy import _choose
+    from ling.ports.model import ToolCall
+
+    cfg = SimpleNamespace(dialogue=SimpleNamespace(tools_enabled=True))
+
+    async def choice(*chunks):
+        async def stream(*args, **kwargs):
+            assert [s.name for s in kwargs["tools"]] == ["activity_start_live"]
+            for chunk in chunks:
+                yield chunk, SimpleNamespace(error=None)
+        return await _choose(SimpleNamespace(stream=stream, native_tools_support=lambda *_: True), cfg, "配乐")
+
+    proposal = ModelChunk(tool_call=ToolCall("abc", "activity_start_live", "{}"), tool_call_complete=True)
+    closed = ModelChunk(done=True, finish_reason="tool_calls")
+    assert await choice(proposal, closed) == "start"
+    assert await choice(proposal) == "unavailable"
+    assert await choice(proposal, proposal, closed) == "unavailable"
+    assert await choice(proposal, closed, closed) == "unavailable"
+    assert await choice(ModelChunk(delta="开播", done=True, finish_reason="stop")) == "unavailable"
+    assert await choice(ModelChunk(delta="等待", done=True, finish_reason="stop")) == "wait"
