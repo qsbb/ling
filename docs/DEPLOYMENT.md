@@ -624,6 +624,14 @@ docker logs ling-api-1 2>&1 | grep reply_decision_made | grep '"skip_code"'
 措辞在 `reason` 里，事实在 `skip_code` 里。同一个事件名在「连接器入站」与
 「Web 对话」两条路径都会发，所以一条查询就能覆盖两个入口。
 
+### 升级后的群聊与主动联系
+
+新安装的已授权账号默认允许模型选择是否参与。停收、仅归档、限制群范围、暂停和免打扰继续生效。群共同约定还需[当前全体成员可见的证明](GROUP-HISTORY.md)，缺少证明时会跳过补查。
+
+升级脚本只对逐字节匹配已知原始模板且未显式覆盖环境变量的部署继承 OneBot 新默认，保留原文件。自行修改过的模板请核对 `LING_ONEBOT_PROACTIVE`。QQ 官方主动联系仍需平台授权。
+
+数据库迁移 `0137_autonomy_defaults` 仅对可由连续修订证明为切换人格时自动补入的旧默认值，另发一版配置。对话工具、网页、B 站、群回复和主动联系中来源不明的关闭会保留，可在「使用限制」逐项解除。原修订保留。自动生成的版本仍生效时，降级前请先回滚到原修订，或核对后重新发布当前设置。
+
 ### 主动联系走哪条路
 
 `proactive.dispatch` 按顺序找投递面：
@@ -1056,7 +1064,7 @@ LING_ACCESS_LIST=10001       # 逗号分隔的 QQ 号
 LING_USER_TIMEZONE=Asia/Shanghai  # 兜底时区；优先级：设置页填的 > 这个变量 > Asia/Shanghai
                                   # （勿扰时段、每日限额、「今天」的边界都按它算）
 LING_CONTEXT_BUDGET_SCALE=1.0     # 整体缩放上下文预算（0.5 ≈ 74k token）
-LING_ONEBOT_PROACTIVE=0           # 主动推送能力位（平台权限探测结果，不是偏好）
+LING_ONEBOT_PROACTIVE=1           # OneBot 主动私聊能力，部署禁用时设为 0
 ```
 
 上下文预算默认合计约 **149k token**，包括约 128.6k 的车道预算和 20k 的最近对话原文。

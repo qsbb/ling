@@ -1,12 +1,7 @@
-"""主动机会的真实投递。**默认关闭。**
+"""主动机会的真实投递。
 
-## 为什么默认关
-
-主动联系会真的打扰人。前面几步（收集、门控、生成草稿）都可以在影子模式下
-验证，但投递不行——它一旦发生就是"她突然找你"。
-
-所以这里用 `DialoguePolicy.proactive_delivery_enabled`（默认 False）挡着：
-用户先看几天草稿、确认语气合适，再自己打开。
+已发布配置允许主动联系时，仍要核对目标、平台能力、免打扰和额度。
+显式关闭后保留候选和草稿，配置读取失败也不会发送。
 
 ## 目标窗口怎么找
 
@@ -844,7 +839,7 @@ async def dispatch_pending(
         }
 
     if not bool(effective.dialogue.proactive_delivery_enabled):
-        # 默认路径：只生成不发送。要让用户能看见"没发"，而不是以为发了。
+        # 显式关闭时保留候选，并单独记录跳过原因。
         return {
             "skipped": "disabled",
             "failed": recovered_uncertain,

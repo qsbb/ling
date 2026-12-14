@@ -207,7 +207,7 @@ class DialoguePolicyIn(BaseModel):
     rest_may_skip: bool | None = None
     group_attention_deferred: bool | None = None
     proactive_delivery_enabled: bool | None = None
-    # 群聊里「决定回了」之后是否真的生成并发送（默认关）
+    # 群聊里「决定回了」之后是否真的生成并发送
     group_reply_delivery_enabled: bool | None = None
     tools_enabled: bool | None = None
     browser_search_enabled: bool | None = None

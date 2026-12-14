@@ -1,13 +1,6 @@
-"""主动投递：真的发出去，但**默认关闭**。
+"""主动投递的五条硬规则。
 
-投递是这条链路里唯一会真的打扰人的一步。前面几步（收集、门控、生成草稿）
-都能在影子模式下验证，投递不行——一旦发生就是"她突然找你"。
-
-所以默认 `proactive_delivery_enabled=False`，只生成不发送。
-
-四条硬规则：
-
-1. **默认关**，用户确认过草稿再自己打开
+1. 显式关闭时不发送，保留候选
 2. **只发私聊**：主动找你时往群里发一句"在吗"是不可接受的
 3. **只有真正的送达才标 sent**（`DeliveryOutcome.delivered`）；
    结果不确定标 `uncertain` 等对账（`failed` 只留给"确定没发出去"），
@@ -223,11 +216,11 @@ async def _receipts(operation_id: str) -> list[DeliveryReceiptRow]:
         )
 
 
-# ---------------------------------------------------------------- 默认关
+# ---------------------------------------------------------------- 显式关闭
 
 
-async def test_disabled_by_default_sends_nothing(logged_in: TestEnv) -> None:  # noqa: ARG001
-    """默认不发送——这是最重要的那条。"""
+async def test_explicitly_disabled_sends_nothing(logged_in: TestEnv) -> None:  # noqa: ARG001
+    """显式关闭后有草稿也不发送。"""
     await _window()
     oid = await _candidate()
     conn = _Connector()
@@ -242,7 +235,7 @@ async def test_disabled_by_default_sends_nothing(logged_in: TestEnv) -> None:  #
             now=SAFE_NOW,
         )
     assert stats["skipped"] == "disabled"
-    assert conn.sent == [], "默认关却发了"
+    assert conn.sent == [], "显式关闭却发了"
     assert (await _state(oid))[0] == "candidate", "没发却改了状态"
 
 

@@ -301,7 +301,9 @@
 
 **回归**：4 项单元 + 2 项集成。已实测把 consent 检查去掉后两条测试变红。
 
-### 6.2 `LING_ONEBOT_PROACTIVE` 是探测结果而非用户设置
+### 6.2 OneBot 的主动联系能力
+
+部署变量 `LING_ONEBOT_PROACTIVE` 默认开启。实际投递还需核对已发布配置和目标范围。QQ 官方接入仍需独立授权。
 
 **原状**：`capabilities/channels.py` 里有两处把它读成 `supports_proactive`：
 `onebot_config()` 的 `OneBotConfig(...)` 调用里读 `LING_ONEBOT_PROACTIVE`，

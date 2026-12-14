@@ -2582,11 +2582,7 @@ async def handle_media_describe(payload: dict) -> None:
 
 @handler("proactive.dispatch")
 async def handle_proactive_dispatch(payload: dict) -> None:
-    """把有草稿的主动候选真的发出去。**默认关闭**（配置项控制）。
-
-    默认关的理由：前面几步能在影子模式下验证，但投递一旦发生就是
-    "她突然找你"。用户先看几天草稿、确认语气合适，再自己打开。
-    """
+    """按已发布配置和投递限制处理有草稿的主动候选。"""
     from ling.domains.proactive.dispatch import dispatch_pending
     from ling.infra.security import SecretBox
     from ling.kernel.continuity_sharing import share_decision
@@ -4060,7 +4056,7 @@ async def _deliver_speech_reply(
 
 
 async def _group_reply_delivery_enabled(config) -> bool | None:  # noqa: ANN001
-    """群聊回复是否真的发出去：读**已发布配置**，默认关。
+    """读取已发布配置中的群聊回复许可。
 
     读不到配置时返回 None，与关闭一样不发；诊断仍区分显式关闭和读取失败。
     """
@@ -4236,12 +4232,8 @@ async def _deliver_watched_reaction(
 async def handle_attention_tick(payload: dict) -> None:
     """群聊轮询：刷到才看，**一次轮询最多一次决策调用**。
 
-    「决定回了」之后是否真的生成并发送，由**已发布配置**项
-    ``DialoguePolicy.group_reply_delivery_enabled`` 决定，默认 False：
-    只做决策和记录（`decision=replied` 表示"她决定回"，不等于"已经发出去
-    了"），不生成、不发送；`tests/integration/test_attention_polling.py`
-    仍然按这个模式钉住决策行为。打开后，决定要回的窗口会真的走
-    "生成 → 投递"，投递失败如实记成 `reply_failed`。
+    生成和发送受已发布的 group_reply_delivery_enabled 及当前账号范围限制。
+    决策记录只反映她的选择，真正送达以平台回执为准。
 
     这个开关**不再从 payload 读**。之前周期任务写死过 `{"shadow": True}`
     （只决策不发送，"决定回了"永远停在日志里），后来又写死成
@@ -4311,7 +4303,7 @@ async def handle_attention_tick(payload: dict) -> None:
         # 上限由 attention 域统一管（MAX_WINDOWS_PER_TICK）：
         # 单次 tick 里串行打太多次模型调用会拖慢整个循环。
         due_windows = await scheduler.due_windows(unread_only=True)
-        # 是否真的发出去看**已发布配置**（默认关），不看 payload。
+        # 是否真的发出去看**已发布配置**，不看 payload。
         # 只在真有窗口到期时读一次：tick 每 5 秒一次，空轮询不该多一次查询。
         reply_delivery_enabled: bool | None = False
         if due_windows:
@@ -4607,7 +4599,7 @@ async def handle_proactive_collect(payload: dict) -> None:
     用户改它毫无作用，还容易让人以为"关掉影子就会真发"。
 
     真正发送由 `proactive.dispatch` 负责，开关是配置项
-    `proactive_delivery_enabled`（默认关）。是否要发、过不过门控，
+    `proactive_delivery_enabled`。是否要发、过不过门控，
     在 `ProactivityService.gate` 与 `DeliveryService` 里，这里不重复实现。
     """
     from ling.domains.proactive.service import ProactivityService
@@ -5674,7 +5666,7 @@ MEMORY_PURGE_SECONDS = 30.0
 # 跟收集器同节奏即可——刚收集到的候选下一轮就有草稿。
 PROACTIVE_DRAFT_SECONDS = 300.0
 
-# 主动投递：看配置项 proactive_delivery_enabled（默认关）。
+# 主动投递：看配置项 proactive_delivery_enabled。
 PROACTIVE_DISPATCH_SECONDS = 300.0
 
 # 出站投递对账：把 `operations.state='uncertain'` 与
@@ -7625,7 +7617,7 @@ class PeriodicJob:
 
 PERIODIC_JOBS: tuple[PeriodicJob, ...] = (
     # 决定要回之后**是否真的生成并投递**，看已发布配置
-    # `group_reply_delivery_enabled`（默认关），不看 payload。
+    # `group_reply_delivery_enabled`，不看 payload。
     # 这里曾经写死过 `{"shadow": True}`（群里她永远不开口），后来又写死成
     # `{"shadow": False}`——两次都是硬编码，用户没有开关可选。
     PeriodicJob("attention.tick", handle_attention_tick, {}, ATTENTION_TICK_SECONDS),
