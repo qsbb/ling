@@ -12,6 +12,7 @@ import pytest_asyncio
 from ling.api.routes import version as version_routes
 from ling.domains.conversation.service import ConversationService
 from ling.domains.goals.service import GoalsService
+from ling.domains.relationship.preferences import set_share_pause
 from ling.domains.speech import asr_runtime
 from ling.infra.asr_jobs import AsrJob
 from ling.infra.db import session_scope
@@ -350,9 +351,12 @@ async def test_api_persona_and_life(capture: Capture) -> None:
     async with session_scope() as session:
         await GoalsService(session, actor_id=env.settings.actor_id).create_goal(title="Sample goal")
         session.add(proactive_candidate("opp_wp00", env.subject_id, reason="Sample reason"))
+        # Keep a populated reason list regardless of local quiet hours or channel defaults.
+        await set_share_pause(session, env.subject_id, paused=True)
     assert (await capture.json("goals"))["goals"]
     proactive = await capture.json("proactive")
     assert proactive["pending"] and proactive["recent"]
+    assert not proactive["gate"] and "用户已关闭主动联系" in proactive["gate_reasons"]
 
     attribute = "wp00_dynamic_tag"
     nested = "wp00_nested_dynamic_tag"

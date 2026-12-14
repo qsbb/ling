@@ -690,19 +690,24 @@ def test_onebot_declares_recall_capability() -> None:
     assert connector.capabilities().supports_recall is True
 
 
-def test_qqbot_reports_unsupported_and_declares_no_capability() -> None:
-    """QQ 官方机器人：明确 unsupported，且能力位为 False（不发请求）。"""
+@pytest.mark.parametrize("restricted", [False, True])
+async def test_qqbot_needs_own_receipt_even_with_default_private_recall(restricted: bool) -> None:
+    """私聊默认可尝试，已设置的限制优先。两者均不能仅凭消息号请求撤回。"""
     from connectors.qqbot.connector import QQBotConnector
     from connectors.qqbot.settings import QQBotConfig
 
-    connector = QQBotConnector(QQBotConfig(app_id="1", client_secret="s"))
-    assert connector.capabilities().supports_recall is False
+    def unexpected(request: httpx.Request) -> httpx.Response:
+        pytest.fail("没有本人发送回执时不能访问平台")
 
-    import asyncio
-
-    receipt = asyncio.run(connector.recall(RecallRequest(platform_message_id="9")))
-    assert receipt.state is OutboundRecallState.unsupported
-    assert "不支持撤回" in (receipt.detail or "")
+    config = QQBotConfig(app_id="1", client_secret="s", official_scopes_explicit=restricted)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(unexpected)) as client:
+        connector = QQBotConnector(config, http=client)
+        assert connector.capabilities().supports_recall is (not restricted)
+        assert connector.supports_recall_in(is_group=False) is (not restricted)
+        assert not connector.supports_recall_in(is_group=True)
+        receipt = await connector.recall(RecallRequest(platform_message_id="9"))
+        assert receipt.state is OutboundRecallState.unsupported
+        assert ("未开放" if restricted else "有效的会话") in (receipt.detail or "")
 
 
 # ---------------------------------------------------------------- ⑥ 纯函数闸
