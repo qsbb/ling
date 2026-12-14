@@ -219,7 +219,7 @@ describe('四态渲染互不串', () => {
   });
 });
 
-describe('可编辑：每个字段都有控件，密钥只有密码框', () => {
+describe('连接表单只展示可配置项，密钥只有密码框', () => {
   it('普通字段是可编辑输入框，带当前值（不是只读文本）', () => {
     const markup = render(
       makeConnector({
@@ -242,7 +242,9 @@ describe('可编辑：每个字段都有控件，密钥只有密码框', () => {
     }));
     expect(FIELD_IDS_FOR_TESTS.onebot).toHaveLength(21);
     for (const key of FIELD_IDS_FOR_TESTS.onebot) {
-      expect(reverse + direct + http).toContain(`data-testid="connector-input-${key}"`);
+      const control = `data-testid="connector-input-${key}"`;
+      if (key === 'LING_ONEBOT_SUPPORTS_GROUP') expect(reverse + direct + http).not.toContain(control);
+      else expect(reverse + direct + http).toContain(control);
     }
     expect(reverse).not.toContain('data-testid="connector-input-LING_ONEBOT_WS_URL"');
     expect(direct).not.toContain('data-testid="connector-input-LING_ONEBOT_WS_PORT"');
@@ -280,11 +282,28 @@ describe('可编辑：每个字段都有控件，密钥只有密码框', () => {
     expect(draft['LING_QQBOT_CLIENT_SECRET']).toEqual({ kind: 'secret', value: '' });
   });
 
+  it.each(['onebot', 'qqbot'] as const)('%s 的群聊支持由平台提供，默认和未知值都不生成可写开关', (id) => {
+    const key = `LING_${id.toUpperCase()}_SUPPORTS_GROUP`;
+    for (const value of [true, '1', null]) {
+      const field = makeField({scope:id, key, value, label:'声明支持群聊'});
+      const api = `LING_${id.toUpperCase()}_API_BASE`;
+      const markup = render(makeConnector({id, fields:[field, makeField({scope:id, key: api, value:'http://192.0.2.1'})]}));
+      expect(markup).not.toContain('声明支持群聊');
+      expect(markup).not.toContain('恢复群聊支持');
+      expect(markup).toContain('connector-input-'+api);
+      expect(draftFromFields([field])[key]).toBeUndefined();
+      for (const stale of [false,true]) {
+        const result = buildConnectorChange([field], { [key]: { kind:'switch', value:stale } }, [key]);
+        expect(result.change).toEqual({set:{},clear:[]});
+      }
+    }
+  });
+
   it('开关是 checkbox（并写出开/关），名单是 textarea', () => {
     const markup = render(
       makeConnector({
         fields: [
-          makeField({ key: 'LING_ONEBOT_SUPPORTS_GROUP', kind: 'switch', value: true }),
+          makeField({ key: 'LING_ONEBOT_PROACTIVE', kind: 'switch', value: true }),
           makeField({ key: 'LING_ONEBOT_MEDIA_HOSTS', kind: 'list', value: ['a.example'] }),
         ],
       }),
@@ -353,7 +372,7 @@ describe('变更请求体：只发改过的键，密钥空串=不改', () => {
     makeField({ key: 'LING_ONEBOT_API_BASE', value: 'http://127.0.0.1:5700', source: 'env' }),
     makeField({ key: 'LING_ONEBOT_SELF_ID', value: '100200300', source: 'default' }),
     makeField({ key: 'LING_ONEBOT_WS_TOKEN', kind: 'secret', configured: true }),
-    makeField({ key: 'LING_ONEBOT_SUPPORTS_GROUP', kind: 'switch', value: true }),
+    makeField({ key: 'LING_ONEBOT_PROACTIVE', kind: 'switch', value: true }),
   ];
 
   it('什么都没改：请求体为空（不发没动过的项）', () => {
@@ -403,9 +422,9 @@ describe('变更请求体：只发改过的键，密钥空串=不改', () => {
 
   it('开关只在真的翻转时才发（布尔，不是 1/0 字符串）', () => {
     const flipped = draftFromFields(fields);
-    flipped['LING_ONEBOT_SUPPORTS_GROUP'] = { kind: 'switch', value: false };
+    flipped['LING_ONEBOT_PROACTIVE'] = { kind: 'switch', value: false };
     expect(buildConnectorChange(fields, flipped).change.set).toEqual({
-      LING_ONEBOT_SUPPORTS_GROUP: false,
+      LING_ONEBOT_PROACTIVE: false,
     });
   });
 

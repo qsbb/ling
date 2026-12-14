@@ -29,7 +29,7 @@ type Account = Pick<ConnectorInstance, 'scope' | 'instance_id' | 'enabled' | 'di
 type Screen = {task:'list'} | {task:'add'; scope?: string} | {task:'room'; id: string} |
   {task:'edit' | 'intake'; key: string};
 const label = { onebot: 'QQ · OneBot', qqbot: 'QQ 官方机器人' } as Record<string, string>;
-const heading = { access: '群友互动', stickers: '表情包自动采集', tools: '消息工具' };
+const heading = { access: '群聊权限', stickers: '表情包自动采集', tools: '消息工具' };
 const keyOf = (a: Account) => instanceFormKey(a.scope, a.instance_id);
 const platform = (scope: string) => label[scope] ?? scope;
 

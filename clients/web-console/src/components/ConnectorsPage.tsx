@@ -37,8 +37,10 @@ import {
   fieldsForKeys,
   formatAsOf,
   formsOf,
+  hasGroupRestriction,
   inactiveFieldNote,
   isFieldSet,
+  isGroupCapability,
   listValueOf,
   platformBadge,
   sourceLabel,
@@ -880,8 +882,9 @@ function ConnectorFields({ connector, instanceId, form, change, renderField }: {
   change: ConnectorChangeRequest;
   renderField: (field: ConnectorField, extras?: FieldRowExtras) => ReactNode;
 }) {
-  const onebotFields = connector.fields;
-  const has = (key: string) => onebotFields.some((field) => connectorFieldKey(field) === key && isFieldSet(field));
+  // 兼容仍在接入表单返回群聊能力的旧服务。
+  const protocolFields = connector.fields.filter(field => !isGroupCapability(field));
+  const has = (key: string) => protocolFields.some((field) => connectorFieldKey(field) === key && isFieldSet(field));
   const hasReverse = has('LING_ONEBOT_WS_PORT');
   const reason = connector.status_reason;
   let defaultMethod: OneBotMethod = 'reverse';
@@ -897,11 +900,11 @@ function ConnectorFields({ connector, instanceId, form, change, renderField }: {
     [...ONEBOT_PRIMARY[mode], ...ONEBOT_MODE_OPTIONS[mode]].includes(form.fieldError ?? '')
   ));
   const method = choice ?? errorMethod ?? defaultMethod;
-  if (!connector.fields.length) return null;
+  if (!protocolFields.length) return null;
   if (connector.id === 'qqbot') {
     const keys = ['LING_QQBOT_APP_ID', 'LING_QQBOT_CLIENT_SECRET', 'LING_QQBOT_SANDBOX'];
-    const main = fieldsForKeys(connector.fields, keys);
-    const advanced = connector.fields.filter((field) => !keys.includes(connectorFieldKey(field)));
+    const main = fieldsForKeys(protocolFields, keys);
+    const advanced = protocolFields.filter((field) => !keys.includes(connectorFieldKey(field)));
     return <>
       <ul className="connector-fields">{main.map((field) => renderField(field))}</ul>
       {advanced.length ? (
@@ -913,20 +916,20 @@ function ConnectorFields({ connector, instanceId, form, change, renderField }: {
     </>;
   }
   if (connector.id !== 'onebot') {
-    return <ul className="connector-fields">{connector.fields.map((field) => renderField(field))}</ul>;
+    return <ul className="connector-fields">{protocolFields.map((field) => renderField(field))}</ul>;
   }
   const eventsPath = instanceId && instanceId !== DEFAULT_INSTANCE_ID
     ? `/v1/onebot/instances/${encodeURIComponent(instanceId)}/events`
     : '/v1/onebot/events';
-  const primary = fieldsForKeys(onebotFields, method === 'http'
+  const primary = fieldsForKeys(protocolFields, method === 'http'
     ? ONEBOT_PRIMARY.http : [...ONEBOT_PRIMARY[method], ONEBOT_SEND_ADDRESS]);
   const otherMethodKeys = ONEBOT_METHODS.flatMap((mode) => [...ONEBOT_PRIMARY[mode], ...ONEBOT_MODE_OPTIONS[mode]]);
-  const interaction = fieldsForKeys(onebotFields, ONEBOT_INTERACTION_KEYS);
-  const stickerCollect = fieldsForKeys(onebotFields, ONEBOT_STICKER_COLLECT_KEYS);
+  const interaction = fieldsForKeys(protocolFields, ONEBOT_INTERACTION_KEYS);
+  const stickerCollect = fieldsForKeys(protocolFields, ONEBOT_STICKER_COLLECT_KEYS);
   const advanced = [
-    ...fieldsForKeys(onebotFields, ONEBOT_MODE_OPTIONS[method]),
-    ...fieldsForKeys(onebotFields, [ONEBOT_SEND_TOKEN, ...(method === 'direct' ? [] : [ONEBOT_IPS])]),
-    ...onebotFields.filter((field) => {
+    ...fieldsForKeys(protocolFields, ONEBOT_MODE_OPTIONS[method]),
+    ...fieldsForKeys(protocolFields, [ONEBOT_SEND_TOKEN, ...(method === 'direct' ? [] : [ONEBOT_IPS])]),
+    ...protocolFields.filter((field) => {
       const key = connectorFieldKey(field);
       return (
         !otherMethodKeys.includes(key) && key !== ONEBOT_SEND_TOKEN && key !== ONEBOT_IPS
@@ -935,7 +938,7 @@ function ConnectorFields({ connector, instanceId, form, change, renderField }: {
     }),
   ];
   const shown = new Set([...primary, ...interaction, ...stickerCollect, ...advanced].map(connectorFieldKey));
-  const pending = fieldsForKeys(onebotFields, [...Object.keys(change.set), ...change.clear])
+  const pending = fieldsForKeys(protocolFields, [...Object.keys(change.set), ...change.clear])
     .filter((field) => !shown.has(connectorFieldKey(field)));
   const invalid = (fields: ConnectorField[]) => fields.some((field) => connectorFieldKey(field) === form.fieldError);
   return (
@@ -1336,6 +1339,15 @@ function ConnectionFields({ connector, instanceId, form, area }: {
   const editable = connector.editable && !form.saving;
   const renderField = (field: ConnectorField) => {
     const key = connectorFieldKey(field);
+    if (hasGroupRestriction(field)) {
+      const restoring = change.set[key] === true;
+      return <li key={key} className="ch-note">
+        <div>{restoring ? '保存后恢复群聊支持。接收和发言权限保持原样。' : '旧配置限制了此账号的群聊功能。'}</div>
+        {connector.editable && field.editable && !restoring &&
+          <button className="ch-plain" type="button" disabled={!editable || form.saveDisabled}
+            onClick={() => form.onEdit(key, { kind: 'switch', value: true })}>恢复群聊支持</button>}
+      </li>;
+    }
     return <FieldRow key={key} field={field} draft={form.draft[key]} cleared={form.clearKeys.includes(key)}
       disabled={!editable} invalid={form.fieldError === key} onEdit={value => form.onEdit(key, value)}
       onToggleClear={() => form.onToggleClear(key)} inactiveNote={inactiveFieldNote(key, form.draft)} />;
@@ -1872,6 +1884,7 @@ export function ConnectorsPage({ onBack, embedded = false, area = 'connections' 
       renderFields={(connector, instanceId) => {
         const fields = connector.fields.filter((field) => {
           const key = connectorFieldKey(field);
+          if (isGroupCapability(field)) return area === 'access' && hasGroupRestriction(field);
           if (key === 'LING_QQBOT_ACCEPT_FULL_GROUP') return area === 'access';
           if (['LING_QQBOT_OWN_GROUP_RECALL', 'LING_QQBOT_PROACTIVE', 'LING_ONEBOT_PROACTIVE'].includes(key)) return area === 'tools';
           if (area === 'connections') return !ONEBOT_FEATURE_KEYS.includes(key);
