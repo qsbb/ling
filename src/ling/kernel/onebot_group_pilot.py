@@ -18,7 +18,7 @@ from ling.infra.models import (
     OneBotRecoveryRoute,
     Window,
 )
-from ling.kernel.onebot_intake import admits, enabled_instances, worker_cutover
+from ling.kernel.onebot_intake import admits, agreement, enabled_instances, peers, worker_cutover
 
 # Non-protocol target: the existing background workers cannot turn it back into a QQ group.
 PREFIX = "lqp_"
@@ -67,6 +67,9 @@ class Pilot:
                 OneBotRecoveryInput.id == self.receipt_id,
             ))
             bound = await db.get(OneBotRecoveryReceiver, (self.app.state.settings.actor_id, self.instance))
+            if (bound is not None and bound.intake_enabled is not None
+                    and not agreement(await peers(db, bound.actor_id), self.app.state.settings, bound).ready):
+                return False
             matches = (bound is not None and bound.epoch == self.epoch
                        and bound.account_digest == _account_digest(self.account))
         return (status == "ordinary_claimed" and matches and bound is not None

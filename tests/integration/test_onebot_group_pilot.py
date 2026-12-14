@@ -64,7 +64,7 @@ async def test_archive_reconnect_and_multiple_groups_use_stock_dispatch(logged_i
         inputs.append(str(kwargs.get("messages", "")))
         if change_account:
             http_account = "9912345"
-            assert await connector.verified_recovery_receiver(refresh=True) is None
+            # Silent account switch: only the actual sending boundary can observe it.
         if disable_while_generating:
             env.app.state.settings = replace(env.app.state.settings, onebot_recovery_instances=frozenset())
         from tests.integration.test_reply_failure_diagnosis import _is_choice_call
@@ -154,7 +154,8 @@ async def test_archive_reconnect_and_multiple_groups_use_stock_dispatch(logged_i
                     assert status(RECEIVER, 3)["normal_group_verified"] is False
                     assert (await event(socket, f"0{mid}", group=group))["duplicate"]
                 assert len(inputs) >= 2 and "old-secret" not in "".join(inputs)
-                assert sum(a == "get_login_info" for a, _ in actions) == logins
+                # Each of the two sends revalidates, duplicates do not contact the sender.
+                assert sum(a == "get_login_info" for a, _ in actions) == logins + 2
                 sends = [data for a, data in actions if a == "send_group_msg"]
                 assert len(sends) == 2 and {str(s["group_id"]) for s in sends} == {str(GROUP), str(other)}
                 assert not any(a == "send_private_msg" for a, _ in actions)

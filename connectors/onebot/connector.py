@@ -1226,6 +1226,11 @@ class OneBotV11Connector(ChannelConnector):
             if (action == "send_private_msg" or (action == "send_group_msg" and str(params.get("group_id")) != pilot.group)
                     or ("group_id" in params and str(params["group_id"]) != pilot.group)):
                 raise ChannelError(ChannelErrorKind.rejected, "群聊回复只能发回原群")
+            # The sender can change while generating, without a WS disconnect or a new inbound.
+            if not action.startswith("get_") and (
+                await self.verified_recovery_receiver(refresh=True) != pilot.account or not await pilot.valid()
+            ):
+                raise ChannelError(ChannelErrorKind.rejected, "当前发送账号未核实，已停止操作")
         from .business import bounded_business
 
         url = f"{self._config.api_base.rstrip('/')}/{action}"
