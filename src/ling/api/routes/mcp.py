@@ -34,6 +34,7 @@ class McpToolInput(BaseModel):
 
     name: str = Field(min_length=1, max_length=128)
     description: str = Field(default="", max_length=2000)
+    input_schema: dict[str, Any] | None = None
     enabled: bool = False
     requires_confirmation: bool = False
 
@@ -139,6 +140,7 @@ async def register_mcp_server(
         McpToolGrant(
             name=tool.name,
             description=tool.description,
+            input_schema=tool.input_schema,
             enabled=tool.enabled,
             requires_confirmation=tool.requires_confirmation,
         )

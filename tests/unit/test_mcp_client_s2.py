@@ -90,6 +90,9 @@ async def test_probe_json_response_and_session_propagation() -> None:
                     },
                 },
             )
+        if method == "notifications/initialized":
+            assert "id" not in body and request.headers["mcp-session-id"] == "sess-123"
+            return httpx.Response(202)
         if method == "tools/list":
             assert request.headers.get("mcp-session-id") == "sess-123"
             return httpx.Response(
@@ -123,7 +126,7 @@ async def test_probe_json_response_and_session_propagation() -> None:
     assert result.tools[0].name == "search_docs"
     assert result.tools[0].description == "Search documentation"
     assert result.tools[0].input_schema["type"] == "object"
-    assert len(seen_requests) == 2
+    assert len(seen_requests) == 3
     assert seen_requests[0][0].get("x-custom-auth") == "token-abc"
 
 
@@ -131,6 +134,8 @@ async def test_probe_json_response_and_session_propagation() -> None:
 async def test_probe_sse_single_frame_response() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
+        if body["method"] == "notifications/initialized":
+            return httpx.Response(202)
         if body["method"] == "initialize":
             frame = json.dumps(
                 {
@@ -421,6 +426,8 @@ def test_mcp_routes_owner_only_writes_and_sanitized_crud(tmp_path: Path) -> None
     # owner 可完整 probe -> register -> list -> patch -> delete
     def mock_handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
+        if body["method"] == "notifications/initialized":
+            return httpx.Response(202)
         if body["method"] == "initialize":
             return httpx.Response(
                 200,

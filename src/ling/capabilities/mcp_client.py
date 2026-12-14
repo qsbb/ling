@@ -98,6 +98,7 @@ class McpToolGrant(BaseModel):
 
     name: str = Field(min_length=1, max_length=128)
     description: str = Field(default="", max_length=2000)
+    input_schema: dict[str, Any] | None = None
     enabled: bool = False
     requires_confirmation: bool = False
 
@@ -108,6 +109,7 @@ class McpServerRecord(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: str
+    generation: int = 0
     name: str
     endpoint: str
     enabled: bool = True
@@ -124,6 +126,7 @@ class _StoredMcpServer(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: str
+    generation: int = 0
     name: str
     endpoint: str
     enabled: bool = True
@@ -136,6 +139,7 @@ class _StoredMcpServer(BaseModel):
     def to_public(self) -> McpServerRecord:
         return McpServerRecord(
             id=self.id,
+            generation=self.generation,
             name=self.name,
             endpoint=self.endpoint,
             enabled=self.enabled,
@@ -292,7 +296,7 @@ class McpHttpClient:
         return merged
 
     @staticmethod
-    def _parse_rpc_response(response: httpx.Response) -> dict[str, Any]:
+    def _parse_rpc_response(response: httpx.Response, request_id: int) -> dict[str, Any]:
         if response.status_code >= 400:
             raise McpClientError(f"MCP 服务返回 HTTP {response.status_code}")
         raw = response.content
@@ -310,6 +314,8 @@ class McpHttpClient:
 
         if not isinstance(payload, dict):
             raise McpClientError("MCP 响应顶层必须是 JSON 对象")
+        if payload.get("jsonrpc") != "2.0" or type(payload.get("id")) is not int or payload["id"] != request_id:
+            raise McpClientError("MCP 回执与请求不匹配")
         if payload.get("error") is not None:
             err = payload["error"]
             if isinstance(err, dict):
@@ -336,7 +342,7 @@ class McpHttpClient:
             response = await client.post(endpoint, json=payload, headers=req_headers)
         except (httpx.HTTPError, httpx.InvalidURL) as exc:
             raise McpClientError(f"无法连接 MCP 服务: {exc}") from exc
-        result = self._parse_rpc_response(response)
+        result = self._parse_rpc_response(response, payload["id"])
         next_session = response.headers.get("mcp-session-id") or session_id
         return result, next_session
 
@@ -347,7 +353,13 @@ class McpHttpClient:
         headers: Mapping[str, str] | None = None,
         timeout: float = 10.0,
     ) -> McpProbeResult:
-        """依次发送 ``initialize`` 与 ``tools/list`` 探测 MCP 服务端点。"""
+        result, _ = await self.open_session(endpoint, headers=headers, timeout=timeout)
+        return result
+
+    async def open_session(
+        self, endpoint: str, *, headers: Mapping[str, str] | None = None, timeout: float = 10.0,
+    ) -> tuple[McpProbeResult, str | None]:
+        """只在探测或实际调用时建立会话，保留服务返回的会话标识。"""
         validated = validate_mcp_endpoint(endpoint)
         init_payload = {
             "jsonrpc": "2.0",
@@ -380,7 +392,16 @@ class McpHttpClient:
             server_name = str(server_info.get("name") or "unknown")
             server_version = str(server_info.get("version") or "")
 
-            list_result, _ = await self._post_rpc(
+            try:
+                ready = await client.post(
+                    validated, headers=self._build_headers(headers, session_id=session_id),
+                    json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+                )
+            except httpx.HTTPError as exc:
+                raise McpClientError("MCP 初始化通知失败") from exc
+            if not ready.is_success:
+                raise McpClientError("MCP 服务未接受初始化通知")
+            list_result, session_id = await self._post_rpc(
                 client, validated, list_payload, headers=headers, session_id=session_id
             )
 
@@ -410,7 +431,7 @@ class McpHttpClient:
             server_name=server_name,
             server_version=server_version,
             tools=tools,
-        )
+        ), session_id
 
     async def call_tool(
         self,
@@ -427,7 +448,7 @@ class McpHttpClient:
             raise ValueError("tool_name 不能为空")
         payload = {
             "jsonrpc": "2.0",
-            "id": 1,
+            "id": 3,
             "method": "tools/call",
             "params": {
                 "name": tool_name.strip(),
@@ -442,7 +463,9 @@ class McpHttpClient:
         ) as client:
             result, _ = await self._post_rpc(client, validated, payload, headers=headers)
 
-        is_error = bool(result.get("isError", False))
+        if not isinstance(result.get("isError", False), bool) or not isinstance(result.get("content"), list):
+            raise McpClientError("无法核实 MCP 执行回执")
+        is_error = result.get("isError", False)
         text = _extract_call_text(result.get("content"))
         return McpCallResult(is_error=is_error, text=text)
 
@@ -494,6 +517,7 @@ class McpServerStore:
             return McpToolGrant(
                 name=item.name,
                 description=item.description,
+                input_schema=item.input_schema,
                 enabled=False,
                 requires_confirmation=False,
             )
@@ -619,6 +643,7 @@ class McpServerStore:
                     target.tools.append(new_grant)
                     existing_by_name[tool_name] = new_grant
 
+        target.generation += 1
         self._save(registry)
         return target.to_public()
 
