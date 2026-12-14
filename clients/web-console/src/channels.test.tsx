@@ -40,7 +40,7 @@ function mount(area: ChannelArea = 'connections', old = false, mismatch = false)
         instance_id, scope, enabled:true, display_name:instance_id === 'default' ? '主号' : '小号', deletable:instance_id !== 'default',
       }))});
     }
-    if (url === recovery) return reply({epoch:9, enabled:stage!=='paused', mode:stage === 'paused'?'paused_bound':'receive_only',
+    if (url === recovery) return reply({epoch:9, enabled:!['paused','syncing'].includes(stage), mode:['paused','syncing'].includes(stage)?'paused_bound':'receive_only',
       intake:old ? undefined : { revision, state: stage, can_change:stage!=='syncing', api_applied:true,
         worker_applied:stage!=='syncing', requested:stage!=='paused', live:false, issue:null, managed:true,
         verified:stage==='archived', received_at:stage==='archived'?'2026-12-14T03:24:54Z':null }});
@@ -123,4 +123,14 @@ it('服务回退默认账号时，不展示小号字段也不能写入', async (
   await screen.findByText('无法核对账号配置，重新读取');
   expect(screen.queryByText('保存设置')).toBeNull();
   expect(result.records).toHaveLength(0);
+});
+
+it('账号详情和列表按同一份进度显示，后台未同步时不写成已暂停', async () => {
+  const env = mount();
+  env.setStage('syncing');
+  await screen.findByText('等待接收服务同步');
+  fireEvent.click(screen.getByText('主号'));
+  await screen.findByText('群消息接收');
+  expect(screen.getByText('等待接收服务同步')).toBeTruthy();
+  expect(screen.queryByText('已暂停')).toBeNull();
 });

@@ -64,24 +64,28 @@ function stageOf(status: Snapshot) {
   return status.intake?.state ?? (status.mode === 'paused_bound' ? 'paused' : null);
 }
 
-export function GroupNotice({ instance, open }: { instance: string; open: () => void }) {
-  const { state, error, refresh } = useIntake(instance);
-  const stage = state && stageOf(state);
-  const issue = state?.intake?.issue;
+export function useProgressRefresh(stage: GroupIntake['state'] | null | undefined, refresh: () => void) {
   useEffect(() => {
     if (!stage || !['syncing', 'reconnect', 'unverified', 'waiting'].includes(stage)) return;
     const timer = setInterval(() => { if (!document.hidden) void refresh(); }, 8000);
     return () => clearInterval(timer);
   }, [refresh, stage]);
+}
+
+export function GroupNotice({ instance, open }: { instance: string; open: () => void }) {
+  const { state, error, refresh } = useIntake(instance);
+  const stage = state && stageOf(state);
+  const issue = state?.intake?.issue;
+  useProgressRefresh(stage, refresh);
   if (error) return <div className="ch-note">无法核对群消息状态<button className="ch-text" onClick={() => void refresh()}>重新检查</button></div>;
   if (!state || (!stage && (!state.enabled || state.epoch > 0)) ||
       (stage && ['archived', 'received'].includes(stage) && !issue)) return null;
   const paused = stage === 'paused';
   return <div className={`ch-note${stage === 'waiting' && !issue ? ' is-quiet' : ''}`}>
     <AlertIcon size={17} /><div><strong>{stage ? groupStage[stage] : '需要核对群消息接收账号'}</strong>
-      {paused ? <p>新群消息不会入档或回复。私聊不受影响。</p> : issue ? <p>{issues[issue]}</p> : null}
+      {issue ? <p>{issues[issue]}</p> : paused && <p>新群消息不会入档或回复。私聊不受影响。</p>}
     </div>
-    <button className="ch-plain" onClick={open}>{paused && issue !== 'locked' ? '检查并恢复' : '查看进度'}</button>
+    <button className="ch-plain" onClick={open}>{issue ? '检查原因' : paused ? '检查并恢复' : '查看进度'}</button>
   </div>;
 }
 
