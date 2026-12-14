@@ -116,6 +116,8 @@ function Issue({ item, disabled }: { item: Check; disabled: boolean }) {
     <h3>处理建议</h3><p>{item.advice}</p>
     {item.target && <dl className="sys-facts"><dt>目标</dt><dd><code>{item.target}</code></dd></dl>}
     {item.href && Object.hasOwn(links, item.href) && <Link to={item.href}>{links[item.href]} →</Link>}
+    {item.href && /^\/settings\/connectors\?intake=[a-z0-9_-]{1,16}$/.test(item.href) &&
+      <Link to={item.href}>检查群消息接收 →</Link>}
     {item.status !== 'ok' && item.action && item.target && !disabled &&
       <Operation key={JSON.stringify([item.id, item.target, item.action, item.detail])}
         action={item.action} target={item.target} />}

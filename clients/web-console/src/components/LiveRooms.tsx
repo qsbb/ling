@@ -33,7 +33,7 @@ import '../live-room.css';
  * 放在这里导出，是因为**两个页面**都要它：平台接入页（列表给左栏状态点用）
  * 和直播工作台（设置弹窗里选房间）。各自写一份 fetch 就会有两套错误文案。
  */
-export function useLiveRooms(): {
+export function useLiveRooms(enabled = true): {
   connectors: LiveConnector[] | null;
   error: string;
   reload: () => void;
@@ -43,6 +43,7 @@ export function useLiveRooms(): {
   const [revision, setRevision] = useState(0);
 
   useEffect(() => {
+    if (!enabled) return;
     const controller = new AbortController();
     let disposed = false;
     void (async () => {
@@ -58,7 +59,7 @@ export function useLiveRooms(): {
       }
     })();
     return () => { disposed = true; controller.abort(); };
-  }, [revision]);
+  }, [revision, enabled]);
 
   const reload = useCallback(() => setRevision((value) => value + 1), []);
   return { connectors, error, reload };
@@ -166,11 +167,12 @@ function RoomStatus({ connector }: { connector: LiveConnector }) {
  * 列表由**页面**持有并传进来：左栏那个状态点要跟着列表变，两处各读一次会
  * 出现"左栏说没配、卡片里却有一个"的错位。
  */
-export function LiveRoomsPanel({ connectors, onReload }: {
+export function LiveRoomsPanel({ connectors, onReload, initialId = '' }: {
+  initialId?: string;
   connectors: LiveConnector[] | null;
   onReload: () => void;
 }) {
-  const [selected, setSelected] = useState('');
+  const [selected, setSelected] = useState(initialId);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [formRevision, setFormRevision] = useState(0);

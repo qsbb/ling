@@ -72,7 +72,9 @@ import {
   instanceFormKey,
 } from './ConnectorInstances';
 import { LiveRoomsPanel, useLiveRooms } from './LiveRooms';
+import { ChannelWorkspace, type ChannelArea } from './ChannelWorkspace';
 import '../connectors.css';
+import '../channels.css';
 
 export {
   ACCESS_MODES,
@@ -107,6 +109,7 @@ export {
 };
 
 interface ConnectorsPageProps {
+  area?: ChannelArea;
   onBack: () => void;
   embedded?: boolean;
 }
@@ -382,10 +385,10 @@ export function FieldControl({
         >
           {ACCESS_MODES.map((mode) => (
             <option key={mode} value={mode}>
-              {mode}
+              {mode === 'off' ? '不限制' : mode === 'whitelist' ? '只允许名单内的用户和群' : '屏蔽名单内的用户和群'}
             </option>
           ))}
-          <option value={SELECT_UNSET}>清除（回退默认 off）</option>
+          <option value={SELECT_UNSET}>恢复默认设置</option>
         </select>
       );
     }
@@ -1206,8 +1209,9 @@ export function ConnectorCard({
  */
 export function AccessCard({
   group,
+  compact = false,
   ...form
-}: ConnectorFormProps & { group: ConnectorAccessGroup }) {
+}: ConnectorFormProps & { group: ConnectorAccessGroup; compact?: boolean }) {
   const editable = group.editable;
   const change = useMemo(
     () => buildConnectorChange(group.fields, form.draft, form.clearKeys),
@@ -1227,7 +1231,7 @@ export function AccessCard({
     >
       <div className="connector-card__head">
         <h2 className="connector-card__title" id="connector-access-title">
-          出入许可（谁能跟她说话）
+          {compact ? '谁能使用 Ling' : '出入许可（谁能跟她说话）'}
         </h2>
         <span
           className="connector-status connector-status--neutral"
@@ -1237,12 +1241,11 @@ export function AccessCard({
         </span>
       </div>
       <p className="connector-card__hint">
-        这一组管的是"谁能给她发消息"。它与上面的渠道共用并发代际，但改动不重建长连接，
-        所以这里没有"未连接"这种状态。
+        以下名单在支持访问限制的消息渠道间共享。
       </p>
       <p className="connector-card__reason" data-testid="connector-access-reason">
         <strong>当前生效：</strong>
-        模式 <code className="connector-inline-code">{activeMode ?? '—'}</code>
+        {activeMode === 'off' ? '不限制' : activeMode === 'whitelist' ? '白名单' : activeMode === 'blacklist' ? '黑名单' : '未确认'}
         {list ? `，发送者名单 ${items.length} 项` : ''}
         {groupsField ? `，群聊名单 ${groups.length} 项` : ''}
         {activeMode === 'whitelist' && groupsField && groups.length === 0
@@ -1253,7 +1256,7 @@ export function AccessCard({
           : ''}
       </p>
 
-      <h3 className="connector-card__subtitle">配置项</h3>
+      {!compact && <h3 className="connector-card__subtitle">配置项</h3>}
       <form
         className="connector-form"
         onSubmit={(event) => {
@@ -1326,6 +1329,33 @@ export function AccessCard({
 /* ------------------------------------------------------------------ 页面 */
 
 /** 一个 scope 的提交状态。 */
+function ConnectionFields({ connector, instanceId, form, area }: {
+  connector: ConnectorView; instanceId: string; form: ConnectorFormProps; area: ChannelArea;
+}) {
+  const { dirty, change } = buildConnectorChange(connector.fields, form.draft, form.clearKeys);
+  const editable = connector.editable && !form.saving;
+  const renderField = (field: ConnectorField) => {
+    const key = connectorFieldKey(field);
+    return <FieldRow key={key} field={field} draft={form.draft[key]} cleared={form.clearKeys.includes(key)}
+      disabled={!editable} invalid={form.fieldError === key} onEdit={value => form.onEdit(key, value)}
+      onToggleClear={() => form.onToggleClear(key)} inactiveNote={inactiveFieldNote(key, form.draft)} />;
+  };
+  return <form className="connection-fields connector-form" onSubmit={event => {
+    event.preventDefault();
+    if (dirty && editable && !form.saveDisabled) form.onSave();
+  }}>
+    {area === 'connections' ? <ConnectorFields connector={connector} instanceId={instanceId}
+      form={form} change={change} renderField={renderField} /> :
+      <ul className="connector-fields">{connector.fields.map(renderField)}</ul>}
+    {form.notice && <Notice notice={form.notice} testId={`connector-${connector.id}-notice`} onReload={form.onReload} />}
+    {connector.editable && <div className="ch-actions">
+      {dirty && <button type="button" className="ch-text" disabled={form.saving} onClick={form.onResetDraft}>撤销修改</button>}
+      <button className="ch-button" data-testid={`connector-${connector.id}-save`}
+        disabled={!dirty || !editable || form.saveDisabled}>{form.saving ? '保存中…' : '保存设置'}</button>
+    </div>}
+  </form>;
+}
+
 interface PendingState {
   saving: boolean;
   notice: SaveNotice | null;
@@ -1334,7 +1364,7 @@ interface PendingState {
 
 const IDLE: PendingState = { saving: false, notice: null, fieldError: null };
 
-export function ConnectorsPage({ onBack, embedded = false }: ConnectorsPageProps) {
+export function ConnectorsPage({ onBack, embedded = false, area = 'connections' }: ConnectorsPageProps) {
   const [state, setState] = useState<LoadState>({ status: 'loading' });
   const [platform, setPlatform] = useState<string | null>(null);
   const [forms, setForms] = useState<Record<string, FormState>>({});
@@ -1376,7 +1406,9 @@ export function ConnectorsPage({ onBack, embedded = false }: ConnectorsPageProps
    * 那份数组（那份的每一项都对应 `?instance_id=` 与字段视图）。它作为左栏的
    * 同级一项单独渲染，列表自己读。
    */
-  const rooms = useLiveRooms();
+  const rooms = useLiveRooms(area === 'connections');
+  // Only pre-instance servers lack the resolved per-scope identities.
+  const legacy = body !== null && !body.instances && area === 'connections';
   const platforms = [...(body?.connectors.map(({ id, label }) => ({ id, label })) ?? []),
     ...(canEdit ? [{ id: 'live', label: '直播间' }] : []),
     ...(body?.access ? [{ id: 'access', label: '出入许可' }] : [])];
@@ -1405,12 +1437,16 @@ export function ConnectorsPage({ onBack, embedded = false }: ConnectorsPageProps
    * 非默认实例的草案**一律保留**：页面级 GET 不带实例，这里拿不到它们的现状，
    * 丢弃就等于悄悄替用户撤销了输入。
    */
-  const reload = useCallback(async (resetDrafts: boolean) => {
+  const reload = useCallback(async (resetDrafts: boolean, savedKey?: string) => {
     try {
       const next = await api.connectors();
       setState({ status: 'ready', body: next });
       setForms((previous) => {
         const fresh = formsOf(next);
+        if (savedKey) {
+          const saved = fresh[savedKey];
+          return saved ? { ...previous, [savedKey]: saved } : previous;
+        }
         if (resetDrafts) {
           const kept: Record<string, FormState> = {};
           for (const [key, form] of Object.entries(previous)) {
@@ -1437,6 +1473,7 @@ export function ConnectorsPage({ onBack, embedded = false }: ConnectorsPageProps
   }, [load]);
 
   useEffect(() => {
+    if (!legacy) return;
     let active = true;
     void api
       .settingsConfig()
@@ -1462,7 +1499,7 @@ export function ConnectorsPage({ onBack, embedded = false }: ConnectorsPageProps
     return () => {
       active = false;
     };
-  }, []);
+  }, [legacy]);
 
   const toggleCadence = async (key: CadenceKey, nextValue: boolean) => {
     if (!canEdit || cadence.status !== 'ready' || cadenceSaving.current) return;
@@ -1593,7 +1630,7 @@ export function ConnectorsPage({ onBack, embedded = false }: ConnectorsPageProps
       };
       try {
         const body = await api.connectors(instanceId);
-        const view = body.instance_id === instanceId ? connectorViewOf(body, scope) : null;
+        const view = (body.instances?.[scope] ?? body.instance_id) === instanceId ? connectorViewOf(body, scope) : null;
         handleInstanceView(scope, instanceId, view);
         if (view === null) {
           dropSavedDraft();
@@ -1640,7 +1677,7 @@ export function ConnectorsPage({ onBack, embedded = false }: ConnectorsPageProps
       });
       setPending((previous) => ({
         ...previous,
-        [scope]: { ...(previous[scope] ?? IDLE), notice: null, fieldError: null },
+        [instanceFormKey(scope, instanceId)]: { ...(previous[instanceFormKey(scope, instanceId)] ?? IDLE), notice: null, fieldError: null },
       }));
     },
     [],
@@ -1668,7 +1705,7 @@ export function ConnectorsPage({ onBack, embedded = false }: ConnectorsPageProps
     });
     setPending((previous) => ({
       ...previous,
-      [scope]: { ...(previous[scope] ?? IDLE), notice: null, fieldError: null },
+      [instanceFormKey(scope, instanceId)]: { ...(previous[instanceFormKey(scope, instanceId)] ?? IDLE), notice: null, fieldError: null },
     }));
   }, []);
 
@@ -1685,7 +1722,7 @@ export function ConnectorsPage({ onBack, embedded = false }: ConnectorsPageProps
         ...previous,
         [instanceFormKey(scope, instanceId)]: { draft: draftFromFields(fields), clearKeys: [] },
       }));
-      setPending((previous) => ({ ...previous, [scope]: { ...IDLE } }));
+      setPending((previous) => ({ ...previous, [instanceFormKey(scope, instanceId)]: { ...IDLE } }));
     },
     [],
   );
@@ -1714,7 +1751,7 @@ export function ConnectorsPage({ onBack, embedded = false }: ConnectorsPageProps
       if (Object.keys(change.set).length === 0 && change.clear.length === 0) {
         setPending((previous) => ({
           ...previous,
-          [scope]: {
+          [formKey]: {
             saving: false,
             fieldError: null,
             notice: {
@@ -1728,7 +1765,7 @@ export function ConnectorsPage({ onBack, embedded = false }: ConnectorsPageProps
       }
       setPending((previous) => ({
         ...previous,
-        [scope]: { saving: true, notice: null, fieldError: null },
+        [formKey]: { saving: true, notice: null, fieldError: null },
       }));
       try {
         // access 没有账号选择器；“default”只是本地草稿分区，不是远端实例。
@@ -1747,16 +1784,16 @@ export function ConnectorsPage({ onBack, embedded = false }: ConnectorsPageProps
             await refreshInstanceView(scope, instanceId);
           }
         }
-        await reload(settled);
+        await reload(false, settled ? formKey : undefined);
         setPending((previous) => ({
           ...previous,
-          [scope]: { saving: false, notice: describeChangeResult(result), fieldError: null },
+          [formKey]: { saving: false, notice: describeChangeResult(result), fieldError: null },
         }));
       } catch (err) {
         const notice = describeSaveError(err);
         setPending((previous) => ({
           ...previous,
-          [scope]: {
+          [formKey]: {
             saving: false,
             notice,
             fieldError: notice.tone === 'error' ? connectorErrorField(err) : null,
@@ -1802,7 +1839,7 @@ export function ConnectorsPage({ onBack, embedded = false }: ConnectorsPageProps
     fields: ConnectorField[],
     generation: number | null,
   ): ConnectorFormProps => {
-    const now = pending[scope] ?? IDLE;
+    const now = pending[instanceFormKey(scope, instanceId)] ?? IDLE;
     const form = forms[instanceFormKey(scope, instanceId)];
     return {
       draft: form?.draft ?? {},
@@ -1827,6 +1864,28 @@ export function ConnectorsPage({ onBack, embedded = false }: ConnectorsPageProps
       },
     };
   };
+
+  if (!legacy && body) {
+    return <ChannelWorkspace area={area} embedded={embedded} onBack={onBack} body={body} rooms={rooms}
+      onView={handleInstanceView} views={instanceViews} saving={anySaving} reload={() => reload(false)}
+      renderAccess={() => <AccessCard compact group={body.access}
+        {...formPropsFor('access', DEFAULT_INSTANCE_ID, body.access.fields, body.access.generation)} />}
+      renderFields={(connector, instanceId) => {
+        const fields = connector.fields.filter((field) => {
+          const key = connectorFieldKey(field);
+          if (key === 'LING_QQBOT_ACCEPT_FULL_GROUP') return area === 'access';
+          if (['LING_QQBOT_OWN_GROUP_RECALL', 'LING_QQBOT_PROACTIVE', 'LING_ONEBOT_PROACTIVE'].includes(key)) return area === 'tools';
+          if (area === 'connections') return !ONEBOT_FEATURE_KEYS.includes(key);
+          if (area === 'access') return key === 'LING_ONEBOT_POKE_BYSTANDER_ENABLED';
+          if (area === 'stickers') return (ONEBOT_STICKER_COLLECT_KEYS as readonly string[]).includes(key);
+          return (ONEBOT_INTERACTION_KEYS as readonly string[]).includes(key) && key !== 'LING_ONEBOT_POKE_BYSTANDER_ENABLED';
+        });
+        if (!fields.length) return <p className="panel__note">此账号没有可用的设置。</p>;
+        const form = formPropsFor(connector.id, instanceId, fields, connector.generation);
+        return <ConnectionFields key={instanceFormKey(connector.id, instanceId)}
+          connector={{...connector, fields}} instanceId={instanceId} form={form} area={area} />;
+      }} />;
+  }
 
   const pageActions = (
     <div className="connectors-page__actions">

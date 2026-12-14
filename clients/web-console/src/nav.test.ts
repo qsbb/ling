@@ -210,7 +210,7 @@ describe('日常和系统各自的导航顺序与权限', () => {
   });
 
   it.each([
-    ['owner', ['nav-logs', 'nav-messages', 'nav-performance', 'nav-events', 'nav-checks', 'nav-tasks', 'nav-backup', 'nav-about', 'nav-model', 'nav-dialogue', 'nav-extensions', 'nav-tools', 'nav-settings', 'nav-version']],
+    ['owner', ['nav-logs', 'nav-messages', 'nav-performance', 'nav-events', 'nav-checks', 'nav-tasks', 'nav-backup', 'nav-about', 'nav-model', 'nav-dialogue', 'nav-extensions', 'nav-access', 'nav-tools', 'nav-settings', 'nav-version']],
     ['admin', ['nav-logs', 'nav-messages', 'nav-performance', 'nav-events', 'nav-about', 'nav-model', 'nav-plugins', 'nav-settings', 'nav-version']],
     ['member', ['nav-about', 'nav-model', 'nav-settings', 'nav-version']],
   ] as const)('%s 的系统分区按权限直达现有页面', (role, expected) => {

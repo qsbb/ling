@@ -39,7 +39,7 @@ export type NavSectionId =
   | 'dashboard' | 'agentChat' | 'chat' | 'memory' | 'persona' | 'relationships'
   | 'world' | 'live' | 'desktop' | 'logs' | 'backup' | 'about' | 'model'
   | 'extensions' | 'plugins' | 'settings' | 'messages' | 'performance'
-  | 'events' | 'maintenance' | 'tasks' | 'tools' | 'dialogue';
+  | 'events' | 'maintenance' | 'tasks' | 'tools' | 'access' | 'dialogue';
 
 type NavGroupId = 'inbox' | 'interaction' | 'character' | 'reach' | 'diagnostics' | 'maintenance' | 'settings';
 
@@ -73,6 +73,7 @@ export const NAV_REGISTRY: readonly NavItemSpec[] = [
   { id: 'model', testid: 'nav-model', label: '模型与生成', path: '/settings/model', group: 'settings' },
   { id: 'dialogue', testid: 'nav-dialogue', label: '对话设置', path: '/settings/dialogue', group: 'settings', access: 'owner' },
   { id: 'extensions', testid: 'nav-extensions', label: '渠道与设备', path: '/extensions', group: 'settings', access: 'owner' },
+  { id: 'access', testid: 'nav-access', label: '访问权限', path: '/extensions?tab=access', group: 'settings', access: 'owner' },
   { id: 'tools', testid: 'nav-tools', label: '工具与插件', path: '/extensions?tab=capabilities', group: 'settings', access: 'owner' },
   { id: 'plugins', testid: 'nav-plugins', label: '外部插件', path: '/settings/plugins', group: 'settings', access: 'admin' },
   { id: 'settings', testid: 'nav-settings', label: '个人设置', path: '/settings', group: 'settings' },
@@ -96,6 +97,7 @@ const ICONS: Record<NavSectionId, ReactElement> = {
   relationships: <RelationshipsIcon />,
   world: <LifeIcon />,
   extensions: <ExtensionsIcon />,
+  access: <RelationshipsIcon />,
   desktop: <DesktopIcon />,
   live: <LiveIcon />,
   logs: <AlertIcon />,
@@ -125,6 +127,7 @@ export function activeNavId(route: Route, admin = false, href = ''): NavSectionI
     case 'maintenance':
       return view === 'tasks' ? 'tasks' : 'maintenance';
     case 'extensions':
+      if (params.get('tab') === 'access') return 'access';
       return isToolsTab(params.get('tab')) ? 'tools' : 'extensions';
     case 'memoryGraph':
       return 'memory';

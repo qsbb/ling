@@ -1,0 +1,126 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, expect, it, vi } from 'vitest';
+import { ConnectorsPage } from './components/ConnectorsPage';
+import { makeResponse, onebotFields } from './connectors.fixtures.test-helpers';
+import { ONEBOT_FEATURE_KEYS } from './connectors/model';
+import type { ChannelArea } from './components/ChannelWorkspace';
+
+const recovery = '/v1/onebot/instances/default/recovery';
+const base = '/v1/settings/connectors';
+const input = (key: string) => 'connector-input-LING_ONEBOT_' + key;
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+
+function mount(area: ChannelArea = 'connections', old = false, mismatch = false) {
+  window.history.replaceState(null,'','/extensions');
+  const records: Array<{ url: string; payload: unknown }> = [];
+  let stage = 'paused';
+  let revision = 2;
+  let ambiguous = false;
+  const reply = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status });
+  const get = vi.fn(async (url: string, init: RequestInit) => {
+    if (init.method === 'PUT') {
+      records.push({url, payload:JSON.parse(String(init.body))});
+      if (url === recovery + '/intake') {
+        revision++; stage = 'syncing';
+        if (ambiguous) throw new TypeError('response lost');
+        return reply({epoch: 9, revision, requested: true});
+      }
+      return reply({error:{code:'conflict',message:'版本已变化'}},409);
+    }
+    if (url === base || url.startsWith(base+'?')) {
+      const body = makeResponse();
+      body.instances = {onebot:url === base || mismatch ? 'default' : 'other',qqbot:'default'};
+      body.connectors[0]!.fields = onebotFields();
+      return reply(body);
+    }
+    if (url.endsWith('/instances')) {
+      const scope = url.endsWith('onebot/instances') ? 'onebot' : 'qqbot';
+      return reply({scope, items:scope === 'qqbot' ? [] : ['default','other'].map(instance_id => ({
+        instance_id, scope, enabled:true, display_name:instance_id === 'default' ? '主号' : '小号', deletable:instance_id !== 'default',
+      }))});
+    }
+    if (url === recovery) return reply({epoch:9, enabled:stage!=='paused', mode:stage === 'paused'?'paused_bound':'receive_only',
+      intake:old ? undefined : { revision, state: stage, can_change:stage!=='syncing', api_applied:true,
+        worker_applied:stage!=='syncing', requested:stage!=='paused', live:false, issue:null, managed:true,
+        verified:stage==='archived', received_at:stage==='archived'?'2026-12-14T03:24:54Z':null }});
+    if (url.endsWith('/recovery')) return reply({mode:'ordinary',epoch:0,enabled:false});
+    if (url.endsWith('/desktop')) return reply({device:null});
+    return reply({connectors:[]});
+  });
+  vi.stubGlobal('fetch',get);
+  render(<ConnectorsPage area={area} onBack={() => undefined} embedded/>);
+  return {records, get, setStage:(next:string) => {stage=next;}, loseResponse:() => {ambiguous = true;}};
+}
+
+it('一行一个账号，暂停只显示在主号。编辑连接时不出现其他分区的开关', async () => {
+  mount();
+  const repair = await screen.findByText('检查并恢复');
+  expect(repair.closest('article')?.textContent).toContain('主号');
+  expect(screen.getByText('小号').closest('article')?.textContent).not.toContain('暂停');
+  expect(screen.queryByTestId(input('API_BASE'))).toBeNull();
+  fireEvent.click(screen.getByText('主号'));
+  expect(await screen.findByTestId(input('API_BASE'))).toBeTruthy();
+  for (const key of ONEBOT_FEATURE_KEYS) expect(screen.queryByTestId('connector-input-'+key)).toBeNull();
+  expect(screen.queryByText('删除连接')).toBeNull();
+});
+
+it('写入回包丢失后按账号回读，不重提、不把单端确认或等待消息当成功', async () => {
+  const pending = mount(); pending.loseResponse();
+  fireEvent.click(await screen.findByText('检查并恢复'));
+  fireEvent.click(await screen.findByText('恢复接收'));
+  await screen.findByText('等待接收服务同步');
+  expect(pending.records).toEqual([{url:recovery+'/intake',payload:{expected_epoch:9,expected_revision:2,action:'resume'}}]);
+  for (const [stage, title] of [['reconnect','等待账号重新连接'],['waiting','等待第一条新群消息'],['archived','已收到群消息 · 仅归档']] as const) {
+    pending.setStage(stage); fireEvent.click(screen.getByLabelText('重新检查'));
+    expect(await screen.findByText(title)).toBeTruthy();
+    expect(Boolean(screen.queryByText('允许参与群聊'))).toBe(stage==='archived');
+  }
+  expect(pending.records).toHaveLength(1);
+});
+
+it('旧服务只给出部署步骤和状态检查，不构造写入', async () => {
+  const result = mount('connections',true);
+  fireEvent.click(await screen.findByText('检查并恢复'));
+  await screen.findByText('LING_ONEBOT_RECOVERY_INSTANCES');
+  expect(screen.queryByText('恢复接收')).toBeNull();
+  expect(result.records).toEqual([]);
+});
+
+it.each([
+  ['tools', ['FORWARD_PARSE_ENABLED','FORWARD_MAX_NODES','EMOJI_LIKE_ENABLED']],
+  ['access', ['POKE_BYSTANDER_ENABLED']],
+  ['stickers', ['STICKER_COLLECT_MODE','STICKER_DAILY_QUOTA','STICKER_MIN_SEEN','STICKER_GROUP_WHITELIST']],
+] as const)('%s 只开放本分区字段，保留连接级作用域', async (area, keys) => {
+  mount(area);
+  await screen.findByTestId(input(keys[0]));
+  for (const key of ONEBOT_FEATURE_KEYS) {
+    expect(!!screen.queryByTestId('connector-input-'+key)).toBe(keys.some(k => 'LING_ONEBOT_'+k === key));
+  }
+  expect(!!screen.queryByTestId('connector-input-LING_ACCESS_MODE')).toBe(area==='access');
+  expect(screen.queryByTestId(input('API_BASE'))).toBeNull();
+  if (area==='stickers') {
+    const modes = [...(screen.getByTestId(input('STICKER_COLLECT_MODE')) as HTMLSelectElement).options];
+    expect(modes.map(o=>o.value).filter(Boolean).length).toBeGreaterThanOrEqual(3);
+  }
+});
+
+it('非默认账号保存失败仍保留输入，明确带上实例且只提交单项', async () => {
+  const {records} = mount('tools');
+  const chooser = await screen.findByLabelText('选择连接') as HTMLSelectElement;
+  fireEvent.change(chooser,{target:{value:chooser.options[1]!.value}});
+  const field = await screen.findByTestId(input('FORWARD_MAX_NODES')) as HTMLInputElement;
+  fireEvent.change(field,{target:{value:'29'}});
+  fireEvent.click(screen.getByText('保存设置'));
+  await waitFor(() => expect(records).toHaveLength(1));
+  expect(records[0]).toEqual({url:base+'/onebot?instance_id=other', payload:{set:{LING_ONEBOT_FORWARD_MAX_NODES:'29'},clear:[]}});
+  expect(field.value).toBe('29');
+});
+
+it('服务回退默认账号时，不展示小号字段也不能写入', async () => {
+  const result = mount('connections',false,true);
+  fireEvent.click(await screen.findByText('小号'));
+  await screen.findByText('无法核对账号配置，重新读取');
+  expect(screen.queryByText('保存设置')).toBeNull();
+  expect(result.records).toHaveLength(0);
+});

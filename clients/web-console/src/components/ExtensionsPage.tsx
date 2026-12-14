@@ -22,6 +22,7 @@ const EXT_TABS: readonly PageTabSpec<ExtensionsTab>[] = [
   { key: 'rooms', label: '直播间', testid: 'ext-tab-rooms' },
   { key: 'devices', label: '电脑配对', testid: 'ext-tab-devices' },
   { key: 'capabilities', label: '通用能力', testid: 'ext-tab-capabilities' },
+  { key: 'message-tools', label: '消息工具', testid: 'ext-tab-message-tools' },
   { key: 'qq', label: 'QQ 授权', testid: 'ext-tab-qq' },
   { key: 'mcp', label: '标准 MCP', testid: 'ext-tab-mcp' },
   { key: 'plugins', label: '外部插件', testid: 'ext-tab-plugins' },
@@ -38,19 +39,24 @@ export function ExtensionsPage({ onBack, siteUrl = '' }: ExtensionsPageProps): R
   const href = useLocationHref();
   const tab = extensionsTabFromHref(href);
   const tools = isToolsTab(tab);
+  const access = tab === 'access';
   const openTab = (next: ExtensionsTab) => navigate(extensionsTabHref(next));
+  if (tab === 'connectors') return <section className="page settings-view extensions-page" data-testid="extensions-page">
+    <ConnectorsPage onBack={onBack} embedded />
+  </section>;
 
   return (
     <section className="page settings-view extensions-page" data-testid="extensions-page">
-      <SectionHeader title={tools ? '工具与插件' : '渠道与设备'} onBack={onBack}>
-        <PageTabs label="扩展分区" tabs={EXT_TABS.filter(({ key }) => isToolsTab(key) === tools)}
-          current={tab} onSelect={openTab} />
+      <SectionHeader title={access ? '访问权限' : tools ? '工具与插件' : '渠道与设备'} onBack={onBack}>
+        {!access && <PageTabs label="扩展分区" tabs={EXT_TABS.filter(({ key }) => isToolsTab(key) === tools)}
+          current={tab} onSelect={openTab} />}
       </SectionHeader>
-      <EmergencyStopBar compact />
+      {tools && <EmergencyStopBar compact />}
 
       <div className="extensions-page__body">
-        <PageTabPanel tab="connectors" current={tab}>
-          <ConnectorsPage onBack={onBack} embedded />
+        {access && <ConnectorsPage onBack={onBack} embedded area="access" />}
+        <PageTabPanel tab="message-tools" current={tab}>
+          <ConnectorsPage onBack={onBack} embedded area="tools" />
         </PageTabPanel>
         <PageTabPanel tab="rooms" current={tab}><Rooms /></PageTabPanel>
         <PageTabPanel tab="devices" current={tab}>

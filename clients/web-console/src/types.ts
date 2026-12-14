@@ -1160,7 +1160,27 @@ export interface ConnectorAccessGroup {
   fields: ConnectorField[];
 }
 
+export type IntakeAction = 'pause' | 'resume' | 'archive' | 'participate';
+
+export interface GroupIntake {
+  state: 'paused' | 'locked' | 'syncing' | 'reconnect' | 'unverified' | 'waiting' | 'received' | 'archived';
+  requested: boolean;
+  managed: boolean;
+  revision: number;
+  api_applied: boolean;
+  worker_applied: boolean;
+  issue: 'locked' | 'deployment_mismatch' | 'service_unavailable' | null;
+  can_change: boolean;
+  live: boolean;
+  verified: boolean;
+  received_at: string | null;
+  paused_count: number;
+  paused_at: string | null;
+}
+
 export interface ConnectorsResponse {
+  /** 各平台实际读取的账号。旧版缺此字段，不能推断其他账号的设置。 */
+  instances?: Record<string, string>;
   schema_version: string;
   as_of: string;
   /** 当前登录者是不是 owner（非 owner 页面不给编辑入口） */

@@ -33,7 +33,7 @@ export function SystemWorkspace({ user, view }: { user: UserInfo; view: SystemVi
       </>;
       case 'checks': return <Checks />;
       case 'tasks': return <Tasks id={params.get('task') ?? ''} update={params.get('update') ?? ''} />;
-      case 'messages': return <Messages entry={params.get('entry') ?? ''} messageId={params.get('message_id') ?? ''} />;
+      case 'messages': return <Messages onebot={params.get('onebot') ?? ''} entry={params.get('entry') ?? ''} messageId={params.get('message_id') ?? ''} />;
       case 'performance': return <Performance turn={params.get('turn_id') ?? ''} />;
       case 'events': return <Events params={params} />;
     }

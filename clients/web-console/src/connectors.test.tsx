@@ -301,7 +301,9 @@ describe('可编辑：每个字段都有控件，密钥只有密码框', () => {
     expect(markup).toContain('<select');
     for (const mode of ACCESS_MODES) expect(markup).toContain(`value="${mode}"`);
     // 空串在下拉里表达不出来："清除覆盖"必须是独立选项（走 clear 而不是 set:''）。
-    expect(markup).toContain('清除（回退默认 off）');
+    expect(markup).toContain('恢复默认设置');
+    expect(markup).toContain('只允许名单内的用户和群');
+    expect(markup).toContain('屏蔽名单内的用户和群');
   });
 
   it('白名单组不是渠道：没有四态徽标，但有来源、控件与保存按钮', () => {

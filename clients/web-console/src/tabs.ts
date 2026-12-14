@@ -1,10 +1,10 @@
 export type DialogueTab = 'replies' | 'voice' | 'groups' | 'expressions';
 export type WorldTab = 'now' | 'lorebook' | 'diary' | 'rhythm';
-type ToolsTab = 'capabilities' | 'qq' | 'mcp' | 'plugins';
-export type ExtensionsTab = 'connectors' | 'rooms' | 'devices' | ToolsTab;
+type ToolsTab = 'message-tools' | 'capabilities' | 'qq' | 'mcp' | 'plugins';
+export type ExtensionsTab = 'access' | 'connectors' | 'rooms' | 'devices' | ToolsTab;
 
 export function isToolsTab(tab: string | null): tab is ToolsTab {
-  return tab === 'capabilities' || tab === 'qq' || tab === 'mcp' || tab === 'plugins';
+  return tab === 'message-tools' || tab === 'capabilities' || tab === 'qq' || tab === 'mcp' || tab === 'plugins';
 }
 
 function splitHref(href: string): { path: string; params: URLSearchParams } {
@@ -41,7 +41,7 @@ export function worldTabHref(tab: WorldTab, href = '/world'): string {
 export function extensionsTabFromHref(href: string): ExtensionsTab {
   const { params } = splitHref(href);
   const tab = params.get('tab');
-  if (isToolsTab(tab) || tab === 'rooms' || tab === 'devices') return tab;
+  if (isToolsTab(tab) || tab === 'access' || tab === 'rooms' || tab === 'devices') return tab;
   return 'connectors';
 }
 

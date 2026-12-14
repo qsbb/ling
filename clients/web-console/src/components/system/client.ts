@@ -68,8 +68,12 @@ function write<T>(path: string, payload: object) {
 }
 
 export const system = {
-  traces: (signal: AbortSignal, entry_id = '', message_id = '') =>
-    read<Omit<InboundTraceResponse, 'items'> & { items: Trace[] }>('logs/inbound', signal, { limit: '200', entry_id, message_id }),
+  traces: (signal: AbortSignal, entry_id = '', message_id = '', onebot = '') =>
+    read<Omit<InboundTraceResponse, 'items'> & {
+      items: Trace[]; onebot?: string; intake?: import('../../types').GroupIntake | null;
+      last_group_frame_at?: string | null; last_private_frame_at?: string | null;
+      last_reason?: string | null; last_rejection_at?: string | null;
+    }>('logs/inbound', signal, { limit: '200', entry_id, message_id, onebot }),
   performance: (signal: AbortSignal, turn_id = '') =>
     read<{ items: Timing[] }>('logs/performance', signal, { limit: '200', turn_id }),
   events: (signal: AbortSignal, filters: Record<string, string>, after?: number) =>

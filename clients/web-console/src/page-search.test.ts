@@ -15,7 +15,7 @@ describe('正式系统目录和搜索', () => {
     const owner = allowedPages(true, false).slice(9);
     expect(owner.map(p => p.label)).toEqual([
       '待处理', '消息排查', '回复性能', '事件日志', '系统检查', '维护任务',
-      '备份与恢复', '版本与更新', '模型与生成', '对话设置', '渠道与设备', '工具与插件', '个人设置',
+      '备份与恢复', '版本与更新', '模型与生成', '对话设置', '渠道与设备', '访问权限', '工具与插件', '个人设置',
     ]);
     for (const {path, id} of owner) {
       const parsed = parseRoute(path.split('?')[0]!);
@@ -23,6 +23,16 @@ describe('正式系统目录和搜索', () => {
       expect(routePath(parsed)).toBe(path.split('?')[0]);
     }
   });
+  it('按原有功能找到唯一编辑入口，成员不能搜索所有者页面', () => {
+    for (const [term, target] of Object.entries({
+      '群消息恢复':'/extensions', '谁能使用 Ling':'/extensions?tab=access', '合并转发':'/extensions?tab=message-tools',
+      '表情包自动采集':'/settings/dialogue?tab=expressions',
+    })) {
+      expect(searchPages(true, false, term)[0]?.path).toBe(target);
+      expect(searchPages(false, false, term)).toEqual([]);
+    }
+  });
+
   it('通用设置按作用范围搜索，并遵守角色权限', () => {
     for (const [term, path] of Object.entries({
       '对话与主动性': '/settings/dialogue', '音色': '/settings/dialogue?tab=voice',

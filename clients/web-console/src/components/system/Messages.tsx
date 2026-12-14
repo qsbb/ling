@@ -1,6 +1,7 @@
 import { useCallback, useState } from 'react';
 import { formatLogTime } from '../../logs/model';
 import { statuses, TraceRow } from '../InboundMessageStatus';
+import { connectionReason, groupStage } from '../GroupIntakePanel';
 import { system, type Trace } from './client';
 import { channelText, eventsPath, Filters, Header, Link, messagesPath, Notice, performancePath, shortId, Split, useRead } from './common';
 
@@ -119,15 +120,29 @@ function MessageDetail({ entry, limit, siblings }: { entry: Trace; limit: number
   </>;
 }
 
-export function Messages({ entry, messageId = '' }: { entry: string; messageId?: string }) {
+function ConnectionEvidence({ value, id }: { value: Awaited<ReturnType<typeof system.traces>>; id: string }) {
+  if (value.onebot !== id) return <p role="status">服务未确认这条连接，无法显示账号记录。</p>;
+  const { intake, last_private_frame_at, last_group_frame_at, last_reason, last_rejection_at } = value;
+  return <section className="panel sys-detail">
+    <div className="sys-actions"><strong>QQ · {id}</strong>{intake && <span>{groupStage[intake.state]}</span>}
+      <Link to={'/settings/connectors?intake=' + encodeURIComponent(id)}>检查连接 →</Link></div>
+    <small>最近私聊上报　{last_private_frame_at ? formatLogTime(last_private_frame_at) : '暂无记录'}　·　最近群聊上报　{
+      last_group_frame_at ? formatLogTime(last_group_frame_at) : '暂无记录'}</small>
+    {!!intake?.paused_count && intake.paused_at && <p>暂停期间拦下 {intake.paused_count} 次群上报，最近一次在 {formatLogTime(intake.paused_at)}。没有保存正文。</p>}
+    {last_rejection_at && last_reason && <p>最近一次未接收　{formatLogTime(last_rejection_at)} · {connectionReason[last_reason] ?? '原因未确认'}</p>}
+    {intake?.received_at && <p>最近接收　{formatLogTime(intake.received_at)}{intake.state === 'archived' ? ' · 仅归档，未进入普通对话' : ''}</p>}
+  </section>;
+}
+
+export function Messages({ entry, messageId = '', onebot = '' }: { entry: string; messageId?: string; onebot?: string }) {
   const focused = !!(entry || messageId);
   const [mode, setMode] = useState<keyof typeof modes>('all');
   const [query, setQuery] = useState('');
   const [picked, pick] = useState('');
   const [paused, pause] = useState(false);
-  const read = useCallback((signal: AbortSignal) => system.traces(signal, entry, messageId), [entry, messageId]);
+  const read = useCallback((signal: AbortSignal) => system.traces(signal, entry, messageId, onebot), [entry, messageId, onebot]);
   const source = useRead(read, 10000, paused);
-  const items = (source.value?.items ?? []).filter((item) => !entry || item.id === entry);
+  const items = (onebot && source.value?.onebot !== onebot ? [] : source.value?.items ?? []).filter((item) => !entry || item.id === entry);
   const lookup = new Map(items.map((item) => [item.id, item]));
   const search = query.trim().toLowerCase();
   const visible = items.filter((item) => matched(item, mode, lookup) &&
@@ -136,9 +151,10 @@ export function Messages({ entry, messageId = '' }: { entry: string; messageId?:
   const selected = visible.find((item) => item.id === picked) ?? visible[0];
   return <>
     <Header title="消息排查" source={paused ? undefined : source}>
-      {focused && <Link to={messagesPath}>返回近期消息</Link>}
+      {(focused || onebot) && <Link to={messagesPath}>返回近期消息</Link>}
       <button className="ghost-button" onClick={() => pause(!paused)}>{paused ? '继续更新' : '暂停更新'}</button>
     </Header>
+    {onebot && source.value && <ConnectionEvidence value={source.value} id={onebot}/>}
     {!focused && <div className="sys-controls">
       <Filters label="按现象" choices={modes} value={mode} set={(choice) => { setMode(choice); pick(''); }} />
       <input type="search" aria-label="搜索消息记录" placeholder="渠道、时间、原因或编号"
@@ -156,7 +172,7 @@ export function Messages({ entry, messageId = '' }: { entry: string; messageId?:
         <span><strong>{sourceName(item)}</strong><time>{formatLogTime(item.current.at)}</time></span>
         <span><span>{statuses[item.current.status]}</span><code>{shortId(item.id)}</code></span>
       </button>)}
-      {!visible.length && <p>{items.length ? '没有匹配的记录。' : '没有找到入站记录，请核对接入状态与采集范围。'}
+      {!visible.length && <p>{items.length ? '没有匹配的记录。' : onebot ? '这条连接还没有可核实的普通对话记录。' : '没有找到入站记录，请核对接入状态与采集范围。'}
         {!items.length && <Link to="/settings/connectors">查看渠道与设备 →</Link>}</p>}
       {!entry && /^in_[a-f0-9]{40}$/.test(search) && !lookup.has(search) &&
         <Link to={messagesPath + '&entry=' + search}>按完整编号查找 →</Link>}

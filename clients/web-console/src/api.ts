@@ -1231,12 +1231,23 @@ export const api = {
   onebotRecovery(instanceId: string): Promise<{
     enabled: boolean; epoch: number; mode?: 'ordinary' | 'receive_only' | 'paused_bound';
     replies_enabled?: boolean | null; normal_live_group_ingress?: boolean;
+    intake?: import('./types').GroupIntake | null;
+    events?: Array<{ event_id: string; state: string; reason: string | null; received_at: string;
+      epoch: number; message_id: string | null }>;
     reverse_ws?: {
       clients: number; normal_group_verified?: boolean;
-      current_binding: { clients: number; last_group_frame_at?: string | null };
+      listener_history?: {last_private_frame_at?: string | null; last_group_frame_at?: string | null;
+        last_recovery_rejection_at?: string | null; last_recovery_reason?: string | null};
+      current_binding: { clients: number; last_group_frame_at?: string | null; last_private_frame_at?: string | null;
+        last_recovery_rejection_at?: string | null; last_recovery_reason?: string | null };
     } | null;
   }> {
     return request(`/v1/onebot/instances/${encodeURIComponent(instanceId)}/recovery`);
+  },
+  changeOnebotIntake(instanceId: string, epoch: number, revision: number, action: import('./types').IntakeAction):
+      Promise<{revision: number; epoch: number; requested: boolean}> {
+    return request(`/v1/onebot/instances/${encodeURIComponent(instanceId)}/recovery/intake`,
+      jsonInit('PUT', { expected_epoch: epoch, expected_revision: revision, action }));
   },
   bindOnebotRecovery(instanceId: string, epoch: number): Promise<{ epoch: number }> {
     return request(`/v1/onebot/instances/${encodeURIComponent(instanceId)}/recovery/binding`, {

@@ -17,6 +17,7 @@ import { dialogueTabFromHref, dialogueTabHref, type DialogueTab } from '../tabs'
 import { ChatIcon, LifeIcon, RelationshipsIcon } from './Icons';
 import { GroupCulturePanel } from './GroupCulturePanel';
 import { PageTabPanel, PageTabs, SectionHeader, type PageTabSpec } from './PageTabs';
+import { ConnectorsPage } from './ConnectorsPage';
 import { StickerExpressionPanel } from './StickerExpressionPanel';
 import { VoiceSettings } from './VoiceSettings';
 
@@ -140,6 +141,7 @@ export function DialoguePage({ onBack }: DialoguePageProps) {
         <VoicePolicy onBack={onBack} />
       </PageTabPanel>
       <PageTabPanel tab="expressions" current={tab}>
+        <ConnectorsPage onBack={onBack} embedded area="stickers" />
         <StickerExpressionPanel />
       </PageTabPanel>
     </section>
