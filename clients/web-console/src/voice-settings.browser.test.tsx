@@ -770,3 +770,54 @@ it('QQ 私窗按次确认和自主发送分开，撤销发送时联动收回自�
   await send.selectOption('off');
   expect(await undo.inputValue()).toBe('ask');
 }, TIMEOUT);
+
+describe('MCP 工具活动', () => {
+  it('保存探测到的参数，打开活动不自动提交，逐次确认绑定到同一项', async (ctx) => {
+    if (skip(ctx)) return;
+    const { page } = await openDialogue();
+    const registrations: Array<{tools: Array<Record<string, unknown>>}> = [];
+    const decisions: unknown[] = [];
+    const schema = { type: 'object', properties: { keyword: { type: 'string' } } };
+    await page.route('**/v1/mcp/probe', route => route.fulfill(json({
+      server_name: '本地资料库', tools: [{ name: 'lookup', description: '资料查询', input_schema: schema }],
+    })));
+    await page.route('**/v1/mcp/servers', route => {
+      if (route.request().method() === 'POST') registrations.push(route.request().postDataJSON());
+      return route.fulfill(json({ servers: [] }));
+    });
+    await page.route('**/v1/settings/tool-activity', route => route.fulfill(json({
+      limits: [], legacy: [], revision: 5, events: [{
+        id: 'mcp_a', at: '2026-12-14T08:00:00Z', review: !decisions.length,
+        scope: { channel: 'web', window_id: 'w123456', paused: false, group: false, revision: 0 },
+        steps: [{ tool: 'mcp', status: decisions.length ? 'succeeded' : 'awaiting_confirmation' }],
+      }],
+    })));
+    const digest = 'c'.repeat(64);
+    await page.route('**/v1/settings/tool-activity/mcp/mcp_a', route => route.fulfill(json({
+      digest, server: '资料库', name: 'lookup', arguments: { keyword: '合成样本' },
+    })));
+    await page.route('**/v1/settings/tool-activity/mcp/mcp_a/confirm', route => {
+      decisions.push(route.request().postDataJSON());
+      return route.fulfill(json({ status: 'succeeded' }));
+    });
+    await page.getByTestId('nav-tools').click();
+    await page.getByTestId('ext-tab-mcp').click();
+    await page.getByTestId('mcp-toggle-form').click();
+    await page.getByLabel('Streamable HTTP 端点').fill('https://example.org/mcp');
+    await page.getByRole('button', { name: '探测工具清单' }).click();
+    await page.getByRole('checkbox', { name: /lookup/ }).check();
+    await page.getByRole('checkbox', { name: '需确认' }).check();
+    await page.getByRole('button', { name: '登记服务' }).click();
+    await expect.poll(() => registrations.length).toBe(1);
+    expect(registrations[0]?.tools[0]).toMatchObject({ input_schema: schema, enabled: true, requires_confirmation: true });
+    await page.getByTestId('ext-tab-capabilities').click();
+    await page.getByText('调用 MCP 工具', { exact: true }).click();
+    expect(await page.getByText(/合成样本/).count()).toBe(0);
+    await page.getByText('核对待发送参数').click();
+    await page.getByText(/合成样本/).waitFor();
+    expect(decisions).toHaveLength(0);
+    await page.getByText('确认执行一次').click();
+    await page.locator('.tool-event__result', { hasText: '已完成' }).waitFor();
+    expect(decisions).toEqual([{digest}]);
+  }, TIMEOUT);
+});

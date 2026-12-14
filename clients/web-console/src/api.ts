@@ -2673,6 +2673,13 @@ export const api = {
   setNaturalGrant(id:string,revision:string,enabled:boolean):Promise<{revision:string;enabled:boolean}> {
     return request('/v1/settings/tool-plugins/'+encodeURIComponent(id)+'/natural',{method:'PUT',body:JSON.stringify({revision,enabled})});
   },
+  mcpReview(id: string): Promise<{server: string; name: string; arguments: Record<string, unknown>; digest: string}> {
+    return request('/v1/settings/tool-activity/mcp/' + encodeURIComponent(id), { cache: 'no-store' });
+  },
+  mcpDecision(id: string, decision: 'confirm' | 'cancel', digest: string): Promise<{status: string}> {
+    return request('/v1/settings/tool-activity/mcp/' + encodeURIComponent(id) + '/' + decision,
+      { method: 'POST', body: JSON.stringify({ digest }) });
+  },
   toolActivity(): Promise<import('./toolActivity').ToolActivity> {
     return request('/v1/settings/tool-activity', { cache: 'no-store' });
   },

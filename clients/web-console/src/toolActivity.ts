@@ -22,6 +22,7 @@ export interface ToolEvent {
   at: string;
   scope: ToolScope | null;
   steps: ToolStep[];
+  review?: boolean;
 }
 
 export interface ToolActivity {

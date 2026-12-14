@@ -54,6 +54,7 @@ export function McpServersPanel(): React.ReactElement {
         res.tools.map((tool) => ({
           name: tool.name,
           description: tool.description,
+          input_schema: tool.input_schema ?? {},
           enabled: false,
           requires_confirmation: false,
         })),
@@ -101,7 +102,8 @@ export function McpServersPanel(): React.ReactElement {
     patch: Partial<Pick<McpToolGrant, 'enabled' | 'requires_confirmation'>>,
   ): Promise<void> {
     setError(null);
-    const nextTools = server.tools.map((t) => (t.name === toolName ? { ...t, ...patch } : t));
+    const nextTools = server.tools.filter(t => t.name === toolName).map(({name, description, enabled, requires_confirmation}) =>
+      ({ name, description, enabled, requires_confirmation, ...patch }));
     try {
       const updated = await api.updateMcpServer(server.id, { tools: nextTools });
       setServers((prev) => prev.map((s) => (s.id === server.id ? updated : s)));
@@ -140,7 +142,7 @@ export function McpServersPanel(): React.ReactElement {
             <span className="ep-list__count">{servers.length}</span>
           </h2>
           <p className="page__hint">
-            接入支持 Streamable HTTP 的标准 MCP 工具集；敏感工具勾选「需确认」后，在 Web 控制台弹出确认卡片，非交互平台（QQ / 微信 / B站）自动拦截并提示回 Web 确认。
+            只启用你信任的工具。勾选「需确认」后，所有者可在「通用能力 → 最近活动」核对参数再执行。
           </p>
         </div>
         <button
@@ -184,7 +186,8 @@ export function McpServersPanel(): React.ReactElement {
                 type="url"
                 value={endpoint}
                 placeholder="https://example.com/mcp"
-                onChange={(e) => setEndpoint(e.target.value)}
+                disabled={probing || saving}
+                onChange={(e) => { setEndpoint(e.target.value); setProbedTools([]); setNotice(null); }}
               />
             </label>
             <label className="mem-field">
@@ -193,7 +196,8 @@ export function McpServersPanel(): React.ReactElement {
                 type="text"
                 value={authHeader}
                 placeholder="Authorization"
-                onChange={(e) => setAuthHeader(e.target.value)}
+                disabled={probing || saving}
+                onChange={(e) => { setAuthHeader(e.target.value); setProbedTools([]); setNotice(null); }}
               />
             </label>
             <label className="mem-field">
@@ -202,7 +206,8 @@ export function McpServersPanel(): React.ReactElement {
                 type="password"
                 value={authToken}
                 placeholder="Bearer …"
-                onChange={(e) => setAuthToken(e.target.value)}
+                disabled={probing || saving}
+                onChange={(e) => { setAuthToken(e.target.value); setProbedTools([]); setNotice(null); }}
               />
             </label>
           </div>
@@ -219,7 +224,7 @@ export function McpServersPanel(): React.ReactElement {
             <button
               type="submit"
               className="button button--primary"
-              disabled={saving || !name.trim() || !endpoint.trim()}
+              disabled={probing || saving || !name.trim() || !endpoint.trim()}
             >
               {saving ? '保存中…' : '登记服务'}
             </button>

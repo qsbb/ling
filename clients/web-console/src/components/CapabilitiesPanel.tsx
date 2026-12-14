@@ -14,7 +14,7 @@ const labels: Record<string, string> = {
   'memory.experience': '核对原话', 'memory.shared_arrangement': '查看本群约定',
   memory_current_fact: '核对近况', memory_source: '查阅记忆来源', 'media.watch_video': '观看视频',
   qq_send_msg: '发送消息', qqbot_c2c_reply: '发送消息', qq_delete_msg: '撤回消息', qqbot_recall_own: '撤回消息',
-  unoffered: '请求未开放的工具', plugin: '调用扩展工具',
+  unoffered: '请求未开放的工具', plugin: '调用扩展工具', mcp: '调用 MCP 工具',
 };
 const states: Record<string, string> = {
   succeeded: '已完成', failed: '未成功', empty: '没有找到结果', unknown: '结果待核实', timeout: '请求超时',
@@ -44,8 +44,29 @@ function description(step: ToolStep) {
   return `${action} · ${result(step)}`;
 }
 
-function Recent({ item, busy, change }: {
-  item: ToolEvent; busy: boolean; change: (scope: ToolScope) => void;
+type Decide = (id: string, choice: 'confirm' | 'cancel', digest: string) => void;
+
+function McpReview({ id, busy, decide }: { id: string; busy: boolean; decide: Decide }) {
+  const [review, setReview] = useState<Awaited<ReturnType<typeof api.mcpReview>>>();
+  const [reading, setReading] = useState(false);
+  const [error, setError] = useState('');
+  if (error) return <p role="alert">{error}</p>;
+  if (!review) return <button type="button" disabled={busy || reading} onClick={async () => {
+    setReading(true);
+    try { setReview(await api.mcpReview(id)); }
+    catch { setError('无法核对这个请求，请刷新查看最新状态。'); }
+    finally { setReading(false); }
+  }}>{reading ? '核对中…' : '核对待发送参数'}</button>;
+  return <div className="tool-review">
+    <strong>{review.server} · {review.name}</strong>
+    <pre>{JSON.stringify(review.arguments, null, 2)}</pre>
+    <button type="button" disabled={busy} onClick={() => decide(id, 'cancel', review.digest)}>放弃请求</button>
+    <button type="button" disabled={busy} onClick={() => decide(id, 'confirm', review.digest)}>确认执行一次</button>
+  </div>;
+}
+
+function Recent({ item, busy, change, decide }: {
+  item: ToolEvent; busy: boolean; change: (scope: ToolScope) => void; decide: Decide;
 }) {
   const { scope, steps } = item;
   const main = steps.find(step => step.tool === 'web.search') ?? steps[0];
@@ -68,6 +89,7 @@ function Recent({ item, busy, change }: {
       </summary>
       <div className="tool-event__body">
         <ol>{steps.map((step, i) => <li key={i}>{description(step)}</li>)}</ol>
+        {item.review && <McpReview id={item.id} busy={busy} decide={decide}/>}
         {scope && !scope.group && <footer>
           <span>会话 {scope.window_id.slice(-6)} · 联网搜索与第三方插件</span>
           <button type="button" disabled={busy} onClick={() => change(scope)}>
@@ -124,6 +146,7 @@ export function CapabilitiesPanel() {
     () => api.setToolLimit(scope.window_id, scope.revision, !scope.paused),
     scope.paused ? '已恢复此会话联网，之前的请求不会重发。' : '已暂停此会话的联网搜索和第三方插件。',
   );
+  const decide: Decide = (id, choice, digest) => void load(() => api.mcpDecision(id, choice, digest));
   const total = data ? data.legacy.length + data.limits.length : 0;
   return (
     <div className="tool-capabilities">
@@ -138,7 +161,7 @@ export function CapabilitiesPanel() {
         {note && <p role="status">{note}</p>}
         {!data && busy && <p role="status">正在读取…</p>}
         {data && !limited && (data.events.length
-          ? data.events.map(item => <Recent key={item.id} item={item} busy={busy} change={change}/>)
+          ? data.events.map(item => <Recent key={item.id} item={item} busy={busy} change={change} decide={decide}/>)
           : <p>还没有工具活动。Ling 使用工具后会在这里留下记录。</p>)}
         {data && limited && <>
           {!total && <p>没有额外限制。</p>}

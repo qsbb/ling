@@ -3073,6 +3073,7 @@ export interface KnowledgeUpdateRequest {
 
 export interface McpToolGrant {
   name: string;
+  input_schema?: Record<string, unknown> | null;
   description: string;
   enabled: boolean;
   requires_confirmation: boolean;

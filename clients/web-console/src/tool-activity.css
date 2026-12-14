@@ -81,3 +81,7 @@
   .tool-event__result { max-width: 76px; text-align: right; }
   .tool-event__stamp { width: 30px; height: 32px; }
 }
+.tool-review { margin: 10px 0; padding: 12px; background: var(--wash); border-radius: 12px; overflow-wrap: anywhere; }
+.tool-review pre { white-space: pre-wrap; font-size: 12px; color: var(--ink-soft); }
+.tool-review button:last-child { background: var(--accent); color: var(--accent-ink); padding-inline: 12px; }
+.tool-review button:last-child:hover:not(:disabled) { background: var(--accent-hover); }
