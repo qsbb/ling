@@ -26,7 +26,8 @@ from ling.kernel.visibility import GROUP_VISIBILITY, is_group_visibility
 from ling.settings.window_policy import lock_dialogue_config
 
 router = APIRouter(prefix="/settings/tool-activity", tags=["tools"])
-_LEGACY = ("tools_enabled", "browser_search_enabled", "bilibili_search_enabled")
+_LEGACY = ("tools_enabled", "browser_search_enabled", "bilibili_search_enabled",
+           "group_reply_delivery_enabled", "proactive_delivery_enabled")
 _SOURCES = ("browser", "bilibili", "brave")
 _TOOLS = (
     "clock.now", "web.search", "knowledge.search", "media.watch_video", "memory.experience",
@@ -188,7 +189,8 @@ async def limit_window(window_id: str, body: LimitChange, auth: OwnerWrite,
 class Restore(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     revision: int = Field(ge=0)
-    key: Literal["tools_enabled", "browser_search_enabled", "bilibili_search_enabled"]
+    key: Literal["tools_enabled", "browser_search_enabled", "bilibili_search_enabled",
+                 "group_reply_delivery_enabled", "proactive_delivery_enabled"]
 
 
 @router.post("/restore")
@@ -197,7 +199,7 @@ async def restore(body: Restore, request: Request, auth: OwnerWrite, config: Con
     current = await config.effective()
     if current.revision != body.revision or getattr(current.dialogue, body.key):
         raise LingError(ErrorCode.conflict, "限制已变化，请刷新后再试", status_code=409)
-    draft = await config.save_draft(dialogue={body.key: True}, created_by=auth.user.id, note="解除历史工具限制")
+    draft = await config.save_draft(dialogue={body.key: True}, created_by=auth.user.id, note="解除全局限制")
     return await publish(PublishBody(revision=draft.revision), request, auth, config, session)
 
 

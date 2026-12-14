@@ -7,6 +7,7 @@ import { ToolStatus } from './ToolStatus';
 import '../tool-activity.css';
 
 const limits: Record<LegacyLimit, string> = {
+  group_reply_delivery_enabled: '群聊回复', proactive_delivery_enabled: '主动联系',
   tools_enabled: '对话工具', browser_search_enabled: '公开网页浏览', bilibili_search_enabled: 'B 站搜索',
 };
 const labels: Record<string, string> = {
@@ -168,9 +169,10 @@ export function CapabilitiesPanel() {
         {data && limited && <>
           {!total && <p>没有额外限制。</p>}
           {data.legacy.map(key => <div key={key} className="tool-limit">
-            <div><strong>{limits[key]}</strong><small>旧配置已关闭 · 全局</small></div>
+            <div><strong>{limits[key]}</strong><small>{key === 'group_reply_delivery_enabled' ? '全局已停发 · 恢复后仅限有权限的群'
+              : key === 'proactive_delivery_enabled' ? '全局已停发 · 保留勿扰与联系人限制' : '全局已关闭'}</small></div>
             <button type="button" disabled={busy} onClick={() => void load(
-              () => api.restoreTool(key, data.revision), `已解除「${limits[key]}」的历史限制。`,
+              () => api.restoreTool(key, data.revision), `已解除「${limits[key]}」的全局限制。`,
             )}>解除限制</button>
           </div>)}
           {data.limits.map(scope => <div className="tool-limit" key={scope.window_id}>

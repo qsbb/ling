@@ -1,4 +1,5 @@
-export type LegacyLimit = 'tools_enabled' | 'browser_search_enabled' | 'bilibili_search_enabled';
+export type LegacyLimit = 'tools_enabled' | 'browser_search_enabled' | 'bilibili_search_enabled'
+  | 'group_reply_delivery_enabled' | 'proactive_delivery_enabled';
 
 export interface ToolScope {
   window_id: string;

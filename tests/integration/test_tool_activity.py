@@ -112,7 +112,7 @@ async def test_restore_only_one_published_restriction(logged_in, endpoint):
     assert set(state["legacy"]) == {"tools_enabled", "browser_search_enabled", "bilibili_search_enabled"}
     path = BASE + "/restore"
     body = {"key": "tools_enabled", "revision": state["revision"]}
-    assert (await env.client.post(path, json={**body, "key": "group_reply_delivery_enabled"})).status_code == 422
+    assert (await env.client.post(path, json={**body, "key": "quiet_start_minute"})).status_code == 422
     response = await env.client.post(path, json=body)
     assert response.is_success, response.text
     assert (await env.client.post(path, json=body)).status_code == 409
