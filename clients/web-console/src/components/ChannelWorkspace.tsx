@@ -92,9 +92,11 @@ function IntakeLink({id, open}: {id:string; open:()=>void}) {
   useProgressRefresh(state?.intake?.state, refresh);
   if (error) return <button className="ch-text" onClick={() => void refresh()}>无法核对群消息，重新检查</button>;
   if (!state || (!state.epoch && !state.enabled)) return null;
+  const stage = state.intake?.state;
+  const status = stage === 'paused' ? '已暂停' : stage === 'locked' ? '部署方已停用'
+    : stage ? groupStage[stage] : state.mode === 'paused_bound' ? '已暂停' : !state.epoch ? '核对接收账号' : '查看状态';
   return <button className="ch-link" onClick={open}><span>群消息接收</span>
-    <small>{state.intake ? groupStage[state.intake.state]
-      : state.mode === 'paused_bound' ? '已暂停' : !state.epoch ? '核对接收账号' : '查看状态'}</small><ChevronIcon size={15}/></button>;
+    <small>{status}</small><ChevronIcon size={15}/></button>;
 }
 
 export function ChannelWorkspace({ body, rooms, area, embedded, onBack, onView, views, renderFields,

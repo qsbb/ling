@@ -124,6 +124,7 @@
 }
 @media (max-width: 720px) {
   .channels h2.page__title { font-size: 18px; }
+  .channels .connector-group__note code { display: inline-block; max-width: 100%; overflow-wrap: anywhere; }
   .channels .connector-input { min-height: 44px; }
   .channels .ch-option-title:has(select) { flex-flow: column; align-items: stretch; gap: 12px; }
   .channels .ch-option-title select.connector-input { width: 100%; max-width: 100%; }
