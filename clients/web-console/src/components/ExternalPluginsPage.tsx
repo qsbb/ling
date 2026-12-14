@@ -57,12 +57,14 @@ import type {
   ExternalPluginsResponse,
 } from '../types';
 import { AlertIcon, ArrowLeftIcon, CheckIcon, RefreshIcon } from './Icons';
+import { ToolStatus } from './ToolStatus';
 import { McpServersPanel } from './McpServersPanel';
 import '../external-plugins.css';
 
 interface ExternalPluginsPageProps {
   onBack: () => void;
   embedded?: boolean;
+  showToolStatus?: boolean;
 }
 
 /** 单条插件正在跑的动作用这个联合；`null` = 当前没有在跑。 */
@@ -79,7 +81,7 @@ interface Notice {
   traceId?: string | null;
 }
 
-export function ExternalPluginsPage({ onBack, embedded = false }: ExternalPluginsPageProps) {
+export function ExternalPluginsPage({ onBack, embedded = false, showToolStatus = false }: ExternalPluginsPageProps) {
   const [data, setData] = useState<ExternalPluginsResponse | null>(null);
   const [loadError, setLoadError] = useState<Notice | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
@@ -312,6 +314,7 @@ export function ExternalPluginsPage({ onBack, embedded = false }: ExternalPlugin
         {data && data.legacy.length > 0 ? <LegacyList legacy={data.legacy} /> : null}
       </section>
 
+      {showToolStatus && <ToolStatus />}
       {!embedded ? <McpServersPanel /> : null}
     </section>
   );

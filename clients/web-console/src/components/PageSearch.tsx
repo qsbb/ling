@@ -23,9 +23,10 @@ const aliases: Partial<Record<NavSectionId, string>> = {
   settings: '时区 偏好 账号',
   extensions: '扩展与接入 消息渠道 连接器 QQ OneBot',
   model: '供应商 密钥 生成 主备 角色职责 视频',
-  tools: '扩展 MCP 工具',
+  tools: '扩展 通用能力 工具调用 搜索 联网 浏览器 浏览网页 必应 Brave B站 B 站 bilibili 选视频 读取字幕',
+  dialogue: '对话与主动性 回复规则 免打扰 连发合并 直入处理 休息 私聊',
   world: '生活节奏 作息',
-  persona: '对话与主动性',
+  persona: '角色设定 人格 身份 性格 说话风格',
   relationships: '人物 群聊 好感',
 };
 
@@ -38,10 +39,14 @@ export function searchPages(owner: boolean, admin: boolean, term: string): Page[
     {label: '登录名与密码', path: '/settings/account', aliases: '账号 凭据'},
     {label: '记忆星图', path: '/memory/graph', aliases: '图谱'},
     {label: '记忆与学习', path: '/memory?tab=settings', aliases: '记忆设置'},
-    {label: '对话与主动性', path: '/persona?tab=dialogue', aliases: '对话设置'},
     {label: '生活节奏', path: '/world?tab=rhythm', aliases: '生活设置'},
   );
   if (owner) pages.push(
+    {label: '语音设置', path: '/settings/dialogue?tab=voice', aliases: '音色 语音意愿 参考音频'},
+    {label: '群聊设置', path: '/settings/dialogue?tab=groups', aliases: '群聊回复 群聊发言 群聊性格 黑话'},
+    {label: '表情包', path: '/settings/dialogue?tab=expressions', aliases: '表情与形象 贴图 审核'},
+    {label: 'QQ 授权', path: '/extensions?tab=qq', aliases: 'QQ 能力 窗口授权 撤回 消息回执'},
+    {label: '标准 MCP', path: '/extensions?tab=mcp', aliases: 'MCP 服务器'},
     {label: '直播间设置', path: '/extensions?tab=rooms', aliases: '房间 接入 舞台'},
     {label: '电脑配对', path: '/extensions?tab=devices', aliases: '设备 桌面 伴生'},
     {label: '外部插件', path: '/extensions?tab=plugins', aliases: '扩展 HTTP'},

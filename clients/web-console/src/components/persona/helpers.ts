@@ -52,19 +52,6 @@ export function formatPersonaTime(value: string | null | undefined): string {
   );
 }
 
-export function personaBadges(persona: PersonaSummary): string[] {
-  const badges: string[] = [];
-  const tools = persona.tool_count;
-  if (typeof tools === 'number' && Number.isFinite(tools) && tools >= 0) {
-    badges.push(tools === 0 ? '不开放工具' : `使用 ${tools} 个工具`);
-  }
-  const skills = persona.skill_count;
-  if (typeof skills === 'number' && Number.isFinite(skills) && skills >= 0) {
-    badges.push(skills === 0 ? '没有技能' : `${skills} 个技能`);
-  }
-  return badges;
-}
-
 export function activePersonaId(
   personas: readonly PersonaSummary[],
   current: Persona | null,

@@ -179,6 +179,7 @@ const PRIMARY_NAV = [
 
 const SYSTEM_NAV = [
   { testid: 'nav-settings', label: '个人设置' },
+  { testid: 'nav-dialogue', label: '对话设置' },
   { testid: 'nav-model', label: '模型与生成' },
   { testid: 'nav-about', label: '版本与更新' },
   { testid: 'nav-logs', label: '待处理' },
@@ -202,6 +203,7 @@ const ROUTE_NAME_SET = {
   live: true,
   settings: true,
   model: true,
+  dialogue: true,
   memory: true,
   memoryGraph: true,
   privacy: true,
@@ -271,17 +273,19 @@ describe('路由表与页面表一一对应', () => {
     expect(parseRoute('/memory')).toEqual({ name: 'memory' });
   });
 
-  it('旧地址命中精确重定向表：三条 tab 深链 + 一条页面搬家', () => {
-    // Step 4 把这三类的调参迁回各自的领域页（设置只放程序与运维）。
-    // 旧地址必须**指出去**，而不是继续当一页内容渲染——否则「迁出」只是加了个别名。
+  it('旧地址跳到对应设置，角色页不再承载通用开关', () => {
     expect(parseRoute('/settings/memory')).toEqual({
       name: 'legacyRedirect',
       to: '/memory?tab=settings',
     });
-    expect(parseRoute('/settings/dialogue')).toEqual({
-      name: 'legacyRedirect',
-      to: '/persona?tab=dialogue',
+    expect(parseRoute('/settings/dialogue')).toEqual({ name: 'dialogue' });
+    expect(parseRoute('/persona?tab=dialogue')).toEqual({
+      name: 'legacyRedirect', to: '/settings/dialogue',
     });
+    expect(parseRoute('/persona/?x=1&tab=expressions')).toEqual({
+      name: 'legacyRedirect', to: '/settings/dialogue?tab=expressions',
+    });
+    expect(parseRoute('/persona?tab=unknown')).toEqual({ name: 'persona' });
     expect(parseRoute('/settings/life')).toEqual({
       name: 'legacyRedirect',
       to: '/world?tab=rhythm',
@@ -310,27 +314,14 @@ describe('路由表与页面表一一对应', () => {
    * 会把一个本该 404 的地址悄悄导走，而这正是精确表要防的事。
    * 全等断言把「加了新条目」也变成需要显式改测试的动作。
    */
-  it('重定向表就是这四条，一条不多一条不少', () => {
+  it('不带参数的重定向表只保留迁走的旧路径', () => {
     expect(LEGACY_REDIRECTS).toEqual({
       '/settings/memory': '/memory?tab=settings',
-      '/settings/dialogue': '/persona?tab=dialogue',
       '/settings/life': '/world?tab=rhythm',
       '/settings/identity': '/relationships',
     });
   });
 
-  /**
-   * 旧断言是「**每一条**目标都必须带 `?tab=`」。
-   *
-   * 它对 `/settings/identity → /relationships` 不成立，也不该成立：那是整页搬家，
-   * 目标页没有 tab 可带，硬造一个 `?tab=` 反而是错的地址。
-   *
-   * 所以按来源分成两类，各自用更准确的条件，**不是删掉断言**：
-   * - 三条「行为调参回领域页」的旧地址：原样要求带 `?tab=`（一条不少）；
-   * - 一条「页面搬家」的旧地址：目标必须**精确等于** `/relationships`
-   *   （比"含 ?tab="更严——`toContain('?tab=')` 允许尾巴上多挂任何东西）。
-   * 通用的「目标必须是真实路由 / 不循环 / 不引 hash」对四条仍然都生效。
-   */
   it('重定向目标必须是真实路由、不循环、不引 hash 路由', () => {
     for (const [from, to] of Object.entries(LEGACY_REDIRECTS)) {
       const target = parseRoute(to.split('?')[0] ?? '/');
@@ -340,8 +331,8 @@ describe('路由表与页面表一一对应', () => {
     }
   });
 
-  it('三条 tab 深链仍带 ?tab=，搬家那条目标精确等于 /relationships', () => {
-    for (const from of ['/settings/memory', '/settings/dialogue', '/settings/life']) {
+  it('两条 tab 深链仍带 ?tab=，搬家那条目标精确等于 /relationships', () => {
+    for (const from of ['/settings/memory', '/settings/life']) {
       expect(LEGACY_REDIRECTS[from], `${from} 不在表里`).toBeDefined();
       expect(LEGACY_REDIRECTS[from], `${from} 的目标没有 tab 深链`).toContain('?tab=');
     }
@@ -374,10 +365,9 @@ describe('路由表与页面表一一对应', () => {
     expect(memory).not.toContain('data-testid="unknown-route"');
     expect(memory).not.toContain('data-testid="chat-layout"');
 
-    const persona = renderRoute(parseRoute('/settings/dialogue'));
-    expect(persona).not.toContain('data-testid="unknown-route"');
-    // 人设页的对话 tab：首帧就该开在调参表单上（tab 推导也认旧路径）
-    expect(persona).toContain('对话与主动性');
+    const dialogue = renderRoute(parseRoute('/persona?tab=dialogue'));
+    expect(dialogue).toContain('对话设置');
+    expect(dialogue).not.toContain('data-testid="persona-tab-profile"');
 
     const life = renderRoute(parseRoute('/settings/life'));
     expect(life).not.toContain('data-testid="unknown-route"');
@@ -426,7 +416,7 @@ describe('一级导航存在性契约', () => {
       const chrome = shellChrome(html);
       // 导航区必须存在，且不能混进页面主区。
       expect(navRegion(html)).toContain('aria-label="主导航"');
-      const system = ['extensions', 'logs', 'maintenance', 'settings', 'model', 'account', 'privacy', 'about',
+      const system = ['extensions', 'logs', 'maintenance', 'settings', 'model', 'dialogue', 'account', 'privacy', 'about',
         'backup', 'connectors', 'plugins'].includes(name);
       for (const item of system ? SYSTEM_NAV : PRIMARY_NAV) {
         const button = buttonWithTestId(chrome, item.testid);

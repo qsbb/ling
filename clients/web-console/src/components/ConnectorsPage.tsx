@@ -140,7 +140,7 @@ function AsyncPrivateCadenceSection({
           type="button"
           className="button button--small connector-cadence__action"
           data-testid={`connector-${scope}-cadence-link`}
-          onClick={() => navigate('/persona?tab=dialogue')}
+          onClick={() => navigate('/settings/dialogue')}
         >
           全部对话策略 →
         </button>

@@ -264,7 +264,7 @@ async function openDialogue(
     return route.fulfill(json({ error: { code: 'not_found', message: path } }, 404));
   });
 
-  await page.goto(`${baseUrl}/persona?tab=dialogue`, { waitUntil: 'domcontentloaded' });
+  await page.goto(`${baseUrl}/settings/dialogue?tab=voice`, { waitUntil: 'domcontentloaded' });
   // 面板是异步读出来的（loading 之后才画），等它出现再操作。
   await page.getByTestId('voice-settings').waitFor({ timeout: 20_000 });
 
@@ -304,6 +304,33 @@ async function checkedWillingness(page: Page): Promise<string | null> {
 /* ------------------------------------------------------------ 用例 */
 
 describe('对话工具设置', () => {
+  it('旧书签进入系统设置，切换分区独立发布，返回时保留正确页签', async (ctx) => {
+    if (skip(ctx)) return;
+    const { page, drafts } = await openDialogue();
+    await page.goto(baseUrl + '/persona?tab=dialogue');
+    await page.waitForURL('**/settings/dialogue');
+    await page.getByRole('checkbox', { name: /私聊里可以不回/ }).uncheck();
+    await save(page);
+    await expect.poll(() => drafts.length).toBe(1);
+    const replies = drafts[0]?.body.dialogue;
+    expect(replies).toMatchObject({ private_may_stay_silent: 0 });
+    expect(replies).not.toHaveProperty('group_reply_delivery_enabled');
+    expect(replies).not.toHaveProperty('voice');
+    await page.getByTestId('dialogue-tab-groups').click();
+    await page.getByRole('checkbox', { name: /允许发送群聊回复/ }).check();
+    await save(page);
+    await expect.poll(() => drafts.length).toBe(2);
+    expect(drafts[1]?.body.dialogue).toEqual({
+      group_reply_delivery_enabled: 1, group_mention_requires_reply: true, group_turn_budget: 3,
+    });
+    await page.goBack();
+    await page.getByText('私聊里可以不回', { exact: true }).waitFor();
+    await page.goto(baseUrl + '/persona?tab=expressions');
+    await page.waitForURL('**/settings/dialogue?tab=expressions');
+    await page.getByTestId('sticker-expression-panel').waitFor();
+    expect(await page.getByTestId('persona-tab-profile').count()).toBe(0);
+  }, TIMEOUT);
+
   it('展开时读取真实生效状态，并区分模型声明和插件启停', async (ctx) => {
     if (skip(ctx)) return;
     const { page } = await openDialogue();
@@ -311,11 +338,15 @@ describe('对话工具设置', () => {
     await page.route('**/v1/settings/tool-status', (route) => {
       requests += 1;
       return route.fulfill(json({
-        tools_enabled: false, search_configured: false, manifest_valid: true,
+        tools_enabled: requests > 1, search_configured: false, manifest_valid: true, manifest_revision: 'rev-1',
         profiles: { 'dialogue.fast': 'response', 'dialogue.deep': 'unverified' },
         plugins: [{ id: 'catalog', name: '目录', enabled: true }, { id: 'old', name: '旧插件', enabled: false }],
       }));
     });
+    await page.getByTestId('nav-tools').click();
+    await page.getByTestId('ext-tab-capabilities').waitFor();
+    expect(await page.getByText('按当前人设选视频').isVisible()).toBe(true);
+    expect(requests).toBe(0);
     await page.getByText('工具状态与自定义插件', { exact: true }).click();
     await page.getByText('/plugin catalog 输入', { exact: true }).waitFor();
     expect(requests).toBe(1);
@@ -325,11 +356,18 @@ describe('对话工具设置', () => {
     expect(await page.getByText('LING_BRAVE_SEARCH_API_KEY', { exact: true }).isVisible()).toBe(true);
     expect(await page.getByText(/本地知识库/).first().isVisible()).toBe(true);
     expect(await page.getByText('旧插件：已停用', { exact: true }).isVisible()).toBe(true);
+    expect(await page.getByRole('button', { name: /授权普通私聊/ }).isVisible()).toBe(true);
+    await page.getByRole('checkbox', { name: /允许对话调用工具/ }).check();
+    await save(page);
+    await page.getByText('已发布的对话工具开关：开启', { exact: true }).waitFor();
+    expect(requests).toBe(2);
   }, TIMEOUT);
 
   it('旧配置默认关闭，开启后随对话策略保存', async (ctx) => {
     if (skip(ctx)) return;
     const { page, drafts } = await openDialogue();
+    await page.getByTestId('nav-tools').click();
+    expect(await page.getByTestId('voice-settings').count()).toBe(0);
     const tools = page.getByRole('checkbox', { name: /允许对话调用工具/ });
     expect(await tools.isChecked()).toBe(false);
 
@@ -343,9 +381,7 @@ describe('对话工具设置', () => {
     await save(page);
     await expect.poll(() => drafts.length).toBe(1);
     const dialogue = drafts[0]?.body.dialogue as Record<string, unknown>;
-    expect(dialogue.tools_enabled).toBe(1);
-    expect(dialogue.browser_search_enabled).toBe(1);
-    expect(dialogue.bilibili_search_enabled).toBe(1);
+    expect(dialogue).toEqual({ tools_enabled: 1, browser_search_enabled: 1, bilibili_search_enabled: 1 });
   }, TIMEOUT);
 });
 
@@ -380,6 +416,7 @@ describe('语音设置：意愿档位', () => {
     await save(page);
     await expect.poll(() => drafts.length).toBe(1);
     const dialogue = drafts[0]?.body.dialogue as Record<string, unknown>;
+    expect(Object.keys(dialogue).sort()).toEqual(['voice', 'voice_willingness']);
     expect(dialogue.voice_willingness).toBe('reserved');
   }, TIMEOUT);
 
@@ -659,7 +696,9 @@ it('QQ 私窗按次确认和自主发送分开，撤销发送时联动收回自�
     if (r.request().method() === 'PUT') saved = r.request().postDataJSON();
     return r.fulfill({ json: saved ?? grant });
   });
-  await page.getByText('QQ 能力、窗口授权与操作回执', {exact:true}).click();
+  await page.getByTestId('nav-tools').click();
+  await page.getByTestId('ext-tab-qq').click();
+  expect(await page.getByRole('button', { name: /保存并发布/ }).count()).toBe(0);
   await page.getByLabel('来源窗口').selectOption('q');
   const send = page.getByLabel('额外发送文字');
   const undo = page.getByLabel('撤回工具刚发的消息');

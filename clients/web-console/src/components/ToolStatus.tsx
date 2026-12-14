@@ -1,6 +1,5 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api';
-import { QQCapabilityPanel } from './QQCapabilityPanel';
 
 type ConfiguredToolStatus = Awaited<ReturnType<typeof api.toolStatus>>;
 
@@ -21,26 +20,34 @@ const STATES: Record<string, string> = {
   instance_not_enabled: '未启用原生工具',
 };
 
-export function ToolStatus() {
+export function ToolStatus({ canGrant = false, revision = 0 }: { canGrant?: boolean; revision?: number }) {
+  const [opened, setOpened] = useState(false);
+  const request = useRef(0);
   const [status, setStatus] = useState<ConfiguredToolStatus | null>(null);
   const [loading, setLoading] = useState(false);
   const [failed, setFailed] = useState(false);
   const [grantError,setGrantError]=useState('');
 
   const load = useCallback(async () => {
+    const current = ++request.current;
     setLoading(true);
     setFailed(false);
     try {
-      setStatus(await api.toolStatus());
+      const next = await api.toolStatus();
+      if (current === request.current) setStatus(next);
     } catch {
-      setFailed(true);
+      if (current === request.current) setFailed(true);
     } finally {
-      setLoading(false);
+      if (current === request.current) setLoading(false);
     }
   }, []);
 
+  useEffect(() => {
+    if (opened) void load();
+  }, [opened, revision, load]);
+
   return (
-    <><details onToggle={(event) => { if (event.currentTarget.open) void load(); }}>
+    <details onToggle={event => setOpened(event.currentTarget.open)}>
       <summary>工具状态与自定义插件</summary>
       <div className="page__hint">
         {loading ? <p role="status">正在读取生效配置…</p> : null}
@@ -67,7 +74,7 @@ export function ToolStatus() {
                   {status.plugins.map((plugin) => (
                     <li key={plugin.id}>
                       {plugin.name}：{plugin.enabled ? <span>{plugin.model_callable ? '普通私聊可选；' : '仅手动：'}<code>/plugin {plugin.id} 输入</code></span> : '已停用'}
-                      {plugin.enabled&&status.manifest_revision&&<button type="button" disabled={loading} onClick={async()=>{
+                      {canGrant && plugin.enabled && status.manifest_revision && <button type="button" disabled={loading} onClick={async()=>{
                         const version=status.manifest_revision;
                         if(!version)return;
                         setLoading(true);setGrantError('');
@@ -85,6 +92,6 @@ export function ToolStatus() {
           刷新工具状态
         </button>
       </div>
-    </details><QQCapabilityPanel /></>
+    </details>
   );
 }

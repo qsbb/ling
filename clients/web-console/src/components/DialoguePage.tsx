@@ -12,39 +12,53 @@ import {
 } from '../voiceSettings';
 import type { SettingsConfig, VoiceWillingness } from '../types';
 import { PolicyForm, fieldKeyWithinSection, type PolicyField } from './PolicyForm';
-import { ToolStatus } from './ToolStatus';
+import { navigate, useLocationHref } from '../route';
+import { dialogueTabFromHref, dialogueTabHref, type DialogueTab } from '../tabs';
+import { ArrowLeftIcon } from './Icons';
+import { GroupCulturePanel } from './GroupCulturePanel';
+import { PageTabPanel, PageTabs, type PageTabSpec } from './PageTabs';
+import { StickerExpressionPanel } from './StickerExpressionPanel';
 import { VoiceSettings } from './VoiceSettings';
 
 interface DialoguePageProps {
   onBack: () => void;
-  /**
-   * 返回按钮的文字。默认「返回设置」是 PolicyForm 的历史默认值；Step 4 之后
-   * 本页挂在 `/persona?tab=dialogue` 里，宿主会传「返回角色设定」。
-   */
-  backLabel?: string;
-  /** 嵌入外层页签容器时隐藏重复的返回入口与大标题。 */
-  embedded?: boolean;
 }
 
-const FIELDS: PolicyField[] = [
+const REPLY_FIELDS: PolicyField[] = [
   {
-    key: 'direct_inbound_debug',
-    label: '调试模式 · 直入处理',
-    hint: '新消息跳过忙碌、睡眠、连发等待和主动晚回。私聊和群里点名直接进入回复，群聊权限和发言限制照常。',
+    key: 'private_may_stay_silent',
+    label: '私聊里可以不回',
+    hint: '开启后，她可以读完私聊消息后选择不回复。',
     kind: 'bool',
   },
   {
-    key: 'group_turn_budget',
-    label: '群聊发言预算',
-    hint: '近期已在群里说了几次就不再接话。调大 = 更爱说；被点名时不受这条限制。',
-    step: 1,
-    min: 1,
-    max: 20,
+    key: 'rest_may_skip',
+    label: '在休息时可以先不回',
+    hint: '休息期间可以暂缓处理消息。紧急求助不受影响。',
+    kind: 'bool',
+  },
+  {
+    key: 'inbound_merge_enabled',
+    label: 'QQ 私聊连发合并',
+    hint: '将短时间内连发的消息合并处理。只影响 QQ 等异步渠道的私聊。',
+    kind: 'bool',
+  },
+  {
+    key: 'reply_when_available',
+    label: 'QQ 私聊有空才回',
+    hint: '忙碌或休息时稍后再看消息。需同时开启连发合并，紧急求助不受影响。',
+    kind: 'bool',
+  },
+  {
+    key: 'proactive_delivery_enabled',
+    label: '允许主动联系我',
+    hint: '关闭时只生成草稿。开启后仍受免打扰时段和每日上限约束。',
+    kind: 'bool',
   },
   {
     key: 'proactive_daily_limit',
     label: '每天最多主动联系',
-    hint: '0 表示完全不主动找你。调大会变成骚扰。',
+    hint: '设为 0 时不主动联系。',
     step: 1,
     min: 0,
     max: 20,
@@ -52,76 +66,79 @@ const FIELDS: PolicyField[] = [
   {
     key: 'quiet_start_minute',
     label: '免打扰开始',
-    hint: '按你所在时区计算。跨午夜是常态，不需要开始早于结束。',
+    hint: '按个人设置中的时区计算，支持跨午夜。',
     kind: 'minutes',
   },
   {
     key: 'quiet_end_minute',
     label: '免打扰结束',
-    hint: '这段时间里它不会主动发起对话；你主动找它仍然会回。',
+    hint: '免打扰期间暂停主动联系，私聊仍按回复规则处理。',
     kind: 'minutes',
   },
   {
-    key: 'private_may_stay_silent',
-    label: '私聊里可以不回',
-    hint: '真人聊天不是句句有回应。打开后，私聊也可能选择不回——消息仍然会被她看到并记住。',
+    key: 'direct_inbound_debug',
+    label: '调试模式 · 直入处理',
+    hint: '新消息跳过忙碌、睡眠、连发等待和主动晚回。私聊和群里点名直接进入回复，群聊权限和发言限制照常。',
+    kind: 'bool',
+  },
+];
+
+const GROUP_FIELDS: PolicyField[] = [
+  {
+    key: 'group_reply_delivery_enabled',
+    label: '允许发送群聊回复',
+    hint: '关闭后，不自动向群里发消息、贴表情或回戳。接收群消息需在「渠道与设备」中单独开启。',
     kind: 'bool',
   },
   {
     key: 'group_mention_requires_reply',
     label: '群里被 @ 必须回',
-    hint: '关掉之后，@ 只是让她更倾向回应，不强制。注意：关掉后你 @ 她也可能不理你。',
+    hint: '关掉后由她决定是否回应。实际发送仍需开启群聊回复并满足发言权限。',
     kind: 'bool',
   },
   {
-    key: 'proactive_delivery_enabled',
-    label: '真的主动联系我',
-    hint: '关着时只生成她会说的话（在「它现在在干嘛」页能看到），不会真的发出去。开启前建议先看几天草稿确认语气。受勿扰时段与每日上限约束。',
-    kind: 'bool',
-  },
-  {
-    key: 'group_reply_delivery_enabled',
-    label: '在群里真的发送回复',
-    hint: '默认关闭。关闭时仍能看到群消息，即使被 @ 或引用也不会自动回复、贴表情或回戳。开启后，群和成员的发言权限仍然生效。私聊不受影响。',
-    kind: 'bool',
-  },
-  {
-    key: 'tools_enabled',
-    label: '允许对话调用工具',
-    hint: '需绑定支持工具调用的模型。非密封私聊可使用已开放的来源，搜索词从当前消息摘取。',
-    kind: 'bool',
-  },
-  {
-    key: 'browser_search_enabled',
-    label: '允许浏览公开网页',
-    hint: '可将查询词提交给必应，并按结果序号读取公开网页正文。无需 Brave 密钥。',
-    kind: 'bool',
-  },
-  {
-    key: 'bilibili_search_enabled',
-    label: '允许搜索 B 站视频',
-    hint: '可将查询词提交给 B 站，查看公开视频标题、作者和简介。不会使用你的登录账号。',
-    kind: 'bool',
-  },
-  {
-    key: 'rest_may_skip',
-    label: '在休息时可以先不回',
-    hint: '关掉之后，即使她在休息也会正常进入判断（由她自己决定回不回）。紧急求助永远不受影响。',
-    kind: 'bool',
-  },
-  {
-    key: 'inbound_merge_enabled',
-    label: 'QQ 私聊连发合并',
-    hint: '对方连着发几条时，等他说完（约 1 秒，最多 3 秒）再一起看、只回一次，而不是逐条抢答。只影响 QQ 等异步渠道的私聊，网页聊天不受影响。',
-    kind: 'bool',
-  },
-  {
-    key: 'reply_when_available',
-    label: 'QQ 私聊有空才回',
-    hint: '她在忙、在休息或在睡觉时，消息先放着，像手机来了通知：过一阵会瞄一眼（对方连发会更早去看），或者忙完再看，看到时再决定怎么回。紧急求助永远立即处理。需要同时打开连发合并。',
-    kind: 'bool',
+    key: 'group_turn_budget',
+    label: '群聊发言预算',
+    hint: '达到近期发言上限后暂停接话。被点名时不受该上限限制。',
+    step: 1,
+    min: 1,
+    max: 20,
   },
 ];
+
+const TABS: readonly PageTabSpec<DialogueTab>[] = [
+  { key: 'replies', label: '回复规则', testid: 'dialogue-tab-replies' },
+  { key: 'groups', label: '群聊', testid: 'dialogue-tab-groups' },
+  { key: 'voice', label: '语音', testid: 'dialogue-tab-voice' },
+  { key: 'expressions', label: '表情包', testid: 'dialogue-tab-expressions' },
+];
+
+export function DialoguePage({ onBack }: DialoguePageProps) {
+  const tab = dialogueTabFromHref(useLocationHref());
+  return (
+    <section className="page dialogue-settings">
+      <button type="button" className="back-link" onClick={onBack}>
+        <ArrowLeftIcon /> 返回对话
+      </button>
+      <h1 className="page__title">对话设置</h1>
+      <PageTabs label="对话设置" tabs={TABS} current={tab} onSelect={next => navigate(dialogueTabHref(next))} />
+      <PageTabPanel tab="replies" current={tab}>
+        <PolicyForm embedded title="回复规则" hint="" section="dialogue" fields={REPLY_FIELDS} onBack={onBack} />
+      </PageTabPanel>
+      <PageTabPanel tab="groups" current={tab}>
+        <PolicyForm embedded title="群聊" hint="以下规则适用于所有群。各群的性格与黑话可单独设置。"
+          section="dialogue" fields={GROUP_FIELDS} onBack={onBack} />
+        <GroupCulturePanel />
+      </PageTabPanel>
+      <PageTabPanel tab="voice" current={tab}>
+        <VoicePolicy onBack={onBack} />
+      </PageTabPanel>
+      <PageTabPanel tab="expressions" current={tab}>
+        <StickerExpressionPanel />
+      </PageTabPanel>
+    </section>
+  );
+}
 
 /**
  * 语音那一段的本地状态。
@@ -136,7 +153,7 @@ interface VoiceState {
   error: ExplainedError | null;
 }
 
-export function DialoguePage({ onBack, backLabel, embedded = false }: DialoguePageProps) {
+function VoicePolicy({ onBack }: DialoguePageProps) {
   const [voice, setVoice] = useState<VoiceState>({
     loaded: false,
     // 默认 `natural`：与后端 `DialoguePolicy.voice_willingness` 的默认值一致。
@@ -252,13 +269,12 @@ export function DialoguePage({ onBack, backLabel, embedded = false }: DialoguePa
 
   return (
     <PolicyForm
-      title="对话与主动性"
-      hint="改的是「要不要开口」。保存后会先存成草稿再发布，改错了可以回滚。"
-      fields={FIELDS}
+      title="语音"
+      hint=""
+      fields={[]}
       section="dialogue"
       onBack={onBack}
-      embedded={embedded}
-      {...(backLabel ? { backLabel } : {})}
+      embedded
       // 语音的字段要不要进请求体，由这里决定；它必须看见面板的最新值。
       beforeSave={beforeSave}
       extraValues={extraDialogue}
@@ -276,12 +292,11 @@ export function DialoguePage({ onBack, backLabel, embedded = false }: DialoguePa
           }
         }
         if (!voice.loaded) {
-          return <><ToolStatus /><p className="page__hint">正在读取语音设置…</p></>;
+          return <p className="page__hint">正在读取语音设置…</p>;
         }
         if (voice.error) {
           return (
             <>
-              <ToolStatus />
               <div className="banner banner--error" role="status">
                 <div>
                   <strong>没能读取语音设置</strong>
@@ -295,7 +310,6 @@ export function DialoguePage({ onBack, backLabel, embedded = false }: DialoguePa
         }
         return (
           <>
-            <ToolStatus />
             <VoiceSettings
               willingness={voice.willingness}
               onWillingness={(next) => setVoice((current) => ({ ...current, willingness: next }))}

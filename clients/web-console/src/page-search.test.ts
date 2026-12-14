@@ -11,16 +11,28 @@ describe('正式系统目录和搜索', () => {
     expect(searchPages(false, false, '和 Ling 聊天')[0]?.path).toBe('/chat');
   });
 
-  it('十二项全部可以由地址回到原分类', () => {
+  it('系统各项都可以由地址回到原分类', () => {
     const owner = allowedPages(true, false).slice(9);
     expect(owner.map(p => p.label)).toEqual([
       '待处理', '消息排查', '回复性能', '事件日志', '系统检查', '维护任务',
-      '备份与恢复', '版本与更新', '模型与生成', '渠道与设备', '工具与插件', '个人设置',
+      '备份与恢复', '版本与更新', '模型与生成', '对话设置', '渠道与设备', '工具与插件', '个人设置',
     ]);
     for (const {path, id} of owner) {
       const parsed = parseRoute(path.split('?')[0]!);
       expect(activeNavId(parsed, false, path)).toBe(id);
       expect(routePath(parsed)).toBe(path.split('?')[0]);
+    }
+  });
+  it('通用设置按作用范围搜索，并遵守角色权限', () => {
+    for (const [term, path] of Object.entries({
+      '对话与主动性': '/settings/dialogue', '音色': '/settings/dialogue?tab=voice',
+      '群聊发言': '/settings/dialogue?tab=groups', '表情包': '/settings/dialogue?tab=expressions',
+      'B站': '/extensions?tab=capabilities', 'QQ 授权': '/extensions?tab=qq', MCP: '/extensions?tab=mcp',
+    })) {
+      expect(searchPages(true, false, term)[0]?.path).toBe(path);
+      expect(searchPages(false, false, term)).toEqual([]);
+      expect(searchPages(false, true, term)).toEqual([]);
+      expect(activeNavId(parseRoute(path), false, path)).toBe(path.startsWith('/extensions') ? 'tools' : 'dialogue');
     }
   });
   it('成员不查诊断，管理员不进入维护，所有者可按旧名与编号定位', () => {

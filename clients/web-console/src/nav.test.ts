@@ -210,7 +210,7 @@ describe('日常和系统各自的导航顺序与权限', () => {
   });
 
   it.each([
-    ['owner', ['nav-logs', 'nav-messages', 'nav-performance', 'nav-events', 'nav-checks', 'nav-tasks', 'nav-backup', 'nav-about', 'nav-model', 'nav-extensions', 'nav-tools', 'nav-settings', 'nav-version']],
+    ['owner', ['nav-logs', 'nav-messages', 'nav-performance', 'nav-events', 'nav-checks', 'nav-tasks', 'nav-backup', 'nav-about', 'nav-model', 'nav-dialogue', 'nav-extensions', 'nav-tools', 'nav-settings', 'nav-version']],
     ['admin', ['nav-logs', 'nav-messages', 'nav-performance', 'nav-events', 'nav-about', 'nav-model', 'nav-plugins', 'nav-settings', 'nav-version']],
     ['member', ['nav-about', 'nav-model', 'nav-settings', 'nav-version']],
   ] as const)('%s 的系统分区按权限直达现有页面', (role, expected) => {
@@ -326,6 +326,7 @@ const ALL_ROUTES: Array<{ route: Route; label: string; highlight: string | null 
   // 打开日志页时左导航会指向一个不是当前页的地方。
   { route: { name: 'logs' }, label: '/logs', highlight: 'nav-logs' },
   { route: { name: 'settings' }, label: '/settings', highlight: 'nav-settings' },
+  { route: { name: 'dialogue' }, label: '/settings/dialogue', highlight: 'nav-dialogue' },
   { route: { name: 'model' }, label: '/settings/model', highlight: 'nav-model' },
   { route: { name: 'privacy' }, label: '/settings/privacy', highlight: 'nav-settings' },
   { route: { name: 'account' }, label: '/settings/account', highlight: 'nav-settings' },
@@ -346,9 +347,9 @@ const ALL_ROUTES: Array<{ route: Route; label: string; highlight: string | null 
     highlight: 'nav-memory',
   },
   {
-    route: { name: 'legacyRedirect', to: '/persona?tab=dialogue' },
-    label: '/settings/dialogue（旧）',
-    highlight: 'nav-persona',
+    route: { name: 'legacyRedirect', to: '/settings/dialogue' },
+    label: '/persona?tab=dialogue（旧）',
+    highlight: 'nav-dialogue',
   },
   {
     route: { name: 'legacyRedirect', to: '/world?tab=rhythm' },
@@ -416,13 +417,14 @@ describe('当前项：aria-current="page" 唯一且指对地方', () => {
     // 里被 replace 到 /memory?tab=settings。高亮必须已经是「记忆」，
     // 否则用户会看到「设置」亮一下再跳到「记忆」。
     expect(activeNavId(parseRoute('/settings/memory'))).toBe('memory');
-    expect(activeNavId(parseRoute('/settings/dialogue'))).toBe('persona');
+    expect(activeNavId(parseRoute('/persona?tab=dialogue'))).toBe('dialogue');
+    expect(activeNavId(parseRoute('/persona?tab=expressions'))).toBe('dialogue');
     expect(activeNavId(parseRoute('/settings/life'))).toBe('world');
     // 「关系」同理：`/settings/identity` 的前缀也是 /settings，但目标页是关系。
     expect(activeNavId(parseRoute('/settings/identity'))).toBe('relationships');
   });
 
-  it('四个旧地址：重定向目标与高亮一一对应（表是唯一权威）', () => {
+  it('旧地址：重定向目标与高亮一一对应（表是唯一权威）', () => {
     for (const [from, to] of Object.entries(LEGACY_REDIRECTS)) {
       const route = parseRoute(from);
       expect(route, `${from} 没有命中重定向表`).toEqual({ name: 'legacyRedirect', to });
@@ -447,7 +449,7 @@ describe('当前项：aria-current="page" 唯一且指对地方', () => {
  * `/settings/*` 通配重定向，这条会立刻红——通配会把拼错的设置子路径
  * 也悄悄导到一个能用的页面，`notFound` 要暴露的东西就再也暴露不出来。
  */
-describe('旧地址重定向表：四条精确命中，表外一律 notFound', () => {
+describe('旧地址重定向与未知地址', () => {
   it('/settings/memory → /memory?tab=settings（记忆与学习回到记忆页）', () => {
     expect(parseRoute('/settings/memory')).toEqual({
       name: 'legacyRedirect',
@@ -455,10 +457,10 @@ describe('旧地址重定向表：四条精确命中，表外一律 notFound', (
     });
   });
 
-  it('/settings/dialogue → /persona?tab=dialogue（对话与主动性回到人设页）', () => {
-    expect(parseRoute('/settings/dialogue')).toEqual({
-      name: 'legacyRedirect',
-      to: '/persona?tab=dialogue',
+  it('对话设置直接访问，旧人设书签仅跳一次', () => {
+    expect(parseRoute('/settings/dialogue')).toEqual({ name: 'dialogue' });
+    expect(parseRoute('/persona?tab=dialogue')).toEqual({
+      name: 'legacyRedirect', to: '/settings/dialogue',
     });
   });
 

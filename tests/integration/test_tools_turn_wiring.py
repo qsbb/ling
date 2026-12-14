@@ -577,6 +577,7 @@ async def test_explicit_search_never_claims_it_ran_without_a_call(
     else:
         assert endpoint.requests == []
         assert "工具调用没开启" in reply
+        assert "系统 → 工具与插件 → 通用能力" in reply
     assert "我已经查到了" not in reply
 
 

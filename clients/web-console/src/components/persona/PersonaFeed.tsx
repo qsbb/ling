@@ -46,6 +46,7 @@ export function PersonaFeed() {
   return (
     <details className="persona-profile">
       <summary>按当前人设选视频</summary>
+      <p className="page__hint">手动提交候选视频需启用 B 站观看能力，和上面的搜索授权分别管理。</p>
       <label className="field">
         <span className="field__label">B 站 BV 号或视频链接，每行一条，最多八条</span>
         <textarea className="field__input" value={source} rows={4} onChange={(event) => setSource(event.target.value)} />

@@ -462,9 +462,11 @@ describe('有人设时的卡片列表', () => {
     expect(await page.getByTestId('persona-active-p1').count()).toBe(1);
     expect(await page.getByTestId('persona-active-p2').count()).toBe(0);
 
+    expect(await page.getByRole('tab', { name: /对话与主动性|表情与形象|通用能力|QQ 授权/ }).count()).toBe(0);
+    expect(await page.getByText('按当前人设选视频').count()).toBe(0);
     const p1 = await page.getByTestId('persona-card-p1').innerText();
-    expect(p1).toContain('使用 12 个工具');
-    expect(p1).toContain('4 个技能');
+    expect(p1).not.toContain('使用 12 个工具');
+    expect(p1).not.toContain('4 个技能');
     expect(p1).toContain('创建时间：2026/10/22 04:23:11');
 
     // 空 system_prompt：灰色提示，不是空白摘要。

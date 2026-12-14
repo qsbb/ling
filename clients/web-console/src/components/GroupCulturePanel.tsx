@@ -1,5 +1,5 @@
 /**
- * 人设页「对话与主动性」tab 下的群聊部分（QQ Phase 3，后端 `/v1/group-culture/*`）。
+ * 对话设置「群聊」中的分群设置（QQ Phase 3，后端 `/v1/group-culture/*`）。
  *
  * 后端把**群聊性格**（活跃度 / 复读意愿 / 戳一戳偏好）和**黑话开关**存在同一份
  * 「群设置」里，按群各一份。所以这里只有一个 QQ 群选择器，放在最上面；
@@ -204,7 +204,7 @@ export function GroupPersonalityCard({ group, onPatch }: { group: GroupCultureSe
       <div className="panel__head">
         <div>
           <h2 id="gc-personality-title">群聊性格</h2>
-          <p className="panel__note">她在{groupLabel(group.group_id)}里是什么样的人。被 @ 时总会回；安静时段和群聊轮次额度照常生效。</p>
+          <p className="panel__note">她在{groupLabel(group.group_id)}里是什么样的人。是否回应和发送还取决于群聊规则与发言权限。</p>
         </div>
       </div>
 

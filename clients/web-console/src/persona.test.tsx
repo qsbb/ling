@@ -28,7 +28,6 @@ import {
   DeleteConfirm,
   PersonaCard,
   PersonaEmptyState,
-  personaBadges,
   personaHasContent,
   personaSummary,
   personaTitle,
@@ -216,7 +215,7 @@ describe('"有没有人设"的判据', () => {
   });
 });
 
-describe('创建时间与徽章', () => {
+describe('创建时间', () => {
   it('格式固定为 YYYY/MM/DD HH:mm:ss（不随 locale 变）', () => {
     const local = new Date(2026, 9, 22, 4, 23, 11);
     expect(formatPersonaTime(local.toISOString())).toBe('2026/10/22 04:23:11');
@@ -228,18 +227,6 @@ describe('创建时间与徽章', () => {
     expect(formatPersonaTime('not-a-date')).toBe('');
   });
 
-  it('徽章只显示后端真的给了的数字，缺失就一个都不出', () => {
-    expect(personaBadges({} as PersonaSummary)).toEqual([]);
-    expect(personaBadges({ tool_count: 12, skill_count: 4 } as PersonaSummary)).toEqual([
-      '使用 12 个工具',
-      '4 个技能',
-    ]);
-    // 0 是有意义的结论，不隐藏。
-    expect(personaBadges({ tool_count: 0, skill_count: 0 } as PersonaSummary)).toEqual([
-      '不开放工具',
-      '没有技能',
-    ]);
-  });
 });
 
 /* ------------------------------------------------------------ 卡片渲染 */
@@ -280,12 +267,12 @@ const ACTIVE_ITEM: PersonaSummary = {
 };
 
 describe('人格卡片渲染', () => {
-  it('显示名、摘要、徽章、创建时间都在', () => {
+  it('显示角色摘要和创建时间，不把工具授权归给人设', () => {
     const html = renderCard({ item: ACTIVE_ITEM, active: true });
     expect(html).toContain('心夏 1022-kimi');
     expect(html).toContain('你是心夏。说话慢一点');
-    expect(html).toContain('使用 12 个工具');
-    expect(html).toContain('4 个技能');
+    expect(html).not.toContain('使用 12 个工具');
+    expect(html).not.toContain('4 个技能');
     expect(html).toContain('创建时间：2026/10/22 04:23:11');
   });
 

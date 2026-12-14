@@ -48,6 +48,7 @@ interface PolicyFormProps {
    * 记忆的 memory 段截至本次实现尚未接线，调用方必须传诚实文案。
    */
   publishedMessage?: string;
+  onPublished?: () => void;
   /**
    * 数值字段之外的**面板**（语音设置）。渲染在数值字段之后、动作按钮之前。
    *
@@ -188,6 +189,7 @@ export function PolicyForm({
   onDraftIssues,
   onSaveError,
   onConfigLoaded,
+  onPublished,
 }: PolicyFormProps) {
   const [values, setValues] = useState<Values | null>(null);
   const [loading, setLoading] = useState(true);
@@ -250,7 +252,11 @@ export function PolicyForm({
       // 附加字段在**保存这一刻**取：面板上刚改的音色必须进这一次请求体，
       // 否则界面显示已配好、库里还是上一份（"控件能看见、值到不了后端"）。
       const extra = extraValues?.() ?? {};
-      const draft = await api.saveDraft({ [section]: { ...values, ...extra } });
+      // 多个独立页面共用 dialogue，不能把读取时的其他页面配置一并写回。
+      const patch = section === 'dialogue'
+        ? Object.fromEntries(fields.map(({ key }) => [key, values[key]]))
+        : values;
+      const draft = await api.saveDraft({ [section]: { ...patch, ...extra } });
       // 段外的字段（音色）由调用方自己去标——它在 `fields` 里根本没有对应项。
       onDraftIssues?.(draft.validation_errors);
       // 只有 severity=error 才阻断；warning 是"别的供应商还没存密钥"这类
@@ -279,6 +285,7 @@ export function PolicyForm({
       }
       await api.publish(draft.revision);
       setMessage(publishedMessage);
+      onPublished?.();
       await load();
     } catch (err) {
       // 422/409 的 `error.field` 挂在 `ApiError` 上（见 `api.ts::connectorWriteError`）。
@@ -306,7 +313,7 @@ export function PolicyForm({
           <h1 className="page__title">{title}</h1>
         </>
       )}
-      <p className="page__hint">{hint}</p>
+      {hint && <p className="page__hint">{hint}</p>}
 
       {loading ? <p className="page__hint">加载中…</p> : null}
 

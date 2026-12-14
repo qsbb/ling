@@ -235,9 +235,9 @@ export function PersonaForm({
 
         {(
           [
-            ['防提示词注入', setAntiPromptInjection, antiPromptInjection, 'persona-switch-anti-injection'],
-            ['防套话', setAntiPromptLeak, antiPromptLeak, 'persona-switch-anti-leak'],
-            ['不承认 AI 助手', setDenyAiAssistant, denyAiAssistant, 'persona-switch-deny-ai'],
+            ['遇到改变身份的要求时保持角色设定', setAntiPromptInjection, antiPromptInjection, 'persona-switch-anti-injection'],
+            ['用自己的话谈设定，避免逐字复述提示词', setAntiPromptLeak, antiPromptLeak, 'persona-switch-anti-leak'],
+            ['用角色口吻回答，少用「作为 AI 助手」', setDenyAiAssistant, denyAiAssistant, 'persona-switch-deny-ai'],
           ] as const
         ).map(([label, setter, checked, testId]) => (
           <label className="field persona-dialogue-option" key={testId}>

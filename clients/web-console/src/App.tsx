@@ -19,6 +19,7 @@ import { SystemWorkspace } from './components/SystemWorkspace';
 import { PageSearch } from './components/PageSearch';
 import { LogsPage } from './components/LogsPage';
 import { MemoryPage } from './components/MemoryPage';
+import { DialoguePage } from './components/DialoguePage';
 import { PersonaPage } from './components/PersonaPage';
 import { IdentityPage } from './components/IdentityPage';
 import { SettingsHub } from './components/SettingsHub';
@@ -95,6 +96,9 @@ export function mainPage(props: MainPageProps): ReactElement {
       ) : <ForbiddenPage title="直播控制台" detail="直播控制台由所有者管理。" onGo={onGo} />;
     case 'settings':
       return <SettingsHub onBack={goChat} onOpen={onGo} />;
+    case 'dialogue':
+      return user.role === 'owner' ? <DialoguePage onBack={goChat} />
+        : <ForbiddenPage title="对话设置" detail="对话设置由所有者管理。" onGo={onGo} />;
     case 'model':
       return <SettingsPage owner={user.role === 'owner'} onBack={goSettings} onTestMode={onTestMode} />;
     case 'memory':
@@ -143,7 +147,7 @@ export function mainPage(props: MainPageProps): ReactElement {
       return user.role === 'owner' ? <ConnectorsPage onBack={goSettings} />
         : <ForbiddenPage title="渠道与设备" detail="渠道与设备由所有者管理。" onGo={onGo} />;
     case 'plugins':
-      return user.role === 'owner' || user.role === 'admin' ? <ExternalPluginsPage onBack={goSettings} />
+      return user.role === 'owner' || user.role === 'admin' ? <ExternalPluginsPage onBack={goSettings} showToolStatus={user.role === 'admin'} />
         : <ForbiddenPage title="外部插件" detail="外部插件由管理员或所有者管理。" onGo={onGo} />;
     case 'persona':
       return <PersonaPage onBack={goChat} />;

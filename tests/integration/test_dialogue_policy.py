@@ -129,6 +129,26 @@ async def test_dialogue_roundtrip(logged_in: TestEnv) -> None:
     }
 
 
+async def test_independent_console_pages_preserve_other_dialogue_settings(
+    logged_in: TestEnv,
+) -> None:
+    """分区只提交本页字段，其他分区先前发布的非默认设置应继续生效。"""
+    expected = dict(DEFAULTS)
+    for patch in (
+        {"voice_willingness": "reserved"},
+        {"proactive_daily_limit": 5, "inbound_merge_enabled": False},
+        {"group_reply_delivery_enabled": True, "group_turn_budget": 7},
+        {"tools_enabled": 1, "browser_search_enabled": 1, "bilibili_search_enabled": 1},
+        {"voice_willingness": "expressive"},
+        {"group_reply_delivery_enabled": False},
+        {"browser_search_enabled": 0},
+    ):
+        expected.update(patch)
+        body = await _publish(logged_in, {"dialogue": patch})
+        assert body["dialogue"] == expected
+        assert isinstance(body["dialogue"]["browser_search_enabled"], bool)
+
+
 async def test_group_reply_delivery_is_exposed_and_settable(logged_in: TestEnv) -> None:
     """群聊回复投递开关在设置面**读得到、也改得了**。
 

@@ -5,6 +5,7 @@
 import { useRef, useState, type ReactElement } from 'react';
 import { createPortal } from 'react-dom';
 import { legacyRedirectTarget, type Route } from '../route';
+import { isToolsTab } from '../tabs';
 import { useFocusTrap } from '../shell';
 import { applyTheme, getStoredTheme, type ThemeMode } from '../theme';
 import {
@@ -38,7 +39,7 @@ export type NavSectionId =
   | 'dashboard' | 'agentChat' | 'chat' | 'memory' | 'persona' | 'relationships'
   | 'world' | 'live' | 'desktop' | 'logs' | 'backup' | 'about' | 'model'
   | 'extensions' | 'plugins' | 'settings' | 'messages' | 'performance'
-  | 'events' | 'maintenance' | 'tasks' | 'tools';
+  | 'events' | 'maintenance' | 'tasks' | 'tools' | 'dialogue';
 
 type NavGroupId = 'inbox' | 'interaction' | 'character' | 'reach' | 'diagnostics' | 'maintenance' | 'settings';
 
@@ -70,8 +71,9 @@ export const NAV_REGISTRY: readonly NavItemSpec[] = [
   { id: 'backup', testid: 'nav-backup', label: '备份与恢复', path: '/settings/backup-restore', group: 'maintenance', access: 'owner' },
   { id: 'about', testid: 'nav-about', label: '版本与更新', path: '/settings/about', group: 'maintenance' },
   { id: 'model', testid: 'nav-model', label: '模型与生成', path: '/settings/model', group: 'settings' },
+  { id: 'dialogue', testid: 'nav-dialogue', label: '对话设置', path: '/settings/dialogue', group: 'settings', access: 'owner' },
   { id: 'extensions', testid: 'nav-extensions', label: '渠道与设备', path: '/extensions', group: 'settings', access: 'owner' },
-  { id: 'tools', testid: 'nav-tools', label: '工具与插件', path: '/extensions?tab=mcp', group: 'settings', access: 'owner' },
+  { id: 'tools', testid: 'nav-tools', label: '工具与插件', path: '/extensions?tab=capabilities', group: 'settings', access: 'owner' },
   { id: 'plugins', testid: 'nav-plugins', label: '外部插件', path: '/settings/plugins', group: 'settings', access: 'admin' },
   { id: 'settings', testid: 'nav-settings', label: '个人设置', path: '/settings', group: 'settings' },
 ];
@@ -107,6 +109,7 @@ const ICONS: Record<NavSectionId, ReactElement> = {
   backup: <AttachIcon size={17} />,
   about: <RefreshIcon size={17} />,
   model: <SlidersIcon />,
+  dialogue: <ChatIcon />,
   plugins: <ExtensionsIcon />,
 };
 
@@ -122,7 +125,7 @@ export function activeNavId(route: Route, admin = false, href = ''): NavSectionI
     case 'maintenance':
       return view === 'tasks' ? 'tasks' : 'maintenance';
     case 'extensions':
-      return ['mcp', 'plugins'].includes(params.get('tab') ?? '') ? 'tools' : 'extensions';
+      return isToolsTab(params.get('tab')) ? 'tools' : 'extensions';
     case 'memoryGraph':
       return 'memory';
     case 'connectors':

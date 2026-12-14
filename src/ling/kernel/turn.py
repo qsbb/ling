@@ -4231,7 +4231,7 @@ class TurnCoordinator:
             enabled = config.dialogue.tools_enabled
         local_only = not enabled and bool(turn_tool_defs) and not explicit_request
         if not enabled and not local_only:
-            return unavailable("switch_off", "工具调用没开启。请在「人设 → 对话」开启工具调用并发布配置。")
+            return unavailable("switch_off", "工具调用没开启。请在「系统 → 工具与插件 → 通用能力」开启工具调用并发布配置。")
         if explicit_request and (
             audience is None or audience.is_group or audience.mode is IsolationMode.sealed
         ):

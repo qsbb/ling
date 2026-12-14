@@ -8,7 +8,6 @@ import { RoleInheritancePanel } from '../RoleInheritancePanel';
 import { DeleteConfirm, PersonaCard, PersonaEmptyState } from './PersonaCard';
 import { PersonaForm } from './PersonaForm';
 import { PersonaProfileEditor } from './PersonaProfileEditor';
-import { PersonaFeed } from './PersonaFeed';
 import { activePersonaId, personaErrorMessage, personaTitle } from './helpers';
 
 type PersonaView = { kind: 'list' } | { kind: 'detail'; personaId: string };
@@ -312,7 +311,6 @@ export function PersonaSettings() {
         defaultBase={activeId}
         onCommitted={() => { void load(); }}
       />
-      <PersonaFeed />
 
       {!hasAny || personas.length === 0 ? (
         <PersonaEmptyState onCreate={openCreate} />

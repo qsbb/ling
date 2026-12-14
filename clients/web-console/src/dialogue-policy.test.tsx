@@ -52,9 +52,11 @@ describe('dialogue policy & tool status', () => {
       }),
     );
 
-    render(<DialoguePage embedded onBack={() => {}} />);
-    await screen.findByText('群聊发言预算');
-    await screen.findByText('她用谁的声音');
+    render(<DialoguePage onBack={() => {}} />);
+    await screen.findByText('私聊里可以不回');
+    expect(screen.queryByText('群聊发言预算')).toBeNull();
+    expect(screen.queryByText('她用谁的声音')).toBeNull();
+    expect(screen.queryByText('允许对话调用工具')).toBeNull();
     expect(configCalls).toBe(1);
   });
 
@@ -65,7 +67,8 @@ describe('dialogue policy & tool status', () => {
         search_configured: false,
         profiles: { 'dialogue.fast': 'ready' },
         manifest_valid: true,
-        plugins: [],
+        manifest_revision: 'rev-1',
+        plugins: [{ id: 'catalog', name: '目录', enabled: true }],
       }),
     );
     vi.stubGlobal('fetch', fetchMock);
@@ -76,6 +79,7 @@ describe('dialogue policy & tool status', () => {
     fireEvent(details, new Event('toggle'));
 
     await waitFor(() => expect(screen.getByText(/已发布的对话工具开关：开启/)).toBeTruthy());
+    expect(screen.queryByRole('button', { name: /授权普通私聊/ })).toBeNull();
     expect(fetchMock).toHaveBeenCalledWith(
       '/v1/settings/tool-status',
       expect.objectContaining({ cache: 'no-store', credentials: 'same-origin' }),

@@ -130,7 +130,6 @@ export function settingsSections(): readonly SettingsSection[] {
 
 const MOVED_HINT = [
   { label: '记忆与学习', path: '/memory?tab=settings' },
-  { label: '对话与主动性', path: '/persona?tab=dialogue' },
   { label: '生活节奏', path: '/world?tab=rhythm' },
 ];
 
@@ -525,7 +524,7 @@ export function SettingsHub({ onBack, onOpen }: SettingsHubProps) {
       </div>
 
       <p className="page__hint settings-page__footnote">
-        记忆与学习、对话与主动性、生活节奏不在设置里，它们是行为调参，跟着各自的页面走：
+        也可前往
         {MOVED_HINT.map((item, index) => (
           <span key={item.path}>
             {index > 0 ? '、' : ''}

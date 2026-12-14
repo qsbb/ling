@@ -9,6 +9,7 @@ export type Route =
   | { name: 'live' }
   | { name: 'settings' }
   | { name: 'model' }
+  | { name: 'dialogue' }
   | { name: 'memory' }
   | { name: 'memoryGraph' }
   | { name: 'privacy' }
@@ -28,11 +29,11 @@ export type Route =
 export const LEGACY_REDIRECTS: Readonly<Record<string, string>> = {
   '/settings/memory': '/memory?tab=settings',
   '/settings/life': '/world?tab=rhythm',
-  '/settings/dialogue': '/persona?tab=dialogue',
   '/settings/identity': '/relationships',
 };
 
-export function parseRoute(pathname: string): Route {
+export function parseRoute(href: string): Route {
+  const [pathname = '', query] = href.split('?');
   const path = pathname.replace(/\/+$/, '') || '/';
   const redirected = LEGACY_REDIRECTS[path];
   if (redirected) return { name: 'legacyRedirect', to: redirected };
@@ -51,7 +52,13 @@ export function parseRoute(pathname: string): Route {
   if (path === '/settings/connectors') return { name: 'connectors' };
   if (path === '/settings/plugins') return { name: 'plugins' };
   if (path === '/settings') return { name: 'settings' };
-  if (path === '/persona') return { name: 'persona' };
+  if (path === '/settings/dialogue') return { name: 'dialogue' };
+  if (path === '/persona') {
+    const tab = new URLSearchParams(query).get('tab');
+    if (tab === 'dialogue') return { name: 'legacyRedirect', to: '/settings/dialogue' };
+    if (tab === 'expressions') return { name: 'legacyRedirect', to: '/settings/dialogue?tab=expressions' };
+    return { name: 'persona' };
+  }
   if (path === '/relationships') return { name: 'relationships' };
   if (path === '/settings/maintenance') return { name: 'maintenance' };
   if (path === '/logs') return { name: 'logs' };
@@ -87,6 +94,8 @@ export function routePath(route: Route): string {
       return '/live';
     case 'settings':
       return '/settings';
+    case 'dialogue':
+      return '/settings/dialogue';
     case 'model':
       return '/settings/model';
     case 'memory':
@@ -137,7 +146,7 @@ function getSnapshot(): string {
 
 export function useRoute(): Route {
   const location = useSyncExternalStore(subscribe, getSnapshot, () => '/');
-  return parseRoute(location.split('?')[0] ?? '/');
+  return parseRoute(location);
 }
 
 export function useLocationHref(): string {

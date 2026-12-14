@@ -1,6 +1,11 @@
-export type PersonaTab = 'persona' | 'dialogue' | 'expressions';
+export type DialogueTab = 'replies' | 'voice' | 'groups' | 'expressions';
 export type WorldTab = 'now' | 'lorebook' | 'diary' | 'rhythm';
-export type ExtensionsTab = 'connectors' | 'rooms' | 'devices' | 'mcp' | 'plugins';
+type ToolsTab = 'capabilities' | 'qq' | 'mcp' | 'plugins';
+export type ExtensionsTab = 'connectors' | 'rooms' | 'devices' | ToolsTab;
+
+export function isToolsTab(tab: string | null): tab is ToolsTab {
+  return tab === 'capabilities' || tab === 'qq' || tab === 'mcp' || tab === 'plugins';
+}
 
 function splitHref(href: string): { path: string; params: URLSearchParams } {
   const [rawPath = '', rawQuery = ''] = href.split('?');
@@ -8,18 +13,13 @@ function splitHref(href: string): { path: string; params: URLSearchParams } {
   return { path, params: new URLSearchParams(rawQuery) };
 }
 
-export function personaTabFromHref(href: string): PersonaTab {
-  const { path, params } = splitHref(href);
-  if (params.get('tab') === 'dialogue') return 'dialogue';
-  if (params.get('tab') === 'expressions') return 'expressions';
-  if (path === '/settings/dialogue') return 'dialogue';
-  return 'persona';
+export function dialogueTabFromHref(href: string): DialogueTab {
+  const tab = splitHref(href).params.get('tab');
+  return tab === 'voice' || tab === 'groups' || tab === 'expressions' ? tab : 'replies';
 }
 
-export function personaTabHref(tab: PersonaTab): string {
-  if (tab === 'dialogue') return '/persona?tab=dialogue';
-  if (tab === 'expressions') return '/persona?tab=expressions';
-  return '/persona';
+export function dialogueTabHref(tab: DialogueTab): string {
+  return tab === 'replies' ? '/settings/dialogue' : '/settings/dialogue?tab=' + tab;
 }
 
 export function worldTabFromHref(href: string): WorldTab {
@@ -41,7 +41,7 @@ export function worldTabHref(tab: WorldTab, href = '/world'): string {
 export function extensionsTabFromHref(href: string): ExtensionsTab {
   const { params } = splitHref(href);
   const tab = params.get('tab');
-  if (tab === 'mcp' || tab === 'plugins' || tab === 'rooms' || tab === 'devices') return tab;
+  if (isToolsTab(tab) || tab === 'rooms' || tab === 'devices') return tab;
   return 'connectors';
 }
 

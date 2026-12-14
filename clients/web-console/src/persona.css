@@ -233,15 +233,6 @@
   font-style: normal;
 }
 
-.persona-card__badges {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
 .persona-badge {
   padding: 1px 8px;
   border: 1px solid var(--line);

@@ -1,5 +1,5 @@
 /*
- * 人设页 / 生活页的 tab，以及设置中心的分组。
+ * 对话设置 / 生活页的 tab，以及设置中心的分组。
  *
  * 为什么单独一个文件：`styles.css` 由并行任务在改，这里只新增领域页 tab
  * 与设置分组需要的规则，类名统一 `domain-` / `settings-group` 前缀，
@@ -66,6 +66,69 @@
   padding: 0;
   overflow: visible;
   flex: none;
+}
+
+/* 通用能力和按窗口授权的操作分别保存。 */
+.tool-capabilities {
+  max-width: 760px;
+  display: grid;
+  gap: 14px;
+}
+.tool-capabilities > .page {
+  padding: 0;
+  gap: 14px;
+  overflow: visible;
+}
+.tool-capabilities > .page > .page__hint,
+.qq-capabilities :is(h2, h3, p),
+.tool-capabilities > details > summary {
+  margin: 0;
+}
+.tool-capabilities > details {
+  padding: 0 18px;
+  background: var(--paper-elevated);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+.tool-capabilities > details[open] { padding-bottom: 14px; }
+.tool-capabilities summary, .qq-capabilities summary {
+  font-size: 14px;
+  font-weight: 550;
+  padding: 12px 0;
+  cursor: pointer;
+}
+.tool-capabilities .memory-form__check,
+.dialogue-settings .memory-form__check,
+.qq-capabilities input { accent-color: var(--accent); }
+.dialogue-settings .page--embedded + .gc { margin-top: 20px; }
+.qq-capabilities {
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.qq-capabilities .panel__head { flex-wrap: wrap; gap: 10px; }
+.qq-capabilities h2 { font-size: 18px; }
+.qq-capabilities h3 { font-size: 15px; }
+.qq-capabilities :is(p, small) { color: var(--ink-soft); font-size: 13px; }
+.qq-capabilities__windows {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
+  gap: 12px;
+}
+.qq-capabilities__windows > label { display: grid; gap: 6px; min-width: 0; }
+.qq-capabilities :is(select, input:not([type=checkbox])) {
+  background: var(--paper-raised);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 7px 10px;
+  color: var(--ink);
+}
+.qq-capabilities > .button { align-self: flex-start; }
+.qq-capabilities details { border-top: 1px solid var(--line); }
+.qq-capabilities .qq-daily-grants { margin: 0; }
+@media (max-width: 760px) {
+  .qq-capabilities :is(button, select, input:not([type=checkbox])) { min-height: 44px; }
 }
 
 /* ------------------------------------------------------------- 设置分组 */

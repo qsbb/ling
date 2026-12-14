@@ -3,7 +3,6 @@ import type { PersonaSummary } from '../../types';
 import { CheckIcon, PencilIcon, PlusIcon } from '../Icons';
 import {
   formatPersonaTime,
-  personaBadges,
   personaHasContent,
   personaSummary,
   personaTitle,
@@ -50,7 +49,6 @@ export function PersonaCard({
         : '点开查看人设内容'
       : '';
   const created = formatPersonaTime(persona.created_at);
-  const badges = personaBadges(persona);
   const className = [
     'persona-card',
     active ? 'persona-card--active' : '',
@@ -166,16 +164,6 @@ export function PersonaCard({
           （未设置人设：不会注入任何角色设定）
         </p>
       )}
-
-      {badges.length > 0 ? (
-        <ul className="persona-card__badges">
-          {badges.map((badge) => (
-            <li className="persona-badge" key={badge}>
-              {badge}
-            </li>
-          ))}
-        </ul>
-      ) : null}
 
       {created || persona.published === false ? (
         <div className="persona-card__foot">
