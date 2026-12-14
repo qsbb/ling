@@ -9,10 +9,16 @@ const STATES: Record<string,string> = {awaiting_confirmation:'待人工确认，
   denied:'未获许可', failed:'失败', unknown:'结果未知，不重发', cancelled:'已在派发前取消'};
 const label = (state:string) => STATES[state] || state;
 
-const dailyTools = [
+const oneBotTools = [
   { id: 'qq_send_msg', label: '额外发送文字' },
   { id: 'qq_delete_msg', label: '撤回工具刚发的消息' },
-];
+] as const;
+const officialTools = [
+  { id: 'qqbot_c2c_reply', label: '补发私聊文字' },
+  { id: 'qqbot_recall_own', label: '撤回刚补发的文字' },
+] as const;
+const privateTools = [...oneBotTools,...officialTools];
+const sameSelection = (a: string[], b: string[]) => a.length === b.length && a.every(item => b.includes(item));
 
 export function QQCapabilityPanel() {
   const [overview,setOverview]=useState<QQCapabilityOverview|null>(null);
@@ -33,11 +39,14 @@ export function QQCapabilityPanel() {
   const targets=overview?.windows.filter(w=>w.bound && (w.id===source || (origin?.channel==='web' &&
     origin.visibility==='subject_private' && w.visibility===origin.visibility && origin.subject_id===w.subject_id))) || [];
   const destination=targets.find(w=>w.id===target);
-  const daily = destination?.id === source && destination?.channel === 'onebot' && destination.visibility === 'subject_private';
+  const daily = destination?.id === source && (destination.channel === 'onebot' || destination.channel === 'qqbot')
+    && destination.visibility === 'subject_private';
+  const dailyTools = destination?.channel === 'qqbot' ? officialTools : oneBotTools;
+  const [send,recall] = dailyTools;
   const changeMode = (id:string, mode:string) => {
     setChosen(prev => [...prev.filter(k => k !== id), ...(mode === 'off' ? [] : [id])]);
     setAutomatic(prev => [
-      ...prev.filter(k => k !== id && !(id === 'qq_send_msg' && mode !== 'auto' && k === 'qq_delete_msg')),
+      ...prev.filter(k => k !== id && !(id === send.id && mode !== 'auto' && k === recall.id)),
       ...(mode === 'auto' ? [id] : []),
     ]);
   };
@@ -60,7 +69,7 @@ export function QQCapabilityPanel() {
         <button type="button" className="button button--small" aria-label="刷新目录与回执" title="刷新目录与回执"
           onClick={()=>void refresh()}><RefreshIcon /> 刷新</button>
       </header>
-    <p>选择她可以操作的窗口。OneBot、官方 QQ 机器人与客户端设备分别授权。</p>
+    <p>私聊可以按当前账号的权限处理日常操作。需要限制操作或扩大范围时再调整。</p>
     {note&&<p className="qq-capabilities__notice" role="status">{note}</p>}
     {!overview && !note && <p role="status">正在读取窗口和授权目录…</p>}
     {overview&&<>
@@ -73,18 +82,22 @@ export function QQCapabilityPanel() {
     {source && grant && origin?.channel === 'web' &&
       <p>网页私聊只能绑定同一人的 QQ 私聊，更换目标后需重新勾选。</p>}
     {source && !grant && !note && <p role="status">正在读取窗口权限…</p>}
-    {daily && grant && <fieldset className="qq-daily-grants">
-      <legend>当前私聊的额外操作</legend>
+    {daily && grant && <details key={source} open={grant.revision > 0}>
+      <summary>当前私聊的操作限制</summary>
+      <fieldset className="qq-daily-grants">
+      <legend>仅限本轮、本窗口</legend>
       {dailyTools.map(({id,label}) => <label key={id}>{label}
         <select disabled={busy} value={automatic.includes(id) ? 'auto' : chosen.includes(id) ? 'ask' : 'off'}
           onChange={event => changeMode(id,event.target.value)}>
           <option value="off">禁止使用</option>
           <option value="ask">每次确认</option>
-          <option value="auto" disabled={id === 'qq_delete_msg' && !automatic.includes('qq_send_msg')}>允许自主使用</option>
+          <option value="auto" disabled={id === recall.id && !automatic.includes(send.id)}>允许自主使用</option>
         </select>
       </label>)}
-      <small>两项都允许自主使用后，她可以在本轮发送并撤回文字。普通回复不受影响。</small>
-    </fieldset>}
+      <small>{destination?.channel === 'qqbot'
+        ? '发送受官方回复时限和次数限制，仅能撤回两分钟内本人发送且有回执的消息，以 QQ 确认为准。'
+        : '仅能撤回本轮工具发出且有回执的消息。'}普通回复不受影响。</small>
+    </fieldset></details>}
     <details className="qq-catalog"><summary>完整能力目录</summary>
     <p>共收录 {overview.catalog.length} 条协议映射，包含别名和管理操作。能否实际执行请查看账号授权和操作回执。</p>
     <label>筛选能力 <input type="search" value={search} onChange={e=>setSearch(e.target.value)} placeholder="域、动作名或协议"/></label>
@@ -95,7 +108,8 @@ export function QQCapabilityPanel() {
           {grant?.last_projection&&c.model_callable&&<> / 上一轮实际请求：{grant.last_projection.forwarded.includes(c.tool_id)?'已列入（不代表调用）':grant.last_projection.has_wire&&grant.last_projection.names_complete?'未列入':'无完整名单证据'}</>}
           {c.requires_confirmation?' / 操作前需确认':''} / {c.live_verified?'已实机核验':'未证实当前账号可用'}。{c.evidence}</small></li>)}</ul>
     </details>
-    {grant && <div className="qq-capabilities__save">
+    {grant && (!daily || !sameSelection(chosen, grant.tools) ||
+      !sameSelection(automatic, grant.automatic ?? [])) && <div className="qq-capabilities__save">
       <small>授权版本 {grant.revision}</small>
       <button type="button" className="button button--primary" disabled={busy||(!destination&&chosen.length>0)}
         onClick={()=>void save()}>保存 {chosen.length} 项授权</button>
@@ -112,7 +126,7 @@ export function QQCapabilityPanel() {
                 if (detail?.id === o.id) setDetail(null);
                 else void view(o.id);
               }}>
-                <span>{dailyTools.find(tool => tool.id === o.tool_id)?.label ?? o.tool_id}</span>
+                <span>{privateTools.find(tool => tool.id === o.tool_id)?.label ?? o.tool_id}</span>
                 <small>{label(o.state)}</small>
               </button>
             </li>
