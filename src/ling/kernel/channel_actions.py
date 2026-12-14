@@ -37,7 +37,30 @@ from ling.settings.service import ConfigService
 
 KIND = "qq.capability"
 WAIT = "awaiting_confirmation"
-PRIVATE_WRITES = {"qq_send_msg", "qq_delete_msg"}
+
+
+@dataclass(frozen=True)
+class PrivateActions:
+    send: str
+    recall: str
+    objects: str
+    reference: str
+    evidence: str
+
+    @property
+    def writes(self) -> frozenset[str]:
+        return frozenset((self.send, self.recall))
+
+
+PRIVATE_ACTIONS = {
+    "onebot": PrivateActions(
+        "qq_send_msg", "qq_delete_msg", "qq_messages_current_objects", "message_ref", "native_message_id",
+    ),
+    "qqbot": PrivateActions(
+        "qqbot_c2c_reply", "qqbot_recall_own", "qqbot_objects", "message", "platform_message_id",
+    ),
+}
+PRIVATE_WRITES = frozenset().union(*(actions.writes for actions in PRIVATE_ACTIONS.values()))
 STATES = frozenset(
     {
         "observed",
@@ -84,7 +107,26 @@ def catalog() -> list[dict]:
 
 
 def grant_data(window: Window) -> dict:
-    return dict(window.tool_grants or {"revision": 0, "tools": [], "target_window_id": None})
+    """未配置的可信私聊沿用本窗口能力。已保存的禁止、待确认及旧授权均保留。"""
+    if window.tool_grants is not None:
+        return {"revision": 0, "tools": [], "target_window_id": None, **window.tool_grants}
+    from ling.infra.platform_window import platform_window_identity, split_window_ref
+
+    actions = PRIVATE_ACTIONS.get(window.channel)
+    parts = split_window_ref(window.connector_window_ref or "")
+    if (actions and window.visibility == "subject_private" and window.subject_id
+            and parts and parts[1] == "private" and origin_allowed(window, window)
+            and window.platform_identity and window.platform_identity == platform_window_identity(
+                window.actor_id, window.channel, window.platform_account_ref, window.platform_reference,
+            )):
+        # This is authority to offer the actions only in a live turn. Platform support,
+        # current recipient and individual receipts are checked again before dispatch.
+        return {
+            "revision": 0, "tools": [actions.objects, actions.send, actions.recall],
+            "automatic": [actions.send, actions.recall], "target_window_id": window.id,
+            "binding": binding(window),
+        }
+    return {"revision": 0, "tools": [], "target_window_id": None}
 
 
 def origin_allowed(source: Window, target: Window) -> bool:
@@ -141,11 +183,12 @@ async def set_grants(
     target = await session.get(Window, target_window_id or source.id)
     normalized = sorted(set(tools))
     direct = set(automatic or ())
+    actions = PRIVATE_ACTIONS.get(source.channel)
     if direct and (
-        not direct.issubset(PRIVATE_WRITES.intersection(normalized))
-        or target is None or source.id != target.id or target.channel != "onebot"
+        not actions or not direct.issubset(actions.writes.intersection(normalized))
+        or target is None or source.id != target.id
         or target.visibility != "subject_private"
-        or ("qq_delete_msg" in direct and "qq_send_msg" not in direct)
+        or (actions.recall in direct and actions.send not in direct)
     ):
         raise ScopeError("automatic_scope_invalid")
     if normalized:
@@ -185,6 +228,7 @@ class Scope:
     source: str
     origin: str
     revision: int
+    source_binding: str | None = None
 
 
 async def _source_withdrawn(db, scope: Scope) -> bool:
@@ -255,6 +299,9 @@ async def _bound(
     grant = grant_data(source)
     if not grant["tools"] or scope.revision != grant["revision"]:
         raise ScopeError("grant_revoked")
+    inherited = source.tool_grants is None
+    if inherited and (not scope.origin.startswith("turn:") or scope.source_binding != binding(source)):
+        raise ScopeError("binding_changed")
     target = await db.get(Window, grant["target_window_id"])
     if (
         not target
@@ -278,6 +325,19 @@ async def _bound(
         or str(connector.configured_account_id) != str(target.platform_account_ref)
     ):
         raise ScopeError("account_unavailable")
+    if inherited:
+        from ling.infra.models import Turn
+        from ling.infra.platform_window import split_window_ref
+
+        turn = await db.get(Turn, scope.origin[5:])
+        parts = split_window_ref(target.platform_reference)
+        if (
+            not turn or turn.window_id != source.id or turn.state != "streaming"
+            or getattr(connector, "_ling_instance_key", None) != target.trusted_instance_key
+            or not parts or connector.instance_id != parts[0] or connector.connector_id != target.channel
+            or not connector.capabilities().enabled
+        ):
+            raise ScopeError("unavailable_private_turn")
     client_grants: set[str] = set()
     group_role = None
     if target.channel == "onebot":
@@ -294,13 +354,14 @@ async def _bound(
         install(connector, box=SecretBox(settings))
         await observe_version(connector, stable_instance=target.origin_instance_id)
         group_role = await current_role_for_projection(connector, target, frozenset(grant["tools"]))
-        client_grants = await available_client_actions(
-            connector=connector,
-            window=target,
-            receiver=target.platform_account_ref,
-            subject_id=scope.subject,
-            db=db,
-        )
+        if not inherited:
+            client_grants = await available_client_actions(
+                connector=connector,
+                window=target,
+                receiver=target.platform_account_ref,
+                subject_id=scope.subject,
+                db=db,
+            )
     elif target.channel == "qqbot":
         connector._qq_ref_box = SecretBox(settings)
     specs = capability_specs(
@@ -312,13 +373,14 @@ async def _bound(
         group_role=group_role,
     )
     projected = {x.tool_id: x for x in specs}
-    # Only opt in for an actual dialogue turn in the same private chat.
-    # Background activities and Web-to-QQ proposals retain the confirmation path.
-    direct = PRIVATE_WRITES.intersection(grant.get("automatic") or ())
-    if (direct and scope.origin.startswith("turn:") and target.id == source.id
-            and target.channel == "onebot" and target.visibility == "subject_private"):
+    actions = PRIVATE_ACTIONS.get(target.channel)
+    if (actions and scope.origin.startswith("turn:") and target.id == source.id
+            and target.visibility == "subject_private" and grant.get("automatic")):
         from ling.infra.models import Turn
 
+        direct = actions.writes.intersection(grant["automatic"])
+        if target.channel == "qqbot" and not connector.can_reply_private(target.platform_reference):
+            projected.pop(actions.send, None)
         turn = await db.get(Turn, scope.origin[5:])
         if turn is None or turn.window_id != source.id or turn.state != "streaming":
             for tool in direct:
@@ -326,7 +388,7 @@ async def _bound(
         else:
             for tool in direct.intersection(projected):
                 spec = projected[tool]
-                field = "text" if tool == "qq_send_msg" else "message_ref"
+                field = "text" if tool == actions.send else actions.reference
                 prop = spec.input_schema["properties"][field]
                 if field == "message_ref":
                     prop = {**prop, "pattern": "^qr_[a-f0-9]{40}$"}
@@ -334,7 +396,7 @@ async def _bound(
                     spec, requires_confirmation=False,
                     description=("直接向当前私聊发送一条纯文本，返回本人消息引用。不要重复发送。"
                                  if field == "text" else
-                                 "只可撤回本轮刚发送的私聊消息，message_ref 取发送回执里的 own_message_ref。"),
+                                 f"只可撤回本轮刚发送的私聊消息，{field} 取发送回执里的 evidence_ref。"),
                     input_schema={"type": "object", "additionalProperties": False,
                                   "properties": {field: prop}, "required": [field]},
                 )
@@ -342,7 +404,8 @@ async def _bound(
 
 
 async def _check_direct_target(db, scope: Scope, spec, args: dict) -> None:
-    if spec.tool_id != "qq_delete_msg" or spec.requires_confirmation:
+    actions = next((a for a in PRIVATE_ACTIONS.values() if a.recall == spec.tool_id), None)
+    if not actions or spec.requires_confirmation:
         return
     from ling.domains.conversation.recall import RECALL_WINDOW_SECONDS
 
@@ -353,9 +416,9 @@ async def _check_direct_target(db, scope: Scope, spec, args: dict) -> None:
         Operation.payload["target"].as_string() == scope.source,
         Operation.payload["revision"].as_integer() == scope.revision,
         Operation.payload["origin"].as_string() == scope.origin,
-        Operation.payload["tool"].as_string() == "qq_send_msg",
-        Operation.payload["evidence_type"].as_string() == "native_message_id",
-        Operation.payload["evidence_ref"].as_string() == args["message_ref"],
+        Operation.payload["tool"].as_string() == actions.send,
+        Operation.payload["evidence_type"].as_string() == actions.evidence,
+        Operation.payload["evidence_ref"].as_string() == args.get(actions.reference),
     ))
     if sent is None or not 0 <= (utcnow() - sent.created_at).total_seconds() <= RECALL_WINDOW_SECONDS:
         raise ScopeError("own_message_receipt_missing_or_expired")
@@ -470,18 +533,20 @@ class ApprovedPrivateAction:
 async def project_tools(
     *, settings: Settings, source: Window, subject: str, origin: str, resolve
 ) -> list[tuple[ToolSpec, ToolHandler]]:
-    if not (source.tool_grants or {}).get("tools"):
+    grant = grant_data(source)
+    if not grant.get("tools") or (source.tool_grants is None and not origin.startswith("turn:")):
         return []
-    scope = Scope(source.actor_id, subject, source.id, origin, grant_data(source)["revision"])
+    scope = Scope(source.actor_id, subject, source.id, origin, grant["revision"], binding(source))
     async with independent_session_scope() as db:
         try:
             _, _, specs = await _bound(db, scope, resolve, settings=settings)
         except ScopeError:
             return []
     result: list[tuple[ToolSpec, ToolHandler]] = []
-    paired = all(k in specs and not specs[k].requires_confirmation for k in PRIVATE_WRITES)
+    actions = PRIVATE_ACTIONS.get(source.channel)
+    paired = actions and all(k in specs and not specs[k].requires_confirmation for k in actions.writes)
     for name, spec in specs.items():
-        can_pair = paired and name == "qq_send_msg"
+        can_pair = paired and actions and name == actions.send
         if can_pair:
             spec = replace(spec, description=spec.description + "若决定发送后立即撤回，设置 recall_after_send=true。",
                            input_schema={**spec.input_schema, "properties": {
@@ -495,18 +560,18 @@ async def project_tools(
                 result = await propose(settings, scope, resolve, name, payload)
             except ScopeError as exc:
                 result = {"status": "denied", "reason": str(exc)}
-            if follow is True and result.get("status") == "succeeded":
+            if actions and follow is True and result.get("status") == "succeeded":
                 ref = result.get("evidence_ref")
                 recall = {"status": "unknown", "reason": "missing_send_receipt"}
-                if result.get("evidence_type") == "native_message_id" and ref:
+                if result.get("evidence_type") == actions.evidence and ref:
                     try:
-                        recall = await propose(settings, scope, resolve, "qq_delete_msg", {"message_ref": ref})
+                        recall = await propose(settings, scope, resolve, actions.recall, {actions.reference: ref})
                     except ScopeError as exc:
                         recall = {"status": "denied", "reason": str(exc)}
                 result = {"status": recall["status"], "send": result, "recall": recall}
             return json.dumps(result, ensure_ascii=False)
 
-        if (name in PRIVATE_WRITES and name in (grant_data(source).get("automatic") or ())
+        if (name in PRIVATE_WRITES and name in (grant.get("automatic") or ())
                 and not spec.requires_confirmation and scope.origin.startswith("turn:")):
             # Keep the original publishing/deletion risk and the registry confirmation gate.
             # Only a matching live turn may consume the owner's standing approval.
@@ -735,7 +800,7 @@ async def dispatch(
             )
             await enqueue_activity_receipt(db, op)
             return public_operation(op)
-        scope = Scope(op.actor_id, str(op.subject_id), p["source"], p["origin"], p["revision"])
+        scope = Scope(op.actor_id, str(op.subject_id), p["source"], p["origin"], p["revision"], p["binding"])
         target = None
         try:
             if _stopped(settings, scope.source) or not await _effective(db, settings):

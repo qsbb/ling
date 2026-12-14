@@ -426,8 +426,9 @@ async def _part_receipts(
     return result
 
 
-_PUBLIC_TOOLS = ("web.search", "qq_send_msg", "qq_delete_msg", "knowledge.search", "clock.now",
-                 "message.recall", "media.watch_video")
+_PUBLIC_TOOLS = ("web.search", "qq_send_msg", "qq_delete_msg", "qq_messages_current_objects",
+                 "qqbot_c2c_reply", "qqbot_recall_own", "qqbot_objects",
+                 "knowledge.search", "clock.now", "message.recall", "media.watch_video")
 _RECEIPT_STATES = ("succeeded", "failed", "unknown", "denied", "observed", "submitted",
                    "awaiting_confirmation", "needs_confirmation", "timeout", "unsupported")
 
@@ -449,7 +450,7 @@ def _tool_summary(evidence: dict) -> dict:
                 item["source"] = run["source"]
             if run.get("search_state") in ("empty", "open", "unreadable", "limited"):
                 item["search_state"] = run["search_state"]
-        elif name == "qq_send_msg":
+        elif name in ("qq_send_msg", "qqbot_c2c_reply"):
             for part in ("send", "recall"):
                 if run.get(part) in _RECEIPT_STATES:
                     item[part] = run[part]
