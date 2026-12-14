@@ -29,7 +29,7 @@ export interface LiveConnector extends Omit<LiveConnectorInput, 'token' | 'signi
   signing_secret_set: boolean;
   stage_token_set: boolean;
   last_received_at: string | null;
-  autonomous_state: 'deciding' | 'started' | 'wait' | 'unavailable' | null;
+  autonomous_state: 'deciding' | 'started' | 'wait' | 'declined' | 'unavailable' | null;
   live_plan: LivePlan;
   plan_pending: boolean;
   stage_observation: {

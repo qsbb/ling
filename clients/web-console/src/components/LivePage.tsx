@@ -110,7 +110,8 @@ function PlanForm({ connector, connected, busy, onSave, onClear }: {
       {connector.plan_pending && connector.autonomous_state ? <p className="live-note live-plan__actions" role="status">{{
         deciding: '她正在决定是否开场',
         started: '本次授权已使用',
-        wait: '她选择等待',
+        wait: '她想稍后再看',
+        declined: '她决定本场不开播',
         unavailable: '这次未能完成开播决定',
       }[connector.autonomous_state]}</p> : null}
     </form>
