@@ -122,7 +122,8 @@ def grant_data(window: Window) -> dict:
             actions = None
     if (actions and window.visibility == "subject_private" and window.subject_id
             and parts and parts[1] == "private" and origin_allowed(window, window)
-            and window.platform_identity and window.platform_identity == platform_window_identity(
+            and window.platform_account_ref and window.platform_identity
+            and window.platform_identity == platform_window_identity(
                 window.actor_id, window.channel, window.platform_account_ref, window.platform_reference,
             )):
         # This is authority to offer the actions only in a live turn. Platform support,

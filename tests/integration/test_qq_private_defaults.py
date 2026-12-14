@@ -165,7 +165,7 @@ async def test_official_only_offers_current_visible_objects_and_valid_reply(logg
     assert result["data"]["items"] == [{"ref": "here", "kind": "media"}]
 
 
-@pytest.mark.parametrize("case", ["pair", "confirm", "switched", "archived", "untrusted", "rebound"])
+@pytest.mark.parametrize("case", ["pair", "confirm", "switched", "archived", "untrusted", "no_account", "rebound"])
 async def test_personal_daily_actions_stay_bound_to_account_peer_and_turn(logged_in, case):
     writes = []
 
@@ -211,6 +211,9 @@ async def test_personal_daily_actions_stay_bound_to_account_peer_and_turn(logged
                 window = await db.get(Window, "qa_local_chat")
                 if case == "archived":
                     window.archived = True
+                elif case == "no_account":
+                    window.platform_account_ref = None
+                    assert not actions.grant_data(window)["tools"]
                 elif case == "untrusted":
                     window.platform_identity = None
                 else:
