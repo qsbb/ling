@@ -1067,6 +1067,8 @@ IMAGE_FAILURE_MESSAGES: dict[str, str] = {
 }
 IMAGE_FAILURE_FALLBACK = "更新失败（原因见更新器私有日志）"
 IMAGE_WARNING_MESSAGES: dict[str, str] = {
+    "receiver_paused": "存在已绑定但未启用的群接收实例，相关群消息仍会暂停。请在渠道与设备核对。",
+    "receiver_check_unavailable": "本次未能核对群接收绑定，请在渠道与设备检查实际接入状态。",
     "docker_free_unverified": "更新器容器看不到宿主 Docker 根目录，镜像侧磁盘余量未核对",
     "maintenance_reenforced": "已迁移后验证失败：维护门禁已重新关上（未切回旧镜像）",
 }

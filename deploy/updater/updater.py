@@ -577,6 +577,8 @@ NEXT_ACTION_TEXT = {
 }
 
 WARNING_TEXT = {
+    "receiver_paused": "存在已绑定但未启用的群接收实例，相关群消息仍会暂停。请在渠道与设备核对。",
+    "receiver_check_unavailable": "本次未能核对群接收绑定，请在渠道与设备检查实际接入状态。",
     "docker_free_unverified": "更新器容器看不到宿主 Docker 根目录，镜像侧磁盘余量未核对",
     "maintenance_reenforced": "已迁移后验证失败：维护门禁已重新关上（未切回旧镜像）",
 }
@@ -3012,6 +3014,95 @@ class _UpdaterContextMixin:
         finally:
             self._group = previous
 
+    def check_communication(self, running: dict[str, dict[str, Any]], *, after: bool) -> None:
+        """Check effective values in memory only. No secrets, hashes or IDs in the task file."""
+        pub = self.pub
+        services = self.config["services"]
+        intended = {name: pub.service_environment(services[name]) for name in ("api", "worker")}
+        stage = "failed_after_migration" if after else "failed_preflight"
+        code = pub.EXIT_POST_MIGRATION if after else pub.EXIT_PREFLIGHT
+        actual = {}
+        for name in intended:
+            info = self.docker_inspect(
+                "container", running[name]["container_id"],
+                exit_code=code, status=stage, after_migration=after,
+            )
+            actual[name] = self.parse_env_list((info.get("Config") or {}).get("Env") or [])
+
+        def mismatch(key: str) -> None:
+            raise pub.PublishError(
+                code, stage, "compose_env", f"接入配置未能保留或服务间不一致（{key}）。",
+                ["核对受限 env、正式 Compose 与覆盖文件中 API、Worker 的配置。"
+                 "保留原有接收绑定，按实际需要启用群消息实例。"],
+                after_migration=after,
+            )
+
+        env = self.o.env_file.read_text(encoding="utf-8")
+        for key in ("LING_ONEBOT_RECOVERY_INSTANCES", "LING_BRAVE_SEARCH_API_KEY"):
+            try:
+                configured = pub.parse_env_file_value(env, key)
+            except ValueError:
+                mismatch(key)
+                return
+
+            def normalized(value: str, field: str = key) -> str:
+                if field == "LING_ONEBOT_RECOVERY_INSTANCES":
+                    return ",".join(sorted({v.strip() for v in value.split(",") if v.strip()}))
+                return value.strip()
+
+            expected = normalized(intended["api"].get(key, ""))
+            if normalized(intended["worker"].get(key, "")) != expected:
+                mismatch(key)
+            if configured and not expected:
+                mismatch(key)
+            if (key == "LING_ONEBOT_RECOVERY_INSTANCES" and configured and "$" not in configured
+                    and not set(normalized(configured).split(",")).issubset(expected.split(","))):
+                mismatch(key)
+            for service in actual.values():
+                live = normalized(service.get(key, ""))
+                if after and live != expected:
+                    mismatch(key)
+                if not after and configured is None and live and (
+                    not expected or (key == "LING_ONEBOT_RECOVERY_INSTANCES"
+                                     and not set(live.split(",")).issubset(expected.split(",")))
+                ):
+                    mismatch(key)
+        if not after:
+            self.check_bound_receivers(intended["api"])
+        self.log.emit("已检查 API 与 Worker 的群接收和搜索配置" + ("（已启动容器）" if after else "（升级前）"))
+
+    def check_bound_receivers(self, env: dict[str, str]) -> None:
+        """Report existing pauses separately from regressions. Older DBs can lack this table."""
+        def query(sql: str) -> str:
+            result = self.runner.run(
+                [*self.compose_argv(), "exec", "-T", "db", "psql", "-X", "-U", "ling", "-d", "ling",
+                 "-v", "ON_ERROR_STOP=1", "-tAc", sql], env=self.target_env(),
+            )
+            return result.stdout.strip() if result.returncode == 0 else ""
+
+        warning = "receiver_check_unavailable"
+        exists = query("select to_regclass('public.onebot_recovery_receivers') is not null")
+        if exists == "f":
+            return
+        if exists == "t":
+            # Compare only the current actor's bound instance names. No chat or account data.
+            actor = env.get("LING_ACTOR_ID", "actor_ling").encode().hex()
+            data = query("select coalesce(json_agg(instance_id), '[]'::json) "
+                         "from public.onebot_recovery_receivers where actor_id = "
+                         f"convert_from(decode('{actor}', 'hex'), 'UTF8')")
+            try:
+                names = json.loads(data)
+            except ValueError:
+                names = None
+            if isinstance(names, list) and all(isinstance(n, str) for n in names):
+                enabled = {v.strip() for v in env.get("LING_ONEBOT_RECOVERY_INSTANCES", "").split(",")}
+                if set(names) <= enabled:
+                    return
+                warning = "receiver_paused"
+        if warning not in self.task["warnings"]:
+            self.task["warnings"].append(warning)
+            self.log.emit(WARNING_TEXT[warning])
+
     def check_disk(self) -> None:
         """复用发布脚本的磁盘门禁；更新器容器通常看不到宿主 Docker 根目录。"""
         pub = self.pub
@@ -3465,6 +3556,7 @@ class _UpdaterContextMixin:
         self.record["result"]["api"] = api_state
         self.record["result"]["worker"] = worker_state
         self.assert_same_image(api_state, worker_state)
+        self.check_communication({'api': api_state, 'worker': worker_state}, after=True)
         self.assert_host_port_owned_by(str(api_state["container_id"]))
         self.verify_final_head()
         self.task["maintenance"]["state"] = MAINT_RELEASED
@@ -3917,6 +4009,7 @@ class Updater:
             self.persist()
             self.verify_expected_current(context)
             context.preflight()
+            context.check_communication(context.previous, after=False)
             self.task["previous"]["head"] = context.record["previous"]["alembic_version"]
             self.task["migration"]["current_before"] = self.task["previous"]["head"]
             self.persist()

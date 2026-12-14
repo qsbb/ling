@@ -265,7 +265,10 @@ def container_for(container_id, service, state):
     payload = {
         "Id": container_id,
         "Image": state["container_image_id"][service],
-        "Config": {"Image": state["container_image_ref"][service]},
+        "Config": {"Image": state["container_image_ref"][service],
+                   "Env": json.loads(os.environ.get(
+                       "STUB_NEW_COMM" if state["container_image_ref"][service] == os.environ["STUB_TARGET"]
+                       else "STUB_OLD_COMM", "[]"))},
         "State": {
             "Running": running,
             "Status": "running" if running else "exited",
@@ -717,6 +720,12 @@ if subcommand == "exec":
             log("restore-dump")
             state["alembic_version"] = os.environ.get("STUB_RESTORED_HEAD", os.environ["STUB_HEAD_OLD"])
             save_state(state)
+            sys.exit(0)
+        if any("to_regclass('public.onebot_recovery_receivers')" in item for item in subargs):
+            print("t" if "STUB_BOUND" in os.environ else "f")
+            sys.exit(0)
+        if any("from public.onebot_recovery_receivers" in item for item in subargs):
+            print(os.environ["STUB_BOUND"])
             sys.exit(0)
         print(state["alembic_version"])
         sys.exit(0)
@@ -4649,3 +4658,42 @@ def test_status_file_stays_under_the_api_read_limit(ws: Workspace) -> None:
     assert set(notes["notes"]) == {TARGET_VERSION}
     assert notes["notes"][TARGET_VERSION]["summary"] == "修" * 120
     assert len(notes["notes"][TARGET_VERSION]["items"]) == 8
+
+
+@pytest.mark.parametrize("case", ["unmapped", "worker", "running", "key", "paused", "preserved", "post"])
+def test_communication_survives_upgrade_or_is_explicitly_reported(ws: Workspace, case: str) -> None:
+    name = "LING_ONEBOT_RECOVERY_INSTANCES"
+    config = _config_json(ws.http.port)
+    env = {"STUB_BOUND": '["default"]'}
+    secret = "test-opaque-brave-value"
+    if case not in {"running", "paused"}:
+        with ws.env_file.open("a", encoding="utf-8") as f:
+            f.write(f"\n{name}=default\nLING_BRAVE_SEARCH_API_KEY={secret}\n")
+    if case == "running":
+        env["STUB_OLD_COMM"] = json.dumps([name + "=default"])
+    if case in {"worker", "key", "preserved", "post"}:
+        for service in ("api", "worker"):
+            model = config["services"][service]["environment"]
+            if service != "worker" or case != "worker":
+                model[name] = "default"
+            if case != "key":
+                model["LING_BRAVE_SEARCH_API_KEY"] = secret
+    if case == "preserved":
+        env["STUB_NEW_COMM"] = json.dumps([name + "=default", "LING_BRAVE_SEARCH_API_KEY=" + secret])
+    ws.config_path.write_text(json.dumps(config), encoding="utf-8")
+    write_request(ws)
+    result = run_updater(ws, env=env)
+    task = ws.task()
+    assert secret not in str(task) + result.stdout + result.stderr
+    if case == "paused":
+        assert "receiver_paused" in task["warnings"]
+        assert result.returncode == 0
+    elif case == "preserved":
+        assert result.returncode == 0 and "receiver_paused" not in task["warnings"]
+        assert f"{name}=default" in ws.env_file.read_text()
+    elif case == "post":
+        assert result.returncode != 0 and task["state"] != "succeeded"
+        assert task["migration"]["attempted"]
+    else:
+        assert result.returncode != 0 and not mutating_compose_calls(ws)
+        assert not task["migration"]["attempted"]
