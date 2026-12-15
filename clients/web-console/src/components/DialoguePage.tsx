@@ -87,7 +87,7 @@ const REPLY_FIELDS: (PolicyGroup | PolicyField)[] = [
   {
     key: 'direct_inbound_debug',
     label: '调试模式 · 直入处理',
-    hint: '新消息跳过忙碌、睡眠、连发等待和主动晚回。私聊和群里点名直接进入回复，群聊权限和发言限制照常。',
+    hint: '跳过忙碌、睡眠和连发等待。私聊直接回复，群聊立即判断是否开口，仍遵守群聊设置。',
     kind: 'bool',
   },
 ];
@@ -101,14 +101,14 @@ const GROUP_FIELDS: PolicyField[] = [
   },
   {
     key: 'group_mention_requires_reply',
-    label: '群里被 @ 必须回',
-    hint: '关闭时，她也可以稍后再看或保持沉默。',
+    label: '群里被点名必须回',
+    hint: '被 @、叫到当前名字或收到对自己发言的引用时适用。只 @ 别人时仍由她判断。',
     kind: 'bool',
   },
   {
     key: 'group_turn_budget',
     label: '群聊发言预算',
-    hint: '达到近期发言上限后暂停接话。被点名时不受该上限限制。',
+    hint: '每个群最近 5 分钟内的发言轮数上限。一轮可分多条发送，被点名时可超出上限。',
     step: 1,
     min: 1,
     max: 20,

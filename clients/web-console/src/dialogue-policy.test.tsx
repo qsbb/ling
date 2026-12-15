@@ -60,6 +60,18 @@ describe('dialogue policy & tool status', () => {
     expect(configCalls).toBe(1);
   });
 
+  it('distinguishes direct processing, mandatory group replies and the rolling turn limit', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => json({
+      dialogue: { direct_inbound_debug: false, group_mention_requires_reply: false, group_turn_budget: 3 },
+    })));
+    render(<DialoguePage onBack={() => {}} />);
+    await screen.findByText(/私聊直接回复，群聊立即判断是否开口/);
+    fireEvent.click(screen.getByTestId('dialogue-tab-groups'));
+    await screen.findByText('群里被点名必须回');
+    expect(screen.getByText(/只 @ 别人时仍由她判断/)).toBeTruthy();
+    expect(screen.getByText(/最近 5 分钟内的发言轮数上限/)).toBeTruthy();
+  });
+
   it('loads tool status via api.toolStatus()', async () => {
     const fetchMock = vi.fn(async () =>
       json({
