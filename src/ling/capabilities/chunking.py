@@ -164,6 +164,14 @@ MAX_PARTS_GROUP = DEFAULT_GROUP_REPLY_MAX_PARTS
 # 所以它绝不写进 delivery 回执，只影响调度。
 # 1.2 秒是试运行初值，未经真实会话验证。
 PART_DELAY_SECONDS = 1.2
+# 默认每秒 10 字时，一个 90 字的常规段约需 9 秒。长段或极慢人设也只为
+# 打字等待至多 10 秒，避免同窗口其他消息被一个段阻塞数分钟。平台限速另计。
+MAX_PART_TYPING_SECONDS = 10.0
+
+
+def part_typing_seconds(text: str, chars_per_second: float) -> float:
+    """下一段正文的模拟输入耗时。速度来自本轮已校验的人设快照。"""
+    return min(len(text) / chars_per_second, MAX_PART_TYPING_SECONDS)
 
 
 def _paragraph_units(text: str, *, is_group: bool) -> list[str]:
@@ -436,8 +444,10 @@ __all__ = [
     "DEFAULT_TARGET_CHARS",
     "MAX_PARTS_GROUP",
     "MAX_PARTS_PRIVATE",
+    "MAX_PART_TYPING_SECONDS",
     "MAX_SEGMENT_CHARS",
     "PART_DELAY_SECONDS",
+    "part_typing_seconds",
     "plan_parts",
     "split_semantic",
 ]

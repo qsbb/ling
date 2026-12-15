@@ -3546,7 +3546,7 @@ async def _reply_in_group_window(  # noqa: ANN001
             evidence.status, evidence.reason = "rule_skip", "group_reply_source_unavailable"
         return False, "窗口缺少平台标识（window_ref），无法投递"
 
-    from ling.capabilities.chunking import PART_DELAY_SECONDS, plan_parts
+    from ling.capabilities.chunking import PART_DELAY_SECONDS, part_typing_seconds, plan_parts
     from ling.capabilities.delivery import DeliveryService, group_reply_budget
     from ling.capabilities.expression_choice import parse_speak_choice
     from ling.ports.channel import OutboundMessage
@@ -3608,9 +3608,10 @@ async def _reply_in_group_window(  # noqa: ANN001
     uncertain_voice = False
     sendable = parts[:budget] if is_group and speech is None else parts
     for index, part in enumerate(sendable, 1):
-        if index > 1:
+        if index > 1 and PART_DELAY_SECONDS > 0:
             # 上一段已经拿到回执才走到这里。停顿只是节奏，不是回执。
-            await asyncio.sleep(PART_DELAY_SECONDS)
+            typing_seconds = part_typing_seconds(part, snapshot.persona.typing_chars_per_second)
+            await asyncio.sleep(max(PART_DELAY_SECONDS, typing_seconds))
         # Keep legacy single-account windows usable when either field is missing.
         # Once a different account is known, it must not deliver this reply.
         if window.trusted_instance_key is None and _group_account_matches(window, connector) is False:

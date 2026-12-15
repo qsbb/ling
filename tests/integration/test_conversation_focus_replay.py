@@ -25,7 +25,7 @@ pytestmark = pytest.mark.w0_web
 async def test_private_idle_gap_preserves_the_window_but_starts_from_current_topic(
     logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch, opener: str,
 ) -> None:
-    async def no_delay(self, *, first):
+    async def no_delay(self, *, first, typing_seconds=0):
         return None
 
     monkeypatch.setattr(WindowSendGate, "pace", no_delay)
@@ -71,7 +71,7 @@ async def test_private_idle_gap_preserves_the_window_but_starts_from_current_top
 async def test_recent_history_cuts_at_gap_inside_a_continuing_conversation(
     logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    async def no_delay(self, *, first):
+    async def no_delay(self, *, first, typing_seconds=0):
         return None
 
     monkeypatch.setattr(WindowSendGate, "pace", no_delay)

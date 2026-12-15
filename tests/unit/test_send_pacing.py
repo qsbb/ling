@@ -19,6 +19,7 @@ import asyncio
 import pytest
 
 import ling.kernel.bridge as bridge_module
+from ling.capabilities.chunking import MAX_PART_TYPING_SECONDS, part_typing_seconds
 
 
 class _FakeClock:
@@ -53,7 +54,7 @@ async def test_first_part_is_not_delayed(paced) -> None:  # noqa: ANN001
     _clock, slept = paced
     gate = bridge_module.WindowSendGate()
     async with gate.lock:
-        await gate.pace(first=True)
+        await gate.pace(first=True, typing_seconds=5)
     assert slept == []
 
 
@@ -64,9 +65,21 @@ async def test_later_parts_wait_in_the_jitter_window(paced) -> None:  # noqa: AN
     low, high = bridge_module.PART_INTERVAL_JITTER
     async with gate.lock:
         await gate.pace(first=True)
-        await gate.pace(first=False)
+        await gate.pace(first=False, typing_seconds=0.2)
     assert len(slept) == 1
     assert 1.2 * low <= slept[0] <= 1.2 * high
+
+
+@pytest.mark.asyncio
+async def test_typing_time_overlaps_the_minimum_interval_and_is_bounded(paced) -> None:  # noqa: ANN001
+    _clock, slept = paced
+    gate = bridge_module.WindowSendGate()
+    async with gate.lock:
+        await gate.pace(first=True)
+        for speed in (10, 5, 0.1):
+            await gate.pace(first=False, typing_seconds=part_typing_seconds("字" * 20, speed))
+    assert slept == [2, 4, MAX_PART_TYPING_SECONDS]
+    assert MAX_PART_TYPING_SECONDS == 10
 
 
 @pytest.mark.asyncio
@@ -99,7 +112,7 @@ async def test_disabled_pacing_does_nothing(monkeypatch: pytest.MonkeyPatch) -> 
     gate = bridge_module.WindowSendGate()
     async with gate.lock:
         for index in range(6):
-            await gate.pace(first=index == 0)
+            await gate.pace(first=index == 0, typing_seconds=5)
     assert slept == []
 
 

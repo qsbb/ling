@@ -162,8 +162,8 @@ class WindowSendGate:
         self._tokens = SEND_BUCKET_CAPACITY
         self._stamp = time.monotonic()
 
-    async def pace(self, *, first: bool) -> float:
-        """在**已经持有锁**时调用：等够最小间隔并取走一个令牌。
+    async def pace(self, *, first: bool, typing_seconds: float = 0.0) -> float:
+        """持锁时调用。打字与段间等待同时计时，随后再取一个令牌。
 
         返回实际等待秒数（只用于日志/测试断言）。
         """
@@ -173,7 +173,7 @@ class WindowSendGate:
             return waited
         if not first:
             low, high = PART_INTERVAL_JITTER
-            delay = base * random.uniform(low, high)
+            delay = max(typing_seconds, base * random.uniform(low, high))
             await _sleep(delay)
             waited += delay
         self._refill()
@@ -3468,9 +3468,10 @@ class InboundBridge:
         正常情况下不可达。原先的 `break` 也因此只对**真发不出去**的失败生效
         （渠道不可达/平台拒收），而不是"这一段太长"。
         """
-        from ling.capabilities.chunking import plan_parts
+        from ling.capabilities.chunking import part_typing_seconds, plan_parts
         from ling.capabilities.delivery import DeliveryService, group_reply_budget
         from ling.contracts.v1 import OperationState
+        from ling.domains.persona.service import DEFAULT_TYPING_CHARS_PER_SECOND
         from ling.infra.delivery_ledger import PreSendAuthSnapshot
         from ling.kernel.outbox import prepare_reliable_outbound_plan
         from ling.ports.channel import OutboundMessage
@@ -3616,6 +3617,11 @@ class InboundBridge:
         skipped = 0
         attempted = 0
         uncertain = False
+        typing_speed = (
+            self._runtime_snapshot.persona.typing_chars_per_second
+            if self._runtime_snapshot is not None
+            else DEFAULT_TYPING_CHARS_PER_SECOND
+        )
         sendable = parts[:budget] if is_group and not legacy_group_plan else parts
         for index, part in enumerate(sendable, 1):
             part_expression = {} if is_group and index > 1 else (expression or {})
@@ -3628,7 +3634,10 @@ class InboundBridge:
             }
             async with gate.lock:
                 # 节奏与令牌桶都在锁内：同一窗口的两个轮次不会交错发送。
-                await gate.pace(first=self.direct_inbound_debug or attempted == 0)
+                await gate.pace(
+                    first=self.direct_inbound_debug or attempted == 0,
+                    typing_seconds=part_typing_seconds(part, typing_speed),
+                )
                 if not await delivery_allowed("\n".join(parts[:sent]) if self._ticket else ""):
                     break
                 outcome = await service.deliver(

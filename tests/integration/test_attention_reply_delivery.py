@@ -26,9 +26,10 @@ if result.decision == "replied":
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import UTC, datetime
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from sqlalchemy import select
@@ -185,6 +186,7 @@ async def _set_window_persona(
     marker: str,
     *,
     extra_overrides: dict[str, object] | None = None,
+    typing_chars_per_second: float = 10,
 ) -> None:
     async with session_scope() as session:
         session.add(
@@ -198,6 +200,7 @@ async def _set_window_persona(
                 boundaries=[],
                 scenario_prompts={},
                 published=True,
+                typing_chars_per_second=typing_chars_per_second,
             )
         )
         session.add(
@@ -264,6 +267,30 @@ async def test_replied_decision_really_delivers(
             )
         ).scalar_one()
         assert log.decision == "replied", log.decision
+
+
+async def test_group_poll_paces_after_receipt_with_the_window_persona(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ling import worker
+    from ling.capabilities.chunking import PART_DELAY_SECONDS
+
+    parts = ["好。", "就在图书馆旁见。", "嗯。"]
+    _, connector = _install(monkeypatch, reply="\n".join(parts))
+    window_id = await _group_window(logged_in)
+    await _seed_unseen(window_id, ["明天在哪里碰面"])
+    await _set_window_persona(window_id, "persona_group_slow", "群聊角色", typing_chars_per_second=2)
+    waits: list[tuple[int, float]] = []
+
+    async def observe_delay(seconds: float) -> None:
+        waits.append((len(connector.sent), seconds))
+
+    # 只替换 worker 的段间等待，模型和应用内其他任务仍用真实事件循环。
+    monkeypatch.setattr(worker, "asyncio", Mock(wraps=asyncio, sleep=observe_delay))
+    await worker.handle_attention_tick({})
+
+    assert [message.text for message in connector.sent] == parts
+    assert waits == [(1, len(parts[1]) / 2), (2, PART_DELAY_SECONDS)]
 
 
 async def test_each_group_window_uses_its_persona_for_decision_and_reply(

@@ -57,7 +57,7 @@ async def test_followup_during_private_reply(
         yield ModelChunk(delta=answer), StreamOutcome()
         yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome(text=answer, finish_reason="stop")
 
-    async def pace(self, *, first: bool) -> float:
+    async def pace(self, *, first: bool, typing_seconds: float = 0) -> float:
         if not first and after_receipt:
             waiting.set()
             await asyncio.wait_for(proceed.wait(), 20)

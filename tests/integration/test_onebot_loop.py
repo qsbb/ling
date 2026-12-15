@@ -1576,7 +1576,7 @@ async def test_group_reply_limit_is_saved_applied_per_group_and_can_be_reset(
 ) -> None:
     from ling.kernel.bridge import WindowSendGate
 
-    async def no_delay(self, *, first):
+    async def no_delay(self, *, first, typing_seconds=0):
         pass
 
     monkeypatch.setattr(WindowSendGate, "pace", no_delay)
@@ -1667,10 +1667,7 @@ async def test_delay_sits_between_real_receipts(
 ) -> None:
     """段间停顿发生在**上一段拿到回执之后**，且它只是节奏、不是回执。
 
-    2026-11-08 起段间隔是"基础 1.2 秒 × 抖动"，不再是固定 1.2：
-    固定节奏容易被识别成机器人（AstrBot 用 1.5–3.5 秒随机、MaiBot 用打字
-    时长）。所以这里断言的是**顺序**（发送 → 停顿 → 发送）与**区间**，
-    不是某个固定数字。
+    高速人设的输入时间短于段间最低间隔，仍应保留基础间隔与抖动。
     """
     import ling.capabilities.chunking as chunking
     import ling.kernel.bridge as bridge_module
@@ -1685,6 +1682,8 @@ async def test_delay_sits_between_real_receipts(
 
     monkeypatch.setattr(bridge_module, "_sleep", fake_paced_sleep)
     monkeypatch.setattr(chunking, "PART_DELAY_SECONDS", 1.2)
+    saved = await logged_in.client.put("/v1/persona", json={"typing_chars_per_second": 100})
+    assert saved.status_code == 200, saved.text
     # 令牌桶是**进程内、按窗口**的：前面的用例可能刚把这个窗口的桶打空，
     # 那样"第 1 段之前"就会先等补令牌。这里要测的是"段间停顿"，先清空。
     bridge_module.reset_send_gates()
@@ -1730,6 +1729,53 @@ async def test_delay_sits_between_real_receipts(
         f"段间停顿次数不对（应有至少 {body['parts_total'] - 1} 次落在 "
         f"[{low * 1.2:.2f}, {high * 1.2:.2f}] 秒）：{timeline}"
     )
+
+
+@pytest.mark.parametrize(
+    ("speed", "group", "debug"),
+    [(None, False, False), (2.5, False, False), (2.5, True, False), (2.5, False, True)],
+)
+async def test_next_part_uses_typing_speed_frozen_before_generation(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch, speed: float | None, group: bool, debug: bool,
+) -> None:
+    import ling.kernel.bridge as bridge_module
+
+    client = logged_in.client
+    if speed is not None:
+        saved = await client.put("/v1/persona", json={"typing_chars_per_second": speed})
+        assert saved.status_code == 200, saved.text
+    if debug:
+        draft = await client.put("/v1/settings/draft", json={"dialogue": {"direct_inbound_debug": True}})
+        published = await client.post("/v1/settings/publish", json={"revision": draft.json()["revision"]})
+        assert published.status_code == 200, published.text
+
+    fake = FakeOneBot()
+    _install(logged_in, fake)
+    await _bind(logged_in)
+    parts = ["好。", "明天上午我们还是在学校图书馆门口碰面吧。", "路上如果下雨的话，记得带一把伞。"]
+    waits: list[tuple[int, float]] = []
+
+    async def observe_delay(seconds: float) -> None:
+        waits.append((len(fake.sent), seconds))
+
+    class ChangeDuringGeneration(_LongReplyRouter):
+        async def stream(self, *args, **kwargs):
+            async for item in super().stream(*args, **kwargs):
+                if self.generation_calls and item[0].done:
+                    await client.put("/v1/persona", json={"typing_chars_per_second": 100})
+                yield item
+
+    monkeypatch.setattr(bridge_module, "_SEND_GATES", {})
+    monkeypatch.setattr(bridge_module, "_sleep", observe_delay)
+    router = ChangeDuringGeneration(logged_in.app.state.router, long_text="\n".join(parts))
+    monkeypatch.setattr(logged_in.app.state, "router", router)
+    event = _group_event("[CQ:at,qq=10001] 明天在哪碰面") if group else _event_body(message="明天在哪碰面")
+    body = (await _post(logged_in, event)).json()
+    assert body["parts_sent"] == body["parts_total"] == len(parts), body
+    assert (await client.get("/v1/persona")).json()["typing_chars_per_second"] == 100
+    cps = 10 if speed is None else speed
+    expected = [(index, len(part) / cps) for index, part in enumerate(parts[1:], 1)]
+    assert waits == ([] if debug else expected)
 
 
 async def test_group_attention_can_be_turned_off(logged_in: TestEnv) -> None:

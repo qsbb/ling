@@ -79,7 +79,7 @@ async def test_publish_mute_between_decision_and_sends(
     router = _LongReplyRouter(logged_in.app.state.router, long_text="我听到了。\n\n等我一下。")
     monkeypatch.setattr(logged_in.app.state, "router", router)
 
-    async def pace(self, *, first: bool) -> float:
+    async def pace(self, *, first: bool, typing_seconds: float = 0) -> float:
         if len(peer.sent) == after_parts:
             await publish_group_reply_delivery(logged_in, enabled=False)
         return 0
@@ -167,7 +167,7 @@ async def test_permission_for_group_mention_is_checked_after_pacing(logged_in, m
     monkeypatch.setattr(logged_in.app.state, "router", router)
     paced = []
 
-    async def pace(self, *, first):
+    async def pace(self, *, first, typing_seconds=0):
         if revoke and not paced:
             changed = await _put(logged_in, "access", {"set": {"LING_ACCESS_GROUPS": ["100200300"]}},
                                  headers={"If-Match": "1"})
