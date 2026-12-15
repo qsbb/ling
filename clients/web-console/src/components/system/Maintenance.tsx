@@ -4,7 +4,8 @@ import { imageUpdateStageLabel, imageUpdateTaskStateText, imageUpdateVerificatio
 import { describeJob, describeStage } from '../../about/source';
 import { navigate } from '../../route';
 import { system, type Check, type Preview, type Task } from './client';
-import { dateText, failure, Filters, Header, Link, Notice, shortId, Split, tasksPath, useRead } from './common';
+import { RecentIncidents } from './Diagnostics';
+import { dateText, incidentsPath, failure, Filters, Header, Link, Notice, shortId, Split, tasksPath, useRead } from './common';
 
 const severity = { critical: '需处理', warning: '需关注', unknown: '待确认', ok: '正常' };
 const priority = { critical: 0, warning: 1, unknown: 2, ok: 3 };
@@ -151,8 +152,11 @@ export function Overview({ issue }: { issue: string }) {
   const selected = picked ? checks.find((item) => item.id === picked) : issues[0];
   return <>
     <Header title="待处理" source={mode === 'open' ? source : undefined}>
+      <Link to={incidentsPath}>异常汇总</Link>
       <Link to="/settings/maintenance">系统检查</Link><Link to={tasksPath}>维护任务</Link>
     </Header>
+    {mode === 'open' && !picked && !source.error && source.value?.diagnostics &&
+      <RecentIncidents key={source.time} />}
     <Filters label="问题状态" choices={{ open: '未解决', closed: '已解决' }} value={mode} set={setMode} />
     {mode === 'closed' ? <TaskList id="" resolved /> : <>
       <Notice {...source} />

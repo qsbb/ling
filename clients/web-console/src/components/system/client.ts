@@ -7,7 +7,11 @@ export interface RecordedCall {
   id: string; created_at: string; reference: string; attempt: number | null;
   purpose: string; profile: string; revision: number; endpoint: string | null;
   source: string | null; resolution: string; follows: string | null; primary: RecordedModel | null;
-  attempts: (RecordedModel & { called: boolean; fallback: boolean; result: string })[];
+  call_id?: string;
+  attempts: (RecordedModel & {
+    called: boolean; fallback: boolean; result: string;
+    http_status?: number; duration_ms?: number; output_chars?: number; retryable?: boolean;
+  })[];
   policy: string | null; result: string; delivery: string | null;
 }
 export interface Timing {
@@ -61,6 +65,23 @@ export interface Preview {
   expires_at: string;
 }
 
+export type DiagnosticView = 'events' | 'incidents' | 'calls' | 'tasks';
+export interface Diagnostic {
+  cursor: number; timestamp: string; process: string; level: string;
+  message: string; advice: string; domain: string; action: string; outcome: string;
+  event_id?: string; connection_id?: string; operation_id: string; stage?: string; code?: string; instance_id?: string; service_instance_id?: string;
+  task?: string; turn_id?: string; entry_id?: string; call_id?: string; run_id?: string;
+  trace_id?: string; attempt_id?: string; request_id?: string;
+  model_id?: string; provider_id?: string; profile?: string; next_retry_at?: string;
+  group?: string; first_at?: string; occurrences?: number; affected?: number;
+  duration_ms?: number; timeout_ms?: number; http_status?: number; output_chars?: number;
+  attempt?: number; revision?: number; parts_sent?: number; parts_total?: number; count?: number;
+  called?: boolean; executed?: boolean; retryable?: boolean; fallback?: boolean; is_group?: boolean;
+}
+export interface DiagnosticPage {
+  items: Diagnostic[]; before: number | null; gap: boolean; oldest: string | null; latest: string | null;
+}
+
 export type Event = LogEntry & { cursor: number; process: string };
 export interface EventBatch { items: Event[]; cursor: number; gap: boolean; has_more: boolean }
 
@@ -88,7 +109,11 @@ export const system = {
     read<{ items: Timing[] }>('logs/performance', signal, { limit: '200', turn_id }),
   events: (signal: AbortSignal, filters: Record<string, string>, after?: number) =>
     read<EventBatch>('logs/events', signal, { ...filters, limit: '100', after: after == null ? '' : String(after) }),
-  overview: (signal: AbortSignal) => read<{ checks: Check[] }>('maintenance/overview', signal),
+  diagnostics: (signal: AbortSignal, params: Record<string, string>) =>
+    read<DiagnosticPage>('logs/diagnostics', signal, params),
+  exportDiagnostics: (signal: AbortSignal, params: Record<string, string>) =>
+    read<DiagnosticPage>('logs/diagnostics/export', signal, params),
+  overview: (signal: AbortSignal) => read<{ checks: Check[]; diagnostics?: boolean }>('maintenance/overview', signal),
   tasks: (signal: AbortSignal) => read<{ items: Task[] }>('maintenance/tasks', signal),
   preview: (action: string, target: string) => write<Preview>('preview', { action, target }),
   run: (token: string) => write<Task>('tasks', { token }),

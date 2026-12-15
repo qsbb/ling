@@ -164,3 +164,34 @@ button.sys-row:hover { background: var(--paper-hover); }
   .sys-row { padding: 12px 9px; }
   .sys-chart button { flex-basis: 12px; }
 }
+
+/* Shared by historical events, provider calls, background work and incident groups. */
+.sys-controls.diag-query { align-items: stretch; flex-direction: column; gap: 10px; }
+.diag-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.diag-filters input { flex: 1 1 180px; }
+.diag-filters .ghost-button { font-size: 13px; }
+.diag-time .sys-link { background: none; padding: 0; border: 0; }
+.diag-time { gap: 8px 14px; }
+.diag-time label { display: flex; gap: 8px; align-items: center; font-size: 13px; color: var(--ink-soft); }
+.sys-controls .diag-time input { width: auto; padding: 6px 9px; }
+.diag-advanced:not([hidden]) {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(165px, 100%), 1fr));
+  gap: 8px;
+}
+.sys-controls .diag-advanced input { width: 100%; }
+.diag-technical summary { color: var(--ink-soft); cursor: pointer; font-size: 13px; }
+.diag-technical[open] summary { margin-bottom: 10px; }
+.diag-row strong { font-weight: 600; }
+.diag-row small { text-align: left; }
+.diag-row span > small { text-align: right; }
+
+@container system (max-width: 620px) {
+  .system-workspace:has(.diag-query):has(.sys-split[data-focus=true]) .diag-query { display: none; }
+  .diag-filters { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .diag-filters input { grid-column: 1 / -1; }
+  .diag-filters select { padding-inline: 5px; }
+  .diag-time label { flex: 1 1 100%; }
+  .sys-controls .diag-time input { flex: 1; min-width: 0; }
+  .diag-advanced:not([hidden]) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

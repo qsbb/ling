@@ -2363,6 +2363,8 @@ export type LogLevel = 'debug' | 'info' | 'warning' | 'error';
 
 /** `GET /v1/logs` 的一条。 */
 export interface LogEntry {
+  operation_id?: string;
+  entry_id?: string;
   /** ISO8601 UTC（带 `+00:00` 偏移），可直接 `new Date()`。 */
   timestamp: string;
   level: string;

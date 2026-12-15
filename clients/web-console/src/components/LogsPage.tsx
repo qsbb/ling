@@ -316,6 +316,7 @@ export interface LogsListProps {
   showMillis?: boolean;
   kind?: LogKindFilter;
   onFilterTrace?: (traceId: string) => void;
+  onOpenOperation?: (id: string) => void;
   onOpenInbound?: (entryId: string) => void;
 }
 
@@ -326,6 +327,7 @@ export function LogsList({
   showMillis = true,
   kind,
   onFilterTrace,
+  onOpenOperation,
   onOpenInbound,
 }: LogsListProps) {
   const [copyResult, setCopyResult] = useState<{ key: string; ok: boolean } | null>(null);
@@ -359,7 +361,7 @@ export function LogsList({
         const rowKey = 'cursor' in entry && typeof entry.cursor === 'number' ? `cursor:${entry.cursor}` : `${identity}:${occurrence}`;
         const attrs = entry.attributes;
         const inbound = entry.event_name === 'inbound_received' ? attrs?.attributes as Record<string, unknown> | undefined : undefined;
-        const inboundId = inbound?.inbound_diagnostic_id;
+        const inboundId = entry.entry_id ?? inbound?.inbound_diagnostic_id;
         const light = rowLightInteractions(entry, lightByTurn);
         const lightText = light.length > 0 ? formatLightInteractions(light) : null;
         const blankMessage = !parts.message.trim();
@@ -422,6 +424,10 @@ export function LogsList({
                       按此 trace 筛选
                     </button>
                   ) : null}
+                  {entry.operation_id && onOpenOperation && (
+                    <button type="button" className="button button--small"
+                      onClick={() => onOpenOperation(entry.operation_id!)}>查看本次操作</button>
+                  )}
                   {onOpenInbound && typeof inboundId === 'string' && /^in_[a-f0-9]{40}$/.test(inboundId) ? (
                     <button
                       type="button"

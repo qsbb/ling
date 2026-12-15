@@ -4,7 +4,7 @@ import { statuses, TraceRow } from '../InboundMessageStatus';
 import { connectionReason, groupStage } from '../GroupIntakePanel';
 import { callsPath } from './ModelCalls';
 import { system, type Trace } from './client';
-import { channelText, eventsPath, Filters, Header, Link, messagesPath, Notice, performancePath, shortId, Split, useRead } from './common';
+import { channelText, eventsPath, Filters, Header, historyPath, Link, messagesPath, Notice, performancePath, shortId, Split, useRead } from './common';
 
 const modes = {
   all: '全部', missed: '没回复', slow: '回复慢', next: '第二条才回', uncertain: '发送不确定', tools: '工具异常',
@@ -99,10 +99,13 @@ function MessageDetail({ entry, limit, siblings, path }: { entry: Trace; limit: 
   const batch = turn ? siblings.filter((other) => other.id !== entry.id && other.current.turn_id === turn) : [];
   return <>
     <h2>{current.reason_label || statuses[current.status]}</h2>
-    <p>{advice[current.status]}</p>
+    <p>{current.reason === 'group_observe_only' ? '本条群消息仅允许观察，不进入待回复队列。' : advice[current.status]}</p>
     {ms !== null && <p>已记录阶段跨度 <strong>{ms.toLocaleString()} ms</strong></p>}
     <ol className="logs__trace-list"><TraceRow key={entry.id} entry={entry} expanded /></ol>
-    <Link to={callsPath + '&entry=' + encodeURIComponent(entry.id)}>查看本条模型调用 →</Link>
+    <div className="sys-actions">
+      <Link to={callsPath + '&entry=' + encodeURIComponent(entry.id)}>查看本条模型调用 →</Link>
+      <Link to={historyPath + '&entry_id=' + encodeURIComponent(entry.id)}>本条事件 →</Link>
+    </div>
     {entry.tools && <ToolDetail tools={entry.tools} />}
     {history.length >= limit && <small>仅保留最近 {limit} 个先前阶段。</small>}
     {!current.settings?.length && !history.some((phase) => phase.settings?.length) && <small>生效设置 · 当时未记录</small>}
@@ -175,7 +178,7 @@ export function Messages({ entry, messageId = '', onebot = '' }: { entry: string
       {visible.map((item) => <button key={item.id} className="sys-row" aria-pressed={selected === item}
         onClick={() => pick(item.id)}>
         <span><strong>{sourceName(item)}</strong><time>{formatLogTime(item.current.at)}</time></span>
-        <span><span>{statuses[item.current.status]}</span><code>{shortId(item.id)}</code></span>
+        <span><span>{item.current.reason === 'group_observe_only' ? '仅观察' : statuses[item.current.status]}</span><code>{shortId(item.id)}</code></span>
       </button>)}
       {!visible.length && <p>{items.length ? '没有匹配的记录。' : focused ? '在当前范围内没有找到这条记录。' : onebot ? '这条连接还没有可核实的普通对话记录。' : '没有找到入站记录，请核对接入状态与采集范围。'}
         {!items.length && !focused && !onebot && <Link to="/settings/connectors">查看渠道与设备 →</Link>}</p>}

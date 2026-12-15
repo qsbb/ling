@@ -183,7 +183,10 @@ export function ModelDistribution({ config, owner, onBack, onConfig, usage, prof
       </button>
       {backup && <small>备用 · {describe(backup)}</small>}
       {problem && <div className="lx-warn">{problem}
-        {owner && problem === '最近请求失败' && <button className="lx-link" onClick={() => navigate('/logs?view=events')}>查看记录</button>}
+        {owner && problem === '最近请求失败' && row?.effective && <button className="lx-link" onClick={() =>
+          navigate('/logs?view=calls&' + new URLSearchParams({
+            model_id: row.effective!.model_id, provider_id: row.effective!.provider_id,
+          }))}>查看记录</button>}
       </div>}
       {isMedia(key) && !row?.effective && <small>未单独描述时，原件可能交给本次对话模型。</small>}
       {key === speech && <div className="lx-between lx-wrap lx-coverage">
@@ -316,6 +319,7 @@ export function ModelDistribution({ config, owner, onBack, onConfig, usage, prof
                   {roleName(p.profile)}<small>{p.calls} 次 · {p.estimated && '约 '}{format(p.tokens)} tokens</small>
                 </div>)}
                 {!Object.keys(usage).length && !profileUsage?.length && <p className="lx-empty">暂无用量记录</p>}
+                {owner && <button className="lx-link" onClick={() => navigate('/logs?view=calls')}>查看调用记录 ↗</button>}
                 {owner && <button className="lx-link" onClick={() => navigate('/logs?view=performance')}>查看回复性能 ↗</button>}
               </> : <>
                 {chain.roles.filter(known).map(roleBlock)}

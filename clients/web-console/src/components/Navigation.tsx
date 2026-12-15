@@ -39,7 +39,7 @@ export type NavSectionId =
   | 'dashboard' | 'agentChat' | 'chat' | 'memory' | 'persona' | 'relationships'
   | 'world' | 'live' | 'desktop' | 'logs' | 'backup' | 'about' | 'model'
   | 'extensions' | 'plugins' | 'settings' | 'messages' | 'performance'
-  | 'events' | 'maintenance' | 'tasks' | 'tools' | 'access' | 'dialogue';
+  | 'events' | 'calls' | 'jobs' | 'maintenance' | 'tasks' | 'tools' | 'access' | 'dialogue';
 
 type NavGroupId = 'inbox' | 'interaction' | 'character' | 'reach' | 'diagnostics' | 'maintenance' | 'settings';
 
@@ -66,6 +66,8 @@ export const NAV_REGISTRY: readonly NavItemSpec[] = [
   { id: 'messages', testid: 'nav-messages', label: '消息排查', path: '/logs?view=messages', group: 'diagnostics', access: 'operator' },
   { id: 'performance', testid: 'nav-performance', label: '回复性能', path: '/logs?view=performance', group: 'diagnostics', access: 'operator' },
   { id: 'events', testid: 'nav-events', label: '事件日志', path: '/logs?view=events', group: 'diagnostics', access: 'operator' },
+  { id: 'calls', testid: 'nav-calls', label: '调用记录', path: '/logs?view=calls', group: 'diagnostics', access: 'operator' },
+  { id: 'jobs', testid: 'nav-jobs', label: '后台任务', path: '/logs?view=jobs', group: 'diagnostics', access: 'operator' },
   { id: 'maintenance', testid: 'nav-checks', label: '系统检查', path: '/settings/maintenance', group: 'maintenance', access: 'owner' },
   { id: 'tasks', testid: 'nav-tasks', label: '维护任务', path: '/settings/maintenance?view=tasks', group: 'maintenance', access: 'owner' },
   { id: 'backup', testid: 'nav-backup', label: '备份与恢复', path: '/settings/backup-restore', group: 'maintenance', access: 'owner' },
@@ -104,6 +106,8 @@ const ICONS: Record<NavSectionId, ReactElement> = {
   messages: <ChatIcon />,
   performance: <LogsIcon />,
   events: <NavListIcon />,
+  calls: <SendIcon size={17} />,
+  jobs: <RefreshIcon size={17} />,
   maintenance: <CheckIcon />,
   tasks: <LifeIcon />,
   tools: <ExtensionsIcon />,
@@ -121,7 +125,7 @@ export function activeNavId(route: Route, admin = false, href = ''): NavSectionI
   const view = params.get('view');
   switch (route.name) {
     case 'logs':
-      if (view === 'messages' || view === 'performance' || view === 'events') return view;
+      if (view === 'messages' || view === 'performance' || view === 'events' || view === 'calls' || view === 'jobs') return view;
       if (view === 'legacy') return 'events';
       return params.has('entry') ? 'messages' : 'logs';
     case 'maintenance':

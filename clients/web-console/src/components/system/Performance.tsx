@@ -2,7 +2,7 @@ import { useCallback, useState } from 'react';
 import { formatLogTime } from '../../logs/model';
 import { callsPath } from './ModelCalls';
 import { system, type Timing } from './client';
-import { channelText, dateText, eventsPath, Filters, Header, Link, Notice, performancePath, shortId, Split, useRead } from './common';
+import { channelText, dateText, eventsPath, Filters, Header, Link, requestsPath, Notice, performancePath, shortId, Split, useRead } from './common';
 
 const channels = { all: '全部渠道', qq: 'QQ', web: 'Web 对话' };
 const measures = { first_delivery_ms: '首次投递', total_ms: '整轮耗时', ttft_ms: '模型首正文' };
@@ -58,6 +58,7 @@ function Breakdown({ sample }: { sample: Timing }) {
     </dl>
     <Link to={callsPath + '&reference=' + encodeURIComponent(sample.turn_id) +
       (sample.attempt == null ? '' : '&attempt=' + sample.attempt)}>查看本次模型调用 →</Link>
+    <Link to={requestsPath + '&turn_id=' + encodeURIComponent(sample.turn_id)}>本轮调用记录 →</Link>
     <Link to={eventsPath + '&turn_id=' + encodeURIComponent(sample.turn_id)}>关联日志 →</Link>
   </>;
 }

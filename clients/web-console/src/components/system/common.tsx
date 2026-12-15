@@ -6,6 +6,10 @@ export const tasksPath = '/settings/maintenance?view=tasks';
 export const messagesPath = '/logs?view=messages';
 export const performancePath = '/logs?view=performance';
 export const eventsPath = '/logs?view=events';
+export const historyPath = eventsPath + '&mode=history';
+export const incidentsPath = eventsPath + '&mode=incidents';
+export const requestsPath = '/logs?view=calls';
+export const jobsPath = '/logs?view=jobs';
 
 export function Link({ to, children }: { to: string; children: ReactNode }) {
   return <a className="sys-link" href={to} onClick={(e) => {

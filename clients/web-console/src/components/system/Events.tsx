@@ -7,7 +7,7 @@ import {
   type LogKindFilter, type LogLevelFilter, type LogSettings,
 } from '../LogsPage';
 import { system, type Event } from './client';
-import { dateText, denied, Header, Link, messagesPath, Notice } from './common';
+import { dateText, denied, Header, historyPath, incidentsPath, Link, messagesPath, Notice } from './common';
 
 const MAX_ROWS = 500;
 const fields = { trace_id: '追踪编号', turn_id: '轮次编号', session_id: '会话编号' };
@@ -116,6 +116,7 @@ function EventStream({ filters, paused, revision, settings, trace }: {
       <LogsList items={stream.shown} level={(query.level || 'all') as LogLevelFilter}
         kind={(query.kind || 'all') as LogKindFilter} showLogger={settings.showLogger}
         showMillis={settings.showMillis} onFilterTrace={trace}
+        onOpenOperation={(id) => navigate(historyPath + '&operation_id=' + encodeURIComponent(id))}
         onOpenInbound={(id) => navigate(messagesPath + '&entry=' + encodeURIComponent(id))} />
     </div>}
   </>;
@@ -148,6 +149,8 @@ export function Events({ params }: { params: URLSearchParams }) {
 
   return <>
     <Header title="事件日志">
+      <Link to={historyPath + (id.trim() && field !== 'session_id' ? '&' + field + '=' + encodeURIComponent(id.trim()) : '')}>历史查询</Link>
+      <Link to={incidentsPath}>异常汇总</Link>
       <Link to="/logs?view=legacy">本进程日志</Link>
       <LogsSettings open={settingsOpen} settings={settings} onOpenChange={open}
         onToggle={(key) => configure(toggleLogSetting(settings, key))}

@@ -1,7 +1,7 @@
 import { useCallback, useState } from 'react';
 import { formatLogTime } from '../../logs/model';
 import { system, type RecordedCall } from './client';
-import { dateText, Filters, Header, Link, messagesPath, Notice, shortId, Split, useRead } from './common';
+import { dateText, Filters, Header, historyPath, Link, messagesPath, Notice, shortId, Split, useRead } from './common';
 
 export const callsPath = messagesPath + '&models=1';
 const purposes: Record<string, string> = {
@@ -52,7 +52,7 @@ function CallDetail({ call }: { call: RecordedCall }) {
       <dt>发言入口</dt><dd>{call.endpoint || '未记录'}</dd>
       <dt>分配来源</dt><dd>{allocation ?? '未知'} · 修订 {call.revision}</dd>
       <dt>首选</dt><dd>{describe(call.primary)}</dd>
-      <dt>实际请求</dt><dd><strong>{model ? describe(model) : '未发起'}</strong></dd>
+      <dt>最后调用</dt><dd><strong>{model ? describe(model) : '未发起'}</strong></dd>
       <dt>投递或播放</dt><dd>{delivery[call.delivery ?? ''] ?? '未知'}</dd>
     </dl>
     {backup && reason && <p className="sys-alert">首选{results[reason.result] ?? '结果未知'}，尝试备用模型。</p>}
@@ -60,12 +60,17 @@ function CallDetail({ call }: { call: RecordedCall }) {
       <h3>调用顺序</h3>
       {call.attempts.map((item, i) => <div className="sys-row" key={i}>
         <span><strong>{item.fallback ? '备用' : '首选'} · {item.model_id}</strong><small>{item.provider_id}</small></span>
-        <span>{item.called ? '已请求' : '未请求'} · {results[item.result] ?? '未知'}</span>
+        <span>{item.called ? '已进入适配器' : '未请求'} · {results[item.result] ?? '未知'}</span>
+        <small>{[
+          item.http_status != null && 'HTTP ' + item.http_status, item.duration_ms != null && item.duration_ms + ' ms',
+          item.output_chars != null && item.output_chars + ' 字', item.retryable != null && (item.retryable ? '可重试' : '不可重试'),
+        ].filter(Boolean).join(' · ')}</small>
       </div>)}
       {call.policy && <small>{policies[call.policy] ?? '回退策略未知'}</small>}
     </section>
     <div className="sys-actions sys-divider"><code>{call.reference}</code>
       {call.attempt != null && <small>第 {call.attempt} 次</small>}
+      {call.call_id && <Link to={historyPath + '&call_id=' + encodeURIComponent(call.call_id)}>本次调用事件 →</Link>}
       <Link to={callsPath + '&reference=' + encodeURIComponent(call.reference)}>查看同一记录 →</Link>
     </div>
   </>;
@@ -85,7 +90,8 @@ export function ModelCalls({ params }: { params: URLSearchParams }) {
   }), [entry, reference, message, attempt]);
   const source = useRead(read);
   const matches = (source.value?.items ?? []).filter(call =>
-    (mode === 'all' || (mode === 'backup' ? call.attempts.some(item => item.fallback) : call.result !== 'returned')) &&
+    (mode === 'all' || (mode === 'backup' ? call.attempts.some(item => item.fallback) :
+      call.result !== 'returned' || call.attempts.some(item => item.result !== 'returned'))) &&
     [name(call), call.reference, call.profile, call.endpoint, ...call.attempts.map(describe)]
       .some(value => value?.toLowerCase().includes(query.trim().toLowerCase())));
   const active = matches.find(call => call.id === picked) ?? matches[0];

@@ -114,7 +114,7 @@ export function mainPage(props: MainPageProps): ReactElement {
       const search = typeof window === 'undefined' ? '' : window.location.search;
       const active = activeNavId(route, !owner, search);
       if (route.name === 'logs' && new URLSearchParams(search).get('view') === 'legacy') return <LogsPage />;
-      const view = active === 'tasks' || active === 'events' || active === 'messages' || active === 'performance'
+      const view = active === 'tasks' || active === 'events' || active === 'calls' || active === 'jobs' || active === 'messages' || active === 'performance'
         ? active : active === 'maintenance' ? 'checks' : 'overview';
       return <SystemWorkspace key={user.id + ':' + user.role + ':' + view} user={user} view={view} />;
     }
