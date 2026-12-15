@@ -26,7 +26,7 @@ import {
   MessageBanner,
   MsSwitch,
   kindLabel,
-  knownCapabilities,
+  catalogCapabilities,
   missingProfile,
   providerGlyph,
   roleBadgeState,
@@ -61,20 +61,6 @@ const PROVIDER_FILTERS = [
   { label: '记忆', capabilities: ['embed', 'rerank'] },
   { label: '语音', capabilities: ['asr', 'tts'] },
 ] as const;
-
-// 草稿可能还没有服务端能力，用协议给列表分类。职责绑定仍使用服务端能力。
-function catalogCapabilities(provider: ProviderDraftInput): string[] {
-  const known = knownCapabilities(provider);
-  if (known) return known;
-  if (provider.kind.endsWith('_embedding')) return ['embed'];
-  if (provider.kind.endsWith('_rerank')) return ['rerank'];
-  if (provider.kind.endsWith('_asr')) return ['asr'];
-  if (provider.kind.endsWith('_tts')) return ['tts'];
-  if (['openai_compatible', 'chat_responses', 'anthropic', 'local', 'fake'].includes(provider.kind)) {
-    return ['chat'];
-  }
-  return [];
-}
 
 function blockingErrors(issues: ValidationIssue[]): ValidationIssue[] {
   return issues.filter((issue) => (issue.severity ?? 'error') === 'error');

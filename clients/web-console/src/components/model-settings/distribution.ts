@@ -104,28 +104,59 @@ export function modelOptions(config: Config, role: string, providers: ProviderDr
   return { items, refs };
 }
 
+export interface ProviderUse {
+  model: string;
+  label: string;
+  target: string;
+  status: string;
+  channels?: string[];
+}
+
+export function providerUses(cfg: Config, id: string) {
+  const uses: ProviderUse[] = [];
+  function add(ref: ModelRef | null | undefined, label: string, target: string, status: string, channels?: string[]) {
+    if (ref?.model_id && ref.provider_id === id) uses.push({ model: ref.model_id, label, target, status, channels });
+  }
+  const routing = cfg.model_routing;
+  add(routing.default_model, '默认模型', 'default', '默认');
+  for (const row of cfg.profile_resolutions) {
+    const key = row.profile;
+    const label = roleName(key);
+    const primary = own(cfg, key);
+    const backup = configuredFallback(cfg.profiles, key, row);
+    const channels = key === speech ? cfg.speech_endpoints.filter(e => e.source === 'speech').map(e => e.label) : undefined;
+    const current = modelKey(row.effective);
+    add(primary, label, key, current === modelKey(primary) ? '首选 · 生效' : '首选 · 未生效', channels);
+    if (current !== modelKey(primary) && current !== modelKey(backup)) {
+      add(row.effective, label, key, source(cfg, key) + ' · 生效', channels);
+    }
+    const via = row.follows && modelKey(backup) !== modelKey(backupOf(primary)) ? '跟随' + roleName(row.follows) : '备用';
+    add(backup, label + '备用', key, via + (current === modelKey(backup) ? ' · 生效' : ''));
+  }
+  // Even an unused legacy slot remains a binding for the server's removal check.
+  for (const slot of cfg.slots) {
+    if (slot.configured && !uses.some(u => u.model === slot.model_id && slot.roles.includes(u.target)))
+      add(slot, slot.label + ' · 原设置', slot.roles[0] ?? 'default', '原有绑定');
+  }
+  const scoped = (value: SpeechChoice | undefined, name: string, target: string, channels: string[]) => {
+    if (!value) return;
+    add(value, name, target, routing.paused ? '已暂停' : '首选', channels);
+    add(backupOf(value), name + '备用', target, '备用', channels);
+  };
+  for (const key of sceneKeys) scoped(routing.scenes[key], scenes[key], key,
+    cfg.speech_endpoints.filter(e => e.scene === key && e.source === 'scene').map(e => e.label));
+  routing.groups.forEach((g, i) => scoped(g, groupLabel(cfg, g.endpoints), 'group-' + i,
+    g.endpoints.map(k => cfg.speech_endpoints.find(e => e.key === k)?.label ?? '已移除')));
+  return uses;
+}
+
 export function connectionUses(cfg: Config, id: string) {
   const uses = new Map<string, Set<string>>();
-  const add = (ref: ModelRef | null | undefined, label: string) => {
-    if (!ref?.model_id || ref.provider_id !== id) return;
-    const set = uses.get(ref.model_id) ?? new Set<string>();
-    set.add(label);
-    uses.set(ref.model_id, set);
-  };
-  const routing = cfg.model_routing;
-  add(routing.default_model, '默认模型');
-  for (const row of cfg.profile_resolutions) {
-    const label = roleName(row.profile);
-    add(row.effective, label);
-    add(own(cfg, row.profile), label);
-    add(configuredFallback(cfg.profiles, row.profile, row), label + '备用');
+  for (const { model, label } of providerUses(cfg, id)) {
+    const labels = uses.get(model) ?? new Set<string>();
+    labels.add(label);
+    uses.set(model, labels);
   }
-  const scoped = (value: SpeechChoice | undefined, name: string) => {
-    add(value, name);
-    add(backupOf(value), name + '备用');
-  };
-  for (const key of sceneKeys) scoped(routing.scenes[key], scenes[key]);
-  for (const g of routing.groups) scoped(g, groupLabel(cfg, g.endpoints));
   return [...uses].map(([model, labels]) => `${model} · ${[...labels].join('、')}`);
 }
 

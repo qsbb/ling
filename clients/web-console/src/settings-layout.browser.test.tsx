@@ -1746,3 +1746,136 @@ describe('模型分工与场景选择 · 保护未保存的更改', () => {
     expect(config.log_access_denials).toBe(false);
   }, TIMEOUT);
 });
+
+describe('供应商管理', () => {
+  it('两个型号同时开启，参数只影响当前连接，清空一项时仍保留另一项', async ctx => {
+    if (skip(ctx)) return;
+    const { page, config } = await openDistribution(1360);
+    const writes: import('./types').ModelPatch[] = [];
+    const ui = page.locator('.ms-routing');
+    await page.route('**/v1/settings/resolve', route => route.fulfill(json({ ...config, ...route.request().postDataJSON() })));
+    await page.route('**/v1/settings/models', route => {
+      const data = route.request().postDataJSON();
+      writes.push(data);
+      config.providers[0] = { ...config.providers[0], ...data.providers[0] };
+      return route.fulfill(json({ published_revision: ++config.revision }));
+    });
+    await ui.getByText('供应商管理').click();
+    const on = ui.getByRole('switch', { name: '启用模型 swift' });
+    const sibling = ui.getByRole('switch', { name: '启用模型 composer' });
+    await on.click();
+    expect(await on.evaluate(el => el === document.activeElement)).toBe(true);
+    expect(await on.getAttribute('aria-checked')).toBe('false');
+    expect(await sibling.getAttribute('aria-checked')).toBe('true');
+    await ui.getByRole('switch', { name: '启用供应商 studio' }).click();
+    await ui.getByRole('switch', { name: '启用供应商 studio' }).click();
+    expect(await on.getAttribute('aria-checked')).toBe('false');
+    await on.click();
+    await ui.getByLabel('设置模型 swift').click();
+    expect(await on.getAttribute('aria-checked')).toBe('true');
+    expect(await sibling.getAttribute('aria-checked')).toBe('true');
+    const preview = ui.getByText('预览改动');
+    await ui.getByLabel('上下文窗口').fill('65536');
+    for (const value of ['-1', '0', '3.4', '65536']) {
+      await ui.getByLabel('单次输出上限').fill(value);
+      expect(await preview.isDisabled()).toBe(true);
+      expect(await ui.locator('.pm-fields [role=alert]').isVisible()).toBe(true);
+    }
+    await ui.getByLabel('单次输出上限').fill('8192');
+    await ui.getByText('模型分配').click();
+    await ui.getByText('继续编辑').click();
+    expect(await ui.getByLabel('上下文窗口').inputValue()).toBe('65536');
+    await preview.click();
+    await ui.getByRole('button', { name: '保存', exact: true }).click();
+    await ui.getByText('已保存', { exact: true }).waitFor();
+    expect(Object.keys(writes[0]!).sort()).toEqual(['expected_revision', 'providers']);
+    expect(writes[0]?.providers).toHaveLength(1);
+    expect(writes[0]?.providers?.[0]?.models?.[0]).toMatchObject({
+      model_id: 'swift', context_window_tokens: 65536, max_output_tokens: 8192,
+    });
+    expect(writes[0]?.providers?.[0]?.models?.[1]).not.toHaveProperty('max_output_tokens');
+    await ui.getByText('恢复继承').click();
+    await preview.click();
+    await ui.getByRole('button', { name: '保存', exact: true }).click();
+    await ui.getByText('已保存', { exact: true }).waitFor();
+    expect(writes[1]?.providers?.[0]?.models?.[0]).toMatchObject({ context_window_tokens: 65536, max_output_tokens: null });
+    await ui.locator('.pm-list .lx-chain').filter({ hasText: 'green' }).click();
+    await ui.getByLabel('设置模型 swift').click();
+    expect(await ui.getByLabel('上下文窗口').inputValue()).toBe('');
+    expect(await ui.getByText('移出清单').isEnabled()).toBe(true);
+  }, TIMEOUT);
+
+  it('窄屏总览搜索非首项，回到场景，直达型号，保护未保存的修改', async ctx => {
+    if (skip(ctx)) return;
+    const config = distributionConfig();
+    const page = await openSettings('/settings/model?tab=providers', { width: 320, height: 760 },
+      '.pm-overview', path => path === '/v1/settings/config' ? config : undefined);
+    page.setDefaultTimeout(4000);
+    const ui = page.locator('.ms-routing');
+    await ui.getByLabel('搜索供应商').fill('composer');
+    await ui.locator('[data-provider="studio"] .pm-name').first().click();
+    expect(await ui.getByLabel('上下文窗口').isVisible()).toBe(true);
+    expect(await ui.getByText('移出清单').isDisabled()).toBe(true);
+    expect(await ui.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    await ui.getByText('供应商总览').click();
+    expect(await ui.getByLabel('搜索供应商').inputValue()).toBe('composer');
+    await ui.locator('[data-provider="studio"] .pm-name').last().click();
+    await ui.getByRole('button', { name: /实时交谈/ }).click();
+    expect(await ui.locator('[data-allocation=realtime]').isVisible()).toBe(true);
+    await ui.locator('.lx-block').getByLabel('管理 swift · studio').click();
+    await ui.getByLabel('上下文窗口').fill('16384');
+    await page.goBack();
+    await ui.getByText('继续编辑').click();
+    expect(await ui.getByLabel('上下文窗口').inputValue()).toBe('16384');
+    await page.goBack();
+    await ui.getByText('放弃改动').click();
+    await ui.getByRole('heading', { name: '说话模型' }).waitFor();
+    expect(await ui.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  }, TIMEOUT);
+
+  it('搜索外仍探测，目录不自动加入，型号失败不覆盖连接状态且不回显上游详情', async ctx => {
+    if (skip(ctx)) return;
+    const { page } = await openDistribution(1260);
+    const ui = page.locator('.ms-routing');
+    const hits: string[] = [];
+    page.on('dialog', dialog => dialog.accept());
+    await page.route('**/providers/*/probe', route => {
+      const provider_id = route.request().url().split('/').at(-2)!;
+      hits.push(provider_id);
+      return route.fulfill(json({ provider_id, ok: true, latency_ms: 5, models: ['fresh'] }));
+    });
+    await page.route('**/providers/*/model-probe', route => route.fulfill(json({
+      provider_id: 'studio', model_id: 'swift', status: 'unavailable', ok: false, detail: '401 do-not-echo', latency_ms: 2, models: [],
+    })));
+    await ui.getByText('供应商管理').click();
+    await ui.getByText('供应商总览').click();
+    await ui.getByLabel('搜索供应商').fill('studio');
+    await ui.getByText('全部探测').click();
+    await ui.getByText(/可达 2/).waitFor();
+    expect(hits.sort()).toEqual(['green', 'studio']);
+    await ui.locator('.pm-overview-row .pm-name').first().click();
+    await ui.getByLabel('测试 swift').click();
+    await ui.getByText(/不可用.*请检查密钥/).waitFor();
+    expect(await ui.innerText()).not.toContain('do-not-echo');
+    expect(await ui.getByText(/已连通/).isVisible()).toBe(true);
+    await ui.getByText('获取模型').click();
+    await ui.locator('.pm-catalog button').waitFor();
+    expect(await ui.locator('.pm-model').count()).toBe(3);
+    await ui.locator('.pm-catalog button').click();
+    expect(await ui.locator('.pm-model').count()).toBe(4);
+  }, TIMEOUT);
+
+  it('非所有者仅查看模型与使用情况', async ctx => {
+    if (skip(ctx)) return;
+    const { page } = await openDistribution(1260, false);
+    const ui = page.locator('.ms-routing');
+    await ui.getByText('供应商管理').click();
+    await ui.getByLabel('设置模型 swift').click();
+    expect(await ui.getByLabel('上下文窗口').isEditable()).toBe(false);
+    expect(await ui.getByRole('switch').count()).toBe(0);
+    expect(await ui.innerText()).not.toMatch(/全部探测|预览改动|移出清单|获取模型|新增供应商/);
+    await ui.getByText('连接设置').click();
+    expect(await ui.getByLabel('API Base URL').isDisabled()).toBe(true);
+    expect(await ui.locator('[type=password]').count()).toBe(0);
+  }, TIMEOUT);
+});

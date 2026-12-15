@@ -715,7 +715,9 @@ export function modelsEqual(
     return (
       model.model_id === other.model_id &&
       model.note === other.note &&
-      model.enabled === other.enabled
+      model.enabled === other.enabled &&
+      (model.context_window_tokens ?? null) === (other.context_window_tokens ?? null) &&
+      (model.max_output_tokens ?? null) === (other.max_output_tokens ?? null)
     );
   });
 }
@@ -964,7 +966,7 @@ export function LimitField({
             onChange(-1);
             return;
           }
-          const next = Number.parseInt(raw, 10);
+          const next = Number(raw);
           onChange(Number.isFinite(next) ? next : -1);
         }}
       />
@@ -1012,4 +1014,18 @@ export function baseUrlPlaceholder(kind: string): string {
   if (kind === 'siliconflow_asr') return '可留空，默认 https://api.siliconflow.cn/v1';
   if (kind === 'dashscope_asr') return '可填百炼工作空间地址，留空使用北京默认端点';
   return 'https://…/v1';
+}
+
+// 草稿可能还没有服务端能力，用协议给列表分类。职责绑定仍使用服务端能力。
+export function catalogCapabilities(provider: ProviderDraftInput): string[] {
+  const known = knownCapabilities(provider);
+  if (known) return known;
+  if (provider.kind.endsWith('_embedding')) return ['embed'];
+  if (provider.kind.endsWith('_rerank')) return ['rerank'];
+  if (provider.kind.endsWith('_asr')) return ['asr'];
+  if (provider.kind.endsWith('_tts')) return ['tts'];
+  if (['openai_compatible', 'chat_responses', 'anthropic', 'local', 'fake'].includes(provider.kind)) {
+    return ['chat'];
+  }
+  return [];
 }

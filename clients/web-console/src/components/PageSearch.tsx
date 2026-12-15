@@ -25,7 +25,7 @@ const aliases: Partial<Record<NavSectionId, string>> = {
   settings: '时区 偏好 账号',
   extensions: '扩展与接入 消息渠道 连接器 QQ OneBot 群消息恢复 群消息接收',
   access: '出入许可 谁能使用 Ling 黑名单 白名单 群范围 群友互戳 围观互戳',
-  model: '供应商 密钥 生成 主备 角色职责 视频',
+  model: '模型分配 生成 主备 角色职责 视频',
   tools: '扩展 通用能力 工具调用 搜索 联网 浏览器 浏览网页 必应 Brave B站 B 站 bilibili 选视频 读取字幕',
   dialogue: '对话与主动性 回复规则 免打扰 连发合并 直入处理 休息 私聊',
   world: '生活节奏 作息',
@@ -37,6 +37,9 @@ export function searchPages(owner: boolean, admin: boolean, term: string): Page[
   const query = term.trim().toLowerCase();
   const pages: Page[] = allowedPages(owner, admin).map(({label, path, id}) =>
     ({label, path, aliases: aliases[id] ?? ''}));
+  if (pages.some(page => page.path === '/settings/model')) pages.push({
+    label: '供应商管理', path: '/settings/model?tab=providers', aliases: '模型库 管理连接 API 密钥 上下文窗口 输出上限',
+  });
   pages.push(
     {label: '权限与隐私', path: '/settings/privacy', aliases: '同意 撤回'},
     {label: '登录名与密码', path: '/settings/account', aliases: '账号 凭据'},

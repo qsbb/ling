@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../../api';
-import { navigate, onNavigationAttempt } from '../../route';
+import { navigate, useLocationHref } from '../../route';
 import type { ModelHealthResponse, ModelRef, ProfileUsage, SpeechChoice } from '../../types';
 import {
   AlertIcon, ArrowLeftIcon, ChatIcon, CheckIcon, ChevronIcon, CloseIcon, LifeIcon,
-  LiveIcon, PlusIcon, RefreshIcon, RelationshipsIcon, SlidersIcon,
+  LiveIcon, PlusIcon, SettingsIcon, RefreshIcon, RelationshipsIcon, SlidersIcon,
 } from '../Icons';
 import { DistributionEditor, type Edit } from './DistributionEditor';
 import { Glyph, matches } from './ModelPicker';
@@ -15,7 +15,10 @@ import {
 } from './distribution';
 import { configuredFallback, fallbackWarning, providerEquals, roleMeta, toProviderDraft } from './shared';
 import { VideoModeSection } from './VideoModeSection';
+import { ProviderManager } from './ProviderManager';
+import { useModelGuard } from './useModelGuard';
 import './distribution.css';
+import './providerManagement.css';
 
 type View = 'home' | 'detail' | 'usage' | 'routes' | Edit;
 type Props = {
@@ -66,7 +69,11 @@ export function ModelDistribution({ config, owner, onBack, onConfig, usage, prof
   const [query, setQuery] = useState('');
   const [saved, setSaved] = useState('');
   const [warning, setWarning] = useState('');
-  const [pending, setPending] = useState<(() => void) | null>(null);
+  const { pending, setPending, guard } = useModelGuard(dirty, saving);
+  const providers = new URLSearchParams(useLocationHref().split('?')[1]).get('tab') === 'providers';
+  const openedFromTab = useRef(false);
+  const lastProvider = useRef<ModelRef | undefined>(undefined);
+  const focusTarget = useRef('');
   const sheet = useRef<HTMLElement>(null);
   const route = config.model_routing;
   const chain = chains[index]!;
@@ -91,22 +98,34 @@ export function ModelDistribution({ config, owner, onBack, onConfig, usage, prof
   }, [saved]);
 
   useEffect(() => {
-    if (!dirty && !saving) return;
-    const leave = (e: BeforeUnloadEvent) => { e.preventDefault(); e.returnValue = true; };
-    window.addEventListener('beforeunload', leave);
-    const release = onNavigationAttempt(proceed => {
-      if (!saving) setPending(() => proceed);
-    });
-    return () => { release(); window.removeEventListener('beforeunload', leave); };
-  }, [dirty, saving]);
-
-  useEffect(() => {
     if (pending) sheet.current?.querySelector('.lx-alert')?.scrollIntoView({ block: 'nearest' });
   }, [pending]);
+  useEffect(() => {
+    if (providers) return;
+    openedFromTab.current = false;
+    const target = focusTarget.current;
+    if (target) {
+      const node = document.querySelector<HTMLElement>('[data-allocation="' + CSS.escape(target) + '"]');
+      node?.focus({ preventScroll: true });
+      node?.scrollIntoView({ block: 'center' });
+    }
+    focusTarget.current = '';
+    lastProvider.current = lastProvider.current && { ...lastProvider.current, model_id: '' };
+  }, [providers]);
 
-  function guard(next: () => void) {
-    if (saving) return;
-    if (dirty) setPending(() => next); else next();
+  function settingsButton(ref: ModelRef | null | undefined, target: string) {
+    if (!ref || !config.providers.some(p => p.provider_id === ref.provider_id)) return null;
+    return <button className="lx-link pm-shortcut" aria-label={'管理 ' + describe(ref)} onClick={() => {
+      lastProvider.current = ref;
+      focusTarget.current = target;
+      navigate('/settings/model?tab=providers');
+    }}><SettingsIcon /><span>{ref.provider_id}</span></button>;
+  }
+  function jump(target: string) {
+    focusTarget.current = target;
+    const lane = chains.findIndex(c => c.roles.includes(target));
+    show(target === 'default' ? 'home' : 'detail', lane < 0 ? 2 : lane);
+    navigate('/settings/model');
   }
   function show(next: View, lane = index) {
     setPending(null);
@@ -172,8 +191,9 @@ export function ModelDistribution({ config, owner, onBack, onConfig, usage, prof
     const state = source(config, key);
     const problem = issue(key);
     const summary = key === 'dialogue.group' ? '决定是否参与群聊、接哪条消息' : roleMeta(key)?.hint;
-    return <article key={key} className="lx-block">
-      <h3>{roleName(key)}</h3>
+    return <article key={key} className="lx-block" tabIndex={-1} data-allocation={key}>
+      <div className="lx-between"><h3>{roleName(key)}</h3>
+        {settingsButton(row?.effective ?? row?.requested ?? own(config, key), key)}</div>
       {key !== speech && !isMedia(key) && !key.startsWith('speech.') && <p>{summary}</p>}
       <button type="button" className="lx-pick" disabled={!owner} onClick={() => open({ kind: 'role', role: key })}
         aria-label={`设置${roleName(key)}，${state}，${describe(row?.effective)}`}>
@@ -181,7 +201,7 @@ export function ModelDistribution({ config, owner, onBack, onConfig, usage, prof
         {state !== '环境变量' && !((key === speech) && paused) && <ModelValue value={row?.effective ?? row?.requested ?? null} />}
         {owner && <ChevronIcon />}
       </button>
-      {backup && <small>备用 · {describe(backup)}</small>}
+      {backup && <div className="lx-flex"><small>备用 · {describe(backup)}</small>{settingsButton(backup, key)}</div>}
       {problem && <div className="lx-warn">{problem}
         {owner && problem === '最近请求失败' && row?.effective && <button className="lx-link" onClick={() =>
           navigate('/logs?view=calls&' + new URLSearchParams({
@@ -200,8 +220,9 @@ export function ModelDistribution({ config, owner, onBack, onConfig, usage, prof
 
   function allocation(name: string, caption: string, selection: SpeechChoice, next: Edit, bad = false) {
     const alt = backupOf(selection);
-    return <button type="button" className="lx-scene" disabled={!owner} key={JSON.stringify(next)}
-      onClick={() => open(next)} aria-label={`设置${name}的说话模型，${describe(selection)}`}>
+    return <button type="button" className="lx-scene" aria-disabled={!owner} key={JSON.stringify(next)}
+      data-allocation={next.kind === 'group' ? next.scene ?? 'group-' + next.index : undefined}
+      onClick={() => owner && open(next)} aria-label={`设置${name}的说话模型，${describe(selection)}`}>
       <span className="lx-mark">{name === scenes.message ? <ChatIcon /> : name === scenes.live ?
         <LiveIcon /> : name === scenes.realtime ? <Glyph name="sound" /> : <RelationshipsIcon />}</span>
       <span className="lx-grow">{name}<small>{caption}</small></span>
@@ -255,7 +276,7 @@ export function ModelDistribution({ config, owner, onBack, onConfig, usage, prof
       <header className="lx-between lx-top">
         <div className="lx-flex"><button type="button" title="返回设置" aria-label="返回设置" onClick={onBack}><ArrowLeftIcon /></button>
           <h1>模型与生成</h1></div>
-        <div className="lx-flex">
+        {!providers && <div className="lx-flex">
           {config.test_mode && <small>测试模式</small>}
           <button type="button" onClick={() => open('usage')}><Glyph name="stats" />
             {Object.keys(usage).length ? `今日 ${estimate ? '约 ' : ''}${format(total)} tokens` : '今日用量'}</button>
@@ -263,11 +284,25 @@ export function ModelDistribution({ config, owner, onBack, onConfig, usage, prof
             show('home');
             try { await refresh(); } catch { setWarning('读取失败，当前仍显示上次的设置。'); }
           })}><RefreshIcon /></button>
-        </div>
+        </div>}
       </header>
+      <nav className="pm-tabs pm-main" aria-label="模型与生成">
+        <button aria-pressed={!providers} onClick={() => providers && navigate('/settings/model')}>
+          <SlidersIcon />模型分配</button>
+        <button aria-pressed={providers} onClick={() => {
+          if (providers) return;
+          openedFromTab.current = true;
+          navigate('/settings/model?tab=providers');
+        }}>
+          <Glyph name="local" />供应商管理<span>{config.providers.length}</span></button>
+      </nav>
+      {providers ? <ProviderManager config={config} owner={owner} refresh={refresh} onConfig={onConfig}
+        startOverview={!openedFromTab.current && !lastProvider.current?.model_id}
+        initial={lastProvider.current} remember={provider_id => { lastProvider.current = { provider_id, model_id: '' }; }}
+        onJump={jump} /> : <>
       {!owner && <p className="lx-note">模型由所有者设置。你可以单独调整视频读取方式。</p>}
       {warning && <div className="lx-warn" role="alert">{warning}</div>}
-      <section className="lx-shared" aria-label="默认模型">
+      <section className="lx-shared" tabIndex={-1} data-allocation="default" aria-label="默认模型">
         <span className="lx-mark"><Glyph name="layers" /></span>
         <div><small>默认模型</small>
           {route.default_model ? <ModelValue value={route.default_model} /> : <b>尚未设置</b>}
@@ -277,6 +312,7 @@ export function ModelDistribution({ config, owner, onBack, onConfig, usage, prof
           <small>{followers.length ? `${followers.length} 项跟随` : '暂无跟随项'}</small>
           {followers.length ? followers.map(roleName).join('、') : '现有职责保持原分配'}
         </div>
+        {settingsButton(route.default_model, 'default')}
         {saved === 'default' ? savedMessage : owner && <button className="lx-btn" aria-label={route.default_model ? '更换默认模型' : '设置默认模型'}
           onClick={() => open({ kind: 'default' })}><RefreshIcon />{route.default_model ? '更换模型' : '设置默认模型'}</button>}
       </section>
@@ -300,7 +336,7 @@ export function ModelDistribution({ config, owner, onBack, onConfig, usage, prof
           <button className="lx-mobile" onClick={() => open('home')}><ArrowLeftIcon />全部链路</button>
           {pending && <div className="lx-alert" role="alert">有未保存的选择
             <button onClick={() => setPending(null)}>继续编辑</button>
-            <button onClick={() => { setPending(null); setDirty(false); pending(); }}>放弃并切换</button>
+            <button onClick={() => { show('detail'); pending(); }}>放弃并切换</button>
           </div>}
           {edit ? <DistributionEditor key={session} config={config} edit={edit}
             onDirty={setDirty} saving={saving} setSaving={setSaving} onSecret={() => refresh(true)}
@@ -329,6 +365,7 @@ export function ModelDistribution({ config, owner, onBack, onConfig, usage, prof
           </>}
         </section>
       </div>
+      </>}
     </div>
   </div>;
 }

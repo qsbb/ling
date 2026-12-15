@@ -15,6 +15,7 @@ const allocations: Record<string, string> = {
 };
 const results: Record<string, string> = {
   returned: '已返回', interrupted: '请求中断', unavailable: '未能选出可用模型',
+  context_window_exceeded: '上下文窗口不足',
   circuit_open: '连续失败，暂时熔断', provider_timeout: '请求超时', provider_error: '请求出错',
   provider_unavailable: '服务不可用', unauthorized: '鉴权失败', secret_missing: '缺少凭据',
   quota_exhausted: '额度已用完', unsupported_capability: '不支持所需能力', recheck: '未通过执行前复核',

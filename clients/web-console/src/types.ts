@@ -281,17 +281,13 @@ export interface StopResponse {
 
 /* ---------------------------------------------------------------- 设置 */
 
-/**
- * 供应商目录里的一个模型。
- *
- * 它是**给人看的清单**，不是路由白名单：停用的模型不会出现在新的职责绑定
- * 下拉里，但已经绑给它的职责仍会照常调用——所以界面要把这种旧绑定标成
- * 「需要检查」，而不是假装它已经不可用。
- */
+/** 供应商内的型号。停用保留原分配，窗口和输出上限只作用于这一个型号。 */
 export interface ProviderModel {
   model_id: string;
   note: string;
   enabled: boolean;
+  context_window_tokens?: number | null;
+  max_output_tokens?: number | null;
 }
 
 export interface ProviderView {
@@ -458,6 +454,7 @@ export interface QuickConfigPreview {
 }
 
 export interface ResolveResponse {
+  providers?: Pick<ProviderView, 'provider_id' | 'max_output_tokens' | 'models'>[];
   revision?: number;
   model_routing?: ModelRouting;
   speech_endpoints?: SpeechEndpoint[];

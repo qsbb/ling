@@ -74,15 +74,17 @@ export function ProviderProbePill({
 
 type KindOption = { value: string; label: string };
 
-function ProviderFields({
+export function ProviderFields({
   provider,
   kindOptions,
   editing = false,
+  showSwitch = editing,
   onPatch,
 }: {
   provider: ProviderDraftInput;
   kindOptions: KindOption[];
   editing?: boolean;
+  showSwitch?: boolean;
   onPatch: (patch: Partial<ProviderDraftInput>) => void;
 }) {
   const accountId = provider.extra?.account_id;
@@ -120,7 +122,7 @@ function ProviderFields({
             onChange={(event) => onPatch({ base_url: event.target.value || null })}
           />
         </label>
-        {editing ? (
+        {showSwitch ? (
           <div className="ms-drawer__switch">
             <span>启用</span>
             <MsSwitch checked={provider.enabled} label={`${provider.provider_id} 启用`} onChange={(enabled) => onPatch({ enabled })} />
@@ -247,9 +249,7 @@ function EditProviderForm({
   provider: ProviderDraftInput;
   kindOptions: KindOption[];
 }) {
-  const [secretInput, setSecretInput] = useState('');
   const [secretBusy, setSecretBusy] = useState(false);
-  const [secretError, setSecretError] = useState('');
   const [modelInput, setModelInput] = useState('');
   const [modelError, setModelError] = useState('');
   const [modelProbes, setModelProbes] = useState(new Map<string, ProbeResult | null>());
@@ -262,32 +262,6 @@ function EditProviderForm({
   const modelIds = new Set(models.map((model) => model.model_id));
   const savedModelIds = new Set(saved?.models.map((model) => model.model_id));
   const discovered = currentProbe?.ok ? [...new Set(currentProbe.models)].filter((modelId) => !modelIds.has(modelId)) : [];
-  const hasSecret = secretStatus?.has_secret ?? saved?.has_secret;
-  const secretLast4 = secretStatus ? secretStatus.last4 : saved?.secret_last4;
-  const pendingTarget = Boolean(saved && targetChanged(provider, saved));
-  useEffect(() => {
-    if (pendingTarget) setSecretInput('');
-  }, [pendingTarget]);
-
-  const changeSecret = async (mode: 'save' | 'delete') => {
-    const secret = secretInput.trim();
-    if (mode === 'save' && (pendingTarget || !secret)) return;
-    if (mode === 'delete' && !window.confirm(`清除「${id}」的密钥？`)) return;
-    setSecretError('');
-    setSecretBusy(true);
-    try {
-      const status = mode === 'save' ? await api.setSecret(id, secret) : await api.deleteSecret(id);
-      setSecretInput('');
-      onSecretsChanged(status);
-      probeGeneration.current += 1;
-      setModelProbes(new Map());
-    } catch {
-      setSecretError(mode === 'save' ? '密钥保存失败，请重试。' : '密钥清除失败，请重试。');
-    } finally {
-      setSecretBusy(false);
-    }
-  };
-
   const addModel = (input: string) => {
     const modelId = input.trim();
     if (!modelId || modelIds.has(modelId)) {
@@ -331,36 +305,12 @@ function EditProviderForm({
           <ProviderFields provider={provider} kindOptions={kindOptions} editing onPatch={patch} />
           <ShapeHint provider={provider} />
 
-          <section className="ms-drawer__section" aria-labelledby="ms-drawer-key-title">
-            <div className="ms-drawer__section-head">
-              <h3 id="ms-drawer-key-title">API Key</h3>
-              <span className="ms-muted" role="status">
-                {hasSecret ? <>已保存 · <code>••••{secretLast4}</code></> : '未保存密钥'}
-              </span>
-            </div>
-            {pendingTarget ? (
-              <p className="ms-hint ms-hint--warn">{reviewLabel ? '新地址会沿用现有密钥。请确认地址可信，或新增连接。' : '连接改动尚未发布。若新地址使用不同密钥，请新增供应商，避免替换当前连接的密钥。'}</p>
-            ) : null}
-            <div className="ms-drawer__inline">
-              <input
-                className="ms-input"
-                type="password"
-                autoComplete="new-password"
-                aria-label="新 API Key"
-                placeholder="输入新密钥"
-                value={secretInput}
-                disabled={secretBusy || pendingTarget}
-                onChange={(event) => setSecretInput(event.target.value)}
-              />
-              <button type="button" className="ms-btn ms-btn--sm" disabled={secretBusy || pendingTarget || !secretInput.trim()} onClick={() => void changeSecret('save')}>
-                保存密钥
-              </button>
-              <button type="button" className="ms-btn ms-btn--sm" disabled={secretBusy || !hasSecret} onClick={() => void changeSecret('delete')}>
-                清除密钥
-              </button>
-            </div>
-            {secretError ? <p className="ms-error-text" role="alert">{secretError}</p> : null}
-          </section>
+          <ProviderSecret provider={provider} saved={saved} secretStatus={secretStatus} reviewLabel={reviewLabel}
+            secretBusy={secretBusy} setSecretBusy={setSecretBusy} onSecretsChanged={status => {
+              probeGeneration.current += 1;
+              setModelProbes(new Map());
+              onSecretsChanged(status);
+            }} />
 
           <section className="ms-drawer__section" aria-label="连通性与模型发现">
             <div className="ms-drawer__section-head">
@@ -466,25 +416,7 @@ function EditProviderForm({
             {modelError ? <p className="ms-error-text" role="alert">{modelError}</p> : null}
           </section>
 
-          <details className="ms-drawer__advanced">
-            <summary>高级参数（超时与额度）</summary>
-            <div className="ms-drawer__fields">
-              <label className="ms-field ms-field--wide">
-                <span className="ms-field__label">超时（秒）</span>
-                <input
-                  className="ms-input"
-                  type="number"
-                  min={1}
-                  max={600}
-                  value={provider.timeout_seconds}
-                  onChange={(event) => patch({ timeout_seconds: Number.parseFloat(event.target.value) || 60 })}
-                />
-              </label>
-              <LimitField label="单次输出上限（tokens）" value={provider.max_output_tokens} onChange={(max_output_tokens) => patch({ max_output_tokens })} />
-              <LimitField label="日限额（tokens）" value={provider.daily_token_limit} onChange={(daily_token_limit) => patch({ daily_token_limit })} />
-            </div>
-            <p className="ms-hint">额度填 -1 或留空表示不限制。</p>
-          </details>
+          <ProviderLimits provider={provider} patch={patch} />
         </fieldset>
       </div>
       <footer className="ms-drawer__foot">
@@ -507,16 +439,119 @@ function EditProviderForm({
   );
 }
 
-export function ProviderDrawer({ knownKinds, providers, provider, onCreate, ...props }: Props) {
-  const dialogRef = useRef<HTMLDialogElement>(null);
-  const closeRef = useRef<HTMLButtonElement>(null);
-  const providerId = provider?.provider_id;
+export function ProviderSecret({
+  provider, saved, secretStatus, reviewLabel, secretBusy, setSecretBusy, confirmSave, onSecretsChanged,
+}: Pick<Props, 'saved' | 'secretStatus' | 'reviewLabel' | 'onSecretsChanged'> & {
+  provider: ProviderDraftInput;
+  secretBusy: boolean;
+  setSecretBusy: (busy: boolean) => void;
+  confirmSave?: boolean;
+}) {
+  const id = provider.provider_id;
+  const [secretInput, setSecretInput] = useState('');
+  const [secretError, setSecretError] = useState('');
+  const hasSecret = secretStatus?.has_secret ?? saved?.has_secret;
+  const secretLast4 = secretStatus ? secretStatus.last4 : saved?.secret_last4;
+  const pendingTarget = Boolean(saved && targetChanged(provider, saved));
+  useEffect(() => {
+    if (pendingTarget) setSecretInput('');
+  }, [pendingTarget]);
+
+  const changeSecret = async (mode: 'save' | 'delete') => {
+    const secret = secretInput.trim();
+    if (pendingTarget || secretBusy) return;
+    if (mode === 'save' && (!secret || (confirmSave && !window.confirm('密钥会立即生效，确认保存？')))) return;
+    if (mode === 'delete' && !window.confirm(`清除「${id}」的密钥？`)) return;
+    setSecretError('');
+    setSecretBusy(true);
+    try {
+      const status = mode === 'save' ? await api.setSecret(id, secret) : await api.deleteSecret(id);
+      setSecretInput('');
+      await onSecretsChanged(status);
+    } catch {
+      setSecretError(mode === 'save' ? '密钥保存失败，请重试。' : '密钥清除失败，请重试。');
+    } finally {
+      setSecretBusy(false);
+    }
+  };
+
+  return (
+    <section className="ms-drawer__section" aria-labelledby="ms-drawer-key-title">
+      <div className="ms-drawer__section-head">
+        <h3 id="ms-drawer-key-title">API Key</h3>
+        <span className="ms-muted" role="status">
+          {hasSecret ? <>已保存 · <code>••••{secretLast4}</code></> : '未保存密钥'}
+        </span>
+      </div>
+      {confirmSave && <p className="ms-hint">密钥单独保存，立即生效。放弃其他改动不会撤销。</p>}
+      {pendingTarget ? (
+        <p className="ms-hint ms-hint--warn">{reviewLabel ? '新地址会沿用现有密钥。请确认地址可信，或新增连接。' : '连接改动尚未发布。若新地址使用不同密钥，请新增供应商，避免替换当前连接的密钥。'}</p>
+      ) : null}
+      <div className="ms-drawer__inline">
+        <input
+          className="ms-input"
+          type="password"
+          autoComplete="new-password"
+          aria-label="新 API Key"
+          placeholder="输入新密钥"
+          value={secretInput}
+          disabled={secretBusy || pendingTarget}
+          onChange={(event) => setSecretInput(event.target.value)}
+        />
+        <button type="button" className="ms-btn ms-btn--sm" disabled={secretBusy || pendingTarget || !secretInput.trim()} onClick={() => void changeSecret('save')}>
+          保存密钥
+        </button>
+        <button type="button" className="ms-btn ms-btn--sm" disabled={secretBusy || pendingTarget || !hasSecret} onClick={() => void changeSecret('delete')}>
+          清除密钥
+        </button>
+      </div>
+      {secretError ? <p className="ms-error-text" role="alert">{secretError}</p> : null}
+    </section>
+  );
+}
+
+export function ProviderLimits({ provider, patch }: {
+  provider: ProviderDraftInput;
+  patch: (change: Partial<ProviderDraftInput>) => void;
+}) {
+  return (
+    <details className="ms-drawer__advanced">
+      <summary>高级参数（超时与额度）</summary>
+      <div className="ms-drawer__fields">
+        <label className="ms-field ms-field--wide">
+          <span className="ms-field__label">超时（秒）</span>
+          <input
+            className="ms-input"
+            type="number"
+            min={1}
+            max={600}
+            value={provider.timeout_seconds}
+            onChange={(event) => patch({ timeout_seconds: Number.parseFloat(event.target.value) || 60 })}
+          />
+        </label>
+        <LimitField label="单次输出上限（tokens）" value={provider.max_output_tokens} onChange={(max_output_tokens) => patch({ max_output_tokens })} />
+        <LimitField label="日限额（tokens）" value={provider.daily_token_limit} onChange={(daily_token_limit) => patch({ daily_token_limit })} />
+      </div>
+      <p className="ms-hint">额度填 -1 或留空表示不限制。</p>
+    </details>
+  );
+}
+
+export function protocolOptions(knownKinds?: readonly string[], provider?: ProviderDraftInput) {
   const kindOptions: KindOption[] = PROVIDER_KIND_OPTIONS.filter(
     (option) => !knownKinds?.length || knownKinds.includes(option.value),
   );
   if (provider && !kindOptions.some((option) => option.value === provider.kind)) {
     kindOptions.push({ value: provider.kind, label: kindLabel(provider.kind) });
   }
+  return kindOptions;
+}
+
+export function ProviderDrawer({ knownKinds, providers, provider, onCreate, ...props }: Props) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const closeRef = useRef<HTMLButtonElement>(null);
+  const providerId = provider?.provider_id;
+  const kindOptions = protocolOptions(knownKinds, provider);
 
   useEffect(() => {
     const dialog = dialogRef.current;

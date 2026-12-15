@@ -3,7 +3,7 @@ import { api, ApiError } from '../../api';
 import { explainError } from '../../errors';
 import type { ModelPatch, ResolveResponse, SpeechChoice } from '../../types';
 import { backupOf, describe, modelKey, own, readMatches, roleName, routeOf, sceneKeys, scenes, speech, type Config } from './distribution';
-import { targetChanged } from './shared';
+import { modelsEqual, targetChanged } from './shared';
 
 export function isDistribution(config: Awaited<ReturnType<typeof api.settingsConfig>>): config is Config {
   return !!config.model_routing && Array.isArray(config.speech_endpoints);
@@ -123,7 +123,14 @@ export function ModelSave({ config, patch, saving, setSaving, cancel, saved, pre
         const complete = data.speech_endpoints && data.model_routing &&
           config.profile_resolutions.every(row => routeOf(data, row.profile)) &&
           config.speech_endpoints.every(e => !e.available || data.speech_endpoints?.some(x => x.key === e.key));
+        const validLimits = (patch.providers ?? []).every(provider => {
+          if (!provider.models?.some(m => m.context_window_tokens !== undefined || m.max_output_tokens !== undefined)) return true;
+          const proposed = data.providers?.find(p => p.provider_id === provider.provider_id);
+          return !!proposed && modelsEqual(proposed.models, provider.models) &&
+            (proposed.max_output_tokens ?? null) === (provider.max_output_tokens ?? null);
+        });
         if (data.revision !== config.revision) setResult({ key, error: '配置已更新，请重新读取后再选择。' });
+        else if (!validLimits) setResult({ key, error: '服务端未确认型号参数，请核对版本及设置后重试。' });
         else if (!complete) setResult({ key, error: '分配预览不完整，请重新预览。' });
         else setResult({ key, data });
       } catch {

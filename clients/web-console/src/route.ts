@@ -135,9 +135,27 @@ export function routePath(route: Route): string {
   }
 }
 
+// 先处理浏览器的历史跳转，再通知 React。若先通知订阅者，旧编辑器会在
+// 同一事件内卸载，未保存提示和它的监听器也会随之消失。
+let guardedHref: string | undefined;
+let subscribers = 0;
+function checkHistory(event: PopStateEvent) {
+  if (!event.isTrusted || !guardedHref || guardedHref === window.location.href) return;
+  event.stopImmediatePropagation();
+  window.history.pushState(null, '', guardedHref);
+  // 目标现在是前一条历史。放弃改动后编辑器解除守卫，再回到这条记录。
+  window.dispatchEvent(new CustomEvent('ling:before-navigate', {
+    cancelable: true, detail: () => window.history.back(),
+  }));
+}
+
 function subscribe(callback: () => void): () => void {
+  if (subscribers++ === 0) window.addEventListener('popstate', checkHistory, true);
   window.addEventListener('popstate', callback);
-  return () => window.removeEventListener('popstate', callback);
+  return () => {
+    window.removeEventListener('popstate', callback);
+    if (--subscribers === 0) window.removeEventListener('popstate', checkHistory, true);
+  };
 }
 
 function getSnapshot(): string {
@@ -159,8 +177,12 @@ export function onNavigationAttempt(guard: (proceed: () => void) => void) {
     event.preventDefault();
     guard((event as CustomEvent<() => void>).detail);
   };
+  guardedHref = window.location.href;
   window.addEventListener('ling:before-navigate', intercept);
-  return () => window.removeEventListener('ling:before-navigate', intercept);
+  return () => {
+    guardedHref = undefined;
+    window.removeEventListener('ling:before-navigate', intercept);
+  };
 }
 
 export function navigate(path: string, options: { replace?: boolean } = {}): void {
