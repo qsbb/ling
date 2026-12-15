@@ -416,6 +416,23 @@ class VideoPart:
 
 
 @dataclass(frozen=True)
+class SystemSection:
+    """编译时已分好的完整段落。priority 越小越先舍弃，None 必须保留。"""
+
+    start: int
+    end: int
+    priority: int | None
+
+
+@dataclass(frozen=True)
+class SystemLayout:
+    """仅进程内使用，内容被后续脱敏或重写时，原段落位置失效。"""
+
+    content_sha256: str
+    sections: tuple[SystemSection, ...]
+
+
+@dataclass(frozen=True)
 class ChatMessageIn:
     role: str  # system | user | assistant | tool
     content: str
@@ -437,6 +454,7 @@ class ChatMessageIn:
     # 见 `ToolCall` 的说明。
     tool_calls: tuple[ToolCall, ...] = ()
     provider_call_id: str | None = None
+    system_layout: SystemLayout | None = field(default=None, repr=False, compare=False)
 
     def is_tool_result(self) -> bool:
         """这条消息是不是一条工具结果（而不是普通对话）。"""
@@ -761,6 +779,8 @@ __all__ = [
     "PROFILE_CAPABILITIES",
     "PROVIDER_CAPABILITIES",
     "ChatMessageIn",
+    "SystemLayout",
+    "SystemSection",
     "ModelChunkKind",
     "ProviderToolReplay",
     "ToolCall",

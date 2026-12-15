@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import httpx
@@ -200,6 +202,111 @@ async def test_local_overflow_does_not_call_provider_or_trip_breaker(sent):
     await _run(router, cfg, messages)
     assert [b["model"] for b in sent] == ["wide"]
     assert sent[0]["messages"][0]["content"] == messages[0].content
+
+
+async def test_follow_up_cannot_replace_the_question_with_its_instruction(sent):
+    from ling.kernel.turn import TurnCoordinator
+
+    question = ChatMessageIn("user", "请回答这个问题" + "题" * 100)
+    instruction = "请现在直接回答前一条消息，只输出要发给对方的回复。"
+    coordinator = SimpleNamespace(_unified_actions=False, _router=_router())
+
+    async def follow_up(window):
+        return await TurnCoordinator._stream_follow_up(
+            coordinator, messages=[SYSTEM, question], instruction=instruction,
+            config=_config(ProviderModel("a", context_window_tokens=window, max_output_tokens=30)),
+            profile=ROLE, turn_id="follow-up", token=SimpleNamespace(stopped=False),
+            queue=asyncio.Queue(), held_by_me=False,
+        )
+
+    assert await follow_up(900) == "ok"
+    assert [m["content"] for m in sent[0]["messages"]] == [
+        SYSTEM.content, question.content, instruction,
+    ]
+    assert await follow_up(128) == ""
+    assert len(sent) == 1
+
+
+async def test_quote_question_and_old_multi_message_turns_are_indivisible(sent):
+    cfg = _config(ProviderModel("a", context_window_tokens=128, max_output_tokens=32))
+    old = [
+        ChatMessageIn("user", "旧" * 160), ChatMessageIn("user", "追问"),
+        ChatMessageIn("assistant", "答"),
+    ]
+    quote = ChatMessageIn("user", "当前消息引用了对方之前的发言")
+    await _run(_router(), cfg, [SYSTEM, *old, quote, CURRENT])
+    assert [m["content"] for m in sent[0]["messages"]] == [
+        SYSTEM.content, quote.content, CURRENT.content,
+    ]
+    oversized_quote = replace(quote, content="引" * 160)
+    with pytest.raises(ModelError, match="上下文窗口不足"):
+        await _run(_router(), cfg, [SYSTEM, *old, oversized_quote, CURRENT])
+    assert len(sent) == 1
+
+
+def _contribution(lane, text):
+    from ling.contracts.v1 import ContextContribution, Origin, Visibility
+
+    return ContextContribution(
+        lane=lane, text=text, origin=Origin.user_statement,
+        visibility=Visibility.subject_private, token_budget=512,
+    )
+
+
+@pytest.mark.parametrize("mixed", [True, False])
+async def test_coalesced_optional_sections_are_trimmed_per_target_only(sent, mixed):
+    from ling.kernel.context import coalesce_system_contributions
+
+    required = [_contribution("constraints", "仅允许当前用户阅读")]
+    if mixed:
+        required += [
+            _contribution("short_memory", "不可丢\n## 记忆线索\n这里仍是受保护的正文"),
+            _contribution("capabilities", "仅允许读取，禁止转发"),
+        ]
+    optional = _contribution("evidence", "可选线索。" * 72)
+    full, _ = coalesce_system_contributions([*required, optional])
+    necessary, _ = coalesce_system_contributions(required)
+    messages = [m.as_model_input() for m in full] + [CURRENT]
+    cfg = _config(
+        ProviderModel("fail", context_window_tokens=240, max_output_tokens=39),
+        ProviderModel("wide", context_window_tokens=900, max_output_tokens=57), backup="wide",
+    )
+    with collect_calls("dialogue") as calls:
+        await _run(_router(), cfg, messages)
+    assert [b["max_tokens"] for b in sent] == [39, 57]
+    for body, expected in zip(sent, (necessary, full), strict=True):
+        assert body["messages"] == [
+            {"role": m.role, "content": m.content} for m in [*expected, CURRENT]
+        ]
+    steps = calls.rows[0][1]["attempts"]
+    assert [s["dropped_system_sections"] for s in steps] == [1, 0]
+    assert [s["dropped_history_messages"] for s in steps] == [0, 0]
+    assert optional.text not in str(calls.rows)
+
+    # Same rendered bytes alone are no authority to discard a section. Nor is
+    # an old layout valid after e.g. a redaction that preserves string length.
+    for changed in (ChatMessageIn("system", messages[1].content),
+                    replace(messages[1], content="界" * len(messages[1].content))):
+        with pytest.raises(ModelError, match="上下文窗口不足"):
+            await _run(_router(), cfg, [messages[0], changed, CURRENT], allow_fallback=False)
+    assert len(sent) == 2
+
+
+async def test_compiler_priority_is_independent_of_section_order(sent):
+    from ling.kernel.context import coalesce_system_contributions
+
+    # Evidence is rendered before knowledge, but has higher retention priority.
+    required = _contribution("short_memory", "当前话题")
+    evidence = _contribution("evidence", "线索" * 60)
+    knowledge = _contribution("knowledge", "资料" * 60)
+    full, _ = coalesce_system_contributions([required, evidence, knowledge])
+    messages = [full[0].as_model_input(), CURRENT]
+    for window, retained in ((240, [required, evidence]), (96, [required])):
+        cfg = _config(ProviderModel("a", context_window_tokens=window, max_output_tokens=32))
+        await _run(_router(), cfg, messages)
+        expected, _ = coalesce_system_contributions(retained)
+        assert sent[-1]["messages"][0] == {"role": "system", "content": expected[0].content}
+        assert sent[-1]["max_tokens"] == 32
 
 
 async def test_pinned_tool_continuation_preserves_batch_and_original_user_with_media(sent):

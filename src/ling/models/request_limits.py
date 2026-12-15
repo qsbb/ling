@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+from collections.abc import Iterator
 from dataclasses import replace
 from typing import Any
 
@@ -70,21 +72,41 @@ def _tool_tokens(request: ModelRequest) -> int:
     })
 
 
-def _history_end(messages: list[ChatMessageIn]) -> int:
-    """Keep the current user input, its appended media, and the entire active tool loop.
-
-    A later media attachment may itself have role=user. Looking for just the
-    last user after a tool result could erase the question which authorized it.
-    """
-    current = 0
+def _turn_starts(messages: list[ChatMessageIn]) -> Iterator[int]:
+    """A quote, question, media and follow-up instruction may all be user messages."""
+    awaiting_input = True
     for i, message in enumerate(messages):
         if message.tool_calls or message.is_tool_result():
+            # The active tool loop and all appended input belong to the same turn.
             break
-        if message.role == "user":
-            if (message.images or message.videos) and i and messages[i - 1].role == "user":
-                continue
-            current = i
-    return current
+        if message.role == "assistant":
+            awaiting_input = True
+        elif message.role == "user" and awaiting_input:
+            yield i
+            awaiting_input = False
+
+
+def _system_cuts(messages: list[ChatMessageIn]) -> Iterator[tuple[int, ChatMessageIn | None, int]]:
+    """Yield progressively smaller blocks, using only the compiler's explicit boundaries."""
+    cuts: set[tuple[int, int]] = set()
+    for i, message in enumerate(messages):
+        layout = message.system_layout
+        if message.role != "system" or not layout or message.images or message.videos or message.tool_calls:
+            continue
+        # A later pass can e.g. hide links. Never reapply old offsets to edited text.
+        if hashlib.sha256(message.content.encode("utf-8")).hexdigest() != layout.content_sha256:
+            continue
+        cuts.update((s.priority, i) for s in layout.sections if s.priority is not None)
+    for priority, i in sorted(cuts):
+        message = messages[i]
+        layout = message.system_layout
+        assert layout is not None
+        kept = [
+            message.content[s.start:s.end] for s in layout.sections
+            if s.priority is None or s.priority > priority
+        ]
+        block = replace(message, content="\n\n".join(kept), system_layout=None) if kept else None
+        yield i, block, sum(s.priority == priority for s in layout.sections)
 
 
 def limit_request(
@@ -113,22 +135,35 @@ def limit_request(
     # reserve a quarter of the window for generation, allowing all free space
     # after fitting history. This is a packing preference, not an output cap.
     reserve = output if output is not None and output < window else max(1, window // 4)
-    dropped: set[int] = set()
+    changed: dict[int, ChatMessageIn | None] = {}
+    dropped_sections = 0
     if size + reserve > window:
-        for i in range(_history_end(messages)):
-            message = messages[i]
-            if message.role == "system":
-                continue
-            if size + reserve <= window and message.role == "user":
+        for i, block, count in _system_cuts(messages):
+            cost = _message_tokens(block) if block else 0
+            size += cost - costs[i]
+            costs[i] = cost
+            dropped_sections += count
+            changed[i] = block
+            if size + reserve <= window:
                 break
-            # Only evict complete old turns, never leave an orphan answer.
-            size -= costs[i]
-            dropped.add(i)
+    dropped_history = 0
+    if size + reserve > window:
+        start = 0
+        for stop in _turn_starts(messages):
+            if size + reserve <= window:
+                break
+            # Evict complete turns only when we know another one follows.
+            for i in range(start, stop):
+                if messages[i].role != "system":
+                    size -= costs[i]
+                    changed[i] = None
+                    dropped_history += 1
+            start = stop
 
     if evidence is not None:
         evidence.update(
             context_window_tokens=window, estimated_input_tokens=size,
-            dropped_history_messages=len(dropped),
+            dropped_history_messages=dropped_history, dropped_system_sections=dropped_sections,
         )
     remaining = window - size
     if remaining <= 0:
@@ -141,6 +176,9 @@ def limit_request(
     output = min(remaining, output) if output is not None else remaining
     if evidence is not None:
         evidence["max_output_tokens"] = output
-    if dropped:
-        messages = [message for i, message in enumerate(messages) if i not in dropped]
+    if changed:
+        messages = [
+            kept for i, message in enumerate(messages)
+            if (kept := changed.get(i, message)) is not None
+        ]
     return replace(request, messages=messages, max_tokens=output)

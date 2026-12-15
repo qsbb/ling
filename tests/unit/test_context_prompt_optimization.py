@@ -293,6 +293,26 @@ async def test_ph_c1_static_prefix_survives_changing_world_state_evidence_and_re
     assert changed.meta["static_prefix_hash"] != second.meta["static_prefix_hash"]
 
 
+@pytest.mark.parametrize("coalesced", [True, False])
+async def test_selected_model_can_fit_the_compiled_prompt_without_optional_memory(inputs, coalesced):
+    from ling.models.request_limits import limit_request
+    from ling.ports.config import ProviderConfig, ProviderModel
+    from ling.ports.model import ModelRequest
+
+    inputs.core = CORE_MEMORY * 600
+    compiled = await inputs.compile(coalesce_system=coalesced)
+    original = "\n".join(_system_texts(compiled))
+    assert inputs.core in original and inputs.evidence in original
+    provider = ProviderConfig("p", "openai_compatible", models=(
+        ProviderModel("small", context_window_tokens=4096, max_output_tokens=128),
+    ))
+    packed = limit_request(ModelRequest("small", compiled.messages), provider)
+    kept = "\n".join(m.content for m in packed.messages)
+    assert all(t in kept for t in ("你喜欢记录街景。", RELATIONSHIP_BOUNDARY, QUERY))
+    assert CORE_MEMORY not in kept and inputs.evidence not in kept
+    assert "\n".join(_system_texts(compiled)) == original
+
+
 def test_coalescer_orders_lanes_and_omits_empty_tiers():
     from ling.kernel.context import coalesce_system_contributions
 

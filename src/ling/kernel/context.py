@@ -108,7 +108,7 @@ from ling.kernel.prompt_zones import (
 from ling.kernel.self_recall import RecallOffer, offer_recall
 from ling.ports.channel import ChannelConnector, GroupHistoryAccess
 from ling.ports.config import EffectiveConfig, MemoryPolicy
-from ling.ports.model import ChatMessageIn
+from ling.ports.model import ChatMessageIn, SystemLayout, SystemSection
 
 if TYPE_CHECKING:
     from ling.domains.knowledge.service import KnowledgeView
@@ -385,6 +385,26 @@ if _SCALE != 1.0:
     HISTORY_TOKEN_BUDGET = max(400, int(HISTORY_TOKEN_BUDGET * _SCALE))
 
 
+# Only supplementary context may be removed at the later model boundary.
+# Other lanes can carry audience, relationship, action or current media rules.
+_OPTIONAL_SYSTEM_PRIORITY = {
+    lane: rank for rank, lane in enumerate(_SACRIFICE_ORDER)
+    if lane in {"goals", "knowledge", "evidence", "core_memory"} and lane not in _PROTECTED_LANES
+}
+
+
+def _system_layout(content: str, sections: list[tuple[str, str]]) -> SystemLayout | None:
+    if not any(lane in _OPTIONAL_SYSTEM_PRIORITY for lane, _ in sections):
+        return None
+    spans = []
+    start = 0
+    for lane, text in sections:
+        end = start + len(text)
+        spans.append(SystemSection(start, end, _OPTIONAL_SYSTEM_PRIORITY.get(lane)))
+        start = end + len("\n\n")
+    return SystemLayout(hashlib.sha256(content.encode("utf-8")).hexdigest(), tuple(spans))
+
+
 @dataclass(frozen=True)
 class CompiledMessage:
     """一条要发给模型的消息 + 它的**语义块归属**。
@@ -411,6 +431,14 @@ class CompiledMessage:
     lane: str
     sender: str | None = None
     at: datetime | None = None
+    system_layout: SystemLayout | None = field(default=None, repr=False, compare=False)
+
+    def as_model_input(self) -> ChatMessageIn:
+        layout = self.system_layout
+        if self.role == "system" and self.lane in _OPTIONAL_SYSTEM_PRIORITY:
+            # With coalescing disabled each original contribution is its own message.
+            layout = _system_layout(self.content, [(self.lane, self.content)])
+        return ChatMessageIn(role=self.role, content=self.content, system_layout=layout)
 
 
 _DYNAMIC_HEADINGS = {
@@ -467,11 +495,14 @@ def coalesce_system_contributions(
             text = _merge_lane_texts(texts)
             if text:
                 heading = _DYNAMIC_HEADINGS.get(lane) if tier == "dynamic" else None
-                sections.append(f"## {heading}\n{text}" if heading else text)
+                sections.append((lane, f"## {heading}\n{text}" if heading else text))
         if sections:
-            content = "\n\n".join(sections)
+            content = "\n\n".join(text for _, text in sections)
             key = f"system_{tier}"
-            messages.append(CompiledMessage(role="system", content=content, key=key, lane=key))
+            messages.append(CompiledMessage(
+                role="system", content=content, key=key, lane=key,
+                system_layout=_system_layout(content, sections),
+            ))
             if tier == "static":
                 static_prefix_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()[:16]
     return messages, static_prefix_hash
@@ -3019,7 +3050,7 @@ class ContextCompiler:
                 if c.lane in {"persona", "constraints", "scenario"} and c.origin == Origin.user_statement
             )
         return CompiledContext(
-            messages=[ChatMessageIn(role=m.role, content=m.content) for m in annotated],
+            messages=[m.as_model_input() for m in annotated],
             contributions=contributions,
             memory_ids=selected_ids,
             memory_sources=memory_sources,
