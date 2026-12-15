@@ -215,27 +215,35 @@ class OneBotWsServer:
                 elif payload.get('message_type') == 'private':
                     observed.last_private_frame_at = now
             observed.processing_frames += 1
-        try:
-            result = await process_inbound_payload(
-                self._app,
-                self._connector,
-                payload,
-                trusted_instance_key=self._trusted_instance_key,
-                recovery_transport_verified=(recovery_transport_verified or (qq_event_verified and (post_type == "request" or
-                    post_type == "notice" and payload.get("notice_type") == "group_increase"))),
-                recovery_connection_epoch=recovery_connection_epoch,
-                group_pilot=replace(_pilot, group=str(payload.get("group_id", ""))) if _pilot is not None else None,
-            )
-        except Exception as exc:  # noqa: BLE001 - 单条失败不能断连接
-            # Some nested exceptions contain platform payloads or secrets.
-            logger.warning("WS 入站处理失败（连接保持）: %s", type(exc).__name__)
-            self.last_error = f"intake_failed:{type(exc).__name__}"
-            return {"accepted": False, "reason": "处理失败"}
-        finally:
-            completed = datetime.now(UTC).isoformat()
-            for observed in observations:
-                observed.processing_frames -= 1
-                observed.last_processing_completed_at = completed
+        from ling.ops import diagnostics as diag
+
+        connection = self.transport.connection_id
+        with diag.scope(
+            fresh=True, instance_id=self._trusted_instance_key[1] if self._trusted_instance_key else None,
+            connection_id=diag.digest_ref(connection) if connection else None,
+        ):
+            try:
+                result = await process_inbound_payload(
+                    self._app,
+                    self._connector,
+                    payload,
+                    trusted_instance_key=self._trusted_instance_key,
+                    recovery_transport_verified=(recovery_transport_verified or (qq_event_verified and (post_type == "request" or
+                        post_type == "notice" and payload.get("notice_type") == "group_increase"))),
+                    recovery_connection_epoch=recovery_connection_epoch,
+                    group_pilot=replace(_pilot, group=str(payload.get("group_id", ""))) if _pilot is not None else None,
+                )
+            except Exception as exc:  # noqa: BLE001 - 单条失败不能断连接
+                # Some nested exceptions contain platform payloads or secrets.
+                logger.warning("WS 入站处理失败（连接保持）: %s", type(exc).__name__)
+                diag.record("platform", "inbound", "failed", stage="dispatch", code="inbound_processing_failed")
+                self.last_error = f"intake_failed:{type(exc).__name__}"
+                return {"accepted": False, "reason": "处理失败"}
+            finally:
+                completed = datetime.now(UTC).isoformat()
+                for observed in observations:
+                    observed.processing_frames -= 1
+                    observed.last_processing_completed_at = completed
 
         if result.get("recovery") or result.get("group_ingress") == "ordinary":
             for observed in observations:

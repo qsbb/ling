@@ -82,18 +82,26 @@ class OneBotWsClient:
         from ling.kernel.inbound_intake import process_inbound_payload
 
         self.received += 1
-        try:
-            return await process_inbound_payload(
-                self._app,
-                self._connector,
-                payload,
-                trusted_instance_key=self._trusted_instance_key,
-            )
-        except Exception as exc:  # noqa: BLE001 - 单条失败不能断连接
-            # 一条消息处理失败就断线重连的话，同一条坏消息会把连接打成死循环。
-            logger.warning("WS 入站处理失败：%s", type(exc).__name__)
-            self.last_error = type(exc).__name__
-            return {"accepted": False, "reason": "处理失败"}
+        from ling.ops import diagnostics as diag
+
+        connection = self.transport.connection_id
+        with diag.scope(
+            fresh=True, instance_id=self._trusted_instance_key[1] if self._trusted_instance_key else None,
+            connection_id=diag.digest_ref(connection) if connection else None,
+        ):
+            try:
+                return await process_inbound_payload(
+                    self._app,
+                    self._connector,
+                    payload,
+                    trusted_instance_key=self._trusted_instance_key,
+                )
+            except Exception as exc:  # noqa: BLE001 - 单条失败不能断连接
+                # 一条消息处理失败就断线重连的话，同一条坏消息会把连接打成死循环。
+                logger.warning("WS 入站处理失败：%s", type(exc).__name__)
+                diag.record("platform", "inbound", "failed", stage="dispatch", code="inbound_processing_failed")
+                self.last_error = type(exc).__name__
+                return {"accepted": False, "reason": "处理失败"}
 
     # ------------------------------------------------------------ 连接循环
 

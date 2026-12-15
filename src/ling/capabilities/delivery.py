@@ -25,6 +25,7 @@ from ling.contracts.v1 import (
 )
 from ling.infra.models import DeliveryReceiptRow, IdempotencyKey, Operation, utcnow
 from ling.infra.security import new_id
+from ling.ops import diagnostics as diag
 from ling.ports.channel import (
     ChannelConnector,
     ChannelError,
@@ -407,15 +408,26 @@ class DeliveryService:
                     receipt=None, detail=operation.detail,
                 )
 
+        def record_delivery(code: str = "") -> None:
+            result = {OperationState.succeeded.value: "succeeded",
+                      OperationState.uncertain.value: "unknown"}.get(operation.state, "failed")
+            diag.record(
+                "platform", "manual_send" if manual_send else "delivery", result,
+                stage="receipt", code=code, call_id=operation.id, is_group=message.is_group,
+                instance_id=getattr(connector, "instance_id", None), owner_only=manual_send,
+            )
+
         outbound = replace(message, operation_id=operation.id)
 
         try:
             if onebot:
                 from ling.capabilities.onebot_ipc_effects import deliver
 
-                receipt = await deliver(connector, outbound, actor_id, subject_id, payload)
+                with diag.scope(owner_only=manual_send):
+                    receipt = await deliver(connector, outbound, actor_id, subject_id, payload)
             else:
-                receipt = await connector.send(outbound)
+                with diag.scope(owner_only=manual_send):
+                    receipt = await connector.send(outbound)
         except ChannelError as exc:
             state = (
                 OperationState.uncertain
@@ -437,6 +449,7 @@ class DeliveryService:
             )
             self._session.add(row)
             await self._session.flush()
+            record_delivery(exc.kind.value)
             return DeliveryOutcome(
                 operation_id=operation.id, state=state, receipt=row, detail=exc.message
             )
@@ -465,6 +478,7 @@ class DeliveryService:
         )
         self._session.add(row)
         await self._session.flush()
+        record_delivery(receipt.state.value)
         return DeliveryOutcome(
             operation_id=operation.id,
             state=OperationState(operation.state),
@@ -661,6 +675,13 @@ class DeliveryService:
         )
         self._session.add(row)
         await self._session.flush()
+        diag.record(
+            "platform", "reconcile",
+            {OperationState.succeeded.value: "recovered", OperationState.uncertain.value: "unknown"}
+            .get(operation.state, "failed"),
+            stage="receipt", code=receipt.state.value, call_id=operation_id,
+            instance_id=getattr(connector, "instance_id", None),
+        )
         return DeliveryOutcome(
             operation_id=operation_id,
             state=OperationState(operation.state),

@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
+from ling.ops import diagnostics as diag
 from ling.ports.channel import ChannelError, ChannelErrorKind
 
 from .business import decode_download_stream
@@ -65,6 +66,7 @@ class _Call:
     future: asyncio.Future[dict]
     limit: int
     started: bool = False
+    failure_code: str = ""
     frames: list[bytes] = field(default_factory=list)
     size: int = 0
 
@@ -154,10 +156,20 @@ class Session:
                     call.started = True
                     await self.socket.send(payload)
                 return await call.future
-        except ChannelError:
-            raise
-        except Exception:
-            raise _failure(action, call.started) from None
+        except Exception as exc:
+            failure = exc if isinstance(exc, ChannelError) else _failure(action, call.started)
+            # Record in the requesting task. The socket reader is shared by unrelated calls.
+            code = call.failure_code or ("timeout" if isinstance(exc, TimeoutError) else
+                                         "connection_lost" if self.closed else failure.kind.value)
+            diag.record(
+                "platform", "ws", "unknown" if failure.kind is ChannelErrorKind.uncertain else "failed",
+                stage="login" if action == "get_login_info" else "receipt" if call.started else "write",
+                code=code, called=call.started, connection_id=diag.digest_ref(self.key),
+                instance_id=getattr(self.owner.connector, "instance_id", None),
+            )
+            if failure is exc:
+                raise
+            raise failure from None
         finally:
             self.write_bytes -= size
             self.pending.pop(echo, None)
@@ -176,6 +188,7 @@ class Session:
         if not self.owner.legacy and "self_id" in body:
             account = self.owner.expected or self.asserted or login_id(body)
             if not account or _id(body["self_id"]) != account:
+                call.failure_code = "account_mismatch"
                 self.owner.block("account_mismatch")
                 self.owner.connector._login_account_mismatch = True
                 self.end()
@@ -184,6 +197,7 @@ class Session:
         # NapCat marks ordinary replies as normal-action. Other OneBot peers omit the field.
         if (size > call.limit or ("action" in body and body["action"] != call.action)
                 or (call.action not in STREAMS and body.get("stream", "normal-action") != "normal-action")):
+            call.failure_code = "invalid_receipt"
             call.future.set_exception(_failure(call.action, True))
             return
         if call.action in STREAMS and body.get("status") == "ok":
@@ -208,6 +222,7 @@ class Session:
         if (call.action in SEND and body.get("status") == "ok"
                 and type(body.get("retcode")) is int and body["retcode"] == 0):
             if not isinstance(data, dict) or not _id(data.get("message_id"), signed=True):
+                call.failure_code = "missing_message_id"
                 call.future.set_exception(_failure(call.action, True))
                 return
             self.owner.actions["last_confirmed_send_at"] = _now()
@@ -412,7 +427,14 @@ class WsTransport:
                     return
                 if session.verified:
                     monitor = asyncio.create_task(session.monitor(), name="onebot-account-check")
-            yield session
+            with diag.scope(fresh=True, connection_id=diag.digest_ref(session.key),
+                            instance_id=getattr(self.connector, "instance_id", None)):
+                diag.record("platform", "connection", "succeeded", stage="connected")
+                try:
+                    yield session
+                finally:
+                    diag.record("platform", "connection", "cancelled" if self.stopped else "unknown",
+                                stage="disconnected", code="stopped" if self.stopped else "connection_lost")
         finally:
             session.end()
             if monitor is not None:

@@ -193,7 +193,8 @@ async def _publish_processing(
     protocol_at_self: bool | None = None,
     protocol_has_at: bool | None = None,
 ) -> None:
-    from ling.inbound_diagnostics import publish_inbound
+    from ling.inbound_diagnostics import REASONS, publish_inbound
+    from ling.ops import diagnostics as diag
 
     status, reason = _processing_status(result)
     primary = result.processing_message_id or (bridge.diagnostic_message_id if bridge else None)
@@ -219,6 +220,21 @@ async def _publish_processing(
         "asr_id": result.processing_asr_id,
         "hard_rule": result.processing_hard_rule,
     }
+    if status != "unknown":
+        queued = any(common[k] for k in ("ticket_id", "defer_id", "pending_id", "asr_id"))
+        outcome = {
+            "processing": "started", "model_silence": "skipped", "rule_skip": "skipped",
+            "waiting": "queued" if queued else "waiting", "delivered": "succeeded",
+            "delivery_unknown": "unknown",
+        }.get(status, "failed")
+        if status == "send_failed" and result.parts_sent:
+            outcome = "partial"
+        diag.record(
+            "dialogue", "inbound", outcome, stage=result.processing_stage or status,
+            code=reason if reason in REASONS else "unknown", turn_id=common["turn_id"],
+            is_group=group, parts_sent=common["parts_sent"], parts_total=common["parts_total"],
+            executed=False if status in {"generation_failed", "provider_failed"} and not result.parts_sent else None,
+        )
     wake_source = bridge.diagnostic_wake_source_id if bridge else None
     await publish_inbound(
         scope=scope, event_id=envelope.external_event_id,
@@ -543,8 +559,17 @@ async def _ordinary_inbound(app: Any, connector: Any, payload: dict, envelope: A
     from ling.kernel.bridge import BridgeResult, InboundBridge, WindowOriginConflictError
 
     connector_instance = connector.instance_id  # type: ignore[attr-defined]
+    from ling.inbound_diagnostics import event_diagnostic_id
+    from ling.ops import diagnostics as diag
+
     event_scope = _connector_event_scope(connector_instance, trusted_instance_key)
-    async with session_scope() as session:
+    entry_id = event_diagnostic_id(event_scope, envelope.external_event_id) if not _resume else None
+    async with contextlib.AsyncExitStack() as stack:
+        stack.enter_context(diag.scope(
+            instance_id=trusted_instance_key[1] if trusted_instance_key else connector_instance,
+            entry_id=entry_id, is_group=is_group_window_ref(envelope.window_ref),
+        ))
+        session = await stack.enter_async_context(session_scope())
         conversation = ConversationService(session)
         claimed = None if _resume or preclaimed else await conversation.claim_event(
             scope=event_scope,
@@ -752,14 +777,12 @@ async def _ordinary_inbound(app: Any, connector: Any, payload: dict, envelope: A
         # 行为日志：**她这一侧**发生了什么。放在这里而不是 bridge 内部，
         # 是因为 inbound_intake 是所有渠道的唯一汇合点——放 bridge 里，
         # QQ 官方机器人那条路会漏。
-        from ling.inbound_diagnostics import event_diagnostic_id
-
         _log_inbound_behavior(
             envelope,
             result,
             is_group=is_group_window_ref(envelope.window_ref),
             platform=trusted_instance_key[0] if trusted_instance_key else None,
-            inbound_diagnostic_id=event_diagnostic_id(event_scope, envelope.external_event_id) if not _resume else None,
+            inbound_diagnostic_id=entry_id,
         )
 
     if not _resume and result.accepted and result.decision != "media_only":
@@ -1070,6 +1093,7 @@ def _log_inbound_behavior(
             outcome=outcome,
             attributes={
                 "scene": scene,
+                "diagnosed": _processing_status(result)[0] != "unknown",
                 "window_ref": envelope.window_ref,
                 "external_event_id": envelope.external_event_id,
                 **({"inbound_diagnostic_id": inbound_diagnostic_id} if inbound_diagnostic_id else {}),

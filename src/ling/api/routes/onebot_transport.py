@@ -171,7 +171,13 @@ async def check_transport(request: Request, instance_id: str, body: TransportChe
     if generation != body.expected_generation:
         raise LingError(ErrorCode.conflict, "配置已变化，请刷新后再检查", status_code=409)
 
-    def failure(reason: str) -> dict:
+    from ling.ops import diagnostics as diag
+
+    stage = "configuration"
+
+    def failure(reason: str, code: str = "invalid_configuration") -> dict:
+        diag.record("platform", "transport", "failed", stage=stage, code=code,
+                    instance_id=instance_id, owner_only=True)
         return {"ok": False, "reason": reason, "account_id": None, "generation": generation,
                 "transport_check_id": None, "instance_id": instance_id}
 
@@ -196,21 +202,30 @@ async def check_transport(request: Request, instance_id: str, body: TransportChe
     await session.commit()
     try:
         async with asyncio.timeout(connector._config.timeout_seconds):
-            identity = await transport.call("get_login_info", {}, timeout=connector._config.timeout_seconds)
-            if login_id(identity) != account or login_id(await connector._call_http("get_login_info", {})) != account:
-                return failure("HTTP、WebSocket 和配置中的登录账号未能核对一致")
-    except (ChannelError, TimeoutError):
-        return failure("未能通过原连接核对账号，请检查 HTTP 服务和双向 WebSocket 回执")
+            stage = "ws_login"
+            with diag.scope(owner_only=True, instance_id=instance_id):
+                identity = await transport.call("get_login_info", {}, timeout=connector._config.timeout_seconds)
+            if login_id(identity) != account:
+                return failure("HTTP、WebSocket 和配置中的登录账号未能核对一致", "account_mismatch")
+            stage = "http_login"
+            if login_id(await connector._call_http("get_login_info", {})) != account:
+                return failure("HTTP、WebSocket 和配置中的登录账号未能核对一致", "account_mismatch")
+    except (ChannelError, TimeoutError) as exc:
+        return failure("未能通过原连接核对账号，请检查 HTTP 服务和双向 WebSocket 回执",
+                       "timeout" if isinstance(exc, TimeoutError) else "login_unconfirmed")
+    stage = "worker"
     if not await check_worker(request.app, instance_id):
-        return failure("后台服务尚未通过同一条连接完成只读检查")
+        return failure("后台服务尚未通过同一条连接完成只读检查", "worker_unavailable")
+    stage = "recheck"
     if (not connection or transport.connection_id != connection or not transport.ready
             or runtime.connector("onebot", instance_id) is not connector):
-        return failure("检查期间连接发生了变化，请重新检查")
+        return failure("检查期间连接发生了变化，请重新检查", "connection_changed")
     checks = _checks(request)
     if len(checks) >= 128:
         checks.pop(next(iter(checks)))
     key = secrets.token_urlsafe(32)
     checks[key] = _Check(time.monotonic() + REPORT_TTL, owner, instance_id, generation,
                          body.target_mode, body.listener, account, connection)
+    diag.record("platform", "transport", "succeeded", stage=stage, instance_id=instance_id, owner_only=True)
     return {"ok": True, "account_id": account, "reason": None, "generation": generation,
             "instance_id": instance_id, "transport_check_id": key, "expires_in": REPORT_TTL}
