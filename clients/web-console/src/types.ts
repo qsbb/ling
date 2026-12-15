@@ -52,12 +52,14 @@ export interface SessionRecord {
    * 旧服务端没有这个字段，所以可选。
    */
   contact_unavailable?: 'left' | 'kicked' | 'friend_deleted' | null;
-  /** Phase 2 服务端权威摘要与未读游标（旧服务端缺失时回退本地基线）。 */
+  /** 服务端会话摘要。 */
   last_message_preview?: string | null;
   last_message_at?: string | null;
   last_message_role?: 'user' | 'actor' | 'system' | null;
   latest_sequence?: number;
+  /** 网页对话中用户的已读游标。 */
   last_read_sequence?: number | null;
+  /** 平台会话为 Ling 还没读的入站消息数，网页对话为用户未读数。 */
   unread_count?: number;
 }
 

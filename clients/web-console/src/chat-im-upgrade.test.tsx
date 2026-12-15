@@ -118,6 +118,7 @@ describe('SessionSidebar IM 升级', () => {
       peer_id: '100200400',
       pinned: true,
       message_count: 42,
+      unread_count: 3,
     }),
     makeSession({
       session_id: 'w1',
@@ -149,7 +150,7 @@ describe('SessionSidebar IM 升级', () => {
         onRename={async () => true}
         onPin={async () => undefined}
         onMove={async () => undefined}
-        unreadBySession={{ g1: 3, w1: 0 }}
+        unreadBySession={{ g1: 9, p1: 4, w1: 0 }}
         lastPreviewBySession={{ g1: '今晚开会吗？' }}
       />,
     );
@@ -158,7 +159,8 @@ describe('SessionSidebar IM 升级', () => {
     expect(document.body.textContent).not.toContain(GROUP_KEY);
     // 展示最后摘要与未读角标（0 不显示）
     expect(screen.getByText('今晚开会吗？')).toBeTruthy();
-    expect(screen.getByText('3')).toBeTruthy();
+    // 平台只用 Ling 的未读数。即使本地有旧计数，服务端没报的会话也不补角标。
+    expect(screen.getAllByTestId('session-unread-badge').map((el) => el.textContent)).toEqual(['3']);
 
     const search = screen.getByTestId('session-search-input') as HTMLInputElement;
     fireEvent.change(search, { target: { value: '100200400' } });
@@ -214,7 +216,7 @@ describe('SessionSidebar IM 升级', () => {
     expect(screen.getByTestId('session-filter-all')).toBeTruthy();
   });
 
-  it('右键菜单支持标为已读、归档以及 Escape 关闭', async () => {
+  it('仅网页会话支持手动标为已读，平台会话可归档或关闭菜单', async () => {
     const onMarkRead = vi.fn();
     const onArchive = vi.fn(async () => undefined);
     vi.spyOn(window, 'confirm').mockReturnValue(true);
@@ -231,7 +233,7 @@ describe('SessionSidebar IM 升级', () => {
         onRename={async () => true}
         onPin={async () => undefined}
         onMove={async () => undefined}
-        unreadBySession={{ g1: 2 }}
+        unreadBySession={{ w1: 2 }}
         onMarkRead={onMarkRead}
         onArchive={onArchive}
       />,
@@ -241,7 +243,8 @@ describe('SessionSidebar IM 升级', () => {
     fireEvent.contextMenu(rowTarget, { clientX: 120, clientY: 160 });
 
     const menu = screen.getByRole('menu');
-    expect(menu).toBeTruthy();
+    expect(within(menu).getByRole('menuitem', { name: /归档/ })).toBeTruthy();
+    expect(within(menu).queryByRole('menuitem', { name: /已读/ })).toBeNull();
 
     // 长按松手发出的兼容鼠标事件不能关菜单，下一次真正的外部点击才关。
     fireEvent.mouseDown(rowTarget);
@@ -256,11 +259,11 @@ describe('SessionSidebar IM 升级', () => {
       expect(screen.queryByRole('menu')).toBeNull();
     });
 
-    // 再次右键 -> 标为已读
-    fireEvent.contextMenu(rowTarget, { clientX: 120, clientY: 160 });
+    // 同一列表中，网页会话保留手动已读。
+    fireEvent.contextMenu(screen.getByText('深夜聊天'), { clientX: 120, clientY: 160 });
     const markReadItem = within(screen.getByRole('menu')).getByRole('menuitem', { name: /已读/ });
     fireEvent.click(markReadItem);
-    expect(onMarkRead).toHaveBeenCalledWith('g1');
+    expect(onMarkRead).toHaveBeenCalledWith('w1');
 
     // 再次右键 -> 归档（兼容二次确认按钮或 window.confirm）
     fireEvent.contextMenu(rowTarget, { clientX: 120, clientY: 160 });

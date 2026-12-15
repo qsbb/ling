@@ -90,3 +90,80 @@ it.each(['private', 'group'])('updates an open %s chat and keeps Ling’s status
     expect(reads).toBeGreaterThan(1);
   } finally { await context.close(); }
 }, 30000);
+
+it.each([1440, 375])('平台会话在 %ipx 只跟随 Ling 的阅读进度', async (width) => {
+  const context = await browser.newContext({ viewport: { width, height: 860 } });
+  const page = await context.newPage();
+  const reads: string[] = [];
+  const group = {
+    session_id: 'group', window_id: 'group', channel: 'onebot', title: 'qq:group:100200300',
+    display_name: '测试群', archived: false, created_at: DATE, updated_at: DATE,
+    message_count: 7, latest_sequence: 7, unread_count: 3,
+  };
+  const direct = { ...group, session_id: 'dm', window_id: 'dm', title: 'qq:private:100200301',
+    display_name: '测试好友', unread_count: 1 };
+  try {
+    await page.clock.install();
+    await page.route('**/*', async (route) => {
+      const { origin: host, pathname } = new URL(route.request().url());
+      if (host !== origin) return route.abort();
+      if (pathname === '/v1/auth/me') return route.fulfill({ json: { user: {
+        id: 'owner', username: 'fixture', role: 'owner', subject_id: 'self',
+      }, config_revision: 1, csrf_token: 'fixture', test_mode: false } });
+      if (pathname === '/v1/sessions') return route.fulfill({ json: { sessions: [group, direct] } });
+      if (pathname === '/v1/sessions/group/send') {
+        group.message_count++;
+        group.latest_sequence++;
+        return route.fulfill({ json: { state: 'sent', message_id: 'sent', detail: null } });
+      }
+      if (pathname.endsWith('/read')) reads.push(pathname);
+      if (pathname.startsWith('/v1/')) return route.fulfill({ json: {
+        messages: [], active_turn: null, voices: [], proposals: [],
+      } });
+      return route.continue();
+    });
+    const openList = async () => {
+      if (width === 375) await page.getByRole('button', { name: '打开会话列表' }).click();
+    };
+    const badges = () => page.getByTestId('session-unread-badge').allTextContents();
+    const row = page.locator('[data-session-id="group"]');
+    await page.goto(origin + '/s/dm');
+    await page.getByPlaceholder('以 Ling 发送到测试好友').waitFor();
+    await openList();
+    expect(await badges()).toEqual(['3', '1']);
+    await row.locator('.session__main').click();
+    const input = page.getByPlaceholder('以 Ling 发送到测试群');
+    await input.fill('后台代发');
+    await input.press('Enter');
+    await input.waitFor();
+    await openList();
+    await row.getByText('8 条').waitFor();
+    expect(await badges()).toEqual(['3', '1']);
+    expect(await row.getByTestId('session-unread-badge').isVisible()).toBe(true);
+    await row.getByRole('button', { name: '更多操作：测试群' }).click();
+    const menu = row.getByRole('menu');
+    expect(await menu.getByRole('menuitem', { name: /会话信息/ }).count()).toBe(1);
+    expect(await menu.getByRole('menuitem', { name: /标为已读/ }).count()).toBe(0);
+
+    await page.reload();
+    await input.waitFor();
+    await openList();
+    expect(await badges()).toEqual(['3', '1']);
+    // 当前打开的会话收到消息后也要累计未读。
+    group.message_count++;
+    group.latest_sequence++;
+    group.unread_count++;
+    await page.clock.fastForward(5_000);
+    await expect.poll(badges).toEqual(['4', '1']);
+
+    // 只变未读数，最新消息和总条数都没有变化。
+    group.unread_count = 2;
+    await page.clock.fastForward(5_000);
+    await expect.poll(badges).toEqual(['2', '1']);
+    group.unread_count = 0;
+    await page.clock.fastForward(5_000);
+    await expect.poll(badges).toEqual(['1']);
+    expect(await row.getByTestId('session-unread-badge').count()).toBe(0);
+    expect(reads).toEqual([]);
+  } finally { await context.close(); }
+}, 30_000);

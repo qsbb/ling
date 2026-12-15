@@ -18,7 +18,7 @@ import {
 } from './voiceMessages';
 import type { VoiceMessageView } from './components/VoicePlayer';
 import { newClientTurnId } from './format';
-import { navigate, routePath } from './route';
+import { navigate, routePath, sessionMode } from './route';
 import { consumeSse, StreamAbortError, StreamTimeoutError } from './sse';
 import { buildRecoveredFinal, followTurnResume } from './turnResume';
 import {
@@ -612,8 +612,10 @@ export function useChat(
     (sessionId: string, explicit: boolean) => {
       if (!sessionId) return;
       const found = sessionsRef.current.find((item) => item.session_id === sessionId);
+      // 平台消息由 Ling 逐条阅读，后台打开或滚动都不能推进已读。
+      if (!found || sessionMode(found) === 'platform') return;
       const knownCount =
-        found && typeof found.message_count === 'number' && Number.isFinite(found.message_count)
+        typeof found.message_count === 'number' && Number.isFinite(found.message_count)
           ? Math.max(0, Math.trunc(found.message_count))
           : null;
       if (knownCount !== null) {
@@ -635,15 +637,14 @@ export function useChat(
       const activeMaxSeq =
         currentIdRef.current === sessionId ? maxSequenceFromMessages(messagesRef.current) : 0;
       const serverLatestSeq =
-        found && typeof found.latest_sequence === 'number' && Number.isFinite(found.latest_sequence)
+        typeof found.latest_sequence === 'number' && Number.isFinite(found.latest_sequence)
           ? Math.max(0, Math.trunc(found.latest_sequence))
           : 0;
       const hasServerCursor =
-        found !== undefined &&
-        (typeof found.latest_sequence === 'number' || typeof found.unread_count === 'number');
+        typeof found.latest_sequence === 'number' || typeof found.unread_count === 'number';
       const targetSeq = Math.max(serverLatestSeq, activeMaxSeq, knownCount ?? 0);
 
-      if (found && (found.unread_count ?? 0) > 0) {
+      if ((found.unread_count ?? 0) > 0) {
         setSessions((prev) =>
           prev.map((item) =>
             item.session_id === sessionId
@@ -659,8 +660,8 @@ export function useChat(
 
       if (explicit) {
         reportReadToServer(sessionId, targetSeq, true);
-      } else if (hasServerCursor && (targetSeq > 0 || (found?.unread_count ?? 0) > 0)) {
-        reportReadToServer(sessionId, targetSeq, (found?.unread_count ?? 0) > 0);
+      } else if (hasServerCursor && (targetSeq > 0 || (found.unread_count ?? 0) > 0)) {
+        reportReadToServer(sessionId, targetSeq, (found.unread_count ?? 0) > 0);
       }
     },
     [reportReadToServer],
@@ -748,7 +749,7 @@ export function useChat(
       seen.add(item.session_id);
       return true;
     });
-    const unique = mode ? all.filter((item) => ((item.channel ?? 'web') === 'web') === (mode === 'agent')) : all;
+    const unique = mode ? all.filter((item) => sessionMode(item) === mode) : all;
     const focused = sessionsRef.current.find((item) => item.session_id === currentIdRef.current);
     if (focused?.current_session_id && !unique.some((item) => item.session_id === focused.session_id)) {
       unique.push(focused);
@@ -756,20 +757,21 @@ export function useChat(
     sessionsRef.current = unique;
     setSessions(unique);
 
-    // 优先采用 Phase 2 服务端权威摘要与未读数，旧服务端回退到本地 message_count 基线。
+    // 两类会话共用摘要，只有网页对话维护浏览器的已读游标和旧版条数基线。
     const activeId = currentIdRef.current;
     const nextSeen = { ...seenCountsRef.current };
     let seenChanged = false;
     const nextUnread: Record<string, number> = {};
     const serverPreviews: Record<string, string> = {};
     for (const item of unique) {
+      if (typeof item.last_message_preview === 'string' && item.last_message_preview.trim()) {
+        serverPreviews[item.session_id] = item.last_message_preview.trim();
+      }
+      if (sessionMode(item) === 'platform') continue;
       const count =
         typeof item.message_count === 'number' && Number.isFinite(item.message_count)
           ? Math.max(0, Math.trunc(item.message_count))
           : 0;
-      if (typeof item.last_message_preview === 'string' && item.last_message_preview.trim()) {
-        serverPreviews[item.session_id] = item.last_message_preview.trim();
-      }
       const hasServerUnread =
         typeof item.unread_count === 'number' && Number.isFinite(item.unread_count);
       const recorded = nextSeen[item.session_id];
@@ -1036,7 +1038,7 @@ export function useChat(
           setSessions(sessionsRef.current);
         }
         if (selected && mode) {
-          const selectedMode = (selected.channel ?? 'web') === 'web' ? 'agent' : 'platform';
+          const selectedMode = sessionMode(selected);
           if (mode !== selectedMode) {
             navigate(routePath({ name: selectedMode === 'agent' ? 'agentChat' : 'chat',
               sessionId: selected.session_id }) + window.location.search, { replace: true });
@@ -1046,7 +1048,7 @@ export function useChat(
         if (target && !selected) target = null;
         if (!target) {
           const visible = mode
-            ? list.filter((item) => ((item.channel ?? 'web') === 'web') === (mode === 'agent'))
+            ? list.filter((item) => sessionMode(item) === mode)
             : list;
           if (visible.length > 0) {
             target = visible[0]!.session_id;
@@ -1086,7 +1088,7 @@ export function useChat(
   }, [routeSessionId, mode, routeName, loadMessages, loadRecallProposals, loadSessions, loadVoices, commitLive, syncSessionReadState]);
 
   useEffect(() => {
-    if (!currentId) return;
+    if (!currentId && (mode !== 'platform' || bootstrapping)) return;
     let cancelled = false;
     let timer: number;
     async function refreshList() {
@@ -1100,7 +1102,7 @@ export function useChat(
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [currentId, loadSessions]);
+  }, [currentId, mode, bootstrapping, loadSessions]);
 
   useEffect(
     () => () => {
@@ -2062,7 +2064,7 @@ export function useChat(
           const remaining =
             refreshed?.filter((item) => item.session_id !== sessionId && !item.archived) ??
             sessionsRef.current.filter((item) => item.session_id !== sessionId && !item.archived);
-          const next = remaining.find((item) => !mode || ((item.channel ?? 'web') === 'web') === (mode === 'agent'));
+          const next = remaining.find((item) => !mode || sessionMode(item) === mode);
           if (next) {
             navigate(routePath({ name: routeName, sessionId: next.session_id }), { replace: true });
           }

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { copyPlainText } from '../clipboard';
 import { formatSessionTime } from '../format';
+import { sessionMode } from '../route';
 import type { SessionRecord, UserInfo } from '../types';
 import { ChatContextMenu, type ContextMenuItem } from './chat/ChatContextMenu';
 import {
@@ -500,7 +501,7 @@ export function SessionSidebar({
         onSelect: () => startEdit(session),
       });
     }
-    if (onMarkRead) {
+    if (onMarkRead && sessionMode(session) === 'agent') {
       items.push({
         id: 'mark-read',
         label: '标为已读',
@@ -659,12 +660,13 @@ export function SessionSidebar({
               const menuOpen = menu.openId === session.session_id;
               const detailOpen = detailId === session.session_id;
               const confirmingArchive = confirmArchiveId === session.session_id;
-              const unreadCount =
-                unreadBySession && session.session_id in unreadBySession
-                  ? (unreadBySession[session.session_id] ?? 0)
-                  : !active && typeof session.unread_count === 'number' && Number.isFinite(session.unread_count)
-                    ? Math.max(0, Math.trunc(session.unread_count))
-                    : 0;
+              const platform = sessionMode(session) === 'platform';
+              const unread = platform
+                ? session.unread_count
+                : unreadBySession?.[session.session_id] ?? (active ? 0 : session.unread_count);
+              const unreadCount = typeof unread === 'number' && Number.isFinite(unread)
+                ? Math.max(0, Math.trunc(unread)) : 0;
+              const unreadLabel = platform ? `Ling 还有 ${unreadCount} 条未读消息` : `${unreadCount} 条未读`;
               const serverPreview = (session.last_message_preview ?? '').trim();
               const localPreview = (lastPreviewBySession?.[session.session_id] ?? '').trim();
               const previewText = active && currentTyping
@@ -782,7 +784,8 @@ export function SessionSidebar({
                               <span
                                 className="session__unread"
                                 data-testid="session-unread-badge"
-                                aria-label={`${unreadCount} 条未读`}
+                                aria-label={unreadLabel}
+                                title={unreadLabel}
                               >
                                 {unreadCount > 99 ? '99+' : unreadCount}
                               </span>
@@ -834,7 +837,7 @@ export function SessionSidebar({
                               {session.pinned ? '取消置顶' : '置顶'}
                             </button>
                           ) : null}
-                          {onMarkRead ? (
+                          {onMarkRead && !platform ? (
                             <button
                               type="button"
                               role="menuitem"

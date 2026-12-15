@@ -4,7 +4,7 @@ import { copyPlainText } from '../clipboard';
 import { bubbleText } from '../displayText';
 import { formatClock, formatDuration } from '../format';
 import { usePersonaName } from '../personaName';
-import { navigate, routePath, useLocationHref } from '../route';
+import { navigate, routePath, sessionMode, useLocationHref } from '../route';
 import type { SendTurnOptions, UserInfo } from '../types';
 import { useChat, type UiMessage } from '../useChat';
 import { Composer } from './Composer';
@@ -443,16 +443,17 @@ export function ChatPage({
     [inspectorTab, closeInspector, promptOpenKey],
   );
 
-  // 切入有未读计数的会话时主动同步已读游标并清零未读角标。
+  // 只有网页对话的未读数跟随后台用户的阅读进度。
+  const canMarkRead = session !== null && sessionMode(session) === 'agent';
   useEffect(() => {
-    if (!chat.currentId || chat.bootstrapping) return;
+    if (!canMarkRead || !chat.currentId || chat.bootstrapping) return;
     const hasUnread =
       (chat.unreadBySession[chat.currentId] ?? 0) > 0
       || (session?.unread_count ?? 0) > 0;
     if (hasUnread) {
       chat.markSessionRead(chat.currentId);
     }
-  }, [chat.currentId, chat.bootstrapping, chat.unreadBySession, chat.markSessionRead, session?.unread_count]);
+  }, [canMarkRead, chat.currentId, chat.bootstrapping, chat.unreadBySession, chat.markSessionRead, session?.unread_count]);
 
   const scrollToBottom = useCallback(() => {
     const node = listRef.current;
@@ -460,7 +461,7 @@ export function ChatPage({
     isNearBottomRef.current = true;
     setIsNearBottom(true);
     setUnreadWhileScrolledUp(0);
-    if (chat.currentId) {
+    if (canMarkRead && chat.currentId) {
       chat.markSessionRead(chat.currentId);
     }
     if (!node) return;
@@ -469,7 +470,7 @@ export function ChatPage({
     } else {
       node.scrollTop = node.scrollHeight;
     }
-  }, [chat]);
+  }, [canMarkRead, chat]);
 
   const handleSend = useCallback(
     (text: string, options?: SendTurnOptions) => {

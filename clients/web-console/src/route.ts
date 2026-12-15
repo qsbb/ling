@@ -1,4 +1,10 @@
 import { useSyncExternalStore } from 'react';
+import type { SessionRecord } from './types';
+
+/** 路由、已读游标和列表角标共用同一条渠道边界。 */
+export function sessionMode(session: SessionRecord): 'agent' | 'platform' {
+  return (session.channel ?? 'web') === 'web' ? 'agent' : 'platform';
+}
 
 export type Route =
   | { name: 'dashboard' }
