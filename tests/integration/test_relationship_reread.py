@@ -10,9 +10,11 @@ from sqlalchemy import select
 from ling import worker
 from ling.domains.activity.service import ActivityService
 from ling.infra.db import session_scope
-from ling.infra.models import Message, RelationshipEvent, utcnow
+from ling.infra.models import IdempotencyKey, Message, OutboxEvent, RelationshipEvent, utcnow
+from ling.kernel import independent_activity, solitude
 from ling.models.router import StreamOutcome
 from ling.ports.model import ModelChunk
+from tests.integration.test_life_model_routing import publish, target
 from tests.integration.test_life_timeline import _insert_plan, _insert_segment
 from tests.integration.test_relationship_reflection import _packet
 from tests.integration.test_relationship_reflection import extractor as extractor
@@ -20,10 +22,11 @@ from tests.integration.test_relationship_reflection import extractor as extracto
 pytestmark = pytest.mark.w0_web
 
 
-@pytest.mark.parametrize("action", ["reread", "rest", "revoked", "unchanged"])
+@pytest.mark.parametrize("action", ["reread", "rest", "revoked", "keep", "pass", "empty"])
 async def test_role_chooses_whether_to_reconsider_and_cannot_revive_a_source(
     logged_in, extractor, monkeypatch, action,
 ):
+    await publish(logged_in.client, {"profiles": [{"profile": "memory.extract", **target("memorize")}]})
     window = (await logged_in.client.post("/v1/sessions", json={"title": "校稿"})).json()["session_id"]
     packet = await _packet(logged_in, window, "我们一起看了河岸那段")
     extractor.answer = '[{"relationship":{"view":"我愿意请她校对"}}]'
@@ -37,6 +40,10 @@ async def test_role_chooses_whether_to_reconsider_and_cannot_revive_a_source(
         start = await ActivityService(db, actor_id=logged_in.settings.actor_id).start_for_segment(
             segment_id=segment_id, kind="rest", now=now,
         )
+        aid = start.activity.activity_id
+        await independent_activity.offer(db, actor=logged_in.settings.actor_id, activity_id=aid, now=now)
+        await db.flush()
+        payload = (await db.get_one(OutboxEvent, f"offer_{aid}")).payload
         ids = set(await db.scalars(select(Message.id)))
         before = (await db.scalars(select(RelationshipEvent).where(
             RelationshipEvent.kind == "subjective_view",
@@ -50,27 +57,32 @@ async def test_role_chooses_whether_to_reconsider_and_cannot_revive_a_source(
             if profile == "life.action":
                 assert "河岸" not in prompt and "请她校对" not in prompt
                 if "reread" in prompt:
-                    assert "action 取 act、rest 或 reread" in prompt and "action 取 act 或 rest" not in prompt
+                    assert "action 取 act、rest、reflect 或 reread" in prompt and "action 取 act 或 rest" not in prompt
                 if "reread" not in prompt:
                     answer = {"action": "rest"}
                 else:
                     answer = {"action": "rest" if action == "rest" else "reread"}
             else:
-                assert profile == "memory.extract" and "请她校对" in prompt and "河岸" in prompt
+                assert profile == "reflection" and "请她校对" in prompt and "河岸" in prompt
                 if action == "revoked":
                     async with session_scope() as db:
                         row = await db.scalar(select(Message).where(Message.role == "user"))
                         row.recalled_at = utcnow()
                 assert "不用打分" in prompt and "uncertainty" in prompt
-                answer = {} if action == "unchanged" else {"relationship": "读稿时我也想听不同意见"}
+                if action in {"keep", "pass"}:
+                    answer = {"outcome": action}
+                else:
+                    answer = {} if action == "empty" else {"relationship": "读稿时我也想听不同意见"}
             yield ModelChunk(delta=json.dumps(answer), done=True, finish_reason="stop"), StreamOutcome()
 
     monkeypatch.setattr(worker, "_MEMORY_ROUTER", Route())
-    payload = {"source_activity_id": start.activity.activity_id}
     await asyncio.gather(*(worker.handle_activity_intent_consider(payload) for _ in range(2)))
-    assert calls.count("memory.extract") == (0 if action == "rest" else 1)
+    assert calls.count("reflection") == (0 if action == "rest" else 1)
     async with session_scope() as db:
         assert set(await db.scalars(select(Message.id))) == ids
+        result = await db.scalar(select(IdempotencyKey.result_ref).where(IdempotencyKey.scope == solitude.DAY))
+        assert result == {"rest": None, "revoked": "source_changed", "reread": "revision",
+                          "empty": "invalid_response"}.get(action, action)
         revisions = list(await db.scalars(select(RelationshipEvent).where(
             RelationshipEvent.kind == "subjective_view", RelationshipEvent.id != before.id,
         )))

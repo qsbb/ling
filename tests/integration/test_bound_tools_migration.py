@@ -26,8 +26,9 @@ async def test_legacy_unknown_not_granted_or_replayed_across_upgrade_downgrade()
             def migrate(connection):
                 scripts = _scripts()
                 head = scripts.get_current_head()
-                assert head == "0140_persona_typing"
-                assert scripts.get_revision(head).down_revision == "0139_diagnostics"
+                assert head == "0141_solitude"
+                assert scripts.get_revision(head).down_revision == "0140_persona_typing"
+                assert scripts.get_revision("0140_persona_typing").down_revision == "0139_diagnostics"
                 assert scripts.get_revision("0139_diagnostics").down_revision == "0138_onebot_effects"
                 assert scripts.get_revision("0138_onebot_effects").down_revision == "0137_autonomy_defaults"
                 assert scripts.get_revision("0137_autonomy_defaults").down_revision == "0136_model_calls"
@@ -159,6 +160,19 @@ async def test_legacy_unknown_not_granted_or_replayed_across_upgrade_downgrade()
                     typing.upgrade()
                     assert query("SELECT revision FROM personas WHERE id='old'") == 7
                     assert query("SELECT typing_chars_per_second FROM personas WHERE id='old'") == 10
+
+                    solitude = scripts.get_revision("0141_solitude").module
+                    solitude.upgrade()
+                    assert query("SELECT count(*) FROM solitude_reflections") == 0
+                    solitude.downgrade()
+                    solitude.upgrade()
+                    connection.execute(sa.text("""
+                        INSERT INTO solitude_reflections (activity_id, actor_id, persona_id, kind, text, sources, created_at)
+                        VALUES ('activity','fixture','old','question','未决问题','{}',now())
+                    """))
+                    with pytest.raises(RuntimeError, match="独处反思"):
+                        solitude.downgrade()
+                    assert query("SELECT text FROM solitude_reflections") == "未决问题"
 
                     effects = scripts.get_revision("0138_onebot_effects").module
                     effects.upgrade()

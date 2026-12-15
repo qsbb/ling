@@ -5260,7 +5260,10 @@ async def handle_activity_intent_consider(payload: dict) -> None:
 
         await decide_activity(get_settings(), _MEMORY_ROUTER, clock=utcnow, **payload)
         return
-    await consider(get_settings(), _MEMORY_ROUTER, source_activity_id=payload["source_activity_id"], now=utcnow())
+    await consider(
+        get_settings(), _MEMORY_ROUTER, source_activity_id=payload["source_activity_id"], now=utcnow(),
+        reflection_generation=payload.get("reflection_generation"),
+    )
 
 
 @handler("qq.action.check_claim")

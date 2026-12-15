@@ -31,7 +31,7 @@ from ling.infra.models import (
     Window,
 )
 from ling.infra.security import SecretBox
-from ling.kernel import action_choice, activity_reading, activity_search
+from ling.kernel import action_choice, activity_reading, activity_search, solitude
 from ling.kernel import activity_continuity as continuity
 from ling.kernel.activity_focus import own_clues
 from ling.kernel.behavior import _unique_fields, request_behavior
@@ -122,6 +122,7 @@ def action_formats(actions: list[str]) -> str:
 async def _decision(
     settings: Settings, router: ModelRouter | None, prompt: str, data: dict, *,
     profile: str, action_tools=(), wire_rows=None, timeout: float = 20.0, speech_endpoint: str | None = None,
+    reflection_menu: solitude.Menu | None = None,
 ) -> dict:
     if router is None:
         return {}
@@ -134,6 +135,9 @@ async def _decision(
         ).effective()
         persona = await PersonaService(session).get_or_none(PersonaIdSnapshot(cfg.persona_id))
         context = {**_life_persona(persona), **data}
+        # Only this private decision can read the note. Never send it to a fallback.
+        if reflection_menu and reflection_menu.prior and await solitude.same_menu(session, settings, cfg, reflection_menu):
+            context["以前留给自己的话（可重新考虑）"] = reflection_menu.prior.render()
     if speech_endpoint is not None:
         cfg = cfg.for_speech(speech_endpoint)
     native = action_choice.use_native(router, cfg, profile, external=bool(action_tools))
@@ -152,6 +156,7 @@ async def _decision(
         profile == "life.action" and not action_tools
         and data.get("上一步真实结果") is None and "已核对的设备副本" not in data
         and not data.get("续接活动") and allows_model_fallback(cfg, profile)
+        and not (reflection_menu and reflection_menu.prior)
     )
     if not definitions:
         if "工具" in data:
@@ -242,13 +247,14 @@ async def offer(session: AsyncSession, *, actor: str, activity_id: str, now: dat
             id=f"offer_{activity_id}",
             topic=CONSIDER,
             available_at=now,
-            payload={"source_activity_id": activity_id},
+            payload={"source_activity_id": activity_id, "reflection_generation": await solitude.generation(session)},
         )
     )
 
 
 async def consider(
-    settings: Settings, router: ModelRouter | None, *, source_activity_id: str, now: datetime
+    settings: Settings, router: ModelRouter | None, *, source_activity_id: str, now: datetime,
+    reflection_generation: int | None = None,
 ) -> None:
     async with session_scope() as session:
         activity = await session.get(ActivityRow, source_activity_id)
@@ -286,22 +292,31 @@ async def consider(
             clues["可用能力"].append("阅读自己的作品")
             if local_workshop.writable(settings.data_dir, settings.actor_id):
                 clues["可用能力"].append("保存作品新版本")
-        from ling.kernel.relationship_reread import may_offer
-
-        can_read = router is not None and await may_offer(session, settings, now)
+        cfg = await solitude.config(session, settings)
+        menu = await solitude.menu(session, settings, cfg, activity_id=activity.id, now=now)
+        can_read = (router is not None and reflection_generation == menu.generation
+                    and await solitude.may_offer(session, settings, cfg, now)
+                    and await solitude.valid_lease(session, menu))
     motive = MOTIVE
     if can_read:
-        motive += "独自重读一段相处、重新考虑自己的看法且不联系任何人，选 reread。"
-    actions = "act、rest 或 reread" if can_read else "act 或 rest"
+        motive += (
+            "想独处时回顾自己的生活、作品或一个问题，选 reflect，可用 question 写下想弄清的事。"
+            "想重读一段相处、重新考虑自己的看法，选 reread。两种回想都不联系任何人。"
+        )
+    actions = "act、rest、reflect 或 reread" if can_read else "act 或 rest"
     motive += f"只返回 JSON，action 取 {actions}，选 act 时用 goal 写下一个具体目的。"
     choice = await _decision(
         settings, router, motive, {"刚开始的时段": title, **clues},
-        profile="life.action", timeout=MOTIVE_TIMEOUT_SECONDS,
+        profile="life.action", timeout=MOTIVE_TIMEOUT_SECONDS, reflection_menu=menu,
     )
-    if choice.get("action") == "reread" and can_read and router is not None:
-        from ling.kernel.relationship_reread import reconsider
+    if can_read and router is not None and choice.get("action") in ("reflect", "reread"):
+        if choice["action"] == "reflect":
+            if set(choice) <= {"action", "question"}:
+                await solitude.reflect(settings, router, selected=menu, now=now, question=choice.get("question"))
+        elif set(choice) == {"action"}:
+            from ling.kernel.relationship_reread import reconsider
 
-        await reconsider(settings, router, now=now)
+            await reconsider(settings, router, now=now, selected=menu)
         return
     goal = choice.get("goal")
     if choice.get("action") == "rest":
@@ -315,6 +330,8 @@ async def consider(
         return
     async with session_scope() as session:
         from ling.domains.intent.self_source import source_visibility
+        if menu.prior and not await solitude.same_menu(session, settings, await solitude.config(session, settings), menu):
+            return
         if not await source_visibility(session, actor=settings.actor_id, ref=ref, window_id=None, subject_id=None, kind="act"):
             diag.record("activity", "activity_decision", "denied", stage="authorize",
                         code="source_unavailable", executed=False, owner_only=True)

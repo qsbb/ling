@@ -14,6 +14,7 @@ def import_all_models() -> None:
         proactive_quota,
         qq_references,
         role_inheritance,
+        solitude,
         sticker_candidates,
         worldbook_scope,
     )
