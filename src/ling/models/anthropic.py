@@ -60,6 +60,8 @@ from ling.ports.model import (
     media_request_error,
 )
 
+DEFAULT_MAX_TOKENS = 4096
+
 
 class AnthropicProvider(ModelUsageTracker):
     provider_id: str
@@ -141,7 +143,7 @@ class AnthropicProvider(ModelUsageTracker):
             # Anthropic **要求** max_tokens 必填。不传会 400，而不是"不限制"。
             # 所以这里必须给一个值：用户设了上限就用它，没设就用一个足够大
             # 但仍是显式数字的值（4096），并在注释里说明这不是"不限制"。
-            "max_tokens": request.max_tokens or 4096,
+            "max_tokens": request.max_tokens or DEFAULT_MAX_TOKENS,
             "stream": True,
         }
         if system_parts:

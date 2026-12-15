@@ -20,6 +20,7 @@ from ling.models import call_evidence
 from ling.models.http_evidence import transport_code
 from ling.models.quota import TokenQuotaStore, estimate_tokens_for
 from ling.models.registry import ProviderRegistry, UnknownProviderError
+from ling.models.request_limits import limit_request
 from ling.models.tool_wire import ToolEndpointRejected, ToolOptionRejected
 from ling.ops.diagnostics import current_operation, current_trace, new_ref, record, scope
 from ling.ports.config import EffectiveConfig, ProfileBinding, ProviderConfig
@@ -216,8 +217,7 @@ class ModelRouter:
             return None
         if not config.can_fallback(binding):
             return None
-        # 回退候选只换"谁"，不换超时/额度：那些跟着 provider 走，
-        # 由 `_request_for` 从 ProviderConfig 里取。
+        # 这里只选择目标，消息和输出预算在发送时按实际候选重新计算。
         return ProfileBinding(
             profile=binding.profile,
             provider_id=binding.fallback_provider_id,
@@ -408,9 +408,6 @@ class ModelRouter:
                        called=False, **fields)
                 last_error=exc
                 continue
-            # 超时与输出上限属于**供应商**（"这家怎么连"），不属于职责。
-            # 拿不到供应商配置时退回 ModelRequest 的默认值：那种情况本身
-            # 会在 `_provider` 里报错，不该在这里再造一个静默分支。
             pcfg = config.providers.get(candidate.provider_id)
             quota_block = await self._quota_block(pcfg)
             if quota_block is not None:
@@ -443,7 +440,6 @@ class ModelRouter:
                 messages=messages,
                 # 温度不再由我们决定：不传 = 不发这个字段，用上游默认值。
                 temperature=None,
-                max_tokens=pcfg.max_output_effective() if pcfg is not None else None,
                 profile=profile,
                 config_revision=config.revision,
                 trace_id=trace_id,
@@ -452,6 +448,16 @@ class ModelRouter:
                 tool_choice=tool_choice,
                 parallel_tool_calls=parallel_tool_calls,
             )
+            if pcfg is not None:
+                try:
+                    # Start from the authorized input for *this* attempt, after
+                    # before_fallback has had a chance to refresh the action menu.
+                    request = limit_request(request, pcfg, evidence=step)
+                except ModelError as exc:
+                    # Local budget failure. No upstream call, quota or breaker penalty.
+                    evidence["result"] = step["result"] = "context_window_exceeded"
+                    last_error = exc
+                    continue
             outcome = StreamOutcome(target=target, fallback_used=index > 0)
             tool_tokens = 0
             started = time.monotonic()
@@ -508,7 +514,7 @@ class ModelRouter:
                 health.last_latency_ms = int(outcome.provider_wait_ms)
                 health.last_error = None
                 accounting_started = time.monotonic()
-                await self._record_usage(target, provider, messages, outcome, tool_tokens)
+                await self._record_usage(target, provider, request.messages, outcome, tool_tokens)
                 outcome.accounting_ms = (time.monotonic() - accounting_started) * 1000
                 return
             except asyncio.CancelledError:
@@ -713,15 +719,15 @@ class ModelRouter:
         request = ModelRequest(
             model_id=model_id,
             messages=[ChatMessageIn(role="user", content="Reply with OK.")],
-            # Reasoning and visible text can share this budget. Respect a smaller
-            # configured provider cap; stop reading as soon as visible text arrives.
-            max_tokens=min(
-                self.MODEL_PROBE_MAX_TOKENS, cfg.max_output_effective() or self.MODEL_PROBE_MAX_TOKENS,
-            ),
+            max_tokens=self.MODEL_PROBE_MAX_TOKENS,
             profile="dialogue.fast",
             config_revision=config.revision,
             timeout_seconds=min(cfg.timeout_seconds, 30.0),
         )
+        try:
+            request = limit_request(request, cfg)
+        except ModelError as exc:
+            return ProbeResult(ok=False, detail=exc.message, inconclusive=True)
         stream = provider.stream(request)
         started = time.monotonic()
         try:

@@ -1,0 +1,309 @@
+"""Exercise per-target limits at the HTTP boundary. No model service or network."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import replace
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+
+from ling.models.call_evidence import collect_calls
+from ling.models.quota import estimate_tokens_for
+from ling.models.registry import ProviderRegistry
+from ling.models.router import ModelRouter
+from ling.ports.config import EffectiveConfig, ProfileBinding, ProviderConfig, ProviderModel
+from ling.ports.model import (
+    ChatMessageIn,
+    ImagePart,
+    ModelError,
+    ModelTarget,
+    ProviderKind,
+    ProviderToolReplay,
+    ToolCall,
+    ToolDefinition,
+    VideoPart,
+)
+
+ROLE = "dialogue.fast"
+CURRENT = ChatMessageIn("user", "当前问题")
+SYSTEM = ChatMessageIn("system", "角色设定与当前受众边界")
+
+
+@pytest.fixture
+def sent(monkeypatch):
+    bodies = []
+
+    async def handle(request: httpx.Request):
+        body = json.loads(request.content)
+        bodies.append(body)
+        if body["model"] == "fail":
+            return httpx.Response(503)
+        if body["model"] == "retry" and "tool_choice" in body:
+            return httpx.Response(400, json={
+                "error": {"param": "tool_choice", "code": "unsupported_parameter"},
+            })
+        if request.url.path.endswith("/responses"):
+            events = [
+                {"type": "response.output_text.delta", "delta": "ok"},
+                {"type": "response.completed", "response": {}},
+            ]
+        elif request.url.path.endswith("/messages"):
+            events = [
+                {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "ok"}},
+                {"type": "message_stop"},
+            ]
+        else:
+            events = [{"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}]
+        return httpx.Response(
+            200, headers={"content-type": "text/event-stream"},
+            content="".join(f"data: {json.dumps(e)}\n\n" for e in events).encode(),
+        )
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx, "AsyncClient",
+        lambda **kwargs: client(transport=httpx.MockTransport(handle), **kwargs),
+    )
+    return bodies
+
+
+def _config(*models, kind="openai_compatible", cap=None, selected=None, backup=None):
+    provider = ProviderConfig(
+        "p", kind, base_url="https://mock.example.com/v1",
+        models=models, max_output_tokens=cap,
+    )
+    return EffectiveConfig(
+        revision=7, providers={"p": provider},
+        profiles={ROLE: ProfileBinding(
+            ROLE, "p", selected or models[0].model_id, "p" if backup else None, backup,
+        )},
+    )
+
+
+def _router(quota=None):
+    return ModelRouter(ProviderRegistry(lambda _: "synthetic"), quota=quota)
+
+
+async def _run(router, config, messages=None, **kwargs):
+    stream = router.stream(
+        config, profile=ROLE, messages=messages or [SYSTEM, CURRENT], **kwargs,
+    )
+    assert "".join([chunk.delta async for chunk, _ in stream]) == "ok"
+
+
+@pytest.mark.parametrize(("kind", "key", "default"), [
+    ("openai_compatible", "max_tokens", None),
+    ("chat_responses", "max_output_tokens", None),
+    ("anthropic", "max_tokens", 4096),
+])
+async def test_protocol_caps_inheritance_and_unlisted_model(sent, kind, key, default):
+    router = _router()
+    models = (
+        ProviderModel("fixed", max_output_tokens=128), ProviderModel("inherited"),
+        ProviderModel("larger", max_output_tokens=768),
+    )
+    for cap in (128, 512, -1):
+        for selected in ("fixed", "inherited", "larger", "unlisted"):
+            await _run(router, _config(*models, selected=selected, kind=kind, cap=cap))
+    assert [body.get(key) for body in sent] == [
+        128, 128, 128, 128,
+        128, 512, 512, 512,
+        128, default, 768, default,
+    ]
+    if default is None:
+        assert key not in sent[-1]
+    else:
+        # A configured large context must not increase the adapter's default output.
+        await _run(router, _config(ProviderModel("wide", context_window_tokens=64000), kind=kind))
+        assert sent[-1][key] == default
+
+
+async def test_same_model_id_on_another_provider_uses_its_own_limits(sent):
+    config = _config(ProviderModel("same", max_output_tokens=15))
+    second = replace(
+        config.providers["p"], provider_id="second",
+        models=(ProviderModel("same", max_output_tokens=88),),
+    )
+    config = replace(config, providers={"p": config.providers["p"], "second": second})
+    router = _router()
+    await _run(router, config)
+    await _run(router, replace(config, profiles={ROLE: ProfileBinding(ROLE, "second", "same")}))
+    assert [b["max_tokens"] for b in sent] == [15, 88]
+
+
+@pytest.mark.parametrize("smaller_first", [False, True])
+async def test_each_candidate_packs_original_history_and_uses_its_own_cap(sent, smaller_first):
+    windows = (128, 4096) if smaller_first else (4096, 128)
+    cfg = _config(
+        ProviderModel("fail", context_window_tokens=windows[0], max_output_tokens=24),
+        ProviderModel("backup", context_window_tokens=windows[1], max_output_tokens=47),
+        backup="backup",
+    )
+    old = [ChatMessageIn("user", "久" * 240), ChatMessageIn("assistant", "旧答")]
+    recent = [ChatMessageIn("user", "近"), ChatMessageIn("assistant", "近答")]
+    messages = [SYSTEM, *old, *recent, CURRENT]
+    refreshed = replace(SYSTEM, content="已复核的受众边界")
+
+    async def before_fallback():
+        messages[0] = refreshed
+
+    quota = AsyncMock()
+    with collect_calls("dialogue") as calls:
+        await _run(_router(quota), cfg, messages, before_fallback=before_fallback)
+    assert [b["max_tokens"] for b in sent] == [24, 47]
+    assert messages == [refreshed, *old, *recent, CURRENT]
+    attempts = calls.rows[0][1]["attempts"]
+    for i, (body, window) in enumerate(zip(sent, windows, strict=True)):
+        kept = [SYSTEM if not i else refreshed, *(old if window == 4096 else []), *recent, CURRENT]
+        assert body["messages"] == [{"role": m.role, "content": m.content} for m in kept]
+        assert attempts[i]["estimated_input_tokens"] + body["max_tokens"] <= window
+        assert attempts[i]["dropped_history_messages"] == (2 if window == 128 else 0)
+    # Without upstream usage, only the successful attempt's sent messages count.
+    quota.record.assert_awaited_once_with(
+        "p", estimate_tokens_for(kept, "ok"), estimated=True, profile=ROLE,
+    )
+
+
+async def test_reserve_before_adding_history_then_reduce_output_for_necessary_input(sent):
+    cfg = _config(ProviderModel("a", context_window_tokens=128, max_output_tokens=64))
+    old = [ChatMessageIn("user", "旧" * 70), ChatMessageIn("assistant", "答")]
+    # History fits on its own but not with the requested output reservation.
+    await _run(_router(), cfg, [*old, CURRENT])
+    assert sent[-1]["messages"] == [{"role": "user", "content": CURRENT.content}]
+    assert sent[-1]["max_tokens"] == 64
+    current = ChatMessageIn("user", "必" * 96)
+    await _run(_router(), cfg, [current])
+    assert sent[-1]["messages"][0]["content"] == current.content
+    assert 0 < sent[-1]["max_tokens"] <= 128 - 96
+    # An inherited provider ceiling larger than the whole window is not a request
+    # to remove every previous turn.
+    automatic = _config(ProviderModel("a", context_window_tokens=128), cap=200000)
+    await _run(_router(), automatic, [*old, CURRENT])
+    assert len(sent[-1]["messages"]) == 3
+    assert 0 < sent[-1]["max_tokens"] <= 128 - 70
+
+
+async def test_local_overflow_does_not_call_provider_or_trip_breaker(sent):
+    cfg = _config(
+        ProviderModel("small", context_window_tokens=32), ProviderModel("wide"), backup="wide",
+    )
+    messages = [replace(SYSTEM, content="私密标记" * 32), CURRENT]
+    router = _router()
+    with collect_calls("dialogue") as calls, pytest.raises(ModelError, match="上下文窗口不足") as error:
+        await _run(router, cfg, messages, allow_fallback=False)
+    assert not error.value.retriable
+    assert not sent and not calls.rows[0][1]["attempts"][0]["called"]
+    assert "私密标记" not in str(calls.rows) + str(error.value)
+    assert router.health_snapshot()["p/small"]["consecutive_failures"] == 0
+    await _run(router, cfg, messages)
+    assert [b["model"] for b in sent] == ["wide"]
+    assert sent[0]["messages"][0]["content"] == messages[0].content
+
+
+async def test_pinned_tool_continuation_preserves_batch_and_original_user_with_media(sent):
+    cfg = _config(
+        ProviderModel("wide"), ProviderModel("pinned", context_window_tokens=2048, max_output_tokens=39),
+        backup="pinned",
+    )
+    target = ModelTarget("p", "pinned", ROLE, cfg.revision, fallback_used=True)
+    call = ChatMessageIn("assistant", "", tool_calls=(
+        ToolCall("one", "lookup", "{}"), ToolCall("two", "lookup", "{}"),
+    ))
+    output = [
+        ChatMessageIn("tool", "结果乙", provider_call_id="two"),
+        ChatMessageIn("tool", "结果甲", provider_call_id="one"),
+    ]
+    media = ChatMessageIn("user", "附件", images=(ImagePart.from_bytes(b"image"),))
+    old = [ChatMessageIn("user", "旧" * 4000), ChatMessageIn("assistant", "过期")]
+    tools = (ToolDefinition("lookup", parameters={"properties": {}}),)
+    messages = [SYSTEM, *old, CURRENT, call, *output, media]
+    await _run(_router(), cfg, messages, tools=tools, pinned_target=target)
+    body, = sent
+    assert (body["model"], body["max_tokens"]) == ("pinned", 39)
+    sent_messages = body["messages"]
+    assert [m["role"] for m in sent_messages] == ["system", "user", "assistant", "tool", "tool", "user"]
+    assert sent_messages[1]["content"] == CURRENT.content
+    assert [m["id"] for m in sent_messages[2]["tool_calls"]] == ["one", "two"]
+    assert [m["tool_call_id"] for m in sent_messages[3:5]] == ["two", "one"]
+    assert sent_messages[5]["content"][1]["type"] == "image_url"
+    for protected in (CURRENT, *output):
+        oversized = list(messages)
+        oversized[messages.index(protected)] = replace(protected, content="必" * 4096)
+        with pytest.raises(ModelError, match="上下文窗口不足"):
+            await _run(_router(), cfg, oversized, tools=tools, pinned_target=target)
+    assert len(sent) == 1
+
+
+async def test_tool_option_retry_keeps_budget_and_trailing_original_attachment(sent):
+    cfg = _config(ProviderModel("retry", context_window_tokens=1536, max_output_tokens=128))
+    attachment = ChatMessageIn("user", "附件", images=(ImagePart.from_bytes(b"image"),))
+    options = {"tools": (ToolDefinition("lookup"),), "tool_choice": "auto"}
+    old = [ChatMessageIn("user", "前" * 2000), ChatMessageIn("assistant", "答")]
+    await _run(_router(), cfg, [*old, CURRENT, attachment], **options)
+    first, retry = sent
+    assert first == {**retry, "tool_choice": "auto"} and "tool_choice" not in retry
+    assert retry["max_tokens"] == 128
+    assert [m["content"] for m in retry["messages"][:1]] == [CURRENT.content]
+    assert retry["messages"][1]["content"][1]["type"] == "image_url"
+    with pytest.raises(ModelError, match="上下文窗口不足"):
+        await _run(_router(), cfg, [replace(CURRENT, content="必" * 2000), attachment], **options)
+    assert len(sent) == 2
+
+
+async def test_responses_opaque_tool_replay_counts_but_does_not_enter_evidence(sent):
+    cfg = _config(ProviderModel("tiny", context_window_tokens=256), kind="chat_responses")
+    replay = ProviderToolReplay(
+        ProviderKind.chat_responses, "p", "tiny",
+        ({"type": "reasoning", "encrypted_content": "private-replay" * 128},),
+    )
+    call = ToolCall("one", "lookup", "{}", provider_replay=replay)
+    messages = [CURRENT, ChatMessageIn("assistant", "", tool_calls=(call,)),
+                ChatMessageIn("tool", "ok", provider_call_id="one")]
+    with collect_calls("dialogue") as calls, pytest.raises(ModelError, match="上下文窗口不足"):
+        await _run(_router(), cfg, messages)
+    assert not sent and "private-replay" not in str(calls.rows)
+    messages[1] = replace(messages[1], tool_calls=(replace(call, provider_replay=None),))
+    await _run(_router(), cfg, messages)
+    assert [item.get("call_id") for item in sent[0]["input"]] == [None, "one", "one"]
+
+
+@pytest.mark.parametrize("extra", ["image", "video", "tools", "arguments"])
+async def test_nontext_input_is_charged_even_when_the_message_text_fits(sent, extra):
+    cfg = _config(ProviderModel("tiny", context_window_tokens=256))
+    messages = [SYSTEM, CURRENT]
+    tools = ()
+    if extra == "image":
+        messages.append(ChatMessageIn("user", "", images=(ImagePart.from_bytes(b"img"),)))
+    elif extra == "video":
+        messages.append(ChatMessageIn("user", "", videos=(VideoPart.from_bytes(b"vid"),)))
+    elif extra == "tools":
+        tools = (ToolDefinition("lookup", parameters={"description": "例" * 512}),)
+    else:
+        messages += [
+            ChatMessageIn("assistant", "", tool_calls=(ToolCall("id", "lookup", "例" * 512),)),
+            ChatMessageIn("tool", "ok", provider_call_id="id"),
+        ]
+    await _run(_router(), cfg)
+    assert len(sent) == 1
+    with pytest.raises(ModelError, match="上下文窗口不足"):
+        await _run(_router(), cfg, messages, tools=tools)
+    assert len(sent) == 1
+
+
+async def test_probe_uses_smallest_applicable_limit_and_reports_local_failure(sent):
+    cfg = _config(
+        ProviderModel("capped", max_output_tokens=31),
+        ProviderModel("large", max_output_tokens=800),
+        ProviderModel("small", context_window_tokens=80),
+        ProviderModel("impossible", context_window_tokens=2),
+    )
+    router = _router()
+    for model in ("capped", "large", "small"):
+        assert (await router.probe_model(cfg, "p", model)).ok
+    result = await router.probe_model(cfg, "p", "impossible")
+    assert not result.ok and result.inconclusive and "上下文窗口不足" in result.detail
+    assert len(sent) == 3
+    assert [b["max_tokens"] for b in sent[:2]] == [31, router.MODEL_PROBE_MAX_TOKENS]
+    assert 0 < sent[2]["max_tokens"] < 80
