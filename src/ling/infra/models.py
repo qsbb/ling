@@ -3996,6 +3996,27 @@ class MemoryConsolidationRow(Base):
     )
 
 
+class OneBotEffectAttempt(Base):
+    """Durable send boundary, independent of the caller's still uncommitted operation."""
+
+    __tablename__ = "onebot_effect_attempts"
+    __table_args__ = (
+        CheckConstraint(
+            "state IN ('dispatching','confirmed','unknown','refused','not_written')",
+            name="ck_onebot_effect_state",
+        ),
+        Index("ix_onebot_effect_state_updated", "state", "updated_at"),
+    )
+    effect_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    binding: Mapped[str] = mapped_column(String(64))
+    operation_id: Mapped[str] = mapped_column(String(64), index=True)
+    generation: Mapped[int] = mapped_column(Integer)
+    claim: Mapped[str] = mapped_column(String(64))
+    state: Mapped[str] = mapped_column(String(16))
+    evidence: Mapped[str | None] = mapped_column(Text, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
 class DeferredReply(Base):
     """她主动选择"过一会儿再回"（`deferred_replies`，迁移 0063）。
 
@@ -4027,7 +4048,7 @@ class DeferredReply(Base):
     __table_args__ = (
         UniqueConstraint("intent_id", name="uq_deferred_replies_intent_id"),
         CheckConstraint(
-            "state IN ('pending', 'claimed', 'delivered', 'cancelled', 'failed')",
+            "state IN ('pending', 'claimed', 'delivered', 'cancelled', 'failed', 'uncertain')",
             name="ck_deferred_replies_state",
         ),
         CheckConstraint(

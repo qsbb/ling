@@ -26,8 +26,9 @@ async def test_legacy_unknown_not_granted_or_replayed_across_upgrade_downgrade()
             def migrate(connection):
                 scripts = _scripts()
                 head = scripts.get_current_head()
-                assert head == "0137_autonomy_defaults"
-                assert scripts.get_revision(head).down_revision == "0136_model_calls"
+                assert head == "0138_onebot_effects"
+                assert scripts.get_revision(head).down_revision == "0137_autonomy_defaults"
+                assert scripts.get_revision("0137_autonomy_defaults").down_revision == "0136_model_calls"
                 assert scripts.get_revision("0136_model_calls").down_revision == "0135_speech_window"
                 assert scripts.get_revision("0135_speech_window").down_revision == "0134_speech_scopes"
                 assert scripts.get_revision("0134_speech_scopes").down_revision == "0133_window_tool_limits"
@@ -125,6 +126,18 @@ async def test_legacy_unknown_not_granted_or_replayed_across_upgrade_downgrade()
                     with pytest.raises(RuntimeError, match="群消息接收权限"):
                         intake.downgrade()
                     assert query("SELECT intake_enabled FROM onebot_recovery_receivers") is False
+                    effects = scripts.get_revision("0138_onebot_effects").module
+                    effects.upgrade()
+                    effects.downgrade()
+                    effects.upgrade()
+                    connection.execute(sa.text("""
+                        INSERT INTO onebot_effect_attempts
+                            (effect_key, binding, operation_id, generation, claim, state, updated_at)
+                        VALUES ('key','binding','op',1,'claim','unknown',now())
+                    """))
+                    with pytest.raises(RuntimeError, match="发送结果未知"):
+                        effects.downgrade()
+                    assert query("SELECT state FROM onebot_effect_attempts") == "unknown"
 
             await conn.run_sync(migrate)
     finally:

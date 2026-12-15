@@ -356,6 +356,16 @@ class DeliveryService:
         if digest != delivery_text_digest(""):
             payload["text_digest"] = digest
         payload.update(dict(payload_extra or {}))
+        onebot = connector.connector_id == "onebot" and getattr(connector, "_ling_instance_key", None)
+        if onebot:
+            from ling.kernel.onebot_recovery import _account_digest
+
+            voice_source = getattr(connector, "group_voice_source", None)
+            if message.is_group and message.attachments and voice_source:
+                payload.update(source="attention.tick", attention_source_id=voice_source)
+            payload["target_instance_id"] = onebot[1]
+            if account := getattr(connector, "configured_account_id", None):
+                payload["onebot_account"] = _account_digest(account)
         if message.actions:
             payload["actions"] = [action.model_dump(mode="json") for action in message.actions]
         operation = await self.create_operation(
@@ -398,7 +408,12 @@ class DeliveryService:
         outbound = replace(message, operation_id=operation.id)
 
         try:
-            receipt = await connector.send(outbound)
+            if onebot:
+                from ling.kernel.onebot_ipc_effects import deliver
+
+                receipt = await deliver(connector, outbound, actor_id, subject_id, payload)
+            else:
+                receipt = await connector.send(outbound)
         except ChannelError as exc:
             state = (
                 OperationState.uncertain
@@ -573,6 +588,12 @@ class DeliveryService:
             raise KeyError(f"operation 不存在: {operation_id}")
         payload = dict(operation.payload or {})
         last = await self._latest_receipt(operation_id)
+        onebot = connector.connector_id == "onebot" and getattr(connector, "_ling_instance_key", None)
+        if onebot:
+            from ling.kernel.onebot_ipc_effects import can_query, check_evidence
+
+            if not can_query(connector, payload):
+                return DeliveryOutcome(operation.id, OperationState.uncertain, last, "原投递账号或窗口无法核对")
         receipt = await connector.query_receipt(
             ReceiptQuery(
                 operation_id=operation_id,
@@ -602,6 +623,8 @@ class DeliveryService:
                 is_group=payload.get("is_group"),
             )
         )
+        if onebot:
+            receipt = await check_evidence(self._session, operation, receipt, last)
         attempts = int(payload.get("reconcile_attempts") or 0) + 1
         now = datetime.now(UTC)
         expired = _reconcile_expired(operation.created_at, attempts=attempts)

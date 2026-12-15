@@ -388,6 +388,9 @@ async def finish(
         # 终结即放租约：留着它会让清理任务以为还有人在干活。
         values["lease_owner"] = None
         values["lease_until"] = None
+    if target is DeferredReplyState.uncertain:
+        values["lease_owner"] = None
+        values["lease_until"] = None
     if target is DeferredReplyState.pending:
         # 重排：清租约、清 model_started_at 以外的东西（model_started_at 必须
         # 已经为空才允许走到这里，由 `reclaim_expired_leases` 保证）。

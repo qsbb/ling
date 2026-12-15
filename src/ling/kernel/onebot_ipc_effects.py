@@ -1,0 +1,324 @@
+"""OneBot effect claim. A lost caller cannot turn an ambiguous send into a fresh one."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import secrets
+from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
+from dataclasses import dataclass
+from datetime import timedelta
+from typing import Any
+
+from pydantic import TypeAdapter
+from sqlalchemy import select, text, update
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ling.config import Settings, get_settings
+from ling.contracts.v1 import DeliveryReceipt, DeliveryState
+from ling.infra.db import independent_session_scope
+from ling.infra.models import DeliveryReceiptRow, Operation, utcnow
+from ling.infra.models import OneBotEffectAttempt as Attempt
+from ling.infra.security import SecretBox
+from ling.kernel.onebot_ipc_wire import proof, secret
+from ling.ports.channel import ChannelError, ChannelErrorKind, OutboundMessage
+
+
+@dataclass(frozen=True)
+class Source:
+    actor: str
+    subject: str | None
+    kind: str
+    key: str
+    part: int
+    generation: int = 0
+    owner: str = ""
+    message_id: str = ""
+
+
+# The delivery service can be wrapped by the proactive pre-send probe. Passing the
+# evidence through that call preserves the last authorization check on both sides.
+source: ContextVar[Source | None] = ContextVar("onebot_delivery_source", default=None)
+
+
+def identify(actor: str, subject: str | None, payload: dict) -> Source | None:
+    kind = payload.get("source")
+    key: str | None = None
+    plan = str(payload.get("reply_plan") or "")
+    part = int(payload.get("part_ordinal") or 0)
+    if kind == "onebot.deferred_reply":
+        key = payload.get("deferred_reply_id")
+    elif kind == "proactive":
+        key = payload.get("opportunity_id")
+    elif kind == "commitment":
+        key = payload.get("commitment_id")
+    elif kind == "attention.tick":
+        key = payload.get("attention_source_id")
+        if plan == f"focus_{key}":
+            kind = "focus"
+    elif kind == "schedule.replan":
+        key = payload.get("turn_id")
+    elif plan.startswith(("focus_", "interest_")):
+        kind, _, key = plan.partition("_")
+    elif plan.startswith("plan_proactive_"):
+        kind, key = "proactive", plan.removeprefix("plan_proactive_")
+    elif plan:
+        kind, key = ("manual" if payload.get("manual_window_id") else "reply"), plan
+    elif payload.get("message_id"):
+        kind, key = "speech", payload["message_id"]
+    if not key:
+        return None
+    return Source(
+        actor,
+        subject,
+        str(kind),
+        key,
+        part,
+        int(payload.get("claim_generation") or 0),
+        str(payload.get("claim_owner") or ""),
+        str(payload.get("message_id") or ""),
+    )
+
+
+def effect_key(origin: Source, instance: str) -> str:
+    # Deliberately independent of connection lifetime, revision, operation ID,
+    # transport and generation of the worker lease. A key rotation must not erase a claim.
+    return hashlib.sha256(
+        json.dumps(
+            [origin.actor, instance, origin.kind, origin.key, origin.part], separators=(",", ":")
+        ).encode()
+    ).hexdigest()
+
+
+def _binding(settings: Settings, origin: Source, connector: Any, msg: OutboundMessage) -> str:
+    intent = TypeAdapter(OutboundMessage).dump_python(msg, mode="json")
+    intent.pop("operation_id")
+    # The canonical source is the stored audio message, not the temporary export path.
+    if origin.message_id:
+        for item in intent["attachments"]:
+            if item["kind"] == "audio":
+                item["ref"] = origin.message_id
+    return proof(
+        secret(settings, "intent"),
+        connector.instance_id,
+        connector.configured_account_id,
+        origin.subject,
+        intent,
+    )
+
+
+def uncertain() -> ChannelError:
+    return ChannelError(ChannelErrorKind.uncertain, "已有发送尝试，结果待核对，未重复发送")
+
+
+def _recover(
+    row: Attempt | None, binding: str, operation: str, settings: Settings
+) -> DeliveryReceipt:
+    if not row or row.binding != binding:
+        raise uncertain()
+    if row.state == "refused":
+        raise ChannelError(ChannelErrorKind.unsupported, "此前发送已被拒绝，未重复发送")
+    if row.state != "confirmed" or not row.evidence:
+        raise uncertain()
+    try:
+        receipt = DeliveryReceipt.model_validate_json(SecretBox(settings).decrypt(row.evidence))
+    except Exception:
+        raise uncertain() from None
+    return receipt.model_copy(update={"operation_id": operation})
+
+
+async def once(
+    connector: Any,
+    msg: OutboundMessage,
+    origin: Source,
+    *,
+    validate: Callable[[], Awaitable[None]] | None = None,
+    settings: Settings | None = None,
+) -> DeliveryReceipt:
+    """Commit a separate send claim before touching the network. Never retry a stale lease."""
+    settings = settings or get_settings()
+    instance = connector._ling_instance_key[1]
+    key = effect_key(origin, instance)
+    binding = _binding(settings, origin, connector, msg)
+    claim = secrets.token_hex(24)
+    values = dict(
+        binding=binding,
+        claim=claim,
+        state="dispatching",
+        operation_id=msg.operation_id,
+        generation=getattr(connector, "_ling_config_generation", 0) or 0,
+        updated_at=utcnow(),
+    )
+    try:
+        async with independent_session_scope() as db:
+            await db.execute(text("SET LOCAL lock_timeout = '250ms'"))
+            won = await db.scalar(
+                insert(Attempt)
+                .values(effect_key=key, **values)
+                .on_conflict_do_update(
+                    index_elements=[Attempt.effect_key],
+                    set_=values,
+                    where=(Attempt.state == "not_written") & (Attempt.binding == binding),
+                )
+                .returning(Attempt.claim)
+            )
+            if won != claim:
+                return _recover(await db.get(Attempt, key), binding, msg.operation_id, settings)
+    except ChannelError:
+        raise
+    except Exception:
+        raise uncertain() from None
+
+    async def settle(state: str, receipt: DeliveryReceipt | None = None) -> None:
+        try:
+            evidence = (
+                SecretBox(settings).encrypt(
+                    receipt.model_copy(update={"detail": None}).model_dump_json()
+                )
+                if receipt
+                else None
+            )
+            async with independent_session_scope() as db:
+                changed = await db.scalar(
+                    update(Attempt)
+                    .where(
+                        Attempt.effect_key == key,
+                        Attempt.claim == claim,
+                        Attempt.state == "dispatching",
+                    )
+                    .values(state=state, evidence=evidence, updated_at=utcnow())
+                    .returning(Attempt.claim)
+                )
+                if changed != claim:
+                    raise uncertain()
+        except Exception:
+            raise uncertain() from None
+
+    if validate is not None:
+        try:
+            await validate()
+        except Exception:
+            await settle("not_written")
+            raise
+    try:
+        receipt = await connector.send(msg)
+    except ChannelError as exc:
+        await settle("unknown" if exc.kind == ChannelErrorKind.uncertain else "refused")
+        raise
+    except Exception:
+        await settle("unknown")
+        raise uncertain() from None
+    if receipt.state in {DeliveryState.sent, DeliveryState.delivered}:
+        await settle("confirmed", receipt)
+    else:
+        await settle("unknown" if receipt.state == DeliveryState.uncertain else "refused")
+    return receipt
+
+
+async def deliver(
+    connector: Any, msg: OutboundMessage, actor: str, subject: str | None, payload: dict
+) -> DeliveryReceipt:
+    from ling.kernel.onebot_ipc_wire import Rejected
+
+    origin = identify(actor, subject, payload)
+    token = source.set(origin)
+    try:
+        if origin and not getattr(connector, "_onebot_worker", False):
+            return await once(connector, msg, origin)
+        return await connector.send(msg)
+    except Rejected:
+        raise ChannelError(ChannelErrorKind.unauthorized, "无法确认本次投递来源") from None
+    finally:
+        source.reset(token)
+
+
+def can_query(connector: Any, payload: dict) -> bool:
+    from ling.infra.platform_window import split_window_ref
+    from ling.kernel.onebot_recovery import _account_digest
+
+    account = connector.configured_account_id
+    parts = split_window_ref(payload.get("window_ref") or "")
+    return bool(
+        payload.get("channel") == "onebot"
+        and parts
+        and parts[0] == payload.get("instance") == connector.instance_id
+        and (payload.get("is_group") is None or payload["is_group"] is (parts[1] == "group"))
+        and payload.get("target_instance_id") == connector._ling_instance_key[1]
+        and account
+        and _account_digest(account) == payload.get("onebot_account")
+    )
+
+
+async def check_evidence(
+    db: AsyncSession,
+    operation: Operation,
+    receipt: DeliveryReceipt,
+    last: DeliveryReceiptRow | None,
+) -> DeliveryReceipt:
+    """One history message cannot confirm two sends, even across concurrent workers."""
+    from connectors.onebot.connector import (
+        HISTORY_MATCH_AFTER_SECONDS,
+        HISTORY_MATCH_BEFORE_SECONDS,
+    )
+
+    if receipt.state not in {DeliveryState.sent, DeliveryState.delivered}:
+        return receipt
+    previous_id = last.platform_message_id if last else None
+    blocked = receipt.model_copy(
+        update={
+            "state": DeliveryState.uncertain,
+            "platform_message_id": previous_id,
+            "detail": "平台记录无法唯一对应这次发送",
+        }
+    )
+    platform_id = receipt.platform_message_id
+    p = operation.payload
+    if (
+        receipt.operation_id != operation.id
+        or receipt.channel != "onebot"
+        or not platform_id
+        or (previous_id and previous_id != platform_id)
+    ):
+        return blocked
+    # Hold only the final evidence decision to commit. Never wait on the network under this lock.
+    guard = json.dumps([operation.actor_id, p["instance"], p["window_ref"], platform_id])
+    if not await db.scalar(
+        text("SELECT pg_try_advisory_xact_lock(hashtextextended(:guard, 0))"),
+        {"guard": "onebot:receipt:" + guard},
+    ):
+        return blocked
+    peers = select(Operation.id).where(
+        Operation.actor_id == operation.actor_id,
+        Operation.id != operation.id,
+        Operation.kind == "delivery",
+        Operation.payload["channel"].as_string() == "onebot",
+        Operation.payload["instance"].as_string() == p["instance"],
+        Operation.payload["window_ref"].as_string() == p["window_ref"],
+    )
+    if await db.scalar(
+        peers.join(DeliveryReceiptRow, DeliveryReceiptRow.operation_id == Operation.id)
+        .where(
+            DeliveryReceiptRow.channel == "onebot",
+            DeliveryReceiptRow.platform_message_id == platform_id,
+        )
+        .limit(1)
+    ):
+        return blocked
+    if not previous_id:
+        if not p.get("text_digest"):
+            return blocked
+        # [sent - before, sent + after] overlaps any peer whose start differs by <= before + after.
+        distance = timedelta(seconds=HISTORY_MATCH_AFTER_SECONDS + HISTORY_MATCH_BEFORE_SECONDS)
+        if await db.scalar(
+            peers.where(
+                Operation.state.in_(("uncertain", "running")),
+                Operation.payload["text_digest"].as_string() == p["text_digest"],
+                Operation.created_at.between(
+                    operation.created_at - distance, operation.created_at + distance
+                ),
+            ).limit(1)
+        ):
+            return blocked
+    return receipt

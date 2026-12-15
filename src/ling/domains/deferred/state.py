@@ -24,7 +24,8 @@
 ## 状态图
 
     pending ──> claimed ──> delivered          （正常：到点 → 新轮 → 投递成功）
-       │           ├──────> failed             （生成失败/回执不明）
+       │           ├──────> failed             （生成或交付失败）
+       │           ├──────> uncertain          （可能已发送，只可对账到 delivered 或 failed）
        │           ├──────> cancelled          （抢占/授权失效/窗口归档）
        │           └──────> pending            （租约过期且**还没调模型**：可重排）
        ├──────────> cancelled                  （新输入抢占、用户停止、窗口归档）
@@ -99,7 +100,9 @@ class DeferredReplyState(StrEnum):
     delivered = "delivered"
     #: 明确不投递了：被新输入抢占、授权失效、窗口归档、用户停止。
     cancelled = "cancelled"
-    #: 想投但没成：生成失败、回执不明、租约在模型调用后过期。
+    #: 可能已经发送，等待回执核对，不能再被扫描认领。
+    uncertain = "uncertain"
+    #: 想投但没成：生成失败、明确拒绝、租约在模型调用后过期。
     failed = "failed"
 
 
@@ -140,6 +143,7 @@ ALLOWED_TRANSITIONS: dict[DeferredReplyState, frozenset[DeferredReplyState]] = {
     ),
     DeferredReplyState.claimed: frozenset(
         {
+            DeferredReplyState.uncertain,
             DeferredReplyState.delivered,
             DeferredReplyState.cancelled,
             DeferredReplyState.failed,
@@ -147,6 +151,7 @@ ALLOWED_TRANSITIONS: dict[DeferredReplyState, frozenset[DeferredReplyState]] = {
             DeferredReplyState.pending,
         }
     ),
+    DeferredReplyState.uncertain: frozenset({DeferredReplyState.delivered, DeferredReplyState.failed}),
     DeferredReplyState.delivered: frozenset(),
     DeferredReplyState.cancelled: frozenset(),
     DeferredReplyState.failed: frozenset(),
