@@ -165,14 +165,21 @@ class ConnectorRuntime:
             key = (scope, instance_id)
             components = self.components(scope, instance_id)
             values = self.snapshot(scope, instance_id)
+            previous = components.get("onebot_connector") if scope == "onebot" else None
+            generation = getattr(previous, "_ling_config_generation", None)
             try:
                 await _stop_components(components, scope)
             except (Exception, asyncio.CancelledError) as exc:
                 restored, instances = await self._rollback(scope, values, instance_id=instance_id)
+                if previous is not None and instances.get("onebot_connector") is None:
+                    restored = False
                 self._instances[key] = instances
                 self._publish(scope, instance_id, instances)
                 if not restored:
                     self._effective.pop(key, None)
+                elif generation is not None:
+                    # 重建的单连接仍在等待发布。只恢复已生效的代际，包含初始值 0。
+                    self.publish_onebot_generation(instance_id, generation, values)
                 raise ConnectorServiceError(
                     "connector_stop_failed" if restored else "rollback_failed",
                     "实例未能停用，已恢复原连接" if restored else "实例停止与恢复失败，请检查运行日志",
