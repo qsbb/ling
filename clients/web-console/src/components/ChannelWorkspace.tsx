@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { api } from '../api';
 import { describeConnectorStatus } from '../connectors/model';
+import { savedOneBot } from '../connectors/onebot';
 import type { DesktopDevice } from '../desktop';
 import { explainError } from '../errors';
 import { navigate, useLocationHref } from '../route';
@@ -20,7 +21,7 @@ interface Props {
   onBack: () => void;
   onView: (scope: string, instance: string, view: ConnectorView | null) => void;
   views: Record<string, ConnectorView>;
-  renderFields: (view: ConnectorView, id: string) => ReactNode;
+  renderFields: (view: ConnectorView, id: string, enabled: boolean, implicit: boolean) => ReactNode;
   renderAccess: () => ReactNode;
   saving: boolean;
   reload: () => Promise<void>;
@@ -46,8 +47,8 @@ function Item({ name, detail, status, ok, icon, open, children }: {
   </article>;
 }
 
-function AccountActions({ account, saved, saving }: {
-  account: Account; saved: (removed: boolean) => void; saving: boolean;
+function AccountActions({ account, saved, saving, generation }: {
+  account: Account; saved: (removed: boolean) => void; saving: boolean; generation?: number;
 }) {
   const {scope, instance_id: id, enabled, deletable, display_name: name} = account;
   const [operation, set] = useState<'name' | 'enable' | 'remove'>();
@@ -59,8 +60,8 @@ function AccountActions({ account, saved, saving }: {
     lock(true); fail('');
     try {
       if (operation === 'name') await api.renameConnectorInstance(scope, id, draft.trim());
-      else if (operation === 'enable') await api.setConnectorInstanceEnabled(scope, id, !enabled);
-      else await api.deleteConnectorInstance(scope, id);
+      else if (operation === 'enable') await api.setConnectorInstanceEnabled(scope, id, !enabled, generation);
+      else await api.deleteConnectorInstance(scope, id, generation);
       set(undefined); saved(operation === 'remove');
     } catch (e) { fail(explainError(e).reason); }
     finally { lock(false); }
@@ -187,7 +188,7 @@ export function ChannelWorkspace({ body, rooms, area, embedded, onBack, onView, 
   const fields = (row: Account) => {
     const view = viewOf(row);
     return failed.includes(keyOf(row)) ? <button className="ch-text" onClick={refresh}>无法核对账号配置，重新读取</button>
-      : view ? renderFields(view, row.instance_id) : <p>正在读取配置…</p>;
+      : view ? renderFields(view, row.instance_id, row.enabled, !!row.implicit) : <p>正在读取配置…</p>;
   };
   const notice = issues.length ? <div className="ch-note" role="alert">无法读取{issues.join('、')}的账号。
     <button className="ch-text" onClick={refresh}>重试</button></div> : null;
@@ -209,6 +210,7 @@ export function ChannelWorkspace({ body, rooms, area, embedded, onBack, onView, 
   </section>;
 
   const adding = screen.task === 'add';
+  const supportsTransport = body.connectors.some(view => savedOneBot(view));
   const listing = screen.task === 'list';
   const roomList = rooms.connectors ?? [];
   const empty = !accounts?.length && !roomList.length && !device;
@@ -231,7 +233,9 @@ export function ChannelWorkspace({ body, rooms, area, embedded, onBack, onView, 
           {accounts.map(row => {
             const view = viewOf(row);
             const status = view && describeConnectorStatus(view.status, view.status_reason);
-            const detail = row.scope === 'onebot' && view?.status_reason?.includes('ws_server') ? 'QQ · OneBot · 反向连接' : platform(row.scope);
+            const transport = view && savedOneBot(view);
+            const detail = transport ? platform(row.scope) + ' · ' + transport.label
+              : row.scope === 'onebot' && view?.status_reason?.includes('ws_server') ? 'QQ · OneBot · 反向连接' : platform(row.scope);
             return <Item key={keyOf(row)} name={row.display_name} detail={detail} icon={<ChatIcon size={18}/>}
               status={!row.enabled ? '已停用' : failed.includes(keyOf(row)) ? '待检查' : status?.label ?? '读取中'}
               ok={row.enabled && status?.tone === 'ok'} open={() => move({task:'edit', key:keyOf(row)})}>
@@ -258,7 +262,8 @@ export function ChannelWorkspace({ body, rooms, area, embedded, onBack, onView, 
         <button className="ch-link" onClick={() => navigate('/extensions?tab=devices')}><DesktopIcon size={17}/>电脑配对<ChevronIcon size={15}/></button>
       </> : <>
         <h3>{platform(screen.scope)}</h3>
-        <CreateInstanceForm scope={screen.scope} busy={saving} onCreated={item => {
+        {screen.scope === 'onebot' && supportsTransport && <p>为这个 QQ 号创建一条连接。下一步选择接法，保存后再启用。</p>}
+        <CreateInstanceForm scope={screen.scope} busy={saving} startDisabled={screen.scope === 'onebot' && supportsTransport} onCreated={item => {
           assign(prev => [...(prev ?? []), item]); refresh(); move({task:'edit', key:keyOf(item)});
         }}/>
         <button className="ch-text" onClick={() => show({task:'add'})}>重选平台</button>
@@ -275,7 +280,9 @@ export function ChannelWorkspace({ body, rooms, area, embedded, onBack, onView, 
           {fields(selected)}
           {selected.scope === 'onebot' && <button className="ch-link ch-part"
             onClick={() => navigate(messagesPath + '&onebot=' + encodeURIComponent(selected.instance_id))}>排查这条连接的消息 <ChevronIcon size={15}/></button>}
-          {!selected.implicit && body.can_edit && <AccountActions account={selected} saving={saving}
+          {!selected.implicit && body.can_edit && <AccountActions account={selected}
+            saving={saving || !viewOf(selected) || failed.includes(screen.key)}
+            generation={selected.scope === 'onebot' && supportsTransport ? viewOf(selected)?.generation : undefined}
             saved={removed => {refresh(); if (removed) back();}}/>}
         </div>)}
   </div>;

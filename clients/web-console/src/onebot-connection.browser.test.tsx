@@ -1,0 +1,353 @@
+import { fileURLToPath } from 'node:url';
+import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
+import { chromium, type Browser, type Page } from 'playwright';
+import { createServer, type ViteDevServer } from 'vite';
+import react from '@vitejs/plugin-react';
+import { makeConnector, makeField, makeResponse, onebotFields } from './connectors.fixtures.test-helpers';
+import { draftFromFields } from './connectors/model';
+import { ACCOUNT, LISTENER, napcatAddress, oneBotPlan, savedOneBot, TRANSPORT } from './connectors/onebot';
+import type { ConnectorChangeRequest, OneBotListener, OneBotMode, OneBotTransport } from './types';
+
+const ws = { mode:'reverse_ws', listener:'shared' } as const;
+it('地址按实例和协议生成，不把通配、回环、登录信息或令牌放进客户端', () => {
+  expect(napcatAddress('https://ling.example.org/proxy/', 'default', ws)).toBe('wss://ling.example.org/proxy/v1/onebot/instances/default/ws');
+  expect(napcatAddress('http://192.0.2.10:6799', 'daily', {...ws, listener:'dedicated'})).toBe('ws://192.0.2.10:6799');
+  expect(napcatAddress('https://ling.example.org', 'daily', {...ws, mode:'http'})).toBe('https://ling.example.org/v1/onebot/instances/daily/events');
+  expect(napcatAddress('https://ling.example.org', 'default', {...ws, mode:'http'})).toBe('https://ling.example.org/v1/onebot/events');
+  for (const bad of ['127.1','0.0.0.0','localhost.','[::]','[::1]','[::ffff:127.0.0.1]',
+    'example.org#secret','example.org?token=x','a:b@example.org','example.org\\path']) {
+    expect(napcatAddress('http://' + bad, 'default', ws)).toBeNull();
+  }
+});
+
+const key = (name: string) => 'LING_ONEBOT_' + name;
+const root = '/v1/settings/connectors';
+const transport = '/v1/onebot/instances/daily/transport';
+function fields(mode: OneBotMode, listener: OneBotListener, fresh: boolean) {
+  return [
+    makeField({key:TRANSPORT, control:'select', value:mode}),
+    makeField({key:LISTENER, control:'select', value:listener}),
+    makeField({key:key('WS_CLIENT_TOKEN'), kind:'secret', label:'正向 WebSocket Token（可选）', configured:false}),
+    ...onebotFields().map(field => {
+      const name = field.key.slice('LING_ONEBOT_'.length);
+      const labels: Record<string,string> = {
+        WS_PORT:'Ling 监听端口', WS_HOST:'Ling 监听地址', WS_URL:'OneBot 服务端地址（ws:// 或 wss://）',
+        WS_TOKEN:'反向 WebSocket Token（可选）', SELF_ID:'机器人 QQ 号（可选）', API_BASE:'OneBot HTTP API 地址',
+        ACCESS_TOKEN:'HTTP API 访问令牌（可选）', SECRET:'HTTP 上报签名密钥（可选）', SOURCE_IPS:'来源 IP 白名单（可选）',
+        INSTANCE_ID:'实例标识（账号绑定按它隔离）', MEDIA_HOSTS:'媒体下载域名白名单（留空使用内置默认）',
+      };
+      const label = labels[name] ?? field.label;
+      if (name === 'INSTANCE_ID') return {...field, label, value:'onebot-daily'};
+      if (fresh && (field.kind === 'secret' || ['WS_PORT','SELF_ID','API_BASE'].includes(name))) {
+        return {...field, label, value:null, configured:false, set:false, preview:null};
+      }
+      return {...field, label};
+    }),
+  ];
+}
+
+it('独立端口已有草稿或尚未初始化时都不会退到共享端口', () => {
+  const view = makeConnector({fields:fields('reverse_ws','dedicated',false)});
+  const saved = savedOneBot(view)!;
+  expect(view.fields).toHaveLength(24);
+  for (const draft of [{},draftFromFields(view.fields)]) {
+    const plan = oneBotPlan(view, saved, {draft, clearKeys:[]}, true);
+    expect(plan.listener).toBe('dedicated');
+    expect(plan.dirty).toBe(false);
+    expect(plan.main.map(f => f.key)).toContain(key('WS_PORT'));
+  }
+});
+
+let browser: Browser;
+let server: ViteDevServer;
+let origin: string;
+let launchError = '';
+beforeAll(async () => {
+  server = await createServer({root:fileURLToPath(new URL('..',import.meta.url)), configFile:false,
+    plugins:[react()], logLevel:'silent', server:{host:'127.0.0.1',port:0}});
+  await server.listen();
+  const address = server.httpServer?.address();
+  if (!address || typeof address === 'string') throw new Error('没有监听地址');
+  origin = 'http://127.0.0.1:' + address.port;
+  try { browser = await chromium.launch(); }
+  catch (err) { launchError = String(err); }
+}, 60000);
+afterEach(async () => { await Promise.all((browser?.contexts() ?? []).map(ctx => ctx.close())); });
+afterAll(async () => { await browser?.close(); await server?.close(); });
+
+async function open(options: { fresh?: boolean; mode?: OneBotMode; width?: number } = {}) {
+  const context = await browser.newContext({viewport:{width:options.width ?? 1200,height:900}, permissions:['clipboard-read','clipboard-write']});
+  const page = await context.newPage();
+  page.setDefaultTimeout(7000);
+  const errors: string[] = [];
+  page.on('pageerror', err => errors.push(err.message));
+  const writes: {url:string; method:string; match?:string; payload:unknown}[] = [];
+  const account = {scope:'onebot', instance_id:'daily', display_name:'日常 QQ', enabled:!options.fresh, deletable:true};
+  let exists = !options.fresh;
+  let generation = options.fresh ? 0 : 7;
+  const config = fields(options.mode ?? 'legacy','shared',!!options.fresh);
+  const value = (name:string) => config.find(f => f.key === name)?.value;
+  const state: Partial<OneBotTransport> = {};
+  let failure = '';
+  let checkId = 'daily';
+  let conflict = false;
+  let failEnable = false;
+  await page.route('**/v1/**', async route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    const path = url.pathname;
+    const respond = (json:unknown,status = 200) => route.fulfill({json,status});
+    const method = request.method();
+    if (method !== 'GET') {
+      const payload = request.postDataJSON();
+      writes.push({url:path + url.search,method,match:request.headers()['if-match'],payload});
+      if (path === root + '/onebot/instances' && method === 'POST') {
+        exists = true;
+        return respond({item:account});
+      }
+      if (path === transport + '/check') return respond({ok:!failure, reason:failure, transport_check_id:failure ? null : 'check-ok',
+        instance_id:checkId, generation, expires_in:15, account_id:'100200300'});
+      if (path === root + '/onebot' && method === 'PUT') {
+        if (conflict) return respond({error:{code:'conflict',detail:'transport_check_required',message:'检查已过期，请重新检查。'}},409);
+        const {set} = payload as ConnectorChangeRequest;
+        for (const field of config) {
+          const next = set[field.key];
+          if (next === undefined) continue;
+          field.configured = field.set = true;
+          field.value = field.kind === 'secret' ? null : next;
+        }
+        return respond({state:'active',generation:++generation,scope:'onebot'},202);
+      }
+      if (path === root + '/onebot/instances/daily/enabled') {
+        if (failEnable) return respond({error:{code:'conflict',message:'账号冲突'}},409);
+        account.enabled = payload.enabled;
+        return respond({item:account});
+      }
+      return respond({},404);
+    }
+    if (path === '/v1/auth/me') return respond({user:{id:'demo',username:'demo',role:'owner',subject_id:'owner',display_name:'主人',must_change_password:false},csrf_token:'test'});
+    if (path === '/v1/persona') return respond({name:'灵',display_name:'灵'});
+    if (path === '/v1/version') return respond({current:'0.0.1'});
+    if (path === '/v1/sessions') return respond({sessions:[]});
+    if (path === root) {
+      const named = url.searchParams.get('instance_id') === 'daily';
+      const view = makeConnector({fields:named ? config : fields('legacy','shared',true),
+        generation:named ? generation : 10, configured:named && !!generation,enabled:named && account.enabled});
+      return respond({...makeResponse({connectors:[view]}), instances:{onebot:named ? 'daily' : 'default'}});
+    }
+    if (path === root + '/onebot/instances') return respond({scope:'onebot',items:exists ? [account] : []});
+    if (path === transport) return respond({
+      instance_id:'daily', generation, mode:value(TRANSPORT), listener:value(LISTENER),
+      phase:value(TRANSPORT) === 'legacy' ? 'ready' : 'listening', identity:'unverified',
+      account_id:null, inbound:{last_private_at:null,last_group_at:null},actions:{read_probe:'unknown',last_confirmed_send_at:null},
+      worker:'unconfirmed', reason:null, ...state,
+    });
+    if (path.endsWith('/recovery')) return respond({mode:'paused_bound',epoch:2,enabled:false,intake:{state:'paused'}});
+    if (path.endsWith('/desktop')) return respond({device:null});
+    return respond({connectors:[]});
+  });
+  await page.goto(origin + '/settings/connectors');
+  const button = (name:string) => page.getByRole('button',{name,exact:true});
+  if (!options.fresh) await button('日常 QQ · 连接设置').click();
+  return {page, button, mode:page.getByLabel('连接方式'), writes, state, errors,
+    input:(name:string) => page.getByTestId('connector-input-' + key(name)),
+    reject:(reason:string) => {failure = reason;}, expire:(value:boolean) => {conflict = value;},
+    blockEnable:() => {failEnable = true;}, wrongCheck:(id:string) => {checkId = id;}, bump:() => { generation++; }};
+}
+
+async function checkLayout(page:Page, scene:string) {
+  for (const width of [320,390,736,1200]) {
+    await page.setViewportSize({width,height:860});
+    const excess = await page.locator('.ob-connection').evaluate(el =>
+      Math.max(el.scrollWidth - el.clientWidth, document.documentElement.scrollWidth - window.innerWidth));
+    expect(excess, 'width=' + width).toBeLessThanOrEqual(1);
+    if (process.env.LING_WEB_SCREENSHOTS) {
+      await page.setViewportSize({width,height:1800});
+      await page.locator('.channels').screenshot({path:process.env.LING_WEB_SCREENSHOTS + '/' + scene + '-' + width + '.png'});
+    }
+  }
+}
+
+it('新建停用账号，先存后启；复制的路径不含令牌，核对登录后才保存账号', async ctx => {
+  if (launchError) ctx.skip(launchError);
+  const {page,button,mode,writes,input,state,errors} = await open({fresh:true,width:390});
+  await button('接入').click();
+  await button('QQ · OneBot').click();
+  await page.getByLabel('账号名称').fill('日常 QQ');
+  await button('创建并配置').click();
+  expect(await mode.inputValue()).toBe('reverse_ws');
+  expect(await input('API_BASE').count()).toBe(0);
+  expect(await input('WS_PORT').count()).toBe(0);
+  await page.getByText('高级设置与可选凭据').click();
+  await input('WS_TOKEN').fill('sample-token');
+  await checkLayout(page, 'create');
+  expect(await button('复制地址').count()).toBe(0);
+  await button('保存并启用').click();
+  await page.getByText('等待 NapCat 连入').waitFor();
+  expect(writes).toEqual([
+    {url:root+'/onebot/instances',method:'POST',payload:{display_name:'日常 QQ',enabled:false}},
+    {url:root+'/onebot?instance_id=daily',method:'PUT',match:'0',payload:{set:{[TRANSPORT]:'reverse_ws',[LISTENER]:'shared',[key('WS_TOKEN')]:'sample-token'},clear:[]}},
+    {url:root+'/onebot/instances/daily/enabled',method:'PUT',match:'1',payload:{enabled:true}},
+  ]);
+  await page.getByLabel('Ling 对外地址').fill('https://ling.example.org/proxy/');
+  await button('复制地址').click();
+  await button('已复制').waitFor();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('wss://ling.example.org/proxy/v1/onebot/instances/daily/ws');
+  expect(await page.getByText('尚无发送回执').count()).toBe(1);
+  await checkLayout(page, 'saved');
+  Object.assign(state,{phase:'awaiting_owner',identity:'pending',account_id:'100200300',actions:{read_probe:'ok',last_confirmed_send_at:null}});
+  await button('检查连接').click();
+  await button('使用 QQ 100200300').click();
+  expect(await input('SELF_ID').inputValue()).toBe('100200300');
+  expect(writes).toHaveLength(3);
+  await button('保存设置').click();
+  await expect.poll(() => writes.at(-1)?.match).toBe('1');
+  expect(writes.at(-1)?.payload).toEqual({set:{[ACCOUNT]:'100200300'},clear:[]});
+  expect(errors).toEqual([]);
+},30000);
+
+it('旧端口迁移必须先预检；失败与过期都不切换，成功保留原地址，可恢复兼容模式', async ctx => {
+  if (launchError) ctx.skip(launchError);
+  const {page,button,mode,writes,reject,expire,errors,wrongCheck} = await open({width:390});
+  expect(await mode.inputValue()).toBe('legacy');
+  await mode.selectOption('reverse_ws');
+  const check = button('检查能否改为单连接');
+  const confirm = button('确认切换为单连接');
+  reject('请先启动后台服务。');
+  await check.click();
+  await page.getByText('请先启动后台服务。').waitFor();
+  expect(await confirm.count()).toBe(0);
+  expect(writes).toEqual([{url:transport+'/check',method:'POST',payload:{target_mode:'reverse_ws',listener:'dedicated',expected_generation:7}}]);
+  reject('');
+  wrongCheck('other');
+  await check.click();
+  await page.getByText('无法核对实例或配置版本，请刷新后再检查。').waitFor();
+  expect(await confirm.count()).toBe(0);
+  wrongCheck('daily');
+  await check.click();
+  await confirm.waitFor();
+  await checkLayout(page, 'migrate');
+  await mode.selectOption('http');
+  await mode.selectOption('reverse_ws');
+  expect(await confirm.count()).toBe(0);
+  await check.click();
+  expire(true);
+  await confirm.click();
+  await page.getByText('检查已过期，请重新检查。').waitFor();
+  expect(await confirm.count()).toBe(0);
+  expire(false);
+  await check.click();
+  await confirm.click();
+  await page.getByText('NapCat 的 WebSocket 客户端地址').waitFor();
+  expect(writes.at(-1)).toEqual({url:root+'/onebot?instance_id=daily',method:'PUT',match:'7',
+    payload:{set:{[TRANSPORT]:'reverse_ws',[LISTENER]:'dedicated'},clear:[],transport_check_id:'check-ok'}});
+  expect(await page.getByLabel('监听方式').inputValue()).toBe('dedicated');
+  expect(await button('保存设置').isDisabled()).toBe(true);
+  await page.getByLabel('Ling 对外地址').fill('http://192.0.2.10:6700');
+  await page.getByText('ws://192.0.2.10:6700',{exact:true}).waitFor();
+  await mode.selectOption('legacy');
+  await button('确认恢复兼容模式').click();
+  await expect.poll(() => writes.at(-1)?.match).toBe('8');
+  expect(writes.at(-1)?.payload).toEqual({set:{[TRANSPORT]:'legacy'},clear:[]});
+  expect(errors).toEqual([]);
+},30000);
+
+it('隐藏的地址和清除标记留在原草稿，正向连接只提交 WS 地址和专用令牌', async ctx => {
+  if (launchError) ctx.skip(launchError);
+  const {page,button,mode,writes,input,errors} = await open({mode:'reverse_ws'});
+  await mode.selectOption('http');
+  await input('API_BASE').fill('http://192.0.2.8:3000');
+  await page.getByText('高级设置与可选凭据').click();
+  await page.getByTestId('connector-clear-' + key('ACCESS_TOKEN')).click();
+  await mode.selectOption('forward_ws');
+  expect(await input('API_BASE').count()).toBe(0);
+  await mode.selectOption('http');
+  expect(await input('API_BASE').inputValue()).toBe('http://192.0.2.8:3000');
+  expect(await page.getByTestId('connector-cleared-' + key('ACCESS_TOKEN')).count()).toBe(1);
+  await mode.selectOption('forward_ws');
+  await input('WS_URL').fill('ws://192.0.2.9:3001');
+  await page.getByText('高级设置与可选凭据').click();
+  await input('WS_CLIENT_TOKEN').fill('sample-client');
+  await button('确认切换').click();
+  await expect.poll(() => writes.length).toBe(1);
+  expect(writes[0]?.payload).toEqual({set:{[TRANSPORT]:'forward_ws',[key('WS_URL')]:'ws://192.0.2.9:3001',[key('WS_CLIENT_TOKEN')]:'sample-client'},clear:[]});
+  expect(errors).toEqual([]);
+},30000);
+
+it('停用实例保存成功而启用失败时保留配置，不显示可用地址', async ctx => {
+  if (launchError) ctx.skip(launchError);
+  const {page,button,mode,writes,blockEnable} = await open({fresh:true});
+  blockEnable();
+  await button('接入').click();
+  await button('QQ · OneBot').click();
+  await page.getByLabel('账号名称').fill('日常 QQ');
+  await button('创建并配置').click();
+  await button('保存并启用').click();
+  await page.getByText(/配置已保存，未确认启用成功/).waitFor();
+  expect(await mode.inputValue()).toBe('reverse_ws');
+  expect(await button('复制地址').count()).toBe(0);
+  expect(await page.getByLabel('Ling 对外地址').count()).toBe(0);
+  expect(writes).toHaveLength(3);
+},30000);
+
+it('连接状态按实例与代际核对，区分账号、入站、回执、群暂停和后台', async ctx => {
+  if (launchError) ctx.skip(launchError);
+  const {page,button,state,writes} = await open({mode:'reverse_ws'});
+  const check = button('检查连接');
+  await page.getByText('等待 NapCat 连入').waitFor();
+  Object.assign(state,{phase:'blocked',identity:'mismatch',reason:'account_mismatch'});
+  await check.click();
+  await page.getByText('登录账号不符，已暂停收发').waitFor();
+  expect(await page.getByText('尚无发送回执').count()).toBe(1);
+  Object.assign(state,{phase:'ready',identity:'matched',reason:null,account_id:'100200300',
+    actions:{read_probe:'ok',last_confirmed_send_at:'2026-12-15T08:30:00Z'},
+    inbound:{last_private_at:'2026-12-15T08:22:00Z',last_group_at:null},worker:'disconnected'});
+  await check.click();
+  await page.getByText('账号已核对，已收到新消息').waitFor();
+  expect(await page.getByText('已暂停',{exact:true}).count()).toBe(1);
+  expect(await page.getByText('连接中断',{exact:true}).count()).toBe(1);
+  expect(await page.getByText('尚无发送回执').count()).toBe(0);
+  expect(await page.getByText('发送回执').locator('..').textContent()).toMatch(/:30:00/);
+  for (const [instance_id,generation] of [['other',7],['daily',2]]) {
+    Object.assign(state,{instance_id,generation,phase:'awaiting_owner',identity:'pending'});
+    await check.click();
+    await page.getByText('无法核对当前配置，请返回连接列表刷新。').waitFor();
+    expect(await page.getByText('使用 QQ 100200300').count()).toBe(0);
+    expect(await page.getByLabel('Ling 对外地址').count()).toBe(0);
+  }
+  expect(writes).toEqual([]);
+},30000);
+
+it('返回列表刷新后不能用新代际静默覆盖旧草稿', async ctx => {
+  if (launchError) ctx.skip(launchError);
+  const {page,button,mode,writes,bump} = await open({mode:'reverse_ws'});
+  await mode.selectOption('http');
+  await button('返回连接列表').click();
+  bump();
+  const refreshed = page.waitForResponse(res => res.url().endsWith(root + '?instance_id=daily'));
+  await button('刷新连接状态').click();
+  await refreshed;
+  await button('日常 QQ · 连接设置').click();
+  await page.getByText(/此账号的配置已更新/).waitFor();
+  expect(await button('确认切换').isDisabled()).toBe(true);
+  await button('刷新后重试').click();
+  await expect.poll(() => mode.inputValue()).toBe('reverse_ws');
+  expect(writes).toEqual([]);
+},30000);
+
+it('HTTP 上报使用固定实例路径，按实际观察的上报数量更新，不显示常驻连接', async ctx => {
+  if (launchError) ctx.skip(launchError);
+  const {page,button,mode,input,state,writes} = await open({mode:'reverse_ws'});
+  await mode.selectOption('http');
+  await input('API_BASE').fill('http://192.0.2.10:3000');
+  await button('确认切换').click();
+  await page.getByText('暂无 HTTP 上报记录').waitFor();
+  expect(writes[0]?.payload).toEqual({set:{[TRANSPORT]:'http',[key('API_BASE')]:'http://192.0.2.10:3000'},clear:[]});
+  expect(await input('WS_TOKEN').count()).toBe(0);
+  await page.getByLabel('Ling 对外地址').fill('https://ling.example.org');
+  await page.getByText('https://ling.example.org/v1/onebot/instances/daily/events',{exact:true}).waitFor();
+  state.http_received = 1;
+  await button('检查连接').click();
+  await page.getByText('已收到 HTTP 上报').waitFor();
+  expect(await page.getByText('连接就绪').count()).toBe(0);
+},30000);

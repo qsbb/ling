@@ -39,7 +39,7 @@ function withField(key: string, patch: Partial<ConnectorField>): ConnectorField[
 }
 
 describe('分组：8 个新键各归其位', () => {
-  it('固件与后端注册表同为 21 项（新增 8 项都在）', () => {
+  it('旧版 OneBot 的 21 项字段仍包含全部 8 项互动与采集配置', () => {
     expect(FIELD_IDS_FOR_TESTS.onebot).toHaveLength(21);
     for (const key of [...ONEBOT_INTERACTION_KEYS, ...ONEBOT_STICKER_COLLECT_KEYS]) {
       expect(FIELD_IDS_FOR_TESTS.onebot).toContain(key);

@@ -131,3 +131,35 @@
   .channels .connector-field:has(.connector-switch) { grid-template-columns: minmax(0, 1fr) auto; }
   .channels .connector-field__control:has(.connector-switch) { grid-column: 2; grid-row: 1/3; }
 }
+
+.ob-connection { gap: 16px; font-size: 13.5px; }
+.ob-connection > *, .ob-options > * { min-width: 0; }
+.ob-heading, .ob-url, .ob-evidence > div { display: flex; align-items: center; gap: 8px 16px; flex-wrap: wrap; }
+.ob-heading { justify-content: space-between; }
+.ob-heading strong, .ob-target strong { font-size: 14px; font-weight: 600; }
+.ob-heading span, .ob-evidence dt { color: var(--ink-soft); }
+.ob-status, .ob-options:not(:first-child) { border-top: 1px solid var(--line); padding-top: 12px; }
+.ob-heading button { margin-left: auto; }
+.ob-evidence { margin: 12px 0 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(250px,100%), 1fr)); gap: 9px 20px; }
+.ob-evidence > div { align-items: baseline; font-size: 13px; line-height: 1.6; }
+.ob-evidence dd { margin: 0; font-variant-numeric: tabular-nums; }
+.ob-target { background: var(--paper-sunken); border-radius: 14px; padding: 16px; margin-top: 14px; }
+.ob-url { margin-top: 8px; }
+.ob-url code { min-width: 0; flex: 1 1 220px; line-height: 1.65; user-select: all; }
+.ob-target .ch-steps { margin-top: 4px; }
+.ob-target .connector-input, .ob-migration > * + *, .ob-options p + p { margin-top: 10px; }
+.ob-options .connector-method { margin-block: 4px 8px; align-items: center; }
+.ob-options .connector-group > summary { color: var(--accent-hover); padding-inline: 0; font-weight: 520; }
+.ob-options p { font-size: 13px; }
+@media (min-width: 721px) {
+  .ob-options .connector-method { grid-template-columns: minmax(170px, .9fr) minmax(0, 1.1fr); gap: 18px; }
+}
+@media (max-width: 720px) {
+  .ob-target { padding: 12px; }
+  .ob-confirm { display: flex; flex-direction: column; align-items: stretch; }
+  .ob-confirm button { justify-content: center; }
+  .ob-connection { gap: 12px; }
+  .ob-connection select { text-overflow: ellipsis; }
+  .ob-evidence { margin-top: 6px; gap: 5px; }
+  .ob-evidence > div { font-size: 12.5px; }
+}

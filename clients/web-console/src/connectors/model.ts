@@ -80,10 +80,19 @@ export interface ConnectorStatusPresentation {
 }
 
 export function describeConnectorStatus(status: string, reason?: string): ConnectorStatusPresentation {
+  if (reason === 'onebot_ws_awaiting_owner') {
+    return { label: '待确认 QQ 号', tone: 'warn', hint: '请核对当前登录账号。' };
+  }
+  if (reason === 'onebot_ws_blocked') {
+    return { label: '已暂停收发', tone: 'warn', hint: '请检查登录账号和连接。' };
+  }
+  if (reason === 'onebot_ws_verifying') {
+    return { label: '正在核对账号', tone: 'neutral', hint: '正在等待登录查询返回。' };
+  }
   if (reason === 'onebot_http_only') {
     return { label: 'HTTP 上报', tone: 'neutral', hint: '按请求接收，不保持长连接。' };
   }
-  if (reason === 'onebot_ws_server_waiting') {
+  if (reason === 'onebot_ws_server_waiting' || reason === 'onebot_ws_shared_waiting') {
     return { label: '等待 OneBot 连入', tone: 'neutral', hint: 'Ling 正在监听。' };
   }
   switch (status) {
@@ -398,6 +407,10 @@ export function describeSaveError(error: unknown): SaveNotice {
     };
   }
   if (status === 409) {
+    const detail = (error as ApiError).detail;
+    if (detail === 'transport_check_required' || detail === 'account_conflict' || detail === 'account_history_conflict') {
+      return { tone: 'error', text: message };
+    }
     const inProgress =
       explained.detail === 'activation_in_progress' || message.includes('正在生效');
     return {
@@ -633,6 +646,8 @@ export function fieldsForKeys(
 export interface FormState {
   draft: Record<string, FieldDraft>;
   clearKeys: string[];
+  /** 修改接法时记录起始代际，避免列表刷新把旧草稿自动套到新配置。 */
+  editedGeneration?: number;
 }
 
 export function formsOf(body: ConnectorsResponse): Record<string, FormState> {

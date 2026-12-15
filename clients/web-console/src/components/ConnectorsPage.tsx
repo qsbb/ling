@@ -75,6 +75,8 @@ import {
 } from './ConnectorInstances';
 import { LiveRoomsPanel, useLiveRooms } from './LiveRooms';
 import { ChannelWorkspace, type ChannelArea } from './ChannelWorkspace';
+import { savedOneBot, TRANSPORT } from '../connectors/onebot';
+import { OneBotConnection } from './OneBotConnection';
 import '../connectors.css';
 import '../channels.css';
 
@@ -596,13 +598,18 @@ function Notice({
 
 /* ------------------------------------------------------------------ 卡片 */
 
+interface OneBotSave {
+  change: ConnectorChangeRequest;
+  enable?: boolean;
+}
+
 export interface ConnectorFormProps {
   draft: Record<string, FieldDraft>;
   clearKeys: readonly string[];
   onEdit: (key: string, value: FieldDraft) => void;
   onToggleClear: (key: string) => void;
   onResetDraft: () => void;
-  onSave: () => void;
+  onSave: (onebot?: OneBotSave) => void;
   saving: boolean;
   /** 提交中的一句话（"正在保存…"），期间表单只读。 */
   formNote: string | null;
@@ -1332,8 +1339,8 @@ export function AccessCard({
 /* ------------------------------------------------------------------ 页面 */
 
 /** 一个 scope 的提交状态。 */
-function ConnectionFields({ connector, instanceId, form, area }: {
-  connector: ConnectorView; instanceId: string; form: ConnectorFormProps; area: ChannelArea;
+function ConnectionFields({ connector, instanceId, form, area, enabled }: {
+  connector: ConnectorView; instanceId: string; form: ConnectorFormProps; area: ChannelArea; enabled: boolean;
 }) {
   const { dirty, change } = buildConnectorChange(connector.fields, form.draft, form.clearKeys);
   const editable = connector.editable && !form.saving;
@@ -1352,9 +1359,16 @@ function ConnectionFields({ connector, instanceId, form, area }: {
       </li>;
     }
     return <FieldRow key={key} field={field} draft={form.draft[key]} cleared={form.clearKeys.includes(key)}
-      disabled={!editable} invalid={form.fieldError === key} onEdit={value => form.onEdit(key, value)}
+      disabled={!editable || !field.editable || form.saveDisabled === true} invalid={form.fieldError === key} onEdit={value => form.onEdit(key, value)}
       onToggleClear={() => form.onToggleClear(key)} inactiveNote={inactiveFieldNote(key, form.draft)} />;
   };
+  const notice = form.notice && <Notice notice={form.notice} testId={`connector-${connector.id}-notice`} onReload={form.onReload} />;
+  if (area === 'connections' && connector.id === 'onebot' && connector.fields.some(f => connectorFieldKey(f) === TRANSPORT)) {
+    const saved = savedOneBot(connector);
+    if (!saved) return <p role="alert">无法识别当前 OneBot 接法，请检查服务端配置。</p>;
+    return <OneBotConnection connector={connector} saved={saved} instanceId={instanceId} enabled={enabled}
+      form={form} renderField={renderField} notice={notice} />;
+  }
   return <form className="connection-fields connector-form" onSubmit={event => {
     event.preventDefault();
     if (dirty && editable && !form.saveDisabled) form.onSave();
@@ -1362,7 +1376,7 @@ function ConnectionFields({ connector, instanceId, form, area }: {
     {area === 'connections' ? <ConnectorFields connector={connector} instanceId={instanceId}
       form={form} change={change} renderField={renderField} /> :
       <ul className="connector-fields">{connector.fields.map(renderField)}</ul>}
-    {form.notice && <Notice notice={form.notice} testId={`connector-${connector.id}-notice`} onReload={form.onReload} />}
+    {notice}
     {connector.editable && <div className="ch-actions">
       {dirty && <button type="button" className="ch-text" disabled={form.saving} onClick={form.onResetDraft}>撤销修改</button>}
       <button className="ch-button" data-testid={`connector-${connector.id}-save`}
@@ -1676,14 +1690,16 @@ export function ConnectorsPage({ onBack, embedded = false, area = 'connections' 
    * 刚刚选中的 B——这正是要防的那个串稿。
    */
   const editField = useCallback(
-    (scope: string, instanceId: string, key: string, value: FieldDraft) => {
+    (scope: string, instanceId: string, key: string, value: FieldDraft, baseline?: FormState) => {
       setForms((previous) => {
-        const form = previous[instanceFormKey(scope, instanceId)];
+        const current = previous[instanceFormKey(scope, instanceId)];
+        const form = current?.editedGeneration === undefined && baseline ? baseline : current;
         if (!form) return previous;
         // 一旦手工编辑这一项，就不再是"待清除"。
         return {
           ...previous,
           [instanceFormKey(scope, instanceId)]: {
+            ...form,
             draft: { ...form.draft, [key]: value },
             clearKeys: form.clearKeys.filter((item) => item !== key),
           },
@@ -1697,16 +1713,18 @@ export function ConnectorsPage({ onBack, embedded = false, area = 'connections' 
     [],
   );
 
-  const toggleClear = useCallback((scope: string, instanceId: string, key: string) => {
+  const toggleClear = useCallback((scope: string, instanceId: string, key: string, baseline?: FormState) => {
     const formKey = instanceFormKey(scope, instanceId);
     setForms((previous) => {
-      const form = previous[formKey];
+      const current = previous[formKey];
+      const form = current?.editedGeneration === undefined && baseline ? baseline : current;
       if (!form) return previous;
       const on = form.clearKeys.includes(key);
       const draft = form.draft[key];
       return {
         ...previous,
         [formKey]: {
+          ...form,
           // 清除密钥时把输入框里没保存的内容一起清掉：留着它会让"清除"
           // 与"我要设置新值"这两种意图混在同一个表单里。
           draft:
@@ -1757,11 +1775,13 @@ export function ConnectorsPage({ onBack, embedded = false, area = 'connections' 
       instanceId: string,
       fields: ConnectorField[],
       generation: number,
+      onebot?: OneBotSave,
+      implicit = false,
     ) => {
       const formKey = instanceFormKey(scope, instanceId);
       const form = forms[formKey];
       if (!form) return;
-      const { change } = buildConnectorChange(fields, form.draft, form.clearKeys);
+      const { change } = onebot ?? buildConnectorChange(fields, form.draft, form.clearKeys);
       if (Object.keys(change.set).length === 0 && change.clear.length === 0) {
         setPending((previous) => ({
           ...previous,
@@ -1783,9 +1803,20 @@ export function ConnectorsPage({ onBack, embedded = false, area = 'connections' 
       }));
       try {
         // access 没有账号选择器；“default”只是本地草稿分区，不是远端实例。
-        const target = scope === 'access' ? undefined : instanceId;
+        const target = scope === 'access' || (onebot && implicit && instanceId === DEFAULT_INSTANCE_ID) ? undefined : instanceId;
         const result = await api.saveConnectorConfig(scope, change, generation, target);
         const settled = result.state === 'active' || result.state === 'unchanged';
+        let notice = describeChangeResult(result);
+        if (settled && onebot) {
+          notice = {tone:'ok', text:'已保存连接设置。实际收发请看连接状态和发送回执。'};
+          if (onebot.enable) {
+            try {
+              await api.setConnectorInstanceEnabled(scope, instanceId, true, result.generation);
+            } catch {
+              notice = {tone:'warn', text:'配置已保存，未确认启用成功。请刷新状态，若仍停用，请在「更多操作」启用连接。', retryWithReload:true};
+            }
+          }
+        }
         // 只有真正生效（或确实什么都没变）才丢掉草案；rolled_back / degraded
         // 一律保留用户填的内容，方便他改完再存。
         if (settled) {
@@ -1801,7 +1832,7 @@ export function ConnectorsPage({ onBack, embedded = false, area = 'connections' 
         await reload(false, settled ? formKey : undefined);
         setPending((previous) => ({
           ...previous,
-          [formKey]: { saving: false, notice: describeChangeResult(result), fieldError: null },
+          [formKey]: { saving: false, notice, fieldError: null },
         }));
       } catch (err) {
         const notice = describeSaveError(err);
@@ -1852,22 +1883,28 @@ export function ConnectorsPage({ onBack, embedded = false, area = 'connections' 
     instanceId: string,
     fields: ConnectorField[],
     generation: number | null,
+    implicit = false,
   ): ConnectorFormProps => {
     const now = pending[instanceFormKey(scope, instanceId)] ?? IDLE;
-    const form = forms[instanceFormKey(scope, instanceId)];
+    const current = forms[instanceFormKey(scope, instanceId)];
+    const transport = scope === 'onebot' && generation !== null && fields.some(f => connectorFieldKey(f) === TRANSPORT);
+    const baseline = transport && current?.editedGeneration === undefined
+      ? { draft: draftFromFields(fields), clearKeys: [], editedGeneration: generation } : undefined;
+    const form = baseline ?? current;
+    const stale = transport && form?.editedGeneration !== generation;
     return {
       draft: form?.draft ?? {},
       clearKeys: form?.clearKeys ?? [],
-      onEdit: (key, value) => editField(scope, instanceId, key, value),
-      onToggleClear: (key) => toggleClear(scope, instanceId, key),
+      onEdit: (key, value) => editField(scope, instanceId, key, value, baseline),
+      onToggleClear: (key) => toggleClear(scope, instanceId, key, baseline),
       onResetDraft: () => revertDraft(scope, instanceId, fields),
-      onSave: () => {
-        if (generation !== null) void save(scope, instanceId, fields, generation);
+      onSave: (onebot) => {
+        if (!stale && generation !== null) void save(scope, instanceId, fields, generation, onebot, implicit);
       },
       saving: now.saving,
-      saveDisabled: generation === null,
+      saveDisabled: generation === null || stale,
       formNote: now.saving ? '正在保存：要等服务端切换完成才算生效…' : null,
-      notice: now.notice,
+      notice: stale ? {tone:'warn', text:'此账号的配置已更新。请刷新后重新核对要保存的内容。', retryWithReload:true} : now.notice,
       fieldError: now.fieldError,
       onReload: () => {
         if (instanceId === DEFAULT_INSTANCE_ID) {
@@ -1884,7 +1921,7 @@ export function ConnectorsPage({ onBack, embedded = false, area = 'connections' 
       onView={handleInstanceView} views={instanceViews} saving={anySaving} reload={() => reload(false)}
       renderAccess={() => <AccessCard compact group={body.access}
         {...formPropsFor('access', DEFAULT_INSTANCE_ID, body.access.fields, body.access.generation)} />}
-      renderFields={(connector, instanceId) => {
+      renderFields={(connector, instanceId, enabled, implicit) => {
         const fields = connector.fields.filter((field) => {
           const key = connectorFieldKey(field);
           if (isInheritedCapability(field)) return area === 'access' && hasCapabilityRestriction(field);
@@ -1896,9 +1933,9 @@ export function ConnectorsPage({ onBack, embedded = false, area = 'connections' 
           return (ONEBOT_INTERACTION_KEYS as readonly string[]).includes(key) && key !== 'LING_ONEBOT_POKE_BYSTANDER_ENABLED';
         });
         if (!fields.length) return <p className="panel__note">此账号没有可用的设置。</p>;
-        const form = formPropsFor(connector.id, instanceId, fields, connector.generation);
+        const form = formPropsFor(connector.id, instanceId, fields, connector.generation, implicit);
         return <ConnectionFields key={instanceFormKey(connector.id, instanceId)}
-          connector={{...connector, fields}} instanceId={instanceId} form={form} area={area} />;
+          connector={{...connector, fields}} instanceId={instanceId} form={form} area={area} enabled={enabled} />;
       }} />;
   }
 

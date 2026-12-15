@@ -271,6 +271,7 @@ export function InstanceList({
 export interface CreateInstanceFormProps {
   scope: Scope;
   busy: boolean;
+  startDisabled?: boolean;
   onCreated: (instance: ConnectorInstance) => void;
 }
 
@@ -278,10 +279,10 @@ export interface CreateInstanceFormProps {
  * 「新建实例」：只收一个显示名。
  *
  * **不需要**：`instance_id` 的输入框（由后端派生，建后不可变——让人手填一个
- * 之后改不了的身份只会制造事故）、`enabled` 开关（建完就能在右侧关掉）。
+ * 之后改不了的身份只会制造事故）。单连接向导先建停用实例，保存配置后才启用。
  * 重名会拿 409 `duplicate_display_name`，就地把那句话显示出来。
  */
-export function CreateInstanceForm({ scope, busy, onCreated }: CreateInstanceFormProps) {
+export function CreateInstanceForm({ scope, busy, startDisabled, onCreated }: CreateInstanceFormProps) {
   const [name, setName] = useState('');
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -292,7 +293,9 @@ export function CreateInstanceForm({ scope, busy, onCreated }: CreateInstanceFor
     setPending(true);
     setError(null);
     try {
-      const result = await api.createConnectorInstance(scope, { display_name: trimmed });
+      const result = await api.createConnectorInstance(scope, {
+        display_name: trimmed, ...(startDisabled ? { enabled: false } : {}),
+      });
       setName('');
       onCreated(result.item);
     } catch (err) {
@@ -332,7 +335,7 @@ export function CreateInstanceForm({ scope, busy, onCreated }: CreateInstanceFor
         data-testid="connector-instance-create-submit"
         disabled={name.trim() === '' || pending || busy}
       >
-        {pending ? '正在创建…' : '创建账号'}
+        {pending ? '正在创建…' : startDisabled ? '创建并配置' : '创建账号'}
       </button>
       {error ? (
         <p className="connector-instance-create__error" role="alert" data-testid="connector-instance-create-error">

@@ -1257,6 +1257,35 @@ export interface ConnectorInstanceResponse {
 export interface ConnectorChangeRequest {
   set: Record<string, string | boolean | string[]>;
   clear: string[];
+  transport_check_id?: string;
+}
+
+export type OneBotMode = 'legacy' | 'reverse_ws' | 'forward_ws' | 'http';
+export type OneBotListener = 'shared' | 'dedicated';
+
+export interface OneBotTransport {
+  instance_id: string;
+  http_received?: number;
+  generation: number;
+  mode: OneBotMode;
+  listener: OneBotListener | null;
+  phase: 'disabled' | 'listening' | 'dialing' | 'verifying' | 'awaiting_owner' | 'ready' | 'disconnected' | 'blocked';
+  identity: 'matched' | 'pending' | 'mismatch' | 'unverified';
+  account_id: string | null;
+  inbound: { last_private_at: string | null; last_group_at: string | null };
+  actions: { read_probe: 'ok' | 'unknown' | 'failed'; last_confirmed_send_at: string | null };
+  worker: 'ready' | 'unconfirmed' | 'disconnected' | 'incompatible';
+  reason: string | null;
+}
+
+export interface OneBotCheck {
+  instance_id: string;
+  generation: number;
+  expires_in?: number;
+  ok: boolean;
+  reason: string | null;
+  transport_check_id: string | null;
+  account_id: string | null;
 }
 
 /**

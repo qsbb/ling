@@ -5,8 +5,8 @@
  * `GET /v1/settings/connectors` 的 body，SSR 测试要构造单个字段/卡片；
  * 两边手抄一份必然走散，而"固件与契约不一致"会让这些测试越绿越没用。
  *
- * 字段名全部取自 `src/ling/settings/connector_fields.py` 的 REGISTRY
- * （21 / 12 / 2 项，含 QQ Phase 1/2 的 8 项），不是编的。
+ * 这里保留旧服务的字段快照，覆盖兼容页面。单连接服务的 24 项 OneBot 字段
+ * 由 onebot-connection.browser.test.tsx 在此基础上构造。
  */
 import type { ReactElement } from 'react';
 import {

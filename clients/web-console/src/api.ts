@@ -49,6 +49,9 @@ import type {
   ConnectorsResponse,
   ConnectorInstanceResponse,
   ConnectorInstancesResponse,
+  OneBotCheck,
+  OneBotListener,
+  OneBotTransport,
   StopResponse,
   TaxonomyResponse,
   UserPreferencesResponse,
@@ -1294,10 +1297,13 @@ export const api = {
     scope: string,
     instanceId: string,
     enabled: boolean,
+    generation?: number,
   ): Promise<ConnectorInstanceResponse> {
+    const init = jsonInit('PUT', { enabled });
+    if (generation !== undefined) init.headers = { ...init.headers, 'If-Match': String(generation) };
     return request<ConnectorInstanceResponse>(
       `${connectorInstancePath(scope, instanceId)}/enabled`,
-      jsonInit('PUT', { enabled }),
+      init,
     );
   },
   /**
@@ -1309,10 +1315,24 @@ export const api = {
   deleteConnectorInstance(
     scope: string,
     instanceId: string,
+    generation?: number,
   ): Promise<ConnectorInstanceResponse> {
     return request<ConnectorInstanceResponse>(connectorInstancePath(scope, instanceId), {
       method: 'DELETE',
+      headers: generation === undefined ? undefined : { 'If-Match': String(generation) },
     });
+  },
+  onebotTransport(instanceId: string, signal: AbortSignal): Promise<OneBotTransport> {
+    return request(`/v1/onebot/instances/${encodeURIComponent(instanceId)}/transport`, { signal, cache: 'no-store' });
+  },
+  checkOnebotMigration(
+    instanceId: string,
+    target: 'reverse_ws' | 'forward_ws',
+    listener: OneBotListener,
+    generation: number,
+  ): Promise<OneBotCheck> {
+    return request(`/v1/onebot/instances/${encodeURIComponent(instanceId)}/transport/check`,
+      jsonInit('POST', { target_mode: target, listener, expected_generation: generation }));
   },
   /**
    * 保存某个接入器**某个实例**的配置并**立刻尝试生效**（`settings.py:830-1080`）。
