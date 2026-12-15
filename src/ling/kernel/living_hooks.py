@@ -277,6 +277,7 @@ async def run_post_turn_metabolism(
     current_activity: str | None = None,
     turn_id: str | None = None,
     self_assessment: SelfMoodAssessment | None = None,
+    allow_subjective_writes: bool = True,
     recalled_keys: Sequence[str] = (),
 ) -> PostTurnMetabolismResult:
     """执行对话后自主代谢，单步隔离异常。"""
@@ -465,7 +466,7 @@ async def run_post_turn_metabolism(
             result.errors.append(msg)
             logger.debug("对话后暗梗共鸣累加失败 subject=%s err=%s", subject_id, msg)
 
-    if not purge_open and reply_text.strip():
+    if allow_subjective_writes and not purge_open and reply_text.strip():
         try:
             store = SelfCanonStore(base_dir / SELF_CANON_FILENAME)
             for entry in extract_self_statements(

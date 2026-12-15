@@ -46,7 +46,8 @@ from ling.domains.memory.extract import stream_memory_extract
 from ling.domains.memory.group_jargon import GROUP_JARGON_TOPIC
 from ling.infra.db import dispose_engine, init_engine, session_scope
 from ling.infra.models import OutboxEvent, Turn, utcnow
-from ling.kernel import relationship_review as reflection
+from ling.kernel import exchange_reflection, reflection
+from ling.kernel import relationship_review as review
 from ling.kernel.visibility import (
     GROUP_VISIBILITY,
     is_group_visibility,
@@ -263,8 +264,10 @@ async def _link_entity_for(
 async def _extract_candidates(
     *, user_text: str, actor_text: str, is_group: bool, dossier_labels: list[dict] | None = None,
     impression_choices: tuple[str, ...] = (),
-    relationship: reflection.Reflection | None = None,
-    collective: reflection.Reflection | None = None,
+    relationship: review.Reflection | None = None,
+    collective: review.Reflection | None = None,
+    role_material: str = "",
+    joint_revision: int | None = None,
 ) -> list:
     """用模型提炼候选断言；模型不可用时退回正则。
 
@@ -293,13 +296,16 @@ async def _extract_candidates(
                 test_mode_default=settings.test_mode,
                 persona_id=settings.persona_id,
             ).effective()
+            if relationship and (effective.reflection_mode != "follow" or effective.revision != joint_revision):
+                relationship = collective = None
+                impression_choices = ()
             messages = [
                 ChatMessageIn(
                     role="user",
                     content=build_prompt(
                         user_text=user_text, actor_text=actor_text, is_group=is_group,
                         dossier_labels=dossier_labels, impression_choices=impression_choices,
-                        relationship_instruction=relationship.instruction(collective) if relationship else "",
+                        relationship_instruction=relationship.instruction(collective, persona=role_material) if relationship else "",
                     ),
                 )
             ]
@@ -314,12 +320,21 @@ async def _extract_candidates(
             # 它把「显式 → 创作槽位 → 不可用」判完，路由再据此抛错。
             chunks: list[str] = []
             terminal = None
+            valid_joint = True
+            ended = False
             async for chunk, _outcome in router.stream(  # type: ignore[attr-defined]
                 effective,
                 profile="memory.extract",
                 messages=messages,
-                allow_fallback=allows_model_fallback(effective, "memory.extract"),
+                allow_fallback=not relationship and allows_model_fallback(effective, "memory.extract"),
             ):
+                if relationship:
+                    if (ended or _outcome.error is not None or _outcome.tool_call_proposed
+                            or _outcome.fallback_used or chunk.is_tool_event()
+                            or chunk.provider_call_id is not None or chunk.kind == "tool_call"
+                            or (chunk.finish_reason and not chunk.done)):
+                        valid_joint = False
+                    ended = chunk.done
                 if reason := getattr(chunk, "finish_reason", None):
                     terminal = reason
                 if chunk.delta:
@@ -331,9 +346,11 @@ async def _extract_candidates(
             dossier_count=len(dossier_labels or []) if terminal == "stop" else 0,
             impression_count=len(impression_choices) if terminal == "stop" and not is_group else 0,
         )
-        if relationship and terminal == "stop" and (revision := reflection.parse_reflection(raw)):
+        if not valid_joint or not ended:
+            return picks
+        if relationship and terminal == "stop" and (revision := review.parse_reflection(raw)):
             picks.append(revision)
-        if collective and terminal == "stop" and (revision := reflection.parse_reflection(raw, group=True)):
+        if collective and terminal == "stop" and (revision := review.parse_reflection(raw, group=True)):
             picks.append(revision)
         return picks
     except Exception as exc:  # noqa: BLE001 - 提炼失败不能影响主流程
@@ -517,6 +534,12 @@ async def handle_group_jargon(payload: dict) -> None:
     )
 
 
+@handler(exchange_reflection.TOPIC)
+async def handle_exchange_reflection(payload: dict) -> None:
+    if lease := reflection.active_lease.get():
+        await exchange_reflection.run(get_settings(), _MEMORY_ROUTER, payload, _connector_for_window, lease)
+
+
 @handler("memory.extract")
 async def handle_memory_extract(payload: dict) -> None:
     """从一轮已完成对话中提取记忆（设计文档 §8.1 memory.extract 职责）。
@@ -635,7 +658,7 @@ async def handle_memory_extract(payload: dict) -> None:
 
                 if await poll_reply_source(session, turn_id=turn_id) != poll_id:
                     return
-                source = await reflection.poll_source(
+                source = await review.poll_source(
                     session, window_id=window_id, subject_id=subject_id, message_id=poll_id,
                 )
                 if source is None or not await current_worker_source(session, window, poll_id):
@@ -718,12 +741,21 @@ async def handle_memory_extract(payload: dict) -> None:
         if dossier and dossier.choices and dossier.reply.text == actor_text:
             options["dossier_labels"] = [{"field": c.field, "value": c.value} for c in dossier.choices]
             dossier_digest = dossier.digest()
+        from ling.models.call_evidence import track_calls
+
+        cfg = await _config_reader(session).effective()
+        lease = reflection.active_lease.get()
+        can_review = bool(
+            source_turn and cfg.reflection_mode in {"follow", "explicit"}
+            and (lease is None or await lease.valid(session, topic="memory.extract", lock=False))
+            and await reflection.matches_attempt(session, source_turn, cfg)
+        )
         previous_view = None
         group_view = None
         review_persona = None
         review_reply_id = None
         if (
-            source is not None and window is not None and actor_text and not source.context_sources
+            can_review and source is not None and window is not None and actor_text and not source.context_sources
             and is_group == is_group_visibility(window.visibility) and not source.recovery_record_only
         ):
             # Only an observed reply to this speaker is evidence.
@@ -743,26 +775,36 @@ async def handle_memory_extract(payload: dict) -> None:
                 attempt = await session.get(ConversationAttemptSnapshot, (turn_id, source_turn.attempt))
                 if attempt is not None:
                     review_persona = attempt.persona_id or ""
-                previous_view = await reflection.current(
+                previous_view = await review.current(
                     session, window=window, subject_id=subject_id, policy=service.policy,
                     group_sources=group_sources, persona_id=review_persona, local=bool(poll_id),
                 )
                 if previous_view:
-                    options["relationship"] = previous_view
                     if is_group:
-                        group_view = await reflection.current(
+                        group_view = await review.current(
                             session, window=window, subject_id=subject_id, policy=service.policy,
                             group_sources=group_sources, persona_id=review_persona,
                             group=True, local=bool(poll_id),
                         )
+                    if cfg.reflection_mode == "follow":
+                        options["relationship"] = previous_view
+                        options["joint_revision"] = cfg.revision
+                        options["role_material"] = await reflection.reflection_persona(
+                            session, review_persona if review_persona is not None else window.persona_id,
+                            group=is_group,
+                        )
                         if group_view:
                             options["collective"] = group_view
+        joint = "relationship" in options
+        if not joint:
+            choices = ()
         if len(choices) > 1:
             options["impression_choices"] = choices
-        candidates = await _extract_candidates(
-            user_text=source_text, actor_text=actor_text, is_group=is_group, **options,
-        )
-        revisions = [c for c in candidates if isinstance(c, reflection.Revision)]
+        async with track_calls("memory.reflect" if joint else "memory.extract", turn_id):
+            candidates = await _extract_candidates(
+                user_text=source_text, actor_text=actor_text, is_group=is_group, **options,
+            )
+        revisions = [c for c in candidates if joint and isinstance(c, review.Revision)]
         if revisions and previous_view and is_group:
             initial_sources = group_sources
             group_sources = await review_sources()
@@ -771,7 +813,7 @@ async def handle_memory_extract(payload: dict) -> None:
         # **第二次栅栏**：模型提炼是慢操作（可能几十秒）。前面那次检查之后
         # 用户完全可能已经点了删除——不在这里再确认一次，提炼结果就会在
         # 删除之后写回去，等于删除失败。这是"边删边写"最真实的窗口。
-        subjects = reflection.contributors(subject_id, previous_view, group_view) if revisions else [subject_id]
+        subjects = review.contributors(subject_id, previous_view, group_view) if revisions else [subject_id]
         await session.execute(
             select(Subject.id).where(Subject.id.in_(subjects)).order_by(Subject.id).with_for_update()
         )
@@ -788,6 +830,30 @@ async def handle_memory_extract(payload: dict) -> None:
             )
             return
 
+        if can_review and previous_view and source is not None and window is not None and review_reply_id:
+            from ling.settings.window_policy import lock_dialogue_config
+
+            await lock_dialogue_config(session)
+            live = await _config_reader(session).effective()
+            if (
+                live.revision != cfg.revision or live.reflection_mode != cfg.reflection_mode
+                or (lease is not None and not await lease.valid(session, topic="memory.extract"))
+                or not source_turn or not await reflection.matches_attempt(session, source_turn, live)
+            ):
+                revisions = []
+                choices = ()
+            elif not joint:
+                await exchange_reflection.offer(
+                    session, cfg=live, window=window, subject_id=subject_id, turn=source_turn,
+                    source=source, reply_id=review_reply_id, previous=previous_view,
+                    collective=group_view, poll=bool(poll_id),
+                )
+            elif options["role_material"] != await reflection.reflection_persona(
+                session, review_persona if review_persona is not None else window.persona_id, group=is_group,
+            ):
+                revisions = []
+                choices = ()
+
         if revisions and previous_view and source is not None and window is not None and review_reply_id:
             observed = await session.scalar(select(Message).where(
                 Message.id == review_reply_id, Message.turn_id == turn_id,
@@ -799,7 +865,7 @@ async def handle_memory_extract(payload: dict) -> None:
                 # Both proposals share a prompt. Check both parents before publishing either.
                 valid = True
                 for parent in (previous_view, group_view):
-                    if parent and parent != await reflection.current(
+                    if parent and parent != await review.current(
                         session, window=window, subject_id=subject_id, policy=policy,
                         group_sources=group_sources, persona_id=review_persona,
                         group=parent.group, local=bool(poll_id),
@@ -808,7 +874,7 @@ async def handle_memory_extract(payload: dict) -> None:
                 for revision in revisions:
                     before = group_view if revision.group else previous_view
                     if valid and before:
-                        await reflection.revise(
+                        await review.revise(
                             session, subject_id=subject_id, window=window, source=source, reply=observed,
                             previous=before, note=revision.note, persona_id=review_persona,
                             policy=policy, group_sources=group_sources, poll=bool(poll_id),
@@ -7352,6 +7418,7 @@ class OutboxClaim:
     diag_trace: str | None = None
     diag_operation: str | None = None
     reclaimed: bool = False
+    lease_until: datetime | None = None
 
 
 async def _reclaim_expired_outbox_leases(session, *, now: datetime) -> int:  # noqa: ANN001
@@ -7434,6 +7501,7 @@ async def claim_next_outbox_event(
             diag_trace=getattr(row, "diag_trace", None),
             diag_operation=getattr(row, "diag_operation", None),
             reclaimed=row.last_error in {"lease_expired", "lease_released"},
+            lease_until=row.available_at,
         )
         # 出 `async with` 即提交：handler 在**没有行锁**的事务外跑。
     return claim
@@ -7457,7 +7525,8 @@ async def settle_outbox_event(
         # 只有**当前**租约的所有者能确认。租约过期被别人回收以后，原认领者
         # 迟到的确认一律丢弃：宁可让这条事件多跑一次（至少一次），也不能让
         # 两个 worker 互相覆盖状态。
-        if str(row.state) != "in_flight" or str(row.processed_by or "") != WORKER_ID:
+        if (str(row.state) != "in_flight" or str(row.processed_by or "") != WORKER_ID
+                or (claim.lease_until is not None and row.available_at != claim.lease_until)):
             diag.record("task", "outbox", "skipped", stage="ack", code="lease_lost")
             logger.info("outbox 的租约已不属于本实例，跳过确认")
             return
@@ -7603,6 +7672,11 @@ async def _run_claim(claim: OutboxClaim) -> bool:
         subject_id=claim.subject_id,
         generation=claim.forget_generation,
     )
+    lease_token = reflection.active_lease.set(
+        reflection.Lease(claim.event_id, WORKER_ID, claim.lease_until)
+        if claim.topic in {exchange_reflection.TOPIC, "activity.intent.consider", "memory.extract"}
+        and claim.lease_until else None
+    )
     started = time.monotonic()
     try:
         error = await _guarded(claim.topic, fn, claim.payload)
@@ -7610,6 +7684,7 @@ async def _run_claim(claim: OutboxClaim) -> bool:
         diag.record("task", "outbox", "unknown", stage="execute", code="worker_interrupted")
         raise
     finally:
+        reflection.active_lease.reset(lease_token)
         release_claim_fence(fence_token)
     if error is not None:
         diag.record("task", "outbox", "failed", stage="execute", code="handler_failed",
@@ -7894,6 +7969,7 @@ OUTBOX_TOPICS: frozenset[str] = frozenset({
     "livestream.speech",
     "memory.archive",
     "memory.extract",
+    exchange_reflection.TOPIC,
     GROUP_JARGON_TOPIC,
     # 真删的清理阶段：由 `POST /v1/memory/forget` 在**同一事务**里投递。
     # 不能做成周期任务——墓碑 id 在 payload 里，清理要跟着那次请求走。

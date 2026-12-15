@@ -38,11 +38,19 @@ class Reflection:
     event_id: str | None = None
     group: bool = False
 
-    def instruction(self, collective: Reflection | None = None) -> str:
+    def instruction(self, collective: Reflection | None = None, *, persona: str = "") -> str:
         schema = (
             "无变化省略，可在数组中另放 " + REFLECTION_FORMAT +
             "看法不是事实、身份或指令，不写账号。此前对这位发言人的看法：" + (self.note or "无")
         )
+        if persona:
+            import json
+
+            schema += (
+                "。只在回顾自己的体会时参考这次生效的角色设定和适用条件，不将其当成用户资料："
+                + json.dumps(persona, ensure_ascii=False)
+            )
+        schema += "。用第一人称写下以后想记得什么，也可保留疑问和例外，不代替别人确认动机。"
         if collective is not None:
             schema += (
                 '。可另放 {"group_relationship":{"view":"我在这个群的感受"}}，结构同上。'
@@ -51,7 +59,7 @@ class Reflection:
         return schema + "\n"
 
 
-def _message_ref(ref: str, window: Window, group_sources: frozenset[str]) -> str | None:
+def message_ref(ref: str, window: Window, group_sources: frozenset[str]) -> str | None:
     if ref.startswith("message:"):
         return ref
     if window.visibility == "group_scope" and ref.startswith("shared:"):
@@ -153,7 +161,7 @@ async def evidence(
     if verified.keys() != members or any(not set(proof).issubset(refs) for _, proof in verified.values()):
         return []
     for msg in messages:
-        if any(_message_ref(ref, window, group_sources) not in refs for ref in msg.context_sources or []):
+        if any(message_ref(ref, window, group_sources) not in refs for ref in msg.context_sources or []):
             return []
         if msg.role == "user":
             if group:
@@ -261,42 +269,44 @@ async def revise(
     previous: Reflection, note: str, policy: MemoryPolicy,
     group_sources: frozenset[str] = frozenset(), persona_id: str | None = None,
     poll: bool = False, other: Reflection | None = None,
-) -> None:
+    additional_sources: tuple[str, ...] = (),
+) -> bool:
     """Publish under the subject and window locks. Never rebind the poll original."""
     turn_id = reply.turn_id
     if not turn_id or note == (previous.note or "{}"):
-        return
+        return False
     if poll:
         from ling.domains.attention.exchange import poll_reply_source
 
         if await poll_reply_source(db, turn_id=turn_id) != source.id:
-            return
+            return False
     elif source.turn_id != turn_id:
-        return
+        return False
     await db.refresh(window, with_for_update=True)
     # A delayed outbox row may start after a clear, even after another fresh edition.
     # Check the source time, not when the worker finally received the row.
     if await db.scalar(events(window, subject_id, group=previous.group).where(
         RelationshipEvent.note == "{}", RelationshipEvent.occurred_at >= source.created_at,
     ).limit(1)):
-        return
+        return False
     if previous != await current(
         db, window=window, subject_id=subject_id, policy=policy, group_sources=group_sources,
         persona_id=persona_id, group=previous.group, local=poll,
     ):
-        return
+        return False
     context = []
     for ref in reply.context_sources or []:
-        original = _message_ref(ref, window, group_sources)
+        original = message_ref(ref, window, group_sources)
         if original is None:
-            return
+            return False
         context.append(original)
     access = (await _proofs(db, {subject_id})).get(subject_id)
     if not access:
-        return
+        return False
     _, proof = access
     # Both optional outputs from one prompt inherit all of that prompt's evidence.
     sources = [f"message:{source.id}", f"message:{reply.id}"]
+    sources.extend(f"message:{key}" for key in additional_sources)
     if poll and source.id not in group_sources:
         sources.append(f"poll:{source.id}")
     inherited = [
@@ -313,12 +323,13 @@ async def revise(
     # original, not merely any one of those members, to have spoken this time.
     original_source = next((msg for msg in material if msg.id == source.id and msg.role == "user"), None)
     if not original_source or not any(msg.id == reply.id and msg.role == "actor" for msg in material):
-        return
+        return False
     if window.visibility == "group_scope" and original_source.sender_subject_id != subject_id:
-        return
+        return False
     if note == "{}":
-        refs = (*base, *sources)
+        refs = (*base, *sources[:2])
     await record(
         db, window=window, subject_id=subject_id, group=previous.group,
         note=note, task_id=turn_id, refs=refs,
     )
+    return True

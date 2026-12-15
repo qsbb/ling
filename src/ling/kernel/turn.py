@@ -3851,6 +3851,18 @@ class TurnCoordinator:
         if (private_choice is not None and state is TurnState.completed
                 and (handled_as == "silence" or has_output)):
             silent = handled_as == "silence"
+            if silent and derive_input_facts and not worldbook_private and not context_sources:
+                from ling.kernel.exchange_reflection import offer_silence
+
+                try:
+                    async with conversation.session.begin_nested():
+                        await offer_silence(
+                            conversation.session, self._settings or get_settings(), turn_id=turn_id,
+                            window_id=window_id, subject_id=subject_id, user_text=user_text,
+                            generation=source_generation,
+                        )
+                except Exception as exc:
+                    logger.warning("本次沉默回顾未登记 type=%s", type(exc).__name__)
             emit_event(
                 logger, logging.INFO, event_name="reply_decision_made",
                 message="本轮选择沉默" if silent else "本轮选择回应",
@@ -3888,6 +3900,17 @@ class TurnCoordinator:
             )
             derive_input_facts = original is not None
             user_text = original.text if original is not None else ""
+        # 与提炼任务统一锁顺序，先核对主体，再核对本轮模型分工。
+        if state is TurnState.completed and delivered:
+            # 入队时记下该主体的**遗忘代次**：消费者写库前比对，不一致就
+            # 静默作废。没有这一列的话，"用户点了删除"与"这条事件已经入队
+            # 但还没跑"之间的竞态会让删掉的内容被重新写回来。
+            forget_generation = await conversation.session.scalar(
+                select(Subject.forget_generation).where(Subject.id == subject_id).with_for_update()
+            )
+        else:
+            forget_generation = None
+        allow_subjective_writes = False
         if derive_input_facts:
             # 跨会话意识：从本轮用户输入派生"事实"条目（ADR-0004）。
             # 只在 continuous 模式生效；sealed/per_window 时 service 内部直接返回空。
@@ -3897,6 +3920,14 @@ class TurnCoordinator:
                 window_row = await conversation.get_window_for_turn(
                     window_id, subject_id=subject_id
                 )
+                if state is TurnState.completed and delivered and (
+                    source_generation is None or forget_generation == source_generation
+                ):
+                    from ling.kernel.reflection import legacy_writes_allowed
+
+                    allow_subjective_writes = await legacy_writes_allowed(
+                        conversation.session, turn_id, self._settings or get_settings(), subject_id=subject_id,
+                    )
                 if window_row.channel == "web" and floor_held and user_text.strip():
                     from ling.domains.relationship.continuity import note_impression
                     from ling.domains.relationship.preferences import note_expression
@@ -3917,9 +3948,11 @@ class TurnCoordinator:
                             conversation.session, window=window_row, subject_id=subject_id, source=source,
                             quoted_platform_id=None,
                         )
-                    await note_impression(
-                        conversation.session, window=window_row, subject_id=subject_id, turn_id=turn_id, reply=delivered,
-                    )
+                    if allow_subjective_writes:
+                        await note_impression(
+                            conversation.session, window=window_row, subject_id=subject_id,
+                            turn_id=turn_id, reply=delivered,
+                        )
                     await note_natural_continuation(
                         conversation.session, window=window_row, subject_id=subject_id, turn_id=turn_id, reply=delivered,
                     )
@@ -3939,14 +3972,6 @@ class TurnCoordinator:
             window_row = await conversation.get_window_for_turn(
                 window_id, subject_id=subject_id
             )
-            # 入队时记下该主体的**遗忘代次**：消费者写库前比对，不一致就
-            # 静默作废。没有这一列的话，"用户点了删除"与"这条事件已经入队
-            # 但还没跑"之间的竞态会让删掉的内容被重新写回来。
-            forget_generation = await conversation.session.scalar(
-                select(Subject.forget_generation).where(Subject.id == subject_id).with_for_update()
-            )
-        else:
-            forget_generation = None
         if derive_input_facts and state is TurnState.completed and delivered and (
             forget_generation == source_generation or source_generation is None
         ):
@@ -4017,7 +4042,6 @@ class TurnCoordinator:
             # 对话后自主代谢（情绪惯性 / 社交电量 / 静默自愈 / 线头提取与闭合 / 暗梗共鸣）。
             # 完全 fail-safe 隔离：purge 状态判定失败按 fail-closed (True) 处理，绝不阻断主回复。
             try:
-                from ling.config import get_settings
                 from ling.kernel.living_hooks import (
                     is_mention_feedback,
                     mentioned_memories,
@@ -4058,6 +4082,7 @@ class TurnCoordinator:
                     except Exception as exc:  # noqa: BLE001 - 留痕读取失败不影响其余代谢
                         logger.debug("上一轮召回记录不可用 type=%s", type(exc).__name__)
                 await run_post_turn_metabolism(
+                    allow_subjective_writes=allow_subjective_writes,
                     session=conversation.session,
                     data_dir=metabolism_settings.data_dir,
                     actor_id=self._actor_id,

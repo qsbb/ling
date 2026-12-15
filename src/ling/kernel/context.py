@@ -1599,12 +1599,24 @@ class ContextCompiler:
 
             rel_service = RelationshipService(self._session, actor_id=self._actor_id)
             rel_view = rel_service.view(await rel_service.state(subject_id))
-            hint = rel_service.external_hint(rel_view)
+            from ling.kernel.relationship_review import current as current_reflection
+
+            can_recall_view = snapshot.allows_long_term_memory() and not low_information and history_scope != "opening"
+            personal = None
+            if can_recall_view:
+                try:
+                    personal = await current_reflection(
+                        self._session, window=window_row, subject_id=subject_id, policy=self._memory_policy,
+                        group_sources=snapshot.whole_group_source_ids, persona_id=self._persona_id,
+                    )
+                except Exception as exc:
+                    logger.debug("可选回顾读取失败 type=%s", type(exc).__name__)
+            has_view = personal and personal.note
             if is_group:
                 # 群聊只说"认识"，既不暴露数值也不暴露私聊里约定的边界
                 text = "你在群聊里。对说话的人保持普通礼貌，不要提及私下关系细节。"
             else:
-                text = f"你和这个人：{hint}。"
+                text = "" if has_view else f"你和这个人：{rel_service.external_hint(rel_view)}。"
                 topic_boundaries = [label for label in rel_view.boundaries if isinstance(label, str)]
             rules = await preferences(
                 self._session, actor_id=self._actor_id, subject_id=subject_id,
@@ -1618,7 +1630,7 @@ class ContextCompiler:
                 understanding = await latest_understanding(
                     self._session, subject_id=subject_id, window=window_row,
                 )
-                if understanding:
+                if understanding and (not has_view or understanding[0] == "clarification"):
                     kind, note = understanding
                     label = "用户后来的解释" if kind == "clarification" else "你当时的主观理解，仍待确认"
                     text += f"\n{label}：{note}"
@@ -1653,23 +1665,21 @@ class ContextCompiler:
                 ]
                 if expressions:
                     text += "\n适合这个对象和窗口的表达（聊到对应话题时可以沿用）：" + "；".join(expressions[:4])
-            contributions.append(
-                ContextContribution(
-                    lane="relationship",
-                    text=text,
-                    origin=Origin.user_statement,
-                    visibility=Visibility.group_scope if is_group else Visibility.subject_private,
-                    token_budget=DEFAULT_BUDGETS["relationship"],
+            if text:
+                contributions.append(
+                    ContextContribution(
+                        lane="relationship",
+                        text=text,
+                        origin=Origin.user_statement,
+                        visibility=Visibility.group_scope if is_group else Visibility.subject_private,
+                        token_budget=DEFAULT_BUDGETS["relationship"],
+                    )
                 )
-            )
-            if snapshot.allows_long_term_memory() and not low_information and history_scope != "opening":
-                from ling.kernel.relationship_review import current as current_reflection
-
+            if can_recall_view:
                 for collective in ((False, True) if is_group else (False,)):
-                    reflection = await current_reflection(
+                    reflection = personal if not collective else await current_reflection(
                         self._session, window=window_row, subject_id=subject_id, policy=self._memory_policy,
-                        group_sources=snapshot.whole_group_source_ids, persona_id=self._persona_id,
-                        group=collective,
+                        group_sources=snapshot.whole_group_source_ids, persona_id=self._persona_id, group=True,
                     )
                     if reflection and reflection.note:
                         target = "本群" if collective else "这段相处"

@@ -1269,6 +1269,21 @@ async def send_transcribed_turn(
         # 沉默不是丢弃：消息已落库，只是不产生 actor 回复。
         # 前端需要知道"角色选择了不说话"，而不是永远等一个不会来的回复。
         await conversation.set_turn_state(turn.id, TurnState.completed)
+        if (decision.model_participated and effective.model_routing.reflection_daily_limit
+                and not attachments_json and reply_reference is None and window.channel == "web"):
+            from ling.kernel.exchange_reflection import offer_silence
+
+            try:
+                async with conversation.session.begin_nested():
+                    await record_conversation_attempt_snapshot(
+                        conversation.session, turn_id=turn.id, attempt=int(turn.attempt or 1), snapshot=snapshot,
+                    )
+                    await offer_silence(
+                        conversation.session, settings, turn_id=turn.id, window_id=window.id,
+                        subject_id=auth.user.subject_id, user_text=text, generation=None,
+                    )
+            except Exception as exc:
+                logger.warning("沉默回顾未登记 type=%s", type(exc).__name__)
         await conversation.session.commit()
 
         async def silent() -> AsyncIterator[bytes]:
