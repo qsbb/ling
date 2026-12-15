@@ -16,7 +16,7 @@ from sqlalchemy import delete, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ling.capabilities.onebot_ipc_wire import proof, secret
+from ling.capabilities.onebot_ipc_wire import WriteBlocked, before_write, proof, secret
 from ling.config import Settings, get_settings
 from ling.contracts.v1 import DeliveryReceipt, DeliveryState
 from ling.infra.db import independent_session_scope
@@ -202,8 +202,12 @@ async def once(
         except Exception:
             await settle("not_written")
             raise
+    token = before_write.set(validate)
     try:
         receipt = await connector.send(msg)
+    except WriteBlocked:
+        await settle("not_written")
+        raise
     except ChannelError as exc:
         await settle("unknown" if exc.kind == ChannelErrorKind.uncertain else "refused")
         raise
@@ -225,6 +229,8 @@ async def once(
     except Exception:
         await settle("unknown")
         raise uncertain() from None
+    finally:
+        before_write.reset(token)
     if receipt.state in {DeliveryState.sent, DeliveryState.delivered}:
         await settle("confirmed", receipt)
     else:

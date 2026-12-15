@@ -11,12 +11,14 @@ import secrets
 import stat
 import struct
 import time
+from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from pathlib import Path
 
 from ling import __version__
 from ling.config import Settings
 from ling.infra.security import load_signing_root_key
+from ling.ports.channel import ChannelError
 
 VERSION = "ling.onebot.local.v1"
 CONTROL = 8192
@@ -29,6 +31,13 @@ HANDSHAKE = 2.0
 dispatch_guard: ContextVar[tuple[str, float] | None] = ContextVar(
     "onebot_dispatch_guard", default=None
 )
+before_write: ContextVar[Callable[[], Awaitable[None]] | None] = ContextVar(
+    "onebot_before_write", default=None
+)
+
+
+class WriteBlocked(ChannelError):
+    """Authorization was withdrawn before writing this frame."""
 
 
 class Rejected(Exception):

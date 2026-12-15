@@ -128,14 +128,24 @@ class Session:
         try:
             async with asyncio.timeout(timeout):
                 async with self.writer:
+                    from ling.capabilities import onebot_ipc_wire as wire
+                    from ling.kernel.onebot_group_pilot import dispatch
+
+                    # 排队和准备语音期间可能撤权。复用后台投递的授权检查，
+                    # 等它完成后再检查连接与时限，直至写出前不再让出执行权。
+                    check = wire.before_write.get()
+                    if check is not None:
+                        try:
+                            await check()
+                        except wire.Rejected:
+                            raise wire.WriteBlocked(
+                                ChannelErrorKind.unauthorized, "后台投递授权已失效"
+                            ) from None
                     if self.closed or not self.owner.active(self) or (
                         action != "get_login_info" and not self.verified
                     ):
                         raise _unavailable()
-                    from ling.capabilities.onebot_ipc_wire import dispatch_guard
-                    from ling.kernel.onebot_group_pilot import dispatch
-
-                    guard = dispatch_guard.get()
+                    guard = wire.dispatch_guard.get()
                     if guard and (self.key != guard[0] or time.monotonic() >= guard[1]):
                         raise ChannelError(ChannelErrorKind.rejected, "后台请求已过期或连接已变化")
                     pilot = dispatch.get()

@@ -526,3 +526,49 @@ async def test_unverifiable_onebot_backlog_does_not_starve_new_receipts(logged_i
 
     assert (await run()).delivered == 1
     assert queried == ["recent", "next"]
+
+
+@pytest.mark.parametrize("allowed", [True, False])
+async def test_worker_rechecks_access_after_waiting_for_ws_writer(
+    logged_in, unused_tcp_port, allowed
+):
+    """同一笔承诺排队后更新白名单，只有收件人仍获准时才写出。"""
+    env = logged_in
+    async with _live(env, unused_tcp_port) as (connector, frames):
+        key, ref = await _due(env, connector)
+        route = next(r for r in await ipc._routes(env.settings) if r["instance"] == INSTANCE)
+        transport = ipc.WorkerTransport(env.settings, route)
+        transport.connection_id = (await transport.request("inspect", {}))["session"]
+        msg = OutboundMessage(
+            operation_id="op_queued", window_ref=ref, text="该出发了", is_group=False
+        )
+        origin = Source(env.settings.actor_id, env.subject_id, "commitment", key, 0)
+        payload = {
+            "message": TypeAdapter(OutboundMessage).dump_python(msg, mode="json"),
+            "source": asdict(origin),
+        }
+        session = connector.ws_transport.current
+        async with session.writer:
+            pending = asyncio.create_task(transport.request("send", payload))
+            async with asyncio.timeout(5):
+                while not any(c.action == "send_private_msg" for c in session.pending.values()):
+                    if pending.done():
+                        pytest.fail(f"发送没有进入等待队列 {pending.result()}")
+                    await asyncio.sleep(0.01)
+            saved = await env.client.put(
+                "/v1/settings/connectors/access",
+                json={"set": {"LING_ACCESS_MODE": "whitelist",
+                              "LING_ACCESS_LIST": [TARGET if allowed else "400500600"]}},
+            )
+            assert saved.status_code == 202 and saved.json()["state"] == "active", saved.text
+        if allowed:
+            assert (await pending)["state"] == "delivered"
+        else:
+            with pytest.raises(ChannelError) as failure:
+                await pending
+            assert failure.value.kind is ChannelErrorKind.unauthorized
+        sent = [f for f in frames if f["action"] == "send_private_msg"]
+        assert len(sent) == int(allowed)
+        async with session_scope() as db:
+            attempt = (await db.scalars(select(OneBotEffectAttempt))).one()
+            assert attempt.state == ("confirmed" if allowed else "not_written")
