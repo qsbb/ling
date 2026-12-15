@@ -434,3 +434,49 @@ async def test_real_claim_to_next_web_decision_keeps_audience_and_sources(exchan
     assert await prompts(window, "你想听听我新写的两段故事吗？") == [
         ("life.action", False), ("dialogue.fast", False),
     ]
+
+
+@pytest.mark.usefixtures("enabled_group_replies")
+@pytest.mark.parametrize("mode", ["follow", "failed", "disabled", "explicit", "group"])
+async def test_im_impressions_need_permission_and_confirmed_delivery(exchange, mode):
+    from tests.integration.test_onebot_loop import (
+        GROUP,
+        FakeOneBot,
+        _bind,
+        _event_body,
+        _install,
+        _post,
+    )
+
+    env, _, model = exchange
+    await configure(env, "follow" if mode in {"failed", "group"} else mode)
+    transport = FakeOneBot(fail_after=20 if mode == "failed" else None)
+    _install(env, transport)
+    await _bind(env)
+    model.reply = "我感觉你有点难过，我比较喜欢喝拿铁。"
+    if mode == "group":
+        body = _event_body(
+            message_type="group", group_id=int(GROUP), sub_type="normal",
+            message="@10001" + SUBJECT, raw_message="[CQ:at,qq=10001]" + SUBJECT,
+        )
+    else:
+        body = _event_body(message=SUBJECT, raw_message=SUBJECT)
+    response = await _post(env, body)
+    event = response.json()
+    assert event["decision"] == "reply" and event["delivered"] == (mode != "failed"), event
+    assert any("拿铁" in str(call["body"]) for call in transport.sent)
+    store = SelfCanonStore(env.settings.data_dir)
+
+    def has_statement():
+        return any("拿铁" in entry.statement for entry in store.list_active(
+            env.settings.actor_id, subject_id=env.subject_id,
+        ))
+
+    assert not has_statement()
+    claim = await worker.claim_next_outbox_event(only_topic="memory.extract")
+    assert claim and await worker._run_claim(claim)
+    async with session_scope() as db:
+        impression = await db.scalar(select(RelationshipEvent.note).where(RelationshipEvent.kind == "impression"))
+    assert impression == ("我感觉你有点难过" if mode == "follow" else None)
+    assert has_statement() == (mode == "follow")
+    assert not any("拿铁" in item.statement for item in store.list_active(env.settings.actor_id, is_group=True))

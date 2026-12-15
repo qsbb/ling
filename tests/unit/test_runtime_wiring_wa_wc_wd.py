@@ -19,6 +19,7 @@ from ling.domains.memory import purge
 from ling.domains.memory.extract import gate, parse_candidates
 from ling.domains.memory.service import MemoryHit, MemoryService, RecallResult
 from ling.domains.relationship import continuity
+from ling.infra.models import Window
 from ling.kernel import living_hooks, reflection, turn
 from ling.kernel.audience import AudienceSnapshot
 from ling.kernel.context import ContextCompiler
@@ -269,6 +270,8 @@ async def test_tentative_hint_keeps_conflicting_assertions_in_the_conflict_secti
 
 
 async def test_turn_records_recall_for_the_next_reaction(inputs, monkeypatch):
+    # Web delivery completes at finalize. IM waits for a platform receipt.
+    monkeypatch.setattr(await inputs.session.get(Window, WINDOW), "channel", "web")
     first = await inputs.compile()
     assert first.memory_ids == ["memory-test"]
     assert "上周参观了航海展" in _prompt(first)

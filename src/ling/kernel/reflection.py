@@ -72,9 +72,9 @@ async def legacy_writes_allowed(
 
     if cfg is None or cfg.reflection_mode != "follow" or cfg.memory.max_injected_memories <= 0:
         return False
+    await lock_dialogue_config(db)
     if not (await AwarenessService(db).policy(subject_id)).allows_long_term_memory:
         return False
-    await lock_dialogue_config(db)
     published = await db.scalar(select(ConfigRevision.revision).where(
         ConfigRevision.state == "published",
     ).order_by(ConfigRevision.revision.desc()).limit(1))

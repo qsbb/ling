@@ -261,6 +261,19 @@ def _extract_extra_loops(user_text: str, *, now: datetime) -> list[dict]:
     return results
 
 
+def remember_self_statements(
+    *, data_dir: Path, reply_text: str, actor_id: str, subject_id: str, is_group: bool, now: datetime,
+) -> int:
+    store = SelfCanonStore(data_dir / SELF_CANON_FILENAME)
+    added = 0
+    for entry in extract_self_statements(
+        reply_text, actor_id=actor_id, subject_id=subject_id, is_group=is_group,
+    ):
+        if store.add_entry(replace(entry, created_at=now)).entry_id == entry.entry_id:
+            added += 1
+    return added
+
+
 async def run_post_turn_metabolism(
     *,
     session: AsyncSession | None,
@@ -468,12 +481,10 @@ async def run_post_turn_metabolism(
 
     if allow_subjective_writes and not purge_open and reply_text.strip():
         try:
-            store = SelfCanonStore(base_dir / SELF_CANON_FILENAME)
-            for entry in extract_self_statements(
-                reply_text, actor_id=actor_id, subject_id=subject_id, is_group=is_group,
-            ):
-                if store.add_entry(replace(entry, created_at=current)).entry_id == entry.entry_id:
-                    result.self_canon_added += 1
+            result.self_canon_added = remember_self_statements(
+                data_dir=base_dir, reply_text=reply_text, actor_id=actor_id,
+                subject_id=subject_id, is_group=is_group, now=current,
+            )
         except Exception as exc:  # noqa: BLE001 - 单步隔离，绝不阻断主回复
             result.errors.append(f"self_canon:{type(exc).__name__}")
             logger.debug("对话后自述台账写入失败 type=%s", type(exc).__name__)

@@ -830,6 +830,7 @@ async def handle_memory_extract(payload: dict) -> None:
             )
             return
 
+        record_private_statement = False
         if can_review and previous_view and source is not None and window is not None and review_reply_id:
             from ling.settings.window_policy import lock_dialogue_config
 
@@ -853,8 +854,15 @@ async def handle_memory_extract(payload: dict) -> None:
             ):
                 revisions = []
                 choices = ()
+            elif needs_receipt and not is_group and window.channel != "web" and window.subject_id == subject_id:
+                # A group-only statement has no safe audience in the legacy
+                # self-canon store, which only supports private or public.
+                record_private_statement = True
 
-        if revisions and previous_view and source is not None and window is not None and review_reply_id:
+        if (
+            (revisions or record_private_statement) and previous_view
+            and source is not None and window is not None and review_reply_id
+        ):
             observed = await session.scalar(select(Message).where(
                 Message.id == review_reply_id, Message.turn_id == turn_id,
                 Message.window_id == window_id, Message.text == actor_text, usable_reply(),
@@ -880,6 +888,21 @@ async def handle_memory_extract(payload: dict) -> None:
                             policy=policy, group_sources=group_sources, poll=bool(poll_id),
                             other=previous_view if revision.group else group_view,
                         )
+                if valid and record_private_statement and observed.delivery_confirmed_at is not None:
+                    from ling.domains.memory.purge import has_open_purge
+                    from ling.kernel.living_hooks import remember_self_statements
+
+                    if (
+                        await reflection.legacy_writes_allowed(session, turn_id, live, subject_id=subject_id)
+                        and not await has_open_purge(session, subject_id=subject_id)
+                    ):
+                        try:
+                            remember_self_statements(
+                                data_dir=get_settings().data_dir, actor_id=window.actor_id, subject_id=subject_id,
+                                reply_text=observed.text, is_group=False, now=observed.delivery_confirmed_at,
+                            )
+                        except Exception as exc:
+                            logger.warning("已送达的自述未保存 type=%s", type(exc).__name__)
 
         if dossier and dossier_digest and source is not None and window is not None:
             await organizer.record(

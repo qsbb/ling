@@ -3932,7 +3932,9 @@ class TurnCoordinator:
                 window_row = await conversation.get_window_for_turn(
                     window_id, subject_id=subject_id
                 )
-                if state is TurnState.completed and delivered and (
+                # A platform draft is still awaiting its delivery receipt.
+                # The extraction worker reads the confirmed IM text later.
+                if window_row.channel == "web" and state is TurnState.completed and delivered and (
                     source_generation is None or forget_generation == source_generation
                 ):
                     from ling.kernel.reflection import legacy_writes_allowed
