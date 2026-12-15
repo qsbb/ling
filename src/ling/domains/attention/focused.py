@@ -5,11 +5,12 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Literal
 
+from ling.infra.platform_messages import FOCUSED_ACCOUNT_KEY as FOCUSED_ACCOUNT_KEY
+
 FOCUSED_PENDING = "qq_focused_participation_pending"
 FOCUSED_PICKED = "qq_focused_participation_picked"
 FOCUSED_OBSERVE_ONLY = "qq_focused_participation_passive"
 FOCUSED_WATCH = "qq_focused_participation_watch"
-FOCUSED_ACCOUNT_KEY = "qq_focused_group_sender"
 FOCUSED_SOURCE_TTL = timedelta(minutes=2)
 FOCUSED_REASONS = (FOCUSED_PENDING, FOCUSED_WATCH)
 

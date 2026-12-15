@@ -12,13 +12,13 @@ from typing import TYPE_CHECKING
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ling.domains.attention.group_budget import participation_counts
 from ling.domains.attention.participation import IntentionSnapshot, load_intention, save_intention
 from ling.domains.attention.service import (
     BASE_INTERVAL_SECONDS,
     FOCUS_INTERVAL_SECONDS,
     FOCUS_TTL_MINUTES,
 )
+from ling.infra.group_budget import participation_counts
 from ling.infra.models import AttentionCursorRow, Window, utcnow
 from ling.kernel.onebot_group_pilot import current_worker_source
 

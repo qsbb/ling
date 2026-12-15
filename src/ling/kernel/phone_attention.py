@@ -12,7 +12,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.config import Settings
 from ling.domains.agenda.timeline import load_day_plan, plan_day_for, resolve_plan_timezone
-from ling.domains.attention.claims import eligible_for_group_poll, visible_group_sender
 from ling.domains.attention.exchange import FOLLOWING
 from ling.domains.attention.focused import FOCUSED_OBSERVE_ONLY, FOCUSED_REASONS
 from ling.domains.attention.participation import has_intention
@@ -29,6 +28,7 @@ from ling.domains.persona.service import PersonaIdSnapshot, PersonaService
 from ling.domains.phone.service import DEFAULT_IDLE_MINUTES, PhoneService, ScheduleNow, schedule_at
 from ling.domains.presence.service import PresenceService
 from ling.domains.proactive.service import _in_quiet_hours
+from ling.infra.group_claims import eligible_for_group_poll
 from ling.infra.models import (
     AttentionCursorRow,
     Message,
@@ -45,6 +45,7 @@ from ling.kernel.schedule_visibility import visible_segments
 from ling.kernel.visibility import GROUP_VISIBILITY
 from ling.models.router import ModelRouter
 from ling.ports.config import EffectiveConfig
+from ling.settings.connector_overrides import visible_group_sender
 from ling.settings.service import ConfigService
 
 logger = logging.getLogger(__name__)

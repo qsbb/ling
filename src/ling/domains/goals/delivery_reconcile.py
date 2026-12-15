@@ -37,7 +37,7 @@ from typing import TYPE_CHECKING
 from sqlalchemy import select
 
 from ling.capabilities.delivery import DeliveryService, group_reply_budget, reconcile_due
-from ling.contracts.v1 import OperationState
+from ling.contracts.v1 import OperationState, Visibility
 from ling.infra.db import session_scope
 from ling.infra.models import (
     ConversationAttemptSnapshot,
@@ -195,14 +195,12 @@ async def _actor_reply(turn_id: str) -> tuple[str, int | None] | None:
 
 async def _pending_group_window(
     session: AsyncSession, operation_id: str, turn_id: str, window_ref: str, connector: ChannelConnector,
-    *, reserve: bool,
+    *, reserve: bool, authorized: Callable[[AsyncSession, Window, str], Awaitable[bool]] | None,
 ) -> str | None:
     """Delayed generation is still the original group turn. Recheck before every part."""
     from ling.config import get_settings
-    from ling.domains.attention.group_budget import reserve_turn
+    from ling.infra.group_budget import reserve_turn
     from ling.infra.security import SecretBox
-    from ling.kernel.onebot_group_pilot import current_worker_source
-    from ling.kernel.visibility import is_group_visibility
     from ling.settings.service import ConfigService
     from ling.settings.window_policy import runtime_window_snapshot
 
@@ -218,7 +216,7 @@ async def _pending_group_window(
     if not pair:
         return None
     window, attempt = pair
-    if (window.archived or window.contact_unavailable or not is_group_visibility(window.visibility)
+    if (window.archived or window.contact_unavailable or window.visibility != Visibility.group_scope.value
             or window.platform_reference != window_ref
             or (window.trusted_instance_key and window.trusted_instance_key != getattr(connector, "_ling_instance_key", None))
             or (window.platform_account_ref and window.platform_account_ref != getattr(connector, "configured_account_id", None))):
@@ -238,7 +236,7 @@ async def _pending_group_window(
         return None
     for source in sources:
         if (source.retracted_at or source.recalled_at or source.memory_hidden_at or source.recovery_record_only
-                or not await current_worker_source(session, window, source.id)):
+                or authorized is None or not await authorized(session, window, source.id)):
             return None
     if reserve and not await reserve_turn(
         session, window.id, turn_id, limit=snapshot.config.dialogue.group_turn_budget,
@@ -278,6 +276,7 @@ async def reconcile_deliveries(
     connector_for_window: Callable[[str, str], Awaitable[ChannelConnector | None]] | None = None,
     connector_for_target: Callable[[str, str, str], Awaitable[ChannelConnector | None]] | None = None,
     settle_outcome: Callable[[AsyncSession, Operation, DeliveryReceiptRow], Awaitable[None]] | None = None,
+    group_authorized: Callable[[AsyncSession, Window, str], Awaitable[bool]] | None = None,
     limit: int = RECONCILE_BATCH,
     pause: Callable[[float], Awaitable[None]] | None = None,
     now: datetime | None = None,
@@ -410,7 +409,8 @@ async def reconcile_deliveries(
                 async with session_scope() as session:
                     if is_group:
                         verified = await _pending_group_window(
-                            session, operation_id, turn_id, window_ref, connector, reserve=index == 1,
+                            session, operation_id, turn_id, window_ref, connector,
+                            reserve=index == 1, authorized=group_authorized,
                         )
                         if not verified or (reserved_window and verified != reserved_window):
                             ok, cancelled = False, True
@@ -455,7 +455,7 @@ async def reconcile_deliveries(
             uncertain = outcome.state is OperationState.uncertain
             break
         if reserved_window:
-            from ling.domains.attention.group_budget import settle_turn
+            from ling.infra.group_budget import settle_turn
 
             async with session_scope() as session:
                 await settle_turn(session, reserved_window, turn_id, confirmed=sent, uncertain=uncertain)

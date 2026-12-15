@@ -41,7 +41,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts.v1 import Visibility
 from ling.domains.attention import DECISION_TEXT_LIMIT
-from ling.domains.attention.claims import eligible_for_group_poll
 from ling.domains.attention.exchange import FOLLOWING, GroupExchange, SourceCheck, poll_reply_source
 from ling.domains.attention.focused import (
     FOCUSED_OBSERVE_ONLY,
@@ -58,6 +57,7 @@ from ling.domains.conversation.service import (
     completed_actor_message,
     visible_to_model,
 )
+from ling.infra.group_claims import eligible_for_group_poll
 from ling.infra.models import AttentionCursorRow, Message, Window, utcnow
 from ling.ports.channel import GroupJargonAudience
 
@@ -1158,7 +1158,7 @@ async def recent_actor_turns(
     session: AsyncSession, window_id: str, *, minutes: int = 5
 ) -> int:
     """Number of occupied slots. Confirmed rounds and in-flight reservations are distinct."""
-    from ling.domains.attention.group_budget import participation_counts
+    from ling.infra.group_budget import participation_counts
 
     return (await participation_counts(session, window_id, minutes=minutes)).occupied
 

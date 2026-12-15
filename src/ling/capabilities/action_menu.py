@@ -374,8 +374,8 @@ async def targets_still_visible(
         if not origin or origin not in sources:
             return False
         tokens.add(origin)
-    from ling.domains.attention.claims import visible_group_sender
     from ling.domains.conversation.service import visible_to_model
+    from ling.settings.connector_overrides import visible_group_sender
 
     ids = {sources[token] for token in tokens}
     rows = await session.execute(

@@ -41,13 +41,6 @@ from ling.contracts.v1 import (
     ReplyTarget,
 )
 from ling.domains.attention import DECISION_TEXT_LIMIT
-from ling.domains.attention.claims import (
-    can_reverse_wake,
-    direct_selection_key,
-    eligible_for_group_poll,
-    pending_direct_source,
-)
-from ling.domains.attention.group_budget import reserve_turn, settle_turn
 from ling.domains.conversation.service import (
     PLATFORM_MESSAGE_ID_SCOPE,
     PLATFORM_MESSAGE_ORIGIN_SCOPE,
@@ -58,6 +51,13 @@ from ling.domains.conversation.service import (
 )
 from ling.domains.identity.service import IdentityService
 from ling.domains.media.service import MediaEvidenceError, MediaEvidenceService
+from ling.infra.group_budget import reserve_turn, settle_turn
+from ling.infra.group_claims import (
+    can_reverse_wake,
+    direct_selection_key,
+    eligible_for_group_poll,
+    pending_direct_source,
+)
 from ling.infra.models import IdempotencyKey, Message, Operation, Turn, Window
 from ling.infra.platform_messages import media_event_key
 from ling.infra.security import new_id

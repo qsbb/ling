@@ -123,7 +123,7 @@ class QQViewport:
         if parts[1] == "private":
             base = base.where(Message.sender_subject_id == w.subject_id)
         else:
-            from ling.domains.attention.claims import visible_group_sender
+            from ling.settings.connector_overrides import visible_group_sender
 
             base = base.where(await visible_group_sender(db, w.id))
         if bound is not None and parts[1] == "group":

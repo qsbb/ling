@@ -1359,7 +1359,8 @@ class ConversationService:
         而撤回的语义是"等同没看见"。留在队列里会让她在下一轮刷到时
         把一条已经不存在的消息读进决策——那正是"撤回没生效"。
         """
-        from ling.domains.attention.claims import eligible_for_group_poll, visible_group_sender
+        from ling.infra.group_claims import eligible_for_group_poll
+        from ling.settings.connector_overrides import visible_group_sender
 
         query = select(Message).where(
             eligible_for_group_poll(), await visible_group_sender(self._session, window_id),
@@ -2222,7 +2223,7 @@ class ConversationService:
 
     async def quoted_message(self, window_id: str, platform_id: str) -> MessageView | None:
         """通过入站消息映射或出站回执定位本窗口的被引消息。"""
-        from ling.domains.attention.claims import visible_group_sender
+        from ling.settings.connector_overrides import visible_group_sender
 
         inbound = (
             select(IdempotencyKey.key)
@@ -2358,7 +2359,7 @@ class ConversationService:
         它们直接消失，用户感知是"刚才聊的事它都忘了"。
         真正决定用多少的是 token 预算，不是条数。
         """
-        from ling.domains.attention.claims import visible_group_sender
+        from ling.settings.connector_overrides import visible_group_sender
 
         conditions = [
             Message.window_id == window_id,

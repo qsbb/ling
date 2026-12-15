@@ -9,7 +9,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.capabilities.chunking import plan_parts
 from ling.config import get_settings
-from ling.infra.models import ConversationAttemptSnapshot, Message, Operation, Turn, Window
+from ling.infra.models import (
+    ConversationAttemptSnapshot,
+    DeliveryReceiptRow,
+    Message,
+    Operation,
+    Turn,
+    Window,
+)
 from ling.infra.security import SecretBox
 from ling.ports.channel import delivery_text_digest
 
@@ -126,3 +133,53 @@ async def _restore(
             turn.id, outcome="replied",
         )
     await session.flush()
+
+
+async def settle_reconciled_turn(
+    session: AsyncSession, operation: Operation, receipt: DeliveryReceiptRow,
+) -> None:
+    """Settle a late platform result in the same transaction as its receipt. Never send."""
+    from ling.infra.group_budget import active_reservation, settle_marker
+    from ling.kernel.visibility import is_group_visibility
+
+    data = operation.payload
+    plan = data.get("reply_plan")
+    if (operation.kind != "delivery" or data.get("is_group") is not True
+            or receipt.operation_id != operation.id or receipt.state not in {"sent", "delivered", "failed"}
+            or not isinstance(plan, str)):
+        return
+    turn_id = data.get("group_turn_id") or (plan[5:] if plan.startswith("plan_") else None)
+    if not isinstance(turn_id, str) or not turn_id:
+        return
+    pair = (await session.execute(select(Turn, Window).join(Window, Window.id == Turn.window_id).where(
+        Turn.id == turn_id, Window.actor_id == operation.actor_id, Window.channel == receipt.channel,
+    ))).first()
+    if pair is None:
+        return
+    turn, window = pair
+    if (not is_group_visibility(window.visibility) or data.get("window_ref") != window.platform_reference
+            or data.get("channel") != window.channel):
+        return
+    marker = await active_reservation(session, window.id, turn.id)
+    # A voice or focused poll has its own transport plan id. Only the internal
+    # group_turn_id, never an external platform message id, ties it to this turn.
+    ops = list(await session.scalars(select(Operation).where(
+        Operation.kind == "delivery", Operation.actor_id == window.actor_id,
+        Operation.payload["channel"].as_string() == window.channel,
+        Operation.payload["window_ref"].as_string() == window.platform_reference,
+        Operation.payload["is_group"].as_boolean().is_(True),
+        ((Operation.payload["reply_plan"].as_string() == f"plan_{turn.id}")
+         | (Operation.payload["group_turn_id"].as_string() == turn.id)),
+    )))
+    ids = {op.id for op in ops}
+    if operation.id not in ids:
+        return
+    confirmed = set(await session.scalars(select(DeliveryReceiptRow.operation_id).where(
+        DeliveryReceiptRow.operation_id.in_(ids), DeliveryReceiptRow.channel == window.channel,
+        DeliveryReceiptRow.state.in_(("sent", "delivered")),
+    )))
+    unknown = any(op.id not in confirmed and op.state not in {"failed", "cancelled"} for op in ops)
+    if marker is not None:
+        await settle_marker(session, marker, confirmed=len(confirmed), uncertain=unknown, late=True)
+    if operation.id in confirmed and plan == f"plan_{turn.id}":
+        await restore_group_reply(session, window, turn, [op for op in ops if op.id in confirmed])

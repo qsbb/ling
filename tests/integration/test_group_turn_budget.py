@@ -4,8 +4,8 @@ import asyncio
 
 from sqlalchemy import update
 
-from ling.domains.attention.group_budget import participation_counts, reserve_turn, settle_turn
 from ling.infra.db import session_scope
+from ling.infra.group_budget import participation_counts, reserve_turn, settle_turn
 from ling.infra.models import Message, Window, utcnow
 from tests.integration.test_attention_polling import _group_window
 

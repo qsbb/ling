@@ -713,7 +713,7 @@ async def test_pending_group_delivery_retains_the_first_parts_plan(
                 plan_id=plan_id, part_ordinal=1, payload_extra=payload,
             )
             assert first.delivered
-        from ling.domains.attention.group_budget import (
+        from ling.infra.group_budget import (
             participation_counts,
             reserve_turn,
             settle_turn,

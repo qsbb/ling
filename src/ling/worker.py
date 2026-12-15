@@ -3577,7 +3577,7 @@ async def _reply_in_group_window(  # noqa: ANN001
             evidence.status, evidence.reason = "rule_skip", "group_reply_source_unavailable"
         return False, "群消息来源已变化"
     from ling.capabilities.voice_reply import VoiceReplyService
-    from ling.domains.attention.group_budget import reserve_turn, settle_turn
+    from ling.infra.group_budget import reserve_turn, settle_turn
     from ling.infra.models import Message
 
     async def admit_group_send(*, speaking: bool = True) -> bool:
@@ -4344,7 +4344,7 @@ async def handle_delivery_reconcile(payload: dict) -> None:  # noqa: ARG001
         return await _group_reply_connector(channel, window_ref, instance_key=(channel, instance_id))
 
     async def _settle_outcome(session: AsyncSession, operation: Operation, receipt: DeliveryReceiptRow) -> None:
-        from ling.domains.attention.group_budget import settle_reconciled_turn
+        from ling.kernel.group_receipts import settle_reconciled_turn
 
         await settle_reconciled_turn(session, operation, receipt)
         if operation.payload.get("source") == "proactive":
@@ -4377,8 +4377,11 @@ async def handle_delivery_reconcile(payload: dict) -> None:  # noqa: ARG001
                     row.id, operation_id=operation.id, delivery_state=receipt.state,
                 )
 
+    from ling.kernel.onebot_group_pilot import current_worker_source
+
     report = await reconcile_deliveries(
         connector_for=lambda _channel: None, connector_for_window=_connector_for,
+        group_authorized=current_worker_source,
         connector_for_target=_connector_for_target, settle_outcome=_settle_outcome,
     )
     if not report.touched:
@@ -4535,9 +4538,9 @@ async def handle_attention_tick(payload: dict) -> None:
     polls = calls = baseline = replied = reply_failed = 0
     diagnostic_updates: list[dict[str, Any]] = []
     async with session_scope() as session:
-        from ling.domains.attention.claims import eligible_for_group_poll
-        from ling.domains.attention.group_budget import expire_reservations
         from ling.domains.attention.participation import expire_intentions
+        from ling.infra.group_budget import expire_reservations
+        from ling.infra.group_claims import eligible_for_group_poll
 
         await expire_intentions(session)
         await expire_reservations(session)

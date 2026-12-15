@@ -8,9 +8,9 @@ import pytest
 from sqlalchemy import select
 
 from ling.capabilities import chunking
-from ling.domains.attention.claims import eligible_for_group_poll
-from ling.domains.attention.group_budget import participation_counts, reserve_turn
 from ling.infra.db import session_scope
+from ling.infra.group_budget import participation_counts, reserve_turn
+from ling.infra.group_claims import eligible_for_group_poll
 from ling.infra.models import Message, Operation
 from ling.models.router import StreamOutcome
 from ling.ports.model import ModelChunk

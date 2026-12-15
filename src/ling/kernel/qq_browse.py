@@ -356,9 +356,10 @@ class QQBrowse:
 
     async def claim_group_read(self, session, turn_id: str, *, selected_id: str | None = None) -> bool:
         """Only consume admitted originals, even when a later page shows a concurrent question."""
-        from ling.domains.attention.claims import eligible_for_group_poll, visible_group_sender
         from ling.domains.conversation.service import ConversationService, visible_to_model
+        from ling.infra.group_claims import eligible_for_group_poll
         from ling.infra.models import AttentionCursorRow
+        from ling.settings.connector_overrides import visible_group_sender
 
         seen = self.viewport.seen_message_ids
         if self.poll_claim is not None:

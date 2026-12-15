@@ -579,7 +579,7 @@ async def test_synthesis_failure_sends_nothing_by_default(
 
     assert not delivered and "未送达" in reason
     async with session_scope() as session:
-        from ling.domains.attention.group_budget import participation_counts
+        from ling.infra.group_budget import participation_counts
 
         window_id = (await session.scalars(select(Window.id).where(Window.title == WINDOW_REF))).one()
         assert (await participation_counts(session, window_id)).occupied == 0
@@ -1169,7 +1169,7 @@ async def test_生产路径传给投递的降级就是默认值(
     (DeliveryState.delivered, 1, 0), (DeliveryState.failed, 0, 0), (DeliveryState.uncertain, 0, 1),
 ])
 async def test_group_voice_turn_needs_a_receipt(logged_in, monkeypatch, receipt, count, pending):
-    from ling.domains.attention.group_budget import participation_counts
+    from ling.infra.group_budget import participation_counts
 
     class VoiceConnector(FakeConnector):
         async def send(self, message):

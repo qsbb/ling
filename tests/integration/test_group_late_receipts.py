@@ -9,15 +9,15 @@ from sqlalchemy import select
 from ling import worker
 from ling.capabilities import chunking
 from ling.contracts.v1 import DeliveryState
-from ling.domains.attention import group_receipts
-from ling.domains.attention.group_budget import (
+from ling.infra.db import session_scope
+from ling.infra.group_budget import (
     expire_reservations,
     participation_counts,
     reserve_turn,
-    settle_reconciled_turn,
 )
-from ling.infra.db import session_scope
 from ling.infra.models import DeliveryReceiptRow, IdempotencyKey, Message, Operation, utcnow
+from ling.kernel import group_receipts
+from ling.kernel.group_receipts import settle_reconciled_turn
 from tests.integration.test_attention_polling import _group_window
 from tests.integration.test_group_entry import _group, _setup
 from tests.integration.test_outbound_delivery_hardening import (
