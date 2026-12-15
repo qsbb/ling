@@ -52,6 +52,7 @@ from ling.kernel.visibility import (
     is_group_visibility,
     is_group_window_ref,
 )
+from ling.ops import diagnostics as diag
 from ling.ports.channel import ChannelConnector
 from ling.ports.config import allows_model_fallback
 
@@ -98,6 +99,17 @@ MAX_ATTEMPTS = 5
 MAX_BACKOFF_SECONDS = 300
 # 本 worker 实例标识，写入 outbox.processed_by 便于多副本诊断
 WORKER_ID = f"{socket.gethostname()}:{os.getpid()}"
+# A process may host two independent consumers. A successful poll in one is
+# not evidence that the other is making progress.
+_HEARTBEAT_INTERVAL = 120.0
+
+
+def _poll_progress(loop: str, last: float | None) -> float:
+    now = time.monotonic()
+    if last is None or now - last >= _HEARTBEAT_INTERVAL:
+        diag.record("service", "worker", "running", stage=loop)
+        return now
+    return last
 
 # 用统一配置：worker 和 api 的日志格式、级别、第三方降噪必须一致，
 # 否则一条链路在两个进程里长得不一样，对不起来。
@@ -1307,7 +1319,9 @@ async def handle_memory_purge(payload: dict) -> None:
 
     tombstone_id = str(payload.get("tombstone_id") or "")
     if not tombstone_id:
-        logger.warning("memory.purge 缺少 tombstone_id，跳过: %s", payload)
+        diag.record("memory", "memory_purge", "failed", stage="prepare",
+                    code="tombstone_not_found", executed=False, owner_only=True)
+        logger.warning("memory.purge 缺少 tombstone_id，跳过")
         return
     async with session_scope() as session:
         # 先取 subject_id：审计要记"删了谁"，而墓碑在 `purge_subject` 之后
@@ -1330,6 +1344,9 @@ async def handle_memory_purge(payload: dict) -> None:
             logger.warning(
                 "memory.purge 失败 tombstone=%s code=%s", tombstone_id, exc.code
             )
+            diag.record("memory", "memory_purge", "failed", stage="purge", owner_only=True,
+                        code="tombstone_not_found" if exc.code == "tombstone_not_found" else "purge_failed",
+                        call_id=diag.digest_ref(tombstone_id))
             audit_event(
                 "memory_purge_failed",
                 outcome="failed",
@@ -1340,6 +1357,8 @@ async def handle_memory_purge(payload: dict) -> None:
                 attributes={"tombstone_id": tombstone_id},
             )
             return
+    diag.record("memory", "memory_purge", "succeeded", stage="purge", owner_only=True,
+                call_id=diag.digest_ref(tombstone_id))
     # 清理完成要留**一条可追责的事实**：什么时候、删了多少行。
     # 只放计数与 id——审计管道不能承载被删内容，否则等于给"不存在"开副本。
     audit_event(
@@ -1399,10 +1418,12 @@ async def handle_memory_purge_sweep(payload: dict) -> None:
     data_dir = get_settings().data_dir
     done = failed = 0
     for tombstone_id in ids:
+        success = False
         async with session_scope() as session:
             try:
                 await purge_subject(session, tombstone_id=tombstone_id, data_dir=data_dir)
                 done += 1
+                success = True
             except MemoryPurgeError as exc:
                 failed += 1
                 logger.warning(
@@ -1410,6 +1431,9 @@ async def handle_memory_purge_sweep(payload: dict) -> None:
                     tombstone_id,
                     exc.code,
                 )
+        diag.record("memory", "memory_purge", "succeeded" if success else "failed", stage="sweep",
+                    code="" if success else "purge_failed", call_id=diag.digest_ref(tombstone_id),
+                    owner_only=True)
     logger.info("memory.purge.sweep 完成 %d 条，失败 %d 条", done, failed)
 
 
@@ -1755,6 +1779,14 @@ async def handle_media_read_cleanup(payload: dict) -> None:
 
     counts = await expire_overdue_jobs()
     if any(counts.values()):
+        for key, state, code in (
+            ("expired", "skipped", "queue_deadline_exceeded"),
+            ("requeued", "queued", "lease_expired"),
+            ("unknown", "unknown", "model_result_unknown"),
+        ):
+            if counts[key]:
+                diag.record("media", "video_read", state, stage="cleanup", code=code,
+                            count=counts[key], retryable=key == "requeued", owner_only=True)
         logger.info(
             "媒体读取清理：过期 %d，退回排队 %d，不确定 %d",
             counts["expired"],
@@ -2419,6 +2451,7 @@ async def _media_worker_loop(stop: asyncio.Event, *, poll_seconds: float = 2.0) 
     `media.read.cleanup` 按 `model_started_at` 分两路收敛（见
     `expire_overdue_jobs`）。所以这个循环**不需要**自己的恢复逻辑。
     """
+    last_progress = None
     while not stop.is_set():
         try:
             # 回收过期 outbox 租约：上一次崩溃留下的 in_flight 事件要能被放回。
@@ -2430,13 +2463,16 @@ async def _media_worker_loop(stop: asyncio.Event, *, poll_seconds: float = 2.0) 
                 if stop.is_set():
                     break
                 count += await drain_outbox(limit=1, only_topic=topic)
+            if not stop.is_set():
+                last_progress = _poll_progress("media_poll", last_progress)
             if count:
                 logger.info("媒体 outbox 处理 %d 条", count)
         except asyncio.CancelledError:
             # 关停时 `wait_for` 会取消这里。**向上抛**，让取消语义完整。
             raise
         except Exception as exc:  # noqa: BLE001 - 不能因一次失败退出
-            logger.exception("媒体 outbox 轮询异常: %s", exc)
+            diag.record("service", "worker", "failed", stage="media_poll", code="poll_failed")
+            logger.error("媒体 outbox 轮询异常: %s", type(exc).__name__)
         try:
             await asyncio.wait_for(stop.wait(), timeout=poll_seconds)
         except TimeoutError:
@@ -2510,6 +2546,8 @@ async def handle_media_describe(payload: dict) -> None:
 
     router = _MEMORY_ROUTER
     if router is None:
+        diag.record("media", "media_describe", "skipped", stage="prepare",
+                    code="router_unavailable", called=False, owner_only=True)
         logger.info("媒体描述跳过：模型路由未就绪")
         return
 
@@ -2552,7 +2590,7 @@ async def handle_media_describe(payload: dict) -> None:
             permanent += outcome.permanent_failures
             blocked += outcome.blocked
             if outcome.last_error:
-                logger.info("媒体描述部分失败 window=%s: %s", window_id, outcome.last_error)
+                logger.info("媒体描述部分失败 %d 条", outcome.failed)
             if outcome.aborted:
                 # 模型/配置侧错误（401、密钥缺失、职责未绑定）：**换窗口也一样失败**，
                 # 继续遍历只是把同样的调用再打一遍。整轮停在这里，证据都还在
@@ -2561,6 +2599,13 @@ async def handle_media_describe(payload: dict) -> None:
                 break
 
     if described or failed:
+        # Per-item errors are emitted by MediaDescriber. This is the batch
+        # outcome after commit, including business refusals in failed.
+        status = ("succeeded" if not failed else "partial" if described else
+                  "denied" if blocked == failed else "failed")
+        diag.record("media", "media_describe", status, stage="batch",
+                    code="media_config_unavailable" if aborted else "",
+                    count=described + failed, owner_only=True)
         logger.info("媒体描述：成功 %d 条，失败 %d 条", described, failed)
     if aborted:
         logger.warning(
@@ -2879,6 +2924,8 @@ async def handle_embedding_backfill(payload: dict) -> None:
         config = await _published_config(session)
     embedder = build_embedding(config, secret_reader=_SECRET_CACHE.get)
     if embedder is None:
+        diag.record("memory", "embedding_backfill", "skipped", stage="prepare",
+                    code="embedding_unavailable", called=False, owner_only=True)
         logger.info("向量补算跳过：未配置 embedding 提供方（网页绑定或 LING_EMBEDDING_*）")
         return
     model_id = str(getattr(embedder, "model_id", "") or "")
@@ -2908,21 +2955,39 @@ async def handle_embedding_backfill(payload: dict) -> None:
         row for pair in zip_longest(*pools) for row in pair if row is not None
     ][:batch]
     if not targets:
+        diag.record("memory", "embedding_backfill", "skipped", stage="select",
+                    code="no_candidates", count=0, called=False, owner_only=True)
         return
+    diag.record("memory", "embedding_backfill", "started", stage="embed",
+                count=len(targets), model_id=model_id, owner_only=True)
     try:
         vectors = await embedder.embed([
             row.text if isinstance(row, MemoryRow) else row.summary for row in targets
         ])
     except EmbeddingError:
+        # The next periodic scan selects a new set. It is not a confirmed retry.
+        diag.record("memory", "embedding_backfill", "failed", stage="embed",
+                    code="embedding_failed", count=len(targets), model_id=model_id,
+                    owner_only=True)
         logger.info("向量补算失败（可重试）")
         return
     # Recheck the original text, source, retention and purge state before writing.
-    async with session_scope() as session:
-        done = len(await store_embeddings(
-            session, model_id=model_id, rows=targets, vectors=vectors,
-        ))
+    try:
+        async with session_scope() as session:
+            done = len(await store_embeddings(
+                session, model_id=model_id, rows=targets, vectors=vectors,
+            ))
+    except Exception:
+        diag.record("memory", "embedding_backfill", "failed", stage="store",
+                    code="embedding_store_failed", model_id=model_id, owner_only=True)
+        raise
+    # store_embeddings returns eligible rows, including insert conflicts.
+    # Do not claim an insert count or that a previous batch has been repaired.
+    diag.record("memory", "embedding_backfill", "succeeded" if done else "skipped",
+                stage="store", code="eligibility_changed" if done < len(targets) else "",
+                model_id=model_id, count=done, owner_only=True)
     if done:
-        logger.info("向量补算：写入 %d 条", done)
+        logger.info("向量补算：复核通过 %d 条", done)
 
 
 async def _channel_capabilities(
@@ -6451,7 +6516,13 @@ async def handle_schedule_outline(payload: dict) -> None:
             recovery_before=recovery_before,
         )
     if outcome.phase == "recovery" and outcome.state == "unchanged":
+        diag.record("activity", "schedule_outline", "skipped", stage="reconcile",
+                    code="unchanged", owner_only=True)
         return
+    plan_result = {"ready": "succeeded", "degraded": "degraded", "failed": "failed",
+                   "pending": "waiting", "unchanged": "skipped"}.get(outcome.state, "unknown")
+    diag.record("activity", "schedule_outline", plan_result, stage="plan", owner_only=True,
+                count=outcome.calls, revision=outcome.revision, called=bool(outcome.calls))
     logger.info(
         "大纲作业完成 day=%s phase=%s state=%s revision=%s segments=%s calls=%s reason=%s",
         plan_day,
@@ -7097,20 +7168,32 @@ async def handle_memory_consolidate(payload: dict) -> None:
     subject_id = str(payload.get("subject_id") or "")
     sleep_date = _parse_payload_date(payload, "sleep_date")
     if not subject_id or sleep_date is None:
-        logger.warning("memory.consolidate 缺少必要字段，跳过: %s", payload)
+        diag.record("memory", "memory_consolidate", "skipped", stage="prepare",
+                    code="invalid_task", owner_only=True)
+        logger.warning("memory.consolidate 缺少必要字段，跳过")
         return
     try:
         review_bedtime = datetime.fromisoformat(str(payload.get("bed_at") or ""))
     except ValueError:
         review_bedtime = None
-    async with session_scope() as session:
-        outcome = await consolidate_night(
-            session,
-            actor_id=actor_id,
-            subject_id=subject_id,
-            sleep_date=sleep_date,
-            review_bedtime=review_bedtime,
-        )
+    diag.record("memory", "memory_consolidate", "started", stage="consolidate", owner_only=True)
+    try:
+        async with session_scope() as session:
+            outcome = await consolidate_night(
+                session,
+                actor_id=actor_id,
+                subject_id=subject_id,
+                sleep_date=sleep_date,
+                review_bedtime=review_bedtime,
+            )
+    except Exception:
+        diag.record("memory", "memory_consolidate", "failed", stage="consolidate",
+                    code="consolidation_failed", owner_only=True)
+        raise
+    state = {"ok": "succeeded", "skipped": "skipped", "failed": "failed"}.get(outcome.state, "unknown")
+    diag.record("memory", "memory_consolidate", "skipped" if outcome.already_done else state,
+                stage="consolidate", code="already_processed" if outcome.already_done else
+                "consolidation_failed" if state == "failed" else "", owner_only=True)
     logger.info(
         "睡眠期记忆整理 sleep_date=%s state=%s 合并=%d 归档=%d already=%s",
         sleep_date.isoformat(),
@@ -7122,6 +7205,7 @@ async def handle_memory_consolidate(payload: dict) -> None:
     # 星图是可丢弃的派生投影。和睡眠整理分开提交，图谱失败不会把本晚的
     # 记忆整理回滚，也不会让下一次重试重复归档。重建本身按主体幂等，
     # 所以每晚都会顺手清掉已经撤回/归档的来源节点。
+    diag.record("memory", "graph_rebuild", "started", stage="project", owner_only=True)
     try:
         from ling.domains.memory.graph import build_memory_graph
 
@@ -7130,17 +7214,19 @@ async def handle_memory_consolidate(payload: dict) -> None:
                 session,
                 subject_id=subject_id,
             )
+        diag.record("memory", "graph_rebuild", "succeeded", stage="project",
+                    count=graph_result.events, owner_only=True)
         logger.info(
-            "记忆星图重建 subject=%s events=%d themes=%d sources=%d",
-            subject_id,
+            "记忆星图重建 events=%d themes=%d sources=%d",
             graph_result.events,
             graph_result.themes,
             graph_result.sources,
         )
     except Exception as exc:  # noqa: BLE001 - 派生投影失败不影响主整理
+        diag.record("memory", "graph_rebuild", "failed", stage="project",
+                    code="graph_rebuild_failed", owner_only=True)
         logger.warning(
-            "记忆星图重建失败 subject=%s error=%s",
-            subject_id,
+            "记忆星图重建失败 error=%s",
             type(exc).__name__,
         )
 
@@ -7248,6 +7334,9 @@ class OutboxClaim:
     # 脱敏时一起抹掉——那正好抹掉了作废的依据。
     forget_generation: int = 0
     subject_id: str | None = None
+    diag_trace: str | None = None
+    diag_operation: str | None = None
+    reclaimed: bool = False
 
 
 async def _reclaim_expired_outbox_leases(session, *, now: datetime) -> int:  # noqa: ANN001
@@ -7327,6 +7416,9 @@ async def claim_next_outbox_event(
             attempts=int(row.attempts or 0),
             forget_generation=int(getattr(row, "forget_generation", 0) or 0),
             subject_id=getattr(row, "subject_id", None),
+            diag_trace=getattr(row, "diag_trace", None),
+            diag_operation=getattr(row, "diag_operation", None),
+            reclaimed=row.last_error in {"lease_expired", "lease_released"},
         )
         # 出 `async with` 即提交：handler 在**没有行锁**的事务外跑。
     return claim
@@ -7341,41 +7433,46 @@ async def settle_outbox_event(
     """
     now = utcnow()
     went_dead = False
+    retry_at: str | None = None
     async with session_scope() as session:
         row = await session.get(OutboxEvent, claim.event_id, with_for_update=True)
         if row is None:  # pragma: no cover - 事件被人工删掉
+            diag.record("task", "outbox", "unknown", stage="ack", code="job_missing")
             return
         # 只有**当前**租约的所有者能确认。租约过期被别人回收以后，原认领者
         # 迟到的确认一律丢弃：宁可让这条事件多跑一次（至少一次），也不能让
         # 两个 worker 互相覆盖状态。
         if str(row.state) != "in_flight" or str(row.processed_by or "") != WORKER_ID:
-            logger.info(
-                "outbox %s 的租约已不属于本实例（state=%s），跳过确认",
-                claim.event_id,
-                row.state,
-            )
+            diag.record("task", "outbox", "skipped", stage="ack", code="lease_lost")
+            logger.info("outbox 的租约已不属于本实例，跳过确认")
             return
         if ok:
             row.state = "done"
             row.processed_at = now
             row.last_error = None
-            return
-        row.attempts = int(row.attempts or 0) + 1
-        row.last_error = (error or "")[:500]
-        if row.attempts < MAX_ATTEMPTS:
-            # 指数退避（此前实现的问题）：不退避的话连续几轮轮询就会
-            # 把次数耗尽，临时故障也变成永久失败。
-            delay = min(MAX_BACKOFF_SECONDS, 2 ** row.attempts)
-            row.state = "pending"
-            row.available_at = now + timedelta(seconds=delay)
         else:
-            # 不静默放弃：转 "dead" 状态等待人工/运维重放，
-            # 原始事件仍在库里，派生数据只是暂缺（不是物理丢失）。
-            row.state = "dead"
-            went_dead = True
-        logger.warning(
-            "outbox %s 处理失败（第 %d 次）: %s", claim.event_id, row.attempts, error
-        )
+            row.attempts = int(row.attempts or 0) + 1
+            row.last_error = (error or "")[:500]
+            if row.attempts < MAX_ATTEMPTS:
+                delay = min(MAX_BACKOFF_SECONDS, 2 ** row.attempts)
+                row.state = "pending"
+                row.available_at = now + timedelta(seconds=delay)
+                retry_at = row.available_at.isoformat()
+            else:
+                row.state = "dead"
+                went_dead = True
+            logger.warning("outbox 处理失败（第 %d 次）", row.attempts)
+
+    # Only report an acknowledgement after the short transaction commits.
+    # Acknowledging the queue never overrides a handler's business result.
+    if ok:
+        diag.record("task", "outbox", "recovered" if claim.attempts else "succeeded",
+                    stage="ack", code="queue_acknowledged")
+    elif went_dead:
+        diag.record("task", "outbox", "failed", stage="ack", code="retry_exhausted", retryable=False)
+    else:
+        diag.record("task", "outbox", "retrying", stage="backoff", code="handler_failed",
+                    next_retry_at=retry_at, retryable=True)
 
     # **到 dead 要同步终结业务作业**（裁决 §3.3）。
     #
@@ -7393,12 +7490,9 @@ async def settle_outbox_event(
 
                 await settle_dead_jobs(call_id=call_id)
             except Exception as exc:  # noqa: BLE001 - 收尾失败不影响事件确认
-                logger.warning(
-                    "outbox %s 到 dead，但终结业务作业失败（%s）: %s",
-                    claim.event_id,
-                    call_id,
-                    exc,
-                )
+                diag.record("media", "video_read", "failed", stage="cleanup",
+                            code="job_settle_failed", owner_only=True)
+                logger.warning("outbox 到 dead，但终结业务作业失败：%s", type(exc).__name__)
 
 
 async def mark_outbox_unhandled(claim: OutboxClaim) -> None:
@@ -7410,6 +7504,8 @@ async def mark_outbox_unhandled(claim: OutboxClaim) -> None:
         row.state = "unhandled"
         row.processed_by = WORKER_ID
         row.last_error = f"没有注册 {claim.topic} 的处理器（W1/W2 模块尚未接入）"
+    diag.record("task", "outbox", "failed", stage="dispatch",
+                code="handler_missing", executed=False, retryable=False)
 
 
 async def release_outbox_leases() -> int:
@@ -7463,35 +7559,56 @@ async def drain_outbox(
         )
         if claim is None:
             break
-        fn = HANDLERS.get(claim.topic)
-        if fn is None:
-            await mark_outbox_unhandled(claim)
-            continue
-        # 把这条事件的**遗忘代次**绑进当前任务的上下文，handler 写库前用
-        # `purge.claim_still_valid()` 比对：期间发生过"删掉这个人的记忆"就
-        # 静默作废。用 ContextVar 而不是改 handler 签名——payload 是业务
-        # 参数，代次是调度元信息，而且清理阶段会把 payload 脱敏成
-        # `{"purged": True}`，放里面会连作废依据一起被抹掉。
-        from ling.domains.memory.purge import bind_claim_fence, release_claim_fence
+        # The original key can contain an actor, date or message reference.
+        # Lease reclamation does not increment attempts, so give each claim a
+        # unique attempt_id even when the retry ordinal remains unchanged.
+        run_id = diag.digest_ref(claim.event_id)
+        with diag.scope(
+            fresh=True, trace_id=claim.diag_trace, operation_id=claim.diag_operation or run_id,
+            run_id=run_id, attempt_id=diag.new_ref(),
+            task=claim.topic if claim.topic in HANDLERS else "unregistered",
+            owner_only=True,
+        ):
+            diag.record("task", "outbox", "started", stage="claim", attempt=claim.attempts + 1,
+                        code="lease_reclaimed" if claim.reclaimed else "")
+            processed += int(await _run_claim(claim))
+    return processed
 
-        fence_token = bind_claim_fence(
-            topic=claim.topic,
-            subject_id=claim.subject_id,
-            generation=claim.forget_generation,
-        )
-        # 单条失败不影响这一轮的其它事件；异常只用来决定这条事件的状态。
-        try:
-            error = await _guarded(claim.topic, fn, claim.payload)
-        finally:
-            release_claim_fence(fence_token)
+
+async def _run_claim(claim: OutboxClaim) -> bool:
+    from ling.domains.memory.purge import bind_claim_fence, release_claim_fence
+
+    fn = HANDLERS.get(claim.topic)
+    if fn is None:
+        await mark_outbox_unhandled(claim)
+        return False
+    # The forget generation belongs to the claim, not the mutable payload.
+    fence_token = bind_claim_fence(
+        topic=claim.topic,
+        subject_id=claim.subject_id,
+        generation=claim.forget_generation,
+    )
+    started = time.monotonic()
+    try:
+        error = await _guarded(claim.topic, fn, claim.payload)
+    except asyncio.CancelledError:
+        diag.record("task", "outbox", "unknown", stage="execute", code="worker_interrupted")
+        raise
+    finally:
+        release_claim_fence(fence_token)
+    if error is not None:
+        diag.record("task", "outbox", "failed", stage="execute", code="handler_failed",
+                    duration_ms=int((time.monotonic() - started) * 1000))
+    try:
         await settle_outbox_event(
             claim,
             ok=error is None,
-            error=None if error is None else f"{type(error).__name__}: {error}",
+            error=None if error is None else type(error).__name__,
         )
-        if error is None:
-            processed += 1
-    return processed
+    except Exception:
+        diag.record("task", "outbox", "unknown", stage="ack", code="ack_unconfirmed")
+        raise
+    return error is None
 
 
 async def run_forever(poll_seconds: float = 2.0) -> None:
@@ -7502,6 +7619,7 @@ async def run_forever(poll_seconds: float = 2.0) -> None:
     last_alert_check = 0.0
     await init_memory_router()
     if not await wait_for_schema():
+        diag.record("service", "worker", "failed", stage="startup", code="schema_unavailable")
         logger.error("数据库 schema 迟迟未就绪，worker 退出（由 Compose 重启策略重试）")
         await dispose_engine()
         raise SystemExit(1)
@@ -7557,6 +7675,8 @@ async def run_forever(poll_seconds: float = 2.0) -> None:
     archive = AsyncExitStack()
     try:
         await archive.enter_async_context(archive_events("worker"))
+        diag.record("service", "worker", "started", stage="startup")
+        last_progress = None
         # 周期任务统一走注册表：加了一个 handler 就必须在 PERIODIC_JOBS
         # 里登记，否则 test_worker_dispatch 会红。这样"注册了但没人派发"
         # 在结构上就不可能——media.describe 和 self.timeline 就是这么白躺的。
@@ -7576,7 +7696,18 @@ async def run_forever(poll_seconds: float = 2.0) -> None:
                     continue
                 next_run[job.topic] = time.monotonic()
                 # 每件事各自 try：一件失败不能吞掉后面几件，它们彼此无关
-                await _guarded(job.topic, job.run, job.payload)
+                with diag.scope(fresh=True, task=job.topic, run_id=diag.new_ref(), owner_only=True):
+                    # Frequent empty scans must not evict useful history. Keep
+                    # every failure and record actual work in domain handlers.
+                    report_scan = job.interval >= 300 and job.topic != "embedding.backfill"
+                    if report_scan:
+                        diag.record("task", "periodic", "started", stage="dispatch")
+                    started = time.monotonic()
+                    failure = await _guarded(job.topic, job.run, job.payload)
+                    if failure is not None or report_scan:
+                        diag.record("task", "periodic", "failed" if failure is not None else "succeeded",
+                                    stage="dispatch", code="handler_failed" if failure else "",
+                                    duration_ms=int((time.monotonic() - started) * 1000))
             # 告警检查与维护分开计时：维护是小时级，告警要分钟级，
             # 否则"worker 刚挂"这类事要等一小时才发现。
             if _should_run_maintenance(last_alert_check, time.monotonic(), interval=ALERT_CHECK_SECONDS):
@@ -7590,10 +7721,12 @@ async def run_forever(poll_seconds: float = 2.0) -> None:
                 # 日程都排在同一条队列上。媒体由 `_media_worker_loop` 这条
                 # 独立循环消费（并发 1，见上面 create_task），两条线互不影响。
                 count = await drain_outbox(exclude_topics=MEDIA_EXCLUDED_FROM_MAIN_WORKER)
+                last_progress = _poll_progress("main_poll", last_progress)
                 if count:
                     logger.info("outbox 处理 %d 条", count)
             except Exception as exc:  # noqa: BLE001 - worker 不能因一次失败退出
-                logger.exception("outbox 轮询异常: %s", exc)
+                diag.record("service", "worker", "failed", stage="main_poll", code="poll_failed")
+                logger.error("outbox 轮询异常: %s", type(exc).__name__)
             try:
                 await asyncio.wait_for(stop.wait(), timeout=poll_seconds)
             except TimeoutError:
@@ -7625,6 +7758,7 @@ async def run_forever(poll_seconds: float = 2.0) -> None:
             if released:
                 logger.info("已释放 outbox 租约 %d 条", released)
         try:
+            diag.record("service", "worker", "cancelled", stage="shutdown", code="worker_stopping")
             await archive.aclose()
         finally:
             await dispose_engine()
@@ -7793,7 +7927,7 @@ async def _guarded(name: str, fn, payload: dict) -> BaseException | None:  # noq
     try:
         await fn(payload)
     except Exception as exc:  # noqa: BLE001 - worker 不能因一次失败退出
-        logger.warning("%s异常: %s", name, exc)
+        logger.warning("%s异常: %s", name if name in HANDLERS else "后台任务", type(exc).__name__)
         return exc
     return None
 

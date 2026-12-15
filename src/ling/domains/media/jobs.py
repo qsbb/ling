@@ -59,6 +59,7 @@ from ling.domains.media.stickers import (
     StickerTags,
 )
 from ling.infra.models import MediaReadJob, OutboxEvent
+from ling.ops import diagnostics as diag
 from ling.ports.channel import ChannelError, StickerCollection
 
 __all__ = [
@@ -736,6 +737,8 @@ async def run_read_job(
     # 永久占额**。路由没就绪的那几个小时足以把 120k 额度吃光，之后所有视频
     # 读取一起变成 budget_denied。检查挪到最前面，泄漏的源头就没有了。
     if describer is None:
+        diag.record("media", "video_read", "skipped", stage="prepare",
+                    code="router_unavailable", executed=False, owner_only=True)
         raise ReadJobError("没有可用的描述器（worker 未注入 MediaDescriber）")
 
     # ---------------------------------------------------------- 0. 预算闸
@@ -770,6 +773,8 @@ async def run_read_job(
             # 认领前状态已经变了（别人抢先/已被取消）：如实读现状返回。
             async with session_scope() as session:
                 return await _already_settled_outcome(session, call_id)
+        diag.record("media", "video_read", "denied", stage="budget",
+                    code="quota_exhausted", executed=False, owner_only=True)
         return denied
     budget_call_id = reservation.call_id
 
@@ -792,6 +797,8 @@ async def run_read_job(
             return ReadOutcome(state=JobState.failed, error_code="job_missing")
         window_id, evidence_id, _subject = located
 
+    diag.record("media", "video_read", "started", stage="claim",
+                attempt=generation, owner_only=True)
     factory = service_factory
     if factory is None:
         def factory(session):  # noqa: ANN001, ANN202
@@ -1005,12 +1012,28 @@ async def _settle(*, call_id: str, generation: int, outcome: ReadOutcome) -> boo
             session, call_id=call_id, lease_generation=generation, outcome=outcome
         )
     if not committed:
+        diag.record("media", "video_read", "skipped", stage="commit",
+                    code="lease_lost", owner_only=True)
         emit_job_log(
             "media_read_outcome_discarded",
             "这次读取的结果被丢弃：租约已被别的执行者接走",
             call_id=call_id,
             state=outcome.state.value,
         )
+    else:
+        # A worker exception class can be user-defined. Only project domain
+        # codes, never its name, observed text or evidence reference.
+        code = outcome.error_code
+        if code not in {"media_ref_unavailable", "video_unreadable", "authorization_revoked",
+                        "model_timeout", "worker_shutdown", "cancel_requested",
+                        "cancel_requested_during_run", "evidence_unavailable"}:
+            code = "" if outcome.succeeded else "video_read_failed"
+        state = {
+            JobState.succeeded: "succeeded", JobState.unknown: "unknown",
+            JobState.cancelled: "cancelled", JobState.expired: "skipped",
+        }.get(outcome.state, "failed")
+        diag.record("media", "video_read", state, stage="commit", code=code,
+                    retryable=False, owner_only=True)
     return committed
 
 

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+from functools import lru_cache
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any, Literal
@@ -28,6 +30,7 @@ from ling.backup_restore import (
     write_channel_json,
 )
 from ling.contracts.v1 import ErrorCode
+from ling.ops import diagnostics as diag
 
 router = APIRouter(tags=["backup-restore"])
 UPLOAD_PATH = "/v1/backup-restore/upload"
@@ -37,9 +40,31 @@ def _channel(settings: SettingsDep) -> Path:
     return settings.update_requests_dir / "backup-restore"
 
 
-def _require_worker(channel: Path) -> None:
+def _require_worker(channel: Path, action: str = "backup") -> None:
     if not worker_available(channel):
+        diag.record("maintenance", action, "denied", stage="prepare",
+                    code="backup_executor_unavailable", executed=False, owner_only=True)
         raise LingError(ErrorCode.unsupported_capability, "宿主备份程序未运行", status_code=503)
+
+
+@lru_cache(maxsize=256)
+def _observe_backup(run_id: str, action: str, state: str) -> None:
+    """One observation per host state per API process, not one per page poll."""
+    # Each job in a single response is independent of the GET and other jobs.
+    with diag.scope(fresh=True, run_id=run_id, operation_id=run_id, owner_only=True):
+        diag.record("maintenance", action, state, stage="host_snapshot",
+                    code="host_job_failed" if state == "failed" else "")
+
+
+def _observe_jobs(jobs: list[dict[str, Any]]) -> None:
+    for job in jobs:
+        job_id, kind, status = job.get("id"), job.get("action"), job.get("status")
+        if not isinstance(job_id, str) or not re.fullmatch(r"[a-f0-9]{32}|scheduled-\d{4}-\d{2}-\d{2}", job_id):
+            continue
+        if kind not in ("create", "restore") or status not in ("queued", "running", "failed", "succeeded"):
+            continue
+        _observe_backup(diag.digest_ref("backup:" + job_id),
+                        "backup" if kind == "create" else "restore", status)
 
 
 def _jobs(channel: Path) -> list[dict[str, Any]]:
@@ -85,10 +110,12 @@ class BackupSchedule(BaseModel):
 async def backup_status(auth: OwnerAuth, settings: SettingsDep, response: Response) -> dict[str, Any]:
     response.headers["Cache-Control"] = "no-store"
     channel = _channel(settings)
+    jobs = await run_in_threadpool(_jobs, channel)
+    _observe_jobs(jobs)
     return {
         "available": worker_available(channel),
         "archives": await run_in_threadpool(_archives, channel),
-        "jobs": await run_in_threadpool(_jobs, channel),
+        "jobs": jobs,
         "schedule": backup_schedule(channel),
     }
 
@@ -104,6 +131,7 @@ async def update_schedule(body: BackupSchedule, auth: OwnerWrite, settings: Sett
             write_channel_json(channel / "schedule.json", schedule)
 
     await run_in_threadpool(save)
+    diag.record("maintenance", "backup", "succeeded", stage="schedule", owner_only=True)
     return {"schedule": schedule}
 
 
@@ -135,10 +163,15 @@ async def upload(request: Request, auth: OwnerWriteAction, settings: SettingsDep
             os.fchmod(stream.fileno(), 0o660)
         details = await run_in_threadpool(backup_details, temporary)
         temporary.replace(target)
+        diag.record("maintenance", "backup", "succeeded", stage="import", owner_only=True)
         return {**details, "name": target.name}
     except BackupError as exc:
+        diag.record("maintenance", "backup", "failed", stage="import",
+                    code="invalid_archive", owner_only=True)
         raise invalid(str(exc)) from exc
     except OSError as exc:
+        diag.record("maintenance", "backup", "failed", stage="import",
+                    code="archive_write_failed", owner_only=True)
         raise LingError(ErrorCode.internal, "无法写入备份文件，请检查宿主磁盘", status_code=507) from exc
     finally:
         if temporary is not None:
@@ -148,20 +181,35 @@ async def upload(request: Request, auth: OwnerWriteAction, settings: SettingsDep
 @router.post("/backup-restore/jobs", status_code=202)
 async def queue_job(body: BackupJob, auth: OwnerWrite, settings: SettingsDep) -> dict[str, Any]:
     channel = _channel(settings)
-    _require_worker(channel)
+    action = "restore" if body.action == "restore" else "backup"
+    _require_worker(channel, action)
     if body.action == "restore":
         if body.name is None:
+            diag.record("maintenance", action, "denied", stage="prepare",
+                        code="archive_missing", executed=False, owner_only=True)
             raise invalid("请先选择备份文件")
         try:
             backup_path(channel / "archives", body.name)
         except BackupError as exc:
+            diag.record("maintenance", action, "denied", stage="prepare",
+                        code="invalid_archive", executed=False, owner_only=True)
             raise invalid(str(exc)) from exc
     def enqueue() -> dict[str, Any]:
         with lock_backup_jobs(channel):
             if any(job.get("status") in {"queued", "running"} for job in _jobs(channel)):
+                diag.record("maintenance", action, "denied", stage="enqueue",
+                            code="task_busy", executed=False, owner_only=True)
                 raise LingError(ErrorCode.conflict, "已有备份任务正在处理", status_code=409)
             job = {"id": uuid4().hex, "action": body.action, "name": body.name, "status": "queued"}
             write_channel_json(channel / "jobs" / f"{job['id']}.json", job)
             return job
 
-    return await run_in_threadpool(enqueue)
+    try:
+        job = await run_in_threadpool(enqueue)
+    except OSError:
+        diag.record("maintenance", action, "unknown", stage="enqueue",
+                    code="enqueue_unconfirmed", owner_only=True)
+        raise
+    diag.record("maintenance", action, "queued", stage="enqueue",
+                run_id=diag.digest_ref("backup:" + job["id"]), owner_only=True)
+    return job

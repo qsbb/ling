@@ -38,6 +38,7 @@ from ling.kernel.behavior import _unique_fields, request_behavior
 from ling.kernel.private_practice import emergency_stopped
 from ling.models.router import ModelRouter
 from ling.models.tool_wire import collect_wire
+from ling.ops import diagnostics as diag
 from ling.ports.config import allows_model_fallback
 from ling.ports.model import ChatMessageIn, ModelChunkKind, ModelError, ToolDefinition
 from ling.settings.service import ConfigService, published_life_policy
@@ -304,13 +305,19 @@ async def consider(
         return
     goal = choice.get("goal")
     if choice.get("action") == "rest":
+        diag.record("activity", "activity_decision", "skipped", stage="consider",
+                    code="chosen_rest", owner_only=True)
         return
     if choice.get("action") != "act" or not isinstance(goal, str) or not goal.strip():
-        logger.info("活动时段未取得有效决定 activity=%s", source_activity_id)
+        diag.record("activity", "activity_decision", "degraded", stage="consider",
+                    code="decision_unavailable", owner_only=True)
+        logger.info("活动时段未取得有效决定")
         return
     async with session_scope() as session:
         from ling.domains.intent.self_source import source_visibility
         if not await source_visibility(session, actor=settings.actor_id, ref=ref, window_id=None, subject_id=None, kind="act"):
+            diag.record("activity", "activity_decision", "denied", stage="authorize",
+                        code="source_unavailable", executed=False, owner_only=True)
             return
         await IntentService(session, actor_id=settings.actor_id).propose(
             source_kind="self",
@@ -321,6 +328,7 @@ async def consider(
             dedupe_key=f"initiative:{source_activity_id}",
             not_before=now,
         )
+    diag.record("activity", "activity_decision", "succeeded", stage="consider", owner_only=True)
 
 
 async def search_observation(session, query: str) -> dict:
@@ -539,6 +547,8 @@ async def step(
                 if k in result
             }
             if not observation.get("operation_id"):
+                diag.record("activity", "activity_tool", "denied", stage="authorize",
+                            code="tool_denied", owner_only=True)
                 await svc.transition(row.id, "failed", checkpoint={**cp, "outcome": "tool_denied"}, now=now)
                 return
             observation["tool"] = result.get("tool_id") or decision["name"]
@@ -569,6 +579,9 @@ async def step(
                 resume_point="从原操作编号核对，不重复派发",
             )
             if waiting:
+                diag.record("activity", "activity_tool",
+                            "unknown" if result.get("status") == "unknown" else "waiting",
+                            stage="receipt", retryable=False, owner_only=True)
                 await svc.transition(row.id, "paused", checkpoint=cp, now=now)
             else:
                 session.add(
@@ -583,6 +596,8 @@ async def step(
         if not isinstance(action, str):
             action = ""
         if action not in (*context["工具"], "postpone", "finish", "stop"):
+            diag.record("activity", "activity_decision", "degraded", stage="step",
+                        code="decision_unavailable", owner_only=True)
             # Only reconsider the choice. An outstanding device operation owns its own receipt.
             retry = cp.get("outcome") != "decision_unavailable" and not cp.get("device_readback")
             cp.pop("resume_scheduled", None)
@@ -597,6 +612,7 @@ async def step(
                     return
             return
         if cp.get("outcome") == "decision_unavailable":
+            diag.record("activity", "activity_decision", "recovered", stage="step", owner_only=True)
             cp.pop("outcome")
             cp.pop("resume_scheduled", None)
             row.checkpoint = cp

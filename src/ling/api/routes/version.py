@@ -29,6 +29,7 @@ import threading
 import time
 from collections.abc import Collection
 from dataclasses import dataclass
+from functools import lru_cache
 from importlib import metadata as importlib_metadata
 from pathlib import Path
 from typing import Any, Literal
@@ -57,6 +58,7 @@ from ling.contracts.v1 import (
     ImageUpdateUpdaterDetails,
     ImageUpdateView,
 )
+from ling.ops import diagnostics as diag
 from ling.updates import protocol as update_protocol
 from ling.updates.service import (
     REASON_IN_PROGRESS,
@@ -310,20 +312,30 @@ async def _fetch_latest_release() -> _FetchResult:
                 if 200 <= status_code < 300:
                     raw = await _read_limited_body(response)
     except httpx.TimeoutException:
+        diag.record("maintenance", "update_check", "failed", stage="release", code="release_timeout",
+                    timeout_ms=int(RELEASE_TIMEOUT_SECONDS * 1000), owner_only=True)
         return "unavailable", None
     except httpx.HTTPError:
+        diag.record("maintenance", "update_check", "failed", stage="release",
+                    code="release_transport_error", owner_only=True)
         return "unavailable", None
 
     if status_code == 404:
+        diag.record("maintenance", "update_check", "skipped", stage="release",
+                    code="no_release", http_status=404, owner_only=True)
         return "no_release", None
     if status_code is None or not 200 <= status_code < 300:
+        diag.record("maintenance", "update_check", "failed", stage="release",
+                    code="release_http_error", http_status=status_code, owner_only=True)
         return "unavailable", None
     payload = _json_object_bytes(raw)
-    if payload is None:
+    tag = payload.get("tag_name") if payload else None
+    if payload is None or not isinstance(tag, str) or not tag.strip() or len(tag.encode("utf-8")) > _MAX_TAG_BYTES:
+        diag.record("maintenance", "update_check", "failed", stage="release",
+                    code="release_invalid", http_status=status_code, owner_only=True)
         return "unavailable", None
-    tag = payload.get("tag_name")
-    if not isinstance(tag, str) or not tag.strip() or len(tag.encode("utf-8")) > _MAX_TAG_BYTES:
-        return "unavailable", None
+    diag.record("maintenance", "update_check", "succeeded", stage="release",
+                http_status=status_code, owner_only=True)
     return "ok", payload
 
 
@@ -535,11 +547,15 @@ async def update_status(
     """
     response.headers["Cache-Control"] = "no-store"
     channel = UpdateChannel(settings)
-    return channel.view(
+    view = channel.view(
         role=auth.user.role,
         current_version=current_version(),
         current_commit=build_commit(),
     )
+    job = view.get("current_job")
+    if isinstance(job, dict):
+        _observe_update_job(job)
+    return view
 
 
 # ---------------------------------------------------------------- 更新请求
@@ -678,6 +694,9 @@ async def _read_update_body(request: Request) -> bytes:
 
 
 def _gate_error(reason: str) -> LingError:
+    diag.record("maintenance", "update", "denied", stage="prepare",
+                code=reason if reason in update_protocol.ERROR_MESSAGES else "update_unavailable",
+                executed=False, owner_only=True)
     message = update_protocol.message_for(reason) or "当前不满足更新条件"
     if reason == REASON_IN_PROGRESS:
         return LingError(ErrorCode.conflict, message, status_code=409, detail=reason)
@@ -685,6 +704,8 @@ def _gate_error(reason: str) -> LingError:
 
 
 def _conflict(detail: str) -> LingError:
+    diag.record("maintenance", "update", "denied", stage="prepare",
+                code="release_changed", executed=False, owner_only=True)
     message = update_protocol.message_for(detail) or "更新目标已变化"
     return LingError(ErrorCode.conflict, message, status_code=409, detail=detail)
 
@@ -777,6 +798,8 @@ async def create_update_request(
         job = channel.submit(record)
     except UpdateSubmissionError as exc:
         raise _gate_error(exc.detail) from exc
+    diag.record("maintenance", "update", "queued", stage="enqueue",
+                run_id=diag.digest_ref("update:" + job.request_id), owner_only=True)
     return job.to_dict()
 
 
@@ -1219,8 +1242,11 @@ _IMAGE_STATUS_INVALID = "invalid"
 _IMAGE_STATUS_OK = "ok"
 
 
-def _image_error(reason: str) -> LingError:
+def _image_error(reason: str, *, action: str = "update") -> LingError:
     """把固定 reason 翻成契约错误（码表文案 + 固定 detail + 稳定状态码）。"""
+    diag.record("maintenance", action, "denied", stage="prepare",
+                code=reason if reason in IMAGE_REASON_MESSAGES else "update_unavailable",
+                executed=False, retryable=reason in _IMAGE_RETRIABLE_REASONS, owner_only=True)
     message = IMAGE_REASON_MESSAGES.get(reason, "镜像更新暂不可用")
     if reason == "not_owner":
         code = ErrorCode.forbidden
@@ -2923,6 +2949,46 @@ def _image_request_payload(
     return payload
 
 
+@lru_cache(maxsize=256)
+def _observe_update(run_id: str, action: str, state: str, stage: str, code: str) -> None:
+    """Status reads report observations, never attribute them to a poll's own trace."""
+    with diag.scope(fresh=True, operation_id=run_id, run_id=run_id, owner_only=True):
+        diag.record("maintenance", action, state, stage="host_" + stage, code=code)
+
+
+def _observe_update_job(job: dict[str, Any]) -> None:
+    # Accept only the existing protocol projections. No host text, digests,
+    # paths or client-supplied request identifiers go into diagnostics.
+    key = job.get("request_id")
+    if not isinstance(key, str) or not (update_protocol.is_request_id(key) or IMAGE_REQUEST_ID_RE.fullmatch(key)):
+        return
+    run_id = diag.digest_ref("update:" + key)
+    source_state = job.get("state")
+    if not isinstance(source_state, str):
+        return
+    state = {
+        "queued": "queued", "running": "running", "succeeded": "succeeded",
+        "failed": "failed", "failed_not_started": "failed", "needs_manual": "unknown",
+        "resolved": "succeeded",
+    }.get(source_state)
+    if not state:
+        return
+    stage = job.get("stage")
+    if not isinstance(stage, str) or (stage not in IMAGE_STAGE_MESSAGES and stage not in update_protocol.JOB_STAGES):
+        stage = "snapshot"
+    code = job.get("failed_code") or job.get("error_code")
+    if not isinstance(code, str) or (code not in IMAGE_FAILURE_MESSAGES and code not in update_protocol.ERROR_MESSAGES):
+        code = "manual_review" if source_state == "needs_manual" else ""
+    if source_state == "resolved":
+        stage, code = "confirmation", "manually_confirmed"
+    _observe_update(run_id, "update", state, stage, code)
+    rollback = job.get("rollback")
+    if isinstance(rollback, dict) and rollback.get("attempted") is True:
+        verified = rollback.get("verified") is True and job.get("still_on_old_version") is True
+        _observe_update(run_id, "update", "recovered" if verified else "unknown", "rollback",
+                        "rollback_verified" if verified else "rollback_unconfirmed")
+
+
 @router.get("/version/image-update")
 async def image_update_status(
     auth: CurrentAuth,
@@ -2945,7 +3011,14 @@ async def image_update_status(
     timezone_name, _source = await load_user_timezone(
         session, subject_id=auth.user.subject_id, env=settings.user_timezone
     )
-    return ImageUpdateChannel(settings, timezone=timezone_name).view(role=auth.user.role)
+    view = ImageUpdateChannel(settings, timezone=timezone_name).view(role=auth.user.role)
+    if view.task is not None:
+        _observe_update_job(view.task.model_dump())
+    check = view.details.release_check
+    if check and check.check_id and check.state in ("ok", "failed"):
+        _observe_update(diag.digest_ref("update_check:" + check.check_id), "update_check",
+                        "succeeded" if check.state == "ok" else "failed", "registry", check.reason or "")
+    return view
 
 
 @router.post("/version/image-update-requests", status_code=201)
@@ -3040,6 +3113,8 @@ async def create_image_update_request(
             raise _image_error("update_channel_unavailable") from exc
     finally:
         lock.release()
+    diag.record("maintenance", "update", "queued", stage="enqueue",
+                run_id=diag.digest_ref("update:" + submission.request_id), owner_only=True)
     return {
         "schema_version": "v1",
         "request_id": submission.request_id,
@@ -3082,18 +3157,21 @@ async def create_image_update_check(
     """
     response.headers["Cache-Control"] = "no-store"
     if not _image_limiter(request).allow(auth.user.id):
-        raise _image_error("rate_limited")
+        raise _image_error("rate_limited", action="update_check")
     raw = await _read_update_body(request)
     try:
         submission = _parse_image_check_submission(raw)
     except _SubmissionError as exc:
-        raise _image_error(exc.detail) from exc
+        raise _image_error(exc.detail, action="update_check") from exc
 
     channel = ImageUpdateChannel(settings)
     gate_reason = channel.check_reason()
     if gate_reason is not None:
-        raise _image_error(gate_reason)
+        raise _image_error(gate_reason, action="update_check")
     accepted, request_id = channel.submit_refresh(submission.request_id)
+    diag.record("maintenance", "update_check", "queued" if accepted else "skipped",
+                stage="enqueue", code="" if accepted else "already_requested",
+                run_id=diag.digest_ref("update_check:" + request_id), owner_only=True)
     if not accepted:
         # 幂等/去重：同一个 ID 已在排队或刚完成，或已有另一个待处理请求。
         response.status_code = 200
