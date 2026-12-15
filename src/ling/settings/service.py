@@ -250,6 +250,38 @@ def _provider_shape_issues(pid: str, cfg: dict) -> list[ValidationIssue]:
     return issues
 
 
+def _model_limit_issues(pid: str, cfg: dict) -> list[ValidationIssue]:
+    """校验合并后的整行。供应商限额只影响实际请求，不改写用户填的值。"""
+    models = cfg.get("models")
+    if not isinstance(models, list):
+        return []
+    generative = ModelCapability.chat in provider_capabilities(str(cfg.get("kind", "")))
+    issues: list[ValidationIssue] = []
+    for index, model in enumerate(models):
+        if not isinstance(model, dict):
+            continue
+        path = f"providers.{pid}.models[{index}]"
+        for key in ("context_window_tokens", "max_output_tokens"):
+            value = model.get(key)
+            if value is None:
+                continue
+            if not generative:
+                issues.append(ValidationIssue(f"{path}.{key}", "仅生成模型可设置上下文和输出上限"))
+            elif type(value) is not int or value <= 0:
+                issues.append(ValidationIssue(f"{path}.{key}", "请填写正整数或留空"))
+        window = model.get("context_window_tokens")
+        output = model.get("max_output_tokens")
+        if type(window) is int and window == 1:
+            issues.append(ValidationIssue(
+                f"{path}.context_window_tokens", "上下文窗口至少需容纳一个输入和一个输出 token",
+            ))
+        if type(window) is int and type(output) is int and output >= window:
+            issues.append(ValidationIssue(
+                f"{path}.max_output_tokens", "单次输出上限必须小于上下文窗口，请给输入预留空间",
+            ))
+    return issues
+
+
 def _resolves(payload: dict, profile: str) -> bool:
     """这份 payload 里，这个职责最终有没有模型可用。
 
@@ -629,6 +661,7 @@ class ConfigService:
                 issues.append(ValidationIssue(f"providers.{pid}.kind", f"未知供应商类型: {kind}"))
                 continue
             issues.extend(_provider_shape_issues(pid, cfg))
+            issues.extend(_model_limit_issues(pid, cfg))
 
             # 传输与额度：-1 表示不限制，其余必须是正数。
             # 这些校验放在**供应商**这一层，因为三项都跟着供应商走；
@@ -941,6 +974,12 @@ class ConfigService:
                 status_code=422,
                 detail="; ".join(f"{i.field}: {i.message}" for i in blocking),
             )
+        # 旧版的保存草稿与发布是两次请求。期间新增的清单项也可能已被停用或设限。
+        # 只有发布草稿走此检查，回滚到曾经生效的修订仍按原快照还原。
+        if row.state == "draft":
+            active = await self.published_revision()
+            if active is not None:
+                _check_removed_models(active.payload.get("providers", []), row.payload)
         await lock_dialogue_config(self._session, changed=True)
         await self._session.execute(
             update(ConfigRevision)
@@ -1315,8 +1354,9 @@ def _apply_patch(
     if dialogue is not None:
         payload["dialogue"] = _merge_dialogue(payload["dialogue"], dialogue)
 
+    previous = payload.get("providers", [])
     if providers is not None:
-        merged: dict[str, dict] = {p["provider_id"]: p for p in payload["providers"]}
+        merged: dict[str, dict] = {p["provider_id"]: p for p in previous}
         for raw in providers:
             pid = raw.get("provider_id")
             if not pid:
@@ -1326,7 +1366,7 @@ def _apply_patch(
             # 旧版控制台 / 第三方客户端保存供应商时不会带 models，
             # 若按 pydantic 默认值 [] 处理，一次无关的保存就会把目录清掉。
             models = (
-                _clean_models(raw["models"])
+                _clean_models(raw["models"], existing.get("models", []))
                 if "models" in raw
                 else list(existing.get("models", []))
             )
@@ -1350,6 +1390,12 @@ def _apply_patch(
                     "daily_token_limit", existing.get("daily_token_limit")
                 ),
             }
+            # 预览和保存都按合并后的协议和两项参数一起校验。
+            if errors := _model_limit_issues(pid, merged[pid]):
+                first = errors[0]
+                raise LingError(
+                    ErrorCode.invalid_request, first.message, field=first.field, status_code=422,
+                )
         payload["providers"] = list(merged.values())
 
     if profiles is not None:
@@ -1431,6 +1477,42 @@ def _apply_patch(
 
     if log_access_denials is not None:
         payload["log_access_denials"] = bool(log_access_denials)
+
+    if providers is not None:
+        _check_removed_models(previous, payload)
+
+
+def _check_removed_models(previous: list[dict], payload: dict) -> None:
+    """缺席清单的旧绑定仍可用。仅拦截本次移出且合并后仍有绑定的型号。"""
+
+    def catalog(providers: list[dict]) -> set[tuple[str, str]]:
+        return {
+            (p["provider_id"], str(m.get("model_id", "") if isinstance(m, dict) else m).strip())
+            for p in providers for m in p.get("models") or []
+            if isinstance(m, (dict, str))
+        }
+
+    removed = catalog(previous) - catalog(payload.get("providers", []))
+    if not removed:
+        return
+    routing = payload.get("model_routing") or {}
+    refs = [
+        *payload.get("slots", []),
+        *(p for p in payload.get("profiles", []) if not _binding_mode(p).indirect),
+        routing.get("default_model"), *routing.get("scenes", {}).values(), *routing.get("groups", []),
+    ]
+    for ref in refs:
+        if not ref:
+            continue
+        for prefix in ("", "fallback_"):
+            pid = ref.get(prefix + "provider_id")
+            mid = ref.get(prefix + "model_id")
+            if (pid, mid) in removed:
+                raise LingError(
+                    ErrorCode.invalid_request,
+                    f"「{pid} · {mid}」仍有分配，请先更换或解除绑定。暂停调用可停用该型号。",
+                    field=f"providers.{pid}.models", status_code=422,
+                )
 
 
 def _binding_mode(raw: dict) -> BindingMode:
@@ -1604,7 +1686,7 @@ _LIFE_BOUNDS: dict[str, tuple[float, float]] = {
 }
 
 
-def _clean_models(raw: object) -> list[dict[str, object]]:
+def _clean_models(raw: object, previous: list[dict] | None = None) -> list[dict[str, object]]:
     """把模型清单归一化成可以写进修订 payload 的形状。
 
     规则（都是为了让"同一份清单"在前后端是同一个东西）：
@@ -1612,11 +1694,12 @@ def _clean_models(raw: object) -> list[dict[str, object]]:
     - 兼容旧客户端直接传 ``["m1", "m2"]``；
     - ``model_id`` / ``note`` 去首尾空白，note 最多 200 字；
     - 同一个 id 只留最后一条——重名不会变成两行幽灵条目；
-    - ``enabled`` 只认显式的 ``false``，其余都当启用；
+    - 同家同一型号未提交的字段保留，显式的 null 才清除对应参数；
     - 空 id **保留**，交给 ``validate_payload`` 报错，不静默吞掉。
     """
     if not isinstance(raw, list):
         return []
+    saved = {entry["model_id"]: entry for entry in previous or []}
     cleaned: list[dict[str, object]] = []
     index: dict[str, int] = {}
     for item in raw:
@@ -1625,11 +1708,15 @@ def _clean_models(raw: object) -> list[dict[str, object]]:
         if not isinstance(item, dict):
             continue
         model_id = str(item.get("model_id", "") or "").strip()
+        old = saved.get(model_id, {})
         entry: dict[str, object] = {
             "model_id": model_id,
-            "note": str(item.get("note", "") or "").strip()[:200],
-            "enabled": item.get("enabled", True) is not False,
+            "note": str(item.get("note", old.get("note", "")) or "").strip()[:200],
+            "enabled": item.get("enabled", old.get("enabled", True)) is not False,
         }
+        for key in ("context_window_tokens", "max_output_tokens"):
+            if (value := item.get(key, old.get(key))) is not None:
+                entry[key] = value
         if model_id and model_id in index:
             cleaned[index[model_id]] = entry
         elif model_id:
@@ -1647,6 +1734,8 @@ def _provider_models(raw: object) -> tuple[ProviderModel, ...]:
             model_id=str(item["model_id"]),
             note=str(item.get("note", "")),
             enabled=bool(item.get("enabled", True)),
+            context_window_tokens=cast(int | None, item.get("context_window_tokens")),
+            max_output_tokens=cast(int | None, item.get("max_output_tokens")),
         )
         for item in _clean_models(raw)
         if item["model_id"]

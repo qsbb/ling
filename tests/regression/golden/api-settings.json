@@ -357,6 +357,13 @@
           "max_output_tokens": "null",
           "models": [
             {
+              "context_window_tokens": "integer",
+              "enabled": "boolean",
+              "max_output_tokens": "integer",
+              "model_id": "string",
+              "note": "string"
+            },
+            {
               "enabled": "boolean",
               "model_id": "string",
               "note": "string"
@@ -540,6 +547,26 @@
           "requested": "null",
           "slot": "string",
           "source": "string"
+        }
+      ],
+      "providers": [
+        {
+          "max_output_tokens": "null",
+          "models": [
+            {
+              "context_window_tokens": "integer",
+              "enabled": "boolean",
+              "max_output_tokens": "integer",
+              "model_id": "string",
+              "note": "string"
+            },
+            {
+              "enabled": "boolean",
+              "model_id": "string",
+              "note": "string"
+            }
+          ],
+          "provider_id": "string"
         }
       ],
       "revision": "integer",

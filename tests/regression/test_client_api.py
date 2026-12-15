@@ -454,7 +454,10 @@ async def test_api_model_settings(capture: Capture) -> None:
     await capture.raw("taxonomy")
     await capture.raw("ToolStatus.load")
     edit = {
-        "providers": [{"provider_id": "fake", "models": [{"model_id": "sample-chat"}]}],
+        "providers": [{"provider_id": "fake", "models": [
+            {"model_id": "sample-chat", "context_window_tokens": 8192, "max_output_tokens": 1024},
+            {"model_id": "inherit"},
+        ]}],
         "dialogue": {"private_may_stay_silent": False},
     }
     first = await capture.json("saveDraft", json=edit)

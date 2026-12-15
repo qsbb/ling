@@ -437,9 +437,19 @@ class ProviderModel:
     model_id: str
     note: str = ""
     enabled: bool = True
+    # 空值表示未覆盖，不能把当前供应商的有效值固化到型号上。
+    context_window_tokens: int | None = None
+    max_output_tokens: int | None = None
 
     def to_dict(self) -> dict[str, object]:
-        return {"model_id": self.model_id, "note": self.note, "enabled": self.enabled}
+        entry: dict[str, object] = {
+            "model_id": self.model_id, "note": self.note, "enabled": self.enabled,
+        }
+        if self.context_window_tokens is not None:
+            entry["context_window_tokens"] = self.context_window_tokens
+        if self.max_output_tokens is not None:
+            entry["max_output_tokens"] = self.max_output_tokens
+        return entry
 
 
 @dataclass(frozen=True)

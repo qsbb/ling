@@ -92,11 +92,13 @@ _OFFERABLE_PROFILES: tuple[str, ...] = (
 
 
 class ModelIn(BaseModel):
-    """供应商目录里的一项。服务端只存，不用它做路由白名单。"""
+    """型号覆盖值可分别清除。未提交的字段由服务层从同一供应商的原型号继承。"""
 
     model_id: str = Field(min_length=1, max_length=200)
     note: str = Field(default="", max_length=200)
     enabled: bool = True
+    context_window_tokens: int | None = Field(default=None, strict=True, gt=0)
+    max_output_tokens: int | None = Field(default=None, strict=True, gt=0)
 
 
 class ProviderIn(BaseModel):
@@ -1783,6 +1785,14 @@ async def resolve_draft(
         "schema_version": "v1",
         **await _routing_views(view, session),
         "revision": view.revision,
+        "providers": [
+            {
+                "provider_id": p.provider_id,
+                "max_output_tokens": p.max_output_tokens,
+                "models": [m.to_dict() for m in p.models],
+            }
+            for p in view.providers.values()
+        ],
         "slots": _slot_views(view),
         "profile_resolutions": _resolution_views(view),
         "memory_sources": _memory_sources(view),
