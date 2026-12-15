@@ -1684,20 +1684,36 @@ async def test_lifecycle_lock_refuses_target_without_blocking_other_instance(
     ]
 
 
-@pytest.mark.parametrize("scope", ["onebot", "qqbot"])
+@pytest.mark.parametrize(
+    ("scope", "with_generation"),
+    [("onebot", True), ("onebot", False), ("qqbot", False)],
+)
 @pytest.mark.parametrize("preload_head", [False, True])
 async def test_candidate_configuration_pauses_target_and_refreshes_cached_head(
     logged_in: TestEnv,
     protocol_wire: ProtocolWire,
     scope: str,
     preload_head: bool,
+    with_generation: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     env = logged_in
     runtime = await _pair_for_delivery(env, scope)
     alpha = runtime.connector(scope, "alpha")
     bravo = runtime.connector(scope, "bravo")
     assert alpha is not None and bravo is not None
-    assert not hasattr(alpha, "_ling_config_generation")
+    if scope == "onebot":
+        # _pair 保存了第一版。新 API 与 Worker 都要拒绝错误代际，即使没有候选修订。
+        assert alpha._ling_config_generation == 1
+        with monkeypatch.context() as stale:
+            stale.setattr(alpha, "_ling_config_generation", 0)
+            async with session_scope() as session:
+                assert not (await _deliver_direct(session, env, alpha, "旧版本不得发送")).delivered
+            assert not protocol_wire.sends()
+        if not with_generation:
+            # 保留旧对象缺少版本字段的反例，候选检查不能依赖版本比较碰巧失败。
+            monkeypatch.delattr(alpha, "_ling_config_generation")
+    assert hasattr(alpha, "_ling_config_generation") is with_generation
     for connector in (alpha, bravo):
         async with session_scope() as session:
             baseline = await _deliver_direct(session, env, connector, "候选切换前的正向投递")
