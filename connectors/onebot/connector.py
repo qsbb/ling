@@ -1,6 +1,7 @@
 """OneBot V11 连接器：实现 ChannelConnector 端口。
 
-协议要点（依据 OneBot V11 规范）：
+单 WS 模式复用已核验的 Universal 连接接收事件和调用动作。
+兼容和 HTTP 模式沿用 OneBot V11 的 HTTP 协议：
 - **事件上报**（OneBot → ling）：HTTP POST JSON，头部带 ``X-Self-ID``；
   配了 secret 时带 ``X-Signature: sha1=<hmac_sha1(secret, body)>``
 - **API 调用**（ling → OneBot）：``POST http://host:port/<action>``，
@@ -25,6 +26,7 @@ from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import httpx
 from connectors.inbound_access import source_allowed
@@ -179,6 +181,8 @@ class OneBotV11Connector(ChannelConnector):
     ) -> None:
         self._config = config
         self._http = http
+        self.ws_transport: Any = None
+        self._ling_ws_candidate = False
         self.instance_id = config.instance_id
         # HTTP 上报按当前实例的运行周期计数，与 WebSocket 帧计数独立。
         self.http_received = 0
@@ -360,7 +364,9 @@ class OneBotV11Connector(ChannelConnector):
         try:
             data = await self._call(action, params)
         except ChannelError as exc:
-            if not (mentions or reply_to) or exc.kind is not ChannelErrorKind.rejected:
+            if self.single_ws and exc.kind is ChannelErrorKind.uncertain:
+                self._remember_unidentified(message)
+            if self.single_ws or not (mentions or reply_to) or exc.kind is not ChannelErrorKind.rejected:
                 raise
             degraded = exc.message
             logger.warning(
@@ -833,6 +839,8 @@ class OneBotV11Connector(ChannelConnector):
                     detail=f"查询失败，结果未知（{exc.message}）",
                 )
             found = isinstance(data, dict) and data.get("message_id") is not None
+            if self.single_ws and not self._matches_message(data, query, check_id=True):
+                return self._receipt(query, DeliveryState.uncertain, detail="平台消息与原发送证据无法对应")
             if found:
                 return self._receipt(
                     query,
@@ -908,6 +916,36 @@ class OneBotV11Connector(ChannelConnector):
             ),
         )
 
+    def _matches_message(self, row: object, query: ReceiptQuery, *, check_id: bool) -> bool:
+        """A message number alone is not evidence of this account or conversation."""
+        from .ws_session import _id
+
+        if not isinstance(row, dict) or not query.window_ref:
+            return False
+        parts = query.window_ref.split(":")
+        if len(parts) != 3 or parts[0] != self.instance_id or parts[1] not in ("private", "group"):
+            return False
+        group = query.is_group if query.is_group is not None else parts[1] == "group"
+        if row.get("message_type") != ("group" if group else "private"):
+            return False
+        if str(row.get("group_id" if group else "target_id") or "") != parts[-1]:
+            return False
+        sender = row.get("sender")
+        if not isinstance(sender, dict) or _id(sender.get("user_id")) != self._config.self_id:
+            return False
+        if "self_id" in row and _id(row["self_id"]) != self._config.self_id:
+            return False
+        message_id = _id(row.get("message_id"), signed=True)
+        if not message_id or (check_id and message_id != query.platform_message_id):
+            return False
+        if not query.text_digest or query.text_digest == delivery_text_digest("") or not query.sent_at:
+            return False
+        parsed = parse_message(row.get("message"), self_id=self._config.self_id)
+        sent = _aware(query.sent_at)
+        at = _from_ts(row.get("time"))
+        return bool(delivery_text_digest(parsed.text) == query.text_digest and at and sent and
+                    -HISTORY_MATCH_BEFORE_SECONDS <= (at - sent).total_seconds() <= HISTORY_MATCH_AFTER_SECONDS)
+
     async def _scan_history(self, query: ReceiptQuery) -> _HistoryScan:
         """在窗口历史里找"自己发的、同文的、时间窗内"的消息。"""
         window_ref = query.window_ref or ""
@@ -974,8 +1012,12 @@ class OneBotV11Connector(ChannelConnector):
             if not isinstance(row, dict):
                 continue
             sender = row.get("sender") or {}
-            sender_id = str((sender or {}).get("user_id") or "")
+            if not isinstance(sender, dict):
+                continue
+            sender_id = str(sender.get("user_id") or "")
             if not self_id or sender_id != self_id:
+                continue
+            if self.single_ws and not self._matches_message(row, query, check_id=False):
                 continue
             saw_self = True
             parsed = parse_message(row.get("message"), self_id=self_id)
@@ -1004,9 +1046,19 @@ class OneBotV11Connector(ChannelConnector):
             return None
         window_ref, text, at = seen
         wanted = delivery_text_digest(text)
+        if self.single_ws and (not text or query.window_ref != window_ref
+                or query.text_digest != wanted or any(
+                    key != str(query.operation_id) and other_ref == window_ref and other_text == text
+                    and abs((other_at - at).total_seconds()) <= HISTORY_MATCH_BEFORE_SECONDS + HISTORY_MATCH_AFTER_SECONDS
+                    for key, (other_ref, other_text, other_at) in self._unidentified.items()
+                )):
+            return None
         since = at - timedelta(seconds=HISTORY_MATCH_BEFORE_SECONDS)
         until = at + timedelta(seconds=HISTORY_MATCH_AFTER_SECONDS)
         target = self._target_id(window_ref)
+        if self.single_ws:
+            group = query.is_group if query.is_group is not None else window_ref.split(":")[1:2] == ["group"]
+            target = ("group:" if group else "private:") + target
         hits = [
             message_id
             for observed, echo_target, message_id, echo_text in self._echoes
@@ -1211,14 +1263,33 @@ class OneBotV11Connector(ChannelConnector):
                 or payload.get("user_id")
                 or ""
             )
+            if self.single_ws:
+                from .ws_session import _id
+
+                kind = payload.get("message_type")
+                if (kind not in ("private", "group") or not _id(message_id, signed=True)
+                        or _id(payload.get("self_id")) != self._config.self_id
+                        or _id(payload.get("user_id")) != self._config.self_id):
+                    return
+                destination = _id(payload.get("group_id" if kind == "group" else "target_id"))
+                if not destination:
+                    return
+                target = f"{kind}:{destination}"
             parsed = parse_message(payload.get("message"), self_id=self._config.self_id)
             self._echoes.append((_now(), target, str(message_id), parsed.text))
         except Exception as exc:  # noqa: BLE001 - 辅助记账失败不改变事件语义
             logger.debug("回显记账失败（不影响对账，只少一条加速证据）：%s", type(exc).__name__)
 
 
+    @property
+    def single_ws(self) -> bool:
+        return self._config.transport in ("reverse_ws", "forward_ws")
+
+    def bind_ws(self, transport: Any) -> None:
+        self.ws_transport = transport
+
     async def _call(self, action: str, params: dict) -> object:
-        """调用 OneBot HTTP API。"""
+        """所有动作在授权后只选择一次执行路线。"""
         from ling.kernel.onebot_group_pilot import PREFIX, dispatch
 
         # A background operation cannot turn a pilot storage reference into a platform target.
@@ -1236,6 +1307,96 @@ class OneBotV11Connector(ChannelConnector):
                 await self.verified_recovery_receiver(refresh=True) != pilot.account or not await pilot.valid()
             ):
                 raise ChannelError(ChannelErrorKind.rejected, "当前发送账号未核实，已停止操作")
+        from .business import bounded_business
+
+        if self.single_ws:
+            if self.ws_transport is None:
+                raise ChannelError(ChannelErrorKind.unreachable, "OneBot WS 尚未连接")
+            body = await self.ws_transport.call(
+                action, params, timeout=self._config.timeout_seconds, bounded=bounded_business.get()
+            )
+        else:
+            body = await self._call_http(action, params)
+
+        if not isinstance(body, dict):
+            raise ChannelError(ChannelErrorKind.uncertain, "OneBot 响应缺少回执字段")
+        status = str(body.get("status") or "")
+        retcode = body.get("retcode")
+        if self.single_ws:
+            if type(retcode) is not int or not (
+                (status == "ok" and retcode == 0)
+                or (status == "failed" and retcode in (1404, 400, 1400, 1200, 200))
+            ):
+                raise ChannelError(ChannelErrorKind.uncertain, "OneBot WS 未返回可核实的动作回执")
+            # Third party error text can contain the original payload or a URL.
+            if retcode and action != "get_group_file_url":
+                body = {"status": status, "retcode": retcode}
+        # **retcode 是权威字段**：成功必须 retcode == 0 且 status 不是 failed。
+        # 原实现写的是 `status == "ok" or retcode == 0`——任一成立就返回成功，
+        # 于是 `status="ok" + retcode=100`（平台明确报错）被当成发送成功，
+        # 失败被记成"已送达"，既不会重试也不会告警。
+        # 两个字段冲突时按失败处理（宁可多一次重投，也不能谎报送达）。
+        if (not bounded_business.get() or (type(retcode) is int and status == "ok")) and retcode == 0 and status != "failed":
+            data = body.get("data")
+            if action == "get_login_info" and isinstance(data, dict):
+                actual = str(data.get("user_id") or "")
+                if self._config.self_id and actual.isascii() and actual.isdecimal():
+                    self._login_account_mismatch = actual != self._config.self_id
+                if actual and self._config.self_id and actual != self._config.self_id:
+                    self._pilot_identity_revision = getattr(self, "_pilot_identity_revision", 0) + 1
+                    if self._identity_invalidated is not None:
+                        await self._identity_invalidated()
+            return data
+        if action == "get_group_file_url":
+            from .quoted_file import EXPIRED, NO_PACKET
+
+            detail = next((body[k] for k in ("wording", "message", "msg") if body.get(k)), "")
+            if detail == EXPIRED:
+                raise ChannelError(ChannelErrorKind.rejected, EXPIRED)
+            if isinstance(detail, str) and (detail == NO_PACKET or detail.startswith(NO_PACKET + "，")):
+                raise ChannelError(ChannelErrorKind.unsupported, NO_PACKET)
+            # No raw URLs, filenames, credentials or backend stack traces from this action.
+            kind = ChannelErrorKind.unsupported if retcode == 1404 else ChannelErrorKind.rejected
+            raise ChannelError(kind, "未取得群文件链接")
+        if status == "async" or retcode == 1:
+            # 异步提交：结果未知，不能算成功也不能算失败
+            raise ChannelError(
+                ChannelErrorKind.uncertain, detail_or("异步处理，结果未知", body)
+            )
+        # ---- NapCat 的实际错误码（`OneBotAction.ts`，见调研 §4.5）----
+        #
+        # | retcode | 含义                          | 分类      |
+        # |---------|-------------------------------|-----------|
+        # | 400/1400| 参数 schema 校验失败（没发）    | rejected  |
+        # | 1404    | 不支持的 API                   | unsupported |
+        # | 1200/200| **动作内部抛异常**（可能是发送超时、也可能"消息体无法解析"）| uncertain |
+        #
+        # 关键：**1200/200 把"发送前失败"和"发送中超时"混成同一个码**，
+        # 只能保守按"可能已发出"处理——记 uncertain 进对账，**绝不重发**
+        # （重发就是重复消息）。原实现把它们都归成 ``rejected``，
+        # 而 ``rejected`` 会触发"去掉装饰重发"，等于把超时当"肯定没发出"。
+        #
+        # 另：全仓检索 NapCat 的 ``OB11Response.error(...)`` 只出
+        # 200/400/1200/1400/1404，**没有 100**。所以线上若真见到
+        # ``retcode=100``，那一定来自别的实现（如 Lagrange），按兜底的
+        # ``rejected`` 处理是安全的；但别拿它当"引用失效"的证据——NapCat 对
+        # 无效 reply 是**静默丢掉该段、正文照发**（§4.4），根本不会报错。
+        if retcode in {1200, 200}:
+            raise ChannelError(
+                ChannelErrorKind.uncertain,
+                detail_or(f"OneBot 动作内部异常 retcode={retcode}（可能已发送）", body),
+            )
+        if retcode == 1404:
+            raise ChannelError(
+                ChannelErrorKind.unsupported,
+                detail_or("OneBot 实现不支持该 API retcode=1404", body),
+                retriable=False,
+            )
+        raise ChannelError(
+            ChannelErrorKind.rejected, detail_or(f"OneBot 调用失败 retcode={retcode}", body)
+        )
+
+    async def _call_http(self, action: str, params: dict) -> object:
         from .business import bounded_business
 
         url = f"{self._config.api_base.rstrip('/')}/{action}"
@@ -1305,7 +1466,7 @@ class OneBotV11Connector(ChannelConnector):
         if bounded_business.get() and action in {"download_file_stream","download_file_image_stream","download_file_record_stream"}:
             from .business import decode_download_stream
 
-            return decode_download_stream(response.content)
+            return {"status": "ok", "retcode": 0, "data": decode_download_stream(response.content)}
         try:
             body = response.json()
         except ValueError as exc:
@@ -1314,74 +1475,7 @@ class OneBotV11Connector(ChannelConnector):
                 "OneBot 响应不是 JSON（可能已发送但无法确认）",
             ) from exc
 
-        if not isinstance(body, dict):
-            raise ChannelError(ChannelErrorKind.uncertain, "OneBot 响应缺少回执字段")
-        status = str(body.get("status") or "")
-        retcode = body.get("retcode")
-        # **retcode 是权威字段**：成功必须 retcode == 0 且 status 不是 failed。
-        # 原实现写的是 `status == "ok" or retcode == 0`——任一成立就返回成功，
-        # 于是 `status="ok" + retcode=100`（平台明确报错）被当成发送成功，
-        # 失败被记成"已送达"，既不会重试也不会告警。
-        # 两个字段冲突时按失败处理（宁可多一次重投，也不能谎报送达）。
-        if (not bounded_business.get() or (type(retcode) is int and status == "ok")) and retcode == 0 and status != "failed":
-            data = body.get("data")
-            if action == "get_login_info" and isinstance(data, dict):
-                actual = str(data.get("user_id") or "")
-                if self._config.self_id and actual.isascii() and actual.isdecimal():
-                    self._login_account_mismatch = actual != self._config.self_id
-                if actual and self._config.self_id and actual != self._config.self_id:
-                    self._pilot_identity_revision = getattr(self, "_pilot_identity_revision", 0) + 1
-                    if self._identity_invalidated is not None:
-                        await self._identity_invalidated()
-            return data
-        if action == "get_group_file_url":
-            from .quoted_file import EXPIRED, NO_PACKET
-
-            detail = next((body[k] for k in ("wording", "message", "msg") if body.get(k)), "")
-            if detail == EXPIRED:
-                raise ChannelError(ChannelErrorKind.rejected, EXPIRED)
-            if isinstance(detail, str) and (detail == NO_PACKET or detail.startswith(NO_PACKET + "，")):
-                raise ChannelError(ChannelErrorKind.unsupported, NO_PACKET)
-            # No raw URLs, filenames, credentials or backend stack traces from this action.
-            kind = ChannelErrorKind.unsupported if retcode == 1404 else ChannelErrorKind.rejected
-            raise ChannelError(kind, "未取得群文件链接")
-        if status == "async" or retcode == 1:
-            # 异步提交：结果未知，不能算成功也不能算失败
-            raise ChannelError(
-                ChannelErrorKind.uncertain, detail_or("异步处理，结果未知", body)
-            )
-        # ---- NapCat 的实际错误码（`OneBotAction.ts`，见调研 §4.5）----
-        #
-        # | retcode | 含义                          | 分类      |
-        # |---------|-------------------------------|-----------|
-        # | 400/1400| 参数 schema 校验失败（没发）    | rejected  |
-        # | 1404    | 不支持的 API                   | unsupported |
-        # | 1200/200| **动作内部抛异常**（可能是发送超时、也可能"消息体无法解析"）| uncertain |
-        #
-        # 关键：**1200/200 把"发送前失败"和"发送中超时"混成同一个码**，
-        # 只能保守按"可能已发出"处理——记 uncertain 进对账，**绝不重发**
-        # （重发就是重复消息）。原实现把它们都归成 ``rejected``，
-        # 而 ``rejected`` 会触发"去掉装饰重发"，等于把超时当"肯定没发出"。
-        #
-        # 另：全仓检索 NapCat 的 ``OB11Response.error(...)`` 只出
-        # 200/400/1200/1400/1404，**没有 100**。所以线上若真见到
-        # ``retcode=100``，那一定来自别的实现（如 Lagrange），按兜底的
-        # ``rejected`` 处理是安全的；但别拿它当"引用失效"的证据——NapCat 对
-        # 无效 reply 是**静默丢掉该段、正文照发**（§4.4），根本不会报错。
-        if retcode in {1200, 200}:
-            raise ChannelError(
-                ChannelErrorKind.uncertain,
-                detail_or(f"OneBot 动作内部异常 retcode={retcode}（可能已发送）", body),
-            )
-        if retcode == 1404:
-            raise ChannelError(
-                ChannelErrorKind.unsupported,
-                detail_or("OneBot 实现不支持该 API retcode=1404", body),
-                retriable=False,
-            )
-        raise ChannelError(
-            ChannelErrorKind.rejected, detail_or(f"OneBot 调用失败 retcode={retcode}", body)
-        )
+        return body
 
     def _target_id(self, window_ref: str) -> str:
         """从窗口标识取出目标 id（群号或 QQ 号）。"""
@@ -1395,6 +1489,8 @@ class OneBotV11Connector(ChannelConnector):
         self, headers: dict[str, str], body: bytes, *, peer: str | None = None,
     ) -> bool:
         """本机和内网直连可免签；配置密钥时，即使是本机也必须验签。"""
+        if self.single_ws:
+            return False
         secret = self._config.secret
         if not source_allowed(peer, headers, has_credential=bool(secret),
                               allowed_ips=self._config.source_ips):
@@ -2044,7 +2140,7 @@ class OneBotV11Connector(ChannelConnector):
             supports_emoji_like=self._config.emoji_like_enabled,
             max_text_length=self._config.max_text_length,
             receipt_reliability="best_effort",
-            enabled=bool(self._config.api_base),
+            enabled=(bool(self.ws_transport and self.ws_transport.ready) if self.single_ws else bool(self._config.api_base)),
         )
 
     def voice_readiness(self) -> tuple[bool, str]:

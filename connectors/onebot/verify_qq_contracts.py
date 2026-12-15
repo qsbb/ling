@@ -134,6 +134,7 @@ def verified_installation(c: Any, stable: str | None, version: str) -> bool:
 
     if (
         not stable
+        or getattr(c._config, "transport", "legacy") in ("forward_ws", "reverse_ws")
         or not os.environ.get("LING_QQ_PUBLISHED_ROOT")
         or not os.environ.get("LING_QQ_PUBLISHER_KEY_FILE")
     ):

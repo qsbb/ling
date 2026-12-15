@@ -1,33 +1,4 @@
-"""OneBot 反向 WebSocket 入站客户端。
-
-## 它解决什么问题
-
-HTTP 上报（`httpClients`）要求 **NapCat 能访问到 ling**：ling 必须绑
-`0.0.0.0`，把整个 API 暴露在局域网上，而且换网络环境就断。
-
-WebSocket 反过来：**ling 主动连 NapCat** 的 wsServer。于是
-
-- 本机不需要开放任何入站端口（只连出去）
-- 断线能自动重连，不需要人管
-- 换机器只改一个 URL
-
-## 与 HTTP 上报共用同一套受理
-
-收到 payload 之后一律交给 `ling.kernel.inbound_intake.process_inbound_payload`，
-白名单、去重、身份解析、决策、投递只有一份实现。
-
-## 为什么不在这里验签
-
-`verify_inbound` 校验 `X-Self-ID` 与 HMAC，为的是确认"这条 HTTP 请求确实
-来自我们配的实例"。WS 是**我们主动连出去**的：对端由连接目标确定，没有
-"别人往我端口乱发"的风险面。所以不重复做头部校验——但白名单照样生效。
-
-## 一个已知限制
-
-发送仍然走 HTTP API（`LING_ONEBOT_API_BASE`）。也就是说 WS 只承载入站。
-OneBot 也允许在 WS 上发 action 并收 echo 回执，但那需要重做投递层的
-调用方式；当前 HTTP API 已经能拿到真实回执（`message_id`），没必要动。
-"""
+"""正向 WS 客户端。单连接收发和兼容模式共用入站入口。"""
 
 from __future__ import annotations
 
@@ -35,8 +6,21 @@ import asyncio
 import contextlib
 import json
 import logging
+import random
+
+from websockets.asyncio.client import connect
 
 from ling.ports.channel import ChannelConnector
+
+from .ws_session import MAX_FRAME, WsTransport
+
+
+class _DirectConnect(connect):
+    """Never forward a configured token or an account header on redirect."""
+
+    def process_redirect(self, exc: Exception) -> Exception:
+        return exc
+
 
 logger = logging.getLogger("ling.connectors.onebot.ws")
 
@@ -61,6 +45,7 @@ class OneBotWsClient:
         reconnect_max: float = RECONNECT_MAX,
     ) -> None:
         self.url = url
+        self.transport = WsTransport(connector, reverse=False)
         self._app = app
         self._connector = connector
         self._trusted_instance_key = trusted_instance_key
@@ -68,6 +53,7 @@ class OneBotWsClient:
         # 连接当成"只调 API、不收事件"的客户端——**消息事件一条都不会推过来**，
         # 只有心跳。实测：不带 X-Client-Role 时只收到 meta_event。
         cfg = getattr(connector, "_config", None)
+        self._token = getattr(cfg, "ws_client_token", None)
         self.self_id = str(getattr(cfg, "self_id", "") or "")
         self._min = reconnect_min
         self._max = reconnect_max
@@ -105,15 +91,14 @@ class OneBotWsClient:
             )
         except Exception as exc:  # noqa: BLE001 - 单条失败不能断连接
             # 一条消息处理失败就断线重连的话，同一条坏消息会把连接打成死循环。
-            logger.exception("WS 入站处理失败（连接保持）")
-            self.last_error = f"{type(exc).__name__}: {exc}"[:200]
+            logger.warning("WS 入站处理失败：%s", type(exc).__name__)
+            self.last_error = type(exc).__name__
             return {"accepted": False, "reason": "处理失败"}
 
     # ------------------------------------------------------------ 连接循环
 
     async def run(self) -> None:
         """永久运行：连上就收，断了就退避重连。取消时干净退出。"""
-        import websockets
 
         delay = self._min
         while True:
@@ -121,36 +106,42 @@ class OneBotWsClient:
                 headers = {"X-Client-Role": "Universal"}
                 if self.self_id:
                     headers["X-Self-ID"] = self.self_id
-                async with websockets.connect(
+                if self._token and not self.transport.legacy:
+                    headers["Authorization"] = f"Bearer {self._token}"
+                async with _DirectConnect(
                     self.url,
+                    max_size=MAX_FRAME,
                     ping_interval=20,
                     ping_timeout=20,
                     additional_headers=headers,
                 ) as ws:
                     self.connected = True
-                    delay = self._min  # 连上就重置退避
-                    logger.info(
-                        "OneBot WS 已连接: %s（headers=%s）", self.url, sorted(headers)
-                    )
-                    async for raw in ws:
-                        await self.handle_raw(raw)
+                    async with self.transport.connect(ws) as events:
+                        if events is not None:
+                            delay = self._min
+                            logger.info("OneBot 正向 WS 已连接")
+                            async for raw in events:
+                                await self.handle_raw(raw)
             except asyncio.CancelledError:
                 self.connected = False
                 logger.info("OneBot WS 客户端已停止")
                 raise
             except Exception as exc:  # noqa: BLE001 - 任何异常都重连
                 self.connected = False
-                self.last_error = f"{type(exc).__name__}: {exc}"[:200]
+                self.last_error = type(exc).__name__
                 logger.warning(
                     "OneBot WS 断开（%s），%.0f 秒后重连", self.last_error, delay
                 )
-            await asyncio.sleep(delay)
+            finally:
+                self.connected = False
+            await asyncio.sleep(delay * random.uniform(0.8, 1.0))
             delay = min(self._max, delay * 2)
 
     def start(self) -> None:
         self._task = asyncio.create_task(self.run(), name="onebot-ws")
 
     async def stop(self) -> None:
+        await self.transport.stop()
         if self._task is not None and not self._task.done():
             self._task.cancel()
             # 停机路径不抛：任务可能已因连接错误结束，也可能刚好在处理消息。
@@ -159,7 +150,7 @@ class OneBotWsClient:
 
     def status(self) -> dict:
         return {
-            "url": self.url,
+            "url_configured": bool(self.url),
             "connected": self.connected,
             "received": self.received,
             "last_error": self.last_error,

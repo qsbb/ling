@@ -128,6 +128,10 @@ class OneBotConfig:
     sticker_min_seen: int = 2
     sticker_daily_quota: int = 30
     sticker_group_whitelist: str | list[str] = ""
+    # 旧修订没有 transport 字段，保留 WS 收事件、HTTP 调用的组合。
+    transport: str = "legacy"
+    ws_listener: str = "shared"
+    ws_client_token: str | None = field(default=None, repr=False)
 
     def voice_options(self) -> VoiceSendOptions:
         """把语音发送相关的字段收成 `VoiceSendOptions`。"""
@@ -150,4 +154,3 @@ __all__ = [
     "VoiceSendOptions",
     "VoiceTransport",
 ]
-

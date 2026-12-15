@@ -36,6 +36,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import secrets
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
@@ -44,6 +45,8 @@ from connectors.inbound_access import source_allowed
 
 from ling.kernel.onebot_group_pilot import Pilot
 from ling.ports.channel import ChannelConnector
+
+from .ws_session import MAX_FRAME, WsTransport
 
 logger = logging.getLogger("ling.connectors.onebot.ws_server")
 
@@ -119,9 +122,12 @@ class OneBotWsServer:
         app: object,
         connector: ChannelConnector,
         token: str | None = None,
+        shared: bool = False,
         source_ips: str = "",
         trusted_instance_key: tuple[str, str] | None = None,
     ) -> None:
+        self.shared = shared
+        self.transport = WsTransport(connector, reverse=True)
         self.host = host
         self.port = port
         self.token = token
@@ -155,13 +161,13 @@ class OneBotWsServer:
             auth = str(headers.get("Authorization") or "")
         except Exception:  # noqa: BLE001 - 头拿不到就当没有
             auth = ""
-        if auth.lower().startswith("bearer ") and auth[7:].strip() == self.token:
+        if auth.lower().startswith("bearer ") and secrets.compare_digest(auth[7:].strip().encode(), self.token.encode()):
             return True
-        if "access_token=" in (path or ""):
+        if not self.shared and "access_token=" in (path or ""):
             from urllib.parse import parse_qs, urlparse
 
             query = parse_qs(urlparse(path).query)
-            if (query.get("access_token") or [""])[0] == self.token:
+            if secrets.compare_digest((query.get("access_token") or [""])[0].encode(), self.token.encode()):
                 return True
         return False
 
@@ -250,13 +256,7 @@ class OneBotWsServer:
         # 于是把"已经通了"误判成"帧根本没到"。心跳（meta_event）刷屏的时候
         # 尤其容易看不出来。
         if post_type == "message" and not result.get("recovery"):
-            logger.info(
-                "WS 入站消息：user=%s group=%s → %s（%s）",
-                payload.get("user_id"),
-                payload.get("group_id"),
-                result.get("accepted"),
-                str(result.get("reason") or result.get("decision") or "")[:60],
-            )
+            logger.info("WS 入站消息受理结果：%s", result.get("accepted") is True)
         return result
 
     # ------------------------------------------------------------ 连接处理
@@ -353,8 +353,19 @@ class OneBotWsServer:
             return
 
         matches = getattr(self._connector, "recovery_header_matches", None)
-        headers_ci = {str(k).lower(): v for k, v in headers.items()}
+        try:
+            headers_ci = {str(k).lower(): v for k, v in headers.items()}
+        except (KeyError, ValueError):
+            await ws.close(code=1008, reason="invalid headers")
+            return
         asserted_id = headers_ci.get("x-self-id")
+        async with self.transport.connect(
+            ws, asserted=asserted_id, role=headers_ci.get("x-client-role", "")
+        ) as events:
+            if events is not None:
+                await self._ingest(ws, events, asserted_id, matches)
+
+    async def _ingest(self, ws: Any, events: Any, asserted_id: str | None, matches: Any) -> None:
         recovery_verified = bool(self.token and asserted_id and callable(matches) and matches(asserted_id))
         recovery_peer = None
         scope = self._recovery_scope() if recovery_verified else None
@@ -377,7 +388,6 @@ class OneBotWsServer:
                 if scope == self._recovery_scope():
                     self._pilot_handshake += 1
                     handshake = self._pilot_handshake
-                    # HTTP provides send_group_msg even though ingress uses reverse WS.
                     # Do this once per socket, never on every pilot message.
                     if (await self._live_receiver_matches(asserted_id)
                             and handshake == self._pilot_handshake and ws.state is State.OPEN):
@@ -393,7 +403,7 @@ class OneBotWsServer:
                         self._active_pilot = pilot
                         await self._publish_connection(scope[1])
                         logger.info("OneBot 当前连接已核对接收账号")
-            async for raw in ws:
+            async for raw in events:
                 await self.handle_raw(
                     raw, recovery_transport_verified=(recovery_verified and recovery_epoch is not None
                         and self._generation_sockets.get(ws) is recovery_peer),
@@ -424,7 +434,8 @@ class OneBotWsServer:
         """启动监听；入站来源和可选 Token 在连接时校验。"""
         import websockets
 
-        self._server = await websockets.serve(self._handler, self.host, self.port)
+        if not self.shared:
+            self._server = await websockets.serve(self._handler, self.host, self.port, max_size=MAX_FRAME)
         notify = getattr(self._connector, "on_identity_invalidated", None)
         if callable(notify) and self._trusted_instance_key:
             instance = self._trusted_instance_key[1]
@@ -433,9 +444,10 @@ class OneBotWsServer:
             self._generation_watch = asyncio.create_task(
                 self._watch_recovery_generation(), name="onebot-reverse-generation",
             )
-        logger.info("OneBot WS 服务端已监听 ws://%s:%d", self.host, self.port)
+        logger.info("OneBot WS 已启用%s监听", "共享" if self.shared else "独立")
 
     async def stop(self) -> None:
+        await self.transport.stop()
         if self._generation_watch is not None:
             self._generation_watch.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -446,9 +458,9 @@ class OneBotWsServer:
             with contextlib.suppress(Exception):
                 await self._server.wait_closed()
             self._server = None
-            notify = getattr(self._connector, "on_identity_invalidated", None)
-            if callable(notify):
-                notify(None)
+        notify = getattr(self._connector, "on_identity_invalidated", None)
+        if callable(notify):
+            notify(None)
             logger.info("OneBot WS 服务端已停止")
 
     def status(self) -> dict:
