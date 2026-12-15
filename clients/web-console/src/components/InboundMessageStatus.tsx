@@ -173,17 +173,17 @@ export function InboundMessageStatus({
         ) : null}
         <button type="button" className="button button--small button--ghost" onClick={() => setPaused((value) => !value)}>{paused ? '继续' : '暂停'}</button>
         <button type="button" className="button button--small button--ghost" disabled={paused} onClick={() => refresh((value) => value + 1)}>刷新</button>
-        <span className={`logs__live-pill${paused ? ' logs__live-pill--paused' : ''}`}>{paused ? '已暂停 · 状态不再更新' : '自动更新'}</span>
+        <span className={`logs__live-pill${paused ? ' logs__live-pill--paused' : ''}`}>{paused ? '已暂停' : '自动更新'}</span>
       </div>
       <div className="logs__viewport" data-testid="inbound-trace-viewport">
         {error ? <p className="logs__empty" role="alert">{error}</p> :
           data === null ? <p className="logs__empty">正在读取消息处理状态…</p> :
           data.items.length === 0 ? <p className="logs__empty">{entryId
-            ? '找不到这条消息的处理记录，可能已超出保留范围。这不代表消息未回复。'
-            : '暂无近期处理记录。旧日志没有诊断详情不代表消息未回复。'}</p> :
+            ? '未找到这条消息的处理记录。'
+            : '暂无近期处理记录。'}</p> :
           <ol className="logs__trace-list">{data.items.map((entry) => <TraceRow key={entry.id} entry={entry} />)}</ol>}
       </div>
-      <p className="logs__boundary logs__boundary--footer">显示最近一次已记录的处理状态；可跨进程重启查看。未记录不代表未回复。不显示消息正文。</p>
+      <p className="logs__boundary logs__boundary--footer">仅显示处理记录，隐藏消息正文。</p>
     </>
   );
 }

@@ -344,12 +344,14 @@ export function currentScene(
   facts: readonly LifeTimelineFact[],
   now: Date,
 ): LifeTimelineFact | null {
-  return (
-    facts.find((fact) => {
-      if (fact.state !== 'running') return false;
-      const until = toDate(fact.scene_valid_until);
-      return Boolean(until && until.getTime() > now.getTime());
-    }) ?? null
+  return facts.find((fact) => isLiveNow(fact, now)) ?? null;
+}
+
+// 与总览相同，固定休息和约定本身就是时段。不能把普通父项当作可见子项。
+export function isSummarySegment(segment: LifeTimelineSegment): boolean {
+  return segment.status === 'current' && (
+    segment.is_leaf || segment.anchor_kind === 'sleep' || segment.anchor_kind === 'commitment' ||
+    (!segment.anchor_kind && segment.commitment_level === 'confirmed')
   );
 }
 
@@ -360,7 +362,7 @@ export function nextPlannedSegment(
   const nowMs = now.getTime();
   return (
     segments
-      .filter((segment) => segment.status === 'current' && segment.is_leaf)
+      .filter(isSummarySegment)
       .filter((segment) => {
         const start = toDate(segment.display_start_at);
         return Boolean(start && start.getTime() > nowMs);
@@ -377,7 +379,7 @@ export function formatRecordRange(visible: VisibleRange, timeZone: string): stri
 }
 
 export function isLiveNow(fact: LifeTimelineFact, now: Date): boolean {
-  if (fact.state !== 'running') return false;
+  if (fact.state !== 'running' || fact.evidence_kind === 'clock_only') return false;
   const until = toDate(fact.scene_valid_until);
   return Boolean(until && until.getTime() > now.getTime());
 }
@@ -421,7 +423,7 @@ export const LAYER_LABEL: Record<string, string> = {
 const SOURCE_LABEL: Record<string, string> = {
   model: '模型排的',
   rule: '规则排的',
-  baseline: '基线',
+  baseline: '日常作息',
   user: '你定的',
 };
 
@@ -447,34 +449,15 @@ export function factOriginLabel(origin: string): string {
 
 export interface StateCopy {
   label: string;
-  hint: string;
 }
 
 export const TIMELINE_STATE_COPY: Record<TimelineState, StateCopy> = {
-  ready: {
-    label: '大纲已生成',
-    hint: '今天的安排已就绪，可以查看各时段的计划。',
-  },
-  degraded: {
-    label: '来自规则兜底',
-    hint: '模型暂未生成完整日程，当前展示按作息规则保留的安排。',
-  },
-  failed: {
-    label: '生成失败',
-    hint: '最近一次生成没有完成，详细原因见生成详情。',
-  },
-  pending: {
-    label: '还没生成',
-    hint: '日程正在等待生成，时间见生成详情。',
-  },
-  empty: {
-    label: '这一天还没有安排',
-    hint: '这一天尚未生成日程。',
-  },
-  unavailable: {
-    label: '暂时无法读取',
-    hint: '暂时无法取得日程，请重试。',
-  },
+  ready: { label: '日程已生成' },
+  degraded: { label: '按作息规则安排' },
+  failed: { label: '日程生成失败' },
+  pending: { label: '等待生成日程' },
+  empty: { label: '暂无日程' },
+  unavailable: { label: '暂时无法读取日程' },
 };
 
 export function reasonCode(timeline: Pick<LifeTimelineOut, 'state' | 'last_error_code'>): string {
@@ -501,10 +484,7 @@ export function timezoneGapNote(
   const sameDay = timeline.display_date === timeline.plan_day;
   const sameZone = timeline.display_timezone === timeline.actor_timezone;
   if (sameDay && sameZone) return null;
-  if (!sameDay) {
-    return `你的今天（${timeline.display_timezone}）是 ${timeline.display_date}，她那边（${timeline.actor_timezone}）的计划日是 ${timeline.plan_day}——两者不是同一天；时间轴按「你的今天」裁剪，跨过去的段只会显示一半。`;
-  }
-  return `两边的时区不同（你 ${timeline.display_timezone} / 她 ${timeline.actor_timezone}），今天恰好落在同一个日历日 ${timeline.display_date}；同一时刻在两边的钟点上不一样。`;
+  return `按 ${timeline.display_timezone} 显示 · 她的计划日 ${timeline.plan_day}（${timeline.actor_timezone}）`;
 }
 
 export function intentStateLabel(state: string): string {
@@ -512,9 +492,9 @@ export function intentStateLabel(state: string): string {
     case 'proposed':
       return '候选';
     case 'planned':
-      return '想/考虑';
+      return '考虑中';
     case 'confirmed':
-      return '已确认想在这个日期段做（时段仍待定）';
+      return '日期已选，时段待定';
     default:
       return state;
   }
@@ -556,22 +536,15 @@ export function hiddenSummary(
   if (timeline.hidden_segment_count > 0) parts.push(`计划段 ${timeline.hidden_segment_count} 条`);
   if (timeline.hidden_fact_count > 0) parts.push(`活动 ${timeline.hidden_fact_count} 条`);
   if (timeline.hidden_intent_count > 0) parts.push(`意向 ${timeline.hidden_intent_count} 条`);
-  if (parts.length === 0) return '有内容因受众裁决被隐藏（梦的正文可能也在其中）。';
-  return `有私密内容被隐藏：${parts.join('、')}。它们不在下面的列表里，不代表不存在。`;
+  return parts.length ? `已隐藏私密内容 · ${parts.join('、')}` : '部分私密内容已隐藏';
 }
 
 export function segmentEmptyText(
-  timeline: Pick<LifeTimelineOut, 'state' | 'has_private_content' | 'hidden_segment_count'>,
+  timeline: Pick<LifeTimelineOut, 'state' | 'hidden_segment_count'>,
 ): string {
-  if (timeline.hidden_segment_count > 0) {
-    return `有 ${timeline.hidden_segment_count} 条计划段因受众裁决被隐藏——看不到正文，不是没有安排。`;
-  }
-  if (timeline.state === 'empty') return '这一天没有计划段。';
-  if (timeline.state === 'pending') return '大纲还没生成，所以还没有计划段。';
-  if (timeline.state === 'failed') return '生成失败了，现在没有可展示的计划段。';
-  if (timeline.state === 'degraded') return '规则兜底的大纲里没有给出计划段。';
-  if (timeline.state === 'unavailable') return '';
-  return '这次给出的大纲里没有计划段。';
+  if (timeline.hidden_segment_count > 0) return '暂无可见时段';
+  if (timeline.state === 'ready') return '日程已生成，暂无可见时段';
+  return TIMELINE_STATE_COPY[timeline.state].label;
 }
 
 export const OUTLINE_POLL_MS = 1500;
@@ -616,7 +589,7 @@ export function submitFailureCopy(error: unknown): string {
     if (error.status === 409) return error.message || '现在还不能生成这一天的日程';
     if (error.status === 422) return '只能生成今天或明天的日程，刷新页面后再试';
     if (error.status === 404 || error.status === 403) {
-      return '没有权限生成日程；只有主人可以触发生成';
+      return '只有主人可以生成日程';
     }
   }
   return explainError(error).reason;
@@ -649,13 +622,7 @@ export function outlineButtonLabel(action: 'generate' | 'regenerate', busy: bool
 export const OUTLINE_SUBMITTING_NOTE = '已提交，正在生成…';
 
 export const OUTLINE_FORCE_PROMPT =
-  '重新生成会推倒还没开始的计划段，按现在的情况重排一版。已经过去的和已约好的锚点不会改。';
-
-export function outlineIdleHint(action: 'generate' | 'regenerate'): string {
-  return action === 'regenerate'
-    ? '这一天的日程已经生成过；重排会推倒还没开始的计划段，所以需要确认。'
-    : '这一天还没有生成日程。生成只影响计划，不会声称她做过什么。';
-}
+  '重新安排尚未开始的计划？已过去的时段和确认的约定将保留。';
 
 export type OutlineViewPhase =
   | 'idle'

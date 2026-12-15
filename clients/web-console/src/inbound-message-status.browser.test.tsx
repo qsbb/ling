@@ -89,6 +89,14 @@ async function openLogs(state: {
 }
 
 describe('入站消息状态 /logs Chromium', () => {
+  it('空列表不推断回复情况，保留隐私提示', async () => {
+    const page = await openLogs({ items: [], reads: 0 });
+    await page.getByText('暂无近期处理记录。', { exact: true }).waitFor();
+    expect(await page.locator('[data-testid="inbound-trace-viewport"]').innerText()).toBe('暂无近期处理记录。');
+    expect(await page.getByText('仅显示处理记录，隐藏消息正文。').isVisible()).toBe(true);
+    expect(await page.locator('body').innerText()).not.toMatch(/未记录不代表|旧日志没有诊断/);
+  }, 15000);
+
   it('等待不是失败，按消息 ID 更新为渠道已确认，连发合并仍保留每条消息', async () => {
     const wait = phase('waiting', 'debounce', '正在等待你说完', {
       next_check_at: nextCheck,
@@ -196,7 +204,7 @@ describe('入站消息状态 /logs Chromium', () => {
     await page.getByRole('button', { name: '运行日志', exact: true }).click();
     await row('过期关联消息').locator('summary').click();
     await row('过期关联消息').getByRole('button', { name: '这条消息的处理状态' }).click();
-    await page.getByText('找不到这条消息的处理记录，可能已超出保留范围。这不代表消息未回复。').waitFor();
+    await page.getByText('未找到这条消息的处理记录。').waitFor();
     expect(selectedRequests).toContain(missing);
   });
 

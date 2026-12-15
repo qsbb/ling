@@ -268,15 +268,15 @@ function ProactiveSummarySection({
       </div>
       <p className="life-proactive-card__rule">
         {paused && sharePause?.until ? `已暂停至 ${formatSessionTime(sharePause.until)}。` : ''}
-        暂停仅停止主动分享，原有定时提醒仍按各自规则执行。
+        暂停分享不影响定时提醒。
       </p>
       {pauseError ? <p className="life-controls__error" role="alert">{pauseError}</p> : null}
       {proactiveSummary && !proactiveSummary.gate && proactiveSummary.gate_reasons.length > 0 ? (
-        <p className="life-proactive-card__gate">当前门控：{proactiveSummary.gate_reasons.join('；')}</p>
+        <p className="life-proactive-card__gate">发送限制 · {proactiveSummary.gate_reasons.join('；')}</p>
       ) : null}
       {pendingItems.length > 0 ? (
         <div className="life-proactive-card__block">
-          <h3>待发送候选（{pendingItems.length}）</h3>
+          <h3>待处理（{pendingItems.length}）</h3>
           <ul className="life-proactive-preview">
             {pendingItems.slice(0, 2).map((item) => (
               <li key={item.opportunity_id} className="life-proactive-preview__item" data-outcome="pending">
@@ -374,7 +374,7 @@ export function LifeNowPage({ onBack, liveActivity, practiceOwner = false }: {
       api.lifeTimeline(),
       loadProactiveSummary(),
     ]);
-    if (activityResult.status === 'fulfilled') setActivity(activityResult.value);
+    setActivity(activityResult.status === 'fulfilled' ? activityResult.value : null);
     setTimeline(timelineResult.status === 'fulfilled' ? timelineResult.value : null);
     setTimelineFailed(timelineResult.status === 'rejected');
     const cause = timelineResult.status === 'rejected' ? timelineResult.reason : null;
@@ -449,16 +449,14 @@ export function LifeNowPage({ onBack, liveActivity, practiceOwner = false }: {
           onOpenRecords={() => setShowRecords(true)}
         />
 
-        <details className="life-full-schedule" data-testid="life-full-schedule">
-          <summary>看看完整安排</summary>
-          <div className="life-full-schedule__body">
-            {timeline ? (
+        {timeline ? (
+          <details className="life-full-schedule" data-testid="life-full-schedule">
+            <summary>看看完整安排</summary>
+            <div className="life-full-schedule__body">
               <LifeTimelinePanel title="今天的安排" timeline={timeline} onTimelineChange={setTimeline} />
-            ) : (
-              <p className="page__hint">{timelineFailed ? '暂时读不到时间轴，请重试。' : '正在读取时间轴…'}</p>
-            )}
-          </div>
-        </details>
+            </div>
+          </details>
+        ) : null}
         <LifeCalendarDisclosure />
         <details
           className="life-full-schedule life-records-disclosure"

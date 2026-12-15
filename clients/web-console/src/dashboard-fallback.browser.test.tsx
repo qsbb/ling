@@ -1,22 +1,4 @@
-/**
- * 总览「默认值提示」的**真实浏览器**验证。
- *
- * 为什么另开一个文件：`dashboard-fallback.test.tsx` 是 SSR，只能证明"画了什么"。
- * 这条提示的典型故障恰恰是排版——375px 下那句中文原因很长，如果它撑破卡片，
- * 用户得横向拖动才能读完"这是默认值"，提示就等于没起作用。SSR 全绿看不出来。
- *
- * 做法与 `settings-layout.browser.test.tsx` / `life-timeline.browser.test.tsx`
- * 一致：真的 Vite 开发服务器 + 真 Chromium，`/v1/**` 全部由 `page.route` 模拟
- * （不碰真后端、不写库）；没有浏览器时标 skipped，不静默 passed。
- *
- * 断言的是三件事，两种视口各来一遍：
- * 1. 回退文案**真的出现在页面上**（不是只在 SSR 字符串里）；
- * 2. 文档、卡片、提示条都没有横向溢出；
- * 3. 正常（`used=false`）时页面上**没有**这条提示（不制造噪音）。
- *
- * mock 的字段名取自后端真实响应：`sections.phone.data.fallback`，
- * 形状是 `contracts/v1.py::FallbackNotice`。
- */
+// Vite + Chromium，以旧版后端带有冗长 fallback 的响应验证新视图。
 import { fileURLToPath } from 'node:url';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { chromium, type Browser, type BrowserContext, type Page } from 'playwright';
@@ -100,20 +82,20 @@ const FALLBACK_NOT_USED = {
   reason: null,
 };
 
-const EMPTY_SECTION = { status: 'ok', as_of: NOW, data: {} };
+const EMPTY_SECTION = { status: 'empty', as_of: NOW, data: {} };
 
 function dashboard(
   phone: Record<string, unknown>,
   presence: Record<string, unknown> = {},
   media: Record<string, unknown> | null = null,
-): unknown {
+) {
   return {
     schema_version: 'v1',
     generated_at: NOW,
     timezone: 'Asia/Shanghai',
     timezone_source: 'default',
     sections: {
-      activity: { status: 'ok', as_of: NOW, data: { state: 'running', kind: 'reading', origin: 'simulated' } },
+      activity: { status: 'empty', as_of: NOW },
       affect: { status: 'ok', as_of: NOW, data: { emotion: 'calm', intensity: 0.4 } },
       presence: {
         status: 'ok',
@@ -127,13 +109,15 @@ function dashboard(
           ...presence,
         },
       },
-      proactive: EMPTY_SECTION,
+      proactive: { status: 'empty', as_of: NOW, data: { pending_count: 0, delivery_enabled: true } },
+      today_outline: { status: 'ok', as_of: NOW, data: { state: 'ready', items: [], display_date: '2026-11-08' } },
+      intent_teaser: { status: 'empty', as_of: NOW, data: { horizon_unplanned: true, items: [] } },
       agenda: { status: 'ok', as_of: NOW, data: { plans: [], commitments: [], goals: [] } },
       memories: EMPTY_SECTION,
       timeline: EMPTY_SECTION,
-      relationship: EMPTY_SECTION,
-      connectivity: { status: 'ok', as_of: NOW, data: { channels: [], bound_model_roles: [] } },
-      phone: { status: 'ok', as_of: NOW, data: phone },
+      relationship: { status: 'ok', as_of: NOW, data: { familiarity: 0.4, trust: 0.5 } },
+      connectivity: { status: 'ok', as_of: NOW, data: { channels: [], bound_model_roles: ['dialogue.fast'] } },
+      phone: { status: phone.state ? 'ok' : 'empty', as_of: NOW, data: phone },
       ...(media ? { media: { status: 'ok', as_of: NOW, data: media } } : {}),
     },
   };
@@ -181,172 +165,110 @@ async function openDashboard(
   return page;
 }
 
-interface HintReport {
-  /** 页面上所有回退提示的文字（正常时应当是空数组）。 */
-  texts: string[];
-  /** 提示所在的卡片标题（「手机」/「可用性」）。 */
-  cards: string[];
-  documentOverflow: number;
-  bodyOverflow: number;
-  /** 溢出右边界的前几个元素（失败时要能一眼看出是谁撑破的）。 */
-  overflowing: string[];
-  /** 提示条自己的宽度与被裁切情况。 */
-  hintBoxes: { w: number; scrollW: number; clientW: number }[];
-  /** 提示所在的卡片有没有被裁。 */
-  cardBoxes: { scrollW: number; clientW: number }[];
-}
-
-async function inspect(page: Page): Promise<HintReport> {
-  return page.evaluate(() => {
-    const hints = [...document.querySelectorAll<HTMLElement>('[data-testid="dash-fallback"]')];
-    const overflowing = [...document.querySelectorAll<HTMLElement>('.dash *')]
-      .filter((el) => el.getBoundingClientRect().right > document.documentElement.clientWidth + 1)
-      .slice(0, 5)
-      .map((el) => `${el.tagName.toLowerCase()}.${el.className}`);
+async function checkLayout(page: Page) {
+  const overflows = await page.evaluate(() => {
+    const cards = [...document.querySelectorAll<HTMLElement>('.dash-board > .dash-board__main .dash-card')];
     return {
-      texts: hints.map((el) => el.textContent ?? ''),
-      cards: hints.map((el) => el.closest<HTMLElement>('.dash-card')?.dataset.testid ?? ''),
-      documentOverflow:
-        document.documentElement.scrollWidth - document.documentElement.clientWidth,
-      bodyOverflow: document.body.scrollWidth - document.body.clientWidth,
-      overflowing,
-      hintBoxes: hints.map((el) => ({
-        w: Math.round(el.getBoundingClientRect().width),
-        scrollW: el.scrollWidth,
-        clientW: el.clientWidth,
-      })),
-      cardBoxes: [...document.querySelectorAll<HTMLElement>('[data-testid="dash-手机"]')].map((el) => ({
-        scrollW: el.scrollWidth,
-        clientW: el.clientWidth,
-      })),
+      document: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      body: document.body.scrollWidth - document.body.clientWidth,
+      cards: cards.filter((el) => el.clientWidth === 0 || el.scrollWidth > el.clientWidth + 1)
+        .map((el) => el.dataset.testid),
     };
   });
+  expect(overflows.document).toBeLessThanOrEqual(1);
+  expect(overflows.body).toBeLessThanOrEqual(1);
+  expect(overflows.cards).toEqual([]);
 }
 
-/* ------------------------------------------------------------ 测试 */
+for (const width of [1440, 375]) {
+  const viewport = { width, height: width === 375 ? 667 : 900 };
 
-const VIEWPORTS = [
-  { label: '1440', width: 1440, height: 900 },
-  { label: '375', width: 375, height: 667 },
-] as const;
-
-for (const viewport of VIEWPORTS) {
-  describe(`总览回退提示 @ ${viewport.label}`, () => {
-    it('日程不可用时页面上真的出现"默认值"说明，且不横向溢出', async (ctx) => {
-      if (skip(ctx)) return;
-      const page = await openDashboard(
-        { width: viewport.width, height: viewport.height },
-        dashboard({
-          state: 'idle',
-          last_looked_at: '2026-11-08T02:10:00Z',
-          next_look_at: '2026-11-08T02:50:00Z',
-          next_look_interval_minutes: 20,
-          fallback: FALLBACK_USED,
-        }),
-      );
-
-      // 1) 文案真的出现在页面上（不只是 SSR 字符串里有）
-      const hint = page.locator('[data-testid="dash-手机"] [data-testid="dash-fallback"]');
-      expect(await hint.count()).toBe(1);
-      const text = (await hint.textContent()) ?? '';
-      expect(text).toContain('默认值');
-      expect(text).toContain('今天还没有日程');
-      expect(text).toContain('不是她此刻的真实状态');
-      // 真的可见（不是 0 宽 / display:none 那种"在 DOM 里但看不见"）
-      expect(await hint.isVisible()).toBe(true);
-
-      // 2) 不横向溢出
-      const report = await inspect(page);
-      console.info(
-        `[dashboard-fallback.browser] ${viewport.label}: doc+${report.documentOverflow}, body+${report.bodyOverflow}, ` +
-          `hints=${JSON.stringify(report.hintBoxes)}, cards=${JSON.stringify(report.cardBoxes)}`,
-      );
-      expect(report.documentOverflow).toBeLessThanOrEqual(1);
-      expect(report.bodyOverflow).toBeLessThanOrEqual(1);
-      expect(report.overflowing, `溢出元素：${report.overflowing.join(', ')}`).toEqual([]);
-      for (const box of report.hintBoxes) {
-        // 提示条自己有宽度、没被裁（换行生效），否则"读不完"等于没提示
-        expect(box.w).toBeGreaterThan(0);
-        expect(box.scrollW).toBeLessThanOrEqual(box.clientW + 1);
-      }
-      for (const box of report.cardBoxes) {
-        expect(box.scrollW).toBeLessThanOrEqual(box.clientW + 1);
-      }
-      await page.close();
-    }, TIMEOUT);
-
-    it('正常（日程算出来的）时不出现任何提示，口径与上面一致', async (ctx) => {
-      if (skip(ctx)) return;
-      const page = await openDashboard(
-        { width: viewport.width, height: viewport.height },
-        dashboard({
-          state: 'idle',
-          last_looked_at: '2026-11-08T02:10:00Z',
-          next_look_at: '2026-11-08T02:50:00Z',
-          next_look_interval_minutes: 15,
-          fallback: FALLBACK_NOT_USED,
-        }),
-      );
-      expect(await page.locator('[data-testid="dash-fallback"]').count()).toBe(0);
-      expect(await page.getByText('不是她此刻的真实状态').count()).toBe(0);
-      // 内容照常
-      expect(await page.locator('[data-testid="dash-手机"]').innerText()).toContain('下次大约');
-      const report = await inspect(page);
-      expect(report.documentOverflow).toBeLessThanOrEqual(1);
-      expect(report.bodyOverflow).toBeLessThanOrEqual(1);
-      await page.close();
-    }, TIMEOUT);
-  });
-}
-
-describe('总览回退提示：场景回退（可用性卡片）@ 375', () => {
-  it('场景不明时把默认值说出来，可用性那句话不被误标，且不横向溢出', async (ctx) => {
+  it(`${width}：日程已生成但没有当前时段，手机和场景保持各自的空态`, async (ctx) => {
     if (skip(ctx)) return;
-    const page = await openDashboard(
-      { width: 375, height: 667 },
-      dashboard(
-        {
-          state: 'idle',
-          last_looked_at: '2026-11-08T02:10:00Z',
-          next_look_at: '2026-11-08T02:50:00Z',
-          next_look_interval_minutes: 20,
-          fallback: FALLBACK_NOT_USED,
-        },
-        {
-          describe: '状态正常，可以随时说话',
-          fallback: {
-            upstream: 'scene',
-            used: true,
-            state: 'empty',
-            source: 'domain_default',
-            reason: '场景不明（没有有效场景 / 已过期），按未知处理，不冒充她在做什么',
-          },
-        },
-      ),
-    );
-
-    const presence = page.locator('[data-testid="dash-可用性"]');
-    expect(await presence.locator('[data-testid="dash-fallback"]').count()).toBe(1);
-    const text = await presence.innerText();
-    expect(text).toContain('场景不明');
-    expect(text).toContain('不是她此刻的真实状态');
-    // 可用性自己的那句话来自精力/社交负担，不该被标成默认值
-    expect(text).toContain('状态正常，可以随时说话');
-    expect(text).not.toContain('是按默认情况说的');
-
-    const report = await inspect(page);
-    console.info(
-      `[dashboard-fallback.browser] 375 场景回退: doc+${report.documentOverflow}, hints=${JSON.stringify(report.hintBoxes)}`,
-    );
-    expect(report.documentOverflow).toBeLessThanOrEqual(1);
-    expect(report.bodyOverflow).toBeLessThanOrEqual(1);
-    expect(report.overflowing, `溢出元素：${report.overflowing.join(', ')}`).toEqual([]);
-    // 手机那块正常，所以只该有一条提示（不是每块都挂标签）
-    expect(report.texts.length).toBe(1);
-    expect(report.cards).toEqual(['dash-可用性']);
-    await page.close();
+    const page = await openDashboard(viewport, dashboard({
+      next_look_interval_minutes: 10,
+      fallback: { ...FALLBACK_USED, state: 'ready', reason: 'schedule 状态是 ready，先按默认每 10 分钟看一次手机' },
+    }, {
+      availability: 'available', energy: 75, social_load: 0,
+      describe_note: '状态正常，可以随时说话',
+      scene: { state: 'unknown', expired: true, note: '上一次的场景已经过期' },
+      fallback: { upstream: 'scene', used: true, reason: '场景不明，按未知处理' },
+    }));
+    const main = page.locator('.dash-board > .dash-board__main');
+    expect(await main.getByText('暂无查看记录').isVisible()).toBe(true);
+    expect(await main.getByText('暂无当前活动记录').isVisible()).toBe(true);
+    expect(await main.getByText('可以聊').isVisible()).toBe(true);
+    expect(await main.getByText('精力 75 · 社交负担 0').isVisible()).toBe(true);
+    expect(await main.getByText(/日程已生成，接下来暂无安排/).isVisible()).toBe(true);
+    expect(await main.innerText()).not.toMatch(/过期|默认|ready|schedule|真实状态|没有登记的日程|未生成大纲|随时说话|更新于/);
+    await checkLayout(page);
+    const schedule = await main.getByText(/日程已生成/).boundingBox();
+    expect(schedule).toBeTruthy();
+    expect(schedule!.y + schedule!.height).toBeLessThan(viewport.height);
+    if (process.env.SHOTS_DIR) {
+      await page.locator('.dash').screenshot({ path: `${process.env.SHOTS_DIR}/dashboard-empty-${width}.png` });
+    }
+    await main.getByRole('button', { name: '查看世界' }).click();
+    await page.waitForURL('**/world');
   }, TIMEOUT);
-});
+
+  it(`${width}：当前活动、时间表、意向和已经发生的事各自标明来源与时间`, async (ctx) => {
+    if (skip(ctx)) return;
+    const base = dashboard({
+      state: 'idle', last_looked_at: '2026-11-08T02:10:00Z', next_look_at: '2026-11-08T02:50:00Z',
+    }, { availability: 'available', energy: 82, social_load: 12 });
+    const section = (data: Record<string, unknown>) => ({ status: 'ok', as_of: NOW, data });
+    const page = await openDashboard(viewport, {
+      ...base,
+      sections: {
+        ...base.sections,
+        activity: section({ state: 'running', kind: 'reading', origin: 'simulated', place_id: 'home' }),
+        today_outline: section({
+          display_date: '2026-11-08', display_timezone: base.timezone, state: 'ready',
+          items: [
+            { relation: 'now', title: '读完借来的小说', start_at: '2026-11-08T02:00:00Z', end_at: '2026-11-08T03:00:00Z' },
+            { relation: 'next', title: '去公园散步', start_at: '2026-11-08T03:10:00Z', end_at: '2026-11-08T03:50:00Z' },
+            { relation: 'anchor', title: '一起看电影', start_at: '2026-11-08T11:00:00Z', end_at: '2026-11-08T13:00:00Z' },
+          ],
+        }),
+        intent_teaser: section({ items: [{
+          intention_id: 'next-week', title: '去看摄影展', target_start_day: '2026-11-10',
+          target_end_day: '2026-11-10', state: 'planned', source_kind: 'user',
+        }] }),
+        timeline: section({ items: [{
+          experience_id: 'morning', summary: '在阳台给薄荷浇了水', origin: 'simulated', occurred_at: '2026-11-08T01:15:00Z',
+        }] }),
+      },
+    });
+    const outline = page.getByTestId('dash-今天的安排');
+    expect(await page.getByTestId('dash-此刻').innerText()).toMatch(/正在读书[\s\S]*模拟日常/);
+    expect(await outline.locator('[data-relation=now]').innerText()).toContain('10:00–11:00');
+    expect(await outline.locator('[data-relation=next]').innerText()).toContain('去公园散步');
+    expect(await outline.locator('[data-relation=anchor]').innerText()).toContain('已约定');
+    expect(await page.getByTestId('dash-未来意向').innerText()).toContain('你提的');
+    expect(await page.getByTestId('dash-近期生活').innerText()).toContain('薄荷');
+    expect(await outline.innerText()).not.toMatch(/薄荷|暂无安排|暂无其他安排/);
+    await checkLayout(page);
+    if (process.env.SHOTS_DIR) {
+      await page.locator('.dash').screenshot({ path: `${process.env.SHOTS_DIR}/dashboard-active-${width}.png` });
+    }
+  }, TIMEOUT);
+
+  it(`${width}：有上次查看和下次考虑时间，显示有效的模拟场景`, async (ctx) => {
+    if (skip(ctx)) return;
+    const page = await openDashboard(viewport, dashboard({
+      state: 'idle', last_looked_at: '2026-11-08T02:10:00Z', next_look_at: '2026-11-08T02:50:00Z',
+      next_look_interval_minutes: 15, fallback: FALLBACK_NOT_USED,
+    }, { scene: { state: 'chat', expired: false, origin: 'simulated' } }));
+    const main = page.locator('.dash-board > .dash-board__main');
+    expect(await main.getByText('正在聊天').isVisible()).toBe(true);
+    expect(await main.getByText('模拟日常').isVisible()).toBe(true);
+    expect(await main.getByText(/上次查看 .*:10/).isVisible()).toBe(true);
+    expect(await main.getByText(/下次考虑查看 .*:50/).isVisible()).toBe(true);
+    expect(await main.innerText()).not.toMatch(/默认|暂无查看记录|暂无当前活动记录/);
+    await checkLayout(page);
+  }, TIMEOUT);
+}
 
 /**
  * 「正在忙什么」在真浏览器里：1440 与 375 都要真的出现在页面上，
@@ -356,11 +278,8 @@ describe('总览回退提示：场景回退（可用性卡片）@ 375', () => {
  * 「她正在看视频」这类短句在 375 下换行后如果卡片没有弹性约束，最容易撑破。
  */
 describe('正在忙什么：真浏览器渲染', () => {
-  it('1440：自己的会话 → 说出在看什么，且无横向溢出', async () => {
-    if (!browser || launchError) {
-      console.warn(`[dashboard-media.browser] 跳过：${launchError}`);
-      return;
-    }
+  it('1440：自己的会话 → 说出在看什么，且无横向溢出', async (ctx) => {
+    if (skip(ctx)) return;
     const page = await openDashboard(
       { width: 1440, height: 900 },
       dashboard({ state: 'idle' }, {}, {
@@ -382,11 +301,8 @@ describe('正在忙什么：真浏览器渲染', () => {
     await page.close();
   }, 60_000);
 
-  it('375：别人的会话只说"正忙着"，且无横向溢出', async () => {
-    if (!browser || launchError) {
-      console.warn(`[dashboard-media.browser] 跳过：${launchError}`);
-      return;
-    }
+  it('375：别人的会话只说"正忙着"，且无横向溢出', async (ctx) => {
+    if (skip(ctx)) return;
     const page = await openDashboard(
       { width: 375, height: 812 },
       dashboard({ state: 'idle' }, {}, {

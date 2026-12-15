@@ -137,10 +137,13 @@ function dashboardFixture(today: DashboardSection, intent: DashboardSection): Da
 function renderCards(
   today: DashboardSection,
   intent: DashboardSection,
+  agenda?: DashboardSection,
 ): string {
+  const data = dashboardFixture(today, intent);
+  if (agenda) data.sections.agenda = agenda;
   return renderToStaticMarkup(
     h(DashboardBody, {
-      data: dashboardFixture(today, intent),
+      data,
       onOpenNow: () => undefined,
       onOpenChat: () => undefined,
       onOpenSettings: () => undefined,
@@ -164,10 +167,10 @@ function card(html: string, title: string): string {
 
 describe('today_outline：relation 文案', () => {
   it('now / next / anchor 三种关系分别有中文，且不合并', () => {
-    expect(RELATION_LABEL.now).toBe('此刻可能在做');
+    expect(RELATION_LABEL.now).toBe('当前计划');
     expect(RELATION_LABEL.next).toBe('接下来');
     expect(RELATION_LABEL.anchor).toBe('已约定');
-    expect(relationLabel('now')).toBe('此刻可能在做');
+    expect(relationLabel('now')).toBe('当前计划');
     expect(relationLabel('next')).toBe('接下来');
     expect(relationLabel('anchor')).toBe('已约定');
     // 未知值原样显示，不静默吞成"未知"。
@@ -175,11 +178,11 @@ describe('today_outline：relation 文案', () => {
   });
 
   it('每条摘要按自己的 relation 渲染标签，并带 data-relation', () => {
-    const html = card(renderCards(section('ok', TODAY), section('ok', INTENT)), '今天的节奏');
+    const html = card(renderCards(section('ok', TODAY), section('ok', INTENT)), '今天的安排');
     expect(html).toContain('data-relation="now"');
     expect(html).toContain('data-relation="next"');
     expect(html).toContain('data-relation="anchor"');
-    expect(html).toContain('此刻可能在做');
+    expect(html).toContain('当前计划');
     expect(html).toContain('接下来');
     expect(html).toContain('已约定');
     expect(html).toContain('整理邮件');
@@ -187,37 +190,72 @@ describe('today_outline：relation 文案', () => {
   });
 
   it('时间按区块自带的 display_timezone 显示（不是浏览器时区）', () => {
-    const html = card(renderCards(section('ok', TODAY), section('ok', INTENT)), '今天的节奏');
+    const html = card(renderCards(section('ok', TODAY), section('ok', INTENT)), '今天的安排');
     // 00:00Z -> 上海 08:00；02:00Z -> 10:00。
     expect(html).toContain('08:00–09:00');
     expect(html).toContain('10:00–11:00');
   });
 
   it('两侧日期不同时给出解释，两个日期都显示', () => {
-    const html = card(renderCards(section('ok', TODAY), section('ok', INTENT)), '今天的节奏');
+    const html = card(renderCards(section('ok', TODAY), section('ok', INTENT)), '今天的安排');
     expect(html).toContain('你的今天 2026-11-08');
     expect(html).toContain('她的计划日 2026-11-07');
-    expect(html).toContain('两边日期不同');
+    expect(html).toContain(TODAY.display_timezone);
+    expect(html).toContain(TODAY.actor_timezone);
   });
 
-  it('可用的空态说明"这一天还没有安排"，不是"读不到"', () => {
+  it('可用的空态只显示一次"暂无日程"，不是"读不到"', () => {
     const emptyToday: TodayOutlineOut = {
       ...TODAY,
       state: 'empty',
       items: [],
       note: '这一天还没有安排',
     };
-    const html = card(renderCards(section('empty', emptyToday), section('ok', INTENT)), '今天的节奏');
-    expect(html).toContain('这一天还没有安排');
+    const html = card(renderCards(section('empty', emptyToday), section('ok', INTENT)), '今天的安排');
+    expect(html.match(/暂无日程/g)).toHaveLength(1);
+    expect(html).not.toContain('这一天还没有安排');
     expect(html).not.toContain('暂时读不到这块数据');
+  });
+
+  it('没有日程时仍能看到单独登记的约定，起止时间按总览时区显示', () => {
+    const pending = section('ok', { ...TODAY, state: 'pending', display_timezone: 'UTC', items: [] });
+    const html = renderCards(pending, section('ok', INTENT), section('ok', {
+      appointments: [{
+        plan_id: 'manual', title: '取书', start_at: '2026-11-08T00:20:00Z', end_at: '2026-11-08T01:05:00Z',
+      }],
+    }));
+    const agenda = card(html, '单独登记');
+    expect(agenda).toContain('08:20–09:05');
+    expect(agenda).toContain('>已约定<');
+    expect(agenda).toContain('取书');
+    expect(card(html, '今天的安排')).toContain('等待生成');
+    expect(card(html, '今天的安排')).not.toMatch(/已生成|取书/);
+    expect(renderCards(pending, section('ok', INTENT))).not.toContain('单独登记');
+  });
+
+  it('已生成且摘要为空与等待、失败、按作息规则安排分别显示', () => {
+    const body = (state: TodayOutlineOut['state']) => card(renderCards(
+      section('ok', { ...TODAY, state, items: [], note: '旧说明' }), section('ok', INTENT),
+    ), '今天的安排');
+    expect(body('ready')).toContain('日程已生成，接下来暂无安排');
+    expect(body('pending')).toContain('等待生成');
+    expect(body('failed')).toContain('生成失败');
+    expect(body('degraded')).toContain('按作息规则安排');
+    expect(body('ready')).not.toMatch(/旧说明|暂无日程/);
+    const later = card(renderCards(section('ok', {
+      ...TODAY, items: TODAY.items.slice(1),
+    }), section('ok', INTENT)), '今天的安排');
+    expect(later).toContain('当前时段暂无安排');
+    expect(later).toContain('出门散步');
+    expect(later).not.toContain('接下来暂无安排');
   });
 });
 
 describe('intent_teaser：未来意向', () => {
-  it('列出 1–2 条，并写明「未来日还未生成大纲」', () => {
+  it('展示意向与来源，不根据兼容字段断言未来日期尚未生成', () => {
     const html = card(renderCards(section('ok', TODAY), section('ok', INTENT)), '未来意向');
-    expect(html).toContain('未来日还未生成大纲');
-    expect(html).toContain('这些只是意向');
+    expect(html).not.toMatch(/未生成大纲|未安排/);
+    expect(html).toContain('你提的');
     expect(html).toContain('想去看海');
     expect(html).toContain('整理旧照片');
     expect(html).toContain('2026-11-10 → 2026-11-12');
@@ -225,31 +263,31 @@ describe('intent_teaser：未来意向', () => {
 
   it('confirmed 只表示确认了目标/日期，不说「已约好」', () => {
     expect(intentTeaserStateLabel('proposed')).toBe('候选');
-    expect(intentTeaserStateLabel('planned')).toBe('想/考虑');
+    expect(intentTeaserStateLabel('planned')).toBe('考虑中');
     expect(intentTeaserStateLabel('confirmed')).toBe(
-      '已确认想在这个日期段做（时段仍待定）',
+      '日期已选，时段待定',
     );
     const html = card(renderCards(section('ok', TODAY), section('ok', INTENT)), '未来意向');
     expect(html).not.toContain('已约好');
     expect(intentTeaserSourceLabel('recurrence')).toBe('按周期');
   });
 
-  it('空态说"还没有有来源的意向"，同时仍带 horizon 说明', () => {
+  it('空态只显示一次，忽略旧版额外说明', () => {
     const emptyIntent: IntentTeaserOut = {
       ...INTENT,
       items: [],
       note: '未来 7 天还没有有来源的意向',
     };
     const html = card(renderCards(section('ok', TODAY), section('empty', emptyIntent)), '未来意向');
-    expect(html).toContain('未来 7 天还没有有来源的意向');
-    expect(html).toContain('未来日还未生成大纲');
+    expect(html.match(/未来 7 天暂无新打算/g)).toHaveLength(1);
+    expect(html).not.toMatch(/未生成大纲|未安排|有来源的意向/);
   });
 });
 
 describe('两块各自的 status（一块坏不影响整页）', () => {
   it('today_outline 坏 → 只有它显示"读不到"，未来意向照常显示', () => {
     const html = renderCards(section('unavailable', null), section('ok', INTENT));
-    const today = card(html, '今天的节奏');
+    const today = card(html, '今天的安排');
     const intent = card(html, '未来意向');
     expect(today).toContain('暂时读不到这块数据');
     expect(intent).not.toContain('暂时读不到这块数据');
@@ -258,9 +296,9 @@ describe('两块各自的 status（一块坏不影响整页）', () => {
     expect(today).not.toContain('更新于');
   });
 
-  it('intent_teaser 坏 → 只有它显示"读不到"，今天的节奏照常显示', () => {
+  it('intent_teaser 坏 → 只有它显示"读不到"，今天的安排照常显示', () => {
     const html = renderCards(section('ok', TODAY), section('unavailable', null));
-    const today = card(html, '今天的节奏');
+    const today = card(html, '今天的安排');
     const intent = card(html, '未来意向');
     expect(intent).toContain('暂时读不到这块数据');
     expect(today).not.toContain('暂时读不到这块数据');
@@ -276,24 +314,24 @@ describe('两块各自的 status（一块坏不影响整页）', () => {
     const emptyIntent: IntentTeaserOut = { ...INTENT, items: [], note: null };
     const html = renderCards(section('ok', TODAY), section('empty', emptyIntent));
     expect(html).not.toContain('暂时读不到这块数据');
-    expect(html).toContain('未来 7 天还没有有来源的意向');
+    expect(html.match(/未来 7 天暂无新打算/g)).toHaveLength(1);
   });
 });
 
 describe('查看世界入口', () => {
   it('首屏操作区提供唯一的「查看世界」按钮', () => {
     const html = renderCards(section('ok', TODAY), section('ok', INTENT));
-    const actions = html.match(/<div class="dash-board__actions">(.*?)<\/div>/)?.[1];
+    const actions = html.slice(html.indexOf('aria-label="接下来"'), html.indexOf('data-testid="dash-今天的安排"'));
     expect(actions).toMatch(/<button[^>]*>查看世界<\/button>/);
     expect(html.match(/>查看世界<\/button>/g)).toHaveLength(1);
   });
 
   it('状态文案六值各有中文', () => {
     expect(outlineStateLabel('ready')).toBe('已生成');
-    expect(outlineStateLabel('degraded')).toBe('规则兜底');
+    expect(outlineStateLabel('degraded')).toBe('按作息规则安排');
     expect(outlineStateLabel('failed')).toBe('生成失败');
-    expect(outlineStateLabel('pending')).toBe('还没生成');
-    expect(outlineStateLabel('empty')).toBe('这一天还没有安排');
-    expect(outlineStateLabel('unavailable')).toBe('读不到');
+    expect(outlineStateLabel('pending')).toBe('等待生成');
+    expect(outlineStateLabel('empty')).toBe('暂无日程');
+    expect(outlineStateLabel('unavailable')).toBe('暂时无法读取日程');
   });
 });

@@ -99,13 +99,6 @@
   font-size: 14px;
 }
 
-.tl-state__hint {
-  color: var(--ink-soft);
-  font-size: 12px;
-  flex: 1 1 220px;
-  min-width: 0;
-}
-
 /* 原因码是**机器码**，用等宽字体 + 中性色：它不是故障文案，不当成错误读。 */
 .tl-state__code {
   flex: none;
@@ -230,7 +223,6 @@
   letter-spacing: 0.04em;
 }
 
-.tl-plans__empty,
 .tl-facts__empty,
 .tl-intents__empty,
 .tl-dream__none {
@@ -509,17 +501,6 @@
   border-radius: var(--radius-md);
 }
 
-.tl-intents__horizon {
-  margin: 0 0 8px;
-  padding: 7px 10px;
-  border-left: 3px solid var(--line-strong);
-  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
-  background: var(--paper-sunken);
-  color: var(--ink-soft);
-  font-size: 12px;
-  overflow-wrap: anywhere;
-}
-
 .tl-intents__list {
   display: flex;
   flex-direction: column;
@@ -599,13 +580,6 @@
   margin: 0 0 4px;
   color: var(--ink-soft);
   font-size: 12px;
-}
-
-.tl-dream__meta {
-  margin: 0;
-  color: var(--ink-faint);
-  font-size: 11px;
-  overflow-wrap: anywhere;
 }
 
 /* ---------------------------------------------------------------- 外壳/触控 */
@@ -720,12 +694,7 @@
   }
 }
 
-/*
- * 读不到（`state=unavailable`）时的那一条。
- * 刻意**不**长得像空态：左边警示条 + 明确写着"这不代表今天没有安排"。
- * 空态（`empty`）用的是 `.tl-plans__empty` 的灰字，两者不会混。
- */
-.tl-unavailable {
+.tl-state[data-state="unavailable"] {
   margin: 0;
   padding: 10px 12px;
   border: 1px solid var(--line-strong);
@@ -778,12 +747,6 @@
 
 .tl-diagnostics__body .tl-state__code {
   align-self: flex-start;
-}
-
-.tl-plans__hint {
-  color: var(--ink-faint);
-  font-size: 12px;
-  margin: -4px 0 14px;
 }
 
 .tl-body--no-facts {
@@ -911,14 +874,6 @@
 }
 
 .tl-checks__hint { color: var(--ink-faint); font-size: 11.5px; overflow-wrap: anywhere; }
-
-.tl-checks__hidden {
-  margin: 0;
-  padding: 0 14px 10px;
-  color: var(--warn);
-  font-size: 11.5px;
-  overflow-wrap: anywhere;
-}
 
 .tl-checks__list {
   list-style: none;

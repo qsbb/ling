@@ -698,7 +698,9 @@ it('分享状态读取失败时保留投递历史，并区分暂停和可用状�
       await expect.poll(() => page.locator('[data-testid="life-presence"]').innerText()).toContain('正在读书');
       await expect.poll(() => page.locator('[data-testid="life-presence"]').innerText()).toContain('窗边有点风。');
       await expect.poll(() => page.getByRole('alert').innerText()).toContain('timeline offline');
-      await page.getByText('暂时读不到今天的安排。', { exact: true }).waitFor();
+      expect(await page.getByRole('alert').getByRole('button', { name: '重试' }).isVisible()).toBe(true);
+      expect(await page.locator('[data-testid="life-full-schedule"]').count()).toBe(0);
+      expect(await page.locator('[data-testid="life-presence"]').innerText()).toContain('模拟日常');
     },
     TIMEOUT,
   );
@@ -744,12 +746,16 @@ describe('真实浏览器：生活时间轴与总览两块', () => {
       expect(await diagnostics.getAttribute('open')).toBeNull();
       expect(await life.locator('[data-testid="tl-generated-at"]').isVisible()).toBe(false);
       expect(await life.locator('[data-testid="tl-state"]').isVisible()).toBe(true);
-      expect(await life.locator('[data-testid="tl-last-model"]').innerText()).toContain('2026-11-07 21:45');
+      expect(await life.locator('[data-testid="tl-last-model"]').isVisible()).toBe(false);
       expect(await life.locator('[data-testid="tl-unplanned"]').innerText()).toContain('11-08 06:00');
       await diagnostics.locator('summary').click();
       expect(await life.locator('[data-testid="tl-generated-at"]').isVisible()).toBe(true);
+      const lastModel = life.locator('[data-testid="tl-last-model"]');
+      expect(await lastModel.isVisible()).toBe(true);
+      expect(await lastModel.innerText()).toContain('所有日期');
+      expect(await lastModel.innerText()).toContain('2026-11-07 21:45');
       await diagnostics.locator('summary').click();
-      await life.screenshot({ path: '/tmp/ling-life-redesign-desktop.png', fullPage: true });
+      await life.screenshot({ path: `${process.env.SHOTS_DIR ?? '/tmp'}/ling-life-redesign-desktop.png`, fullPage: true });
 
       // 折叠按钮真的在（不是只有文字）且默认展开
       const toggle = life.locator('[data-testid="tl-toggle-seg-block"]');
@@ -759,7 +765,7 @@ describe('真实浏览器：生活时间轴与总览两块', () => {
       await toggle.click();
       expect(await life.locator('[data-testid="tl-seg-seg-minute"]').count()).toBe(1);
 
-      const dash = await openRoute('/dashboard', { width: 1440, height: 900 }, 'dash-今天的节奏');
+      const dash = await openRoute('/dashboard', { width: 1440, height: 900 }, 'dash-今天的安排');
       await dash.locator('[data-testid="dash-outline-list"]').waitFor();
       await assertNoHorizontalOverflow(dash, 'dashboard 1440', ['page', 'overview']);
       expect(await dash.getByText('查看世界').count()).toBeGreaterThan(0);
@@ -777,18 +783,18 @@ describe('真实浏览器：生活时间轴与总览两块', () => {
       const widths = await assertNoHorizontalOverflow(life, 'life 375', ['page', 'timeline']);
       await life.locator('[data-testid="tl-diagnostics"] summary').click();
       await assertNoHorizontalOverflow(life, 'life 375 expanded details', ['page', 'timeline']);
-      await life.screenshot({ path: '/tmp/ling-life-redesign-mobile.png', fullPage: true });
+      await life.screenshot({ path: `${process.env.SHOTS_DIR ?? '/tmp'}/ling-life-redesign-mobile.png`, fullPage: true });
 
       // 375 下时间列折进段内，标题允许换行：段本身没有被裁掉。
       expect(await life.locator('[data-testid="tl-seg-seg-block"]').count()).toBe(1);
       expect((widths.timeline?.client ?? 0)).toBeLessThanOrEqual(375);
 
-      const dash = await openRoute('/dashboard', { width: 375, height: 667 }, 'dash-今天的节奏');
+      const dash = await openRoute('/dashboard', { width: 375, height: 667 }, 'dash-今天的安排');
       await dash.locator('[data-testid="dash-outline-list"]').waitFor();
       const dashWidths = await assertNoHorizontalOverflow(dash, 'dashboard 375', ['page', 'overview']);
       expect(dashWidths.overview?.client ?? 0).toBeLessThanOrEqual(375);
       // relation 标签没有被省略成"此…"：innerText 完整可读。
-      expect(await dash.getByText('此刻可能在做').count()).toBeGreaterThan(0);
+      expect(await dash.getByText('当前计划').count()).toBeGreaterThan(0);
     },
     TIMEOUT,
   );

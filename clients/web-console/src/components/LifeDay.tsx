@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { factOriginLabel, isSummarySegment, segmentEmptyText } from '../life/timelineModel';
 import type { ActivityResponse, LifeTimelineOut, LifeTimelineSegment } from '../types';
 import {
   activityName,
@@ -28,7 +29,7 @@ export function activityKind(kind: string): string {
 export function futureSegments(timeline: LifeTimelineOut, now = new Date()): LifeTimelineSegment[] {
   const time = now.getTime();
   return timeline.segments
-    .filter((segment) => segment.is_leaf && segment.status === 'current')
+    .filter(isSummarySegment)
     .filter((segment) => new Date(segment.display_end_at).getTime() > time)
     .sort((a, b) => a.display_start_at.localeCompare(b.display_start_at));
 }
@@ -142,8 +143,11 @@ export function LifeDay({ timeline, timelineFailed = false, fallbackCurrent, now
    */
   const fallbackScene = !timeline && fallbackCurrent?.state === 'running' ? fallbackCurrent : null;
   const headlineKind = scene ? scene.kind : fallbackScene ? fallbackScene.kind : null;
+  const headlineName = activityName(headlineKind);
   const headlineStart = scene ? scene.started_at : fallbackScene ? fallbackScene.started_at : null;
   const headlineUntil = scene ? scene.scene_valid_until : null;
+  const origin = scene?.origin ?? fallbackScene?.origin;
+  const planned = timeline ? summarySegments(timeline) : [];
   const next = timeline ? nextPlannedSegment(timeline.segments, at) : null;
   // 只数不列：内容由完整安排里那一处承担（见下面的渲染注释）。
   const recentCount = merged ? merged.records.filter((record) => !isLiveNow(record.fact, at)).length : 0;
@@ -160,8 +164,11 @@ export function LifeDay({ timeline, timelineFailed = false, fallbackCurrent, now
           <div className="life-hero__eyebrow"><span className="life-hero__dot" />此刻的她</div>
           {headlineKind ? (
             <>
-              <h2 data-testid="life-now-headline">正在{activityName(headlineKind)}</h2>
+              <h2 data-testid="life-now-headline">
+                {headlineName === '活动记录' ? '有活动进行中' : `正在${headlineName}`}
+              </h2>
               <div className="life-hero__meta" data-testid="life-now-basis">
+                {origin ? <span>{factOriginLabel(origin)}</span> : null}
                 {headlineStart ? (
                   <span>
                     {formatInZone(headlineStart, timeline?.display_timezone ?? browserTimeZone())} 起
@@ -176,12 +183,11 @@ export function LifeDay({ timeline, timelineFailed = false, fallbackCurrent, now
               ) : null}
             </>
           ) : (
-            <>
-              <h2 data-testid="life-now-headline">暂无当前活动记录</h2>
-              <div className="life-hero__meta" data-testid="life-now-basis">
-                <span>情景已经过期，或者这一刻还没有提交过记录</span>
-              </div>
-            </>
+            <h2 data-testid="life-now-headline">
+              {timelineFailed || timeline?.state === 'unavailable'
+                ? '暂时无法确认当前活动'
+                : timeline ? '暂无当前活动记录' : '正在读取当前活动…'}
+            </h2>
           )}
         </div>
         <LifeIllustration active={Boolean(headlineKind)} />
@@ -197,54 +203,47 @@ export function LifeDay({ timeline, timelineFailed = false, fallbackCurrent, now
         </section>
       ) : null}
 
-      <section className="life-today" aria-labelledby="life-today-title">
-        <div className="life-section-heading">
-          <h2 id="life-today-title">今天</h2>
-          {timeline ? <time>{dayLabel(timeline.display_date)}</time> : null}
-        </div>
-        {timelineFailed || timeline?.state === 'unavailable' ? (
-          <p className="life-day-empty">暂时读不到今天的安排。</p>
-        ) : timeline && timeline.segments.length === 0 ? (
-          <p className="life-day-empty" data-testid="life-day-empty">
-            {timeline.state === 'empty' ? '今天还没有排日程。' : '今天的安排还没有展开。'}
-          </p>
-        ) : timeline ? (
-          /*
-           * 「今天」这一块必须真的给出今天的安排：首屏只有"此刻 + 接下来"时，
-           * 剩下的一天在页面上是空的——读者会以为没有安排。这里列**叶段**，
-           * 父段只作分组（它没有独立的时刻表意义）。
-           */
-          <ol className="life-day-list" data-testid="life-plan-list">
-            {leafSegments(timeline).map((segment) => {
-              const phase = dayPhase(segment, at);
-              return (
-                <li key={segment.segment_id} data-phase={phase} data-testid={`life-plan-${segment.segment_id}`}>
-                  <time>{formatInZone(segment.display_start_at, timeline.display_timezone)}</time>
-                  <span className="life-day-list__line"><i /></span>
-                  <div>
-                    <strong>{segment.title}</strong>
-                    <span>{formatInZone(segment.display_end_at, timeline.display_timezone)} 前</span>
-                  </div>
-                </li>
-              );
-            })}
-          </ol>
-        ) : null}
-        {/*
-          这里**不再列一遍活动**。首屏曾经单独渲染「今天留下的片段」，与时间线
-          段内那一份、右列那一份各说一次，同一条活动在页面上出现三回。
-          现在首屏只给出"今天留下了几条"这个计数，内容留给完整安排里的那唯一一处。
-        */}
-        {recentCount > 0 && timeline ? (
-          <p className="life-happened-count" data-testid="life-happened">
-            今天已经留下 {recentCount} 条活动记录，按时间排在下面的完整安排里。
-          </p>
-        ) : null}
-      </section>
+      {!timelineFailed && timeline ? (
+        <section className="life-today" aria-labelledby="life-today-title">
+          <div className="life-section-heading">
+            <h2 id="life-today-title">今天</h2>
+            <time>{dayLabel(timeline.display_date)}</time>
+          </div>
+          {planned.length === 0 ? (
+            <p className="life-day-empty" data-testid="life-day-empty">{segmentEmptyText(timeline)}</p>
+          ) : (
+            <ol className="life-day-list" data-testid="life-plan-list">
+              {planned.map((segment) => {
+                const phase = dayPhase(segment, at);
+                return (
+                  <li key={segment.segment_id} data-phase={phase} data-testid={`life-plan-${segment.segment_id}`}>
+                    <time>{formatInZone(segment.display_start_at, timeline.display_timezone)}</time>
+                    <span className="life-day-list__line"><i /></span>
+                    <div>
+                      <strong>{segment.title}</strong>
+                      <span>{formatInZone(segment.display_end_at, timeline.display_timezone)} 前</span>
+                    </div>
+                  </li>
+                );
+              })}
+            </ol>
+          )}
+          {/*
+            这里**不再列一遍活动**。首屏曾经单独渲染「今天留下的片段」，与时间线
+            段内那一份、右列那一份各说一次，同一条活动在页面上出现三回。
+            现在首屏只给出"今天留下了几条"这个计数，内容留给完整安排里的那唯一一处。
+          */}
+          {recentCount > 0 && timeline ? (
+            <p className="life-happened-count" data-testid="life-happened">
+              今日活动记录 {recentCount} 条
+            </p>
+          ) : null}
+        </section>
+      ) : null}
 
       {intents.length ? (
         <section className="life-later" aria-labelledby="life-later-title">
-          <h2 id="life-later-title">之后，也许</h2>
+          <h2 id="life-later-title">未来意向</h2>
           <div className="life-later__items">
             {intents.slice(0, 3).map((intent) => (
               <div key={intent.intention_id}>
@@ -278,10 +277,10 @@ function browserTimeZone(): string {
   }
 }
 
-/** 今天的叶段，按开始时间排。父段不单独占行（它没有自己的时刻表意义）。 */
-export function leafSegments(timeline: LifeTimelineOut): LifeTimelineSegment[] {
+/** 首屏只列具体安排、休息和约定。 */
+function summarySegments(timeline: LifeTimelineOut): LifeTimelineSegment[] {
   return timeline.segments
-    .filter((segment) => segment.is_leaf && segment.status === 'current')
+    .filter(isSummarySegment)
     .slice()
     .sort((a, b) => a.display_start_at.localeCompare(b.display_start_at));
 }

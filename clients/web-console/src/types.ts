@@ -2082,7 +2082,7 @@ export interface LifeTimelineOut {
   } | null;
   facts: LifeTimelineFact[];
   intents: DayIntentSummary[];
-  /** 未来日尚未生成大纲：`intents` 是展望，不是 D+1…D+7 的日计划。 */
+  /** 兼容字段，仅描述意向列表，不能据此判断未来日的生成状态。 */
   horizon_unplanned: boolean;
   dream: DreamCard | null;
   superseded_segment_count: number;
@@ -2155,7 +2155,7 @@ export interface IntentTeaserItem {
 /** `GET /v1/dashboard` 的 `sections.intent_teaser.data`。 */
 export interface IntentTeaserOut {
   schema_version: string;
-  /** 恒为 true：未来日**尚未生成大纲**，条目是意向而不是安排。 */
+  /** 兼容字段。意向与按日生成的计划分别读取。 */
   horizon_unplanned: boolean;
   items: IntentTeaserItem[];
   note: string | null;
@@ -2324,10 +2324,7 @@ export interface DashboardResponse {
      * 那时整块退化成 `unavailable`，而不是让整页炸掉。
      */
     today_outline?: DashboardSection;
-    /**
-     * 未来意向预告（1–2 条）。`horizon_unplanned=true` 是契约的一部分：
-     * 未来日**没有**生成大纲，这些是意向而不是那一天的安排。
-     */
+    /** 未来意向预告（1–2 条）。 */
     intent_teaser?: DashboardSection;
     /**
      * 她此刻是不是正在看/刷媒体（全局唯一槽位）。

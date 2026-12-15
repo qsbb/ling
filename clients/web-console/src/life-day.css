@@ -79,7 +79,7 @@
   font-size: 14px;
   line-height: 1.9;
 }
-.life-hero__meta { display: flex; gap: 14px; margin-top: 18px; color: var(--ink-faint); font-size: 12px; }
+.life-hero__meta { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-top: 18px; color: var(--ink-faint); font-size: 12px; }
 .life-scene { width: 100%; height: auto; opacity: .94; }
 .life-scene__steam { opacity: .6; }
 @media (prefers-reduced-motion: no-preference) {

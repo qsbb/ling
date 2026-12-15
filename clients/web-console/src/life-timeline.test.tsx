@@ -29,7 +29,6 @@ import {
   LifeTimeline,
   LifeTimelinePanel,
   outlineButtonLabel,
-  outlineIdleHint,
   OUTLINE_FORCE_PROMPT,
   outlineViewFromError,
   outlineViewFromJob,
@@ -253,7 +252,7 @@ function timeline(overrides: Partial<LifeTimelineOut> = {}): LifeTimelineOut {
 
 const NOW = new Date('2026-11-08T00:10:00Z');
 
-function renderTimeline(overrides: Partial<LifeTimelineOut> = {}, props: { defaultCollapsed?: string[] } = {}): string {
+function renderTimeline(overrides: Partial<LifeTimelineOut> = {}, props: { defaultCollapsed?: string[]; onRetry?: () => void } = {}): string {
   return renderToStaticMarkup(
     h(LifeTimeline, { timeline: timeline(overrides), now: NOW, ...props }),
   );
@@ -284,7 +283,7 @@ describe('时间轴顶部：两套日期 / 时区 / 时间戳', () => {
     expect(html).toContain(ACTOR_TZ);
     // 不是同一个日期 -> 必须解释，而不是只写"今天"。
     const note = sliceByTestId(html, 'tl-tz-note', 'p');
-    expect(note).toContain('不是同一天');
+    expect(note).toContain('她的计划日 2026-11-07');
     expect(note).toContain(DISPLAY_TZ);
     expect(note).toContain(ACTOR_TZ);
   });
@@ -327,7 +326,7 @@ describe('state 六值文案', () => {
   it('degraded / failed 把 last_error_code 当原因码原样展示', () => {
     const degraded = renderTimeline({ state: 'degraded', last_error_code: 'degraded_late' });
     expect(degraded).toContain('原因码：degraded_late');
-    expect(degraded).toContain('来自规则兜底');
+    expect(degraded).toContain('按作息规则安排');
 
     const failed = renderTimeline({ state: 'failed', last_error_code: 'model_timeout' });
     expect(failed).toContain('原因码：model_timeout');
@@ -357,7 +356,7 @@ describe('state 六值文案', () => {
 
   it('只展示服务端可判断的未安排时段', () => {
     const missing = renderTimeline({ unplanned: null });
-    expect(sliceByTestId(missing, 'tl-unplanned', 'section')).toContain('未知');
+    expect(missing).not.toContain('data-testid="tl-unplanned"');
     const covered = renderTimeline({
       unplanned: {
         scope_start_at: '2026-11-07T16:00:00Z',
@@ -400,10 +399,12 @@ describe('state 六值文案', () => {
       facts: [],
       intents: [],
       generated_at: null,
-    });
+    }, { onRetry: () => {} });
     expect(html).toContain('暂时无法读取');
-    expect(html).toContain('重试');
-    expect(sliceByTestId(html, 'tl-unavailable', 'p')).toContain('这不代表她今天没有安排');
+    expect(html).toMatch(/<button[^>]*>[^<]*<svg.*<\/svg>\s*重试<\/button>/);
+    expect(renderTimeline({ state: 'unavailable' })).not.toContain('重试');
+    expect(html.match(/暂时无法读取日程/g)).toHaveLength(1);
+    expect(html).not.toContain('暂无日程');
     // 空态/空事实/空意向的措辞一个都不能出现。
     expect(html).not.toContain('这一天还没有安排');
     expect(html).not.toContain('这一天没有计划段');
@@ -414,13 +415,13 @@ describe('state 六值文案', () => {
     const empty = renderTimeline({ state: 'empty', segments: [] });
     const pending = renderTimeline({ state: 'pending', segments: [] });
     const failed = renderTimeline({ state: 'failed', segments: [] });
-    expect(empty).toContain('这一天没有计划段');
-    expect(pending).toContain('大纲还没生成');
-    expect(failed).toContain('生成失败了');
+    expect(empty).toContain('暂无日程');
+    expect(pending).toContain('等待生成日程');
+    expect(failed).toContain('日程生成失败');
     expect(new Set([
-      segmentEmptyText({ state: 'empty', has_private_content: false, hidden_segment_count: 0 }),
-      segmentEmptyText({ state: 'pending', has_private_content: false, hidden_segment_count: 0 }),
-      segmentEmptyText({ state: 'failed', has_private_content: false, hidden_segment_count: 0 }),
+      segmentEmptyText({ state: 'empty', hidden_segment_count: 0 }),
+      segmentEmptyText({ state: 'pending', hidden_segment_count: 0 }),
+      segmentEmptyText({ state: 'failed', hidden_segment_count: 0 }),
     ]).size).toBe(3);
   });
 });
@@ -628,10 +629,10 @@ describe('锚点措辞', () => {
 /* ---------------------------------------------------------------- 梦三态 */
 
 describe('梦卡片三态', () => {
-  it('dream=null → 梦没有记录（不是"看不到"）', () => {
+  it('dream=null → 暂无梦境记录（不是"看不到"）', () => {
     expect(dreamView(null)).toBe('none');
     const html = renderToStaticMarkup(h(DreamCardView, { dream: null }));
-    expect(html).toContain('梦没有记录');
+    expect(html).toContain('暂无梦境记录');
     expect(html).not.toContain('私有');
   });
 
@@ -647,8 +648,8 @@ describe('梦卡片三态', () => {
     };
     expect(dreamView(restricted)).toBe('restricted');
     const html = renderToStaticMarkup(h(DreamCardView, { dream: restricted }));
-    expect(html).toContain('梦是角色私有内容，你看不到正文');
-    expect(html).not.toContain('梦没有记录');
+    expect(html).toContain('私密梦境，正文已隐藏');
+    expect(html).not.toContain('暂无梦境记录');
   });
 
   it('看得到时标「模拟梦景」并给出正文', () => {
@@ -675,18 +676,18 @@ describe('梦卡片三态', () => {
 /* ---------------------------------------------------------------- 意向 */
 
 describe('未来意向区', () => {
-  it('intents 与 horizon_unplanned 一起出现，写明"未来日还未生成大纲"', () => {
+  it('意向独立展示，不推断未来日程状态', () => {
     const html = renderTimeline();
     expect(html).toContain('data-testid="tl-intents"');
-    expect(html).toContain('未来日还未生成大纲');
-    expect(html).toContain('这些只是意向');
+    expect(html).toContain('未来 7 天的意向');
+    expect(html).not.toMatch(/未来日还未生成大纲|D\+1/);
   });
 
   it('三种 state 的措辞：候选 / 想·考虑 / 已确认目标但时段待定', () => {
     const html = renderTimeline();
     expect(html).toContain('候选');
-    expect(html).toContain('想/考虑');
-    expect(html).toContain('已确认想在这个日期段做（时段仍待定）');
+    expect(html).toContain('考虑中');
+    expect(html).toContain('日期已选，时段待定');
     // confirmed 也**不能**说"已约好"。
     const intents = sliceByTestId(html, 'tl-intents', 'section');
     expect(intents).not.toContain('已约好');
@@ -695,13 +696,14 @@ describe('未来意向区', () => {
 
   it('没有意向时也不假装有；有隐藏时用计数说明', () => {
     const empty = renderTimeline({ intents: [] });
-    expect(empty).toContain('未来 7 天还没有有来源的意向');
+    expect(empty).toContain('暂无意向');
     const hidden = renderTimeline({
       intents: [],
       hidden_intent_count: 2,
       has_private_content: true,
     });
-    expect(hidden).toContain('有 2 条意向因受众裁决被隐藏');
+    expect(hidden).toContain('意向 2 条');
+    expect(hidden).toContain('暂无可见意向');
   });
 });
 
@@ -718,12 +720,13 @@ describe('私密内容与空数组', () => {
       hidden_intent_count: 1,
       has_private_content: true,
     });
-    expect(html).toContain('有私密内容被隐藏');
+    expect(html).toContain('已隐藏私密内容');
     expect(html).toContain('计划段 3 条');
     expect(html).toContain('活动 2 条');
     expect(html).toContain('意向 1 条');
-    expect(html).toContain('有 3 条计划段因受众裁决被隐藏');
-    expect(html).toContain('有 2 条活动因受众裁决被隐藏');
+    expect(html.match(/计划段 3 条/g)).toHaveLength(1);
+    expect(html.match(/活动 2 条/g)).toHaveLength(1);
+    expect(html).not.toMatch(/受众裁决|不是没有/);
   });
 
   it('hiddenSummary 在没有隐藏时返回 null', () => {
@@ -1105,7 +1108,8 @@ describe('生成日程：无障碍与禁用态（SSR）', () => {
     );
     expect(html).toContain('重新生成');
     expect(html).not.toContain('disabled');
-    expect(OUTLINE_FORCE_PROMPT).toContain('推倒还没开始的计划段');
+    expect(OUTLINE_FORCE_PROMPT).toContain('尚未开始的计划');
+    expect(OUTLINE_FORCE_PROMPT).toContain('确认的约定将保留');
   });
 
   it('409 的 note 显示在状态区，且整段 HTML 不含 reason_code', () => {
@@ -1144,7 +1148,7 @@ describe('生成按钮的目标日只取时间轴的 plan_day（不按浏览器�
         planDay: '2026-11-07',
         action: 'generate',
         busy: false,
-        status: outlineIdleHint('generate'),
+        status: null,
         statusTone: 'info',
         onGenerate: () => undefined,
         forcePrompt: OUTLINE_FORCE_PROMPT,

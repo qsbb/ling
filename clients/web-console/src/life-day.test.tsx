@@ -117,6 +117,38 @@ describe('生活首屏', () => {
     expect(nextBlock.slice(0, nextBlock.indexOf('</section>'))).not.toContain('读一会儿书');
   });
 
+  it('非叶的休息和约定也显示，但普通大段不能代替子项', () => {
+    const sleep = segment({ segment_id: 'sleep', anchor_kind: 'sleep', is_leaf: false, title: '预计休息' });
+    const meeting = segment({ segment_id: 'meeting', anchor_kind: 'commitment', is_leaf: false, title: '约好散步' });
+    const parent = segment({ segment_id: 'hidden', is_leaf: false, title: '普通大段' });
+    const timeline = { ...TIMELINE, segments: [parent, sleep, meeting] };
+    const html = renderToStaticMarkup(h(LifeDay, { timeline }));
+    expect(html).toContain('data-testid="life-plan-sleep"');
+    expect(html).toContain('data-testid="life-plan-meeting"');
+    expect(html).toContain('data-testid="life-next"');
+    expect(html).not.toMatch(/普通大段|已经过期|正在休息/);
+    expect(futureSegments(timeline)).toEqual([sleep, meeting]);
+  });
+
+  it('只有到时记录，即使状态仍在运行、场景尚未过期也不算当前活动', () => {
+    const record = fact({ activity_id: 'alarm', evidence_kind: 'clock_only', kind: 'reading',
+      state: 'running', scene_valid_until: '2026-11-08T00:50:00Z' });
+    const html = renderToStaticMarkup(h(LifeDay, { timeline: { ...TIMELINE, facts: [record] } }));
+    expect(html).toContain('暂无当前活动记录');
+    expect(html).not.toMatch(/正在读书|情景已经过期/);
+  });
+
+  it('空列表区分正常生成、生成失败、未开始、无权查看', () => {
+    const display = (data: Partial<LifeTimelineOut>) => renderToStaticMarkup(h(LifeDay, {
+      timeline: { ...TIMELINE, segments: [], ...data },
+    }));
+    expect(display({ state: 'ready' })).toContain('日程已生成，暂无可见时段');
+    expect(display({ state: 'failed' })).toContain('日程生成失败');
+    expect(display({ state: 'pending' })).toContain('等待生成日程');
+    expect(display({ state: 'empty' })).toContain('暂无日程');
+    expect(display({ hidden_segment_count: 1 })).not.toContain('暂无日程');
+  });
+
   it('今天排除父层、过期与非当前计划', () => {
     const seg = TIMELINE.segments[0]!;
     const filtered = futureSegments({ ...TIMELINE, segments: [seg,
@@ -332,7 +364,7 @@ describe('跨午夜按展示窗口裁剪', () => {
       now: new Date('2026-11-08T16:00:00Z'),
     }));
     expect(hero).not.toContain('23:59');
-    expect(hero).toContain('今天已经留下 1 条活动记录');
+    expect(hero).toContain('今日活动记录 1 条');
   });
 
   /**

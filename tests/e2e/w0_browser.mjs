@@ -1021,6 +1021,13 @@ async function runDashboard(browser) {
   const consoleErrors = [];
   page.on('pageerror', (e) => consoleErrors.push(String(e)));
 
+  const sections = {};
+  page.on('response', async (response) => {
+    if (new URL(response.url()).pathname !== '/v1/dashboard' || !response.ok()) return;
+    const payload = await response.json().catch(() => null);
+    if (payload?.sections) Object.assign(sections, payload.sections);
+  });
+
   // **不能用 login() 辅助**：它为了让后续用例能操作聊天，会在登录后点
   // 标识跳进聊天页——落地页当场就看不到了。这里自己做一次干净登录。
   await page.goto(BASE_URL, { waitUntil: 'domcontentloaded' });
@@ -1066,20 +1073,42 @@ async function runDashboard(browser) {
   const missing = titles.filter((x) => !body.includes(x));
   record('总览：九块卡片都在', missing.length === 0, missing.join(','));
 
-  // 安排卡必须把"打算做"和"答应对方的事"分开写，不能合成一份清单
+  const registered = page.getByTestId('dash-单独登记');
+  const outline = page.getByTestId('dash-今天的安排');
+  const agenda = sections.agenda;
+  const plans = agenda?.data?.plans ?? [];
+  const commitments = agenda?.data?.commitments ?? [];
+  const appointments = agenda?.data?.appointments ?? [];
+  const hasEntries = appointments.length || plans.length || commitments.length || agenda?.data?.goals?.length;
   record(
-    '总览：日程与承诺分开表达',
-    body.includes('打算做') && body.includes('答应对方的事'),
+    '总览：日程始终可见，单独登记按实际内容显示，承诺不混入日程',
+    Boolean(agenda) && await outline.isVisible() &&
+      await registered.isVisible() === Boolean(hasEntries || agenda.status === 'unavailable') &&
+      await registered.getByRole('list', { name: '已约定' }).isVisible() === Boolean(appointments.length) &&
+      await registered.getByRole('list', { name: '承诺' }).isVisible() === Boolean(commitments.length) &&
+      await registered.getByRole('list', { name: '单独登记的计划' }).isVisible() === Boolean(plans.length) &&
+      await outline.getByRole('list', { name: '承诺' }).count() === 0,
   );
 
-  // 每块都要能标出"更新于"，否则等于假装实时
+  // 同分钟的采集时间统一在页头标注。
   record('总览：标注了数据更新时间', /更新于\s*\d{1,2}:\d{2}/.test(body));
 
   // 空态必须是"确实没有"，不能和"读不到"混成一句
-  const hasEmpty = /当前没有登记中的活动|暂时没有状态记录|当前没有待处理的候选/.test(body);
-  const hasUnavailable = /暂时读不到这块数据/.test(body);
-  record('总览：空态与故障态可区分', hasEmpty || hasUnavailable,
-    hasEmpty ? '空态' : hasUnavailable ? '故障态' : '两者都没有');
+  const reported = [
+    ['phone', '手机', '暂无查看记录'],
+    ['affect', '情绪', '暂时没有状态记录'],
+    ['intent_teaser', '未来意向', '未来 7 天暂无新打算'],
+  ];
+  for (const [key, label, emptyText] of reported) {
+    const status = sections[key]?.status;
+    const card = await page.getByTestId(`dash-${label}`).innerText();
+    record(
+      `总览：${label}空态与读取失败匹配实际响应`,
+      Boolean(status) && card.includes('暂时读不到这块数据') === (status === 'unavailable') &&
+        (status !== 'empty' || card.includes(emptyText)),
+      status,
+    );
+  }
 
   // 常见故障：整页变成错误页
   record('总览：没有整页错误', !/读取失败|无法加载/i.test(body));

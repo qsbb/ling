@@ -660,29 +660,8 @@ describe('卡片三态：空数据与查询失败必须长得不一样', () => {
 });
 
 describe('主动联系：候选数、能不能发、为什么不能发', () => {
-  it('没有候选时也把门控读出来', () => {
-    const section: DashboardSection = {
-      status: 'empty',
-      as_of: '2026-10-30T05:48:02Z',
-      // 真实响应就是「0 条候选 + 门控原因」，照抄形状
-      data: { delivery_enabled: false, gate_reason: 'OneBot 没有声明支持主动推送' },
-    };
-    const markup = renderCard({ title: '主动联系', section, renderWhenEmpty: true }, (data) =>
-      h(
-        'div',
-        null,
-        h('span', null, `${Number(data.pending_count ?? 0)} 条候选`),
-        h('p', null, proactiveDeliveryLine(data)),
-        h('p', null, '当前没有待处理的候选。'),
-      ),
-    );
-    expect(markup).toContain('0 条候选');
-    expect(markup).toContain('不会发出');
-    expect(markup).toContain('当前没有待处理的候选。');
-  });
-
   it('proactiveDeliveryLine 覆盖三种情况', () => {
-    expect(proactiveDeliveryLine({ delivery_enabled: true, gate_reason: '' })).toBe('可以发出');
+    expect(proactiveDeliveryLine({ delivery_enabled: true, gate_reason: '' })).toBe('渠道可用');
     expect(
       proactiveDeliveryLine({ delivery_enabled: false, gate_reason: 'OneBot 没有声明支持主动推送' }),
     ).toBe('不会发出：OneBot 没有声明支持主动推送');
@@ -690,7 +669,7 @@ describe('主动联系：候选数、能不能发、为什么不能发', () => {
       '不会发出：渠道没有给出原因',
     );
     // 字段缺失（旧服务端 / 别的实现）不许编一个结论出来
-    expect(proactiveDeliveryLine({})).toBe('还不能确定能不能发出');
+    expect(proactiveDeliveryLine({})).toBe('发送能力未知');
   });
 
   it('总览相关组件渲染出的类名都真有样式（失败态曾用一个不存在的类）', () => {
@@ -922,9 +901,10 @@ describe('手机卡片', () => {
    * 她低头看手机那段时间不回消息，不是装死——界面要把这层画出来，
    * 但「正在看」和「放下了」不能用同一句话糊过去。
    */
-  it('正在看手机时显示在看什么、从几点起，并说明等她收起', () => {
+  it('正在看手机时显示在看什么、从几点起', () => {
     const html = renderToStaticMarkup(
       h(PhoneBody, {
+        asOf: '2026-11-07T00:30:00+00:00',
         data: {
           state: 'watching',
           watching_app: 'qq',
@@ -936,14 +916,15 @@ describe('手机卡片', () => {
     );
     expect(html).toContain('正在看手机');
     expect(html).toContain('qq');
-    expect(html).toContain('等她收起手机');
+    expect(html).toMatch(/从 \d\d:30 起/);
     // 正在看的时候不该出现一个「下次」时间——那时它并不存在
-    expect(html).not.toContain('下次大约');
+    expect(html).not.toContain('下次考虑查看');
   });
 
   it('放下手机时显示上次与下次，不说「正在看」', () => {
     const html = renderToStaticMarkup(
       h(PhoneBody, {
+        asOf: '2026-11-07T00:30:00+00:00',
         data: {
           state: 'idle',
           watching_app: null,
@@ -953,20 +934,20 @@ describe('手机卡片', () => {
         },
       }),
     );
-    expect(html).toContain('手机放下了');
-    expect(html).toContain('上次看是');
-    expect(html).toContain('下次大约');
+    expect(html).toMatch(/上次查看 \d\d:20/);
+    expect(html).toMatch(/下次考虑查看 \d\d:40/);
     expect(html).not.toContain('正在看手机');
   });
 
   it('从没安排过下一次时不说「下次大约」，避免编一个时间', () => {
     const html = renderToStaticMarkup(
       h(PhoneBody, {
+        asOf: '2026-11-07T00:30:00+00:00',
         data: { state: 'idle', last_looked_at: '2026-11-07T00:20:00+00:00', next_look_at: null },
       }),
     );
-    expect(html).toContain('还没安排下一次');
-    expect(html).not.toContain('下次大约');
+    expect(html).toMatch(/上次查看 \d\d:20/);
+    expect(html).not.toContain('下次考虑查看');
   });
 });
 
@@ -1034,12 +1015,12 @@ describe('§5 总览布局：区块顺序与栅格跨度', () => {
     );
   }
 
-  it('区块顺序：当下 → 接下来 → 最近发生 → 连接状态', () => {
+  it('区块顺序：当下 → 接下来 → 近期生活 → 连接状态', () => {
     const markup = renderBody(readyPayload());
     const zones = [...markup.matchAll(/data-zone="([^"]+)"/g)].map((m) => m[1]);
     expect(zones).toEqual(['now', 'next', 'records', 'connectivity']);
-    // 区块标题就是人读到的那四个词
-    for (const title of ['她现在怎样', '接下来', '最近发生', '连接状态']) {
+    expect(markup).not.toContain('最近发生');
+    for (const title of ['她现在怎样', '接下来', '近期生活', '连接状态']) {
       expect(markup).toContain(title);
     }
   });
@@ -1050,7 +1031,7 @@ describe('§5 总览布局：区块顺序与栅格跨度', () => {
     expect(order[0]).toBe('此刻');
     expect(order[order.length - 1]).toBe('渠道与模型');
     // 「接下来」的两块在「已留下的记录」之前——计划不再排在经历后面被误读成事实
-    const nextIdx = order.indexOf('今天的节奏');
+    const nextIdx = order.indexOf('今天的安排');
     const recordsIdx = order.indexOf('近期生活');
     expect(nextIdx).toBeGreaterThan(0);
     expect(recordsIdx).toBeGreaterThan(nextIdx);
@@ -1079,11 +1060,57 @@ describe('§5 总览布局：区块顺序与栅格跨度', () => {
     expect(markup).toContain('去设置');
   });
 
-  it('意向不是日程：带「未安排」标记，且不出现「已做」这类既成语', () => {
+  it('未来意向按条标注状态，不推断其他日期有没有安排', () => {
     const markup = renderBody(readyPayload());
     const intentCard = markup.slice(markup.indexOf('data-testid="dash-未来意向"'));
-    expect(intentCard.slice(0, 2000)).toContain('未安排');
+    expect(intentCard.slice(0, 2000)).toContain('考虑中');
+    expect(intentCard.slice(0, 2000)).not.toContain('未安排');
     expect(markup).not.toContain('已做');
+  });
+
+  it('计划、承诺、目标只展示有内容的分类，登记读取失败仍可重试', () => {
+    const payload = readyPayload();
+    const empty = renderBody(payload);
+    expect(empty).toContain('整理邮件');
+    expect(empty).not.toMatch(/单独登记|没有登记的日程|没有待履行的承诺/);
+    payload.sections.agenda = {
+      status: 'ok', as_of: asOf, data: {
+        plans: [],
+        commitments: [{ commitment_id: 'c', text: '提醒我取书', state: 'active' }],
+        goals: [{ title: '完成读书笔记' }],
+      },
+    } as never;
+    const items = renderBody(payload);
+    expect(items).toContain('单独登记');
+    expect(items).toContain('提醒我取书');
+    expect(items).toContain('承诺 · 待履行');
+    expect(items).toContain('完成读书笔记');
+    expect(items).not.toContain('单独登记的计划');
+    payload.sections.agenda = { status: 'unavailable', as_of: '' } as never;
+    const failed = renderBody(payload);
+    expect(failed).toContain('单独登记');
+    expect(failed).toContain('重试');
+    expect(failed).toContain('整理邮件');
+  });
+
+  it('同一分钟共用页头时间，采集时间不同的区块单独标明', () => {
+    const payload = readyPayload();
+    expect(renderBody(payload)).not.toContain('更新于');
+    payload.sections.phone.as_of = '2026-10-30T05:41:00Z';
+    const html = renderBody(payload);
+    expect(html.match(/更新于/g)).toHaveLength(1);
+    expect(html).toMatch(/更新于 \d\d:41/);
+  });
+
+  it('待处理为零仍说明发送限制，只报一次数量', () => {
+    const payload = readyPayload();
+    payload.sections.proactive = {
+      status: 'empty', as_of: asOf, data: { delivery_enabled: false, gate_reason: '渠道暂不支持' },
+    } as never;
+    const markup = renderBody(payload);
+    expect(markup.match(/暂无待发消息/g)).toHaveLength(1);
+    expect(markup).toContain('渠道暂不支持');
+    expect(markup).not.toContain('没有待处理');
   });
 
   it('一块坏不影响别块：today_outline 读不到时只有它显示失败态', () => {
@@ -1093,8 +1120,8 @@ describe('§5 总览布局：区块顺序与栅格跨度', () => {
     expect(markup).toContain('暂时读不到这块数据。');
     expect((markup.match(/暂时读不到这块数据。/g) ?? []).length).toBe(1);
     expect(markup).toContain('想去看海'); // 未来意向照常
-    expect(markup).toContain('打算做（可能变）'); // 今天的安排照常
-    expect(markup).toContain('在做'); // 此刻照常
+    expect(markup).not.toContain('单独登记'); // 单独登记为空
+    expect(markup).toContain('读书'); // 此刻照常
   });
 
   it('空态各说一句人话：没有记录 ≠ 读不到，也不出现原因码', () => {
@@ -1104,10 +1131,10 @@ describe('§5 总览布局：区块顺序与栅格跨度', () => {
     payload.sections.phone = { status: 'empty', as_of: asOf } as never;
     payload.sections.connectivity = { status: 'empty', as_of: asOf } as never;
     const markup = renderBody(payload);
-    expect(markup).toContain('最近三天还没有记录下什么。');
-    expect(markup).toContain('还没有可展示的长期记忆。');
-    expect(markup).toContain('她还没拿起过手机。');
-    expect(markup).toContain('还没有配置任何渠道，也还没绑定模型职责。');
+    expect(markup).toContain('近三天暂无记录');
+    expect(markup).toContain('暂无可见的长期记忆');
+    expect(markup).toContain('暂无查看记录');
+    expect(markup).toContain('尚未配置渠道或绑定模型。');
     // 原因码（大写下划线枚举）不许漏到界面上
     expect(markup).not.toMatch(/\b[A-Z]{2,}_[A-Z_]+\b/);
   });
@@ -1132,7 +1159,7 @@ describe('§5 总览布局：区块顺序与栅格跨度', () => {
     expect(markup).toContain('日程1');
     expect(markup).toContain('日程3');
     expect(markup).not.toContain('日程4');
-    expect(markup).toContain('还有 2 条日程，去生活页看全部。');
+    expect(markup).toContain('另有 2 条计划');
   });
 });
 

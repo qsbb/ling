@@ -19,13 +19,15 @@
 }
 
 @media (max-width: 560px) {
-  .dash__head {
-    flex-direction: column;
+  .dash .dash__head {
+    align-items: center;
+    flex-wrap: wrap;
     gap: 6px;
+    margin-bottom: 0;
   }
 
-  .dash__meta {
-    width: 100%;
+  .dash .dash__meta {
+    max-width: 100%;
     flex-wrap: wrap;
     gap: 4px 10px;
   }
@@ -176,20 +178,6 @@
   line-height: 1.55;
 }
 
-.dash .dash-card__badge {
-  padding: 0 6px;
-  border: 1px dashed var(--line-strong);
-  border-radius: 4px;
-  color: var(--ink-faint);
-  font-size: 10.5px;
-  line-height: 1.6;
-  white-space: nowrap;
-}
-
-.dash .dash-card[data-testid='dash-未来意向'] {
-  background: color-mix(in srgb, var(--paper-sunken) 45%, var(--paper-raised));
-}
-
 .dash .dash-card__retry {
   background: none;
   border: 1px solid currentColor;
@@ -234,46 +222,6 @@
   scroll-margin-top: 12px;
 }
 
-.dash .dash-fallback {
-  margin: 8px 0 0;
-  padding: 6px 8px;
-  border-left: 2px dashed var(--line-strong);
-  border-radius: 0 6px 6px 0;
-  background: color-mix(in srgb, var(--paper-sunken) 45%, transparent);
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-
-.dash .dash-fallback__line {
-  margin: 0;
-  color: var(--ink-soft);
-  font-size: 12px;
-  line-height: 1.5;
-}
-
-.dash .dash-fallback__tag {
-  display: inline-block;
-  max-width: 100%;
-  margin-right: 5px;
-  padding: 0 5px;
-  border: 1px dashed var(--line-strong);
-  border-radius: 4px;
-  color: var(--ink-faint);
-  font-size: 10.5px;
-  line-height: 1.6;
-  white-space: nowrap;
-}
-
-.dash .dash-fallback__note {
-  margin: 0;
-  color: var(--ink-faint);
-  font-size: 11.5px;
-  line-height: 1.5;
-}
-
 .dash .dash-board {
   display: grid;
   gap: 22px;
@@ -301,6 +249,7 @@
   border: 0;
 }
 
+.dash .dash-board [data-zone='records'] .dash-card__title,
 .dash .dash-board .dash-zone__title {
   font-family: var(--font-serif);
   font-size: 17px;
@@ -311,10 +260,20 @@
 
 .dash .dash-board__actions {
   display: flex;
+  justify-content: space-between;
   flex-wrap: wrap;
   gap: 10px;
   align-items: center;
   margin-bottom: 10px;
+}
+
+.dash .dash-board__actions .dash-zone {
+  padding: 0;
+}
+
+.dash .dash-now__line {
+  flex-wrap: wrap;
+  margin: 0;
 }
 
 .dash .dash-board__actions button {
@@ -333,8 +292,34 @@
   box-shadow: none;
 }
 
+.dash .dash-board [data-zone='records'] .dash-card {
+  border-top: 0;
+  padding-top: 0;
+}
+
+.dash .dash-board__current .dash-card {
+  display: grid;
+  grid-template-columns: 76px minmax(0, 1fr);
+  align-items: baseline;
+  gap: 12px;
+}
+
+.dash .dash-board__current .dash-card__head {
+  margin: 0;
+  gap: 2px;
+}
+
+.dash .dash-board__current .dash-card__body > .dash-card__muted:first-child,
+.dash .dash-board__current .dash-now__line > .dash-card__muted {
+  margin: 0;
+}
+
+.dash .dash-board__current .dash-card__meta time {
+  white-space: nowrap;
+}
+
 .dash .dash-board [data-testid='dash-此刻'] .dash-now__line strong {
-  font-size: 22px;
+  font-size: 18px;
 }
 
 .dash .dash-board__details {

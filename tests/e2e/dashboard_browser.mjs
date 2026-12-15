@@ -21,7 +21,7 @@
  * 3. 不出现 PersonaPage 的特征文本（系统提示（人格设定）/ 叙事边界 / 角色设定 / 保存设定）；
  * 4. `document.documentElement.scrollWidth <= window.innerWidth`（无横向溢出）；
  * 5. 桌面当下和接下来并排，手机按顺序单列，两档都不存在重叠；
- * 6. 每张卡片都标了「更新于」（快照不许说成实时）；
+ * 6. 同分钟的快照共用页头时间，较旧的区块单独标注采集时刻；
  * 7. 情绪是中文（平静，不是 calm）；日程带日期、昨天的日程标「不是今天」；
  *    已取消 / 送不出去的承诺标出状态（F4/F5）；
  * 8. 主要入口在当下区，手机上入口与刷新命中区 ≥44×44；
@@ -172,7 +172,11 @@ function dashboardPayload() {
         as_of: asOf,
         data: { availability: 'available', energy: 82, social_load: 12, describe: '状态正常，可以随时说话' },
       },
-      phone: { status: 'empty', as_of: asOf, data: null },
+      phone: { status: 'empty', as_of: '2026-10-30T05:39:00Z', data: null },
+      today_outline: { status: 'ok', as_of: asOf, data: {
+        state: 'ready', items: [], display_date: '2026-10-30', display_timezone: 'Asia/Shanghai',
+      } },
+      intent_teaser: { status: 'empty', as_of: asOf, data: { items: [], horizon_unplanned: true } },
       proactive: {
         status: 'ok',
         as_of: asOf,
@@ -187,6 +191,10 @@ function dashboardPayload() {
         status: 'ok',
         as_of: asOf,
         data: {
+          appointments: [{
+            plan_id: 'manual', title: '图书馆还书',
+            start_at: '2026-10-30T06:20:00Z', end_at: '2026-10-30T06:50:00Z',
+          }],
           plans: [
             // 昨天的日程：后端 `upcoming()` 不按"今天"过滤，照样会返回
             {
@@ -245,20 +253,15 @@ function dashboardPayload() {
   };
 }
 
-/*
- * 总览的 12 张卡，按 §5 的区块顺序（现在 → 接下来 → 已留下的记录 → 连接状态）。
- *
- * 「今天的节奏」「未来意向」与「手机」是后加的，此前这里只列了 9 个；
- * 数量写死 9 的那条断言在任何一次新增卡片时都会假反，改成"全都在"。
- */
+// 该夹具同时包含当天摘要、独立计划和承诺。
 const EXPECTED_SECTIONS = [
   '此刻',
   '可用性',
   '情绪',
   '手机',
   '主动联系',
-  '今天的节奏',
   '今天的安排',
+  '单独登记',
   '未来意向',
   '近期生活',
   '最近记住的事',
@@ -428,15 +431,27 @@ async function runViewport(browser, viewport, label) {
     `${label}：总览内容真的渲染了`,
     text.includes('给无人机小兔子做保养') && text.includes('条候选') && !text.includes('喜欢喝常温的美式'),
   );
-  /*
-   * 只有「查到了」的卡片才有可信时刻：mock 里 `phone` 分段没有载荷，
-   * 列表页那两张在后端也可能返回 unavailable——所以这里要求"大多数卡带时间"
-   * 而不是"12 张全带"。`unavailable` 一律不标时间由单测钉住。
-   */
+  const snapshot = await page.locator('.dash__meta').innerText();
+  const oldSection = await page.locator('[data-testid="dash-手机"] time').getAttribute('datetime');
   record(
-    `${label}：卡片都标了「更新于」`,
-    m.asOfCount >= EXPECTED_SECTIONS.length - 3,
-    `带时间的卡片=${m.asOfCount}/${EXPECTED_SECTIONS.length}`,
+    `${label}：页头共用时间，旧分段保留独立采集时刻`,
+    /更新于\s*\d{1,2}:48/.test(snapshot) && m.asOfCount === 1 &&
+      oldSection === state.dashboard.sections.phone.as_of,
+    `独立时间数=${m.asOfCount} 时间=${oldSection}`,
+  );
+  const outline = await page.locator('[data-testid="dash-今天的安排"]').innerText();
+  const registered = await page.locator('[data-testid="dash-单独登记"]').innerText();
+  record(
+    `${label}：已生成但摘要为空时，独立计划和承诺仍然可见`,
+    outline.includes('日程已生成，暂无其他安排') &&
+      !outline.includes('小兔子') && registered.includes('小兔子') && registered.includes('承诺'),
+  );
+
+  const manual = await page.getByTestId('dash-单独登记').getByRole('list', { name: '已约定' }).innerText();
+  record(
+    `${label}：单独登记的约定标明起止时间`,
+    !outline.includes('图书馆还书') && manual.includes('图书馆还书') &&
+      manual.includes('14:20–14:50') && manual.includes('已约定'),
   );
 
   /* ---- F5：情绪是中文，不是原始英文枚举 ---- */
@@ -468,7 +483,7 @@ async function runViewport(browser, viewport, label) {
   // 状态不能只是"多几个字"：失效状态要用警示色，和待履行区分开
   // （dashboard.css 先于 styles.css 加载，这里顺带锁特异度是否够）。
   const stateColors = await page.evaluate(() => {
-    const rows = [...document.querySelectorAll('[data-testid="dash-今天的安排"] .dash-list__row')];
+    const rows = [...document.querySelectorAll('[data-testid="dash-单独登记"] .dash-list__row')];
     const read = (needle) => {
       const row = rows.find((r) => (r.innerText || '').includes(needle));
       const meta = row?.querySelector('.dash-list__meta');

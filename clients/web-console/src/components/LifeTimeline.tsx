@@ -41,7 +41,6 @@ import {
   newRequestId,
   nextPlannedSegment,
   outlineButtonLabel,
-  outlineIdleHint,
   outlineViewFromError,
   outlineViewFromJob,
   outlineViewTerminal,
@@ -118,7 +117,6 @@ export {
   newRequestId,
   nextPlannedSegment,
   outlineButtonLabel,
-  outlineIdleHint,
   outlineViewFromError,
   outlineViewFromJob,
   outlineViewTerminal,
@@ -401,7 +399,6 @@ export function TimelineHeader({
 
       <p className="tl-state" data-testid="tl-state" data-state={timeline.state}>
         <strong>{copy.label}</strong>
-        <span className="tl-state__hint">{copy.hint}</span>
         {onRetry && timeline.state === 'unavailable' ? (
           <button type="button" className="button button--small" onClick={onRetry}>
             <RefreshIcon /> 重试
@@ -411,9 +408,6 @@ export function TimelineHeader({
       {explanation ? (
         <p className="tl-reason" data-testid="tl-reason">{explanation}</p>
       ) : null}
-      <p className="tl-last-model" data-testid="tl-last-model">
-        最近一次模型生成成功：{lastModelOutline || '未知'}
-      </p>
       <details className="tl-diagnostics" data-testid="tl-diagnostics">
         <summary>生成详情与时区</summary>
         <div className="tl-diagnostics__body">
@@ -440,10 +434,9 @@ export function TimelineHeader({
               原因码：{code}
             </code>
           ) : null}
-          {timeline.note && timeline.note !== copy.hint ? (
-            <p className="tl-note">{timeline.note}</p>
-          ) : null}
-
+          <p className="tl-last-model" data-testid="tl-last-model">
+            最近一次模型生成成功（所有日期） · {lastModelOutline || '未知'}
+          </p>
           <dl className="tl-times">
             <div className="tl-times__row">
               <dt>生成到期</dt>
@@ -461,9 +454,8 @@ export function TimelineHeader({
               <dt>计划版本</dt>
               <dd>
                 r{timeline.revision}
-                {timeline.plan_state ? ` · 库里状态 ${timeline.plan_state}` : ''}
                 {timeline.superseded_segment_count > 0
-                  ? ` · 有 ${timeline.superseded_segment_count} 段被新版替代`
+                  ? ` · 已替换 ${timeline.superseded_segment_count} 个时段`
                   : ''}
               </dd>
             </div>
@@ -482,14 +474,7 @@ export function TimelineHeader({
 
 function UnplannedPeriods({ timeline }: { timeline: LifeTimelineOut }) {
   const unplanned = timeline.unplanned;
-  if (!unplanned) {
-    return (
-      <section className="tl-unplanned" data-testid="tl-unplanned">
-        <h4>未安排的时段</h4>
-        <p>未知，当前信息不足以判断。</p>
-      </section>
-    );
-  }
+  if (!unplanned) return null;
   const timeZone = timeline.display_timezone;
   return (
     <section className="tl-unplanned" data-testid="tl-unplanned">
@@ -514,73 +499,52 @@ function UnplannedPeriods({ timeline }: { timeline: LifeTimelineOut }) {
 
 export function TimelineChecks({
   checks,
-  hiddenCount,
   timeZone,
 }: {
   checks: readonly LifeTimelineFact[];
-  hiddenCount: number;
   timeZone: string;
 }) {
-  if (checks.length === 0 && hiddenCount === 0) return null;
-  const empty = checks.length === 0;
+  if (!checks.length) return null;
   return (
     <details className="tl-checks" data-testid="tl-checks" data-count={checks.length}>
       <summary>
-        <span className="tl-checks__title">时间检查</span>
-        {empty ? null : <span className="tl-checks__count">{checks.length}</span>}
-        <span className="tl-checks__hint">
-          {empty ? '还没有仅到时的检查。' : '只证明时间到了，不代表她做过'}
-        </span>
+        <span className="tl-checks__title">到时记录</span>
+        <span className="tl-checks__count">{checks.length}</span>
+        <span className="tl-checks__hint">时间到了，执行情况未确认</span>
       </summary>
-      {hiddenCount > 0 ? (
-        <p className="tl-checks__hidden">
-          另有 {hiddenCount} 条活动因受众裁决被隐藏——不是没有发生。
-        </p>
-      ) : null}
-      {empty ? null : (
-        <ul className="tl-checks__list">
-          {checks.map((fact) => (
-            <li
-              key={fact.activity_id}
-              className="tl-check"
-              data-testid={`tl-check-${fact.activity_id}`}
-              data-evidence={fact.evidence_kind}
-            >
-              <span className="tl-check__time">
-                {formatRangeInZone(fact.started_at, fact.ended_at, timeZone) || '时间未知'}
-              </span>
-              <span className="tl-check__origin">{factOriginLabel(fact.origin)}</span>
-              <span className="tl-check__label">{activityName(fact.kind)}</span>
-            </li>
-          ))}
-        </ul>
-      )}
+      <ul className="tl-checks__list">
+        {checks.map((fact) => (
+          <li
+            key={fact.activity_id}
+            className="tl-check"
+            data-testid={`tl-check-${fact.activity_id}`}
+            data-evidence={fact.evidence_kind}
+          >
+            <span className="tl-check__time">
+              {formatRangeInZone(fact.started_at, fact.ended_at, timeZone) || '时间未知'}
+            </span>
+            <span className="tl-check__origin">{factOriginLabel(fact.origin)}</span>
+            <span className="tl-check__label">{activityName(fact.kind)}</span>
+          </li>
+        ))}
+      </ul>
     </details>
   );
 }
 
 export function IntentSection({
   intents,
-  horizonUnplanned,
   hiddenCount,
 }: {
   intents: readonly DayIntentSummary[];
-  horizonUnplanned: boolean;
   hiddenCount: number;
 }) {
   return (
     <section className="tl-intents" aria-label="未来 7 天的意向" data-testid="tl-intents">
-      <h3 className="tl-intents__title">未来 7 天</h3>
-      {horizonUnplanned ? (
-        <p className="tl-intents__horizon" data-testid="tl-horizon">
-          未来日还未生成大纲／这些只是意向：不是 D+1…D+7 的日程，也没有约定任何具体时段。
-        </p>
-      ) : null}
+      <h3 className="tl-intents__title">未来 7 天的意向</h3>
       {intents.length === 0 ? (
         <p className="tl-intents__empty">
-          {hiddenCount > 0
-            ? `有 ${hiddenCount} 条意向因受众裁决被隐藏——不是没有。`
-            : '未来 7 天还没有有来源的意向。'}
+          {hiddenCount > 0 ? '暂无可见意向' : '暂无意向'}
         </p>
       ) : (
         <ul className="tl-intents__list">
@@ -603,7 +567,7 @@ export function DreamCardView({ dream }: { dream: DreamCard | null | undefined }
     <section className="tl-dream" aria-label="梦" data-testid="tl-dream" data-dream-view={view}>
       <h3 className="tl-dream__title">梦</h3>
       {view === 'none' ? (
-        <p className="tl-dream__none">梦没有记录。</p>
+        <p className="tl-dream__none">暂无梦境记录。</p>
       ) : null}
       {view === 'restricted' && dream ? (
         <>
@@ -613,10 +577,9 @@ export function DreamCardView({ dream }: { dream: DreamCard | null | undefined }
                 模拟梦景
               </span>
             ) : null}
-            <span className="tl-dream__meta">记录存在（状态 {dream.status}）</span>
           </div>
           <p className="tl-dream__restricted" data-testid="tl-dream-restricted">
-            梦是角色私有内容，你看不到正文。
+            私密梦境，正文已隐藏。
           </p>
         </>
       ) : null}
@@ -628,16 +591,15 @@ export function DreamCardView({ dream }: { dream: DreamCard | null | undefined }
                 模拟梦景
               </span>
             ) : null}
-            <span className="tl-dream__meta">状态 {dream.status}</span>
           </div>
           {dream.status === 'no_dream' ? (
-            <p className="tl-dream__none">这一晚的报告写着：没有梦。</p>
+            <p className="tl-dream__none">当晚没有梦。</p>
           ) : null}
           {dream.title ? <p className="tl-dream__heading">{dream.title}</p> : null}
           {dream.narrative ? (
             <p className="tl-dream__text">{dream.narrative}</p>
           ) : dream.status !== 'no_dream' ? (
-            <p className="tl-dream__none">正文是空的——记录有过，但没留下内容。</p>
+            <p className="tl-dream__none">未记录正文。</p>
           ) : null}
         </>
       ) : null}
@@ -659,60 +621,52 @@ export function LifeTimeline({ timeline, now, defaultCollapsed, onRetry }: LifeT
   return (
     <section className="tl" data-testid="life-timeline" data-state={timeline.state}>
       <TimelineHeader timeline={timeline} onRetry={onRetry} />
-      {timeline.state === 'unavailable' ? (
-        <p className="tl-unavailable" data-testid="tl-unavailable">
-          这一次读取出错，时间轴内容拿不到。这不代表她今天没有安排——请稍后重试。
-        </p>
-      ) : (
+      {timeline.state !== 'unavailable' ? (
         <>
-          <div className="tl-plans">
-            <h3 className="tl-plans__title">今日计划</h3>
-            <p className="tl-plans__hint">时段表示预计安排；挨着的活动只是按时间排在一起，不代表计划被执行。</p>
-            {timeline.segments.length === 0 ? (
-              <p className="tl-plans__empty">{segmentEmptyText(timeline)}</p>
-            ) : (
-              <TimelineTrack
-                segments={timeline.segments}
-                bySegment={merged.bySegment}
-                timeZone={timeZone}
-                timeline={timeline}
-                now={at}
-                defaultCollapsed={defaultCollapsed ?? []}
-              />
-            )}
-            {merged.loose.length > 0 ? (
-              <section className="tl-loose" data-testid="tl-loose">
-                <h4 className="tl-loose__title">不属于任何时段</h4>
-                <ul className="tl-loose__list">
-                  {merged.loose.map((record) => (
-                    <RecordRow
-                      key={record.fact.activity_id}
-                      record={record}
-                      now={at}
-                      timeZone={timeZone}
-                      timeline={timeline}
-                      loose
-                      testIdPrefix="tl-fact-loose"
-                    />
-                  ))}
-                </ul>
-              </section>
-            ) : null}
-            <UnplannedPeriods timeline={timeline} />
-          </div>
-          <TimelineChecks
-            checks={merged.checks}
-            hiddenCount={timeline.hidden_fact_count}
-            timeZone={timeZone}
-          />
+          {timeline.segments.length || merged.loose.length || timeline.unplanned ? (
+            <div className="tl-plans">
+              {timeline.segments.length > 0 ? (
+                <>
+                  <h3 className="tl-plans__title">今日计划</h3>
+                  <TimelineTrack
+                    segments={timeline.segments}
+                    bySegment={merged.bySegment}
+                    timeZone={timeZone}
+                    timeline={timeline}
+                    now={at}
+                    defaultCollapsed={defaultCollapsed ?? []}
+                  />
+                </>
+              ) : null}
+              {merged.loose.length > 0 ? (
+                <section className="tl-loose" data-testid="tl-loose">
+                  <h4 className="tl-loose__title">不属于任何时段</h4>
+                  <ul className="tl-loose__list">
+                    {merged.loose.map((record) => (
+                      <RecordRow
+                        key={record.fact.activity_id}
+                        record={record}
+                        now={at}
+                        timeZone={timeZone}
+                        timeline={timeline}
+                        loose
+                        testIdPrefix="tl-fact-loose"
+                      />
+                    ))}
+                  </ul>
+                </section>
+              ) : null}
+              <UnplannedPeriods timeline={timeline} />
+            </div>
+          ) : null}
+          <TimelineChecks checks={merged.checks} timeZone={timeZone} />
           <IntentSection
             intents={timeline.intents}
-            horizonUnplanned={timeline.horizon_unplanned}
             hiddenCount={timeline.hidden_intent_count}
           />
           <DreamCardView dream={timeline.dream} />
         </>
-      )}
+      ) : null}
     </section>
   );
 }
@@ -767,8 +721,7 @@ export function GenerateScheduleButton({
           {outlineButtonLabel(action, busy)}
         </button>
         <span className="tl-gen__day" data-testid="tl-generate-day">
-          {action === 'regenerate' ? '按现在的情况重排' : '目标日（她的计划日）'}：
-          <strong>{planDay}</strong>
+          计划日 <strong>{planDay}</strong>
         </span>
       </div>
 
@@ -899,10 +852,6 @@ export function LifeTimelinePanel({
   );
 
   const action = scheduleActionFor(timeline?.plan_state, timeline?.state);
-  const idleHint =
-    action === 'none'
-      ? '这一次读不到时间轴，暂时不能生成；读取成功后再试。'
-      : outlineIdleHint(action);
   const busy = timeline !== null && (view.phase === 'submitting' || view.phase === 'polling');
 
   const start = (force: boolean) => {
@@ -911,7 +860,7 @@ export function LifeTimelinePanel({
     void scheduler.submit(timeline.plan_day, force);
   };
 
-  const status = view.phase === 'idle' ? idleHint : view.note;
+  const status = view.phase === 'idle' ? null : view.note;
   const statusTone: 'info' | 'error' =
     view.phase === 'error' || view.phase === 'failed' || view.phase === 'timeout'
       ? 'error'
