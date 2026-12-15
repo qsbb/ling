@@ -22,6 +22,7 @@ from ling.api.errors import LingError
 from ling.api.guards import OwnerAuth, OwnerWrite
 from ling.api.routes.onebot_intake import intake_status, participation_status, reverse_status
 from ling.api.routes.onebot_intake import router as intake_router
+from ling.api.routes.onebot_transport import router as transport_router
 from ling.contracts.v1 import ErrorCode
 from ling.infra.models import (
     Message,
@@ -35,6 +36,7 @@ logger = logging.getLogger("ling.api.onebot")
 
 router = APIRouter(prefix="/v1/onebot", tags=["onebot"])
 router.include_router(intake_router)
+router.include_router(transport_router)
 
 
 def _connector(request: Request, instance_id: str = "default"):  # noqa: ANN202
@@ -58,8 +60,10 @@ async def onebot_events(request: Request, instance_id: str = "default") -> JSONR
     注意：业务失败也返回 200（规范里只有鉴权/格式错误才用非 200），
     否则 OneBot 会反复重投同一条事件。
     """
-    body = await request.body()
     connector = _connector(request, instance_id)
+    if getattr(connector, "single_ws", False):
+        raise LingError(ErrorCode.not_found, "此实例未启用 HTTP 上报", status_code=404)
+    body = await request.body()
     headers = {k: v for k, v in request.headers.items()}
 
     if not await connector.verify_inbound(

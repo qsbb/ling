@@ -744,15 +744,7 @@ async def _connector_field_views(
     from ling.settings import connector_fields as cf
     from ling.settings import connector_overrides as ov
 
-    # env 基线（不含任何 DB 覆盖）：构造 dataclass 只为让解析器拿到
-    # OneBotConfig / QQBotConfig 那一层的 env 值。
-    env_only_onebot = await ov.resolve_field_values(
-        session,
-        scope=cf.SCOPE_ONEBOT,
-        settings=settings,
-        include_secrets=False,
-        use_overrides=False,
-    )
+    # QQ 官方机器人的环境变量基线不含数据库覆盖。
     env_only_qqbot = await ov.resolve_field_values(
         session,
         scope=cf.SCOPE_QQBOT,
@@ -760,7 +752,7 @@ async def _connector_field_views(
         include_secrets=False,
         use_overrides=False,
     )
-    onebot_cfg = ov.build_onebot_config_from(env_only_onebot.fields_by_key())
+    # 字段视图保留休眠值及来源，不能用剔除休眠字段后的运行时对象反推基线。
     qqbot_cfg = ov.build_qqbot_config_from(env_only_qqbot.fields_by_key())
 
     out: dict[str, list[dict[str, object]]] = {}
@@ -770,7 +762,6 @@ async def _connector_field_views(
             scope=scope,
             instance_id=(instances or {}).get(scope, DEFAULT_INSTANCE_ID),
             settings=access_baseline if scope == cf.SCOPE_ACCESS else settings,
-            onebot=onebot_cfg,
             qqbot=qqbot_cfg,
             include_secrets=False,
         )
@@ -922,16 +913,31 @@ async def get_connectors(
         selected = live[scope]
         resolved = await ov.resolve_field_values(
             session, scope=scope, instance_id=selected, settings=settings,
-            box=getattr(request.app.state, "secret_box", None), include_secrets=True,
+            box=getattr(request.app.state, "secret_box", None), include_secrets=scope != cf.SCOPE_ONEBOT,
         )
         values = resolved.fields_by_key()
+        if scope == cf.SCOPE_ONEBOT:
+            # 仅供状态视图判断是否已填。普通 GET 不解密、不发探测。
+            for key, state in resolved.fields.items():
+                if state.spec.kind == cf.KIND_SECRET:
+                    values[key] = "configured" if state.configured else None
         runtime = getattr(request.app.state, "connector_runtime", None)
         components = runtime.components(scope, selected) if runtime is not None and hasattr(runtime, "components") else {}
         if selected == DEFAULT_INSTANCE_ID:
             components = {name: getattr(request.app.state, name, None) for name in (
                 "onebot_connector", "onebot_ws_server", "onebot_ws", "qqbot_gateway",
             )}
-        runtime_settings = ov.ConnectorRuntimeSettings().with_values(scope, values)
+        try:
+            runtime_settings = ov.ConnectorRuntimeSettings().with_values(scope, values)
+        except cf.FieldError:
+            # 环境变量出错时保留可编辑视图，禁止按旧模式猜测运行状态。
+            views.append({
+                "id": scope, "label": "OneBot", "configured": False, "enabled": False,
+                "status": "not_configured", "status_reason": "onebot_transport_invalid",
+                "status_message": "接入配置无效，请检查连接方式。",
+                "guidance": "选择有效的连接方式并保存此实例。",
+            })
+            continue
         view_settings = SimpleNamespace(**vars(settings))
         for spec in cf.fields_for(scope):
             attr = ov._SETTINGS_ATTRS.get(spec.key)
@@ -1046,6 +1052,22 @@ class ConnectorChangeBody(BaseModel):
 
     set: dict[str, object] = Field(default_factory=dict)
     clear: list[str] = Field(default_factory=list)
+    transport_check_id: str | None = Field(default=None, min_length=1, max_length=256)
+
+
+def _connector_generation(request: Request) -> int | None:
+    raw = request.headers.get("if-match")
+    if raw is None:
+        return None
+    value = raw.strip()
+    if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
+        value = value[1:-1]
+    if not value.isascii() or not value.isdecimal() or len(value) > 20:
+        raise LingError(
+            ErrorCode.invalid_request, "If-Match 必须是代际号（整数）",
+            status_code=422, detail="invalid_field",
+        )
+    return int(value)
 
 
 def _connector_service(request: Request, auth: object, session: AsyncSession):  # noqa: ANN202
@@ -1263,6 +1285,7 @@ async def set_connector_instance_enabled(
     try:
         row = await _connector_service(request, auth, session).set_running(
             session, scope=scope, instance_id=instance_id, enabled=body.enabled,
+            expected_generation=_connector_generation(request),
         )
     except ConnectorInstanceError as exc:
         raise _instance_error(exc) from exc
@@ -1306,6 +1329,7 @@ async def delete_connector_instance(
     try:
         row = await _connector_service(request, auth, session).set_running(
             session, scope=scope, instance_id=instance_id, enabled=False, delete=True,
+            expected_generation=_connector_generation(request),
         )
     except ConnectorInstanceError as exc:
         raise _instance_error(exc) from exc
@@ -1390,18 +1414,7 @@ async def put_connector_config(
         ) from exc
 
     # If-Match：设计 §6 要求并发保存只有一个赢家。
-    raw_generation = request.headers.get("if-match") or request.headers.get("If-Match")
-    expected: int | None = None
-    if raw_generation is not None:
-        try:
-            expected = int(str(raw_generation).strip().strip('"'))
-        except ValueError as exc:
-            raise LingError(
-                ErrorCode.invalid_request,
-                "If-Match 必须是代际号（整数）",
-                status_code=422,
-                detail="invalid_field",
-            ) from exc
+    expected = _connector_generation(request)
 
     try:
         change = ChangeRequest.build(scope, body.model_dump())
@@ -1415,6 +1428,17 @@ async def put_connector_config(
         ) from exc
 
     service = _connector_service(request, auth, session)
+    actor_id = str(getattr(getattr(auth, "user", None), "subject_id", "") or "")
+
+    def check_transport(generation: int, current: dict, effective: dict) -> bool:
+        if not body.transport_check_id:
+            return False
+        from ling.api.routes.onebot_transport import consume_transport_check
+
+        return consume_transport_check(
+            request, target_instance, body.transport_check_id, generation, actor_id, current, effective,
+        )
+
     try:
         result = await service.apply(
             session,
@@ -1422,7 +1446,8 @@ async def put_connector_config(
             instance_id=target_instance,
             change=change,
             expected_generation=expected,
-            actor_id=str(getattr(getattr(auth, "user", None), "subject_id", "") or ""),
+            actor_id=actor_id,
+            transport_check=check_transport,
         )
     except ConnectorInstanceError as exc:
         raise _instance_error(exc) from exc

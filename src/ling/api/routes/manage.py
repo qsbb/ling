@@ -3001,28 +3001,25 @@ async def attention_stats(auth: CurrentAuth, session: DbSession) -> dict:
 
 
 @router.get("/channels")
-async def list_channels(auth: CurrentAuth, settings: SettingsDep) -> dict:
+async def list_channels(request: Request, auth: CurrentAuth, settings: SettingsDep, session: DbSession) -> dict:
     from connectors.wechat import describe_account_types
 
-    from ling.capabilities.channels import onebot_config
+    from ling.capabilities.channels import channel_connectivity
 
-    # OneBot 的能力位是**平台探测结果**，不是用户偏好：
-    # 配了 LING_ONEBOT_PROACTIVE=1 但平台不给权限，照样发不出去。
-    # 因此这里只报只读状态（editable=False），设置界面不得把它做成开关。
-    onebot = onebot_config()
+    connectivity = await channel_connectivity(session, settings=settings, app=request.app)
+    onebot = next(item for item in connectivity if item["channel"] == "onebot")
+    runtime = getattr(request.app.state, "connector_runtime", None)
+    caps = [c.capabilities() for c in runtime.connectors("onebot")] if runtime else []
     return {
         "web": {"enabled": True, "status": "Web 已实测", "capabilities": ["text", "streaming"]},
         "onebot": {
-            "enabled": settings.qq_enabled,
-            "status": "适配器已配置" if onebot.api_base else "未配置 api_base",
+            "enabled": any(c.enabled for c in caps),
+            "status": "已配置，连接详情请查看接入设置" if onebot["configured"] else "尚未配置接入",
             "capabilities_readonly": {
-                "supports_group": onebot.supports_group,
-                "supports_proactive": onebot.supports_proactive,
+                "supports_group": any(c.enabled and c.supports_group for c in caps),
+                "supports_proactive": onebot["proactive_ready"],
             },
-            "note": (
-                "能力位是平台权限探测结果，只读展示、不可在设置里开关。"
-                "要改请调整部署环境变量后重启；声明了但平台不给权限，仍按不可达处理。"
-            ),
+            "note": "实际接收和发送还需核对当前实例、登录账号和操作权限。",
         },
         "qq": {
             "enabled": settings.qq_enabled,

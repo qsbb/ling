@@ -37,7 +37,13 @@ from dataclasses import dataclass
 from typing import Any
 
 from ling.infra.models import DEFAULT_INSTANCE_ID
-from ling.settings.connector_service import ConnectorServiceError, SwapOutcome
+from ling.settings.connector_service import (
+    ConnectorServiceError,
+    SwapOutcome,
+    check_onebot_resources,
+    validate_full,
+    validate_instance_config,
+)
 
 logger = logging.getLogger("ling.kernel.connector_runtime")
 
@@ -97,6 +103,18 @@ class ConnectorRuntime:
     def snapshot(self, scope: str, instance_id: str = DEFAULT_INSTANCE_ID) -> dict[str, Any]:
         """当前构造参数的进程内副本，仅供重建与状态解析，禁止输出或序列化。"""
         return dict(self._effective.get((scope, instance_id)) or {})
+
+    def publish_onebot_generation(
+        self, instance_id: str, generation: int, values: dict[str, Any],
+    ) -> None:
+        """API 本地投递与 Worker 代理按同一代际验收，包括只更新休眠字段的修订。"""
+        connector = self.connector("onebot", instance_id)
+        if connector is not None:
+            connector._ling_config_generation = generation
+            self._effective[("onebot", instance_id)] = dict(values)
+            if getattr(connector, "_ling_ws_candidate", False):
+                connector._ling_ws_candidate = False
+                connector.ws_transport.published.set()
 
     def register_factory(
         self, scope: str, factory: Callable[[str, dict[str, Any]], Awaitable[SwapPlan]]
@@ -178,6 +196,20 @@ class ConnectorRuntime:
 
     def validate(self, scope: str, instance_id: str, values: dict[str, Any]) -> None:
         namespace_key = f"LING_{scope.upper()}_INSTANCE_ID"
+        if scope == "onebot":
+            validate_full(scope, values)
+            # 首次确认账号时，不能把当前连接观察到的 A 误存成 B。
+            current = self.snapshot(scope, instance_id)
+            account = values.get("LING_ONEBOT_SELF_ID")
+            if (not current.get("LING_ONEBOT_SELF_ID") and account
+                    and current.get("LING_ONEBOT_TRANSPORT") in {"forward_ws", "reverse_ws"}):
+                transport = getattr(self.connector(scope, instance_id), "ws_transport", None)
+                detected = transport.status().get("account_id") if transport else None
+                if detected and str(detected) != str(account):
+                    raise ConnectorServiceError(
+                        "account_conflict", "连接识别出的账号不同，请核对当前登录号",
+                        field_name="LING_ONEBOT_SELF_ID", status_code=409,
+                    )
         for (other_scope, other_id), other in self._effective.items():
             if (other_scope, other_id) == (scope, instance_id):
                 continue
@@ -187,21 +219,38 @@ class ConnectorRuntime:
                     "invalid_config", "账号命名空间已由另一个实例使用", field_name=namespace_key
                 )
             if scope == other_scope == "onebot":
-                port = values.get("LING_ONEBOT_WS_PORT")
-                if port and str(port) == str(other.get("LING_ONEBOT_WS_PORT") or ""):
-                    raise ConnectorServiceError(
-                        "invalid_config", "监听端口已由另一个实例使用",
-                        field_name="LING_ONEBOT_WS_PORT",
-                    )
+                check_onebot_resources(values, other)
 
     async def apply(
         self, scope: str, *, values: dict[str, Any], operation_id: str,
-        instance_id: str = DEFAULT_INSTANCE_ID,
+        instance_id: str = DEFAULT_INSTANCE_ID, generation: int | None = None,
     ) -> SwapOutcome:
+        if scope == "onebot" and operation_id == "startup":
+            # 不持运行时锁等数据库。旧组合优先恢复，新模式不能抢占已用账号。
+            try:
+                validate_full(scope, values)
+                if values.get("LING_ONEBOT_TRANSPORT", "legacy") != "legacy":
+                    from ling.infra.db import session_scope
+
+                    async with session_scope() as session:
+                        await validate_instance_config(
+                            session, scope=scope, instance_id=instance_id, values=values,
+                            settings=self._app.state.settings, box=self._app.state.secret_box,
+                        )
+            except ConnectorServiceError as exc:
+                return SwapOutcome(ok=False, error_code=exc.code, error_safe=exc.message)
         async with self._lock:
-            self.validate(scope, instance_id, values)
-            return await self._apply(scope, values=values, operation_id=operation_id,
-                                     instance_id=instance_id)
+            try:
+                self.validate(scope, instance_id, values)
+            except ConnectorServiceError as exc:
+                if operation_id != "startup":
+                    raise
+                return SwapOutcome(ok=False, error_code=exc.code, error_safe=exc.message)
+            outcome = await self._apply(scope, values=values, operation_id=operation_id,
+                                        instance_id=instance_id)
+            if outcome.ok and scope == "onebot" and generation is not None:
+                self.publish_onebot_generation(instance_id, generation, values)
+            return outcome
 
     async def _apply(
         self, scope: str, *, values: dict[str, Any], operation_id: str,
@@ -227,6 +276,28 @@ class ConnectorRuntime:
             timings["listener_ready_at"] = round(time.monotonic() - started, 4)
             return SwapOutcome(ok=True, health="ok", timings=timings, stop_calls=0)
 
+        previous = old_instances.get("onebot_connector")
+        if (scope == "onebot" and previous is not None and getattr(previous, "single_ws", False)
+                and values.get("LING_ONEBOT_TRANSPORT", "legacy") in {"http", "legacy"}):
+            # 恢复 HTTP 只依赖已固定的账号和原 API，不要求故障中的 WS 仍在线。
+            # 必须在 stop 之前核对，避免一次错误的地址或超时中断原连接。
+            from connectors.onebot.connector import OneBotV11Connector
+
+            from ling.settings.connector_overrides import build_onebot_config_from
+
+            expected = previous.configured_account_id
+            try:
+                probe = OneBotV11Connector(build_onebot_config_from(values))
+                verified = (expected and expected == probe.configured_account_id
+                            and await probe.verified_recovery_receiver(refresh=True) == expected)
+            except (Exception, asyncio.CancelledError):
+                verified = False
+            if not verified:
+                return SwapOutcome(
+                    ok=False, error_code="onebot_http_identity_unverified",
+                    error_safe="无法确认原 HTTP 服务的登录号，请核对账号、地址和凭据。原连接未变。",
+                    stop_calls=0,
+                )
         stop_calls = 0
         timings["disconnect_started_at"] = round(time.monotonic() - started, 4)
         try:
@@ -265,6 +336,9 @@ class ConnectorRuntime:
             self._instances[key] = rollback_instances
             self._effective[key] = old_values
             self._publish(scope, instance_id, rollback_instances)
+            old_generation = getattr(previous, "_ling_config_generation", None)
+            if scope == "onebot" and old_generation is not None:
+                self.publish_onebot_generation(instance_id, old_generation, old_values)
             return SwapOutcome(
                 ok=False,
                 health="degraded",

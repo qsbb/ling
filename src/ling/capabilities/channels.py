@@ -32,6 +32,9 @@ def onebot_config():  # noqa: ANN201
         part.strip().lower() for part in raw_hosts.split(",") if part.strip()
     )
     return OneBotConfig(
+        transport=os.environ.get("LING_ONEBOT_TRANSPORT") or "legacy",
+        ws_listener=os.environ.get("LING_ONEBOT_WS_LISTENER") or "shared",
+        ws_client_token=os.environ.get("LING_ONEBOT_WS_CLIENT_TOKEN") or None,
         api_base=os.environ.get("LING_ONEBOT_API_BASE", "http://127.0.0.1:5700"),
         access_token=os.environ.get("LING_ONEBOT_ACCESS_TOKEN") or None,
         secret=os.environ.get("LING_ONEBOT_SECRET") or None,
@@ -271,13 +274,25 @@ async def load_window_connector(
             config = await ov.resolve_field_values(
                 session, scope=channel, instance_id=instance_id, settings=settings,
                 box=box, include_secrets=True,
+                onebot=onebot_config() if channel == "onebot" else None,
             )
             values = config.fields_by_key()
             if str(values.get(f"LING_{channel.upper()}_INSTANCE_ID") or "") != namespace:
                 continue
             if channel == "onebot":
                 from connectors.onebot.connector import OneBotV11Connector
-                connector = OneBotV11Connector(ov.build_onebot_config_from(values))
+
+                from ling.kernel.onebot_ipc import worker_connector
+
+                bot_instance = OneBotV11Connector(ov.build_onebot_config_from(values))
+                if bot_instance.single_ws:
+                    if settings.node_role != "hub" or not bot_instance.configured_account_id:
+                        return None
+                    connector = await worker_connector(
+                        bot_instance, settings, instance_id, config.generation, values,
+                    )
+                else:
+                    connector = bot_instance
             else:
                 if not config.flag("LING_QQBOT_ENABLED"):
                     return None
@@ -320,13 +335,20 @@ async def channel_connectivity(session, *, settings: object, app: Any) -> list[d
                 configured |= (fields["LING_QQBOT_APP_ID"].configured
                                and fields["LING_QQBOT_CLIENT_SECRET"].configured)
             else:
-                configured |= bool(resolved.text("LING_ONEBOT_WS_URL")
+                configured |= bool(resolved.text("LING_ONEBOT_TRANSPORT") in {"reverse_ws", "forward_ws", "http"}
+                                   or fields["LING_ONEBOT_WS_URL"].configured
                                    or fields["LING_ONEBOT_SECRET"].configured
                                    or resolved.text("LING_ONEBOT_SOURCE_IPS")
                                    or resolved.text("LING_ONEBOT_WS_PORT"))
         connectors = runtime.connectors(scope) if runtime is not None else ()
-        proactive_ready = any(c.capabilities().enabled and c.capabilities().supports_proactive
-                              for c in connectors)
+        from ling.kernel.onebot_ipc import worker_status
+
+        proactive_ready = any(
+            c.capabilities().enabled and c.capabilities().supports_proactive
+            and (not getattr(c, "single_ws", False)
+                 or worker_status(app, c._ling_instance_key[1]) == "ready")
+            for c in connectors
+        )
         result.append({
             "channel": scope,
             "configured": configured,

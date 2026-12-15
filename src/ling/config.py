@@ -43,6 +43,16 @@ def _int(name: str, default: int) -> int:
     return int(raw)
 
 
+def _onebot_port() -> int | None:
+    # 只有独立监听和旧组合会使用它。原始值由接入器按生效配置校验，
+    # 休眠的旧端口配置不应导致整个 API 在读取 Settings 时退出。
+    raw = os.environ.get("LING_ONEBOT_WS_PORT")
+    try:
+        return int(raw) if raw else None
+    except ValueError:
+        return None
+
+
 def _node_role() -> Literal["hub", "edge"]:
     raw = (os.environ.get("LING_NODE_ROLE") or "hub").strip().lower()
     if not raw:
@@ -179,24 +189,26 @@ class Settings:
     onebot_fresh_mention_route: str = field(
         default_factory=lambda: os.environ.get("LING_ONEBOT_FRESH_MENTION_ROUTE", "")
     )
-    # OneBot WS **服务端**（推荐）：ling 监听，NapCat 作为客户端连过来。
-    # 实测这个方向能稳定收到消息事件；反向（ling 当客户端连 NapCat）
-    # 只收得到心跳，收不到消息事件。
-    onebot_ws_port: int | None = field(
-        default_factory=lambda: (
-            int(os.environ["LING_ONEBOT_WS_PORT"])
-            if os.environ.get("LING_ONEBOT_WS_PORT")
-            else None
-        )
+    # 未声明接法的已有部署继续运行旧组合。只有新建向导显式选择单连接。
+    onebot_transport: str = field(
+        default_factory=lambda: os.environ.get("LING_ONEBOT_TRANSPORT") or "legacy"
     )
+    onebot_ws_listener: str = field(
+        default_factory=lambda: os.environ.get("LING_ONEBOT_WS_LISTENER") or "shared"
+    )
+    onebot_ws_client_token: str | None = field(
+        default_factory=lambda: os.environ.get("LING_ONEBOT_WS_CLIENT_TOKEN") or None,
+        repr=False,
+    )
+    onebot_ws_port: int | None = field(default_factory=_onebot_port)
     onebot_ws_token: str | None = field(
-        default_factory=lambda: os.environ.get("LING_ONEBOT_WS_TOKEN") or None
+        default_factory=lambda: os.environ.get("LING_ONEBOT_WS_TOKEN") or None, repr=False
     )
-    # OneBot 反向 WebSocket 入站地址（如 ws://192.0.2.10:13001）。
+    # OneBot 正向 WebSocket 地址（如 ws://192.0.2.10:13001）。
     # **配了它就不需要 HTTP 上报，也不需要 LING_HOST=0.0.0.0**——
     # ling 主动连出去，本机不必开放任何入站端口。
     onebot_ws_url: str | None = field(
-        default_factory=lambda: os.environ.get("LING_ONEBOT_WS_URL") or None
+        default_factory=lambda: os.environ.get("LING_ONEBOT_WS_URL") or None, repr=False
     )
     # Pilot ordinary OneBot group participation: explicit window allowlist + off/shadow/on.
     onebot_focused_group_mode: str = field(

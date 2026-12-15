@@ -31,11 +31,12 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy import text as sql_text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -76,11 +77,14 @@ SAFE_ERRORS: dict[str, str] = {
 
 #: 哪些字段属于"监听类"，变更后需要重建 OneBot 的 WS 组件
 ONEBOT_LISTEN_KEYS = frozenset(
-    {"LING_ONEBOT_WS_PORT", "LING_ONEBOT_WS_TOKEN", "LING_ONEBOT_WS_HOST"}
+    {"LING_ONEBOT_WS_PORT", "LING_ONEBOT_WS_TOKEN", "LING_ONEBOT_WS_HOST", "LING_ONEBOT_WS_LISTENER",
+     "LING_ONEBOT_TRANSPORT"}
 )
 ONEBOT_OUTBOUND_KEYS = frozenset(
-    {"LING_ONEBOT_WS_URL", "LING_ONEBOT_API_BASE", "LING_ONEBOT_ACCESS_TOKEN", "LING_ONEBOT_SELF_ID"}
+    {"LING_ONEBOT_WS_URL", "LING_ONEBOT_API_BASE", "LING_ONEBOT_ACCESS_TOKEN", "LING_ONEBOT_SELF_ID",
+     "LING_ONEBOT_WS_CLIENT_TOKEN", "LING_ONEBOT_TRANSPORT"}
 )
+_NEW_KEYS = frozenset({"LING_ONEBOT_TRANSPORT", "LING_ONEBOT_WS_LISTENER", "LING_ONEBOT_WS_CLIENT_TOKEN"})
 
 
 class ConnectorServiceError(Exception):
@@ -229,6 +233,28 @@ def _spec_or_422(key: str) -> cf.FieldSpec:
         ) from exc
 
 
+def _validate_onebot_transport(values: dict[str, Any]) -> dict[str, Any]:
+    try:
+        active = ov.onebot_active_values(values)
+        mode = active["LING_ONEBOT_TRANSPORT"]
+        account = active.get("LING_ONEBOT_SELF_ID")
+        if mode != "legacy" and account and (
+            not isinstance(account, str) or not account.isascii() or not account.isdecimal()
+            or account.startswith("0") or len(account) > 32
+        ):
+            raise cf.FieldError("LING_ONEBOT_SELF_ID", "机器人 QQ 号须为不带前导零的正整数")
+        if (mode == "reverse_ws" and active["LING_ONEBOT_WS_LISTENER"] == "dedicated"
+                and not active.get("LING_ONEBOT_WS_PORT")):
+            raise cf.FieldError("LING_ONEBOT_WS_PORT", "请填写独立监听端口")
+        if mode == "forward_ws":
+            cf.check_forward_url(str(active.get("LING_ONEBOT_WS_URL") or ""))
+        if mode == "http" and not active.get("LING_ONEBOT_API_BASE"):
+            raise cf.FieldError("LING_ONEBOT_API_BASE", "请填写 OneBot 的 HTTP API 地址")
+        return active
+    except cf.FieldError as exc:
+        raise ConnectorServiceError("invalid_field", exc.reason, field_name=exc.field) from exc
+
+
 def validate_full(scope: str, values: dict[str, Any]) -> None:
     """校验**合并后的完整有效配置**（不是只校验这次改的那几项）。
 
@@ -236,6 +262,8 @@ def validate_full(scope: str, values: dict[str, Any]) -> None:
     （如白名单模式没有名单，会把所有正常消息也挡掉）。
     只校验增量的话，这些要到切换时才发现，代价是白停一次连接。
     """
+    if scope == cf.SCOPE_ONEBOT:
+        values = _validate_onebot_transport(values)
     for spec in cf.fields_for(scope):
         raw = values.get(spec.key)
         if raw is None or raw == "":
@@ -262,10 +290,80 @@ def validate_full(scope: str, values: dict[str, Any]) -> None:
             )
 
 
+def _require_generation(expected: int | None, generation: int) -> None:
+    if expected is None or expected != generation:
+        raise ConnectorServiceError(
+            "generation_conflict", "请刷新这个实例后携带当前配置代际再操作", status_code=409,
+        )
+
+
 async def lock_instance_resources(session: AsyncSession, scope: str, instance_id: str) -> None:
     for key in (f"connector:{scope}:{instance_id}", "connector-resources"):
         await session.execute(
             sql_text("SELECT pg_advisory_xact_lock(hashtext(:k))"), {"k": key},
+        )
+
+
+def check_onebot_resources(values: dict[str, Any], other: dict[str, Any]) -> None:
+    """相同命名空间之外，还要避免新接法抢占旧监听或同一机器人。"""
+    first = ov.onebot_active_values(values)
+    try:
+        second = ov.onebot_active_values(other)
+    except cf.FieldError:
+        # 对方接法无效，无法启动监听。不阻塞本实例修复或启动。
+        return
+    port = first.get("LING_ONEBOT_WS_PORT")
+    other_port = second.get("LING_ONEBOT_WS_PORT")
+    if port and other_port and str(port).lstrip("0") == str(other_port).lstrip("0"):
+        raise ConnectorServiceError(
+            "invalid_config", "监听端口已由另一个实例使用", field_name="LING_ONEBOT_WS_PORT",
+        )
+    account = str(first.get("LING_ONEBOT_SELF_ID") or "").strip().lstrip("0")
+    if first["LING_ONEBOT_TRANSPORT"] == second["LING_ONEBOT_TRANSPORT"] == "legacy":
+        return
+    if account and account == str(second.get("LING_ONEBOT_SELF_ID") or "").strip().lstrip("0"):
+        raise ConnectorServiceError(
+            "account_conflict", "此 QQ 号已由另一个实例使用，请先停用原实例",
+            field_name="LING_ONEBOT_SELF_ID", status_code=409,
+        )
+
+
+async def _validate_account_history(
+    session: AsyncSession, *, actor: str, instance: str, namespace: str,
+    current: dict[str, Any], values: dict[str, Any],
+) -> None:
+    from ling.infra.models import ActorAccount, OneBotRecoveryReceiver, Window
+    from ling.kernel.onebot_recovery import _account_digest
+
+    account = str(values.get("LING_ONEBOT_SELF_ID") or "").strip()
+    previous = str(current.get("LING_ONEBOT_SELF_ID") or "").strip()
+    if previous == account and (values.get("LING_ONEBOT_TRANSPORT") or "legacy") == (
+        current.get("LING_ONEBOT_TRANSPORT") or "legacy"
+    ) == "legacy":
+        return
+    binding = await session.get(OneBotRecoveryReceiver, (actor, instance))
+    history = select(Window.platform_account_ref).where(
+        Window.actor_id == actor,
+        or_(
+            and_(Window.origin_scope == "onebot", Window.origin_instance_id == instance),
+            and_(Window.channel == "onebot", Window.origin_instance_id.is_(None),
+                 Window.title.startswith(namespace + ":", autoescape=True)),
+        ),
+    )
+    # 最多只有 NULL 与目标号两种值可通过。第三种值出现时一定有冲突。
+    accounts = set((await session.scalars(history.distinct().limit(3))).all())
+    has_binding = bool(binding or accounts or await session.scalar(select(ActorAccount.id).where(
+        ActorAccount.connector_instance == namespace,
+    ).limit(1)))
+    if not has_binding:
+        return
+    if (not account or (previous and previous != account)
+            or (binding and binding.account_digest != _account_digest(account))
+            or any(known and known != account for known in accounts)
+            or (not previous and not binding and account not in accounts)):
+        raise ConnectorServiceError(
+            "account_history_conflict", "此实例已有绑定或会话，不能更换或清除登录号。请核对原账号或创建新实例",
+            field_name="LING_ONEBOT_SELF_ID", status_code=409,
         )
 
 
@@ -291,6 +389,17 @@ async def validate_instance_config(
         box=box, include_secrets=True,
     )
     old_namespace = current.text(namespace_key)
+    if scope == cf.SCOPE_ONEBOT:
+        await _validate_account_history(
+            session, actor=getattr(settings, "actor_id", "actor_ling"), instance=instance_id,
+            namespace=old_namespace or namespace, current=current.fields_by_key(), values=values,
+        )
+        port = ov.onebot_active_values(values).get("LING_ONEBOT_WS_PORT")
+        if (target is None or target.enabled) and port and int(port) == getattr(settings, "port", None):
+            raise ConnectorServiceError(
+                "invalid_config", "端口已由 Web 服务使用，请选择共享监听或更换独立端口",
+                field_name="LING_ONEBOT_WS_PORT",
+            )
     if old_namespace and old_namespace != namespace:
         from ling.infra.models import ActorAccount, Window
 
@@ -339,15 +448,10 @@ async def validate_instance_config(
                 raise ConnectorServiceError(
                     "invalid_config", "账号命名空间已由另一个实例使用", field_name=namespace_key
                 )
-            port = str(values.get("LING_ONEBOT_WS_PORT") or "")
             if (target is None or target.enabled) and (protocol, other_id) in running and (
-                scope == protocol == cf.SCOPE_ONEBOT and port and port == str(
-                candidate.get("LING_ONEBOT_WS_PORT") or ""
-            )):
-                raise ConnectorServiceError(
-                    "invalid_config", "监听端口已由另一个实例使用",
-                    field_name="LING_ONEBOT_WS_PORT",
-                )
+                scope == protocol == cf.SCOPE_ONEBOT
+            ):
+                check_onebot_resources(values, candidate)
 
 
 # ---------------------------------------------------------------- 合并
@@ -432,9 +536,16 @@ class ConnectorConfigService:
             include_secrets=include_secrets,
         )
 
+    def _publish_generation(
+        self, scope: str, instance_id: str, generation: int, values: dict[str, Any],
+    ) -> None:
+        publish = getattr(self._runtime, "publish_onebot_generation", None)
+        if scope == cf.SCOPE_ONEBOT and callable(publish):
+            publish(instance_id, generation, values)
+
     async def set_running(
         self, session: AsyncSession, *, scope: str, instance_id: str,
-        enabled: bool, delete: bool = False,
+        enabled: bool, delete: bool = False, expected_generation: int | None = None,
     ) -> Any:
         """串行执行目录启停与运行切换，失败时由事务保留原目录状态。"""
         from ling.infra.models import ConnectorConfigHead
@@ -446,6 +557,11 @@ class ConnectorConfigService:
         await session.refresh(row)
         await instances.require_live(scope=scope, instance_id=instance_id)
         head = await session.get(ConnectorConfigHead, (scope, instance_id), populate_existing=True)
+        generation = int(head.generation if head else 0)
+        if scope == cf.SCOPE_ONEBOT:
+            saved = await self.resolved(session, scope=scope, instance_id=instance_id)
+            if saved.text("LING_ONEBOT_TRANSPORT") != "legacy" or expected_generation is not None:
+                _require_generation(expected_generation, generation)
         if head is not None and head.candidate_revision_id:
             raise ConnectorServiceError(
                 "activation_in_progress", "配置正在生效，请稍后再启停实例", status_code=409,
@@ -476,6 +592,9 @@ class ConnectorConfigService:
                     outcome.error_code or "connector_start_failed",
                     outcome.error_safe or SAFE_ERRORS["connector_start_failed"], status_code=503,
                 )
+            if scope == cf.SCOPE_ONEBOT and saved.text("LING_ONEBOT_TRANSPORT") in {"forward_ws", "reverse_ws"}:
+                await session.commit()
+            self._publish_generation(scope, instance_id, generation, values)
             return row
         else:
             row = await instances.set_enabled(scope=scope, instance_id=instance_id, enabled=False)
@@ -493,6 +612,7 @@ class ConnectorConfigService:
         expected_generation: int | None,
         actor_id: str | None,
         instance_id: str = DEFAULT_INSTANCE_ID,
+        transport_check: Callable[[int, dict[str, Any], dict[str, Any]], bool] | None = None,
     ) -> ActivationResult:
         """执行一次保存。返回终态（active / unchanged / rolled_back / degraded）。
 
@@ -551,6 +671,10 @@ class ConnectorConfigService:
             qqbot=self._qqbot,
             box=self._box,
         )
+        if scope == cf.SCOPE_ONEBOT and (
+            current_values.get("LING_ONEBOT_TRANSPORT") != "legacy" or change.touches(_NEW_KEYS)
+        ):
+            _require_generation(expected_generation, generation)
 
         # ③ 合并候选：以**当前有效覆盖集合**为底，而非以 env 为底。
         #    以 env 为底会把"上一版 DB 覆盖"一起丢掉，表现是"只改了一项，
@@ -590,16 +714,41 @@ class ConnectorConfigService:
             else:
                 effective[spec.key] = baseline.get(spec.key)
         validate_full(scope, effective)
+        if (scope == cf.SCOPE_ONEBOT and effective.get("LING_ONEBOT_TRANSPORT") != "legacy"
+                and "LING_ONEBOT_WS_URL" in change.set_values):
+            try:
+                cf.check_forward_url(str(change.set_values["LING_ONEBOT_WS_URL"]))
+            except cf.FieldError as exc:
+                raise ConnectorServiceError("invalid_field", exc.reason, field_name=exc.field) from exc
         await validate_instance_config(
             session, scope=scope, instance_id=instance_id, values=effective,
             settings=self._settings, box=self._box,
         )
 
+        if scope == cf.SCOPE_ONEBOT and (directory is None or directory.enabled):
+            validate_runtime = getattr(self._runtime, "validate", None)
+            if callable(validate_runtime):
+                validate_runtime(scope, instance_id, effective)
+            old_mode = current_values.get("LING_ONEBOT_TRANSPORT") or "legacy"
+            new_mode = effective.get("LING_ONEBOT_TRANSPORT")
+            migrating_ws = old_mode == "legacy" and new_mode in {"forward_ws", "reverse_ws"} and (
+                current_values.get("LING_ONEBOT_WS_PORT") or current_values.get("LING_ONEBOT_WS_URL")
+            )
+            if migrating_ws and (not transport_check or not transport_check(generation, current_values, effective)):
+                raise ConnectorServiceError(
+                    "transport_check_required", "请先检查当前连接，再按原地址切换",
+                    status_code=409, field_name="LING_ONEBOT_TRANSPORT",
+                )
+
         # ④ 有效值没变 → unchanged（不建修订、不重连、不写审计）
         fingerprints = await self._fingerprints(
             scope, current_values, effective, change
         )
-        if self._same_effective(scope, current_values, effective, change):
+        # 降级旧程序前必须能真正移除新键，即使继承回来的默认值完全相同。
+        removing_new_keys = scope == cf.SCOPE_ONEBOT and bool(
+            _NEW_KEYS.intersection(change.clear_keys).intersection(overrides)
+        )
+        if not removing_new_keys and self._same_effective(scope, current_values, effective, change):
             return ActivationResult(
                 operation_id=operation_id,
                 scope=scope,
@@ -631,15 +780,18 @@ class ConnectorConfigService:
             merged=merged,
             actor_id=actor_id,
         )
+        enabled = directory is None or directory.enabled
         await session.commit()
 
         # ⑥ 事务外切换
         outcome: SwapOutcome
         try:
-            from ling.infra.models import ConnectorInstance
-
-            instance = await session.get(ConnectorInstance, (scope, instance_id))
-            if instance is not None and not instance.enabled:
+            dormant_only = False
+            if scope == cf.SCOPE_ONEBOT:
+                # 旧接法无效时，修复配置后总要重试激活。
+                with suppress(cf.FieldError):
+                    dormant_only = ov.onebot_active_values(current_values) == ov.onebot_active_values(effective)
+            if not enabled or dormant_only:
                 outcome = SwapOutcome(ok=True)
             else:
                 outcome = await self._runtime.apply(
@@ -696,6 +848,8 @@ class ConnectorConfigService:
             health=outcome.health,
         )
         await session.commit()
+        if enabled:
+            self._publish_generation(scope, instance_id, generation + 1, effective)
         return ActivationResult(
             operation_id=operation_id,
             scope=scope,

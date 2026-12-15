@@ -159,7 +159,8 @@ async def test_empty_overrides_match_pre_upgrade(web_env: TestEnv, logged_in: Te
     # OneBot 以前根本不在视图里的两项，现在必须在（设计 §3）。
     keys = {f["key"] for f in _scope(body, "onebot")["fields"]}
     assert {"LING_ONEBOT_ACCESS_TOKEN", "LING_ONEBOT_SELF_ID"} <= keys
-    assert len(_scope(body, "onebot")["fields"]) == 21
+    assert {"LING_ONEBOT_TRANSPORT", "LING_ONEBOT_WS_LISTENER", "LING_ONEBOT_WS_CLIENT_TOKEN"} <= keys
+    assert len(_scope(body, "onebot")["fields"]) == 24
     assert len(_scope(body, "qqbot")["fields"]) == 15
     assert _field(body, "qqbot", "LING_QQBOT_OFFICIAL_SCOPES")["value"] is None
     for key in ("LING_QQBOT_ACCEPT_FULL_GROUP", "LING_QQBOT_OWN_GROUP_RECALL"):
@@ -800,3 +801,245 @@ async def test_access_change_does_not_restart_connections(
     )
     assert response.status_code in (200, 202), response.text
     assert calls == [], "白名单变更不该停/启连接器"
+
+
+async def test_onebot_explicit_transport_scopes_secrets_and_listener(
+    logged_in: TestEnv, fake_runtime: FakeRuntime,  # noqa: F811
+) -> None:
+    """改休眠凭据只增代际，切换接法才给对应连接器，不能把 HTTP 密钥带入 WS。"""
+    from ling.settings import connector_overrides as ov
+
+    env = logged_in
+    assert _field(await _get(env), "onebot", "LING_ONEBOT_TRANSPORT")["value"] == "legacy"
+    patch = {"set": {
+        "LING_ONEBOT_TRANSPORT": "reverse_ws", "LING_ONEBOT_WS_PORT": "6789",
+        "LING_ONEBOT_WS_TOKEN": TOKEN_A, "LING_ONEBOT_WS_URL": "ws://192.0.2.8:3001/",
+        "LING_ONEBOT_WS_CLIENT_TOKEN": TOKEN_B, "LING_ONEBOT_SECRET": "old-http-secret",
+    }}
+    assert (await _put(env, "onebot", patch)).status_code == 409
+    ok = await _put(env, "onebot", patch, headers={"If-Match": '"0"'})
+    assert ok.status_code == 202 and ok.json()["generation"] == 1, ok.text
+    assert len(fake_runtime.applies) == 1
+    _, values = fake_runtime.applies[0]
+    config = ov.build_onebot_config_from(values)
+    runtime = ov.ConnectorRuntimeSettings().with_values("onebot", values)
+    assert (config.transport, config.ws_listener) == ("reverse_ws", "shared")
+    assert not config.api_base and not config.secret and not config.ws_client_token
+    assert runtime.onebot_ws_token == TOKEN_A and not runtime.onebot_ws_port and not runtime.onebot_ws_url
+    masked = _field(await _get(env), "onebot", "LING_ONEBOT_WS_CLIENT_TOKEN")
+    assert masked["configured"] and masked["value"] is None and TOKEN_B not in str(masked)
+
+    edited = await _put(env, "onebot", {"set": {"LING_ONEBOT_ACCESS_TOKEN": "other-http-token"}},
+                        headers={"If-Match": "1"})
+    assert edited.status_code == 202 and edited.json()["generation"] == 2, edited.text
+    assert len(fake_runtime.applies) == 1
+    forward = await _put(env, "onebot", {"set": {"LING_ONEBOT_TRANSPORT": "forward_ws"}},
+                         headers={"If-Match": "2"})
+    assert forward.status_code == 202 and forward.json()["generation"] == 3, forward.text
+    _, values = fake_runtime.applies[1]
+    config = ov.build_onebot_config_from(values)
+    runtime = runtime.with_values("onebot", values)
+    assert config.ws_client_token == TOKEN_B and config.access_token is None
+    assert runtime.onebot_ws_url == "ws://192.0.2.8:3001/"
+    assert not runtime.onebot_ws_token and not runtime.onebot_ws_port
+    http = await _put(env, "onebot", {"set": {"LING_ONEBOT_TRANSPORT": "http"}},
+                      headers={"If-Match": "3"})
+    assert http.status_code == 202 and http.json()["generation"] == 4, http.text
+    _, values = fake_runtime.applies[2]
+    config = ov.build_onebot_config_from(values)
+    runtime = runtime.with_values("onebot", values)
+    assert config.secret == "old-http-secret" and config.access_token == "other-http-token"
+    assert not runtime.onebot_ws_token and not runtime.onebot_ws_port and not runtime.onebot_ws_url
+    assert not config.ws_client_token
+
+
+async def test_onebot_rejects_bad_transport_and_forward_urls_before_activation(
+    logged_in: TestEnv, fake_runtime: FakeRuntime,  # noqa: F811
+) -> None:
+    cases = [
+        {"LING_ONEBOT_TRANSPORT": "auto"},
+        {"LING_ONEBOT_TRANSPORT": "reverse_ws", "LING_ONEBOT_WS_LISTENER": "dedicated"},
+        {"LING_ONEBOT_TRANSPORT": "forward_ws"},
+        {"LING_ONEBOT_TRANSPORT": "reverse_ws", "LING_ONEBOT_SELF_ID": "0100200300"},
+        *({"LING_ONEBOT_TRANSPORT": "forward_ws", "LING_ONEBOT_WS_URL": url} for url in (
+            "http://192.0.2.8/", "ws://192.0.2.8/api", "ws://192.0.2.8/ev%65nt/",
+            "ws://user:private@192.0.2.8/", "ws://192.0.2.8/?%74%6fk%65n=private",
+        )),
+    ]
+    for case in cases:
+        result = await _put(logged_in, "onebot", {"set": case}, headers={"If-Match": "0"})
+        assert result.status_code == 422 and "private" not in result.text, result.text
+    assert not fake_runtime.applies
+
+
+async def test_onebot_existing_listener_requires_transport_check(
+    logged_in: TestEnv, fake_runtime: FakeRuntime, monkeypatch: pytest.MonkeyPatch,  # noqa: F811
+) -> None:
+    from ling.api.routes import onebot_transport
+
+    env = logged_in
+    legacy = await _put(env, "onebot", {"set": {"LING_ONEBOT_WS_PORT": "6789"}})
+    assert legacy.status_code == 202
+    patch = {"set": {"LING_ONEBOT_TRANSPORT": "reverse_ws", "LING_ONEBOT_WS_LISTENER": "dedicated"}}
+    denied = await _put(env, "onebot", patch, headers={"If-Match": "1"})
+    assert denied.status_code == 409 and denied.json()["error"]["detail"] == "transport_check_required"
+    assert len(fake_runtime.applies) == 1
+
+    def consume(_request, instance, check_id, generation, actor, current, effective):
+        assert (instance, check_id, generation) == ("default", "test-check", 1)
+        assert actor and current == fake_runtime.applies[0][1]
+        return effective["LING_ONEBOT_WS_PORT"] == current["LING_ONEBOT_WS_PORT"]
+
+    monkeypatch.setattr(onebot_transport, "consume_transport_check", consume)
+    checked = await _put(env, "onebot", {**patch, "transport_check_id": "test-check"},
+                         headers={"If-Match": "1"})
+    assert checked.status_code == 202, checked.text
+    assert len(fake_runtime.applies) == 2
+
+
+async def test_onebot_disabled_instance_rechecks_account_and_port_on_enable(
+    logged_in: TestEnv, fake_runtime: FakeRuntime,  # noqa: F811
+) -> None:
+    env = logged_in
+    base = f"{ENDPOINT}/onebot/instances"
+    account = {"LING_ONEBOT_SELF_ID": "100200300", "LING_ONEBOT_WS_PORT": "6789"}
+    legacy = await _put(env, "onebot", {"set": account})
+    assert legacy.status_code == 202
+    created = await env.client.post(base, headers=ORIGIN, json={
+        "instance_id": "alpha", "display_name": "工作号", "enabled": False,
+    })
+    assert created.status_code == 201, created.text
+    path = "onebot?instance_id=alpha"
+
+    async def enable(generation):
+        return await _put(env, "onebot/instances/alpha/enabled", {"enabled": True},
+                          headers={"If-Match": str(generation)})
+
+    patch = {"set": {**account, "LING_ONEBOT_TRANSPORT": "reverse_ws"}}
+    saved = await _put(env, path, patch, headers={"If-Match": "0"})
+    assert saved.status_code == 202, saved.text
+    assert (await enable(0)).status_code == 409
+    conflict = await enable(1)
+    assert conflict.status_code == 409 and conflict.json()["error"]["detail"] == "account_conflict"
+    patch = {"set": {"LING_ONEBOT_SELF_ID": "100200301", "LING_ONEBOT_WS_LISTENER": "dedicated"}}
+    updated = await _put(env, path, patch, headers={"If-Match": "1"})
+    assert updated.status_code == 202, updated.text
+    assert (await enable(2)).status_code == 422
+    assert len(fake_runtime.applies) == 1
+    updated = await _put(env, path, {"set": {"LING_ONEBOT_WS_LISTENER": "shared"}},
+                         headers={"If-Match": "2"})
+    assert updated.status_code == 202, updated.text
+    enabled = await enable(3)
+    assert enabled.status_code == 200, enabled.text
+    assert fake_runtime.applies[1][1]["LING_ONEBOT_SELF_ID"] == "100200301"
+
+
+async def test_onebot_http_restore_checks_before_stopping_disconnected_ws(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from connectors.onebot.connector import OneBotV11Connector
+
+    from ling.kernel.connector_runtime import ConnectorRuntime, SwapPlan
+
+    runtime = ConnectorRuntime(SimpleNamespace(state=SimpleNamespace()))
+    old = SimpleNamespace(
+        configured_account_id="100200300", single_ws=True, ws_transport=None, close=AsyncMock(),
+    )
+    replacement = SimpleNamespace()
+    factory = AsyncMock(return_value=SwapPlan(
+        stops=(), start=AsyncMock(return_value={"onebot_connector": replacement}),
+    ))
+    runtime.register("onebot", factory, instances={"onebot_connector": old}, values={
+        "LING_ONEBOT_TRANSPORT": "reverse_ws", "LING_ONEBOT_SELF_ID": "100200300",
+    })
+    receiver = AsyncMock(side_effect=["100200301", "100200300"])
+    monkeypatch.setattr(OneBotV11Connector, "verified_recovery_receiver", receiver)
+    values = {
+        "LING_ONEBOT_TRANSPORT": "legacy", "LING_ONEBOT_SELF_ID": "100200300",
+        "LING_ONEBOT_API_BASE": "http://192.0.2.8:3000",
+    }
+    failed = await runtime.apply("onebot", values=values, operation_id="wrong-account")
+    assert not failed.ok and failed.stop_calls == 0
+    old.close.assert_not_awaited()
+    factory.assert_not_awaited()
+    assert runtime.connector("onebot") is old and old._ling_runtime_active
+    restored = await runtime.apply("onebot", values=values, operation_id="same-account")
+    assert restored.ok and restored.stop_calls == 1
+    old.close.assert_awaited_once()
+    assert runtime.connector("onebot") is replacement and not old._ling_runtime_active
+    receiver.assert_awaited_with(refresh=True)
+
+
+async def test_onebot_binding_rejects_replacement_or_clear_even_after_restart(
+    logged_in: TestEnv, fake_runtime: FakeRuntime,  # noqa: F811
+) -> None:
+    from datetime import UTC, datetime
+
+    from ling.infra.models import OneBotRecoveryReceiver
+    from ling.kernel.onebot_recovery import _account_digest
+
+    env = logged_in
+    async with session_scope() as session:
+        session.add(OneBotRecoveryReceiver(
+            actor_id=env.settings.actor_id, instance_id="default", owner_subject_id=env.subject_id,
+            account_digest=_account_digest("100200300"), epoch=1, updated_at=datetime.now(UTC),
+        ))
+        await session.commit()
+    saved = await _put(env, "onebot", {"set": {
+        "LING_ONEBOT_TRANSPORT": "reverse_ws", "LING_ONEBOT_SELF_ID": "100200300",
+    }}, headers={"If-Match": "0"})
+    assert saved.status_code == 202, saved.text
+    for change in ({"set": {"LING_ONEBOT_SELF_ID": "100200301"}}, {"clear": ["LING_ONEBOT_SELF_ID"]}):
+        response = await _put(env, "onebot", change, headers={"If-Match": "1"})
+        assert response.status_code == 409 and response.json()["error"]["detail"] == "account_history_conflict"
+    assert len(fake_runtime.applies) == 1
+    from ling.kernel.connector_runtime import ConnectorRuntime
+
+    runtime = ConnectorRuntime(env.app)
+    invalid = {**fake_runtime.applies[0][1], "LING_ONEBOT_SELF_ID": "100200301"}
+    denied = await runtime.apply("onebot", values=invalid, operation_id="startup", generation=1)
+    assert not denied.ok and denied.error_code == "account_history_conflict"
+    assert not runtime.snapshot("onebot")
+
+
+async def test_onebot_conflicting_concurrent_account_claims_have_one_winner(
+    logged_in: TestEnv, fake_runtime: FakeRuntime,  # noqa: F811
+) -> None:
+    import asyncio
+
+    env = logged_in
+    paths = []
+    for instance in ("left", "right"):
+        created = await env.client.post(f"{ENDPOINT}/onebot/instances", headers=ORIGIN, json={
+            "instance_id": instance, "display_name": instance, "enabled": True,
+        })
+        assert created.status_code == 201, created.text
+        paths.append(f"onebot?instance_id={instance}")
+    patch = {"set": {"LING_ONEBOT_TRANSPORT": "reverse_ws", "LING_ONEBOT_SELF_ID": "100200300"}}
+    fake_runtime.applies.clear()
+    replies = await asyncio.gather(*(_put(env, p, patch, headers={"If-Match": "0"}) for p in paths))
+    assert sorted(response.status_code for response in replies) == [202, 409]
+    assert len(fake_runtime.applies) == 1
+
+
+async def test_onebot_ready_requires_verified_ws_not_just_an_open_socket(
+    logged_in: TestEnv, fake_runtime: FakeRuntime, monkeypatch: pytest.MonkeyPatch,  # noqa: F811
+) -> None:
+    from types import SimpleNamespace
+
+    env = logged_in
+    saved = await _put(env, "onebot", {"set": {"LING_ONEBOT_TRANSPORT": "reverse_ws"}},
+                       headers={"If-Match": "0"})
+    assert saved.status_code == 202
+    transport = SimpleNamespace(ready=False, status=lambda: {"phase": "awaiting_owner"})
+    monkeypatch.setattr(env.app.state, "onebot_ws_server", SimpleNamespace(clients=1, received=1), raising=False)
+    monkeypatch.setattr(env.app.state, "onebot_connector", SimpleNamespace(ws_transport=transport), raising=False)
+    pending = _scope(await _get(env), "onebot")
+    assert pending["status"] != "connected" and pending["status_reason"] == "onebot_ws_awaiting_owner"
+    transport.status = lambda: {"phase": "ready"}
+    transport.ready = True
+    live = _scope(await _get(env), "onebot")
+    assert live["status"] == "connected" and live["status_reason"] == "onebot_ws_ready"

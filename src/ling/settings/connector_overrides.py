@@ -219,6 +219,9 @@ async def read_override_values(
 
 #: 注册表 key → ``Settings`` 上的属性名（env 层的第二来源）
 _SETTINGS_ATTRS: dict[str, str] = {
+    "LING_ONEBOT_TRANSPORT": "onebot_transport",
+    "LING_ONEBOT_WS_LISTENER": "onebot_ws_listener",
+    "LING_ONEBOT_WS_CLIENT_TOKEN": "onebot_ws_client_token",
     "LING_ONEBOT_WS_PORT": "onebot_ws_port",
     "LING_ONEBOT_WS_TOKEN": "onebot_ws_token",
     "LING_ONEBOT_WS_URL": "onebot_ws_url",
@@ -375,6 +378,11 @@ async def resolve_field_values(
     ``include_secrets=True`` 时密钥被解密（只在构造连接器时用）；
     否则密钥项只有 preview/configured（GET / 审计）。
     """
+    if scope == cf.SCOPE_ONEBOT and instance_id == DEFAULT_INSTANCE_ID and onebot is None:
+        # 热更、预检和后台代理须与启动时拿到相同的协议默认值（如默认媒体域名）。
+        from ling.capabilities.channels import onebot_config
+
+        onebot = onebot_config()
     specs = cf.fields_for(scope)
     overrides = (
         await read_override_values(
@@ -512,6 +520,7 @@ __all__ = [
     "active_generation",
     "audit_key",
     "build_onebot_config_from",
+    "onebot_active_values",
     "build_qqbot_config_from",
     "current_access_snapshot",
     "defaults_only",
@@ -524,6 +533,47 @@ __all__ = [
 # ---------------------------------------------------------------- 构造快照
 
 
+_HTTP_ACTION = {"LING_ONEBOT_API_BASE", "LING_ONEBOT_ACCESS_TOKEN"}
+_HTTP_REPORT = {"LING_ONEBOT_SECRET"}
+_REVERSE = {"LING_ONEBOT_WS_TOKEN"}
+_DEDICATED = {"LING_ONEBOT_WS_PORT", "LING_ONEBOT_WS_HOST"}
+_FORWARD = {"LING_ONEBOT_WS_URL", "LING_ONEBOT_WS_CLIENT_TOKEN"}
+
+
+def onebot_active_values(values: dict[str, Any]) -> dict[str, Any]:
+    """保留当前接法使用的配置。休眠字段仅保存在修订里，切换时再重新校验。"""
+    active = dict(values)
+    mode = active.get("LING_ONEBOT_TRANSPORT") or "legacy"
+    listener = active.get("LING_ONEBOT_WS_LISTENER") or "shared"
+    if mode not in cf.ONEBOT_TRANSPORTS:
+        raise cf.FieldError("LING_ONEBOT_TRANSPORT", "请选择有效的连接方式")
+    active["LING_ONEBOT_TRANSPORT"] = mode
+    if mode != "reverse_ws":
+        active.pop("LING_ONEBOT_WS_LISTENER", None)
+    elif listener in cf.ONEBOT_LISTENERS:
+        active["LING_ONEBOT_WS_LISTENER"] = listener
+    else:
+        raise cf.FieldError("LING_ONEBOT_WS_LISTENER", "请选择有效的监听方式")
+    if mode == "legacy":
+        active.pop("LING_ONEBOT_WS_CLIENT_TOKEN", None)
+        return active
+    if mode != "http":
+        for key in _HTTP_ACTION | _HTTP_REPORT:
+            active.pop(key, None)
+    if mode != "forward_ws":
+        for key in _FORWARD:
+            active.pop(key, None)
+    else:
+        active.pop("LING_ONEBOT_SOURCE_IPS", None)
+    if mode != "reverse_ws":
+        for key in _REVERSE:
+            active.pop(key, None)
+    if mode != "reverse_ws" or listener != "dedicated":
+        for key in _DEDICATED:
+            active.pop(key, None)
+    return active
+
+
 def build_onebot_config_from(values: dict[str, Any]):  # noqa: ANN201
     """用**有效值**构造 ``OneBotConfig``（不读 os.environ）。
 
@@ -533,6 +583,8 @@ def build_onebot_config_from(values: dict[str, Any]):  # noqa: ANN201
     漏改、继续读 env 的裂缝。
     """
     from connectors.onebot.settings import DEFAULT_MEDIA_HOSTS, OneBotConfig
+
+    values = onebot_active_values(values)
 
     def text(key: str) -> str | None:
         value = values.get(key)
@@ -547,8 +599,11 @@ def build_onebot_config_from(values: dict[str, Any]):  # noqa: ANN201
 
     hosts = cf.normalize_list(values.get("LING_ONEBOT_MEDIA_HOSTS"))
     return OneBotConfig(
-        api_base=(text("LING_ONEBOT_API_BASE") or "")
-        if "LING_ONEBOT_API_BASE" in values else "http://127.0.0.1:5700",
+        transport=values["LING_ONEBOT_TRANSPORT"],
+        ws_listener=text("LING_ONEBOT_WS_LISTENER") or "shared",
+        ws_client_token=values.get("LING_ONEBOT_WS_CLIENT_TOKEN") or None,
+        api_base=(text("LING_ONEBOT_API_BASE") or "") if "LING_ONEBOT_API_BASE" in values
+        else ("http://127.0.0.1:5700" if values["LING_ONEBOT_TRANSPORT"] == "legacy" else ""),
         access_token=text("LING_ONEBOT_ACCESS_TOKEN"),
         secret=text("LING_ONEBOT_SECRET"),
         source_ips=text("LING_ONEBOT_SOURCE_IPS") or "",
@@ -630,6 +685,7 @@ class ConnectorRuntimeSettings:
             raw_enabled = values.get("LING_QQBOT_ENABLED")
             enabled = raw_enabled is True or str(raw_enabled) == "1"
             return replace(self, qqbot_enabled=enabled)
+        values = onebot_active_values(values)
         raw_port = values.get("LING_ONEBOT_WS_PORT")
         port: int | None = None
         if raw_port not in (None, ""):
@@ -678,4 +734,3 @@ async def current_access_snapshot(
     return AccessSnapshot(
         generation=resolved.generation, mode=mode, allow_list=allow, allow_groups=groups
     )
-

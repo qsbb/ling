@@ -57,6 +57,12 @@ CONNECTOR_REASON_TEXT: dict[str, str] = {
     ),
     "onebot_ws_server_client": "OneBot 已连入 Ling",
     "onebot_ws_client_connected": "Ling 已连上 OneBot",
+    "onebot_ws_verifying": "已连接，正在核对登录账号与接口响应。",
+    "onebot_ws_awaiting_owner": "已识别登录账号，等待所有者确认。",
+    "onebot_ws_ready": "登录账号已核对，接口可用。",
+    "onebot_ws_blocked": "连接或账号核验未通过，已暂停收发。",
+    "onebot_ws_shared_waiting": "等待 NapCat 连入共享端口。",
+    "onebot_transport_invalid": "接入配置无效，请检查连接方式。",
     "onebot_ws_server_not_started": (
         "端口已配置，但进程里没有 WS 服务端（改完 .env 没重启，或启动时失败）"
     ),
@@ -230,6 +236,16 @@ def _join_names(names: list[str]) -> str:
 
 
 def _onebot_guidance(status: str, reason: str, *, received: int | None) -> str:
+    if reason == "onebot_ws_ready":
+        return "在连接详情中查看收到的新消息和实际发送回执。"
+    if reason == "onebot_ws_awaiting_owner":
+        return "核对识别出的机器人 QQ 号，确认后再启用收发。"
+    if reason == "onebot_ws_verifying":
+        return "请确认连接支持事件与接口调用。"
+    if reason == "onebot_ws_blocked":
+        return "请核对当前登录账号、连接凭据和平台响应。"
+    if reason == "onebot_ws_shared_waiting":
+        return "请将本实例的连接地址粘贴到 NapCat 的 WebSocket 客户端。"
     if status == STATUS_CONNECTED:
         if received == 0:
             return "已建立连接，尚未收到事件。请发一条测试消息确认收发。"
@@ -329,21 +345,38 @@ def _onebot_view(settings: Any, onebot: Any, app_state: Any) -> dict[str, Any]:
     ws_port = settings.onebot_ws_port
     ws_url = settings.onebot_ws_url
 
-    ws_server_ready = bool(ws_port)
+    mode = getattr(onebot, "transport", "legacy")
+    shared = mode == "reverse_ws" and onebot.ws_listener == "shared"
+    ws_server_ready = shared or bool(ws_port)
     ws_client_ready = bool(ws_url)
     ws_server = getattr(app_state, "onebot_ws_server", None) if app_state is not None else None
     ws_client = getattr(app_state, "onebot_ws", None) if app_state is not None else None
     connector = getattr(app_state, "onebot_connector", None) if app_state is not None else None
     http_received = getattr(connector, "http_received", 0)
     http_configured = bool(http_received or onebot.secret or getattr(onebot, "source_ips", ""))
-    configured = ws_server_ready or ws_client_ready or http_configured
+    configured = ws_server_ready or ws_client_ready or http_configured or mode == "http"
+    transport = getattr(connector, "ws_transport", None)
+    phase = transport.status().get("phase") if transport and mode in {"reverse_ws", "forward_ws"} else None
 
     if not configured:
         reason = "onebot_no_inbound_path"
         status = STATUS_NOT_CONFIGURED
-    elif int(getattr(ws_server, "clients", 0) or 0) > 0:
+    elif mode in {"reverse_ws", "forward_ws"}:
+        if phase == "ready" and transport and transport.ready:
+            status, reason = STATUS_CONNECTED, "onebot_ws_ready"
+        elif phase in {"blocked", "awaiting_owner", "verifying"}:
+            status, reason = STATUS_DISCONNECTED, f"onebot_ws_{phase}"
+        elif mode == "reverse_ws":
+            reason = "onebot_ws_shared_waiting" if shared else "onebot_ws_server_waiting"
+            status = STATUS_DISCONNECTED
+            if ws_server is None:
+                reason = "onebot_ws_server_not_started"
+        else:
+            status = STATUS_DISCONNECTED
+            reason = "onebot_ws_client_not_started" if ws_client is None else "onebot_ws_client_disconnected"
+    elif int(getattr(ws_server, "clients", 0) or 0) > 0 and mode == "legacy":
         status, reason = STATUS_CONNECTED, "onebot_ws_server_client"
-    elif bool(getattr(ws_client, "connected", False)):
+    elif bool(getattr(ws_client, "connected", False)) and mode == "legacy":
         status, reason = STATUS_CONNECTED, "onebot_ws_client_connected"
     elif http_received:
         status, reason = STATUS_HTTP_RECEIVED, "onebot_http_received"

@@ -169,7 +169,7 @@ async def test_onebot_deferred_reply_rechecks_current_input_and_real_receipt(
         "recalled": ("cancelled", "source_unavailable"),
         "preempted": ("cancelled", "new_input"),
         "rebound": ("cancelled", "target_changed"),
-        "ack_lost": ("failed", "delivery_uncertain"),
+        "ack_lost": ("uncertain", "delivery_uncertain"),
     }
     async with session_scope() as session:
         settled = await session.get(DeferredReply, job_id)
@@ -187,6 +187,9 @@ async def test_onebot_deferred_reply_rechecks_current_input_and_real_receipt(
         else:
             assert external_calls == [] and operations == []
         assert bool(settled.delivered_turn_id) is (outcome == "sent")
+        if outcome == "ack_lost":
+            assert settled.lease_owner is None and settled.lease_until is None
+            assert settled.finished_at is None
 
 
 async def test_deferred_setting_is_owner_only_and_private_onebot_only(logged_in: TestEnv) -> None:

@@ -274,11 +274,19 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         runtime_settings = _ov.ConnectorRuntimeSettings().with_values(_cf.SCOPE_ONEBOT, values)
         config = _ov.build_onebot_config_from(values)
         connector = OneBotV11Connector(config)
+        if connector.single_ws:
+            if app.state.onebot_ipc.server is None:
+                raise RuntimeError("onebot_owner_unavailable")
+            connector._ling_ws_candidate = True
         components: dict[str, object] = {"onebot_connector": connector}
         try:
-            if runtime_settings.onebot_ws_port:
+            previous = connector_runtime.connector("onebot", instance_id)
+            migrating = (previous is not None and not getattr(previous, "single_ws", False)
+                         and connector.single_ws and getattr(previous, "ws_transport", None) is not None)
+            shared = config.transport == "reverse_ws" and config.ws_listener == "shared"
+            if shared or runtime_settings.onebot_ws_port:
                 server = OneBotWsServer(
-                    host=config.ws_host, port=runtime_settings.onebot_ws_port,
+                    host=config.ws_host, port=runtime_settings.onebot_ws_port or 0, shared=shared,
                     app=app, connector=connector, token=runtime_settings.onebot_ws_token,
                     source_ips=config.source_ips,
                     trusted_instance_key=("onebot", instance_id),
@@ -294,6 +302,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 )
                 components["onebot_ws"] = client
                 client.start()
+            if migrating:
+                # Only same-endpoint migrations reach this point. A client has to
+                # reconnect and prove the account before we publish the new route.
+                async with asyncio.timeout(config.timeout_seconds):
+                    await connector.ws_transport.verified.wait()
+                    if not connector.ws_transport.current or not connector.ws_transport.current.verified:
+                        raise ValueError("onebot_ws_unverified")
         except BaseException:
             for component in components.values():
                 stop = getattr(component, "stop", None)
@@ -384,6 +399,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 "LING_ACCESS_GROUPS": sorted(_access_effective.allow_groups)},
     )
 
+    from ling.kernel.onebot_ipc import start_api_bridge
+
+    # Acquire process ownership before allowing any Universal listener or dialer.
+    await start_api_bridge(app)
     if not should_start_external_connectors(settings):
         logger.info(
             "node_role=edge：跳过外部机器人接入器启动（OneBot / QQBot），"
@@ -426,17 +445,19 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                     onebot=_env_onebot_config(), qqbot=_env_qqbot_config(settings),
                     box=box, include_secrets=True,
                 )
-                startup_values.append((scope, instance_id, resolved.fields_by_key()))
+                startup_values.append((scope, instance_id, resolved.fields_by_key(), resolved.generation))
         try:
-            for scope, instance_id, values in startup_values:
+            startup_values.sort(key=lambda row: (row[2].get("LING_ONEBOT_TRANSPORT") or "legacy") != "legacy")
+            for scope, instance_id, values, generation in startup_values:
                 outcome = await connector_runtime.apply(
-                    scope, instance_id=instance_id, values=values, operation_id="startup"
+                    scope, instance_id=instance_id, values=values, operation_id="startup", generation=generation
                 )
                 if not outcome.ok:
                     logger.error("接入器启动失败 scope=%s instance=%s code=%s",
                                  scope, instance_id, outcome.error_code)
         except BaseException:
             await connector_runtime.shutdown()
+            await app.state.onebot_ipc.stop()
             raise
     await _recover_dangling_turns()
     await _bootstrap(settings)
@@ -475,6 +496,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             await stop_loop(ticket_worker)
         await stop_worker(asr_worker)
         await connector_runtime.shutdown()
+        await app.state.onebot_ipc.stop()
         await app.state.cancels.shutdown()
         # 额度记账的后台落库任务要在引擎关闭前收尾：否则最后几轮的用量
         # 只留在内存里，下次启动就没了。

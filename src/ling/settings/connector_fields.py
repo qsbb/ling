@@ -40,7 +40,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 # ------------------------------------------------------------------ 常量
 
@@ -65,6 +65,8 @@ SECRET_MASK = "••••"
 SECRET_PREVIEW_CHARS = 7
 
 ACCESS_MODES: tuple[str, ...] = ("off", "whitelist", "blacklist")
+ONEBOT_TRANSPORTS = ("legacy", "reverse_ws", "forward_ws", "http")
+ONEBOT_LISTENERS = ("shared", "dedicated")
 
 
 class FieldError(ValueError):
@@ -118,8 +120,24 @@ def _check_url(field: str, value: str, *, schemes: tuple[str, ...]) -> None:
     for name in _SENSITIVE_QUERY_KEYS:
         if name in parsed.query.lower():
             raise FieldError(field, "URL 的查询串里不能放令牌，请填到对应字段")
-    if parsed.port is not None and not 1 <= parsed.port <= 65535:
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise FieldError(field, "URL 端口必须在 1–65535 之间") from exc
+    if port is not None and not 1 <= port <= 65535:
         raise FieldError(field, "URL 端口必须在 1–65535 之间")
+
+
+def check_forward_url(value: str) -> None:
+    field = "LING_ONEBOT_WS_URL"
+    _check_url(field, value, schemes=("ws", "wss"))
+    parsed = urlsplit(value)
+    if parsed.fragment or any(ch.isspace() for ch in value):
+        raise FieldError(field, "连接地址不能包含空白字符或片段标识")
+    if any(name.lower() in _SENSITIVE_QUERY_KEYS for name, _ in parse_qsl(parsed.query, keep_blank_values=True)):
+        raise FieldError(field, "令牌请填写在正向 WebSocket Token 中")
+    if unquote(parsed.path).rstrip("/").rsplit("/", 1)[-1].lower() in {"event", "api"}:
+        raise FieldError(field, "请选择能同时收事件和调用接口的通用 WebSocket 地址")
 
 
 _SENSITIVE_QUERY_KEYS: tuple[str, ...] = (
@@ -244,6 +262,17 @@ def _secret(
     )
 
 
+def _onebot_choice(key: str, label: str, options: tuple[str, ...]) -> FieldSpec:
+    def check(field: str, value: str) -> None:
+        if value not in options:
+            raise FieldError(field, "请选择有效的" + label)
+
+    return FieldSpec(
+        key=key, scope=SCOPE_ONEBOT, kind=KIND_TEXT, label=label, max_len=32,
+        default=options[0], control="select", validate=check,
+    )
+
+
 def _text(
     key: str,
     scope: str,
@@ -286,6 +315,9 @@ def _list(key: str, scope: str, label: str, *, max_len: int = 64) -> FieldSpec:
 # --- OneBot ---
 
 ONEBOT_FIELDS: tuple[FieldSpec, ...] = (
+    _onebot_choice("LING_ONEBOT_TRANSPORT", "连接方式", ONEBOT_TRANSPORTS),
+    _onebot_choice("LING_ONEBOT_WS_LISTENER", "反向 WebSocket 监听方式", ONEBOT_LISTENERS),
+    _secret("LING_ONEBOT_WS_CLIENT_TOKEN", SCOPE_ONEBOT, "正向 WebSocket Token（可选）"),
     _text(
         "LING_ONEBOT_API_BASE",
         SCOPE_ONEBOT,
@@ -424,9 +456,9 @@ _BY_SCOPE: dict[str, tuple[FieldSpec, ...]] = {
 #: 每个 scope 的字段数。
 #: 少一项（比如漏了 ``ACCESS_TOKEN``）在界面上是"看不见"，不是报错。
 EXPECTED_FIELD_COUNTS: dict[str, int] = {
-    SCOPE_ONEBOT: 21,
-    SCOPE_QQBOT: 12,
-    SCOPE_ACCESS: 2,
+    SCOPE_ONEBOT: 24,
+    SCOPE_QQBOT: 15,
+    SCOPE_ACCESS: 3,
 }
 
 

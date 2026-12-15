@@ -1094,8 +1094,8 @@ async def _commitment_window_ref(
             stmt = stmt.where(Window.channel == channel)
         row = (await session.execute(stmt)).scalars().first()  # type: ignore[attr-defined]
         # 群窗口的 title 也是 window_ref，这里必须挡住：承诺提醒不发到群里
-        if row is not None and not is_group_visibility(row.visibility) and row.title:
-            return str(row.title)
+        if row is not None and not is_group_visibility(row.visibility) and row.platform_reference:
+            return str(row.platform_reference)
 
     if not subject_id or getattr(commitment, "conversation_source", False):
         return ""
@@ -1114,7 +1114,7 @@ async def _commitment_window_ref(
         .limit(1)
     )
     row = (await session.execute(stmt)).scalars().first()  # type: ignore[attr-defined]
-    return str(row.title or "") if row is not None else ""
+    return str(row.platform_reference or "") if row is not None else ""
 
 
 @handler("commitment.dispatch")
@@ -1199,7 +1199,8 @@ async def handle_commitment_dispatch(payload: dict) -> None:
                 window_ref = await _commitment_window_ref(
                     session, commitment=commitment, connector=None
                 )
-            instance = route_window.trusted_instance_key if commitment.conversation_source and route_window else None
+            instance = (route_window.trusted_instance_key
+                        if route_window and route_window.platform_reference == window_ref else None)
             if instance and route_window is not None and window_ref:
                 from ling.domains.identity.service import IdentityService
 
@@ -1921,8 +1922,12 @@ async def _send_onebot_deferred(
                 operation_id=new_id("op"), window_ref=target["window_ref"], text=text, is_group=False,
             ),
             plan_id=f"plan_{turn_id}", part_ordinal=1,
-            payload_extra={"source": "onebot.deferred_reply", "deferred_reply_id": reply_id},
+            payload_extra={"source": "onebot.deferred_reply", "deferred_reply_id": reply_id,
+                           "claim_generation": claim_generation, "claim_owner": WORKER_ID,
+                           "deferred_turn_id": turn_id},
         )
+    if result.state.value == "uncertain":
+        return "uncertain", "delivery_uncertain", ""
     if not result.delivered:
         return "failed", f"delivery_{result.state}", ""
     return "delivered", "", turn_id
@@ -2140,7 +2145,7 @@ async def _run_deferred_turn(
                 reply_id=reply_id, claim_generation=claim_generation, turn_id=turn_id,
                 subject_id=subject_id, text=reply_text, target=delivery_target, connector=connector,
             )
-        if result[0] != "delivered":
+        if result[0] not in {"delivered", "uncertain"}:
             await _discard_onebot_deferred_text(turn_id, cancelled=result[0] == "cancelled")
         return result
 
@@ -2250,7 +2255,7 @@ async def _settle_deferred(  # noqa: ANN001
             await deferred.finish(
                 session,
                 reply_id=claimed.id,
-                target=DeferredReplyState.failed,
+                target=(DeferredReplyState.uncertain if outcome == "uncertain" else DeferredReplyState.failed),
                 reason=reason,
                 lease_owner=WORKER_ID,
                 claim_generation=int(claimed.claim_generation),
@@ -2704,6 +2709,10 @@ async def handle_proactive_dispatch(payload: dict) -> None:
                     await record_voice_reply(session, message)
                     await session.commit()
                     return "delivered"
+                if getattr(connector, "_onebot_worker", False):
+                    # Expose the completed, window-bound asset to the API. The API
+                    # independently checks the current opportunity before dispatch.
+                    await session.commit()
                 delivered = await voice.deliver(
                     message,
                     connector=connector,
@@ -3425,6 +3434,8 @@ async def _reply_in_group_window(  # noqa: ANN001
             return False, "群消息的接收账号与当前发送账号不一致"
         if evidence is not None:
             evidence.status, evidence.reason = "delivery_unknown", "group_voice_unconfirmed"
+        if getattr(connector, "_onebot_worker", False):
+            cast(Any, connector).group_voice_source = result.target_message_id
         delivered = await VoiceReplyService(session, settings=settings).deliver(
             voice_message,
             connector=connector,
@@ -3604,6 +3615,7 @@ async def _reply_in_group_window(  # noqa: ANN001
                     "part_ordinal": index,
                     "parts_total": len(parts),
                     "source": "attention.tick",
+                    "attention_source_id": getattr(result, "target_message_id", None),
                 },
             )
         except Exception as exc:  # noqa: BLE001
@@ -4103,6 +4115,23 @@ async def handle_delivery_reconcile(payload: dict) -> None:  # noqa: ARG001
     async def _settle_outcome(session: AsyncSession, operation: Operation, receipt: DeliveryReceiptRow) -> None:
         if operation.payload.get("source") == "proactive":
             await settle_reconciled_opportunity(session, operation, receipt)
+        elif operation.payload.get("source") == "onebot.deferred_reply":
+            from ling.domains.deferred import service as deferred
+            from ling.domains.deferred.state import DeferredReplyState
+            from ling.infra.models import DeferredReply
+
+            reply = await session.get(DeferredReply, operation.payload.get("deferred_reply_id"),
+                                      with_for_update=True, populate_existing=True)
+            if (reply and reply.state == "uncertain" and reply.actor_id == operation.actor_id
+                    and reply.subject_id == operation.subject_id
+                    and reply.claim_generation == operation.payload.get("claim_generation")):
+                ok = receipt.state in {"sent", "delivered"}
+                await deferred.finish(
+                    session, reply_id=reply.id,
+                    target=DeferredReplyState.delivered if ok else DeferredReplyState.failed,
+                    delivered_turn_id=operation.payload.get("deferred_turn_id") if ok else None,
+                    reason=None if ok else "delivery_failed",
+                )
         elif operation.payload.get("source") == "commitment":
             row = await session.scalar(select(CommitmentRow).where(
                 CommitmentRow.id == operation.payload.get("commitment_id"),
@@ -5105,7 +5134,10 @@ async def handle_qq_action_observed(payload: dict) -> None:
 @handler("qq.action.reserved")
 async def handle_reserved_qq_action(payload: dict) -> None:
     from ling.kernel.channel_actions import dispatch
+    from ling.kernel.onebot_ipc import route_tool
     if payload.get("contract") == 1 and isinstance(payload.get("operation_id"),str):
+        if await route_tool(get_settings(), payload["operation_id"]):
+            return
         await dispatch(get_settings(),payload["operation_id"],_connector_for_window,decision="execute")
 
 
@@ -6826,7 +6858,7 @@ async def _send_replan_notice(
                 actor_id=actor_id,
                 subject_id=subject_id,
                 require_proactive=True,
-                payload_extra={"turn_id": turn_id, "source": "schedule.replan"},
+                payload_extra={"turn_id": turn_id, "source": "schedule.replan", "message_id": message_id},
                 plan_id=f"{REPLAN_NOTICE_OPERATION_PREFIX}{turn_id}",
                 part_ordinal=0,
             )
@@ -7504,8 +7536,10 @@ async def run_forever(poll_seconds: float = 2.0) -> None:
     # 传给它的是**主循环的 stop 事件**：一次 SIGTERM 同时停两条线，不用装
     # 第二套信号处理器，也不用重复 init（见 `_media_worker_loop` 的说明）。
     from ling.kernel.onebot_intake import run_sync
+    from ling.kernel.onebot_ipc import report_worker
 
     intake_sync = asyncio.create_task(run_sync(settings), name="onebot-intake-worker")
+    onebot_reports = asyncio.create_task(report_worker(settings), name="onebot-ipc-worker")
     media_task = asyncio.create_task(
         _media_worker_loop(stop, poll_seconds=poll_seconds), name="media-worker"
     )
@@ -7571,6 +7605,9 @@ async def run_forever(poll_seconds: float = 2.0) -> None:
         # "Event loop is closed"。`suppress(CancelledError)` 是因为这里正是
         # 我们自己取消的，那个异常是预期结果而不是错误。
         intake_sync.cancel()
+        onebot_reports.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await onebot_reports
         with contextlib.suppress(asyncio.CancelledError):
             await intake_sync
         media_task.cancel()

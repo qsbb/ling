@@ -1,0 +1,413 @@
+"""Real local IPC, independent workers and a loopback OneBot peer, no external services."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import os
+import sys
+from dataclasses import asdict, replace
+from datetime import timedelta
+from types import SimpleNamespace
+
+import pytest
+import websockets
+from pydantic import TypeAdapter
+from sqlalchemy import select
+
+from ling.contracts.v1 import DeliveryReceipt, DeliveryState
+from ling.domains.goals.service import GoalsService
+from ling.domains.identity.service import IdentityService
+from ling.infra.db import session_scope
+from ling.infra.models import OneBotEffectAttempt, Window, utcnow
+from ling.kernel import onebot_ipc as ipc
+from ling.kernel.onebot_ipc_effects import Source, once
+from ling.ports.channel import ChannelError, ChannelErrorKind, OutboundMessage
+
+pytestmark = pytest.mark.w0_web
+ACCOUNT = "100200300"
+TARGET = "200300400"
+INSTANCE = "ipcworker"
+SETTINGS = "/v1/settings/connectors/onebot"
+
+
+@contextlib.asynccontextmanager
+async def _live(env, port):
+    api = env.client
+    resp = await api.post(
+        SETTINGS + "/instances",
+        json={
+            "instance_id": INSTANCE,
+            "display_name": "日常",
+            "enabled": True,
+        },
+    )
+    assert resp.status_code == 201, resp.text
+    saved = await api.put(
+        SETTINGS + "?instance_id=" + INSTANCE,
+        headers={"If-Match": "0"},
+        json={
+            "set": {
+                "LING_ONEBOT_TRANSPORT": "reverse_ws",
+                "LING_ONEBOT_WS_LISTENER": "dedicated",
+                "LING_ONEBOT_SELF_ID": ACCOUNT,
+                "LING_ONEBOT_WS_HOST": "127.0.0.1",
+                "LING_ONEBOT_WS_PORT": str(port),
+                "LING_ONEBOT_PROACTIVE": True,
+            }
+        },
+    )
+    assert saved.status_code == 202 and saved.json()["state"] == "active", saved.text
+    connector = env.app.state.connector_runtime.connector("onebot", INSTANCE)
+    frames = []
+    async with websockets.connect(
+        f"ws://127.0.0.1:{port}",
+        proxy=None,
+        additional_headers={"X-Client-Role": "Universal", "X-Self-ID": ACCOUNT},
+    ) as peer:
+
+        async def respond():
+            async for raw in peer:
+                frame = json.loads(raw)
+                frames.append(frame)
+                await peer.send(
+                    json.dumps(
+                        {
+                            "echo": frame["echo"],
+                            "retcode": 0,
+                            "status": "ok",
+                            "data": {"message_id": 42}
+                            if frame["action"] == "send_private_msg"
+                            else {"user_id": int(ACCOUNT)},
+                        }
+                    )
+                )
+
+        task = asyncio.create_task(respond())
+        try:
+            async with asyncio.timeout(3):
+                while not connector.ws_transport.ready:
+                    await asyncio.sleep(0.01)
+            yield connector, frames
+        finally:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+
+async def _due(env, connector):
+    ref = f"{connector.instance_id}:private:{TARGET}"
+    async with session_scope() as db:
+        await IdentityService(db).bind_account(
+            subject_id=env.subject_id,
+            connector_instance=connector.instance_id,
+            external_account_id=TARGET,
+            proof="proven",
+        )
+        db.add(
+            Window(
+                id="w_ipc",
+                actor_id=env.settings.actor_id,
+                persona_id=env.settings.persona_id,
+                subject_id=env.subject_id,
+                channel="onebot",
+                visibility="subject_private",
+                title="自定义标题",
+                connector_window_ref=ref,
+                platform_account_ref=ACCOUNT,
+                origin_status="known",
+                origin_scope="onebot",
+                origin_instance_id=INSTANCE,
+            )
+        )
+        await db.flush()
+        view = await GoalsService(db).create_commitment(
+            subject_id=env.subject_id,
+            text="该出发了",
+            due_at=utcnow() - timedelta(minutes=1),
+            window_id="w_ipc",
+        )
+        return view.commitment_id, ref
+
+
+async def _dispatch(env):
+    code = """
+import asyncio
+from ling.config import get_settings
+from ling.infra.db import init_engine, dispose_engine
+from ling.worker import handle_commitment_dispatch
+
+async def main():
+    settings = get_settings()
+    assert settings.db_search_path and settings.db_search_path.startswith('t_')
+    assert settings.database_url.endswith('/ling_test')
+    init_engine(settings)
+    try:
+        await handle_commitment_dispatch({})
+    finally:
+        await dispose_engine()
+
+asyncio.run(main())
+"""
+    # Avoid inherited OneBot credentials or unrelated database overrides.
+    child_env = {k: v for k, v in os.environ.items() if not k.startswith("LING_")}
+    child_env.update(
+        LING_ROOT_KEY=env.settings.root_key,
+        LING_DATA_DIR=str(env.settings.data_dir),
+        LING_DB_SEARCH_PATH=env.schema,
+        LING_DATABASE_URL=env.settings.database_url,
+        LING_TEST_DATABASE_URL=env.settings.database_url,
+        LING_ACCESS_MODE="off",
+        LING_ENV="test",
+        LING_TEST_MODE="1",
+        PYTHONPATH="src:.",
+    )
+    child = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        code,
+        env=child_env,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
+    )
+    try:
+        async with asyncio.timeout(30):
+            output, _ = await child.communicate()
+            assert child.returncode == 0, output.decode()
+    finally:
+        if child.returncode is None:
+            child.kill()
+            await child.wait()
+
+
+async def test_worker_uses_single_live_connection_without_http(logged_in, unused_tcp_port):
+    env = logged_in
+    async with _live(env, unused_tcp_port) as (connector, frames):
+        key, ref = await _due(env, connector)
+        before = connector.ws_transport.connection_id
+        await asyncio.gather(_dispatch(env), _dispatch(env))
+        async with session_scope() as db:
+            view = await GoalsService(db).current_commitment(key)
+            attempts = list(await db.scalars(select(OneBotEffectAttempt)))
+        assert view.state == "delivered", (view, frames)
+        assert len(attempts) == 1 and attempts[0].state == "confirmed"
+        assert attempts[0].evidence and "该出发了" not in attempts[0].evidence
+        assert connector.ws_transport.connection_id == before
+        sent = [f["params"] for f in frames if f["action"] == "send_private_msg"]
+        assert len(sent) == 1 and str(sent[0]["user_id"]) == TARGET
+        assert "该出发了" in str(sent[0]["message"])
+
+
+async def test_heartbeat_requires_current_route_and_live_session(
+    logged_in, unused_tcp_port, monkeypatch
+):
+    env = logged_in
+    async with _live(env, unused_tcp_port) as (connector, frames):
+        bridge = env.app.state.onebot_ipc
+        assert ipc.worker_status(env.app, INSTANCE) == "unconfirmed"
+        another = ipc.ApiBridge(env.app)
+        await another.start()
+        assert not another.server and bridge.server
+        before = len(frames)
+        monkeypatch.setattr(ipc, "REPORT_EVERY", 0.5)
+        task = asyncio.create_task(ipc.report_worker(env.settings))
+        try:
+            assert await ipc.check_worker(env.app, INSTANCE)
+        finally:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        assert ipc.worker_status(env.app, INSTANCE) == "ready"
+        assert [f["action"] for f in frames[before:]] == ["get_login_info"]
+        route = next(r for r in await ipc._routes(env.settings) if r["instance"] == INSTANCE)
+        transport = ipc.WorkerTransport(env.settings, route)
+        transport.connection_id = (await transport.request("inspect", {}))["session"]
+        assert transport.connection_id == connector.ws_transport.connection_id
+        for invalid in (
+            {"actor": "else"},
+            {"instance": "else"},
+            {"revision": 99},
+            {"fingerprint": "wrong"},
+            {"account": "1"},
+        ):
+            with pytest.raises(ChannelError):
+                await ipc.WorkerTransport(env.settings, route | invalid).request("inspect", {})
+        wrong = replace(env.settings, root_key="different")
+        with pytest.raises(ChannelError):
+            await ipc.WorkerTransport(wrong, route).request("inspect", {})
+        with pytest.raises(ChannelError):
+            await transport.call("send_private_msg", {}, timeout=1)
+        with pytest.raises(ChannelError):
+            await transport.request("send", {"action": "send_private_msg"})
+        key, ref = await _due(env, connector)
+        msg = OutboundMessage(
+            operation_id="op_new", window_ref=ref, text="不同的内容", is_group=False
+        )
+        origin = Source(env.settings.actor_id, env.subject_id, "commitment", key, 0)
+        with pytest.raises(ChannelError):
+            await transport.request(
+                "send",
+                {
+                    "message": TypeAdapter(OutboundMessage).dump_python(msg, mode="json"),
+                    "source": asdict(origin),
+                },
+            )
+        transport.connection_id = "expired"
+        with pytest.raises(ChannelError):
+            await transport.call("get_login_info", {}, timeout=1)
+        assert [f["action"] for f in frames[before:]] == ["get_login_info"]
+        monkeypatch.setattr(ipc, "REPORT_TTL", 0)
+        assert ipc.worker_status(env.app, INSTANCE) == "disconnected"
+
+
+async def test_effect_claim_survives_lost_receipt_and_rebinding(logged_in):
+    env = logged_in
+    calls = []
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    async def send(message):
+        calls.append(message.operation_id)
+        if message.operation_id == "missing":
+            raise ChannelError(ChannelErrorKind.uncertain, "未获确认")
+        started.set()
+        await finish.wait()
+        return DeliveryReceipt(
+            receipt_id="r1",
+            operation_id=message.operation_id,
+            channel="onebot",
+            state=DeliveryState.sent,
+            observed_at=utcnow(),
+            platform_message_id="100",
+        )
+
+    connector = SimpleNamespace(
+        instance_id="daily",
+        configured_account_id=ACCOUNT,
+        send=send,
+        _ling_instance_key=("onebot", INSTANCE),
+    )
+    origin = Source(env.settings.actor_id, env.subject_id, "onebot.deferred_reply", "def1", 1)
+    msg = OutboundMessage(
+        operation_id="first", window_ref=f"daily:private:{TARGET}", text="你好", is_group=False
+    )
+
+    async def run(operation_id, kind=origin):
+        return await once(
+            connector, replace(msg, operation_id=operation_id), kind, settings=env.settings
+        )
+
+    first = asyncio.create_task(run("first"))
+    try:
+        async with asyncio.timeout(3):
+            await started.wait()
+        with pytest.raises(ChannelError) as error:
+            await run("parallel", replace(origin, generation=2))
+        assert error.value.kind == ChannelErrorKind.uncertain
+    finally:
+        finish.set()
+        await first
+    replay = await run("replayed")
+    assert replay.operation_id == "replayed" and replay.platform_message_id == "100"
+    connector.configured_account_id = "300400500"
+    with pytest.raises(ChannelError):
+        await run("rebound")
+    for operation in ("missing", "retry"):
+        with pytest.raises(ChannelError) as error:
+            await run(operation, replace(origin, key="def2"))
+        assert error.value.kind == ChannelErrorKind.uncertain
+    assert calls == ["first", "missing"]
+
+
+async def test_reconcile_rejects_ambiguous_consumed_or_rebound_evidence(logged_in):
+    from connectors.onebot.connector import (
+        HISTORY_MATCH_AFTER_SECONDS,
+        HISTORY_MATCH_BEFORE_SECONDS,
+    )
+
+    from ling.capabilities.delivery import DeliveryService
+    from ling.infra.models import Operation
+    from ling.kernel.onebot_recovery import _account_digest
+
+    env = logged_in
+    stamp = utcnow()
+    span = timedelta(seconds=HISTORY_MATCH_BEFORE_SECONDS + HISTORY_MATCH_AFTER_SECONDS)
+    used = []
+    results = {
+        "old": "1",
+        "overlap": "1",
+        "outside": "2",
+        "collision": "2",
+        "other_window": "2",
+        "race_a": "3",
+        "race_b": "3",
+    }
+
+    async def query(q):
+        used.append(q.operation_id)
+        return DeliveryReceipt(
+            operation_id=q.operation_id,
+            receipt_id="r1",
+            channel="onebot",
+            state=DeliveryState.delivered,
+            platform_message_id=results[q.operation_id],
+            observed_at=utcnow(),
+        )
+
+    connector = SimpleNamespace(
+        instance_id="daily",
+        configured_account_id=ACCOUNT,
+        connector_id="onebot",
+        _ling_instance_key=("onebot", INSTANCE),
+        query_receipt=query,
+    )
+    p = dict(
+        channel="onebot",
+        instance="daily",
+        target_instance_id=INSTANCE,
+        is_group=False,
+        onebot_account=_account_digest(ACCOUNT),
+        window_ref=f"daily:private:{TARGET}",
+        text_digest="same",
+    )
+    async with session_scope() as db:
+        for item, age, digest in (
+            ("old", span, "same"),
+            ("overlap", timedelta(), "same"),
+            ("outside", -span - timedelta(seconds=1), "same"),
+            ("collision", timedelta(), "different"),
+            ("other_window", timedelta(), "same"),
+            ("race_a", timedelta(), "alpha"),
+            ("race_b", timedelta(), "beta"),
+        ):
+            payload = p | {"text_digest": digest}
+            if item == "other_window":
+                payload["window_ref"] = "daily:private:400500600"
+            db.add(
+                Operation(
+                    id=item,
+                    actor_id=env.settings.actor_id,
+                    subject_id=env.subject_id,
+                    kind="delivery",
+                    state="uncertain",
+                    payload=payload,
+                    created_at=stamp - age,
+                )
+            )
+
+    async def settle(item):
+        async with session_scope() as db:
+            result = await DeliveryService(db).reconcile(connector, item)
+            return result.state.value
+
+    connector.configured_account_id = "500600700"
+    assert await settle("outside") == "uncertain"
+    assert not used
+    connector.configured_account_id = ACCOUNT
+    assert await settle("old") == "uncertain"
+    assert await settle("overlap") == "uncertain"
+    assert await settle("outside") == "succeeded"
+    assert await settle("collision") == "uncertain"
+    assert await settle("other_window") == "succeeded"
+    race = await asyncio.gather(settle("race_a"), settle("race_b"))
+    assert sorted(race) == ["succeeded", "uncertain"]
