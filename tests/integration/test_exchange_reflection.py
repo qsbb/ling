@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import timedelta
 
 import pytest
 from sqlalchemy import select
@@ -473,6 +474,12 @@ async def test_im_impressions_need_permission_and_confirmed_delivery(exchange, m
         ))
 
     assert not has_statement()
+    if mode == "failed":
+        # The same inbound may still resume delivery of this exact message.
+        assert await worker.claim_next_outbox_event(only_topic="memory.extract") is None
+        async with session_scope() as db:
+            pending = (await db.scalars(select(OutboxEvent).where(OutboxEvent.topic == "memory.extract"))).one()
+            pending.created_at = utcnow() - timedelta(seconds=worker.OUTBOX_LEASE_SECONDS + 1)
     claim = await worker.claim_next_outbox_event(only_topic="memory.extract")
     assert claim and await worker._run_claim(claim)
     async with session_scope() as db:
@@ -480,3 +487,66 @@ async def test_im_impressions_need_permission_and_confirmed_delivery(exchange, m
     assert impression == ("我感觉你有点难过" if mode == "follow" else None)
     assert has_statement() == (mode == "follow")
     assert not any("拿铁" in item.statement for item in store.list_active(env.settings.actor_id, is_group=True))
+
+
+@pytest.mark.parametrize("outcome", ["delivered", "retry", "abandoned"])
+async def test_extraction_cannot_consume_an_unsettled_delivery(exchange, outcome):
+    from tests.integration.test_onebot_loop import FakeOneBot, _bind, _event_body, _install, _post
+
+    env, _, model = exchange
+    await configure(env, "follow")
+    started, release = asyncio.Event(), asyncio.Event()
+
+    class SlowOneBot(FakeOneBot):
+        async def handler(self, request):
+            if request.url.path.endswith("/send_private_msg"):
+                started.set()
+                await asyncio.wait_for(release.wait(), 15)
+            return await super().handler(request)
+
+    transport = SlowOneBot(fail_after=None if outcome == "delivered" else 20)
+    _install(env, transport)
+    await _bind(env)
+    model.reply = "我比较喜欢喝拿铁。"
+    body = _event_body(message=SUBJECT, raw_message=SUBJECT)
+    post = asyncio.create_task(_post(env, body))
+    try:
+        await asyncio.wait_for(started.wait(), 15)
+        async with session_scope() as db:
+            pending = (await db.scalars(select(OutboxEvent).where(OutboxEvent.topic == "memory.extract"))).one()
+            assert pending.state == "pending" and pending.attempts == 0
+            assert not await db.scalar(select(Message.id).where(
+                Message.turn_id == pending.payload["turn_id"], Message.delivery_confirmed_at.is_not(None),
+            ))
+            ident = pending.id
+        assert await worker.claim_next_outbox_event(only_topic="memory.extract") is None
+        # Waiting must not prevent other ready work from being claimed.
+        async with session_scope() as db:
+            db.add(OutboxEvent(id="unrelated", topic="memory.extract", payload={}))
+        other = await worker.claim_next_outbox_event(only_topic="memory.extract")
+        assert other and other.event_id == "unrelated"
+        if outcome == "abandoned":
+            async with session_scope() as db:
+                event = await db.get_one(OutboxEvent, ident)
+                event.created_at = utcnow() - timedelta(seconds=worker.OUTBOX_LEASE_SECONDS + 1)
+            claim = await worker.claim_next_outbox_event(only_topic="memory.extract")
+            assert claim and claim.event_id == ident and await worker._run_claim(claim)
+    finally:
+        release.set()
+        response = await post
+    assert response.json()["delivered"] == (outcome == "delivered")
+    if outcome == "retry":
+        assert await worker.claim_next_outbox_event(only_topic="memory.extract") is None
+        transport._fail_after = None
+        retried = (await _post(env, body)).json()
+        assert retried["turn_id"] == response.json()["turn_id"] and retried["delivered"]
+    if outcome != "abandoned":
+        claim = await worker.claim_next_outbox_event(only_topic="memory.extract")
+        assert claim and claim.event_id == ident and claim.attempts == 0
+        assert await worker._run_claim(claim)
+    assert await worker.claim_next_outbox_event(only_topic="memory.extract") is None
+    entries = SelfCanonStore(env.settings.data_dir).list_active(env.settings.actor_id, subject_id=env.subject_id)
+    assert sum("拿铁" in item.statement for item in entries) == int(outcome != "abandoned")
+    assert sum(profile == "memory.extract" for profile, _ in model.prompts) == 1
+    async with session_scope() as db:
+        assert await db.scalar(select(MemoryRow.id).where(MemoryRow.slot == "likes"))
