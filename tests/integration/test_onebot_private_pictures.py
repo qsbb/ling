@@ -12,6 +12,7 @@ from sqlalchemy import select
 
 from ling.infra.db import session_scope
 from ling.infra.models import MediaEvidenceRow, MessageAttachment, PromptSnapshot
+from ling.kernel.autonomy import GROUP_CHOICE_PROMPT
 from ling.models import openai_compatible
 from tests.integration.test_onebot_loop import (
     GROUP,
@@ -49,7 +50,7 @@ async def prepare(env, monkeypatch, *, native=False, vision=True, vision_disable
                          "enabled": not vision_disabled})
     await _publish(env, await _draft(env, {"test_mode": False, "profiles": profiles,
         "dialogue": {"inbound_merge_enabled": False, "private_may_stay_silent": False, "group_attention_deferred": False}}))
-    calls, state = [], {"choice": True, "native": native}
+    calls, state = [], {"choice": True, "native": native, "group_respond": False}
 
     def handle(req):
         body = json.loads(req.content)
@@ -66,6 +67,13 @@ async def prepare(env, monkeypatch, *, native=False, vision=True, vision_disable
                 assert msg["role"] == "user" and part[kind]["url"].endswith(base64.b64encode(expected).decode())
                 calls.append(("vision" if len(messages) == 1 else "direct", kind))
             return _model_response({"content": DESC}, "stop")
+        if messages[0]["role"] == "system" and messages[0]["content"].startswith(GROUP_CHOICE_PROMPT):
+            # The decision to participate is independent of opening a picture.
+            calls.append(("group_choice", content))
+            speak = state["group_respond"]
+            return _model_response({"content": json.dumps({
+                "respond": speak, "action": "speak" if speak else "listen",
+            })}, "stop")
         if "群通知" in messages[0]["content"]:
             calls.append(("notification", content))
             return _model_response({"content": '{"action":"look","index":1}'}, "stop")
@@ -128,7 +136,9 @@ async def test_later_unquoted_or_quoted_question_reads_own_description_not_anoth
         item = (await db.scalars(select(MessageAttachment))).one()
         original = await db.get_one(MediaEvidenceRow, item.evidence_id)
         original.description, original.description_origin = DESC, "model_inference"
-    await post(logged_in, 31777, pic("other-room.png"), message_type="group", sub_type="normal", group_id=int(GROUP))
+    other = await post(logged_in, 31777, pic("other-room.png"), message_type="group", sub_type="normal", group_id=int(GROUP))
+    assert other["decision"] == "silence" and not other["delivered"]
+    assert sum(k == "group_choice" for k, _ in calls) == 1
     state["choice"] = True
     calls.clear()
     await post(logged_in, 31102, words("刚才那张图画的什么？"))
@@ -149,11 +159,13 @@ async def test_later_unquoted_or_quoted_question_reads_own_description_not_anoth
 async def test_current_original_in_actual_dialogue_without_selector_or_specialist(
     logged_in, monkeypatch, endpoint, kind, native, group,
 ):
-    calls, _ = await prepare(logged_in, monkeypatch, native=native, vision=False)
+    calls, state = await prepare(logged_in, monkeypatch, native=native, vision=False)
+    state["group_respond"] = group
     segment = pic() if kind == "image" else {"type": "video", "data": {"file": "clip.mp4"}}
     prefix = [{"type": "at", "data": {"qq": "10001"}}] if group else []
     group_args = {"message_type": "group", "group_id": int(GROUP), "sub_type": "normal"} if group else {}
     result = await post(logged_in, 31101, *prefix, segment, words("看看这个"), **group_args)
+    assert sum(k == "group_choice" for k, _ in calls) == int(group and not native)
     assert ("direct", kind + "_url") in calls, (result, calls)
     assert not any(k in {"choose", "vision"} for k, _ in calls), calls
     assert len([c for c in calls if c[0] == "fetch"]) == 1
