@@ -40,6 +40,8 @@ pytestmark = pytest.mark.w0_web
 async def test_completion_notifies_only_a_confirmed_promise(linked, logged_in, monkeypatch, case):
     transport, window = await _base(logged_in, monkeypatch)
     owner, companion = linked
+    # 准备会话时的分段回复可能跨过桌面心跳期限。授权前让在线设备正常轮询一次。
+    assert await _claim(companion) is None
     now = datetime.now(UTC)
     assert (
         await owner.put(
