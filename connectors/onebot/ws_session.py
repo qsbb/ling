@@ -181,8 +181,9 @@ class Session:
                 self.end()
                 return
         data = body.get("data")
+        # NapCat marks ordinary replies as normal-action. Other OneBot peers omit the field.
         if (size > call.limit or ("action" in body and body["action"] != call.action)
-                or ("stream" in body and call.action not in STREAMS)):
+                or (call.action not in STREAMS and body.get("stream", "normal-action") != "normal-action")):
             call.future.set_exception(_failure(call.action, True))
             return
         if call.action in STREAMS and body.get("status") == "ok":

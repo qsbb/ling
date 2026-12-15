@@ -98,6 +98,11 @@ async def test_inbound_can_await_actions_and_out_of_order_replies(monkeypatch):
 
 
 @pytest.mark.parametrize(("extra", "kind"), [
+    ({"stream": "stream-action"}, ChannelErrorKind.uncertain),
+    ({"stream": "unknown"}, ChannelErrorKind.uncertain),
+    ({"stream": None}, ChannelErrorKind.uncertain),
+    ({"stream": "normal-action", "action": "get_msg"}, ChannelErrorKind.uncertain),
+    ({"stream": "normal-action", "data": {}}, ChannelErrorKind.uncertain),
     ({"status": "async", "retcode": 1}, ChannelErrorKind.uncertain),
     ({"retcode": False}, ChannelErrorKind.uncertain),
     ({"retcode": 1404, "status": "failed"}, ChannelErrorKind.unsupported),
@@ -187,7 +192,7 @@ async def test_stream_receipt_validates_sequence_and_concurrent_call():
             frame = await _receive(peer)
             await _answer(peer, frame, {"data_type": "file_info", "file_size": 1}, stream="stream-action")
             read = asyncio.create_task(connector._call("get_msg", {"message_id": 1}))
-            await _answer(peer, await _receive(peer), {"message_id": 1})
+            await _answer(peer, await _receive(peer), {"message_id": 1}, stream="normal-action")
             assert await read == {"message_id": 1}
             assert not pending.done()
             await _answer(peer, frame, {"data_type": "file_chunk", "index": index,
@@ -296,7 +301,7 @@ async def test_explicit_reply_account_must_match_the_login(self_id):
     async with _reverse() as (connector, server, peer, _):
         pending = asyncio.create_task(connector.send(MSG))
         frame = await _receive(peer)
-        await _answer(peer, frame, {"message_id": 12}, self_id=self_id)
+        await _answer(peer, frame, {"message_id": 12}, self_id=self_id, stream="normal-action")
         if str(self_id) == ACCOUNT:
             assert (await pending).state == DeliveryState.delivered
             assert server.transport.ready

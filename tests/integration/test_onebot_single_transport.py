@@ -57,6 +57,7 @@ async def test_legacy_migration_requires_current_route_and_preserves_port(logged
                         ws_log.append(frame["action"])
                         await peer.send(json.dumps({
                             "echo": frame["echo"], "retcode": 0, "status": "ok",
+                            "stream": "normal-action",
                             "data": {"message_id": 42} if frame["action"] == "send_private_msg"
                                     else {"user_id": ACCOUNT},
                         }))
