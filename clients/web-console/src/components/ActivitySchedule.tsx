@@ -60,19 +60,19 @@ export function ActivitySchedule({ item, refresh }: { item: ActivityRecord; refr
     } catch (e) { setError(explainError(e).reason); } finally { setBusy(false); }
   };
   const buttons = (id: string | null, label: string) => <>
-    <button type="button" disabled={busy || !date} onClick={() => void amend(id, 'move')}>改期{label}</button>
-    <button type="button" disabled={busy} onClick={() => void amend(id, 'cancel')}>取消{label}</button>
+    <button type="button" className="button button--small" disabled={busy || !date} onClick={() => void amend(id, 'move')}>改期{label}</button>
+    <button type="button" className="button button--small" disabled={busy} onClick={() => void amend(id, 'cancel')}>取消{label}</button>
   </>;
   return <>
-    <span>
+    <span className={open ? 'life-work life-work--open' : 'life-work'}>
       <button type="button" className="button button--small" aria-expanded={open} onClick={() => void toggle()}>工作与通知</button>
-      {open && <span>
+      {open && <span className="life-work__schedule">
         <span>{item.checkpoint?.goal} {item.checkpoint?.not_before && `工作时间：${formatSessionTime(item.checkpoint.not_before)}`}</span>
-        <label>新时间（本机时区）<input type="datetime-local" value={date} onChange={e => setDate(e.target.value)} /></label>
-        {active && buttons(null, '工作')}
+        <label className="field">新时间（本机时区）<input className="field__input" type="datetime-local" value={date} onChange={e => setDate(e.target.value)} /></label>
+        {active && <span className="panel__actions">{buttons(null, '工作')}</span>}
         {item.state === 'paused' && item.checkpoint?.outcome === 'source_changed' &&
-          <button type="button" disabled={busy} onClick={() => void amend(null, 'reassess')}>按当前资料重新看</button>}
-        {notices.map(n => <span key={n.notice_id}>
+          <button type="button" className="button button--small" disabled={busy} onClick={() => void amend(null, 'reassess')}>按当前资料重新看</button>}
+        {notices.map(n => <span key={n.notice_id} className="panel__actions">
           通知 · {n.window_id} · {n.cancelled_at ? '已取消' : n.not_before ? formatSessionTime(n.not_before) : '完成后'}
           {!n.cancelled_at && buttons(n.notice_id, '通知')}
         </span>)}

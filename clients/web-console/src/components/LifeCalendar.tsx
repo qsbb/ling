@@ -176,7 +176,7 @@ function LifeCalendarPanel() {
   }
 
   if (error) return <div className="life-full-schedule__body" role="alert">
-    {error} <button type="button" onClick={() => setChange(c => c + 1)}>重试</button>
+    {error} <button type="button" className="button button--small" onClick={() => setChange(c => c + 1)}>重试</button>
   </div>;
   if (!data) return <p className="life-full-schedule__body">正在读取月历…</p>;
   const current = data.month.slice(0, 7);
@@ -257,24 +257,24 @@ function LifeCalendarPanel() {
     <section aria-label="日历编辑">
       <h3>{editing ? '编辑：' + editing.title : '新增日历安排'}</h3>
       <div className="life-calendar__quick">
-        <label>一句话预览<input value={quick} placeholder="后天逛商场" onChange={event => setQuick(event.target.value)} /></label>
+        <label>一句话预览<input className="field__input" value={quick} placeholder="后天逛商场" onChange={event => setQuick(event.target.value)} /></label>
         <button type="button" onClick={preview}>解析日期</button>
       </div>
       <form className="life-calendar__form" onSubmit={write}>
-        <label>类型<select value={kind} disabled={!!editing} onChange={event => setKind(event.target.value as CalendarKind)}>
+        <label>类型<select className="field__input" value={kind} disabled={!!editing} onChange={event => setKind(event.target.value as CalendarKind)}>
           {Object.entries(KINDS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
         </select></label>
-        <label>安排名称<input value={title} maxLength={120} required onChange={event => setTitle(event.target.value)} /></label>
-        <label>{kind === 'appointment' ? '约定日期' : '起始日期'}<input type="date" required value={from} onChange={event => {
+        <label>安排名称<input className="field__input" value={title} maxLength={120} required onChange={event => setTitle(event.target.value)} /></label>
+        <label>{kind === 'appointment' ? '约定日期' : '起始日期'}<input className="field__input" type="date" required value={from} onChange={event => {
           setFrom(event.target.value); if (!to || to < event.target.value) setTo(event.target.value);
         }} /></label>
-        {kind !== 'appointment' && <label>结束日期<input type="date" required value={to} min={from} onChange={event => setTo(event.target.value)} /></label>}
-        {kind === 'weekly' && <label>重复星期<select value={weekday} onChange={event => setWeekday(Number(event.target.value))}>
+        {kind !== 'appointment' && <label>结束日期<input className="field__input" type="date" required value={to} min={from} onChange={event => setTo(event.target.value)} /></label>}
+        {kind === 'weekly' && <label>重复星期<select className="field__input" value={weekday} onChange={event => setWeekday(Number(event.target.value))}>
           {WEEKDAYS.map((day, i) => <option key={day} value={i}>{day}</option>)}
         </select></label>}
-        <label>开始时刻<input type="time" value={start} required={kind !== 'intent'} onChange={event => setStart(event.target.value)} /></label>
-        <label>结束时刻<input value={end} placeholder="17:00" pattern="([01][0-9]|2[0-3]):[0-5][0-9]|24:00" required={kind !== 'intent'} onChange={event => setEnd(event.target.value)} /></label>
-        {kind === 'intent' && <label>预计时长（可选，分钟）<input type="number" min="5" max="1440" value={duration} onChange={event => setDuration(event.target.value)} /></label>}
+        <label>开始时刻<input className="field__input" type="time" value={start} required={kind !== 'intent'} onChange={event => setStart(event.target.value)} /></label>
+        <label>结束时刻<input className="field__input" value={end} placeholder="17:00" pattern="([01][0-9]|2[0-3]):[0-5][0-9]|24:00" required={kind !== 'intent'} onChange={event => setEnd(event.target.value)} /></label>
+        {kind === 'intent' && <label>预计时长（可选，分钟）<input className="field__input" type="number" min="5" max="1440" value={duration} onChange={event => setDuration(event.target.value)} /></label>}
         <div className="life-calendar__toolbar">
           <button type="submit" disabled={busy}>保存</button>
           {editing && <>

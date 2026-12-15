@@ -38,9 +38,8 @@ export function ShareMessageDialog({ source, message, close }: {
     ? message.attachments?.filter(a => a.kind === 'image' && a.evidence_id) ?? [] : [];
   const selected = targets.find(w => w.session_id === target);
   const clear = () => { requestKey.current = ''; setStatus(''); };
-  return <dialog style={{ maxWidth: 'min(36rem, 94vw)' }} ref={dialog} aria-label="分享到会话" onCancel={close}>
-    <h3>分享到会话</h3>
-    <form onSubmit={async event => {
+  return <dialog className="share-message" ref={dialog} aria-label="分享到会话" onCancel={close}>
+    <form className="form" onSubmit={async event => {
       event.preventDefault();
       if (busy || finished || !target || !message.messageId) return;
       setBusy(true);
@@ -56,26 +55,29 @@ export function ShareMessageDialog({ source, message, close }: {
       } catch { setStatus('尚未取得处理结果。再次确认会使用同一个请求，不会重复发送。'); }
       finally { setBusy(false); }
     }}>
-      <p><label>目标会话 <select style={{ maxWidth: '100%' }} required value={target} disabled={busy || finished}
+      <h3 className="card__title">分享到会话</h3>
+      <label className="field">目标会话 <select className="field__input" required value={target} disabled={busy || finished}
         onChange={e => { setTarget(e.target.value); setChoice('draft'); clear(); }}>
         <option value="">选择会话</option>
         {targets.map(w => <option key={w.session_id} value={w.session_id}>
           {w.display_name || w.title} · {w.channel ?? 'web'}{w.sending_account ? ' / ' + w.sending_account : ''}
           {w.peer_id ? ' → ' + w.peer_id : ''}
         </option>)}
-      </select></label></p>
-      <p><label>内容 <select style={{ maxWidth: '100%' }} value={choice} disabled={busy || finished || !target}
+      </select></label>
+      <label className="field">内容 <select className="field__input" value={choice} disabled={busy || finished || !target}
         onChange={e => { setChoice(e.target.value); clear(); }}>
         <option value="draft">只留草稿</option>
         {links.map(link => <option key={link} value={'link:' + link}>只分享链接：{link}</option>)}
         {selected && ['onebot', 'qqbot'].includes(selected.channel ?? '') && images.map((a, i) => <option key={a.evidence_id} value={'image:' + a.evidence_id}>
           第 {i + 1} 张图片原件，不含正文
         </option>)}
-      </select></label></p>
-      <p>未核实公开的链接、没有权限带出的附件，会保留为草稿。</p>
-      {status && <p role="status">{status}</p>}
-      <button type="button" onClick={close}>{finished || busy ? '关闭' : '取消'}</button>{' '}
-      {!finished && <button type="submit" disabled={!target || busy}>{busy ? '处理中…' : choice === 'draft' ? '保留草稿' : '确认分享'}</button>}
+      </select></label>
+      <p className="card__hint">未核实公开的链接、没有权限带出的附件，会保留为草稿。</p>
+      {status && <div className="banner" role="status">{status}</div>}
+      <div className="panel__actions">
+        <button type="button" className="button" onClick={close}>{finished || busy ? '关闭' : '取消'}</button>
+        {!finished && <button type="submit" className="button button--primary" disabled={!target || busy}>{busy ? '处理中…' : choice === 'draft' ? '保留草稿' : '确认分享'}</button>}
+      </div>
     </form>
   </dialog>;
 }

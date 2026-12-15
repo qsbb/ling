@@ -110,11 +110,11 @@ export function PersonProfile({ subjectId, own, owner }: {
           <p>{version.facts_source === 'self' ? '来源：本人填写。' :
             version.facts_source === 'owner_note' ? '来源：所有者备注，尚非本人确认。' :
               own ? '只填写你愿意记录的资料。' : '记录为所有者备注，不替本人提供证明。'}</p>
-          <label>生日 <input value={birthday} maxLength={10} placeholder="例如 02-29，不写年份也可以"
+          <label>生日 <input className="field__input" value={birthday} maxLength={10} placeholder="例如 02-29，不写年份也可以"
             onChange={(e) => { setBirthday(e.target.value); setFactsDirty(true); }} /></label>
-          <label>性别 <input value={gender} maxLength={48} placeholder="按本人用语填写，亦可留空"
+          <label>性别 <input className="field__input" value={gender} maxLength={48} placeholder="按本人用语填写，亦可留空"
             onChange={(e) => { setGender(e.target.value); setFactsDirty(true); }} /></label>
-          <label>别名（每行一个） <textarea value={aliases} rows={3} maxLength={392}
+          <label>别名（每行一个） <textarea className="field__input field__textarea" value={aliases} rows={3} maxLength={392}
             onChange={(e) => { setAliases(e.target.value); setFactsDirty(true); }} /></label>
           {own && <div>
             <p>默认仅存档。勾选后仅在本人的非密封私聊明确聊到本人相应资料时提供给回复模型；不进群、不自动发祝福。</p>
@@ -129,11 +129,11 @@ export function PersonProfile({ subjectId, own, owner }: {
         {owner && <fieldset className="person-profile-fields" disabled={saving}>
           <legend>Ling 对这个人的看法 · 手填设定</legend>
           <p>手填内容仅作私有设定，不参与授权或外发。相处中形成的感受和历次修订可在「Ling 的看法」查看。</p>
-          <label>关系 <input value={relationship} maxLength={48} placeholder="例如熟人、一起玩游戏的朋友"
+          <label>关系 <input className="field__input" value={relationship} maxLength={48} placeholder="例如熟人、一起玩游戏的朋友"
             onChange={(e) => { setRelationship(e.target.value); setViewDirty(true); }} /></label>
-          <label>印象 <textarea value={impression} maxLength={280} rows={3}
+          <label>印象 <textarea className="field__input field__textarea" value={impression} maxLength={280} rows={3}
             onChange={(e) => { setImpression(e.target.value); setViewDirty(true); }} /></label>
-          <label>好感 <input value={affinity} type="number" min={-100} max={100} step={1} placeholder="留空表示未知"
+          <label>好感 <input className="field__input" value={affinity} type="number" min={-100} max={100} step={1} placeholder="留空表示未知"
             onChange={(e) => { setAffinity(e.target.value); setViewDirty(true); }} /></label>
           {version.observed && <p>由互动产生的熟悉度、信任仍按互动变化，不受这里的好感影响。</p>}
         </fieldset>}

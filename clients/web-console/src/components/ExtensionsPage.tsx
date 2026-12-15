@@ -31,7 +31,7 @@ const EXT_TABS: readonly PageTabSpec<ExtensionsTab>[] = [
 /** 一级页「扩展与接入」（/extensions）：统一收纳消息渠道、标准 MCP 与外部 HTTP 插件。 */
 function Rooms() {
   const rooms = useLiveRooms();
-  return rooms.error ? <div role="alert">{rooms.error} <button onClick={rooms.reload}>重试</button></div>
+  return rooms.error ? <div role="alert">{rooms.error} <button type="button" className="button button--small" onClick={rooms.reload}>重试</button></div>
     : <LiveRoomsPanel connectors={rooms.connectors} onReload={rooms.reload} />;
 }
 

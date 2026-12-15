@@ -1539,6 +1539,21 @@ button {
   color: var(--ink-faint);
 }
 
+.share-message {
+  width: min(32rem, calc(100vw - 32px));
+  padding: 22px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  color: var(--ink);
+  background: var(--paper-elevated);
+  box-shadow: var(--shadow-card);
+  font-size: 13.5px;
+}
+
+.share-message::backdrop { background: rgb(38 34 29 / 36%); }
+.share-message .card__hint { color: var(--ink-soft); }
+.share-message .panel__actions { justify-content: flex-end; }
+
 .form {
   display: flex;
   flex-direction: column;
@@ -1776,6 +1791,26 @@ button {
 .field__input:disabled {
   background: #f2ede3;
   color: var(--ink-faint);
+}
+
+.field__input[type='file'] {
+  background: var(--paper-elevated);
+  padding: 5px;
+}
+
+:is(.field__input, .voice-form__file)::file-selector-button {
+  margin-inline-end: 10px;
+  padding: 5px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  font: inherit;
+  background: var(--paper-raised);
+  color: var(--ink);
+  cursor: pointer;
+}
+
+:is(.field__input, .voice-form__file):enabled:hover::file-selector-button {
+  background: var(--paper-sunken);
 }
 
 .field__textarea {

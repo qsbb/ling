@@ -439,7 +439,7 @@ export function LogsList({
                   ) : null}
                 </div>
                 {copyResult?.key === rowKey && !copyResult.ok && (
-                  <textarea aria-label="本条日志摘要" readOnly value={formatEntryForCopy(entry)} />
+                  <textarea className="field__input field__textarea" aria-label="本条日志摘要" readOnly value={formatEntryForCopy(entry)} />
                 )}
                 <dl>
                   <dt>时间</dt><dd>{formatLogTimestampFull(entry.timestamp)}</dd>

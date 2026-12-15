@@ -132,6 +132,19 @@
 .life-records-disclosure { margin-top: 0; }
 .life-records .life-list__row { flex-wrap: wrap; column-gap: 12px; row-gap: 4px; }
 .life-records .life-list__meta { flex: 0 1 auto; overflow-wrap: anywhere; }
+.life-work--open { flex-basis: 100%; min-width: 0; }
+.life-work__schedule {
+  display: grid;
+  justify-items: start;
+  gap: 10px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+  color: var(--ink-soft);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.life-work__schedule [role="alert"] { color: var(--danger); }
 
 @media (max-width: 700px) {
   .life-page__header { margin-bottom: 14px; }

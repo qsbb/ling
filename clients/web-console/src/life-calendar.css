@@ -64,14 +64,21 @@
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
   gap: 0.75rem;
+  margin-top: 1rem;
+  align-items: end;
 }
 
 .life-calendar__quick label,
 .life-calendar__form label {
   display: grid;
+  min-width: 0;
   gap: 0.3rem;
   color: var(--ink-soft);
   font-size: 0.85rem;
+}
+
+.life-calendar__form .life-calendar__toolbar {
+  grid-column: 1 / -1;
 }
 
 .life-calendar__toolbar button,

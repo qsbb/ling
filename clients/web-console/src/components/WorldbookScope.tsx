@@ -52,18 +52,18 @@ export function WorldbookScope({ sessionId, personaKey = '' }: { sessionId: stri
       onClick={() => { setOpen((v) => !v); setSelection(null); }}>本会话世界书</button>
     {open && <>
       <p>默认不用。只给这个普通 Web 私聊授权，独立于隔离试聊。匹配关键词时才参考，不会自动发送消息。</p>
-      {error && <p role="alert">{error} <button type="button" onClick={() => reload((n) => n + 1)}>刷新</button></p>}
+      {error && <p role="alert">{error} <button type="button" className="button button--small" onClick={() => reload((n) => n + 1)}>刷新</button></p>}
       {!view && !error && <p role="status">正在读取本窗口的授权…</p>}
       {view?.reason && <p>{REASON[view.reason] ?? '会话条件已变化，请刷新或更换会话人设。'}</p>}
       {view && !view.reason && !view.items.length && <p>当前会话人设没有可用条目。先在角色继承中共同确认人格和世界书。</p>}
       {view?.items.map((item) => <div key={key(item)}>
         <p>{item.text} · 关键词：{item.keys.join('、')}</p>
         {item.enabled
-          ? <button type="button" disabled={busy} onClick={() => void change(item)}>撤回此条</button>
-          : <button type="button" disabled={busy} onClick={() => setSelection(item)}>预览授权此条</button>}
+          ? <button type="button" className="button button--small" disabled={busy} onClick={() => void change(item)}>撤回此条</button>
+          : <button type="button" className="button button--small" disabled={busy} onClick={() => setSelection(item)}>预览授权此条</button>}
       </div>)}
       {view?.grants.filter((g) => g.enabled && !view.items.some((v) => key(v) === key(g) && v.enabled)).map((g) =>
-        <p key={key(g)}>有一条旧授权当前无效。 <button type="button" disabled={busy}
+        <p key={key(g)}>有一条旧授权当前无效。 <button type="button" className="button button--small" disabled={busy}
           onClick={() => void change(g)}>清除旧授权</button></p>)}
       {selection && view?.target && <div role="status">
         <p>授权一小时：仅本会话的文字回复可把所选摘要交给 {view.target.provider} / {view.target.model}
@@ -71,7 +71,7 @@ export function WorldbookScope({ sessionId, personaKey = '' }: { sessionId: stri
         <p>{selection.text}</p>
         <button type="button" className="button button--small button--primary" disabled={busy}
           onClick={() => void change(selection, selection)}>确认授权普通聊天一小时</button>
-        <button type="button" disabled={busy} onClick={() => setSelection(null)}>不授权</button>
+        <button type="button" className="button button--small" disabled={busy} onClick={() => setSelection(null)}>不授权</button>
       </div>}
     </>}
   </section>;

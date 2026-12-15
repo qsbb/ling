@@ -313,6 +313,7 @@ export function FieldControl({
     return (
       <input
         {...common}
+        className="connector-input"
         type="text"
         value=""
         placeholder="这个实例的配置还没读回来，暂时不能编辑"
@@ -718,7 +719,7 @@ function OneBotRecoveryBinding({ instanceId }: { instanceId: string }) {
                 : '已连接，尚未核实常规接话权限'}</strong></p>
               <p>{lastGroup ? '当前绑定最近收到群消息帧 · ' + new Date(lastGroup).toLocaleString('zh-CN')
                 : '当前连接暂无群消息记录'}</p>
-              <button type="button" disabled={busy || refreshing} onClick={async () => {
+              <button type="button" className="button button--small" disabled={busy || refreshing} onClick={async () => {
                 setRefreshing(true);
                 try { await reload(); } finally { setRefreshing(false); }
               }}>{refreshing ? '正在检查…' : '刷新连接状态'}</button>
@@ -733,19 +734,19 @@ function OneBotRecoveryBinding({ instanceId }: { instanceId: string }) {
             : '绑定并重新连接后，新群消息走正常接话；不能确认连接时不会发送。'}</p>
           <p>首次绑定或切换账号后，请重新连接 NapCat。私聊不受这项设置影响。</p>
           {status.epoch === 0 ? (
-            <button type="button" disabled={busy} onClick={() => void bind()}>
+            <button type="button" className="button button--small" disabled={busy} onClick={() => void bind()}>
               {busy ? '正在核对账号…' : '绑定当前接收账号'}
             </button>
           ) : confirming ? (
             <>
               <p>如果账号已变，更换后旧账号待归档的消息将被丢弃。已归档的记录保留并隔离。账号未变则维持原绑定。</p>
-              <button type="button" disabled={busy} onClick={() => void bind()}>
+              <button type="button" className="button button--small" disabled={busy} onClick={() => void bind()}>
                 {busy ? '正在核对账号…' : '确认核对当前账号'}
               </button>
-              <button type="button" disabled={busy} onClick={() => setConfirming(false)}>取消</button>
+              <button type="button" className="button button--small" disabled={busy} onClick={() => setConfirming(false)}>取消</button>
             </>
           ) : (
-            <button type="button" onClick={() => setConfirming(true)}>重新核对当前账号</button>
+            <button type="button" className="button button--small" onClick={() => setConfirming(true)}>重新核对当前账号</button>
           )}
         </>
       ) : paused ? (

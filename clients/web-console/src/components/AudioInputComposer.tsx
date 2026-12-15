@@ -271,7 +271,7 @@ export function AudioInputComposer({ sessionId, disabled, onUpdated }: Props) {
         })}>取消识别</button>
       </>}
       {editingDraft && <>
-        <textarea aria-label="编辑转写文字" value={draft} maxLength={8000} onChange={(event) => setDraft(event.target.value)} />
+        <textarea className="field__input field__textarea" aria-label="编辑转写文字" value={draft} maxLength={8000} onChange={(event) => setDraft(event.target.value)} />
         <button type="button" disabled={busy || disabled || !draft.trim()} onClick={() => void perform(async () => {
           setJob(await api.commitTranscription(sessionId, job, draft));
         })}>发送转写文字</button>
