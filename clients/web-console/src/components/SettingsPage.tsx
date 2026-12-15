@@ -21,6 +21,7 @@ import type {
 import { AlertIcon, ArrowLeftIcon, PlusIcon, RefreshIcon } from './Icons';
 import { VideoModeSection } from './model-settings/VideoModeSection';
 import { ProviderDrawer, ProviderProbePill } from './model-settings/ProviderDrawer';
+import { probeOutcome } from './model-settings/ProviderProbes';
 import { RolesPanel } from './model-settings/RolesPanel';
 import {
   MessageBanner,
@@ -283,6 +284,7 @@ export function SettingsPage({ owner, onBack, onTestMode }: SettingsPageProps) {
     } catch (error) {
       result = {
         provider_id: providerId,
+        status: 'inconclusive',
         ok: false,
         detail: explainError(error).reason,
         latency_ms: 0,
@@ -481,7 +483,8 @@ export function SettingsPage({ owner, onBack, onTestMode }: SettingsPageProps) {
   const probes = persistedProbeTargets
     .map((provider) => catalogProbes.get(provider.provider_id))
     .filter((probe): probe is ProbeResult => Boolean(probe));
-  const failedProbes = probes.filter((probe) => !probe.ok).length;
+  const failedProbes = probes.filter(probe => probeOutcome(probe) === 'unavailable').length;
+  const uncertainProbes = probes.filter(probe => probeOutcome(probe) === 'inconclusive').length;
   const probingAll = persistedProbeTargets.some((provider) => catalogProbes.get(provider.provider_id) === null);
   const byResolution = new Map(resolutions.map((resolution) => [resolution.profile, resolution]));
   const byProfile = new Map((result ? profiles : config.profiles).map((profile) => [profile.profile, profile]));
@@ -566,7 +569,11 @@ export function SettingsPage({ owner, onBack, onTestMode }: SettingsPageProps) {
           <dt>供应商</dt>
           <dd><strong>{enabledCount} / {providers.length}</strong> 启用</dd>
           {probes.length > 0 ? (
-            <dd className="ms-kpi__note">已探测 {probes.length} 家 · {failedProbes > 0 ? `${failedProbes} 家失败` : '连接正常'}</dd>
+            <dd className="ms-kpi__note">已探测 {probes.length} 家
+              {failedProbes > 0 && ` · ${failedProbes} 家失败`}
+              {uncertainProbes > 0 && ` · ${uncertainProbes} 家未确认`}
+              {!failedProbes && !uncertainProbes && ' · 连接正常'}
+            </dd>
           ) : null}
         </div>
         <div className="ms-kpi" data-tone={problemRoles > 0 ? 'warn' : 'ok'}>

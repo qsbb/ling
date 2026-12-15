@@ -1562,8 +1562,7 @@ function distributionConfig() {
   };
 }
 
-async function openDistribution(width: number, owner = true) {
-  const config = distributionConfig();
+async function openDistribution(width: number, owner = true, config = distributionConfig()) {
   const page = await openSettings('/settings/model?tab=profiles', { width, height: 880 }, '.ms-routing', (path) => {
     if (!owner && path === '/v1/auth/me') return {
       user: { id: 'u2', role: 'operator', username: 'reader', subject_id: 's2', must_change_password: false },
@@ -1577,6 +1576,64 @@ async function openDistribution(width: number, owner = true) {
 }
 
 describe('模型分工与场景选择', () => {
+  async function openConnection(config = distributionConfig()) {
+    const { page } = await openDistribution(1340, true, config);
+    const ui = page.locator('.ms-routing');
+    await ui.locator('.lx-scene').click();
+    await ui.getByRole('button', { name: /^首选模型，/ }).click();
+    await ui.locator('.lx-menu-add button').click();
+    await ui.getByText('连接设置与测试').click();
+    const drawer = page.locator('dialog.ms-drawer');
+    await drawer.waitFor();
+    return { page, drawer };
+  }
+
+  it('接入抽屉区分连接成功、超时未确认和鉴权失败', async ctx => {
+    if (skip(ctx)) return;
+    const { page, drawer } = await openConnection();
+    for (const [status, detail, label] of [
+      ['available', '', '正常'], ['inconclusive', '请求超时', '未确认'], ['unavailable', '401', '失败'],
+    ] as const) {
+      await page.route('**/providers/studio/probe', route => route.fulfill(json({
+        provider_id: 'studio', status, ok: status === 'available', detail: detail + ' do-not-echo',
+        latency_ms: 5, models: [],
+      })), { times: 1 });
+      await drawer.getByText('探测连通并拉取模型列表').click();
+      await drawer.locator('.ms-probe-pill').filter({ hasText: label }).waitFor();
+      expect(await drawer.innerText()).not.toContain('do-not-echo');
+    }
+    await page.route('**/providers/studio/probe', route => route.abort());
+    await drawer.getByText('探测连通并拉取模型列表').click();
+    await drawer.locator('.ms-probe-pill').filter({ hasText: '未确认' }).waitFor();
+  }, TIMEOUT);
+
+  it('接入抽屉保护已分配的型号，未分配的型号仍可移除', async ctx => {
+    if (skip(ctx)) return;
+    const { drawer } = await openConnection();
+    for (const id of ['swift', 'composer']) {
+      expect(await drawer.getByLabel('移除模型 ' + id).isDisabled()).toBe(true);
+      expect(await drawer.getByLabel(id + ' 启用').isEnabled()).toBe(true);
+    }
+    await drawer.getByLabel('移除模型 archive').click();
+    expect(await drawer.locator('.ms-drawer-model').count()).toBe(2);
+  }, TIMEOUT);
+
+  it('接入抽屉识别仅用于场景备用的型号，同名的另一条连接不受影响', async ctx => {
+    if (skip(ctx)) return;
+    const config = distributionConfig();
+    config.model_routing.scenes.realtime = {
+      ...studio, fallback_provider_id: 'studio', fallback_model_id: 'archive',
+    };
+    const { page, drawer } = await openConnection(config);
+    expect(await drawer.getByLabel('移除模型 archive').isDisabled()).toBe(true);
+    await drawer.getByLabel('关闭供应商配置').click();
+    const ui = page.locator('.ms-routing');
+    await ui.getByRole('button', { name: /^连接，/ }).click();
+    await ui.getByRole('option', { name: /green/ }).click();
+    await ui.getByText('连接设置与测试').click();
+    expect(await drawer.getByLabel('移除模型 archive').isEnabled()).toBe(true);
+  }, TIMEOUT);
+
   it('只展示已分配场景，搜索并区分同型号，收到保存响应后还要回读', async ctx => {
     if (skip(ctx)) return;
     const { page, config } = await openDistribution(1340);

@@ -3,6 +3,7 @@ import { api } from '../../api';
 import { explainError } from '../../errors';
 import type { ProbeResult, ProfileDraftInput, ProfileResolution, ProviderDraftInput, ProviderView, SecretStatus } from '../../types';
 import { PlusIcon, RefreshIcon } from '../Icons';
+import { probeAdvice, probeOutcome } from './ProviderProbes';
 import {
   LimitField,
   MsSwitch,
@@ -36,6 +37,7 @@ interface Props {
   dirtyCount: number;
   reviewLabel?: string;
   sharedUses?: string[];
+  assignedModels?: ReadonlySet<string>;
   feedback?: string;
   onCreate: (provider: ProviderDraftInput) => void;
   onPatch: (providerId: string, patch: Partial<ProviderDraftInput>) => void;
@@ -59,6 +61,8 @@ export function ProviderProbePill({
     label = '已停用';
   } else if (probe === null) {
     label = '探测中…';
+  } else if (probe && probeOutcome(probe) === 'inconclusive') {
+    label = '未确认';
   } else if (probe?.ok) {
     tone = 'ok';
     label = `${probe.latency_ms}ms · 正常`;
@@ -239,6 +243,7 @@ function EditProviderForm({
   dirtyCount,
   reviewLabel,
   sharedUses,
+  assignedModels,
   onPatch,
   onSecretsChanged,
   onProbe,
@@ -326,7 +331,7 @@ function EditProviderForm({
             </div>
             {dirty ? <p className="ms-hint">{reviewLabel ? '保存连接后可以测试新地址。' : '发布供应商配置后即可探测新端点。'}</p> : null}
             {!dirty && !supportsCatalog ? <p className="ms-hint">此协议的模型请手动添加，可逐个测试已保存的模型。</p> : null}
-            {currentProbe && !currentProbe.ok && currentProbe.detail ? <p className="ms-error-text">{currentProbe.detail}</p> : null}
+            {currentProbe && !currentProbe.ok ? <p className="ms-hint ms-hint--warn">{probeAdvice(currentProbe)}</p> : null}
             {discovered.length > 0 ? (
               <div className="ms-found__items" aria-label="探测发现的模型">
                 {discovered.map((modelId) => (
@@ -350,6 +355,7 @@ function EditProviderForm({
                   return fallback?.provider_id === id && fallback.model_id === modelId;
                 });
                 const tested = modelProbes.get(modelId);
+                const assigned = assignedModels?.has(modelId) ?? (bound.length + fallbacks.length > 0);
                 const result = tested ? describeModelProbe(tested) : null;
                 const blocker = modelProbeBlocker({ published: savedModelIds.has(modelId), dirty, probing: tested === null });
                 return (
@@ -382,14 +388,9 @@ function EditProviderForm({
                         type="button"
                         className="ms-btn ms-btn--sm"
                         aria-label={`移除模型 ${modelId}`}
-                        onClick={() => {
-                          const bindings = [
-                            ...bound.map((item) => roleShort(item.profile)),
-                            ...fallbacks.map((item) => roleShort(item.profile) + '回退'),
-                          ];
-                          if (bindings.length && !window.confirm(`「${modelId}」关联${bindings.join('、')}。仅移出清单，已有绑定仍保留。继续？`)) return;
-                          patch({ models: models.filter((item) => item.model_id !== modelId) });
-                        }}
+                        disabled={assigned}
+                        title={assigned ? '请先更换或解除分配' : undefined}
+                        onClick={() => patch({ models: models.filter((item) => item.model_id !== modelId) })}
                       >
                         移除
                       </button>

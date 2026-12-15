@@ -10,14 +10,14 @@ export function supportsProbe(p: ProviderDraftInput) {
   return catalogCapabilities(p).some(c => c === 'chat' || c === 'asr');
 }
 
-function outcome(probe: ProbeResult) {
+export function probeOutcome(probe: ProbeResult) {
   if (probe.status) return probe.status;
   if (probe.ok) return 'available';
   return /timeout|超时/i.test(probe.detail) ? 'inconclusive' : 'unavailable';
 }
 
 // 上游文本可能含请求头、凭据或整段回包。只展示可识别的原因。
-function advice(probe: ProbeResult) {
+export function probeAdvice(probe: ProbeResult) {
   if (/上下文窗口不足/.test(probe.detail)) return '上下文窗口不足，请检查型号设置';
   if (/401|403|鉴权|密钥|认证|unauthorized|forbidden/i.test(probe.detail)) return '请检查密钥和访问权限';
   if (/429|限流|额度/.test(probe.detail)) return '请检查额度或稍后重试';
@@ -28,11 +28,11 @@ function advice(probe: ProbeResult) {
 
 export function ProbeStatus({ probe, model = false }: { probe: Result; model?: boolean }) {
   if (!probe) return <small>{probe === null ? '检查中…' : '未探测'}</small>;
-  const ok = outcome(probe) === 'available';
+  const ok = probeOutcome(probe) === 'available';
   const stamp = probe.checked_at ? new Date(probe.checked_at).toLocaleTimeString('zh-CN', { hour12: false }) : '';
   return <small className={ok ? 'pm-ok' : 'lx-warn'} role="status">
-    {ok ? (model ? '可用' : '已连通') : (outcome(probe) === 'inconclusive' ? '未确认' : model ? '不可用' : '连接失败')}
-    {stamp && ' · ' + stamp} · {probe.latency_ms} ms{!ok && ' · ' + advice(probe)}
+    {ok ? (model ? '可用' : '已连通') : (probeOutcome(probe) === 'inconclusive' ? '未确认' : model ? '不可用' : '连接失败')}
+    {stamp && ' · ' + stamp} · {probe.latency_ms} ms{!ok && ' · ' + probeAdvice(probe)}
   </small>;
 }
 
@@ -99,7 +99,7 @@ export function useProviderProbes(providers: ProviderView[]) {
     async function worker() {
       while (token === generation.current && queue.length) {
         const data = await run(queue.shift()!.provider_id);
-        if (data) counts[outcome(data)]++;
+        if (data) counts[probeOutcome(data)]++;
       }
     }
     await Promise.all(Array.from({ length: Math.min(3, targets.length) }, worker));

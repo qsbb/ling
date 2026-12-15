@@ -5,7 +5,7 @@ import type { ModelRef, ProviderDraftInput, ProbeResult, SecretStatus } from '..
 import { PlusIcon } from '../Icons';
 import { ModelPicker } from './ModelPicker';
 import { ProviderDrawer } from './ProviderDrawer';
-import { connectionUses, type Config } from './distribution';
+import { connectionUses, providerUses, type Config } from './distribution';
 import {
   capabilityLabel, kindLabel, providerEquals, providerHasCapability, providerShapeIssues, toProviderDraft,
 } from './shared';
@@ -57,7 +57,7 @@ export function ConnectionPicker({ config, initialId, capability, primary, sameP
       const result = await api.probeProvider(id);
       if (gen === run.current) setProbe(result);
     } catch (err) {
-      if (gen === run.current) setProbe({ provider_id: id, ok: false, models: [],
+      if (gen === run.current) setProbe({ provider_id: id, status: 'inconclusive', ok: false, models: [],
         latency_ms: 0, detail: explainError(err).reason });
     }
   }
@@ -108,6 +108,7 @@ export function ConnectionPicker({ config, initialId, capability, primary, sameP
       supportsCatalog={!!saved?.capabilities?.some(c => c === 'chat' || c === 'asr')}
       saving={busy} probe={probe} dirtyCount={dirty ? 1 : 0} onProbe={id => void test(id)}
       sharedUses={impact} feedback={feedback} reviewLabel={onUse ? '返回选用' : '预览连接改动'}
+      assignedModels={new Set(providerUses(config, id).map(use => use.model))}
       onCreate={provider => {
         change(provider.provider_id);
         setEditor({ ...provider, enabled: true, capabilities: config.kind_capabilities?.[provider.kind] });
