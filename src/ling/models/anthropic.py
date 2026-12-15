@@ -298,8 +298,12 @@ class AnthropicProvider(ModelUsageTracker):
                     client.get(url, headers=self._headers()), "model", "probe",
                     timeout=15.0, provider_id=self.provider_id,
                 )
+        except (httpx.TimeoutException, TimeoutError):
+            return ProbeResult(ok=False, detail="连接检查超时", inconclusive=True)
         except httpx.HTTPError as exc:
             return ProbeResult(ok=False, detail=f"连接失败: {type(exc).__name__}")
+        if response.status_code in {408, 504}:
+            return ProbeResult(ok=False, detail=f"连接检查超时（HTTP {response.status_code}）", inconclusive=True)
         if response.status_code == 401:
             return ProbeResult(ok=False, detail="鉴权失败：密钥无效或权限不足")
         if response.status_code == 404:

@@ -2192,10 +2192,12 @@ async def _probe_asr_catalog(provider, config) -> ProbeResult:
             response = await client.get(
                 f"{base}/models", headers={"Authorization": f"Bearer {secret}"}
             )
-    except httpx.TimeoutException:
-        return ProbeResult(ok=False, detail="连接检查超时")
+    except (httpx.TimeoutException, TimeoutError):
+        return ProbeResult(ok=False, detail="连接检查超时", inconclusive=True)
     except httpx.HTTPError:
         return ProbeResult(ok=False, detail="无法连接供应商模型目录")
+    if response.status_code in {408, 504}:
+        return ProbeResult(ok=False, detail=f"连接检查超时（HTTP {response.status_code}）", inconclusive=True)
     if response.status_code in (401, 403):
         return ProbeResult(ok=False, detail="鉴权失败：密钥无效或权限不足")
     if response.status_code >= 400:
