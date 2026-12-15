@@ -524,7 +524,7 @@
     },
     "horizon_unplanned": {
       "default": true,
-      "description": "未来日**尚未生成大纲**：intents 是展望，不是 D+1…D+7 的日计划",
+      "description": "仅表示 intents 展示未来意向，具体日期的生成状态见当天时间轴",
       "title": "Horizon Unplanned",
       "type": "boolean"
     },

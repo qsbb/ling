@@ -856,10 +856,9 @@ requests 目录，**不**访问 registry、**不**改 `status.json`。它是只�
 
 ### 9.3 生活时间轴的两块新摘要（2026-11）
 
-`/v1/dashboard` 新增 `sections.today_outline`（今天她可能做什么：当前段 +
-下一条 + 已确认锚点）与 `sections.intent_teaser`（未来 1–2 条有来源的意向，
-标"未来日未生成大纲"）。两块与旧的 `sections.agenda` **并列**，旧块的
-"最多几件小事"语义不变。字段与语义见 §11.9；端点本身见 §11。
+`sections.today_outline` 给出角色当日的计划摘要，`sections.intent_teaser` 展示未来一周
+有来源的意向。原有的 `sections.agenda` 继续单独提供登记事项、承诺和目标。
+其中的 `plans` 为空时，日程仍可能已生成。各字段见 §11.9。
 
 ## 10. 记忆读契约（2026-11 冻结，IA Step 0.5）
 
@@ -1200,10 +1199,9 @@ requests 目录，**不**访问 registry、**不**改 `status.json`。它是只�
 每条：`intention_id`、`target_start_day`、`target_end_day`、`state`、`source_kind`
 （`model|user|actor|recurrence`）、`visibility`、`priority`。
 
-窗口是角色计划日 **D+1 … D+7**（闭区间），最多 20 条，按"状态 → priority →
-目标日 → id"稳定排序。顶层 `horizon_unplanned=true` 是**契约的一部分**：
-未来日**没有**生成大纲，这些条目是意向/候选，不是那一天的安排。
-`state=confirmed` 只表示用户确认过这个**目标/日期**，不是"某个时段已约好"。
+窗口是角色计划日 **D+1 … D+7**（闭区间），最多 20 条，按状态、优先级、
+目标日和 ID 排序。`horizon_unplanned=true` 仅标识意向列表。`state=confirmed`
+表示已确认目标或日期，具体时段与当天的生成状态以对应日期的时间轴为准。
 
 ### 11.7 `dream`：梦卡片（模拟叙事）
 
@@ -1243,20 +1241,30 @@ owner 的判定：`role=owner`，或登录账号绑在 owner 的 subject 上。
 | `state` | 同 §11.3（`empty`/`pending`/`ready`/`degraded`/`failed`/`unavailable`） |
 | `display_date` / `display_timezone` | 你的今天（展示时区） |
 | `plan_day` / `actor_timezone` | 她的今天（角色时区）——两者可以不是同一天 |
-| `items[]` | 2–3 条：`{segment_id, relation, title, start_at, end_at}` |
+| `items[]` | 最多 3 条 `{segment_id, relation, title, start_at, end_at}` |
 | `note` | 一句纯文本状态说明（空态/降级/失败各不相同） |
 
-`relation` 三值：`now`（覆盖此刻的叶段）、`next`（接下来最近、**不是**已确认
-锚点的那一段）、`anchor`（最近的已确认锚点）。已过去的段**不会**被拿来填满
-条数；没有就是没有——"下午还没定"不该显示成"安排满了"。
+`now` 表示覆盖此刻的计划段，`next` 是下一条普通计划或预计睡眠，
+`anchor` 是即将开始的已确认约定。普通计划选最细的时段，固定约定与睡眠
+即使标记为非叶段也会展示。已结束的时段不参与摘要。`ready` 且无 `now`
+表示日程已生成，当前没有可展示的计划段。实际活动另见 `sections.activity`。
+
+摘要和手机间隔先按查看者过滤时段，子段继承父段的隐私范围。
+私人日历只对主人可见。源自个人承诺的时段只向该承诺对应的主体返回，
+并复核承诺是否仍有效。
+
+**`sections.agenda.data.appointments`** 仅向主人展示当天尚未结束的手录约定，按
+查看者的本地日截取，最多 5 项。每项包括 `plan_id`、`title`、`start_at`、`end_at`。
+当天的日程尚未生成时也可展示。已出现在本次摘要中的同源约定会去重。
+月历仍可查看完整记录。
 
 **`sections.intent_teaser.data`**（`IntentTeaserOut`）
 
 | 字段 | 含义 |
 | --- | --- |
-| `horizon_unplanned` | 恒为 `true`：未来日**尚未生成大纲** |
+| `horizon_unplanned` | 兼容字段，`true` 表示此处只列意向 |
 | `items[]` | 最多 2 条：`{intention_id, title, target_start_day, target_end_day, state, source_kind}` |
-| `note` | 一句纯文本说明 |
+| `note` | 可选说明，无补充信息时为 `null` |
 
 只给**有来源**的意向（`source_ref` 非空）；`proposed` 候选不会因为上了首屏
 就升级。两个区块各自独立标 `status`（`ok`/`empty`/`unavailable`），一块失败
@@ -1412,13 +1420,8 @@ messages** + 每一段属于哪个语义块。用来回答"她为什么这么说
 
 ### 13.1 一句话规则
 
-有些**行为参数**不归本域所有，而是"看上游现在怎样"决定的（例如「多久看一次
-手机」要看日程：在忙拉长、睡着不排）。上游可能还没生成（`pending`）、生成失败
-（`failed`）、本来就没有（`empty`）或读不到（`unavailable` / 超时）。这三种情况下：
-
-- **不硬崩**：本域照常返回可用结果；
-- **不拿旧值顶**：上一次的日程、过期场景都不能当作现在还成立；
-- **用本域默认参数**跑这一次，并**说清这是默认值**。
+日程空档、尚未生成、生成失败或读取超时时，手机间隔使用默认值，并保留各自的上游状态。
+场景缺失或过期时返回 `unknown`。这两个结果都不代表发生了新的活动。
 
 ### 13.2 `fallback` 标记（`FallbackNotice`）
 
@@ -1449,12 +1452,13 @@ messages** + 每一段属于哪个语义块。用来回答"她为什么这么说
 
 | 字段 | 含义 |
 | --- | --- |
-| `next_look_interval_minutes` | 下次隔多久看她一眼。上游（日程当日段）可用时按段的活动类别给（`focus/work` 45、`meal` 30、`leisure` 15、`sleep` 0 = 醒来再排）；否则用 `DEFAULT_IDLE_MINUTES`（10） |
-| `fallback` | 见 §13.2；`upstream=schedule` |
+| `next_look_interval_minutes` | 按可见日程估计的手机查看间隔。睡眠为 0，空档默认 10 分钟 |
+| `next_look_at` | 已登记的下一次查看机会，仅主人可见 |
+| `last_result` | 最近一次查看的结果，仅主人可见 |
+| `fallback` | 见 §13.2，`upstream=schedule` |
 
-空态（从没看过手机）也会给 `next_look_interval_minutes` 与 `fallback`——
-**参数**不跟着**事实**一起消失；但空态里不会出现 `state` / `last_looked_at`
-这类"她拿过手机"的字段（那是在编事实）。
+空态也返回 `next_look_interval_minutes` 与 `fallback`，不会凭空填入查看记录。
+`next_look_at` 仅表示调度机会，查看事实以 `last_looked_at` 等实际记录为准。
 
 **`sections.media.data`**（正在忙什么：媒体活动）
 
@@ -1480,20 +1484,23 @@ messages** + 每一段属于哪个语义块。用来回答"她为什么这么说
 | 字段 | 含义 |
 | --- | --- |
 | `scene.state` | `chat`/`focus`/`rest`/`errand`/`unknown`；`valid_until` 过期即 `unknown` |
-| `scene.expired` | 这次读到的是不是已过期（过期不沿用旧场景） |
-| `fallback` | 见 §13.2；`upstream=scene` |
+| `scene.expired` | 仅当已记录的具体场景自然过期时为 `true`，从未记录、主动清空时均为 `false` |
+| `scene.origin` | `simulated`、`tool_receipt`、`user_stated` 等来源，场景未知时为 `unknown` |
+| `scene.note` | 面向查看者的简短状态或缺失原因 |
+| `availability` | 根据精力和社交负担得出的可用性，与当前场景独立 |
+| `describe`、`describe_note` | 为兼容旧客户端保留的空字符串 |
+| `fallback` | 见 §13.2，`upstream=scene` |
 
-只给状态、不给 `scene.activity_id` / `place_id`：首屏不需要，也不该在这里被读成
-"她正在做 X"。
+场景不返回活动或地点 ID。来自主人日历的场景对其他查看者按无记录处理。
 
 ### 13.4 判定表（与 §11.3 的 `TimelineState` 对齐）
 
 | 上游状态 | 能否当当前输入 | 消费点行为 |
 | --- | --- | --- |
-| `ready` | 能 | 用上游值，`source=upstream` |
+| `ready` | 有值时能 | 有时段且可用时取 `upstream`，空档按默认间隔处理 |
 | `degraded` | **只能作计划参考** | 行为参数可以用（`used=false`、`state=degraded`，标记里如实写"规则兜底"）；**任何断言"她正在做 X"的地方都不能用**，那种地方回退到领域默认 |
 | `empty` / `pending` / `failed` / `unavailable` / `unknown` | 不能 | 用领域默认，`used=true`，理由说清是哪种 |
-| 读超过 300 ms 预算 | 不能 | 按 `unavailable` 回退，`reason` 写出预算 |
+| 读超过 300 ms 预算 | 不能 | 按 `unavailable` 回退，具体预算见日志 |
 
 ### 13.5 还没接上的调用点（下一批）
 
@@ -1506,7 +1513,6 @@ messages** + 每一段属于哪个语义块。用来回答"她为什么这么说
 | `kernel/self_view.py::_add_scene()` | `PresenceService.scene()` | 过期/读失败 → 丢弃（不注入提示词） | 复用 `resolve_scene()`，在 `SelfView.dropped` 里带原因 |
 | `kernel/autonomy.py` 的处境读取 | presence / 负担 / 情绪 | 读失败 → 用默认值继续（已有 try/except） | 统一走 `read_within_budget`，标记进决策事件 |
 | `worker.py` 的 `life.tick` 场景提交 | 日程段 | 无段就不提交；过期靠 TTL 自然转 unknown | **写路径**，需单独设计（本批只做只读） |
-| `domains/phone` 的"真的采用这个节奏" | 调用 `schedule_next_from_upstream` | 目前只有读侧投影；谁调 `stop_watching` 由调度决定 | 调度接线时直接调它（已带日志与回退标记） |
 
 ## 14. 主动联系的只读记录
 

@@ -1425,7 +1425,7 @@ class LifeTimelineOut(StrictModel):
     intents: list[DayIntentSummary] = Field(default_factory=list)
     horizon_unplanned: bool = Field(
         default=True,
-        description="未来日**尚未生成大纲**：intents 是展望，不是 D+1…D+7 的日计划",
+        description="仅表示 intents 展示未来意向，具体日期的生成状态见当天时间轴",
     )
     dream: DreamCard | None = None
     superseded_segment_count: int = Field(
@@ -1483,8 +1483,7 @@ class IntentTeaserItem(StrictModel):
 class IntentTeaserOut(StrictModel):
     """`GET /v1/dashboard` 的 `sections.intent_teaser.data`。
 
-    ``horizon_unplanned=true`` 是给人看的那句话的依据：未来日**没有**生成大纲，
-    这里的条目是意向，不是那一天的安排。
+    ``horizon_unplanned=true`` 仅标识意向列表。目标日可以已有独立的日程。
     """
 
     schema_version: Literal["v1"] = SCHEMA_VERSION

@@ -190,37 +190,27 @@ async def test_agenda_keeps_plans_commitments_goals_apart(logged_in) -> None:
             assert isinstance(data[key], list), key
 
 
-async def test_presence_exposes_single_availability_conclusion(logged_in) -> None:
-    """可用性只给一个结论，不给前端各自解读数值。
+@pytest.mark.parametrize(("energy", "expected"), [(75, "available"), (40, "low"), (10, "resting")])
+async def test_presence_exposes_single_availability_conclusion(logged_in, energy, expected) -> None:
+    """低精力也不能展示“状态正常”或把给模型的语气指令交给总览。"""
+    from ling.domains.presence.service import PresenceService
+    from ling.infra.db import session_scope
 
-    每个调用方自己按 energy 划阈值的话，界面和提示词迟早给出互相矛盾的
-    "她累不累"。
-    """
-    body = (await logged_in.client.get("/v1/dashboard")).json()
-    section = body["sections"]["presence"]
-    assert section["status"] in {"ok", "unavailable"}
-    if section["status"] == "ok":
-        data = section["data"]
-        assert data["availability"] in {"available", "low", "resting"}, data
-
-        # `describe` 是**给表达层**的一句话：她状态正常时它**故意是空串**
-        # （正常不需要额外约束）。这里原来断言它非空，等于要求后端编一句话，
-        # 而那正是"`describe` 一词两义"的来源：那句补出来的人话
-        # （"状态正常，可以随时说话"）是**可用性**说明，却被前端渲染在讲
-        # 场景的那一行上，于是"状态正常"被读成"她的场景正常"。
-        #
-        # 现在拆成三个字段，各自语义唯一：
-        #   - `describe`      → 给表达层，正常时为空（**允许为空**）
-        #   - `describe_note` → 首屏给**可用性**的人话
-        #   - `scene.note`    → 首屏给**场景**（她在做什么）的人话
-        assert isinstance(data.get("describe"), str), data.get("describe")
-        assert data["describe_note"], "首屏没有可用性说明"
-        scene = data.get("scene") or {}
-        assert scene.get("note"), "首屏没有场景说明（她说不出自己在做什么）"
-        # 两句话必须是**两件事**，不能又合并成一句
-        assert data["describe_note"] != scene["note"], (
-            "可用性与场景用了同一句话——这正是要修的一词两义"
-        )
+    async with session_scope() as session:
+        presence = PresenceService(session, actor_id=logged_in.settings.actor_id)
+        row = await presence.settle()
+        row.energy = energy
+        row.social_load = 0
+        await session.flush()
+        assert bool((await presence.snapshot()).describe()) == (expected != "available")
+    response = await logged_in.client.get("/v1/dashboard?scope=core")
+    assert response.status_code == 200, response.text
+    section = response.json()["sections"]["presence"]
+    assert section["status"] == "ok"
+    data = section["data"]
+    assert data["availability"] == expected
+    assert data["describe"] == data["describe_note"] == ""
+    assert data["scene"]["note"]
 
 
 async def test_timeline_is_empty_not_fake(logged_in) -> None:

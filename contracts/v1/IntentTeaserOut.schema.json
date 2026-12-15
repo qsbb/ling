@@ -53,7 +53,7 @@
   },
   "$id": "https://ling.local/contracts/v1/IntentTeaserOut.schema.json",
   "additionalProperties": false,
-  "description": "`GET /v1/dashboard` 的 `sections.intent_teaser.data`。\n\n``horizon_unplanned=true`` 是给人看的那句话的依据：未来日**没有**生成大纲，\n这里的条目是意向，不是那一天的安排。",
+  "description": "`GET /v1/dashboard` 的 `sections.intent_teaser.data`。\n\n``horizon_unplanned=true`` 仅标识意向列表。目标日可以已有独立的日程。",
   "properties": {
     "horizon_unplanned": {
       "default": true,

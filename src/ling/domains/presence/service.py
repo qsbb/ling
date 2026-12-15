@@ -46,7 +46,7 @@ SCENE_UPSTREAM = "scene"
 # 改写为 idle/rest"。她只是**不知道**自己在做什么，不是"在休息"：
 # 写成一个具体状态会让表达层说出"我在歇着"这种没有证据的话。
 SCENE_DEFAULT_STATE = "unknown"
-SCENE_DEFAULT_REASON = "场景不明（没有有效场景 / 已过期），按未知处理，不冒充她在做什么"
+SCENE_DEFAULT_REASON = "暂无有效场景"
 
 #: 哪些上游状态值得记一条 `upstream_fallback` 行为日志。
 #:
@@ -188,10 +188,11 @@ class SceneView:
                 reason="场景已过期",
             )
         if state == "unknown" or not state:
+            missing = self.committed_at is None
             return DependencyValue(
-                state=DependencyState.unknown,
+                state=DependencyState.empty if missing else DependencyState.unknown,
                 upstream=SCENE_UPSTREAM,
-                reason="场景未知",
+                reason="暂无场景记录" if missing else SCENE_DEFAULT_REASON,
             )
         return DependencyValue(state=DependencyState.ready, upstream=SCENE_UPSTREAM, value=self)
 
@@ -544,7 +545,8 @@ class PresenceService:
         valid_until = row.valid_until
         if valid_until is not None and valid_until.tzinfo is None:
             valid_until = valid_until.replace(tzinfo=UTC)
-        expired = valid_until is not None and valid_until <= now
+        # clear_scene 会把有效期设为当前时刻，主动清空与旧场景自然过期需要区分。
+        expired = row.state != "unknown" and valid_until is not None and valid_until <= now
         if expired:
             # 过期不返回旧状态，避免"我还在读书"说三天
             return SceneView(
@@ -571,9 +573,7 @@ class PresenceService:
         回退值的来源是 `SCENE_DEFAULT_STATE`（`unknown`），**不是**旧场景：
         过期场景塞回去就是"我还在读书"说三天，那是本项目明令禁止的事实伪造。
 
-        ``ResolvedInput.value`` 在回退时是一个**合成**的 `SceneView`：
-        `state=unknown`、`origin=unknown`、`expired=True`。调用方拿它渲染
-        「不知道」即可，也不该把它写回 `scene_commits`（本方法只读不写）。
+        回退时只保留原有的过期标记，不能把从未提交或主动清空说成自然过期。
         """
         from ling.domains.fallback import log_fallback, resolve_input
 
@@ -584,10 +584,10 @@ class PresenceService:
             place_id=None,
             origin="unknown",
             committed_at=None,
-            expired=True,
+            expired=view.expired,
         )
         resolved = resolve_input(
-            dependency, default=default, default_reason=SCENE_DEFAULT_REASON
+            dependency, default=default, default_reason=dependency.reason or SCENE_DEFAULT_REASON
         )
         # **只在上游"该有却没有"时记回退日志，不把"从没提交过场景"记成故障。**
         #

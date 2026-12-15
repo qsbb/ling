@@ -10,27 +10,31 @@
 5. 空 / 降级 / 失败 / 不可用四态返回不同的 `state`；
 6. 不存在的日期返回空态，**不是** 500。
 
-时间一律用**固定日期**（`DAY=2026-11-08`）加本地分钟换算成 UTC，不依赖
-"现在几点"；唯一需要真实时钟的是仪表盘摘要（当前段必须覆盖此刻），那里
-用运行期算出的计划日。
+使用固定日期与本地分钟换算成 UTC，覆盖临近午夜的仪表盘摘要。
 """
 
 from __future__ import annotations
 
 from datetime import UTC, date, datetime, timedelta
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+from ling.api.routes import dashboard, life_calendar
 from ling.domains.agenda.intents import IntentService
-from ling.domains.agenda.timeline import local_minute_instant, plan_day_for, plan_day_window
+from ling.domains.agenda.timeline import ensure_day_plan, local_minute_instant, plan_day_window
+from ling.domains.goals.service import GoalsService
 from ling.domains.identity.service import IdentityService
+from ling.domains.phone import DEFAULT_IDLE_MINUTES
 from ling.infra.db import session_scope
 from ling.infra.models import (
+    ActivityForeground,
     ActivityRow,
     DayPlanRow,
     DreamReportRow,
+    PhoneStateRow,
     SceneCommitRow,
     ScheduleSegmentRow,
 )
@@ -164,6 +168,7 @@ async def _insert_segment(
     commitment_level: str = "tentative",
     visibility: str | None = None,
     status: str = "current",
+    refs: tuple[str, ...] = (),
 ) -> str:
     segment_id = new_id("seg")
     async with session_scope() as session:
@@ -187,7 +192,7 @@ async def _insert_segment(
                 source="model",
                 revision_created=1,
                 revision_ended=None,
-                source_event_ids=[],
+                source_event_ids=list(refs),
                 visibility=visibility,
             )
         )
@@ -639,46 +644,42 @@ async def test_unknown_date_returns_empty_state_not_500(logged_in: TestEnv) -> N
 # ---------------------------------------------------------------- 仪表盘两块
 
 
-async def test_dashboard_adds_today_outline_and_intent_teaser(logged_in: TestEnv) -> None:
-    """新两块与旧 `agenda` **并列**：旧块的语义一点不改。"""
-    now = datetime.now(UTC)
-    plan_day = plan_day_for(now, TZ)
-    plan_id = await _insert_plan(plan_day)
-    # 段的时间**不能**直接取 `now + 1 小时`：跑测试的时刻如果接近角色当地
-    # 午夜（例如 23:29），+1 小时就落到"明天"，而 `load_actor_day` 只取
-    # **角色当天**的段（窗口是当地零点到零点，见 `plan_day_window`），锚点会
-    # 被窗口过滤掉 —— 用例白天绿、深夜红，而产品行为完全正确。
-    #
-    # 所以锚点必须落在**角色当地**的当天窗口内，而不是按 UTC 零点算。
-    from ling.domains.agenda.timeline import plan_day_window
+def _freeze_dashboard(monkeypatch: pytest.MonkeyPatch, now: datetime) -> None:
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
 
-    current_start = now.replace(second=0, microsecond=0)
+    monkeypatch.setattr(dashboard, "datetime", Clock)
+    monkeypatch.setattr(dashboard, "local_today", lambda _: DAY)
+    monkeypatch.setattr(life_calendar, "datetime", Clock)
+
+
+async def _core(client: AsyncClient) -> dict:
+    response = await client.get("/v1/dashboard?scope=core")
+    assert response.status_code == 200, response.text
+    sections = response.json()["sections"]
+    for key in ("today_outline", "phone", "intent_teaser", "activity", "presence", "agenda"):
+        assert sections[key]["status"] in {"empty", "ok"}, key
+    return sections
+
+
+async def test_dashboard_adds_today_outline_and_intent_teaser(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """同一读者可以同时有今天的安排、明天的计划与意向。"""
+    _freeze_dashboard(monkeypatch, _at(DAY, 14, 30))
+    plan_day = DAY
+    plan_id = await _insert_plan(plan_day)
+    await _insert_plan(NEXT_DAY)
     await _insert_segment(
-        plan_id,
-        start_at=current_start,
-        end_at=current_start + timedelta(minutes=30),
-        title="写代码",
+        plan_id, start_at=_at(DAY, 14), end_at=_at(DAY, 15), title="写代码",
     )
-    window_start, window_end = plan_day_window(plan_day, TZ)
-    # 锚点要在"此刻之后、当地日结束之前"。优先放当地日的 3/4 处；深夜跑
-    # 测试时那个点已经过去了，就贴着"此刻 +2 分钟"放，并把它压短到能塞进
-    # 剩余窗口。只有当地日真的只剩不到 3 分钟时才跳过——那时不存在"未来且
-    # 仍在今天"的锚点，是**数据上不可能**，不是功能缺失。
-    anchor_start = window_start + (window_end - window_start) * 3 / 4
-    anchor_start = max(anchor_start, current_start + timedelta(minutes=2))
-    remaining = window_end - anchor_start
-    if remaining <= timedelta(minutes=1):
-        pytest.skip("此刻距当地午夜不足 3 分钟，无法构造同一天内的未来锚点")
-    anchor_span = min(timedelta(minutes=30), remaining - timedelta(seconds=30))
     await _insert_segment(
-        plan_id,
-        start_at=anchor_start,
-        end_at=anchor_start + anchor_span,
-        title="和人约好",
-        anchor_kind="commitment",
-        commitment_level="confirmed",
+        plan_id, start_at=_at(DAY, 17), end_at=_at(DAY, 18), title="和人约好",
+        anchor_kind="commitment", commitment_level="confirmed", is_leaf=False,
     )
-    intention = await _insert_intent(target_day=plan_day + timedelta(days=2))
+    intention = await _insert_intent(target_day=NEXT_DAY)
 
     body = (await logged_in.client.get("/v1/dashboard")).json()
     sections = body["sections"]
@@ -701,8 +702,205 @@ async def test_dashboard_adds_today_outline_and_intent_teaser(logged_in: TestEnv
     assert teaser["status"] == "ok", teaser
     tdata = teaser["data"]
     assert tdata["horizon_unplanned"] is True
+    assert tdata["note"] is None
+    assert sections["agenda"]["status"] == "empty"
     assert [item["intention_id"] for item in tdata["items"]] == [intention]
     assert tdata["items"][0]["source_kind"] == "user"
+
+
+async def test_ready_gap_until_sleep_keeps_state_and_next_plan(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """22:13 没有覆盖段，且旧登记为空；加上未来的睡眠后应能看到下一段。"""
+    _freeze_dashboard(monkeypatch, _at(DAY, 22, 13))
+    plan_id = await _insert_plan(DAY)
+    await _insert_segment(plan_id, start_at=_at(DAY, 20), end_at=_at(DAY, 21), title="读书")
+    before = await _core(logged_in.client)
+    assert before["today_outline"]["status"] == "ok"
+    assert before["today_outline"]["data"]["state"] == "ready"
+    assert before["today_outline"]["data"]["items"] == []
+    assert before["agenda"]["status"] == "empty"
+    assert before["phone"]["data"]["fallback"]["state"] == "ready"
+    assert before["phone"]["data"]["next_look_interval_minutes"] == DEFAULT_IDLE_MINUTES
+    sleep = await _insert_segment(
+        plan_id, start_at=_at(DAY, 23), end_at=_at(NEXT_DAY, 0), title="睡觉",
+        anchor_kind="sleep", commitment_level="confirmed", is_leaf=False,
+    )
+    after = await _core(logged_in.client)
+    assert after["phone"]["data"] == before["phone"]["data"]
+    assert [(item["relation"], item["segment_id"]) for item in after["today_outline"]["data"]["items"]] == [
+        ("next", sleep)
+    ]
+
+
+async def test_generated_commitments_follow_their_own_subject_and_cancellation(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """由真正的 rule_outline 写非叶约定，交换登录主体与取消约定后再走相同入口。"""
+    _freeze_dashboard(monkeypatch, _at(DAY, 10))
+    member = await _create_member()
+    async with session_scope() as session:
+        goals = GoalsService(session, actor_id=ACTOR)
+        own = await goals.create_commitment(
+            subject_id=logged_in.subject_id, text="周报交接", due_at=_at(DAY, 11),
+        )
+        await goals.create_commitment(subject_id=member, text="演出排练", due_at=_at(DAY, 15))
+        result = await ensure_day_plan(
+            session, actor_id=ACTOR, plan_day=DAY, timezone=TZ, now=_at(DAY - timedelta(days=1), 21),
+        )
+        assert result.state == "degraded"
+
+    async def titles(client: AsyncClient) -> list[str]:
+        page = await client.get(f"/v1/life/timeline?date={DAY}")
+        assert page.status_code == 200, page.text
+        assert page.json()["state"] == "degraded"
+        rows = [s for s in page.json()["segments"] if s["anchor_kind"] == "commitment"]
+        assert all(not row["is_leaf"] for row in rows)
+        core = await _core(client)
+        items = core["today_outline"]["data"]["items"]
+        assert [item["segment_id"] for item in items if item["relation"] == "anchor"] == [
+            row["segment_id"] for row in rows
+        ]
+        assert any(item["relation"] == "next" and item["title"] == "睡觉" for item in items)
+        return [row["title"] for row in rows]
+
+    async with _member_client(logged_in) as client:
+        await _login(client)
+        assert await titles(logged_in.client) == ["约定：周报交接"]
+        assert await titles(client) == ["约定：演出排练"]
+        async with session_scope() as session:
+            await GoalsService(session, actor_id=ACTOR).cancel(own.commitment_id)
+        assert await titles(logged_in.client) == []
+        assert await titles(client) == ["约定：演出排练"]
+
+
+async def _book(client: AsyncClient, hour: int, title: str, *, day: date = DAY) -> str:
+    result = await client.post("/v1/life/calendar", json={
+        "kind": "appointment", "title": title, "request_key": str(uuid4()),
+        "date_start": str(day), "date_end": str(day),
+        "start_minute": hour * 60, "end_minute": (hour + 1) * 60,
+    })
+    assert result.status_code == 200, result.text
+    return result.json()["id"]
+
+
+async def test_manual_appointment_is_private_before_and_after_a_day_exists(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _freeze_dashboard(monkeypatch, _at(DAY, 10))
+    await _create_member()
+    owner = logged_in.client
+    later = await _book(owner, 14, "私人预约")
+    month = await owner.get(f"/v1/life/calendar?month={DAY:%Y-%m}")
+    assert any(item["title"] == "私人预约" for item in month.json()["entries"])
+    before = await _core(owner)
+    assert before["today_outline"]["data"]["state"] == "empty"
+    assert before["today_outline"]["data"]["items"] == []
+    assert before["agenda"]["status"] == "ok"
+    assert before["agenda"]["data"]["plans"] == []
+    appointment, = before["agenda"]["data"]["appointments"]
+    assert appointment["plan_id"] == later
+    assert appointment["title"] == "私人预约"
+    assert datetime.fromisoformat(appointment["start_at"]) == _at(DAY, 14)
+    assert datetime.fromisoformat(appointment["end_at"]) == _at(DAY, 15)
+    assert before["phone"]["data"]["fallback"]["state"] == "empty"
+
+    async with _member_client(logged_in) as client:
+        await _login(client)
+        assert (await _core(client))["agenda"]["status"] == "empty"
+        assert (await client.get(f"/v1/life/calendar?month={DAY:%Y-%m}")).status_code == 403
+        await _insert_plan(DAY)
+        # 同名的两条约定，只有较早一条被摘要选中，另一条仍须展示。
+        earlier = await _book(owner, 12, "私人预约")
+        after = await _core(owner)
+        anchor, = after["today_outline"]["data"]["items"]
+        assert anchor["relation"] == "anchor"
+        assert datetime.fromisoformat(anchor["start_at"]) == _at(DAY, 12)
+        assert earlier != later
+        assert after["agenda"]["data"]["appointments"] == [appointment]
+        member = await _core(client)
+        assert member["today_outline"]["data"]["items"] == []
+        assert member["agenda"]["status"] == "empty"
+        response = await client.get("/v1/dashboard")
+        assert response.status_code == 200
+        assert all(key not in response.text for key in ("私人预约", earlier, later))
+
+
+async def test_manual_appointment_respects_local_midnight_end_time_and_cancellation(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _freeze_dashboard(monkeypatch, _at(DAY, 10))
+    owner = logged_in.client
+    current = await _book(owner, 11, "今天")
+    cancelled = await _book(owner, 15, "已取消")
+    await _book(owner, 0, "明天零点", day=NEXT_DAY)
+    before = (await _core(owner))["agenda"]["data"]["appointments"]
+    assert [item["plan_id"] for item in before] == [current, cancelled]
+    month = (await owner.get(f"/v1/life/calendar?month={DAY:%Y-%m}")).json()
+    revision = next(item["revision"] for item in month["entries"] if item["id"] == cancelled)
+    response = await owner.delete(f"/v1/life/calendar/appointment/{cancelled}?revision={revision}")
+    assert response.status_code == 200, response.text
+    _freeze_dashboard(monkeypatch, _at(DAY, 11, 59))
+    assert (await _core(owner))["agenda"]["data"]["appointments"] == [before[0]]
+    _freeze_dashboard(monkeypatch, _at(DAY, 12))
+    assert (await _core(owner))["agenda"]["status"] == "empty"
+
+
+async def test_private_calendar_ancestor_does_not_change_member_summary_scene_or_phone(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = _at(DAY, 14, 30)
+    _freeze_dashboard(monkeypatch, now)
+    await _create_member()
+    plan_id = await _insert_plan(DAY)
+    public = await _insert_segment(plan_id, start_at=_at(DAY, 18), end_at=_at(DAY, 19), title="散步")
+    async with session_scope() as session:
+        session.add(PhoneStateRow(actor_id=ACTOR, last_looked_at=now - timedelta(minutes=10)))
+    async with _member_client(logged_in) as client:
+        await _login(client)
+        before = await _core(client)
+        parent = await _insert_segment(
+            plan_id, start_at=_at(DAY, 13), end_at=_at(DAY, 16), title="私人日历",
+            is_leaf=False, refs=("life_calendar",),
+        )
+        hour = await _insert_segment(
+            plan_id, start_at=_at(DAY, 14), end_at=_at(DAY, 15), title="细化",
+            layer="hour", parent_id=parent, is_leaf=False, refs=(f"refine:{parent}",),
+        )
+        leaf = await _insert_segment(
+            plan_id, start_at=_at(DAY, 14, 15), end_at=_at(DAY, 14, 45), title="个人事务",
+            layer="minute", parent_id=hour, refs=(f"refine:{hour}",),
+        )
+        async with session_scope() as session:
+            phone = await session.get(PhoneStateRow, ACTOR)
+            assert phone is not None
+            phone.next_look_at = now + timedelta(minutes=35)
+            phone.last_result = "私人事务"
+            session.add_all([
+                ActivityRow(
+                    id="private-activity", actor_id=ACTOR, state="running", visibility="public",
+                    kind="work", schedule_segment_id=leaf, started_at=now, origin="simulated",
+                ),
+                ActivityForeground(
+                    actor_id=ACTOR, target_ref="activity:private-activity", observed_at=now, receipt_ref="event:1",
+                ),
+                SceneCommitRow(
+                    actor_id=ACTOR, state="focus", activity_id="private-activity", origin="simulated",
+                    committed_at=now, valid_until=datetime.now(UTC) + timedelta(hours=1),
+                ),
+            ])
+        owner = await _core(logged_in.client)
+        assert [item["segment_id"] for item in owner["today_outline"]["data"]["items"]] == [leaf, public]
+        assert owner["activity"]["data"]["activity_id"] == "private-activity"
+        assert owner["presence"]["data"]["scene"]["state"] == "focus"
+        assert owner["phone"]["data"]["next_look_at"]
+        assert owner["phone"]["data"]["last_result"] == "私人事务"
+        assert owner["phone"]["data"]["next_look_interval_minutes"] != DEFAULT_IDLE_MINUTES
+        after = await _core(client)
+        assert [item["segment_id"] for item in after["today_outline"]["data"]["items"]] == [public]
+        for key in ("activity", "today_outline", "presence", "phone"):
+            assert after[key]["status"] == before[key]["status"]
+            assert after[key]["data"] == before[key]["data"], key
 
 
 async def test_dashboard_today_outline_is_empty_without_a_plan(logged_in: TestEnv) -> None:

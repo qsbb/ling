@@ -28,6 +28,12 @@ pytestmark = pytest.mark.asyncio
 class _FakeSession:
     def __init__(self) -> None:
         self.rollbacks = 0
+        self.appointment_reads = 0
+
+    async def scalars(self, stmt: Any) -> list[Any]:
+        assert "agenda_plans" in str(stmt)
+        self.appointment_reads += 1
+        return []
 
     async def execute(self, stmt: Any) -> None:
         assert str(stmt) == "SET LOCAL jit = off"
@@ -298,6 +304,8 @@ async def test_dashboard_deduplicates_actor_timezone_and_actor_day(
     assert len(day_calls) == 1, f"expected 1 load_actor_day call, got {len(day_calls)}"
     assert body["schema_version"] == "v1"
     assert body["timezone"] == "Asia/Shanghai"
+    assert session.appointment_reads == 1
+    assert body["sections"]["agenda"]["status"] == "empty"
     assert body["sections"]["today_outline"]["status"] == "empty"
     assert body["sections"]["intent_teaser"]["status"] == "empty"
     assert body["sections"]["phone"]["status"] == "empty"

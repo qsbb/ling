@@ -103,7 +103,7 @@
           "data": {
             "horizon_unplanned": "boolean",
             "items": [],
-            "note": "string",
+            "note": "null",
             "schema_version": "string"
           },
           "status": "string"
@@ -149,6 +149,7 @@
             "scene": {
               "expired": "boolean",
               "note": "string",
+              "origin": "string",
               "state": "string"
             },
             "social_load": "integer"

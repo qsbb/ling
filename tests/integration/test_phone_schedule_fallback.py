@@ -334,6 +334,30 @@ async def test_phone_uses_upstream_when_schedule_ready(logged_in: TestEnv) -> No
 # ---------------------------------------------------------------- 3. 场景过期
 
 
+async def test_no_scene_and_cleared_scene_are_not_expired(logged_in: TestEnv) -> None:  # noqa: F811
+    from ling.domains.presence.service import PresenceService
+
+    missing = (await _dashboard(logged_in))["sections"]["presence"]["data"]
+    assert missing["scene"]["state"] == "unknown"
+    assert missing["scene"]["origin"] == "unknown"
+    assert missing["scene"]["expired"] is False
+    assert missing["fallback"]["state"] == "empty"
+    assert missing["fallback"]["used"] is True
+    assert "过期" not in missing["scene"]["note"] + missing["fallback"]["reason"]
+
+    async with session_scope() as session:
+        service = PresenceService(session, actor_id=ACTOR)
+        await service.commit_scene(state="focus", origin="tool_receipt")
+        await service.clear_scene()
+
+    cleared = (await _dashboard(logged_in))["sections"]["presence"]["data"]
+    assert cleared["scene"]["state"] == "unknown"
+    assert cleared["scene"]["expired"] is False
+    assert cleared["scene"]["origin"] == "unknown"
+    assert cleared["fallback"]["state"] == "unknown"
+    assert "过期" not in cleared["scene"]["note"] + cleared["fallback"]["reason"]
+
+
 async def test_scene_expired_falls_back_to_unknown(logged_in: TestEnv) -> None:  # noqa: F811
     """`valid_until` 过期 → unknown（**不**沿用旧场景），并标出回退。"""
     moment = datetime.now(UTC)
@@ -354,10 +378,13 @@ async def test_scene_expired_falls_back_to_unknown(logged_in: TestEnv) -> None: 
     assert data["scene"]["expired"] is True
     assert data["fallback"]["used"] is True
     assert data["fallback"]["upstream"] == "scene"
-    assert "场景" in data["fallback"]["reason"]
+    assert "过期" in data["fallback"]["reason"]
+    assert data["scene"]["origin"] == "unknown"
+    assert "过期" in data["scene"]["note"]
 
 
-async def test_scene_fresh_uses_upstream(logged_in: TestEnv) -> None:  # noqa: F811
+@pytest.mark.parametrize("origin", ["simulated", "tool_receipt", "user_stated"])
+async def test_scene_fresh_uses_upstream(logged_in: TestEnv, origin: str) -> None:  # noqa: F811
     moment = datetime.now(UTC)
     async with session_scope() as session:
         row = await session.get(SceneCommitRow, ACTOR)
@@ -365,13 +392,17 @@ async def test_scene_fresh_uses_upstream(logged_in: TestEnv) -> None:  # noqa: F
             row = SceneCommitRow(actor_id=ACTOR)
             session.add(row)
         row.state = "chat"
-        row.origin = "simulated"
+        row.origin = origin
         row.committed_at = moment
         row.valid_until = moment + timedelta(minutes=10)
         await session.commit()
 
     data = (await _dashboard(logged_in))["sections"]["presence"]["data"]
     assert data["scene"]["state"] == "chat"
+    assert data["scene"]["origin"] == origin
+    assert data["scene"]["expired"] is False
+    assert ("模拟" in data["scene"]["note"]) == (origin == "simulated")
+    assert "你" not in data["scene"]["note"]
     assert data["fallback"]["used"] is False
 
 

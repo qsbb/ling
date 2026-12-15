@@ -145,6 +145,29 @@ async def test_real_life_tick_creates_transition_no_notification_needed(logged_i
     assert await shadow.tick(settings, peer, now=utcnow()) is None
 
 
+@pytest.mark.parametrize("clear", [True, False])
+async def test_unknown_scene_cannot_trigger_or_consume_a_transition(logged_in, clear):
+    settings = replace(logged_in.settings, phone_shadow_enabled=True, phone_shadow_windows=frozenset())
+    now = utcnow()
+    peer = Router('{"pickup":"leave"}')
+    async with session_scope() as session:
+        presence = PresenceService(session, actor_id=settings.actor_id)
+        await presence.commit_scene(state="errand" if clear else "unknown", now=now)
+        if clear:
+            await presence.clear_scene(now=now)
+        scene = await presence.scene(now=now)
+        assert scene.state == "unknown" and not scene.expired and scene.committed_at == now
+
+    assert await shadow.tick(settings, peer, now=now) is None
+    assert not peer.calls and await _claim_results() == []
+
+    # The same timestamp and an actual scene must still trigger the transition.
+    async with session_scope() as session:
+        await PresenceService(session, actor_id=settings.actor_id).commit_scene(state="errand", now=now)
+    assert await shadow.tick(settings, peer, now=now) == "leave"
+    assert peer.calls[0][2]["trigger"] == "transition" and peer.calls[0][2]["scene"] == "errand"
+
+
 async def test_idle_due_and_private_calendar_suppressed(logged_in, monkeypatch):
     env = logged_in
     settings = replace(env.settings, phone_shadow_enabled=True)

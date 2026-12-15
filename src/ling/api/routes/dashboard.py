@@ -43,6 +43,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
 from fastapi import APIRouter, Request
+from sqlalchemy import select
 
 from ling.api.deps import ConfigDep, CurrentAuth, DbSession, SettingsDep
 from ling.api.routes.life_timeline import (
@@ -68,10 +69,10 @@ from ling.contracts.v1 import (
 )
 from ling.domains.activity.service import ActivityService
 from ling.domains.affect.service import AffectService
-from ling.domains.agenda.calendar import calendar_source_refs
+from ling.domains.agenda.calendar import CALENDAR_SOURCE
 from ling.domains.agenda.intents import IntentService
-from ling.domains.agenda.service import AgendaService, local_today
-from ling.domains.agenda.timeline import display_day_for, plan_day_for
+from ling.domains.agenda.service import AgendaService, local_day_bounds, local_today
+from ling.domains.agenda.timeline import COMMITMENT_ANCHOR, display_day_for, plan_day_for
 from ling.domains.fallback import (
     UPSTREAM_READ_BUDGET_SECONDS,
     DependencyState,
@@ -83,9 +84,11 @@ from ling.domains.memory.purge import has_open_purge
 from ling.domains.memory.self_timeline import SelfTimelineService
 from ling.domains.memory.service import MemoryService
 from ling.domains.phone.service import PhoneService, schedule_dependency
-from ling.domains.presence.service import PresenceService
+from ling.domains.presence.service import PresenceService, SceneView
 from ling.domains.proactive.service import ProactivityService
 from ling.domains.relationship.service import RelationshipService
+from ling.infra.models import ActivityRow, AgendaPlanRow
+from ling.kernel.calendar_lineage import CalendarLineage
 from ling.logging_setup import emit_event
 from ling.settings.service import published_life_policy
 from ling.settings.user_preferences import owner_subject_id
@@ -137,15 +140,12 @@ def _fallback_payload(notice: dict[str, object]) -> dict[str, object]:
     return FallbackNotice.model_validate(notice).model_dump(mode="json")
 
 
-def _scene_unknown_note(expired: bool) -> str:
-    """场景不可用时给首屏的一句人话。
-
-    过期与"从没有"要分开说：前者是"之前有过、现在不作数了"，后者是
-    "还没有过"。混成一句"场景未知"会让人以为读取失败。
-    """
-    if expired:
-        return "她此刻在做什么：上一次的场景已经过期，按不知道处理"
-    return "她此刻在做什么：还不知道（还没有可用的场景）"
+def _scene_note(scene: SceneView, reason: str | None) -> str:
+    """总览只展示场景事实，模型使用的第二人称提示词不出接口。"""
+    if scene.state == "unknown":
+        return reason or "暂无有效场景"
+    label = {"chat": "聊天中", "focus": "专注中", "rest": "休息中", "errand": "外出办事"}
+    return label.get(scene.state, "场景未知") + ("（模拟）" if scene.origin == "simulated" else "")
 
 
 async def _guard(name: str, coro: Any, session: Any) -> dict:
@@ -211,6 +211,17 @@ async def get_dashboard(
             )
         return cached_actor_timezone
 
+    async def can_view_calendar() -> bool:
+        return viewer_is_owner(
+            role=auth.user.role, subject_id=subject_id, owner_subject=await get_owner_subject(),
+        )
+
+    async def visible_day(moment: datetime, timezone: str) -> ActorDayView:
+        day = await load_actor_day(session, actor_id=actor_id, now=moment, actor_timezone=timezone)
+        return await day.for_viewer(
+            session, actor_id=actor_id, subject_id=subject_id, is_owner=await can_view_calendar(),
+        )
+
     async def get_actor_day(moment: datetime) -> DependencyValue[ActorDayView]:
         # Share the bounded result (including timeout) across the outline and phone
         # cards. A post-hoc duration check cannot release the HTTP response.
@@ -219,7 +230,7 @@ async def get_dashboard(
             actor_timezone = await get_actor_timezone()
             cached_actor_day_moment = moment
             cached_actor_day = await read_within_budget(
-                load_actor_day(session, actor_id=actor_id, now=moment, actor_timezone=actor_timezone),
+                visible_day(moment, actor_timezone),
                 upstream="schedule",
                 budget=SCHEDULE_READ_BUDGET_SECONDS,
             )
@@ -247,6 +258,10 @@ async def get_dashboard(
             visibility=None if allow_actor_private else "public",
         )
         if current is None:
+            return _section(SECTION_EMPTY)
+        if not await can_view_calendar() and await CalendarLineage(session, actor_id).activity(
+            await session.get(ActivityRow, current.activity_id)
+        ):
             return _section(SECTION_EMPTY)
         return _section(
             SECTION_OK,
@@ -374,7 +389,11 @@ async def get_dashboard(
         # 场景（她此刻在做什么）是有有效期的：过期就是**不知道**，不是"还在做"。
         # 这里用 presence 域的默认回退（`unknown`），并把"这次是不是回退"标出来，
         # 免得前端把 unknown 读成"她闲着"。见 `domains/fallback.py`。
-        scene, scene_input = service.resolve_scene(await service.scene())
+        raw = await service.scene()
+        if not await can_view_calendar() and await CalendarLineage(session, actor_id).scene(raw):
+            raw = SceneView("unknown", None, None, "unknown", None, expired=False)
+        scene, scene_input = service.resolve_scene(raw)
+        notice = FallbackNotice.model_validate(scene_input.notice())
         return _section(
             SECTION_OK,
             {
@@ -384,27 +403,19 @@ async def get_dashboard(
                 "scene": {
                     "state": scene.state,
                     "expired": scene.expired,
-                    # 只给状态，不给自由文本：scene 的 activity/place 属于事实层，
-                    # 首屏不需要，也不该在这里被读成"她正在做 X"。
-                    #
-                    # `note` 是**场景**这一块的人话。加这个字段是因为
-                    # `describe` 曾经一词两义：它本意是**可用性**说明
-                    # （"可以随时说话"），却被前端渲染成这张卡唯一的一句描述、
-                    # 紧挨着讲场景的 `FallbackHint`——于是"状态正常，可以随时
-                    # 说话"会被读成"她的场景正常"，而场景其实是 unknown。
-                    # 两件事必须各有各的话。
-                    "note": scene.describe() or _scene_unknown_note(scene.expired),
+                    "origin": scene.origin if scene.state != "unknown" else "unknown",
+                    "note": _scene_note(scene, notice.reason),
                 },
-                "fallback": _fallback_payload(scene_input.notice()),
-                # `describe()` 是给**表达层**的一句话：正常时它**故意返回空串**
-                # （正常不需要额外约束）。这里原样给出（空就是空），不再拿它
-                # 冒充"场景正常"；首屏那句人话另给 `describe_note`。
-                "describe": view.describe(),
-                # 首屏给**可用性**补的人话。它说的是能不能说话，与场景无关；
-                # 单独一个字段，前端就不会把它摆到场景那一行去。
-                "describe_note": "状态正常，可以随时说话",
+                "fallback": notice.model_dump(mode="json"),
+                # 兼容旧客户端的字符串字段。可用性已有 availability，不能泄露表达提示。
+                "describe": "",
+                "describe_note": "",
             },
         )
+
+    # 手工约定在日程生成前就存在。只去掉本次摘要确实已展示的同源约定，
+    # 保留同名、同一时段的其他约定，以及摘要条数上限之外的约定。
+    outlined_appointments: set[str] = set()
 
     async def agenda() -> dict:
         """今天的安排。日程、承诺、目标**分开**给，不许互相冒充。
@@ -430,11 +441,36 @@ async def get_dashboard(
         commitments = await goals_service.list_commitments(subject_id)
         goals = await goals_service.list_goals(state="active")
 
-        if not plans and not commitments and not goals:
+        appointments = []
+        if await can_view_calendar():
+            moment = cached_actor_day_moment or datetime.now(UTC)
+            _, end = local_day_bounds(display_day_for(moment, user_timezone), user_timezone)
+            stmt = select(AgendaPlanRow).where(
+                AgendaPlanRow.actor_id == actor_id,
+                AgendaPlanRow.calendar_title.is_not(None),
+                AgendaPlanRow.commitment_level == "confirmed",
+                AgendaPlanRow.state.in_(("planned", "active")),
+                AgendaPlanRow.start_at < end,
+                AgendaPlanRow.end_at > moment,
+                AgendaPlanRow.id.not_in(outlined_appointments),
+            ).order_by(AgendaPlanRow.start_at, AgendaPlanRow.id).limit(5)
+            async with asyncio.timeout(SCHEDULE_READ_BUDGET_SECONDS):
+                appointments = [
+                    {
+                        "plan_id": row.id,
+                        "title": row.calendar_title,
+                        "start_at": row.start_at.isoformat(),
+                        "end_at": row.end_at.isoformat(),
+                    }
+                    for row in await session.scalars(stmt)
+                ]
+
+        if not plans and not appointments and not commitments and not goals:
             return _section(SECTION_EMPTY)
         return _section(
             SECTION_OK,
             {
+                "appointments": appointments,
                 "plans": [
                     {
                         "plan_id": v.plan_id,
@@ -488,14 +524,7 @@ async def get_dashboard(
         view = read.value
         if read.state is not DependencyState.ready or view is None:
             return _section(SECTION_UNAVAILABLE)
-        is_owner = viewer_is_owner(
-            role=auth.user.role, subject_id=auth.user.subject_id,
-            owner_subject=await get_owner_subject(),
-        )
-        segments = [row for row in view.segments if (
-            is_owner or not calendar_source_refs(row.source_event_ids)
-        )]
-        items = select_today_outline(segments, now=moment, limit=OUTLINE_MAX_ITEMS)
+        items = select_today_outline(view.segments, now=moment, limit=OUTLINE_MAX_ITEMS)
         data = TodayOutlineOut(
             state=view.state,
             display_date=display_day_for(moment, user_timezone),
@@ -505,6 +534,14 @@ async def get_dashboard(
             items=list(items),
             note=state_note(view.state),
         )
+        shown = {item.segment_id for item in items}
+        outlined_appointments.update(
+            ref.removeprefix("agenda_plan:")
+            for row in view.segments
+            if row.id in shown and row.anchor_kind == COMMITMENT_ANCHOR
+            for ref in row.source_event_ids or ()
+            if isinstance(ref, str) and ref.startswith("agenda_plan:")
+        )
         status = SECTION_EMPTY if not items else SECTION_OK
         if not items and view.state is not TimelineState.empty:
             # 有计划行却没有可展示的段（还没排、或全被替代）：这不是"没安排"，
@@ -513,7 +550,7 @@ async def get_dashboard(
         return _section(status, data.model_dump(mode="json"))
 
     async def intent_teaser() -> dict:
-        """未来意向的 1–2 条预告，并明确"未来日未生成大纲"。
+        """未来意向的 1–2 条预告，独立于具体日期的生成状态。
 
         为什么只给有来源的：``schedule_intentions`` 里 ``proposed`` 是模型猜的
         候选；把没有来源的候选放到首屏，等于把"可能"包装成"安排"。这里只取
@@ -524,28 +561,17 @@ async def get_dashboard(
         actor_timezone = await get_actor_timezone()
         plan_day = plan_day_for(moment, actor_timezone)
         start_day, end_day = intent_horizon(plan_day)
-        owner_subject = await get_owner_subject()
-        is_owner = viewer_is_owner(
-            role=auth.user.role,
-            subject_id=auth.user.subject_id,
-            owner_subject=owner_subject,
-        )
+        is_owner = await can_view_calendar()
         views = await IntentService(session, actor_id=actor_id).list_active(
-            start_day=start_day, end_day=end_day, limit=INTENT_HORIZON_LIMIT
+            start_day=start_day, end_day=end_day, limit=INTENT_HORIZON_LIMIT if is_owner else None,
         )
         visible = [
-            view
-            for view in views
+            view for view in views
             if visible_to(view.visibility, is_owner=is_owner)
+            and (is_owner or not view.source_ref.startswith(f"{CALENDAR_SOURCE}:"))
         ]
         items = intent_teaser_items(visible, limit=TEASER_MAX_ITEMS)
-        data = IntentTeaserOut(
-            horizon_unplanned=True,
-            items=list(items),
-            note="未来日尚未生成大纲；这里是意向，不是那一天的安排"
-            if items
-            else "未来 7 天还没有有来源的意向",
-        )
+        data = IntentTeaserOut(items=list(items))
         return _section(SECTION_OK if items else SECTION_EMPTY, data.model_dump(mode="json"))
 
     async def timeline() -> dict:
@@ -635,9 +661,13 @@ async def get_dashboard(
             )
         interval = PhoneService(session, actor_id=actor_id).interval_from_schedule(dependency)
         fallback = _fallback_payload(interval.notice())
+        # 已登记的下一次时间可能由私密日程推导，手机状态表不存该决定的来源。
+        # 非主人只能看到按自己可见时段推算的间隔，空态也不能透露是否存在私密排程。
+        is_owner = await can_view_calendar()
+        next_look_at = view.next_look_at if is_owner else None
         never_looked = (
             view.last_looked_at is None
-            and view.next_look_at is None
+            and next_look_at is None
             and view.watching_since is None
         )
         if never_looked:
@@ -666,10 +696,8 @@ async def get_dashboard(
                 "last_looked_at": (
                     view.last_looked_at.isoformat() if view.last_looked_at else None
                 ),
-                "next_look_at": (
-                    view.next_look_at.isoformat() if view.next_look_at else None
-                ),
-                "last_result": view.last_result,
+                "next_look_at": next_look_at.isoformat() if next_look_at else None,
+                "last_result": view.last_result if is_owner else None,
                 # **不**投影 `last_context`：它是 128 字符的自由文本，可能是
                 # "群里在聊……" 这类会带出聊天内容的东西。首屏只需要知道
                 # "她在看/看什么 app/下次什么时候看"，不需要那一段。
@@ -744,11 +772,12 @@ async def get_dashboard(
         ("relationship", relationship, "details"),
         ("connectivity", connectivity, "details"),
         ("presence", presence, "core"),
-        ("agenda", agenda, "core"),
+        # 服务共享同一份时段快照，agenda 按摘要展示过的约定来源去重。
         ("today_outline", today_outline, "core"),
+        ("phone", phone, "core"),
+        ("agenda", agenda, "core"),
         ("intent_teaser", intent_teaser, "core"),
         ("timeline", timeline, "details"),
-        ("phone", phone, "core"),
         ("media", media, "core"),
     )
     sections = {}

@@ -79,6 +79,7 @@ from ling.domains.agenda.calendar import CALENDAR_SOURCE, calendar_source_refs
 from ling.domains.agenda.intents import IntentService, IntentView
 from ling.domains.agenda.timeline import (
     COMMITMENT_ANCHOR,
+    SLEEP_ANCHOR,
     display_day_for,
     display_day_window,
     outline_due_at,
@@ -93,13 +94,19 @@ from ling.infra.models import (
     SceneCommitRow,
     ScheduleSegmentRow,
 )
+from ling.kernel.schedule_visibility import (
+    excluded_commitments,
+    private_calendar_ids,
+    private_segment_ids,
+    visible_segments,
+)
 from ling.settings.user_preferences import load_user_timezone, owner_subject_id
 
 logger = logging.getLogger("ling.api.life_timeline")
 
 router = APIRouter(tags=["life"])
 
-#: 展望窗口：角色计划日 D+1 … D+7（设计 §3A）。未来日**没有** `day_plans` 行。
+#: 展望窗口：角色计划日 D+1 … D+7（设计 §3A）。窗口与日程的生成状态无关。
 INTENT_HORIZON_DAYS = 7
 #: 展望读侧一次最多返回多少条（与"每天 2 条、总 10 条"的 prompt 截断不是一回事：
 #: 那是装配模型输入的预算，这里是给人看的列表上限）。
@@ -290,11 +297,9 @@ def project_segments(
     superseded = 0
     # Hidden calendar records (including any child drafts) do not increase
     # either the hidden-content count or the historical revision count.
-    private_calendar = {
-        row.id for row, _day in rows if calendar_source_refs(getattr(row, "source_event_ids", None))
-    }
-    for _ in range(2):  # existing block → hour → minute depth
-        private_calendar.update(row.id for row, _day in rows if row.parent_id in private_calendar)
+    segments = [row for row, _day in rows]
+    private_calendar = private_calendar_ids(segments)
+    private = private_segment_ids(segments) if not is_owner else set()
     for row, plan_day in rows:
         if not is_owner and row.id in private_calendar:
             continue
@@ -303,7 +308,7 @@ def project_segments(
         )
         if clipped is None:
             continue
-        if not visible_to(row.visibility, is_owner=is_owner):
+        if row.id in private:
             # 私有段：当前段计入"存在私有内容"，历史段既不返回也不计数
             # （它已经不是可见时间轴的一部分，多算一个数字只会误导）。
             if str(row.status) == "current":
@@ -371,9 +376,9 @@ def select_today_outline(
 
     选条是确定性的代码规则，不是模型判断（设计 §7：仪表盘只做投影）：
 
-    1. ``now``：覆盖此刻的**叶**段（正在进行的计划）。没有就是没有——不拿
+    1. ``now``：覆盖此刻的叶段或固定时段（正在进行的计划）。没有就是没有——不拿
        最近结束的那条冒充"正在做"；
-    2. ``next``：此刻之后最近开始、且**不是**已确认锚点的叶段（"接下来可能
+    2. ``next``：此刻之后最近开始、且**不是**已确认锚点的叶段或预计睡眠（"接下来可能
        做什么"）；
     3. ``anchor``：此刻之后最近的已确认锚点（见 :func:`is_confirmed_anchor`）。
 
@@ -385,12 +390,13 @@ def select_today_outline(
     **不**用已过去的段填满——那会让"下午还没定"看起来像"安排满了"。
     """
     moment = _aware(now)
-    leaves = [
-        seg
-        for seg in segments
-        if bool(getattr(seg, "is_leaf", False)) and str(getattr(seg, "status", "")) == "current"
+    # is_leaf 只约束可启动的活动。规则生成的约定与睡眠本身就是完整时段。
+    candidates = [
+        seg for seg in segments
+        if seg.status == "current"
+        and (seg.is_leaf or seg.anchor_kind == SLEEP_ANCHOR or is_confirmed_anchor(seg))
     ]
-    leaves.sort(key=lambda seg: (_aware(seg.start_at), _aware(seg.end_at), str(seg.id)))
+    candidates.sort(key=lambda seg: (_aware(seg.start_at), _aware(seg.end_at), str(seg.id)))
 
     picks: list[TodayOutlineItem] = []
     used: set[str] = set()
@@ -413,7 +419,7 @@ def select_today_outline(
     current = next(
         (
             seg
-            for seg in leaves
+            for seg in candidates
             if _aware(seg.start_at) <= moment < _aware(seg.end_at)
         ),
         None,
@@ -423,7 +429,7 @@ def select_today_outline(
 
     upcoming = [
         seg
-        for seg in leaves
+        for seg in candidates
         if _aware(seg.start_at) > moment and not is_confirmed_anchor(seg)
     ]
     if upcoming:
@@ -431,8 +437,8 @@ def select_today_outline(
 
     anchors = [
         seg
-        for seg in leaves
-        if is_confirmed_anchor(seg) and _aware(seg.end_at) > moment
+        for seg in candidates
+        if is_confirmed_anchor(seg) and _aware(seg.start_at) > moment
     ]
     if anchors:
         _add(anchors[0], OutlineRelation.anchor)
@@ -725,8 +731,7 @@ def _intent_summary(view: IntentView) -> DayIntentSummary:
 def intent_horizon(plan_day: date) -> tuple[date, date]:
     """展望的日窗口：角色计划日 **D+1 … D+7**（闭区间）。
 
-    未来日**没有** `day_plans` 行——这一段只回答"接下来一周她心里有哪些
-    有来源的目标"，不是提前生成的日计划（设计 §3A）。
+    只界定意向检索范围。每天的计划状态由对应的时间轴提供。
     """
     return plan_day + timedelta(days=1), plan_day + timedelta(days=INTENT_HORIZON_DAYS)
 
@@ -826,12 +831,7 @@ def unplanned_periods(
         return None
 
     occupied: list[tuple[datetime, datetime]] = []
-    private_calendar = {
-        row.id for row, _day in inputs.segment_rows
-        if calendar_source_refs(getattr(row, "source_event_ids", None))
-    }
-    for _ in range(2):
-        private_calendar.update(row.id for row, _day in inputs.segment_rows if row.parent_id in private_calendar)
+    private_calendar = private_calendar_ids([row for row, _day in inputs.segment_rows])
     for row, _plan_day in inputs.segment_rows:
         # A member's projection describes only what that viewer can see. Do
         # not change even the availability of this projection based on omitted
@@ -911,7 +911,6 @@ def build_timeline(
         unplanned=unplanned_periods(inputs, window=window, state=state),
         facts=list(inputs.facts),
         intents=list(inputs.intents),
-        horizon_unplanned=True,
         dream=inputs.dream,
         superseded_segment_count=projection.superseded_count,
         hidden_segment_count=projection.hidden_count,
@@ -954,6 +953,17 @@ class ActorDayView:
     state: TimelineState
     plan: DayPlanRow | None = None
     segments: tuple[ScheduleSegmentRow, ...] = field(default_factory=tuple)
+
+    async def for_viewer(
+        self, session: AsyncSession, *, actor_id: str, subject_id: str, is_owner: bool,
+    ) -> ActorDayView:
+        """总览与手机间隔使用同一份受众投影，先过滤，再选择当前或下一段。"""
+        segments = await visible_segments(
+            session, actor_id, self.segments, subject_id=subject_id, is_owner=is_owner,
+        )
+        return ActorDayView(
+            plan_day=self.plan_day, state=self.state, plan=self.plan, segments=segments,
+        )
 
 
 async def load_actor_day(
@@ -1016,6 +1026,11 @@ async def get_life_timeline(
             window_start=window.display_start_at,
             window_end=window.display_end_at,
         )
+        excluded = await excluded_commitments(
+            session, [row for row, _day in segment_rows],
+            actor_id=actor_id, subject_id=auth.user.subject_id,
+        )
+        segment_rows = [(row, day) for row, day in segment_rows if row.id not in excluded]
         facts, hidden_facts = await _load_facts(
             session,
             actor_id=actor_id,

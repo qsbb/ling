@@ -475,6 +475,7 @@ def test_select_today_outline_treats_sleep_as_next_not_anchor() -> None:
         _shanghai(DAY, 23),
         _shanghai(DAY + timedelta(days=1), 0),
         title="睡觉",
+        is_leaf=False,
         anchor_kind="sleep",
         commitment_level="confirmed",
     )
@@ -482,6 +483,8 @@ def test_select_today_outline_treats_sleep_as_next_not_anchor() -> None:
     picks = select_today_outline([current, sleep], now=now, limit=3)
     assert [p.relation for p in picks] == [OutlineRelation.now, OutlineRelation.next]
     assert picks[1].title == "睡觉"
+    at_bedtime = select_today_outline([current, sleep], now=sleep.start_at)
+    assert [(p.relation, p.segment_id) for p in at_bedtime] == [(OutlineRelation.now, sleep.id)]
 
 
 def test_select_today_outline_keeps_anchor_distinct_from_next() -> None:
@@ -491,11 +494,16 @@ def test_select_today_outline_keeps_anchor_distinct_from_next() -> None:
         "seg_anchor",
         _shanghai(DAY, 16),
         _shanghai(DAY, 17),
+        is_leaf=False,
         anchor_kind="commitment",
         commitment_level="confirmed",
     )
     picks = select_today_outline([anchor], now=now, limit=3)
     assert [p.relation for p in picks] == [OutlineRelation.anchor]
+    assert [p.relation for p in select_today_outline([anchor], now=anchor.start_at)] == [
+        OutlineRelation.now
+    ]
+    assert select_today_outline([anchor], now=anchor.end_at) == ()
     # 已达上限时不再追加
     limited = select_today_outline([anchor], now=now, limit=1)
     assert len(limited) == 1

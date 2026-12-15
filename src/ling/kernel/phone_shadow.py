@@ -212,7 +212,8 @@ async def _opportunity(session: AsyncSession, settings: Settings, moment: dateti
             return opportunity
     # Sleep is not an opportunity on its own; a notification or explicit due
     # can still invite a model choice without marking any actual read.
-    if (not suppressed and not scene.expired and scene.committed_at is not None
+    # A cleared scene retains its commit timestamp but no longer supplies a transition.
+    if (not suppressed and not scene.expired and scene.state != "unknown" and scene.committed_at is not None
             and not (scene.state == "rest" and scene.activity_id is None)
             and moment - PICKUP_FRESHNESS <= scene.committed_at <= moment):
         return Opportunity("transition", _digest(f"transition:{scene.committed_at.isoformat()}"),
