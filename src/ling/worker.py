@@ -7498,6 +7498,28 @@ async def claim_next_outbox_event(
     """
     now = utcnow()
     conditions = [OutboxEvent.state == "pending", OutboxEvent.available_at <= now]
+    if only_topic in {None, "memory.extract"} and "memory.extract" not in exclude_topics:
+        from sqlalchemy import String, cast, or_
+
+        from ling.infra.models import Message
+
+        # Generation commits before sending. A failed send can still resume
+        # on redelivery, so only a receipt starts extraction early. After
+        # one lease user facts can proceed without an unconfirmed draft.
+        packet = OutboxEvent.payload
+        confirmed = select(Message.id).where(
+            Message.turn_id == packet["turn_id"].as_string(),
+            Message.window_id == packet["window_id"].as_string(),
+            Message.role == "actor", Message.delivery_confirmed_at.is_not(None),
+            cast(Message.attempt, String) == packet["attempt"].as_string(),
+        ).correlate(OutboxEvent).exists()
+        conditions.append(or_(
+            OutboxEvent.topic != "memory.extract",
+            packet["read_confirmed_reply"].as_string().is_distinct_from("true"),
+            packet["attempt"].as_string().is_(None),
+            OutboxEvent.created_at <= now - timedelta(seconds=OUTBOX_LEASE_SECONDS),
+            confirmed,
+        ))
     if only_topic is not None:
         conditions.append(OutboxEvent.topic == only_topic)
     if exclude_topics:
