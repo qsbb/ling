@@ -68,7 +68,7 @@ KNOWN_PROFILES = {role.value for role in ModelRole}
 # 这些角色在设置页**不再展示**：绑定了也没有任何效果。
 #
 # 两类原因，不能混着说：
-# - 无实现：reflection / planning / moderation.advisory / dialogue.deep
+# - 无实现：planning / moderation.advisory / dialogue.deep
 #   至今没有任何代码请求它们。展示出来等于承诺一个不存在的能力。
 # - 没有 provider：语音三项的入站链路是真的，但没有任何代码按模型职责
 #   去构造 provider，绑上去不会有任何代码读它。
@@ -91,6 +91,7 @@ KNOWN_PROFILES = {role.value for role in ModelRole}
 #
 # 下列提示用于最终没有可用模型的情况，含旧版兼容借用也不可用。
 PROFILE_DEGRADATIONS: dict[str, str] = {
+    "reflection": "暂停新的自主反思，已有认识与事实记忆仍可使用",
     "life.plan": "无法用模型生成、细化或临时调整日程",
     "life.action": "无法由模型发起自主活动或为进行中的活动选择下一步",
     "memory.extract": (
@@ -115,7 +116,6 @@ PROFILE_DEGRADATIONS: dict[str, str] = {
 }
 
 RESERVED_PROFILES: dict[str, str] = {
-    "reflection": "尚无实现：目前没有任何代码请求这个角色",
     "planning": "尚无实现：目前没有任何代码请求这个角色",
     "moderation.advisory": "尚无实现：目前没有任何代码请求这个角色",
     # 深度对话：**设置页曾经列着它**，但全仓没有任何代码按这个角色发起
@@ -734,7 +734,7 @@ class ConfigService:
             entry.get("provider_id") for entry in payload.get("slots") or []
             if isinstance(entry, dict)
         }
-        for binding in payload.get("profiles") or []:
+        for binding in _configured_profiles(payload):
             if not _binding_mode(binding).indirect and binding.get("enabled", True):
                 assigned.update([binding.get("provider_id"), binding.get("fallback_provider_id")])
         enabled_by_capability: dict[ModelCapability, list[str]] = {}
@@ -770,7 +770,7 @@ class ConfigService:
                         or (kind == "fake" and not payload.get("test_mode"))):
                     issues.append(ValidationIssue("model_routing", f"连接 {pid} 无法用于文本生成"))
         seen_profiles: set[str] = set()
-        for raw in payload.get("profiles", []):
+        for raw in _configured_profiles(payload):
             prof = raw.get("profile", "")
             if prof not in KNOWN_PROFILES:
                 issues.append(ValidationIssue(f"profiles.{prof}", f"未知职责: {prof}"))
@@ -779,8 +779,16 @@ class ConfigService:
                 issues.append(ValidationIssue(f"profiles.{prof}", "同一职责只能绑定一次"))
             seen_profiles.add(prof)
             mode = _binding_mode(raw)
+            if prof == "reflection" and (raw.get("fallback_provider_id") or raw.get("fallback_model_id")):
+                issues.append(ValidationIssue(
+                    "profiles.reflection.fallback_provider_id", "自主反思只使用获准的首选模型",
+                ))
             if mode is BindingMode.default:
-                if prof not in TEXT_ROLES or not routing.default_model:
+                if prof == "reflection":
+                    issues.append(ValidationIssue(
+                        "profiles.reflection.mode", "自主反思只能跟随记忆提炼或单独指定模型",
+                    ))
+                elif prof not in TEXT_ROLES or not routing.default_model:
                     issues.append(ValidationIssue(f"profiles.{prof}", "请先配置默认模型，且仅用于文本职责"))
                 continue
             if mode is BindingMode.action:
@@ -1299,8 +1307,10 @@ def payload_from_effective(config: EffectiveConfig) -> dict:
                 "model_id": b.model_id,
                 "fallback_provider_id": b.fallback_provider_id,
                 "fallback_model_id": b.fallback_model_id,
-                "enabled": b.enabled,
+                "enabled": b.enabled or (b.profile == "reflection" and config.reflection_pending),
                 "mode": b.mode.value,
+                **({"reflection_confirmed": not config.reflection_pending}
+                   if b.profile == "reflection" else {}),
             }
             for b in config.profiles.values()
         ],
@@ -1344,7 +1354,17 @@ def _apply_patch(
     合并逻辑，迟早分叉，于是预览说"会生效"、保存后却是另一回事。
     """
     if model_routing is not None:
-        payload["model_routing"] = model_routing.model_dump(mode="json")
+        routing = model_routing.model_dump(mode="json")
+        # 旧版客户端只认识发言分组，保存它时不能清空已发布的反思额度。
+        if model_routing.model_fields_set == {"reflection_daily_limit"}:
+            # 单独调整反思额度也不能重置说话模型和分组。
+            routing = {**(payload.get("model_routing") or {}),
+                       "reflection_daily_limit": model_routing.reflection_daily_limit}
+        elif "reflection_daily_limit" not in model_routing.model_fields_set:
+            routing["reflection_daily_limit"] = (payload.get("model_routing") or {}).get(
+                "reflection_daily_limit", 0
+            )
+        payload["model_routing"] = routing
     if memory is not None:
         payload["memory"] = _merge_memory(payload["memory"], memory)
 
@@ -1418,8 +1438,12 @@ def _apply_patch(
                 continue
             if mode not in set(BindingMode):
                 raise LingError(ErrorCode.invalid_request, "未知的模型分配方式", status_code=422)
+            if prof == "reflection" and raw.get("enabled") is False:
+                # 允许直接关闭，包括旧配置引用的端点已经失效的情况。
+                mode = BindingMode.slot.value
             merged_profiles[prof] = {
                 "profile": prof,
+                **({"reflection_confirmed": True} if prof == "reflection" else {}),
                 # `mode=slot` 时这两项**没有意义**，一律清成空串：留着旧值
                 # 会让"跟随槽位"看起来像是还在用那个模型（修订历史里也是）。
                 "provider_id": (
@@ -1498,7 +1522,7 @@ def _check_removed_models(previous: list[dict], payload: dict) -> None:
     routing = payload.get("model_routing") or {}
     refs = [
         *payload.get("slots", []),
-        *(p for p in payload.get("profiles", []) if not _binding_mode(p).indirect),
+        *(p for p in _configured_profiles(payload) if not _binding_mode(p).indirect),
         routing.get("default_model"), *routing.get("scenes", {}).values(), *routing.get("groups", []),
     ]
     for ref in refs:
@@ -1513,6 +1537,16 @@ def _check_removed_models(previous: list[dict], payload: dict) -> None:
                     f"「{pid} · {mid}」仍有分配，请先更换或解除绑定。暂停调用可停用该型号。",
                     field=f"providers.{pid}.models", status_code=422,
                 )
+
+
+def _reserved_reflection(raw: dict) -> bool:
+    # 历史修订、尚未发布的草稿和旧备份均可能有预留绑定。只有新设置入口
+    # 明确分配过此职责，才能将获准的材料发给它。
+    return raw.get("profile") == "reflection" and raw.get("reflection_confirmed") is not True
+
+
+def _configured_profiles(payload: dict) -> list[dict]:
+    return [row for row in payload.get("profiles") or [] if not _reserved_reflection(row)]
 
 
 def _binding_mode(raw: dict) -> BindingMode:
@@ -1575,9 +1609,14 @@ def effective_from_payload(
             daily_token_limit=raw.get("daily_token_limit"),
         )
     profiles: dict[str, ProfileBinding] = {}
+    reflection_pending = False
     for raw in list(payload.get("profiles") or []):
         prof = raw.get("profile")
         if not prof:
+            continue
+        if _reserved_reflection(raw):
+            reflection_pending = bool(raw.get("enabled", True))
+            profiles[prof] = ProfileBinding(prof, "", "", enabled=False, mode=BindingMode.slot)
             continue
         mode = _binding_mode(raw)
         profiles[prof] = ProfileBinding(
@@ -1593,6 +1632,7 @@ def effective_from_payload(
         revision=revision,
         providers=providers,
         profiles=profiles,
+        reflection_pending=reflection_pending,
         slots=_slot_entries(payload.get("slots")),
         model_routing=ModelRouting.model_validate(payload.get("model_routing", {})),
         test_mode=bool(payload.get("test_mode", False)),

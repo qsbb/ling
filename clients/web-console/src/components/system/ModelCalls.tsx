@@ -8,6 +8,7 @@ const purposes: Record<string, string> = {
   decision: '接话判断', group_choice: '群聊选话', group_reply: '群聊回复', reply: '对话回复',
   combined: '接话判断与回复', contact_choice: '联系判断', proactive: '主动联系',
   live: '直播发言', embodiment: '具身交谈', activity: '独立活动', fresh_group: '群聊即时处理',
+  reflection: '自主反思', 'memory.extract': '记忆提炼', 'memory.reflect': '记忆提炼与自主反思',
 };
 const allocations: Record<string, string> = {
   group: '自选分组', scene: '场景分配', speech: '说话模型', slot: '原有槽位', inherited: '跟随默认',
@@ -43,18 +44,20 @@ function CallDetail({ call }: { call: RecordedCall }) {
   const model = actual(call);
   const reason = call.attempts.find(item => !item.fallback);
   const backup = call.attempts.some(item => item.fallback);
-  const allocation = allocations[call.source ?? ''] || (call.follows ? '跟随 ' + call.follows : allocations[call.resolution]);
+  const allocation = allocations[call.source ?? ''] ||
+    (call.follows ? '跟随 ' + (purposes[call.follows] ?? call.follows) : allocations[call.resolution]);
+  const internal = ['reflection', 'memory.extract', 'memory.reflect'].includes(call.purpose);
   return <>
     <header className="sys-header"><h2>{name(call)}</h2>
       <span className="sys-tag" data-state={call.result === 'returned' ? 'ok' : 'warning'}>{results[call.result] ?? '未知'}</span>
     </header>
     <small>{dateText(call.created_at)} · {call.profile}</small>
     <dl className="sys-facts">
-      <dt>发言入口</dt><dd>{call.endpoint || '未记录'}</dd>
+      {!internal && <><dt>发言入口</dt><dd>{call.endpoint || '未记录'}</dd></>}
       <dt>分配来源</dt><dd>{allocation ?? '未知'} · 修订 {call.revision}</dd>
       <dt>首选</dt><dd>{describe(call.primary)}</dd>
       <dt>最后调用</dt><dd><strong>{model ? describe(model) : '未发起'}</strong></dd>
-      <dt>投递或播放</dt><dd>{delivery[call.delivery ?? ''] ?? '未知'}</dd>
+      {!internal && <><dt>投递或播放</dt><dd>{delivery[call.delivery ?? ''] ?? '未知'}</dd></>}
     </dl>
     {backup && reason && <p className="sys-alert">首选{results[reason.result] ?? '结果未知'}，尝试备用模型。</p>}
     <section className="sys-group sys-divider" aria-label="调用顺序">
@@ -65,6 +68,7 @@ function CallDetail({ call }: { call: RecordedCall }) {
         <small>{[
           item.http_status != null && 'HTTP ' + item.http_status, item.duration_ms != null && item.duration_ms + ' ms',
           item.output_chars != null && item.output_chars + ' 字', item.retryable != null && (item.retryable ? '可重试' : '不可重试'),
+          item.called && (item.tokens == null ? '用量未知' : (item.estimated ? '约 ' : '') + item.tokens + ' tokens'),
         ].filter(Boolean).join(' · ')}</small>
       </div>)}
       {call.policy && <small>{policies[call.policy] ?? '回退策略未知'}</small>}

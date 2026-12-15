@@ -1,5 +1,9 @@
 # 模型职责绑定完整性审计
 
+> 本文保留早期审计时的分工与建议。当前选型见[部署文档](DEPLOYMENT.md#3-设置模型唯一入口)。
+> 自主反思已有独立调用入口 `kernel/reflection.py`，默认跟随 `memory.extract` 的首选模型。
+> 独立请求使用 `reflection`，与记忆提炼合并的请求只计一次 `memory.extract`。
+
 审计目标：**有没有"需要调用模型、但没列进可绑清单"的地方**。
 
 结论：**没有漏列**。当前所有**实际会路由**的模型调用都能在可绑清单里找到对应角色。
@@ -38,7 +42,7 @@ tests/integration/test_real_model.py:61,163   # 测试
 两条出路，选一条：
 1. **实现深/浅路由**：按上下文长度或任务类型在 fast/deep 之间挑（要给出判定阈值，
    且必须可解释——用户得知道"为什么这次走了 deep"）。
-2. **移进 `RESERVED_PROFILES`**：和 `reflection`/`planning` 一样，注明"尚无实现"。
+2. **移进 `RESERVED_PROFILES`**，和 `planning` 一样注明“尚无实现”。
 
 在选之前，设置页显示它是有误导性的。
 

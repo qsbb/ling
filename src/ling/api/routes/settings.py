@@ -84,6 +84,7 @@ _OFFERABLE_PROFILES: tuple[str, ...] = (
     # 这里，别让它变成一个没人知道的假入口。
     "perception.video",
     "memory.extract",
+    "reflection",
     "memory.embed",
     "memory.rerank",
     "speech.asr",

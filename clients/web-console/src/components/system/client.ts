@@ -11,6 +11,7 @@ export interface RecordedCall {
   attempts: (RecordedModel & {
     called: boolean; fallback: boolean; result: string;
     http_status?: number; duration_ms?: number; output_chars?: number; retryable?: boolean;
+    tokens?: number; estimated?: boolean;
   })[];
   policy: string | null; result: string; delivery: string | null;
 }

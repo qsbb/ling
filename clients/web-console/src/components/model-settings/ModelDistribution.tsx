@@ -195,6 +195,7 @@ export function ModelDistribution({ config, owner, onBack, onConfig, usage, prof
       <div className="lx-between"><h3>{roleName(key)}</h3>
         {settingsButton(row?.effective ?? row?.requested ?? own(config, key), key)}</div>
       {key !== speech && !isMedia(key) && !key.startsWith('speech.') && <p>{summary}</p>}
+      {key === 'reflection' && row?.enabled === false && <small>{row.reason}</small>}
       <button type="button" className="lx-pick" disabled={!owner} onClick={() => open({ kind: 'role', role: key })}
         aria-label={`设置${roleName(key)}，${state}，${describe(row?.effective)}`}>
         {saved === key ? savedMessage : <span className="lx-source">{state}</span>}

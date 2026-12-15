@@ -29,6 +29,7 @@ async def request_behavior(
     profile: str = "life.action", timeout: float = 20, limit: int = 4096, require_stop: bool = False,
     allow_fallback: bool = False,
     images: tuple[ImagePart, ...] = (),
+    on_failure: Callable[[str], None] | None = None,
     cancelled: Callable[[], bool] | None = None, observe: Callable[[StreamOutcome], None] | None = None,
 ) -> dict:
     """只收一个 JSON 对象。即时外部动作还必须有唯一的正常结束帧。"""
@@ -85,4 +86,6 @@ async def request_behavior(
     except (ValueError, RecursionError):
         return {}
     finally:
+        if status != "object" and on_failure is not None:
+            on_failure(status)
         logger.info("行为请求 status=%s elapsed_ms=%d", status, (time.monotonic() - started) * 1000)

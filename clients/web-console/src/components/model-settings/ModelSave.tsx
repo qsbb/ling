@@ -52,6 +52,8 @@ function impact(config: Config, preview: ResolveResponse, patch: ModelPatch) {
     changes.push('默认模型 · ' + describe(next.default_model));
   if (next && next.paused !== config.model_routing.paused)
     changes.push(next.paused ? '所有场景暂停发言，保留原分配' : '恢复所有场景的发言分配');
+  if (next && next.reflection_daily_limit !== config.model_routing.reflection_daily_limit)
+    changes.push(`事后反思 · 每天最多额外请求 ${next.reflection_daily_limit ?? 0} 次`);
   if (patch.log_access_denials !== undefined) changes.push(patch.log_access_denials ? '记录被拒绝的接入请求' : '不再记录被拒绝的接入请求');
   if (patch.test_mode !== undefined) changes.push(patch.test_mode ? '开启测试模式' : '关闭测试模式');
   for (const row of preview.profile_resolutions) {
@@ -76,6 +78,7 @@ function impact(config: Config, preview: ResolveResponse, patch: ModelPatch) {
       const item = patch.profiles?.find(p => p.profile === key);
       const mode = item?.mode;
       const name = !item?.enabled ? '停用' : mode === 'default' ? '跟随默认' : mode === 'action' ? '跟随行动判断'
+        : mode === 'slot' && key === 'reflection' ? '跟随记忆提炼'
         : mode === 'unbound' ? '解除网页绑定' : mode === 'fixed' ? '单独指定' : '沿用原设置';
       changes.push(`${label} · ${name}${row.effective ? ' · ' + describe(row.effective) : ''}`);
     }
@@ -121,6 +124,8 @@ export function ModelSave({ config, patch, saving, setSaving, cancel, saved, pre
         const data = await api.settingsResolve(patch);
         if (!active) return;
         const complete = data.speech_endpoints && data.model_routing &&
+          (patch.model_routing?.reflection_daily_limit === undefined ||
+            patch.model_routing.reflection_daily_limit === data.model_routing.reflection_daily_limit) &&
           config.profile_resolutions.every(row => routeOf(data, row.profile)) &&
           config.speech_endpoints.every(e => !e.available || data.speech_endpoints?.some(x => x.key === e.key));
         const validLimits = (patch.providers ?? []).every(provider => {

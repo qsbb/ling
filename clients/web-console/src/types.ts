@@ -347,6 +347,7 @@ export type SpeechGroup = SpeechChoice & { endpoints: string[] };
 export interface ModelRouting {
   default_model: ModelRef | null;
   paused: boolean;
+  reflection_daily_limit?: number;
   scenes: Partial<Record<Scene, SpeechChoice>>;
   groups: SpeechGroup[];
 }

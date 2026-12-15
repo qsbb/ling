@@ -265,6 +265,7 @@
         "default_model": "null",
         "groups": [],
         "paused": "boolean",
+        "reflection_daily_limit": "integer",
         "scenes": {}
       },
       "profile_capabilities": {
@@ -277,6 +278,7 @@
         "memory.rerank": "string",
         "perception.video": "string",
         "perception.vision": "string",
+        "reflection": "string",
         "speech.asr": "string",
         "speech.tts": "string"
       },
@@ -380,8 +382,7 @@
         "dialogue.deep": "string",
         "moderation.advisory": "string",
         "planning": "string",
-        "realtime.voice": "string",
-        "reflection": "string"
+        "realtime.voice": "string"
       },
       "revision": "integer",
       "revisions": [
@@ -499,6 +500,7 @@
           }
         ],
         "paused": "boolean",
+        "reflection_daily_limit": "integer",
         "scenes": {}
       },
       "profile_resolutions": [

@@ -91,6 +91,12 @@ export const PRIMARY_ROLES: RoleMeta[] = [
     hint: '回顾经历，提炼值得长期保留的记忆',
   },
   {
+    key: 'reflection',
+    label: '自主反思',
+    short: '反思',
+    hint: '回看获准的经历，形成或修订自己的看法',
+  },
+  {
     key: 'speech.asr',
     label: '语音识别',
     short: '识别',
@@ -634,7 +640,7 @@ export const ROLE_GROUPS: readonly RoleGroup[] = [
   { title: '生活规划', keys: ['life.plan'] },
   { title: '自主行为', keys: ['life.action'] },
   { title: '语言与互动', keys: ['dialogue.fast', 'dialogue.group'] },
-  { title: '反思记忆', keys: ['memory.extract', 'memory.embed', 'memory.rerank'] },
+  { title: '反思记忆', keys: ['memory.extract', 'reflection', 'memory.embed', 'memory.rerank'] },
   {
     title: '感知与语音',
     keys: ['perception.vision', 'perception.video', 'speech.asr', 'speech.tts'],

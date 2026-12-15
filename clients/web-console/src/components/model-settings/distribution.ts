@@ -11,7 +11,7 @@ export const chains = [
   { title: '生活规划', hint: '日程安排与临时调整', roles: ['life.plan'] },
   { title: '自主行为', hint: '行动判断、群聊选话', roles: ['life.action', 'dialogue.group'] },
   { title: '语言与互动', hint: '回复与主动发言', roles: [speech] },
-  { title: '反思记忆', hint: '提炼和检索记忆', roles: ['memory.extract', 'memory.embed', 'memory.rerank'] },
+  { title: '反思记忆', hint: '提炼、反思与检索', roles: ['memory.extract', 'reflection', 'memory.embed', 'memory.rerank'] },
   { title: '感知与语音', hint: '图像与音视频', roles: ['perception.vision', 'perception.video', 'speech.asr', 'speech.tts'] },
 ];
 const names: Record<string, string> = {
@@ -21,7 +21,8 @@ const names: Record<string, string> = {
 export const roleName = (key: string) => names[key] ?? roleMeta(key)?.label ?? key;
 export const scenes: Record<Scene, string> = { message: '消息对话', realtime: '实时交谈', live: '直播发言' };
 export const sceneKeys = Object.keys(scenes) as Scene[];
-export const textRoles = ['life.plan', 'life.action', 'dialogue.group', speech, 'memory.extract'];
+export const defaultRoles = ['life.plan', 'life.action', 'dialogue.group', speech, 'memory.extract'];
+export const textRoles = [...defaultRoles, 'reflection'];
 export const isMedia = (role: string) => role.startsWith('perception.');
 export const routeOf = (cfg: Pick<Config, 'profile_resolutions'>, role: string) =>
   cfg.profile_resolutions.find(r => r.profile === role);
@@ -61,6 +62,7 @@ export function source(cfg: Config, role: string) {
   if (!row?.effective) return binding || textRoles.includes(role) ? '待配置' : '未启用';
   if (binding?.mode === 'default') return '跟随默认';
   if (binding?.mode === 'action') return '跟随行动判断';
+  if (role === 'reflection' && row.follows === 'memory.extract') return '跟随记忆提炼';
   if (row.source === 'inherited' && row.follows) return '沿用 · ' + roleName(row.follows);
   if (row.source === 'legacy_fallback') return '沿用 · 说话模型';
   if (row.source === 'slot') return '沿用 · ' + (cfg.slots.find(s => s.slot === row.slot)?.label ?? '原设置');
@@ -177,6 +179,7 @@ export function readMatches(view: Config, patch: ModelPatch, preview?: ResolveRe
   const want = patch.model_routing;
   const got = view.model_routing;
   if (want && (want.paused !== got.paused || modelKey(want.default_model) !== modelKey(got.default_model)
+    || (want.reflection_daily_limit ?? 0) !== (got.reflection_daily_limit ?? 0)
     || sceneKeys.some(k => !same(want.scenes[k], got.scenes[k]))
     || want.groups.length !== got.groups.length
     || want.groups.some((g, i) => !same(g, got.groups[i]) ||

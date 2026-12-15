@@ -174,7 +174,7 @@ def normalize_provider_kind(kind: str) -> str:
 # 角色 → 它需要的能力。键必须与 `contracts/v1.ModelRole` 的取值一致
 # （`tests/unit/test_provider_capabilities.py` 盯着这一点）。
 #
-# 没有列进来的角色（reflection / planning / moderation.advisory /
+# 没有列进来的角色（planning / moderation.advisory /
 # realtime.voice）意味着**服务端不对它们做能力约束**：它们既不在可绑清单里，
 # 也没有任何代码请求，给它们编一个能力只会凭空多一条假规则。
 PROFILE_CAPABILITIES: dict[str, ModelCapability] = {
@@ -195,6 +195,7 @@ PROFILE_CAPABILITIES: dict[str, ModelCapability] = {
     # "这个模型看不看得懂视频"由 SLOT_HINTS 说清楚，交给用户选。
     "perception.video": ModelCapability.chat,
     "memory.extract": ModelCapability.chat,
+    "reflection": ModelCapability.chat,
     "memory.embed": ModelCapability.embed,
     "memory.rerank": ModelCapability.rerank,
     # 语音职责分别由合成和识别适配器提供。

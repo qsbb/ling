@@ -48,7 +48,11 @@ LEGACY_BORROW_FROM: dict[str, str] = {
 
 # 固定跟随升级前调用的职责，保留用户对原职责的单独选择、停用和兼容行为。
 # 不允许用户自定义多级依赖，也不额外建默认槽位。
-PROFILE_FOLLOWS = {"life.plan": "memory.extract", "life.action": "dialogue.fast"}
+PROFILE_FOLLOWS = {
+    "life.plan": "memory.extract",
+    "life.action": "dialogue.fast",
+    "reflection": "memory.extract",
+}
 
 
 class BindingMode(StrEnum):
@@ -574,6 +578,8 @@ class EffectiveConfig:
     model_routing: ModelRouting = field(default_factory=ModelRouting)
     # 仅在准备发言时生成的临时快照。后台任务及旧版借用关系读原始绑定。
     speech_endpoint: str | None = None
+    # A binding written while reflection was only a reserved name is not consent.
+    reflection_pending: bool = False
 
     def for_speech(self, endpoint: str) -> EffectiveConfig:
         if self.speech_endpoint == endpoint:
@@ -633,6 +639,9 @@ class EffectiveConfig:
         override = self._speech_binding(profile)
         if override:
             return override if override.enabled else None
+        if profile == "reflection":
+            # 只向获准主路由发送反思材料，不沿用父职责备用。
+            return None
         binding = self.binding(self.followed_profile(profile) or profile)
         if binding and binding.enabled and not binding.mode.indirect:
             return binding
@@ -681,13 +690,40 @@ class EffectiveConfig:
         key = slot_for_profile(profile)
         return key.value if key is not None else None
 
+    @property
+    def reflection_mode(self) -> Literal["disabled", "unavailable", "follow", "explicit"]:
+        """合并请求、独立请求及写回共用同一份发布配置。"""
+        resolved = self.resolve_profile("reflection")
+        if not resolved.enabled:
+            return "disabled"
+        if not resolved.usable:
+            return "unavailable"
+        return "follow" if self.followed_profile("reflection") else "explicit"
+
     def resolve_profile(self, profile: str) -> ResolvedProfile:
         """生活职责沿用原调用路径。单独指定或停用后不再借用原模型。"""
         override = self._speech_binding(profile)
         if override:
             return self._strict_choice(profile, override)
         parent = self.followed_profile(profile)
+        if profile == "reflection":
+            if self.reflection_pending:
+                return ResolvedProfile(
+                    profile, ResolutionSource.unavailable, enabled=False,
+                    reason="旧版预留配置尚未启用，请重新选择并发布",
+                )
+            own = self.binding(profile)
+            if own and own.enabled and own.mode in {BindingMode.default, BindingMode.action}:
+                return ResolvedProfile(
+                    profile, ResolutionSource.unavailable,
+                    reason="自主反思只能跟随记忆提炼或单独指定模型",
+                )
         resolved = self.resolve_profile(parent) if parent else self._resolve_base(profile)
+        if profile == "reflection" and resolved.source is ResolutionSource.legacy_fallback:
+            return ResolvedProfile(
+                profile, ResolutionSource.unavailable,
+                reason="记忆提炼正在借用对话模型，请给记忆提炼或自主反思分配模型",
+            )
         if parent is None and profile not in PROFILE_FOLLOWS:
             return resolved
         if resolved.usable and resolved.provider_id:

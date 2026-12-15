@@ -283,6 +283,28 @@ it('从消息查看当时的首选、备用原因和失败回执，未记录的�
   expect(screen.getByText('执行失败')).toBeTruthy();
 });
 
+it('反思与合并提炼显示实际职责和用量，不套用发言回执', async () => {
+  const model = { provider_id: 'demo', model_id: 'draft' };
+  const base = {
+    revision: 8, reference: 'turn_example', profile: 'memory.extract', primary: model, created_at: at,
+    resolution: 'explicit', result: 'returned', delivery: 'failed',
+  };
+  const attempt = { ...model, fallback: false, called: true, result: 'returned' };
+  mount('messages', '/logs?view=messages&models=1&reference=turn_example', () => json({ items: [
+    { ...base, id: 'one', purpose: 'reflection', profile: 'reflection', follows: 'memory.extract',
+      attempts: [{ ...attempt, tokens: 37, estimated: true }] },
+    { ...base, id: 'two', purpose: 'memory.reflect', attempts: [{ ...attempt, tokens: 48, estimated: false }] },
+    { ...base, id: 'three', purpose: 'memory.extract', attempts: [attempt] },
+  ] }));
+  expect(await screen.findByText('约 37 tokens')).toBeTruthy();
+  expect(screen.getByText(/跟随 记忆提炼/)).toBeTruthy();
+  expect(screen.queryByText('投递或播放')).toBeNull();
+  fireEvent.click(screen.getByText('记忆提炼与自主反思'));
+  expect(screen.getByText('48 tokens')).toBeTruthy();
+  fireEvent.click(screen.getByText('记忆提炼'));
+  expect(screen.getByText('用量未知')).toBeTruthy();
+});
+
 it('历史缺少调用证据时不读取当前设置补推断', async () => {
   const { fetch } = mount('messages', '/logs?view=messages&models=1&reference=old&attempt=2', () => json({ items: [] }));
   expect(await screen.findByText(/历史型号和结果未知/)).toBeTruthy();

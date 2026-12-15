@@ -10,7 +10,9 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapte
 
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=512)]
 Scene = Literal["message", "realtime", "live"]
-TEXT_ROLES = frozenset({"life.action", "life.plan", "dialogue.fast", "dialogue.group", "memory.extract"})
+TEXT_ROLES = frozenset({
+    "life.action", "life.plan", "dialogue.fast", "dialogue.group", "memory.extract", "reflection",
+})
 
 
 class ModelRef(BaseModel):
@@ -42,6 +44,8 @@ class ModelRouting(BaseModel):
     scenes: dict[Scene, SpeechChoice] = Field(default_factory=dict)
     groups: tuple[SpeechGroup, ...] = ()
     paused: bool = False
+    # 仅限交流后的额外反思请求。与独处时主动选择回看的机会分开。
+    reflection_daily_limit: int = Field(default=0, strict=True, ge=0)
 
     @model_validator(mode="after")
     def unique_members(self) -> Self:

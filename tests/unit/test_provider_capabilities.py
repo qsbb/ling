@@ -150,8 +150,16 @@ def test_perception_video_uses_chat_capability() -> None:
 
 def test_roles_without_declared_capability_are_unconstrained() -> None:
     """没有能力声明的角色不做约束（它们既不可绑，也没有任何代码请求）。"""
-    assert required_capability("reflection") is None
+    assert required_capability("planning") is None
+    assert kind_supports_profile("fake", "planning")
+
+
+def test_reflection_requires_text_generation() -> None:
+    assert required_capability("reflection") == ModelCapability.chat
     assert kind_supports_profile("fake", "reflection")
+    assert kind_supports_profile("openai_compatible", "reflection")
+    assert not kind_supports_profile("openai_embedding", "reflection")
+    assert not kind_supports_profile("mimo_tts", "reflection")
 
 
 def test_capability_values_are_plain_words() -> None:

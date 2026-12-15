@@ -1578,6 +1578,72 @@ async function openDistribution(width: number, owner = true, config = distributi
 }
 
 describe('模型分工与场景选择', () => {
+  it('自主反思可独立指定、停用和恢复跟随，额度与主路由分别核对', async ctx => {
+    if (skip(ctx)) return;
+    const config = distributionConfig();
+    const role = 'reflection';
+    config.known_profiles.push(role);
+    config.profile_capabilities[role] = 'chat';
+    const inherited: ProfileResolution = {
+      profile: role, enabled: true, source: 'inherited', follows: 'memory.extract', effective: studio,
+      slot: null, requested: null, fell_back: false, reason: '',
+    };
+    config.profile_resolutions.push(inherited);
+    config.model_routing.reflection_daily_limit = 0;
+    const { page } = await openDistribution(375, true, config);
+    const ui = page.locator('.ms-routing');
+    const writes: ProfileDraftInput[][] = [];
+    const updated = (data: { profiles: ProfileDraftInput[]; model_routing?: unknown }) => {
+      const selection = data.profiles[0]!;
+      const row = !selection.enabled ? { ...inherited, enabled: false, effective: null, follows: null, source: 'unavailable' }
+        : selection.mode === 'slot' ? inherited : { ...inherited, source: 'explicit', follows: null,
+          effective: { provider_id: selection.provider_id, model_id: selection.model_id } };
+      return { ...config, profiles: [...config.profiles.filter(p => p.profile !== role), selection],
+        model_routing: data.model_routing ?? config.model_routing,
+        profile_resolutions: config.profile_resolutions.map(item => item.profile === role ? row : item) };
+    };
+    await page.route('**/v1/settings/resolve', route => route.fulfill(json(updated(route.request().postDataJSON()))));
+    await page.route('**/v1/settings/models', route => {
+      const data = route.request().postDataJSON();
+      writes.push(data.profiles);
+      Object.assign(config, updated(data));
+      return route.fulfill(json({ published_revision: ++config.revision }));
+    });
+    await ui.locator('.lx-chain').filter({ hasText: '反思记忆' }).click();
+    const edit = ui.getByRole('button', { name: /^设置自主反思/ });
+    const pick = ui.getByRole('button', { name: /^首选模型，/ });
+    const save = ui.getByRole('button', { name: '保存', exact: true });
+    expect(await edit.getAttribute('aria-label')).toContain('跟随记忆提炼');
+    await edit.click();
+    await pick.click();
+    expect(await ui.getByRole('option', { name: /跟随默认/ }).count()).toBe(0);
+    await ui.getByRole('combobox').fill('swift green');
+    await ui.getByRole('option').click();
+    const limit = ui.getByRole('spinbutton', { name: /事后反思/ });
+    expect(await limit.inputValue()).toBe('0');
+    await limit.fill('-1');
+    expect(await save.isDisabled()).toBe(true);
+    await limit.fill('3');
+    await ui.getByText(/每天最多额外请求 3 次/).waitFor();
+    expect(await overflowX(page)).toBeLessThanOrEqual(1);
+    await save.click();
+    await edit.waitFor();
+    for (const name of [/停用/, /跟随记忆提炼/]) {
+      await edit.click();
+      await pick.click();
+      await ui.getByRole('option', { name }).click();
+      await save.click();
+      await edit.waitFor();
+    }
+    expect(writes).toMatchObject([
+      [{ profile: role, mode: 'fixed', provider_id: 'green', model_id: 'swift' }],
+      [{ profile: role, enabled: false }],
+      [{ profile: role, mode: 'slot', enabled: true, provider_id: '', model_id: '', fallback_provider_id: null }],
+    ]);
+    expect(config.model_routing.reflection_daily_limit).toBe(3);
+    expect(await edit.getAttribute('aria-label')).toContain('跟随记忆提炼');
+  }, TIMEOUT);
+
   async function openConnection(config = distributionConfig()) {
     const { page } = await openDistribution(1340, true, config);
     const ui = page.locator('.ms-routing');

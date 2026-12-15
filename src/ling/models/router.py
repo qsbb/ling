@@ -287,6 +287,7 @@ class ModelRouter:
         messages: list[ChatMessageIn],
         outcome: StreamOutcome,
         tool_tokens: int,
+        step: dict[str, Any],
     ) -> None:
         """把这次调用的 token 记进当日额度。
 
@@ -295,8 +296,6 @@ class ModelRouter:
         额度就成了摆设。记账失败**不能**影响这一轮回复：额度是记账，
         回复才是用户要的东西。
         """
-        if self._quota is None:
-            return
         try:
             usage = getattr(provider, "last_usage", None)
             tokens = 0
@@ -305,6 +304,10 @@ class ModelRouter:
             estimated = tokens <= 0
             if estimated:
                 tokens = estimate_tokens_for(messages, outcome.text) + tool_tokens
+            # 与当日用量共用一个结果。调用中断时保留未知，不能填成零。
+            step.update(tokens=tokens, estimated=estimated)
+            if self._quota is None:
+                return
             await self._quota.record(
                 target.provider_id, tokens, estimated=estimated, profile=target.profile
             )
@@ -516,7 +519,7 @@ class ModelRouter:
                 health.last_latency_ms = int(outcome.provider_wait_ms)
                 health.last_error = None
                 accounting_started = time.monotonic()
-                await self._record_usage(target, provider, request.messages, outcome, tool_tokens)
+                await self._record_usage(target, provider, request.messages, outcome, tool_tokens, step)
                 outcome.accounting_ms = (time.monotonic() - accounting_started) * 1000
                 return
             except asyncio.CancelledError:

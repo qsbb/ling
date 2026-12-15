@@ -3,7 +3,7 @@ import type { ModelPatch, ModelRef, ProviderDraftInput, Scene, SpeechChoice } fr
 import { ChevronIcon, CloseIcon, PlusIcon, RelationshipsIcon } from '../Icons';
 import { ConnectionPicker } from './ConnectionPicker';
 import {
-  backupOf, choice, connectionUses, describe, groupLabel, isMedia, modelKey, modelOptions, own,
+  backupOf, choice, connectionUses, defaultRoles, describe, groupLabel, isMedia, modelKey, modelOptions, own,
   profile, readMatches, roleName, routeOf, sceneKeys, scenes, source, speech, textRoles, type Config,
 } from './distribution';
 import { matches, ModelPicker, type PickerItem } from './ModelPicker';
@@ -46,11 +46,16 @@ export function DistributionEditor({ edit, config, onDirty, onSecret, ...props }
   const initialBackup = scope ? backupOf(existing) :
     edit.kind === 'role' ? configuredFallback(config.profiles, role, row) : null;
   const isSpeech = edit.kind === 'role' && role === speech;
+  const reflection = edit.kind === 'role' && role === 'reflection';
   const original = edit.kind === 'role' && (
     (isSpeech && routes.paused) || binding?.enabled === false ? 'off'
+      : reflection && (!binding || binding.mode === 'slot') ? 'slot'
       : binding?.mode === 'default' || binding?.mode === 'action' ? binding.mode
         : binding?.mode === 'fixed' ? modelKey(binding) : row?.effective || binding ? 'old' : '');
   const [primary, setPrimary] = useState(original || modelKey(ref));
+  const [limit, setLimit] = useState(String(routes.reflection_daily_limit ?? 0));
+  const showLimit = reflection && primary !== 'off';
+  const invalidLimit = showLimit && (!/^\d+$/.test(limit) || !Number.isSafeInteger(Number(limit)));
   const [secondary, setSecondary] = useState(modelKey(initialBackup) || 'none');
   const [addBackup, setAddBackup] = useState(Boolean(initialBackup));
   const [scene, setScene] = useState<Scene | 'custom'>(existingScene ?? 'custom');
@@ -68,7 +73,7 @@ export function DistributionEditor({ edit, config, onDirty, onSecret, ...props }
   const [logDenials, setLogDenials] = useState(config.log_access_denials);
   const [preserve, setPreserve] = useState<string[]>([]);
   const fresh = !config.profiles.length && !config.slots.some(s => s.configured);
-  const [follow, setFollow] = useState(() => fresh ? textRoles.filter(r => config.known_profiles.includes(r)) : []);
+  const [follow, setFollow] = useState(() => fresh ? defaultRoles.filter(r => config.known_profiles.includes(r)) : []);
   const providers = [...config.providers.map(toProviderDraft).filter(
     p => !staged.some(change => change.provider_id === p.provider_id)), ...staged];
   const { items, refs } = modelOptions(config, role, providers, ref);
@@ -83,11 +88,13 @@ export function DistributionEditor({ edit, config, onDirty, onSecret, ...props }
   const selectedBackup = hasBackup && validBackup ? backup : null;
   const options: PickerItem[] = [];
   if (edit.kind === 'role') {
-    if (original === 'old' || (original === 'off' && binding?.mode !== 'fixed')) {
+    if (original === 'old' || (!reflection && original === 'off' && binding?.mode !== 'fixed')) {
       options.push(special('old', original === 'off' ? '恢复原设置' : source(config, role) + '（原设置）', roleRef));
     }
     if (role === 'dialogue.group') options.push(special('action', '跟随行动判断', routeOf(config, 'life.action')?.effective));
-    if (textRoles.includes(role) && routes.default_model) options.push(special('default', '跟随默认', routes.default_model));
+    if (reflection) options.push(special('slot', '跟随记忆提炼', row?.follows ? row.effective :
+      routeOf(config, 'memory.extract')?.source === 'legacy_fallback' ? null : routeOf(config, 'memory.extract')?.effective));
+    if (defaultRoles.includes(role) && routes.default_model) options.push(special('default', '跟随默认', routes.default_model));
     if (textRoles.includes(role) || isMedia(role))
       options.push(special('off', isSpeech ? '暂停所有发言' : '停用'));
     else if (binding) options.push(special('unbound', '解除网页绑定'));
@@ -108,10 +115,15 @@ export function DistributionEditor({ edit, config, onDirty, onSecret, ...props }
       if (!routes.default_model) patch.profiles = follow.map(r => profile(r, r === 'dialogue.group'
         && fresh && follow.includes('life.action') ? 'action' : 'default'));
     } else if (edit.kind === 'role') {
-      if (!primary) return null;
+      if (!primary || invalidLimit) return null;
+      if (showLimit && Number(limit) !== (routes.reflection_daily_limit ?? 0))
+        patch.model_routing = { ...routes, reflection_daily_limit: Number(limit) };
       if (isSpeech && routes.paused !== (primary === 'off'))
         patch.model_routing = { ...routes, paused: primary === 'off' };
       if (selected) patch.profiles = [direct(selected)];
+      else if (reflection && primary === 'slot' && original !== 'slot') patch.profiles = [profile(role, 'slot')];
+      else if (reflection && primary === 'off' && original !== 'off')
+        patch.profiles = [{ ...profile(role, 'slot'), enabled: false }];
       else if (primary === 'action' || primary === 'default' || primary === 'unbound')
         patch.profiles = [profile(role, primary)];
       else if (!isSpeech && primary === 'off') patch.profiles = [{ ...(binding ?? profile(role, 'slot')), enabled: false }];
@@ -143,7 +155,7 @@ export function DistributionEditor({ edit, config, onDirty, onSecret, ...props }
   const patch = changed();
   const defaultUnselected = !routes.default_model && edit.kind === 'default' &&
     !follow.includes(speech) && !routeOf(config, speech)?.effective && !config.test_mode;
-  const dirty = Boolean(patch || staged.length || (group && JSON.stringify(group.endpoints) !== JSON.stringify(members))
+  const dirty = Boolean(invalidLimit || patch || staged.length || (group && JSON.stringify(group.endpoints) !== JSON.stringify(members))
     || (creating && (members.length || primary || scene !== 'custom'))
     || (edit.kind === 'default' && !routes.default_model && !fresh && follow.length));
   useEffect(() => { onDirty(dirty); }, [dirty, onDirty]);
@@ -238,7 +250,7 @@ export function DistributionEditor({ edit, config, onDirty, onSecret, ...props }
           </>}
           {edit.kind === 'default' && !routes.default_model && <div>
             <h3>一起使用默认模型</h3>
-            {textRoles.filter(k => config.known_profiles.includes(k)).map(k => <label key={k} className="lx-toggle">
+            {defaultRoles.filter(k => config.known_profiles.includes(k)).map(k => <label key={k} className="lx-toggle">
               <input type="checkbox" checked={follow.includes(k)} onChange={e => {
                 setPreserve([]);
                 setFollow(e.target.checked ? [...follow, k] : follow.filter(r => r !== k));
@@ -247,7 +259,16 @@ export function DistributionEditor({ edit, config, onDirty, onSecret, ...props }
             </label>)}
           </div>}
           {edit.kind === 'default' && routes.default_model && <p className="lx-note">仅跟随默认的职责会一起更换。独立分配和已停用项保留原设置。</p>}
-          {edit.kind === 'role' && <p className="lx-note">
+          {reflection && (showLimit ? <>
+            <label>每天额外的事后反思请求上限
+              <input className="lx-input" type="number" inputMode="numeric" min={0} step={1} value={limit}
+                aria-invalid={invalidLimit} onChange={e => setLimit(e.target.value)} />
+            </label>
+            {invalidLimit && <p role="alert" className="lx-warn">请输入 0 或正整数。</p>}
+            <p className="lx-note">设为 0 时，聊天结束后不额外请求模型。独处时仍可回看获准的经历。</p>
+            {primary === 'slot' && <p className="lx-note">只跟随记忆提炼的首选模型，不沿用备用模型。</p>}
+          </> : <p className="lx-note">停用后不再自动生成新的看法，已有认识和事实记忆保留。</p>)}
+          {edit.kind === 'role' && !reflection && <p className="lx-note">
             {isSpeech ? '已有场景分配保持不变。暂停发言会同时暂停所有场景。'
               : role === 'dialogue.group' ? '仅决定是否接话、接哪条消息。' : roleMeta(role)?.hint}
           </p>}

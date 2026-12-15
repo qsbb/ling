@@ -102,20 +102,23 @@ async def test_quick_preview_preserves_unsaved_override_and_reports_indirect_cha
     override = {"profile": "life.action", **target("tools")}
     url = "/v1/settings/quick-config/preview"
     all_changes = (await client.post(url, json={})).json()["inherited_changes"]
-    assert {item["profile"] for item in all_changes} == {"life.action", "life.plan"}
+    assert {item["profile"] for item in all_changes} == {"life.action", "life.plan", "reflection"}
     preview = (await client.post(url, json={"profiles": [override]})).json()
     assert preview["inherited_changes"] == [
         {
-            "profile": "life.plan",
+            "profile": role,
             "follows": "memory.extract",
             "before": target("memorize"),
             "after": target("writer"),
         }
+        for role in ("life.plan", "reflection")
     ]
-    assert not any(item["profile"].startswith("life.") for item in preview["profiles"])
+    assert not any(item["profile"].startswith("life.") or item["profile"] == "reflection"
+                   for item in preview["profiles"])
     result = await publish(client, {"profiles": [override, *preview["profiles"]]})
     assert resolution(result, "life.action")["effective"] == target("tools")
     assert resolution(result, "life.plan")["effective"] == target("writer")
+    assert resolution(result, "reflection")["effective"] == target("writer")
     assert resolution(result, "dialogue.fast")["effective"] == target("default")
     assert (await client.post(url, json={})).json()["inherited_changes"] == []
 

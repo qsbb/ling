@@ -220,7 +220,7 @@ async def test_inherited_fallback_tools_and_usage_tail_keep_actual_profile(
     config = _config()
     assert router.native_tools_support(config, "life.action")
     assert router.fallback_encodes_tools(config, "life.action")
-    for profile in ("life.action", "life.plan", "memory.extract"):
+    for profile in ("life.action", "life.plan", "memory.extract", "reflection"):
         tools = (ToolDefinition("clock.now"),) if profile == "life.action" else ()
         chunks = [
             pair
@@ -236,15 +236,16 @@ async def test_inherited_fallback_tools_and_usage_tail_keep_actual_profile(
         if tools:
             assert outcome.fallback_used and outcome.target.provider_id == "backup"
             assert outcome.tool_call_proposed and not outcome.text
-    assert [req["model"] for req in requests] == ["a", "b", "m", "m"]
+    assert [req["model"] for req in requests] == ["a", "b", "m", "m", "m"]
     assert all(req["stream_options"] == {"include_usage": True} for req in requests)
     assert requests[0]["tools"] == requests[1]["tools"]
-    assert await store.used("primary") == 24
+    assert await store.used("primary") == 36
     assert await store.used("backup") == 23
     assert await store.profile_usage_today() == [
         {"profile": "life.action", "calls": 1, "tokens": 23, "estimated": False},
         {"profile": "life.plan", "calls": 1, "tokens": 12, "estimated": False},
         {"profile": "memory.extract", "calls": 1, "tokens": 12, "estimated": False},
+        {"profile": "reflection", "calls": 1, "tokens": 12, "estimated": False},
     ]
     async with postgres_session_factory() as session:
         assert await session.scalar(

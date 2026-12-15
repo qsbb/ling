@@ -6,7 +6,7 @@
 
 | 角色 | 情况 |
 | --- | --- |
-| `reflection` / `planning` / `moderation.advisory` | 至今**没有任何代码请求**它们 |
+| `planning` / `moderation.advisory` | 至今**没有任何代码请求**它们 |
 | `dialogue.deep` | 同样没有任何代码按它请求（`turn.py` 的默认值恒为 fast） |
 | `realtime.voice` | 尚无实时语音会话实现 |
 
@@ -53,6 +53,9 @@ DEFINITION_ONLY = {
     "contracts/v1.py",
     "settings/service.py",
     "api/routes/settings.py",
+    # 声明父职责和模型分组不能证明业务端请求了该职责。
+    "ports/config.py",
+    "ports/model_routing.py",
     # `ports/speech.py` 的能力声明不构造供应商，属于定义层。
     "ports/speech.py",
     # `ports/model.py` 的 `PROFILE_CAPABILITIES` 是**能力声明表**（"这个角色

@@ -155,7 +155,7 @@ class OpenAICompatibleProvider(ModelUsageTracker):
             payload["max_tokens"] = request.max_tokens
         if request.model_id not in self._usage_unsupported and (
             request.profile.startswith("dialogue")
-            or request.profile in {"life.action", "life.plan", "memory.extract"}
+            or request.profile in {"life.action", "life.plan", "memory.extract", "reflection"}
         ):
             payload["stream_options"] = {"include_usage": True}
         # ---- 工具：**空元组 = 不发这个字段**。
