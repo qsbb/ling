@@ -60,7 +60,9 @@ async def test_review_commit_is_private_idempotent_and_trial_never_writes_turn(l
     # Exercise the external-model approval gate without contacting a provider.
     monkeypatch.setattr(role_inheritance, "_model", with_transfer)
     active = (await client.get("/v1/personas")).json()["active_persona_id"]
-    base = await client.post("/v1/personas", json={"display_name": "基准人格", "system_prompt": "在意朋友的准时与回应"})
+    base = await client.post("/v1/personas", json={
+        "display_name": "基准人格", "system_prompt": "在意朋友的准时与回应", "typing_chars_per_second": 3.5,
+    })
     assert base.status_code == 201, base.text
     model = await client.get(ROOT + "/model")
     assert model.status_code == 200, model.text
@@ -133,6 +135,7 @@ async def test_review_commit_is_private_idempotent_and_trial_never_writes_turn(l
     async with session_scope() as session:
         assert await session.scalar(select(func.count()).select_from(Turn)) == count
         person = await session.get(Persona, saved["persona_id"])
+        assert person.typing_chars_per_second == 3.5
         assert "按计划等半小时" not in str(person.traits)
         owner = await session.get(Subject, logged_in.subject_id)
         args = dict(

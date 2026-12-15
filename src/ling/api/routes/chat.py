@@ -1343,6 +1343,7 @@ async def send_transcribed_turn(
         {
             "turn_id": turn.id,
             "state": TurnState.streaming.value,
+            "typing_chars_per_second": snapshot.persona.typing_chars_per_second,
             "user_message": user_msg.to_contract().model_dump(mode="json"),
             "test_mode": effective.test_mode,
             "config_revision": effective.revision,
@@ -1660,6 +1661,7 @@ async def retry_turn(
         {
             "turn_id": turn_id,
             "state": TurnState.streaming.value,
+            "typing_chars_per_second": snapshot.persona.typing_chars_per_second,
             "retried": True,
             "attempt": new_attempt,
         },

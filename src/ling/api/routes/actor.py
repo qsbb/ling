@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Annotated
+
 from fastapi import APIRouter
 from pydantic import BaseModel, Field
 
@@ -15,10 +17,12 @@ from ling.domains.persona.scenarios import (
     is_custom,
     known_keys,
 )
-from ling.domains.persona.service import PersonaView
+from ling.domains.persona.service import DEFAULT_TYPING_CHARS_PER_SECOND, PersonaView
 from ling.kernel.turn import ActorSequencer
 
 router = APIRouter(tags=["actor"])
+
+TypingSpeed = Annotated[float, Field(strict=True, ge=0.1, le=100, allow_inf_nan=False)]
 
 
 class ScenarioOut(BaseModel):
@@ -50,6 +54,7 @@ class PersonaOut(BaseModel):
     anti_prompt_injection: bool = False
     anti_prompt_leak: bool = False
     deny_ai_assistant: bool = False
+    typing_chars_per_second: TypingSpeed = DEFAULT_TYPING_CHARS_PER_SECOND
 
 
 # 人设正文的**接口侧**上限（字符）。原来 8000。
@@ -75,6 +80,7 @@ class PersonaUpdate(BaseModel):
     anti_prompt_injection: bool | None = None
     anti_prompt_leak: bool | None = None
     deny_ai_assistant: bool | None = None
+    typing_chars_per_second: TypingSpeed | None = None
 
 
 def validate_scenario_keys(scenario_prompts: dict[str, str] | None) -> None:
@@ -140,6 +146,7 @@ def _persona_out(view: PersonaView) -> PersonaOut:
         anti_prompt_injection=bool(getattr(view, "anti_prompt_injection", False)),
         anti_prompt_leak=bool(getattr(view, "anti_prompt_leak", False)),
         deny_ai_assistant=bool(getattr(view, "deny_ai_assistant", False)),
+        typing_chars_per_second=view.typing_chars_per_second,
     )
 
 
@@ -221,6 +228,7 @@ async def update_persona(
             anti_prompt_injection=body.anti_prompt_injection,
             anti_prompt_leak=body.anti_prompt_leak,
             deny_ai_assistant=body.deny_ai_assistant,
+            typing_chars_per_second=body.typing_chars_per_second,
         )
         created = True
         # 刚建的行已经带上这次提交的内容；下面 `update` 只该"再改一次"时跑，
@@ -236,6 +244,7 @@ async def update_persona(
             anti_prompt_injection=body.anti_prompt_injection,
             anti_prompt_leak=body.anti_prompt_leak,
             deny_ai_assistant=body.deny_ai_assistant,
+            typing_chars_per_second=body.typing_chars_per_second,
         )
     # 改名后要立刻失效名字缓存：否则"剥离自己名字前缀"还在按旧名判断，
     # 新前缀就漏过去了。
@@ -254,6 +263,7 @@ async def update_persona(
             ("anti_prompt_injection", body.anti_prompt_injection),
             ("anti_prompt_leak", body.anti_prompt_leak),
             ("deny_ai_assistant", body.deny_ai_assistant),
+            ("typing_chars_per_second", body.typing_chars_per_second),
         )
         if value is not None
     ]

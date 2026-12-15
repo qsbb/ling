@@ -77,6 +77,7 @@ interface FakePersona {
   anti_prompt_injection: boolean;
   anti_prompt_leak: boolean;
   deny_ai_assistant: boolean;
+  typing_chars_per_second?: number;
   revision: number;
   published: boolean;
   created_at: string;
@@ -169,7 +170,7 @@ function listItem(persona: FakePersona, backend: Backend) {
 
 /** 详情：完整的 `PersonaOut`（正文 + 场景对照）。 */
 function detail(persona: FakePersona, backend: Backend) {
-  return { ...listItem(persona, backend), system_prompt: persona.system_prompt, traits: persona.traits, boundaries: persona.boundaries, scenario_prompts: persona.scenario_prompts, anti_prompt_injection: persona.anti_prompt_injection, anti_prompt_leak: persona.anti_prompt_leak, deny_ai_assistant: persona.deny_ai_assistant, scenarios: SCENARIOS };
+  return { ...listItem(persona, backend), system_prompt: persona.system_prompt, traits: persona.traits, boundaries: persona.boundaries, scenario_prompts: persona.scenario_prompts, anti_prompt_injection: persona.anti_prompt_injection, anti_prompt_leak: persona.anti_prompt_leak, deny_ai_assistant: persona.deny_ai_assistant, typing_chars_per_second: persona.typing_chars_per_second, scenarios: SCENARIOS };
 }
 
 async function openPersona(
@@ -425,6 +426,10 @@ describe('无人设时的空状态', () => {
     expect(await page.getByTestId('persona-field-traits').inputValue()).toBe('{}');
     expect(await page.getByTestId('persona-field-traits').getAttribute('placeholder')).toBeTruthy();
 
+    const speed = page.getByRole('spinbutton', { name: '打字速度（字/秒）' });
+    expect(await speed.inputValue()).toBe('10');
+    expect(await page.locator('#persona-typing-interval').innerText()).toContain('0.1 秒');
+    await speed.fill('5');
     await page.getByTestId('persona-field-name').fill('xinxia');
     await page.getByTestId('persona-field-display-name').fill('心夏 1022-kimi');
     await page.getByRole('button', { name: '创建', exact: true }).click();
@@ -434,6 +439,7 @@ describe('无人设时的空状态', () => {
     // 创建请求体里不许有 `name`（后端 `PersonaCreate` 没有这个字段；
     // pydantic 会静默忽略未知键，所以"发错了"在界面上完全看不出来）。
     expect(createBodies).toHaveLength(1);
+    expect(createBodies[0]?.typing_chars_per_second).toBe(5);
     expect(Object.keys(createBodies[0] ?? {})).not.toContain('name');
     // 没写系统提示词 → 那个键也不发（空就是空，不让后端拿到一个 `''`）。
     expect(Object.keys(createBodies[0] ?? {})).not.toContain('system_prompt');
@@ -560,6 +566,34 @@ describe('有人设时的卡片列表', () => {
     await page.getByTestId('persona-edit-p1').click();
     await page.getByTestId('persona-form').waitFor();
     expect(await page.getByTestId('persona-field-system-prompt').inputValue()).toBe('');
+  }, 30_000);
+
+  it('旧人设默认每秒十字，允许小数，越界不提交，重载后仍按各自设置显示', async (ctx) => {
+    if (skip(ctx)) return;
+    const { page, backend } = await openPersona([
+      seed('春', '角色甲', { id: 'a' }),
+      seed('秋', '角色乙', { id: 'b', typing_chars_per_second: 20 }),
+    ]);
+    await page.setViewportSize({ width: 375, height: 800 });
+    const speed = page.getByRole('spinbutton', { name: '打字速度（字/秒）' });
+    await page.getByTestId('persona-edit-a').click();
+    expect(await speed.inputValue()).toBe('10');
+    for (const invalid of ['0', '-1', '101', '']) {
+      await speed.fill(invalid);
+      await page.getByRole('button', { name: '保存设定' }).click();
+      expect(backend.calls).not.toContain('PUT /v1/personas/a');
+    }
+    await speed.fill('2.5');
+    expect(await page.locator('#persona-typing-interval').innerText()).toContain('0.4 秒');
+    await page.getByRole('button', { name: '保存设定' }).click();
+    await page.getByTestId('persona-grid').waitFor();
+    expect(backend.personas[0]?.typing_chars_per_second).toBe(2.5);
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await page.getByTestId('persona-edit-a').click();
+    expect(await speed.inputValue()).toBe('2.5');
+    await page.getByRole('button', { name: '返回人格列表' }).click();
+    await page.getByTestId('persona-edit-b').click();
+    expect(await speed.inputValue()).toBe('20');
   }, 30_000);
 
   it('三个对话开关逐项切换、保存后刷新保持，且互不牵连', async (ctx) => {

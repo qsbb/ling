@@ -4,7 +4,8 @@
       "attempt": "integer",
       "retried": "boolean",
       "state": "string",
-      "turn_id": "string"
+      "turn_id": "string",
+      "typing_chars_per_second": "number"
     },
     "event": "turn.started"
   },

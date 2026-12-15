@@ -26,8 +26,9 @@ async def test_legacy_unknown_not_granted_or_replayed_across_upgrade_downgrade()
             def migrate(connection):
                 scripts = _scripts()
                 head = scripts.get_current_head()
-                assert head == "0139_diagnostics"
-                assert scripts.get_revision(head).down_revision == "0138_onebot_effects"
+                assert head == "0140_persona_typing"
+                assert scripts.get_revision(head).down_revision == "0139_diagnostics"
+                assert scripts.get_revision("0139_diagnostics").down_revision == "0138_onebot_effects"
                 assert scripts.get_revision("0138_onebot_effects").down_revision == "0137_autonomy_defaults"
                 assert scripts.get_revision("0137_autonomy_defaults").down_revision == "0136_model_calls"
                 assert scripts.get_revision("0136_model_calls").down_revision == "0135_speech_window"
@@ -140,6 +141,25 @@ async def test_legacy_unknown_not_granted_or_replayed_across_upgrade_downgrade()
                     assert query("SELECT levelno FROM console_events") == 30
                     diagnostics.upgrade()
                     assert query("SELECT state FROM operations WHERE id='legacy'") == "uncertain"
+
+                    connection.execute(sa.text("""
+                        INSERT INTO personas (id, revision, name, display_name, system_prompt,
+                            traits, boundaries, published, created_at, updated_at)
+                        VALUES ('old', 7, 'old', 'demo', 'prior', '{}', '[]', true, now(), now())
+                    """))
+                    typing = scripts.get_revision("0140_persona_typing").module
+                    typing.upgrade()
+                    assert query("SELECT typing_chars_per_second FROM personas WHERE id='old'") == 10
+                    connection.execute(sa.text("UPDATE personas SET typing_chars_per_second=2.5 WHERE id='old'"))
+                    with pytest.raises(sa.exc.IntegrityError), connection.begin_nested():
+                        connection.execute(sa.text("UPDATE personas SET typing_chars_per_second=0 WHERE id='old'"))
+                    assert query("SELECT typing_chars_per_second FROM personas WHERE id='old'") == 2.5
+                    typing.downgrade()
+                    assert query("SELECT system_prompt FROM personas WHERE id='old'") == "prior"
+                    typing.upgrade()
+                    assert query("SELECT revision FROM personas WHERE id='old'") == 7
+                    assert query("SELECT typing_chars_per_second FROM personas WHERE id='old'") == 10
+
                     effects = scripts.get_revision("0138_onebot_effects").module
                     effects.upgrade()
                     effects.downgrade()

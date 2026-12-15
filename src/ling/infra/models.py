@@ -170,6 +170,11 @@ class Persona(Base, TimestampMixin):
     """角色设定与人格版本。切换人格不自动继承他人私聊。"""
 
     __tablename__ = "personas"
+    __table_args__ = (
+        CheckConstraint(
+            "typing_chars_per_second BETWEEN 0.1 AND 100", name="ck_personas_typing_speed"
+        ),
+    )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     revision: Mapped[int] = mapped_column(Integer, default=1)
@@ -186,6 +191,7 @@ class Persona(Base, TimestampMixin):
         JSON, default=dict, server_default=sa.text("'{}'::json")
     )
     published: Mapped[bool] = mapped_column(Boolean, default=True)
+    typing_chars_per_second: Mapped[float] = mapped_column(Float, server_default="10")
     # 对话层开关。三列独立存布尔，缺列/旧行由迁移补 false，
     # 老 API 省略字段时沿用原值；它们只增加提示层约束，不改变权限与工具裁决。
     anti_prompt_injection: Mapped[bool] = mapped_column(

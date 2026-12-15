@@ -56,6 +56,9 @@ export function PersonaForm({
   );
   const [antiPromptLeak, setAntiPromptLeak] = useState(persona?.anti_prompt_leak ?? false);
   const [denyAiAssistant, setDenyAiAssistant] = useState(persona?.deny_ai_assistant ?? false);
+  const [typingSpeed, setTypingSpeed] = useState(String(persona?.typing_chars_per_second ?? 10));
+  const speed = Number(typingSpeed);
+  const validSpeed = speed >= 0.1 && speed <= 100;
   const [localError, setLocalError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -68,6 +71,7 @@ export function PersonaForm({
     setAntiPromptInjection(persona?.anti_prompt_injection ?? false);
     setAntiPromptLeak(persona?.anti_prompt_leak ?? false);
     setDenyAiAssistant(persona?.deny_ai_assistant ?? false);
+    setTypingSpeed(String(persona?.typing_chars_per_second ?? 10));
     setLocalError(null);
   }, [persona]);
 
@@ -86,6 +90,10 @@ export function PersonaForm({
       return;
     }
 
+    if (!validSpeed) {
+      setLocalError('打字速度应在每秒 0.1 到 100 字之间');
+      return;
+    }
     const traitsText = traits.text.trim();
     let traitsValue: Record<string, unknown> | undefined;
     if (traits.kind === 'object' || traits.touched) {
@@ -124,6 +132,7 @@ export function PersonaForm({
             anti_prompt_injection: antiPromptInjection,
             anti_prompt_leak: antiPromptLeak,
             deny_ai_assistant: denyAiAssistant,
+            typing_chars_per_second: speed,
           })
         : await api.createPersona({
             display_name: trimmedDisplay || trimmedName,
@@ -136,6 +145,7 @@ export function PersonaForm({
             anti_prompt_injection: antiPromptInjection,
             anti_prompt_leak: antiPromptLeak,
             deny_ai_assistant: denyAiAssistant,
+            typing_chars_per_second: speed,
           });
       await onSaved(saved, editing ? '已保存' : '已创建');
     } catch (caught) {
@@ -193,6 +203,28 @@ export function PersonaForm({
             data-testid="persona-field-display-name"
           />
         </label>
+
+        <div className="field">
+          <label className="field__label" htmlFor="persona-typing-speed">打字速度（字/秒）</label>
+          <div className="persona-speed">
+            <input
+              id="persona-typing-speed"
+              className="field__input"
+              type="number"
+              inputMode="decimal"
+              min={0.1}
+              max={100}
+              step="any"
+              required
+              value={typingSpeed}
+              onChange={(event) => setTypingSpeed(event.target.value)}
+              aria-describedby="persona-typing-interval"
+            />
+            <span className="field__label" id="persona-typing-interval">
+              {validSpeed ? `约 ${Number((1 / speed).toFixed(3))} 秒一个字` : '每秒 0.1 到 100 字'}
+            </span>
+          </div>
+        </div>
 
         <label className="field">
           <span className="field__label">系统提示（人格设定）</span>

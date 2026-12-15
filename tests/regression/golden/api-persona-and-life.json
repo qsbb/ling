@@ -83,7 +83,8 @@
         }
       ],
       "system_prompt": "string",
-      "traits": {}
+      "traits": {},
+      "typing_chars_per_second": "number"
     },
     "media_type": "application/json",
     "operation": "POST /v1/personas",
@@ -111,7 +112,8 @@
         }
       ],
       "system_prompt": "string",
-      "traits": {}
+      "traits": {},
+      "typing_chars_per_second": "number"
     },
     "media_type": "application/json",
     "operation": "POST /v1/personas",
@@ -175,7 +177,8 @@
         }
       ],
       "system_prompt": "string",
-      "traits": {}
+      "traits": {},
+      "typing_chars_per_second": "number"
     },
     "media_type": "application/json",
     "operation": "GET /v1/personas/{persona_id}",
@@ -390,7 +393,8 @@
           "revision": "integer",
           "scenario_count": "integer",
           "system_prompt_chars": "integer",
-          "trait_count": "integer"
+          "trait_count": "integer",
+          "typing_chars_per_second": "number"
         }
       ],
       "total": "integer"
@@ -439,7 +443,8 @@
         }
       ],
       "system_prompt": "string",
-      "traits": {}
+      "traits": {},
+      "typing_chars_per_second": "number"
     },
     "media_type": "application/json",
     "operation": "GET /v1/persona",
@@ -541,7 +546,8 @@
         }
       ],
       "system_prompt": "string",
-      "traits": {}
+      "traits": {},
+      "typing_chars_per_second": "number"
     },
     "media_type": "application/json",
     "operation": "PUT /v1/personas/{persona_id}",

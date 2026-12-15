@@ -45,6 +45,7 @@ from ling.api.routes.actor import (
     PERSONA_PROMPT_MAX_CHARS,
     PersonaOut,
     PersonaUpdate,
+    TypingSpeed,
     _persona_out,
     validate_scenario_keys,
 )
@@ -52,6 +53,7 @@ from ling.audit import audit_event
 from ling.contracts.v1 import ErrorCode, Origin
 from ling.domains.persona import current as persona_current
 from ling.domains.persona.service import (
+    DEFAULT_TYPING_CHARS_PER_SECOND,
     PersonaActiveError,
     PersonaInstanceOverrideError,
     PersonaInUseError,
@@ -99,6 +101,7 @@ class PersonaListItem(BaseModel):
     anti_prompt_injection: bool = False
     anti_prompt_leak: bool = False
     deny_ai_assistant: bool = False
+    typing_chars_per_second: TypingSpeed = DEFAULT_TYPING_CHARS_PER_SECOND
 
 
 class PersonaListOut(BaseModel):
@@ -121,6 +124,7 @@ class PersonaCreate(BaseModel):
     anti_prompt_injection: bool = False
     anti_prompt_leak: bool = False
     deny_ai_assistant: bool = False
+    typing_chars_per_second: TypingSpeed = DEFAULT_TYPING_CHARS_PER_SECOND
 
 
 class ActivateOut(BaseModel):
@@ -168,6 +172,7 @@ def _item(view: PersonaView, *, active_id: str) -> PersonaListItem:
         anti_prompt_injection=bool(getattr(view, "anti_prompt_injection", False)),
         anti_prompt_leak=bool(getattr(view, "anti_prompt_leak", False)),
         deny_ai_assistant=bool(getattr(view, "deny_ai_assistant", False)),
+        typing_chars_per_second=view.typing_chars_per_second,
     )
 
 
@@ -204,6 +209,7 @@ async def create_persona(
         anti_prompt_injection=body.anti_prompt_injection,
         anti_prompt_leak=body.anti_prompt_leak,
         deny_ai_assistant=body.deny_ai_assistant,
+        typing_chars_per_second=body.typing_chars_per_second,
     )
     await _record(
         session,
@@ -264,6 +270,7 @@ async def update_persona_detail(
             anti_prompt_injection=body.anti_prompt_injection,
             anti_prompt_leak=body.anti_prompt_leak,
             deny_ai_assistant=body.deny_ai_assistant,
+            typing_chars_per_second=body.typing_chars_per_second,
         )
     except PersonaNotFoundError as exc:
         raise _not_found(persona_id) from exc
@@ -282,6 +289,7 @@ async def update_persona_detail(
             ("anti_prompt_injection", body.anti_prompt_injection),
             ("anti_prompt_leak", body.anti_prompt_leak),
             ("deny_ai_assistant", body.deny_ai_assistant),
+            ("typing_chars_per_second", body.typing_chars_per_second),
         )
         if value is not None
     ]

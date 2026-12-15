@@ -23,6 +23,19 @@
 .persona-list__bar .button--primary { background: var(--accent); color: var(--accent-ink); }
 .persona-list__bar .button--primary:hover { background: var(--accent-hover); }
 
+.persona-speed {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.persona-speed .field__input {
+  width: 8em;
+  max-width: 100%;
+}
+
 .field.persona-dialogue-option {
   flex-direction: row;
   align-items: center;

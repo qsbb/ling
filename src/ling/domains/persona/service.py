@@ -43,6 +43,9 @@ from ling.infra.models import (
 
 logger = logging.getLogger("ling.domains.persona")
 
+# 只控制回复的呈现节奏，不进入提示词或「人设是否为空」的判定。
+DEFAULT_TYPING_CHARS_PER_SECOND = 10.0
+
 # ## 没有"默认人设"
 #
 # 用户 2026-11-11 拍板：「可以把默认人设去掉，不填就是直连模型+其他功能提示词，
@@ -92,6 +95,7 @@ class PersonaView:
     anti_prompt_leak: bool = False
     deny_ai_assistant: bool = False
     profile: PersonaProfile | None = None
+    typing_chars_per_second: float = DEFAULT_TYPING_CHARS_PER_SECOND
 
     def decision_context(
         self,
@@ -372,6 +376,12 @@ class PersonaSnapshot(PersonaIdSnapshot):
         snapshot.view_loaded = False
         return snapshot
 
+    @property
+    def typing_chars_per_second(self) -> float:
+        if self.view is None:
+            return DEFAULT_TYPING_CHARS_PER_SECOND
+        return self.view.typing_chars_per_second
+
 
 async def current_profile_sources(
     session: AsyncSession, profile: PersonaProfile, *, persona_id: str,
@@ -527,6 +537,7 @@ class PersonaService:
         anti_prompt_injection: bool | None = None,
         anti_prompt_leak: bool | None = None,
         deny_ai_assistant: bool | None = None,
+        typing_chars_per_second: float | None = None,
         profile: PersonaProfile | None = None,
     ) -> PersonaView:
         """新建一套人格。**id 自动生成**（见 :func:`new_persona_id`）。
@@ -545,6 +556,8 @@ class PersonaService:
         # 留空时不要写 "ling"：那会让"未命名"和"叫 ling"在库里长成一样
         # （旧版建行就是这么做的），而列表页要靠它区分"没起名"。
         label = (display_name or "").strip()
+        if typing_chars_per_second is None:
+            typing_chars_per_second = DEFAULT_TYPING_CHARS_PER_SECOND
         if replace:
             from ling.settings.window_policy import lock_dialogue_config
 
@@ -567,6 +580,7 @@ class PersonaService:
             row.anti_prompt_injection = anti_prompt_injection is True
             row.anti_prompt_leak = anti_prompt_leak is True
             row.deny_ai_assistant = deny_ai_assistant is True
+            row.typing_chars_per_second = typing_chars_per_second
             if profile is not None:
                 row.profile = profile.model_dump(mode="json")
             row.revision = int(row.revision or 0) + 1
@@ -590,6 +604,7 @@ class PersonaService:
             anti_prompt_injection=anti_prompt_injection is True,
             anti_prompt_leak=anti_prompt_leak is True,
             deny_ai_assistant=deny_ai_assistant is True,
+            typing_chars_per_second=typing_chars_per_second,
             profile=profile.model_dump(mode="json") if profile is not None else None,
         )
         self._session.add(row)
@@ -609,6 +624,7 @@ class PersonaService:
         anti_prompt_injection: bool | None = None,
         anti_prompt_leak: bool | None = None,
         deny_ai_assistant: bool | None = None,
+        typing_chars_per_second: float | None = None,
         profile: PersonaProfile | None = None,
         expected_revision: int | None = None,
     ) -> PersonaView:
@@ -646,6 +662,8 @@ class PersonaService:
             persona.anti_prompt_leak = bool(anti_prompt_leak)
         if deny_ai_assistant is not None:
             persona.deny_ai_assistant = bool(deny_ai_assistant)
+        if typing_chars_per_second is not None:
+            persona.typing_chars_per_second = typing_chars_per_second
         if profile is not None:
             persona.profile = profile.model_dump(mode="json")
         persona.revision = int(persona.revision or 0) + 1
@@ -796,6 +814,11 @@ class PersonaService:
             anti_prompt_leak=bool(getattr(p, "anti_prompt_leak", False)),
             deny_ai_assistant=bool(getattr(p, "deny_ai_assistant", False)),
             profile=profile,
+            typing_chars_per_second=(
+                p.typing_chars_per_second
+                if p.typing_chars_per_second is not None
+                else DEFAULT_TYPING_CHARS_PER_SECOND
+            ),
         )
 
 

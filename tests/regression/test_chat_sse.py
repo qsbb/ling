@@ -161,12 +161,16 @@ async def test_stop_during_generation_then_retry_same_turn(
     snapshot("stop-http", {"status": stopped.status_code, "data": shape(stopped.json())})
     assert_stream_snapshot("stop", events)
 
+    saved = await logged_in.client.put("/v1/persona", json={"typing_chars_per_second": 20})
+    assert saved.status_code == 200
     response = await http_client.post(f"/v1/turns/{turn_id}/retry")
     retry = [event async for event in sse_events(response)]
     assert len(provider.requests) == 2
     assert retry[0][1]["turn_id"] == turn_id
     assert retry[0][1]["attempt"] == 2
     assert retry[0][1]["retried"] is True
+    assert started[1]["typing_chars_per_second"] == 10
+    assert retry[0][1]["typing_chars_per_second"] == 20
     assert retry[-1][0] == "turn.completed"
     assert retry[-1][1]["message"]["attempt"] == 2
     assert retry[-1][1]["message"]["text"] == FIRST + SECOND

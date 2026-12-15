@@ -1439,6 +1439,7 @@ export interface Persona {
   anti_prompt_injection?: boolean;
   anti_prompt_leak?: boolean;
   deny_ai_assistant?: boolean;
+  typing_chars_per_second?: number;
 }
 
 export interface PersonaUpdate {
@@ -1452,6 +1453,7 @@ export interface PersonaUpdate {
   anti_prompt_injection?: boolean;
   anti_prompt_leak?: boolean;
   deny_ai_assistant?: boolean;
+  typing_chars_per_second?: number;
 }
 
 /**
@@ -1516,6 +1518,7 @@ export interface PersonaCreate {
   anti_prompt_injection?: boolean;
   anti_prompt_leak?: boolean;
   deny_ai_assistant?: boolean;
+  typing_chars_per_second?: number;
 }
 
 /**
@@ -1543,6 +1546,7 @@ export interface SseEvent {
 }
 
 export interface TurnStartedData {
+  typing_chars_per_second?: number;
   turn_id: string;
   state: TurnState;
   user_message?: ChatMessage;

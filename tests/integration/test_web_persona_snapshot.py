@@ -61,7 +61,7 @@ async def test_web_persona_edit_between_decision_and_generation(
                 self.decisions.append(prompt)
                 if len(self.decisions) == 1:
                     response = await logged_in.client.put(
-                        "/v1/persona", json={"system_prompt": new_prompt}
+                        "/v1/persona", json={"system_prompt": new_prompt, "typing_chars_per_second": 2.5}
                     )
                     assert response.status_code == 200, response.text
                 text = '{"respond":true,"reason":"test","length":"normal"}'
@@ -92,11 +92,13 @@ async def test_web_persona_edit_between_decision_and_generation(
             return await original_read(self, persona_id)
 
         monkeypatch.setattr(PersonaService, "_row_or_none", fail_once)
-    for turn_id in ("snapshot-first", "snapshot-next"):
+    for turn_id, speed in (("snapshot-first", 10), ("snapshot-next", 2.5)):
         response = await logged_in.client.post(
             f"/v1/sessions/{window}/turns", json={"client_turn_id": turn_id, "text": "你好"}
         )
         assert response.status_code == 200 and "快照测试回复" in response.text, response.text
+        started = next(line for line in response.text.splitlines() if line.startswith("data:"))
+        assert json.loads(started.removeprefix("data:"))["typing_chars_per_second"] == speed
 
     assert len(router.decisions) == len(router.generations) == 2
     assert router.order == ["respond", "language", "respond", "behavior", "language"]

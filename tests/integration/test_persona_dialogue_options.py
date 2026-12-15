@@ -1,4 +1,4 @@
-"""人设三个对话开关：持久化三态、独立装配与空人设边界。
+"""人设对话开关与打字速度：持久化、独立装配与空人设边界。
 
 断言打在 provider 实际收到的 messages 上，不靠源码字符串。
 真实模型行为属于生成回放，另见报告；本文件只证明提示词装配与 API 契约。
@@ -12,7 +12,7 @@ import uuid
 import pytest
 
 from ling.domains.conversation.service import ConversationService
-from ling.domains.persona.service import PersonaService
+from ling.domains.persona.service import PersonaService, PersonaSnapshot
 from ling.infra.db import session_scope
 from ling.infra.models import Persona
 from ling.kernel.turn import TurnCoordinator
@@ -142,6 +142,54 @@ async def test_old_rows_and_omitted_fields_default_false(logged_in: TestEnv) -> 
         assert row.anti_prompt_injection is False
         assert row.anti_prompt_leak is False
         assert row.deny_ai_assistant is False
+
+
+async def test_typing_speed_follows_each_persona_and_is_frozen_per_turn(logged_in: TestEnv) -> None:
+    client = logged_in.client
+    assert (await client.get("/v1/persona")).json()["typing_chars_per_second"] == 10
+    assert PersonaSnapshot("").typing_chars_per_second == 10
+    first = await _write_persona(logged_in, typing_chars_per_second=2.5)
+    assert first["typing_chars_per_second"] == 2.5
+    snapshot = PersonaSnapshot(first["persona_id"])
+    async with session_scope() as session:
+        await PersonaService(session, snapshot).get()
+    assert snapshot.typing_chars_per_second == 2.5
+
+    updated = await client.put("/v1/persona", json={"typing_chars_per_second": 7})
+    assert updated.json()["typing_chars_per_second"] == 7
+    renamed = await client.put("/v1/persona", json={"display_name": "甲"})
+    assert renamed.json()["typing_chars_per_second"] == 7
+    assert snapshot.typing_chars_per_second == 2.5
+
+    second = await client.post("/v1/personas", json={"display_name": "乙"})
+    assert second.json()["typing_chars_per_second"] == 10
+    pid = second.json()["persona_id"]
+    path = f"/v1/personas/{pid}"
+    await client.put(path, json={"typing_chars_per_second": 20})
+    await client.put(path, json={"display_name": "乙改名"})
+    assert (await client.get(path)).json()["typing_chars_per_second"] == 20
+    assert (await client.post(path + "/activate")).status_code == 200
+    assert (await client.get("/v1/persona")).json()["typing_chars_per_second"] == 20
+    items = (await client.get("/v1/personas")).json()["items"]
+    assert {p["persona_id"]: p["typing_chars_per_second"] for p in items} == {
+        first["persona_id"]: 7, pid: 20,
+    }
+    assert not next(p for p in items if p["persona_id"] == pid)["has_content"]
+
+
+async def test_invalid_typing_speed_does_not_change_persona(logged_in: TestEnv) -> None:
+    client = logged_in.client
+    created = await client.post("/v1/personas", json={"typing_chars_per_second": 0.1})
+    assert created.json()["typing_chars_per_second"] == 0.1
+    path = "/v1/personas/" + created.json()["persona_id"]
+    for value in (0, -1, 0.09, 100.1, True, "5", "NaN"):
+        response = await client.put(path, json={"typing_chars_per_second": value})
+        assert response.status_code == 422, response.text
+        assert response.json()["error"]["field"] == "typing_chars_per_second"
+    assert (await client.get(path)).json() == created.json()
+    assert (await client.post("/v1/personas", json={"typing_chars_per_second": 0})).status_code == 422
+    assert (await client.put("/v1/persona", json={"typing_chars_per_second": -1})).status_code == 422
+    assert (await client.put(path, json={"typing_chars_per_second": 100})).status_code == 200
 
 
 async def test_explicit_false_turns_switch_off_but_omission_keeps_it(logged_in: TestEnv) -> None:
@@ -291,9 +339,8 @@ async def test_empty_persona_does_not_emit_guards(logged_in: TestEnv) -> None:
 async def test_snapshot_freezes_guards_with_persona(logged_in: TestEnv) -> None:
     """决策阶段切换人设时，本轮提示词仍用首轮解析的开关值。"""
     from ling.domains.persona import current as persona_current
-    from ling.domains.persona.service import PersonaSnapshot
 
-    await _write_persona(logged_in, anti_prompt_injection=True)
+    await _write_persona(logged_in, anti_prompt_injection=True, typing_chars_per_second=4.375)
     async with session_scope() as session:
         pid = await persona_current.effective_persona_id(session)
         view = await PersonaService(session).get_or_none(pid)
@@ -344,3 +391,5 @@ async def test_snapshot_freezes_guards_with_persona(logged_in: TestEnv) -> None:
     )
     assert INJECTION_LINE in text
     assert "你是切换后的新人格。" not in text
+    assert snapshot.typing_chars_per_second == 4.375
+    assert "typing_chars_per_second" not in text and "4.375" not in text

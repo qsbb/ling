@@ -10,6 +10,7 @@
       "state": "string",
       "test_mode": "boolean",
       "turn_id": "string",
+      "typing_chars_per_second": "number",
       "user_message": {
         "attachments": [],
         "attempt": "integer",

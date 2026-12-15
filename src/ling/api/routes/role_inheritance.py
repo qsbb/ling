@@ -464,6 +464,7 @@ async def commit(
                 boundaries=base.boundaries, scenario_prompts=base.scenario_prompts,
                 anti_prompt_injection=base.anti_prompt_injection,
                 anti_prompt_leak=base.anti_prompt_leak, deny_ai_assistant=base.deny_ai_assistant,
+                typing_chars_per_second=base.typing_chars_per_second,
             )
             # The reviewed archive stays private; persona details are readable by all logged-in subjects.
             row.persona_id = persona.persona_id
