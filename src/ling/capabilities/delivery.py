@@ -593,6 +593,11 @@ class DeliveryService:
             from ling.capabilities.onebot_ipc_effects import can_query, check_evidence
 
             if not can_query(connector, payload):
+                # 旧记录可能没有账号摘要。不能跨账号查询，也不能反复占用每一批。
+                # 本轮没有平台回执，保留上一次的证据。
+                if operation.state == OperationState.uncertain.value:
+                    _record_reconcile_attempt(operation, now=datetime.now(UTC))
+                    await self._session.flush()
                 return DeliveryOutcome(operation.id, OperationState.uncertain, last, "原投递账号或窗口无法核对")
         receipt = await connector.query_receipt(
             ReceiptQuery(
@@ -625,33 +630,14 @@ class DeliveryService:
         )
         if onebot:
             receipt = await check_evidence(self._session, operation, receipt, last)
-        attempts = int(payload.get("reconcile_attempts") or 0) + 1
         now = datetime.now(UTC)
-        expired = _reconcile_expired(operation.created_at, attempts=attempts)
         if receipt.state in {DeliveryState.sent, DeliveryState.delivered}:
             operation.state = OperationState.succeeded.value
-            payload.pop("reconcile_next_at", None)
-            payload["reconciled"] = True
         elif receipt.state is DeliveryState.uncertain:
-            # **保持 uncertain**：既不能算成功，也不能改成可重发的失败态。
             operation.state = OperationState.uncertain.value
-            if expired:
-                payload["reconcile_expired"] = True
-                payload.pop("reconcile_next_at", None)
-            else:
-                delay = RECONCILE_BACKOFF_SECONDS[
-                    min(attempts - 1, len(RECONCILE_BACKOFF_SECONDS) - 1)
-                ]
-                payload["reconcile_next_at"] = (now + timedelta(seconds=delay)).isoformat()
         else:
             operation.state = OperationState.failed.value
-            payload.pop("reconcile_next_at", None)
-            payload["reconciled"] = True
-        payload["reconcile_attempts"] = attempts
-        payload["reconcile_at"] = now.isoformat()
-        # JSON 列必须整体赋值才会被 SQLAlchemy 认为"变了"。原地改 dict 会被
-        # 静默丢弃（这也是 attempts 计数一开始不生效的那类坑）。
-        operation.payload = payload
+        _record_reconcile_attempt(operation, now=now)
         row = DeliveryReceiptRow(
             id=new_id("rcpt"),
             operation_id=operation_id,
@@ -739,6 +725,24 @@ class DeliveryService:
             receipt=row,
             detail=detail,
         )
+
+
+def _record_reconcile_attempt(operation: Operation, *, now: datetime) -> None:
+    """未核实的投递只推迟或结束查询，始终保留 uncertain，禁止重发。"""
+    payload = dict(operation.payload or {})
+    attempts = int(payload.get("reconcile_attempts") or 0) + 1
+    payload["reconcile_attempts"] = attempts
+    payload["reconcile_at"] = now.isoformat()
+    payload.pop("reconcile_next_at", None)
+    if operation.state != OperationState.uncertain.value:
+        payload["reconciled"] = True
+    elif _reconcile_expired(operation.created_at, attempts=attempts):
+        payload["reconcile_expired"] = True
+    else:
+        delay = RECONCILE_BACKOFF_SECONDS[min(attempts - 1, len(RECONCILE_BACKOFF_SECONDS) - 1)]
+        payload["reconcile_next_at"] = (now + timedelta(seconds=delay)).isoformat()
+    operation.payload = payload
+
 
 def reconcile_due(payload: dict, *, now: datetime | None = None) -> bool:
     """这条 uncertain operation 现在该不该再对一次账。

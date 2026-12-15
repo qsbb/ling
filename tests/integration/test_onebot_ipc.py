@@ -458,3 +458,71 @@ async def test_blocked_before_send_releases_only_its_own_claim(logged_in):
             await once(_SendProbe(connector), attempt, other, settings=env.settings)
         assert exc.value.kind == ChannelErrorKind.uncertain
     assert sent == ["重新决策后的草稿", "原稿"]
+
+
+async def test_unverifiable_onebot_backlog_does_not_starve_new_receipts(logged_in):
+    from ling.capabilities.delivery import RECONCILE_MAX_ATTEMPTS, reconcile_due
+    from ling.domains.goals.delivery_reconcile import RECONCILE_BATCH, reconcile_deliveries
+    from ling.infra.models import DeliveryReceiptRow, Operation
+    from ling.infra.onebot_identity import account_digest
+
+    now = utcnow()
+    base = dict(
+        channel="onebot", instance="daily", window_ref=f"daily:private:{TARGET}",
+        target_instance_id=INSTANCE, is_group=False, text_digest="old",
+    )
+    queried = []
+
+    async def query(q):
+        queried.append(q.operation_id)
+        return DeliveryReceipt(
+            operation_id=q.operation_id, receipt_id="r1", channel="onebot",
+            state=DeliveryState.delivered, platform_message_id="42", observed_at=utcnow(),
+        )
+
+    connector = SimpleNamespace(
+        instance_id="daily", configured_account_id=ACCOUNT, connector_id="onebot",
+        _ling_instance_key=("onebot", INSTANCE), query_receipt=query,
+    )
+
+    async def run():
+        return await reconcile_deliveries(
+            connector_for=lambda _: connector, pause=lambda _: asyncio.sleep(0)
+        )
+
+    def operation(key, age, **extra):
+        return Operation(
+            id=key, actor_id=logged_in.settings.actor_id, subject_id=logged_in.subject_id,
+            kind="delivery", state="uncertain", payload=base | extra,
+            created_at=now - timedelta(seconds=age),
+        )
+
+    async with session_scope() as db:
+        # 升级前的记录没有账号摘要，换号也不能向新账号查旧消息。
+        db.add_all(operation(f"legacy{i}", 10) for i in range(RECONCILE_BATCH - 1))
+        db.add(operation("switched", 10, onebot_account=account_digest("500600700"),
+                         reconcile_attempts=RECONCILE_MAX_ATTEMPTS - 1))
+        db.add(operation("recent", 0, onebot_account=account_digest(ACCOUNT), text_digest="new"))
+
+    assert (await run()).still_uncertain == RECONCILE_BATCH
+    assert not queried
+    assert (await run()).delivered == 1
+    assert queried == ["recent"]
+    async with session_scope() as db:
+        legacy = await db.get(Operation, "legacy0")
+        switched = await db.get(Operation, "switched")
+        assert legacy.state == switched.state == "uncertain"
+        assert legacy.payload["reconcile_attempts"] == 1
+        assert "reconcile_next_at" in legacy.payload and not reconcile_due(legacy.payload)
+        assert switched.payload["reconcile_expired"] and "reconcile_next_at" not in switched.payload
+        assert list(await db.scalars(select(DeliveryReceiptRow.operation_id))) == ["recent"]
+        # 原扫描只读前五批。队头已有大量过期记录时仍需查到后面的有效投递。
+        db.add_all(operation(f"expired{i}", 20, reconcile_expired=True)
+                   for i in range(RECONCILE_BATCH * 5))
+        db.add_all(operation(f"later{i}", 15, reconcile_next_at=(now + timedelta(hours=1)).isoformat())
+                   for i in range(RECONCILE_BATCH * 5))
+        db.add(operation("next", 0, onebot_account=account_digest(ACCOUNT),
+                         window_ref="daily:private:400500600", text_digest="other"))
+
+    assert (await run()).delivered == 1
+    assert queried == ["recent", "next"]

@@ -91,23 +91,25 @@ async def _due_uncertain() -> list[tuple[str, str, str, str | None]]:
     """取出到期的投递及发送时的渠道定位。"""
     rows: list[tuple[str, str, str, str | None]] = []
     async with session_scope() as session:
-        result = await session.execute(
-            select(Operation)
+        # 过期投递永久保留 uncertain。按批读取，跳过退避中的记录后再计数，
+        # 避免固定长度的队首全是不可查记录，后面的回执永远轮不到。
+        result = await session.stream(
+            select(Operation.id, Operation.payload)
             .where(
                 Operation.kind == "delivery",
                 Operation.state == OperationState.uncertain.value,
+                Operation.payload["reconcile_expired"].as_string().is_distinct_from("true"),
             )
-            .order_by(Operation.created_at.asc())
-            # 多取一些：payload 里"还没到重试时间"的要跳过，不能把批次占满。
-            .limit(RECONCILE_BATCH * 5)
+            .order_by(Operation.created_at, Operation.id)
+            .execution_options(yield_per=RECONCILE_BATCH)
         )
-        for operation in result.scalars():
-            payload = operation.payload or {}
+        async for operation_id, data in result:
+            payload = data or {}
             if not reconcile_due(payload):
                 continue
             rows.append(
                 (
-                    operation.id,
+                    operation_id,
                     str(payload.get("channel") or ""),
                     str(payload.get("window_ref") or payload.get("instance") or ""),
                     payload.get("target_instance_id"),
