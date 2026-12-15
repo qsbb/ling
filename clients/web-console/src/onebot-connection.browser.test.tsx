@@ -75,7 +75,7 @@ beforeAll(async () => {
 afterEach(async () => { await Promise.all((browser?.contexts() ?? []).map(ctx => ctx.close())); });
 afterAll(async () => { await browser?.close(); await server?.close(); });
 
-async function open(options: { fresh?: boolean; mode?: OneBotMode; width?: number } = {}) {
+async function open(options: { fresh?: boolean; mode?: OneBotMode; width?: number; participation?: string } = {}) {
   const context = await browser.newContext({viewport:{width:options.width ?? 1200,height:900}, permissions:['clipboard-read','clipboard-write']});
   const page = await context.newPage();
   page.setDefaultTimeout(7000);
@@ -92,6 +92,7 @@ async function open(options: { fresh?: boolean; mode?: OneBotMode; width?: numbe
   let checkId = 'daily';
   let conflict = false;
   let failEnable = false;
+  let participation = options.participation;
   await page.route('**/v1/**', async route => {
     const request = route.request();
     const url = new URL(request.url());
@@ -142,18 +143,50 @@ async function open(options: { fresh?: boolean; mode?: OneBotMode; width?: numbe
       account_id:null, inbound:{last_private_at:null,last_group_at:null},actions:{read_probe:'unknown',last_confirmed_send_at:null},
       worker:'unconfirmed', reason:null, ...state,
     });
-    if (path.endsWith('/recovery')) return respond({mode:'paused_bound',epoch:2,enabled:false,intake:{state:'paused'}});
+    if (path.endsWith('/recovery')) {
+      if (participation && participation !== 'paused') return respond({
+        mode:'ordinary',epoch:0,enabled:false,intake:null,participation:{mode:participation,last:null},
+      });
+      return respond({mode:'paused_bound',epoch:2,enabled:false,intake:{state:'paused'},
+        participation:participation ? {mode:participation,last:null} : undefined});
+    }
     if (path.endsWith('/desktop')) return respond({device:null});
     return respond({connectors:[]});
   });
-  await page.goto(origin + '/settings/connectors');
+  // 首次导航包含 Vite 按需编译，表单交互和状态更新仍用各自的时限。
+  await page.goto(origin + '/settings/connectors', {timeout:30000});
   const button = (name:string) => page.getByRole('button',{name,exact:true});
   if (!options.fresh) await button('日常 QQ · 连接设置').click();
   return {page, button, mode:page.getByLabel('连接方式'), writes, state, errors,
+    groupMode:(mode:string) => {participation = mode;},
     input:(name:string) => page.getByTestId('connector-input-' + key(name)),
     reject:(reason:string) => {failure = reason;}, expire:(value:boolean) => {conflict = value;},
     blockEnable:() => {failEnable = true;}, wrongCheck:(id:string) => {checkId = id;}, bump:() => { generation++; }};
 }
+
+it('同页连入和断线刷新群接收，手动检查照实显示暂停，不因核号授予参与权限', async ctx => {
+  if (launchError) ctx.skip(launchError);
+  const {page,button,state,groupMode,writes,errors} = await open({mode:'reverse_ws',participation:'offline'});
+  const summary = (label:string) => page.locator('.ch-link').getByText(label,{exact:true}).waitFor({timeout:9500});
+  await summary('账号未接入');
+  await page.getByText('等待 NapCat 连入',{exact:true}).waitFor();
+  Object.assign(state, {phase:'ready', identity:'matched', account_id:'100200300', actions:{read_probe:'ok'}});
+  groupMode('choice');
+  // 等连接状态自行刷新，不能通过重新打开页面纠正旧摘要。
+  await page.getByText('账号已核对，等待第一条新消息').waitFor({timeout:9500});
+  await summary('授权范围内自主参与');
+  groupMode('paused');
+  await button('检查连接').click();
+  await summary('已停收');
+  expect(await page.getByText('账号已核对，等待第一条新消息').count()).toBe(1);
+  groupMode('offline');
+  Object.assign(state, {phase:'disconnected',identity:'unverified',account_id:null});
+  await button('检查连接').click();
+  await page.getByText('连接已断开',{exact:true}).waitFor();
+  await summary('账号未接入');
+  expect(writes).toEqual([]);
+  expect(errors).toEqual([]);
+},40000);
 
 async function checkLayout(page:Page, scene:string) {
   for (const width of [320,390,736,1200]) {

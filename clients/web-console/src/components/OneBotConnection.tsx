@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import { api } from '../api';
 import { copyPlainText } from '../clipboard';
 import { connectorFieldKey, formatAsOf } from '../connectors/model';
@@ -7,6 +7,7 @@ import {
 } from '../connectors/onebot';
 import type { ConnectorField, ConnectorView, OneBotCheck, OneBotTransport } from '../types';
 import type { ConnectorFormProps } from './ConnectorsPage';
+import { RefreshGroupIntake } from './GroupIntakePanel';
 import { RefreshIcon } from './Icons';
 
 function NapCatTarget({ saved, id }: { saved: SavedOneBot; id: string }) {
@@ -75,6 +76,9 @@ function TransportStatus({ saved, id, generation, httpReceived, clean, onConfirm
   const [revision, refresh] = useState(0);
   const [error, fail] = useState('');
   const [pending, setPending] = useState(true);
+  const refreshIntake = useContext(RefreshGroupIntake);
+  const lastConnection = useRef('');
+  const manual = useRef(false);
   useEffect(() => {
     const controller = new AbortController();
     setPending(true);
@@ -85,11 +89,17 @@ function TransportStatus({ saved, id, generation, httpReceived, clean, onConfirm
         setState(undefined); fail('无法核对当前配置，请返回连接列表刷新。'); return;
       }
       setState(result); fail('');
+      const connection = JSON.stringify([id, generation, result.phase, result.identity, result.account_id, result.worker]);
+      if (manual.current || lastConnection.current !== connection) {
+        manual.current = false;
+        lastConnection.current = connection;
+        refreshIntake?.();
+      }
     }).catch(() => {
       if (!controller.signal.aborted) { setState(undefined); fail('暂时无法读取连接状态。'); }
     }).finally(() => { if (!controller.signal.aborted) setPending(false); });
     return () => controller.abort();
-  }, [id, generation, revision, saved.mode, saved.listener]);
+  }, [id, generation, revision, saved.mode, saved.listener, refreshIntake]);
   useEffect(() => {
     if (pending || !state || state.phase === 'disabled' || state.phase === 'blocked') return;
     const timer = window.setTimeout(() => refresh(n => n + 1), state.phase === 'ready' ? 15000 : 5000);
@@ -103,7 +113,7 @@ function TransportStatus({ saved, id, generation, httpReceived, clean, onConfirm
   return <section className="ob-status">
     <div className="ob-heading">
       <strong role="status">{error || (state ? statusTitle(state, saved, httpReceived) : '正在读取连接状态…')}</strong>
-      <button type="button" className="ch-text" disabled={pending} onClick={() => refresh(n => n + 1)}>
+      <button type="button" className="ch-text" disabled={pending} onClick={() => { manual.current = true; refresh(n => n + 1); }}>
         <RefreshIcon/> 检查连接
       </button>
     </div>

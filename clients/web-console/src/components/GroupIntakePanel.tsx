@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { createContext, useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api';
 import { explainError } from '../errors';
 import { navigate } from '../route';
@@ -53,6 +53,9 @@ const consequence: Record<Action, string> = {
 function clock(iso?: string | null) {
   return iso ? new Date(iso).toLocaleString('zh-CN', { month:'numeric',day:'numeric', hour:'2-digit',minute:'2-digit', second:'2-digit' }) : '暂无记录';
 }
+
+// 连接面板只能请求同一账号重新读群权限，不能从连接状态推断权限。
+export const RefreshGroupIntake = createContext<(() => void) | null>(null);
 
 /** 每次只允许最新一次读取提交。写入超时也先回读相应账号，不自动重试写入。 */
 export function useIntake(instance: string, enabled = true) {

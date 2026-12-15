@@ -7,7 +7,7 @@ import { explainError } from '../errors';
 import { navigate, useLocationHref } from '../route';
 import type { ConnectorInstance, ConnectorsResponse, ConnectorView } from '../types';
 import { connectorViewOf, CreateInstanceForm, DEFAULT_INSTANCE_ID, instanceFormKey } from './ConnectorInstances';
-import { GroupIntakePanel, GroupNotice, groupStage, participationLabel, useIntake, useProgressRefresh } from './GroupIntakePanel';
+import { GroupIntakePanel, GroupNotice, groupStage, participationLabel, RefreshGroupIntake, useIntake, useProgressRefresh } from './GroupIntakePanel';
 import { ArrowLeftIcon, ChatIcon, ChevronIcon, DesktopIcon, LiveIcon, PlusIcon, RefreshIcon, SlidersIcon } from './Icons';
 import { LiveRoomsPanel, type useLiveRooms } from './LiveRooms';
 import { messagesPath } from './system/common';
@@ -88,16 +88,19 @@ function AccountActions({ account, saved, saving, generation }: {
   </details>;
 }
 
-function IntakeLink({id, open}: {id:string; open:()=>void}) {
+function WithGroupIntake({id, open, children}: {id:string; open:()=>void; children:ReactNode}) {
   const {state, error, refresh} = useIntake(id);
   useProgressRefresh(state?.intake?.state, refresh);
-  if (error) return <button className="ch-text" onClick={() => void refresh()}>无法核对群消息，重新检查</button>;
-  if (!state || (!state.epoch && !state.enabled && !state.participation)) return null;
-  const stage = state.intake?.state;
-  const status = stage === 'paused' ? '已暂停' : stage === 'locked' ? '部署方已停用'
-    : stage ? groupStage[stage] : state.mode === 'paused_bound' ? '已暂停' : !state.epoch ? '核对接收账号' : '查看状态';
-  return <button className="ch-link" onClick={open}><span>群消息接收</span>
-    <small>{participationLabel(state) || status}</small><ChevronIcon size={15}/></button>;
+  function link() {
+    if (error) return <button className="ch-text" onClick={() => void refresh()}>无法核对群消息，重新检查</button>;
+    if (!state || (!state.epoch && !state.enabled && !state.participation)) return null;
+    const stage = state.intake?.state;
+    const status = stage === 'paused' ? '已暂停' : stage === 'locked' ? '部署方已停用'
+      : stage ? groupStage[stage] : state.mode === 'paused_bound' ? '已暂停' : !state.epoch ? '核对接收账号' : '查看状态';
+    return <button className="ch-link" onClick={open}><span>群消息接收</span>
+      <small>{participationLabel(state) || status}</small><ChevronIcon size={15}/></button>;
+  }
+  return <RefreshGroupIntake.Provider value={refresh}>{link()}{children}</RefreshGroupIntake.Provider>;
 }
 
 export function ChannelWorkspace({ body, rooms, area, embedded, onBack, onView, views, renderFields,
@@ -276,8 +279,11 @@ export function ChannelWorkspace({ body, rooms, area, embedded, onBack, onView, 
       : screen.task === 'intake' ? <GroupIntakePanel key={screen.key} instance={selected.instance_id} back={back}/> :
         <div className="ch-panel" key={screen.key}>
           <header className="ch-option-title"><h3>{platform(selected.scope)}</h3><small>{selected.instance_id}</small></header>
-          {selected.enabled && selected.scope === 'onebot' && <IntakeLink id={selected.instance_id} open={() => move({task:'intake',key:screen.key})}/>}
-          {fields(selected)}
+          {selected.enabled && selected.scope === 'onebot'
+            ? <WithGroupIntake id={selected.instance_id} open={() => move({task:'intake',key:screen.key})}>
+                {fields(selected)}
+              </WithGroupIntake>
+            : fields(selected)}
           {selected.scope === 'onebot' && <button className="ch-link ch-part"
             onClick={() => navigate(messagesPath + '&onebot=' + encodeURIComponent(selected.instance_id))}>排查这条连接的消息 <ChevronIcon size={15}/></button>}
           {!selected.implicit && body.can_edit && <AccountActions account={selected}
