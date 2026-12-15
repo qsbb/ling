@@ -2,7 +2,7 @@
 
 from typing import Self
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Request, Response
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool, model_validator
 from sqlalchemy import select
 
@@ -12,12 +12,59 @@ from ling.api.guards import OwnerAuth, OwnerWrite
 from ling.contracts.v1 import ErrorCode
 from ling.domains.activity.service import InvalidTransition
 from ling.domains.desktop import service as desktop
+from ling.domains.understanding import solitude as thoughts
 from ling.infra.models import ActivityCompletionNotice as Notice
 from ling.infra.models import utcnow
 from ling.kernel import activity_continuity as continuity
 from ling.kernel import activity_device_review as device_review
+from ling.kernel import solitude, solitude_sources
+from ling.settings.window_policy import lock_dialogue_config
 
 router = APIRouter(tags=["activity"])
+
+
+class PrivateThought(BaseModel):
+    activity_id: str
+    kind: str
+    text: str
+
+
+class ClearThought(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_activity_id: str = Field(min_length=1, max_length=64)
+
+
+@router.get("/life/reflection")
+async def latest_thought(
+    auth: OwnerAuth, session: DbSession, settings: SettingsDep, response: Response,
+) -> PrivateThought | None:
+    response.headers["Cache-Control"] = "no-store"
+    cfg = await solitude.config(session, settings)
+    note = await thoughts.current(
+        session, settings, cfg, utcnow(), prune=False,
+        validate=lambda refs: solitude_sources.available(session, settings, refs),
+    )
+    if not note:
+        return None
+    return PrivateThought(activity_id=note.activity_id, kind=note.kind, text=note.text)
+
+
+@router.post("/life/reflection/clear", status_code=204)
+async def clear_thoughts(
+    body: ClearThought, auth: OwnerWrite, session: DbSession, settings: SettingsDep,
+) -> None:
+    # Serialize with the worker's final check and resolve the active persona only
+    # after taking the lock. A stale tab cannot delete a later revision.
+    await lock_dialogue_config(session)
+    cfg = await solitude.config(session, settings)
+    note = await thoughts.current(
+        session, settings, cfg, utcnow(), prune=False,
+        validate=lambda refs: solitude_sources.available(session, settings, refs, lock=True),
+    )
+    if not note or note.activity_id != body.expected_activity_id or not await thoughts.clear(
+        session, actor=settings.actor_id, persona_id=cfg.persona_id, expected_activity_id=note.activity_id,
+    ):
+        raise LingError(ErrorCode.conflict, "想法已更新或不再可见，请刷新后再确认。", status_code=409)
 
 
 class Amendment(BaseModel):

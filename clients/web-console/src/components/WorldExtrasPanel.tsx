@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { api } from '../api';
+import { api, ApiError, request } from '../api';
 import { explainError, type ExplainedError } from '../errors';
 import {
   canStartGeneration,
@@ -424,6 +424,75 @@ function WorldCreativeSection({
   );
 }
 
+type PrivateThought = { activity_id: string; kind: 'reflection' | 'question'; text: string };
+
+function ReflectionDisclosure() {
+  const [opened, setOpened] = useState(false);
+  const clearing = React.useRef(false);
+  const [thought, setThought] = useState<PrivateThought | null>(null);
+  const [status, setStatus] = useState('读取中…');
+  const [busy, setBusy] = useState(true);
+  const [revision, setRevision] = useState(0);
+
+  useEffect(() => {
+    setThought(null);
+    if (!opened || clearing.current) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    setBusy(true);
+    setStatus('读取中…');
+    void request<PrivateThought | null>('/v1/life/reflection', { signal, cache: 'no-store' })
+      .then((current) => {
+        if (signal.aborted) return;
+        setThought(current);
+        setStatus(current ? '' : '暂时没有可查看的想法。');
+      })
+      .catch(() => { if (!signal.aborted) setStatus('暂时无法读取，请刷新后再试。'); })
+      .finally(() => { if (!signal.aborted) setBusy(false); });
+    return () => controller.abort();
+  }, [opened, revision]);
+
+  async function clear() {
+    if (!thought || busy || !window.confirm('清除当前人设的全部独处想法和疑问？原有作品和活动记录会保留。')) return;
+    clearing.current = true;
+    setBusy(true);
+    setThought(null);
+    setStatus('正在清除…');
+    try {
+      await request('/v1/life/reflection/clear', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ expected_activity_id: thought.activity_id }),
+      });
+      setStatus('已清除独处想法和疑问。');
+    } catch (cause) {
+      setStatus(cause instanceof ApiError && cause.status === 409
+        ? '内容已变化，请刷新后重新确认。'
+        : '暂时无法确认清除结果，请刷新查看。');
+    } finally {
+      clearing.current = false;
+      setBusy(false);
+    }
+  }
+
+  return (
+    <details className="panel mem-section private-practice" onToggle={(e) => setOpened(e.currentTarget.open)}>
+      <summary><h2>独处时的想法</h2></summary>
+      {thought && <>
+        <p className="panel__note">{thought.kind === 'question' ? '最近留下的疑问' : '最近留下的体会'}</p>
+        <p className="private-practice__artifact">{thought.text}</p>
+      </>}
+      {status && <p className="panel__note" role="status">{status}</p>}
+      <div className="private-practice__actions">
+        <button type="button" className="btn mem-action" disabled={busy}
+          onClick={() => setRevision((value) => value + 1)}>刷新想法</button>
+        {thought && <button type="button" className="btn mem-action" disabled={busy} onClick={clear}>
+          清除独处想法
+        </button>}
+      </div>
+    </details>
+  );
+}
+
 export function WorldExtrasPanel({ practiceOwner = false }: { practiceOwner?: boolean } = {}): React.ReactElement {
   const [reality, setReality] = useState<WorldRealityResponse | null>(null);
   const [diaries, setDiaries] = useState<DiaryEntryRecord[]>([]);
@@ -697,6 +766,7 @@ export function WorldExtrasPanel({ practiceOwner = false }: { practiceOwner?: bo
         onShare={(draft) => void handleShareDraft(draft)}
       />
 
+      {practiceOwner && <ReflectionDisclosure />}
       {practiceOwner ? <PrivatePracticeDisclosure /> : null}
       <LivingSoulOpsPanel />
     </div>
