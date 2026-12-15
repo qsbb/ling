@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import httpx
 
+from ling.models.http_evidence import observe_http
 from ling.ports.embedding import EmbeddingError
 
 # 一次请求最多嵌多少条：太少浪费往返，太多单次失败面变大
@@ -51,10 +52,13 @@ class CloudflareEmbedding:
             for start in range(0, len(texts), MAX_BATCH):
                 batch = texts[start : start + MAX_BATCH]
                 try:
-                    response = await client.post(
-                        f"{self._base.rstrip('/')}/embeddings",
-                        headers={"Authorization": f"Bearer {self._key}"},
-                        json={"model": self.model_id, "input": batch},
+                    response = await observe_http(
+                        client.post(
+                            f"{self._base.rstrip('/')}/embeddings",
+                            headers={"Authorization": f"Bearer {self._key}"},
+                            json={"model": self.model_id, "input": batch},
+                        ), "memory", "embed",
+                        timeout=self._timeout, provider_id="cloudflare", model_id=self.model_id,
                     )
                 except httpx.HTTPError as exc:
                     raise EmbeddingError(
@@ -62,7 +66,7 @@ class CloudflareEmbedding:
                     ) from exc
                 if response.status_code != 200:
                     raise EmbeddingError(
-                        f"向量化失败 {response.status_code}: {response.text[:160]}"
+                        f"向量化失败 {response.status_code}"
                     )
                 try:
                     body = response.json()

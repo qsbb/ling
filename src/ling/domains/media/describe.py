@@ -21,7 +21,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING
@@ -47,6 +48,7 @@ from ling.domains.media.video import (
     extract_frames,
     guess_video_suffix,
 )
+from ling.ops.diagnostics import new_ref, record, scope
 from ling.ports.config import allows_model_fallback
 from ling.ports.model import ChatMessageIn, ImagePart, ModelError, ModelErrorKind, VideoPart
 
@@ -171,6 +173,29 @@ class VideoRead:
     cached: bool = False
 
 
+@contextmanager
+def _reading() -> Iterator[None]:
+    with scope(call_id=new_ref(), owner_only=True):
+        try:
+            yield
+        except MediaEvidenceError:
+            record("media", "describe", "denied", stage="authorization", code="access_denied")
+            raise
+        except MediaDescribeError as exc:
+            if exc.source == SOURCE_BUSINESS:
+                record("media", "describe", "denied", stage="authorization", code="access_denied")
+            elif exc.source == SOURCE_MODEL:
+                record("media", "describe", "failed",
+                       stage="configuration" if exc.is_config_failure else "vision",
+                       code=str(exc.model_kind or "provider_error"), retryable=exc.retriable)
+            raise
+        except MediaReadError:
+            record("media", "describe", "failed", stage="decode", code="video_unreadable")
+            raise
+        else:
+            record("media", "describe", "succeeded", stage="result")
+
+
 class MediaReadError(Exception):
     """视频太大/取不到内容这类"读不了"的错误（不是模型故障）。"""
 
@@ -226,7 +251,30 @@ class MediaDescriber:
 
         return recheck
 
+    async def _download(self, evidence: EvidenceView, *, video: bool = False) -> tuple[bytes, str]:
+        kind = "视频" if video else "媒体"
+        try:
+            data, mime = await self._fetch(evidence.media_ref)
+        except MediaRefError as exc:
+            record("media", "download", "failed", stage="reference",
+                   code="media_ref_unavailable", retryable=False)
+            raise MediaRefPermanentError(f"媒体引用不可用: {exc}") from exc
+        except Exception as exc:
+            record("media", "download", "failed", stage="fetch",
+                   code="download_timeout" if isinstance(exc, TimeoutError) else "download_error",
+                   retryable=True)
+            raise MediaDescribeError(f"{kind}下载失败: {type(exc).__name__}", source=SOURCE_OTHER) from exc
+        if not data:
+            record("media", "download", "failed", stage="reference", code="empty_media", retryable=False)
+            raise MediaRefPermanentError(f"{kind}内容为空")
+        record("media", "download", "succeeded", stage="fetch")
+        return data, mime
+
     async def describe_one(self, evidence: EvidenceView) -> str:
+        with _reading():
+            return await self._describe_one(evidence)
+
+    async def _describe_one(self, evidence: EvidenceView) -> str:
         """描述一条证据并写回。返回描述文本。
 
         失败一律抛 ``MediaDescribeError`` 且**不写库**——留空让它下次重试。
@@ -250,24 +298,7 @@ class MediaDescriber:
         if evidence.description is not None:
             return evidence.description
 
-        try:
-            data, mime = await self._fetch(evidence.media_ref)
-        except MediaRefError as exc:
-            # **引用本身永久错误**：越界、超限、形式不支持。重试同一个引用
-            # 只会得到同一个结果，而 `media.describe` 每轮都会把
-            # `description IS NULL` 的行重新捞出来——标成可重试就是每 60 秒
-            # 重试一次、永远重试不完，日志里一条"下载失败"重复到把真问题淹掉。
-            # 原实现把它和网络故障一起包成 ``retriable=True``，正是这个 bug。
-            raise MediaRefPermanentError(f"媒体引用不可用: {exc}") from exc
-        except Exception as exc:  # noqa: BLE001 - 下载失败种类很多，统一转成可重试
-            raise MediaDescribeError(
-                f"媒体下载失败: {type(exc).__name__}", source=SOURCE_OTHER
-            ) from exc
-
-        if not data:
-            # 内容为空也是**引用本身**的问题：这个引用指向的是一份空数据，
-            # 重试它不会变出内容来。
-            raise MediaRefPermanentError("媒体内容为空")
+        data, mime = await self._download(evidence)
 
         # 职责**不按 kind 自动切换**：视频要由调用方显式指定 VIDEO_PROFILE
         # （见该常量的注释——"她想看才看"，逐条自动描述会白烧 token）。
@@ -279,6 +310,7 @@ class MediaDescriber:
         if not text.strip():
             # 空回复等于没看到。留空，不写占位符，下一轮再试。
             # 这是**模型**的临时状态（限流、截断、空 delta），不是引用坏了。
+            record("media", "describe", "failed", stage="vision", code="empty", retryable=True)
             raise MediaDescribeError("模型没有返回任何描述", source=SOURCE_OTHER)
 
         try:
@@ -298,6 +330,10 @@ class MediaDescriber:
         return view.description or ""
 
     async def describe_video(self, evidence: EvidenceView, *, mode: str = "frames") -> VideoRead:
+        with _reading():
+            return await self._describe_video(evidence, mode=mode)
+
+    async def _describe_video(self, evidence: EvidenceView, *, mode: str) -> VideoRead:
         """**按需**读一段视频（她在回复里写了 ``<<看视频 mX>>``）。
 
         与 ``describe_one`` 的区别：视频默认不进自动队列（见 ``describe_pending``），
@@ -317,16 +353,7 @@ class MediaDescriber:
                 text=evidence.description, mode="cached", cached=True
             )
 
-        try:
-            data, mime = await self._fetch(evidence.media_ref)
-        except MediaRefError as exc:
-            raise MediaRefPermanentError(f"媒体引用不可用: {exc}") from exc
-        except Exception as exc:  # noqa: BLE001 - 下载失败种类很多
-            raise MediaDescribeError(
-                f"视频下载失败: {type(exc).__name__}", source=SOURCE_OTHER
-            ) from exc
-        if not data:
-            raise MediaRefPermanentError("视频内容为空")
+        data, mime = await self._download(evidence, video=True)
         if len(data) > MAX_VIDEO_BYTES:
             raise MediaReadError(f"视频太大（{len(data) // (1024 * 1024)}MB）")
 
@@ -359,6 +386,8 @@ class MediaDescriber:
                 # 供应商明确说不支持原生视频：退回抽帧，并记下原因。
                 fallback_reason = f"供应商不支持原生视频输入（{exc}）"
         if mode != "native" or fallback_reason is not None:
+            if fallback_reason:
+                record("media", "describe", "degraded", stage="frames", code="video_fallback", fallback=True)
             sample = await extract_frames(data, suffix=guess_video_suffix(mime))
             prompt = VIDEO_DESCRIBE_PROMPT
             if sample.long_video:
@@ -386,6 +415,7 @@ class MediaDescriber:
             )
 
         if not read.text.strip():
+            record("media", "describe", "failed", stage="vision", code="empty", retryable=True)
             raise MediaDescribeError("模型没有返回任何描述", source=SOURCE_OTHER)
         try:
             view = await self._service.describe(
@@ -450,10 +480,9 @@ class MediaDescriber:
                     outcome.aborted = True
                     outcome.abort_reason = str(exc)
                     logger.warning(
-                        "媒体描述整轮中止 window=%s（模型/配置错误 %s，修好后会重试）: %s",
+                        "媒体描述整轮中止 window=%s（模型/配置错误 %s，修好后会重试）",
                         window_id,
                         exc.model_kind,
-                        exc,
                     )
                     break
 

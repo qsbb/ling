@@ -50,6 +50,7 @@ from __future__ import annotations
 
 import httpx
 
+from ling.models.http_evidence import observe_http
 from ling.models.tts_common import (
     SynthesizedAudio,
     TtsError,
@@ -243,7 +244,10 @@ class MiniMaxTts:
             client = httpx.AsyncClient(timeout=self._timeout)
         try:
             try:
-                response = await client.post(url, headers=self._headers(), json=payload)
+                response = await observe_http(
+                    client.post(url, headers=self._headers(), json=payload), "speech", "tts",
+                    timeout=self._timeout, provider_id=self.provider_id, model_id=self.model,
+                )
             except httpx.TimeoutException as exc:
                 raise TtsError(
                     TtsErrorKind.timeout,

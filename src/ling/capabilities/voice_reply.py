@@ -33,6 +33,7 @@ from ling.domains.speech.providers import build_tts_provider
 from ling.infra.models import IdempotencyKey, Message, SpeechSynthesisJob
 from ling.infra.security import load_signing_root_key, new_id
 from ling.logging_setup import emit_event
+from ling.ops.diagnostics import record, scope
 from ling.ports.channel import ChannelConnector
 from ling.ports.config import EffectiveConfig, VoiceWillingness, voice_requirement_issue
 from ling.ports.model import normalize_provider_kind
@@ -65,6 +66,8 @@ async def recover_synthesis_jobs(session: AsyncSession, *, cutoff: datetime) -> 
         ).all()
     )
     for job in jobs:
+        record("speech", "tts", "unknown", stage="recovery", code="interrupted",
+               call_id=job.id, owner_only=True, retryable=False)
         job.state = "uncertain"
         message = await session.get(Message, job.message_id)
         if message is None:
@@ -299,6 +302,8 @@ class VoiceReplyService:
             and int(used or 0) + len(script) > prepared.daily_characters
         ):
             message.speech_state = "failed"
+            record("speech", "tts", "denied", stage="quota", code="quota_exhausted",
+                   provider_id=prepared.provider_id, turn_id=message.turn_id, owner_only=True, called=False)
             return False
         job = SpeechSynthesisJob(
             id=new_id("tts"),
@@ -315,25 +320,30 @@ class VoiceReplyService:
         self.session.add(job)
         await self.session.commit()
         try:
-            outcome = await SpeechOrchestrator(
-                self.session,
-                tts=prepared.provider,
-                media=self.media,
-            ).synthesize(
-                SynthesisRequest(
-                    turn_id=message.turn_id or message.id,
-                    message_id=message.id,
-                    text=script,
-                    window_id=message.window_id,
-                    actor_id=self.settings.actor_id,
-                    subject_id=subject_id,
-                    intent=prepared.intent,
-                    voice=prepared.voice,
-                    model_id=prepared.model_id,
+            with scope(call_id=job.id, provider_id=job.provider_id, model_id=job.model_id,
+                       turn_id=message.turn_id, owner_only=True):
+                record("speech", "tts", "started", stage="synthesis")
+                outcome = await SpeechOrchestrator(
+                    self.session,
+                    tts=prepared.provider,
+                    media=self.media,
+                ).synthesize(
+                    SynthesisRequest(
+                        turn_id=message.turn_id or message.id,
+                        message_id=message.id,
+                        text=script,
+                        window_id=message.window_id,
+                        actor_id=self.settings.actor_id,
+                        subject_id=subject_id,
+                        intent=prepared.intent,
+                        voice=prepared.voice,
+                        model_id=prepared.model_id,
+                    )
                 )
-            )
         except asyncio.CancelledError:
             # Cancellation cannot establish whether the provider billed the request.
+            record("speech", "tts", "unknown", stage="synthesis", code="cancelled",
+                   call_id=job.id, owner_only=True, retryable=False)
             job.state = "uncertain"
             message.speech_state = "cancelled"
             await self.session.commit()
@@ -373,6 +383,8 @@ class VoiceReplyService:
         message.audio_asset_id = artifact.asset_id or artifact.digest
         message.speech_state = "ready"
         job.state = "ready"
+        record("speech", "tts", "succeeded", stage="audio_ready", call_id=job.id,
+               provider_id=job.provider_id, model_id=job.model_id, turn_id=message.turn_id, owner_only=True)
         # Provider usage often reports audio seconds, not its billable input unit.
         job.usage_source = "unknown"
         await self.session.flush()

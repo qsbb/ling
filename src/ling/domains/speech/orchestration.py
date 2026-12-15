@@ -100,6 +100,7 @@ from ling.domains.speech.natural_voice import (
 )
 from ling.infra.models import IdempotencyKey, utcnow
 from ling.infra.security import new_id
+from ling.ops.diagnostics import record
 from ling.ports.speech import (
     ExpressionIntent,
     FishAudioVoice,
@@ -843,12 +844,12 @@ class SpeechOrchestrator:
             detail=str(exc.kind),
         )
         await self._session.flush()
+        record("speech", "tts", "unknown" if billed_uncertain else "failed",
+               stage="synthesis", code=exc.kind.value, owner_only=True, retryable=False)
         if billed_uncertain:
-            logger.warning(
-                "语音合成结果不确定（kind=%s），标记为不再重试：%s", exc.kind, exc.message
-            )
+            logger.warning("语音合成结果不确定（kind=%s），标记为不再重试", exc.kind)
         else:
-            logger.info("语音合成失败（kind=%s）：%s", exc.kind, exc.message)
+            logger.info("语音合成失败（kind=%s）", exc.kind)
         return SynthesisOutcome(
             artifact=None,
             intent=intent,

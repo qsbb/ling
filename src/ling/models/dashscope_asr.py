@@ -17,6 +17,7 @@ from ling.models.asr_common import (
     response_body,
     result_text,
 )
+from ling.models.http_evidence import observe_http
 from ling.ports.speech import (
     AsrCapabilities,
     AsrRequest,
@@ -90,14 +91,17 @@ class DashScopeAsr:
         client = self._http or httpx.AsyncClient(timeout=self._timeout)
         try:
             try:
-                response = await client.post(
-                    self._endpoint,
-                    headers={
-                        "Authorization": f"Bearer {self._key}",
-                        "X-DashScope-SSE": "disable",
-                    },
-                    json=payload,
-                    timeout=self._timeout,
+                response = await observe_http(
+                    client.post(
+                        self._endpoint,
+                        headers={
+                            "Authorization": f"Bearer {self._key}",
+                            "X-DashScope-SSE": "disable",
+                        },
+                        json=payload,
+                        timeout=self._timeout,
+                    ), "speech", "asr",
+                    timeout=self._timeout, provider_id=self.provider_id, model_id=request.model_id,
                 )
             except httpx.TimeoutException as exc:
                 raise SpeechError(SpeechErrorKind.timeout, "语音识别请求超时") from exc

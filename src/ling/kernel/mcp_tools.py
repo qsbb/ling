@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import re
+import time
 from datetime import timedelta
 from typing import Any
 
@@ -28,6 +29,8 @@ from ling.infra.models import Message, Operation, Turn, User, Window, utcnow
 from ling.infra.security import SecretBox
 from ling.kernel.tool_scope import external_allowed
 from ling.kernel.tool_view import EMERGENCY_STOP_FILENAME, EmergencyStopRegistry
+from ling.models.http_evidence import transport_code
+from ling.ops.diagnostics import record
 
 KIND = "mcp.call"
 WAIT = "awaiting_confirmation"
@@ -207,10 +210,14 @@ async def _propose(settings: Settings, p: dict, subject: str, args: dict, text: 
             db.add(Operation(id=op_id, kind=KIND, actor_id=settings.actor_id, subject_id=subject,
                              state="dispatching" if decision.allowed else WAIT, payload=payload))
     except IntegrityError:
+        record("tool", "mcp", "skipped", owner_only=True, operation_id=op_id,
+               stage="claim", code="duplicate", executed=False)
         return _reply("rejected", "本轮已有此工具的请求，未重复提交")
     except Exception:  # Never put a third party exception, URL or header into model context.
         return _reply("denied")
     if not decision.allowed:
+        record("tool", "mcp", "waiting", owner_only=True, operation_id=op_id,
+               stage="confirmation", code="awaiting_confirmation", executed=False)
         return _reply(WAIT, "尚未执行，可在「工具与插件」核对并确认。")
     return await _dispatch(settings, op_id, p, subject, args, confirmed=False)
 
@@ -219,12 +226,18 @@ async def _dispatch(settings, op_id, p, subject, args, *, confirmed: bool) -> st
     state = "failed"
     text = ""
     sent = False
+    stage = "recheck"
+    code = ""
+    started = time.monotonic()
+    record("tool", "mcp", "started", owner_only=True, operation_id=op_id, stage=stage)
     try:
         async with asyncio.timeout(14):
             async with session_scope() as db:
                 server, grant, headers = await _check(db, settings, p, subject, review=confirmed)
             client = McpHttpClient()
+            stage = "handshake"
             listing, session_id = await client.open_session(server.endpoint, headers=headers, timeout=5)
+            stage = "validate"
             actual = [t for t in listing.tools if t.name == grant.name]
             if len(actual) != 1:
                 raise Unavailable()
@@ -233,6 +246,7 @@ async def _dispatch(settings, op_id, p, subject, args, *, confirmed: bool) -> st
                 raise Unavailable()
             if not Draft202012Validator(schema).is_valid(args):
                 raise Unavailable()
+            stage = "recheck"
             async with session_scope() as db:
                 _, current, live_headers = await _check(db, settings, p, subject, review=confirmed)
                 # Also covers old grants without a saved schema and confirmations after a delay.
@@ -247,18 +261,29 @@ async def _dispatch(settings, op_id, p, subject, args, *, confirmed: bool) -> st
                     raise Unavailable()
             if session_id:
                 headers["Mcp-Session-Id"] = session_id
+            stage = "dispatch"
+            record("tool", "mcp", "started", stage=stage, owner_only=True,
+                   operation_id=op_id, timeout_ms=8000)
             sent = True
             result = await client.call_tool(server.endpoint, grant.name, args, headers=headers, timeout=8)
+            stage = "receipt"
             state = "failed" if result.is_error else "succeeded"
+            code = "tool_error" if result.is_error else ""
             if not result.is_error:
                 text = result.text[:1600]
     except Unavailable:
         state = "denied"
+        code = "recheck"
     except (Exception, asyncio.CancelledError) as exc:
         state = "unknown" if sent else "failed"
+        code = transport_code(exc.__cause__ or exc)
         if isinstance(exc, asyncio.CancelledError):
+            code = "cancelled"
             raise
     finally:
+        record("tool", "mcp", state, owner_only=True, operation_id=op_id, stage=stage, code=code,
+               duration_ms=int((time.monotonic() - started) * 1000),
+               executed=True if stage == "receipt" else None if sent else False)
         async with session_scope() as db:
             op = await db.get(Operation, op_id, with_for_update=True)
             if op and op.state == "dispatching":
@@ -297,6 +322,8 @@ async def review(settings: Settings, op_id: str, subject: str, *, decision: str 
         if decision == "cancel":
             op.state = "cancelled"
             op.payload = {k: v for k, v in p.items() if k != "sealed"}
+            record("tool", "mcp", "cancelled", owner_only=True, operation_id=op_id,
+                   stage="confirmation", executed=False)
             return {"status": "cancelled"}
         server, grant, _ = await _check(db, settings, p, subject, review=True)
         args = json.loads(SecretBox(settings).decrypt(p["sealed"]))
@@ -306,5 +333,6 @@ async def review(settings: Settings, op_id: str, subject: str, *, decision: str 
             raise Unavailable()
         op.state = "dispatching"
         op.payload = {k: v for k, v in p.items() if k != "sealed"}
+    record("tool", "mcp", "succeeded", owner_only=True, operation_id=op_id, stage="confirmation")
     receipt = await _dispatch(settings, op_id, p, subject, args, confirmed=True)
     return {"status": json.loads(receipt)["status"]}

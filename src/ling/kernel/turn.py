@@ -155,6 +155,7 @@ from ling.kernel.visibility import is_group_visibility
 from ling.logging_setup import emit_event
 from ling.models.call_evidence import track_calls
 from ling.models.router import ModelRouter, StreamOutcome
+from ling.ops.diagnostics import new_ref, record, scope
 from ling.ops.turn_telemetry import TURN_TELEMETRY_FILENAME, TurnTelemetryStore
 from ling.ports.channel import ChannelConnector, GroupHistoryAccess
 from ling.ports.config import EffectiveConfig
@@ -1022,37 +1023,38 @@ class TurnCoordinator:
     ) -> asyncio.Queue[TurnStreamEvent | None]:
         queue: asyncio.Queue[TurnStreamEvent | None] = asyncio.Queue()
         token = StopToken()
-        task = asyncio.create_task(
-            self._execute(
-                window_id=window_id,
-                subject_id=subject_id,
-                turn_id=turn_id,
-                user_text=user_text,
-                config=config,
-                persona_id=persona_id,
-                profile=profile,
-                queue=queue,
-                token=token,
-                attempt=attempt,
-                source_account=source_account,
-                channel_capabilities=channel_capabilities,
-                recall_connector=recall_connector,
-                sender_name=sender_name,
-                sender_role=sender_role,
-                current_message_platform_id=current_message_platform_id,
-                reply_reference=reply_reference,
-                group_history=group_history,
-                user_sent_voice=user_sent_voice,
-                attention_note=attention_note,
-                shared_media_note=shared_media_note,
-                jargon_audience=jargon_audience,
-                focus_only=focus_only,
-                direct_inbound_debug=direct_inbound_debug,
-                choose_in_reply=choose_in_reply,
-                qq_browse=qq_browse, dialogue_media=dialogue_media,
-            ),
-            name=f"turn:{turn_id}",
-        )
+        with scope(turn_id=turn_id, attempt=attempt):
+            task = asyncio.create_task(
+                self._execute(
+                    window_id=window_id,
+                    subject_id=subject_id,
+                    turn_id=turn_id,
+                    user_text=user_text,
+                    config=config,
+                    persona_id=persona_id,
+                    profile=profile,
+                    queue=queue,
+                    token=token,
+                    attempt=attempt,
+                    source_account=source_account,
+                    channel_capabilities=channel_capabilities,
+                    recall_connector=recall_connector,
+                    sender_name=sender_name,
+                    sender_role=sender_role,
+                    current_message_platform_id=current_message_platform_id,
+                    reply_reference=reply_reference,
+                    group_history=group_history,
+                    user_sent_voice=user_sent_voice,
+                    attention_note=attention_note,
+                    shared_media_note=shared_media_note,
+                    jargon_audience=jargon_audience,
+                    focus_only=focus_only,
+                    direct_inbound_debug=direct_inbound_debug,
+                    choose_in_reply=choose_in_reply,
+                    qq_browse=qq_browse, dialogue_media=dialogue_media,
+                ),
+                name=f"turn:{turn_id}",
+            )
         # 跨实例停止：轮询持久化信号，发现就设置本地令牌。
         # **必须带上 attempt**：retry 复用同一个 turn_id，只把 attempt 加一。
         # 信号若只按 turn_id 绑定，就是"与轮次永久绑定"——用户「停止 → 重试」
@@ -4854,6 +4856,14 @@ class TurnCoordinator:
                 continue
             seen_ids.add(provider_call_id)
             accepted_calls.append(call)
+            diagnostic_id = new_ref()
+            # Only local, public tool names. Plugin and MCP names can contain private identifiers.
+            family = call.name if call.name in {
+                CLOCK_NOW_TOOL_ID, KNOWLEDGE_SEARCH_TOOL_ID, MEDIA_WATCH_VIDEO_TOOL_ID,
+                MEMORY_CURRENT_FACT_TOOL_ID, MEMORY_SOURCE_TOOL_ID, WEB_SEARCH_TOOL_ID,
+                MEMORY_EXPERIENCE_TOOL_ID, MEMORY_SHARED_ARRANGEMENT_TOOL_ID,
+                "qq_send_msg", "qq_delete_msg", "qqbot_c2c_reply", "qqbot_recall_own",
+            } else "mcp" if call.name.startswith("mcp_") else "other"
             internal_call_id = new_id("call")
 
             def _reject(
@@ -4864,7 +4874,14 @@ class TurnCoordinator:
                 _pid: str = provider_call_id,
                 _tool: str = call.name,
                 _internal: str = internal_call_id,
+                _diagnostic_id: str = diagnostic_id,
+                _family: str = family,
             ) -> None:
+                timed_out = outcome == "timeout"
+                record("tool", "invoke", "unknown" if timed_out else "denied",
+                       stage="dispatch" if timed_out else "validate",
+                       code="timeout" if timed_out else code, owner_only=True,
+                       call_id=_diagnostic_id, task=_family, executed=None if timed_out else False)
                 ledger.reject(provider_call_id=_pid, tool_id=_tool, code=code)
                 results.append(
                     _tool_result_message(
@@ -4954,17 +4971,30 @@ class TurnCoordinator:
                     )
                 else:
                     invocation = registry.call_untruncated(call.name, args, internal_call_id=internal_call_id)
-                result = await asyncio.wait_for(invocation, timeout=rounds.remaining())
+                started = time.monotonic()
+                with scope(call_id=diagnostic_id, owner_only=True):
+                    result = await asyncio.wait_for(invocation, timeout=rounds.remaining())
             except TimeoutError:
                 _reject("turn_budget", "工具执行超过本轮剩余时间", outcome="timeout")
                 continue
             if ledger.first_execution_step is None:
                 ledger.first_execution_step = step
+            state = _result_state(spec, result)
+            disposition = {
+                "succeeded": "succeeded", "failed": "failed", "denied": "denied",
+                "rejected": "denied", "blocked": "denied", "awaiting_confirmation": "waiting",
+                "unsupported": "skipped", "cancelled": "cancelled",
+            }.get(state, "unknown")
+            metadata = _tool_metadata(call.name, args, spec, result)
+            record("tool", "invoke", disposition, stage="dispatch", call_id=diagnostic_id,
+                   task=family, provider_id=metadata.get("source"),
+                   code="timeout" if state == "timeout" else metadata.get("search_state", ""),
+                   owner_only=True, duration_ms=int((time.monotonic() - started) * 1000))
             ledger.note(
                 provider_call_id=provider_call_id,
                 tool_id=call.name,
-                outcome=_result_state(spec, result),
-                metadata=_tool_metadata(call.name, args, spec, result),
+                outcome=state,
+                metadata=metadata,
             )
             results.append(
                 _tool_result_message(

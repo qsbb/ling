@@ -27,6 +27,7 @@ from ling.infra.asr_jobs import AsrCallReservation, AsrJob
 from ling.infra.db import session_scope
 from ling.infra.models import Message
 from ling.infra.security import load_signing_root_key
+from ling.ops.diagnostics import new_ref, record, scope
 from ling.ports.channel import ChannelError
 from ling.ports.speech import AsrRequest, SpeechCall, SpeechError
 from ling.settings.service import ConfigService, effective_from_payload
@@ -129,6 +130,8 @@ async def _claim(job_id: str | None = None) -> tuple[str, int] | None:
             AsrJob.state == "running", AsrJob.lease_until < now
         ).with_for_update())).all()
         for stale_job in stale:
+            record("speech", "asr", "unknown", stage="lease", code="lease_expired",
+                   operation_id=stale_job.id, attempt=stale_job.attempt, owner_only=True)
             stale_job.state = "unknown"
             stale_job.error_code = "unknown"
             stale_job.error_message = "识别连接中断，调用结果尚未核实，可手动重试"
@@ -146,6 +149,8 @@ async def _claim(job_id: str | None = None) -> tuple[str, int] | None:
         if row is None:
             return None
         if (now - row.queued_at.replace(tzinfo=UTC)).total_seconds() > 60:
+            record("speech", "asr", "failed", stage="queue", code="queue_timeout",
+                   operation_id=row.id, called=False, owner_only=True)
             row.state = "expired"
             row.error_code = "expired"
             row.error_message = "语音识别排队超时，请重试"
@@ -250,8 +255,10 @@ async def _process_audio(
         job.lease_until = datetime.now(UTC) + timedelta(seconds=120)
 
     # An interrupted request stays charged because the provider may have accepted it.
-    async with asyncio.timeout(90):
-        result = await binding.provider.transcribe(AsrRequest(binding.model_id, prepared.audio), call=call)
+    with scope(call_id=new_ref(), provider_id=binding.provider_id, model_id=binding.model_id):
+        record("speech", "asr", "started", stage="provider", timeout_ms=90000)
+        async with asyncio.timeout(90):
+            result = await binding.provider.transcribe(AsrRequest(binding.model_id, prepared.audio), call=call)
     recognized = result.text.strip()
     if len(recognized) > 8000:
         raise TranscriptionError("too_long", "识别文字过长，请缩短语音后再发送", 422)
@@ -269,6 +276,11 @@ async def process_job(app, job_id: str | None = None) -> bool:
     if claimed is None:
         return False
     job_id, attempt = claimed
+    with scope(operation_id=job_id, attempt=attempt, owner_only=True):
+        return await _run_claimed(app, job_id, attempt)
+
+
+async def _run_claimed(app, job_id: str, attempt: int) -> bool:
     leases: list[tuple[str, str]] = []
     try:
         initial = await _load_provider_config(app, job_id, attempt)
@@ -310,6 +322,9 @@ async def process_job(app, job_id: str | None = None) -> bool:
             }
             job.state = "succeeded" if (job.text or payload.get("text", "").strip()) else "no_speech"
             job.revision += 1
+            disposition = job.state
+        record("speech", "asr", "succeeded", stage="transcription",
+               code="no_speech" if disposition == "no_speech" else "")
         await submit_job(app, job_id, automatic=True)
     except (SpeechError, TranscriptionError, TimeoutError) as exc:
         kind = getattr(exc, "code", getattr(getattr(exc, "kind", None), "value", "timeout"))
@@ -333,14 +348,19 @@ async def process_job(app, job_id: str | None = None) -> bool:
                     if job.mode == "send" and job.payload.get("text", "").strip():
                         job.text = job.payload["text"].strip()
                         submit_text = True
+                record("speech", "asr", "unknown" if job.state == "unknown" else
+                       "cancelled" if job.state == "cancelled" else "failed",
+                       stage="transcription", code=kind)
         if submit_text:
+            record("speech", "asr", "degraded", stage="submission", code="text_fallback")
             await submit_job(app, job_id, automatic=True)
     except Exception:
-        logger.exception("语音识别任务失败 job=%s", job_id)
+        logger.error("语音识别任务失败 job=%s", job_id)
         async with session_scope() as session:
             job = await session.get(AsrJob, job_id)
             if job is not None and job.state == "running" and job.attempt == attempt:
                 job.state = "unknown" if job.charged_seconds else "failed"
+                record("speech", "asr", job.state, stage="transcription", code="internal")
                 job.error_code = "internal"
                 job.error_message = "语音处理失败，请重试或输入文字"
     finally:

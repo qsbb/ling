@@ -9,6 +9,7 @@ from __future__ import annotations
 import httpx
 
 from ling.models.asr_common import check_request, response_body, result_text
+from ling.models.http_evidence import observe_http
 from ling.ports.speech import (
     AsrCapabilities,
     AsrRequest,
@@ -52,18 +53,21 @@ class SiliconFlowAsr:
         client = self._http or httpx.AsyncClient(timeout=self._timeout)
         try:
             try:
-                response = await client.post(
-                    f"{self._base}/audio/transcriptions",
-                    headers={"Authorization": f"Bearer {self._key}"},
-                    data={"model": request.model_id},
-                    files={
-                        "file": (
-                            f"audio.{request.audio.spec.container}",
-                            request.audio.content,
-                            request.audio.spec.mime_type,
-                        )
-                    },
-                    timeout=self._timeout,
+                response = await observe_http(
+                    client.post(
+                        f"{self._base}/audio/transcriptions",
+                        headers={"Authorization": f"Bearer {self._key}"},
+                        data={"model": request.model_id},
+                        files={
+                            "file": (
+                                f"audio.{request.audio.spec.container}",
+                                request.audio.content,
+                                request.audio.spec.mime_type,
+                            )
+                        },
+                        timeout=self._timeout,
+                    ), "speech", "asr",
+                    timeout=self._timeout, provider_id=self.provider_id, model_id=request.model_id,
                 )
             except httpx.TimeoutException as exc:
                 raise SpeechError(SpeechErrorKind.timeout, "语音识别请求超时") from exc

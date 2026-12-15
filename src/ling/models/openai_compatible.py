@@ -35,6 +35,7 @@ from typing import Any
 
 import httpx
 
+from ling.models.http_evidence import observe_http, observe_stream
 from ling.models.tool_wire import (
     ToolEndpointRejected,
     check_tools_error,
@@ -180,7 +181,10 @@ class OpenAICompatibleProvider(ModelUsageTracker):
         try:
             async with (
                 httpx.AsyncClient(timeout=self._timeout) as client,
-                client.stream("POST", url, headers=self._headers(), json=payload) as response,
+                observe_stream(
+                    client.stream("POST", url, headers=self._headers(), json=payload),
+                    timeout=self._timeout, provider_id=self.provider_id, model_id=request.model_id,
+                ) as response,
             ):
                     wire_state(wire, "response" if response.status_code < 400 else "http_error", response.status_code)
                     if response.status_code in {401, 403}:
@@ -295,14 +299,17 @@ class OpenAICompatibleProvider(ModelUsageTracker):
         url = f"{self._base_url}/models"
         try:
             async with httpx.AsyncClient(timeout=15.0) as client:
-                response = await client.get(url, headers=self._headers())
+                response = await observe_http(
+                    client.get(url, headers=self._headers()), "model", "probe",
+                    timeout=15.0, provider_id=self.provider_id,
+                )
         except httpx.HTTPError as exc:
-            return ProbeResult(ok=False, detail=f"连接失败: {exc}")
+            return ProbeResult(ok=False, detail=f"连接失败: {type(exc).__name__}")
         if response.status_code == 401:
             return ProbeResult(ok=False, detail="鉴权失败：密钥无效或权限不足")
         if response.status_code >= 400:
             return ProbeResult(
-                ok=False, detail=f"端点返回 HTTP {response.status_code}: {response.text[:200]}"
+                ok=False, detail=f"端点返回 HTTP {response.status_code}"
             )
         models: list[str] = []
         try:

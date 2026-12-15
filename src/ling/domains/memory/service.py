@@ -111,6 +111,7 @@ from ling.infra.models import (
     utcnow,
 )
 from ling.infra.security import new_id
+from ling.ops.diagnostics import new_ref, record, scope
 from ling.ports.config import EffectiveConfig, MemoryPolicy
 
 logger = logging.getLogger("ling.domains.memory")
@@ -682,13 +683,16 @@ class MemoryService:
         include_merged_subjects: bool = True,
     ) -> RecallResult:
         """Retrieve visible evidence, optionally without updating the vector cache or log."""
-        with nullcontext() if record_log else self._session.no_autoflush:
-            return await recall_engine.recall(
+        with scope(call_id=new_ref(), owner_only=True), nullcontext() if record_log else self._session.no_autoflush:
+            result = await recall_engine.recall(
                 self, subject_id=subject_id, query=query, visibility_allow=visibility_allow,
                 limit=limit, now=now, trace_window_id=trace_window_id, source_filter=source_filter,
                 include_history=include_history, audience=audience, fact_slot=fact_slot,
                 record_log=record_log, include_merged_subjects=include_merged_subjects,
             )
+            record("memory", "recall", "succeeded", stage="retrieve" if record_log else "preview",
+                   code="" if result.hits else "no_hits", count=len(result.hits))
+            return result
 
     async def _current_facts(
         self,
@@ -1362,8 +1366,10 @@ class MemoryService:
                 return {}
             query_vec = (await self._embedder.embed([query]))[0]  # type: ignore[union-attr]
         except EmbeddingError:
+            record("memory", "embed", "degraded", stage="retrieve", code="vector_unavailable", owner_only=True)
             return {}
         except Exception:  # noqa: BLE001
+            record("memory", "embed", "degraded", stage="retrieve", code="vector_error", owner_only=True)
             return {}
         return {
             row.id: _cosine(query_vec, vectors[row.id])
@@ -1407,6 +1413,7 @@ class MemoryService:
         try:
             embedded = await self._embedder.embed([get_text(r) for r in missing])  # type: ignore[union-attr]
         except EmbeddingError:
+            record("memory", "embed", "degraded", stage="fill", code="vector_unavailable", owner_only=True)
             return
         await store_embeddings(self._session, model_id=model_id, rows=missing, vectors=embedded)
 
@@ -1444,10 +1451,13 @@ class MemoryService:
                 query, [h.text for h in head], top_n=len(head)
             )
         except EmbeddingError:
+            record("memory", "rerank", "degraded", stage="rank", code="rank_unavailable", owner_only=True)
             return hits
         except Exception:  # noqa: BLE001
+            record("memory", "rerank", "degraded", stage="rank", code="rank_error", owner_only=True)
             return hits
         if not pairs:
+            record("memory", "rerank", "degraded", stage="rank", code="no_scores", owner_only=True)
             return hits
 
         reordered: list = []

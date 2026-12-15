@@ -14,12 +14,14 @@ import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
-from typing import Literal
+from typing import Any, Literal
 
 from ling.models import call_evidence
+from ling.models.http_evidence import transport_code
 from ling.models.quota import TokenQuotaStore, estimate_tokens_for
 from ling.models.registry import ProviderRegistry, UnknownProviderError
 from ling.models.tool_wire import ToolEndpointRejected, ToolOptionRejected
+from ling.ops.diagnostics import current_operation, current_trace, new_ref, record, scope
 from ling.ports.config import EffectiveConfig, ProfileBinding, ProviderConfig
 from ling.ports.model import (
     ChatMessageIn,
@@ -307,7 +309,7 @@ class ModelRouter:
                 target.provider_id, tokens, estimated=estimated, profile=target.profile
             )
         except Exception as exc:  # noqa: BLE001 - 记账失败不影响回复
-            logger.warning("token 用量记账失败（%s）：%s", target.provider_id, exc)
+            logger.warning("token 用量记账失败（%s）：%s", target.provider_id, type(exc).__name__)
 
     # ---------------------------------------------------------- 调用
 
@@ -343,13 +345,25 @@ class ModelRouter:
             "restricted" if not allow_fallback else None
         )
         evidence = call_evidence.begin_call(config, profile, policy=policy)
-        binding, _reason = self._resolved_binding(config, profile)
+        call_id = evidence["call_id"] = new_ref()
+        common: dict[str, Any] = {
+            "call_id": call_id, "profile": profile, "revision": config.revision,
+            "operation_id": current_operation() or call_id, "trace_id": current_trace() or new_ref(),
+        }
+        try:
+            binding, _reason = self._resolved_binding(config, profile)
+        except ModelError as exc:
+            record("model", "candidate", "skipped", stage="resolve", code=exc.kind.value,
+                   called=False, **common)
+            raise
 
         candidates = [binding]
         if pinned_target is not None:
             fallback = self._binding_for(config,binding,fallback=True)
             matches = [b for b in (binding,fallback) if b and b.provider_id==pinned_target.provider_id and b.model_id==pinned_target.model_id]
             if not matches or pinned_target.config_revision!=config.revision or pinned_target.profile!=profile:
+                record("model", "candidate", "denied", stage="resolve", code="target_changed",
+                       called=False, **common)
                 raise ModelError(ModelErrorKind.unsupported,"模型回执不属于原调用目标")
             candidates=matches[:1]
         elif policy is None:
@@ -369,10 +383,16 @@ class ModelRouter:
                 fallback_used=index > 0 or bool(pinned_target and pinned_target.fallback_used),
             )
             step = call_evidence.candidate(evidence, target)
+            fields: dict[str, Any] = {
+                **common, "provider_id": target.provider_id, "model_id": target.model_id,
+                "attempt": index + 1, "fallback": target.fallback_used,
+            }
             health_key = f"{candidate.provider_id}/{candidate.model_id}"
             health = self._health.setdefault(health_key, HealthRecord())
             if health.is_open():
                 evidence["result"] = step["result"] = "circuit_open"
+                record("model", "candidate", "skipped", stage="circuit", code="circuit_open",
+                       called=False, **fields)
                 last_error = ModelError(
                     ModelErrorKind.unavailable,
                     f"{target.label} 连续失败，已暂时熔断",
@@ -384,6 +404,8 @@ class ModelRouter:
                 provider=self._provider(config,candidate)
             except ModelError as exc:
                 evidence["result"] = step["result"] = exc.kind.value
+                record("model", "candidate", "skipped", stage="resolve", code=exc.kind.value,
+                       called=False, **fields)
                 last_error=exc
                 continue
             # 超时与输出上限属于**供应商**（"这家怎么连"），不属于职责。
@@ -396,17 +418,26 @@ class ModelRouter:
                 # 有回退就换下一家，没有就把原因交给上层——静默失败会让
                 # 用户以为"她今天不想说话"。
                 evidence["result"] = step["result"] = quota_block.kind.value
+                record("model", "candidate", "denied", stage="quota", code=quota_block.kind.value,
+                       called=False, **fields)
                 last_error = quota_block
                 continue
             if tools and not provider_native_tools_support(provider):
                 # Never let a plain-text fallback masquerade as a tool-capable generation.
                 evidence["result"] = step["result"] = "unsupported_capability"
+                record("model", "candidate", "skipped", stage="resolve", code="unsupported_capability",
+                       called=False, **fields)
                 last_error = ModelError(ModelErrorKind.unsupported, "该候选适配器没有工具协议编码", retriable=False)
                 continue
             # Recheck the caller's grant after any waits, outside provider error handling.
             if index > 0 and before_fallback is not None:
                 evidence["result"] = step["result"] = "recheck"
-                await before_fallback()
+                try:
+                    await before_fallback()
+                except Exception:
+                    record("model", "candidate", "denied", stage="recheck", code="recheck",
+                           called=False, **fields)
+                    raise
             request = ModelRequest(
                 model_id=candidate.model_id,
                 messages=messages,
@@ -427,8 +458,17 @@ class ModelRouter:
             try:
                 step["called"] = True
                 evidence["result"] = step["result"] = "interrupted"
+                record("model", "candidate", "retrying" if index else "started",
+                       stage="fallback" if index else "provider", **fields)
                 waiting_since = started
-                async for chunk in self._compatible_stream(provider, request):
+                # A consumer can run tools between chunks. Keep the model scope inside
+                # each provider read so it never leaks into the caller or a peer task.
+                stream = self._compatible_stream(provider, request)
+                while True:
+                    with scope(**fields):
+                        chunk = await anext(stream, None)
+                    if chunk is None:
+                        break
                     received = time.monotonic()
                     outcome.provider_wait_ms = (outcome.provider_wait_ms or 0.0) + (received - waiting_since) * 1000
                     if chunk.delta:
@@ -482,7 +522,7 @@ class ModelRouter:
                 )
                 if not media_rejection and not isinstance(exc, ToolEndpointRejected):
                     health.consecutive_failures += 1
-                health.last_error = exc.message
+                health.last_error = exc.kind.value
                 if not media_rejection and not isinstance(exc, ToolEndpointRejected) and health.consecutive_failures >= self.BREAKER_THRESHOLD:
                     health.opened_until = time.monotonic() + self.BREAKER_COOLDOWN_SECONDS
                     logger.warning(
@@ -502,13 +542,13 @@ class ModelRouter:
                 # 聊天内容）。``_breaker`` 打开的那一刻也顺带说明，否则
                 # "为什么接下来 20 秒都直接失败"又是一条无从解释的现象。
                 logger.warning(
-                    "模型调用失败 provider=%s model=%s profile=%s code=%s retriable=%s：%s",
+                    "模型调用失败 provider=%s model=%s profile=%s code=%s retriable=%s http=%s",
                     target.provider_id,
                     target.model_id,
                     profile,
                     exc.kind.value,
                     exc.retriable,
-                    exc.message[:200],
+                    exc.http_status,
                 )
                 outcome.error = exc
                 evidence["result"] = step["result"] = exc.kind.value
@@ -554,12 +594,40 @@ class ModelRouter:
                 if outcome.error and (outcome.delivered_any or outcome.tool_call_proposed):
                     evidence["policy"] = "tool_proposed" if outcome.tool_call_proposed else "partial_output"
                 outcome.latency_ms = (time.monotonic() - started) * 1000
+                self._record_candidate(fields, step, outcome, fallback=index > 0)
                 with contextlib.suppress(Exception):
                     outcome.usage = getattr(provider, "last_usage", None)
 
         raise last_error or ModelError(
             ModelErrorKind.unavailable, "没有可用的模型候选", retriable=True
         )
+
+    @staticmethod
+    def _record_candidate(
+        fields: dict[str, Any], step: dict[str, Any], outcome: StreamOutcome, *, fallback: bool,
+    ) -> None:
+        # The stream is not a delivery receipt. Chars count observed deltas, never reasoning.
+        result = step["result"]
+        status = "failed"
+        code = result
+        stage = "stream"
+        metrics: dict[str, Any] = dict(duration_ms=int(outcome.latency_ms), output_chars=len(outcome.text))
+        if error := outcome.error:
+            metrics["retryable"] = error.retriable
+            if error.http_status is not None:
+                metrics["http_status"] = error.http_status
+                stage = "http"
+            elif error.kind == ModelErrorKind.timeout and error.__cause__ is not None:
+                code = transport_code(error.__cause__)
+            if outcome.delivered_any or outcome.tool_call_proposed:
+                status = "partial"
+        elif result == "returned":
+            status = "recovered" if fallback else "succeeded"
+            code = "fallback" if fallback else ""
+        elif result == "interrupted":
+            status = "cancelled"
+        step.update(metrics)
+        record("model", "candidate", status, stage=stage, code=code, called=True, **fields, **metrics)
 
     async def _compatible_stream(self, provider: ModelProvider, request: ModelRequest) -> AsyncIterator[ModelChunk]:
         """One narrowly attributed optional-field retry, same endpoint/authorized tool contract."""
@@ -577,6 +645,8 @@ class ModelRouter:
                 retry = replace(request,parallel_tool_calls=None)
             else:
                 raise
+            record("model", "request", "retrying", stage="compatibility", code="option_rejected",
+                   http_status=exc.http_status)
             async for chunk in self._timed_stream(provider,retry):
                 yield chunk
 
@@ -596,7 +666,7 @@ class ModelRouter:
         except TimeoutError as exc:
             raise ModelError(ModelErrorKind.timeout, "模型响应超时", retriable=True) from exc
         except Exception as exc:  # noqa: BLE001
-            raise ModelError(ModelErrorKind.error, f"provider 调用失败: {exc}", retriable=True) from exc
+            raise ModelError(ModelErrorKind.error, f"provider 调用失败: {type(exc).__name__}", retriable=True) from exc
         finally:
             aclose = getattr(agen, "aclose", None)
             if aclose is not None:
@@ -617,12 +687,21 @@ class ModelRouter:
         except TimeoutError:
             return ProbeResult(ok=False, detail="连接检查超时")
         except Exception as exc:  # noqa: BLE001
-            return ProbeResult(ok=False, detail=f"连接检查失败: {exc}")
+            return ProbeResult(ok=False, detail=f"连接检查失败: {type(exc).__name__}")
 
     async def probe_model(
         self, config: EffectiveConfig, provider_id: str, model_id: str
     ) -> ProbeResult:
         """Verify visible text with one bounded request; do not retry or fall back."""
+        with scope(call_id=new_ref(), provider_id=provider_id, model_id=model_id, revision=config.revision):
+            result = await self._probe_model(config, provider_id, model_id)
+            record("model", "probe", "succeeded" if result.ok else "failed",
+                   stage="generation", duration_ms=result.latency_ms)
+            return result
+
+    async def _probe_model(
+        self, config: EffectiveConfig, provider_id: str, model_id: str
+    ) -> ProbeResult:
         cfg = config.providers.get(provider_id)
         if cfg is None:
             return ProbeResult(ok=False, detail=f"provider 未登记: {provider_id}")

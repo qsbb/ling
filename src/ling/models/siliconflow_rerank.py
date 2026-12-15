@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import httpx
 
+from ling.models.http_evidence import observe_http
 from ling.ports.embedding import EmbeddingError
 
 
@@ -41,21 +42,24 @@ class SiliconFlowRerank:
             client = httpx.AsyncClient(timeout=self._timeout)
         try:
             try:
-                response = await client.post(
-                    f"{self._base.rstrip('/')}/rerank",
-                    headers={"Authorization": f"Bearer {self._key}"},
-                    json={
-                        "model": self.model_id,
-                        "query": query,
-                        "documents": documents,
-                        "top_n": top_n or len(documents),
-                    },
+                response = await observe_http(
+                    client.post(
+                        f"{self._base.rstrip('/')}/rerank",
+                        headers={"Authorization": f"Bearer {self._key}"},
+                        json={
+                            "model": self.model_id,
+                            "query": query,
+                            "documents": documents,
+                            "top_n": top_n or len(documents),
+                        },
+                    ), "memory", "rerank",
+                    timeout=self._timeout, provider_id="siliconflow", model_id=self.model_id,
                 )
             except httpx.HTTPError as exc:
                 raise EmbeddingError(f"重排不可达: {type(exc).__name__}") from exc
             if response.status_code != 200:
                 raise EmbeddingError(
-                    f"重排失败 {response.status_code}: {response.text[:160]}"
+                    f"重排失败 {response.status_code}"
                 )
             try:
                 body = response.json()
