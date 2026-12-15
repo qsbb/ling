@@ -541,7 +541,7 @@ export const ONEBOT_FIELD_PRESETS: Readonly<Record<OneBotQqFeatureFieldKey, Fiel
   },
   LING_ONEBOT_STICKER_COLLECT_MODE: {
     label: '采集模式',
-    hint: '待审池：识别后等你在「系统 → 对话设置 → 表情包」里审核；自动入库：高置信度直接收录。',
+    hint: '待审池：识别后等你在「日常 → 对话设置 → 表情包」里审核；自动入库：高置信度直接收录。',
     control: 'choice',
     options: STICKER_COLLECT_MODES,
     fallback: 'review',

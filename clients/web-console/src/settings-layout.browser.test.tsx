@@ -1199,6 +1199,7 @@ describe('日常与系统导航', () => {
       expect(await menu.getByTestId('nav-extensions').isVisible()).toBe(true);
       expect(await menu.getByTestId('nav-backup').isVisible()).toBe(true);
       expect(await menu.getByTestId('nav-live').count()).toBe(0);
+      expect(await menu.getByTestId('nav-dialogue').count()).toBe(0);
       expect(await menu.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
       await page.screenshot({ path: `/tmp/ling-dev-nav-system-${width}.png` });
 
@@ -1208,6 +1209,7 @@ describe('日常与系统导航', () => {
       expect(await menu.getByTestId('nav-live').isVisible()).toBe(true);
       expect(await menu.getByTestId('nav-desktop').isVisible()).toBe(true);
       expect(await menu.getByTestId('nav-extensions').count()).toBe(0);
+      expect(await menu.getByTestId('nav-dialogue').isVisible()).toBe(true);
       await dashboard.click();
       await page.waitForURL('**/dashboard');
       await openMenu();
@@ -1770,7 +1772,8 @@ describe('模型分工与场景选择 · 保护未保存的更改', () => {
     expect(preview.model_routing?.scenes.realtime).toMatchObject({
       provider_id: 'studio', model_id: 'custom-primary', fallback_provider_id: 'green', fallback_model_id: 'custom-backup',
     });
-    await page.getByText('对话设置', { exact: true }).first().click();
+    await page.getByTestId('nav-daily').click();
+    await page.getByTestId('nav-dialogue').click();
     await ui.getByText('继续编辑').click();
     expect(await ui.getByRole('button', { name: /^首选模型，/ }).innerText()).toContain('custom-primary');
     await ui.getByRole('button', { name: '取消', exact: true }).click();

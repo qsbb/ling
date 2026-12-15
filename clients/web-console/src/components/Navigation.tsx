@@ -58,6 +58,7 @@ export const NAV_REGISTRY: readonly NavItemSpec[] = [
   { id: 'chat', testid: 'nav-chat', label: '平台会话', path: '/', group: 'interaction' },
   { id: 'memory', testid: 'nav-memory', label: '记忆', path: '/memory', group: 'character' },
   { id: 'persona', testid: 'nav-persona', label: '人设', path: '/persona', group: 'character' },
+  { id: 'dialogue', testid: 'nav-dialogue', label: '对话设置', path: '/settings/dialogue', group: 'character', access: 'owner' },
   { id: 'relationships', testid: 'nav-relationships', label: '关系', path: '/relationships', group: 'character' },
   { id: 'world', testid: 'nav-world', label: '世界', path: '/world', group: 'character' },
   { id: 'live', testid: 'nav-live', label: '直播', path: '/live', group: 'reach', access: 'owner' },
@@ -73,7 +74,6 @@ export const NAV_REGISTRY: readonly NavItemSpec[] = [
   { id: 'backup', testid: 'nav-backup', label: '备份与恢复', path: '/settings/backup-restore', group: 'maintenance', access: 'owner' },
   { id: 'about', testid: 'nav-about', label: '版本与更新', path: '/settings/about', group: 'maintenance' },
   { id: 'model', testid: 'nav-model', label: '模型与生成', path: '/settings/model', group: 'settings' },
-  { id: 'dialogue', testid: 'nav-dialogue', label: '对话设置', path: '/settings/dialogue', group: 'settings', access: 'owner' },
   { id: 'extensions', testid: 'nav-extensions', label: '渠道与设备', path: '/extensions', group: 'settings', access: 'owner' },
   { id: 'access', testid: 'nav-access', label: '访问权限', path: '/extensions?tab=access', group: 'settings', access: 'owner' },
   { id: 'tools', testid: 'nav-tools', label: '工具与插件', path: '/extensions?tab=capabilities', group: 'settings', access: 'owner' },
@@ -115,7 +115,7 @@ const ICONS: Record<NavSectionId, ReactElement> = {
   backup: <AttachIcon size={17} />,
   about: <RefreshIcon size={17} />,
   model: <SlidersIcon />,
-  dialogue: <ChatIcon />,
+  dialogue: <SlidersIcon />,
   plugins: <ExtensionsIcon />,
 };
 

@@ -174,12 +174,12 @@ const PRIMARY_NAV = [
   { testid: 'nav-memory', label: '记忆' },
   { testid: 'nav-world', label: '世界' },
   { testid: 'nav-persona', label: '人设' },
+  { testid: 'nav-dialogue', label: '对话设置' },
   { testid: 'nav-relationships', label: '关系' },
 ] as const;
 
 const SYSTEM_NAV = [
   { testid: 'nav-settings', label: '个人设置' },
-  { testid: 'nav-dialogue', label: '对话设置' },
   { testid: 'nav-model', label: '模型与生成' },
   { testid: 'nav-about', label: '版本与更新' },
   { testid: 'nav-logs', label: '待处理' },
@@ -416,7 +416,7 @@ describe('一级导航存在性契约', () => {
       const chrome = shellChrome(html);
       // 导航区必须存在，且不能混进页面主区。
       expect(navRegion(html)).toContain('aria-label="主导航"');
-      const system = ['extensions', 'logs', 'maintenance', 'settings', 'model', 'dialogue', 'account', 'privacy', 'about',
+      const system = ['extensions', 'logs', 'maintenance', 'settings', 'model', 'account', 'privacy', 'about',
         'backup', 'connectors', 'plugins'].includes(name);
       for (const item of system ? SYSTEM_NAV : PRIMARY_NAV) {
         const button = buttonWithTestId(chrome, item.testid);

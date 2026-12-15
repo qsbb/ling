@@ -331,11 +331,13 @@ describe('对话工具设置', () => {
     expect(drafts).toEqual([]);
   }, TIMEOUT);
 
-  it('旧书签进入系统设置，切换分区独立发布，返回时保留正确页签', async (ctx) => {
+  it('旧书签进入日常的对话设置，切换分区独立发布，返回时保留正确页签', async (ctx) => {
     if (skip(ctx)) return;
     const { page, drafts } = await openDialogue();
     await page.goto(baseUrl + '/persona?tab=dialogue');
     await page.waitForURL('**/settings/dialogue');
+    expect(await page.getByTestId('nav-daily').getAttribute('aria-pressed')).toBe('true');
+    expect(await page.getByTestId('nav-dialogue').getAttribute('aria-current')).toBe('page');
     await page.getByRole('checkbox', { name: /私聊里可以不回/ }).uncheck();
     await save(page);
     await expect.poll(() => drafts.length).toBe(1);
@@ -379,6 +381,7 @@ describe('对话工具设置', () => {
         plugins: [{ id: 'catalog', name: '目录', enabled: true }, { id: 'old', name: '旧插件', enabled: false }],
       }));
     });
+    await page.getByTestId('nav-system').click();
     await page.getByTestId('nav-tools').click();
     await page.getByRole('button', { name: '使用限制 1' }).waitFor();
     expect(await page.getByText('按当前人设选视频').isVisible()).toBe(true);
@@ -416,6 +419,7 @@ describe('对话工具设置', () => {
       writes.push(route.request().postDataJSON());
       return route.fulfill(json({}));
     });
+    await page.getByTestId('nav-system').click();
     await page.getByTestId('nav-tools').click();
     await page.getByText('查找公开资料').click();
     expect(await page.getByText('网页浏览 · 请求超时').isVisible()).toBe(true);
@@ -746,6 +750,7 @@ it('QQ 私窗按次确认和自主发送分开，撤销发送时联动收回自�
     if (r.request().method() === 'PUT') saved = r.request().postDataJSON();
     return r.fulfill({ json: saved ?? grant });
   });
+  await page.getByTestId('nav-system').click();
   await page.getByTestId('nav-tools').click();
   await page.getByTestId('ext-tab-qq').click();
   expect(await page.getByRole('button', { name: /保存并发布/ }).count()).toBe(0);
@@ -800,6 +805,7 @@ describe('MCP 工具活动', () => {
       decisions.push(route.request().postDataJSON());
       return route.fulfill(json({ status: 'succeeded' }));
     });
+    await page.getByTestId('nav-system').click();
     await page.getByTestId('nav-tools').click();
     await page.getByTestId('ext-tab-mcp').click();
     await page.getByTestId('mcp-toggle-form').click();

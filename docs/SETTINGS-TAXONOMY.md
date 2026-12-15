@@ -37,10 +37,10 @@
 | 位置 | 功能 | 地址 |
 |---|---|---|
 | 日常 → 人设 | 身份、性格、场景、叙事边界与角色档案 | `/persona` |
-| 系统 → 对话设置 | 回复规则、免打扰、主动联系和调试 | `/settings/dialogue` |
-| 系统 → 对话设置 → 群聊 | 群聊回复、点名、发言预算和分群设置 | `/settings/dialogue?tab=groups` |
-| 系统 → 对话设置 → 语音 | 语音意愿、音色和参考素材 | `/settings/dialogue?tab=voice` |
-| 系统 → 对话设置 → 表情包 | 表情库、审核和平台能力 | `/settings/dialogue?tab=expressions` |
+| 日常 → 对话设置 | 回复规则、免打扰、主动联系和调试 | `/settings/dialogue` |
+| 日常 → 对话设置 → 群聊 | 群聊回复、点名、发言预算和分群设置 | `/settings/dialogue?tab=groups` |
+| 日常 → 对话设置 → 语音 | 语音意愿、音色和参考素材 | `/settings/dialogue?tab=voice` |
+| 日常 → 对话设置 → 表情包 | 表情库、审核和平台能力 | `/settings/dialogue?tab=expressions` |
 | 系统 → 工具与插件 → 通用能力 | 工具调用、网页和 B 站搜索、工具状态、插件授权与手动选视频 | `/extensions?tab=capabilities` |
 | 系统 → 工具与插件 → QQ 授权 | 窗口和设备授权、确认和回执 | `/extensions?tab=qq` |
 | 系统 → 工具与插件 | 标准 MCP、外部插件 | `/extensions?tab=mcp`、`/extensions?tab=plugins` |
@@ -392,7 +392,7 @@ reflection           planning
 
 ## 9. 语言与声音的界面约束
 
-「系统 → 模型与生成」负责语音合成与识别模型绑定。「系统 → 对话设置 → 语音」负责语音意愿与音色。修改音色不会调整引擎绑定。
+「系统 → 模型与生成」负责语音合成与识别模型绑定。「日常 → 对话设置 → 语音」负责语音意愿与音色。修改音色不会调整引擎绑定。
 
 ## 10. 新增设置项时的检查清单
 

@@ -254,7 +254,7 @@ export function EmojiStickerPanel({
           ) : filteredStickers.length === 0 ? (
             <p className="emoji-sticker-panel__state" data-testid="sticker-panel-empty">
               {stickers.length === 0
-                ? '表情包库暂时为空，可在「系统 → 对话设置 → 表情包」中上传表情包。'
+                ? '表情包库暂时为空，可在「日常 → 对话设置 → 表情包」中上传表情包。'
                 : '该情绪分类下暂无表情包。'}
             </p>
           ) : (

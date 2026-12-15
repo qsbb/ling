@@ -48,12 +48,12 @@ const NOOP = () => undefined;
 
 // 独立于产品注册表。版本徽标在两个分区都可用。
 const EXPECTED_ORDER = [
-  'nav-dashboard', 'nav-agent-chat', 'nav-chat', 'nav-memory', 'nav-persona',
+  'nav-dashboard', 'nav-agent-chat', 'nav-chat', 'nav-memory', 'nav-persona', 'nav-dialogue',
   'nav-relationships', 'nav-world', 'nav-live', 'nav-desktop', 'nav-version',
 ];
-const EXPECTED_LABELS = ['总览', '和 Ling 聊天', '平台会话', '记忆', '人设', '关系', '世界', '直播', '桌面'];
-const EXPECTED_ORDER_MEMBER = EXPECTED_ORDER.filter((id) => id !== 'nav-live' && id !== 'nav-desktop');
-const EXPECTED_LABELS_MEMBER = EXPECTED_LABELS.filter((label) => label !== '直播' && label !== '桌面');
+const EXPECTED_LABELS = ['总览', '和 Ling 聊天', '平台会话', '记忆', '人设', '对话设置', '关系', '世界', '直播', '桌面'];
+const EXPECTED_ORDER_MEMBER = EXPECTED_ORDER.filter((id) => !['nav-dialogue', 'nav-live', 'nav-desktop'].includes(id));
+const EXPECTED_LABELS_MEMBER = EXPECTED_LABELS.filter((label) => !['对话设置', '直播', '桌面'].includes(label));
 
 function renderShell(route: Route): string {
   return renderToStaticMarkup(
@@ -210,7 +210,7 @@ describe('日常和系统各自的导航顺序与权限', () => {
   });
 
   it.each([
-    ['owner', ['nav-logs', 'nav-messages', 'nav-performance', 'nav-events', 'nav-calls', 'nav-jobs', 'nav-checks', 'nav-tasks', 'nav-backup', 'nav-about', 'nav-model', 'nav-dialogue', 'nav-extensions', 'nav-access', 'nav-tools', 'nav-settings', 'nav-version']],
+    ['owner', ['nav-logs', 'nav-messages', 'nav-performance', 'nav-events', 'nav-calls', 'nav-jobs', 'nav-checks', 'nav-tasks', 'nav-backup', 'nav-about', 'nav-model', 'nav-extensions', 'nav-access', 'nav-tools', 'nav-settings', 'nav-version']],
     ['admin', ['nav-logs', 'nav-messages', 'nav-performance', 'nav-events', 'nav-calls', 'nav-jobs', 'nav-about', 'nav-model', 'nav-plugins', 'nav-settings', 'nav-version']],
     ['member', ['nav-about', 'nav-model', 'nav-settings', 'nav-version']],
   ] as const)('%s 的系统分区按权限直达现有页面', (role, expected) => {
@@ -239,14 +239,25 @@ describe('日常和系统各自的导航顺序与权限', () => {
     }
   });
 
-  it('普通用户看到的序列里没有直播，其余项与位置完全不变', () => {
+  it('对话设置在日常分区高亮，桌面和抽屉均限所有者', () => {
+    for (const html of [renderShell(parseRoute('/settings/dialogue')),
+      renderToStaticMarkup(h(NavDrawerPanel, { ...DRAWER_PROPS, active: 'dialogue' }))]) {
+      expect(html).toContain('data-testid="nav-daily" aria-pressed="true"');
+      expect(activeTestId(html)).toBe('nav-dialogue');
+      expect(testidsIn(navigationRegion(html))).toEqual(EXPECTED_ORDER);
+    }
+    const admin = renderToStaticMarkup(h(NavDrawerPanel, { ...DRAWER_PROPS, owner: false, admin: true }));
+    expect(testidsIn(navigationRegion(admin))).toEqual(EXPECTED_ORDER_MEMBER);
+  });
+
+  it('普通用户只看到获授权的日常入口，顺序不变', () => {
     const html = renderToStaticMarkup(h(Sidenav, {
       active: 'dashboard', expanded: true, version: null, owner: false, onToggle: NOOP, onGo: NOOP,
     }));
     const region = navigationRegion(html);
     expect(testidsIn(region)).toEqual(EXPECTED_ORDER_MEMBER);
     expect(labelsIn(region)).toEqual(EXPECTED_LABELS_MEMBER);
-    // 抽掉直播之后，相邻关系仍然是它原来的样子（不是把生活顶上来的另一种顺序）。
+    // 无权访问对话设置时，人设和关系仍相邻。
     const order = testidsIn(region);
     expect(order.indexOf('nav-relationships')).toBe(order.indexOf('nav-persona') + 1);
     expect(order).not.toContain('nav-settings');
