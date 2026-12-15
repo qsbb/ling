@@ -65,11 +65,15 @@ function CallDetail({ call }: { call: RecordedCall }) {
       {call.attempts.map((item, i) => <div className="sys-row" key={i}>
         <span><strong>{item.fallback ? '备用' : '首选'} · {item.model_id}</strong><small>{item.provider_id}</small></span>
         <span>{item.called ? '已进入适配器' : '未请求'} · {results[item.result] ?? '未知'}</span>
-        <small>{[
-          item.http_status != null && 'HTTP ' + item.http_status, item.duration_ms != null && item.duration_ms + ' ms',
-          item.output_chars != null && item.output_chars + ' 字', item.retryable != null && (item.retryable ? '可重试' : '不可重试'),
-          item.called && (item.tokens == null ? '用量未知' : (item.estimated ? '约 ' : '') + item.tokens + ' tokens'),
-        ].filter(Boolean).join(' · ')}</small>
+        <span>
+          <small>{[
+            item.http_status != null && 'HTTP ' + item.http_status, item.duration_ms != null && item.duration_ms + ' ms',
+            item.output_chars != null && item.output_chars + ' 字', item.retryable != null && (item.retryable ? '可重试' : '不可重试'),
+          ].filter(Boolean).join(' · ')}</small>
+          {item.called && <small>
+            {item.tokens == null ? '用量未知' : (item.estimated ? '约 ' : '') + item.tokens + ' tokens'}
+          </small>}
+        </span>
       </div>)}
       {call.policy && <small>{policies[call.policy] ?? '回退策略未知'}</small>}
     </section>
