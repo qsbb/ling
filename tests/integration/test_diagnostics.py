@@ -204,14 +204,16 @@ async def test_observe_only_and_waiting_are_distinct_on_both_pages(logged_in, ca
     with caplog.at_level(logging.INFO):
         async with archive_events("api"):
             for index, sender in enumerate((888888888, int(group.QQ_USER))):
+                # 两位成员说同一句会触发群聊复读判定，干扰观察与等待的对照。
+                text = ("随便说说", "换个话题")[index]
                 body = group._event_body(
                     message_type="group",
                     sub_type="normal",
                     group_id=700000001,
                     message_id=1771 + index,
                     user_id=sender,
-                    message="随便说说",
-                    raw_message="随便说说",
+                    message=text,
+                    raw_message=text,
                 )
                 response = await group._post(logged_in, body)
                 assert response.json()["decision"] == "deferred_attention"
