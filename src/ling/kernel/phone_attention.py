@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.config import Settings
 from ling.domains.agenda.timeline import load_day_plan, plan_day_for, resolve_plan_timezone
-from ling.domains.attention.claims import eligible_for_group_poll
+from ling.domains.attention.claims import eligible_for_group_poll, visible_group_sender
 from ling.domains.attention.exchange import FOLLOWING
 from ling.domains.attention.focused import FOCUSED_OBSERVE_ONLY, FOCUSED_REASONS
 from ling.domains.attention.participation import has_intention
@@ -140,6 +140,7 @@ async def _notification(
         return None
     rows = (await session.execute(select(Message.id, Message.created_at, Message.handled_reason).where(
         Message.window_id == window.id, Message.role == "user", Message.attention_state == "unseen", eligible_for_group_poll(),
+        await visible_group_sender(session, window.id),
         Message.handled_reason.is_distinct_from("media_only_no_turn"),
         Message.handled_reason.is_distinct_from(FOCUSED_OBSERVE_ONLY), visible_to_model(),
     ).order_by(Message.sequence).limit(MAX_BATCH))).all()

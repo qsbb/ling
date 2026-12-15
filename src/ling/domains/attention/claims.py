@@ -7,14 +7,45 @@ from __future__ import annotations
 
 import hashlib
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, false, or_, select, true
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
-from ling.infra.models import AttentionCursorRow, Message, utcnow
+from ling.infra.models import AttentionCursorRow, IdempotencyKey, Message, Window, utcnow
 
 _DIRECT = "group_direct:"
+
+
+async def visible_group_sender(session: AsyncSession, window_id: str) -> ColumnElement[bool]:
+    """Apply current read access before selecting the page, including during a focused visit.
+
+    The permitted audience for reading a QQ group includes observe-only participants.
+    The right to answer a particular source is stricter and checked separately.
+    """
+    from ling.config import get_settings
+    from ling.domains.attention.focused import FOCUSED_ACCOUNT_KEY
+    from ling.settings.connector_overrides import current_access_snapshot
+
+    window = await session.get(Window, window_id)
+    if not window or window.channel not in ("onebot", "qqbot") or window.visibility != "group_scope":
+        return true()
+    access = await current_access_snapshot(session, settings=get_settings())
+    if access.mode == "off":
+        return true()
+    # Use the original sender, never the window owner or a current display name.
+    sender = select(IdempotencyKey.result_ref).where(
+        IdempotencyKey.scope == FOCUSED_ACCOUNT_KEY, IdempotencyKey.key == Message.id,
+    ).correlate(Message).scalar_subquery()
+    allowed: ColumnElement[bool]
+    if access.mode == "blacklist":
+        allowed = sender.not_in(access.allow_list)
+    elif access.mode == "whitelist":
+        # Known group senders outside the list remain observable.
+        allowed = sender != ""
+    else:
+        return false()
+    return or_(Message.role != "user", allowed)
 
 
 def eligible_for_group_poll() -> ColumnElement[bool]:
