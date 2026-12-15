@@ -289,3 +289,21 @@ async def test_account_change_invalidates_connection_with_pending_write():
         assert not server.transport.ready
         assert server.transport.identity == "mismatch"
         assert server.received == 0
+
+
+@pytest.mark.parametrize("self_id", [int(ACCOUNT), "300400500"])
+async def test_explicit_reply_account_must_match_the_login(self_id):
+    async with _reverse() as (connector, server, peer, _):
+        pending = asyncio.create_task(connector.send(MSG))
+        frame = await _receive(peer)
+        await _answer(peer, frame, {"message_id": 12}, self_id=self_id)
+        if str(self_id) == ACCOUNT:
+            assert (await pending).state == DeliveryState.delivered
+            assert server.transport.ready
+        else:
+            with pytest.raises(ChannelError) as failure:
+                await pending
+            assert failure.value.kind == ChannelErrorKind.uncertain
+            assert server.transport.status()["reason"] == "account_mismatch"
+            assert not server.transport.status()["actions"]["last_confirmed_send_at"]
+            assert not server.transport.ready

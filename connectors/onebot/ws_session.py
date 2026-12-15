@@ -161,6 +161,15 @@ class Session:
         call = self.pending.get(echo) if isinstance(echo, str) else None
         if not call or not call.started or call.future.done():
             return
+        # 标准回执可不带 self_id。若显式给出了另一个账号，不能将其回执
+        # 记到当前账号，也不能因为无法确认结果就重发已写出的消息。
+        if not self.owner.legacy and "self_id" in body:
+            account = self.owner.expected or self.asserted or login_id(body)
+            if not account or _id(body["self_id"]) != account:
+                self.owner.block("account_mismatch")
+                self.owner.connector._login_account_mismatch = True
+                self.end()
+                return
         data = body.get("data")
         if (size > call.limit or ("action" in body and body["action"] != call.action)
                 or ("stream" in body and call.action not in STREAMS)):
