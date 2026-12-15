@@ -1,8 +1,8 @@
-import { useEffect, useRef, type ReactNode } from 'react';
+import { useLayoutEffect, useRef, type ReactNode } from 'react';
 import { navigate } from '../../route';
 import { shortSha } from '../../about/source';
 import { imageVersionLabel } from '../../about/image';
-import { ArrowLeftIcon } from '../Icons';
+import { ArrowLeftIcon, CloseIcon } from '../Icons';
 
 export function ReleaseHeader({ source, version, commit, onBack }: {
   source?: boolean; version?: string | null; commit?: string | null; onBack: () => void;
@@ -53,11 +53,12 @@ export function ReleaseRecord({ id, children, owner }: {
 }
 
 /** Native modal retains the browser's focus boundary and restores focus on cancel. */
-export function InstallPlan({ children, submitting, onClose }: {
+export function InstallPlan({ children, current, target, submitting, onClose }: {
+  current: string | null; target: string | null;
   children: ReactNode; submitting: boolean; onClose: () => void;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
     el.showModal();
@@ -68,7 +69,19 @@ export function InstallPlan({ children, submitting, onClose }: {
       e.preventDefault();
       if (!submitting) onClose();
     }}>
-      <h2 id="plan-title">安装计划</h2>
+      <header className="release-plan__head">
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+          strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M12 3v12m-5-5 5 5 5-5M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3" />
+        </svg>
+        <div>
+          <h2 id="plan-title">安装计划</h2>
+          <span>{current ?? '当前版本'} → <strong>{target ?? '目标版本'}</strong></span>
+        </div>
+        <button type="button" onClick={onClose} disabled={submitting} aria-label="关闭安装计划">
+          <CloseIcon />
+        </button>
+      </header>
       {children}
     </dialog>
   );

@@ -7,8 +7,6 @@ import {
   describeImageTaskLine,
   expiredRequestAction,
   formatImageCheckTime,
-  IMAGE_DOWNLOAD_SOURCES,
-  IMAGE_DOWNLOAD_SOURCE_LABELS,
   IMAGE_NOTES_COLLAPSE_LIMIT,
   IMAGE_SUBSTEP_LABELS,
   IMAGE_UPDATE_STAGES,
@@ -39,6 +37,7 @@ import {
 import { shortSha } from '../../about/source';
 import { InstallPlan, ReleaseImpact, ReleaseRecord } from './ReleaseSurface';
 import { AlertIcon, RefreshIcon } from '../Icons';
+import { DownloadOptions } from './DownloadOptions';
 import { ImageTaskProgress } from './ImageTaskProgress';
 
 export interface ImageUpdatePanelProps {
@@ -82,8 +81,8 @@ export function ImageUpdatePanel(props: ImageUpdatePanelProps) {
   const newer = view?.newer ?? [];
   const catalog = view?.details?.catalog ?? {};
   const updater = view?.details?.updater ?? {};
-  const mirrorStatus = updater.mirror_available ?? null;
-  const reportedSources = updater.download_sources;
+  const downloadSource = props.downloadSource ?? 'direct';
+  const sourceAvailable = imageDownloadSourceSupported(updater, downloadSource);
   const updaterBusyUnconfirmed = updater.online === false && updater.state === 'busy';
   const updaterOnlineLabel =
     updater.online === true ? '在线' : updater.online === false ? '离线' : '未知';
@@ -556,70 +555,61 @@ export function ImageUpdatePanel(props: ImageUpdatePanelProps) {
       ) : null}
 
       {confirming && activity === 'none' ? (
-        <InstallPlan submitting={submitting} onClose={props.onCancelConfirm}>
-        <div className="update-confirm" data-testid="image-update-confirm">
-          <p className="update-confirm__lead">
-            确认更新到{' '}
-            {imageVersionLabel((props.confirmationTarget ?? target)?.version ?? null) ?? '目标版本'}
-          </p>
-          <p>更新前会自动备份，服务将短暂停用。更新失败时，满足安全条件才会自动恢复旧版本，否则需要人工处理。</p>
-          <p>如需迁移，将在切换服务前更新数据库结构。恢复旧程序不会回滚数据库。</p>
-          <details className="update-download-options">
-            <summary>下载方式：{imageDownloadSourceLabel(props.downloadSource ?? 'direct')}</summary>
-            <fieldset className="update-download-source" aria-label="下载方式">
-              {IMAGE_DOWNLOAD_SOURCES.map((source) => (
-                <label key={source}>
-                  <input
-                    type="radio"
-                    name="image-download-source"
-                    value={source}
-                    checked={(props.downloadSource ?? 'direct') === source}
-                    onChange={() => props.onDownloadSourceChange?.(source)}
-                    disabled={submitting || !imageDownloadSourceSupported(updater, source)}
-                  />
-                  {IMAGE_DOWNLOAD_SOURCE_LABELS[source]}
-                </label>
-              ))}
-              <p>线路连通性尚未检测。加速线路先预取镜像层，仍需连接 GHCR 确认版本和镜像身份。</p>
-              {updater.online !== true ? (
-                <p>更新器当前离线，无法确认线路能力。</p>
-              ) : !Array.isArray(reportedSources) ? (
-                <p>当前更新器未声明内置线路能力。</p>
-              ) : null}
-              {updater.online === true && mirrorStatus === false ? (
-                <p>自定义仓库未配置或配置格式有误。</p>
-              ) : updater.online === true && mirrorStatus === null ? (
-                <p>更新器未报告自定义仓库配置状态。</p>
-              ) : null}
-            </fieldset>
-          </details>
-          <div className="panel__actions">
-            <button
-              type="button"
-              className="button button--small"
-              data-testid="image-confirm-cancel"
-              onClick={props.onCancelConfirm}
-              disabled={submitting}
-            >
-              取消
-            </button>
-            <button
-              type="button"
-              className="button button--small"
-              data-testid="image-update-submit"
-              onClick={props.onConfirm}
-              disabled={
-                submitting || connection !== null ||
-                !canWrite ||
-                view?.state !== 'available' ||
-                target === null ||
-                !imageDownloadSourceSupported(updater, props.downloadSource ?? 'direct')
-              }
-            >
-              {submitting ? '提交中…' : '确认更新并重启'}
-            </button>
+        <InstallPlan
+          submitting={submitting}
+          onClose={props.onCancelConfirm}
+          current={versionLabel}
+          target={imageVersionLabel((props.confirmationTarget ?? target)?.version ?? null)}
+        >
+          <div className="update-confirm" data-testid="image-update-confirm">
+            <div className="release-plan__body">
+              <div className="release-plan__impact">
+                <p>更新前会自动备份，服务将短暂停用。若更新失败，满足安全条件才会自动恢复旧版本，否则需手动处理。</p>
+                <p>如需迁移，将在切换服务前更新数据库结构。<strong>恢复旧版本不会回滚数据库。</strong></p>
+              </div>
+              <DownloadOptions
+                updater={updater}
+                selected={downloadSource}
+                previous={task?.state === 'succeeded' ? task.download_source : null}
+                submitting={submitting}
+                onSelect={props.onDownloadSourceChange}
+              />
+            </div>
+            {!sourceAvailable && (
+              <div className="update-download-lost" role="alert">
+                所选线路已不可用
+                <button type="button" disabled={submitting} onClick={() => props.onDownloadSourceChange?.('direct')}>
+                  改用直连
+                </button>
+              </div>
+            )}
+            <div className="panel__actions">
+              <button
+                type="button"
+                className="button button--small"
+                data-testid="image-confirm-cancel"
+                onClick={props.onCancelConfirm}
+                disabled={submitting}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="button button--primary button--small"
+                data-testid="image-update-submit"
+                onClick={props.onConfirm}
+                disabled={
+                  submitting || connection !== null ||
+                  !canWrite ||
+                  view?.state !== 'available' ||
+                  target === null ||
+                  !sourceAvailable
+                }
+              >
+                {submitting ? '提交中…' : '确认更新并重启'}
+              </button>
+            </div>
           </div>
-        </div>
         </InstallPlan>
       ) : null}
     </section>

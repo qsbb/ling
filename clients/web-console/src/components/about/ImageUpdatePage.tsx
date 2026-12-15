@@ -178,6 +178,7 @@ export function ImageUpdatePage({
     const before = stateRef.current.view;
     if (!canWrite || !imageUpdateMatchesConfirmation(before, before)) return;
     setSubmitError(null);
+    setDownloadSource('direct');
     setConfirmation(before);
   }, [canWrite]);
 

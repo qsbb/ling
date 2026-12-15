@@ -389,6 +389,87 @@ describe('更新任务进度入口', () => {
 });
 
 describe('镜像下载方式', () => {
+  function planView(updater: ImageUpdateV2['details']['updater']): Partial<ImageUpdateV2> {
+    return {
+      state: 'available',
+      current: { version: '0.0.8', digest: `ghcr.io/qsbb/ling-api@sha256:${'a'.repeat(64)}`, commit: 'c'.repeat(40) },
+      target: { version: '0.0.9', digest: `ghcr.io/qsbb/ling-api@sha256:${'b'.repeat(64)}`, commit: null },
+      details: { catalog: {}, updater, backup_gate: null },
+    };
+  }
+
+  it('键盘切换只影响本次计划，取消后恢复直连，上一条成功记录不代选', async () => {
+    if (!browser) throw new Error(`浏览器不可用：${launchError}`);
+    const page = await browser.newPage({ viewport: { width: 320, height: 568 } });
+    const submissions: Record<string, unknown>[] = [];
+    try {
+      await openUpdatePage(page, 'succeeded', 'verify', {
+        downloadSource: 'gh_proxy_hk',
+        onSubmit: (body) => submissions.push(body),
+        updateView: () => planView({ online: true, mirror_available: false, download_sources: ['direct', 'gh_proxy_hk'] }),
+      });
+      const primary = page.getByTestId('image-update-primary');
+      const summary = page.locator('.update-download-options > summary');
+      await primary.click();
+      expect(await summary.innerText()).toContain('直连 GHCR');
+      await summary.press('Enter');
+      const hk = page.getByRole('radio', { name: 'GH-Proxy hk 线路' });
+      expect(await hk.evaluate(el => el.closest('label')?.innerText)).toContain('上次使用');
+      expect(await page.getByRole('radio', { name: 'GH-Proxy 主站' }).isDisabled()).toBe(true);
+      await page.getByRole('radio', { name: '直连 GHCR' }).press('ArrowDown');
+      expect(await hk.isChecked()).toBe(true);
+      await summary.press('Space');
+      expect(await summary.innerText()).toContain('GH-Proxy hk 线路');
+      expect(await hk.isVisible()).toBe(false);
+      await page.getByRole('button', { name: '关闭安装计划' }).click();
+      expect(await primary.evaluate(el => document.activeElement === el)).toBe(true);
+      expect(submissions).toEqual([]);
+      await primary.click();
+      expect(await summary.innerText()).toContain('直连 GHCR');
+      await page.getByTestId('image-update-submit').click();
+      await expect.poll(() => submissions.length).toBe(1);
+      expect(submissions[0]).not.toHaveProperty('download_source');
+    } finally {
+      await page.close();
+    }
+  });
+
+  it('收起后轮询发现线路失效，提示并等待用户改用直连', async () => {
+    if (!browser) throw new Error(`浏览器不可用：${launchError}`);
+    const page = await browser.newPage({ viewport: { width: 375, height: 812 } });
+    const submissions: Record<string, unknown>[] = [];
+    let mirror = true;
+    try {
+      await page.clock.install();
+      await openUpdatePage(page, 'succeeded', 'verify', {
+        noTask: true,
+        onSubmit: (body) => submissions.push(body),
+        updateView: () => planView({ online: true, mirror_available: mirror, download_sources: ['direct', 'mirror'] }),
+      });
+      await page.getByTestId('image-update-primary').click();
+      const summary = page.locator('.update-download-options > summary');
+      await summary.click();
+      await page.getByText('由部署配置提供', { exact: true }).click();
+      await summary.click();
+      const submit = page.getByTestId('image-update-submit');
+      expect(await submit.isEnabled()).toBe(true);
+      mirror = false;
+      await page.clock.fastForward(16_000);
+      const restore = page.getByRole('button', { name: '改用直连' });
+      await restore.waitFor({ timeout: 3000 });
+      expect(await submit.isDisabled()).toBe(true);
+      expect(await summary.innerText()).toContain('自定义加速仓库');
+      await restore.click();
+      expect(await summary.innerText()).toContain('直连 GHCR');
+      expect(submissions).toEqual([]);
+      await submit.click();
+      await expect.poll(() => submissions.length).toBe(1);
+      expect(submissions[0]).not.toHaveProperty('download_source');
+    } finally {
+      await page.close();
+    }
+  });
+
   for (const width of [375, 1440]) {
     for (const source of ['gh_proxy', 'gh_proxy_hk', 'gh_proxy_edgeone', 'mirror']) {
     it(`${width}px 下选择 ${source} 并提交`, async (ctx) => {
