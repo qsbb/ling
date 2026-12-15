@@ -665,7 +665,7 @@ async def test_pending_delivery_is_resumed_once(
 
 
 @pytest.mark.usefixtures("enabled_group_replies")
-@pytest.mark.parametrize("start", ["legacy", "current", "pending_only", "unconfirmed"])
+@pytest.mark.parametrize("start", ["legacy", "current", "pending_only", "unconfirmed", "full", "addressed"])
 async def test_pending_group_delivery_retains_the_first_parts_plan(
     logged_in: TestEnv, start: str,
 ) -> None:
@@ -713,22 +713,42 @@ async def test_pending_group_delivery_retains_the_first_parts_plan(
                 plan_id=plan_id, part_ordinal=1, payload_extra=payload,
             )
             assert first.delivered
-        await service.record_pending(
+        from ling.domains.attention.group_budget import (
+            participation_counts,
+            reserve_turn,
+            settle_turn,
+        )
+        from ling.settings.service import published_dialogue_policy
+
+        occupied = 0
+        if start in {"full", "addressed"}:
+            occupied = (await published_dialogue_policy(session)).group_turn_budget
+            for i in range(occupied):
+                assert await reserve_turn(session, window.id, f"prior{i}", limit=occupied)
+                await settle_turn(session, window.id, f"prior{i}", confirmed=1, uncertain=False)
+        pending = await service.record_pending(
             connector_id="onebot", actor_id=actor_id, subject_id=logged_in.subject_id,
             window_ref=window_ref, is_group=True, plan_id=plan_id, turn_id=turn_id,
             reason="generation_timeout", detail="first part fixture",
         )
+        if start == "addressed":
+            pending.payload = {**pending.payload, "group_addressed": True}
 
     async def no_pause(_seconds: float) -> None:
         pass
 
     result = await reconcile_deliveries(connector_for=lambda _channel: connector, pause=no_pause)
-    if start == "unconfirmed":
+    async with session_scope() as session:
+        stats = await participation_counts(session, "win_pending_group")
+    if start in {"unconfirmed", "full"}:
+        assert stats.turns == occupied
+        assert stats.pending == int(start == "unconfirmed")
         assert result.resumed == 0
         assert not fake.texts()
     else:
         assert result.resumed == 1
         assert fake.texts() == expected
+        assert (stats.turns, stats.parts, stats.pending) == (occupied + 1, occupied + len(expected), 0)
 
 
 # ---------------------------------------------------------------- P0-3 真 id 引用

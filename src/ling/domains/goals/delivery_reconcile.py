@@ -39,7 +39,14 @@ from sqlalchemy import select
 from ling.capabilities.delivery import DeliveryService, group_reply_budget, reconcile_due
 from ling.contracts.v1 import OperationState
 from ling.infra.db import session_scope
-from ling.infra.models import DeliveryReceiptRow, Message, Operation, Window
+from ling.infra.models import (
+    ConversationAttemptSnapshot,
+    DeliveryReceiptRow,
+    Message,
+    Operation,
+    Window,
+    utcnow,
+)
 from ling.kernel.visibility import is_group_window_ref
 
 if TYPE_CHECKING:
@@ -184,6 +191,61 @@ async def _actor_reply(turn_id: str) -> tuple[str, int | None] | None:
             )
         ).one_or_none()
     return (row.text, row.group_reply_max_parts) if row is not None and row.text else None
+
+
+async def _pending_group_window(
+    session: AsyncSession, operation_id: str, turn_id: str, window_ref: str, connector: ChannelConnector,
+    *, reserve: bool,
+) -> str | None:
+    """Delayed generation is still the original group turn. Recheck before every part."""
+    from ling.config import get_settings
+    from ling.domains.attention.group_budget import reserve_turn
+    from ling.infra.security import SecretBox
+    from ling.kernel.onebot_group_pilot import current_worker_source
+    from ling.kernel.visibility import is_group_visibility
+    from ling.settings.service import ConfigService
+    from ling.settings.window_policy import runtime_window_snapshot
+
+    op = await session.get(Operation, operation_id)
+    if not op or op.state not in ("proposed", "running"):
+        return None
+    pair = (await session.execute(select(Window, Message.attempt).join(
+        Message, Message.window_id == Window.id,
+    ).where(
+        Message.turn_id == turn_id, Message.role == "actor", Window.actor_id == op.actor_id,
+        Message.recalled_at.is_(None), Message.retracted_at.is_(None), Message.memory_hidden_at.is_(None),
+    ).order_by(Message.sequence.desc()).limit(1))).first()
+    if not pair:
+        return None
+    window, attempt = pair
+    if (window.archived or window.contact_unavailable or not is_group_visibility(window.visibility)
+            or window.platform_reference != window_ref
+            or (window.trusted_instance_key and window.trusted_instance_key != getattr(connector, "_ling_instance_key", None))
+            or (window.platform_account_ref and window.platform_account_ref != getattr(connector, "configured_account_id", None))):
+        return None
+    snapshot = await runtime_window_snapshot(ConfigService(session, SecretBox(get_settings())), window.id)
+    if not snapshot.config.dialogue.group_reply_delivery_enabled:
+        return None
+    original = await session.get(ConversationAttemptSnapshot, (turn_id, attempt))
+    if original and (original.persona_id != snapshot.resolved.persona_id.value
+                     or original.persona_revision != snapshot.persona_revision
+                     or original.instance_id != snapshot.instance_id or original.instance_scope != snapshot.instance_scope):
+        return None
+    sources = list(await session.scalars(select(Message).where(
+        Message.turn_id == turn_id, Message.role == "user", Message.window_id == window.id,
+    )))
+    if not sources and (original or window.trusted_instance_key):
+        return None
+    for source in sources:
+        if (source.retracted_at or source.recalled_at or source.memory_hidden_at or source.recovery_record_only
+                or not await current_worker_source(session, window, source.id)):
+            return None
+    if reserve and not await reserve_turn(
+        session, window.id, turn_id, limit=snapshot.config.dialogue.group_turn_budget,
+        exempt=op.payload.get("group_addressed") is True, resume_plan=True,
+    ):
+        return None
+    return window.id
 
 
 async def _settle_pending(
@@ -341,9 +403,19 @@ async def reconcile_deliveries(
         ok = bool(parts)
         cancelled = False
         sendable = parts[:budget] if is_group and not legacy_group_plan else parts
+        reserved_window = None
+        uncertain = False
         for index, part in enumerate(sendable, 1):
             try:
                 async with session_scope() as session:
+                    if is_group:
+                        verified = await _pending_group_window(
+                            session, operation_id, turn_id, window_ref, connector, reserve=index == 1,
+                        )
+                        if not verified or (reserved_window and verified != reserved_window):
+                            ok, cancelled = False, True
+                            break
+                        reserved_window = verified
                     outcome = await DeliveryService(session).deliver(
                         connector=connector,
                         message=OutboundMessage(
@@ -369,7 +441,7 @@ async def reconcile_deliveries(
                 logger.warning(
                     "续发失败：op=%s 第 %d 段 %s", operation_id, index, type(exc).__name__
                 )
-                ok = False
+                ok, uncertain = False, True
                 break
             if outcome.delivered or (outcome.skipped and outcome.state is OperationState.succeeded):
                 # skipped 且已送达 = 这一段早就发出去了（段级幂等命中）
@@ -380,7 +452,21 @@ async def reconcile_deliveries(
                 continue
             ok = False
             cancelled = outcome.state is OperationState.cancelled
+            uncertain = outcome.state is OperationState.uncertain
             break
+        if reserved_window:
+            from ling.domains.attention.group_budget import settle_turn
+
+            async with session_scope() as session:
+                await settle_turn(session, reserved_window, turn_id, confirmed=sent, uncertain=uncertain)
+                if sent == len(parts):
+                    from sqlalchemy import update
+
+                    await session.execute(update(Message).where(
+                        Message.window_id == reserved_window, Message.turn_id == turn_id, Message.role == "actor",
+                        Message.delivery_confirmed_at.is_(None), Message.retracted_at.is_(None),
+                        Message.recalled_at.is_(None), Message.memory_hidden_at.is_(None),
+                    ).values(delivery_confirmed_at=utcnow()))
         if cancelled:
             await _settle_pending(
                 operation_id, ok=False, detail=f"已取消续发，已确认 {sent}/{len(parts)} 段",
