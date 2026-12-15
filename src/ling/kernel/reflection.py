@@ -9,7 +9,6 @@ from datetime import datetime
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ling.config import Settings
 from ling.domains.persona.service import PersonaIdSnapshot, PersonaService
 from ling.infra.models import (
     ConfigRevision,
@@ -64,20 +63,22 @@ async def reflection_persona(db: AsyncSession, persona_id: str | None, *, group:
     return persona.decision_context(audience="group" if group else "private", purpose="dialogue")
 
 
-async def legacy_writes_allowed(db: AsyncSession, turn_id: str, settings: Settings, *, subject_id: str) -> bool:
-    """Recheck the producer's revision for the Web and IM impression paths."""
+async def legacy_writes_allowed(
+    db: AsyncSession, turn_id: str, cfg: EffectiveConfig | None, *, subject_id: str,
+) -> bool:
+    """Use the original Web or IM decision and fence writes against a newer publication."""
     from ling.domains.awareness.service import AwarenessService
-    from ling.infra.security import SecretBox
-    from ling.settings.service import ConfigService
     from ling.settings.window_policy import lock_dialogue_config
 
+    if cfg is None or cfg.reflection_mode != "follow" or cfg.memory.max_injected_memories <= 0:
+        return False
     if not (await AwarenessService(db).policy(subject_id)).allows_long_term_memory:
         return False
     await lock_dialogue_config(db)
-    cfg = await ConfigService(
-        db, SecretBox(settings), test_mode_default=settings.test_mode, persona_id=settings.persona_id,
-    ).effective()
-    if cfg.reflection_mode != "follow" or cfg.memory.max_injected_memories <= 0:
+    published = await db.scalar(select(ConfigRevision.revision).where(
+        ConfigRevision.state == "published",
+    ).order_by(ConfigRevision.revision.desc()).limit(1))
+    if cfg.revision != (published or 0):
         return False
     turn = await db.get(Turn, turn_id)
     return bool(turn and await matches_attempt(db, turn, cfg))

@@ -1861,13 +1861,12 @@ class InboundBridge:
         if delivered:
             await conversation.confirm_reply_delivery(turn.id, window_id=window.id)
             if reply_text and command is None and window.channel in {"onebot", "qqbot"}:
-                from ling.config import get_settings
                 from ling.domains.relationship.continuity import note_impression
                 from ling.kernel.continuity_sharing import note_natural_continuation
                 from ling.kernel.reflection import legacy_writes_allowed
 
                 if await legacy_writes_allowed(
-                    self._session, turn.id, self._settings or get_settings(), subject_id=subject_id,
+                    self._session, turn.id, effective, subject_id=subject_id,
                 ):
                     await note_impression(
                         self._session, window=window, subject_id=subject_id, turn_id=turn.id, reply=reply_text,

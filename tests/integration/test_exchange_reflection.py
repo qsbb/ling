@@ -10,6 +10,7 @@ from sqlalchemy import select
 
 from ling import worker
 from ling.domains.memory.service import ACTOR_IMPRESSION_SLOT
+from ling.domains.persona.self_canon import SelfCanonStore
 from ling.infra.db import session_scope
 from ling.infra.models import (
     IdempotencyKey,
@@ -61,6 +62,7 @@ class Script:
         self.resume.set()
         self.block = "reflection"
         self.answers = [{"reflection": VIEW}]
+        self.reply = "我感觉你有点难过。"
         self.silent = False
 
     async def stream(self, config, *, profile, messages, **kwargs):
@@ -84,7 +86,7 @@ class Script:
         elif VIEW in prompt:
             answer = "好呀，你念。" if "帮我想" not in prompt else "一起想个结尾吧。"
         else:
-            answer = "我感觉你有点难过。"
+            answer = self.reply
         yield ModelChunk(delta=answer), StreamOutcome()
         yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome(text=answer, finish_reason="stop")
 
@@ -152,6 +154,32 @@ async def test_real_web_to_worker_uses_one_authorized_writer(exchange, mode):
         if mode != "follow":
             assert not await db.scalar(select(RelationshipEvent.id).where(RelationshipEvent.kind == "impression"))
             assert not await db.scalar(select(MemoryRow.id).where(MemoryRow.slot == ACTOR_IMPRESSION_SLOT))
+
+
+@pytest.mark.parametrize("mode", ["follow", "disabled", "explicit", "republished"])
+async def test_legacy_impression_and_self_statement_require_the_original_permission(exchange, mode):
+    env, window, model = exchange
+    await configure(env, "follow" if mode == "republished" else mode)
+    model.reply = "我感觉你有点难过。我比较喜欢喝拿铁。"
+    if mode == "republished":
+        model.block = "dialogue.fast"
+        model.resume.clear()
+        task = asyncio.create_task(_send(env.client, window, SUBJECT))
+        try:
+            await asyncio.wait_for(model.read.wait(), 6)
+            await configure(env, "disabled")
+            await configure(env, "follow")
+        finally:
+            model.resume.set()
+            await task
+    else:
+        await _send(env.client, window, SUBJECT)
+    async with session_scope() as db:
+        assert await db.scalar(select(Message.id).where(Message.text == model.reply, Message.role == "actor"))
+        impression = await db.scalar(select(RelationshipEvent.note).where(RelationshipEvent.kind == "impression"))
+    entries = SelfCanonStore(env.settings.data_dir).list_active(env.settings.actor_id, subject_id=env.subject_id)
+    assert impression == ("我感觉你有点难过" if mode == "follow" else None)
+    assert any("拿铁" in item.statement for item in entries) == (mode == "follow")
 
 
 async def test_next_decision_and_reply_use_the_same_correctable_view(exchange):

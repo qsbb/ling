@@ -19,7 +19,7 @@ from ling.domains.memory import purge
 from ling.domains.memory.extract import gate, parse_candidates
 from ling.domains.memory.service import MemoryHit, MemoryService, RecallResult
 from ling.domains.relationship import continuity
-from ling.kernel import living_hooks, turn
+from ling.kernel import living_hooks, reflection, turn
 from ling.kernel.audience import AudienceSnapshot
 from ling.kernel.context import ContextCompiler
 from ling.kernel.living_hooks import run_post_turn_metabolism
@@ -283,6 +283,10 @@ async def test_turn_records_recall_for_the_next_reaction(inputs, monkeypatch):
     monkeypatch.setattr(replan, "note_schedule_proposal", AsyncMock())
     monkeypatch.setattr(continuity, "reply_boundaries", AsyncMock(return_value=[]))
     monkeypatch.setattr(living_hooks, "scan_subject_conflicts", AsyncMock(return_value=[]))
+    # The fixture has no published settings or turn rows. Exercise recall
+    # with permission granted. The Web integration cases check that decision.
+    permission = AsyncMock(return_value=True)
+    monkeypatch.setattr(reflection, "legacy_writes_allowed", permission)
     events = []
 
     async def commit_event(self, **kwargs):
@@ -304,6 +308,7 @@ async def test_turn_records_recall_for_the_next_reaction(inputs, monkeypatch):
 
     reply = "还记得那次航海展吗？我比较喜欢喝拿铁。"
     await finish("first", "说说近况吧", reply, first.memory_ids)
+    permission.assert_awaited_once()
     assert "我比较喜欢喝拿铁" in _prompt(await inputs.compile())
     assert events[-1].payload["recalled_keys"] == ["memory-test"]
     def read_previous(statement):
