@@ -183,3 +183,20 @@ async def test_model_probe_rejects_ids_not_in_the_saved_provider_list(
     assert response.json()["ok"] is False
     assert "不在已保存" in response.json()["detail"]
     assert called is False
+
+
+async def test_catalog_timeout_is_inconclusive(logged_in: TestEnv, monkeypatch) -> None:
+    await _publish_models(logged_in)
+
+    async def timeout():
+        raise TimeoutError
+
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        logged_in.app.state.router._registry, "get", lambda _: SimpleNamespace(probe=timeout),
+    )
+    response = await logged_in.client.post("/v1/settings/providers/fake/probe")
+    assert response.status_code == 200
+    assert response.json()["status"] == "inconclusive"
+    assert response.json()["ok"] is False

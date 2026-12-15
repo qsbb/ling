@@ -2039,6 +2039,9 @@ async def probe_provider(
         "provider_id": provider_id,
         "ok": result.ok,
         "detail": result.detail,
+        "status": (
+            "inconclusive" if result.inconclusive else "available" if result.ok else "unavailable"
+        ),
         "latency_ms": latency_ms,
         "models": result.models,
         # 探测是**只读**的：不写修订、也不会把结果变成新的配置。

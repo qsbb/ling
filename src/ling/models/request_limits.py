@@ -25,6 +25,10 @@ _VIDEO_TOKENS = 4 * _IMAGE_TOKENS
 _MESSAGE_OVERHEAD = 4
 
 
+class ContextWindowExceeded(ModelError):
+    """Mandatory input leaves no space for generation. The adapter was never called."""
+
+
 def _text_tokens(text: str) -> int:
     # Roughly one token per CJK character or three ASCII bytes. Round up so
     # small IDs, short tool results and punctuation never disappear entirely.
@@ -167,7 +171,7 @@ def limit_request(
         )
     remaining = window - size
     if remaining <= 0:
-        raise ModelError(
+        raise ContextWindowExceeded(
             ModelErrorKind.unsupported,
             f"上下文窗口不足，必要输入估计需要 {size} tokens，窗口共 {window} tokens，"
             "无法预留输出。请缩短输入或检查模型窗口设置。",

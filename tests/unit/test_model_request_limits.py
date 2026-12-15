@@ -414,3 +414,21 @@ async def test_probe_uses_smallest_applicable_limit_and_reports_local_failure(se
     assert len(sent) == 3
     assert [b["max_tokens"] for b in sent[:2]] == [31, router.MODEL_PROBE_MAX_TOKENS]
     assert 0 < sent[2]["max_tokens"] < 80
+
+
+async def test_context_rejection_is_diagnosed_locally_for_generation_and_probe(sent, caplog):
+    caplog.set_level("INFO", logger="ling.diagnostics")
+    cfg = _config(ProviderModel("short", context_window_tokens=2))
+    router = _router()
+    with pytest.raises(ModelError, match="上下文窗口不足"):
+        await _run(router, cfg)
+    assert (await router.probe_model(cfg, "p", "short")).inconclusive
+    assert not sent
+    rows = [r.diagnostic for r in caplog.records if getattr(r, "event_name", "") == "diagnostic"]
+    assert [r["action"] for r in rows] == ["candidate", "probe"]
+    for row in rows:
+        assert row["called"] is False and row["stage"] == "context"
+        assert row["code"] == "context_window_exceeded"
+        assert "供应商管理" in row["advice"]
+    assert CURRENT.content not in caplog.text
+    assert "上下文窗口不足 · 未发起请求" in caplog.text

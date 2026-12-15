@@ -41,7 +41,8 @@
         "string"
       ],
       "ok": "boolean",
-      "provider_id": "string"
+      "provider_id": "string",
+      "status": "string"
     },
     "media_type": "application/json",
     "operation": "POST /v1/settings/providers/{provider_id}/probe",

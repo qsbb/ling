@@ -20,7 +20,7 @@ from ling.models import call_evidence
 from ling.models.http_evidence import transport_code
 from ling.models.quota import TokenQuotaStore, estimate_tokens_for
 from ling.models.registry import ProviderRegistry, UnknownProviderError
-from ling.models.request_limits import limit_request
+from ling.models.request_limits import ContextWindowExceeded, limit_request
 from ling.models.tool_wire import ToolEndpointRejected, ToolOptionRejected
 from ling.ops.diagnostics import current_operation, current_trace, new_ref, record, scope
 from ling.ports.config import EffectiveConfig, ProfileBinding, ProviderConfig
@@ -453,9 +453,11 @@ class ModelRouter:
                     # Start from the authorized input for *this* attempt, after
                     # before_fallback has had a chance to refresh the action menu.
                     request = limit_request(request, pcfg, evidence=step)
-                except ModelError as exc:
+                except ContextWindowExceeded as exc:
                     # Local budget failure. No upstream call, quota or breaker penalty.
                     evidence["result"] = step["result"] = "context_window_exceeded"
+                    record("model", "candidate", "failed", stage="context", code="context_window_exceeded",
+                           called=False, **fields)
                     last_error = exc
                     continue
             outcome = StreamOutcome(target=target, fallback_used=index > 0)
@@ -691,7 +693,7 @@ class ModelRouter:
         try:
             return await asyncio.wait_for(provider.probe(), timeout=15.0)
         except TimeoutError:
-            return ProbeResult(ok=False, detail="连接检查超时")
+            return ProbeResult(ok=False, detail="连接检查超时", inconclusive=True)
         except Exception as exc:  # noqa: BLE001
             return ProbeResult(ok=False, detail=f"连接检查失败: {type(exc).__name__}")
 
@@ -700,7 +702,12 @@ class ModelRouter:
     ) -> ProbeResult:
         """Verify visible text with one bounded request; do not retry or fall back."""
         with scope(call_id=new_ref(), provider_id=provider_id, model_id=model_id, revision=config.revision):
-            result = await self._probe_model(config, provider_id, model_id)
+            try:
+                result = await self._probe_model(config, provider_id, model_id)
+            except ContextWindowExceeded as exc:
+                record("model", "probe", "failed", stage="context", code="context_window_exceeded",
+                       called=False)
+                return ProbeResult(ok=False, detail=exc.message, inconclusive=True)
             record("model", "probe", "succeeded" if result.ok else "failed",
                    stage="generation", duration_ms=result.latency_ms)
             return result
@@ -724,10 +731,7 @@ class ModelRouter:
             config_revision=config.revision,
             timeout_seconds=min(cfg.timeout_seconds, 30.0),
         )
-        try:
-            request = limit_request(request, cfg)
-        except ModelError as exc:
-            return ProbeResult(ok=False, detail=exc.message, inconclusive=True)
+        request = limit_request(request, cfg)
         stream = provider.stream(request)
         started = time.monotonic()
         try:

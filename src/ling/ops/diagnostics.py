@@ -189,6 +189,7 @@ _REASONS = {
     "model_chose_silence": "已选择不回复",
     "model_deferred": "已选择稍后回复",
     "provider_timeout": "模型请求超时",
+    "context_window_exceeded": "上下文窗口不足",
     "group_generation_timeout": "回复生成超时",
     "generation_timeout_pending_delivery": "生成超时，等待续发核对",
     "provider_error": "模型调用失败",
@@ -332,7 +333,7 @@ def description(data: dict[str, Any]) -> tuple[str, str]:
     elif "timeout" in code and not reason:
         reason = "等待超时"
     message = f"{label} · {reason or OUTCOMES[outcome]}"
-    if data.get("called") is False and action == "candidate":
+    if data.get("called") is False and action in {"candidate", "probe"}:
         message += " · 未发起请求"
     if data.get("output_chars") == 0:
         message += " · 正文 0 字"
@@ -348,7 +349,9 @@ def description(data: dict[str, Any]) -> tuple[str, str]:
     elif action == "graph_rebuild" and outcome in FAILURES:
         advice = "分别核对记忆整理和星图构建结果。已提交的整理无需重复执行。"
     elif outcome in FAILURES:
-        if http in (401, 403) or code in {"secret_missing", "unauthorized"}:
+        if code == "context_window_exceeded":
+            advice = "请缩短本次输入或在供应商管理中核对该型号的上下文窗口。"
+        elif http in (401, 403) or code in {"secret_missing", "unauthorized"}:
             advice = "核对当前实例使用的凭据和权限。"
         elif http == 429:
             advice = "对端正在限流。请核对配额、并发和重试间隔。"
