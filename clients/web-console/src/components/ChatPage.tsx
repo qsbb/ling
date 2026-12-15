@@ -138,6 +138,7 @@ export function ChatPage({
   });
 
   const listRef = useRef<HTMLDivElement | null>(null);
+  const [typingVisible, setTypingVisible] = useState(false);
   const stickToBottom = useRef(true);
   const followTyping = useCallback(() => {
     const node = listRef.current;
@@ -601,6 +602,7 @@ export function ChatPage({
         onMove={chat.moveSession}
         unreadBySession={chat.unreadBySession}
         lastPreviewBySession={chat.lastPreviewBySession}
+        currentTyping={typingVisible}
         onArchive={chat.archiveSession}
         onUnarchive={chat.unarchiveSession}
         onMarkRead={chat.markSessionRead}
@@ -870,6 +872,7 @@ export function ChatPage({
                 messages={chat.messages}
                 typing={chat.typing}
                 onTypingProgress={followTyping}
+                onTypingChange={setTypingVisible}
                 actorAvatarUrl={platform ? session?.actor_avatar_url : null}
                 receiveOnly={Boolean(session?.receive_only)}
                 activeTurn={chat.activeTurn}

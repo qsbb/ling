@@ -289,6 +289,7 @@ export interface SessionSidebarProps {
   onMove: (sessionId: string, anchorId: string, before: boolean) => Promise<void>;
   unreadBySession?: Record<string, number>;
   lastPreviewBySession?: Record<string, string>;
+  currentTyping?: boolean;
   onArchive?: (sessionId: string) => Promise<void>;
   onUnarchive?: (sessionId: string) => Promise<void>;
   onMarkRead?: (sessionId: string) => void;
@@ -353,6 +354,7 @@ export function SessionSidebar({
   onMove,
   unreadBySession,
   lastPreviewBySession,
+  currentTyping,
   onArchive,
   onUnarchive,
   onMarkRead,
@@ -665,7 +667,9 @@ export function SessionSidebar({
                     : 0;
               const serverPreview = (session.last_message_preview ?? '').trim();
               const localPreview = (lastPreviewBySession?.[session.session_id] ?? '').trim();
-              const previewText = active ? localPreview || serverPreview : serverPreview || localPreview;
+              const previewText = active && currentTyping
+                ? '正在输入…'
+                : active ? localPreview || serverPreview : serverPreview || localPreview;
               const activityTime = session.last_message_at || session.updated_at;
               const tone = sessionAvatarTone(session, heading);
               return (

@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useRef, useState } from 'react';
+import { Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { copyPlainText } from '../clipboard';
 import { formatClock, formatDateTime, formatModelLabel } from '../format';
 import { retryLabel } from '../errors';
@@ -86,6 +86,7 @@ export interface DialogueRow {
 export interface MessageListProps {
   typing?: TypingTarget | null;
   onTypingProgress?: () => void;
+  onTypingChange?: (busy: boolean) => void;
   receiveOnly?: boolean;
   messages: UiMessage[];
   activeTurn: TurnView | null;
@@ -666,21 +667,29 @@ function MediaTokens({
   );
 }
 
-function TypingBody({ text, speed, own, streaming, onProgress }: {
+function TypingBody({ text, speed, own, streaming, onProgress, onTypingChange }: {
   text: string;
   speed: number;
   own: boolean;
   streaming: boolean;
   onProgress?: () => void;
+  onTypingChange?: (busy: boolean) => void;
 }) {
   const { shown, skip } = useTypingText(text, speed, onProgress);
   const typing = shown.length < text.length;
+  const busy = typing || streaming;
+  // 在绘制前遮住会话摘要。即使终帧已经入库，气泡也可能还有内容没播完。
+  useLayoutEffect(() => {
+    if (!busy || !onTypingChange) return;
+    onTypingChange(true);
+    return () => onTypingChange(false);
+  }, [busy, onTypingChange]);
   return (
     <>
-      <span className="message__text" aria-busy={typing || streaming}>
+      <span className="message__text" aria-busy={busy}>
         <MediaTokens text={shown} own={own} />
       </span>
-      {typing || streaming ? <span className="caret" aria-hidden="true" /> : null}
+      {busy ? <span className="caret" aria-hidden="true" /> : null}
       {typing && !streaming ? (
         <button type="button" className="message__show-all" onClick={skip}>显示全文</button>
       ) : null}
@@ -991,6 +1000,7 @@ function buildQuoteExcerpt(text: string): string {
 export function MessageList({
   typing,
   onTypingProgress,
+  onTypingChange,
   receiveOnly = false,
   messages,
   activeTurn,
@@ -1711,7 +1721,8 @@ export function MessageList({
                         ) : null}
                         {interleaved ? null : displayBodyText && target ? (
                           <TypingBody text={displayBodyText} speed={target.charsPerSecond}
-                            own={row.own} streaming={streaming} onProgress={onTypingProgress} />
+                            own={row.own} streaming={streaming} onProgress={onTypingProgress}
+                            onTypingChange={onTypingChange} />
                         ) : displayBodyText ? (
                           <span className="message__text">
                             <MediaTokens text={displayBodyText} own={row.own} />

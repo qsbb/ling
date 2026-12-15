@@ -23,6 +23,7 @@ import { useChat } from './useChat';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { bubbleText, stripSpeechArtifacts } from './displayText';
 import { MessageList } from './components/MessageList';
+import { ChatPage } from './components/ChatPage';
 import type { UiMessage } from './useChat';
 
 vi.mock('./personaName', () => ({ usePersonaName: () => '灵' }));
@@ -206,6 +207,38 @@ describe('Web 实时回复的打字节奏', () => {
     const reduced = renderHook(() => useTypingText('无需等待', 10));
     expect(reduced.result.current.shown).toBe('无需等待');
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('气泡还在打字时，侧栏正文和悬停提示都不抢先展示回复', async () => {
+    const user = { ...USER_MESSAGE, handled_as: 'replied', handled_reason: null };
+    const actor = { ...user, role: 'actor', message_id: 'm2', sequence: 2, text: '好呀，等我一下！' };
+    let sent = false;
+    installRoutes({
+      frames: () => {
+        sent = true;
+        return sseBody([
+          { event: 'turn.started', data: { turn_id: TURN_ID, user_message: user, typing_chars_per_second: 0.1 } },
+          { event: 'delta', data: { turn_id: TURN_ID, text: actor.text } },
+          { event: 'turn.completed', data: { turn_id: TURN_ID, state: 'completed', message: actor, decision: 'reply' } },
+        ]);
+      },
+      messagesAfter: () => sent ? [user, actor] : [],
+    });
+    const page = render(<ChatPage mode="agent" sessionId={SESSION_ID} sidebarOpen
+      user={{ id: 'u', username: 'demo', role: 'owner', subject_id: 'demo', display_name: '测试' }}
+      onCloseSidebar={vi.fn()} onTestMode={vi.fn()} onOpenSettings={vi.fn()} />);
+    const composer = () => page.container.querySelector<HTMLTextAreaElement>('.composer__input');
+    await waitFor(() => expect(composer()?.disabled).toBe(false));
+    fireEvent.change(composer()!, { target: { value: user.text } });
+    fireEvent.click(page.container.querySelector('.composer__send')!);
+    const skip = await page.findByRole('button', { name: '显示全文' });
+    const preview = () => page.container.querySelector<HTMLElement>('.session__preview');
+    expect(page.container.querySelector('[data-role="actor"] .message__text')?.textContent).toBe('好');
+    expect(preview()?.textContent).toBe('正在输入…');
+    expect(preview()?.title).toBe('正在输入…');
+    fireEvent.click(skip);
+    await waitFor(() => expect(preview()?.textContent).toBe(actor.text));
+    expect(preview()?.title).toBe(actor.text);
   });
 
   it('实时首段先显示，终帧和历史合并不抢跑，显示全文不触发第二次发送', async () => {
