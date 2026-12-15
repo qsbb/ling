@@ -355,7 +355,15 @@ interface PumpOptions {
   sendOptions?: SendTurnOptions;
 }
 
+/** 一次实时回复的显示目标。历史页把本地 key 替换为消息 ID 后仍接着打字。 */
+export interface TypingTarget {
+  actorKey: string;
+  messageId: string | null;
+  charsPerSecond: number;
+}
+
 export interface ChatState {
+  typing?: TypingTarget | null;
   sessions: SessionRecord[];
   currentId: string | null;
   messages: UiMessage[];
@@ -535,6 +543,7 @@ export function useChat(
   const [messages, setMessages] = useState<UiMessage[]>([]);
   const [activeTurn, setActiveTurn] = useState<TurnView | null>(null);
   const [live, setLive] = useState<LiveTurn | null>(null);
+  const [typing, setTyping] = useState<TypingTarget | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
   const [bootstrapping, setBootstrapping] = useState(true);
   const [loadingMessages, setLoadingMessages] = useState(false);
@@ -993,6 +1002,7 @@ export function useChat(
     abortRef.current = null;
     commitLive(null);
     setActiveTurn(null);
+    setTyping(null);
     setMessages([]);
     setCurrentId(null);
     currentIdRef.current = null;
@@ -1159,6 +1169,7 @@ export function useChat(
       const { kind, sessionId, actorKey, userKey, clientTurnId } = options;
       const controller = new AbortController();
       abortRef.current = controller;
+      setTyping(null);
       let turnId = options.turnId;
       let accumulated = '';
       let terminal = false;
@@ -1260,6 +1271,14 @@ export function useChat(
               ? 'stopped'
               : 'failed';
         const finalState = (data.state ?? fallbackState) as TurnState;
+        setTyping((target) => {
+          if (target?.actorKey !== actorKey) return target;
+          if (finalState !== 'completed' || serverMessage?.output_modality === 'voice'
+              || !(serverMessage ? serverMessage.text : accumulated)) {
+            return null;
+          }
+          return serverMessage ? { ...target, messageId: serverMessage.message_id } : target;
+        });
 
         if (eventName === 'turn.failed') {
           const explained = explainError(
@@ -1431,6 +1450,10 @@ export function useChat(
         switch (event.event) {
           case 'turn.started': {
             const data = event.data as unknown as TurnStartedData;
+            const speed = data.typing_chars_per_second;
+            if (!data.replayed && typeof speed === 'number' && speed >= 0.1 && speed <= 100) {
+              setTyping({ actorKey, messageId: null, charsPerSecond: speed });
+            }
             if (typeof data.turn_id === 'string') turnId = data.turn_id;
             if (typeof data.test_mode === 'boolean') onTestMode(data.test_mode);
             if (data.user_message) {
@@ -1903,6 +1926,7 @@ export function useChat(
     const turnId = current?.turnId ?? activeTurnRef.current?.turn_id ?? null;
     if (!turnId) return;
     if (current) {
+      setTyping(null);
       commitLive({ ...current, state: 'stopping', stopRequested: true });
       const stoppingKey = current.actorKey;
       setMessages((prev) =>
@@ -2201,6 +2225,7 @@ export function useChat(
     sessions,
     currentId,
     messages,
+    typing,
     activeTurn,
     live,
     notice,

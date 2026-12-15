@@ -162,6 +162,19 @@
   align-items: flex-end;
 }
 
+.message__show-all {
+  display: block;
+  margin-top: 4px;
+  padding: 4px 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.message__show-all:hover { text-decoration: underline; }
+
 .message__bubble {
   min-width: 0;
   max-width: 100%;

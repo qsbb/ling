@@ -4,7 +4,8 @@ import { formatClock, formatDateTime, formatModelLabel } from '../format';
 import { retryLabel } from '../errors';
 import { usePersonaName } from '../personaName';
 import type { RecallProposalView } from '../recall';
-import type { LiveTurn, UiMessage } from '../useChat';
+import type { LiveTurn, TypingTarget, UiMessage } from '../useChat';
+import { useTypingText } from './chat/useTypingText';
 import type { MessageAttachment, TurnView } from '../types';
 import { ChatContextMenu, type ContextMenuItem } from './chat/ChatContextMenu';
 import { QuoteBlock, parseQuotedMessageText, type QuoteReference } from './chat/QuoteBlock';
@@ -83,6 +84,8 @@ export interface DialogueRow {
 }
 
 export interface MessageListProps {
+  typing?: TypingTarget | null;
+  onTypingProgress?: () => void;
   receiveOnly?: boolean;
   messages: UiMessage[];
   activeTurn: TurnView | null;
@@ -663,6 +666,28 @@ function MediaTokens({
   );
 }
 
+function TypingBody({ text, speed, own, streaming, onProgress }: {
+  text: string;
+  speed: number;
+  own: boolean;
+  streaming: boolean;
+  onProgress?: () => void;
+}) {
+  const { shown, skip } = useTypingText(text, speed, onProgress);
+  const typing = shown.length < text.length;
+  return (
+    <>
+      <span className="message__text" aria-busy={typing || streaming}>
+        <MediaTokens text={shown} own={own} />
+      </span>
+      {typing || streaming ? <span className="caret" aria-hidden="true" /> : null}
+      {typing && !streaming ? (
+        <button type="button" className="message__show-all" onClick={skip}>显示全文</button>
+      ) : null}
+    </>
+  );
+}
+
 // A connector's display text includes markers at the original segment positions.
 const PLATFORM_MARKERS: Record<string, string> = {
   图片: 'image', 表情: 'face', 表情包: 'sticker', 语音: 'voice',
@@ -964,6 +989,8 @@ function buildQuoteExcerpt(text: string): string {
 }
 
 export function MessageList({
+  typing,
+  onTypingProgress,
   receiveOnly = false,
   messages,
   activeTurn,
@@ -1393,6 +1420,10 @@ export function MessageList({
             !message.recalledAt;
 
           const isActor = message.role === 'actor';
+          const target = typing && isActor && !message.recalledAt && message.outputModality !== 'voice'
+            && (streaming || message.state === 'completed')
+            && (typing.messageId ? typing.messageId === message.messageId : typing.actorKey === message.key)
+            ? typing : null;
           const isHighlighted = Boolean(
             highlightMessageId && message.messageId === highlightMessageId,
           );
@@ -1423,7 +1454,7 @@ export function MessageList({
             message.state === 'stopped';
 
           return (
-            <Fragment key={message.key}>
+            <Fragment key={target ? `typing-${target.actorKey}` : message.key}>
               {showDivider && dividerLabel ? (
                 <li
                   className="messages__time-divider"
@@ -1678,7 +1709,10 @@ export function MessageList({
                             onPreviewImage={onPreviewImage}
                           />
                         ) : null}
-                        {interleaved ? null : displayBodyText ? (
+                        {interleaved ? null : displayBodyText && target ? (
+                          <TypingBody text={displayBodyText} speed={target.charsPerSecond}
+                            own={row.own} streaming={streaming} onProgress={onTypingProgress} />
+                        ) : displayBodyText ? (
                           <span className="message__text">
                             <MediaTokens text={displayBodyText} own={row.own} />
                           </span>
@@ -1703,7 +1737,7 @@ export function MessageList({
                         ) : (
                           <span className="message__empty">（无内容）</span>
                         )}
-                        {streaming && message.text ? <span className="caret" aria-hidden="true" /> : null}
+                        {!target && streaming && message.text ? <span className="caret" aria-hidden="true" /> : null}
                       </div>
                     </div>
                   )}

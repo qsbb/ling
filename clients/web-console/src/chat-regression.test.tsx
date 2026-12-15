@@ -16,7 +16,8 @@
  * `turn.finished`，**没有** `decision`。如果测试直接用 `turn.completed`
  * 假装回放，就会证明一个后端不会给出的形状——那种"绿"是假的。
  */
-import { act, cleanup, renderHook, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, renderHook, waitFor } from '@testing-library/react';
+import { useTypingText } from './components/chat/useTypingText';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { useChat } from './useChat';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -152,6 +153,109 @@ async function mountChat() {
   });
   return view;
 }
+
+describe('Web 实时回复的打字节奏', () => {
+  afterEach(() => { vi.useRealTimers(); });
+
+  it.each([2.5, 5, 10, 20])('每秒 %s 字，后续增量不重置下一字的时间', (speed) => {
+    vi.useFakeTimers();
+    const interval = 1000 / speed;
+    const view = renderHook((text) => useTypingText(text, speed), { initialProps: '看' });
+    expect(view.result.current.shown).toBe('看');
+    act(() => vi.advanceTimersByTime(interval / 2));
+    view.rerender('看👩🏽‍💻好');
+    act(() => vi.advanceTimersByTime(interval / 2 - 1));
+    expect(view.result.current.shown).toBe('看');
+    act(() => vi.advanceTimersByTime(1));
+    expect(view.result.current.shown).toBe('看👩🏽‍💻');
+    act(() => vi.advanceTimersByTime(interval));
+    expect(view.result.current.shown).toBe('看👩🏽‍💻好');
+  });
+
+  it('逗号、句末和换行后逐级延长停顿，连续标点不会停两次', () => {
+    vi.useFakeTimers();
+    const text = '等，来！？好\n走';
+    const view = renderHook(() => useTypingText(text, 10));
+    const next = (expected: string) => {
+      const before = performance.now();
+      act(() => vi.advanceTimersToNextTimer());
+      expect(view.result.current.shown).toBe(expected);
+      return performance.now() - before;
+    };
+    const base = next('等，');
+    const comma = next('等，来');
+    expect(next('等，来！')).toBe(base);
+    expect(next('等，来！？')).toBe(base);
+    const sentence = next('等，来！？好');
+    expect(next('等，来！？好\n')).toBe(base);
+    const newline = next(text);
+    expect(comma).toBeGreaterThan(base);
+    expect(sentence).toBeGreaterThan(comma);
+    expect(newline).toBeGreaterThan(sentence);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('终帧更正已显示的正文后不再补出旧内容，减少动态时直接显示', () => {
+    vi.useFakeTimers();
+    const view = renderHook((text) => useTypingText(text, 10), { initialProps: '旧的草稿' });
+    expect(view.result.current.shown).toBe('旧');
+    view.rerender('新的答复');
+    act(() => vi.advanceTimersByTime(1000));
+    expect(view.result.current.shown).toBe('新的答复');
+    vi.stubGlobal('matchMedia', () => ({ matches: true }));
+    const reduced = renderHook(() => useTypingText('无需等待', 10));
+    expect(reduced.result.current.shown).toBe('无需等待');
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('实时首段先显示，终帧和历史合并不抢跑，显示全文不触发第二次发送', async () => {
+    const answer = '谢谢你。\n明天再聊吧。';
+    const user = { ...USER_MESSAGE, handled_as: 'replied', handled_reason: null };
+    const actor = { ...user, message_id: 'm2', sequence: 2, role: 'actor', text: answer };
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
+    let done = false;
+    const calls = installRoutes({
+      frames: () => new Response(new ReadableStream({ start(c) { controller = c; } })),
+      messagesAfter: () => done ? [user, actor] : [],
+    });
+    const frame = (event: string, value: object) => controller.enqueue(
+      new TextEncoder().encode(`event: ${event}\ndata: ${JSON.stringify({turn_id: TURN_ID, ...value})}\n\n`),
+    );
+    const view = await mountChat();
+    act(() => view.result.current.send('在吗'));
+    await waitFor(() => expect(controller).toBeDefined());
+    const renderList = () => {
+      const { messages, live, typing } = view.result.current;
+      return <MessageList messages={messages} live={live} typing={typing} activeTurn={null}
+        loading={false} onRetry={vi.fn()} onResend={vi.fn()} onStop={vi.fn()} onOpenSettings={vi.fn()} />;
+    };
+    await act(async () => {
+      frame('turn.started', { state: 'streaming', user_message: user, typing_chars_per_second: 0.1 });
+      frame('delta', { text: '谢谢你。' });
+    });
+    const list = render(renderList());
+    const visible = () => list.container.querySelector('[data-role="actor"] .message__text')?.textContent;
+    expect(visible()).toBe('谢');
+    await act(async () => {
+      done = true;
+      frame('turn.completed', { state: 'completed', message: actor });
+      controller.close();
+    });
+    await waitFor(() => expect(view.result.current.messages.at(-1)?.key).toBe('m2'));
+    list.rerender(renderList());
+    expect(view.result.current.messages.at(-1)?.text).toBe(answer);
+    expect(visible()).toBe('谢');
+    fireEvent.click(list.getByRole('button', { name: '显示全文' }));
+    expect(visible()).toBe(answer);
+    expect(list.container.querySelectorAll('[data-role="actor"]')).toHaveLength(1);
+    expect(calls.filter(c => c.includes('POST') && c.includes('/turns'))).toHaveLength(1);
+    list.unmount();
+    view.unmount();
+    const history = await mountChat();
+    expect(history.result.current.typing).toBeNull();
+    expect(history.result.current.messages.at(-1)?.text).toBe(answer);
+  });
+});
 
 describe('沉默轮次（实时 SSE）', () => {
   it('拆掉空回复气泡、保留用户消息、理由挂在用户消息上', async () => {

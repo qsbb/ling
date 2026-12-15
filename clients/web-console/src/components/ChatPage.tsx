@@ -139,6 +139,10 @@ export function ChatPage({
 
   const listRef = useRef<HTMLDivElement | null>(null);
   const stickToBottom = useRef(true);
+  const followTyping = useCallback(() => {
+    const node = listRef.current;
+    if (node && stickToBottom.current) node.scrollTop = node.scrollHeight;
+  }, []);
   /**
    * 往上分页时保住阅读位置。
    * 新内容拼在前面，浏览器会把同一批 DOM 整体往下推 delta，补回差值避免跳动。
@@ -864,6 +868,8 @@ export function ChatPage({
             ) : (
               <MessageList
                 messages={chat.messages}
+                typing={chat.typing}
+                onTypingProgress={followTyping}
                 actorAvatarUrl={platform ? session?.actor_avatar_url : null}
                 receiveOnly={Boolean(session?.receive_only)}
                 activeTurn={chat.activeTurn}

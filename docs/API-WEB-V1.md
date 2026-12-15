@@ -76,7 +76,7 @@ OneBot 会话的 `avatar_url` 是已知对端的腾讯头像地址：私聊对�
 
 ```
 event: turn.started
-data: {"turn_id":"turn_...","user_message":{ChatMessage},"state":"streaming","decision":"pending"}
+data: {"turn_id":"turn_...","user_message":{ChatMessage},"state":"streaming","decision":"pending","typing_chars_per_second":10}
 
 event: delta
 data: {"text":"嗯"}
@@ -91,6 +91,10 @@ data: {"turn_id":"turn_...","error":{"code":"provider_timeout","message":"...","
 从 0.3.0 起，`turn.started` 的 `decision` 除了 `reply` 和 `silence`，还可能为 `pending`。
 这表示本次私聊由主对话模型同时决定是否开口和回复内容，轮次的 `state` 仍是 `streaming`。
 客户端可以显示等待状态，收到 `delta` 后再逐段显示文字。
+
+新生成和重试的 `turn.started` 带有该次人设快照的 `typing_chars_per_second`。
+客户端依此控制可见文字的显示速度，不阻塞事件消费。需要核对后才能公开的回复
+可能到终帧才有正文。幂等回放、历史消息和语音不重播打字效果。
 
 - `turn.completed` 的 `decision="silence"` 表示选择沉默，无需创建空回复气泡。
 - 若先收到 `turn.deferred`，请用其中的 `due_at` 显示延后安排。随后到达的 `turn.completed`
@@ -577,6 +581,7 @@ activated_at, error_code, error_safe, ack_count, expected_count}`：
   "revision": 3,
   "name": "persona_温柔-a1b2c3",
   "display_name": "温柔",
+  "typing_chars_per_second": 10,
   "system_prompt": "……",
   "traits": {"tone": "偏冷"},
   "boundaries": ["不编造现实履历"],
@@ -588,7 +593,7 @@ activated_at, error_code, error_safe, ack_count, expected_count}`：
 
 `PersonaListItem`（列表页一张卡）：`{persona_id, revision, name, display_name,
 is_active, has_content, system_prompt_chars, trait_count, boundary_count,
-scenario_count, published}`。
+scenario_count, published, typing_chars_per_second}`。
 
 - `is_active`：就是当前激活的那一套（判据只能有一份，所以由服务端算）；
 - `has_content` 用于卡片展示，检查原有人设内容及群聊可用的已发布档案条目。
@@ -596,11 +601,15 @@ scenario_count, published}`。
   要正文点开详情。
 
 `POST /v1/personas` 请求体（全部可选）：`{display_name?, system_prompt?, traits?,
-boundaries?, scenario_prompts?}`。`persona_id` **由服务端生成**：
+boundaries?, scenario_prompts?, typing_chars_per_second?}`。`persona_id` **由服务端生成**：
 `persona_<display_name 转出的 slug>-<6 位随机 hex>`（中文名转不出 slug 时用
 `persona_<8 位随机 hex>`）。用可读前缀 + 随机后缀的理由：id 会出现在 URL、日志、
 `actor_events.persona_id` 与窗口里，纯 uuid 排查时认不出是谁；纯 slug 则会
 "删除重建后 id 复用"，让历史事件被误认成新人格。
+
+创建和更新人设时，`typing_chars_per_second` 接受 0.1 至 100 的 JSON 数字，单位是字/秒。
+新建时省略该字段或从旧版本升级时取 10，部分更新省略时保留原值。此设置不写入模型提示词。
+降级到迁移 `0139_diagnostics` 会移除自定义速度。
 
 删除的三种拒绝：
 
