@@ -33,6 +33,7 @@ GET 视图、审计、状态机一律不解密——它们只看 ``preview`` 与
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -343,9 +344,7 @@ def _env_baseline(
     # 而"当前 env"在生产里等价于"启动时 env"（容器不重启不会变），所以两者
     # 不冲突；真正要防的是"页面改了 DB 后又去读 env"——那是覆盖优先级的事，
     # 由这里的调用顺序保证（DB 覆盖先判）。
-    import os as _os
-
-    raw = _os.environ.get(spec.key)
+    raw = os.environ.get(spec.key)
     return raw if raw not in (None, "") else None
 
 
@@ -442,7 +441,16 @@ async def resolve_field_values(
         if baseline_text not in (None, "", "[]") and not (
             spec.kind == cf.KIND_LIST and baseline_text == ""
         ):
-            source = cf.SOURCE_ENV if instance_id == DEFAULT_INSTANCE_ID else cf.SOURCE_DEFAULT
+            # OneBotConfig 也会填入协议默认值。默认 API 地址本身不能作为已接入
+            # 账号的证据，但运维显式配置了同一地址时仍要保留环境变量来源。
+            implicit_default = (
+                scope == cf.SCOPE_ONEBOT and baseline_text == spec.default
+                and not os.environ.get(spec.key)
+            )
+            source = (
+                cf.SOURCE_ENV if instance_id == DEFAULT_INSTANCE_ID and not implicit_default
+                else cf.SOURCE_DEFAULT
+            )
             value = baseline if spec.kind == cf.KIND_LIST else baseline_text
         else:
             source = cf.SOURCE_DEFAULT

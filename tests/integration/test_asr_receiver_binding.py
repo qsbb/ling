@@ -1,5 +1,6 @@
 """An ASR job must stay with the receiving account of its original window."""
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -25,6 +26,7 @@ from tests.integration.test_connector_runtime_multi_acceptance import protocol_w
         ("onebot", "mismatch_then_unknown"),
         ("onebot", "restored_login"),
         ("onebot", "config_before"),
+        ("onebot", "config_during"),
         ("onebot", "login_before"),
         ("onebot", "login_during"),
         ("qqbot", "same"),
@@ -66,11 +68,19 @@ async def test_asr_rechecks_window_receiver(logged_in, protocol_wire, monkeypatc
     async def replace_config():
         key = "LING_ONEBOT_SELF_ID" if scope == "onebot" else "LING_QQBOT_APP_ID"
         response = await wire._save(env, scope, "alpha", {key: replacement})
-        assert response.status_code == 202, response.text
         active = env.app.state.connector_runtime.connector(scope, "alpha")
-        assert active.instance_id == connector.instance_id and active.configured_account_id == replacement
         if scope == "onebot":
+            assert response.status_code == 409, response.text
+            assert response.json()["error"]["detail"] == "account_history_conflict"
+            assert active is connector and active.configured_account_id == account
+            # Simulate drift outside the settings API. Both configuration and the live
+            # login now agree on B, only the persisted window still identifies A.
+            monkeypatch.setattr(active, "_config", replace(active._config, self_id=replacement))
             monkeypatch.setattr(wire, "SELF_ID", replacement)
+            assert await active.verified_recovery_receiver(refresh=True) == replacement
+        else:
+            assert response.status_code == 202, response.text
+        assert active.instance_id == connector.instance_id and active.configured_account_id == replacement
 
     if case == "config_before":
         await replace_config()

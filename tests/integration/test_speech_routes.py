@@ -31,6 +31,10 @@ async def test_default_api_address_does_not_claim_an_installed_account(logged_in
         monkeypatch.delenv(field, raising=False)
     endpoint = "message:onebot:default"
     assert route(await read(logged_in.client), endpoint)["state"] == "unconnected"
+    # An explicitly supplied endpoint and an implicit fallback can have identical values.
+    monkeypatch.setenv("LING_ONEBOT_API_BASE", "http://127.0.0.1:5700")
+    assert route(await read(logged_in.client), endpoint)["state"] == "available"
+    monkeypatch.delenv("LING_ONEBOT_API_BASE")
     monkeypatch.setenv("LING_ONEBOT_SELF_ID", "100200300")
     assert route(await read(logged_in.client), endpoint)["state"] == "available"
 
