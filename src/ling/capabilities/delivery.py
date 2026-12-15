@@ -358,7 +358,7 @@ class DeliveryService:
         payload.update(dict(payload_extra or {}))
         onebot = connector.connector_id == "onebot" and getattr(connector, "_ling_instance_key", None)
         if onebot:
-            from ling.kernel.onebot_recovery import _account_digest
+            from ling.infra.onebot_identity import account_digest as _account_digest
 
             voice_source = getattr(connector, "group_voice_source", None)
             if message.is_group and message.attachments and voice_source:
@@ -409,7 +409,7 @@ class DeliveryService:
 
         try:
             if onebot:
-                from ling.kernel.onebot_ipc_effects import deliver
+                from ling.capabilities.onebot_ipc_effects import deliver
 
                 receipt = await deliver(connector, outbound, actor_id, subject_id, payload)
             else:
@@ -590,7 +590,7 @@ class DeliveryService:
         last = await self._latest_receipt(operation_id)
         onebot = connector.connector_id == "onebot" and getattr(connector, "_ling_instance_key", None)
         if onebot:
-            from ling.kernel.onebot_ipc_effects import can_query, check_evidence
+            from ling.capabilities.onebot_ipc_effects import can_query, check_evidence
 
             if not can_query(connector, payload):
                 return DeliveryOutcome(operation.id, OperationState.uncertain, last, "原投递账号或窗口无法核对")

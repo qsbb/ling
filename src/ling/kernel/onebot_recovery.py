@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import logging
 from collections.abc import Mapping
@@ -30,6 +29,7 @@ from ling.infra.models import (
     Window,
     utcnow,
 )
+from ling.infra.onebot_identity import account_digest as _account_digest
 from ling.kernel import onebot_group_pilot as gp
 from ling.kernel.access import check_access
 from ling.kernel.onebot_intake import admits, agreement, enabled_instances, peers
@@ -170,10 +170,6 @@ def _stable_id(value: object, *, signed: bool = False) -> str | None:
     result = str(value)
     digits = result[1:] if signed and result.startswith("-") else result
     return result if len(result) <= 32 and digits.isascii() and digits.isdecimal() else None
-
-
-def _account_digest(value: str) -> str:
-    return hashlib.sha256(("onebot-receiver:" + value).encode()).hexdigest()
 
 
 async def _lock_receiver(session: AsyncSession, actor_id: str, instance_id: str) -> None:

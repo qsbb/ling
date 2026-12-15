@@ -16,13 +16,13 @@ import websockets
 from pydantic import TypeAdapter
 from sqlalchemy import select
 
+from ling.capabilities.onebot_ipc_effects import Source, once
 from ling.contracts.v1 import DeliveryReceipt, DeliveryState
 from ling.domains.goals.service import GoalsService
 from ling.domains.identity.service import IdentityService
 from ling.infra.db import session_scope
 from ling.infra.models import OneBotEffectAttempt, Window, utcnow
 from ling.kernel import onebot_ipc as ipc
-from ling.kernel.onebot_ipc_effects import Source, once
 from ling.ports.channel import ChannelError, ChannelErrorKind, OutboundMessage
 
 pytestmark = pytest.mark.w0_web
@@ -327,7 +327,7 @@ async def test_reconcile_rejects_ambiguous_consumed_or_rebound_evidence(logged_i
 
     from ling.capabilities.delivery import DeliveryService
     from ling.infra.models import Operation
-    from ling.kernel.onebot_recovery import _account_digest
+    from ling.infra.onebot_identity import account_digest as _account_digest
 
     env = logged_in
     stamp = utcnow()
@@ -411,3 +411,50 @@ async def test_reconcile_rejects_ambiguous_consumed_or_rebound_evidence(logged_i
     assert await settle("other_window") == "succeeded"
     race = await asyncio.gather(settle("race_a"), settle("race_b"))
     assert sorted(race) == ["succeeded", "uncertain"]
+
+
+async def test_blocked_before_send_releases_only_its_own_claim(logged_in):
+    from ling.domains.proactive.dispatch import _SendProbe, _ShareBlocked
+
+    env = logged_in
+    sent = []
+
+    async def send(msg):
+        sent.append(msg.text)
+        if msg.operation_id == "lost":
+            raise RuntimeError("missing reply")
+        return DeliveryReceipt(
+            receipt_id="r4",
+            operation_id=msg.operation_id,
+            channel="onebot",
+            state=DeliveryState.sent,
+            observed_at=utcnow(),
+            platform_message_id="52",
+        )
+
+    async def revoked():
+        raise _ShareBlocked(reason="暂停")
+
+    connector = SimpleNamespace(
+        instance_id="daily",
+        configured_account_id=ACCOUNT,
+        send=send,
+        _ling_instance_key=("onebot", INSTANCE),
+    )
+    origin = Source(env.settings.actor_id, env.subject_id, "proactive", "opportunity", 0)
+    msg = OutboundMessage(
+        operation_id="original", window_ref=f"daily:private:{TARGET}", text="原稿", is_group=False
+    )
+    blocked = _SendProbe(connector, before_send=revoked)
+    with pytest.raises(_ShareBlocked):
+        await once(blocked, msg, origin, settings=env.settings)
+    assert not blocked.send_attempted and not sent
+    revised = replace(msg, operation_id="revised", text="重新决策后的草稿")
+    receipt = await once(_SendProbe(connector), revised, origin, settings=env.settings)
+    assert receipt.state == DeliveryState.sent
+    other = replace(origin, key="second")
+    for attempt in (replace(msg, operation_id="lost"), revised):
+        with pytest.raises(ChannelError) as exc:
+            await once(_SendProbe(connector), attempt, other, settings=env.settings)
+        assert exc.value.kind == ChannelErrorKind.uncertain
+    assert sent == ["重新决策后的草稿", "原稿"]

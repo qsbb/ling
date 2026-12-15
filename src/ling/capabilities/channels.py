@@ -282,7 +282,7 @@ async def load_window_connector(
             if channel == "onebot":
                 from connectors.onebot.connector import OneBotV11Connector
 
-                from ling.kernel.onebot_ipc import worker_connector
+                from ling.capabilities.onebot_ipc_client import worker_connector
 
                 bot_instance = OneBotV11Connector(ov.build_onebot_config_from(values))
                 if bot_instance.single_ws:
@@ -341,7 +341,7 @@ async def channel_connectivity(session, *, settings: object, app: Any) -> list[d
                                    or resolved.text("LING_ONEBOT_SOURCE_IPS")
                                    or resolved.text("LING_ONEBOT_WS_PORT"))
         connectors = runtime.connectors(scope) if runtime is not None else ()
-        from ling.kernel.onebot_ipc import worker_status
+        from ling.capabilities.onebot_ipc_client import worker_status
 
         proactive_ready = any(
             c.capabilities().enabled and c.capabilities().supports_proactive

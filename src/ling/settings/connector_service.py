@@ -333,7 +333,7 @@ async def _validate_account_history(
     current: dict[str, Any], values: dict[str, Any],
 ) -> None:
     from ling.infra.models import ActorAccount, OneBotRecoveryReceiver, Window
-    from ling.kernel.onebot_recovery import _account_digest
+    from ling.infra.onebot_identity import account_digest as _account_digest
 
     account = str(values.get("LING_ONEBOT_SELF_ID") or "").strip()
     previous = str(current.get("LING_ONEBOT_SELF_ID") or "").strip()

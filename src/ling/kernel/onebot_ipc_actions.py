@@ -12,6 +12,8 @@ from pydantic import TypeAdapter
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ling.capabilities.onebot_ipc_effects import Source, once
+from ling.capabilities.onebot_ipc_wire import Rejected, dispatch_guard, remaining, require
 from ling.config import Settings
 from ling.contracts.v1 import EmojiLikeAction, PokeAction
 from ling.domains.identity.service import IdentityService
@@ -31,8 +33,6 @@ from ling.infra.models import (
 )
 from ling.infra.platform_window import split_window_ref
 from ling.infra.security import SecretBox
-from ling.kernel.onebot_ipc_effects import Source, once
-from ling.kernel.onebot_ipc_wire import Rejected, dispatch_guard, remaining, require
 from ling.ports.channel import OutboundMessage, ReceiptQuery
 from ling.settings.service import published_group_reply_delivery_enabled
 
@@ -461,7 +461,7 @@ async def _validate_send(
 
 
 async def _query(settings: Settings, route: dict, operation_id: str) -> ReceiptQuery:
-    from ling.kernel.onebot_recovery import _account_digest
+    from ling.infra.onebot_identity import account_digest as _account_digest
 
     async with independent_session_scope() as db:
         op = await db.get(Operation, operation_id)

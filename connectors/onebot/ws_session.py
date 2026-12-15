@@ -132,8 +132,8 @@ class Session:
                         action != "get_login_info" and not self.verified
                     ):
                         raise _unavailable()
+                    from ling.capabilities.onebot_ipc_wire import dispatch_guard
                     from ling.kernel.onebot_group_pilot import dispatch
-                    from ling.kernel.onebot_ipc_wire import dispatch_guard
 
                     guard = dispatch_guard.get()
                     if guard and (self.key != guard[0] or time.monotonic() >= guard[1]):

@@ -93,7 +93,7 @@ from ling.infra.models import (
 from ling.infra.proactive_quota import ProactiveQuotaReservation
 from ling.infra.security import new_id
 from ling.logging_setup import emit_event
-from ling.ports.channel import ChannelConnector
+from ling.ports.channel import ChannelConnector, PreSendBlocked
 
 logger = logging.getLogger("ling.domains.proactive.dispatch")
 
@@ -697,7 +697,7 @@ async def _release_pre_send_claim(
     await session.commit()
 
 
-class _ShareBlocked(Exception):
+class _ShareBlocked(PreSendBlocked):
     def __init__(self, *, reason: str, terminal: bool = False) -> None:
         super().__init__(reason)
         self.terminal = terminal

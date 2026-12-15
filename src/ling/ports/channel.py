@@ -51,6 +51,10 @@ def delivery_text_digest(text: str) -> str:
     return "sha256:" + hashlib.sha256(normalized).hexdigest()[:32]
 
 
+class PreSendBlocked(Exception):
+    """The final business check stopped the call before the channel was invoked."""
+
+
 class ChannelErrorKind(StrEnum):
     unsupported = "unsupported_capability"
     rate_limited = "rate_limited"

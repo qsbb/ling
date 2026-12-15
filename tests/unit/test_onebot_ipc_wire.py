@@ -12,8 +12,8 @@ from pathlib import Path
 
 import pytest
 
+from ling.capabilities import onebot_ipc_wire as wire
 from ling.config import Settings
-from ling.kernel import onebot_ipc_wire as wire
 
 
 @pytest.fixture

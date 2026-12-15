@@ -12,18 +12,18 @@ from datetime import timedelta
 from typing import Any
 
 from pydantic import TypeAdapter
-from sqlalchemy import select, text, update
+from sqlalchemy import delete, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ling.capabilities.onebot_ipc_wire import proof, secret
 from ling.config import Settings, get_settings
 from ling.contracts.v1 import DeliveryReceipt, DeliveryState
 from ling.infra.db import independent_session_scope
 from ling.infra.models import DeliveryReceiptRow, Operation, utcnow
 from ling.infra.models import OneBotEffectAttempt as Attempt
 from ling.infra.security import SecretBox
-from ling.kernel.onebot_ipc_wire import proof, secret
-from ling.ports.channel import ChannelError, ChannelErrorKind, OutboundMessage
+from ling.ports.channel import ChannelError, ChannelErrorKind, OutboundMessage, PreSendBlocked
 
 
 @dataclass(frozen=True)
@@ -207,6 +207,21 @@ async def once(
     except ChannelError as exc:
         await settle("unknown" if exc.kind == ChannelErrorKind.uncertain else "refused")
         raise
+    except PreSendBlocked:
+        # Only the proactive guard can prove this happened before entering
+        # the connector. Release exactly our claim so a revised draft may run.
+        if origin.kind == "proactive" and getattr(connector, "send_attempted", None) is False:
+            async with independent_session_scope() as db:
+                await db.execute(
+                    delete(Attempt).where(
+                        Attempt.effect_key == key,
+                        Attempt.claim == claim,
+                        Attempt.state == "dispatching",
+                    )
+                )
+            raise
+        await settle("unknown")
+        raise uncertain() from None
     except Exception:
         await settle("unknown")
         raise uncertain() from None
@@ -220,7 +235,7 @@ async def once(
 async def deliver(
     connector: Any, msg: OutboundMessage, actor: str, subject: str | None, payload: dict
 ) -> DeliveryReceipt:
-    from ling.kernel.onebot_ipc_wire import Rejected
+    from ling.capabilities.onebot_ipc_wire import Rejected
 
     origin = identify(actor, subject, payload)
     token = source.set(origin)
@@ -235,8 +250,8 @@ async def deliver(
 
 
 def can_query(connector: Any, payload: dict) -> bool:
+    from ling.infra.onebot_identity import account_digest as _account_digest
     from ling.infra.platform_window import split_window_ref
-    from ling.kernel.onebot_recovery import _account_digest
 
     account = connector.configured_account_id
     parts = split_window_ref(payload.get("window_ref") or "")
