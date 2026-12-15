@@ -952,13 +952,65 @@ NapCat 未返回可用地址时会说明没能打开。QQ 私聊文件目前只�
 前者不该发生文件下载，后者需确认回的是正文而非文件名。旧文件若没有真实可查的原消息 ID 或已撤回，
 不会按文件名、上传通知或时间猜测目标。只在本地替身上测通，不代表生产实例的文件下载域名已可用。
 
-OneBot V11 是 NapCat / Lagrange / go-cqhttp 共同实现的协议。ling 提供
-`POST /v1/onebot/events` 作为**事件上报地址**。
-
 ### 6.1 配置
+
+#### 推荐接法 · 一条反向 WebSocket
+
+在「渠道与设备 → 接入 → OneBot」新建一个账号，选择反向 WebSocket 和共享端口。填入机器人 QQ 号并保存、启用。
+在 NapCat 的网络配置中只需建一个 **WebSocket 客户端**，粘贴这个实例的地址。请按部署情况替换主机、端口和实例名。
+
+```text
+ws://192.0.2.10:6520/v1/onebot/instances/daily/ws
+```
+
+同一条通用连接接收事件、发起 OneBot 动作并等待各自的回执。可以留空 QQ 号先识别账号，确认并保存后才允许收发。
+同一个账号的私聊、群聊共用一个实例。账号核对通过后，请从允许的联系人发来新消息，核对页面里的接收记录。
+等待自然回复的发送回执，角色也可能决定稍后看或不回复。显示账号已核对只代表只读接口可用，不能推断已有消息到达、群参与获准或对方已读。
+
+默认实例也可通过环境配置，非默认实例请使用控制台。默认实例的地址路径使用 `default`，路径中的实例名与账号命名空间
+`LING_ONEBOT_INSTANCE_ID` 分开管理。共享端口沿用 Web 服务的端口映射，无需发布 6799。
+
+```bash
+LING_ONEBOT_TRANSPORT=reverse_ws
+LING_ONEBOT_WS_LISTENER=shared
+LING_ONEBOT_SELF_ID=100200300
+LING_ONEBOT_WS_TOKEN=
+LING_ONEBOT_SOURCE_IPS=
+```
+
+| 选择 | NapCat 网络配置 | Ling 的关键设置 |
+| --- | --- | --- |
+| 反向 WS 共享 Web 端口 | 一个 WS 客户端 | `reverse_ws` 和 `shared`，使用完整实例路径 |
+| 反向 WS 独立端口 | 一个 WS 客户端 | `reverse_ws` 和 `dedicated`，指定监听主机与端口 |
+| 正向 WS | 一个 WS 服务器 | `forward_ws` 和 `LING_ONEBOT_WS_URL`，可另设 `LING_ONEBOT_WS_CLIENT_TOKEN` |
+| HTTP 上报 | 一个 HTTP 客户端和一个 HTTP 服务器 | `http`，上报和调用分开配置 |
+| 保留已有组合 | 保持原样 | 未设置模式或选 `legacy` 时保留原有入口，动作仍走 HTTP |
+
+本机或受信私网直连时附加校验可留空。使用反向代理请配置 `wss://` 和 WS Token，令牌放在客户端的 Token 栏。
+共享入口不接受 URL 参数。反代请求无法证明直连 IP，不能满足直连名单。独立监听地址不得填进共享入口。
+已绑定群接收仍须满足反向 WS 的 Token、账号声明、绑定、接收授权和进程同步条件。正向模式需实测该版本会上报事件。
+
+#### 从原有的 WS 加 HTTP 切换
+
+1. 升级同一主机的 API 与 Worker，保留原来的 WS 客户端和 HTTP 服务器。先核对已保存的机器人 QQ 号。
+2. 选择与原 WS 方向一致的接法，在原连接上检查。检查只调用登录信息，核对 HTTP、WS、账号绑定与后台通路。
+   只上报事件的客户端不能通过检查。检查后若断线或超时，重新检查再保存。
+3. 迁移反向 WS 时沿用独立端口和映射。保存会短暂断开，等待 NapCat 重新连入。需要改为共享端口时，另行调整实例和 NapCat 客户端地址。
+4. 检查新事件、后台状态及自然发送的回执。确认使用的扩展也能正常工作，且其他应用不依赖 HTTP 服务后，再自行决定是否关闭 NapCat 的 HTTP 服务器。
+5. 回退时先恢复原 HTTP 服务，在控制台选回兼容模式，Ling 会核对原 HTTP 登录号。不要通过改模式补发结果未知的消息。
+
+每台主机由一个 API 进程持有连接。后台任务经同一数据目录下的 `run/onebot.sock` 借用该连接。
+API 和 Worker 需要同版本、共同的本地数据卷、相同系统用户、密钥和生效配置。分机部署或存储不支持 Unix socket 时请保留兼容模式。
+连接中断后，已经发出且没有可靠回执的动作保留待核对状态。断线期间上游未送达 Ling 的事件不保证补收。
+媒体读取仍遵循原有的受控下载规则。依赖特定 HTTP 安装签名的扩展不会自动获得 WS 资格。
+
+#### HTTP 上报的配置
+
+默认入口是 `POST /v1/onebot/events`，其他实例用 `POST /v1/onebot/instances/{实例名}/events`。单 WS 模式关闭这两类 HTTP 上报入口。
 
 ```bash
 # deploy/.env
+LING_ONEBOT_TRANSPORT=http
 LING_ONEBOT_API_BASE=http://127.0.0.1:5700   # OneBot 实现的 HTTP API
 LING_ONEBOT_ACCESS_TOKEN=                 # 可选：NapCat 的 HTTP API 启用 Token 时填写
 LING_ONEBOT_SECRET=                       # 可选：对应 NapCat httpClients[].token
@@ -1007,22 +1059,16 @@ NapCat 侧要开：
 - 上报那一条的 **`token` = `LING_ONEBOT_SECRET`**；HTTP 服务器的 `token`
   对应 `LING_ONEBOT_ACCESS_TOKEN`（两者可以相同，但必须各自对上）
 
-### 6.1.0 两种 WS 模式（以及容器部署要多做的那一步）
+### 6.1.0 独立 WS 端口的容器映射
 
-HTTP 上报要求 **NapCat 能访问到 ling**。不想让 API 绑 `0.0.0.0` 暴露在局域网时，
-有两条 WS 路：
-
-| 模式 | 谁连谁 | 配置 | 要不要发布端口 |
-| --- | --- | --- | --- |
-| **反向 WS 服务端**（推荐） | Ling 监听，NapCat 连进来 | `LING_ONEBOT_WS_PORT`；容器监听用 `LING_ONEBOT_WS_HOST=0.0.0.0`，Token 可选 | **要**（容器里另加一份 override） |
-| **WS 客户端** | Ling 主动连 NapCat 的 wsServer | `LING_ONEBOT_WS_URL=ws://<napcat>:<端口>` | **不要** |
+仅在独立监听时设置 `LING_ONEBOT_WS_PORT`，例如 6799。共享模式跳过本节。
 
 **容器部署（compose）里服务端模式的端口默认不发布**：基础 `deploy/compose.yaml`
 的 api 只发布 `${LING_PORT:-6520}:6520`。不配 WS 的部署不该多出一个对外端口，
 而 Compose 无法条件发布端口（变量留空时那条映射会变成非法条目，`up` 直接报错；
 `profiles` 只能条件启用**服务**，不能条件启用某个服务的 `ports`）。
 
-所以要用服务端模式时，复制仓库里那份现成的 override 并追加 `-f`：
+所以要用独立端口时，复制仓库里对应的 override 并追加 `-f`：
 
 ```bash
 cp deploy/compose.ws.example.yaml deploy/compose.override.ws.yaml
