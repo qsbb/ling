@@ -20,6 +20,7 @@ class FocusedChoice:
     message_id: str | None = None
     reason: str = ""
     model_calls: int = 1
+    participation: str | None = None
 
 
 @dataclass(frozen=True)

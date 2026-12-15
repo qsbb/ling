@@ -1627,7 +1627,9 @@ async def test_group_reply_limit_is_saved_applied_per_group_and_can_be_reset(
         stored = await db.scalar(select(Message.text).where(
             Message.turn_id == overflow["turn_id"], Message.role == "actor",
         ))
-    assert stored == long_text
+    # Only the platform-confirmed prefix belongs in the public conversation.
+    confirmed = fake.sent[-1]["body"]["message"][0]["data"]["text"]
+    assert stored == confirmed and stored and long_text.startswith(stored) and stored != long_text
     assert (await reply(503, int(GROUP) + 1))["parts_sent"] == 10
     reset = await logged_in.client.put(path, json={"max_parts": None}, headers=origin)
     assert reset.status_code == 200, reset.text
@@ -2108,47 +2110,45 @@ async def test_private_choice_includes_relationship(logged_in: TestEnv) -> None:
     assert "熟悉" in prompt, prompt[:300]
 
 
-async def test_group_choice_omits_relationship(logged_in: TestEnv) -> None:
-    """群聊**不能**带关系。
-
-    群窗口的 `subject_id` 指向的是角色的主人，而同一批消息可能来自不同的人。
-    把"对主人的熟悉度"当成"对说话人的熟悉度"是错误归属——
-    宁可空着，不要给她一个错的关系判断。
-    """
+@pytest.mark.parametrize("sender", [QQ_USER, "100200301"])
+async def test_group_choice_omits_relationship(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch, sender: str,
+) -> None:
+    """群里只按实际发言人核对本群印象。不能把私聊熟悉度带进来。"""
     from ling.domains.relationship.service import RelationshipService
-    from ling.infra.db import session_scope
+    from ling.kernel import relationship_review
 
     fake = FakeOneBot()
     _install(logged_in, fake)
     await _bind(logged_in)
-
     async with session_scope() as session:
-        svc = RelationshipService(session, actor_id="actor_ling")
-        state = await svc.state(logged_in.subject_id)
+        state = await RelationshipService(session, actor_id="actor_ling").state(logged_in.subject_id)
         state.familiarity = 0.9
 
-    # 默认 `group_mention_requires_reply=True` 时 @ 必回，模型根本不被问——
-    # 那样这条测试就是空的（第一次写出来就是这个毛病）。关掉它让模型参与。
     await _set_group_mention_not_required(logged_in)
+    notes = relationship_review.choice_notes
+    checked = []
 
+    async def read_notes(db, **kwargs):
+        checked.append((kwargs["subject_id"], kwargs["window_id"], kwargs["group_policy"]))
+        return await notes(db, **kwargs)
+
+    monkeypatch.setattr(relationship_review, "choice_notes", read_notes)
     stub = _ChoiceRouter(logged_in.app.state.router, respond=False, reason="先不回")
-    logged_in.app.state.router = stub
-    try:
-        await _post(
-            logged_in,
-            _event_body(
-                message_type="group", group_id=int(GROUP),
-                message="ling 在吗", raw_message="ling 在吗",
-            ),
-        )
-    finally:
-        logged_in.app.state.router = stub._inner
-
-    assert stub.choice_calls, "群聊策略已放开，模型却仍没被问"
+    monkeypatch.setattr(logged_in.app.state, "router", stub)
+    text = "[CQ:at,qq=10001]在吗"
+    result = (await _post(logged_in, _event_body(
+        message_type="group", group_id=int(GROUP), user_id=int(sender), message=text, raw_message=text,
+    ))).json()
+    assert result["decision"] == "silence" and len(stub.choice_calls) == 1
     prompt = _prompt_text(stub.choice_calls[0])
-    assert "我和这个人的关系" not in prompt, (
-        f"群聊带上了关系——那是错误归属：{prompt[:300]}"
-    )
+    assert "我和这个人的关系" not in prompt, f"群聊带上了私聊关系：{prompt[:300]}"
+    async with session_scope() as session:
+        source = await session.get(Message, result["message_id"])
+        assert source and source.sender_subject_id
+        assert (source.sender_subject_id == logged_in.subject_id) is (sender == QQ_USER)
+        assert len(checked) == 1 and checked[0][:2] == (source.sender_subject_id, source.window_id)
+        assert checked[0][2] is not None
 
 
 async def _set_group_mention_not_required(env: TestEnv) -> None:

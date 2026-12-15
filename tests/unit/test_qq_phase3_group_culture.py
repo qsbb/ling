@@ -16,7 +16,6 @@ from sqlalchemy import inspect, select
 
 from ling import worker
 from ling.api.deps import AuthContext, current_auth
-from ling.domains.attention.service import GroupAttentionScheduler
 from ling.domains.memory.group_jargon import (
     GROUP_JARGON_TOPIC,
     effective_weight,
@@ -27,7 +26,7 @@ from ling.domains.memory.group_jargon import (
     save_manual_jargon,
 )
 from ling.infra.db import session_scope
-from ling.infra.models import AttentionCursorRow, Message, OutboxEvent, Turn, Window, utcnow
+from ling.infra.models import Message, OutboxEvent, Turn, utcnow
 from ling.kernel.cadence import evaluate_group_interest
 from ling.kernel.inbound_intake import _repeat_chain
 from ling.settings.service import ConfigService
@@ -98,7 +97,7 @@ async def test_live_prompt_uses_the_exact_common_group_and_export_policy(logged_
         await save_culture_settings(session, BLOCKED, {"allow_cross_group_export": False})
 
     phrase = "火星检票和月兔开车，失效船票"
-    hit = (await _post(logged_in, _group_message(101, phrase))).json()
+    hit = (await _post(logged_in, _group_message(101, phrase, mention=True))).json()
     prompt = json.dumps(await _prompt_for(hit), ensure_ascii=False)
     assert "当前群专用解释" in prompt
     assert "共同群公开解释" in prompt
@@ -127,38 +126,36 @@ async def test_live_prompt_uses_the_exact_common_group_and_export_policy(logged_
 
 
 @pytest.mark.parametrize(("signals", "action"), [
-    ({}, "ignore"),
-    ({"topic_hit": True, "seconds_since_reply": 15}, "light_react"),
-    ({"topic_hit": True}, "defer_and_watch"),
-    ({"jargon_hit": True}, "reply"),
-    ({"jargon_hit": True, "messages_per_minute": 20}, "defer_and_watch"),
-    ({"jargon_hit": True, "seconds_since_reply": 1}, "light_react"),
+    ({}, "consider"),
+    ({"activity_level": 0.0, "messages_per_minute": 30}, "consider"),
+    ({"topic_hit": True, "seconds_since_reply": 15}, "consider"),
+    ({"topic_hit": True}, "consider"),
+    ({"jargon_hit": True, "activity_level": 1.0}, "consider"),
+    ({"jargon_hit": True, "messages_per_minute": 20}, "consider"),
+    ({"jargon_hit": True, "seconds_since_reply": 1}, "consider"),
     ({"jargon_hit": True, "quiet_hours": True}, "ignore"),
     ({"jargon_hit": True, "budget_exhausted": True}, "ignore"),
-    ({"addressed": True, "budget_exhausted": True}, "reply"),
+    ({"addressed": True, "budget_exhausted": True}, "consider"),
 ])
-def test_group_interest_levels(signals, action):
+def test_group_interest_only_enforces_explicit_limits(signals, action):
     result = evaluate_group_interest(**signals)
     assert result.action == action
-    if action == "defer_and_watch":
-        assert 5 <= result.defer_seconds <= 10
+    assert result.defer_seconds is None
 
 
-@pytest.mark.parametrize(("count", "roll", "willingness", "expect_repeat"), [
-    (1, 0.0, 1.0, False),
-    (2, 0.01, 0.2, True),
-    (3, 0.049, 0.2, True),
-    (3, 0.05, 0.2, False),
-    (4, 0.0, 1.0, False),
-    (3, 0.0, 0.0, False),
+@pytest.mark.parametrize(("count", "willingness", "expect_repeat"), [
+    (1, 1.0, False),
+    (2, 0.2, True),
+    (3, 0.2, True),
+    (4, 1.0, False),
+    (3, 0.0, False),
 ])
-def test_repeat_probability_and_exact_chain_boundaries(count, roll, willingness, expect_repeat):
+def test_repeat_chain_is_a_candidate_only(count, willingness, expect_repeat):
     result = evaluate_group_interest(
-        repeat_text="摸鱼冠军", repeat_count=count, repeat_roll=roll, repeat_willingness=willingness,
+        repeat_text="摸鱼冠军", repeat_count=count, repeat_willingness=willingness,
     )
     assert (result.repeat_text == "摸鱼冠军") is expect_repeat
-    if expect_repeat:
-        assert result.action == "light_react"
+    assert result.action == "consider"
 
 
 def test_repeat_requires_separate_speakers_and_stops_after_actor():
@@ -171,61 +168,33 @@ def test_repeat_requires_separate_speakers_and_stops_after_actor():
 
 
 @pytest.mark.usefixtures("enabled_group_replies")
-async def test_normal_ingress_plans_ignore_reaction_watch_and_reply(logged_in, monkeypatch, caplog):  # noqa: F811
+@pytest.mark.parametrize("settings", [None, {}, {"activity_level": 0.0}, {"activity_level": 1.0, "repeat_willingness": 1.0}])
+async def test_normal_ingress_leaves_interest_to_the_role(logged_in, settings, caplog):  # noqa: F811
     fake = CultureOneBot()
     _install(logged_in, fake)
     await _bind(logged_in)
-    async with session_scope() as session:
-        await save_culture_settings(session, GROUP, {"activity_level": 0.5, "repeat_willingness": 1})
-    monkeypatch.setattr("random.random", lambda: 0.0)
-    ignored = (await _post(logged_in, _group_message(210, "青柚闪电"))).json()
-    assert ignored["decision"] == "ignore" and not fake.sent
-    reacted = (await _post(logged_in, _group_message(211, "青柚闪电", sender=OUTSIDER))).json()
-    assert reacted["decision"] == "light_react" and reacted["delivered"]
-    assert fake.sent[0]["action"] == "send_group_msg"
-    assert "青柚闪电" in str(fake.sent[0]["body"])
-
+    if settings is not None:
+        async with session_scope() as session:
+            await save_culture_settings(session, GROUP, settings)
     await _put(GROUP, "火星检票", "准备出发")
     with caplog.at_level("INFO", logger="ling.kernel.inbound"):
-        watched = (await _post(logged_in, _group_message(212, "火星检票"))).json()
-    assert watched["decision"] == "light_react", watched
-    assert fake.sent[-1]["action"] == "set_msg_emoji_like"
+        for event in (
+            _group_message(210, "青柚闪电"), _group_message(211, "青柚闪电", sender=OUTSIDER),
+            _group_message(212, "火星检票"),
+        ):
+            result = (await _post(logged_in, event)).json()
+            assert result["decision"] == "deferred_attention"
+    assert not fake.sent
     assert any(getattr(record, "event_name", "") == "group_interest_decided" for record in caplog.records)
-
     async with session_scope() as session:
-        window = await session.scalar(select(Window).where(Window.channel == "onebot"))
-        echoed = await session.scalar(select(Message).where(Message.window_id == window.id, Message.role == "actor"))
-        echoed.created_at = utcnow() - timedelta(seconds=18)
-    before = utcnow()
-    watched = (await _post(logged_in, _group_message(213, "火星检票"))).json()
-    assert watched["decision"] == "defer_and_watch", watched
-    async with session_scope() as session:
-        cursor = await session.get(AttentionCursorRow, window.id)
-        assert before + timedelta(seconds=5) <= cursor.next_due_at <= utcnow() + timedelta(seconds=10)
-        scheduler = GroupAttentionScheduler(session, actor_id=window.actor_id)
-        assert window.id not in await scheduler.due_windows(now=before)
-        assert window.id in await scheduler.due_windows(now=cursor.next_due_at)
-        legacy = AsyncMock(side_effect=AssertionError("走了旧轮询"))
-        from ling.settings.window_policy import runtime_window_snapshot_in_session
-
-        snapshot = await runtime_window_snapshot_in_session(
-            session, ConfigService(session, logged_in.app.state.secret_box), window.id,
-        )
-        async def recheck(batch, *, target):
-            return await worker._recheck_group_interest(session, window, snapshot, batch, target=target)
-
-        result = await scheduler.poll_window(
-            window.id, chooser=legacy, recheck_interest=recheck, now=cursor.next_due_at,
-        )
-        assert result.group_interest and result.llm_calls == 0
-        assert result.group_interest["decision"] == "ignore"
-        legacy.assert_not_called()
+        rows = (await session.scalars(select(Message).where(Message.role == "user"))).all()
+        assert len(rows) == 3 and all(item.attention_state == "unseen" for item in rows)
 
     replied = (await _post(logged_in, _group_message(214, "火星检票", mention=True))).json()
     assert replied["decision"] == "reply" and replied["delivered"]
     async with session_scope() as session:
         turn = await session.get(Turn, replied["turn_id"])
-        assert turn.group_interest["decision"] == "reply"
+        assert turn.group_interest["decision"] == "consider"
 
 
 async def test_learning_is_incremental_private_and_retry_safe(logged_in, monkeypatch):  # noqa: F811

@@ -324,7 +324,7 @@ __all__ = [
 ]
 
 
-GroupInterestAction = Literal["ignore", "light_react", "defer_and_watch", "reply"]
+GroupInterestAction = Literal["ignore", "light_react", "defer_and_watch", "consider", "reply"]
 
 
 @dataclass(frozen=True)
@@ -334,7 +334,6 @@ class GroupInterestPlan:
     reason: str
     defer_seconds: int | None = None
     repeat_text: str | None = None
-    repeat_chain_id: str | None = None
 
     def telemetry(self) -> dict[str, object]:
         return {
@@ -358,15 +357,13 @@ def evaluate_group_interest(
     seconds_since_reply: float = math.inf,
     activity_level: float = 0.5,
     repeat_willingness: float = 0.2,
-    repeat_roll: float = 1.0,
     budget_exhausted: bool = False,
     quiet_hours: bool = False,
-    can_react: bool = True,
     recheck: bool = False,
 ) -> GroupInterestPlan:
-    """Score spontaneous interaction after applying the existing group hard limits."""
+    """保留旧兴趣分作为诊断参考。分数、梗和复读候选都不授予发送资格。"""
     if addressed:
-        return GroupInterestPlan("reply", 1.0, "directly_addressed")
+        return GroupInterestPlan("consider", 1.0, "directly_addressed")
     if quiet_hours:
         return GroupInterestPlan("ignore", 0.0, "quiet_hours")
     if budget_exhausted:
@@ -378,17 +375,7 @@ def evaluate_group_interest(
         - min(0.35, max(0, messages_per_minute - 8) * 0.018)
         - 0.32 * _clamp((25 - seconds_since_reply) / 25),
     ), 3)
-    if score >= 0.78:
-        return GroupInterestPlan("reply", score, "topic_interest")
-    if (
-        repeat_text and repeat_count in (2, 3) and not recheck
-        and seconds_since_reply >= 25 and messages_per_minute <= 16
-        and repeat_roll < 0.25 * _clamp(repeat_willingness)
-    ):
-        return GroupInterestPlan("light_react", score, "repeat_chain", repeat_text=repeat_text)
-    if score >= 0.54 and not recheck:
-        return GroupInterestPlan("defer_and_watch", score, "watch_topic", defer_seconds=5)
-    if score >= 0.35 and can_react:
-        return GroupInterestPlan("light_react", score, "light_interest")
-    fallback = "watch_complete" if recheck else "low_interest"
-    return GroupInterestPlan("ignore", score, fallback)
+    candidate = repeat_text if repeat_count in (2, 3) and repeat_willingness > 0 and not recheck else None
+    return GroupInterestPlan(
+        "consider", score, "repeat_chain" if candidate else "group_scene", repeat_text=candidate,
+    )

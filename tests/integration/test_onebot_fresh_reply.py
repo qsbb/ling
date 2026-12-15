@@ -161,15 +161,15 @@ async def test_unpinned_stock_ws_cannot_call_model_or_send(logged_in: TestEnv, m
             assert not router.calls and not peer.calls and not env.app.state.onebot_fresh_work.tasks
 
 
-async def _policy(env, *, debug=False):
+async def _policy(env, *, debug=False, required=False):
     response = await env.client.put("/v1/settings/draft", json={"dialogue": {
-        "direct_inbound_debug": debug, "group_mention_requires_reply": False, "rest_may_skip": False,
+        "direct_inbound_debug": debug, "group_mention_requires_reply": required, "rest_may_skip": False,
     }})
     assert response.is_success
     assert (await env.client.post("/v1/settings/publish", json={"revision": response.json()["revision"]})).is_success
 
 
-async def test_standard_optional_silence_then_direct_debug_uses_generator_only(logged_in: TestEnv, monkeypatch):
+async def test_debug_group_still_chooses_unless_mention_policy_requires_reply(logged_in: TestEnv, monkeypatch):
     env = logged_in
     peer, router = _setup(env, monkeypatch)
     router.choice = False
@@ -182,9 +182,21 @@ async def test_standard_optional_silence_then_direct_debug_uses_generator_only(l
             assert [name for name, _ in router.calls] == ["dialogue.group"] and not peer.calls
             await _policy(env, debug=True)
             await ws.send(json.dumps(_direct(308)))
-            await _reason(308, "fresh_accepted")
-            assert [name for name, _ in router.calls] == ["dialogue.group", "dialogue.fast"]
+            await _reason(308, "model_silence")
+            assert [name for name, _ in router.calls] == ["dialogue.group"] * 2 and not peer.calls
+
+            router.choice = True
+            await ws.send(json.dumps(_direct(318)))
+            await _reason(318, "fresh_accepted")
+            assert [name for name, _ in router.calls] == ["dialogue.group"] * 3 + ["dialogue.fast"]
             assert len(peer.calls) == 1
+
+            router.choice = False
+            await _policy(env, debug=True, required=True)
+            await ws.send(json.dumps(_direct(319)))
+            await _reason(319, "fresh_accepted")
+            assert [name for name, _ in router.calls] == ["dialogue.group"] * 3 + ["dialogue.fast"] * 2
+            assert len(peer.calls) == 2
 
 
 async def test_recall_during_choice_prevents_second_provider_disclosure(logged_in: TestEnv, monkeypatch):

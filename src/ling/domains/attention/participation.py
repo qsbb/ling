@@ -234,7 +234,7 @@ async def expire_intentions(session: AsyncSession, *, now: datetime | None = Non
 async def save_intention(
     session: AsyncSession, window: Window, *, expected: IntentionSnapshot, intention: object,
     source_ids: Iterable[str], decision_id: str | None = None, now: datetime | None = None,
-    expires_at: datetime | None = None,
+    expires_at: datetime | None = None, leaving: bool = False,
 ) -> bool:
     """Compare and swap in the caller's decision transaction. False means stale.
 
@@ -259,10 +259,13 @@ async def save_intention(
     current = await load_intention(session, window, authorized=expected.authorized, now=moment)
     if current != expected:
         return False
-    if not replacing and raw != {"operation": "clear"}:
+    # A note scoped to this visit ends on explicit departure. A topic may be
+    # reconsidered on a later invitation within the original deadline.
+    end_visit = leaving and (scope if replacing else expected.scope) == "window"
+    if not replacing and raw != {"operation": "clear"} and not end_visit:
         return True
     values: dict[str, object] = dict(_EMPTY)
-    if replacing and isinstance(note, str):
+    if replacing and not end_visit and isinstance(note, str):
         ids = tuple(dict.fromkeys((*expected.source_ids, *source_ids)))
         proof = await _proof(session, window.id, ids, expected.authorized, saving=True)
         if not proof:

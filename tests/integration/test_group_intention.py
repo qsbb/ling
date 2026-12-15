@@ -213,3 +213,21 @@ async def test_phone_choice_sees_only_a_boolean_for_the_right_group_and_can_leav
     async with session_scope() as db:
         assert (await db.get(Message, first)).attention_state == "unseen"
         assert (await db.get(Message, fresh)).attention_state == "unseen"
+
+
+@pytest.mark.parametrize("scope", ["topic", "window"])
+async def test_leave_expires_only_the_current_visit_note_without_renewing_a_topic(room, scope):
+    from ling.kernel.group_participation import GroupView, apply_choice
+
+    async with session_scope() as db:
+        prior = await load_intention(db, room, authorized=_allowed)
+        assert await apply_choice(db, room, GroupView(prior, ""), action="listen",
+                                  intention={**NOTE, "scope": scope}, sources=["a"])
+        active = await load_intention(db, room, authorized=_allowed)
+        assert active.note == NOTE["note"]
+        assert await apply_choice(db, room, GroupView(active, ""), action="leave", intention=None, sources=["b"])
+        current = await load_intention(db, room, authorized=_allowed)
+        if scope == "window":
+            assert not current.note and current.version > active.version
+        else:
+            assert current == active

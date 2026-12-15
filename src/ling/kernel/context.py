@@ -1533,7 +1533,7 @@ class ContextCompiler:
         # 聚合走 kernel/self_view，避免每个调用点自己发明过滤规则。
         # Ordinary streaming/retained turns have no disclosure delivery guard.
         # Do not derive reconciliation warnings from private calendar material.
-        if not self._direct_inbound_debug:
+        if is_group or not self._direct_inbound_debug:
             try:
                 from ling.kernel.self_view import SelfViewBuilder
 
@@ -2071,7 +2071,7 @@ class ContextCompiler:
                 token_budget=DEFAULT_BUDGETS["constraints"],
             ))
             compiled_meta["choose_in_reply"] = True
-        if self._direct_inbound_debug:
+        if self._direct_inbound_debug and not is_group:
             contributions.append(ContextContribution(
                 lane="capabilities",
                 text="请直接回应本轮消息。不要因为虚拟作息、忙碌或精力推迟、拒绝回复，也不要输出沉默或延后标记。",

@@ -35,6 +35,8 @@ async def test_archive_reconnect_and_multiple_groups_use_stock_dispatch(logged_i
     actions, inputs, processed = [], [], []
     provider = FastAPI()
     unknown = False
+    respond = True
+    choices = []
     disable_while_generating = False
     change_account = False
     http_account = RECEIVER
@@ -62,15 +64,15 @@ async def test_archive_reconnect_and_multiple_groups_use_stock_dispatch(logged_i
     async def counted(*args, **kwargs):
         nonlocal http_account
         inputs.append(str(kwargs.get("messages", "")))
-        if change_account:
+        choosing = kwargs["profile"] == "dialogue.group"
+        if choosing:
+            choices.append(respond)
+        if not choosing and change_account:
             http_account = "9912345"
             # Silent account switch: only the actual sending boundary can observe it.
-        if disable_while_generating:
+        if not choosing and disable_while_generating:
             env.app.state.settings = replace(env.app.state.settings, onebot_recovery_instances=frozenset())
-        from tests.integration.test_reply_failure_diagnosis import _is_choice_call
-
-        answer = json.dumps({"respond": False, "reason": "听到了但这句不接", "length": "normal"}) if _is_choice_call(
-            kwargs["messages"]) else "收到了"
+        answer = json.dumps({"respond": respond, "reason": "测试选择", "length": "normal"}) if choosing else "收到了"
         yield ModelChunk(delta=answer), StreamOutcome()
         yield ModelChunk(done=True), StreamOutcome(text=answer)
 
@@ -167,7 +169,10 @@ async def test_archive_reconnect_and_multiple_groups_use_stock_dispatch(logged_i
                     assert {w.platform_reference for w in windows} == {
                         f"onebot-synthetic:group:{GROUP}", f"onebot-synthetic:group:{other}",
                     }
+                assert choices == [True, True]
+                respond = False
                 ordinary = await event(socket, 450, "hello everyone", group=other)
+                assert ordinary["decision"] == "silence" and choices == [True, True, False]
                 assert ordinary["accepted"] and "pilot_claim" not in ordinary and ordinary.get("status") != "saved", ordinary
                 # Existing permissions can still restrict a real @ in a different group.
                 prior_settings = env.app.state.settings
@@ -178,6 +183,7 @@ async def test_archive_reconnect_and_multiple_groups_use_stock_dispatch(logged_i
                 assert restricted["decision"] == "deferred_attention", restricted
                 env.app.state.settings = prior_settings
                 # Uncertain receipt is neither success nor permission to send again.
+                respond = True
                 unknown = True
                 before = sum(a == "send_group_msg" for a, _ in actions)
                 result = await event(socket, 461)
@@ -186,6 +192,7 @@ async def test_archive_reconnect_and_multiple_groups_use_stock_dispatch(logged_i
                 assert sum(a == "send_group_msg" for a, _ in actions) == before + 1
                 unknown = False
 
+                respond = False
                 await debug(False)
                 result = await event(socket, 462)
                 assert result["decision"] == "silence" and not result["delivered"], result
@@ -206,6 +213,7 @@ async def test_archive_reconnect_and_multiple_groups_use_stock_dispatch(logged_i
                     await db.flush()
                     assert not await current_worker_source(db, window, message.id)
                     await db.rollback()
+                respond = True
                 await debug(True)
                 before = sum(a == "send_group_msg" for a, _ in actions)
                 change_account = True

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 import httpx
 import pytest
 from connectors.onebot.connector import OneBotV11Connector
+from fastapi import FastAPI
 
 from ling.ports.model import ModelError, ModelErrorKind
 from tests.integration.conftest import publish_group_reply_delivery
@@ -127,24 +128,30 @@ async def test_model_silence_is_not_hard_group_rule(
 
 @pytest.mark.parametrize("kind", [ModelErrorKind.unsupported, ModelErrorKind.unavailable])
 async def test_decision_fallback_does_not_read_an_incoming_message(
-    logged_in: TestEnv, kind: ModelErrorKind, monkeypatch: pytest.MonkeyPatch,
+    logged_in: TestEnv, kind: ModelErrorKind, monkeypatch: pytest.MonkeyPatch, captured: list[dict[str, Any]],
 ) -> None:
-    _install(logged_in, _FakeOneBot())
+    fake = _FakeOneBot()
+    _install(logged_in, fake)
     await _allow_immediate_group_decision(logged_in)
     unavailable = _Router(error=ModelError(kind, "没有可用的决策模型"))
     monkeypatch.setattr(logged_in.app.state, "router", unavailable)
     body = _event_body(message_type="group", group_id=int(GROUP), message="今天好热", raw_message="今天好热")
-    assert (await _post(logged_in, body)).json()["decision"] == "silence"
+    result = (await _post(logged_in, body)).json()
+    assert result["decision"] is None and result["handled_as"] == "failed" and not result["accepted"]
+    assert captured[-1]["status"] == "processing_failed" and captured[-1]["reason"] == "group_selection_failed"
     assert [call["profile"] for call in unavailable.calls] == ["dialogue.group"]
     sessions = (await logged_in.client.get("/v1/sessions")).json()["sessions"]
     assert [s["unread_count"] for s in sessions if s["channel"] == "onebot"] == [1]
-    # 点名使规则倾向回复，但关闭投递后没有正文生成，仍没有查看记录。
+    # 同一故障下点名也不能凭规则臆造“已选回复”。
     await publish_group_reply_delivery(logged_in, enabled=False)
     mention = "[CQ:at,qq=10001] 热吗"
     event = _event_body(message_type="group", group_id=int(GROUP), message_id=899,
                         message=mention, raw_message=mention)
     result = (await _post(logged_in, event)).json()
-    assert result["decision"] == "reply" and not result["delivered"]
+    assert result["decision"] is None and not result["delivered"]
+    # 该模拟端也记录头像、群名等资料读取。不能把这些请求当作外发。
+    assert {item["action"] for item in fake.sent} <= {"get_group_info", "get_group_member_info"}
+    assert captured[-1]["status"] == "processing_failed" and captured[-1]["reason"] == "group_selection_failed"
     assert [call["profile"] for call in unavailable.calls] == ["dialogue.group"] * 2
     sessions = (await logged_in.client.get("/v1/sessions")).json()["sessions"]
     assert [s["unread_count"] for s in sessions if s["channel"] == "onebot"] == [2]
@@ -330,12 +337,14 @@ async def test_generation_timeout_remains_waiting_with_exact_reconciliation_oper
         operation = await session.get(Operation, result["pending_id"])
         assert operation is not None and operation.kind == "delivery.pending"
         assert operation.payload["turn_id"] == result["turn_id"]
+        assert operation.payload["group_addressed"] is True
 
 
 @pytest.mark.usefixtures("enabled_group_replies")
 @pytest.mark.parametrize(("target", "should_reply"), [("10001", True), ("10002", False)])
 async def test_direct_inbound_debug_respects_protocol_mention(
     logged_in: TestEnv, captured: list[dict[str, Any]], target: str, should_reply: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     draft = await logged_in.client.put(
         "/v1/settings/draft",
@@ -348,6 +357,10 @@ async def test_direct_inbound_debug_respects_protocol_mention(
     assert publish.status_code == 200, publish.text
     fake = _FakeOneBot()
     _install(logged_in, fake)
+    assert isinstance(logged_in.app, FastAPI)
+    monkeypatch.setattr(
+        logged_in.app.state, "router", _DecisionRouter(logged_in.app.state.router, respond=should_reply),
+    )
     message = f"[CQ:at,qq={target}]你说下午几点开会？"
     body = _event_body(
         message_type="group", group_id=int(GROUP), self_id=10001, message=message, raw_message=message,
@@ -358,4 +371,4 @@ async def test_direct_inbound_debug_respects_protocol_mention(
     sent = [record for record in fake.sent if record["action"] == "send_group_msg"]
     assert bool(sent) is should_reply
     assert captured[-1]["directed"] is should_reply
-    assert captured[-1]["reason"] == ("delivery_confirmed" if should_reply else "group_target_to_other")
+    assert captured[-1]["reason"] == ("delivery_confirmed" if should_reply else "model_chose_silence")

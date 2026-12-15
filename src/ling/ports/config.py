@@ -300,7 +300,7 @@ class DialoguePolicy:
 
     两组参数分别对应「要不要接话」和「要不要主动找你」：
 
-    - ``group_turn_budget``：群聊里角色近期已发言几次就不再插话。调大 = 更爱说。
+    - ``group_turn_budget``：每个群最近五分钟的发言轮数上限，被点名可超出。
     - ``proactive_daily_limit``：每天最多主动联系几次。调大会变成骚扰。
     - ``quiet_*_minute``：免打扰时段（按**用户**时区）。跨午夜是常态，
       所以用"起止分钟"而不是排序好的区间。
@@ -309,7 +309,7 @@ class DialoguePolicy:
     """
 
     direct_inbound_debug: bool = False
-    """Process new inbound messages without simulated waiting or voluntary silence."""
+    """新入站跳过模拟等待。私聊直接回复，群聊立即判断是否参与。"""
 
     group_turn_budget: int = 3
     proactive_daily_limit: int = 2
@@ -333,7 +333,7 @@ class DialoguePolicy:
     """
 
     group_mention_requires_reply: bool = False
-    """被 @ 或叫名字时优先交给模型判断，显式指定必回时才要求回复。"""
+    """群里被 @、叫到当前名字或收到对本人发言的引用时，是否要求回复。仅 @ 他人时不适用。"""
 
     group_attention_deferred: bool = True
     """群里的**普通**消息是否先不即时决策（等她自己"刷到"再看）。

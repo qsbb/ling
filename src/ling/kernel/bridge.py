@@ -28,20 +28,26 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, TypedDict, cast
 
-from sqlalchemy import and_, or_, select, text
+from sqlalchemy import and_, func, or_, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.audit import behavior_event, hash_account_ref
 from ling.contracts.v1 import (
-    EmojiLikeAction,
     InteractionEnvelope,
     LightInteractionAction,
     PokeAction,
     ReplyTarget,
 )
 from ling.domains.attention import DECISION_TEXT_LIMIT
+from ling.domains.attention.claims import (
+    can_reverse_wake,
+    direct_selection_key,
+    eligible_for_group_poll,
+    pending_direct_source,
+)
+from ling.domains.attention.group_budget import reserve_turn, settle_turn
 from ling.domains.conversation.service import (
     PLATFORM_MESSAGE_ID_SCOPE,
     PLATFORM_MESSAGE_ORIGIN_SCOPE,
@@ -58,6 +64,7 @@ from ling.infra.security import new_id
 from ling.kernel.autonomy import (
     AutonomyTurnService,
     GroupTargetSignals,
+    ModelStatus,
     TurnChoice,
     _looks_urgent,
     make_persona_reader,
@@ -265,6 +272,7 @@ class BridgeResult:
     parts_sent: int = 0
     delivery_uncertain: bool = False
     retry_sticker: bool = False
+    retry_choice: bool = False
     # Observation only. Do not use these values to authorize a send or change dispatch.
     processing_status: str | None = None
     processing_reason: str | None = None
@@ -507,6 +515,7 @@ class InboundBridge:
         self._reply_when_addressed = reply_when_addressed
         self._trusted_instance_key = trusted_instance_key
         self._legacy_message_origin: str | None = None
+        self._default_persona_id = persona_id
         self._persona_id = persona_id
         self._actor_id = actor_id
         self._runtime_snapshot: RuntimeWindowSnapshot | None = None
@@ -751,10 +760,10 @@ class InboundBridge:
             is_group and window.channel in {"onebot", "qqbot"}
             and (envelope.platform_mentions_people if envelope.platform_mentions_people is not None
                  else envelope.display_text is not None)
-            and not (envelope.mentions_actor or replied_to_actor)
+            and not envelope.mentions_actor
         )
-        debug_target_is_other = self.direct_inbound_debug and targets_other
-        addressed = not debug_target_is_other and self._is_addressed(
+        # 引用是原件关系。另有明确 @ 对象时，不能把被引作者当作被点名人。
+        addressed = not targets_other and self._is_addressed(
             envelope,
             text,
             channel_mentioned=envelope.mentions_actor,
@@ -787,6 +796,9 @@ class InboundBridge:
             browse.question = text
             browse.current_mid = self._platform_message_id(envelope)
             browse.quoted_mid = envelope.reply_to
+            browse.require_reply = bool(
+                is_group and addressed and runtime_snapshot.resolved.group_mention_requires_reply.value
+            )
         group_browse = browse is not None and is_group and browse.native_tools
         if browse is not None and (envelope.attachments if is_group else incoming_visual) and not readable:
             # Pure media is visible, not a mandate to generate or fetch.
@@ -905,6 +917,13 @@ class InboundBridge:
                 raise AudioClaimLost
             await self._session.commit()
 
+        # 单条失败重试延用原件。即使后来切换到后台处理，也不能多写一条。
+        user_sent_voice = has_new_audio or (resume_message_id is not None and ticket is None)
+        retry_source = None
+        if is_group and resume_message_id is None:
+            retry_source = await pending_direct_source(
+                self._session, window.id, subject_id, direct_selection_key(client_turn_id),
+            )
         earlier: Message | None = None
         reverse_woke = False
         if (
@@ -931,10 +950,10 @@ class InboundBridge:
                 Message.sender_subject_id == subject_id,
                 Message.handled_reason.is_distinct_from("media_only_no_turn"),
             )
-            if prior_turn is not None:
-                earlier = await self._session.scalar(
-                    wake_candidate.where(Message.turn_id == prior_turn).with_for_update()
-                )
+            if prior_turn is not None or retry_source:
+                earlier = await self._session.scalar(wake_candidate.where(
+                    Message.turn_id == prior_turn if prior_turn else Message.id == retry_source,
+                ).with_for_update())
                 if earlier is None or earlier.retracted_at is not None or earlier.memory_hidden_at is not None:
                     return BridgeResult(
                         accepted=True, reason="反向唤醒的原消息已撤回或不可用",
@@ -946,10 +965,10 @@ class InboundBridge:
                 text = earlier.text
                 readable = _MEDIA_MARKERS.sub("", text).strip()
                 reverse_woke = True
-            else:
+            elif await can_reverse_wake(self._session, window.id):
                 earlier = await self._session.scalar(wake_candidate.where(
                     Message.attention_state == "unseen",
-                    Message.turn_id.is_(None),
+                    eligible_for_group_poll(),
                     Message.retracted_at.is_(None),
                     Message.memory_hidden_at.is_(None),
                 ).order_by(Message.sequence.desc()).limit(1).with_for_update())
@@ -965,6 +984,8 @@ class InboundBridge:
                     text = prepared.merged.text
                     readable = _MEDIA_MARKERS.sub("", text).strip()
                     reverse_woke = True
+        if retry_source:
+            resume_message_id = retry_source
         wake_source = earlier if reverse_woke else None
         if wake_source is not None:
             self.diagnostic_wake_source_id = wake_source.id
@@ -1056,6 +1077,41 @@ class InboundBridge:
             record_group_interest,
         )
 
+        effective = runtime_snapshot.config.for_window(window, self._trusted_instance_key)
+        if is_group and not observe:
+            # 重投沿用当时已经决定的分段计划，不能重新判断一次或再写一条用户消息。
+            previous_turn = await self._session.scalar(select(Turn).where(
+                Turn.window_id == window.id, Turn.client_turn_id == client_turn_id[:128],
+                Turn.state == "completed",
+            ))
+            if previous_turn is not None:
+                self.diagnostic_turn_id = previous_turn.id
+                source = await self._session.scalar(select(Message.id).where(
+                    Message.window_id == window.id, Message.turn_id == previous_turn.id,
+                    Message.role == "user", Message.sender_subject_id == subject_id,
+                    Message.retracted_at.is_(None), Message.recalled_at.is_(None), Message.memory_hidden_at.is_(None),
+                ).limit(1))
+                enabled = effective.dialogue.group_reply_delivery_enabled
+                if source and enabled:
+                    self.diagnostic_message_id = source
+                    body = await self._resumable_reply(previous_turn.id, sealed_only=True)
+                    sticker_op = None if body else await self._sticker_operation(f"plan_{previous_turn.id}")
+                    if body or sticker_op:
+                        if audio:
+                            await audio.before_effect()
+                        return await self._resume_delivery(
+                            envelope=envelope, turn=previous_turn, window=window, subject_id=subject_id,
+                            text=body or "", is_group=True, media_ids=media_ids, media_note=media_note,
+                            sticker=sticker_op.payload["sticker_emotion"] if sticker_op else None,
+                            addressed=addressed,
+                        )
+                return BridgeResult(
+                    accepted=True, reason="原消息已处理或无法续发", subject_id=subject_id,
+                    window_id=window.id, turn_id=previous_turn.id, decision="silence", handled_as="ignored",
+                    processing_status="ignored", processing_hard_rule=True,
+                    processing_reason="wake_source_unavailable" if enabled else "group_reply_delivery_disabled",
+                )
+
         group_id = group_id_from_window_ref(envelope.window_ref) if window.channel == "onebot" else None
         onebot = window.channel == "onebot"
         interest = None
@@ -1067,7 +1123,7 @@ class InboundBridge:
             from ling.kernel.group_focus import focused_mode
 
             if focused_mode(self._settings, window) != "off" and await self._defer_group_attention():
-                focused_group = not await self._names_actor(window, text)
+                focused_group = True
         from ling.domains.attention.exchange import FOLLOWING
 
         exchange = None
@@ -1085,14 +1141,12 @@ class InboundBridge:
                 self._session, window, subject_id, envelope.received_at or utcnow(),
                 authorized=partial(current_worker_source, self._session, window),
             )
-        if onebot and not observe and command is None and not (focused_group or debug_target_is_other):
+        if onebot and not observe and command is None and not focused_group:
             # Bridge only from the actual speaker's latest message. Reversed-wake and
             # attention merges may include text from earlier messages.
             current_text = "".join(part.text or "" for part in envelope.parts if part.modality.value == "text")
             if not current_text.startswith("[戳一戳："):
-                direct = not is_group or envelope.mentions_actor or replied_to_actor
-                if not direct and is_group:
-                    direct = await self._names_actor(window, current_text)
+                direct = not is_group or addressed
                 jargon_audience = await group_jargon_audience(
                     self._session, self._connector, account_ref=envelope.account_ref, group_id=group_id,
                     text=current_text, direct=direct,
@@ -1113,19 +1167,14 @@ class InboundBridge:
                     else:
                         interest = GroupInterestPlan("ignore", 0, "poke_unavailable")
             if group_id and interest is None:
-                addressed = addressed or bool(jargon_audience and jargon_audience.direct)
-                self.diagnostic_addressed = addressed
-                caps = self._current_capabilities()
                 interest = await plan_group_interest(
                     self._session, window, group_id=group_id, text=current_text, addressed=addressed,
                     budget=runtime_snapshot.resolved.group_turn_budget.value,
                     policy=runtime_snapshot.config.dialogue,
                     env_timezone=self._settings.user_timezone if self._settings else None,
                     audience=jargon_audience, subject_id=subject_id,
-                    can_react=bool(caps and caps.supports_emoji_like and self._platform_message_id(envelope)),
                 )
-                # Unconfigured groups keep their existing policy for ordinary chatter.
-                # Matching vocabulary, interest and repetition can still create a plan.
+                # 老版本的短时观望仍按原到期时间复查，禁止来一条就重置到期时间。
                 if not self.direct_inbound_debug and interest.reason not in {
                     "directly_addressed", "quiet_hours", "group_budget_exceeded",
                 }:
@@ -1134,29 +1183,14 @@ class InboundBridge:
 
                     if await GroupAttentionScheduler(self._session, actor_id=self._actor_id).has_interest_watch(window.id):
                         interest = GroupInterestPlan("defer_and_watch", interest.score, "join_watch", defer_seconds=5)
-                if exchange and interest.reason in {"low_interest", "light_interest", "watch_topic", "topic_interest"}:
-                    # This may be a continuation. Keep the normal attention schedule and
-                    # let her choose. Existing watches, quiet hours and budgets still apply.
-                    interest = None
-                elif interest.reason == "low_interest":
-                    from ling.infra.group_jargon import GroupCultureSettings
-
-                    if await self._session.get(GroupCultureSettings, group_id) is None:
-                        record_group_interest(interest, window_id=window.id)
-                        interest = None
             if self.direct_inbound_debug and interest is not None and interest.action == "defer_and_watch":
                 interest = None
-            if (
-                interest is not None and not interest.respond
-                and not (_looks_urgent(text) and interest.reason not in {"quiet_hours", "group_budget_exceeded"})
-            ):
+            if interest is not None and interest.action in {"ignore", "light_react", "defer_and_watch"}:
                 return await self._handle_group_interest(
                     interest, window=window, envelope=envelope, subject_id=subject_id,
                     text=readable, display_text=display_text, resume_message_id=resume_message_id,
                     media_ids=media_ids, media_note=media_note, quoted_id=quoted_id, poke=poke_light,
                 )
-            if interest is not None and not interest.respond:
-                interest = None
 
         # 3) 注意力：群里的**普通**消息先不即时决策。
         # 用户要求"人不是整天都看着群，有人 @ 就看一下，或者刷到刚好就看一下"。
@@ -1167,15 +1201,16 @@ class InboundBridge:
         # 先放着"，管的是策略；这里管的是资格（这个人/这个群有没有资格让她
         # 主动说话）。把两件事合并，配置一改就会让陌生人获得发言权。
         plain_group = is_group and not addressed and not _looks_urgent(text)
-        if observe or focused_group or (interest is None and plain_group and await self._defer_group_attention()):
+        if observe or focused_group or (plain_group and await self._defer_group_attention()):
             from ling.domains.attention.focused import (
-                FOCUSED_ACCOUNT_KEY,
                 FOCUSED_OBSERVE_ONLY,
                 FOCUSED_PENDING,
             )
             conversation = ConversationService(
                 self._session, actor_id=self._actor_id, persona_id=self._persona_id
             )
+            if interest is not None:
+                record_group_interest(interest, window_id=window.id)
             observed_row = await conversation.adopt_input(
                 resume_message_id, window.id,
                 role="user",
@@ -1191,11 +1226,6 @@ class InboundBridge:
             )
             # 同上：这条也可能被撤回。映射不属于"回复"，属于"消息存在过"。
             await self._remember_platform_message_id(observed_row.message_id, envelope)
-            if is_group and envelope.account_ref:
-                await self._session.execute(insert(IdempotencyKey).values(
-                    id=new_id("idem"), scope=FOCUSED_ACCOUNT_KEY,
-                    key=observed_row.message_id, result_ref=envelope.account_ref,
-                ).on_conflict_do_nothing(index_elements=[IdempotencyKey.scope, IdempotencyKey.key]))
             if command is None:
                 await self._note_continuity_input(window, observed_row, envelope, subject_id, readable)
             await self._enqueue_shared_arrangement(observed_row, envelope, subject_id, text, quoted_id)
@@ -1257,6 +1287,31 @@ class InboundBridge:
         # Keep the legacy path for channels/models without the read-only QQ view.
         from ling.kernel.private_interaction import can_share_dialogue
 
+        scene_note = ""
+        if targets_other:
+            scene_note = ("对方引用了你说的话，同时 @ 了其他群友。" if replied_to_actor
+                          else "对方 @ 了其他群友，没 @ 你。")
+        elif replied_to_actor:
+            scene_note = "对方引用了你此前在本群说的话。"
+        if interest is not None and interest.repeat_text:
+            scene_note += "群里有不同的人接连说了相同的话。"
+
+        registered = False
+        if is_group and not group_browse and not (audio and audio.restored):
+            # 群内判断需要依赖真实来源。先登记未读和直入归属，再调用模型；
+            # 不持数据库锁等待推理，也不让轮询把同一个输入作为新来源。
+            conversation = ConversationService(self._session, actor_id=self._actor_id, persona_id=self._persona_id)
+            key = direct_selection_key(client_turn_id)
+            pending = await conversation.adopt_input(
+                resume_message_id, window.id, role="user", text=display_text, sender_subject_id=subject_id,
+                attention_state="unseen", handled_reason=key,
+            )
+            resume_message_id = self.diagnostic_message_id = pending.message_id
+            if wake_source is None:
+                await self._remember_platform_message_id(resume_message_id, envelope)
+                registered = True
+            await self._session.commit()
+
         decision_endpoint = runtime_snapshot.config.for_window(window, self._trusted_instance_key).speech_endpoint
         with collect_calls("group_choice" if is_group else "decision", decision_endpoint) as decision_calls:
             if audio and audio.restored:
@@ -1274,12 +1329,23 @@ class InboundBridge:
                     ),
                     observed_input=share_hint,
                     channel_mentioned=envelope.mentions_actor,
-                    replied_to_actor=replied_to_actor or (addressed and not envelope.mentions_actor),
-                    debug_target_is_other=debug_target_is_other,
+                    replied_to_actor=replied_to_actor,
+                    targets_other=targets_other,
+                    group_source=resume_message_id,
+                    group_envelope=envelope if is_group else None,
                     recent_exchange=exchange.note if exchange else "",
-                    interest_reply=interest is not None and interest.reason == "topic_interest",
-                    attention_note=ticket.note if ticket is not None else "",
+                    attention_note=ticket.note if ticket is not None else scene_note,
                 ) if not group_browse else None
+        if is_group and decision is not None and decision.model_status in (ModelStatus.error, ModelStatus.unbound):
+            # 与后台一致，职责未绑定和供应商暂时不可用都保留原件，不能代替角色作答。
+            if resume_message_id:
+                await decision_calls.save(resume_message_id, sources=self._merged_message_ids)
+            return BridgeResult(
+                accepted=False, reason="本次群聊判断失败", subject_id=subject_id,
+                window_id=window.id, handled_as="failed", retry_choice=True,
+                processing_status="failed", processing_reason="group_selection_failed",
+                processing_stage="decision", processing_message_id=resume_message_id,
+            )
         # 规则跳过、模型未绑定和请求失败也会返回决策。只有有效决策才证明角色看过。
         if not decision or not decision.model_participated:
             decision_ids = set()
@@ -1298,7 +1364,7 @@ class InboundBridge:
                 attention_state="seen" if viewed else "missed",
             )
             # 票据里的消息在收下时已经记过平台 id，信封是最后一条的，不能再写。
-            if wake_source is None and ticket is None:
+            if not registered and wake_source is None and ticket is None:
                 await self._remember_platform_message_id(msg.message_id, envelope)
             await decision_calls.save(msg.message_id, sources=self._merged_message_ids)
             await self._settle_merged_inputs(
@@ -1345,7 +1411,9 @@ class InboundBridge:
                 media_evidence_ids=media_ids,
                 media_note=media_note,
                 handled_as="ignored",
-                processing_status="ignored", processing_reason=decision.skip_code,
+                processing_status="ignored", processing_reason=(
+                    f"group_{decision.participation}" if is_group and decision.participation else decision.skip_code
+                ),
                 processing_hard_rule=decision.hard,
                 processing_setting=(
                     self._resolved_processing_setting("rest_may_skip") if decision.skip_code == "resting"
@@ -1378,7 +1446,6 @@ class InboundBridge:
         conversation = ConversationService(
             self._session, actor_id=self._actor_id, persona_id=self._persona_id
         )
-        effective = runtime_snapshot.config.for_window(window, self._trusted_instance_key)
         if is_group and not effective.dialogue.group_reply_delivery_enabled:
             # 有效决策算看过。若还未打开视窗或模型不可用，则只结束调度。
             reason = "群聊回复投递已关闭"
@@ -1388,7 +1455,7 @@ class InboundBridge:
                 sender_subject_id=subject_id, attention_state="seen" if viewed else "missed",
             )
             await decision_calls.save(msg.message_id, sources=self._merged_message_ids)
-            if wake_source is None:
+            if not registered and wake_source is None:
                 await self._remember_platform_message_id(msg.message_id, envelope)
             if interest is not None:
                 record_group_interest(interest, window_id=window.id)
@@ -1437,9 +1504,9 @@ class InboundBridge:
         # 也已经发出去几段**。那种情况只续发剩下的段：**不再调一次模型**
         # （二次生成会让同一轮出现两版不同的话，而段级幂等键是按第一版记的），
         # 也不重复落一条用户消息。
-        resumed_text = await self._resumable_reply(turn.id)
+        resumed_text = await self._resumable_reply(turn.id) if not is_group else None
         resume_sticker = None
-        if not resumed_text and turn.state == "completed":
+        if not is_group and not resumed_text and turn.state == "completed":
             previous = await self._sticker_operation(f"plan_{turn.id}")
             if previous is not None:
                 resume_sticker = previous.payload["sticker_emotion"]
@@ -1477,7 +1544,8 @@ class InboundBridge:
         # 而 `messages` 表只有本地 id。映射写进 `idempotency_keys`
         # （scope=platform_msgid，key=本地消息 id）——不新增表、不改迁移。
         if wake_source is None and ticket is None:
-            await self._remember_platform_message_id(user_row.message_id, envelope)
+            if not registered:
+                await self._remember_platform_message_id(user_row.message_id, envelope)
             input_platform_id = self._platform_message_id(envelope)
         else:
             # 反向唤醒 / 票据续跑：当前这条早已落库并记过平台 id，按本地 id 查回。
@@ -1537,9 +1605,7 @@ class InboundBridge:
             and not (browse is not None and quoted_visual and all(
                 a.kind in VISUAL_KINDS for a in reply_reference.attachments
             ))
-            and not observe and (not is_group or addressed or (
-                not debug_target_is_other and await self._names_actor(window, readable)
-            ))
+            and not observe and (not is_group or addressed)
         ):
             from functools import partial
 
@@ -1608,13 +1674,10 @@ class InboundBridge:
             reply_reference=reply_reference,
             jargon_audience=jargon_audience,
             group_history=await self._group_history_access(window, envelope.window_ref),
-            # resume 且不是反向唤醒 = 语音转写续跑；票据续跑不是语音。
-            user_sent_voice=has_new_audio or (
-                resume_message_id is not None and wake_source is None and ticket is None
-            ),
+            user_sent_voice=user_sent_voice,
             attention_note=(
                 ticket.note if ticket is not None else
-                "对方刚戳了你一下，可以自然调侃一句。" if poke_banter else ""
+                "对方刚戳了你一下，可以自然调侃一句。" if poke_banter else scene_note
             ),
             shared_media_note=share_hint or (shared_watch.prompt if shared_watch is not None else ""),
             qq_browse=browse,
@@ -1636,7 +1699,10 @@ class InboundBridge:
                 accepted=True, reason="她选择不回复", subject_id=subject_id,
                 window_id=window.id, turn_id=turn.id, decision="silence",
                 media_evidence_ids=media_ids, media_note=media_note, handled_as="ignored",
-                processing_status="ignored", processing_reason="model_chose_silence",
+                processing_status="ignored", processing_reason=(
+                    f"group_{browse.participation}" if is_group and browse and browse.participation
+                    else "model_chose_silence"
+                ),
                 processing_hard_rule=False,
             )
         if turn_result.deferred and not turn_result.timed_out:
@@ -1675,6 +1741,7 @@ class InboundBridge:
                 turn_id=turn.id,
                 subject_id=subject_id,
                 text_len_readable=len(reply_text),
+                addressed=addressed,
             )
             await conversation.correct_handled_for_turn(
                 turn.id, outcome="failed", reason=reason
@@ -1780,6 +1847,12 @@ class InboundBridge:
 
         # 6) 投递（分段顺序发，每段独立 Operation 与回执，可对账）
         self.diagnostic_stage = "send"
+        if is_group:
+            blocked = await self._prepare_group_delivery(
+                window, turn, subject_id, text=reply_text, exempt=addressed,
+            )
+            if blocked:
+                return blocked
         delivery_started = time.monotonic()
         delivery = await self._deliver(
             envelope=envelope,
@@ -1794,6 +1867,8 @@ class InboundBridge:
             group_max_parts=window.group_reply_max_parts,
         )
         ended = time.monotonic()
+        if is_group and reply_text:
+            await self._settle_group_delivery(window, turn, delivery, text=reply_text)
         delivery_status = (
             "confirmed" if delivery.delivered else
             "uncertain" if delivery.uncertain else
@@ -1824,7 +1899,10 @@ class InboundBridge:
             return await self._muted_reply(turn, subject_id, delivery, media_ids, media_note)
         if reply_text and delivery.parts_sent > 0:
             # 对方真的看见了，这一句才算进客套闭环的判据（看的是双方）。
-            record_actor_utterance(window.id, reply_text, actor_id=self._actor_id)
+            record_actor_utterance(
+                window.id, delivery.confirmed_text if is_group and not delivery.delivered else reply_text,
+                actor_id=self._actor_id,
+            )
             if (shared_watch is not None and shared_watch.page_opened and not is_group
                     and self._settings is not None):
                 # 资料页只证明打开。群内行为不能被公开自述带到其他群。
@@ -2089,19 +2167,25 @@ class InboundBridge:
                                              evidence_ids=getattr(self, "_attachment_evidence_ids", []))
             except DBAPIError as exc:
                 logger.warning("attachment_metadata_write_failed (%s)", type(exc).__name__)
-        platform_id = self._platform_message_id(envelope)
-        if not platform_id:
-            return
         from sqlalchemy.dialects.postgresql import insert as pg_insert
 
         from ling.infra.models import IdempotencyKey
         from ling.infra.security import new_id
 
+        if envelope.account_ref and is_group_window_ref(envelope.window_ref):
+            from ling.domains.attention.focused import FOCUSED_ACCOUNT_KEY
+
+            # 后续重新验证原件的发送账号，缺失时不得回退到窗口所属人。
+            await self._session.execute(pg_insert(IdempotencyKey).values(
+                id=new_id("idem"), scope=FOCUSED_ACCOUNT_KEY, key=message_id, result_ref=envelope.account_ref,
+            ).on_conflict_do_nothing(index_elements=[IdempotencyKey.scope, IdempotencyKey.key]))
+        platform_id = self._platform_message_id(envelope)
+        if not platform_id:
+            return
         live = pilot_dispatch.get()
         if live is not None and live.receipt_id:
             from sqlalchemy import update
 
-            from ling.domains.attention.focused import FOCUSED_ACCOUNT_KEY
             from ling.infra.models import OneBotRecoveryInput
 
             # Link the admitted event to the ordinary message in its own write
@@ -2111,9 +2195,6 @@ class InboundBridge:
                 OneBotRecoveryInput.status == "ordinary_claimed",
                 OneBotRecoveryInput.message_id.is_(None),
             ).values(message_id=message_id))
-            await self._session.execute(pg_insert(IdempotencyKey).values(
-                id=new_id("idem"), scope=FOCUSED_ACCOUNT_KEY, key=message_id, result_ref=envelope.account_ref,
-            ).on_conflict_do_nothing(index_elements=[IdempotencyKey.scope, IdempotencyKey.key]))
 
         try:
             async with self._session.begin_nested():
@@ -2165,7 +2246,133 @@ class InboundBridge:
 
     # ------------------------------------------------------------ 重投续发
 
-    async def _resumable_reply(self, turn_id: str) -> str | None:
+    async def _actor_reply(self, window: Window, turn: Turn) -> Message | None:
+        return await self._session.scalar(select(Message).where(
+            Message.window_id == window.id, Message.turn_id == turn.id, Message.role == "actor",
+            Message.retracted_at.is_(None), Message.recalled_at.is_(None), Message.memory_hidden_at.is_(None),
+        ).order_by(Message.sequence.desc()).limit(1).execution_options(populate_existing=True).with_for_update())
+
+    def _open_group_reply(self, row: Message) -> str | None:
+        if not row.pending_group_delivery or self._secret_box is None:
+            return None
+        from cryptography.exceptions import InvalidTag
+
+        try:
+            body = cast("SecretBox", self._secret_box).decrypt(row.pending_group_delivery)
+        except (InvalidTag, ValueError):
+            return None
+        prefix = f"group:{row.window_id}:{row.turn_id}:{row.id}:"
+        return body.removeprefix(prefix) if body.startswith(prefix) else None
+
+    async def _group_part_unresolved(self, turn_id: str) -> bool:
+        """有段被认领但结果仍未知时，保留原计划给回执对账，不走续发。"""
+        from ling.capabilities.delivery import PART_SCOPE
+
+        return bool(await self._session.scalar(
+            select(IdempotencyKey.id)
+            .outerjoin(Operation, Operation.id == IdempotencyKey.result_ref)
+            .where(
+                IdempotencyKey.scope == PART_SCOPE,
+                IdempotencyKey.key.startswith(f"plan_{turn_id}:", autoescape=True),
+                or_(Operation.id.is_(None), Operation.state.not_in(("succeeded", "failed", "cancelled"))),
+            ).limit(1)
+        ))
+
+    async def _prepare_group_delivery(
+        self, window: Window, turn: Turn, subject_id: str, *, text: str, exempt: bool,
+        resuming: bool = False,
+    ) -> BridgeResult | None:
+        from ling.infra.models import ConversationAttemptSnapshot
+        from ling.kernel.group_participation import same_group_persona
+        from ling.settings.window_policy import runtime_window_snapshot
+
+        # 推理期间可能换过人设、实例或发言预算。独立短事务先取最新策略，
+        # 避免在持有消息行锁时再申请配置锁。
+        current = await runtime_window_snapshot(self._config_service(), window.id)
+        attempt = await self._session.get(ConversationAttemptSnapshot, (turn.id, turn.attempt))
+        changed = attempt is not None and (
+            attempt.persona_id != current.resolved.persona_id.value
+            or not same_group_persona(self._runtime_snapshot, current, revision=attempt.persona_revision)
+            or attempt.origin_status != current.origin_status
+            or attempt.instance_scope != current.instance_scope
+            or attempt.instance_id != current.instance_id
+        )
+        budget = current.resolved.group_turn_budget
+        row = await self._actor_reply(window, turn) if text else None
+        if resuming and text:
+            # 仅同一原件、同一轮的密封计划能沿用已提交的占位。对账与遗忘
+            # 都可能在首次读取密文之后完成，在消息行锁下再核一次。
+            if row is None or self._open_group_reply(row) != text or attempt is None:
+                return BridgeResult(
+                    accepted=True, subject_id=subject_id, window_id=window.id, turn_id=turn.id,
+                    decision="silence", handled_as="ignored", reason="原投递计划已失效",
+                    processing_status="ignored", processing_reason="wake_source_unavailable",
+                    processing_hard_rule=True,
+                )
+            if await self._group_part_unresolved(turn.id):
+                return BridgeResult(
+                    accepted=True, subject_id=subject_id, window_id=window.id, turn_id=turn.id,
+                    decision="reply", handled_as="failed", reason="原投递结果未确认，等待对账",
+                    delivery_uncertain=True, processing_status="failed",
+                    processing_reason="delivery_uncertain", processing_stage="send",
+                )
+        if not changed:
+            if not text:
+                return None
+            # 可重投的完整计划单独加密保存，不让尚未发出的文字出现在可见消息里。
+            # 部分成功已占一轮，续发同一计划只更新段数。
+            if row is not None:
+                if self._secret_box is not None and not row.pending_group_delivery:
+                    row.pending_group_delivery = cast("SecretBox", self._secret_box).encrypt(
+                        f"group:{window.id}:{turn.id}:{row.id}:" + text
+                    )
+                if row.delivery_confirmed_at is None:
+                    row.text = ""
+            if await reserve_turn(
+                self._session, window.id, turn.id, limit=budget.value, exempt=exempt, resume_plan=resuming,
+            ):
+                return None
+        reason = "群聊人设或接收实例已变化" if changed else "群聊发言达到上限"
+        row = await self._actor_reply(window, turn)
+        if row:
+            row.pending_group_delivery = None
+        if resuming and text and (row is None or row.delivery_confirmed_at is None):
+            await settle_turn(self._session, window.id, turn.id, confirmed=0, uncertain=False)
+        conversation = ConversationService(self._session, actor_id=self._actor_id, persona_id=self._persona_id)
+        if row is None or row.delivery_confirmed_at is None:
+            await conversation.retain_confirmed_reply(turn.id, window_id=window.id, confirmed="")
+        await conversation.correct_handled_for_turn(turn.id, outcome="ignored", reason=reason)
+        return BridgeResult(
+            accepted=True, reason=reason, subject_id=subject_id, window_id=window.id,
+            turn_id=turn.id, decision="silence", handled_as="ignored",
+            processing_status="ignored", processing_hard_rule=True,
+            processing_reason="group_identity_changed" if changed else "group_budget_exceeded",
+            processing_setting=None if changed else {
+                "key": "dialogue.group_turn_budget", "source": budget.source, "value": budget.value,
+            },
+        )
+
+    async def _settle_group_delivery(
+        self, window: Window, turn: Turn, delivery: ReplyDelivery, *, text: str,
+    ) -> None:
+        await settle_turn(
+            self._session, window.id, turn.id, confirmed=delivery.parts_sent, uncertain=delivery.uncertain,
+        )
+        row = await self._actor_reply(window, turn)
+        if row is None:
+            return
+        if delivery.delivered:
+            row.text = text
+        elif delivery.confirmed_text or row.delivery_confirmed_at is None:
+            row.text = delivery.confirmed_text
+        if not delivery.uncertain and (delivery.delivered or delivery.group_muted or pilot_dispatch.get() is not None):
+            row.pending_group_delivery = None
+        await self._session.flush()
+        if not delivery.delivered and delivery.parts_sent:
+            conversation = ConversationService(self._session, actor_id=self._actor_id, persona_id=self._persona_id)
+            await conversation.confirm_reply_delivery(turn.id, window_id=window.id)
+
+    async def _resumable_reply(self, turn_id: str, *, sealed_only: bool = False) -> str | None:
         """继续已写入的语音回复，或已有分段投递记录的文字回复。"""
         from ling.capabilities.delivery import PART_SCOPE
         from ling.infra.models import IdempotencyKey, Message
@@ -2176,7 +2383,11 @@ class InboundBridge:
             .order_by(Message.sequence.desc())
             .limit(1)
         )
-        if message is None or not message.text:
+        if message is None or message.retracted_at or message.recalled_at or message.memory_hidden_at:
+            return None
+        if sealed_only or message.pending_group_delivery:
+            return self._open_group_reply(message)
+        if not message.text:
             return None
         # 合成可能已计费，即使还没有创建投递段，也要沿用同一条语音消息。
         if message.output_modality == "voice":
@@ -2217,11 +2428,18 @@ class InboundBridge:
         media_ids: list[str],
         media_note: str | None,
         sticker: str | None = None,
+        addressed: bool = False,
     ) -> BridgeResult:
         """重投时只**续发剩下的段**（已发段由段级幂等跳过）。"""
         from ling.domains.conversation.service import ConversationService
 
         self.diagnostic_stage = "send"
+        if is_group:
+            blocked = await self._prepare_group_delivery(
+                window, turn, subject_id, text=text, exempt=addressed, resuming=True,
+            )
+            if blocked:
+                return blocked
         delivery = await self._deliver(
             envelope=envelope,
             text=text,
@@ -2230,6 +2448,8 @@ class InboundBridge:
             turn_id=turn.id,
             group_max_parts=window.group_reply_max_parts,
         )
+        if is_group and text:
+            await self._settle_group_delivery(window, turn, delivery, text=text)
         if self._ticket and self._ticket.followup_id:
             return self._interrupted_reply(turn, subject_id, delivery)
         if delivery.group_muted:
@@ -2302,6 +2522,7 @@ class InboundBridge:
         turn_id: str,
         subject_id: str,
         text_len_readable: int,
+        addressed: bool,
     ) -> str:
         """落一条"该发但还没发"的投递记录，并返回用于核对的内部操作 id。
 
@@ -2324,6 +2545,8 @@ class InboundBridge:
                 f"返回时可见正文 {text_len_readable} 字"
             ),
         )
+        if is_group_window_ref(envelope.window_ref):
+            operation.payload = {**(operation.payload or {}), "group_addressed": addressed}
         return operation.id
 
     async def _record_followup(
@@ -2521,7 +2744,7 @@ class InboundBridge:
             self._session,
             self._secret_box,
             test_mode_default=self._test_mode_default,
-            persona_id=self._persona_id,
+            persona_id=self._default_persona_id,
         )
 
     async def _ensure_window(
@@ -2998,12 +3221,6 @@ class InboundBridge:
         # 否则群里接着它的话往下问，它会当成没叫它而沉默。
         return channel_mentioned or text_mentioned or replied_to_actor
 
-    async def _names_actor(self, window: Window, text: str) -> bool:
-        from ling.infra.models import Persona
-
-        name = await self._session.scalar(select(Persona.display_name).where(Persona.id == window.persona_id))
-        return classify_text(text, display_name=name)[1]
-
     async def _handle_group_interest(
         self, interest: GroupInterestPlan, *, window: Window, envelope: InteractionEnvelope,
         subject_id: str, text: str, display_text: str, resume_message_id: str | None,
@@ -3036,16 +3253,6 @@ class InboundBridge:
             next_check_at = await GroupAttentionScheduler(self._session, actor_id=self._actor_id).watch_interest(
                 window.id, message_id=msg.message_id, delay=defer_seconds,
             )
-        if interest.repeat_chain_id:
-            claimed = await self._session.scalar(insert(IdempotencyKey).values(
-                id=new_id("idem"), scope="group_interest_repeat", key=interest.repeat_chain_id,
-            ).on_conflict_do_nothing(
-                index_elements=[IdempotencyKey.scope, IdempotencyKey.key],
-            ).returning(IdempotencyKey.id))
-            if claimed is None:
-                from ling.kernel.cadence import GroupInterestPlan
-
-                interest = GroupInterestPlan("ignore", interest.score, "repeat_already_claimed")
         if self._audio_claim:
             if interest.action == "light_react":
                 await self._audio_claim.before_effect()
@@ -3059,22 +3266,12 @@ class InboundBridge:
             and not self._runtime_snapshot.config.dialogue.group_reply_delivery_enabled
         ):
             delivery = ReplyDelivery(0, 0, group_muted=True)
-        elif interest.action == "light_react":
-            platform_id = self._platform_message_id(envelope)
-            actions: list[LightInteractionAction] = []
-            if poke is not None:
-                actions.append(poke)
-            elif platform_id and not interest.repeat_text:
-                actions.append(EmojiLikeAction(message_ref=platform_id, emoji_id="👍"))
-            if actions or interest.repeat_text:
-                self.diagnostic_stage = "send"
-                delivery = await self._deliver(
-                    envelope=envelope, text=interest.repeat_text or "", subject_id=subject_id,
-                    actions=actions,
-                )
-                if delivery.delivered and interest.repeat_text:
-                    await conversation.add_message(window.id, role="actor", text=interest.repeat_text)
-                    await self._session.commit()
+        elif interest.action == "light_react" and poke is not None:
+            # 只有用户明确配置的回戳可以直接执行。自动互动交给参与模型。
+            self.diagnostic_stage = "send"
+            delivery = await self._deliver(
+                envelope=envelope, text="", subject_id=subject_id, actions=[poke],
+            )
         record_group_interest(interest, window_id=window.id)
         delivery_state = _delivery_diagnostic(delivery) if interest.action == "light_react" else None
         return BridgeResult(
@@ -3112,6 +3309,20 @@ class InboundBridge:
         field = getattr(self._runtime_snapshot.resolved, key)
         return {"key": f"dialogue.{key}", "source": field.source, "value": field.value}
 
+    async def _group_sender_allowed(self, envelope: InteractionEnvelope) -> bool:
+        # 直接点名按原接收规则复查。后台主动参与的账号授权范围更窄。
+        if getattr(self._connector, "connector_id", None) not in {"onebot", "qqbot"}:
+            return True
+        from ling.kernel.access import check_access
+        from ling.settings.connector_overrides import current_access_snapshot
+
+        access = await current_access_snapshot(self._session, settings=self._settings)
+        permission = check_access(
+            envelope.account_ref, mode=access.mode, allow_list=access.allow_list,
+            group_id=group_id_from_window_ref(envelope.window_ref), allow_groups=access.allow_groups,
+        )
+        return permission.allowed or (permission.reply_when_addressed and envelope.mentions_actor)
+
     async def _decide(
         self,
         window: Window,
@@ -3121,8 +3332,9 @@ class InboundBridge:
         *,
         channel_mentioned: bool = False,
         replied_to_actor: bool = False,
-        interest_reply: bool = False,
-        debug_target_is_other: bool = False,
+        targets_other: bool = False,
+        group_source: str | None = None,
+        group_envelope: InteractionEnvelope | None = None,
         recent_exchange: str = "",
         observed_input: str = "",
         combine_private: bool = False,
@@ -3130,8 +3342,8 @@ class InboundBridge:
         attention_note: str = "",
     ):  # noqa: ANN202
         is_question, text_mentioned, explicitly_asked = self._classify_text(text)
-        if debug_target_is_other:
-            text_mentioned = explicitly_asked = False
+        if targets_other:
+            text_mentioned = explicitly_asked = replied_to_actor = False
         mentioned = channel_mentioned or text_mentioned or replied_to_actor
         recent = await self._recent_actor_turns(window.id)
         budget = DecisionContext.group_turn_budget
@@ -3151,7 +3363,7 @@ class InboundBridge:
             is_group=is_group,
             mentioned=mentioned,
             # 私聊恒为"对我说"；群聊看是否点名/引用机器人
-            addressed_to_actor=(not is_group) or mentioned or interest_reply,
+            addressed_to_actor=(not is_group) or mentioned,
             recent_exchange=recent_exchange,
             is_question=is_question,
             recent_actor_turns=recent,
@@ -3161,14 +3373,22 @@ class InboundBridge:
         )
         if is_group:
             self.diagnostic_addressed = ctx.addressed_to_actor or ctx.explicitly_asked
+        speaker = subject_id if not is_group else None
+        memory = None
+        if is_group and group_source and self._runtime_snapshot:
+            speaker = await self._session.scalar(select(Message.sender_subject_id).where(
+                Message.id == group_source, Message.window_id == window.id, Message.role == "user",
+                Message.sender_subject_id == subject_id, Message.retracted_at.is_(None),
+                Message.memory_hidden_at.is_(None),
+            ))
+            if speaker:
+                memory = self._runtime_snapshot.config.for_window(window, self._trusted_instance_key).memory
         situation_reader = make_situation_reader(
             self._session,
             actor_id=self._actor_id,
             window_id=window.id,
-            # 只有私聊传当事人。群聊不传：群窗口的 subject_id 指向角色主人，
-            # 而那批消息可能来自陌生人——把"对主人的熟悉度"当成"对说话人
-            # 的熟悉度"是错误归属。
-            subject_id=None if is_group else subject_id,
+            subject_id=speaker,
+            group_memory_policy=memory,
             persona_id=persona_id,
             include_activity=True,
             life_policy=self._runtime_snapshot.config.life if self._runtime_snapshot else None,
@@ -3179,9 +3399,21 @@ class InboundBridge:
             async def situation_reader():  # noqa: ANN202 - 与 make_situation_reader 同形
                 return replace(await base_reader(), attention_text=attention_note)
 
-        # 「回不回」走与 Web 路径同一个选择器。默认配置下结论与
-        # DecisionEngine 完全一致（自主度开关默认关闭），但模型是否
-        # 参与、为什么这样决定，现在都可查。
+        async def authorized() -> bool:
+            pilot = pilot_dispatch.get()
+            if pilot is not None and not await pilot.valid():
+                return False
+            if not group_envelope or not await self._group_sender_allowed(group_envelope):
+                return False
+            source = await self._session.scalar(select(Message.id).join(Window, Window.id == Message.window_id).where(
+                Message.id == group_source, Message.window_id == window.id, Message.role == "user",
+                Message.sender_subject_id == subject_id, Message.retracted_at.is_(None),
+                Message.memory_hidden_at.is_(None), Window.archived.is_(False),
+                func.coalesce(Window.connector_window_ref, Window.title)
+                == (pilot.target if pilot else group_envelope.window_ref),
+            ))
+            return source is not None
+
         return await AutonomyTurnService(
             router=self._router,
             before_model_call=self._audio_claim.before_effect if self._audio_claim else None,
@@ -3200,30 +3432,19 @@ class InboundBridge:
             window_id=window.id,
             speaker_id=subject_id,
             is_bot_speaker=False,
-            group_target_signals=GroupTargetSignals(mentions_other_name=True) if debug_target_is_other else None,
+            group_target_signals=GroupTargetSignals(mentions_other_name=True) if targets_other else None,
             direct_inbound_debug=self.direct_inbound_debug,
+            group_session=self._session if is_group else None,
+            group_sources=(group_source,) if is_group and group_source else (),
+            group_candidates=1 if is_group and group_source else 0,
+            group_persona_id=persona_id if is_group else None,
+            authorized=authorized if is_group and group_source else None,
         )
 
     async def _recent_actor_turns(self, window_id: str) -> int:
-        """该窗口近期机器人已发言次数（防刷屏用）。
+        from ling.domains.attention.service import recent_actor_turns
 
-        只数最近 5 分钟：更早的不该继续压着新话题。
-        """
-        from datetime import timedelta
-
-        from ling.infra.models import Message, utcnow
-
-        cutoff = utcnow() - timedelta(minutes=5)
-        rows = (
-            await self._session.execute(
-                select(Message).where(
-                    Message.window_id == window_id,
-                    Message.role == "actor",
-                    Message.created_at >= cutoff,
-                )
-            )
-        ).scalars()
-        return len(list(rows))
+        return await recent_actor_turns(self._session, window_id)
 
     def _current_capabilities(self):
         """这条入站消息**所属渠道**的能力声明，喂给提示词决定能列哪些动作。
@@ -3518,17 +3739,8 @@ class InboundBridge:
             pilot = pilot_dispatch.get()
             if pilot is not None and not await pilot.valid():
                 return False
-            if is_group and getattr(self._connector, "connector_id", None) in {"onebot", "qqbot"}:
-                from ling.kernel.access import check_access
-                from ling.settings.connector_overrides import current_access_snapshot
-
-                access = await current_access_snapshot(self._session, settings=self._settings)
-                permission = check_access(
-                    envelope.account_ref, mode=access.mode, allow_list=access.allow_list,
-                    group_id=group_id_from_window_ref(envelope.window_ref), allow_groups=access.allow_groups,
-                )
-                if not (permission.allowed or (permission.reply_when_addressed and envelope.mentions_actor)):
-                    return False
+            if is_group and not await self._group_sender_allowed(envelope):
+                return False
             withdrawn = False
             window_matches = True
             if turn_id:
@@ -3552,7 +3764,8 @@ class InboundBridge:
                         )
                     withdrawn = bool(await self._session.scalar(
                         select(Message.id).where(
-                            source_match, Message.role == "user", Message.retracted_at.is_not(None),
+                            source_match, Message.role == "user",
+                            or_(Message.retracted_at.is_not(None), Message.memory_hidden_at.is_not(None)),
                         ).limit(1)
                     ))
             plan = prepare_reliable_outbound_plan(
@@ -3591,19 +3804,30 @@ class InboundBridge:
                     await record_voice_reply(self._session, voice_message)
                     await self._session.commit()
                     return ReplyDelivery(parts_sent=0, parts_total=1)
+                from ling.domains.media.assets import AssetError
+                from ling.domains.media.exports import ExportDenied
+
                 already_delivered = voice_message.speech_delivery_state == "delivered"
-                delivered = await VoiceReplyService(
-                    self._session,
-                    settings=self._settings or get_settings(),
-                ).deliver(
-                    voice_message,
-                    connector=self._connector,
-                    window_ref=envelope.window_ref,
-                    subject_id=subject_id,
-                    is_group=is_group,
-                    **cast(Any, {"actions": actions} if actions else {}),
-                    **cast(Any, {"reply_target": reply_target} if reply_target else {}),
-                )
+                try:
+                    # 外发语音只使用已合成的音频资产。明文要到确认后才可恢复。
+                    delivered = await VoiceReplyService(
+                        self._session,
+                        settings=self._settings or get_settings(),
+                    ).deliver(
+                        voice_message,
+                        connector=self._connector,
+                        window_ref=envelope.window_ref,
+                        subject_id=subject_id,
+                        is_group=is_group,
+                        **cast(Any, {"actions": actions} if actions else {}),
+                        **cast(Any, {"reply_target": reply_target} if reply_target else {}),
+                    )
+                except (AssetError, ExportDenied):
+                    if not is_group:
+                        raise
+                    voice_message.speech_delivery_state = "failed"
+                    await self._session.flush()
+                    return ReplyDelivery(parts_sent=0, parts_total=1)
                 if delivered and not already_delivered and receipts is not None:
                     receipts.confirm()
                 await self._session.commit()
@@ -3668,6 +3892,7 @@ class InboundBridge:
                 "parts_total": len(parts),
                 "group_paragraphs": is_group and not legacy_group_plan,
                 "group_max_parts": budget if is_group and not legacy_group_plan else None,
+                **({"group_part_max_chars": limit} if is_group else {}),
             }
             async with gate.lock:
                 # 节奏与令牌桶都在锁内：同一窗口的两个轮次不会交错发送。
@@ -3822,7 +4047,9 @@ class InboundBridge:
             if not parts:
                 return sticker_delivery
 
-        return ReplyDelivery(parts_sent=sent, parts_total=len(parts), uncertain=uncertain)
+        return ReplyDelivery(
+            parts_sent=sent, parts_total=len(parts), uncertain=uncertain, confirmed_text="\n".join(parts[:sent]),
+        )
 
     @staticmethod
     def _log_first_debug_delivery(turn_id: str | None) -> None:

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 from collections.abc import AsyncIterator
 
 from ling.ports.model import (
@@ -88,6 +89,15 @@ class FakeProvider:
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[ModelChunk]:
         reply = build_fake_reply(request.messages, model_id=request.model_id)
+        if request.profile == "dialogue.group":
+            # 链路测试也要走真实的结构化选择。只看服务端生成的开头两行，
+            # 不从群友正文或人设里猜测“是否被点名”。
+            scene = next((msg.content for msg in reversed(request.messages) if msg.role == "user"), "")
+            mentioned = scene.splitlines()[:2] == ["场景：群聊", "是否被点名：是"]
+            reply = json.dumps(
+                {"respond": mentioned, "reason": TEST_BANNER, "length": "normal"},
+                ensure_ascii=False,
+            )
         # 按字符切分，但保持中文语感：每 4 个字符一段
         chunks = [reply[i : i + 4] for i in range(0, len(reply), 4)]
         for index, chunk in enumerate(chunks):
