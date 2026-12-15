@@ -482,11 +482,16 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     intake_sync = asyncio.create_task(run_sync(settings, app), name="onebot-intake-api")
     recovery_worker = asyncio.create_task(recovery_loop(app), name="onebot-receive-only")
+    from ling.ops import diagnostics as diag
     from ling.ops.event_archive import archive_events
 
     try:
         async with archive_events("api"):
-            yield
+            diag.record("service", "startup", "succeeded", stage="ready")
+            try:
+                yield
+            finally:
+                diag.record("service", "shutdown", "started", stage="shutdown")
     finally:
         await app.state.onebot_fresh_work.stop()
         await stop_loop(intake_sync)
@@ -655,7 +660,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # 运行日志（本进程的环形缓冲）。观察代价极低，且日志页是运维的常驻入口，
     # 所以**无条件注册**——不像 qq/qqbot 那样按开关注册。
     app.include_router(logs_routes.router, prefix="/v1")
+    from ling.api.routes import diagnostics
+
     app.include_router(console_ops.router, prefix="/v1")
+    app.include_router(diagnostics.router, prefix="/v1")
     from ling.api.routes import dashboard as dashboard_routes
     from ling.api.routes import life_timeline as life_timeline_routes
 

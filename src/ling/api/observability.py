@@ -57,7 +57,7 @@ _QUIET_PATHS = frozenset(
 # 恰恰是最需要被看见的——把它一起静掉，问题就只剩界面上的一句"读取失败"。
 _POLLING_PATHS = frozenset({
     "/v1/logs", "/v1/logs/events", "/v1/logs/performance", "/v1/logs/inbound", "/v1/logs/model-calls",
-    "/v1/version/image-update",
+    "/v1/version/image-update", "/v1/logs/diagnostics", "/v1/maintenance/overview",
 })
 
 # ---------------------------------------------------------------- 访问日志的措辞
@@ -287,7 +287,14 @@ def _trace_from_request(request: Request) -> str:
 async def observability_middleware(
     request: Request, call_next: Callable[[Request], Awaitable[Response]]
 ) -> Response:
-    trace_id = _trace_from_request(request)
+    from ling.ops.diagnostics import scope
+
+    # A caller may reuse an X-Trace-Id. Never use that value as an operation key.
+    with scope(fresh=True, trace_id=_trace_from_request(request)) as context:
+        return await _observe(request, call_next, context["trace_id"])
+
+
+async def _observe(request: Request, call_next: Callable[[Request], Awaitable[Response]], trace_id: str) -> Response:
     request.state.trace_id = trace_id
 
     # 请求开始就知道的字段先绑上。**这里不绑路径**：此刻还没路由，手上只有

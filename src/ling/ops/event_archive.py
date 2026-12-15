@@ -8,7 +8,7 @@ import re
 from collections import deque
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import delete, insert, select, text
@@ -18,6 +18,7 @@ from ling.audit import _AUDIT_MESSAGES, _SECURITY_MESSAGES
 from ling.infra.db import independent_session_scope
 from ling.infra.models import ConsoleEvent
 from ling.logging_setup import ContextFilter
+from ling.ops import diagnostics as diag
 
 RETENTION = 20000
 BATCH = 256
@@ -36,6 +37,21 @@ _LABELS = {
     "attention_tick_skipped": "群聊轮询已跳过",
     "attention_window_polled": "已检查群聊窗口",
     "inbound_received": "已接收消息",
+    "followup_record_failed": "后续处理记录失败",
+    "identity_auto_registered": "已自动登记身份",
+    "life_plan_retired": "生活计划已结束",
+    "life_plan_skipped": "已跳过生活计划",
+    "life_plans_proposed": "已提出生活计划",
+    "media_evidence_record_failed": "媒体登记失败",
+    "proactive_draft_skipped": "已跳过主动联系草稿",
+    "quote_degraded": "引用已降级",
+    "replan_notice": "日程调整通知",
+    "schedule_seam_checked": "日程衔接已检查",
+    "shared_video_observation": "共享视频观察",
+    "turn_light_interactions": "本轮轻互动",
+    "video_quota_exhausted": "视频额度已用完",
+    "video_watch_skipped": "已跳过视频",
+    "video_watched": "已查看视频",
     "bound_group_intake_paused": "OneBot 群消息接收已暂停，未入库。请核对已绑定实例的群消息恢复配置。",
     "inbound_ticketed": "消息进入待看队列",
     "group_interest_decided": "已判断群聊参与意愿",
@@ -190,6 +206,13 @@ def _project(record: logging.LogRecord, process: str) -> dict[str, Any]:
         "message": message,
         "process": process,
     }
+    structured = getattr(record, "diagnostic", None)
+    if record.name == "ling.diagnostics" and isinstance(structured, dict):
+        data.update(diag.projection(**structured), event_name="diagnostic", logger=record.name)
+        return data
+    context = diag.current()
+    if context.get("owner_only"):
+        data["owner_only"] = True
     if event in _LABELS:
         data["event_name"] = event
     for key, pattern in _IDS.items():
@@ -207,7 +230,57 @@ def _project(record: logging.LogRecord, process: str) -> dict[str, Any]:
             metrics[key] = value
     if metrics:
         data["attributes"] = metrics
+    if event in ("http_request_completed", "http_request_failed"):
+        status = metrics.get("status_code")
+        summary = diag.projection(
+            "api", "http", "failed" if level != "info" else "succeeded",
+            stage="response", code="http_error" if level != "info" else "",
+            http_status=status, duration_ms=metrics.get("duration_ms"),
+            operation_id=context.get("operation_id"), owner_only=context.get("owner_only", False),
+        )
+        data.update(summary)
+        # Only known route templates participate. Never hash an unmatched private URL.
+        method, template = attrs.get("http.request.method"), attrs.get("http.route")
+        if (method, template) in _ROUTE_ACTIONS:
+            data["route_id"] = diag.digest_ref(f"{method} {template}")
+        data["message"] = message
+    elif event in _LABELS or level != "info":
+        # The presence of a log line alone cannot prove success or failure.
+        summary = diag.projection(
+            "service", "runtime", "observed", stage=data.get("event_name") or kind,
+            operation_id=context.get("operation_id"), owner_only=context.get("owner_only", False),
+            duration_ms=metrics.get("duration_ms"), count=metrics.get("count"),
+        )
+        data.update(summary)
+        data["message"] = message
     return data
+
+
+def _prepare(row: dict[str, Any]) -> dict[str, Any]:
+    data = row["payload"]
+    return {
+        **row, "owner_only": data.get("owner_only", False),
+        "diag_time": datetime.fromisoformat(data["timestamp"]),
+        "diag_operation": data.get("operation_id"),
+        "diag_group": diag.fingerprint(data),
+    }
+
+
+async def _trim(session: Any) -> None:
+    # Separate ceilings prevent normal traffic from evicting failure evidence.
+    now = datetime.now(UTC)
+    for condition, days, cap in (
+        (ConsoleEvent.diag_group.is_not(None), 30, 100_000),
+        (ConsoleEvent.diag_group.is_(None) & ConsoleEvent.diag_operation.is_not(None), 14, 200_000),
+        (ConsoleEvent.diag_operation.is_(None) & ConsoleEvent.diag_group.is_(None), 7, RETENTION),
+    ):
+        expired = ConsoleEvent.diag_time < now - timedelta(days=days)
+        boundary = await session.scalar(
+            select(ConsoleEvent.cursor).where(condition).order_by(ConsoleEvent.cursor.desc()).offset(cap).limit(1)
+        )
+        if boundary is not None:
+            expired = expired | (ConsoleEvent.cursor <= boundary)
+        await session.execute(delete(ConsoleEvent).where(condition, expired))
 
 
 class ArchiveHandler(logging.Handler):
@@ -216,12 +289,16 @@ class ArchiveHandler(logging.Handler):
         self.process = process if process in ("api", "worker") else "unknown"
         self.queue: deque[dict[str, Any]] = deque(maxlen=2048)
         self.lost = 0
-        self.addFilter(ContextFilter())
+        self._clean_after = 0.0
+        self.addFilter(ContextFilter(archive=True))
 
     def emit(self, record: logging.LogRecord) -> None:
         if getattr(record, "buffer_exclude", False) or not record.name.startswith("ling."):
             return
         try:
+            if (getattr(record, "event_name", None) == "inbound_received"
+                    and getattr(record, "attributes", {}).get("attributes", {}).get("diagnosed") is True):
+                return
             data = _project(record, self.process)
             if len(self.queue) == self.queue.maxlen:
                 self.lost += 1
@@ -258,14 +335,11 @@ class ArchiveHandler(logging.Handler):
             async with asyncio.timeout(3), independent_session_scope() as session:
                 # Sequence allocation alone would let a later commit hide an earlier one.
                 await session.execute(text("SELECT pg_advisory_xact_lock(710238175291)"))
-                await session.execute(insert(ConsoleEvent), batch)
-                newest = await session.scalar(
-                    select(ConsoleEvent.cursor).order_by(ConsoleEvent.cursor.desc()).limit(1)
-                )
-                if newest and newest > RETENTION:
-                    await session.execute(
-                        delete(ConsoleEvent).where(ConsoleEvent.cursor <= newest - RETENTION)
-                    )
+                await session.execute(insert(ConsoleEvent), [_prepare(row) for row in batch])
+                loop = asyncio.get_running_loop()
+                if loop.time() >= self._clean_after:
+                    await _trim(session)
+                    self._clean_after = loop.time() + 60
         except Exception:
             self.acquire()
             try:

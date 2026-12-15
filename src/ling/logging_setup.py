@@ -78,6 +78,12 @@ SENSITIVE_KEYS: frozenset[str] = frozenset(
         "profile",
         "persona_detail",
         "raw_payload",
+        "request_body",
+        "headers",
+        "arguments",
+        "transport_check_id",
+        "sealed",
+        "transcript",
         "payload",
         "password",
         "passwd",
@@ -180,8 +186,9 @@ def current_context() -> dict[str, str]:
 
 
 @contextlib.contextmanager
-def logging_context(**fields: str | None) -> Iterator[None]:
-    token = bind_context(**fields)
+def logging_context(*, fresh: bool = False, **fields: str | None) -> Iterator[None]:
+    token = (_log_context.set({key: value for key, value in fields.items() if value})
+             if fresh else bind_context(**fields))
     try:
         yield
     finally:
@@ -195,6 +202,10 @@ def new_trace_id() -> str:
 
 def redact_value(value: Any) -> Any:
     """按已知模式清洗一个**值**。"""
+    if isinstance(value, dict):
+        return redact_mapping(value)[0]
+    if isinstance(value, (list, tuple)):
+        return [redact_value(item) for item in value]
     if not isinstance(value, str):
         return value
     cleaned = value
@@ -239,7 +250,13 @@ def redact_mapping(values: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
 class ContextFilter(logging.Filter):
     """把 contextvars 里的关联字段搬进 LogRecord。"""
 
+    def __init__(self, *, archive: bool = False) -> None:
+        super().__init__()
+        self.archive = archive
+
     def filter(self, record: logging.LogRecord) -> bool:
+        if not self.archive and record.name == "ling.diagnostics" and record.levelno < logging.getLogger().level:
+            return False
         for key, value in _context().items():
             if not hasattr(record, key):
                 setattr(record, key, value)
@@ -260,6 +277,9 @@ class JsonFormatter(logging.Formatter):
         if not isinstance(attributes, dict):
             attributes = {}
         safe_attributes, hit = redact_mapping(attributes)
+        behavior = attributes.get("log_kind") == "behavior"
+        if behavior:
+            safe_attributes = {"log_kind": "behavior"}
 
         payload: dict[str, Any] = {
             "schema_version": "1",
@@ -271,7 +291,7 @@ class JsonFormatter(logging.Formatter):
             "pid": record.process,
             "logger": record.name,
             "event_name": getattr(record, "event_name", None) or "",
-            "message": redact_value(record.getMessage()),
+            "message": "行为记录" if behavior else redact_value(record.getMessage()),
         }
         if hit:
             payload["redaction_applied"] = True
@@ -301,8 +321,10 @@ class TextFormatter(logging.Formatter):
     """开发用的人类可读格式。敏感字段同样被拦。"""
 
     def format(self, record: logging.LogRecord) -> str:
-        base = super().format(record)
         attributes = getattr(record, "attributes", None)
+        if isinstance(attributes, dict) and attributes.get("log_kind") == "behavior":
+            return "行为记录"
+        base = redact_value(super().format(record))
         if isinstance(attributes, dict) and attributes:
             safe, hit = redact_mapping(attributes)
             suffix = " ".join(f"{k}={v}" for k, v in safe.items())
@@ -537,7 +559,8 @@ class RingBufferHandler(logging.Handler):
         self.addFilter(ContextFilter())
 
     def emit(self, record: logging.LogRecord) -> None:
-        if getattr(record, "buffer_exclude", False):
+        if (getattr(record, "buffer_exclude", False) or hasattr(record, "diagnostic")
+                or _context().get("diagnostic_owner")):
             return
         self.buffer.append(_entry_from_record(record))
 

@@ -33,6 +33,7 @@ from ling.infra.models import (
 )
 from ling.kernel.visibility import GROUP_VISIBILITY
 from ling.logging_setup import LEVEL_ORDER
+from ling.ops import diagnostics as diag
 from ling.ops.turn_telemetry import TURN_TELEMETRY_FILENAME, TurnTelemetryStore
 
 router = APIRouter(tags=["console"])
@@ -59,14 +60,15 @@ async def events(
     session_id: Filter = None,
 ) -> dict[str, Any]:
     _viewer(auth)
+    visible = () if auth.user.role == "owner" else (ConsoleEvent.owner_only.is_(False),)
     oldest, latest = (
-        await session.execute(select(func.min(ConsoleEvent.cursor), func.max(ConsoleEvent.cursor)))
+        await session.execute(select(func.min(ConsoleEvent.cursor), func.max(ConsoleEvent.cursor)).where(*visible))
     ).one()
     latest = latest or 0
     gap = after is not None and (after > latest or bool(oldest and after < oldest - 1))
     if after is not None and after > latest:
         after = None
-    query = select(ConsoleEvent).where(ConsoleEvent.cursor <= latest)
+    query = select(ConsoleEvent).where(*visible, ConsoleEvent.cursor <= latest)
     if after is not None:
         query = query.where(ConsoleEvent.cursor > after)
     value = ConsoleEvent.payload
@@ -107,7 +109,7 @@ async def events(
             await session.scalar(
                 select(ConsoleEvent.cursor)
                 .where(
-                    ConsoleEvent.cursor > after,
+                    *visible, ConsoleEvent.cursor > after,
                     ConsoleEvent.cursor <= cursor,
                     value["event_name"].as_string() == "archive_gap",
                 )
@@ -299,7 +301,7 @@ async def overview(request: Request, session: DbSession, auth: OwnerAuth, settin
                 href=None,
             )
         )
-    return dict(checks=checks, checked_at=status["checked_at"])
+    return dict(checks=checks, checked_at=status["checked_at"], diagnostics=True)
 
 
 class Plan(StrictModel):
@@ -383,6 +385,11 @@ async def _verify(session: AsyncSession, row: ConsoleMaintenance) -> dict[str, A
         row.status, row.detail = "failed", "未找到查看计划，请重新检查。"
     else:
         row.status, row.detail = "verified", "已核实查看计划存在。是否查看或回复由角色决定。"
+    diag.record(
+        "maintenance", "ensure_cursor", "succeeded" if cursor is not None else "failed",
+        stage="verify", code="cursor_present" if cursor is not None else "cursor_missing",
+        run_id=diag.digest_ref("ensure_cursor:" + row.id), owner_only=True,
+    )
     return _task(row)
 
 

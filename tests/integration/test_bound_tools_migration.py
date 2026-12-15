@@ -26,8 +26,9 @@ async def test_legacy_unknown_not_granted_or_replayed_across_upgrade_downgrade()
             def migrate(connection):
                 scripts = _scripts()
                 head = scripts.get_current_head()
-                assert head == "0138_onebot_effects"
-                assert scripts.get_revision(head).down_revision == "0137_autonomy_defaults"
+                assert head == "0139_diagnostics"
+                assert scripts.get_revision(head).down_revision == "0138_onebot_effects"
+                assert scripts.get_revision("0138_onebot_effects").down_revision == "0137_autonomy_defaults"
                 assert scripts.get_revision("0137_autonomy_defaults").down_revision == "0136_model_calls"
                 assert scripts.get_revision("0136_model_calls").down_revision == "0135_speech_window"
                 assert scripts.get_revision("0135_speech_window").down_revision == "0134_speech_scopes"
@@ -126,6 +127,19 @@ async def test_legacy_unknown_not_granted_or_replayed_across_upgrade_downgrade()
                     with pytest.raises(RuntimeError, match="群消息接收权限"):
                         intake.downgrade()
                     assert query("SELECT intake_enabled FROM onebot_recovery_receivers") is False
+                    scripts.get_revision("0130_console_operations").module.upgrade()
+                    connection.execute(sa.text("INSERT INTO console_events(levelno, payload) VALUES(30, '{}')"))
+                    diagnostics = scripts.get_revision("0139_diagnostics").module
+                    diagnostics.upgrade()
+                    assert query("SELECT owner_only FROM console_events") is False
+                    connection.execute(sa.text(
+                        "INSERT INTO console_events(levelno, payload, owner_only) VALUES(40, '{}', true)"
+                    ))
+                    diagnostics.downgrade()
+                    assert query("SELECT count(*) FROM console_events") == 1
+                    assert query("SELECT levelno FROM console_events") == 30
+                    diagnostics.upgrade()
+                    assert query("SELECT state FROM operations WHERE id='legacy'") == "uncertain"
                     effects = scripts.get_revision("0138_onebot_effects").module
                     effects.upgrade()
                     effects.downgrade()

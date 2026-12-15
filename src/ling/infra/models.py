@@ -42,6 +42,7 @@ from sqlalchemy.engine.default import DefaultExecutionContext
 from sqlalchemy.orm import Mapped, mapped_column
 
 from ling.infra.db import Base
+from ling.infra.diagnostic_context import current_operation, current_trace
 
 
 def utcnow() -> datetime:
@@ -1284,6 +1285,8 @@ class OutboxEvent(Base):
     """同库事务 outbox：worker 至少一次处理，消费者按 id 去重。"""
 
     __tablename__ = "outbox_events"
+    diag_trace: Mapped[str | None] = mapped_column(String(64), default=current_trace)
+    diag_operation: Mapped[str | None] = mapped_column(String(64), default=current_operation)
     __table_args__ = (Index("ix_outbox_events_subject_state", "subject_id", "state"),)
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -4273,6 +4276,10 @@ class OneBotRecoveryInput(Base):
 
 class ConsoleEvent(Base):
     __tablename__ = "console_events"
+    diag_time: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+    diag_operation: Mapped[str | None] = mapped_column(String(64), index=True)
+    diag_group: Mapped[str | None] = mapped_column(String(32), index=True)
+    owner_only: Mapped[bool] = mapped_column(Boolean, server_default=sa.false())
 
     cursor: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     levelno: Mapped[int] = mapped_column(Integer)
