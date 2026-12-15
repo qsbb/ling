@@ -167,26 +167,16 @@ def resolve_input[T](
     ``default_reason`` 是**人话**，会在回退时原样进响应与行为日志，
     例如「这次用了默认节奏，因为今天的日程还没生成」。
     """
-    if dependency.usable or (allow_degraded and is_usable(dependency.state, allow_degraded=True)):
-        if dependency.value is not None:
-            return ResolvedInput(
-                value=dependency.value,
-                source=FallbackSource.upstream,
-                dependency_state=dependency.state,
-                upstream=dependency.upstream,
-                dependency_reason=dependency.reason,
-            )
-        # 状态说可用但**没有值**：这是上游自相矛盾（ready 却没有段）。
-        # 结论是回退，但原因要如实说，不要把"空"伪装成"上游给的"。
-        reason = f"{dependency.upstream} 状态是 {dependency.state.value}，但没有给出可用的值；{default_reason}"
+    if dependency.value is not None and is_usable(dependency.state, allow_degraded=allow_degraded):
         return ResolvedInput(
-            value=default,
-            source=FallbackSource.domain_default,
+            value=dependency.value,
+            source=FallbackSource.upstream,
             dependency_state=dependency.state,
             upstream=dependency.upstream,
-            fallback_reason=reason,
             dependency_reason=dependency.reason,
         )
+    # 日计划已生成时仍可有空档。原因由最了解场景的调用方提供，
+    # 上游名和状态已在结构化字段中，不再拼进可见文案。
     return ResolvedInput(
         value=default,
         source=FallbackSource.domain_default,

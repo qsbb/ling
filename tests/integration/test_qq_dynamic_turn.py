@@ -136,6 +136,7 @@ async def test_default_attention_opens_unaddressed_file_with_delivery_left_off(
     await _bind(logged_in)
     await _grant_inbound(logged_in)
     await _bind_model(logged_in, enabled=False)
+    await _publish(logged_in, await _draft(logged_in, {"dialogue": {"group_reply_delivery_enabled": False}}))
     fetched = []
 
     async def get_file(**kwargs):
@@ -153,6 +154,7 @@ async def test_default_attention_opens_unaddressed_file_with_delivery_left_off(
     monkeypatch.setattr(worker, "_connector_for_window", get_window_connector)
     monkeypatch.setattr(worker, "get_settings", lambda: logged_in.settings)
     endpoint.script.extend([
+        ({"content": '{"action":"look","index":1}'}, "stop"),
         ({"tool_calls": [{
             "index": 0, "id": "call_default_loop", "type": "function", "function": {
                 "name": "qq_open", "arguments": '{"message_id":"21436","item_number":1}',
@@ -172,7 +174,9 @@ async def test_default_attention_opens_unaddressed_file_with_delivery_left_off(
         assert row and row.attention_state == "unseen"
     await worker.handle_attention_tick({})
     assert fetched == [{"file_id": "nf-447", "group_id": GROUP, "max_bytes": 65536}]
-    assert "part-number-once" in endpoint.requests[1]["messages"][-1]["content"]
+    notification = json.dumps(endpoint.requests[0]["messages"], ensure_ascii=False)
+    assert "群通知" in notification and "排练单" not in notification and "nf-447" not in notification
+    assert "part-number-once" in endpoint.requests[2]["messages"][-1]["content"]
     assert not any(event["action"] == "send_group_msg" for event in fake.sent)
     async with session_scope() as db:
         row = await db.scalar(select(Message).where(Message.role == "user"))
@@ -346,11 +350,11 @@ async def test_main_turn_scrolls_jumps_back_and_goes_latest_in_one_open_window(
     assert "22502" in consecutive[1][0]
     assert consecutive[2][0] == consecutive[0][0] and consecutive[2][1]
     assert consecutive[3][0][-1] == "22514"
-    # Only an explicit successful viewport action leaves this observation.
+    # A successful turn records its last non-empty page once.
     from ling.domains.phone import PhoneService
     async with session_scope() as session:
         phone = await PhoneService(session, actor_id=logged_in.settings.actor_id).current()
-        assert phone.last_result == f"QQ 会话视窗返回 {len(consecutive[3][0])} 条消息"
+        assert phone.last_result == f"查看了 {len(consecutive[3][0])} 条 QQ 消息"
         assert not phone.is_watching  # no physical phone / unlock receipt
 
 

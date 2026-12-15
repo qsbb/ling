@@ -1,0 +1,277 @@
+"""普通 QQ 群通知的查看机会。选择时只提供通知数量和时间，正文仍由原会话读取。"""
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from datetime import datetime, time, timedelta
+from zoneinfo import ZoneInfo
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ling.config import Settings
+from ling.domains.agenda.timeline import load_day_plan, plan_day_for, resolve_plan_timezone
+from ling.domains.attention.exchange import FOLLOWING
+from ling.domains.attention.focused import FOCUSED_OBSERVE_ONLY, FOCUSED_REASONS
+from ling.domains.attention.service import (
+    INTEREST_WATCH_REASON,
+    MAX_BATCH,
+    MIN_LLM_INTERVAL_SECONDS,
+    RELEVANCE_TTL_MINUTES,
+    GroupAttentionScheduler,
+)
+from ling.domains.conversation.service import visible_to_model
+from ling.domains.fallback import DependencyValue
+from ling.domains.persona.service import PersonaIdSnapshot, PersonaService
+from ling.domains.phone.service import DEFAULT_IDLE_MINUTES, PhoneService, ScheduleNow, schedule_at
+from ling.domains.presence.service import PresenceService
+from ling.domains.proactive.service import _in_quiet_hours
+from ling.infra.models import (
+    AttentionCursorRow,
+    Message,
+    PhoneStateRow,
+    ScheduleSegmentRow,
+    Window,
+    utcnow,
+)
+from ling.kernel.behavior import request_behavior
+from ling.kernel.group_focus import focused_mode
+from ling.kernel.independent_activity import _life_persona
+from ling.kernel.onebot_group_pilot import current_worker_source
+from ling.kernel.schedule_visibility import visible_segments
+from ling.kernel.visibility import GROUP_VISIBILITY
+from ling.models.router import ModelRouter
+from ling.ports.config import EffectiveConfig
+from ling.settings.service import ConfigService
+
+logger = logging.getLogger(__name__)
+
+
+async def current_schedule(
+    session: AsyncSession, actor_id: str, now: datetime,
+) -> tuple[str, DependencyValue[ScheduleNow]]:
+    """沿用计划日的时区。父子时段先一起校验来源，再选最具体的一段。"""
+    zone, _ = await resolve_plan_timezone(session)
+    plan = await load_day_plan(session, actor_id=actor_id, plan_day=plan_day_for(now, zone))
+    if not plan or plan.state not in {"ready", "degraded"}:
+        state = "empty" if not plan else "failed" if plan.last_error_code else "pending"
+        return zone, schedule_at(state, (), now=now)
+    rows = (await session.scalars(select(ScheduleSegmentRow).where(
+        ScheduleSegmentRow.actor_id == actor_id,
+        ScheduleSegmentRow.plan_id == plan.id,
+        ScheduleSegmentRow.status == "current",
+        ScheduleSegmentRow.start_at <= now,
+        ScheduleSegmentRow.end_at > now,
+    ).order_by(ScheduleSegmentRow.start_at, ScheduleSegmentRow.id))).all()
+    return zone, schedule_at(plan.state, await visible_segments(session, actor_id, rows), now=now)
+
+
+async def record_qq_view(
+    session: AsyncSession, *, actor_id: str, message_count: int, now: datetime | None = None,
+) -> None:
+    """仅在成功查看后计时。可选的日程读取和手机记账失败不能回滚会话。"""
+    if message_count < 1:
+        return
+    at = now or utcnow()
+    phone = PhoneService(session, actor_id=actor_id)
+    try:
+        async with session.begin_nested():
+            _, schedule = await current_schedule(session, actor_id, at)
+            minutes = phone.interval_from_schedule(schedule).minutes
+    except Exception as exc:  # noqa: BLE001
+        logger.info("手机间隔暂用空档值 type=%s", type(exc).__name__)
+        minutes = DEFAULT_IDLE_MINUTES
+    try:
+        async with session.begin_nested():
+            await phone.observe_qq_view(message_count=message_count, now=at, next_in_minutes=minutes)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("手机查看记录暂不可用 type=%s", type(exc).__name__)
+
+
+@dataclass(frozen=True)
+class Notification:
+    window_id: str
+    instance: tuple[str, str] | None
+    account: str | None
+    reference: str
+    message_ids: tuple[str, ...]
+    latest: datetime
+
+    def matches(self, window: Window, actor_id: str) -> bool:
+        return (
+            window.id == self.window_id and window.actor_id == actor_id
+            and window.visibility == GROUP_VISIBILITY and not window.archived
+            and not window.contact_unavailable and window.trusted_instance_key == self.instance
+            and window.platform_account_ref == self.account and window.platform_reference == self.reference
+        )
+
+    async def authorized(self, session: AsyncSession, actor_id: str) -> bool:
+        """模型等待期间消息可能撤回、换号或失去访问权。"""
+        window = await session.get(Window, self.window_id, populate_existing=True)
+        if window is None or not self.matches(window, actor_id):
+            return False
+        ids = tuple(await session.scalars(select(Message.id).where(
+            Message.window_id == window.id, Message.role == "user", Message.id.in_(self.message_ids),
+            Message.attention_state == "unseen", Message.retracted_at.is_(None),
+            Message.recalled_at.is_(None), visible_to_model(),
+        ).order_by(Message.sequence)))
+        if ids != self.message_ids:
+            return False
+        for mid in ids:
+            if not await current_worker_source(session, window, mid):
+                return False
+        return True
+
+
+async def _notification(
+    session: AsyncSession, window: Window, now: datetime,
+) -> Notification | None:
+    """已聚焦、等待补充或跟进的消息仍有独立的短时处理路径。"""
+    instance = window.trusted_instance_key
+    if window.channel not in {"onebot", "qqbot"}:
+        return None
+    cursor = await session.get(AttentionCursorRow, window.id)
+    if not cursor or (cursor.focused_until and cursor.focused_until > now) or (
+        cursor.mention_deadline and cursor.mention_deadline > now
+    ):
+        return None
+    rows = (await session.execute(select(Message.id, Message.created_at, Message.handled_reason).where(
+        Message.window_id == window.id, Message.role == "user", Message.attention_state == "unseen",
+        Message.handled_reason.is_distinct_from("media_only_no_turn"),
+        Message.handled_reason.is_distinct_from(FOCUSED_OBSERVE_ONLY), visible_to_model(),
+    ).order_by(Message.sequence).limit(MAX_BATCH))).all()
+    if any(reason in (*FOCUSED_REASONS, INTEREST_WATCH_REASON)
+           or (reason or "").startswith(FOLLOWING) for _, _, reason in rows):
+        return None
+    fresh = [(mid, at) for mid, at, _ in rows if at >= now - timedelta(minutes=RELEVANCE_TTL_MINUTES)]
+    if not rows:
+        return None
+    return Notification(
+        window.id, instance, window.platform_account_ref, window.platform_reference,
+        tuple(mid for mid, _ in fresh), rows[-1][1],
+    )
+
+
+async def _choose(
+    session: AsyncSession, *, settings: Settings, router: ModelRouter, config: ConfigService,
+    notices: list[Notification], now: datetime, effective: EffectiveConfig,
+) -> tuple[list[str], Notification | None]:
+    actor_id = settings.actor_id
+    phone = PhoneService(session, actor_id=actor_id)
+    state = await phone.current()
+    if state.is_watching or (state.next_look_at and state.next_look_at > now):
+        return [], None
+    policy = effective.dialogue
+    zone, schedule = await current_schedule(session, actor_id, now)
+    local = now.astimezone(ZoneInfo(zone))
+    if policy.quiet_start != policy.quiet_end and _in_quiet_hours(
+        local.time(), time(*policy.quiet_start), time(*policy.quiet_end),
+    ):
+        return [], None
+    interval = phone.interval_from_schedule(schedule)
+    if interval.minutes <= 0:
+        return [], None
+    # 没有实例凭据的历史窗口不交给新模型，保留原轮询和投递校验，但不绕开勿扰。
+    trusted = [n for n in notices if n.instance]
+    if not trusted:
+        return [n.window_id for n in notices], None
+    notices = [n for n in trusted if await n.authorized(session, actor_id)]
+    if not notices or not await phone.reserve_opportunity(now=now, minutes=interval.minutes):
+        return [], None
+    persona = await PersonaService(session).get_or_none(PersonaIdSnapshot(effective.persona_id))
+    presence = await PresenceService(session, actor_id=actor_id, policy=effective.life).snapshot(now=now)
+    observation = {
+        **_life_persona(persona), "当地时间": local.strftime("%H:%M"),
+        "精力": presence.energy, "社交负担": presence.social_load, "状态": presence.availability,
+        "当前计划类别": schedule.value.kind if schedule.value and not interval.used_default else None,
+        "群通知": [
+            {"序号": i, "未读条数": len(n.message_ids),
+             "最近一条距今分钟": max(0, int((now - n.latest).total_seconds() // 60))}
+            for i, n in enumerate(notices, 1)
+        ],
+    }
+    # 提交短租约，等待模型时不占用窗口游标或角色的行锁。
+    await session.commit()
+    choice = await request_behavior(
+        router, effective, timeout=5, limit=160, require_stop=True,
+        prompt=(
+            "手机上有一些 QQ 群通知，你还没打开。结合自己的习惯、精力和安排，决定现在要不要看。"
+            '只输出一个 JSON 对象。先放下用 {"action":"leave"}，想看一个群用 '
+            '{"action":"look","index":1}，index 填通知序号。是否发言留到打开之后决定。'
+        ),
+        observation=observation,
+    )
+    index = choice.get("index")
+    if (choice.keys() != {"action", "index"} or choice["action"] != "look"
+            or type(index) is not int or not 1 <= index <= len(notices)):
+        return [], None
+    # 另一次实际查看、开始使用手机或配置变化都会使旧选择失效。
+    row = await session.get(PhoneStateRow, actor_id, populate_existing=True)
+    if row is None or row.state != "idle" or row.next_look_at != now + timedelta(minutes=interval.minutes):
+        return [], None
+    if (await config.effective()).revision != effective.revision:
+        return [], None
+    picked = notices[index - 1]
+    return [picked.window_id], picked
+
+
+async def _select_phone_window(
+    session: AsyncSession, *, scheduler: GroupAttentionScheduler, due: list[str],
+    settings: Settings, router: ModelRouter, config: ConfigService,
+) -> tuple[list[str], Notification | None]:
+    """只为已启用行为模型的普通延迟群消息增加一次选择。未选中时保留未读。"""
+    now = utcnow()
+    ordinary: list[Notification] = []
+    immediate: list[str] = []
+    for key in due:
+        window = await session.get(Window, key)
+        if not window or window.actor_id != settings.actor_id or window.archived or window.contact_unavailable:
+            await scheduler.defer_claim(key, now=now)
+            continue
+        notice = None if focused_mode(settings, window) != "off" else await _notification(session, window, now)
+        if notice is None:
+            immediate.append(key)
+            continue
+        cursor = await session.get(AttentionCursorRow, key)
+        if cursor and cursor.last_call_at and now - cursor.last_call_at < timedelta(seconds=MIN_LLM_INTERVAL_SECONDS):
+            await scheduler.defer_claim(key, now=now)
+        else:
+            ordinary.append(notice)
+    if not ordinary:
+        return immediate, None
+
+    selected = None
+    if not immediate:
+        # 过期消息仅交给原有清理路径，空的来源快照禁止打开新到的消息。
+        selected = next((n for n in ordinary if not n.message_ids), None)
+        if selected is not None:
+            immediate.append(selected.window_id)
+        else:
+            effective = await config.effective()
+            if (effective.dialogue.direct_inbound_debug or not effective.dialogue.group_attention_deferred
+                    or not effective.resolve_profile("life.action").usable):
+                return [n.window_id for n in ordinary], None
+            immediate, selected = await _choose(
+                session, settings=settings, router=router, config=config, notices=ordinary,
+                now=now, effective=effective,
+            )
+    for notice in ordinary:
+        if notice.window_id not in immediate:
+            await scheduler.defer_claim(notice.window_id, now=now)
+    return immediate, selected
+
+
+async def select_phone_window(
+    session: AsyncSession, *, scheduler: GroupAttentionScheduler, due: list[str],
+    settings: Settings, router: ModelRouter, config: ConfigService,
+) -> tuple[list[str], Notification | None]:
+    try:
+        return await _select_phone_window(
+            session, scheduler=scheduler, due=due, settings=settings, router=router, config=config,
+        )
+    except Exception as exc:  # noqa: BLE001 - 可能已提交租约，先恢复事务再交还仍属本轮的窗口
+        await session.rollback()
+        logger.warning("手机通知选择暂不可用 type=%s", type(exc).__name__)
+        for key in due:
+            await scheduler.defer_claim(key, now=utcnow())
+        return [], None

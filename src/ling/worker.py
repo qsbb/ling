@@ -4325,7 +4325,7 @@ async def _deliver_watched_reaction(
 
 @handler("attention.tick")
 async def handle_attention_tick(payload: dict) -> None:
-    """群聊轮询：刷到才看，**一次轮询最多一次决策调用**。
+    """群聊轮询。普通 QQ 群先合并选择一次查看机会，打开后才决定是否发言。
 
     生成和发送受已发布的 group_reply_delivery_enabled 及当前账号范围限制。
     决策记录只反映她的选择，真正送达以平台回执为准。
@@ -4378,7 +4378,8 @@ async def handle_attention_tick(payload: dict) -> None:
         missing = select(Message.window_id, literal(utcnow())).join(
             Window, Window.id == Message.window_id,
         ).where(
-            Window.visibility == GROUP_VISIBILITY,
+            Window.actor_id == actor_id, Window.visibility == GROUP_VISIBILITY,
+            Window.archived.is_(False), Window.contact_unavailable_reason.is_(None),
             Message.role == "user",
             Message.attention_state == "unseen",
             ~select(AttentionCursorRow.window_id).where(
@@ -4397,7 +4398,12 @@ async def handle_attention_tick(payload: dict) -> None:
         )
         # 上限由 attention 域统一管（MAX_WINDOWS_PER_TICK）：
         # 单次 tick 里串行打太多次模型调用会拖慢整个循环。
-        due_windows = await scheduler.due_windows(unread_only=True)
+        from ling.kernel.phone_attention import record_qq_view, select_phone_window
+
+        due_windows, notice = await select_phone_window(
+            session, scheduler=scheduler, due=await scheduler.due_windows(unread_only=True),
+            config=config, settings=settings, router=router,
+        )
         # 是否真的发出去看**已发布配置**，不看 payload。
         # 只在真有窗口到期时读一次：tick 每 5 秒一次，空轮询不该多一次查询。
         reply_delivery_enabled: bool | None = False
@@ -4406,6 +4412,10 @@ async def handle_attention_tick(payload: dict) -> None:
         from ling.settings.window_policy import FixedConfigReader, runtime_window_snapshot
 
         for window_id in due_windows:
+            selected = notice if notice and notice.window_id == window_id else None
+            if selected and not await selected.authorized(session, actor_id):
+                await scheduler.defer_claim(window_id, now=utcnow())
+                continue
             snapshot = None
             try:
                 snapshot = await runtime_window_snapshot(config, window_id)
@@ -4473,8 +4483,12 @@ async def handle_attention_tick(payload: dict) -> None:
                     window_id, chooser=_chooser, recheck_interest=_recheck,
                     focused_chooser=selection, focused_readiness=readiness,
                     browse_current=browse is not None,
+                    phone_sources=selected.message_ids if selected else None,
+                    phone_authorized=partial(selected.authorized, session, actor_id) if selected else None,
                     exchange_authorized=partial(current_worker_source, session, window) if window else None,
                 )
+            if selected and result.read_count:
+                await record_qq_view(session, actor_id=actor_id, message_count=result.read_count)
             can_send = bool(reply_delivery_enabled) and (not result.focused or mode == "on")
             delivery_evidence = _GroupReplyEvidence()
             watched_reaction = (getattr(result, "group_interest", None) or {}).get("decision") == "light_react"

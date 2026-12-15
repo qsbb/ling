@@ -43,6 +43,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from enum import StrEnum
 
+from ling.domains.attention import DECISION_TEXT_LIMIT
 from ling.kernel.decision import (
     DecisionContext,
     DecisionEngine,
@@ -532,7 +533,7 @@ def _describe(
     if social_note:
         # 同样只陈述事实：要不要再说一句，由人设决定。
         parts.append(f"对话走向：{social_note}")
-    parts.append(f"消息内容：{text[:500]}")
+    parts.append(f"消息内容：{text[:DECISION_TEXT_LIMIT]}")
     return "\n".join(parts)
 
 

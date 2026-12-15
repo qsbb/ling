@@ -90,14 +90,16 @@ class _TwinProfileRouter:
         self.prompts.append(
             (profile, "\n".join(str(message.content) for message in messages))
         )
-        if profile == "dialogue.group":
+        if profile == "life.action":
+            payload = '{"action":"look","index":1}'
+        elif profile == "dialogue.group":
             self.decision_calls += 1
             payload = '{"respond": true, "reason": "群里这话我能接"}'
         else:
             self.reply_calls += 1
             payload = self.reply
         yield ModelChunk(delta=payload), StreamOutcome()
-        yield ModelChunk(done=True), StreamOutcome(text=payload)
+        yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome(text=payload)
 
 
 class _FakeConnector:

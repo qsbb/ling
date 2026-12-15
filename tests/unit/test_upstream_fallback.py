@@ -88,15 +88,17 @@ def test_upstream_value_wins_when_ready() -> None:
 
 
 def test_ready_without_value_still_falls_back_and_says_so() -> None:
-    """状态说可用却没值（上游自相矛盾）：回退，但原因要如实说。"""
+    """日计划已生成也可能没有覆盖此刻的段，保留结构化状态和空档说明。"""
     resolved = resolve_input(
         DependencyValue[int](state=DependencyState.ready, upstream="schedule"),
         default=10,
-        default_reason="按默认节奏",
+        default_reason="当前时段没有安排",
     )
     assert resolved.value == 10
     assert resolved.used_default
-    assert "没有给出可用的值" in (resolved.fallback_reason or "")
+    assert resolved.fallback_reason == "当前时段没有安排"
+    assert resolved.dependency_state is DependencyState.ready
+    assert resolved.upstream == "schedule"
 
 
 def test_degraded_is_rejected_unless_asked() -> None:

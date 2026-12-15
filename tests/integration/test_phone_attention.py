@@ -1,0 +1,265 @@
+"""普通 QQ 群的查看机会。使用真实入站、调度、测试 PostgreSQL 和本地模型替身。"""
+from __future__ import annotations
+
+import asyncio
+import json
+from datetime import timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from sqlalchemy import select
+
+from ling import worker
+from ling.domains.phone import DEFAULT_IDLE_MINUTES, PhoneService, schedule_dependency
+from ling.infra.db import session_scope
+from ling.infra.models import AttentionCursorRow, Message, Window, utcnow
+from ling.kernel import phone_attention
+from tests.integration.test_onebot_loop import (
+    GROUP,
+    FakeOneBot,
+    _bind,
+    _event_body,
+    _install,
+    _post,
+)
+from tests.integration.test_phone_schedule_fallback import _seed_ready_segment
+from tests.integration.test_tools_turn_wiring import _bind_model, _draft, _publish
+from tests.integration.test_tools_turn_wiring import endpoint as endpoint  # noqa: F401
+
+pytestmark = pytest.mark.w0_web
+
+LOOK = ({"content": '{"action":"look","index":1}'}, "stop")
+PASS = ({"content": '{"respond":false,"reason":"这次只看"}'}, "stop")
+
+
+async def _prepare(env, monkeypatch):
+    fake = FakeOneBot()
+    _install(env, fake)
+    await _bind(env)
+    await _bind_model(env, enabled=False)
+    await _publish(env, await _draft(env, {
+        "profiles": [
+            {"profile": role, "provider_id": "fixture", "model_id": "fixture-chat"}
+            for role in ("dialogue.fast", "dialogue.group")
+        ],
+        "dialogue": {"group_reply_delivery_enabled": False},
+    }))
+    monkeypatch.setattr(worker, "get_settings", lambda: env.settings)
+    monkeypatch.setattr(worker, "_connector_for_window", AsyncMock(return_value=None))
+    return fake
+
+
+async def _enqueue(env, offset=0):
+    text = f"仅供本群查看的讨论{offset}"
+    result = (await _post(env, _event_body(
+        message_id=45101 + offset, message_type="group", sub_type="normal",
+        group_id=int(GROUP) + offset, message=text, raw_message=text,
+    ))).json()
+    assert result["decision"] == "deferred_attention", result
+    async with session_scope() as db:
+        msg = (await db.scalars(select(Message).where(Message.text == text))).one()
+        window = await db.get(Window, msg.window_id)
+        assert window.trusted_instance_key and msg.attention_state == "unseen"
+        return msg.id, window.id
+
+
+async def _phone(env):
+    async with session_scope() as db:
+        return await PhoneService(db, actor_id=env.settings.actor_id).current()
+
+
+@pytest.mark.parametrize(("selection", "finish"), [
+    ('{"action":"leave"}', "stop"), ('{"action":"look","index":true}', "stop"),
+    ('{"action":"look","index":2}', "stop"), ('{"action":"look","index":1}', "length"),
+    ('{"action":"look","index":1,"send":true}', "stop"), ('invalid', "stop"),
+])
+async def test_no_valid_selection_never_reads_or_sends(logged_in, monkeypatch, endpoint, selection, finish):
+    fake = await _prepare(logged_in, monkeypatch)
+    await worker.handle_attention_tick({})
+    assert not endpoint.requests
+    mid, wid = await _enqueue(logged_in)
+    endpoint.script.append(({"content": selection}, finish))
+    await worker.handle_attention_tick({})
+    view = await _phone(logged_in)
+    assert view.next_look_at and view.last_looked_at is None and view.last_result is None
+    async with session_scope() as db:
+        msg = await db.get(Message, mid)
+        cursor = await db.get(AttentionCursorRow, wid)
+        assert msg.attention_state == "unseen" and msg.seen_at is None and cursor.lease_until is None
+        cursor.next_due_at = utcnow() - timedelta(seconds=1)
+    await worker.handle_attention_tick({})
+    assert len(endpoint.requests) == 1 and "群通知" in endpoint.requests[0]["messages"][1]["content"]
+    assert "仅供本群" not in str(endpoint.requests) and not any("send_" in i["action"] for i in fake.sent)
+
+
+async def test_pick_one_keeps_other_unseen_and_schedules_from_completion(logged_in, monkeypatch, endpoint):
+    fake = await _prepare(logged_in, monkeypatch)
+    first, first_wid = await _enqueue(logged_in)
+    second, second_wid = await _enqueue(logged_in, 1)
+    now = utcnow()
+    async with session_scope() as db:
+        from ling.domains.attention.service import GroupAttentionScheduler
+
+        scheduler = GroupAttentionScheduler(db, actor_id=logged_in.settings.actor_id)
+        for wid, age in ((first_wid, 2), (second_wid, 1)):
+            cursor = await scheduler.ensure_cursor(wid)
+            cursor.next_due_at = now - timedelta(minutes=age)
+    await _seed_ready_segment(kind="reading", title="不会出现在通知里的日程标题")
+    endpoint.script.extend([({"content": '{"action":"look","index":2}'}, "stop"), PASS])
+    await worker.handle_attention_tick({})
+    assert len(endpoint.requests) == 2
+    info = json.loads(endpoint.requests[0]["messages"][1]["content"])
+    assert "精力" in info and "社交负担" in info and info["当前计划类别"] == "reading"
+    assert [item["序号"] for item in info["群通知"]] == [1, 2]
+    assert all(key not in str(info) for key in ("仅供本群", "日程标题", first_wid, second_wid, first, second))
+    assert "仅供本群查看的讨论1" in str(endpoint.requests[1]) and "仅供本群查看的讨论0" not in str(endpoint.requests[1])
+    async with session_scope() as db:
+        assert (await db.get(Message, first)).attention_state == "unseen"
+        assert (await db.get(Message, second)).attention_state == "seen"
+    assert not any("send_" in i["action"] for i in fake.sent)
+    view = await _phone(logged_in)
+    assert view.last_looked_at >= now and view.next_look_at - view.last_looked_at == timedelta(minutes=45)
+
+
+@pytest.mark.parametrize("state", ["sleep", "quiet", "watching", "early"])
+async def test_wait_does_not_advance_a_read(logged_in, monkeypatch, endpoint, state):
+    await _prepare(logged_in, monkeypatch)
+    mid, _ = await _enqueue(logged_in)
+    if state == "sleep":
+        await _seed_ready_segment(kind="sleep", title="睡觉")
+    elif state == "quiet":
+        from zoneinfo import ZoneInfo
+
+        hour = utcnow().astimezone(ZoneInfo("Asia/Shanghai")).hour
+        await _publish(logged_in, await _draft(logged_in, {
+            "dialogue": {"quiet_start_minute": hour * 60, "quiet_end_minute": ((hour + 2) % 24) * 60},
+        }))
+    else:
+        async with session_scope() as db:
+            svc = PhoneService(db, actor_id=logged_in.settings.actor_id)
+            if state == "watching":
+                await svc.start_watching(app="另一个应用")
+            else:
+                await svc.schedule_next(minutes=25)
+    before = await _phone(logged_in)
+    await worker.handle_attention_tick({})
+    async with session_scope() as db:
+        assert (await db.get(Message, mid)).attention_state == "unseen"
+    assert not endpoint.requests and await _phone(logged_in) == before
+
+
+@pytest.mark.parametrize("reason", ["recalled", "lost_access", "archived", "new_look", "bad_verdict"])
+async def test_lost_source_or_failed_read_keeps_unread(logged_in, monkeypatch, endpoint, reason):
+    await _prepare(logged_in, monkeypatch)
+    mid, wid = await _enqueue(logged_in)
+    endpoint.script.extend([LOOK, ({"content": "invalid"}, "stop")])
+    original = phone_attention.request_behavior
+    newer = utcnow() + timedelta(seconds=1)
+
+    async def after_choice(*args, **kwargs):
+        result = await original(*args, **kwargs)
+        async with session_scope() as db:
+            if reason == "archived":
+                (await db.get(Window, wid)).archived = True
+            elif reason == "recalled":
+                (await db.get(Message, mid)).retracted_at = utcnow()
+            elif reason == "lost_access":
+                monkeypatch.setattr(phone_attention, "current_worker_source", AsyncMock(return_value=False))
+            elif reason == "new_look":
+                await PhoneService(db, actor_id=logged_in.settings.actor_id).observe_qq_view(
+                    message_count=2, now=newer, next_in_minutes=30,
+                )
+        return result
+
+    monkeypatch.setattr(phone_attention, "request_behavior", after_choice)
+    await worker.handle_attention_tick({})
+    assert len(endpoint.requests) == (2 if reason == "bad_verdict" else 1)
+    async with session_scope() as db:
+        assert (await db.get(Message, mid)).attention_state == "unseen"
+    assert (await _phone(logged_in)).last_looked_at == (newer if reason == "new_look" else None)
+
+
+async def test_two_workers_share_one_opportunity_and_old_view_cannot_overwrite(web_env):
+    now = utcnow()
+
+    async def reserve():
+        async with session_scope() as db:
+            return await PhoneService(db).reserve_opportunity(now=now, minutes=DEFAULT_IDLE_MINUTES)
+
+    assert sorted(await asyncio.gather(reserve(), reserve())) == [False, True]
+    async with session_scope() as db:
+        svc = PhoneService(db)
+        assert (await svc.current()).last_looked_at is None
+        await svc.observe_qq_view(message_count=3, now=now, next_in_minutes=5)
+        await svc.observe_qq_view(message_count=2, now=now - timedelta(minutes=1), next_in_minutes=45)
+        await svc.observe_qq_view(message_count=0, now=now + timedelta(minutes=1), next_in_minutes=15)
+        state = await svc.current()
+        assert state.last_looked_at == now and state.next_look_at == now + timedelta(minutes=5)
+        watching = await svc.start_watching(app="继续阅读")
+        await svc.observe_qq_view(message_count=1, now=now + timedelta(minutes=2), next_in_minutes=15)
+        assert await svc.current() == watching
+
+
+def test_schedule_detail_outranks_parent_and_expired_or_replaced_details():
+    now = utcnow()
+    parent = SimpleNamespace(kind="work", is_leaf=False, layer="block", start_at=now, end_at=now + timedelta(hours=1))
+    detail = SimpleNamespace(kind="walk", is_leaf=True, layer="hour", start_at=now, end_at=now + timedelta(minutes=5))
+    gone = SimpleNamespace(kind="sleep", status="superseded", start_at=now, end_at=parent.end_at)
+    for order in ((parent, detail, gone), (gone, detail, parent)):
+        day = SimpleNamespace(state="ready", segments=order)
+        assert schedule_dependency(day, now=now).value.kind == "walk"
+        assert schedule_dependency(day, now=detail.end_at).value.kind == "work"
+        assert schedule_dependency(day, now=parent.end_at).value is None
+
+
+@pytest.mark.parametrize("length", [5, 501])
+async def test_only_messages_in_decision_prompt_are_counted(logged_in, monkeypatch, endpoint, length):
+    await _prepare(logged_in, monkeypatch)
+    first, wid = await _enqueue(logged_in)
+    from tests.integration.test_attention_polling import _seed_unseen
+
+    second, = await _seed_unseen(wid, ["下一条只在放得下时出现"], start_seq=500)
+    async with session_scope() as db:
+        (await db.get(Message, first)).text = "读" * length
+    endpoint.script.extend([LOOK, PASS])
+    await worker.handle_attention_tick({})
+    assert len(endpoint.requests) == 2
+    request = str(endpoint.requests[1]["messages"])
+    assert "读读读" in request
+    assert ("下一条只在放得下时出现" in request) == (length == 5)
+    async with session_scope() as db:
+        assert (await db.get(Message, first)).attention_state == "seen"
+        assert (await db.get(Message, second)).attention_state == ("seen" if length == 5 else "unseen")
+    assert (await _phone(logged_in)).last_result == f"查看了 {2 if length == 5 else 1} 条 QQ 消息"
+
+
+async def test_denied_only_candidate_cannot_consume_the_actors_opportunity(logged_in, monkeypatch, endpoint):
+    await _prepare(logged_in, monkeypatch)
+    mid, _ = await _enqueue(logged_in)
+    monkeypatch.setattr(phone_attention, "current_worker_source", AsyncMock(return_value=False))
+    await worker.handle_attention_tick({})
+    view = await _phone(logged_in)
+    assert view.last_looked_at is None and view.next_look_at is None and not endpoint.requests
+    async with session_scope() as db:
+        assert (await db.get(Message, mid)).attention_state == "unseen"
+
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_only_a_selected_reply_with_permission_can_enter_delivery(logged_in, monkeypatch, endpoint, enabled):
+    await _prepare(logged_in, monkeypatch)
+    await _publish(logged_in, await _draft(logged_in, {
+        "dialogue": {"group_reply_delivery_enabled": enabled},
+    }))
+    mid, wid = await _enqueue(logged_in)
+    reply = AsyncMock(return_value=(True, ""))
+    monkeypatch.setattr(worker, "_reply_in_group_window", reply)
+    endpoint.script.extend([LOOK, ({"content": '{"respond":true,"reason":"想接话"}'}, "stop")])
+    await worker.handle_attention_tick({"shadow": enabled})
+    assert len(endpoint.requests) == 2
+    assert reply.await_count == int(enabled)
+    if enabled:
+        assert reply.await_args.kwargs["window"].id == wid
+        assert reply.await_args.kwargs["result"].target_message_id == mid
+    async with session_scope() as db:
+        assert (await db.get(Message, mid)).attention_state == "seen"
+    assert (await _phone(logged_in)).last_looked_at

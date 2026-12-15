@@ -66,6 +66,9 @@ async def prepare(env, monkeypatch, *, native=False, vision=True, vision_disable
                 assert msg["role"] == "user" and part[kind]["url"].endswith(base64.b64encode(expected).decode())
                 calls.append(("vision" if len(messages) == 1 else "direct", kind))
             return _model_response({"content": DESC}, "stop")
+        if "群通知" in messages[0]["content"]:
+            calls.append(("notification", content))
+            return _model_response({"content": '{"action":"look","index":1}'}, "stop")
         if "独立决定要不要打开哪一张" in messages[0]["content"]:
             calls.append(("choose", content))
             return _model_response({"content": '{"open":1}' if state["choice"] else "{}"}, "stop")
@@ -196,5 +199,6 @@ async def test_deferred_group_turn_projects_admitted_image_not_a_stale_window_im
     reply = await post(logged_in, 31101, pic(), message_type="group", sub_type="normal", group_id=int(GROUP))
     assert reply["decision"] == "deferred_attention" and not calls
     await worker.handle_attention_tick({})
+    assert calls[0][0] == "notification" and "photo.png" not in calls[0][1]
     assert [c for c in calls if c[0] == "direct"] == [("direct", "image_url")], calls
     assert [c for c in calls if c[0] == "fetch"] == [("fetch", "photo.png")]

@@ -101,6 +101,7 @@ class QQBrowse:
         self._originals: dict[str, ChatMessageIn] = {}
         self.opened: dict[str, OpenedContent] = {}
         self._read_offsets: dict[str, int] = {}
+        self._last_page_size = 0
 
     @staticmethod
     def profile_encodes_tools(router, config, profile: str) -> bool:
@@ -193,6 +194,8 @@ class QQBrowse:
         if not self.native_tools:
             card_context = await self._card_context(view)
             return [*card_context, *await self._picture_context(view, immediate)]
+        if view.get("state") == "ok" and view.get("messages"):
+            self._last_page_size = len(view["messages"])
         # The only first-call addition is what is visible in the room, not opened content.
         data = json.dumps(view, ensure_ascii=False).replace("<", r"\u003c").replace(">", r"\u003e")
         return [
@@ -289,11 +292,7 @@ class QQBrowse:
                 session, action=args["action"], message_id=args.get("message_id"),
             )
             if data.get("state") == "ok" and data.get("messages"):
-                from ling.domains.phone import PhoneService
-
-                await PhoneService(session, actor_id=self.actor_id).observe_qq_view(
-                    message_count=len(data["messages"])
-                )
+                self._last_page_size = len(data["messages"])
         return json.dumps(data, ensure_ascii=False)
 
     async def open(self, args: dict[str, Any]) -> str:
@@ -334,7 +333,13 @@ class QQBrowse:
         from ling.domains.conversation.service import ConversationService
         from ling.kernel.qq_forward_continuity import remember_read
 
-        # Schedule once after successful dialogue, not once per page.
+        # 多次翻页合为一次查看，失败或中断的对话不会进入 finish。
+        if self.native_tools and self._last_page_size:
+            from ling.kernel.phone_attention import record_qq_view
+
+            async with session_scope() as session:
+                await record_qq_view(session, actor_id=self.actor_id, message_count=self._last_page_size)
+
         for event in self.opened.values():
             await remember_read(
                 actor_id=self.actor_id, window_id=self.window_id, receiver=self.receiver,
