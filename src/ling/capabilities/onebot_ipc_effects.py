@@ -109,6 +109,18 @@ def _binding(settings: Settings, origin: Source, connector: Any, msg: OutboundMe
     )
 
 
+def bind_attempt(
+    connector: Any, msg: OutboundMessage, actor: str, subject: str | None, payload: dict
+) -> None:
+    """Keep the same recipient and intent proof on both sides of a lost IPC response."""
+    if origin := identify(actor, subject, payload):
+        payload["onebot_binding"] = _binding(get_settings(), origin, connector, msg)
+
+
+def _encode_receipt(settings: Settings, receipt: DeliveryReceipt) -> str:
+    return SecretBox(settings).encrypt(receipt.model_copy(update={"detail": None}).model_dump_json())
+
+
 def uncertain() -> ChannelError:
     return ChannelError(ChannelErrorKind.uncertain, "已有发送尝试，结果待核对，未重复发送")
 
@@ -173,13 +185,7 @@ async def once(
 
     async def settle(state: str, receipt: DeliveryReceipt | None = None) -> None:
         try:
-            evidence = (
-                SecretBox(settings).encrypt(
-                    receipt.model_copy(update={"detail": None}).model_dump_json()
-                )
-                if receipt
-                else None
-            )
+            evidence = _encode_receipt(settings, receipt) if receipt else None
             async with independent_session_scope() as db:
                 changed = await db.scalar(
                     update(Attempt)
@@ -272,11 +278,46 @@ def can_query(connector: Any, payload: dict) -> bool:
     )
 
 
+async def matching_attempt(db: AsyncSession, operation: Operation) -> Attempt | None:
+    """Only the original operation may settle a claim, even for an identical retry."""
+    p = operation.payload
+    origin = identify(operation.actor_id, operation.subject_id, p)
+    if not origin or not p.get("onebot_binding") or not p.get("target_instance_id"):
+        return None
+    rows = list(await db.scalars(
+        select(Attempt).where(Attempt.operation_id == operation.id).limit(2)
+    ))
+    if len(rows) != 1:
+        return None
+    attempt = rows[0]
+    if (attempt.effect_key != effect_key(origin, p["target_instance_id"])
+            or attempt.binding != p["onebot_binding"]):
+        return None
+    return attempt
+
+
+def confirmed_receipt(attempt: Attempt | None) -> DeliveryReceipt | None:
+    if not attempt or attempt.state != "confirmed" or not attempt.evidence:
+        return None
+    try:
+        receipt = DeliveryReceipt.model_validate_json(SecretBox(get_settings()).decrypt(attempt.evidence))
+    except Exception:
+        return None
+    if (receipt.operation_id != attempt.operation_id or receipt.channel != "onebot"
+            or receipt.state not in {DeliveryState.sent, DeliveryState.delivered}
+            or not receipt.platform_message_id):
+        return None
+    return receipt
+
+
 async def check_evidence(
     db: AsyncSession,
     operation: Operation,
     receipt: DeliveryReceipt,
     last: DeliveryReceiptRow | None,
+    *,
+    attempt: Attempt | None,
+    from_claim: bool,
 ) -> DeliveryReceipt:
     """One history message cannot confirm two sends, even across concurrent workers."""
     from connectors.onebot.connector import (
@@ -327,7 +368,7 @@ async def check_evidence(
         .limit(1)
     ):
         return blocked
-    if not previous_id:
+    if not previous_id and not from_claim:
         if not p.get("text_digest"):
             return blocked
         # [sent - before, sent + after] overlaps any peer whose start differs by <= before + after.
@@ -342,4 +383,18 @@ async def check_evidence(
             ).limit(1)
         ):
             return blocked
+    # Commit a unique platform match with the operation. Never replace a live
+    # sender's claim or release a claim whose outcome remains uncertain.
+    if attempt is not None and attempt.state == "unknown":
+        await db.execute(
+            update(Attempt)
+            .where(
+                Attempt.effect_key == attempt.effect_key,
+                Attempt.operation_id == operation.id,
+                Attempt.claim == attempt.claim,
+                Attempt.binding == attempt.binding,
+                Attempt.state == "unknown",
+            )
+            .values(state="confirmed", evidence=_encode_receipt(get_settings(), receipt))
+        )
     return receipt

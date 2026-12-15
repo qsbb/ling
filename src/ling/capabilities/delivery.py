@@ -358,6 +358,7 @@ class DeliveryService:
         payload.update(dict(payload_extra or {}))
         onebot = connector.connector_id == "onebot" and getattr(connector, "_ling_instance_key", None)
         if onebot:
+            from ling.capabilities.onebot_ipc_effects import bind_attempt
             from ling.infra.onebot_identity import account_digest as _account_digest
 
             voice_source = getattr(connector, "group_voice_source", None)
@@ -366,6 +367,7 @@ class DeliveryService:
             payload["target_instance_id"] = onebot[1]
             if account := getattr(connector, "configured_account_id", None):
                 payload["onebot_account"] = _account_digest(account)
+                bind_attempt(connector, message, actor_id, subject_id, payload)
         if message.actions:
             payload["actions"] = [action.model_dump(mode="json") for action in message.actions]
         operation = await self.create_operation(
@@ -589,8 +591,14 @@ class DeliveryService:
         payload = dict(operation.payload or {})
         last = await self._latest_receipt(operation_id)
         onebot = connector.connector_id == "onebot" and getattr(connector, "_ling_instance_key", None)
+        saved = None
         if onebot:
-            from ling.capabilities.onebot_ipc_effects import can_query, check_evidence
+            from ling.capabilities.onebot_ipc_effects import (
+                can_query,
+                check_evidence,
+                confirmed_receipt,
+                matching_attempt,
+            )
 
             if not can_query(connector, payload):
                 # 旧记录可能没有账号摘要。不能跨账号查询，也不能反复占用每一批。
@@ -599,7 +607,9 @@ class DeliveryService:
                     _record_reconcile_attempt(operation, now=datetime.now(UTC))
                     await self._session.flush()
                 return DeliveryOutcome(operation.id, OperationState.uncertain, last, "原投递账号或窗口无法核对")
-        receipt = await connector.query_receipt(
+            attempt = await matching_attempt(self._session, operation)
+            saved = confirmed_receipt(attempt)
+        receipt = saved or await connector.query_receipt(
             ReceiptQuery(
                 operation_id=operation_id,
                 platform_message_id=last.platform_message_id if last else None,
@@ -629,7 +639,9 @@ class DeliveryService:
             )
         )
         if onebot:
-            receipt = await check_evidence(self._session, operation, receipt, last)
+            receipt = await check_evidence(
+                self._session, operation, receipt, last, attempt=attempt, from_claim=saved is not None
+            )
         now = datetime.now(UTC)
         if receipt.state in {DeliveryState.sent, DeliveryState.delivered}:
             operation.state = OperationState.succeeded.value

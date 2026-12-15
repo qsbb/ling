@@ -572,3 +572,77 @@ async def test_worker_rechecks_access_after_waiting_for_ws_writer(
         async with session_scope() as db:
             attempt = (await db.scalars(select(OneBotEffectAttempt))).one()
             assert attempt.state == ("confirmed" if allowed else "not_written")
+
+
+@pytest.mark.parametrize("lost", ["ipc", "platform", "wrong_operation", "wrong_binding", "wrong_source"])
+async def test_onebot_reconcile_matches_only_the_original_attempt(logged_in, monkeypatch, lost):
+    """分别丢掉进程间响应或平台回执，不允许拿另一操作的证据结算。"""
+    from ling.capabilities import onebot_ipc_effects as effects
+    from ling.capabilities.delivery import DeliveryService
+    from ling.infra.models import Operation
+
+    env = logged_in
+    monkeypatch.setattr(effects, "get_settings", lambda: env.settings)
+    writes, queries = [], []
+
+    def receipt(operation_id, confirmed):
+        return DeliveryReceipt(
+            operation_id=operation_id, receipt_id="r1", channel="onebot",
+            state=DeliveryState.delivered if confirmed else DeliveryState.uncertain,
+            observed_at=utcnow(), platform_message_id="42" if confirmed else None,
+        )
+
+    async def send(msg):
+        writes.append(msg.operation_id)
+        if lost == "platform":
+            raise ChannelError(ChannelErrorKind.uncertain, "平台未返回回执")
+        return receipt(msg.operation_id, True)
+
+    async def query(q):
+        queries.append(q.operation_id)
+        return receipt(q.operation_id, lost == "platform")
+
+    api = SimpleNamespace(
+        instance_id="daily", configured_account_id=ACCOUNT, connector_id="onebot",
+        _ling_instance_key=("onebot", "default"), send=send,
+    )
+
+    async def forward(msg):
+        await once(api, msg, effects.source.get(), settings=env.settings)
+        raise ChannelError(ChannelErrorKind.uncertain, "进程间响应丢失")
+
+    worker = SimpleNamespace(
+        **(vars(api) | {"send": forward}), _onebot_worker=True, query_receipt=query,
+        capabilities=lambda: SimpleNamespace(enabled=True, supports_private=True, max_text_length=200),
+    )
+    msg = OutboundMessage(operation_id="tmp", window_ref=f"daily:private:{TARGET}",
+                          text="约定" if lost == "platform" else "", is_group=False)
+    async with session_scope() as db:
+        result = await DeliveryService(db).deliver(
+            connector=worker, message=msg, actor_id=env.settings.actor_id, subject_id=env.subject_id,
+            payload_extra={"source": "commitment", "commitment_id": "reminder"},
+        )
+        assert result.state.value == "uncertain"
+        op_id = result.operation_id
+        op = await db.get(Operation, op_id)
+        attempt = (await db.scalars(select(OneBotEffectAttempt))).one()
+        if lost == "wrong_operation":
+            attempt.operation_id = "different"
+        if lost == "wrong_binding":
+            attempt.binding = "different"
+        if lost == "wrong_source":
+            op.payload = {**op.payload, "commitment_id": "different"}
+
+    async with session_scope() as db:
+        outcome = await DeliveryService(db).reconcile(worker, op_id)
+    assert queries == ([] if lost == "ipc" else [op_id])
+    if lost in {"ipc", "platform"}:
+        assert outcome.delivered and outcome.receipt.platform_message_id == "42"
+        async with session_scope() as db:
+            assert (await db.scalars(select(OneBotEffectAttempt))).one().state == "confirmed"
+        origin = Source(env.settings.actor_id, env.subject_id, "commitment", "reminder", 0)
+        replay = await once(api, replace(msg, operation_id="retry"), origin, settings=env.settings)
+        assert replay.platform_message_id == "42" and replay.operation_id == "retry"
+    else:
+        assert outcome.state.value == "uncertain"
+    assert writes == [op_id]
