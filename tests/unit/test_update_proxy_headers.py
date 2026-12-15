@@ -88,3 +88,22 @@ def test_upstream_points_at_api_6520(name: str) -> None:
     assert "server api:8080" not in text, (
         f"{name} 仍有旧的 api:8080 upstream：edge 已删除，api 在容器内监听 6520"
     )
+
+
+@pytest.mark.parametrize("name", (*CONFIGS, "nginx.web-gateway.conf"))
+def test_only_onebot_socket_upgrades_while_inheriting_proxy_headers(name: str) -> None:
+    config = (DEPLOY / name).read_text(encoding="utf-8")
+    assert HOST_HEADER.findall(config) == ["$http_host"]
+    block = re.search(r"map \"\$uri:\$http_upgrade\" \$ling_onebot_upgrade \{([^}]+)\}", config)
+    assert block and 'default "";' in block[1]
+    rule = re.search(r"~\*(\S+) websocket;", block[1])
+    assert rule
+    pattern = re.compile(rule[1], re.I)
+    assert pattern.fullmatch("/v1/onebot/instances/daily/ws:WebSocket")
+    assert not pattern.fullmatch("/v1/onebot/instances/daily/ws:h2c")
+    assert not pattern.fullmatch("/v1/onebot/instances/a/b/ws:websocket")
+    assert not pattern.fullmatch("/v1/update:websocket")
+    assert "proxy_set_header Connection $ling_onebot_connection;" in config
+    assert "proxy_set_header Upgrade $ling_onebot_upgrade;" in config
+    location = config.split("location ~ ^/v1/onebot/instances/", 1)[1].split("}", 1)[0]
+    assert "proxy_set_header" not in location  # 只要本层另配一个头，整组 server 头就失去继承。
