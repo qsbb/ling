@@ -138,6 +138,8 @@ _REASONS = {
     "no_scores": "没有可用评分",
     "no_hits": "未找到匹配项",
     "awaiting_confirmation": "等待授权确认",
+    "authorization_confirmed": "已授权",
+    "manually_confirmed": "已人工解除更新限制，安装结果待核实",
     "option_rejected": "请求参数未获支持",
     "fallback": "已切换备用方案",
     "text_fallback": "已改用文字",

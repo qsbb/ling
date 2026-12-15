@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 
 import httpx
 import pytest
@@ -42,6 +43,8 @@ async def _setup(env, endpoint, monkeypatch, case):
         if method != "initialize":
             assert request.headers.get("Mcp-Session-Id") == "synthetic-session"
         if method == "initialize":
+            if case == "review_handshake":
+                raise httpx.ReadTimeout("synthetic handshake timeout")
             result = {"serverInfo": {"name": "local", "version": "1.0"}}
         elif method == "notifications/initialized":
             return httpx.Response(202)
@@ -52,7 +55,7 @@ async def _setup(env, endpoint, monkeypatch, case):
         else:
             assert method == "tools/call"
             assert message["params"] == {"name": "lookup.docs", "arguments": params}
-            if case == "timeout":
+            if case in ("timeout", "review_timeout"):
                 raise httpx.ReadTimeout("synthetic timeout")
             result = {"content": [{"type": "text", "text": "public-receipt"}], "isError": case == "error"}
         return httpx.Response(200, headers=headers, json={
@@ -124,8 +127,11 @@ async def test_native_mcp_receipt(logged_in, endpoint, monkeypatch, case):
     assert result.json()["events"][0]["steps"] == [{"tool": "mcp", "status": expected}]
 
 
-@pytest.mark.parametrize("case", ["review", "review_cancel", "review_revoked", "review_stop", "review_paused"])
-async def test_reviewed_action_has_one_claim(logged_in, endpoint, monkeypatch, case):
+@pytest.mark.parametrize("case", [
+    "review", "review_cancel", "review_revoked", "review_stop", "review_paused",
+    "review_handshake", "review_timeout",
+])
+async def test_reviewed_action_has_one_claim(logged_in, endpoint, monkeypatch, case, caplog):
     env = logged_in
     events, server, wid = await _setup(env, endpoint, monkeypatch, case)
     result = await env.client.get(BASE)
@@ -151,12 +157,31 @@ async def test_reviewed_action_has_one_claim(logged_in, endpoint, monkeypatch, c
         assert (await _change(env, wid, 0, True)).is_success
         assert (await _change(env, wid, 1, False)).is_success
     body = {"digest": details["digest"]}
+    caplog.clear()
+    caplog.set_level(logging.INFO, logger="ling.diagnostics")
     if case == "review_cancel":
         assert (await env.client.post(path + "/cancel", json=body)).is_success
     results = await asyncio.gather(*(env.client.post(path + "/confirm", json=body) for _ in range(2)))
-    assert sorted(r.status_code for r in results) == ([200, 409] if case == "review" else [409, 409])
-    assert events.count("tools/call") == int(case == "review")
+    confirmed = case in ("review", "review_timeout", "review_handshake")
+    assert sorted(r.status_code for r in results) == ([200, 409] if confirmed else [409, 409])
+    assert events.count("tools/call") == int(case in ("review", "review_timeout"))
     entry = (await env.client.get(BASE)).json()["events"][0]
-    expected = {"review": "succeeded", "review_cancel": "cancelled"}.get(case, "expired")
+    expected = {"review": "succeeded", "review_cancel": "cancelled",
+                "review_handshake": "failed", "review_timeout": "unknown"}.get(case, "expired")
     assert entry["steps"] == [{"tool": "mcp", "status": expected}]
     assert not entry["review"]
+    records = [r for r in caplog.records if getattr(r, "diagnostic", {}).get("action") == "mcp"
+               and r.diagnostic["operation_id"] == pending["id"]]
+    approvals = [r for r in records if r.diagnostic["stage"] == "confirmation"
+                 and r.diagnostic["outcome"] != "cancelled"]
+    if confirmed:
+        approval, = approvals
+        assert approval.diagnostic["owner_only"] and approval.diagnostic["executed"] is False
+        assert approval.diagnostic["outcome"] == "observed"
+        assert "已授权" in approval.getMessage() and "成功" not in approval.getMessage()
+        assert records[-1].diagnostic["outcome"] == expected
+    else:
+        assert not approvals
+    assert [r.diagnostic["stage"] for r in records if r.diagnostic["outcome"] == "succeeded"] == (
+        ["receipt"] if case == "review" else []
+    )

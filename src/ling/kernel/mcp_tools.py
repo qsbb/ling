@@ -333,6 +333,7 @@ async def review(settings: Settings, op_id: str, subject: str, *, decision: str 
             raise Unavailable()
         op.state = "dispatching"
         op.payload = {k: v for k, v in p.items() if k != "sealed"}
-    record("tool", "mcp", "succeeded", owner_only=True, operation_id=op_id, stage="confirmation")
+    record("tool", "mcp", "observed", owner_only=True, operation_id=op_id,
+           stage="confirmation", code="authorization_confirmed", executed=False)
     receipt = await _dispatch(settings, op_id, p, subject, args, confirmed=True)
     return {"status": json.loads(receipt)["status"]}

@@ -189,6 +189,15 @@ async def test_backup_acceptance_is_linked_to_distinct_host_result(tmp_path, eve
     assert job["id"] not in repr(entries)
 
 
+def test_manual_acknowledgement_does_not_confirm_installed_version(events):
+    version._observe_update_job({"request_id": diag.new_ref(), "state": "resolved"})
+    version._observe_update_job({"request_id": diag.new_ref(), "state": "succeeded"})
+    manual, installed = events()
+    assert (manual["stage"], manual["outcome"]) == ("host_confirmation", "observed")
+    assert "人工解除" in diag.description(manual)[0] and "成功" not in diag.description(manual)[0]
+    assert installed["outcome"] == "succeeded" and "成功" in diag.description(installed)[0]
+
+
 def test_update_rollback_needs_old_version_evidence(events):
     version._observe_update_job({
         "request_id": diag.new_ref(), "state": "failed_not_started", "stage": "verify",

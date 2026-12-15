@@ -2969,7 +2969,7 @@ def _observe_update_job(job: dict[str, Any]) -> None:
     state = {
         "queued": "queued", "running": "running", "succeeded": "succeeded",
         "failed": "failed", "failed_not_started": "failed", "needs_manual": "unknown",
-        "resolved": "succeeded",
+        "resolved": "observed",
     }.get(source_state)
     if not state:
         return
