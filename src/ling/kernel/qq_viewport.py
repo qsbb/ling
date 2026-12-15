@@ -19,6 +19,7 @@ from sqlalchemy.orm import aliased, load_only
 from ling.contracts.v1 import InteractionEnvelope
 from ling.domains.conversation.service import (
     MAX_QUOTE_ATTACHMENTS_SHOWN,
+    UNREAD_ATTENTION_STATES,
     ConversationService,
     split_window_ref,
     visible_to_model,
@@ -294,6 +295,6 @@ class QQViewport:
                                  origin[4] if len(origin) > 4 else labels.get(row.sender_subject_id or ""), 80),
                              "sender_account": None if anonymous else (sender or accounts.get(row.sender_subject_id or "")),
                              "text": _label(row.attachment_display if row.id in digested else row.text, 480), "time": row.created_at.isoformat(),
-                             "unread": row.attention_state == "unseen" and row.seen_at is None,
+                             "unread": row.attention_state in UNREAD_ATTENTION_STATES and row.seen_at is None,
                              "quote_message_id": quote or None, "attachments": chips})
         return {"state": "ok", "messages": rendered, "has_older": bool(older), "has_newer": bool(newer)}

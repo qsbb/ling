@@ -98,7 +98,8 @@ class QQBrowse:
         self.secret_box = secret_box
         self.timezone = timezone
         self.viewport = QQViewport(window.id, window.actor_id, connector.instance_id, receiver)
-        self._originals: dict[str, ChatMessageIn] = {}
+        self._originals: dict[str, tuple[str, ChatMessageIn]] = {}
+        self._shown_originals: set[str] = set()
         self.opened: dict[str, OpenedContent] = {}
         self._read_offsets: dict[str, int] = {}
         self._last_page_size = 0
@@ -140,7 +141,8 @@ class QQBrowse:
         return ((_VIEW, self.navigate), (_OPEN, self.open)) if self.native_tools else ()
 
     def take_originals(self) -> list[ChatMessageIn]:
-        parts = list(self._originals.values())
+        self._shown_originals.update(mid for mid, _ in self._originals.values())
+        parts = [part for _, part in self._originals.values()]
         self._originals.clear()
         return parts
 
@@ -313,7 +315,7 @@ class QQBrowse:
                 asr_secret_box=self.secret_box, asr_timezone=self.timezone,
             )
         if result.original is not None:
-            self._originals[attachment.id] = result.original
+            self._originals[attachment.id] = (result.message_id, result.original)
         offset = args.get("offset", 0)
         data, excerpt = _open_page(result, offset, args.get("content_version"))
         if excerpt:
@@ -350,8 +352,16 @@ class QQBrowse:
                 router=self.router, config=self.config,
             )
 
-        # Private turns keep their existing seen/aftercare and never create group-scoped memories.
+        # 非原生工具模式只把实际打开的内容交给模型，不能把预选时扫到的整屏算作已读。
         if self.private_chat or not self.native_tools:
+            viewed = self.viewport.seen_message_ids if self.native_tools else self._shown_originals | {
+                event.message_id for event in self.opened.values()
+            }
+            if viewed:
+                async with session_scope() as session:
+                    await ConversationService(session, actor_id=self.actor_id).mark_seen(
+                        self.window_id, message_ids=sorted(viewed), keep_pending=True,
+                    )
             return
         plain: list[tuple[str, str]] = []
         ids = sorted(self.viewport.seen_message_ids)

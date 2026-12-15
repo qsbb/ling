@@ -52,7 +52,7 @@ class _Chooser:
         self.speakers.append(speaker_subject_id)
         if self._boom:
             raise RuntimeError("模型挂了")
-        return SimpleNamespace(respond=self._respond, reason=self._reason)
+        return SimpleNamespace(respond=self._respond, reason=self._reason, model_participated=True)
 
 
 @pytest.fixture(autouse=True)
@@ -234,6 +234,63 @@ async def test_failure_does_not_mark_seen(logged_in: TestEnv) -> None:  # noqa: 
             assert row.attention_state == "unseen", "失败却标了已看"
         svc = ConversationService(session, actor_id=ACTOR)
         assert len(await svc.unseen_messages(window_id)) == 2
+
+
+async def test_poll_fallback_is_not_a_successful_read(logged_in: TestEnv) -> None:
+    from ling.kernel.autonomy import ModelStatus, TurnChoice
+
+    window_id = await _group_window(logged_in)
+    (mid,) = await _seed_unseen(window_id, ["这句没送到模型"])
+
+    async def fallback(*args, **kwargs):
+        return TurnChoice(respond=False, reason="未点名", model_status=ModelStatus.unbound,
+                          skip_code="group_not_addressed")
+
+    async with session_scope() as session:
+        result = await GroupAttentionScheduler(session, actor_id=ACTOR).poll_window(window_id, chooser=fallback)
+        row = await session.get(Message, mid)
+        assert row.seen_at is None and row.attention_state == "missed"
+        assert result.read_count == 0
+
+
+async def test_poll_only_reads_the_visible_part_of_a_long_batch(logged_in: TestEnv) -> None:
+    from ling.domains.attention import DECISION_TEXT_LIMIT
+
+    window_id = await _group_window(logged_in)
+    first, second = await _seed_unseen(window_id, ["字" * DECISION_TEXT_LIMIT, "下一条"])
+    chooser = _Chooser()
+    async with session_scope() as session:
+        result = await GroupAttentionScheduler(session, actor_id=ACTOR).poll_window(window_id, chooser=chooser)
+        assert chooser.calls == ["字" * DECISION_TEXT_LIMIT]
+        assert result.read_count == 1
+        assert (await session.get(Message, first)).attention_state == "seen"
+        assert (await session.get(Message, second)).attention_state == "unseen"
+
+
+async def test_follow_up_hint_cannot_push_another_speaker_out_of_the_decision(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from ling.domains.attention import DECISION_TEXT_LIMIT
+    from ling.domains.attention.exchange import FOLLOWING, GroupExchange
+
+    window_id = await _group_window(logged_in)
+    texts = ["甲" * (DECISION_TEXT_LIMIT - 100), "乙的补充"]
+    first, second = await _seed_unseen(window_id, texts, senders=["a", "b"])
+    monkeypatch.setattr("ling.domains.attention.service.previous_group_exchange",
+                        AsyncMock(return_value=GroupExchange("reply", "此前的对话")))
+    chooser = AsyncMock(return_value=SimpleNamespace(respond=False, reason="看看", model_participated=True))
+    async with session_scope() as session:
+        (await session.get(Message, first)).handled_reason = FOLLOWING + "reply"
+        await session.flush()
+        result = await GroupAttentionScheduler(session, actor_id=ACTOR).poll_window(
+            window_id, chooser=chooser, exchange_authorized=AsyncMock(return_value=True),
+        )
+        assert chooser.await_args.kwargs["speaker_subject_id"] == "a"
+        assert "此前的对话" in chooser.await_args.kwargs["recent_exchange"]
+        assert texts[1] in chooser.await_args.args[0][:DECISION_TEXT_LIMIT]
+        assert result.read_count == 2 and (await session.get(Message, second)).seen_at is not None
 
 
 # ---------------------------------------------------------------- 决策结果
@@ -446,7 +503,7 @@ async def test_polling_respects_group_budget(logged_in: TestEnv) -> None:  # noq
 
     window_id = await _group_window(logged_in, "刷屏群")
     await _add_actor_messages(window_id, 3)  # 已经说了 3 次
-    await _seed_unseen(window_id, ["群里又有人说话了"])
+    ids = await _seed_unseen(window_id, ["群里又有人说话了"])
 
     class _Cfg:
         async def effective(self):  # noqa: ANN202
@@ -485,6 +542,11 @@ async def test_polling_respects_group_budget(logged_in: TestEnv) -> None:  # noq
             config_reader=_Cfg(),
         )
         choice = await chooser("群里又有人说话了")
+        result = await GroupAttentionScheduler(session, actor_id=ACTOR).poll_window(
+            window_id, chooser=chooser,
+        )
+        assert result.observation()["read"] == "not_looked"
+        assert (await session.get(Message, ids[0])).attention_state == "missed"
 
     assert choice.respond is False, "已达上限却仍然回应"
     assert "上限" in choice.reason, choice.reason
@@ -866,13 +928,16 @@ async def test_focus_not_looking_then_watches_only_once(logged_in):
         assert missed.observation()["read"] == "not_looked"
         assert missed.llm_calls == 0
         assert calls == []
-        assert (await session.get(Message, ids[0])).attention_state == "unseen"
+        row = await session.get(Message, ids[0])
+        assert row.attention_state == "unseen" and row.seen_at is None
 
         watching = await scheduler.poll_window(
             window_id, chooser=_Chooser(), focused_chooser=watch, now=now + timedelta(seconds=30),
         )
         assert watching.focused_action == "watch"
         assert watching.observation()["read"] == "looked"
+        assert row.attention_state == "unseen"  # 保留短时复查
+        assert row.seen_at is not None  # 已经看过
 
         later = await scheduler.poll_window(
             window_id, chooser=_Chooser(), focused_chooser=watch, now=now + timedelta(seconds=46),

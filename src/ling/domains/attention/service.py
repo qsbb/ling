@@ -130,7 +130,7 @@ MAX_WINDOWS_PER_TICK = 5
 # 为什么带发言人：群窗口是多个人的，"要不要接"取决于**刚开口的那个人**
 # 熟不熟。不带发言人就只能用窗口的 subject——那是主人，不是"对谁"。
 Chooser = Callable[..., Awaitable[object]]
-"""把「这一批消息」拼成一段文本，交给决策，返回带 .respond/.reason 的对象。"""
+"""返回带 respond / reason 的决策。只有 model_participated 为真才确认角色已看过。"""
 
 
 FocusedChooser = Callable[[Sequence[MessageView], dict[str, str]], Awaitable[FocusedChoice]]
@@ -567,9 +567,11 @@ class GroupAttentionScheduler:
         senders = [m.sender_subject_id for m in unseen]
         names = await _sender_names(self._session, senders)
         batch_text = ""
-        if phone_sources is not None and not browse_current:
+        if not (focused or interest_watch or browse_current):
             # 只记决策能看到的前缀。下一条若放不下，留给下一次，避免错认回复对象。
-            unseen, batch_text = _phone_batch(unseen, names)
+            unseen, batch_text = _decision_batch(
+                unseen, names, empty_hint=MENTION_ONLY_HINT if phone_sources is None else "",
+            )
             if not unseen:
                 cursor.lease_until = None
                 cursor.next_due_at = moment + self._base
@@ -624,10 +626,15 @@ class GroupAttentionScheduler:
                         if exchange:
                             target = candidate
                             speaker = candidate.sender_subject_id
-                            batch_text = f"本次看的这句：{candidate.attention_text[:240]}\n群里最近的发言：\n{batch_text}"
-                choice = await chooser(
-                    batch_text, speaker_subject_id=speaker, **({"recent_exchange": exchange.note} if exchange else {}),
-                )
+                if exchange:
+                    # 续聊提示单独传给决策，不挤占本批消息的可见长度。
+                    focus = f"本次看的这句：{target.attention_text[:240]}"
+                    choice = await chooser(
+                        batch_text, speaker_subject_id=speaker, recent_exchange=f"{exchange.note}\n{focus}",
+                    )
+                    batch_text = f"{focus}\n群里最近的发言：\n{batch_text}"
+                else:
+                    choice = await chooser(batch_text, speaker_subject_id=speaker)
         except Exception:  # noqa: BLE001 - 任何失败都不能写"看过"
             # 不推进游标、不标 seen：未读留在队列里下次再试
             cursor.lease_until = None
@@ -682,12 +689,14 @@ class GroupAttentionScheduler:
             if watch:
                 # Reuse this window's existing scheduler, with a single short recheck.
                 # Keep the read snapshot pending on the first observation, never indefinitely.
-                from sqlalchemy import update
+                from sqlalchemy import func, update
 
-                await self._session.execute(update(Message).where(
+                observed = await self._session.scalars(update(Message).where(
                     Message.window_id == window_id, Message.id.in_(ids),
                     Message.attention_state == "unseen", Message.retracted_at.is_(None),
-                ).values(handled_reason=FOCUSED_WATCH))
+                ).values(handled_reason=FOCUSED_WATCH, seen_at=func.coalesce(Message.seen_at, moment))
+                    .returning(Message).execution_options(populate_existing=True))
+                observed.all()
                 cursor.last_call_at = moment
                 cursor.updated_at = moment
                 cursor.next_due_at = moment + self._min_llm
@@ -709,8 +718,20 @@ class GroupAttentionScheduler:
                 if respond:
                     batch_text = focused_reply_text(unseen, names, selected)
 
-        # 决策成功之后才标已看
-        await conversation.mark_seen(window_id, message_ids=ids)
+        # 规则筛选和模型故障的回退结果不代表角色已读。兴趣复查只针对选中的一条。
+        if isinstance(choice, FocusedChoice):
+            calls = choice.model_calls
+            viewed = ids if calls else []
+        elif interest_plan is not None:
+            calls = 0
+            viewed = [target.message_id] if respond or reacts else []
+        else:
+            calls = 0 if getattr(choice, "model_status", None) in {"not_asked", "unbound"} else 1
+            viewed = ids if getattr(choice, "model_participated", False) else []
+        if viewed:
+            await conversation.mark_seen(window_id, message_ids=viewed)
+        if len(viewed) < len(ids):
+            await conversation.mark_missed(window_id, message_ids=[mid for mid in ids if mid not in viewed])
         target_id = target.message_id
         for message in unseen:
             if (respond or (focused and reacts)) and message.message_id == target_id:
@@ -736,7 +757,7 @@ class GroupAttentionScheduler:
         result = PollResult(
             window_id=window_id,
             unseen_count=len(unseen),
-            read_count=len(ids),
+            read_count=len(viewed),
             focused=focused,
             focused_action=focus_action,
             read_message_ids=tuple(ids) if focused and (respond or reacts) else (),
@@ -749,7 +770,7 @@ class GroupAttentionScheduler:
                 reason if interest_plan is not None and isinstance(reason, str) and reason else
                 str(getattr(choice, "skip_code", "") or "group_poll_pass")
             ),
-            llm_calls=choice.model_calls if isinstance(choice, FocusedChoice) else (0 if interest_watch else 1),
+            llm_calls=calls,
             baseline_calls=len(unseen),
             decision=(
                 "speak_selected" if focused and respond else
@@ -1163,11 +1184,13 @@ def focused_reply_text(
     )
 
 
-def _phone_batch(messages: list[MessageView], names: dict[str, str]) -> tuple[list[MessageView], str]:
+def _decision_batch(
+    messages: list[MessageView], names: dict[str, str], *, empty_hint: str,
+) -> tuple[list[MessageView], str]:
     lines: list[str] = []
     remaining = DECISION_TEXT_LIMIT
     for message in messages:
-        text = message.attention_text.strip()
+        text = message.attention_text.strip() or empty_hint
         if not text:
             break
         name = names.get(message.sender_subject_id or "", "")[:60]

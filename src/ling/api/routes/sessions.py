@@ -732,7 +732,7 @@ async def mark_session_read(
     auth: CurrentAuth,
     conversation: ConversationDep,
 ) -> MarkSessionReadOut:
-    """推进会话已读游标并返回最新的已读序号与未读数。"""
+    """推进 Web 聊天已读游标。平台会话只查询角色未读数，序号固定返回 0。"""
     last_read_sequence, unread_count = await conversation.mark_window_read(
         session_id,
         subject_id=auth.user.subject_id,

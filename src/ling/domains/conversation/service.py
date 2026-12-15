@@ -207,21 +207,28 @@ class WindowSummary:
     last_read_sequence: int | None = None
     unread_count: int = 0
 
-# 她"已经看过"这条消息的**既有事实**（不要新造字段）。
-#
-# 两档，缺一不可：
-#
-# - ``attention_state == "seen"``：消息进过她的决策上下文（`mark_seen` 在决策
-#   成功之后才写，见 `AttentionService.poll_window`）；
-# - ``handled_as is not None``：已经有了处置结论（回了 / 选择不回 / 决定回但没
-#   发出去）。`missed` **不算**看到——那是"一直没机会看"的终态，语义正好相反。
-#
-# 为什么不用"消息行存在"：存在只说明**收下了**。用户要分的恰恰是
-# "收下了但还没看"和"看过了"——用"存在"会把两种混成一种。
-# 为什么不用时间差猜：`seen_at` 就是官方记录的那一刻，没有任何理由去推。
+
+# 撤回时优先核对逐条查看记录，旧数据可从明确的处置结果判断。
 SEEN_ATTENTION_STATES: frozenset[str] = frozenset({"seen"})
-# `missed` 明确排除：它表示"一直没机会看，已过时效"。
 NOT_SEEN_HANDLED_AS: frozenset[str] = frozenset({"missed"})
+UNREAD_ATTENTION_STATES = ("unseen", "missed")
+
+
+def _tracked_inbound() -> ColumnElement[bool]:
+    """可能还未查看的入站。错过仍算未读，老记录的未知状态不追计。"""
+    return and_(
+        Message.role == "user",
+        Message.attention_state.in_(UNREAD_ATTENTION_STATES),
+        Message.retracted_at.is_(None),
+        Message.recalled_at.is_(None),
+        Message.memory_hidden_at.is_(None),
+        Message.recovery_record_only.is_(False),
+    )
+
+
+def _platform_unread() -> ColumnElement[bool]:
+    # 私聊票据和群聊短时复查可能在实际查看后仍等待处理。
+    return and_(_tracked_inbound(), Message.seen_at.is_(None))
 
 
 def visible_to_model(*, group_sources: Collection[str] = ()) -> ColumnElement[bool]:
@@ -275,6 +282,8 @@ def saw_it_before_recall(row: Message) -> bool:
         return True
     if str(row.attention_state or "") in SEEN_ATTENTION_STATES:
         return True
+    if row.attention_state in UNREAD_ATTENTION_STATES:
+        return False
     handled = str(row.handled_as or "")
     return bool(handled) and handled not in NOT_SEEN_HANDLED_AS
 
@@ -883,7 +892,10 @@ class ConversationService:
                 .join(Window, Window.id == Message.window_id)
                 .where(
                     Message.window_id.in_(window_ids),
-                    Message.sequence > func.coalesce(Window.last_read_sequence, 0),
+                    or_(
+                        and_(Window.channel == "web", Message.sequence > func.coalesce(Window.last_read_sequence, 0)),
+                        and_(Window.channel != "web", _platform_unread()),
+                    ),
                 )
                 .group_by(Message.window_id)
             )
@@ -894,7 +906,8 @@ class ConversationService:
         for window in windows:
             latest = latest_by_window.get(window.id)
             latest_seq = int(latest.sequence or 0) if latest is not None else 0
-            last_read = getattr(window, "last_read_sequence", None)
+            # 平台可能跳读，不存在一个能代表角色已读范围的序号。
+            last_read = window.last_read_sequence if window.channel == "web" else None
             if latest is None:
                 preview = None
                 fallback_time = window.last_message_at
@@ -933,10 +946,17 @@ class ConversationService:
         sequence: int,
         recovery_owner: bool = False,
     ) -> tuple[int, int]:
-        """单调推进窗口已读游标（上限钳制到 latest_sequence），返回 (last_read_sequence, unread_count)。"""
+        """仅推进 Web 游标。旧客户端对平台会话上报已读时，只返回角色未读数。"""
         window = await self.get_window(
             window_id, subject_id=subject_id, recovery_owner=recovery_owner
         )
+        if window.channel != "web":
+            unread = await self._session.scalar(
+                select(func.count()).select_from(Message).where(
+                    Message.window_id == window_id, _platform_unread(),
+                )
+            )
+            return 0, int(unread or 0)
         latest_seq = int(
             (
                 await self._session.scalar(
@@ -1296,7 +1316,9 @@ class ConversationService:
             if key in kwargs:
                 setattr(row, key, kwargs[key])
         if kwargs.get("attention_state") == "seen":
-            row.seen_at = utcnow()
+            row.seen_at = row.seen_at or utcnow()
+        elif row.attention_state == "missed" and row.seen_at is not None:
+            row.attention_state = "seen"
         await self._session.flush()
         if row.reply_to_message_id is not None or row.attachments_json:
             return (
@@ -1327,7 +1349,7 @@ class ConversationService:
         self, window_id: str, *, limit: int = 20, since: datetime | None = None,
         only_reasons: tuple[str, ...] = (), exclude_reasons: tuple[str, ...] = (),
     ) -> list[MessageView]:
-        """这个窗口里**还没看到**的用户消息，按时间正序。
+        """这个窗口里等待注意力调度的用户消息，按时间正序。
 
         只取 ``role='user'``：她自己说的话不存在"没看见"。
         历史记录 ``attention_state`` 为 NULL 的**不算未读**——
@@ -1353,34 +1375,27 @@ class ConversationService:
         rows = await self._session.scalars(query.order_by(Message.sequence).limit(limit))
         return [self._to_view(r) for r in rows]
 
-    async def mark_seen(self, window_id: str, *, message_ids: list[str]) -> int:
+    async def mark_seen(
+        self, window_id: str, *, message_ids: list[str], keep_pending: bool = False,
+    ) -> int:
         """把这些消息标成"已看见"。返回实际改动条数。
 
-        刻意接受显式 id 列表而不是"把该窗口全部标已看"：
-        看见是一个**有范围的事实**，不能因为顺手就扩大。
+        仅限实际看到的消息。私聊翻屏只记首次看到的时间，保留待处理票据。
         """
+        from sqlalchemy import update
+
         if not message_ids:
             return 0
-        rows = (
-            (
-                await self._session.execute(
-                    select(Message).where(
-                        Message.window_id == window_id,
-                        Message.id.in_(message_ids),
-                        Message.attention_state == "unseen",
-                    )
-                )
+        stmt = update(Message).where(Message.window_id == window_id, Message.id.in_(message_ids))
+        if keep_pending:
+            stmt = stmt.where(_platform_unread()).values(seen_at=utcnow())
+        else:
+            stmt = stmt.where(_tracked_inbound()).values(
+                attention_state="seen", seen_at=func.coalesce(Message.seen_at, utcnow()),
             )
-            .scalars()
-            .all()
-        )
-        now = utcnow()
-        for row in rows:
-            row.attention_state = "seen"
-            row.seen_at = now
-        if rows:
-            await self._session.flush()
-        return len(rows)
+        # 调用方可能仍持有该消息用于撤回判断，同步首次查看时间，避免异步懒加载。
+        changed = await self._session.scalars(stmt.returning(Message).execution_options(populate_existing=True))
+        return len(changed.all())
 
     async def correct_handled_for_turn(
         self, turn_id: str, *, outcome: str, reason: str | None = None
@@ -1423,12 +1438,7 @@ class ConversationService:
             await self._session.flush()
 
     async def mark_missed(self, window_id: str, *, message_ids: list[str]) -> int:
-        """把消息标成**错过**（一直没机会看，已过时效）。
-
-        与 `mark_seen` 分开是为了保留"她到底有没有看到过"这个事实：
-        错过 ≠ 看过但没回。只有 `seen` 才能进 `handled_as=ignored`，
-        错过的是 `handled_as=missed`。
-        """
+        """过时或查看前已被规则跳过。结束调度，保留此前可能已有的查看记录。"""
         if not message_ids:
             return 0
         rows = (
@@ -1445,7 +1455,7 @@ class ConversationService:
             .all()
         )
         for row in rows:
-            row.attention_state = "missed"
+            row.attention_state = "seen" if row.seen_at is not None else "missed"
         if rows:
             await self._session.flush()
         return len(rows)

@@ -903,6 +903,7 @@ class SessionRecord(StrictModel):
     last_message_at: datetime | None = None
     last_message_role: Literal["user", "actor", "system"] | None = None
     latest_sequence: int = Field(default=0, ge=0)
+    # Web 按浏览者游标计算。平台会话按角色逐条查看记录计算，没有连续的已读游标。
     last_read_sequence: int | None = None
     unread_count: int = Field(default=0, ge=0)
 

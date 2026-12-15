@@ -10,7 +10,9 @@ import httpx
 import pytest
 from connectors.onebot.connector import OneBotV11Connector
 
-from ling.ports.model import ModelErrorKind
+from ling.ports.model import ModelError, ModelErrorKind
+from tests.integration.conftest import publish_group_reply_delivery
+from tests.integration.test_autonomy_choice import _Router
 from tests.integration.test_reply_failure_diagnosis import (
     CFG,
     GROUP,
@@ -119,6 +121,33 @@ async def test_model_silence_is_not_hard_group_rule(
         logged_in.app.state.router = original
     assert captured[-1]["status"] == "model_silence"
     assert captured[-1]["reason"] == "model_chose_silence"
+    sessions = (await logged_in.client.get("/v1/sessions")).json()["sessions"]
+    assert [s["unread_count"] for s in sessions if s["channel"] == "onebot"] == [0]
+
+
+@pytest.mark.parametrize("kind", [ModelErrorKind.unsupported, ModelErrorKind.unavailable])
+async def test_decision_fallback_does_not_read_an_incoming_message(
+    logged_in: TestEnv, kind: ModelErrorKind, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install(logged_in, _FakeOneBot())
+    await _allow_immediate_group_decision(logged_in)
+    unavailable = _Router(error=ModelError(kind, "没有可用的决策模型"))
+    monkeypatch.setattr(logged_in.app.state, "router", unavailable)
+    body = _event_body(message_type="group", group_id=int(GROUP), message="今天好热", raw_message="今天好热")
+    assert (await _post(logged_in, body)).json()["decision"] == "silence"
+    assert [call["profile"] for call in unavailable.calls] == ["dialogue.group"]
+    sessions = (await logged_in.client.get("/v1/sessions")).json()["sessions"]
+    assert [s["unread_count"] for s in sessions if s["channel"] == "onebot"] == [1]
+    # 点名使规则倾向回复，但关闭投递后没有正文生成，仍没有查看记录。
+    await publish_group_reply_delivery(logged_in, enabled=False)
+    mention = "[CQ:at,qq=10001] 热吗"
+    event = _event_body(message_type="group", group_id=int(GROUP), message_id=899,
+                        message=mention, raw_message=mention)
+    result = (await _post(logged_in, event)).json()
+    assert result["decision"] == "reply" and not result["delivered"]
+    assert [call["profile"] for call in unavailable.calls] == ["dialogue.group"] * 2
+    sessions = (await logged_in.client.get("/v1/sessions")).json()["sessions"]
+    assert [s["unread_count"] for s in sessions if s["channel"] == "onebot"] == [2]
 
 
 @pytest.mark.usefixtures("enabled_group_replies")
@@ -182,6 +211,8 @@ async def test_group_budget_is_a_rule_skip_with_config_source(
     assert captured[-1]["status"] == "rule_skip"
     assert captured[-1]["hard_rule"] is True
     assert captured[-1]["reason"] == "group_budget_exceeded"
+    sessions = (await logged_in.client.get("/v1/sessions")).json()["sessions"]
+    assert [s["unread_count"] for s in sessions if s["channel"] == "onebot"] == [1]
     assert captured[-1]["settings"] == [{"key": "dialogue.group_turn_budget", "source": "global", "value": 1}]
 
 

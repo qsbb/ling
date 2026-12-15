@@ -114,6 +114,9 @@ async def test_pick_one_keeps_other_unseen_and_schedules_from_completion(logged_
     assert [item["序号"] for item in info["群通知"]] == [1, 2]
     assert all(key not in str(info) for key in ("仅供本群", "日程标题", first_wid, second_wid, first, second))
     assert "仅供本群查看的讨论1" in str(endpoint.requests[1]) and "仅供本群查看的讨论0" not in str(endpoint.requests[1])
+    sessions = (await logged_in.client.get("/v1/sessions")).json()["sessions"]
+    counts = {s["session_id"]: s["unread_count"] for s in sessions}
+    assert (counts[first_wid], counts[second_wid]) == (1, 0)
     async with session_scope() as db:
         assert (await db.get(Message, first)).attention_state == "unseen"
         assert (await db.get(Message, second)).attention_state == "seen"

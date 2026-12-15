@@ -651,9 +651,9 @@ class Message(Base):
     # 取值目前只有 replied / ignored。noted / deferred / acted 需要意图层
     # 真的有对应的落点，不能先编出来。
     # 她**看没看见**这条消息。与 handled_as 是两件事：
-    #   attention_state=unseen    还没看到（消息在库里，但没进过她的决策）
+    #   attention_state=unseen    待处理；先看过再等补充时 seen_at 已有值
     #   attention_state=seen      看过了（进过决策上下文）
-    #   attention_state=missed    **错过了**：一直没机会看，已过时效
+    #   attention_state=missed    错过了（过时或查看前已被规则跳过），不再调度
     #
     # 第三个状态是必须的。只有 seen/unseen 时，"她忙了一下午所以没回"
     # 和"她看到了但选择不回"在数据上完全一样——而这正是用户反复强调要

@@ -41,6 +41,7 @@ from ling.contracts.v1 import (
     PokeAction,
     ReplyTarget,
 )
+from ling.domains.attention import DECISION_TEXT_LIMIT
 from ling.domains.conversation.service import (
     PLATFORM_MESSAGE_ID_SCOPE,
     PLATFORM_MESSAGE_ORIGIN_SCOPE,
@@ -687,12 +688,13 @@ class InboundBridge:
         from ling.kernel.continuity_commands import read_command
 
         command = read_command(text) if window.channel in {"onebot", "qqbot"} else None
+        decision_ids: set[str] | None = None
         if ticket is not None:
-            # 票据续跑：这一段消息**一起看**。决策与生成读合并后的正文；
+            # 票据续跑：决策只看合并正文的前缀，生成用完整正文。
             # 落库那一行保留它自己的原文（`display_text`），不被合并文本覆盖。
             # 进票据的消息本来就不是控制命令（见 `_should_ticket`）。
             command = None
-            text, display_text = await self._ticket_texts(
+            text, display_text, decision_ids = await self._ticket_texts(
                 window.id, ticket.message_ids, resume_message_id, fallback=text
             )
         # 连接器插入的媒体标记留在上下文里。判断用户写没写正文时只看可读文字。
@@ -1278,9 +1280,11 @@ class InboundBridge:
                     interest_reply=interest is not None and interest.reason == "topic_interest",
                     attention_note=ticket.note if ticket is not None else "",
                 ) if not group_browse else None
+        # 规则跳过、模型未绑定和请求失败也会返回决策。只有有效决策才证明角色看过。
+        if not decision or not decision.model_participated:
+            decision_ids = set()
+        viewed = decision_ids is None or resume_message_id in decision_ids
         if decision is not None and not decision.respond and (command is None or is_group):
-            # **沉默不等于没看见。** 消息必须落库，否则她不会记得有人
-            # 跟她说过话，而"她选择不回"和"她根本没收到"也再也分不开。
             conversation = ConversationService(
                 self._session, actor_id=self._actor_id, persona_id=self._persona_id
             )
@@ -1291,15 +1295,14 @@ class InboundBridge:
                 handled_as="ignored",
                 handled_reason=decision.reason,
                 sender_subject_id=subject_id,
-                # 走到这里说明已经进过决策，属于"看见但不回"
-                attention_state="seen",
+                attention_state="seen" if viewed else "missed",
             )
             # 票据里的消息在收下时已经记过平台 id，信封是最后一条的，不能再写。
             if wake_source is None and ticket is None:
                 await self._remember_platform_message_id(msg.message_id, envelope)
             await decision_calls.save(msg.message_id, sources=self._merged_message_ids)
             await self._settle_merged_inputs(
-                handled_as="ignored", handled_reason=decision.reason
+                handled_as="ignored", handled_reason=decision.reason, viewed_ids=decision_ids,
             )
             if interest is not None:
                 record_group_interest(interest, window_id=window.id)
@@ -1377,13 +1380,12 @@ class InboundBridge:
         )
         effective = runtime_snapshot.config.for_window(window, self._trusted_instance_key)
         if is_group and not effective.dialogue.group_reply_delivery_enabled:
-            # 角色愿意回应与用户允许发送是两件事。收下并标记已读，避免
-            # 开启发送后再处理旧消息，也不把从未发出的正文写进对话。
+            # 有效决策算看过。若还未打开视窗或模型不可用，则只结束调度。
             reason = "群聊回复投递已关闭"
             msg = await conversation.adopt_input(
                 resume_message_id, window.id, role="user", text=display_text,
                 handled_as="ignored", handled_reason=reason,
-                sender_subject_id=subject_id, attention_state="seen",
+                sender_subject_id=subject_id, attention_state="seen" if viewed else "missed",
             )
             await decision_calls.save(msg.message_id, sources=self._merged_message_ids)
             if wake_source is None:
@@ -1456,6 +1458,10 @@ class InboundBridge:
                 sticker=resume_sticker,
             )
 
+        # 规则要求回复时还没有查看证据。等主对话实际处理后再确认，避免
+        # 服务不可用时提前清掉未读。群消息不能在生成途中被轮询重复拾取。
+        awaiting_view = decision is not None and not viewed and command is None
+        pending_state = "unseen" if ticket or decision is None else "missed"
         user_row = await conversation.adopt_input(
             resume_message_id, window.id,
             role="user",
@@ -1463,7 +1469,7 @@ class InboundBridge:
             turn_id=turn.id,
             handled_as="replied" if decision and not pending_choice else None,
             handled_reason=decision.reason if decision else None,
-            attention_state="seen" if decision else "unseen",
+            attention_state="seen" if viewed or command is not None else pending_state,
             sender_subject_id=subject_id,
         )
         self.diagnostic_message_id = user_row.message_id
@@ -1482,7 +1488,9 @@ class InboundBridge:
                 IdempotencyKey.key == source_id,
             ))
         if decision is not None:
-            await self._settle_merged_inputs(handled_as="replied", handled_reason=decision.reason)
+            await self._settle_merged_inputs(
+                handled_as="replied", handled_reason=decision.reason, viewed_ids=decision_ids,
+            )
         if not (audio and audio.restored):
             if command is None:
                 await self._note_continuity_input(window, user_row, envelope, subject_id, readable)
@@ -1588,6 +1596,7 @@ class InboundBridge:
             effective=effective,
             persona_id=runtime_snapshot.persona,
             choose_in_reply=pending_choice,
+            pending_read_ids=(user_row.message_id, *self._merged_message_ids) if awaiting_view else (),
             # "instance:external_id" —— 记忆按它记录来源账号
             source_account=f"{envelope.connector_instance}:{envelope.account_ref or ''}",
             # **这一条消息**里的称呼（群名片优先）。必须透传到
@@ -2890,8 +2899,8 @@ class InboundBridge:
         resume_message_id: str | None,
         *,
         fallback: str,
-    ) -> tuple[str, str]:
-        """票据续跑：(合并正文, 当前这条自己的原文)。只取仍可见的用户消息。"""
+    ) -> tuple[str, str, set[str]]:
+        """返回合并正文、当前原文和决策前缀覆盖的消息。只取仍可见的用户消息。"""
         from ling.domains.conversation.service import visible_to_model
 
         rows = (
@@ -2906,19 +2915,33 @@ class InboundBridge:
                 .order_by(Message.sequence)
             )
         ).all()
-        parts = [str(row.text or "").strip() for row in rows]
-        merged = "\n".join(part for part in parts if part) or fallback
+        parts = []
+        decision_ids: set[str] = set()
+        offset = 0
+        for row in rows:
+            part = str(row.text or "").strip()
+            if not part:
+                continue
+            if offset < DECISION_TEXT_LIMIT:
+                decision_ids.add(row.id)
+            parts.append(part)
+            offset += len(part) + 1  # 相邻消息之间的换行
+        merged = "\n".join(parts) or fallback
         own = next((str(row.text or "") for row in rows if row.id == resume_message_id), "")
-        return merged.strip(), (own or fallback).strip()
+        return merged.strip(), (own or fallback).strip(), decision_ids
 
-    async def _settle_merged_inputs(self, *, handled_as: str, handled_reason: str) -> None:
-        """票据续跑：一起看的其余几条与当前这条同一结局（看见了，回了/没回）。"""
+    async def _settle_merged_inputs(
+        self, *, handled_as: str, handled_reason: str, viewed_ids: set[str] | None,
+    ) -> None:
+        """同批消息共享处置结果。决策未覆盖的部分在等待生成时仍可随票据恢复。"""
         if not self._merged_message_ids:
             return
-        from sqlalchemy import update
+        from sqlalchemy import case, func, update
 
         from ling.infra.models import utcnow
 
+        viewed = Message.id.in_(viewed_ids or ())
+        pending_state = "unseen" if handled_as == "replied" else "missed"
         await self._session.execute(
             update(Message)
             .where(
@@ -2927,8 +2950,8 @@ class InboundBridge:
                 or_(Message.attention_state == "unseen", Message.handled_as == "deferred"),
             )
             .values(
-                attention_state="seen",
-                seen_at=utcnow(),
+                attention_state=case((or_(viewed, Message.seen_at.is_not(None)), "seen"), else_=pending_state),
+                seen_at=case((viewed, func.coalesce(Message.seen_at, utcnow())), else_=Message.seen_at),
                 handled_as=handled_as,
                 handled_reason=f"连发合并，与后一条一起处理：{handled_reason}"[:200],
             )
@@ -2997,7 +3020,8 @@ class InboundBridge:
             resume_message_id, window.id, role="user", text=display_text,
             handled_as=None if deferred else "ignored",
             handled_reason=INTEREST_WATCH_REASON if deferred else interest.reason,
-            sender_subject_id=subject_id, attention_state="unseen" if deferred else "seen",
+            sender_subject_id=subject_id,
+            attention_state="unseen" if deferred else ("seen" if interest.action == "light_react" else "missed"),
         )
         self.diagnostic_message_id = msg.message_id
         await self._remember_platform_message_id(msg.message_id, envelope)
@@ -3264,6 +3288,7 @@ class InboundBridge:
         shared_media_note: str = "",
         qq_browse: QQBrowse | None = None,
         choose_in_reply: bool = False,
+        pending_read_ids: tuple[str, ...] = (),
     ) -> TurnResult:
         """跑一轮，返回 ``TurnResult``（正文/状态/表达方式/失败原因/为什么没交付）。
 
@@ -3349,6 +3374,14 @@ class InboundBridge:
                 break
             name = getattr(event, "event", "")
             data = getattr(event, "data", {}) or {}
+            # 首次生成内容或确认本轮决策时就记下已读。对方可能在生成后、发送前撤回。
+            if pending_read_ids and (
+                name in {"turn.completed", "turn.deferred"} or (name == "delta" and data.get("text"))
+            ):
+                conversation = ConversationService(self._session, actor_id=self._actor_id)
+                await conversation.mark_seen(window_id, message_ids=list(pending_read_ids))
+                await self._session.commit()
+                pending_read_ids = ()
             if name == "turn.deferred":
                 deferred = True
                 due_at = data.get("due_at")

@@ -24,6 +24,22 @@ from tests.integration.test_tools_turn_wiring import endpoint as endpoint  # noq
 pytestmark = pytest.mark.w0_web
 
 
+async def test_group_skipped_before_opening_the_qq_view_stays_unread(logged_in, endpoint):
+    _install(logged_in, FakeOneBot())
+    await _bind(logged_in)
+    await _bind_model(logged_in, enabled=False)
+    await _publish(logged_in, await _draft(logged_in, {
+        "dialogue": {"group_attention_deferred": False, "group_reply_delivery_enabled": False},
+    }))
+    result = (await _post(logged_in, _event_body(
+        message_id=21433, message_type="group", sub_type="normal", group_id=int(GROUP),
+        message="大家好", raw_message="大家好",
+    ))).json()
+    assert result["decision"] == "browse" and not endpoint.requests
+    sessions = (await logged_in.client.get("/v1/sessions")).json()["sessions"]
+    assert [s["unread_count"] for s in sessions if s["channel"] == "onebot"] == [1]
+
+
 @pytest.mark.usefixtures("enabled_group_replies")
 @pytest.mark.parametrize("opens", [False, True])
 async def test_unaddressed_file_visible_to_main_model_without_forcing_download_or_reply(
