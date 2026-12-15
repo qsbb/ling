@@ -15,6 +15,41 @@ const model = {
 };
 
 describe('role inheritance', () => {
+  it('opens the file picker, shows the selected text and removes stale filenames after edits', async () => {
+    vi.spyOn(inheritanceApi, 'list').mockResolvedValue({ items: [] });
+    const analyze = vi.spyOn(inheritanceApi, 'analyze');
+    const { container } = render(<RoleInheritancePanel bases={[{ id: 'base', label: '基础' }]}
+      defaultBase="base" onCommitted={() => {}} />);
+    fireEvent.click(screen.getByRole('button', { name: '角色蒸馏与继承' }));
+    await waitFor(() => expect(screen.queryByText('正在处理，请稍候…')).toBeNull());
+    const input = container.querySelector<HTMLInputElement>('input[type="file"]')!;
+    const open = vi.spyOn(input, 'click');
+    fireEvent.click(screen.getByRole('button', { name: '选择文件', description: /先脱敏/ }));
+    expect(open).toHaveBeenCalledOnce();
+    const file = (name: string, text: string) => {
+      const bytes = new TextEncoder().encode(text);
+      return { name, size: bytes.length, arrayBuffer: async () => bytes.buffer };
+    };
+    expect(input.multiple).toBe(true);
+    fireEvent.change(input, { target: { files: [file('甲.txt', '第一行'), file('乙.md', '第二行')] } });
+    await screen.findByText(/甲.txt、乙.md/);
+    const source = screen.getByLabelText('资料内容') as HTMLTextAreaElement;
+    expect(source.value).toBe('第一行\n第二行');
+    fireEvent.change(source, { target: { value: '修改原文' } });
+    expect(screen.queryByText(/甲.txt/)).toBeNull();
+    fireEvent.change(screen.getByLabelText('素材类型'), { target: { value: 'novel' } });
+    expect(input.multiple).toBe(false);
+    fireEvent.change(input, { target: { files: [file('小说.txt', '章节')] } });
+    await screen.findByText(/小说.txt/);
+    expect(source.value).toBe('章节');
+    const invalid = { name: '旧资料.txt', size: 1, arrayBuffer: async () => new Uint8Array([0xff]).buffer };
+    fireEvent.change(input, { target: { files: [invalid] } });
+    expect((await screen.findByRole('alert')).textContent).toContain('旧资料.txt」无法按 UTF-8 解码');
+    expect(source.value).toBe('章节');
+    expect(screen.getByText(/已读取 小说.txt/)).toBeDefined();
+    expect(analyze).not.toHaveBeenCalled();
+  });
+
   it('keeps transfer consent, preview revision, import and trial separate', async () => {
     const original: ArchiveBatch = {
       id: 'batch', state: 'review_ready', display_name: '档案人物', focus: '甲',
