@@ -599,6 +599,8 @@ class GroupAttentionScheduler:
                 diagnostic_expired=tuple(m.message_id for m in stale),
             )
             return replace(result, poll_log_id=await self._log(result, moment))
+        # 选择器可能只收到截短的一屏。先固定会话末尾，以免等待期间新到的消息被清掉。
+        opened_through = await conversation.latest_sequence(window_id)
         try:
             if focused and focused_chooser is not None:
                 choice = await focused_chooser(unseen, names)
@@ -682,7 +684,7 @@ class GroupAttentionScheduler:
             respond = bool(isinstance(choice, FocusedChoice) and choice.action == "speak" and selected)
             reacts = bool(isinstance(choice, FocusedChoice) and choice.action == "react" and selected)
             watch = (
-                isinstance(choice, FocusedChoice) and choice.action == "watch"
+                isinstance(choice, FocusedChoice) and choice.action == "watch" and choice.model_calls > 0
                 and not any(m.handled_reason == FOCUSED_WATCH for m in unseen)
             )
             focus_action = "speak" if respond else "react" if reacts else "watch" if watch else "pass"
@@ -697,6 +699,7 @@ class GroupAttentionScheduler:
                 ).values(handled_reason=FOCUSED_WATCH, seen_at=func.coalesce(Message.seen_at, moment))
                     .returning(Message).execution_options(populate_existing=True))
                 observed.all()
+                await conversation.record_platform_open(window_id, through_sequence=opened_through)
                 cursor.last_call_at = moment
                 cursor.updated_at = moment
                 cursor.next_due_at = moment + self._min_llm
@@ -729,6 +732,7 @@ class GroupAttentionScheduler:
             calls = 0 if getattr(choice, "model_status", None) in {"not_asked", "unbound"} else 1
             viewed = ids if getattr(choice, "model_participated", False) else []
         if viewed:
+            await conversation.record_platform_open(window_id, through_sequence=opened_through)
             await conversation.mark_seen(window_id, message_ids=viewed)
         if len(viewed) < len(ids):
             await conversation.mark_missed(window_id, message_ids=[mid for mid in ids if mid not in viewed])

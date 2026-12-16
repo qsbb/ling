@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 from sqlalchemy import select
 
 from ling.capabilities.tools import ToolHandler, ToolRisk, ToolSpec
+from ling.domains.conversation.service import ConversationService
 from ling.domains.media.routing import VISUAL_KINDS, use_dialogue_original
 from ling.infra.db import session_scope
 from ling.infra.models import Message, Window
@@ -103,6 +104,7 @@ class QQBrowse:
         self.opened: dict[str, OpenedContent] = {}
         self._read_offsets: dict[str, int] = {}
         self._last_page_size = 0
+        self._opened_through = 0
 
     @staticmethod
     def profile_encodes_tools(router, config, profile: str) -> bool:
@@ -180,9 +182,24 @@ class QQBrowse:
             reader.question = result.batch_text
         return reader
 
-    async def initial(self) -> list[ChatMessageIn]:
+    async def _view(self, action: str, message_id: str | None = None) -> dict[str, Any]:
         async with session_scope() as session:
-            view = await self.viewport.navigate(session, action="current")
+            conversation = ConversationService(session, actor_id=self.actor_id)
+            # 旧消息可能缺少平台 ID，不能仅以屏幕上最后一条作为整窗的末尾。
+            entering = not self._opened_through or action == "latest"
+            snapshot = await conversation.latest_sequence(self.window_id) if entering else 0
+            view = await self.viewport.navigate(session, action=action, message_id=message_id)
+            if view.get("state") == "ok" and view.get("messages"):
+                self._last_page_size = len(view["messages"])
+                through = max(snapshot, self.viewport.page_end_sequence)
+                # 成功进入就消角标，无需等发言或 finish。预选附件时还没向角色展示整屏。
+                if self.native_tools and through > self._opened_through:
+                    await conversation.record_platform_open(self.window_id, through_sequence=through)
+                self._opened_through = max(self._opened_through, through)
+        return view
+
+    async def initial(self) -> list[ChatMessageIn]:
+        view = await self._view("current")
         immediate = []
         for row in view.get("messages", []):
             if row["message_id"] != self.current_mid and row["message_id"] not in self.batch_media_mids:
@@ -196,8 +213,6 @@ class QQBrowse:
         if not self.native_tools:
             card_context = await self._card_context(view)
             return [*card_context, *await self._picture_context(view, immediate)]
-        if view.get("state") == "ok" and view.get("messages"):
-            self._last_page_size = len(view["messages"])
         # The only first-call addition is what is visible in the room, not opened content.
         data = json.dumps(view, ensure_ascii=False).replace("<", r"\u003c").replace(">", r"\u003e")
         return [
@@ -289,12 +304,7 @@ class QQBrowse:
         ))]
 
     async def navigate(self, args: dict[str, Any]) -> str:
-        async with session_scope() as session:
-            data = await self.viewport.navigate(
-                session, action=args["action"], message_id=args.get("message_id"),
-            )
-            if data.get("state") == "ok" and data.get("messages"):
-                self._last_page_size = len(data["messages"])
+        data = await self._view(args["action"], args.get("message_id"))
         return json.dumps(data, ensure_ascii=False)
 
     async def open(self, args: dict[str, Any]) -> str:
@@ -332,7 +342,6 @@ class QQBrowse:
         return data
 
     async def finish(self) -> None:
-        from ling.domains.conversation.service import ConversationService
         from ling.kernel.qq_forward_continuity import remember_read
 
         # 多次翻页合为一次查看，失败或中断的对话不会进入 finish。
@@ -359,7 +368,10 @@ class QQBrowse:
             }
             if viewed:
                 async with session_scope() as session:
-                    await ConversationService(session, actor_id=self.actor_id).mark_seen(
+                    conversation = ConversationService(session, actor_id=self.actor_id)
+                    if not self.native_tools:
+                        await conversation.record_platform_open(self.window_id, through_sequence=self._opened_through)
+                    await conversation.mark_seen(
                         self.window_id, message_ids=sorted(viewed), keep_pending=True,
                     )
             return

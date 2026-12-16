@@ -227,8 +227,12 @@ def _tracked_inbound() -> ColumnElement[bool]:
 
 
 def _platform_unread() -> ColumnElement[bool]:
-    # 私聊票据和群聊短时复查可能在实际查看后仍等待处理。
-    return and_(_tracked_inbound(), Message.seen_at.is_(None))
+    # 打开会话一次清掉当时整窗的角标。旧记录及待处理票据仍需排除已看过的原文。
+    return and_(
+        Message.sequence > func.coalesce(Window.actor_read_sequence, 0),
+        _tracked_inbound(),
+        Message.seen_at.is_(None),
+    )
 
 
 def visible_to_model(*, group_sources: Collection[str] = ()) -> ColumnElement[bool]:
@@ -952,19 +956,12 @@ class ConversationService:
         )
         if window.channel != "web":
             unread = await self._session.scalar(
-                select(func.count()).select_from(Message).where(
+                select(func.count()).select_from(Message).join(Window, Window.id == Message.window_id).where(
                     Message.window_id == window_id, _platform_unread(),
                 )
             )
             return 0, int(unread or 0)
-        latest_seq = int(
-            (
-                await self._session.scalar(
-                    select(func.max(Message.sequence)).where(Message.window_id == window_id)
-                )
-            )
-            or 0
-        )
+        latest_seq = await self.latest_sequence(window_id)
         requested = max(0, int(sequence))
         current = int(window.last_read_sequence or 0)
         target = min(latest_seq, max(current, requested))
@@ -1206,13 +1203,27 @@ class ConversationService:
 
     # ---------------------------------------------------------- 消息
 
+    async def latest_sequence(self, window_id: str) -> int:
+        current = await self._session.scalar(
+            select(func.max(Message.sequence)).where(Message.window_id == window_id)
+        )
+        return int(current or 0)
+
     async def next_sequence(self, window_id: str) -> int:
-        current = (
-            await self._session.execute(
-                select(func.max(Message.sequence)).where(Message.window_id == window_id)
+        return await self.latest_sequence(window_id) + 1
+
+    async def record_platform_open(self, window_id: str, *, through_sequence: int) -> None:
+        """只更新角色的会话角标。翻页、迟到的决策都不能倒退或越过打开时的快照。"""
+        if through_sequence <= 0:
+            return
+        await self._session.execute(
+            _WINDOWS_TABLE.update()
+            .where(
+                Window.id == window_id, Window.actor_id == self._actor_id, Window.channel != "web",
+                func.coalesce(Window.actor_read_sequence, 0) < through_sequence,
             )
-        ).scalar_one_or_none()
-        return int(current or 0) + 1
+            .values(actor_read_sequence=through_sequence, updated_at=Window.updated_at)
+        )
 
     async def add_message(
         self,
@@ -1388,7 +1399,7 @@ class ConversationService:
             return 0
         stmt = update(Message).where(Message.window_id == window_id, Message.id.in_(message_ids))
         if keep_pending:
-            stmt = stmt.where(_platform_unread()).values(seen_at=utcnow())
+            stmt = stmt.where(_tracked_inbound(), Message.seen_at.is_(None)).values(seen_at=utcnow())
         else:
             stmt = stmt.where(_tracked_inbound()).values(
                 attention_state="seen", seen_at=func.coalesce(Message.seen_at, utcnow()),
@@ -2393,10 +2404,11 @@ class ConversationService:
 
     async def clear_messages(self, window_id: str) -> int:
         result = await self._session.execute(delete(Message).where(Message.window_id == window_id))
-        window = await self._session.get(Window, window_id)
+        window = await self._session.get(Window, window_id, populate_existing=True)
         if window is not None:
             window.message_count = 0
             window.last_read_sequence = None
+            window.actor_read_sequence = None
             window.updated_at = utcnow()
         await self._session.flush()
         return int(getattr(result, "rowcount", 0) or 0)

@@ -1257,6 +1257,11 @@ class InboundBridge:
         # Keep the legacy path for channels/models without the read-only QQ view.
         from ling.kernel.private_interaction import can_share_dialogue
 
+        conversation = ConversationService(
+            self._session, actor_id=self._actor_id, persona_id=self._persona_id
+        )
+        # 在请求前固定已有消息的边界。原生 QQ 视窗会在成功打开时自行记录。
+        opened_through = 0 if group_browse else await conversation.latest_sequence(window.id)
         decision_endpoint = runtime_snapshot.config.for_window(window, self._trusted_instance_key).speech_endpoint
         with collect_calls("group_choice" if is_group else "decision", decision_endpoint) as decision_calls:
             if audio and audio.restored:
@@ -1283,11 +1288,10 @@ class InboundBridge:
         # 规则跳过、模型未绑定和请求失败也会返回决策。只有有效决策才证明角色看过。
         if not decision or not decision.model_participated:
             decision_ids = set()
+        else:
+            await conversation.record_platform_open(window.id, through_sequence=opened_through)
         viewed = decision_ids is None or resume_message_id in decision_ids
         if decision is not None and not decision.respond and (command is None or is_group):
-            conversation = ConversationService(
-                self._session, actor_id=self._actor_id, persona_id=self._persona_id
-            )
             msg = await conversation.adopt_input(
                 resume_message_id, window.id,
                 role="user",
@@ -1375,9 +1379,6 @@ class InboundBridge:
         )
 
         # 4) 建轮次 + 落用户消息
-        conversation = ConversationService(
-            self._session, actor_id=self._actor_id, persona_id=self._persona_id
-        )
         effective = runtime_snapshot.config.for_window(window, self._trusted_instance_key)
         if is_group and not effective.dialogue.group_reply_delivery_enabled:
             # 有效决策算看过。若还未打开视窗或模型不可用，则只结束调度。
@@ -1597,6 +1598,7 @@ class InboundBridge:
             persona_id=runtime_snapshot.persona,
             choose_in_reply=pending_choice,
             pending_read_ids=(user_row.message_id, *self._merged_message_ids) if awaiting_view else (),
+            opened_through=opened_through,
             # "instance:external_id" —— 记忆按它记录来源账号
             source_account=f"{envelope.connector_instance}:{envelope.account_ref or ''}",
             # **这一条消息**里的称呼（群名片优先）。必须透传到
@@ -3289,6 +3291,7 @@ class InboundBridge:
         qq_browse: QQBrowse | None = None,
         choose_in_reply: bool = False,
         pending_read_ids: tuple[str, ...] = (),
+        opened_through: int = 0,
     ) -> TurnResult:
         """跑一轮，返回 ``TurnResult``（正文/状态/表达方式/失败原因/为什么没交付）。
 
@@ -3379,6 +3382,7 @@ class InboundBridge:
                 name in {"turn.completed", "turn.deferred"} or (name == "delta" and data.get("text"))
             ):
                 conversation = ConversationService(self._session, actor_id=self._actor_id)
+                await conversation.record_platform_open(window_id, through_sequence=opened_through)
                 await conversation.mark_seen(window_id, message_ids=list(pending_read_ids))
                 await self._session.commit()
                 pending_read_ids = ()

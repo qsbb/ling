@@ -26,8 +26,9 @@ async def test_legacy_unknown_not_granted_or_replayed_across_upgrade_downgrade()
             def migrate(connection):
                 scripts = _scripts()
                 head = scripts.get_current_head()
-                assert head == "0141_solitude"
-                assert scripts.get_revision(head).down_revision == "0140_persona_typing"
+                assert head == "0142_actor_read_sequence"
+                assert scripts.get_revision(head).down_revision == "0141_solitude"
+                assert scripts.get_revision("0141_solitude").down_revision == "0140_persona_typing"
                 assert scripts.get_revision("0140_persona_typing").down_revision == "0139_diagnostics"
                 assert scripts.get_revision("0139_diagnostics").down_revision == "0138_onebot_effects"
                 assert scripts.get_revision("0138_onebot_effects").down_revision == "0137_autonomy_defaults"
@@ -173,6 +174,16 @@ async def test_legacy_unknown_not_granted_or_replayed_across_upgrade_downgrade()
                     with pytest.raises(RuntimeError, match="独处反思"):
                         solitude.downgrade()
                     assert query("SELECT text FROM solitude_reflections") == "未决问题"
+
+                    connection.execute(sa.text("UPDATE windows SET last_read_sequence=7 WHERE id='win'"))
+                    opens = scripts.get_revision("0142_actor_read_sequence").module
+                    opens.upgrade()
+                    assert query("SELECT actor_read_sequence FROM windows WHERE id='win'") is None
+                    connection.execute(sa.text("UPDATE windows SET actor_read_sequence=3 WHERE id='win'"))
+                    opens.downgrade()
+                    assert query("SELECT last_read_sequence FROM windows WHERE id='win'") == 7
+                    opens.upgrade()
+                    assert query("SELECT actor_read_sequence FROM windows WHERE id='win'") is None
 
                     effects = scripts.get_revision("0138_onebot_effects").module
                     effects.upgrade()

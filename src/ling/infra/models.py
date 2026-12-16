@@ -355,6 +355,8 @@ class Window(Base, TimestampMixin):
         DateTime(timezone=True), nullable=True
     )
     last_read_sequence: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # 角色打开平台会话时的消息末尾。独立于后台浏览者及逐条原文的查看证据。
+    actor_read_sequence: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     # 置顶时刻（迁移 0059）。``NULL`` = 没置顶。
     #

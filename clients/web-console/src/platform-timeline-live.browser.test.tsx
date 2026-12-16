@@ -156,14 +156,17 @@ it.each([1440, 375])('平台会话在 %ipx 只跟随 Ling 的阅读进度', asyn
     await page.clock.fastForward(5_000);
     await expect.poll(badges).toEqual(['4', '1']);
 
-    // 只变未读数，最新消息和总条数都没有变化。
-    group.unread_count = 2;
-    await page.clock.fastForward(5_000);
-    await expect.poll(badges).toEqual(['2', '1']);
+    // Ling 打开后没有回复，消息总数不变，整个会话的角标消失。
     group.unread_count = 0;
     await page.clock.fastForward(5_000);
     await expect.poll(badges).toEqual(['1']);
     expect(await row.getByTestId('session-unread-badge').count()).toBe(0);
+    group.message_count++;
+    group.latest_sequence++;
+    group.unread_count = 1;
+    await page.clock.fastForward(5_000);
+    await expect.poll(badges).toEqual(['1', '1']);
+    expect(await row.getByTestId('session-unread-badge').textContent()).toBe('1');
     expect(reads).toEqual([]);
   } finally { await context.close(); }
 }, 30_000);

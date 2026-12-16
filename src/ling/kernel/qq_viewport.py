@@ -95,6 +95,11 @@ class QQViewport:
         self._messages: dict[str, str] = {}
         self._items: dict[tuple[str, int], str] = {}
 
+    @property
+    def page_end_sequence(self) -> int:
+        """首屏从该会话最新消息开始取。翻历史时仍以那一页为界。"""
+        return self._at[1] if self._at else 0
+
     async def _query(self, db: AsyncSession):
         w = await db.get(Window, self.window_id, populate_existing=True)
         if (not w or w.actor_id != self.actor_id or w.channel != "onebot" or w.archived

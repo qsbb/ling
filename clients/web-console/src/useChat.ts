@@ -612,7 +612,7 @@ export function useChat(
     (sessionId: string, explicit: boolean) => {
       if (!sessionId) return;
       const found = sessionsRef.current.find((item) => item.session_id === sessionId);
-      // 平台消息由 Ling 逐条阅读，后台打开或滚动都不能推进已读。
+      // 平台会话由 Ling 打开时清除已有未读，后台打开或滚动不改变角标。
       if (!found || sessionMode(found) === 'platform') return;
       const knownCount =
         typeof found.message_count === 'number' && Number.isFinite(found.message_count)
