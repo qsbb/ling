@@ -143,7 +143,7 @@ async def test_cache_counts_survive_legacy_rows_and_concurrent_writers(
             "estimated": True,
             "cache_input_tokens": 1008,
             "cached_tokens": 80,
-            "cache_hit_ratio": 0.0794,
+            "cache_hit_ratio": 80 / 1008,
         }
     }
     assert profiles == [
@@ -350,7 +350,7 @@ async def test_usage_endpoint_weights_reported_inputs_from_completed_streams(
         "estimated": False,
         "cache_input_tokens": 1010,
         "cached_tokens": 86,
-        "cache_hit_ratio": 0.0851,
+        "cache_hit_ratio": 86 / 1010,
     }
     assert body["profile_usage"] == [
         {

@@ -1634,6 +1634,15 @@ describe('模型分工与场景选择', () => {
     await providers.getByText('0%', { exact: true }).waitFor();
     expect(await row(roles, '说话模型')).toEqual(['1', '120', '0%']);
     expect(await button.innerText()).toContain('1 次');
+    const boundary = { calls: 1, cache_input_tokens: 32, cached_tokens: 1, cache_hit_ratio: 0.03125 };
+    daily = {
+      usage: { studio: { ...boundary, used_tokens: 37 } },
+      profile_usage: [{ profile: 'dialogue.fast', ...boundary, tokens: 37 }],
+    };
+    await ui.getByRole('button', { name: '重新读取' }).click();
+    await providers.getByText('3.13%', { exact: true }).waitFor();
+    expect(await button.innerText()).toContain('3.13%');
+    expect(await row(roles, '说话模型')).toEqual(['1', '37', '3.13%']);
     daily = { usage: {}, profile_usage: [] };
     await ui.getByRole('button', { name: '重新读取' }).click();
     await ui.getByText('暂无用量记录').waitFor();

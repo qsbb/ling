@@ -45,7 +45,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ling.infra.models import ProviderTokenUsage, utcnow
 from ling.infra.security import new_id
-from ling.ops.turn_telemetry import compute_cache_hit_ratio
 
 logger = logging.getLogger("ling.models.quota")
 
@@ -99,9 +98,8 @@ def _add(
 def _cache_ratio(item: _Counts) -> float | None:
     if not item["cache_input_tokens"]:
         return None
-    return compute_cache_hit_ratio(
-        prompt_tokens=item["cache_input_tokens"], cached_tokens=item["cached_tokens"]
-    )
+    # 保留原始比值，明细和跨供应商汇总在展示百分数时统一舍入。
+    return item["cached_tokens"] / item["cache_input_tokens"]
 
 
 @dataclass

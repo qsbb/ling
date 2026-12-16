@@ -493,22 +493,23 @@ async def test_api_model_settings(capture: Capture) -> None:
     assert endpoints["message:web"]["source"] == "group"
     assert endpoints["message:web"]["effective"] == model
     assert endpoints["message:wechat"]["source"] == "speech"
+    # 1 / 32 正好卡在两位百分数的舍入边界。明细若先取四位小数，就会与总览不一致。
     await capture.env.app.state.quota.record(
-        "fake", 17, profile="life.plan", prompt_tokens=12, cached_tokens=3
+        "fake", 37, profile="life.plan", prompt_tokens=32, cached_tokens=1
     )
     await capture.raw("settingsHealth", maps=frozenset({".health", ".profiles"}))
     usage = await capture.json("settingsUsage", maps=frozenset({".usage", ".limits"}))
     assert usage["usage"]["fake"]["calls"] == 1
-    assert usage["usage"]["fake"]["cache_hit_ratio"] == 0.25
+    assert usage["usage"]["fake"]["cache_hit_ratio"] == 0.03125
     assert usage["profile_usage"] == [
         {
             "profile": "life.plan",
             "calls": 1,
-            "tokens": 17,
+            "tokens": 37,
             "estimated": False,
-            "cache_input_tokens": 12,
-            "cached_tokens": 3,
-            "cache_hit_ratio": 0.25,
+            "cache_input_tokens": 32,
+            "cached_tokens": 1,
+            "cache_hit_ratio": 0.03125,
         }
     ]
     await capture.raw("deleteSecret", path_args=provider)
