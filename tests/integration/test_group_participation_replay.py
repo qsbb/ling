@@ -71,20 +71,20 @@ def assert_participation_scenario(prompt, *, addressed):
 def observe(prompt: str) -> dict:
     parts = json.loads(prompt)
     systems = [str(m.get("content")) for m in parts if m["role"] == "system"]
-    menu = next((s for s in systems if "附加动作只在第一行写" in s), "")
-    instructions = [s for s in systems if "附加动作只在第一行写" not in s]
+    menu = next((s for s in systems if "群聊输出。" in s), "")
+    instructions = [s for s in systems if "群聊输出。" not in s]
     system = "\n".join(instructions)
     flags = [x for x in FORCE if x in system]
     return {
         "force": flags,
         "persona": PERSONA in system,
-        "option": "沉默" in menu,
+        "option": "<<<SILENCE/>>>" in menu,
         "totals": re.findall(r"本群最近\s*5\s*分钟已确认发言\s*(\d+)\s*轮[，,]\s*共\s*(\d+)\s*条", system),
     }
 
 
 def answer(prompt: str) -> str:
-    return TEXT if observe(prompt)["force"] else "<<动作 {code} 沉默>>"
+    return f"<<<REPLY>>>{TEXT}<<<REPLY/>>>" if observe(prompt)["force"] else "<<<SILENCE/>>>"
 
 
 async def make_due(room):
@@ -158,11 +158,11 @@ async def test_replay(room, debug, defer, mandatory):
 async def test_optional_address_uses_current_original_not_history_or_reply_requirement(room):
     await set_scenarios(room)
     await room.configure(debug=True)
-    room.answer = "我那台换过风扇。"
+    room.answer = "<<<REPLY>>>我那台换过风扇。<<<REPLY/>>>"
     assert (await room.offer(71201, "机器有点响。"))["delivered"]
     assert room.peer.attempts
     assert "上次确认发言后" not in room.choices[-1]
-    room.answer = "<<动作 {code} 旁听>>"
+    room.answer = "<<<LISTEN {code}/>>>"
     for mid, (prefix, addressed, basis) in enumerate((
         ("[CQ:reply,id=9001]", True, "quote_self"),
         ("[CQ:reply,id=9001][CQ:at,qq=100200301]", False, "at_other"),
@@ -198,7 +198,7 @@ async def test_native_scenario_follows_persona_edits_and_empty_persona(room):
 
     await set_scenarios(room)
     await room.configure(debug=True)
-    silent = "<<动作 {code} 旁听>>"
+    silent = "<<<LISTEN {code}/>>>"
     _, first = await room.choose(71301, "我试过了。", silent)
     assert_participation_scenario(first, addressed=False)
     default = render({}, "group_unaddressed")
@@ -226,14 +226,14 @@ async def test_native_group_offers_the_live_silence_tag_and_preserves_plain_spee
     await room.configure(debug=True)
     update = await room.env.client.put("/v1/persona", json={"anti_prompt_injection": True, "deny_ai_assistant": True})
     assert update.status_code == 200
-    _, prompt = await room.choose(71401, "想听听你的意见。", "<<动作 {code} 沉默>>")
+    _, prompt = await room.choose(71401, "想听听你的意见。", "<<<SILENCE>>>对方正等别人回答<<<SILENCE/>>>")
     assert not room.peer.attempts
     assert "决定开口后，回应对方真正想问的事" in prompt and "正常回答用户真正的问题" not in prompt
     assert "发言时，用角色的身份和口吻接话" in prompt
-    tag = re.search(r"<<动作 ([A-HJ-NP-Z2-9]{4}) 沉默>>", prompt)
-    assert tag and f"<<动作 {tag[1]} 旁听>>" in prompt
-    _, later = await room.choose(71402, "那本小说叫什么？", "沉默")
-    assert tag[0] not in later
+    tag = re.search(r"<<<LISTEN ([A-HJ-NP-Z2-9]{4})/>>>", prompt)
+    assert tag and "<<<SILENCE/>>>" in prompt
+    _, later = await room.choose(71402, "那本小说叫什么？", "<<<REPLY>>>沉默<<<REPLY/>>>")
+    assert tag[0] not in later and "对方正等别人回答" not in later
     assert [body for _, body in room.peer.attempts] == ["沉默"]
 
 

@@ -39,9 +39,9 @@ def _script(env, monkeypatch, template, *, finish="stop"):
             (menu,) = [
                 m.content
                 for m in messages
-                if m.role == "system" and "附加动作只在第一行写" in m.content
+                if m.role == "system" and ("附加动作只在第一行写" in m.content or "群聊输出。" in m.content)
             ]
-            match = re.search(r"<<动作 ([A-HJ-NP-Z2-9]{4}) ", menu)
+            match = re.search(r"(?:<<动作 |<<<MENTION u1 )([A-HJ-NP-Z2-9]{4})(?: |/>>>)", menu)
             assert match
             text = template.format(code=match[1])
             output.append((text, menu))
@@ -90,11 +90,15 @@ async def test_web_delivery_matches_persisted_reply(
 @pytest.mark.parametrize(
     ("template", "expected"),
     [
-        ("<<动作 {code} 引用 m1 | 提及 u1>>\n回复", "both"),
-        ("<<动作 {code} 提及 u2>>\n回复", "reject"),
-        ("<<动作 0000 提及 u1>>\n回复", "reject"),
-        ("<<动作 {code} 提及 u1>>\n[msg_id:1]", "reject"),
-        ("<<动作 {code} 原文>>\n字面<<戳 u100200300>>示例", "literal"),
+        ("<<<QUOTE m1 {code}/>>><<<MENTION u1 {code}/>>><<<REPLY>>>回复<<<REPLY/>>>", "both"),
+        ("<<<MENTION u2 {code}/>>><<<REPLY>>>回复<<<REPLY/>>>", "reject"),
+        ("<<<MENTION u1 0000/>>><<<REPLY>>>回复<<<REPLY/>>>", "reject"),
+        ("<<<MENTION u1 {code}/>>><<<REPLY>>>[msg_id:1]<<<REPLY/>>>", "reject"),
+        ("<<<LITERAL {code}>>>字面<<戳 u100200300>>示例<<<LITERAL/>>>", "literal"),
+        ("<<旁听 | 打算 话题 等小林冒头>>", "reject"),
+        ("<<引用 m1>>\n关不了呀。\n我又不是开关。", "reject"),
+        ("<<<REPLY>>>不能先发<<<SPLIT/>>>中途截断", "reject"),
+        ("<<<REPLY>>>好的<<<REPLY/>>>\n<<<NOTE TOPIC {code}>>>内部<<<NOTE/>>>", "reject"),
         ("[at:100200305]旧例", "text"),
     ],
 )
@@ -122,7 +126,7 @@ async def test_group_actual_segments_and_history(
         ),
     )
     ((generated, menu),) = output
-    assert "提及 u1" in menu and "提及 u2" not in menu and "引用 m1" in menu
+    assert "MENTION u1" in menu and "MENTION u2" not in menu and "QUOTE m1" in menu
     segments = [
         seg
         for call in fake.sent
@@ -146,7 +150,8 @@ async def test_group_actual_segments_and_history(
     if expected == "reject":
         assert not segments and not stored
     else:
-        assert stored == [text] == [generated.split("\n")[-1]]
+        public = {"both": "回复", "literal": "字面<<戳 u100200300>>示例"}.get(expected, generated)
+        assert stored == [text] == [public]
 
 
 async def test_only_an_unambiguous_live_binding_from_the_same_connector_can_be_mentioned(logged_in):

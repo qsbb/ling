@@ -51,7 +51,7 @@ pytestmark = pytest.mark.w0_web
 LISTEN = "先听他们谈完散热再说"
 JOIN = "我想聊聊冷排上的风扇"
 PUBLIC = "好，我先听听。"
-PASS = "<<动作 {code} 旁听>>"
+PASS = "<<<LISTEN {code}/>>>"
 MENTION = "[CQ:at,qq=10001]"
 OTHER_SENDER = 100200301
 
@@ -63,12 +63,14 @@ class _Peer(FakeOneBot):
         super().__init__()
         self.attempts = []
         self.quotes = []
+        self.parts = []
         self.reject = None
 
     async def handler(self, request):
         if request.url.path != "/send_group_msg":
             return await super().handler(request)
         item = json.loads(request.content)
+        self.parts.append(item["message"])
         text = "".join(part["data"]["text"] for part in item["message"] if part["type"] == "text")
         self.attempts.append((str(item["group_id"]), text))
         self.quotes.extend(str(part["data"]["id"]) for part in item["message"] if part["type"] == "reply")
@@ -85,6 +87,7 @@ class _Replay:
         self.env = env
         self.peer = _Peer()
         self.choices: list[str] = []
+        self.tool_choices: list[str | None] = []
         self.outside: list[str] = []
         self.answer = PASS
         self.started = asyncio.Event()
@@ -96,6 +99,7 @@ class _Replay:
         prompt = json.dumps(body["messages"], ensure_ascii=False)
         if any(t["function"]["name"] == "qq_view" for t in body.get("tools", [])):
             self.choices.append(prompt)
+            self.tool_choices.append(body.get("tool_choice"))
             if not self.started.is_set():
                 self.started.set()
                 await self.release.wait()
@@ -155,8 +159,51 @@ async def room(logged_in, monkeypatch):
     return replay
 
 
+def _reply(text):
+    return f"<<<REPLY>>>{text}<<<REPLY/>>>"
+
+
 def _note(note):
-    return "<<动作 {code} 打算 话题 " + note + ">>\n" + PUBLIC if note else PUBLIC
+    plan = "<<<NOTE TOPIC {code}>>>" + note + "<<<NOTE/>>>" if note else ""
+    return plan + _reply(PUBLIC)
+
+
+async def test_group_quote_split_and_private_note_have_different_destinations(room):
+    await room.configure(debug=True)
+    marker = "等他们把型号发上来再问"
+    first, second = "我这台也响。", "后来我换了风扇。"
+    output = ("<<<QUOTE m1 {code}/>>>" + "<<<NOTE TOPIC {code}>>>" + marker + "<<<NOTE/>>>"
+              + _reply(first + "<<<SPLIT/>>>" + second))
+    result, _ = await room.choose(72430, "你家的响吗？", output)
+    assert result["parts_total"] == result["parts_sent"] == 2
+    assert room.peer.attempts == [(GROUP, " " + first), (GROUP, second)]
+    assert room.peer.parts[0][0] == {"type": "reply", "data": {"id": "72430"}}
+    assert room.peer.parts[1] == [{"type": "text", "data": {"text": second}}]
+    async with session_scope() as db:
+        texts = list(await db.scalars(select(Message.text).where(Message.role == "actor")))
+        assert texts == [first + "\n" + second]
+    _, next_prompt = await room.choose(72431, "还有个问题。", "<<<SILENCE/>>>")
+    assert marker in next_prompt
+
+
+@pytest.mark.parametrize("fixed", [True, False])
+async def test_unmarked_group_draft_is_never_forwarded_and_gets_one_fresh_choice(room, fixed):
+    await room.configure(debug=True)
+    draft, public = "这是没有标签的内部草稿", "我想听听你的看法。"
+    room.answer = lambda _: _reply(public) if fixed and len(room.choices) > 1 else draft
+    result = await room.offer(72440, "你觉得呢？")
+    assert len(room.choices) == 2 and draft not in room.choices[1]
+    assert room.tool_choices == ["auto", "none"]
+    codes = [re.search(r"<<<LISTEN ([A-Z2-9]{4})/>>>", prompt)[1] for prompt in room.choices]
+    assert codes[0] != codes[1] and codes[0] not in room.choices[1]
+    assert room.peer.attempts == ([(GROUP, public)] if fixed else [])
+    assert result["delivered"] is fixed
+    async with session_scope() as db:
+        message = (await db.scalars(select(Message).where(Message.role == "user"))).one()
+        assert message.handled_as == ("replied" if fixed else "failed")
+        assert list(await db.scalars(select(Message.text).where(Message.role == "actor"))) == (
+            [public] if fixed else []
+        )
 
 
 def _confirmed(prompt):
@@ -228,8 +275,8 @@ async def test_quote_target_loses_visibility_while_the_current_speaker_remains_a
         await asyncio.wait_for(room.started.wait(), timeout=20)
         prompt = room.choices[-1]
         match = re.search(r"(m\d+) 对应 \[msg_id:70811\]", prompt)
-        assert question in prompt and earlier in prompt and match and f"引用 {match[1]}" in prompt
-        room.answer = f"<<动作 {{code}} 引用 {match[1]}>>\n{answer}"
+        assert question in prompt and earlier in prompt and match and f"QUOTE {match[1]}" in prompt
+        room.answer = f"<<<QUOTE {match[1]} {{code}}/>>>" + _reply(answer)
         async with session_scope() as db:
             original, current = (await db.scalars(select(Message).where(
                 Message.role == "user", Message.text.in_((earlier, question)),
@@ -274,8 +321,8 @@ async def test_worker_attributes_the_reply_to_the_member_it_actually_quoted(room
         aliases = dict(re.findall(r"(m\d+) 对应 \[msg_id:(\d+)\]", prompt))
         assert {"70821", "70822"} <= set(aliases.values())
         alias = next(key for key, value in aliases.items() if value == quoted)
-        assert f"引用 {alias}" in prompt
-        return f"<<动作 {{code}} 引用 {alias}>>\n{answer}"
+        assert f"QUOTE {alias}" in prompt
+        return f"<<<QUOTE {alias} {{code}}/>>>" + _reply(answer)
 
     room.answer = choose_quote
     await worker.handle_attention_tick({})
@@ -299,7 +346,7 @@ async def test_same_public_history_and_different_private_choices(room, intention
     first, _ = await room.choose(70101, "我们还在调散热。", _note(intention))
     assert first["delivered"] and room.peer.attempts == [(GROUP, PUBLIC)]
     reply = "你们装的是哪款风扇呀？"
-    result, prompt = await room.choose(70102, "有声音了。", lambda p: reply if JOIN in p else PASS)
+    result, prompt = await room.choose(70102, "有声音了。", lambda p: _reply(reply) if JOIN in p else PASS)
     assert [note for note in (LISTEN, JOIN) if note in prompt] == ([intention] if intention else [])
     assert "不要输出沉默或延后标记" not in prompt
     assert _confirmed(prompt) == (1, 1)
@@ -316,14 +363,14 @@ async def test_change_mind_only_here_then_release_and_keep_talking(room):
     await room.choose(70201, "他们刚开始聊转速。", _note(LISTEN))
     _, elsewhere = await room.choose(70202, "这里也聊转速。", PASS, group="88889")
     assert LISTEN not in elsewhere and _confirmed(elsewhere) == (0, 0)
-    _, here = await room.choose(70203, "差不多说完啦。", "<<动作 {code} 旁听 | 打算 本次 " + JOIN + ">>")
+    _, here = await room.choose(70203, "差不多说完啦。", PASS + "<<<NOTE WINDOW {code}>>>" + JOIN + "<<<NOTE/>>>")
     assert LISTEN in here and JOIN not in here
     assert room.peer.attempts == [(GROUP, PUBLIC)]
     answer = "我试过换风扇。"
-    _, changed = await room.choose(70204, "你的散热是怎么改的？", "<<动作 {code} 放下打算>>\n" + answer)
+    _, changed = await room.choose(70204, "你的散热是怎么改的？", "<<<CLEAR_NOTE {code}/>>>" + _reply(answer))
     assert JOIN in changed and LISTEN not in changed
     followup = "当时换了两个。"
-    _, cleared = await room.choose(70205, "一共换了几个？", followup)
+    _, cleared = await room.choose(70205, "一共换了几个？", _reply(followup))
     assert LISTEN not in cleared and JOIN not in cleared
     assert _confirmed(cleared) == (2, 2)
     assert room.peer.attempts == [(GROUP, item) for item in (PUBLIC, answer, followup)]
@@ -339,7 +386,7 @@ async def test_original_appended_after_compilation_cannot_copy_note_into_snapsho
     marker = "原图补充说明：风扇标签为灰色"
     monkeypatch.setattr(QQBrowse, "take_originals", lambda self: [ChatMessageIn(role="user", content=marker)])
     question = "这个型号你见过吗？"
-    response, prompt = await room.choose(70212, question, "见过一次。")
+    response, prompt = await room.choose(70212, question, _reply("见过一次。"))
     assert response["delivered"] and marker in prompt and LISTEN in prompt
     async with session_scope() as db:
         snapshot = (await db.scalars(select(PromptSnapshot).where(
@@ -373,7 +420,7 @@ async def test_onebot_intention_crosses_worker_and_live_ingress(room, first_poll
                 phone.next_look_at = utcnow() - timedelta(seconds=1)
     second = (MENTION if first_poll else "") + "你也试过风冷吗？"
     answer = "试过一次，风道还挺难调。"
-    _, prompt = await room.choose(70302, second, answer, poll=not first_poll)
+    _, prompt = await room.choose(70302, second, _reply(answer), poll=not first_poll)
     assert LISTEN in prompt and _confirmed(prompt) == (1, 1)
     assert all(LISTEN not in prompt for prompt in room.outside)
     assert (await room.offer(70302, second))["duplicate"]
@@ -390,7 +437,7 @@ async def test_onebot_intention_crosses_worker_and_live_ingress(room, first_poll
 async def test_one_public_turn_counts_its_confirmed_parts_only(room, reject, confirmed):
     await room.configure(debug=True)
     room.peer.reject = reject
-    outcome, _ = await room.choose(70401, "现在散热如何？", "正常了。\n风扇换成了灰色的。")
+    outcome, _ = await room.choose(70401, "现在散热如何？", _reply("正常了。<<<SPLIT/>>>风扇换成了灰色的。"))
     assert outcome["parts_total"] == 2 and outcome["parts_sent"] == confirmed[1], outcome
     assert len(room.peer.attempts) == (reject or 2)
     _, prompt = await room.choose(70402, "又来了条新消息。", PASS)
@@ -404,7 +451,7 @@ async def test_one_public_turn_counts_its_confirmed_parts_only(room, reject, con
 @pytest.mark.parametrize("listening", [True, False])
 async def test_listen_or_leave_can_change_the_next_opportunity_without_sending(room, listening):
     await room.configure(debug=False)
-    first, _ = await room.choose(70501, MENTION + "你可以先听听。", PASS if listening else "<<动作 {code} 离开>>")
+    first, _ = await room.choose(70501, MENTION + "你可以先听听。", PASS if listening else "<<<LEAVE {code}/>>>")
     assert first["decision"] == "silence" and not first["delivered"]
     async with session_scope() as db:
         wid = await db.scalar(select(Message.window_id).where(Message.turn_id == first["turn_id"]))
@@ -435,7 +482,8 @@ async def test_worker_cannot_take_the_same_message_during_direct_generation(room
     """让模型停在第一份真实请求处，给另一条入口一次竞争同一来源的机会。"""
     await room.configure(debug=True)
     room.release.clear()
-    room.answer = "我觉得风道可以再试试。"
+    answer = "我觉得风道可以再试试。"
+    room.answer = _reply(answer)
     text = "要不要试试别的风道？"
     live = asyncio.create_task(room.offer(70601, text))
     try:
@@ -445,7 +493,7 @@ async def test_worker_cannot_take_the_same_message_during_direct_generation(room
         room.release.set()
         result = await live
     assert result["delivered"], result
-    assert room.peer.attempts == [(GROUP, room.answer)]
+    assert room.peer.attempts == [(GROUP, answer)]
     assert len([p for p in room.choices if text in p]) == 1
 
 

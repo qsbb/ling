@@ -2853,10 +2853,10 @@ async def test_she_can_choose_to_mention_and_it_happens(logged_in: TestEnv) -> N
                 return
             import re
 
-            menu = next(m.content for m in messages if m.role == "system" and "<<动作 " in m.content)
-            code = re.search(r"<<动作 ([A-Z2-9]{4}) ", menu)
-            assert code and "提及 u1" in menu and "u1 是当前说话人" in menu
-            payload = f"<<动作 {code[1]} 提及 u1>>\n我在，你说"
+            menu = next(m.content for m in messages if m.role == "system" and "群聊输出。" in m.content)
+            code = re.search(r"<<<MENTION u1 ([A-Z2-9]{4})/>>>", menu)
+            assert code and "MENTION u1" in menu and "u1 是当前说话人" in menu
+            payload = f"<<<MENTION u1 {code[1]}/>>><<<REPLY>>>我在，你说<<<REPLY/>>>"
             yield ModelChunk(delta=payload), StreamOutcome()
             yield ModelChunk(done=True), StreamOutcome(text=payload)
 

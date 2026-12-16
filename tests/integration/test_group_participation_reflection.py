@@ -74,7 +74,7 @@ async def _drain(monkeypatch, answer, *, expected="revise"):
 async def test_observed_silence_changes_later_choice_only_for_original_audience(room, monkeypatch, poll):
     """Both signed entry points must enqueue. The next local choice sees a revisable group view only."""
     await _configure(room)
-    answer = "<<动作 {code} 旁听 | 打算 话题 " + LISTEN + ">>"
+    answer = PASS + "<<<NOTE TOPIC {code}>>>" + LISTEN + "<<<NOTE/>>>"
     await room.choose(81201, ("" if poll else MENTION) + MESSAGE, answer, poll=poll)
     payload, prompts = await _drain(monkeypatch, {"group_relationship": FIRST})
     assert payload["poll"] is poll

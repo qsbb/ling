@@ -1913,7 +1913,7 @@ class TurnCoordinator:
                         can_react=bool(caps_ready and channel_capabilities and channel_capabilities.supports_emoji_like),
                         voice=voice_state is not None,
                         silence=choose_in_reply or bool(group_view and qq_browse and not qq_browse.require_reply),
-                        group=group_view is not None,
+                        group=is_group_window, preselected=group_view is None,
                         can_note=bool(group_view and group_view.snapshot.available),
                         revisit=choose_in_reply,
                         delay=compiled.action_delay and not direct_inbound_debug,
@@ -2357,7 +2357,8 @@ class TurnCoordinator:
                                     if not valid:
                                         raise ModelError(ModelErrorKind.error, "本群选择依据已经变化", retriable=False)
                                     qq_browse.participation = selection.participation or (
-                                        "speak" if selection.body else "react" if selection.actions else None
+                                        "speak" if selection.body else
+                                        "react" if selection.actions and not selection.first("沉默") else None
                                     )
                                     # finish() reads from another session. Release source / cursor locks first.
                                     await session.commit()
@@ -3356,7 +3357,8 @@ class TurnCoordinator:
         candidate: Candidate | None = None,
     ) -> str:
         """Generate a replacement reply within the existing turn."""
-        probe = Candidate(ActionMenu()) if self._unified_actions else None
+        group = bool(candidate and candidate.menu.group)
+        probe = Candidate(ActionMenu(group=group, preselected=True)) if self._unified_actions else None
         if probe:
             # A replacement is text only. Reusing the first request's authority here
             # would let a quoted observation turn into a second command.
@@ -3366,7 +3368,10 @@ class TurnCoordinator:
                         m.role == "system" and m.content in (candidate.menu.prompt, candidate.initial)
                     )
                 ]
-            instruction += "本次只写回复正文，不使用动作声明。"
+            instruction += (
+                "本次仅用 <<<REPLY>>>正文<<<REPLY/>>> 回复，分条用 <<<SPLIT/>>>，不使用其他动作。"
+                if group else "本次只写回复正文，不使用动作声明。"
+            )
         follow_up = ChatMessageIn(role="user", content=instruction)
         control = FollowupStream() if choose_in_reply else None
         text = ""
@@ -3381,6 +3386,8 @@ class TurnCoordinator:
             ):
                 if getattr(token, "stopped", False):
                     break
+                if group and chunk.finish_reason in ("length", "content_filter"):
+                    return ""
                 if not chunk.delta:
                     continue
                 piece = probe.feed(chunk.delta) if probe else chunk.delta
@@ -3415,9 +3422,10 @@ class TurnCoordinator:
             logger.info("同轮跟进生成失败：%s", exc.kind.value)
             return ""
         if probe and probe.held:
-            if probe.finish().rejected:
+            choice = probe.finish()
+            if choice.rejected or choice.actions or getattr(token, "stopped", False):
                 return ""
-            text += probe.held
+            text += choice.body
         if control:
             text += control.finish()
         if probe:
@@ -4825,6 +4833,7 @@ class TurnCoordinator:
         request_messages: list[ChatMessageIn] = list(messages)
         pending_results: list[ChatMessageIn] = []
         pinned_target = None
+        retry_group_format = False
         try:
             while True:
                 calls = _ToolCallStream()
@@ -4845,12 +4854,13 @@ class TurnCoordinator:
                 async for chunk, outcome in self._router.stream(
                     config,
                     profile=profile,
-                    messages=wire(request_messages, tool_stream_scope, renew=rounds.batches > 0),
+                    messages=wire(request_messages, tool_stream_scope, renew=rounds.batches > 0 or retry_group_format),
                     tools=request_tools,
                     # 批次用满后必须**不再提调用**：预算没了就该说实话，
                     # 而不是再提出一批永远得不到执行的调用。
                     tool_choice=(
                         None if not request_tools else
+                        "none" if retry_group_format else
                         "required" if ledger.explicit_tool_id and not rounds.batches
                         else "none" if rounds.batches >= batch_limit else "auto"
                     ),
@@ -4887,6 +4897,8 @@ class TurnCoordinator:
                 if calls.calls and not tool_finish:
                     raise ModelError(ModelErrorKind.error, "模型没有完成工具步骤，未执行", retriable=False)
                 proposals = calls.proposed()
+                if retry_group_format and proposals:
+                    raise ModelError(ModelErrorKind.error, "重选群聊输出时不执行工具", retriable=False)
                 if (proposals or ledger.explicit_tool_id) and (
                     stop_active or self._emergency_stops.is_stopped(window_id)
                 ):
@@ -4909,6 +4921,19 @@ class TurnCoordinator:
                             "模型结束了工具步骤，但没有提供可解析的调用",
                             retriable=False,
                         )
+                    # A missing decision is not permission to speak. Ask once on
+                    # the same context, without replaying the draft or any tools.
+                    candidate = state.candidate
+                    if (not retry_group_format and not stop_active and not ledger.explicit_tool_id
+                            and candidate and candidate.menu.group and not candidate.menu.preselected
+                            and candidate.menu.prompt and not candidate.truncated and candidate_text
+                            and not "".join(candidate_text).lstrip().startswith("<<<")):
+                        retry_group_format = True
+                        request_messages.insert(0, ChatMessageIn(
+                            role="system", content="刚才缺少群聊标签。请按本轮可用标签重新选择一次，"
+                            "不要调用工具或解释。要发言时把正文完整放进 <<<REPLY>>> 与 <<<REPLY/>>> 之间。",
+                        ))
+                        continue
                     for piece in candidate_text:
                         if getattr(token, "stopped", False):
                             state.stopped = True

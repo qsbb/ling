@@ -72,7 +72,7 @@ async def test_unaddressed_file_visible_to_main_model_without_forcing_download_o
                 "name": "qq_open", "arguments": '{"message_id":"21434","item_number":1}',
             },
         }]}, "tool_calls"))
-    endpoint.script.append(({"content": "<<动作 {code} 沉默>>"}, "stop"))
+    endpoint.script.append(({"content": "<<<SILENCE/>>>"}, "stop"))
     if opens:
         endpoint.script.append(({"content": json.dumps({
             "fact": fact, "evidence": "排练已经改到周五晚上七点。",
@@ -129,7 +129,7 @@ async def test_dynamic_context_never_uses_message_supplied_url_as_napcat(
                 "name": "qq_open", "arguments": '{"message_id":"999999","item_number":1}',
             },
         }]}, "tool_calls"),
-        ({"content": "<<动作 {code} 沉默>>"}, "stop"),
+        ({"content": "<<<SILENCE/>>>"}, "stop"),
     ])
     result = (await _post(logged_in, _event_body(
         message_id=21435, message_type="group", sub_type="normal", group_id=int(GROUP), raw_message="",
@@ -176,7 +176,7 @@ async def test_default_attention_opens_unaddressed_file_with_delivery_left_off(
                 "name": "qq_open", "arguments": '{"message_id":"21436","item_number":1}',
             },
         }]}, "tool_calls"),
-        ({"content": "<<动作 {code} 沉默>>"}, "stop"),
+        ({"content": "<<<SILENCE/>>>"}, "stop"),
     ])
     event = _event_body(
         message_id=21436, message_type="group", sub_type="normal", group_id=int(GROUP), raw_message="",
@@ -238,7 +238,7 @@ async def test_bound_reverse_socket_opens_without_at_or_reply_and_keeps_silence(
                 "name": "qq_open", "arguments": '{"message_id":"21437","item_number":1}',
             },
         }]}, "tool_calls"),
-        ({"content": "<<动作 {code} 沉默>>"}, "stop"),
+        ({"content": "<<<SILENCE/>>>"}, "stop"),
     ])
     async with _real_http(api) as http:
         connector = OneBotV11Connector(OneBotConfig(
@@ -333,7 +333,7 @@ async def test_main_turn_scrolls_jumps_back_and_goes_latest_in_one_open_window(
                 "name": "qq_view", "arguments": json.dumps(arguments),
             },
         }]}, "tool_calls"))
-    endpoint.script.append(({"content": "<<动作 {code} 沉默>>"}, "stop"))
+    endpoint.script.append(({"content": "<<<SILENCE/>>>"}, "stop"))
 
     original_navigate = QQBrowse.navigate
     arriving = False
@@ -386,7 +386,7 @@ async def test_qq_view_and_main_turn_hide_signed_urls_from_model_and_snapshot(lo
                      for kind in ("dialogue.fast", "memory.extract")],
     }))
     endpoint.script.extend([
-        ({"content": "<<动作 {code} 沉默>>"}, "stop"),
+        ({"content": "<<<SILENCE/>>>"}, "stop"),
         ({"content": '{"fact":"本群取消原定的排练。","evidence":"排练取消了。"}'}, "stop"),
     ])
     sent = await _post(logged_in, _event_body(
@@ -475,7 +475,7 @@ async def test_new_group_voice_reads_the_actual_app_secret_and_uses_asr_protocol
                 "name": "qq_open", "arguments": '{"message_id":"22612","item_number":1}',
             },
         }]}, "tool_calls"),
-        ({"content": "<<动作 {code} 沉默>>"}, "stop"),
+        ({"content": "<<<SILENCE/>>>"}, "stop"),
     ])
     result = (await _post(logged_in, _event_body(
         message_id=22612, message_type="group", group_id=int(GROUP), sub_type="normal",

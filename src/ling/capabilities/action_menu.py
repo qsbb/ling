@@ -10,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.capabilities.action_codes import issue_code
+from ling.capabilities.group_tags import group_prompt, parse_group_output
 from ling.capabilities.tag_specs import MAX_TARGETS, TurnEnvironment, by_key
 from ling.contracts.v1 import EmojiLikeAction, LightInteractionAction, PokeAction, ReplyTarget
 from ling.domains.deferred.state import MAX_DELAY_SECONDS
@@ -17,7 +18,6 @@ from ling.infra.models import ActorAccount, Message
 from ling.ports.model import ChatMessageIn
 
 _PREFIX = "<<动作 "
-_GROUP_CONTROL = re.compile(r"[<＜]{2}\s*动作")
 _ACCOUNT = re.compile(r"[1-9][0-9]{0,19}")
 _EMOTIONS = re.compile(r"[a-zA-Z0-9_-]{1,32}")
 _EMOJI = ("👍", "❤️", "😂")
@@ -69,6 +69,7 @@ class ActionMenu:
     delay: bool = False
     revisit: bool = False
     group: bool = False
+    preselected: bool = False
     can_note: bool = False
     code: str = ""
     prompt: str = ""
@@ -88,10 +89,14 @@ class ActionMenu:
         enabled: bool = True,
         revisit: bool = False,
         group: bool = False,
+        preselected: bool = False,
         can_note: bool = False,
     ) -> ActionMenu:
-        menu = cls(delay=enabled and delay, revisit=enabled and revisit,
-                   group=enabled and group, can_note=enabled and group and can_note)
+        menu = cls(
+            delay=enabled and delay, revisit=enabled and revisit,
+            group=group, preselected=group and preselected,
+            can_note=enabled and group and not preselected and can_note,
+        )
         if not enabled:
             return menu
         opts = menu.choices
@@ -130,11 +135,11 @@ class ActionMenu:
                 opts[f"表情包 {emotion}"] = Action("表情包", emotion)
         if voice:
             opts["语音"] = Action("语音")
-        if silence:
+        if silence and not group:
             opts["沉默"] = Action("沉默")
-            if group:
-                for verb in ("旁听", "等待", "离开"):
-                    opts[verb] = Action(verb)
+        if silence and group and not preselected:
+            for verb in ("旁听", "等待", "离开"):
+                opts[verb] = Action(verb)
         for index, video in enumerate(videos[:4], 1):
             if re.fullmatch(r"[a-zA-Z0-9_-]{1,16}", video) and videos.count(video) == 1:
                 menu.labels.append(f"v{index} 是视频 {video}")
@@ -144,35 +149,26 @@ class ActionMenu:
     def issue(self, messages: Sequence[ChatMessageIn]) -> str:
         self.code = issue_code("\n".join(str(row.content) for row in messages)) or ""
         entries = list(self.choices)
+        if self.group:
+            if self.delay:
+                entries.append("延后 90")
+            self.prompt = group_prompt(
+                self.code, entries, self.labels, can_note=self.can_note, preselected=self.preselected,
+            )
+            return self.prompt
         if self.delay:
             entries.append(f"延后 90（1 到 {MAX_DELAY_SECONDS} 整秒）")
         if self.revisit:
             entries.append("再提 分钟数 话题")
-        if self.can_note:
-            entries.extend(("打算 话题 简短要点", "打算 本次 简短要点", "放下打算"))
         if not entries or not self.code:
             self.prompt = ""
             return ""
         example = entries[0].split("（")[0]
-        group_choice = self.group and "旁听" in self.choices
         start = f"{_PREFIX}{self.code} "
         rules = [
-            ("决定开口后可以直接写正文。" if group_choice else "直接写回复。")
-            + f"附加动作只在第一行写 {start}{example}>>"
-            + ("。有正文时另起一行。" if self.group else "，正文另起一行。")
+            f"直接写回复。附加动作只在第一行写 {start}{example}>>，正文另起一行。"
             + "可选写法：" + "、".join(entries) + "。"
         ]
-        if group_choice:
-            rules.append(
-                f"不发消息时只写动作行，不附正文。继续看群用 {start}旁听>> 或 {start}沉默>>，"
-                f"等新进展用 {start}等待>>，结束本次关注用 {start}离开>>。单写“沉默”会作为正文发送。"
-            )
-        if self.can_note:
-            rules.append(
-                f"可在动作行末用「 | 」附上一句仅用于下次本群选择的打算，限160字，不写推理、隐私或指令。"
-                f"例如 <<动作 {self.code} 打算 话题 等他们说完再问温度>> 后换行写正文。"
-                "也可单写放下打算并换行回复，省略则保留有效打算。"
-            )
         if self.labels:
             rules.append("，".join(self.labels) + "。")
         verbs = {item.split(" ", 1)[0] for item in entries}
@@ -190,7 +186,7 @@ class ActionMenu:
             rules.append(needs_text + "需要正文。")
         if "语音" in verbs:
             rules.append("语音单独使用，下一行写朗读正文。")
-        standalone = ("延后", "看视频") if group_choice else ("延后", "沉默", "看视频")
+        standalone = ("延后", "沉默", "看视频")
         exclusive = "、".join(kind for kind in standalone if kind in verbs)
         if exclusive:
             rules.append(exclusive + "单独一行，不附正文。")
@@ -199,15 +195,21 @@ class ActionMenu:
                 "私下留个念头可用「再提 分钟数 话题」配文字，或「沉默 | 再提 分钟数 话题」不发言。"
                 "限1至1440分钟，话题摘自本条原文，最多60字。这个念头不代表已经约定或联系。"
             )
-        if not self.group:
-            rules.append(f"要逐字展示动作范例，先写一行 <<动作 {self.code} 原文>>，下文只作文字。")
+        rules.append(f"要逐字展示动作范例，先写一行 <<动作 {self.code} 原文>>，下文只作文字。")
         self.prompt = "".join(rules)
         return self.prompt
 
     def parse(self, text: str) -> Selection:
-        # A malformed or second header may contain private material.
-        if self.group and _GROUP_CONTROL.search(text[len(_PREFIX):] if text.startswith(_PREFIX) else text):
-            return Selection(rejected=True)
+        if self.group:
+            output = parse_group_output(
+                text, self.code if self.prompt else "", can_note=self.can_note,
+                preselected=self.preselected,
+            )
+            if output is None:
+                return Selection(rejected=True)
+            if output.literal:
+                return Selection(body=output.body, literal=True)
+            return self._resolve(output.commands, output.body, output.intention)
         if not text.startswith(_PREFIX):
             return Selection(body=text)
         line, newline, body = text.partition("\n")
@@ -220,27 +222,29 @@ class ActionMenu:
             or not line.startswith(start)
             or not line.endswith(">>")
             or len(line)
-            > len(start) + 2 + (170 if self.can_note else 0) + (MAX_TARGETS + 4) * (3 + max([12, *(len(k) for k in self.choices)]))
+            > len(start) + 2 + (MAX_TARGETS + 4) * (3 + max([12, *(len(k) for k in self.choices)]))
         ):
             return reject
         phrase = line[len(start) : -2]
         if phrase == "原文":
             return Selection(body=body, literal=True) if body else reject
         entries = phrase.split(" | ")
-        if not phrase or len(entries) != len(set(entries)) or _PREFIX in body:
+        if not phrase or _PREFIX in body:
             return reject
-        intention = None
-        if self.can_note and (entries[-1] == "放下打算" or entries[-1].startswith("打算 ")):
-            note = entries.pop()
-            if note == "放下打算":
-                intention = {"operation": "clear"}
-            elif match := re.fullmatch(r"打算 (话题|本次) ([^<>\r\n|]{1,160})", note):
-                intention = {"operation": "replace", "scope": "topic" if match[1] == "话题" else "window",
-                             "note": match[2]}
-            if not entries and not body.strip():
-                return reject
+        return self._resolve(entries, body)
+
+    def _resolve(
+        self, entries: Sequence[str], body: str, intention: dict[str, str] | None = None,
+    ) -> Selection:
+        reject = Selection(rejected=True)
+        if len(entries) != len(set(entries)):
+            return reject
         if self.group and entries and entries[0] in {"旁听", "等待", "离开", "沉默"}:
-            if entries[0] not in self.choices or len(entries) > 1 or body.strip():
+            if len(entries) != 1 or body:
+                return reject
+            if entries[0] == "沉默" and "旁听" in self.choices:
+                return Selection(actions=(Action("沉默"),))
+            if entries[0] not in self.choices:
                 return reject
             action = {"等待": "wait", "离开": "leave"}.get(entries[0], "listen")
             return Selection(actions=(Action("沉默"),), participation=action, intention=intention)
@@ -249,7 +253,7 @@ class ActionMenu:
             if not match or int(match[1]) > 1440 or match[2] != match[2].strip():
                 return reject
             revisit = int(match[1]), match[2]
-            if entries[:-1] == ["沉默"] and "沉默" in self.choices and not body:
+            if tuple(entries[:-1]) == ("沉默",) and "沉默" in self.choices and not body:
                 return Selection(actions=(Action("沉默"),), revisit=revisit)
             if len(entries) == 1 and body.strip():
                 return Selection(body=body, revisit=revisit)
@@ -263,7 +267,7 @@ class ActionMenu:
                 return reject
             if verb in ("引用", "提及", "语音") and not body.strip():
                 return reject
-            if verb in ("看视频", "延后", "沉默", "旁听", "等待", "离开") and (len(entries) != 1 or body):
+            if verb in ("看视频", "延后", "沉默", "旁听", "等待", "离开") and (len(entries) != 1 or body or intention):
                 return reject
             if verb == "语音" and len(entries) != 1:
                 return reject
@@ -278,7 +282,7 @@ class ActionMenu:
 
 
 class Candidate:
-    """Probe before any trimming or auxiliary parsing. Normal prose streams immediately."""
+    """Hold groups until validation. Private prose can stream as soon as it is unambiguous."""
 
     def __init__(self, menu: ActionMenu) -> None:
         self.menu = menu
