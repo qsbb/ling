@@ -46,10 +46,10 @@ async def _set(env, wid, ref, rev, level, expected=0):
     })
 
 
-async def _fields(env, wid):
+async def _fields(env, wid, *, only=None):
     async with session_scope() as s:
         scope = await resolve_scope(s, actor=ACTOR, window=wid, owner=env.subject_id)
-        return [field.text for field in (await project(s, scope)).fields]
+        return [field.text for field in (await project(s, scope, only=only)).fields]
 
 
 async def test_exact_field_grants_revision_and_source_intersection(logged_in: TestEnv):

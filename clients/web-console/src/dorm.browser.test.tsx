@@ -31,6 +31,8 @@ async function fixture(page: Page, role = 'owner') {
     if (!url.pathname.startsWith('/v1/')) return route.continue();
     const path = url.pathname;
     if (route.request().method() !== 'GET') errors.push(path);
+    if (path === '/v1/sessions' && page.url().includes('/dashboard?') &&
+        url.searchParams.get('ensure_default') !== 'false') errors.push(url.href);
     const user = { id: 'user', username: 'demo', role, subject_id: 'owner', display_name: '主人', must_change_password: false };
     const data: Record<string, unknown> = {
       '/v1/auth/me': { user, schema_version: 'v1', config_revision: 1, test_mode: false, csrf_token: 'csrf' },
@@ -41,7 +43,7 @@ async function fixture(page: Page, role = 'owner') {
         { draft_id: 'b', kind: 'photo_share', caption: '街景', image_prompt: 'street', origin: { segment_id: 'other' } },
       ] },
       '/v1/life/timeline': { display_date: '2026-12-16', display_timezone: 'Asia/Shanghai', segments: [
-        { segment_id: 'one', title: '水彩练习', is_leaf: true, status: 'current' },
+        { segment_id: 'one', title: '水彩练习', is_leaf: true, status: 'current', commitment_level: 'tentative' },
       ] },
       '/v1/knowledge': { items: [{ item_id: 'i1', topic: '水彩资料', claim: '湿画法' }] },
       '/v1/sessions': { sessions: ['onebot', 'qqbot', 'wechat', 'web'].map(channel =>
@@ -92,7 +94,7 @@ it('宿舍物件从实际投影位置响应双击，单击、拖动、缩放与�
       await page.waitForURL('**&app=' + key, { timeout: 3000 });
       expect(await detail.evaluate(el => el.getAnimations().length)).toBeGreaterThan(0);
       if (key === 'calendar') {
-        await detail.getByText('紫藤线稿').waitFor();
+        await detail.getByRole('button', { name: /紫藤线稿/ }).waitFor();
         expect(await detail.textContent()).not.toContain('街景');
       }
       if (key === 'wardrobe') await detail.getByText('今日穿搭 · 蓝外套').waitFor();
@@ -216,6 +218,57 @@ it('衣柜直达人设，外观和当天穿搭按所选人设保存，换人后�
     expect(await prompt.inputValue()).toBe('');
     expect(await page.locator('.look-image img').count()).toBe(0);
     expect(changes).toHaveLength(2);
+    expect(errors).toEqual([]);
+  } finally { await page.close(); }
+}, 60_000);
+
+it('分享检查只选一条记录，预览、授权、试聊和撤回各自独立', async () => {
+  const page = await browser.newPage({ viewport: { width: 1100, height: 860 } });
+  page.setDefaultTimeout(5000);
+  const errors = await fixture(page);
+  const writes: { path: string; body: Record<string, unknown> }[] = [];
+  const model = { config_revision: 8, provider_id: 'studio', model_id: 'dialogue', destination: 'example.test', model_ref: 'pin' };
+  let level = 'none', revision = 0;
+  await page.route('**/v1/disclosure/**', route => {
+    const req = route.request();
+    const url = new URL(req.url());
+    if (req.method() !== 'GET') writes.push({ path: url.pathname, body: req.postDataJSON() });
+    if (url.pathname.endsWith('/model')) return route.fulfill({ json: model });
+    if (url.pathname.endsWith('/grant')) {
+      level = req.postDataJSON().level;
+      return route.fulfill({ json: { revision: ++revision } });
+    }
+    if (url.pathname.endsWith('/trial')) return route.fulfill({ json: { reply: '（沉默）', isolated: true } });
+    if (url.searchParams.get('source_ref') !== 'creative_draft:a') errors.push(url.href);
+    return route.fulfill({ json: {
+      summary: '保存过画作草稿', detail: '草稿配文为紫藤线稿', source_revision: 5,
+      grant_revision: revision, level, expires_at: '2099-12-16T10:20:00Z',
+    } });
+  });
+  try {
+    await page.goto(origin + '/dashboard?view=room&app=calendar');
+    await page.getByText('检查分享范围').click();
+    expect(await page.getByLabel('试聊来源').locator('option').evaluateAll(nodes =>
+      nodes.map(node => (node as HTMLOptionElement).value))).toEqual(['', 'schedule_segment:one', 'creative_draft:a']);
+    await page.getByLabel('试聊来源').selectOption('creative_draft:a');
+    await page.getByLabel('试聊会话').selectOption('web');
+    await page.getByText('保存过画作草稿').waitFor();
+    expect(writes).toEqual([]);
+    await page.getByLabel('试聊可见内容').selectOption('detail');
+    await page.getByText('授权试聊 15 分钟').click();
+    await page.getByLabel('试聊问题').fill('画了什么？');
+    expect(writes).toHaveLength(1);
+    expect(writes[0]?.body).toMatchObject({ source_ref: 'creative_draft:a', expected_revision: 0, source_revision: 5, level: 'detail' });
+    await page.getByText('调用模型试聊一次').click();
+    await page.getByText('（沉默）').waitFor();
+    expect(writes[1]).toEqual({ path: '/v1/disclosure/web/trial', body: {
+      approved_target: model, message: '画了什么？', selected_grant: { source_ref: 'creative_draft:a', revision: 1 },
+    } });
+    await picture(page, 'trial');
+    await page.getByText('撤回授权').click();
+    await page.getByText('授权试聊 15 分钟').waitFor();
+    expect(writes[2]?.body).toMatchObject({ level: 'none', expected_revision: 1 });
+    expect(await page.getByLabel('试聊问题').count()).toBe(0);
     expect(errors).toEqual([]);
   } finally { await page.close(); }
 }, 60_000);

@@ -20,6 +20,7 @@ from ling.kernel import activity_creative
 from ling.kernel.audience import AudienceSnapshot
 
 Level = Literal["none", "busy", "summary", "detail"]
+_EXPLICIT_SOURCES = ("schedule_segment:", "creative_draft:")
 
 
 class DisclosureUnavailable(ValueError):
@@ -236,15 +237,22 @@ class Projection:
 
 async def project(
     session: AsyncSession, scope: Scope, *, limit: int = 12, message: str = "",
+    only: str | None = None,
 ) -> Projection:
     if not scope.readable:
         return Projection(scope, ())
-    grants = await session.scalars(select(Grant).where(
+    query = select(Grant).where(
         *_match(scope), Grant.level != "none", Grant.expires_at > datetime.now(UTC),
-    ).order_by(Grant.source_ref).execution_options(populate_existing=True))
+    )
+    if only is not None:
+        query = query.where(Grant.source_ref == only)
+    grants = await session.scalars(query.order_by(Grant.source_ref).execution_options(populate_existing=True))
     fields: list[Field] = []
     # A stale or ineligible record cannot consume the visible budget.
     for grant in grants:
+        # Legacy trials never selected an individual plan or draft.
+        if only is None and grant.source_ref.startswith(_EXPLICIT_SOURCES):
+            continue
         source = await _source(session, scope, grant.source_ref, message=message)
         if source is None or source.revision != grant.source_revision:
             continue
@@ -254,3 +262,23 @@ async def project(
             if len(fields) >= limit:
                 break
     return Projection(scope, tuple(fields))
+
+
+async def inspect_share(session: AsyncSession, scope: Scope, ref: str) -> dict:
+    """Owner preview. Reading the available fields does not grant them to any conversation."""
+    if not ref.startswith(_EXPLICIT_SOURCES):
+        raise DisclosureUnavailable("unsupported_source")
+    source = await _source(session, scope, ref)
+    if source is None:
+        raise DisclosureUnavailable("source_unavailable")
+    grant = await session.scalar(select(Grant).where(
+        Grant.window_id == scope.window, Grant.owner_id == scope.owner,
+        Grant.actor_id == scope.actor, Grant.source_ref == ref,
+    ).execution_options(populate_existing=True))
+    fields = (await project(session, scope, only=ref)).fields if grant else ()
+    return {
+        "source_revision": source.revision, "summary": source.summary, "detail": source.detail,
+        "grant_revision": grant.revision if grant else 0,
+        "level": grant.level if grant and fields else "none",
+        "expires_at": grant.expires_at if grant and fields else None,
+    }

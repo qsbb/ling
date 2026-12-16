@@ -18,7 +18,14 @@ from ling.api.errors import LingError
 from ling.api.guards import OwnerAuth, OwnerWrite
 from ling.contracts.v1 import ErrorCode
 from ling.domains.identity.service import IdentityService
-from ling.kernel.disclosure import DisclosureUnavailable, Level, project, resolve_scope, set_grant
+from ling.kernel.disclosure import (
+    DisclosureUnavailable,
+    Level,
+    inspect_share,
+    project,
+    resolve_scope,
+    set_grant,
+)
 from ling.kernel.self_view import projected_agenda
 from ling.models.router import StreamOutcome
 from ling.ports.model import ChatMessageIn, ModelChunk, ModelError
@@ -45,12 +52,19 @@ class ModelPin(BaseModel):
     model_ref: str
 
 
+class SelectedGrant(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    source_ref: str = Field(min_length=3, max_length=240)
+    revision: int = Field(ge=1)
+
+
 class TrialIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     preview_persona_id: str | None = Field(default=None, max_length=64)
     message: str = Field(min_length=1, max_length=1500)
     # Explicit decision to send this isolated view to the displayed provider.
     approved_target: ModelPin
+    selected_grant: SelectedGrant | None = None
 
 
 def _closed() -> LingError:
@@ -102,6 +116,17 @@ async def list_grants(window_id: str, response: Response, auth: OwnerAuth,
     return {"grants": [dict(row) for row in rows.mappings()]}
 
 
+@router.get("/{window_id}/preview")
+async def preview(window_id: str, source_ref: str, response: Response, auth: OwnerAuth,
+                  session: DbSession, settings: SettingsDep):
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        scope = await resolve_scope(session, owner=auth.user.subject_id, actor=settings.actor_id, window=window_id)
+        return await inspect_share(session, scope, source_ref)
+    except DisclosureUnavailable as exc:
+        raise _closed() from exc
+
+
 @router.put("/{window_id}/grant")
 async def grant(window_id: str, body: GrantIn, response: Response, auth: OwnerWrite,
                 session: DbSession, settings: SettingsDep):
@@ -127,7 +152,11 @@ async def trial(window_id: str, body: TrialIn, response: Response, auth: OwnerWr
     async def fresh():
         scope = await resolve_scope(session, owner=auth.user.subject_id, actor=settings.actor_id,
                                     window=window_id, preview_persona_id=body.preview_persona_id)
-        return await project(session, scope, message=body.message)
+        picked = body.selected_grant
+        view = await project(session, scope, message=body.message, only=picked.source_ref if picked else None)
+        if picked and (len(view.fields) != 1 or view.fields[0].grant_revision != picked.revision):
+            raise DisclosureUnavailable("grant_revision_changed")
+        return view
 
     try:
         effective = await config.effective()

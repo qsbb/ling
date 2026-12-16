@@ -5,6 +5,7 @@ import { describeSession, unavailableLabel } from '../components/SessionSidebar'
 import { formatRangeInZone } from '../life/timelineModel';
 import { describeGeneration } from '../creativeGeneration';
 import { Studio } from './Studio';
+import { ShareTrial } from './ShareTrial';
 import type { Camera } from './scene';
 import './dorm.css';
 
@@ -54,7 +55,7 @@ function available(id: string | null, owner: boolean): id is App {
   return !!id && Object.hasOwn(names, id) && (owner || (id !== 'live' && id !== 'desktop' && id !== 'wardrobe'));
 }
 
-type Entry = { id: string; title: string; meta: string; path?: string; app?: App };
+type Entry = { id: string; title: string; meta: string; path?: string; app?: App; ref?: string };
 type Content = { rows: Entry[]; empty: string; notice?: string };
 
 async function read(id: App, owner: boolean, signal: AbortSignal): Promise<Content> {
@@ -64,7 +65,7 @@ async function read(id: App, owner: boolean, signal: AbortSignal): Promise<Conte
   }
   if (id === 'live' || id === 'desktop') return { rows: [], empty: '' };
   if (id === 'qq' || id === 'wx' || id === 'sessions') {
-    const sessions = await api.listSessions();
+    const sessions = await api.listSessions({ ensureDefault: false, signal });
     return {
       rows: sessions.filter(s => !s.archived && sessionMode(s) === 'platform' &&
         (id === 'sessions' || (id === 'qq' ? s.channel === 'onebot' || s.channel === 'qqbot' : s.channel === 'wechat')))
@@ -109,11 +110,12 @@ async function read(id: App, owner: boolean, signal: AbortSignal): Promise<Conte
     for (const slot of day.segments) {
       if (slot.status !== 'current' || !slot.is_leaf) continue;
       const range = formatRangeInZone(slot.display_start_at, slot.display_end_at, day.display_timezone);
-      rows.push({ id: slot.segment_id, title: slot.title, meta: range + ' · 计划' });
+      rows.push({ id: slot.segment_id, title: slot.title, meta: range + ' · 计划',
+        ref: !slot.anchor_kind && slot.commitment_level === 'tentative' ? 'schedule_segment:' + slot.segment_id : undefined });
       for (const draft of creative?.drafts ?? []) {
         if (draft.origin?.segment_id === slot.segment_id) {
           rows.push({ id: draft.draft_id, title: draft.caption, meta: '这段计划下保存的草稿',
-            path: draftPath(draft.draft_id) });
+            path: draftPath(draft.draft_id), ref: 'creative_draft:' + draft.draft_id });
         }
       }
     }
@@ -124,6 +126,7 @@ async function read(id: App, owner: boolean, signal: AbortSignal): Promise<Conte
     rows: drafts.filter(d => id === 'album' ? !!d.image_url : d.kind === (id === 'cam' ? 'photo_share' : 'creative_sketch'))
       .map(d => ({
         id: d.draft_id, title: d.caption, path: draftPath(d.draft_id),
+        ref: d.origin ? 'creative_draft:' + d.draft_id : undefined,
         meta: [d.origin && '来自「' + d.origin.title + '」', describeGeneration(d) || (d.image_url ? '已有图片' : '草稿')].filter(Boolean).join(' · '),
       })),
     empty: id === 'album' ? '暂无已生成的图片' : '暂无草稿',
@@ -134,7 +137,9 @@ function draftPath(id: string) {
   return '/world?tab=diary&draft=' + encodeURIComponent(id);
 }
 
-function ContentList({ id, owner, open }: { id: App; owner: boolean; open: (app: App) => void }) {
+function ContentList({ id, owner, open, expanded }: {
+  id: App; owner: boolean; open: (app: App) => void; expanded: boolean;
+}) {
   const [content, setContent] = useState<Content | null>(null);
   const [retry, setRetry] = useState(0);
   const [failed, setFailed] = useState(false);
@@ -151,6 +156,8 @@ function ContentList({ id, owner, open }: { id: App; owner: boolean; open: (app:
     {failed ? <button className="dorm-link" onClick={() => setRetry(n => n + 1)}>读取失败，重试</button>
       : !content ? <p role="status">读取中…</p> : <>
         {content.notice && <p>{content.notice}</p>}
+        {expanded && owner && <ShareTrial sources={content.rows.flatMap(row =>
+          row.ref ? [{ ref: row.ref, title: row.title + ' · ' + row.meta }] : [])} />}
         {!content.rows.length && content.empty && <p>{content.empty}</p>}
         {content.rows.map(item => {
           const label = <>{item.app && <Glyph id={item.app} />}<span>{item.title}{item.meta && <small>{item.meta}</small>}</span></>;
@@ -245,7 +252,7 @@ export default function Dorm({ mode, app, owner, memory }: {
               : <button onClick={() => open(id)}>打开 ↗</button>}
           </header>
           <div className="dorm-content" key={id + String(owner)}>
-            <ContentList id={id} owner={owner} open={open} />
+            <ContentList id={id} owner={owner} open={open} expanded={!!active} />
           </div>
         </section>
       </div>

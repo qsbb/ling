@@ -111,3 +111,11 @@
 .dorm-nav .dash__meta { gap: 3px; padding: 3px; border-radius: 12px; background: var(--paper-sunken); }
 .dorm-nav .dash__refresh { border-radius: 9px; font-size: 14px; padding: 8px 14px; color: var(--ink-soft); }
 .dorm-nav .dash__refresh[aria-pressed=true] { background: var(--paper-raised); box-shadow: 0 1px 4px #241d151a; color: var(--accent); font-weight: 600; }
+.dorm-trial { margin: 12px 0; padding: 12px 16px; background: var(--stage); border-radius: 12px; font-size: 14px; }
+.dorm-trial summary { cursor: pointer; color: var(--primary-ling); }
+.dorm-trial[open] > * + * { margin-top: 12px; }
+.dorm-trial :is(select,textarea) { width: 100%; padding: 9px; background: var(--porcelain); color: var(--letter); border: 1px solid var(--edge); border-radius: 9px; font: inherit; }
+.dorm-trial > div { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.dorm .dorm-trial button { background: var(--strong); color: white; padding: 7px 14px; border-radius: 9px; }
+.dorm .dorm-trial button:disabled { opacity: .5; }
+.dorm-trial blockquote { margin-inline: 0; padding-inline: 12px; border-left: 3px solid var(--primary-ling); white-space: pre-wrap; }

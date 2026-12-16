@@ -95,12 +95,19 @@ async def test_private_draft_matches_one_source_and_only_a_granted_caption_enter
         assert not await db.scalar(select(ProactiveOpportunity.id))
 
     await _setup(env)
-    assert await _fields(env, "a") == []
     ref = "creative_draft:" + draft["draft_id"]
+    assert await _fields(env, "a", only=ref) == []
+    preview_url = "/v1/disclosure/a/preview"
+    check = (await env.client.get(preview_url, params={"source_ref": ref})).json()
+    assert check["level"] == "none" and check["grant_revision"] == 0 and check["source_revision"] == rev
+    assert "紫藤" in check["detail"] and "wisteria" not in str(check)
+    assert await _fields(env, "a", only=ref) == []
+    assert (await env.client.get("/v1/disclosure/g/preview", params={"source_ref": ref})).status_code == 409
     assert (await _set(env, "a", ref, rev, "detail")).status_code == 200
-    assert await _fields(env, "b") == []
+    assert await _fields(env, "b", only=ref) == []
     assert (await _set(env, "b", ref, rev, "summary")).status_code == 200
-    assert "画作草稿" in str(await _fields(env, "b")) and "紫藤" not in str(await _fields(env, "b"))
+    summary = str(await _fields(env, "b", only=ref))
+    assert "画作草稿" in summary and "紫藤" not in summary
     seen = []
 
     async def trial(config, *, messages, **kwargs):
@@ -110,12 +117,32 @@ async def test_private_draft_matches_one_source_and_only_a_granted_caption_enter
 
     monkeypatch.setattr(env.app.state.router, "stream", trial)
     target = (await env.client.get("/v1/disclosure/model")).json()
-    res = await env.client.post("/v1/disclosure/a/trial", json={"approved_target": target, "message": "画了什么？"})
+    plan_ref = "schedule_segment:" + ids["work"]
+    assert (await _set(env, "a", plan_ref, rev, "detail")).status_code == 200
+    assert "水彩" in str(await _fields(env, "a", only=plan_ref))
+    check = (await env.client.get(preview_url, params={"source_ref": ref})).json()
+    assert check["level"] == "detail" and check["grant_revision"] == 1
+    payload = {"approved_target": target, "message": "画了什么？",
+               "selected_grant": {"source_ref": ref, "revision": 2}}
+    assert (await env.client.post("/v1/disclosure/a/trial", json=payload)).status_code == 409
+    assert not seen
+    payload["selected_grant"]["revision"] = 1
+    res = await env.client.post("/v1/disclosure/a/trial", json=payload)
     assert res.json() == {"reply": "（沉默）", "isolated": True}
     assert "紫藤" in seen[0] and "wisteria" not in seen[0] and "水彩" not in seen[0]
+    plan_trial = {**payload, "selected_grant": {"source_ref": plan_ref, "revision": 1}}
+    assert (await env.client.post("/v1/disclosure/a/trial", json=plan_trial)).status_code == 200
+    assert "水彩" in seen[1] and "暂定" in seen[1] and "紫藤" not in seen[1]
+    for omit in ({}, {"selected_grant": None}):
+        legacy = {"approved_target": target, "message": "说说今天", **omit}
+        assert (await env.client.post("/v1/disclosure/a/trial", json=legacy)).status_code == 200
+        assert "紫藤" not in seen[-1] and "水彩" not in seen[-1]
+    assert len(seen) == 4
     async with session_scope() as db:
         (await db.get(ScheduleSegmentRow, ids["work"])).status = "cancelled"
-    assert await _fields(env, "a") == []
+    assert await _fields(env, "a", only=ref) == []
+    assert (await env.client.post("/v1/disclosure/a/trial", json=payload)).status_code == 409
+    assert len(seen) == 4
     assert (await env.client.get(PATH)).json()["drafts"] == []
     assert (await env.client.post(share, json={"channel": "onebot"})).status_code == 404
 
@@ -160,12 +187,13 @@ async def test_plan_grant_never_asserts_busy_or_completed_and_expires_on_replan(
     assert (await _set(env, "a", ref, rev, "busy")).status_code == 409
     assert (await _set(env, "a", ref, rev, "detail")).status_code == 200
     assert (await _set(env, "b", ref, rev, "summary")).status_code == 200
-    detail = str(await _fields(env, "a"))
+    detail = str(await _fields(env, "a", only=ref))
     assert "工作" in detail and "暂定" in detail and "执行情况未知" in detail
-    assert "工作" not in str(await _fields(env, "b")) and "暂定" in str(await _fields(env, "b"))
+    summary = str(await _fields(env, "b", only=ref))
+    assert "工作" not in summary and "暂定" in summary
     async with session_scope() as db:
         (await db.get(DayPlanRow, ids["plan"])).revision += 1
-    assert await _fields(env, "a") == []
+    assert await _fields(env, "a", only=ref) == []
     async with session_scope() as db:
         (await db.get(ScheduleSegmentRow, ids["work"])).source_event_ids = ["message:unrelated"]
     assert (await _set(env, "a", ref, rev + 1, "detail", 1)).status_code == 409
