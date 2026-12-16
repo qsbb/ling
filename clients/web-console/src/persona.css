@@ -495,3 +495,40 @@
     font-size: 13.5px;
   }
 }
+
+.persona-looks { display: grid; gap: 18px; min-width: 0; width: 100%; }
+.persona-looks :is(.mem-content, .panel, .mem-field, .look-text) { min-width: 0; }
+.look-portrait, .look-today { padding: 20px; }
+.look-grid { display: grid; grid-template-columns: minmax(148px, 26%) minmax(0, 1fr); gap: 24px; }
+.look-image {
+  border-radius: 14px; display: flex; flex-direction: column; align-items: center; justify-content: center;
+  cursor: pointer; background: var(--paper); border: 1px dashed var(--line-strong); width: 100%;
+  aspect-ratio: 1; overflow: hidden; padding: 0; color: var(--ink-soft); gap: 6px;
+}
+.look-image span { color: var(--accent); font-size: 26px; }
+.look-image img { width: 100%; height: 100%; object-fit: contain; }
+.look-text { display: grid; gap: 10px; }
+.look-text textarea { resize: vertical; min-height: 104px; }
+.look-choice, .look-image-actions, .look-today, .creative-look label {
+  display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
+}
+.look-choice select { max-width: 100%; }
+.look-image-actions { margin-top: 8px; }
+.look-today h2, .look-today p { margin: 0; }
+.look-today div:nth-child(2) { flex: 1; min-width: 160px; overflow-wrap: anywhere; }
+.creative-look { display: flex; flex-wrap: wrap; gap: 12px; padding: 12px; border: 1px solid var(--line); border-radius: 10px; min-width: 0; }
+.creative-look a { color: var(--accent); margin-left: auto; }
+.creative-look small { width: 100%; }
+.look-text small, .look-today small, .creative-look small { color: var(--ink-soft); }
+@media (max-width: 640px) {
+  .look-grid { grid-template-columns: minmax(0, 1fr); gap: 14px; }
+  .look-image { max-height: 185px; aspect-ratio: 1.6; }
+}
+.persona-looks .look-today { flex-flow: row wrap; text-align: left; gap: 18px; }
+.look-today h2 { font-size: 16px; }
+.look-choice select {
+  background-color: var(--paper-raised); border: 1px solid var(--line-strong); color: var(--ink);
+  padding: 8px 14px; border-radius: 10px; font: inherit;
+}
+.look-text { align-content: start; }
+.look-text label { gap: 8px; }

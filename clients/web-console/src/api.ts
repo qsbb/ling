@@ -131,6 +131,8 @@ import type {
   CreativeDraftRecord,
   CreativeImageTarget,
   WardrobeListResponse,
+  PersonaAppearance,
+  ImageSelection,
   WardrobeItem,
   WardrobeItemInput,
   TurnTelemetryResponse,
@@ -2777,7 +2779,7 @@ export const api = {
    */
   generateCreativeDraft(
     draftId: string,
-    body: { targets: CreativeImageTarget[] },
+    body: { targets: CreativeImageTarget[]; appearance?: ImageSelection },
   ): Promise<{ draft: CreativeDraftRecord }> {
     return request<{ draft: CreativeDraftRecord }>(
       `/v1/world/creative/${encodeURIComponent(draftId)}/generate`,
@@ -2785,9 +2787,21 @@ export const api = {
     );
   },
 
+  getAppearance(id: string, signal?: AbortSignal): Promise<PersonaAppearance> {
+    return request('/v1/personas/' + encodeURIComponent(id) + '/appearance', { signal, cache: 'no-store' });
+  },
+
+  saveAppearance(id: string, body: Omit<PersonaAppearance, 'reference_image'> & { reference_image?: string | null }): Promise<PersonaAppearance> {
+    return request('/v1/personas/' + encodeURIComponent(id) + '/appearance', jsonInit('PUT', body));
+  },
+
+  changeToday(id: string, date: string, outfit_id: string | null): Promise<{ today: WardrobeListResponse['today'] }> {
+    return request('/v1/personas/' + encodeURIComponent(id) + '/today-outfit', jsonInit('PUT', { date, outfit_id }));
+  },
+
   /** `GET /v1/world/wardrobe`：衣橱清单。 */
-  listWardrobe(signal?: AbortSignal): Promise<WardrobeListResponse> {
-    return request<WardrobeListResponse>('/v1/world/wardrobe', {
+  listWardrobe(signal?: AbortSignal, persona?: string): Promise<WardrobeListResponse> {
+    return request<WardrobeListResponse>('/v1/world/wardrobe' + (persona ? '?persona_id=' + encodeURIComponent(persona) : ''), {
       cache: 'no-store',
       ...(signal ? { signal } : {}),
     });
@@ -2797,17 +2811,18 @@ export const api = {
   saveWardrobeItem(
     outfitId: string,
     body: WardrobeItemInput,
+    persona?: string,
   ): Promise<{ item: WardrobeItem }> {
     return request<{ item: WardrobeItem }>(
-      `/v1/world/wardrobe/${encodeURIComponent(outfitId)}`,
+      `/v1/world/wardrobe/${encodeURIComponent(outfitId)}` + (persona ? '?persona_id=' + encodeURIComponent(persona) : ''),
       jsonInit('PUT', body),
     );
   },
 
   /** `DELETE /v1/world/wardrobe/{outfit_id}`：删除一套穿搭（不存在返回 404）。 */
-  deleteWardrobeItem(outfitId: string): Promise<{ deleted: boolean }> {
+  deleteWardrobeItem(outfitId: string, persona?: string): Promise<{ deleted: boolean }> {
     return request<{ deleted: boolean }>(
-      `/v1/world/wardrobe/${encodeURIComponent(outfitId)}`,
+      `/v1/world/wardrobe/${encodeURIComponent(outfitId)}` + (persona ? '?persona_id=' + encodeURIComponent(persona) : ''),
       { method: 'DELETE' },
     );
   },

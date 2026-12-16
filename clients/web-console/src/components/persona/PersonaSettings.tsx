@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { navigate } from '../../route';
 import { api, personaId } from '../../api';
 import { explainError, type ExplainedError } from '../../errors';
 import { invalidatePersonaName } from '../../personaName';
@@ -12,7 +13,7 @@ import { activePersonaId, personaErrorMessage, personaTitle } from './helpers';
 
 type PersonaView = { kind: 'list' } | { kind: 'detail'; personaId: string };
 
-export function PersonaSettings() {
+export function PersonaSettings({ owner = false }: { owner?: boolean } = {}) {
   const [personas, setPersonas] = useState<PersonaSummary[]>([]);
   const [total, setTotal] = useState<number | null>(null);
   const [turnActiveId, setTurnActiveId] = useState<string | null>(null);
@@ -268,6 +269,8 @@ export function PersonaSettings() {
           onClick={() => setProfileEditor({ id: null, label: '', revision: null })}>
           <AttachIcon /> 新建或导入档案
         </button>
+        {owner && <button className="button button--small" type="button"
+          onClick={() => navigate('/persona?tab=appearance')}>外观与衣柜</button>}
         <RoleInheritancePanel
           bases={personas.flatMap((p) => {
             const id = personaId(p);

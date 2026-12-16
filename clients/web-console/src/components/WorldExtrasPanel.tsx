@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
+import { useLocationHref } from '../route';
 import { api, ApiError, request } from '../api';
 import { explainError, type ExplainedError } from '../errors';
 import {
@@ -8,22 +9,13 @@ import {
   generateActionLabel,
   generationStateOf,
 } from '../creativeGeneration';
-import {
-  EMPTY_OUTFIT_DRAFT,
-  OUTFIT_FORMALITY_OPTIONS,
-  OUTFIT_WEATHER_OPTIONS,
-  draftFromItem,
-  nextOutfitId,
-  outfitPayload,
-  toggleWeather,
-  type OutfitDraft,
-} from '../wardrobe';
 import type {
   CreativeDraftRecord,
   CreativeImageTarget,
   DiaryEntryRecord,
   ProviderView,
-  WardrobeItem,
+  WardrobeListResponse,
+  ImageSelection,
   WorldRealityResponse,
 } from '../types';
 import { LivingSoulOpsPanel } from './LivingSoulOpsPanel';
@@ -41,13 +33,15 @@ export function imageModelOptions(providers: readonly ProviderView[]): ImageMode
   for (const provider of providers) {
     if (provider.kind !== 'openai_compatible' || !provider.enabled) continue;
     if (!provider.base_url) continue;
+    let host: string;
+    try { host = new URL(provider.base_url).host; } catch { continue; }
     for (const model of provider.models ?? []) {
       if (!model.enabled) continue;
       options.push({
         key: `${provider.provider_id}\u0000${model.model_id}`,
         provider_id: provider.provider_id,
         model_id: model.model_id,
-        label: `${provider.provider_id} · ${model.model_id}`,
+        label: `${provider.provider_id} · ${model.model_id} · ${host}`,
       });
     }
   }
@@ -154,141 +148,8 @@ function WorldDiarySection({
   );
 }
 
-function WorldWardrobeSection({
-  wardrobe,
-  outfitDraft,
-  busy,
-  onDraftChange,
-  onSave,
-  onDelete,
-}: {
-  wardrobe: readonly WardrobeItem[];
-  outfitDraft: OutfitDraft;
-  busy: boolean;
-  onDraftChange: React.Dispatch<React.SetStateAction<OutfitDraft>>;
-  onSave: (event: React.FormEvent) => void;
-  onDelete: (item: WardrobeItem) => void;
-}) {
-  return (
-    <section className="panel mem-section">
-      <h2>衣橱</h2>
-      <p className="panel__note">
-        日程生图时会把当日穿搭的英文标签并进画面提示词；没有匹配的穿搭就只按日记提示词画。
-      </p>
-      <form className="mem-core-form" onSubmit={onSave} data-testid="wardrobe-form">
-        <div className="mem-core-form__grid">
-          <label className="mem-field">
-            <span>名称</span>
-            <input
-              value={outfitDraft.name}
-              maxLength={80}
-              onChange={(e) => onDraftChange((prev) => ({ ...prev, name: e.target.value }))}
-            />
-          </label>
-          <label className="mem-field">
-            <span>中文描述</span>
-            <input
-              value={outfitDraft.description_zh}
-              maxLength={500}
-              onChange={(e) => onDraftChange((prev) => ({ ...prev, description_zh: e.target.value }))}
-            />
-          </label>
-          <label className="mem-field">
-            <span>英文生图标签</span>
-            <input
-              value={outfitDraft.prompt_tags_en}
-              maxLength={500}
-              placeholder="linen coat, cream sneakers"
-              onChange={(e) => onDraftChange((prev) => ({ ...prev, prompt_tags_en: e.target.value }))}
-            />
-          </label>
-          <label className="mem-field">
-            <span>场合</span>
-            <select
-              value={outfitDraft.formality}
-              onChange={(e) =>
-                onDraftChange((prev) => ({
-                  ...prev,
-                  formality: e.target.value as OutfitDraft['formality'],
-                }))
-              }
-            >
-              {OUTFIT_FORMALITY_OPTIONS.map((option) => (
-                <option key={option.value} value={option.value}>{option.label}</option>
-              ))}
-            </select>
-          </label>
-        </div>
-        <div role="group" aria-label="适合天气" className="wardrobe-weather">
-          {OUTFIT_WEATHER_OPTIONS.map((option) => (
-            <label key={option.value} className="wardrobe-weather__item">
-              <input
-                type="checkbox"
-                checked={outfitDraft.weather_suitability.includes(option.value)}
-                onChange={() =>
-                  onDraftChange((prev) => ({
-                    ...prev,
-                    weather_suitability: toggleWeather(prev.weather_suitability, option.value),
-                  }))
-                }
-              />
-              {option.label}
-            </label>
-          ))}
-        </div>
-        <div className="mem-form-actions">
-          <button type="submit" className="btn btn--primary mem-action" disabled={busy}>
-            {outfitDraft.outfit_id ? '保存修改' : '新增穿搭'}
-          </button>
-          {outfitDraft.outfit_id ? (
-            <button
-              type="button"
-              className="btn mem-action"
-              onClick={() => onDraftChange(EMPTY_OUTFIT_DRAFT)}
-            >
-              取消编辑
-            </button>
-          ) : null}
-        </div>
-      </form>
-      {wardrobe.length === 0 ? (
-        <p className="panel__note">衣橱还是空的。加一套之后，她按天气和场合挑衣服。</p>
-      ) : (
-        <ul className="mem-core-list world-section__list">
-          {wardrobe.map((item) => (
-            <li key={item.outfit_id} className="mem-core-item">
-              <div className="mem-core-item__head">
-                <span className="mem-core-item__label">{item.name}</span>
-                <span className="mem-core-item__meta">
-                  {OUTFIT_FORMALITY_OPTIONS.find((o) => o.value === item.formality)?.label ?? item.formality}
-                  {' · '}
-                  {item.weather_suitability
-                    .map((w) => OUTFIT_WEATHER_OPTIONS.find((o) => o.value === w)?.label ?? w)
-                    .join('/')}
-                </span>
-              </div>
-              <p className="mem-core-item__text">{item.description_zh}</p>
-              <div className="mem-core-item__actions">
-                <button
-                  type="button"
-                  className="btn mem-action"
-                  onClick={() => onDraftChange(draftFromItem(item))}
-                >
-                  编辑
-                </button>
-                <button type="button" className="btn mem-action" onClick={() => onDelete(item)}>
-                  删除
-                </button>
-              </div>
-            </li>
-          ))}
-        </ul>
-      )}
-    </section>
-  );
-}
-
 function WorldCreativeSection({
+  looks, selections, onAppearanceChange,
   drafts,
   shareChannel,
   modelOptions,
@@ -301,6 +162,9 @@ function WorldCreativeSection({
   onGenerate,
   onShare,
 }: {
+  looks: WardrobeListResponse | null;
+  selections: Record<string, ImageSelection>;
+  onAppearanceChange: (id: string, next: ImageSelection) => void;
   drafts: readonly CreativeDraftRecord[];
   shareChannel: string;
   modelOptions: readonly ImageModelOption[];
@@ -316,6 +180,12 @@ function WorldCreativeSection({
   onGenerate: (draft: CreativeDraftRecord) => void;
   onShare: (draft: CreativeDraftRecord) => void;
 }) {
+  const selected = new URLSearchParams(useLocationHref().split('?')[1]).get('draft');
+  const targetRow = React.useRef<HTMLLIElement>(null);
+  const found = drafts.some(d => d.draft_id === selected);
+  useEffect(() => {
+    if (found) targetRow.current?.focus();
+  }, [selected, found]);
   return (
     <section className="panel mem-section">
       <div className="world-creative__head">
@@ -338,11 +208,12 @@ function WorldCreativeSection({
       <p className="panel__note">只预览分享方式，不会向任何会话发送。</p>
       {drafts.length === 0 ? (
         <p className="panel__note world-section__note">
-          暂无创作草稿；日程推理自然触发模拟拍照或随手画时将出现在这里。
+          暂无创作草稿。
         </p>
       ) : (
         <ul className="mem-core-list world-section__list">
           {drafts.map((draft) => {
+            const selection = selections[draft.draft_id] ?? { signature: looks?.signature ?? '' };
             const target = targets[draft.draft_id] ?? { primary: '', backup: '' };
             const state = generationStateOf(draft);
             const canStart = canStartGeneration(draft);
@@ -350,7 +221,8 @@ function WorldCreativeSection({
             const resolved = selectedTargets(draft.draft_id);
             const problem = describeTargetProblem(resolved.primary, resolved.backup);
             return (
-              <li key={draft.draft_id} className="mem-core-item" data-testid={`creative-${draft.draft_id}`}>
+              <li key={draft.draft_id} className="mem-core-item"
+                  tabIndex={-1} ref={draft.draft_id === selected ? targetRow : null} data-testid={`creative-${draft.draft_id}`}>
                 <div className="mem-core-item__head">
                   <span className="mem-core-item__label">
                     {draft.kind === 'photo_share' ? '模拟拍照' : '随手创作'}
@@ -358,6 +230,7 @@ function WorldCreativeSection({
                   <span className="mem-core-item__meta">草稿</span>
                 </div>
                 <p className="mem-core-item__text">{draft.caption}</p>
+                {draft.origin && <p className="panel__note">来自计划「{draft.origin.title}」</p>}
                 {draft.image_prompt ? (
                   <p className="panel__note">画面提示词：{draft.image_prompt}</p>
                 ) : null}
@@ -395,6 +268,27 @@ function WorldCreativeSection({
                     </select>
                   </label>
                 </div>
+                {canStart && looks?.signature && (
+                  <fieldset className="creative-look" disabled={busy}>
+                    <legend>角色出镜 · {looks.name || '当前人设'}</legend>
+                    {([
+                      ['use_prompt', '角色提示词', looks.has_prompt],
+                      ['use_reference', '参考图', looks.has_reference],
+                      ['use_outfit', '今日穿搭 · ' + looks.today?.name, !!looks.today],
+                    ] as const).map(([field, label, enabled]) => enabled && (
+                      <label key={field}>
+                        <input type="checkbox" checked={!!selection[field]}
+                          onChange={e => onAppearanceChange(draft.draft_id, { ...selection, [field]: e.target.checked })} />
+                        {label}
+                      </label>
+                    ))}
+                    <a href="/persona?tab=appearance">管理外观与衣柜</a>
+                    <small>{selection.use_reference || selection.use_prompt || selection.use_outfit
+                      ? '生成时会把勾选的资料发送给所选模型，包括启用的备用模型。' +
+                        (selection.use_reference ? ' 使用参考图需要模型支持图片编辑。' : '')
+                      : '只用画面提示词。'}</small>
+                  </fieldset>
+                )}
                 {problem ? (
                   <p className="panel__note" role="status">{problem}</p>
                 ) : null}
@@ -511,10 +405,9 @@ export function WorldExtrasPanel({ practiceOwner = false }: { practiceOwner?: bo
   const [busyDraft, setBusyDraft] = useState<string | null>(null);
   const [modelOptions, setModelOptions] = useState<ImageModelOption[]>([]);
 
-  const [wardrobe, setWardrobe] = useState<WardrobeItem[]>([]);
-  const [outfitDraft, setOutfitDraft] = useState<OutfitDraft>(EMPTY_OUTFIT_DRAFT);
-  const [wardrobeBusy, setWardrobeBusy] = useState(false);
-
+  const [configRevision, setConfigRevision] = useState<number>();
+  const [looks, setLooks] = useState<WardrobeListResponse | null>(null);
+  const [selections, setSelections] = useState<Record<string, ImageSelection>>({});
   const load = useCallback(async (signal?: AbortSignal) => {
     setError(null);
     try {
@@ -522,7 +415,7 @@ export function WorldExtrasPanel({ practiceOwner = false }: { practiceOwner?: bo
         api.worldReality(signal),
         api.listDiary(signal),
         api.listCreativeDrafts(signal),
-        api.listWardrobe(signal),
+        practiceOwner ? api.listWardrobe(signal).catch(() => null) : null,
         api.settingsConfig().catch(() => null),
       ]);
       if (!signal?.aborted) {
@@ -532,22 +425,30 @@ export function WorldExtrasPanel({ practiceOwner = false }: { practiceOwner?: bo
         setLon(r.config.longitude != null ? String(r.config.longitude) : '');
         setDiaries(d.entries);
         setDrafts(c.drafts);
-        setWardrobe(w.items);
+        setLooks(w);
+        setConfigRevision(settings?.revision);
         setModelOptions(settings ? imageModelOptions(settings.providers) : []);
       }
     } catch (err) {
       if (!signal?.aborted) setError(explainError(err));
     }
-  }, []);
+  }, [practiceOwner]);
 
   const refreshDrafts = useCallback(async () => {
-    const [creative, clothes] = await Promise.all([
+    const [creative, clothes, settings] = await Promise.all([
       api.listCreativeDrafts(),
-      api.listWardrobe(),
+      practiceOwner ? api.listWardrobe().catch(() => null) : null,
+      api.settingsConfig().catch(() => null),
     ]);
     setDrafts(creative.drafts);
-    setWardrobe(clothes.items);
-  }, []);
+    if (settings?.revision !== configRevision) {
+      setTargets({});
+      setConfigRevision(settings?.revision);
+      setModelOptions(settings ? imageModelOptions(settings.providers) : []);
+    }
+    setLooks(clothes);
+    setSelections({});
+  }, [practiceOwner, configRevision]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -633,13 +534,13 @@ export function WorldExtrasPanel({ practiceOwner = false }: { practiceOwner?: bo
     try {
       const res = await api.generateCreativeDraft(draft.draft_id, {
         targets: backup ? [primary, backup] : [primary],
+        ...(practiceOwner ? { appearance: {
+          ...(selections[draft.draft_id] ?? { signature: '' }), config_revision: configRevision,
+        } } : {}),
       });
-      setDrafts((prev) => prev.map((d) => (d.draft_id === draft.draft_id ? res.draft : d)));
-      setNotice(
-        res.draft.generation_state === 'ready'
-          ? '插画已生成。'
-          : '生成已提交，结果未就绪；刷新可看到最新状态。',
-      );
+      setDrafts((prev) => prev.map((d) => (d.draft_id === draft.draft_id ? { ...d, ...res.draft } : d)));
+      // The draft card owns running, rejected and uncertain states.
+      setNotice(res.draft.generation_state === 'ready' ? '插画已生成。' : null);
     } catch (err) {
       setError(explainError(err));
       try {
@@ -656,50 +557,6 @@ export function WorldExtrasPanel({ practiceOwner = false }: { practiceOwner?: bo
     setError(null);
     try {
       await refreshDrafts();
-    } catch (err) {
-      setError(explainError(err));
-    }
-  }
-
-  async function handleSaveOutfit(event: React.FormEvent): Promise<void> {
-    event.preventDefault();
-    const payload = outfitPayload(outfitDraft);
-    if ('error' in payload) {
-      setError(explainError(new Error(payload.error)));
-      return;
-    }
-    setError(null);
-    setNotice(null);
-    setWardrobeBusy(true);
-    const outfitId =
-      outfitDraft.outfit_id ||
-      nextOutfitId(
-        wardrobe.map((item) => item.outfit_id),
-        Date.now(),
-      );
-    try {
-      const res = await api.saveWardrobeItem(outfitId, payload.body);
-      setWardrobe((prev) => {
-        const exists = prev.some((item) => item.outfit_id === res.item.outfit_id);
-        return exists
-          ? prev.map((item) => (item.outfit_id === res.item.outfit_id ? res.item : item))
-          : [res.item, ...prev];
-      });
-      setNotice(`已保存「${res.item.name}」。`);
-      setOutfitDraft(EMPTY_OUTFIT_DRAFT);
-    } catch (err) {
-      setError(explainError(err));
-    } finally {
-      setWardrobeBusy(false);
-    }
-  }
-
-  async function handleDeleteOutfit(item: WardrobeItem): Promise<void> {
-    setError(null);
-    try {
-      await api.deleteWardrobeItem(item.outfit_id);
-      setWardrobe((prev) => prev.filter((entry) => entry.outfit_id !== item.outfit_id));
-      setNotice(`已删除「${item.name}」。`);
     } catch (err) {
       setError(explainError(err));
     }
@@ -735,16 +592,10 @@ export function WorldExtrasPanel({ practiceOwner = false }: { practiceOwner?: bo
         onSubmit={(e) => void handleAddDiary(e)}
       />
 
-      <WorldWardrobeSection
-        wardrobe={wardrobe}
-        outfitDraft={outfitDraft}
-        busy={wardrobeBusy}
-        onDraftChange={setOutfitDraft}
-        onSave={(e) => void handleSaveOutfit(e)}
-        onDelete={(item) => void handleDeleteOutfit(item)}
-      />
-
       <WorldCreativeSection
+        looks={looks}
+        selections={selections}
+        onAppearanceChange={(id, next) => setSelections(prev => ({ ...prev, [id]: next }))}
         drafts={drafts}
         shareChannel={shareChannel}
         modelOptions={modelOptions}

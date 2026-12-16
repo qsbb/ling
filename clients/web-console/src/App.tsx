@@ -150,7 +150,7 @@ export function mainPage(props: MainPageProps): ReactElement {
       return user.role === 'owner' || user.role === 'admin' ? <ExternalPluginsPage onBack={goSettings} showToolStatus={user.role === 'admin'} />
         : <ForbiddenPage title="外部插件" detail="外部插件由管理员或所有者管理。" onGo={onGo} />;
     case 'persona':
-      return <PersonaPage onBack={goChat} />;
+      return <PersonaPage owner={user.role === 'owner'} onBack={goChat} />;
     case 'legacyRedirect':
       return mainPage({ ...props, route: legacyRedirectTarget(route.to) });
     case 'notFound':

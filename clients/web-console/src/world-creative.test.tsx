@@ -20,6 +20,7 @@
  */
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { Wardrobe } from './components/persona/Wardrobe';
 import { WorldExtrasPanel, imageModelOptions } from './components/WorldExtrasPanel';
 import type { CreativeDraftRecord, ProviderView, WardrobeItem } from './types';
 
@@ -111,6 +112,7 @@ const SETTINGS = {
 interface RouteTable {
   drafts?: () => CreativeDraftRecord[];
   wardrobe?: () => WardrobeItem[];
+  portrait?: boolean;
   onGenerate?: (body: unknown) => Response;
   onWardrobePut?: (outfitId: string, body: WardrobeItem) => WardrobeItem;
 }
@@ -139,7 +141,11 @@ function installFetch(routes: RouteTable): Call[] {
     if (url === '/v1/world/reality') return jsonResponse(REALITY);
     if (url === '/v1/world/diary') return jsonResponse({ entries: [] });
     if (url === '/v1/world/wardrobe' && method === 'GET') {
-      return jsonResponse({ items: routes.wardrobe ? routes.wardrobe() : [] });
+      return jsonResponse({
+        items: routes.wardrobe ? routes.wardrobe() : [],
+        ...(routes.portrait ? { signature: 'current', name: '青', has_prompt: true, has_reference: true,
+          today: { name: '外套' } } : {}),
+      });
     }
     if (url === '/v1/world/creative' && method === 'GET') {
       return jsonResponse({ drafts: routes.drafts ? routes.drafts() : [DRAFT] });
@@ -385,7 +391,7 @@ describe('衣橱', () => {
 
   it('新增：PUT 到新生成的标识，天气多选与场合单选取值正确', async () => {
     const calls = installFetch({ wardrobe: () => [] });
-    render(<WorldExtrasPanel />);
+    render(<Wardrobe />);
     await screen.findByTestId('wardrobe-form');
 
     fillForm('外套');
@@ -410,7 +416,7 @@ describe('衣橱', () => {
 
   it('必填缺失：不发请求并说明差哪一项', async () => {
     const calls = installFetch({ wardrobe: () => [] });
-    render(<WorldExtrasPanel />);
+    render(<Wardrobe />);
     await screen.findByTestId('wardrobe-form');
     fireEvent.change(screen.getByLabelText('名称'), { target: { value: '只有名字' } });
     fireEvent.click(screen.getByRole('button', { name: '新增穿搭' }));
@@ -423,7 +429,7 @@ describe('衣橱', () => {
 
   it('编辑已有条目：走同一个标识覆盖，不新建第二条', async () => {
     const calls = installFetch({ wardrobe: () => [EXISTING] });
-    render(<WorldExtrasPanel />);
+    render(<Wardrobe />);
     fireEvent.click(await screen.findByRole('button', { name: '编辑' }));
     expect((screen.getByLabelText('名称') as HTMLInputElement).value).toBe('亚麻外套');
     fireEvent.change(screen.getByLabelText('名称'), { target: { value: '亚麻外套（改）' } });
@@ -440,7 +446,7 @@ describe('衣橱', () => {
 
   it('删除：DELETE 到条目路径，列表里消失', async () => {
     const calls = installFetch({ wardrobe: () => [EXISTING] });
-    render(<WorldExtrasPanel />);
+    render(<Wardrobe />);
     fireEvent.click(await screen.findByRole('button', { name: '删除' }));
 
     await waitFor(() => {
@@ -461,7 +467,7 @@ describe('衣橱', () => {
         return served[0]!;
       },
     });
-    render(<WorldExtrasPanel />);
+    render(<Wardrobe />);
     fireEvent.click(await screen.findByRole('button', { name: '编辑' }));
     fireEvent.change(screen.getByLabelText('名称'), { target: { value: '改过的外套' } });
     fireEvent.click(screen.getByRole('button', { name: '保存修改' }));
@@ -469,7 +475,7 @@ describe('衣橱', () => {
       expect(screen.getByText('改过的外套')).toBeTruthy();
     });
 
-    fireEvent.click(screen.getByRole('button', { name: '刷新草稿状态' }));
+    fireEvent.click(screen.getByRole('button', { name: '刷新衣柜' }));
 
     await waitFor(() => {
       expect(calls.filter((call) => call.url === '/v1/world/wardrobe')).toHaveLength(2);
@@ -477,4 +483,30 @@ describe('衣橱', () => {
     expect(screen.getByText('改过的外套')).toBeTruthy();
     expect(screen.getAllByText('改过的外套')).toHaveLength(1);
   });
+});
+
+it('角色出镜只提交本次勾选的项并绑定当前外观', async () => {
+  const calls = installFetch({ portrait: true, onGenerate: () => jsonResponse({ draft: DRAFT }) });
+  render(<WorldExtrasPanel practiceOwner />);
+  await selectPrimary();
+  fireEvent.click(await screen.findByLabelText('参考图'));
+  fireEvent.click(screen.getByLabelText('今日穿搭 · 外套'));
+  expect(generateCalls(calls)).toHaveLength(0);
+  fireEvent.click(screen.getByTestId('creative-generate-d1'));
+  await waitFor(() => expect(generateCalls(calls)).toHaveLength(1));
+  expect(generateCalls(calls)[0]?.body).toEqual({
+    targets: [{ provider_id: 'studio', model_id: 'image-model' }],
+    appearance: { signature: 'current', config_revision: 3, use_reference: true, use_outfit: true },
+  });
+});
+
+it('生图已被明确拒绝时不会再报告等待上游返回', async () => {
+  installFetch({ onGenerate: () => jsonResponse({
+    draft: { ...DRAFT, generation_state: 'rejected', generation_error: 'http_400' },
+  }) });
+  render(<WorldExtrasPanel practiceOwner />);
+  await selectPrimary();
+  fireEvent.click(screen.getByTestId('creative-generate-d1'));
+  await screen.findByText(/生成被拒绝/);
+  expect(screen.queryByText(/结果未就绪/)).toBeNull();
 });

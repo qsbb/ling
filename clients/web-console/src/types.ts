@@ -3339,6 +3339,7 @@ export interface DiaryListResponse {
 export type CreativeGenerationState = 'none' | 'running' | 'ready' | 'rejected' | 'uncertain';
 
 export interface CreativeDraftRecord {
+  origin?: { activity_id: string; segment_id: string; title: string; start_at: string; revision: number };
   draft_id: string;
   kind: 'photo_share' | 'creative_sketch';
   caption: string;
@@ -3378,7 +3379,28 @@ export interface WardrobeItem {
   formality: OutfitFormality;
 }
 
+export interface PersonaAppearance {
+  revision: number;
+  character_prompt: string;
+  reference_image: string | null;
+}
+
+export interface ImageSelection {
+  signature: string;
+  config_revision?: number;
+  use_reference?: boolean;
+  use_prompt?: boolean;
+  use_outfit?: boolean;
+}
+
 export interface WardrobeListResponse {
+  date?: string;
+  persona_id?: string;
+  name?: string;
+  signature?: string;
+  has_prompt?: boolean;
+  has_reference?: boolean;
+  today?: Pick<WardrobeItem, 'outfit_id' | 'name' | 'description_zh' | 'prompt_tags_en'> | null;
   items: WardrobeItem[];
 }
 
