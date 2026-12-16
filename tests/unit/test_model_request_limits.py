@@ -162,9 +162,10 @@ async def test_each_candidate_packs_original_history_and_uses_its_own_cap(sent, 
         assert body["messages"] == [{"role": m.role, "content": m.content} for m in kept]
         assert attempts[i]["estimated_input_tokens"] + body["max_tokens"] <= window
         assert attempts[i]["dropped_history_messages"] == (2 if window == 128 else 0)
-    # Without upstream usage, only the successful attempt's sent messages count.
+    # Only the successful request counts. Without usage, cache hits remain unknown.
     quota.record.assert_awaited_once_with(
         "p", estimate_tokens_for(kept, "ok"), estimated=True, profile=ROLE,
+        prompt_tokens=0, cached_tokens=None,
     )
 
 
