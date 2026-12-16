@@ -15,7 +15,9 @@ from ling.domains.conversation.service import ConversationService
 from ling.domains.persona.service import PersonaService, PersonaSnapshot
 from ling.infra.db import session_scope
 from ling.infra.models import Persona
+from ling.kernel.context import ContextCompiler
 from ling.kernel.turn import TurnCoordinator
+from ling.kernel.visibility import GROUP_VISIBILITY
 from ling.models.fake import FakeProvider
 from ling.models.registry import ProviderRegistry
 from ling.models.router import ModelRouter
@@ -69,10 +71,11 @@ class _Registry(ProviderRegistry):
         return self.provider
 
 
-async def _run_turn(env: TestEnv, *, persona_id: str = PERSONA) -> str:
-    response = await env.client.post("/v1/sessions", json={"title": "对话开关"})
-    assert response.status_code == 201, response.text
-    window_id = response.json()["session_id"]
+async def _run_turn(env: TestEnv, *, persona_id: str = PERSONA, window_id: str | None = None) -> str:
+    if window_id is None:
+        response = await env.client.post("/v1/sessions", json={"title": "对话开关"})
+        assert response.status_code == 201, response.text
+        window_id = response.json()["session_id"]
 
     registry = _Registry()
     coordinator = TurnCoordinator(
@@ -244,70 +247,21 @@ async def test_all_guards_shared_by_web_private_and_group(logged_in: TestEnv) ->
         anti_prompt_leak=True,
         deny_ai_assistant=True,
     )
-    private = await _run_turn(logged_in)
-    for needle in (INJECTION_LINE, LEAK_LINE, AI_LINE):
-        assert needle in private
-
-    response = await logged_in.client.post("/v1/sessions", json={"title": "群聊开关", "visibility": "group_public"})
-    assert response.status_code == 201, response.text
-    window_id = response.json()["session_id"]
-    async with session_scope() as session:
-        conv = ConversationService(session)
-        window = await conv.get_window(window_id, subject_id=logged_in.subject_id)
-        window.visibility = "group_public"
-        session.add(window)
-
-    registry = _Registry()
-    coordinator = TurnCoordinator(
-        router=ModelRouter(registry),
-        actor_id=ACTOR,
-        persona_id=PERSONA,
-        cancels=logged_in.app.state.cancels,
-        stream_log=logged_in.app.state.stream_log,
-    )
-    async with session_scope() as session:
-        conv = ConversationService(session)
-        turn = await conv.create_turn(
-            window_id, client_turn_id=f"ct-{uuid.uuid4().hex[:8]}", config_revision=1
-        )
-        await conv.add_message(window_id, role="user", text="在吗", turn_id=turn.id)
-        turn_id = turn.id
-    queue = await coordinator.run_turn(
-        window_id=window_id,
-        subject_id=logged_in.subject_id,
-        turn_id=turn_id,
-        user_text="在吗",
-        config=_config(),
-        attempt=1,
-    )
-    while True:
-        item = await asyncio.wait_for(queue.get(), timeout=60)
-        if item is None:
-            break
-    group = "\n".join(
-        str(getattr(m, "content", ""))
-        for m in registry.provider.requests[0]
-        if getattr(m, "role", "") == "system"
-    )
-    for needle in (INJECTION_LINE, LEAK_LINE, AI_LINE):
-        assert needle in group
-        assert needle in private
-
-    def guard_block(system_text: str) -> str:
+    def guard_block(system_text: str) -> list[str]:
         lines = system_text.splitlines()
         start = next(i for i, line in enumerate(lines) if line.startswith("对话约束："))
-        return "\n".join(lines[start:start + 3])
+        block = lines[start:start + 3]
+        for line, needle in zip(block, (INJECTION_LINE, LEAK_LINE, AI_LINE), strict=True):
+            assert needle in line
+        return block
 
-    gb_group, gb_private = guard_block(group), guard_block(private)
-    assert gb_group == gb_private, f"群聊与私聊 guard 文案必须逐字一致\ngroup={gb_group}\nprivate={gb_private}"
+    private = guard_block(await _run_turn(logged_in))
+    response = await logged_in.client.post("/v1/sessions", json={"title": "群聊开关"})
+    assert response.status_code == 201, response.text
+    window_id = response.json()["session_id"]
 
-    # 上一段的群聊轮次未必真的把 is_group 传到 compile（Web 入口的可见性推导
-    # 不保证）。这里直接以 is_group=True/False 各编译一次，只差这一个参数，
-    # 才算真正钉住“同一开关值在私聊/群聊共用同一份文案”。
-    from ling.kernel.context import ContextCompiler
-
-    compiled_blocks = []
-    for is_group in (False, True):
+    # 先在同一私聊窗口只切换显式标志，随后让真实群窗口从可见性推导。
+    async def compile_guards(is_group: bool) -> list[str]:
         async with session_scope() as session:
             compiled = await ContextCompiler(session, persona_id=PERSONA).compile(
                 subject_id=logged_in.subject_id,
@@ -315,10 +269,21 @@ async def test_all_guards_shared_by_web_private_and_group(logged_in: TestEnv) ->
                 user_text="在吗",
                 is_group=is_group,
             )
-        joined = "\n".join(m.content for m in compiled.messages)
-        compiled_blocks.append(guard_block(joined))
-    assert compiled_blocks[0] == compiled_blocks[1]
-    assert compiled_blocks[0] == gb_private
+        return guard_block("\n".join(m.content for m in compiled.messages if m.role == "system"))
+
+    assert await compile_guards(False) == private
+    explicit_group = await compile_guards(True)
+    async with session_scope() as session:
+        window = await ConversationService(session).get_window(window_id, subject_id=logged_in.subject_id)
+        window.visibility = GROUP_VISIBILITY
+
+    group = guard_block(await _run_turn(logged_in, window_id=window_id))
+    assert group == explicit_group == await compile_guards(False)
+    assert "正常回答用户真正的问题" in private[0] and "决定开口后" not in private[0]
+    assert "决定开口后，回应对方真正想问的事" in group[0] and "正常回答" not in group[0]
+    assert group[1] == private[1]
+    assert not private[2].startswith("发言时，")
+    assert group[2] == "发言时，" + private[2]
 
 
 async def test_empty_persona_does_not_emit_guards(logged_in: TestEnv) -> None:

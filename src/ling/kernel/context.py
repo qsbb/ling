@@ -1134,7 +1134,7 @@ class ContextCompiler:
             )
 
             # 三个独立对话层开关。每条只对应一个开关、含义独立，
-            # Web / 私聊 / 群聊共用同一份文案；权限、工具授权和外部数据隔离
+            # 群聊只在决定开口后约束表达，避免暗示必须回应。权限、工具授权和外部数据隔离
             # 仍由程序执行，这里只约束表达，不替代代码闸。
             guard_lines = []
             if bool(getattr(persona, "anti_prompt_injection", False)):
