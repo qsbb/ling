@@ -21,9 +21,18 @@ def menu(*, required=False, note=True):
     return offered
 
 
-@pytest.mark.parametrize("action,expected", [("旁听", "listen"), ("等待", "wait"), ("离开", "leave")])
+@pytest.mark.parametrize("action,expected", [
+    ("旁听", "listen"), ("沉默", "listen"), ("等待", "wait"), ("离开", "leave"),
+])
 def test_group_actions_and_notes_remain_out_of_text(action, expected):
     offered = menu()
+    example = f"<<动作 {offered.code} {action}>>"
+    assert example in offered.prompt and "沉默单独一行" not in offered.prompt
+    assert offered.parse(example).participation == expected
+    assert offered.parse(example + "\n加一句").rejected
+    required = menu(required=True)
+    assert action not in required.prompt
+    assert required.parse(f"<<动作 {required.code} {action}>>").rejected
     raw = f"<<动作 {offered.code} {action} | 打算 话题 等他们说完再问>>"
     for pos in range(len(raw) + 1):
         candidate = Candidate(offered)
@@ -32,6 +41,20 @@ def test_group_actions_and_notes_remain_out_of_text(action, expected):
         assert not result.rejected and result.first("沉默") and result.participation == expected
         assert result.intention == {"operation": "replace", "scope": "topic", "note": "等他们说完再问"}
         assert not result.body
+
+
+def test_group_silence_requires_the_current_menu_and_a_complete_control_line():
+    offered = menu(note=False)
+    old = f"<<动作 {offered.code} 沉默>>"
+    assert old in offered.prompt
+    offered.issue([])
+    assert old not in offered.prompt and offered.parse(old).rejected
+    for text in ("沉默", "那本书叫《沉默》。"):
+        candidate = Candidate(offered)
+        for char in text:
+            assert not candidate.feed(char)
+        result = candidate.finish()
+        assert result.body == text and not result.actions and not result.rejected
 
 
 def test_malformed_optional_note_keeps_answer_but_mixed_action_rejected():

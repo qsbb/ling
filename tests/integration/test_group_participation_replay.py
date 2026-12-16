@@ -221,6 +221,22 @@ async def test_native_scenario_follows_persona_edits_and_empty_persona(room):
     assert not room.peer.attempts
 
 
+async def test_native_group_offers_the_live_silence_tag_and_preserves_plain_speech(room):
+    await set_scenarios(room)
+    await room.configure(debug=True)
+    update = await room.env.client.put("/v1/persona", json={"anti_prompt_injection": True, "deny_ai_assistant": True})
+    assert update.status_code == 200
+    _, prompt = await room.choose(71401, "想听听你的意见。", "<<动作 {code} 沉默>>")
+    assert not room.peer.attempts
+    assert "决定开口后，回应对方真正想问的事" in prompt and "正常回答用户真正的问题" not in prompt
+    assert "发言时，用角色的身份和口吻接话" in prompt
+    tag = re.search(r"<<动作 ([A-HJ-NP-Z2-9]{4}) 沉默>>", prompt)
+    assert tag and f"<<动作 {tag[1]} 旁听>>" in prompt
+    _, later = await room.choose(71402, "那本小说叫什么？", "沉默")
+    assert tag[0] not in later
+    assert [body for _, body in room.peer.attempts] == ["沉默"]
+
+
 async def test_progress_uses_only_visible_originals_after_delivery(room):
     from ling.infra.models import Window
     from ling.kernel.group_participation import open_group

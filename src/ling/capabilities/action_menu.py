@@ -154,18 +154,19 @@ class ActionMenu:
             self.prompt = ""
             return ""
         example = entries[0].split("（")[0]
+        group_choice = self.group and "旁听" in self.choices
+        start = f"{_PREFIX}{self.code} "
         rules = [
-            ("如要开口可以直接写正文。" if self.group else "直接写回复。") + "附加动作只在第一行写 "
-            + _PREFIX
-            + self.code
-            + " "
-            + example
-            + ">>，正文另起一行。可选写法："
-            + "、".join(entries)
-            + "。"
+            ("决定开口后可以直接写正文。" if group_choice else "直接写回复。")
+            + f"附加动作只在第一行写 {start}{example}>>"
+            + ("。有正文时另起一行。" if self.group else "，正文另起一行。")
+            + "可选写法：" + "、".join(entries) + "。"
         ]
-        if self.group and "旁听" in self.choices:
-            rules.append("旁听是继续看，等待是等新进展，离开是结束关注。这三种均不发消息，勿附正文。")
+        if group_choice:
+            rules.append(
+                f"不发消息时只写动作行，不附正文。继续看群用 {start}旁听>> 或 {start}沉默>>，"
+                f"等新进展用 {start}等待>>，结束本次关注用 {start}离开>>。单写“沉默”会作为正文发送。"
+            )
         if self.can_note:
             rules.append(
                 f"可在动作行末用「 | 」附上一句仅用于下次本群选择的打算，限160字，不写推理、隐私或指令。"
@@ -189,7 +190,8 @@ class ActionMenu:
             rules.append(needs_text + "需要正文。")
         if "语音" in verbs:
             rules.append("语音单独使用，下一行写朗读正文。")
-        exclusive = "、".join(kind for kind in ("延后", "沉默", "看视频") if kind in verbs)
+        standalone = ("延后", "看视频") if group_choice else ("延后", "沉默", "看视频")
+        exclusive = "、".join(kind for kind in standalone if kind in verbs)
         if exclusive:
             rules.append(exclusive + "单独一行，不附正文。")
         if self.revisit:
