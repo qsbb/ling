@@ -178,7 +178,10 @@ def make_focused_chooser(
         window = await session.get(Window, window_id)
         view = None
         if window:
-            view = await open_group(session, window, persona_id=persona_id, allow_note=live)
+            view = await open_group(
+                session, window, persona_id=persona_id, allow_note=live,
+                visible_ids=(m.message_id for m in messages),
+            )
             instruction += "\n也可选 listen 继续旁听、leave 结束关注。\n" + view.prompt()
             if view.snapshot.available:
                 instruction += "\n" + NOTE_OPTIONS

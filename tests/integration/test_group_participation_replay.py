@@ -138,6 +138,11 @@ async def test_replay(room, debug, defer, mandatory):
         assert flags["persona"] and flags["option"] is not required
         assert bool(flags["force"]) is required
         assert flags["totals"] == [(str(confirmed), str(confirmed))]
+        if queued and confirmed:
+            # 前几条虽在首屏历史里，本批只认领了刚入队的一条。
+            assert "上次确认发言后，当前可见 1 条新群消息。" in prompt
+        if not confirmed:
+            assert "上次确认发言后" not in prompt
         if required:
             confirmed += 1
         assert [body for _, body in room.peer.attempts] == [TEXT] * confirmed
@@ -156,6 +161,7 @@ async def test_optional_address_uses_current_original_not_history_or_reply_requi
     room.answer = "我那台换过风扇。"
     assert (await room.offer(71201, "机器有点响。"))["delivered"]
     assert room.peer.attempts
+    assert "上次确认发言后" not in room.choices[-1]
     room.answer = "<<动作 {code} 旁听>>"
     for mid, (prefix, addressed, basis) in enumerate((
         ("[CQ:reply,id=9001]", True, "quote_self"),
@@ -172,6 +178,9 @@ async def test_optional_address_uses_current_original_not_history_or_reply_requi
         prompt = room.choices[-1]
         assert_participation_scenario(prompt, addressed=addressed)
         assert observe(prompt)["option"] and not observe(prompt)["force"]
+        assert f"上次确认发言后，当前可见 {mid - 71201} 条新群消息。" in prompt
+        # 引用她、引用群友和找不到原件的引用不能混在一起。
+        assert ("其中 1 条引用了可见的群友消息。" in prompt) == (mid >= 71205)
         async with session_scope() as db:
             snapshot = await db.scalar(select(PromptSnapshot).order_by(PromptSnapshot.created_at.desc()))
             context = snapshot.payload["context"]
@@ -210,3 +219,46 @@ async def test_native_scenario_follows_persona_edits_and_empty_persona(room):
             if narrative:
                 assert ctx["persona_revision"] == updated.json()["revision"]
     assert not room.peer.attempts
+
+
+async def test_progress_uses_only_visible_originals_after_delivery(room):
+    from ling.infra.models import Window
+    from ling.kernel.group_participation import open_group
+    from tests.integration.test_attention_polling import _group_window, _seed_unseen
+
+    here = await _group_window(room.env)
+    other = await _group_window(room.env)
+    ids = await _seed_unseen(here, ["较早", "讨论", "引用", "隐藏", "撤回", "没展示"])
+    (stranger,) = await _seed_unseen(other, ["外群"])
+    before, first, reply, hidden, retracted, absent = ids
+    async with session_scope() as db:
+        window = await db.get(Window, here)
+        now = utcnow()
+        row = Message(id="shared", window_id=here, role="actor", text="已发", sequence=7,
+                      created_at=now - timedelta(seconds=40), turn_id="group_reply")
+        db.add_all([
+            row,
+            Message(id="draft", window_id=here, role="actor", text="草稿", sequence=8, turn_id="draft"),
+            Message(id="other", window_id=other, role="actor", text="另一群", sequence=2, delivery_confirmed_at=now),
+        ])
+        (await db.get(Message, before)).created_at = now - timedelta(seconds=30)
+        (await db.get(Message, hidden)).memory_hidden_at = now
+        removed = await db.get(Message, retracted)
+        removed.retracted_at, removed.retracted_after_seen = now, True
+        (await db.get(Message, reply)).reply_to_message_id = first
+        (await db.get(Message, first)).reply_to_message_id = absent
+
+        async def progress(*visible):
+            await db.flush()
+            view = await open_group(db, window, allow_note=False, visible_ids=visible)
+            return view.facts
+
+        shown = (before, first, first, reply, hidden, retracted, stranger)
+        assert "上次确认发言后" not in await progress(*shown)
+        row.delivery_confirmed_at = now - timedelta(seconds=20)
+        facts = await progress(*shown)
+        assert "上次确认发言后，当前可见 2 条新群消息。其中 1 条引用了可见的群友消息。" in facts
+        assert "上次确认发言后" not in await progress(before, hidden, stranger)
+        assert "上次确认发言后" not in await progress()
+        only_reply = await progress(reply)
+        assert "当前可见 1 条新群消息。" in only_reply and "引用" not in only_reply

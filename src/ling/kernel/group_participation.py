@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from datetime import timedelta
 from functools import partial
 from typing import TYPE_CHECKING
 
+from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -19,8 +20,9 @@ from ling.domains.attention.service import (
     FOCUS_TTL_MINUTES,
 )
 from ling.infra.group_budget import participation_counts
-from ling.infra.models import AttentionCursorRow, Window, utcnow
+from ling.infra.models import AttentionCursorRow, Message, Window, utcnow
 from ling.kernel.onebot_group_pilot import current_worker_source
+from ling.kernel.visibility import is_group_visibility
 
 if TYPE_CHECKING:
     from ling.kernel.context import CompiledContext
@@ -92,12 +94,55 @@ def participation_scenario(compiled: CompiledContext, address: GroupAddress) -> 
     return text
 
 
+async def _visible_changes(
+    session: AsyncSession, window: Window, visible_ids: Iterable[str], page_quotes: Mapping[str, str] | None,
+) -> str:
+    """本轮能看到的变化。只比较确认时间，不读取聊天正文或从预留名额推断发言。"""
+    from ling.domains.conversation.service import visible_to_model
+    from ling.settings.connector_overrides import visible_group_sender
+
+    ids = set(visible_ids)
+    if not ids or not is_group_visibility(window.visibility):
+        return ""
+    now = utcnow()
+    visible = (
+        Message.window_id == window.id, Message.state == "completed",
+        Message.retracted_at.is_(None), Message.recalled_at.is_(None), visible_to_model(),
+    )
+    last = select(Message.delivery_confirmed_at).where(
+        *visible, Message.role == "actor", Message.text != "", Message.delivery_confirmed_at <= now,
+    ).order_by(Message.delivery_confirmed_at.desc()).limit(1).correlate(None).scalar_subquery()
+    rows = await session.execute(select(
+        Message.id, Message.reply_to_message_id, (Message.created_at > last).label("fresh"),
+    ).where(
+        *visible, Message.role == "user", Message.id.in_(ids), Message.created_at <= now,
+        await visible_group_sender(session, window.id),
+    ).order_by(Message.sequence))
+    earlier: set[str] = set()
+    total = quotes = 0
+    for mid, reply_to, fresh in rows:
+        if fresh:
+            total += 1
+            # 原生浏览只认本屏展示的关系。聚焦等入口使用库内已核实的本地引用。
+            target = page_quotes.get(mid) if page_quotes is not None else reply_to
+            if target in earlier:
+                quotes += 1
+        earlier.add(mid)
+    if not total:
+        return ""
+    text = f"上次确认发言后，当前可见 {total} 条新群消息。"
+    return text + (f"其中 {quotes} 条引用了可见的群友消息。" if quotes else "")
+
+
 async def open_group(
     session: AsyncSession, window: Window, *, persona_id: str | None = None, allow_note: bool = True,
+    visible_ids: Iterable[str] = (), page_quotes: Mapping[str, str] | None = None,
 ) -> GroupView:
     from ling.kernel.inbound_intake import group_style_note
 
     facts = [(await participation_counts(session, window.id)).describe()]
+    if changes := await _visible_changes(session, window, visible_ids, page_quotes):
+        facts.append(changes)
     if style := await group_style_note(session, window):
         facts.append(style)
     snapshot = IntentionSnapshot()

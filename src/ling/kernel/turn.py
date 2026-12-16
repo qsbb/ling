@@ -1750,10 +1750,14 @@ class TurnCoordinator:
                             participation_scenario,
                         )
 
+                        shown = qq_browse.viewport.seen_message_ids
+                        if qq_browse.poll_sources:
+                            shown = shown.intersection(qq_browse.poll_sources)
                         group_view = await open_group(
                             session, window, persona_id=persona_id,
                             allow_note=bool(audience and audience.mode is not IsolationMode.sealed
                                                and self._unified_actions),
+                            visible_ids=shown, page_quotes=qq_browse.viewport.page_quotes,
                         )
                         guidance = ("本次按用户设置回应点名。" if qq_browse.require_reply else GROUP_OPTIONS)
                         if scene := participation_scenario(compiled, qq_browse.address):

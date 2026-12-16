@@ -6,7 +6,7 @@ existing platform-ID mapping; do not copy message/attachment bodies or create a 
 from __future__ import annotations
 
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -92,6 +92,7 @@ class QQViewport:
         self._at: tuple[int, int] | None = None
         self._back: list[tuple[int, int]] = []
         self._quotes: dict[str, str] = {}
+        self.page_quotes: dict[str, str] = {}
         self._messages: dict[str, str] = {}
         self._items: dict[tuple[str, int], str] = {}
 
@@ -203,7 +204,7 @@ class QQViewport:
 
     async def navigate(self, db: AsyncSession, action: str = "current",
                        message_id: str | None = None, *, anchor_id: str | None = None) -> dict[str, Any]:
-        """Only the trusted caller may end the first group page at a local poll target."""
+        """Only the trusted caller may end the first group page at a local source."""
         unavailable = {"state": "unavailable", "messages": []}
         if anchor_id is not None and (
             not anchor_id or action != "current" or self._at is not None or message_id is not None
@@ -262,6 +263,7 @@ class QQViewport:
             return unavailable
         if not rows:
             self._quotes.clear()
+            self.page_quotes.clear()
             return {"state": "ok", "messages": [], "has_older": False, "has_newer": False}
         self._at = rows[0][0].sequence, rows[-1][0].sequence
         older = await db.scalar(select(q.where(Message.sequence < self._at[0]).exists()))
@@ -298,6 +300,10 @@ class QQViewport:
                 digested = {r.message_id for r in reads if r.kind == "forward" and r.digest}
         rendered = []
         self._quotes.clear()
+        self.page_quotes.clear()
+        # 平台编号仅在本页两端唯一时才足以描述引用。翻页缓存不能补齐缺席的原件。
+        counts = Counter(mid for _, mid, _ in rows)
+        page = {mid: row.id for row, mid, _ in rows if counts[mid] == 1}
         for row, mid, proof in rows:
             origin = (proof or "").split(":", 4)
             quote = origin[2] if len(origin) > 2 else ""
@@ -305,6 +311,8 @@ class QQViewport:
             anonymous = sender in ONEBOT_ANONYMOUS_SENDER_IDS
             if quote:
                 self._quotes[mid] = quote
+                if mid in page and quote in page:
+                    self.page_quotes[row.id] = page[quote]
             self._messages[mid] = row.id
             self.seen_message_ids.add(row.id)
             chips = []
