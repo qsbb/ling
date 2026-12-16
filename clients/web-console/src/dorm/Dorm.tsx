@@ -4,6 +4,7 @@ import { api } from '../api';
 import { describeSession, unavailableLabel } from '../components/SessionSidebar';
 import { formatRangeInZone } from '../life/timelineModel';
 import { describeGeneration } from '../creativeGeneration';
+import { usePanelPress } from './usePanelPress';
 import { Studio } from './Studio';
 import { ShareTrial } from './ShareTrial';
 import type { Camera } from './scene';
@@ -188,6 +189,7 @@ export default function Dorm({ mode, app, owner, memory }: {
   }, [mode, state]);
   const active = available(app, owner) ? app : null;
   const id = active ?? (available(selected, owner) ? selected : 'phone');
+  const panelPress = usePanelPress();
   const surface = useRef<HTMLDivElement>(null);
   const detail = useRef<HTMLElement>(null);
   const camera = state.camera;
@@ -245,7 +247,7 @@ export default function Dorm({ mode, app, owner, memory }: {
               </section>)}
             </div>}
         </div>
-        <section className="dorm-detail" ref={detail} tabIndex={-1} aria-label={names[id]}>
+        <section {...panelPress} className="dorm-detail" ref={detail} tabIndex={-1} aria-label={names[id]}>
           <header>
             <h1><Glyph id={id} />{names[id]}</h1>
             {active ? <button onClick={close}>返回{mode === 'room' ? '宿舍' : '应用'}</button>

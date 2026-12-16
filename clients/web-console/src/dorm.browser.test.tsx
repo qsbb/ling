@@ -313,3 +313,29 @@ it('轮廓跟随投影，悬停、键盘和选中高光都画在物件边缘', a
     expect(errors).toEqual([]);
   } finally { await page.close(); }
 }, 60_000);
+
+async function roomPoint(page: Page, key: string): Promise<[number, number]> {
+  const pin = await page.locator(`[data-pin="${key}"] circle`).boundingBox();
+  return [pin!.x + pin!.width / 2, pin!.y + pin!.height / 2];
+}
+
+it('手机双点画架打开宿舍详情，不触发新面板下的创作管理链接', async () => {
+  const page = await browser.newPage({
+    viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, reducedMotion: 'reduce',
+  });
+  try {
+    const errors = await fixture(page);
+    await page.goto(origin + '/dashboard?view=room');
+    await page.waitForFunction(() => (document.querySelector('.room canvas') as HTMLCanvasElement)?.width > 1);
+    const hit = await roomPoint(page, 'art');
+    await page.touchscreen.tap(...hit);
+    await page.touchscreen.tap(...hit);
+    await page.waitForURL('**/dashboard?view=room&app=art', { timeout: 3000 });
+    const manage = page.getByRole('button', { name: /管理创作/ });
+    await manage.waitFor({ timeout: 3000 });
+    expect(page.url()).toContain('app=art');
+    await manage.tap();
+    await page.waitForURL('**/world?tab=diary');
+    expect(errors).toEqual([]);
+  } finally { await page.close(); }
+}, 40_000);
