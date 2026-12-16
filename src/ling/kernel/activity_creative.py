@@ -81,7 +81,7 @@ async def source_slot(db: AsyncSession, row: ActivityRow, intent: IntentRow | No
         not intent or intent.id != row.intent_id or row.actor_id != intent.actor_id
         or intent.window_id or intent.subject_id or intent.source_kind != "self"
         or intent.kind != "act" or row.visibility != "actor_private" or intent.visibility != "actor_private"
-        or not (intent.source_ref or "").startswith("segment:")
+        or intent.source_ref is None or not intent.source_ref.startswith("segment:")
         or row.source_event_ids != [f"intent:{intent.id}", intent.source_ref]
     ):
         return None

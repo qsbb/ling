@@ -354,9 +354,9 @@ async def generate_world_creative_route(
     request: Request,
 ) -> dict[str, Any]:
     store = _creative_store(settings)
-    draft = await _read_draft(store, settings, draft_id)
+    initial_draft = await _read_draft(store, settings, draft_id)
     effective = await config.effective()
-    if not draft.image_prompt or effective.test_mode:
+    if not initial_draft.image_prompt or effective.test_mode:
         raise LingError(ErrorCode.invalid_request, "需要生图提示词并关闭测试模式", status_code=422)
     selection = body.appearance
     if (
