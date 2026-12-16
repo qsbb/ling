@@ -15,6 +15,7 @@
 | 目标 | 文档 |
 | --- | --- |
 | 搭建开发环境、跑测试、提交变更 | [贡献指南](../CONTRIBUTING.md) |
+| 为新平台接入回复、引用、分段和互动 | [模型输出标签接入规范](OUTPUT-TAGS.md) |
 | 接入 HTTP API、核对数据结构 | [Web API](API-WEB-V1.md) · [v1 契约及示例](../contracts/examples/README.md) |
 | 修改 Web 或移动端 | [Web 控制台](../clients/web-console/README.md) · [Flutter 客户端](../clients/mobile/README.md) |
 | 配对 Windows 电脑、提交并验收记事本任务 | [Windows 桌面任务](WINDOWS-DESKTOP.md) |
