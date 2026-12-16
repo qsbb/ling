@@ -5,6 +5,7 @@ import { AboutPage } from './components/AboutPage';
 import { AccountPage } from './components/AccountPage';
 import { BackupRestorePage } from './components/BackupRestorePage';
 import { ChangePasswordView } from './components/ChangePasswordView';
+import type { DormMemory } from './dorm/Dorm';
 import { DashboardPage, type DashboardCache } from './components/DashboardPage';
 import { DesktopPage } from './components/DesktopPage';
 import { LoginView } from './components/LoginView';
@@ -61,6 +62,8 @@ export function mainPage(props: MainPageProps): ReactElement {
     case 'dashboard':
       return (
         <DashboardPage
+          owner={user.role === 'owner'}
+          roomMemory={props.roomMemory}
           cache={props.dashboardCache}
           onOpenNow={() => onGo(routePath({ name: 'world' }))}
           onOpenChat={goChat}
@@ -282,6 +285,7 @@ export interface MainPageProps {
   /** 关闭侧栏后再跳转；所有导航都走这里，避免某处忘了收侧栏。 */
   onGo: (path: string) => void;
   dashboardCache?: DashboardCache;
+  roomMemory?: DormMemory;
   live?: ReturnType<typeof useCurrentLive>;
   liveActivity?: string;
   onStopLive?: () => void;
@@ -354,6 +358,7 @@ export function AppShell({
   onUserChange,
 }: AppShellProps) {
   const dashboardCache = useRef<DashboardCache['current']>(null);
+  const roomMemory = useRef<DormMemory>({ camera: { current: null } });
   const narrow = useNarrowLayout();
   const overlay = useOverlay();
   const nav = useNavExpanded();
@@ -528,6 +533,7 @@ export function AppShell({
               route,
               user,
               dashboardCache,
+              roomMemory: roomMemory.current,
               sidebarOpen: overlay.active === 'session',
               onCloseSidebar: overlay.close,
               onTestMode,

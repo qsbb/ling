@@ -2,7 +2,9 @@
  * 总览：登录后「她此刻怎样」的全局快照。
  * 每块标注采集时刻 as_of，区分 empty 与 unavailable，候选不等于已发送。
  */
-import { createContext, useContext, useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, createContext, useContext, useCallback, useEffect, useRef, useState } from 'react';
+import type { DormMemory } from '../dorm/Dorm';
+import { navigate, useLocationHref } from '../route';
 import { api } from '../api';
 import {
   activityName, factOriginLabel, formatDayTimeInZone, formatInZone, formatRangeInZone,
@@ -24,7 +26,11 @@ import '../life-overview.css';
 
 export { formatClock, formatDayTime, isToday };
 
+const Dorm = lazy(() => import('../dorm/Dorm'));
+
 interface DashboardPageProps {
+  owner?: boolean;
+  roomMemory?: DormMemory;
   onOpenNow: () => void;
   onOpenChat: () => void;
   onOpenSettings: () => void;
@@ -838,7 +844,20 @@ export interface DashboardCache {
   current: DashboardSnapshot | null;
 }
 
-export function DashboardPage({
+export function DashboardPage(props: DashboardPageProps) {
+  const query = new URLSearchParams(useLocationHref().split('?')[1]);
+  const view = query.get('view');
+  if (view === 'room' || view === 'apps') {
+    return (
+      <Suspense fallback={<div className="page__loading" role="status">正在打开…</div>}>
+        <Dorm memory={props.roomMemory} owner={!!props.owner} mode={view} app={query.get('app')} />
+      </Suspense>
+    );
+  }
+  return <Overview {...props} />;
+}
+
+function Overview({
   onOpenNow,
   onOpenChat,
   onOpenSettings,
@@ -976,6 +995,8 @@ export function DashboardPage({
           {displayDate ? <p className="dash__subtitle">{displayDate}</p> : null}
         </div>
         <div className="dash__meta">
+          <button type="button" className="dash__refresh" onClick={() => navigate('/dashboard?view=room')}>宿舍</button>
+          <button type="button" className="dash__refresh" onClick={() => navigate('/dashboard?view=apps')}>应用</button>
           <time dateTime={data.generated_at}>更新于 {formatInZone(data.generated_at, data.timezone)}</time>
           {refreshing ? (
             <span className="dash__refreshing" role="status" data-testid="dash-refreshing">
