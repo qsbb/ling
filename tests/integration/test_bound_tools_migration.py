@@ -26,8 +26,13 @@ async def test_legacy_unknown_not_granted_or_replayed_across_upgrade_downgrade()
             def migrate(connection):
                 scripts = _scripts()
                 head = scripts.get_current_head()
-                assert head == "0142_actor_read_sequence"
-                assert scripts.get_revision(head).down_revision == "0141_solitude"
+                assert head == "0144_merge_group_read"
+                assert set(scripts.get_revision(head).down_revision) == {
+                    "0142_actor_read_sequence", "0143_group_delivery",
+                }
+                assert scripts.get_revision("0142_actor_read_sequence").down_revision == "0141_solitude"
+                assert scripts.get_revision("0143_group_delivery").down_revision == "0142_group_intentions"
+                assert scripts.get_revision("0142_group_intentions").down_revision == "0141_solitude"
                 assert scripts.get_revision("0141_solitude").down_revision == "0140_persona_typing"
                 assert scripts.get_revision("0140_persona_typing").down_revision == "0139_diagnostics"
                 assert scripts.get_revision("0139_diagnostics").down_revision == "0138_onebot_effects"
@@ -197,6 +202,95 @@ async def test_legacy_unknown_not_granted_or_replayed_across_upgrade_downgrade()
                     with pytest.raises(RuntimeError, match="发送结果未知"):
                         effects.downgrade()
                     assert query("SELECT state FROM onebot_effect_attempts") == "unknown"
+
+                    intentions = scripts.get_revision("0142_group_intentions").module
+                    delivery = scripts.get_revision("0143_group_delivery").module
+                    intentions.upgrade()
+                    delivery.upgrade()
+                    assert query("SELECT count(*) FROM group_intentions") == 0
+                    delivery.downgrade()
+                    intentions.downgrade()
+                    intentions.upgrade()
+                    delivery.upgrade()
+                    connection.execute(sa.text("""
+                        INSERT INTO messages (id, window_id, role, text, sequence, state, origin, attempt,
+                                              turn_id, created_at, pending_group_delivery) VALUES
+                        ('input','win','user','甲',1,'completed','user_statement',1,'turn',now(),NULL),
+                        ('other','win','user','乙',2,'completed','user_statement',1,'other',now(),NULL),
+                        ('output','win','actor','已确认',3,'completed','model_inference',1,'turn',now(),'ciphertext')
+                    """))
+                    connection.execute(sa.text("""
+                        INSERT INTO group_intentions (window_id, version, source_ids, note)
+                        VALUES ('win', 1, ARRAY['input'], '留意甲的后续')
+                    """))
+                    with pytest.raises(RuntimeError, match="未确认的群聊分段"):
+                        delivery.downgrade()
+                    connection.execute(sa.text("UPDATE messages SET memory_hidden_at=now() WHERE id='other'"))
+                    assert query("SELECT note FROM group_intentions") == "留意甲的后续"
+                    pending = "SELECT pending_group_delivery FROM messages WHERE id='output'"
+                    assert query(pending) == "ciphertext"
+                    connection.execute(sa.text("UPDATE messages SET retracted_at=now() WHERE id='input'"))
+                    assert query(pending) is None
+                    assert query("SELECT text FROM messages WHERE id='output'") == "已确认"
+                    assert query("SELECT version FROM group_intentions") == 2
+                    assert query("SELECT note IS NULL AND source_ids IS NULL FROM group_intentions") is True
+                    connection.execute(sa.text("UPDATE group_intentions SET note='还想再看看'"))
+                    connection.execute(sa.text("UPDATE windows SET archived=true WHERE id='win'"))
+                    assert query("SELECT note FROM group_intentions") is None
+                    connection.execute(sa.text("""
+                        INSERT INTO connector_instances (scope, instance_id, display_name, created_at)
+                        VALUES ('onebot', 'intent', '演示', now())
+                    """))
+                    connection.execute(sa.text("""
+                        UPDATE windows SET channel='onebot', visibility='group_scope', archived=false,
+                            origin_scope='onebot', origin_instance_id='intent', origin_status='known'
+                        WHERE id='win'
+                    """))
+                    connection.execute(sa.text("""
+                        UPDATE group_intentions SET note='我的打算', persona_id='ling'
+                    """))
+                    connection.execute(sa.text("""
+                        INSERT INTO config_revisions
+                            (id, revision, state, payload, validation_errors, created_at, published_at)
+                        VALUES ('options', 900, 'published', '{"persona_id":"ling"}','[]',now(),now())
+                    """))
+                    read_note = "SELECT note FROM group_intentions"
+                    assert query(read_note) == "我的打算"
+                    connection.execute(sa.text("""
+                        INSERT INTO instance_dialogue_overrides (scope, instance_id, overrides, updated_by, updated_at)
+                        VALUES ('onebot', 'intent', '{"persona_id":"ling"}', 'owner', now())
+                    """))
+                    connection.execute(sa.text("""
+                        UPDATE config_revisions SET payload='{"persona_id":"other"}' WHERE id='options'
+                    """))
+                    assert query(read_note) == "我的打算"
+                    connection.execute(sa.text("""
+                        INSERT INTO window_dialogue_overrides (window_id, revision, overrides, updated_by, updated_at)
+                        VALUES ('win', 1, '{"persona_id":"ling"}', 'owner', now())
+                    """))
+                    connection.execute(sa.text("""
+                        UPDATE instance_dialogue_overrides SET overrides='{"persona_id":"new"}'
+                        WHERE instance_id='intent'
+                    """))
+                    assert query(read_note) == "我的打算"
+                    connection.execute(sa.text("DELETE FROM window_dialogue_overrides WHERE window_id='win'"))
+                    assert query(read_note) is None
+                    connection.execute(sa.text("UPDATE group_intentions SET note='重选', persona_id='new'"))
+                    connection.execute(sa.text("DELETE FROM instance_dialogue_overrides WHERE instance_id='intent'"))
+                    assert query(read_note) is None
+                    connection.execute(sa.text("UPDATE group_intentions SET note='新打算', persona_id='other'"))
+                    connection.execute(sa.text("""
+                        UPDATE config_revisions SET payload='{"persona_id":"other","model":"next"}' WHERE id='options'
+                    """))
+                    assert query(read_note) == "新打算"
+                    for role in ("ling", "other"):
+                        connection.execute(sa.text("""
+                            UPDATE config_revisions SET payload=json_build_object('persona_id', CAST(:role AS text))
+                            WHERE id='options'
+                        """), {"role": role})
+                    assert query(read_note) is None
+                    delivery.downgrade()
+                    intentions.downgrade()
 
             await conn.run_sync(migrate)
     finally:

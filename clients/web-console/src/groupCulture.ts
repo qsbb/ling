@@ -1,5 +1,5 @@
 /**
- * 群聊性格 / 群黑话 / 兴趣度门控（QQ Phase 3）的纯逻辑：文案、档位、格式化。
+ * 群聊性格 / 群黑话 / 参与线索的纯逻辑：文案、档位、格式化。
  *
  * 群聊设置（管理）与日志页（决策透视）用同一套文案：同一个原因码在两处说法不一样，
  * 管理员就没法把「日志里看到的」对到「群聊设置里该调的」。
@@ -44,8 +44,9 @@ export const SOURCE_LABELS: Record<GroupJargonSource, string> = {
   manual: '手动',
 };
 
-/** 兴趣度门控动作的中文名；界面上和英文码一起出现，方便对日志。 */
+/** 群聊参与和旧版兴趣度动作的中文名；界面上和英文码一起出现，方便对日志。 */
 export const DECISION_ACTION_LABELS: Record<string, string> = {
+  consider: '交给角色判断',
   reply: '开口回复',
   light_react: '轻互动',
   defer_and_watch: '先观望',
@@ -54,7 +55,8 @@ export const DECISION_ACTION_LABELS: Record<string, string> = {
 
 /** 原因码 → 中文。认不出来的码原样显示，不吞掉。 */
 export const DECISION_REASON_LABELS: Record<string, string> = {
-  directly_addressed: '被点名或 @',
+  group_scene: '群聊动态',
+  directly_addressed: '被点名或引用',
   quiet_hours: '安静时段',
   group_budget_exceeded: '群聊轮次额度用完',
   topic_interest: '话题很感兴趣',
@@ -178,7 +180,9 @@ export function formatScore(score: unknown): string {
 
 /** 「群聊决策: light_react · score=0.42 · 有点兴趣」 */
 export function formatGroupDecision(decision: GroupInterestDecision): string {
-  const parts = [`群聊决策: ${decision.decision || 'unknown'}`, `score=${formatScore(decision.score)}`];
+  const parts = decision.decision === 'consider'
+    ? [DECISION_ACTION_LABELS.consider]
+    : [`群聊决策: ${decision.decision || 'unknown'}`, `score=${formatScore(decision.score)}`];
   const reason = decision.reason_code ? DECISION_REASON_LABELS[decision.reason_code] ?? decision.reason_code : '';
   if (reason) parts.push(reason);
   if (typeof decision.defer_seconds === 'number' && decision.defer_seconds > 0) {

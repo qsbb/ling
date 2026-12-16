@@ -1,0 +1,100 @@
+"""Internal group polling can open a past question without broadening the QQ view."""
+from __future__ import annotations
+
+import pytest
+
+from ling.contracts.v1 import InteractionEnvelope
+from ling.domains.attention.service import MAX_BATCH
+from ling.infra.models import IdempotencyKey, Message, Window, utcnow
+from ling.infra.platform_messages import PLATFORM_MESSAGE_ID_SCOPE
+from ling.kernel.qq_viewport import QQViewport, record_view_source
+
+pytestmark = pytest.mark.asyncio
+RECEIVER = "100200300"
+SENDER = "100200301"
+INSTANCE = "test-view"
+
+
+def _window(key, *, private=False):
+    return Window(
+        id=key, actor_id="actor", persona_id="role", subject_id="speaker", channel="onebot",
+        visibility="subject_private" if private else "group_scope", platform_account_ref=RECEIVER,
+        connector_window_ref=f"{INSTANCE}:private:{SENDER}" if private else f"{INSTANCE}:group:{key}",
+    )
+
+
+async def _post(db, win, seq, *, receiver=RECEIVER, proven=True):
+    local, platform = f"local-{win.id}-{seq}", str(91000 + seq)
+    message = Message(
+        id=local, window_id=win.id, sequence=seq, sender_subject_id="speaker", role="user",
+        attention_state="unseen", text=f"第 {seq} 个问题",
+    )
+    db.add(message)
+    db.add(IdempotencyKey(id="map-" + local, scope=PLATFORM_MESSAGE_ID_SCOPE, key=local, result_ref=platform))
+    if proven:
+        await record_view_source(db, local, InteractionEnvelope(
+            connector_instance=INSTANCE, window_ref=win.platform_reference,
+            external_event_id=f"{receiver}:{platform}", receiver_account_ref=receiver, account_ref=SENDER,
+        ))
+    return message
+
+
+def _view(win):
+    return QQViewport(win.id, win.actor_id, INSTANCE, RECEIVER)
+
+
+async def test_first_page_ends_at_poll_target_even_after_a_full_screen_of_new_arrivals(postgres_session_factory):
+    async with postgres_session_factory() as db:
+        group = _window("100200310")
+        db.add(group)
+        await db.flush()
+        reader = _view(group)
+        batch = [await _post(db, group, n + 1) for n in range(MAX_BATCH)]
+        target = batch[-1]
+        later = [await _post(db, group, MAX_BATCH + n + 1) for n in range(reader.size)]
+        await db.flush()
+
+        initial = await reader.navigate(db, anchor_id=target.id)
+        assert initial["has_newer"] and initial["has_older"]
+        assert [r["text"] for r in initial["messages"]] == [m.text for m in batch[-reader.size:]]
+        shown = {m.id for m in batch[-reader.size:]}
+        assert reader.seen_message_ids == shown
+        assert all(m.seen_at is None and m.attention_state == "unseen" for m in [*batch, *later])
+        assert (await reader.navigate(db, anchor_id=batch[0].id))["state"] == "unavailable"
+        assert reader.seen_message_ids == shown
+        assert (await reader.navigate(db, "current"))["messages"] == initial["messages"]
+        assert (await reader.navigate(db, "down"))["messages"][-1]["text"] == later[-2].text
+        latest = await reader.navigate(db, "latest")
+        assert [r["text"] for r in latest["messages"]] == [m.text for m in later]
+        assert latest == await _view(group).navigate(db)
+
+        # A single old pending message remains reachable after the newer page was read.
+        oldest = _view(group)
+        page = await oldest.navigate(db, anchor_id=batch[0].id)
+        assert [m["text"] for m in page["messages"]] == [batch[0].text]
+        assert oldest.seen_message_ids == {batch[0].id}
+        assert page["has_newer"] and not page["has_older"]
+
+
+async def test_anchor_cannot_fall_back_to_unrelated_messages_or_open_a_private_page(postgres_session_factory):
+    async with postgres_session_factory() as db:
+        group, other, private = _window("100200320"), _window("100200321"), _window("100200322", private=True)
+        db.add_all([group, other, private])
+        await db.flush()
+        visible = await _post(db, group, 1)
+        withdrawn = await _post(db, group, 2)
+        withdrawn.retracted_at = utcnow()
+        unverified = await _post(db, group, 3, proven=False)
+        other_receiver = await _post(db, group, 4, receiver="100200399")
+        outside = await _post(db, other, 5)
+        dm = await _post(db, private, 6)
+        await db.flush()
+        for key in [withdrawn.id, unverified.id, other_receiver.id, outside.id, dm.id, "", "91001"]:
+            view = _view(group)
+            assert await view.navigate(db, anchor_id=key) == {"state": "unavailable", "messages": []}
+            assert not view.seen_message_ids
+        assert (await _view(group).navigate(db, anchor_id=visible.id))["messages"][0]["text"] == visible.text
+        reader = _view(private)
+        assert (await reader.navigate(db, anchor_id=dm.id))["state"] == "unavailable"
+        assert not reader.seen_message_ids
+        assert (await reader.navigate(db))["messages"][0]["text"] == dm.text

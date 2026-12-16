@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import datetime, time, timedelta
 from typing import Literal, cast
 
@@ -48,18 +49,20 @@ def focused_mode(settings: Settings | None, window: Window | None) -> FocusedMod
 
 def parse_focused_choice(output: str, candidates: Sequence[MessageView]) -> FocusedChoice:
     """Map a transient 1-based index to the snapshot; never trust model IDs/subjects."""
+    from ling.kernel.group_participation import choice_fields
+
+    return _focused_fields(choice_fields(output, strict=True), candidates)
+
+
+def _focused_fields(result: dict, candidates: Sequence[MessageView]) -> FocusedChoice:
     invalid = FocusedChoice("pass", reason="invalid_focus")
-    try:
-        result = json.loads(output)
-    except ValueError:
-        return invalid
-    if not isinstance(result, dict):
-        return invalid
+    if result.get("action") in ("leave", "listen"):
+        return FocusedChoice("pass", reason="model_pass", participation=result["action"])
     if result.get("action") == "pass":
         return FocusedChoice("pass", reason="model_pass")
     action = result.get("action")
-    if action == "watch":
-        return FocusedChoice("watch", reason="short_watch")
+    if action in ("watch", "wait"):
+        return FocusedChoice("watch", reason="short_watch", participation="wait")
     if not isinstance(action, str) or action not in {"speak", "react"}:
         return invalid
     index = result.get("focus")
@@ -125,7 +128,7 @@ async def _recent_participation(
 
 def make_focused_chooser(
     *, session: AsyncSession, window_id: str, router, config, persona_id: str | None,
-    readiness: ReadinessCheck | None = None,
+    readiness: ReadinessCheck | None = None, live: bool = False,
 ) -> FocusedChooser:
     """One bounded use of the existing group model role."""
     from ling.domains.attention.service import recent_actor_turns
@@ -165,6 +168,20 @@ def make_focused_chooser(
             '只贴表情用 {"action":"react","focus":消息序号}。'
             f"{watch_hint}只输出一个 JSON 对象。"
         )
+        from ling.kernel.group_participation import (
+            NOTE_OPTIONS,
+            apply_choice,
+            choice_fields,
+            open_group,
+        )
+
+        window = await session.get(Window, window_id)
+        view = None
+        if window:
+            view = await open_group(session, window, persona_id=persona_id, allow_note=live)
+            instruction += "\n也可选 listen 继续旁听、leave 结束关注。\n" + view.prompt()
+            if view.snapshot.available:
+                instruction += "\n" + NOTE_OPTIONS
         async with asyncio.timeout(10):
             output: list[str] = []
             length = 0
@@ -188,6 +205,15 @@ def make_focused_chooser(
                     if length > 1000:
                         return FocusedChoice("pass", reason="invalid_focus")
                     output.append(chunk.delta)
-        return parse_focused_choice("".join(output), messages)
+        fields = choice_fields("".join(output), strict=True)
+        choice = _focused_fields(fields, messages)
+        if not live:
+            return replace(choice, participation=None)
+        if view and window and choice.reason != "invalid_focus" and not await apply_choice(
+            session, window, view, action=choice.participation, intention=fields.get("intention"),
+            sources=[m.message_id for m in messages], decision_id=choice.message_id or messages[-1].message_id,
+        ):
+            raise RuntimeError("群内选择的依据已变化")
+        return choice
 
     return choose

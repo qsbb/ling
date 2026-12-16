@@ -30,7 +30,7 @@ import hashlib
 import logging
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
 from ling.infra.db import session_scope
@@ -160,7 +160,9 @@ def _connector_event_scope(
 def _processing_status(result: BridgeResult) -> tuple[str, str]:
     reason = result.processing_reason or "unknown"
     if result.processing_status == "ignored":
-        opted_out = reason == "model_chose_silence" or reason.startswith("self_recall_")
+        opted_out = reason in {
+            "model_chose_silence", "group_listen", "group_wait", "group_leave",
+        } or reason.startswith("self_recall_")
         return ("model_silence" if opted_out else "rule_skip"), reason
     if result.processing_status == "failed":
         if result.processing_stage == "provider":
@@ -722,8 +724,12 @@ async def _ordinary_inbound(app: Any, connector: Any, payload: dict, envelope: A
             uncertain = bool(audio and audio.started and result.delivery_uncertain)
             if audio and result.accepted and not uncertain:
                 await audio.finish()
-            if (not _resume and not preclaimed and result.accepted and (result.reply_text or result.retry_sticker)
-                    and not result.delivered and not uncertain):
+            retry_choice = result.retry_choice and not (audio and (audio.reference or audio.started))
+            retry_delivery = (
+                result.accepted and (result.reply_text or result.retry_sticker) and not result.delivered
+                and not uncertain and not (is_group_window_ref(envelope.window_ref) and result.delivery_uncertain)
+            )
+            if not _resume and not preclaimed and (retry_choice or retry_delivery):
                 await conversation.release_event(scope=event_scope, key=envelope.external_event_id)
             # Pure media leaves the write pending in this session. Commit before reporting
             # success, inside the same retry boundary as the rest of inbound processing.
@@ -1245,6 +1251,26 @@ __all__ = [
 GROUP_INTEREST_SPEAKER_SCOPE = "group_interest_speaker"
 
 
+async def group_style_note(session: AsyncSession, window: Window) -> str:
+    """只描述本群的编辑偏好，未配置和保存默认值给出相同材料。"""
+    from ling.infra.group_jargon import GroupCultureSettings
+
+    if window.channel != "onebot" or window.visibility != GROUP_VISIBILITY:
+        return ""
+    group_id = group_id_from_window_ref(window.platform_reference)
+    culture = await session.get(GroupCultureSettings, group_id) if group_id else None
+    if culture is None:
+        return ""
+    notes = []
+    if culture.activity_level != 0.5:
+        notes.append("本群里平时偏爱旁听。" if culture.activity_level < 0.5 else "本群里平时喜欢参与。")
+    if culture.repeat_willingness == 0:
+        notes.append("本群已禁用自主跟读。")
+    elif culture.repeat_willingness != 0.2:
+        notes.append("平时很少跟读。" if culture.repeat_willingness < 0.2 else "平时也喜欢跟大家复读。")
+    return "".join(notes)
+
+
 async def group_jargon_audience(
     session: AsyncSession, connector: object, *, account_ref: str | None, group_id: str | None, text: str, direct: bool,
 ) -> GroupJargonAudience:
@@ -1291,13 +1317,13 @@ async def plan_group_interest(
     audience: GroupJargonAudience | None = None, can_react: bool = False,
     recheck: bool = False, subject_id: str | None = None,
 ) -> GroupInterestPlan:
-    import random
     from datetime import time as clock_time
     from datetime import timedelta
     from zoneinfo import ZoneInfo
 
-    from sqlalchemy import func, or_, select
+    from sqlalchemy import func, select
 
+    from ling.domains.attention.service import recent_actor_turns
     from ling.domains.memory.group_jargon import matches_term, recall_group_jargon
     from ling.domains.proactive.service import _in_quiet_hours
     from ling.infra.group_jargon import GroupCultureSettings
@@ -1309,19 +1335,19 @@ async def plan_group_interest(
         return evaluate_group_interest(addressed=True)
     culture = await session.get(GroupCultureSettings, group_id)
     now = utcnow()
-    actors = (await session.execute(select(func.count(Message.id), func.max(Message.created_at)).where(
+    turns = await recent_actor_turns(session, window.id)
+    last_reply = await session.scalar(select(func.max(Message.delivery_confirmed_at)).where(
         Message.window_id == window.id, Message.role == "actor",
-        Message.created_at >= now - timedelta(minutes=5),
-        or_(Message.state == "completed", Message.delivery_confirmed_at.is_not(None)),
-    ))).one()
+        Message.delivery_confirmed_at >= now - timedelta(minutes=5),
+    ))
     is_quiet = False
     if policy.quiet_start != policy.quiet_end:
         zone = await effective_user_timezone(session, subject_id=window.subject_id, env=env_timezone)
         is_quiet = _in_quiet_hours(
             now.astimezone(ZoneInfo(zone)).time(), clock_time(*policy.quiet_start), clock_time(*policy.quiet_end),
         )
-    if is_quiet or actors[0] >= budget:
-        return evaluate_group_interest(quiet_hours=is_quiet, budget_exhausted=actors[0] >= budget)
+    if is_quiet or turns >= budget:
+        return evaluate_group_interest(quiet_hours=is_quiet, budget_exhausted=turns >= budget)
 
     # Use only visible vocabulary for this group. Private memory or another group's
     # entities must not influence whether the bot decides to speak here.
@@ -1361,33 +1387,29 @@ async def plan_group_interest(
         terms.extend((name, *aliases[:8]))
     topic_hit = any(isinstance(term, str) and len(term) >= 2 and matches_term(term, text) for term in terms)
 
-    traffic_query = select(Message.role, Message.text, Message.sender_subject_id, Message.id).where(
+    traffic_query = select(Message.role, Message.text, Message.sender_subject_id).where(
         Message.window_id == window.id, Message.role.in_(("user", "actor")),
         Message.created_at >= now - timedelta(minutes=1),
-        Message.retracted_at.is_(None),
+        Message.retracted_at.is_(None), Message.memory_hidden_at.is_(None), Message.recalled_at.is_(None),
     )
     traffic = (await session.execute(traffic_query.order_by(Message.sequence.desc()).limit(32))).all()
     # Repeating an older line after it fell out of the short live window is a fresh chain.
-    recent = [(role, body, sender) for role, body, sender, _ in traffic]
+    recent = [(role, body, sender) for role, body, sender in traffic]
     repeat_count = _repeat_chain(text, recent, subject_id) if not recheck else 0
-    plan = evaluate_group_interest(
+    return evaluate_group_interest(
         jargon_hit=jargon.matched or bridge_hit, topic_hit=topic_hit, repeat_text=text, repeat_count=repeat_count,
         messages_per_minute=sum(role == "user" for role, _, _ in recent) + (0 if recheck else 1),
-        seconds_since_reply=(now - actors[1]).total_seconds() if actors[1] else float("inf"),
+        seconds_since_reply=(now - last_reply).total_seconds() if last_reply else float("inf"),
         activity_level=culture.activity_level if culture else 0.5,
         repeat_willingness=culture.repeat_willingness if culture else 0.2,
-        repeat_roll=random.random() if repeat_count in (2, 3) else 1.0,
-        can_react=can_react, recheck=recheck,
+        recheck=recheck,
     )
-    if plan.repeat_text:
-        return replace(plan, repeat_chain_id=traffic[repeat_count - 2].id)
-    return plan
 
 
 def record_group_interest(plan: GroupInterestPlan, *, window_id: str, turn_id: str | None = None) -> None:
     from ling.logging_setup import emit_event
 
     emit_event(
-        logger, logging.INFO, event_name="group_interest_decided", message="群聊兴趣度已判定",
+        logger, logging.INFO, event_name="group_interest_decided", message="群聊参与条件已核对",
         attributes={"window_id": window_id, "turn_id": turn_id, **plan.telemetry()},
     )

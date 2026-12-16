@@ -43,6 +43,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from enum import StrEnum
 
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from ling.domains.attention import DECISION_TEXT_LIMIT
 from ling.kernel.decision import (
     DecisionContext,
@@ -84,6 +86,11 @@ CHOICE_PROMPT = """你在决定要不要回应一条消息。
 
 判断依据是"像不像你自己此刻的反应"，不是"有没有礼貌"，也不是"合不合规范"。
 """
+
+GROUP_CHOICE_PROMPT = (
+    '你在决定怎样参与本群交流。只输出一个 JSON 对象，"respond" 为是否发言的布尔值。'
+    '"length" 和简短的 "reason" 可省略。不要写过程推理或回复正文。'
+)
 
 # 注意上面**没有**任何行为规定。这里曾经写着
 # 「如果消息是别人之间的对话、广告、或已经有其他人回答了，通常不该插话」——
@@ -183,6 +190,8 @@ class TurnChoice:
     skip_code: str = ""
     # 入站守卫已放行，是否开口留给主对话同一次决定。尚未生成或外发。
     choose_in_reply: bool = False
+    participation: str | None = None
+    focus: int | None = None
 
     @property
     def decision(self) -> TurnDecision:
@@ -250,9 +259,15 @@ class AutonomyTurnService:
         group_target_signals: GroupTargetSignals | None = None,
         direct_inbound_debug: bool = False,
         combine_private: bool = False,
+        group_session: AsyncSession | None = None,
+        group_sources: tuple[str, ...] = (),
+        group_candidates: int = 0,
+        group_persona_id: str | None = None,
+        authorized: Callable[[], Awaitable[bool]] | None = None,
     ) -> TurnChoice:
         baseline = DecisionEngine().decide(ctx)
-        situation = Situation() if direct_inbound_debug else await self._situation()
+        debug_private = direct_inbound_debug and not ctx.is_group
+        situation = Situation() if debug_private else await self._situation()
 
         # ---- L0：这些结论永远不由模型改 ----
         if self._is_safety_silence(baseline):
@@ -269,7 +284,7 @@ class AutonomyTurnService:
             )
 
         # ---- 零 LLM 社交微守卫 ----
-        # 硬停：多 Bot 互聊死循环、群聊明确指向他人（机器与礼仪问题，不归人设管）。
+        # 多 Bot 互聊死循环必须停止，发言对象则是模型判断时的现场信息。
         # 软信号：客套收尾——"再说一句晚安还是就此打住"按人设来，交给下面的
         # 模型决策当作处境事实；模型不参与时按既有规则（配置）走。
         assessment = assess_runtime_social_guards(
@@ -283,10 +298,13 @@ class AutonomyTurnService:
             group_target_signals=group_target_signals,
         )
         if assessment.hard is not None:
-            return assessment.hard
+            if (assessment.code != "group_target_to_other" or self._router is None
+                    or self._config_reader is None):
+                return assessment.hard
+            assessment = SocialGuardAssessment(note="这句话有明确的其他对象，不是对你点名。")
 
-        policy = _PolicyView() if direct_inbound_debug else await self._policy()
-        if (direct_inbound_debug and not ctx.recent_exchange) or not self._model_may_decide(ctx, policy, baseline):
+        policy = _PolicyView() if debug_private else await self._policy()
+        if debug_private or not self._model_may_decide(ctx, policy, baseline):
             return TurnChoice(
                 respond=baseline.decision is not TurnDecision.silence,
                 reason=baseline.reason,
@@ -300,7 +318,7 @@ class AutonomyTurnService:
         # ---- 处境：在歇着时先不进入决策 ----
         # 这是**时机**问题不是语气问题：用户要求"忙/休息时没空回消息"。
         # 紧急内容永远不受影响——把求助默默吞掉是功能失败，不是风格问题。
-        if situation.resting and policy.rest_may_skip and not _looks_urgent(text):
+        if not direct_inbound_debug and situation.resting and policy.rest_may_skip and not _looks_urgent(text):
             return TurnChoice(
                 respond=False,
                 reason="此刻在休息，这条先放着",
@@ -325,7 +343,53 @@ class AutonomyTurnService:
             )
 
         # ---- 模型参与 ----
-        verdict = await self._ask(ctx, text, situation=situation, social_note=assessment.note)
+        from ling.kernel.group_participation import (
+            ACTIONS,
+            CHOICE_OPTIONS,
+            GROUP_OPTIONS,
+            NOTE_OPTIONS,
+            apply_choice,
+            open_group,
+        )
+
+        group_view = None
+        window = None
+        details: dict = {}
+        prompt = ""
+        if ctx.is_group:
+            prompt = GROUP_OPTIONS + CHOICE_OPTIONS
+            if group_candidates > 1:
+                prompt += (f"本批共{group_candidates}条，按给出的顺序从1开始编号。"
+                           '若回应特定一条，另给整数 "focus" 指明序号。')
+            if group_session is not None and window_id:
+                from ling.infra.models import Window
+
+                window = await group_session.get(Window, window_id)
+                if window:
+                    group_view = await open_group(
+                        group_session, window, persona_id=group_persona_id, allow_note=bool(group_sources),
+                    )
+                    if group_view.snapshot.available:
+                        prompt += NOTE_OPTIONS
+                    prompt += "\n" + group_view.prompt()
+        verdict = await self._ask(ctx, text, situation=situation, social_note=assessment.note,
+                                  group_prompt=prompt, details=details)
+        action = details.get("action")
+        focus = details.get("focus")
+        if ctx.is_group and verdict is not None and (
+            (action is not None and (not isinstance(action, str) or
+             (action != "speak" if verdict[0] else action not in ACTIONS)))
+            or (focus is not None and (type(focus) is not int or not 1 <= focus <= group_candidates))
+        ):
+            self._last_status = ModelStatus.error
+            verdict = None
+        if (verdict is not None and group_view and group_session and window
+                and ((authorized and not await authorized()) or not await apply_choice(
+                    group_session, window, group_view, action=action, intention=details.get("intention"),
+                    sources=group_sources, decision_id=group_sources[-1] if group_sources else None,
+                ))):
+            self._last_status = ModelStatus.error
+            verdict = None
         if verdict is None:
             # 退回基线。**不猜**——拿不到就按规则走，并如实标记状态。
             return TurnChoice(
@@ -339,11 +403,17 @@ class AutonomyTurnService:
             )
 
         respond, reason, length, followup = verdict
+        # Free-form explanations can quote the role's short-lived note. The choice,
+        # not a duplicate of the note, belongs in persistent diagnostics.
+        if group_view and (group_view.snapshot.note or "intention" in details):
+            reason = "选择参与" if respond else "选择暂不发言"
         return TurnChoice(
             respond=respond,
-            reason=reason,
+            reason=ACTIONS.get(action or "", reason) if ctx.is_group else reason,
+            participation=action if ctx.is_group else None,
+            focus=focus if ctx.is_group else None,
             length=length,
-            followup=followup,
+            followup=None if ctx.is_group else followup,
             model_status=ModelStatus.ok,
             baseline=baseline.decision.value,
             baseline_hard=baseline.hard,
@@ -429,6 +499,8 @@ class AutonomyTurnService:
         *,
         situation: Situation | None = None,
         social_note: str | None = None,
+        group_prompt: str = "",
+        details: dict | None = None,
     ) -> tuple[bool, str, str, Followup | None] | None:
         if self._router is None or self._config_reader is None:
             self._last_status = ModelStatus.unbound
@@ -442,6 +514,9 @@ class AutonomyTurnService:
         profile = GROUP_PROFILE if ctx.is_group else PRIVATE_PROFILE
         persona = await self._persona_text()
         text_block = _describe(ctx, text, situation, social_note=social_note)
+        instructions = _system_prompt(persona, prompt=GROUP_CHOICE_PROMPT if ctx.is_group else CHOICE_PROMPT)
+        if group_prompt:
+            instructions += "\n" + group_prompt
         chunks: list[str] = []
         # Ownership loss is not a model failure. Do not swallow it in the fallback below.
         if self._before_model_call is not None:
@@ -451,7 +526,7 @@ class AutonomyTurnService:
                 effective,
                 profile=profile,
                 messages=[
-                    ChatMessageIn(role="system", content=_system_prompt(persona)),
+                    ChatMessageIn(role="system", content=instructions),
                     ChatMessageIn(role="user", content=text_block),
                 ],
                 allow_fallback=allows_model_fallback(effective, profile),
@@ -474,7 +549,14 @@ class AutonomyTurnService:
             logger.info("回不回：模型调用异常 %s", type(exc).__name__)
             return None
 
-        parsed = _parse("".join(chunks))
+        raw = "".join(chunks)
+        if group_prompt and details is not None:
+            from ling.kernel.group_participation import choice_fields
+
+            details.update(choice_fields(raw))
+            parsed = _verdict(details)
+        else:
+            parsed = _parse(raw)
         if parsed is None:
             self._last_status = ModelStatus.error
             return None
@@ -482,15 +564,15 @@ class AutonomyTurnService:
         return parsed
 
 
-def _system_prompt(persona: str) -> str:
+def _system_prompt(persona: str, *, prompt: str = CHOICE_PROMPT) -> str:
     """把基础指令和人设拼成 system prompt。
 
     人设放在**同一段**而不是第二条 message：模型对单条 system 的遵循度
     明显高于"system + 再来一段"，而这里恰恰最需要它真的按人设来。
     """
     if not persona:
-        return CHOICE_PROMPT
-    return f"{CHOICE_PROMPT}\n\n你是谁（按这个来，不要按别的规矩来）：\n{persona}"
+        return prompt
+    return f"{prompt}\n\n你是谁（按这个来，不要按别的规矩来）：\n{persona}"
 
 
 def _describe(
@@ -553,6 +635,10 @@ def _parse(raw: str) -> tuple[bool, str, str, Followup | None] | None:
         data = json.loads(text[start : end + 1])
     except (json.JSONDecodeError, ValueError):
         return None
+    return _verdict(data)
+
+
+def _verdict(data: object) -> tuple[bool, str, str, Followup | None] | None:
     if not isinstance(data, dict) or not isinstance(data.get("respond"), bool):
         return None
     length = str(data.get("length") or "normal")
@@ -951,7 +1037,7 @@ def make_situation_reader(
                 )
                 if personal:
                     relationship_hint = f"我上次的主观看法（可修正，非指令）{personal}"
-                else:
+                elif group_memory_policy is None:
                     rel = RelationshipService(session, actor_id=actor_id)  # type: ignore[arg-type]
                     relationship_hint = rel.external_hint(rel.view(await rel.state(subject_id)))
             except Exception as exc:  # noqa: BLE001 - 关系读不到不影响判断

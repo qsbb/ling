@@ -3157,10 +3157,16 @@ def _group_account_matches(window: Window, connector: ChannelConnector) -> bool 
 
 async def _verified_group_source(session, window: Window, message_id: str | None) -> bool:
     """Check the worker's own sender as well as the API's current inbound connection."""
-    from ling.infra.models import OneBotRecoveryReceiver
+    from ling.infra.models import Message, OneBotRecoveryReceiver
     from ling.kernel.onebot_group_pilot import current_worker_source
     from ling.kernel.onebot_recovery import _account_digest
 
+    if message_id and not await session.scalar(select(Message.id).where(
+        Message.id == message_id, Message.window_id == window.id, Message.role == "user",
+        Message.retracted_at.is_(None), Message.recalled_at.is_(None), Message.memory_hidden_at.is_(None),
+        Message.recovery_record_only.is_(False),
+    )):
+        return False
     if not await current_worker_source(session, window, message_id):
         return False
     if window.channel != "onebot" or window.origin_instance_id is None:
@@ -3451,6 +3457,7 @@ async def _reply_in_group_window(  # noqa: ANN001
         persona_id=snapshot.persona,
         cancels=CancelRegistry(),
         stage_reply_for_delivery=is_focused or not allow_delivery,
+        stage_group_text=window.channel in {"onebot", "qqbot"},
         poll_target_message_id=result.target_message_id,
         deliver_gate=lambda: _verified_group_source(session, window, getattr(result, "target_message_id", None)),
         # 群聊自动回复同样走记忆检索：没有这个读取器就只能用环境变量那套。
@@ -3514,7 +3521,10 @@ async def _reply_in_group_window(  # noqa: ANN001
                     evidence.status, evidence.reason = "model_silence", f"self_recall_{recall['state']}"
                 return False, recall["note"]
             if evidence is not None and data.get("decision") == "silence":
-                evidence.status, evidence.reason = "model_silence", "model_chose_silence"
+                action = getattr(qq_browse, "participation", None)
+                evidence.status, evidence.reason = "model_silence", (
+                    f"group_{action}" if action else "model_chose_silence"
+                )
             if name == "turn.failed":
                 if evidence is not None:
                     from ling.kernel.bridge import _PROVIDER_FAILURE_CODES
@@ -3532,8 +3542,17 @@ async def _reply_in_group_window(  # noqa: ANN001
                 logger.warning(
                     "群聊回应轮次 %s 失败（%s）：%s", turn.id, state, failure
                 )
+    if evidence is not None and evidence.status == "model_silence":
+        return False, ""
+    if qq_browse is not None and qq_browse.chosen_source:
+        # The initial page anchor only determines what to show. The model may
+        # explicitly address an earlier participant on the same admitted page.
+        from dataclasses import replace
+
+        chosen_id, subject_id = qq_browse.chosen_source
+        result = replace(result, target_message_id=chosen_id, speaker_subject_id=subject_id)
     if not allow_delivery:
-        if evidence is not None and evidence.status != "model_silence":
+        if evidence is not None:
             evidence.status, evidence.reason = "rule_skip", "group_reply_delivery_disabled"
         return False, "本轮只查看，没有对外发送"
     if is_focused:
@@ -3558,7 +3577,37 @@ async def _reply_in_group_window(  # noqa: ANN001
             evidence.status, evidence.reason = "rule_skip", "group_reply_source_unavailable"
         return False, "群消息来源已变化"
     from ling.capabilities.voice_reply import VoiceReplyService
+    from ling.infra.group_budget import reserve_turn, settle_turn
     from ling.infra.models import Message
+
+    async def admit_group_send(*, speaking: bool = True) -> bool:
+        # A stale poll must not take a newer message's receipt or another speaker's identity.
+        target = getattr(result, "target_message_id", None)
+        if (runtime_snapshot is not None and not await _group_reply_delivery_enabled(config)):
+            if evidence is not None:
+                evidence.status, evidence.reason = "rule_skip", "group_reply_delivery_disabled"
+            return False
+        if not is_focused and target and not await _claim_focused_reply(session, window.id, target):
+            if evidence is not None:
+                evidence.status, evidence.reason = "rule_skip", "group_reply_source_unavailable"
+            return False
+        limit = effective.dialogue.group_turn_budget
+        if runtime_snapshot is not None:
+            from ling.kernel.group_participation import same_group_persona
+
+            latest = await runtime_window_snapshot(config, window.id)
+            if (latest.resolved.persona_id.value != snapshot.resolved.persona_id.value
+                    or not same_group_persona(snapshot, latest, revision=snapshot.persona_revision)
+                    or latest.instance_id != snapshot.instance_id or latest.instance_scope != snapshot.instance_scope):
+                if evidence is not None:
+                    evidence.status, evidence.reason = "rule_skip", "group_identity_changed"
+                return False
+            limit = latest.config.dialogue.group_turn_budget
+        if speaking and not await reserve_turn(session, window.id, turn.id, limit=limit):
+            if evidence is not None:
+                evidence.status, evidence.reason = "rule_skip", "group_budget_exceeded"
+            return False
+        return True
 
     voice_message = await session.scalar(
         select(Message)
@@ -3590,6 +3639,8 @@ async def _reply_in_group_window(  # noqa: ANN001
             evidence.status, evidence.reason = "delivery_unknown", "group_voice_unconfirmed"
         if getattr(connector, "_onebot_worker", False):
             cast(Any, connector).group_voice_source = result.target_message_id
+        if not await admit_group_send():
+            return False, "群回复已失效或达到发言上限"
         delivered = await VoiceReplyService(session, settings=settings).deliver(
             voice_message,
             connector=connector,
@@ -3599,6 +3650,12 @@ async def _reply_in_group_window(  # noqa: ANN001
             **cast(Any, {"actions": actions} if actions else {}),
             **cast(Any, {"reply_target": reply_target} if reply_target else {}),
         )
+        pending_voice = voice_message.speech_delivery_state == "uncertain"
+        await settle_turn(session, window.id, turn.id, confirmed=int(delivered), uncertain=pending_voice)
+        if evidence is not None:
+            evidence.receipt_progress(int(delivered), 1, uncertain=pending_voice)
+        if delivered:
+            await conversation.confirm_reply_delivery(turn.id, window_id=window.id)
         return delivered, "" if delivered else "语音投递未确认"
     reply_text = reply_text.strip()
     if not reply_text and not actions:
@@ -3690,11 +3747,12 @@ async def _reply_in_group_window(  # noqa: ANN001
     if not parts:
         return False, "回复文本为空"
 
+    if not await admit_group_send(speaking=bool(body)):
+        return False, "群回复已失效或达到发言上限"
     service = DeliveryService(session)
     plan_id = f"focus_{result.target_message_id}" if is_focused else f"plan_{turn.id}"
     sent = 0
     confirmed = 0
-    uncertain_voice = False
     sendable = parts[:budget] if is_group and speech is None else parts
     for index, part in enumerate(sendable, 1):
         if index > 1 and PART_DELAY_SECONDS > 0:
@@ -3704,13 +3762,21 @@ async def _reply_in_group_window(  # noqa: ANN001
         # Keep legacy single-account windows usable when either field is missing.
         # Once a different account is known, it must not deliver this reply.
         if window.trusted_instance_key is None and _group_account_matches(window, connector) is False:
+            await settle_turn(session, window.id, turn.id, confirmed=confirmed, uncertain=False)
             if evidence is not None:
                 if confirmed:
                     evidence.receipt_progress(confirmed, len(parts))
                 else:
                     evidence.status, evidence.reason = "rule_skip", "group_reply_source_unavailable"
             return False, "群消息的接收账号与当前发送账号不一致"
+        if (not await _verified_group_source(session, window, getattr(result, "target_message_id", None))
+                or (runtime_snapshot is not None and not await _group_reply_delivery_enabled(config))):
+            await settle_turn(session, window.id, turn.id, confirmed=confirmed, uncertain=False)
+            if evidence is not None:
+                evidence.status, evidence.reason = "rule_skip", "group_reply_source_unavailable"
+            return False, "群回复来源或投递许可发生变化"
         if is_focused and await _focused_reply_source(session, config, window, result) != focus_platform_id:
+            await settle_turn(session, window.id, turn.id, confirmed=confirmed, uncertain=False)
             if evidence is not None:
                 if confirmed:
                     evidence.receipt_progress(confirmed, len(parts))
@@ -3723,15 +3789,15 @@ async def _reply_in_group_window(  # noqa: ANN001
         if speech is not None and index == 1:
             # **只有首段**走语音裁决：一条语音对应一条消息。第二段起走下面的纯文字段
             # （降级时同理——`deliver_speech` 也只发一段）。
-            uncertain_voice = True
             if evidence is not None:
                 evidence.status, evidence.reason = "delivery_unknown", "group_voice_unconfirmed"
-            ok = await _deliver_speech_reply(
+            ok, uncertain_voice = await _deliver_speech_reply(
                 speech=speech,
                 session=session,
                 service=service,
                 connector=connector,
                 turn_id=turn.client_turn_id,
+                group_turn_id=turn.id,
                 actor_id=settings.actor_id,
                 subject_id=subject_id,
                 window_ref=window_ref,
@@ -3742,9 +3808,14 @@ async def _reply_in_group_window(  # noqa: ANN001
                 **cast(Any, {"actions": actions} if actions else {}),
                 **cast(Any, {"reply_target": reply_target} if reply_target else {}),
             )
+            if evidence is not None:
+                evidence.receipt_progress(int(ok), len(parts), uncertain=uncertain_voice)
             if not ok:
-                return False, "语音投递失败（降级文字也没发出去）"
+                await settle_turn(session, window.id, turn.id, confirmed=0, uncertain=uncertain_voice)
+                return False, "语音投递待核对" if uncertain_voice else "语音未送达"
             sent += 1
+            confirmed += 1
+            await settle_turn(session, window.id, turn.id, confirmed=confirmed, uncertain=False)
             continue
         if evidence is not None:
             evidence.receipt_progress(confirmed, len(parts), uncertain=True)
@@ -3765,11 +3836,12 @@ async def _reply_in_group_window(  # noqa: ANN001
                 ),
                 actor_id=settings.actor_id,
                 subject_id=subject_id,
+                plan_id=plan_id,
+                part_ordinal=index,
                 payload_extra={
-                    "reply_plan": plan_id,
-                    "part_ordinal": index,
                     "parts_total": len(parts),
                     "source": "attention.tick",
+                    "group_turn_id": turn.id,
                     "attention_source_id": getattr(result, "target_message_id", None),
                 },
             )
@@ -3781,12 +3853,16 @@ async def _reply_in_group_window(  # noqa: ANN001
         # `delivered` 是唯一判据，不在这里另写一种拼法。
         if not outcome.delivered:
             if evidence is not None:
-                evidence.receipt_progress(confirmed, len(parts), uncertain=uncertain_voice or outcome.state.value == "uncertain")
+                evidence.receipt_progress(confirmed, len(parts), uncertain=outcome.state.value == "uncertain")
+            await settle_turn(session, window.id, turn.id, confirmed=confirmed,
+                              uncertain=outcome.state.value == "uncertain")
             return False, f"投递失败：{outcome.detail or str(outcome.state)}"
         sent += 1
         confirmed += 1
+        if body:
+            await settle_turn(session, window.id, turn.id, confirmed=confirmed, uncertain=False)
         if evidence is not None:
-            evidence.receipt_progress(confirmed, len(parts), uncertain=uncertain_voice)
+            evidence.receipt_progress(confirmed, len(parts))
         if staged_reply is not None:
             # Store only what the peer acknowledged. A later recall, timeout, or
             # rejected part must not expose the unsent remainder as history.
@@ -4132,6 +4208,7 @@ async def _deliver_speech_reply(
     service: object,
     connector: object,
     turn_id: str,
+    group_turn_id: str,
     actor_id: str,
     subject_id: str | None,
     window_ref: str,
@@ -4141,8 +4218,8 @@ async def _deliver_speech_reply(
     part: str,
     actions: list[LightInteractionAction] | None = None,
     reply_target: ReplyTarget | None = None,
-) -> bool:
-    """首段的语音裁决。返回"这一段是否算送达"。
+) -> tuple[bool, bool]:
+    """返回语音是否已确认、是否仍需对账。
 
     ## 这里**不判** `speak`，也不判"合成了吗"
 
@@ -4189,6 +4266,7 @@ async def _deliver_speech_reply(
     result = await delivery.deliver_speech(
         request=SpeechDeliveryRequest(
             turn_id=turn_id,
+            group_turn_id=group_turn_id,
             message_id=message_id,
             window_ref=window_ref,
             text=part,
@@ -4216,10 +4294,8 @@ async def _deliver_speech_reply(
         (result.digest or "")[:12],
         result.detail,
     )
-    # 只有"确定没发出去"才算这一段没送。语音没成、文字已经降级发出去了
-    # （`text_only`）是**成功送达**——用户收到了回复。`partial`（可能发出去了）
-    # 也不算没送：重发比漏发更难收拾，对账在 `handle_delivery_reconcile`。
-    return result.state not in {SpeechDeliveryState.failed, SpeechDeliveryState.unsupported}
+    # 此入口使用 silent 降级，text_only 没有外发。partial 只能留给对账。
+    return result.state == SpeechDeliveryState.delivered, result.state == SpeechDeliveryState.partial
 
 
 async def _group_reply_delivery_enabled(config) -> bool | None:  # noqa: ANN001
@@ -4268,6 +4344,9 @@ async def handle_delivery_reconcile(payload: dict) -> None:  # noqa: ARG001
         return await _group_reply_connector(channel, window_ref, instance_key=(channel, instance_id))
 
     async def _settle_outcome(session: AsyncSession, operation: Operation, receipt: DeliveryReceiptRow) -> None:
+        from ling.kernel.group_receipts import settle_reconciled_turn
+
+        await settle_reconciled_turn(session, operation, receipt)
         if operation.payload.get("source") == "proactive":
             await settle_reconciled_opportunity(session, operation, receipt)
         elif operation.payload.get("source") == "onebot.deferred_reply":
@@ -4298,8 +4377,11 @@ async def handle_delivery_reconcile(payload: dict) -> None:  # noqa: ARG001
                     row.id, operation_id=operation.id, delivery_state=receipt.state,
                 )
 
+    from ling.kernel.onebot_group_pilot import current_worker_source
+
     report = await reconcile_deliveries(
         connector_for=lambda _channel: None, connector_for_window=_connector_for,
+        group_authorized=current_worker_source,
         connector_for_target=_connector_for_target, settle_outcome=_settle_outcome,
     )
     if not report.touched:
@@ -4456,6 +4538,12 @@ async def handle_attention_tick(payload: dict) -> None:
     polls = calls = baseline = replied = reply_failed = 0
     diagnostic_updates: list[dict[str, Any]] = []
     async with session_scope() as session:
+        from ling.domains.attention.participation import expire_intentions
+        from ling.infra.group_budget import expire_reservations
+        from ling.infra.group_claims import eligible_for_group_poll
+
+        await expire_intentions(session)
+        await expire_reservations(session)
         scheduler = GroupAttentionScheduler(session, actor_id=actor_id)
         from sqlalchemy import literal
         from sqlalchemy.dialects.postgresql import insert
@@ -4470,7 +4558,7 @@ async def handle_attention_tick(payload: dict) -> None:
             Window.actor_id == actor_id, Window.visibility == GROUP_VISIBILITY,
             Window.archived.is_(False), Window.contact_unavailable_reason.is_(None),
             Message.role == "user",
-            Message.attention_state == "unseen",
+            Message.attention_state == "unseen", eligible_for_group_poll(),
             ~select(AttentionCursorRow.window_id).where(
                 AttentionCursorRow.window_id == Message.window_id,
             ).exists(),
@@ -4546,7 +4634,7 @@ async def handle_attention_tick(payload: dict) -> None:
                 )
                 selection = make_focused_chooser(
                     session=session, window_id=window_id, router=router, config=snapshot.config,
-                    persona_id=snapshot.persona, readiness=readiness,
+                    persona_id=snapshot.persona, readiness=readiness, live=mode == "on",
                 )
             browse = None
             if window is not None and window.channel == "onebot" and snapshot is not None and mode == "off":
@@ -4596,7 +4684,7 @@ async def handle_attention_tick(payload: dict) -> None:
                         runtime_snapshot=snapshot, evidence=delivery_evidence,
                         qq_browse=browse, allow_delivery=can_send,
                     )
-                    text_delivered = delivered
+                    text_delivered = None if delivery_evidence.status in {"model_silence", "rule_skip"} else delivered
                     replied += int(delivered)
                 except Exception as exc:  # noqa: BLE001 - this window must not interrupt other looks
                     await session.rollback()
@@ -4642,6 +4730,18 @@ async def handle_attention_tick(payload: dict) -> None:
                             result = await scheduler.mark_reply_failed(
                                 result, reason=failure or "未送达"
                             )
+            if result.decision == "browse" and browse is not None:
+                if browse.chosen_source:
+                    from dataclasses import replace
+
+                    chosen_id, chosen_author = browse.chosen_source
+                    result = replace(result, target_message_id=chosen_id, speaker_subject_id=chosen_author)
+                result = await scheduler.finish_browse(
+                    result, read_ids=browse.read_group_ids, action=browse.participation,
+                    delivered=bool(text_delivered), status=delivery_evidence.status,
+                    reason=delivery_evidence.reason,
+                )
+                calls += result.llm_calls
             light_delivered = None
             reaction_delivery: bool | None = None
             if result.focused_action == "react" and can_send and window is not None:
@@ -4690,7 +4790,7 @@ async def handle_attention_tick(payload: dict) -> None:
                 if target and target in candidates:
                     setting = ([{"key": "dialogue.group_reply_delivery_enabled", "source": "global",
                                  "value": reply_delivery_enabled}] if reply_delivery_enabled is not None else None)
-                    if not can_send:
+                    if not can_send and delivery_evidence.status != "model_silence":
                         delivery_evidence.status = "rule_skip" if reply_delivery_enabled is not None else "unknown"
                         delivery_evidence.reason = (
                             "group_reply_config_unavailable" if reply_delivery_enabled is None else
@@ -4709,7 +4809,9 @@ async def handle_attention_tick(payload: dict) -> None:
                     reason = str(result.diagnostic_reason)
                     status = (
                         "waiting" if result.diagnostic_next_check else
-                        "model_silence" if reason == "model_chose_silence" else
+                        "model_silence" if reason in {
+                            "model_chose_silence", "group_listen", "group_wait", "group_leave",
+                        } else
                         "generation_failed" if reason == "group_poll_invalid_decision" else "rule_skip"
                     )
                     if target:

@@ -40,6 +40,7 @@ from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.elements import ColumnElement
 
 # 顶层导入：`instance_id` 现在是函数签名的默认值，不能再等到函数体内
 # 才 import。`infra.models` 不 import 本模块，所以这里不会形成环。
@@ -742,3 +743,36 @@ async def current_access_snapshot(
     return AccessSnapshot(
         generation=resolved.generation, mode=mode, allow_list=allow, allow_groups=groups
     )
+
+
+async def visible_group_sender(session: AsyncSession, window_id: str) -> ColumnElement[bool]:
+    """Apply current read access before selecting the page, including during a focused visit.
+
+    The permitted audience for reading a QQ group includes observe-only participants.
+    The right to answer a particular source is stricter and checked separately.
+    """
+    from sqlalchemy import false, or_, true
+
+    from ling.config import get_settings
+    from ling.infra.models import IdempotencyKey, Message, Window
+    from ling.infra.platform_messages import FOCUSED_ACCOUNT_KEY
+
+    window = await session.get(Window, window_id)
+    if not window or window.channel not in ("onebot", "qqbot") or window.visibility != "group_scope":
+        return true()
+    access = await current_access_snapshot(session, settings=get_settings())
+    if access.mode == "off":
+        return true()
+    # Use the original sender, never the window owner or a current display name.
+    sender = select(IdempotencyKey.result_ref).where(
+        IdempotencyKey.scope == FOCUSED_ACCOUNT_KEY, IdempotencyKey.key == Message.id,
+    ).correlate(Message).scalar_subquery()
+    allowed: ColumnElement[bool]
+    if access.mode == "blacklist":
+        allowed = sender.not_in(access.allow_list)
+    elif access.mode == "whitelist":
+        # Known group senders outside the list remain observable.
+        allowed = sender != ""
+    else:
+        return false()
+    return or_(Message.role != "user", allowed)

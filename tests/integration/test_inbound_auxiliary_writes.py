@@ -34,6 +34,7 @@ from connectors.onebot.connector import OneBotV11Connector
 from connectors.onebot.settings import OneBotConfig
 from sqlalchemy import func, select
 
+from ling.contracts.v1 import InteractionEnvelope
 from ling.infra.db import session_scope
 from ling.infra.models import IdempotencyKey
 from ling.kernel.bridge import InboundBridge
@@ -109,9 +110,12 @@ async def _post(env: TestEnv, body: bytes) -> dict:
     return response.json()
 
 
-def _envelope(external_event_id: str) -> object:
-    """模拟无附件的入站消息，覆盖平台消息 ID 的辅助写入。"""
-    return type("Env", (), {"external_event_id": external_event_id, "attachments": []})()
+def _envelope(external_event_id: str) -> InteractionEnvelope:
+    """用同一群原件的两次上报覆盖平台消息 ID 的辅助写入。"""
+    return InteractionEnvelope(
+        connector_instance="onebot-test", window_ref="onebot-test:group:100200301",
+        account_ref="100200300", external_event_id=external_event_id,
+    )
 
 
 def _bridge(session: object) -> InboundBridge:

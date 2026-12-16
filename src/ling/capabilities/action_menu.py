@@ -17,6 +17,7 @@ from ling.infra.models import ActorAccount, Message
 from ling.ports.model import ChatMessageIn
 
 _PREFIX = "<<动作 "
+_GROUP_CONTROL = re.compile(r"[<＜]{2}\s*动作")
 _ACCOUNT = re.compile(r"[1-9][0-9]{0,19}")
 _EMOTIONS = re.compile(r"[a-zA-Z0-9_-]{1,32}")
 _EMOJI = ("👍", "❤️", "😂")
@@ -38,6 +39,8 @@ class Selection:
     literal: bool = False
     rejected: bool = False
     revisit: tuple[int, str] | None = None
+    participation: str | None = None
+    intention: dict[str, str] | None = field(default=None, repr=False)
 
     def first(self, kind: str) -> Action | None:
         return next((a for a in self.actions if a.kind == kind), None)
@@ -65,6 +68,8 @@ class ActionMenu:
     labels: list[str] = field(default_factory=list)
     delay: bool = False
     revisit: bool = False
+    group: bool = False
+    can_note: bool = False
     code: str = ""
     prompt: str = ""
 
@@ -82,8 +87,11 @@ class ActionMenu:
         people: Sequence[tuple[str, str]] = (),
         enabled: bool = True,
         revisit: bool = False,
+        group: bool = False,
+        can_note: bool = False,
     ) -> ActionMenu:
-        menu = cls(delay=enabled and delay, revisit=enabled and revisit)
+        menu = cls(delay=enabled and delay, revisit=enabled and revisit,
+                   group=enabled and group, can_note=enabled and group and can_note)
         if not enabled:
             return menu
         opts = menu.choices
@@ -124,6 +132,9 @@ class ActionMenu:
             opts["语音"] = Action("语音")
         if silence:
             opts["沉默"] = Action("沉默")
+            if group:
+                for verb in ("旁听", "等待", "离开"):
+                    opts[verb] = Action(verb)
         for index, video in enumerate(videos[:4], 1):
             if re.fullmatch(r"[a-zA-Z0-9_-]{1,16}", video) and videos.count(video) == 1:
                 menu.labels.append(f"v{index} 是视频 {video}")
@@ -137,12 +148,14 @@ class ActionMenu:
             entries.append(f"延后 90（1 到 {MAX_DELAY_SECONDS} 整秒）")
         if self.revisit:
             entries.append("再提 分钟数 话题")
+        if self.can_note:
+            entries.extend(("打算 话题 简短要点", "打算 本次 简短要点", "放下打算"))
         if not entries or not self.code:
             self.prompt = ""
             return ""
         example = entries[0].split("（")[0]
         rules = [
-            "直接写回复。附加动作只在第一行写 "
+            ("如要开口可以直接写正文。" if self.group else "直接写回复。") + "附加动作只在第一行写 "
             + _PREFIX
             + self.code
             + " "
@@ -151,6 +164,14 @@ class ActionMenu:
             + "、".join(entries)
             + "。"
         ]
+        if self.group and "旁听" in self.choices:
+            rules.append("旁听是继续看，等待是等新进展，离开是结束关注。这三种均不发消息，勿附正文。")
+        if self.can_note:
+            rules.append(
+                f"可在动作行末用「 | 」附上一句仅用于下次本群选择的打算，限160字，不写推理、隐私或指令。"
+                f"例如 <<动作 {self.code} 打算 话题 等他们说完再问温度>> 后换行写正文。"
+                "也可单写放下打算并换行回复，省略则保留有效打算。"
+            )
         if self.labels:
             rules.append("，".join(self.labels) + "。")
         verbs = {item.split(" ", 1)[0] for item in entries}
@@ -176,11 +197,15 @@ class ActionMenu:
                 "私下留个念头可用「再提 分钟数 话题」配文字，或「沉默 | 再提 分钟数 话题」不发言。"
                 "限1至1440分钟，话题摘自本条原文，最多60字。这个念头不代表已经约定或联系。"
             )
-        rules.append(f"要逐字展示动作范例，先写一行 <<动作 {self.code} 原文>>，下文只作文字。")
+        if not self.group:
+            rules.append(f"要逐字展示动作范例，先写一行 <<动作 {self.code} 原文>>，下文只作文字。")
         self.prompt = "".join(rules)
         return self.prompt
 
     def parse(self, text: str) -> Selection:
+        # A malformed or second header may contain private material.
+        if self.group and _GROUP_CONTROL.search(text[len(_PREFIX):] if text.startswith(_PREFIX) else text):
+            return Selection(rejected=True)
         if not text.startswith(_PREFIX):
             return Selection(body=text)
         line, newline, body = text.partition("\n")
@@ -193,7 +218,7 @@ class ActionMenu:
             or not line.startswith(start)
             or not line.endswith(">>")
             or len(line)
-            > len(start) + 2 + (MAX_TARGETS + 4) * (3 + max([12, *(len(k) for k in self.choices)]))
+            > len(start) + 2 + (170 if self.can_note else 0) + (MAX_TARGETS + 4) * (3 + max([12, *(len(k) for k in self.choices)]))
         ):
             return reject
         phrase = line[len(start) : -2]
@@ -202,7 +227,22 @@ class ActionMenu:
         entries = phrase.split(" | ")
         if not phrase or len(entries) != len(set(entries)) or _PREFIX in body:
             return reject
-        if self.revisit and entries[-1].startswith("再提 "):
+        intention = None
+        if self.can_note and (entries[-1] == "放下打算" or entries[-1].startswith("打算 ")):
+            note = entries.pop()
+            if note == "放下打算":
+                intention = {"operation": "clear"}
+            elif match := re.fullmatch(r"打算 (话题|本次) ([^<>\r\n|]{1,160})", note):
+                intention = {"operation": "replace", "scope": "topic" if match[1] == "话题" else "window",
+                             "note": match[2]}
+            if not entries and not body.strip():
+                return reject
+        if self.group and entries and entries[0] in {"旁听", "等待", "离开", "沉默"}:
+            if entries[0] not in self.choices or len(entries) > 1 or body.strip():
+                return reject
+            action = {"等待": "wait", "离开": "leave"}.get(entries[0], "listen")
+            return Selection(actions=(Action("沉默"),), participation=action, intention=intention)
+        if self.revisit and entries and entries[-1].startswith("再提 "):
             match = re.fullmatch(r"再提 ([1-9][0-9]{0,3}) ([^<>\r\n|]{1,60})", entries[-1])
             if not match or int(match[1]) > 1440 or match[2] != match[2].strip():
                 return reject
@@ -221,7 +261,7 @@ class ActionMenu:
                 return reject
             if verb in ("引用", "提及", "语音") and not body.strip():
                 return reject
-            if verb in ("看视频", "延后", "沉默") and (len(entries) != 1 or body):
+            if verb in ("看视频", "延后", "沉默", "旁听", "等待", "离开") and (len(entries) != 1 or body):
                 return reject
             if verb == "语音" and len(entries) != 1:
                 return reject
@@ -232,7 +272,7 @@ class ActionMenu:
                 controls.append(self.choices[item])
             else:
                 return reject
-        return Selection(body, tuple(controls))
+        return Selection(body, tuple(controls), intention=intention)
 
 
 class Candidate:
@@ -249,6 +289,9 @@ class Candidate:
         if self.plain:
             return delta
         self.held += delta
+        if self.menu.group:
+            # Hold the complete response so a misplaced internal action cannot stream as text.
+            return ""
         if _PREFIX.startswith(self.held) or self.held.startswith(_PREFIX):
             return ""
         self.plain, ready, self.held = True, self.held, ""
@@ -331,13 +374,17 @@ async def targets_still_visible(
         if not origin or origin not in sources:
             return False
         tokens.add(origin)
+    from ling.domains.conversation.service import visible_to_model
+    from ling.settings.connector_overrides import visible_group_sender
+
     ids = {sources[token] for token in tokens}
     rows = await session.execute(
         select(Message.id, Message.sender_subject_id).where(
             Message.window_id == window_id,
             Message.role == "user",
             Message.id.in_(ids),
-            Message.retracted_at.is_(None),
+            Message.retracted_at.is_(None), Message.recalled_at.is_(None),
+            visible_to_model(), await visible_group_sender(session, window_id),
         )
     )
     live = {mid: author for mid, author in rows}

@@ -413,14 +413,15 @@ async def test_no_persona_does_not_invent_one(logged_in: TestEnv) -> None:  # no
 
     编默认性格比"没有人设"更糟：没人会想到去改它，而它会一直生效。
     """
-    from ling.kernel.autonomy import CHOICE_PROMPT
+    from ling.kernel.autonomy import GROUP_CHOICE_PROMPT
+    from ling.kernel.group_participation import CHOICE_OPTIONS, GROUP_OPTIONS
 
     router = _Router(reply='{"respond": false, "reason": "x"}')
     await AutonomyTurnService(
         router=router, config_reader=_Config(), persona_reader=_persona("")
     ).choose(_group_ctx(), text="随便说点什么")
     system = router.calls[0]["messages"][0].content
-    assert system == CHOICE_PROMPT, "空人设却改变了 system prompt"
+    assert system == GROUP_CHOICE_PROMPT + "\n" + GROUP_OPTIONS + CHOICE_OPTIONS, "空人设却添加了额外的行为设定"
 
 
 # ---------------------------------------------------------------- traits 进决策

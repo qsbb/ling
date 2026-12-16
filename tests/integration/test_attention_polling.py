@@ -249,8 +249,12 @@ async def test_poll_fallback_is_not_a_successful_read(logged_in: TestEnv) -> Non
     async with session_scope() as session:
         result = await GroupAttentionScheduler(session, actor_id=ACTOR).poll_window(window_id, chooser=fallback)
         row = await session.get(Message, mid)
-        assert row.seen_at is None and row.attention_state == "missed"
-        assert result.read_count == 0
+        assert row.seen_at is None and row.attention_state == "unseen" and row.handled_as is None
+        assert result.read_count == 0 and result.decision == "failed"
+        assert result.diagnostic_reason == "group_poll_retry" and result.diagnostic_next_check
+        # 确认仍有机会在下次查看时处理同一条原件。
+        retry = await GroupAttentionScheduler(session, actor_id=ACTOR).poll_window(window_id, chooser=_Chooser())
+        assert retry.read_count == 1 and row.seen_at is not None and row.attention_state == "seen"
 
 
 async def test_poll_only_reads_the_visible_part_of_a_long_batch(logged_in: TestEnv) -> None:
@@ -802,13 +806,8 @@ async def test_group_decision_uses_latest_speaker(logged_in: TestEnv) -> None:
     )
 
 
-async def test_group_relationship_reaches_the_prompt(logged_in: TestEnv) -> None:
-    """群聊决策的提示词里要出现「我和这个人的关系」。
-
-    这是本轮的目的：原来群里刻意不带关系（怕把"对主人的熟悉度"
-    当成"对说话人的熟悉度"）。现在每个成员都有自己的 subject，
-    按**最近说话的人**取关系，就既能用又不会错误归属。
-    """
+async def test_group_choice_does_not_import_familiarity_from_elsewhere(logged_in: TestEnv) -> None:
+    """本群没有可用认识时，不从群外关系推断熟悉程度。正例见 test_relationship_revisions。"""
     import json as _json
 
     from ling.domains.attention.service import make_group_chooser
@@ -853,8 +852,8 @@ async def test_group_relationship_reaches_the_prompt(logged_in: TestEnv) -> None
         await chooser("熟人：在吗", speaker_subject_id="subj_poll_e")
 
     prompt = captured.get("prompt", "")
-    assert "我和这个人的关系" in prompt, f"关系没进群聊决策：{prompt[:400]}"
-    assert "我和这个人的关系：对这个人比较熟悉" in prompt.splitlines()
+    assert "熟人：在吗" in prompt and "群聊" in prompt
+    assert "我和这个人的关系" not in prompt and "对这个人比较熟悉" not in prompt
     assert "我上次的主观看法" not in prompt
 
 
@@ -1023,3 +1022,59 @@ async def test_stale_claim_cannot_release_a_new_claim(logged_in):
         assert result.decision == "skipped"
         assert not chooser.calls
         assert (await first.get(AttentionCursorRow, window_id)).lease_until > later
+
+
+@pytest.mark.parametrize("still_changing", [False, True])
+async def test_fresh_scene_can_reverse_an_answer_only_once(logged_in, still_changing):
+    from ling.domains.attention.service import make_group_chooser
+    from ling.models.router import StreamOutcome
+    from ling.ports.config import EffectiveConfig
+    from ling.ports.model import ModelChunk
+    from ling.settings.window_policy import FixedConfigReader
+
+    async with session_scope() as db:
+        conversation = ConversationService(db)
+        group = await conversation.create_window(subject_id=logged_in.subject_id, channel="qqbot")
+        group.visibility = "group_scope"
+        window = group.id
+        # 这条旧消息不进判断，但在角色打开群之前仍计入角标。
+        missed = await conversation.add_message(window, role="user", text="错过的旧消息", attention_state="missed")
+    ids = await _seed_unseen(window, ["风扇怎么选"], start_seq=2)
+    assert (await logged_in.client.get(f"/v1/sessions/{window}")).json()["unread_count"] == 2
+    requests = []
+
+    class Router:
+        async def stream(self, config, *, messages, **options):
+            requests.append(messages[-1].content)
+            if len(requests) == 1:
+                ids.extend(await _seed_unseen(window, ["已经买好了"], start_seq=3))
+                text = '{"respond":true,"action":"speak"}'
+            else:
+                if still_changing:
+                    ids.extend(await _seed_unseen(window, ["现在换了新问题"], start_seq=4))
+                text = '{"respond":false,"action":"leave"}'
+            yield ModelChunk(delta=text), StreamOutcome()
+
+    async with session_scope() as db:
+        chooser = make_group_chooser(
+            session=db, actor_id=ACTOR, window_id=window, router=Router(),
+            config_reader=FixedConfigReader(EffectiveConfig(revision=1)), persona_id=logged_in.settings.persona_id,
+        )
+        scheduler = GroupAttentionScheduler(db, actor_id=ACTOR)
+        await scheduler.ensure_cursor(window)
+        assert window in await scheduler.due_windows()
+        result = await scheduler.poll_window(window, chooser=chooser)
+        assert len(requests) == result.llm_calls == 2
+        assert "已经买好了" not in requests[0] and "已经买好了" in requests[1]
+        assert all("错过的旧消息" not in text and "现在换了新问题" not in text for text in requests)
+        assert result.target_message_id is None
+        assert result.diagnostic_reason == ("group_scene_changed" if still_changing else "group_leave")
+    async with session_scope() as db:
+        for mid in ids[:2]:
+            row = await db.get(Message, mid)
+            assert row.seen_at and row.attention_state == ("unseen" if still_changing else "seen")
+        if still_changing:
+            assert (await db.get(Message, ids[2])).seen_at is None
+        assert (await db.get(Message, missed.message_id)).seen_at is None
+        assert (await db.get(Window, window)).actor_read_sequence == (await db.get(Message, ids[1])).sequence
+    assert (await logged_in.client.get(f"/v1/sessions/{window}")).json()["unread_count"] == int(still_changing)

@@ -41,7 +41,7 @@ async def _setup(env, monkeypatch, *, debug, budget=3):
             prompt = messages[-1].content
             choices.append(prompt)
             # A fixture verdict, not a claim about real model accuracy.
-            respond = REPLY in prompt and PROMPT in prompt
+            respond = "此人上次说" in prompt and REPLY in prompt and PROMPT in prompt
             answer = json.dumps({"respond": respond, "reason": "角色判断", "length": "normal"})
         else:
             generations.append(messages)
@@ -77,7 +77,8 @@ async def test_followup_debug_real_turn_context_not_forced(logged_in, monkeypatc
     assert not (await event(803, PROMPT, group="333"))["delivered"]
     assert not (await event(804, "[CQ:at,qq=222]" + PROMPT))["delivered"]
     assert not (await event(805, "[CQ:reply,id=802]" + PROMPT))["delivered"]
-    assert not choices
+    assert len(choices) == 4 and all("此人上次说" not in prompt for prompt in choices)
+    choices.clear()
     # Start another visible exchange after the sender redirected the prior one.
     assert (await event(806, "[CQ:at,qq=10001]想问你件事"))["delivered"]
     words = PROMPT if reply else "明天开黑的先报个名"
@@ -155,7 +156,7 @@ async def test_only_delivered_visible_history_can_activate(logged_in, monkeypatc
         else:
             actor.delivery_confirmed_at = utcnow() + timedelta(minutes=1)
     assert not (await event(871, PROMPT))["delivered"]
-    assert not choices
+    assert len(choices) == 1 and "此人上次说" not in choices[0]
 
 
 @pytest.mark.parametrize("target", ["ordinary", "mention", "inline", "quote"])
@@ -183,4 +184,5 @@ async def test_signed_qqbot_followup_respects_explicit_target(logged_in, monkeyp
         assert len(choices) == 1 and REPLY in choices[0]
         assert second.json()["delivered"]
     else:
-        assert not choices and not second.json()["delivered"]
+        assert len(choices) == 1 and "此人上次说" not in choices[0]
+        assert not second.json()["delivered"]

@@ -1,9 +1,10 @@
-"""普通 QQ 群通知的查看机会。选择时只提供通知数量和时间，正文仍由原会话读取。"""
+"""普通 QQ 群通知的查看机会。选群时可知道自己有过关注，不提供打算原文或群消息。"""
 from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta
+from functools import partial
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
@@ -13,6 +14,7 @@ from ling.config import Settings
 from ling.domains.agenda.timeline import load_day_plan, plan_day_for, resolve_plan_timezone
 from ling.domains.attention.exchange import FOLLOWING
 from ling.domains.attention.focused import FOCUSED_OBSERVE_ONLY, FOCUSED_REASONS
+from ling.domains.attention.participation import has_intention
 from ling.domains.attention.service import (
     INTEREST_WATCH_REASON,
     MAX_BATCH,
@@ -26,6 +28,7 @@ from ling.domains.persona.service import PersonaIdSnapshot, PersonaService
 from ling.domains.phone.service import DEFAULT_IDLE_MINUTES, PhoneService, ScheduleNow, schedule_at
 from ling.domains.presence.service import PresenceService
 from ling.domains.proactive.service import _in_quiet_hours
+from ling.infra.group_claims import eligible_for_group_poll
 from ling.infra.models import (
     AttentionCursorRow,
     Message,
@@ -42,6 +45,7 @@ from ling.kernel.schedule_visibility import visible_segments
 from ling.kernel.visibility import GROUP_VISIBILITY
 from ling.models.router import ModelRouter
 from ling.ports.config import EffectiveConfig
+from ling.settings.connector_overrides import visible_group_sender
 from ling.settings.service import ConfigService
 
 logger = logging.getLogger(__name__)
@@ -112,7 +116,7 @@ class Notification:
             return False
         ids = tuple(await session.scalars(select(Message.id).where(
             Message.window_id == window.id, Message.role == "user", Message.id.in_(self.message_ids),
-            Message.attention_state == "unseen", Message.retracted_at.is_(None),
+            Message.attention_state == "unseen", eligible_for_group_poll(), Message.retracted_at.is_(None),
             Message.recalled_at.is_(None), visible_to_model(),
         ).order_by(Message.sequence)))
         if ids != self.message_ids:
@@ -136,7 +140,8 @@ async def _notification(
     ):
         return None
     rows = (await session.execute(select(Message.id, Message.created_at, Message.handled_reason).where(
-        Message.window_id == window.id, Message.role == "user", Message.attention_state == "unseen",
+        Message.window_id == window.id, Message.role == "user", Message.attention_state == "unseen", eligible_for_group_poll(),
+        await visible_group_sender(session, window.id),
         Message.handled_reason.is_distinct_from("media_only_no_turn"),
         Message.handled_reason.is_distinct_from(FOCUSED_OBSERVE_ONLY), visible_to_model(),
     ).order_by(Message.sequence).limit(MAX_BATCH))).all()
@@ -150,6 +155,16 @@ async def _notification(
         window.id, instance, window.platform_account_ref, window.platform_reference,
         tuple(mid for mid, _ in fresh), rows[-1][1],
     )
+
+
+async def _interest(
+    session: AsyncSession, notice: Notification, *, now: datetime, effective: EffectiveConfig,
+) -> bool:
+    window = await session.get(Window, notice.window_id)
+    return bool(window and await has_intention(
+        session, window, now=now, persona_id=effective.persona_id or "",
+        authorized=partial(current_worker_source, session, window),
+    ))
 
 
 async def _choose(
@@ -180,12 +195,13 @@ async def _choose(
         return [], None
     persona = await PersonaService(session).get_or_none(PersonaIdSnapshot(effective.persona_id))
     presence = await PresenceService(session, actor_id=actor_id, policy=effective.life).snapshot(now=now)
+    interests = [await _interest(session, n, now=now, effective=effective) for n in notices]
     observation = {
         **_life_persona(persona), "当地时间": local.strftime("%H:%M"),
         "精力": presence.energy, "社交负担": presence.social_load, "状态": presence.availability,
         "当前计划类别": schedule.value.kind if schedule.value and not interval.used_default else None,
         "群通知": [
-            {"序号": i, "未读条数": len(n.message_ids),
+            {"序号": i, "未读条数": len(n.message_ids), "还有自己的打算": interests[i - 1],
              "最近一条距今分钟": max(0, int((now - n.latest).total_seconds() // 60))}
             for i, n in enumerate(notices, 1)
         ],
@@ -195,7 +211,7 @@ async def _choose(
     choice = await request_behavior(
         router, effective, timeout=5, limit=160, require_stop=True,
         prompt=(
-            "手机上有一些 QQ 群通知，你还没打开。结合自己的习惯、精力和安排，决定现在要不要看。"
+            "手机上有一些 QQ 群通知，你还没打开。结合自己的习惯、精力和安排，决定现在要不要看。有打算表示上次留意过这里，你仍然可以放下手机。"
             '只输出一个 JSON 对象。先放下用 {"action":"leave"}，想看一个群用 '
             '{"action":"look","index":1}，index 填通知序号。是否发言留到打开之后决定。'
         ),
@@ -212,6 +228,8 @@ async def _choose(
     if (await config.effective()).revision != effective.revision:
         return [], None
     picked = notices[index - 1]
+    if interests[index - 1] and not await _interest(session, picked, now=utcnow(), effective=effective):
+        return [], None
     return [picked.window_id], picked
 
 

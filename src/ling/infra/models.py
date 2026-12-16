@@ -712,6 +712,8 @@ class Message(Base):
     recall_state: Mapped[str | None] = mapped_column(String(24), nullable=True)
     recall_receipt_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     delivery_confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # 分段发送只确认了前缀。未确认的原计划密文不进入会话正文。
+    pending_group_delivery: Mapped[str | None] = mapped_column(Text)
     recall_attempted_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
@@ -2962,6 +2964,25 @@ class InteractionLoadRow(Base, TimestampMixin):
     settled_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow
     )
+
+
+class GroupIntentionRow(Base):
+    """同一群只保留一份短期打算，清除时保留版本以拒绝旧决定。"""
+
+    __tablename__ = "group_intentions"
+    __table_args__ = (Index("ix_group_intentions_expiry", "expires_at"),)
+
+    window_id: Mapped[str] = mapped_column(ForeignKey("windows.id", ondelete="CASCADE"), primary_key=True)
+    version: Mapped[int] = mapped_column(BigInteger)
+    binding: Mapped[str | None] = mapped_column(String(64))
+    persona_id: Mapped[str | None] = mapped_column(String(64))
+    note: Mapped[str | None] = mapped_column(String(160))
+    scope: Mapped[str | None] = mapped_column(String(16))
+    source_ids: Mapped[list[str] | None] = mapped_column(ARRAY(String(64)))
+    source_proof: Mapped[str | None] = mapped_column(String(64))
+    decision_id: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class AttentionCursorRow(Base, TimestampMixin):

@@ -1370,7 +1370,11 @@ class ConversationService:
         而撤回的语义是"等同没看见"。留在队列里会让她在下一轮刷到时
         把一条已经不存在的消息读进决策——那正是"撤回没生效"。
         """
+        from ling.infra.group_claims import eligible_for_group_poll
+        from ling.settings.connector_overrides import visible_group_sender
+
         query = select(Message).where(
+            eligible_for_group_poll(), await visible_group_sender(self._session, window_id),
             Message.window_id == window_id,
             Message.role == "user",
             Message.attention_state == "unseen",
@@ -2230,6 +2234,8 @@ class ConversationService:
 
     async def quoted_message(self, window_id: str, platform_id: str) -> MessageView | None:
         """通过入站消息映射或出站回执定位本窗口的被引消息。"""
+        from ling.settings.connector_overrides import visible_group_sender
+
         inbound = (
             select(IdempotencyKey.key)
             .where(
@@ -2251,7 +2257,7 @@ class ConversationService:
             .where(
                 Message.window_id == window_id,
                 Message.state == TurnState.completed.value,
-                visible_to_model(),
+                visible_to_model(), await visible_group_sender(self._session, window_id),
                 Message.recalled_at.is_(None),
                 or_(
                     (Message.role == "user") & Message.id.in_(inbound),
@@ -2312,7 +2318,9 @@ class ConversationService:
         turn = await self._session.scalar(
             select(Turn).where(
                 Turn.id == turn_id, Turn.window_id == window_id, Turn.attempt == attempt,
-                Turn.state == TurnState.completed.value, Turn.client_turn_id.startswith("focus_", autoescape=True),
+                Turn.state == TurnState.completed.value,
+                (Turn.client_turn_id.startswith("focus_", autoescape=True)
+                 | Turn.client_turn_id.startswith("attn_", autoescape=True)),
             ).with_for_update()
         )
         if turn is None:
@@ -2362,10 +2370,13 @@ class ConversationService:
         它们直接消失，用户感知是"刚才聊的事它都忘了"。
         真正决定用多少的是 token 预算，不是条数。
         """
+        from ling.settings.connector_overrides import visible_group_sender
+
         conditions = [
             Message.window_id == window_id,
             Message.state == TurnState.completed.value,
             Message.role.in_(["user", "actor"]),
+            await visible_group_sender(self._session, window_id),
             # **撤回分两种，判定用撤回那一刻冻结下来的
             # `retracted_after_seen`**（迁移 0056）：
             #

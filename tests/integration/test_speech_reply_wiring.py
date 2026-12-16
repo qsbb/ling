@@ -566,18 +566,7 @@ async def test_no_voice_configured_degrades_instead_of_guessing(
 async def test_synthesis_failure_sends_nothing_by_default(
     logged_in, monkeypatch: pytest.MonkeyPatch  # noqa: ANN001
 ) -> None:
-    """合成抛错 → **默认什么都不发**，也不是把这一轮判成失败。
-
-    **判据当初写反了。** 这条原来叫 `..._degrades_to_text`，断言「正文必须
-    发出去」；§17.5 明写「合成／转码／投递失败默认**不把原话改发文字**；只记录
-    准确状态，后台可重试」。所以现在守着的是三件事同时成立：
-
-    - 合成**真的被尝试过**（`failing.calls == 1`）——否则证明的不是降级，是没接线；
-    - 外发**零条**（没有偷偷补文字，也没有补一条空消息）；
-    - 这一轮**没有被判成失败**（`delivered is True`）——"没发"不等于"投递故障"。
-
-    降级发文字仍然可选，由 `test_显式text降级才补文字` 守着。
-    """
+    """合成抛错时执行静默降级，不虚构一轮已确认的群发言。"""
     failing = FakeTts(fail_with=SpeechError(SpeechErrorKind.unavailable, "上游 503"))
     _bind_tts(monkeypatch, failing)
     _give_voice(monkeypatch)
@@ -588,7 +577,12 @@ async def test_synthesis_failure_sends_nothing_by_default(
         connector=connector,
     )
 
-    assert delivered is True, f"合成失败不该把整轮回复判成失败：{reason}"
+    assert not delivered and "未送达" in reason
+    async with session_scope() as session:
+        from ling.infra.group_budget import participation_counts
+
+        window_id = (await session.scalars(select(Window.id).where(Window.title == WINDOW_REF))).one()
+        assert (await participation_counts(session, window_id)).occupied == 0
     assert failing.calls == 1, "合成没有被尝试（那证明的不是降级，是没接线）"
     assert not connector.sent, (
         f"合成失败后偷偷补发了 {len(connector.sent)} 条："
@@ -1169,3 +1163,27 @@ async def test_生产路径传给投递的降级就是默认值(
         f"生产路径交给投递的 fallback 是 {seen[0]!r}，不是 DEFAULT_FALLBACK"
         f"（{DEFAULT_FALLBACK!r}）——接线处自己写死了值？"
     )
+
+
+@pytest.mark.parametrize(("receipt", "count", "pending"), [
+    (DeliveryState.delivered, 1, 0), (DeliveryState.failed, 0, 0), (DeliveryState.uncertain, 0, 1),
+])
+async def test_group_voice_turn_needs_a_receipt(logged_in, monkeypatch, receipt, count, pending):
+    from ling.infra.group_budget import participation_counts
+
+    class VoiceConnector(FakeConnector):
+        async def send(self, message):
+            response = await super().send(message)
+            return response.model_copy(update={"state": receipt})
+
+    _bind_tts(monkeypatch, FakeTts())
+    _give_voice(monkeypatch)
+    connector = VoiceConnector()
+    delivered, _ = await _run_reply(
+        logged_in, monkeypatch, reply_text=f"{SPEAK} 试试语音。", connector=connector,
+    )
+    assert delivered is bool(count) and len(connector.sent) == 1
+    async with session_scope() as session:
+        window_id = (await session.scalars(select(Window.id).where(Window.title == WINDOW_REF))).one()
+        counts = await participation_counts(session, window_id)
+        assert (counts.turns, counts.parts, counts.pending) == (count, count, pending)

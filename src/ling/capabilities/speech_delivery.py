@@ -217,6 +217,8 @@ class SpeechDeliveryRequest:
     window_id: str | None = None
     actions: tuple[LightInteractionAction, ...] = ()
     reply_target: ReplyTarget | None = None
+    # Separate from the stable synthesis key, used only to reconcile the same group turn.
+    group_turn_id: str | None = None
 
 
 class SpeechDelivery:
@@ -440,6 +442,7 @@ class SpeechDelivery:
             ordinal=0,
             payload_extra={
                 "message_id": request.message_id,
+                **({"group_turn_id": request.group_turn_id} if request.is_group and request.group_turn_id else {}),
                 "speech": {
                     "digest": artifact.digest,
                     "reused": artifact.reused,

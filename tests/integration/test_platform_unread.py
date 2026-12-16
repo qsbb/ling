@@ -6,7 +6,7 @@ import pytest
 from sqlalchemy import select
 
 from ling.domains.attention import DECISION_TEXT_LIMIT
-from ling.domains.attention.service import GroupAttentionScheduler
+from ling.domains.attention.service import GroupAttentionScheduler, PollResult
 from ling.domains.conversation.service import ConversationService
 from ling.infra.db import session_scope
 from ling.infra.models import Message, Window, utcnow
@@ -72,6 +72,47 @@ async def test_platform_badge_clears_on_entry_even_before_finishing_one_page(log
         assert (await db.get(Message, second)).seen_at is not None
         assert (await db.get(Message, last)).seen_at is not None
     assert await _counts(logged_in) == counts
+
+
+@pytest.mark.parametrize("withdrawn", [False, True])
+async def test_group_poll_opens_at_original_and_clears_only_on_success(logged_in: TestEnv, withdrawn: bool):
+    await _setup(logged_in)
+    for mid, text in enumerate(("上一句", "轮询选中的原件", "首屏以后的消息"), start=811):
+        event = _event_body(message_type="group", sub_type="normal", group_id=int(GROUP),
+                            message_id=mid, message=text, raw_message=text)
+        assert (await _post(logged_in, event)).json()["decision"] == "deferred_attention"
+
+    async with session_scope() as db:
+        group = (await db.scalars(select(Window).where(Window.channel == "onebot"))).one()
+        first, target, last = (await db.scalars(select(Message).where(
+            Message.window_id == group.id, Message.role == "user",
+        ).order_by(Message.sequence))).all()
+        if withdrawn:
+            target.retracted_at = utcnow()
+        router = logged_in.app.state.router
+        config = EffectiveConfig(revision=1)
+        reader = QQBrowse(group, CFG.self_id, logged_in.app.state.onebot_connector, router, config)
+        reader.viewport.size = 2
+        result = PollResult(window_id=group.id, decision="browse", target_message_id=target.id)
+        await QQBrowse.for_group_batch(db, group, result, router, config, reader, None, settings=logged_in.settings)
+
+    before = await _counts(logged_in)
+    assert before[group.id] == (2 if withdrawn else 3)
+    if withdrawn:
+        with pytest.raises(ModelError):
+            await reader.initial()
+        assert not reader.viewport.seen_message_ids
+        assert await _counts(logged_in) == before
+        return
+    page = await reader.initial()
+    assert target.text in page[0].content and last.text not in page[0].content
+    assert reader.viewport.seen_message_ids == {first.id, target.id}
+    assert (await _counts(logged_in))[group.id] == 0
+    async with session_scope() as db:
+        assert await reader.claim_group_read(db, "poll-turn")
+        assert reader.read_group_ids == (target.id,)
+        assert (await db.get(Message, last.id)).seen_at is None
+        assert (await db.get(Window, group.id)).actor_read_sequence == last.sequence
 
 
 async def test_private_entry_clears_even_when_the_newest_text_has_no_platform_id(logged_in: TestEnv):

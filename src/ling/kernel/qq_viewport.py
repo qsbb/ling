@@ -97,16 +97,17 @@ class QQViewport:
 
     @property
     def page_end_sequence(self) -> int:
-        """首屏从该会话最新消息开始取。翻历史时仍以那一页为界。"""
+        """返回当前页的末尾序号。群聊首屏可以停在本次轮询选中的原件。"""
         return self._at[1] if self._at else 0
 
-    async def _query(self, db: AsyncSession):
+    async def _query(self, db: AsyncSession, *, group_only: bool = False):
         w = await db.get(Window, self.window_id, populate_existing=True)
         if (not w or w.actor_id != self.actor_id or w.channel != "onebot" or w.archived
                 or w.contact_unavailable or not _stable_id(self.receiver)):
             return None
         parts = split_window_ref(w.platform_reference)
         if (not parts or parts[0] != self.instance or not _stable_id(parts[2])
+                or (group_only and parts[1] != "group")
                 or w.visibility != ("group_scope" if parts[1] == "group" else "subject_private")
                 or (w.platform_account_ref and w.platform_account_ref != self.receiver)):
             return None
@@ -126,6 +127,10 @@ class QQViewport:
             return None
         if parts[1] == "private":
             base = base.where(Message.sender_subject_id == w.subject_id)
+        else:
+            from ling.settings.connector_overrides import visible_group_sender
+
+            base = base.where(await visible_group_sender(db, w.id))
         if bound is not None and parts[1] == "group":
             receipt = select(OneBotRecoveryInput.ordinal).join(OneBotRecoveryRoute).where(
                 OneBotRecoveryRoute.actor_id == w.actor_id, OneBotRecoveryRoute.instance_id == w.origin_instance_id,
@@ -197,9 +202,14 @@ class QQViewport:
         return (line[0], a) if a else None
 
     async def navigate(self, db: AsyncSession, action: str = "current",
-                       message_id: str | None = None) -> dict[str, Any]:
+                       message_id: str | None = None, *, anchor_id: str | None = None) -> dict[str, Any]:
+        """Only the trusted caller may end the first group page at a local poll target."""
         unavailable = {"state": "unavailable", "messages": []}
-        q = await self._query(db)
+        if anchor_id is not None and (
+            not anchor_id or action != "current" or self._at is not None or message_id is not None
+        ):
+            return unavailable
+        q = await self._query(db, group_only=anchor_id is not None)
         if q is None or action not in {"current", "latest", "down", "up", "quote", "back"}:
             return unavailable
 
@@ -209,7 +219,12 @@ class QQViewport:
             return rows[::-1] if reverse else rows
 
         at = self._at
-        if action == "quote":
+        if anchor_id is not None:
+            # Use the very same receiver/visibility predicate for the anchor and
+            # its predecessors, in one statement. New arrivals cannot move this page.
+            end = q.with_only_columns(Message.sequence).where(Message.id == anchor_id).correlate(None).scalar_subquery()
+            rows = await get(q.where(Message.sequence <= end), reverse=True)
+        elif action == "quote":
             quoted = self._quotes.get(message_id or "")
             if not quoted:
                 return unavailable
@@ -243,6 +258,8 @@ class QQViewport:
                 rows = await get(q.where(Message.sequence.between(*at)))
 
         rows = [r for r in rows if _stable_id(r.mid, signed=True)]
+        if anchor_id is not None and (not rows or rows[-1][0].id != anchor_id):
+            return unavailable
         if not rows:
             self._quotes.clear()
             return {"state": "ok", "messages": [], "has_older": False, "has_newer": False}

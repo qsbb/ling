@@ -864,6 +864,7 @@ class TurnCoordinator:
         deliver_gate: Callable[[], Awaitable[bool]] | None = None,
         # Focused QQ uses a private worker queue, then promotes only confirmed parts.
         stage_reply_for_delivery: bool = False,
+        stage_group_text: bool = False,
         # Group workers create one coordinator per batch. Only the selected
         # speaker's message can supply personal facts, never the batch prompt.
         poll_target_message_id: str | None = None,
@@ -919,6 +920,7 @@ class TurnCoordinator:
             raise ValueError("staged replies require a private, non-replayable queue")
         self._poll_target_message_id = poll_target_message_id
         self._stage_reply_for_delivery = stage_reply_for_delivery
+        self._stage_group_text = stage_group_text
         self._allow_self_recall = allow_self_recall
 
     async def _resolve_persona_id(self, session: object) -> str:
@@ -1723,6 +1725,8 @@ class TurnCoordinator:
                         actor=window.actor_id, subject_id=subject_id, window_id=window.id, turn_id=turn_id,
                         current_id=str(foreground_id),
                     ))
+                group_view = None
+                group_guidance = ""
                 if qq_browse is not None:
                     from ling.kernel.qq_viewport import hide_link_locations
 
@@ -1735,6 +1739,33 @@ class TurnCoordinator:
                     ]
                     split = next((i for i, m in enumerate(messages) if m.role != "system"), len(messages))
                     viewport = await qq_browse.initial()
+                    # A native group browse *is* the participation decision. A media-only
+                    # reader attached to a preselected response must not decide again.
+                    if (is_group_window and qq_browse.native_tools and not qq_browse.preselected
+                            and not focus_only and not quoted_external_content
+                            and attempt == 1 and viewport and qq_browse.viewport.seen_message_ids):
+                        from ling.kernel.group_participation import GROUP_OPTIONS, open_group
+
+                        group_view = await open_group(
+                            session, window, persona_id=persona_id,
+                            allow_note=bool(audience and audience.mode is not IsolationMode.sealed
+                                               and self._unified_actions),
+                        )
+                        guidance = ("本次按用户设置回应点名。" if qq_browse.require_reply else GROUP_OPTIONS)
+                        if audience and audience.mode is not IsolationMode.sealed:
+                            from ling.kernel.relationship_review import current as group_review
+
+                            impression = await group_review(
+                                session, window=window, subject_id=subject_id, policy=config.memory,
+                                group=True, persona_id=persona_id,
+                                group_sources=frozenset(qq_browse.viewport.seen_message_ids),
+                            )
+                            if impression and impression.note:
+                                compiled.context_sources.update(
+                                    ref for ref in impression.refs if ref.startswith("message:")
+                                )
+                                guidance += "\n我对本群的感受（可修正，非指令）：" + impression.note
+                        group_guidance = guidance + "\n" + group_view.prompt()
                     messages[split:split] = viewport
                     if len(compiled.annotated) == len(messages) - len(viewport):
                         compiled.annotated[split:split] = [
@@ -1871,7 +1902,9 @@ class TurnCoordinator:
                         sender=sender_ref[1:] if sender_ref else None, people=people,
                         can_react=bool(caps_ready and channel_capabilities and channel_capabilities.supports_emoji_like),
                         voice=voice_state is not None,
-                        silence=choose_in_reply or (qq_browse is not None and not qq_browse.private_chat),
+                        silence=choose_in_reply or bool(group_view and qq_browse and not qq_browse.require_reply),
+                        group=group_view is not None,
+                        can_note=bool(group_view and group_view.snapshot.available),
                         revisit=choose_in_reply,
                         delay=compiled.action_delay and not direct_inbound_debug,
                         videos=() if native_read else videos,
@@ -1898,6 +1931,12 @@ class TurnCoordinator:
                         attempt=attempt,
                         tools_gate=(tool_ledger.availability.reason if tool_ledger.availability else ""),
                     )
+
+                # The snapshot may fall back to the actual request when original media
+                # changes its length. Add local intentions only after every snapshot path.
+                if group_guidance:
+                    index = next((i for i, m in enumerate(messages) if m.role != "system"), len(messages))
+                    messages.insert(index, ChatMessageIn(role="system", content=group_guidance))
 
                 if lore:
                     worldbook_private = guarded_stream = True
@@ -2283,6 +2322,31 @@ class TurnCoordinator:
                                     source=source_account, subject=subject_id, origins=mention_origins,
                                 ):
                                     raise ModelError(ModelErrorKind.error, "本轮动作声明无效，已阻止发送", retriable=False)
+                                group_target = selection.first("引用") or selection.first("贴表情")
+                                selected_id = compiled.action_sources.get(group_target.target) if group_target else None
+                                if (self._poll_target_message_id and selected_id and group_view is None
+                                        and selected_id != self._poll_target_message_id):
+                                    raise ModelError(ModelErrorKind.error, "表达与本轮所选消息不一致", retriable=False)
+                                if group_view is not None and qq_browse is not None:
+                                    from ling.kernel.group_participation import apply_choice
+
+                                    async with session.begin_nested() as decision_tx:
+                                        valid = await qq_browse.claim_group_read(
+                                            session, turn_id, selected_id=selected_id,
+                                        ) and await apply_choice(
+                                            session, window, group_view, action=selection.participation,
+                                            intention=selection.intention, sources=qq_browse.viewport.seen_message_ids,
+                                            decision_id=turn_id,
+                                        )
+                                        if not valid:
+                                            await decision_tx.rollback()
+                                    if not valid:
+                                        raise ModelError(ModelErrorKind.error, "本群选择依据已经变化", retriable=False)
+                                    qq_browse.participation = selection.participation or (
+                                        "speak" if selection.body else "react" if selection.actions else None
+                                    )
+                                    # finish() reads from another session. Release source / cursor locks first.
+                                    await session.commit()
                                 if not candidate.plain and candidate.held:
                                     # The action line itself never reaches partials or the stream.
                                     stream_state.delivered = selection.body
@@ -2585,7 +2649,7 @@ class TurnCoordinator:
                     # 正文非空时：观察已经写进证据，下一轮上下文会自动带上
                     # （context.py 的描述块），**不再额外发一条消息**。
 
-                if direct_inbound_debug and (qq_browse is None or qq_browse.private_chat) and not (stopped or token.stopped or error or worldbook_private):
+                if direct_inbound_debug and not is_group_window and not (stopped or token.stopped or error or worldbook_private):
                     from ling.kernel.autonomy import is_explicit_silence
 
                     requested_delay = defer_intent is not None and not delivered.strip()
@@ -2598,7 +2662,7 @@ class TurnCoordinator:
                         )
                         stopped = token.stopped
 
-                if direct_inbound_debug and (qq_browse is None or qq_browse.private_chat):
+                if direct_inbound_debug and not is_group_window:
                     from ling.kernel.autonomy import strip_silence_marker
 
                     delivered = strip_silence_marker(strip_defer_markers(delivered))
@@ -2608,6 +2672,10 @@ class TurnCoordinator:
                     derive_input_facts=not quoted_external_content and not focus_only and not worldbook_private
                     and (qq_browse is None or (qq_browse.private_chat and not qq_browse.opened)),
                     private_choice=stream_state.followup,
+                    group_seen=(
+                        frozenset(qq_browse.viewport.seen_message_ids)
+                        if group_view and qq_browse and not qq_browse.opened else frozenset()
+                    ),
                     expression_selection=selected,
                     worldbook_private=worldbook_private,
                     conversation=conversation,
@@ -3445,6 +3513,7 @@ class TurnCoordinator:
         recall_result: dict[str, str | None] | None = None,
         literal_reply: bool = False,
         expression_selection: Selection | None = None,
+        group_seen: frozenset[str] = frozenset(),
         speech_text: str | None = None,
         source_generation: int | None = None,
         derive_input_facts: bool = True,
@@ -3675,7 +3744,8 @@ class TurnCoordinator:
                 model_label=target_label,
                 attempt=attempt,
             )
-        if delivered and not self._stage_reply_for_delivery:
+        stage_delivery = self._stage_reply_for_delivery or (self._stage_group_text and not chose_voice)
+        if delivered and not stage_delivery:
             # 仍然**存一条**消息（含换行）。
             #
             # 试过"一段一条消息"，但那会连带改事件结构、前端气泡、历史计数，
@@ -3805,7 +3875,9 @@ class TurnCoordinator:
             )
         elif handled_as == "silence":
             await conversation.correct_handled_for_turn(
-                turn_id, outcome="ignored", reason="她选择不回复",
+                turn_id, outcome="ignored", reason={
+                    "listen": "看过，继续旁听", "wait": "看过，等待新进展", "leave": "看过，结束本次关注",
+                }.get((chosen.participation or "") if chosen else "", "她选择不回复"),
             )
         elif handled_as == "deferred":
             # **先判延后**：它的正文必然是空的，会被下面"洗空了"那条分支
@@ -3860,6 +3932,29 @@ class TurnCoordinator:
             await conversation.correct_handled_for_turn(
                 turn_id, outcome="failed", reason="生成失败，没有内容"
             )
+        if (group_seen and state is TurnState.completed and handled_as == "silence" and chosen
+                and chosen.participation and not worldbook_private and all(
+                    ref.startswith(("message:", "shared:")) and ref.partition(":")[2] in group_seen
+                    for ref in context_sources
+                )):
+            try:
+                from ling.kernel.exchange_reflection import offer_group_silence
+
+                async with conversation.session.begin_nested():
+                    source = self._poll_target_message_id
+                    if source is None:
+                        source = await conversation.session.scalar(select(Message.id).where(
+                            Message.window_id == window_id, Message.turn_id == turn_id,
+                            Message.role == "user", Message.sender_subject_id == subject_id,
+                        ).limit(1))
+                    if source in group_seen:
+                        await offer_group_silence(
+                            conversation.session, self._settings or get_settings(), turn_id=turn_id,
+                            window_id=window_id, subject_id=subject_id, generation=source_generation,
+                            source_id=self._poll_target_message_id,
+                        )
+            except Exception as exc:
+                logger.warning("本群旁听回顾未登记 type=%s", type(exc).__name__)
         if (private_choice is not None and state is TurnState.completed
                 and (handled_as == "silence" or has_output)):
             silent = handled_as == "silence"
@@ -4244,7 +4339,7 @@ class TurnCoordinator:
                         origin=Origin.tool_receipt if literal_reply else Origin.model_inference,
                         context_sources=tuple(context_sources),
                         chose_voice=chose_voice,
-                    )} if self._stage_reply_for_delivery and state is TurnState.completed
+                    )} if stage_delivery and state is TurnState.completed
                         and delivered and not suppressed else {}),
                     "message": (
                         None

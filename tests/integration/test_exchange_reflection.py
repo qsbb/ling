@@ -80,7 +80,7 @@ class Script:
             assert not kwargs.get("tools") and kwargs.get("allow_fallback") is False
             obj = self.answers.pop(0)
             answer = obj if isinstance(obj, str) else json.dumps(obj, ensure_ascii=False)
-        elif profile == "life.action":
+        elif profile in {"life.action", "dialogue.group"}:
             answer = json.dumps({"respond": not self.silent and (VIEW not in prompt or "想让你听听" in prompt or "帮我想" in prompt), "reason": "先听一听"})
         elif self.silent:
             answer = "<SILENCE/>"

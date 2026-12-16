@@ -206,6 +206,12 @@ async function renderPanel(options: FakeOptions = {}) {
 /* ------------------------------------------------------------ 纯逻辑 */
 
 describe('groupCulture helpers', () => {
+  it('does not present an interest signal as a decision to send', () => {
+    expect(formatGroupDecision({ decision: 'consider', score: 1, reason_code: 'group_scene' })).toBe(
+      '交给角色判断 · 群聊动态',
+    );
+  });
+
   it('formats a group_interest_decided payload', () => {
     expect(formatGroupDecision({ decision: 'light_react', score: 0.42, reason_code: 'light_interest' })).toBe(
       '群聊决策: light_react · score=0.42 · 有点兴趣',

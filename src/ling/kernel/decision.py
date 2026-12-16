@@ -1,16 +1,7 @@
-"""DecisionEngine：一轮对话该"回答 / 澄清 / 沉默 / 延后"。
+"""私聊与群聊的基线选择。
 
-设计文档 §6.1 明确候选集合；§1 第 7 条要求**确定性代码最终裁决**，
-模型只能提出候选。因此本模块的顺序是：
-
-1. **硬规则**：必须答 / 必须不答——不看模型意见
-2. **弹性区间**：可答可不答时，才允许模型（小模型）判断
-3. 任何一步失败都退回确定性默认值，不让模型故障变成"乱说话"或"永久沉默"
-
-关键约束：
-- 私聊里用户直接对角色说话，默认**必须答**（不回是失礼）
-- 群聊里没被点名、没有明确指向时，默认**沉默**（宁可少说，不刷屏）
-- 沉默不是丢弃：消息仍落库，只是不产生 actor 回复
+窗口发言预算等可核实的约束由程序执行。用户是否要求必回、是否可稍后处理和
+模型是否愿意参与由 AutonomyTurnService 结合生效设置判断。
 """
 
 from __future__ import annotations
@@ -114,7 +105,10 @@ def classify_text(text: str, *, display_name: str | None = None) -> tuple[bool, 
     stripped = (text or "").strip()
     if not stripped:
         return False, False, False
-    names = (*_NAMES, display_name) if display_name else _NAMES
+    # 只有缺少运行时人设的历史调用沿用旧称呼。明确空名不再匹配任何称呼。
+    names = _NAMES if display_name is None else (display_name.strip(),)
+    if not names[0]:
+        return bool(_QUESTION_PATTERNS.search(stripped)), False, False
     aliases = "|".join(re.escape(name) for name in names)
     calls = re.finditer(
         rf"(?:^|[\s，。！、,:：?？!])(?:{aliases})(?=$|[\s，。！、,:：?？!]|你)",
@@ -132,11 +126,7 @@ def classify_text(text: str, *, display_name: str | None = None) -> tuple[bool, 
 
 
 class DecisionEngine:
-    """确定性裁决 + 可选的模型弹性判断。
-
-    本类不调用模型；``decide`` 只给硬结论。需要模型参与的"可答可不答"
-    由调用方拿 ``DecisionResult.hard == False`` 后再问 ``dialogue.group``。
-    """
+    """计算基线和预算限制。是否交给模型由当前窗口的策略决定。"""
 
     def decide(self, ctx: DecisionContext) -> DecisionResult:
         # ---------- 私有对话：直接对角色说话 ----------
@@ -163,11 +153,11 @@ class DecisionEngine:
                 silent_ack="react",
             )
 
-        # 被点名/被明确要求：必须答（豁免频率限制）
+        # 点名优先处理并豁免普通发言预算。是否必回仍取决于显式设置。
         if ctx.mentioned or ctx.explicitly_asked:
             return DecisionResult(
                 decision=TurnDecision.reply,
-                reason="群里被点名或明确要求回答，必须回应（豁免频率限制）",
+                reason="群里被点名，按本群回应设置处理",
                 skip_code="group_mentioned",
             )
 
