@@ -16,6 +16,7 @@ const names = {
   wardrobe: '衣柜', web: '浏览', calendar: '日历', books: '知识库',
 };
 type App = keyof typeof names;
+export type DormApp = App;
 type Mode = 'room' | 'apps';
 const groups: [string, App[]][] = [
   ['通讯', ['qq', 'wx', 'sessions']],
@@ -111,7 +112,7 @@ async function read(id: App, owner: boolean, signal: AbortSignal): Promise<Conte
     for (const slot of day.segments) {
       if (slot.status !== 'current' || !slot.is_leaf) continue;
       const range = formatRangeInZone(slot.display_start_at, slot.display_end_at, day.display_timezone);
-      rows.push({ id: slot.segment_id, title: slot.title, meta: range + ' · 计划',
+      rows.push({ id: slot.segment_id, title: slot.title, meta: range + (slot.commitment_level === 'confirmed' ? ' · 已约定' : ' · 计划'),
         ref: !slot.anchor_kind && slot.commitment_level === 'tentative' ? 'schedule_segment:' + slot.segment_id : undefined });
       for (const draft of creative?.drafts ?? []) {
         if (draft.origin?.segment_id === slot.segment_id) {
@@ -173,8 +174,30 @@ function ContentList({ id, owner, open, expanded }: {
   </>;
 }
 
+export function DormPreview({ id, owner, select, open, dismiss }: {
+  id: App;
+  owner: boolean;
+  select: (key: App) => void;
+  open: (key: App) => void;
+  dismiss: () => void;
+}) {
+  if (!available(id, owner)) return null;
+  return (
+    <section className="dorm dw-detail" aria-label={names[id]}>
+      <header>
+        <h2><Glyph id={id} />{names[id]}</h2>
+        <button className="dw-more" onClick={() => open(id)}>打开 ↗</button>
+        <button className="dw-close" aria-label="关闭物件详情" onClick={dismiss}>×</button>
+      </header>
+      <div className="dorm-content" key={id + String(owner)}>
+        <ContentList id={id} owner={owner} open={select} expanded={false} />
+      </div>
+    </section>
+  );
+}
+
 // Lives in the signed-in shell. Only geometry and navigation survive a page change.
-export type DormMemory = { camera: { current: Camera | null }; room?: App; apps?: App };
+export type DormMemory = { compact?: boolean; camera: { current: Camera | null }; room?: App; apps?: App };
 
 export default function Dorm({ mode, app, owner, memory }: {
   mode: Mode; app: string | null; owner: boolean; memory?: DormMemory;

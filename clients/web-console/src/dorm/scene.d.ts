@@ -5,6 +5,7 @@ export type Camera = { angle: number; zoom: number; pitch: number; dx: number; d
 export type Scene = { selection(key: string): void; dispose(): void };
 export function mountScene(root: HTMLElement, options: {
   owner: boolean;
+  embedded?: boolean;
   camera: RefObject<Camera | null>;
   open(key: ObjectKey, x: number, y: number): void;
   select(key: ObjectKey): void;

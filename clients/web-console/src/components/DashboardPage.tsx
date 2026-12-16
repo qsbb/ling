@@ -3,6 +3,8 @@
  * 每块标注采集时刻 as_of，区分 empty 与 unavailable，候选不等于已发送。
  */
 import { lazy, Suspense, createContext, useContext, useCallback, useEffect, useRef, useState } from 'react';
+import { DashboardRoom } from './DashboardRoom';
+import { RecentStories } from './DashboardStories';
 import type { DormMemory } from '../dorm/Dorm';
 import { navigate, useLocationHref } from '../route';
 import { api } from '../api';
@@ -476,9 +478,10 @@ export function intentTeaserSourceLabel(value: unknown): string {
 const MISSING_SECTION: DashboardSection = { status: 'unavailable', as_of: '' };
 
 // 摘要未选中时段，不等同于全天没有日程。
-export function TodayOutlineBody({ data, hasAppointments = false }: {
+export function TodayOutlineBody({ data, hasAppointments = false, onCalendar }: {
   data: Record<string, unknown>;
   hasAppointments?: boolean;
+  onCalendar?: () => void;
 }): React.ReactElement {
   const outline = data as unknown as Partial<TodayOutlineOut>;
   const state = String(outline.state ?? '');
@@ -519,7 +522,13 @@ export function TodayOutlineBody({ data, hasAppointments = false }: {
               <span className={`dash-list__kind dash-relation dash-relation--${item.relation}`}>
                 {relationLabel(item.relation)}
               </span>
-              <span className="dash-list__text">{item.title}</span>
+              <span className="dash-list__text">
+                {item.relation === 'anchor' && onCalendar ? (
+                  <button className="day-appointment" onClick={onCalendar} title="在小屋日历中查看">
+                    {item.title} <span aria-hidden="true">›</span>
+                  </button>
+                ) : item.title}
+              </span>
               <span className="dash-list__meta">
                 {fmt(item.start_at)}–{fmt(item.end_at)}
               </span>
@@ -567,6 +576,8 @@ export function IntentTeaserBody({ data }: { data: Record<string, unknown> }): R
  */
 export function DashboardBody({
   data,
+  owner = false,
+  roomMemory,
   onOpenNow,
   onOpenChat,
   onOpenSettings,
@@ -576,6 +587,8 @@ export function DashboardBody({
   loadingDetails = false,
 }: {
   data: DashboardPayload;
+  owner?: boolean;
+  roomMemory?: DormMemory;
   onOpenNow: () => void;
   onOpenChat: () => void;
   onOpenSettings: () => void;
@@ -588,247 +601,271 @@ export function DashboardBody({
   const outline: DashboardSection = s.today_outline ?? MISSING_SECTION;
   const intent: DashboardSection = s.intent_teaser ?? MISSING_SECTION;
   const appointments = s.agenda?.status === 'ok' ? s.agenda.data?.appointments : null;
+  const presence = s.presence?.status === 'ok' ? s.presence.data : null;
+  const affect = s.affect?.status === 'ok' ? s.affect.data : null;
+  const availability = presence && AVAILABILITY_LABEL[String(presence.availability)];
+  const pending = s.proactive?.status === 'ok' ? Number(s.proactive.data?.pending_count ?? 0) : 0;
+  const status = useRef<HTMLDetailsElement>(null);
   const bound = s.connectivity?.data?.bound_model_roles;
   const needsModel = s.connectivity?.status === 'ok' && Array.isArray(bound)
     && !bound.includes('dialogue.fast') && !bound.includes('dialogue.deep');
   return (
     <SnapshotTime.Provider value={data}>
-    <div className="dash-board">
-      {needsModel ? (
-        <div className="dash-jump" role="status">
-          <span>尚未绑定对话模型，聊天可能无法回复。</span>
-          <button type="button" className="dash__refresh" onClick={onOpenModel ?? onOpenSettings}>去配置模型</button>
-        </div>
-      ) : null}
-      <div className="dash-board__main">
-      <section className="dash-board__stream dash-board__current" aria-label="她现在怎样">
-      <div className="dash-board__actions">
-        <DashboardZone id="now" title="她现在怎样" />
-        <button type="button" className="button" onClick={onOpenChat}>去聊天</button>
-      </div>
-      <Card title="此刻" section={s.activity} renderWhenEmpty onRetry={onRetry}>
-        {(d) => {
-          if (s.activity?.status === 'empty') return <CurrentScene presence={s.presence} />;
-          const kind = String(d.kind ?? '');
-          const label = /\p{Script=Han}/u.test(kind) ? kind : activityName(kind);
-          const running = d.state === 'running' && label !== '活动记录';
-          return (
-            <>
-              <p className="dash-now__line">
-                {running ? (
-                  <strong>正在<span>{label}</span></strong>
-                ) : (
+      <div className="dash-board">
+        {needsModel ? (
+          <div className="dash-jump" role="status">
+            <span>尚未绑定对话模型，聊天可能无法回复。</span>
+            <button type="button" className="dash__refresh" onClick={onOpenModel ?? onOpenSettings}>去配置模型</button>
+          </div>
+        ) : null}
+        <DashboardRoom
+          owner={owner}
+          memory={roomMemory}
+          data={data}
+          now={<>
+            <div className="dash-board__actions">
+              <DashboardZone id="now" title="此刻" />
+              {!needsModel && availability && (
+                <span className={'availability ' + String(presence?.availability)}>{availability}</span>
+              )}
+              {!needsModel && <button type="button" className="button day-chat" onClick={onOpenChat}>去聊天</button>}
+            </div>
+            <div className="day-intro">
+              <Card title="此刻" section={s.activity} renderWhenEmpty onRetry={onRetry}>
+                {(d) => {
+                  if (s.activity?.status === 'empty') return <CurrentScene presence={s.presence} />;
+                  const kind = String(d.kind ?? '');
+                  const label = /\p{Script=Han}/u.test(kind) ? kind : activityName(kind);
+                  const running = d.state === 'running' && label !== '活动记录';
+                  return (
+                    <>
+                      <p className="dash-now__line">
+                        {running ? (
+                          <strong>正在<span>{label}</span></strong>
+                        ) : (
+                          <>
+                            <strong>{STATE_LABEL[String(d.state)] ?? '活动记录'}</strong>
+                            {label !== '活动记录' ? <span>{label}</span> : null}
+                          </>
+                        )}
+                        <span className="dash-now__kind">{factOriginLabel(String(d.origin ?? ''))}</span>
+                      </p>
+                      {d.place_id || d.started_at ? (
+                        <p className="dash-card__muted">
+                          {[d.place_id === 'home' ? '家中' : d.place_id,
+                            d.started_at && formatInZone(String(d.started_at), data.timezone) + ' 开始'].filter(Boolean).join(' · ')}
+                        </p>
+                      ) : null}
+                    </>
+                  );
+                }}
+              </Card>
+              {affect?.emotion ? (
+                <p className="day-thought">
+                  <span>{emotionLabel(affect.emotion)}</span>
+                  {affect.cause ? <span>{String(affect.cause)}</span> : null}
+                </p>
+              ) : null}
+            </div>
+            {/*
+              媒体活动与手机状态相互独立。
+            */}
+            {s.media && s.media.status !== 'empty' ? (
+              <Card title="正在忙什么" span={6} section={s.media} onRetry={onRetry}>
+                {(d) => <MediaBody data={d} />}
+              </Card>
+            ) : null}
+            {pending > 0 && (
+              <button className="day-warn" onClick={() => {
+                if (status.current?.open) status.current.scrollIntoView({ block: 'nearest' });
+                else if (status.current) status.current.open = true;
+              }}>
+                {pending} 条主动联系候选，尚未发送 ›
+              </button>
+            )}
+          </>}
+          schedule={calendar => (
+            <section className="dash-board__stream" aria-label="接下来">
+              <div className="dash-board__actions">
+                <DashboardZone id="next" title="今天的安排" />
+                <button type="button" className="dash__refresh" onClick={onOpenNow}>查看世界</button>
+              </div>
+
+              <Card title="今天的安排" section={outline} renderWhenEmpty onRetry={onRetry}>
+                {(d) => <TodayOutlineBody data={d} onCalendar={calendar} hasAppointments={Array.isArray(appointments) && appointments.length > 0} />}
+              </Card>
+
+              {hasAgenda(s.agenda) ? (
+                <Card title="单独登记" section={s.agenda} renderWhenEmpty onRetry={onRetry}>
+                  {(d) => <AgendaBody data={d} />}
+                </Card>
+              ) : null}
+
+              <Card
+                title="未来意向"
+                span={12}
+                section={intent}
+                renderWhenEmpty
+                onRetry={onRetry}
+              >
+                {(d) => <IntentTeaserBody data={d} />}
+              </Card>
+            </section>
+          )}
+          recent={(
+            <section className="dash-board__stream" data-zone="records" aria-label="近期生活">
+              <Card title="近期生活" section={s.timeline} loading={loadingDetails} onRetry={onRetry}
+                action={{ label: '查看日记 ›', onClick: () => navigate('/world?tab=diary') }}>
+                {d => <RecentStories items={((d.items as Record<string, unknown>[]) ?? []).slice(0, CARD_LIST_PREVIEW)}
+                  timezone={data.timezone} />}
+              </Card>
+            </section>
+          )}
+        >
+          <details className="dash-board__details" ref={status}>
+            <summary>状态详情</summary>
+            <div className="dash-board__current">
+              <Card title="可用性" span={3} section={s.presence} onRetry={onRetry}>
+                {(d) => (
+                  <p className="dash-now__line">
+                    <strong>{AVAILABILITY_LABEL[String(d.availability)] ?? '未知'}</strong>
+                    <span className="dash-now__kind">
+                      精力 {String(d.energy ?? '?')} · 社交负担 {String(d.social_load ?? '?')}
+                    </span>
+                  </p>
+                )}
+              </Card>
+
+              <Card title="情绪" span={3} section={s.affect} onRetry={onRetry}>
+                {(d) => (
                   <>
-                    <strong>{STATE_LABEL[String(d.state)] ?? '活动记录'}</strong>
-                    {label !== '活动记录' ? <span>{label}</span> : null}
+                    <p className="dash-now__line">
+                      <strong>{emotionLabel(d.emotion)}</strong>
+                      <span className="dash-now__kind">
+                        强度 {Math.round(Number(d.intensity ?? 0) * 100)}%
+                      </span>
+                    </p>
+                    {d.cause ? <p className="dash-card__muted">因为：{String(d.cause)}</p> : null}
                   </>
                 )}
-                <span className="dash-now__kind">{factOriginLabel(String(d.origin ?? ''))}</span>
-              </p>
-              {d.place_id ? <p className="dash-card__muted">地点 · {d.place_id === 'home' ? '家中' : String(d.place_id)}</p> : null}
-            </>
-          );
-        }}
-      </Card>
+              </Card>
 
-      <Card title="可用性" span={3} section={s.presence} onRetry={onRetry}>
-        {(d) => (
-          <p className="dash-now__line">
-            <strong>{AVAILABILITY_LABEL[String(d.availability)] ?? '未知'}</strong>
-            <span className="dash-now__kind">
-              精力 {String(d.energy ?? '?')} · 社交负担 {String(d.social_load ?? '?')}
-            </span>
-          </p>
-        )}
-      </Card>
+              <Card title="手机" span={6} section={s.phone} renderWhenEmpty onRetry={onRetry}>
+                {(d) => <PhoneBody data={d} asOf={s.phone?.as_of || data.generated_at} timezone={data.timezone} />}
+              </Card>
 
-      <Card title="情绪" span={3} section={s.affect} onRetry={onRetry}>
-        {(d) => (
-          <>
-            <p className="dash-now__line">
-              <strong>{emotionLabel(d.emotion)}</strong>
-              <span className="dash-now__kind">
-                强度 {Math.round(Number(d.intensity ?? 0) * 100)}%
-              </span>
-            </p>
-            {d.cause ? <p className="dash-card__muted">因为：{String(d.cause)}</p> : null}
-          </>
-        )}
-      </Card>
+              {/*
+                没有候选时也照常渲染：`empty` 分支的载荷里带着门控（能不能发、为什么
+                不能发），用一句"没有待处理的候选"盖掉它，就等于把「渠道不支持主动
+                联系」这件事藏起来了。
+              */}
+              <Card title="主动联系" span={6} section={s.proactive} loading={loadingDetails} renderWhenEmpty onRetry={onRetry}>
+                {(d) => {
+                  const pending = Number(d.pending_count ?? 0);
+                  const draft = (d.top as Record<string, unknown> | null)?.draft_text;
+                  return (
+                    <>
+                      <p className="dash-now__line">
+                        {pending > 0 ? (
+                          <strong>{pending} 条候选</strong>
+                        ) : <span className="dash-card__muted">暂无待发消息</span>}
+                        <span className="dash-now__kind">{proactiveDeliveryLine(d)}</span>
+                      </p>
+                      {typeof draft === 'string' && draft.trim() ? (
+                        <p className="dash-quote">“{draft}”</p>
+                      ) : null}
+                    </>
+                  );
+                }}
+              </Card>
+            </div>
+          </details>
+          <details className="dash-board__details">
+            <summary>记忆与关系</summary>
+            <div className="dash-board__main">
+              <Card title="最近记住的事" span={6} section={s.memories} loading={loadingDetails} onRetry={onRetry}>
+                {(d) => {
+                  const items = (d.items as Array<Record<string, unknown>>) ?? [];
+                  return (
+                    <ul className="dash-list">
+                      {items.slice(0, CARD_LIST_PREVIEW).map((m) => (
+                        <li key={String(m.memory_id)} className="dash-list__row">
+                          <span className="dash-list__kind">{String(m.kind ?? '')}</span>
+                          <span className="dash-list__text">{String(m.text ?? '')}</span>
+                          <span className="dash-list__meta">
+                            {ORIGIN_LABEL[String(m.origin)] ?? String(m.origin ?? '')}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  );
+                }}
+              </Card>
 
-      <Card title="手机" span={6} section={s.phone} renderWhenEmpty onRetry={onRetry}>
-        {(d) => <PhoneBody data={d} asOf={s.phone?.as_of || data.generated_at} timezone={data.timezone} />}
-      </Card>
+              <Card
+                title="关系"
+                span={12}
+                section={s.relationship} loading={loadingDetails}
+                onRetry={onRetry}
+                action={{ label: '查看关系', onClick: onOpenRelationships ?? onOpenSettings }}
+              >
+                {(d) => (
+                  <>
+                    <p className="dash-now__line">
+                      <strong>熟悉度 {Number(d.familiarity ?? 0).toFixed(2)}</strong>
+                      <span className="dash-now__kind">信任 {Number(d.trust ?? 0).toFixed(2)}</span>
+                    </p>
+                    <p className="dash-card__muted">
+                      最近互动 · {d.last_interaction_at ? formatDayTimeInZone(String(d.last_interaction_at), data.timezone) : '还没有'}
+                    </p>
+                  </>
+                )}
+              </Card>
+            </div>
+          </details>
 
-      {/*
-        媒体活动与手机状态相互独立。
-      */}
-      {s.media && s.media.status !== 'empty' ? (
-        <Card title="正在忙什么" span={6} section={s.media} onRetry={onRetry}>
-          {(d) => <MediaBody data={d} />}
-        </Card>
-      ) : null}
-
-      {/*
-        没有候选时也照常渲染：`empty` 分支的载荷里带着门控（能不能发、为什么
-        不能发），用一句"没有待处理的候选"盖掉它，就等于把「渠道不支持主动
-        联系」这件事藏起来了。
-      */}
-      <Card title="主动联系" span={6} section={s.proactive} loading={loadingDetails} renderWhenEmpty onRetry={onRetry}>
-        {(d) => {
-          const pending = Number(d.pending_count ?? 0);
-          const draft = (d.top as Record<string, unknown> | null)?.draft_text;
-          return (
-            <>
-              <p className="dash-now__line">
-                {pending > 0 ? (
-                  <strong>{pending} 条候选</strong>
-                ) : <span className="dash-card__muted">暂无待发消息</span>}
-                <span className="dash-now__kind">{proactiveDeliveryLine(d)}</span>
-              </p>
-              {typeof draft === 'string' && draft.trim() ? (
-                <p className="dash-quote">“{draft}”</p>
-              ) : null}
-            </>
-          );
-        }}
-      </Card>
-      </section>
-
-      <section className="dash-board__stream" aria-label="接下来">
-      <div className="dash-board__actions">
-        <DashboardZone id="next" title="接下来" />
-        <button type="button" className="dash__refresh" onClick={onOpenNow}>查看世界</button>
+          <details className="dash-board__details" open={s.connectivity?.status === 'unavailable' || undefined}>
+            <summary data-zone="connectivity">连接状态</summary>
+            <Card
+              title="渠道与模型"
+              span={12}
+              id="dash-connectivity"
+              section={s.connectivity} loading={loadingDetails}
+              onRetry={onRetry}
+              action={{ label: '去设置', onClick: onOpenSettings }}
+            >
+              {(d) => {
+                const channels = (d.channels as Array<Record<string, unknown>>) ?? [];
+                const bound = (d.bound_model_roles as string[]) ?? [];
+                return (
+                  <>
+                    <ul className="dash-list">
+                      {channels.map((ch) => (
+                        <li key={String(ch.channel)} className="dash-list__row">
+                          <span className="dash-list__kind">{String(ch.channel)}</span>
+                          <span className="dash-list__text">
+                            {ch.configured ? '已配置' : `未配置${ch.reason ? `（${String(ch.reason)}）` : ''}`}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                    <p className="dash-card__muted">
+                      {bound.length > 0
+                        ? `已绑定模型职责：${bound.join('、')}`
+                        : '尚未绑定模型职责。'}
+                    </p>
+                    {bound.length === 0 ? (
+                      <button type="button" className="button" onClick={onOpenSettings}>
+                        去配置模型
+                      </button>
+                    ) : null}
+                  </>
+                );
+              }}
+            </Card>
+          </details>
+        </DashboardRoom>
       </div>
-
-      <Card title="今天的安排" section={outline} renderWhenEmpty onRetry={onRetry}>
-        {(d) => <TodayOutlineBody data={d} hasAppointments={Array.isArray(appointments) && appointments.length > 0} />}
-      </Card>
-
-      {hasAgenda(s.agenda) ? (
-        <Card title="单独登记" section={s.agenda} renderWhenEmpty onRetry={onRetry}>
-          {(d) => <AgendaBody data={d} />}
-        </Card>
-      ) : null}
-
-      <Card
-        title="未来意向"
-        span={12}
-        section={intent}
-        renderWhenEmpty
-        onRetry={onRetry}
-      >
-        {(d) => <IntentTeaserBody data={d} />}
-      </Card>
-      </section>
-      </div>
-
-      <section className="dash-board__stream" data-zone="records" aria-label="近期生活">
-      <Card title="近期生活" span={6} section={s.timeline} loading={loadingDetails} onRetry={onRetry}>
-        {(d) => {
-          const items = (d.items as Array<Record<string, unknown>>) ?? [];
-          return (
-            <ul className="dash-list">
-              {items.slice(0, CARD_LIST_PREVIEW).map((e) => (
-                <li key={String(e.experience_id)} className="dash-list__row">
-                  <span className="dash-list__kind">{formatDayTimeInZone(String(e.occurred_at ?? ''), data.timezone)}</span>
-                  <span className="dash-list__text">{String(e.summary ?? '')}</span>
-                  <span className="dash-list__meta">
-                    {ORIGIN_LABEL[String(e.origin)] ?? String(e.origin ?? '')}
-                  </span>
-                </li>
-              ))}
-            </ul>
-          );
-        }}
-      </Card>
-      </section>
-
-      <details className="dash-board__details">
-      <summary>记忆与关系</summary>
-      <div className="dash-board__main">
-      <Card title="最近记住的事" span={6} section={s.memories} loading={loadingDetails} onRetry={onRetry}>
-        {(d) => {
-          const items = (d.items as Array<Record<string, unknown>>) ?? [];
-          return (
-            <ul className="dash-list">
-              {items.slice(0, CARD_LIST_PREVIEW).map((m) => (
-                <li key={String(m.memory_id)} className="dash-list__row">
-                  <span className="dash-list__kind">{String(m.kind ?? '')}</span>
-                  <span className="dash-list__text">{String(m.text ?? '')}</span>
-                  <span className="dash-list__meta">
-                    {ORIGIN_LABEL[String(m.origin)] ?? String(m.origin ?? '')}
-                  </span>
-                </li>
-              ))}
-            </ul>
-          );
-        }}
-      </Card>
-
-      <Card
-        title="关系"
-        span={12}
-        section={s.relationship} loading={loadingDetails}
-        onRetry={onRetry}
-        action={{ label: '查看关系', onClick: onOpenRelationships ?? onOpenSettings }}
-      >
-        {(d) => (
-          <>
-            <p className="dash-now__line">
-              <strong>熟悉度 {Number(d.familiarity ?? 0).toFixed(2)}</strong>
-              <span className="dash-now__kind">信任 {Number(d.trust ?? 0).toFixed(2)}</span>
-            </p>
-            <p className="dash-card__muted">
-              最近互动 · {d.last_interaction_at ? formatDayTimeInZone(String(d.last_interaction_at), data.timezone) : '还没有'}
-            </p>
-          </>
-        )}
-      </Card>
-      </div>
-      </details>
-
-      <details className="dash-board__details" open={s.connectivity?.status === 'unavailable' || undefined}>
-      <summary data-zone="connectivity">连接状态</summary>
-      <Card
-        title="渠道与模型"
-        span={12}
-        id="dash-connectivity"
-        section={s.connectivity} loading={loadingDetails}
-        onRetry={onRetry}
-        action={{ label: '去设置', onClick: onOpenSettings }}
-      >
-        {(d) => {
-          const channels = (d.channels as Array<Record<string, unknown>>) ?? [];
-          const bound = (d.bound_model_roles as string[]) ?? [];
-          return (
-            <>
-              <ul className="dash-list">
-                {channels.map((ch) => (
-                  <li key={String(ch.channel)} className="dash-list__row">
-                    <span className="dash-list__kind">{String(ch.channel)}</span>
-                    <span className="dash-list__text">
-                      {ch.configured ? '已配置' : `未配置${ch.reason ? `（${String(ch.reason)}）` : ''}`}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-              <p className="dash-card__muted">
-                {bound.length > 0
-                  ? `已绑定模型职责：${bound.join('、')}`
-                  : '尚未绑定模型职责。'}
-              </p>
-              {bound.length === 0 ? (
-                <button type="button" className="button" onClick={onOpenSettings}>
-                  去配置模型
-                </button>
-              ) : null}
-            </>
-          );
-        }}
-      </Card>
-      </details>
-    </div>
     </SnapshotTime.Provider>
   );
 }
@@ -858,6 +895,8 @@ export function DashboardPage(props: DashboardPageProps) {
 }
 
 function Overview({
+  owner,
+  roomMemory,
   onOpenNow,
   onOpenChat,
   onOpenSettings,
@@ -988,53 +1027,58 @@ function Overview({
   const displayDate = String(outlineData.display_date ?? '');
 
   return (
-    <div className="page dash">
-      <header className="dash__head">
-        <div className="dash__heading">
-          <h1 className="dash__title">总览</h1>
-          {displayDate ? <p className="dash__subtitle">{displayDate}</p> : null}
-        </div>
-        <div className="dash__meta">
-          <button type="button" className="dash__refresh" onClick={() => navigate('/dashboard?view=room')}>宿舍</button>
-          <button type="button" className="dash__refresh" onClick={() => navigate('/dashboard?view=apps')}>应用</button>
-          <time dateTime={data.generated_at}>更新于 {formatInZone(data.generated_at, data.timezone)}</time>
-          {refreshing ? (
-            <span className="dash__refreshing" role="status" data-testid="dash-refreshing">
-              <span className="spinner" aria-hidden="true" /> 同步中…
-            </span>
+    <div className="page dash room-overview" tabIndex={-1}>
+      <div className="overview-track">
+        <div className="overview-pin">
+          <header className="dash__head">
+            <div className="dash__heading">
+              <h1 className="dash__title">总览</h1>
+              {displayDate ? <p className="dash__subtitle">{displayDate}</p> : null}
+            </div>
+            <div className="dash__meta">
+              <button type="button" className="dash__refresh" onClick={() => navigate('/dashboard?view=room')}>宿舍</button>
+              <button type="button" className="dash__refresh" onClick={() => navigate('/dashboard?view=apps')}>应用</button>
+              <time dateTime={data.generated_at}>更新于 {formatInZone(data.generated_at, data.timezone)}</time>
+              {refreshing ? (
+                <span className="dash__refreshing" role="status" data-testid="dash-refreshing">
+                  <span className="spinner" aria-hidden="true" /> 同步中…
+                </span>
+              ) : null}
+              {refreshFailedAt ? (
+                <span className="dash__stale" role="status" data-testid="dash-refresh-failed">
+                  {formatClock(refreshFailedAt)} 刷新失败，保留上次数据
+                </span>
+              ) : null}
+              <button type="button" className="dash__refresh" disabled={refreshing} onClick={reload}>
+                <RefreshIcon /> 刷新
+              </button>
+            </div>
+          </header>
+
+          {data.sections.connectivity?.status === 'unavailable' ? (
+            // 页尾那块坏了，人在首屏根本滚不下去，而它正是"她没反应"最可能的原因。
+            <a className="dash-jump" href="#dash-connectivity" data-testid="dash-connectivity-alert">
+              暂时无法读取渠道与模型，查看详情
+            </a>
           ) : null}
-          {refreshFailedAt ? (
-            <span className="dash__stale" role="status" data-testid="dash-refresh-failed">
-              {formatClock(refreshFailedAt)} 刷新失败，保留上次数据
-            </span>
+
+          {detailError ? (
+            <p className="dash-jump" role="status">部分详情未能更新。</p>
           ) : null}
-          <button type="button" className="dash__refresh" disabled={refreshing} onClick={reload}>
-            <RefreshIcon /> 刷新
-          </button>
+          <DashboardBody
+            owner={owner}
+            roomMemory={roomMemory}
+            data={data}
+            loadingDetails={loadingDetails}
+            onOpenNow={onOpenNow}
+            onOpenChat={onOpenChat}
+            onOpenSettings={onOpenSettings}
+            onOpenRelationships={onOpenRelationships}
+            onOpenModel={onOpenModel}
+            onRetry={reload}
+          />
         </div>
-      </header>
-
-      {data.sections.connectivity?.status === 'unavailable' ? (
-        // 页尾那块坏了，人在首屏根本滚不下去，而它正是"她没反应"最可能的原因。
-        <a className="dash-jump" href="#dash-connectivity" data-testid="dash-connectivity-alert">
-          暂时无法读取渠道与模型，查看详情
-        </a>
-      ) : null}
-
-      {detailError ? (
-        <p className="dash-jump" role="status">部分详情未能更新。</p>
-      ) : null}
-      <DashboardBody
-        data={data}
-        loadingDetails={loadingDetails}
-        onOpenNow={onOpenNow}
-        onOpenChat={onOpenChat}
-        onOpenSettings={onOpenSettings}
-        onOpenRelationships={onOpenRelationships}
-        onOpenModel={onOpenModel}
-        onRetry={reload}
-      />
-
+      </div>
     </div>
   );
 }

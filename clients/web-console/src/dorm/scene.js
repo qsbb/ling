@@ -24,7 +24,6 @@ function objectContours(ids, width, height, count) {
   return paths;
 }
 
-
 // Orthographic room. Colour, depth and object id are rasterized together so picking
 // follows the visible furniture even after orbiting. No assets or frame loop at rest.
 export function mountScene(root, options) {
@@ -817,7 +816,10 @@ export function mountScene(root, options) {
   });
   listen(room,'click',e=>{
     const k = e.target.closest('.spot')?.dataset.to;
-    if (e.detail === 0 && k) open(k);
+    if (e.detail === 0 && k) {
+      if (options.embedded) options.select(k);
+      else open(k);
+    }
   });
   function tapItem(k,e){
     const tap={k,x:e.clientX,y:e.clientY,t:e.timeStamp,type:e.pointerType||'mouse'},prev=lastTap;
@@ -954,7 +956,8 @@ export function mountScene(root, options) {
   // Pointer clicks have already been disambiguated on release. Keep keyboard activation intact.
   listen(room,'contextmenu',e=>{if(e.button===2||e.ctrlKey||motion)e.preventDefault()});
   listen(room,'auxclick',e=>{if(e.button===1)e.preventDefault()});
-  listen(room,'wheel',e=>{
+  // On the overview the wheel belongs to the page, even over the canvas.
+  if (!options.embedded) listen(room,'wheel',e=>{
     lastTap=null;
     if(!current||!e.deltaY||pointers.size)return;
     const [x,y]=where(e);
@@ -968,11 +971,18 @@ export function mountScene(root, options) {
     clearTimeout(finishWheel);finishWheel=setTimeout(()=>finish(),120);
   },{passive:false});
 
-  const resize = new ResizeObserver(()=>{
-    if (room.clientWidth && !pointers.size) {
-      if (scene.width !== pixels()) render(false);
-      else labels();
-    }
+  // During a scroll transition the existing bitmap scales with the room.
+  // Re-rasterize once the size settles, not for each intermediate width.
+  let resizeTimer;
+  function refit() {
+    if (!room.clientWidth || pointers.size) return;
+    if (scene.width !== pixels()) render(false);
+    else { paintContours(); labels(); }
+  }
+  const resize = new ResizeObserver(() => {
+    if (!options.embedded || scene.width <= 1) return refit();
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(refit, 85);
   });
   const theme = new MutationObserver(()=>render(false));
   theme.observe(document.documentElement,{attributes:true,attributeFilter:['data-theme']});
@@ -982,6 +992,7 @@ export function mountScene(root, options) {
   return {selection,dispose(){
     events.abort();
     resize.disconnect();
+    clearTimeout(resizeTimer);
     theme.disconnect();
     cancelAnimationFrame(pending);
     clearTimeout(finishWheel);

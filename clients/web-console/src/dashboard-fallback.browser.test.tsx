@@ -148,6 +148,7 @@ async function openDashboard(
     }
     if (path === '/v1/version') return route.fulfill(json({ current: '0.0.5' }));
     if (path === '/v1/sessions') return route.fulfill(json({ sessions: [] }));
+    if (path === '/v1/world/creative') return route.fulfill(json({ drafts: [] }));
     if (path === '/v1/dashboard') return route.fulfill(json(payload));
     return route.fulfill({
       status: 404,
@@ -159,7 +160,8 @@ async function openDashboard(
   await page.goto(`${baseUrl}/dashboard`, { waitUntil: 'domcontentloaded' });
   // Vite 开发态下样式是模块注入的：等**样式真的生效**再量，否则量到的是注入前
   // 的裸 DOM（会得出"提示撑破卡片"这种假结论）。
-  await page.locator('[data-testid="dash-手机"]').first().waitFor({ timeout: 20_000 });
+  await page.getByRole('button', { name: '查看今天' }).click({ timeout: 20_000 });
+  await page.getByTestId('dash-此刻').waitFor();
   await page.waitForFunction(() => document.styleSheets.length > 3, undefined, { timeout: 20_000 });
   await page.waitForTimeout(400);
   return page;
@@ -167,7 +169,7 @@ async function openDashboard(
 
 async function checkLayout(page: Page) {
   const overflows = await page.evaluate(() => {
-    const cards = [...document.querySelectorAll<HTMLElement>('.dash-board > .dash-board__main .dash-card')];
+    const cards = [...document.querySelectorAll<HTMLElement>('.dw-under .dash-card, .day-now .dash-card, .dw-meta details[open] .dash-card')];
     return {
       document: document.documentElement.scrollWidth - document.documentElement.clientWidth,
       body: document.body.scrollWidth - document.body.clientWidth,
@@ -194,17 +196,25 @@ for (const width of [1440, 375]) {
       scene: { state: 'unknown', expired: true, note: '上一次的场景已经过期' },
       fallback: { upstream: 'scene', used: true, reason: '场景不明，按未知处理' },
     }));
-    const main = page.locator('.dash-board > .dash-board__main');
-    expect(await main.getByText('暂无查看记录').isVisible()).toBe(true);
+    const main = page.locator('.dash-board');
+    const status = main.locator('details').filter({ hasText: '状态详情' });
+    expect(await status.getByText('暂无查看记录').isVisible()).toBe(false);
     expect(await main.getByText('暂无当前活动记录').isVisible()).toBe(true);
-    expect(await main.getByText('可以聊').isVisible()).toBe(true);
-    expect(await main.getByText('精力 75 · 社交负担 0').isVisible()).toBe(true);
+    expect(await main.locator('.day-now').getByText('可以聊').isVisible()).toBe(true);
+    expect(await status.getByText('精力 75 · 社交负担 0').isVisible()).toBe(false);
     expect(await main.getByText(/日程已生成，接下来暂无安排/).isVisible()).toBe(true);
     expect(await main.innerText()).not.toMatch(/过期|默认|ready|schedule|真实状态|没有登记的日程|未生成大纲|随时说话|更新于/);
     await checkLayout(page);
+    await main.getByText(/日程已生成/).scrollIntoViewIfNeeded();
     const schedule = await main.getByText(/日程已生成/).boundingBox();
     expect(schedule).toBeTruthy();
-    expect(schedule!.y + schedule!.height).toBeLessThan(viewport.height);
+    expect(schedule!.y).toBeGreaterThanOrEqual(0);
+    expect(schedule!.y + schedule!.height).toBeLessThanOrEqual(viewport.height);
+    await status.locator('summary').click();
+    expect(await status.getByText('暂无查看记录').isVisible()).toBe(true);
+    expect(await status.getByText('精力 75 · 社交负担 0').isVisible()).toBe(true);
+    await checkLayout(page);
+    await status.locator('summary').click();
     if (process.env.SHOTS_DIR) {
       await page.locator('.dash').screenshot({ path: `${process.env.SHOTS_DIR}/dashboard-empty-${width}.png` });
     }
@@ -260,9 +270,10 @@ for (const width of [1440, 375]) {
       state: 'idle', last_looked_at: '2026-11-08T02:10:00Z', next_look_at: '2026-11-08T02:50:00Z',
       next_look_interval_minutes: 15, fallback: FALLBACK_NOT_USED,
     }, { scene: { state: 'chat', expired: false, origin: 'simulated' } }));
-    const main = page.locator('.dash-board > .dash-board__main');
+    const main = page.locator('.dash-board');
     expect(await main.getByText('正在聊天').isVisible()).toBe(true);
     expect(await main.getByText('模拟日常').isVisible()).toBe(true);
+    await main.getByText('状态详情').click();
     expect(await main.getByText(/上次查看 .*:10/).isVisible()).toBe(true);
     expect(await main.getByText(/下次考虑查看 .*:50/).isVisible()).toBe(true);
     expect(await main.innerText()).not.toMatch(/默认|暂无查看记录|暂无当前活动记录/);

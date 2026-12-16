@@ -521,6 +521,7 @@ async function openRoute(
   });
 
   await page.goto(`${baseUrl}${path}`, { waitUntil: 'domcontentloaded' });
+  if (path === '/dashboard') await page.getByRole('button', { name: '查看今天' }).click();
   if (waitTestId === 'life-timeline') {
     await page.locator('[data-testid="life-full-schedule"]').evaluate((element) => {
       (element as HTMLDetailsElement).open = true;
