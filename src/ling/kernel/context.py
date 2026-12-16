@@ -614,6 +614,37 @@ def message_id_token(raw: str) -> str:
     return "m" + base64.b32encode(digest).decode("ascii").lower()[:6]
 
 
+def _message_targets(
+    history: list[tuple[str, str]],
+    current: str | None,
+    quote: tuple[str, str] | None,
+    *,
+    group: bool,
+) -> tuple[dict[str, str], dict[str, str], str | None, str | None]:
+    """Bind a displayed ID to one original across history, input and quoted material."""
+    origins: dict[str, tuple[str | None, str]] = {}
+    ambiguous: set[str] = set()
+
+    def register(source: str | None, raw: str) -> str:
+        token = message_id_token(raw)
+        # A short ID can also be the abbreviation of a different long ID.
+        # Keep conflicting marks out of the prompt, not just out of the sender.
+        if group and token in origins and origins[token] != (source, raw):
+            ambiguous.add(token)
+        origins[token] = (source, raw)
+        return token
+
+    marks = {source: register(source, raw) for source, raw in history}
+    current_mark = register(None, current) if current else None
+    quote_mark = register(*quote) if quote else None
+    return (
+        {source: token for source, token in marks.items() if token not in ambiguous},
+        {token: raw for token, (_, raw) in origins.items() if token not in ambiguous},
+        None if current_mark in ambiguous else current_mark,
+        None if quote_mark in ambiguous else quote_mark,
+    )
+
+
 @dataclass
 class CompiledContext:
     messages: list[ChatMessageIn]
@@ -2638,15 +2669,12 @@ class ContextCompiler:
         # result_ref=<平台 id>)`——入站桥落库时写，这里批量取回。
         # 平台 id 只有连接器知道（OneBot 是 `f"{self_id}:{message_id}"` 里的
         # 后半段），所以内核不拆字符串，只读这张映射表。
-        (
-            history_marks,
-            reply_ids,
-            current_mark,
-        ) = await self._message_id_marks(prompt_history, current_message_platform_id)
-        quote_mark = None
-        if reply_reference is not None and quoted is not None and quoted.role == "user":
-            quote_mark = message_id_token(reply_reference.platform_id)
-            reply_ids[quote_mark] = reply_reference.platform_id
+        history_marks, reply_ids, current_mark, quote_mark = await self._message_id_marks(
+            prompt_history, current_message_platform_id,
+            quote=(quoted.message_id, reply_reference.platform_id)
+            if reply_reference is not None and quoted is not None and quoted.role == "user" else None,
+            group=is_group and self._unified_actions,
+        )
 
         # Read observations belong to the same short-memory row and budget as window topics.
         # The opening turn still sees the original; later turns use its grounded
@@ -3163,10 +3191,13 @@ class ContextCompiler:
         self,
         usable: list,
         current_platform_id: str | None,
-    ) -> tuple[dict[str, str], dict[str, str], str | None]:
+        *,
+        quote: tuple[str, str] | None,
+        group: bool,
+    ) -> tuple[dict[str, str], dict[str, str], str | None, str | None]:
         """算出这一轮要渲染的 `[msg_id:…]`。
 
-        返回 ``(本地消息 id → token, token → 原始平台 id, 当前这句的 token)``。
+        返回历史标记、原件映射、当前消息标记和引用标记。
 
         取不到平台 id 的消息**不标**（宁可不给 id，也不给一个假的）：
         她拿不到 id 时就不该引用，而不是拿一个本地 id 去引用。
@@ -3187,23 +3218,11 @@ class ContextCompiler:
             ).all()
             raw_by_local = {str(key): str(value) for key, value in rows}
 
-        history_marks: dict[str, str] = {}
-        reply_ids: dict[str, str] = {}
         # 只给**最近**若干条标 id：更旧的平台 id 可能已经不在 NapCat 的
         # 5000 条 FIFO 短 id 表里，标出来只会让她引用到一个已失效的 id。
-        for msg in [m for m in usable if m.role == "user"][-HISTORY_MESSAGE_ID_LIMIT:]:
-            raw = raw_by_local.get(msg.message_id)
-            if not raw:
-                continue
-            token = message_id_token(raw)
-            history_marks[msg.message_id] = token
-            reply_ids[token] = raw
-
-        current_mark = None
-        if current_platform_id:
-            current_mark = message_id_token(current_platform_id)
-            reply_ids[current_mark] = str(current_platform_id)
-        return history_marks, reply_ids, current_mark
+        history = [(mid, raw) for mid in wanted[-HISTORY_MESSAGE_ID_LIMIT:]
+                   if (raw := raw_by_local.get(mid))]
+        return _message_targets(history, current_platform_id, quote, group=group)
 
     async def _rollup_summary(
         self,
