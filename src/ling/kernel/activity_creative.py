@@ -22,7 +22,7 @@ class Slot:
 
 
 async def own_slot(
-    db: AsyncSession, actor: str, key: str, *, public: bool = False,
+    db: AsyncSession, actor: str, key: str, *, for_contact: bool = False,
 ) -> Slot | None:
     """Accept only a direct outline or its structural refinements, never borrowed events."""
     current = leaf = await db.get(ScheduleSegmentRow, key, populate_existing=True)
@@ -39,7 +39,7 @@ async def own_slot(
             or current.anchor_kind or current.intention_id or current.preparation_for_day
             or current.source not in {"model", "rule", "baseline"}
             or current.commitment_level != "tentative"
-            or current.visibility not in ({"public"} if public else {None, "actor_private", "public"})
+            or current.visibility not in ({None, "public"} if for_contact else {None, "actor_private", "public"})
             or current.revision_created > plan.revision
             or not (current.start_at <= leaf.start_at < leaf.end_at <= current.end_at)
         ):
@@ -52,6 +52,26 @@ async def own_slot(
             return None
         current = await db.get(ScheduleSegmentRow, current.parent_id, populate_existing=True)
     return None
+
+
+async def can_recount(db: AsyncSession, activity: ActivityRow) -> bool:
+    """A completed outing may inform a matching private contact, never grant the plan itself."""
+    if not activity.schedule_segment_id:
+        return True
+    slot = await own_slot(db, activity.actor_id, activity.schedule_segment_id, for_contact=True)
+    if not slot:
+        return False
+    segment = slot.segment
+    # Ordinary outlines have no visibility override. Require the worker's exact
+    # binding and observed place before relying on the activity's own audience.
+    return (
+        activity.source_event_ids == [f"schedule_segment:{segment.id}", f"plan:{slot.plan.id}"]
+        and activity.place_id == segment.place_id
+        and activity.simulation_action == segment.title
+        and activity.simulation_observed_at is not None
+        and segment.start_at <= activity.simulation_observed_at < segment.end_at
+        and activity.ended_at == segment.end_at
+    )
 
 
 async def source_slot(db: AsyncSession, row: ActivityRow, intent: IntentRow | None) -> Slot | None:

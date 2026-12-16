@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -175,8 +176,14 @@ async def test_interest_cannot_reauthorize_a_private_or_replaced_slot(logged_in,
     ids = await _seed_day()
     aid = await _activity(logged_in, place_id="qa-qingtong", state="completed", evidence_kind="simulated_outcome")
     async with session_scope() as db:
-        (await db.get(ActivityRow, aid)).schedule_segment_id = ids["work"]
-        (await db.get(ScheduleSegmentRow, ids["work"])).visibility = "actor_private"
+        activity = await db.get(ActivityRow, aid)
+        segment = await db.get(ScheduleSegmentRow, ids["work"])
+        activity.schedule_segment_id = segment.id
+        activity.source_event_ids = [f"schedule_segment:{segment.id}", f"plan:{segment.plan_id}"]
+        segment.title, segment.place_id = activity.simulation_action, activity.place_id
+        segment.start_at, segment.end_at = activity.ended_at - timedelta(minutes=20), activity.ended_at
+        activity.simulation_observed_at = activity.ended_at - timedelta(minutes=5)
+        segment.visibility = "actor_private"
     await worker.handle_proactive_collect({})
     assert not await _candidates()
     async with session_scope() as db:

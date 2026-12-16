@@ -34,7 +34,7 @@ from ling.infra.models import (
     WorldPlace,
     utcnow,
 )
-from ling.kernel.activity_creative import own_slot
+from ling.kernel.activity_creative import can_recount
 from ling.kernel.activity_focus import current_view
 from ling.kernel.audience import AudienceSnapshot
 from ling.kernel.autonomy import make_situation_reader
@@ -134,11 +134,10 @@ async def _source(
             continue
         # A matching interest supplies a recipient, never permission to recount
         # another person's appointment. Recheck here for collection AND dispatch.
-        if segment_id := activity.schedule_segment_id:
-            if segment_id not in eligible:
-                eligible[segment_id] = await own_slot(session, actor_id, segment_id, public=True) is not None
-            if not eligible[segment_id]:
-                continue
+        if activity.id not in eligible:
+            eligible[activity.id] = await can_recount(session, activity)
+        if not eligible[activity.id]:
+            continue
         evidence.append(ShareEvidence(activity, place, memory, source, window))
     return evidence
 
