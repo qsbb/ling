@@ -23,6 +23,7 @@ import type {
   SlotView,
 } from '../../types';
 import { AlertIcon, CheckIcon } from '../Icons';
+import { cacheRate } from './DailyUsage';
 import {
   EXTRA_ROLES,
   PRIMARY_ROLES,
@@ -483,6 +484,7 @@ function RoleRow({
         {usage && usage.calls > 0 ? (
           <span className="ms-role-row__usage">
             今日 {usage.calls.toLocaleString()} 次 · {usage.estimated ? '约 ' : ''}{usage.tokens.toLocaleString()} tokens
+            {usage.cache_hit_ratio !== undefined && ` · 缓存命中率 ${cacheRate(usage.cache_hit_ratio)}`}
           </span>
         ) : null}
       </span>

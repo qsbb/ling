@@ -69,6 +69,17 @@
 .ms-routing .lx-more { margin-top:11px;padding-top:10px;border-top:1px solid var(--line);justify-content:space-between }
 .ms-routing .lx-sheet { padding:18px 23px;border-radius:16px;background:var(--surface);border:1px solid var(--line);box-shadow:0 3px 12px -6px var(--lift);outline:none;scroll-margin:18px }
 .ms-routing .lx-head { margin-bottom:16px;padding-bottom:14px;border-bottom:1px solid var(--hair);min-height:50px }
+.ms-routing .lx-usage-summary { display:flex;flex-wrap:wrap;align-items:center;gap:2px 18px;text-align:left;overflow:hidden }
+.ms-routing .lx-usage-summary > span { position:relative }
+.ms-routing .lx-usage-summary > span + span::before { content:"";position:absolute;inset:3px auto 3px -9px;border-left:1px solid var(--line) }
+.ms-routing .lx-usage { width:100%;margin:0 0 18px;border-collapse:collapse;text-align:right;font-size:13px }
+.ms-routing .lx-usage :is(th,td) { padding:10px 5px;border-bottom:1px solid var(--hair);font-weight:400 }
+.ms-routing .lx-usage th:first-child { padding-left:0;text-align:left;width:36% }
+.ms-routing .lx-usage :is(th,td):last-child { padding-right:0 }
+.ms-routing .lx-usage td { white-space:nowrap }
+.ms-routing .lx-usage thead th { font-size:12px;white-space:nowrap;color:var(--dim) }
+.ms-routing .lx-usage thead th:first-child { font-size:14px;font-weight:600;color:var(--ink) }
+.ms-routing .lx-usage td:last-child { color:var(--olive);font-weight:500 }
 .ms-routing .lx-block { display:grid;gap:9px;margin-bottom:16px }
 .ms-routing .lx-pick { min-height:48px;padding:11px 13px;background:var(--paper);border:1px solid var(--line);border-radius:12px }
 .ms-routing .lx-pick:enabled:hover { background:var(--mist);border-color:var(--edge) }
@@ -179,6 +190,10 @@
   .ms-routing .lx-opt .lx-brand { max-width:42% }
 }
 @container lr (max-width:380px) {
+  .ms-routing .lx-usage-summary { gap:2px 12px;font-size:12px }
+  .ms-routing .lx-usage-summary > span + span::before { left:-6px }
+  .ms-routing .lx-usage :is(th,td) { padding-inline:3px;font-size:12px }
+  .ms-routing .lx-usage th:first-child { width:28% }
   .ms-routing .lx-shared .lx-mark,.ms-routing .lx-top small { display:none }
   .ms-routing .lx-shared { grid-template-columns:1fr auto }
   .ms-routing .lx-shared .lx-identity { gap:2px 6px }

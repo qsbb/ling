@@ -9,7 +9,6 @@ import type {
   ModelHealthResponse,
   ProbeResult,
   ProfileDraftInput,
-  ProfileUsage,
   ProviderDraftInput,
   QuickConfigPreview,
   ResolveResponse,
@@ -39,6 +38,7 @@ import {
 } from './model-settings/shared';
 import '../model-settings.css';
 import { ModelDistribution } from './model-settings/ModelDistribution';
+import { cacheRate, usageTotal } from './model-settings/DailyUsage';
 import { isDistribution } from './model-settings/ModelSave';
 
 interface SettingsPageProps {
@@ -70,12 +70,13 @@ function blockingErrors(issues: ValidationIssue[]): ValidationIssue[] {
 export function SettingsPage({ owner, onBack, onTestMode }: SettingsPageProps) {
   const [config, setConfig] = useState<SettingsConfig | null>(null);
   const [health, setHealth] = useState<ModelHealthResponse | null>(null);
-  // 今日 token 用量。取不到就是空对象：额度显示是锦上添花，
-  // 不该因为这条端点失败而让整个设置页打不开。
-  const [usage, setUsage] = useState<
-    Record<string, { day: string; used_tokens: number; estimated: boolean }>
-  >({});
-  const [profileUsage, setProfileUsage] = useState<ProfileUsage[] | null>(null);
+  const [daily, setDaily] = useState<Awaited<ReturnType<typeof api.settingsUsage>> | null>(null);
+  const usage = daily?.usage ?? {};
+  const profileUsage = daily?.profile_usage ?? null;
+  const loadUsage = useCallback(async () => {
+    // 用量不可用时仍可打开和修改配置。
+    setDaily(await api.settingsUsage().catch(() => null));
+  }, []);
   const [providers, setProviders] = useState<ProviderDraftInput[]>([]);
   const [profiles, setProfiles] = useState<ProfileDraftInput[]>([]);
   const [slots, setSlots] = useState<SlotDraftInput[]>([]);
@@ -108,16 +109,14 @@ export function SettingsPage({ owner, onBack, onTestMode }: SettingsPageProps) {
     async () => {
       setLoadError(null);
       try {
-        const [nextConfig, nextHealth, nextUsage] = await Promise.all([
+        const [nextConfig, nextHealth] = await Promise.all([
           api.settingsConfig(),
           // 健康度是锦上添花：接口失败不该让整页打不开。
           api.settingsHealth().catch(() => null),
-          api.settingsUsage().catch(() => null),
+          loadUsage(),
         ]);
         setConfig(nextConfig);
         setHealth(nextHealth);
-        setUsage(nextUsage?.usage ?? {});
-        setProfileUsage(nextUsage?.profile_usage ?? null);
         setProviders(nextConfig.providers.map(toProviderDraft));
         setProfiles(nextConfig.profiles.map(toProfileDraft));
         setSlots(
@@ -144,7 +143,7 @@ export function SettingsPage({ owner, onBack, onTestMode }: SettingsPageProps) {
         setLoading(false);
       }
     },
-    [onTestMode],
+    [onTestMode, loadUsage],
   );
 
   useEffect(() => {
@@ -469,7 +468,7 @@ export function SettingsPage({ owner, onBack, onTestMode }: SettingsPageProps) {
   // 旧服务端不认识固定、默认、场景分配和带修订检查的保存接口。
   if (isDistribution(config)) {
     return <ModelDistribution config={config} owner={owner} onBack={onBack}
-      usage={usage} profileUsage={profileUsage} health={health}
+      usage={usage} profileUsage={profileUsage} health={health} onRefreshUsage={loadUsage}
       onConfig={next => { setConfig(next); onTestMode(next.test_mode); }} />;
   }
 
@@ -493,7 +492,7 @@ export function SettingsPage({ owner, onBack, onTestMode }: SettingsPageProps) {
     const state = roleBadgeState(byResolution.get(key), byProfile.get(key), memorySources?.[key]);
     return state === 'fell_back' || state === 'unavailable';
   }).length;
-  const usedTokens = Object.values(usage).reduce((total, record) => total + record.used_tokens, 0);
+  const total = usageTotal(Object.values(usage));
   const activeTab = MODEL_TABS.find((t) => t.key === requestedTab)?.key
     ?? (config.providers.length && visibleRoleKeys(config.known_profiles).length ? 'profiles' : 'providers');
   const visibleProviders = providers.filter((provider) => {
@@ -582,7 +581,11 @@ export function SettingsPage({ owner, onBack, onTestMode }: SettingsPageProps) {
         </div>
         <div className="ms-kpi">
           <dt>今日 Token 消耗</dt>
-          <dd>{usedTokens > 0 ? <strong>{Object.values(usage).some((row) => row.estimated) ? '约 ' : ''}{usedTokens.toLocaleString()}</strong> : '暂无统计'}</dd>
+          <dd>{total.tokens > 0 || total.calls != null
+            ? <strong>{total.estimated ? '约 ' : ''}{total.tokens.toLocaleString()}</strong> : '暂无统计'}</dd>
+          {total.calls != null && <dd className="ms-kpi__note">
+            {total.calls.toLocaleString()} 次 · 缓存命中率 {cacheRate(total.cache_hit_ratio)}
+          </dd>}
         </div>
       </dl>
 

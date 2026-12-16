@@ -34,6 +34,7 @@ import type {
   ProviderDraftInput,
   QuickConfigPreview,
   ProfileUsage,
+  ProviderUsage,
   ResolveResponse,
   ModelPatch,
   SlotDraftInput,
@@ -1482,10 +1483,10 @@ export const api = {
       jsonInit('POST', { model_id: modelId }),
     );
   },
-  /** 今日各供应商已用 token。取不到时页面照常工作，只是不显示用量。 */
+  /** 今日各供应商和职责的调用次数、token 用量与缓存命中率。 */
   settingsUsage(): Promise<{
     day: string | null;
-    usage: Record<string, { day: string; used_tokens: number; estimated: boolean }>;
+    usage: Record<string, ProviderUsage>;
     profile_usage?: ProfileUsage[] | null;
     limits: Record<string, number | null>;
   }> {

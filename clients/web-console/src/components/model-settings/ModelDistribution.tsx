@@ -7,6 +7,7 @@ import {
   LiveIcon, PlusIcon, SettingsIcon, RefreshIcon, RelationshipsIcon, SlidersIcon,
 } from '../Icons';
 import { DistributionEditor, type Edit } from './DistributionEditor';
+import { UsageDetails, UsageSummary } from './DailyUsage';
 import { Glyph, matches } from './ModelPicker';
 import { isDistribution } from './ModelSave';
 import {
@@ -28,11 +29,11 @@ type Props = {
   onConfig: (config: Config) => void;
   usage: Awaited<ReturnType<typeof api.settingsUsage>>['usage'];
   profileUsage: ProfileUsage[] | null;
+  onRefreshUsage: () => Promise<void>;
   health: ModelHealthResponse | null;
 };
 
 const symbols = [<LifeIcon />, <Glyph name="action" />, <ChatIcon />, <Glyph name="book" />, <Glyph name="sound" />];
-const format = (n: number) => n.toLocaleString('zh-CN');
 const savedMessage = <span className="lx-ok" role="status"><CheckIcon />已保存</span>;
 
 function ModelValue({ value }: { value: ModelRef | null }) {
@@ -59,7 +60,7 @@ function Allocations({ config }: { config: Config }) {
   </>;
 }
 
-export function ModelDistribution({ config, owner, onBack, onConfig, usage, profileUsage, health }: Props) {
+export function ModelDistribution({ config, owner, onBack, onConfig, usage, profileUsage, health, onRefreshUsage }: Props) {
   const [index, setIndex] = useState(2);
   const [view, setView] = useState<View>('home');
   const [session, setSession] = useState(0);
@@ -80,9 +81,7 @@ export function ModelDistribution({ config, owner, onBack, onConfig, usage, prof
   const known = (r: string) => config.known_profiles.includes(r);
   const followers = textRoles.filter(k => known(k) && followsDefault(config, k));
   const hasModel = Boolean(routeOf(config, speech)?.effective);
-  const total = Object.values(usage).reduce((sum, x) => sum + x.used_tokens, 0);
-  const estimate = Object.values(usage).some(x => x.estimated);
-  const laneTokens = profileUsage?.filter(p => chain.roles.includes(p.profile)).reduce((sum, x) => sum + x.tokens, 0);
+  const laneUsage = profileUsage?.filter(p => chain.roles.includes(p.profile));
   const edit = typeof view === 'object' ? view : null;
   const grouped = Boolean(route.groups.length || Object.keys(route.scenes).length);
   const live = config.speech_endpoints;
@@ -280,10 +279,10 @@ export function ModelDistribution({ config, owner, onBack, onConfig, usage, prof
         {!providers && <div className="lx-flex">
           {config.test_mode && <small>测试模式</small>}
           <button type="button" onClick={() => open('usage')}><Glyph name="stats" />
-            {Object.keys(usage).length ? `今日 ${estimate ? '约 ' : ''}${format(total)} tokens` : '今日用量'}</button>
+            <UsageSummary rows={Object.values(usage)} /></button>
           <button title="重新读取" aria-label="重新读取" disabled={saving} onClick={() => guard(async () => {
-            show('home');
-            try { await refresh(); } catch { setWarning('读取失败，当前仍显示上次的设置。'); }
+            show(view === 'usage' ? 'usage' : 'home');
+            try { await Promise.all([refresh(), onRefreshUsage()]); } catch { setWarning('读取失败，当前仍显示上次的设置。'); }
           })}><RefreshIcon /></button>
         </div>}
       </header>
@@ -343,19 +342,14 @@ export function ModelDistribution({ config, owner, onBack, onConfig, usage, prof
             onDirty={setDirty} saving={saving} setSaving={setSaving} onSecret={() => refresh(true)}
             saved={done} cancel={() => show(edit.kind === 'role' || edit.kind === 'group' ? 'detail' : 'home')} />
           : <>
-            <div className="lx-between lx-head">
+            <div className="lx-between lx-head lx-wrap">
               <h2>{view === 'routes' ? '查看分配' : view === 'usage' ? '今日用量' : chain.title}</h2>
               {details ? <button aria-label="返回分工" onClick={() => show('detail')}><CloseIcon /></button> :
-                !!laneTokens && <button onClick={() => open('usage')}>今日 {format(laneTokens)} tokens ↗</button>}
+                !!laneUsage?.length && <button onClick={() => open('usage')}><UsageSummary rows={laneUsage} /> ↗</button>}
             </div>
             {view === 'routes' ? <Allocations config={config} /> :
               view === 'usage' ? <>
-                {Object.entries(usage).map(([name, data]) =>
-                  <div className="lx-row" key={name}>{name}<b>{data.estimated && '约 '}{format(data.used_tokens)} tokens</b></div>)}
-                {profileUsage?.map(p => <div className="lx-row" key={p.profile}>
-                  {roleName(p.profile)}<small>{p.calls} 次 · {p.estimated && '约 '}{format(p.tokens)} tokens</small>
-                </div>)}
-                {!Object.keys(usage).length && !profileUsage?.length && <p className="lx-empty">暂无用量记录</p>}
+                <UsageDetails usage={usage} profiles={profileUsage} />
                 {owner && <button className="lx-link" onClick={() => navigate('/logs?view=calls')}>查看调用记录 ↗</button>}
                 {owner && <button className="lx-link" onClick={() => navigate('/logs?view=performance')}>查看回复性能 ↗</button>}
               </> : <>

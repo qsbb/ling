@@ -373,12 +373,25 @@ export interface ModelPatch {
 
 export type ResolutionSource = 'explicit' | 'slot' | 'inherited' | 'legacy_fallback' | 'unavailable';
 
+/** 旧服务端没有缓存统计。只有明确报告缓存读取量的输入才进入分母。 */
+interface DailyUsage {
+  estimated: boolean;
+  cache_input_tokens?: number;
+  cached_tokens?: number;
+  cache_hit_ratio?: number | null;
+}
+
+export interface ProviderUsage extends DailyUsage {
+  day: string;
+  used_tokens: number;
+  calls?: number | null;
+}
+
 /** 今日有成功调用记录的模型路由。未覆盖的协议不能按零用量处理。 */
-export interface ProfileUsage {
+export interface ProfileUsage extends DailyUsage {
   profile: string;
   calls: number;
   tokens: number;
-  estimated: boolean;
 }
 
 /**
