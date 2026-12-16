@@ -34,6 +34,7 @@ from ling.infra.models import (
     WorldPlace,
     utcnow,
 )
+from ling.kernel.activity_creative import own_slot
 from ling.kernel.activity_focus import current_view
 from ling.kernel.audience import AudienceSnapshot
 from ling.kernel.autonomy import make_situation_reader
@@ -126,11 +127,20 @@ async def _source(
     rows = await session.execute(query.order_by(
         ActivityRow.ended_at.desc(), MemoryRow.valid_from.desc(), MemoryRow.id,
     ).limit(80))
-    return [
-        ShareEvidence(activity, place, memory, source, window)
-        for activity, place, memory, source, window in rows
-        if activity_evidence_kind(activity) is EvidenceKind.simulated_outcome
-    ]
+    evidence = []
+    eligible: dict[str, bool] = {}
+    for activity, place, memory, source, window in rows:
+        if activity_evidence_kind(activity) is not EvidenceKind.simulated_outcome:
+            continue
+        # A matching interest supplies a recipient, never permission to recount
+        # another person's appointment. Recheck here for collection AND dispatch.
+        if segment_id := activity.schedule_segment_id:
+            if segment_id not in eligible:
+                eligible[segment_id] = await own_slot(session, actor_id, segment_id, public=True) is not None
+            if not eligible[segment_id]:
+                continue
+        evidence.append(ShareEvidence(activity, place, memory, source, window))
+    return evidence
 
 
 async def _owns_target(session: AsyncSession, *, window: Window, subject_id: str) -> bool:

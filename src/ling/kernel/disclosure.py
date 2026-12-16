@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.infra.chat_disclosure import ChatDisclosureGrant as Grant
 from ling.infra.models import AgendaPlanRow, Persona, ScheduleIntentionRow, Subject, User, Window
+from ling.kernel import activity_creative
 from ling.kernel.audience import AudienceSnapshot
 
 Level = Literal["none", "busy", "summary", "detail"]
@@ -100,6 +101,25 @@ async def _source(
     kind, _, key = ref.partition(":")
     if not key or not scope.readable:
         return None
+    if kind == "schedule_segment":
+        slot = await activity_creative.own_slot(session, scope.actor, key)
+        if not slot:
+            return None
+        segment, plan = slot.segment, slot.plan
+        start = _when(segment.start_at, plan.timezone)
+        end = _when(segment.end_at, plan.timezone)
+        return Source(plan.revision, "agenda",
+                      summary=f"{start[:10]} 有一项暂定计划。",
+                      detail=f"暂定计划为 {start} 至 {end} {segment.title}，执行情况未知。")
+    if kind == "creative_draft":
+        records = await activity_creative.lookup(session, scope.actor, key)
+        if not records:
+            return None
+        draft, slot = records[0]
+        label = "模拟拍照" if draft.kind == "photo_share" else "画作"
+        # A draft grant does not also grant its underlying agenda or image prompt.
+        return Source(slot.plan.revision, "creative", summary=f"存过一份{label}草稿。",
+                      detail=f"{label}草稿的配文是「{draft.caption}」。")
     if kind == "agenda_plan":
         row = await session.scalar(select(AgendaPlanRow).where(
             AgendaPlanRow.id == key, AgendaPlanRow.actor_id == scope.actor

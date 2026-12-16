@@ -16,7 +16,7 @@ from typing import Any, Literal
 from urllib.parse import urlsplit
 
 import httpx
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from ling.api.deps import ConfigDep, CurrentAuth, SettingsDep
@@ -25,6 +25,7 @@ from ling.api.guards import OwnerAuth, OwnerWrite, OwnerWriteAction
 from ling.capabilities.creative_actions import (
     CREATIVE_DRAFTS_FILENAME,
     OPTIONAL_CREATIVE_ACTIONS,
+    CreativeDraft,
     CreativeStudioStore,
     plan_share_delivery,
 )
@@ -48,6 +49,7 @@ from ling.domains.world.wardrobe import (
 )
 from ling.infra.db import session_scope
 from ling.infra.models import utcnow
+from ling.kernel import activity_creative
 from ling.ports.model import ProviderKind
 
 router = APIRouter(tags=["world_extras"])
@@ -304,14 +306,55 @@ async def delete_world_diary_route(
     return {"deleted": True, "entry_id": entry_id}
 
 
+async def _private_drafts(auth: CurrentAuth, settings: SettingsDep):
+    if auth.user.role != "owner":
+        return []
+    async with session_scope() as db:
+        return await activity_creative.lookup(db, settings.actor_id)
+
+
+async def _read_draft(store: CreativeStudioStore, settings: SettingsDep, draft_id: str) -> CreativeDraft:
+    if draft_id != draft_id.strip():
+        raise not_found("创作草稿不存在")
+    draft = store.get_draft(draft_id)
+    if draft_id.startswith(activity_creative.PREFIX):
+        async with session_scope() as db:
+            records = await activity_creative.lookup(db, settings.actor_id, draft_id)
+        if not records:
+            raise not_found("创作草稿不存在")
+        return _with_receipt(records[0][0], draft)
+    if not draft:
+        raise not_found("创作草稿不存在")
+    return draft
+
+
+def _with_receipt(source: CreativeDraft, receipt: CreativeDraft | None) -> CreativeDraft:
+    if receipt and (receipt.kind, receipt.caption, receipt.image_prompt) == (
+        source.kind, source.caption, source.image_prompt,
+    ):
+        return receipt
+    return source
+
+
 @router.get("/world/creative")
 async def list_world_creative_route(
-    _auth: CurrentAuth,
     settings: SettingsDep,
+    private: list[tuple[CreativeDraft, activity_creative.Slot]] = Depends(_private_drafts),
 ) -> dict[str, Any]:
     drafts = _creative_store(settings).list_drafts()
+    # A cached image result alone is never authority to disclose a private draft.
+    receipts = {d.draft_id: d for d in drafts if d.draft_id.startswith(activity_creative.PREFIX)}
+    items = [d.to_dict() for d in drafts if d.draft_id not in receipts]
+    for source, slot in private:
+        draft = _with_receipt(source, receipts.get(source.draft_id))
+        items.append({**draft.to_dict(), "origin": {
+            "activity_id": source.draft_id.removeprefix(activity_creative.PREFIX),
+            "segment_id": slot.segment.id, "title": slot.segment.title,
+            "start_at": slot.segment.start_at.isoformat(), "revision": slot.plan.revision,
+        }})
+    items.sort(key=lambda item: item["created_at"], reverse=True)
     return {
-        "drafts": [draft.to_dict() for draft in drafts],
+        "drafts": items,
         "optional_actions": list(OPTIONAL_CREATIVE_ACTIONS),
     }
 
@@ -345,9 +388,7 @@ async def generate_world_creative_route(
     request: Request,
 ) -> dict[str, Any]:
     store = _creative_store(settings)
-    draft = store.get_draft(draft_id)
-    if draft is None:
-        raise not_found("创作草稿不存在")
+    draft = await _read_draft(store, settings, draft_id)
     effective = await config.effective()
     if not draft.image_prompt or effective.test_mode:
         raise LingError(ErrorCode.invalid_request, "需要生图提示词并关闭测试模式", status_code=422)
@@ -379,7 +420,8 @@ async def generate_world_creative_route(
         WardrobeStore(settings.data_dir), actor_id=settings.actor_id,
         date_str=utcnow().astimezone(ZoneInfo(zone)).date().isoformat(),
     )
-    draft, claimed = store.claim_generation(draft_id)
+    source = await _read_draft(store, settings, draft_id) if draft_id.startswith(activity_creative.PREFIX) else None
+    draft, claimed = store.claim_generation(draft_id, source=source)
     if draft is None:
         raise not_found("创作草稿不存在")
     if not claimed:
@@ -420,9 +462,7 @@ async def share_world_creative_route(
 ) -> dict[str, Any]:
     _require_owner(auth)
     store = _creative_store(settings)
-    draft = store.get_draft(draft_id)
-    if draft is None:
-        raise not_found("创作草稿不存在")
+    draft = await _read_draft(store, settings, draft_id)
 
     plan = plan_share_delivery(
         draft,

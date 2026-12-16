@@ -38,6 +38,11 @@ _ACTION_FIELDS = {
     "open_work": {"file": field(minLength=1, maxLength=100)},
     "check_python": {"file": field(minLength=1, maxLength=100)},
     "save_work": {"text": field(minLength=1, maxLength=12000), "format": field(enum=["md", "py"])},
+    "creative_draft": {
+        "kind": field(enum=["creative_sketch", "photo_share"]),
+        "caption": field(minLength=1, maxLength=1000),
+        "image_prompt": field(minLength=1, maxLength=2000),
+    },
     "share_link": {"knowledge_id": field(minLength=1, maxLength=128)},
     "start_live": {},
 }
@@ -52,6 +57,7 @@ _LABELS = {
     "open_work": "读自己的作品",
     "check_python": "静态检查自己的作品，不执行",
     "save_work": "保存自己的作品",
+    "creative_draft": "保存一份画作或模拟拍照草稿。只记录配文和画面构思，不生图、不发送。",
     "share_link": "经既有投递层分享已核准的来源",
     "start_live": "在本次已授权的时段与舞台申请开播；平台回执另行验证",
 }

@@ -252,6 +252,8 @@ def _build_client(
 
     app.dependency_overrides[current_auth] = lambda: fake_auth
     app.dependency_overrides[get_settings_dep] = lambda: fake_settings
+    # This fixture exercises the manual JSON store without the PostgreSQL worker.
+    app.dependency_overrides[world_extras_routes._private_drafts] = lambda: []
     return TestClient(app)
 
 

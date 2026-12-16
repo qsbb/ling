@@ -31,7 +31,13 @@ from ling.infra.models import (
     Window,
 )
 from ling.infra.security import SecretBox
-from ling.kernel import action_choice, activity_reading, activity_search, solitude
+from ling.kernel import (
+    action_choice,
+    activity_creative,
+    activity_reading,
+    activity_search,
+    solitude,
+)
 from ling.kernel import activity_continuity as continuity
 from ling.kernel.activity_focus import own_clues
 from ling.kernel.behavior import _unique_fields, request_behavior
@@ -107,6 +113,11 @@ def action_formats(actions: list[str]) -> str:
         prompt += '检索时填 query，格式示例：{"action":"search","query":"要查的关键词"}。'
     if "save_work" in actions:
         prompt += "save_work 把 text 正文存为自己作品的新版本（format 为 md 或 py）。"
+    if activity_creative.ACTION in actions:
+        prompt += (
+            "creative_draft 保存一份私人草稿。kind 选 creative_sketch（画画）或 photo_share（模拟拍照），"
+            "caption 填配文，image_prompt 写画面构思。不会生图或发给任何人。"
+        )
     if "open_work" in actions:
         prompt += "open_work 的 file 是列出的现有作品名。"
     if "check_python" in actions:
@@ -286,6 +297,8 @@ async def consider(
         presence = await PresenceService(session, actor_id=settings.actor_id, policy=policy).snapshot(now=now)
         clues["当前状态"] = {"精力": presence.energy, "饱腹": presence.satiety}
         clues["可用能力"] = ["查本地资料"]
+        if await activity_creative.own_slot(session, settings.actor_id, segment.id):
+            clues["可用能力"].append("保存画作或模拟拍照的私人草稿")
         if hint := await activity_search.motive_hint(session, settings, segment):
             clues["可用能力"].append(hint)
         if local_workshop.available(settings.data_dir, settings.actor_id):
@@ -470,6 +483,10 @@ async def step(
             **({"自己的作品": files} if desk else {}),
             **await own_clues(session, settings.actor_id),
         }
+        slot = await activity_creative.source_slot(session, row, intent)
+        if slot and slot.segment.start_at <= now < slot.segment.end_at and activity_creative.ACTION not in row.checkpoint:
+            context["工具"].append(activity_creative.ACTION)
+            context["最初的计划"] = slot.segment.title
         public = await activity_search.offer(session, settings, row, intent)
         if (row.checkpoint.get("observation") or {}).get("tool") == "web.search":
             # Never couple a prompt containing untrusted third-party text to a
@@ -688,6 +705,24 @@ async def step(
                     payload={"activity_id": row.id, "step": revision + 1},
                 )
             )
+        elif action == activity_creative.ACTION and action in context["工具"] and slot:
+            current_intent = await session.get(IntentRow, row.intent_id)
+            fresh_slot = await activity_creative.source_slot(session, row, current_intent)
+            draft = activity_creative.make_draft(row, decision, now)
+            if (
+                not fresh_slot or fresh_slot.segment.id != slot.segment.id
+                or fresh_slot.segment.title != slot.segment.title
+                or not (fresh_slot.segment.start_at <= now < fresh_slot.segment.end_at)
+                or not draft or action in cp
+            ):
+                await svc.transition(row.id, "paused", checkpoint={**cp, "outcome": "draft_unavailable"}, now=now)
+                return
+            obs = activity_creative.observation(draft)
+            cp.update(step=revision + 1, observation=obs, creative_draft=draft.to_dict())
+            await svc.save_checkpoint(row.id, cp)
+            await svc.observe(row.id, receipt_ref=draft.draft_id, at=now, focus="创作草稿",
+                              step=obs["summary"], last_operation=obs["summary"], waiting_environment=False)
+            continuity.enqueue(session, row, now)
         elif isinstance(action, str) and action in desk_actions:
             intent = await session.get(IntentRow, row.intent_id)
             if (row.visibility != "actor_private" or not intent or intent.window_id or intent.subject_id
@@ -787,7 +822,7 @@ async def step(
                     await svc.transition(row.id, "failed", checkpoint={**cp, "outcome": "tool_failed"}, now=now)
                     return
                 evidence = obs["summary"] or f"QQ 操作回执 {obs['operation_id']}"
-            elif obs.get("tool") == "workshop":
+            elif obs.get("tool") in {"workshop", activity_creative.ACTION}:
                 evidence = obs["summary"]
             elif obs.get("tool") == "web.search":
                 if obs["status"] != "succeeded":

@@ -212,12 +212,22 @@ class CreativeStudioStore:
                 return updated
         return None
 
-    def claim_generation(self, draft_id: str) -> tuple[CreativeDraft | None, bool]:
+    def claim_generation(
+        self, draft_id: str, *, source: CreativeDraft | None = None,
+    ) -> tuple[CreativeDraft | None, bool]:
         with lock_json(self._path):
             drafts = self._load_all()
+            # Autonomous drafts live in the activity transaction. Only an explicit
+            # owner generation request needs an entry in the image receipt store.
+            if source and source.draft_id == draft_id and not any(d.draft_id == draft_id for d in drafts):
+                drafts.append(source)
             for index, draft in enumerate(drafts):
                 if draft.draft_id != draft_id:
                     continue
+                if source and (draft.kind, draft.caption, draft.image_prompt) != (
+                    source.kind, source.caption, source.image_prompt,
+                ):
+                    return None, False
                 if draft.image_url or draft.generation_state not in {"none", "rejected"}:
                     return draft, False
                 updated = replace(draft, generation_state="running", generation_error=None)

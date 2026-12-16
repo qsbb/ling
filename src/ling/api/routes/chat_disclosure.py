@@ -135,7 +135,7 @@ async def trial(window_id: str, body: TrialIn, response: Response, auth: OwnerWr
             raise _closed()
         first = await fresh()
         # No raw persona prompt or unscoped source table, even in an owner trial.
-        fields = [f.text for f in first.fields if f.lane == "inheritance"]
+        fields = [f.text for f in first.fields if f.lane in {"inheritance", "creative"}]
         if agenda := projected_agenda(first):
             fields.append(agenda)
         context = json.dumps(fields, ensure_ascii=False)

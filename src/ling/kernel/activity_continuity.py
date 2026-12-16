@@ -222,6 +222,11 @@ async def reread(session, settings, row, search):
         from ling.kernel import activity_search
 
         return await activity_search.reread(session, settings, row, obs)
+    if obs.get("tool") == "creative_draft":
+        from ling.kernel import activity_creative
+
+        drafts = await activity_creative.lookup(session, settings.actor_id, activity_creative.PREFIX + row.id)
+        return bool(drafts and obs == activity_creative.observation(drafts[0][0]))
     if obs.get("tool") == "workshop" and row.visibility == "actor_private":
         from ling.domains.desktop import local_workshop
 
