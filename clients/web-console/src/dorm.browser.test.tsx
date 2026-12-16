@@ -272,3 +272,44 @@ it('分享检查只选一条记录，预览、授权、试聊和撤回各自独�
     expect(errors).toEqual([]);
   } finally { await page.close(); }
 }, 60_000);
+
+it('轮廓跟随投影，悬停、键盘和选中高光都画在物件边缘', async () => {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 950 } });
+  try {
+    const errors = await fixture(page);
+    await page.goto(origin + '/dashboard?view=room');
+    const canvas = page.locator('.room>canvas');
+    await page.waitForFunction(() => (document.querySelector('.room canvas') as HTMLCanvasElement)?.width > 1);
+    const pixelData = () => canvas.evaluateHandle(el => {
+      const c = el as HTMLCanvasElement;
+      return c.getContext('2d')!.getImageData(0, 0, c.width, c.height);
+    });
+    for (const item of ['art', 'cam', 'books']) {
+      const spot = page.locator(`.spot[data-to="${item}"]`);
+      const at = (await page.locator(`[data-pin="${item}"] circle`).boundingBox())!;
+      const before = await pixelData();
+      const changed = async () => canvas.evaluate((el, initial) => {
+        const c = el as HTMLCanvasElement;
+        const data = c.getContext('2d')!.getImageData(0, 0, c.width, c.height);
+        const old = new Uint32Array(initial.data.buffer);
+        return new Uint32Array(data.data.buffer).reduce((n, v, i) => n + Number(v !== old[i]), 0);
+      }, before);
+      const x = at.x + at.width / 2, y = at.y + at.height / 2;
+      await page.mouse.move(x, y);
+      expect(await changed()).toBeGreaterThan(0);
+      await page.mouse.move(0, 0);
+      expect(await changed()).toBe(0);
+      await spot.focus();
+      expect(await changed()).toBeGreaterThan(0);
+      await spot.blur();
+      expect(await changed()).toBe(0);
+      await page.mouse.click(x, y);
+      await page.mouse.move(0, 0);
+      expect(await spot.getAttribute('aria-pressed')).toBe('true');
+      expect(await changed()).toBeGreaterThan(0);
+      await before.dispose();
+      await page.locator('[data-action=right]').click();
+    }
+    expect(errors).toEqual([]);
+  } finally { await page.close(); }
+}, 60_000);

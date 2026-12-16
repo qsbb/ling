@@ -1,3 +1,30 @@
+// Object ids already include depth, occlusion and access checks. Trace only the
+// visible silhouette, keeping internal material and triangle edges unmarked.
+function objectContours(ids, width, height, count) {
+  const paths = Array.from({ length: count }, () => new Path2D());
+  for (let y = 0, i = 0; y < height; y++) {
+    for (let x = 0; x < width; x++, i++) {
+      const id = ids[i];
+      if (!id) continue;
+      const path = paths[id - 1];
+      if (x > 0 && ids[i - 1] !== id) {
+        path.moveTo(x, y); path.lineTo(x, y + 1);
+      }
+      if (x + 1 < width && ids[i + 1] !== id) {
+        path.moveTo(x + 1, y); path.lineTo(x + 1, y + 1);
+      }
+      if (y > 0 && ids[i - width] !== id) {
+        path.moveTo(x, y); path.lineTo(x + 1, y);
+      }
+      if (y + 1 < height && ids[i + width] !== id) {
+        path.moveTo(x, y + 1); path.lineTo(x + 1, y + 1);
+      }
+    }
+  }
+  return paths;
+}
+
+
 // Orthographic room. Colour, depth and object id are rasterized together so picking
 // follows the visible furniture even after orbiting. No assets or frame loop at rest.
 export function mountScene(root, options) {
@@ -165,6 +192,23 @@ export function mountScene(root, options) {
       }
     }
   }
+  let contours = [], selectedKey = '', focusKey = '';
+  function paintContours() {
+    if (!contours.length || !room.clientWidth) return;
+    const scale = scene.width / room.clientWidth;
+    const active = focusKey || hoverKey || selectedKey;
+    scr.putImageData(output, 0, 0);
+    scr.lineCap = 'round';
+    for (const [i, path] of contours.entries()) {
+      const hot = locations[i][0] === active;
+      scr.strokeStyle = hot ? 'rgba(209,119,20,.85)' : 'rgba(113,74,24,.24)';
+      scr.lineWidth = scale * (hot ? 4 : 2.3);
+      scr.stroke(path);
+      scr.strokeStyle = hot ? '#fffbd6' : night ? 'rgba(255,219,149,.65)' : 'rgba(255,251,207,.88)';
+      scr.lineWidth = scale * (hot ? 2.2 : 1.15);
+      scr.stroke(path);
+    }
+  }
   function pixels(){return Math.max(630,Math.min(1440,Math.ceil(room.clientWidth*2/90)*90))}
   const buckets=new Map();
   function render(fast){
@@ -182,7 +226,11 @@ export function mountScene(root, options) {
     depth.fill(-10000);samples.fill(0);picking.fill(0);
     const t=camera();t.visible=[true,t.sa>.02,t.ca>.02,t.sa<-.02,t.ca<-.02];
     for(const obj of objects)raster(obj,t,w,h,w/900);
-    scr.putImageData(output,0,0);current=t;
+    // While dragging, leave the fast raster alone. The final render rebuilds paths.
+    contours = fast ? [] : objectContours(picking, w, h, locations.length);
+    if (fast) scr.putImageData(output, 0, 0);
+    else paintContours();
+    current=t;
     q('.ground').style.transform='translate('+state.dx/8.28+'%,'+state.dy/3.43+'%) scale('+state.zoom/100+')';
     labels(fast);
   }
@@ -736,7 +784,17 @@ export function mountScene(root, options) {
   }
 
   let lastTap = null;
+  listen(room, 'focusin', e => {
+    focusKey = e.target.closest('.spot')?.dataset.to || '';
+    paintContours();
+  });
+  listen(room, 'focusout', () => {
+    focusKey = '';
+    paintContours();
+  });
   function selection(key) {
+    selectedKey = key;
+    paintContours();
     for (const p of pins) {
       p.button.setAttribute('aria-pressed', String(p.key === key));
       p.pin.classList.toggle('on', p.key === key);
@@ -775,6 +833,7 @@ export function mountScene(root, options) {
     const k=locations[id-1]?.[0]||'';
     if(k===hoverKey)return;
     hoverKey=k;
+    paintContours();
     for(const p of pins){p.pin.classList.toggle('hot',k===p.key);p.button.classList.toggle('hot',k===p.key)}
     scene.classList.toggle('cursor-interaction',!!k);
   }
