@@ -50,7 +50,7 @@ const dm = (sequence) => ({
   sequence,
   origin: 'web',
   error_code: null,
-  model_label: sequence % 2 === 0 ? 'hy3gw2/hy3' : null,
+  model_label: sequence % 2 === 0 ? 'sample/hy3' : null,
   attempt: 1,
   handled_as: null,
   handled_reason: null,

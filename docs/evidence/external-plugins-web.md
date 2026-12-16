@@ -1,6 +1,6 @@
 # 外部插件管理台：落地位置与证据
 
-分支 `lingxi/external-plugins-web`，基线 `c339161262f786310de68d958e55d3e05d669742`。
+分支 `external-plugins-web`，基线 `c339161262f786310de68d958e55d3e05d669742`。
 
 本文件回答两件事：**做了什么，以及每条结论的证据来自哪里**。证据分三类，逐条标注：
 
@@ -107,7 +107,7 @@ trace、同步 422 后列表重读、403 不显示空态、检查后探测结果
 - `vite build`：通过（`dist/assets/index-*.js` 785 kB，仅有既有的 chunk 体积告警）
 - `vitest run`（全量）：**1152 passed / 1 skipped**，基线是 1093 passed（+59）
 - `pytest tests/integration/test_external_plugins*.py tests/unit/test_external_plugins_contract.py`：
-  25 passed（持 `/tmp/ling_test_lock.sh` 测试锁）
+  25 passed
 
 ## 4. 写实现时被测试逼出来的两个修正
 

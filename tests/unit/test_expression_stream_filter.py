@@ -288,8 +288,7 @@ def test_visible_composition_matches_turn_implementation() -> None:
     """守卫：`turn.py::_visible` 必须**并行**接第三条，不能串行。
 
     用 AST 而不是字符串搜索：注释里为了解释"错误写法"必须引用
-    `stream_safe_brackets(ready + hold)` 这种文本，纯字符串断言会被注释骗过
-    （AGENTS.md 记过同一个坑一天踩两次）。
+    `stream_safe_brackets(ready + hold)` 这种文本，纯字符串断言会被注释骗过。
 
     断言三件事：
     1. `_visible` 里出现了 `stream_safe_brackets` 的调用；

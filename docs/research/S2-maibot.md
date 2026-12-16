@@ -1,6 +1,6 @@
 # S2：MaiBot 官方仓库源码取证
 
-取证时间：2026-11-22（Asia/Shanghai）。只读研究；官方仓库副本下载到 `/tmp/maibot-s2`，未改动 `/Users/lingxi/project/ling` 源码。
+取证时间：2026-11-22（Asia/Shanghai）。只读研究；官方仓库副本下载到 `/tmp/maibot-s2`，未改动 `.` 源码。
 
 ## 0. 仓库地址、版本与可复现命令
 

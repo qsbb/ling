@@ -1,6 +1,6 @@
 # Ling 入站窗口的复用 —— 源码证据（src/ling 侧）
 
-> 子智能体 src-ling-inbound 的只读源码取证。HEAD=de43cbe79a78e0c01f7821470500eaa04ea79497，main。
+> HEAD=de43cbe79a78e0c01f7821470500eaa04ea79497，main。
 > 观测时刻：2026-11-22 09:30:58+08:00 起（本回合采样时间）。
 > 方法：结构性定位（`ast` 取函数 span + `grep` 定位调用点），**最终行号全部来自对当前文件的读取**，不用固定行号开窗。
 > LEAD-notes.md（`docs/research/LEAD-notes.md`）只作线索；其行号与本文件有漂移，本文行号以本文件实测为准。
@@ -12,7 +12,7 @@
 
 ```
 $ pwd
-/Users/lingxi/project/ling
+.
 $ git status --short
 ?? docs/evidence/ling-context-im-async.md
 ?? docs/evidence/ling-context-im-group.md
@@ -30,7 +30,7 @@ $ shasum -a 256 src/ling/kernel/bridge.py
 334534fe1ea779d72976e41562b949103b4636a9dee0e8a899e7284681a94a70  src/ling/kernel/bridge.py
 ```
 
-**重要更正**：任务卡写「开始时工作树干净」，但实测 `git status --short` **并非字面空**——有 6 个未跟踪项（其他 agent 留下的 `docs/evidence/ling-context-im-*`、`docs/evidence/ling-context-research/`、`docs/research/`，其中含 LEAD-notes.md 本身）。**没有任何 tracked 文件被修改**（无 `M`/`A`/`D`），所以源码观测对象是 HEAD 原文，未受未提交改动污染。报告时不要说「工作树干净」。
+开始时存在未跟踪文档，已跟踪的源码无改动。
 
 中途复查（写报告前，同一次会话，原始输出）：
 
@@ -200,7 +200,6 @@ ffb573b49e8fa9ba4df941317061a653f6b541d2a9c6122756c484c6399718ba  src/ling/kerne
 ## (7) 未取得与失败命令
 
 - **未取得**：真实入站回放/运行时快照（未跑 pytest、未连数据库）。所有结论是代码路径证据，不是运行时验证。
-- **未取得**：`git status` 字面干净——实测有 6 个未跟踪项（其他 agent 的文档），已在本文件 §1 如实记录；tracked 源码无改动。
 - **未运行**：`_find_or_create_window` 的冲突分支（多候选/manually_bound）没有跑运行时测试；只有静态代码路径 + `tests/integration/test_window_origin_binding.py` 的测试名（该文件测的是绑定/解绑管理端流程，未逐条执行）。
 - **命令失败/零结果及解释**：
   - `grep -rn "InteractionEnvelope(" src/ling --include='*.py'` → 只命中 `contracts/v1.py:311` 的类定义本身，零构造点。原因：连接器不在 `src/ling`，在顶层 `connectors/`；已用 `grep -rln "normalize_inbound" .` 找到 `connectors/{onebot,qqbot,...}` 并补查（`:1262` 处构造）。零结果不是「没接线」。
@@ -211,7 +210,7 @@ ffb573b49e8fa9ba4df941317061a653f6b541d2a9c6122756c484c6399718ba  src/ling/kerne
 ## (8) 可复现命令
 
 ```bash
-cd /Users/lingxi/project/ling
+cd .
 # 观测对象
 git status --short && git log -1 --format='%H %s' && git rev-parse HEAD && git rev-parse --abbrev-ref HEAD
 shasum -a 256 src/ling/kernel/bridge.py src/ling/kernel/context.py

@@ -28,7 +28,7 @@
 
 ## 本地检查
 
-后端测试使用隔离 PostgreSQL。使用 `scripts/dev_pg.sh start` 的默认配置时，它会创建 `ling` 和 `ling_test` 两个库；**不要把任一测试变量指向真实业务库**。共享测试库运行 pytest 前需按 [AGENTS.md](AGENTS.md#跑-pytest-必须持锁) 持锁。
+后端测试使用隔离 PostgreSQL。使用 `scripts/dev_pg.sh start` 的默认配置时，它会创建 `ling` 和 `ling_test` 两个库；**不要把任一测试变量指向真实业务库**。不同测试进程应使用相互隔离的数据库，避免互相干扰。
 
 ```bash
 export LING_TEST_DATABASE_URL='postgresql+asyncpg://ling@127.0.0.1:55432/ling_test'

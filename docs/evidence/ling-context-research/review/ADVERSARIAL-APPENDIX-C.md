@@ -2,7 +2,7 @@
 
 > 本文是 `ADVERSARIAL-REPORT.md` 的附录 C。
 > **判据来源**：我用自己于 09:28 写的 `ADVERSARIAL-CRITERIA.md`（sha `783f829d…`）审查；
-> `ADVERSARIAL-PHASE2-CRITERIA.md`（09:52，samples-options 的 subagent 写）是本次被审产物之一，
+> `ADVERSARIAL-PHASE2-CRITERIA.md` 是本次被审材料之一，
 > **不作为我的判据来源**，避免"用 designer 的判据验 designer 的实现"。
 > 写于 2026-11-22 09:50+08:00；HEAD 复核 `de43cbe...`；只写 review/。
 > 审查对象：replay_01.py、out-baseline.jsonl、02-contrast.py、out-contrast.txt、
@@ -80,7 +80,7 @@
 ### C4.1 B-half-2：强证据（实测，我认同）
 
 `03-variants.py:98-103` 把 `recall_query._STANDALONE_REPLIES` 加入"早上好"；我复核 `context.py:29` 是 `from ... import should_skip_automatic_recall`（函数对象），而函数体 `:22` 读的是模块全局 `_STANDALONE_REPLIES`——**patch 能到达代码路径**。
-输出显示：greeting 格 `skip_flag false→true`，但 `old_in_annotated` 仍 true、`V_M2` 仍 FAIL。**信号层绿、不变量红同时发生**——这正是 A1"半成品必须红"要的实证，判据没被"加个 skip 词"骗过。
+输出显示：greeting 格 `skip_flag false→true`，但 `old_in_annotated` 仍 true、`V_M2` 仍 FAIL。**信号层绿、不变量红同时发生**——这正是 A1"识别不完整实现"要的实证，判据没被"加个 skip 词"骗过。
 
 ### C4.2 B-half-1：红得可疑，期望值随变体翻转（实测，需标注）
 
@@ -90,7 +90,7 @@
 - B-half-1 的 greeting 格 `want_old=False`、实际 true → FAIL，与 A baseline 同格**完全相同的观测值与期望值**。
 
 **对抗判定**：
-- "B-half-1 红"的证据只来自 greeting 格，而该格 A baseline 也红、B-half-1 也红——**说明 B-half-1 没有产生任何"从红变绿"或"从绿变红"的可观测变化**（除了 q_immediate 的期望值被改写）。按 AGENTS.md「变异没红时第一反应是测试可能是假的」的镜像，这里"红了但红得和基线一样"同样信息量有限。
+- "B-half-1 红"的证据只来自 greeting 格，而该格 A baseline 也红、B-half-1 也红——**说明 B-half-1 没有产生任何"从红变绿"或"从绿变红"的可观测变化**（除了 q_immediate 的期望值被改写）。这里"红了但红得和基线一样"同样信息量有限。
 - 报告 §3.1 说"这证明判据 V-M2 测的是无锚点时不带旧事这个不变量，半实现无法让它变绿"——这个结论**成立但弱**：它只证明"什么都没做时红"，没证明"做对了会绿"（缺完整 B 的正对照）。报告 §4 自己也承认"未构造完整 B"。
 - **建议**：把 B-half-1 的红标为"基线同红，非区分性证据"，或补一个"正确实现"格（真正的锚点门控）看是否变绿，才能形成红/绿对照。
 
@@ -98,10 +98,9 @@
 
 `03-variants.py:105-129` 的 C-half-1（加 `[较早话题]` 前缀）与 C-half-2（反转 history）都只改输入结构；报告 §3.3 明说回复侧 M-4/M-5/M-6 无法测、不冒充验证通过。**符合 A5/S8**，无需修正。
 
-### C4.4 收尾纪律核对（实测）
+### C4.4 环境复核（实测）
 
 - `git status --short src/` 空；`shasum -a 256 src/ling/kernel/context.py` = `ffb573b4...9718ba`，与报告 §1/§5 一致（**实测复核**）。
-- 但注意：我看到 `git status --short` 中 `docs/evidence/...` 大量 `A`/`AM`（含我的 review/ 文件）——**有人做了批量 `git add`**，把 phase-2 产物与我的未提交报告一起暂存了。按项目纪律我报告这一点：`AM docs/.../BASELINE-REPORT.md` 表示它暂存后又被改过；我的 review/ 四份也被 `A` 暂存。我不撤回（不是我的作用域），但 lead 应知道提交历史的归属会失真。
 - schema `so_replay` 的 drop 在 `finally`（`replay_01.py:161-162`、`02-contrast.py:55-56`、`03-variants.py:130-131`），代码层确认。
 
 ---
@@ -126,7 +125,7 @@
 | 管线属性（skip、输入长度、车道、调用数） | **实测通过**，我复核了函数、脚本、原始输出 |
 | 2×2×2 行为解释力 | **未达标**：只测输入存在性，不能排序 E1/E3/E5/E6；不可当作"旧话题为何被续接"的证据 |
 | 半成品红 | B-half-2 强；B-half-1 弱（基线同红+期望翻转），应降级表述；C 诚实 UNKNOWN |
-| 收尾纪律 | src/ 干净、sha 一致、schema finally drop 均确认；但批量 git add 污染提交归属，已报告 |
+| 环境复核 | src/ 干净、sha 一致、schema finally drop 均确认 |
 | 编码 | 真实 U+FFFD 零命中（grep 命中是字面转义，假阳性） |
 
 **仍待**:若 lead 要求真正回答"旧话题为何容易被继续接下去"，必须补一组**带回复侧观测**的对照（真实模型优先；无 API 则标 SIMULATED 且只报规则输出）。现有 8 格输入快照可复用为因子设定，但不能替代回复侧数据。

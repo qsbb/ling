@@ -1,6 +1,6 @@
 # 共同背景、共同理解与指代：人因证据与对 Ling 的规则建议
 
-子智能体：human-grounding　基线：HEAD `de43cbe79a78e0c01f7821470500eaa04ea79497`，main，开始时 `git status --short` 空。本文件为唯一写入，未改业务代码，未 git add/commit。
+基线：HEAD `de43cbe79a78e0c01f7821470500eaa04ea79497`，main，开始时 `git status --short` 空。本文件为唯一写入，未改业务代码。
 
 ## 1. 取证方法与可靠性
 
@@ -15,7 +15,7 @@
 
 未取得原文的条目（Clark 的 joint action、joint commitment、three floors）只核实了书目元数据，正文主张一律标注「未核实」。Wikipedia、DuckDuckGo、Google、ScienceDirect、Cambridge Core 页面在本次环境中超时或 403/404，未作为证据来源。
 
-可靠性分档：下文证据卡片的「出处/情境/行为」来自上述已抽取原文，属实测引述；「对 Ling 的建议」属推理，按 AGENTS.md 要求用普通段落 + 推测措辞，不进加粗结论表。
+可靠性分档：下文证据卡片的「出处/情境/行为」来自上述已抽取原文，属实测引述；「对 Ling 的建议」属推理。
 
 ## 2. 证据卡片
 

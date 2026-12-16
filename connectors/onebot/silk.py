@@ -113,8 +113,7 @@ FFMPEG_TIMEOUT_SECONDS = 60.0
 
 #: ffmpeg 可执行文件名。**故意不导出 ffprobe**。
 #:
-#: 2026-11-11 本机实测：``/Users/lingxi/.local/bin/ffprobe`` 是一个指向
-#: ``imageio_ffmpeg/binaries/ffmpeg-...`` 的**符号链接**，它不支持
+#: 某些环境中的 ``ffprobe`` 实际是指向 ``ffmpeg`` 的符号链接，不支持
 #: ``-show_format`` / ``-of json``（报 ``Unrecognized option``）。也就是说
 #: "机器上有 ffprobe"并不代表"它能用"。用 ffmpeg 自己读元信息（``-i`` 的
 #: stderr）或直接数解码出的 PCM 字节，跨环境更稳，也少一个依赖。

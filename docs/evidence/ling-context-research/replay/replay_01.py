@@ -2,10 +2,8 @@
 导出 compiled.annotated 快照。不改 src/，不碰测试库现有 schema 的数据。
 
 用法（仓库根）：
-    source /tmp/ling_test_lock.sh && acquire_test_lock
     export LING_TEST_DATABASE_URL=... LING_DATABASE_URL=...
     .venv/bin/python docs/evidence/ling-context-research/replay/01-replay.py > replay/out.json 2> replay/err.log
-    release_test_lock
 
 输出 JSON 到 stdout（每行一条 JSON 记录）；真实模型输出一律不产出——本脚本只取编译输入。
 脚本模拟的回复不在此脚本内生成，见 02-variants.py / 报告。

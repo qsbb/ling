@@ -1,6 +1,6 @@
 # 导入旧记忆 · 大文件接续（前端）
 
-分支 `lingxi/memory-import-web`，基线 `edb8959`（`lingxi/v0.0.15-backend-followups`）。
+分支 `memory-import-web`，基线 `edb8959`（`v0.0.15-backend-followups`）。
 后端已解除文件总字节与记录总数上限，本次只改前端：同一份 `File` 走完预览与确认、
 等待状态不说假进度、失败后能重试或换文件、去掉按 8 MiB / 5000 条劝人拆分的文案。
 

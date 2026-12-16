@@ -262,7 +262,7 @@ describe('消息行：主行只留状态与时间', () => {
           key: 'a1',
           role: 'actor',
           text: '在。',
-          modelLabel: 'hy3gw2/hy3',
+          modelLabel: 'sample/hy3',
           messageId: 'msg-a1',
         }),
       ],
@@ -277,7 +277,7 @@ describe('消息行：主行只留状态与时间', () => {
     expect(meta).not.toContain('hy3');
     // 详情里既给模型、也给完整标识（悬停可核对）。
     expect(html).toContain('data-testid="message-details"');
-    expect(html).toContain('title="hy3gw2/hy3"');
+    expect(html).toContain('title="sample/hy3"');
     expect(html).toContain('>hy3<');
     // 入口在详情里，且详情默认收起（`<details>` 没有 open 属性）。
     expect(html).toContain('data-testid="prompt-entry"');

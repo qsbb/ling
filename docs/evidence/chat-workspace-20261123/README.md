@@ -1,6 +1,6 @@
 # 对话页重组（chat-workspace-redesign）
 
-分支 `lingxi/chat-workspace-redesign`，基点 `lingxi/v0.0.15-backend-followups`
+分支 `chat-workspace-redesign`，基点 `v0.0.15-backend-followups`
 （`edb8959 fix(life): 仅在当天展示当前情景状态`）。
 
 只改 Web 聊天页内部：`ChatPage` / `SessionSidebar` / `MessageList` / `Composer`

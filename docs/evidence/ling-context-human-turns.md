@@ -2,13 +2,13 @@
 
 > 取证日期：2026-11-22。仓库状态：HEAD `de43cbe79a78e0c01f7821470500eaa04ea79497`，`main`，开始时 `git status` 干净。
 >
-> 置信度标记：**[原文]**＝我这次实际打开并读到的原文文字（含逐字引文）；**[元数据]**＝OpenAlex/Crossref/Semantic Scholar 的权威书目信息或原摘要，未拿到全文；**[转述]**＝通行二手转述，我未逐页核对；**[推理]**＝我从证据到 Ling 的推论，不是文献结论。排版纪律：加粗与表格只给 [原文]/[元数据]，推测一律用普通段落并带标记。
+> 置信度标记：**[原文]**＝我这次实际打开并读到的原文文字（含逐字引文）；**[元数据]**＝OpenAlex/Crossref/Semantic Scholar 的权威书目信息或原摘要，未拿到全文；**[转述]**＝通行二手转述，我未逐页核对；**[推理]**＝我从证据到 Ling 的推论，不是文献结论。
 
 ## 1. 范围与取证方法
 
 问题范围：在线即时文本对话里，「？」「嗯」「后来呢？」分别处于什么轮次位置、承担什么功能；人何时接眼前上一句、何时回头修复更早的话；第三人称/指代与答非所问如何做 next-turn repair；停顿（typing/gap）如何改变解释。
 
-方法：先读项目 `AGENTS.md` 与已有 `docs/research/H1-turn-taking-repair.md`（后者把全部文献标为「转述未核实」，本文的任务是把其中可被核实的部分核实）。随后用 `web_fetch` 访问公开来源。本机 `curl` 直连公共互联网普遍超时（Wikipedia、Google、archive.org、Google Scholar 均失败），因此改用 `web_fetch`；它能到达 PMC、Frontiers、PLOS、ACL Anthology、OpenAlex API、Semantic Scholar API 与部分大学站点。文献定位主要靠 OpenAlex API 检索，再取开放获取版本。
+研究根据可访问的公开来源复核 `docs/research/H1-turn-taking-repair.md` 中的文献。无法取得原文的材料保留核实限制。
 
 取证结果概览：Sacks/Schegloff/Jefferson 三篇经典均**未取到可逐字核对的全文**（DOI 落地页多为 403/404；1974 俄译重印 PDF 链接已失效；OpenAlex 全文端点需 API key）。因此本文对经典理论的表述保持 [转述]/[元数据]，绝不伪造页码或引文。可逐字引用的支撑来自三篇开放获取实证/综述：Stivers et al. 2009（PNAS，PMC 全文）、Meyer 2023（Journal of Cognition 全文）、Goddard & Gillespie 2025（PLOS ONE 全文），以及 Balaraman et al. 2023（ACL 摘要页）与 Mertens & de Ruiter 2021（摘要）。
 

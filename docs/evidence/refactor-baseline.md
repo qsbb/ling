@@ -49,7 +49,7 @@ a55e802dc2c030a2099d22bd57692e78ae3a68223dccf9170dfc9ed752341a1f  src/ling/kerne
 同一 API 以 JSON 类型头发起的成功响应另有快照。这里记录两种行为，不改现有接口或客户端。
 
 正常运行不写金标准。设置本地 PostgreSQL 的 `LING_TEST_DATABASE_URL`、`LING_DATABASE_URL`
-及 `LING_TEST_MODE=1`，按项目约定持测试锁后，可用
+及 `LING_TEST_MODE=1`，可用
 `python -m pytest tests/regression tests/unit/test_import_boundaries.py`
 复验。仅在有意更新已审查契约时用 `LING_RECORD_WP00=1` 加上要录制的具体用例；之后必须取消该变量、
 审查 JSON 差异并重跑。不要用录制覆盖意外失败。
@@ -76,7 +76,7 @@ a55e802dc2c030a2099d22bd57692e78ae3a68223dccf9170dfc9ed752341a1f  src/ling/kerne
 
 ### 独立变异验收
 
-独立验收方在隔离副本预先写好判据、确认基准通过后，逐一施加下列变异：
+在通过基准测试的隔离副本上逐一验证下列变异。
 
 | 变异 | 观察到的失败 |
 | --- | --- |

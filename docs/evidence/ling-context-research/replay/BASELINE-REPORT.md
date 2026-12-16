@@ -78,7 +78,7 @@
 4. 输入长度：全量 `annotated` 字符和，实测落在 253–293（基线 6 条）。这是**单次运行的
    观测值，不是判据阈值**——按 M-11 写成条件式才有信息量：若 B 方案字符和上升但回复
    无改善→说明增量是噪声；若字符和不变而区分测试变好→说明改进在选数而非堆数。
-   口径是字符数，**不是 token 数**；两者不可混用（AGENTS.md M-11）。
+   口径是字符数，**不是 token 数**；两者不可混用。
 
 **不能证明**：以上只是"模型看到什么"，不是"模型如何回应"。无真实模型输出，
 S01 是否真的续接旧事、S05 是否误提旧事、S06 是否澄清上一句——全部 UNKNOWN。
@@ -157,8 +157,7 @@ S01 是否真的续接旧事、S05 是否误提旧事、S06 是否澄清上一�
 ## 6. 复现命令
 
 ```bash
-cd /Users/lingxi/project/ling
-source /tmp/ling_test_lock.sh && acquire_test_lock
+cd .
 export LING_TEST_DATABASE_URL=postgresql+asyncpg://ling@127.0.0.1:55432/ling_test
 export LING_DATABASE_URL=postgresql+asyncpg://ling@127.0.0.1:55432/ling_test
 .venv/bin/python docs/evidence/ling-context-research/replay/replay_01.py \
@@ -167,7 +166,6 @@ export LING_DATABASE_URL=postgresql+asyncpg://ling@127.0.0.1:55432/ling_test
   > docs/evidence/ling-context-research/replay/out-contrast.txt
 .venv/bin/python docs/evidence/ling-context-research/replay/03-variants.py \
   > docs/evidence/ling-context-research/replay/out-variants.jsonl
-release_test_lock
 ```
 
 自检：本文与三份 out-* 文件均不含 U+FFFD、无真实内网地址与真实 QQ 号。

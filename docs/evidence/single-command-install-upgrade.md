@@ -197,7 +197,7 @@ worker 容器 ID 为 `bcb45f76c6755658e61b11bef5df2ab04278cd4c63ab60d6269bfe5e95
 不证明真实模型能力。原始安装日志保存在测试机 `/tmp/ling-009-*.log`，可能包含
 随机初始口令，不公开原文；本机浏览器日志保存在 `/tmp/ling-009-*.log`。
 
-最终候选的本机全量 pytest 在隔离 PostgreSQL、测试锁及两个数据库 URL 同时设置下
+最终候选的本机全量 pytest 在隔离 PostgreSQL 和两个数据库 URL 同时设置下
 退出码为 0。进度标记统计为 6593 passed、14 skipped、3 xfailed，日志见
 `/tmp/ling-pytest-009-0cfc9be.log`。Web 串行测试为 1039 passed、1 skipped，
 39/39 个文件通过；类型检查、构建、Ruff 及版本一致性检查也通过。

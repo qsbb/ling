@@ -1,8 +1,8 @@
 # S4 · 追 Ling 发给模型的完整上下文
 
-> 源码取证任务，只读研究。工作目录 `/Users/lingxi/project/ling`。所有行号为本报告观测时
+> 源码取证任务，只读研究。工作目录 `.`。所有行号为本报告观测时
 > `src/ling/kernel/context.py` 的行号；如文件被他人改动，行号会漂，请以函数名/类名定位。
-> 置信度分三档：**[实测]**＝本报告直接读到代码或跑过纯函数；**[推理]**＝依据代码推断、未跑运行验证；**[转述]**＝来自其他 agent 文档且本报告只做了复核或尚未复核。
+> 置信度分三档：**[实测]**＝本报告直接读到代码或跑过纯函数；**[推理]**＝依据代码推断、未跑运行验证；**[转述]**＝来自其他文档且本报告只做了复核或尚未复核。
 
 ## 0. 观测对象钉住（观测顺序第一步，输出原文抄录）
 
@@ -10,7 +10,7 @@
 
 ```
 $ pwd
-/Users/lingxi/project/ling
+.
 $ git status --short
 （空）
 $ git log -1 --format='%H%n%ad%n%s' --date=iso-strict
@@ -23,7 +23,7 @@ $ ls docs/research/S4-context.md
 ls: docs/research/S4-context.md: No such file or directory
 ```
 
-写报告前第二次复核（2026-11-22 约 10:00 +08:00）：`git log -1` 仍为 `de43cbe…`，`context.py` 的 sha256 仍为 `ffb573b4…`，本文件此前仍不存在；期间 `git status --short` 出现了其他 agent 新建的 `docs/evidence/ling-context-*`、`docs/research/*` 等**未跟踪文档**，但 `git status --short src/ling/kernel/context.py src/ling/domains/conversation/service.py src/ling/domains/memory/service.py src/ling/kernel/prompt_zones.py` 为空——被测源文件未被改动。本报告只写 `docs/research/S4-context.md`，不碰被测文件。
+写报告前第二次复核（2026-11-22 约 10:00 +08:00）：`git log -1` 仍为 `de43cbe…`，`context.py` 的 sha256 仍为 `ffb573b4…`，本文件此前仍不存在；期间 `git status --short` 出现了其他研究者 新建的 `docs/evidence/ling-context-*`、`docs/research/*` 等**未跟踪文档**，但 `git status --short src/ling/kernel/context.py src/ling/domains/conversation/service.py src/ling/domains/memory/service.py src/ling/kernel/prompt_zones.py` 为空——被测源文件未被改动。本报告只写 `docs/research/S4-context.md`，不碰被测文件。
 
 ## 1. 最近对话分页：每页多少、按什么排、截断、默认值
 
@@ -158,6 +158,5 @@ ls: docs/research/S4-context.md: No such file or directory
 ## 9. 未核实项与边界
 
 - 本报告是**静态源码取证**，没有跑真实模型、没有连生产库/NAS、没有回放反例。所有"为何输出旧需求"的归因都标注为推理或候选假设。
-- `docs/research` 下其他 agent 的文档（如 `LEAD-notes.md`、`P3-lightweight.md`、`H1/H2`）报告了"提示词快照/回放"为实测，本报告只复核其中与源码直接相关的部分（召回跳过函数、摘要常驻、消息 id 有效期），未亲见其回放数据。
+- `docs/research` 下其他文档（如 `LEAD-notes.md`、`P3-lightweight.md`、`H1/H2`）报告了"提示词快照/回放"为实测，本报告只复核其中与源码直接相关的部分（召回跳过函数、摘要常驻、消息 id 有效期），未亲见其回放数据。
 - 连接器目录在仓库根的 `connectors/`，不是 `src/ling/connectors/`；本报告核对了 `connectors/onebot/message.py` 与 `contracts/v1.py`，qqbot 侧只做了关键词搜索未见 reply 处理，未逐行通读全部连接器。
-- 报告写完后 `docs/research/S4-context.md` 是本 agent 唯一写入的文件；被测源文件保持冻结。

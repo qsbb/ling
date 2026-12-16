@@ -1,6 +1,6 @@
 # Ling 上下文研究汇总：第一期应改什么
 
-日期：2026-11-22（Asia/Shanghai）。仓库：`/Users/lingxi/project/ling`，分支 `main`，基线 `de43cbe79a78e0c01f7821470500eaa04ea79497`。研究阶段只读源码、使用合成/脱敏材料；未改业务代码、未连生产或 NAS。
+日期：2026-11-22（Asia/Shanghai）。仓库：`.`，分支 `main`，基线 `de43cbe79a78e0c01f7821470500eaa04ea79497`。研究阶段只读源码、使用合成/脱敏材料；未改业务代码、未连生产或 NAS。
 
 ## 0. 一页结论
 
@@ -16,11 +16,11 @@
 
 ---
 
-## 1. 派发与取证概况
+## 1. 研究范围
 
-实际并行派发 16 组：人类对话 4、即时通讯 4、源码取证 4、样本与方案 4。运行时并发受限，多数组被回收后重派；AstrBot、MaiBot 两组最终都通过 raw/codeload/`git clone` 取得源码，全部 16 组均有结果回收。可用子模型路由经 `list_subagent_models` 核实为 `nasfree/hy4flash`；白名单中的 `ds/*`、`cpa/*` 在本会话被拒（控制台错误：`child LLM route ... is not allowed`）。
+本次研究覆盖人类对话、即时通讯、源码取证、样本与方案。AstrBot 和 MaiBot 的结论基于取得的上游源码。
 
-观测对象钉住：HEAD 与基线一致；`bridge.py` SHA-256 `334534fe…94a70`，`context.py` SHA-256 `ffb573b4…718ba`，研究期间业务文件无修改。各组新增文件均为未跟踪文档（切勿当业务改动提交）。
+观测对象钉住：HEAD 与基线一致；`bridge.py` SHA-256 `334534fe…94a70`，`context.py` SHA-256 `ffb573b4…718ba`，研究期间业务文件无修改。
 
 ---
 

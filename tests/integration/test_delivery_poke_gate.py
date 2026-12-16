@@ -178,8 +178,7 @@ def test_mention_and_quote_have_no_capability_field_yet() -> None:
 
     这不是"不需要校验"，是"契约里还没有这个数据"。这条用例的作用是：
 
-    - 现在：把缺口写成可执行的断言，而不是注释里的一句话（AGENTS.md：
-      「注释里声称的每一条语义不同，都应该能在代码或测试里找到区分方式」）；
+    - 现在用断言记录契约中缺少这两个字段。
     - 将来：有人加了 `supports_mention` / `supports_quote` 时，**这条会红**——
       那正是提醒他把 `delivery.py` 的闸一起补上，而不是只加字段。
 

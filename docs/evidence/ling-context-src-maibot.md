@@ -7,10 +7,9 @@
 
 ### 1.1 本地仓库锚点（观测输出原文）
 
-- 工作目录：`/Users/lingxi/project/ling`
+- 工作目录：`.`
 - `git log -1 --format='%H %s'`：`de43cbe79a78e0c01f7821470500eaa04ea79497 feat(live): 合入直播工作台与舞台控制`
 - `git branch --show-current`：`main`
-- 开始时 `git status --short`：仅见其他 agent 的未跟踪证据文档（`docs/evidence/ling-context-im-*.md`、`docs/evidence/ling-context-research/`、`docs/research/`），**未见本文目标文件**；本文是新增文件，不修改业务代码、不 `git add`、不提交。
 
 ### 1.2 官方仓库锚点
 

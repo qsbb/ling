@@ -21,11 +21,11 @@
 
 ### 1.3 置信度标记
 
-沿用项目约定：`[实测]`＝有代码路径或快照输出支撑；`[推理]`＝基于 IM 机制的归因，可被反例推翻；`[转述·未核实]`＝引自外部说法但未拿到原文。排版上不把 `[推理]` 和 `[转述]` 写成表格结论，避免用格式冒充置信度。
+`[实测]`＝有代码路径或快照输出支撑；`[推理]`＝基于 IM 机制的归因，可被反例推翻；`[转述·未核实]`＝引自外部说法但未拿到原文。
 
 ## (2) 行为观察与来源
 
-### 2.1 共享工作区里已有的相关底稿（本地，实测存在）
+### 2.1 相关研究
 
 - `docs/research/M3-cross-session.md`：已提出「隔天开场 vs 显式找回」「Δt 不可单独作判据」「短回复的角色由位置决定」。本文在其基础上补齐 8 个最小样本、Ling 取数的具体落点与边界声明，不是复制其结论。
 - `docs/research/LEAD-notes.md`：基于同一 HEAD 的代码路径取证，指出「窗口复用与话题无关」「摘要常驻」「`？`/`早上好` 不在跳过集合」等。本文第 (4) 节引用其结论时标明为代码路径实测。
@@ -173,8 +173,3 @@
 - ACM DL《The effects of time and communication medium on…》(doi 10.1145/143457.143468) — https://dl.acm.org/doi/10.1145/143457.143468 → HTTP 403（Cloudflare 拦截），原文未核实。
 - Wikipedia《Asynchronous communication》 — https://en.wikipedia.org/wiki/Asynchronous_communication → fetch failed；REST summary 接口 https://en.wikipedia.org/api/rest_v1/page/summary/Asynchronous_communication 亦 fetch failed。仅作背景，未核实。
 - CSCW / IM 界面经典论文（时间戳、未读气泡、日期分隔线、引用回复对记忆的支撑）原文：本次未检索到可访问的开放全文，全部未核实，不列入结论。
-
-## 自检
-
-- 替换字符自检：对本文件搜索 Unicode 替换字符（U+FFFD，即非法字节解码后的占位符），命中数应为 0。执行记录在交付消息中给出。
-- 未修改任何业务代码或其他文件；未 `git add`、未 `git commit`。

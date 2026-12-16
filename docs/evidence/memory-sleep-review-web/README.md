@@ -1,6 +1,6 @@
 # 记忆页 · 夜间回顾（Web）
 
-> 分支 `lingxi/memory-sleep-review-web`。交付方交回主会话验收。
+> 分支 `memory-sleep-review-web`。
 > 本文记录**为什么这么设计**、**验到了什么**、**没验到什么**。
 
 ## 起点

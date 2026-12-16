@@ -5,10 +5,9 @@
 
 ## 这个文件按"缺陷"组织，不按"函数"组织
 
-每条测试开头写清它**必须失败于哪个缺陷**（AGENTS.md「补测试时，要写清它必须
-失败于哪个缺陷」）。没有对应缺陷的测试就是"测到了实现"，不是"测到了需求"。
+每条测试说明它覆盖的缺陷。
 
-## 负向断言必须配对正向断言（AGENTS.md「负向断言的效力」）
+## 正反用例
 
 只断言"`[at:` 不出现"是没信息量的：一个什么都不渲染的实现在所有负向断言下
 全绿。所以每一条"不出现"都配一条"同时出现"，而且**打同一个注入点**
@@ -210,7 +209,7 @@ def test_quote_to_unknown_id_is_invalid_target() -> None:
     旧实现里"引用被丢"只有一行 `logger.info`，而调用方拿到的是一个
     看不出差别的 `Directive`。
 
-    三态区分（AGENTS.md「一个断言能证明什么」）：
+    三种状态分别验证如下。
 
     - 非空 id 表 + 命中 → 接受
     - 非空 id 表 + 未命中 → `invalid_target`
@@ -593,7 +592,7 @@ def _call_names_in(path: Path) -> set[str]:
     本文件要断言的正是"`context.py` 调用了某个函数"。用 `"render_expression_help"
     in source` 这种字符串搜索，**注释里提一句就算命中**——而这个仓库的注释
     以"解释为什么这么改"为风格，被禁/被要求的名字在注释里出现的概率很高。
-    那样的守卫是假绿的（AGENTS.md「守卫测试必须用 AST 过滤注释」）。
+    那样的守卫是假绿的。
     """
     import ast
 
@@ -616,8 +615,7 @@ def test_context_lane_contains_the_catalog_callsite() -> None:
 
     第一版叫 `..._actually_delegates_...`。做变异时发现：把渲染结果换成手写
     文案、只保留一行 `_unused = render_expression_help(...)`，这条测试**照样绿**。
-    "actually" 这个词承诺了它做不到的事——正是 `AGENTS.md` 说的
-    「名字比实现强」那一类假通过。所以名字改成它真正证明的东西。
+    这里的断言只覆盖实际调用关系。
 
     真正证明"渲染结果来自目录"的是同文件的
     `test_catalog_is_the_only_place_that_writes_the_syntax`（变异 1 下它会红）。
@@ -637,8 +635,7 @@ def test_context_lane_contains_the_catalog_callsite() -> None:
 
     行为层面的观察点（提示词里出现了什么）在"目录"和"手写一段话"两种实现下
     可以完全一致——**没有可观测的行为差别**。能区分的只剩"代码调用了谁"。
-    这类"两条路径行为相同"的情形，`AGENTS.md` 明确要求另配一条测试，
-    否则"语义不同"只是注释里的话。
+    因此额外验证调用路径。
 
     ## 这一条不能证明什么
 
@@ -683,7 +680,7 @@ def test_catalog_is_the_only_place_that_writes_the_syntax() -> None:
     - `expression_choice.py:162` 解释 `invalid_syntax` 的段落
     - `context.py:491` 讲 `supports_poke` 的段落
 
-    这正是 `AGENTS.md` 说的那个坑：**解释一条禁令必须引用被禁的词**，
+    解释禁令时可能会引用被禁的词，
     所以注释越写清楚，朴素的字符串搜索越容易误报。而误报的守卫会被人
     加白名单加掉，最后一条也不剩。
 

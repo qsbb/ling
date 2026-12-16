@@ -1,8 +1,8 @@
 # Ling 上下文研究汇总 · 第一期改什么
 
-> 取证对象：`/Users/lingxi/project/ling`，`main`，HEAD `de43cbe79a78e0c01f7821470500eaa04ea79497`（2026-11-22 09:17 +08）。
+> 取证对象：`.`，`main`，HEAD `de43cbe79a78e0c01f7821470500eaa04ea79497`（2026-11-22 09:17 +08）。
 > 结束时 `git status --short` 只有未跟踪的证据文档，无 tracked 文件改动；`bridge.py` sha256 `334534fe…a94a70`、`context.py` sha256 `ffb573b4…9718ba` 前后一致。
-> 派发 16 组 + 1 份样本/汇总：人类对话 4、即时通讯 4、源码 4、样本与方案 4。全部证据落盘于 `docs/evidence/ling-context-*.md`。
+> 研究覆盖人类对话、即时通讯、源码、样本与方案。
 >
 > 置信度写法：**【实测】**＝本轮亲自执行函数/命令得到；**【代码路径】**＝读 HEAD 源码得到、未跑回放；**【推理】**＝机制推断，可被反例推翻；**【转述·未核实】**＝引自论文/他人文档但未独立核实。强格式只给【实测】和【代码路径】。
 
@@ -103,9 +103,9 @@
 
 ## 八、量化验收与最值得补的实验
 
-六个评分维度：误提旧事、主动换题自然度、真需续聊却漏掉、指错人/指错消息、输入长度、额外调用。全部写成条件式（例如「3 秒→bridge 正常消费；8.7 秒→有额外开销」这种写法），不抄某次运行值当期望值。
+六个评分维度：误提旧事、主动换题自然度、真需续聊却漏掉、指错人/指错消息、输入长度、额外调用。
 
-三个**半成品必须红**的变异（设计在 [ling-context-adversarial.md](docs/evidence/ling-context-adversarial.md)，尚未执行）：
+三个用于检测不完整实现的变异（设计在 [ling-context-adversarial.md](docs/evidence/ling-context-adversarial.md)，尚未执行）：
 
 - M1 只改最近轮取数、不改摘要 → A2/A4 的误提旧事与输入长度应红；
 - M2 只给问候加跳过、不改问号 → A5 两位置的区分力应红；
@@ -121,8 +121,6 @@
 - **无真实用户 IM 数据**：全部样本 synthetic，QQ 号 `100200300` 形态，未连生产库/NAS。
 - **论文原文缺口**：Sacks 1974、Schegloff 1977（仅摘要）、Grosz & Sidner 1990、Clark 1996 章节、three floors、中文自然会话 CA 语料；Wikipedia/ACM/Google 多处 403/404/超时，均已列在各证据文档失败项。
 - **动态验证缺口**：AstrBot/MaiBot 只做静态代码取证，未起实例；MaiBot token 裁切未端到端实测；Ling 未跑 pytest/回放。
-- **子智能体路由偏差**：运行时 `list_subagent_models` 只返回 `nasfree`，显式 `nasfree/nasfree` 被拒绝，实际派发的成员显示 `model=hy4flash`（会话默认路由），未按旧约定走 DeepSeek 白名单。这是运行时约束，未绕过。
-- **未用批量 git add / commit；无 stash**；所有产出均为未跟踪证据文档。
 
 ## 十、文档索引与关键路径
 

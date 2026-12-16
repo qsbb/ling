@@ -1,10 +1,7 @@
 /**
  * 设置页 / 权限页的真浏览器布局测试。
  *
- * 为什么另开一个文件：`settings-layout.test.tsx` 是 SSR，只能证明"画了什么"。
- * 这一轮用户抱怨的恰恰是**排版**（"设置界面重新设计一下布局"），而排版的典型
- * 故障是 CSS 没生效或断点写错——SSR 全绿也看不出来（这一个文件就是这么发现
- * 「授权页根本没引样式表」的）：
+ * 使用真实浏览器检查 CSS 加载、布局和响应式断点。
  *
  * - 设置页：1440 两列**等宽**、375 单列，都不横向溢出；
  * - 卡片等高、跳转卡片有箭头、就地可改的两格没有；
@@ -328,7 +325,7 @@ describe('权限页：一条权限 = 一行', () => {
 describe('模型设置 · 单模型测试', () => {
   it('从供应商卡片打开抽屉，同一模型按每次证据区分未判定、可用和不可用', async (ctx) => {
     if (skip(ctx)) return;
-    const model = 'hy4flash-free';
+    const model = 'fixture-chat';
     const provider = { provider_id: 'fixture', kind: 'openai_compatible', capabilities: ['chat'],
       base_url: 'https://stub.invalid/v1', enabled: true, has_secret: true, secret_last4: 'test',
       secret_fingerprint: '', extra: {}, models: [{ model_id: model, enabled: true, note: '' }],

@@ -538,7 +538,7 @@ async def test_适配器签名也能被编排层驱动(web_env, tmp_path) -> Non
 
 
 async def test_适配器错误被翻译成端口错误类型(web_env, tmp_path) -> None:
-    """Codex 裁决要求统一用 `SpeechError`；适配器抛的 `TtsError` 必须在这里转。
+    """端口统一使用 `SpeechError`；适配器抛的 `TtsError` 必须在这里转。
 
     新端口把前七类做成与 `TtsErrorKind` **取值逐字一致**，所以映射是
     **同名直通**、不是有损转换。`authentication`（401）必须保持是

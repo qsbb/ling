@@ -4,7 +4,7 @@
 
 ## 0. 基线（pin，逐字复制）
 
-命令：`cd /Users/lingxi/project/ling && git status --short && git log -1 --format='%H %ad %s' --date=iso-strict && shasum -a 256 src/ling/kernel/bridge.py`
+命令：`cd . && git status --short && git log -1 --format='%H %ad %s' --date=iso-strict && shasum -a 256 src/ling/kernel/bridge.py`
 
 ```text
 ?? docs/evidence/ling-context-im-group.md

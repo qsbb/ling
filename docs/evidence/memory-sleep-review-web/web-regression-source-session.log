@@ -1,6 +1,6 @@
 $ vitest run
 
- RUN  v3.2.7 /Users/lingxi/project/ling/.agents/worktrees/memory-sleep-review-web/clients/web-console
+ RUN  v3.2.7 ./clients/web-console
 
  ✓ src/sleep-review.test.ts (23 tests) 16ms
 stderr | src/memory-workspace.browser.test.tsx > 记忆工作区：独立浏览器验收 > 只检索已加载的批次，告知范围且不把漏在批次之外的记录说成全库无结果

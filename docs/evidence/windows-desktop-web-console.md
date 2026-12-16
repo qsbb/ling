@@ -1,7 +1,7 @@
 # Windows 桌面任务 · Web 控制台（前端）
 
 页面：`/desktop`（左导航「桌面」，**只对所有者出现**）。后端契约见
-`docs/WINDOWS-DESKTOP.md`（`lingxi/backend-continuation@c339161`），本文件只记录
+`docs/WINDOWS-DESKTOP.md`（`backend-continuation@c339161`），本文件只记录
 **前端这一侧**的决定、实测与仍未验证的部分。
 
 ## 这一页怎么排，为什么
@@ -75,7 +75,7 @@ Web 用 Vite 开发服务器（`LING_API_TARGET=http://127.0.0.1:8099`）代理�
 
 ```bash
 # 1) 隔离 PostgreSQL（若本机已有实例在 55432，直接复用）
-cd .agents/worktrees/windows-desktop-web
+# 在仓库根目录执行
 scripts/dev_pg.sh start                       # 或用已有实例
 createdb -h 127.0.0.1 -p 55432 -U ling ling_desktop_web
 LING_DATABASE_URL=postgresql+asyncpg://ling@127.0.0.1:55432/ling_desktop_web \

@@ -12,7 +12,7 @@
 按任务要求，先执行：
 
 ```
-$ cd /Users/lingxi/project/ling && git status --short && git log -1 --format='%H %ad %s' --date=iso-strict
+$ cd . && git status --short && git log -1 --format='%H %ad %s' --date=iso-strict
 ?? docs/evidence/ling-context-im-group.md
 ?? docs/evidence/ling-context-im-private.md
 ?? docs/research/

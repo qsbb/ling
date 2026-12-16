@@ -4,7 +4,7 @@
 >
 > 观测对象：HEAD `de43cbe79a78e0c01f7821470500eaa04ea79497`，分支 `main`。本任务开始时工作树并非完全干净：已有他人未跟踪的 `docs/evidence/ling-context-*.md` 与 `docs/research/` 等产出。本文件为新增文档，不触碰任何业务代码或其他文件。
 >
-> 事实分级（沿用 `AGENTS.md` 与 `ADVERSARIAL-CRITERIA.md`）：**[实测]**＝直接执行函数/读快照得到；**[代码路径]**＝读 HEAD 源码得到、未跑回放；**[推理]**＝机制推断，可被反例推翻；**[不足]**＝无证据。**阈值、轮数、词典覆盖度一律为待回放校准的工程初值，不是人类会话参数**；人类论文里的时延/容量数字（0.1/1/10 秒、7±2、250 ms 等）不进入本方案的任何参数。
+> 事实分级（见 `ADVERSARIAL-CRITERIA.md`）：**[实测]**＝直接执行函数/读快照得到；**[代码路径]**＝读 HEAD 源码得到、未跑回放；**[推理]**＝机制推断，可被反例推翻；**[不足]**＝无证据。**阈值、轮数、词典覆盖度一律为待回放校准的工程初值，不是人类会话参数**；人类论文里的时延/容量数字（0.1/1/10 秒、7±2、250 ms 等）不进入本方案的任何参数。
 >
 > 依据文件：`docs/research/P3-lightweight.md`（B 的详细底稿）、`docs/research/M0-synthesis.md`、`LEAD-notes.md`、`docs/evidence/ling-context-replay-samples.md`（C1–C8）、`ling-context-im-{group,private,async,offline}.md`、`ling-context-human-{turns,topics}.md`、`docs/evidence/ling-context-research/review/ADVERSARIAL-CRITERIA.md`。`docs/evidence/ling-context-baseline.md` 起始时不存在，本文不假设其内容。
 
@@ -131,7 +131,7 @@ def resolve_target(turn, recent_turns, visible_ids):
 - 额外调用：若锚点召回走 `_memory.recall()` 或新增检索，记录每轮 DB/检索调用次数、延迟增量与失败降级路径。次数不变＝改造落在现有取数内；次数上升＝分别记在哪种信号上，判断是否值得。「零额外调用」不是目标（比较指标 C6）。
 - 不把论文里的任何固定时长/容量当这里的预算；预算来自 `HISTORY_TOKEN_BUDGET` 等工程常量与回放观测。
 
-### 5.2 风险与半成品（比较判据 A1：半成品必须红）
+### 5.2 风险与半成品（比较判据 A1）
 
 - **只做信号识别、不改取数**：能标出 mode，但原文/摘要/query 不变 → 无锚点问候仍带旧摘要，误提旧事不会下降，半案失败。
 - **只加召回、不做优先级**：宽泛召回会把旧事拉进来，反而放大误续；必须配「显式锚点 > 时间位置」的门与反例。
@@ -141,7 +141,7 @@ def resolve_target(turn, recent_turns, visible_ids):
 
 以上半案必须在验收时构造并确认对应判据变红；全绿而无变异不足以证明测到了东西。
 
-### 5.3 判据 C1–C8 的证明力（引用 `ling-context-replay-samples.md`，先看判据再看实现）
+### 5.3 判据 C1–C8 的证明力（引用 `ling-context-replay-samples.md`）
 
 > 编号口径：本节的 C1–C8 指 `ling-context-replay-samples.md` 的八条回放判据（C1 显式找回、C2 问候不误召回、C3 短问号定位、C4 异步引用、C5 多候选、C6 群聊说话人、C7 换题抑制、C8 条件式时间）。`ADVERSARIAL-CRITERIA.md` 里另有一套同名的 A/B/C 方案比较指标（C1 误提旧事、C2 换题自然度……C8 反例输入），两套编号不要混用；涉及比较指标时本文写全名（如「比较指标 C5 输入长度」）。
 
@@ -176,7 +176,3 @@ def resolve_target(turn, recent_turns, visible_ids):
 - B 的默认答案是不分窗：同一聊天目标里「隔天续聊」与「几秒内换题」必须靠时间位置/锚点区分，分窗会把两者都拆开，反而丢掉判断所需信号（`bridge.py::_ensure_window` 的复用语义）。
 - 只有回放显示**同一聊天目标里长期存在多条稳定话题簇、且 B 之后误续聊率仍显著高于分窗**时，才值得评估 C。所需数据：①话题边界与误续/漏续人工标注；②每条入站消息的 `reply_to`/锚点/时间位置特征分布；③同源句子在分段前后的快照与回复对照（`P3-lightweight.md` §5）。**[不足]** 这些数据当前未提供，因此本文不能从「模型接错了」反推「必须分段」。
 - 比较指标 C7 自问：若 A/B/C 在比较指标 C1–C6 上完全相同，比较就退化为偏好陈述。B 与 A 的区分力在于**同一句「？」/同一段旧史、只改锚点或只改取数策略**的配对回放；B 与 C 的区分力在于**同一窗口内改取数 vs 改分段结构**的对照，后者缺数据时不得下结论。
-
----
-
-自检：本文件不含 U+FFFD 损坏字符（完成前已对本文件执行替换字符检索，零命中）。未 `git add`、未 `git commit`、未改任何其他文件。

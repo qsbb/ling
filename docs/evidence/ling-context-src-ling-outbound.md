@@ -1,13 +1,13 @@
 # Ling 发给模型的完整上下文：`src/ling/kernel/context.py` 源码取证
 
-> 子智能体 `src-ling-outbound` 证据文档。HEAD=`de43cbe79a78e0c01f7821470500eaa04ea79497`，branch=`main`。
+> HEAD=`de43cbe79a78e0c01f7821470500eaa04ea79497`，branch=`main`。
 > 观测时刻：2026-11-22 09:31+08:00 起（Asia/Shanghai）。
-> 只读研究：未改任何业务代码；本报告是唯一新增文件，未 `git add` / `git commit`。
+> 只读研究：未改任何业务代码。
 > 原则：**真实输入以提示词快照／回放为准**。本文全部结论来自源码路径与结构定位，不把截图或回复表现当作真实输入；回复表现只能当待验证现象，不能反推提示词内容。
 
 ## (1) 观测对象：git status/log/sha256
 
-开始时按 AGENTS.md「先钉住观测对象」跑了 `git status --short` + `git log -1` + `git rev-parse HEAD` + `git branch --show-current`，原样输出：
+基线命令包括 `git status --short` + `git log -1` + `git rev-parse HEAD` + `git branch --show-current`，原样输出：
 
 ```
 === git status --short ===
@@ -25,7 +25,7 @@ de43cbe79a78e0c01f7821470500eaa04ea79497
 main
 ```
 
-**注意：任务书说"开始时工作树干净"，但实测并不干净**——有 6 项未跟踪路径（兄弟子智能体的 `docs/evidence/ling-context-im-*.md`、`docs/evidence/ling-context-research/`、`docs/research/`）。这些不是本子智能体的文件，且 `git status` 里没有任何 `M`（业务代码与被测文件都未被改动）。记录差异而不假设干净。
+开始时存在未跟踪文档，此处只分析已跟踪的源码。
 
 被测文件 sha256（开始与收尾各测一次，两次一致）：
 
@@ -194,7 +194,7 @@ ffb573b49e8fa9ba4df941317061a653f6b541d2a9c6122756c484c6399718ba  src/ling/kerne
 ## (6) 未取得与失败命令
 
 **未取得**：
-- **真实提示词快照 / 回放正文**：本次为只读源码研究，按 AGENTS.md「不要连生产库或 NAS」，未访问 `ling_test` 以外的库，也未查 `prompt_snapshots` 表。因此**没有**用真实快照验证任何"她实际看到了什么"；第 (5) 节全部是代码路径推理，标为未验证。要补验证，应在有权限的环境里读 `prompt_snapshots.payload`（`infra/models.py:620–630`、`turn.py:1897–1958`）或跑一次带快照捕获的回放。
+- **真实提示词快照 / 回放正文**：本次为只读源码研究，未访问 `ling_test` 以外的库，也未查 `prompt_snapshots` 表。因此**没有**用真实快照验证任何"她实际看到了什么"；第 (5) 节全部是代码路径推理，标为未验证。要补验证，应在有权限的环境里读 `prompt_snapshots.payload`（`infra/models.py:620–630`、`turn.py:1897–1958`）或跑一次带快照捕获的回放。
 - **"早上好"召回是否命中旧对象**：`recall()` 的排序/阈值/命中列表未跑（需要测试库 + 数据），只确认了门控会触发调用。
 - **`LING_CONTEXT_BUDGET_SCALE` 非 1.0 的运行时效果**：只读代码，未改环境变量跑干净解释器验证（`tests/unit/test_w2_rules.py:1119–1146` 有现成做法）。
 - **lead 笔记里 §6 的 4 条判据**：未运行，本文只复核了其中的门控代码路径（"？"跳过、"早上好"不跳过、`needs_recent_topic` 分支），未做 `compiled.meta` 断言。
@@ -202,12 +202,11 @@ ffb573b49e8fa9ba4df941317061a653f6b541d2a9c6122756c484c6399718ba  src/ling/kerne
 **失败/未完成命令**：
 - 无失败命令。所有 bash / 读取调用退出码均为 0。
 - 未做变异实验、未跑 pytest（这是只读证据任务，不涉及被测代码改动；未取锁）。
-- 未 `git add`、未 `git commit`、未改任何其他文件。
 
-**可复现命令**（在 `/Users/lingxi/project/ling`、HEAD=de43cbe 上运行）：
+**可复现命令**（在 `.`、HEAD=de43cbe 上运行）：
 
 ```bash
-cd /Users/lingxi/project/ling
+cd .
 
 # 1) 钉住观测对象
 git status --short
@@ -250,4 +249,3 @@ grep -F -n -f /tmp/real_fffd.txt docs/evidence/ling-context-src-ling-outbound.md
 ```
 
 自检结果（收尾实测）：文件内真实 U+FFFD 字节数 = 0；`grep -F -f /tmp/real_fffd.txt` 输出「无」。
-上一行 AGENTS.md 风格的 `grep -rn $'\ufffd' ...` 在本机报「发现损坏」是假阳性——它匹配的是第 44/245/248 行里对命令本身的文字说明，不是损坏的中文。

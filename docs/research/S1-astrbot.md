@@ -10,7 +10,7 @@
 | 核对 commit | `feb3e82c3ed1a1d7fdd202f7b7711657e34b81ea` | GitHub API `GET /repos/AstrBotDevs/AstrBot/commits/master` |
 | commit 日期 / 标题 | 2026-11-19T09:44:37Z / `feat(webui): add animated dual sidebars for chat (#11192)` | 同上 |
 | tarball | `d29e2714b3670524fc322f5cad9046316dff07b821ce5911fde96bbeb38a2a00` | `shasum -a 256 astrbot.tar.gz`（隔离副本内） |
-| 隔离副本 | `/tmp/astrbot-s1/feb3e82/repo` | 本轮创建；未改动 `/Users/lingxi/project/ling`（除本报告） |
+| 隔离副本 | `/tmp/astrbot-s1/feb3e82/repo` | 本轮创建；未改动 `.`（除本报告） |
 | 运行入口 | `main.py:131-176`，`asyncio.run(main_async(...))` → `InitialLoader.start()`（`main.py:146-148`） | 源码实测 |
 
 复现命令（在任意可联网机器执行；本机直连 github.com 超时，但 `api.github.com` 与 `codeload.github.com` 可达）：

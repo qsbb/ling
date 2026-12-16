@@ -1,10 +1,8 @@
 """Smoke test：确认能在隔离测试库上调用 ContextCompiler.compile() 拿到 annotated。
 
 用法（在仓库根）：
-    source /tmp/ling_test_lock.sh && acquire_test_lock
     export LING_TEST_DATABASE_URL=... LING_DATABASE_URL=...
     .venv/bin/python docs/evidence/ling-context-research/replay/00-smoke-compile.py
-    release_test_lock
 
 不改 src/；只在测试库里插入带固定前缀的临时行并在 finally 清理。
 """

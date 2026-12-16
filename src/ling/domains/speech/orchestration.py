@@ -253,7 +253,7 @@ def decode_state(result_ref: str | None) -> tuple[SynthesisState, str]:
 #: 的原话是「映射是一张一眼能对上的表，不是有损转换」。
 #:
 #: 所以这里不需要"猜哪一类对应哪一类"——直接按名字取。这也意味着将来
-#: `models/tts_common.py` 里的 `TtsError` 被删掉时（Codex 裁决要求），
+#: `models/tts_common.py` 里的 `TtsError` 被删掉时，
 #: 这张表就是**唯一**的删除点，三家 adapter 一行都不用动。
 #:
 #: ## 为什么转换在编排层而不是 adapter 里
@@ -780,8 +780,8 @@ class SpeechOrchestrator:
 
         ## 为什么不要求适配器改成端口签名
 
-        Codex 裁决要求把 `TtsError` 换成端口的 `SpeechError`，但**没有**要求
-        改 `synthesize` 的签名——那是 SP04-05 的地盘，且这三家的 wire 差异
+        将 `TtsError` 转换成端口的 `SpeechError` 无需更改
+        `synthesize` 的签名——那是 SP04-05 的地盘，且这三家的 wire 差异
         （参考音频 vs 音色 ID vs 语种增强）本来就不该被抹平成同一个参数表。
         所以翻译留在编排层：适配器保持简单，编排层承担差异。
 

@@ -1,5 +1,5 @@
 
- RUN  v3.2.7 /Users/lingxi/project/ling/.agents/worktrees/lingxi/persona-dialogue-options/clients/web-console
+ RUN  v3.2.7 ./clients/web-console
 
  ✓ src/about.test.ts (70 tests) 13ms
  ✓ src/imageUpdate.test.tsx (93 tests) 51ms

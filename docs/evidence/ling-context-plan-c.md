@@ -1,7 +1,6 @@
 # 方案 C 评估：更明确的上下文分段（仅在数据支持时评估）
 
-> 观测对象：`/Users/lingxi/project/ling`，HEAD=`de43cbe79a78e0c01f7821470500eaa04ea79497`，`main`。
-> 起始工作树：仅他人未跟踪文件（`docs/evidence/ling-context-im-*.md`、`docs/research/`、`docs/evidence/ling-context-research/`）；本文是本次唯一写入，不改业务代码、不 `git add/commit`。
+> 观测对象：`.`，HEAD=`de43cbe79a78e0c01f7821470500eaa04ea79497`，`main`。
 > 性质：只读分析 + 方案评估。全部对齐 `docs/evidence/ling-context-research/review/ADVERSARIAL-CRITERIA.md`（下称「对抗判据」）与 `docs/design/ling-context-research/options/00-criteria.md`（下称「M 判据」）。
 >
 > **判据编号消歧**：文中 `C1–C8` 指对抗判据 §5 的指标（C1 误提旧事 / C2 换题自然度 / C3 漏续聊 / C4 指错人-消息 / C5 输入长度 / C6 额外调用 / C7 区分力 / C8 反例输入）；`docs/evidence/ling-context-replay-samples.md` 另有一套同名 C1–C8（显式找回/问候不误召回/…），本文不混用，需要时写全名「回放样本 C1–C8」。
@@ -142,7 +141,7 @@ C 的正确位置是**第二期候选**：先补 §5 的 2×2 对照回放，且
 
 ### 4.3 置信度边界
 
-本节风险均为**推理档**：依据是代码路径与合成样本的机制归纳，可按上列条件反驳；没有一项有真实模型回放支撑。**不要**用表格/加粗给它们「已验证」的外观（AGENTS.md「格式是一种置信度声明」）。
+本节风险均为**推理档**：依据是代码路径与合成样本的机制归纳，可按上列条件反驳；没有一项有真实模型回放支撑。
 
 ---
 
@@ -183,4 +182,3 @@ C 的正确位置是**第二期候选**：先补 §5 的 2×2 对照回放，且
 - 观测固定（本轮起始，一次输出）：`git log -1` = `de43cbe79a78e0c01f7821470500eaa04ea79497 feat(live): 合入直播工作台与舞台控制`；`git branch --show-current` = `main`；`git status --short` 仅他人未跟踪文件（见文首）。
 - 亲自复核的代码点：`context.py:230-244`（`_window_topic_live` 仅短记忆有 TTL）、`context.py:1673-1685`（summary 无 TTL 注入）、`context.py:384, 1965`（`HISTORY_MESSAGE_ID_LIMIT=12`）、`recall_query.py:6-27`（`_STANDALONE_REPLIES` 不含「早上好」，「？」经 NFKC+rstrip 后为空）。
 - 亲自复核的环境事实：`replay/` 目录无结果文件、全目录无 `REAL_MODEL`/「实际回复：」、无模型 API env 变量。
-- U+FFFD 自检见交付消息；本文不 `git add`、不 `git commit`、未改其他文件。

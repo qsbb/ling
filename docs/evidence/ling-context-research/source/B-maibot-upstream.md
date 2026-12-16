@@ -5,10 +5,10 @@
 
 ## 0. 观测钉住（逐字输出）
 
-在 `/Users/lingxi/project/ling` 执行任务指定的首条命令，输出逐字如下：
+在 `.` 执行任务指定的首条命令，输出逐字如下：
 
 ```
-$ cd /Users/lingxi/project/ling && git status --short && git log -1 --format='%H %ad %s' --date=iso-strict
+$ cd . && git status --short && git log -1 --format='%H %ad %s' --date=iso-strict
 ?? docs/evidence/ling-context-im-group.md
 ?? docs/evidence/ling-context-im-private.md
 ?? docs/research/

@@ -29,12 +29,12 @@
 
     python3 deploy/release/publish.py \
       --digest 'ghcr.io/qsbb/ling-api@sha256:<64 位小写十六进制>' \
-      --backup-dir /vol1/1000/ling-backups \
+      --backup-dir /srv/ling-backups \
       --env-file deploy/.env \
       --compose-file deploy/compose.image.yaml
 
     # 可选：显式给出发布记录/日志所在位置与源提交（用于独立核对）
-    ... --record /vol1/1000/ling-backups/release-records/release.json \
+    ... --record /srv/ling-backups/release-records/release.json \
         --source-commit <40 位源提交>
 
     # 可选：镜像模式 + 反向 WS 端口 override（必须与 backup/cron 用同一组）

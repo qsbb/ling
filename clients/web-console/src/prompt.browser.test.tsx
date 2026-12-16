@@ -133,7 +133,7 @@ const PROMPT = {
   turn_id: 'turn-1',
   created_at: CREATED,
   expires_at: '2026-11-14T04:23:00Z',
-  model: { provider_id: 'hy3gw2', model_id: 'hy3', profile: 'chat' },
+  model: { provider_id: 'sample', model_id: 'hy3', profile: 'chat' },
   token_total: 12345,
   truncated: true,
   sections: [

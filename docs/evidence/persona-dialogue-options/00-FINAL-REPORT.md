@@ -3,8 +3,6 @@
 ## 交付索引
 
 - 主报告：`docs/evidence/persona-dialogue-options/00-FINAL-REPORT.md`（本文件）
-- 工作树：`/Users/lingxi/project/ling/.agents/worktrees/lingxi/persona-dialogue-options`
-- 分支：`lingxi/persona-dialogue-options`
 - 基线 SHA：`bd5ac914388abce6b7ae2be721dd58d64d7b7ce7`
 - 功能提交 SHA：`fa0c447c0751d53bf954daedde3928478fe385af`（最终 HEAD 以 `git log -1` 为准，后续仅文档回填）
 - 迁移：新增 `0083_persona_dialogue_options`，`down_revision = 0082_live_sessions`，基线同上；`alembic heads` 实测唯一 head 为本 revision（日志 `docs/evidence/persona-dialogue-options/alembic-heads.log`）。
@@ -52,7 +50,7 @@
 
 ### 迁移与测试环境
 
-- PostgreSQL：`127.0.0.1:55432/ling_test`，两个环境变量均设置；pytest 持 `ling_test_lock`。
+- 使用隔离的 PostgreSQL 测试库。
 - `alembic heads`：唯一 head `0083_persona_dialogue_options`。
 
 ## 五、仍待集成验证

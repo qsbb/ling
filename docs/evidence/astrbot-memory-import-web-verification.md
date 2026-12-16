@@ -1,6 +1,6 @@
 # 导入旧记忆 · 验证结果
 
-分支 `lingxi/astrbot-memory-import-web`（基线 `2b3fc01`）。判据见
+分支 `astrbot-memory-import-web`（基线 `2b3fc01`）。判据见
 [验收判据](astrbot-memory-import-web-acceptance.md)，接口契约 `docs/ASTRBOT-MEMORY-IMPORT.md`。
 
 **先说清可信度**：实现和验收是同一个人做的。所以下面把「有输出支撑的事实」和

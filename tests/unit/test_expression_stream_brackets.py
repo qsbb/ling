@@ -240,7 +240,7 @@ def test_visible_composition_is_parallel_not_chained() -> None:
 
     用 AST 而不是字符串搜索：`_visible` 的 docstring 里为了解释错误写法，
     必须引用 `stream_safe_all(ready + hold)` 这种文本，纯字符串断言会被注释
-    骗过（AGENTS.md 记过同一个坑一天踩两次）。
+    骗过。
     """
     tree = ast.parse(_TURN.read_text(encoding="utf-8"))
     targets = [
@@ -338,8 +338,7 @@ def _alignment_problems(
 ) -> list[str]:
     """返回所有对齐问题（空列表 = 对齐）。**遍历全部，不是找到一处就返回。**
 
-    `for ... if 匹配: return True` 只证明"存在"，不证明"全部正确"
-    （AGENTS.md「名字比实现强」一节）。
+    `for ... if 匹配: return True` 只证明"存在"，不证明"全部正确"。
     """
     problems: list[str] = []
     covered = _bracket_keywords_in_prefix_table(prefixes)

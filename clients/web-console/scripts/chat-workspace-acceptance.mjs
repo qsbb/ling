@@ -108,7 +108,7 @@ const OLDER = Array.from({ length: 100 }, (_, index) => {
     sequence,
     fromMember
       ? { sender_name: '老周', sender_id: '100200402', created_at: iso(-3000 + sequence) }
-      : { model_label: 'hy3gw2/hy3', created_at: iso(-3000 + sequence) },
+      : { model_label: 'sample/hy3', created_at: iso(-3000 + sequence) },
   );
 });
 
@@ -131,7 +131,7 @@ const FILLER = Array.from({ length: FILLER_COUNT }, (_, index) => {
     sequence,
     fromMember
       ? { sender_name: index % 8 < 4 ? '阿青' : '阿白', sender_id: '100200302', created_at: iso(-60 + index * 0.1) }
-      : { model_label: 'hy3gw2/hy3', created_at: iso(-60 + index * 0.1) },
+      : { model_label: 'sample/hy3', created_at: iso(-60 + index * 0.1) },
   );
 });
 
@@ -140,13 +140,13 @@ const RECENT_TAIL = [
     sender_name: '阿青', sender_id: '100200302', created_at: iso(-30),
   }),
   dm('g-102', 'actor', '看到了。图里是江边的雾，灯是暖的。', 194, {
-    model_label: 'hy3gw2/hy3', turn_id: 'turn-g-102', created_at: iso(-28),
+    model_label: 'sample/hy3', turn_id: 'turn-g-102', created_at: iso(-28),
   }),
   dm('g-103', 'user', '[voice] 我刚才在路上录的', 195, {
     sender_name: '阿白', sender_id: '100200300', created_at: iso(-24),
   }),
   dm('g-104', 'actor', '', 196, {
-    output_modality: 'voice', speech_state: 'ready', model_label: 'hy3gw2/hy3',
+    output_modality: 'voice', speech_state: 'ready', model_label: 'sample/hy3',
     turn_id: 'turn-g-104', created_at: iso(-22),
   }),
   dm('g-105', 'user', '为什么一直不说话', 197, {
@@ -161,7 +161,7 @@ const RECENT_TAIL = [
     sender_name: '阿白', sender_id: '100200300', created_at: iso(-8),
   }),
   dm('g-108', 'actor', '晚安，雾散了我叫你。', 200, {
-    model_label: 'hy3gw2/hy3', turn_id: 'turn-g-108', created_at: iso(-6),
+    model_label: 'sample/hy3', turn_id: 'turn-g-108', created_at: iso(-6),
     recalled_at: iso(-5), recall_state: 'recalled',
   }),
 ];
@@ -191,7 +191,7 @@ const RECALL = [
 const PROMPT = {
   state: 'available', message_id: 'g-108', turn_id: 'turn-g-108',
   created_at: iso(-6), expires_at: iso(9000),
-  model: { provider_id: 'hy3gw2', model_id: 'hy3', profile: 'chat' },
+  model: { provider_id: 'sample', model_id: 'hy3', profile: 'chat' },
   token_total: 8621, truncated: false,
   sections: [
     { key: 'system', label: '她是谁', role: 'system', tokens: 980, collapsed: false,
@@ -241,7 +241,7 @@ const MESSAGES_BY_SESSION = {
   win_private: {
     page1: [
       dm('p-1', 'user', '在吗', 1, { sender_name: '阿檀', sender_id: '100200301' }),
-      dm('p-2', 'actor', '在。', 2, { model_label: 'hy3gw2/hy3', turn_id: 'turn-p-2' }),
+      dm('p-2', 'actor', '在。', 2, { model_label: 'sample/hy3', turn_id: 'turn-p-2' }),
       dm('p-3', 'user', '今天有点累', 3, { sender_name: '阿檀', sender_id: '100200301' }),
     ],
     older: [],
@@ -249,7 +249,7 @@ const MESSAGES_BY_SESSION = {
   win_web: {
     page1: [
       dm('w-1', 'user', '试试新的排版', 1),
-      dm('w-2', 'actor', '好，我把话放回来。', 2, { model_label: 'hy3gw2/hy3', turn_id: 'turn-w-2' }),
+      dm('w-2', 'actor', '好，我把话放回来。', 2, { model_label: 'sample/hy3', turn_id: 'turn-w-2' }),
     ],
     older: [],
   },
@@ -339,7 +339,7 @@ async function installRoutes(page, state) {
         `data: ${JSON.stringify({ text: '收到，我把这句放回去。' })}`,
         '',
         'event: turn.completed',
-        `data: ${JSON.stringify({ turn_id: turnId, message: dm('sent-actor', 'actor', '收到，我把这句放回去。', 200, { model_label: 'hy3gw2/hy3', turn_id: turnId }), decision: 'reply' })}`,
+        `data: ${JSON.stringify({ turn_id: turnId, message: dm('sent-actor', 'actor', '收到，我把这句放回去。', 200, { model_label: 'sample/hy3', turn_id: turnId }), decision: 'reply' })}`,
         '',
       ].join('\n');
       return route.fulfill({ status: 200, contentType: 'text/event-stream', body: sse });

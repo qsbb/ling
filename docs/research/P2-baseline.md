@@ -37,7 +37,6 @@ ffb573b49e8fa9ba4df941317061a653f6b541d2a9c6122756c484c6399718ba  src/ling/kerne
 334534fe1ea779d72976e41562b949103b4636a9dee0e8a899e7284681a94a70  src/ling/kernel/bridge.py
 ```
 
-文件写入前确认 `docs/research/P2-baseline.md` **不存在**。结束时的 `git status` 多了若干 `?? docs/evidence/*`（其他 agent 并行产出），本任务未碰 `src/` 与 `tests/`。
 
 ## 1. 只读分析：如何构造回放并拿到 PromptSnapshot
 
@@ -135,37 +134,32 @@ ffb573b49e8fa9ba4df941317061a653f6b541d2a9c6122756c484c6399718ba  src/ling/kerne
 ## 4. 最小可复现命令清单
 
 ```bash
-cd /Users/lingxi/project/ling
-source /tmp/ling_test_lock.sh
-acquire_test_lock
+cd .
 export LING_TEST_DATABASE_URL="postgresql+asyncpg://ling@127.0.0.1:55432/ling_test"
 export LING_DATABASE_URL="postgresql+asyncpg://ling@127.0.0.1:55432/ling_test"
 
 # 场景 A/B 的 /tmp 脚本（本任务已跑，1 passed each）
 .venv/bin/python -m pytest /tmp/p2_baseline_probe.py -q -s -p no:cacheprovider \
-  --confcutdir=/Users/lingxi/project/ling 2>&1 | tee /tmp/p2_baseline_run.log
+  --confcutdir=. 2>&1 | tee /tmp/p2_baseline_run.log
 .venv/bin/python -m pytest /tmp/p2_baseline_probe_summary.py -q -s -p no:cacheprovider \
-  --confcutdir=/Users/lingxi/project/ling 2>&1 | tee /tmp/p2_baseline_summary_run.log
+  --confcutdir=. 2>&1 | tee /tmp/p2_baseline_summary_run.log
 
-release_test_lock
 ```
 
 若 `/tmp` 脚本已清理，仓库内可跑的最小现成命令（不改代码，只读 golden）：
 
 ```bash
-source /tmp/ling_test_lock.sh && acquire_test_lock
 export LING_TEST_DATABASE_URL="postgresql+asyncpg://ling@127.0.0.1:55432/ling_test"
 export LING_DATABASE_URL="postgresql+asyncpg://ling@127.0.0.1:55432/ling_test"
 .venv/bin/python -m pytest tests/regression/test_prompt_golden.py -q \
   2>&1 | tee /tmp/golden.log
-release_test_lock
 ```
 
 ## 5. 边界与置信度
 
 - **实测（高置信）**：六个文件的只读分析、DB 连通性、两次真实编译的分段/lane/token/字符数、`should_skip_automatic_recall("？")=True`、`window_contexts` 摘要落库内容。原始输出在 `/tmp/p2_baseline_evidence*.json` 与日志文件。
 - **推理（中置信）**：「短历史走 history 原文、长历史走 summary 摘要」是这两个合成场景的因果解释；真实线上反例是否同时走了其他通道（例如当前轮不是单字「？」而是带标点的变体）未验证。
-- **未取得**：真实用户会话的 PromptSnapshot（无生产权限，已按纪律禁连）；真实模型对这段提示词的响应（脚本未接外部模型）；额外调用次数的非零实测（本任务没跑完整工具回合）。
+- **未取得**：真实用户会话的 PromptSnapshot（未访问生产环境）；真实模型对这段提示词的响应（脚本未接外部模型）；额外调用次数的非零实测（本任务没跑完整工具回合）。
 - 未改 `src/`、`tests/`；临时脚本只在 `/tmp`。结束时锁已释放，两个被测源文件的 sha256 与开始时相同。
 
 ## 6. 编码检查

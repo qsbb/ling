@@ -11,7 +11,7 @@
 > **演练进度要按位置分开说**：在**隔离项目 `ling-drill`**（端口 6521、独立卷、独立根密钥）
 > 上真机跑通了首次安装、从真实备份恢复、三次连续无人值守升级 A→B→C→D、维护门禁与
 > "已迁移失败不回滚"。**生产 `ling` 已于 2026-11-05 从源码模式迁移到镜像模式**：停机后把
-> 老源码目录改名 `/vol1/@appdata/ling-srcmode` 保留，用 `ling install` 按项目名 `ling`、
+> 老源码目录改名保留，用 `ling install` 按项目名 `ling`、
 > 端口 6520 重装（卷仍是 `ling_app-data` / `ling_db-data`）。**那次安装失败过**——新卷的
 > postgres 两段式启动让 compose 的 `pg_isready` 在临时服务器阶段就报 healthy，安装器查
 > `alembic_version` 撞进"数据库正在关闭"的窗口，停在 `failed_after_migration`；随后手工跑完
@@ -67,7 +67,7 @@ GHCR 若为私有，宿主使用只有该 package `read:packages` 的凭据，�
 
 ## 4. 镜像模式的运行配置
 
-新增独立 Compose 文件，不就地覆盖旧 `compose.yaml`，让既有安装器和备份作业在过渡期有明确归属。顶层 `name: ling`，宿主调用仍显式 `--project-name ling`；保留服务名 `db` / `api` / `worker`、命名卷键 `db-data` / `app-data`、仍适用的网络、持久化挂载、资源与健康检查，端口取实施时经核验的目标值。api/worker 的 `image:` 都指向必填 `LING_APP_IMAGE`；**不**加 `build:`、`/app/web` bind 或源码 bind。配置与敏感信息仍由宿主受限 `.env` / secret 注入，不写入镜像。不要求宿主保留全量源码；独立部署包至少包括新 Compose、发布脚本、`backup.sh`、`restore_drill.sh`、定时任务安装/配置及 WS override（启用时）。文件迁出原目录时校验脚本可执行、相对路径和自动化依赖（当前 `install-cron.sh` 的默认项目名会读取旧 `install.sh`）；明确指定 `LING_COMPOSE_PROJECT=ling` 并改造或提供该依赖，不依赖删掉的源码树。历史记录的部署路径为 `/vol1/1000/ling`、备份路径为 `/vol1/1000/ling-backups`，较新记录还出现不同源码工作树；现行路径和物理卷必须重新现场确认。
+新增独立 Compose 文件，不就地覆盖旧 `compose.yaml`，让既有安装器和备份作业在过渡期有明确归属。顶层 `name: ling`，宿主调用仍显式 `--project-name ling`；保留服务名 `db` / `api` / `worker`、命名卷键 `db-data` / `app-data`、仍适用的网络、持久化挂载、资源与健康检查，端口取实施时经核验的目标值。api/worker 的 `image:` 都指向必填 `LING_APP_IMAGE`；**不**加 `build:`、`/app/web` bind 或源码 bind。配置与敏感信息仍由宿主受限 `.env` / secret 注入，不写入镜像。不要求宿主保留全量源码；独立部署包至少包括新 Compose、发布脚本、`backup.sh`、`restore_drill.sh`、定时任务安装/配置及 WS override（启用时）。文件迁出原目录时校验脚本可执行、相对路径和自动化依赖（当前 `install-cron.sh` 的默认项目名会读取旧 `install.sh`）；明确指定 `LING_COMPOSE_PROJECT=ling` 并改造或提供该依赖，不依赖删掉的源码树。较新记录还出现不同源码工作树；现行路径和物理卷必须重新现场确认。
 
 旧主文件 `compose.yaml` 与新主文件 `compose.image.yaml` 必须**择一**，禁止叠加，否则旧 `build`/前端挂载可能仍生效；镜像模式的可选 WS 端口 override 则可以叠加在**新**主文件上。反向 WS 启用时，提供仅给 `api.ports` 添加 `${LING_ONEBOT_WS_PORT:?}:${LING_ONEBOT_WS_PORT:?}` 的镜像模式 override（参考 `compose.ws.example.yaml`），核对 `LING_ONEBOT_WS_HOST=0.0.0.0`、token、宿主端口占用和 OneBot URL；从 `config`、`pull`、`run`、`up` 到备份、恢复演练都必须使用同一组 `-f` 文件和项目名。现有 `backup.sh`/`restore_drill.sh` 仅支持一个 `LING_COMPOSE_FILE`，实现时须扩展为受控的主文件加 override 参数，避免备份或演练命中错误的拓扑。上线前对 `docker compose ... config --format json` 做结构化断言：服务集、项目名、两个卷的实际名称、镜像引用、无 `build`、无 `/app/web` bind、无 Docker socket、发布端口、update bind 与 env 及安全设置都符合预期；不要把包含口令的完整 config 打到 CI 或终端日志。Compose 对缺失的 `LING_APP_IMAGE` 使用必填插值使 `config` 失败；发布脚本再校验其格式为完整 `ghcr.io/qsbb/ling-api@sha256:<64 位十六进制>`，拒绝 `latest`、单独的可变 tag、空值和非预期 registry，不能让 Compose 默默启动其他镜像。
 
@@ -119,7 +119,7 @@ GHCR 若为私有，宿主使用只有该 package `read:packages` 的凭据，�
 
 先在隔离 Compose 项目（不同项目名、端口与空白卷）从镜像完成首次安装、迁移、Web/worker 验证；另从测试实例备份恢复到隔离项目演练带数据升级。绝不能对隔离项目使用 `ling` 项目名或与现有 `ling_app-data`、`ling_db-data` 同名的 external 卷。
 
-正式切换测试实例时默认**保留数据**，除非用户另行决定清空：沿用 `ling` 项目名与 `ling_app-data`、`ling_db-data`，用 `docker volume inspect` 与 Compose 解析结果确认挂载前后卷名和物理来源一致；不要执行 `down -v`、`volume rm`、`prune` 或在新项目名下误造空卷。历史现场记录出现 `/vol1/1000/ling` 与 `/vol1/1000/ling-backups`（以及后续不同源码工作树），但**当前实际路径待确认**；实施前核对真实挂载、空间、所有者和备份，不要据目录名推断卷已自动迁移。迁移端口也需按现场拓扑分支：若仍有 `edge` 反代 `api:8080` 并占 `20443`，新 API 容器内固定监听 `6520`，不能保留指向 `8080` 的旧反代；如业务要求继续使用 `20443`，先确认绑定可转给直连 API，设置 `LING_PORT=20443` 并核对防火墙、Cookie/TLS 策略、OneBot 回调与书签，然后按第 4 步移除旧 edge。若现网已直连 `6520`，维持实测端口，不凭旧 `LING_EDGE_PORT` 推断。清理失效的 `LING_EDGE_*`/`LING_NGINX_IMAGE` 仅在备份旧 env 并确认不再使用后进行。若决定放弃测试数据，应另外确认删库范围，先保留可恢复备份，再用**新的隔离项目/卷**做空白重建，不能在保留路径里隐式清理。
+正式切换测试实例时默认**保留数据**，除非用户另行决定清空：沿用 `ling` 项目名与 `ling_app-data`、`ling_db-data`，用 `docker volume inspect` 与 Compose 解析结果确认挂载前后卷名和物理来源一致；不要执行 `down -v`、`volume rm`、`prune` 或在新项目名下误造空卷。**当前实际路径待确认**；实施前核对真实挂载、空间、所有者和备份，不要据目录名推断卷已自动迁移。迁移端口也需按现场拓扑分支：若仍有 `edge` 反代 `api:8080` 并占 `20443`，新 API 容器内固定监听 `6520`，不能保留指向 `8080` 的旧反代；如业务要求继续使用 `20443`，先确认绑定可转给直连 API，设置 `LING_PORT=20443` 并核对防火墙、Cookie/TLS 策略、OneBot 回调与书签，然后按第 4 步移除旧 edge。若现网已直连 `6520`，维持实测端口，不凭旧 `LING_EDGE_PORT` 推断。清理失效的 `LING_EDGE_*`/`LING_NGINX_IMAGE` 仅在备份旧 env 并确认不再使用后进行。若决定放弃测试数据，应另外确认删库范围，先保留可恢复备份，再用**新的隔离项目/卷**做空白重建，不能在保留路径里隐式清理。
 
 回退分两类：**迁移前**（预检或拉取失败）保持旧服务不变；**迁移/重启后**，旧二进制和旧配置可以用于恢复应用，但 schema 可能不再与旧代码兼容，严禁承诺“换回旧 digest 即回滚”。首轮回到源码模式必须使用已归档的旧 API/worker 镜像、与原 bind 路径对应的旧 Web dist、旧主 Compose + 旧 env；如果原本由 edge 提供入口，还要用旧网络/配置恢复 edge 和原端口，不能拿新端口冒充原入口。旧源码 Compose 带 `build:`，回退流程必须只运行归档 image ID 对应的镜像，不允许意外重建覆盖保留标签或让 Docker 自动创建空的 dist bind 目录。先判断新版本是否能修复/前向恢复；确需恢复旧版时维护窗口停写、明确恢复点，以演练过的同一恢复点所对应的 DB dump + `app-data` 媒体/根密钥 + 同一份 env 组合恢复；恢复前导出当前墓碑，与备份墓碑合并并在恢复后重放，防止已撤回数据重新可见；明确接受恢复点后的其他数据损失。执行前人工确认，不做自动 DB downgrade。记录何时重新开放外部端口/机器人上报。
 

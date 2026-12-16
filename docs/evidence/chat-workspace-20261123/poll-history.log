@@ -16,7 +16,7 @@
 [2026-11-23T02:12:30.026Z]   ok  active_turn=null 后界面不再显示「生成中」
 [2026-11-23T02:12:32.628Z]   ok  active_turn=null 后不再轮询（4 → 4）
 [2026-11-23T02:12:32.629Z]   ok  无页面错误（）
-[2026-11-23T02:12:32.682Z] SHOT /Users/lingxi/project/ling/.agents/worktrees/chat-workspace-redesign/docs/evidence/chat-workspace-20261123/screens/poll-history-after.png
+[2026-11-23T02:12:32.682Z] SHOT ./docs/evidence/chat-workspace-20261123/screens/poll-history-after.png
 [2026-11-23T02:12:32.682Z] 请求序列：[{"request":"messages","limit":100,"before":null},{"request":"messages","limit":100,"before":"161"},{"request":"messages","limit":100,"before":"61"},{"request":"messages","limit":100,"before":null}]
 [2026-11-23T02:12:32.698Z] ALL CHECKS PASSED
-[2026-11-23T02:12:32.698Z] LOG /Users/lingxi/project/ling/.agents/worktrees/chat-workspace-redesign/docs/evidence/chat-workspace-20261123/poll-history.log
+[2026-11-23T02:12:32.698Z] LOG ./docs/evidence/chat-workspace-20261123/poll-history.log

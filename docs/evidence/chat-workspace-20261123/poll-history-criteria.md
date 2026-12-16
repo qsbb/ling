@@ -1,6 +1,6 @@
 # 轮询/刷新与历史分页冲突：修复判据
 
-在**看修复代码之前**写下。被测对象：`lingxi/chat-workspace-redesign` 分支，
+在**看修复代码之前**写下。被测对象：`chat-workspace-redesign` 分支，
 复现日志 `.data/v0.0.15-followups/final-accept/chat-active-history.log`。
 
 ## 复现输入（与验收日志逐项对应）
@@ -35,7 +35,7 @@
 - **本地未落库消息**（`sequence=null`）：排在最末，不能被"比 serverFloor 早"
   的规则误删。
 
-## 变异（验收方自行构造，不由开发方代劳）
+## 变异验证
 
 1. 把轮询改回 `setMessages(latest)` → 期望 #1、#5 红。
 2. 合并时保留旧条目但不接收 `active_turn` → 期望 #8 红。

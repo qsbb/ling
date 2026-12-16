@@ -135,7 +135,7 @@ function snapshotFixture(patch: Partial<PromptSnapshotOut> = {}): PromptSnapshot
     turn_id: 'turn-1',
     created_at: '2026-11-07T04:23:00Z',
     expires_at: '2026-11-14T04:23:00Z',
-    model: { provider_id: 'hy3gw2', model_id: 'hy3', profile: 'chat' },
+    model: { provider_id: 'sample', model_id: 'hy3', profile: 'chat' },
     token_total: 12345,
     truncated: false,
     sections: SECTIONS,
@@ -391,7 +391,7 @@ describe('内容：顺序、人话标题、token、未知 key 原样', () => {
 
   it('顶部摘要给模型、职责、总 token、创建时间', () => {
     const markup = renderToStaticMarkup(<PromptSnapshotBody snapshot={snapshotFixture()} />);
-    expect(markup).toContain('hy3gw2/hy3');
+    expect(markup).toContain('sample/hy3');
     expect(markup).toContain('chat');
     expect(markup).toContain('总 token');
     expect(markup).toContain(`约 ${formatTokenCount(12345)} tokens`);

@@ -6,10 +6,9 @@
 
 ### 1.1 本地仓库锚点（观测输出原文）
 
-- 工作目录：`/Users/lingxi/project/ling`
+- 工作目录：`.`
 - `git log -1 --format='%H %s'`：`de43cbe79a78e0c01f7821470500eaa04ea79497 feat(live): 合入直播工作台与舞台控制`
 - `git branch --show-current`：`main`
-- 开始时 `git status --short`：仅见其他 agent 的未跟踪证据文档（`docs/evidence/ling-context-im-*.md`、`docs/evidence/ling-context-research/`、`docs/research/`），**未见本文目标文件**；本文是新增文件，不修改业务代码。
 
 ### 1.2 官方仓库锚点
 
@@ -210,7 +209,7 @@ async def reset(self, message: AstrMessageEvent) -> None:
 4. 运行时行为（命令是否真的清空了正在流式输出中的请求、DB 与 sp 的一致性）：没有启动 AstrBot 实例，属于「代码接线已核实，端到端行为未核实」。
 5. GitHub API 递归 tree：`GET https://api.github.com/repos/AstrBotDevs/AstrBot/git/trees/feb3e82c...?recursive=1` 返回 `API rate limit exceeded for 157.18.193.150`（匿名限流）——已改用 codeload tarball 取证，不影响行号可靠性。
 6. `git clone` 直连：`https://github.com/AstrBotDevs/AstrBot.git` 超时（`curl 28 Failed to connect to github.com port 443 after 75000 ms`，exit code 128），已由 codeload 替代。
-7. 取到的实现版本为 `master` HEAD `feb3e82c`（`4.30.0-beta.1`）。若 lead 关心的是生产端实际部署版本（任务卡未给出），本文**未取得**生产端版本证据，也**未连接生产机**（遵守生产/服务端分离约束）。
+7. 取到的实现版本为 `master` HEAD `feb3e82c`（`4.30.0-beta.1`）。未核实生产端部署版本。
 
 ### 复现命令
 

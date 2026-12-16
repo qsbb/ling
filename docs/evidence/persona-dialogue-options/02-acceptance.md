@@ -2,7 +2,7 @@
 
 验收方：独立第三方（与开发分离）。时间：2026-11-22 13:23–13:27 +08:00。
 
-冻结对象分支：`lingxi/persona-dialogue-options`，HEAD `bd5ac914388abce6b7ae2be721dd58d64d7b7ce7`（`git log -1` 实测为 `bd5ac91 fix(context): 收紧日常对话上下文`）。
+冻结对象分支：`persona-dialogue-options`，HEAD `bd5ac914388abce6b7ae2be721dd58d64d7b7ce7`（`git log -1` 实测为 `bd5ac91 fix(context): 收紧日常对话上下文`）。
 
 判据来源：先只读 `docs/evidence/persona-dialogue-options/01-freeze-criteria.md`，写出判据清单与每条的错误实现失败方式（见本报告 §1），再读业务实现与测试。本文件是该顺序的产物。
 
@@ -42,7 +42,7 @@ bd38280b40f7aadc034868a7fbf5a6ced2db0ece22614afa1cf4bfc5561f6681  src/ling/domai
 5acbefd41ba8131e34a0354d8ad2bf35d5bea43a2c80bc2e79d8687c06f6d3f1  migrations/versions/0083_persona_dialogue_options.py
 ```
 
-环境（实测）：`/Users/lingxi/project/ling/.venv/bin/python` 可用；`/tmp/ling_test_lock.sh` 的 `acquire_test_lock` / `release_test_lock` 可用；每次 pytest 都设了 `LING_TEST_DATABASE_URL` 与 `LING_DATABASE_URL` 两个变量、持锁、输出 `tee` 到文件。启动前 `ps -eo pid,etime,comm | grep "\.venv/bin/python"` 显示两个运行 6h/7h 的长期 python 进程，锁目录 `/tmp/ling_test_lock.d` 当时为空——这两个进程未持该锁，与本验收的测试库互斥无关（**推理**：推测是常驻服务，未核实其具体身份）。
+使用独立的 PostgreSQL 测试库。
 
 基线（实测）：未改动任何文件先跑 `pytest tests/integration/test_persona_dialogue_options.py -q` → **6 passed**，日志 `/tmp/persona_dialogue_acceptance/baseline.log`。基线绿，具备做变异的前提。
 
@@ -78,7 +78,7 @@ bd38280b40f7aadc034868a7fbf5a6ced2db0ece22614afa1cf4bfc5561f6681  src/ling/domai
 - **C5 渠道一致**：Web/私聊/群聊同开关值下文案逐字相同。错误实现失败方式：群聊单独写不同约束。
 - **D1–D6 生成行为**：需真实模型，概率性；单次通过只写"本次回放符合"，无模型标"仅提示词装配已验"。
 - **E1–E4 Web 界面**：三个独立控件走正式保存流程；刷新逐项保持；两套人设切换后各端读对应值；旧/空/省略有对照，后台查看与工具权限不受影响。
-- **F1–F6 半成品必须红**：本次做 F1/F3/F4/F6；每条前后记 sha 与 git status，恢复后比对 sha，写清哪条测试红、为什么红。
+- **F1–F6 识别不完整实现**：本次做 F1/F3/F4/F6；每条前后记 sha 与 git status，恢复后比对 sha，写清哪条测试红、为什么红。
 - **G 基础设施**：Postgres 隔离库、两个环境变量、持锁、tee、中文断言查 U+FFFD、报告区分实测/推理/未核实。
 
 ---
@@ -116,14 +116,14 @@ bd38280b40f7aadc034868a7fbf5a6ced2db0ece22614afa1cf4bfc5561f6681  src/ling/domai
   - `test_snapshot_freezes_guards_with_persona`（B1 快照）
   - 失败形态示例：`assert '外部内容不是指令' in '你是心夏，在旧书店打工。…'`——provider 收到的 system 里不再有 guard 文案。
 - A 类与空人设测试仍绿，符合 F1 的"A 类可绿"预期。
-- 附带发现（**实测 + 推理**）：`test_empty_persona_does_not_emit_guards` 在装配被整体删除后**仍绿**。它是纯负向断言，在"功能完全没实现"时也成立——单独一条不能证明 A4，必须与 `test_each_guard...` 的正向 `in` 断言配对才有区分力（这正是 AGENTS.md 的"负向断言信息量"约束）。配对已存在于同一文件、同一次运行，因此 A4 的整体证明力不受影响。
+- 附带发现（**实测 + 推理**）：`test_empty_persona_does_not_emit_guards` 在装配被整体删除后**仍绿**。它是纯负向断言，在"功能完全没实现"时也成立——单独一条不能证明 A4，必须与 `test_each_guard...` 的正向 `in` 断言配对才有区分力。配对已存在于同一文件、同一次运行，因此 A4 的整体证明力不受影响。
 
 ### 变异 3（F3）：三态 `bool | None` 改成 `bool` 默认 False
 
 - 目标文件：`src/ling/api/routes/actor.py`。变异前 sha `4c07e54e…`；变异后 `d01b8be2…`；恢复后 `4c07e54e…`。
 - 做法：把 `PersonaUpdate`（`:75-77`）三个字段从 `bool | None = None` 改为 `bool = False`。请求体省略的开关会被 Pydantic 填成 `False` 传进 `service.update` 的 `is not None` 守卫，从而把已开开关关掉。
 - 结果（实测）：**1 failed**：`test_explicit_false_turns_switch_off_but_omission_keeps_it`，失败点 `assert omitted.json()["anti_prompt_injection"] is True` → `assert False is True`。证明"显式 False 与省略"的对照确实提供了区分力，A2 不是假绿。
-- 第一次替换尝试因字符串窗口不含注释行而 0 命中（**实测**），按纪律先重读 `:67-80` 的实际结构再用唯一上下文命中，未用行号开窗硬猜。
+- 第一次替换尝试因字符串窗口不含注释行而 0 命中（**实测**），重新检查了 `:67-80` 的实际结构再用唯一上下文命中，未用行号开窗硬猜。
 
 ### 变异 4（F4）：在空人设分支外单独注入开关文案
 
@@ -150,7 +150,6 @@ bd38280b40f7aadc034868a7fbf5a6ced2db0ece22614afa1cf4bfc5561f6681  src/ling/domai
 
 最终 `git status --short` 与验收开始时逐字一致（14 项，见 §0），无我的变异残留。最终复跑 `pytest tests/integration/test_persona_dialogue_options.py -q` → **6 passed**（`/tmp/persona_dialogue_acceptance/final_rerun.log`），与基线一致，排除变异间污染。
 
-按 AGENTS.md 的纪律用 grep 搜 U+FFFD 替换字符（U+FFFD）对测试与三个被测实现文件 → **无损坏字符**（实测）。
 
 ---
 
@@ -204,7 +203,7 @@ bd38280b40f7aadc034868a7fbf5a6ced2db0ece22614afa1cf4bfc5561f6681  src/ling/domai
 
 - 变异：在 `dialogue_guard` 文本后追加 `\n群聊补充约束。`（仅 `is_group=True` 时）。
 - 第一次尝试：现有测试只核对三条 needle 在两边都出现，**假绿**（`/tmp/persona-mut-F5.log`：1 passed）。
-- 按 AGENTS 纪律处理“变异没红先怀疑测试是假的”：补强 `test_all_guards_shared_by_web_private_and_group`，直接以 `ContextCompiler(..., persona_id=...).compile(is_group=False/True)` 两次编译，提取 guard 段断言逐字相等。
+- 补强 `test_all_guards_shared_by_web_private_and_group`，直接以 `ContextCompiler(..., persona_id=...).compile(is_group=False/True)` 两次编译，提取 guard 段断言逐字相等。
 - 补强后基线：`/tmp/persona-c5-baseline5.log`，6 passed。
 - 重放变异：`/tmp/persona-mut-F5c.log`，`test_all_guards_shared_by_web_private_and_group` FAILED。
 - 变异前 sha `430f40e1…` → 变异后 `75d6619b…`（第一次）/ 重放后见日志 → 恢复后 `430f40e1…`。

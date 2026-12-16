@@ -88,15 +88,15 @@
 [2026-11-23T02:12:43.369Z]   shot mobile-11-attach-panel.png
 [2026-11-23T02:12:43.369Z]   ok  控制台无错误（）
 [2026-11-23T02:12:43.371Z] ALL CHECKS PASSED
-[2026-11-23T02:12:43.388Z] LOG /Users/lingxi/project/ling/.agents/worktrees/chat-workspace-redesign/docs/evidence/chat-workspace-20261123/acceptance.log
-[2026-11-23T02:12:43.388Z] SHOT sessions /Users/lingxi/project/ling/.agents/worktrees/chat-workspace-redesign/docs/evidence/chat-workspace-20261123/screens/mobile-01-sessions.png
-[2026-11-23T02:12:43.388Z] SHOT sessionDetail /Users/lingxi/project/ling/.agents/worktrees/chat-workspace-redesign/docs/evidence/chat-workspace-20261123/screens/mobile-02-session-detail.png
-[2026-11-23T02:12:43.388Z] SHOT messages /Users/lingxi/project/ling/.agents/worktrees/chat-workspace-redesign/docs/evidence/chat-workspace-20261123/screens/mobile-03-messages.png
-[2026-11-23T02:12:43.388Z] SHOT details /Users/lingxi/project/ling/.agents/worktrees/chat-workspace-redesign/docs/evidence/chat-workspace-20261123/screens/mobile-04-message-details.png
-[2026-11-23T02:12:43.388Z] SHOT drawer /Users/lingxi/project/ling/.agents/worktrees/chat-workspace-redesign/docs/evidence/chat-workspace-20261123/screens/mobile-05-prompt-drawer.png
-[2026-11-23T02:12:43.388Z] SHOT history /Users/lingxi/project/ling/.agents/worktrees/chat-workspace-redesign/docs/evidence/chat-workspace-20261123/screens/mobile-06-history-loaded.png
-[2026-11-23T02:12:43.388Z] SHOT settings /Users/lingxi/project/ling/.agents/worktrees/chat-workspace-redesign/docs/evidence/chat-workspace-20261123/screens/mobile-07-session-settings.png
-[2026-11-23T02:12:43.388Z] SHOT switched /Users/lingxi/project/ling/.agents/worktrees/chat-workspace-redesign/docs/evidence/chat-workspace-20261123/screens/mobile-08-switched-session.png
-[2026-11-23T02:12:43.388Z] SHOT sent /Users/lingxi/project/ling/.agents/worktrees/chat-workspace-redesign/docs/evidence/chat-workspace-20261123/screens/mobile-09-sent.png
-[2026-11-23T02:12:43.388Z] SHOT audio /Users/lingxi/project/ling/.agents/worktrees/chat-workspace-redesign/docs/evidence/chat-workspace-20261123/screens/mobile-10-audio-panel.png
-[2026-11-23T02:12:43.388Z] SHOT attach /Users/lingxi/project/ling/.agents/worktrees/chat-workspace-redesign/docs/evidence/chat-workspace-20261123/screens/mobile-11-attach-panel.png
+[2026-11-23T02:12:43.388Z] LOG ./docs/evidence/chat-workspace-20261123/acceptance.log
+[2026-11-23T02:12:43.388Z] SHOT sessions ./docs/evidence/chat-workspace-20261123/screens/mobile-01-sessions.png
+[2026-11-23T02:12:43.388Z] SHOT sessionDetail ./docs/evidence/chat-workspace-20261123/screens/mobile-02-session-detail.png
+[2026-11-23T02:12:43.388Z] SHOT messages ./docs/evidence/chat-workspace-20261123/screens/mobile-03-messages.png
+[2026-11-23T02:12:43.388Z] SHOT details ./docs/evidence/chat-workspace-20261123/screens/mobile-04-message-details.png
+[2026-11-23T02:12:43.388Z] SHOT drawer ./docs/evidence/chat-workspace-20261123/screens/mobile-05-prompt-drawer.png
+[2026-11-23T02:12:43.388Z] SHOT history ./docs/evidence/chat-workspace-20261123/screens/mobile-06-history-loaded.png
+[2026-11-23T02:12:43.388Z] SHOT settings ./docs/evidence/chat-workspace-20261123/screens/mobile-07-session-settings.png
+[2026-11-23T02:12:43.388Z] SHOT switched ./docs/evidence/chat-workspace-20261123/screens/mobile-08-switched-session.png
+[2026-11-23T02:12:43.388Z] SHOT sent ./docs/evidence/chat-workspace-20261123/screens/mobile-09-sent.png
+[2026-11-23T02:12:43.388Z] SHOT audio ./docs/evidence/chat-workspace-20261123/screens/mobile-10-audio-panel.png
+[2026-11-23T02:12:43.388Z] SHOT attach ./docs/evidence/chat-workspace-20261123/screens/mobile-11-attach-panel.png

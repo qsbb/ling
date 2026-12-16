@@ -733,8 +733,8 @@ docker logs ling-api-1 2>&1 | grep security_inbound_denied
 - 微信 / 手机端 / 具身设备（这些渠道的适配代码在仓库里，但没有可用的对照端）
 - 公网部署所需的域名、TLS、反代加固
 - 长时间（数周）无人值守运行的稳定性
-- **生产 `ling` 已不再是源码模式**：2026-11-05 迁移到镜像模式（停机 → 老源码目录改名
-  `/vol1/@appdata/ling-srcmode` 保留 → 用 `ling install` 按项目名 `ling`、端口 6520 重装，
+- **生产 `ling` 已不再是源码模式**：2026-11-05 迁移到镜像模式（停机 → 老源码目录改名保留
+  → 用 `ling install` 按项目名 `ling`、端口 6520 重装，
   卷仍是 `ling_app-data` / `ling_db-data`）。那次安装本身**失败过**：新卷的 postgres 两段式
   启动让 `pg_isready` 在临时服务器阶段就报 healthy，安装器查 `alembic_version` 撞进"数据库
   正在关闭"的窗口，停在 `failed_after_migration`；随后手工跑完迁移、起 api/worker、补 OneBot

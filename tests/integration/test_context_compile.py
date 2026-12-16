@@ -624,7 +624,6 @@ async def test_quote_is_advertised_when_a_real_message_id_exists(
     而探测失败恰好也满足它。
 
     也就是说：**只测"没有 id 时不出现"的话，一个永远返回 False 的实现全绿。**
-    这正是 AGENTS.md 说的"负向断言的信息量 = 配对正向断言的信息量"。
 
     ## 它必须失败于哪个缺陷
 

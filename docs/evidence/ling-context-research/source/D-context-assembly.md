@@ -10,7 +10,7 @@
 ## 0. 基线（逐字粘贴）
 
 ```text
-$ cd /Users/lingxi/project/ling && git status --short && git log -1 --format='%H %ad %s' --date=iso-strict && shasum -a 256 src/ling/kernel/context.py
+$ cd . && git status --short && git log -1 --format='%H %ad %s' --date=iso-strict && shasum -a 256 src/ling/kernel/context.py
 ?? docs/evidence/ling-context-im-async.md
 ?? docs/evidence/ling-context-im-group.md
 ?? docs/evidence/ling-context-im-private.md

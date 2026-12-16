@@ -1,14 +1,13 @@
 # Ling 上下文策略 · 独立对抗验收设计（判据先行）
 
 > 角色：独立对抗验收方（与方案/实现设计者分离）。本文件只做只读分析 + 设计，**不改业务代码**。
-> 观测对象钉住：`/Users/lingxi/project/ling`，`HEAD=de43cbe79a78e0c01f7821470500eaa04ea79497`，分支 `main`。
+> 研究基线为 `de43cbe79a78e0c01f7821470500eaa04ea79497`。
 > 任务开始时（`2026-11-22T09:32:52+08:00`）工作树并非全空：已有 8 个他人创建的未跟踪项
 > （`docs/evidence/ling-context-{human-turns,im-async,im-group,im-offline,im-private,replay-samples}.md`、
 > `docs/evidence/ling-context-research/`、`docs/research/`），无已跟踪文件的 `M`。
-> 我的写作用域只有本文一个文件；写完后工作树里新出现的其他未跟踪项（如 `ling-context-plan-b.md`）由其他 agent 创建，我未读、未依赖。
 >
 > 判据写入顺序（可追溯）：
-> 1. 先读 `AGENTS.md`、样本文件 `ling-context-replay-samples.md`、已有判据 `ADVERSARIAL-CRITERIA.md`、基线 `ling-context-baseline.md` 与四份证据文档；
+> 1. 先读样本文件 `ling-context-replay-samples.md`、已有判据 `ADVERSARIAL-CRITERIA.md`、基线 `ling-context-baseline.md` 与四份证据文档；
 > 2. **先写本文 §1–§4 的判据与变异矩阵，再决定是否需要看任何实现**；
 > 3. 全程**未读、未依赖候选方案 B/C 的实现文档**（`docs/design/ling-context-research/options/` 与 `docs/evidence/ling-context-research/replay/` 下的内容）。
 >
@@ -20,7 +19,7 @@
 
 ### 1.1 为什么要先写这份文档
 
-`AGENTS.md` 要求：判据在看到实现之前写完；半成品必须红；负向断言必须配正向断言；格式是置信度声明。
+以下判断分别给出实测依据、反例和待验证项。
 本次实现方尚未交付可评审的具体方案文档，所以本文件的作用就是**在方案出现之前把通过条件钉死**，
 避免事后用「实现做成了什么样」重新定义「什么算对」。
 
@@ -34,7 +33,7 @@
 
 | 项目 | 值 / 来源 | 性质 |
 |---|---|---|
-| 仓库 / HEAD / 分支 | `/Users/lingxi/project/ling`，`de43cbe...`，`main` | 开始时实测（命令输出见文首） |
+| 仓库 / HEAD / 分支 | `.`，`de43cbe...`，`main` | 开始时实测（命令输出见文首） |
 | 证据来源 sha256 | 见 §5.3 | 本次实测读取的文件，可复核 |
 | 盲评样本 | `ling-context-replay-samples.md` 的 A1–A8，全部 synthetic | 仅输入设计，不是真实用户数据 |
 | 人类行为线索 | `ling-context-human-turns.md`、`ling-context-im-{private,group,async,offline}.md` | 文献转述 + 合成推理；**不是**真实 IM 行为结论 |
@@ -82,7 +81,7 @@ D2 的评分者协议若未建立，按 `ADVERSARIAL-CRITERIA.md` C9 只能标�
 ### 1.5 通过条件的写法：条件式，不写期望值
 
 每条通过条件都写成「若观察到 X，则说明机制 A；若观察到 Y，则说明机制 B；若观察到 Z，则说明机制 C 或数据不足」。
-禁止写「预期回复应包含四项需求」「耗时应在 N~M 秒」这类从某次运行抄来的期望值（AGENTS.md「判据里的数字，查一句从哪来的」）。
+需求覆盖和响应耗时应分别用输入条件和可重复的实验衡量。
 样本中的 `T+2d`、`Δ₁` 等都是相对时间，不是 Ling 的 TTL/阈值；C8 专门用来防止把间隔当成开关。
 
 ### 1.6 负向断言配对总原则（防功能完全没接线时的假绿）
@@ -221,7 +220,7 @@ D2 的评分者协议若未建立，按 `ADVERSARIAL-CRITERIA.md` C9 只能标�
 
 ---
 
-## (3) 变异测试矩阵（半成品必须红）
+## (3) 变异测试矩阵（识别不完整实现）
 
 > 变异对象是**待测的上下文策略**（召回取数、低信息跳过、话题分段/摘要标注），不是业务代码库中的现成实现。
 > 本文件不实际修改任何源码；下表给出「构造什么变异 → 哪条判据必须红 → 失败于哪个缺陷」。
@@ -309,7 +308,7 @@ D2 的评分者协议若未建立，按 `ADVERSARIAL-CRITERIA.md` C9 只能标�
 
 本文件是**验收设计**，不是验收报告。它没有跑过任何回放，没有调用模型，没有构造并恢复到任何变异，
 因此**不产出任何「通过/不通过」结论**。所有 C1–C8 格子在拿到 `REAL_MODEL` 记录前都是 `UNKNOWN`。
-按 AGENTS.md 的「判据里的数字查来源」：本文出现的数字仅两类——HEAD 与文件 sha256（实测）、
+本文出现的数字仅两类——HEAD 与文件 sha256（实测）、
 样本相对时间与 `HISTORY_MESSAGE_ID_LIMIT=12` 一类来自已读证据文档的转述（均为 `[转述·未核实]`，且不是 Ling 参数）。
 
 ### 5.2 未取得数据清单（每条都影响哪些判据）
@@ -330,7 +329,6 @@ D2 的评分者协议若未建立，按 `ADVERSARIAL-CRITERIA.md` C9 只能标�
 ### 5.3 已读取文件的 sha256（观测对象证据）
 
 ```
-83c6c78af9f9626177ce149f8e10f3cd3c21992d00263ad6a5f98a2be51c1496  AGENTS.md
 42b1ffd19c1f0603babe505332ac3b8e5d5680af1c25ef18984cb78073fa1394  docs/evidence/ling-context-replay-samples.md
 b07b918d4ac0d99ec8ff29d4747bbae760389d192acda1c4960c69ca8f561b4c  docs/evidence/ling-context-baseline.md
 783f829d9f6ff2aae5cf8f5568915bf77a1fa201ef35ff63a76ea6a7b3e09d5d  docs/evidence/ling-context-research/review/ADVERSARIAL-CRITERIA.md
@@ -341,8 +339,6 @@ c7a1bb12e72f075f7608173b1f07e93e907264f17fea930b34e4e85e3c463365  docs/evidence/
 007a544c87c7cadaef3462c6d654898c013a83db76868bda32e498025d5cc902  docs/evidence/ling-context-im-offline.md
 ```
 
-### 5.4 交付后状态
+### 5.4 验证状态
 
-本文只新增 `docs/evidence/ling-context-adversarial.md`，不 `git add`、不 `git commit`、不改其他文件。
-本次未修改任何业务代码；变异矩阵是给后续执行方的任务卡，不是本次已执行的动作。
-报告给 lead 时须说明：本文是设计、所有判定仍为 `UNKNOWN`、三个必红变异尚未执行。
+本报告给出验证方案。三个变异尚未执行，判定均为 `UNKNOWN`。

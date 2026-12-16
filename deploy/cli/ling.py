@@ -1959,7 +1959,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
-            "示例：ling adopt --install-dir /vol1/@appdata/ling-drill\n"
+            "示例：ling adopt --install-dir /opt/ling-drill\n"
             "      ling adopt --install-dir /opt/ling --backup-dir /vol1/ling-backups\n"
             "备份目录默认取 <安装目录>/updater/.env 的 LING_BACKUP_DIR；都没有时必须给\n"
             "--backup-dir（adopt 不猜备份目录）。\n"

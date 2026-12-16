@@ -1,6 +1,6 @@
 # 导入旧记忆 · 验收判据
 
-分支 `lingxi/astrbot-memory-import-web`，基线 `2b3fc01`，接口契约 `docs/ASTRBOT-MEMORY-IMPORT.md`。
+分支 `astrbot-memory-import-web`，基线 `2b3fc01`，接口契约 `docs/ASTRBOT-MEMORY-IMPORT.md`。
 
 **诚实声明**：这份判据是在实现已经落盘之后写的（同一个人既实现又验收）。因此它**不能**
 证明"判据独立于实现"。能补救的是范围里写明的那几条半成品检验——它们是先定"什么算红"、
