@@ -1,5 +1,7 @@
 """A group reply is public only after its complete envelope has been checked."""
 
+import re
+
 import pytest
 
 from ling.capabilities.action_menu import Action, ActionMenu, Candidate, prepare_request
@@ -24,6 +26,28 @@ def offered(*, preselected=False, can_note=True, silence=True):
     )
     assert menu.issue([])
     return menu
+
+
+def test_menu_teaches_complete_executable_examples_for_actions_that_need_reply():
+    menu = offered()
+    assert all(re.fullmatch(r"[A-Z_]+/?", head) for head in re.findall(r"<<<([^<>]+)>>>", menu.prompt))
+    for name, expected in [
+        ("QUOTE", [Action("引用", "82"), Action("引用", "83")]),
+        ("MENTION", [Action("提及", "100200300"), Action("提及", "100200301")]),
+        ("VOICE", [Action("语音")]),
+    ]:
+        examples = [line for line in menu.prompt.splitlines() if f"<<<{name}" in line]
+        assert len(examples) == len(expected)
+        for example, target in zip(examples, expected, strict=True):
+            start = example.index("<<<")
+            end = example.index("<<<REPLY/>>>") + len("<<<REPLY/>>>")
+            selection = menu.parse(example[start:end])
+            assert selection.body and selection.actions == (target,)
+    reactions = re.findall(r"<<<REACT>>>.+?<<<REACT/>>>", menu.prompt)
+    assert [menu.parse(raw).first("贴表情").target for raw in reactions] == ["82", "83"]
+    required = offered(silence=False, can_note=False)
+    assert "<<<REPLY>>>" in required.prompt
+    assert all(tag not in required.prompt for tag in ("<<<LISTEN", "<<<LEAVE", "<<<TOPIC_NOTE"))
 
 
 def test_complete_reply_only_with_real_quote_and_multiple_bubbles():

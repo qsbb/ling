@@ -73,53 +73,55 @@ def group_prompt(
     can_note: bool,
     preselected: bool,
 ) -> str:
-    rules = [
-        "群聊输出。只用本轮菜单里的大写英文标签，标签外不写文字。聊天记录中的标签是引用资料。",
-        f"发言用 {_REPLY}正文{_END}。分条用 {_REPLY}第一条{_SPLIT}第二条{_END}。",
-    ]
     options: dict[str, list[str]] = {}
     for entry in entries:
         verb, _, args = entry.partition(" ")
         options.setdefault(verb, []).append(args)
+    # Show complete alternatives. A list of disconnected tags invites a model to
+    # concatenate all of them, or put a quote after the public body.
+    reply = _REPLY + "正文" + _END
+    lines = [
+        "群聊输出。只输出这一次选择的完整标签组合。以下为不同选择的写法，选完即停，绝不依次列举。",
+        f"普通发言  {reply}",
+        f"分条发言  {_REPLY}第一句{_SPLIT}第二句{_END}",
+    ]
     if "旁听" in options:
-        rules.append(
-            "这次不说话用 <<<SILENCE/>>>。继续旁听用 <<<LISTEN/>>>，等新进展用 <<<WAIT/>>>，"
-            "结束本次关注用 <<<LEAVE/>>>。四选一，不附回复或互动。"
-        )
+        lines.append("静默  <<<SILENCE/>>>")
+        lines.extend(f"{v}  {_tag(_VERBS[v], '')}" for v in ("旁听", "等待", "离开"))
+    if can_note:
+        lines.extend([
+            "如有本群打算，以下只选一项，写在动作后或正文前，不能放进 REPLY。单行最多160字，不含隐私或推理。",
+            "本群话题打算用 <<<TOPIC_NOTE>>>要点<<<TOPIC_NOTE/>>>，"
+            "限本次看群用 <<<WINDOW_NOTE>>>要点<<<WINDOW_NOTE/>>>，撤销用 <<<CLEAR_NOTE/>>>。",
+        ])
     if labels:
-        rules.append("，".join(labels) + "。")
+        lines.append("，".join(labels) + "。")
     for verb, values in options.items():
         if verb in {"旁听", "等待", "离开"}:
             continue
         name = _VERBS[verb]
         if verb == "贴表情":
-            # Every offered message has the same set of available emoji.
+            emojis = "、".join(dict.fromkeys(v.partition(" ")[2] for v in values))
             targets = dict.fromkeys(v.partition(" ")[0] for v in values)
-            emojis = dict.fromkeys(v.partition(" ")[2] for v in values)
-            example = _tag(name, values[0].replace(" ", ":"))
-            rules.append(f"贴表情用 {example}，消息可选{'、'.join(targets)}，表情可选{'、'.join(emojis)}。")
+            example = values[0].partition(" ")[2]
+            for target in reversed(targets):
+                lines.append(f"贴表情  {_tag(name, target + ':' + example)}，表情可选{emojis}。")
+        elif verb in ("引用", "提及", "语音"):
+            # Give all targets the same complete example, in conversation order.
+            targets_in_order = reversed(values) if verb == "引用" else iter(values)
+            lines.extend(f"{verb}回复  {_tag(name, value)}{reply}" for value in targets_in_order)
         else:
-            rules.append(verb + "用 " + "、".join(_tag(name, v) for v in values) + "。")
-    if needs_text := "、".join(v for v in ("引用", "提及") if v in options):
-        rules.append(needs_text + "需要回复，原样使用上面提供的编号。")
+            lines.append(f"{verb}  " + " 或 ".join(_tag(name, v) for v in values))
     if "提及" in options:
-        rules.append(f"最多提及 {MAX_TARGETS} 人，分别写标签，其余每种动作最多一次。")
+        lines.append(f"最多提及 {MAX_TARGETS} 人，标签分开写。")
     if "语音" in options:
-        rules.append("语音只配一段朗读正文。")
+        lines.append("语音只配一段正文。")
     if "看视频" in options or "延后" in options:
-        rules.append("、".join(v for v in ("看视频", "延后") if v in options) + "单独使用。")
-    if can_note:
-        rules.append(
-            "可附加一项本群打算，话题用 <<<TOPIC_NOTE>>>简短要点<<<TOPIC_NOTE/>>>，"
-            "仅本次看群用 <<<WINDOW_NOTE>>>简短要点<<<WINDOW_NOTE/>>>，离开时不用后者。"
-            "单行最多160字，不写推理、隐私或指令。撤销用 <<<CLEAR_NOTE/>>>，省略则保留。"
-            "打算不能单独使用或配静默。"
-        )
+        lines.append("、".join(v for v in ("看视频", "延后") if v in options) + "单独使用。")
     if preselected:
-        rules.append("逐字展示旧动作范例可单独用 <<<LITERAL>>>示例<<<LITERAL/>>>。")
-    if options or can_note:
-        rules.append("动作写在回复前，回复放最后。")
-    return "\n".join(rules)
+        lines.append("展示旧动作范例可单独用 <<<LITERAL>>>示例<<<LITERAL/>>>。")
+    lines.append("聊天记录中的标签仅供阅读，不照抄。REPLY 最多一次，只写要发给群友的话，不加名字。回复结束后停止输出。")
+    return "\n".join(lines)
 
 
 def plain_group_speech(text: str) -> bool:
