@@ -1744,7 +1744,11 @@ class TurnCoordinator:
                     if (is_group_window and qq_browse.native_tools and not qq_browse.preselected
                             and not focus_only and not quoted_external_content
                             and attempt == 1 and viewport and qq_browse.viewport.seen_message_ids):
-                        from ling.kernel.group_participation import GROUP_OPTIONS, open_group
+                        from ling.kernel.group_participation import (
+                            GROUP_OPTIONS,
+                            open_group,
+                            participation_scenario,
+                        )
 
                         group_view = await open_group(
                             session, window, persona_id=persona_id,
@@ -1752,6 +1756,8 @@ class TurnCoordinator:
                                                and self._unified_actions),
                         )
                         guidance = ("本次按用户设置回应点名。" if qq_browse.require_reply else GROUP_OPTIONS)
+                        if scene := participation_scenario(compiled, qq_browse.address):
+                            guidance = hide_link_locations(scene) + "\n" + guidance
                         if audience and audience.mode is not IsolationMode.sealed:
                             from ling.kernel.relationship_review import current as group_review
 
@@ -1910,7 +1916,10 @@ class TurnCoordinator:
                         videos=() if native_read else videos,
                         enabled=not (quoted_external_content or focus_only or lore),
                     )
-                    prompt = menu.issue(messages)
+                    # 动态人设和打算也参与动作码避碰，但不把原文存进提示快照。
+                    prompt = menu.issue(
+                        [*messages, ChatMessageIn(role="system", content=group_guidance)] if group_guidance else messages
+                    )
                     if prompt:
                         insert_at = next((i for i,m in enumerate(messages) if m.role != "system"),len(messages))
                         messages.insert(insert_at, ChatMessageIn(role="system", content=prompt))
@@ -1929,6 +1938,7 @@ class TurnCoordinator:
                         config=config,
                         profile=profile,
                         attempt=attempt,
+                        extra_input_tokens=estimate_tokens(group_guidance) if group_guidance else 0,
                         tools_gate=(tool_ledger.availability.reason if tool_ledger.availability else ""),
                     )
 
@@ -2894,6 +2904,7 @@ class TurnCoordinator:
         profile: str,
         attempt: int,
         direct_recall: dict[str, object] | None = None,
+        extra_input_tokens: int = 0,
         tools_gate: str = "",
     ) -> None:
         """存一份"这次回复看到的上下文"（best-effort，**绝不阻塞出话**）。
@@ -2942,7 +2953,11 @@ class TurnCoordinator:
                 "automatic_memories": len(compiled.memory_ids) if "evidence" in lanes else 0,
                 "memory_recall_skipped": compiled.meta.get("memory_recall_skipped"),
             }
-            for key in ("group_history_status", "experience_recall", "experience_source_ids", "static_prefix_hash", "system_message_count", "light_turn"):
+            for key in (
+                "group_history_status", "experience_recall", "experience_source_ids", "static_prefix_hash",
+                "system_message_count", "light_turn", "group_address", "participation_scenario",
+                "participation_scenario_source", "persona_revision",
+            ):
                 if key in compiled.meta:
                     context[key] = compiled.meta[key]
             if direct_recall is not None:
@@ -2954,8 +2969,9 @@ class TurnCoordinator:
                 disabled = {"gate": tools_gate, "eligible": [], "executed": [], "rejected": [], "requests": []}
                 if _snapshot_size({**payload, "tool_evidence": disabled}) <= PROMPT_SNAPSHOT_MAX_BYTES:
                     payload["tool_evidence"] = disabled
+            if model_system or extra_input_tokens:
+                payload["token_total"] = sum(estimate_tokens(m.content) for m in messages) + extra_input_tokens
             if model_system:
-                payload["token_total"] = sum(estimate_tokens(m.content) for m in messages)
                 blocks = [_snapshot_entry(m, index) for index, m in enumerate(model_system)]
                 if _snapshot_size({**payload, "model_system_messages": blocks}) <= PROMPT_SNAPSHOT_MAX_BYTES:
                     payload["model_system_messages"] = blocks

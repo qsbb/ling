@@ -16,6 +16,7 @@ from ling.infra.models import (
     DeliveryReceiptRow,
     Message,
     PhoneStateRow,
+    PromptSnapshot,
     utcnow,
 )
 from tests.integration.test_group_participation_acceptance import (
@@ -43,6 +44,28 @@ FORCE = (
 )
 TEXT = "可以先听听风扇的声音。"
 PERSONA = "你是小岚，平日喜欢装电脑和安静的散步。"
+GENERAL = "聊到机器时喜欢用拟声词。"
+CALLED = "有人叫我时会想起自己的装机经历。"
+ORDINARY = "大家聊天时我喜欢先听他们讲完测试过程。"
+
+
+async def set_scenarios(room):
+    result = await room.env.client.put("/v1/persona", json={
+        "display_name": "小岚", "system_prompt": PERSONA,
+        "scenario_prompts": {
+            "group": GENERAL, "group_mentioned": CALLED, "group_unaddressed": ORDINARY,
+            "private": "仅在私聊提咖啡。",
+        },
+    })
+    assert result.status_code == 200, result.text
+
+
+def assert_participation_scenario(prompt, *, addressed):
+    system = "\n".join(str(m["content"]) for m in json.loads(prompt) if m["role"] == "system")
+    assert system.count(GENERAL) == 1
+    assert system.count(CALLED) == int(addressed)
+    assert system.count(ORDINARY) == int(not addressed)
+    assert "仅在私聊提咖啡" not in system
 
 
 def observe(prompt: str) -> dict:
@@ -89,10 +112,7 @@ async def test_replay(room, debug, defer, mandatory):
         "group_mention_requires_reply": mandatory, "group_reply_delivery_enabled": True,
         "rest_may_skip": False,
     }
-    persona = await room.env.client.put(
-        "/v1/persona", json={"display_name": "小岚", "system_prompt": PERSONA},
-    )
-    assert persona.status_code == 200
+    await set_scenarios(room)
     await _publish(room.env, await _draft(room.env, {"dialogue": settings}))
     config = (await room.env.client.get("/v1/settings/config")).json()
     assert {k: config["dialogue"][k] for k in settings} == settings
@@ -113,6 +133,7 @@ async def test_replay(room, debug, defer, mandatory):
         assert len(room.choices) == before + 1
         prompt = room.choices[-1]
         assert text.removeprefix(MENTION) in prompt
+        assert_participation_scenario(prompt, addressed=addressed)
         flags = observe(prompt)
         assert flags["persona"] and flags["option"] is not required
         assert bool(flags["force"]) is required
@@ -127,3 +148,65 @@ async def test_replay(room, debug, defer, mandatory):
                 DeliveryReceiptRow.state == "delivered",
             )))
             assert len(received) == confirmed
+
+
+async def test_optional_address_uses_current_original_not_history_or_reply_requirement(room):
+    await set_scenarios(room)
+    await room.configure(debug=True)
+    room.answer = "我那台换过风扇。"
+    assert (await room.offer(71201, "机器有点响。"))["delivered"]
+    assert room.peer.attempts
+    room.answer = "<<动作 {code} 旁听>>"
+    for mid, (prefix, addressed, basis) in enumerate((
+        ("[CQ:reply,id=9001]", True, "quote_self"),
+        ("[CQ:reply,id=9001][CQ:at,qq=100200301]", False, "at_other"),
+        ("小岚，", True, "name"),
+        ("[CQ:reply,id=71201]", False, "quote_other"),
+        ("[CQ:reply,id=999998]", False, "unknown_quote"),
+        (MENTION, True, "at_self"),
+        ("", False, "ordinary"),
+    ), 71202):
+        before = len(room.choices)
+        assert (await room.offer(mid, prefix + "你那台用的什么风扇？"))["accepted"]
+        assert len(room.choices) == before + 1
+        prompt = room.choices[-1]
+        assert_participation_scenario(prompt, addressed=addressed)
+        assert observe(prompt)["option"] and not observe(prompt)["force"]
+        async with session_scope() as db:
+            snapshot = await db.scalar(select(PromptSnapshot).order_by(PromptSnapshot.created_at.desc()))
+            context = snapshot.payload["context"]
+            assert context["group_address"] == basis
+            assert context["participation_scenario"] == (
+                "group_mentioned" if addressed else "group_unaddressed"
+            )
+            assert context["participation_scenario_source"] == "custom"
+            assert ORDINARY not in str(snapshot.payload) and CALLED not in str(snapshot.payload)
+    assert len(room.peer.attempts) == 1
+
+
+async def test_native_scenario_follows_persona_edits_and_empty_persona(room):
+    from ling.domains.persona.scenarios import render
+
+    await set_scenarios(room)
+    await room.configure(debug=True)
+    silent = "<<动作 {code} 旁听>>"
+    _, first = await room.choose(71301, "我试过了。", silent)
+    assert_participation_scenario(first, addressed=False)
+    default = render({}, "group_unaddressed")
+    assert default and default not in first
+    for mid, narrative in enumerate((PERSONA * 100, ""), 71302):
+        updated = await room.env.client.put("/v1/persona", json={
+            "display_name": "小岚", "system_prompt": narrative, "traits": {}, "boundaries": [],
+            "scenario_prompts": {"group_unaddressed": "  "},
+        })
+        assert updated.status_code == 200, updated.text
+        _, prompt = await room.choose(mid, "又换了一种。", silent)
+        assert prompt.count(default) == int(bool(narrative))
+        assert ORDINARY not in prompt and CALLED not in prompt
+        async with session_scope() as db:
+            snapshot = await db.scalar(select(PromptSnapshot).order_by(PromptSnapshot.created_at.desc()))
+            ctx = snapshot.payload["context"]
+            assert ctx.get("participation_scenario_source") == ("default" if narrative else None)
+            if narrative:
+                assert ctx["persona_revision"] == updated.json()["revision"]
+    assert not room.peer.attempts

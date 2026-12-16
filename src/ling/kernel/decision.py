@@ -13,6 +13,22 @@ from enum import StrEnum
 from ling.domains.personal_facts import reported_speech
 
 
+class GroupAddress(StrEnum):
+    """本条入站的指向依据，独立于用户的必回设置。"""
+
+    at_self = "at_self"
+    quote_self = "quote_self"
+    name = "name"
+    at_other = "at_other"
+    quote_other = "quote_other"
+    unknown_quote = "unknown_quote"
+    ordinary = "ordinary"
+
+    @property
+    def addressed(self) -> bool:
+        return self in (GroupAddress.at_self, GroupAddress.quote_self, GroupAddress.name)
+
+
 class TurnDecision(StrEnum):
     """这一轮她怎么处置。
 

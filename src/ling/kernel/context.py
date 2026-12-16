@@ -644,6 +644,8 @@ class CompiledContext:
     action_sources: dict[str, str] = field(default_factory=dict, repr=False)
     action_videos: tuple[str, ...] = ()
     action_delay: bool = False
+    # 只在原生看群真正进入参与选择时取用。None 代表没有生效人设，{} 代表采用目录默认值。
+    group_scenarios: dict[str, str] | None = field(default=None, repr=False)
 
     def summary(self) -> dict[str, object]:
         return {
@@ -1067,6 +1069,7 @@ class ContextCompiler:
         persona_empty = view_is_empty(persona, profile_text=profile_text)
         compiled_meta["persona_empty"] = persona_empty
         compiled_meta["persona_chars"] = len(persona_text)
+        group_scenarios = None
 
         if persona_empty:
             logger.warning(
@@ -1129,9 +1132,8 @@ class ContextCompiler:
 
             # 场景提示：只有"此刻真的成立"的那一条进来。
             #
-            # 回复路径只知道私聊/群聊（`is_group`）；"被点名/没被点名"是**要不要
-            # 开口**的判断，走 `kernel/autonomy.py` 的决策提示，不在这里。两条路
-            # 各注入各的，避免同一段话进两次提示词。
+            # 通用表达在这里编译。参与场景由独立选话或原生浏览二选一，
+            # 后者从本轮同一份人设取值，不能把参与偏好放进可复用的通用前缀。
             #
             # **只认用户写过的覆盖**（`scenario_prompts` 里的键），不用
             # `scenarios.render()` 的内置默认：内置默认是"场景行为规则"，属于
@@ -1140,6 +1142,11 @@ class ContextCompiler:
 
             scenario_key = "group" if is_group else "private"
             overrides = getattr(persona, "scenario_prompts", None) or {}
+            if is_group:
+                group_scenarios = {
+                    key: overrides[key] for key in ("group_mentioned", "group_unaddressed") if key in overrides
+                }
+                compiled_meta["persona_revision"] = getattr(persona, "revision", None)
             override_text = overrides.get(scenario_key)
             scenario = SCENARIO_BY_KEY.get(scenario_key)
             if (
@@ -3077,6 +3084,7 @@ class ContextCompiler:
             read_quote=read_quote,
             recall_offer=recall_offer,
             recall_persona=recall_persona,
+            group_scenarios=group_scenarios,
         )
 
     async def _has_replyable_ids(self, window_id: str) -> bool:

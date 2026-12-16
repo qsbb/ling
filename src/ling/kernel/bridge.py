@@ -73,7 +73,7 @@ from ling.kernel.autonomy import (
     scenario_key_for,
     shared_air_guard,
 )
-from ling.kernel.decision import DecisionContext, classify_text
+from ling.kernel.decision import DecisionContext, GroupAddress, classify_text
 from ling.kernel.onebot_group_pilot import dispatch as pilot_dispatch
 from ling.kernel.private_reply import TicketResume
 from ling.kernel.qq_browse import QQBrowse, mentioned_card_kinds
@@ -743,14 +743,12 @@ class InboundBridge:
                 message_id=quoted.message_id, envelope=envelope,
             ) if quoted is not None and quoted.retracted_at is None else ()
             reply_reference = ReplyReference(envelope.reply_to, quoted if items is not None else None, attachments=items or ())
-        quoted_id = (
-            reply_reference.message.message_id
-            if reply_reference and reply_reference.message and reply_reference.message.role == "user"
-            else None
-        )
-        replied_to_actor = bool(
-            reply_reference and reply_reference.message and reply_reference.message.role == "actor"
-        )
+        # 已读后撤回的群消息仍可作为历史呈现，不能再作为本次点名的凭据。
+        original = reply_reference.message if reply_reference else None
+        if is_group and original and original.retracted_at is not None:
+            original = None
+        quoted_id = original.message_id if original and original.role == "user" else None
+        replied_to_actor = bool(original and original.role == "actor")
 
         # 「是不是冲她说的」要在"有没有可读文本"**之前**算：
         # 只有 @ 没有正文是真实场景，先按"没文本"拒掉就永远等不到补充。
@@ -763,12 +761,11 @@ class InboundBridge:
             and not envelope.mentions_actor
         )
         # 引用是原件关系。另有明确 @ 对象时，不能把被引作者当作被点名人。
-        addressed = not targets_other and self._is_addressed(
-            envelope,
-            text,
-            channel_mentioned=envelope.mentions_actor,
-            replied_to_actor=replied_to_actor,
+        address = self._address_basis(
+            envelope, text, targets_other=targets_other,
+            replied_to_actor=replied_to_actor, quoted_other=quoted_id is not None,
         )
+        addressed = address.addressed
         if is_group:
             self.diagnostic_addressed = addressed
         observe = self._observe_only and not (
@@ -796,6 +793,8 @@ class InboundBridge:
             browse.question = text
             browse.current_mid = self._platform_message_id(envelope)
             browse.quoted_mid = envelope.reply_to
+            browse.address = address
+            browse.preselected = is_group and not browse.native_tools
             browse.require_reply = bool(
                 is_group and addressed and runtime_snapshot.resolved.group_mention_requires_reply.value
             )
@@ -1293,6 +1292,10 @@ class InboundBridge:
                           else "对方 @ 了其他群友，没 @ 你。")
         elif replied_to_actor:
             scene_note = "对方引用了你此前在本群说的话。"
+        elif is_group and address is GroupAddress.quote_other:
+            scene_note = "对方引用的是本群一条群友消息。"
+        elif is_group and address is GroupAddress.unknown_quote:
+            scene_note = "这条消息有引用，当前无法核实被引对象。"
         if interest is not None and interest.repeat_text:
             scene_note += "群里有不同的人接连说了相同的话。"
 
@@ -1647,6 +1650,8 @@ class InboundBridge:
         # 5) 跑轮次，收集最终文本
         if browse is not None:
             browse.turn_id = turn.id
+            if group_browse and input_platform_id:
+                browse.current_source_id = user_row.message_id
         self.diagnostic_stage = "generation"
         if self.direct_inbound_debug and not control_reply:
             emit_event(
@@ -3202,25 +3207,27 @@ class InboundBridge:
         persona = self._runtime_snapshot.persona.view if self._runtime_snapshot else None
         return classify_text(text, display_name=persona.display_name if persona else None)
 
-    def _is_addressed(
+    def _address_basis(
         self,
         envelope: InteractionEnvelope,
         text: str,
         *,
-        channel_mentioned: bool = False,
-        replied_to_actor: bool = False,
-    ) -> bool:
-        """这条消息是不是冲她说的。
-
-        抽出来是因为**两条路径都要用**：决策路径要判断"该不该接话"，
-        注意力路径要判断"要不要立刻看"。两处各写一遍必然漂。
-        """
-        _is_question, text_mentioned, _asked = self._classify_text(text)
-        # 渠道提供的点名信息优先：正文里的 @ 已被剥离，
-        # 只靠文本反推会永远认为"没点名"，群聊就永远不接话。
-        # 「引用机器人上一条消息」同样是明确指向，必须算作被点名——
-        # 否则群里接着它的话往下问，它会当成没叫它而沉默。
-        return channel_mentioned or text_mentioned or replied_to_actor
+        targets_other: bool,
+        replied_to_actor: bool,
+        quoted_other: bool,
+    ) -> GroupAddress:
+        """只判断当前原件。渠道已从正文剥离 @，显式对象优先于被引作者。"""
+        if targets_other:
+            return GroupAddress.at_other
+        if envelope.mentions_actor:
+            return GroupAddress.at_self
+        if replied_to_actor:
+            return GroupAddress.quote_self
+        if self._classify_text(text)[1]:
+            return GroupAddress.name
+        if quoted_other:
+            return GroupAddress.quote_other
+        return GroupAddress.unknown_quote if envelope.reply_to else GroupAddress.ordinary
 
     async def _handle_group_interest(
         self, interest: GroupInterestPlan, *, window: Window, envelope: InteractionEnvelope,
