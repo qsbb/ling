@@ -946,8 +946,9 @@ export const api = {
   },
 
   /* ------------------------------------------------------------ 会话 */
-  async listSessions(): Promise<SessionRecord[]> {
-    const data = await request<{ sessions: SessionRecord[] }>('/v1/sessions');
+  async listSessions({ ensureDefault = true, signal }: { ensureDefault?: boolean; signal?: AbortSignal } = {}): Promise<SessionRecord[]> {
+    const path = ensureDefault ? '/v1/sessions' : '/v1/sessions?ensure_default=false';
+    const data = await request<{ sessions: SessionRecord[] }>(path, { signal });
     return data.sessions;
   },
   createSession(title?: string): Promise<SessionRecord> {

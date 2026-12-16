@@ -12,6 +12,18 @@ from ling.infra.models import Message, RelationshipState, User, Window
 from tests.integration.conftest import TestEnv, logged_in  # noqa: F401 - fixture
 
 
+async def test_browsing_sessions_does_not_create_a_chat(logged_in: TestEnv) -> None:  # noqa: F811
+    path = "/v1/sessions"
+    read = {"ensure_default": "false"}
+    assert (await logged_in.client.get(path, params=read)).json()["sessions"] == []
+    async with session_scope() as db:
+        assert not await db.scalar(select(Window.id).where(Window.subject_id == logged_in.subject_id))
+    # The chat page still creates its default. Read-only lists must show it afterwards.
+    created, = (await logged_in.client.get(path)).json()["sessions"]
+    listed, = (await logged_in.client.get(path, params=read)).json()["sessions"]
+    assert created["session_id"] == listed["session_id"]
+
+
 async def _make_window(
     env: TestEnv,
     *,

@@ -551,13 +551,15 @@ async def _session_record(
 
 @router.get("/sessions", response_model=SessionListOut)
 async def list_sessions(
-    request: Request, auth: CurrentAuth, conversation: ConversationDep
+    request: Request, auth: CurrentAuth, conversation: ConversationDep, ensure_default: bool = True,
 ) -> SessionListOut:
-    """按置顶、手动顺序和最近收到的消息列出会话。"""
+    """按置顶、手动顺序和最近收到的消息列出会话。纯浏览时可关闭默认会话创建。"""
     windows = await conversation.list_windows(
         auth.user.subject_id, recovery_owner=auth.user.role == "owner",
     )
     if not windows:
+        if not ensure_default:
+            return SessionListOut(sessions=[])
         # Do not commit another dependency's work or hold the lock for network I/O.
         async with independent_session_scope() as session:
             window = await _web_window_creator(request, session).ensure_default_window(
