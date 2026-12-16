@@ -260,7 +260,7 @@ async def test_group_voice_reservation_matches_the_platform_outcome(logged_in, m
 
     canonical = "群里用语音回这一句。"
     tts = _VoiceTtsEndpoint()
-    model = _VoiceModelEndpoint("<<<VOICE {code}/>>><<<REPLY>>>" + canonical + "<<<REPLY/>>>")
+    model = _VoiceModelEndpoint("<<<VOICE/>>><<<REPLY>>>" + canonical + "<<<REPLY/>>>")
     _install_voice_runtime(logged_in, monkeypatch, model, tts)
     await _publish_voice_settings(logged_in)
     monkeypatch.setattr(onebot_voice, "default_codec", FixtureCodec)

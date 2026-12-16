@@ -10,11 +10,6 @@ def with_action_code(deltas: dict | list[dict], request: dict[str, Any]) -> dict
         if not isinstance(text, str) or "{code}" not in text:
             return item
         content = [m.get("content") for m in request["messages"] if m["role"] == "system"]
-        if text.startswith("<<<"):
-            menu = next(part for part in content if isinstance(part, str) and "群聊输出。" in part)
-            match = re.search(r" ([A-HJ-NP-Z2-9]{4})/>>>", menu)
-            assert match
-            return {**item, "content": text.replace("{code}", match[1])}
         if not text.startswith("<<动作 {code} "):
             return item
         menu = next(

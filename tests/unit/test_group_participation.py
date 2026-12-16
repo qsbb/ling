@@ -26,14 +26,14 @@ def menu(*, required=False, note=True):
 ])
 def test_group_actions_and_notes_remain_out_of_text(action, expected):
     offered = menu()
-    example = f"<<<{action} {offered.code}/>>>"
+    example = f"<<<{action}/>>>"
     assert example in offered.prompt and "沉默单独一行" not in offered.prompt
     assert offered.parse(example).participation == expected
     assert offered.parse(example + "\n加一句").rejected
     required = menu(required=True)
     assert action not in required.prompt
-    assert required.parse(f"<<<{action} {required.code}/>>>").rejected
-    raw = f"{example}<<<NOTE TOPIC {offered.code}>>>等他们说完再问<<<NOTE/>>>"
+    assert required.parse(f"<<<{action}/>>>").rejected
+    raw = f"{example}<<<TOPIC_NOTE>>>等他们说完再问<<<TOPIC_NOTE/>>>"
     for pos in range(len(raw) + 1):
         candidate = Candidate(offered)
         assert not candidate.feed(raw[:pos]) and not candidate.feed(raw[pos:])
@@ -64,19 +64,18 @@ def test_silence_has_no_public_text_or_persistent_effect(raw):
 
 def test_private_notes_are_distinct_from_the_only_public_block():
     offered = menu()
-    code = offered.code
     reply = "<<<REPLY>>>这台我也有。<<<REPLY/>>>"
-    assert offered.parse(f"<<<NOTE ERROR {code}>>>提醒<<<NOTE/>>>" + reply).rejected
-    assert offered.parse(f"<<<LEAVE {code}/>>><<<CLEAR_NOTE {code}/>>>" + reply).rejected
-    result = offered.parse(f"<<<NOTE WINDOW {code}>>>保持关注<<<NOTE/>>>" + reply)
+    assert offered.parse("<<<ERROR_NOTE>>>提醒<<<ERROR_NOTE/>>>" + reply).rejected
+    assert offered.parse("<<<LEAVE/>>><<<CLEAR_NOTE/>>>" + reply).rejected
+    result = offered.parse("<<<WINDOW_NOTE>>>保持关注<<<WINDOW_NOTE/>>>" + reply)
     assert result.intention["scope"] == "window" and result.body == "这台我也有。"
     restricted = menu(required=True)
-    assert restricted.parse(f"<<<LISTEN {restricted.code}/>>>").rejected
-    cleared = restricted.parse(f"<<<CLEAR_NOTE {restricted.code}/>>>" + reply)
+    assert restricted.parse("<<<LISTEN/>>>").rejected
+    cleared = restricted.parse("<<<CLEAR_NOTE/>>>" + reply)
     assert cleared.intention == {"operation": "clear"} and cleared.body == "这台我也有。"
     unavailable = menu(note=False)
-    listen = f"<<<LISTEN {unavailable.code}/>>>"
-    assert unavailable.parse(listen + f"<<<CLEAR_NOTE {unavailable.code}/>>>").rejected
+    listen = "<<<LISTEN/>>>"
+    assert unavailable.parse(listen + "<<<CLEAR_NOTE/>>>").rejected
     assert not unavailable.parse(listen).rejected
 
 
@@ -102,8 +101,8 @@ async def test_other_addressee_can_inform_but_not_force_a_decision(debug, partic
 @pytest.mark.parametrize("location", ["first", "later", "literal"])
 def test_ambiguous_action_cannot_leak_a_private_note(header, location):
     offered = menu()
-    line = f"{header}{offered.code} 打算 话题 等他们说完>>"
-    marker = f"<<动作 {offered.code} 原文>>"
+    line = f"{header}K7Q2 打算 话题 等他们说完>>"
+    marker = "<<动作 K7Q2 原文>>"
     raw = {"first": line + "\n好的", "later": "好的\n" + line, "literal": marker + "\n" + line}[location]
     candidate = Candidate(offered)
     for token in raw:

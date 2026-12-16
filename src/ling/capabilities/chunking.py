@@ -85,6 +85,11 @@ def _split_protected(
     return _split_at_spans(text, spans)
 
 
+def marker_in_protected_text(text: str, marker: str) -> bool:
+    """An explicit group break must not split a quote or code example."""
+    return any(marker in span for span, protected in _split_protected(text, _GROUP_INLINE_PROTECTED) if protected)
+
+
 def _split_at_spans(text: str, spans: list[tuple[int, int]]) -> list[tuple[str, bool]]:
     out: list[tuple[str, bool]] = []
     cursor = 0

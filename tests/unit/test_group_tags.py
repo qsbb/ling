@@ -10,9 +10,10 @@ from ling.ports.model import ChatMessageIn
 
 def offered(*, preselected=False, can_note=True, silence=True):
     menu = ActionMenu.build(
-        TurnEnvironment(channel="onebot", is_group=True, visible_message_ids={"83": "77083"}),
+        TurnEnvironment(channel="onebot", is_group=True, visible_message_ids={"82": "82", "83": "83"}),
         sender="100200300",
         people=[("100200301", "另一位")],
+        member_marks={"100200300": "83", "100200301": "82"},
         can_react=True,
         voice=True,
         delay=False,
@@ -27,9 +28,9 @@ def offered(*, preselected=False, can_note=True, silence=True):
 
 def test_complete_reply_only_with_real_quote_and_multiple_bubbles():
     menu = offered()
-    quote = f"<<<QUOTE m1 {menu.code}/>>>"
+    quote = "<<<QUOTE>>>83<<<QUOTE/>>>"
     assert quote in menu.prompt and "<<<SPLIT/>>>" in menu.prompt and "<<动作 " not in menu.prompt
-    raw = f"{quote}<<<MENTION u2 {menu.code}/>>>\n<<<REPLY>>>关不了呀。<<<SPLIT/>>>我又不是开关。<<<REPLY/>>>"
+    raw = f"{quote}<<<MENTION>>>U82<<<MENTION/>>>\n<<<REPLY>>>关不了呀。<<<SPLIT/>>>我又不是开关。<<<REPLY/>>>"
     for cut in range(len(raw) + 1):
         probe = Candidate(menu)
         assert not probe.feed(raw[:cut]) and not probe.feed(raw[cut:])
@@ -41,6 +42,58 @@ def test_complete_reply_only_with_real_quote_and_multiple_bubbles():
         assert result.body == "关不了呀。\n我又不是开关。"
         assert plan_parts(result.body, is_group=True) == ["关不了呀。", "我又不是开关。"]
         assert plan_parts(result.body, is_group=True, max_group_parts=1) == [result.body]
+
+
+def test_reordering_group_messages_cannot_retarget_a_reply_or_poke():
+    for order in ({"-708": "-708", "923": "923"}, {"923": "923", "-708": "-708"}):
+        menu = ActionMenu.build(
+            TurnEnvironment(channel="onebot", is_group=True, visible_message_ids=order),
+            sender="100200300", people=[("100200301", "同名群友")],
+            member_marks={"100200300": "923", "100200301": "-708"},
+            group=True, silence=True, can_react=True, voice=False, delay=False,
+        )
+        prompt = menu.issue([])
+        assert "<<<QUOTE>>>-708<<<QUOTE/>>>" in prompt and "<<<QUOTE>>>923<<<QUOTE/>>>" in prompt
+        assert "短码" not in prompt and "100200300" not in prompt and "m1" not in prompt
+        raw = ("<<<QUOTE>>>　-708 <<<QUOTE/>>>\n<<<MENTION>>>U-708<<<MENTION/>>>"
+               "<<<POKE>>>U923<<<POKE/>>><<<REACT>>> 923 : ❤️ <<<REACT/>>>"
+               "<<<REPLY>>>四  个字<<<REPLY/>>>")
+        result = menu.parse(raw)
+        assert result.body == "四  个字"
+        assert result.actions == (
+            Action("引用", "-708"), Action("提及", "100200301"), Action("戳", "100200300"),
+            Action("贴表情", "923", "❤️"),
+        )
+        assert menu.parse("<<<POKE>>>U-708<<<POKE/>>>").rejected
+
+
+def test_group_member_alias_requires_unambiguous_evidence():
+    for mapping in ({}, {"100200300": "42", "100200301": "42"}, {"100200300": "not-visible"}):
+        menu = ActionMenu.build(
+            TurnEnvironment(channel="onebot", is_group=True, visible_message_ids={"42": "42"}),
+            sender="100200300", people=[("100200301", "同名群友")], member_marks=mapping,
+            group=True, silence=False, can_react=False, voice=False, delay=False,
+        )
+        prompt = menu.issue([])
+        assert "MENTION" not in prompt and "POKE" not in prompt and "QUOTE" in prompt
+        assert menu.parse("<<<POKE>>>U42<<<POKE/>>>").rejected
+
+
+def test_group_delay_is_an_explicit_capability_and_exclusive():
+    from ling.domains.deferred.state import MAX_DELAY_SECONDS
+
+    menu = ActionMenu.build(
+        TurnEnvironment(channel="onebot", is_group=True),
+        sender=None, group=True, silence=True, can_react=False, voice=False, delay=True,
+    )
+    assert "<<<DELAY>>>90<<<DELAY/>>>" in menu.issue([])
+    for seconds in ("1", "90", str(MAX_DELAY_SECONDS)):
+        tag = f"<<<DELAY>>>{seconds}<<<DELAY/>>>"
+        assert menu.parse(tag).actions == (Action("延后", seconds),)
+        assert menu.parse(tag + "<<<REPLY>>>在<<<REPLY/>>>").rejected
+        assert offered().parse(tag).rejected
+    for seconds in ("0", "-1", "1.5", str(MAX_DELAY_SECONDS + 1), "1 2"):
+        assert menu.parse(f"<<<DELAY>>>{seconds}<<<DELAY/>>>").rejected
 
 
 @pytest.mark.parametrize(
@@ -71,43 +124,83 @@ def test_complete_reply_only_with_real_quote_and_multiple_bubbles():
         "<<<REPLY>>>正文\n<<旁听 | 打算 话题 等他们说完>><<<REPLY/>>>",
         "<<<REPLY>>>正文\n＜＜引用 m1＞＞<<<REPLY/>>>",
         "<<<REPLY>>>正文\n<打算>内部</打算><<<REPLY/>>>",
-        "<<<REPLY>>>正文<<<LISTEN {code}/>>><<<REPLY/>>>",
-        "<<<UNKNOWN {code}/>>>",
+        "<<<REPLY>>>正文<<<LISTEN/>>><<<REPLY/>>>",
+        "<<<UNKNOWN/>>>",
         "<<<QUOTE m1/>>><<<REPLY>>>在<<<REPLY/>>>",
-        "<<<QUOTE m2 {code}/>>><<<REPLY>>>在<<<REPLY/>>>",
-        "<<<QUOTE m1 {code}/>>>",
-        "<<<QUOTE m1 {code}/>>><<<QUOTE m1 {code}/>>><<<REPLY>>>在<<<REPLY/>>>",
-        "<<<LISTEN {code}/>>><<<REPLY>>>在<<<REPLY/>>>",
-        "<<<LISTEN {code}/>>><<<LEAVE {code}/>>>",
-        "<<<LISTEN {code}/>>><<<NOTE TOPIC {code}>>>别发出去",
-        "<<<NOTE TOPIC {code}>>>单独出现<<<NOTE/>>>",
-        "<<<NOTE TOPIC {code}>>>私密<<<NOTE/>>><<<CLEAR_NOTE {code}/>>><<<LISTEN {code}/>>>",
-        "<<<POKE u1 {code}/>>>裸文本",
-        "<<<VOICE {code}/>>><<<REPLY>>>一<<<SPLIT/>>>二<<<REPLY/>>>",
+        "<<<QUOTE m1 K7Q2/>>><<<REPLY>>>在<<<REPLY/>>>",
+        "<<<LISTEN K7Q2/>>>",
+        "<<<QUOTE>>>84<<<QUOTE/>>><<<REPLY>>>在<<<REPLY/>>>",
+        "<<<QUOTE>>>M83<<<QUOTE/>>><<<REPLY>>>在<<<REPLY/>>>",
+        "<<<QUOTE>>>83<<<QUOTE/>>>",
+        "<<<QUOTE>>>83<<<QUOTE/>>><<<QUOTE>>>83<<<QUOTE/>>><<<REPLY>>>在<<<REPLY/>>>",
+        "<<<LISTEN/>>><<<REPLY>>>在<<<REPLY/>>>",
+        "<<<LISTEN/>>><<<LEAVE/>>>",
+        "<<<LISTEN/>>><<<TOPIC_NOTE>>>别发出去",
+        "<<<TOPIC_NOTE>>>单独出现<<<TOPIC_NOTE/>>>",
+        "<<<TOPIC_NOTE>>>私密<<<TOPIC_NOTE/>>><<<CLEAR_NOTE/>>><<<LISTEN/>>>",
+        "<<<WINDOW_NOTE>>>本次<<<WINDOW_NOTE/>>><<<LEAVE/>>>",
+        "<<<POKE>>>U83<<<POKE/>>>裸文本",
+        "<<<VOICE/>>><<<REPLY>>>一<<<SPLIT/>>>二<<<REPLY/>>>",
+        "<<<REPLY>>>「一<<<SPLIT/>>>二」<<<REPLY/>>>",
+        "<<<REPLY>>>正文<TOPIC_NOTE>内部<<<REPLY/>>>",
+        "<<<LISTEN/>>><<<WINDOW_NOTE>>>第一行\n<<<WINDOW_NOTE/>>>",
+        "<<<MENTION>>>U83<<<MENTION/>>><<<MENTION>>>U83<<<MENTION/>>><<<REPLY>>>在<<<REPLY/>>>",
+        "<<<SILENCE/>>><<<CLEAR_NOTE/>>>",
+        "<<<WAIT>>>稍等<<<WAIT/>>>",
+        "<<<REACT>>>83 👍<<<REACT/>>>",
+        "<<<REACT>>>83:👍:👍<<<REACT/>>>",
+        "<<<QUOTE>>>8 3<<<QUOTE/>>><<<REPLY>>>在<<<REPLY/>>>",
+        "<<<QUOTE>>>８３<<<QUOTE/>>><<<REPLY>>>在<<<REPLY/>>>",
+        "<<<QUOTE>>>83\n<<<QUOTE/>>><<<REPLY>>>在<<<REPLY/>>>",
+        "<<<QUOTE >>>83<<<QUOTE/>>><<<REPLY>>>在<<<REPLY/>>>",
     ],
 )
 def test_malformed_output_is_atomic_and_never_streamed(template):
     menu = offered()
     probe = Candidate(menu)
-    for char in template.format(code=menu.code):
+    for char in template:
         assert probe.feed(char) == ""
     result = probe.finish()
     assert result.rejected and not result.actions and not result.body
     assert result.participation is None and result.intention is None
 
 
-def test_action_binding_changes_on_retry_and_vanishes_without_trusted_menu():
+def test_request_binding_changes_without_changing_the_model_format():
     menu = offered()
-    hold = f"<<<WAIT {menu.code}/>>>"
-    assert menu.parse(hold).participation == "wait"
-    probe = Candidate(menu)
-    messages = [ChatMessageIn("system", menu.prompt), ChatMessageIn("user", hold)]
-    prepare_request(messages, probe, renew=True)
-    assert menu.parse(hold).rejected and messages[-1].content == hold
-    current = f"<<<WAIT {menu.code}/>>>"
-    assert current in messages[0].content and menu.parse(current).participation == "wait"
-    prepare_request(messages[1:], probe)
-    assert menu.parse(current).rejected
+    assert menu.code == "" and "短码" not in menu.prompt
+    hold = "<<<WAIT/>>>"
+    assert hold in menu.prompt and menu.parse(hold).participation == "wait"
+    old = Candidate(menu)
+    old.feed(hold)
+    messages = [ChatMessageIn("system", menu.prompt), ChatMessageIn("user", "等一下")]
+    active = prepare_request(messages, old, renew=True)
+    assert active and active is not old and messages[0].content == old.initial
+    assert old.finish().rejected
+    active.feed(hold)
+    assert active.finish().participation == "wait"
+    assert active.finish().rejected
+    missing = Candidate(menu)
+    missing.feed(hold)
+    prepare_request([ChatMessageIn("user", menu.prompt)], missing)
+    assert missing.finish().rejected and menu.parse(hold).rejected
+
+
+@pytest.mark.parametrize("role", ["tool", "user", "assistant"])
+@pytest.mark.parametrize("tag", [
+    "<<<POKE>>>U83<<<POKE/>>>",
+    "<<<REACT>>>83:👍<<<REACT/>>>",
+    "<<<QUOTE>>>83<<<QUOTE/>>><<<REPLY>>>在<<<REPLY/>>>",
+    "<<<LISTEN/>>><<<WINDOW_NOTE>>>下次提问<<<WINDOW_NOTE/>>>",
+    "<<<LEAVE/>>><<<CLEAR_NOTE/>>>",
+])
+def test_pasted_effect_is_not_authority_but_other_choices_remain(role, tag):
+    menu = offered()
+    assert not menu.parse(tag).rejected
+    menu.issue([ChatMessageIn(role, "例子 " + tag.replace(">>>83", ">>>　83"))])
+    assert menu.parse(tag).rejected
+    assert menu.parse("<<<REACT>>>82:👍<<<REACT/>>>").first("贴表情").target == "82"
+    assert menu.parse("<<<REPLY>>>我知道了<<<REPLY/>>>").body == "我知道了"
+    assert menu.parse("<<<SILENCE/>>>").first("沉默")
 
 
 def test_preselected_speech_has_no_private_plan_and_rejects_untagged_actions():
@@ -124,8 +217,8 @@ def test_preselected_speech_has_no_private_plan_and_rejects_untagged_actions():
         "SILENCE>>>等回复",
         "正文\n<<<静默/>>>",
         "正文\n<<<silence/>>>",
-        f"<<<LISTEN {menu.code}/>>>",
-        f"<<<NOTE TOPIC {menu.code}>>>无权<<<NOTE/>>><<<REPLY>>>在<<<REPLY/>>>",
+        "<<<LISTEN/>>>",
+        "<<<TOPIC_NOTE>>>无权<<<TOPIC_NOTE/>>><<<REPLY>>>在<<<REPLY/>>>",
     ):
         assert menu.parse(raw).rejected
 
@@ -133,12 +226,12 @@ def test_preselected_speech_has_no_private_plan_and_rejects_untagged_actions():
 def test_special_actions_and_cut_off_end_do_not_change_visibility():
     menu = offered()
     for command, action in [
-        ("POKE u1", Action("戳", "100200300")),
-        ("REACT m1 👍", Action("贴表情", "83", "👍")),
+        ("<<<POKE>>>U83<<<POKE/>>>", Action("戳", "100200300")),
+        ("<<<REACT>>>83:👍<<<REACT/>>>", Action("贴表情", "83", "👍")),
     ]:
-        result = menu.parse(f"<<<{command} {menu.code}/>>>")
+        result = menu.parse(command)
         assert result.actions == (action,) and not result.body
-    voice = menu.parse(f"<<<VOICE {menu.code}/>>><<<REPLY>>>你好<<<REPLY/>>>")
+    voice = menu.parse("<<<VOICE/>>><<<REPLY>>>你好<<<REPLY/>>>")
     assert voice.first("语音") and voice.body == "你好"
     probe = Candidate(menu)
     assert not probe.feed("<<<REPLY>>>在<<<REPLY/>>>")
@@ -151,7 +244,7 @@ def test_menu_exposes_only_resolvable_aliases_and_binds_all_interactions():
         TurnEnvironment(
             channel="onebot",
             is_group=True,
-            visible_message_ids={"42": "70042", "83": "70083"},
+            visible_message_ids={"42": "42", "83": "83"},
             sticker_emotions=frozenset({"joy"}),
         ),
         sender="100200300",
@@ -161,33 +254,34 @@ def test_menu_exposes_only_resolvable_aliases_and_binds_all_interactions():
         silence=False,
         group=True,
         videos=("clip",),
+        member_marks={"100200300": "83"},
     )
     prompt = menu.issue([])
-    code = menu.code
     for marker in ("SILENCE", "NOTE", "WAIT", "DELAY", "VOICE", "LISTEN", "LEAVE"):
         assert marker not in prompt
-        assert menu.parse(f"<<<{marker} {code}/>>>").rejected
-    assert f"<<<WATCH v1 {code}/>>>" in prompt
-    assert menu.parse(f"<<<WATCH v1 {code}/>>>").actions == (Action("看视频", "clip"),)
-    assert menu.parse(f"<<<WATCH v1 {code}/>>><<<REPLY>>>看完了<<<REPLY/>>>").rejected
-    assert menu.parse(f"<<<WATCH clip {code}/>>>").rejected
-    assert "STICKER joy" in prompt and "REACT m1" in prompt
-    assert "m2" in prompt and "😂" in prompt
-    selected = menu.parse(f"<<<STICKER joy {code}/>>><<<REACT m2 😂 {code}/>>>")
+        assert menu.parse(f"<<<{marker}/>>>").rejected
+    assert "<<<WATCH>>>Vclip<<<WATCH/>>>" in prompt
+    assert menu.parse("<<<WATCH>>>Vclip<<<WATCH/>>>").actions == (Action("看视频", "clip"),)
+    assert menu.parse("<<<WATCH>>>Vclip<<<WATCH/>>><<<REPLY>>>看完了<<<REPLY/>>>").rejected
+    assert menu.parse("<<<WATCH>>>clip<<<WATCH/>>>").rejected
+    assert "<<<STICKER>>>joy<<<STICKER/>>>" in prompt and "<<<REACT>>>83:" in prompt
+    assert "42" in prompt and "😂" in prompt
+    selected = menu.parse("<<<STICKER>>>joy<<<STICKER/>>><<<REACT>>>42:😂<<<REACT/>>>")
     assert selected.actions == (Action("表情包", "joy"), Action("贴表情", "42", "😂"))
-    assert menu.parse(f"<<<REACT m3 😂 {code}/>>>").rejected
-    assert menu.parse(f"<<<REACT m1 🔴 {code}/>>>").rejected
-    assert menu.parse(f"<<<STICKER other {code}/>>>").rejected
-    assert menu.parse(f"<<<MENTION 100200300 {code}/>>><<<REPLY>>>在<<<REPLY/>>>").rejected
+    assert menu.parse("<<<REACT>>>89:😂<<<REACT/>>>").rejected
+    assert menu.parse("<<<REACT>>>83:🔴<<<REACT/>>>").rejected
+    assert menu.parse("<<<STICKER>>>other<<<STICKER/>>>").rejected
+    assert menu.parse("<<<MENTION>>>100200300<<<MENTION/>>><<<REPLY>>>在<<<REPLY/>>>").rejected
 
 
 @pytest.mark.parametrize(
     "answer, expected",
     [
         ("<<<REPLY>>>一<<<SPLIT/>>>二<<<REPLY/>>>", "一\n二"),
-        ("<<<LISTEN {code}/>>>", ""),
+        ("<<<LISTEN/>>>", ""),
+        ("等他们发图再接话", ""),
         ("正文\n<<旁听 | 打算 话题 以后再提>>", ""),
-        ("<<<REPLY>>>已读<<<REPLY/>>><<<NOTE TOPIC {code}>>>看情况<<<NOTE/>>>", ""),
+        ("<<<REPLY>>>已读<<<REPLY/>>><<<TOPIC_NOTE>>>看情况<<<TOPIC_NOTE/>>>", ""),
     ],
 )
 async def test_group_follow_up_cannot_stream_or_persist_prior_controls(answer, expected):
@@ -204,7 +298,7 @@ async def test_group_follow_up_cannot_stream_or_persist_prior_controls(answer, e
         async def stream(self, config, *, messages, **kwargs):
             assert all(m.content != menu.prompt for m in messages)
             assert "<<<REPLY>>>" in messages[-1].content
-            for char in answer.format(code=menu.code):
+            for char in answer:
                 yield ModelChunk(delta=char), StreamOutcome()
 
     coordinator = TurnCoordinator(

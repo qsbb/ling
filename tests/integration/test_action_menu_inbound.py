@@ -41,9 +41,12 @@ def _script(env, monkeypatch, template, *, finish="stop"):
                 for m in messages
                 if m.role == "system" and ("附加动作只在第一行写" in m.content or "群聊输出。" in m.content)
             ]
-            match = re.search(r"(?:<<动作 |<<<MENTION u1 )([A-HJ-NP-Z2-9]{4})(?: |/>>>)", menu)
-            assert match
-            text = template.format(code=match[1])
+            if "{code}" in template:
+                match = re.search(r"<<动作 ([A-HJ-NP-Z2-9]{4}) ", menu)
+                assert match
+                text = template.format(code=match[1])
+            else:
+                text = template
             output.append((text, menu))
             for char in text:
                 yield ModelChunk(delta=char), StreamOutcome()
@@ -90,15 +93,15 @@ async def test_web_delivery_matches_persisted_reply(
 @pytest.mark.parametrize(
     ("template", "expected"),
     [
-        ("<<<QUOTE m1 {code}/>>><<<MENTION u1 {code}/>>><<<REPLY>>>回复<<<REPLY/>>>", "both"),
-        ("<<<MENTION u2 {code}/>>><<<REPLY>>>回复<<<REPLY/>>>", "reject"),
+        ("<<<QUOTE>>>777<<<QUOTE/>>><<<MENTION>>>U777<<<MENTION/>>><<<REPLY>>>回复<<<REPLY/>>>", "both"),
+        ("<<<MENTION>>>U778<<<MENTION/>>><<<REPLY>>>回复<<<REPLY/>>>", "reject"),
         ("<<<MENTION u1 0000/>>><<<REPLY>>>回复<<<REPLY/>>>", "reject"),
-        ("<<<MENTION u1 {code}/>>><<<REPLY>>>[msg_id:1]<<<REPLY/>>>", "reject"),
-        ("<<<LITERAL {code}>>>字面<<戳 u100200300>>示例<<<LITERAL/>>>", "literal"),
+        ("<<<MENTION>>>U777<<<MENTION/>>><<<REPLY>>>[msg_id:1]<<<REPLY/>>>", "reject"),
+        ("<<<LITERAL>>>字面<<戳 u100200300>>示例<<<LITERAL/>>>", "literal"),
         ("<<旁听 | 打算 话题 等小林冒头>>", "reject"),
         ("<<引用 m1>>\n关不了呀。\n我又不是开关。", "reject"),
         ("<<<REPLY>>>不能先发<<<SPLIT/>>>中途截断", "reject"),
-        ("<<<REPLY>>>好的<<<REPLY/>>>\n<<<NOTE TOPIC {code}>>>内部<<<NOTE/>>>", "reject"),
+        ("<<<REPLY>>>好的<<<REPLY/>>>\n<<<TOPIC_NOTE>>>内部<<<TOPIC_NOTE/>>>", "reject"),
         ("[at:100200305]旧例", "text"),
     ],
 )
@@ -126,7 +129,8 @@ async def test_group_actual_segments_and_history(
         ),
     )
     ((generated, menu),) = output
-    assert "MENTION u1" in menu and "MENTION u2" not in menu and "QUOTE m1" in menu
+    assert "<<<MENTION>>>U777<<<MENTION/>>>" in menu and "U778" not in menu
+    assert "<<<QUOTE>>>777<<<QUOTE/>>>" in menu and "短码" not in menu
     segments = [
         seg
         for call in fake.sent

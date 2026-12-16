@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.capabilities.action_codes import issue_code
-from ling.capabilities.group_tags import group_prompt, parse_group_output
+from ling.capabilities.group_tags import group_prompt, parse_group_output, quoted_actions
 from ling.capabilities.tag_specs import MAX_TARGETS, TurnEnvironment, by_key
 from ling.contracts.v1 import EmojiLikeAction, LightInteractionAction, PokeAction, ReplyTarget
 from ling.domains.deferred.state import MAX_DELAY_SECONDS
@@ -73,6 +73,8 @@ class ActionMenu:
     can_note: bool = False
     code: str = ""
     prompt: str = ""
+    generation: int = 0
+    quoted: frozenset[str] = field(default_factory=frozenset, repr=False)
 
     @classmethod
     def build(
@@ -86,6 +88,7 @@ class ActionMenu:
         silence: bool,
         videos: Sequence[str] = (),
         people: Sequence[tuple[str, str]] = (),
+        member_marks: Mapping[str, str] | None = None,
         enabled: bool = True,
         revisit: bool = False,
         group: bool = False,
@@ -105,22 +108,36 @@ class ActionMenu:
         for token, platform in reversed(refs):
             if not platform or platform in seen or not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", token):
                 continue
-            alias = "m" + str(len(seen) + 1)
+            # Groups use the same ID printed by the context compiler, including
+            # signed QQ message IDs. Never renumber targets when new messages arrive.
+            alias = token if group else "m" + str(len(seen) + 1)
             if by_key("message.quote").available(env):
                 opts[f"引用 {alias}"] = Action("引用", token)
             if can_react:
                 for emoji in _EMOJI:
                     opts[f"贴表情 {alias} {emoji}"] = Action("贴表情", token, emoji)
             if can_react or f"引用 {alias}" in opts:
-                menu.labels.append(f"{alias} 对应 [msg_id:{token}]")
+                if not group:
+                    menu.labels.append(f"{alias} 对应 [msg_id:{token}]")
                 seen.add(platform)
             if len(seen) == 8:
                 break
         accounts: set[str] = set()
+        marks = member_marks or {}
         for account, label in [(sender or "", "当前说话人"), *people]:
             if not _ACCOUNT.fullmatch(account) or account in accounts:
                 continue
-            alias = "u" + str(len(accounts) + 1)
+            if group:
+                mark = marks.get(account)
+                if not mark or not (env.visible_message_ids or {}).get(mark):
+                    continue
+                if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", mark):
+                    continue
+                if any(other != account and value == mark for other, value in marks.items()):
+                    continue
+                alias = "U" + mark
+            else:
+                alias = "u" + str(len(accounts) + 1)
             if by_key("message.mention").available(env):
                 opts[f"提及 {alias}"] = Action("提及", account)
             if account == sender and by_key("message.poke").available(env):
@@ -142,20 +159,23 @@ class ActionMenu:
                 opts[verb] = Action(verb)
         for index, video in enumerate(videos[:4], 1):
             if re.fullmatch(r"[a-zA-Z0-9_-]{1,16}", video) and videos.count(video) == 1:
-                menu.labels.append(f"v{index} 是视频 {video}")
-                opts[f"看视频 v{index}"] = Action("看视频", video)
+                alias = f"V{video}" if group else f"v{index}"
+                menu.labels.append(f"{alias} 是视频 {video}")
+                opts[f"看视频 {alias}"] = Action("看视频", video)
         return menu
 
     def issue(self, messages: Sequence[ChatMessageIn]) -> str:
-        self.code = issue_code("\n".join(str(row.content) for row in messages)) or ""
         entries = list(self.choices)
         if self.group:
+            self.generation += 1
+            self.quoted = quoted_actions(row.content for row in messages if row.role != "system")
             if self.delay:
                 entries.append("延后 90")
             self.prompt = group_prompt(
-                self.code, entries, self.labels, can_note=self.can_note, preselected=self.preselected,
+                entries, self.labels, can_note=self.can_note, preselected=self.preselected,
             )
             return self.prompt
+        self.code = issue_code("\n".join(str(row.content) for row in messages)) or ""
         if self.delay:
             entries.append(f"延后 90（1 到 {MAX_DELAY_SECONDS} 整秒）")
         if self.revisit:
@@ -202,11 +222,15 @@ class ActionMenu:
     def parse(self, text: str) -> Selection:
         if self.group:
             output = parse_group_output(
-                text, self.code if self.prompt else "", can_note=self.can_note,
+                text, actions=bool(self.prompt), can_note=self.can_note,
                 preselected=self.preselected,
             )
-            if output is None:
+            if output is None or self.quoted.intersection(output.commands):
                 return Selection(rejected=True)
+            if output.intention:
+                effect = "note:" + output.intention["note"] if "note" in output.intention else "CLEAR_NOTE"
+                if effect in self.quoted:
+                    return Selection(rejected=True)
             if output.literal:
                 return Selection(body=output.body, literal=True)
             return self._resolve(output.commands, output.body, output.intention)
@@ -286,6 +310,8 @@ class Candidate:
 
     def __init__(self, menu: ActionMenu) -> None:
         self.menu = menu
+        self.generation = menu.generation
+        self.finished = False
         self.initial = menu.prompt
         self.held = ""
         self.plain = False
@@ -304,6 +330,10 @@ class Candidate:
         return ready
 
     def finish(self) -> Selection:
+        if self.menu.group:
+            if self.finished or self.generation != self.menu.generation:
+                return Selection(rejected=True)
+            self.finished = True
         if self.truncated and self.held:
             return Selection(rejected=True)
         return self.menu.parse(self.held)
@@ -416,15 +446,22 @@ async def targets_still_visible(
 
 def prepare_request(
     messages: list[ChatMessageIn], candidate: Candidate | None, *, renew: bool = False
-) -> None:
+) -> Candidate | None:
     """Replace only the trusted menu, never a string found in a tool or user message."""
     if candidate is None or not candidate.menu.prompt:
-        return
+        return candidate
     menu = candidate.menu
+    if menu.group and (candidate.finished or candidate.generation != menu.generation):
+        return candidate
     for index, message in enumerate(messages):
         if message.role == "system" and message.content in (menu.prompt, candidate.initial):
             if renew:
                 messages[index] = ChatMessageIn(role="system", content=menu.issue(messages))
-            return
+                if menu.group:
+                    return Candidate(menu)
+            return candidate
     # The provider payload no longer contains the menu. Fail closed on any marker.
     menu.prompt = ""
+    if menu.group:
+        menu.generation += 1
+    return candidate

@@ -162,7 +162,7 @@ async def test_optional_address_uses_current_original_not_history_or_reply_requi
     assert (await room.offer(71201, "机器有点响。"))["delivered"]
     assert room.peer.attempts
     assert "上次确认发言后" not in room.choices[-1]
-    room.answer = "<<<LISTEN {code}/>>>"
+    room.answer = "<<<LISTEN/>>>"
     for mid, (prefix, addressed, basis) in enumerate((
         ("[CQ:reply,id=9001]", True, "quote_self"),
         ("[CQ:reply,id=9001][CQ:at,qq=100200301]", False, "at_other"),
@@ -198,7 +198,7 @@ async def test_native_scenario_follows_persona_edits_and_empty_persona(room):
 
     await set_scenarios(room)
     await room.configure(debug=True)
-    silent = "<<<LISTEN {code}/>>>"
+    silent = "<<<LISTEN/>>>"
     _, first = await room.choose(71301, "我试过了。", silent)
     assert_participation_scenario(first, addressed=False)
     default = render({}, "group_unaddressed")
@@ -230,10 +230,9 @@ async def test_native_group_offers_the_live_silence_tag_and_preserves_plain_spee
     assert not room.peer.attempts
     assert "决定开口后，回应对方真正想问的事" in prompt and "正常回答用户真正的问题" not in prompt
     assert "发言时，用角色的身份和口吻接话" in prompt
-    tag = re.search(r"<<<LISTEN ([A-HJ-NP-Z2-9]{4})/>>>", prompt)
-    assert tag and "<<<SILENCE/>>>" in prompt
+    assert "<<<LISTEN/>>>" in prompt and "<<<SILENCE/>>>" in prompt
     _, later = await room.choose(71402, "那本小说叫什么？", "<<<REPLY>>>沉默<<<REPLY/>>>")
-    assert tag[0] not in later and "对方正等别人回答" not in later
+    assert "<<<LISTEN/>>>" in later and "对方正等别人回答" not in later
     assert [body for _, body in room.peer.attempts] == ["沉默"]
 
 

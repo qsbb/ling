@@ -126,6 +126,7 @@ from ling.infra.models import (
     OutboxEvent,
     PromptSnapshot,
     Subject,
+    Turn,
     Window,
     utcnow,
 )
@@ -1898,6 +1899,13 @@ class TurnCoordinator:
                         session, source=source_account, senders=compiled.action_senders,
                         current_subject=subject_id, origins=mention_origins,
                     ) if caps_ready and is_group_window else []
+                    # U<message ID> identifies a proven author, never the Nth nickname.
+                    member_marks = dict(mention_origins)
+                    if is_group_window and sender_ref:
+                        for mark, original in replyable_ids.items():
+                            if original == current_message_platform_id:
+                                member_marks[sender_ref[1:]] = mark
+                                break
                     native_read = bool(tool_ledger.enabled and tool_ledger.availability and any(
                         definition.name == MEDIA_WATCH_VIDEO_TOOL_ID
                         for definition in tool_ledger.availability.tools
@@ -1910,6 +1918,7 @@ class TurnCoordinator:
                     menu = ActionMenu.build(
                         replace(expression_env, visible_message_ids=replyable_ids if caps_ready else {}),
                         sender=sender_ref[1:] if sender_ref else None, people=people,
+                        member_marks=member_marks,
                         can_react=bool(caps_ready and channel_capabilities and channel_capabilities.supports_emoji_like),
                         voice=voice_state is not None,
                         silence=choose_in_reply or bool(group_view and qq_browse and not qq_browse.require_reply),
@@ -1920,10 +1929,7 @@ class TurnCoordinator:
                         videos=() if native_read else videos,
                         enabled=not (quoted_external_content or focus_only or lore),
                     )
-                    # 动态人设和打算也参与动作码避碰，但不把原文存进提示快照。
-                    prompt = menu.issue(
-                        [*messages, ChatMessageIn(role="system", content=group_guidance)] if group_guidance else messages
-                    )
+                    prompt = menu.issue(messages)
                     if prompt:
                         insert_at = next((i for i,m in enumerate(messages) if m.role != "system"),len(messages))
                         messages.insert(insert_at, ChatMessageIn(role="system", content=prompt))
@@ -2330,6 +2336,24 @@ class TurnCoordinator:
                             candidate = stream_state.candidate
                             if candidate and not (stream_state.error or stream_state.stopped or token.stopped):
                                 selection = stream_state.selection = candidate.finish()
+                                if candidate.menu.group:
+                                    live_state = await session.scalar(select(Turn.state).where(
+                                        Turn.id == turn_id, Turn.window_id == window_id, Turn.attempt == attempt,
+                                    ))
+                                    if live_state != TurnState.streaming.value:
+                                        # Finalizing an obsolete response would overwrite the newer
+                                        # attempt's state, even if its public body was discarded.
+                                        if live_state == TurnState.stopping.value:
+                                            await session.execute(update(Turn).where(
+                                                Turn.id == turn_id, Turn.window_id == window_id,
+                                                Turn.attempt == attempt, Turn.state == TurnState.stopping.value,
+                                            ).values(state=TurnState.stopped.value, updated_at=utcnow()))
+                                            await session.commit()
+                                        await queue.put(TurnStreamEvent(
+                                            event="turn.stopped",
+                                            data={"turn_id": turn_id, "state": TurnState.stopped.value},
+                                        ))
+                                        return
                                 if selection.rejected or not await targets_still_visible(
                                     session, selection=selection, window_id=window_id,
                                     sources=compiled.action_sources, senders=compiled.action_senders,
@@ -3358,7 +3382,10 @@ class TurnCoordinator:
     ) -> str:
         """Generate a replacement reply within the existing turn."""
         group = bool(candidate and candidate.menu.group)
-        probe = Candidate(ActionMenu(group=group, preselected=True)) if self._unified_actions else None
+        # Only a pure expression turn can fall back to unmarked prose. An
+        # autonomous group follow-up may still include private context.
+        preselected = bool(candidate and candidate.menu.preselected)
+        probe = Candidate(ActionMenu(group=group, preselected=preselected)) if self._unified_actions else None
         if probe:
             # A replacement is text only. Reusing the first request's authority here
             # would let a quoted observation turn into a second command.
@@ -4725,9 +4752,12 @@ class TurnCoordinator:
             prepared = cast(list[ChatMessageIn], _repair_model_messages(source))
             candidate = state.candidate
             if candidate and candidate.menu.prompt:
-                prepare_request(prepared, candidate, renew=renew)
+                state.candidate = prepare_request(prepared, candidate, renew=renew)
+                active = state.candidate
                 async def rotate() -> None:
-                    prepare_request(prepared, candidate, renew=True)
+                    nonlocal active
+                    if state.candidate is active:
+                        state.candidate = active = prepare_request(prepared, active, renew=True)
                 scope["before_fallback"] = rotate
             return prepared
 

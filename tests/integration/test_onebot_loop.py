@@ -2825,7 +2825,7 @@ async def test_group_reply_does_not_mention_unless_she_chooses(logged_in: TestEn
 
 @pytest.mark.usefixtures("enabled_group_replies")
 async def test_she_can_choose_to_mention_and_it_happens(logged_in: TestEnv) -> None:
-    """她选择本轮短码里的提及目标就真的要 @ 出去，而且标记不能残留在正文里。
+    """她选择本轮菜单里的提及目标就真的要 @ 出去，而且标记不能残留在正文里。
 
     这是「告诉她能怎么做、她自己选」的另一半：选了就要真做到。
     """
@@ -2851,12 +2851,9 @@ async def test_she_can_choose_to_mention_and_it_happens(logged_in: TestEnv) -> N
                 ):
                     yield item
                 return
-            import re
-
             menu = next(m.content for m in messages if m.role == "system" and "群聊输出。" in m.content)
-            code = re.search(r"<<<MENTION u1 ([A-Z2-9]{4})/>>>", menu)
-            assert code and "MENTION u1" in menu and "u1 是当前说话人" in menu
-            payload = f"<<<MENTION u1 {code[1]}/>>><<<REPLY>>>我在，你说<<<REPLY/>>>"
+            assert "<<<MENTION>>>U777<<<MENTION/>>>" in menu and "U777 是当前说话人" in menu
+            payload = "<<<MENTION>>>U777<<<MENTION/>>><<<REPLY>>>我在，你说<<<REPLY/>>>"
             yield ModelChunk(delta=payload), StreamOutcome()
             yield ModelChunk(done=True), StreamOutcome(text=payload)
 
