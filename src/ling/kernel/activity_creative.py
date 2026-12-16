@@ -56,8 +56,10 @@ async def own_slot(
 
 async def can_recount(db: AsyncSession, activity: ActivityRow) -> bool:
     """A completed outing may inform a matching private contact, never grant the plan itself."""
+    if activity.plan_id or activity.intent_id:
+        return False
     if not activity.schedule_segment_id:
-        return True
+        return activity.source_event_ids == []
     slot = await own_slot(db, activity.actor_id, activity.schedule_segment_id, for_contact=True)
     if not slot:
         return False

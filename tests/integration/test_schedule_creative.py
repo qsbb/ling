@@ -175,7 +175,9 @@ async def test_interest_cannot_reauthorize_a_private_or_replaced_slot(logged_in,
     await _base(logged_in, monkeypatch)
     ids = await _seed_day()
     aid = await _activity(logged_in, place_id="qa-qingtong", state="completed", evidence_kind="simulated_outcome")
+    borrowed = await _activity(logged_in, place_id="qa-qingtong", state="completed", evidence_kind="simulated_outcome")
     async with session_scope() as db:
+        (await db.get(ActivityRow, borrowed)).source_event_ids = ["message:unrelated"]
         activity = await db.get(ActivityRow, aid)
         segment = await db.get(ScheduleSegmentRow, ids["work"])
         activity.schedule_segment_id = segment.id
