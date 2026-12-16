@@ -32,12 +32,14 @@ WINDOW = "shared_legacy_group"
 MID = 71801
 
 
-async def _ready(env, monkeypatch):
+async def _ready(env, monkeypatch, *, shared=True):
     runtime = await _pair(env, "onebot")
     enabled = await _save(env, "onebot", "alpha", {"LING_ONEBOT_SUPPORTS_GROUP": True}, generation=1)
     assert enabled.status_code == 202, enabled.text
     await _bind(env, "onebot")
     chat = await _chat(env, monkeypatch)
+    if not shared:
+        return chat
     # 两个已认证入口报告同一窗口，保留协议自身生成的账号、事件号与消息号。
     for instance_id in ("alpha", "bravo"):
         connector = runtime.connector("onebot", instance_id)
@@ -99,6 +101,8 @@ async def _users():
 async def test_identical_event_in_shared_group_has_two_independent_turns(
     logged_in, protocol_wire, monkeypatch,
 ):
+    # 共享别名没有任一实例的原生浏览凭据。用普通文本模型隔离验证轮次和撤回归属。
+    monkeypatch.setattr("ling.models.router.provider_native_tools_support", lambda _provider: False)
     chat = await _ready(logged_in, monkeypatch)
     await _publish_global_policy(logged_in, {
         "group_reply_delivery_enabled": True, "group_attention_deferred": False,
@@ -116,12 +120,42 @@ async def test_identical_event_in_shared_group_has_two_independent_turns(
         assert [row.turn_id for text, row in users.items() if text.endswith(name)] == [turns[name]], users
         assert (await _send(logged_in, name, body)).get("duplicate") is True
     assert len(chat.requests) == 2
-    assert sorted(call["host"] for call in protocol_wire.calls if call["path"] == "/send_group_msg") == [
+    assert not protocol_wire.sends()
+    assert [call["host"] for call in protocol_wire.calls if call["path"] == "/send_group_msg"] == [
         "alpha.onebot.example.test", "bravo.onebot.example.test",
     ]
     assert (await _recall(logged_in, "alpha"))["reason"] == "retracted"
     users = await _users()
     assert {row.turn_id for row in users.values() if row.retracted_at} == {turns["alpha"]}
+
+
+@pytest.mark.parametrize("shared", [False, True])
+async def test_native_group_view_requires_a_matching_instance(
+    logged_in, protocol_wire, monkeypatch, shared,
+):
+    chat = await _ready(logged_in, monkeypatch, shared=shared)
+    await _publish_global_policy(logged_in, {
+        "group_reply_delivery_enabled": True, "group_attention_deferred": False,
+        "group_mention_requires_reply": True, "rest_may_skip": False,
+    })
+    results = [await _send(logged_in, name, _message(name, mention=True)) for name in ("alpha", "bravo")]
+    turns = [data.get("turn_id") for data in results]
+    assert all(turns) and turns[0] != turns[1], results
+    sent = [call for call in protocol_wire.calls if call["path"] == "/send_group_msg"]
+    assert not protocol_wire.sends()
+    if shared:
+        # 不允许从另一个命名空间借用同号消息、降级读取历史或在无来源时发出回复。
+        assert all(data["handled_as"] == "failed" and not data["delivered"] for data in results)
+        assert not chat.requests and not sent
+    else:
+        assert all(data["delivered"] for data in results), results
+        assert len(chat.requests) == 2
+        for request in chat.requests:
+            assert any(t["function"]["name"] == "qq_view" for t in request["tools"])
+        assert [call["host"] for call in sent] == ["alpha.onebot.example.test", "bravo.onebot.example.test"]
+        for call in sent:
+            assert str(call["body"]["group_id"]) == str(GROUP)
+            assert call["body"]["message"] == [{"type": "text", "data": {"text": "收到这条消息。"}}]
 
 
 async def test_same_number_unseen_recall_only_retracts_the_reporting_instance(

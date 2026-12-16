@@ -4,6 +4,17 @@ import re
 from typing import Any
 
 
+def reply_for_menu(text: str, messages: list[dict[str, Any]]) -> str:
+    """Use the group reply format only when the current system menu offers it."""
+    if any(
+        m.get("role") == "system" and isinstance(m.get("content"), str)
+        and re.search(r"(?m)^群聊输出。[^\n]*\n普通发言 +<<<REPLY>>>正文<<<REPLY/>>>$", m["content"])
+        for m in messages
+    ):
+        return f"<<<REPLY>>>{text}<<<REPLY/>>>"
+    return text
+
+
 def with_action_code(deltas: dict | list[dict], request: dict[str, Any]) -> dict | list[dict]:
     def resolve(item: dict) -> dict:
         text = item.get("content")

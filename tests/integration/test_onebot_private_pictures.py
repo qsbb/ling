@@ -14,6 +14,7 @@ from ling.infra.db import session_scope
 from ling.infra.models import MediaEvidenceRow, MessageAttachment, PromptSnapshot
 from ling.kernel.autonomy import GROUP_CHOICE_PROMPT
 from ling.models import openai_compatible
+from tests.integration.model_actions import reply_for_menu
 from tests.integration.test_onebot_loop import (
     GROUP,
     FakeOneBot,
@@ -50,7 +51,7 @@ async def prepare(env, monkeypatch, *, native=False, vision=True, vision_disable
                          "enabled": not vision_disabled})
     await _publish(env, await _draft(env, {"test_mode": False, "profiles": profiles,
         "dialogue": {"inbound_merge_enabled": False, "private_may_stay_silent": False, "group_attention_deferred": False}}))
-    calls, state = [], {"choice": True, "native": native, "group_respond": False}
+    calls, state = [], {"choice": True, "native": native, "group_respond": False, "sent": fake.sent}
 
     def handle(req):
         body = json.loads(req.content)
@@ -66,7 +67,8 @@ async def prepare(env, monkeypatch, *, native=False, vision=True, vision_disable
                 expected = VIDEO if kind == "video_url" else PNG
                 assert msg["role"] == "user" and part[kind]["url"].endswith(base64.b64encode(expected).decode())
                 calls.append(("vision" if len(messages) == 1 else "direct", kind))
-            return _model_response({"content": DESC}, "stop")
+            # 视觉专用请求只返回描述。群聊主对话要按本轮菜单输出，否则会触发补选。
+            return _model_response({"content": reply_for_menu(DESC, messages)}, "stop")
         if messages[0]["role"] == "system" and messages[0]["content"].startswith(GROUP_CHOICE_PROMPT):
             # The decision to participate is independent of opening a picture.
             calls.append(("group_choice", content))
@@ -166,7 +168,7 @@ async def test_current_original_in_actual_dialogue_without_selector_or_specialis
     group_args = {"message_type": "group", "group_id": int(GROUP), "sub_type": "normal"} if group else {}
     result = await post(logged_in, 31101, *prefix, segment, words("看看这个"), **group_args)
     assert sum(k == "group_choice" for k, _ in calls) == int(group and not native)
-    assert ("direct", kind + "_url") in calls, (result, calls)
+    assert [c for c in calls if c[0] == "direct"] == [("direct", kind + "_url")], (result, calls)
     assert not any(k in {"choose", "vision"} for k, _ in calls), calls
     assert len([c for c in calls if c[0] == "fetch"]) == 1
     async with session_scope() as db:
@@ -195,7 +197,7 @@ async def test_only_selected_prior_original_reaches_same_dialogue(logged_in, mon
 async def test_deferred_group_turn_projects_admitted_image_not_a_stale_window_image(logged_in, monkeypatch, endpoint):
     from ling import worker
 
-    calls, _ = await prepare(logged_in, monkeypatch, native=True, vision=False)
+    calls, state = await prepare(logged_in, monkeypatch, native=True, vision=False)
     await _publish(logged_in, await _draft(logged_in, {"dialogue": {"group_attention_deferred": True}}))
     connector = logged_in.app.state.onebot_connector
 
@@ -212,5 +214,9 @@ async def test_deferred_group_turn_projects_admitted_image_not_a_stale_window_im
     assert reply["decision"] == "deferred_attention" and not calls
     await worker.handle_attention_tick({})
     assert calls[0][0] == "notification" and "photo.png" not in calls[0][1]
-    assert [c for c in calls if c[0] == "direct"] == [("direct", "image_url")], calls
+    assert [c for c in calls if c[0] in {"direct", "vision"}] == [("direct", "image_url")], calls
     assert [c for c in calls if c[0] == "fetch"] == [("fetch", "photo.png")]
+    sent = [item for item in state["sent"] if item["action"] in {"send_group_msg", "send_private_msg"}]
+    assert [item["action"] for item in sent] == ["send_group_msg"]
+    assert str(sent[0]["body"]["group_id"]) == str(GROUP)
+    assert sent[0]["body"]["message"] == [{"type": "text", "data": {"text": DESC}}]

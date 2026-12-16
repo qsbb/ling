@@ -57,6 +57,7 @@ from ling.models.router import ModelRouter
 from ling.ports.channel import OutboundMessage
 from ling.ports.speech import AsrResult, SpeechUsage
 from tests.integration.conftest import TestEnv
+from tests.integration.model_actions import reply_for_menu
 
 pytestmark = pytest.mark.w0_web
 
@@ -268,7 +269,8 @@ class ChatWire:
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(json.loads(request.content))
-        event = {"choices": [{"delta": {"content": "收到这条消息。"}, "finish_reason": "stop"}]}
+        reply = reply_for_menu("收到这条消息。", self.requests[-1]["messages"])
+        event = {"choices": [{"delta": {"content": reply}, "finish_reason": "stop"}]}
         return httpx.Response(
             200,
             text=f"data: {json.dumps(event)}\n\ndata: [DONE]\n\n",
