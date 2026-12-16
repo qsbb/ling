@@ -238,7 +238,7 @@ class ChatResponsesProvider(ModelUsageTracker):
                                 prompt_tokens=prompt,
                                 completion_tokens=completion,
                                 total_tokens=prompt + completion,
-                                cached_tokens=int(details.get("cached_tokens", 0) or 0),
+                                cached_tokens=self._cached_tokens(details.get("cached_tokens")),
                             )
                         calls: list[ToolCall] = []
                         if use_tools:

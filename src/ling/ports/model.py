@@ -725,7 +725,8 @@ class Usage:
     completion_tokens: int = 0
     total_tokens: int = 0
     cost_estimate: float | None = None
-    cached_tokens: int = 0
+    # None 表示供应商没有报告缓存读取量。显式的 0 才能计入命中率的分母。
+    cached_tokens: int | None = None
 
 
 class ModelUsageTracker:
@@ -733,6 +734,15 @@ class ModelUsageTracker:
 
     def __init__(self) -> None:
         self._last_usage: ContextVar[Usage | None] = ContextVar("model_usage", default=None)
+
+    @staticmethod
+    def _cached_tokens(value: object) -> int | None:
+        """兼容数字字符串，忽略无效的可选字段，避免影响正常回复。"""
+        if type(value) is int and value >= 0:
+            return value
+        if isinstance(value, str) and value.isdecimal():
+            return int(value)
+        return None
 
     @property
     def last_usage(self) -> Usage | None:

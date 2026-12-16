@@ -493,12 +493,23 @@ async def test_api_model_settings(capture: Capture) -> None:
     assert endpoints["message:web"]["source"] == "group"
     assert endpoints["message:web"]["effective"] == model
     assert endpoints["message:wechat"]["source"] == "speech"
-    await capture.env.app.state.quota.record("fake", 17, profile="life.plan")
+    await capture.env.app.state.quota.record(
+        "fake", 17, profile="life.plan", prompt_tokens=12, cached_tokens=3
+    )
     await capture.raw("settingsHealth", maps=frozenset({".health", ".profiles"}))
     usage = await capture.json("settingsUsage", maps=frozenset({".usage", ".limits"}))
-    assert "fake" in usage["usage"]
+    assert usage["usage"]["fake"]["calls"] == 1
+    assert usage["usage"]["fake"]["cache_hit_ratio"] == 0.25
     assert usage["profile_usage"] == [
-        {"profile": "life.plan", "calls": 1, "tokens": 17, "estimated": False}
+        {
+            "profile": "life.plan",
+            "calls": 1,
+            "tokens": 17,
+            "estimated": False,
+            "cache_input_tokens": 12,
+            "cached_tokens": 3,
+            "cache_hit_ratio": 0.25,
+        }
     ]
     await capture.raw("deleteSecret", path_args=provider)
     capture.check("settings")

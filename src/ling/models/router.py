@@ -309,7 +309,12 @@ class ModelRouter:
             if self._quota is None:
                 return
             await self._quota.record(
-                target.provider_id, tokens, estimated=estimated, profile=target.profile
+                target.provider_id,
+                tokens,
+                estimated=estimated,
+                profile=target.profile,
+                prompt_tokens=usage.prompt_tokens if usage else 0,
+                cached_tokens=usage.cached_tokens if usage else None,
             )
         except Exception as exc:  # noqa: BLE001 - 记账失败不影响回复
             logger.warning("token 用量记账失败（%s）：%s", target.provider_id, type(exc).__name__)

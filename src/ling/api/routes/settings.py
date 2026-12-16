@@ -2330,7 +2330,10 @@ async def model_health(
 async def provider_usage(
     request: Request, auth: CurrentAuth, config: ConfigDep
 ) -> dict[str, object]:
-    """今天各供应商已用了多少 token。
+    """今天各供应商和职责的调用次数、token 用量和缓存命中率。
+
+    cache_input_tokens 只包含有缓存读取回执的输入。没有可统计的输入时，
+    cache_hit_ratio 为 null。供应商只有旧额度、没有职责记录时，calls 也为 null。
 
     单独一条端点、单独一次查询，而不是塞进 ``/settings/config``：那条会被
     前端在每次保存后重读，用量却每轮对话都在变，混在一起会让"配置变了"

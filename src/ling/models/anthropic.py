@@ -200,7 +200,8 @@ class AnthropicProvider(ModelUsageTracker):
                                      retriable=response.status_code >= 500, http_status=response.status_code)
                 blocks = _ToolBlocks() if use_tools else None
                 stop: str | None = None
-                prompt = completion = cached = cache_creation = 0
+                prompt = completion = cache_creation = 0
+                cached: int | None = None
                 async for line in response.aiter_lines():
                     line = line.strip()
                     if not line or not line.startswith("data:"):
@@ -230,9 +231,10 @@ class AnthropicProvider(ModelUsageTracker):
                         if usage:
                             prompt = int(usage.get("input_tokens", prompt) or 0)
                             completion = int(usage.get("output_tokens", completion) or 0)
-                            cached = int(usage.get("cache_read_input_tokens", cached) or 0)
+                            if usage.get("cache_read_input_tokens") is not None:
+                                cached = self._cached_tokens(usage["cache_read_input_tokens"])
                             cache_creation = int(usage.get("cache_creation_input_tokens", cache_creation) or 0)
-                            total_prompt = prompt + cached + cache_creation
+                            total_prompt = prompt + (cached or 0) + cache_creation
                             self.last_usage = Usage(
                                 prompt_tokens=total_prompt,
                                 completion_tokens=completion,

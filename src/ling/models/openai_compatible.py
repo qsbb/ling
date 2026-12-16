@@ -249,11 +249,14 @@ class OpenAICompatibleProvider(ModelUsageTracker):
                         usage = parsed.get("usage")
                         if usage:
                             details = usage.get("prompt_tokens_details") or {}
+                            cached = self._cached_tokens(details.get("cached_tokens"))
+                            if cached is None:
+                                cached = self._cached_tokens(usage.get("prompt_cache_hit_tokens"))
                             self.last_usage = Usage(
                                 prompt_tokens=int(usage.get("prompt_tokens", 0) or 0),
                                 completion_tokens=int(usage.get("completion_tokens", 0) or 0),
                                 total_tokens=int(usage.get("total_tokens", 0) or 0),
-                                cached_tokens=int(details.get("cached_tokens", 0) or 0),
+                                cached_tokens=cached,
                             )
                         choices = parsed.get("choices") or []
                         for choice in choices:

@@ -18,6 +18,8 @@ from ling.ports.config import EffectiveConfig, ProfileBinding, ProviderConfig
 from ling.ports.model import ChatMessageIn, ModelError, ToolDefinition
 from tests.integration.test_migrations import _execute, _fetch, _run_alembic, _temporary_database
 
+NO_CACHE = {"cache_input_tokens": 0, "cached_tokens": 0, "cache_hit_ratio": None}
+
 
 def test_profile_usage_upgrade_keeps_old_totals_unattributed():
     with _temporary_database() as url:
@@ -73,20 +75,99 @@ async def test_shared_provider_atomic_totals_and_local_day(postgres_session_fact
     await first.record("other", 5)  # Existing provider-only entry.
     fresh = TokenQuotaStore(postgres_session_factory)
     assert await fresh.profile_usage_today() == [
-        {"profile": "life.action", "calls": 6, "tokens": 42, "estimated": True},
-        {"profile": "life.plan", "calls": 4, "tokens": 34, "estimated": False},
+        {"profile": "life.action", "calls": 6, "tokens": 42, "estimated": True, **NO_CACHE},
+        {"profile": "life.plan", "calls": 4, "tokens": 34, "estimated": False, **NO_CACHE},
     ]
     providers, profiles = await fresh.usage_today(["shared"])
     assert set(providers) == {"shared"}
     assert profiles == await fresh.profile_usage_today()
     day = fresh.today()
     assert await fresh.snapshot() == {
-        "shared": {"day": day.isoformat(), "used_tokens": 63, "estimated": True},
-        "other": {"day": day.isoformat(), "used_tokens": 18, "estimated": False},
+        "shared": {
+            "day": day.isoformat(),
+            "used_tokens": 63,
+            "estimated": True,
+            "calls": 9,
+            **NO_CACHE,
+        },
+        "other": {
+            "day": day.isoformat(),
+            "used_tokens": 18,
+            "estimated": False,
+            "calls": 1,
+            **NO_CACHE,
+        },
     }
+    await first.record("manual", 29)
+    adjustment = (await fresh.snapshot())["manual"]
+    assert adjustment["used_tokens"] == 29
+    assert adjustment["calls"] is None and adjustment["cache_hit_ratio"] is None
     monkeypatch.setattr(fresh, "today", lambda: day + timedelta(days=1))
     assert await fresh.used("shared") == 0
     assert await fresh.profile_usage_today() == []
+
+
+@pytest.mark.asyncio
+async def test_cache_counts_survive_legacy_rows_and_concurrent_writers(
+    postgres_session_factory, monkeypatch
+):
+    first, second = (TokenQuotaStore(postgres_session_factory) for _ in range(2))
+    day = first.today()
+    async with postgres_session_factory() as session:
+        session.add(
+            ProviderTokenUsage(
+                id="old",
+                provider_id="shared",
+                day=day,
+                tokens=200,
+                profile_usage={"life.plan": {"calls": 2, "tokens": 200, "estimated": False}},
+            )
+        )
+        await session.commit()
+    assert (await first.snapshot())["shared"]["cache_hit_ratio"] is None
+    await asyncio.gather(
+        first.record("shared", 300, profile="life.plan", prompt_tokens=100, cached_tokens=80),
+        second.record("shared", 1000, profile="life.plan", prompt_tokens=900, cached_tokens=0),
+    )
+    await first.record("shared", 5, profile="life.plan", estimated=True)
+    await first.record("other", 1000, profile="life.plan", prompt_tokens=1000, cached_tokens=1000)
+    await second.record("shared", 10, profile="life.action", prompt_tokens=8, cached_tokens=0)
+
+    fresh = TokenQuotaStore(postgres_session_factory)
+    providers, profiles = await fresh.usage_today(["shared"])
+    assert providers == {
+        "shared": {
+            "day": day.isoformat(),
+            "calls": 6,
+            "used_tokens": 1515,
+            "estimated": True,
+            "cache_input_tokens": 1008,
+            "cached_tokens": 80,
+            "cache_hit_ratio": 0.0794,
+        }
+    }
+    assert profiles == [
+        {
+            "profile": "life.action",
+            "calls": 1,
+            "tokens": 10,
+            "estimated": False,
+            "cache_input_tokens": 8,
+            "cached_tokens": 0,
+            "cache_hit_ratio": 0.0,
+        },
+        {
+            "profile": "life.plan",
+            "calls": 6,
+            "tokens": 2505,
+            "estimated": True,
+            "cache_input_tokens": 2000,
+            "cached_tokens": 1080,
+            "cache_hit_ratio": 0.54,
+        },
+    ]
+    monkeypatch.setattr(fresh, "today", lambda: day + timedelta(days=1))
+    assert await fresh.usage_today() == ({}, [])
 
 
 @pytest.mark.asyncio
@@ -121,7 +202,9 @@ async def test_snapshot_waits_for_inflight_commit(postgres_session_factory, monk
     providers, profiles = await snapshot
     assert len(opens) == 2
     assert providers["p"]["used_tokens"] == 13
-    assert profiles == [{"profile": "life.action", "calls": 1, "tokens": 13, "estimated": False}]
+    assert profiles == [
+        {"profile": "life.action", "calls": 1, "tokens": 13, "estimated": False, **NO_CACHE}
+    ]
 
 
 @pytest.mark.asyncio
@@ -140,11 +223,16 @@ async def test_interrupted_writes_are_retried_once_and_unreadable_is_not_empty(
         with pytest.raises(RuntimeError):
             await store.profile_usage_today()
         assert await store.record("p", 11, profile="life.plan", estimated=True) == 11
-        assert await store.record("p", 17, profile="life.action") == 28
+        assert (
+            await store.record("p", 17, profile="life.action", prompt_tokens=12, cached_tokens=3)
+            == 28
+        )
         with pytest.raises(RuntimeError):
             await store.profile_usage_today()
         providers, profiles = await store.usage_today()
         assert providers["p"]["used_tokens"] == 28
+        assert providers["p"]["calls"] == 2
+        assert providers["p"]["cache_hit_ratio"] == 0.25
         assert profiles is None
         offline = False
         await asyncio.gather(store.used("p"), store.record("p", 8, profile="life.plan"))
@@ -153,8 +241,16 @@ async def test_interrupted_writes_are_retried_once_and_unreadable_is_not_empty(
     fresh = TokenQuotaStore(postgres_session_factory)
     assert await fresh.used("p") == 36
     assert await fresh.profile_usage_today() == [
-        {"profile": "life.action", "calls": 1, "tokens": 17, "estimated": False},
-        {"profile": "life.plan", "calls": 2, "tokens": 19, "estimated": True},
+        {
+            "profile": "life.action",
+            "calls": 1,
+            "tokens": 17,
+            "estimated": False,
+            "cache_input_tokens": 12,
+            "cached_tokens": 3,
+            "cache_hit_ratio": 0.25,
+        },
+        {"profile": "life.plan", "calls": 2, "tokens": 19, "estimated": True, **NO_CACHE},
     ]
 
 
@@ -197,6 +293,86 @@ def _stream(*, tool=False, usage=None):
         frames.append({"choices": [], "usage": usage})  # Deliberately after the finish frame.
     text = "".join(f"data: {json.dumps(frame)}\n\n" for frame in frames)
     return httpx.Response(200, text=text + "data: [DONE]\n\n")
+
+
+@pytest.mark.w0_web
+async def test_usage_endpoint_weights_reported_inputs_from_completed_streams(
+    logged_in, monkeypatch
+):
+    # Different sizes distinguish token weighting from averaging request hit rates.
+    receipts = iter(
+        [
+            {"prompt_tokens": 100, "completion_tokens": 200, "prompt_cache_hit_tokens": 80},
+            {
+                "prompt_tokens": 900,
+                "completion_tokens": 100,
+                "prompt_tokens_details": {"cached_tokens": 0},
+                "prompt_cache_hit_tokens": 900,
+            },
+            {"prompt_tokens": 500, "completion_tokens": 20},
+            {
+                "prompt_tokens": 0,
+                "completion_tokens": 10,
+                "prompt_tokens_details": {"cached_tokens": 0},
+            },
+            {
+                "prompt_tokens": 10,
+                "completion_tokens": 5,
+                "prompt_tokens_details": {"cached_tokens": 6},
+            },
+        ]
+    )
+    _transport(monkeypatch, lambda _: _stream(usage=next(receipts)))
+    store = logged_in.app.state.quota
+    router = ModelRouter(ProviderRegistry(lambda _: "fixture"), store)
+    cfg = EffectiveConfig(
+        revision=1,
+        providers={
+            "fake": ProviderConfig(
+                "fake", kind="openai_compatible", base_url="https://test.invalid/v1"
+            )
+        },
+        profiles={
+            p: ProfileBinding(p, "fake", "a")
+            for p in ("dialogue.fast", "life.plan", "memory.extract")
+        },
+    )
+    for profile in ("dialogue.fast", "dialogue.fast", "life.plan", "life.plan", "memory.extract"):
+        async for _ in router.stream(
+            cfg, profile=profile, messages=[ChatMessageIn("user", "hello")]
+        ):
+            pass
+    body = (await logged_in.client.get("/v1/settings/usage")).json()
+    assert body["usage"]["fake"] == {
+        "day": store.today().isoformat(),
+        "calls": 5,
+        "used_tokens": 1845,
+        "estimated": False,
+        "cache_input_tokens": 1010,
+        "cached_tokens": 86,
+        "cache_hit_ratio": 0.0851,
+    }
+    assert body["profile_usage"] == [
+        {
+            "profile": "dialogue.fast",
+            "calls": 2,
+            "tokens": 1300,
+            "estimated": False,
+            "cache_input_tokens": 1000,
+            "cached_tokens": 80,
+            "cache_hit_ratio": 0.08,
+        },
+        {"profile": "life.plan", "calls": 2, "tokens": 530, "estimated": False, **NO_CACHE},
+        {
+            "profile": "memory.extract",
+            "calls": 1,
+            "tokens": 15,
+            "estimated": False,
+            "cache_input_tokens": 10,
+            "cached_tokens": 6,
+            "cache_hit_ratio": 0.6,
+        },
+    ]
 
 
 @pytest.mark.asyncio
@@ -242,17 +418,25 @@ async def test_inherited_fallback_tools_and_usage_tail_keep_actual_profile(
     assert await store.used("primary") == 36
     assert await store.used("backup") == 23
     assert await store.profile_usage_today() == [
-        {"profile": "life.action", "calls": 1, "tokens": 23, "estimated": False},
-        {"profile": "life.plan", "calls": 1, "tokens": 12, "estimated": False},
-        {"profile": "memory.extract", "calls": 1, "tokens": 12, "estimated": False},
-        {"profile": "reflection", "calls": 1, "tokens": 12, "estimated": False},
+        {"profile": "life.action", "calls": 1, "tokens": 23, "estimated": False, **NO_CACHE},
+        {"profile": "life.plan", "calls": 1, "tokens": 12, "estimated": False, **NO_CACHE},
+        {"profile": "memory.extract", "calls": 1, "tokens": 12, "estimated": False, **NO_CACHE},
+        {"profile": "reflection", "calls": 1, "tokens": 12, "estimated": False, **NO_CACHE},
     ]
     async with postgres_session_factory() as session:
         assert await session.scalar(
             select(ProviderTokenUsage.profile_usage).where(
                 ProviderTokenUsage.provider_id == "backup"
             )
-        ) == {"life.action": {"calls": 1, "tokens": 23, "estimated": False}}
+        ) == {
+            "life.action": {
+                "calls": 1,
+                "tokens": 23,
+                "estimated": False,
+                "cache_input_tokens": 0,
+                "cached_tokens": 0,
+            }
+        }
 
 
 @pytest.mark.asyncio
@@ -293,7 +477,7 @@ async def test_rejected_usage_does_not_replay_and_tool_only_is_estimated(
     tokens = await store.used("primary")
     assert tokens > 0
     assert await store.profile_usage_today() == [
-        {"profile": "life.action", "calls": 1, "tokens": tokens, "estimated": True},
+        {"profile": "life.action", "calls": 1, "tokens": tokens, "estimated": True, **NO_CACHE},
     ]
 
 

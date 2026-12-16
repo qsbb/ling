@@ -194,6 +194,35 @@ async def test_anthropic_parses_content_block_delta() -> None:
     assert chunks[-1].done is True
     assert provider.last_usage is not None
     assert provider.last_usage.total_tokens == 13
+    assert provider.last_usage.cached_tokens is None
+
+
+@pytest.mark.asyncio
+async def test_anthropic_keeps_read_and_written_input_across_stream_frames(monkeypatch):
+    frames = [
+        {
+            "type": "message_start",
+            "message": {
+                "usage": {
+                    "input_tokens": 5,
+                    "cache_read_input_tokens": 80,
+                    "cache_creation_input_tokens": 15,
+                }
+            },
+        },
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 4}},
+        {"type": "message_stop"},
+    ]
+    text = "".join(f"data: {json.dumps(frame)}\n\n" for frame in frames)
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, text=text))
+    client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=transport, **kw))
+    provider = AnthropicProvider(provider_id="ant", base_url="https://test.invalid/v1", api_key="test")
+    async for _ in provider.stream(_request()):
+        pass
+    usage = provider.last_usage
+    assert usage is not None
+    assert (usage.prompt_tokens, usage.cached_tokens, usage.total_tokens) == (100, 80, 104)
 
 
 @pytest.mark.asyncio
@@ -229,7 +258,8 @@ async def test_anthropic_requires_max_tokens() -> None:
 
 
 @pytest.mark.asyncio
-async def test_chat_responses_parses_output_text_delta() -> None:
+@pytest.mark.parametrize(("details", "expected"), [({}, None), ({"cached_tokens": 0}, 0), ({"cached_tokens": 7}, 7)])
+async def test_chat_responses_parses_output_text_delta(details, expected) -> None:
     """文本在 ``response.output_text.delta``，输入结构是 item 数组。"""
 
     async def handler(request: httpx.Request) -> httpx.Response:
@@ -237,10 +267,11 @@ async def test_chat_responses_parses_output_text_delta() -> None:
         body = json.loads(request.content)
         assert body["instructions"] == "你是 ling"
         assert body["input"][0]["content"][0]["type"] == "input_text"
+        usage = {"input_tokens": 9, "output_tokens": 2, "input_tokens_details": details}
         lines = [
             'data: {"type":"response.output_text.delta","delta":"你"}',
             'data: {"type":"response.output_text.delta","delta":"好"}',
-            'data: {"type":"response.completed","response":{"usage":{"input_tokens":9,"output_tokens":2}}}',
+            "data: " + json.dumps({"type": "response.completed", "response": {"usage": usage}}),
         ]
         return httpx.Response(
             200,
@@ -277,6 +308,7 @@ async def test_chat_responses_parses_output_text_delta() -> None:
     assert chunks[-1].done is True
     assert provider.last_usage is not None
     assert provider.last_usage.total_tokens == 11
+    assert provider.last_usage.cached_tokens == expected
 
 
 @pytest.mark.asyncio
@@ -331,7 +363,14 @@ class _MemoryQuota:
         return self._used.get(provider_id, 0)
 
     async def record(
-        self, provider_id: str, tokens: int, *, estimated: bool = False, profile: str | None = None
+        self,
+        provider_id: str,
+        tokens: int,
+        *,
+        estimated: bool = False,
+        profile: str | None = None,
+        prompt_tokens: int = 0,
+        cached_tokens: int | None = None,
     ) -> int:
         self.recorded.append((provider_id, tokens, estimated, profile))
         self._used[provider_id] = self._used.get(provider_id, 0) + tokens

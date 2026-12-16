@@ -628,6 +628,9 @@
       },
       "profile_usage": [
         {
+          "cache_hit_ratio": "number",
+          "cache_input_tokens": "integer",
+          "cached_tokens": "integer",
           "calls": "integer",
           "estimated": "boolean",
           "profile": "string",
@@ -637,6 +640,10 @@
       "usage": {
         "$map": [
           {
+            "cache_hit_ratio": "number",
+            "cache_input_tokens": "integer",
+            "cached_tokens": "integer",
+            "calls": "integer",
             "day": "string",
             "estimated": "boolean",
             "used_tokens": "integer"

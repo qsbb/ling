@@ -45,6 +45,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ling.infra.models import ProviderTokenUsage, utcnow
 from ling.infra.security import new_id
+from ling.ops.turn_telemetry import compute_cache_hit_ratio
 
 logger = logging.getLogger("ling.models.quota")
 
@@ -70,20 +71,37 @@ class _Counts(TypedDict):
     calls: int
     tokens: int
     estimated: bool
+    cache_input_tokens: int
+    cached_tokens: int
 
 
 def _add(
     rows: dict[str, _Counts],
-    profile: str,
+    key: str,
     *,
     calls: int,
     tokens: int,
     estimated: bool,
+    cache_input_tokens: int = 0,
+    cached_tokens: int = 0,
 ) -> None:
-    item = rows.setdefault(profile, {"calls": 0, "tokens": 0, "estimated": False})
+    item = rows.setdefault(
+        key,
+        {"calls": 0, "tokens": 0, "estimated": False, "cache_input_tokens": 0, "cached_tokens": 0},
+    )
     item["calls"] += calls
     item["tokens"] += tokens
     item["estimated"] |= estimated
+    item["cache_input_tokens"] += cache_input_tokens
+    item["cached_tokens"] += cached_tokens
+
+
+def _cache_ratio(item: _Counts) -> float | None:
+    if not item["cache_input_tokens"]:
+        return None
+    return compute_cache_hit_ratio(
+        prompt_tokens=item["cache_input_tokens"], cached_tokens=item["cached_tokens"]
+    )
 
 
 @dataclass
@@ -123,6 +141,11 @@ def _increment(provider_id: str, day: date, delta: _Pending):
                         func.coalesce(old["calls"].as_integer(), 0) + item["calls"],
                         "tokens",
                         func.coalesce(old["tokens"].as_integer(), 0) + item["tokens"],
+                        "cache_input_tokens",
+                        func.coalesce(old["cache_input_tokens"].as_integer(), 0)
+                        + item["cache_input_tokens"],
+                        "cached_tokens",
+                        func.coalesce(old["cached_tokens"].as_integer(), 0) + item["cached_tokens"],
                         "estimated",
                         func.coalesce(old["estimated"].as_boolean(), False) | item["estimated"],
                     ),
@@ -195,6 +218,8 @@ class TokenQuotaStore:
         *,
         estimated: bool = False,
         profile: str | None = None,
+        prompt_tokens: int = 0,
+        cached_tokens: int | None = None,
     ) -> int:
         """累加一次调用的 token，返回当天累计值。
 
@@ -208,7 +233,18 @@ class TokenQuotaStore:
             delta.tokens += tokens
             delta.estimated |= estimated
             if profile:
-                _add(delta.profiles, profile, calls=1, tokens=tokens, estimated=estimated)
+                # 只累计回执能同时确认的分子与分母。未上报、估算和历史用量仍计次。
+                if estimated or cached_tokens is None or not 0 <= cached_tokens <= prompt_tokens:
+                    prompt_tokens = cached_tokens = 0
+                _add(
+                    delta.profiles,
+                    profile,
+                    calls=1,
+                    tokens=tokens,
+                    estimated=estimated,
+                    cache_input_tokens=prompt_tokens,
+                    cached_tokens=cached_tokens,
+                )
             return await self._total_locked(provider_id, day)
 
     def _ensure_flusher(self) -> None:
@@ -309,7 +345,7 @@ class TokenQuotaStore:
         """一次查询得到同一时刻的两种统计。下线供应商的用量仍计入职责。"""
         day = self.today()
         totals: dict[str, _Counts] = {}
-        providers: dict[str, dict[str, object]] = {}
+        by_provider: dict[str, _Counts] = {}
         # 只等已有待写增量的供应商。若提交发生在读库与合并内存之间，同一笔会重复。
         pending = sorted(pid for pid, d in self._pending if d == day)
         async with contextlib.AsyncExitStack() as stack:
@@ -336,11 +372,18 @@ class TokenQuotaStore:
 
             def merge(pid: str, tokens: int, estimated: bool, profiles: dict) -> None:
                 if not provider_ids or pid in provider_ids:
-                    entry = providers.setdefault(
-                        pid, {"day": day.isoformat(), "used_tokens": 0, "estimated": False}
+                    # 额度包含人工调整，调用与缓存只来自正常结束的职责记录。
+                    _add(
+                        by_provider,
+                        pid,
+                        tokens=tokens,
+                        estimated=estimated,
+                        calls=sum(c["calls"] for c in profiles.values()),
+                        cache_input_tokens=sum(
+                            c.get("cache_input_tokens", 0) for c in profiles.values()
+                        ),
+                        cached_tokens=sum(c.get("cached_tokens", 0) for c in profiles.values()),
                     )
-                    entry["used_tokens"] = int(str(entry["used_tokens"])) + tokens
-                    entry["estimated"] = bool(entry["estimated"]) or estimated
                 for profile, counts in profiles.items():
                     _add(
                         totals,
@@ -348,6 +391,8 @@ class TokenQuotaStore:
                         calls=counts["calls"],
                         tokens=counts["tokens"],
                         estimated=counts["estimated"],
+                        cache_input_tokens=counts.get("cache_input_tokens", 0),
+                        cached_tokens=counts.get("cached_tokens", 0),
                     )
 
             for row in rows or ():
@@ -356,9 +401,24 @@ class TokenQuotaStore:
                 delta = self._pending.get((pid, day))
                 if delta is not None:
                     merge(pid, delta.tokens, delta.estimated, delta.profiles)
+        providers: dict[str, dict[str, object]] = {
+            pid: {
+                "day": day.isoformat(),
+                "used_tokens": item["tokens"],
+                "estimated": item["estimated"],
+                "calls": item["calls"] or None,
+                "cache_input_tokens": item["cache_input_tokens"],
+                "cached_tokens": item["cached_tokens"],
+                "cache_hit_ratio": _cache_ratio(item),
+            }
+            for pid, item in by_provider.items()
+        }
         if rows is None:
             return providers, None
-        return providers, [{"profile": profile, **item} for profile, item in sorted(totals.items())]
+        return providers, [
+            {"profile": profile, **item, "cache_hit_ratio": _cache_ratio(item)}
+            for profile, item in sorted(totals.items())
+        ]
 
 
 def estimate_tokens_for(messages: Sequence[object], reply: str) -> int:
