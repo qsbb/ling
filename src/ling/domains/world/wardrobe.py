@@ -263,7 +263,7 @@ class WardrobeStore:
             self._write_unlocked(deduped, daily_map)
             return list(deduped)
 
-    def remove_item(self, outfit_id: str) -> bool:
+    def remove_item(self, outfit_id: str, *, today: tuple[str, str] | None = None) -> bool:
         target = (outfit_id or "").strip()
         if not target:
             return False
@@ -272,6 +272,10 @@ class WardrobeStore:
             kept = [item for item in items if item.outfit_id != target]
             if len(kept) == len(items):
                 return False
+            if today:
+                key = _daily_key(*today)
+                if key in daily_map and daily_map[key].outfit_id == target:
+                    del daily_map[key]
             self._write_unlocked(kept, daily_map)
             return True
 

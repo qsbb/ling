@@ -145,14 +145,19 @@ async def execute_creative_image(
     endpoints: Sequence[ImageProviderEndpoint],
     *,
     outfit_tags: str = "",
+    character_prompt: str = "",
+    reference_png: bytes | None = None,
     negative_prompt: str = "",
     size: str = DEFAULT_IMAGE_SIZE,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> ImageGenerationResult:
     """调用 OpenAI 兼容生图接口并执行计费安全的主备切换。"""
     timestamp = datetime.now(UTC).isoformat()
+    prompt = draft_prompt
+    if prompt.strip() and character_prompt.strip():
+        prompt += ", character: " + character_prompt.strip()
     final_prompt, clean_outfit, clean_neg = _merge_visual_prompt(
-        draft_prompt,
+        prompt,
         outfit_tags=outfit_tags,
         negative_prompt=negative_prompt,
     )
@@ -234,7 +239,16 @@ async def execute_creative_image(
                 transport=transport,
                 timeout=httpx.Timeout(endpoint.timeout_seconds),
             ) as client:
-                response = await client.post(url, headers=headers, json=request_body)
+                if reference_png is not None:
+                    # Never silently drop a reference or retry a rejected edit as a new generation.
+                    headers.pop("Content-Type")
+                    response = await client.post(
+                        f"{endpoint.base_url}/images/edits", headers=headers,
+                        data={k: str(v) for k, v in request_body.items()},
+                        files={"image": ("reference.png", reference_png, "image/png")},
+                    )
+                else:
+                    response = await client.post(url, headers=headers, json=request_body)
         except httpx.TimeoutException:
             # 超时意味着上游可能已接收请求并产生计费，绝不重试或切换。
             if is_billing_safe_failover(status_code=None, is_timeout=True) and has_next:

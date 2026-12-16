@@ -21,7 +21,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ling.api.deps import ConfigDep, CurrentAuth, SettingsDep
 from ling.api.errors import LingError, not_found
-from ling.api.guards import OwnerAuth, OwnerWrite, OwnerWriteAction
+from ling.api.guards import OwnerWrite
+from ling.api.routes import persona_appearance
 from ling.capabilities.creative_actions import (
     CREATIVE_DRAFTS_FILENAME,
     OPTIONAL_CREATIVE_ACTIONS,
@@ -40,19 +41,12 @@ from ling.domains.world.reality import (
     RealityStore,
     render_reality_prompt_block,
 )
-from ling.domains.world.wardrobe import (
-    OutfitFormality,
-    OutfitItem,
-    WardrobeStore,
-    WeatherSuitability,
-    select_or_get_daily_outfit,
-)
 from ling.infra.db import session_scope
-from ling.infra.models import utcnow
 from ling.kernel import activity_creative
 from ling.ports.model import ProviderKind
 
 router = APIRouter(tags=["world_extras"])
+router.include_router(persona_appearance.router)
 
 
 class RealityUpdateRequest(BaseModel):
@@ -103,41 +97,7 @@ class CreativeImageRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     targets: list[CreativeImageTarget] = Field(min_length=1, max_length=2)
-
-
-class WardrobeItemRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    name: str = Field(min_length=1, max_length=80)
-    description_zh: str = Field(min_length=1, max_length=500)
-    prompt_tags_en: str = Field(min_length=1, max_length=500)
-    weather_suitability: list[WeatherSuitability] = Field(default=["any"], max_length=6)
-    formality: OutfitFormality = "casual"
-
-
-@router.get("/world/wardrobe")
-async def list_wardrobe(_auth: OwnerAuth, settings: SettingsDep) -> dict[str, Any]:
-    return {"items": [item.to_dict() for item in WardrobeStore(settings.data_dir).list_items()]}
-
-
-@router.put("/world/wardrobe/{outfit_id}")
-async def save_wardrobe_item(
-    outfit_id: str, body: WardrobeItemRequest, _auth: OwnerWrite, settings: SettingsDep,
-) -> dict[str, Any]:
-    try:
-        if len(outfit_id) > 64:
-            raise ValueError("衣橱条目标识不能超过 64 个字符")
-        item = WardrobeStore(settings.data_dir).upsert_item(OutfitItem(outfit_id=outfit_id, **body.model_dump()))
-    except ValueError as exc:
-        raise LingError(ErrorCode.invalid_request, str(exc), status_code=422) from None
-    return {"item": item.to_dict()}
-
-
-@router.delete("/world/wardrobe/{outfit_id}")
-async def delete_wardrobe_item(outfit_id: str, _auth: OwnerWriteAction, settings: SettingsDep) -> dict[str, bool]:
-    if not WardrobeStore(settings.data_dir).remove_item(outfit_id):
-        raise not_found("衣橱条目不存在")
-    return {"deleted": True}
+    appearance: persona_appearance.ImageSelection | None = None
 
 
 def _generated_image_ref(value: str | None) -> str | None:
@@ -339,12 +299,18 @@ def _with_receipt(source: CreativeDraft, receipt: CreativeDraft | None) -> Creat
 @router.get("/world/creative")
 async def list_world_creative_route(
     settings: SettingsDep,
+    auth: CurrentAuth,
     private: list[tuple[CreativeDraft, activity_creative.Slot]] = Depends(_private_drafts),
 ) -> dict[str, Any]:
     drafts = _creative_store(settings).list_drafts()
     # A cached image result alone is never authority to disclose a private draft.
     receipts = {d.draft_id: d for d in drafts if d.draft_id.startswith(activity_creative.PREFIX)}
-    items = [d.to_dict() for d in drafts if d.draft_id not in receipts]
+    items = [
+        d.to_dict() for d in drafts if d.draft_id not in receipts
+        and (auth.user.role == "owner" or not (
+            "appearance" in d.recipe_metadata or d.recipe_metadata.get("outfit_tags")
+        ))
+    ]
     for source, slot in private:
         draft = _with_receipt(source, receipts.get(source.draft_id))
         items.append({**draft.to_dict(), "origin": {
@@ -392,6 +358,12 @@ async def generate_world_creative_route(
     effective = await config.effective()
     if not draft.image_prompt or effective.test_mode:
         raise LingError(ErrorCode.invalid_request, "需要生图提示词并关闭测试模式", status_code=422)
+    selection = body.appearance
+    if (
+        selection and (selection.use_prompt or selection.use_reference or selection.use_outfit)
+        and selection.config_revision != effective.revision
+    ):
+        raise LingError(ErrorCode.conflict, "模型配置已变化，请重新选择生图模型。", status_code=409)
     endpoints: list[ImageProviderEndpoint] = []
     for target in body.targets:
         provider = effective.providers.get(target.provider_id)
@@ -408,18 +380,10 @@ async def generate_world_creative_route(
             target.model_id, min(provider.timeout_seconds, 120) if provider.timeout_seconds > 0 else 120,
         ))
 
-    from zoneinfo import ZoneInfo
-
-    from ling.settings.user_preferences import load_user_timezone
-
     async with session_scope() as session:
-        zone, _ = await load_user_timezone(
-            session, subject_id=auth.user.subject_id, env=settings.user_timezone,
+        tags, character, reference = await persona_appearance.image_inputs(
+            session, settings, auth.user.subject_id, body.appearance,
         )
-    outfit = select_or_get_daily_outfit(
-        WardrobeStore(settings.data_dir), actor_id=settings.actor_id,
-        date_str=utcnow().astimezone(ZoneInfo(zone)).date().isoformat(),
-    )
     source = await _read_draft(store, settings, draft_id) if draft_id.startswith(activity_creative.PREFIX) else None
     draft, claimed = store.claim_generation(draft_id, source=source)
     if draft is None:
@@ -432,7 +396,7 @@ async def generate_world_creative_route(
     error: str | None
     try:
         result = await execute_creative_image(
-            draft.image_prompt, endpoints, outfit_tags=outfit.prompt_tags_en if outfit else "",
+            draft.image_prompt, endpoints, outfit_tags=tags, character_prompt=character, reference_png=reference,
             transport=getattr(request.app.state, "creative_image_transport", None),
         )
         image_url = _generated_image_ref(result.image_url_or_b64) if result.ok else None
@@ -444,7 +408,12 @@ async def generate_world_creative_route(
         error, recipe = "unknown_result", {}
     else:
         error = None if image_url else (result.error_code or "invalid_image_payload")
-        recipe = result.recipe_metadata
+        recipe = dict(result.recipe_metadata)
+        if character or reference or tags:
+            # Persist usage, never the private character prompt or reference.
+            recipe.pop("prompt", None)
+            recipe.pop("outfit_tags", None)
+            recipe["appearance"] = {"character": bool(character), "reference": bool(reference), "outfit": bool(tags)}
     status = "ready" if image_url else (
         "rejected" if error in {"connect_error", "http_400", "http_401", "http_403", "http_429"}
         else "uncertain"

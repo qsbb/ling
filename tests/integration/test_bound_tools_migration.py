@@ -26,8 +26,9 @@ async def test_legacy_unknown_not_granted_or_replayed_across_upgrade_downgrade()
             def migrate(connection):
                 scripts = _scripts()
                 head = scripts.get_current_head()
-                assert head == "0144_merge_group_read"
-                assert set(scripts.get_revision(head).down_revision) == {
+                assert head == "0145_persona_appearance"
+                assert scripts.get_revision(head).down_revision == "0144_merge_group_read"
+                assert set(scripts.get_revision("0144_merge_group_read").down_revision) == {
                     "0142_actor_read_sequence", "0143_group_delivery",
                 }
                 assert scripts.get_revision("0142_actor_read_sequence").down_revision == "0141_solitude"
@@ -207,6 +208,11 @@ async def test_legacy_unknown_not_granted_or_replayed_across_upgrade_downgrade()
                     delivery = scripts.get_revision("0143_group_delivery").module
                     intentions.upgrade()
                     delivery.upgrade()
+                    appearance = scripts.get_revision(head).module
+                    appearance.upgrade()
+                    assert query("SELECT count(*) FROM persona_appearance") == 0
+                    appearance.downgrade()
+                    assert query("SELECT to_regclass('persona_appearance')") is None
                     assert query("SELECT count(*) FROM group_intentions") == 0
                     delivery.downgrade()
                     intentions.downgrade()

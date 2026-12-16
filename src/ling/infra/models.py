@@ -205,6 +205,17 @@ class Persona(Base, TimestampMixin):
     )
 
 
+class PersonaAppearanceRow(Base):
+    """Private image-generation inputs. Never part of a dialogue persona projection."""
+
+    __tablename__ = "persona_appearance"
+
+    persona_id: Mapped[str] = mapped_column(ForeignKey("personas.id", ondelete="CASCADE"), primary_key=True)
+    character_prompt: Mapped[str] = mapped_column(Text, default="")
+    reference_png: Mapped[bytes | None] = mapped_column(sa.LargeBinary, nullable=True)
+    revision: Mapped[int] = mapped_column(Integer, default=1)
+
+
 class PersonaProfileDraft(Base, TimestampMixin):
     """Owner-scoped editing state and source provenance for a persona profile."""
 
