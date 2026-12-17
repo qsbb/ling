@@ -78,3 +78,41 @@ async def test_one_horizon_for_confirmed_and_original_backed_experiences(
                     "library": key in visible, "recall": text in recalled, "sharing": key in shareable,
                     "in_flight": current, "history": reply in replies,
                 } == dict.fromkeys(("library", "recall", "sharing", "in_flight", "history"), expected), name
+
+
+@pytest.mark.parametrize("days", [30, 1])
+async def test_history_resumes_across_a_changed_retention_boundary(logged_in: TestEnv, days: int) -> None:
+    """An expired first page must not swallow the next eligible message."""
+    from ling.domains.memory.gist_store import schedule
+    from ling.infra.gist_privacy import available_batch
+    from ling.infra.models import Window, utcnow
+    from ling.settings.service import published_memory_policy
+    from tests.integration.test_memory_gists import submit
+    from tests.integration.test_memory_policy import _new_session
+
+    window = await _new_session(logged_in)
+    await submit(logged_in, window, "昨天去了湖边看白鹭。")
+    await submit(logged_in, window, "回程在车上听到了熟悉的曲子。")
+    await _publish(logged_in, {"memory": {"gist_mode": "active", "max_retention_days": 30}})
+    async with session_scope() as db:
+        early, later = list(await db.scalars(select(Message).where(
+            Message.window_id == window, Message.role == "user",
+        ).order_by(Message.sequence)))
+        early.created_at = utcnow() - timedelta(hours=25)
+        later.created_at = utcnow() - timedelta(hours=23)
+        batch = await schedule(
+            db, subject_id=logged_in.subject_id, window=await db.get_one(Window, window),
+            policy=await published_memory_policy(db), source=early, reply=None, historical=True,
+        )
+        assert batch and batch.message_ids == [early.id]
+        a, b, original = early.id, later.id, batch.id
+    await _publish(logged_in, {"memory": {"max_retention_days": days}})
+    result = await logged_in.client.post(BASE + "/refresh", json={"action": "history"})
+    assert result.status_code == 200 and result.json()["queued"] == 1
+    async with session_scope() as db:
+        batches = list(await db.scalars(select(MemoryGistBatch).where(
+            MemoryGistBatch.window_id == window, available_batch(ready=False, retention_days=days),
+        )))
+        assert len(batches) == 1
+        assert batches[0].message_ids == ([a, b] if days == 30 else [b])
+        assert (batches[0].id == original) == (days == 30)

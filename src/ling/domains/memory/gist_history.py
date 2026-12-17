@@ -9,7 +9,7 @@ from sqlalchemy.dialects.postgresql import array
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.memory.gist_decisions import blocked_for_rebuild
-from ling.domains.memory.gist_store import MAX_SOURCE_LENGTH, TOPIC, schedule
+from ling.domains.memory.gist_store import MAX_SOURCE_LENGTH, TOPIC, schedule_history_page
 from ling.domains.memory.purge import current_generation, has_open_purge
 from ling.infra.gist_privacy import PRIVATE
 from ling.infra.memory_privacy import active_message
@@ -152,14 +152,15 @@ async def advance(db: AsyncSession, payload: dict, policy: MemoryPolicy) -> None
     if row.cursor_at is not None:
         query = query.where(tuple_(Message.created_at, Message.id) > (row.cursor_at, row.cursor_id))
     page = (await db.execute(query.order_by(Message.created_at, Message.id).limit(PAGE + 1))).all()
-    for original, window in page[:PAGE]:
-        if await schedule(
-            db, window=window, subject_id=subject, source=original, reply=None, policy=policy, historical=True,
-        ):
-            row.queued += 1
-        else:
-            row.skipped += 1
-        row.cursor_at, row.cursor_id = original.created_at, original.id
+    current = page[:PAGE]
+    if current:
+        added = await schedule_history_page(
+            db, rows=((msg, window) for msg, window in current), subject_id=subject, policy=policy,
+        )
+        row.queued += added
+        row.skipped += len(current) - added
+        last = current[-1][0]
+        row.cursor_at, row.cursor_id = last.created_at, last.id
     row.step += 1
     if len(page) <= PAGE:
         row.state = "complete"

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Collection
+from collections.abc import Collection, Iterable
 from datetime import timedelta
 
 from sqlalchemy import ColumnElement, case, delete, select, update
@@ -88,6 +88,38 @@ async def schedule(
     group_sources: frozenset[str] | None = None,
 ) -> Batch | None:
     """Caller holds the subject lock. Replays and removed events keep their coverage."""
+    batch = await _append(
+        session, window=window, subject_id=subject_id, source=source, reply=reply,
+        policy=policy, historical=historical, group_sources=group_sources,
+    )
+    if batch is not None:
+        await enqueue(session, batch)
+    return batch
+
+
+async def schedule_history_page(
+    session: AsyncSession, *, rows: Iterable[tuple[Message, Window]], subject_id: str, policy: MemoryPolicy,
+) -> int:
+    """The locked page commits atomically. Only its last revision per batch can run."""
+    changed: dict[str, Batch] = {}
+    count = 0
+    for source, window in rows:
+        batch = await _append(
+            session, window=window, subject_id=subject_id, source=source, reply=None,
+            policy=policy, historical=True, group_sources=None,
+        )
+        if batch is not None:
+            changed[batch.id] = batch
+            count += 1
+    for batch in changed.values():
+        await enqueue(session, batch)
+    return count
+
+
+async def _append(
+    session: AsyncSession, *, window: Window, subject_id: str, source: Message,
+    reply: Message | None, policy: MemoryPolicy, historical: bool, group_sources: frozenset[str] | None,
+) -> Batch | None:
     group = window.visibility == "group_scope"
     if group:
         if (
@@ -134,7 +166,9 @@ async def schedule(
         rows.append(reply)
     kind = "history" if historical else "live"
     batch = await session.scalar(
-        select(Batch).where(*scope, Batch.kind == kind, available_batch(ready=False, group_sources=group_sources))
+        select(Batch).where(*scope, Batch.kind == kind, available_batch(
+            ready=False, group_sources=group_sources, retention_days=policy.max_retention_days,
+        ))
         .order_by(Batch.last_sequence.desc(), Batch.id.desc()).limit(1).with_for_update()
     )
     if (
@@ -159,7 +193,6 @@ async def schedule(
     batch.last_at = max(batch.last_at, source.created_at)
     batch.last_sequence = max(batch.last_sequence, source.sequence)
     batch.valid_until = min(batch.valid_until, expires)
-    await enqueue(session, batch)
     return batch
 
 

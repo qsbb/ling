@@ -10,7 +10,7 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.memory.gist_history import eligible
-from ling.domains.memory.gist_store import TOPIC, enqueue, schedule
+from ling.domains.memory.gist_store import TOPIC, enqueue, schedule_history_page
 from ling.domains.memory.purge import has_open_purge
 from ling.infra.gist_privacy import available_batch, not_folded
 from ling.infra.models import MemoryGist as Gist
@@ -155,13 +155,9 @@ async def prepare_history(db: AsyncSession, subject: str, policy: MemoryPolicy) 
     rows = (await db.execute(
         (await eligible(db, subject, policy, utcnow())).order_by(Message.created_at.desc(), Message.id).limit(32)
     )).all()
-    count = 0
-    for message, window in reversed(rows):
-        if await schedule(
-            db, window=window, subject_id=subject, source=message, reply=None, policy=policy, historical=True,
-        ):
-            count += 1
-    return count
+    return await schedule_history_page(
+        db, rows=((msg, window) for msg, window in reversed(rows)), subject_id=subject, policy=policy,
+    )
 
 
 async def retry_pending(db: AsyncSession, subject: str, policy: MemoryPolicy) -> int:
