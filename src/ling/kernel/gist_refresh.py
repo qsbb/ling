@@ -31,6 +31,13 @@ async def run(
     *, connector_for_window: Callable[[Window], Awaitable[object]] | None = None,
 ) -> None:
     lease = reflection.active_lease.get()
+    if "sweep" in payload:
+        from ling.domains.memory.gist_history import advance
+
+        async with session_scope() as db:
+            if await claim_still_valid(db) and (not lease or await lease.valid(db, topic=TOPIC)):
+                await advance(db, payload, (await config(db).effective()).memory)
+        return
     candidate = select(Batch).where(
         Batch.id == payload["batch_id"], Batch.version == payload["version"],
         Batch.processed < Batch.version, Batch.sealed.is_(False),

@@ -69,6 +69,35 @@ async def refresh(body: Consolidate, auth: SameOriginWrite, session: DbSession) 
     return {"queued": await operation(session, auth.user.subject_id, policy)}
 
 
+class Scan(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["start", "pause", "resume", "cancel"]
+    run: str | None = None
+
+
+@router.get("/history")
+async def preview_history(auth: CurrentAuth, session: DbSession, response: Response) -> dict:
+    from ling.domains.memory.gist_history import preview
+
+    _private(response)
+    policy = await published_memory_policy(session)
+    if policy.gist_mode == "off":
+        raise _missing()
+    return await preview(session, auth.user.subject_id, policy)
+
+
+@router.post("/history")
+async def history(body: Scan, auth: SameOriginWrite, session: DbSession) -> dict:
+    from ling.domains.memory.gist_history import control
+
+    if body.action in {"start", "resume"} and (await published_memory_policy(session)).gist_mode == "off":
+        raise _missing()
+    result = await control(session, auth.user.subject_id, body.action, body.run)
+    if result is None:
+        raise _missing()
+    return result
+
+
 @router.get("/{key}")
 async def detail(
     key: str, auth: CurrentAuth, session: DbSession, response: Response, revision: int = Query(ge=1),
@@ -97,6 +126,29 @@ async def original(
     if not message:
         raise _missing()
     return {"role": message.role, "text": message.text, "at": message.created_at.isoformat()}
+
+
+class Retain(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+    revision: int = Field(ge=1)
+    title: str = Field(min_length=1, max_length=120)
+    gist: str = Field(min_length=1, max_length=240)
+    ticket: str | None = Field(None, pattern=r"^[0-9a-f]{64}$")
+
+
+@router.post("/{key}/retain")
+async def only_gist(
+    key: str, body: Retain, auth: SameOriginWrite, session: DbSession, response: Response,
+) -> dict:
+    from ling.domains.memory.gist_retain import retain
+
+    _private(response)
+    item, batch = await _current(session, auth.user.subject_id, key, body.revision, lock=True)
+    policy = await published_memory_policy(session)
+    result = await retain(session, item, batch, body.title, body.gist, body.ticket, policy.max_retention_days)
+    if result is None:
+        raise _invalid()
+    return result
 
 
 class Piece(BaseModel):
@@ -139,7 +191,11 @@ async def change(key: str, body: Change, auth: SameOriginWrite, session: DbSessi
         if not episode or not await forget_source(session, subject_id=subject, memory_id=episode):
             raise _missing()
         return {"forgotten": True}
-    if body.action in {"correct", "split"}:
+    if batch.kind == "confirmed" and body.action == "correct":
+        if not body.title or not body.gist:
+            raise _invalid()
+        item.title, item.gist = body.title, body.gist
+    elif body.action in {"correct", "split"}:
         pieces = body.pieces
         if body.action == "correct" and body.title and body.gist:
             pieces = [Piece(title=body.title, gist=body.gist, sources=list(range(len(refs))))]

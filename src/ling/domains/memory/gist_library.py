@@ -27,7 +27,7 @@ def visible(subject: str, policy: MemoryPolicy, *, ready: bool = True) -> tuple:
 
 def brief(item: Gist, batch: Batch) -> dict:
     return {
-        "id": item.id, "title": item.title, "revision": batch.version,
+        "id": item.id, "title": item.title, "revision": batch.version, "kind": batch.kind,
         "visibility": batch.visibility, "mentioned_at": item.mentioned_at.isoformat(),
         "muted": item.muted, "edited": item.edited, "source_count": len(references(item)),
     }
@@ -129,7 +129,7 @@ async def prepare_history(db: AsyncSession, subject: str, policy: MemoryPolicy) 
     count = 0
     for message, window in reversed(rows):
         if not await has_forward_preview(db, window, message) and await schedule(
-            db, window=window, subject_id=subject, source=message, reply=None, policy=policy,
+            db, window=window, subject_id=subject, source=message, reply=None, policy=policy, historical=True,
         ):
             count += 1
     return count

@@ -139,7 +139,7 @@ async def apply_proposal(
     if "recent" in proposal.model_fields_set:
         batch.recent = None
         batch.recent_until = None
-    if proposal.recent:
+    if proposal.recent and batch.kind == "live" and batch.visibility in PRIVATE:
         batch.recent = {
             "topic": proposal.recent.topic.text,
             "questions": [q.text for q in proposal.recent.open_questions],

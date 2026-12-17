@@ -130,6 +130,7 @@ from ling.infra.models import (
     MemoryEntityRow,
     MemoryEpisode,
     MemoryGistBatch,
+    MemoryGistSweep,
     MemoryPurgeTombstone,
     MemoryRetrievalLog,
     MemoryRow,
@@ -434,6 +435,7 @@ async def purge_subject(
 
         # 2) 情节：`memory_episodes.summary` 是记忆的叙事化摘要，含用户原话
         #    的转述（"他说小时候住在外婆家"），属于派生数据。
+        await session.execute(delete(MemoryGistSweep).where(MemoryGistSweep.subject_id == subject_id))
         await session.execute(delete(MemoryGistBatch).where(MemoryGistBatch.subject_id == subject_id))
         episodes = await session.execute(
             delete(MemoryEpisode).where(MemoryEpisode.subject_id == subject_id)
