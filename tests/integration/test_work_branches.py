@@ -68,3 +68,101 @@ async def test_removed_dependency_cannot_reappear_in_report_or_assignment(logged
     await decide(e, "write", step="b", text="新排版")
     await get(e, wid, f"/artifacts/{ref}", 404)
     assert (await get(e, wid))["latest"] > ref
+
+
+@pytest.mark.parametrize("replace", [False, True])
+async def test_an_accepted_report_is_owned_by_one_branch_instance(logged_in, replace):
+    from ling.kernel.work import children
+    from tests.integration.test_work import command
+
+    e = logged_in
+    await configure(e, internal=True)
+    wid = (await post(e, dict(objective="旅行册")))["id"]
+    keep = dict(name="text", task="主稿")
+    insert = dict(name="page", task="附页", required=False)
+    await decide(e, "plan", steps=[keep, insert])
+    await decide(e, "write", text="正文", step="text")
+    await decide(e, "delegate", runner="internal", step="page", text="写附页")
+    job = next(a["id"] for a in (await get(e, wid))["attempts"] if a["runner"] == "internal")
+    assert await children.advance(e.settings, Model(dict(action="return", text="最初的附页")))
+    await decide(e, "review", target=job, accept=True, note="内容正确")
+    view = await decide(
+        e, "plan", steps=[keep] if replace else [keep, insert, dict(name="other", task="封面")]
+    )
+    assert "最初的附页" in str(view["委派"])
+    if replace:
+        await decide(e, "plan", steps=[keep, insert])
+    item = await get(e, wid)
+    if item["state"] == "review":
+        await command(e, wid, "resume")
+    next_view = await decide(e, "read", ref=item["latest"])
+    assert ("最初的附页" in str(next_view)) is not replace
+    assert ("最初的附页" in str(item["attempts"])) is not replace
+    assert ("page" in next_view["已核验步骤"]) is not replace
+
+
+async def test_upgrade_can_use_an_independent_result_after_legacy_replan(logged_in):
+    from ling.domains.work.service import update_progress
+    from ling.infra.models import WorkEvent, WorkRow
+
+    e = logged_in
+    wid = (await post(e, dict(objective="只保留文字")))["id"]
+    keep = dict(name="a", task="文字")
+    await decide(e, "plan", steps=[keep, dict(name="b", task="网页")])
+    await decide(e, "write", step="a", text="可用主稿")
+    good = (await get(e, wid))["latest"]
+    await decide(e, "write", step="b", text="旧网页")
+    bad = (await get(e, wid))["latest"]
+    await decide(e, "plan", steps=[keep])
+    # Legacy events did not carry a step marker. The control cursor and previous
+    # activity survive, but the old summary still points into a removed branch.
+    async with session_scope() as db:
+        for seq in (good, bad):
+            ev = await db.get(WorkEvent, (wid, seq))
+            ev.data = {k: v for k, v in ev.data.items() if k != "step"}
+        w = await db.get(WorkRow, wid)
+        update_progress(w, latest=bad, observation={"saved": bad}, note="旧网页")
+    item = await get(e, wid)
+    assert item["latest"] == good and not item["note"]
+    await get(e, wid, f"/artifacts/{bad}", 404)
+    view = await decide(e, "submit", ref=good, note="核对主稿")
+    assert view["已读回的最新稿"]["body"] == "可用主稿"
+    assert "旧网页" not in str(view)
+    assert (await get(e, wid))["state"] == "completed"
+
+
+@pytest.mark.parametrize("accepted", [False, True])
+async def test_removed_input_invalidates_even_a_legacy_assignment(logged_in, accepted):
+    from ling.infra.models import WorkAttempt
+    from ling.kernel.work import children
+
+    e = logged_in
+    await configure(e, internal=True)
+    wid = (await post(e, dict(objective="旅行册")))["id"]
+    nodes = [
+        dict(name="text", task="正文"),
+        dict(name="page", task="附页"),
+        dict(name="audit", task="审读"),
+        dict(name="index", task="索引", requires=["audit"]),
+    ]
+    await decide(e, "plan", steps=nodes)
+    await decide(e, "write", step="text", text="正文")
+    await decide(e, "write", step="page", text="旧材料")
+    ref = (await get(e, wid))["latest"]
+    await decide(e, "delegate", runner="internal", step="audit", text="请检查", ref=ref)
+    job = next(a["id"] for a in (await get(e, wid))["attempts"] if a["runner"] == "internal")
+    async with session_scope() as db:
+        a = await db.get(WorkAttempt, job)
+        a.package = {k: v for k, v in a.package.items() if k != "input_step"}
+    if accepted:
+        assert await children.advance(e.settings, Model(dict(action="return", text="旧材料齐全")))
+        await decide(e, "review", target=job, accept=True, note="核对附页")
+        await decide(e, "write", step="index", text="旧索引")
+    await decide(e, "plan", steps=[nodes[0], *nodes[2:]])
+    robot = Model(dict(action="read"))
+    await children.advance(e.settings, robot)
+    assert not robot.inputs
+    view = await decide(e, "write", step="audit", text="重新审读")
+    assert set(view["已核验步骤"]) == {"text"}
+    assert "旧材料" not in str(view) and "旧索引" not in str(view)
+    assert view["已读回的最新稿"]["body"] == "正文"

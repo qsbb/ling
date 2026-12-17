@@ -10,6 +10,7 @@ from ling.domains.work.service import (
     Conflict,
     digest,
     ensure,
+    progress_view,
     record,
     refresh_sources,
     update_progress,
@@ -17,7 +18,7 @@ from ling.domains.work.service import (
 from ling.infra.models import GoalRow, WorkRow
 
 
-def plan(w, steps):
+def plan(w, steps, assignments):
     nodes = {s.name: s.model_dump() for s in steps}
     ensure(len(nodes) == len(steps), "步骤重名")
     graph = {k: v["requires"] + v["any_of"] + v["optional"] for k, v in nodes.items()}
@@ -26,11 +27,19 @@ def plan(w, steps):
         order = list(TopologicalSorter(graph).static_order())
     except CycleError as exc:
         raise Conflict("步骤不能循环依赖") from exc
+    # A report can use a draft that was not an explicit prerequisite.
+    # Track that dependency even for old assignments without input_step.
+    evidence = w.progress.get("done", {})
+    owners = {v["ref"]: k for k, v in evidence.items()}
+    for a in assignments:
+        name = owners.get(a.id)
+        source = owners.get(a.package.get("ref"))
+        if name in graph and source:
+            graph[name].append(source)
     old = {n["name"]: n for n in w.progress.get("plan", [])}
-    stable = set()
-    for key in order:
-        if nodes[key] == old.get(key) and set(graph[key]) <= stable:
-            stable.add(key)
+    stable = {key for key in order if nodes[key] == old.get(key)}
+    while lost := {key for key in stable if not set(graph[key]) <= stable}:
+        stable -= lost
     done = {k: v for k, v in w.progress.get("done", {}).items() if k in stable}
     # A reintroduced step with the same name must earn fresh evidence.
     dropped = len(done) != len(w.progress.get("done", {}))
@@ -85,6 +94,8 @@ def matches(w, a):
     done = w.progress.get("done", {}).get(name)
     return (
         "plan" in a.package
+        and not a.package.get("superseded")
+        and (not name or a.state != "accepted" or done is not None)
         and a.package["plan"] == signature(w.progress, name)
         and (not done or done["ref"] == a.id)
         and (
@@ -240,12 +251,13 @@ async def life_view(db, actor, *, lock=False):
                 "state": w.state,
                 "上次观察": {
                     k: v
-                    for k, v in (w.progress.get("observation") or {}).items()
+                    for k, v in (p.get("observation") or {}).items()
                     if k in {"saved", "ref", "match"}
                 },
-                "便笺": w.progress.get("note"),
+                "便笺": p.get("note"),
             }
             for w in rows
             if await current(db, w)
+            for p in [await progress_view(db, w)]
         ],
     }

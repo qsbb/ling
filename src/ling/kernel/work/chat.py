@@ -41,18 +41,19 @@ async def witnessed(db, window, turn):
     return await db.scalar(query.order_by(Message.sequence.desc()).limit(1))
 
 
-def brief(w, *, same=True):
+async def brief(db, w, *, same=True):
+    p = await service.progress_view(db, w)
     facts = {
         "id": w.id,
         "version": w.cursor,
         "state": w.state,
-        "latest": w.progress.get("latest"),
+        "latest": p.get("latest"),
         "delivery": w.delivery["state"],
     }
     if same:
         facts.update(
             objective=w.objective,
-            progress=w.progress.get("note"),
+            progress=p.get("note"),
             question=w.progress.get("question"),
         )
     return facts
@@ -76,7 +77,7 @@ async def menu(db, actor, subject, source):
     ):
         q = q.where(WorkRow.window_id == source)
     return [
-        brief(w, same=w.window_id == source)
+        await brief(db, w, same=w.window_id == source)
         for w in await db.scalars(q.order_by(WorkRow.updated_at.desc()).limit(8))
         if await service.current(db, w)
     ]
@@ -193,7 +194,7 @@ def tool(actor, subject, wid, turn, entries):
                             )
                         ):
                             return "请回到原会话处理"
-                        return json.dumps(brief(w, same=False))
+                        return json.dumps(await brief(db, w, same=False))
                     if action != "status":
                         c = Command(
                             action=action,
@@ -203,7 +204,7 @@ def tool(actor, subject, wid, turn, entries):
                             target=w.progress.get("question_id") if action == "answer" else None,
                         )
                         await service.control(db, w, c, ["chat", message.id], message=message)
-                return json.dumps(brief(w), ensure_ascii=False)
+                return json.dumps(await brief(db, w), ensure_ascii=False)
         except (service.Conflict, ValidationError):
             return "未更改，请核实原委托、内容长度或时间"
 

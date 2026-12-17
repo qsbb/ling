@@ -41,8 +41,8 @@ async def access(db, auth, settings, wid, *, lock=False):
     return w
 
 
-def summary(w, *, stale=False):
-    p = {} if stale else w.progress
+async def summary(db, w, *, stale=False):
+    p = {} if stale else await service.progress_view(db, w)
     return dict(
         id=w.id,
         objective="引用资料已变动" if stale else w.objective,
@@ -80,7 +80,7 @@ async def listing(db: DbSession, auth: OwnerAuth, settings: SettingsDep):
         .order_by(WorkRow.updated_at.desc())
     )
     return [
-        summary(w, stale=not await service.knowledge_current(db, w))
+        await summary(db, w, stale=not await service.knowledge_current(db, w))
         for w in await db.scalars(q)
         if await service.origin_current(db, w)
     ]
@@ -101,7 +101,8 @@ async def start(
 ):
     try:
         tz, _ = await resolve_plan_timezone(db)
-        return summary(
+        return await summary(
+            db,
             await service.create(
                 db,
                 settings.actor_id,
@@ -109,7 +110,7 @@ async def start(
                 ["owner", request_key],
                 data,
                 timezone=tz,
-            )
+            ),
         )
     except service.Conflict as exc:
         raise conflict(exc) from exc
@@ -119,10 +120,11 @@ async def start(
 async def detail(wid: str, db: DbSession, auth: OwnerAuth, settings: SettingsDep):
     w = await access(db, auth, settings, wid)
     if not await service.knowledge_current(db, w):
-        return dict(**summary(w, stale=True), requirements="", plan=[], attempts=[])
-    ev = await service.artifact(db, w, w.progress.get("latest"))
+        return dict(**await summary(db, w, stale=True), requirements="", plan=[], attempts=[])
+    item = await summary(db, w)
+    ev = await service.artifact(db, w, item["latest"])
     return dict(
-        **summary(w),
+        **item,
         checks=w.source.get("checks", []),
         check_results=service.text_evidence(w, ev.data["body"]) if ev else [],
         discrepancies=w.progress.get("discrepancies", []),
@@ -206,7 +208,7 @@ async def change(
             if data.action == "allow_delivery"
             else None,
         )
-        return summary(w, stale=not await service.knowledge_current(db, w))
+        return await summary(db, w, stale=not await service.knowledge_current(db, w))
     except service.Conflict as exc:
         raise conflict(exc) from exc
 

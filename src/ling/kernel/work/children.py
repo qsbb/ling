@@ -44,8 +44,15 @@ async def available(db, w):
 
 async def invalidate(db, w):
     for a in await attempts(db, w):
-        if a.runner not in {"self", "delivery"} and not plan.matches(w, a):
+        if (
+            a.runner in {"self", "delivery"}
+            or a.revision != w.revision
+            or a.package.get("superseded")
+        ):
+            continue
+        if not plan.matches(w, a) or not await external.material_current(db, w, a):
             interrupt(a)
+            a.package = {**a.package, "superseded": True}
 
 
 async def context(db, w):

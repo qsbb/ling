@@ -362,6 +362,34 @@ async def artifact(db, w, seq, *, historical=False):
     return ev
 
 
+async def progress_view(db, w):
+    """Recover the visible draft when an older planner deleted its last branch."""
+    p = w.progress
+    last = p.get("latest")
+    if not last or "plan" not in p:
+        return p
+    refs = [v["ref"] for v in p.get("done", {}).values() if isinstance(v["ref"], int)]
+    if last in refs:
+        return p
+    ev = await db.get(WorkEvent, (w.id, last))
+    # A missing record, a corrupt digest or a current-format event is not
+    # evidence of that legacy transition. Leave such conflicts for review.
+    if (
+        not ev
+        or ev.revision != w.revision
+        or ev.kind != "artifact"
+        or "step" in ev.data
+        or digest(ev.data.get("body")) != ev.data.get("digest")
+    ):
+        return p
+    retained = max(refs, default=None)
+    if retained and not await artifact(db, w, retained):
+        return p
+    return dict(
+        p, latest=retained, verified=None, observation=None, note=None, stalled=0, discrepancies=[]
+    )
+
+
 async def attempts(db, w):
     return list(
         await db.scalars(

@@ -17,10 +17,12 @@ from ling.domains.work.contracts import Decision
 from ling.domains.work.service import (
     Conflict,
     artifact,
+    attempts,
     current,
     digest,
     ensure,
     policy,
+    progress_view,
     queue_delivery,
     record,
     serialize,
@@ -180,6 +182,10 @@ async def claim(settings, now):
         if w.state != "ready":
             record(db, w, w.state)
             return
+        recovered = await progress_view(db, w)
+        if recovered != w.progress:
+            w.progress = recovered
+            record(db, w, "plan_recovered", {"ref": recovered["latest"]})
         job = await jobs.inspect(db, w)
         if w.source.get("job"):
             if not job:
@@ -262,7 +268,7 @@ async def apply(db, w, a, d, now):
         observe(w, {"switch": d.target}, progress=False)
         record(db, w, "switch")
     elif d.action == "plan":
-        dropped = plan.plan(w, d.steps)
+        dropped = plan.plan(w, d.steps, await attempts(db, w))
         await children.invalidate(db, w)
         observe(w, {"plan": [s.name for s in d.steps]}, progress=dropped)
         record(db, w, "plan", {"steps": w.progress["plan"]})

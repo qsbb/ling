@@ -52,23 +52,26 @@ async def ticket(db, w, name):
 async def authorized(db, w, a):
     if w.revision != a.revision or w.epoch != a.epoch or not plan.matches(w, a):
         return False
+    if not await material_current(db, w, a):
+        return False
     if a.runner == "internal":
         return True
     proof = await ticket(db, w, a.runner)
-    if (
-        not proof
-        or a.package.get("ticket") != proof
-        or a.package.get("base") != digest(a.package.get("input"))
-    ):
+    if not proof or a.package.get("ticket") != proof:
         return False
     rev, opt = await policy(db, w.actor_id)
     if rev != a.package.get("policy") or not opt.enabled or a.runner not in opt.runners:
         return False
-    if a.package["ref"]:
-        ev = await artifact(db, w, a.package["ref"])
-        if not ev or ev.data["digest"] != a.package["base"]:
-            return False
     return await current(db, w)
+
+
+async def material_current(db, w, a):
+    if a.package.get("base") != digest(a.package.get("input")):
+        return False
+    if not a.package.get("ref"):
+        return True
+    ev = await artifact(db, w, a.package["ref"])
+    return ev is not None and ev.data["digest"] == a.package["base"]
 
 
 async def perform(settings, wid, attempt, *, clock=utcnow):
