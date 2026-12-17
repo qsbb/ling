@@ -153,6 +153,7 @@ class MemoryPolicyIn(BaseModel):
     读取时再夹一次（库里可能有旧修订或手工改过的值）。"""
 
     shared_events: Literal["off", "shadow", "enabled"] | None = None
+    gist_mode: Literal["off", "shadow", "active"] | None = None
     relative_score_floor: float | None = Field(default=None, ge=0.0, le=1.0)
     rerank_top_n: int | None = Field(default=None, ge=1, le=100)
     recency_half_life_days: float | None = Field(default=None, gt=0, le=3650)
@@ -482,6 +483,7 @@ async def get_config(auth: CurrentAuth, config: ConfigDep, session: DbSession) -
             "max_retention_days": effective.memory.max_retention_days,
             "max_injected_memories": effective.memory.max_injected_memories,
             "shared_events": effective.memory.shared_events,
+            "gist_mode": effective.memory.gist_mode,
         },
         "life": {
             "scene_ttl_minutes": effective.life.scene_ttl_minutes,

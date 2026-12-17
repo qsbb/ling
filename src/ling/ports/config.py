@@ -145,6 +145,7 @@ class MemoryPolicy:
     # 每轮自动带入的旧记忆上限。0 关闭自动召回。
     max_injected_memories: int = 3
     shared_events: Literal["off", "shadow", "enabled"] = "enabled"
+    gist_mode: Literal["off", "shadow", "active"] = "off"
 
 
 @dataclass(frozen=True)

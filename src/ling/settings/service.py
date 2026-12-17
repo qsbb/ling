@@ -1802,7 +1802,9 @@ def _memory_policy(raw: object) -> MemoryPolicy:
     data = raw if isinstance(raw, dict) else {}
     defaults = MemoryPolicy()
     mode = data.get("shared_events")
+    gist_mode = data.get("gist_mode")
     return MemoryPolicy(
+        gist_mode=gist_mode if gist_mode in ("off", "shadow", "active") else defaults.gist_mode,
         shared_events=mode if mode in ("off", "shadow", "enabled") else defaults.shared_events,
         relative_score_floor=_clamp(
             "relative_score_floor",
@@ -1842,11 +1844,12 @@ def _policy_to_dict(policy: MemoryPolicy) -> dict[str, float | int | str]:
         "max_retention_days": policy.max_retention_days,
         "max_injected_memories": policy.max_injected_memories,
         "shared_events": policy.shared_events,
+        "gist_mode": policy.gist_mode,
     }
 
 
 def _merge_memory(current: object, patch: dict) -> dict:
-    return _merge_fields(current, patch, _MEMORY_BOUNDS, frozenset({"shared_events"}))
+    return _merge_fields(current, patch, _MEMORY_BOUNDS, frozenset({"shared_events", "gist_mode"}))
 
 
 async def published_group_reply_delivery_enabled(session: AsyncSession) -> bool:

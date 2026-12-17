@@ -44,6 +44,7 @@ DEFAULTS = {
     "recency_half_life_days": 120.0,
     "max_retention_days": 3650,
     "max_injected_memories": 3,
+    "gist_mode": "off",
     "shared_events": "enabled",
 }
 
@@ -151,6 +152,7 @@ async def test_memory_roundtrip(logged_in: TestEnv) -> None:
                 "recency_half_life_days": 30.0,
                 "max_retention_days": 180,
                 "max_injected_memories": 5,
+                "gist_mode": "active",
             }
         },
     )
@@ -160,6 +162,7 @@ async def test_memory_roundtrip(logged_in: TestEnv) -> None:
         "recency_half_life_days": 30.0,
         "max_retention_days": 180,
         "max_injected_memories": 5,
+        "gist_mode": "active",
         "shared_events": "enabled",
     }
 

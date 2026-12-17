@@ -250,6 +250,7 @@
       },
       "log_access_denials": "boolean",
       "memory": {
+        "gist_mode": "string",
         "max_injected_memories": "integer",
         "max_retention_days": "integer",
         "recency_half_life_days": "number",

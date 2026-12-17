@@ -1978,6 +1978,55 @@ class MemoryEpisode(Base, TimestampMixin):
     )
 
 
+class MemoryGistBatch(Base, TimestampMixin):
+    """A bounded slice of one private conversation. Contains no transcript."""
+
+    __tablename__ = "memory_gist_batches"
+    __table_args__ = (
+        Index("ix_gist_scope", "subject_id", "window_id", "last_sequence"),
+        Index("ix_gist_messages", "message_ids", postgresql_using="gin"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    subject_id: Mapped[str] = mapped_column(String(64))
+    window_id: Mapped[str] = mapped_column(ForeignKey("windows.id", ondelete="CASCADE"))
+    actor_id: Mapped[str] = mapped_column(String(64))
+    visibility: Mapped[str] = mapped_column(String(32))
+    persona_id: Mapped[str] = mapped_column(String(64))
+    channel: Mapped[str] = mapped_column(String(32))
+    account_ref: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    identity_ref: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    access_revision: Mapped[int] = mapped_column(Integer)
+    message_ids: Mapped[list[str]] = mapped_column(ARRAY(String(64)))
+    fingerprints: Mapped[dict] = mapped_column(JSONB, default=dict)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    processed: Mapped[int] = mapped_column(Integer, default=0)
+    sealed: Mapped[bool] = mapped_column(Boolean, default=False)
+    last_sequence: Mapped[int] = mapped_column(BigInteger)
+    last_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    valid_until: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    recent: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True), nullable=True)
+    recent_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class MemoryGist(Base, TimestampMixin):
+    """A revisable event. The parent records *all* inputs, including uncited context."""
+
+    __tablename__ = "memory_gists"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    batch_id: Mapped[str] = mapped_column(
+        ForeignKey("memory_gist_batches.id", ondelete="CASCADE"), index=True,
+    )
+    title: Mapped[str] = mapped_column(String(120))
+    gist: Mapped[str] = mapped_column(Text)
+    detail: Mapped[str | None] = mapped_column(Text, nullable=True)
+    evidence: Mapped[dict] = mapped_column(JSONB)
+    mentioned_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    edited: Mapped[bool] = mapped_column(Boolean, default=False)
+    muted: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
 class MemoryGraphEventRow(Base, TimestampMixin):
     """一个由来源记录组成的可展开事件节点。
 
