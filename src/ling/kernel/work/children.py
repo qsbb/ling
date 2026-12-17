@@ -7,6 +7,7 @@ from datetime import timedelta
 from sqlalchemy import select
 
 from ling.domains.work import plan
+from ling.domains.work.reviews import review_basis
 from ling.domains.work.service import (
     UNKNOWN,
     artifact,
@@ -18,6 +19,7 @@ from ling.domains.work.service import (
     policy,
     record,
     serialize,
+    update_progress,
 )
 from ling.infra.db import session_scope
 from ling.infra.models import WorkAttempt, WorkRow, utcnow
@@ -43,6 +45,7 @@ async def available(db, w):
 
 
 async def invalidate(db, w):
+    reviews = dict(w.progress.get("reviews", {}))
     for a in await attempts(db, w):
         if (
             a.runner in {"self", "delivery", "tool"}
@@ -53,6 +56,9 @@ async def invalidate(db, w):
         if not plan.matches(w, a) or not await external.material_current(db, w, a):
             interrupt(a)
             a.package = {**a.package, "superseded": True}
+            reviews.pop(a.id, None)
+    if reviews != w.progress.get("reviews", {}):
+        update_progress(w, reviews=reviews, note=None, observation=None)
 
 
 async def context(db, w):
@@ -62,13 +68,16 @@ async def context(db, w):
         if (
             a.runner in {"self", "delivery", "tool"}
             or a.revision != w.revision
-            or a.epoch != w.epoch
+            or (a.epoch != w.epoch and a.state != "accepted")
             or not plan.matches(w, a)
         ):
             continue
         info = {"id": a.id, "step": a.package.get("step"), "runner": a.runner, "state": a.state}
         if a.state in {"question", "returned", "accepted"} and await external.authorized(db, w, a):
-            info["报告（待自行核对）"] = a.receipt.get("report", "")
+            if a.state == "accepted":
+                info.update({"助手报告": a.receipt["report"], "核对依据": a.receipt["review"]})
+            else:
+                info["报告（待自行核对）"] = a.receipt["report"]
             info["digest"] = a.receipt.get("digest")
         result.append(info)
     # Never evict pending reviews behind a string of completed attempts.
@@ -189,7 +198,12 @@ async def manage(db, w, d, now, *, permit):
         and plan.matches(w, a)
     )
     if d.action == "reply":
-        ensure(a.state == "question" and d.text and a.runner == "internal")
+        ensure(
+            a.state == "question"
+            and d.text
+            and a.runner == "internal"
+            and await external.authorized(db, w, a)
+        )
         a.package = {**a.package, "answer": d.text, "question": a.receipt["report"]}
         a.receipt = {}
         a.state = "prepared"
@@ -210,7 +224,13 @@ async def manage(db, w, d, now, *, permit):
             await invalidate(db, w)
         a.state = "accepted" if d.accept else "rejected"
         a.receipt = {**a.receipt, "review": d.note}
-    record(db, w, d.action, {"target": a.id, "state": a.state})
+    data = {"target": a.id, "state": a.state}
+    if d.action == "review" and a.state == "accepted":
+        data["basis"] = review_basis(a)
+        event = record(db, w, d.action, data)
+        update_progress(w, reviews={**w.progress.get("reviews", {}), a.id: event.seq})
+    else:
+        record(db, w, d.action, data)
 
 
 async def valid(db, w, a, settings, now):
@@ -248,7 +268,13 @@ def wake(db, w, a, now):
     if w.state == "children":
         w.state = "ready"
         w.wake_at = now
-    record(db, w, "child", {"target": a.id, "state": a.state})
+    data = {"target": a.id, "state": a.state}
+    if a.state in {"returned", "question"}:
+        data["digest"] = a.receipt["digest"]
+        event = record(db, w, "child", data)
+        a.package = {**a.package, "response_event": event.seq}
+    else:
+        record(db, w, "child", data)
 
 
 async def reserve(settings, now):

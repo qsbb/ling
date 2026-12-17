@@ -36,6 +36,10 @@ def plan(w, steps, assignments):
         source = owners.get(a.package.get("ref"))
         if name in graph and source:
             graph[name].append(source)
+    # A writer can see an adopted report even if the model omits it from requires.
+    for key, stamp in w.progress.get("evidence_inputs", {}).items():
+        if key in graph:
+            graph[key].extend(owners[r] for r in stamp.get("reviews", []) if r in owners)
     old = {n["name"]: n for n in w.progress.get("plan", [])}
     stable = {key for key in order if nodes[key] == old.get(key)}
     while lost := {key for key in stable if not set(graph[key]) <= stable}:
@@ -50,16 +54,26 @@ def plan(w, steps, assignments):
         )
     next_plan = list(nodes.values())
     if next_plan != w.progress.get("plan"):
-        update_progress(w, plan_inputs=evidence_inputs(w.progress, next_plan))
+        old_inputs = w.progress.get("node_inputs", {})
+        update_progress(
+            w,
+            plan_inputs=evidence_inputs(w.progress, next_plan),
+            node_inputs={
+                k: old_inputs[k]
+                if k in stable and k in old_inputs
+                else evidence_inputs(w.progress, n)
+                for k, n in nodes.items()
+            },
+        )
     update_progress(
         w,
         plan=next_plan,
+        plan_required=False,
         done=done,
         evidence_inputs={
             k: v for k, v in w.progress.get("evidence_inputs", {}).items() if k in done
         },
     )
-    return dropped
 
 
 def ready(p, node):
@@ -133,7 +147,9 @@ def bind(w, name, ref, fp):
 
 
 def sufficient(p):
-    return all(not n["required"] or n["name"] in p.get("done", {}) for n in p.get("plan", []))
+    return not p.get("plan_required") and all(
+        not n["required"] or n["name"] in p.get("done", {}) for n in p.get("plan", [])
+    )
 
 
 CANDIDATES = 5
@@ -239,12 +255,17 @@ def repeat(w, now, *, skipped=False):
     due = start + timedelta(days=index * days)
     if due <= local:
         due += timedelta(days=days)
+    prior = w.progress.get("cycle")
+    if not skipped:
+        prior = {
+            "ref": w.progress.get("verified"),
+            "knowledge": w.progress.get("knowledge", {}),
+            "revision": w.revision,
+            "reviews": w.progress.get("reviews", {}),
+        }
     w.state = "ready"
     w.revision += 1
     w.epoch += 1
-    prior = w.progress.get("cycle")
-    if not skipped:
-        prior = {"ref": w.progress.get("verified"), "knowledge": w.progress.get("knowledge", {})}
     w.progress = {k: v for k, v in w.progress.items() if k in {"material", "external_blocked"}}
     if prior:
         update_progress(w, cycle=prior)
@@ -310,7 +331,7 @@ async def wake_conditions(db, actor, now, *, lookup):
             | ((WorkRow.state == "knowledge_changed") & check_due)
             | (
                 WorkRow.state.in_(("input", "children"))
-                & (WorkRow.progress["knowledge"] != {})
+                & ((WorkRow.progress["knowledge"] != {}) | (WorkRow.progress["reviews"] != {}))
                 & check_due
             ),
         )
@@ -391,10 +412,17 @@ async def life_view(db, actor, now, *, lock=False):
 def evidence_inputs(p, proof):
     """Bind every source already shown, including indirect influence through notes."""
     refs = p.get("knowledge", {})
+    reviews = sorted(p.get("reviews", {}))
+    if reviews:
+        return {
+            "proof": digest([proof, refs, reviews]),
+            "sources": sorted(refs),
+            "reviews": reviews,
+        }
     return {"proof": digest([proof, refs]), "sources": sorted(refs)}
 
 
-def valid_inputs(stamp, proof, valid):
+def valid_inputs(stamp, proof, valid, *, original=False):
     if (
         not isinstance(stamp, dict)
         or not isinstance(stamp.get("sources"), list)
@@ -402,9 +430,14 @@ def valid_inputs(stamp, proof, valid):
     ):
         return False
     keys = set(stamp["sources"])
-    return keys <= valid.keys() and stamp.get("proof") == digest(
-        [proof, {key: valid[key] for key in keys}]
-    )
+    if not keys <= valid.keys():
+        return False
+    data = [proof, {key: valid[key] for key in keys}]
+    if reviews := stamp.get("reviews"):
+        if not original:
+            return False
+        data.append(reviews)
+    return stamp.get("proof") == digest(data)
 
 
 async def retained(db, w, valid):
@@ -428,8 +461,27 @@ async def retained(db, w, valid):
             knowledge={k: valid[k] for k in stamp["sources"]},
         )
     basis = p.get("plan_inputs")
+    node_inputs = p.get("node_inputs", {})
+    needs_plan = p.get("plan_required", False)
     if not valid_inputs(basis, nodes, valid):
-        return {}
+        if not valid_inputs(basis, nodes, p.get("knowledge", {}), original=True):
+            return {"plan_required": True}
+        # The new plan itself may have used a withdrawn report. Keep only
+        # independently witnessed definitions and require a fresh decision.
+        keep = {n["name"] for n in nodes if valid_inputs(node_inputs.get(n["name"]), n, valid)}
+        while removed := {
+            n["name"]
+            for n in nodes
+            if n["name"] in keep and not set(n["requires"] + n["any_of"] + n["optional"]) <= keep
+        }:
+            keep -= removed
+        if not keep:
+            return {"plan_required": True}
+        nodes = [n for n in nodes if n["name"] in keep]
+        node_inputs = {n: node_inputs[n] for n in keep}
+        keys = {k for stamp in node_inputs.values() for k in stamp["sources"]}
+        basis = evidence_inputs({"knowledge": {k: valid[k] for k in keys}}, nodes)
+        needs_plan = True
     done, inputs = {}, {}
     for node in nodes:
         name = node["name"]
@@ -460,6 +512,8 @@ async def retained(db, w, valid):
     return dict(
         plan=nodes,
         plan_inputs=basis,
+        node_inputs=node_inputs,
+        plan_required=needs_plan,
         evidence_inputs=inputs,
         done=done,
         latest=max((v["ref"] for v in done.values()), default=None),

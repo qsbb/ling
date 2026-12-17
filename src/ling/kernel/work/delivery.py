@@ -60,7 +60,14 @@ async def allowed(db, w, a, settings, now):
     if not (await policy(db, w.actor_id))[1].enabled:
         return False
     ev = await artifact(db, w, w.delivery["ref"])
-    if not ev or ev.seq != w.progress.get("latest") or not satisfies(w, ev):
+    if (
+        not ev
+        or a.revision != w.revision
+        or ev.seq != w.progress.get("latest")
+        or a.package.get("ref") != ev.seq
+        or a.package.get("digest") != ev.data["digest"]
+        or not satisfies(w, ev)
+    ):
         return False
     if w.source.get("require_job"):
         receipt = await proof(db, w, ev)

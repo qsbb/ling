@@ -21,6 +21,7 @@ from ling.infra.models import (
 from ling.infra.security import new_id
 
 from .contracts import Command, Options, Request
+from .reviews import reviews_current
 
 TERMINAL = {"cancelled", "completed", "forgotten"}
 RUNNING = {"prepared", "active", "approval", "waiting_job"}
@@ -157,7 +158,7 @@ async def origin_current(db, w):
 
 
 async def current(db, w):
-    return await origin_current(db, w) and await knowledge_current(db, w)
+    return await origin_current(db, w) and await sources_current(db, w)
 
 
 async def valid_knowledge(db, refs):
@@ -184,10 +185,25 @@ async def knowledge_current(db, w, *, refs=None):
     return await valid_knowledge(db, refs) == refs
 
 
+async def export_origin_current(db, w, a):
+    origin = a.package.get("ticket", {}).get("origin")
+    if not w.window_id:
+        return origin == {}
+    win = await private(db, w.actor_id, w.subject_id, w.window_id)
+    if not win or win.external_tools_paused:
+        return False
+    privacy = await AwarenessService(db).policy(w.subject_id)
+    return origin == {"window": win.external_tools_revision, "privacy": privacy.revision}
+
+
+async def sources_current(db, w):
+    return await knowledge_current(db, w) and await reviews_current(db, w)
+
+
 async def refresh_sources(db, w, now):
     refs = w.progress.get("knowledge", {})
     valid = await valid_knowledge(db, refs)
-    if valid == refs:
+    if valid == refs and await reviews_current(db, w):
         return False
     if w.state in TERMINAL or w.delivery.get("state") in {
         "sending",
@@ -390,7 +406,11 @@ async def artifact(db, w, seq, *, historical=False):
     ):
         return None
     last = w.progress.get("cycle", {})
-    if seq != last.get("ref") or not await knowledge_current(db, w, refs=last.get("knowledge", {})):
+    if (
+        seq != last.get("ref")
+        or not await knowledge_current(db, w, refs=last.get("knowledge", {}))
+        or not await reviews_current(db, w, cycle=last)
+    ):
         return None
     return ev
 
@@ -591,7 +611,7 @@ async def control(
     }
     ensure(emergency or w.cursor == c.expected)
     if not emergency and act not in {"reconcile", "refresh", "revise"}:
-        ensure(await knowledge_current(db, w), "引用资料已变动，请先重新核对")
+        ensure(await sources_current(db, w), "引用资料已变动，请先重新核对")
     if act == "forget":
         await erase(db, w)
         return
