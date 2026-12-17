@@ -36,6 +36,58 @@ async def _prompt(env: TestEnv, window: str, text: str = "还记得旧书店外�
         return "\n".join(m.content for m in compiled.annotated)
 
 
+async def test_conjunction_inside_a_place_name_does_not_split_the_cue(logged_in: TestEnv) -> None:
+    await _publish(logged_in, {"memory": {"gist_mode": "records"}})
+    window = await _new_session(logged_in)
+    source = "我在颐和园碰到了老朋友，约好明天去和平广场。"
+    await submit(logged_in, window, source)
+    async with session_scope() as db:
+        await db.execute(update(Message).where(Message.window_id == window).values(
+            created_at=Message.created_at - timedelta(days=7),
+        ))
+    for query in ("和平广场的原话是什么？", "我说过颐和园的原话是什么？", "上次提到和平广场和颐和园的原话是什么？"):
+        assert source in await _prompt(logged_in, window, query)
+    assert source not in await _prompt(logged_in, window, "上次提到和平广场和双塔的原话是什么？")
+
+
+async def test_paired_original_cues_require_one_visible_message(logged_in: TestEnv) -> None:
+    await _publish(logged_in, {"memory": {"gist_mode": "records"}})
+    window = await _new_session(logged_in)
+    both = "天文馆旁那棵大树下，有人遗落了一把红伞。"
+    first = "后来聊到天文馆和门票，开放日是周日。"
+    second = "红伞放在玄关的柜子里。"
+    separate = "我们去了天文馆。另一件事，红伞在家。"
+    other = "天文馆那边有人带了一把红伞，伞柄上有小熊。"
+    excluded = (first, second, other, separate)
+    for text in (both, first, second, separate):
+        await submit(logged_in, window, text)
+    await submit(logged_in, await _new_session(logged_in), other)
+    async with session_scope() as db:
+        await db.execute(update(Message).values(created_at=Message.created_at - timedelta(days=7)))
+    questions = (
+        "上次聊到天文馆和红伞的原话是什么？",
+        "上次聊到天文馆和红伞的那句原话是什么？",
+        "上次提到红伞和天文馆的原话是什么？",
+        "上次聊到天文馆 和 红伞的原话是什么？",
+    )
+    for question in questions:
+        answer = await _prompt(logged_in, window, question)
+        assert both in answer and all(text not in answer for text in excluded)
+    for query in (
+        "上次聊到天文馆和绿伞的原话是什么？",
+        "上次聊到天文馆和天文馆的原话是什么？",
+        "还记得天文馆和红伞吗？",
+        "上次聊到天文馆和红伞，不用给我原话。",
+    ):
+        answer = await _prompt(logged_in, window, query)
+        assert both not in answer and all(text not in answer for text in excluded)
+    async with session_scope() as db:
+        await db.execute(update(Message).where(Message.text == both).values(retracted_at=func.now()))
+    for question in questions:
+        answer = await _prompt(logged_in, window, question)
+        assert both not in answer and all(text not in answer for text in excluded)
+
+
 async def test_rollback_does_not_restore_old_raw_views(logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch) -> None:
     await _publish(logged_in, {"memory": {"gist_mode": "off"}})
     async with session_scope() as db:

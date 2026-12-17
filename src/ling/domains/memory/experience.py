@@ -519,6 +519,25 @@ async def original_projection(
     return f"gist_original:{source.id}:{hashlib.sha256(repr(basis).encode()).hexdigest()}"
 
 
+def _paired_cues(topic: str) -> list[str] | None:
+    """None keeps the single-cue path. An ambiguous pair cannot unlock a quote."""
+    topic = re.sub(r"^(?:那天|那次|那晚)?\s*[说谈聊讲提][到起]", "", topic)
+    topic = re.sub(r"\s+是\s*$", "", _QUOTE_INSTRUCTIONS.sub(" ", topic)).strip()
+    # 和 can belong to a name (和平广场, 颐和园). Only split between two usable cues.
+    joins = [
+        m for m in re.finditer(r"以及|还有|(?<![与和、])和|与|、", topic)
+        if m.start() >= 2 and len(topic) - m.end() >= 2
+    ]
+    if not joins:
+        return None
+    if len(joins) != 1:
+        return []
+    left, right = topic[:joins[0].start()].strip(), topic[joins[0].end():].strip()
+    if left in right or right in left or not all(re.fullmatch(r"[一-鿿]{2,12}", part) for part in (left, right)):
+        return []
+    return [left, right]
+
+
 def _interrupted_cue(topic: str) -> str | None:
     """Recognize a short, interrupted phrase without treating a shared noun as a quote."""
     runs = re.findall(r"[\u4e00-\u9fff]{2,}|[a-zA-Z0-9_]{2,}", topic)
@@ -573,13 +592,22 @@ async def search_originals(
     if current_turn_id is not None:
         base = base.where(Message.turn_id.is_distinct_from(current_turn_id))
     topic = recall_topic(query)
+    private_quote = anchor_only and window.visibility in PRIVATE_VISIBILITIES
+    pair = _paired_cues(topic) if private_quote else None
     if anchor_only:
         topic = _QUOTE_INSTRUCTIONS.sub(" ", topic)
-    terms = sorted(_topic_tokens(topic), key=lambda term: (-len(term), term))[:12]
+    if pair == []:
+        return OriginalSearch("no_match", [])
+    terms = pair or sorted(_topic_tokens(topic), key=lambda term: (-len(term), term))[:12]
     rank: ColumnElement[int] = literal(0)
-    interrupted = _interrupted_cue(topic) if anchor_only and window.visibility in PRIVATE_VISIBILITIES else None
+    interrupted = _interrupted_cue(topic) if private_quote and not pair else None
     required = ((2 if anchor_only else 1) * len(terms) + 2) // 3
-    if terms:
+    if pair:
+        # The two literal cues must share a sentence in one visible source.
+        left, right = pair
+        gap = r"[^。！？；.!?;\n\r]*"
+        base = base.where(Message.text.regexp_match(f"{left}{gap}{right}|{right}{gap}{left}"))
+    elif terms:
         matches = [Message.text.icontains(term, autoescape=True) for term in terms]
         for match in matches:
             rank += case((match, 1), else_=0)
