@@ -112,7 +112,7 @@ export function MemorySettingsTab({ onBack }: MemorySettingsTabProps): React.Rea
               <option value="shadow">仅后台整理</option>
               <option value="active">在星图和对话中使用</option>
             </select>
-            <small>启用后，星图显示经历标题，同一私聊中按需想起大意。原话仍可在列表核对。旧记录需手动整理。</small>
+            <small>连续模式下，已授权的本人账号可以接续大意。群聊仅使用本群全员可见的材料。旧记录需手动整理。</small>
           </label>
         )}
         onBack={onBack}

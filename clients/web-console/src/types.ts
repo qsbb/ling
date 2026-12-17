@@ -499,7 +499,18 @@ export interface ValidationIssue {
 
 export type GistMode = 'off' | 'shadow' | 'active';
 
+export interface GistHistory {
+  state: 'idle' | 'running' | 'paused' | 'complete' | 'cancelled';
+  eligible?: number;
+  run?: string;
+  queued: number;
+  skipped: number;
+}
+
 export interface GistDetail {
+  kind?: 'live' | 'history' | 'period' | 'confirmed';
+  since?: string | null;
+  relation?: 'merge' | 'impression' | 'update' | null;
   id: string;
   revision: number;
   title: string;

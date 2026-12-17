@@ -90,6 +90,7 @@ import type {
   MemoryImportSourcePair,
   MemoryListResponse,
   GistDetail,
+  GistHistory,
   GistSource,
   MemoryImportSourceFilter,
   MemoryObjectList,
@@ -1792,6 +1793,20 @@ export const api = {
   ): Promise<void> {
     return request(`/v1/memory/gists/${encodeURIComponent(item.id)}`,
       jsonInit('POST', { ...change, revision: item.revision }));
+  },
+
+  gistHistory(signal?: AbortSignal): Promise<GistHistory> {
+    return request('/v1/memory/gists/history', { cache: 'no-store', signal });
+  },
+
+  controlHistory(action: 'start' | 'pause' | 'cancel' | 'resume', run?: string): Promise<GistHistory> {
+    return request('/v1/memory/gists/history', jsonInit('POST', { action, run }));
+  },
+
+  retainGist(item: GistDetail, title: string, gist: string, ticket?: string):
+      Promise<{ ticket?: string; turns?: number; id?: string }> {
+    return request(`/v1/memory/gists/${encodeURIComponent(item.id)}/retain`,
+      jsonInit('POST', { revision: item.revision, title, gist, ticket }));
   },
 
   refreshGists(action: 'history' | 'retry'): Promise<{ queued: number }> {

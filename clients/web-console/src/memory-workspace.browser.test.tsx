@@ -726,6 +726,8 @@ describe('记忆工作区：独立浏览器验收', () => {
       const original = '昨晚十点四十七下班，在旧书店外的街道上走了二十分钟。';
       const calls: string[] = [];
       const changes: unknown[] = [];
+      const reviews: Array<Record<string, unknown>> = [];
+      const scans: Array<{ action: string; run?: string }> = [];
       const event = {
         id: 'gist_demo-r3', node_type: 'event', summary: title, summary_origin: 'gist',
         occurred_start: STAMP, occurred_end: STAMP, source_event_ids: [], source_ids: [],
@@ -735,6 +737,19 @@ describe('记忆工作区：独立浏览器验收', () => {
         const req = route.request();
         const url = new URL(req.url());
         calls.push(url.pathname + url.search);
+        if (url.pathname.endsWith('/gists/history')) {
+          if (req.method() === 'GET') return route.fulfill(json({ state: 'idle', eligible: 48, queued: 0, skipped: 0 }));
+          const data = req.postDataJSON();
+          scans.push(data);
+          return route.fulfill(json({
+            state: data.action === 'pause' ? 'paused' : data.action === 'cancel' ? 'cancelled' : 'running',
+            run: 'test', queued: 12, skipped: 0,
+          }));
+        }
+        if (url.pathname.endsWith('/gist_demo/retain')) {
+          reviews.push(req.postDataJSON());
+          return route.fulfill(json({ ticket: 'reviewed', turns: 1 }));
+        }
         if (url.pathname === '/v1/memory/graph') {
           if (url.searchParams.get('part') === 'themes') {
             return route.fulfill(json({ part: 'themes', state: 'ready', themes: [], total_themes: 0 }));
@@ -763,6 +778,16 @@ describe('记忆工作区：独立浏览器验收', () => {
       const node = page.getByTestId('mg-event-node');
       await visible(node);
       expect(await node.getAttribute('aria-label')).toContain(title);
+      await page.getByRole('button', { name: '整理旧记录', exact: true }).click();
+      await visible(page.getByText(/还有 48 条私聊/));
+      expect(scans).toEqual([]);
+      for (const name of ['分批整理全部', '暂停', '继续整理', '停止后续批次']) {
+        await page.getByRole('button', { name, exact: true }).click();
+      }
+      await visible(page.getByText('已停止后续批次。'));
+      expect(scans).toEqual([{ action: 'start' }, { action: 'pause', run: 'test' },
+        { action: 'resume', run: 'test' }, { action: 'cancel', run: 'test' }]);
+      await page.getByRole('button', { name: '收起', exact: true }).first().click();
       expect(calls.some(path => /\/events\/|\/source\/|\/memory\?/.test(path))).toBe(false);
       await node.click();
       const panel = page.getByTestId('mg-event-inspector');
@@ -774,6 +799,12 @@ describe('记忆工作区：独立浏览器验收', () => {
       expect(calls.some(path => path.includes('/source/'))).toBe(false);
       await panel.getByRole('button', { name: '核对原话' }).click();
       await visible(panel.getByText(original));
+      await panel.getByRole('button', { name: '只留大意' }).click();
+      await panel.getByRole('button', { name: '预览影响' }).click();
+      await visible(panel.getByRole('button', { name: '确认仅保留大意' }));
+      expect(reviews).toEqual([{ revision: 3, title, gist }]);
+      await panel.getByRole('button', { name: '取消' }).click();
+      expect(reviews).toHaveLength(1);
       await panel.getByRole('button', { name: '纠正理解' }).click();
       await panel.getByLabel('大意', { exact: true }).fill('记得那排路灯。');
       await panel.getByRole('button', { name: '保存', exact: true }).click();
