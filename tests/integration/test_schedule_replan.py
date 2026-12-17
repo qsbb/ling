@@ -481,6 +481,7 @@ class _StubRouter:
 
     async def stream(self, *_args, **_kwargs):  # noqa: ANN002, ANN003, ANN202
         self.calls += 1
+        self.prompts.append(str((_args, _kwargs)))
         if callable(self.on_call):
             await self.on_call()  # type: ignore[operator]
         text = self._responses.pop(0) if self._responses else ""
@@ -1122,8 +1123,8 @@ async def test_confirmed_segment_covering_now_declines(web_env: TestEnv) -> None
     assert router.calls == 0
 
 
-async def test_low_energy_only_blocks_optional_outings(web_env: TestEnv) -> None:  # noqa: ARG001
-    """体力低只拦**可选外出**；那条门不会因为"她累了"拒绝聊天/承诺。"""
+@pytest.mark.parametrize("decision", ["accept", "decline"])
+async def test_low_reserves_inform_the_choice(web_env: TestEnv, decision: str) -> None:
     await _seed_routine()
     await _seed_day()
     async with session_scope() as session:
@@ -1141,13 +1142,16 @@ async def test_low_energy_only_blocks_optional_outings(web_env: TestEnv) -> None
         _at(18 * 60 + 30),
         "我们七点去看电影吧",
         turn_id="turn-tired-1",
-        responses=[_reply(spans=[(19 * 60, 20 * 60)])],
+        responses=[_reply(decision=decision, spans=[(19 * 60, 20 * 60)] if decision == "accept" else [])],
     )
-    assert outcome.state == "declined"
-    assert outcome.reason_code == "low_energy", outcome
-    assert router.calls == 0
+    assert router.calls == 1
+    assert "精力 9/100" in router.prompts[0] and "饱腹 2/100" in router.prompts[0]
+    assert outcome.state == ("accepted" if decision == "accept" else "declined"), outcome
 
-    # 同一份现场，换成一条**不是外出**的结构化信号：体力门不参与。
+
+async def test_indoor_intention_can_be_accepted(web_env: TestEnv) -> None:
+    await _seed_routine()
+    await _seed_day()
     async with session_scope() as session:
         session.add(
             ScheduleIntentionRow(

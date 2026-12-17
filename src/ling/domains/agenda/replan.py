@@ -16,15 +16,14 @@
    "答应去看电影"不等于"看过电影"。
 2. **完成必须有证据**：本模块不产生任何完成状态；活动开始/结束仍由活动域
    按自己的证据链写。
-3. **状态不影响权利**：精力/饱腹只用来判断**可选外出**可不可行，从来不能
-   用来拒绝聊天、隐私或已确认的承诺。
+3. 精力、饱腹供角色结合具体邀请权衡，不能直接否决邀约。
 
 ## 谁能改计划：四层，越界即拒
 
 | 层 | 谁决定 | 例子 |
 | --- | --- | --- |
 | 识别 | 关键词 / 结构化信号**只当候选** | "去看电影吧"命中候选，**不代表**用户确认 |
-| 硬门 | **代码** | 睡眠窗内、撞 confirmed 承诺、``rest_minute``、体力不够、预算/频率 |
+| 硬门 | **代码** | 睡眠窗内、撞 confirmed 承诺、``rest_minute``、预算/频率 |
 | 意愿 + 怎么改 | 模型（严格 JSON） | "愿不愿意去"、"去的话 19–21 点改成什么" |
 | 落库 | **代码**（裁剪/拒收 + CAS） | 越界段整份拒收；区间外的段逐字段不动 |
 
@@ -100,7 +99,6 @@ from ling.infra.models import (
     BehaviorModelCallRow,
     DayPlanRow,
     OutboxEvent,
-    PresenceState,
     ScheduleChangeRequestRow,
     ScheduleIntentionRow,
     ScheduleSegmentRow,
@@ -139,10 +137,6 @@ REPLAN_REASON_CHARS = 48
 # prompt 里最多列几段现有安排 / 几条锚点：局部重排的输入必须**有界**。
 REPLAN_MAX_INPUT_SEGMENTS = 8
 REPLAN_MAX_INPUT_ANCHORS = 6
-# 只影响**可选外出**的体力阈值（设计 §4：精力/饱腹只限制可选活动，绝不能用来
-# 拒绝聊天/隐私/承诺）。工程初值，不是医学结论。
-REPLAN_MIN_ENERGY = 25
-REPLAN_MIN_SATIETY = 20
 # 一段提议的默认时长（话里没给结束时间时用）：只决定**作用域有多宽**，
 # 不写进任何段——段的时长一律由模型给、由代码校验。
 REPLAN_DEFAULT_WINDOW_MINUTES = 120
@@ -201,7 +195,7 @@ PROPOSAL_PHRASES: tuple[tuple[str, str], ...] = (
     ("喝一杯", "outing"),
     ("一起打游戏", "together"),
 )
-# 可选**外出**类别：只有它们受体力/饱腹约束。聊天、隐私、承诺永不受。
+# 可选外出类别，供描述提议。
 _OPTIONAL_OUTDOOR_KINDS: frozenset[str] = frozenset(
     {"movie", "outing", "meal", "walk", "together"}
 )
@@ -284,7 +278,7 @@ class ProposalSignal:
 
     @property
     def outdoor(self) -> bool:
-        """是不是"可选外出"（只有这类才受体力/饱腹约束）。"""
+        """是不是"可选外出"。"""
         return self.kind in _OPTIONAL_OUTDOOR_KINDS
 
     @property
@@ -549,11 +543,13 @@ async def _running_activity(
     ).scalar_one_or_none()
 
 
-async def _presence(session: AsyncSession, *, actor_id: str) -> tuple[int, int] | None:
-    row = await session.get(PresenceState, actor_id)
-    if row is None:
-        return None
-    return int(row.energy), int(row.satiety)
+async def _presence(session: AsyncSession, *, actor_id: str, now: datetime) -> tuple[int, int]:
+    from ling.domains.presence.service import PresenceService
+    from ling.settings.service import published_life_policy
+
+    service = PresenceService(session, actor_id=actor_id, policy=await published_life_policy(session))
+    view = await service.snapshot(now=now)
+    return view.energy, view.satiety
 
 
 async def _immovable_starts(
@@ -685,10 +681,8 @@ async def evaluate_gates(
        （可选活动不能压缩预计睡眠，设计 §4）；
     5. 有**进行中**（``activities.state=running``）的活动 → decline：那是正在
        发生的事实，重排不能把它抹掉；
-    6. 体力/饱腹：**只对可选外出**生效。聊天、隐私、承诺**一律不看**这两项——
-       模拟状态永远不能变成拒绝用户的理由；
-    7. 作用域太小（< ``REPLAN_MIN_SCOPE_MINUTES``）→ defer；
-    8. 频率与预算 → 见 :func:`check_limits`（这里不查：预算要按 ``plan_day``
+    6. 作用域太小（< ``REPLAN_MIN_SCOPE_MINUTES``）→ defer；
+    7. 频率与预算 → 见 :func:`check_limits`（这里不查：预算要按 ``plan_day``
        和窗口 id 才查得到）。
     """
     moment = _aware(now)
@@ -887,25 +881,6 @@ async def evaluate_gates(
             anchors=anchors,
             days=(plan_day,),
         )
-
-    # ⑥ 体力/饱腹：只对**可选外出**。聊天/隐私/承诺不看这两项。
-    if signal.outdoor:
-        presence = await _presence(session, actor_id=actor_id)
-        if presence is not None:
-            energy, satiety = presence
-            if energy < REPLAN_MIN_ENERGY or satiety < REPLAN_MIN_SATIETY:
-                return GateVerdict(
-                    ok=False,
-                    reason_code=REASON_LOW_ENERGY,
-                    decision="decline",
-                    detail="精力/饱腹过低，这次可选外出不合适（不影响聊天与承诺）",
-                    plan_day=plan_day,
-                    plan_id=str(row.id),
-                    scope_start=scope_start,
-                    scope_end=scope_end,
-                    anchors=anchors,
-                    days=(plan_day,),
-                )
 
     days = _split_days(scope_start, scope_end, plan_timezone)
     if len(days) > 2:
@@ -1202,6 +1177,7 @@ def build_replan_prompt(
     ]
     if presence is not None:
         lines.append(f"- 你的状态：精力 {presence[0]}/100，饱腹 {presence[1]}/100")
+        lines.append("结合自己的需要、具体活动、是否需要出门及可用时间权衡。接受、调整或婉拒都可以。")
     lines.append("")
     lines.append("## 可改范围内现在的安排（可以换掉）")
     targets = list(verdict.targets)[:REPLAN_MAX_INPUT_SEGMENTS]
@@ -1847,7 +1823,7 @@ async def replan_work(
         )
     call_id = str(getattr(reservation, "call_id", ""))
 
-    presence = await _presence(session, actor_id=actor_id)
+    presence = await _presence(session, actor_id=actor_id, now=moment)
     places = await _valid_places(session, actor_id=actor_id)
     prompt = build_replan_prompt(
         signal=signal,
@@ -2095,7 +2071,6 @@ __all__ = [
     "REPLAN_KIND",
     "REPLAN_MAX_CALLS_PER_DAY",
     "REPLAN_MAX_SEGMENTS",
-    "REPLAN_MIN_ENERGY",
     "REPLAN_MIN_SCOPE_MINUTES",
     "REPLAN_NOTICE_MAX_CHARS",
     "REPLAN_NOTICE_TEXTS",

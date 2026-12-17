@@ -27,6 +27,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 # presence 只读它，不复制"什么算事实"的第二套判据。
 from ling.domains.evidence import FACT_KINDS, EvidenceKind
 from ling.domains.fallback import DependencyState, DependencyValue, ResolvedInput
+from ling.domains.presence.clock import (
+    REST_RECOVER_THRESHOLD,
+    SATIETY_DECAY_PER_HOUR_ASLEEP,
+    SATIETY_DECAY_PER_HOUR_AWAKE,
+    adjust,
+    project,
+)
 from ling.infra.models import PresenceState, SceneCommitRow, utcnow
 from ling.ports.config import LifePolicy
 
@@ -76,13 +83,6 @@ MAX_LOAD = 100
 
 # ---------------------------------------------------------------- 饱腹（阶段 2）
 #
-# 设计 §3：饱腹是**模拟值**，与精力共用同一个 `settled_at` 惰性结算，
-# 不另起"饥饿 tick"。醒时 −5/小时、睡时 −2/小时，clamp 到 0..100，
-# 单次结算最多跨 24 小时（避免停机几天后一觉醒来饿到 0 那种极端跳变）。
-# 这些是工程初值，不是生理模型。
-SATIETY_DECAY_PER_HOUR_AWAKE = 5.0
-SATIETY_DECAY_PER_HOUR_ASLEEP = 2.0
-SATIETY_MAX_SETTLE_HOURS = 24.0
 SATIETY_MIN = 0
 SATIETY_MAX = 100
 # 餐食只有在**完成且有证据**（observed / user_confirmed）时才加：
@@ -217,12 +217,6 @@ class SceneView:
         return f"你此刻的状态：{label}{suffix}"
 
 
-# 与 ``view()`` 里判定 resting 的阈值**必须是同一个数**：
-# 低于它开始恢复精力，高于它继续衰减。两处漂开会出现"判定为累、
-# 却在扣精力"这种自相矛盾的状态。
-REST_RECOVER_THRESHOLD = 25
-
-
 class PresenceService:
     """生活状态的唯一写入方。"""
 
@@ -267,7 +261,7 @@ class PresenceService:
     async def settle_rest_boundary(self, *, now: datetime) -> None:
         """没有下一段活动时，也要保留开始休息和恢复完毕的时间点。"""
         def crossed(row: PresenceState) -> bool:
-            values = self._project(row, now=now)
+            values = project(row, now, self._policy).meters
             if values is None:
                 return False
             if row.energy <= REST_RECOVER_THRESHOLD:
@@ -285,72 +279,24 @@ class PresenceService:
     async def settle(
         self, *, now: datetime | None = None, asleep: bool = False
     ) -> PresenceState:
-        """按**经过时间**结算衰减（精力、社交负担、饱腹）。
-
-        幂等的关键：结算后把 ``settled_at`` 推到 ``now``。
-        重复调用（重放、双 worker）只会按真正流逝的时间扣一次，
-        而不是每次读都扣一次。
-
-        ``asleep=True`` 只影响**饱腹**的衰减速度（睡时 −2/小时、醒时 −5/小时，
-        设计 §3）；精力仍旧沿用已发布配置里的费率，不在本任务里改口径。
-        饱腹的单次结算最多跨 :data:`SATIETY_MAX_SETTLE_HOURS`（24 小时）：
-        停机几天后醒来不该从 70 直接掉到 0。
-        """
+        """先取得同一角色的最新时钟，按半开区间结算，保留小数余额。"""
         now = now or utcnow()
         row = await self._row()
-        projected = self._project(row, now=now, asleep=asleep)
-        if projected is not None:
-            row.energy, row.social_load, row.satiety = projected
+        await self._session.flush()
+        await self._session.refresh(row, with_for_update=True)
+        if now > row.settled_at:
+            current = project(row, now, self._policy, asleep=asleep)
+            row.energy, row.social_load, row.satiety = current.meters
+            row.body = current.body
             row.settled_at = now
-            row.revision = int(row.revision or 0) + 1
+            row.revision += 1
             await self._session.flush()
         return row
-
-    def _project(
-        self, row: PresenceState, *, now: datetime, asleep: bool = False,
-    ) -> tuple[int, int, int] | None:
-        last = row.settled_at
-        if last is not None and last.tzinfo is None:
-            last = last.replace(tzinfo=UTC)
-        elapsed_hours = max(0.0, (now - last).total_seconds() / 3600.0) if last else 0.0
-        if elapsed_hours > 0:
-            # 低精力时是**恢复**而不是继续衰减：没有这条，精力只减不增，
-            # 迟早卡在 resting 上永久不接话（见 REST_RECOVER_THRESHOLD 注释）。
-            rate = (
-                self._policy.energy_recover_per_hour
-                if float(row.energy) <= REST_RECOVER_THRESHOLD
-                else -self._policy.energy_decay_per_hour
-            )
-            energy = _clamp(
-                float(row.energy) + rate * elapsed_hours,
-                MIN_ENERGY,
-                MAX_ENERGY,
-            )
-            load = _clamp(
-                float(row.social_load) - self._policy.social_load_decay_per_hour * elapsed_hours,
-                MIN_LOAD,
-                MAX_LOAD,
-            )
-            satiety_rate = (
-                SATIETY_DECAY_PER_HOUR_ASLEEP
-                if asleep
-                else SATIETY_DECAY_PER_HOUR_AWAKE
-            )
-            satiety_hours = min(elapsed_hours, SATIETY_MAX_SETTLE_HOURS)
-            satiety = _clamp(
-                float(row.satiety) - satiety_rate * satiety_hours,
-                SATIETY_MIN,
-                SATIETY_MAX,
-            )
-            return energy, load, satiety
-        return None
 
     async def on_turn(self, *, now: datetime | None = None) -> PresenceState:
         """一轮对话对状态的影响：社交负担上升。"""
         row = await self.settle(now=now)
-        row.social_load = _clamp(
-            float(row.social_load) + self._policy.social_load_per_turn, MIN_LOAD, MAX_LOAD
-        )
+        adjust(row, "social_load", self._policy.social_load_per_turn)
         row.revision = int(row.revision or 0) + 1
         await self._session.flush()
         return row
@@ -375,8 +321,7 @@ class PresenceService:
         return self._projected_view(await self._row(), now=utcnow())
 
     def _projected_view(self, row: PresenceState, *, now: datetime) -> PresenceView:
-        values = self._project(row, now=now)
-        return self._view(*(values or (row.energy, row.social_load, row.satiety)))
+        return self._view(*project(row, now, self._policy).meters)
 
     @staticmethod
     def _view(energy: int, load: int, satiety: int) -> PresenceView:
@@ -431,7 +376,7 @@ class PresenceService:
                 satiety_before=before,
                 satiety_after=before,
             )
-        row.satiety = _clamp(float(before) + gain, SATIETY_MIN, SATIETY_MAX)
+        adjust(row, "satiety", gain)
         row.revision = int(row.revision or 0) + 1
         await self._session.flush()
         return SatietyUpdate(

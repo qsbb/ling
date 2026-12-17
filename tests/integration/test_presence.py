@@ -297,3 +297,28 @@ async def test_never_committed_scene_is_not_logged_as_upstream_fallback(
         f"「从没提交过场景」被记成了 upstream_fallback（{calls}）——"
         "500 条环形日志会被这种正常状态刷满"
     )
+
+
+@pytest.mark.parametrize("hours,energy", [(8, 70), (48, 26), (123, 18)])
+async def test_frequency_independent_settlement(logged_in: TestEnv, hours: int, energy: int) -> None:
+    from ling.infra.models import PresenceState
+
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    end = start + timedelta(hours=hours)
+    results = []
+    for steps in (1, 8, 32):
+        actor = f"clock-{steps}"
+        async with session_scope() as session:
+            session.add(PresenceState(actor_id=actor, energy=energy, settled_at=start))
+        async with session_scope() as session:
+            svc = PresenceService(session, actor_id=actor)
+            for i in range(1, steps + 1):
+                when = start + (end - start) * i / steps
+                projected = await svc.snapshot(now=when)
+                settled = await svc.view(now=when)
+                assert projected == settled
+        async with session_scope() as session:
+            results.append(await PresenceService(session, actor_id=actor).snapshot(now=end))
+    assert results[0] == results[1] == results[2]
+    if hours == 8:
+        assert (results[0].energy, results[0].satiety) == (58, 30)

@@ -151,6 +151,9 @@ ALLOWED: dict[tuple[str, str], str] = {
         "Self-motivated intents verify a memory through its public active-source and retention rules; "
         "the intent domain never writes another domain’s memory."
     ),
+    ("agenda/replan.py", "ling.domains.presence.service"): (
+        "重排只经 PresenceService.snapshot 在提议时刻读取状态，不复制结算规则。"
+    ),
     ("agenda/service.py", "ling.domains.world.service"): (
         "日程通过世界域公开接口读取天气和角色弧线，并委托世界域写入日记。"
     ),

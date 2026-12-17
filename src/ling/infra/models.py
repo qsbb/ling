@@ -1477,6 +1477,9 @@ class PresenceState(Base, TimestampMixin):
     satiety: Mapped[int] = mapped_column(
         Integer, default=70, server_default=sa.text("70")
     )
+    body: Mapped[dict] = mapped_column(
+        JSONB, default=dict, server_default=sa.text("'{}'::jsonb")
+    )
     # 上次结算时间：按经过时间衰减，避免"每次读都扣一次"
     settled_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow
