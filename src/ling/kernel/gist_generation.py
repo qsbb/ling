@@ -8,9 +8,13 @@ from ling.domains.memory.gist_proposal import (
     COMPACT,
     PROMPT,
     REPAIR,
+    RETITLE,
+    Event,
     IncompleteEvidence,
+    Part,
     Proposal,
     compact_part,
+    copied_title,
     needs_compaction,
     validate_proposal,
 )
@@ -45,29 +49,41 @@ async def generate(
                 observe=attempt.observe, on_failure=attempt.failed, recheck_authorization=recheck,
             )
             proposal = gap.corrected(fixed, inputs, previous)
+        async def rewrite(event: Event, *, title: bool) -> Part | None:
+            # Each retry receives only the evidence of the field it is rewriting.
+            # A summary can also depend on the topic, a title cannot use other drafts.
+            await recheck()
+            refs = set(event.title.refs)
+            if not title:
+                refs.update(k for part in event.gist for k in part.refs)
+            failed: list[str] = []
+            attempt.begin("compact")
+            compact = await behavior.request_behavior(
+                router, cfg, profile="memory.extract", prompt=RETITLE if title else COMPACT, require_stop=True,
+                observation={
+                    "persona": observation["persona"], "topic": event.title.text,
+                    "draft": [event.title.text] if title else [part.text for part in event.gist],
+                    "messages": [m for m in observation["messages"] if m["id"] in refs],
+                },
+                on_failure=failed.append, limit=4096, timeout=40, allow_fallback=False,
+                recheck_authorization=recheck, observe=attempt.observe,
+            )
+            if failed:
+                attempt.failed(failed[-1])
+                raise RuntimeError("经历压缩未完成")
+            return compact_part(compact, refs)
+
         events = []
         for event in proposal.events:
+            if copied_title(event, inputs):
+                replacement = await rewrite(event, title=True)
+                if replacement is None:
+                    continue
+                event.title = replacement
+                if copied_title(event, inputs):
+                    raise ValueError("unusable revised title")
             if needs_compaction(event, inputs):
-                # One candidate per request. A compact response cannot clear the recent topic
-                # or silently take credit for a different event in the same slice.
-                await recheck()
-                refs = {k for p in [event.title, *event.gist] for k in p.refs}
-                failed: list[str] = []
-                attempt.begin("compact")
-                compact = await behavior.request_behavior(
-                    router, cfg, profile="memory.extract", prompt=COMPACT, require_stop=True,
-                    observation={
-                        "persona": observation["persona"], "topic": event.title.text,
-                        "draft": [part.text for part in event.gist],
-                        "messages": [m for m in observation["messages"] if m["id"] in refs],
-                    },
-                    on_failure=failed.append, limit=4096, timeout=40, allow_fallback=False,
-                    recheck_authorization=recheck, observe=attempt.observe,
-                )
-                if failed:
-                    attempt.failed(failed[-1])
-                    raise RuntimeError("经历压缩未完成")
-                part = compact_part(compact, refs)
+                part = await rewrite(event, title=False)
                 if part is None:
                     continue
                 event.gist = [part]

@@ -51,20 +51,35 @@ def test_comparison_cannot_unlock_a_story_or_an_unrelated_quote() -> None:
         validate_proposal(extended, {"a": LINE}, set())
 
 
+@pytest.mark.parametrize("position", ["topic", "both", "question", "straight", "full_width"])
 async def test_pair_is_private_question_specific_and_expires(
-    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch,
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch, position: str,
 ) -> None:
     await _publish(logged_in, {"memory": {"gist_mode": "active"}})
     window = await _new_session(logged_in)
-    await submit(logged_in, window, LINE)
+    line = LINE
+    if position == "straight":
+        line = LINE.replace("“", "'").replace("”", "'")
+    elif position == "full_width":
+        line = LINE.replace("“", "＂").replace("”", "＂")
+    await submit(logged_in, window, line)
     router = Router()
     router.result = draft()
+    recent = router.result["recent"]
+    if position != "topic":
+        recent["open_questions"][0]["text"] = f"‘{LEFT}’还是‘{RIGHT}’听起来像低语？"
+        recent["topic"]["text"] = (
+            "想选好电台片头的说法。" if position == "question"
+            else TOPIC.replace("“", "‘").replace("”", "’")
+        )
     monkeypatch.setattr(worker, "_MEMORY_ROUTER", router)
     await worker.handle_memory_gist(await latest())
     async with session_scope() as db:
         state = (await db.scalars(select(MemoryGistBatch))).one()
         recorded = json.dumps(state.recent, ensure_ascii=False)
         assert "电台片头" in recorded and LEFT not in recorded and RIGHT not in recorded
+        assert state.recent["choice"] in state.message_ids
+        assert "候选甲" in recorded and "候选乙" in recorded
         await db.execute(update(Message).where(Message.window_id == window).values(
             created_at=Message.created_at - timedelta(days=7),
         ))
@@ -80,7 +95,8 @@ async def test_pair_is_private_question_specific_and_expires(
         assert LEFT not in prompt and RIGHT not in prompt, question
     selected, prompt = await render(logged_in, window, QUESTION)
     assert selected.meta["recent_selected"] == 1 and LEFT in prompt and RIGHT in prompt
-    assert "门房" not in prompt and LINE not in prompt
+    assert "门房" not in prompt and line not in prompt
+    assert prompt.count(LEFT) == prompt.count(RIGHT) == 1
     async with session_scope() as db:
         params = dict(subject_id=logged_in.subject_id, window_id=window, sources=selected.context_sources)
         assert await projections_current(db, **params)
@@ -88,3 +104,18 @@ async def test_pair_is_private_question_specific_and_expires(
         assert not await projections_current(db, **params)
     _, expired = await render(logged_in, window, QUESTION)
     assert LEFT not in expired and RIGHT not in expired
+
+
+def test_do_not_bind_unrelated_choices_to_a_single_question() -> None:
+    data = draft()
+    other = "封面想选‘横排’还是‘竖排’，哪个更合适？"
+    data["recent"]["open_questions"][0] = {"text": "封面在‘横排’和‘竖排’中如何挑？", "refs": ["b"]}
+    with pytest.raises(ValueError, match="comparison source"):
+        validate_proposal(data, {"a": LINE, "b": other}, set())
+
+
+def test_alternative_labels_are_not_a_general_quote_exception() -> None:
+    data = draft()
+    data["recent"]["open_questions"][0]["text"] = f"要保留‘{LEFT}’吗？"
+    with pytest.raises(ValueError, match="copied source"):
+        validate_proposal(data, {"a": LINE}, set())

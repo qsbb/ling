@@ -13,17 +13,20 @@ from ling.infra.gist_privacy import available_batch
 from ling.infra.models import MemoryGistBatch as Batch
 from ling.infra.models import Message
 
-_QUOTED = re.compile(r'“([^”\n]+)”|「([^」\n]+)」|『([^』\n]+)』|"([^"\n]+)"')
+QUOTED = re.compile(
+    r"""“[^”\n]+”|‘[^’\n]+’|「[^」\n]+」|『[^』\n]+』|"[^"\n]+"|＂[^＂\n]+＂|＇[^＇\n]+＇"""
+    r"""|(?<![a-zA-Z])'[^'\n]+'(?![a-zA-Z])"""
+)
 _CHOICE = re.compile(r"哪(?:一)?(?:句|种|个|段|条)|哪个版本|选(?:甲|乙|哪)|二选一|怎么选")
 _DECLINE = re.compile(r"不要|不用|不必|别(?:说|提|念|读|比较|选)|无需|先不|不想|不问|不再")
 _FILLER = re.compile(r"刚才|刚刚|上面|前面|之前|这两句|那两句|两句|两种|两个|你觉得|你说|到底|还是|的话")
 
 
 def _terms(line: str) -> tuple[str, str] | None:
-    matches = list(_QUOTED.finditer(line))
+    matches = list(QUOTED.finditer(line))
     if len(matches) != 2:
         return None
-    left, right = [next(v for v in m.groups() if v is not None) for m in matches]
+    left, right = [m[0][1:-1] for m in matches]
     if left == right or not all(re.fullmatch(r"[一-鿿a-zA-Z ]{2,16}", t) for t in (left, right)):
         return None
     return left, right
@@ -33,7 +36,7 @@ def _original(text: str) -> tuple[str, str] | None:
     # The question and both literal alternatives must occur in one sentence.
     pairs = [
         terms for line in re.split(r"[。！？!?;；\n]", text)
-        if _CHOICE.search(_QUOTED.sub("", line)) and not _DECLINE.search(line)
+        if _CHOICE.search(QUOTED.sub("", line)) and not _DECLINE.search(line)
         and (terms := _terms(line))
     ]
     return pairs[0] if len(pairs) == 1 else None
@@ -44,10 +47,30 @@ def masked_choice(topic: str, sources: Mapping[str, str]) -> tuple[str, str | No
     if not terms or any(topic.count(t) != 1 for t in terms):
         return topic, None
     candidates = [key for key, text in sources.items() if _original(text) == terms]
-    if len(candidates) != 1:
+    if len(candidates) > 1:
+        raise ValueError("ambiguous comparison source")
+    if not candidates:
         return topic, None
     labels = iter(("候选甲", "候选乙"))
-    return _QUOTED.sub(lambda _: next(labels), topic), candidates[0]
+    return QUOTED.sub(lambda _: next(labels), topic), candidates[0]
+
+
+def mask_recent(fields: list[tuple[str, dict[str, str]]]) -> tuple[list[str], str | None]:
+    """Topic and open questions share at most one transient pair of alternatives."""
+    lines = []
+    alias = None
+    terms: tuple[str, str] | None = None
+    for text, sources in fields:
+        line, source = masked_choice(text, sources)
+        if source is not None:
+            if alias is not None and alias != source:
+                raise ValueError("ambiguous comparison source")
+            alias, terms = source, _terms(text)
+        lines.append(line)
+    # Do not hide a pair in the topic but keep either option in a follow-up.
+    if terms and any(term in line for term in terms for line in lines):
+        raise ValueError("copied source in comparison")
+    return lines, alias
 
 
 def mentions_choice(question: str, topic: str) -> bool:
