@@ -10,7 +10,7 @@ const labels: Record<string, string> = {
   ready: '待继续', thinking: '正在考虑', completed: '已完成', paused: '已暂停', cancelled: '已停止',
   receipt: '等待交付核实', negotiation: '需要协商', review: '需要复核', expired: '已过期', children: '等待助手',
   goal_changed: '等待方向更新', input: '等待补充', budget: '额度用完', delivering: '待交付',
-  pending: '尚未发送', delivered: '已送达', queued: '等待发送', sending: '正在发送', sent: '已发出，送达待确认',
+  permission: '待本人授权', pending: '尚未发送', delivered: '已送达', queued: '等待发送', sending: '正在发送', sent: '已发出，送达待确认',
   unknown: '结果未知', failed: '未成功', blocked: '受限', unsupported: '渠道不支持', stop_unconfirmed: '停止未确认',
   active: '执行中', accepted: '已核对', approval: '等待授权', returned: '待核对', question: '有疑问',
   prepared: '待执行', stopping: '正在停止', discarded: '未采纳', rejected: '已退回',
@@ -160,11 +160,14 @@ function Progress({ item, reload }: { item: Item; reload: () => void }) {
         <label>修订要求和材料<textarea value={text} onChange={e => setText(e.target.value)} /></label>
         <button className={button} disabled={!text.trim()} onClick={() => act('revise',{ text, due: instant(date) })}>
           更新要求{date && '及截止时间'}</button>
-        {item.source === 'chat' && pending === 'none' && <button className={button}
-          onClick={() => act('allow_delivery', { text: 'deliver' })}>授权将成品交付原私聊</button>}
       </div>}
+      {item.source === 'chat' && pending === 'none' && item.state !== 'cancelled' && <button className={button}
+        onClick={() => act('allow_delivery', { text: 'deliver' })}>授权将成品交付原私聊</button>}
       {pending !== 'none' && <div className="work-actions">原会话 · {label(pending)}
-        {['pending','queued'].includes(pending) && <button className={button} onClick={() => act('cancel_notice')}>取消发送</button>}
+        {['permission','blocked','failed','cancelled','unsupported'].includes(pending) && item.state !== 'cancelled' &&
+          <button className={button} onClick={() => act('allow_delivery', { text: item.delivery.mode })}>
+            {item.delivery.mode === 'deliver' ? '授权交付原私聊' : '授权通知原私聊'}</button>}
+        {['pending','queued','permission'].includes(pending) && <button className={button} onClick={() => act('cancel_notice')}>取消发送</button>}
         {['unknown','sent'].includes(pending) && <button className={button} onClick={() => act('reconcile')}>核对回执</button>}
       </div>}
       {detail.attempts.filter(a => !['self','delivery'].includes(a.runner)).map(a => <Branch key={a.id} a={a} act={act} />)}

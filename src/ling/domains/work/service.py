@@ -256,7 +256,7 @@ async def create(
         progress={"material": req.material},
         delivery={
             "mode": req.delivery,
-            "state": "none" if req.delivery == "none" else "pending",
+            "state": "none" if req.delivery == "none" else "permission" if message else "pending",
         },
     )
     db.add(w)
@@ -341,6 +341,34 @@ async def forget_subject(db, subject_id, *, window_id=None, turn_id=None):
             await erase(db, w)
 
 
+def queue_delivery(db, w, ev, now):
+    # The chat turn can record a promise. Only an authenticated grant can dispatch.
+    if w.delivery["state"] == "permission":
+        if w.delivery["mode"] == "deliver":
+            w.state = "permission"
+        return
+    ensure(
+        w.delivery["mode"] != "deliver" or w.delivery["state"] == "pending",
+        "交付约定尚待核实，不能收尾",
+    )
+    if w.delivery["state"] != "pending":
+        return
+    if w.delivery["mode"] == "deliver":
+        w.state = "delivering"
+    a = WorkAttempt(
+        id=new_id("wd"),
+        work_id=w.id,
+        revision=w.revision,
+        epoch=w.epoch,
+        runner="delivery",
+        state="prepared",
+        expires_at=now,
+        package={"ref": ev.seq, "digest": ev.data["digest"]},
+    )
+    db.add(a)
+    w.delivery = {**w.delivery, "state": "queued", "attempt": a.id, "ref": ev.seq}
+
+
 async def control(db, w, c: Command, key, *, message=None, now=None):
     """Caller owns the row lock. Chat may propose changes, never issue grants."""
     now = now or utcnow()
@@ -366,7 +394,9 @@ async def control(db, w, c: Command, key, *, message=None, now=None):
         await erase(db, w)
         return
     ensure(
-        w.state not in TERMINAL or act in {"cancel_notice", "withdraw", "stop_child", "reconcile"}
+        (w.state == "completed" and act == "allow_delivery")
+        or w.state not in TERMINAL
+        or act in {"cancel_notice", "withdraw", "stop_child", "reconcile"}
     )
     if message:
         ensure(
@@ -420,9 +450,20 @@ async def control(db, w, c: Command, key, *, message=None, now=None):
         )
         if act == "allow_delivery":
             ensure(c.text in {"notify", "deliver"})
-            ensure(w.delivery["state"] in {"none", "cancelled", "failed", "blocked", "unsupported"})
+            ensure(w.delivery["mode"] in {"none", c.text}, "请先协商变更原交付方式")
+            ensure(not w.deadline or now < w.deadline, "已超过有效期")
+            ensure(
+                w.delivery["state"]
+                in {"none", "permission", "cancelled", "failed", "blocked", "unsupported"}
+            )
+            ensure(await current(db, w))
+            verified = w.progress.get("verified")
+            ev = await artifact(db, w, verified)
+            ensure(not verified or (ev and ev.seq == w.progress.get("latest")))
             w.delivery = {"mode": c.text, "state": "pending"}
-            if w.state in {"negotiation", "receipt"}:
+            if ev and w.state in {"completed", "permission", "receipt", "negotiation"}:
+                queue_delivery(db, w, ev, now)
+            elif w.state in {"negotiation", "receipt", "permission"}:
                 w.state = "ready"
                 w.wake_at = now
         else:
@@ -467,7 +508,7 @@ async def control(db, w, c: Command, key, *, message=None, now=None):
         w.wake_at = (c.due if act == "reschedule" else now) if w.state == "ready" else None
         if w.delivery["state"] == "queued":
             w.delivery = {"mode": w.delivery["mode"], "state": "pending"}
-        if w.state == "cancelled" and w.delivery["state"] in {"pending", "queued"}:
+        if w.state == "cancelled" and w.delivery["state"] in {"pending", "queued", "permission"}:
             w.delivery = {**w.delivery, "state": "cancelled"}
     record(
         db,

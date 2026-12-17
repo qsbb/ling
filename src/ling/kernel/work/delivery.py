@@ -10,37 +10,13 @@ from ling.contracts.v1 import Origin
 from ling.domains.consent.service import ConsentService
 from ling.domains.conversation.service import ConversationService
 from ling.domains.proactive.service import ProactivityService
-from ling.domains.work.service import artifact, current, ensure, policy, record
+from ling.domains.work.service import artifact, current, policy, record
 from ling.infra.db import session_scope
 from ling.infra.models import DeliveryReceiptRow, Window, WorkAttempt, WorkRow, utcnow
-from ling.infra.security import new_id
 from ling.kernel.private_practice import emergency_stopped
 from ling.ports.channel import OutboundMessage
 from ling.settings.service import published_dialogue_policy
 from ling.settings.user_preferences import effective_user_timezone
-
-
-def queue(db, w, ev, now):
-    ensure(
-        w.delivery["mode"] != "deliver" or w.delivery["state"] == "pending",
-        "交付约定尚待核实，不能收尾",
-    )
-    if w.delivery["state"] != "pending":
-        return
-    if w.delivery["mode"] == "deliver":
-        w.state = "delivering"
-    a = WorkAttempt(
-        id=new_id("wd"),
-        work_id=w.id,
-        revision=w.revision,
-        epoch=w.epoch,
-        runner="delivery",
-        state="prepared",
-        expires_at=now,
-        package={"ref": ev.seq, "digest": ev.data["digest"]},
-    )
-    db.add(a)
-    w.delivery = {**w.delivery, "state": "queued", "attempt": a.id, "ref": ev.seq}
 
 
 def settle(db, w, a, state, now, **receipt):

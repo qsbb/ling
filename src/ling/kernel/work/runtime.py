@@ -22,6 +22,7 @@ from ling.domains.work.service import (
     digest,
     ensure,
     policy,
+    queue_delivery,
     record,
     serialize,
     update_progress,
@@ -290,7 +291,7 @@ async def apply(db, w, a, d, now):
         plan.bind(w, d.step, ev.seq, fp)
         if d.step:
             await children.invalidate(db, w)
-        update_progress(w, latest=ev.seq)
+        update_progress(w, latest=ev.seq, verified=None)
         observe(w, {"saved": ev.seq, "digest": fp})
         await experience(db, w, a, now, "已保存并逐字读回一版文字", ev)
     elif d.action in {"read", "check", "submit"}:
@@ -306,7 +307,8 @@ async def apply(db, w, a, d, now):
                 "请先核对或停止委派",
             )
             ensure(plan.sufficient(p), "计划中仍有未核验的步骤")
-            delivery.queue(db, w, ev, now)
+            queue_delivery(db, w, ev, now)
+            update_progress(w, verified=ev.seq)
             if w.delivery["mode"] != "deliver":
                 w.state = "completed"
             w.wake_at = None
