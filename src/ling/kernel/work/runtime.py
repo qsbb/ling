@@ -11,7 +11,6 @@ from sqlalchemy import select
 
 from ling.domains.activity.service import ActivityService
 from ling.domains.memory.self_timeline import SelfTimelineService
-from ling.domains.persona.service import PersonaIdSnapshot, PersonaService
 from ling.domains.presence.service import PresenceService
 from ling.domains.work import plan
 from ling.domains.work.contracts import Decision
@@ -31,10 +30,9 @@ from ling.infra.db import session_scope
 from ling.infra.models import WorkAttempt, WorkEvent, WorkRow, utcnow
 from ling.infra.security import new_id
 from ling.kernel.behavior import request_behavior
-from ling.kernel.independent_activity import _life_persona
 from ling.kernel.private_practice import emergency_stopped
 from ling.kernel.solitude import config
-from ling.kernel.work import children, delivery
+from ling.kernel.work import boundaries, children, delivery
 from ling.settings.service import published_life_policy
 
 logger = logging.getLogger(__name__)
@@ -151,10 +149,14 @@ async def claim(settings, now):
         )
         if not w:
             return
+        attention = await boundaries.attention(db, actor, now)
+        if attention is None:
+            return
         from ling.domains.work.service import refresh_sources
 
         await refresh_sources(db, w, now)
-        if not await current(db, w):
+        permit = boundaries.permit(settings, w)
+        if permit is None or not await current(db, w):
             w.state = "blocked"
         elif w.deadline and w.deadline <= now:
             w.state = "expired"
@@ -173,7 +175,7 @@ async def claim(settings, now):
             record(db, w, w.state)
             return
         cfg = await config(db, settings)
-        persona = await PersonaService(db).get_or_none(PersonaIdSnapshot(cfg.persona_id))
+        persona, person_revision = await boundaries.persona_view(db, cfg)
         presence = await PresenceService(
             db, actor_id=actor, policy=await published_life_policy(db)
         ).snapshot(now=now)
@@ -195,7 +197,13 @@ async def claim(settings, now):
             runner="self",
             created_at=now,
             expires_at=w.wake_at,
-            package={"config": cfg.revision, "policy": rev},
+            package={
+                "config": cfg.revision,
+                "policy": rev,
+                "persona": person_revision,
+                "focus": attention,
+                "permit": permit,
+            },
         )
         db.add(a)
         update_progress(w, attempt=a.id)
@@ -203,7 +211,7 @@ async def claim(settings, now):
             w.id,
             a.id,
             cfg,
-            {**_life_persona(persona), "生活": asdict(presence), **view},
+            {**persona, "生活": asdict(presence), **view},
         )
 
 
@@ -222,7 +230,7 @@ async def apply(db, w, a, d, now):
     if d.action in {"delegate", "reply", "review", "dismiss"} or (
         d.action == "wait" and d.condition == "children"
     ):
-        await children.manage(db, w, d, now)
+        await children.manage(db, w, d, now, permit=a.package["permit"])
     elif d.action == "switch":
         choices = await plan.choices(db, w, now)
         ensure(any(item["id"] == d.target for item in choices))
@@ -386,7 +394,7 @@ async def advance(settings, router, *, clock=utcnow):
         if await refresh_sources(db, w, now):
             a.state = "discarded"
             return True
-        if not await current(db, w) or emergency_stopped(settings) or not opt.enabled:
+        if not await current(db, w) or boundaries.permit(settings, w) is None or not opt.enabled:
             w.state = "blocked"
         elif w.deadline and w.deadline <= now:
             w.state = "expired"
@@ -394,7 +402,13 @@ async def advance(settings, router, *, clock=utcnow):
             rev != a.package["policy"]
             or a.expires_at <= now
             or (await config(db, settings)).revision != cfg.revision
+            or boundaries.permit(settings, w) != a.package["permit"]
+            or (await boundaries.persona_view(db, cfg))[1] != a.package["persona"]
+            or await boundaries.attention(db, w.actor_id, now) != a.package["focus"]
+            or await plan.goal(db, w) != view["方向"]
+            or not await children.reports_current(db, w, view["委派"])
         ):
+            a.state = "discarded"
             w.state = "ready"
             w.wake_at = now
             record(db, w, "outdated")
@@ -426,17 +440,17 @@ async def advance(settings, router, *, clock=utcnow):
         return True
 
 
-async def run(stop, settings, router):
+async def run(stop, settings, current_router):
     async with asyncio.TaskGroup() as group:
         for _ in range(3):
-            group.create_task(children.pump(stop, settings, router))
-        await _parent(stop, settings, router)
+            group.create_task(children.pump(stop, settings, current_router))
+        await _parent(stop, settings, current_router)
 
 
-async def _parent(stop, settings, router):
+async def _parent(stop, settings, current_router):
     while not stop.is_set():
         try:
-            if await delivery.dispatch(settings) or await advance(settings, router):
+            if await delivery.dispatch(settings) or await advance(settings, current_router()):
                 await asyncio.sleep(0)
                 continue
         except Exception as exc:

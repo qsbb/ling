@@ -13,7 +13,7 @@ from ling.domains.proactive.service import ProactivityService
 from ling.domains.work.service import artifact, current, policy, record
 from ling.infra.db import session_scope
 from ling.infra.models import DeliveryReceiptRow, Window, WorkAttempt, WorkRow, utcnow
-from ling.kernel.private_practice import emergency_stopped
+from ling.kernel.work.boundaries import permit
 from ling.ports.channel import OutboundMessage
 from ling.settings.service import published_dialogue_policy
 from ling.settings.user_preferences import effective_user_timezone
@@ -43,7 +43,7 @@ def settle(db, w, a, state, now, **receipt):
 async def allowed(db, w, settings, now):
     if (
         not await current(db, w)
-        or emergency_stopped(settings)
+        or permit(settings, w) is None
         or (w.deadline and now >= w.deadline)
     ):
         return False

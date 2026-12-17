@@ -41,3 +41,101 @@ async def test_promised_delivery_requires_grant_then_receipt(logged_in, endpoint
         assert msg.text == (
             "第一站夜空" if mode == "deliver" else "已完成「" + row.objective + "」"
         )
+
+
+async def test_refresh_persona_mid_decision(logged_in):
+    from tests.integration.test_work import post
+
+    e = logged_in
+
+    async def activate(marker):
+        item = await e.client.post(
+            "/v1/personas", json={"display_name": marker, "system_prompt": marker}
+        )
+        pid = item.json()["persona_id"]
+        assert (await e.client.post(f"/v1/personas/{pid}/activate")).is_success
+
+    await activate("喜欢写远方的旧站")
+    wid = (await post(e, dict(objective="短篇")))["id"]
+    await advance(e.settings, Model(dict(action="write", text="昨天的草稿")))
+    ref = (await get(e, wid))["latest"]
+
+    async def switch():
+        await activate("喜欢听车站的雨")
+        return dict(action="write", text="过时的想法")
+
+    m = Model(switch, dict(action="write", text="雨声"))
+    assert await advance(e.settings, m)
+    assert (await get(e, wid))["latest"] == ref
+    assert await advance(e.settings, m)
+    assert "喜欢写远方的旧站" in str(m.inputs[0]) and "喜欢写远方的旧站" not in str(m.inputs[1])
+    assert "喜欢听车站的雨" in str(m.inputs[1]) and "昨天的草稿" in str(m.inputs[1])
+    assert "过时的想法" not in str(m.inputs[1])
+    assert (await get(e, wid))["latest"] != ref
+
+
+async def test_user_interruption_and_scoped_stop(logged_in):
+    from ling.kernel.tool_view import EMERGENCY_STOP_FILENAME, EmergencyStopRegistry
+    from tests.integration.test_work import post
+
+    e = logged_in
+    win = (await e.client.post("/v1/sessions", json={"title": "原会话"})).json()["session_id"]
+    wid = (await post(e, dict(objective="等待我说完", window_id=win)))["id"]
+
+    async def speak():
+        await wiring._web_turn(e, text="打断一下，别的窗口私事")
+        return dict(action="write", text="迟到的作品")
+
+    registry = EmergencyStopRegistry(e.settings.data_dir / EMERGENCY_STOP_FILENAME)
+
+    async def change():
+        registry.activate(win)
+        registry.clear(win)
+        return dict(action="write", text="已过期的决定")
+
+    m = Model(speak, change, dict(action="write", text="有效作品"))
+    for _ in range(2):
+        assert await advance(e.settings, m)
+        assert (await get(e, wid))["latest"] is None
+    assert await advance(e.settings, m)
+    assert "别的窗口私事" not in str(m.inputs)
+    assert (await get(e, wid))["latest"]
+
+
+async def test_competing_initiatives_cannot_both_start(logged_in):
+    import asyncio
+
+    from ling.infra.models import IntentRow, utcnow
+    from ling.kernel.independent_activity import consider
+    from tests.integration.test_solitude import _start
+
+    e = logged_in
+    now = utcnow()
+    first = await _start(e, now)
+    waiting = asyncio.Event()
+    finished = asyncio.Event()
+
+    async def late():
+        waiting.set()
+        await finished.wait()
+        return dict(action="act", goal="重复活动")
+
+    task = asyncio.create_task(consider(e.settings, Model(late), now=now, **first))
+    await asyncio.wait_for(waiting.wait(), 4)
+    try:
+        await consider(
+            e.settings,
+            Model(dict(action="work", goal="日记", direction="观察小城")),
+            now=now,
+            **first,
+        )
+    finally:
+        finished.set()
+        await task
+    async with session_scope() as db:
+        w = (await db.scalars(select(WorkRow))).one()
+        assert w.objective == "日记" and w.source["goal"]
+        assert not await db.scalar(select(IntentRow.id).where(IntentRow.goal == "重复活动"))
+    repeat = Model(dict(action="act", goal="重放"))
+    await consider(e.settings, repeat, now=now, **first)
+    assert not repeat.inputs

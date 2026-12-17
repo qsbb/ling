@@ -263,6 +263,17 @@ async def offer(session: AsyncSession, *, actor: str, activity_id: str, now: dat
     )
 
 
+async def _initiative_taken(session, actor, source):
+    from ling.domains.work import service as work
+    from ling.infra.models import WorkRow
+
+    return await session.scalar(select(IntentRow.id).where(
+        IntentRow.actor_id == actor, IntentRow.dedupe_key == f"initiative:{source}",
+    )) or await session.scalar(select(WorkRow.id).where(
+        WorkRow.actor_id == actor, WorkRow.request_key == work.digest([actor, None, None, ["life", source]]),
+    ))
+
+
 async def consider(
     settings: Settings, router: ModelRouter | None, *, source_activity_id: str, now: datetime,
     reflection_generation: int | None = None,
@@ -285,12 +296,7 @@ async def consider(
         ):
             return
         ref, title = f"segment:{segment.id}", segment.title
-        if await session.scalar(
-            select(IntentRow.id).where(
-                IntentRow.actor_id == settings.actor_id,
-                IntentRow.dedupe_key == f"initiative:{source_activity_id}",
-            )
-        ):
+        if await _initiative_taken(session, settings.actor_id, source_activity_id):
             return
         from ling.domains.work import service as work
 
@@ -352,6 +358,9 @@ async def consider(
         return
     async with session_scope() as session:
         from ling.domains.intent.self_source import source_visibility
+        await work.serialize(session, "initiative:" + source_activity_id)
+        if await _initiative_taken(session, settings.actor_id, source_activity_id):
+            return
         if menu.prior and not await solitude.same_menu(session, settings, await solitude.config(session, settings), menu):
             return
         if not await source_visibility(session, actor=settings.actor_id, ref=ref, window_id=None, subject_id=None, kind="act"):
@@ -361,16 +370,10 @@ async def consider(
         if choice["action"] == "work":
             from ling.domains.work.contracts import Request
 
-            if len(goal) <= 800:
+            if len(goal) <= 800 and (await work.policy(session, settings.actor_id))[1].enabled:
                 from ling.domains.goals.service import GoalsService
-                from ling.infra.models import WorkRow
 
-                await work.serialize(session, "initiative:" + source_activity_id)
                 key = ["life", source_activity_id]
-                if await session.scalar(select(WorkRow.id).where(
-                    WorkRow.request_key == work.digest([settings.actor_id, None, None, key])
-                )):
-                    return
                 direction = choice.get("direction")
                 goal_id = choice.get("goal_id")
                 if isinstance(direction, str) and direction.strip():
@@ -378,7 +381,7 @@ async def consider(
                         title=direction, horizon="long"
                     )
                     goal_id = item.goal_id
-                elif goal_id not in {g["id"] for g in clues["长期方向"]}:
+                elif not isinstance(goal_id, str) or goal_id not in {g["id"] for g in clues["长期方向"]}:
                     goal_id = None
                 await work.create(session, settings.actor_id, None, key,
                                   Request(objective=goal, goal_id=goal_id), segment=ref, now=now)

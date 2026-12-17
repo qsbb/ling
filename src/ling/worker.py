@@ -7897,7 +7897,7 @@ async def run_forever(poll_seconds: float = 2.0) -> None:
     from ling.kernel.onebot_ipc import report_worker
     from ling.kernel.work.runtime import run as run_work
 
-    work_task = asyncio.create_task(run_work(stop, settings, _MEMORY_ROUTER), name="work-worker")
+    work_task = asyncio.create_task(run_work(stop, settings, lambda: _MEMORY_ROUTER), name="work-worker")
     intake_sync = asyncio.create_task(run_sync(settings), name="onebot-intake-worker")
     onebot_reports = asyncio.create_task(report_worker(settings), name="onebot-ipc-worker")
     media_task = asyncio.create_task(

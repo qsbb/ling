@@ -23,9 +23,8 @@ from ling.infra.db import session_scope
 from ling.infra.models import WorkAttempt, WorkRow, utcnow
 from ling.infra.security import new_id
 from ling.kernel.behavior import request_behavior
-from ling.kernel.private_practice import emergency_stopped
 from ling.kernel.solitude import config
-from ling.kernel.work import external
+from ling.kernel.work import boundaries, external
 
 logger = logging.getLogger(__name__)
 LIMIT = 4
@@ -72,7 +71,22 @@ async def context(db, w):
     ]
 
 
-async def manage(db, w, d, now):
+async def reports_current(db, w, items):
+    for item in items:
+        if "digest" not in item:
+            continue
+        a = await db.get(WorkAttempt, item["id"])
+        if not a or a.state != item["state"] or not await external.authorized(db, w, a):
+            return False
+        if (
+            a.receipt.get("digest") != item["digest"]
+            or digest(a.receipt.get("report")) != item["digest"]
+        ):
+            return False
+    return True
+
+
+async def manage(db, w, d, now, *, permit):
     if d.action == "delegate":
         ensure(d.runner in await available(db, w) and d.text and len(d.text) <= 1200)
         signature = plan.resolve(w.progress, d.step)
@@ -87,6 +101,7 @@ async def manage(db, w, d, now):
             "ref": d.ref,
             "base": digest(material),
             "policy": rev,
+            "permit": permit,
             "calls": 0,
             "plan": signature,
         }
@@ -196,7 +211,8 @@ async def valid(db, w, a, settings, now):
         and w.state
         in {"ready", "thinking", "children", "input", "budget", "goal_changed", "review"}
         and a.expires_at > now
-        and not emergency_stopped(settings)
+        and a.package.get("permit") is not None
+        and boundaries.permit(settings, w) == a.package["permit"]
         and (not w.deadline or now < w.deadline)
         and opt.enabled
         and rev == a.package.get("policy")
@@ -309,9 +325,10 @@ async def advance(settings, router, *, clock=utcnow):
     return True
 
 
-async def pump(stop, settings, router):
+async def pump(stop, settings, current_router):
     while not stop.is_set():
         try:
+            router = current_router()
             if router and await advance(settings, router):
                 continue
         except Exception as exc:
