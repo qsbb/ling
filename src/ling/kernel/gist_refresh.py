@@ -105,7 +105,7 @@ async def run(
         proposal = validate_proposal(output, inputs, set(previous), before_compaction=True)
         events = []
         for event in proposal.events:
-            if needs_compaction(event):
+            if needs_compaction(event, inputs):
                 # One candidate per request. A compact response cannot clear the recent topic
                 # or silently take credit for a different event in the same slice.
                 async with session_scope() as db:
@@ -123,7 +123,7 @@ async def run(
                         "persona": persona, "topic": event.title.text,
                         "messages": [m for m in observation["messages"] if m["id"] in refs],
                     },
-                    on_failure=failed.append, limit=1024, timeout=20,
+                    on_failure=failed.append, limit=2048, timeout=20, allow_fallback=False,
                 )
                 if failed:
                     raise RuntimeError("经历压缩未完成")

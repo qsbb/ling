@@ -307,11 +307,17 @@ async def test_restore_marker_clears_uncited_dependency(logged_in: TestEnv, monk
         assert await db.scalar(select(Message.id).where(Message.text == RAW, Message.memory_hidden_at.is_(None)))
 
 
+@pytest.mark.parametrize(("source", "candidate"), [
+    (RAW, "花了二十分钟去看旧书店旁的灯影。"),
+    ("下午四点才下班，去了书店外看倒影。", "下午四点绕路看倒影。"),
+    ("下班专程去旧书店外欣赏积水映出的路灯。", "下班专程去旧书店外欣赏积水映出的路灯！"),
+])
 async def test_precision_in_gist_gets_compacted_per_event(
-    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch,
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch, source: str, candidate: str,
 ) -> None:
-    await start(logged_in)
-    first = proposal("花了二十分钟去看旧书店旁的灯影。")
+    await _publish(logged_in, {"memory": {"gist_mode": "active"}})
+    await submit(logged_in, await _new_session(logged_in), source)
+    first = proposal(candidate)
     second = proposal("雨后走路会留意脚下的水光。")["events"][0]
     second["title"]["text"] = "路面上的光"
     first["events"].append(second)
@@ -334,8 +340,15 @@ async def test_precision_in_gist_gets_compacted_per_event(
 
 
 def test_compact_shape_and_precision() -> None:
-    from ling.domains.memory.gist_proposal import compact_part
+    from ling.domains.memory.gist_proposal import compact_part, needs_compaction
 
+    texts = {"a": "改成明天去桥下，改走东门。"}
+    copied = proposal("改成明天去桥下！改走东门")
+    prepared = validate_proposal(copied, texts, set(), before_compaction=True)
+    assert needs_compaction(prepared.events[0], texts)
+    assert not needs_compaction(prepared.events[0])
+    with pytest.raises(ValueError, match="copied source"):
+        validate_proposal(copied, texts, set())
     assert compact_part({}, {"a"}) is None
     for bad in (
         {"回忆": "只写正文"},
