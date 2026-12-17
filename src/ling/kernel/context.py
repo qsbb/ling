@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from sqlalchemy import select, union_all
+from sqlalchemy import text as sql_text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 
@@ -2352,6 +2353,9 @@ class ContextCompiler:
                     bind = bind.engine
                 if isinstance(bind, AsyncEngine):
                     async with AsyncSession(bind) as recall_session, recall_session.begin():
+                        # 统计信息更新后，多层来源校验可能触发耗时的 JIT 编译。
+                        # 只影响本次独立召回，提交或回滚后恢复连接原值。
+                        await recall_session.execute(sql_text("SET LOCAL jit = off"))
                         memory = MemoryService(
                             recall_session, policy=self._memory_policy, config=self._model_config,
                             secret_reader=self._secret_reader,
