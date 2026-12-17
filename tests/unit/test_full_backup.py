@@ -157,3 +157,29 @@ def test_rollback_accepts_effective_source_migrations_setting(
     else:
         with pytest.raises(BackupError, match="运行状态与当前 Compose 配置不同"):
             verify_rollback_target(stack, original)
+
+
+def test_recovery_refuses_to_open_an_old_schema_without_gist_decisions(monkeypatch, tmp_path):
+    marker = {"event_id": "gist_example", "action": "remove"}
+
+    class Source:
+        def run(self, *args):
+            query = args[-1]
+            if "to_regclass" in query:
+                assert "memory_gist_decisions" in query
+                return "f|f|f|f|t"
+            assert "FROM memory_gist_decisions" in query
+            return json.dumps([marker])
+
+    state = restore_full.collect_memory_privacy(Source())
+    assert state["decisions"] == [marker]
+    calls = []
+
+    def docker(*args):
+        calls.append(args)
+        return "f"
+
+    monkeypatch.setattr(restore_full, "docker", docker)
+    with pytest.raises(BackupError, match="恢复已停止"):
+        restore_full.replay_memory_privacy("stage", tmp_path, "image", {}, state)
+    assert len(calls) == 1 and "memory_gist_decisions" in calls[0][-1]

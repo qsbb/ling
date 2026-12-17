@@ -292,8 +292,10 @@ def read_archived_settings(stage: Path) -> tuple[dict[str, str], dict[str, str]]
     if not isinstance(settings, dict):
         raise BackupError("备份部署配置无效")
     app, postgres = settings.get("app"), settings.get("postgres")
+    if not isinstance(app, dict) or not isinstance(postgres, dict):
+        raise BackupError("备份部署配置无效")
     for values in (app, postgres):
-        if not isinstance(values, dict) or any(
+        if any(
             not SETTINGS_KEY.fullmatch(key) or not isinstance(value, str) or "\0" in value
             for key, value in values.items()
         ):
@@ -330,9 +332,10 @@ def collect_memory_privacy(stack: Stack) -> dict[str, Any]:
                EXISTS(SELECT 1 FROM information_schema.columns
                       WHERE table_schema = 'public' AND table_name = 'subjects'
                         AND column_name = 'forget_generation'),
-               to_regclass('memory_import_forget_markers') IS NOT NULL
+               to_regclass('memory_import_forget_markers') IS NOT NULL,
+               to_regclass('memory_gist_decisions') IS NOT NULL
     """)
-    has_markers, has_message_flags, has_generations, has_import_markers = available.split("|")
+    has_markers, has_message_flags, has_generations, has_import_markers, has_decisions = available.split("|")
     sources = []
     if has_markers == "t":
         sources = json.loads(query("""
@@ -360,6 +363,12 @@ def collect_memory_privacy(stack: Stack) -> dict[str, Any]:
         """))
         if imports:
             state["imports"] = imports
+    if has_decisions == "t":
+        decisions = json.loads(query("""
+            SELECT COALESCE(json_agg(marker), '[]') FROM memory_gist_decisions AS marker
+        """))
+        if decisions:
+            state["decisions"] = decisions
     return state
 
 
@@ -371,6 +380,8 @@ def replay_memory_privacy(
     check_tables = "SELECT to_regclass('memory_source_forget_markers') IS NOT NULL"
     if state.get("imports"):
         check_tables += " AND to_regclass('memory_import_forget_markers') IS NOT NULL"
+    if state.get("decisions"):
+        check_tables += " AND to_regclass('memory_gist_decisions') IS NOT NULL"
     compatible = docker(
         "exec", container, "psql", "-U", "ling", "-d", "ling", "-At",
         "-v", "ON_ERROR_STOP=1", "-c", check_tables,

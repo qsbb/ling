@@ -1337,6 +1337,22 @@ class OutboxEvent(Base):
     )
 
 
+class MemoryGistDecision(Base):
+    """A content-free fence against restoring an older, superseded understanding."""
+
+    __tablename__ = "memory_gist_decisions"
+    __table_args__ = (Index("ix_gist_decision_sources", "sources", postgresql_using="gin"),)
+
+    event_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    batch_id: Mapped[str] = mapped_column(String(64))
+    subject_id: Mapped[str] = mapped_column(String(64), index=True)
+    window_id: Mapped[str] = mapped_column(String(64))
+    through: Mapped[int] = mapped_column(Integer)
+    action: Mapped[str] = mapped_column(String(16))
+    sources: Mapped[list[str]] = mapped_column(ARRAY(String(64)))
+    changed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
 class MemorySourceForgetMarker(Base):
     """Content-free record that survives clearing the original transcript."""
 

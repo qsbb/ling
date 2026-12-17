@@ -231,6 +231,9 @@ async def change(key: str, body: Change, auth: SameOriginWrite, session: DbSessi
         if not episode or not await forget_source(session, subject_id=subject, memory_id=episode):
             raise _missing()
         return {"forgotten": True}
+    from ling.domains.memory.gist_decisions import remember_decision
+
+    await remember_decision(session, item, batch, body.action, refs)
     if batch.kind == "confirmed" and body.action == "correct":
         if not body.title or not body.gist:
             raise _invalid()

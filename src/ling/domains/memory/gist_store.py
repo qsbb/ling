@@ -114,7 +114,13 @@ async def schedule(
     if await session.scalar(select(Batch.id).where(*scope, Batch.message_ids.contains([source.id])).limit(1)):
         return None
     from ling.domains.memory.recall import platform_proof
+    from ling.infra.models import MemoryGistDecision
 
+    if await session.scalar(select(MemoryGistDecision.event_id).where(
+        MemoryGistDecision.subject_id == subject_id, MemoryGistDecision.window_id == window.id,
+        MemoryGistDecision.sources.contains([source.id]),
+    ).limit(1)):
+        return None
     proof = await platform_proof(session, window, subject_id)
     if proof is None:
         return None

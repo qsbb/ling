@@ -8,6 +8,7 @@ from sqlalchemy import any_, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.memory.experience import has_forward_preview
+from ling.domains.memory.gist_decisions import blocked_for_rebuild
 from ling.domains.memory.gist_store import TOPIC, enqueue, schedule
 from ling.domains.memory.purge import has_open_purge
 from ling.infra.gist_privacy import PRIVATE, available_batch, not_folded
@@ -127,6 +128,7 @@ async def prepare_history(db: AsyncSession, subject: str, policy: MemoryPolicy) 
             MemoryEpisode.subject_id == subject, MemoryEpisode.window_id == Window.id,
             MemoryEpisode.turn_id == Message.turn_id, MemoryEpisode.archived_at.is_(None),
             MemoryEpisode.source_visibility == Window.visibility,
+            ~blocked_for_rebuild(subject),
             ~select(Batch.id).where(
                 Batch.subject_id == subject, Message.id == any_(Batch.message_ids),
             ).correlate(Message).exists(),

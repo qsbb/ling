@@ -8,6 +8,7 @@ from sqlalchemy import any_, func, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.memory.experience import has_forward_preview
+from ling.domains.memory.gist_decisions import blocked_for_rebuild
 from ling.domains.memory.gist_store import TOPIC, schedule
 from ling.domains.memory.purge import current_generation, has_open_purge
 from ling.infra.gist_privacy import PRIVATE
@@ -43,6 +44,7 @@ def _eligible(subject: str, policy: MemoryPolicy, through: datetime):
         Window.recovery_owner_subject_id.is_(None), Message.role == "user", active_message(),
         Message.recovery_record_only.is_(False), Message.created_at <= through,
         Message.created_at > utcnow() - timedelta(days=policy.max_retention_days), episode, ~covered,
+        ~blocked_for_rebuild(subject),
     )
 
 

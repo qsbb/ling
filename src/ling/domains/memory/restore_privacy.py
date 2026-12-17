@@ -10,6 +10,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.memory.forget_source import apply_import_forget, apply_source_forget
+from ling.domains.memory.gist_decisions import Decision, restore_decision
 from ling.domains.memory.purge import purge_subject, request_purge
 from ling.infra.models import MemorySourceForgetMarker, Message, Subject, Window
 
@@ -37,6 +38,7 @@ class ForgetState(BaseModel):
 
     sources: list[ForgottenSource] = Field(default_factory=list)
     imports: list[ForgottenImport] = Field(default_factory=list)
+    decisions: list[Decision] = Field(default_factory=list)
     generations: dict[str, int] = Field(default_factory=dict)
 
 
@@ -72,6 +74,9 @@ async def replay_forgetting(session: AsyncSession, state: ForgetState) -> None:
 
     for imported in state.imports:
         await apply_import_forget(session, **imported.model_dump())
+
+    for decision in sorted(state.decisions, key=lambda d: d.through):
+        await restore_decision(session, decision)
 
 
 async def _run(state: ForgetState) -> None:
