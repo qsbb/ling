@@ -221,7 +221,17 @@ async def valid(db, w, a, settings, now):
         and a.revision == w.revision
         and plan.matches(w, a)
         and w.state
-        in {"ready", "thinking", "children", "input", "budget", "goal_changed", "review", "tool"}
+        in {
+            "ready",
+            "thinking",
+            "children",
+            "input",
+            "budget",
+            "goal_changed",
+            "knowledge_changed",
+            "review",
+            "tool",
+        }
         and a.expires_at > now
         and a.package.get("permit") is not None
         and boundaries.permit(settings, w) == a.package["permit"]

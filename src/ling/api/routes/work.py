@@ -43,7 +43,13 @@ async def access(db, auth, settings, wid, *, lock=False):
 
 async def summary(db, w, *, stale=False):
     p = {} if stale else await service.progress_view(db, w)
+    watch = p.get("watch")
     return dict(
+        waiting=(
+            {k: watch.get(k) for k in ("condition", "query", "until")}
+            if watch and w.state in {"paused", "goal_changed", "knowledge_changed"}
+            else None
+        ),
         id=w.id,
         objective="引用资料已变动" if stale else w.objective,
         sources_changed=stale,

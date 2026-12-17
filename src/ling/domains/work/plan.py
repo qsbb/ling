@@ -258,18 +258,60 @@ def repeat(w, now, *, skipped=False):
     return True
 
 
-async def wake_conditions(db, actor, now):
+def search_stamp(obs):
+    # Equal relevance scores can produce a different order for the same result.
+    return digest({item["id"]: item for item in obs["items"]})
+
+
+def wait_for_change(w, d, view, now):
+    """Remember the scope that produced the observation, not a model-supplied query."""
+    ensure(not d.until or d.until > now, "等待上限必须是将来时刻")
+    until = min((v for v in (d.until, w.deadline) if v), default=None)
+    watch = {"condition": d.condition, "until": until.isoformat() if until else None}
+    if d.condition == "knowledge_changed":
+        obs = w.progress.get("observation")
+        ensure(
+            obs and obs.get("tool") == "search" and obs == view["上一步观察"],
+            "请先实际查阅要等待的共享资料",
+        )
+        watch.update(query=obs["query"], stamp=search_stamp(obs))
+    else:
+        ensure(view["方向"], "没有关联方向")
+        watch.update(stamp=digest(view["方向"]))
+    update_progress(w, watch=watch)
+    w.state = d.condition
+    w.wake_at = next_check(now, until)
+
+
+def next_check(now, until):
+    check = now + timedelta(minutes=1)
+    return min(until, check) if until else check
+
+
+def release_wait(db, w, now, event, obs):
+    update_progress(w, watch=None, goal_stamp=None, observation=obs)
+    w.state = "ready"
+    w.wake_at = now
+    record(db, w, event)
+
+
+async def wake_conditions(db, actor, now, *, lookup):
+    from ling.domains.work.service import origin_current
+
+    conditions = ("goal_changed", "knowledge_changed")
+    check_due = WorkRow.wake_at.is_(None) | (WorkRow.wake_at <= now)
     q = (
         select(WorkRow)
         .where(
             WorkRow.actor_id == actor,
-            WorkRow.state.in_(("goal_changed", "input", "children", "ready")),
+            WorkRow.state.in_((*conditions, "input", "children", "ready")),
             (WorkRow.state == "goal_changed")
             | (WorkRow.deadline <= now)
+            | ((WorkRow.state == "knowledge_changed") & check_due)
             | (
                 WorkRow.state.in_(("input", "children"))
                 & (WorkRow.progress["knowledge"] != {})
-                & (WorkRow.wake_at.is_(None) | (WorkRow.wake_at <= now))
+                & check_due
             ),
         )
         .with_for_update(skip_locked=True)
@@ -279,16 +321,33 @@ async def wake_conditions(db, actor, now):
             w.state = "expired"
             w.epoch += 1
             w.wake_at = None
+            update_progress(w, watch=None, goal_stamp=None)
             record(db, w, "expired")
             continue
-        if w.progress.get("knowledge") and (not w.wake_at or w.wake_at <= now):
+        due = not w.wake_at or w.wake_at <= now
+        if due:
+            if not await origin_current(db, w):
+                w.state = "blocked"
+                w.wake_at = None
+                record(db, w, "blocked")
+                continue
             if await refresh_sources(db, w, now):
                 continue
-            w.wake_at = now + timedelta(minutes=1)
-        if w.state == "goal_changed" and digest(await goal(db, w)) != w.progress.get("goal_stamp"):
-            w.state = "ready"
-            w.wake_at = now
-            record(db, w, "goal_changed")
+        watch = w.progress.get("watch") or {}
+        until = datetime.fromisoformat(watch["until"]) if watch.get("until") else None
+        if due:
+            w.wake_at = next_check(now, until)
+        if w.state not in conditions:
+            continue
+        query = {"query": watch["query"]} if watch.get("query") else {}
+        if until and now >= until:
+            release_wait(db, w, now, "wait_elapsed", {"wait_elapsed": w.state, **query})
+        elif w.state == "goal_changed":
+            if digest(await goal(db, w)) != watch.get("stamp", w.progress.get("goal_stamp")):
+                release_wait(db, w, now, "goal_updated", {"goal_changed": True})
+        elif query and search_stamp(await lookup(db, watch["query"])) != watch["stamp"]:
+            # Only actual search actions bring new excerpts into a model input.
+            release_wait(db, w, now, "knowledge_updated", {"knowledge_changed": True, **query})
 
 
 async def life_view(db, actor, now, *, lock=False):

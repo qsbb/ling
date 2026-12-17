@@ -760,11 +760,20 @@ async def control(
             w.deadline = c.due or w.deadline
         if act == "answer":
             update_progress(w, answer=c.text, question_id=None, question=None)
+        if act in {"reschedule", "cancel"}:
+            update_progress(w, watch=None, goal_stamp=None)
+        if act == "pause" and w.state == "goal_changed" and not w.progress.get("watch"):
+            update_progress(
+                w, watch={"condition": "goal_changed", "stamp": w.progress.get("goal_stamp")}
+            )
         w.epoch += 1
         w.state = {"pause": "paused", "cancel": "cancelled"}.get(act, "ready")
         if act == "resume" and w.progress.get("question_id"):
             w.state = "input"
         w.wake_at = (c.due if act == "reschedule" else now) if w.state == "ready" else None
+        if act == "resume" and w.progress.get("watch"):
+            w.state = w.progress["watch"]["condition"]
+            w.wake_at = now
         if w.delivery["state"] == "queued":
             w.delivery = {"mode": w.delivery["mode"], "state": "pending"}
         if w.state == "cancelled" and w.delivery["state"] in {"pending", "queued", "permission"}:

@@ -153,7 +153,7 @@ class Decision(Strict):
     until: AwareDatetime | None = None
     runner: Literal["internal", "codex", "dsh", "pi"] | None = None
     target: str | None = Field(default=None, max_length=64)
-    condition: Literal["input", "children", "goal_changed"] | None = None
+    condition: Literal["input", "children", "goal_changed", "knowledge_changed"] | None = None
     accept: bool | None = Field(default=None, strict=True)
     tool: str | None = Field(default=None, min_length=1, max_length=96)
     args: dict[str, JsonValue] = Field(default_factory=dict, max_length=48)
