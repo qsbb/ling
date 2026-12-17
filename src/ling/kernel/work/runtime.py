@@ -295,7 +295,7 @@ async def apply(db, w, a, d, now, view):
         observe(w, {"switch": d.target})
         record(db, w, "switch")
     elif d.action == "plan":
-        plan.plan(w, d.steps, await attempts(db, w))
+        await plan.plan(db, w, d.steps, await attempts(db, w))
         await children.invalidate(db, w)
         nodes = w.progress["plan"]
         # A corrected step can unblock work even with the same short name.

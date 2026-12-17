@@ -424,7 +424,7 @@ def live_artifact(w, ev, *, cycle=None):
 async def results_current(db, w, *, cycle=None):
     """Bind every claimed result to the actual saved draft or reviewed answer."""
     from ling.domains.work.observations import observed_drafts
-    from ling.domains.work.plan import ready, valid_inputs
+    from ling.domains.work.plan import legacy_inputs, ready, valid_inputs
 
     p = cycle or w.progress
     done = p.get("done", {})
@@ -444,6 +444,12 @@ async def results_current(db, w, *, cycle=None):
         if type(ref) is not int or ref in drafts:
             return False
         drafts[ref] = name
+    if (
+        not cycle
+        and nodes
+        and any(not refs <= drafts.keys() for refs in (await legacy_inputs(db, w)).values())
+    ):
+        return False
     if not await reviews_current(db, w, cycle=cycle):
         return False
     latest = cycle["ref"] if cycle else p.get("latest")

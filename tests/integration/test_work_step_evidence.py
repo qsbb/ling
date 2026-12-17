@@ -327,3 +327,101 @@ async def test_saved_branch_uses_the_evidence_available_when_written(logged_in, 
     await save("scene", fog + "天晴了。")
     assert results(await get(e, wid))["body"] == ("ready", None)
     assert await messages(win) == []
+
+
+@pytest.mark.parametrize("action", ["read", "check"])
+@pytest.mark.parametrize(
+    "path", ["older", "paused", "latest", "twice", "undeclared", "reset", "new", "pruned"]
+)
+async def test_actual_read_from_before_the_step_stamp_upgrade(logged_in, action, path):
+    """Reconstruct the last observation, not simply the largest prior draft number."""
+    e = logged_in
+    win, wid = await create(e, "deliver")
+    nodes = [
+        dict(name="route", task="路线", required=False),
+        dict(name="weather", task="天气", required=False),
+        dict(
+            name="post",
+            task="写一张明信片",
+            any_of=[] if path in {"undeclared", "new"} else ["weather", "route"],
+        ),
+    ]
+    await decide(e, "plan", steps=nodes)
+    first, second = "从石桥走到湖畔。", "天空放晴。"
+    await decide(e, "write", step="route", text=first)
+    old = (await get(e, wid))["latest"]
+    await decide(e, "write", step="weather", text=second)
+    newest = (await get(e, wid))["latest"]
+
+    async def inspect(ref, text):
+        await decide(e, action, ref=ref, **({"text": text} if action == "check" else {}))
+
+    if path != "latest":
+        await inspect(old, first)
+    if path in {"latest", "twice"}:
+        await inspect(newest, second)
+    if path == "paused":
+        await command(e, wid, "pause")
+        await command(e, wid, "resume")
+    if path == "reset":
+        await decide(e, "plan", steps=nodes)
+    retained = path in {"latest", "twice", "reset"}
+    letter = (second if retained else first) + "见字如面。"
+    view = await decide(e, "write", step="post", text=letter)
+    assert view["已读回的最新稿"]["ref"] == newest
+    if path != "reset":
+        assert view["上一步观察"]["ref"] == (newest if retained else old)
+    ref = (await get(e, wid))["latest"]
+    async with session_scope() as db:
+        row = await db.get(WorkRow, wid)
+        if path != "new":
+            inputs = {
+                k: {"proof": digest([[k, v], {}]), "sources": []}
+                for k, v in row.progress["done"].items()
+            }
+            row.progress = {**row.progress, "evidence_inputs": inputs}
+            if path == "pruned":
+                # A prior recovery lost the step binding as well as its draft.
+                done = dict(row.progress["done"])
+                del done["route"], inputs["route"]
+                row.progress = {**row.progress, "done": done, "evidence_inputs": inputs}
+        await db.delete(await db.get(WorkEvent, (wid, old)))
+    assert (await get(e, wid))["sources_changed"]
+    await command(e, wid, "refresh")
+    view = await decide(e, "submit", ref=ref, note="已核对原稿")
+    assert bool(await delivery.dispatch(e.settings)) == retained
+    assert await messages(win) == ([letter] if retained else [])
+    assert ("post" in view["已核验步骤"]) == retained
+    assert first not in str(view)
+    await get(e, wid, f"/artifacts/{ref}", 200 if retained else 404)
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+@pytest.mark.parametrize("read", [True, False])
+async def test_replan_checks_explicit_reads_without_affecting_unrelated_work(
+    logged_in, legacy, read
+):
+    e = logged_in
+    _, wid = await create(e, "none")
+    plan = [dict(name="a", task="地名"), dict(name="b", task="颜色"), dict(name="c", task="成稿")]
+    await decide(e, "plan", steps=plan)
+    await decide(e, "write", step="a", text="东角")
+    a = (await get(e, wid))["latest"]
+    await decide(e, "write", step="b", text="淡蓝")
+    if read:
+        await decide(e, "read", ref=a)
+    await decide(e, "write", step="c", text="在东角散步" if read else "偏蓝的海")
+    ref = (await get(e, wid))["latest"]
+    if legacy:
+        async with session_scope() as db:
+            w = await db.get(WorkRow, wid)
+            inputs = {
+                k: {"proof": digest([[k, v], {}]), "sources": []}
+                for k, v in w.progress["done"].items()
+            }
+            w.progress = {**w.progress, "evidence_inputs": inputs}
+    await decide(e, "plan", steps=[dict(name="a", task="村名"), *plan[1:]])
+    earlier = await get(e, wid)
+    assert results(earlier)["b"][0] == "draft"
+    assert results(earlier)["c"] == (("ready", None) if read else ("draft", ref))
+    await get(e, wid, f"/artifacts/{ref}", 404 if read else 200)

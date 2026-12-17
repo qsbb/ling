@@ -18,7 +18,70 @@ from ling.domains.work.service import (
 from ling.infra.models import GoalRow, WorkEvent, WorkRow
 
 
-def plan(w, steps, assignments):
+async def legacy_inputs(db, w):
+    """Recover the last read shown to an old writer, without reopening its prose."""
+    p = w.progress
+    nodes = {n["name"]: n for n in p.get("plan", [])}
+    owners = {v["ref"]: k for k, v in p.get("done", {}).items() if type(v.get("ref")) is int}
+    previous = {
+        ref: name
+        for ref, name in owners.items()
+        if name in nodes and "drafts" not in (p.get("evidence_inputs", {}).get(name) or {})
+    }
+    if not previous:
+        return {}
+    # Pauses, restarts and commands can intervene without replacing the last
+    # observation. A new observation, including a second read, supersedes it.
+    replaces = (
+        "read",
+        "check",
+        "artifact",
+        "plan",
+        "search",
+        "invalid",
+        "switch",
+        "read_tool",
+        "read_report",
+        "tool_result",
+        "tool_blocked",
+        "stop_tool",
+        "wait_elapsed",
+        "goal_updated",
+        "knowledge_updated",
+        "plan_recovered",
+    )
+    rows = await db.execute(
+        select(
+            WorkEvent.seq,
+            WorkEvent.revision,
+            WorkEvent.kind,
+            WorkEvent.data["ref"],
+            WorkEvent.data["base"],
+        )
+        .where(
+            WorkEvent.work_id == w.id, WorkEvent.seq <= max(previous), WorkEvent.kind.in_(replaces)
+        )
+        .order_by(WorkEvent.seq)
+    )
+    inputs = {}
+    seen = revision = prior_seq = None
+    for seq, rev, kind, ref, base in rows:
+        if kind == "artifact" and seq in previous:
+            name = previous[seq]
+            node = nodes[name]
+            refs = set()
+            if seen is not None and revision == rev and prior_seq > (base or 0):
+                refs.add(seen)
+            if owners.get(base) in node["any_of"] + node["optional"]:
+                refs.add(base)
+            if refs:
+                inputs[name] = refs
+        seen = ref if kind in {"read", "check"} and type(ref) is int else None
+        prior_seq, revision = seq, rev
+    return inputs
+
+
+async def plan(db, w, steps, assignments):
     nodes = {s.name: s.model_dump() for s in steps}
     ensure(len(nodes) == len(steps), "步骤重名")
     graph = {k: v["requires"] + v["any_of"] + v["optional"] for k, v in nodes.items()}
@@ -40,6 +103,10 @@ def plan(w, steps, assignments):
     for key, stamp in w.progress.get("evidence_inputs", {}).items():
         if key in graph:
             graph[key].extend(owners[r] for r in stamp.get("reviews", []) if r in owners)
+            graph[key].extend(stamp.get("drafts", {}))
+    for key, refs in (await legacy_inputs(db, w)).items():
+        if key in graph:
+            graph[key].extend(owners.get(ref) for ref in refs)
     old = {n["name"]: n for n in w.progress.get("plan", [])}
     stable = {key for key in order if nodes[key] == old.get(key)}
     while lost := {key for key in stable if not set(graph[key]) <= stable}:
@@ -176,13 +243,13 @@ def bind(w, name, ref, fp):
         p = w.progress
         drafts = {}
         if type(ref) is int:
-            # Only bind declared inputs. An unrelated branch stays independent
-            # even when its text happens to be the most recent draft.
+            # A deliberate read is an input even when omitted from the plan.
+            # A coincidental latest draft on an independent branch is not.
             node = next(n for n in p["plan"] if n["name"] == name)
-            seen = (p.get("latest"), (p.get("observation") or {}).get("ref"))
-            for key in node["requires"] + node["any_of"] + node["optional"]:
-                source = p.get("done", {}).get(key)
-                if source and source["ref"] in seen:
+            declared = node["requires"] + node["any_of"] + node["optional"]
+            seen = (p.get("observation") or {}).get("ref")
+            for key, source in p.get("done", {}).items():
+                if source["ref"] == seen or (key in declared and source["ref"] == p.get("latest")):
                     drafts[key] = source
         update_progress(
             w,
@@ -493,7 +560,7 @@ def evidence_inputs(p, proof, *, drafts=None):
     if reviews:
         stamp["reviews"] = reviews
         data.append(reviews)
-    if drafts:
+    if drafts is not None:
         stamp["drafts"] = drafts
         data.append(drafts)
     return {**stamp, "proof": digest(data)}
@@ -594,7 +661,8 @@ async def retained(db, w, valid):
         keys = {k for stamp in node_inputs.values() for k in stamp["sources"]}
         basis = evidence_inputs({"knowledge": {k: valid[k] for k in keys}}, nodes)
         needs_plan = True
-    done, inputs, bases = {}, {}, {}
+    legacy = await legacy_inputs(db, w)
+    done, inputs = {}, {}
     for node in nodes:
         name = node["name"]
         proof = p.get("done", {}).get(name)
@@ -614,20 +682,16 @@ async def retained(db, w, valid):
         ):
             done[name] = proof
             inputs[name] = stamp
-            # Earlier writers recorded the actual latest draft on the event,
-            # before individual prerequisite versions were part of the stamp.
-            if "drafts" not in stamp and (base := ev.data.get("base")):
-                for key in node["any_of"] + node["optional"]:
-                    if p["done"].get(key, {}).get("ref") == base:
-                        bases[name] = key
     candidate = {"done": done, "evidence_inputs": inputs}
+    available = {proof["ref"] for proof in done.values()}
     while lost := {
         name
         for node in nodes
         if (name := node["name"]) in done
-        and (not ready(candidate, node) or (name in bases and bases[name] not in done))
+        and (not ready(candidate, node) or not legacy.get(name, set()) <= available)
     }:
         for name in lost:
+            available.discard(done[name]["ref"])
             del done[name]
             del inputs[name]
     used = set(basis["sources"])
