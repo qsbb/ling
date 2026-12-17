@@ -19,7 +19,7 @@ PROMPT = """你以角色本人的眼光回想这一小段交谈，哪些会留�
 
 只输出一个 JSON 对象。空结果 {"recent":null,"events":[]}。非空结构如下，内容和编号仅演示格式
 {"recent":{"topic":{"text":"在挑相片，想要一张有动感的","refs":["p","q"]},"open_questions":[{"text":"选飞鸟还是落雪？","refs":["p","q"]}]},"events":[{"previous":null,"title":{"text":"院子里的飞鸟","refs":["m"]},"gist":{"text":"对方喜欢飞鸟惊起枝头落雪的样子。","refs":["m","n"]},"detail":null}]}
-detail 默认 null，只有格外鲜明且大意中没有的画面可以按 topic 格式写。必要时在事件内加 "time_window":{"value":"周二上午九点到十点","source":"t","request":"u"}。必要时在最外层加 "discard":[{"previous":"e0","source":"z"}]。"""
+detail 默认 null，只有对方在意、与整件事直接相关、值得单独回味的画面才用自己的话按 topic 格式写。不要留原比喻、编号、装饰性描写。明确托付的固定编号可在大意里准确保留，沿用最终写法。必要时在事件内加 "time_window":{"value":"周二上午九点到十点","source":"t","request":"u"}。必要时在最外层加 "discard":[{"previous":"e0","source":"z"}]。"""
 
 
 class Shape(BaseModel):
@@ -101,7 +101,7 @@ def _normalized(text: str) -> str:
 _QUOTED = re.compile(r'“([^”]+)”|「([^」]+)」|『([^』]+)』|"([^"]+)"')
 
 
-def _copied(text: str, cited: list[str]) -> bool:
+def _copied(text: str, cited: list[str], *, span: int = 18) -> bool:
     """Detect full utterances, long spans and even a short marked quotation."""
     for match in _QUOTED.finditer(text):
         phrase = _normalized(match[0])
@@ -110,7 +110,7 @@ def _copied(text: str, cited: list[str]) -> bool:
     content = _normalized(text)
     return any(
         (len(raw) >= 6 and raw in content) or any(
-            content[i:i + 18] in raw for i in range(len(content) - 17)
+            content[i:i + span] in raw for i in range(len(content) - span + 1)
         ) for raw in cited
     )
 
@@ -163,12 +163,15 @@ def validate_proposal(
             or not full_time_span(window.value, inputs[window.source])
         ):
             raise ValueError("invalid time window")
-        if _PRECISE.search(event.title.text) or _repeats_clock(event, event.title.text):
+        title = _normalized(event.title.text)
+        if len(title) >= 10 and any(title in _normalized(inputs[k]) for k in event.title.refs):
+            raise ValueError("copied title")
+        if _precise(event.title.text) or _repeats_clock(event, event.title.text):
             raise ValueError("over-precise title")
         if event.detail and (
-            _PRECISE.search(event.detail.text) or _repeats_clock(event, event.detail.text)
-            or _near_copy(event.detail.text, [_normalized(inputs[k]) for k in event.detail.refs])
-            or _copied(event.detail.text, [_normalized(inputs[k]) for k in event.detail.refs])
+            _precise(event.detail.text) or _repeats_clock(event, event.detail.text)
+            or re.search(r"\d", event.detail.text)
+            or _copied(event.detail.text, [_normalized(inputs[k]) for k in event.detail.refs], span=6)
         ):
             event.detail = None
         if len(event.title.text) > 120 or sum(len(part.text) for part in event.gist) > 240:
@@ -220,11 +223,25 @@ _PRECISE = re.compile(
 )
 
 
+def _precise(text: str) -> bool:
+    """Catch clock ranges and named days, including whitespace and full-width digits."""
+    value = re.sub(r"\s+", "", unicodedata.normalize("NFKC", text))
+    if _PRECISE.search(value):
+        return True
+    for match in _TIME_EXPRESSION.finditer(value):
+        if re.search(r"到|至|[-~–—]|周|星期|礼拜|每天|每日|工作日|早|上午|午|晚|凌晨|清晨", match[0]):
+            return True
+        # Bare whole hours can also mean a little or temporarily (一点、一时).
+        if match[0] not in {"一点", "一时"} and not value[match.end():].startswith(("心", "儿")):
+            return True
+    return False
+
+
 def needs_compaction(event: Event, inputs: dict[str, str] | None = None) -> bool:
     if len(event.gist) > 1:
         return True
     part = event.gist[0]
-    if len(part.text) > 72 or _PRECISE.search(part.text) or _repeats_clock(event, part.text):
+    if len(part.text) > 72 or _precise(part.text) or _repeats_clock(event, part.text):
         return True
     if inputs is None:
         return False
@@ -238,7 +255,7 @@ def compact_part(data: dict, evidence: set[str]) -> Part | None:
     if set(data) != {"回忆", "依据"}:
         raise ValueError("invalid compact event")
     part = Part(text=data["回忆"], refs=data["依据"])
-    if not set(part.refs) <= evidence or _PRECISE.search(part.text) or len(part.text) > 72:
+    if not set(part.refs) <= evidence or _precise(part.text) or len(part.text) > 72:
         raise ValueError("unusable compact event")
     # Shortening cannot remove a dependency from the draft we gave the
     # model, even when the shorter sentence only cites the latest change.

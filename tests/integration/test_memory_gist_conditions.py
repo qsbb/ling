@@ -108,12 +108,40 @@ async def test_time_stays_out_of_the_map_and_follows_its_sources(
     explicit, prompt = await render(logged_in, window, question)
     assert CLOCK in prompt and GIST in prompt and RULE not in prompt and "339号" not in prompt
     assert "未确认预约" in prompt
+    assert CLOCK in (await render(logged_in, window, "还记得琴房的可用时段吗？"))[1]
+    assert CLOCK in (await render(logged_in, window, "还记得楼下的琴房时间吗？"))[1]
     async with session_scope() as db:
         args = dict(subject_id=logged_in.subject_id, sources=explicit.context_sources, window_id=window)
         assert await projections_current(db, **args)
 
     other = await _new_session(logged_in)
     assert CLOCK not in (await render(logged_in, other, question))[1]
+    from ling.contracts.v1 import Origin, Visibility
+    from ling.domains.memory.gist_time import with_requested_times
+    from ling.domains.memory.recall import MemoryHit
+
+    async def on_same_hit(query: str) -> str:
+        hit = MemoryHit(
+            memory_id=descriptor["id"], kind="gist", text=GIST, origin=Origin.external_observation,
+            visibility=Visibility.window_private, confidence=1.0, score=1.0, valid_until=None,
+            source_window_id=window, source_event_ids=list(explicit.context_sources),
+        )
+        async with session_scope() as db:
+            result, = await with_requested_times(
+                db, [hit], subject=logged_in.subject_id, window=window, question=query, retention_days=3650,
+            )
+        return result.text
+
+    assert CLOCK in await on_same_hit(question)
+    for negative in (
+        "还记得楼下的琴房吗？几点开始就不用说了。",
+        "琴房几点开始不用告诉我，先说地点。",
+        "还记得楼下的琴房吗？书局几点关门？",
+        "还记得琴房吗，书局几点能用？",
+        "琴房什么时候能用先别说。",
+    ):
+        assert await on_same_hit(negative) == GIST
+        assert CLOCK not in (await render(logged_in, window, negative))[1], negative
     plan = {"action": "forget", "position": 1, "revision": rev}
     ticket = (await client.post(path + "/impact", json=plan)).json()["ticket"]
     assert (await client.post(path, json={**plan, "ticket": ticket})).status_code == 200
@@ -171,3 +199,115 @@ def test_discard_needs_one_known_reference_and_no_parallel_edit() -> None:
     ):
         with pytest.raises(ValueError):
             validate_proposal(data, material, {"e0"})
+
+
+@pytest.mark.parametrize("wording", [
+    "别记这个时间，之后也不需要提醒。",
+    "先不要帮我记住这个时段。",
+    "别记了，哪怕我刚说过帮我记住这个时段也作废。",
+    "天气凉了，帮我记住花卉市场的新地址。",
+    "下次帮我记着楼下那家奶茶店的开门时间。",
+    "我记得这个时间段，你也是吗？",
+    "帮我记住收件地址，这个时段还要看情况。",
+])
+def test_model_cannot_invent_a_request_for_a_time_window(wording: str) -> None:
+    from ling.domains.memory.gist_proposal import TimeWindow
+    from ling.domains.memory.gist_time import locate_time_window
+
+    source = Message(id="source", text=RULE, role="user", sequence=1)
+    form = TimeWindow(value=CLOCK, source="a", request="b")
+
+    def check(text: str):
+        proof = Message(id="other", text=text, role="user", sequence=2)
+        return locate_time_window(form, {"a": source, "b": proof})
+
+    assert check(REQUEST)
+    with pytest.raises(ValueError):
+        check(wording)
+
+
+def test_no_request_cannot_be_supplied_by_the_event_itself() -> None:
+    from ling.domains.memory.gist_proposal import TimeWindow
+    from ling.domains.memory.gist_time import locate_time_window
+
+    source = Message(id="self", text="我昨天21:36离开了公园。", role="user", sequence=1)
+    form = TimeWindow(value="21:36", source="a", request="a")
+    with pytest.raises(ValueError):
+        locate_time_window(form, {"a": source})
+    source.text = "以后每周二21:36才开门，帮我记住这个时间。"
+    form.value = "每周二21:36"
+    assert locate_time_window(form, {"a": source})["source"] == source.id
+
+
+@pytest.mark.parametrize("literal", [
+    "每周三晚七点到八点", "周三晚7点到8点", "每周三早晨七点到八点", "周三早七点", "早晨八点",
+    "周三 7 点至 8 点", "星期三19时至20时", "上午七点到八点", "周末19:15–20:00",
+])
+def test_time_cannot_bypass_abstraction_if_model_omits_the_pointer(literal: str) -> None:
+    from ling.domains.memory.gist_proposal import needs_compaction
+
+    data = proposal()
+    event = data["events"][0]
+    del event["time_window"]
+    event["gist"][0]["text"] = f"旁听生现在{literal}能借琴。"
+    event["detail"] = {"text": f"开放时间{literal}。", "refs": ["a"]}
+    inputs = {"a": "这学期能用的时间只有" + literal + "。", "b": REQUEST}
+    prepared = validate_proposal(data, inputs, set(), before_compaction=True)
+    assert needs_compaction(prepared.events[0], inputs)
+    assert prepared.events[0].detail is None
+    event["title"]["text"] = "琴房" + literal
+    with pytest.raises(ValueError, match="title"):
+        validate_proposal(data, inputs, set(), before_compaction=True)
+
+
+def test_miniature_quote_in_a_title_is_not_a_summary() -> None:
+    material = {"a": RULE + "我总觉得那是整座城抱不住的一池月光。", "b": REQUEST}
+    data = proposal()
+    data["events"][0]["title"]["text"] = "一池月光"
+    assert validate_proposal(data, material, set()).events
+    data["events"][0]["title"]["text"] = "整座城抱不住的一池月光"
+    with pytest.raises(ValueError, match="title"):
+        validate_proposal(data, material, set())
+
+
+def test_metaphor_does_not_trigger_clock_compression() -> None:
+    from ling.domains.memory.gist_proposal import needs_compaction
+
+    material = {"a": RULE, "b": REQUEST}
+    data = proposal()
+    data["events"][0]["gist"][0]["text"] = "对方说离开琴房只是一时兴起，一点也不后悔。"
+    prepared = validate_proposal(data, material, set())
+    assert not needs_compaction(prepared.events[0], material)
+
+
+@pytest.mark.parametrize("fragment", [
+    "站台写着216号，乍看像公交站。", "她管这种星光叫给天空缝钮扣。", "就像给一直在躲雨的人披上围巾。",
+])
+def test_optional_detail_should_not_preserve_numbers_or_distinctive_wording(fragment: str) -> None:
+    data = proposal()
+    material = {"a": RULE, "b": REQUEST + "远处站台写了216号，把头顶那片光叫作给天空缝钮扣，"
+                "像给一直在躲雨的人送了件外套。"}
+    event = data["events"][0]
+    event["detail"] = {"text": "想起雨停后那阵琴声。", "refs": ["b"]}
+    assert validate_proposal(data, material, set()).events[0].detail
+    event["detail"]["text"] = fragment
+    checked = validate_proposal(data, material, set()).events[0]
+    assert checked.detail is None and checked.gist[0].text == GIST
+
+
+def test_shift_request_and_reminder_are_distinct() -> None:
+    from ling.domains.memory.gist_proposal import TimeWindow
+    from ling.domains.memory.gist_time import locate_time_window
+
+    shift = "每周日早上八点四十到九点二十五"
+    material = Message(id="1", role="user", sequence=1, text="以后" + shift + "要去值班。")
+    request = Message(id="2", role="user", sequence=2, text="把我这个班记牢啊。这一段得空出来，不用提醒。")
+    window = TimeWindow(value=shift, source="a", request="b")
+    assert locate_time_window(window, {"a": material, "b": request})["request"] == "2"
+    request.text = "我不需要你记牢这段时间。"
+    with pytest.raises(ValueError):
+        locate_time_window(window, {"a": material, "b": request})
+    material.text += "还有，帮我记住取件地址。"
+    window.request = "a"
+    with pytest.raises(ValueError):
+        locate_time_window(window, {"a": material, "b": request})
