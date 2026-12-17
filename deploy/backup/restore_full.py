@@ -391,6 +391,35 @@ def replay_memory_privacy(
     )
 
 
+def quarantine_work(
+    container: str, stage: Path, image: str, postgres: dict[str, str], original: Stack | None,
+) -> None:
+    """Run on the isolated target only. Work did not exist before migration 0146."""
+    from urllib.parse import quote
+
+    query = ("psql", "-U", "ling", "-d", "ling", "-At", "-v", "ON_ERROR_STOP=1", "-c")
+    exists = "SELECT to_regclass('works') IS NOT NULL"
+    if docker("exec", container, *query, exists).strip() != "t":
+        return
+    markers = {}
+    if original and original.run("exec", "-T", "db", *query, exists).strip() == "t":
+        markers = json.loads(original.run("exec", "-T", "db", *query, """
+            SELECT COALESCE(json_object_agg(id, json_build_object(
+                'actor', actor_id, 'revision', revision, 'state', state
+            )), '{}') FROM works
+        """))
+    request = stage / "work-markers.json"
+    write_private(request, json.dumps(markers).encode())
+    password = quote(postgres["POSTGRES_PASSWORD"], safe="")
+    docker(
+        "run", "--rm", "-i", "--pull", "never", "--network", f"container:{container}",
+        "-e", "LING_DATABASE_URL", "--entrypoint", "python", image,
+        "-m", "ling.domains.work.restore", source=request,
+        values={"LING_DATABASE_URL": f"postgresql+asyncpg://ling:{password}@127.0.0.1/ling"},
+        timeout=180,
+    )
+
+
 def prepare_database(
     stage: Path, image: str, volume: str, postgres: dict[str, str], name: str, *,
     before_stop: Callable[[str], None] | None = None,
@@ -547,6 +576,7 @@ def restore_snapshot(stack: Stack, snapshot: Path) -> dict[str, Any]:
         def preserve_privacy(container: str) -> None:
             nonlocal switched
             if fresh:
+                quarantine_work(container, stage, tags["api"], postgres, None)
                 return
             if "db" not in original:
                 raise BackupError("无法读取当前数据库的遗忘记录")
@@ -557,6 +587,7 @@ def restore_snapshot(stack: Stack, snapshot: Path) -> dict[str, Any]:
             privacy = collect_memory_privacy(stack)
             replay_image = original.get("api", {}).get("Image", tags["api"])
             replay_memory_privacy(container, stage, replay_image, postgres, privacy)
+            quarantine_work(container, stage, tags["api"], postgres, stack)
 
         try:
             for key, volume in volumes.items():
