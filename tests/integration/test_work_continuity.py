@@ -230,3 +230,52 @@ async def test_released_stop_requires_new_dispatch_permit(logged_in, scope):
         await command(e, wid, "allow_delivery", text="deliver")
         assert await delivery.dispatch(e.settings)
     assert (await get(e, wid))["delivery"]["state"] == "delivered"
+
+
+@pytest.mark.parametrize("withdraw", [False, True])
+async def test_delivery_rechecks_after_quiet_hours(logged_in, withdraw):
+    from dataclasses import replace
+    from datetime import timedelta
+    from zoneinfo import ZoneInfo
+
+    from ling.infra.models import utcnow
+    from tests.integration.test_work import post
+
+    e = logged_in
+    cfg = replace(e.settings, user_timezone="Asia/Shanghai")
+    win = (await e.client.post("/v1/sessions", json={"title": "原会话"})).json()["session_id"]
+    wid = (await post(e, dict(objective="交稿", window_id=win, delivery="deliver")))["id"]
+    await advance(cfg, Model(dict(action="write", text="终点站")))
+    ref = (await get(e, wid))["latest"]
+    await advance(cfg, Model(dict(action="submit", ref=ref, note="核对终点站")))
+
+    # The user enables quiet hours after the work has already entered the queue.
+    draft = await e.client.put(
+        "/v1/settings/draft",
+        json={"dialogue": {"quiet_start_minute": 22 * 60, "quiet_end_minute": 7 * 60}},
+    )
+    published = await e.client.post(
+        "/v1/settings/publish", json={"revision": draft.json()["revision"]}
+    )
+    assert published.is_success
+    night = (utcnow().astimezone(ZoneInfo(cfg.user_timezone)) + timedelta(days=1)).replace(hour=2)
+    assert await delivery.dispatch(cfg, clock=lambda: night)
+    pending = await get(e, wid)
+    assert pending["state"] == "delivering" and pending["delivery"]["state"] == "queued"
+    statement = select(Message.id).where(Message.window_id == win, Message.role == "actor")
+    async with session_scope() as db:
+        assert not await db.scalar(statement)
+    if withdraw:
+        await command(e, wid, "cancel_notice")
+    day = night.replace(hour=12)
+    assert await delivery.dispatch(cfg, clock=lambda: day) is not withdraw
+    assert not await delivery.dispatch(cfg, clock=lambda: day)
+    item = await get(e, wid)
+    async with session_scope() as db:
+        actual = list(await db.scalars(statement))
+    if withdraw:
+        assert actual == [] and item["state"] == "negotiation"
+        assert item["delivery"]["state"] == "cancelled"
+    else:
+        assert actual == [item["delivery"]["message"]]
+        assert item["state"] == "completed" and item["delivery"]["state"] == "delivered"
