@@ -42,3 +42,25 @@ def test_optional_scene_cannot_smuggle_dialogue_back() -> None:
     proposal = validate_proposal(event, material, set())
     assert proposal.events[0].detail is None
     assert proposal.events[0].gist[0].text == "对方跟着邻居练会了歌。"
+
+
+def test_short_work_title_requires_its_own_source_and_only_one_repair() -> None:
+    from ling.domains.memory.gist_proposal import IncompleteEvidence
+
+    inputs = {"a": "《新叶》这次重录了。", "b": "这首歌的和声已经学会了。"}
+    draft = _event("终于能跟着唱和声。")
+    item = draft["events"][0]
+    item["title"] = {"text": "新叶的练习", "refs": ["b"]}
+    item["gist"][0]["refs"] = ["b"]
+    with pytest.raises(IncompleteEvidence) as gap:
+        validate_proposal(draft, inputs, set(), before_compaction=True)
+    assert [p.text for p in gap.value.parts] == ["新叶的练习"]
+    with pytest.raises(IncompleteEvidence):
+        gap.value.corrected({"parts": [item["title"]]}, inputs, set())
+    fixed = gap.value.corrected({"parts": [{"text": "学唱新叶", "refs": ["a"]}]}, inputs, set())
+    assert set(fixed.events[0].title.refs) == {"a", "b"}
+    assert fixed.events[0].gist[0].refs == ["b"]
+
+    # The title may be repeated in unmarked form. One cited occurrence is enough.
+    inputs["b"] = "新叶重录那首，听懂和声了。"
+    assert validate_proposal(draft, inputs, set()).events[0].title.refs == ["b"]

@@ -104,6 +104,16 @@ def _normalized(text: str) -> str:
 _QUOTED = re.compile(r'“([^”]+)”|「([^」]+)」|『([^』]+)』|"([^"]+)"')
 
 
+def _missing_work_name(content: str, cited: list[str], omitted: list[str]) -> bool:
+    # A short name may survive paraphrase even if no surrounding trigram does.
+    # Check only titles explicitly marked as such in the source.
+    return any(
+        len(name) >= 2 and name in content and not any(name in source for source in cited)
+        for source in omitted for match in re.finditer(r"《([^《》\n]{2,80})》", source)
+        if (name := _normalized(match[1]))
+    )
+
+
 def _copied(text: str, cited: list[str], *, span: int = 18) -> bool:
     """Detect full utterances, long spans and even a short marked quotation."""
     for match in _QUOTED.finditer(text):
@@ -206,9 +216,10 @@ def validate_proposal(
         # A change may take the activity from one message and the new time
         # from another. Reject literal fragments exclusive to an omitted message.
         if len(part.refs) < len(inputs):
-            other = " ".join(_normalized(s) for k, s in inputs.items() if k not in part.refs)
+            omitted = [s for k, s in inputs.items() if k not in part.refs]
+            other = " ".join(_normalized(s) for s in omitted)
             evidence = " ".join(cited)
-            if any(
+            if _missing_work_name(content, cited, omitted) or any(
                 content[i:i + 3] in other
                 and content[i:i + 2] not in evidence and content[i + 1:i + 3] not in evidence
                 for i in range(len(content) - 2)
