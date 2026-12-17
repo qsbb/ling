@@ -4,7 +4,7 @@ import asyncio
 import json
 import sys
 
-from sqlalchemy import delete, inspect, select
+from sqlalchemy import inspect, select, update
 
 from ling.domains.knowledge.service import KnowledgeService
 from ling.domains.work.jobs import retire
@@ -20,7 +20,11 @@ async def quarantine(db, markers):
     if await connection.run_sync(
         lambda conn: inspect(conn).has_table(WorkRunnerProbe.__tablename__)
     ):
-        await db.execute(delete(WorkRunnerProbe))
+        # No pending job, old success or failure is portable to a restored host.
+        # Keep only the fact that this binding requires a fresh worker check.
+        await db.execute(
+            update(WorkRunnerProbe).values(revision=-1, state="expired", result={}, checked_at=None)
+        )
     for policy in await db.scalars(select(WorkPolicy).with_for_update()):
         policy.revision += 1
         policy.options = {

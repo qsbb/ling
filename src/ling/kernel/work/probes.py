@@ -23,8 +23,51 @@ def fingerprint(spec):
     return service.digest(spec.model_dump(mode="json"))
 
 
-def present(row, now):
+def confirmed(row, spec):
+    """A check can finish during its lease. Later use rechecks its exact binding."""
+    kind = agent_runners.protocol(row.name, spec)
+    details = row.result
+    return (
+        row.state == "done"
+        and row.checked_at is not None
+        and row.requested_at <= row.checked_at < row.expires_at
+        and details.get("available") is True
+        and details.get("protocol") == kind
+        and agent_runners.valid_version(row.name, details.get("version"))
+        and (
+            details.get("handshake") is False
+            if kind == "headless"
+            else details.get("handshake") is True
+            and details.get("interface") == ("get_state" if kind == "pi" else "initialize")
+        )
+    )
+
+
+async def execution_check(db, actor, name, spec):
+    """Return the exact observed binding, an unprobed installation, or no permission to start."""
+    row = await db.get(WorkRunnerProbe, (actor, name))
+    if row is None:
+        # An explicitly enabled installation can predate worker probes. Keep its
+        # runtime checks, and never give it a version or handshake it didn't see.
+        return {}
+    revision, _ = await service.policy(db, actor)
+    if row.revision != revision or row.binding != fingerprint(spec) or not confirmed(row, spec):
+        return None
+    return {
+        "probe": {
+            "id": row.probe_id,
+            "version": row.result["version"],
+            "handshake": row.result["handshake"],
+        }
+    }
+
+
+def present(row, now, spec):
     state = row.state
+    details = row.result
+    if state == "done" and not confirmed(row, spec):
+        state = "failed"
+        details = {"reason": "probe_failed"}
     if state in PENDING and row.expires_at <= now:
         state = "expired"
     return {
@@ -36,7 +79,7 @@ def present(row, now):
         "available": state == "done",
         **{
             k: v
-            for k, v in row.result.items()
+            for k, v in details.items()
             if k in {"protocol", "interface", "handshake", "version", "reason"}
         },
     }
@@ -46,11 +89,7 @@ async def overview(db, actor, revision):
     bindings = {}
     issues = {}
     probes = {}
-    rows = await db.scalars(
-        select(WorkRunnerProbe).where(
-            WorkRunnerProbe.actor_id == actor, WorkRunnerProbe.revision == revision
-        )
-    )
+    rows = await db.scalars(select(WorkRunnerProbe).where(WorkRunnerProbe.actor_id == actor))
     latest = {row.name: row for row in rows}
     now = utcnow()
     for name in agent_runners.NAMES:
@@ -67,8 +106,10 @@ async def overview(db, actor, revision):
             "protocol": agent_runners.protocol(name, spec),
         }
         row = latest.get(name)
-        if row and row.binding == fingerprint(spec):
-            probes[name] = present(row, now)
+        if row and row.revision == revision and row.binding == fingerprint(spec):
+            probes[name] = present(row, now, spec)
+        elif row:
+            issues[name] = "probe_required"
     return {"bindings": bindings, "binding_issues": issues, "probes": probes}
 
 
@@ -87,7 +128,7 @@ async def enqueue(db, actor, name, expected, key):
         and row.binding == binding
         and (row.request_key == token or (row.state in PENDING and row.expires_at > now))
     ):
-        return present(row, now)
+        return present(row, now, spec)
     item = WorkRunnerProbe(
         actor_id=actor,
         name=name,
@@ -102,7 +143,7 @@ async def enqueue(db, actor, name, expected, key):
         checked_at=None,
     )
     await db.merge(item)
-    return present(item, now)
+    return present(item, now, spec)
 
 
 def finish(row, now, result):
@@ -143,7 +184,7 @@ async def advance(settings, *, clock=utcnow):
             return False
         revision, _ = await service.policy(db, actor)
         if revision != row.revision:
-            await db.delete(row)
+            row.state = "expired"
             return True
         if reason := mismatch(row):
             finish(row, now, {"reason": reason})
@@ -158,7 +199,7 @@ async def advance(settings, *, clock=utcnow):
             return True
         revision, _ = await service.policy(db, actor)
         if row.revision != revision:
-            await db.delete(row)
+            row.state = "expired"
             return True
         if reason := mismatch(row):
             result = {"reason": reason}

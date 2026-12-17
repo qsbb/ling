@@ -54,11 +54,12 @@ stop 放下私人想法，委托则留待协商。可用 note 留简短进度。
 关联作业来自原服务。视频描述属于注明来源的观察，桌面只认 verified。失败或未知时可以商量，不能重新发起同一次操作或声称已成功。
 可直接做，或选 plan 用 steps 给出完整新计划，每项 name 是英文短标识，task 描述任务，requires 是必需前置名称列表，any_of 是至少一项，optional 是参考，required=false 表示非必做。
 需要重定计划时先用 plan 重新判断完整步骤；不需要分步可给空列表。有计划时 write 指定 step 才能完成该项，submit 在所有必做项已核对后收尾。search 用 text 查共享资料和本人允许事项使用的世界书条目。origin=owner 的资料限本人的这项用途，user_statement 仅为本人提供的内容，不代表外部核实。可用 switch 和 target 先做同范围另一件事。有关联方向可 wait，condition=goal_changed。刚 search 后可用 wait 配 condition=knowledge_changed 等同一查询的可用资料变化（也可等待从无到有），变化后自行决定是否重新查阅。这两种等待可加 until 设上限。
+外部助手只接收本次获准外送的任务和材料，逐次等待授权，可能计费。探测不能证明服务可用。可自行完成。
 有可用助手时可选 delegate，runner 选一位，text 只写分配给它的任务，ref 指给它的稿件，step 指计划节点。可继续委派独立事项或 wait 配 condition=children。
 reply 用 target 和 text 回答内部助手的提问。对待核对的内部报告可用 follow_up 向原助手追问，填 target 和 text。两者都只限原任务，可继续对话为真时才能使用。read_report 用 target 再读一份可回读的已采纳报告。dismiss 用 target 取消。review 用 target、accept 和 note 明确核对或退回。交回方式为文本文件时，报告是本机读到的文件内容，另附说明仅代表助手的说法。报告不能替代成品。"""
 
 
-async def snapshot(db, w, now, settings):
+async def snapshot(db, w, now, settings, offers):
     p = w.progress
     last = await artifact(db, w, p.get("latest"))
     if p.get("latest") and not last:
@@ -80,13 +81,15 @@ async def snapshot(db, w, now, settings):
     candidates = await plan.choices(db, w, now)
     history = await calls.history(db, w, settings)
     tools = await calls.menu(db, w, settings)
-    agents = await children.available(db, w)
+    agents = list(offers)
+    external = children.describe(offers)
     assignments = await children.context(db, w)
     return {
         **({"上期成品": previous} if previous else {}),
         "调用记录": history,
         "可用工具": tools,
         "可用助手": agents,
+        **({"外部助手能力": external} if external else {}),
         "委派": assignments,
         "方向": direction,
         "其他可做的事": candidates,
@@ -229,7 +232,8 @@ async def claim(settings, now):
             db, actor_id=actor, policy=await published_life_policy(db)
         ).snapshot(now=now)
         try:
-            view = await snapshot(db, w, now, settings)
+            offers = await children.capabilities(db, w)
+            view = await snapshot(db, w, now, settings, offers)
         except Conflict:
             w.state = "review"
             record(db, w, "changed")
@@ -249,6 +253,7 @@ async def claim(settings, now):
             package={
                 "config": cfg.revision,
                 "policy": rev,
+                "assistants": digest(offers),
                 "persona": person_revision,
                 "focus": attention,
                 "permit": permit,
@@ -533,6 +538,7 @@ async def advance(settings, router, *, clock=utcnow):
             or await boundaries.attention(db, w.actor_id, now) != a.package["focus"]
             or await plan.goal(db, w) != view["方向"]
             or await plan.choices(db, w, a.created_at, lock=True) != view["其他可做的事"]
+            or digest(await children.capabilities(db, w)) != a.package.get("assistants")
             or await calls.menu(db, w, settings) != view["可用工具"]
             or await calls.observation(db, w, settings) != view["上一步观察"]
             or await jobs.check(db, w, await artifact(db, w, w.progress.get("latest")))

@@ -78,6 +78,18 @@ def protocol(name, spec):
     return "headless" if name == "dsh" and spec.headless else name
 
 
+def valid_version(name, version):
+    prefix = "codex-cli" if name == "codex" else name
+    return (
+        isinstance(version, str)
+        and len(version) <= 80
+        and re.fullmatch(
+            rf"(?:{re.escape(prefix)} )?v?[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?", version
+        )
+        is not None
+    )
+
+
 def command(name, spec, workspace, folder, *, version=False):
     native = {
         "codex": ["app-server"],
@@ -202,14 +214,7 @@ async def execute(name, spec, emit, request: AgentRequest | None = None):
             try:
                 async with asyncio.timeout(12):
                     version = (await version_proc.stdout.readline()).decode().strip()
-                    require(
-                        await version_proc.wait() == 0
-                        and len(version) <= 80
-                        and re.fullmatch(
-                            r"(?:(?:codex-cli|dsh|pi) )?v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?",
-                            version,
-                        )
-                    )
+                    require(await version_proc.wait() == 0 and valid_version(name, version))
             finally:
                 await dispose(Stream(version_proc, emit), workspace)
             if kind == "headless":

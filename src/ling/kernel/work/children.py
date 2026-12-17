@@ -37,13 +37,36 @@ return 用 text 交回报告或作品并区分观察、假设和缺口。不能�
 exchanges 是同一委派里的往来。prior 是你上一轮的答复或问题，message 是委派人随后给的追问或补充。remaining 是本次之后剩余的调用次数，为零时请直接交回已有结论和未确认的部分。"""
 
 
-async def available(db, w):
+async def capabilities(db, w):
     _, opt = await policy(db, w.actor_id)
-    names = ["internal"] if opt.internal else []
+    if not opt.enabled:
+        return {}
+    offered = {"internal": {}} if opt.internal else {}
     for name in opt.runners:
-        if await external.ticket(db, w, name):
-            names.append(name)
-    return names
+        if ticket := await external.ticket(db, w, name):
+            offered[name] = ticket
+    return offered
+
+
+async def available(db, w):
+    return list(await capabilities(db, w))
+
+
+def describe(offers):
+    """Never expose the host path, network, credential, binding digest or grant IDs."""
+    result = {}
+    for name, ticket in offers.items():
+        if name == "internal":
+            continue
+        check = ticket.get("probe")
+        result[name] = {
+            "协议": ticket["protocol"],
+            "服务": ticket["destination"],
+            "模型": ticket["model"],
+            "工作进程": ("握手成功" if check["handshake"] else "仅版本") if check else "尚未探测",
+            **({"版本": check["version"]} if check else {}),
+        }
+    return result
 
 
 async def invalidate(db, w):

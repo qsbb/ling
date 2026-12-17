@@ -20,6 +20,7 @@ from ling.domains.work.service import artifact, current, digest, policy, record
 from ling.infra.db import session_scope
 from ling.infra.models import Window, WorkAttempt, WorkRow, utcnow
 from ling.kernel.tool_scope import external_allowed
+from ling.kernel.work import probes
 from ling.ports.agent import AgentRequest
 
 logger = logging.getLogger(__name__)
@@ -94,7 +95,11 @@ async def ticket(db, w, name, *, require_runtime=True):
     origin = await scope(db, w)
     if spec is None or origin is None:
         return None
+    check = await probes.execution_check(db, w.actor_id, name, spec)
+    if check is None:
+        return None
     return {
+        **check,
         "destination": spec.provider,
         "model": spec.model,
         "network": spec.network,

@@ -4,7 +4,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, Header, Response
 from pydantic import Field
-from sqlalchemy import delete, or_, select
+from sqlalchemy import or_, select, update
 
 from ling.api.deps import DbSession, SettingsDep
 from ling.api.errors import LingError, not_found
@@ -336,7 +336,12 @@ async def configure(
     await db.merge(
         WorkPolicy(actor_id=settings.actor_id, revision=revision + 1, options=data.model_dump())
     )
-    await db.execute(delete(WorkRunnerProbe).where(WorkRunnerProbe.actor_id == settings.actor_id))
+    # A settings save must never turn a failed check back into "never probed".
+    await db.execute(
+        update(WorkRunnerProbe)
+        .where(WorkRunnerProbe.actor_id == settings.actor_id)
+        .values(state="expired", result={}, checked_at=None)
+    )
     return dict(
         revision=revision + 1,
         options=data,
