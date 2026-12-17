@@ -4,18 +4,16 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 
-from sqlalchemy import any_, func, select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ling.domains.memory.experience import has_forward_preview
-from ling.domains.memory.gist_decisions import blocked_for_rebuild
+from ling.domains.memory.gist_history import eligible
 from ling.domains.memory.gist_store import TOPIC, enqueue, schedule
 from ling.domains.memory.purge import has_open_purge
-from ling.infra.gist_privacy import PRIVATE, available_batch, not_folded
-from ling.infra.memory_privacy import active_message
-from ling.infra.models import MemoryEpisode, Message, OutboxEvent, Subject, Window, utcnow
+from ling.infra.gist_privacy import available_batch, not_folded
 from ling.infra.models import MemoryGist as Gist
 from ling.infra.models import MemoryGistBatch as Batch
+from ling.infra.models import Message, OutboxEvent, Subject, utcnow
 from ling.ports.config import MemoryPolicy
 
 
@@ -134,26 +132,11 @@ async def prepare_history(db: AsyncSession, subject: str, policy: MemoryPolicy) 
     if await has_open_purge(db, subject_id=subject):
         return 0
     rows = (await db.execute(
-        select(Message, Window).join(Window, Window.id == Message.window_id).join(
-            MemoryEpisode, MemoryEpisode.source_message_id == Message.id,
-        ).where(
-            Window.subject_id == subject, Window.visibility.in_(PRIVATE), Window.archived.is_(False),
-            Window.recovery_owner_subject_id.is_(None), Message.role == "user", active_message(),
-            Message.recovery_record_only.is_(False), Message.created_at > utcnow() - timedelta(
-                days=policy.max_retention_days,
-            ),
-            MemoryEpisode.subject_id == subject, MemoryEpisode.window_id == Window.id,
-            MemoryEpisode.turn_id == Message.turn_id, MemoryEpisode.archived_at.is_(None),
-            MemoryEpisode.source_visibility == Window.visibility,
-            ~blocked_for_rebuild(subject),
-            ~select(Batch.id).where(
-                Batch.subject_id == subject, Message.id == any_(Batch.message_ids),
-            ).correlate(Message).exists(),
-        ).order_by(Message.created_at.desc(), Message.id).limit(32)
+        (await eligible(db, subject, policy, utcnow())).order_by(Message.created_at.desc(), Message.id).limit(32)
     )).all()
     count = 0
     for message, window in reversed(rows):
-        if not await has_forward_preview(db, window, message) and await schedule(
+        if await schedule(
             db, window=window, subject_id=subject, source=message, reply=None, policy=policy, historical=True,
         ):
             count += 1

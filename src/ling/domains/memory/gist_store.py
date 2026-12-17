@@ -100,7 +100,7 @@ async def schedule(
         return None
     if (
         not policy.can_consolidate or window.archived or window.recovery_owner_subject_id
-        or source.window_id != window.id or source.role != "user"
+        or source.window_id != window.id or source.role != "user" or source.origin != "user_statement"
         or source.sender_subject_id not in (None, subject_id) or source.context_sources
         or source.recovery_record_only or not source.text.strip() or len(source.text) > MAX_SOURCE_LENGTH
     ):

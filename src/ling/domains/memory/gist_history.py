@@ -4,18 +4,19 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 
-from sqlalchemy import any_, func, select, tuple_
+from sqlalchemy import and_, case, func, or_, select, tuple_
+from sqlalchemy.dialects.postgresql import array
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ling.domains.memory.experience import has_forward_preview
 from ling.domains.memory.gist_decisions import blocked_for_rebuild
-from ling.domains.memory.gist_store import TOPIC, schedule
+from ling.domains.memory.gist_store import MAX_SOURCE_LENGTH, TOPIC, schedule
 from ling.domains.memory.purge import current_generation, has_open_purge
 from ling.infra.gist_privacy import PRIVATE
 from ling.infra.memory_privacy import active_message
 from ling.infra.models import (
     MemoryEpisode,
     Message,
+    MessageAttachment,
     OutboxEvent,
     SessionPolicyRow,
     Subject,
@@ -30,22 +31,48 @@ from ling.ports.config import MemoryPolicy
 PAGE = 32
 
 
-def _eligible(subject: str, policy: MemoryPolicy, through: datetime):
-    episode = select(MemoryEpisode.id).where(
+async def _candidates(db: AsyncSession, subject: str, policy: MemoryPolicy, through: datetime):
+    """Resolve ownership before counting or paging. Only count exclusions in readable windows."""
+    from ling.domains.memory.recall import platform_proof
+
+    private = (
+        Window.subject_id == subject, Window.visibility.in_(PRIVATE), Window.archived.is_(False),
+        Window.recovery_owner_subject_id.is_(None),
+    )
+    origins = await db.scalars(select(Window).where(*private, Window.channel != "web"))
+    proven = [window.id for window in origins if await platform_proof(db, window, subject) is not None]
+    indexed = select(MemoryEpisode.id).where(
         MemoryEpisode.subject_id == subject, MemoryEpisode.source_message_id == Message.id,
         MemoryEpisode.window_id == Message.window_id, MemoryEpisode.turn_id == Message.turn_id,
         MemoryEpisode.archived_at.is_(None), MemoryEpisode.source_visibility == Window.visibility,
     ).correlate(Message, Window).exists()
+    forward = select(MessageAttachment.id).where(
+        MessageAttachment.message_id == Message.id, MessageAttachment.window_id == Window.id,
+        MessageAttachment.actor_id == Window.actor_id, MessageAttachment.kind == "forward",
+    ).correlate(Message, Window).exists()
     covered = select(Batch.id).where(
-        Batch.subject_id == subject, Message.id == any_(Batch.message_ids),
+        Batch.subject_id == subject, Batch.message_ids.contains(array([Message.id])),
     ).correlate(Message).exists()
-    return select(Message, Window).join(Window, Window.id == Message.window_id).where(
-        Window.subject_id == subject, Window.visibility.in_(PRIVATE), Window.archived.is_(False),
-        Window.recovery_owner_subject_id.is_(None), Message.role == "user", active_message(),
-        Message.recovery_record_only.is_(False), Message.created_at <= through,
-        Message.created_at > utcnow() - timedelta(days=policy.max_retention_days), episode, ~covered,
-        ~blocked_for_rebuild(subject),
+    reason = case(
+        (or_(Message.origin != "user_statement", func.cardinality(Message.context_sources) > 0), "indirect"),
+        (and_(Window.channel == "onebot", Message.text.contains("[合并转发记录"), forward), "forward"),
+        (or_(func.length(Message.text) > MAX_SOURCE_LENGTH, func.btrim(Message.text) == ""), "length"),
+        (~indexed, "no_index"),
+        else_="eligible",
     )
+    stmt = select(Message, Window).join(Window, Window.id == Message.window_id).where(
+        *private, or_(Window.channel == "web", Window.id.in_(proven)),
+        Message.role == "user", active_message(), Message.recovery_record_only.is_(False),
+        or_(Message.sender_subject_id == subject, Message.sender_subject_id.is_(None)),
+        Message.created_at <= through, Message.created_at > utcnow() - timedelta(days=policy.max_retention_days),
+        ~covered, ~blocked_for_rebuild(subject),
+    )
+    return stmt, reason
+
+
+async def eligible(db: AsyncSession, subject: str, policy: MemoryPolicy, through: datetime):
+    stmt, reason = await _candidates(db, subject, policy, through)
+    return stmt.where(reason == "eligible")
 
 
 def status(row: Sweep | None) -> dict:
@@ -56,16 +83,22 @@ def status(row: Sweep | None) -> dict:
 
 async def _available(db: AsyncSession, subject: str) -> bool:
     access = await db.get(SessionPolicyRow, subject, populate_existing=True)
-    return not (access and access.mode == "sealed") and not await has_open_purge(db, subject_id=subject)
+    if access and access.mode == "sealed":
+        return False
+    owner = await db.get(Subject, subject, populate_existing=True)
+    return bool(owner and not owner.merged_into) and not await has_open_purge(db, subject_id=subject)
 
 
 async def preview(db: AsyncSession, subject: str, policy: MemoryPolicy) -> dict:
     result = status(await db.get(Sweep, subject))
-    enabled = await _available(db, subject)
-    result["eligible"] = (
-        await db.scalar(select(func.count()).select_from(_eligible(subject, policy, utcnow()).subquery()))
-        if enabled else 0
-    )
+    if not await _available(db, subject):
+        return {**status(None), "eligible": 0, "excluded": {}}
+    stmt, reason = await _candidates(db, subject, policy, utcnow())
+    records = stmt.with_only_columns(reason.label("reason"), maintain_column_froms=True).subquery()
+    rows = await db.execute(select(records.c.reason, func.count()).group_by(records.c.reason))
+    counts = {reason: count for reason, count in rows}
+    result["eligible"] = counts.pop("eligible", 0)
+    result["excluded"] = counts
     return result
 
 
@@ -115,12 +148,12 @@ async def advance(db: AsyncSession, payload: dict, policy: MemoryPolicy) -> None
     if not policy.can_consolidate or not await _available(db, subject):
         row.state = "paused"
         return
-    query = _eligible(subject, policy, row.through)
+    query = await eligible(db, subject, policy, row.through)
     if row.cursor_at is not None:
         query = query.where(tuple_(Message.created_at, Message.id) > (row.cursor_at, row.cursor_id))
     page = (await db.execute(query.order_by(Message.created_at, Message.id).limit(PAGE + 1))).all()
     for original, window in page[:PAGE]:
-        if not await has_forward_preview(db, window, original) and await schedule(
+        if await schedule(
             db, window=window, subject_id=subject, source=original, reply=None, policy=policy, historical=True,
         ):
             row.queued += 1

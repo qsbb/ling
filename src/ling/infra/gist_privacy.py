@@ -61,7 +61,8 @@ def available_batch(
         if group else Batch.visibility.in_(PRIVATE)
     )
     scope = select(Window.id).where(
-        _current_route(group),        Window.id == Batch.window_id, true() if group else Window.subject_id == Batch.subject_id,
+        _current_route(group),
+        Window.id == Batch.window_id, true() if group else Window.subject_id == Batch.subject_id,
         Window.actor_id == Batch.actor_id, Window.persona_id == Batch.persona_id,
         Window.channel == Batch.channel, Window.visibility == Batch.visibility,
         Window.platform_account_ref.is_not_distinct_from(Batch.account_ref),
@@ -91,7 +92,7 @@ def available_batch(
         func.encode(func.sha256(func.convert_to(Message.text, "UTF8")), "hex")
         == Batch.fingerprints[Message.id].astext,
         or_(
-            and_(Message.role == "user", episode, or_(
+            and_(Message.role == "user", Message.origin == "user_statement", episode, or_(
                 Message.sender_subject_id == Batch.subject_id, and_(literal(not group), Message.sender_subject_id.is_(None)),
             )),
             and_(literal(not group), Message.role == "actor", attempt, or_(
