@@ -1,6 +1,6 @@
 [project]
 name = "ling"
-version = "0.3.8"
+version = "0.4.0"
 description = "可自托管的 AI 角色系统，支持多端对话、自主活动、日程和长期记忆"
 readme = "README.md"
 requires-python = ">=3.12"
