@@ -616,10 +616,14 @@ async def control(
     target = next((a for a in dispatches if a.id == c.target), None)
     if act == "refresh":
         ensure(await refresh_sources(db, w, now), "当前不能更新材料，请先核对状态")
-    elif act == "approve_tool":
+    elif act in {"approve_tool", "approve_rewrite"}:
         if not target or target.runner != "tool" or target.state != "approval" or not tool_check:
             raise Conflict("调用未在等待授权")
         ensure(not message and await tool_check(target, now), "此调用已过期或条件已变化")
+        ensure(
+            (act == "approve_rewrite") == (target.package.get("rewrite") is True),
+            "同文曾写入，请确认是否再次写入",
+        )
         target.package = {**target.package, "approved": target.package["request"]}
         target.state = "prepared"
         w.wake_at = now

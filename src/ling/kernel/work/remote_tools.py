@@ -145,6 +145,8 @@ def signature(a):
             p["tool"],
             p["args"],
             p["permit"],
+            # Preserve already approved requests that did not have this field.
+            *([{"rewrite": True}] if p.get("rewrite") is True else []),
         ]
     )
 

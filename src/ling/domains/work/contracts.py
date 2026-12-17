@@ -101,6 +101,7 @@ class Command(Strict):
         "decline",
         "stop_child",
         "approve_tool",
+        "approve_rewrite",
         "stop_tool",
         "extend",
         "reconcile",

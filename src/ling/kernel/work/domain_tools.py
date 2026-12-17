@@ -95,11 +95,21 @@ async def offer(db, w, settings):
 async def prepare(db, w, a, item, drafts):
     key = digest([item["kind"], w.source["input_grant"], list(drafts.values())])
     for row in await service.attempts(db, w):
-        if row.runner == "tool" and row.package.get("effect") == key:
+        if row.runner != "tool" or row.package.get("effect") != key:
+            continue
+        ensure(
+            row.state not in service.UNKNOWN | service.RUNNING,
+            "相同作业仍在执行或结果不明，不能重复登记",
+        )
+        if row.state == "succeeded":
+            # An earlier success must not satisfy a new draft. Only an owner who
+            # sees the duplicate warning can authorize one more effect.
             ensure(
-                row.state not in service.UNKNOWN | {"succeeded", "waiting_job"},
-                "相同作业已执行或结果不明，不能重复登记",
+                item["kind"] == "desktop"
+                and (row.revision != w.revision or row.package.get("refs") != a.package["refs"]),
+                "该版本已核验写入，不能重复登记",
             )
+            a.package = {**a.package, "rewrite": True}
     a.id = new_id("wvideo") if item["kind"] == "video" else str(uuid4())
     a.package = {**a.package, "domain": item["kind"], "effect": key}
 
@@ -121,6 +131,7 @@ async def proposal(db, w, a, drafts, settings):
     return dict(
         kind="desktop",
         name="写入记事本",
+        rewrite=a.package.get("rewrite", False),
         destination=device.name,
         args={"text": drafts[a.package["args"]["ref"]]},
     )
