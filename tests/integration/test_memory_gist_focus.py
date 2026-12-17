@@ -118,3 +118,39 @@ async def test_third_party_preference_is_a_report_not_their_own_confirmation(
     assert remembered.memory_ids == [ident] and story in prompt and title not in prompt
     assert "转述" in prompt and "本人确认" in prompt
     assert all(raw not in prompt for raw in (A, B, correction))
+
+
+@pytest.mark.parametrize(("raw", "story", "expected"), [
+    ("老师答应出了通知就联系我，蓝染课的名单还没发。", "对方还在等蓝染课的录取通知。", True),
+    ("老师今天打了电话告诉我录上了，我的蓝染课报到也办完啦。", "对方已收到蓝染课录取通知，手续也办妥了。", False),
+    ("蓝染课和雕刻课会分开寄消息，两边都没等到。", "对方在等蓝染课和雕刻课各自的录取通知。", False),
+    ("本来在等蓝染课回音，今天说我可以去了！", "蓝染课等了好久的通知终于来了。", False),
+])
+async def test_unnamed_update_needs_one_unfinished_subject(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch, raw: str, story: str, expected: bool,
+) -> None:
+    window, ident = await event(logged_in, monkeypatch, [raw], "蓝染课的报名", story)
+    await move_back(4)
+    named, explicit = await render(logged_in, window, "记得蓝染课的报名吗？")
+    assert ident in named.memory_ids and story in explicit and raw not in explicit
+    implicit, text = await render(logged_in, window, "还是没消息。")
+    assert (ident in implicit.memory_ids) is expected and (story in text) is expected
+    assert raw not in text
+
+
+@pytest.mark.parametrize(("topic", "open_topic"), [
+    ("还在等搬家的答复。", True),
+    ("报名结果还没出来。", True),
+    ("试镜的消息尚未收到。", True),
+    ("想等比赛结果出来再跟我讲。", True),
+    ("准备问报名结果。", False),
+    ("在等比赛结果，也在等面试回复。", False),
+    ("对方不打算再等试镜通知。", False),
+    ("要等录取通知，但申请已经撤回。", False),
+    ("昨晚收到了报名结果。", False),
+    ("还在等不同学校各自的回复。", False),
+])
+def test_ambiguous_or_finished_progress_in_recent_topics(topic: str, open_topic: bool) -> None:
+    from ling.domains.memory.recall_query import has_progress_topic
+
+    assert has_progress_topic(topic) is open_topic

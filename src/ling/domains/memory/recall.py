@@ -704,7 +704,7 @@ async def _gist_hits(
             )).all()
             if len(possible) == 1:
                 event, batch = possible[0]
-                if has_progress_topic(f"{event.title} {event.gist}"):
+                if has_progress_topic(event.gist, title=event.title):
                     diagnostics.gist_candidates += 1
                     text, ids = impression(event, with_title=True)
                     result.append(hit(batch, event.id, "gist", text, ids))

@@ -61,9 +61,22 @@ _PROGRESS = re.compile(
     r"(?:到现在|目前|这边)?(?:还是|一直|仍然|还|仍|依旧)?(?:没(?:有|等到|收到)?)"
     r"(?:任何|什么|新)?(?:消息|答复|进展|动静|通知|回音|回复|结果|音讯)(?:呢|啊|呀)?"
 )
+# A bare update does not identify a subject. Only use an affirmative,
+# single pending thread. A title or a question about past results isn't one.
+_NEWS = r"(?:消息|答复|进展|通知|回音|回复|结果|音讯)"
+_PENDING = r"(?:等(?:待)?(?!到|了|过)|静待|尚未|仍未|还没|没(?:有)?(?:收到|等到|得到))"
 _PROGRESS_TOPIC = re.compile(
-    r"(?:等|待|还没|尚未|问|催|收到|出来).{0,12}(?:消息|答复|进展|通知|回音|回复|结果|音讯)|"
-    r"(?:消息|答复|进展|通知|回音|回复|结果|音讯).{0,12}(?:等|待|还没|尚未|问|催|收到|出来)"
+    rf"{_PENDING}[^，。！？；]{{0,16}}{_NEWS}|{_NEWS}[^，。！？；]{{0,8}}{_PENDING}"
+)
+_ENDED = re.compile(
+    r"不(?:打算|想|用|必|再|准备)?(?:再|继续)?等|无需等|放弃|撤回|取消|作罢|办妥|办完|"
+    r"(?:已经?|终于|后来|最终|刚刚?|现已|刚才)(?:也|都)?(?:收|等|拿|得)到|"
+    r"(?<!没)(?<!未)(?:收到|等到|拿到|得到)了|(?:已经?|终于|后来|最终|刚刚?|都)(?:有|来|出)了|"
+    rf"{_NEWS}(?:已经?|终于|刚刚?|也|都)?(?:来了|出来了|到了|下来了|公布了|出来啦|出了)"
+)
+_SEVERAL = re.compile(
+    r"各自|分别|两(?:个|边|份|家|种|处|所|项|场)|不同的?|多个|好几|、|另外|另一个|"
+    rf"(?:和|还有|以及|或|及|跟|与)[^，。！？；]{{1,14}}{_NEWS}"
 )
 
 
@@ -71,8 +84,15 @@ def is_progress_update(text: str) -> bool:
     return _PROGRESS.fullmatch(_plain(text)) is not None
 
 
-def has_progress_topic(text: str) -> bool:
-    return _PROGRESS_TOPIC.search(text) is not None
+def has_progress_topic(text: str, *, title: str = "") -> bool:
+    # A title may disambiguate the subject but cannot open a closed event.
+    combined = f"{title} {text}"
+    return (
+        _PROGRESS_TOPIC.search(text) is not None
+        and len(re.findall(_NEWS, text)) == 1
+        and not _ENDED.search(combined)
+        and not _SEVERAL.search(combined)
+    )
 
 
 def current_fact_slot(text: str) -> str | None:
