@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
 from ling.contracts.v1 import MemoryProposal, Origin, Visibility
-from ling.domains.conversation.service import context_sources_available
+from ling.domains.conversation.service import context_sources_available, delivered_reply
 from ling.domains.goals.service import readable_commitment
 from ling.domains.memory.purge import has_open_purge
 from ling.domains.memory.recall_query import (
@@ -132,15 +132,7 @@ def user_in(window: Window, subject_id: str) -> ColumnElement[bool]:
 
 def actor_delivered(window: Window) -> ColumnElement[bool]:
     return and_(
-        Message.role == "actor",
-        context_sources_available(Message),
-        or_(
-            and_(
-                literal(window.channel in {"web", "", None}), Message.output_modality == "text",
-            ),
-            and_(Message.output_modality == "voice", Message.speech_delivery_state == "delivered"),
-            Message.delivery_confirmed_at.is_not(None),
-        ),
+        Message.window_id == window.id, delivered_reply(), context_sources_available(Message),
     )
 
 
@@ -329,9 +321,8 @@ async def related_evidence(
     if not turns or window.visibility == "group_scope":
         return rows, []
     replies = list(await session.scalars(
-        select(Message).join(Turn, Turn.id == Message.turn_id).where(
-            Message.window_id == window.id, Message.turn_id.in_(turns), active_message(),
-            actor_delivered(window), Message.attempt == Turn.attempt, Turn.state == "completed",
+        select(Message).where(
+            Message.turn_id.in_(turns), active_message(), actor_delivered(window),
         ).order_by(Message.sequence).limit(MAX_SOURCE_TURNS)
     ))
     commitments = list(await session.scalars(select(CommitmentRow).where(

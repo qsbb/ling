@@ -26,7 +26,11 @@ from sqlalchemy import ColumnElement, and_, case, delete, func, literal, or_, se
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts.v1 import MemoryProposal, Origin, TurnState, Visibility
-from ling.domains.conversation.service import completed_actor_message, context_sources_available
+from ling.domains.conversation.service import (
+    completed_actor_message,
+    context_sources_available,
+    delivered_reply,
+)
 from ling.domains.goals.service import (
     COMMITMENT_MEMORY_STATUS,
     commitment_due_local,
@@ -132,7 +136,7 @@ def active_source(
     if model is MemoryRow:
         speaker = or_(
             speaker,
-            and_(MemoryRow.slot == "pinned_message", Message.role == "actor", context_sources_available(Message)),
+            and_(MemoryRow.slot == "pinned_message", delivered_reply(), context_sources_available(Message)),
         )
     active = select(Message.id).where(
         Message.id == model.source_message_id,

@@ -2170,6 +2170,7 @@ class ContextCompiler:
                 after_sequence=through,
                 before_sequence=cursor,
                 group_sources=group_memory_sources,
+                confirmed_replies=records_on_request,
             )
             if not page:
                 break

@@ -257,14 +257,38 @@ def visible_to_model(*, group_sources: Collection[str] = ()) -> ColumnElement[bo
     )
 
 
-def completed_actor_message(*, group_sources: Collection[str] = ()) -> ColumnElement[bool]:
-    # Use the retained final reply from the completed attempt.
-    current_attempt = select(Turn.id).where(
+def _current_attempt() -> ColumnElement[bool]:
+    return select(Turn.id).where(
         Turn.id == Message.turn_id,
         Turn.window_id == Message.window_id,
         Turn.attempt == Message.attempt,
         Turn.state == TurnState.completed.value,
     ).correlate(Message).exists()
+
+
+def delivered_reply() -> ColumnElement[bool]:
+    """Receipt for the retained message, never proof of any action described in its text.
+
+    A proactive message without a dialogue turn can still have its own receipt.
+    The existing visibility and source checks remain the caller's responsibility.
+    """
+    web = select(Window.id).where(
+        Window.id == Message.window_id, Window.channel == "web",
+    ).correlate(Message).exists()
+    return and_(
+        Message.role == "actor", Message.state == TurnState.completed.value,
+        Message.recalled_at.is_(None), Message.retracted_at.is_(None),
+        or_(Message.turn_id.is_(None), _current_attempt()),
+        or_(
+            and_(web, Message.output_modality == "text"),
+            and_(Message.output_modality == "voice", Message.speech_delivery_state == "delivered"),
+            Message.delivery_confirmed_at.is_not(None),
+        ),
+    )
+
+
+def completed_actor_message(*, group_sources: Collection[str] = ()) -> ColumnElement[bool]:
+    # Use the retained final reply from the completed attempt.
     return and_(
         Message.role == "actor",
         Message.state == TurnState.completed.value,
@@ -272,7 +296,7 @@ def completed_actor_message(*, group_sources: Collection[str] = ()) -> ColumnEle
         Message.retracted_at.is_(None),
         Message.recalled_at.is_(None),
         context_sources_available(Message, group_sources=group_sources),
-        current_attempt,
+        _current_attempt(),
     )
 
 
@@ -2352,6 +2376,7 @@ class ConversationService:
         after_sequence: int = 0,
         before_sequence: int | None = None,
         group_sources: Collection[str] = (),
+        confirmed_replies: bool = False,
     ) -> list[MessageView]:
         """取**尚未摘要过**的已完成消息作为模型上下文。
 
@@ -2390,6 +2415,8 @@ class ConversationService:
             # "读出来了但没发出去"，调用方拿到的 `dropped` 会把它算进摘要。
             visible_to_model(group_sources=group_sources),
         ]
+        if confirmed_replies:
+            conditions.append(or_(Message.role == "user", delivered_reply()))
         if after_sequence > 0:
             conditions.append(Message.sequence > after_sequence)
         if before_sequence is not None:
