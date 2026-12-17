@@ -369,3 +369,95 @@ async def test_recurrence_reconsiders_once_and_expires(logged_in):
     assert (await get(env, wid))["revision"] == 2
     assert not await advance(env.settings, Model(), clock=lambda: now + timedelta(days=11))
     assert (await get(env, wid))["state"] == "expired"
+
+
+async def configure(env, **options):
+    r = await env.client.get("/v1/agent-runners")
+    rev = r.json()["revision"]
+    updated = await env.client.put(
+        "/v1/agent-runners",
+        params={"expected": rev},
+        headers={"origin": "http://testserver"},
+        json=options,
+    )
+    assert updated.status_code == 200, updated.text
+
+
+async def test_internal_siblings_and_review(logged_in):
+    from ling.kernel.work import children
+
+    env = logged_in
+    await configure(env, internal=True)
+    wid = (await post(env, dict(objective="不能发给助手的全局目标", material="未授权原稿")))["id"]
+    await advance(env.settings, Model(dict(action="write", text="许可摘录")))
+    ref = (await get(env, wid))["latest"]
+    parent = Model(
+        dict(action="delegate", runner="internal", text="核对", ref=ref),
+        dict(action="delegate", runner="internal", text="盲审"),
+        dict(action="wait", condition="children"),
+    )
+    for _ in range(3):
+        await advance(env.settings, parent)
+    assert (await get(env, wid))["state"] == "children"
+    entered = asyncio.Event()
+    both = asyncio.Event()
+
+    async def barrier():
+        if entered.is_set():
+            both.set()
+        entered.set()
+        await asyncio.wait_for(both.wait(), 4)
+        return {"action": "read"}
+
+    agent = Model(barrier, barrier)
+    await asyncio.gather(
+        children.advance(env.settings, agent), children.advance(env.settings, agent)
+    )
+    assert len(agent.inputs) == 2
+    agent.script.extend(
+        [{"action": "ask", "text": "需要标题吗"}, {"action": "send", "text": "越权"}]
+    )
+    for _ in range(2):
+        await children.advance(env.settings, agent)
+    assert "未授权原稿" not in str(agent.inputs) and "全局目标" not in str(agent.inputs)
+    assert [x["observation"] for x in agent.inputs[2:]] == ["许可摘录", ""]
+    detail = await get(env, wid)
+    first, second = [a for a in detail["attempts"] if a["runner"] == "internal"]
+    assert first["state"] == "question" and second["state"] == "failed"
+    aid = first["id"]
+    await advance(env.settings, Model(dict(action="reply", target=aid, text="不要标题")))
+    answer = Model({"action": "return", "text": "摘录已核对"})
+    await children.advance(env.settings, answer)
+    assert answer.inputs[-1]["answer"] == "不要标题"
+    verify = Model(dict(action="review", target=aid, accept=True, note="与保存稿逐字核对"))
+    await advance(env.settings, verify)
+    assert "摘录已核对" in str(verify.inputs[0]["委派"])
+    assert (await get(env, wid))["state"] == "ready"
+    assert any(
+        x["id"] == aid and x["state"] == "accepted" for x in (await get(env, wid))["attempts"]
+    )
+
+
+async def test_single_shared_budget_and_agent_off(logged_in):
+    from ling.kernel.work import children
+
+    env = logged_in
+    await configure(env, internal=True, budget=3)
+    wid = (await post(env, dict(objective="分工")))["id"]
+    for text in ("校对", "检查"):
+        await advance(env.settings, Model(dict(action="delegate", runner="internal", text=text)))
+    m = Model({"action": "return", "text": "报告"})
+    await asyncio.gather(children.advance(env.settings, m), children.advance(env.settings, m))
+    await children.advance(env.settings, m)
+    state = await get(env, wid)
+    assert state["spent"] == 3 and len(m.inputs) == 1
+    assert sorted(a["state"] for a in state["attempts"] if a["runner"] == "internal") == [
+        "budget",
+        "returned",
+    ]
+    await configure(env, internal=False)
+    await command(env, wid, "extend")
+    off = Model(dict(action="delegate", runner="internal", text="不可用"))
+    await advance(env.settings, off)
+    assert "delegate" not in off.inputs[0]["动作"]
+    assert not await children.advance(env.settings, off)

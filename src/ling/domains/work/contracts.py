@@ -94,6 +94,7 @@ class Decision(Strict):
         "plan",
         "search",
         "delegate",
+        "dismiss",
         "review",
         "reply",
         "switch",
