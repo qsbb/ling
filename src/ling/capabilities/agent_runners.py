@@ -12,9 +12,9 @@ import uuid
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field
 
-from ling.capabilities.agent_protocol import ADAPTERS, ProtocolError, Stream, require
+from ling.capabilities.agent_protocol import ADAPTERS, Stream, require
 from ling.ports.agent import AgentRequest
 
 
@@ -26,24 +26,49 @@ class Binding(BaseModel):
     model: str = Field(pattern=r"^[a-zA-Z0-9_.:/-]{1,120}$")
     network: str = Field(default="none", pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}$")
     credentials: Path | None = None
-    headless: bool = False
+    headless: bool = Field(default=False, strict=True)
+
+
+NAMES = ("codex", "dsh", "pi")
+
+
+def declaration(name):
+    """The API and worker can share a manifest without sharing executable access."""
+    if name not in NAMES:
+        return None, "unbound"
+    try:
+        raw = json.loads(os.environ.get("LING_WORK_RUNNERS", "{}"))
+        if not isinstance(raw, dict):
+            return None, "invalid"
+        if name not in raw:
+            return None, "unbound"
+        spec = Binding.model_validate(raw[name])
+    except (TypeError, ValueError):
+        return None, "invalid"
+    if (
+        spec.network in {"host", "bridge", "default"}
+        or (spec.headless and name != "dsh")
+        or (spec.credentials and not spec.credentials.is_absolute())
+    ):
+        return None, "invalid"
+    return spec, None
+
+
+def host_issue(spec):
+    if not shutil.which(spec.engine):
+        return "engine_missing"
+    if spec.credentials:
+        try:
+            if not spec.credentials.is_file() or not os.access(spec.credentials, os.R_OK):
+                return "credentials_unavailable"
+        except (OSError, ValueError):
+            return "credentials_unavailable"
+    return None
 
 
 def binding(name):
-    if name not in {"codex", "pi", "dsh"}:
-        return None
-    try:
-        raw = json.loads(os.environ.get("LING_WORK_RUNNERS", "{}"))
-        spec = Binding.model_validate(raw[name])
-        if spec.network in {"host", "bridge", "default"} or not shutil.which(spec.engine):
-            return None
-        if spec.credentials and (
-            not spec.credentials.is_absolute() or not spec.credentials.is_file()
-        ):
-            return None
-        return spec
-    except (KeyError, TypeError, ValidationError, ValueError, OSError):
-        return None
+    spec, _ = declaration(name)
+    return spec if spec and not host_issue(spec) else None
 
 
 def protocol(name, spec):
@@ -110,7 +135,7 @@ def collect(folder):
         info = os.fstat(stream.fileno())
         require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= 64000)
         data = stream.read(64001).decode()
-        require(len(data) <= 16000 and "\x00" not in data)
+        require(data.strip() and len(data) <= 16000 and "\x00" not in data)
         return data
 
 
@@ -169,8 +194,15 @@ async def execute(name, spec, emit, request: AgentRequest | None = None):
             version_proc = await spawn(command(name, spec, container, folder, version=True))
             try:
                 async with asyncio.timeout(12):
-                    version = (await version_proc.stdout.readline()).decode().strip()[:120]
-                    require(await version_proc.wait() == 0 and version)
+                    version = (await version_proc.stdout.readline()).decode().strip()
+                    require(
+                        await version_proc.wait() == 0
+                        and len(version) <= 80
+                        and re.fullmatch(
+                            r"(?:(?:codex-cli|dsh|pi) )?v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?",
+                            version,
+                        )
+                    )
             finally:
                 if version_proc.returncode is None:
                     await dispose(Stream(version_proc, emit), spec, container)
@@ -200,15 +232,15 @@ async def execute(name, spec, emit, request: AgentRequest | None = None):
                     require(await proc.wait() == 0)
         finally:
             clean = await dispose(s, spec, container)
+        # A completed event cannot certify a process that failed while finalizing its output.
+        require(clean)
         if not request:
             return {
                 "version": version,
                 "protocol": kind,
                 "handshake": True,
-                "interface": str(reply)[:100],
+                "interface": "get_state" if kind == "pi" else "initialize",
             }
-        if kind in {"headless", "dsh"} and not clean:
-            raise ProtocolError()
         material = collect(folder)
         report = material or reply
         require(
@@ -230,12 +262,14 @@ async def execute(name, spec, emit, request: AgentRequest | None = None):
 async def probe(name):
     spec = binding(name)
     if not spec:
-        return {"available": False, "reason": "unbound"}
+        manifest, reason = declaration(name)
+        return {"available": False, "reason": reason or host_issue(manifest) or "unbound"}
 
     async def ignore(*args):
         pass
 
     try:
-        return {"available": True, **await execute(name, spec, ignore)}
+        offline = spec.model_copy(update={"network": "none", "credentials": None})
+        return {"available": True, **await execute(name, offline, ignore)}
     except Exception:
         return {"available": False, "reason": "probe_failed"}

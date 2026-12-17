@@ -28,7 +28,7 @@ def rpc(name,data):
     send(id=o["id"],type="response",command=name,success=True,data=data)
     return o
 if mode=="version":
-    print("fixture/1")
+    print("1.2.3")
     sys.exit()
 if kind=="codex":
     call("initialize",{"userAgent":"fixture/1"})
@@ -98,7 +98,7 @@ if kind=="pi":
 """
 
 
-def install(monkeypatch, kind, mode):
+def install(monkeypatch, kind, mode, *, peer=PEER):
     spec = runners.Binding(
         image="example/worker@sha256:" + "1" * 64,
         model="test",
@@ -113,7 +113,7 @@ def install(monkeypatch, kind, mode):
     async def fake(args):
         assert "--network=none" in args and "--read-only" in args and "--pull=never" in args
         return await real(
-            [sys.executable, "-I", "-c", PEER, kind, "version" if "--version" in args else mode]
+            [sys.executable, "-I", "-c", peer, kind, "version" if "--version" in args else mode]
         )
 
     monkeypatch.setattr(runners, "spawn", fake)
@@ -198,3 +198,92 @@ def test_only_regular_outputs(tmp_path):
     f.symlink_to(tmp_path / "extra")
     with pytest.raises(OSError):
         runners.collect(tmp_path)
+
+
+@pytest.mark.parametrize("kind", ["codex", "pi", "dsh"])
+@pytest.mark.parametrize("finish", ["normal", "error", "probe_error"])
+async def test_require_both_a_completed_reply_and_a_clean_exit(monkeypatch, kind, finish):
+    peer = PEER
+    if finish == "error":
+        peer += "\nsys.exit(13)\n"
+    if finish == "probe_error":
+        peer = peer.replace("sys.exit()", "sys.exit(13)").replace(
+            'print("1.2.3")\n    sys.exit(13)', 'print("1.2.3")\n    sys.exit()'
+        )
+    spec = install(
+        monkeypatch, kind, "probe" if finish == "probe_error" else "completed", peer=peer
+    )
+    if finish == "probe_error":
+        assert not (await runners.probe(kind))["available"]
+        return
+    observed = []
+
+    async def log(*event):
+        observed.append(event[0])
+
+    call = runners.execute(kind, spec, log, AgentRequest("demo", "sample", "excerpt"))
+    if finish == "error":
+        with pytest.raises(ProtocolError):
+            await call
+    else:
+        assert (await call)["report"] == "report"
+    assert observed[-1] in {"completed", "settled"}
+
+
+@pytest.mark.parametrize("value,ok", [("report", True), ("   ", False), ("", False)])
+def test_present_output_cannot_be_overridden_by_a_claim(tmp_path, value, ok):
+    assert runners.collect(tmp_path) == ""
+    (tmp_path / "result.txt").write_text(value)
+    if ok:
+        assert runners.collect(tmp_path) == value
+    else:
+        with pytest.raises(ProtocolError):
+            runners.collect(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "version,acceptable",
+    [
+        ("codex-cli 1.2.3", True),
+        ("1.10.0", True),
+        ("0.3.0-rc.2", True),
+        ("owner/path/account: do not return this", False),
+        ("unrecognized", False),
+    ],
+)
+async def test_probe_contains_only_the_observed_version_and_known_protocol(
+    monkeypatch, version, acceptable
+):
+    peer = PEER.replace('print("1.2.3")', f"print({version!r})").replace(
+        '{"userAgent":"fixture/1"}', '{"userAgent":"private_comment/1"}'
+    )
+    install(monkeypatch, "codex", "probe", peer=peer)
+    result = await runners.probe("codex")
+    assert "private_comment" not in str(result) and "owner/path" not in str(result)
+    assert result["available"] == acceptable
+    if acceptable:
+        assert result["version"] == version
+        assert result["handshake"] and result["protocol"] == "codex"
+
+
+@pytest.mark.parametrize("kind", ["codex", "dsh", "headless", "pi"])
+async def test_probe_never_passes_the_task_network_or_account(monkeypatch, tmp_path, kind):
+    spec = install(monkeypatch, kind, "probe", peer=PEER.replace("fixture/1", "1.2.3"))
+    secrets = tmp_path / "example.env"
+    secrets.write_text("DUMMY=fixture\n")
+    spec = spec.model_copy(update={"credentials": secrets, "network": "sample-egress"})
+    monkeypatch.setattr(runners, "binding", lambda name: spec)
+    spawn = runners.spawn
+    launches = []
+
+    async def capture(args):
+        launches.append(args)
+        return await spawn(args)
+
+    monkeypatch.setattr(runners, "spawn", capture)
+    data = await runners.probe("dsh" if kind == "headless" else kind)
+    assert data["available"] and data["handshake"] == (kind != "headless")
+    assert len(launches) == (1 if kind == "headless" else 2)
+    for args in launches:
+        assert "--network=none" in args
+        assert "--env-file" not in args and str(secrets) not in args
