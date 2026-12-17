@@ -30,6 +30,7 @@ import {
 import { ContinuityControls } from './ContinuityControls';
 import { ActivitySchedule } from './ActivitySchedule';
 import '../life-day.css';
+import { WorkDisclosure } from './WorkPanel';
 
 export const WORLD_TABS: readonly PageTabSpec<WorldTab>[] = [
   { key: 'now', label: '此刻与日程', testid: 'world-tab-now' },
@@ -458,6 +459,7 @@ export function LifeNowPage({ onBack, liveActivity, practiceOwner = false }: {
           </details>
         ) : null}
         <LifeCalendarDisclosure />
+        {practiceOwner && <WorkDisclosure />}
         <details
           className="life-full-schedule life-records-disclosure"
           open={showRecords}

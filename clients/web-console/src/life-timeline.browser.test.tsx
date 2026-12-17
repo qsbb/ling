@@ -976,3 +976,78 @@ it('自主浏览的来源、实际阅读范围和采样帧在桌面与窄屏均�
     }
   }
 }, TIMEOUT);
+
+for (const width of [375, 1440]) {
+  it(`持续事项在 ${width} 可登记、核对待外送内容并暂停`, async ctx => {
+    if (skip(ctx)) return;
+    const page = await openRoute('/world', { width, height: 880 }, 'life-presence');
+    page.setDefaultTimeout(6000);
+    let created = false;
+    let paused = false;
+    let key = '';
+    const item = { id: 'w1', version: 3, revision: 1, source: 'owner', objective: '夜班电车的故事',
+      note: '已读回第一稿', delivery: { mode: 'none', state: 'none' }, latest: 2, budget: 12, spent: 2 };
+    await page.route('**/v1/work**', async route => {
+      const req = route.request();
+      const path = new URL(req.url()).pathname;
+      const result = { ...item, state: paused ? 'paused' : 'ready', version: paused ? 4 : 3 };
+      if (path === '/v1/work' && req.method() === 'POST') {
+        created = req.postDataJSON().objective === item.objective;
+        key = req.headers()['idempotency-key'] ?? '';
+        return route.fulfill(json(result, 202));
+      }
+      if (path === '/v1/work') return route.fulfill(json(created ? [result] : []));
+      if (path.endsWith('/events')) return route.fulfill(json([]));
+      if (path.endsWith('/artifacts/2')) return route.fulfill(json({ body: '<script>document.title="bad"</script>末班车' }));
+      if (path.endsWith('/commands')) {
+        paused = req.postDataJSON().action === 'pause' && req.postDataJSON().expected === 3;
+        return route.fulfill(json(result));
+      }
+      return route.fulfill(json({ ...result, requirements: '保留结尾', plan: [], attempts: paused ? [] : [{
+        id: 'job', runner: 'codex', state: 'approval', expires_at: NOW, receipt: {},
+        proposal: { task: '排版', input: '只交出许可摘录', ticket: { destination: '演示', model: 'fixture', network: 'none' } },
+      }] }));
+    });
+    await page.getByText('持续事项', { exact: true }).click();
+    await page.getByRole('button', { name: '新建事项' }).click();
+    await page.getByLabel('想交给她的事').fill(item.objective);
+    await page.getByRole('button', { name: '登记事项' }).click();
+    await page.getByRole('button', { name: /夜班电车的故事/ }).click();
+    expect(key.length).toBeGreaterThan(10);
+    await page.getByText(/只交出许可摘录/).waitFor();
+    await page.getByRole('button', { name: '查看作品' }).click();
+    await page.getByText(/末班车/).waitFor();
+    expect(await page.title()).not.toBe('bad');
+    expect(await page.locator('.work-panel').evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    await page.getByRole('button', { name: '暂停工作' }).click();
+    await page.getByRole('button', { name: '继续工作' }).waitFor();
+    expect(paused).toBe(true);
+  }, TIMEOUT);
+}
+
+it('通用能力页区分未绑定和可探测的助手，保存时带原设置版本', async ctx => {
+  if (skip(ctx)) return;
+  const page = await openRoute('/extensions?tab=capabilities', { width: 1024, height: 800 }, 'extensions-page');
+  page.setDefaultTimeout(6000);
+  let saved = false;
+  await page.route('**/v1/agent-runners**', async route => {
+    const req = route.request();
+    if (req.url().endsWith('/probe')) return route.fulfill(json({ available: true, handshake: true, version: 'example' }));
+    if (req.method() === 'PUT') {
+      saved = req.url().endsWith('?expected=3') && req.postDataJSON().internal === true &&
+        req.postDataJSON().runners.join() === 'pi';
+      return route.fulfill(json({ revision: 4, options: req.postDataJSON() }));
+    }
+    return route.fulfill(json({ revision: 3, options: { enabled: true, internal: false, runners: [], budget: 32 },
+      bindings: { pi: { provider: 'demo', model: 'fixture', protocol: 'RPC', network: 'none', image: 'example' } } }));
+  });
+  await page.getByText('持续事项与助手', { exact: true }).click();
+  expect(await page.getByLabel(/Codex · 未绑定/).isDisabled()).toBe(true);
+  await page.getByRole('button', { name: '探测连接' }).click();
+  await page.getByText(/握手成功/).waitFor();
+  await page.getByLabel('允许内部助手').check();
+  await page.getByLabel('Pi Coding Agent').check();
+  await page.locator('.work-settings').getByRole('button', { name: '保存设置' }).click();
+  await page.getByText('设置已保存').waitFor();
+  expect(saved).toBe(true);
+}, TIMEOUT);

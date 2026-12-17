@@ -1,0 +1,238 @@
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { api } from '../api';
+import { explainError } from '../errors';
+import { formatSessionTime } from '../format';
+import type { GoalRecord, SessionRecord } from '../types';
+import { requestKey, work, type Assignment, type Detail, type Item, type WorkEvent } from '../work';
+import '../work.css';
+
+const labels: Record<string, string> = {
+  ready: '待继续', thinking: '正在考虑', completed: '已完成', paused: '已暂停', cancelled: '已停止',
+  receipt: '等待交付核实', negotiation: '需要协商', review: '需要复核', expired: '已过期', children: '等待助手',
+  goal_changed: '等待方向更新', input: '等待补充', budget: '额度用完', delivering: '待交付',
+  pending: '尚未发送', delivered: '已送达', queued: '等待发送', sending: '正在发送', sent: '已发出，送达待确认',
+  unknown: '结果未知', failed: '未成功', blocked: '受限', unsupported: '渠道不支持', stop_unconfirmed: '停止未确认',
+  active: '执行中', accepted: '已核对', approval: '等待授权', returned: '待核对', question: '有疑问',
+  prepared: '待执行', stopping: '正在停止', discarded: '未采纳', rejected: '已退回',
+  artifact: '保存并读回', check: '检查引文', read: '打开作品', verified: '核对成品', next_cycle: '已安排下次',
+  created: '已登记', plan: '调整步骤', delegate: '委派', ask: '提出问题', wait: '稍后继续', answer: '已补充',
+  withdraw: '撤回外送', delivery: '交付状态更新', native: '外部回执', child: '助手进度', invalid: '动作未通过',
+  search: '检索资料', decision_unavailable: '暂时无法判断', sources_changed: '资料变动', missed: '错过时段',
+  revise: '更改要求', pause: '暂停', resume: '继续', reschedule: '改期', cancel: '停止', approve: '授权',
+};
+const label = (state: string) => labels[state] ?? state;
+const button = 'button button--small';
+const instant = (raw: string) => raw ? new Date(raw).toISOString() : null;
+
+function NewWork({ done }: { done: () => void }) {
+  const [sessions, setSessions] = useState<SessionRecord[]>([]);
+  const [goals, setGoals] = useState<GoalRecord[]>([]);
+  const [delivery, setDelivery] = useState('none');
+  const [repeat, setRepeat] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const previous = useRef({ fingerprint: '', key: '' });
+  useEffect(() => {
+    api.listSessions({ ensureDefault: false }).then(setSessions).catch(() => setSessions([]));
+    api.goals().then(data => setGoals(data.goals)).catch(() => setGoals([]));
+  }, []);
+  const submit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    const field = (key: string) => String(form.get(key) ?? '').trim();
+    const data = { objective: field('objective'), requirements: field('requirements'), material: field('material'),
+      delivery, window_id: field('window') || null, goal_id: field('goal') || null,
+      interval_days: repeat ? Number(repeat) : null, missed: field('missed') || 'once',
+      due: instant(field('due')), deadline: instant(field('deadline')) };
+    const fingerprint = JSON.stringify(data);
+    if (previous.current.fingerprint !== fingerprint) previous.current = { fingerprint, key: requestKey() };
+    setBusy(true);
+    setError('');
+    try { await work.create(data, previous.current.key); done(); }
+    catch (e) { setError(explainError(e).reason); }
+    finally { setBusy(false); }
+  };
+  return <form onSubmit={submit} className="work-fields">
+    <label>想交给她的事<input name="objective" maxLength={800} required /></label>
+    <label>完成要求<textarea name="requirements" maxLength={3000} rows={2} /></label>
+    <label>可用资料<textarea name="material" maxLength={16000} rows={3} /></label>
+    {goals.length > 0 && <label>关联方向<select name="goal">
+      <option value="">不关联</option>{goals.filter(g => g.state === 'active').map(g =>
+        <option key={g.goal_id} value={g.goal_id}>{g.title}</option>)}
+    </select></label>}
+    <div className="work-pair">
+      <label>开始时间<input name="due" type="datetime-local" required={!!repeat} /></label>
+      <label>截止时间<input name="deadline" type="datetime-local" /></label>
+      <label>周期<select value={repeat} onChange={e => setRepeat(e.target.value)}>
+        <option value="">只做一次</option><option value="1">每天</option><option value="7">每周</option>
+      </select></label>
+      {repeat && <label>错过一个周期<select name="missed"><option value="once">合并补做一次</option>
+        <option value="skip">跳过</option></select></label>}
+      <label>交付<select value={delivery} onChange={e => setDelivery(e.target.value)}>
+        <option value="none">只保存作品</option><option value="notify">完成后通知</option>
+        <option value="deliver">送达才算完成</option>
+      </select></label>
+    </div>
+    {delivery !== 'none' && <label>授权发送到<select name="window" required defaultValue="">
+      <option value="" disabled>选择本人私聊</option>
+      {sessions.filter(s => !s.archived && !s.receive_only && !s.contact_unavailable && !s.title.includes(':group:')).map(s =>
+        <option key={s.session_id} value={s.window_id || s.session_id}>{s.display_name || s.title} · {s.channel || 'Web'}</option>)}
+    </select></label>}
+    {error && <p role="alert">{error}</p>}
+    <button className={button} disabled={busy}>登记事项</button>
+  </form>;
+}
+
+type Command = (action: string, data?: object) => void;
+
+function Branch({ a, act }: { a: Assignment; act: Command }) {
+  const p = a.proposal;
+  return <div className="work-branch">
+    <strong>{a.runner === 'internal' ? '内部助手' : a.runner} · {label(a.state)}</strong>
+    {p && <>
+      <p>{p.ticket.destination} / {p.ticket.model} · 网络 {p.ticket.network} · 授权期限 {formatSessionTime(a.expires_at)}</p>
+      <pre>{p.task}{p.input ? '\n\n' + p.input : ''}</pre>
+      <p>仅授权这次任务及上方资料。外部服务可能计费，撤回后仍可能保留已接收的内容。</p>
+      <div className="work-actions"><button className={button} onClick={() => act('approve', { target: a.id })}>允许本次外送</button>
+        <button className={button} onClick={() => act('decline', { target: a.id })}>拒绝</button></div>
+    </>}
+    {a.receipt.report && <details><summary>助手报告</summary><pre>{a.receipt.report}</pre>
+      {a.receipt.review && <p>核对意见 · {a.receipt.review}</p>}</details>}
+    {['active', 'prepared', 'question'].includes(a.state) &&
+      <button className={button} onClick={() => act('stop_child', { target: a.id })}>停止此助手</button>}
+  </div>;
+}
+
+function Progress({ item, reload }: { item: Item; reload: () => void }) {
+  const [detail, setDetail] = useState<Detail>();
+  const [events, setEvents] = useState<WorkEvent[]>([]);
+  const [preview, setPreview] = useState('');
+  const [text, setText] = useState('');
+  const [date, setDate] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [confirm, setConfirm] = useState('');
+  const [more, setMore] = useState(false);
+  const version = useRef(item.revision);
+  useEffect(() => {
+    let live = true;
+    if (version.current !== item.revision) { setPreview(''); version.current = item.revision; }
+    Promise.all([work.detail(item.id), work.events(item.id)]).then(([data, rows]) => {
+      if (live) { setDetail(data); setEvents(rows); }
+    }).catch(e => { if (live) { setDetail(undefined); setPreview(''); setError(explainError(e).reason); } });
+    return () => { live = false; };
+  }, [item.id, item.version, item.revision]);
+  const act: Command = async (action, data = {}) => {
+    setBusy(true); setError(''); setConfirm('');
+    try { await work.command(detail ?? item, action, data); setText(''); setPreview(''); }
+    catch (e) { setError(explainError(e).reason); }
+    finally { setBusy(false); reload(); }
+  };
+  const read = async (ref: number) => {
+    const revision = item.revision;
+    try { const result = await work.artifact(item.id, ref); if (revision === version.current) setPreview(result.body); }
+    catch (e) { setPreview(''); setError(explainError(e).reason); }
+  };
+  const terminal = ['completed','cancelled'].includes(item.state);
+  const pending = item.delivery.state;
+  return <fieldset className="work-detail" disabled={busy}>
+    {error && <p role="alert">{error}</p>}
+    {detail && <>
+      {detail.requirements && <p>{detail.requirements}</p>}
+      <small>第 {item.revision} 版 · 已用 {item.spent} / {item.budget} 次调用
+        {item.deadline && ' · 截止 ' + formatSessionTime(item.deadline)}</small>
+      {detail.plan.length > 0 && <ol>{detail.plan.map(step => <li key={step.name}>{step.task}</li>)}</ol>}
+      <div className="work-actions">
+        {item.latest && <button className={button} onClick={() => void read(item.latest!)}>查看作品</button>}
+        {!terminal && <button className={button} onClick={() => act(item.state === 'paused' ? 'resume' : 'pause')}>
+          {item.state === 'paused' ? '继续工作' : '暂停工作'}</button>}
+        {['review','blocked'].includes(item.state) && <button className={button} onClick={() => act('resume')}>重新核对</button>}
+        {item.state === 'budget' && <button className={button} onClick={() => act('extend')}>追加一份额度</button>}
+        {!terminal && <button className={button} onClick={() => setMore(!more)}>改约与控制</button>}
+      </div>
+      {preview && <div><pre>{preview}</pre><button className={button} onClick={() => setPreview('')}>收起作品</button></div>}
+      {item.question_id && <label>{item.question || '需要补充资料'}<textarea value={text} onChange={e => setText(e.target.value)} /></label>}
+      {item.question_id && <button className={button} disabled={!text.trim()}
+        onClick={() => act('answer', { text, target: item.question_id })}>提交回答</button>}
+      {more && !terminal && <div className="work-fields">
+        <label>调整时间<input type="datetime-local" value={date} onChange={e => setDate(e.target.value)} /></label>
+        <button className={button} disabled={!date} onClick={() => act('reschedule',{ due: instant(date) })}>改为此时开始</button>
+        <label>修订要求和材料<textarea value={text} onChange={e => setText(e.target.value)} /></label>
+        <button className={button} disabled={!text.trim()} onClick={() => act('revise',{ text, due: instant(date) })}>
+          更新要求{date && '及截止时间'}</button>
+        {item.source === 'chat' && pending === 'none' && <button className={button}
+          onClick={() => act('allow_delivery', { text: 'deliver' })}>授权将成品交付原私聊</button>}
+      </div>}
+      {pending !== 'none' && <div className="work-actions">原会话 · {label(pending)}
+        {['pending','queued'].includes(pending) && <button className={button} onClick={() => act('cancel_notice')}>取消发送</button>}
+        {['unknown','sent'].includes(pending) && <button className={button} onClick={() => act('reconcile')}>核对回执</button>}
+      </div>}
+      {detail.attempts.filter(a => !['self','delivery'].includes(a.runner)).map(a => <Branch key={a.id} a={a} act={act} />)}
+      <details><summary>执行记录</summary>
+        {events.map(e => <div key={e.seq} className="work-event">
+          <time>{formatSessionTime(e.at)}</time>{label(e.kind)} {e.reason}
+          {e.kind === 'artifact' && e.revision === item.revision && <button className={button}
+            onClick={() => void read(e.seq)}>打开 #{e.seq}</button>}
+        </div>)}
+      </details>
+      <div className="work-actions">
+        {item.external_blocked ? <small>已撤回外送</small> : !terminal && <button className={button} onClick={() => act('withdraw')}>撤回外送</button>}
+        {!terminal && <button className={button} onClick={() => setConfirm('cancel')}>停止工作</button>}
+        <button className={button} onClick={() => setConfirm('forget')}>遗忘事项</button>
+      </div>
+      {confirm && <div className="work-branch">
+        <p>{confirm === 'forget' ? '删除本地工作资料、便笺和作品。已发送的内容和远端副本不会随之删除。' : '停止后不再执行。先前完成的活动与作品会保留。'}</p>
+        <div className="work-actions"><button className={button} onClick={() => act(confirm)}>确认{confirm === 'forget' ? '遗忘' : '停止'}</button>
+          <button className={button} onClick={() => setConfirm('')}>返回</button></div>
+      </div>}
+    </>}
+  </fieldset>;
+}
+
+export function WorkPanel() {
+  const [items, setItems] = useState<Item[]>([]);
+  const [selected, select] = useState('');
+  const [creating, create] = useState(false);
+  const [error, setError] = useState('');
+  const generation = useRef(0);
+  const load = useCallback(async () => {
+    const id = ++generation.current;
+    try {
+      const data = await work.list();
+      if (id === generation.current) { setItems(data); setError(''); }
+    } catch (e) {
+      if (id === generation.current) { setItems([]); setError(explainError(e).reason); }
+    }
+  }, []);
+  useEffect(() => {
+    void load();
+    const timer = setInterval(() => { if (!document.hidden) void load(); }, 5000);
+    return () => { ++generation.current; clearInterval(timer); };
+  }, [load]);
+  return <div className="work-panel">
+    <div className="work-actions">
+      <button className={button} onClick={() => create(!creating)}>{creating ? '收起表单' : '新建事项'}</button>
+      <button className={button} onClick={() => void load()}>刷新</button>
+    </div>
+    {creating && <NewWork done={() => { create(false); void load(); }} />}
+    {error && <p role="alert">{error}</p>}
+    {!error && !items.length && !creating && <p className="page__hint">还没有持续事项。</p>}
+    {items.map(item => <article key={item.id}>
+      <button className="work-summary" aria-expanded={selected === item.id}
+        onClick={() => select(selected === item.id ? '' : item.id)}>
+        <span>{item.objective}</span><strong>{label(item.state)}</strong>
+        {(item.note || item.wake_at) && <small>{item.note}
+          {item.state === 'ready' && item.wake_at && ' · ' + formatSessionTime(item.wake_at)}</small>}
+      </button>
+      {selected === item.id && <Progress item={item} reload={load} />}
+    </article>)}
+  </div>;
+}
+
+export function WorkDisclosure() {
+  const [open, setOpen] = useState(false);
+  return <details className="life-full-schedule" onToggle={e => setOpen(e.currentTarget.open)}>
+    <summary>持续事项</summary>
+    {open && <WorkPanel />}
+  </details>;
+}

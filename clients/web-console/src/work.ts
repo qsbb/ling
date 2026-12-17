@@ -1,0 +1,76 @@
+import { request } from './api';
+
+export interface Item {
+  id: string;
+  version: number;
+  revision: number;
+  state: string;
+  objective: string;
+  note?: string;
+  wake_at?: string;
+  deadline?: string;
+  latest?: number;
+  question?: string;
+  question_id?: string;
+  delivery: { mode: string; state: string; message?: string; operation?: string };
+  spent: number;
+  budget: number;
+  source: string;
+  external_blocked: boolean;
+}
+export interface Assignment {
+  id: string;
+  runner: string;
+  state: string;
+  expires_at: string;
+  receipt: { report?: string; review?: string; native?: string; usage?: string };
+  proposal?: { task: string; input: string; ticket: { destination: string; model: string; network: string } };
+}
+export interface Detail extends Item {
+  requirements: string;
+  plan: { name: string; task: string; requires: string[]; any_of: string[] }[];
+  attempts: Assignment[];
+}
+export interface WorkEvent {
+  seq: number;
+  revision: number;
+  kind: string;
+  at: string;
+  reason?: string;
+}
+export interface Options {
+  enabled: boolean;
+  internal: boolean;
+  budget: number;
+  runners: string[];
+}
+export interface Runners {
+  revision: number;
+  options: Options;
+  bindings: Record<string, { image: string; protocol: string; provider: string; model: string; network: string }>;
+}
+
+const root = '/v1/work';
+const runners = '/v1/agent-runners';
+export function requestKey() {
+  return Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
+}
+function body(data: unknown, key = requestKey()): RequestInit {
+  return { method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key }, body: JSON.stringify(data) };
+}
+const item = (id: string) => root + '/' + encodeURIComponent(id);
+export const work = {
+  list: () => request<Item[]>(root),
+  detail: (id: string) => request<Detail>(item(id)),
+  events: (id: string, after = 0) => request<WorkEvent[]>(item(id) + '/events?after=' + after),
+  artifact: (id: string, ref: number) => request<{ body: string; digest: string }>(item(id) + '/artifacts/' + ref),
+  create: (data: object, key: string) => request<Item>(root, body(data, key)),
+  command: (target: Item, action: string, data: object) =>
+    request<Item>(item(target.id) + '/commands', body({ action, expected: target.version, ...data })),
+  runners: () => request<Runners>(runners),
+  save: (data: Options, revision: number) =>
+    request<Runners>(runners + '?expected=' + revision, { ...body(data), method: 'PUT' }),
+  probe: (name: string) => request<{ available: boolean; version?: string; handshake?: boolean }>(
+    runners + '/' + name + '/probe', body({}),
+  ),
+};

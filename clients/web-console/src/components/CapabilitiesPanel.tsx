@@ -5,13 +5,14 @@ import { ChevronIcon, RefreshIcon } from './Icons';
 import { PersonaFeed } from './persona/PersonaFeed';
 import { ToolStatus } from './ToolStatus';
 import '../tool-activity.css';
+import { AgentSettings } from './AgentSettings';
 
 const limits: Record<LegacyLimit, string> = {
   group_reply_delivery_enabled: '群聊回复', proactive_delivery_enabled: '主动联系',
   tools_enabled: '对话工具', browser_search_enabled: '公开网页浏览', bilibili_search_enabled: 'B 站搜索',
 };
 const labels: Record<string, string> = {
-  'clock.now': '查看时间', 'web.search': '查找公开资料', 'knowledge.search': '查阅本地资料',
+  work_manage: '处理持续事项', 'clock.now': '查看时间', 'web.search': '查找公开资料', 'knowledge.search': '查阅本地资料',
   'web.read': '阅读网页正文', 'media.sample_frames': '理解视频采样帧',
   'memory.experience': '核对原话', 'memory.shared_arrangement': '查看本群约定',
   memory_current_fact: '核对近况', memory_source: '查阅记忆来源', 'media.watch_video': '观看视频',
@@ -182,6 +183,7 @@ export function CapabilitiesPanel() {
         </>}
       </section>
       <div className="tool-capabilities__extras">
+        <AgentSettings />
         <ToolStatus canGrant revision={data?.revision ?? 0} />
         <PersonaFeed />
       </div>
