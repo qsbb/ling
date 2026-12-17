@@ -204,7 +204,7 @@ def _render_knowledge(items: list[KnowledgeView], represented: set[str]) -> str:
 def _memory_evidence(
     hits: list[MemoryHit], *,
     window_id: str, budget: int, max_items: int, history_roles: dict[str, set[str]],
-    tentative_ids: set[str], tone_only_ids: set[str],
+    tentative_ids: set[str], tone_only_ids: set[str], source_links: bool = True,
 ) -> tuple[list[MemoryHit], str, dict[str, MemoryHit]]:
     selected: list[MemoryHit] = []
     refs: dict[str, str] = {}
@@ -227,7 +227,7 @@ def _memory_evidence(
             continue
         candidate_refs = dict(refs)
         if (
-            hit.source_window_id == window_id
+            source_links and hit.source_window_id == window_id
             and hit.turn_id
             and f"turn:{hit.turn_id}" in hit.source_event_ids
         ):
@@ -2426,7 +2426,7 @@ class ContextCompiler:
         selected, evidence_text, memory_sources = _memory_evidence(
             recall.hits, window_id=window_id, budget=evidence_budget,
             max_items=max_injected_memories, history_roles=history_roles, tentative_ids=tentative_ids,
-            tone_only_ids=tone_only_ids,
+            tone_only_ids=tone_only_ids, source_links=not records_on_request,
         )
         if knowledge_index is not None:
             represented = {

@@ -815,6 +815,10 @@ class MemoryService:
         """Look up the retained original for a hit already shown this turn."""
         from ling.domains.memory.purge import open_purge_subjects
 
+        # A source token may outlive the policy that issued it. Protected reads
+        # go through the explicit, single-message verification path instead.
+        if self.policy.records_on_request or self.policy.max_injected_memories <= 0:
+            return []
         if not hit.turn_id or hit.source_window_id != audience.window_id:
             return []
         window = await self._session.get(Window, audience.window_id)

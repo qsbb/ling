@@ -4566,7 +4566,10 @@ class TurnCoordinator:
                     )
                     and config.memory.max_injected_memories > 0 else None
                 ),
-                memory_sources=memory_sources,
+                memory_sources=(
+                    memory_sources if not config.memory.records_on_request
+                    and config.memory.max_injected_memories > 0 else {}
+                ),
                 media_window_id=window_id,
                 watch_video=media_callback,
                 context_sources=context_sources,
