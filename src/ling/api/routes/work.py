@@ -9,7 +9,7 @@ from ling.api.guards import OwnerAuth, OwnerWrite
 from ling.capabilities import agent_runners
 from ling.contracts.v1 import ErrorCode
 from ling.domains.agenda.timeline import resolve_plan_timezone
-from ling.domains.work import service
+from ling.domains.work import jobs, service
 from ling.domains.work.contracts import Command, Options, Request
 from ling.infra.models import WorkEvent, WorkPolicy, WorkRow
 from ling.kernel.work import external
@@ -75,6 +75,11 @@ async def listing(db: DbSession, auth: OwnerAuth, settings: SettingsDep):
         .order_by(WorkRow.updated_at.desc())
     )
     return [summary(w) for w in await db.scalars(q) if await service.current(db, w)]
+
+
+@router.get("/work-sources")
+async def sources(db: DbSession, auth: OwnerAuth, settings: SettingsDep):
+    return await jobs.menu(db, settings.actor_id, auth.user.subject_id)
 
 
 @router.post("/work", status_code=202)

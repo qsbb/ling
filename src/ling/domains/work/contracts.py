@@ -28,6 +28,7 @@ class Options(Strict):
 
 class Request(Strict):
     objective: Short
+    job: str | None = Field(default=None, pattern=r"^(media|desktop):[a-zA-Z0-9_-]{1,64}$")
     requirements: str = Field(default="", max_length=3000)
     material: str = Field(default="", max_length=16000)
     goal_id: str | None = Field(default=None, max_length=64)

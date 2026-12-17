@@ -144,6 +144,14 @@ async def current(db, w):
             )
             if not body or digest(body) != fp:
                 return False
+    if w.source.get("job"):
+        from ling.domains.work import jobs
+
+        result = await jobs.inspect(db, w)
+        if not result or (
+            "job_digest" in w.progress and w.progress["job_digest"] != digest(result)
+        ):
+            return False
     return await knowledge_current(db, w)
 
 
@@ -239,6 +247,13 @@ async def create(
             route=route(win),
             messages={message.id: digest(message.text)} if message else {},
         )
+    if req.job:
+        from ling.domains.work import jobs
+
+        ensure(subject and not message and not segment and not req.interval_days, "仅限一次性关联")
+        job = await jobs.read(db, actor, subject, req.window_id, req.job)
+        ensure(job, "作业不可用")
+        source.update(job=req.job, grant=job[0])
     w = WorkRow(
         id=new_id("work"),
         actor_id=actor,

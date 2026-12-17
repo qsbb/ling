@@ -991,8 +991,9 @@ for (const width of [375, 1440]) {
       const req = route.request();
       const path = new URL(req.url()).pathname;
       const result = { ...item, state: paused ? 'paused' : 'ready', version: paused ? 4 : 3 };
+      if (path === '/v1/work-sources') return route.fulfill(json([{ ref: 'media:sample', state: 'running', at: NOW, window_id: 'win1' }]));
       if (path === '/v1/work' && req.method() === 'POST') {
-        created = req.postDataJSON().objective === item.objective;
+        created = req.postDataJSON().objective === item.objective && req.postDataJSON().window_id === 'win1' && req.postDataJSON().job === 'media:sample';
         key = req.headers()['idempotency-key'] ?? '';
         return route.fulfill(json(result, 202));
       }
@@ -1011,6 +1012,7 @@ for (const width of [375, 1440]) {
     await page.getByText('持续事项', { exact: true }).click();
     await page.getByRole('button', { name: '新建事项' }).click();
     await page.getByLabel('想交给她的事').fill(item.objective);
+    await page.getByLabel('接续已有作业').selectOption('media:sample');
     await page.getByRole('button', { name: '登记事项' }).click();
     await page.getByRole('button', { name: /夜班电车的故事/ }).click();
     expect(key.length).toBeGreaterThan(10);

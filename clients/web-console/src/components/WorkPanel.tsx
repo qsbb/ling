@@ -3,10 +3,11 @@ import { api } from '../api';
 import { explainError } from '../errors';
 import { formatSessionTime } from '../format';
 import type { GoalRecord, SessionRecord } from '../types';
-import { requestKey, work, type Assignment, type Detail, type Item, type WorkEvent } from '../work';
+import { requestKey, work, type Assignment, type Detail, type Item, type WorkEvent, type LinkedJob } from '../work';
 import '../work.css';
 
 const labels: Record<string, string> = {
+  wait_job: '等待原作业', job_receipt: '取得作业结果', restore_review: '备份恢复后待核对', succeeded: '已成功', running: '进行中',
   ready: '待继续', thinking: '正在考虑', completed: '已完成', paused: '已暂停', cancelled: '已停止',
   receipt: '等待交付核实', negotiation: '需要协商', review: '需要复核', expired: '已过期', children: '等待助手',
   goal_changed: '等待方向更新', input: '等待补充', budget: '额度用完', delivering: '待交付',
@@ -27,6 +28,9 @@ const instant = (raw: string) => raw ? new Date(raw).toISOString() : null;
 function NewWork({ done }: { done: () => void }) {
   const [sessions, setSessions] = useState<SessionRecord[]>([]);
   const [goals, setGoals] = useState<GoalRecord[]>([]);
+  const [jobs, setJobs] = useState<LinkedJob[]>([]);
+  const [source, setSource] = useState('');
+  const linked = jobs.find(j => j.ref === source);
   const [delivery, setDelivery] = useState('none');
   const [repeat, setRepeat] = useState('');
   const [busy, setBusy] = useState(false);
@@ -35,13 +39,14 @@ function NewWork({ done }: { done: () => void }) {
   useEffect(() => {
     api.listSessions({ ensureDefault: false }).then(setSessions).catch(() => setSessions([]));
     api.goals().then(data => setGoals(data.goals)).catch(() => setGoals([]));
+    work.sources().then(rows => setJobs(rows)).catch(() => setJobs([]));
   }, []);
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const form = new FormData(event.currentTarget);
     const field = (key: string) => String(form.get(key) ?? '').trim();
     const data = { objective: field('objective'), requirements: field('requirements'), material: field('material'),
-      delivery, window_id: field('window') || null, goal_id: field('goal') || null,
+      delivery, job: source || null, window_id: linked?.window_id || field('window') || null, goal_id: field('goal') || null,
       interval_days: repeat ? Number(repeat) : null, missed: field('missed') || 'once',
       due: instant(field('due')), deadline: instant(field('deadline')) };
     const fingerprint = JSON.stringify(data);
@@ -56,6 +61,11 @@ function NewWork({ done }: { done: () => void }) {
     <label>想交给她的事<input name="objective" maxLength={800} required /></label>
     <label>完成要求<textarea name="requirements" maxLength={3000} rows={2} /></label>
     <label>可用资料<textarea name="material" maxLength={16000} rows={3} /></label>
+    {jobs.length > 0 && <label>接续已有作业<select value={source} onChange={e => { setSource(e.target.value); setRepeat(''); }}>
+      <option value="">不关联</option>
+      {jobs.map(j => <option key={j.ref} value={j.ref}>{j.window_id ? '视频读取' : '桌面写入'} · {formatSessionTime(j.at)} · {label(j.state)} · {j.ref.slice(-6)}</option>)}
+    </select></label>}
+    {linked && <small>等原作业结束后继续。{linked.window_id ? '视频描述仅用于原私聊。' : '仅读取桌面执行状态。'}</small>}
     {goals.length > 0 && <label>关联方向<select name="goal">
       <option value="">不关联</option>{goals.filter(g => g.state === 'active').map(g =>
         <option key={g.goal_id} value={g.goal_id}>{g.title}</option>)}
@@ -63,7 +73,7 @@ function NewWork({ done }: { done: () => void }) {
     <div className="work-pair">
       <label>开始时间<input name="due" type="datetime-local" required={!!repeat} /></label>
       <label>截止时间<input name="deadline" type="datetime-local" /></label>
-      <label>周期<select value={repeat} onChange={e => setRepeat(e.target.value)}>
+      <label>周期<select value={repeat} disabled={!!linked} onChange={e => setRepeat(e.target.value)}>
         <option value="">只做一次</option><option value="1">每天</option><option value="7">每周</option>
       </select></label>
       {repeat && <label>错过一个周期<select name="missed"><option value="once">合并补做一次</option>
@@ -73,7 +83,8 @@ function NewWork({ done }: { done: () => void }) {
         <option value="deliver">送达才算完成</option>
       </select></label>
     </div>
-    {delivery !== 'none' && <label>授权发送到<select name="window" required defaultValue="">
+    {delivery !== 'none' && linked?.window_id && <p>授权发送到视频所在的原私聊</p>}
+    {delivery !== 'none' && !linked?.window_id && <label>授权发送到<select name="window" required defaultValue="">
       <option value="" disabled>选择本人私聊</option>
       {sessions.filter(s => !s.archived && !s.receive_only && !s.contact_unavailable && !s.title.includes(':group:')).map(s =>
         <option key={s.session_id} value={s.window_id || s.session_id}>{s.display_name || s.title} · {s.channel || 'Web'}</option>)}

@@ -44,6 +44,12 @@ export interface Options {
   budget: number;
   runners: string[];
 }
+export interface LinkedJob {
+  ref: string;
+  window_id?: string;
+  state: string;
+  at: string;
+}
 export interface Runners {
   revision: number;
   options: Options;
@@ -60,6 +66,7 @@ function body(data: unknown, key = requestKey()): RequestInit {
 }
 const item = (id: string) => root + '/' + encodeURIComponent(id);
 export const work = {
+  sources: () => request<LinkedJob[]>('/v1/work-sources'),
   list: () => request<Item[]>(root),
   detail: (id: string) => request<Detail>(item(id)),
   events: (id: string, after = 0) => request<WorkEvent[]>(item(id) + '/events?after=' + after),
