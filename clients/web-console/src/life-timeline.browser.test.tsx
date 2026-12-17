@@ -1009,7 +1009,10 @@ for (const width of [375, 1440]) {
       }
       return route.fulfill(json({ ...result, requirements: '保留结尾', plan: [], attempts: paused ? [] : [{
         id: 'job', runner: 'codex', state: 'approval', expires_at: NOW, receipt: {},
-        proposal: { task: '排版', input: '只交出许可摘录', ticket: { destination: '演示', model: 'fixture', network: 'none' } },
+        proposal: { task: '排版', input: '只交出许可摘录', ticket: {
+          destination: '演示', model: 'fixture', network: 'none',
+          probe: width === 1440 ? { version: '1.2.3', handshake: true } : undefined,
+        } },
       }] }));
     });
     await page.getByText('持续事项', { exact: true }).click();
@@ -1020,6 +1023,9 @@ for (const width of [375, 1440]) {
     await page.getByRole('button', { name: /夜班电车的故事/ }).click();
     expect(key.length).toBeGreaterThan(10);
     await page.getByText(/只交出许可摘录/).waitFor();
+    const decision = await page.locator('.work-panel').textContent();
+    expect(decision).toContain(width === 1440 ? '工作进程 1.2.3 · 握手成功' : '尚未取得工作进程的探测回执');
+    expect(decision).not.toContain(width === 1440 ? '尚未取得工作进程的探测回执' : '握手成功');
     await page.locator('.work-panel').getByText('执行记录', { exact: true }).click();
     await page.getByText(/选为下一件事/).waitFor();
     await page.getByText(/取消优先顺序/).waitFor();
@@ -2208,3 +2214,43 @@ for (const width of [375, 1440]) {
     expect(await panel.getByText('助手报告', { exact: true }).count()).toBe(2);
   }, TIMEOUT);
 }
+
+it('工作进程未确认当前配置时暂停新委派，重新通过后再开放', async ctx => {
+  if (skip(ctx)) return;
+  for (const width of [375, 1440]) {
+    const page = await openRoute('/extensions?tab=capabilities', { width, height: 830 }, 'extensions-page');
+    page.setDefaultTimeout(6000);
+    const options = { enabled: true, internal: false, runners: ['codex'], budget: 32 };
+    const spec = { engine: 'podman', provider: 'fixture', model: 'test', protocol: 'codex', network: 'edge', image: 'registry.example.test/assistant' };
+    const failed = { id: 'old', state: 'failed', via: 'worker', available: false, reason: 'probe_failed' };
+    const done = { id: 'new', state: 'done', via: 'worker', available: true, checked_at: NOW, version: '1.2.3', handshake: true };
+    const settings = { options, revision: 1, bindings: { codex: spec } };
+    let saved = false;
+    await page.route('**/v1/agent-runners**', async route => {
+      const req = route.request();
+      if (req.url().endsWith('/probe')) {
+        expect(req.postDataJSON()).toEqual({ via: 'worker', expected: 2 });
+        return route.fulfill(json(done));
+      }
+      if (req.method() === 'PUT') saved = true;
+      return route.fulfill(json(saved
+        ? { ...settings, revision: 2, probes: {}, binding_issues: { codex: 'probe_required' } }
+        : { ...settings, probes: { codex: failed } }));
+    });
+    await page.getByText('持续事项与助手', { exact: true }).click();
+    const form = page.locator('.work-settings');
+    await form.getByText(/探测未通过/).waitFor();
+    expect(await form.textContent()).toContain('新委派已暂停');
+    expect(await form.getByLabel('Codex', { exact: true }).isChecked()).toBe(true);
+    await form.getByRole('button', { name: '保存设置' }).click();
+    await form.getByText(/设置已保存/).waitFor();
+    expect(await form.textContent()).toContain('新委派已暂停');
+    expect(await form.textContent()).toContain('请重新探测');
+    expect(await form.textContent()).not.toContain('探测未通过');
+    await form.getByRole('button', { name: '探测连接' }).click();
+    await form.getByText(/握手成功/).waitFor();
+    expect(await form.textContent()).not.toContain('新委派已暂停');
+    expect(await form.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    await page.close();
+  }
+});

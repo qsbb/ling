@@ -47,7 +47,10 @@ export interface Assignment {
   receipt: { verified?: boolean; data?: string; truncated?: boolean; observed_at?: string;
     report?: string; review?: string; output_kind?: 'file' | 'message'; assistant_reply?: string;
     native?: string; usage?: string; tokens?: number };
-  proposal?: { task: string; input: string; ticket: { destination: string; model: string; network: string } };
+  proposal?: { task: string; input: string; ticket: {
+    destination: string; model: string; network: string;
+    probe?: { id: string; version: string; handshake: boolean };
+  } };
 }
 export interface TextCheck {
   text: string;

@@ -105,6 +105,8 @@ function Settings() {
       const spec = bindings[name];
       const selected = options.runners.includes(name);
       const check = data.probes?.[name];
+      const needsProbe = !check && data.binding_issues?.[name] === 'probe_required';
+      const blocked = needsProbe || (check?.via === 'worker' && !check.available);
       return <div key={name} className="work-branch">
         <label><input type="checkbox" checked={selected} disabled={!spec && !selected}
           onChange={e => update({ runners: e.target.checked ? [...options.runners, name] : options.runners.filter(n => n !== name) })} />
@@ -113,16 +115,18 @@ function Settings() {
           <p>{spec.provider} / {spec.model} · {spec.protocol} · 网络 {spec.network}</p>
           <details><summary>运行限制</summary>
             <small>{spec.engine} {spec.image}</small>
-            <p>每次使用独立目录。只接收 /work/result.txt 或最终文字。探测时断网，不带凭据或任务资料，无法确认模型额度。</p>
+            <p>每次使用独立目录。可接收 /work/result.txt 和最终文字。探测时断网，不带凭据或任务资料，无法确认模型额度。</p>
           </details>
           <div className="work-actions">
             <button className="button button--small" disabled={pending(check)} onClick={() => void probe(name)}>探测连接</button>
-            {check && <small role="status">{observed(check)}</small>}
+            {(check || needsProbe) && <small role="status">
+              {blocked && '新委派已暂停 · '}{check ? observed(check) : '配置已变化，请重新探测'}
+            </small>}
           </div>
         </>}
       </div>;
     })}
-    <small>助手共用事项额度。每次外送都需在「持续事项」中核对并授权。更改设置会使旧的委派授权失效。</small>
+    <small>助手共用事项额度。每次外送都需在「持续事项」中核对并授权。更改设置会使旧的委派授权失效。探测会暂停该助手的新委派，未执行的申请需重新授权。</small>
     <div className="work-actions">
       <button className="button button--small" onClick={() => void save()}
         disabled={!Number.isInteger(options.budget) || options.budget < 1 || options.budget > 512}>保存设置</button>

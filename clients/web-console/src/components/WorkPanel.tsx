@@ -261,6 +261,9 @@ function Branch({ a, act, step }: { a: Assignment; act: Command; step?: string }
     {a.receipt.usage && <small>{a.receipt.tokens == null ? '用量未知' : '执行器报告 ' + a.receipt.tokens + ' tokens'}</small>}
     {p && <>
       <p>{p.ticket.destination} / {p.ticket.model} · 网络 {p.ticket.network} · 授权期限 {formatSessionTime(a.expires_at)}</p>
+      <p>{p.ticket.probe
+        ? <>工作进程 {p.ticket.probe.version} · {p.ticket.probe.handshake ? '握手成功' : '仅版本'}</>
+        : '尚未取得工作进程的探测回执'}</p>
       <small>任务说明</small>
       <pre>{p.task}</pre>
       {p.input && <>
