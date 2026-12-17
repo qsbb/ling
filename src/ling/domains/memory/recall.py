@@ -17,7 +17,7 @@ from ling.contracts.v1 import Origin, Visibility
 from ling.domains.memory.entities import EntityService
 from ling.domains.memory.evidence import _jaccard, _query_like_tokens, _tokens, wants_history
 from ling.domains.memory.recall_query import needs_recent_topic
-from ling.infra.models import MemoryEntityRow, MemoryEpisode, MemoryRow, User
+from ling.infra.models import MemoryEntityRow, MemoryEpisode, MemoryRow, User, Window
 
 if TYPE_CHECKING:
     from ling.domains.memory.service import MemoryAudience, MemoryService
@@ -373,6 +373,8 @@ async def _assertion_candidates(
     )
     if audience is not None:
         base = base.where(audience.memory_row_predicate())
+        if service.policy.records_on_request:
+            base = base.where(or_(MemoryRow.source_message_id.is_(None), MemoryRow.source_window_id == audience.window_id))
     recent_order = (MemoryRow.updated_at.desc(), MemoryRow.id.asc())
     # Keep the legacy recent-pool rejection count. Supplementary paths spend
     # their budgets only on rows within the requested visibility and lifetime.
@@ -507,13 +509,43 @@ def _episode_clusters(episodes: list[MemoryEpisode]) -> dict[str, str]:
     return {ep.id: root(ep.id) for ep in episodes}
 
 
+async def platform_proof(
+    session: AsyncSession, window: Window, subject_id: str,
+) -> dict | None:
+    """A matched display name or a stale platform route is not an account binding."""
+    import hashlib
+
+    from ling.domains.identity.service import IdentityService
+    from ling.infra.models import ActorAccount
+
+    if window.channel == "web":
+        return {}
+    if not window.connector_window_ref:
+        return None
+    proof = {
+        "route": hashlib.sha256(window.connector_window_ref.encode()).hexdigest(),
+        "instance": window.origin_instance_id, "origin": window.origin_status,
+    }
+    if window.visibility == "group_scope":
+        return proof
+    if not await IdentityService(session).owns_private_window(window, subject_id):
+        return None
+    namespace, _, account = window.connector_window_ref.rpartition(":private:")
+    login = await session.scalar(select(ActorAccount).where(
+        ActorAccount.connector_instance == namespace, ActorAccount.external_account_id == account,
+        ActorAccount.proof.in_(IdentityService.PROVEN_LEVELS), ActorAccount.revoked_at.is_(None),
+    ).execution_options(populate_existing=True))
+    if login is None:
+        return None
+    return {**proof, "login": login.id, "proof": login.proof, "holder": login.subject_id, "bound": login.updated_at.isoformat()}
+
+
 async def cross_window_grants(
     session: AsyncSession, *, subject_id: str, window_id: str,
 ) -> dict[str, str]:
     """Resolve both endpoints before ranking. The returned stamp binds a draft to this grant."""
     import hashlib
 
-    from ling.domains.identity.service import IdentityService
     from ling.infra.models import ConsentRule, SessionPolicyRow, Subject, Window, utcnow
 
     target = await session.get(Window, window_id, populate_existing=True)
@@ -533,8 +565,8 @@ async def cross_window_grants(
     owner = await session.get(Subject, subject_id, populate_existing=True)
     if not owner or owner.merged_into is not None:
         return {}
-    identity = IdentityService(session)
-    if target.channel != "web" and not await identity.owns_private_window(target, subject_id):
+    destination = await platform_proof(session, target, subject_id)
+    if destination is None:
         return {}
     origins = await session.scalars(select(Window).where(
         Window.id != target.id, Window.subject_id == subject_id, Window.actor_id == target.actor_id,
@@ -547,9 +579,10 @@ async def cross_window_grants(
 
     grants: dict[str, str] = {}
     for origin in origins:
-        if origin.channel != "web" and not await identity.owns_private_window(origin, subject_id):
+        source = await platform_proof(session, origin, subject_id)
+        if source is None:
             continue
-        key = (subject_id, access.revision, grant.id, grant.revision, binding(origin), binding(target))
+        key = (subject_id, access.revision, grant.id, grant.revision, binding(origin), binding(target), source, destination)
         grants[origin.id] = hashlib.sha256(repr(key).encode()).hexdigest()
     return grants
 

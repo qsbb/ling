@@ -113,6 +113,11 @@ async def schedule(
     scope = (Batch.subject_id == subject_id, Batch.window_id == window.id)
     if await session.scalar(select(Batch.id).where(*scope, Batch.message_ids.contains([source.id])).limit(1)):
         return None
+    from ling.domains.memory.recall import platform_proof
+
+    proof = await platform_proof(session, window, subject_id)
+    if proof is None:
+        return None
     rows = [source]
     if (
         reply and reply.window_id == window.id and reply.turn_id == source.turn_id
@@ -127,11 +132,12 @@ async def schedule(
         .order_by(Batch.last_sequence.desc(), Batch.id.desc()).limit(1).with_for_update()
     )
     if (
-        not batch or batch.sealed or len(batch.message_ids) + len(rows) > MAX_MESSAGES
+        not batch or batch.sealed or (batch.basis or {}).get("binding", {}) != proof
+        or len(batch.message_ids) + len(rows) > MAX_MESSAGES
         or abs(source.created_at - batch.last_at) > RECENT_TTL
     ):
         batch = Batch(
-            id=new_id("gb"), kind=kind, subject_id=subject_id, window_id=window.id, actor_id=window.actor_id,
+            id=new_id("gb"), kind=kind, basis={"binding": proof} if proof else None, subject_id=subject_id, window_id=window.id, actor_id=window.actor_id,
             persona_id=window.persona_id, visibility=window.visibility, channel=window.channel,
             account_ref=window.platform_account_ref, identity_ref=window.platform_identity,
             access_revision=access.revision if access else 0, version=0, message_ids=[], fingerprints={},

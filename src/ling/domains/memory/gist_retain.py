@@ -62,6 +62,7 @@ async def retain(
         id=new_id("gb"), subject_id=batch.subject_id, actor_id=batch.actor_id, window_id=batch.window_id,
         visibility=batch.visibility, persona_id=batch.persona_id, channel=batch.channel,
         account_ref=batch.account_ref, identity_ref=batch.identity_ref, access_revision=batch.access_revision,
+        basis={"binding": (batch.basis or {}).get("binding", {})},
         message_ids=[], fingerprints={}, kind="confirmed", version=1, processed=1, sealed=True,
         last_sequence=batch.last_sequence, last_at=now, valid_until=now + timedelta(days=retention_days),
     )

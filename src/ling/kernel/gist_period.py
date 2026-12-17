@@ -152,7 +152,8 @@ async def run(
             last_sequence=newest.last_sequence, message_ids=ids, version=1, processed=1,
             fingerprints={mid: digest for _, b in fresh.values() for mid, digest in b.fingerprints.items()},
             valid_until=min(b.valid_until for _, b in fresh.values()),
-            basis={"parents": versions, "folded": sorted(fresh[k][0].id for k in folded),
+            basis={"binding": (newest.basis or {}).get("binding", {}), "parents": versions,
+                   "folded": sorted(fresh[k][0].id for k in folded),
                    "since": ordered[0].mentioned_at.isoformat()},
         )
         db.add(projection)

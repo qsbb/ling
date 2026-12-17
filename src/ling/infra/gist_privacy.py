@@ -5,13 +5,15 @@ from __future__ import annotations
 from collections.abc import Collection
 from datetime import datetime, timedelta
 
-from sqlalchemy import ColumnElement, and_, any_, func, literal, or_, select, true
+from sqlalchemy import ColumnElement, DateTime, and_, any_, cast, func, literal, or_, select, true
 
 from ling.infra.memory_privacy import active_message, open_purge_exists
 from ling.infra.models import (
+    ActorAccount,
     MemoryEpisode,
     Message,
     SessionPolicyRow,
+    Subject,
     Turn,
     Window,
     utcnow,
@@ -21,8 +23,35 @@ from ling.infra.models import MemoryGistBatch as Batch
 PRIVATE = ("subject_private", "window_private")
 
 
+def _current_route(group: bool) -> ColumnElement[bool]:
+    proof = Batch.basis["binding"]
+    holder = select(Subject.id).where(
+        Subject.id == ActorAccount.subject_id,
+        or_(Subject.id == Batch.subject_id, Subject.merged_into == Batch.subject_id),
+    ).correlate(ActorAccount, Batch).exists()
+    login = select(ActorAccount.id).where(
+        ActorAccount.id == proof["login"].astext,
+        ActorAccount.subject_id == proof["holder"].astext, holder,
+        ActorAccount.revoked_at.is_(None), ActorAccount.proof == proof["proof"].astext,
+        ActorAccount.updated_at == cast(proof["bound"].astext, DateTime(timezone=True)),
+        Window.connector_window_ref == ActorAccount.connector_instance + ":private:" + ActorAccount.external_account_id,
+    ).correlate(Window, Batch).exists()
+    return or_(
+        Window.channel == "web",
+        and_(
+            Window.origin_status == proof["origin"].astext,
+            Window.origin_instance_id.is_not_distinct_from(proof["instance"].astext),
+            func.encode(func.sha256(func.convert_to(Window.connector_window_ref, "UTF8")), "hex")
+            == proof["route"].astext,
+            true() if group else login,
+        ),
+    )
+
+
 def available_batch(
-    *, group_sources: Collection[str] | None = None, ready: bool = True, now: datetime | None = None, retention_days: int | None = None,
+    *, group_sources: Collection[str] | None = None, ready: bool = True,
+    now: datetime | None = None, retention_days: int | None = None,
+    after: ColumnElement[datetime] | None = None,
 ) -> ColumnElement[bool]:
     """A missing dependency rejects the entire proposal, even if no phrase cited it."""
     now = now or utcnow()
@@ -32,7 +61,7 @@ def available_batch(
         if group else Batch.visibility.in_(PRIVATE)
     )
     scope = select(Window.id).where(
-        Window.id == Batch.window_id, true() if group else Window.subject_id == Batch.subject_id,
+        _current_route(group),        Window.id == Batch.window_id, true() if group else Window.subject_id == Batch.subject_id,
         Window.actor_id == Batch.actor_id, Window.persona_id == Batch.persona_id,
         Window.channel == Batch.channel, Window.visibility == Batch.visibility,
         Window.platform_account_ref.is_not_distinct_from(Batch.account_ref),
@@ -56,6 +85,7 @@ def available_batch(
     count = select(func.count()).select_from(Message).where(
         Message.id == any_(Batch.message_ids), Message.window_id == Batch.window_id,
         active_message(), Message.recovery_record_only.is_(False),
+        Message.created_at > after if after is not None else true(),
         Message.created_at > now - timedelta(days=retention_days) if retention_days is not None else true(),
         func.coalesce(func.cardinality(Message.context_sources), 0) == 0,
         func.encode(func.sha256(func.convert_to(Message.text, "UTF8")), "hex")
@@ -73,6 +103,7 @@ def available_batch(
     return and_(
         Batch.processed == Batch.version if ready else Batch.version > 0,
         origin, Batch.valid_until > now, scope,
+        select(Subject.id).where(Subject.id == Batch.subject_id, Subject.merged_into.is_(None)).correlate(Batch).exists(),
         func.coalesce(access, "per_window") != "sealed", ~open_purge_exists(Batch.subject_id),
         or_(
             and_(Batch.kind != "confirmed", func.cardinality(Batch.message_ids) > 0),

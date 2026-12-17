@@ -153,3 +153,87 @@ async def test_whole_group_requires_every_input(logged_in: TestEnv, monkeypatch:
         assert await projections_current(db, **arguments, group_sources=ids)
         assert not await projections_current(db, **arguments, group_sources=partial)
     assert (await logged_in.client.get("/v1/memory/gists")).json()["items"] == []
+    from datetime import timedelta
+
+    from sqlalchemy import update
+
+    from ling.ports.channel import GroupHistoryAccess
+
+    async with session_scope() as db:
+        await db.execute(update(Message).where(Message.window_id == window).values(
+            created_at=Message.created_at - timedelta(days=7),
+        ))
+
+    async def compile_for_group(allowed):
+        async with session_scope() as db:
+            context = await ContextCompiler(
+                db, memory_policy=policy,
+                group_history=GroupHistoryAccess(window_id=window, source_ids=allowed, provider=connector),
+            ).compile(subject_id=subject, window_id=window, user_text="旧书店外的路灯还记得吗？")
+        return "\n".join(m.content for m in context.annotated), context.context_sources
+
+    text, refs = await compile_for_group(ids)
+    assert GIST in text and RAW not in text and any(ref.startswith("gist:") for ref in refs)
+    assert GIST not in (await compile_for_group(partial))[0]
+    async with session_scope() as db:
+        (await db.get_one(Window, window)).connector_window_ref = "demo:group:601"
+    assert GIST not in (await ask(window, ids))[0]
+
+
+async def test_real_private_binding_crosses_only_as_gist_and_is_rechecked(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ling.infra.models import ActorAccount, MemoryRow, utcnow
+    from tests.integration.test_independent_activity import _base
+    from tests.integration.test_memory_policy import _publish
+
+    subject = logged_in.subject_id
+    source = "我喜欢青桐街那家旧书店，尤其是下雨时门前的那排路灯。"
+    _, origin = await _base(logged_in, monkeypatch, fact=source)
+    target = await _new_session(logged_in)
+    await _publish(logged_in, {"memory": {"gist_mode": "active"}})
+    refresh = await logged_in.client.post("/v1/memory/gists/refresh", json={"action": "history"})
+    assert refresh.json()["queued"] == 1
+    router = Router()
+    router.result["events"][0]["gist"][0]["text"] = "雨中书店外的灯光很有印象。"
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", router)
+    await worker.handle_memory_gist(await latest())
+    async with session_scope() as db:
+        gist = (await db.scalars(select(MemoryGist))).one()
+        batch = await db.get_one(MemoryGistBatch, gist.batch_id)
+        account_id = batch.basis["binding"]["login"]
+        assertion = await db.scalar(select(MemoryRow).where(MemoryRow.source_window_id == origin))
+        assert assertion is not None and "青桐街" in assertion.text
+        await AwarenessService(db).set_mode(subject, IsolationMode.continuous)
+
+    async def ask(here: str):
+        async with session_scope() as db:
+            audience = await AudienceSnapshot.freeze(
+                db, subject_id=subject, window_id=here, window_visibility="subject_private",
+            )
+        refs: set[str] = set()
+        value = await recall_memory_lookup({"query": "青桐街旧书店外的灯光"}, audience=audience, context_sources=refs)
+        return value, refs
+
+    local, own = await ask(origin)
+    assert gist.gist in local and "青桐街" in local
+    remote, _ = await ask(target)
+    assert gist.gist not in remote and "青桐街" not in remote
+    async with session_scope() as db:
+        await ConsentService(db).grant(subject_id=subject, scope="memory.cross_device")
+    remote, refs = await ask(target)
+    assert gist.gist in remote and "青桐街" not in remote
+    assert any(ref.startswith("gist:") for ref in refs)
+    async with session_scope() as db:
+        assert await projections_current(db, sources=refs, subject_id=subject, window_id=target)
+        assert await projections_current(db, sources=own, subject_id=subject, window_id=origin)
+        (await db.get_one(ActorAccount, account_id)).revoked_at = utcnow()
+    async with session_scope() as db:
+        assert not await projections_current(db, sources=refs, subject_id=subject, window_id=target)
+        assert not await projections_current(db, sources=own, subject_id=subject, window_id=origin)
+    assert gist.gist not in (await ask(origin))[0]
+    assert gist.gist not in (await ask(target))[0]
+    assert (await logged_in.client.get("/v1/memory/gists")).json()["total"] == 0
+    async with session_scope() as db:
+        (await db.get_one(ActorAccount, account_id)).revoked_at = None
+    assert gist.gist not in (await ask(target))[0]

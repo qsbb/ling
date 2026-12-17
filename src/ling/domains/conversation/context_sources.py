@@ -64,12 +64,18 @@ def context_sources_available(
     ).order_by(ConfigRevision.revision.desc()).limit(1).scalar_subquery()
     # A borrowed private reply must not become local history. Return to the
     # source through authorized retrieval. Group derivatives need all originals.
-    local = available_batch(now=now)
+    retention = select(config["max_retention_days"].as_integer()).where(
+        ConfigRevision.state == "published",
+    ).order_by(ConfigRevision.revision.desc()).limit(1).scalar_subquery()
+    after = now - func.make_interval(0, 0, 0, func.coalesce(retention, 3650))
+    local = available_batch(now=now, after=after)
     if group_sources:
         sharing = select(config["shared_events"].as_string()).where(
             ConfigRevision.state == "published",
         ).order_by(ConfigRevision.revision.desc()).limit(1).scalar_subquery()
-        local = local | ((sharing == "enabled") & available_batch(now=now, group_sources=group_sources))
+        local = local | ((func.coalesce(sharing, "enabled") == "enabled") & available_batch(
+            now=now, group_sources=group_sources, after=after,
+        ))
     gist_available = select(MemoryGistBatch.id).where(
         enabled,
         MemoryGistBatch.id == source_id, MemoryGistBatch.window_id == owner.window_id,
@@ -85,5 +91,5 @@ def context_sources_available(
         (kind == "knowledge", knowledge_available),
         else_=False,
     )
-    invalid = select(refs.c.ref).where(~valid).correlate(owner).exists()
+    invalid = select(refs.c.ref).where(~func.coalesce(valid, False)).correlate(owner).exists()
     return owner.context_sources.is_(None) | ~invalid

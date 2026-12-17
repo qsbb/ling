@@ -714,6 +714,10 @@ class MemoryService:
         )
         if audience is not None:
             scoped = scoped.where(audience.memory_row_predicate())
+            if self.policy.records_on_request:
+                scoped = scoped.where(or_(
+                    MemoryRow.source_message_id.is_(None), MemoryRow.source_window_id == audience.window_id,
+                ))
 
         # Older corrections did not copy the slot. Follow reciprocal correction
         # links within the same subject and audience, including multiple edits.
