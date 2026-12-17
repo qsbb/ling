@@ -1794,6 +1794,10 @@ class TurnCoordinator:
                             allow_note=bool(audience and audience.mode is not IsolationMode.sealed
                                                and self._unified_actions),
                             visible_ids=shown, page_quotes=qq_browse.viewport.page_quotes,
+                            history=tuple(m.content for m in messages if m.role == "assistant"),
+                        )
+                        compiled.context_sources.update(
+                            f"message:{mid}" for mid in group_view.feedback.originals
                         )
                         guidance = ("本次按用户设置回应点名。" if qq_browse.require_reply else GROUP_OPTIONS)
                         if scene := participation_scenario(compiled, qq_browse.address):

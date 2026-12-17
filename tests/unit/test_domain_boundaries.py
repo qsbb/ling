@@ -160,6 +160,9 @@ ALLOWED: dict[tuple[str, str], str] = {
     ("dream/service.py", "ling.domains.presence.service"): (
         "梦境素材通过 PresenceService.planning 读取醒来时可用的状态，不写入身体结果。"
     ),
+    ("conversation/service.py", "ling.domains.attention.service"): (
+        "保存群聊回复时由 attention 的 speech_binding 固定受众和有效人设，回执不能追认后来换过的账号。"
+    ),
     ("agenda/replan.py", "ling.domains.presence.service"): (
         "重排只经 PresenceService.planning 在提议时刻读取状态，不复制结算规则。"
     ),

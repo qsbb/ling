@@ -21,6 +21,7 @@ from ling.domains.attention.service import (
 )
 from ling.infra.group_budget import participation_counts
 from ling.infra.models import AttentionCursorRow, Message, Window, utcnow
+from ling.kernel.group_feedback import Feedback, fragments, still_visible
 from ling.kernel.onebot_group_pilot import current_worker_source
 from ling.kernel.visibility import is_group_visibility
 
@@ -49,6 +50,8 @@ GROUP_OPTIONS = (
     "看看谁在接谁的话、上次发言后有什么变化。结合你在这个群里想怎么相处，先决定现在想做什么。"
     "可以因为兴趣、共同经历、好奇或玩笑加入，也可以继续听、等一等或去做别的事。"
     "你可以改变主意，看过不用打招呼。"
+    "安静、几个人互相接话、没点名但接上你的话、致谢收尾和换话题都可能发生。"
+    "时间和条数不能证明别人冷落你。看这次话题是否还想参与，有新进展可以重新考虑。"
 )
 CHOICE_OPTIONS = (
     '可以附加 "action"。回应时用 speak，不回应时可选 listen 继续旁听、wait 等新进展、'
@@ -65,6 +68,7 @@ NOTE_OPTIONS = (
 class GroupView:
     snapshot: IntentionSnapshot
     facts: str
+    feedback: Feedback = Feedback()
 
     def prompt(self) -> str:
         note = self.snapshot
@@ -97,7 +101,7 @@ def participation_scenario(compiled: CompiledContext, address: GroupAddress) -> 
 async def _visible_changes(
     session: AsyncSession, window: Window, visible_ids: Iterable[str], page_quotes: Mapping[str, str] | None,
 ) -> str:
-    """本轮能看到的变化。只比较确认时间，不读取聊天正文或从预留名额推断发言。"""
+    """分开本地收录顺序与平台事件顺序。秒级时间按整个区间判断。"""
     from ling.domains.conversation.service import visible_to_model
     from ling.settings.connector_overrides import visible_group_sender
 
@@ -113,33 +117,52 @@ async def _visible_changes(
         *visible, Message.role == "actor", Message.text != "", Message.delivery_confirmed_at <= now,
     ).order_by(Message.delivery_confirmed_at.desc()).limit(1).correlate(None).scalar_subquery()
     rows = await session.execute(select(
-        Message.id, Message.reply_to_message_id, (Message.created_at > last).label("fresh"),
+        Message.id, Message.reply_to_message_id, Message.created_at, Message.platform_event_at,
+        last.label("confirmed"),
     ).where(
         *visible, Message.role == "user", Message.id.in_(ids), Message.created_at <= now,
         await visible_group_sender(session, window.id),
     ).order_by(Message.sequence))
     earlier: set[str] = set()
-    total = quotes = 0
-    for mid, reply_to, fresh in rows:
-        if fresh:
+    total = quotes = late = uncertain = later = 0
+    for mid, reply_to, received, occurred, confirmed in rows:
+        if confirmed and received > confirmed:
+            if occurred and occurred + timedelta(seconds=1) <= confirmed:
+                late += 1
+                earlier.add(mid)
+                continue
+            if occurred and confirmed < occurred <= received:
+                later += 1
+            else:
+                uncertain += 1
             total += 1
             # 原生浏览只认本屏展示的关系。聚焦等入口使用库内已核实的本地引用。
             target = page_quotes.get(mid) if page_quotes is not None else reply_to
             if target in earlier:
                 quotes += 1
         earlier.add(mid)
-    if not total:
-        return ""
-    text = f"上次确认发言后，当前可见 {total} 条新群消息。"
-    return text + (f"其中 {quotes} 条引用了可见的群友消息。" if quotes else "")
+    parts = []
+    if total:
+        parts.append(f"按本地收录顺序，上次确认发言后，当前可见 {total} 条新群消息。")
+        if quotes:
+            parts.append(f"其中 {quotes} 条引用了可见的群友消息。")
+        if later:
+            parts.append(f"平台时间在确认之后的有 {later} 条。")
+        if uncertain:
+            parts.append(f"其中 {uncertain} 条先后不确定，不能据此判断是否接话。")
+    if late:
+        parts.append(f"另有 {late} 条是晚到的旧消息，平台时间早于确认，不能算后续回应。")
+    return "".join(parts)
 
 
 async def open_group(
     session: AsyncSession, window: Window, *, persona_id: str | None = None, allow_note: bool = True,
     visible_ids: Iterable[str] = (), page_quotes: Mapping[str, str] | None = None,
+    history: tuple[str, ...] = (),
 ) -> GroupView:
     from ling.kernel.inbound_intake import group_style_note
 
+    visible_ids = tuple(visible_ids)
     facts = [(await participation_counts(session, window.id)).describe()]
     if changes := await _visible_changes(session, window, visible_ids, page_quotes):
         facts.append(changes)
@@ -151,7 +174,12 @@ async def open_group(
             session, window, persona_id=persona_id,
             authorized=partial(current_worker_source, session, window),
         )
-    return GroupView(snapshot, "\n".join(facts))
+    feedback = Feedback()
+    if visible_ids and snapshot.binding:
+        feedback = await fragments(session, window, snapshot.binding, history=history)
+        if feedback.text:
+            facts.append(feedback.text)
+    return GroupView(snapshot, "\n".join(facts), feedback)
 
 
 async def apply_choice(
@@ -159,7 +187,9 @@ async def apply_choice(
     intention: object, sources: Iterable[str], decision_id: str | None = None,
 ) -> bool:
     """Only explicit choices alter focus. A wait is for new evidence, never a timed post."""
-    ids = tuple(dict.fromkeys(sources))
+    if not await still_visible(session, window, view.feedback, view.snapshot.binding):
+        return False
+    ids = tuple(dict.fromkeys((*sources, *view.feedback.originals)))
     if view.snapshot.available and not await save_intention(
         session, window, expected=view.snapshot, intention=intention if ids else None,
         source_ids=ids, decision_id=decision_id, leaving=action == "leave",

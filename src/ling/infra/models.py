@@ -723,6 +723,8 @@ class Message(Base):
     recall_state: Mapped[str | None] = mapped_column(String(24), nullable=True)
     recall_receipt_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     delivery_confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    platform_event_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    group_feedback_binding: Mapped[str | None] = mapped_column(String(64))
     # 分段发送只确认了前缀。未确认的原计划密文不进入会话正文。
     pending_group_delivery: Mapped[str | None] = mapped_column(Text)
     recall_attempted_at: Mapped[datetime | None] = mapped_column(

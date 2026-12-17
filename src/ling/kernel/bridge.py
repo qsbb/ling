@@ -2186,6 +2186,16 @@ class InboundBridge:
         from ling.infra.models import IdempotencyKey
         from ling.infra.security import new_id
 
+        if (is_group_window_ref(envelope.window_ref) and envelope.occurred_at is not None
+                and envelope.occurred_at.tzinfo is not None):
+            from sqlalchemy import update
+
+            from ling.infra.models import Message as InboundMessage
+
+            await self._session.execute(update(InboundMessage).where(
+                InboundMessage.id == message_id, InboundMessage.role == "user",
+                InboundMessage.platform_event_at.is_(None),
+            ).values(platform_event_at=envelope.occurred_at))
         if envelope.account_ref and is_group_window_ref(envelope.window_ref):
             from ling.domains.attention.focused import FOCUSED_ACCOUNT_KEY
 

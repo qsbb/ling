@@ -1321,6 +1321,10 @@ class ConversationService:
         self._session.add(row)
         window = await self._session.get(Window, window_id)
         if window is not None:
+            if role == "actor" and turn_id and window.visibility == "group_scope":
+                from ling.domains.attention.service import speech_binding
+
+                row.group_feedback_binding = await speech_binding(self._session, window)
             window.message_count = int(window.message_count or 0) + 1
             window.last_message_at = utcnow()
             window.updated_at = utcnow()

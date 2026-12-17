@@ -130,7 +130,7 @@ async def group_binding(
     return GroupBinding(_digest((window.id, key, identity, persona, receiver, *row[10:])), persona)
 
 
-async def _proof(
+async def source_proof(
     session: AsyncSession, window_id: str, ids: tuple[str, ...],
     authorized: SourceCheck, *, saving: bool,
 ) -> str | None:
@@ -141,6 +141,8 @@ async def _proof(
     """
     if not ids:
         return None
+    from ling.infra.memory_privacy import confirmed_stop
+
     query = select(
         Message.id, Message.role, Message.sender_subject_id, Message.context_sources,
         Subject.forget_generation, SessionPolicyRow.revision,
@@ -149,7 +151,7 @@ async def _proof(
     ).where(
         Message.window_id == window_id, Message.id.in_(ids), Message.recovery_record_only.is_(False),
         Message.retracted_at.is_(None), Message.recalled_at.is_(None),
-        Message.memory_hidden_at.is_(None), Message.state == "completed",
+        Message.memory_hidden_at.is_(None), (Message.state == "completed") | confirmed_stop(),
         (Message.role == "user") | ((Message.role == "actor") & Message.delivery_confirmed_at.is_not(None)),
         Subject.merged_into.is_(None), SessionPolicyRow.mode.is_distinct_from("sealed"),
         ~open_purge_exists(Message.sender_subject_id),
@@ -194,7 +196,7 @@ async def load_intention(
             or row.expires_at <= (now or utcnow())):
         return state
     ids = tuple(row.source_ids or ())
-    if not row.source_proof or await _proof(session, window.id, ids, authorized, saving=False) != row.source_proof:
+    if not row.source_proof or await source_proof(session, window.id, ids, authorized, saving=False) != row.source_proof:
         return state
     return IntentionSnapshot(
         row.version, row.note, row.scope, row.created_at, row.expires_at, ids,
@@ -214,7 +216,7 @@ async def has_intention(
     return bool(
         row and row.binding and row.source_proof
         and (row.binding, row.persona_id) == await group_binding(session, window, persona_id)
-        and row.source_proof == await _proof(
+        and row.source_proof == await source_proof(
             session, window.id, tuple(row.source_ids or ()), authorized, saving=False,
         )
     )
@@ -267,7 +269,7 @@ async def save_intention(
     values: dict[str, object] = dict(_EMPTY)
     if replacing and not end_visit and isinstance(note, str):
         ids = tuple(dict.fromkeys((*expected.source_ids, *source_ids)))
-        proof = await _proof(session, window.id, ids, expected.authorized, saving=True)
+        proof = await source_proof(session, window.id, ids, expected.authorized, saving=True)
         if not proof:
             return False
         limit = moment + timedelta(minutes=FOCUS_TTL_MINUTES)

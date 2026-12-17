@@ -1373,3 +1373,11 @@ __all__ = [
     "PollResult",
     "build_batch_text",
 ]
+
+
+async def speech_binding(session: AsyncSession, window: Window) -> str | None:
+    """Pin the audience and persona at draft time, before any delivery confirmation."""
+    from ling.domains.attention.participation import group_binding
+
+    binding = await group_binding(session, window, None)
+    return binding.proof if binding else None

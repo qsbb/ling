@@ -406,7 +406,7 @@ class AutonomyTurnService:
         respond, reason, length, followup = verdict
         # Free-form explanations can quote the role's short-lived note. The choice,
         # not a duplicate of the note, belongs in persistent diagnostics.
-        if group_view and (group_view.snapshot.note or "intention" in details):
+        if group_view and (group_view.snapshot.note or group_view.feedback.originals or "intention" in details):
             reason = "选择参与" if respond else "选择暂不发言"
         return TurnChoice(
             respond=respond,

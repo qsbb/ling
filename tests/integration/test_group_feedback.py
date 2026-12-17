@@ -1,0 +1,187 @@
+import asyncio
+import time
+
+import pytest
+from sqlalchemy import select
+
+from ling.infra.db import session_scope
+from ling.infra.models import DeliveryReceiptRow, Message, PromptSnapshot
+from tests.integration.test_group_participation_acceptance import (
+    GROUP,
+    OTHER_SENDER,
+    PASS,
+    QQ_USER,
+    _draft,
+    _event_body,
+    _post,
+    _publish,
+    _reply,
+)
+from tests.integration.test_group_participation_acceptance import (
+    room as room,
+)
+from tests.integration.test_group_participation_replay import (
+    assert_participation_scenario,
+    observe,
+    set_scenarios,
+)
+
+pytestmark = pytest.mark.w0_web
+SAY = "我想织朵紫藤花，配灰线怎么样？"
+
+
+async def setup(room, mode="active"):
+    await set_scenarios(room)
+    await _publish(
+        room.env,
+        await _draft(
+            room.env,
+            {
+                "memory": {"gist_mode": mode, "shared_events": "enabled"},
+                "dialogue": {
+                    "direct_inbound_debug": False,
+                    "group_attention_deferred": False,
+                    "group_reply_delivery_enabled": True,
+                    "group_mention_requires_reply": False,
+                    "rest_may_skip": False,
+                },
+            },
+        ),
+    )
+    from ling.settings.service import published_memory_policy
+
+    async with session_scope() as db:
+        current = await published_memory_policy(db)
+        assert current.gist_mode == mode and current.shared_events == "enabled"
+    room.answer = _reply(SAY)
+    res = await room.offer(80101, "店里新到了一架子毛线。")
+    assert res["delivered"] and [t for _, t in room.peer.attempts] == [SAY]
+    room.answer = PASS
+
+
+async def post(room, mid, body, sender, **options):
+    n = len(room.choices)
+    req = _event_body(
+        message_id=mid,
+        message_type="group",
+        sub_type="normal",
+        group_id=int(GROUP),
+        message=body,
+        raw_message=body,
+        user_id=int(sender),
+        sender={"nickname": "阿甲" if sender == QQ_USER else "阿乙", "user_id": int(sender)},
+        **options,
+    )
+    r = await _post(room.env, req)
+    assert r.status_code == 200 and r.json()["accepted"]
+    assert len(room.choices) == n + 1
+    return room.choices[n]
+
+
+@pytest.mark.parametrize("quote", [False, True])
+@pytest.mark.parametrize("mode", ["off", "active"])
+async def test_history(room, quote, mode):
+    await setup(room, mode)
+    await post(room, 80102, "蓝色和黄色摆在一起了。", OTHER_SENDER)
+    await post(room, 80103, "在窗台吗？", QQ_USER)
+    prefix = ("[CQ:reply,id=80102]" if quote else "") + f"[CQ:at,qq={OTHER_SENDER}]"
+    prompt = await post(room, 80104, prefix + "要不你拿蓝的，我拿黄的。", QQ_USER)
+    assert_participation_scenario(prompt, addressed=False)
+    assert "要不你拿蓝的" in prompt and "蓝色和黄色摆在一起了" in prompt
+    async with session_scope() as db:
+        s = await db.scalar(select(PromptSnapshot).order_by(PromptSnapshot.created_at.desc()))
+        data = s.payload["context"]
+        assert data["group_address"] == "at_other"
+        assert (
+            len(
+                list(
+                    await db.scalars(
+                        select(DeliveryReceiptRow).where(DeliveryReceiptRow.state == "delivered")
+                    )
+                )
+            )
+            == 1
+        )
+    assert len(room.peer.attempts) == 1 and observe(prompt)["option"]
+    assert observe(prompt)["totals"] == [("1", "1")]
+    assert prompt.count(SAY) == 1
+    assert ("已经确认说出的片段" in prompt) == quote
+    if quote:
+        assert "其中 1 条引用了可见的群友消息。" in prompt
+
+
+@pytest.mark.parametrize("late", [False, True])
+async def test_order(room, late):
+    earlier = int(time.time()) - 25
+    await setup(room)
+    if not late:
+        await asyncio.sleep(1.05)
+    stamp = earlier if late else int(time.time())
+    prompt = await post(room, 80202, "蓝色的快卖光了。", OTHER_SENDER, time=stamp)
+    async with session_scope() as db:
+        last = await db.scalar(select(Message).where(Message.role == "actor"))
+        inp = await db.scalar(
+            select(Message).where(Message.role == "user").order_by(Message.sequence.desc())
+        )
+        assert int(inp.platform_event_at.timestamp()) == stamp
+        assert (stamp < last.delivery_confirmed_at.timestamp()) == late
+        assert inp.created_at > last.delivery_confirmed_at
+
+    if late:
+        assert "晚到的旧消息" in prompt and "上次确认发言后，当前可见 1 条新群消息" not in prompt
+    else:
+        assert "平台时间在确认之后的有 1 条" in prompt
+    assert SAY in prompt and len(room.peer.attempts) == 1
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["hidden", "recalled", "unconfirmed", "different_account", "stale_attempt", "source_retracted"],
+)
+async def test_fragment_needs_current_delivered_source(room, change):
+    from ling.infra.models import Window
+    from ling.kernel.group_participation import apply_choice, open_group
+
+    await setup(room)
+    async with session_scope() as db:
+        last = await db.scalar(select(Message).where(Message.role == "actor"))
+        source = await db.scalar(select(Message).where(Message.role == "user"))
+        win = await db.get(Window, last.window_id)
+        view = await open_group(db, win, visible_ids=(source.id,))
+        assert SAY in view.prompt()
+        if change == "source_retracted":
+            source.retracted_at = source.created_at
+        elif change == "hidden":
+            last.memory_hidden_at = last.created_at
+        elif change == "recalled":
+            last.recalled_at = last.created_at
+        elif change == "unconfirmed":
+            last.delivery_confirmed_at = None
+        elif change == "different_account":
+            win.platform_account_ref = "alternative-account"
+        else:
+            last.attempt += 1
+        await db.flush()
+        assert SAY not in (await open_group(db, win, visible_ids=(source.id,))).prompt()
+        assert not await apply_choice(
+            db, win, view, action="speak", intention=None, sources=(source.id,)
+        )
+
+
+async def test_inflight_recall_cannot_send_or_leave_a_note(room):
+    await setup(room)
+    await post(room, 80511, "蓝色和黄色摆在一起了。", OTHER_SENDER)
+    room.release.clear()
+    room.started.clear()
+    room.answer = _reply("跟着过时的建议继续")
+    task = asyncio.create_task(room.offer(80512, "[CQ:reply,id=80511]要不你拿蓝的，我拿黄的。"))
+    try:
+        await asyncio.wait_for(room.started.wait(), 5)
+        assert SAY in room.choices[-1]
+        async with session_scope() as db:
+            last = await db.scalar(select(Message).where(Message.role == "actor"))
+            last.recalled_at = last.created_at
+    finally:
+        room.release.set()
+        await task
+    assert len(room.peer.attempts) == 1
