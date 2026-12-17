@@ -85,6 +85,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import timedelta
 from enum import StrEnum
@@ -384,6 +385,7 @@ class SynthesisRequest:
     producer: str = "tts"
     #: 期望的容器格式。端口限制为 wav / mp3 / pcm16。
     response_format: Literal["wav", "mp3", "pcm16"] = "mp3"
+    before_synthesis: Callable[[], Awaitable[bool]] | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -500,6 +502,21 @@ class SpeechOrchestrator:
             return claim.replay
         key_row = claim.row
         assert key_row is not None  # 抢占失败且无 replay 时不会返回到这里
+
+        # Reserving the key can wait for a competing transaction. The input
+        # must still be releasable when the provider actually receives it.
+        if request.before_synthesis is not None:
+            try:
+                authorized = await request.before_synthesis()
+            except Exception:  # noqa: BLE001 - no provider call when verification is unavailable
+                authorized = False
+            if not authorized:
+                key_row.result_ref = encode_state(SynthesisState.failed, detail=SpeechErrorKind.cancelled.value)
+                await self._session.flush()
+                record("speech", "tts", "denied", stage="synthesis", code="recheck", called=False)
+                return SynthesisOutcome(
+                    artifact=None, intent=request.intent, skipped=True, detail="合成前未能确认发送许可",
+                )
 
         try:
             artifact = await self._run_synthesis(request, text)

@@ -3916,13 +3916,14 @@ class TurnCoordinator:
                             return False
                         if self._deliver_gate is not None and not await self._deliver_gate():
                             return False
-                        if self._speak_lease is not None:
-                            return await self._speak_lease.extend(
-                                actor_id=self._actor_id,
-                                window_id=window_id,
-                                turn_id=turn_id,
-                            )
-                        return True
+                        if self._speak_lease is not None and not await self._speak_lease.extend(
+                            actor_id=self._actor_id, window_id=window_id, turn_id=turn_id,
+                        ):
+                            return False
+                        return not uses_projection(context_sources) or await _projection_allowed(
+                            conversation.session, sources=context_sources, subject_id=subject_id,
+                            window_id=window_id, group_history=group_history, config=config,
+                        )
 
                     try:
                         from ling.capabilities.voice_reply import VoiceReplyService

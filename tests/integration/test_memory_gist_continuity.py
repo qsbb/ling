@@ -255,7 +255,9 @@ async def test_real_private_binding_crosses_only_as_gist_and_is_rechecked(
     assert gist.gist not in (await ask(target))[0]
 
 
-@pytest.mark.parametrize("withdraw", ["never", "before_first", "between", "voice", "during_speech"])
+@pytest.mark.parametrize("withdraw", [
+    "never", "before_first", "between", "voice", "before_speech", "during_claim", "during_speech",
+])
 async def test_each_poll_part_requires_all_inputs(
     logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch, withdraw: str,
 ) -> None:
@@ -287,7 +289,18 @@ async def test_each_poll_part_requires_all_inputs(
     window, _, sources, ids, _ = await _group_inputs(logged_in)
     await publish_group_reply_delivery(logged_in, enabled=True)
     connector = Peer()
-    speech = withdraw in {"voice", "during_speech"}
+    speech = withdraw in {"voice", "before_speech", "during_claim", "during_speech"}
+    if withdraw == "during_claim":
+        from ling.domains.speech.orchestration import SpeechOrchestrator
+
+        claim = SpeechOrchestrator._claim
+
+        async def revoke_during_reservation(self, request):
+            result = await claim(self, request)
+            connector.grants = frozenset({"p1"})
+            return result
+
+        monkeypatch.setattr(SpeechOrchestrator, "_claim", revoke_during_reservation)
 
     class Provider(FakeTts):
         async def synthesize(self, request, *, call):
@@ -326,7 +339,7 @@ async def test_each_poll_part_requires_all_inputs(
         reply = await recall_memory_lookup({"query": "路灯"}, audience=audience, context_sources=refs)
         assert GIST in reply and any(r.startswith("gist:") for r in refs)
         assert f"message:{sources[1].id}" not in refs
-        if withdraw == "before_first":
+        if withdraw in {"before_first", "before_speech"}:
             connector.grants = frozenset({"p1"})
         draft = StagedReply(
             text=f"{SPEAK} {last}" if speech else first + "\n" + last,
@@ -350,7 +363,8 @@ async def test_each_poll_part_requires_all_inputs(
             result=result, evidence=evidence,
         )
     if speech:
-        assert provider.calls == 1 and provider.texts == [last]
+        permitted = withdraw in {"voice", "during_speech"}
+        assert provider.calls == int(permitted) and provider.texts == ([last] if permitted else [])
         assert ok == (withdraw == "voice"), reason
         assert len(connector.sent) == int(ok)
         if ok:

@@ -3810,7 +3810,8 @@ async def _reply_in_group_window(  # noqa: ANN001
             Message.attempt == turn.attempt,
         ).order_by(Message.sequence.desc()).limit(1)
     )
-    service = DeliveryService(session, before_send=memory_gate(refs, connector))
+    before_send = memory_gate(refs, connector)
+    service = DeliveryService(session, before_send=before_send)
     plan_id = f"focus_{result.target_message_id}" if is_focused else f"plan_{turn.id}"
     sent = 0
     confirmed = 0
@@ -3854,6 +3855,7 @@ async def _reply_in_group_window(  # noqa: ANN001
                 evidence.status, evidence.reason = "delivery_unknown", "group_voice_unconfirmed"
             ok, uncertain_voice = await _deliver_speech_reply(
                 speech=speech,
+                before_synthesis=before_send,
                 session=session,
                 service=service,
                 connector=connector,
@@ -4277,6 +4279,7 @@ async def _deliver_speech_reply(
     mentions: list[str],
     reply_to: str | None,
     part: str,
+    before_synthesis: Callable[[], Awaitable[bool]] | None = None,
     actions: list[LightInteractionAction] | None = None,
     reply_target: ReplyTarget | None = None,
 ) -> tuple[bool, bool]:
@@ -4316,6 +4319,7 @@ async def _deliver_speech_reply(
             voice=speech.voice,
             model_id=speech.model_id,
             producer="tts",
+            before_synthesis=before_synthesis,
         )
     )
     delivery = SpeechDelivery(

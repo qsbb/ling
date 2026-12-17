@@ -338,6 +338,7 @@ class VoiceReplyService:
                         intent=prepared.intent,
                         voice=prepared.voice,
                         model_id=prepared.model_id,
+                        before_synthesis=allowed,
                     )
                 )
         except asyncio.CancelledError:
@@ -348,7 +349,7 @@ class VoiceReplyService:
             message.speech_state = "cancelled"
             await self.session.commit()
             raise
-        if not await allowed():
+        if outcome.skipped or not await allowed():
             job.state = "cancelled"
             message.speech_state = "cancelled"
             if outcome.artifact is not None:
