@@ -104,6 +104,11 @@ async def test_repeat_depends_on_both_version_and_prior_outcome(logged_in, linke
     assert (await get(e, wid))["job_check"]["passed"]
     assert {task.id for task in await tasks()} == {original, request["id"]}
     await run(dict(action="submit", ref=new, note="按当前稿回读"))
+    if case == "revise":
+        assert (await get(e, wid))["delivery"]["state"] == "permission"
+        assert not await delivery.dispatch(e.settings, clock=lambda: clock)
+        assert not await messages(win)
+        await command(e, wid, "allow_delivery", text="deliver")
     assert await delivery.dispatch(e.settings, clock=lambda: clock)
     assert not await delivery.dispatch(e.settings, clock=lambda: clock)
     assert await messages(win) == [body]

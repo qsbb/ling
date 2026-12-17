@@ -80,6 +80,10 @@ async def test_explicit_constraints_are_rechecked_and_cannot_be_waived_by_model(
     await decide(e, "write", text="东山站")
     final = (await get(e, wid))["latest"]
     await decide(e, "submit", ref=final, note="检查标题")
+    assert (await get(e, wid))["delivery"]["state"] == "permission"
+    assert not await delivery.dispatch(e.settings)
+    assert not await messages(win)
+    await command(e, wid, "allow_delivery", text="deliver")
     assert await delivery.dispatch(e.settings)
     assert await messages(win) == ["东山站"]
     async with session_scope() as db:
