@@ -3603,7 +3603,36 @@ async def _reply_in_group_window(  # noqa: ANN001
         return False, "群消息来源已变化"
     from ling.capabilities.voice_reply import VoiceReplyService
     from ling.infra.group_budget import reserve_turn, settle_turn
-    from ling.infra.models import Message
+    from ling.infra.models import Message, Window
+
+    def memory_gate(
+        sources: list[str] | tuple[str, ...] | None, sender: object,
+    ) -> Callable[[], Awaitable[bool]] | None:
+        from ling.domains.memory.gist_store import projections_current, uses_projection
+
+        if not sources or not uses_projection(sources):
+            return None
+        refs, target_ref = tuple(sources), window.platform_reference
+
+        async def still_visible() -> bool:
+            # The speaker can remain visible even when a different input to a
+            # shared recollection was withdrawn during typing or speech synthesis.
+            if group_history is None or group_history.window_id != window.id:
+                return False
+            current = await session.get(Window, window.id, populate_existing=True)
+            if not current or current.platform_reference != target_ref:
+                return False
+            from ling.kernel.group_history import verified_history
+
+            proof = await verified_history(
+                session, window=current, window_ref=target_ref, connector=sender, policy=effective.memory,
+            )
+            return await projections_current(
+                session, sources=refs, subject_id=subject_id, window_id=window.id,
+                group_sources=group_history.source_ids & proof.source_ids if proof else frozenset(),
+            )
+
+        return still_visible
 
     async def admit_group_send(*, speaking: bool = True) -> bool:
         # A stale poll must not take a newer message's receipt or another speaker's identity.
@@ -3672,6 +3701,7 @@ async def _reply_in_group_window(  # noqa: ANN001
             window_ref=window.platform_reference,
             subject_id=subject_id,
             is_group=is_group_visibility(window.visibility),
+            before_send=memory_gate(voice_message.context_sources, connector),
             **cast(Any, {"actions": actions} if actions else {}),
             **cast(Any, {"reply_target": reply_target} if reply_target else {}),
         )
@@ -3774,7 +3804,13 @@ async def _reply_in_group_window(  # noqa: ANN001
 
     if not await admit_group_send(speaking=bool(body)):
         return False, "群回复已失效或达到发言上限"
-    service = DeliveryService(session)
+    refs = staged_reply.context_sources if staged_reply is not None else await session.scalar(
+        select(Message.context_sources).where(
+            Message.turn_id == turn.id, Message.window_id == window.id, Message.role == "actor",
+            Message.attempt == turn.attempt,
+        ).order_by(Message.sequence.desc()).limit(1)
+    )
+    service = DeliveryService(session, before_send=memory_gate(refs, connector))
     plan_id = f"focus_{result.target_message_id}" if is_focused else f"plan_{turn.id}"
     sent = 0
     confirmed = 0

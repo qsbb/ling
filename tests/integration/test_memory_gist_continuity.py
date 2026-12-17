@@ -88,7 +88,7 @@ class Group:
         return self.grants
 
 
-async def test_whole_group_requires_every_input(logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch):
+async def _group_inputs(logged_in: TestEnv):
     subject = logged_in.subject_id
     window = await start(logged_in)
     await submit(logged_in, window, "今天街口的店开门了。")
@@ -117,6 +117,12 @@ async def test_whole_group_requires_every_input(logged_in: TestEnv, monkeypatch:
             assert await schedule(
                 db, window=group, subject_id=subject, source=source, reply=None, policy=policy, group_sources=ids,
             )
+    return window, other, sources, ids, policy
+
+
+async def test_whole_group_requires_every_input(logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch):
+    subject = logged_in.subject_id
+    window, other, sources, ids, policy = await _group_inputs(logged_in)
     connector = Group()
 
     async def resolve(_):
@@ -247,3 +253,124 @@ async def test_real_private_binding_crosses_only_as_gist_and_is_rechecked(
     async with session_scope() as db:
         (await db.get_one(ActorAccount, account_id)).revoked_at = None
     assert gist.gist not in (await ask(target))[0]
+
+
+@pytest.mark.parametrize("withdraw", ["never", "before_first", "between", "voice", "during_speech"])
+async def test_each_poll_part_requires_all_inputs(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch, withdraw: str,
+) -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    from ling.capabilities import chunking
+    from ling.contracts.v1 import Origin
+    from ling.infra.models import DeliveryReceiptRow, Turn
+    from ling.kernel.turn import StagedReply, TurnCoordinator, TurnStreamEvent
+    from tests.integration.conftest import publish_group_reply_delivery
+    from tests.integration.test_speech_reply_wiring import (
+        SPEAK,
+        FakeConnector,
+        FakeTts,
+        _audio,
+        _bind_tts,
+        _config,
+        _give_voice,
+    )
+
+    class Peer(Group, FakeConnector):
+        async def send(self, message):
+            receipt = await super().send(message)
+            if withdraw == "between":
+                self.grants = frozenset({"p1"})
+            return receipt
+
+    window, _, sources, ids, _ = await _group_inputs(logged_in)
+    await publish_group_reply_delivery(logged_in, enabled=True)
+    connector = Peer()
+    speech = withdraw in {"voice", "during_speech"}
+
+    class Provider(FakeTts):
+        async def synthesize(self, request, *, call):
+            async for event in super().synthesize(request, call=call):
+                if withdraw == "during_speech":
+                    connector.grants = frozenset({"p1"})
+                yield event
+
+    provider = Provider()
+    if speech:
+        _bind_tts(monkeypatch, provider)
+        _give_voice(monkeypatch)
+
+    async def resolve(_):
+        return connector
+
+    monkeypatch.setattr(worker, "_connector_for_window", resolve)
+    monkeypatch.setattr(chunking, "PART_DELAY_SECONDS", 0)
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", Router())
+    await worker.handle_memory_gist(await latest())
+    first, last = "我还有些印象。", "看的是水里的灯影。"
+
+    async def stage(self, *, turn_id, group_history, **kwargs):
+        # B is not the current speaker's target or a cited phrase. The model
+        # did read it during consolidation, so withdrawing B must still count.
+        assert group_history and group_history.source_ids == ids
+        async with session_scope() as db:
+            audience = await AudienceSnapshot.freeze(
+                db, subject_id=logged_in.subject_id, window_id=window, window_visibility="group_scope",
+                whole_group_source_ids=group_history.source_ids,
+            )
+            turn = await db.get_one(Turn, turn_id)
+            turn.state = "completed"
+            attempt = turn.attempt
+        refs: set[str] = set()
+        reply = await recall_memory_lookup({"query": "路灯"}, audience=audience, context_sources=refs)
+        assert GIST in reply and any(r.startswith("gist:") for r in refs)
+        assert f"message:{sources[1].id}" not in refs
+        if withdraw == "before_first":
+            connector.grants = frozenset({"p1"})
+        draft = StagedReply(
+            text=f"{SPEAK} {last}" if speech else first + "\n" + last,
+            attempt=attempt, model_label=None, origin=Origin.model_inference,
+            context_sources=tuple(refs), chose_voice=False,
+        )
+        queue = asyncio.Queue()
+        queue.put_nowait(TurnStreamEvent(event="turn.completed", data={"state": "completed", "staged_reply": draft}))
+        queue.put_nowait(None)
+        return queue
+
+    monkeypatch.setattr(TurnCoordinator, "run_turn", stage)
+    result = SimpleNamespace(
+        decision="replied", batch_text="路灯还记得吗？", target_message_id=sources[0].id,
+        speaker_subject_id=logged_in.subject_id,
+    )
+    evidence = worker._GroupReplyEvidence()
+    async with session_scope() as db:
+        ok, reason = await worker._reply_in_group_window(
+            session=db, config=await _config(db), window=await db.get_one(Window, window),
+            result=result, evidence=evidence,
+        )
+    if speech:
+        assert provider.calls == 1 and provider.texts == [last]
+        assert ok == (withdraw == "voice"), reason
+        assert len(connector.sent) == int(ok)
+        if ok:
+            assert _audio(connector.sent[0])
+        assert evidence.reason == ("delivery_confirmed" if ok else "delivery_not_confirmed")
+        return
+    expected = {"never": [first, last], "before_first": [], "between": [first]}[withdraw]
+    assert [message.text for message in connector.sent] == expected, reason
+    assert evidence.reason == {
+        "never": "delivery_confirmed", "before_first": "delivery_not_confirmed", "between": "delivery_partial",
+    }[withdraw], (evidence, reason)
+    assert ok == (withdraw == "never")
+    assert evidence.parts_sent == len(expected) and evidence.parts_total == 2
+    async with session_scope() as db:
+        receipts = list(await db.scalars(select(DeliveryReceiptRow.platform_message_id).where(
+            DeliveryReceiptRow.state == "delivered",
+        )))
+        assert sorted(receipts) == [f"pm_{n + 1}" for n in range(len(expected))]
+        actor = await db.scalar(select(Message).where(Message.turn_id == evidence.turn_id, Message.role == "actor"))
+        if expected:
+            assert actor and actor.text == "\n".join(expected) and actor.delivery_confirmed_at
+        else:
+            assert actor is None

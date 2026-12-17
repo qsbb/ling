@@ -4436,7 +4436,7 @@ class TurnCoordinator:
                         context_sources=tuple(context_sources),
                         chose_voice=chose_voice,
                     )} if stage_delivery and state is TurnState.completed
-                        and delivered and not suppressed else {}),
+                        and (delivered or actions) and not suppressed else {}),
                     "message": (
                         None
                         if suppressed

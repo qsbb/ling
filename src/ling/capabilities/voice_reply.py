@@ -400,6 +400,7 @@ class VoiceReplyService:
         is_group: bool,
         actions: list[LightInteractionAction] | None = None,
         reply_target: ReplyTarget | None = None,
+        before_send: Callable[[], Awaitable[bool]] | None = None,
     ) -> bool:
         if message.output_modality != "voice" or message.speech_state != "ready":
             return False
@@ -431,7 +432,7 @@ class VoiceReplyService:
             )
         result = await SpeechDelivery(
             self.session,
-            delivery=DeliveryService(self.session),
+            delivery=DeliveryService(self.session, before_send=before_send),
             media=self.media,
             connector=connector,
         ).deliver_speech(

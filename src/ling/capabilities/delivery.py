@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 
@@ -98,8 +99,11 @@ class DeliveryOutcome:
 class DeliveryService:
     """唯一写入 operations / delivery_receipts 的地方。"""
 
-    def __init__(self, session: AsyncSession) -> None:
+    def __init__(
+        self, session: AsyncSession, *, before_send: Callable[[], Awaitable[bool]] | None = None,
+    ) -> None:
         self._session = session
+        self._before_send = before_send
 
     async def original_group_plan(self, plan_id: str) -> tuple[bool, int | None]:
         """Already claimed group replies keep the text previously assigned to each ordinal."""
@@ -407,6 +411,17 @@ class DeliveryService:
                     operation_id=operation.id, state=OperationState.cancelled,
                     receipt=None, detail=operation.detail,
                 )
+
+        # Reauthorize each actual emission, including audio prepared after the
+        # reply was chosen. A denied part has no platform receipt.
+        if self._before_send is not None and not await self._before_send():
+            operation.state = OperationState.cancelled.value
+            operation.error_code = ErrorCode.forbidden.value
+            operation.detail = "本次投递依据已失效"
+            await self._session.flush()
+            return DeliveryOutcome(
+                operation_id=operation.id, state=OperationState.cancelled, receipt=None, detail=operation.detail,
+            )
 
         def record_delivery(code: str = "") -> None:
             result = {OperationState.succeeded.value: "succeeded",
