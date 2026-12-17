@@ -43,8 +43,8 @@
 .work-fields > .button, .work-detail > .button { justify-self: start; }
 .work-pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr)); gap: 12px; }
 .work-panel label, .work-settings label { display: grid; gap: 5px; min-width: 0; }
-.work-settings label:has(input[type=checkbox]) { display: flex; gap: 8px; align-items: center; cursor: pointer; }
-.work-panel :is(textarea, input, select), .work-settings input[type=number] {
+:is(.work-panel, .work-settings) label:has(input[type=checkbox]) { display: flex; gap: 8px; align-items: center; cursor: pointer; }
+.work-panel :is(textarea, input:not([type=checkbox]), select), .work-settings input[type=number] {
   font: inherit;
   color: inherit;
   background: var(--paper);

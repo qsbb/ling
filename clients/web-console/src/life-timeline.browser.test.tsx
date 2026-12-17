@@ -1284,25 +1284,32 @@ it('持续事项选定配对电脑后必须可见原稿和设备，接收队列�
   page.setDefaultTimeout(4000);
   let created = false;
   let allowed = false;
+  let revised = false;
   const sample = '只在配对电脑上\n写一份夜车短文。';
   await page.route('**/v1/work**', async route => {
     const req = route.request();
     const path = new URL(req.url()).pathname;
     if (path === '/v1/work-sources') return route.fulfill(json([{ ref: 'notepad:paired', name: '演示电脑', state: 'available', at: NOW }]));
-    const item = { id: 'note', version: allowed ? 12 : 11, revision: 1, objective: '手写草稿',
+    const item = { id: 'note', version: revised ? 13 : allowed ? 12 : 11, revision: revised ? 2 : 1, objective: '手写草稿',
       state: 'tool', delivery: { mode: 'none', state: 'none' }, budget: 12, spent: 4 };
     if (path === '/v1/work' && req.method() === 'POST') {
-      created = req.postDataJSON().job === 'notepad:paired' && !req.postDataJSON().window_id;
+      created = req.postDataJSON().job === 'notepad:paired' && req.postDataJSON().require_job === true && !req.postDataJSON().window_id;
       return route.fulfill(json(item, 202));
     }
     if (path === '/v1/work') return route.fulfill(json(created ? [item] : []));
     if (path.endsWith('/events')) return route.fulfill(json([]));
     if (path.endsWith('/commands')) {
       const data = req.postDataJSON();
+      if (data.action === 'revise') {
+        revised = data.require_job === false && data.text === '只需保存' && data.expected === 12;
+        return route.fulfill(json(item));
+      }
       allowed = data.action === 'approve_tool' && data.target === 'desk' && data.expected === 11;
       return route.fulfill(json(item));
     }
-    return route.fulfill(json({ ...item, requirements: '', plan: [], attempts: [{
+    return route.fulfill(json({ ...item, requirements: '', plan: [],
+      job_check: { kind: 'notepad', required: !revised, passed: false },
+      attempts: [{
       id: 'desk', runner: 'tool', tool: 'desktop.write', receipt: {}, state: allowed ? 'waiting_job' : 'approval', expires_at: NOW,
       tool_proposal: allowed ? null : { name: '写入记事本', kind: 'desktop', args: { text: sample }, destination: '演示电脑' },
     }] }));
@@ -1312,6 +1319,9 @@ it('持续事项选定配对电脑后必须可见原稿和设备，接收队列�
   await panel.getByRole('button', { name: '新建事项' }).click();
   await panel.getByLabel('想交给她的事').fill('手写草稿');
   await panel.getByLabel('关联作业').selectOption({ label: '写入记事本 · 演示电脑' });
+  const requirement = panel.getByLabel('最新稿写入并核验后才能完成');
+  expect(await requirement.isChecked()).toBe(false);
+  await requirement.check();
   expect(await panel.getByLabel('周期').isDisabled()).toBe(true);
   await panel.getByRole('button', { name: '登记事项' }).click();
   await panel.getByRole('button', { name: /手写草稿/ }).click();
@@ -1321,6 +1331,14 @@ it('持续事项选定配对电脑后必须可见原稿和设备，接收队列�
   await panel.getByText(/写入记事本 · 等待作业回执/).waitFor();
   expect(await panel.getByText(/已核验写入/).count()).toBe(0);
   expect(allowed).toBe(true);
+  await panel.getByText('最新稿写入 · 必须核验 · 待核验').waitFor();
+  await panel.getByRole('button', { name: '改约与控制' }).click();
+  expect(await requirement.isChecked()).toBe(true);
+  await requirement.uncheck();
+  await panel.getByLabel('修订要求和材料').fill('只需保存');
+  await panel.getByRole('button', { name: '更新要求' }).click();
+  await panel.getByText('最新稿写入 · 可选 · 待核验').waitFor();
+  expect(revised).toBe(true);
 }, TIMEOUT);
 
 it('持续事项从原私聊视频发起读取，单次核准后区分推断与人工描述', async ctx => {
@@ -1339,7 +1357,8 @@ it('持续事项从原私聊视频发起读取，单次核准后区分推断与�
     const item = { id: 'clip', version: allowed ? 5 : 4, revision: 1, objective: '海边随笔',
       state: allowed ? 'ready' : 'tool', delivery: { mode: 'none', state: 'none' }, budget: 12, spent: 4 };
     if (path === '/v1/work' && req.method() === 'POST') {
-      created = req.postDataJSON().job === 'video:demo_video' && req.postDataJSON().window_id === 'seaside';
+      created = req.postDataJSON().job === 'video:demo_video' && req.postDataJSON().window_id === 'seaside'
+        && req.postDataJSON().require_job === false;
       return route.fulfill(json(item, 202));
     }
     if (path === '/v1/work') return route.fulfill(json(created ? [item] : []));
@@ -1350,6 +1369,7 @@ it('持续事项从原私聊视频发起读取，单次核准后区分推断与�
       return route.fulfill(json(item));
     }
     return route.fulfill(json({ ...item, requirements: '', plan: [],
+      job_check: { kind: 'video', required: false, passed: allowed },
       job_result: allowed ? { kind: 'media', state: 'succeeded', description: '取样画面以蓝色为主', origin } : null,
       attempts: [{
         id: 'watch', runner: 'tool', tool: 'media.watch_video', receipt: { verified: allowed },
@@ -1363,6 +1383,7 @@ it('持续事项从原私聊视频发起读取，单次核准后区分推断与�
   await panel.getByRole('button', { name: '新建事项' }).click();
   await panel.getByLabel('想交给她的事').fill('海边随笔');
   await panel.getByLabel('关联作业').selectOption('video:demo_video');
+  expect(await panel.getByLabel('取得有效视频描述后才能完成').isChecked()).toBe(false);
   expect(await panel.getByLabel('周期').isDisabled()).toBe(true);
   await panel.getByText(/读取前需核对/).waitFor();
   await panel.getByRole('button', { name: '登记事项' }).click();
@@ -1372,6 +1393,7 @@ it('持续事项从原私聊视频发起读取，单次核准后区分推断与�
   await panel.getByText(/抽帧.*计费/).waitFor();
   expect(await panel.getByText(/取样画面/).count()).toBe(0);
   await panel.getByRole('button', { name: '允许本次读取' }).click();
+  await panel.getByText('视频描述 · 可选 · 已通过').waitFor();
   await panel.getByText(/视频描述 · 模型推断/).click();
   await panel.getByText('取样画面以蓝色为主').waitFor();
   expect(allowed).toBe(true);

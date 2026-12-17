@@ -38,6 +38,14 @@ function readChecks(form: FormData): TextCheck[] {
     .map(line => line.trim()).filter(Boolean).map(text => ({ text, present: key === 'include' })));
 }
 
+function JobRequirement({ kind, required = false }: { kind: string; required?: boolean }) {
+  return <label>
+    <input name="require_job" type="checkbox" defaultChecked={required} />
+    {kind === 'notepad' ? '最新稿写入并核验后才能完成'
+      : kind === 'desktop' ? '原作业写入并核验后才能完成' : '取得有效视频描述后才能完成'}
+  </label>;
+}
+
 function CheckFields({ checks = [] }: { checks?: TextCheck[] }) {
   const lines = (present: boolean) => checks.filter(c => c.present === present).map(c => c.text).join('\n');
   return <details>
@@ -72,7 +80,8 @@ function NewWork({ done }: { done: () => void }) {
     const form = new FormData(event.currentTarget);
     const field = (key: string) => String(form.get(key) ?? '').trim();
     const data = { checks: readChecks(form), objective: field('objective'), requirements: field('requirements'), material: field('material'),
-      delivery, job: source || null, window_id: linked?.window_id || field('window') || null, goal_id: field('goal') || null,
+      delivery, job: source || null, ...(linked ? { require_job: form.has('require_job') } : {}),
+      window_id: linked?.window_id || field('window') || null, goal_id: field('goal') || null,
       interval_days: repeat ? Number(repeat) : null, missed: field('missed') || 'once',
       due: instant(field('due')), deadline: instant(field('deadline')) };
     const fingerprint = JSON.stringify(data);
@@ -101,6 +110,7 @@ function NewWork({ done }: { done: () => void }) {
       : linked?.ref.startsWith('video:')
         ? <small>{original?.display_name || original?.title || '原私聊'} · 读取前需核对本次视频和模型。</small>
         : linked && <small>等原作业结束后继续。{linked.window_id ? '视频描述仅用于原私聊。' : '仅读取桌面执行状态。'}</small>}
+    {linked && <JobRequirement key={linked.ref} kind={linked.ref.slice(0, linked.ref.indexOf(':'))} />}
     {goals.length > 0 && <label>关联方向<select name="goal">
       <option value="">不关联</option>{goals.filter(g => g.state === 'active').map(g =>
         <option key={g.goal_id} value={g.goal_id}>{g.title}</option>)}
@@ -277,6 +287,10 @@ function Progress({ item, reload }: { item: Item; reload: () => void }) {
     {error && <p role="alert">{error}</p>}
     {detail && detail.version === item.version && <>
       {detail.requirements && <p>{detail.requirements}</p>}
+      {detail.job_check && <p className="work-branch">
+        {detail.job_check.kind === 'notepad' ? '最新稿写入' : detail.job_check.kind === 'desktop' ? '原作业写入' : '视频描述'}
+        {' · '}{detail.job_check.required ? '必须核验' : '可选'}{' · '}{detail.job_check.passed ? '已通过' : '待核验'}
+      </p>}
       {detail.job_result?.description && <details className="work-branch">
         <summary>视频描述 · {detail.job_result.origin === 'human' ? '人工描述' : '模型推断'}</summary>
         <p>{detail.job_result.description}</p>
@@ -307,13 +321,15 @@ function Progress({ item, reload }: { item: Item; reload: () => void }) {
         onClick={() => act('answer', { text, target: item.question_id })}>提交回答</button>}
       {more && canEdit && <form className="work-fields" onSubmit={event => {
         event.preventDefault();
-        const checks = readChecks(new FormData(event.currentTarget));
-        act('revise', { text: revisionText, due: instant(date), checks });
+        const form = new FormData(event.currentTarget);
+        act('revise', { text: revisionText, due: instant(date), checks: readChecks(form),
+          ...(detail.job_check ? { require_job: form.has('require_job') } : {}) });
       }}>
         <label>调整时间<input type="datetime-local" value={date} onChange={e => setDate(e.target.value)} /></label>
         <button type="button" className={button} disabled={!date} onClick={() => act('reschedule',{ due: instant(date) })}>改为此时开始</button>
         <label>修订要求和材料<textarea value={revisionText} onChange={e => revise(e.target.value)} required /></label>
         <CheckFields checks={detail.checks} />
+        {detail.job_check && <JobRequirement key={item.version} {...detail.job_check} />}
         <button className={button} disabled={!revisionText.trim()}>更新要求{date && '及截止时间'}</button>
       </form>}
       <Delivery key={item.delivery.mode} item={item} act={act} />
