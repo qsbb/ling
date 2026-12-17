@@ -56,5 +56,9 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    db = op.get_bind()
+    db.execute(sa.text("LOCK TABLE memory_gist_batches, memory_gists IN ACCESS EXCLUSIVE MODE"))
+    if db.scalar(sa.text("SELECT EXISTS (SELECT 1 FROM memory_gist_batches)")):
+        raise RuntimeError("仍有经历或待整理的对话，旧版无法保留这些记录，请使用兼容版本回退")
     op.drop_table("memory_gists")
     op.drop_table("memory_gist_batches")

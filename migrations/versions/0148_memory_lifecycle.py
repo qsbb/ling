@@ -28,9 +28,15 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    # A reader that predates impressions cannot validate their input revisions.
-    # Retain the original episodes and removed-source markers.
-    op.execute("DELETE FROM memory_gist_batches WHERE kind = 'period'")
+    # Dropping a replacement would expose its superseded parents again.
+    # Older readers also cannot verify account bindings or resume scans.
+    db = op.get_bind()
+    db.execute(sa.text("LOCK TABLE memory_gist_sweeps, memory_gist_batches IN ACCESS EXCLUSIVE MODE"))
+    if db.scalar(sa.text("""
+        SELECT EXISTS (SELECT 1 FROM memory_gist_batches WHERE kind <> 'live' OR basis IS NOT NULL)
+            OR EXISTS (SELECT 1 FROM memory_gist_sweeps WHERE state IN ('running', 'paused'))
+    """)):
+        raise RuntimeError("仍有依赖新版授权、阶段整理或回填进度的经历，请使用兼容版本回退")
     op.drop_table("memory_gist_sweeps")
     op.drop_column("memory_gist_batches", "basis")
     op.drop_column("memory_gist_batches", "kind")

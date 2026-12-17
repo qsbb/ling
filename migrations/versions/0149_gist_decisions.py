@@ -28,6 +28,8 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     # An older binary would neither honor nor export these decisions.
-    if op.get_bind().scalar(sa.text("SELECT EXISTS (SELECT 1 FROM memory_gist_decisions)")):
+    db = op.get_bind()
+    db.execute(sa.text("LOCK TABLE memory_gist_decisions IN ACCESS EXCLUSIVE MODE"))
+    if db.scalar(sa.text("SELECT EXISTS (SELECT 1 FROM memory_gist_decisions)")):
         raise RuntimeError("cannot downgrade while memory decisions protect restored or re-indexed records")
     op.drop_table("memory_gist_decisions")
