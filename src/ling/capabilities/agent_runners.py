@@ -232,7 +232,7 @@ async def execute(name, spec, emit, request: AgentRequest | None = None):
             )
         )
         proc = await spawn(command(name, spec, workspace, folder))
-        s = Stream(proc, emit)
+        s = Stream(proc, emit, request.release_input if request else None)
         s.kind = kind
         try:
             async with asyncio.timeout(60 if request else 15):

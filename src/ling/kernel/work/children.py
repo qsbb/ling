@@ -101,6 +101,8 @@ async def context(db, w):
         info = {"id": a.id, "step": a.package.get("step"), "runner": a.runner, "state": a.state}
         if type(a.receipt.get("local_stopped")) is bool:
             info["本机执行已停止"] = a.receipt["local_stopped"]
+        if a.receipt.get("input_withheld") is True:
+            info["任务和材料未交出"] = True
         if a.state in {"question", "returned", "accepted"} and await external.authorized(db, w, a):
             info["任务"] = a.package.get("task")
             if a.state == "accepted":
@@ -394,7 +396,12 @@ def wake(db, w, a, now):
         event = record(db, w, "child", data)
         a.package = {**a.package, "response_event": event.seq}
     else:
-        record(db, w, "child", data).revision = a.revision
+        if a.receipt.get("input_withheld") is True:
+            data["input_withheld"] = True
+        event = record(db, w, "child", data)
+        event.revision = a.revision
+        if data.get("input_withheld") and a.state == "stop_unconfirmed":
+            a.receipt = {**a.receipt, "withheld_event": event.seq}
 
 
 async def reserve(settings, now):

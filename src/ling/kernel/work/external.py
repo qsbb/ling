@@ -16,9 +16,9 @@ from ling.domains.work.reviews import (
     original_report,
     review_current,
 )
-from ling.domains.work.service import artifact, current, digest, policy, record
+from ling.domains.work.service import artifact, current, digest, policy, record, serialize
 from ling.infra.db import session_scope
-from ling.infra.models import Window, WorkAttempt, WorkRow, utcnow
+from ling.infra.models import Window, WorkAttempt, WorkEvent, WorkRow, utcnow
 from ling.kernel.tool_scope import external_allowed
 from ling.kernel.work import probes
 from ling.ports.agent import AgentRequest
@@ -51,6 +51,25 @@ async def recover(settings):
             a.receipt = {**a.receipt, "local_stopped": True}
             if a.state != "failed":
                 a.state = "unknown"
+                seq = a.receipt.get("withheld_event")
+                if a.receipt.get("input_withheld") is True and type(seq) is int:
+                    ev = await db.get(WorkEvent, (w.id, seq))
+                    if (
+                        ev
+                        and ev.kind == "child"
+                        and ev.revision == a.revision
+                        and ev.data.get("target") == a.id
+                        and ev.data.get("state") == "stop_unconfirmed"
+                        and ev.data.get("input_withheld") is True
+                    ):
+                        a.state = "cancelled"
+                if a.state == "unknown" and "input_withheld" in a.receipt:
+                    # An uncorroborated flag is not proof that the task stayed here.
+                    a.receipt = {
+                        k: v
+                        for k, v in a.receipt.items()
+                        if k not in {"input_withheld", "withheld_event"}
+                    }
             wake(db, w, a, utcnow())
 
     return await agent_runners.recover(stopped)
@@ -175,6 +194,27 @@ async def perform(settings, wid, attempt, *, clock=utcnow):
             a.receipt = {**a.receipt, "session": sid[:160], "turn": turn[:160], "native": kind}
             record(db, w, "native", {"target": attempt.id, "state": kind})
 
+    withheld = False
+    released = False
+
+    async def release_input(write):
+        nonlocal released, withheld
+        # The process can spend time negotiating a native session. Serialize the
+        # final check with policy changes, work control and probe requests only
+        # while placing the assignment on its pipe. A write error remains unknown.
+        async with session_scope() as db:
+            await serialize(db, settings.actor_id)
+            w = await db.get(WorkRow, wid, with_for_update=True)
+            a = await db.get(WorkAttempt, attempt.id)
+            if released:
+                return False
+            if withheld or not w or not a or not await same_request(db, w, a):
+                withheld = True
+                return False
+            released = True
+            write()
+            return True
+
     local_stopped = False
 
     def stopped():
@@ -195,6 +235,7 @@ async def perform(settings, wid, attempt, *, clock=utcnow):
                     attempt.package["task"],
                     attempt.package["input"],
                     on_local_stop=stopped,
+                    release_input=release_input,
                 ),
             )
         )
@@ -227,6 +268,9 @@ async def perform(settings, wid, attempt, *, clock=utcnow):
         if state == "cancelled":
             # No launch occurred. Only a started dispatch can have an unknown outcome.
             a.state = "cancelled"
+        elif withheld:
+            a.state = "cancelled" if local_stopped else "stop_unconfirmed"
+            a.receipt = {**a.receipt, "input_withheld": True}
         elif not await same_request(db, w, a):
             if state == "returned":
                 a.state = "discarded"

@@ -6,6 +6,8 @@ import json
 import uuid
 from collections import deque
 
+from ling.ports.agent import InputGate
+
 
 class ProtocolError(Exception):
     pass
@@ -21,7 +23,8 @@ def blocks(items):
 
 
 class Stream:
-    def __init__(self, process, emit) -> None:
+    def __init__(self, process, emit, release_input: InputGate | None = None) -> None:
+        self.release_input = release_input
         self.io = process
         self.emit = emit
         self.sid = ""
@@ -37,11 +40,19 @@ class Stream:
         if type(total) is int and 0 <= total < 2**53:
             self.tokens = total if cumulative else (self.tokens or 0) + total
 
-    async def send(self, obj):
-        self.io.stdin.write(
-            json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
-        )
+    async def write(self, payload: bytes, *, assignment: bool):
+        # Initial handshakes and shutdown can run without any task material.
+        if assignment and self.release_input:
+            if not await self.release_input(lambda: self.io.stdin.write(payload)):
+                self.io.stdin.close()
+                raise ProtocolError()
+        else:
+            self.io.stdin.write(payload)
         await self.io.stdin.drain()
+
+    async def send(self, obj, *, assignment=False):
+        payload = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
+        await self.write(payload, assignment=assignment)
 
     async def receive(self):
         while True:
@@ -80,7 +91,7 @@ class Stream:
                 continue
             return obj
 
-    async def call(self, method, params=None):
+    async def call(self, method, params=None, *, assignment=False):
         self.index += 1
         key = str(self.index)
         frame = {"id": key, "method": method}
@@ -91,7 +102,7 @@ class Stream:
                 frame["jsonrpc"] = "2.0"
             if params is not None:
                 frame["params"] = params
-        await self.send(frame)
+        await self.send(frame, assignment=assignment)
         while True:
             obj = await self.receive()
             if obj.get("id") == key:
@@ -153,6 +164,7 @@ async def codex(s, spec, prompt):
     result = await s.call(
         "turn/start",
         {"threadId": s.sid, "input": [{"type": "text", "text": prompt, "text_elements": []}]},
+        assignment=True,
     )
     s.turn = result["turn"]["id"]
     require(s.turn)
@@ -204,7 +216,9 @@ async def dsh(s, spec, prompt):
         return info["serverInfo"]["version"]
     s.sid = "session-" + str(uuid.uuid4())
     out = await s.call(
-        "session/prompt", {"sessionId": s.sid, "contentBlocks": [{"type": "text", "text": prompt}]}
+        "session/prompt",
+        {"sessionId": s.sid, "contentBlocks": [{"type": "text", "text": prompt}]},
+        assignment=True,
     )
     s.turn = out["messageId"]
     require(s.turn)
@@ -250,8 +264,7 @@ async def dsh(s, spec, prompt):
 
 async def headless(s, spec, prompt):
     require(prompt is not None)
-    s.io.stdin.write(prompt.encode())
-    await s.io.stdin.drain()
+    await s.write(prompt.encode(), assignment=True)
     s.io.stdin.close()
     while True:
         obj = await s.event()
@@ -276,7 +289,7 @@ async def pi(s, spec, prompt):
         return "rpc/get_state"
     selected = state.get("model") or {}
     require(selected.get("provider") == spec.provider and selected.get("id") == spec.model)
-    out = await s.call("prompt", {"message": prompt})
+    out = await s.call("prompt", {"message": prompt}, assignment=True)
     status = out["disposition"]
     require(status in {"started", "queued"})
     await s.emit(status, s.sid, "")
