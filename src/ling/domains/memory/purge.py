@@ -129,6 +129,7 @@ from ling.infra.models import (
     MemoryEmbeddingRow,
     MemoryEntityRow,
     MemoryEpisode,
+    MemoryGistBatch,
     MemoryPurgeTombstone,
     MemoryRetrievalLog,
     MemoryRow,
@@ -151,7 +152,7 @@ logger = logging.getLogger("ling.domains.memory.purge")
 #: 只列"会写入用户记忆"的那几个：把别人的 topic（日程、梦、投递）也一并
 #: 取消等于"忘了我"顺手停掉了她的生活——那不是用户要的。
 PURGEABLE_TOPICS: frozenset[str] = frozenset(
-    {"memory.extract", "memory.archive", "memory.shared_arrangement", "relationship.update"}
+    {"memory.extract", "memory.gist.refresh", "memory.archive", "memory.shared_arrangement", "relationship.update"}
 )
 
 #: 墓碑状态机。`pending → running → done | failed`，终态不可再转移。
@@ -433,6 +434,7 @@ async def purge_subject(
 
         # 2) 情节：`memory_episodes.summary` 是记忆的叙事化摘要，含用户原话
         #    的转述（"他说小时候住在外婆家"），属于派生数据。
+        await session.execute(delete(MemoryGistBatch).where(MemoryGistBatch.subject_id == subject_id))
         episodes = await session.execute(
             delete(MemoryEpisode).where(MemoryEpisode.subject_id == subject_id)
         )

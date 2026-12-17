@@ -27,6 +27,7 @@ from ling.infra.models import (
     MemoryEmbeddingRow,
     MemoryEntityRow,
     MemoryEpisode,
+    MemoryGistBatch,
     MemoryImportForgetMarker,
     MemoryRetrievalLog,
     MemoryRow,
@@ -262,6 +263,10 @@ async def apply_source_forget(
     await session.execute(update(Message).where(
         Message.window_id == window_id, or_(Message.turn_id == turn_id, Message.id == message_id),
     ).values(memory_hidden_at=forgotten_at))
+    await session.execute(delete(MemoryGistBatch).where(
+        MemoryGistBatch.subject_id == subject_id,
+        MemoryGistBatch.message_ids.contains([message_id]),
+    ))
     await session.execute(delete(SharedArrangement).where(
         SharedArrangement.id.in_(select(SharedArrangementEvidence.arrangement_id).where(
             SharedArrangementEvidence.message_id == message_id,

@@ -5,12 +5,14 @@ from __future__ import annotations
 from collections.abc import Collection
 from datetime import datetime
 
-from sqlalchemy import ColumnElement, case, func, or_, select
+from sqlalchemy import ColumnElement, String, case, cast, func, or_, select
 from sqlalchemy.orm import aliased
 
+from ling.infra.gist_privacy import available_batch
 from ling.infra.models import (
     KnowledgeItem,
     MediaEvidenceRow,
+    MemoryGistBatch,
     MemoryPurgeTombstone,
     Message,
     WindowContext,
@@ -52,7 +54,13 @@ def context_sources_available(
         KnowledgeItem.id == source_id, knowledge_visible_to(KnowledgeItem.owner_subject_id),
         current_knowledge(now),
     ).correlate(refs).exists()
+    gist_available = select(MemoryGistBatch.id).where(
+        MemoryGistBatch.id == source_id, MemoryGistBatch.window_id == owner.window_id,
+        cast(MemoryGistBatch.version, String) == func.split_part(refs.c.ref, ":", 3),
+        available_batch(now=now),
+    ).correlate(refs, owner).exists()
     valid = case(
+        (kind == "gist", gist_available),
         (kind == "message", message_available),
         (kind == "shared", message_available & source_id.in_(group_sources)),
         (kind == "media", media_available),

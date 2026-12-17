@@ -1,0 +1,87 @@
+"""Consolidate one private slice outside the interactive turn and database transaction."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ling.domains.memory.gist_proposal import PROMPT, validate_proposal
+from ling.domains.memory.gist_store import TOPIC, apply_proposal, materials
+from ling.domains.memory.purge import claim_still_valid
+from ling.infra.db import session_scope
+from ling.infra.gist_privacy import available_batch
+from ling.infra.models import MemoryGistBatch as Batch
+from ling.infra.models import Message, Subject, Window
+from ling.kernel import behavior, reflection
+from ling.models.router import ModelRouter
+from ling.ports.config import ConfigReader
+from ling.settings.window_policy import lock_dialogue_config
+
+
+async def run(
+    payload: dict, router: ModelRouter | None, config: Callable[[AsyncSession], ConfigReader],
+) -> None:
+    lease = reflection.active_lease.get()
+    pending = select(Batch).where(
+        Batch.id == payload["batch_id"], Batch.version == payload["version"],
+        Batch.processed < Batch.version, Batch.sealed.is_(False), available_batch(ready=False),
+    )
+    async with session_scope() as db:
+        batch = await db.scalar(pending)
+        if not batch or not await claim_still_valid(db):
+            return
+        if lease and not await lease.valid(db, topic=TOPIC, lock=False):
+            return
+        cfg = await config(db).effective()
+        if cfg.memory.gist_mode == "off":
+            return
+        if not router or not cfg.resolve_profile("memory.extract").usable:
+            raise RuntimeError("记忆整理模型未就绪")
+        subject, window_id = batch.subject_id, batch.window_id
+        messages, previous = await materials(db, batch)
+        persona = await reflection.reflection_persona(db, batch.persona_id, group=False)
+        observation = {
+            "persona": persona,
+            "messages": [{"id": k, "role": m.role, "text": m.text} for k, m in messages.items()],
+            "previous": [
+                {"id": k, "title": e.title, "gist": e.gist, "detail": e.detail}
+                for k, e in previous.items()
+            ],
+        }
+        inputs = {k: m.text for k, m in messages.items()}
+        ids = {k: m.id for k, m in messages.items()}
+        old = {k: e.id for k, e in previous.items()}
+
+    output = await behavior.request_behavior(
+        router, cfg, profile="memory.extract", prompt=PROMPT, observation=observation,
+        require_stop=True, allow_fallback=False, limit=8192, timeout=45,
+    )
+    try:
+        proposal = validate_proposal(output, inputs, set(previous))
+    except ValueError:
+        # Do not put pydantic errors containing conversation text into the outbox.
+        raise RuntimeError("经历提案未通过校验") from None
+
+    async with session_scope() as db:
+        await db.scalar(select(Subject.id).where(Subject.id == subject).with_for_update())
+        await db.scalar(select(Window.id).where(Window.id == window_id).with_for_update())
+        await lock_dialogue_config(db)
+        if not await claim_still_valid(db) or lease and not await lease.valid(db, topic=TOPIC):
+            return
+        await db.execute(select(Message.id).where(Message.id.in_(ids.values())).order_by(Message.id).with_for_update())
+        live = await db.scalar(pending.with_for_update())
+        if not live:
+            return
+        current = await config(db).effective()
+        if current.memory.gist_mode == "off":
+            return
+        if current.revision != cfg.revision or persona != await reflection.reflection_persona(
+            db, live.persona_id, group=False,
+        ):
+            raise RuntimeError("记忆整理配置已变更")
+        messages, previous = await materials(db, live)
+        if ids != {k: m.id for k, m in messages.items()} or old != {k: e.id for k, e in previous.items()}:
+            return
+        await apply_proposal(db, live, proposal, messages, previous)

@@ -540,6 +540,13 @@ async def handle_exchange_reflection(payload: dict) -> None:
         await exchange_reflection.run(get_settings(), _MEMORY_ROUTER, payload, _connector_for_window, lease)
 
 
+@handler("memory.gist.refresh")
+async def handle_memory_gist(payload: dict) -> None:
+    from ling.kernel.gist_refresh import run
+
+    await run(payload, _MEMORY_ROUTER, _config_reader)
+
+
 @handler("memory.extract")
 async def handle_memory_extract(payload: dict) -> None:
     """从一轮已完成对话中提取记忆（设计文档 §8.1 memory.extract 职责）。
@@ -943,6 +950,13 @@ async def handle_memory_extract(payload: dict) -> None:
                         episode, source_text=source_text, window=window, mentions=mentions[:MAX_CANDIDATES],
                     )
 
+                    if not is_group and service.policy.gist_mode != "off" and source_visibility == window.visibility:
+                        from ling.domains.memory.gist_store import schedule
+
+                        await schedule(
+                            session, window=window, subject_id=subject_id, source=source,
+                            reply=reply if reply_id else None, policy=service.policy,
+                        )
         picks = [c.index for c in candidates if isinstance(c, ImpressionPick)]
         # 单句保持既有原文留存。多句只有明确选中一条才留存，不能用首条代替未选择。
         impression = choices[0] if len(choices) == 1 else None
@@ -7824,7 +7838,7 @@ async def _run_claim(claim: OutboxClaim) -> bool:
     )
     lease_token = reflection.active_lease.set(
         reflection.Lease(claim.event_id, WORKER_ID, claim.lease_until)
-        if claim.topic in {exchange_reflection.TOPIC, "activity.intent.consider", "memory.extract"}
+        if claim.topic in {exchange_reflection.TOPIC, "activity.intent.consider", "memory.extract", "memory.gist.refresh"}
         and claim.lease_until else None
     )
     started = time.monotonic()
@@ -8124,6 +8138,7 @@ OUTBOX_TOPICS: frozenset[str] = frozenset({
     "livestream.speech",
     "memory.archive",
     "memory.extract",
+    "memory.gist.refresh",
     exchange_reflection.TOPIC,
     GROUP_JARGON_TOPIC,
     # 真删的清理阶段：由 `POST /v1/memory/forget` 在**同一事务**里投递。
