@@ -7,7 +7,9 @@ const excludedLabels = {
   indirect: '间接转述', forward: '合并转发', length: '长度超限或空白', no_index: '缺少原件索引',
 } as const;
 
-export function GistControls({ pending, onReload }: { pending: number; onReload: () => void }) {
+export function GistControls({ pending, retryable, onReload }: {
+  pending: number; retryable?: number; onReload: () => void;
+}) {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const [history, setHistory] = useState<GistHistory | null>(null);
@@ -49,8 +51,8 @@ export function GistControls({ pending, onReload }: { pending: number; onReload:
   return (
     <div className="mg-gist-controls">
       {pending > 0 && <span role="status">{pending} 段待整理</span>}
-      {pending > 0 && <button className="ghost-button" disabled={busy} onClick={() => void queue('retry')}>
-        重试未完成的整理
+      {(retryable ?? pending) > 0 && <button className="ghost-button" disabled={busy} onClick={() => void queue('retry')}>
+        {retryable === undefined ? '重试未完成的整理' : `重试 ${retryable} 项中断的整理`}
       </button>}
       {!history && <button type="button" className="ghost-button" disabled={busy}
         onClick={() => void scan()}>整理旧记录</button>}
@@ -233,7 +235,7 @@ export function GistEditor({ item, onChanged }: { item: GistDetail; onChanged: (
         {indexes.map(i => <button key={i} type="button" disabled={busy || mode === 'forget'}
           className="button button--small" aria-pressed={selected === i}
           onClick={() => void open(selected === i ? null : i)}>
-          {selected === i ? '收起原话' : 'time_source' in item && item.time_source === i ? '核对时段原话' : '核对原话'}{indexes.length > 1 ? ` ${i + 1}` : ''}
+          {selected === i ? '收起原话' : item.time_source === i ? '核对时段原话' : '核对原话'}{indexes.length > 1 ? ` ${i + 1}` : ''}
         </button>)}
       </div>
       {selected !== null && !original && !notice && <span role="status">正在核对原话…</span>}

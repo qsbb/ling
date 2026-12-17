@@ -509,6 +509,7 @@ export interface GistHistory {
 }
 
 export interface GistDetail {
+  time_source?: number;
   related?: Array<Pick<GistDetail, 'id' | 'title' | 'revision'>>;
   kind?: 'live' | 'history' | 'period' | 'confirmed';
   since?: string | null;
@@ -744,6 +745,7 @@ export interface MemoryGraphTheme {
 
 export interface MemoryGraphResponse {
   pending?: number;
+  retryable?: number;
   gist_mode?: GistMode;
   gist_processing?: boolean;
   graph_version: string;

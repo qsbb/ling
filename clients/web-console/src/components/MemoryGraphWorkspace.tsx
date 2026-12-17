@@ -459,7 +459,7 @@ export function MemoryGraphView({
       {data?.graph_version === 'gist-v1' && !isPurging && data.gist_mode !== 'records' && (
         data.gist_processing === false
           ? <div role="status" className="mg-partial">整理已暂停。可在学习设置中恢复。</div>
-          : <GistControls pending={data.pending ?? 0} onReload={onReload} />
+          : <GistControls pending={data.pending ?? 0} retryable={data.retryable} onReload={onReload} />
       )}
 
       {canRebuild && rebuildOpen ? (

@@ -302,3 +302,28 @@ it('详情摘要支持按钮与竖直手势，横滑和正文滚动不折叠', a
   expect(expanded()).toBe('false');
   expect(container.querySelector('button[data-event-id="e1"]')?.getAttribute('aria-pressed')).toBe('true');
 });
+
+it('星图能重试中断的阶段整理，普通经历全部完成也不隐藏入口', async () => {
+  const interrupted = { ...events, graph_version: 'gist-v1', pending: 0, retryable: 1 };
+  const running = { ...interrupted, pending: 2, retryable: 0 };
+  const load = vi.spyOn(api, 'memoryGraphEvents').mockResolvedValueOnce(interrupted).mockResolvedValue(running);
+  vi.spyOn(api, 'memoryGraphThemes').mockResolvedValue(themes);
+  const retry = vi.spyOn(api, 'refreshGists').mockResolvedValue({ queued: 1 });
+  render(<MemoryGraphWorkspace active />);
+  const button = await screen.findByRole('button', { name: '重试 1 项中断的整理' });
+  expect(screen.queryByText('0 段待整理')).toBeNull();
+  fireEvent.click(button);
+  expect(retry).toHaveBeenCalledExactlyOnceWith('retry');
+  await screen.findByText('2 段待整理');
+  expect(load).toHaveBeenCalledTimes(2);
+  expect(screen.queryByRole('button', { name: /重试.*整理/ })).toBeNull();
+});
+
+it('后台停止时不让失败项诱导用户点击重试', async () => {
+  const paused = { ...events, graph_version: 'gist-v1', pending: 1, retryable: 1, gist_processing: false };
+  vi.spyOn(api, 'memoryGraphEvents').mockResolvedValue(paused);
+  vi.spyOn(api, 'memoryGraphThemes').mockResolvedValue(themes);
+  render(<MemoryGraphWorkspace active />);
+  await screen.findByText(/整理已暂停/);
+  expect(screen.queryByRole('button', { name: /重试.*整理/ })).toBeNull();
+});
