@@ -126,7 +126,7 @@ def render_evidence(hits: list, *, refs: dict[str, str] | None = None) -> str:
         return ""
     labels = {
         "recent": "刚才还在聊的事（进展要核实，申请或受理不能证明已经完成）",
-        "gist": "依稀记得的大意（细节、原话和履行情况需另行核对）",
+        "gist": "依稀记得的大意（转述不等于本人确认，细节、原话和履行情况需另行核对）",
         "mention": "记得的事",
         "episode": "曾经聊过的话（按署名理解）",
         "procedure": "有资料依据的做法",

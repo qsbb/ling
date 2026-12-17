@@ -16,7 +16,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ling.contracts.v1 import Origin, Visibility
 from ling.domains.memory.entities import EntityService
 from ling.domains.memory.evidence import _jaccard, _query_like_tokens, _tokens, wants_history
-from ling.domains.memory.recall_query import needs_recent_topic
+from ling.domains.memory.recall_query import (
+    has_progress_topic,
+    is_progress_update,
+    needs_recent_topic,
+)
 from ling.infra.models import MemoryEntityRow, MemoryEpisode, MemoryRow, User, Window
 
 if TYPE_CHECKING:
@@ -651,8 +655,18 @@ async def _gist_hits(
             valid_until=batch.recent_until if kind == "recent" else batch.valid_until,
         )
 
+    def impression(event: Gist, *, with_title: bool) -> tuple[str, list[str]]:
+        ids = [mid for refs in event.evidence["gist"] for mid in refs]
+        if with_title and event.title not in event.gist:
+            ids.extend(event.evidence.get("title", ()))
+            return f"（{event.title}）{event.gist}", ids
+        return event.gist, ids
+
     followup = needs_recent_topic(query.rsplit("\n", 1)[-1])
-    if not group and (followup or any(topics)):
+    progress = is_progress_update(query)
+    if group and progress:
+        return []
+    if not group and (progress or followup or any(topics)):
         # A subsequent clear, pending revision or expired slice must not reopen an older question.
         newest = select(Batch.id).where(*scope, same, Batch.kind == "live").order_by(
             Batch.last_sequence.desc(), Batch.id.desc(),
@@ -670,8 +684,31 @@ async def _gist_hits(
                 options = await read_choices(session, latest, now=now, retention_days=retention_days)
             if options:
                 current = f"{current} {options}"
-            if options or followup or _word_match(current, topics, explicit=False):
+            if options or followup or (has_progress_topic(current) if progress else _word_match(current, topics, explicit=False)):
                 result.append(hit(latest, latest.id, "recent", current, state["refs"]))
+        if progress:
+            from ling.domains.memory.gist_store import RECENT_TTL
+
+            if latest and latest.recent:
+                return result
+            # A boundary can be worth retaining without being a question.
+            # Only the last utterance may supply an implicit subject. Multiple
+            # events on that utterance are ambiguous, so don't guess.
+            possible = (await session.execute(
+                select(Gist, Batch).join(Batch, Batch.id == Gist.batch_id).where(
+                    Batch.id == newest, Batch.last_at > now - RECENT_TTL,
+                    available_batch(now=now, retention_days=retention_days),
+                    Gist.mentioned_at >= Batch.last_at, Gist.muted.is_(False),
+                    not_folded(audience.subject_id, retention_days),
+                ).limit(2)
+            )).all()
+            if len(possible) == 1:
+                event, batch = possible[0]
+                if has_progress_topic(f"{event.title} {event.gist}"):
+                    diagnostics.gist_candidates += 1
+                    text, ids = impression(event, with_title=True)
+                    result.append(hit(batch, event.id, "gist", text, ids))
+            return result
     terms = sorted(set().union(*topics), key=lambda term: (-len(term), term))[:32]
     if not terms:
         return result
@@ -729,8 +766,11 @@ async def _gist_hits(
                 best = (count, omitted)
             if single and (count, omitted) != best and not _word_match(candidate, topics, explicit=False):
                 continue
-            ids = [mid for refs in event.evidence["gist"] for mid in refs]
-            text = event.gist
+            # If a short title supplies the missing noun, keep its attribution too.
+            private = not group and batch.window_id == audience.window_id
+            text, ids = impression(event, with_title=private and bool(
+                (_tokenize(event.title) - _tokenize(event.gist)).intersection(terms)
+            ))
             old = (now - event.mentioned_at).days >= half_life
             if detail and (explicit or not old) and _word_match(detail, topics, explicit=True):
                 text = f"{text} {detail}"

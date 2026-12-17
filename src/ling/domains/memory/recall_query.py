@@ -54,6 +54,27 @@ def needs_recent_topic(text: str) -> bool:
     plain = normalize("NFKC", text).strip().rstrip(".!?。~")
     return _TOPIC_FOLLOWUP.fullmatch(plain) is not None
 
+
+# A progress update with no named subject refers back only to a local
+# conversation. Keep explicit subjects on the ordinary topical path.
+_PROGRESS = re.compile(
+    r"(?:到现在|目前|这边)?(?:还是|一直|仍然|还|仍|依旧)?(?:没(?:有|等到|收到)?)"
+    r"(?:任何|什么|新)?(?:消息|答复|进展|动静|通知|回音|回复|结果|音讯)(?:呢|啊|呀)?"
+)
+_PROGRESS_TOPIC = re.compile(
+    r"(?:等|待|还没|尚未|问|催|收到|出来).{0,12}(?:消息|答复|进展|通知|回音|回复|结果|音讯)|"
+    r"(?:消息|答复|进展|通知|回音|回复|结果|音讯).{0,12}(?:等|待|还没|尚未|问|催|收到|出来)"
+)
+
+
+def is_progress_update(text: str) -> bool:
+    return _PROGRESS.fullmatch(_plain(text)) is not None
+
+
+def has_progress_topic(text: str) -> bool:
+    return _PROGRESS_TOPIC.search(text) is not None
+
+
 def current_fact_slot(text: str) -> str | None:
     """Recognize direct questions about the speaker's current state."""
     text = _plain(text)
