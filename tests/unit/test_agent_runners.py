@@ -287,3 +287,61 @@ async def test_probe_never_passes_the_task_network_or_account(monkeypatch, tmp_p
     for args in launches:
         assert "--network=none" in args
         assert "--env-file" not in args and str(secrets) not in args
+
+
+@pytest.mark.parametrize("kind", ["codex", "dsh", "headless", "pi"])
+@pytest.mark.parametrize("contents", ["only_message", "file", "identical", "only_file"])
+async def test_native_output_keeps_the_read_back_file_separate_from_the_final_message(
+    monkeypatch, kind, contents
+):
+    from pathlib import Path
+
+    data = "车站表：首班 05:18" if contents != "identical" else "report"
+    # The fake CLI is an actual stdio peer. Pass its synthetic file through
+    # the same fixed work directory and collector as a normal successful run.
+    peer = PEER.replace('"report"', '""') if contents == "only_file" else PEER
+    spec = install(monkeypatch, kind, "completed", peer=peer)
+    spawn = runners.spawn
+
+    async def run(args):
+        mount = next(a for a in args if a.startswith("--mount=type=bind,"))
+        folder = Path(mount.split("src=", 1)[1].split(",dst=")[0])
+        if contents != "only_message":
+            (folder / "result.txt").write_text(data, encoding="utf-8")
+        return await spawn(args)
+
+    monkeypatch.setattr(runners, "spawn", run)
+
+    async def emit(*args):
+        pass
+
+    result = await runners.execute(
+        "dsh" if kind == "headless" else kind, spec, emit, AgentRequest("job", "sample", "text")
+    )
+    file = contents != "only_message"
+    assert result["file"] is file
+    assert result["report"] == (data if file else "report")
+    assert result["output_kind"] == ("file" if file else "message")
+    assert result.get("assistant_reply") == ("report" if contents == "file" else None)
+
+
+@pytest.mark.parametrize("text", ['"a" * 16001', '"a\\x00b"', '"\\ud800"'])
+async def test_an_invalid_terminal_message_cannot_hide_behind_a_valid_file(monkeypatch, text):
+    from pathlib import Path
+
+    spec = install(monkeypatch, "codex", "completed", peer=PEER.replace('"report"', text))
+    spawn = runners.spawn
+
+    async def run(args):
+        mount = next(a for a in args if a.startswith("--mount=type=bind,"))
+        folder = Path(mount.split("src=", 1)[1].split(",dst=")[0])
+        (folder / "result.txt").write_text("行程表", encoding="utf-8")
+        return await spawn(args)
+
+    monkeypatch.setattr(runners, "spawn", run)
+
+    async def emit(*args):
+        pass
+
+    with pytest.raises(ProtocolError):
+        await runners.execute("codex", spec, emit, AgentRequest("job", "sample", "text"))

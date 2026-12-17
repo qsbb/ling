@@ -7,7 +7,7 @@ from datetime import timedelta
 from sqlalchemy import select
 
 from ling.domains.work import plan
-from ling.domains.work.reviews import exchange_basis, export_basis, review_basis
+from ling.domains.work.reviews import exchange_basis, export_basis, output_proof, review_basis
 from ling.domains.work.service import (
     UNKNOWN,
     artifact,
@@ -88,6 +88,12 @@ async def context(db, w):
                 info["报告（待自行核对）"] = a.receipt["report"]
             info["digest"] = a.receipt.get("digest")
             info["回报编号"] = a.package.get("response_event")
+            if a.receipt.get("output_kind") == "file":
+                info["交回方式"] = "文本文件"
+                if "assistant_reply" in a.receipt:
+                    info["另附说明（未经核实）"] = a.receipt["assistant_reply"]
+            elif a.receipt.get("output_kind") == "message":
+                info["交回方式"] = "助手终答"
             if a.runner == "internal" and a.state in {"question", "returned"}:
                 info["可继续对话"] = bool(
                     opts.internal
@@ -225,7 +231,11 @@ async def manage(db, w, d, now, *, permit):
         db.add(child)
         proposal = {"target": child.id, "runner": child.runner}
         if child.runner != "internal":
-            child.package = {**package, "offer_until": child.expires_at.timestamp()}
+            child.package = {
+                **package,
+                "offer_until": child.expires_at.timestamp(),
+                "return_format": "text_or_file",
+            }
             proposal["basis"] = export_basis(child)
         event = record(db, w, "delegate", proposal)
         if child.runner != "internal":
@@ -354,6 +364,8 @@ def wake(db, w, a, now):
     data = {"target": a.id, "state": a.state}
     if a.state in {"returned", "question"}:
         data["digest"] = a.receipt["digest"]
+        if a.runner != "internal":
+            data["output_proof"] = output_proof(a)
         if "exchange_event" in a.package:
             data["exchange"] = a.package["exchange_event"]
         event = record(db, w, "child", data)

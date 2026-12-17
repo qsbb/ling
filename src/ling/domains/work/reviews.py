@@ -51,6 +51,14 @@ async def export_current(db, w, a):
     )
 
 
+def output_proof(a):
+    """The complete native reply before the parent can add a review."""
+    from ling.domains.work.service import digest
+
+    receipt = {k: v for k, v in a.receipt.items() if k != "review"}
+    return digest([a.work_id, a.id, a.revision, a.runner, receipt])
+
+
 def review_basis(a):
     """What the parent reviewed. A later lease does not change this observation."""
     from ling.domains.work.service import digest
@@ -129,6 +137,14 @@ async def original_report(db, w, a):
         and ev.data.get("target") == a.id
         and ev.data.get("state") == ("question" if a.state == "question" else "returned")
         and ev.data.get("digest") == a.receipt["digest"]
+        and (
+            ev.data.get("output_proof") == output_proof(a)
+            if "return_format" in a.package
+            or "output_proof" in ev.data
+            or "output_kind" in a.receipt
+            or "assistant_reply" in a.receipt
+            else True
+        )
         and ev.data.get("exchange") == a.package.get("exchange_event")
         and await exchanges_current(db, w, a)
     )

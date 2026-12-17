@@ -248,16 +248,18 @@ async def execute(name, spec, emit, request: AgentRequest | None = None):
                 "interface": "get_state" if kind == "pi" else "initialize",
             }
         material = collect(folder)
+        # The file is read back from the workspace. An assistant's separate
+        # description must neither replace it nor be presented as another file.
+        require(isinstance(reply, str) and len(reply) <= 16000 and "\x00" not in reply)
+        require(all(not 0xD800 <= ord(c) <= 0xDFFF for c in reply))
         report = material or reply
-        require(
-            isinstance(report, str)
-            and report.strip()
-            and len(report) <= 16000
-            and "\x00" not in report
-        )
+        require(report.strip())
+        explanation = reply if material and reply.strip() and reply != material else None
         return {
             "report": report,
             "file": bool(material),
+            "output_kind": "file" if material else "message",
+            **({"assistant_reply": explanation} if explanation else {}),
             "session": s.sid,
             "turn": s.turn,
             "usage": "reported" if s.tokens is not None else "unknown",
