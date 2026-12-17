@@ -382,6 +382,11 @@ def replay_memory_privacy(
         check_tables += " AND to_regclass('memory_import_forget_markers') IS NOT NULL"
     if state.get("decisions"):
         check_tables += " AND to_regclass('memory_gist_decisions') IS NOT NULL"
+        if any("superseded_through" in item or item.get("action") == "resume" for item in state["decisions"]):
+            check_tables += (
+                " AND EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema = 'public'"
+                " AND table_name = 'memory_gist_decisions' AND column_name = 'superseded_through')"
+            )
     compatible = docker(
         "exec", container, "psql", "-U", "ling", "-d", "ling", "-At",
         "-v", "ON_ERROR_STOP=1", "-c", check_tables,

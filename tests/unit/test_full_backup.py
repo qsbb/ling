@@ -183,3 +183,17 @@ def test_recovery_refuses_to_open_an_old_schema_without_gist_decisions(monkeypat
     with pytest.raises(BackupError, match="恢复已停止"):
         restore_full.replay_memory_privacy("stage", tmp_path, "image", {}, state)
     assert len(calls) == 1 and "memory_gist_decisions" in calls[0][-1]
+
+
+def test_old_backup_cannot_replay_visibility_over_a_superseded_gist(monkeypatch, tmp_path):
+    checks = []
+
+    def docker(*args):
+        checks.append(args[-1])
+        return "f" if "superseded_through" in args[-1] else "t"
+
+    monkeypatch.setattr(restore_full, "docker", docker)
+    state = {"decisions": [{"event_id": "example", "action": "mute", "through": 4, "superseded_through": 1}]}
+    with pytest.raises(BackupError, match="恢复已停止"):
+        restore_full.replay_memory_privacy("stage", tmp_path, "image", {}, state)
+    assert len(checks) == 1 and "memory_gist_decisions" in checks[0] and "superseded_through" in checks[0]

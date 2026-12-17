@@ -144,3 +144,33 @@ def test_user_commit_while_downgrading_keeps_the_decision() -> None:
         assert asyncio.run(_fetch(url, "SELECT event_id, action, sources FROM memory_gist_decisions")) == [
             ("e", "remove", ["m"]),
         ]
+
+
+def test_migrated_corrections_keep_item_scope_and_cannot_lose_visibility() -> None:
+    before, after = "0153_work_probes", "0154_gist_visibility"
+    with _temporary_database() as url:
+        _run_alembic("upgrade", url, EPISODES)
+        seed(url)
+        asyncio.run(_execute(url, "UPDATE memory_gist_batches SET message_ids = ARRAY['other','m']"))
+        asyncio.run(_execute(url, """
+            INSERT INTO memory_gists
+                (id, batch_id, title, gist, evidence, mentioned_at, edited, muted, created_at, updated_at)
+            VALUES ('quiet', 'b', '老街', '也提到老街。', '{"gist":[["other"]]}', now(), false, true, now(), now()),
+                   ('plain', 'b', '桥上', '也看了桥。', '{"gist":[["m"]]}', now(), false, false, now(), now())
+        """))
+        _run_alembic("upgrade", url, after)
+        sql = "SELECT event_id, action, through, superseded_through, sources FROM memory_gist_decisions ORDER BY event_id"
+        choices = asyncio.run(_fetch(url, sql))
+        assert choices == [("e", "correct", 1, 1, ["m"]), ("quiet", "mute", 1, 0, ["other"])]
+        _run_alembic("downgrade", url, before)
+        _run_alembic("upgrade", url, after)
+        assert asyncio.run(_fetch(url, sql)) == choices
+        asyncio.run(_execute(url, "UPDATE memory_gist_decisions SET action = 'mute', through = 2 WHERE event_id = 'e'"))
+        with pytest.raises(RuntimeError, match="纠正和提及许可"):
+            _run_alembic("downgrade", url, before)
+        assert _current_version(url) == after
+        assert asyncio.run(_fetch(url, sql))[0] == ("e", "mute", 2, 1, ["m"])
+        asyncio.run(_execute(url, "UPDATE memory_gist_decisions SET action = 'resume' WHERE event_id = 'e'"))
+        with pytest.raises(RuntimeError, match="纠正和提及许可"):
+            _run_alembic("downgrade", url, before)
+        assert asyncio.run(_fetch(url, sql))[0] == ("e", "resume", 2, 1, ["m"])

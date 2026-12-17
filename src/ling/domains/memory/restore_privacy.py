@@ -75,8 +75,9 @@ async def replay_forgetting(session: AsyncSession, state: ForgetState) -> None:
     for imported in state.imports:
         await apply_import_forget(session, **imported.model_dump())
 
+    versions: dict[str, int] = {}
     for decision in sorted(state.decisions, key=lambda d: d.through):
-        await restore_decision(session, decision)
+        await restore_decision(session, decision, versions=versions)
 
 
 async def _run(state: ForgetState) -> None:

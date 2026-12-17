@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
-from sqlalchemy import any_, select
+from sqlalchemy import any_, or_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -20,7 +20,10 @@ class Decision(BaseModel):
     subject_id: str = Field(min_length=1, max_length=64)
     window_id: str = Field(min_length=1, max_length=64)
     through: int = Field(ge=1)
-    action: Literal["remove", "mute", "correct", "split", "retire", "ungroup"]
+    # Visibility can change several times after the content was corrected.
+    # No snapshot up to this version may supply the old wording again.
+    superseded_through: int = Field(default=0, ge=0)
+    action: Literal["remove", "mute", "resume", "correct", "split", "retire", "ungroup"]
     sources: list[str] = Field(max_length=256)
     changed_at: AwareDatetime
 
@@ -28,13 +31,15 @@ class Decision(BaseModel):
 def blocked_for_rebuild(subject: str):
     return select(MemoryGistDecision.event_id).where(
         MemoryGistDecision.subject_id == subject, MemoryGistDecision.window_id == Message.window_id,
-        MemoryGistDecision.action != "ungroup", Message.id == any_(MemoryGistDecision.sources),
+        MemoryGistDecision.action != "ungroup",
+        or_(MemoryGistDecision.action != "resume", MemoryGistDecision.superseded_through > 0),
+        Message.id == any_(MemoryGistDecision.sources),
     ).correlate(Message).exists()
 
 
 def available_for_grouping():
     """Do not offer rejected combinations again, including re-indexed originals."""
-    from sqlalchemy import Text, and_, cast, func, or_
+    from sqlalchemy import Text, and_, cast, func
     from sqlalchemy.dialects.postgresql import ARRAY, JSONPATH
 
     # The same words on a new occasion do not count as the same source. In the
@@ -83,9 +88,9 @@ async def _remember_members(db: AsyncSession, event: MemoryGist, batch: MemoryGi
 async def remember_decision(
     db: AsyncSession, event: MemoryGist, batch: MemoryGistBatch, action: str, refs: list[str],
 ) -> None:
-    if action not in {"mute", "remove", "correct", "split"}:
+    if action not in {"mute", "resume", "remove", "correct", "split"}:
         return
-    if batch.kind == "period":
+    if batch.kind == "period" and action != "resume":
         await _remember_members(db, event, batch)
     await _store(db, Decision.model_validate({
         "event_id": event.id, "batch_id": batch.id, "subject_id": batch.subject_id, "window_id": batch.window_id,
@@ -94,14 +99,29 @@ async def remember_decision(
     }))
 
 
-async def _store(db: AsyncSession, marker: Decision) -> None:
+async def _store(db: AsyncSession, marker: Decision) -> int:
+    if marker.superseded_through > marker.through:
+        raise ValueError("invalid_gist_revision")
+    # Writers serialize on the parent batch. The marker can outlive that batch,
+    # so a later mute must preserve the older correction and its original refs.
+    prior = await db.get(MemoryGistDecision, marker.event_id, populate_existing=True, with_for_update=True)
+    obsolete = marker.through if marker.action in {"remove", "correct", "split", "retire"} else marker.superseded_through
     row = marker.model_dump()
+    if prior:
+        if (prior.subject_id, prior.window_id, prior.batch_id) != (
+            marker.subject_id, marker.window_id, marker.batch_id,
+        ):
+            raise ValueError("gist_decision_scope_changed")
+        obsolete = max(obsolete, prior.superseded_through)
+        row["sources"] = list(dict.fromkeys([*prior.sources, *marker.sources]))
+    row["superseded_through"] = obsolete
     await db.execute(insert(MemoryGistDecision).values(**row).on_conflict_do_update(
         index_elements=[MemoryGistDecision.event_id], set_=row, where=MemoryGistDecision.through < marker.through,
     ))
+    return obsolete
 
 
-async def restore_decision(db: AsyncSession, marker: Decision) -> None:
+async def restore_decision(db: AsyncSession, marker: Decision, *, versions: dict[str, int]) -> None:
     """Never reconstruct post-backup text. Invalidate older versions, leaving siblings alone."""
     from ling.domains.memory.gist_store import invalidate_periods, withdraw_shares
 
@@ -114,17 +134,22 @@ async def restore_decision(db: AsyncSession, marker: Decision) -> None:
     prior = await db.get(MemoryGistDecision, marker.event_id)
     if prior and prior.through > marker.through:
         return
-    await _store(db, marker)
-    if marker.action == "ungroup" or batch is None or batch.version > marker.through:
+    obsolete = await _store(db, marker)
+    if marker.action == "ungroup" or batch is None:
+        return
+    # A sibling decision may already have advanced the batch in this replay.
+    # Decisions refer to the revision present in the original backup.
+    original = versions.setdefault(batch.id, batch.version)
+    if original > marker.through:
         return
     await invalidate_periods(db, batch)
     if event:
         await withdraw_shares(db, MemoryGist.id == marker.event_id, erase=True)
-        if marker.action == "mute":
-            event.muted = True
+        if marker.action in {"mute", "resume"} and original > obsolete:
+            event.muted = marker.action == "mute"
         else:
             await db.delete(event)
     batch.sealed = True
-    batch.version = batch.processed = marker.through + 1
+    batch.version = batch.processed = max(batch.version, marker.through + 1)
     batch.recent = batch.recent_until = None
     await db.flush()

@@ -1348,6 +1348,7 @@ class MemoryGistDecision(Base):
     subject_id: Mapped[str] = mapped_column(String(64), index=True)
     window_id: Mapped[str] = mapped_column(String(64))
     through: Mapped[int] = mapped_column(Integer)
+    superseded_through: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     action: Mapped[str] = mapped_column(String(16))
     sources: Mapped[list[str]] = mapped_column(ARRAY(String(64)))
     changed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
