@@ -111,8 +111,17 @@ ALLOWED: dict[tuple[str, str], str] = {
     ("memory/purge.py", "ling.domains.work.service"): (
         "清除主体记忆时委托事项服务停止尝试并清除正文，避免恢复时重新带入。"
     ),
+    ("work/jobs.py", "ling.domains.desktop.service"): (
+        "撤回或遗忘时由桌面服务加锁并核对本事项的写入任务，手工作业不受影响。"
+    ),
     ("work/jobs.py", "ling.domains.media.service"): (
-        "关联已有视频作业时复用媒体服务的证据可读条件，事项只读取获准的结果。"
+        "媒体服务核对原视频的可读范围和结果版本，并只取消本事项请求的读取。"
+    ),
+    ("work/observations.py", "ling.domains.activity.service"): (
+        "一次真实读写回执经活动服务记录独立活动与前景，不由事项写活动表。"
+    ),
+    ("work/observations.py", "ling.domains.memory.service"): (
+        "活动完成后仅传角色和活动标识，经历由记忆服务按证据及来源重新核实和去重。"
     ),
     ("work/service.py", "ling.domains.awareness.service"): (
         "每次读取和推进事项前由感知服务提供当前隔离策略，封闭会话不得继续使用。"

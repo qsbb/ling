@@ -172,3 +172,29 @@ async def test_companion_verification_precedes_control_even_if_worker_was_offlin
     records = [x for x in await get(e, wid, "/events") if x["kind"] == "tool_result"]
     assert len(records) == 1 and records[0]["activity"]
     assert not await desktop._claim(companion)
+
+
+@pytest.mark.parametrize("action", ["forget", "cancel", "domain"])
+async def test_desktop_owns_forgetting_only_the_named_work_text(logged_in, linked, action):
+    from ling.domains.desktop.service import work_task
+    from ling.infra.db import session_scope
+
+    e = logged_in
+    owner, companion = linked
+    wid, aid = await queue(e)
+    runner = desktop.DesktopCompanion(companion, desktop.TestEditor())
+    await runner.tick()
+    await runner.tick()
+    future = utcnow() + timedelta(seconds=5)
+    assert await calls.dispatch(e.settings, clock=lambda: future)
+    manual = await desktop._queue(owner)
+    if action == "domain":
+        async with session_scope() as db:
+            assert not await work_task(db, e.settings.actor_id, manual["id"], utcnow(), forget=True)
+            assert await work_task(db, e.settings.actor_id, aid, utcnow(), forget=True)
+    else:
+        await command(e, wid, action)
+    by_id = {t.id: t for t in await tasks()}
+    assert by_id[aid].text == (NOTE if action == "cancel" else "")
+    assert by_id[manual["id"]].text == desktop.NOTE
+    assert (await desktop._claim(companion))["id"] == manual["id"]

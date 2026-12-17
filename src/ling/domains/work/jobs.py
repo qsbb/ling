@@ -2,8 +2,13 @@
 
 from sqlalchemy import select
 
-from ling.domains.media import jobs as media
-from ling.domains.media.service import readable_media_evidence
+from ling.domains.desktop.service import work_task
+from ling.domains.media.service import (
+    cancel_work_video,
+    is_work_video,
+    readable_media_evidence,
+    video_result_matches,
+)
 from ling.domains.work.service import digest, private
 from ling.infra.models import (
     DesktopDeviceRow,
@@ -96,18 +101,7 @@ async def read(db, actor, subject, window, ref):
         return
     observation = {"kind": kind, "state": job.state}
     if job.state == "succeeded":
-        if (
-            job.result_ref != row.id
-            or not row.description
-            or job.cancel_requested_at
-            or not job.completed_at
-        ):
-            return
-        if job.result_digest:
-            if media.video_digest(row) != job.result_digest:
-                return
-        elif key.startswith(media.WORK_VIDEO_PREFIX) or row.updated_at > job.completed_at:
-            # Older manual reads have no content hash. A later edit invalidates even those.
+        if not video_result_matches(job, row):
             return
         observation.update(description=row.description, origin=row.description_origin)
     return (digest([key, row.id, job.authorization_ref]), observation)
@@ -137,7 +131,7 @@ async def menu(db, actor, subject, *, video_ready=False):
             q = q.where(MediaReadJob.subject_id == subject)
         for row in await db.scalars(q):
             is_video = isinstance(row, MediaReadJob)
-            if is_video and row.call_id.startswith(media.WORK_VIDEO_PREFIX):
+            if is_video and is_work_video(row.call_id):
                 continue
             ref = "media:" + row.call_id if is_video else "desktop:" + row.id
             window = row.window_id if is_video else None
@@ -207,14 +201,13 @@ def verified(task):
 
 async def retire(db, w, a, *, forget=False):
     """Stop only jobs created by this work. An independently linked job remains independent."""
-    from ling.domains.desktop import service as desktop
     from ling.domains.work.service import interrupt
 
     if a.package.get("domain") == "video" and a.state == "waiting_job":
         from ling.domains.work.observations import received
         from ling.domains.work.service import update_progress
 
-        job = await media.work_video(db, a.id, actor=w.actor_id, now=utcnow(), cancel=True)
+        job = await cancel_work_video(db, a.id, actor=w.actor_id, now=utcnow())
         state = await collect_video(db, w, job, permitted=not forget)
         if state == "succeeded":
             await received(db, w, a, job.completed_at, state, {"verified": True})
@@ -222,7 +215,7 @@ async def retire(db, w, a, *, forget=False):
         else:
             a.state = state or "unknown"
     if a.package.get("domain") == "desktop" and (a.state == "waiting_job" or forget):
-        task = await desktop.work_task(db, w.actor_id, a.id, utcnow(), cancel=True)
+        task = await work_task(db, w.actor_id, a.id, utcnow(), cancel=True, forget=forget)
         if a.state == "waiting_job":
             if not forget and verified(task):
                 from ling.domains.work.observations import received
@@ -232,8 +225,6 @@ async def retire(db, w, a, *, forget=False):
                 update_progress(w, observation={"tool_attempt": a.id})
             else:
                 a.state = "unknown" if not task or task.started_at else "cancelled"
-        if task and forget:
-            task.text = ""
     interrupt(a)
 
 
@@ -243,7 +234,7 @@ async def collect_video(db, w, job, *, permitted):
 
     if not job or job.state == "unknown":
         return "unknown"
-    if job.state in media.ACTIVE_STATES:
+    if job.state in PENDING:
         if not permitted:
             return "unknown" if job.model_started_at else "cancelled"
         return None

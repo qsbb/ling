@@ -32,7 +32,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.consent.service import ConsentService, ConsentView
 from ling.infra.memory_privacy import open_purge_exists
-from ling.infra.models import ConsentRule, MediaEvidenceRow, Message, Turn, Window, utcnow
+from ling.infra.models import (
+    ConsentRule,
+    MediaEvidenceRow,
+    MediaReadJob,
+    Message,
+    Turn,
+    Window,
+    utcnow,
+)
 from ling.infra.security import new_id
 
 # 入站媒体能否被描述，取决于这个授权。默认关闭。
@@ -45,6 +53,43 @@ KINDS = frozenset({"image", "audio", "video", "emoji"})
 ORIGIN_HUMAN = "human"
 ORIGIN_MODEL = "model_inference"
 SEDIMENT_SLOT = "media_watched"
+
+
+def is_work_video(call_id: str) -> bool:
+    from .jobs import WORK_VIDEO_PREFIX
+
+    return call_id.startswith(WORK_VIDEO_PREFIX)
+
+
+def video_result_matches(job: MediaReadJob, row: MediaEvidenceRow) -> bool:
+    """Only this exact, completed read can vouch for a current video description."""
+    from .jobs import video_digest
+
+    if (
+        job.state != "succeeded"
+        or job.mode != "video"
+        or row.kind != "video"
+        or (job.actor_id, job.subject_id, job.window_id) != (row.actor_id, row.subject_id, row.window_id)
+        or job.authorization_ref != f"{row.subject_id}:{row.consent_revision}"
+        or job.result_ref != row.id
+        or job.evidence_id != row.id
+        or not row.description
+        or job.cancel_requested_at
+        or not job.completed_at
+    ):
+        return False
+    if job.result_digest:
+        return video_digest(row) == job.result_digest
+    # Only pre-digest manual results may use completion time as evidence.
+    return not is_work_video(job.call_id) and row.updated_at <= job.completed_at
+
+
+async def cancel_work_video(
+    session: AsyncSession, call_id: str, *, actor: str, now: datetime
+) -> MediaReadJob | None:
+    from .jobs import work_video
+
+    return await work_video(session, call_id, actor=actor, now=now, cancel=True)
 
 
 def readable_media_evidence(*, now: datetime) -> ColumnElement[bool]:

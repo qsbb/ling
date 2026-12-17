@@ -132,15 +132,18 @@ async def queue_work_write(
 
 async def work_task(
     session: AsyncSession, actor: str, task_id: str, now: datetime, *, cancel: bool = False,
+    forget: bool = False,
 ) -> DesktopTaskRow | None:
     device = await lock_device(session, actor)
     task = await session.get(DesktopTaskRow, (actor, task_id), populate_existing=True)
     if not task or task.source != "work":
         return None
     if task.state in ACTIVE:
-        if cancel or not device or device.paused:
+        if cancel or forget or not device or device.paused:
             finish(task, "cancelled" if task.state == "queued" else "interrupted",
                    "authorization_revoked", now)
         else:
             await active_task(session, device, now)
+    if forget:
+        task.text = ""
     return task

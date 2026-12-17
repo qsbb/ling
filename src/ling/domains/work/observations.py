@@ -3,7 +3,7 @@
 from sqlalchemy import select
 
 from ling.domains.activity.service import ActivityService
-from ling.domains.memory.self_timeline import SelfTimelineService
+from ling.domains.memory.service import remember_completed_activity
 from ling.domains.work.service import artifact, digest, progress_view, record, update_progress
 from ling.infra.models import WorkAttempt, WorkEvent
 from ling.ports.tool_ids import CLOCK_NOW_TOOL_ID
@@ -28,7 +28,7 @@ async def experience(db, w, a, now, label, ev):
     )
     await activity.transition(item.activity_id, "completed", completion_evidence=label, now=now)
     ev.activity_id = item.activity_id
-    await SelfTimelineService(db, actor_id=w.actor_id).record_completed_activity(item.activity_id)
+    await remember_completed_activity(db, actor_id=w.actor_id, activity_id=item.activity_id)
 
 
 def observe(w, obs, *, progress=True, basis=None):

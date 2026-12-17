@@ -373,6 +373,16 @@ async def restore_account_memories(
     return len(moved_ids)
 
 
+async def remember_completed_activity(
+    session: AsyncSession, *, actor_id: str, activity_id: str,
+) -> bool:
+    """Keep receipt checks, source visibility and experience deduplication in the timeline."""
+    from .self_timeline import SelfTimelineService
+
+    timeline = SelfTimelineService(session, actor_id=actor_id)
+    return await timeline.record_completed_activity(activity_id) is not None
+
+
 class MemoryService:
     def __init__(
         self,
