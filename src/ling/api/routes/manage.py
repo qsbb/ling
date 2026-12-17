@@ -23,7 +23,7 @@ from ling.api.deps import ConfigDep, CurrentAuth, DbSession, SettingsDep
 from ling.api.error_handlers import PublicValidationError
 from ling.api.errors import LingError
 from ling.api.guards import OwnerWrite, OwnerWriteAction, SameOriginWrite
-from ling.api.routes import activity_continuity, relationship_views, work
+from ling.api.routes import activity_continuity, memory_gists, relationship_views, work
 from ling.api.routes.memory_graph import disable_memory_read_jit
 from ling.audit import audit_event
 from ling.config import Settings
@@ -73,6 +73,7 @@ if TYPE_CHECKING:  # 仅为类型标注：core 在端点内按需导入，避免
     from ling.infra.models import Subject
 
 router = APIRouter(tags=["manage"])
+router.include_router(memory_gists.router)
 router.include_router(activity_continuity.router)
 router.include_router(work.router)
 router.include_router(relationship_views.router)
@@ -213,6 +214,7 @@ async def pin_conversation_message(
 @router.get("/memory")
 async def list_memory(
     request: Request,
+    response: Response,
     auth: CurrentAuth,
     session: DbSession,
     settings: SettingsDep,
@@ -233,6 +235,7 @@ async def list_memory(
         ),
     ] = None,
     view: Literal["library"] | None = None,
+    records: bool = False,
     source: Literal["astrbot_memory_companion"] | None = None,
     memory_id: Annotated[
         str | None,
@@ -279,12 +282,26 @@ async def list_memory(
         )
     await disable_memory_read_jit(session)
     if view == "library":
-        return await read_library(
+        from ling.domains.memory.gist_library import page
+        from ling.settings.service import published_memory_policy
+
+        response.headers["Cache-Control"] = "private, no-store"
+        policy = await published_memory_policy(session)
+        if policy.gist_mode == "active" and not (records or memory_id or source or object_id or kind or conversation_scope):
+            return {
+                "memories": [], "limit": limit, "total": 0, "has_more": False, "include": include,
+                "gists": await page(session, auth.user.subject_id, policy, limit=limit, offset=offset, query=query),
+            }
+        result = await read_library(
             session, auth.user.subject_id, limit=limit, include=include, source=source,
             memory_id=memory_id,
             offset=offset, query=query, object_id=object_id, conversation_scope=conversation_scope, kind=kind,
             actor_id=settings.actor_id, allow_actor_private=auth.user.role == "owner",
         )
+
+        if policy.gist_mode == "active":
+            result["gist_mode"] = "active"
+        return result
 
     effective = include or "active"
     service = MemoryService(session)
