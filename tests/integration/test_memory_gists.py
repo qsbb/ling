@@ -81,7 +81,9 @@ async def test_refresh_idempotence(logged_in: TestEnv, monkeypatch: pytest.Monke
     await worker.handle_memory_gist(payload)
     await worker.handle_memory_gist(payload)
     assert len(router.calls) == 1
-    assert router.calls[0]["messages"][0]["text"] == RAW
+    material = router.calls[0]["messages"]
+    assert material[0] == {"id": "a", "role": "user", "text": RAW, "speaker": "对方"}
+    assert all(m["speaker"] == {"user": "对方", "actor": "角色本人"}[m["role"]] for m in material)
     async with session_scope() as db:
         assert (await db.scalars(select(MemoryGist.gist))).all() == [GIST]
         batch = await db.get_one(MemoryGistBatch, payload["batch_id"])

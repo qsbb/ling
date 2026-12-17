@@ -85,7 +85,10 @@ async def run(
         persona = await reflection.reflection_persona(db, batch.persona_id, group=group)
         observation: dict = {
             "persona": persona,
-            "messages": [{"id": k, "role": m.role, "text": m.text} for k, m in messages.items()],
+            "messages": [
+                {"id": k, "role": m.role, "text": m.text, "speaker": "对方" if m.role == "user" else "角色本人"}
+                for k, m in messages.items()
+            ],
             "previous": [
                 {"id": k, "title": e.title, "gist": e.gist, "detail": e.detail}
                 for k, e in previous.items()
