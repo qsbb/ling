@@ -19,6 +19,9 @@ const labels: Record<string, string> = {
   created: '已登记', plan: '调整步骤', delegate: '委派', ask: '提出问题', wait: '稍后继续', answer: '已补充',
   withdraw: '撤回外送', delivery: '交付状态更新', native: '外部回执', child: '助手进度', invalid: '动作未通过',
   search: '检索资料', decision_unavailable: '暂时无法判断', sources_changed: '资料变动', missed: '错过时段',
+  refresh: '重新核对资料', change_delivery: '更改交付约定', cancel_notice: '取消发送',
+  allow_delivery: '授权发送', reconcile: '核对回执', extend: '增加额度', stop_child: '停止助手',
+  decline: '拒绝委派', dismiss: '结束委派', reply: '回复助手', switch: '切换事项',
   revise: '更改要求', pause: '暂停', resume: '继续', reschedule: '改期', cancel: '停止', approve: '授权',
 };
 const label = (state: string) => labels[state] ?? state;
@@ -83,6 +86,7 @@ function NewWork({ done }: { done: () => void }) {
         <option value="deliver">送达才算完成</option>
       </select></label>
     </div>
+    {repeat && delivery !== 'none' && <small>将授权按此周期发送到原私聊。可单独取消本期通知，或更改整个系列的约定。</small>}
     {delivery !== 'none' && linked?.window_id && <p>授权发送到视频所在的原私聊</p>}
     {delivery !== 'none' && !linked?.window_id && <label>授权发送到<select name="window" required defaultValue="">
       <option value="" disabled>选择本人私聊</option>
@@ -115,41 +119,94 @@ function Branch({ a, act }: { a: Assignment; act: Command }) {
   </div>;
 }
 
+const deliveryNames: Record<string, string> = {
+  none: '只保存作品', notify: '完成后通知', deliver: '送达才算完成',
+};
+
+function Delivery({ item, act }: { item: Item; act: Command }) {
+  const { mode, state } = item.delivery;
+  const [next, choose] = useState(mode);
+  const series = !!item.interval_days;
+  const editable = !item.sources_changed && item.state !== 'cancelled' && item.state !== 'expired';
+  const change = editable && item.can_deliver && !['sending', 'sent', 'unknown', 'delivered'].includes(state);
+  const grant = editable && ['permission', 'blocked', 'failed', 'cancelled', 'unsupported'].includes(state);
+  if (state === 'none' && !change) return null;
+  return <div className="work-branch">
+    <strong>{deliveryNames[mode]}{state !== 'none' && ' · ' + label(state)}</strong>
+    {series && item.series_authorized && <small> · 系列已授权</small>}
+    <div className="work-actions">
+      {grant && <>
+        <button className={button} onClick={() => act('allow_delivery', { text: mode })}>
+          {series ? '仅授权本期' : mode === 'deliver' ? '授权交付原私聊' : '授权通知原私聊'}</button>
+        {series && <button className={button} onClick={() => act('allow_delivery', { text: mode, series: true })}>
+          授权整个系列</button>}
+      </>}
+      {['pending', 'queued', 'permission'].includes(state) && <button className={button} onClick={() => act('cancel_notice')}>
+        {series && mode === 'notify' ? '取消本期通知' : '取消发送'}</button>}
+      {['unknown', 'sent'].includes(state) && <button className={button} onClick={() => act('reconcile')}>核对回执</button>}
+    </div>
+    {change && <details>
+      <summary>更改交付约定</summary>
+      <div className="work-fields">
+        <label>新的交付方式<select value={next} onChange={e => choose(e.target.value)}>
+          {Object.entries(deliveryNames).map(([value, text]) => <option key={value} value={value}>{text}</option>)}
+        </select></label>
+        {next !== mode && <small>{next === 'none'
+          ? '取消原来的发送约定，保留作品。'
+          : '旧的发送授权同时取消。更改后需单独授权才能发送。'}</small>}
+        <button className={button} disabled={next === mode} onClick={() => act('change_delivery', { delivery: next })}>
+          {series ? '确认从本期起更改' : '确认更改'}</button>
+      </div>
+    </details>}
+  </div>;
+}
+
 function Progress({ item, reload }: { item: Item; reload: () => void }) {
   const [detail, setDetail] = useState<Detail>();
   const [events, setEvents] = useState<WorkEvent[]>([]);
-  const [preview, setPreview] = useState('');
+  const [preview, setPreview] = useState<{ version: number; body: string }>();
   const [text, setText] = useState('');
   const [date, setDate] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [confirm, setConfirm] = useState('');
   const [more, setMore] = useState(false);
-  const version = useRef(item.revision);
+  const reading = useRef(0);
   useEffect(() => {
     let live = true;
-    if (version.current !== item.revision) { setPreview(''); version.current = item.revision; }
+    reading.current++;
     Promise.all([work.detail(item.id), work.events(item.id)]).then(([data, rows]) => {
-      if (live) { setDetail(data); setEvents(rows); }
-    }).catch(e => { if (live) { setDetail(undefined); setPreview(''); setError(explainError(e).reason); } });
+      if (!live) return;
+      if (data.version !== item.version || !!data.sources_changed !== !!item.sources_changed) {
+        setDetail(undefined);
+        return;
+      }
+      setDetail(data);
+      setEvents(rows);
+    }).catch(e => { if (live) { setDetail(undefined); setPreview(undefined); setError(explainError(e).reason); } });
     return () => { live = false; };
-  }, [item.id, item.version, item.revision]);
+  }, [item.id, item.version, item.revision, item.sources_changed]);
   const act: Command = async (action, data = {}) => {
     setBusy(true); setError(''); setConfirm('');
-    try { await work.command(detail ?? item, action, data); setText(''); setPreview(''); }
+    try { await work.command(detail ?? item, action, data); setText(''); setPreview(undefined); }
     catch (e) { setError(explainError(e).reason); }
     finally { setBusy(false); reload(); }
   };
   const read = async (ref: number) => {
-    const revision = item.revision;
-    try { const result = await work.artifact(item.id, ref); if (revision === version.current) setPreview(result.body); }
-    catch (e) { setPreview(''); setError(explainError(e).reason); }
+    const ticket = ++reading.current;
+    try {
+      const result = await work.artifact(item.id, ref);
+      if (ticket === reading.current) setPreview({ version: item.version, body: result.body });
+    } catch (e) {
+      if (ticket === reading.current) { setPreview(undefined); setError(explainError(e).reason); }
+    }
   };
   const terminal = ['completed','cancelled'].includes(item.state);
-  const pending = item.delivery.state;
+  const waitingReceipt = ['sending', 'sent', 'unknown'].includes(item.delivery.state);
+  const canEdit = !terminal && !item.sources_changed && !waitingReceipt;
   return <fieldset className="work-detail" disabled={busy}>
     {error && <p role="alert">{error}</p>}
-    {detail && <>
+    {detail && detail.version === item.version && <>
       {detail.requirements && <p>{detail.requirements}</p>}
       <small>第 {item.revision} 版 · 已用 {item.spent} / {item.budget} 次调用
         {item.deadline && ' · 截止 ' + formatSessionTime(item.deadline)}</small>
@@ -157,43 +214,39 @@ function Progress({ item, reload }: { item: Item; reload: () => void }) {
       <div className="work-actions">
         {item.latest && <button className={button} onClick={() => void read(item.latest!)}>查看作品</button>}
         {item.last_cycle && <button className={button} onClick={() => void read(item.last_cycle!)}>上期作品</button>}
-        {!terminal && <button className={button} onClick={() => act(item.state === 'paused' ? 'resume' : 'pause')}>
+        {item.sources_changed && !terminal && !waitingReceipt &&
+          <button className={button} onClick={() => act('refresh')}>重新核对资料</button>}
+        {canEdit && <button className={button} onClick={() => act(item.state === 'paused' ? 'resume' : 'pause')}>
           {item.state === 'paused' ? '继续工作' : '暂停工作'}</button>}
-        {['review','blocked'].includes(item.state) && <button className={button} onClick={() => act('resume')}>重新核对</button>}
-        {item.state === 'budget' && <button className={button} onClick={() => act('extend')}>追加一份额度</button>}
-        {!terminal && <button className={button} onClick={() => setMore(!more)}>改约与控制</button>}
+        {canEdit && ['review','blocked'].includes(item.state) && <button className={button} onClick={() => act('resume')}>重新核对</button>}
+        {canEdit && item.state === 'budget' && <button className={button} onClick={() => act('extend')}>追加一份额度</button>}
+        {canEdit && <button className={button} onClick={() => setMore(!more)}>改约与控制</button>}
       </div>
-      {preview && <div><pre>{preview}</pre><button className={button} onClick={() => setPreview('')}>收起作品</button></div>}
+      {preview?.version === item.version && !item.sources_changed && <div><pre>{preview.body}</pre><button className={button} onClick={() => setPreview(undefined)}>收起作品</button></div>}
       {item.state === 'input' && item.question_id && <label>{item.question || '需要补充资料'}<textarea value={text} onChange={e => setText(e.target.value)} /></label>}
       {item.state === 'input' && item.question_id && <button className={button} disabled={!text.trim()}
         onClick={() => act('answer', { text, target: item.question_id })}>提交回答</button>}
-      {more && !terminal && <div className="work-fields">
+      {more && canEdit && <div className="work-fields">
         <label>调整时间<input type="datetime-local" value={date} onChange={e => setDate(e.target.value)} /></label>
         <button className={button} disabled={!date} onClick={() => act('reschedule',{ due: instant(date) })}>改为此时开始</button>
         <label>修订要求和材料<textarea value={text} onChange={e => setText(e.target.value)} /></label>
         <button className={button} disabled={!text.trim()} onClick={() => act('revise',{ text, due: instant(date) })}>
           更新要求{date && '及截止时间'}</button>
       </div>}
-      {item.source === 'chat' && pending === 'none' && item.state !== 'cancelled' && <button className={button}
-        onClick={() => act('allow_delivery', { text: 'deliver' })}>授权将成品交付原私聊</button>}
-      {pending !== 'none' && <div className="work-actions">原会话 · {label(pending)}
-        {['permission','blocked','failed','cancelled','unsupported'].includes(pending) && item.state !== 'cancelled' &&
-          <button className={button} onClick={() => act('allow_delivery', { text: item.delivery.mode })}>
-            {item.delivery.mode === 'deliver' ? '授权交付原私聊' : '授权通知原私聊'}</button>}
-        {['pending','queued','permission'].includes(pending) && <button className={button} onClick={() => act('cancel_notice')}>取消发送</button>}
-        {['unknown','sent'].includes(pending) && <button className={button} onClick={() => act('reconcile')}>核对回执</button>}
-      </div>}
+      <Delivery key={item.delivery.mode} item={item} act={act} />
       {detail.attempts.filter(a => !['self','delivery'].includes(a.runner)).map(a => <Branch key={a.id} a={a} act={act} />)}
       <details><summary>执行记录</summary>
         {events.map(e => <div key={e.seq} className="work-event">
           <time>{formatSessionTime(e.at)}</time>{label(e.kind)} {e.reason}
-          {e.kind === 'artifact' && e.revision === item.revision && <button className={button}
+          {e.terms && <span>{deliveryNames[e.terms.from]} → {deliveryNames[e.terms.to]}</span>}
+          {e.kind === 'artifact' && e.readable && e.revision === item.revision && <button className={button}
             onClick={() => void read(e.seq)}>打开 #{e.seq}</button>}
         </div>)}
       </details>
       <div className="work-actions">
         {item.external_blocked ? <small>已撤回外送</small> : !terminal && <button className={button} onClick={() => act('withdraw')}>撤回外送</button>}
-        {!terminal && <button className={button} onClick={() => setConfirm('cancel')}>停止工作</button>}
+        {(!terminal || (item.interval_days && item.state === 'completed')) &&
+          <button className={button} onClick={() => setConfirm('cancel')}>{item.interval_days ? '停止整个系列' : '停止工作'}</button>}
         <button className={button} onClick={() => setConfirm('forget')}>遗忘事项</button>
       </div>
       {confirm && <div className="work-branch">
@@ -240,7 +293,7 @@ export function WorkPanel() {
         {(item.note || item.wake_at) && <small>{item.note}
           {item.state === 'ready' && item.wake_at && ' · ' + formatSessionTime(item.wake_at)}</small>}
       </button>
-      {selected === item.id && <Progress item={item} reload={load} />}
+      {selected === item.id && <Progress key={item.revision + (item.sources_changed ? '-changed' : '-current')} item={item} reload={load} />}
     </article>)}
   </div>;
 }

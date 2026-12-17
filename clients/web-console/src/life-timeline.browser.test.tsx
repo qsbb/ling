@@ -1053,3 +1053,101 @@ it('通用能力页区分未绑定和可探测的助手，保存时带原设置�
   await page.getByText('设置已保存').waitFor();
   expect(saved).toBe(true);
 }, TIMEOUT);
+
+it('持续事项在刷新时撤掉过时预览，资料变更后可重新核对', async ctx => {
+  if (skip(ctx)) return;
+  const page = await openRoute('/world', { width: 375, height: 880 }, 'life-presence');
+  page.setDefaultTimeout(5000);
+  let phase = 0;
+  let refreshed = false;
+  await page.route('**/v1/work**', async route => {
+    const req = route.request();
+    const path = new URL(req.url()).pathname;
+    const stale = phase === 2;
+    const result = { id: 'w1', version: phase === 0 ? 5 : 6, revision: 1, state: 'input',
+      source: 'owner', objective: stale ? '引用资料已变动' : '游记', sources_changed: stale,
+      question_id: stale ? null : 'ask', question: stale ? null : '蓝站牌要画吗？',
+      delivery: { mode: 'none', state: 'none' }, latest: stale ? null : phase === 0 ? 4 : 3,
+      budget: 12, spent: 2, plan: [], attempts: [] };
+    if (path === '/v1/work') return route.fulfill(json([result]));
+    if (path.endsWith('/events')) return route.fulfill(json(stale ? [] : [
+      { seq: 4, revision: 1, at: NOW, kind: 'artifact', readable: phase === 0 },
+    ]));
+    if (path.endsWith('/artifacts/4')) return route.fulfill(json({ body: '已取消的网页' }));
+    if (path.endsWith('/artifacts/3')) return route.fulfill(json({ body: '蓝站牌原稿' }));
+    if (path.endsWith('/commands')) {
+      refreshed = req.postDataJSON().action === 'refresh' && req.postDataJSON().expected === 6;
+      phase = 3;
+    }
+    return route.fulfill(json(result));
+  });
+  await page.getByText('持续事项', { exact: true }).click();
+  await page.getByRole('button', { name: /游记/ }).click();
+  const panel = page.locator('.work-panel');
+  const click = (name: string) => panel.getByRole('button', { name, exact: true }).click();
+  await click('查看作品');
+  await panel.getByText('已取消的网页').waitFor();
+  phase = 1;
+  await click('刷新');
+  await panel.getByText('已取消的网页').waitFor({ state: 'detached' });
+  await panel.getByText('执行记录', { exact: true }).click();
+  expect(await panel.getByRole('button', { name: '打开 #4' }).count()).toBe(0);
+  await click('查看作品');
+  await panel.getByText('蓝站牌原稿').waitFor();
+  phase = 2;
+  await click('刷新');
+  await panel.getByText('重新核对资料', { exact: true }).waitFor();
+  expect(await panel.textContent()).not.toContain('蓝站牌');
+  expect(await panel.getByRole('button', { name: '提交回答' }).count()).toBe(0);
+  await click('重新核对资料');
+  await panel.getByText('游记', { exact: true }).waitFor();
+  expect(refreshed).toBe(true);
+}, TIMEOUT);
+
+it('持续事项能区分本期通知、系列约定和实际发送授权', async ctx => {
+  if (skip(ctx)) return;
+  const page = await openRoute('/world', { width: 375, height: 880 }, 'life-presence');
+  page.setDefaultTimeout(5000);
+  const commands: Record<string, unknown>[] = [];
+  const result = { id: 'w1', version: 7, revision: 1, source: 'owner', state: 'completed',
+    objective: '每日随笔', interval_days: 1, can_deliver: true, delivery: { mode: 'notify', state: 'queued' },
+    latest: 5, budget: 16, spent: 4, plan: [], attempts: [] };
+  await page.route('**/v1/work**', async route => {
+    const req = route.request();
+    const path = new URL(req.url()).pathname;
+    if (path === '/v1/work') return route.fulfill(json([result]));
+    if (path.endsWith('/events')) return route.fulfill(json([]));
+    if (path.endsWith('/commands')) {
+      const c = req.postDataJSON();
+      commands.push(c);
+      result.version++;
+      if (c.action === 'cancel_notice') {
+        result.state = 'ready';
+        result.revision++;
+        result.delivery.state = 'pending';
+      }
+      if (c.action === 'change_delivery') result.delivery = { mode: c.delivery, state: 'permission' };
+      if (c.action === 'allow_delivery') result.delivery.state = 'pending';
+    }
+    return route.fulfill(json(result));
+  });
+  await page.getByText('持续事项', { exact: true }).click();
+  await page.getByRole('button', { name: /每日随笔/ }).click();
+  const panel = page.locator('.work-panel');
+  const click = (name: string) => panel.getByRole('button', { name, exact: true }).click();
+  await panel.getByRole('button', { name: '停止整个系列' }).waitFor();
+  await click('取消本期通知');
+  await panel.getByText(/第 2 版/).waitFor();
+  await panel.locator('summary').filter({ hasText: '更改交付约定' }).click();
+  await panel.getByLabel('新的交付方式').selectOption('deliver');
+  await click('确认从本期起更改');
+  await panel.getByText('授权整个系列', { exact: true }).waitFor();
+  expect(commands).toEqual([
+    { action: 'cancel_notice', expected: 7 },
+    { action: 'change_delivery', delivery: 'deliver', expected: 8 },
+  ]);
+  expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  await click('授权整个系列');
+  await panel.getByText('授权整个系列', { exact: true }).waitFor({ state: 'detached' });
+  expect(commands[2]).toEqual({ action: 'allow_delivery', text: 'deliver', series: true, expected: 9 });
+}, TIMEOUT);

@@ -18,6 +18,10 @@ export interface Item {
   budget: number;
   source: string;
   external_blocked: boolean;
+  sources_changed?: boolean;
+  can_deliver?: boolean;
+  interval_days?: number;
+  series_authorized?: boolean;
 }
 export interface Assignment {
   id: string;
@@ -38,6 +42,8 @@ export interface WorkEvent {
   kind: string;
   at: string;
   reason?: string;
+  readable?: boolean;
+  terms?: { from: string; to: string };
 }
 export interface Options {
   enabled: boolean;
