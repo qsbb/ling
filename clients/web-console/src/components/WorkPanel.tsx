@@ -219,9 +219,18 @@ function Steps({ detail, read }: { detail: Detail; read: ReadDraft }) {
 
 function Branch({ a, act, step }: { a: Assignment; act: Command; step?: string }) {
   const p = a.proposal;
+  const runner = a.runner === 'internal' ? '内部助手' : a.runner;
+  if (a.superseded || (a.state === 'approval' && !p)) {
+    const canEnd = ['approval', 'prepared', 'active', 'returned', 'question'].includes(a.state);
+    return <div className="work-branch">
+      <strong>{runner} · {canEnd ? '已失效' : label(a.state)}</strong>
+      {canEnd && <div className="work-actions">
+        <button className={button} onClick={() => act('stop_child', { target: a.id })}>结束失效委派</button>
+      </div>}
+    </div>;
+  }
   return <div className="work-branch">
-    <strong>{a.runner === 'internal' ? '内部助手' : a.runner} · {label(a.state)}</strong>
-    {a.superseded && <small> · 已失效</small>}
+    <strong>{runner} · {label(a.state)}</strong>
     {step && <small> · {step}</small>}
     {a.task && !p && a.task !== step && <p>{a.task}</p>}
     {a.calls != null && <div><small>调用 {a.calls} 次{!!a.follow_ups && ` · 追问 ${a.follow_ups} 次`}
@@ -229,7 +238,12 @@ function Branch({ a, act, step }: { a: Assignment; act: Command; step?: string }
     {a.receipt.usage && <small>{a.receipt.tokens == null ? '用量未知' : '执行器报告 ' + a.receipt.tokens + ' tokens'}</small>}
     {p && <>
       <p>{p.ticket.destination} / {p.ticket.model} · 网络 {p.ticket.network} · 授权期限 {formatSessionTime(a.expires_at)}</p>
-      <pre>{p.task}{p.input ? '\n\n' + p.input : ''}</pre>
+      <small>任务说明</small>
+      <pre>{p.task}</pre>
+      {p.input && <>
+        <small>外送材料{a.input_ref && ` · 稿件 #${a.input_ref}`}</small>
+        <pre>{p.input}</pre>
+      </>}
       <p>仅授权这次任务及上方资料。外部服务可能计费，撤回后仍可能保留已接收的内容。</p>
       <div className="work-actions"><button className={button} onClick={() => act('approve', { target: a.id })}>允许本次外送</button>
         <button className={button} onClick={() => act('decline', { target: a.id })}>拒绝</button></div>

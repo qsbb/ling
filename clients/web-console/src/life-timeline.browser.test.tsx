@@ -1885,3 +1885,59 @@ it('工作进程切换配置、缺运行时和缺凭据时不宣称可以执行'
   expect(await form.textContent()).toContain('凭据文件不可用');
   expect(await form.textContent()).not.toContain('握手成功');
 }, TIMEOUT);
+
+for (const width of [375, 1440]) {
+  it(`委派在 ${width} 只允许批准当前材料，失效后可单独结束`, async ctx => {
+    if (skip(ctx)) return;
+    const page = await openRoute('/world', { width, height: 880 }, 'life-presence');
+    page.setDefaultTimeout(5000);
+    const calls: unknown[] = [];
+    const item = { id: 'w4', revision: 2, source: 'owner', objective: '核实白帆号',
+      state: 'children', delivery: { mode: 'none', state: 'none' }, budget: 15, spent: 2 };
+    await page.route('**/v1/work**', async route => {
+      const request = route.request();
+      const path = new URL(request.url()).pathname;
+      if (path.endsWith('/commands')) calls.push(request.postDataJSON());
+      const current = { ...item, version: 4 + calls.length };
+      if (path === '/v1/work') return route.fulfill(json([current]));
+      if (path.endsWith('/events') || path.endsWith('-sources')) return route.fulfill(json([]));
+      const stage = calls.length;
+      return route.fulfill(json({ ...current, requirements: '', plan: [], attempts: [{
+        id: 'j1', runner: 'codex', state: stage > 0 ? 'cancelled' : 'approval',
+        expires_at: NOW, receipt: {}, superseded: true,
+      }, {
+        id: 'j2', runner: 'pi', state: stage > 1 ? 'cancelled' : 'returned',
+        expires_at: NOW, receipt: {}, superseded: true,
+      }, {
+        id: 'j3', runner: 'dsh', state: stage > 2 ? 'prepared' : 'approval',
+        expires_at: NOW, receipt: {}, input_ref: 8,
+        proposal: stage > 2 ? null : { task: '核对船名', input: '白帆号靠岸',
+          ticket: { destination: '演示', model: 'fixture', network: 'none' } },
+      }] }));
+    });
+    await page.getByText('持续事项', { exact: true }).click();
+    await page.getByRole('button', { name: /核实白帆号/ }).click();
+    const panel = page.locator('.work-panel');
+    const end = panel.getByRole('button', { name: '结束失效委派' });
+    const approve = panel.getByRole('button', { name: '允许本次外送' });
+    await panel.getByText('白帆号靠岸', { exact: true }).waitFor();
+    await panel.getByText('核对船名', { exact: true }).waitFor();
+    await panel.getByText('外送材料 · 稿件 #8', { exact: true }).waitFor();
+    expect(await approve.count()).toBe(1);
+    expect(await end.count()).toBe(2);
+    expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    await panel.locator('.work-branch').filter({ hasText: 'codex' }).getByRole('button', { name: '结束失效委派' }).click();
+    await panel.getByText(/codex · 已停止/).waitFor();
+    await end.click();
+    await panel.getByText(/pi · 已停止/).waitFor();
+    await approve.click();
+    await panel.getByText(/dsh · 待执行/).waitFor();
+    expect(await approve.count()).toBe(0);
+    expect(await end.count()).toBe(0);
+    expect(calls).toEqual([
+      { action: 'stop_child', target: 'j1', expected: 4 },
+      { action: 'stop_child', target: 'j2', expected: 5 },
+      { action: 'approve', target: 'j3', expected: 6 },
+    ]);
+  }, TIMEOUT);
+}
