@@ -5,7 +5,7 @@ import pytest
 from sqlalchemy import select
 
 from ling.infra.db import session_scope
-from ling.infra.models import DeliveryReceiptRow, Message, PromptSnapshot
+from ling.infra.models import DeliveryReceiptRow, Message, PromptSnapshot, utcnow
 from tests.integration.test_group_participation_acceptance import (
     GROUP,
     OTHER_SENDER,
@@ -185,3 +185,65 @@ async def test_inflight_recall_cannot_send_or_leave_a_note(room):
         room.release.set()
         await task
     assert len(room.peer.attempts) == 1
+
+
+@pytest.mark.parametrize("asleep", [False, True])
+async def test_ordinary_group_entry_honors_a_real_nap(room, monkeypatch, asleep):
+    from tests.integration.test_body_coordination import DONE, record, start
+
+    await setup(room)
+    await _publish(
+        room.env,
+        await _draft(
+            room.env,
+            {
+                "dialogue": {
+                    "rest_may_skip": True,
+                    "group_attention_deferred": False,
+                    "direct_inbound_debug": False,
+                    "group_mention_requires_reply": False,
+                    "group_reply_delivery_enabled": True,
+                }
+            },
+        ),
+    )
+    aid = await start(room.env, monkeypatch)
+    if asleep:
+        await record(
+            room.env,
+            aid,
+            "nap",
+            dict(action="body", kind="sleep", movement="小睡", minutes=30),
+            DONE,
+            utcnow(),
+        )
+    calls = len(room.choices)
+    room.answer = _reply("还有一根蓝线。")
+    outcome = await room.offer(80601, "这次配天蓝色。")
+    assert len(room.choices) - calls == int(not asleep)
+    assert len(room.peer.attempts) == (1 if asleep else 2)
+    if asleep:
+        assert outcome["decision"] == "deferred_attention"
+        async with session_scope() as db:
+            msg = await db.scalar(
+                select(Message).where(Message.role == "user").order_by(Message.sequence.desc())
+            )
+            assert msg.attention_state == "unseen"
+
+
+@pytest.mark.parametrize("loss", ["none", "retracted_at", "memory_hidden_at", "legacy"])
+async def test_original_changes_affect_ordinary_and_nearby_history(room, loss):
+    await setup(room)
+    async with session_scope() as db:
+        source = await db.scalar(select(Message).where(Message.role == "user"))
+        response = await db.scalar(select(Message).where(Message.role == "actor"))
+        assert "message:" + source.id in response.context_sources
+        if loss == "legacy":
+            response.context_sources = None
+            response.group_feedback_binding = None
+            source.memory_hidden_at = utcnow()
+        elif loss != "none":
+            setattr(source, loss, utcnow())
+    recent = await post(room, 80902, "蓝色能用吗？", OTHER_SENDER)
+    nearby = await post(room, 80903, "[CQ:reply,id=80902]也想知道怎么挑颜色。", QQ_USER)
+    assert recent.count(SAY) == nearby.count(SAY) == (1 if loss == "none" else 0)

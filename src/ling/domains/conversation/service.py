@@ -1325,6 +1325,15 @@ class ConversationService:
                 from ling.domains.attention.service import speech_binding
 
                 row.group_feedback_binding = await speech_binding(self._session, window)
+                # The ordinary history and rolling summary must retain the
+                # same dependencies as a short confirmed-speech supplement.
+                originals = await self._session.scalars(select(Message.id).where(
+                    Message.window_id == window_id, Message.turn_id == turn_id,
+                    Message.role == "user",
+                ).order_by(Message.id))
+                row.context_sources = sorted({
+                    *context_sources, *(f"message:{mid}" for mid in originals),
+                }) or None
             window.message_count = int(window.message_count or 0) + 1
             window.last_message_at = utcnow()
             window.updated_at = utcnow()
@@ -2456,6 +2465,28 @@ class ConversationService:
             # "读出来了但没发出去"，调用方拿到的 `dropped` 会把它算进摘要。
             visible_to_model(group_sources=group_sources),
         ]
+        window = await self._session.get(Window, window_id)
+        if window and window.visibility == "group_scope":
+            from ling.domains.attention.service import speech_binding
+
+            proof = await speech_binding(self._session, window)
+            original = aliased(Message)
+            # Older replies have no explicit references. A withdrawal or
+            # privacy restriction on their triggering input still applies.
+            unavailable = select(original.id).where(
+                original.window_id == Message.window_id,
+                original.turn_id == Message.turn_id,
+                original.role == "user",
+                or_(original.retracted_at.is_not(None), original.recalled_at.is_not(None),
+                    original.memory_hidden_at.is_not(None)),
+            ).correlate(Message).exists()
+            conditions.append(or_(
+                Message.role == "user",
+                ~unavailable & or_(
+                    Message.group_feedback_binding.is_(None),
+                    Message.group_feedback_binding == proof,
+                ),
+            ))
         if confirmed_replies:
             conditions.append(or_(Message.role == "user", delivered_reply()))
         if after_sequence > 0:

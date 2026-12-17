@@ -1120,6 +1120,15 @@ class InboundBridge:
         poke_light = None
         poke_banter = False
         focused_group = False
+        resting_group = False
+        if (
+            is_group and not self.direct_inbound_debug and not addressed
+            and not observe and command is None and not _looks_urgent(text)
+        ):
+            from ling.domains.presence.service import resting_now
+            from ling.infra.models import utcnow
+
+            resting_group = await resting_now(self._session, self._actor_id, utcnow())
         if onebot and group_id and not observe and command is None and not addressed and not _looks_urgent(text):
             from ling.kernel.group_focus import focused_mode
 
@@ -1142,7 +1151,7 @@ class InboundBridge:
                 self._session, window, subject_id, envelope.received_at or utcnow(),
                 authorized=partial(current_worker_source, self._session, window),
             )
-        if onebot and not observe and command is None and not focused_group:
+        if onebot and not observe and command is None and not focused_group and not resting_group:
             # Bridge only from the actual speaker's latest message. Reversed-wake and
             # attention merges may include text from earlier messages.
             current_text = "".join(part.text or "" for part in envelope.parts if part.modality.value == "text")
@@ -1202,7 +1211,7 @@ class InboundBridge:
         # 先放着"，管的是策略；这里管的是资格（这个人/这个群有没有资格让她
         # 主动说话）。把两件事合并，配置一改就会让陌生人获得发言权。
         plain_group = is_group and not addressed and not _looks_urgent(text)
-        if observe or focused_group or (plain_group and await self._defer_group_attention()):
+        if observe or focused_group or resting_group or (plain_group and await self._defer_group_attention()):
             from ling.domains.attention.focused import (
                 FOCUSED_OBSERVE_ONLY,
                 FOCUSED_PENDING,
@@ -1261,7 +1270,7 @@ class InboundBridge:
                 ),
                 processing_setting=(
                     self._resolved_processing_setting("group_attention_deferred")
-                    if not observe else None
+                    if not observe and not resting_group else None
                 ),
                 processing_message_id=observed_row.message_id,
             )
