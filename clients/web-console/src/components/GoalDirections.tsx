@@ -23,7 +23,7 @@ export function useDirections(syncVersion: number) {
       setError('');
     } catch (e) {
       if (id !== generation.current) return;
-      setGoals(null);
+      setGoals(e instanceof ApiError && [401, 403].includes(e.status) ? [] : null);
       setError(explainError(e).reason);
     }
   }, []);
@@ -50,32 +50,38 @@ function Editor({ initial, current, cancel, saved, refresh }: {
   const [base, setBase] = useState(initial);
   const [conflict, setConflict] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [confirm, setConfirm] = useState(false);
   const [error, setError] = useState('');
   const key = useRef({ body: '', id: '' });
   const stale = base && (conflict || (!saving && base.revision !== current?.revision));
-  const submit = async (event: FormEvent) => {
-    event.preventDefault();
-    if (!title.trim() || stale || saving) return;
+  const send = async (forget: boolean) => {
+    if (stale || saving || (forget ? !base || !confirm : !title.trim())) return;
     setSaving(true);
     setError('');
-    const body = JSON.stringify(base
+    const body = JSON.stringify(forget && base ? { expected: base.revision } : base
       ? { title, state, expected: base.revision, ...(note === (base.note ?? '') ? {} : { note }) }
       : { title, note, horizon });
     if (key.current.body !== body) key.current = { body, id: requestKey() };
     try {
-      await request(base ? '/v1/goals/' + encodeURIComponent(base.goal_id) : '/v1/goals', {
-        method: base ? 'PATCH' : 'POST',
+      const url = base ? '/v1/goals/' + encodeURIComponent(base.goal_id) : '/v1/goals';
+      await request(forget ? url + '/forget' : url, {
+        method: base && !forget ? 'PATCH' : 'POST',
         headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key.current.id },
         body,
       });
       await refresh();
       saved();
     } catch (e) {
-      if (base && e instanceof ApiError && e.status === 409) {
+      if (base && e instanceof ApiError && [403, 404, 409].includes(e.status)) {
+        setConfirm(false);
         setConflict(true);
         await refresh();
       } else setError(explainError(e).reason);
     } finally { setSaving(false); }
+  };
+  const submit = (event: FormEvent) => {
+    event.preventDefault();
+    if (!confirm) void send(false);
   };
   return <form onSubmit={submit}>
     <fieldset className="work-fields" disabled={saving}>
@@ -97,16 +103,24 @@ function Editor({ initial, current, cancel, saved, refresh }: {
             setNote(current.note ?? '');
             setState(current.state);
             setBase(current);
+            setConfirm(false);
             setConflict(false);
             setError('');
           }}>使用最新内容</button>
         </> : <button className={button} type="button" onClick={() => void refresh()}>重新读取</button>}
       </div>}
       {error && <p role="alert">{error}</p>}
-      <div className="work-actions">
+      {confirm && !stale ? <>
+        <p>将清除这个方向和想法。关联事项、已有作品和承诺仍会保留。</p>
+        <div className="work-actions">
+          <button className={button} type="button" onClick={() => void send(true)}>确认遗忘方向</button>
+          <button className={button} type="button" onClick={() => setConfirm(false)}>返回编辑</button>
+        </div>
+      </> : <div className="work-actions">
         <button className={button} disabled={!!stale || !title.trim()}>保存方向</button>
         <button className={button} type="button" onClick={cancel}>取消</button>
-      </div>
+        {base && !stale && <button className={button} type="button" onClick={() => setConfirm(true)}>遗忘方向</button>}
+      </div>}
     </fieldset>
   </form>;
 }
@@ -115,8 +129,11 @@ export function GoalDirections({ syncVersion, onSaved }: { syncVersion: number; 
   const { goals, refresh, error } = useDirections(syncVersion);
   const [editing, setEditing] = useState<GoalRecord | 'new'>();
   const active = editing && editing !== 'new' ? editing : null;
+  const current = goals?.find(g => g.goal_id === active?.goal_id);
+  const unavailable = !!active && !!goals && !current;
+  useEffect(() => { if (unavailable) setEditing(undefined); }, [unavailable]);
   const close = () => setEditing(undefined);
-  const editor = editing && <Editor initial={active} current={goals?.find(g => g.goal_id === active?.goal_id)}
+  const editor = editing && !unavailable && <Editor initial={active} current={current}
     refresh={refresh} cancel={close} saved={() => { close(); onSaved(); }} />;
   return <section aria-label="方向" className="work-panel goal-directions">
     <div className="work-actions">

@@ -2121,3 +2121,45 @@ for (const width of [375, 1440]) {
     await assertNoHorizontalOverflow(page, '方向列表 ' + width, ['page']);
   }, TIMEOUT);
 }
+
+for (const width of [375, 1440]) {
+  it(`在 ${width} 遗忘方向需要确认，另一端清除后收起仍在编辑的内容`, async ctx => {
+    if (skip(ctx)) return;
+    const page = await openRoute('/world', { width, height: 880 }, 'life-presence');
+    page.setDefaultTimeout(5000);
+    const direction = { goal_id: 'only', title: '积雪的树枝', note: '要画一棵老松树',
+      state: 'dropped', revision: 'alpha', horizon: 'long' };
+    const another = { ...direction, goal_id: 'other', title: '昨夜的星光', note: '东南方的天空' };
+    let goals = [direction, another];
+    const writes: object[] = [];
+    await page.route('**/v1/goals**', route => {
+      const req = route.request();
+      if (req.method() === 'GET') return route.fulfill(json({ goals }));
+      writes.push({ method: req.method(), path: new URL(req.url()).pathname, body: req.postDataJSON() });
+      goals = [another];
+      return route.fulfill(json({ forgotten: true }));
+    });
+    await page.getByText('更多生活记录', { exact: true }).click();
+    const area = page.getByRole('region', { name: '方向', exact: true });
+    const click = async (name: string) => area.getByRole('button', { name, exact: true }).click();
+    await click('调整' + direction.title);
+    await click('遗忘方向');
+    await assertNoHorizontalOverflow(page, '确认遗忘方向 ' + width, ['page']);
+    await click('返回编辑');
+    expect(writes).toHaveLength(0);
+    await click('遗忘方向');
+    await click('确认遗忘方向');
+    await area.getByRole('button', { name: '记一个方向' }).waitFor();
+    expect(writes).toEqual([{ method: 'POST', path: '/v1/goals/only/forget', body: { expected: 'alpha' } }]);
+    expect(await area.innerText()).not.toContain(direction.note);
+    expect(await area.innerText()).toContain(another.note);
+    await click('调整' + another.title);
+    expect(await area.getByLabel('现在的想法').inputValue()).toBe(another.note);
+    goals = [];
+    await click('刷新方向');
+    await area.getByRole('button', { name: '记一个方向' }).waitFor();
+    expect(await area.getByLabel('现在的想法').count()).toBe(0);
+    expect(await area.innerText()).not.toContain(another.title);
+    expect(writes).toHaveLength(1);
+  }, TIMEOUT);
+}
