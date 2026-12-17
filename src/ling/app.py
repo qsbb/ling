@@ -27,7 +27,7 @@ from ling import __version__
 from ling.api.error_handlers import register_error_handlers
 from ling.config import Settings, get_settings, warn_deprecated_env
 from ling.domains.identity.service import IdentityService, LoginRateLimiter
-from ling.infra.coordination import SpeakLeaseStore, TurnControlStore
+from ling.infra.coordination import DANGLING_TURN_MINUTES, SpeakLeaseStore, TurnControlStore
 from ling.infra.db import create_all_for_dev, dispose_engine, init_engine, session_scope
 from ling.infra.security import SecretBox
 from ling.kernel.arbiter import SpeakerArbiter
@@ -38,9 +38,6 @@ from ling.logging_setup import setup_logging
 from ling.models.registry import ProviderRegistry
 from ling.models.router import ModelRouter
 from ling.settings.service import ConfigService
-
-# 轮次多久没更新判定为悬空（与 worker 保持一致）
-DANGLING_TURN_MINUTES = 10
 
 # **必须在模块导入时配置**：容器用 `uvicorn ling.app:app` 启动，
 # 不走 ling/__main__.py，不在这里配就没有任何 ling 日志。

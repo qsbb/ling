@@ -6,6 +6,7 @@ from sqlalchemy import select
 
 from ling.domains.persona.service import PersonaIdSnapshot, PersonaService
 from ling.domains.work.service import digest
+from ling.infra.coordination import DANGLING_TURN_MINUTES
 from ling.infra.models import ActivityForeground, Turn, Window
 from ling.kernel.independent_activity import _life_persona
 from ling.kernel.tool_view import EMERGENCY_STOP_FILENAME, EmergencyStopRegistry
@@ -24,8 +25,6 @@ async def persona_view(db, cfg):
 
 
 async def attention(db, actor, now):
-    from ling.worker import DANGLING_TURN_MINUTES
-
     turns = (
         select(Turn.id).join(Window, Window.id == Turn.window_id).where(Window.actor_id == actor)
     )

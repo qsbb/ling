@@ -30,6 +30,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ling.infra.db import session_scope
 from ling.infra.models import SpeakLeaseRow, TurnControlRow, utcnow
 
+# 启动恢复与前景注意力按同一时限判断一个轮次是否仍活跃。
+DANGLING_TURN_MINUTES = 10
 DEFAULT_LEASE_SECONDS = 180
 # 排队上限：超过说明有轮次放弃后没调 leave()。
 # 丢最旧而不是拒绝新的——新的还在等，旧的早走了。

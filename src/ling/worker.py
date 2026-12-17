@@ -44,6 +44,7 @@ from ling.domains.media.errors import MediaRefError
 from ling.domains.media.jobs import MEDIA_READ_TOPIC, STICKER_TAG_TOPIC
 from ling.domains.memory.extract import stream_memory_extract
 from ling.domains.memory.group_jargon import GROUP_JARGON_TOPIC
+from ling.infra.coordination import DANGLING_TURN_MINUTES
 from ling.infra.db import dispose_engine, init_engine, session_scope
 from ling.infra.models import OutboxEvent, Turn, utcnow
 from ling.kernel import exchange_reflection, reflection
@@ -5730,11 +5731,6 @@ async def _rewrite_summary(router: object, effective: object, original: str) -> 
     会让对话预算被摘要任务吃掉，而且摘要质量与对话质量是两回事。
     """
     return await stream_memory_extract(router, effective, SUMMARY_PROMPT, original[:6000])
-
-
-# 轮次多久没更新就认定"悬空"# 轮次多久没更新就认定"悬空"。真实模型一轮可能几十秒，
-# 取 10 分钟留足余量；比这个更久的一定是崩溃遗留。
-DANGLING_TURN_MINUTES = 10
 
 
 async def recover_dangling_turns() -> int:

@@ -105,6 +105,24 @@ class Violation:
 
 
 ALLOWED: dict[tuple[str, str], str] = {
+    ("memory/forget_source.py", "ling.domains.work.service"): (
+        "遗忘原消息时由事项服务按主体、窗口和来源撤销关联记录，与原消息同事务。"
+    ),
+    ("memory/purge.py", "ling.domains.work.service"): (
+        "清除主体记忆时委托事项服务停止尝试并清除正文，避免恢复时重新带入。"
+    ),
+    ("work/jobs.py", "ling.domains.media.service"): (
+        "关联已有视频作业时复用媒体服务的证据可读条件，事项只读取获准的结果。"
+    ),
+    ("work/service.py", "ling.domains.awareness.service"): (
+        "每次读取和推进事项前由感知服务提供当前隔离策略，封闭会话不得继续使用。"
+    ),
+    ("work/service.py", "ling.domains.identity.service"): (
+        "跨平台私聊使用身份服务核实当前窗口仍属于原主体，防止仅凭平台账号判断归属。"
+    ),
+    ("work/service.py", "ling.domains.knowledge.service"): (
+        "复查引用材料时沿用知识服务的共享范围和有效期条件，不自行放宽可读范围。"
+    ),
     ("proactive/bound_draft.py", "ling.domains.persona.service"): (
         "主动联络从公开接口获取当次用途与受众可见的档案，选择联系时排除仅供表达的条目。"
     ),
