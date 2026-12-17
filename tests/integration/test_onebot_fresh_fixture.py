@@ -89,14 +89,20 @@ def _enable(env: TestEnv, model: FixtureModel, *, lost_receipt: bool = False, ep
     return provider
 
 
+async def _past_second(cutoff: int) -> None:
+    # A delayed event loop can resume after both the clock boundary and a timer.
+    # Check the timestamp used by the event, even when the wakeup was late.
+    remaining = cutoff + 1 - utcnow().timestamp()
+    if remaining > 0:
+        await asyncio.sleep(min(remaining, 1.0) + 0.01)
+    assert int(utcnow().timestamp()) > cutoff
+
+
 async def _bind(env: TestEnv, epoch: int) -> int:
     # NapCat only asserts whole-second time; wait until a conservative first
     # timestamp can unambiguously be newer than the persisted binding.
     result = await _commit_bind(env, epoch)
-    initial_second = int(utcnow().timestamp())
-    async with asyncio.timeout(1.1):
-        while int(utcnow().timestamp()) == initial_second:
-            await asyncio.sleep(.01)
+    await _past_second(int(utcnow().timestamp()))
     return result
 
 
@@ -406,9 +412,7 @@ async def test_event_time_equal_to_cutover_is_not_proven_fresh(logged_in: TestEn
             await ws.send(json.dumps(dict(_direct(982, "不能同秒触发"), time=cutover)))
             await _finish(ws, server, 2)
             assert model.input == [] and provider.calls == []
-            async with asyncio.timeout(1.1):
-                while int(utcnow().timestamp()) == cutover:
-                    await asyncio.sleep(.01)
+            await _past_second(cutover)
             await ws.send(json.dumps(_direct(983, "确认此后才触发")))
             await _finish(ws, server, 4)
         assert model.input == ["确认此后才触发"] and len(provider.accepted) == 1
