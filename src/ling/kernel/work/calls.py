@@ -11,6 +11,7 @@ from sqlalchemy import select
 from ling.capabilities.tools import ToolRisk, ToolSpec, build_default_registry
 from ling.domains.work.observations import material, observe, received
 from ling.domains.work.service import (
+    artifact,
     current,
     digest,
     ensure,
@@ -237,6 +238,13 @@ async def history(db, w, settings):
 
 async def observation(db, w, settings):
     last = w.progress.get("observation")
+    if last and last.get("from_cycle"):
+        ref = last.get("ref")
+        if w.progress.get("prior_read") and ref and ref == w.progress.get("cycle", {}).get("ref"):
+            ev = await artifact(db, w, ref, historical=True)
+            if ev:
+                return {"ref": ref, "body": ev.data["body"], "来源": "上期成品"}
+        return {"outcome": "unavailable"}
     if not last or "tool_attempt" not in last:
         return last
     a = await db.get(WorkAttempt, last["tool_attempt"])

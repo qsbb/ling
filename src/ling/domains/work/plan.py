@@ -382,6 +382,8 @@ def repeat(w, now, *, skipped=False):
             "retained": w.progress.get("retained", {}),
             "verification": w.progress.get("verification"),
         }
+        if link := w.progress.get("prior_read"):
+            prior["prior_read"] = link
     w.state = "ready"
     w.revision += 1
     w.epoch += 1
@@ -563,10 +565,13 @@ def evidence_inputs(p, proof, *, drafts=None):
     if drafts is not None:
         stamp["drafts"] = drafts
         data.append(drafts)
+    if link := p.get("prior_read"):
+        stamp["prior_read"] = link
+        data.append(link)
     return {**stamp, "proof": digest(data)}
 
 
-def valid_inputs(stamp, proof, valid, *, original=False):
+def valid_inputs(stamp, proof, valid, *, original=False, prior_read=None):
     if (
         not isinstance(stamp, dict)
         or not isinstance(stamp.get("sources"), list)
@@ -585,6 +590,10 @@ def valid_inputs(stamp, proof, valid, *, original=False):
         if not isinstance(stamp["drafts"], dict):
             return False
         data.append(stamp["drafts"])
+    if "prior_read" in stamp:
+        if not original or not prior_read or stamp["prior_read"] != prior_read:
+            return False
+        data.append(prior_read)
     return stamp.get("proof") == digest(data)
 
 
@@ -643,7 +652,9 @@ async def retained(db, w, valid):
     node_inputs = p.get("node_inputs", {})
     needs_plan = p.get("plan_required", False)
     if not valid_inputs(basis, nodes, valid):
-        if not valid_inputs(basis, nodes, p.get("knowledge", {}), original=True):
+        if not valid_inputs(
+            basis, nodes, p.get("knowledge", {}), original=True, prior_read=p.get("prior_read")
+        ):
             return {"plan_required": True}
         # The new plan itself may have used a withdrawn report. Keep only
         # independently witnessed definitions and require a fresh decision.

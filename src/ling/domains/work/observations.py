@@ -107,10 +107,10 @@ async def _last_activity(db, w):
     if event.kind == "artifact":
         return {"saved": event.seq} if await artifact(db, w, event.seq) else {}
     if event.kind in {"read", "check"}:
-        draft = await artifact(db, w, data["ref"])
+        draft = await artifact(db, w, data["ref"], historical=data.get("from_cycle", False))
         if not draft or draft.data["digest"] != data["digest"]:
             return {}
-        return {k: data[k] for k in ("ref", "match") if k in data}
+        return {k: data[k] for k in ("ref", "match", "from_cycle") if k in data}
     call = await db.get(WorkAttempt, data["target"])
     if (
         not call

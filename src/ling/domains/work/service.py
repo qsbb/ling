@@ -413,7 +413,13 @@ def live_artifact(w, ev, *, cycle=None):
             return ev.seq == p.get("ref")
         return p.get("done", {}).get(step) == proof
     if "basis" in ev.data:
-        return valid_inputs(ev.data["basis"], [None, proof], p.get("knowledge", {}), original=True)
+        return valid_inputs(
+            ev.data["basis"],
+            [None, proof],
+            p.get("knowledge", {}),
+            original=True,
+            prior_read=p.get("prior_read"),
+        )
     # Earlier planned writes have no step label. Only the retained bindings prove
     # which of those versions still belongs to the current plan.
     if "step" not in ev.data and "plan" in p:
@@ -421,7 +427,57 @@ def live_artifact(w, ev, *, cycle=None):
     return True
 
 
+def verification_basis(p):
+    # Keep the original proof for editions that did not use an earlier one.
+    data = [p.get("done", {}), p.get("reviews", {})]
+    if link := p.get("prior_read"):
+        data.append(link)
+    return digest(data)
+
+
 async def results_current(db, w, *, cycle=None):
+    """Follow only witnessed reads. Each event stores one predecessor, never a copy of the chain."""
+    from ling.domains.work.observations import observed_drafts
+
+    while True:
+        if not await _edition_current(db, w, cycle=cycle):
+            return False
+        p = cycle or w.progress
+        if "prior_read" not in p:
+            return True
+        link = p["prior_read"]
+        if not isinstance(link, dict) or type(link.get("seq")) is not int:
+            return False
+        read = await db.get(WorkEvent, (w.id, link["seq"]))
+        revision = cycle["revision"] if cycle else w.revision
+        if (
+            not read
+            or read.kind != "read"
+            or read.revision != revision
+            or not read.data.get("attempt")
+            or digest(read.data) != link.get("digest")
+            or not await observed_drafts(db, w, [read])
+        ):
+            return False
+        previous = read.data.get("previous")
+        if (
+            not isinstance(previous, dict)
+            or type(previous.get("revision")) is not int
+            or not 0 < previous["revision"] < revision
+            or type(previous.get("ref")) is not int
+            or not 0 < previous["ref"] < read.seq
+            or previous["ref"] != read.data.get("ref")
+            or (not cycle and p.get("cycle") != previous)
+            or not await knowledge_current(db, w, refs=previous.get("knowledge", {}))
+        ):
+            return False
+        original = await db.get(WorkEvent, (w.id, previous["ref"]))
+        if not original or original.data.get("digest") != read.data.get("digest"):
+            return False
+        cycle = previous
+
+
+async def _edition_current(db, w, *, cycle=None):
     """Bind every claimed result to the actual saved draft or reviewed answer."""
     from ling.domains.work.observations import observed_drafts
     from ling.domains.work.plan import legacy_inputs, ready, valid_inputs
@@ -435,7 +491,11 @@ async def results_current(db, w, *, cycle=None):
             return False
         stamp = p.get("evidence_inputs", {}).get(name)
         if stamp is not None and not valid_inputs(
-            stamp, [name, proof], p.get("knowledge", {}), original=True
+            stamp,
+            [name, proof],
+            p.get("knowledge", {}),
+            original=True,
+            prior_read=p.get("prior_read"),
         ):
             return False
         ref = proof.get("ref")
@@ -479,17 +539,38 @@ async def results_current(db, w, *, cycle=None):
         return True
     if verified != latest:
         return False
-    if p.get("verification") is None:
-        return True  # Pre-existing confirmation without an event pointer.
-    check = await db.get(WorkEvent, (w.id, p["verification"]))
     head = next(ev for ev in events if ev.seq == verified)
+    revision = cycle.get("revision", head.revision) if cycle else w.revision
+    if cycle and (type(revision) is not int or not 0 < revision < w.revision):
+        return False
+    if p.get("verification") is None:
+        if not cycle:
+            return True  # Existing active work without an event pointer.
+        # The first series checkpoint only held the draft number and source map.
+        check = await db.scalar(
+            select(WorkEvent)
+            .where(
+                WorkEvent.work_id == w.id,
+                WorkEvent.kind == "verified",
+                WorkEvent.revision == revision,
+                WorkEvent.seq > verified,
+            )
+            .order_by(WorkEvent.seq.desc())
+            .limit(1)
+        )
+    else:
+        check = await db.get(WorkEvent, (w.id, p["verification"]))
     return bool(
         check
         and check.kind == "verified"
-        and check.revision == (cycle["revision"] if cycle else w.revision)
+        and check.seq > verified
+        and check.revision == revision
         and check.data.get("ref") == verified
         and check.data.get("digest") == head.data["digest"]
-        and check.data.get("steps") == digest([done, p.get("reviews", {})])
+        and (
+            (p.get("verification") is None and "steps" not in check.data)
+            or check.data.get("steps") == verification_basis(p)
+        )
     )
 
 
