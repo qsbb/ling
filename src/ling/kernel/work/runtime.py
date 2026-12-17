@@ -32,6 +32,7 @@ from ling.kernel.behavior import request_behavior
 from ling.kernel.independent_activity import _life_persona
 from ling.kernel.private_practice import emergency_stopped
 from ling.kernel.solitude import config
+from ling.kernel.work import delivery
 from ling.settings.service import published_life_policy
 
 logger = logging.getLogger(__name__)
@@ -227,6 +228,7 @@ async def apply(db, w, a, d, now):
             ensure(d.ref == p.get("latest") and d.note.strip(), "请核对最新版本与要求")
             w.state = "completed"
             w.wake_at = None
+            delivery.queue(db, w, ev, now)
             record(
                 db,
                 w,
@@ -337,7 +339,7 @@ async def advance(settings, router, *, clock=utcnow):
 async def run(stop, settings, router):
     while not stop.is_set():
         try:
-            if await advance(settings, router):
+            if await delivery.dispatch(settings) or await advance(settings, router):
                 await asyncio.sleep(0)
                 continue
         except Exception as exc:

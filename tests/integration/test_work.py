@@ -188,3 +188,91 @@ async def test_life_initiative_or_rest(logged_in, monkeypatch):
     for _ in range(2):
         assert await advance(env.settings, model, clock=lambda: later)
     assert (await get(env, item["id"]))["state"] == "cancelled"
+
+
+@pytest.mark.parametrize("mode", ["none", "notify", "deliver"])
+async def test_receipt_gate(logged_in, mode):
+    from ling.infra.models import Message
+    from ling.kernel.work.delivery import dispatch
+
+    env = logged_in
+    win = (await env.client.post("/v1/sessions", json={"title": "原会话"})).json()["session_id"]
+    wid = (await post(env, {"objective": "雨中", "delivery": mode, "window_id": win}))["id"]
+    m = Model(dict(action="write", text="原稿"))
+    await advance(env.settings, m)
+    ref = (await get(env, wid))["latest"]
+    await advance(env.settings, Model(dict(action="submit", ref=ref, note="读回完成")))
+    assert (await get(env, wid))["state"] == ("delivering" if mode == "deliver" else "completed")
+    assert await dispatch(env.settings) == (mode != "none")
+    assert not await dispatch(env.settings)
+    after = await get(env, wid)
+    assert after["state"] == "completed" and after["delivery"]["state"] == (
+        "none" if mode == "none" else "delivered"
+    )
+    async with session_scope() as db:
+        texts = list(
+            await db.scalars(
+                select(Message.text).where(Message.window_id == win, Message.role == "actor")
+            )
+        )
+    assert texts == {"none": [], "notify": ["已完成「雨中」"], "deliver": ["原稿"]}[mode]
+
+
+async def test_unknown_effect_is_inspected_not_resent(logged_in):
+    from ling.infra.models import WorkAttempt
+    from ling.kernel.work.delivery import dispatch
+
+    env = logged_in
+    win = (await env.client.post("/v1/sessions", json={"title": "原会话"})).json()["session_id"]
+    wid = (await post(env, {"objective": "雨中", "delivery": "deliver", "window_id": win}))["id"]
+    await advance(env.settings, Model(dict(action="write", text="原稿")))
+    await advance(
+        env.settings, Model(dict(action="submit", ref=(await get(env, wid))["latest"], note="核对"))
+    )
+    async with session_scope() as db:
+        w = await db.get(WorkRow, wid)
+        a = await db.get(WorkAttempt, w.delivery["attempt"])
+        w.delivery = {**w.delivery, "state": "sending"}
+        a.state = "active"
+    assert await dispatch(env.settings)
+    assert not await dispatch(env.settings)
+    state = await get(env, wid)
+    assert state["state"] == "receipt" and state["delivery"]["state"] == "unknown"
+    await command(env, wid, "reconcile")
+    assert await dispatch(env.settings)
+    assert (await get(env, wid))["delivery"]["state"] == "unknown"
+
+
+async def test_platform_receipt(logged_in, endpoint, monkeypatch):
+    from ling.domains.consent.service import ConsentService
+    from ling.kernel.work import delivery
+    from tests.integration import test_tools_turn_wiring as wiring
+
+    env = logged_in
+    await wiring._bind_model(env, enabled=True, kind="local")
+    peer = wiring.FakeOneBot()
+    connector = wiring._install(env, peer)
+    await wiring._bind(env)
+    await wiring._post(env, wiring._event_body())
+    async with session_scope() as db:
+        from ling.infra.models import Window
+
+        win = await db.scalar(select(Window.id).where(Window.channel == "onebot"))
+        await ConsentService(db).grant(subject_id=env.subject_id, scope="proactive_contact")
+
+    async def connect(*args, **kwargs):
+        return connector
+
+    monkeypatch.setattr(delivery, "load_window_connector", connect)
+    wid = (await post(env, {"objective": "雨中", "delivery": "deliver", "window_id": win}))["id"]
+    await advance(env.settings, Model(dict(action="write", text="末班车")))
+    await advance(
+        env.settings, Model(dict(action="submit", ref=(await get(env, wid))["latest"], note="核对"))
+    )
+    baseline = len(peer.sent)
+    assert await delivery.dispatch(env.settings)
+    assert not await delivery.dispatch(env.settings)
+    state = await get(env, wid)
+    assert len(peer.sent) == baseline + 1 and "末班车" in str(peer.sent[-1])
+    assert state["delivery"]["operation"] and state["delivery"]["state"] in {"sent", "delivered"}
+    assert (state["state"] == "completed") == (state["delivery"]["state"] == "delivered")
