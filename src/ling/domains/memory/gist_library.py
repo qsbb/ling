@@ -13,11 +13,11 @@ from ling.domains.memory.gist_history import eligible
 from ling.domains.memory.gist_retries import retry_pending as retry_pending
 from ling.domains.memory.gist_retries import summary
 from ling.domains.memory.gist_store import schedule_history_page
-from ling.domains.memory.purge import has_open_purge
+from ling.domains.memory.purge import current_generation, has_open_purge
 from ling.infra.gist_privacy import available_batch, not_folded
 from ling.infra.models import MemoryGist as Gist
 from ling.infra.models import MemoryGistBatch as Batch
-from ling.infra.models import Message, Subject, utcnow
+from ling.infra.models import Message, SessionPolicyRow, Subject, utcnow
 from ling.ports.config import MemoryPolicy
 
 
@@ -58,16 +58,33 @@ def theme_projection():
     )
 
 
+async def paging_scope(db: AsyncSession, subject: str) -> tuple[int, str, int]:
+    """Recheck the reader's privacy choices even when they return to the same mode."""
+    access = await db.get(SessionPolicyRow, subject)
+    return (
+        await current_generation(db, subject),
+        access.mode if access else "per_window", access.revision if access else 0,
+    )
+
+
 async def page(
     db: AsyncSession, subject: str, policy: MemoryPolicy, *, limit: int, offset: int, query: str = "",
     start: datetime | None = None, end: datetime | None = None, graph_events: bool = False,
+    through: datetime | None = None,
     after: tuple[datetime, str] | None = None, cursor: Callable[[datetime, str], str] | None = None,
 ) -> dict:
     if policy.gist_mode != "active":
-        return {"items": [], "total": 0, "offset": offset, "limit": limit, "has_more": False, "pending": 0, "retryable": 0}
+        return {
+            "items": [], "total": 0, "offset": offset, "limit": limit, "has_more": False,
+            "pending": 0, "retryable": 0, "oldest_pending_seconds": None,
+        }
     stmt = select(Gist, Batch).join(Batch, Batch.id == Gist.batch_id).where(
         *visible(subject, policy), not_folded(subject, policy.max_retention_days),
     )
+    if through:
+        # A backfill can have a much earlier mention date. Keep new or edited
+        # events for the next listing, and always apply current visibility.
+        stmt = stmt.where(Gist.created_at <= through, Gist.updated_at <= through)
     if graph_events:
         stmt = stmt.where(theme_projection().is_not(True))
     if query:
@@ -91,7 +108,7 @@ async def page(
     items = [brief(item, batch, zone) for item, batch in rows[:limit]]
     progress = await summary(db, subject, policy)
     more = len(rows) > limit
-    result = {
+    result: dict[str, object] = {
         "items": items, "total": total, "offset": offset, "limit": limit,
         "has_more": more, **progress,
     }

@@ -327,3 +327,20 @@ it('后台停止时不让失败项诱导用户点击重试', async () => {
   await screen.findByText(/整理已暂停/);
   expect(screen.queryByRole('button', { name: /重试.*整理/ })).toBeNull();
 });
+
+it.each([
+  [59, '2 段待整理'],
+  [60, '2 段待整理 · 最久 1 分钟'],
+  [7199, '2 段待整理 · 最久 1 小时'],
+  [172800, '2 段待整理 · 最久 2 天'],
+] as const)('在星图中显示当前可见批次已等的时间（%s 秒）', async (age, label) => {
+  const progress = {
+    ...events, graph_version: 'gist-v1', pending: 2, retryable: 0, oldest_pending_seconds: age,
+  };
+  vi.spyOn(api, 'memoryGraphEvents').mockResolvedValue(progress);
+  vi.spyOn(api, 'memoryGraphThemes').mockResolvedValue(themes);
+  render(<MemoryGraphWorkspace active />);
+  const status = await screen.findByText(/段待整理/);
+  expect(status.textContent).toBe(label);
+  expect(screen.queryByRole('button', { name: /重试.*整理/ })).toBeNull();
+});

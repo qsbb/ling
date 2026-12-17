@@ -53,17 +53,22 @@ def _interrupted_periods(subject: str, generation: int, days: int):
     return select(jobs.c.id).where(jobs.c.position == 1, jobs.c.state == "dead", ~jobs.c.busy)
 
 
-async def summary(db: AsyncSession, subject: str, policy: MemoryPolicy) -> dict[str, int]:
+async def summary(db: AsyncSession, subject: str, policy: MemoryPolicy) -> dict[str, int | None]:
     generation = await current_generation(db, subject)
     days = policy.max_retention_days
-    pending, interrupted = (await db.execute(select(
-        func.count(), func.count().filter(~_running(subject, generation)),
+    # Measure the wait of the current revision, not the age of the conversation.
+    # Material that is no longer readable must not affect even the oldest wait.
+    pending, interrupted, oldest = (await db.execute(select(
+        func.count(), func.count().filter(~_running(subject, generation)), func.min(Batch.updated_at),
     ).select_from(Batch).where(*_unfinished(subject, days)))).one()
     periods = await db.scalar(select(func.count()).select_from(
         _interrupted_periods(subject, generation, days).subquery(),
     ))
     scan = await gist_history.interrupted(db, subject, generation)
-    return {"pending": pending, "retryable": interrupted + (periods or 0) + int(scan is not None)}
+    return {
+        "pending": pending, "retryable": interrupted + (periods or 0) + int(scan is not None),
+        "oldest_pending_seconds": max(0, int((utcnow() - oldest).total_seconds())) if oldest else None,
+    }
 
 
 async def retry_pending(db: AsyncSession, subject: str, policy: MemoryPolicy) -> int:

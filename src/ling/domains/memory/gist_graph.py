@@ -99,6 +99,7 @@ async def graph_page(
     events = [node(item) for item in data["items"]]
     result = {
         "graph_version": "gist-v1", "pending": data["pending"], "retryable": data["retryable"],
+        "oldest_pending_seconds": data.get("oldest_pending_seconds"),
         "generated_at": None, "events": events,
         "gist_mode": policy.gist_mode, "gist_processing": policy.can_consolidate,
         "total_events": data["total"], "limit": limit, "offset": offset, "has_more": data["has_more"],

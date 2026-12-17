@@ -7,8 +7,14 @@ const excludedLabels = {
   indirect: '间接转述', forward: '合并转发', length: '长度超限或空白', no_index: '缺少原件索引',
 } as const;
 
-export function GistControls({ pending, retryable, onReload }: {
-  pending: number; retryable?: number; onReload: () => void;
+function pendingAge(seconds?: number | null): string {
+  if (!seconds || !Number.isFinite(seconds) || seconds < 60) return '';
+  const [unit, label] = seconds >= 86400 ? [86400, '天'] : seconds >= 3600 ? [3600, '小时'] : [60, '分钟'];
+  return ` · 最久 ${Math.floor(seconds / unit)} ${label}`;
+}
+
+export function GistControls({ pending, retryable, oldestSeconds, onReload }: {
+  pending: number; retryable?: number; oldestSeconds?: number | null; onReload: () => void;
 }) {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
@@ -50,7 +56,7 @@ export function GistControls({ pending, retryable, onReload }: {
   }
   return (
     <div className="mg-gist-controls">
-      {pending > 0 && <span role="status">{pending} 段待整理</span>}
+      {pending > 0 && <span role="status">{pending} 段待整理{pendingAge(oldestSeconds)}</span>}
       {(retryable ?? pending) > 0 && <button className="ghost-button" disabled={busy} onClick={() => void queue('retry')}>
         {retryable === undefined ? '重试未完成的整理' : `重试 ${retryable} 项中断的整理`}
       </button>}

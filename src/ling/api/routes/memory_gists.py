@@ -21,7 +21,7 @@ from ling.domains.memory import gist_library as library
 from ling.domains.memory.forget_source import forget_source
 from ling.domains.memory.gist_proposal import validate_proposal
 from ling.infra.gist_privacy import available_batch
-from ling.infra.models import MemoryEpisode, MemoryGist, MemoryGistBatch, Message
+from ling.infra.models import MemoryEpisode, MemoryGist, MemoryGistBatch, Message, utcnow
 from ling.infra.security import load_signing_root_key, new_id
 from ling.settings.service import published_memory_policy
 
@@ -71,12 +71,16 @@ async def index(
         raise LingError(ErrorCode.invalid_request, "结束时间需要晚于开始时间", status_code=422)
     # Bind the continuation to the reader and filters. The sort key carries
     # an exact timestamp, while the ordinary library discloses only the day.
-    filters = json.dumps([subject, q.strip(), start, end], default=str).encode()
-    key = hmac.digest(load_signing_root_key(request.app.state.settings), b"ling:gists:page:v1:" + filters, "sha256")
+    scope = await library.paging_scope(session, subject)
+    filters = json.dumps(
+        [auth.user.id, subject, scope, policy.max_retention_days, zone.key, q.strip(), start, end], default=str,
+    ).encode()
+    through = utcnow()
+    key = hmac.digest(load_signing_root_key(request.app.state.settings), b"ling:gists:page:v2:" + filters, "sha256")
     cipher = Fernet(base64.urlsafe_b64encode(key))
 
     def encode(at: datetime, item_id: str) -> str:
-        return cipher.encrypt(f"{at.isoformat()}|{item_id}".encode()).decode()
+        return cipher.encrypt(f"{through.isoformat()}|{at.isoformat()}|{item_id}".encode()).decode()
 
     after = None
     if cursor is not None:
@@ -86,13 +90,14 @@ async def index(
             token = cursor.encode("ascii")
             if base64.urlsafe_b64encode(base64.urlsafe_b64decode(token)) != token:
                 raise ValueError
-            stamp, last_id = cipher.decrypt(token).decode().split("|", 1)
+            first, stamp, last_id = cipher.decrypt(token).decode().split("|", 2)
+            through = datetime.fromisoformat(first)
             after = (datetime.fromisoformat(stamp), last_id)
         except (ValueError, InvalidToken):
             raise LingError(ErrorCode.invalid_request, "翻页位置已失效，请从头浏览", status_code=422) from None
     return await library.page(
         session, subject, policy, limit=limit, offset=offset, query=q.strip(), start=start, end=end,
-        after=after, cursor=encode,
+        through=through, after=after, cursor=encode,
     )
 
 

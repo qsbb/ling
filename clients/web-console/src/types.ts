@@ -745,6 +745,7 @@ export interface MemoryGraphTheme {
 
 export interface MemoryGraphResponse {
   pending?: number;
+  oldest_pending_seconds?: number | null;
   retryable?: number;
   gist_mode?: GistMode;
   gist_processing?: boolean;
