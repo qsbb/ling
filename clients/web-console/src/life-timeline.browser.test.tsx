@@ -1644,3 +1644,130 @@ for (const width of [375, 1440]) {
     expect(deletions).toEqual(['2031-02-02T00:00:00Z', '2031-04-01T12:00:00+00:00']);
   }, TIMEOUT);
 }
+
+for (const width of [375, 1440]) {
+  it(`持续事项在 ${width} 展示分步依据，区分待核对和已经采用的报告`, async ctx => {
+    if (skip(ctx)) return;
+    const page = await openRoute('/world', { width, height: 900 }, 'life-presence');
+    page.setDefaultTimeout(3000);
+    const requests: string[] = [];
+    const objective = '核对渡口故事';
+    const title = '结尾' + '渡口'.repeat(25);
+    let stale = false;
+    await page.route('**/v1/work**', async route => {
+      const path = new URL(route.request().url()).pathname;
+      const item = { id: 'branches', version: 9, revision: 1, state: 'ready', source: 'owner', objective,
+        budget: 32, spent: 9, latest: stale ? null : 3, sources_changed: stale, delivery: { mode: 'none', state: 'none' } };
+      if (path === '/v1/work') return route.fulfill(json([item]));
+      if (path.endsWith('/events')) return route.fulfill(json([]));
+      if (path.includes('/artifacts/')) {
+        requests.push(path);
+        return route.fulfill(json({ body: '小树靠着渡口。' }));
+      }
+      const plan = [
+        { name: 'text', task: '开场', requires: [], any_of: [], optional: [], required: true },
+        { name: 'audit', task: '核对树名', requires: ['text'], any_of: [], optional: [], required: true },
+        { name: 'notes', task: '查找船期', requires: [], any_of: [], optional: [], required: false },
+        { name: 'finish', task: title, requires: ['text'], any_of: ['audit', 'notes'], optional: [], required: true },
+        { name: 'cover', task: '附录', requires: ['finish'], any_of: [], optional: ['notes'], required: false },
+      ];
+      const step_results = [
+        { name: 'text', state: 'draft', ref: 3 }, { name: 'audit', state: 'accepted', ref: 'job1' },
+        { name: 'notes', state: 'ready' }, { name: 'finish', state: 'ready' }, { name: 'cover', state: 'waiting' },
+      ];
+      const attempts = [
+        { id: 'job1', runner: 'internal', task: '逐字查树名', step: 'audit', calls: 3, follow_ups: 1,
+          state: 'accepted', receipt: { report: '确认是槐树', review: '已比对原文' } },
+        { id: 'job2', runner: 'internal', task: '向资料查船期', step: 'notes', calls: 1, state: 'returned',
+          receipt: { report: '船次未列出' } },
+        { id: 'job3', runner: 'internal', task: '校对车次', calls: 1, state: 'question',
+          receipt: { report: '周末也要查吗' } },
+      ];
+      return route.fulfill(json(stale ? { ...item, plan: [], attempts: [] } : { ...item, plan, step_results, attempts }));
+    });
+    const panel = page.locator('.work-panel');
+    const show = async () => {
+      await page.getByText('持续事项', { exact: true }).click();
+      await panel.getByRole('button', { name: /核对渡口故事/ }).click();
+    };
+    await show();
+    const steps = panel.getByRole('list', { name: '当前步骤' }).getByRole('listitem');
+    await steps.first().waitFor();
+    expect(await steps.count()).toBe(5);
+    const draft = steps.nth(0).getByRole('button', { name: '查看稿件 #3' });
+    await draft.click();
+    await panel.getByText('小树靠着渡口。', { exact: true }).waitFor();
+    const preview = panel.getByRole('region', { name: '稿件 #3' });
+    await preview.waitFor();
+    expect(await preview.evaluate(el => document.activeElement === el)).toBe(true);
+    expect(await preview.evaluate(el => el.getBoundingClientRect().top < window.innerHeight)).toBe(true);
+    await panel.getByRole('button', { name: '收起作品' }).click();
+    expect(await draft.evaluate(el => document.activeElement === el)).toBe(true);
+    expect(requests).toEqual(['/v1/work/branches/artifacts/3']);
+    expect(await steps.nth(1).innerText()).toContain('已采纳报告');
+    expect(await steps.nth(2).innerText()).toContain('待核对');
+    expect(await steps.nth(2).innerText()).not.toContain('已采纳报告');
+    expect(await steps.nth(2).innerText()).toContain('可选');
+    expect(await steps.nth(3).innerText()).toContain('可继续');
+    expect(await steps.nth(3).innerText()).toContain('任选其一 · 核对树名、查找船期');
+    expect(await steps.nth(4).innerText()).toContain('等待前置');
+    expect(await steps.nth(4).innerText()).toContain('参考 · 查找船期');
+    const assistant = panel.locator('.work-branch').filter({ hasText: '逐字查树名' });
+    await assistant.getByText('助手报告', { exact: true }).click();
+    expect(await assistant.innerText()).toContain('调用 3 次 · 追问 1 次');
+    expect(await assistant.innerText()).toContain('已比对原文');
+    await panel.getByText('助手提问', { exact: true }).click();
+    await panel.getByText('周末也要查吗', { exact: true }).waitFor();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+    await panel.getByRole('button', { name: '查看作品' }).click();
+    await preview.waitFor();
+    stale = true;
+    await panel.getByRole('button', { name: '刷新' }).click();
+    await panel.getByRole('button', { name: '重新核对资料' }).waitFor();
+    expect(await steps.count()).toBe(0);
+    expect(await panel.innerText()).not.toContain('逐字查树名');
+    expect(await panel.innerText()).not.toContain('小树靠着渡口');
+  }, TIMEOUT);
+}
+
+for (const late of [false, true]) {
+  it(`持续事项在本期未换版时也撤下失效的上期稿 · ${late ? '迟到' : '已展开'}`, async ctx => {
+    if (skip(ctx)) return;
+    const page = await openRoute('/world', { width: 375, height: 880 }, 'life-presence');
+    page.setDefaultTimeout(5000);
+    let valid = true;
+    let release!: () => void;
+    const reply = new Promise<void>(resolve => { release = resolve; });
+    await page.route('**/v1/work**', async route => {
+      const path = new URL(route.request().url()).pathname;
+      const row = { id: 'story', version: 11, revision: 2, source: 'owner', state: 'ready',
+        objective: '每日随笔', interval_days: 1, delivery: { mode: 'none', state: 'none' },
+        latest: 10, last_cycle: valid ? 3 : null, budget: 16, spent: 4, plan: [], attempts: [] };
+      if (path === '/v1/work') return route.fulfill(json([row]));
+      if (path.endsWith('/artifacts/3')) {
+        if (late) await reply;
+        return route.fulfill(json({ body: '上周的渡口' }));
+      }
+      if (path.endsWith('/artifacts/10')) return route.fulfill(json({ body: '今天的渡口' }));
+      return route.fulfill(json(row));
+    });
+    const panel = page.locator('.work-panel');
+    const button = (name: string) => panel.getByRole('button', { name, exact: true });
+    await page.getByText('持续事项', { exact: true }).click();
+    await panel.getByRole('button', { name: /每日随笔/ }).click();
+    const request = page.waitForRequest('**/artifacts/3');
+    const response = page.waitForResponse('**/artifacts/3');
+    await button('上期作品').click();
+    await request;
+    if (!late) await panel.getByText('上周的渡口').waitFor();
+    valid = false;
+    await button('刷新').click();
+    await button('上期作品').waitFor({ state: 'detached' });
+    release();
+    await (await response).finished();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    expect(await panel.innerText()).not.toContain('上周的渡口');
+    await button('查看作品').click();
+    await panel.getByText('今天的渡口').waitFor();
+  }, TIMEOUT);
+}

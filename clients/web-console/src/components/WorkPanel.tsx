@@ -27,7 +27,7 @@ const labels: Record<string, string> = {
   search: '检索资料', decision_unavailable: '暂时无法判断', sources_changed: '资料变动', missed: '错过时段',
   refresh: '重新核对资料', change_delivery: '更改交付约定', cancel_notice: '取消发送',
   allow_delivery: '授权发送', reconcile: '核对回执', extend: '增加额度', stop_child: '停止助手',
-  decline: '拒绝委派', dismiss: '结束委派', reply: '回复助手', switch: '切换事项',
+  decline: '拒绝委派', dismiss: '结束委派', reply: '回复助手', follow_up: '追问助手', read_report: '重读助手报告', switch: '切换事项',
   priority: '选为下一件事', priority_expired: '条件已变，取消优先顺序',
   revise: '更改要求', pause: '暂停', resume: '继续', reschedule: '改期', cancel: '停止', approve: '授权',
 };
@@ -185,10 +185,47 @@ function ToolCall({ a, act }: { a: Assignment; act: Command }) {
   </div>;
 }
 
-function Branch({ a, act }: { a: Assignment; act: Command }) {
+type ReadDraft = (ref: number, button: HTMLButtonElement) => Promise<void>;
+
+function Steps({ detail, read }: { detail: Detail; read: ReadDraft }) {
+  const titles = new Map(detail.plan.map(step => [step.name, step.task]));
+  const joined = (names: string[]) => names.map(name => titles.get(name) ?? name).join('、');
+  return <ol aria-label="当前步骤" className="work-steps">
+    {detail.plan.map(step => {
+      const proof = detail.step_results?.find(record => record.name === step.name);
+      const ref = proof?.ref;
+      const helpers = detail.attempts.filter(a => a.step === step.name && !a.superseded);
+      const pending = ['returned', 'question', 'approval', 'active', 'prepared']
+        .find(state => helpers.some(a => a.state === state));
+      const status = proof?.state === 'accepted' ? '已采纳报告'
+        : proof?.state === 'draft' ? '已保存'
+        : proof?.state === 'waiting' ? '等待前置'
+        : pending ? label(pending)
+        : proof && !['cancelled', 'completed'].includes(detail.state) ? '可继续' : '';
+      return <li key={step.name}>
+        <div>
+          <span>{step.task}{step.required === false && <small> · 可选</small>}</span>
+          {status && <strong>{status}</strong>}
+          {typeof ref === 'number' && proof?.state === 'draft' &&
+            <button type="button" className={button} onClick={event => void read(ref, event.currentTarget)}>查看稿件 #{ref}</button>}
+        </div>
+        {!!step.requires?.length && <small>前置 · {joined(step.requires)}</small>}
+        {!!step.any_of?.length && <small>任选其一 · {joined(step.any_of)}</small>}
+        {!!step.optional?.length && <small>参考 · {joined(step.optional)}</small>}
+      </li>;
+    })}
+  </ol>;
+}
+
+function Branch({ a, act, step }: { a: Assignment; act: Command; step?: string }) {
   const p = a.proposal;
   return <div className="work-branch">
     <strong>{a.runner === 'internal' ? '内部助手' : a.runner} · {label(a.state)}</strong>
+    {a.superseded && <small> · 已失效</small>}
+    {step && <small> · {step}</small>}
+    {a.task && !p && a.task !== step && <p>{a.task}</p>}
+    {a.calls != null && <div><small>调用 {a.calls} 次{!!a.follow_ups && ` · 追问 ${a.follow_ups} 次`}
+      {a.input_ref && ` · 使用稿件 #${a.input_ref}`}</small></div>}
     {a.receipt.usage && <small>{a.receipt.tokens == null ? '用量未知' : '执行器报告 ' + a.receipt.tokens + ' tokens'}</small>}
     {p && <>
       <p>{p.ticket.destination} / {p.ticket.model} · 网络 {p.ticket.network} · 授权期限 {formatSessionTime(a.expires_at)}</p>
@@ -197,7 +234,7 @@ function Branch({ a, act }: { a: Assignment; act: Command }) {
       <div className="work-actions"><button className={button} onClick={() => act('approve', { target: a.id })}>允许本次外送</button>
         <button className={button} onClick={() => act('decline', { target: a.id })}>拒绝</button></div>
     </>}
-    {a.receipt.report && <details><summary>助手报告</summary><pre>{a.receipt.report}</pre>
+    {a.receipt.report && <details><summary>{a.state === 'question' ? '助手提问' : '助手报告'}</summary><pre>{a.receipt.report}</pre>
       {a.receipt.review && <p>核对意见 · {a.receipt.review}</p>}</details>}
     {['active', 'prepared', 'question'].includes(a.state) &&
       <button className={button} onClick={() => act('stop_child', { target: a.id })}>停止此助手</button>}
@@ -248,7 +285,7 @@ function Delivery({ item, act }: { item: Item; act: Command }) {
 
 const EVENT_PAGE = 50;
 
-function History({ item, read }: { item: Item; read: (ref: number) => Promise<void> }) {
+function History({ item, read }: { item: Item; read: ReadDraft }) {
   const [events, setEvents] = useState<WorkEvent[]>([]);
   const [end, setEnd] = useState(0);
   const [loading, setLoading] = useState(false);
@@ -279,7 +316,7 @@ function History({ item, read }: { item: Item; read: (ref: number) => Promise<vo
       <time>{formatSessionTime(e.at)}</time>{label(e.kind)} {e.reason} {e.explanation}
       {e.terms && <span>{deliveryNames[e.terms.from]} → {deliveryNames[e.terms.to]}</span>}
       {e.kind === 'artifact' && e.readable && <button className={button}
-        onClick={() => void read(e.seq)}>打开 #{e.seq}</button>}
+        onClick={event => void read(e.seq, event.currentTarget)}>打开 #{e.seq}</button>}
     </div>)}
     {loading ? <small>正在读取记录…</small> : failed ?
       <button className={button} onClick={() => { setEnd(item.version); setRetry(r => r + 1); }}>重试读取记录</button>
@@ -290,7 +327,15 @@ function History({ item, read }: { item: Item; read: (ref: number) => Promise<vo
 
 function Progress({ item, reload }: { item: Item; reload: () => void }) {
   const [detail, setDetail] = useState<Detail>();
-  const [preview, setPreview] = useState<{ version: number; body: string }>();
+  const [preview, setPreview] = useState<{ version: number; ref: number; body: string; previous: boolean }>();
+  const previewArea = useRef<HTMLElement>(null);
+  const opener = useRef<HTMLButtonElement | null>(null);
+  useEffect(() => {
+    if (preview) {
+      previewArea.current?.focus({ preventScroll: true });
+      previewArea.current?.scrollIntoView({ block: 'nearest' });
+    }
+  }, [preview]);
   const [text, setText] = useState('');
   const [revisionText, revise] = useState('');
   const [date, setDate] = useState('');
@@ -299,13 +344,20 @@ function Progress({ item, reload }: { item: Item; reload: () => void }) {
   const [confirm, setConfirm] = useState('');
   const [more, setMore] = useState(false);
   const reading = useRef(0);
+  // Last cycle can lose its source without a change to the current revision.
+  useEffect(() => {
+    setPreview(value => value?.previous && value.ref !== item.last_cycle ? undefined : value);
+    return () => { reading.current++; };
+  }, [item.id, item.version, item.sources_changed, item.last_cycle]);
   useEffect(() => {
     let live = true;
-    reading.current++;
     work.detail(item.id).then(data => {
       if (!live) return;
-      if (data.version !== item.version || !!data.sources_changed !== !!item.sources_changed) {
+      if (data.version !== item.version || !!data.sources_changed !== !!item.sources_changed
+        || (data.last_cycle ?? null) !== (item.last_cycle ?? null)) {
+        reading.current++;
         setDetail(undefined);
+        setPreview(undefined);
         return;
       }
       setDetail(data);
@@ -318,11 +370,14 @@ function Progress({ item, reload }: { item: Item; reload: () => void }) {
     catch (e) { setError(explainError(e).reason); }
     finally { setBusy(false); reload(); }
   };
-  const read = async (ref: number) => {
+  const read: ReadDraft = async (ref, origin) => {
     const ticket = ++reading.current;
     try {
       const result = await work.artifact(item.id, ref);
-      if (ticket === reading.current) setPreview({ version: item.version, body: result.body });
+      if (ticket === reading.current) {
+        opener.current = origin;
+        setPreview({ version: item.version, ref, body: result.body, previous: ref === item.last_cycle });
+      }
     } catch (e) {
       if (ticket === reading.current) { setPreview(undefined); setError(explainError(e).reason); }
     }
@@ -352,13 +407,14 @@ function Progress({ item, reload }: { item: Item; reload: () => void }) {
           <p key={i}>{c.passed ? '已通过' : c.present ? '缺少' : '需移除'}「{c.text}」</p>)
           : detail.checks.map((c, i) => <p key={i}>{c.present ? '须含' : '排除'}「{c.text}」</p>)}
       </div>}
-      {detail.discrepancies?.map((x, i) => <p key={i}>待核对 · 第 {x.ref} 稿{ x.expected === 'present' ? '未找到' : '包含' }「{x.text}」</p>)}
+      {detail.discrepancies?.map((x, i) => <p key={i}>待核对 · 稿件 #{x.ref}{ x.expected === 'present' ? '未找到' : '包含' }「{x.text}」</p>)}
       <small>第 {item.revision} 版 · 已用 {item.spent} / {item.budget} 次调用
         {item.deadline && ' · 截止 ' + formatSessionTime(item.deadline)}</small>
-      {detail.plan.length > 0 && <ol>{detail.plan.map(step => <li key={step.name}>{step.task}</li>)}</ol>}
+      {detail.plan_required && <p>步骤依据有变化，等待重新安排。</p>}
+      {detail.plan.length > 0 && <Steps detail={detail} read={read} />}
       <div className="work-actions">
-        {item.latest && <button className={button} onClick={() => void read(item.latest!)}>查看作品</button>}
-        {item.last_cycle && <button className={button} onClick={() => void read(item.last_cycle!)}>上期作品</button>}
+        {item.latest && <button className={button} onClick={event => void read(item.latest!, event.currentTarget)}>查看作品</button>}
+        {item.last_cycle && <button className={button} onClick={event => void read(item.last_cycle!, event.currentTarget)}>上期作品</button>}
         {item.sources_changed && !terminal && !waitingReceipt &&
           <button className={button} onClick={() => act('refresh')}>重新核对资料</button>}
         {canEdit && <button className={button} onClick={() => act(item.state === 'paused' ? 'resume' : 'pause')}>
@@ -367,7 +423,16 @@ function Progress({ item, reload }: { item: Item; reload: () => void }) {
         {canEdit && item.state === 'budget' && <button className={button} onClick={() => act('extend')}>追加一份额度</button>}
         {canEdit && <button className={button} onClick={() => setMore(!more)}>改约与控制</button>}
       </div>
-      {preview?.version === item.version && !item.sources_changed && <div><pre>{preview.body}</pre><button className={button} onClick={() => setPreview(undefined)}>收起作品</button></div>}
+      {preview?.version === item.version && !item.sources_changed && (!preview.previous || preview.ref === item.last_cycle) &&
+        <section aria-label={`稿件 #${preview.ref}`} tabIndex={-1} ref={previewArea}>
+          <strong>稿件 #{preview.ref}</strong>
+          <pre>{preview.body}</pre>
+          <button className={button} onClick={() => {
+            reading.current++;
+            setPreview(undefined);
+            opener.current?.focus();
+          }}>收起作品</button>
+        </section>}
       {item.state === 'input' && item.question_id && <label>{item.question || '需要补充资料'}<textarea value={text} onChange={e => setText(e.target.value)} /></label>}
       {item.state === 'input' && item.question_id && <button className={button} disabled={!text.trim()}
         onClick={() => act('answer', { text, target: item.question_id })}>提交回答</button>}
@@ -387,7 +452,7 @@ function Progress({ item, reload }: { item: Item; reload: () => void }) {
       <Delivery key={item.delivery.mode} item={item} act={act} />
       {detail.attempts.filter(a => !['self','delivery'].includes(a.runner)).map(a => a.runner === 'tool'
         ? <ToolCall key={a.id} a={a} act={act} />
-        : <Branch key={a.id} a={a} act={act} />)}
+        : <Branch key={a.id} a={a} act={act} step={detail.plan.find(node => node.name === a.step)?.task} />)}
       {!item.sources_changed && <History key={item.version} item={item} read={read} />}
       <div className="work-actions">
         {item.external_blocked ? <small>已撤回外送</small> : !terminal && <button className={button} onClick={() => act('withdraw')}>撤回外送</button>}

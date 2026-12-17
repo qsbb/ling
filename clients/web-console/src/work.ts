@@ -27,6 +27,12 @@ export interface Item {
 export interface Assignment {
   id: string;
   runner: string;
+  step?: string;
+  task?: string;
+  calls?: number;
+  follow_ups?: number;
+  input_ref?: number;
+  superseded?: boolean;
   tool?: string;
   tool_proposal?: { name: string; kind: string; destination: string; args: Record<string, unknown>; rewrite?: boolean };
   state: string;
@@ -45,7 +51,9 @@ export interface Detail extends Item {
   check_results?: (TextCheck & { passed: boolean })[];
   discrepancies?: { ref: number; text: string; expected: string }[];
   requirements: string;
-  plan: { name: string; task: string; requires: string[]; any_of: string[] }[];
+  plan: { name: string; task: string; requires: string[]; any_of: string[]; optional?: string[]; required?: boolean }[];
+  step_results?: { name: string; state: 'ready' | 'waiting' | 'draft' | 'accepted'; ref?: number | string }[];
+  plan_required?: boolean;
   attempts: Assignment[];
 }
 export interface WorkEvent {

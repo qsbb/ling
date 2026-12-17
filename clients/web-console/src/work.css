@@ -59,3 +59,10 @@
 .work-branch { border-left: 2px solid var(--line-strong); padding-left: 12px; }
 .work-panel pre { font: inherit; padding: 14px; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--paper); max-height: 55vh; overflow: auto; }
 .work-panel [role=alert] { color: var(--danger, #af3232); }
+.work-steps { margin: 0; padding-inline-start: 22px; }
+.work-steps > li { padding-block: 6px; }
+.work-steps > li + li { border-top: 1px solid var(--line); }
+.work-steps > li > div { display: flex; gap: 6px 12px; align-items: center; flex-wrap: wrap; }
+.work-steps span { min-width: 0; flex: 1 1 125px; }
+.work-steps strong { color: var(--ink-soft); font-size: 12px; }
+.work-steps li > small { display: block; }
