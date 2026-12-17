@@ -12,7 +12,7 @@ from ling.api.guards import OwnerAuth, OwnerWrite
 from ling.capabilities import agent_runners
 from ling.contracts.v1 import ErrorCode
 from ling.domains.agenda.timeline import resolve_plan_timezone
-from ling.domains.work import jobs, plan, service
+from ling.domains.work import grants, jobs, plan, service
 from ling.domains.work.contracts import Command, Options, Request, Strict
 from ling.domains.work.observations import observed_drafts
 from ling.infra.models import Window, WorkEvent, WorkPolicy, WorkRow, WorkRunnerProbe, utcnow
@@ -51,6 +51,12 @@ async def summary(db, w, *, stale=False):
     last_cycle = (p.get("cycle") or {}).get("ref")
     if last_cycle and not await service.artifact(db, w, last_cycle, historical=True):
         last_cycle = None
+    approval = None
+    if not stale and (
+        w.source.get("series_delivery") in {"deliver", "notify"}
+        or w.delivery.get("state") in {"pending", "queued", "sending"}
+    ):
+        approval = await grants.permission(db, w)
     return dict(
         waiting=(
             {k: watch.get(k) for k in ("condition", "query", "until")}
@@ -68,7 +74,8 @@ async def summary(db, w, *, stale=False):
         deadline=w.deadline,
         interval_days=w.source.get("interval"),
         can_deliver=bool(w.window_id),
-        series_authorized=w.source.get("series_delivery") in {"deliver", "notify"},
+        delivery_authorization=approval,
+        series_authorized=bool(approval and approval["series"]),
         latest=p.get("latest"),
         last_cycle=last_cycle,
         question=p.get("question"),

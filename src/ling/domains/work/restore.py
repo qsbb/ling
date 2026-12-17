@@ -7,6 +7,7 @@ import sys
 from sqlalchemy import inspect, select, update
 
 from ling.domains.knowledge.service import KnowledgeService
+from ling.domains.work import grants
 from ling.domains.work.jobs import retire
 from ling.domains.work.service import attempts, erase, record, update_progress
 from ling.infra.models import WorkPolicy, WorkRow, WorkRunnerProbe
@@ -45,7 +46,7 @@ async def quarantine(db, markers):
         ):
             await erase(db, w)
             continue
-        w.source = {**w.source, "series_delivery": None}
+        grants.withdraw(w)
         w.epoch += 1
         w.wake_at = None
         update_progress(w, external_blocked=True)

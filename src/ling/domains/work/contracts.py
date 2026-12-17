@@ -100,6 +100,7 @@ class Command(Strict):
         "forget",
         "withdraw",
         "cancel_notice",
+        "revoke_delivery",
         "approve",
         "decline",
         "stop_child",

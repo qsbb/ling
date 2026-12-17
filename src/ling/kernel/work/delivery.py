@@ -6,10 +6,11 @@ from sqlalchemy import select
 
 from ling.capabilities.channels import load_window_connector
 from ling.capabilities.delivery import PART_SCOPE, DeliveryService
-from ling.contracts.v1 import Origin
+from ling.contracts.v1 import OperationState, Origin
 from ling.domains.consent.service import ConsentService
 from ling.domains.conversation.service import ConversationService
 from ling.domains.proactive.service import ProactivityService
+from ling.domains.work import grants
 from ling.domains.work.jobs import proof
 from ling.domains.work.plan import sufficient
 from ling.domains.work.service import artifact, current, policy, record, route, satisfies
@@ -52,7 +53,10 @@ def settle(db, w, a, state, now, **receipt):
 
 async def allowed(db, w, a, settings, now):
     if (
-        not await current(db, w)
+        a.work_id != w.id
+        or w.delivery.get("attempt") != a.id
+        or not await grants.permission(db, w)
+        or not await current(db, w)
         or a.package.get("permit") is None
         or permit(settings, w) != a.package["permit"]
         or (w.deadline and now >= w.deadline)
@@ -193,6 +197,10 @@ async def dispatch(settings, *, clock=utcnow):
             return True
         body = message_body(w, ev)
         if win.channel == "web":
+            # The work row is locked, the authorizing account is independent.
+            if not await grants.permission(db, w):
+                settle(db, w, a, "blocked", now)
+                return True
             msg = await ConversationService(db, actor_id=w.actor_id).add_message(
                 win.id, role="actor", text=body, origin=Origin.tool_receipt
             )
@@ -218,7 +226,20 @@ async def dispatch(settings, *, clock=utcnow):
             and await allowed(db, w, a, settings, clock())
             and await ConsentService(db).is_active(w.subject_id, "proactive_contact")
         ):
-            outcome = await DeliveryService(db).deliver(
+
+            async def still_authorized():
+                # A channel can take time to prepare the operation. Re-read the
+                # grant after preparation, without holding a lock across send().
+                live = await db.get(WorkRow, wid, populate_existing=True)
+                return bool(
+                    live
+                    and live.delivery.get("state") == "sending"
+                    and live.epoch == a.epoch
+                    and await allowed(db, live, a, settings, clock())
+                    and await ConsentService(db).is_active(live.subject_id, "proactive_contact")
+                )
+
+            outcome = await DeliveryService(db, before_send=still_authorized).deliver(
                 connector=connector,
                 message=OutboundMessage(
                     operation_id=aid, window_ref=win.platform_reference, text=body, is_group=False
@@ -233,7 +254,9 @@ async def dispatch(settings, *, clock=utcnow):
             native = outcome.receipt
             receipt = {"operation": outcome.operation_id}
             state = str(native.state) if native else "unknown"
-            if state not in {"delivered", "sent", "failed", "unsupported"}:
+            if outcome.state == OperationState.cancelled and not outcome.skipped:
+                state = "blocked"
+            elif state not in {"delivered", "sent", "failed", "unsupported"}:
                 state = "unknown"
     async with session_scope() as db:
         w = await db.get(WorkRow, wid, with_for_update=True)

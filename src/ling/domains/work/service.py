@@ -21,6 +21,7 @@ from ling.infra.models import (
 )
 from ling.infra.security import new_id
 
+from . import grants
 from .contracts import Command, Options, Request
 from .reviews import export_basis, reviews_current
 
@@ -269,7 +270,8 @@ async def refresh_sources(db, w, now):
     w.epoch += 1
     w.progress = {k: v for k, v in w.progress.items() if k in {"material", "external_blocked"}}
     update_progress(w, observation={"sources_changed": True}, **keep)
-    if w.delivery["state"] in {"queued", "blocked", "failed", "unsupported"}:
+    grants.withdraw(w)
+    if w.delivery["state"] in {"pending", "queued", "blocked", "failed", "unsupported"}:
         w.delivery = {"mode": w.delivery["mode"], "state": "permission"}
     if w.state not in {"paused", "expired", "negotiation", "budget"}:
         if w.state != "ready" or not w.wake_at or w.wake_at < now:
@@ -390,7 +392,8 @@ async def create(
     db.add(w)
     await db.flush()
     ensure(await current(db, w), "来源不可用")
-    record(
+    issued = w.delivery["state"] == "pending"
+    event = record(
         db,
         w,
         "created",
@@ -400,8 +403,11 @@ async def create(
             "checks": w.source["checks"],
             "require_job": req.require_job,
             "due": (req.due or now).isoformat(),
+            **({"mode": req.delivery, "series": bool(req.interval_days)} if issued else {}),
         },
     )
+    if issued:
+        await grants.issue(db, w, event)
     return w
 
 
@@ -757,7 +763,7 @@ async def change_delivery(db, w, mode, dispatches, now):
             interrupt(a)
     if w.state == "thinking":
         reconsider(w, dispatches, now)
-    w.source = {**w.source, "series_delivery": None}
+    grants.withdraw(w)
     w.delivery = {"mode": mode, "state": "none" if mode == "none" else "permission"}
     if verified and w.state in {"completed", "delivering", "negotiation", "receipt", "permission"}:
         w.state = "permission" if mode == "deliver" else "completed"
@@ -815,6 +821,7 @@ async def control(
         "cancel",
         "forget",
         "cancel_notice",
+        "revoke_delivery",
         "stop_child",
         "stop_tool",
     }
@@ -833,7 +840,7 @@ async def control(
             )
         )
         or w.state not in TERMINAL
-        or act in {"cancel_notice", "withdraw", "stop_child", "reconcile"}
+        or act in {"cancel_notice", "revoke_delivery", "withdraw", "stop_child", "reconcile"}
     )
     if message:
         ensure(
@@ -847,6 +854,7 @@ async def control(
                 "answer",
                 "withdraw",
                 "cancel_notice",
+                "revoke_delivery",
             }
         )
         if act in {"revise", "answer"}:
@@ -916,6 +924,21 @@ async def control(
         w.delivery = {**w.delivery, "inspect": True}
     elif act == "change_delivery":
         terms = await change_delivery(db, w, c.delivery, dispatches, now)
+    elif act == "revoke_delivery":
+        mode, state = w.delivery["mode"], w.delivery["state"]
+        ensure(w.window_id and mode != "none", "尚无交付约定")
+        grants.withdraw(w)
+        if state in {"pending", "queued"}:
+            for a in dispatches:
+                if a.runner == "delivery" and a.id == w.delivery.get("attempt"):
+                    interrupt(a)
+            w.delivery = {"mode": mode, "state": "permission"}
+            if w.state == "delivering":
+                w.state = "permission"
+                w.wake_at = None
+            if w.state == "thinking":
+                reconsider(w, dispatches, now)
+        # Once dispatch begins its original attempt must still be reconciled.
     elif act in {"allow_delivery", "cancel_notice"}:
         ensure(
             w.window_id and w.delivery["state"] not in {"sending", "delivered", "sent", "unknown"}
@@ -952,6 +975,8 @@ async def control(
             if w.delivery["mode"] == "deliver" and w.state != "cancelled":
                 w.state = "negotiation"
                 w.wake_at = None
+            if w.source.get("series_delivery") != w.delivery["mode"]:
+                grants.withdraw(w)
             w.delivery = {**w.delivery, "state": "cancelled"}
     elif act == "withdraw":
         for a in dispatches:
@@ -993,10 +1018,10 @@ async def control(
                 w.source = {**w.source, "checks": [item.model_dump() for item in c.checks]}
             w.progress = {k: v for k, v in w.progress.items() if k == "external_blocked"}
             w.deadline = c.due or w.deadline
-            if message and w.delivery["mode"] != "none":
-                # The model can witness new terms, but cannot grant the revised
-                # work the previous owner's send permission.
-                w.source = {**w.source, "series_delivery": None}
+            # New requirements are not permission to send the new edition,
+            # even if the same person entered both requests.
+            grants.withdraw(w)
+            if w.delivery["mode"] != "none" and w.delivery["state"] != "cancelled":
                 w.delivery = {"mode": w.delivery["mode"], "state": "permission"}
         if act == "answer":
             update_progress(w, answer=c.text, question_id=None, question=None)
@@ -1016,6 +1041,8 @@ async def control(
             w.wake_at = now
         if w.delivery["state"] == "queued":
             w.delivery = {"mode": w.delivery["mode"], "state": "pending"}
+        if w.state == "cancelled":
+            grants.withdraw(w)
         if w.state == "cancelled" and w.delivery["state"] in {"pending", "queued", "permission"}:
             w.delivery = {**w.delivery, "state": "cancelled"}
     event = record(
@@ -1040,6 +1067,8 @@ async def control(
         },
         command=cmd,
     )
+    if act == "allow_delivery":
+        await grants.issue(db, w, event)
     if granted is not None:
         granted.package = {**granted.package, "grant_event": event.seq}
     if act in {"change_delivery", "cancel_notice"} and w.state == "completed":
