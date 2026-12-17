@@ -102,6 +102,13 @@ def evidence_group(hit: object, *, conflicting_ids: set[str] | frozenset[str] | 
     return classify_usage(hit)
 
 
+def evidence_excerpt(kind: str, text: str) -> str:
+    """Compiled recollections have bounded parts. Keep their conditions with them."""
+    if kind in {"recent", "gist"} or len(text) <= 240:
+        return text
+    return text[:239].rstrip() + "…"
+
+
 def render_evidence(hits: list, *, refs: dict[str, str] | None = None) -> str:
     """Give the character context, with only the distinctions that change its use."""
     from ling.domains.memory.conflicts import find_conflicting_hit_ids
@@ -118,7 +125,7 @@ def render_evidence(hits: list, *, refs: dict[str, str] | None = None) -> str:
     if not hits:
         return ""
     labels = {
-        "recent": "刚才还在聊的事",
+        "recent": "刚才还在聊的事（进展要核实，申请或受理不能证明已经完成）",
         "gist": "依稀记得的大意（细节、原话和履行情况需另行核对）",
         "mention": "记得的事",
         "episode": "曾经聊过的话（按署名理解）",
@@ -145,7 +152,7 @@ def render_evidence(hits: list, *, refs: dict[str, str] | None = None) -> str:
             for hit in groups[key]:
                 ref = refs.get(getattr(hit, "memory_id", ""))
                 marker = f"[{ref}] " if ref else ""
-                excerpt = hit.text if len(hit.text) <= 240 else hit.text[:239].rstrip() + "…"
+                excerpt = evidence_excerpt(key, hit.text)
                 text = excerpt.replace("\n", "\n  ")
                 lines.append(f"- {marker}{text}")
             blocks.append(f"{label}：\n" + "\n".join(lines))

@@ -43,6 +43,7 @@ from ling.domains.conversation.service import (
 )
 from ling.domains.deferred.markers import defer_marker_prefix
 from ling.domains.deferred.state import MAX_DELAY_SECONDS
+from ling.domains.memory.evidence import evidence_excerpt
 from ling.domains.memory.experience import (
     OriginalSearch,
     asks_for_earliest,
@@ -245,7 +246,7 @@ def _memory_evidence(
                 hint = "（印象模糊，提及请用试探口吻）"
                 ref = candidate_refs.get(item.memory_id)
                 marker = f"[{ref}] " if ref else ""
-                excerpt = item.text if len(item.text) <= 240 else item.text[:239].rstrip() + "…"
+                excerpt = evidence_excerpt(item.kind, item.text)
                 bullet = f"- {marker}" + excerpt.replace("\n", "\n  ")
                 rendered = rendered.replace(f"\n{bullet}\n", f"\n{bullet}{hint}\n", 1)
             parts.append(rendered.removesuffix("\n"))
@@ -254,7 +255,7 @@ def _memory_evidence(
             for item in tone_only_hits:
                 ref = candidate_refs.get(item.memory_id)
                 marker = f"[{ref}] " if ref else ""
-                excerpt = item.text if len(item.text) <= 240 else item.text[:239].rstrip() + "…"
+                excerpt = evidence_excerpt(item.kind, item.text)
                 bullet = f"- {marker}" + excerpt.replace("\n", "\n  ")
                 tone_lines.append(f"{bullet}（对方不想被提起，只作语气参考，别说出这件事）")
             parts.append("仅作语气参考（不要直接提及）：\n" + "\n".join(tone_lines))
