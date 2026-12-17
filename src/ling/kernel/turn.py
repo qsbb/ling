@@ -4506,7 +4506,7 @@ class TurnCoordinator:
 
             registry = ToolRegistry()
         elif registry is None:
-            from ling.domains.memory.experience import asks_for_originals
+            from ling.domains.memory.experience import asks_for_originals, requests_wording
 
             media_callback = self._watch_video
             if media_callback is None and window_id:
@@ -4528,7 +4528,10 @@ class TurnCoordinator:
                 experience_lookup=(
                     partial(recall_experience, audience=audience, current_turn_id=turn_id)
                     if audience is not None and audience.allows_long_term_memory()
-                    and (asks_for_originals(user_text) or fact_query(user_text))
+                    and (
+                        (requests_wording(user_text) if config.memory.gist_mode == "active" and not audience.is_group
+                         else asks_for_originals(user_text)) or fact_query(user_text)
+                    )
                     and config.memory.max_injected_memories > 0 else None
                 ),
                 memory_sources=memory_sources,

@@ -150,3 +150,46 @@ async def test_retraction_during_generation(logged_in: TestEnv, monkeypatch: pyt
     async with session_scope() as db:
         assert not await db.scalar(select(MemoryGist.id))
         assert (await db.get_one(MemoryGistBatch, payload["batch_id"])).processed == 0
+
+
+async def consolidate(env: TestEnv, monkeypatch: pytest.MonkeyPatch) -> str:
+    window = await start(env)
+    with monkeypatch.context() as patch:
+        patch.setattr(worker, "_MEMORY_ROUTER", Router())
+        await worker.handle_memory_gist(await latest())
+    return window
+
+
+async def test_context_and_scope(logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    from datetime import timedelta
+
+    from sqlalchemy import update
+
+    from ling.infra.models import Message
+    from ling.kernel.context import ContextCompiler
+    from ling.ports.config import MemoryPolicy
+
+    window = await consolidate(logged_in, monkeypatch)
+    other = await _new_session(logged_in)
+
+    async def render(here: str, limit: int = 3, mode: str = "active"):
+        async with session_scope() as db:
+            result = await ContextCompiler(db, memory_policy=MemoryPolicy(
+                gist_mode=mode, max_injected_memories=limit,
+            )).compile(subject_id=logged_in.subject_id, window_id=here, user_text="还记得旧书店外的路灯吗？")
+            return "\n".join(m.content for m in result.annotated), result.context_sources
+
+    # The immediate original is already in the conversation.
+    immediate, _ = await render(window)
+    assert RAW in immediate and GIST not in immediate
+    async with session_scope() as db:
+        await db.execute(update(Message).where(Message.window_id == window).values(
+            created_at=Message.created_at - timedelta(days=7),
+        ))
+    text, sources = await render(window)
+    assert GIST in text and RAW not in text
+    assert any(s.startswith("gist:") for s in sources)
+    assert GIST not in (await render(other))[0]
+    assert GIST not in (await render(window, 0))[0]
+    legacy = (await render(window, mode="shadow"))[0]
+    assert GIST not in legacy and RAW in legacy

@@ -507,6 +507,66 @@ def _episode_clusters(episodes: list[MemoryEpisode]) -> dict[str, str]:
     return {ep.id: root(ep.id) for ep in episodes}
 
 
+async def _gist_hits(
+    session: AsyncSession, *, audience: MemoryAudience, allowed: set[str], topics: list[set[str]],
+    query: str, explicit: bool, now: datetime, retention_days: int,
+) -> list[MemoryHit]:
+    from datetime import timedelta
+
+    from sqlalchemy import func
+
+    from ling.infra.gist_privacy import available_batch
+    from ling.infra.models import MemoryGist as Gist
+    from ling.infra.models import MemoryGistBatch as Batch
+
+    scope = (
+        Batch.subject_id == audience.subject_id, Batch.window_id == audience.window_id,
+        Batch.visibility == audience.window_visibility, Batch.visibility.in_(allowed),
+        Batch.last_at > now - timedelta(days=retention_days),
+    )
+    result: list[MemoryHit] = []
+
+    def hit(batch: Batch, key: str, kind: str, text: str, ids: list[str]) -> MemoryHit:
+        return MemoryHit(
+            memory_id=key, kind=kind, text=text, origin=Origin.model_inference,
+            visibility=Visibility(batch.visibility), confidence=0.75,
+            source_event_ids=[f"gist:{batch.id}:{batch.version}", *dict.fromkeys(f"message:{i}" for i in ids)],
+            score=1.0 / (RRF_K + len(result) + 1), source_window_id=batch.window_id,
+            valid_until=batch.recent_until if kind == "recent" else batch.valid_until,
+        )
+
+    if needs_recent_topic(query.rsplit("\n", 1)[-1]):
+        # A subsequent clear, pending revision or expired slice must not reopen an older question.
+        newest = select(Batch.id).where(*scope).order_by(
+            Batch.last_sequence.desc(), Batch.id.desc(),
+        ).limit(1).correlate(None).scalar_subquery()
+        latest = await session.scalar(select(Batch).where(
+            Batch.id == newest, available_batch(now=now), Batch.recent_until > now,
+        ))
+        if latest and latest.recent:
+            state = latest.recent
+            result.append(hit(latest, latest.id, "recent", " ".join(
+                [state["topic"], *state["questions"]],
+            ), state["refs"]))
+    terms = sorted(set().union(*topics), key=lambda term: (-len(term), term))[:32]
+    if not terms:
+        return result
+    # Match first, so unrelated recent events cannot displace an older cue.
+    document = func.lower(func.concat_ws(" ", Gist.title, Gist.gist, Gist.detail))
+    matches = [document.contains(t.lower(), autoescape=True) for t in terms]
+    weight = sum(case((m, 1), else_=0) for m in matches)
+    rows = await session.execute(
+        select(Gist, Batch).join(Batch, Batch.id == Gist.batch_id).where(
+            *scope, available_batch(now=now), Gist.muted.is_(False), or_(*matches),
+        ).order_by(weight.desc(), Gist.mentioned_at.desc(), Gist.id).limit(_EPISODE_LIMIT)
+    )
+    for event, batch in rows:
+        if _word_match(f"{event.title} {event.gist} {event.detail or ''}", topics, explicit=explicit):
+            ids = [mid for refs in event.evidence["gist"] for mid in refs]
+            result.append(hit(batch, event.id, "gist", event.gist, ids))
+    return result
+
+
 async def recall(
     service: MemoryService, *, subject_id: str, query: str, visibility_allow: set[Visibility],
     limit: int, now: datetime | None, trace_window_id: str | None,
@@ -560,8 +620,11 @@ async def recall(
         service, subjects, now, allowed, audience, include_history, set().union(*topics),
         entity_ids, diag.assertion_paths,
     )
+    private_gists = service.policy.gist_mode == "active" and not (audience and audience.is_group)
     candidates = []
     for row in rows:
+        if private_gists and row.kind == "episode":
+            continue
         if row.visibility not in allowed or service._retention_expired(row, now):
             continue
         if source_filter is not None and not source_filter(row):
@@ -574,7 +637,7 @@ async def recall(
                 continue
         candidates.append(row)
 
-    episode_rows = list((await session.execute(select(MemoryEpisode).where(
+    episode_rows = [] if private_gists else list((await session.execute(select(MemoryEpisode).where(
         MemoryEpisode.subject_id.in_(subjects), MemoryEpisode.archived_at.is_(None), active_source(MemoryEpisode),
     ).order_by(MemoryEpisode.occurred_at.desc(), MemoryEpisode.id.asc()).limit(_EPISODE_LIMIT))).scalars())
     diag.episode_fetched = len(episode_rows)
@@ -623,6 +686,15 @@ async def recall(
     diag.absolute_gate_rejected = len(candidates) + len(episodes) - len(eligible)
 
     # Rank ties between episodes by occurrence time, then by stable ID.
+    if (
+        private_gists and audience and source_filter is None and audience.allows_long_term_memory()
+        and service.policy.max_injected_memories > 0 and audience.subject_id == subject_id
+        and audience.window_id == trace_window_id
+    ):
+        eligible.extend(await _gist_hits(
+            session, audience=audience, allowed=allowed, topics=topics, query=query, explicit=explicit,
+            now=now, retention_days=service.policy.max_retention_days,
+        ))
     episode_order = {ep.id: i for i, ep in enumerate(episode_rows)}
     eligible.sort(key=lambda h: (-h.score, -h.confidence, episode_order.get(h.memory_id, -1)))
     clusters = _episode_clusters(episodes)

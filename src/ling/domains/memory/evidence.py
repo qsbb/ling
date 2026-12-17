@@ -87,6 +87,8 @@ def _is_historical(hit: object) -> bool:
 def evidence_group(hit: object, *, conflicting_ids: set[str] | frozenset[str] | None = None) -> str:
     """确定一条召回命中在注入与透视台中的统一分组（单一事实源）。"""
     kind = getattr(hit, "kind", None)
+    if kind in {"gist", "recent"}:
+        return str(kind)
     if kind == "shared_arrangement":
         return "shared"
     if _is_historical(hit):
@@ -106,6 +108,7 @@ def render_evidence(hits: list, *, refs: dict[str, str] | None = None) -> str:
 
     conflicting_ids = find_conflicting_hit_ids(hits)
     groups: dict[str, list] = {
+        "gist": [], "recent": [],
         "mention": [], "episode": [], "procedure": [], "procedure_note": [], "impression": [],
         "plan": [], "tone": [], "uncertain": [], "conflict": [], "history": [], "shared": [],
     }
@@ -115,6 +118,8 @@ def render_evidence(hits: list, *, refs: dict[str, str] | None = None) -> str:
     if not hits:
         return ""
     labels = {
+        "recent": "刚才还在聊的事",
+        "gist": "依稀记得的大意（细节、原话和履行情况需另行核对）",
         "mention": "记得的事",
         "episode": "曾经聊过的话（按署名理解）",
         "procedure": "有资料依据的做法",

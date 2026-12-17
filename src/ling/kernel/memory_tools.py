@@ -40,7 +40,7 @@ async def recall_current_fact(
         return "记录中有相互冲突的本人陈述，请询问哪一条现在有效。"
     if context_sources is not None:
         context_sources.update(
-            ref for hit in result.hits for ref in hit.source_event_ids if ref.startswith("message:")
+            ref for hit in result.hits for ref in hit.source_event_ids if ref.startswith(("message:", "gist:"))
         )
     return render_evidence(result.hits) or empty
 
@@ -185,6 +185,6 @@ async def recall_memory_lookup(
         )
     if context_sources is not None:
         context_sources.update(
-            ref for hit in result.hits for ref in hit.source_event_ids if ref.startswith("message:")
+            ref for hit in result.hits for ref in hit.source_event_ids if ref.startswith(("message:", "gist:"))
         )
     return render_evidence(result.hits) or empty

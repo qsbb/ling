@@ -49,6 +49,7 @@ from ling.domains.memory.experience import (
     asks_for_originals,
     fact_query,
     render_experience,
+    requests_wording,
     search_facts,
     search_originals,
 )
@@ -1022,7 +1023,8 @@ class ContextCompiler:
         quoted = reply_reference.message if reply_reference is not None else None
         low_information = should_skip_automatic_recall(user_text)
         explicit_facts = fact_query(user_text)
-        explicit_originals = asks_for_originals(user_text)
+        private_gists = self._memory_policy.gist_mode == "active" and not is_group
+        explicit_originals = requests_wording(user_text) if private_gists else asks_for_originals(user_text)
         earlier_conversation = asks_for_earlier_conversation(user_text)
         light_turn = low_information and not (
             earlier_conversation or explicit_originals or explicit_facts
@@ -1034,7 +1036,7 @@ class ContextCompiler:
             history_scope = "nearby"
         elif opens_new_topic(user_text):
             history_scope = "greeting" if low_information else "opening"
-        elif earlier_conversation:
+        elif earlier_conversation and not private_gists:
             history_scope = "earlier"
         elif low_information:
             history_scope = "nearby"
@@ -2410,6 +2412,14 @@ class ContextCompiler:
         for message in usable:
             if message.turn_id and original_text[message.message_id] == message.text:
                 history_roles.setdefault(message.turn_id, set()).add(message.role)
+        if private_gists:
+            seen_sources = {
+                f"message:{m.message_id}" for m in usable if original_text[m.message_id] == m.text
+            }
+            recall.hits = [
+                h for h in recall.hits if h.kind not in {"gist", "recent"}
+                or any(r.startswith("message:") and r not in seen_sources for r in h.source_event_ids)
+            ]
         selected, evidence_text, memory_sources = _memory_evidence(
             recall.hits, window_id=window_id, budget=evidence_budget,
             max_items=max_injected_memories, history_roles=history_roles, tentative_ids=tentative_ids,
@@ -3052,7 +3062,7 @@ class ContextCompiler:
             for ref in hit.source_event_ids:
                 if ref.startswith("message:") and hit.visibility == Visibility.group_scope:
                     context_sources.add(f"shared:{ref.removeprefix('message:')}")
-                elif ref.startswith(("message:", "knowledge:", "media:")):
+                elif ref.startswith(("message:", "knowledge:", "media:", "gist:")):
                     context_sources.add(ref)
         for message in usable:
             context_sources.update(message.context_sources)

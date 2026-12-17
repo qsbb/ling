@@ -68,6 +68,11 @@ def asks_for_originals(text: str) -> bool:
     return any(_QUOTE_QUESTION.match(text, match.end()) for match in _QUOTE_WORD.finditer(text))
 
 
+def requests_wording(text: str) -> bool:
+    """Keep outcome questions separate from explicit requests for original wording."""
+    return asks_for_originals(text) and bool(_VERBATIM.search(text)) and not _FOLLOWUP.search(text)
+
+
 def asks_for_earliest(text: str) -> bool:
     return any(word in text for word in ("最早", "最初", "第一次", "一开始"))
 
