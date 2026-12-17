@@ -26,8 +26,9 @@ async def test_legacy_unknown_not_granted_or_replayed_across_upgrade_downgrade()
             def migrate(connection):
                 scripts = _scripts()
                 head = scripts.get_current_head()
-                assert head == "0146_work"
-                assert scripts.get_revision(head).down_revision == "0145_persona_appearance"
+                assert head is not None
+                assert "0146_work" in {r.revision for r in scripts.walk_revisions(head=head)}
+                assert scripts.get_revision("0146_work").down_revision == "0145_persona_appearance"
                 assert scripts.get_revision("0145_persona_appearance").down_revision == "0144_merge_group_read"
                 assert set(scripts.get_revision("0144_merge_group_read").down_revision) == {
                     "0142_actor_read_sequence", "0143_group_delivery",
@@ -209,14 +210,14 @@ async def test_legacy_unknown_not_granted_or_replayed_across_upgrade_downgrade()
                     delivery = scripts.get_revision("0143_group_delivery").module
                     intentions.upgrade()
                     delivery.upgrade()
-                    work = scripts.get_revision(head).module
+                    appearance = scripts.get_revision("0145_persona_appearance").module
+                    appearance.upgrade()
+                    assert query("SELECT count(*) FROM persona_appearance") == 0
+                    work = scripts.get_revision("0146_work").module
                     work.upgrade()
                     assert query("SELECT count(*) FROM works") == 0
                     work.downgrade()
                     assert query("SELECT to_regclass('works')") is None
-                    appearance = scripts.get_revision("0145_persona_appearance").module
-                    appearance.upgrade()
-                    assert query("SELECT count(*) FROM persona_appearance") == 0
                     appearance.downgrade()
                     assert query("SELECT to_regclass('persona_appearance')") is None
                     assert query("SELECT count(*) FROM group_intentions") == 0
