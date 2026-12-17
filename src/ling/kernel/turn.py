@@ -18,7 +18,7 @@ import logging
 import re
 import time
 from collections import Counter
-from collections.abc import Awaitable, Callable, Coroutine, Sequence
+from collections.abc import Awaitable, Callable, Collection, Coroutine, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta
 from functools import partial
@@ -156,7 +156,7 @@ from ling.kernel.tool_view import EMERGENCY_STOP_FILENAME, EmergencyStopRegistry
 from ling.kernel.visibility import is_group_visibility
 from ling.logging_setup import emit_event
 from ling.models.call_evidence import track_calls
-from ling.models.router import ModelRouter, StreamOutcome
+from ling.models.router import ModelRouter, RequestWithdrawn, StreamOutcome
 from ling.ops.diagnostics import new_ref, record, scope
 from ling.ops.turn_telemetry import TURN_TELEMETRY_FILENAME, TurnTelemetryStore
 from ling.ports.channel import ChannelConnector, GroupHistoryAccess
@@ -2335,6 +2335,24 @@ class TurnCoordinator:
                     stream_state.target_label = target_label
                     from ling.models.tool_wire import collect_wire
 
+                    # Tools may add an original after the first request. Read the live
+                    # dependency set on every step, including replacement replies.
+                    sources = compiled.context_sources
+
+                    async def protect_recall(scope: _StreamPrivacyOptions) -> None:
+                        if not uses_projection(sources):
+                            return
+
+                        async def ensure_current() -> None:
+                            if not await _projection_allowed(
+                                session, sources=sources, subject_id=subject_id, window_id=window_id,
+                                group_history=group_history, config=config,
+                            ):
+                                raise RequestWithdrawn
+
+                        await ensure_current()
+                        scope["recheck_authorization"] = ensure_current
+
                     with collect_wire() as wire_rows:
                         purpose = "combined" if choose_in_reply else "group_reply" if is_group_window else "reply"
                         async with track_calls(purpose, turn_id, attempt=attempt), batches:
@@ -2351,6 +2369,7 @@ class TurnCoordinator:
                                 on_visible=_push_visible,
                                 state=stream_state,
                                 allow_fallback=not worldbook_private,
+                                request_guard=protect_recall,
                             )
                             candidate = stream_state.candidate
                             if candidate and not (stream_state.error or stream_state.stopped or token.stopped):
@@ -2674,7 +2693,7 @@ class TurnCoordinator:
                         # 时发生，普通轮次一次都不多）。换来的是"描述视频的那句
                         # 话一定拿得到观察"。
                         delivered = await self._stream_follow_up(
-                            messages=messages, candidate=stream_state.candidate,
+                            messages=messages, candidate=stream_state.candidate, request_guard=protect_recall,
                             choose_in_reply=choose_in_reply,
                             instruction=self._watch_follow_up_fact(
                                 observation=observation, skipped=None,
@@ -2690,7 +2709,7 @@ class TurnCoordinator:
                         speech_text = None
                     elif skipped and (not delivered.strip() or withheld or must_rewrite):
                         delivered = await self._stream_follow_up(
-                            messages=messages, candidate=stream_state.candidate,
+                            messages=messages, candidate=stream_state.candidate, request_guard=protect_recall,
                             choose_in_reply=choose_in_reply,
                             instruction=self._watch_follow_up_fact(
                                 observation=observation, skipped=str(skipped),
@@ -2713,7 +2732,7 @@ class TurnCoordinator:
                     requested_delay = defer_intent is not None and not delivered.strip()
                     if not speech_text and (requested_delay or is_explicit_silence(delivered)):
                         delivered = await self._stream_follow_up(
-                            messages=messages, candidate=stream_state.candidate,
+                            messages=messages, candidate=stream_state.candidate, request_guard=protect_recall,
                             instruction="请现在直接回答前一条消息，只输出要发给对方的回复。",
                             config=config, profile=profile, turn_id=turn_id, token=token, queue=queue,
                             held_by_me=held_by_me and voice_state is None and not guarded_stream,
@@ -3399,6 +3418,7 @@ class TurnCoordinator:
         held_by_me: bool,
         choose_in_reply: bool = False,
         candidate: Candidate | None = None,
+        request_guard: Callable[[_StreamPrivacyOptions], Awaitable[None]] | None = None,
     ) -> str:
         """Generate a replacement reply within the existing turn."""
         group = bool(candidate and candidate.menu.group)
@@ -3425,11 +3445,14 @@ class TurnCoordinator:
         hold = ""
         speech_hold = ""
         try:
+            scope = _stream_privacy(messages)
+            if request_guard:
+                await request_guard(scope)
             async for chunk, _outcome in self._router.stream(
                 config,
                 profile=profile,
                 messages=cast(list[ChatMessageIn], _repair_model_messages([*messages, follow_up])),
-                **_stream_privacy(messages),
+                **scope,
             ):
                 if getattr(token, "stopped", False):
                     break
@@ -3464,6 +3487,8 @@ class TurnCoordinator:
                             data={"text": visible, "turn_id": turn_id},
                         )
                     )
+        except RequestWithdrawn:
+            return ""
         except ModelError as exc:
             # 补一次生成失败：正文仍然是空的 → 什么都不发（不是伪装成功）
             logger.info("同轮跟进生成失败：%s", exc.kind.value)
@@ -3633,19 +3658,9 @@ class TurnCoordinator:
                 delivered = ""
 
         if may_deliver and uses_projection(context_sources):
-            current_group = None
-            if group_history is not None and config is not None:
-                from ling.kernel.group_history import verified_history
-
-                target = await conversation.session.get_one(Window, window_id, populate_existing=True)
-                proof = await verified_history(
-                    conversation.session, window=target, window_ref=target.platform_reference,
-                    connector=group_history.provider, policy=config.memory,
-                )
-                current_group = proof.source_ids & group_history.source_ids if proof else frozenset()
-            may_deliver = await projections_current(
+            may_deliver = await _projection_allowed(
                 conversation.session, sources=context_sources, subject_id=subject_id, window_id=window_id,
-                group_sources=current_group,
+                group_history=group_history, config=config,
             )
             if not may_deliver:
                 delivered = ""
@@ -4756,6 +4771,7 @@ class TurnCoordinator:
         state: _StreamState,
         window_id: str = "",
         allow_fallback: bool = True,
+        request_guard: Callable[[_StreamPrivacyOptions], Awaitable[None]] | None = None,
     ) -> None:
         """一次主生成：普通轮次与工具轮次共用**同一个出口**。
 
@@ -4801,7 +4817,11 @@ class TurnCoordinator:
                 piece = state.candidate.feed(piece)
             return state.followup.feed(piece) if state.followup and piece else piece
 
-        def wire(source: Sequence[ChatMessageIn], scope: _StreamPrivacyOptions, *, renew: bool) -> list[ChatMessageIn]:
+        async def wire(
+            source: Sequence[ChatMessageIn], scope: _StreamPrivacyOptions, *, renew: bool,
+        ) -> list[ChatMessageIn]:
+            if request_guard:
+                await request_guard(scope)
             prepared = cast(list[ChatMessageIn], _repair_model_messages(source))
             candidate = state.candidate
             if candidate and candidate.menu.prompt:
@@ -4823,7 +4843,7 @@ class TurnCoordinator:
                 stream_scope = _stream_privacy(messages, allow_fallback=allow_fallback)
                 async for chunk, outcome in self._router.stream(
                     config, profile=profile,
-                    messages=wire(messages, stream_scope, renew=False),
+                    messages=await wire(messages, stream_scope, renew=False),
                     **stream_scope,
                 ):
                     state.observe(outcome)
@@ -4871,6 +4891,10 @@ class TurnCoordinator:
                 if state.followup and not state.stopped and (suffix := state.followup.finish()):
                     delivered += suffix
                     await on_visible(suffix)
+            except RequestWithdrawn:
+                state.stopped = True
+                state.delivered = ""
+                return
             except ModelError as exc:
                 state.delivered = delivered
                 state.target_label = target_label
@@ -4937,7 +4961,9 @@ class TurnCoordinator:
                 async for chunk, outcome in self._router.stream(
                     config,
                     profile=profile,
-                    messages=wire(request_messages, tool_stream_scope, renew=rounds.batches > 0 or retry_group_format),
+                    messages=await wire(
+                        request_messages, tool_stream_scope, renew=rounds.batches > 0 or retry_group_format,
+                    ),
                     tools=request_tools,
                     # 批次用满后必须**不再提调用**：预算没了就该说实话，
                     # 而不是再提出一批永远得不到执行的调用。
@@ -5079,6 +5105,9 @@ class TurnCoordinator:
                     return
                 request_messages = [*request_messages, *tail, *(ledger.take_media() if ledger.take_media else [])]
                 pending_results = tail[1:]
+        except RequestWithdrawn:
+            state.stopped = True
+            state.delivered = ""
         except ModelError as exc:
             state.delivered = delivered
             state.target_label = target_label
@@ -5639,10 +5668,34 @@ class _FloorState:
     held: bool = False
 
 
+async def _projection_allowed(
+    session: AsyncSession, *, sources: Collection[str], subject_id: str, window_id: str,
+    group_history: GroupHistoryAccess | None, config: EffectiveConfig | None,
+) -> bool:
+    current_group = None
+    if group_history is not None:
+        if config is None:
+            return False
+        from ling.kernel.group_history import verified_history
+
+        target = await session.get(Window, window_id, populate_existing=True)
+        if target is None:
+            return False
+        proof = await verified_history(
+            session, window=target, window_ref=target.platform_reference,
+            connector=group_history.provider, policy=config.memory,
+        )
+        current_group = proof.source_ids & group_history.source_ids if proof else frozenset()
+    return await projections_current(
+        session, sources=sources, subject_id=subject_id, window_id=window_id, group_sources=current_group,
+    )
+
+
 class _StreamPrivacyOptions(TypedDict, total=False):
     allow_fallback: bool
     pinned_target: ModelTarget
     before_fallback: Callable[[], Awaitable[None]]
+    recheck_authorization: Callable[[], Awaitable[None]]
 
 
 def _stream_privacy(

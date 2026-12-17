@@ -146,3 +146,100 @@ async def test_quote_generation_rechecks_the_exact_source_before_streaming(
             assert actor and any(ref.startswith("gist_original:") for ref in actor.context_sources)
         else:
             assert actor is None
+
+
+@pytest.mark.parametrize("withdraw", [False, True])
+async def test_tool_result_rechecked_before_next_model_request(
+    logged_in: TestEnv, endpoint: _ToolEndpoint, monkeypatch: pytest.MonkeyPatch, withdraw: bool,
+) -> None:
+    """Withdrawing after a successful lookup must prevent the next provider call."""
+    from datetime import timedelta
+
+    from sqlalchemy import update
+
+    from ling.infra.models import Message
+    from ling.kernel import turn
+    from tests.integration.test_memory_gists import RAW as source
+    from tests.integration.test_memory_gists import start
+
+    monkeypatch.setenv("LING_RECALL_TIMEOUT_SECONDS", "30")
+    window = await start(logged_in)
+    async with session_scope() as db:
+        await db.execute(update(Message).where(Message.window_id == window).values(
+            created_at=Message.created_at - timedelta(days=7),
+        ))
+    await _bind_model(logged_in, enabled=True, search_sources=None)
+    endpoint.tool_name = "memory_experience"
+    endpoint.arguments = {"query": "路灯"}
+    lookup = turn.recall_experience
+    observed: list[str] = []
+
+    async def after_lookup(*args, **kwargs):
+        value = await lookup(*args, **kwargs)
+        observed.append(value)
+        if withdraw:
+            await _publish(logged_in, {"memory": {"max_injected_memories": 0}})
+        return value
+
+    monkeypatch.setattr(turn, "recall_experience", after_lookup)
+    response = await logged_in.client.post(f"/v1/sessions/{window}/turns", json={
+        "client_turn_id": "lookup", "text": "我形容路灯的原话是什么？",
+    })
+    events = await read_sse(response)
+    assert len(observed) == 1 and source in observed[0]
+    assert len(endpoint.requests) == (1 if withdraw else 2)
+    if withdraw:
+        assert source not in json.dumps(events, ensure_ascii=False)
+    else:
+        assert any(m["role"] == "tool" and source in m["content"] for m in endpoint.requests[1]["messages"])
+
+
+@pytest.mark.parametrize("withdraw", [False, True])
+async def test_replacement_reply_rechecks_after_initial_silence(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch, withdraw: bool,
+) -> None:
+    from datetime import timedelta
+
+    from sqlalchemy import update
+
+    from ling.infra.models import Message
+    from ling.kernel.autonomy import SILENCE_MARKER
+    from ling.kernel.turn import TurnCoordinator
+    from tests.integration.test_conversation_choices import model_outputs
+    from tests.integration.test_memory_gists import RAW as source
+    from tests.integration.test_memory_gists import start
+
+    window = await start(logged_in)
+    async with session_scope() as db:
+        await db.execute(update(Message).where(Message.window_id == window).values(
+            created_at=Message.created_at - timedelta(days=7),
+        ))
+    run_turn = TurnCoordinator.run_turn
+
+    async def direct(self, **kwargs):
+        kwargs["direct_inbound_debug"] = True
+        return await run_turn(self, **kwargs)
+
+    monkeypatch.setattr(TurnCoordinator, "run_turn", direct)
+    answer = "那句是「" + source + "」"
+    model_outputs(monkeypatch, logged_in, [SILENCE_MARKER, answer])
+    live = logged_in.app.state.router
+    stream = live.stream
+    requests: list[str] = []
+
+    async def respond(config, *, profile, messages, **kwargs):
+        if profile == "dialogue.fast":
+            requests.append("\n".join(m.content for m in messages))
+        async for event in stream(config, profile=profile, messages=messages, **kwargs):
+            yield event
+        if withdraw and profile == "dialogue.fast" and len(requests) == 1:
+            await _publish(logged_in, {"memory": {"max_injected_memories": 0}})
+
+    monkeypatch.setattr(live, "stream", respond)
+    response = await logged_in.client.post(f"/v1/sessions/{window}/turns", json={
+        "client_turn_id": "again", "text": "我形容路灯的原话是什么？",
+    })
+    events = await read_sse(response)
+    assert len(requests) == (1 if withdraw else 2)
+    assert all(source in item for item in requests)
+    assert (answer in json.dumps(events, ensure_ascii=False)) == (not withdraw)
