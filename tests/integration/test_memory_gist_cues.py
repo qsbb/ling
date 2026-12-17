@@ -70,3 +70,68 @@ def test_explicit_wording_is_separate_from_discussing_a_quote() -> None:
         "你当时的原话是什么？",
     ):
         assert not requests_wording(text), text
+
+
+@pytest.mark.parametrize("text", [
+    "我最早怎么说路灯倒影的？只要大意。",
+    "我上次怎么说路灯倒影的？不要逐字引用。",
+    "别管我上次怎么说的，咱们就聊路灯倒影吧。",
+    "我当时怎么说路灯倒影的？概括一下就好。",
+    "我当时怎么说的？别照抄。",
+    "路灯倒影的原话是什么？不用贴出来，讲讲大概就好。",
+    "我上次怎么说的？只想知道大概意思。",
+    "不要给我看路灯的原话。",
+    "她当时是怎么说路灯倒影的？",
+])
+def test_discussing_wording_without_granting_access(text: str) -> None:
+    assert not requests_wording(text)
+
+
+@pytest.mark.parametrize("text", [
+    "我想看路灯倒影的原话，别删字。",
+    "我想看路灯倒影那句原话，别加分析。",
+    "请逐字引用我说过的路灯倒影那一句。",
+    "最早的路灯倒影原话是什么？",
+])
+def test_verbatim_requests_with_format_constraints(text: str) -> None:
+    assert requests_wording(text)
+
+
+async def test_quote_matches_topic_before_order_and_honors_refusal(logged_in: TestEnv) -> None:
+    from tests.integration.test_memory_gists import submit
+    from tests.integration.test_memory_policy import _new_session, _publish
+
+    await _publish(logged_in, {"memory": {"gist_mode": "active"}})
+    window = await _new_session(logged_in)
+    distractor = "今早路灯坏了，晚会暗号是珊瑚贝壳。"
+    first = "路灯倒影像只鱼。"
+    last = "路灯倒影像一封信。"
+    for text in (distractor, first, last):
+        await submit(logged_in, window, text)
+    async with session_scope() as db:
+        await db.execute(update(Message).where(Message.window_id == window).values(
+            created_at=Message.created_at - timedelta(days=7),
+        ))
+
+    async def render(question: str):
+        async with session_scope() as db:
+            compiled = await ContextCompiler(db, memory_policy=await published_memory_policy(db)).compile(
+                subject_id=logged_in.subject_id, window_id=window, user_text=question,
+            )
+            prompt = "\n".join(m.content for m in compiled.annotated)
+            assert "珊瑚贝壳" not in prompt
+            return compiled.experience, prompt
+
+    for question, expected in [
+        ("最早的路灯倒影原话是什么？", first),
+        ("我上次怎么说路灯倒影的？", last),
+        ("请逐字引用我说过的路灯倒影那一句。", last),
+    ]:
+        result, prompt = await render(question)
+        assert result and result.projection and [item["text"] for item in result.items] == [expected]
+        assert expected in prompt and (first if expected == last else last) not in prompt
+
+    result, prompt = await render("我最早怎么说路灯倒影的？只要大意。")
+    assert result is None and first not in prompt and last not in prompt
+    result, prompt = await render("路灯海报的原话是什么？")
+    assert result and result.state == "no_match" and first not in prompt and last not in prompt

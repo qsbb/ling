@@ -55,7 +55,10 @@ _ORIGINALS = re.compile(
 )
 _VERBATIM = re.compile(r"原话|原文(?!字)|怎么说|说了什么|说过什么|说的是什么")
 _FOLLOWUP = re.compile(r"(?:后来|现在|现在的|目前|最终|最后).{0,10}(?:怎样|怎么|如何|什么|哪|更正)")
-_OTHER_SPEAKER = re.compile(r"(?:你|Ling)(?:当时|上次|之前|最早|最初|一开始){0,2}(?:的?原话|怎么说|说[的了过])")
+_OTHER_SPEAKER = re.compile(
+    r"(?:[你他她]们?|对方|Ling)(?:当时|上次|之前|最早|最初|一开始){0,2}(?:的?原(?:话|文)|是?怎么说|说[的了过])",
+    re.IGNORECASE,
+)
 _SELF_PREFERENCE = re.compile(r"我(?:现在|目前|最后|以前|过去|曾经|原来|确认|最|更)*喜欢")
 _PREFERENCE_QUESTION = re.compile(
     r"喜欢(?:的?是)?(?:什么|哪(?:一)?[个条本部位首家种份套餐座只道杯朵])"
@@ -71,10 +74,18 @@ def asks_for_originals(text: str) -> bool:
 
 _SHOW_ORIGINAL = re.compile(
     r"(?:想看(?:看|一下)?|(?:能否?|可以|请|给我|让我)看(?:看|一下)?).{0,18}原(?:话|文(?!字))"
+    r"|(?:^|[，。！？\s])(?:请|帮我|给我)?逐字(?:引用|复述|贴出)"
 )
 _DECLINE_WORDING = re.compile(
-    r"(?:不(?:要|用|必|想|需要|愿|打算|希望)|无[须需]|没(?:有)?(?:说要|让|叫)|别|禁止)"
-    r"[^。！？\n]{0,22}原(?:话|文)|原(?:话|文)[，, ]*(?:不用|不必|不想|别|不需要)"
+    r"(?:不(?:要|用|必|想|需要|愿|打算|希望|看|查|翻)|无[须需]|没(?:有)?(?:说要|让|叫)|别(?!忘了)|禁止)"
+    r"[^。！？\n]{0,22}(?:原(?:话|文)|逐字|引用|照[搬抄]|复述|贴出|怎么说|说[了过]什么)"
+    r"|原(?:话|文)[，, ]*(?:不用|不必|不想|别|不需要|不要)(?!删|改|省略|加|解释|分析|加工|润色)"
+    r"|(?:只(?:要|想|需|说|讲|听|看)|简单|大概)[^，。！？\n]{0,8}(?:大意|大概|意思|概括|总结|说说|讲讲)"
+    r"|(?:大意|大概|概括|总结|大致意思)(?:一下|说说|讲讲)?(?:就好|就行|即可|就够)"
+)
+_QUOTE_INSTRUCTIONS = re.compile(
+    r"逐字(?:引用|复述|贴出)|复述(?:一下)?|原封不动|(?:别|不用|不要)(?:删字|改动?|加分析|解释|分析)"
+    r"|那一?[句段条]|当初|形容|描述|多久|(?:^|\s)(?:请|说|谈|查一下|找出)"
 )
 
 
@@ -358,10 +369,8 @@ def needs_direct_original(result: OriginalSearch, question: str) -> bool:
     """Reserve an evidence-only reply for a single, explicit question about wording."""
     return bool(
         not question.lstrip().startswith(("/", "／"))
-        and asks_for_originals(question)
-        and _VERBATIM.search(question)
+        and requests_wording(question)
         and not _FOLLOWUP.search(question)
-        and not _OTHER_SPEAKER.search(question)
         and (result.first_message_id or (
             result.state == "no_match" and (_QUOTE_WORD.search(question) or asks_for_earliest(question))
         ))
@@ -551,20 +560,26 @@ async def search_originals(
         base = base.where(Message.id.in_(group_source_ids))
     if current_turn_id is not None:
         base = base.where(Message.turn_id.is_distinct_from(current_turn_id))
-    terms = sorted(_topic_tokens(recall_topic(query)), key=lambda term: (-len(term), term))[:12]
+    topic = recall_topic(query)
+    if anchor_only:
+        topic = _QUOTE_INSTRUCTIONS.sub(" ", topic)
+    terms = sorted(_topic_tokens(topic), key=lambda term: (-len(term), term))[:12]
     rank: ColumnElement[int] = literal(0)
     if terms:
         matches = [Message.text.icontains(term, autoescape=True) for term in terms]
         for match in matches:
             rank += case((match, 1), else_=0)
-        base = base.where(rank >= (len(terms) + 2) // 3)
+        # A single shared noun can be a useful memory cue, but cannot justify
+        # quoting a different utterance. Require two thirds of the topic grams.
+        coverage = 2 if anchor_only else 1
+        base = base.where(rank >= (coverage * len(terms) + 2) // 3)
     indexed = base.join(MemoryEpisode, MemoryEpisode.source_message_id == Message.id).where(
         MemoryEpisode.subject_id == subject_id, MemoryEpisode.window_id == window.id,
         MemoryEpisode.source_visibility == window.visibility,
         MemoryEpisode.archived_at.is_(None),
     )
     ordered = Message.sequence.asc() if earliest else Message.sequence.desc()
-    ordering = (ordered, rank.desc()) if earliest else (rank.desc(), ordered)
+    ordering = (ordered, rank.desc()) if earliest and not anchor_only else (rank.desc(), ordered)
     candidates = await session.scalars(indexed.order_by(*ordering).limit(1))
     anchor = candidates.first()
     if anchor_only:
