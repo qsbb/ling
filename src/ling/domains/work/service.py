@@ -373,6 +373,11 @@ def satisfies(w, ev):
     return all(item["passed"] for item in text_evidence(w, ev.data["body"]))
 
 
+def draft_data(ev):
+    # Source stamps belong to the verifier, never to an API or model projection.
+    return {k: ev.data[k] for k in ("body", "digest", "base", "step") if k in ev.data}
+
+
 def live_artifact(w, ev):
     if not isinstance(ev.data.get("body"), str) or digest(ev.data["body"]) != ev.data.get("digest"):
         return False

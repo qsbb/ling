@@ -208,7 +208,7 @@ async def read(wid: str, ref: int, db: DbSession, auth: OwnerAuth, settings: Set
     ev = await service.artifact(db, w, ref, historical=True)
     if not ev:
         raise not_found("版本不可用")
-    return ev.data
+    return service.draft_data(ev)
 
 
 @router.post("/work/{wid}/commands")

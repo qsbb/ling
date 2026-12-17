@@ -15,7 +15,7 @@ from ling.domains.work.service import (
     refresh_sources,
     update_progress,
 )
-from ling.infra.models import GoalRow, WorkRow
+from ling.infra.models import GoalRow, WorkEvent, WorkRow
 
 
 def plan(w, steps, assignments):
@@ -141,9 +141,6 @@ def bind(w, name, ref, fp):
                 name: evidence_inputs(w.progress, [name, proof]),
             },
         )
-    elif type(ref) is int:
-        proof = {"ref": ref, "digest": fp}
-        update_progress(w, draft_inputs=evidence_inputs(w.progress, [None, proof]))
 
 
 def sufficient(p):
@@ -440,6 +437,45 @@ def valid_inputs(stamp, proof, valid, *, original=False):
     return stamp.get("proof") == digest(data)
 
 
+async def free_drafts(db, w, valid):
+    """Find every independent draft before the changed source, not just the head."""
+    from ling.domains.work.service import live_artifact
+
+    p = w.progress
+    refs = [int(k) for k in p.get("retained", {})]
+    rows = await db.stream_scalars(
+        select(WorkEvent)
+        .where(
+            WorkEvent.work_id == w.id,
+            WorkEvent.kind == "artifact",
+            WorkEvent.activity_id.is_not(None),
+            (WorkEvent.revision == w.revision) | WorkEvent.seq.in_(refs),
+        )
+        .order_by(WorkEvent.seq)
+        .execution_options(yield_per=32)
+    )
+    keep = {}
+    used = set()
+    latest = None
+    async for ev in rows:
+        if ev.data.get("step") or not live_artifact(w, ev):
+            continue
+        stamp = ev.data.get("basis")
+        if stamp is None and ev.seq == p.get("latest"):
+            stamp = p.get("draft_inputs")
+        if not valid_inputs(stamp, [None, {"ref": ev.seq, "digest": ev.data["digest"]}], valid):
+            continue
+        keep[str(ev.seq)] = ev.data["digest"]
+        latest = ev.seq
+        used.update(stamp["sources"])
+    return dict(
+        latest=latest,
+        retained=keep,
+        knowledge={k: valid[k] for k in used},
+        plan_required=p.get("plan_required", False),
+    )
+
+
 async def retained(db, w, valid):
     """Carry original drafts, never re-create activity or reuse an old approval."""
     from ling.domains.work.service import artifact
@@ -447,19 +483,7 @@ async def retained(db, w, valid):
     p = w.progress
     nodes = p.get("plan")
     if not nodes:
-        stamp = p.get("draft_inputs")
-        ev = await artifact(db, w, p.get("latest"))
-        if not ev or not ev.activity_id or ev.data.get("step"):
-            return {}
-        proof = {"ref": ev.seq, "digest": ev.data["digest"]}
-        if not valid_inputs(stamp, [None, proof], valid):
-            return {}
-        return dict(
-            draft_inputs=stamp,
-            latest=ev.seq,
-            retained={str(ev.seq): proof["digest"]},
-            knowledge={k: valid[k] for k in stamp["sources"]},
-        )
+        return await free_drafts(db, w, valid)
     basis = p.get("plan_inputs")
     node_inputs = p.get("node_inputs", {})
     needs_plan = p.get("plan_required", False)

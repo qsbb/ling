@@ -239,3 +239,52 @@ async def test_consecutive_drafts_need_their_whole_chain_of_proof(logged_in, los
     assert sum(row["readable"] for row in await get(e, wid, "/events")) == (
         3 if loss == "none" else 0
     )
+
+
+@pytest.mark.parametrize("earlier", [0, 1, 2])
+@pytest.mark.parametrize("when", ["manual", "automatic"])
+async def test_separate_free_drafts_survive_correction_in_original_order(logged_in, earlier, when):
+    from tests.integration.test_work import Model, advance
+
+    e = logged_in
+    key = await fact("ferry", "改前船期")
+    wid = (await post(e, dict(objective="渡口短篇")))["id"]
+    refs = []
+    for line in ["榕树下的雨。", "榕树下的雨，打湿了鞋。"][:earlier]:
+        await decide(e, "write", text=line)
+        ref = (await get(e, wid))["latest"]
+        result = await get(e, wid, f"/artifacts/{ref}")
+        assert set(result) == {"base", "body", "step", "digest"}
+        refs.append((ref, result))
+    await decide(e, "search", text="ferry")
+    await decide(e, "write", text="改前船期的小说。", note="改前船期")
+    stale = (await get(e, wid))["latest"]
+    await decide(e, "ask", text="赶得上改前船期吗")
+    await correct(key)
+    if when == "manual":
+        await command(e, wid, "refresh")
+    model = Model(dict(action="search", text="ferry"))
+    assert await advance(e.settings, model)
+    view = model.inputs[0]
+    assert "改前船期" not in str(view)
+    expected = {"ref": refs[-1][0], **refs[-1][1]} if refs else None
+    assert view["已读回的最新稿"] == expected
+    assert [row["seq"] for row in await get(e, wid, "/events") if row["readable"]] == [
+        r for r, _ in refs
+    ]
+    await get(e, wid, f"/artifacts/{stale}", 404)
+    for ref, result in refs:
+        assert await get(e, wid, f"/artifacts/{ref}") == result
+    await decide(e, "write", text="下一船还没有到。")
+    async with session_scope() as db:
+        (await db.get(KnowledgeItem, key)).claim = "另一天"
+    await command(e, wid, "refresh")
+    assert (await get(e, wid))["latest"] == (refs[-1][0] if refs else None)
+    if refs:
+        await decide(e, "submit", ref=refs[-1][0], note="选择留下开头")
+        assert (await get(e, wid))["state"] == "completed"
+    async with session_scope() as db:
+        writes = await db.scalars(
+            select(WorkEvent).where(WorkEvent.work_id == wid, WorkEvent.kind == "artifact")
+        )
+        assert len({ev.activity_id for ev in writes}) == earlier + 2

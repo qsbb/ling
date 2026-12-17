@@ -19,6 +19,7 @@ from ling.domains.work.service import (
     attempts,
     current,
     digest,
+    draft_data,
     ensure,
     policy,
     progress_view,
@@ -107,7 +108,7 @@ async def snapshot(db, w, now, settings):
             }
             for e in reversed(events)
         ],
-        "已读回的最新稿": ({"ref": last.seq, **last.data} if last else None),
+        "已读回的最新稿": ({"ref": last.seq, **draft_data(last)} if last else None),
         "动作": (["invoke"] if tools else [])
         + (["read_tool"] if any(x["readable"] for x in history) else [])
         + (["delegate"] if agents else [])
@@ -345,6 +346,9 @@ async def apply(db, w, a, d, now, view):
             "artifact",
             {"body": d.text, "digest": fp, "base": p.get("latest"), "step": d.step},
         )
+        if not d.step:
+            proof = {"ref": ev.seq, "digest": fp}
+            ev.data = {**ev.data, "basis": plan.evidence_inputs(p, [None, proof])}
         await db.flush()
         db.expire(ev, ["data"])
         await db.refresh(ev)
