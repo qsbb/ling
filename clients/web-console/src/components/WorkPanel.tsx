@@ -230,10 +230,14 @@ function Steps({ detail, read }: { detail: Detail; read: ReadDraft }) {
 function Branch({ a, act, step }: { a: Assignment; act: Command; step?: string }) {
   const p = a.proposal;
   const runner = a.runner === 'internal' ? '内部助手' : a.runner;
+  const stopNotice = a.local_stopped === true
+    ? <small>本机实例已退出，不会自动重发。</small>
+    : a.local_stopped === false ? <small>本机停止待核对，不会自动重发。</small> : null;
   if (a.superseded || (a.state === 'approval' && !p)) {
     const canEnd = ['approval', 'prepared', 'active', 'returned', 'question'].includes(a.state);
     return <div className="work-branch">
       <strong>{runner} · {canEnd ? '已失效' : label(a.state)}</strong>
+      {stopNotice}
       {canEnd && <div className="work-actions">
         <button className={button} onClick={() => act('stop_child', { target: a.id })}>结束失效委派</button>
       </div>}
@@ -241,6 +245,7 @@ function Branch({ a, act, step }: { a: Assignment; act: Command; step?: string }
   }
   return <div className="work-branch">
     <strong>{runner} · {label(a.state)}</strong>
+    {stopNotice}
     {step && <small> · {step}</small>}
     {a.task && !p && a.task !== step && <p>{a.task}</p>}
     {a.calls != null && <div><small>调用 {a.calls} 次{!!a.follow_ups && ` · 追问 ${a.follow_ups} 次`}

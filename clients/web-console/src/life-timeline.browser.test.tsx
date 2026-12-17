@@ -1919,6 +1919,14 @@ for (const width of [375, 1440]) {
         expires_at: NOW, receipt: {}, input_ref: 8,
         proposal: stage > 2 ? null : { task: '核对船名', input: '白帆号靠岸',
           ticket: { destination: '演示', model: 'fixture', network: 'none' } },
+      }, {
+        id: 'closed', runner: 'codex', state: 'unknown', local_stopped: true,
+        expires_at: NOW, receipt: {}, superseded: true,
+      }, {
+        id: 'unconfirmed', runner: 'dsh', state: 'stop_unconfirmed', local_stopped: false,
+        expires_at: NOW, receipt: {}, superseded: true,
+      }, {
+        id: 'legacy', runner: 'pi', state: 'unknown', expires_at: NOW, receipt: {},
       }] }));
     });
     await page.getByText('持续事项', { exact: true }).click();
@@ -1929,6 +1937,16 @@ for (const width of [375, 1440]) {
     await panel.getByText('白帆号靠岸', { exact: true }).waitFor();
     await panel.getByText('核对船名', { exact: true }).waitFor();
     await panel.getByText('外送材料 · 稿件 #8', { exact: true }).waitFor();
+    const branches = panel.locator('.work-branch');
+    const closed = branches.filter({ hasText: 'codex · 结果未知' });
+    const uncertain = branches.filter({ hasText: 'dsh · 停止未确认' });
+    const old = branches.filter({ hasText: 'pi · 结果未知' });
+    expect(await closed.textContent()).toContain('本机实例已退出');
+    expect(await closed.textContent()).not.toContain('外部已删除');
+    expect(await uncertain.textContent()).toContain('本机停止待核对');
+    expect(await uncertain.textContent()).not.toContain('本机实例已退出');
+    expect(await old.textContent()).not.toContain('本机实例已退出');
+    expect(await old.textContent()).not.toContain('本机停止待核对');
     expect(await approve.count()).toBe(1);
     expect(await end.count()).toBe(2);
     expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);

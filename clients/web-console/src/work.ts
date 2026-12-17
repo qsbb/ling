@@ -39,6 +39,7 @@ export interface Assignment {
   follow_ups?: number;
   input_ref?: number;
   superseded?: boolean;
+  local_stopped?: boolean;
   tool?: string;
   tool_proposal?: { name: string; kind: string; destination: string; args: Record<string, unknown>; rewrite?: boolean };
   state: string;
