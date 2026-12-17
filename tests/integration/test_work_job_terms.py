@@ -71,6 +71,10 @@ async def test_receipt_is_an_independent_term(logged_in, linked, required):
         await decide(e, "write", text=NOTE)
         ref = (await get(e, wid))["latest"]
         await decide(e, "submit", ref=ref, note="按修改后约定收尾")
+        # A change to the required job creates a new version, including its delivery grant.
+        assert (await get(e, wid))["delivery"]["state"] == "permission"
+        assert not await delivery.dispatch(e.settings) and not await messages(win)
+        await command(e, wid, "allow_delivery", text="deliver")
     assert await delivery.dispatch(e.settings)
     assert await messages(win) == [NOTE]
 

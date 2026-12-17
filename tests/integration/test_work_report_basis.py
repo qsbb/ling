@@ -162,6 +162,11 @@ async def test_optional_missing_branch_does_not_block_an_independent_draft(logge
     await change_evidence(job, "missing")
     view = await decide(e, "submit", ref=ref, note="无需附页")
     assert set(view["已核验步骤"]) == {"text"}
+    # Automatic source refresh keeps the independent draft but retires its old grant.
+    current = await get(e, wid)
+    assert current["latest"] == ref and current["delivery"]["state"] == "permission"
+    assert not await delivery.dispatch(e.settings) and not await messages(win)
+    await command(e, wid, "allow_delivery", text="deliver")
     assert await delivery.dispatch(e.settings)
     assert await messages(win) == ["电车停靠在终点"]
 
