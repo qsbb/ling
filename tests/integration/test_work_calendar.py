@@ -96,3 +96,18 @@ async def test_next_period_uses_a_real_future_instant(logged_in, start, complete
     await tick(e, next_time, dict(action="write", text="新一期"))
     item = await get(e, wid)
     assert item["revision"] == 2 and item["spent"] == 3
+
+
+async def test_skipped_midnight_starts_the_next_cycle_at_the_first_real_minute(logged_in):
+    e = logged_in
+    wid = await first(e, "2011-12-29T00:00:17-10:00", zone="Pacific/Apia")
+    now = instant("2011-12-29T00:01:00-10:00")
+    await tick(e, now, dict(action="write", text="岛上的早晨"))
+    item = await get(e, wid)
+    await tick(e, now, dict(action="submit", ref=item["latest"], note="读过"))
+    target = instant("2011-12-31T00:00:00+14:00")
+    assert instant((await get(e, wid))["wake_at"]) == target
+    await tick(e, target - timedelta(microseconds=1))
+    await tick(e, target, dict(action="write", text="新的一天"))
+    item = await get(e, wid)
+    assert item["revision"] == 2 and item["spent"] == 3

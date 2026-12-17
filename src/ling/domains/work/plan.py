@@ -6,7 +6,6 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import select, tuple_
 
-from ling.domains.agenda.timeline import local_minute_instant
 from ling.domains.work.observations import life_summary
 from ling.domains.work.service import (
     Conflict,
@@ -16,6 +15,7 @@ from ling.domains.work.service import (
     refresh_sources,
     update_progress,
 )
+from ling.infra.local_time import resolve_local_minute
 from ling.infra.models import GoalRow, WorkEvent, WorkRow
 
 
@@ -274,9 +274,9 @@ CANDIDATES = 5
 def _occurrence(day, clock, zone):
     """Use the same gap/fold rule as the agenda. Keep sub-minute precision on valid days."""
     minute = clock.hour * 60 + clock.minute
-    instant = local_minute_instant(day, minute, zone.key)
+    instant = resolve_local_minute(day, minute, zone)
     local = instant.astimezone(zone)
-    if (local.hour, local.minute) == (clock.hour, clock.minute):
+    if local.date() == day and (local.hour, local.minute) == (clock.hour, clock.minute):
         instant = instant.replace(second=clock.second, microsecond=clock.microsecond)
     return instant
 

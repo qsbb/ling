@@ -300,6 +300,15 @@ def test_ambiguous_local_time_uses_fold_zero() -> None:
     assert back.utcoffset() == timedelta(hours=-4), "应当取第一次（EDT）"
 
 
+def test_skipped_calendar_date_is_an_empty_window_at_the_first_real_minute() -> None:
+    # The local calendar advanced directly from Dec 29 to Dec 31.
+    day = date(2011, 12, 30)
+    boundary = datetime(2011, 12, 30, 10, tzinfo=UTC)
+    assert display_day_window(day, "Pacific/Apia") == (boundary, boundary)
+    assert display_day_window(day - timedelta(days=1), "Pacific/Apia")[1] == boundary
+    assert display_day_window(day + timedelta(days=1), "Pacific/Apia")[0] == boundary
+
+
 def test_arbitrary_minute_is_allowed() -> None:
     """粒度 1 分钟：03:31 这种非整点也必须能精确落成 UTC。"""
     instant = local_minute_instant(date(2026, 11, 7), 3 * 60 + 31, SHANGHAI)

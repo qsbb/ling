@@ -74,7 +74,7 @@ import re
 import zlib
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -93,6 +93,7 @@ from ling.domains.agenda.intents import (
     ensure_target_window,
 )
 from ling.domains.evidence import fact_eligible_experiences
+from ling.infra.local_time import resolve_local_minute as _local_minute_instant
 from ling.infra.models import (
     INTENTION_KINDS,
     ActorRoutineRow,
@@ -551,26 +552,6 @@ def resolve_zone(name: str | None) -> ZoneInfo:
         return ZoneInfo(name) if name else ZoneInfo("UTC")
     except (ZoneInfoNotFoundError, ValueError):
         return ZoneInfo("UTC")
-
-
-def _local_minute_instant(day: date, minute: int, zone: ZoneInfo) -> datetime:
-    """本地墙钟 ``day + minute`` → UTC 瞬时，处理 DST 的不存在/重复时刻。
-
-    - **不存在**（春季跳变跳过的那一小时）：顺延到该日本地下一个有效分钟；
-    - **重复**（秋季回拨）：取**第一次**出现的瞬时（``fold=0``）并记录在调用方
-      的 offset 里；校验与去重全用 UTC 半开区间，不用 ``HH:MM`` 字符串。
-
-    不能用 ``本地时刻 + 24h`` 求次日边界：DST 当天只有 23 或 25 小时。
-    """
-    naive = datetime.combine(day, time.min) + timedelta(minutes=int(minute))
-    for _ in range(24 * 60):
-        candidate = naive.replace(tzinfo=zone, fold=0)
-        back = candidate.astimezone(UTC).astimezone(zone).replace(tzinfo=None)
-        if back == naive:
-            return candidate.astimezone(UTC)
-        # 这个本地时刻在该日不存在：往后挪一分钟再试。
-        naive += timedelta(minutes=1)
-    raise ValueError(f"本地时刻无法解析：{day} + {minute} 分钟（{zone.key}）")
 
 
 def plan_day_window(plan_day: date, timezone: str) -> tuple[datetime, datetime]:
