@@ -1,0 +1,321 @@
+"""Direct tool attempts. A model proposes one call, the worker owns its actual receipt."""
+
+from __future__ import annotations
+
+from datetime import timedelta
+from difflib import unified_diff
+
+from jsonschema import Draft202012Validator
+from sqlalchemy import select
+
+from ling.capabilities.tools import ToolRisk, ToolSpec, build_default_registry
+from ling.domains.work.service import (
+    artifact,
+    current,
+    digest,
+    ensure,
+    policy,
+    record,
+    serialize,
+    update_progress,
+)
+from ling.infra.db import session_scope
+from ling.infra.models import WorkAttempt, WorkRow, utcnow
+from ling.infra.security import new_id
+from ling.kernel.work import boundaries
+from ling.kernel.work.observations import experience, observe
+from ling.ports.tool_ids import CLOCK_NOW_TOOL_ID
+from ling.settings.service import published_dialogue_policy
+
+INSPECT = "work.inspect"
+
+
+def registry(drafts=None):
+    tools = build_default_registry(include_recall=False)
+
+    async def inspect(args):
+        text = drafts[args["ref"]]
+        lines = text.splitlines()
+        note = f"字符 {len(text)}，非空白字符 {len(''.join(text.split()))}，行数 {len(lines)}"
+        if "compare" in args:
+            old = drafts[args["compare"]]
+            diff = unified_diff(
+                old.splitlines(),
+                lines,
+                fromfile=str(args["compare"]),
+                tofile=str(args["ref"]),
+                lineterm="",
+            )
+            note += "\n" + ("\n".join(diff) or "逐行内容相同")
+        return note
+
+    tools.register(
+        ToolSpec(
+            INSPECT,
+            "1",
+            "统计本事项稿件 ref 的字符和行数，可用 compare 指定另一稿，显示从该稿至 ref 的逐行差异。",
+            ToolRisk.read_only,
+            False,
+            True,
+            model_callable=True,
+            input_schema={
+                "type": "object",
+                "properties": {
+                    name: {"type": "integer", "minimum": 1} for name in ("ref", "compare")
+                },
+                "required": ["ref"],
+                "additionalProperties": False,
+            },
+        ),
+        inspect,
+    )
+    return tools
+
+
+async def menu(db, w, settings):
+    if not (await published_dialogue_policy(db)).tools_enabled:
+        return []
+    selected = {CLOCK_NOW_TOOL_ID}
+    if w.progress.get("latest"):
+        selected.add(INSPECT)
+    return [
+        {
+            "id": spec.tool_id,
+            "version": spec.version,
+            "purpose": spec.description,
+            "schema": {**spec.input_schema, "additionalProperties": False},
+        }
+        for spec in registry().list_model_tools()
+        if spec.tool_id in selected
+    ]
+
+
+async def material(db, w, refs):
+    contents = {}
+    for key in refs:
+        ev = await artifact(db, w, key)
+        if not ev:
+            return None
+        contents[key] = ev.data["body"]
+    return contents
+
+
+async def prepare(db, w, a, d, now, offered):
+    item = next((x for x in offered if x["id"] == d.tool), None)
+    ensure(item and Draft202012Validator(item["schema"]).is_valid(d.args), "工具或参数不可用")
+    refs = [d.args[k] for k in ("ref", "compare") if k in d.args] if d.tool == INSPECT else []
+    ensure(all(type(ref) is int for ref in refs), "稿号必须是整数")
+    drafts = await material(db, w, refs)
+    ensure(drafts is not None, "稿件不可用")
+    ensure(w.spent < w.budget, "工具调用额度不足")
+    call = WorkAttempt(
+        id=new_id("call"),
+        work_id=w.id,
+        revision=w.revision,
+        epoch=w.epoch,
+        runner="tool",
+        state="prepared",
+        created_at=now,
+        expires_at=now + timedelta(minutes=10),
+        package={
+            "tool": d.tool,
+            "args": d.args,
+            "refs": refs,
+            "input_digest": digest(drafts),
+            "definition": digest(item),
+            "policy": a.package["policy"],
+            "permit": a.package["permit"],
+            "focus": a.package["focus"],
+        },
+    )
+    db.add(call)
+    w.state = "tool"
+    w.wake_at = None
+    update_progress(w, tool_attempt=call.id)
+    record(db, w, "tool_registered", {"target": call.id, "tool": d.tool})
+
+
+def attached(w, a):
+    return (
+        w.state == "tool"
+        and w.progress.get("tool_attempt") == a.id
+        and a.epoch == w.epoch
+        and a.revision == w.revision
+    )
+
+
+async def available(db, w, a, settings, now):
+    p = a.package
+    rev, options = await policy(db, w.actor_id)
+    if (
+        not attached(w, a)
+        or not options.enabled
+        or rev != p["policy"]
+        or w.actor_id != settings.actor_id
+        or now >= a.expires_at
+        or (w.deadline and now >= w.deadline)
+        or not p["permit"]
+        or boundaries.permit(settings, w) != p["permit"]
+        or not await current(db, w)
+    ):
+        return None
+    offered = await menu(db, w, settings)
+    if not any(digest(item) == p["definition"] and item["id"] == p["tool"] for item in offered):
+        return None
+    drafts = await material(db, w, p["refs"])
+    return drafts if drafts is not None and digest(drafts) == p["input_digest"] else None
+
+
+async def visible(db, w, a):
+    if a.revision != w.revision or not a.receipt or a.package.get("superseded"):
+        return {}
+    keys = a.package.get("refs", [])
+    drafts = await material(db, w, keys)
+    if drafts is None or digest(drafts) != a.package.get("input_digest"):
+        return {}
+    return a.receipt
+
+
+async def observation(db, w):
+    last = w.progress.get("observation")
+    if not last or "tool_attempt" not in last:
+        return last
+    a = await db.get(WorkAttempt, last["tool_attempt"])
+    if not a or a.work_id != w.id or a.runner != "tool":
+        return None
+    return await visible(db, w, a) or {"outcome": "unavailable"}
+
+
+async def settle(db, w, a, now, state, receipt=None):
+    a.state = state
+    if w.state == "forgotten":
+        return
+    if not attached(w, a):
+        record(db, w, "tool_late", {"target": a.id, "state": state})
+        return
+    w.state = "ready"
+    w.wake_at = now
+    if w.deadline and now >= w.deadline:
+        w.state = "expired"
+        w.wake_at = None
+    p = a.package
+    a.receipt = {
+        "call": a.id,
+        "tool": p["tool"],
+        "outcome": state,
+        "refs": p["refs"],
+        **(receipt or {}),
+    }
+    if w.state == "ready":
+        observe(
+            w,
+            {"tool_attempt": a.id},
+            progress=state == "succeeded",
+            basis=[p["tool"], p["args"], p["input_digest"]],
+        )
+    kind = "tool_blocked" if state in {"denied", "budget"} else "tool_result"
+    ev = record(db, w, kind, {"target": a.id, "state": state, "digest": digest(a.receipt)})
+    if state == "succeeded":
+        await experience(db, w, a, now, "已核对稿件" if p["tool"] == INSPECT else "已查阅时间", ev)
+
+
+async def busy(db, actor, now):
+    return (
+        await db.scalar(
+            select(WorkAttempt.id)
+            .join(WorkRow, WorkRow.id == WorkAttempt.work_id)
+            .where(
+                WorkRow.actor_id == actor,
+                WorkAttempt.runner == "tool",
+                WorkAttempt.state == "active",
+                WorkAttempt.expires_at > now,
+            )
+            .limit(1)
+        )
+        is not None
+    )
+
+
+async def reserve(settings, now):
+    async with session_scope() as db:
+        await serialize(db, settings.actor_id)
+        if await busy(db, settings.actor_id, now) or await db.scalar(
+            select(WorkRow.id)
+            .where(
+                WorkRow.actor_id == settings.actor_id,
+                WorkRow.state == "thinking",
+                WorkRow.wake_at > now,
+            )
+            .limit(1)
+        ):
+            return None
+        entry = (
+            await db.execute(
+                select(WorkRow, WorkAttempt)
+                .join(WorkAttempt, WorkAttempt.work_id == WorkRow.id)
+                .where(
+                    WorkRow.actor_id == settings.actor_id,
+                    WorkAttempt.runner == "tool",
+                    (WorkAttempt.state == "prepared")
+                    | (
+                        WorkAttempt.state.in_(("active", "stopping", "approval"))
+                        & (WorkAttempt.expires_at <= now)
+                    ),
+                )
+                .order_by(WorkAttempt.created_at)
+                .limit(1)
+                .with_for_update(of=WorkRow, skip_locked=True)
+            )
+        ).first()
+        if not entry:
+            return None
+        w, a = entry
+        if a.state in {"active", "stopping"}:
+            await settle(db, w, a, now, "unknown")
+            return a, None
+        drafts = await available(db, w, a, settings, now)
+        if drafts is None or w.spent >= w.budget:
+            await settle(db, w, a, now, "denied" if drafts is None else "budget")
+            return a, None
+        focus = await boundaries.attention(db, w.actor_id, now)
+        if focus is None:
+            return None
+        if focus != a.package["focus"]:
+            await settle(db, w, a, now, "denied")
+            return a, None
+        w.spent += 1
+        a.state = "active"
+        a.expires_at = now + timedelta(seconds=60)
+        record(db, w, "tool_started", {"target": a.id})
+        return a, drafts
+
+
+async def dispatch(settings, *, clock=utcnow):
+    claimed = await reserve(settings, clock())
+    if not claimed:
+        return False
+    call, drafts = claimed
+    if drafts is None:
+        return True
+    p = call.package
+    tools = registry(drafts)
+    spec = tools.spec(p["tool"])
+    result = await tools.call_untruncated(p["tool"], p["args"], internal_call_id=call.id)
+    async with session_scope() as db:
+        w = await db.get(WorkRow, call.work_id, with_for_update=True)
+        a = await db.get(WorkAttempt, call.id)
+        now = clock()
+        if a.state not in {"active", "stopping"}:
+            return True
+        if a.state != "active" or await available(db, w, a, settings, now) is None:
+            await settle(db, w, a, now, "discarded")
+            return True
+        limit = spec.model_result_chars
+        receipt = {
+            "data": result.output[:limit],
+            "truncated": len(result.output) > limit,
+            "untrusted": result.untrusted,
+            "observed_at": result.observed_at.isoformat(),
+        }
+        await settle(db, w, a, now, result.outcome.value, receipt)
+    return True

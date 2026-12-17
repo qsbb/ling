@@ -12,7 +12,7 @@ from ling.domains.agenda.timeline import resolve_plan_timezone
 from ling.domains.work import jobs, service
 from ling.domains.work.contracts import Command, Options, Request
 from ling.infra.models import WorkEvent, WorkPolicy, WorkRow
-from ling.kernel.work import boundaries, external
+from ling.kernel.work import boundaries, calls, external
 
 
 def no_cache(response: Response):
@@ -130,23 +130,27 @@ async def detail(wid: str, db: DbSession, auth: OwnerAuth, settings: SettingsDep
         discrepancies=w.progress.get("discrepancies", []),
         requirements=w.requirements,
         plan=w.progress.get("plan", []),
-        attempts=[
-            dict(
-                id=a.id,
-                runner=a.runner,
-                state=a.state,
-                revision=a.revision,
-                expires_at=a.expires_at,
-                receipt=a.receipt
-                if a.runner in {"self", "delivery"} or await external.authorized(db, w, a)
-                else {},
-                proposal=a.package
-                if a.state == "approval" and await external.authorized(db, w, a)
-                else None,
-            )
-            for a in await service.attempts(db, w)
-        ],
+        attempts=[await attempt_view(db, w, a) for a in await service.attempts(db, w)],
     )
+
+
+async def attempt_view(db, w, a):
+    view = dict(
+        id=a.id,
+        runner=a.runner,
+        state=a.state,
+        revision=a.revision,
+        expires_at=a.expires_at,
+        receipt={},
+        proposal=None,
+    )
+    if a.runner == "tool":
+        view.update(tool=a.package.get("tool"), receipt=await calls.visible(db, w, a))
+    elif a.runner in {"self", "delivery"} or await external.authorized(db, w, a):
+        view["receipt"] = a.receipt
+        if a.state == "approval":
+            view["proposal"] = a.package
+    return view
 
 
 @router.get("/work/{wid}/events")

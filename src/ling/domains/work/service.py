@@ -532,6 +532,7 @@ async def control(db, w, c: Command, key, *, message=None, now=None, delivery_pe
         "forget",
         "cancel_notice",
         "stop_child",
+        "stop_tool",
     }
     ensure(emergency or w.cursor == c.expected)
     if not emergency and act not in {"reconcile", "refresh", "revise"}:
@@ -573,8 +574,20 @@ async def control(db, w, c: Command, key, *, message=None, now=None, delivery_pe
     target = next((a for a in dispatches if a.id == c.target), None)
     if act == "refresh":
         ensure(await refresh_sources(db, w, now), "当前不能更新材料，请先核对状态")
+    elif act == "stop_tool":
+        if not target or target.runner != "tool":
+            raise Conflict("工具调用不存在")
+        ensure(
+            target.state in RUNNING
+            and w.state == "tool"
+            and w.progress.get("tool_attempt") == target.id
+        )
+        interrupt(target)
+        w.state = "ready"
+        w.wake_at = now
+        update_progress(w, observation={"tool": target.package["tool"], "outcome": target.state})
     elif act in {"approve", "decline", "stop_child"}:
-        if not target or target.runner in {"self", "delivery"}:
+        if not target or target.runner in {"self", "delivery", "tool"}:
             raise Conflict("委派不存在")
         if act == "approve":
             ensure(not w.progress.get("external_blocked"), "已撤回外送")
@@ -639,7 +652,7 @@ async def control(db, w, c: Command, key, *, message=None, now=None, delivery_pe
             w.delivery = {**w.delivery, "state": "cancelled"}
     elif act == "withdraw":
         for a in dispatches:
-            if a.runner not in {"self", "internal", "delivery"}:
+            if a.runner not in {"self", "internal", "delivery", "tool"}:
                 interrupt(a)
         update_progress(w, external_blocked=True)
         reconsider(w, dispatches, now)

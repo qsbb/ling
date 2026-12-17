@@ -7,6 +7,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    JsonValue,
     StringConstraints,
     field_validator,
     model_validator,
@@ -90,6 +91,7 @@ class Command(Strict):
         "approve",
         "decline",
         "stop_child",
+        "stop_tool",
         "extend",
         "reconcile",
         "refresh",
@@ -124,6 +126,7 @@ class Decision(Strict):
         "stop",
         "plan",
         "search",
+        "invoke",
         "delegate",
         "dismiss",
         "review",
@@ -140,5 +143,7 @@ class Decision(Strict):
     target: str | None = Field(default=None, max_length=64)
     condition: Literal["input", "children", "goal_changed"] | None = None
     accept: bool | None = Field(default=None, strict=True)
+    tool: str | None = Field(default=None, min_length=1, max_length=96)
+    args: dict[str, JsonValue] = Field(default_factory=dict, max_length=48)
     check_for: Literal["present", "absent", "inspect"] = "present"
     explanation: Short | None = None

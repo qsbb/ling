@@ -45,7 +45,7 @@ async def available(db, w):
 async def invalidate(db, w):
     for a in await attempts(db, w):
         if (
-            a.runner in {"self", "delivery"}
+            a.runner in {"self", "delivery", "tool"}
             or a.revision != w.revision
             or a.package.get("superseded")
         ):
@@ -60,7 +60,7 @@ async def context(db, w):
     result = []
     for a in rows:
         if (
-            a.runner in {"self", "delivery"}
+            a.runner in {"self", "delivery", "tool"}
             or a.revision != w.revision
             or a.epoch != w.epoch
             or not plan.matches(w, a)
@@ -122,7 +122,7 @@ async def manage(db, w, d, now, *, permit):
         if d.runner != "internal":
             ensure(
                 not any(
-                    a.runner not in {"internal", "delivery", "self"}
+                    a.runner not in {"internal", "delivery", "self", "tool"}
                     and a.state in UNKNOWN
                     and (
                         (d.step and d.step == a.package.get("step"))
@@ -142,7 +142,7 @@ async def manage(db, w, d, now, *, permit):
             a
             for a in all_attempts
             if a.state in {"prepared", "active", "approval", "question", "returned"}
-            and a.runner not in {"self", "delivery"}
+            and a.runner not in {"self", "delivery", "tool"}
         ]
         ensure(
             len(peers) < 8
@@ -183,7 +183,7 @@ async def manage(db, w, d, now, *, permit):
     ensure(
         a
         and a.work_id == w.id
-        and a.runner not in {"self", "delivery"}
+        and a.runner not in {"self", "delivery", "tool"}
         and a.epoch == w.epoch
         and a.revision == w.revision
         and plan.matches(w, a)
@@ -221,7 +221,7 @@ async def valid(db, w, a, settings, now):
         and a.revision == w.revision
         and plan.matches(w, a)
         and w.state
-        in {"ready", "thinking", "children", "input", "budget", "goal_changed", "review"}
+        in {"ready", "thinking", "children", "input", "budget", "goal_changed", "review", "tool"}
         and a.expires_at > now
         and a.package.get("permit") is not None
         and boundaries.permit(settings, w) == a.package["permit"]
@@ -249,7 +249,7 @@ async def reserve(settings, now):
             .join(WorkAttempt, WorkAttempt.work_id == WorkRow.id)
             .where(
                 WorkRow.actor_id == settings.actor_id,
-                WorkAttempt.runner.notin_(["self", "delivery"]),
+                WorkAttempt.runner.notin_(["self", "delivery", "tool"]),
                 (WorkAttempt.state == "prepared")
                 | (
                     (WorkAttempt.expires_at <= now)
