@@ -160,6 +160,9 @@ async def _append(
     if (
         reply and reply.window_id == window.id and reply.turn_id == source.turn_id
         and reply.role == "actor" and not reply.context_sources and not reply.recovery_record_only
+        # A confirmed prefix is useful in chat, but can grow after a late
+        # receipt. Pinning its digest would retire the entire user batch.
+        and reply.pending_group_delivery is None
         and ((window.channel == "web" and reply.output_modality == "text") or reply.delivery_confirmed_at is not None)
         and reply.text.strip() and len(reply.text) <= MAX_SOURCE_LENGTH
     ):

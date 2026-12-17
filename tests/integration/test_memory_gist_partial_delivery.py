@@ -225,3 +225,57 @@ async def test_worker_can_confirm_the_same_private_part_without_resending(
         assert row.delivery_confirmed_at
         assert (SECOND in row.text) is (failed == 2 and not invalid)
     await history(env, window_id, first=invalid != "withdrawn", second=failed == 2 and not invalid)
+
+
+@pytest.mark.parametrize("retry", [False, True])
+async def test_finishing_a_reply_cannot_invalidate_an_existing_user_memory(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch, retry: bool,
+) -> None:
+    from ling.infra.gist_privacy import available_batch
+    from ling.infra.models import MemoryGistBatch, OutboxEvent
+    from tests.integration.test_memory_gists import RAW, TITLE, Router, latest
+
+    env = logged_in
+    fake = _FakeOneBot(fail_sends={2} if retry else set())
+    _install(env, fake)
+    await _bind(env)
+    await _publish(env, {"memory": {"gist_mode": "active"}})
+    result, router = await _post_with_text(env, BODY, RAW, message_id=869)
+    window_id = await origin(result)
+    assert result["delivered"] is not retry and fake.texts() == [FIRST, SECOND]
+    async with session_scope() as db:
+        event = (await db.scalars(select(OutboxEvent).where(OutboxEvent.topic == "memory.extract"))).one()
+        assert event.payload["window_id"] == window_id and event.payload["read_confirmed_reply"]
+    await worker.handle_memory_extract(event.payload)
+    proposals = Router()
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", proposals)
+    payload = await latest()
+    await worker.handle_memory_gist(payload)
+    observed = [m["text"] for m in proposals.calls[0]["messages"]]
+    assert observed[0] == RAW
+
+    async def still_visible():
+        async with session_scope() as db:
+            assert await db.scalar(select(MemoryGistBatch.id).where(
+                MemoryGistBatch.id == payload["batch_id"], available_batch(),
+            ))
+        graph = await env.client.get("/v1/memory/graph?part=events")
+        assert graph.status_code == 200 and TITLE in graph.text and RAW not in graph.text
+
+    await still_visible()
+    if retry:
+        assert all(SECOND not in text for text in observed)
+        again = await _post(env, _event_body(RAW, message_id=869))
+        assert again["delivered"] and fake.texts() == [FIRST, SECOND, SECOND]
+        assert router.generation_calls == 1
+        await still_visible()
+    assert observed == ([RAW] if retry else [RAW, BODY])
+    async with session_scope() as db:
+        user = (await db.scalars(select(Message).where(
+            Message.window_id == window_id, Message.role == "user",
+        ))).one()
+        user.text = "改过的内容"
+        await db.flush()
+        assert await db.scalar(select(MemoryGistBatch.id).where(
+            MemoryGistBatch.id == payload["batch_id"], available_batch(),
+        )) is None
