@@ -76,7 +76,7 @@ async def run(
             return
         if lease and not await lease.valid(db, topic=TOPIC, lock=False):
             return
-        if cfg.memory.gist_mode == "off":
+        if not cfg.memory.can_consolidate:
             return
         if not router or not cfg.resolve_profile("memory.extract").usable:
             raise RuntimeError("记忆整理模型未就绪")
@@ -149,7 +149,7 @@ async def run(
         if not live:
             return
         current = await config(db).effective()
-        if current.memory.gist_mode == "off":
+        if not current.memory.can_consolidate:
             return
         if current.revision != cfg.revision or persona != await reflection.reflection_persona(
             db, live.persona_id, group=group,

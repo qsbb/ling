@@ -697,9 +697,10 @@ async def recall(
         entity_ids, diag.assertion_paths,
     )
     use_gists = service.policy.gist_mode == "active"
+    records_on_request = service.policy.records_on_request
     candidates = []
     for row in rows:
-        if use_gists and row.kind == "episode":
+        if records_on_request and row.kind == "episode":
             continue
         if row.visibility not in allowed or service._retention_expired(row, now):
             continue
@@ -713,7 +714,7 @@ async def recall(
                 continue
         candidates.append(row)
 
-    episode_rows = [] if use_gists else list((await session.execute(select(MemoryEpisode).where(
+    episode_rows = [] if records_on_request else list((await session.execute(select(MemoryEpisode).where(
         MemoryEpisode.subject_id.in_(subjects), MemoryEpisode.archived_at.is_(None), active_source(MemoryEpisode),
     ).order_by(MemoryEpisode.occurred_at.desc(), MemoryEpisode.id.asc()).limit(_EPISODE_LIMIT))).scalars())
     diag.episode_fetched = len(episode_rows)

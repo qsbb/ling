@@ -1023,8 +1023,8 @@ class ContextCompiler:
         quoted = reply_reference.message if reply_reference is not None else None
         low_information = should_skip_automatic_recall(user_text)
         explicit_facts = fact_query(user_text)
-        use_gists = self._memory_policy.gist_mode == "active"
-        explicit_originals = requests_wording(user_text) if use_gists else asks_for_originals(user_text)
+        records_on_request = self._memory_policy.records_on_request
+        explicit_originals = requests_wording(user_text) if records_on_request else asks_for_originals(user_text)
         earlier_conversation = asks_for_earlier_conversation(user_text)
         light_turn = low_information and not (
             earlier_conversation or explicit_originals or explicit_facts
@@ -1036,7 +1036,7 @@ class ContextCompiler:
             history_scope = "nearby"
         elif opens_new_topic(user_text):
             history_scope = "greeting" if low_information else "opening"
-        elif earlier_conversation and not use_gists:
+        elif earlier_conversation and not records_on_request:
             history_scope = "earlier"
         elif low_information:
             history_scope = "nearby"
@@ -2414,7 +2414,7 @@ class ContextCompiler:
         for message in usable:
             if message.turn_id and original_text[message.message_id] == message.text:
                 history_roles.setdefault(message.turn_id, set()).add(message.role)
-        if use_gists:
+        if records_on_request:
             seen_sources = {
                 f"message:{m.message_id}" for m in usable if original_text[m.message_id] == m.text
             }
@@ -2473,7 +2473,7 @@ class ContextCompiler:
                     experience = await search_originals(
                         self._session, window=window_row, subject_id=subject_id, query=query,
                         earliest=asks_for_earliest(user_text), retention_days=self._memory_policy.max_retention_days,
-                        anchor_only=use_gists,
+                        anchor_only=records_on_request,
                         group_source_ids=snapshot.whole_group_source_ids, current_turn_id=current_turn_id,
                     )
                 if topic_boundaries:
@@ -3057,7 +3057,7 @@ class ContextCompiler:
             ref for contribution in contributions if contribution.lane == "short_memory"
             for ref in contribution.source_event_ids if ref.startswith("gist:")
         )
-        if use_gists and experience is not None and experience.items:
+        if records_on_request and experience is not None and experience.items:
             context_sources.update(experience_refs & injected)
         for contribution in contributions:
             if contribution.lane == "relationship":

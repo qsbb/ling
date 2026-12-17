@@ -45,6 +45,7 @@ DEFAULTS = {
     "max_retention_days": 3650,
     "max_injected_memories": 3,
     "gist_mode": "off",
+    "gist_processing": True,
     "shared_events": "enabled",
 }
 
@@ -163,6 +164,7 @@ async def test_memory_roundtrip(logged_in: TestEnv) -> None:
         "max_retention_days": 180,
         "max_injected_memories": 5,
         "gist_mode": "active",
+        "gist_processing": True,
         "shared_events": "enabled",
     }
 

@@ -145,7 +145,17 @@ class MemoryPolicy:
     # 每轮自动带入的旧记忆上限。0 关闭自动召回。
     max_injected_memories: int = 3
     shared_events: Literal["off", "shadow", "enabled"] = "enabled"
-    gist_mode: Literal["off", "shadow", "active"] = "off"
+    gist_mode: Literal["off", "shadow", "active", "records"] = "off"
+    gist_processing: bool = True
+
+    @property
+    def can_consolidate(self) -> bool:
+        return self.gist_processing and self.gist_mode in {"shadow", "active"}
+
+    @property
+    def records_on_request(self) -> bool:
+        """Once switched, neither normal reads nor rollback may expose raw episodes."""
+        return self.gist_mode in {"active", "records"}
 
 
 @dataclass(frozen=True)

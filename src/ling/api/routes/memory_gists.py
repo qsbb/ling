@@ -63,7 +63,7 @@ class Consolidate(BaseModel):
 @router.post("/refresh")
 async def refresh(body: Consolidate, auth: SameOriginWrite, session: DbSession) -> dict:
     policy = await published_memory_policy(session)
-    if policy.gist_mode == "off":
+    if not policy.can_consolidate:
         raise _missing()
     operation = library.retry_pending if body.action == "retry" else library.prepare_history
     return {"queued": await operation(session, auth.user.subject_id, policy)}
@@ -81,7 +81,7 @@ async def preview_history(auth: CurrentAuth, session: DbSession, response: Respo
 
     _private(response)
     policy = await published_memory_policy(session)
-    if policy.gist_mode == "off":
+    if policy.gist_mode not in {"active", "shadow"}:
         raise _missing()
     return await preview(session, auth.user.subject_id, policy)
 
@@ -90,7 +90,7 @@ async def preview_history(auth: CurrentAuth, session: DbSession, response: Respo
 async def history(body: Scan, auth: SameOriginWrite, session: DbSession) -> dict:
     from ling.domains.memory.gist_history import control
 
-    if body.action in {"start", "resume"} and (await published_memory_policy(session)).gist_mode == "off":
+    if body.action in {"start", "resume"} and not (await published_memory_policy(session)).can_consolidate:
         raise _missing()
     result = await control(session, auth.user.subject_id, body.action, body.run)
     if result is None:
@@ -235,5 +235,6 @@ async def change(key: str, body: Change, auth: SameOriginWrite, session: DbSessi
     batch.processed = batch.version
     batch.recent = batch.recent_until = None
     batch.sealed = True
-    await queue_period(session, batch)
+    if (await published_memory_policy(session)).can_consolidate:
+        await queue_period(session, batch)
     return {"revision": batch.version}

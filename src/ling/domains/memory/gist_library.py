@@ -38,6 +38,8 @@ async def page(
     db: AsyncSession, subject: str, policy: MemoryPolicy, *, limit: int, offset: int, query: str = "",
     start: datetime | None = None, end: datetime | None = None,
 ) -> dict:
+    if policy.gist_mode != "active":
+        return {"items": [], "total": 0, "offset": offset, "limit": limit, "has_more": False, "pending": 0}
     stmt = select(Gist, Batch).join(Batch, Batch.id == Gist.batch_id).where(
         *visible(subject, policy), not_folded(subject, policy.max_retention_days),
     )
@@ -77,6 +79,7 @@ async def graph_page(
     } for item in data["items"]]
     result = {
         "graph_version": "gist-v1", "pending": data["pending"], "generated_at": None, "events": events,
+        "gist_mode": policy.gist_mode, "gist_processing": policy.can_consolidate,
         "total_events": data["total"], "limit": limit, "offset": offset, "has_more": data["has_more"],
         "state": state,
     }

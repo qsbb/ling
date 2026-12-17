@@ -497,7 +497,7 @@ export interface ValidationIssue {
   severity?: 'error' | 'warning';
 }
 
-export type GistMode = 'off' | 'shadow' | 'active';
+export type GistMode = 'off' | 'shadow' | 'active' | 'records';
 
 export interface GistHistory {
   state: 'idle' | 'running' | 'paused' | 'complete' | 'cancelled';
@@ -529,6 +529,7 @@ export interface GistSource {
 
 export interface MemoryPolicy {
   gist_mode?: GistMode;
+  gist_processing?: boolean;
   relative_score_floor: number;
   rerank_top_n: number;
   recency_half_life_days: number;
@@ -741,6 +742,8 @@ export interface MemoryGraphTheme {
 
 export interface MemoryGraphResponse {
   pending?: number;
+  gist_mode?: GistMode;
+  gist_processing?: boolean;
   graph_version: string;
   generated_at: string | null;
   state: MemoryGraphState;

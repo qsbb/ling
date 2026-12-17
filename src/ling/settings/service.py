@@ -984,10 +984,26 @@ class ConfigService:
             )
         # 旧版的保存草稿与发布是两次请求。期间新增的清单项也可能已被停用或设限。
         # 只有发布草稿走此检查，回滚到曾经生效的修订仍按原快照还原。
-        if row.state == "draft":
-            active = await self.published_revision()
-            if active is not None:
+        active = await self.published_revision()
+        if active is not None:
+            if row.state == "draft":
                 _check_removed_models(active.payload.get("providers", []), row.payload)
+            previous = _memory_policy(active.payload.get("memory"))
+            requested = _memory_policy(row.payload.get("memory"))
+            if previous.records_on_request and not requested.records_on_request:
+                # A legacy rollback can restore the rest of the configuration safely.
+                # Preserve the old revision, including any encrypted provider settings.
+                safe = {**row.payload, "memory": _merge_memory(row.payload.get("memory"), {"gist_mode": "records"})}
+                if row.state == "draft":
+                    row.payload = safe
+                else:
+                    row = ConfigRevision(
+                        id=new_id("cfg"), revision=await self._next_revision_number(), state="draft",
+                        payload=safe, validation_errors=[], created_by=published_by,
+                        note=f"回退至修订 {revision}，仅在明确查阅时展示记忆原件",
+                    )
+                    self._session.add(row)
+                    await self._session.flush()
         await lock_dialogue_config(self._session, changed=True)
         await self._session.execute(
             update(ConfigRevision)
@@ -1003,7 +1019,7 @@ class ConfigService:
         return row.revision
 
     async def rollback(self, to_revision: int) -> int:
-        """回滚 = 把历史修订重新发布为当前生效（不复制 payload 内容）。"""
+        """重新发布历史修订。旧版会恢复原句展示时，发布保留按需查阅的新修订。"""
         return await self.publish(to_revision)
 
     async def set_active_persona(self, persona_id: str, *, changed_by: str | None = None) -> int:
@@ -1804,7 +1820,8 @@ def _memory_policy(raw: object) -> MemoryPolicy:
     mode = data.get("shared_events")
     gist_mode = data.get("gist_mode")
     return MemoryPolicy(
-        gist_mode=gist_mode if gist_mode in ("off", "shadow", "active") else defaults.gist_mode,
+        gist_mode=gist_mode if gist_mode in ("off", "shadow", "active", "records") else defaults.gist_mode,
+        gist_processing=data.get("gist_processing", True) is True,
         shared_events=mode if mode in ("off", "shadow", "enabled") else defaults.shared_events,
         relative_score_floor=_clamp(
             "relative_score_floor",
@@ -1845,11 +1862,12 @@ def _policy_to_dict(policy: MemoryPolicy) -> dict[str, float | int | str]:
         "max_injected_memories": policy.max_injected_memories,
         "shared_events": policy.shared_events,
         "gist_mode": policy.gist_mode,
+        "gist_processing": policy.gist_processing,
     }
 
 
 def _merge_memory(current: object, patch: dict) -> dict:
-    return _merge_fields(current, patch, _MEMORY_BOUNDS, frozenset({"shared_events", "gist_mode"}))
+    return _merge_fields(current, patch, _MEMORY_BOUNDS, frozenset({"shared_events", "gist_mode", "gist_processing"}))
 
 
 async def published_group_reply_delivery_enabled(session: AsyncSession) -> bool:

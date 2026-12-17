@@ -952,7 +952,7 @@ async def handle_memory_extract(payload: dict) -> None:
                     )
 
                     if (
-                        service.policy.gist_mode != "off" and source_visibility == window.visibility
+                        service.policy.can_consolidate and source_visibility == window.visibility
                         and is_group == is_group_visibility(window.visibility)
                     ):
                         from ling.domains.memory.gist_store import schedule

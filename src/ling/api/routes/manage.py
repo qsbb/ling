@@ -287,7 +287,7 @@ async def list_memory(
 
         response.headers["Cache-Control"] = "private, no-store"
         policy = await published_memory_policy(session)
-        if policy.gist_mode == "active" and not (records or memory_id or source or object_id or kind or conversation_scope):
+        if policy.records_on_request and not (records or memory_id or source or object_id or kind or conversation_scope):
             return {
                 "memories": [], "limit": limit, "total": 0, "has_more": False, "include": include,
                 "gists": await page(session, auth.user.subject_id, policy, limit=limit, offset=offset, query=query),
@@ -299,8 +299,8 @@ async def list_memory(
             actor_id=settings.actor_id, allow_actor_private=auth.user.role == "owner",
         )
 
-        if policy.gist_mode == "active":
-            result["gist_mode"] = "active"
+        if policy.records_on_request:
+            result["gist_mode"] = policy.gist_mode
         return result
 
     effective = include or "active"

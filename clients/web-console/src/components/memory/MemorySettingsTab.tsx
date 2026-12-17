@@ -68,6 +68,8 @@ export interface MemorySettingsTabProps {
 
 export function MemorySettingsTab({ onBack }: MemorySettingsTabProps): React.ReactElement {
   const [mode, setMode] = useState<GistMode>('off');
+  const [processing, setProcessing] = useState(true);
+  const [protectedRecords, setProtectedRecords] = useState(false);
   return (
     <div className="mem-settings mem-tab-narrow" data-testid="mem-settings">
       <details className="mem-policy-status" data-testid="mem-policy-status">
@@ -101,19 +103,42 @@ export function MemorySettingsTab({ onBack }: MemorySettingsTabProps): React.Rea
         hint="修改后先保存为草稿并发布，下一轮对话与下一次后台整理生效，出错可回滚。"
         fields={POLICY_FIELDS}
         section="memory"
-        onConfigLoaded={config => setMode(config.memory.gist_mode ?? 'off')}
-        extraValues={() => ({ gist_mode: mode })}
+        onConfigLoaded={config => {
+          const published = config.memory.gist_mode ?? 'off';
+          setMode(published);
+          setProtectedRecords(published === 'active' || published === 'records');
+          setProcessing(config.memory.gist_processing ?? true);
+        }}
+        extraValues={() => ({ gist_mode: mode, gist_processing: processing })}
         sections={({ saving }) => (
-          <label className="memory-form__row">
-            <span>私聊经历</span>
-            <select aria-label="私聊经历" disabled={saving} value={mode}
-              onChange={event => setMode(event.target.value as GistMode)}>
-              <option value="off">关闭</option>
-              <option value="shadow">仅后台整理</option>
-              <option value="active">在星图和对话中使用</option>
-            </select>
-            <small>连续模式下，已授权的本人账号可以接续大意。群聊仅使用本群全员可见的材料。旧记录需手动整理。</small>
-          </label>
+          <>
+            <label className="memory-form__row">
+              <span>经历记忆</span>
+              <select aria-label="经历记忆" disabled={saving} value={mode}
+                onChange={event => setMode(event.target.value as GistMode)}>
+                {!protectedRecords && <option value="off">关闭</option>}
+                {!protectedRecords && <option value="shadow">仅后台整理</option>}
+                <option value="active">在星图和对话中使用</option>
+                <option value="records">仅按需查阅记录</option>
+              </select>
+              <small>{mode === 'records'
+                ? '停止整理和使用经历大意。仍可查证原话，也会保留近期对话与有效事实。'
+                : mode === 'active'
+                  ? '切换后，回滚也不会恢复自动展示原句。已授权的本人账号可在连续模式接续大意，群聊只用本群共同可见的材料。'
+                  : mode === 'shadow' ? '只在后台生成大意，星图和对话仍沿用原有记忆。' : '沿用原有记忆。'}</small>
+            </label>
+            {(mode === 'active' || mode === 'shadow') && (
+              <label className="memory-form__row">
+                <span>后台整理</span>
+                <select aria-label="后台整理" disabled={saving} value={processing ? 'on' : 'pause'}
+                  onChange={event => setProcessing(event.target.value === 'on')}>
+                  <option value="on">整理新对话</option>
+                  <option value="pause">暂停整理</option>
+                </select>
+                <small>{processing ? '旧记录可在星图中手动整理。' : '保留已有经历，暂停新增和回填。'}</small>
+              </label>
+            )}
+          </>
         )}
         onBack={onBack}
         backLabel="返回记忆内容"

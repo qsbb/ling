@@ -138,7 +138,7 @@ export function MemoryListSection({
   }, [onRequestObjects, showFilters, surface]);
 
   const [selectedView, setView] = useState<'stars' | 'list'>(defaultView);
-  const recordsOnly = state.data?.gist_mode === 'active';
+  const recordsOnly = state.data?.gist_mode === 'active' || state.data?.gist_mode === 'records';
   const view = recordsOnly ? 'list' : selectedView;
   useEffect(() => {
     if (defaultView === 'list') setView('list');

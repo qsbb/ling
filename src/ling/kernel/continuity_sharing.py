@@ -191,7 +191,7 @@ async def _owns_target(session: AsyncSession, *, window: Window, subject_id: str
 
 async def activity_candidates(session: AsyncSession, *, actor_id: str, now: datetime) -> list[Candidate]:
     policy = await published_memory_policy(session)
-    if policy.max_injected_memories <= 0:
+    if policy.max_injected_memories <= 0 or policy.gist_mode == "records":
         return []
     candidates: list[Candidate] = []
     seen: set[tuple[str, str]] = set()
@@ -235,7 +235,7 @@ async def share_evidence(
     if not await contact_grant_current(session, row, now):
         return None
     policy = await published_memory_policy(session)
-    if policy.max_injected_memories <= 0:
+    if policy.max_injected_memories <= 0 or policy.gist_mode == "records":
         return None
     items = await _source(
         session, actor_id=row.actor_id, now=now, retention=policy.max_retention_days,

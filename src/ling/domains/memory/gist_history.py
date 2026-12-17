@@ -110,7 +110,7 @@ async def advance(db: AsyncSession, payload: dict, policy: MemoryPolicy) -> None
     row = await db.get(Sweep, subject, with_for_update=True, populate_existing=True)
     if not row or row.state != "running" or row.run_id != payload["sweep"] or row.step != payload.get("step"):
         return
-    if policy.gist_mode == "off" or not await _available(db, subject):
+    if not policy.can_consolidate or not await _available(db, subject):
         row.state = "paused"
         return
     query = _eligible(subject, policy, row.through)

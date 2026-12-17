@@ -68,7 +68,7 @@ async def run(
 
     async with session_scope() as db:
         cfg = await config(db).effective()
-        if cfg.memory.gist_mode == "off" or not await valid(db):
+        if not cfg.memory.can_consolidate or not await valid(db):
             return
         root = await db.scalar(select(Batch).where(
             Batch.id == payload["period"], Batch.version == payload["version"],

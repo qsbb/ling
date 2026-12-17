@@ -708,14 +708,22 @@ describe('记忆工作区：独立浏览器验收', () => {
     expect(await field.getAttribute('min')).toBe('0');
     expect(await field.getAttribute('max')).toBe('12');
     await field.fill('0');
-    const mode = page.getByRole('combobox', { name: '私聊经历' });
+    const mode = page.getByRole('combobox', { name: '经历记忆' });
     await mode.selectOption('active');
+    const processing = page.getByRole('combobox', { name: '后台整理' });
+    await processing.selectOption('pause');
     await page.getByRole('button', { name: '保存并发布' }).click();
     await expect.poll(() => published.max_injected_memories, { timeout: WAIT }).toBe(0);
     await page.reload({ waitUntil: 'domcontentloaded' });
     await visible(field);
     expect(await field.inputValue()).toBe('0');
     expect(await mode.inputValue()).toBe('active');
+    expect(await processing.inputValue()).toBe('pause');
+    expect(await mode.locator('option[value="off"]').count()).toBe(0);
+    await mode.selectOption('records');
+    await page.getByRole('button', { name: '保存并发布' }).click();
+    await expect.poll(() => (published as { gist_mode?: string }).gist_mode).toBe('records');
+    expect(await processing.count()).toBe(0);
   }, CASE_TIMEOUT);
 
   for (const mobile of [false, true]) {

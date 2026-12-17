@@ -79,7 +79,7 @@ async def graph(
     await disable_memory_read_jit(session)
     response.headers["Cache-Control"] = "private, no-store"
     policy = await published_memory_policy(session)
-    if policy.gist_mode == "active":
+    if policy.records_on_request:
         return await gist_library.graph_page(
             session, auth.user.subject_id, policy, limit=limit, offset=offset,
             start=from_at, end=to_at, part=part,
@@ -100,7 +100,7 @@ async def event(event_id: str, auth: CurrentAuth, session: DbSession, response: 
     await disable_memory_read_jit(session)
     response.headers["Cache-Control"] = "private, no-store"
     policy = await published_memory_policy(session)
-    if policy.gist_mode == "active":
+    if policy.records_on_request:
         key, _, revision = event_id.rpartition("-r")
         row = await gist_library.find(session, auth.user.subject_id, policy, key)
         if not row or str(row[1].version) != revision:
@@ -131,7 +131,7 @@ async def theme(
 ) -> dict:
     _validate_range(from_at, to_at)
     await disable_memory_read_jit(session)
-    if (await published_memory_policy(session)).gist_mode == "active":
+    if (await published_memory_policy(session)).records_on_request:
         raise LingError(ErrorCode.not_found, "这个主题暂时不可用", status_code=404)
     result = await read_theme(
         session, subject_id=auth.user.subject_id, theme_id=theme_id, from_at=from_at, to_at=to_at,
@@ -148,7 +148,7 @@ async def rebuild(
     session: DbSession,
 ) -> dict:
     """Synchronously rebuild the derived graph for the logged-in subject."""
-    if (await published_memory_policy(session)).gist_mode == "active":
+    if (await published_memory_policy(session)).records_on_request:
         raise LingError(ErrorCode.conflict, "经历随对话自动整理，无需重建", status_code=409)
     result = await build_memory_graph(
         session,

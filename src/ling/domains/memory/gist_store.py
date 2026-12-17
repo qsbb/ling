@@ -99,7 +99,7 @@ async def schedule(
     elif window.visibility not in PRIVATE or window.subject_id != subject_id or group_sources is not None:
         return None
     if (
-        policy.gist_mode == "off" or window.archived or window.recovery_owner_subject_id
+        not policy.can_consolidate or window.archived or window.recovery_owner_subject_id
         or source.window_id != window.id or source.role != "user"
         or source.sender_subject_id not in (None, subject_id) or source.context_sources
         or source.recovery_record_only or not source.text.strip() or len(source.text) > MAX_SOURCE_LENGTH

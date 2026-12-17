@@ -4556,12 +4556,12 @@ class TurnCoordinator:
                     partial(
                         recall_experience, audience=audience, current_turn_id=turn_id, context_sources=context_sources,
                         allow_originals=(
-                            config.memory.gist_mode != "active" or requests_wording(user_text)
+                            not config.memory.records_on_request or requests_wording(user_text)
                         ),
                     )
                     if audience is not None and audience.allows_long_term_memory()
                     and (
-                        (requests_wording(user_text) if config.memory.gist_mode == "active"
+                        (requests_wording(user_text) if config.memory.records_on_request
                          else asks_for_originals(user_text)) or fact_query(user_text)
                     )
                     and config.memory.max_injected_memories > 0 else None

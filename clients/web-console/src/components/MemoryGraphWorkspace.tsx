@@ -456,8 +456,11 @@ export function MemoryGraphView({
         </div>
       )}
 
-      {data?.graph_version === 'gist-v1' && !isPurging &&
-        <GistControls pending={data.pending ?? 0} onReload={onReload} />}
+      {data?.graph_version === 'gist-v1' && !isPurging && data.gist_mode !== 'records' && (
+        data.gist_processing === false
+          ? <div role="status" className="mg-partial">整理已暂停。可在学习设置中恢复。</div>
+          : <GistControls pending={data.pending ?? 0} onReload={onReload} />
+      )}
 
       {canRebuild && rebuildOpen ? (
         <form
@@ -657,8 +660,10 @@ export function MemoryGraphView({
             <p>
               {hasActiveRangeFilter
                 ? '你可以放宽开始/结束时间，或清除筛选以查看全部时期的主题与往事。'
-                : data?.graph_version === 'gist-v1'
-                  ? '值得记住的私聊经历会出现在这里。你也可以选择整理旧记录。'
+                : data?.gist_mode === 'records'
+                  ? '当前仅按需查阅记录。可在学习设置中恢复展示经历。'
+                  : data?.graph_version === 'gist-v1'
+                    ? data.gist_processing === false ? '还没有已整理的经历。' : '值得记住的经历会出现在这里。你也可以选择整理旧记录。'
                   : '当产生有效记忆或经历并生成星图后，时期主题与独立往事会在这里展开。'}
             </p>
             <div className="mg-state-card__actions">
