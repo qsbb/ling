@@ -3795,7 +3795,27 @@ class InboundBridge:
         from ling.ports.channel import OutboundMessage
 
         is_group = is_group_window_ref(envelope.window_ref)
+        projection: tuple[str, tuple[str, ...]] | None = None
+
+        async def projection_allowed() -> bool:
+            # A permission can change while the delivery ledger claims the
+            # first part. Recheck exactly what this response was built from.
+            if projection is None:
+                return True
+            from ling.kernel.pending_reply import projections_current
+
+            window_id, sources = projection
+            current = await self._session.get(Window, window_id, populate_existing=True)
+            if current is None or current.archived or current.contact_unavailable:
+                return False
+            access = await self._group_history_access(current, envelope.window_ref) if is_group else None
+            return await projections_current(
+                self._session, sources=sources, subject_id=subject_id, window_id=current.id,
+                group_sources=(access.source_ids if access else frozenset()) if is_group else None,
+            )
+
         async def delivery_allowed(confirmed: str = "") -> bool:
+            nonlocal projection
             pilot = pilot_dispatch.get()
             if pilot is not None and not await pilot.valid():
                 return False
@@ -3817,22 +3837,18 @@ class InboundBridge:
                         and current.platform_reference == (pilot.target if pilot else envelope.window_ref)
                     )
                     if window_matches and current:
-                        from ling.domains.memory.gist_store import (
-                            projections_current,
-                            uses_projection,
-                        )
+                        from ling.kernel.pending_reply import uses_projection
 
                         refs = await self._session.scalar(select(Message.context_sources).where(
                             Message.turn_id == turn_id, Message.window_id == current.id,
                             Message.attempt == delivery_turn.attempt, Message.role == "actor",
                             *([Message.id == receipt.message_id] if receipt else []),
                         ).order_by(Message.sequence.desc()).limit(1))
+                        if projection is not None and projection != (current.id, tuple(refs or ())):
+                            return False
                         if refs and uses_projection(refs):
-                            access = await self._group_history_access(current, envelope.window_ref) if is_group else None
-                            if not await projections_current(
-                                self._session, sources=refs, subject_id=subject_id, window_id=current.id,
-                                group_sources=(access.source_ids if access else frozenset()) if is_group else None,
-                            ):
+                            projection = current.id, tuple(refs)
+                            if not await projection_allowed():
                                 return False
                     # 票据续跑：一起看的其余几条也算这一轮的输入，撤回任何一条都中止。
                     if self._ticket and not is_group and receipt and await self._ticket.interrupted(
@@ -3902,6 +3918,7 @@ class InboundBridge:
                         window_ref=envelope.window_ref,
                         subject_id=subject_id,
                         is_group=is_group,
+                        **cast(Any, {"before_send": projection_allowed} if projection else {}),
                         **cast(Any, {"actions": actions} if actions else {}),
                         **cast(Any, {"reply_target": reply_target} if reply_target else {}),
                     )
@@ -3932,7 +3949,7 @@ class InboundBridge:
         # 同一轮重投复用段号和开始投递时的条数上限。
         plan_id = f"plan_{turn_id}" if turn_id else f"plan_{uuid.uuid4().hex[:16]}"
         use_plan = turn_id is not None
-        service = DeliveryService(self._session)
+        service = DeliveryService(self._session, before_send=projection_allowed)
         saved_budget = None
         if is_group and use_plan and not legacy_group_plan:
             legacy_group_plan, saved_budget = await service.original_group_plan(plan_id)

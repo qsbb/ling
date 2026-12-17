@@ -1842,7 +1842,7 @@ class ContextCompiler:
                     self._session, actor_id=self._actor_id
                 ).read(
                     subject_id=subject_id, current_window_id=window_id,
-                    user_text=user_text, validate_window=True,
+                    user_text=user_text, validate_window=True, protected=records_on_request,
                 )
             if capsule is not None and (capsule.recent_topic or capsule.open_questions) and not blocks_topic(
                 capsule.recent_topic or "", topic_boundaries,
@@ -1862,6 +1862,7 @@ class ContextCompiler:
                         origin=Origin.user_statement,
                         visibility=Visibility.group_scope if is_group else Visibility.subject_private,
                         valid_until=capsule.expires_at,
+                        source_event_ids=[capsule.authorization] if capsule.authorization else [],
                         token_budget=DEFAULT_BUDGETS["short_memory"],
                     )
                 )
@@ -3090,7 +3091,7 @@ class ContextCompiler:
         )
         context_sources.update(
             ref for contribution in contributions if contribution.lane == "short_memory"
-            for ref in contribution.source_event_ids if ref.startswith("gist:")
+            for ref in contribution.source_event_ids if ref.startswith(("gist:", "handoff:"))
         )
         if records_on_request and experience is not None and experience.items:
             visible_refs = experience_refs & injected

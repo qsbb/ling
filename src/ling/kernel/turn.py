@@ -116,7 +116,6 @@ from ling.domains.memory.experience import (
     single_preference_answer,
     user_in,
 )
-from ling.domains.memory.gist_store import projections_current, uses_projection
 from ling.domains.memory.purge import has_open_purge
 from ling.domains.persona.service import PersonaIdSnapshot, PersonaSnapshot
 from ling.domains.speech.natural_voice import (
@@ -154,6 +153,7 @@ from ling.kernel.memory_tools import (
     recall_shared_arrangement,
 )
 from ling.kernel.outbound_hygiene import repair_orphan_tool_calls
+from ling.kernel.pending_reply import projections_current, uses_projection
 from ling.kernel.private_interaction import FollowupStream
 from ling.kernel.self_recall import choose_recall, execute_recall, rejected
 from ling.kernel.stream_log import StreamLog

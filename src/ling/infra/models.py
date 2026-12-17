@@ -860,6 +860,8 @@ class HandoffCapsuleRow(Base):
     visibility: Mapped[str] = mapped_column(String(32), default="subject_private")
     consent_revision: Mapped[int] = mapped_column(Integer, default=0)
     publish_consent_revision: Mapped[int | None] = mapped_column(Integer)
+    # 领取群接话后，原有效期仅用于该回复的发送复核。旧读取端依然按 expires_at 截止。
+    delivery_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 

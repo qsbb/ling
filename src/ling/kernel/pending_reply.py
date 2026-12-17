@@ -2,15 +2,43 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
+
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.conversation.context_sources import context_sources_available
-from ling.domains.memory.gist_store import projections_current, uses_projection
+from ling.domains.memory.gist_store import projections_current as gists_current
+from ling.domains.memory.gist_store import uses_projection as uses_gist
 from ling.infra.models import Message, Window
 from ling.kernel.group_history import verified_history
+from ling.kernel.handoff import HandoffService
 from ling.ports.channel import ChannelConnector
 from ling.settings.service import published_memory_policy
+
+
+def uses_projection(sources: Collection[str]) -> bool:
+    return uses_gist(sources) or any(ref.startswith("handoff:") for ref in sources)
+
+
+async def projections_current(
+    session: AsyncSession, *, sources: Collection[str], subject_id: str, window_id: str,
+    group_sources: frozenset[str] | None = None,
+) -> bool:
+    handoffs = [ref for ref in sources if ref.startswith("handoff:")]
+    if handoffs:
+        target = await session.get(Window, window_id, populate_existing=True)
+        if target is None:
+            return False
+        service = HandoffService(session, actor_id=target.actor_id)
+        for ref in handoffs:
+            if not await service.authorized(ref, subject_id=subject_id, current_window_id=window_id):
+                return False
+    if not uses_gist(sources):
+        return bool(handoffs)
+    return await gists_current(
+        session, sources=sources, subject_id=subject_id, window_id=window_id, group_sources=group_sources,
+    )
 
 
 async def pending_sources_current(

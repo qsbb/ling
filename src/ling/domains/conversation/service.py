@@ -2705,14 +2705,20 @@ class ConversationService:
     async def read_latest_capsule(
         self, *, subject_id: str, exclude_window_id: str | None = None
     ) -> HandoffCapsuleRow | None:
-        stmt = select(HandoffCapsuleRow).where(HandoffCapsuleRow.subject_id == subject_id)
+        from ling.settings.service import published_memory_policy
+
+        stmt = select(HandoffCapsuleRow).where(
+            HandoffCapsuleRow.subject_id == subject_id, HandoffCapsuleRow.delivery_until.is_(None),
+            HandoffCapsuleRow.target_window_id.is_(None), HandoffCapsuleRow.expires_at > datetime.now(UTC),
+        )
+        if (await published_memory_policy(self._session)).records_on_request:
+            stmt = stmt.where(HandoffCapsuleRow.source_message_id.is_(None))
         if exclude_window_id:
             stmt = stmt.where(HandoffCapsuleRow.source_window_id != exclude_window_id)
-        stmt = stmt.order_by(HandoffCapsuleRow.created_at.desc()).limit(5)
-        for row in (await self._session.execute(stmt)).scalars():
-            if _as_utc(row.expires_at) > datetime.now(UTC):
-                return row
-        return None
+        return await self._session.scalar(
+            stmt.order_by(HandoffCapsuleRow.created_at.desc(), HandoffCapsuleRow.id)
+            .limit(1).execution_options(populate_existing=True)
+        )
 
     # ---------------------------------------------------------- 入站幂等
 

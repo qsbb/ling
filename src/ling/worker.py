@@ -3611,7 +3611,7 @@ async def _reply_in_group_window(  # noqa: ANN001
     def memory_gate(
         sources: list[str] | tuple[str, ...] | None, sender: object,
     ) -> Callable[[], Awaitable[bool]] | None:
-        from ling.domains.memory.gist_store import projections_current, uses_projection
+        from ling.kernel.pending_reply import projections_current, uses_projection
 
         if not sources or not uses_projection(sources):
             return None
@@ -3620,19 +3620,20 @@ async def _reply_in_group_window(  # noqa: ANN001
         async def still_visible() -> bool:
             # The speaker can remain visible even when a different input to a
             # shared recollection was withdrawn during typing or speech synthesis.
-            if group_history is None or group_history.window_id != window.id:
-                return False
             current = await session.get(Window, window.id, populate_existing=True)
             if not current or current.platform_reference != target_ref:
                 return False
-            from ling.kernel.group_history import verified_history
+            shared: frozenset[str] = frozenset()
+            if group_history is not None and group_history.window_id == window.id:
+                from ling.kernel.group_history import verified_history
 
-            proof = await verified_history(
-                session, window=current, window_ref=target_ref, connector=sender, policy=effective.memory,
-            )
+                proof = await verified_history(
+                    session, window=current, window_ref=target_ref, connector=sender, policy=effective.memory,
+                )
+                if proof:
+                    shared = group_history.source_ids & proof.source_ids
             return await projections_current(
-                session, sources=refs, subject_id=subject_id, window_id=window.id,
-                group_sources=group_history.source_ids & proof.source_ids if proof else frozenset(),
+                session, sources=refs, subject_id=subject_id, window_id=window.id, group_sources=shared,
             )
 
         return still_visible
