@@ -100,7 +100,11 @@ def inputs(tmp_path, monkeypatch):
         commit=AsyncMock(),
         begin_nested=nullcontext,
         execute=AsyncMock(
-            return_value=SimpleNamespace(tuples=lambda: SimpleNamespace(all=lambda: []))
+            return_value=SimpleNamespace(
+                tuples=lambda: SimpleNamespace(all=lambda: []),
+                # No proven platform binding for the private work menu in this fixture.
+                scalar_one_or_none=lambda: None,
+            )
         ),
     )
     data = ContextInputs(
