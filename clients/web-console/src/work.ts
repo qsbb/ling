@@ -29,6 +29,7 @@ export interface Item {
   can_deliver?: boolean;
   interval_days?: number;
   series_authorized?: boolean;
+  delivery_authorization?: { event: number; at: string; revision: number; mode: string; series: boolean } | null;
 }
 export interface Assignment {
   id: string;

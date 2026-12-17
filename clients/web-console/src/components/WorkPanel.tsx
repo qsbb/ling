@@ -26,7 +26,7 @@ const labels: Record<string, string> = {
   withdraw: '撤回外送', delivery: '交付状态更新', native: '外部回执', child: '助手进度', invalid: '动作未通过',
   search: '检索资料', decision_unavailable: '暂时无法判断', sources_changed: '资料变动', missed: '错过时段',
   refresh: '重新核对资料', change_delivery: '更改交付约定', cancel_notice: '取消发送',
-  allow_delivery: '授权发送', reconcile: '核对回执', extend: '增加额度', stop_child: '停止助手',
+  revoke_delivery: '撤销发送许可', allow_delivery: '授权发送', reconcile: '核对回执', extend: '增加额度', stop_child: '停止助手',
   decline: '拒绝委派', dismiss: '结束委派', reply: '回复助手', follow_up: '追问助手', read_report: '重读助手报告', switch: '切换事项',
   priority: '选为下一件事', priority_expired: '条件已变，取消优先顺序',
   revise: '更改要求', pause: '暂停', resume: '继续', reschedule: '改期', cancel: '停止', approve: '授权',
@@ -301,6 +301,9 @@ function Delivery({ item, act }: { item: Item; act: Command }) {
   const { mode, state } = item.delivery;
   const [next, choose] = useState(mode);
   const series = !!item.interval_days;
+  const proof = item.delivery_authorization;
+  const pending = state === 'pending' || state === 'queued';
+  const revocable = item.series_authorized || pending;
   const editable = !item.sources_changed && item.state !== 'cancelled' && item.state !== 'expired';
   const change = editable && item.can_deliver && !['sending', 'sent', 'unknown', 'delivered'].includes(state);
   const grant = editable && ['permission', 'blocked', 'failed', 'cancelled', 'unsupported'].includes(state);
@@ -308,7 +311,9 @@ function Delivery({ item, act }: { item: Item; act: Command }) {
   return <div className="work-branch">
     <strong>{deliveryNames[mode]}{state !== 'none' && ' · ' + label(state)}</strong>
     {item.audience && <div><small>原私聊 · {windowTitle(item.audience)}</small></div>}
-    {series && item.series_authorized && <small> · 系列已授权</small>}
+    {proof && <small>第 {proof.revision} 版授权{series && (proof.series ? ' · 整个系列' : ' · 仅本期')} · {formatSessionTime(proof.at)}</small>}
+    {!proof && series && item.series_authorized && <small>系列已授权</small>}
+    {pending && proof === null && <small>无法核实发送许可。请撤销后重新授权。</small>}
     <div className="work-actions">
       {grant && <>
         <button className={button} onClick={() => act('allow_delivery', { text: mode })}>
@@ -318,8 +323,13 @@ function Delivery({ item, act }: { item: Item; act: Command }) {
       </>}
       {['pending', 'queued', 'permission'].includes(state) && <button className={button} onClick={() => act('cancel_notice')}>
         {series && mode === 'notify' ? '取消本期通知' : '取消发送'}</button>}
+      {revocable && <button className={button} onClick={() => act('revoke_delivery')}>
+        {item.series_authorized ? '撤销系列发送许可' : '撤销发送许可'}</button>}
       {['unknown', 'sent'].includes(state) && <button className={button} onClick={() => act('reconcile')}>核对回执</button>}
     </div>
+    {revocable && <small>{item.series_authorized
+      ? '撤销会停止本期及后续的未发消息，保留交付约定。'
+      : '撤销后保留交付约定。'}{['sending', 'sent', 'unknown'].includes(state) && '已发出的消息仍需核对回执。'}</small>}
     {change && <details>
       <summary>更改交付约定</summary>
       <div className="work-fields">
@@ -504,6 +514,7 @@ function Progress({ item, reload }: { item: Item; reload: () => void }) {
         <label>修订要求和材料<textarea value={revisionText} onChange={e => revise(e.target.value)} required /></label>
         <CheckFields checks={detail.checks} />
         {detail.job_check && <JobRequirement key={item.version} {...detail.job_check} />}
+        {item.delivery.mode !== 'none' && <small>更新要求会撤销当前和后续的发送许可。</small>}
         <button className={button} disabled={!revisionText.trim()}>更新要求{date && '及截止时间'}</button>
       </form>}
       <Delivery key={item.delivery.mode} item={detail} act={act} />

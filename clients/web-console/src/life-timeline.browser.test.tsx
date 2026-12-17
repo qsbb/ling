@@ -2263,3 +2263,63 @@ it('工作进程未确认当前配置时暂停新委派，重新通过后再开�
     await page.close();
   }
 });
+
+for (const width of [375, 1440]) {
+  it('撤销系列授权保留稿件与约定，已发送未确认的只查回执 · ' + width, async ctx => {
+    if (skip(ctx)) return;
+    for (const signal of ['queued', 'unknown', 'expired']) {
+      const page = await openRoute('/world', { width, height: 915 }, 'life-presence');
+      page.setDefaultTimeout(5000);
+      const inflight = signal === 'unknown';
+      const stale = signal === 'expired';
+      const calls: Record<string, unknown>[] = [];
+      const proof = { event: 8, revision: 2, at: NOW, series: true, mode: 'deliver' };
+      const item = { id: 'w1', version: 11, revision: 3, source: 'owner', state: inflight ? 'receipt' : 'delivering',
+        objective: '原窗的连载', interval_days: 1, can_deliver: true, series_authorized: !stale,
+        delivery: { mode: 'deliver', state: inflight ? 'unknown' : 'queued' },
+        delivery_authorization: stale ? null : proof, latest: 10, budget: 32, spent: 6,
+        plan: [], attempts: [], audience: { title: '原私聊', window_id: 'win', channel: 'web' },
+      };
+      await page.route('**/v1/work**', async route => {
+        const req = route.request();
+        const path = new URL(req.url()).pathname;
+        if (path === '/v1/work') return route.fulfill(json([item]));
+        if (path.endsWith('/events')) return route.fulfill(json([]));
+        if (path.endsWith('/commands')) {
+          const c = req.postDataJSON();
+          calls.push(c);
+          item.version++;
+          if (c.action === 'revoke_delivery') {
+            item.series_authorized = false;
+            item.delivery_authorization = null;
+            if (!inflight) item.state = item.delivery.state = 'permission';
+          }
+        }
+        return route.fulfill(json(item));
+      });
+      await page.getByText('持续事项', { exact: true }).click();
+      await page.getByRole('button', { name: /原窗的连载/ }).click();
+      const panel = page.locator('.work-panel');
+      const btn = (name: string) => panel.getByRole('button', { name, exact: true });
+      const revoke = btn(stale ? '撤销发送许可' : '撤销系列发送许可');
+      await revoke.waitFor();
+      expect(await panel.textContent()).toContain(stale ? '无法核实发送许可' : '第 2 版授权');
+      expect(await panel.textContent()).not.toContain('第 3 版授权');
+      expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+      await revoke.click();
+      await revoke.waitFor({ state: 'detached' });
+      expect(calls).toEqual([{ action: 'revoke_delivery', expected: 11 }]);
+      expect(await panel.textContent()).not.toContain('系列已授权');
+      expect(await panel.textContent()).not.toContain('第 2 版授权');
+      expect(await panel.textContent()).toContain('原私聊');
+      if (inflight) {
+        expect(await btn('核对回执').isVisible()).toBe(true);
+        expect(await btn('仅授权本期').count()).toBe(0);
+      } else {
+        expect(await btn('仅授权本期').isVisible()).toBe(true);
+        expect(await btn('授权整个系列').isVisible()).toBe(true);
+      }
+      await page.close();
+    }
+  }, TIMEOUT);
+}
