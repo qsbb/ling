@@ -48,7 +48,17 @@ def plan(w, steps, assignments):
         update_progress(
             w, latest=latest, verified=None, note=None, observation=None, discrepancies=[]
         )
-    update_progress(w, plan=list(nodes.values()), done=done)
+    next_plan = list(nodes.values())
+    if next_plan != w.progress.get("plan"):
+        update_progress(w, plan_inputs=evidence_inputs(w.progress, next_plan))
+    update_progress(
+        w,
+        plan=next_plan,
+        done=done,
+        evidence_inputs={
+            k: v for k, v in w.progress.get("evidence_inputs", {}).items() if k in done
+        },
+    )
     return dropped
 
 
@@ -108,7 +118,18 @@ def matches(w, a):
 
 def bind(w, name, ref, fp):
     if name:
-        update_progress(w, done={**w.progress.get("done", {}), name: {"ref": ref, "digest": fp}})
+        proof = {"ref": ref, "digest": fp}
+        update_progress(
+            w,
+            done={**w.progress.get("done", {}), name: proof},
+            evidence_inputs={
+                **w.progress.get("evidence_inputs", {}),
+                name: evidence_inputs(w.progress, [name, proof]),
+            },
+        )
+    elif type(ref) is int:
+        proof = {"ref": ref, "digest": fp}
+        update_progress(w, draft_inputs=evidence_inputs(w.progress, [None, proof]))
 
 
 def sufficient(p):
@@ -306,3 +327,83 @@ async def life_view(db, actor, now, *, lock=False):
         "长期方向": [{"id": g.id, "title": g.title} for g in goals],
         "自己在做或做过的事": own,
     }
+
+
+def evidence_inputs(p, proof):
+    """Bind every source already shown, including indirect influence through notes."""
+    refs = p.get("knowledge", {})
+    return {"proof": digest([proof, refs]), "sources": sorted(refs)}
+
+
+def valid_inputs(stamp, proof, valid):
+    if (
+        not isinstance(stamp, dict)
+        or not isinstance(stamp.get("sources"), list)
+        or not all(isinstance(k, str) for k in stamp["sources"])
+    ):
+        return False
+    keys = set(stamp["sources"])
+    return keys <= valid.keys() and stamp.get("proof") == digest(
+        [proof, {key: valid[key] for key in keys}]
+    )
+
+
+async def retained(db, w, valid):
+    """Carry original drafts, never re-create activity or reuse an old approval."""
+    from ling.domains.work.service import artifact
+
+    p = w.progress
+    nodes = p.get("plan")
+    if not nodes:
+        stamp = p.get("draft_inputs")
+        ev = await artifact(db, w, p.get("latest"))
+        if not ev or not ev.activity_id or ev.data.get("step"):
+            return {}
+        proof = {"ref": ev.seq, "digest": ev.data["digest"]}
+        if not valid_inputs(stamp, [None, proof], valid):
+            return {}
+        return dict(
+            draft_inputs=stamp,
+            latest=ev.seq,
+            retained={str(ev.seq): proof["digest"]},
+            knowledge={k: valid[k] for k in stamp["sources"]},
+        )
+    basis = p.get("plan_inputs")
+    if not valid_inputs(basis, nodes, valid):
+        return {}
+    done, inputs = {}, {}
+    for node in nodes:
+        name = node["name"]
+        proof = p.get("done", {}).get(name)
+        stamp = p.get("evidence_inputs", {}).get(name)
+        if (
+            not proof
+            or type(proof.get("ref")) is not int
+            or not valid_inputs(stamp, [name, proof], valid)
+        ):
+            continue
+        ev = await artifact(db, w, proof["ref"])
+        if (
+            ev
+            and ev.activity_id
+            and ev.data.get("step") == name
+            and ev.data["digest"] == proof["digest"]
+        ):
+            done[name] = proof
+            inputs[name] = stamp
+    while lost := {n["name"] for n in nodes if n["name"] in done and not ready({"done": done}, n)}:
+        for name in lost:
+            del done[name]
+            del inputs[name]
+    used = set(basis["sources"])
+    for stamp in inputs.values():
+        used.update(stamp["sources"])
+    return dict(
+        plan=nodes,
+        plan_inputs=basis,
+        evidence_inputs=inputs,
+        done=done,
+        latest=max((v["ref"] for v in done.values()), default=None),
+        retained={str(v["ref"]): v["digest"] for v in done.values()},
+        knowledge={k: valid[k] for k in used},
+    )

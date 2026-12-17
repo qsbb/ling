@@ -160,26 +160,34 @@ async def current(db, w):
     return await origin_current(db, w) and await knowledge_current(db, w)
 
 
-async def knowledge_current(db, w, *, refs=None):
+async def valid_knowledge(db, refs):
     from ling.domains.knowledge.service import current_knowledge, knowledge_visible_to
     from ling.infra.models import KnowledgeItem
 
-    if refs is None:
-        refs = w.progress.get("knowledge", {})
     if not refs:
-        return True
+        return {}
     rows = await db.scalars(
         select(KnowledgeItem).where(
             KnowledgeItem.id.in_(refs), knowledge_visible_to(None), current_knowledge(utcnow())
         )
     )
     return {
-        i.id: digest({"id": i.id, "title": i.topic[:120], "excerpt": i.claim[:500]}) for i in rows
-    } == refs
+        i.id: refs[i.id]
+        for i in rows
+        if digest({"id": i.id, "title": i.topic[:120], "excerpt": i.claim[:500]}) == refs[i.id]
+    }
+
+
+async def knowledge_current(db, w, *, refs=None):
+    if refs is None:
+        refs = w.progress.get("knowledge", {})
+    return await valid_knowledge(db, refs) == refs
 
 
 async def refresh_sources(db, w, now):
-    if await knowledge_current(db, w):
+    refs = w.progress.get("knowledge", {})
+    valid = await valid_knowledge(db, refs)
+    if valid == refs:
         return False
     if w.state in TERMINAL or w.delivery.get("state") in {
         "sending",
@@ -189,7 +197,9 @@ async def refresh_sources(db, w, now):
     }:
         return False
     from ling.domains.work.jobs import retire
+    from ling.domains.work.plan import retained
 
+    keep = await retained(db, w, valid)
     for a in await attempts(db, w):
         await retire(db, w, a)
         if a.runner not in {"delivery", "self"}:
@@ -205,7 +215,7 @@ async def refresh_sources(db, w, now):
     w.revision += 1
     w.epoch += 1
     w.progress = {k: v for k, v in w.progress.items() if k in {"material", "external_blocked"}}
-    update_progress(w, observation={"sources_changed": True})
+    update_progress(w, observation={"sources_changed": True}, **keep)
     if w.delivery["state"] in {"queued", "blocked", "failed", "unsupported"}:
         w.delivery = {"mode": w.delivery["mode"], "state": "permission"}
     if w.state not in {"paused", "expired", "negotiation", "budget"}:
@@ -348,7 +358,13 @@ def satisfies(w, ev):
 
 
 def live_artifact(w, ev):
-    if ev.revision != w.revision:
+    if not isinstance(ev.data.get("body"), str) or digest(ev.data["body"]) != ev.data.get("digest"):
+        return False
+    if ev.revision != w.revision and (
+        ev.revision > w.revision
+        or not ev.activity_id
+        or w.progress.get("retained", {}).get(str(ev.seq)) != ev.data.get("digest")
+    ):
         return False
     step = ev.data.get("step")
     done = w.progress.get("done", {})
@@ -363,20 +379,19 @@ def live_artifact(w, ev):
 
 async def artifact(db, w, seq, *, historical=False):
     ev = await db.get(WorkEvent, (w.id, seq)) if seq else None
+    if not ev or ev.kind != "artifact":
+        return None
+    if live_artifact(w, ev):
+        return ev
     if (
-        not ev
-        or ev.kind != "artifact"
-        or (not historical and ev.revision != w.revision)
-        or (ev.revision == w.revision and not live_artifact(w, ev))
-        or digest(ev.data["body"]) != ev.data["digest"]
+        not historical
+        or ev.revision >= w.revision
+        or digest(ev.data.get("body")) != ev.data.get("digest")
     ):
         return None
-    if ev.revision != w.revision:
-        last = w.progress.get("cycle", {})
-        if seq != last.get("ref") or not await knowledge_current(
-            db, w, refs=last.get("knowledge", {})
-        ):
-            return None
+    last = w.progress.get("cycle", {})
+    if seq != last.get("ref") or not await knowledge_current(db, w, refs=last.get("knowledge", {})):
+        return None
     return ev
 
 
