@@ -10,7 +10,7 @@ on:
 jobs:
   test:
     name: test (py${{ matrix.python-version }}, ${{ matrix.shard }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # pyproject 的 `requires-python = ">=3.12"` 是**下限**，所以下限本身必须真跑一次：
     # 只在 3.13 上绿，等于没验证 3.12 用户装得上、跑得动。
     # fail-fast: false —— 两个版本各自跑完，才能看出"只有 3.12 挂在某处"这类版本差异。
