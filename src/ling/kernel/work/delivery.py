@@ -30,7 +30,7 @@ from ling.settings.service import published_dialogue_policy
 from ling.settings.user_preferences import effective_user_timezone
 
 
-def settle(db, w, a, state, now, **receipt):
+async def settle(db, w, a, state, now, **receipt):
     if w.state == "forgotten":
         return
     a.state = state
@@ -45,8 +45,10 @@ def settle(db, w, a, state, now, **receipt):
     if w.state in {"delivering", "receipt"}:
         w.state = "completed" if state == "delivered" else "receipt"
     if state == "delivered":
+        from ling.domains.result_notices import acknowledge
         from ling.domains.work.plan import repeat
 
+        await acknowledge(db, w, a)
         if repeat(w, now):
             record(db, w, "next_cycle", {"due": w.wake_at.isoformat()})
 
@@ -170,16 +172,16 @@ async def dispatch(settings, *, clock=utcnow):
             op, last = await recover_receipt(db, w, a)
             evidence = {"operation": op} if op else {}
             if last and last.state in {"delivered", "sent", "failed", "unsupported"}:
-                settle(db, w, a, last.state, now, receipt=last.id, **evidence)
+                await settle(db, w, a, last.state, now, receipt=last.id, **evidence)
             else:
-                settle(db, w, a, "unknown", now, **evidence)
+                await settle(db, w, a, "unknown", now, **evidence)
             return True
         if (
             a.epoch != w.epoch
             or a.state != "prepared"
             or not await allowed(db, w, a, settings, now)
         ):
-            settle(db, w, a, "blocked", now)
+            await settle(db, w, a, "blocked", now)
             return True
         win = await db.get(Window, w.window_id)
         zone = await effective_user_timezone(
@@ -187,24 +189,30 @@ async def dispatch(settings, *, clock=utcnow):
         )
         gate = await ProactivityService(
             db, actor_id=w.actor_id, policy=await published_dialogue_policy(db)
-        ).gate(subject_id=w.subject_id, now=now, subject_timezone=zone, channel_can_proactive=True)
+        ).gate(
+            subject_id=w.subject_id,
+            now=now,
+            subject_timezone=zone,
+            channel_can_proactive=True,
+            authorized_delivery=True,
+        )
         if not gate.allowed:
             a.expires_at = now + timedelta(minutes=5)
             return True
         ev = await artifact(db, w, a.package["ref"])
         if ev.data["digest"] != a.package["digest"] or permit(settings, w) != a.package["permit"]:
-            settle(db, w, a, "blocked", now)
+            await settle(db, w, a, "blocked", now)
             return True
         body = message_body(w, ev)
         if win.channel == "web":
             # The work row is locked, the authorizing account is independent.
             if not await grants.permission(db, w):
-                settle(db, w, a, "blocked", now)
+                await settle(db, w, a, "blocked", now)
                 return True
             msg = await ConversationService(db, actor_id=w.actor_id).add_message(
                 win.id, role="actor", text=body, origin=Origin.tool_receipt
             )
-            settle(db, w, a, "delivered", now, message=msg.message_id)
+            await settle(db, w, a, "delivered", now, message=msg.message_id)
             return True
         wid, aid = w.id, a.id
         a.state = "active"
@@ -261,5 +269,5 @@ async def dispatch(settings, *, clock=utcnow):
     async with session_scope() as db:
         w = await db.get(WorkRow, wid, with_for_update=True)
         a = await db.get(WorkAttempt, aid)
-        settle(db, w, a, state, clock(), **receipt)
+        await settle(db, w, a, state, clock(), **receipt)
     return True

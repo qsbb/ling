@@ -4001,6 +4001,10 @@ class TurnCoordinator:
             error_detail=error.message if error else None,
             model_label=target_label,
         )
+        if actor_message and state is TurnState.completed and not chose_voice and not worldbook_private:
+            from ling.domains.result_notices import web_reply
+
+            await web_reply(conversation.session, window_id, turn_id, attempt, actor_message.message_id)
         # 回复已经落库 → 把提示词快照指到**这条**消息，前端才能从消息点开。
         # 停止但没正文那一轮也回填：那时消息正文是空的，"她为什么什么都没说"
         # 恰恰只有快照能解释（被注入的内容里可能就有原因）。

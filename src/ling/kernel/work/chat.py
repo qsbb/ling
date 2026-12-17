@@ -514,6 +514,9 @@ def tool(view, turn):
                             status = {"id": w.id, "state": w.state, "sources_changed": True}
                             candidates[w.id] = {**status, "version": w.cursor}
                             return json.dumps(status)
+                from ling.domains.result_notices import mention
+
+                await mention(db, w, message)
                 candidates[w.id] = await brief(db, w)
                 return receipt(candidates[w.id])
         except (service.Conflict, ValidationError):

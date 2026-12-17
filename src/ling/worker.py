@@ -5464,6 +5464,14 @@ async def handle_activity_notice(payload: dict) -> None:
     await recognize(get_settings(), _MEMORY_ROUTER, **payload)
 
 
+@handler("work.notice.recognize")
+async def handle_work_notice(payload: dict) -> None:
+    from ling.domains.result_notices import recognize
+    from ling.kernel.independent_activity import _decision
+
+    await recognize(get_settings(), _MEMORY_ROUTER, payload, decide=_decision)
+
+
 @handler("life.bedtime")
 async def handle_bedtime(payload: dict) -> None:
     from ling.kernel.simulated_life import bedtime
@@ -8210,6 +8218,7 @@ OUTBOX_TOPICS: frozenset[str] = frozenset({
     "commitment.dispatch",
     # 已确认送达后由 activity_promises.offer 入队，无定时扫描。
     "activity.notice.recognize",
+    "work.notice.recognize",
     "life.bedtime",
     "activity.intent.consider",
     "activity.intent.step",

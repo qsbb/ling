@@ -23,6 +23,7 @@ const labels: Record<string, string> = {
   prepared: '待执行', stopping: '正在停止', discarded: '未采纳', rejected: '已退回',
   artifact: '保存并读回', check: '检查引文', read: '打开作品', verified: '核对成品', next_cycle: '已安排下次',
   created: '已登记', plan: '调整步骤', delegate: '委派', ask: '提出问题', wait: '稍后继续', answer: '已补充',
+  notice_promised: '已答应完成后告知', notice_fulfilled: '本次送达也履行了完成通知', read_withdrawn: '已关闭取阅',
   withdraw: '撤回外送', delivery: '交付状态更新', native: '外部回执', child: '助手进度', invalid: '动作未通过',
   search: '检索资料', decision_unavailable: '暂时无法判断', sources_changed: '资料变动', missed: '错过时段',
   refresh: '重新核对资料', change_delivery: '更改交付约定', cancel_notice: '取消发送',

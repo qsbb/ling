@@ -320,6 +320,10 @@ async def share_decision(
     session: AsyncSession, row: ProactiveOpportunity, *, now: datetime, in_conversation: bool = False,
     evidence: ShareEvidence | None = None,
 ) -> ShareDecision | None:
+    from ling.domains.result_notices import work_contact
+
+    if blocked := await work_contact(session, row):
+        return ShareDecision(blocked, True)
     if not await speech_source_available(session, row, now=now):
         return ShareDecision("原来想提起这件事的来源现在不可用", True)
     if row.reason_code == REASON_COMMITMENT_DUE or row.kind in {"commitment_due", "user_asked_later"}:

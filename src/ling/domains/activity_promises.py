@@ -65,7 +65,12 @@ async def offer(db, *, actor, message_id):
     source = await delivered_source(db, message_id=message_id, actor=actor)
     if not source:
         return
-    _, window = source
+    from ling.domains import result_notices
+
+    message, window = source
+    if await result_notices.offer(db, message):
+        # Do not also attach the same utterance to an unrelated foreground activity.
+        return
     ids = list(
         await db.scalars(
             _visible(actor, window)
