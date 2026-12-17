@@ -94,7 +94,9 @@ async def test_keep_only_confirmed_gist(logged_in: TestEnv, monkeypatch: pytest.
             db, subject_id=logged_in.subject_id, window_id=window, window_visibility="subject_private",
         )
     assert data["gist"] in await recall_memory_lookup({"query": "路灯"}, audience=audience)
-    assert RAW not in await recall_experience({"query": "路灯"}, audience=audience)
+    assert RAW not in await recall_experience(
+        {"query": "路灯"}, audience=audience, requested_text="我说路灯的原话是什么？",
+    )
     assert (await client.get(BASE + "/history")).json()["eligible"] == 0
 
 

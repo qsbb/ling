@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -350,6 +351,7 @@ class OriginalSearch:
     state: Literal["hit", "not_extracted", "not_visible", "no_match"]
     items: list[dict[str, str]]
     first_message_id: str | None = None
+    projection: str | None = None
 
 
 def needs_direct_original(result: OriginalSearch, question: str) -> bool:
@@ -472,6 +474,50 @@ def render_experience(result: OriginalSearch) -> str:
     return "\n".join(lines)
 
 
+async def original_projection(
+    session: AsyncSession, *, subject_id: str, window_id: str, message_id: str,
+    group_sources: frozenset[str] | None, retention_days: int, now: datetime | None = None,
+) -> str | None:
+    """Bind one use of an exact quote to its speaker, text, route and permission."""
+    from ling.domains.memory.recall import platform_proof
+    from ling.infra.models import SessionPolicyRow
+
+    window = await session.get(Window, window_id, populate_existing=True)
+    if not window or window.archived or window.recovery_owner_subject_id:
+        return None
+    if group_sources is not None:
+        if window.visibility != "group_scope" or message_id not in group_sources:
+            return None
+    elif window.subject_id != subject_id or window.visibility not in PRIVATE_VISIBILITIES:
+        return None
+    access = await session.get(SessionPolicyRow, subject_id, populate_existing=True)
+    if access and access.mode == "sealed":
+        return None
+    proof = await platform_proof(session, window, subject_id)
+    if proof is None or await has_open_purge(session, subject_id=subject_id):
+        return None
+    source = await session.scalar(
+        select(Message).join(MemoryEpisode, MemoryEpisode.source_message_id == Message.id).where(
+            Message.id == message_id, Message.window_id == window.id, user_in(window, subject_id),
+            active_message(), Message.origin == Origin.user_statement.value,
+            Message.recovery_record_only.is_(False), func.coalesce(func.cardinality(Message.context_sources), 0) == 0,
+            Message.created_at > (now or utcnow()) - timedelta(days=retention_days),
+            MemoryEpisode.subject_id == subject_id, MemoryEpisode.window_id == window.id,
+            MemoryEpisode.turn_id == Message.turn_id, MemoryEpisode.source_visibility == window.visibility,
+            MemoryEpisode.archived_at.is_(None),
+            select(Subject.id).where(Subject.id == subject_id, Subject.merged_into.is_(None)).exists(),
+        ).execution_options(populate_existing=True)
+    )
+    if not source or len(source.text) > MAX_ORIGINAL_CHARS or await has_forward_preview(session, window, source):
+        return None
+    basis = (
+        subject_id, window.id, window.actor_id, window.persona_id, window.visibility, window.channel,
+        window.platform_account_ref, window.platform_identity, proof, access.revision if access else 0,
+        source.sender_subject_id, source.turn_id, source.created_at, source.text,
+    )
+    return f"gist_original:{source.id}:{hashlib.sha256(repr(basis).encode()).hexdigest()}"
+
+
 async def search_originals(
     session: AsyncSession,
     *,
@@ -525,9 +571,15 @@ async def search_originals(
         # An imprecise cue, forwarded preview or truncated source cannot support a verbatim quote.
         if not terms or not anchor or len(anchor.text) > MAX_ORIGINAL_CHARS or anchor.recovery_record_only:
             return OriginalSearch("no_match", [])
-        if await has_forward_preview(session, window, anchor):
+        matched_text = anchor.text
+        projection = await original_projection(
+            session, subject_id=subject_id, window_id=window.id, message_id=anchor.id,
+            group_sources=group_source_ids if window.visibility == "group_scope" else None,
+            retention_days=retention_days, now=now,
+        )
+        if not projection or anchor.text != matched_text:
             return OriginalSearch("not_visible", [])
-        return OriginalSearch("hit", evidence_items([anchor], []), anchor.id if earliest else None)
+        return OriginalSearch("hit", evidence_items([anchor], []), anchor.id if earliest else None, projection)
     if anchor is None:
         anchor = await session.scalar(base.order_by(*ordering).limit(1))
         if anchor is None:

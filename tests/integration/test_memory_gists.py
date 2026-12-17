@@ -226,10 +226,17 @@ async def test_recent_tool_and_originals(logged_in: TestEnv, monkeypatch: pytest
     )
     assert any(ref.startswith("gist_recent:") for ref in recent)
     refs: set[str] = set()
-    original = await recall_experience({"query": "路灯"}, audience=audience, context_sources=refs)
-    assert RAW in original and "养了一只小猫" not in original and len(refs) == 1
+    question = "我形容路灯的原话是什么？"
+    original = await recall_experience(
+        {"query": "小猫"}, audience=audience, requested_text=question, context_sources=refs,
+    )
+    assert RAW in original and "养了一只小猫" not in original
+    assert sorted(ref.partition(":")[0] for ref in refs) == ["gist_original", "message"]
+    assert RAW not in await recall_experience({"query": "路灯"}, audience=audience)
     assert RAW not in await recall_experience({"query": "路灯"}, audience=audience, allow_originals=False)
-    assert RAW not in await recall_experience({"query": "彩伞"}, audience=audience)
+    assert RAW not in await recall_experience(
+        {"query": "路灯"}, audience=audience, requested_text="彩伞的原话是什么？",
+    )
     from ling.domains.memory.gist_store import projections_current
 
     async with session_scope() as db:
@@ -487,6 +494,7 @@ async def test_direct_quote_keeps_dependency_after_reply(
         )
         assert compiled.experience and any(it["text"] == RAW for it in compiled.experience.items)
         assert f"message:{source}" in compiled.context_sources
+        assert compiled.experience.projection and compiled.experience.projection in compiled.context_sources
     response = await logged_in.client.post(f"/v1/sessions/{window}/turns", json={
         "client_turn_id": uuid.uuid4().hex, "text": "我最早说路灯的原话是什么？",
     })
@@ -497,10 +505,20 @@ async def test_direct_quote_keeps_dependency_after_reply(
             Message.window_id == window, Message.role == "actor",
         ).order_by(Message.sequence.desc()).limit(1))).one()
         assert RAW in actor.text and f"message:{source}" in actor.context_sources
+        from ling.domains.memory.gist_store import projections_current
+
+        assert compiled.experience.projection in actor.context_sources
+        args = dict(sources=actor.context_sources, subject_id=logged_in.subject_id, window_id=window)
+        assert await projections_current(db, **args)
         check = select(Message.id).where(Message.id == actor.id, context_sources_available(Message))
+        assert not await db.scalar(check)
+        # An ordinary local reply is reusable while its source is visible.
+        actor.context_sources = [f"message:{source}"]
+        await db.flush()
         assert await db.scalar(check)
         (await db.get_one(Message, source)).retracted_at = utcnow()
     async with session_scope() as db:
+        assert not await projections_current(db, **args)
         assert not await db.scalar(check)
 
 

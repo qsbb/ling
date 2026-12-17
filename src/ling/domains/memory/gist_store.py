@@ -216,8 +216,11 @@ async def apply_proposal(
         await queue_period(session, batch)
 
 
+_PROJECTIONS = ("gist:", "gist_recent:", "gist_original:")
+
+
 def uses_projection(sources: Collection[str]) -> bool:
-    return any(ref.startswith(("gist:", "gist_recent:")) for ref in sources)
+    return any(ref.startswith(_PROJECTIONS) for ref in sources)
 
 
 async def projections_current(
@@ -228,16 +231,28 @@ async def projections_current(
     from ling.settings.service import published_memory_policy
 
     policy = await published_memory_policy(session)
-    if policy.gist_mode != "active" or not policy.max_injected_memories:
+    if not policy.records_on_request or policy.max_injected_memories <= 0:
         return False
     if group_sources is not None and (not group_sources or policy.shared_events != "enabled"):
         return False
     grants: dict[str, str] | None = None
     for ref in sources:
-        if not ref.startswith(("gist:", "gist_recent:")):
+        if not ref.startswith(_PROJECTIONS):
             continue
         kind, _, value = ref.partition(":")
         batch_id, _, tail = value.partition(":")
+        if kind == "gist_original":
+            from ling.domains.memory.experience import original_projection
+
+            current = await original_projection(
+                session, subject_id=subject_id, window_id=window_id, message_id=batch_id,
+                group_sources=group_sources, retention_days=policy.max_retention_days,
+            )
+            if not current or current != ref:
+                return False
+            continue
+        if policy.gist_mode != "active":
+            return False
         version, _, grant = tail.partition(":")
         batch = await session.scalar(select(Batch).where(
             Batch.id == batch_id,

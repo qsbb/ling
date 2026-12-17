@@ -2459,7 +2459,10 @@ class ContextCompiler:
             )
         experience = None
         if explicit_originals or explicit_facts:
-            if not snapshot.allows_long_term_memory() or max_injected_memories <= 0:
+            if (
+                not snapshot.allows_long_term_memory() or max_injected_memories <= 0
+                or (records_on_request and is_group and self._memory_policy.shared_events != "enabled")
+            ):
                 compiled_meta["experience_recall"] = "not_visible"
             elif not low_information and history_scope != "opening":
                 if explicit_facts:
@@ -3061,7 +3064,10 @@ class ContextCompiler:
             for ref in contribution.source_event_ids if ref.startswith("gist:")
         )
         if records_on_request and experience is not None and experience.items:
-            context_sources.update(experience_refs & injected)
+            visible_refs = experience_refs & injected
+            context_sources.update(visible_refs)
+            if visible_refs and experience.projection:
+                context_sources.add(experience.projection)
         for contribution in contributions:
             if contribution.lane == "relationship":
                 for ref in contribution.source_event_ids:

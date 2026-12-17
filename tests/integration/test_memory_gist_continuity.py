@@ -164,17 +164,27 @@ async def test_whole_group_requires_every_input(logged_in: TestEnv, monkeypatch:
             created_at=Message.created_at - timedelta(days=7),
         ))
 
-    async def compile_for_group(allowed):
+    async def compile_for_group(allowed, question="旧书店外的路灯还记得吗？"):
         async with session_scope() as db:
             context = await ContextCompiler(
                 db, memory_policy=policy,
                 group_history=GroupHistoryAccess(window_id=window, source_ids=allowed, provider=connector),
-            ).compile(subject_id=subject, window_id=window, user_text="旧书店外的路灯还记得吗？")
+            ).compile(subject_id=subject, window_id=window, user_text=question)
         return "\n".join(m.content for m in context.annotated), context.context_sources
 
     text, refs = await compile_for_group(ids)
     assert GIST in text and RAW not in text and any(ref.startswith("gist:") for ref in refs)
     assert GIST not in (await compile_for_group(partial))[0]
+    question = "我形容路灯的原话是什么？"
+    quote, quote_refs = await compile_for_group(ids, question)
+    assert RAW in quote and any(ref.startswith("gist_original:") for ref in quote_refs)
+    missing = ids - {next(m.id for m in sources if m.text == RAW)}
+    assert RAW not in (await compile_for_group(missing, question))[0]
+    async with session_scope() as db:
+        args = dict(sources=quote_refs, subject_id=subject, window_id=window)
+        assert await projections_current(db, **args, group_sources=ids)
+        assert not await projections_current(db, **args, group_sources=missing)
+        assert not await projections_current(db, **args)
     async with session_scope() as db:
         (await db.get_one(Window, window)).connector_window_ref = "demo:group:601"
     assert GIST not in (await ask(window, ids))[0]

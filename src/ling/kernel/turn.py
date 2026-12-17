@@ -1673,7 +1673,11 @@ class TurnCoordinator:
                         delivered="" if token.stopped else delivered, target_label=None,
                         stopped=token.stopped, error=None, queue=queue, attempt=attempt, user_text=user_text,
                         floor_held=held_by_me, source_account=source_account, literal_reply=True,
-                        context_sources=source_ids if not is_group_window else (),
+                        context_sources=(
+                            [*source_ids, lookup.projection] if source_ids and lookup.projection
+                            else source_ids if not is_group_window else ()
+                        ),
+                        group_history=group_history,
                     )
                     return
 
@@ -4555,6 +4559,7 @@ class TurnCoordinator:
                 experience_lookup=(
                     partial(
                         recall_experience, audience=audience, current_turn_id=turn_id, context_sources=context_sources,
+                        requested_text=user_text,
                         allow_originals=(
                             not config.memory.records_on_request or requests_wording(user_text)
                         ),

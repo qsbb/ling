@@ -94,3 +94,55 @@ async def test_preselected_ref_rechecks_published_limits(logged_in: TestEnv) -> 
             assert not messages and not refs
         else:
             assert messages[0]["text"] == RAW and refs == {f"message:{mid}"}
+
+
+@pytest.mark.parametrize("change", ["none", "retract", "replace", "budget"])
+async def test_quote_generation_rechecks_the_exact_source_before_streaming(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch, change: str,
+) -> None:
+    from datetime import timedelta
+
+    from sqlalchemy import select, update
+
+    from ling.infra.models import Message, utcnow
+    from tests.integration.test_conversation_choices import model_outputs
+    from tests.integration.test_memory_gists import RAW as source
+    from tests.integration.test_memory_gists import start
+
+    window = await start(logged_in)
+    async with session_scope() as db:
+        await db.execute(update(Message).where(Message.window_id == window).values(
+            created_at=Message.created_at - timedelta(days=7),
+        ))
+    answer = "我查到的那句是「" + source + "」"
+    model_outputs(monkeypatch, logged_in, [answer])
+    live = logged_in.app.state.router
+    stream = live.stream
+    prompts = []
+
+    async def inspect(config, *, profile, messages, **kwargs):
+        if profile == "dialogue.fast":
+            prompts.append("\n".join(m.content for m in messages))
+            if change == "budget":
+                await _publish(logged_in, {"memory": {"max_injected_memories": 0}})
+            if change in {"replace", "retract"}:
+                async with session_scope() as db:
+                    edit = {"text": "只是散步。"} if change == "replace" else {"retracted_at": utcnow()}
+                    await db.execute(update(Message).where(Message.text == source).values(**edit))
+        async for event in stream(config, profile=profile, messages=messages, **kwargs):
+            yield event
+
+    monkeypatch.setattr(live, "stream", inspect)
+    response = await logged_in.client.post(f"/v1/sessions/{window}/turns", json={
+        "client_turn_id": "original", "text": "我形容路灯的原话是什么？",
+    })
+    events = await read_sse(response)
+    assert prompts and source in prompts[-1]
+    assert any(event == "turn.completed" for event, _ in events)
+    assert ("我查到的那句" in json.dumps(events, ensure_ascii=False)) == (change == "none")
+    async with session_scope() as db:
+        actor = await db.scalar(select(Message).where(Message.text == answer))
+        if change == "none":
+            assert actor and any(ref.startswith("gist_original:") for ref in actor.context_sources)
+        else:
+            assert actor is None

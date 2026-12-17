@@ -91,7 +91,7 @@ async def recall_shared_arrangement(
 
 async def recall_experience(
     args: dict[str, Any], *, audience: AudienceSnapshot, current_turn_id: str | None = None,
-    context_sources: set[str] | None = None, allow_originals: bool = True,
+    context_sources: set[str] | None = None, allow_originals: bool = True, requested_text: str | None = None,
 ) -> str:
     """Look up a topic or time within the authenticated speaker's current window."""
     from datetime import UTC, datetime, timedelta
@@ -99,6 +99,7 @@ async def recall_experience(
     from ling.domains.memory.experience import (
         asks_for_earliest,
         render_experience,
+        requests_wording,
         search_facts,
         search_originals,
     )
@@ -127,9 +128,16 @@ async def recall_experience(
         policy = await published_memory_policy(session)
         if not current.allows_long_term_memory() or policy.max_injected_memories <= 0:
             return "当前窗口没有可用的原话证据。"
+        if policy.records_on_request and current.is_group and policy.shared_events != "enabled":
+            return "当前窗口没有可用的原话证据。"
         if mode == "originals":
             if not allow_originals:
                 return "本轮没有请求核对原话。"
+            if policy.records_on_request:
+                # The model cannot substitute a different topic or time interval.
+                if not requested_text or not requests_wording(requested_text):
+                    return "本轮没有请求核对原话。"
+                query, at = requested_text, None
             result = await search_originals(
                 session, window=window, subject_id=audience.subject_id, query=query,
                 retention_days=policy.max_retention_days, group_source_ids=current.whole_group_source_ids,
@@ -147,6 +155,8 @@ async def recall_experience(
                 at=at,
             )
     if context_sources is not None:
+        if result.projection:
+            context_sources.add(result.projection)
         context_sources.update(
             f"message:{item['message_id']}" for item in result.items if "message_id" in item
         )
