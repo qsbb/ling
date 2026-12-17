@@ -28,6 +28,7 @@ async def quarantine(db, markers):
         ):
             await erase(db, w)
             continue
+        w.source = {**w.source, "series_delivery": None}
         w.epoch += 1
         w.wake_at = None
         update_progress(w, external_blocked=True)

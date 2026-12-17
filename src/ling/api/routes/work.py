@@ -53,6 +53,9 @@ def summary(w, *, stale=False):
         source=w.source.get("kind"),
         wake_at=w.wake_at,
         deadline=w.deadline,
+        interval_days=w.source.get("interval"),
+        can_deliver=bool(w.window_id),
+        series_authorized=w.source.get("series_delivery") in {"deliver", "notify"},
         latest=p.get("latest"),
         last_cycle=(p.get("cycle") or {}).get("ref"),
         question=p.get("question"),
@@ -161,6 +164,7 @@ async def events(wid: str, db: DbSession, auth: OwnerAuth, settings: SettingsDep
             digest=e.data.get("digest"),
             readable=e.kind == "artifact" and service.live_artifact(w, e),
             reason=e.data.get("reason"),
+            terms=e.data.get("terms"),
         )
         for e in await db.scalars(q)
     ]

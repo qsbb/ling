@@ -68,8 +68,11 @@ class Command(Strict):
         "reconcile",
         "refresh",
         "allow_delivery",
+        "change_delivery",
     ]
     expected: int = Field(ge=0, strict=True)
+    delivery: Literal["none", "notify", "deliver"] | None = None
+    series: bool = Field(default=False, strict=True)
     text: Body | None = None
     due: AwareDatetime | None = None
     target: str | None = Field(default=None, max_length=64)

@@ -143,9 +143,10 @@ async def goal(db, w):
 
 def repeat(w, now, *, skipped=False):
     days = w.source.get("interval")
-    if not days or (
-        not skipped and (w.state != "completed" or w.delivery["state"] not in {"none", "delivered"})
-    ):
+    settled = w.delivery["state"] in {"none", "delivered"} or (
+        w.delivery["mode"] == "notify" and w.delivery["state"] == "cancelled"
+    )
+    if not days or (not skipped and (w.state != "completed" or not settled)):
         return False
     zone = ZoneInfo(w.source["tz"])
     start = datetime.fromisoformat(w.source["start"]).astimezone(zone)
@@ -165,7 +166,11 @@ def repeat(w, now, *, skipped=False):
         update_progress(w, cycle=prior)
     w.wake_at = due.astimezone(UTC)
     mode = w.delivery["mode"]
-    w.delivery = {"mode": mode, "state": "pending" if mode != "none" else "none"}
+    grant = w.source.get("series_delivery") == mode
+    w.delivery = {
+        "mode": mode,
+        "state": "none" if mode == "none" else "pending" if grant else "permission",
+    }
     return True
 
 

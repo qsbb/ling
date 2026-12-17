@@ -372,7 +372,7 @@ async def apply(db, w, a, d, now):
             )
     else:
         raise Conflict("本步不可用")
-    if d.note:
+    if d.note and w.revision == a.revision:
         update_progress(w, note=d.note)
 
 

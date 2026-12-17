@@ -259,6 +259,7 @@ async def create(
         "goal": req.goal_id,
         "tz": timezone,
         "interval": req.interval_days,
+        "series_delivery": req.delivery if req.interval_days and not message else None,
         "missed": req.missed,
         "start": req.due.isoformat() if req.due else None,
     }
@@ -428,11 +429,44 @@ def queue_delivery(db, w, ev, now, *, permit):
     w.delivery = {**w.delivery, "state": "queued", "attempt": a.id, "ref": ev.seq}
 
 
+async def change_delivery(db, w, mode, dispatches, now):
+    """A new agreement can release an obligation. It never grants a send."""
+    previous = w.delivery["mode"]
+    ensure(w.window_id and mode and mode != previous, "请选择新的交付方式")
+    ensure(
+        w.delivery["state"] not in {"sending", "sent", "unknown", "delivered"},
+        "需先确认现有交付的结果",
+    )
+    verified = w.progress.get("verified")
+    if verified:
+        ev = await artifact(db, w, verified)
+        ensure(ev and ev.seq == w.progress.get("latest"), "旧稿已变动，请先重新核对")
+    for a in dispatches:
+        if a.runner == "delivery" and a.id == w.delivery.get("attempt"):
+            interrupt(a)
+    if w.state == "thinking":
+        reconsider(w, dispatches, now)
+    w.source = {**w.source, "series_delivery": None}
+    w.delivery = {"mode": mode, "state": "none" if mode == "none" else "permission"}
+    if verified and w.state in {"completed", "delivering", "negotiation", "receipt", "permission"}:
+        w.state = "permission" if mode == "deliver" else "completed"
+        w.wake_at = None
+    elif w.state in {"negotiation", "permission", "receipt"}:
+        w.state = "ready"
+        w.wake_at = now
+    return {"from": previous, "to": mode}
+
+
 async def control(db, w, c: Command, key, *, message=None, now=None, delivery_permit=None):
     """Caller owns the row lock. Chat may propose changes, never issue grants."""
     now = now or utcnow()
     cmd = digest(key)
-    fp = digest(c.model_dump(mode="json"))
+    body = c.model_dump(mode="json")
+    if not c.series and c.delivery is None:
+        # Preserve idempotency keys written before explicit renegotiation.
+        body.pop("series")
+        body.pop("delivery")
+    fp = digest(body)
     prior = await db.scalar(
         select(WorkEvent).where(WorkEvent.work_id == w.id, WorkEvent.command == cmd)
     )
@@ -440,6 +474,9 @@ async def control(db, w, c: Command, key, *, message=None, now=None, delivery_pe
         ensure(prior.data["fingerprint"] == fp, "重复命令参数不同")
         return
     act = c.action
+    ensure((act == "change_delivery") == (c.delivery is not None))
+    ensure(not c.series or (act == "allow_delivery" and w.source.get("interval")))
+    terms = None
     emergency = act in {
         "pause",
         "withdraw",
@@ -455,7 +492,13 @@ async def control(db, w, c: Command, key, *, message=None, now=None, delivery_pe
         await erase(db, w)
         return
     ensure(
-        (w.state == "completed" and act == "allow_delivery")
+        (
+            w.state == "completed"
+            and (
+                act in {"allow_delivery", "change_delivery"}
+                or (act == "cancel" and w.source.get("interval"))
+            )
+        )
         or w.state not in TERMINAL
         or act in {"cancel_notice", "withdraw", "stop_child", "reconcile"}
     )
@@ -507,6 +550,8 @@ async def control(db, w, c: Command, key, *, message=None, now=None, delivery_pe
     elif act == "reconcile":
         ensure(w.delivery.get("state") in {"unknown", "sent"})
         w.delivery = {**w.delivery, "inspect": True}
+    elif act == "change_delivery":
+        terms = await change_delivery(db, w, c.delivery, dispatches, now)
     elif act in {"allow_delivery", "cancel_notice"}:
         ensure(
             w.window_id and w.delivery["state"] not in {"sending", "delivered", "sent", "unknown"}
@@ -524,6 +569,8 @@ async def control(db, w, c: Command, key, *, message=None, now=None, delivery_pe
             ev = await artifact(db, w, verified)
             ensure(not verified or (ev and ev.seq == w.progress.get("latest")))
             reconsider(w, dispatches, now)
+            if w.source.get("interval"):
+                w.source = {**w.source, "series_delivery": c.text if c.series else None}
             w.delivery = {"mode": c.text, "state": "pending"}
             if ev and w.state in {"completed", "permission", "receipt", "negotiation"}:
                 queue_delivery(db, w, ev, now, permit=delivery_permit)
@@ -532,6 +579,8 @@ async def control(db, w, c: Command, key, *, message=None, now=None, delivery_pe
                 w.wake_at = now
         else:
             ensure(w.delivery["mode"] != "none")
+            if w.state == "thinking":
+                reconsider(w, dispatches, now)
             if w.delivery.get("state") == "queued":
                 for a in dispatches:
                     if a.id == w.delivery["attempt"]:
@@ -590,6 +639,14 @@ async def control(db, w, c: Command, key, *, message=None, now=None, delivery_pe
             "target": c.target,
             "due": c.due.isoformat() if c.due else None,
             "text": c.text if act in {"answer", "revise"} else None,
+            "terms": terms,
+            "series": c.series,
+            "mode": c.text if act == "allow_delivery" else None,
         },
         command=cmd,
     )
+    if act in {"change_delivery", "cancel_notice"} and w.state == "completed":
+        from .plan import repeat
+
+        if repeat(w, now):
+            record(db, w, "next_cycle", {"due": w.wake_at.isoformat()})
