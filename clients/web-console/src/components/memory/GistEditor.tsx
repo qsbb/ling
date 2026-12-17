@@ -1,0 +1,163 @@
+import { useEffect, useRef, useState } from 'react';
+import { api } from '../../api';
+import { explainError } from '../../errors';
+import type { GistDetail, GistSource } from '../../types';
+
+export function GistControls({ pending, onReload }: { pending: number; onReload: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState('');
+  const [preview, setPreview] = useState(false);
+  async function queue(action: 'history' | 'retry') {
+    setBusy(true);
+    try {
+      const { queued } = await api.refreshGists(action);
+      setPreview(false);
+      setNotice(queued ? '已交给后台整理，稍后刷新查看。' :
+        action === 'history' ? '没有可补充的记录。' : '现有任务仍在排队或处理中。');
+      if (queued) onReload();
+    } catch (error) {
+      setNotice(explainError(error).reason);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <div className="mg-gist-controls">
+      {pending > 0 && <span role="status">{pending} 段待整理</span>}
+      {pending > 0 && <button className="ghost-button" disabled={busy} onClick={() => void queue('retry')}>
+        重试未完成的整理
+      </button>}
+      {preview && <span>将最近最多 32 条未整理的私聊发言交给记忆模型。已移除的经历不会重新加入。</span>}
+      <button type="button" className="ghost-button" disabled={busy}
+        onClick={() => preview ? void queue('history') : setPreview(true)}>
+        {preview ? '确认整理' : '整理旧记录'}
+      </button>
+      {preview && <button className="ghost-button" disabled={busy} onClick={() => setPreview(false)}>取消</button>}
+      {notice && <span role="status">{notice}</span>}
+    </div>
+  );
+}
+
+type Change = Parameters<typeof api.changeGist>[1];
+type Mode = 'read' | 'correct' | 'split' | 'remove' | 'forget';
+
+export function GistEditor({ item, onChanged }: { item: GistDetail; onChanged: () => void }) {
+  const [mode, setMode] = useState<Mode>('read');
+  const [selected, setSelected] = useState<number | null>(null);
+  const [original, setOriginal] = useState<GistSource | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState('');
+  const [pieces, setPieces] = useState([{ title: item.title, gist: item.gist, sources: [] as number[] }]);
+  const controller = useRef<AbortController | null>(null);
+  const indexes = Array.from({ length: item.source_count }, (_, i) => i);
+  useEffect(() => () => controller.current?.abort(), []);
+
+  async function open(position: number | null) {
+    controller.current?.abort();
+    setOriginal(null);
+    setSelected(position);
+    setNotice('');
+    if (position === null) return;
+    const request = new AbortController();
+    controller.current = request;
+    try {
+      const data = await api.gistSource(item, position, request.signal);
+      if (!request.signal.aborted) setOriginal(data);
+    } catch (error) {
+      if (!request.signal.aborted) setNotice(explainError(error).reason);
+    }
+  }
+
+  async function change(update: Change) {
+    controller.current?.abort();
+    setBusy(true);
+    setNotice('');
+    try {
+      await api.changeGist(item, update);
+      onChanged();
+    } catch (error) {
+      setNotice(explainError(error).reason);
+      setOriginal(null);
+      setSelected(null);
+      setMode('read');
+      setBusy(false);
+    }
+  }
+
+  function edit(split: boolean) {
+    setPieces(split
+      ? [0, 1].map(() => ({ title: '', gist: '', sources: indexes.length === 1 ? [0] : [] }))
+      : [{ title: item.title, gist: item.gist, sources: indexes }]);
+    setMode(split ? 'split' : 'correct');
+  }
+  return (
+    <div className="mg-gist">
+      <p>{item.gist}</p>
+      {item.detail && <details><summary>回想细节</summary><p>{item.detail}</p></details>}
+      {item.muted && <span className="mg-muted">已设为不主动提起</span>}
+      {notice && <span role="alert">{notice}</span>}
+      <div className="mg-gist-actions">
+        {indexes.map(i => <button key={i} type="button" disabled={busy || mode === 'forget'}
+          className="button button--small" aria-pressed={selected === i}
+          onClick={() => void open(selected === i ? null : i)}>
+          {selected === i ? '收起原话' : '核对原话'}{indexes.length > 1 ? ` ${i + 1}` : ''}
+        </button>)}
+      </div>
+      {selected !== null && !original && !notice && <span role="status">正在核对原话…</span>}
+      {original && <blockquote>
+        <small>{original.role === 'user' ? '我' : '角色'} · {new Date(original.at).toLocaleString()}</small>
+        <p>{original.text}</p>
+        {mode === 'read' && original.role === 'user' && <button type="button" className="ghost-button"
+          disabled={busy} onClick={() => setMode('forget')}>忘掉这条来源</button>}
+      </blockquote>}
+      {mode === 'read' ? (
+        <div className="mg-gist-actions">
+          <button className="ghost-button" disabled={busy} onClick={() => edit(false)}>纠正理解</button>
+          <button className="ghost-button" disabled={busy} onClick={() => edit(true)}>拆分经历</button>
+          <button className="ghost-button" disabled={busy}
+            onClick={() => void change({ action: item.muted ? 'resume' : 'mute' })}>
+            {item.muted ? '允许主动提起' : '不主动提起'}
+          </button>
+          <button className="ghost-button" disabled={busy} onClick={() => setMode('remove')}>移除经历</button>
+        </div>
+      ) : (
+        <form onSubmit={event => {
+          event.preventDefault();
+          const first = pieces[0]!;
+          if (mode === 'correct') void change({ action: 'correct', title: first.title, gist: first.gist });
+          if (mode === 'split') void change({ action: 'split', pieces });
+          if (mode === 'remove') void change({ action: 'remove' });
+          if (mode === 'forget' && selected !== null) void change({ action: 'forget', position: selected });
+        }}>
+          {mode === 'forget' && <p>这轮发言和依赖它的整理结果将不再用于记忆。此操作无法撤销。</p>}
+          {mode === 'remove' && <p>从星图和回想中移除这段经历。原始记录仍可查看。</p>}
+          {(mode === 'split' || mode === 'correct') && pieces.map((piece, index) => {
+            const update = (patch: Partial<typeof piece>) =>
+              setPieces(prev => prev.map((p, i) => i === index ? { ...p, ...patch } : p));
+            return <fieldset key={index} disabled={busy}>
+              <legend>{mode === 'split' ? `经历 ${index + 1}` : '纠正理解'}</legend>
+              <label>标题<input aria-label="标题" value={piece.title} maxLength={120} required
+                onChange={e => update({ title: e.target.value })} /></label>
+              <label>大意<textarea aria-label="大意" rows={3} value={piece.gist} maxLength={240} required
+                onChange={e => update({ gist: e.target.value })} /></label>
+              {mode === 'split' && indexes.map(i => <label key={i}>
+                <input type="checkbox" checked={piece.sources.includes(i)}
+                  onChange={e => update({ sources: e.target.checked
+                    ? [...piece.sources, i] : piece.sources.filter(n => n !== i) })} />
+                原话 {i + 1}
+              </label>)}
+            </fieldset>;
+          })}
+          <div className="mg-gist-actions">
+            <button type="submit" className="button button--small"
+              disabled={busy || (mode === 'split' && pieces.some(p => !p.sources.length))}>
+              {mode === 'forget' ? '确认忘掉' : mode === 'remove' ? '确认移除' : '保存'}
+            </button>
+            <button type="button" className="ghost-button" disabled={busy}
+              onClick={() => setMode('read')}>取消</button>
+          </div>
+        </form>
+      )}
+    </div>
+  );
+}

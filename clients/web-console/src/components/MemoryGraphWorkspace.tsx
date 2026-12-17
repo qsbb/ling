@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api';
+import { GistControls } from './memory/GistEditor';
 import { explainError, type ExplainedError } from '../errors';
 import {
   buildMemoryGraphLayout,
@@ -455,6 +456,9 @@ export function MemoryGraphView({
         </div>
       )}
 
+      {data?.graph_version === 'gist-v1' && !isPurging &&
+        <GistControls pending={data.pending ?? 0} onReload={onReload} />}
+
       {canRebuild && rebuildOpen ? (
         <form
           className="mg-rebuild-panel"
@@ -653,7 +657,9 @@ export function MemoryGraphView({
             <p>
               {hasActiveRangeFilter
                 ? '你可以放宽开始/结束时间，或清除筛选以查看全部时期的主题与往事。'
-                : '当产生有效记忆或经历并生成星图后，时期主题与独立往事会在这里展开。'}
+                : data?.graph_version === 'gist-v1'
+                  ? '值得记住的私聊经历会出现在这里。你也可以选择整理旧记录。'
+                  : '当产生有效记忆或经历并生成星图后，时期主题与独立往事会在这里展开。'}
             </p>
             <div className="mg-state-card__actions">
               {hasActiveRangeFilter ? (
@@ -1014,7 +1020,7 @@ export function MemoryGraphWorkspace({
   const themeAbortRef = useRef<AbortController | null>(null);
   const eventAbortRef = useRef<AbortController | null>(null);
 
-  const canRebuild = user?.role === 'owner';
+  const canRebuild = user?.role === 'owner' && graphState.data?.graph_version !== 'gist-v1';
   const maxSourcesValidation = validateMaxSources(maxSourcesInput);
   const maxSourcesError = maxSourcesValidation.ok ? null : maxSourcesValidation.message;
 

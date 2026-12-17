@@ -1,3 +1,5 @@
+import { useState } from 'react';
+import type { GistMode } from '../../types';
 import { PolicyForm, type PolicyField } from '../PolicyForm';
 
 const POLICY_FIELDS: PolicyField[] = [
@@ -65,6 +67,7 @@ export interface MemorySettingsTabProps {
 }
 
 export function MemorySettingsTab({ onBack }: MemorySettingsTabProps): React.ReactElement {
+  const [mode, setMode] = useState<GistMode>('off');
   return (
     <div className="mem-settings mem-tab-narrow" data-testid="mem-settings">
       <details className="mem-policy-status" data-testid="mem-policy-status">
@@ -98,6 +101,20 @@ export function MemorySettingsTab({ onBack }: MemorySettingsTabProps): React.Rea
         hint="修改后先保存为草稿并发布，下一轮对话与下一次后台整理生效，出错可回滚。"
         fields={POLICY_FIELDS}
         section="memory"
+        onConfigLoaded={config => setMode(config.memory.gist_mode ?? 'off')}
+        extraValues={() => ({ gist_mode: mode })}
+        sections={({ saving }) => (
+          <label className="memory-form__row">
+            <span>私聊经历</span>
+            <select aria-label="私聊经历" disabled={saving} value={mode}
+              onChange={event => setMode(event.target.value as GistMode)}>
+              <option value="off">关闭</option>
+              <option value="shadow">仅后台整理</option>
+              <option value="active">在星图和对话中使用</option>
+            </select>
+            <small>启用后，星图显示经历标题，同一私聊中按需想起大意。原话仍可在列表核对。旧记录需手动整理。</small>
+          </label>
+        )}
         onBack={onBack}
         backLabel="返回记忆内容"
         embedded

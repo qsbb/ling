@@ -6,6 +6,7 @@
  *   实时复核后的来源列表，并按 `can_open_original` 处理原对话定位。
  */
 import { useRef, useState } from 'react';
+import { GistEditor } from './memory/GistEditor';
 import type { ExplainedError } from '../errors';
 import {
   formatConfidencePct,
@@ -506,8 +507,8 @@ export function MemoryGraphInspector({
 
       <div className="mg-inspector__body">
         <div className="mg-inspector__section-head">
-          <h4>来源依据</h4>
-          {eventDetail.status === 'ok' && eventDetail.data ? (
+          <h4>{ev?.summary_origin === 'gist' ? '记得的大意' : '来源依据'}</h4>
+          {eventDetail.status === 'ok' && eventDetail.data && !eventDetail.data.experience ? (
             <span className="mg-muted">{eventDetail.data.sources.length} 条</span>
           ) : ev ? (
             <span className="mg-muted">{ev.source_count} 条</span>
@@ -517,7 +518,7 @@ export function MemoryGraphInspector({
         {eventDetail.status === 'loading' ? (
           <div className="mg-inline-loading" role="status" data-testid="mg-event-loading">
             <span className="spinner" aria-hidden="true" />
-            <span>正在核验并读取事件来源…</span>
+            <span>{ev?.summary_origin === 'gist' ? '正在回想…' : '正在核验并读取事件来源…'}</span>
           </div>
         ) : null}
 
@@ -552,7 +553,10 @@ export function MemoryGraphInspector({
         ) : null}
 
         {eventDetail.status === 'ok' && eventDetail.data ? (
-          eventDetail.data.sources.length > 0 ? (
+          eventDetail.data.experience ? (
+            <GistEditor key={eventDetail.data.id} item={eventDetail.data.experience}
+              onChanged={() => { onClose(); onReloadGraph(); }} />
+          ) : eventDetail.data.sources.length > 0 ? (
             <ul className="mg-sources" data-testid="mg-event-sources">
               {eventDetail.data.sources.map((src) => (
                 <SourceCard

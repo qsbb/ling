@@ -89,6 +89,8 @@ import type {
   MemoryImportSourceChoices,
   MemoryImportSourcePair,
   MemoryListResponse,
+  GistDetail,
+  GistSource,
   MemoryImportSourceFilter,
   MemoryObjectList,
   MemoryObjectAnnotation,
@@ -1777,6 +1779,25 @@ export const api = {
    * 所以这里按「这个请求会不会翻页」决定发不发：有搜索词或来源时才发
    * `offset`（`0` 也照样发，让服务端回显页码口径）。
    */
+  gistSource(item: GistDetail, position: number, signal: AbortSignal): Promise<GistSource> {
+    return request(`/v1/memory/gists/${encodeURIComponent(item.id)}/source/${position}?revision=${item.revision}`,
+      { cache: 'no-store', signal });
+  },
+
+  changeGist(item: GistDetail, change:
+    | { action: 'correct'; title: string; gist: string }
+    | { action: 'split'; pieces: Array<{ title: string; gist: string; sources: number[] }> }
+    | { action: 'mute' | 'resume' | 'remove' }
+    | { action: 'forget'; position: number },
+  ): Promise<void> {
+    return request(`/v1/memory/gists/${encodeURIComponent(item.id)}`,
+      jsonInit('POST', { ...change, revision: item.revision }));
+  },
+
+  refreshGists(action: 'history' | 'retry'): Promise<{ queued: number }> {
+    return request('/v1/memory/gists/refresh', jsonInit('POST', { action }));
+  },
+
   listMemories(
     options: {
       limit?: number;
@@ -1795,6 +1816,7 @@ export const api = {
   ): Promise<MemoryListResponse> {
     const query = new URLSearchParams({ limit: String(options.limit ?? 50) });
     query.set('view', 'library');
+    query.set('records', 'true');
     if (options.memoryId !== undefined) query.set('memory_id', options.memoryId);
     if (options.include) query.set('include', options.include);
     if (options.source) query.set('source', options.source);
@@ -1807,6 +1829,7 @@ export const api = {
       query.set('offset', String(options.offset ?? 0));
     }
     return request<MemoryListResponse>(`/v1/memory?${query.toString()}`, {
+      cache: 'no-store',
       ...(options.signal ? { signal: options.signal } : {}),
     });
   },

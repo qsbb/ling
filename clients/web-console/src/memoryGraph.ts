@@ -46,6 +46,7 @@ const GRAPH_ORIGIN_LABELS: Record<string, string> = {
   model_inference: '模型推测',
   simulated: '模拟',
   source_compilation: '来源汇整',
+  gist: '经历大意',
   topic_compilation: '时期主题汇整',
 };
 

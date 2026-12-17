@@ -137,7 +137,9 @@ export function MemoryListSection({
     if (showFilters || surface === 'detail') onRequestObjects?.();
   }, [onRequestObjects, showFilters, surface]);
 
-  const [view, setView] = useState<'stars' | 'list'>(defaultView);
+  const [selectedView, setView] = useState<'stars' | 'list'>(defaultView);
+  const recordsOnly = state.data?.gist_mode === 'active';
+  const view = recordsOnly ? 'list' : selectedView;
   useEffect(() => {
     if (defaultView === 'list') setView('list');
   }, [defaultView]);
@@ -385,16 +387,16 @@ export function MemoryListSection({
     >
       <div className="mem-index">
         <header className="mem-index__head">
-          <h2>长期记忆</h2>
+          <h2>{recordsOnly ? '记忆记录' : '长期记忆'}</h2>
           <div className="mem-index__head-actions">
-            <div className="mem-view-switch" role="group" aria-label="记忆视图">
+            {!recordsOnly && <div className="mem-view-switch" role="group" aria-label="记忆视图">
               <button type="button" aria-pressed={view === 'stars'} onClick={() => switchView('stars')}>
                 按月查看
               </button>
               <button type="button" aria-pressed={view === 'list'} onClick={() => switchView('list')}>
                 列表
               </button>
-            </div>
+            </div>}
             {onToggleImport && <button
               type="button"
               className="button button--small"

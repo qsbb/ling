@@ -497,7 +497,27 @@ export interface ValidationIssue {
   severity?: 'error' | 'warning';
 }
 
+export type GistMode = 'off' | 'shadow' | 'active';
+
+export interface GistDetail {
+  id: string;
+  revision: number;
+  title: string;
+  gist: string;
+  detail: string | null;
+  muted: boolean;
+  edited: boolean;
+  source_count: number;
+}
+
+export interface GistSource {
+  role: 'user' | 'actor';
+  at: string;
+  text: string;
+}
+
 export interface MemoryPolicy {
+  gist_mode?: GistMode;
   relative_score_floor: number;
   rerank_top_n: number;
   recency_half_life_days: number;
@@ -644,6 +664,7 @@ export interface MemoryObjectList {
 }
 
 export interface MemoryListResponse {
+  gist_mode?: GistMode;
   memories: MemoryRecord[];
   /** 单次返回上限（1..200，默认 50）。 */
   limit: number;
@@ -708,6 +729,7 @@ export interface MemoryGraphTheme {
 }
 
 export interface MemoryGraphResponse {
+  pending?: number;
   graph_version: string;
   generated_at: string | null;
   state: MemoryGraphState;
@@ -744,6 +766,7 @@ export interface MemoryGraphSource {
 }
 
 export interface MemoryGraphEventDetail extends MemoryGraphEvent {
+  experience?: GistDetail;
   sources: MemoryGraphSource[];
 }
 

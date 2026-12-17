@@ -708,12 +708,82 @@ describe('记忆工作区：独立浏览器验收', () => {
     expect(await field.getAttribute('min')).toBe('0');
     expect(await field.getAttribute('max')).toBe('12');
     await field.fill('0');
+    const mode = page.getByRole('combobox', { name: '私聊经历' });
+    await mode.selectOption('active');
     await page.getByRole('button', { name: '保存并发布' }).click();
     await expect.poll(() => published.max_injected_memories, { timeout: WAIT }).toBe(0);
     await page.reload({ waitUntil: 'domcontentloaded' });
     await visible(field);
     expect(await field.inputValue()).toBe('0');
+    expect(await mode.inputValue()).toBe('active');
   }, CASE_TIMEOUT);
+
+  for (const mobile of [false, true]) {
+    it(`私聊经历按需分层读取，纠正提交携带修订号（${mobile ? '手机' : '桌面'}）`, async () => {
+      const { page } = await openWorkspace({ start: '学习设置', mobile });
+      const title = '旧书店外的街道';
+      const gist = '下班绕路去看雨后路灯的倒影。';
+      const original = '昨晚十点四十七下班，在旧书店外的街道上走了二十分钟。';
+      const calls: string[] = [];
+      const changes: unknown[] = [];
+      const event = {
+        id: 'gist_demo-r3', node_type: 'event', summary: title, summary_origin: 'gist',
+        occurred_start: STAMP, occurred_end: STAMP, source_event_ids: [], source_ids: [],
+        source_visibility: 'subject_private', source_window_id: null, confidence: null, source_count: 1,
+      };
+      await page.route('**/v1/memory**', route => {
+        const req = route.request();
+        const url = new URL(req.url());
+        calls.push(url.pathname + url.search);
+        if (url.pathname === '/v1/memory/graph') {
+          if (url.searchParams.get('part') === 'themes') {
+            return route.fulfill(json({ part: 'themes', state: 'ready', themes: [], total_themes: 0 }));
+          }
+          return route.fulfill(json({
+            graph_version: 'gist-v1', part: 'events', generated_at: null, state: 'ready',
+            events: changes.length ? [] : [event], total_events: changes.length ? 0 : 1,
+            offset: 0, limit: 100, has_more: false,
+          }));
+        }
+        if (url.pathname.endsWith('/events/gist_demo-r3')) return route.fulfill(json({
+          ...event, sources: [], experience: {
+            id: 'gist_demo', revision: 3, title, gist, source_count: 1, muted: false, edited: false, detail: null,
+          },
+        }));
+        if (url.pathname.endsWith('/gist_demo/source/0') && url.search === '?revision=3') {
+          return route.fulfill(json({ text: original, role: 'user', at: STAMP }));
+        }
+        if (url.pathname.endsWith('/gists/gist_demo') && req.method() === 'POST') {
+          changes.push(req.postDataJSON());
+          return route.fulfill(json({ revision: 4 }));
+        }
+        return route.fallback();
+      });
+      await page.goto(`${baseUrl}/memory`);
+      const node = page.getByTestId('mg-event-node');
+      await visible(node);
+      expect(await node.getAttribute('aria-label')).toContain(title);
+      expect(calls.some(path => /\/events\/|\/source\/|\/memory\?/.test(path))).toBe(false);
+      await node.click();
+      const panel = page.getByTestId('mg-event-inspector');
+      await visible(panel);
+      if (mobile && await panel.getAttribute('data-expanded') === 'false') {
+        await page.getByTestId('mg-sheet-toggle').click();
+      }
+      await visible(panel.getByText(gist));
+      expect(calls.some(path => path.includes('/source/'))).toBe(false);
+      await panel.getByRole('button', { name: '核对原话' }).click();
+      await visible(panel.getByText(original));
+      await panel.getByRole('button', { name: '纠正理解' }).click();
+      await panel.getByLabel('大意', { exact: true }).fill('记得那排路灯。');
+      await panel.getByRole('button', { name: '保存', exact: true }).click();
+      await expect.poll(() => changes.length, { timeout: WAIT }).toBe(1);
+      expect(changes[0]).toEqual({ action: 'correct', revision: 3, title, gist: '记得那排路灯。' });
+      await visible(page.getByTestId('mg-empty'));
+      expect(await page.getByText(original).count()).toBe(0);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    }, CASE_TIMEOUT);
+  }
 
   for (const action of [
     { title: '纠正', endpoint: 'supersede', label: '新的说法', field: 'text', value: '周末改喝乌龙茶' },

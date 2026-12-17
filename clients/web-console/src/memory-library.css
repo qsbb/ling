@@ -230,3 +230,32 @@
     font-size: 17px;
   }
 }
+
+.mg-gist, .mg-gist form, .mg-gist fieldset {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.mg-gist-controls, .mg-gist-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+}
+.mg-gist-controls { justify-content: flex-end; font-size: .85rem; }
+.mg-gist p { margin: 0; white-space: pre-wrap; line-height: 1.7; }
+.mg-gist summary { cursor: pointer; }
+.mg-gist blockquote {
+  margin: 0;
+  padding: 8px 12px;
+  border-inline-start: 2px solid currentColor;
+}
+.mg-gist fieldset { border: 0; padding: 0; margin: 0; }
+.mg-gist fieldset legend { margin-bottom: 8px; font-weight: 600; }
+.mg-gist input:not([type="checkbox"]), .mg-gist textarea {
+  display: block;
+  width: 100%;
+  margin-top: 4px;
+  font: inherit;
+}
