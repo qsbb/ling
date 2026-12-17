@@ -41,6 +41,10 @@ export interface KnowledgeWorkspaceProps {
 
 const scopeLabels = { subject_private: '仅私聊', public: '私聊和我的持续事项' };
 
+function scopeOf(item: KnowledgeItemRecord): keyof typeof scopeLabels {
+  return item.visibility === 'public' && item.allow_work === true ? 'public' : 'subject_private';
+}
+
 function ScopeOptions() {
   return <>{Object.entries(scopeLabels).map(([key, text]) =>
     <option key={key} value={key}>{text}</option>
@@ -122,6 +126,7 @@ export function KnowledgeWorkspace({
         ...(title !== editing.topic ? { topic: title } : {}),
         claim: body,
         visibility: form.get('visibility') === 'public' ? 'public' : 'subject_private',
+        allow_work: form.get('visibility') === 'public',
         expected_updated_at: editing.updated_at,
       });
       resetEditor();
@@ -151,6 +156,7 @@ export function KnowledgeWorkspace({
         source_kind: 'user_statement',
         ttl_hours: ttl,
         visibility,
+        allow_work: visibility === 'public',
       });
       setTopic('');
       setClaim('');
@@ -179,6 +185,7 @@ export function KnowledgeWorkspace({
         content: text,
         ttl_hours: ttl,
         visibility,
+        allow_work: visibility === 'public',
       });
       resetEditor();
       setNotice(`已从「${file.name}」切片导入 ${res.imported} 条资料。`);
@@ -360,7 +367,7 @@ export function KnowledgeWorkspace({
                     <textarea name="claim" rows={4} maxLength={4000} required defaultValue={editing.claim} />
                   </label>
                   <label className="mem-field"><span>可见范围</span>
-                    <select name="visibility" defaultValue={editing.visibility}><ScopeOptions /></select>
+                    <select name="visibility" defaultValue={scopeOf(editing)}><ScopeOptions /></select>
                   </label>
                   <div className="kb__actions">
                     <button type="submit" className="btn btn--primary mem-action" disabled={submitting}>保存修改</button>
@@ -374,7 +381,7 @@ export function KnowledgeWorkspace({
                     <strong className="kb__card-topic">{item.topic}</strong>
                     <div className="kb__card-badges">
                       {item.editable === false ? <span className="kb__pill">共享资料</span> :
-                        item.visibility && <span className="kb__pill">{scopeLabels[item.visibility]}</span>}
+                        item.visibility && <span className="kb__pill">{scopeLabels[scopeOf(item)]}</span>}
                       <span className="kb__pill">{SOURCE_LABELS[item.source_kind] ?? item.source_kind}</span>
                       <span className={`kb__pill${item.expired ? ' kb__pill--expired' : ''}`}>
                         {item.expired ? '已过期' : formatDate(item.valid_until)}

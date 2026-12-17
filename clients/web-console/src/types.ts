@@ -3128,6 +3128,7 @@ export type KnowledgeSourceKind = 'user_statement' | 'verified_source' | 'extern
 
 export interface KnowledgeItemRecord {
   visibility?: 'subject_private' | 'public';
+  allow_work?: boolean;
   editable?: boolean;
   updated_at?: string;
   item_id: string;
@@ -3152,6 +3153,7 @@ export interface KnowledgeCreateRequest {
   source_kind?: KnowledgeSourceKind;
   ttl_hours?: number | null;
   visibility?: 'subject_private' | 'public';
+  allow_work?: boolean;
 }
 
 export interface KnowledgeImportRequest {
@@ -3159,6 +3161,7 @@ export interface KnowledgeImportRequest {
   content: string;
   ttl_hours?: number | null;
   visibility?: 'subject_private' | 'public';
+  allow_work?: boolean;
 }
 
 export interface KnowledgeImportResponse {
@@ -3172,6 +3175,7 @@ export interface KnowledgeUpdateRequest {
   claim?: string;
   ttl_hours?: number | null;
   visibility?: 'subject_private' | 'public';
+  allow_work?: boolean;
 }
 
 /* -------------------------------------------------- 标准 MCP 客户端（P0-2） */

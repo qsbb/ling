@@ -1560,7 +1560,7 @@ for (const width of [375, 1440]) {
     const page = await openRoute('/world', { width, height: 880 }, 'life-presence');
     page.setDefaultTimeout(3500);
     const original = { item_id: 'ferry', topic: '渡口', claim: '旧时刻', source_kind: 'user_statement',
-      visibility: 'public', editable: true, observed_at: NOW, updated_at: NOW, expired: false };
+      visibility: 'public', allow_work: true, editable: true, observed_at: NOW, updated_at: NOW, expired: false };
     const shared = { ...original, topic: '通用知识', claim: '共享记录', editable: false, item_id: 'shared' };
     const requests: Array<Record<string, unknown>> = [];
     let mine: typeof original | null = original;
@@ -1605,7 +1605,7 @@ for (const width of [375, 1440]) {
     await button('保存修改').click();
     await mineCard.getByText('新时刻', { exact: true }).waitFor();
     await mineCard.getByText('仅私聊', { exact: true }).waitFor();
-    expect(requests[0]).toMatchObject({ claim: '新时刻', visibility: 'subject_private', expected_updated_at: NOW });
+    expect(requests[0]).toMatchObject({ claim: '新时刻', visibility: 'subject_private', allow_work: false, expected_updated_at: NOW });
     expect(requests[0]).not.toHaveProperty('ttl_hours');
     reject = true;
     await button('编辑').click();
@@ -1620,7 +1620,7 @@ for (const width of [375, 1440]) {
     await kb.getByLabel('可见范围').selectOption('public');
     await kb.getByTestId('kb-submit-create').click();
     await button('新建条目').waitFor();
-    expect(requests[2]!.visibility).toBe('public');
+    expect(requests[2]).toMatchObject({ visibility: 'public', allow_work: true });
     await kb.getByTestId('kb-file-input').setInputFiles({ name: '随手记.txt', mimeType: 'text/plain', buffer: Buffer.from('落日') });
     await button('确认导入').waitFor();
     expect(requests.length).toBe(3);
@@ -1628,7 +1628,7 @@ for (const width of [375, 1440]) {
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
     await button('确认导入').click();
     await kb.getByText(/切片导入 1/).waitFor();
-    expect(requests[3]).toMatchObject({ filename: '随手记.txt', content: '落日', visibility: 'subject_private' });
+    expect(requests[3]).toMatchObject({ filename: '随手记.txt', content: '落日', visibility: 'subject_private', allow_work: false });
     await button('删除').click();
     await button('取消删除').click();
     expect(deletions).toEqual([]);
@@ -1769,5 +1769,50 @@ for (const late of [false, true]) {
     expect(await panel.innerText()).not.toContain('上周的渡口');
     await button('查看作品').click();
     await panel.getByText('今天的渡口').waitFor();
+  }, TIMEOUT);
+}
+
+for (const legacy of [true, false]) {
+  it(`曾标为公开的个人资料须另选持续事项 · ${legacy ? '旧响应' : '明确未授权'}`, async ctx => {
+    if (skip(ctx)) return;
+    const page = await openRoute('/world', { width: legacy ? 375 : 1440, height: 810 }, 'life-presence');
+    page.setDefaultTimeout(3000);
+    let item = { item_id: 'old-note', topic: '来信', claim: '八号灯塔', source_kind: 'user_statement',
+      visibility: 'public', editable: true, observed_at: NOW, updated_at: NOW, expired: false,
+      ...(legacy ? {} : { allow_work: false }) };
+    const requests: Array<Record<string, unknown>> = [];
+    await page.route('**/v1/knowledge**', async route => {
+      const req = route.request();
+      if (req.method() === 'GET') return route.fulfill(json({ items: [item] }));
+      const body = req.postDataJSON();
+      requests.push(body);
+      if (req.method() === 'PATCH') {
+        item = { ...item, ...body };
+        return route.fulfill(json(item));
+      }
+      return route.fulfill(json({ imported: 1, items: [] }));
+    });
+    await page.getByTestId('world-tab-lorebook').click();
+    const kb = page.getByTestId('knowledge-workspace');
+    const card = kb.getByTestId('kb-item-old-note');
+    const button = (name: string) => kb.getByRole('button', { name, exact: true });
+    await card.getByText('仅私聊', { exact: true }).waitFor();
+    await button('编辑').click();
+    expect(await card.getByLabel('可见范围').inputValue()).toBe('subject_private');
+    await card.getByLabel('内容').fill('九号灯塔');
+    await button('保存修改').click();
+    await card.getByText('九号灯塔', { exact: true }).waitFor();
+    expect(requests[0]).toMatchObject({ claim: '九号灯塔', allow_work: false });
+    await button('编辑').click();
+    await card.getByLabel('可见范围').selectOption('public');
+    await button('保存修改').click();
+    await card.getByText('私聊和我的持续事项', { exact: true }).waitFor();
+    expect(requests[1]).toMatchObject({ visibility: 'public', allow_work: true, expected_updated_at: NOW });
+    await kb.getByTestId('kb-file-input').setInputFiles({ name: '摘录.md', mimeType: 'text/markdown', buffer: Buffer.from('星斗') });
+    await button('确认导入').waitFor();
+    await kb.getByLabel('可见范围').selectOption('public');
+    await button('确认导入').click();
+    await kb.getByText(/切片导入 1/).waitFor();
+    expect(requests[2]).toMatchObject({ filename: '摘录.md', visibility: 'public', allow_work: true });
   }, TIMEOUT);
 }
