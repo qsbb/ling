@@ -65,6 +65,71 @@ async def brief(db, w, *, same=True):
     return facts
 
 
+PAGE = 8
+RECEIPT_LIMIT = 2000
+
+
+def receipt(facts):
+    """Retain a valid tool result, even for a long clarification question."""
+    data = dict(facts)
+    fields = ("question", "progress", "objective")
+    while len(encoded := json.dumps(data, ensure_ascii=False)) > RECEIPT_LIMIT:
+        key = max(fields, key=lambda name: len(data.get(name) or ""))
+        if len(data.get(key) or "") <= 48:
+            raise service.Conflict("receipt_over_limit")
+        data[key] = data[key][: len(data[key]) // 2]
+        if key not in data.setdefault("shortened", []):
+            data["shortened"].append(key)
+    return encoded
+
+
+async def visible(db, actor, subject, source, *, cross_device=False, query=None):
+    q = select(WorkRow).where(
+        WorkRow.actor_id == actor,
+        WorkRow.subject_id == subject,
+        WorkRow.window_id.is_not(None),
+        WorkRow.state != "forgotten",
+    )
+    if not cross_device or query:
+        q = q.where(WorkRow.window_id == source)
+    if query:
+        q = q.where(WorkRow.objective.icontains(query, autoescape=True))
+    q = q.order_by(
+        (WorkRow.window_id != source).asc(),
+        WorkRow.state.in_(service.TERMINAL).asc(),
+        WorkRow.updated_at.desc(),
+        WorkRow.id,
+    )
+    rows = await db.stream_scalars(q.execution_options(yield_per=PAGE))
+    results = []
+    try:
+        async for w in rows:
+            if not await service.current(db, w):
+                continue
+            results.append(await brief(db, w, same=w.window_id == source))
+            if len(results) >= PAGE + int(bool(query)):
+                break
+    finally:
+        await rows.close()
+    return results
+
+
+async def find(db, actor, subject, source, query, candidates):
+    if not isinstance(query, str) or not query.strip() or len(query) > 120:
+        return "请提供原委托中的关键词"
+    rows = await visible(db, actor, subject, source, query=query.strip())
+    matches = []
+    for row in rows[:PAGE]:
+        hit = {k: row[k] for k in ("id", "version", "latest", "state")}
+        hit["objective"] = row["objective"][:72]
+        # Keep the complete JSON envelope within the model's tool result limit.
+        if len(json.dumps([*matches, hit], ensure_ascii=False)) > RECEIPT_LIMIT - 100:
+            break
+        matches.append(hit)
+        candidates[row["id"]] = row
+    return json.dumps({"matches": matches, "more": len(rows) > len(matches)}, ensure_ascii=False)
+
+
 async def menu(db, actor, subject, source):
     if not (await service.policy(db, actor))[1].enabled:
         return None
@@ -72,28 +137,19 @@ async def menu(db, actor, subject, source):
     if not window:
         return None
     privacy = await AwarenessService(db).policy(subject)
-    q = select(WorkRow).where(
-        WorkRow.actor_id == actor,
-        WorkRow.subject_id == subject,
-        WorkRow.window_id.is_not(None),
-        WorkRow.state != "forgotten",
-    )
-    if privacy.mode != IsolationMode.continuous or not await ConsentService(db).is_active(
+    cross = privacy.mode == IsolationMode.continuous and await ConsentService(db).is_active(
         subject, "memory.cross_device"
-    ):
-        q = q.where(WorkRow.window_id == source)
-    return [
-        await brief(db, w, same=w.window_id == source)
-        for w in await db.scalars(q.order_by(WorkRow.updated_at.desc()).limit(8))
-        if await service.current(db, w)
-    ]
+    )
+    return await visible(db, actor, subject, source, cross_device=cross)
 
 
 def tool(actor, subject, wid, turn, entries):
+    candidates = {row["id"]: row for row in entries}
     spec = ToolSpec(
         "work_manage",
         "1",
         "只在收到持续委托并决定接手时 start，按原来信登记本地工作。闲聊不用。已约定交稿选 delivery=deliver，只通知选 notify。两者均需本人在持续事项里另行授权，未获授权不能发。"
+        "旧委托用 find 加 query 搜本会话原话中的关键词，more 表示还有结果，可缩小范围。找不到或多项含义相近时向本人确认。"
         "进度 status，暂停 pause、继续 resume、停止整项 cancel、回答问题 answer、撤回助手和工具外送 withdraw、取消本次发送 cancel_notice。"
         "due 是首次或改期后的开始时间。改开始用 reschedule，保留原稿。deadline 是整件事的截止时间。"
         "明确要求周期执行才在 start 同时填 due 和 interval_days。"
@@ -115,6 +171,7 @@ def tool(actor, subject, wid, turn, entries):
         False,
         True,
         model_callable=True,
+        model_result_chars=RECEIPT_LIMIT,
         input_schema={
             "type": "object",
             "properties": {
@@ -122,6 +179,7 @@ def tool(actor, subject, wid, turn, entries):
                     "type": "string",
                     "enum": [
                         "start",
+                        "find",
                         "status",
                         "pause",
                         "cancel",
@@ -134,6 +192,7 @@ def tool(actor, subject, wid, turn, entries):
                     ],
                 },
                 "id": {"type": "string"},
+                "query": {"type": "string", "minLength": 1, "maxLength": 120},
                 "delivery": {"type": "string", "enum": ["none", "notify", "deliver"]},
                 "checks": {
                     "type": "array",
@@ -183,11 +242,14 @@ def tool(actor, subject, wid, turn, entries):
                     return "持续事项已暂停"
                 allowed = {
                     "start": {"delivery", "checks", "due", "deadline", "interval_days", "missed"},
+                    "find": {"query"},
                     "reschedule": {"id", "due"},
                     "revise": {"id", "deadline"},
                 }
                 if args.keys() - ({"action"} | allowed.get(action, {"id"})):
                     return "本次操作不接受这些参数，未更改"
+                if action == "find":
+                    return await find(db, actor, subject, wid, args.get("query", ""), candidates)
                 if action == "start":
                     if "missed" in args and "interval_days" not in args:
                         return "请先说明是否按周期执行"
@@ -217,7 +279,7 @@ def tool(actor, subject, wid, turn, entries):
                         timezone=timezone,
                     )
                 else:
-                    item = next((x for x in entries if x["id"] == args.get("id")), None)
+                    item = candidates.get(args.get("id"))
                     if not item:
                         return "请指明本会话中的事项"
                     w = await db.get(WorkRow, item["id"], with_for_update=True)
@@ -225,7 +287,13 @@ def tool(actor, subject, wid, turn, entries):
                         not w
                         or w.actor_id != actor
                         or w.subject_id != subject
-                        or not await service.current(db, w)
+                        or not await service.origin_current(db, w)
+                    ):
+                        return "事项不可用"
+                    fresh = await service.sources_current(db, w)
+                    if not fresh and (
+                        w.window_id != wid
+                        or action not in {"pause", "cancel", "withdraw", "cancel_notice"}
                     ):
                         return "事项不可用"
                     if w.window_id != wid:
@@ -248,7 +316,11 @@ def tool(actor, subject, wid, turn, entries):
                             target=w.progress.get("question_id") if action == "answer" else None,
                         )
                         await service.control(db, w, c, ["chat", message.id], message=message)
-                return json.dumps(await brief(db, w), ensure_ascii=False)
+                        if not fresh:
+                            return json.dumps(
+                                {"id": w.id, "state": w.state, "sources_changed": True}
+                            )
+                return receipt(await brief(db, w))
         except (service.Conflict, ValidationError):
             return "未更改，请核实原委托、内容长度或时间"
 
