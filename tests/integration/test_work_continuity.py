@@ -139,3 +139,79 @@ async def test_competing_initiatives_cannot_both_start(logged_in):
     repeat = Model(dict(action="act", goal="重放"))
     await consider(e.settings, repeat, now=now, **first)
     assert not repeat.inputs
+
+
+async def test_forgotten_choice_invalidates_inflight_draft(logged_in):
+    from tests.integration.test_work import post
+
+    e = logged_in
+    primary = (await post(e, dict(objective="写游记")))["id"]
+    other = (await post(e, dict(objective="遗忘的旧站名"), key="other"))["id"]
+
+    async def forget():
+        (choice,) = model.inputs[-1]["其他可做的事"]
+        assert choice["id"] == other
+        await command(e, other, "forget")
+        return dict(action="write", text=choice["objective"])
+
+    model = Model(forget, dict(action="write", text="新的起点"))
+    assert await advance(e.settings, model)
+    assert (await get(e, primary))["latest"] is None
+    assert await advance(e.settings, model)
+    assert "遗忘的旧站名" not in str(model.inputs[-1])
+    assert (await get(e, primary))["latest"]
+
+
+async def test_forgotten_initiative_during_choice(logged_in):
+    from datetime import timedelta
+
+    from ling.infra.models import utcnow
+    from ling.kernel.independent_activity import consider
+    from tests.integration.test_solitude import _start
+
+    e = logged_in
+    now = utcnow()
+    await consider(
+        e.settings, Model(dict(action="work", goal="旧站名")), now=now, **await _start(e, now)
+    )
+    (old,) = (await e.client.get("/v1/work")).json()
+
+    async def forget():
+        (entry,) = model.inputs[-1]["自己在做或做过的事"]
+        assert entry["id"] == old["id"]
+        await command(e, old["id"], "forget")
+        return dict(action="work", goal=entry["objective"])
+
+    later = now + timedelta(days=1)
+    second = await _start(e, later)
+    model = Model(forget, dict(action="work", goal="新站名"))
+    await consider(e.settings, model, now=later, **second)
+    assert (await e.client.get("/v1/work")).json() == []
+    await consider(e.settings, model, now=later, **second)
+    assert "旧站名" not in str(model.inputs[-1])
+    (new,) = (await e.client.get("/v1/work")).json()
+    assert new["objective"] == "新站名"
+
+
+@pytest.mark.parametrize("scope", ["same", "other", "global"])
+async def test_released_stop_requires_new_dispatch_permit(logged_in, scope):
+    from ling.kernel.tool_view import EMERGENCY_STOP_FILENAME, EmergencyStopRegistry
+    from tests.integration.test_work import post
+
+    e = logged_in
+    win = (await e.client.post("/v1/sessions", json={"title": "原会话"})).json()["session_id"]
+    wid = (await post(e, dict(objective="交稿", window_id=win, delivery="deliver")))["id"]
+    assert await advance(e.settings, Model(dict(action="write", text="原稿")))
+    ref = (await get(e, wid))["latest"]
+    assert await advance(e.settings, Model(dict(action="submit", ref=ref, note="核对过了")))
+    registry = EmergencyStopRegistry(e.settings.data_dir / EMERGENCY_STOP_FILENAME)
+    key = win if scope == "same" else scope
+    registry.activate(key)
+    registry.clear(key)
+    assert await delivery.dispatch(e.settings)
+    if scope != "other":
+        item = await get(e, wid)
+        assert item["state"] == "receipt" and item["delivery"]["state"] == "blocked"
+        await command(e, wid, "allow_delivery", text="deliver")
+        assert await delivery.dispatch(e.settings)
+    assert (await get(e, wid))["delivery"]["state"] == "delivered"

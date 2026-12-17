@@ -12,7 +12,7 @@ from ling.domains.agenda.timeline import resolve_plan_timezone
 from ling.domains.work import jobs, service
 from ling.domains.work.contracts import Command, Options, Request
 from ling.infra.models import WorkEvent, WorkPolicy, WorkRow
-from ling.kernel.work import external
+from ling.kernel.work import boundaries, external
 
 
 def no_cache(response: Response):
@@ -176,7 +176,15 @@ async def change(
 ):
     w = await access(db, auth, settings, wid, lock=True)
     try:
-        await service.control(db, w, data, ["owner", request_key])
+        await service.control(
+            db,
+            w,
+            data,
+            ["owner", request_key],
+            delivery_permit=boundaries.permit(settings, w)
+            if data.action == "allow_delivery"
+            else None,
+        )
         return summary(w)
     except service.Conflict as exc:
         raise conflict(exc) from exc

@@ -331,7 +331,7 @@ async def apply(db, w, a, d, now):
                 "请先核对或停止委派",
             )
             ensure(plan.sufficient(p), "计划中仍有未核验的步骤")
-            queue_delivery(db, w, ev, now)
+            queue_delivery(db, w, ev, now, permit=a.package["permit"])
             update_progress(w, verified=ev.seq)
             if w.delivery["mode"] != "deliver":
                 w.state = "completed"
@@ -422,6 +422,7 @@ async def advance(settings, router, *, clock=utcnow):
             or (await boundaries.persona_view(db, cfg))[1] != a.package["persona"]
             or await boundaries.attention(db, w.actor_id, now) != a.package["focus"]
             or await plan.goal(db, w) != view["方向"]
+            or await plan.choices(db, w, a.created_at) != view["其他可做的事"]
             or not await children.reports_current(db, w, view["委派"])
         ):
             a.state = "discarded"

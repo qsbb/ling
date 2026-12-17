@@ -363,7 +363,7 @@ async def forget_subject(db, subject_id, *, window_id=None, turn_id=None):
             await erase(db, w)
 
 
-def queue_delivery(db, w, ev, now):
+def queue_delivery(db, w, ev, now, *, permit):
     # The chat turn can record a promise. Only an authenticated grant can dispatch.
     if w.delivery["state"] == "permission":
         if w.delivery["mode"] == "deliver":
@@ -375,6 +375,7 @@ def queue_delivery(db, w, ev, now):
     )
     if w.delivery["state"] != "pending":
         return
+    ensure(permit is not None, "急停期间无法安排交付")
     if w.delivery["mode"] == "deliver":
         w.state = "delivering"
     a = WorkAttempt(
@@ -385,13 +386,13 @@ def queue_delivery(db, w, ev, now):
         runner="delivery",
         state="prepared",
         expires_at=now,
-        package={"ref": ev.seq, "digest": ev.data["digest"]},
+        package={"ref": ev.seq, "digest": ev.data["digest"], "permit": permit},
     )
     db.add(a)
     w.delivery = {**w.delivery, "state": "queued", "attempt": a.id, "ref": ev.seq}
 
 
-async def control(db, w, c: Command, key, *, message=None, now=None):
+async def control(db, w, c: Command, key, *, message=None, now=None, delivery_permit=None):
     """Caller owns the row lock. Chat may propose changes, never issue grants."""
     now = now or utcnow()
     cmd = digest(key)
@@ -485,7 +486,7 @@ async def control(db, w, c: Command, key, *, message=None, now=None):
             reconsider(w, dispatches, now)
             w.delivery = {"mode": c.text, "state": "pending"}
             if ev and w.state in {"completed", "permission", "receipt", "negotiation"}:
-                queue_delivery(db, w, ev, now)
+                queue_delivery(db, w, ev, now, permit=delivery_permit)
             elif w.state in {"negotiation", "receipt", "permission"}:
                 w.state = "ready"
                 w.wake_at = now

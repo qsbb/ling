@@ -301,11 +301,13 @@ async def consider(
         from ling.domains.work import service as work
 
         clues = await own_clues(session, settings.actor_id)
-        enabled = (await work.policy(session, settings.actor_id))[1].enabled
+        work_revision, work_policy = await work.policy(session, settings.actor_id)
+        enabled = work_policy.enabled
         if enabled:
             from ling.domains.work.plan import life_view
 
-            clues.update(await life_view(session, settings.actor_id))
+            initiatives = await life_view(session, settings.actor_id)
+            clues.update(initiatives)
         policy = await published_life_policy(session)
         presence = await PresenceService(session, actor_id=settings.actor_id, policy=policy).snapshot(now=now)
         clues["当前状态"] = {"精力": presence.energy, "饱腹": presence.satiety}
@@ -337,6 +339,12 @@ async def consider(
         settings, router, motive, {"刚开始的时段": title, **clues},
         profile="life.action", timeout=MOTIVE_TIMEOUT_SECONDS, reflection_menu=menu,
     )
+    if enabled:
+        # A forgotten title or note must not seed a new intention through this decision.
+        async with session_scope() as session:
+            if ((await work.policy(session, settings.actor_id))[0] != work_revision
+                    or await life_view(session, settings.actor_id) != initiatives):
+                return
     if can_read and router is not None and choice.get("action") in ("reflect", "reread"):
         if choice["action"] == "reflect":
             if set(choice) <= {"action", "question"}:

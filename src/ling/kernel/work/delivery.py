@@ -40,10 +40,11 @@ def settle(db, w, a, state, now, **receipt):
             record(db, w, "next_cycle", {"due": w.wake_at.isoformat()})
 
 
-async def allowed(db, w, settings, now):
+async def allowed(db, w, a, settings, now):
     if (
         not await current(db, w)
-        or permit(settings, w) is None
+        or a.package.get("permit") is None
+        or permit(settings, w) != a.package["permit"]
         or (w.deadline and now >= w.deadline)
     ):
         return False
@@ -100,7 +101,11 @@ async def dispatch(settings, *, clock=utcnow):
             else:
                 settle(db, w, a, "sent" if a.state == "sent" else "unknown", now)
             return True
-        if a.epoch != w.epoch or a.state != "prepared" or not await allowed(db, w, settings, now):
+        if (
+            a.epoch != w.epoch
+            or a.state != "prepared"
+            or not await allowed(db, w, a, settings, now)
+        ):
             settle(db, w, a, "blocked", now)
             return True
         win = await db.get(Window, w.window_id)
@@ -114,7 +119,7 @@ async def dispatch(settings, *, clock=utcnow):
             a.expires_at = now + timedelta(minutes=5)
             return True
         ev = await artifact(db, w, a.package["ref"])
-        if ev.data["digest"] != a.package["digest"]:
+        if ev.data["digest"] != a.package["digest"] or permit(settings, w) != a.package["permit"]:
             settle(db, w, a, "blocked", now)
             return True
         body = (
@@ -143,7 +148,7 @@ async def dispatch(settings, *, clock=utcnow):
             connector
             and w.delivery.get("state") == "sending"
             and w.epoch == a.epoch
-            and await allowed(db, w, settings, clock())
+            and await allowed(db, w, a, settings, clock())
             and await ConsentService(db).is_active(w.subject_id, "proactive_contact")
         ):
             outcome = await DeliveryService(db).deliver(
