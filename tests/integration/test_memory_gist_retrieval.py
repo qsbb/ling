@@ -137,3 +137,26 @@ async def test_counts_distinguish_skipped_duplicate_and_selected(logged_in: Test
         )).compile(subject_id=logged_in.subject_id, window_id=window, user_text=question)
     assert skipped.meta["memory_recall_skipped"] == "disabled_by_policy"
     assert "recent_candidates" not in skipped.meta and "gist_selected" not in skipped.meta
+
+
+async def test_one_weak_candidate_cannot_reveal_an_unrelated_quote(logged_in: TestEnv) -> None:
+    window = await _new_session(logged_in)
+    await _publish(logged_in, {"memory": {"gist_mode": "active"}})
+    question = "我最早提过河岸晨读的原话是什么？"
+    for text in ("河岸有晨雾。联络簿封面用海棠红。", "河岸晨雾散了。"):
+        await submit(logged_in, window, text)
+        async with session_scope() as db:
+            await db.execute(update(Message).where(Message.window_id == window).values(
+                created_at=Message.created_at - timedelta(days=7),
+            ))
+        blocked, prompt = await render(logged_in, window, question)
+        assert blocked.experience and not blocked.experience.items
+        assert "海棠红" not in prompt and "晨雾" not in prompt
+    await submit(logged_in, window, "河岸，今天晨读记得戴帽。")
+    async with session_scope() as db:
+        await db.execute(update(Message).where(Message.window_id == window).values(
+            created_at=Message.created_at - timedelta(days=7),
+        ))
+    positive, prompt = await render(logged_in, window, question)
+    assert positive.experience and positive.experience.projection and "记得戴帽" in prompt
+    assert "海棠红" not in prompt and "晨雾" not in prompt

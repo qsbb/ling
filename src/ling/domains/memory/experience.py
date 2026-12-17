@@ -532,12 +532,19 @@ def _interrupted_cue(topic: str) -> str | None:
     runs = re.findall(r"[\u4e00-\u9fff]{2,}|[a-zA-Z0-9_]{2,}", topic)
     if len(runs) != 1 or not re.fullmatch(r"[\u4e00-\u9fff]{4,12}", runs[0]):
         return None
-    # Require an intact leading bigram, then at least 3/4 of the whole
-    # phrase in order within one clause, with a single short interjection.
-    cue = runs[0][:(3 * len(runs[0]) + 3) // 4]
-    return "|".join(
-        cue[:i] + "[，,、 ]?[一-鿿]{1,3}" + cue[i:] for i in range(2, len(cue))
-    )
+    cue = runs[0]
+    # A shared prefix cannot justify reading back the whole message. Keep
+    # both sides intact, allowing one brief interruption within the clause.
+    gap = "[，,、 ]?[一-鿿]{0,3}"
+    forms = [cue[:i] + gap + cue[i:] for i in range(2, len(cue) - 1)]
+    # Motion verbs can take a measured complement instead of the generic
+    # object 路. Require both a distance or duration and a direction.
+    if len(cue) == 4 and cue[2] in "走跑绕赶" and cue[3] == "路":
+        forms.append(
+            cue[:2] + gap + cue[2]
+            + "(了|过)?[0-9一二三四五六七八九十百半两]+(分钟|小时|公里|千米|米|里)(去|到|才|从|回|往|来)"
+        )
+    return "|".join(forms)
 
 
 async def search_originals(
@@ -586,7 +593,10 @@ async def search_originals(
             rank += case((match, 1), else_=0)
         matched = rank >= required
         if interrupted:
-            matched = or_(matched, Message.text.regexp_match(interrupted))
+            complete = Message.text.regexp_match(interrupted)
+            # For two short words a two-thirds bigram score can miss the
+            # entire end of the cue. Longer phrases still support paraphrase.
+            matched = complete if len(terms) <= 3 else or_(matched, complete)
         base = base.where(matched)
     indexed = base.join(MemoryEpisode, MemoryEpisode.source_message_id == Message.id).where(
         MemoryEpisode.subject_id == subject_id, MemoryEpisode.window_id == window.id,
