@@ -44,6 +44,10 @@ from ling.ports.model import (
 logger = logging.getLogger("ling.models.router")
 
 
+class RequestWithdrawn(Exception):
+    """The caller cannot authorize another transmission of the current input."""
+
+
 def _model_probe_error(exc: ModelError) -> tuple[str, bool]:
     """Return safe detail and whether this attempt failed to establish availability."""
     if isinstance(exc, ModelNotFoundError):
@@ -330,6 +334,7 @@ class ModelRouter:
         trace_id: str | None = None,
         allow_fallback: bool = True,
         before_fallback: Callable[[], Awaitable[None]] | None = None,
+        recheck_authorization: Callable[[], Awaitable[None]] | None = None,
         tools: Sequence[ToolDefinition] = (),
         tool_choice: str | None = None,
         parallel_tool_calls: bool | None = None,
@@ -434,11 +439,18 @@ class ModelRouter:
                        called=False, **fields)
                 last_error = ModelError(ModelErrorKind.unsupported, "该候选适配器没有工具协议编码", retriable=False)
                 continue
-            # Recheck the caller's grant after any waits, outside provider error handling.
-            if index > 0 and before_fallback is not None:
+            # The caller authorized the initial input. Check again after a quota
+            # lookup or on a different candidate, without rotating the first menu.
+            refresh = before_fallback if index > 0 else None
+            waited = self._quota is not None and pcfg is not None and pcfg.daily_limit_effective() is not None
+            recheck = recheck_authorization if index > 0 or waited else None
+            if refresh or recheck:
                 evidence["result"] = step["result"] = "recheck"
                 try:
-                    await before_fallback()
+                    if refresh:
+                        await refresh()
+                    if recheck:
+                        await recheck()
                 except Exception:
                     record("model", "candidate", "denied", stage="recheck", code="recheck",
                            called=False, **fields)
@@ -479,7 +491,7 @@ class ModelRouter:
                 waiting_since = started
                 # A consumer can run tools between chunks. Keep the model scope inside
                 # each provider read so it never leaks into the caller or a peer task.
-                stream = self._compatible_stream(provider, request)
+                stream = self._compatible_stream(provider, request, recheck_authorization)
                 while True:
                     with scope(**fields):
                         chunk = await anext(stream, None)
@@ -527,6 +539,10 @@ class ModelRouter:
                 await self._record_usage(target, provider, request.messages, outcome, tool_tokens, step)
                 outcome.accounting_ms = (time.monotonic() - accounting_started) * 1000
                 return
+            except RequestWithdrawn:
+                evidence["result"] = step["result"] = "recheck"
+                record("model", "request", "denied", stage="recheck", code="recheck", called=False, **fields)
+                raise
             except asyncio.CancelledError:
                 # 用户主动停止：不算 provider 故障
                 raise
@@ -645,7 +661,10 @@ class ModelRouter:
         step.update(metrics)
         record("model", "candidate", status, stage=stage, code=code, called=True, **fields, **metrics)
 
-    async def _compatible_stream(self, provider: ModelProvider, request: ModelRequest) -> AsyncIterator[ModelChunk]:
+    async def _compatible_stream(
+        self, provider: ModelProvider, request: ModelRequest,
+        recheck_authorization: Callable[[], Awaitable[None]] | None = None,
+    ) -> AsyncIterator[ModelChunk]:
         """One narrowly attributed optional-field retry, same endpoint/authorized tool contract."""
         exposed = False
         try:
@@ -661,6 +680,12 @@ class ModelRouter:
                 retry = replace(request,parallel_tool_calls=None)
             else:
                 raise
+            if recheck_authorization:
+                try:
+                    await recheck_authorization()
+                except Exception as error:
+                    # A failed local check must never trigger a provider fallback.
+                    raise RequestWithdrawn from error
             record("model", "request", "retrying", stage="compatibility", code="option_rejected",
                    http_status=exc.http_status)
             async for chunk in self._timed_stream(provider,retry):

@@ -433,3 +433,38 @@ async def test_context_rejection_is_diagnosed_locally_for_generation_and_probe(s
         assert "供应商管理" in row["advice"]
     assert CURRENT.content not in caplog.text
     assert "上下文窗口不足 · 未发起请求" in caplog.text
+
+
+@pytest.mark.parametrize("boundary", ["quota", "fallback", "retry"])
+@pytest.mark.parametrize("withdraw", [False, True])
+async def test_authorization_after_wait_or_retry(sent, boundary, withdraw):
+    from ling.models.router import RequestWithdrawn
+
+    first = {"quota": "first", "fallback": "fail", "retry": "retry"}[boundary]
+    cfg = _config(ProviderModel(first), ProviderModel("backup"), backup="backup")
+    quota = SimpleNamespace(used=AsyncMock(return_value=1), record=AsyncMock())
+    if boundary == "quota":
+        cfg = replace(cfg, providers={"p": replace(cfg.providers["p"], daily_token_limit=1000)})
+    observations = []
+
+    async def check():
+        observations.append((len(sent), quota.used.await_count))
+        if withdraw:
+            raise RequestWithdrawn
+
+    call = _run(
+        _router(quota), cfg, recheck_authorization=check,
+        tools=[ToolDefinition("lookup")], tool_choice="auto",
+    )
+    if withdraw:
+        with pytest.raises(RequestWithdrawn):
+            await call
+        quota.record.assert_not_awaited()
+    else:
+        await call
+        quota.record.assert_awaited_once()
+    expected = [] if boundary == "quota" else [first]
+    assert observations == [(len(expected), int(boundary == "quota"))]
+    if not withdraw:
+        expected.append("backup" if boundary == "fallback" else first)
+    assert [body["model"] for body in sent] == expected
